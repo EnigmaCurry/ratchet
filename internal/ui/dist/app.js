@@ -36,7 +36,8 @@ import {
   workspaceShellPx,
   workspaceGridHeightPx,
   fitTileTreeHeights,
-  tileSplitShownAsStored,
+  tileTreeShownAsStored,
+  tileSplitDragRatio,
   chatOnlyTileTree,
   findWebviewTileLeaf,
   missingViewNames,
@@ -879,13 +880,26 @@ function onTileLayoutFocusOut() {
 // narrow can keep the tools tucked on a wider screen too: dragging it back
 // brings them back, and the switcher shows them meanwhile. A single tile
 // shown moves nothing.
-// Every tile side by side, the split moved must also be drawn as it is
-// stored: a ratio that leaves a stacked tool under its floor would be drawn
-// moved (fitTileTreeHeights), so the drag stops there, and what is stored is
-// what is shown.
-function tileSplitMoveAllowed(next, splitId) {
-  if (state.tileMode === "wide") return currentTileLayoutMode(next) === "wide" && (!splitId || tileSplitShownAsStored(next, splitId, tileGridHeightPx()));
+// Every tile side by side, a drag works on what is drawn: it starts from the
+// drawn tree written back as stored (adoptDrawnTileRatios), and the whole
+// tree must stay drawn as it is stored (tileTreeShownAsStored): a ratio that
+// leaves a stacked tool under its floor would be drawn moved
+// (fitTileTreeHeights), so the drag stops at the floor; no other divider
+// moves while one is dragged, and what is stored is what is shown.
+function tileSplitMoveAllowed(next) {
+  if (state.tileMode === "wide") return currentTileLayoutMode(next) === "wide" && tileTreeShownAsStored(next, tileGridHeightPx());
   return true;
+}
+
+// A drag or a double-click on a resizer, every tile side by side, first takes
+// the tree as drawn for the stored one: a stacked split drawn moved to give a
+// tool its floor (fitTileTreeHeights) is stored as drawn, so the drag starts
+// from what the user sees. This is the one place where a drawn ratio is
+// written (persisted when the drag ends).
+function adoptDrawnTileRatios() {
+  if (state.tileMode !== "wide") return;
+  const drawn = tiledRootNode();
+  if (drawn && drawn !== state.tileRoot) state.tileRoot = drawn;
 }
 
 // The header's tile switcher shows (not every tile side by side).
@@ -28007,6 +28021,7 @@ function setupChatTileResizers() {
       /* noop */
     }
     activeDrag = { handle, splitEl, splitId, dir, pointerId: e.pointerId };
+    adoptDrawnTileRatios();
     handle.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
     document.body.classList.toggle("ws-resizing-row", dir === "vertical");
@@ -28025,22 +28040,19 @@ function setupChatTileResizers() {
       const avail = Math.max(1, rect.width - CHAT_TILE_RESIZER_PX);
       raw = (e.clientX - rect.left - CHAT_TILE_RESIZER_PX / 2) / avail;
     }
-    const ratio = clampTileRatio(raw);
-    const next = setTileSplitRatio(state.tileRoot, splitId, ratio);
     // Every tile side by side, a drag stops where it would change the mode (a
-    // chat or a tool tile under its minimum width tucks the tools away); with
-    // the tools tucked away, the chat splits move as in a chat-only grid
-    // (tileSplitMoveAllowed). The mode is asked again when the drag ends.
-    if (!tileSplitMoveAllowed(next, splitId)) return;
-    state.tileRoot = next;
+    // chat or a tool tile under its minimum width tucks the tools away) or
+    // leave a tool under its height floor, at the edge, however fast the
+    // pointer (tileSplitDragRatio); with the tools tucked away, the chat
+    // splits move as in a chat-only grid (tileSplitMoveAllowed). The mode is
+    // asked again when the drag ends.
+    const ratio = tileSplitDragRatio(state.tileRoot, splitId, raw, tileSplitMoveAllowed);
+    if (ratio === null) return;
+    state.tileRoot = setTileSplitRatio(state.tileRoot, splitId, ratio);
     const branchA = splitEl.children[0];
     const branchB = splitEl.children[2];
     if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
     if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
-    // Every tile side by side, the splits inside the dragged one are drawn
-    // fitted as it moves (fitTileTreeHeights), so a stacked tool it squeezes
-    // keeps its floor under the pointer, not only once it is let go.
-    if (state.tileMode === "wide") syncSplitRatiosInPlace(mainEl, tiledRootNode());
   });
 
   const endDrag = () => {
@@ -28068,9 +28080,10 @@ function setupChatTileResizers() {
     if (!handle) return;
     const splitId = handle.dataset.resizerSplitId;
     if (!splitId) return;
+    // From what is drawn: 50/50, unless a drag could not go there.
+    adoptDrawnTileRatios();
     const next = setTileSplitRatio(state.tileRoot, splitId, 0.5);
-    if (!tileSplitMoveAllowed(next, splitId)) return; // as a drag would stop
-    state.tileRoot = next;
+    if (tileSplitMoveAllowed(next)) state.tileRoot = next;
     syncSplitRatiosInPlace(mainEl, tiledRootNode());
     persistTileLayout();
     syncResponsiveChatTiling();

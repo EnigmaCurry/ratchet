@@ -1173,3 +1173,111 @@ test("Restore into an empty workspace picks a grid whose tiles keep the floors w
   }
   assert.ok(rescued > 5, "cases the floors decide: " + rescued);
 });
+
+// ---- Dragging a divider in a fitted layout -----------------------------------
+// The app's drag (setupChatTileResizers) modelled with tiles.js: at pointerdown
+// the drawn tree is taken as stored (fitTileTreeHeights), each pointer move
+// asks tileSplitDragRatio with the app's rule (still wide, and the whole tree
+// drawn as stored). The pointer moves one pixel at a time.
+function propSplitRect(node, id, x, y, w, h) {
+  if (!node || node.type !== "split") return null;
+  if (node.id === id) return { x, y, w, h };
+  const r = Math.min(0.85, Math.max(0.15, node.ratio));
+  if (node.dir === "vertical") {
+    const av = Math.max(0, h - 6);
+    return propSplitRect(node.a, id, x, y, w, av * r) || propSplitRect(node.b, id, x, y + av * r + 6, w, av * (1 - r));
+  }
+  const av = Math.max(0, w - 6);
+  return propSplitRect(node.a, id, x, y, av * r, h) || propSplitRect(node.b, id, x + av * r + 6, y, av * (1 - r), h);
+}
+function propDrag(root, vw, vh, id, sign, span, onStep) {
+  const gw = T.workspaceShellPx(vw, false), gh = T.workspaceGridHeightPx(vh);
+  const allowed = (t) => T.tileLayoutMode(t, vw, false, vh) === "wide" && T.tileTreeShownAsStored(t, gh);
+  let state = T.fitTileTreeHeights(root, gh); // pointerdown: the drawn tree is stored
+  const s0 = T.findTileSplitById(state, id);
+  const rect0 = propSplitRect(state, id, 0, 0, gw, gh);
+  const vertical = s0.dir === "vertical";
+  const len0 = (vertical ? rect0.h : rect0.w) - 6;
+  const start = (vertical ? rect0.y : rect0.x) + len0 * s0.ratio + 3;
+  for (let k = 1; k <= span; k++) {
+    const p = start + sign * k;
+    const rc = propSplitRect(state, id, 0, 0, gw, gh); // the split's drawn box
+    const raw = (p - (vertical ? rc.y : rc.x) - 3) / Math.max(1, (vertical ? rc.h : rc.w) - 6);
+    const before = state;
+    const ratio = T.tileSplitDragRatio(state, id, raw, allowed);
+    if (ratio !== null) state = T.setTileSplitRatio(state, id, ratio);
+    onStep({ before, state, raw: T.clampTileRatio(raw), allowed, gh });
+  }
+  return state;
+}
+
+test("a drag in a fitted layout works on what is drawn: the divider follows, nothing else moves, release stores what is shown", () => {
+  // The checker's tree: R 0.7 [chat D, X 0.5 [chat C, files T2]] at 1440x652
+  // is drawn D 322, C 86, T2 180.
+  const tree = split("R", "vertical", 0.7, leaf("D", "bot-d"), split("X", "vertical", 0.5, leaf("C", "bot-c"), { type: "leaf", id: "T2", kind: "files", podId: "p" }));
+  const ratioOf = (t, id) => T.findTileSplitById(t, id).ratio;
+  const drawnR = ratioOf(T.fitTileTreeHeights(tree, 600), "R");
+  const drawnX = ratioOf(T.fitTileTreeHeights(tree, 600), "X");
+  // X up 200 px: X follows (to its 0.15 bound), R stays where it is drawn.
+  let end = propDrag(tree, 1440, 652, "X", -1, 200, ({ state }) => assert.equal(ratioOf(state, "R"), drawnR, "R never moves"));
+  assert.equal(ratioOf(end, "X"), 0.15);
+  assert.ok(T.tileTreeShownAsStored(end, 600), "release stores what is shown");
+  // R up 100 px: R follows, X keeps its drawn ratio, so T2 keeps its 180 px and C grows.
+  end = propDrag(tree, 1440, 652, "R", -1, 100, ({ state }) => assert.equal(ratioOf(state, "X"), drawnX, "X never moves"));
+  const rect = propBoxes(end, 1440, 600);
+  assert.ok(rect.get("T2").h > 180 && rect.get("C").h > 86, JSON.stringify([...rect]));
+  assert.ok(Math.abs(ratioOf(end, "R") - (drawnR - 100 / 594)) < 1e-9, "R under the pointer: " + ratioOf(end, "R"));
+  // X down and R down: T2 is at its floor, so neither may move (no room).
+  for (const id of ["X", "R"]) {
+    end = propDrag(tree, 1440, 652, id, 1, 50, () => {});
+    assert.ok(Math.abs(ratioOf(end, id) - (id === "X" ? drawnX : drawnR)) < 1e-6, id + " down stays at the floor (float slack only)");
+  }
+  // A strip stored at 0.85 under a chat at 1920x1080: drawn at 180, it drags
+  // up at once from where it is drawn and stops at the floor going down.
+  const strip = split("v", "vertical", 0.85, leaf("a", "bot-a"), { type: "leaf", id: "t", kind: "terminal", podId: "p" });
+  const g = T.workspaceGridHeightPx(1080);
+  end = propDrag(strip, 1920, 1080, "v", -1, 60, () => {});
+  assert.ok(Math.abs(propBoxes(end, 1920, g).get("t").h - 240) < 1e-6, "60 px up: 240 px");
+  end = propDrag(end, 1920, 1080, "v", 1, 100, () => {});
+  assert.ok(Math.abs(propBoxes(end, 1920, g).get("t").h - 180) < 1e-6, "back down: stops at 180 px");
+});
+
+test("drags over random fitted layouts: no other divider moves, the dragged one follows wherever it legally can", () => {
+  const rnd = propRandom(53);
+  let drags = 0, fitted = 0, steps = 0, followed = 0, edged = 0;
+  for (let t = 0; t < 50 * PROP_SCALE; t++) {
+    const tree = propTree(rnd, { tools: 1 + Math.floor(rnd() * 5) });
+    const vw = 1600 + Math.floor(rnd() * 900), vh = 500 + Math.floor(rnd() * 700);
+    if (T.tileLayoutMode(tree, vw, false, vh) !== "wide") continue;
+    const gh = T.workspaceGridHeightPx(vh);
+    const drawn = T.fitTileTreeHeights(tree, gh);
+    if (drawn !== tree) fitted++;
+    for (const id of propSplits(tree).keys()) {
+      for (const sign of [-1, 1]) {
+        drags++;
+        const where = `${JSON.stringify(tree)} at ${vw}x${vh}, ${id} ${sign}`;
+        const end = propDrag(tree, vw, vh, id, sign, 80, ({ before, state, raw, allowed }) => {
+          steps++;
+          for (const [sid, s] of propSplits(drawn)) if (sid !== id) assert.equal(propSplits(state).get(sid).ratio, s.ratio, `split ${sid} moved: ${where}`);
+          assert.ok(T.tileTreeShownAsStored(state, gh), "drawn as stored: " + where);
+          const r = T.findTileSplitById(state, id).ratio;
+          if (allowed(T.setTileSplitRatio(before, id, raw))) {
+            followed++;
+            assert.ok(Math.abs(r - raw) < 1e-9, `the divider left the pointer: ${r} vs ${raw}: ${where}`);
+          } else {
+            // Frozen only at the edge: a step further toward the pointer is not allowed.
+            edged++;
+            const towards = raw > r ? 1 : -1;
+            for (const d of [2e-4, 1e-3, 5e-3]) {
+              const further = r + towards * d;
+              if ((towards > 0 && further > raw) || (towards < 0 && further < raw)) break;
+              assert.ok(!allowed(T.setTileSplitRatio(state, id, further)), `room left at ${further} (stopped at ${r}): ${where}`);
+            }
+          }
+        });
+        assert.ok(T.tileTreeShownAsStored(end, gh), "release stores what is shown: " + where);
+      }
+    }
+  }
+  assert.ok(fitted > 10 && followed > 1000 && edged > 100, `${drags} drags (${fitted} fitted trees): ${followed} followed, ${edged} at an edge`);
+});

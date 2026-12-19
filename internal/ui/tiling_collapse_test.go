@@ -134,7 +134,7 @@ assert.equal(at(1600, false), "wide", "closed: two chats of 396 px");
 assert.equal(at(1600, true), "tucked", "open: two chats of 324 px");
 
 // Dragging, every tile side by side: a split beside tool tiles stops where a
-// chat would go under 380.
+// chat would go under 380, at the edge however far the pointer goes.
 at(1600, true); // grid 1312 px
 run("setupChatTileResizers()");
 const splitEl = { isConnected: true, dataset: { splitDir: "horizontal" }, classList: { contains: (c) => c === "chat-tile-split" },
@@ -148,15 +148,15 @@ fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} 
 const drag = (x) => { fire("window", "pointermove", { clientX: x, clientY: 0 }); return run("findTileSplitById(state.tileRoot, '" + handle.dataset.resizerSplitId + "')").ratio; };
 const r1 = drag(500); // chat ~497 px
 assert.ok(Math.abs(r1 - (500 - 3) / 1306) < 1e-9, String(r1));
-const r2 = drag(300); // chat ~297 px: refused
-assert.equal(r2, r1, "the drag stops before the chat goes under 380 px");
+const r2 = drag(300); // chat ~297 px: stops at the edge
+assert.ok(Math.abs(r2 * 1306 - 379.5) < 1e-6, "the drag stops where the chat has 380 px (half a pixel of slack): " + r2 * 1306);
 const r3 = drag(390); // back over the line
 assert.ok(Math.abs(r3 - (390 - 3) / 1306) < 1e-9, "a drag over the line is taken: " + r3);
 // It stops too where the tool tile would go under 200 px.
 const r4 = drag(1100); // Files 209 px
 assert.ok(Math.abs(r4 - 1097 / 1306) < 1e-9, String(r4));
-assert.equal(drag(1112), r4, "Files would have 197 px: refused");
-assert.equal(drag(1120), r4, "0.85 would leave Files 196 px: refused");
+assert.ok(Math.abs((1 - drag(1112)) * 1306 - 199.5) < 1e-6, "Files would have 197 px: it stops at 200");
+assert.ok(Math.abs((1 - drag(1120)) * 1306 - 199.5) < 1e-6, "0.85 would leave Files 196 px: it stays at 200");
 const r5 = drag(1108); // Files 201 px
 assert.ok(Math.abs(r5 - 1105 / 1306) < 1e-9, String(r5));
 assert.equal(sb.state.tileMode, "wide");
@@ -170,7 +170,9 @@ at(1600, false); // tools 1594 x 0.6 = 953 px less the resizer
 assert.equal(sb.state.tileMode, "wide");
 fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
 assert.ok(Math.abs(drag(700) - 697 / 1306) < 1e-9, "both tools over 200 px");
-assert.equal(drag(1100), 697 / 1306, "the terminal would go under 200 px: refused");
+drag(1100);
+const toolWs = [...run("toolTileWidthsPx(state.tileRoot, 1600, 6)").values()];
+assert.ok(Math.abs(Math.min(...toolWs) - 199.5) < 1e-6, "the terminal would go under 200 px: it stops at 200: " + toolWs);
 fire("window", "pointerup", {});
 // Without a tool tile the drag goes as far as the ratio clamp allows.
 sb.state.tileRoot = split("s", "horizontal", 0.5, chat("c"), chat("d"));
@@ -226,27 +228,33 @@ assert.equal(syncs, 1);
 assert.equal(sb.state.tileMode, "wide");
 
 // A stacked split, with the window's height: a terminal at 0.85 under a chat
-// (154 px at 1920x1080) is drawn at its floor and stays shown; a drag of
-// that split stops at the floor, and what it stores is what is drawn.
+// (154 px at 1920x1080) is drawn at its floor and stays shown. A drag works
+// on what is drawn: pointerdown stores the drawn ratio, the divider follows
+// the pointer from there, stops at the floor, and what it stores is drawn.
 sb.window.innerHeight = 1080; // grid 1028, 1022 less the resizer
 sb.state.tileRoot = split("v", "vertical", 0.85, chat("c"), tool("t", "terminal"));
 assert.equal(at(1920, true), "wide", "the strip stays shown");
 const ratioSyncs = [];
 sb.syncSplitRatiosInPlace = (el, node) => ratioSyncs.push(node);
 handle.dataset.resizerSplitId = "v";
+let vrect = { left: 0, top: 0, width: 1632, height: 1028 };
 const vsplit = { isConnected: true, dataset: { splitDir: "vertical" }, classList: { contains: (c) => c === "chat-tile-split" },
-  getBoundingClientRect: () => ({ left: 0, top: 0, width: 1632, height: 1028 }),
+  getBoundingClientRect: () => vrect,
   children: [{ classList: { contains: (c) => c === "branch-a" }, style: {} }, {}, { classList: { contains: (c) => c === "branch-b" }, style: {} }] };
 handle.parentElement = vsplit;
+const floorV = 1 - 180 / 1022;
 fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+assert.ok(Math.abs(run("findTileSplitById(state.tileRoot, 'v')").ratio - floorV) < 1e-12, "pointerdown stores the drawn ratio");
 const vdrag = (y) => { fire("window", "pointermove", { clientX: 0, clientY: y }); return run("findTileSplitById(state.tileRoot, 'v')").ratio; };
-assert.equal(vdrag(880), 0.85, "the terminal would have 174 px: refused (the stored ratio stays)");
+assert.ok(Math.abs(vdrag(880) - floorV) < 1e-6, "the terminal would have 174 px: it stays at its floor");
 const v1 = vdrag(820); // terminal 205 px
 assert.ok(Math.abs(v1 - 817 / 1022) < 1e-9, String(v1));
 assert.equal(vsplit.children[0].style.flex, v1 + " " + v1 + " 0%", "what is stored is what is drawn");
-assert.equal(vdrag(870), v1, "174 px again: refused");
+assert.ok(Math.abs(vdrag(870) - floorV) < 1e-6, "174 px again: it stops at the floor, not short of it");
 fire("window", "pointerup", {});
-// Double-click to 50/50 draws the whole tree as shown, fitted splits too.
+assert.ok(run("tileTreeShownAsStored(state.tileRoot, 1028)"), "release: stored is drawn");
+// Double-click to 50/50 works on what is drawn too: the fitted strip beside is
+// stored as drawn, and the whole tree is drawn as stored.
 sb.state.tileRoot = split("o", "horizontal", 0.5, split("v", "vertical", 0.85, chat("c"), tool("t", "terminal")), split("w", "vertical", 0.7, chat("d"), tool("x", "files")));
 at(1920, true);
 handle.dataset.resizerSplitId = "w";
@@ -254,27 +262,43 @@ ratioSyncs.length = 0;
 fire("main", "dblclick", { target: handle });
 assert.equal(run("findTileSplitById(state.tileRoot, 'w')").ratio, 0.5);
 assert.equal(ratioSyncs.length, 1);
-assert.ok(Math.abs(run("findTileSplitById")(ratioSyncs[0], "v").ratio - (1 - 180 / 1022)) < 1e-9, "the other strip is drawn at its floor, not at its stored 0.85");
-assert.equal(run("findTileSplitById(state.tileRoot, 'v')").ratio, 0.85, "and stays stored as it was");
+assert.ok(Math.abs(run("findTileSplitById")(ratioSyncs[0], "v").ratio - floorV) < 1e-9, "the other strip is drawn at its floor");
+assert.ok(Math.abs(run("findTileSplitById(state.tileRoot, 'v')").ratio - floorV) < 1e-9, "and stored so");
 
-// Dragging a parent split draws the fitted child as it moves: X (terminal
-// over Y, Files over a terminal at 0.85) dragged from 0.5 to 0.55 at
-// 1920x1080 leaves Y 459 px; its terminal is drawn at 180 px mid-drag, not at
-// the ratio fitted for Y's old height (or its stored 0.85).
-sb.state.tileRoot = split("X", "vertical", 0.5, tool("T1", "terminal"), split("Y", "vertical", 0.85, tool("T2", "files"), tool("T3", "terminal")));
-assert.equal(at(1920, true), "wide");
+// A fitted layout where the fit moved a split above the one dragged: R 0.7
+// [chat D, X 0.5 [chat C, files T2]] at 1440x652 (grid 600) is drawn D 322,
+// C 86, T2 180. Dragging X up, X follows the pointer and R stays where it is
+// drawn (it jumped 54 px before); dragging R up, R follows at once and X
+// keeps its drawn ratio.
+sb.window.innerHeight = 652;
+sb.state.tileRoot = split("R", "vertical", 0.7, chat("D"), split("X", "vertical", 0.5, chat("C"), tool("T2", "files")));
+assert.equal(at(1440, false), "wide");
+const drawnFit = run("fitTileTreeHeights(state.tileRoot, 600)");
+const rR = run("findTileSplitById")(drawnFit, "R").ratio, rX = run("findTileSplitById")(drawnFit, "X").ratio;
+assert.ok(Math.abs(594 * rR - 322) < 1 && rR !== 0.7, "R is drawn moved: " + 594 * rR);
+const xTop = 594 * rR + 6, xH = 594 * (1 - rR);
+vrect = { left: 0, top: xTop, width: 1440, height: xH };
 handle.dataset.resizerSplitId = "X";
-handle.parentElement = vsplit;
-ratioSyncs.length = 0;
 fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
-fire("window", "pointermove", { clientX: 0, clientY: 3 + 0.55 * 1022 });
-const xr = run("findTileSplitById(state.tileRoot, 'X')").ratio;
-assert.ok(Math.abs(xr - 0.55) < 1e-9, "X follows the pointer: " + xr);
-assert.ok(ratioSyncs.length >= 1, "the tree is drawn again mid-drag");
-const yDrawn = run("findTileSplitById")(ratioSyncs[ratioSyncs.length - 1], "Y");
-const yAvail = 1022 * 0.45 - 6;
-assert.ok(Math.abs(yAvail * (1 - yDrawn.ratio) - 180) < 1e-6, "the terminal at its floor mid-drag: " + yAvail * (1 - yDrawn.ratio));
-assert.equal(run("findTileSplitById(state.tileRoot, 'Y')").ratio, 0.85, "Y's stored ratio stays");
+const xDiv = xTop + (xH - 6) * rX + 3;
+const ratios = () => [run("findTileSplitById(state.tileRoot, 'R')").ratio, run("findTileSplitById(state.tileRoot, 'X')").ratio];
+for (let dy = 10; dy <= 40; dy += 10) {
+  fire("window", "pointermove", { clientX: 0, clientY: xDiv - dy });
+  const [r, x] = ratios();
+  assert.equal(r, rR, "R does not move while X is dragged");
+  assert.ok(Math.abs(xTop + (xH - 6) * x + 3 - (xDiv - dy)) < 1e-6, "X under the pointer at -" + dy);
+}
+fire("window", "pointerup", {});
+assert.ok(run("tileTreeShownAsStored(state.tileRoot, 600)"), "release: stored is drawn");
+sb.state.tileRoot = split("R", "vertical", 0.7, chat("D"), split("X", "vertical", 0.5, chat("C"), tool("T2", "files")));
+at(1440, false);
+vrect = { left: 0, top: 0, width: 1440, height: 600 };
+handle.dataset.resizerSplitId = "R";
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+fire("window", "pointermove", { clientX: 0, clientY: 594 * rR + 3 - 30 });
+const [r30, x30] = ratios();
+assert.ok(Math.abs(594 * r30 - (594 * rR - 30)) < 1e-6, "R follows the pointer at once: " + 594 * r30);
+assert.equal(x30, rX, "X keeps its drawn ratio");
 fire("window", "pointerup", {});
 console.log("ok");
 `

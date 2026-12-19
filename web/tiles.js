@@ -690,6 +690,39 @@ export function tileSplitShownAsStored(root, splitId, height) {
   return Boolean(shown) && Math.abs(clampTileRatio(shown.ratio) - clampTileRatio(stored.ratio)) < 1e-9;
 }
 
+// True when every split of `root` is drawn at its stored ratio in a grid
+// `height` high (fitTileTreeHeights leaves the whole tree as it is). A drag
+// starts from the drawn tree written back as stored (fitTileTreeHeights at
+// pointerdown), and every ratio it then stores must keep this so: then no
+// other divider moves while one is dragged, and release stores what is shown.
+export function tileTreeShownAsStored(root, height) {
+  return fitTileTreeHeights(root, height) === root;
+}
+
+// The ratio a drag (or a double-click reset) of split `splitId` of `root`
+// takes for a pointer asking `target`: `target` (clamped to the ratio bounds)
+// when `allowed(tree with it)`, else the allowed ratio nearest to it on the
+// way from the split's current ratio (the allowed ratios of one split, the
+// others fixed, are a range, so a fast pointer stops at its edge rather than
+// short of it). Null when the current ratio itself is not allowed or there is
+// no such split: the drag does not move.
+export function tileSplitDragRatio(root, splitId, target, allowed) {
+  const split = findTileSplitById(root, splitId);
+  if (!split) return null;
+  const from = clampTileRatio(split.ratio);
+  const to = clampTileRatio(target);
+  if (allowed(setTileSplitRatio(root, splitId, to))) return to;
+  if (!allowed(root)) return null;
+  let ok = from;
+  let bad = to;
+  for (let i = 0; i < 40 && Math.abs(bad - ok) > 1e-9; i++) {
+    const mid = (ok + bad) / 2;
+    if (allowed(setTileSplitRatio(root, splitId, mid))) ok = mid;
+    else bad = mid;
+  }
+  return ok;
+}
+
 // Each chat tile's width (px) by tile id when the grid is `width` wide, with
 // `gutterPx` taken by each side-by-side split's resizer.
 export function chatTileWidthsPx(node, width, gutterPx = 0, out = new Map()) {

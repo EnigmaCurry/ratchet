@@ -1170,8 +1170,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
       rule are untouched, and with no tool tiles nothing changes.
 
     So a terminal strip stored at 0.85 under a chat (154 px on a 1920x1080
-    window) is drawn at 180 px and stays shown, draggable; it is drawn as
-    stored again where the window has room. Only a grid too short for the
+    window) is drawn at 180 px and stays shown, draggable from there; until
+    a drag stores it, it is drawn as stored again where the window has room. Only a grid too short for the
     floors tucks the tools: one where no ratios within the bounds could give
     every tool 180 px without taking a chat under its limit. Side by
     side splits never move. A grid of tools and no chat follows
@@ -1187,11 +1187,17 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     tools can come back then, never under the pointer. A chat dragged very
     narrow can keep the tools tucked on a wide screen too; dragging it back
     brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
-  - **Wide:** every tile side by side. Dragging a split (or double-clicking it
-    to 50/50) stops before it would tuck the tools away: before a chat goes
-    under 380 px beside the tools or a tool tile under 200 x 180 px; a
-    stacked split also stops where its ratio would be drawn moved (a tool
-    under 180 px), so what a drag stores is what is shown.
+  - **Wide:** every tile side by side. A drag works on what is drawn: at
+    pointerdown on any divider (and on a double-click) the tree as drawn,
+    fitted splits included, is written as the stored tree (the one place a
+    drawn ratio is stored; it is saved when the drag ends), so the drag
+    starts where the user sees it. The dragged divider then follows the
+    pointer and no other divider moves; it stops, at the edge however fast
+    the pointer goes, where the tools would tuck away (a chat under 380 px
+    beside the tools, a tool tile under 200 x 180 px) or where any split
+    would be drawn otherwise than stored (`tileTreeShownAsStored`), so on
+    release what is stored is what is shown. A double-click sets 50/50 when
+    a drag could go there and otherwise leaves the split as drawn.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with
     the window; no split is pinned in pixels. A layout whose tools no longer
     fit on a smaller screen tucks the tools away: it never hides or squeezes a
