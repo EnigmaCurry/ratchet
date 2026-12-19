@@ -154,42 +154,95 @@ export function missingViewNames(root, podId, viewNames) {
   return out;
 }
 
-// A balanced group of new Webview leaves for `podId`, one per name: stacked
-// (`dir` "vertical") or side by side, each split's ratio its share of the
-// leaves, so every tile gets about the same size.
-function webviewLeafGroup(podId, names, dir) {
-  if (names.length === 0) return null;
-  if (names.length === 1) return createToolTileLeaf("webview", podId, { view: names[0] });
-  const half = Math.ceil(names.length / 2);
+// A balanced split of `nodes` in direction `dir`, each split's ratio its share
+// of the nodes, so each gets about the same size.
+function balancedSplit(nodes, dir) {
+  if (nodes.length === 0) return null;
+  if (nodes.length === 1) return nodes[0];
+  const half = Math.ceil(nodes.length / 2);
   return {
     type: "split",
     id: nextTileNodeId("split"),
     dir,
-    ratio: clampTileRatio(half / names.length),
-    a: webviewLeafGroup(podId, names.slice(0, half), dir),
-    b: webviewLeafGroup(podId, names.slice(half), dir),
+    ratio: clampTileRatio(half / nodes.length),
+    a: balancedSplit(nodes.slice(0, half), dir),
+    b: balancedSplit(nodes.slice(half), dir),
   };
+}
+
+// The columns for `n` tiles in a box `w` x `h` px (resizers of TILE_RESIZER_PX
+// between them): the count that keeps the smallest tile largest against a
+// 4:3 page (320 x 240), so a few views fill the box in a grid rather than in
+// slivers. Rows follow (ceil(n / cols)).
+export function restoreGridColumns(n, w, h) {
+  if (!(n > 1)) return 1;
+  const W = Number(w) > 0 ? Number(w) : 0;
+  const H = Number(h) > 0 ? Number(h) : 0;
+  if (!W || !H) return 1;
+  let best = 1;
+  let bestScore = -Infinity;
+  for (let cols = 1; cols <= n; cols++) {
+    const rows = Math.ceil(n / cols);
+    const tw = (W - (cols - 1) * TILE_RESIZER_PX) / cols;
+    const th = (H - (rows - 1) * TILE_RESIZER_PX) / rows;
+    const score = Math.min(tw / 320, th / 240);
+    if (score > bestScore + 1e-9) {
+      bestScore = score;
+      best = cols;
+    }
+  }
+  return best;
+}
+
+// The group of new Webview leaves for `podId`, one per name, as rows of
+// `cols` (the rows stacked, each row's tiles side by side; balanced splits).
+function webviewLeafGrid(podId, names, cols) {
+  const leaves = names.map((n) => createToolTileLeaf("webview", podId, { view: n }));
+  const c = Math.max(1, Math.min(cols, leaves.length));
+  const rows = [];
+  for (let i = 0; i < leaves.length; i += c) rows.push(balancedSplit(leaves.slice(i, i + c), "horizontal"));
+  return balancedSplit(rows, "vertical");
 }
 
 // "Restore views": adds a Webview tile for every name of `viewNames` that has
 // none for `podId` (missingViewNames), as one group beside `anchorTileId` (on
-// `zone` "right", stacked, or "bottom", side by side; the group takes half of
-// the anchor's place). With no anchor in the tree the group is the whole tree
-// (or goes beside it). Returns { root, added: [leaf ids], changed }.
-export function restoreViewTiles(root, anchorTileId, podId, viewNames, zone = "right") {
+// `zone` "right" or "bottom"). `box` ({ width, height } px), the anchor's size
+// on screen, lays the group out: a chat anchor keeps at least
+// MIN_CHAT_TILE_BESIDE_TOOLS_PX when the group can still have MIN_TOOL_TILE_PX
+// beside it (else each takes half), and the group is a grid fitted to its
+// share (restoreGridColumns). Without a box the group takes half the anchor's
+// place, in one column on the right or one row below. With no anchor in the
+// tree the group is the whole tree (or goes beside it). The tools' floors
+// (tileLayoutMode) tuck a group too big for the window behind the switcher.
+// Returns { root, added: [leaf ids], changed }.
+export function restoreViewTiles(root, anchorTileId, podId, viewNames, zone = "right", box = null) {
   const names = podId ? missingViewNames(root, podId, viewNames) : [];
   if (names.length === 0) return { root, added: [], changed: false };
-  const group = webviewLeafGroup(podId, names, zone === "bottom" ? "horizontal" : "vertical");
+  const anchor = root ? findTileLeafById(root, anchorTileId) : null;
+  const side = zone !== "bottom";
+  const bw = box && Number(box.width) > 0 ? Number(box.width) : 0;
+  const bh = box && Number(box.height) > 0 ? Number(box.height) : 0;
+  let ratio = 0.5;
+  if (side && anchor && isChatTileLeaf(anchor) && bw) {
+    const avail = bw - TILE_RESIZER_PX;
+    const keep = (MIN_CHAT_TILE_BESIDE_TOOLS_PX + 0.5) / avail;
+    if (keep > 0.5 && avail * (1 - keep) >= MIN_TOOL_TILE_PX) ratio = clampTileRatio(keep);
+  }
+  let cols;
+  if (bw && bh) {
+    const gw = side ? (bw - TILE_RESIZER_PX) * (1 - ratio) : bw;
+    const gh = side ? bh : (bh - TILE_RESIZER_PX) * (1 - ratio);
+    cols = restoreGridColumns(names.length, gw, gh);
+  } else cols = side ? 1 : names.length;
+  const group = webviewLeafGrid(podId, names, cols);
   const added = collectTileLeaves(group).map((l) => l.id);
   if (!root) return { root: group, added, changed: true };
-  const anchor = findTileLeafById(root, anchorTileId);
-  const target = anchor ? anchor.id : "";
-  const dir = zone === "bottom" ? "vertical" : "horizontal";
-  if (!target) {
+  const dir = side ? "horizontal" : "vertical";
+  if (!anchor) {
     return { root: { type: "split", id: nextTileNodeId("split"), dir, ratio: 0.5, a: root, b: group }, added, changed: true };
   }
-  const splitNode = { type: "split", id: nextTileNodeId("split"), dir, ratio: 0.5, a: anchor, b: group };
-  return { root: replaceTileNodeById(root, target, splitNode), added, changed: true };
+  const splitNode = { type: "split", id: nextTileNodeId("split"), dir, ratio, a: anchor, b: group };
+  return { root: replaceTileNodeById(root, anchor.id, splitNode), added, changed: true };
 }
 
 // A terminal tile's tmux view id: the tile id itself when it is a valid view id

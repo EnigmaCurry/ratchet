@@ -673,3 +673,100 @@ test("missing views across several trees: open in any of them is open", () => {
   assert.deepEqual(T.missingViewNames([a, null, w("w3", "api", "p2")], "p1", names), ["docs", "api"], "another Pod's tile does not count");
   assert.deepEqual(T.missingViewNames([], "p1", names), names);
 });
+
+// The height floor: a tool tile under MIN_TOOL_TILE_HEIGHT_PX (title bar
+// included) tucks the tools as a too narrow one does; chats keep their rules.
+test("tools tuck away where a tool tile would be under the height floor", () => {
+  const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
+  const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p" });
+  const split = (id, dir, ratio, a, b) => ({ type: "split", id, dir, ratio, a, b });
+  assert.equal(T.MIN_TOOL_TILE_HEIGHT_PX, 180);
+  assert.equal(T.workspaceGridHeightPx(900), 848);
+  assert.equal(T.workspaceGridHeightPx(10), 0);
+  // A balanced stack of n tools beside a chat.
+  const stack = (n, i = 0) => (n === 1 ? tool("t" + i, ["terminal", "files", "preview"][i % 3]) : split("s" + i + "-" + n, "vertical", Math.ceil(n / 2) / n, stack(Math.ceil(n / 2), i), stack(Math.floor(n / 2), i + Math.ceil(n / 2))));
+  const beside = (n) => split("o", "horizontal", 0.6, chat("a"), stack(n));
+  // The usual layouts stay as on master: one or two tools, at every common size.
+  for (const [w, h] of [[1280, 720], [1366, 768], [1440, 900], [1920, 1080]]) {
+    for (const n of [1, 2, 3]) {
+      assert.equal(T.tileLayoutMode(beside(n), w, false, h), T.tileLayoutMode(beside(n), w, false), `${n} tools at ${w}x${h}`);
+    }
+  }
+  // Heights: two stacked at 720 are 331 px each; three, 219/219/219 or so.
+  const two = [...T.toolTileHeightsPx(stack(2), T.workspaceGridHeightPx(720), T.TILE_RESIZER_PX).values()];
+  assert.deepEqual(two.map(Math.round), [331, 331]);
+  // Four stacked: 165 px at 720 (tucked), 207 px at 900 (wide).
+  assert.equal(T.tileLayoutMode(beside(4), 1440, false, 720), "tucked");
+  assert.equal(T.tileLayoutMode(beside(4), 1440, false, 900), "wide");
+  // The edge, with half a pixel of slack: two stacked need a grid of 365 px.
+  assert.equal(T.toolTilesTooShort(stack(2), 365), false, "179.5 px each");
+  assert.equal(T.toolTilesTooShort(stack(2), 364), true, "179 px each");
+  assert.equal(T.toolTilesTooShort(stack(1), 180), false);
+  assert.equal(T.toolTilesTooShort(stack(1), 179), true);
+  // Side by side tools have the grid's height; a chat stacked over a tool shares it.
+  assert.equal(T.toolTilesTooShort(split("h", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 200), false);
+  const chatOverTool = split("v", "vertical", 0.8, chat("a"), tool("f", "files"));
+  assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 900), "tucked", "Files 168 px under the chat");
+  assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 1080), "wide", "Files 204 px");
+  // Chats have no height floor: a short chat beside tall tools is no reason.
+  const shortChats = split("o", "horizontal", 0.5, split("c", "vertical", 0.1, chat("a"), chat("b")), tool("f", "files"));
+  assert.equal(T.tileLayoutMode(shortChats, 1440, false, 720), "wide");
+  // Without a height only widths decide, as before; a grid of only tools tucks too.
+  assert.equal(T.tileLayoutMode(beside(8), 1440, false), "wide");
+  assert.equal(T.tileLayoutMode(beside(8), 1440, false, 900), "tucked");
+  assert.equal(T.tileLayoutMode(stack(8), 1440, false, 900), "tucked", "only tools, 101 px each");
+  assert.equal(T.tileLayoutMode(stack(2), 1440, false, 900), "wide");
+  // Narrow windows stay narrow whatever the height.
+  assert.equal(T.tileLayoutMode(beside(8), 700, false, 900), "narrow");
+});
+
+test("a Restore fits a few views in a grid of usable tiles beside the chat, and a big one tucks", () => {
+  // 1440x900 with the left sidebar open: the grid is 1152 x 848; one chat fills it.
+  const vw = 1440, vh = 900;
+  const shell = T.workspaceShellPx(vw, true), gh = T.workspaceGridHeightPx(vh);
+  const names = Array.from({ length: 32 }, (_, i) => "v" + i);
+  const tileBoxes = (root) => {
+    const w = T.toolTileWidthsPx(root, shell, T.TILE_RESIZER_PX), h = T.toolTileHeightsPx(root, gh, T.TILE_RESIZER_PX);
+    return [...w.keys()].map((id) => [w.get(id), h.get(id)]);
+  };
+  for (const n of [1, 2, 3, 4]) {
+    const res = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", names.slice(0, n), "right", { width: shell, height: gh });
+    assert.equal(T.tileLayoutMode(res.root, vw, true, vh), "wide", n + " views stay shown");
+    const chatW = T.chatTileWidthsPx(res.root, shell, T.TILE_RESIZER_PX).get("c");
+    assert.ok(chatW >= 380, "the chat keeps 380 px: " + chatW);
+    for (const [w, h] of tileBoxes(res.root)) assert.ok(w >= 280 && h >= 270, `${n} views: a tile of ${Math.round(w)} x ${Math.round(h)}`);
+  }
+  // Four views make a 2 x 2 grid, not a column of four.
+  const four = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", names.slice(0, 4), "right", { width: shell, height: gh });
+  assert.equal(four.root.b.dir, "vertical");
+  assert.equal(four.root.b.a.dir, "horizontal");
+  assert.equal(T.restoreGridColumns(4, 573, 848), 2);
+  assert.equal(T.restoreGridColumns(2, 573, 848), 1, "two stack in a tall box");
+  assert.equal(T.restoreGridColumns(2, 1152, 421), 2, "and sit side by side in a wide one");
+  assert.equal(T.restoreGridColumns(1, 10, 10), 1);
+  assert.equal(T.restoreGridColumns(5, 0, 0), 1, "no box: one column");
+  // A narrow chat gives up only what keeps it at 380 px.
+  const narrow = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", ["a"], "right", { width: 700, height: 848 });
+  assert.ok(Math.abs(narrow.root.ratio - 380.5 / 694) < 1e-9, "ratio " + narrow.root.ratio);
+  const mid = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", ["a"], "right", { width: 900, height: 848 });
+  assert.equal(mid.root.ratio, 0.5, "half already leaves the chat 447 px");
+  const wide = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", ["a"], "right", { width: 1600, height: 848 });
+  assert.equal(wide.root.ratio, 0.5, "a wide chat shares half");
+  const tooNarrow = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", ["a"], "right", { width: 500, height: 848 });
+  assert.equal(tooNarrow.root.ratio, 0.5, "no room for both: half each (the floors tuck)");
+  // 32 views: too many for the window; the floors tuck them behind the switcher.
+  const many = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", names, "right", { width: shell, height: gh });
+  assert.equal(many.added.length, 32);
+  assert.equal(T.tileLayoutMode(many.root, vw, true, vh), "tucked");
+  assert.equal(T.tileLayoutMode(many.root, 2560, false, 1440), "tucked", "even on a big screen");
+  // Wherever a Restore is shown side by side, no tool tile is under a floor.
+  for (let n = 1; n <= 32; n++) {
+    for (const [w, h] of [[1280, 720], [1440, 900], [1920, 1080], [2560, 1440]]) {
+      const s = T.workspaceShellPx(w, false), g = T.workspaceGridHeightPx(h);
+      const r = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", names.slice(0, n), "right", { width: s, height: g });
+      if (T.tileLayoutMode(r.root, w, false, h) !== "wide") continue;
+      const ws = T.toolTileWidthsPx(r.root, s, T.TILE_RESIZER_PX), hs = T.toolTileHeightsPx(r.root, g, T.TILE_RESIZER_PX);
+      for (const id of ws.keys()) assert.ok(ws.get(id) >= 199.5 && hs.get(id) >= 179.5, `${n} at ${w}x${h}: ${ws.get(id)} x ${hs.get(id)}`);
+    }
+  }
+});

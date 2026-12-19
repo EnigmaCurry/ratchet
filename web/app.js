@@ -9921,7 +9921,10 @@ function restorePodViews(podId) {
   const anchorEl = anchor ? getTileElById(anchor.id) : null;
   const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
   const zone = rect && rect.height > rect.width ? "bottom" : "right";
-  const res = restoreViewTiles(root, anchor ? anchor.id : "", podId, names, zone);
+  // The anchor's size lays the group out as a grid (restoreViewTiles); a group
+  // too big for the window tucks behind the switcher (the tools' floors).
+  const box = rect ? { width: rect.width, height: rect.height } : null;
+  const res = restoreViewTiles(root, anchor ? anchor.id : "", podId, names, zone, box);
   if (!res.changed) return [];
   state.tileRoot = res.root;
   state.focusedToolTileId = res.added[0];

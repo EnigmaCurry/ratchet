@@ -1062,7 +1062,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   workspace (its tooltip says how many). The Pod's menu has **Restore views
   (N)** while the shown workspace lacks a tile for some of them: it adds one
   for each view missing **from the shown workspace** beside the focused tile
-  and keeps the ones already open, so one view may be open in two workspaces
+  (as one group: a grid whose column count gives each tile the most room
+  for its share of the focused tile's box, beside a chat at half of it, or
+  as much as leaves the chat 380 px; so two to four views on a 1440x900
+  window each get at least 280 x 270 px and the chat keeps its width; a
+  group too big for the window tucks behind the switcher by the floors
+  above, where one tool tile is shown at a time, so 32 restored views hold
+  one preview session at most) and keeps the ones already open, so one view may be open in two workspaces
   by the user's choice (never twice in one: one tile per view per Pod per
   workspace, as for Preview); N is that number, and with none the entry is
   hidden. The dot follows a switch, a workspace closed here or in another
