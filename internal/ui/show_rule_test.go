@@ -186,6 +186,13 @@ calls.length = 0;
 showFile("b4", "p3", "/workspace/s");
 assert.equal(opens().length, 0);
 assert.equal(dot("b4"), null);
+// A dot left from before its Pod was locked asks to unlock, adds no tile.
+sb.state.botToolDots.set("b4", { kind: "files", podId: "p3", tileId: "", path: "/workspace/s" });
+calls.length = 0;
+run('openBotToolDot("b4")');
+assert.deepEqual(calls.filter((c) => c[0] === "unlock"), [["unlock", "p3"]]);
+assert.equal(leaves("files").filter((l) => l.includes(":p3:")).length, 0, "no tile for a locked Pod");
+assert.equal(opens().length, 0);
 
 // 7. Preview: an existing tile takes it; else a new one beside the chat,
 // claimed, placed under the show flag (no auto-load of the old port).
