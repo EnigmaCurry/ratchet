@@ -47,6 +47,7 @@ func TestBotShowRuleVM(t *testing.T) {
 		slice("function focusToolTile(tileId)", "// ---- Narrow windows and phones"),
 		slice("// The tool tile a narrow window shows now", "const TOOL_TILE_SWITCHER_ICONS"),
 		slice("function filesTilesOfPod(podId)", "// Opens a file or folder in a Files tile"),
+		slice("// The Pod's Preview tile (\"\" when it has none)", "// Adds a Preview tile for podId to the grid"),
 		slice("function handleShowFileEvent(ev) {", "// ---------------------------------------------------------------------------\n// Workspace drag-out"),
 	}, "\n")
 	script := `
@@ -103,11 +104,13 @@ const sb = {
     return filesViews.get(k);
   },
   openWorkspaceTarget: (podId, path, o) => calls.push(["open", podId, path, o.view.viewId, o.startLine, o.reveal || false]),
+  // As in the app: only a Preview tile in the page (on screen) shows a Pod.
   podPreviewOwnerView: (podId) => {
+    const onScreen = new Set(sb.getVisibleTileLeaves().map((l) => l.id));
     const c = sb.podPreviewClaims.get(podId);
-    if (c && sb.findTileLeafById(sb.state.tileRoot, c)) return c;
-    const l = sb.collectToolTileLeaves(sb.state.tileRoot, "preview").find((x) => sb.toolTilePodId(x) === podId);
-    return l ? l.id : "sidebar";
+    if (c && onScreen.has(c) && sb.findTileLeafById(sb.state.tileRoot, c)) return c;
+    const l = sb.collectToolTileLeaves(sb.state.tileRoot, "preview").find((x) => onScreen.has(x.id) && sb.toolTilePodId(x) === podId);
+    return l ? l.id : "";
   },
   applyShowPreviewPayload: (pv, podId, p) => calls.push(["preview", pv.id, podId, p.port]),
 };
@@ -187,7 +190,6 @@ assert.equal(dot("b4"), null);
 // 7. Preview: an existing tile takes it; else a new one beside the chat,
 // claimed, placed under the show flag (no auto-load of the old port).
 sb.state.focusedToolTileId = "";
-sb.podPreviewCtrls.set("sidebar", { id: "sidebar" });
 calls.length = 0;
 run("routeBotShow")("preview", "p2", "b2", { port: 5173 });
 const pv = leaves("preview");
@@ -238,6 +240,25 @@ showFile("b1", "p1", "/workspace/q.go");
 assert.equal(opens()[0][3], nid, "the Pod's tile is loaded");
 assert.equal(dot("b1"), "files:p1:" + nid);
 assert.equal(sb.state.narrowTileId, "");
+
+// 9. Narrow, Preview: the Pod's Preview tile is out of sight. No second tile
+// is added; it is not loaded while hidden; the dot shows it, then loads it once.
+sb.state.botToolDots.clear();
+sb.state.tileRoot = { type: "split", id: "sn", dir: "vertical", ratio: 0.5,
+  a: { type: "leaf", id: "c1", botId: "b1", podId: "p1" },
+  b: { type: "leaf", id: "pvn", kind: "preview", podId: "p1" } };
+sb.podPreviewClaims.clear();
+sb.podPreviewCtrls.set("pvn", { id: "pvn" });
+calls.length = 0;
+run("routeBotShow")("preview", "p1", "b1", { port: 3001 });
+assert.equal(leaves("preview").length, 1, "no second Preview tile for the Pod");
+assert.ok(!calls.some((c) => c[0] === "renderMain"), "the existing tile is used, nothing is placed");
+assert.equal(calls.filter((c) => c[0] === "preview").length, 0, "a hidden Preview tile is not loaded");
+assert.equal(dot("b1"), "preview:p1:pvn");
+assert.equal(sb.state.narrowTileId, "");
+run('openBotToolDot("b1")');
+assert.equal(sb.state.narrowTileId, "pvn", "the dot shows the Preview tile");
+assert.deepEqual(calls.filter((c) => c[0] === "preview"), [["preview", "pvn", "p1", 3001]], "then loads the show into it, once");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

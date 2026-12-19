@@ -153,6 +153,8 @@ const sb = {
     body: { classes: new Set(), classList: { toggle(c, on) { on ? sb.document.body.classes.add(c) : sb.document.body.classes.delete(c); }, contains: (c) => sb.document.body.classes.has(c) } },
   },
   computeChatTilingCollapsed: () => sb.narrow,
+  // Every tile in the tree is on screen (a wide grid) unless its host left the page.
+  getVisibleTileLeaves: () => run("collectTileLeaves")(sb.state.tileRoot).filter((l) => !mounted.has(l.id) || mounted.get(l.id).host.isConnected),
   placeToolTileBeside: (anchor, kind, podId) => { calls.placed.push(kind + ":" + podId); return "N"; },
   syncTileFocusClasses() { calls.focus++; },
   focusToolTile() {},

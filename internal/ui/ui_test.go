@@ -788,6 +788,7 @@ vm.runInContext([
   "function podPreviewOwnerView(podId) { return previewTilePods.includes(podId) ? 'tile-pv' : ''; }",
   "function placeToolTileBeside(anchorId, kind, podId, opts) { previewTileOpens.push([anchorId, kind, podId, opts.show, opts.focus].join(':')); previewTilePods.push(podId); podPreviewCtrls.set('tile-pv', __pv); return 'tile-pv'; }",
   "function openPreviewTileForPod(podId) { return placeToolTileBeside('', 'preview', podId, {}); }",
+  "function previewTileOfPod(podId) { return previewTilePods.includes(podId) ? 'tile-pv' : ''; }",
   "function revealToolTile() {}",
   "function findTileLeafById(root, id) { return id === 'tile-pv' && previewTilePods.length ? { id } : null; }",
   "function findTileLeafByBotId(root, botId) { return botId === 'bot-1' ? { id: 'chat-1' } : null; }",

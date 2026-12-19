@@ -8617,6 +8617,20 @@ function showPodPreviewHere(viewId, podId) {
   renderMain({ scroll: "keep" });
 }
 
+// The Pod's Preview tile ("" when it has none): the one showing its preview,
+// else one pinned to it, else one following the focused chat onto it. Tiles
+// out of sight (a narrow window) count too.
+function previewTileOfPod(podId) {
+  const owner = podPreviewOwnerView(podId);
+  const leaves = collectToolTileLeaves(state.tileRoot, "preview");
+  const leaf =
+    (owner && leaves.find((l) => l.id === owner)) ||
+    leaves.find((l) => !l.follow && l.podId === podId) ||
+    leaves.find((l) => toolTilePodId(l) === podId) ||
+    null;
+  return leaf ? leaf.id : "";
+}
+
 // Adds a Preview tile for podId to the grid, beside the focused tile; a Pod
 // has at most one, so when it has one already that tile takes the focus. The
 // Pod's preview moves into the tile.
@@ -8627,15 +8641,8 @@ function openPreviewTileForPod(podId, opts = {}) {
     openUnlockPodModal(pod.id);
     return "";
   }
-  // The tile showing the Pod's preview, else one pinned to it, else one
-  // following it now.
-  const owner = podPreviewOwnerView(pod.id);
-  const leaves = collectToolTileLeaves(state.tileRoot, "preview");
-  const existing =
-    (owner && leaves.find((l) => l.id === owner)) ||
-    leaves.find((l) => !l.follow && l.podId === pod.id) ||
-    leaves.find((l) => toolTilePodId(l) === pod.id) ||
-    null;
+  const existingId = previewTileOfPod(pod.id);
+  const existing = existingId ? findTileLeafById(state.tileRoot, existingId) : null;
   if (existing) {
     podPreviewClaims.set(pod.id, existing.id);
     state.focusedToolTileId = existing.id;
@@ -24253,10 +24260,7 @@ function botShowTileId(kind, podId) {
     const leaf = filesTilesOfPod(podId)[0];
     return leaf ? leaf.id : "";
   }
-  if (kind === "preview") {
-    const owner = podPreviewOwnerView(podId);
-    return owner && findTileLeafById(state.tileRoot, owner) ? owner : "";
-  }
+  if (kind === "preview") return previewTileOfPod(podId);
   return "";
 }
 
@@ -24264,7 +24268,9 @@ function isToolTileOnScreen(tileId) {
   return getVisibleTileLeaves().some((l) => l.id === tileId);
 }
 
-// Loads a show into a tile of its kind.
+// Loads a show into a tile of its kind. False when it is left for the dot: a
+// Preview tile out of sight holds no page to load it into (it is loaded when
+// the dot shows the tile).
 function applyBotShow(kind, podId, tileId, target) {
   if (kind === "files") {
     openWorkspaceTarget(podId, target.path, {
@@ -24274,10 +24280,15 @@ function applyBotShow(kind, podId, tileId, target) {
       isDir: target.isDir,
       view: getFilesView(tileId, podId),
     });
-  } else if (kind === "preview") {
-    const pv = podPreviewCtrls.get(tileId);
-    if (pv) applyShowPreviewPayload(pv, podId, target);
+    return true;
   }
+  if (kind === "preview") {
+    const pv = podPreviewCtrls.get(tileId);
+    if (!pv || !isToolTileOnScreen(tileId)) return false;
+    applyShowPreviewPayload(pv, podId, target);
+    return true;
+  }
+  return false;
 }
 
 // Adds a tile of `kind` pinned to podId beside anchorId for a show (the Pod's
@@ -24299,16 +24310,16 @@ function addToolTileForShow(kind, podId, anchorId, opts = {}) {
 function routeBotShow(kind, podId, botId, target) {
   const existing = botShowTileId(kind, podId);
   if (existing) {
-    applyBotShow(kind, podId, existing, target);
-    if (botId && !isToolTileOnScreen(existing)) setBotToolDot(botId, { kind, podId, target, tileId: existing });
+    const applied = applyBotShow(kind, podId, existing, target);
+    if (botId && !isToolTileOnScreen(existing)) setBotToolDot(botId, { kind, podId, target, tileId: existing, applied });
     return;
   }
   const chatLeaf = botId ? findTileLeafByBotId(state.tileRoot, botId) : null;
   if (chatLeaf && isBotVisibleInTiles(botId)) {
     const id = addToolTileForShow(kind, podId, chatLeaf.id, { show: false, focus: false });
     if (id) {
-      applyBotShow(kind, podId, id, target);
-      if (!isToolTileOnScreen(id)) setBotToolDot(botId, { kind, podId, target, tileId: id });
+      const applied = applyBotShow(kind, podId, id, target);
+      if (!isToolTileOnScreen(id)) setBotToolDot(botId, { kind, podId, target, tileId: id, applied });
       return;
     }
   }
@@ -24353,6 +24364,7 @@ function openBotToolDot(botId) {
     return;
   }
   let tileId = dot.tileId && findTileLeafById(state.tileRoot, dot.tileId) ? dot.tileId : "";
+  let applied = Boolean(tileId && dot.applied);
   if (!tileId) {
     tileId = botShowTileId(dot.kind, dot.podId);
     if (!tileId) {
@@ -24363,10 +24375,12 @@ function openBotToolDot(botId) {
       refreshBotToolDot(botId);
       return;
     }
-    applyBotShow(dot.kind, dot.podId, tileId, dot.target);
+    applied = false;
   }
   refreshBotToolDot(botId);
+  // Shown first, so a Preview tile has its page to load the show into.
   revealToolTile(tileId);
+  if (!applied) applyBotShow(dot.kind, dot.podId, tileId, dot.target);
 }
 
 // ---------------------------------------------------------------------------
