@@ -339,10 +339,11 @@ func ParseContext(ctx context.Context, data []byte) (Config, error) {
 		err     error
 	}
 	done := make(chan result, 1)
+	decode := decodeFile
 	go func() {
 		defer func() { <-parseSem }()
 		var r result
-		r.unknown, r.err = decodeFile(data, &r.raw)
+		r.unknown, r.err = decode(data, &r.raw)
 		done <- r
 	}()
 	var res result

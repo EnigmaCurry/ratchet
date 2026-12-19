@@ -89,6 +89,12 @@ func hostileInputs() map[string]string {
 // Parse (line limits, then the decoder) and through the decoder alone (the
 // second wall: the line limits must not be the only defence).
 func TestParseBounded(t *testing.T) {
+	limit := raceSlowdown * 500 * time.Millisecond
+	if raceSlowdown > 1 {
+		old := parseTimeout
+		parseTimeout = raceSlowdown * old
+		defer func() { parseTimeout = old }()
+	}
 	for name, in := range hostileInputs() {
 		if len(in) > MaxFileBytes {
 			in = in[:MaxFileBytes]
@@ -103,11 +109,11 @@ func TestParseBounded(t *testing.T) {
 		} else if errors.Is(err, ErrParseBusy) {
 			t.Errorf("%s: timed out", name)
 		}
-		if d > 500*time.Millisecond || alloc > 64<<20 {
-			t.Errorf("%s: parse %v and %d bytes (limit 500 ms, 64 MiB)", name, d, alloc)
+		if d > limit || alloc > 64<<20 {
+			t.Errorf("%s: parse %v and %d bytes (limit %v, 64 MiB)", name, d, alloc, limit)
 		}
-		if dd > 500*time.Millisecond || dalloc > 64<<20 {
-			t.Errorf("%s: decode alone %v and %d bytes (limit 500 ms, 64 MiB)", name, dd, dalloc)
+		if dd > limit || dalloc > 64<<20 {
+			t.Errorf("%s: decode alone %v and %d bytes (limit %v, 64 MiB)", name, dd, dalloc, limit)
 		}
 	}
 }
@@ -234,7 +240,7 @@ func FuzzParse(f *testing.F) {
 		cfg, err := Parse(data)
 		d := time.Since(start)
 		runtime.ReadMemStats(&ms)
-		if d > 500*time.Millisecond || ms.TotalAlloc-a0 > 64<<20 {
+		if d > raceSlowdown*500*time.Millisecond || ms.TotalAlloc-a0 > 64<<20 {
 			t.Fatalf("parse took %v and %d bytes", d, ms.TotalAlloc-a0)
 		}
 		if err != nil && (len(cfg.Services) != 0 || len(cfg.Views) != 0) {
