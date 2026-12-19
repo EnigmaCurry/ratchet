@@ -256,6 +256,26 @@ assert.equal(run("findTileSplitById(state.tileRoot, 'w')").ratio, 0.5);
 assert.equal(ratioSyncs.length, 1);
 assert.ok(Math.abs(run("findTileSplitById")(ratioSyncs[0], "v").ratio - (1 - 180 / 1022)) < 1e-9, "the other strip is drawn at its floor, not at its stored 0.85");
 assert.equal(run("findTileSplitById(state.tileRoot, 'v')").ratio, 0.85, "and stays stored as it was");
+
+// Dragging a parent split draws the fitted child as it moves: X (terminal
+// over Y, Files over a terminal at 0.85) dragged from 0.5 to 0.55 at
+// 1920x1080 leaves Y 459 px; its terminal is drawn at 180 px mid-drag, not at
+// the ratio fitted for Y's old height (or its stored 0.85).
+sb.state.tileRoot = split("X", "vertical", 0.5, tool("T1", "terminal"), split("Y", "vertical", 0.85, tool("T2", "files"), tool("T3", "terminal")));
+assert.equal(at(1920, true), "wide");
+handle.dataset.resizerSplitId = "X";
+handle.parentElement = vsplit;
+ratioSyncs.length = 0;
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+fire("window", "pointermove", { clientX: 0, clientY: 3 + 0.55 * 1022 });
+const xr = run("findTileSplitById(state.tileRoot, 'X')").ratio;
+assert.ok(Math.abs(xr - 0.55) < 1e-9, "X follows the pointer: " + xr);
+assert.ok(ratioSyncs.length >= 1, "the tree is drawn again mid-drag");
+const yDrawn = run("findTileSplitById")(ratioSyncs[ratioSyncs.length - 1], "Y");
+const yAvail = 1022 * 0.45 - 6;
+assert.ok(Math.abs(yAvail * (1 - yDrawn.ratio) - 180) < 1e-6, "the terminal at its floor mid-drag: " + yAvail * (1 - yDrawn.ratio));
+assert.equal(run("findTileSplitById(state.tileRoot, 'Y')").ratio, 0.85, "Y's stored ratio stays");
+fire("window", "pointerup", {});
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

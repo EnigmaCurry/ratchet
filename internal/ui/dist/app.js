@@ -28004,6 +28004,10 @@ function setupChatTileResizers() {
     const branchB = splitEl.children[2];
     if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
     if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+    // Every tile side by side, the splits inside the dragged one are drawn
+    // fitted as it moves (fitTileTreeHeights), so a stacked tool it squeezes
+    // keeps its floor under the pointer, not only once it is let go.
+    if (state.tileMode === "wide") syncSplitRatiosInPlace(mainEl, tiledRootNode());
   });
 
   const endDrag = () => {
