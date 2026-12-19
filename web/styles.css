@@ -7409,3 +7409,75 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .pod-firewall-error[hidden] {
   display: none !important;
 }
+
+/* ---------------------------------------------------- Webview tiles (§9) */
+/* A Webview tile is a Preview view with no toolbar: the page fills the tile. */
+.webview-tile-host .pod-preview-head { display: none; }
+.webview-off .term-off-icon { font-family: inherit; }
+.webview-off .term-off-desc.muted { color: var(--text-faint); }
+
+/* A Pod row's dot: configured views with no tile ("Restore views" in its menu). */
+.pod-views-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 50%;
+  background: var(--accent, #39c5cf);
+  box-shadow: 0 0 6px rgba(57, 197, 207, 0.6);
+}
+.pod-views-dot[hidden] { display: none; }
+
+/* The Pod's services panel, in the Container tab beside the volume usage. */
+.pod-services-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.pod-services-panel:empty { display: none; }
+.pod-services-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }
+.pod-services-head-actions { display: flex; align-items: center; gap: 6px; }
+.pod-services-head-actions .icon-btn { padding: 0 6px; }
+.pod-services-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pod-services-table th {
+  text-align: left;
+  color: var(--text-faint);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.pod-services-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.pod-service-actions { display: flex; gap: 4px; justify-content: flex-end; flex-wrap: wrap; }
+.pod-service-state { font-weight: 600; }
+.pod-service-state.state-running { color: #22d3a5; }
+.pod-service-state.state-starting,
+.pod-service-state.state-backoff { color: #e6b450; }
+.pod-service-state.state-failed { color: var(--danger, #f07178); }
+.pod-service-state.state-stopped,
+.pod-service-state.state-exited { color: var(--text-dim); }
+.pod-service-log,
+.pod-services-error {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.pod-services-error { color: var(--danger, #f07178); }
+.pod-services-error-note { color: var(--danger, #f07178); font-size: 12px; }
+.pod-services-views ul { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }
+.pod-services-views li { margin: 2px 0; }

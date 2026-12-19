@@ -1,0 +1,428 @@
+package ui
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// Webview tiles, "Restore views", the dot on a Pod's row and the services
+// panel, run in a VM with the real app.js code (section 9c, the Preview and
+// Webview tiles sections and the services panel) and the real tiles.js and
+// podservices.js: a view opens through the preview proxy at its own port and
+// path and keeps nothing in this browser's storage; a stopped service shows
+// Start (editor only), which calls the services API; a hidden tile lets go of
+// its ticket and keepalive; a Live Chrome view shares the Pod's Chrome with
+// the Preview tiles by "Show here" while an iframe view is left alone, and a
+// bot's show_preview never lands in a Webview tile; pod_services events keep
+// tiles live; members who are not the owner see no page, no port and no log.
+func TestWebviewTilesVM(t *testing.T) {
+	get := func(path string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	appJS := get("/app.js")
+	podservicesJS := exportKeywordRE.ReplaceAllString(get("/podservices.js"), "")
+
+	slice := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	// Wiring the VM below cannot reach.
+	for _, want := range []string{
+		`import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService } from "/podservices.js";`,
+		"case \"pod_services\":\n      handlePodServicesEvent(ev);",
+		"  syncPreviewTiles();\n  syncPodViewDots();",
+		"reconcileWebviewTileEl(tileEl, leaf, pod);",
+		"if (leaf.kind === \"webview\") return renderWebviewTileHeadHTML(leaf, pod, podName);",
+		"missing.length ? contextMenuItemHTML(`Restore views (${missing.length})`, \"restore-pod-views\"",
+		"podViewsDotHTML(pod)}",
+		"forgetPodServices(podId);",
+		"fetchMissingPodServices();",
+		"if (sseEverConnected) refreshAllPodServices();",
+		"if (prevLocked && !nowLocked) void fetchPodServices(podId);",
+		"${renderPodServicesPanel(podId)}",
+		"case \"webview-action\":\n      void runWebviewTileAction(el.dataset.tileId);",
+		"case \"restore-pod-views\":\n      restorePodViews(el.dataset.podId);",
+		"(leaf.kind !== \"preview\" && leaf.kind !== \"webview\")) continue;",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js is missing %q", want)
+		}
+	}
+	if shell := slice("function createToolTileShellEl(leaf)", "function terminalTileDotState("); !strings.Contains(shell, `webview-tile-host" data-preview-view=`) {
+		t.Error("a Webview tile's host must be a Preview host (data-preview-view) so it is disposed like one")
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for the Webview tiles VM test")
+	}
+	code := strings.Join([]string{
+		tilesScriptForVM(t),
+		podservicesJS,
+		slice("// The Pod a tool leaf shows now", "// Re-points tool tiles that follow"),
+		slice("// What a tool tile is called in its title bar", "function createToolTileShellEl(leaf)"),
+		slice("// A Webview tile's title bar:", "function updateToolTileHeadEl("),
+		slice("// 9c. Pod Preview", "function observeTerminalResize(ctrl)"),
+		slice("// ---- Preview tiles ----", "// The Preview tiles of visibleLeaves"),
+		slice("// ---- The Pod's services panel (Container tab)", "// ---------------------------------------------------------------------------\n// 9a1b."),
+	}, "\n")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const pods = [
+  { id: "p1", slug: "web", member_role: "owner" },
+  { id: "p2", slug: "shared", member_role: "editor" },
+  { id: "p3", slug: "seen", member_role: "viewer" },
+];
+const locked = new Set();
+const apiCalls = [];
+const intervals = new Map();
+let nextId = 1;
+const sockets = [];
+const calls = { renders: 0, unlock: 0, narrowShown: [], persisted: 0 };
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.closed = false; sockets.push(this); }
+  send(m) { this.sent.push(JSON.parse(m)); }
+  close() { this.readyState = 3; this.closed = true; }
+}
+FakeWS.OPEN = 1;
+class FakeRO { constructor() {} observe() {} disconnect() {} }
+const storage = new Map([["ratchet.podPreview.p1", JSON.stringify({ port: 3000, path: "/app" })]]);
+const storageWrites = [];
+function mkHost(viewId) {
+  const frame = { _src: "", contentWindow: {}, hidden: false, get src() { return this._src; }, set src(v) { this._src = v; }, getAttribute(k) { return k === "src" ? this._src || null : null; } };
+  const parts = {
+    "iframe.pod-preview-frame": frame,
+    ".pod-preview-overlay": { innerHTML: "", hidden: true },
+    ".pod-preview-bookmarks": { innerHTML: "", hidden: true, querySelector: () => null },
+    ".pod-preview-body": { dataset: {} },
+    "form.pod-preview-bar": { elements: { port: { value: "", focus() {} }, path: { value: "/" } } },
+    ".pod-preview-stage": { clientWidth: 800, clientHeight: 600, classList: { add() {}, remove() {}, toggle() {} } },
+    "canvas.pod-preview-canvas": { width: 1, height: 1, hidden: false, addEventListener() {}, getContext: () => null },
+  };
+  return {
+    dataset: { previewView: viewId }, hidden: false, isConnected: true, _html: "", built: false, frame,
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = v; this.built = v.includes("pod-preview-frame"); if (this.built) frame._src = ""; },
+    querySelector(sel) {
+      if (sel === ".pod-preview-elsewhere") return this._html.includes("pod-preview-elsewhere") ? {} : null;
+      return this.built ? parts[sel] || null : null;
+    },
+  };
+}
+const mounted = new Map();
+const dots = [];
+const panels = [];
+const full = (over = {}) => ({
+  pod_id: "p1", container_running: true, config_path: "/workspace/etc/services.toml", config_found: true, config_known: true,
+  services: [
+    { name: "web", state: "running", port: 8000, restart: "on-failure", autostart: true, restarts: 1, last_exit_code: 143, log_path: "/workspace/var/log/services/web.log" },
+    { name: "api", state: "stopped", port: 8001, restart: "on-failure", autostart: false },
+  ],
+  views: [
+    { name: "site", title: "Site", mode: "iframe", service: "web", port: 8000, path: "/" },
+    { name: "docs", title: "Docs", mode: "iframe", service: "api", port: 8001, path: "/index.html" },
+    { name: "live", title: "Live", mode: "chrome", service: "web", port: 8000, path: "/dash" },
+  ],
+  ...over,
+});
+let servicesBody = full();
+const sb = {
+  state: { pods, tileRoot: null, focusedTileId: "c1", focusedToolTileId: "", podPreviewEnabled: true, podPreviewCdpEnabled: true, tileCollapsed: false, podServices: new Map() },
+  isPodLocked: (p) => Boolean(p && locked.has(p.id)),
+  isPodOwner: (p) => Boolean(p && p.member_role === "owner"),
+  isPodEditorOrOwner: (p) => Boolean(p && (p.member_role === "owner" || p.member_role === "editor")),
+  tileFollowPodId: () => "p1",
+  esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  escAttr: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  storageGet: (k) => storage.get(k) || null,
+  storageSet: (k, v) => { storageWrites.push(k); storage.set(k, v); },
+  toast() {},
+  setInterval: (fn) => { const id = nextId++; intervals.set(id, fn); return id; },
+  clearInterval: (id) => intervals.delete(id),
+  setTimeout: () => 0, clearTimeout() {},
+  fetch: async () => ({ ok: true }),
+  api: (url, opts) => {
+    apiCalls.push(url + (opts && opts.method ? " " + opts.method : ""));
+    if (url.endsWith("/preview")) return Promise.resolve({ enabled: true, origin_template: "https://{port}.preview.test" });
+    if (url.endsWith("/preview/sessions")) return Promise.resolve({ origin: "https://x.preview.test", url: "https://x.preview.test/enter?" + url.split("/")[3] + "&" + opts.body.port + opts.body.path });
+    if (url === "/api/pods/p1/services") return Promise.resolve(servicesBody);
+    if (url.endsWith("/services/api/start")) {
+      servicesBody = full({ services: full().services.map((s) => (s.name === "api" ? { ...s, state: "running" } : s)) });
+      return Promise.resolve(servicesBody);
+    }
+    return Promise.resolve({});
+  },
+  WebSocket: FakeWS,
+  ResizeObserver: FakeRO,
+  window: { location: { protocol: "https:", host: "app.test" }, devicePixelRatio: 1, addEventListener() {} },
+  document: {
+    activeElement: null,
+    addEventListener() {},
+    body: { classList: { toggle() {}, contains: () => false } },
+    querySelectorAll: (sel) => (sel === "[data-pod-views-dot]" ? dots : sel.startsWith("[data-pod-services-panel=") ? panels.filter((p) => sel.includes('"' + p.podId + '"')) : []),
+  },
+  CSS: { escape: (s) => s },
+  getVisibleTileLeaves: () => run("collectTileLeaves")(sb.state.tileRoot).filter((l) => !mounted.has(l.id) || mounted.get(l.id).host.isConnected),
+  placeToolTileBeside: () => "N",
+  syncTileFocusClasses() {},
+  revealToolTile() {},
+  showNarrowTile(id) { calls.narrowShown.push(id); },
+  openUnlockPodModal() { calls.unlock++; },
+  isDemoMode: () => false,
+  getTileElById: (id) => (mounted.has(id) ? mounted.get(id).el : null),
+  updateToolTileHeadEl() {},
+  persistTileLayout() { calls.persisted++; },
+  noteTileLayoutChange() {},
+  applyTileLayoutMode: () => null,
+  renderMain() {
+    calls.renders++;
+    const inTree = new Set(run("collectTileLeaves")(sb.state.tileRoot).map((l) => l.id));
+    for (const m of mounted.values()) {
+      if (!m.host.isConnected || !inTree.has(m.leaf.id)) continue;
+      const pod = pods.find((p) => p.id === run("toolTilePodId")(m.leaf)) || null;
+      if (m.leaf.kind === "webview") run("reconcileWebviewTileEl")(m.el, m.leaf, pod);
+      else run("reconcilePreviewTileEl")(m.el, m.leaf, pod);
+    }
+    run("syncPreviewTiles")();
+  },
+};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+const run = (src) => vm.runInContext(src, sb);
+const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r)); };
+const ctrl = (id) => run("podPreviewCtrls").get(id);
+const leafOf = (id) => run("findTileLeafById")(sb.state.tileRoot, id);
+const chat = { type: "leaf", id: "c1", botId: "bot1", podId: "p1" };
+function mountTile(leaf) {
+  const host = mkHost(leaf.id);
+  const el = { querySelector: (s) => (s === ".webview-tile-host" || s === ".preview-tile-host" ? host : null) };
+  mounted.set(leaf.id, { leaf, el, host });
+  return host;
+}
+const page = (host) => (host._html.match(/data-webview-page="([a-z-]+)"/) || [])[1] || (host.built ? "frame" : "");
+const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST"));
+
+(async () => {
+  sb.state.tileRoot = chat;
+  // ---- The Pod's services are read; nothing opens by itself, the dot shows.
+  await run("fetchPodServices")("p1");
+  assert.equal(run("collectTileLeaves")(sb.state.tileRoot).length, 1, "nothing opens by itself");
+  assert.deepEqual([...run("missingPodViewNames")("p1")], ["site", "docs", "live"]);
+  const dotHTML = run("podViewsDotHTML")(pods[0]);
+  assert.ok(!dotHTML.includes(" hidden"), "the dot shows: " + dotHTML);
+  assert.ok(dotHTML.includes("3 configured views not open"), dotHTML);
+  const dot = { dataset: { podViewsDot: "p1" }, hidden: true, title: "", setAttribute() {} };
+  dots.push(dot);
+  run("syncPodViewDots")();
+  assert.equal(dot.hidden, false, "the dot follows the views");
+
+  // ---- Restore views: one tile per view, beside the focused tile; a second Restore adds nothing.
+  const added = [...run("restorePodViews")("p1")];
+  assert.equal(added.length, 3);
+  const views = added.map((id) => leafOf(id));
+  assert.deepEqual(views.map((l) => l.kind + ":" + l.podId + ":" + l.view), ["webview:p1:site", "webview:p1:docs", "webview:p1:live"]);
+  assert.ok(views.every((l) => !l.follow), "Webview tiles never follow");
+  assert.equal(sb.state.focusedToolTileId, added[0]);
+  assert.ok(calls.persisted > 0, "the layout is saved");
+  assert.deepEqual([...run("missingPodViewNames")("p1")], []);
+  run("syncPodViewDots")();
+  assert.equal(dot.hidden, true, "no dot once every view has a tile");
+  assert.deepEqual([...run("restorePodViews")("p1")], [], "nothing left to restore");
+  const [W, D, L] = views;
+
+  // ---- An iframe view opens at its own port and path; nothing is kept in storage.
+  const hostW = mountTile(W);
+  const hostD = mountTile(D);
+  sb.renderMain();
+  await flush();
+  const pvW = ctrl(W.id);
+  assert.equal(pvW.podId, "p1");
+  assert.equal(pvW.webview.port, 8000);
+  assert.equal(pvW.mode, "iframe");
+  assert.equal(pvW.viewportMode, "responsive");
+  assert.ok(hostW.frame.src.endsWith("&8000/"), "the frame shows the view's port and path: " + hostW.frame.src);
+  assert.ok(pvW.keepaliveTimer, "a shown view keeps its ticket alive");
+  assert.deepEqual(storageWrites, [], "a Webview tile writes nothing to storage");
+  assert.equal(run("readPodPreviewForm")(pvW).port, 8000, "its target is the view's, not a form's");
+
+  // ---- A stopped service: the state, and Start for the owner (an editor); Start calls the API.
+  assert.equal(page(hostD), "service-down");
+  assert.ok(hostD._html.includes('data-webview-action="start-service"') && hostD._html.includes("Start api"), hostD._html);
+  assert.ok(!sessions().some((u) => u.includes("8001")), "no ticket for a view that is not running");
+  await run("runWebviewTileAction")(D.id);
+  await flush();
+  assert.ok(apiCalls.includes("/api/pods/p1/services/api/start POST"), apiCalls.join(" | "));
+  assert.ok(hostD.frame.src.endsWith("&8001/index.html"), "the started view opens: " + hostD.frame.src);
+
+  // ---- ↻ reloads the page (a new ticket) when it is live.
+  const before = sessions().length;
+  run("reloadWebviewTile")(W.id);
+  await flush();
+  assert.equal(sessions().length, before + 1, "reload mints a new ticket for the view");
+  // The overlay's "Try again" (Preview's reload) also opens the view's own target, whatever its hidden form says.
+  hostW.querySelector("form.pod-preview-bar").elements.port.value = "";
+  run("reloadPodPreview")(pvW);
+  await flush();
+  assert.equal(sessions().length, before + 2, "Try again reloads the view");
+
+  // ---- A hidden (tucked, narrow) tile lets go of its ticket and keepalive.
+  hostD.isConnected = false;
+  sb.renderMain();
+  await flush();
+  assert.equal(ctrl(D.id).podId, "", "a hidden view lets go of its Pod");
+  assert.equal(ctrl(D.id).keepaliveTimer, null, "and of its keepalive");
+  assert.equal(hostD.frame.src, "about:blank", "its frame is blank");
+  assert.ok(pvW.keepaliveTimer, "the shown view keeps its own");
+  hostD.isConnected = true;
+
+  // ---- A Live Chrome view shares the Pod's one Chrome with a Preview tile.
+  const P = { type: "leaf", id: "P", kind: "preview", podId: "p1" };
+  sb.state.tileRoot = { type: "split", id: "s0", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot, b: P };
+  mountTile(P);
+  ctrl("P") || run("getPodPreviewCtrl")("P");
+  Object.assign(ctrl("P"), { mode: "cdp", modeExplicit: true });
+  sb.renderMain();
+  await flush();
+  assert.equal(ctrl("P").podId, "p1", "the Preview tile shows p1's Chrome");
+  const hostL = mountTile(L);
+  sb.renderMain();
+  await flush();
+  assert.ok(hostL._html.includes("Live Chrome is shown in another tile") && hostL._html.includes("pod-preview-show-here"), "the view offers Show here: " + hostL._html);
+  assert.equal(ctrl(L.id).podId, "", "it holds no Chrome connection");
+  assert.equal(pvW.podId, "p1", "an iframe view is not part of the hand-over");
+  run("showPodPreviewHere")(L.id, "p1");
+  await flush();
+  const open = sockets.filter((s) => !s.closed);
+  assert.equal(open.length, 1, "never two live views of one Chrome");
+  assert.ok(open[0].url.includes("port=8000") && open[0].url.includes("path=%2Fdash"), "the view loads its own page: " + open[0].url);
+  assert.equal(ctrl("P").podId, "", "the Preview tile let go");
+  assert.equal(pvW.podId, "p1", "the iframe view is still live");
+  assert.equal(run("podPreviewHandoffs").get("p1").at, 0, "the Preview tile will load its own page, not join the view's");
+  // A bot's show_preview goes to the Preview tile, never into the Webview tile.
+  assert.equal(run("podPreviewViewForShow")("p1"), ctrl("P"), "show_preview lands in the Preview tile");
+  // "Show here" in the Preview tile: it loads its own page again rather than joining the view's.
+  run("showPodPreviewHere")("P", "p1");
+  await flush();
+  const openP = sockets.filter((s) => !s.closed);
+  assert.equal(openP.length, 1, "one live Chrome view");
+  assert.ok(openP[0].url.includes("port=3000") && openP[0].url.includes("path=%2Fapp"), "the Preview tile navigates to its own page: " + openP[0].url);
+  assert.equal(ctrl(L.id).podId, "", "the view let go");
+  assert.ok(hostL._html.includes("pod-preview-show-here"), "and offers Show here again");
+
+  // ---- pod_services events: a removed view says so (Close); a lock forgets the snapshot.
+  run("handlePodServicesEvent")({ type: "pod_services", pod_id: "p1", payload: { pod_id: "p1", container_running: true, config_known: true, services: servicesBody.services.map(({ name, state }) => ({ name, state })), views: [{ name: "site", title: "Site", mode: "iframe", service: "web" }, { name: "live", title: "Live", mode: "chrome", service: "web" }] } });
+  await flush();
+  assert.equal(page(hostD), "gone");
+  assert.ok(hostD._html.includes('data-action="close-tile"') && hostD._html.includes("no longer configured"), hostD._html);
+  assert.equal(pvW.podId, "p1", "the other views stay");
+  assert.equal(run("state").podServices.get("p1").views.find((v) => v.name === "site").port, 8000, "the owner's ports are kept from the GET");
+  run("handlePodServicesEvent")({ type: "pod_services", pod_id: "p1", payload: { pod_id: "p1", locked: true, services: [], views: [] } });
+  assert.equal(run("state").podServices.has("p1"), false, "a locked Pod's snapshot is dropped");
+  sb.renderMain();
+  await flush();
+  assert.equal(pvW.podId, "", "no page without a snapshot");
+  locked.add("p1");
+  sb.renderMain();
+  assert.equal(page(hostW), "locked");
+  assert.ok(hostW._html.includes('data-action="open-unlock-pod"'), hostW._html);
+  locked.delete("p1");
+  // An owner's event-only snapshot asks for the full one.
+  run("state").podServices.set("p1", run("normalizePodServices")({ pod_id: "p1", container_running: true, config_known: true, services: [], views: [] }));
+  apiCalls.length = 0;
+  run("handlePodServicesEvent")({ type: "pod_services", pod_id: "p1", payload: { pod_id: "p1", container_running: true, config_known: true, services: [], views: [] } });
+  assert.ok(apiCalls.includes("/api/pods/p1/services"), "the owner reads the full status: " + apiCalls.join(" | "));
+  await flush();
+
+  // ---- Members who are not the owner: no page, no port, no log; Start only for an editor.
+  const live = (podId, apiState) => ({ pod_id: podId, container_running: true, config_known: true,
+    services: [{ name: "web", state: "running" }, { name: "api", state: apiState }],
+    views: [{ name: "site", title: "Site", mode: "iframe", service: "web" }, { name: "docs", title: "Docs", mode: "iframe", service: "api" }] });
+  run("setPodServicesSnapshot")("p2", live("p2", "stopped"));
+  run("setPodServicesSnapshot")("p3", live("p3", "stopped"));
+  const E1 = run("createToolTileLeaf")("webview", "p2", { view: "site" });
+  const E2 = run("createToolTileLeaf")("webview", "p2", { view: "docs" });
+  const V2 = run("createToolTileLeaf")("webview", "p3", { view: "docs" });
+  sb.state.tileRoot = { type: "split", id: "s9", dir: "horizontal", ratio: 0.5, a: { type: "split", id: "s8", dir: "horizontal", ratio: 0.5, a: E1, b: E2 }, b: V2 };
+  mounted.clear();
+  const hE1 = mountTile(E1), hE2 = mountTile(E2), hV2 = mountTile(V2);
+  apiCalls.length = 0;
+  sb.renderMain();
+  await flush();
+  assert.equal(page(hE1), "not-owner");
+  assert.ok(!hE1.built, "no page for a non-owner");
+  assert.equal(page(hE2), "service-down");
+  assert.ok(hE2._html.includes("Start api"), "an editor may start the service");
+  assert.equal(page(hV2), "service-down");
+  assert.ok(!hV2._html.includes("webview-action") && hV2._html.includes("An editor of this Pod can start it"), hV2._html);
+  assert.ok(!apiCalls.some((u) => u.includes("/preview")), "nothing of Preview is asked for: " + apiCalls.join(" | "));
+  // The title bar: no follow switch; ↗ only for the owner with a preview domain.
+  const headOwner = run("renderWebviewTileHeadHTML")(W, pods[0], "web");
+  const headViewer = run("renderWebviewTileHeadHTML")(V2, pods[2], "seen");
+  assert.ok(headOwner.includes("webview-open-tab") && headOwner.includes("webview-reload") && headOwner.includes("close-tile"));
+  assert.ok(!headOwner.includes("tile-toggle-follow"), "a Webview tile never follows");
+  assert.ok(!headViewer.includes("webview-open-tab"), "↗ is the owner's");
+  assert.ok(headViewer.includes(">Docs<"), "the view's title names the tile");
+
+  // ---- The services panel: what each role sees and may do.
+  run("setPodServicesSnapshot")("p1", full());
+  const ownerPanel = run("podServicesPanelInnerHTML")("p1");
+  for (const want of ["8000", "on-failure (1 restart)", "code 143", "pod-service-log-toggle", 'data-op="restart"', 'data-op="start"', "pod-services-reload", ":8001/index.html"]) {
+    assert.ok(ownerPanel.includes(want), "owner panel has " + want);
+  }
+  const editorPanel = run("podServicesPanelInnerHTML")("p2");
+  assert.ok(editorPanel.includes('data-op="stop"') && editorPanel.includes('data-op="start"') && editorPanel.includes("pod-services-reload"), "an editor may act");
+  assert.ok(!editorPanel.includes("pod-service-log-toggle") && !editorPanel.includes("<th>Port</th>"), "but sees no log and no ports");
+  const viewerPanel = run("podServicesPanelInnerHTML")("p3");
+  assert.ok(!viewerPanel.includes('data-action="pod-service-action"') && !viewerPanel.includes("pod-services-reload") && !viewerPanel.includes("pod-service-log-toggle"), "a viewer only reads: " + viewerPanel);
+  assert.ok(viewerPanel.includes("Docs") && viewerPanel.includes("stopped"), "a viewer sees states and views");
+  // An invalid file: the owner reads the error, others are told only that it has one.
+  run("setPodServicesSnapshot")("p1", full({ config_error: "line 3: bad <name>", views: [], services: [] }));
+  assert.ok(run("podServicesPanelInnerHTML")("p1").includes("line 3: bad &lt;name&gt;"), "the owner reads the error, escaped");
+  run("setPodServicesSnapshot")("p3", { ...live("p3", "stopped"), config_invalid: true, views: [] });
+  const vInvalid = run("podServicesPanelInnerHTML")("p3");
+  assert.ok(vInvalid.includes("the Pod's owner sees which"), vInvalid);
+  // The panel repaints itself on a change, and an action posts the services API.
+  const panel = { podId: "p2", dataset: {}, innerHTML: "", querySelectorAll: () => [] };
+  panels.push(panel);
+  run("setPodServicesSnapshot")("p2", live("p2", "running"));
+  assert.ok(panel.innerHTML.includes('data-op="stop"'), "the panel follows the snapshot");
+  apiCalls.length = 0;
+  await run("runPodServicesAction")("p2", "api", "stop");
+  assert.deepEqual(apiCalls, ["/api/pods/p2/services/api/stop POST"]);
+  apiCalls.length = 0;
+  await run("runPodServicesAction")("p3", "api", "start");
+  assert.deepEqual(apiCalls, [], "a viewer cannot act");
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Webview tiles VM test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

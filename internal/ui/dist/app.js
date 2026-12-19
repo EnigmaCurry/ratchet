@@ -35,6 +35,9 @@ import {
   tileLayoutMode,
   workspaceShellPx,
   chatOnlyTileTree,
+  findWebviewTileLeaf,
+  missingViewNames,
+  restoreViewTiles,
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
@@ -56,6 +59,7 @@ import {
   neighborTileId,
   tileShortcutOf,
 } from "/tile-workspaces.js";
+import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService } from "/podservices.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -287,6 +291,7 @@ const state = {
   botToolDots: new Map(), // botId -> { kind, podId, target, tileId }: a file or preview a bot showed that is not on screen
   podPreviewEnabled: false, // from /api/config & /api/me: native <iframe> + standalone tab (RATCHET_PREVIEW_DOMAIN)
   podPreviewCdpEnabled: false, // from /api/config & /api/me: shared live headless Chrome CDP mode
+  podServices: new Map(), // Pod id -> services snapshot (podservices.js), from GET /services and pod_services events
   workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
   workspaceByPod: new Map(), // podId -> Files Pod cache (getWsPodCache)
   filesViews: new Map(), // viewId + podId -> Files view (getFilesView)
@@ -3303,6 +3308,7 @@ function isPodLocked(pod) {
 function purgeLockedPodClientState(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) pod.env = {};
+  forgetPodServices(podId);
   const bots = (pod && pod.bots) || [];
   const allPodEntries = [];
   for (const b of bots) {
@@ -3773,7 +3779,7 @@ function renderPodSection(pod) {
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
-        <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
+        <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>${locked || typeof podViewsDotHTML !== "function" ? "" : podViewsDotHTML(pod)}
         <span class="pod-pills">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}${podTerminalButton(pod)}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn pod-settings-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings (right-click or long-press the row for its menu: tiles, new bot, settings)" aria-label="Pod settings">⚙</button>
@@ -8743,7 +8749,16 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
 // is a Files view of its own (see "Files tiles" below).
 
 function toolTileKindLabel(kind) {
-  return kind === "terminal" ? "Terminal" : kind === "files" ? "Files" : kind === "preview" ? "Preview" : "Tool";
+  return kind === "terminal" ? "Terminal" : kind === "files" ? "Files" : kind === "preview" ? "Preview" : kind === "webview" ? "Webview" : "Tool";
+}
+
+// What a tool tile is called in its title bar and the switcher: a Webview
+// tile by its view's title (its name until the Pod's services are read).
+function toolTileLeafLabel(leaf) {
+  if (!leaf || leaf.kind !== "webview") return toolTileKindLabel(leaf && leaf.kind);
+  const snap = state.podServices.get(leaf.podId);
+  const view = snap ? snap.views.find((v) => v.name === leaf.view) : null;
+  return viewTitle(view, leaf.view);
 }
 
 function createToolTileShellEl(leaf) {
@@ -8764,6 +8779,12 @@ function createToolTileShellEl(leaf) {
     // The tile's Preview view has the tile's id (see "Preview tiles" below).
     sec.dataset.previewView = leaf.id;
     body = `<div class="tool-tile-body"><div class="ws-pod-preview-host preview-tile-host" data-preview-view="${escAttr(leaf.id)}"></div></div>`;
+  } else if (leaf.kind === "webview") {
+    // A Webview tile drives a Preview controller of its own, keyed by the
+    // tile's id like a Preview tile's (see "Webview tiles" below), with no
+    // toolbar: the page is the view's.
+    sec.dataset.previewView = leaf.id;
+    body = `<div class="tool-tile-body"><div class="ws-pod-preview-host preview-tile-host webview-tile-host" data-preview-view="${escAttr(leaf.id)}" data-webview-tile="${escAttr(leaf.id)}"></div></div>`;
   }
   sec.innerHTML = `
     <div class="chat-tile-head tool-tile-head" draggable="true"></div>
@@ -8792,6 +8813,7 @@ const TERMINAL_TILE_DOT_LABELS = {
 
 function renderToolTileHeadHTML(leaf, pod) {
   const podName = pod ? pod.display_name || pod.slug : "Pod not found";
+  if (leaf.kind === "webview") return renderWebviewTileHeadHTML(leaf, pod, podName);
   const kindLabel = toolTileKindLabel(leaf.kind);
   let dot = "";
   if (leaf.kind === "terminal") {
@@ -8811,6 +8833,26 @@ function renderToolTileHeadHTML(leaf, pod) {
     <div class="chat-tile-actions">
       <button type="button" class="icon-btn chat-tile-follow${leaf.follow ? " is-following" : ""}" data-action="tile-toggle-follow" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(followTitle)}" aria-label="${escAttr(leaf.follow ? "Pin to this Pod" : "Follow the focused chat")}" aria-pressed="${leaf.follow ? "true" : "false"}">${leaf.follow ? "⇄" : "📌"}</button>
       <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}" aria-label="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}">×</button>
+    </div>`;
+}
+
+// A Webview tile's title bar: the view's title and Pod, reload, open in a new
+// tab (the owner, with a preview domain) and close. It never follows.
+function renderWebviewTileHeadHTML(leaf, pod, podName) {
+  const title = toolTileLeafLabel(leaf);
+  const tab =
+    pod && isPodOwner(pod) && podPreviewIframeAllowed()
+      ? `<button type="button" class="icon-btn" data-action="webview-open-tab" data-tile-id="${escAttr(leaf.id)}" title="Open in a new tab" aria-label="${escAttr(`Open ${title} in a new tab`)}">↗</button>`
+      : "";
+  return `
+    <div class="chat-tile-badge tool-tile-badge" title="${escAttr(`${title} · ${podName}`)}">
+      <span class="tool-tile-icon" aria-hidden="true">🖥</span>
+      <span class="tile-bot-name">${esc(title)}</span>
+      <span class="tile-pod-sub">${esc(podName)}</span>
+    </div>
+    <div class="chat-tile-actions">
+      <button type="button" class="icon-btn" data-action="webview-reload" data-tile-id="${escAttr(leaf.id)}" title="Reload" aria-label="${escAttr(`Reload ${title}`)}">↻</button>${tab}
+      <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close view tile" aria-label="${escAttr(`Close ${title} tile`)}">×</button>
     </div>`;
 }
 
@@ -8853,6 +8895,10 @@ function reconcileToolTileEl(tileEl, leaf, multiTile) {
   }
   if (leaf.kind === "preview") {
     reconcilePreviewTileEl(tileEl, leaf, pod);
+    return;
+  }
+  if (leaf.kind === "webview") {
+    reconcileWebviewTileEl(tileEl, leaf, pod);
     return;
   }
   if (leaf.kind !== "terminal") return;
@@ -8980,8 +9026,10 @@ function openPodMenu(trigger, point = null) {
   if (!pod) return;
   const extra = `data-pod-id="${escAttr(pod.id)}"`;
   const locked = isPodLocked(pod);
+  const missing = locked || typeof missingPodViewNames !== "function" ? [] : missingPodViewNames(pod.id);
   const items = [
     locked ? contextMenuItemHTML("Unlock", "open-unlock-pod", { icon: "🔓", extra }) : addToolTileMenuItemsHTML(pod.id),
+    missing.length ? contextMenuItemHTML(`Restore views (${missing.length})`, "restore-pod-views", { icon: "🖥", extra }) : "",
     locked ? "" : contextMenuItemHTML("New bot", "new-bot", { icon: "＋", extra }),
     contextMenuItemHTML("Pod settings", "pod-settings", { icon: "⚙", extra }),
   ].join("");
@@ -9200,6 +9248,9 @@ function disposeFilesTile(viewId) {
 //      focus onto the Pod does not take it from where it is;
 //   3. else the first Preview tile in the page showing the Pod;
 //   4. else none ("").
+// A Webview tile of a Live Chrome view ("chrome" mode, see "Webview tiles"
+// below) shows the same headless Chrome, so it takes part in this rule beside
+// the Preview tiles; an iframe view does not (each frame is a page of its own).
 
 const podPreviewClaims = new Map(); // Pod id -> view id the owner picked
 // What a view handing a Pod's preview to another leaves for it (mode and
@@ -9219,21 +9270,31 @@ function previewTileCtrls() {
   return out;
 }
 
-// The Pod a Preview tile shows now ("" when it is not in the page).
+// Whether a tile's controller is one of the Pod's live Chrome views: a
+// Preview tile, or a Webview tile showing a Live Chrome view.
+function isPodPreviewOwnerCandidate(leaf, pv) {
+  if (!isToolTileLeaf(leaf)) return false;
+  if (leaf.kind === "preview") return true;
+  return leaf.kind === "webview" && Boolean(pv && pv.webview && pv.webview.mode === "cdp");
+}
+
+// The Pod a Preview tile (or Live Chrome Webview tile) shows now ("" when it
+// is not in the page).
 function previewTileShownPodId(pv) {
   if (!pv || !pv.host || !pv.host.isConnected) return "";
   const leaf = findTileLeafById(state.tileRoot, pv.viewId);
-  if (!isToolTileLeaf(leaf) || leaf.kind !== "preview") return "";
+  if (!isPodPreviewOwnerCandidate(leaf, pv)) return "";
   return toolTilePodId(leaf);
 }
 
-// The Preview tile showing podId's preview ("" when none does).
+// The Preview tile (or Live Chrome Webview tile) showing podId's preview (""
+// when none does).
 function podPreviewOwnerView(podId) {
   if (!podId) return "";
   const claim = podPreviewClaims.get(podId);
   if (claim && previewTileShownPodId(podPreviewCtrls.get(claim)) === podId) return claim;
-  const showing = collectToolTileLeaves(state.tileRoot, "preview").filter(
-    (leaf) => previewTileShownPodId(podPreviewCtrls.get(leaf.id)) === podId,
+  const showing = collectToolTileLeaves(state.tileRoot).filter(
+    (leaf) => (leaf.kind === "preview" || leaf.kind === "webview") && previewTileShownPodId(podPreviewCtrls.get(leaf.id)) === podId,
   );
   const holding = showing.find((leaf) => podPreviewCtrls.get(leaf.id).podId === podId);
   return (holding || showing[0] || { id: "" }).id;
@@ -9243,7 +9304,8 @@ function podPreviewOwnerView(podId) {
 // (disposeOtherPodPreview); what it was showing is left for the next view.
 function releasePodPreviewView(pv, opts = {}) {
   if (!pv) return;
-  if (pv.podId && opts.handoff) {
+  // A Webview tile leaves nothing: its page and size are its view's own.
+  if (pv.podId && opts.handoff && !pv.webview) {
     podPreviewHandoffs.set(pv.podId, {
       mode: pv.mode,
       modeExplicit: pv.modeExplicit,
@@ -9265,6 +9327,13 @@ function releasePodPreviewView(pv, opts = {}) {
 
 // A view about to show a Pod's preview picks up what the last view of it left.
 function adoptPodPreviewHandoff(pv, podId) {
+  if (pv.webview) {
+    // A Webview tile loads its own view, so the Preview tile it took the
+    // Chrome from must not join that page later: it loads its own again.
+    const left = podPreviewHandoffs.get(podId);
+    if (left) left.at = 0;
+    return;
+  }
   const h = podPreviewHandoffs.get(podId);
   podPreviewHandoffs.delete(podId);
   if (!h || pv.podId === podId) return;
@@ -9281,8 +9350,8 @@ function renderPodPreviewElsewhere(pv, host, pod, ownerView) {
   const html = `
     <div class="pod-preview-elsewhere ws-locked">
       <div class="ws-locked-icon">🌐</div>
-      <div class="ws-locked-title">Shown in another Preview tile</div>
-      <div class="pod-preview-note">${esc(pod.display_name || pod.slug)}'s preview is open in one place at a time.</div>
+      <div class="ws-locked-title">${pv.webview ? "Live Chrome is shown in another tile" : "Shown in another Preview tile"}</div>
+      <div class="pod-preview-note">${esc(pod.display_name || pod.slug)}'s ${pv.webview ? "Live Chrome" : "preview"} is open in one place at a time.</div>
       <div class="pod-preview-actions">
         <button type="button" class="btn small primary" data-action="pod-preview-show-here" data-view="${escAttr(pv.viewId)}" data-pod-id="${escAttr(pod.id)}">Show here</button>${goTo}
       </div>
@@ -9315,6 +9384,7 @@ function syncPodPreviewView(pv, pod) {
   // where it went), so it is never live in two views at once.
   for (const other of [...podPreviewCtrls.values()]) {
     if (other === pv || other.podId !== pod.id) continue;
+    if (other.webview && other.webview.mode !== "cdp") continue; // an iframe view is its own page
     releasePodPreviewView(other, { handoff: true });
     const otherHost = podPreviewHost(other);
     if (otherHost && otherHost.isConnected) renderPodPreviewElsewhere(other, otherHost, pod, pv.viewId);
@@ -9357,7 +9427,8 @@ function syncPreviewTiles() {
       continue;
     }
     const pod = state.pods.find((p) => p.id === toolTilePodId(leaf));
-    if (pod) syncPodPreviewView(pv, pod);
+    if (leaf.kind === "webview") syncWebviewTile(pv, leaf, pod || null);
+    else if (pod) syncPodPreviewView(pv, pod);
   }
 }
 
@@ -9427,6 +9498,394 @@ function openPreviewTileForPod(podId, opts = {}) {
   return id;
 }
 
+// ---- Webview tiles ----------------------------------------------------------
+// A Webview tile is pinned to a Pod and one of its views ([[view]] in
+// /workspace/etc/services.toml, docs/design.md §4.7): a full-frame page of a
+// Pod service, with no settings of its own. It drives a Preview controller
+// keyed by its tile id with `pv.webview` set ({ view, mode, port, path }):
+// an "iframe" view loads through the preview proxy like a Preview tile in
+// iframe mode; a "chrome" view is the Pod's one live headless Chrome, shared
+// with the Preview tiles by their rule (podPreviewOwnerView, "Show here").
+// What it shows comes from the Pod's services snapshot (state.podServices,
+// webviewPage in podservices.js): the page only while the view's service runs
+// and the viewer is the Pod's owner (Preview is owner-only); otherwise a page
+// with the state and, for an editor, a Start button. Only a tile in sight
+// holds a ticket, keepalive or Chrome connection: syncPreviewTiles releases a
+// hidden or tucked one, and a tile not showing its page releases too.
+
+const podServicesErrors = new Map(); // Pod id -> why its services could not be read
+const podServicesInflight = new Map(); // Pod id -> GET in flight
+const webviewTilesBusy = new Set(); // tile ids whose Start is in flight
+
+function reconcileWebviewTileEl(tileEl, leaf, pod) {
+  const host = tileEl.querySelector(".webview-tile-host");
+  if (!host) return;
+  const pv = getPodPreviewCtrl(leaf.id);
+  pv.host = host;
+  if (!pod) {
+    releasePodPreviewView(pv);
+    pv.webview = null;
+    host.dataset.podId = "";
+  }
+  // It is drawn by syncPreviewTiles (syncWebviewTile), once it is in the page.
+}
+
+// What the Webview tile `leaf` shows now (webviewPage), with "error" when the
+// Pod's services could not be read and "busy" while its Start is in flight.
+function webviewPageFor(leaf, pod) {
+  const snap = pod ? state.podServices.get(pod.id) || null : null;
+  if (pod && !snap && !isPodLocked(pod) && podServicesErrors.has(pod.id)) {
+    return { page: "error", view: null, service: "", state: "", action: "refetch", detail: podServicesErrors.get(pod.id) };
+  }
+  const pg = webviewPage(snap, leaf.view, {
+    podExists: Boolean(pod),
+    locked: Boolean(pod && isPodLocked(pod)),
+    owner: Boolean(pod && isPodOwner(pod)),
+    canAct: Boolean(pod && isPodEditorOrOwner(pod)),
+    iframeAllowed: podPreviewIframeAllowed(),
+    cdpAllowed: podPreviewCdpAllowed(),
+  });
+  if (webviewTilesBusy.has(leaf.id) && pg.page !== "live" && pg.page !== "locked" && pg.page !== "no-pod") return { ...pg, page: "busy", action: "" };
+  return pg;
+}
+
+function syncWebviewTile(pv, leaf, pod) {
+  const host = podPreviewHost(pv);
+  if (!host) return;
+  const pg = webviewPageFor(leaf, pod);
+  if (pg.page !== "live") {
+    if (pv.podId) releasePodPreviewView(pv);
+    pv.webview = null;
+    pv.webviewKey = "";
+    renderWebviewStatePage(host, leaf, pod, pg);
+    return;
+  }
+  const target = { view: leaf.view, mode: pg.view.mode === "chrome" ? "cdp" : "iframe", port: pg.view.port, path: normalizePodPreviewPath(pg.view.path) };
+  const key = `${pod.id}|${target.mode}|${target.port}|${target.path}`;
+  if (pv.webviewKey !== key && pv.podId) releasePodPreviewView(pv); // the view changed under the tile
+  pv.webview = target;
+  pv.webviewKey = key;
+  if (host.dataset.webviewPage) {
+    delete host.dataset.webviewPage;
+    delete host.dataset.webviewPageHtml;
+    host.dataset.podId = "";
+    host.innerHTML = "";
+  }
+  if (target.mode === "cdp") syncPodPreviewView(pv, pod);
+  else syncPodPreviewPane(pv, pod);
+}
+
+// The page a Webview tile shows instead of its view.
+function renderWebviewStatePage(host, leaf, pod, pg) {
+  const tileId = escAttr(leaf.id);
+  const title = esc(toolTileLeafLabel(leaf));
+  const svc = esc(pg.service || "");
+  const btn = (label, cls = "primary") =>
+    `<button type="button" class="btn ${cls} webview-start-btn" data-action="webview-action" data-tile-id="${tileId}" data-webview-action="${escAttr(pg.action)}">${label}</button>`;
+  const ask = `<div class="term-off-desc muted">An editor of this Pod can start it.</div>`;
+  const off = (desc, button) => `
+    <div class="term-off webview-off" data-webview-page="${escAttr(pg.page)}">
+      <div class="term-off-icon">🖥</div>
+      <div class="term-off-name">${title}</div>
+      <div class="term-off-desc">${desc}</div>
+      ${button}
+    </div>`;
+  let html = "";
+  switch (pg.page) {
+    case "no-pod":
+      html = `<div class="ws-loading" data-webview-page="no-pod">This Pod no longer exists.</div>`;
+      break;
+    case "locked":
+      html = `
+    <div class="ws-locked term-locked" data-webview-page="locked">
+      <div class="ws-locked-icon">🔒</div>
+      <div class="ws-locked-title">Encrypted Workspace Locked</div>
+      <button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">🔓 Unlock Pod</button>
+    </div>`;
+      break;
+    case "loading":
+      html = `<div class="ws-loading" data-webview-page="loading"><span class="spinner"></span> Reading the Pod's services…</div>`;
+      break;
+    case "busy":
+      html = `<div class="ws-loading" data-webview-page="busy"><span class="spinner"></span> Starting…</div>`;
+      break;
+    case "starting":
+      html = `<div class="ws-loading" data-webview-page="starting"><span class="spinner"></span> Starting <code>${svc}</code>…</div>`;
+      break;
+    case "pod-stopped":
+      html = off(
+        pg.service ? `The Pod is not running, so <code>${svc}</code> is not either.` : "The Pod is not running.",
+        pg.action ? btn(pg.action === "start-service" ? `▶ Start ${svc}` : "▶ Start Pod") : ask,
+      );
+      break;
+    case "service-down":
+      html = off(`The service <code>${svc}</code> is ${esc(pg.state || "stopped")}.`, pg.action ? btn(`▶ Start ${svc}`) : ask);
+      break;
+    case "invalid":
+      html = off(
+        "The Pod's <code>/workspace/etc/services.toml</code> has errors, so its views are not available. The Pod's services panel (Pod settings, Container) says what is wrong.",
+        pg.action ? btn("↻ Read the file again", "") : "",
+      );
+      break;
+    case "gone":
+      html = `
+    <div class="ws-locked webview-gone" data-webview-page="gone">
+      <div class="ws-locked-icon">🖥</div>
+      <div class="ws-locked-title">This view is no longer configured</div>
+      <div class="pod-preview-note">The Pod's services file has no view named <code>${esc(leaf.view)}</code> now.</div>
+      <div class="pod-preview-actions"><button type="button" class="btn small primary" data-action="close-tile" data-tile-id="${tileId}">Close</button></div>
+    </div>`;
+      break;
+    case "not-owner":
+      html = off("Only the Pod's owner can open its pages here. The service is running.", "");
+      break;
+    case "disabled":
+      html = off(
+        pg.view && pg.view.mode === "chrome"
+          ? "This view uses Live Chrome, which this Ratchet server does not have enabled."
+          : "This view needs a preview domain, which this Ratchet server does not have set up.",
+        "",
+      );
+      break;
+    case "error":
+      html = off(`Could not read the Pod's services: ${esc(pg.detail || "unknown error")}`, btn("↻ Try again", ""));
+      break;
+  }
+  host.dataset.webviewPage = pg.page;
+  host.dataset.podId = "";
+  host.onsubmit = host.onchange = host.oninput = host.onkeydown = null;
+  if (host.dataset.webviewPageHtml !== html) {
+    host.innerHTML = html;
+    host.dataset.webviewPageHtml = html;
+  }
+}
+
+// A Webview tile's Start (or Try again / Unlock): start the view's service,
+// or read the services file again (which starts a sleeping Pod).
+async function runWebviewTileAction(tileId) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!isToolTileLeaf(leaf) || leaf.kind !== "webview") return;
+  const pod = state.pods.find((p) => p.id === leaf.podId);
+  if (!pod) return;
+  const pg = webviewPageFor(leaf, pod);
+  if (pg.action === "unlock") {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  if (pg.action === "refetch") {
+    podServicesErrors.delete(pod.id);
+    syncPreviewTiles();
+    await fetchPodServices(pod.id);
+    return;
+  }
+  if (pg.action !== "start-service" && pg.action !== "reload") return;
+  const base = `/api/pods/${encodeURIComponent(pod.id)}/services`;
+  const url = pg.action === "start-service" && pg.service ? `${base}/${encodeURIComponent(pg.service)}/start` : `${base}/reload`;
+  webviewTilesBusy.add(tileId);
+  syncPreviewTiles();
+  try {
+    const res = await api(url, { method: "POST", body: {} });
+    setPodServicesSnapshot(pod.id, res);
+  } catch (err) {
+    toast(err && err.status === 423 ? "Unlock this Pod first" : `Could not start: ${(err && err.message) || err}`, "error");
+    void fetchPodServices(pod.id); // the error may carry a state the tile should show
+  } finally {
+    webviewTilesBusy.delete(tileId);
+    syncPreviewTiles();
+  }
+}
+
+// ↻ in a Webview tile's title bar: reload its page, or read the Pod's
+// services again when it shows no page.
+function reloadWebviewTile(tileId) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!isToolTileLeaf(leaf) || leaf.kind !== "webview") return;
+  const pv = podPreviewCtrls.get(tileId);
+  if (pv && pv.webview && pv.podId === leaf.podId) {
+    if (pv.mode === "cdp" && isPodPreviewCdpWsOpen(pv) && pv.status === "live") sendPodPreviewCdpMsg(pv, { type: "reload" });
+    else void loadPodPreview(pv, pv.podId, pv.webview.port, pv.webview.path);
+    return;
+  }
+  podServicesErrors.delete(leaf.podId);
+  void fetchPodServices(leaf.podId);
+}
+
+// ↗ in a Webview tile's title bar: the view in a browser tab of its own (a
+// first-party tab gets its own ticket, as Preview's ↗ does).
+async function openWebviewTab(tileId) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!isToolTileLeaf(leaf) || leaf.kind !== "webview" || !podPreviewIframeAllowed()) return;
+  const pod = state.pods.find((p) => p.id === leaf.podId);
+  if (!pod) return;
+  const pg = webviewPageFor(leaf, pod);
+  if (pg.page !== "live" && !(pg.page === "disabled" && pg.view && pg.view.port)) {
+    toast("The view is not running", "error");
+    return;
+  }
+  const path = normalizePodPreviewPath(pg.view.path);
+  const tab = window.open("about:blank", "_blank"); // inside the click, or it is blocked
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(pod.id)}/preview/sessions`, { method: "POST", body: { port: pg.view.port, path, mode: "tab" } });
+    if (!tab) {
+      toast("The browser blocked the new tab", "error");
+      return;
+    }
+    tab.opener = null;
+    tab.location.replace(res.url);
+    const pv = podPreviewCtrls.get(tileId);
+    if (pv && pv.podId === pod.id && pv.mode === "iframe" && !pv.keepaliveTimer) startPodPreviewKeepalive(pv, pod.id);
+  } catch (err) {
+    if (tab) tab.close();
+    toast(err && err.status === 423 ? "Unlock this Pod to open it" : `Could not open the view: ${(err && err.message) || err}`, "error");
+  }
+}
+
+// ---- Pod services snapshots --------------------------------------------------
+// state.podServices holds each Pod's services snapshot: read with GET
+// /api/pods/{id}/services (the owner gets ports, paths, definitions and
+// errors; any other member the live part) at boot, on unlock and after the
+// event stream reconnects, and kept up to date by pod_services events.
+
+function setPodServicesSnapshot(podId, raw) {
+  const snap = normalizePodServices(raw);
+  if (!snap || snap.podId !== podId) return;
+  podServicesErrors.delete(podId);
+  state.podServices.set(podId, snap);
+  onPodServicesChanged(podId);
+}
+
+function fetchPodServices(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || isPodLocked(pod)) return Promise.resolve();
+  let p = podServicesInflight.get(podId);
+  if (p) return p;
+  p = (async () => {
+    try {
+      const res = await api(`/api/pods/${encodeURIComponent(podId)}/services`);
+      if (podServicesInflight.get(podId) === p) setPodServicesSnapshot(podId, res);
+    } catch (err) {
+      if (podServicesInflight.get(podId) !== p) return;
+      if (!(err && err.status === 423)) {
+        podServicesErrors.set(podId, (err && err.message) || String(err));
+        onPodServicesChanged(podId);
+      }
+    } finally {
+      if (podServicesInflight.get(podId) === p) podServicesInflight.delete(podId);
+    }
+  })();
+  podServicesInflight.set(podId, p);
+  return p;
+}
+
+// Every Pod's services, read again (boot, and after the event stream was
+// down: events may have been missed).
+function refreshAllPodServices() {
+  const live = new Set(state.pods.map((p) => p.id));
+  for (const id of [...state.podServices.keys()]) if (!live.has(id)) state.podServices.delete(id);
+  for (const id of [...podServicesErrors.keys()]) if (!live.has(id)) podServicesErrors.delete(id);
+  for (const p of state.pods) if (!isPodLocked(p)) void fetchPodServices(p.id);
+}
+
+// The services of every unlocked Pod not read yet (boot, a new Pod).
+function fetchMissingPodServices() {
+  for (const p of state.pods) {
+    if (isPodLocked(p) || state.podServices.has(p.id) || podServicesErrors.has(p.id)) continue;
+    void fetchPodServices(p.id);
+  }
+}
+
+// A Pod locked: what was read of its services goes (an owner's has ports,
+// paths and commands' errors).
+function forgetPodServices(podId) {
+  podServicesInflight.delete(podId);
+  podServicesErrors.delete(podId);
+  if (state.podServices.delete(podId)) onPodServicesChanged(podId);
+}
+
+function handlePodServicesEvent(ev) {
+  const payload = ev && ev.payload;
+  const podId = (ev && ev.pod_id) || (payload && payload.pod_id) || "";
+  const pod = podId ? state.pods.find((p) => p.id === podId) : null;
+  if (!pod) return;
+  if (isPodLocked(pod) || (payload && payload.locked)) {
+    forgetPodServices(podId);
+    return;
+  }
+  const { snap, refetch } = applyPodServicesEvent(state.podServices.get(podId) || null, payload);
+  if (!snap) return;
+  podServicesErrors.delete(podId);
+  state.podServices.set(podId, snap);
+  if (refetch || (!snap.full && isPodOwner(pod))) void fetchPodServices(podId);
+  onPodServicesChanged(podId);
+}
+
+// The Pod's services changed: its Webview tiles, the dot on its row and its
+// services panel follow.
+function onPodServicesChanged(podId) {
+  for (const leaf of collectToolTileLeaves(state.tileRoot, "webview")) {
+    if (leaf.podId !== podId) continue;
+    const tileEl = getTileElById(leaf.id);
+    if (tileEl) updateToolTileHeadEl(tileEl, leaf, state.pods.find((p) => p.id === podId) || null);
+  }
+  syncPreviewTiles();
+  syncPodViewDots();
+  paintPodServicesPanel(podId);
+  schedulePodServiceLogs(podId);
+}
+
+// ---- "Restore views" and the dot on a Pod's row ---------------------------------
+// Nothing opens by itself: a Pod's configured views with no tile are offered
+// by "Restore views" in its menu, and a dot on its row says there are some.
+
+function missingPodViewNames(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || isPodLocked(pod)) return [];
+  return missingViewNames(state.tileRoot, podId, configuredViewNames(state.podServices.get(podId) || null));
+}
+
+function restorePodViews(podId) {
+  const names = missingPodViewNames(podId);
+  if (!names.length) return [];
+  const root = state.tileRoot;
+  const anchor = findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || collectTileLeaves(root)[0] || null;
+  const anchorEl = anchor ? getTileElById(anchor.id) : null;
+  const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+  const zone = rect && rect.height > rect.width ? "bottom" : "right";
+  const res = restoreViewTiles(root, anchor ? anchor.id : "", podId, names, zone);
+  if (!res.changed) return [];
+  state.tileRoot = res.root;
+  state.focusedToolTileId = res.added[0];
+  persistTileLayout();
+  noteTileLayoutChange(applyTileLayoutMode());
+  if (state.tileCollapsed) showNarrowTile(res.added[0], { skipRender: true });
+  renderMain({ scroll: "keep" });
+  return res.added;
+}
+
+function podViewsDotTitle(n) {
+  return `${n} configured view${n === 1 ? "" : "s"} not open: "Restore views" in the Pod's menu opens ${n === 1 ? "it" : "them"}`;
+}
+
+function podViewsDotHTML(pod) {
+  const n = missingPodViewNames(pod.id).length;
+  return `<span class="pod-views-dot" data-pod-views-dot="${escAttr(pod.id)}" role="img" title="${escAttr(podViewsDotTitle(n))}" aria-label="${escAttr(podViewsDotTitle(n))}"${n ? "" : " hidden"}></span>`;
+}
+
+// Brings the dots on the Pod rows up to date (after a tile opened or closed,
+// or a Pod's views changed) without redrawing the sidebar.
+function syncPodViewDots() {
+  if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") return;
+  for (const el of document.querySelectorAll("[data-pod-views-dot]")) {
+    const n = missingPodViewNames(el.dataset.podViewsDot).length;
+    el.hidden = n === 0;
+    const t = podViewsDotTitle(n);
+    if (el.title !== t) {
+      el.title = t;
+      el.setAttribute("aria-label", t);
+    }
+  }
+}
+
 // Puts the rebuilt grid (treeDOM) in #main in place of the old one. The new
 // tree goes in while the old is still there, the live Preview tiles move from
 // the old tree into their slots in the new one, and only then is the old tree
@@ -9464,7 +9923,7 @@ function livePreviewTileEls(mainEl, visibleLeaves) {
   const out = new Map();
   if (!mainEl || typeof mainEl.moveBefore !== "function" || !mainEl.isConnected) return out;
   for (const leaf of visibleLeaves) {
-    if (!isToolTileLeaf(leaf) || leaf.kind !== "preview") continue;
+    if (!isToolTileLeaf(leaf) || (leaf.kind !== "preview" && leaf.kind !== "webview")) continue;
     const el = mountedTileEls.get(leaf.id);
     if (el && el.isConnected && mainEl.contains(el)) out.set(leaf.id, el);
   }
@@ -13840,6 +14299,8 @@ async function loadPodVMPane(podId, root) {
   if (!pane) return;
   // Measured apart (and in parallel) so a slow du never delays the tab.
   void loadPodVolumeUsage(podId);
+  // Read again for the panel: it is the one place that shows every service.
+  void fetchPodServices(podId);
   try {
     const vm = await api(`/api/pods/${podId}/top`);
     const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: false, filter: "" });
@@ -13857,6 +14318,7 @@ async function loadPodVMPane(podId, root) {
       : "";
     pane.innerHTML = `
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}${renderPodVolumeUsageStat(podId)}</div>
+      ${renderPodServicesPanel(podId)}
       ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
       <div class="pod-top-table-wrap" style="margin-top:8px">
         <table class="pod-top-table">${podTopTableHead(true)}<tbody>${tableBody}</tbody></table>
@@ -13874,7 +14336,7 @@ async function loadPodVMPane(podId, root) {
       </div>`;
   } catch (e) {
     // The volume is measured without the container, so keep showing it.
-    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div><div class="vm-pane-summary" style="margin-top:8px">${renderPodVolumeUsageStat(podId)}</div>`;
+    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div><div class="vm-pane-summary" style="margin-top:8px">${renderPodVolumeUsageStat(podId)}</div>${renderPodServicesPanel(podId)}`;
   }
 }
 
@@ -13973,6 +14435,200 @@ async function loadPodVolumeUsage(podId, { refresh = false } = {}) {
     paintPodVolumeUsage(podId);
   }
   return p;
+}
+
+// ---- The Pod's services panel (Container tab) -----------------------------------
+// Read-only: each service's state, port, restart policy and last exit, the
+// configured views, and any error in /workspace/etc/services.toml, from the
+// Pod's services snapshot (state.podServices), so pod_services events keep it
+// live. Its only actions are the services API's start, stop, restart and
+// reload, for an editor. The owner sees ports, the restart policy, the file's
+// errors, views' ports and paths, and a log tail per service; other members
+// see what the server gives them (states, views' names, titles and modes).
+const podServiceLogsOpen = new Map(); // Pod id -> Set of service names whose log is open
+const podServiceLogs = new Map(); // `${podId}\0${name}` -> { text?, error?, loading? }
+const podServiceLogTimers = new Map(); // same key -> debounce timer
+const podServicesActionsBusy = new Set(); // `${podId}\0${name or ""}` while a POST is in flight
+const POD_SERVICE_LOG_TAIL = 80;
+
+function podServiceLogKey(podId, name) {
+  return `${podId}\u0000${name}`;
+}
+
+function renderPodServicesPanel(podId) {
+  return `<div class="pod-services-panel" data-pod-services-panel="${escAttr(podId)}">${podServicesPanelInnerHTML(podId)}</div>`;
+}
+
+function podServicesPanelInnerHTML(podId) {
+  const pod = state.pods.find((p) => p.id === podId) || null;
+  const snap = state.podServices.get(podId) || null;
+  const canAct = Boolean(pod && isPodEditorOrOwner(pod) && !isPodLocked(pod));
+  const busy = (name) => podServicesActionsBusy.has(podServiceLogKey(podId, name));
+  const head = (extra = "") => `
+    <div class="pod-services-head">
+      <span class="top-stat-label">Services</span>
+      <span class="pod-services-head-actions">${extra}
+        <button type="button" class="icon-btn" data-action="pod-services-refresh" data-pod-id="${escAttr(podId)}" title="Read the services again" aria-label="Read the services again">↻</button>
+      </span>
+    </div>`;
+  if (!pod) return "";
+  if (isPodLocked(pod)) return `${head()}<div class="muted small">Unlock the Pod to see its services.</div>`;
+  if (!snap) {
+    const err = podServicesErrors.get(podId);
+    return `${head()}<div class="muted small">${err ? `Could not read the services: ${esc(err)}` : `<span class="spinner"></span> Reading…`}</div>`;
+  }
+  const reloadBtn = canAct
+    ? `<button type="button" class="btn small" data-action="pod-services-reload" data-pod-id="${escAttr(podId)}" title="Read /workspace/etc/services.toml again (starts the Pod if it is asleep)"${busy("") ? " disabled" : ""}>Reload file</button>`
+    : "";
+  const notes = [];
+  if (!snap.containerRunning) notes.push("The Pod is not running: its services start with it.");
+  if (snap.full && !snap.configFound) notes.push("No <code>/workspace/etc/services.toml</code> in this Pod.");
+  else if (!snap.known && snap.containerRunning) notes.push("The services file has not been read yet.");
+  let error = "";
+  if (snap.invalid) {
+    error = snap.full && snap.configError
+      ? `<pre class="pod-services-error">${esc(snap.configError)}</pre>`
+      : `<div class="pod-services-error-note">The services file has errors; the Pod's owner sees which.</div>`;
+  }
+  const rows = snap.services
+    .map((svc) => {
+      const d = describeService(svc);
+      const running = svc.state === "running" || svc.state === "starting" || svc.state === "backoff";
+      const b = busy(svc.name);
+      const act = (op, label, title) =>
+        `<button type="button" class="btn small" data-action="pod-service-action" data-pod-id="${escAttr(podId)}" data-service="${escAttr(svc.name)}" data-op="${op}" title="${escAttr(title)}"${b ? " disabled" : ""}>${label}</button>`;
+      const actions = canAct
+        ? running
+          ? act("restart", "Restart", `Restart ${svc.name}`) + act("stop", "Stop", `Stop ${svc.name}`)
+          : act("start", "Start", `Start ${svc.name}`)
+        : "";
+      const logOpen = Boolean(podServiceLogsOpen.get(podId) && podServiceLogsOpen.get(podId).has(svc.name));
+      const logBtn = snap.full
+        ? `<button type="button" class="btn small ghost" data-action="pod-service-log-toggle" data-pod-id="${escAttr(podId)}" data-service="${escAttr(svc.name)}" aria-expanded="${logOpen}">${logOpen ? "Hide log" : "Log"}</button>`
+        : "";
+      const tip = [svc.message || "", svc.orphan ? "No longer in the file: stopped and dropped once it exits." : ""].filter(Boolean).join(" ");
+      const log = logOpen ? `<tr class="pod-service-log-row"><td colspan="${snap.full ? 6 : 4}">${podServiceLogHTML(podId, svc.name)}</td></tr>` : "";
+      return `
+        <tr data-service-row="${escAttr(svc.name)}">
+          <td class="mono">${esc(svc.name)}${svc.orphan ? ` <span class="muted small">(removed)</span>` : ""}</td>
+          <td><span class="pod-service-state state-${escAttr(svc.state)}" title="${escAttr(tip)}">${esc(d.state)}</span></td>
+          ${snap.full ? `<td class="mono">${esc(d.port || "—")}</td><td>${esc(d.restart || "—")}</td>` : ""}
+          <td>${esc(d.lastExit || "—")}</td>
+          <td class="pod-service-actions">${actions}${logBtn}</td>
+        </tr>${log}`;
+    })
+    .join("");
+  const table = snap.services.length
+    ? `<div class="pod-top-table-wrap"><table class="pod-services-table">
+        <thead><tr><th>Service</th><th>State</th>${snap.full ? "<th>Port</th><th>Restart</th>" : ""}<th>Last exit</th><th></th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`
+    : snap.known && !snap.invalid ? `<div class="muted small">No services.</div>` : "";
+  const views = snap.views.length
+    ? `<div class="pod-services-views"><span class="top-stat-label">Views</span><ul>${snap.views
+        .map((v) => {
+          const where = snap.full ? ` <span class="mono muted small">:${esc(v.port)}${esc(v.path)}</span>` : "";
+          const svc = v.service ? ` <span class="muted small">· ${esc(v.service)}</span>` : "";
+          const open = findWebviewTileLeaf(state.tileRoot, podId, v.name) ? "" : ` <span class="muted small">· not open</span>`;
+          return `<li><span class="mono">${esc(v.name)}</span> ${esc(v.title && v.title !== v.name ? v.title : "")} <span class="pill"><span class="pill-text">${esc(v.mode)}</span></span>${where}${svc}${open}</li>`;
+        })
+        .join("")}</ul></div>`
+    : "";
+  return `${head(reloadBtn)}
+    ${notes.map((n) => `<div class="muted small">${n}</div>`).join("")}
+    ${error}${table}${views}`;
+}
+
+function podServiceLogHTML(podId, name) {
+  const entry = podServiceLogs.get(podServiceLogKey(podId, name));
+  if (!entry) return `<div class="muted small"><span class="spinner"></span> Reading the log…</div>`;
+  if (entry.error) return `<div class="muted small">Could not read the log: ${esc(entry.error)}</div>`;
+  return `<pre class="pod-service-log" data-log-of="${escAttr(name)}">${esc(entry.text || "") || '<span class="muted">(empty)</span>'}</pre>`;
+}
+
+function paintPodServicesPanel(podId) {
+  if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") return;
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(podId) : podId;
+  const els = document.querySelectorAll(`[data-pod-services-panel="${escId}"]`);
+  if (!els.length) return;
+  const html = podServicesPanelInnerHTML(podId);
+  for (const el of els) {
+    if (el.dataset.html === html) continue;
+    // Keep each log scrolled where the reader left it (at the end, it follows).
+    const scrolls = new Map();
+    for (const pre of el.querySelectorAll("pre[data-log-of]")) {
+      scrolls.set(pre.dataset.logOf, { top: pre.scrollTop, atEnd: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4 });
+    }
+    el.dataset.html = html;
+    el.innerHTML = html;
+    for (const pre of el.querySelectorAll("pre[data-log-of]")) {
+      const was = scrolls.get(pre.dataset.logOf);
+      pre.scrollTop = !was || was.atEnd ? pre.scrollHeight : was.top;
+    }
+  }
+}
+
+// Open logs follow their service: read again shortly after each change.
+function schedulePodServiceLogs(podId) {
+  for (const name of podServiceLogsOpen.get(podId) || []) {
+    const key = podServiceLogKey(podId, name);
+    if (podServiceLogTimers.has(key)) continue;
+    podServiceLogTimers.set(
+      key,
+      setTimeout(() => {
+        podServiceLogTimers.delete(key);
+        void loadPodServiceLog(podId, name);
+      }, 1000),
+    );
+  }
+}
+
+async function loadPodServiceLog(podId, name) {
+  const open = podServiceLogsOpen.get(podId);
+  if (!open || !open.has(name)) return;
+  const key = podServiceLogKey(podId, name);
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/services/${encodeURIComponent(name)}/logs?tail=${POD_SERVICE_LOG_TAIL}`);
+    if (open.has(name)) podServiceLogs.set(key, { text: String((res && res.log) || "") });
+  } catch (err) {
+    if (open.has(name)) podServiceLogs.set(key, { error: (err && err.message) || String(err) });
+  }
+  paintPodServicesPanel(podId);
+}
+
+function togglePodServiceLog(podId, name) {
+  let open = podServiceLogsOpen.get(podId);
+  if (!open) podServiceLogsOpen.set(podId, (open = new Set()));
+  if (open.has(name)) {
+    open.delete(name);
+    podServiceLogs.delete(podServiceLogKey(podId, name));
+    paintPodServicesPanel(podId);
+    return;
+  }
+  open.add(name);
+  paintPodServicesPanel(podId);
+  void loadPodServiceLog(podId, name);
+}
+
+// start / stop / restart of one service, or reload of the file (name "").
+async function runPodServicesAction(podId, name, op) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || !isPodEditorOrOwner(pod)) return;
+  const key = podServiceLogKey(podId, name || "");
+  if (podServicesActionsBusy.has(key)) return;
+  const base = `/api/pods/${encodeURIComponent(podId)}/services`;
+  const url = name ? `${base}/${encodeURIComponent(name)}/${op}` : `${base}/reload`;
+  podServicesActionsBusy.add(key);
+  paintPodServicesPanel(podId);
+  try {
+    const res = await api(url, { method: "POST", body: {} });
+    setPodServicesSnapshot(podId, res);
+  } catch (err) {
+    toast(err && err.status === 423 ? "Unlock this Pod first" : `${name ? `${op} ${name}` : "Reload"} failed: ${(err && err.message) || err}`, "error");
+    void fetchPodServices(podId);
+  } finally {
+    podServicesActionsBusy.delete(key);
+    paintPodServicesPanel(podId);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -19169,6 +19825,7 @@ async function refreshPods() {
     for (const p of state.pods) {
       if (isPodLocked(p)) purgeLockedPodClientState(p.id);
     }
+    fetchMissingPodServices();
   } catch (e) {
     toast(e.message, "error");
     return;
@@ -19660,7 +20317,7 @@ function isNarrowShownFilesView(ws) {
   return Boolean(ws && shown && shown === ws);
 }
 
-const TOOL_TILE_SWITCHER_ICONS = { terminal: "&gt;_", files: "📁", preview: "🌐" };
+const TOOL_TILE_SWITCHER_ICONS = { terminal: "&gt;_", files: "📁", preview: "🌐", webview: "🖥" };
 
 // The header's tile switcher on a narrow window: every tile of the workspace
 // (chats and tools, numbered when a Pod has two of a kind), then entries
@@ -19672,18 +20329,20 @@ function renderTileSwitcher(pod) {
   const podOf = (l) => state.pods.find((p) => p.id === toolTilePodId(l)) || null;
   const podName = (p) => (p ? p.display_name || p.slug : "Pod not found");
   const kindCount = new Map();
-  for (const l of leaves) if (isToolTileLeaf(l)) kindCount.set(l.kind + "\u0000" + toolTilePodId(l), (kindCount.get(l.kind + "\u0000" + toolTilePodId(l)) || 0) + 1);
+  // A Webview tile is one of a kind: its view.
+  const kindKey = (l) => l.kind + "\u0000" + toolTilePodId(l) + (l.kind === "webview" ? "\u0000" + l.view : "");
+  for (const l of leaves) if (isToolTileLeaf(l)) kindCount.set(kindKey(l), (kindCount.get(kindKey(l)) || 0) + 1);
   const seen = new Map();
   const items = leaves.map((l) => {
     if (isToolTileLeaf(l)) {
       const tp = podOf(l);
-      const key = l.kind + "\u0000" + toolTilePodId(l);
+      const key = kindKey(l);
       const n = (seen.get(key) || 0) + 1;
       seen.set(key, n);
       const num = kindCount.get(key) > 1 ? ` ${n}` : "";
       const live = l.kind === "terminal" && Boolean(tp && tp.vm_status && tp.vm_status.tmux_active);
       const active = Boolean(shown && shown.id === l.id);
-      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileKindLabel(l.kind) + num)} · ${esc(podName(tp))}</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>`;
+      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileLeafLabel(l) + num)} · ${esc(podName(tp))}</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>`;
     }
     const bot = l.botId ? findBot(l.botId) : null;
     const label = bot ? (isTaskBot(bot) ? taskTitle(bot) : botLabel(bot)) : "Chat";
@@ -19707,7 +20366,7 @@ function renderTileSwitcher(pod) {
       ? `<span class="pane-tool-count" title="${escAttr(`${toolCount} tool tile${toolCount === 1 ? "" : "s"} here`)}">${TOOL_TILE_SWITCHER_ICONS[(leaves.find(isToolTileLeaf) || {}).kind] || ""}${toolCount > 1 ? ` ${toolCount}` : ""}</span>`
       : "";
   const curLabel = shown
-    ? `${TOOL_TILE_SWITCHER_ICONS[shown.kind] || ""}<span class="pane-label"> ${esc(toolTileKindLabel(shown.kind))}</span>`
+    ? `${TOOL_TILE_SWITCHER_ICONS[shown.kind] || ""}<span class="pane-label"> ${esc(toolTileLeafLabel(shown))}</span>`
     : `💬<span class="pane-label"> ${chatsLabel}</span>${toolBadge}`;
   const shownPod = shown ? podOf(shown) : null;
   const wsMenu = tileWorkspaceMenuHTML();
@@ -24012,6 +24671,7 @@ function renderWorkspaceAfterMutation(podId) {
 function syncWorkspacePane() {
   syncFilesTiles();
   syncPreviewTiles();
+  syncPodViewDots();
   pauseHiddenWorkspaceVideos();
 }
 
@@ -26992,7 +27652,7 @@ function wireChatTileDragAndFocus() {
     }
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-    const name = toolTileKindLabel(dragLeaf.kind);
+    const name = typeof toolTileLeafLabel === "function" ? toolTileLeafLabel(dragLeaf) : toolTileKindLabel(dragLeaf.kind);
     const label =
       zone === "center"
         ? `Swap with ${name}`
@@ -27996,6 +28656,7 @@ function hydratePodPreviewViewportPrefs(pv, force = false) {
 }
 
 function persistPodPreviewViewportPrefs(pv) {
+  if (pv.webview) return; // a Webview tile's viewport is its own
   storageSet(
     POD_PREVIEW_VIEWPORT_KEY,
     JSON.stringify({
@@ -28881,6 +29542,10 @@ function commitPodPreviewDimInputs(pv, hostArg) {
 // Later updates only touch the stage sizing, toolbar controls, or status overlay,
 // so the framed page and CDP session survive workspace tile splits and swaps.
 function ensurePodPreviewDOM(pv, host, pod) {
+  // A Webview tile's page fills the tile: its view's port, path and mode, a
+  // responsive viewport, nothing read from or kept in this browser's storage.
+  const wv = pv.webview || null;
+  if (wv) Object.assign(pv, { viewportHydrated: true, viewportMode: "responsive", preset: "responsive", zoom: "fit", modeExplicit: true, mode: wv.mode });
   hydratePodPreviewViewportPrefs(pv);
   if (host.dataset.podId === pod.id && host.querySelector("iframe.pod-preview-frame")) {
     syncPodPreviewCapabilitiesUI(pv);
@@ -28889,7 +29554,7 @@ function ensurePodPreviewDOM(pv, host, pod) {
   stopPodPreviewKeepalive(pv);
   closePodPreviewCdpWs(pv);
   clearPodPreviewCanvas(pv);
-  const prefs = podPreviewPrefs(pod.id);
+  const prefs = wv ? { port: wv.port, path: wv.path } : podPreviewPrefs(pod.id);
   const nextMode = pv.modeExplicit ? resolvePodPreviewMode(pv.mode) : defaultPodPreviewMode();
   Object.assign(pv, {
     podId: pod.id,
@@ -29148,6 +29813,7 @@ async function deletePodPreviewBookmark(pv, id) {
 
 // Read and validate the toolbar. Returns null (after a toast) on a bad port.
 function readPodPreviewForm(pv) {
+  if (pv.webview) return { port: pv.webview.port, path: pv.webview.path };
   const host = podPreviewHost(pv);
   const form = host && host.querySelector("form.pod-preview-bar");
   if (!form) return null;
@@ -29263,6 +29929,10 @@ function renderPodPreviewOverlay(pv) {
       html = box("⚠️", "Preview failed", esc(pv.detail || "Something went wrong."), retry);
       break;
     default:
+      if (pv.webview) {
+        html = box("🖥", "Not loaded", "", `<button type="button" class="btn small" data-action="webview-reload" data-tile-id="${escAttr(pv.viewId)}">↻ Load</button>`);
+        break;
+      }
       html = box("🌐", "Preview a port in this Pod",
         "Start an HTTP server inside the Pod on 127.0.0.1, enter its port above and press Go. Only you can open it, and only while you are signed in to Ratchet.");
   }
@@ -29400,7 +30070,7 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
           form.elements.path.value = cleanPath;
         }
       }
-      if (pv.port >= 1 && pv.port <= 65535) {
+      if (!pv.webview && pv.port >= 1 && pv.port <= 65535) {
         storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: pv.port, path: pv.path }));
       }
 
@@ -29536,7 +30206,7 @@ function connectPodPreviewCdp(pv, podId, port, path, opts = {}) {
   if (port >= 1 && port <= 65535) {
     pv.port = port;
     pv.path = cleanPath;
-    storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path: cleanPath }));
+    if (!pv.webview) storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path: cleanPath }));
   }
 
   // Reuse an already-open WebSocket for this Pod instead of churning connections.
@@ -29652,7 +30322,7 @@ async function loadPodPreview(pv, podId, port, path, opts = {}) {
   const cleanPath = normalizePodPreviewPath(path);
   pv.port = port;
   pv.path = cleanPath;
-  if (port >= 1 && port <= 65535) {
+  if (!pv.webview && port >= 1 && port <= 65535) {
     storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path: cleanPath }));
   }
 
@@ -29963,7 +30633,9 @@ let podPreviewShowInFlight = false;
 // which comes into view.
 function podPreviewViewForShow(podId, opts = {}) {
   const owner = podPreviewOwnerView(podId);
-  if (owner && podPreviewCtrls.get(owner)) {
+  // A Webview tile holding the Pod's Live Chrome shows its own view: a bot's
+  // show_preview takes the Chrome to the Pod's Preview tile instead.
+  if (owner && podPreviewCtrls.get(owner) && !podPreviewCtrls.get(owner).webview) {
     if (opts.reveal) revealToolTile(owner);
     return podPreviewCtrls.get(owner);
   }
@@ -30963,6 +31635,8 @@ function connectSSE() {
     clearTimeout(sseModalGraceTimer);
     sseModalGraceTimer = 0;
     const needsRestore = sseEverConnected && (state.sse === "closed" || isDisconnectModalVisible());
+    // pod_services events missed while the stream was down: read them again.
+    if (sseEverConnected) refreshAllPodServices();
     sseEverConnected = true;
     sseReconnectAttempt = 0;
     sseDisconnectReason = "";
@@ -31041,6 +31715,9 @@ function handleSSEEvent(data) {
       break;
     case "pod_vm_status":
       handlePodVMStatus(ev);
+      break;
+    case "pod_services":
+      handlePodServicesEvent(ev);
       break;
     case "checkpoint_created":
       handleCheckpointCreated(ev);
@@ -31506,6 +32183,7 @@ function handlePodVMStatus(ev) {
     }
     syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
     if (nowLocked !== prevLocked) syncWorkspacePane();
+    if (prevLocked && !nowLocked) void fetchPodServices(podId);
 
     // If tmux flipped on externally, drop a stale "off" cache so reopening the
     // terminal auto-attaches instead of showing a stale Terminal Off.
@@ -31862,6 +32540,31 @@ document.addEventListener("click", (e) => {
       break;
     case "tile-toggle-follow":
       toggleToolTileFollow(el.dataset.tileId);
+      break;
+    case "webview-reload":
+      reloadWebviewTile(el.dataset.tileId);
+      break;
+    case "webview-open-tab":
+      void openWebviewTab(el.dataset.tileId);
+      break;
+    case "webview-action":
+      void runWebviewTileAction(el.dataset.tileId);
+      break;
+    case "restore-pod-views":
+      restorePodViews(el.dataset.podId);
+      break;
+    case "pod-services-refresh":
+      podServicesErrors.delete(el.dataset.podId);
+      void fetchPodServices(el.dataset.podId);
+      break;
+    case "pod-services-reload":
+      void runPodServicesAction(el.dataset.podId, "", "reload");
+      break;
+    case "pod-service-action":
+      if (["start", "stop", "restart"].includes(el.dataset.op)) void runPodServicesAction(el.dataset.podId, el.dataset.service, el.dataset.op);
+      break;
+    case "pod-service-log-toggle":
+      togglePodServiceLog(el.dataset.podId, el.dataset.service);
       break;
     case "term-start": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();

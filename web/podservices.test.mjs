@@ -125,7 +125,7 @@ test("webview pages: only the owner opens a running view, in a mode the server h
   assert.equal(S.webviewPage(f, "docs", ownerCtx).page, "live");
   const l = S.normalizePodServices(live());
   assert.equal(S.webviewPage(l, "site", { ...ownerCtx, owner: false, canAct: true }).page, "not-owner");
-  assert.equal(S.webviewPage(l, "site", ownerCtx).page, "not-owner", "a live-only snapshot cannot open a page");
+  assert.equal(S.webviewPage(l, "site", ownerCtx).page, "loading", "an owner's live-only snapshot waits for the GET");
   assert.equal(S.webviewPage(f, "site", { ...ownerCtx, iframeAllowed: false }).page, "disabled");
   assert.equal(S.webviewPage(f, "docs", { ...ownerCtx, cdpAllowed: false }).page, "disabled");
   assert.equal(S.webviewPage(f, "docs", { ...ownerCtx, iframeAllowed: false }).page, "live");
@@ -135,4 +135,15 @@ test("a view's title falls back to its name", () => {
   assert.equal(S.viewTitle({ name: "site", title: "Site" }), "Site");
   assert.equal(S.viewTitle({ name: "site", title: "" }), "site");
   assert.equal(S.viewTitle(null, "x"), "x");
+});
+
+test("a service is described for the panel", () => {
+  const d = S.describeService({ state: "running", port: 8000, restart: "on-failure", restarts: 2, lastExitCode: 1 });
+  assert.deepEqual(d, { state: "running", port: "8000", restart: "on-failure (2 restarts)", lastExit: "code 1" });
+  assert.equal(S.describeService({ state: "exited", port: 0, restart: "never", restarts: 1, lastExitCode: 0 }).restart, "never (1 restart)");
+  assert.equal(S.describeService({ state: "exited", port: 0, restart: "", restarts: 1, lastExitCode: 0 }).restart, "1 restart");
+  assert.equal(S.describeService({ state: "exited", port: 0, restart: "", restarts: 0, lastExitCode: 0 }).lastExit, "code 0");
+  assert.equal(S.describeService({ state: "failed", lastExitCode: 137 }).lastExit, "code 137");
+  assert.deepEqual(S.describeService({ state: "stopped", lastExitCode: null }), { state: "stopped", port: "", restart: "", lastExit: "" });
+  assert.deepEqual(S.describeService(null), { state: "", port: "", restart: "", lastExit: "" });
 });

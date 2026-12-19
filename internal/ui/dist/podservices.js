@@ -135,7 +135,9 @@ export function webviewPage(snap, viewName, ctx = {}) {
     if (st === "starting") return out("starting", base);
     if (st !== "running") return out("service-down", { ...base, state: st, action: act("start-service") });
   }
-  if (!ctx.owner || !snap.full) return out("not-owner", base);
+  if (!ctx.owner) return out("not-owner", base);
+  // An owner's snapshot from an event alone has no ports yet: a GET follows.
+  if (!snap.full) return out("loading", base);
   if ((view.mode === "chrome" && !ctx.cdpAllowed) || (view.mode === "iframe" && !ctx.iframeAllowed)) return out("disabled", base);
   if (!(view.port >= 1 && view.port <= 65535)) return out("gone", base);
   return out("live", base);
@@ -144,4 +146,14 @@ export function webviewPage(snap, viewName, ctx = {}) {
 // A view's title as shown: its title, else its name.
 export function viewTitle(view, fallbackName = "") {
   return (view && (view.title || view.name)) || fallbackName;
+}
+
+// What the services panel shows of one service, as text: { state, port,
+// restart, lastExit } ("" for what the snapshot does not say). `restart` is
+// the policy, with the restart count when there were any.
+export function describeService(svc) {
+  if (!svc) return { state: "", port: "", restart: "", lastExit: "" };
+  const restart = svc.restart ? svc.restart + (svc.restarts > 0 ? ` (${svc.restarts} restart${svc.restarts === 1 ? "" : "s"})` : "") : svc.restarts > 0 ? `${svc.restarts} restart${svc.restarts === 1 ? "" : "s"}` : "";
+  const lastExit = Number.isInteger(svc.lastExitCode) ? `code ${svc.lastExitCode}` : "";
+  return { state: svc.state || "", port: svc.port > 0 ? String(svc.port) : "", restart, lastExit };
 }
