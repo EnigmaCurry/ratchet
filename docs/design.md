@@ -897,6 +897,14 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     the chat alone, where the sidebar used to open Files by default; ＋ Tile
     adds tools. It runs once per browser (`ratchet.sidebarMigrated`); the old
     keys are left as they were, unread.
+    **Several tabs:** a tab reads the flag before the tree at load and saves
+    no tree until it has settled the migration: it runs it itself (storing the
+    migrated tree before the flag), or, seeing the flag set by another tab (at
+    a save, at its own check, or by a `storage` event), it takes the stored
+    tree, keeping the chat it shows, and saves as usual from then on. So a tab
+    that loaded its tree before another tab migrated can never save that tree
+    over the migrated one. (Beyond that, two tabs still each save their own
+    layout, the last save winning.)
 - **Chat grid and tool tiles:** `#main` is a binary split tree of tiles
   (`web/tiles.js`, tested with `node --test`; saved per browser in
   `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
@@ -1001,14 +1009,41 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   gets the dot too (a hidden Preview tile is loaded only when the dot shows
   it). A newer show replaces the bot's dot; a locked Pod's show does nothing.
   The port a `show_preview` names is remembered for the Pod either way.
-- **Narrow windows and phones** show **one tile**. The grid collapses when the
-  window is at most 720 px wide or the grid area is under 640 px; with a tool
-  tile in the layout it also collapses wherever the old right sidebar was one
-  pane at a time (a window of 640 px or less, or a shell — the window less the
-  Pods sidebar — under 1100 px: landscape phones, small laptop windows), and
-  wherever a tool tile would leave a chat tile under 380 px. Dragging a split
-  (or double-clicking it to 50/50) stops before a chat goes under 380 px beside
-  tool tiles. Shown is the focused
+- **Layout modes: wide, tools tucked away, one tile.** Where the grid tiles is
+  decided by `tileLayoutMode` in `web/tiles.js` (a pure function with tests)
+  from settled inputs only: the window's width, whether the left Pods sidebar
+  is open (its open or closed state, never its width while it animates; the
+  grid fills the window less 288 px, 230 px at 860 px and under, when it is
+  open) and the tree. Nothing reads the page's widths, so the answer is right
+  the moment an input changes, and it is asked again on each: a window resize,
+  a left sidebar toggle (Ctrl+B), a tree change (each render) and boot.
+  - **One tile (narrow):** a window of at most 720 px or a grid under 640 px
+    shows one tile at a time, chat or tool, whatever the layout holds.
+  - **Tools tucked away (medium):** where the tools do not fit, the chats are
+    laid out exactly as the grid would be with its tool tiles taken out
+    (`chatOnlyTileTree`: their splits and ratios as they are, under the
+    chat-only rule, one tile below a 720 px window or a 640 px grid, and no
+    380 px rule), and the header's **tile
+    switcher** shows one tool tile in place of the chats; Back returns to
+    them. The tools do not fit wherever the old right sidebar was one pane at a
+    time (a window of 640 px or less, or a grid under 1100 px: landscape
+    phones, small laptop windows, 1280 px with the left sidebar open), and
+    wherever showing them would push a chat tile under 380 px that is wider
+    without them. Chats as narrow without the tools are no reason: three chats
+    of 344 px stay side by side, and only the tools tuck away. The switcher's
+    button says "💬 Chats" with a badge naming the tools behind it (the first
+    tool's icon and how many), so the user can tell they are there; a bot's
+    `show_file` / `show_preview` dot works as with any tile out of sight.
+    Splits between the chats stay draggable; the mode is asked again when a
+    drag ends. A tool tile added here (＋ Tile, `>_`) is shown at once.
+  - **Wide:** every tile side by side. Dragging a split (or double-clicking it
+    to 50/50) stops before it would tuck the tools away.
+  - **Another screen:** the tree is ratio-based, so a stored layout scales with
+    the window; no split is pinned in pixels. A layout whose tools no longer
+    fit on a smaller screen tucks the tools away: it never hides or squeezes a
+    chat to keep them.
+- **One tile at a time** (narrow, or a tool shown with the tools tucked away).
+  Shown is the focused
   chat, or the tool tile picked in the header's **tile switcher**. The
   switcher lists every tile of the layout, chats and tools (`>_ Terminal ·
   Pod`, numbered when a Pod has two of a kind, a live dot on a running
@@ -1021,7 +1056,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   chat (in a Files tile it first steps back out of folders it opened), and from
   the chat leaves as before (drawer, menus and modals keep their own Back
   layers). Picking a bot, a `#/bot/<id>` deep link, a notification tap, closing
-  the shown tile and crossing the breakpoint all go back to the chat. Tool
+  the shown tile and the grid going wide all go back to the chat (going
+  narrower, from tools tucked away to one tile, keeps a shown tool). Tool
   tiles not shown stay in the layout; a Preview tile that is not shown stops (a
   hidden Live Chrome stream would still cost the server a screencast) and
   picks up again when it is shown. Presence (`visible_bot_ids`) lists the
@@ -1030,6 +1066,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   chat covered by a tool tile counts as **unread** (the user is not looking at
   it) and is marked read the moment the chat is shown again, by any route:
   Back, the switcher's chat entry, the window going wide, or picking the bot.
+  Each chat that comes into sight when the layout mode changes is read once.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
