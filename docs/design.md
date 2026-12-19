@@ -1062,8 +1062,11 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   workspace (its tooltip says how many). The Pod's menu has **Restore views
   (N)** while the shown workspace lacks a tile for some of them: it adds one
   for each view missing **from the shown workspace** beside the focused tile,
-  or in the grid's whole box when no tile is on screen to anchor it (as one group: a grid whose column count gives each tile the most room
-  for its share of the focused tile's box, beside a chat at half of it, or
+  (a focused tile not on screen, tucked away or behind the one-tile view,
+  counts at the size it has with every tile side by side), or in the grid's
+  whole box in an empty workspace (as one group: a grid whose column count
+  keeps every tile at 200 x 180 px where some count can, and of those gives
+  each tile the most room, for its share of the focused tile's box, beside a chat at half of it, or
   as much as leaves the chat 380 px; so two to four views on a 1440x900
   window each get at least 280 x 270 px and the chat keeps its width; a
   group too big for the window tucks behind the switcher by the floors

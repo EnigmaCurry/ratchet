@@ -42,6 +42,7 @@ import {
   findWebviewTileLeaf,
   missingViewNames,
   restoreViewTiles,
+  tileLeafBoxPx,
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
@@ -10019,13 +10020,15 @@ function restorePodViews(podId) {
   const anchor = findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || collectTileLeaves(root)[0] || null;
   const anchorEl = anchor ? getTileElById(anchor.id) : null;
   const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
-  const zone = rect && rect.height > rect.width ? "bottom" : "right";
-  // The anchor's size lays the group out as a grid (restoreViewTiles); a group
-  // too big for the window tucks behind the switcher (the tools' floors).
-  // With no tile on screen to anchor on (an empty workspace, or the anchor
-  // tucked away), the grid's own box.
+  // The anchor's size lays the group out as a grid (restoreViewTiles) and
+  // picks its side; a group too big for the window tucks behind the switcher
+  // (the tools' floors). An anchor not on screen (tucked away, or one tile
+  // shown) counts at the size it has with every tile side by side, where the
+  // group is placed; an empty workspace gives the grid's own box.
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-  const box = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : { width: workspaceShellPx(vw, !sidebarCollapsed()), height: tileGridHeightPx() };
+  const grid = { width: workspaceShellPx(vw, !sidebarCollapsed()), height: tileGridHeightPx() };
+  const box = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : (anchor && tileLeafBoxPx(root, anchor.id, grid.width, grid.height)) || grid;
+  const zone = box.height > box.width ? "bottom" : "right";
   const res = restoreViewTiles(root, anchor ? anchor.id : "", podId, names, zone, box);
   if (!res.changed) return [];
   state.tileRoot = res.root;

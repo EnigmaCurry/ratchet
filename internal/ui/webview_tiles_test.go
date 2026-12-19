@@ -565,6 +565,20 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
   sb.state.tileRoot = { type: "leaf", id: "c1", botId: "bot1", podId: "p1" };
   run("restorePodViews")("p1");
   assert.equal(sb.state.tileRoot.dir, "horizontal");
+  // An anchor not on screen (a tool tucked away) counts at its size with every
+  // tile side by side: Files, right of a chat at 0.5, is 573 x 848 (the grid
+  // 1152 x 848), taller than wide, so the group goes below it, sized from it.
+  sb.state.tileRoot = { type: "split", id: "hs", dir: "horizontal", ratio: 0.5, a: { type: "leaf", id: "c1", botId: "bot1", podId: "p1" }, b: { type: "leaf", id: "f1", kind: "files", podId: "p1" } };
+  sb.state.focusedTileId = "c1";
+  sb.state.focusedToolTileId = "f1";
+  mounted.clear();
+  anchorEls.clear();
+  run("restorePodViews")("p1");
+  const besideFiles = sb.state.tileRoot.b;
+  assert.equal(besideFiles.dir, "vertical", "below the tucked Files: " + JSON.stringify(sb.state.tileRoot));
+  assert.equal(besideFiles.a.id, "f1");
+  assert.equal(besideFiles.b.dir, "vertical", "rows in its 573 x 421 share: " + JSON.stringify(besideFiles.b));
+  assert.equal(besideFiles.b.a.dir, "horizontal", "of two columns (one column would leave 136 px each)");
   // An empty workspace: the three views fill the grid's own box, the window
   // less the left sidebar. At 1440 x 700 (a 648 px grid) with the sidebar
   // open (1152 px) that is two columns (rows of 2 and 1); with it closed

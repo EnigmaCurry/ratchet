@@ -726,6 +726,17 @@ export function tileSplitDragRatio(root, splitId, target, allowed) {
   return ok;
 }
 
+// The box ({ width, height } px) of the leaf `tileId` of `root` laid out in a
+// grid `width` x `height` with every tile side by side (resizers included),
+// or null when it is not in the tree: a tile's size when it is not on screen
+// (the tools tucked away, or one tile shown).
+export function tileLeafBoxPx(root, tileId, width, height) {
+  const keep = (leaf) => leaf.id === tileId;
+  const w = tileLeafWidthsPx(root, width, TILE_RESIZER_PX, keep, new Map()).get(tileId);
+  const h = tileLeafHeightsPx(root, height, TILE_RESIZER_PX, keep, new Map()).get(tileId);
+  return w === undefined || h === undefined ? null : { width: w, height: h };
+}
+
 // Each chat tile's width (px) by tile id when the grid is `width` wide, with
 // `gutterPx` taken by each side-by-side split's resizer.
 export function chatTileWidthsPx(node, width, gutterPx = 0, out = new Map()) {
