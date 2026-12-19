@@ -1074,7 +1074,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   connects, a Preview tile loads). **Back** from a tool tile returns to the
   chat (in a Files tile it first steps back out of folders it opened), and from
   the chat leaves as before (drawer, menus and modals keep their own Back
-  layers). Picking a bot, a `#/bot/<id>` deep link, a notification tap, closing
+  layers). **Escape** does the same from a shown tool tile (on a desktop),
+  except while a menu or modal is open (Escape closes that) or the keyboard is
+  in a terminal tile (its program needs Escape). Picking a bot, a `#/bot/<id>` deep link, a notification tap, closing
   the shown tile and the grid going wide all go back to the chat (going
   narrower, from tools tucked away to one tile, keeps a shown tool). Tool
   tiles not shown stay in the layout; a Preview tile that is not shown stops (a

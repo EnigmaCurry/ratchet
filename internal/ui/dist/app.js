@@ -32446,6 +32446,16 @@ document.addEventListener("input", (e) => {
   if (scroll) scroll.style.setProperty("--ws-thumb-size", val + "px");
 });
 
+// Escape with a tool tile shown in place of the chats goes back to them, as
+// Back does; not while a menu is open (Escape closes it), nor from inside a
+// terminal (its program needs Escape), nor when something took the key.
+function escapeLeavesShownToolTile(e) {
+  if (e.defaultPrevented || !narrowShownToolLeaf()) return false;
+  if (contextMenu || activeWsContextMenu || state.userMenuOpen || state.paneMenuOpen || isModalOpen()) return false;
+  const inTerminal = (el) => Boolean(el && el.closest && el.closest(".term-tile-host, .xterm"));
+  return !inTerminal(e.target) && !inTerminal(document.activeElement);
+}
+
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && !e.shiftKey && (e.key === "b" || e.key === "B")) {
@@ -32537,6 +32547,16 @@ document.addEventListener("keydown", (e) => {
     }
     if (isModalOpen()) {
       closeModal();
+      return;
+    }
+    if (state.paneMenuOpen) {
+      e.preventDefault();
+      closePaneMenu();
+      return;
+    }
+    if (escapeLeavesShownToolTile(e)) {
+      e.preventDefault();
+      showNarrowChat();
       return;
     }
     const active = document.activeElement;
