@@ -1281,3 +1281,13 @@ test("drags over random fitted layouts: no other divider moves, the dragged one 
   }
   assert.ok(fitted > 10 && followed > 1000 && edged > 100, `${drags} drags (${fitted} fitted trees): ${followed} followed, ${edged} at an edge`);
 });
+
+test("a chat beside a tool in a short row grows with the row; the fit gives it nothing beyond", () => {
+  // R 0.8 [chat D, H side by side [files T, chat C]] in a 600 px grid: the row
+  // is stored at 118.8 px; T needs 180, so the row (and C in it) is 180.
+  const tree = split("R", "vertical", 0.8, leaf("D", "bot-d"), split("H", "horizontal", 0.5, { type: "leaf", id: "T", kind: "files", podId: "p" }, leaf("C", "bot-c")));
+  const stored = propBoxes(tree, 1440, 600), drawn = propBoxes(T.fitTileTreeHeights(tree, 600), 1440, 600);
+  assert.ok(Math.abs(stored.get("C").h - 118.8) < 1e-9);
+  assert.ok(Math.abs(drawn.get("C").h - 180) < 1e-6 && Math.abs(drawn.get("T").h - 180) < 1e-6, "the row at the tool's floor");
+  assert.ok(Math.abs(drawn.get("D").h - (594 - 180)) < 1e-6, "the chat above gives up only that");
+});

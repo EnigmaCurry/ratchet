@@ -491,7 +491,8 @@ export const MIN_TOOL_TILE_PX = 200;
 export const MIN_TOOL_TILE_HEIGHT_PX = 180;
 // The height fit (fitTileTreeHeights) never takes a chat under this or under
 // its stored height, whichever is less (its title bar, about three lines of
-// the thread and the composer); it never pushes a chat up to it.
+// the thread and the composer); it never pushes a chat up to it for its own
+// sake (a chat grows only with a row or split a tool's floor makes grow).
 export const MIN_CHAT_TILE_HEIGHT_PX = 200;
 // The window's height the grid does not get: the app header (styles.css
 // --header-h, which holds the workspace tabs too).
@@ -639,8 +640,10 @@ export function minTileTreeHeightPx(root, height) {
 //     get what they need (tileNodeHeightNeedPx) and else is moved just to the
 //     nearest ratio that gives them that, within the ratio bounds. A chat is
 //     never taken under its height as stored or MIN_CHAT_TILE_HEIGHT_PX,
-//     whichever is less, and is grown only where a ratio bound forces a split
-//     to give a side more than it needs;
+//     whichever is less. It is drawn taller than stored only where a tool's
+//     floor makes the room it sits in grow: a side-by-side row has one
+//     height (a chat beside a tool grows with it), and a stacked split gives
+//     a side at most CHAT_TILE_RATIO_MAX (a chat under a tool gets the rest);
 //   - when the grid is too short it is returned as it is (the tools tuck).
 // Drawn heights follow the window's height continuously; side by side splits
 // never move. The stored tree is never changed: a ratio is written only by a

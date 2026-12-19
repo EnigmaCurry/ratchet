@@ -1162,10 +1162,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     - A chat's 200 px (`MIN_CHAT_TILE_HEIGHT_PX`: its title bar, about three
       lines of the thread and the composer) only limits what the fit may take
       from it: a chat is never drawn under its stored height or 200 px,
-      whichever is less, and is never pushed up to 200. It is not grown either,
-      except where a ratio bound forces a split to give a side more than it
-      needs (a tool over a short chat: the tool may take only 85% of their
-      split, so the chat gets the other 15% even if it was stored shorter).
+      whichever is less, and is never pushed up to 200 for its own sake. It
+      is drawn taller than stored only where a tool's floor forces the room
+      it sits in to grow: a side-by-side row has one height, so a chat beside
+      a tool in a short row grows with the tool (180 px where it was stored
+      at 119); and a split may give one side at most 85%, so a chat under a
+      tool gets the other 15% even if it was stored shorter. Beyond what
+      such a room needs, the fit gives a chat nothing.
     - Drawn heights follow the window's height continuously (a 1 px resize
       moves a tile edge by about a pixel), the mode changes at most once as
       the window grows (tucked to wide), side by side splits and every width
