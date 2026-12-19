@@ -464,3 +464,13 @@ test("tucked tools: the chats as without the tool tiles", () => {
   assert.equal(T.tileLayoutMode(root, 927, true), "narrow");
   assert.equal(T.tileLayoutMode(root, 928, true), "tucked");
 });
+
+test("the old sidebar's dragged width keeps its minimum per arrangement", () => {
+  const t = (kind) => ({ type: "leaf", id: kind, kind, podId: "p" });
+  const stack = { type: "split", id: "s", dir: "vertical", ratio: 0.5, a: t("terminal"), b: t("files") };
+  const wide = { type: "split", id: "s", dir: "horizontal", ratio: 0.5, a: t("terminal"), b: t("files") };
+  assert.equal(T.oldSidebarWidthPx(stack, 250, 1600, false).px, 300, "stacked tools: 300 px at least");
+  assert.equal(T.oldSidebarWidthPx(t("files"), 200, 1600, false).px, 220, "one tool: 220 px at least");
+  assert.equal(T.oldSidebarWidthPx(wide, 300, 1600, false).px, 480, "side by side: 480 px at least");
+  assert.equal(T.oldSidebarWidthPx(stack, 310, 1600, false).px, 310);
+});

@@ -796,15 +796,10 @@ function syncFollowingToolTiles() {
 
 function syncResponsiveChatTiling() {
   if (currentTileLayoutMode() === state.tileMode) return;
-  const prev = applyTileLayoutMode();
-  const nextCollapsed = state.tileCollapsed;
-  noteTileCollapsedChange(prev.collapsed, nextCollapsed);
+  noteTileLayoutChange(applyTileLayoutMode());
   if (collectTileLeaves(state.tileRoot).length > 1) {
     renderMain({ scroll: "keep" });
     renderSidebar();
-    if (!nextCollapsed && !document.hidden) {
-      for (const id of getVisibleTileBotIds()) markBotRead(id);
-    }
     void ensureVisibleTileThreadsLoaded();
     sendPresence();
   }
@@ -8231,8 +8226,7 @@ function placeToolTileBeside(anchorId, kind, podId, opts = {}) {
   // A narrow window, or a grid where the new tile tucks the tools away, shows
   // the new tile (Back returns to the chat). The mode is taken first, so the
   // render after it does not see a crossing and drop the tile shown.
-  const prevLayout = applyTileLayoutMode();
-  noteTileCollapsedChange(prevLayout.collapsed, state.tileCollapsed);
+  noteTileLayoutChange(applyTileLayoutMode());
   if (opts.show !== false && state.tileCollapsed) showNarrowTile(res.toolTileId, { skipRender: true });
   renderMain({ scroll: "keep" });
   return res.toolTileId;
@@ -8796,8 +8790,7 @@ function renderMain(opts = {}) {
   const mainEl = $("#main");
   if (!mainEl) return;
 
-  const prevLayout = applyTileLayoutMode();
-  noteTileCollapsedChange(prevLayout.collapsed, state.tileCollapsed);
+  noteTileLayoutChange(applyTileLayoutMode());
 
   // Synchronize a single-leaf tileRoot when selectedBotId was set before tileRoot.
   const selBot = selectedBot();
@@ -18938,6 +18931,16 @@ function noteTileCollapsedChange(prev, next) {
   state.narrowTileId = "";
   popMobileBackPredicate((k) => k === "tile" || k === "ws");
   markShownChatsRead();
+}
+
+// The layout mode changed (`prev` from applyTileLayoutMode, the new one in
+// state): crossing to or from a collapsed grid resets the tile shown; any
+// change reads the chats now in sight (once: markShownChatsRead reads only
+// what is unread).
+function noteTileLayoutChange(prev) {
+  if (prev.mode === state.tileMode) return;
+  if (Boolean(prev.collapsed) !== Boolean(state.tileCollapsed)) noteTileCollapsedChange(prev.collapsed, state.tileCollapsed);
+  else markShownChatsRead();
 }
 
 // A tool tile comes into view: shown on a narrow window, focused on a wide one.

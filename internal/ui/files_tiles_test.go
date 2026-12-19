@@ -117,6 +117,7 @@ const sb = {
   applyTileLayoutMode: () => { const prev = { collapsed: sb.state.tileCollapsed }; sb.state.tileCollapsed = Boolean(sb.collapsed); sb.state.tileMode = sb.state.tileCollapsed ? "narrow" : "wide"; return prev; },
   showNarrowTile: (id) => calls.narrow.push(id),
   noteTileCollapsedChange: () => {},
+  noteTileLayoutChange: () => {},
   toast: (m) => calls.toast.push(m),
   openUnlockPodModal: (id) => calls.unlock.push(id),
   getTileElById: () => null,

@@ -56,6 +56,8 @@ func TestNarrowTileSwitcherAndBackVM(t *testing.T) {
 		slice("function addToolTileKinds()", "const TOOL_TILE_MENU_ICONS"),
 		slice("function focusToolTile(tileId)", "// ---- Narrow windows and phones"),
 		slice("// The tool tile a narrow window shows now", "function closeTile(tileId)"),
+		slice("// Takes the layout mode for the tree", "// The tree the grid lays out"),
+		slice("function syncResponsiveChatTiling()", "function activePodBots(pod)"),
 		"function __backPop() {\n" + popBody + "\n}",
 	}, "\n")
 	script := `
@@ -131,6 +133,8 @@ const sb = {
   api: (url, o) => { calls.push(["api", url, o && o.method]); return Promise.resolve({}); },
   closeModal: () => {}, isModalOpen: () => false, closeUserMenu: () => {}, closePaneMenu: () => {},
   closeComposerMenus: () => {}, setSidebarCollapsed: () => {}, sidebarCollapsed: () => true,
+  __mode: "narrow",
+  currentTileLayoutMode: () => sb.__mode,
 };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
@@ -286,6 +290,51 @@ assert.equal(items(run("renderTileSwitcher(null)")).filter((i) => i.action === "
 sb.state.narrowTileId = "gone";
 assert.equal(visible(), "c1");
 sb.state.narrowTileId = "";
+
+// The layout mode changing reads each chat that comes into sight, once.
+{
+  const reads = () => calls.filter((c) => c[0] === "read").map((c) => c[1]);
+  const at = (mode) => { sb.__mode = mode; sb.state.tileMode = mode; sb.state.tileCollapsed = mode !== "wide"; };
+  const keepRoot = sb.state.tileRoot;
+  sb.state.tileRoot = { type: "split", id: "o", dir: "horizontal", ratio: 0.7,
+    a: { type: "split", id: "cs", dir: "horizontal", ratio: 0.5,
+      a: { type: "leaf", id: "c1", botId: "b1", podId: "p-web" },
+      b: { type: "leaf", id: "c2", botId: "b2", podId: "p-web" } },
+    b: { type: "leaf", id: "t-term", kind: "terminal", podId: "p-web", follow: true } };
+  at("narrow");
+  sb.state.narrowTileId = "";
+  sb.state.focusedTileId = "c1"; sb.state.selectedBotId = "b1";
+  sb.state.unreadCountByBot.set("b1", 1); sb.state.unreadCountByBot.set("b2", 3);
+  calls.length = 0;
+  sb.__mode = "wide";
+  run("syncResponsiveChatTiling()");
+  assert.equal(sb.state.tileMode, "wide");
+  assert.deepEqual(reads().slice().sort(), ["b1", "b2"], "going wide reads both chats, each once: " + reads());
+  // Narrow to tucked: the second chat comes into sight.
+  at("narrow");
+  sb.state.unreadCountByBot.set("b2", 2);
+  calls.length = 0;
+  sb.__mode = "tucked";
+  run("syncResponsiveChatTiling()");
+  assert.deepEqual(reads(), ["b2"], "the tools tucked away: the chat now in sight is read");
+  // Tucked to narrow with a tool shown: it stays shown, nothing is read.
+  run('showNarrowTile("t-term")');
+  sb.state.unreadCountByBot.set("b1", 1);
+  calls.length = 0;
+  sb.__mode = "narrow";
+  run("syncResponsiveChatTiling()");
+  assert.equal(sb.state.narrowTileId, "t-term", "a narrower window keeps the tool shown");
+  assert.deepEqual(reads(), []);
+  // Unchanged mode: nothing happens.
+  calls.length = 0;
+  run("syncResponsiveChatTiling()");
+  assert.deepEqual(calls, []);
+  run("showNarrowChat()");
+  sb.state.unreadCountByBot.clear();
+  at("narrow");
+  sb.state.tileRoot = keepRoot;
+  calls.length = 0;
+}
 
 // The tools tucked away: every chat shows, laid out as without the tools; the
 // switcher's trigger says which and how many tool tiles it holds, shows one in
