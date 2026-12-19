@@ -37,6 +37,7 @@ import {
   chatOnlyTileTree,
 } from "/tiles.js";
 import {
+  TILE_WORKSPACES_VERSION,
   FIRST_TILE_WORKSPACE_ID,
   MAX_TILE_WORKSPACES,
   seedTileWorkspaces,
@@ -482,14 +483,34 @@ let activeTileWorkspaceId = FIRST_TILE_WORKSPACE_ID;
 // cannot bring it back (mergeTileWorkspaces).
 const pendingTileWorkspaceIds = new Set();
 
+// The stored document is not this build's (a newer build wrote another
+// version, or something this build cannot read): this tab runs read-only,
+// from that document as far as it can be understood, else from the tree of
+// the app before workspaces, and writes nothing under TILE_WORKSPACES_KEY,
+// so going back to the newer build loses nothing.
+let tileWorkspacesForeign = false;
+let tileWorkspacesForeignToldUser = false;
+
 function readStoredTileWorkspaces() {
   const raw = storageGet(TILE_WORKSPACES_KEY);
-  if (!raw) return null;
-  let doc = null;
+  tileWorkspacesForeign = false;
+  if (raw === null || raw === "") return null;
+  let parsed;
   try {
-    doc = sanitizeTileWorkspaces(JSON.parse(raw));
+    parsed = JSON.parse(raw);
   } catch {
-    return null;
+    parsed = undefined;
+  }
+  let doc = null;
+  if (parsed && typeof parsed === "object" && parsed.v === TILE_WORKSPACES_VERSION) {
+    // This build's own format; when nothing in it is usable it is replaced.
+    doc = sanitizeTileWorkspaces(parsed);
+  } else {
+    tileWorkspacesForeign = true;
+    // Read what it can: a newer version that kept the workspaces' shape.
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.workspaces)) {
+      doc = sanitizeTileWorkspaces({ ...parsed, v: TILE_WORKSPACES_VERSION });
+    }
   }
   if (doc) for (const w of doc.workspaces) pendingTileWorkspaceIds.delete(w.id);
   return doc;
@@ -500,6 +521,15 @@ function readStoredTileWorkspaces() {
 function mergedTileWorkspaces(stored = readStoredTileWorkspaces()) {
   const doc = mergeTileWorkspaces(stored, tileWorkspaceDoc, pendingTileWorkspaceIds) || seedTileWorkspaces(null);
   return putTileWorkspaceTree(doc, liveTileWorkspace(), pendingTileWorkspaceIds.has(activeTileWorkspaceId) || !stored);
+}
+
+// What a save or a switch starts from: the stored document merged with this
+// tab's, or, while the stored one is a newer build's (read-only), this tab's
+// own, so its in-memory changes are not undone by the document it may not
+// write.
+function baseTileWorkspaces() {
+  const stored = readStoredTileWorkspaces();
+  return tileWorkspacesForeign ? currentTileWorkspaces() : mergedTileWorkspaces(stored);
 }
 
 // The active workspace as it is now, in the document's shape.
@@ -538,12 +568,20 @@ function saveTileWorkspaces(change = null) {
     if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") scheduleAdoptStoredTileLayout();
     return false;
   }
-  const base = mergedTileWorkspaces();
+  const base = baseTileWorkspaces();
   const next = change ? change(base) : base;
   if (!next) return false;
   tileWorkspaceDoc = next;
   // The workspace shown here was closed in another tab: another takes its place.
   if (!findTileWorkspace(next, activeTileWorkspaceId)) scheduleTileWorkspaceRescue();
+  if (tileWorkspacesForeign) {
+    // A newer build's document: this tab keeps its changes in memory only.
+    if (!tileWorkspacesForeignToldUser) {
+      tileWorkspacesForeignToldUser = true;
+      toast("A newer Ratchet saved the tile layout: this tab will not save layout changes. Reload to update.", "error");
+    }
+    return false;
+  }
   // An empty tree is saved too, never removed: with no document under the key,
   // the next load would seed again from the old keys (hydrateTileLayout).
   const value = JSON.stringify(next);
@@ -1460,7 +1498,7 @@ function switchTileWorkspace(id) {
   closePaneMenu();
   persistTileLayout();
   // The tree as saved, perhaps by another tab since this one last read it.
-  const doc = mergedTileWorkspaces();
+  const doc = baseTileWorkspaces();
   if (!findTileWorkspace(doc, id)) return false;
   tileWorkspaceDoc = doc;
   activeTileWorkspaceId = id;

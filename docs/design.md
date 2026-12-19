@@ -1192,6 +1192,15 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     flag write takes the document out again. The new code never writes or
     removes `ratchet.tileLayout.v2` or any older key, so a tab still running
     the old app goes on with its own tree and a rollback finds it as left.
+    **A document this build does not know** (another `v`, as a newer build
+    would write, or anything it cannot parse) is never written over: the tab
+    runs read-only from it as far as it is understood (a document with a
+    `workspaces` list is read as this version reads its own), else from the
+    tree of the app before workspaces, in memory; layout changes in that tab
+    hold until it is reloaded, the user is told once (a toast) that they are
+    not saved, and nothing is written or removed under the key, so going
+    back to the newer build loses nothing. A `v: 1` document with nothing
+    usable in it is this build's own and is replaced at the next save.
   - **Several tabs:** each tab has its own active workspace; the set of
     workspaces, their names, order and trees is shared. A tab saves its
     active workspace's tree into the stored document (merging, never

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -39,6 +40,32 @@ func tilesScriptForVM(t *testing.T) string {
 // tile model module, so `go test ./...` covers it.
 func TestTilesModuleNodeTests(t *testing.T) {
 	runWebNodeTest(t, "tiles.test.mjs")
+}
+
+// TestTileWorkspacesImports: every name of /tile-workspaces.js that app.js
+// uses is in its import list (the VM tests load both files as one script, so
+// a missing import passes them and breaks only the real page).
+func TestTileWorkspacesImports(t *testing.T) {
+	appJS, _ := appJSForVM(t)
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tile-workspaces.js", nil))
+	mod := rec.Body.String()
+	m := regexp.MustCompile(`(?s)import \{([^}]*)\} from "/tile-workspaces\.js";`).FindStringSubmatch(appJS)
+	if m == nil {
+		t.Fatal("app.js does not import /tile-workspaces.js")
+	}
+	imported := map[string]bool{}
+	for _, n := range strings.Split(m[1], ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			imported[n] = true
+		}
+	}
+	rest := strings.Replace(appJS, m[0], "", 1)
+	for _, e := range regexp.MustCompile(`(?m)^export (?:const|function) ([A-Za-z_$][\w$]*)`).FindAllStringSubmatch(mod, -1) {
+		if regexp.MustCompile(`\b`+regexp.QuoteMeta(e[1])+`\b`).MatchString(rest) && !imported[e[1]] {
+			t.Errorf("app.js uses %s from /tile-workspaces.js without importing it", e[1])
+		}
+	}
 }
 
 // TestTileWorkspacesModuleNodeTests runs web/tile-workspaces.test.mjs (node

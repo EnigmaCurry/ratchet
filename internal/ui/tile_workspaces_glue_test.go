@@ -320,14 +320,50 @@ failKeys.clear();
 assert.equal(F.run("persistTileLayout()"), true);
 assert.equal(doc().workspaces.length, 2, "saved once storage has room");
 assert.equal(writes.filter((w) => /:-?ratchet\.tileLayout(\.v2)?$/.test(w)).length, 0, "the old keys are never written or removed");
-// A malformed document: the tab seeds (here from nothing) and the next save replaces it.
+// This build's version with nothing usable in it: the tab seeds (here from
+// nothing) and the next save replaces it.
 fresh();
-store.set("ratchet.tileWorkspaces.v1", "{not json");
+store.set("ratchet.tileWorkspaces.v1", JSON.stringify({ v: 1, workspaces: [{ id: "bad id" }] }));
 const G = tab("G", { selectedBotId: "bot-b" });
 assert.equal(G.state.tileRoot, null);
 grid(G, L("g1", "bot-b"));
 G.run("persistTileLayout()");
 assert.equal(treeOf("ws1"), "chat:bot-b");
+
+// A newer build's document (v: 2): read as far as it can be understood, and
+// never written over, whatever this tab does; its changes stay in memory.
+fresh();
+const future = JSON.stringify({ v: 2, workspaces: [{ id: "ws1", name: "Main", tileRoot: L("f1", "bot-a"), extra: 1 }, { id: "wf", name: "Future", tileRoot: L("f2", "bot-c"), focusedTileId: "f2" }], closed: [], newField: true });
+store.set("ratchet.tileWorkspaces.v1", future);
+writes.length = 0;
+const N = tab("N", { selectedBotId: "bot-a" });
+assert.deepEqual([...N.run("currentTileWorkspaces()").workspaces.map((w) => w.name)], ["Main", "Future"], "understood read-only");
+assert.equal(shape(N.state.tileRoot), "chat:bot-a");
+grid(N, S("sn", "horizontal", L("f1", "bot-a"), L("n2", "bot-b")));
+assert.equal(N.run("persistTileLayout()"), false, "nothing saved");
+N.promptAnswer = "Mine";
+N.run("renameTileWorkspaceTab('ws1')");
+assert.equal(N.run("currentTileWorkspaces()").workspaces[0].name, "Mine", "the rename holds in memory");
+N.run("persistTileLayout()");
+assert.equal(N.run("currentTileWorkspaces()").workspaces[0].name, "Mine", "and is not undone by the next save from the document it may not write");
+N.run("addTileWorkspaceTab()");
+N.run("switchTileWorkspace")("wf");
+N.run("closeTileWorkspaceTab")("ws1");
+assert.equal(store.get("ratchet.tileWorkspaces.v1"), future, "the newer document is untouched");
+assert.equal(writes.filter((w) => /tileWorkspaces/.test(w)).length, 0, "not even written");
+assert.equal(N.calls.filter((c) => c.startsWith("toast:")).length, 1, "the user is told once");
+// One it cannot understand at all: the tree of the app before workspaces, in
+// memory, and still nothing written.
+fresh();
+store.set("ratchet.tileWorkspaces.v1", "{not json");
+store.set("ratchet.tileLayout.v2", JSON.stringify({ v: 2, tileRoot: L("o1", "bot-b"), focusedTileId: "o1" }));
+writes.length = 0;
+const M = tab("M", { selectedBotId: "bot-b" });
+assert.equal(shape(M.state.tileRoot), "chat:bot-b", "from the stage 2 tree");
+M.run("addTileWorkspaceTab()");
+M.run("persistTileLayout()");
+assert.equal(store.get("ratchet.tileWorkspaces.v1"), "{not json");
+assert.equal(writes.filter((w) => /tileWorkspaces/.test(w)).length, 0);
 `)
 }
 
