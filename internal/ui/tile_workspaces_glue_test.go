@@ -445,3 +445,95 @@ handlers.dblclick({ target: { closest: () => ({ dataset: { wsId: active } }) } }
 assert.equal(nameOf(active), "Main");
 `)
 }
+
+// The grid's shortcuts act only outside text fields and terminals, with no
+// menu, modal or drag in the way, and then always take the key from the
+// browser (Alt+Left would go back in history).
+func TestTileShortcutsVM(t *testing.T) {
+	runTileWorkspacesVM(t, "shortcuts", `
+fresh();
+const A = tab("A", { selectedBotId: "bot-a" });
+// a | b
+//   | t
+grid(A, S("s1", "horizontal", L("a", "bot-a"), S("s2", "vertical", L("b", "bot-b"), T("t"))));
+A.run("persistTileLayout()");
+const body = { tagName: "BODY", closest: () => null };
+const key = (k, mods = {}, target = body) => {
+  const e = { key: k, code: "", altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, repeat: false, isComposing: false, defaultPrevented: false, target, ...mods, prevented: false };
+  e.preventDefault = () => { e.prevented = true; };
+  A.calls.length = 0;
+  A.run("tileShortcutKeydown")(e);
+  return e;
+};
+let e = key("ArrowRight");
+assert.equal(e.prevented, true);
+assert.deepEqual(A.calls, ["focus:b"]);
+e = key("ArrowLeft");
+assert.equal(e.prevented, true, "taken from the browser even with no tile there");
+assert.deepEqual(A.calls, []);
+A.state.focusedTileId = "b";
+key("ArrowDown");
+assert.deepEqual(A.calls, ["focus:t"]);
+A.state.focusedToolTileId = "t";
+key("ArrowLeft");
+assert.deepEqual(A.calls, ["focus:a"], "from the focused tool tile");
+key("w", { code: "KeyW" });
+assert.deepEqual(A.calls, ["close:t"], "Alt+W closes the focused tool tile");
+e = key("w", { code: "KeyW", repeat: true });
+assert.equal(e.prevented, true);
+assert.deepEqual(A.calls, [], "not again on key repeat");
+A.state.focusedToolTileId = "";
+key("w", { code: "KeyW" });
+assert.deepEqual(A.calls, ["close:b"], "else the focused chat");
+// A tool tile tucked away is not the one closed or moved from.
+A.state.tileMode = "tucked"; A.state.tileCollapsed = true; A.state.focusedToolTileId = "t";
+A.tiledRootNode = () => A.run("chatOnlyTileTree(state.tileRoot)");
+key("w", { code: "KeyW" });
+assert.deepEqual(A.calls, ["close:b"]);
+key("ArrowLeft");
+assert.deepEqual(A.calls, ["focus:a"]);
+A.state.tileMode = "wide"; A.state.tileCollapsed = false; A.state.focusedToolTileId = ""; A.tiledRootNode = () => A.state.tileRoot;
+// One tile at a time: step through the tiles in order.
+A.state.tileMode = "narrow"; A.state.tileCollapsed = true; A.state.focusedTileId = "a";
+key("ArrowRight");
+assert.deepEqual(A.calls, ["show:b"]);
+key("ArrowDown");
+assert.deepEqual(A.calls, ["show:b"]);
+key("ArrowLeft");
+assert.deepEqual(A.calls, [], "no tile before the first");
+A.state.focusedTileId = "b";
+key("ArrowUp");
+assert.deepEqual(A.calls, ["show:a"]);
+A.state.tileMode = "wide"; A.state.tileCollapsed = false;
+// Workspaces.
+A.run("addTileWorkspaceTab()");
+const w2 = A.run("activeTileWorkspaceId");
+e = key("PageDown", { ctrlKey: true });
+assert.equal(e.prevented, true);
+assert.equal(A.run("activeTileWorkspaceId"), "ws1", "wraps to the first");
+key("PageUp", { ctrlKey: true });
+assert.equal(A.run("activeTileWorkspaceId"), w2);
+// Not ours: other keys, a text field, a terminal, a menu, a modal, a drag,
+// a key another handler took, an IME composition.
+const field = (tagName, extra = {}) => ({ tagName, closest: () => null, ...extra });
+const notTaken = (e) => { assert.equal(e.prevented, false); assert.deepEqual(A.calls, []); };
+notTaken(key("ArrowRight", { altKey: false }));
+notTaken(key("ArrowRight", { shiftKey: true }));
+notTaken(key("PageDown", { ctrlKey: true, altKey: false }));
+for (const t of [field("INPUT"), field("TEXTAREA"), field("SELECT"), field("DIV", { isContentEditable: true }), { tagName: "DIV", closest: (sel) => (sel.includes(".xterm") ? {} : null) }]) {
+  notTaken(key("PageDown", { ctrlKey: true }, t));
+  A.document.activeElement = t;
+  notTaken(key("PageDown", { ctrlKey: true }));
+  A.document.activeElement = null;
+}
+A.state.paneMenuOpen = true; notTaken(key("PageDown", { ctrlKey: true })); A.state.paneMenuOpen = false;
+A.state.userMenuOpen = true; notTaken(key("PageDown", { ctrlKey: true })); A.state.userMenuOpen = false;
+A.contextMenu = {}; notTaken(key("PageDown", { ctrlKey: true })); A.contextMenu = null;
+A.activeWsContextMenu = {}; notTaken(key("PageDown", { ctrlKey: true })); A.activeWsContextMenu = null;
+A.isModalOpen = () => true; notTaken(key("PageDown", { ctrlKey: true })); A.isModalOpen = () => false;
+A.document.body = { classList: { contains: (c) => c === "ws-resizing" } }; notTaken(key("PageDown", { ctrlKey: true })); A.document.body = undefined;
+notTaken(key("PageDown", { ctrlKey: true, defaultPrevented: true }));
+notTaken(key("PageDown", { ctrlKey: true, isComposing: true }));
+assert.equal(A.run("activeTileWorkspaceId"), w2, "none of those switched");
+`)
+}

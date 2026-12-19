@@ -52,6 +52,8 @@ import {
   pickTileWorkspaceId,
   tileWorkspaceMarks,
   tileWorkspaceLeaves,
+  neighborTileId,
+  tileShortcutOf,
 } from "/tile-workspaces.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -1704,6 +1706,51 @@ function wireTileWorkspaceTabDrag() {
     const btn = e.target && e.target.closest ? e.target.closest(".tile-ws-tab-btn") : null;
     if (btn && btn.dataset.wsId === activeTileWorkspaceId) renameTileWorkspaceTab(btn.dataset.wsId);
   });
+}
+
+// ---- The grid's keyboard shortcuts (tileShortcutOf) -------------------------
+// Alt+Arrow moves the tile focus, Alt+W closes the focused tile, and
+// Ctrl+Alt+PageUp / PageDown switch workspaces. Not while focus is in a text
+// field or a terminal (the key is theirs: a shell's Alt+Arrow, a field's), a
+// menu or modal is open, or a tile or split is being dragged; and not when
+// another handler took the key. Taken, the key's browser default (Alt+Left
+// and Alt+Right go back and forward in history) is prevented even when there
+// is no tile on that side. Checked with real key events in Firefox and
+// Chromium (docs/design.md, "Workspaces").
+function tileShortcutKeydown(e) {
+  const action = tileShortcutOf(e);
+  if (!action || e.defaultPrevented || e.isComposing) return;
+  if (contextMenu || activeWsContextMenu || state.userMenuOpen || state.paneMenuOpen || isModalOpen()) return;
+  if (tilePointerDragActive()) return;
+  if (escapeKeyBelongsToField(e.target) || escapeKeyBelongsToField(document.activeElement)) return;
+  e.preventDefault();
+  if (action === "close-tile" && e.repeat) return;
+  runTileShortcut(action);
+}
+
+function runTileShortcut(action) {
+  if (action === "workspace-prev") return cycleTileWorkspace(-1);
+  if (action === "workspace-next") return cycleTileWorkspace(1);
+  const shownTool = narrowShownToolLeaf();
+  // A focused tool tile counts while it is on screen (tucked away, it is not).
+  const shownIds = new Set(getVisibleTileLeaves().map((l) => l.id));
+  const focusedTool = state.focusedToolTileId && shownIds.has(state.focusedToolTileId) ? state.focusedToolTileId : "";
+  if (action === "close-tile") {
+    const id = (shownTool && shownTool.id) || focusedTool || state.focusedTileId;
+    if (id) closeTile(id);
+    return;
+  }
+  const dir = action.slice("focus-".length);
+  if (isOneTileShown()) {
+    // One tile at a time: step through the tiles in the switcher's order.
+    const leaves = collectTileLeaves(state.tileRoot);
+    const at = leaves.findIndex((l) => l.id === ((shownTool && shownTool.id) || state.focusedTileId));
+    const next = leaves[at + (dir === "left" || dir === "up" ? -1 : 1)];
+    if (at >= 0 && next) showNarrowTile(next.id);
+    return;
+  }
+  const id = neighborTileId(tiledRootNode(), focusedTool || state.focusedTileId, dir);
+  if (id) focusTile(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -32938,6 +32985,8 @@ function escapeLeavesShownToolTile(e) {
   if (tilePointerDragActive()) return false;
   return !escapeKeyBelongsToField(e.target) && !escapeKeyBelongsToField(document.activeElement);
 }
+
+document.addEventListener("keydown", tileShortcutKeydown);
 
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
