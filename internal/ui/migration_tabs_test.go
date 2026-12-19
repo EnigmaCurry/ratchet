@@ -23,12 +23,12 @@ func TestSidebarMigrationAcrossTabsVM(t *testing.T) {
 	}
 	code := strings.Join([]string{
 		tilesScriptForVM(t),
-		`const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout.v2";`,
-		`const OLD_CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";`,
+		slice("const CHAT_TILE_LAYOUT_KEY = ", "const CHAT_TILE_RESIZER_PX"),
 		`const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";`,
 		`const SIDEBAR_MIGRATED_KEY = "ratchet.sidebarMigrated";`,
 		slice("function persistTileLayout()", "// ---------------------------------------------------------------------------\n// 1c."),
 		slice("// 1c. Tool tiles", "// The grid's layout mode for `root`"),
+		"function __listenStorage() {\n" + slice("  window.addEventListener(\"storage\", (ev) => {\n    if (ev.key === SIDEBAR_MIGRATED_KEY", "\n  });") + "\n  });\n}",
 	}, "\n")
 	script := `
 const assert = require("node:assert/strict");
@@ -42,7 +42,7 @@ const tab = (name, selectedBotId) => {
   const sb = {
     name,
     state: { tileRoot: null, focusedTileId: "", focusedToolTileId: "", narrowTileId: "", selectedBotId, pods: [], me: { username: "u" }, podPreviewEnabled: false, podPreviewCdpEnabled: false },
-    window: { innerWidth: 1600 },
+    window: { innerWidth: 1600, addEventListener: (type, fn) => { if (type === "storage") sb.onStorage = fn; } },
     document: { documentElement: { clientWidth: 0 } },
     initialDeepLinkHandled: false,
     renders: 0,
@@ -159,6 +159,20 @@ assert.equal(migrate(A), true);
 B.run("persistTileLayout()");
 flush();
 assert.equal(B.renders, 1, "B shows the taken tree");
+
+// 7b. A tab that saves nothing and checks nothing still takes the migrated
+// tree when the flag's storage event arrives.
+fresh();
+A = tab("A", "bot-a"); B = tab("B", "bot-b");
+boot(A); boot(B);
+B.run("__listenStorage()");
+assert.equal(migrate(A), true);
+B.onStorage({ key: "ratchet.tileLayout.v2", newValue: "{}" });
+flush();
+assert.equal(shape(B), "chat:bot-b", "another key's event changes nothing");
+B.onStorage({ key: "ratchet.sidebarMigrated", newValue: "1" });
+flush();
+assert.equal(shape(B), "h(chat:bot-b,files)", "the flag's event: B took A's migrated tree");
 
 // 8. A tab still running the old app (no tool tiles, no flag, the old key).
 const oldSave = (botId) => store.set("ratchet.tileLayout", JSON.stringify({ v: 1, tileRoot: { type: "leaf", id: "o-" + botId, botId, podId: "pod-1" }, focusedTileId: "o-" + botId }));
