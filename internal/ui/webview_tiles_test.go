@@ -487,6 +487,57 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
   runTimeouts();
   await flush();
   assert.deepEqual(servicesGets(), [], "a viewer fetches nothing");
+
+  // ---- A view's title is the file's, so anyone who can write the file
+  // chooses it, and every member sees it: it is text in the title bar and on
+  // the state page, never markup.
+  const evil = '<img src=x onerror="globalThis.pwned=1">';
+  run("setPodServicesSnapshot")("p3", { pod_id: "p3", container_running: true, config_known: true,
+    services: [{ name: "web", state: "running" }], views: [{ name: "x", title: evil, mode: "iframe", service: "web" }] });
+  const X = run("createToolTileLeaf")("webview", "p3", { view: "x" });
+  sb.state.tileRoot = X;
+  mounted.clear();
+  const hX = mountTile(X);
+  sb.renderMain();
+  await flush();
+  const headX = run("renderWebviewTileHeadHTML")(X, pods[2], "seen");
+  assert.ok(!headX.includes("<img") && headX.includes("&lt;img src=x onerror=&quot;"), "the title bar shows the title as text: " + headX);
+  assert.equal(page(hX), "not-owner");
+  assert.ok(!hX._html.includes("<img") && hX._html.includes("&lt;img src=x"), "the state page shows it as text: " + hX._html);
+  assert.ok(hX._html.includes("<code>web</code> is running"), "a member is told the view's service runs: " + hX._html);
+  // A view with no service (a port only): nothing is said of a service.
+  run("setPodServicesSnapshot")("p3", { pod_id: "p3", container_running: true, config_known: true, services: [], views: [{ name: "x", title: "X", mode: "iframe" }] });
+  sb.renderMain();
+  await flush();
+  assert.equal(page(hX), "not-owner");
+  assert.ok(!/service/i.test(hX._html.replace(/data-[a-z-]+="[^"]*"/g, "")) && hX._html.includes("The Pod is running"), "a port-only view names no service: " + hX._html);
+
+  // ---- Start is sent once however often it is pressed while it runs.
+  servicesBody = full();
+  run("setPodServicesSnapshot")("p1", full());
+  const D2 = run("createToolTileLeaf")("webview", "p1", { view: "docs" });
+  const W2 = run("createToolTileLeaf")("webview", "p1", { view: "site" });
+  sb.state.tileRoot = { type: "split", id: "s7", dir: "horizontal", ratio: 0.5, a: D2, b: W2 };
+  mounted.clear();
+  const hD2 = mountTile(D2);
+  mountTile(W2);
+  sb.renderMain();
+  await flush();
+  assert.equal(page(hD2), "service-down");
+  apiCalls.length = 0;
+  const presses = [run("runWebviewTileAction")(D2.id), run("runWebviewTileAction")(D2.id), run("runWebviewTileAction")(D2.id)];
+  assert.equal(page(hD2), "busy", "the tile says it is starting");
+  await Promise.all(presses);
+  await flush();
+  assert.deepEqual(apiCalls.filter((u) => u.endsWith("/start POST")), ["/api/pods/p1/services/api/start POST"], "one start: " + apiCalls.join(" | "));
+
+  // ---- ↗ opens the view in a tab that cannot reach this page (no opener).
+  const tabs = [];
+  sb.window.open = () => { const t = { opener: sb.window, closed: false, url: "", location: { replace(u) { t.url = u; } }, close() { t.closed = true; } }; tabs.push(t); return t; };
+  await run("openWebviewTab")(W2.id);
+  assert.equal(tabs.length, 1);
+  assert.equal(tabs[0].opener, null, "the tab has no opener");
+  assert.ok(tabs[0].url.startsWith("https://x.preview.test/enter?") && tabs[0].url.endsWith("&8000/"), "it opens the view's own page: " + tabs[0].url);
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
@@ -510,14 +561,16 @@ func TestTileWorkspacesWebviewVersionVM(t *testing.T) {
 	runTileWorkspacesVM(t, "webview version", `
 fresh();
 const WV = (id, view) => ({ type: "leaf", id, kind: "webview", podId: "pod-1", view });
-const A = tab("A", { selectedBotId: "bot-a" });
+const dotsSpy = (sb) => { sb.syncPodViewDots = () => sb.calls.push("dots"); };
+const dots = (sb) => sb.calls.filter((c) => c === "dots").length;
+const A = tab("A", { selectedBotId: "bot-a", before: dotsSpy });
 grid(A, S("s1", "horizontal", L("c1", "bot-a"), WV("wv1", "site")));
 assert.equal(A.run("persistTileLayout()"), true);
 assert.equal(doc().v, 2, "stored as version 2 with a Webview tile");
 assert.equal(treeOf("ws1"), "h(chat:bot-a,webview@pod-1)");
 assert.equal(doc().workspaces[0].tileRoot.b.view, "site");
 // Another tab of this build reads it and may write it.
-const B = tab("B", { selectedBotId: "bot-a" });
+const B = tab("B", { selectedBotId: "bot-a", before: dotsSpy });
 assert.equal(shape(B.state.tileRoot), "h(chat:bot-a,webview@pod-1)");
 assert.equal(B.run("persistTileLayout()"), true, "not read-only");
 assert.equal(B.calls.filter((c) => c.startsWith("toast:")).length, 0);
@@ -530,9 +583,15 @@ assert.deepEqual([...A.run("otherTileWorkspaceRoots()")].map(shape), ["h(chat:bo
 grid(A, L("c2", "bot-b"));
 A.run("persistTileLayout()");
 assert.equal(doc().v, 2, "the hidden workspace still has one");
+// Another tab's save: B's dots follow the workspaces it hears of.
+const bDots = dots(B);
+hear(B);
+assert.equal(dots(B), bDots + 1, "another tab's save repaints the views dots");
 A.apiCalls.length = 0;
 A.confirmAnswer = true;
+const aDots = dots(A);
 A.run("closeTileWorkspaceTab")("ws1");
+assert.equal(dots(A), aDots + 1, "closing a workspace repaints the views dots (a view open only there gets its dot back)");
 assert.equal(doc().workspaces.length, 1);
 assert.equal(doc().v, 1, "no Webview tile left: version 1 again");
 assert.deepEqual(A.apiCalls, [], "closing a workspace with a Webview tile asks the server nothing");
