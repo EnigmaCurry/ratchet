@@ -124,7 +124,8 @@ const sb = {
     sb.state.selectedBotId = (l && l.botId) || "";
   },
   persistTileLayout: () => {}, persistSelectedBot: () => {},
-  syncBotHash: () => {}, markBotRead: () => {}, ensureSpeechHistoryLoaded: () => {},
+  syncBotHash: () => {}, ensureSpeechHistoryLoaded: () => {},
+  markBotRead: (id) => { calls.push(["read", id]); sb.state.unreadCountByBot.delete(id); },
   pruneUnfocusedAutoTts: () => {}, getTileElById: () => null,
   getTerminalTileCtrl: () => null, disposeMountedTileEl: (id) => calls.push(["dispose", id]),
   api: (url, o) => { calls.push(["api", url, o && o.method]); return Promise.resolve({}); },
@@ -284,6 +285,51 @@ assert.equal(items(run("renderTileSwitcher(null)")).filter((i) => i.action === "
 // A stale narrowTileId (the tile is gone) shows the chat.
 sb.state.narrowTileId = "gone";
 assert.equal(visible(), "c1");
+sb.state.narrowTileId = "";
+
+// Unread: while a tool tile covers the chat, its replies count unread (the
+// chat is not in sight); the chat shown again by any route reads them.
+const reads = () => calls.filter((c) => c[0] === "read").map((c) => c[1]);
+const unreadWhileTool = (tile = "t-term") => {
+  run('showNarrowTile("' + tile + '")');
+  assert.equal(run('isBotVisibleInTiles("b1")'), false, "a covered chat is not in sight");
+  sb.state.unreadCountByBot.set("b1", 2);
+  calls.length = 0;
+};
+sb.state.tileCollapsed = true;
+sb.state.focusedTileId = "c1"; sb.state.selectedBotId = "b1";
+// 1. Back.
+unreadWhileTool();
+back();
+assert.equal(visible(), "c1");
+assert.deepEqual(reads(), ["b1"], "Back reads the chat");
+assert.equal(sb.state.unreadCountByBot.has("b1"), false);
+// 2. The switcher's chat entry.
+unreadWhileTool();
+run('showNarrowTile("c1")');
+assert.deepEqual(reads(), ["b1"], "the switcher's chat entry reads it");
+// 3. The window going wide.
+unreadWhileTool();
+sb.state.tileCollapsed = false;
+run("noteTileCollapsedChange(true, false)");
+assert.deepEqual(reads(), ["b1"], "crossing to wide reads it");
+sb.state.tileCollapsed = true;
+// 4. Picking the bot (focusTile on its chat).
+unreadWhileTool();
+run('focusTile("c1")');
+assert.ok(reads().includes("b1"), "picking the bot reads it");
+// Showing a tool reads nothing; a hidden tab reads nothing on Back.
+unreadWhileTool();
+assert.deepEqual(reads(), []);
+sb.document.hidden = true;
+back();
+assert.deepEqual(reads(), [], "a hidden tab leaves it unread");
+assert.equal(sb.state.unreadCountByBot.get("b1"), 2);
+sb.document.hidden = false;
+// The chat already in sight with nothing unread: no extra reads.
+calls.length = 0;
+run("showNarrowChat()");
+assert.deepEqual(reads(), []);
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

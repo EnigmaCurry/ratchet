@@ -714,8 +714,9 @@ function syncFollowingToolTiles() {
 function syncResponsiveChatTiling() {
   const nextCollapsed = computeChatTilingCollapsed();
   if (nextCollapsed === state.tileCollapsed) return;
-  noteTileCollapsedChange(state.tileCollapsed, nextCollapsed);
+  const prevCollapsed = state.tileCollapsed;
   state.tileCollapsed = nextCollapsed;
+  noteTileCollapsedChange(prevCollapsed, nextCollapsed);
   if (collectTileLeaves(state.tileRoot).length > 1) {
     renderMain({ scroll: "keep" });
     renderSidebar();
@@ -18816,12 +18817,23 @@ function showNarrowTile(tileId, opts = {}) {
   }
 }
 
+// Replies that came while a tool tile covered the chat on a narrow window
+// count as unread; they are read the moment the chat is in sight again (Back,
+// the switcher, the grid going wide, a bot picked: focusTile does that one).
+function markShownChatsRead() {
+  if (document.hidden) return;
+  for (const id of getVisibleTileBotIds()) {
+    if ((state.unreadCountByBot.get(id) || 0) > 0) markBotRead(id);
+  }
+}
+
 // Back to the focused chat on a narrow window.
 function showNarrowChat(opts = {}) {
   const had = Boolean(state.narrowTileId);
   state.narrowTileId = "";
   if (had) state.focusedToolTileId = "";
   if (!opts.skipHistory) popMobileBackPredicate((k) => k === "tile" || k === "ws", Boolean(opts.fromPopstate));
+  if (had) markShownChatsRead();
   if (had && !opts.skipRender) {
     renderMain({ scroll: "keep" });
     sendPresence();
@@ -18834,6 +18846,7 @@ function noteTileCollapsedChange(prev, next) {
   if (Boolean(prev) === Boolean(next)) return;
   state.narrowTileId = "";
   popMobileBackPredicate((k) => k === "tile" || k === "ws");
+  markShownChatsRead();
 }
 
 // A tool tile comes into view: shown on a narrow window, focused on a wide one.

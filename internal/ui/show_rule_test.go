@@ -73,7 +73,7 @@ const sb = {
   podPreviewShowInFlight: false,
   state: {
     pods, bots, tileCollapsed: false, narrowTileId: "", focusedToolTileId: "", focusedTileId: "c1",
-    selectedBotId: "b1", botToolDots: new Map(),
+    selectedBotId: "b1", botToolDots: new Map(), unreadCountByBot: new Map(),
     tileRoot: { type: "split", id: "s1", dir: "horizontal", ratio: 0.5,
       a: { type: "leaf", id: "c1", botId: "b1", podId: "p1" },
       b: { type: "leaf", id: "c2", botId: "b2", podId: "p2" } },
