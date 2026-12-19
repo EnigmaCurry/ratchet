@@ -24997,12 +24997,15 @@ function handleShowFileEvent(ev) {
 }
 
 // ---- Where a bot's show_file / show_preview lands ---------------------------
+// Only a bot whose chat tile is on screen (in the active workspace, not
+// covered by a shown tool tile) changes what is on screen:
 // 1. The Pod has a tile of that kind: the file or page goes there (Files: the
 //    Pod's tile by filesTilesOfPod's order; Preview: the Pod's preview owner).
-// 2. Else, when the bot's chat tile is on screen, a new tile pinned to the Pod
-//    is added beside it.
-// 3. Else nothing moves: a dot on the bot's chat title bar, the narrow header
-//    and its sidebar row opens the tile (and loads it) when clicked.
+// 2. Else a new tile pinned to the Pod is added beside the bot's chat tile.
+// 3. A bot whose chat is not on screen moves nothing, not even a tile of the
+//    Pod's: a dot on the bot's chat title bar, the narrow header, its sidebar
+//    row and the tab of the workspace holding its chat opens the tile (and
+//    loads it) when clicked.
 // A bot never takes the keyboard focus, and a narrow window stays on what it
 // shows: a tile added or loaded out of sight gets the dot too.
 
@@ -25060,6 +25063,10 @@ function addToolTileForShow(kind, podId, anchorId, opts = {}) {
 }
 
 function routeBotShow(kind, podId, botId, target) {
+  if (botId && !isBotVisibleInTiles(botId)) {
+    setBotToolDot(botId, { kind, podId, target, tileId: "" });
+    return;
+  }
   const existing = botShowTileId(kind, podId);
   if (existing) {
     const applied = applyBotShow(kind, podId, existing, target);
@@ -25067,7 +25074,7 @@ function routeBotShow(kind, podId, botId, target) {
     return;
   }
   const chatLeaf = botId ? findTileLeafByBotId(state.tileRoot, botId) : null;
-  if (chatLeaf && isBotVisibleInTiles(botId)) {
+  if (chatLeaf) {
     const id = addToolTileForShow(kind, podId, chatLeaf.id, { show: false, focus: false });
     if (id) {
       const applied = applyBotShow(kind, podId, id, target);

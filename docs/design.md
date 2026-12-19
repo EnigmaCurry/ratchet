@@ -1031,13 +1031,17 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   A Files view whose folder was deleted (also while its tile was hidden)
   goes back to the root's gallery.
 - **Where a bot's `show_file` / `show_preview` lands** (the owner's rule): the
-  event's own Pod, never the selected one. If the Pod has a tile of that kind,
+  event's own Pod, never the selected one. Only a bot whose chat tile is on
+  screen (in the active workspace, and not covered by a tool tile shown in
+  its place) changes what is on screen: if the Pod has a tile of that kind,
   it is used (Files: the focused Files tile of the Pod, else one pinned to it,
   else one following it, in tree order; Preview: the Pod's Preview tile as
-  above). Else, if the bot's chat tile is on screen, a tile pinned to the Pod
-  is added beside that chat tile and loaded. Else nothing moves: a pulsing dot
-  appears on the bot's chat title bar, on the narrow header and on its sidebar
-  row ("<bot> showed a file / folder / page: open it"); clicking it brings the
+  above), else a tile pinned to the Pod is added beside that chat tile and
+  loaded. A bot whose chat is not on screen moves nothing, not even the Pod's
+  own tile (it is not navigated): a pulsing dot
+  appears on the bot's chat title bar, on the narrow header, on its sidebar
+  row and on the tab of the workspace that holds its chat ("<bot> showed a
+  file / folder / page: open it"); clicking it brings the
   tile into view (adding it beside the bot's chat when there is none) and
   loads what was shown. A bot never takes the keyboard focus and never
   switches what a narrow window shows: a tile added or loaded out of sight
@@ -1162,9 +1166,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     not in presence (`visible_bot_ids`) and its replies count as unread; the
     count shows on the workspace's tab (summed over its chats) and clears
     when the workspace is shown. A bot's `show_file` / `show_preview` adds or
-    loads a tile only when the bot's chat is in the active workspace and on
-    screen; otherwise the pulsing dot shows on the bot's sidebar row (and,
-    on narrow, the switcher) and on the tab of the workspace that holds the
+    loads a tile (navigating an existing one included) only when the bot's
+    chat is in the active workspace and on screen, with one workspace or
+    many; otherwise the pulsing dot shows on the bot's sidebar row (and, on
+    narrow, the switcher) and on the tab of the workspace that holds the
     bot's chat; the sidebar row's dot works as before.
   - **Following tool tiles** follow the focused chat of their own workspace:
     each workspace keeps its own focused tile.

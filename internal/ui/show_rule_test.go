@@ -8,12 +8,14 @@ import (
 )
 
 // Where a bot's show_file / show_preview lands: the Pod's tile of that kind
-// when it has one (Files: the focused tile, else pinned, else following);
+// when it has one (Files: the focused tile, else pinned, else following) and
+// the bot's chat is on screen;
 // else a new tile pinned to the Pod beside the bot's chat tile when that chat
 // is on screen (no keyboard focus taken, a narrow window not switched);
 // else a dot on the bot (title bar, narrow header, sidebar row) whose click
-// adds and loads the tile and brings it into view. A tile loaded or added out
-// of sight on a narrow window gets the dot too.
+// adds and loads the tile and brings it into view. A bot whose chat is not on
+// screen changes nothing on screen, not even the Pod's own tile. A tile loaded
+// or added out of sight on a narrow window gets the dot too.
 func TestBotShowRuleVM(t *testing.T) {
 	appJS, slice := appJSForVM(t)
 	for _, want := range []string{
@@ -152,11 +154,19 @@ showFile("b1", "p1", "/workspace/d.go");
 assert.equal(opens()[0][3], "fol", "the focused tile comes first");
 sb.state.focusedToolTileId = "";
 
-// 4. A tile of the Pod is used even when the bot is not on screen.
+// 4. The bot's chat is not on screen: even the Pod's own tile is left as it
+// is (nothing navigates), and a dot waits; its click loads the Pod's tile.
+const before4 = JSON.stringify(sb.state.tileRoot);
 calls.length = 0;
 showFile("b3", "p1", "/workspace/e.go");
-assert.equal(opens()[0][3], f1);
-assert.equal(dot("b3"), null, "on a wide grid the tile is on screen");
+assert.equal(opens().length, 0, "the Pod's Files tile does not navigate");
+assert.equal(JSON.stringify(sb.state.tileRoot), before4, "no tile added");
+assert.equal(dot("b3"), "files:p1:");
+calls.length = 0;
+run('openBotToolDot("b3")');
+assert.equal(opens()[0][3], f1, "the click loads the Pod's tile");
+assert.equal(leaves("files").length, 2, "and adds none");
+sb.state.focusedToolTileId = "";
 
 // 5. No tile for the Pod, the bot not on screen: nothing moves, a dot.
 const before = JSON.stringify(sb.state.tileRoot);
@@ -237,10 +247,12 @@ calls.length = 0;
 showFile("b1", "p2", "/workspace/m.go");
 assert.equal(leaves("files").length, 1, "no tile added");
 assert.equal(dot("b1"), "files:p2:");
-// A shown tile of the Pod is used without a dot.
+// Even a shown tile of the Pod is left as it is: the bot's chat is covered.
 sb.state.botToolDots.clear();
+calls.length = 0;
 showFile("b1", "p1", "/workspace/o.go");
-assert.equal(dot("b1"), null, "the shown tile is on screen");
+assert.equal(opens().length, 0, "the shown tile does not navigate");
+assert.equal(dot("b1"), "files:p1:");
 // Back on the chat, the Pod's tile is loaded out of sight: a dot points at it.
 run("showNarrowChat()");
 calls.length = 0;
