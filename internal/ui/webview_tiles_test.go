@@ -565,6 +565,29 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
   sb.state.tileRoot = { type: "leaf", id: "c1", botId: "bot1", podId: "p1" };
   run("restorePodViews")("p1");
   assert.equal(sb.state.tileRoot.dir, "horizontal");
+  // An empty workspace: the three views fill the grid's own box, the window
+  // less the left sidebar. At 1440 x 700 (a 648 px grid) with the sidebar
+  // open (1152 px) that is two columns (rows of 2 and 1); with it closed
+  // (1440 px), one row of three.
+  const restoreEmpty = (collapsed) => {
+    sb.sidebarCollapsed = () => collapsed;
+    sb.tileGridHeightPx = () => 648;
+    sb.state.tileRoot = null;
+    sb.state.focusedTileId = "";
+    sb.state.focusedToolTileId = "";
+    run("restorePodViews")("p1");
+    const root = sb.state.tileRoot;
+    sb.sidebarCollapsed = () => false;
+    sb.tileGridHeightPx = () => 848;
+    return root;
+  };
+  const open2 = restoreEmpty(false);
+  assert.equal(open2.dir, "vertical", "two rows: " + JSON.stringify(open2));
+  assert.equal(open2.a.dir, "horizontal", "the first of two columns");
+  assert.equal(run("collectTileLeaves")(open2).length, 3);
+  const closed3 = restoreEmpty(true);
+  assert.equal(closed3.dir, "horizontal", "one row: " + JSON.stringify(closed3));
+  assert.ok(closed3.a.dir !== "vertical" && closed3.b.dir !== "vertical", "no stacked row");
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
