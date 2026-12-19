@@ -250,7 +250,7 @@ Each Pod has one interactive `tmux` server for the web terminal, on its own sock
 - **Detach and Stop:** **Detach** closes one tile's connection; its view and every window keep running. **Stop** (`POST /api/pods/{podID}/terminal/stop`) is Pod-wide: it kills the whole tmux server and its process tree, and every terminal tile of that Pod shows **Start**.
 
 ### 4.7 Pod Services (`/workspace/etc/services.toml`)
-A Pod can declare long-running commands (dev servers, workers) in a file inside the Pod, written by a bot or by hand. There is no editing UI; the API reports the file and its live state, and declares **views** (pages a later Webview tile can open full-frame). Code: `internal/podsvc` (parser), `internal/sandbox/services.go` (supervisor), `internal/server/pod_services.go` (API), `internal/actor/pod_services_tool.go` (bot tool).
+A Pod can declare long-running commands (dev servers, workers) in a file inside the Pod, written by a bot or by hand. There is no editing UI; the API reports the file and its live state, and declares **views** (pages a Webview tile opens full-frame, section 9). Code: `internal/podsvc` (parser), `internal/sandbox/services.go` (supervisor), `internal/server/pod_services.go` (API), `internal/actor/pod_services_tool.go` (bot tool).
 
 ```toml
 [[service]]
@@ -864,7 +864,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   right-hand workspace pane, resizer or Files / Terminal / Preview pill.
   - **Adding tool tiles:** **＋ Tile** in the header (for the focused chat's
     Pod), the menu of a Pod row (right-click or long-press the row: a Terminal,
-    Files or Preview tile for that Pod, New bot, Pod settings; Unlock instead of
+    Files or Preview tile for that Pod, Restore views when it has views with no
+    tile, New bot, Pod settings; Unlock instead of
     the tiles while the Pod is locked) and the tile switcher's "＋ … tile"
     entries on a narrow window. A new tool tile is pinned to its Pod and goes
     beside the focused tile. A Pod row's green `>_` focuses (or, on a narrow
@@ -1030,6 +1031,40 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   the focus afterwards, and goes too when no chat or Pod is left), and its Files cache and views are dropped.
   A Files view whose folder was deleted (also while its tile was hidden)
   goes back to the root's gallery.
+  **Webview tiles:** a Webview tile is a tool tile pinned to a Pod and one of
+  its configured views (section 4.7). Its only chrome is the title bar: the
+  view's title, the Pod's name, ↻ (reload), ↗ (open in a new tab; the owner
+  only, when iframes are allowed) and close; it has no toolbar, address bar
+  or viewport settings and writes nothing to the saved Preview defaults. It
+  reuses a Preview controller keyed by its tile id. An `iframe` view goes
+  through the preview proxy at the view's own port and path; a `chrome` view
+  uses the Pod's shared Live Chrome and follows the Preview tiles' one-tile
+  rule above (it is a candidate like a Preview tile, shows "Live Chrome is
+  shown in another tile" with **Show here** when another tile holds it, and
+  leaves no hand-over of its own, so a Preview tile that takes the page back
+  navigates to its own port and path; a `show_preview` step still goes to a
+  Preview tile). An `iframe` view is never part of the hand-over. When the
+  view cannot be shown the tile shows a page instead of the frame: the lock
+  screen with Unlock (locked Pod); the Pod or service not running, with its
+  state and **▶ Start** (the Pod, or the view's service; editors only, a
+  viewer is told an editor can start it); a file with errors, with **Read the
+  file again**; "This view is no longer configured" with **Close** (the view
+  was removed from the file); "Only the Pod's owner can see its pages"
+  (Preview is owner-only, so members see the state but no page); and a
+  failed request with **Try again**. Starting goes through the services API
+  (`POST …/services/{name}/start`), whose answer replaces the tile's
+  snapshot. A hidden Webview tile (tucked behind the switcher on a narrow
+  window, or a tool tile under 200 px) is unmounted like a Preview tile: it
+  holds no preview ticket, keepalive or Live Chrome socket until it is shown.
+  **Restore views:** nothing opens by itself. A Pod row shows a small dot when
+  any of the Pod's configured views has no Webview tile (its tooltip says
+  how many), and the Pod's menu then has **Restore views (N)**, which adds a
+  tile for each missing view beside the focused tile and keeps the ones
+  already open; with nothing to restore the dot and the entry are hidden.
+  The UI keeps one services snapshot per Pod: the GET answer (full for the
+  owner, live state and view names for other members) updated by
+  `pod_services` SSE events, fetched again on reconnect, after unlock, and
+  when an event says the file changed; a locked event forgets it.
 - **Where a bot's `show_file` / `show_preview` lands** (the owner's rule): the
   event's own Pod, never the selected one. Only a bot whose chat tile is on
   screen (in the active workspace, and not covered by a tool tile shown in
@@ -1271,6 +1306,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     - `🏃‍♂️‍➡️` — Pod container **`active` / `booting`** (streaming live CPU/RAM telemetry over SSE every 2 s into the hover tooltip).
     Clicking `🔓`, `😴`, or `🏃‍♂️‍➡️` (or opening **Pod Settings $\rightarrow$ Container**) launches an `htop`-style full-width live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), `Lock Pod` (for encrypted Pods), and `Reset Container`.
     The **Container** tab also shows how much disk the Pod's persistent `ratchet-ws-<slug>` volume uses (`GET /api/pods/{podID}/volume`, Pod viewers; `?refresh=1` re-measures). `du` runs in a throwaway `ratchet-du-<slug>` helper, never in the Pod's own container, so it works while the container is reaped or reset and, for an encrypted Pod, measures the `gocryptfs` ciphertext without the key, even while locked. The helper is powerless by construction: only the operator's configured sandbox image (never a Pod's own `sandbox_image` or derived package image), its `ENTRYPOINT` replaced, uid `1000:1000` with every capability dropped and `no-new-privileges`, `--network none`, read-only root with tiny `noexec` tmpfs, the volume mounted `:ro`, 64 MiB / half a core, auto-removed; du's output is capped and its stderr only counted, never logged. Files a Pod made unreadable to uid 1000 make the figure a lower bound (`≥`). Results are cached 60 s per Pod (failures 10 s) and a fresh cached value is served without waiting on anything. A refresh re-measures at most every 10 s per Pod and per requesting user across Pods (otherwise the last value comes back marked stale). All requests for one Pod share a single measurement; at most 3 helpers run on the host and 1 per user, and a user joining a Pod's queued measurement lends it their own free slot, so one busy viewer cannot hold a shared Pod back for its other users. A measurement that cannot get a slot within 15 s, or a caller whose request ends first, gets the last value (marked stale) or a retryable `503 busy`. Pod deletion marks the Pod as being removed, cancels its measurement at once whether queued or running, and waits (at most 30 s) for it to end before removing the volume. A measurement re-checks the mark immediately before creating its helper, so one that has not reached that point never binds the volume. A create request already sent when deletion begins is waited for: Ratchet gives up on it after 30 s, which is before deletion stops waiting, so the volume is removed after the engine has answered it. Only an engine that is still processing a create Ratchet has given up on could bind (and so re-create) the volume after deletion; the engines' named-volume binds always auto-create, so this exclusion is the guard and that residual case is not prevented. A volume that does not exist yet is reported as such, cached for 5 s, and never created by measuring.
+    The **Container** tab also has the Pod's **services panel**, beside the volume usage: read-only, live from `pod_services` events. Per service it lists the state, port (owner), restart policy and restart count (owner), and last exit code; the owner can open a log tail (the last 80 lines, `GET …/services/{name}/logs`, re-read a second after a change). Below it are the configured views (port and path for the owner, and which have no open tile) and any error in the file (its text for the owner only; other members see that the file has errors). Its only actions are the existing calls: **Start**, **Stop**, **Restart** and **Reload file** for editors and the owner; viewers get no buttons. There is no editing: the file is changed in the Pod.
   - **Pod Settings (`[⚙]`):** Opt into **Zero-Knowledge Encrypted Workspace (`gocryptfs`)** at Pod creation and configure the per-Pod **FIDO auth auto-lockout** duration (default `12` hours, plus inline Extend Timeout and Lock/Unlock actions), manage **Active & Archived Bots** on the **Bots** tab (linking directly to each active bot's settings, archiving/restoring bots via `POST /api/bots/{botID}/archive`, and permanently deleting archived bots via `DELETE /api/bots/{botID}` — Bot Settings itself only offers **Archive Bot**, enforcing a two-step archive-then-delete guard unless the entire Pod is deleted), export/restore complete **Pod Archives** (`.7z` or WebAuthn-encrypted `.7z.fido` containing `/workspace` plus `.ratchet-pod-archive.json` with Pod settings/env, all active & archived bots, their configurations, spilled blobs, media attachments, compaction checkpoints, schedules, and full chat histories), configure Pod-shared secrets/env vars, Control Plane container resource limits (**Max CPU** in cores and **Max Memory** in MB, applied live via Docker cgroups), toggle **Privileged Pod** (`Restart required` badge until Control Plane restart) and **Allow messages from privileged pods**, install/toggle Skills, or manage Pod webhooks. **Permanently Delete Pod** lives only on a dedicated **Danger Zone** tab (the last tab) so it can never be triggered from General/Runtime/Access.
   - **Global Settings:** View `bifrost` / SearXNG endpoint status and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
   - **Sidebar Drag-and-Drop Reordering:** Pod rows and Bot rows are HTML5-draggable. Pods reorder up/down (persisted via `PUT /api/pods/order`), and Bots reorder up/down **within their current Pod only** (persisted via `PUT /api/pods/{podID}/bots/order`) — bots never move across Pods. Drops are applied optimistically then reconciled on error, with a crisp glowing `--accent` drop indicator at the top/bottom edge of the target row/section. Reordering is live-synced across tabs via the `pods_reordered` / `bots_reordered` SSE events.
