@@ -113,6 +113,33 @@ test("saving a tree keeps the stored name and place, and never brings back a clo
   assert.equal(W.putTileWorkspaceTree(afterClose, { id: "bad id", tileRoot: tree }), afterClose);
 });
 
+test("what only this tab knows survives a stale stored document", () => {
+  const stored = W.addTileWorkspace(W.seedTileWorkspaces(leaf("a", "bot-a"), "a"), "b", "B");
+  assert.equal(W.mergeTileWorkspaces(null, stored), stored);
+  assert.equal(W.mergeTileWorkspaces(stored, null), stored);
+  assert.equal(W.mergeTileWorkspaces(null, null), null);
+  // This tab added c and closed b, and neither write stuck.
+  let local = W.addTileWorkspace(stored, "c", "C");
+  local = W.closeTileWorkspace(local, "b").doc;
+  const renamed = W.renameTileWorkspace(stored, "ws1", "Elsewhere");
+  const merged = W.mergeTileWorkspaces(renamed, local);
+  assert.deepEqual(ids(merged), ["ws1", "c"]);
+  assert.equal(merged.workspaces[0].name, "Elsewhere", "the stored name wins");
+  assert.deepEqual(merged.closed, ["b"]);
+  // Another tab closed c: it is not brought back.
+  const closedElsewhere = { ...renamed, closed: ["c"] };
+  assert.deepEqual(ids(W.mergeTileWorkspaces(closedElsewhere, local)), ["ws1"]);
+  assert.deepEqual(W.mergeTileWorkspaces(closedElsewhere, local).closed, ["c", "b"]);
+  // Never fewer than one workspace.
+  const onlyB = { v: 1, workspaces: [{ id: "b", name: "B", tileRoot: null, focusedTileId: "" }], closed: [] };
+  assert.equal(W.mergeTileWorkspaces(onlyB, { v: 1, workspaces: [], closed: ["b"] }), onlyB);
+  // Not over the cap.
+  let full = W.seedTileWorkspaces(null);
+  for (let i = 2; i <= W.MAX_TILE_WORKSPACES; i++) full = W.addTileWorkspace(full, `s${i}`);
+  let mine = W.addTileWorkspace(W.seedTileWorkspaces(null), "mine");
+  assert.equal(W.mergeTileWorkspaces(full, mine).workspaces.length, W.MAX_TILE_WORKSPACES);
+});
+
 test("add, rename, close and move", () => {
   let doc = W.seedTileWorkspaces(leaf("a", "bot-a"), "a");
   assert.equal(W.addTileWorkspace(doc, "ws1"), null, "id taken");
@@ -230,8 +257,11 @@ test("the grid's shortcuts are exactly those keys", () => {
   assert.equal(k("ArrowUp", { altKey: true }), "focus-up");
   assert.equal(k("ArrowDown", { altKey: true }), "focus-down");
   assert.equal(k("w", { altKey: true }, "KeyW"), "close-tile");
-  assert.equal(k("∑", { altKey: true }, "KeyW"), "close-tile", "by key position");
-  assert.equal(k("w", { altKey: true }, "KeyZ"), "", "by key position, not letter");
+  assert.equal(k("W", { altKey: true }, "KeyW"), "close-tile", "Caps Lock");
+  assert.equal(k("w", { altKey: true }, "KeyZ"), "close-tile", "the letter typed (AZERTY's W key)");
+  assert.equal(k("z", { altKey: true }, "KeyW"), "", "a letter other than W, wherever the key is");
+  assert.equal(k("∑", { altKey: true }, "KeyW"), "close-tile", "no letter typed (macOS Option): by key position");
+  assert.equal(k("Dead", { altKey: true }, "KeyQ"), "");
   assert.equal(k("PageUp", { altKey: true, ctrlKey: true }), "workspace-prev");
   assert.equal(k("PageDown", { altKey: true, ctrlKey: true }), "workspace-next");
   assert.equal(k("PageDown", { ctrlKey: true }), "", "Ctrl+PageDown is the browser's");

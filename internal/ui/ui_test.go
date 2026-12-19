@@ -388,7 +388,12 @@ func TestSidebarMigrationAndFilesLayout(t *testing.T) {
 	if sIdx < 0 || eIdx < 0 || eIdx <= sIdx {
 		t.Fatalf("could not slice Section 1c from app.js (sIdx=%d, eIdx=%d)", sIdx, eIdx)
 	}
-	section1c := tilesScriptForVM(t) + "\nconst WS_TILE_LAYOUT_KEY = \"ratchet.wsTileLayout\";\nconst SIDEBAR_MIGRATED_KEY = \"ratchet.sidebarMigrated\";\n" + appJS[sIdx:eIdx]
+	doneIdx := strings.Index(appJS, "function sidebarMigrationDone()")
+	doneEnd := strings.Index(appJS, "// True once this tab's tree can be saved")
+	if doneIdx < 0 || doneEnd <= doneIdx {
+		t.Fatalf("could not slice sidebarMigrationDone from app.js")
+	}
+	section1c := tilesScriptForVM(t) + "\nconst WS_TILE_LAYOUT_KEY = \"ratchet.wsTileLayout\";\nconst SIDEBAR_MIGRATED_KEY = \"ratchet.sidebarMigrated\";\nconst TILE_WORKSPACES_KEY = \"ratchet.tileWorkspaces.v1\";\n" + appJS[doneIdx:doneEnd] + appJS[sIdx:eIdx]
 
 	script := `
 const assert = require("node:assert/strict");
@@ -1643,6 +1648,11 @@ const pod1 = { id: "pod-1", locked: false, bots: [...botsById.values()] };
 
 const sandbox = {
   CHAT_TILE_LAYOUT_KEY: "ratchet.chatTileLayout",
+  TILE_WORKSPACES_KEY: "ratchet.tileWorkspaces.v1",
+  ACTIVE_TILE_WORKSPACE_KEY: "ratchet.activeTileWorkspace",
+  LAST_TILE_WORKSPACE_KEY: "ratchet.lastTileWorkspace",
+  sessionStorageGet: () => null,
+  sessionStorageSet: () => {},
   CHAT_TILE_RATIO_MIN: 0.15,
   CHAT_TILE_RATIO_MAX: 0.85,
   CHAT_TILE_RESIZER_PX: 5,

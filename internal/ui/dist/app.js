@@ -36,6 +36,23 @@ import {
   workspaceShellPx,
   chatOnlyTileTree,
 } from "/tiles.js";
+import {
+  FIRST_TILE_WORKSPACE_ID,
+  MAX_TILE_WORKSPACES,
+  seedTileWorkspaces,
+  sanitizeTileWorkspaces,
+  mergeTileWorkspaces,
+  findTileWorkspace,
+  putTileWorkspaceTree,
+  addTileWorkspace,
+  renameTileWorkspace,
+  closeTileWorkspace,
+  moveTileWorkspace,
+  adjacentTileWorkspaceId,
+  pickTileWorkspaceId,
+  tileWorkspaceMarks,
+  tileWorkspaceLeaves,
+} from "/tile-workspaces.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -199,6 +216,14 @@ function syncResponsiveWorkspaceMode() {
 // which saves its chat-only tree under the old key, cannot overwrite it.
 const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout.v2";
 const OLD_CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";
+// Since workspaces every tree is kept in one document under its own key
+// (/tile-workspaces.js), seeded once from the keys above, which are never
+// written again: a tab still running the app before workspaces goes on with
+// its own tree there. Which workspace a tab shows is the tab's own
+// (sessionStorage); a new tab opens the one last shown in any tab.
+const TILE_WORKSPACES_KEY = "ratchet.tileWorkspaces.v1";
+const ACTIVE_TILE_WORKSPACE_KEY = "ratchet.activeTileWorkspace";
+const LAST_TILE_WORKSPACE_KEY = "ratchet.lastTileWorkspace";
 const CHAT_TILE_RESIZER_PX = 6;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
 const TILE_TOOL_DRAG_MIME = "application/x-ratchet-tile-tool";
@@ -297,6 +322,21 @@ function storageSet(key, value) {
 function storageRemove(key) {
   try {
     localStorage.removeItem(key);
+  } catch {
+    /* storage unavailable */
+  }
+}
+// This tab's own storage (it outlives a reload, not the tab).
+function sessionStorageGet(key) {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function sessionStorageSet(key, value) {
+  try {
+    sessionStorage.setItem(key, value);
   } catch {
     /* storage unavailable */
   }
@@ -428,61 +468,139 @@ hydrateUnreadState();
 // The tree model itself (node contract, drops, sanitizing) lives in /tiles.js.
 // What stays here is its tie to the app: persisting and restoring the layout.
 
+// The workspaces this tab knows (/tile-workspaces.js): the stored document as
+// last read or saved here, which stands in for storage when storage fails.
+// The active workspace's tree in it may be behind state.tileRoot, the live one.
+let tileWorkspaceDoc = null;
+let activeTileWorkspaceId = FIRST_TILE_WORKSPACE_ID;
+
+function readStoredTileWorkspaces() {
+  const raw = storageGet(TILE_WORKSPACES_KEY);
+  if (!raw) return null;
+  try {
+    return sanitizeTileWorkspaces(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+// The active workspace as it is now, in the document's shape.
+function liveTileWorkspace() {
+  const known = findTileWorkspace(tileWorkspaceDoc, activeTileWorkspaceId);
+  return {
+    id: activeTileWorkspaceId,
+    name: known ? known.name : "",
+    tileRoot: state.tileRoot || null,
+    focusedTileId: state.focusedTileId || "",
+  };
+}
+
+// Every workspace, the active one with its live tree.
+function currentTileWorkspaces() {
+  return putTileWorkspaceTree(tileWorkspaceDoc || seedTileWorkspaces(null), liveTileWorkspace());
+}
+
 function persistTileLayout() {
+  return saveTileWorkspaces();
+}
+
+// Saves the active workspace's tree, with `change` (document -> document, or
+// null to refuse) applied after it, onto the stored document read afresh: what
+// other tabs saved stands (their trees, a name, the order, a workspace closed).
+// True only when it reads back as written (a full or disabled storage drops
+// the write silently); this tab keeps the result either way.
+function saveTileWorkspaces(change = null) {
   // Until this tab has settled the old right sidebar's one-time migration it
   // saves nothing: the tree it loaded may be older than one another tab has
   // migrated since (migrateSidebarToTilesOnce). Seeing the migration done, it
   // takes the stored tree instead (adoptStoredTileLayout).
   if (!tileLayoutMigrationSettled) {
+    const changed = change ? change(currentTileWorkspaces()) : null;
+    if (changed) tileWorkspaceDoc = changed;
     if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") scheduleAdoptStoredTileLayout();
-    return;
+    return false;
   }
-  // An empty tree is saved too, never removed: with no tree under the key,
-  // the next load would seed again from the old key (hydrateTileLayout).
-  const value = JSON.stringify({
-    v: 2,
-    tileRoot: state.tileRoot || null,
-    focusedTileId: state.focusedTileId || "",
-  });
-  storageSet(CHAT_TILE_LAYOUT_KEY, value);
-  // True only when the tree reads back as written (a full or disabled
-  // storage drops the write silently).
-  const saved = storageGet(CHAT_TILE_LAYOUT_KEY) === value;
+  const base = putTileWorkspaceTree(mergeTileWorkspaces(readStoredTileWorkspaces(), tileWorkspaceDoc) || seedTileWorkspaces(null), liveTileWorkspace());
+  const next = change ? change(base) : base;
+  if (!next) return false;
+  tileWorkspaceDoc = next;
+  // The workspace shown here was closed in another tab: another takes its place.
+  if (!findTileWorkspace(next, activeTileWorkspaceId)) scheduleTileWorkspaceRescue();
+  // An empty tree is saved too, never removed: with no document under the key,
+  // the next load would seed again from the old keys (hydrateTileLayout).
+  const value = JSON.stringify(next);
+  storageSet(TILE_WORKSPACES_KEY, value);
+  const saved = storageGet(TILE_WORKSPACES_KEY) === value;
   if (saved && sidebarMigrationFlagPending) commitSidebarMigrationFlag();
   return saved;
 }
 
-// Reads the saved tree; until this browser has saved one under the current
-// key, the old key's (the app before tool tiles) is the seed, which the old
-// right sidebar's migration then completes (migrateSidebarToTilesOnce). After
-// the first save the old key is never read again: a tab still running the old
-// app goes on writing it, unseen here, and a rollback to that app finds it.
-function hydrateTileLayout() {
+// Shows `ws`'s tree (a workspace of the document, already cleaned).
+function loadTileWorkspaceTree(ws) {
+  const root = (ws && ws.tileRoot) || null;
+  const leaves = collectChatTileLeaves(root);
+  // Focus is always a chat leaf; a layout of only tool tiles gets a chat back
+  // when the Pods load (reconcileTileTreeWithPods).
+  const focusLeaf = leaves.find((l) => l.id === (ws && ws.focusedTileId)) || leaves[0] || null;
+  state.tileRoot = root;
+  state.focusedTileId = focusLeaf ? focusLeaf.id : "";
+  if (focusLeaf && focusLeaf.botId) state.selectedBotId = focusLeaf.botId;
+}
+
+// The tree the app kept before workspaces, as { root, focusedTileId }, or
+// null: until this browser had saved one under the v2 key, the old key's (the
+// app before tool tiles) is the seed, which the old right sidebar's migration
+// then completes (migrateSidebarToTilesOnce).
+function readSeedTileLayout() {
   const raw = storageGet(CHAT_TILE_LAYOUT_KEY) ?? storageGet(OLD_CHAT_TILE_LAYOUT_KEY);
-  if (!raw) return;
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return;
+    if (!parsed || typeof parsed !== "object") return null;
     const root = sanitizeTileTreeFromJSON(parsed.tileRoot);
-    if (!root) return;
-    const leaves = collectChatTileLeaves(root);
-    const wantFocus = typeof parsed.focusedTileId === "string" ? parsed.focusedTileId : "";
-    // Focus is always a chat leaf; a layout of only tool tiles gets a chat back
-    // when the Pods load (reconcileTileTreeWithPods).
-    const focusLeaf = leaves.find((l) => l.id === wantFocus) || leaves[0] || null;
-    state.tileRoot = root;
-    state.focusedTileId = focusLeaf ? focusLeaf.id : "";
-    if (focusLeaf && focusLeaf.botId) state.selectedBotId = focusLeaf.botId;
+    if (!root) return null;
+    return { root, focusedTileId: typeof parsed.focusedTileId === "string" ? parsed.focusedTileId : "" };
   } catch {
     /* malformed persisted layout: ignore */
+    return null;
   }
 }
 
+// Reads the saved workspaces and shows this tab's: the one it showed before a
+// reload, else the one last shown in any tab, else the one shown here so far,
+// else the first. With no workspaces saved yet, the tree of the app before
+// workspaces becomes workspace 1 (seedTileWorkspaces); its keys are never
+// read again after the first save, so a tab still running that app goes on
+// writing them, unseen here, and a rollback to it finds them.
+function hydrateTileLayout() {
+  const doc = readStoredTileWorkspaces();
+  if (doc) {
+    tileWorkspaceDoc = doc;
+    activeTileWorkspaceId = pickTileWorkspaceId(doc, sessionStorageGet(ACTIVE_TILE_WORKSPACE_KEY), storageGet(LAST_TILE_WORKSPACE_KEY), activeTileWorkspaceId);
+    sessionStorageSet(ACTIVE_TILE_WORKSPACE_KEY, activeTileWorkspaceId);
+    loadTileWorkspaceTree(findTileWorkspace(doc, activeTileWorkspaceId));
+    return;
+  }
+  const seed = readSeedTileLayout();
+  tileWorkspaceDoc = seedTileWorkspaces(seed ? seed.root : null, seed ? seed.focusedTileId : "");
+  activeTileWorkspaceId = FIRST_TILE_WORKSPACE_ID;
+  if (seed) loadTileWorkspaceTree(tileWorkspaceDoc.workspaces[0]);
+}
+
+// The old right sidebar's migration is done in this browser: its flag is set,
+// or a workspaces document is stored (one is saved only once the migration
+// was settled; when the flag then fails to stick the document is taken back
+// out, commitSidebarMigrationFlag, and should that fail too the tools are
+// already in it and must not be moved in again).
+function sidebarMigrationDone() {
+  return storageGet(SIDEBAR_MIGRATED_KEY) === "1" || storageGet(TILE_WORKSPACES_KEY) !== null;
+}
+
 // True once this tab's tree can be saved over the stored one: the migration
-// was done before it loaded (the flag is read before the tree, so a tree read
-// after it is the migrated one), or this tab ran it, or took the stored tree
-// after another tab did.
-let tileLayoutMigrationSettled = storageGet(SIDEBAR_MIGRATED_KEY) === "1";
+// was done before it loaded (read before the tree, so a tree read after it is
+// the migrated one), or this tab ran it, or took the stored tree after
+// another tab did.
+let tileLayoutMigrationSettled = sidebarMigrationDone();
 hydrateTileLayout();
 
 // ---------------------------------------------------------------------------
@@ -509,16 +627,17 @@ let sidebarMigrationFlagPending = false;
 // This tab ran the migration (it runs once per tab at most).
 let sidebarMigrationRanHere = false;
 
-// The tree is stored: set the flag. If the flag does not stick, the stored
-// tree is taken back out, so the next load seeds and migrates again from the
-// old keys rather than migrating onto a tree that already holds the tools.
+// The workspaces are stored: set the flag. If the flag does not stick, the
+// stored workspaces are taken back out, so the next load seeds and migrates
+// again from the old keys rather than migrating onto a tree that already holds
+// the tools (the old keys themselves are never written or removed).
 function commitSidebarMigrationFlag() {
   storageSet(SIDEBAR_MIGRATED_KEY, "1");
   if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") {
     sidebarMigrationFlagPending = false;
     return true;
   }
-  storageRemove(CHAT_TILE_LAYOUT_KEY);
+  storageRemove(TILE_WORKSPACES_KEY);
   sidebarMigrationFlagPending = true;
   return false;
 }
@@ -527,12 +646,12 @@ function commitSidebarMigrationFlag() {
 // grid beside the chats (migrateSidebarLayout), following the focused chat's
 // Pod. The stored sidebar layout is kept, unread from then on. Waits (and runs
 // at the next Pod refresh) while no chat gives a Pod. True when tiles moved.
-// The flag means the tree under CHAT_TILE_LAYOUT_KEY has been seeded and
+// The flag means the workspaces under TILE_WORKSPACES_KEY have been seeded and
 // migrated. Several tabs: the migrated tree is stored before the flag, so a
 // tab that sees the flag finds that tree; a tab that loaded its tree before
 // the flag was set saves nothing until it has taken the stored tree.
 function migrateSidebarToTilesOnce() {
-  if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") {
+  if (sidebarMigrationDone()) {
     if (!tileLayoutMigrationSettled) adoptStoredTileLayout({ render: false });
     return false;
   }
@@ -1289,6 +1408,302 @@ function extractEventAttr(text, name) {
   const re = new RegExp(`<event\\b[^>]*\\b${name}\\s*=\\s*["']([^"']+)["']`, "i");
   const m = s.match(re);
   return m ? m[1] : null;
+}
+
+// ---------------------------------------------------------------------------
+// 1d. Tile workspaces: named tile trees, one shown at a time
+// ---------------------------------------------------------------------------
+// A workspace is a tile tree with a name (/tile-workspaces.js). A tab shows
+// one, the active one, whose tree is state.tileRoot; the others are only data.
+// None of their tiles is mounted, so their terminals are detached, their
+// previews stopped and their Files views closed, with no keepalive of any
+// kind, and their chats are not "viewed": presence and unread go by the tiles
+// on screen, and a hidden workspace's tab counts its chats' unread replies.
+// Shown again, its tiles mount afresh; a terminal tile's tmux view is named
+// after its tile id, so the terminal comes back where it was.
+//
+// Two tabs of one browser share the set of workspaces (names, order, trees)
+// and each shows its own: switching in one never switches the other. Two tabs
+// showing the same workspace each keep the tree they have, and the last one
+// saved is what the next load finds (as two tabs did with the one tree before
+// workspaces). A workspace closed in one tab closes in the other at once (it
+// shows another); one added, renamed or moved shows there at once too.
+
+function newTileWorkspaceId() {
+  return `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+}
+
+// Shows workspace `id` in this tab. The tiles going out of sight are
+// unmounted by the render (renderMainTiles disposes every mounted tile not in
+// the tree); what was typed in their chats is kept as drafts first. A new,
+// empty workspace starts with the chat that had the focus.
+function switchTileWorkspace(id) {
+  if (!id || id === activeTileWorkspaceId) return false;
+  if (!findTileWorkspace(currentTileWorkspaces(), id)) return false;
+  for (const leaf of collectChatTileLeaves(state.tileRoot)) if (leaf.botId) captureComposerDraft(leaf.botId);
+  if (state.narrowTileId) showNarrowChat({ skipRender: true });
+  closePaneMenu();
+  persistTileLayout();
+  // The tree as saved, perhaps by another tab since this one last read it.
+  const doc = putTileWorkspaceTree(mergeTileWorkspaces(readStoredTileWorkspaces(), tileWorkspaceDoc) || seedTileWorkspaces(null), liveTileWorkspace());
+  if (!findTileWorkspace(doc, id)) return false;
+  tileWorkspaceDoc = doc;
+  activeTileWorkspaceId = id;
+  sessionStorageSet(ACTIVE_TILE_WORKSPACE_KEY, id);
+  storageSet(LAST_TILE_WORKSPACE_KEY, id);
+  state.focusedToolTileId = "";
+  state.narrowTileId = "";
+  state.tileRoot = null;
+  state.focusedTileId = "";
+  loadTileWorkspaceTree(findTileWorkspace(doc, id));
+  if (state.pods.length) reconcileTileTreeWithPods();
+  else persistTileLayout();
+  // A recording aimed at a chat that is now out of sight is dropped.
+  if (voice.state !== "idle" && voice.target && voice.target.botId && !findTileLeafByBotId(state.tileRoot, voice.target.botId)) {
+    finishVoice(false);
+  }
+  state.mountedBotId = state.selectedBotId || null;
+  if (state.selectedBotId) syncBotHash(state.selectedBotId);
+  pruneUnfocusedAutoTts();
+  renderSidebar();
+  renderMain({ scroll: "bottom" });
+  void ensureVisibleTileThreadsLoaded();
+  markShownChatsRead();
+  syncTwaPttArm();
+  sendPresence();
+  return true;
+}
+
+// The workspace `delta` tabs away (wrapping around).
+function cycleTileWorkspace(delta) {
+  const id = adjacentTileWorkspaceId(currentTileWorkspaces(), activeTileWorkspaceId, delta);
+  if (id) switchTileWorkspace(id);
+}
+
+// A new workspace, right after the active one, shown at once.
+function addTileWorkspaceTab() {
+  const id = newTileWorkspaceId();
+  saveTileWorkspaces((doc) => addTileWorkspace(doc, id, "", activeTileWorkspaceId));
+  if (!findTileWorkspace(tileWorkspaceDoc, id)) {
+    toast(`At most ${MAX_TILE_WORKSPACES} workspaces`, "error");
+    return;
+  }
+  if (!switchTileWorkspace(id)) renderHeader();
+}
+
+function renameTileWorkspaceTab(id) {
+  const ws = findTileWorkspace(currentTileWorkspaces(), id);
+  if (!ws) return;
+  const name = prompt("Rename workspace", ws.name);
+  if (name === null) return;
+  saveTileWorkspaces((doc) => renameTileWorkspace(doc, id, name));
+  renderHeader();
+}
+
+// Closes a workspace (asking first when it holds more than one tile); the
+// last one cannot be closed. Its terminal tiles' tmux views are deleted, as
+// closing each tile would (closeToolTile).
+function closeTileWorkspaceTab(id) {
+  const doc = currentTileWorkspaces();
+  const ws = findTileWorkspace(doc, id);
+  if (!ws || doc.workspaces.length <= 1) return;
+  const leaves = tileWorkspaceLeaves(doc, id);
+  if (leaves.length > 1 && !confirm(`Close workspace "${ws.name}" and its ${leaves.length} tiles?`)) return;
+  let nextId = "";
+  saveTileWorkspaces((d) => {
+    const res = closeTileWorkspace(d, id);
+    if (!res) return null;
+    nextId = res.nextId;
+    return res.doc;
+  });
+  if (!nextId) return;
+  if (id === activeTileWorkspaceId) switchTileWorkspace(nextId);
+  else renderHeader();
+  deleteClosedTerminalViews(leaves);
+}
+
+function deleteClosedTerminalViews(leaves) {
+  for (const leaf of leaves) {
+    if (!isToolTileLeaf(leaf) || leaf.kind !== "terminal") continue;
+    const pod = state.pods.find((p) => p.id === leaf.podId);
+    if (!pod || isPodLocked(pod)) continue;
+    const view = terminalViewIdForTile(leaf.id);
+    void api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/views/${encodeURIComponent(view)}`, { method: "DELETE" }).catch(() => {
+      /* best effort: an unused view is swept by the Pod after a week */
+    });
+  }
+}
+
+function moveTileWorkspaceTab(id, toIndex) {
+  saveTileWorkspaces((doc) => moveTileWorkspace(doc, id, toIndex));
+  renderHeader();
+}
+
+// The workspace shown here was closed in another tab: the one last shown in
+// any tab takes its place, else the first.
+let tileWorkspaceRescueQueued = false;
+function scheduleTileWorkspaceRescue() {
+  if (tileWorkspaceRescueQueued) return;
+  tileWorkspaceRescueQueued = true;
+  queueMicrotask(() => {
+    tileWorkspaceRescueQueued = false;
+    rescueClosedTileWorkspace();
+  });
+}
+
+function rescueClosedTileWorkspace() {
+  const doc = tileWorkspaceDoc;
+  if (!doc || findTileWorkspace(doc, activeTileWorkspaceId)) return;
+  switchTileWorkspace(pickTileWorkspaceId(doc, storageGet(LAST_TILE_WORKSPACE_KEY)));
+}
+
+// Another tab saved the workspaces: take its names, order and trees (this
+// tab's own tree stays as it is here) and redraw the tabs.
+function adoptStoredTileWorkspaces() {
+  if (!tileLayoutMigrationSettled) return;
+  const stored = readStoredTileWorkspaces();
+  if (!stored) return;
+  tileWorkspaceDoc = putTileWorkspaceTree(mergeTileWorkspaces(stored, tileWorkspaceDoc), liveTileWorkspace());
+  if (!findTileWorkspace(tileWorkspaceDoc, activeTileWorkspaceId)) {
+    rescueClosedTileWorkspace();
+    return;
+  }
+  renderHeader();
+}
+
+// What the hidden workspaces have waiting (tileWorkspaceMarks).
+function currentTileWorkspaceMarks(doc = currentTileWorkspaces()) {
+  return tileWorkspaceMarks(doc, activeTileWorkspaceId, {
+    unreadOf: (botId) => state.unreadCountByBot.get(botId) || 0,
+    hasDot: (botId) => state.botToolDots.has(botId),
+  });
+}
+
+// The marks as last drawn in the header; the sidebar's redraws (an unread
+// reply, a bot's show) redraw the header only when they change.
+let drawnTileWorkspaceMarksKey = "[]";
+function tileWorkspaceMarksKey(marks) {
+  return JSON.stringify([...marks]);
+}
+function syncTileWorkspaceMarks() {
+  if (tileWorkspaceMarksKey(currentTileWorkspaceMarks()) !== drawnTileWorkspaceMarksKey) renderHeader();
+}
+
+function tileWorkspaceTitle(ws, mark) {
+  const chats = collectChatTileLeaves(ws.tileRoot)
+    .map((l) => (l.botId ? findBot(l.botId) : null))
+    .filter(Boolean)
+    .map((b) => botLabel(b));
+  const parts = [ws.name];
+  if (chats.length) parts.push(chats.join(", "));
+  if (mark && mark.unread) parts.push(`${mark.unread} unread`);
+  if (mark && mark.dot) parts.push("a file or page is waiting");
+  return parts.join(" · ");
+}
+
+function tileWorkspaceMarkHTML(mark) {
+  if (!mark) return "";
+  const unread = mark.unread ? `<span class="tile-ws-unread">${mark.unread > 99 ? "99+" : mark.unread}</span>` : "";
+  const dot = mark.dot ? `<span class="tile-ws-dot" aria-hidden="true"></span>` : "";
+  return unread + dot;
+}
+
+// The workspace tabs in the header row, on wide and tucked layouts (a narrow
+// window has them in the tile switcher's menu: tileWorkspaceMenuHTML). With a
+// single workspace only its ＋ shows.
+function renderTileWorkspaceTabs() {
+  const doc = currentTileWorkspaces();
+  const marks = currentTileWorkspaceMarks(doc);
+  drawnTileWorkspaceMarksKey = tileWorkspaceMarksKey(marks);
+  if (state.tileMode === "narrow") return "";
+  const add =
+    doc.workspaces.length < MAX_TILE_WORKSPACES
+      ? `<button type="button" class="tile-ws-add" data-action="tile-ws-add" title="New workspace (Ctrl+Alt+PageUp/PageDown switch)" aria-label="New workspace">＋</button>`
+      : "";
+  if (doc.workspaces.length < 2) return `<div class="tile-ws-tabs is-single">${add}</div>`;
+  const tabs = doc.workspaces.map((w) => {
+    const active = w.id === activeTileWorkspaceId;
+    const mark = marks.get(w.id);
+    const title = tileWorkspaceTitle(w, mark) + (active ? " · double-click to rename" : "");
+    return `<div class="tile-ws-tab ${active ? "is-active" : ""}" draggable="true" data-ws-id="${escAttr(w.id)}">
+        <button type="button" class="tile-ws-tab-btn" role="tab" aria-selected="${active}" data-action="tile-ws-switch" data-ws-id="${escAttr(w.id)}" title="${escAttr(title)}"><span class="tile-ws-name">${esc(w.name)}</span>${tileWorkspaceMarkHTML(mark)}</button>
+        <button type="button" class="tile-ws-close" data-action="tile-ws-close" data-ws-id="${escAttr(w.id)}" title="Close workspace" aria-label="${escAttr(`Close workspace ${w.name}`)}">×</button>
+      </div>`;
+  });
+  return `<div class="tile-ws-tabs" role="tablist" aria-label="Workspaces">${tabs.join("")}${add}</div>`;
+}
+
+// The workspaces in a narrow window's tile switcher menu (empty otherwise),
+// and whether a hidden one has something waiting (a dot on the menu button).
+function tileWorkspaceMenuHTML() {
+  if (state.tileMode !== "narrow") return { items: "", waiting: false };
+  const doc = currentTileWorkspaces();
+  const marks = currentTileWorkspaceMarks(doc);
+  drawnTileWorkspaceMarksKey = tileWorkspaceMarksKey(marks);
+  const many = doc.workspaces.length > 1;
+  const items = many
+    ? doc.workspaces.map((w) => {
+        const active = w.id === activeTileWorkspaceId;
+        const mark = marks.get(w.id);
+        return `<button type="button" class="pane-dropdown-item tile-ws-item ${active ? "active" : ""}" role="menuitem" data-action="tile-ws-switch" data-ws-id="${escAttr(w.id)}" title="${escAttr(tileWorkspaceTitle(w, mark))}"><span>▦ ${esc(w.name)}</span>${tileWorkspaceMarkHTML(mark)}</button>`;
+      })
+    : [];
+  if (doc.workspaces.length < MAX_TILE_WORKSPACES) items.push(`<button type="button" class="pane-dropdown-item pane-dropdown-add" role="menuitem" data-action="tile-ws-add"><span>＋ New workspace</span></button>`);
+  if (many) {
+    items.push(`<button type="button" class="pane-dropdown-item" role="menuitem" data-action="tile-ws-rename" data-ws-id="${escAttr(activeTileWorkspaceId)}"><span>✎ Rename workspace</span></button>`);
+    items.push(`<button type="button" class="pane-dropdown-item" role="menuitem" data-action="tile-ws-close" data-ws-id="${escAttr(activeTileWorkspaceId)}"><span>× Close workspace</span></button>`);
+  }
+  const waiting = [...marks.values()].some((m) => m.unread > 0 || m.dot);
+  return { items: `<div class="pane-dropdown-sep" role="separator"></div>${items.join("")}`, waiting };
+}
+
+// Dragging a tab onto another moves it before or after that one.
+const TILE_WORKSPACE_DRAG_MIME = "application/x-ratchet-tile-workspace";
+function wireTileWorkspaceTabDrag() {
+  const tabOf = (e) => (e.target && e.target.closest ? e.target.closest(".tile-ws-tab") : null);
+  const clearMarks = () => $$(".tile-ws-tab.drop-before, .tile-ws-tab.drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
+  const sideOf = (tab, e) => {
+    const r = tab.getBoundingClientRect();
+    return e.clientX < r.left + r.width / 2 ? "before" : "after";
+  };
+  document.addEventListener("dragstart", (e) => {
+    const tab = tabOf(e);
+    if (!tab || !e.dataTransfer) return;
+    e.dataTransfer.setData(TILE_WORKSPACE_DRAG_MIME, tab.dataset.wsId || "");
+    e.dataTransfer.effectAllowed = "move";
+    tab.classList.add("is-dragging");
+  });
+  document.addEventListener("dragover", (e) => {
+    const tab = tabOf(e);
+    if (!tab || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes(TILE_WORKSPACE_DRAG_MIME)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    clearMarks();
+    tab.classList.add(sideOf(tab, e) === "before" ? "drop-before" : "drop-after");
+  });
+  document.addEventListener("drop", (e) => {
+    const tab = tabOf(e);
+    if (!tab || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes(TILE_WORKSPACE_DRAG_MIME)) return;
+    e.preventDefault();
+    clearMarks();
+    const id = e.dataTransfer.getData(TILE_WORKSPACE_DRAG_MIME);
+    const order = currentTileWorkspaces().workspaces.map((w) => w.id);
+    const from = order.indexOf(id);
+    const at = order.indexOf(tab.dataset.wsId || "");
+    if (from < 0 || at < 0 || from === at) return;
+    const before = sideOf(tab, e) === "before";
+    moveTileWorkspaceTab(id, before ? (from < at ? at - 1 : at) : from < at ? at : at + 1);
+  });
+  document.addEventListener("dragend", (e) => {
+    const tab = tabOf(e);
+    if (tab) tab.classList.remove("is-dragging");
+    clearMarks();
+  });
+  // Double-clicking the active tab renames it.
+  document.addEventListener("dblclick", (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest(".tile-ws-tab-btn") : null;
+    if (btn && btn.dataset.wsId === activeTileWorkspaceId) renameTileWorkspaceTab(btn.dataset.wsId);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2337,6 +2752,7 @@ function renderHeader() {
   ].filter(Boolean).join(", ");
   $("#header").innerHTML = `
     ${titleHtml}
+    ${renderTileWorkspaceTabs()}
     <div class="header-spacer"></div>
     ${threadActionsHtml}
     ${errorBadgeHtml}
@@ -3171,6 +3587,8 @@ function renderSidebar() {
   `;
   syncAvatarTVMeta();
   if (window.avatarTV && window.avatarTV.paintThumbnails) window.avatarTV.paintThumbnails();
+  // The unread counts and dots it shows show on the workspace tabs too.
+  syncTileWorkspaceMarks();
 }
 
 // Real bots only. Drag-reorder, pod-bot management and bot-pickers must use
@@ -19085,10 +19503,13 @@ function renderTileSwitcher(pod) {
     ? `${TOOL_TILE_SWITCHER_ICONS[shown.kind] || ""}<span class="pane-label"> ${esc(toolTileKindLabel(shown.kind))}</span>`
     : `💬<span class="pane-label"> ${chatsLabel}</span>${toolBadge}`;
   const shownPod = shown ? podOf(shown) : null;
+  const wsMenu = tileWorkspaceMenuHTML();
   const triggerDot =
     shown && shown.kind === "terminal" && shownPod && shownPod.vm_status && shownPod.vm_status.tmux_active
       ? `<span class="pane-dot live"></span>`
-      : "";
+      : wsMenu.waiting
+        ? `<span class="pane-dot tile-ws-waiting" title="Another workspace has something waiting"></span>`
+        : "";
   return `
       <div class="pane-dropdown-wrap">
         <button type="button" id="pane-dropdown-btn" class="pane-dropdown-btn ${open ? "open" : ""}" data-action="toggle-pane-menu" aria-haspopup="menu" aria-expanded="${open}" title="Switch tile">
@@ -19098,6 +19519,7 @@ function renderTileSwitcher(pod) {
         <div class="pane-dropdown-popover" id="pane-dropdown-popover" role="menu" ${open ? "" : "hidden"}>
           ${items.join("")}
           ${adds.length ? `<div class="pane-dropdown-sep" role="separator"></div>${adds.join("")}` : ""}
+          ${wsMenu.items}
         </div>
       </div>`;
 }
@@ -31087,6 +31509,22 @@ document.addEventListener("click", (e) => {
       closePaneMenu();
       showNarrowTile(el.dataset.tileId);
       break;
+    case "tile-ws-switch":
+      closePaneMenu();
+      switchTileWorkspace(el.dataset.wsId);
+      break;
+    case "tile-ws-add":
+      closePaneMenu();
+      addTileWorkspaceTab();
+      break;
+    case "tile-ws-rename":
+      closePaneMenu();
+      renameTileWorkspaceTab(el.dataset.wsId);
+      break;
+    case "tile-ws-close":
+      closePaneMenu();
+      closeTileWorkspaceTab(el.dataset.wsId);
+      break;
     case "ws-set-tree-mode":
       if (el.dataset.mode) setFilesTreeMode(el.dataset.mode);
       break;
@@ -33008,7 +33446,10 @@ async function init() {
   // rather than at this tab's next save (adoptStoredTileLayout).
   window.addEventListener("storage", (ev) => {
     if (ev.key === SIDEBAR_MIGRATED_KEY && ev.newValue === "1" && !tileLayoutMigrationSettled) scheduleAdoptStoredTileLayout();
+    // Another tab saved the workspaces (adoptStoredTileWorkspaces).
+    if (ev.key === TILE_WORKSPACES_KEY) adoptStoredTileWorkspaces();
   });
+  wireTileWorkspaceTabDrag();
   let lastMobileViewportH = window.innerHeight;
   let mobileKeyboardWasOpen = false;
   const onViewportResizeForComposer = () => {

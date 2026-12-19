@@ -1,0 +1,447 @@
+package ui
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// tileWorkspacesUIStubJS stands in for the workspace tabs (app.js section 1d)
+// in VM tests of the header and the tile switcher that are not about them: a
+// single workspace, nothing waiting.
+const tileWorkspacesUIStubJS = `
+function renderTileWorkspaceTabs() { return ""; }
+function tileWorkspaceMenuHTML() { return { items: "", waiting: false }; }
+function syncTileWorkspaceMarks() {}
+`
+
+// tileWorkspacesVMCode is app.js's storage of the workspaces (section 1b),
+// the workspaces themselves (section 1d), what is on screen and the
+// shortcuts' guards, with the tile model, for the VM tests below.
+func tileWorkspacesVMCode(t *testing.T) string {
+	t.Helper()
+	_, slice := appJSForVM(t)
+	return strings.Join([]string{
+		tilesScriptForVM(t),
+		slice("const ESC_MAP =", "function num("),
+		slice("const CHAT_TILE_LAYOUT_KEY = ", "const CHAT_TILE_RESIZER_PX"),
+		`const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";`,
+		`const SIDEBAR_MIGRATED_KEY = "ratchet.sidebarMigrated";`,
+		`var sidebarMigrationFlagPending = false;`,
+		slice("// The workspaces this tab knows", "// ---------------------------------------------------------------------------\n// 1c."),
+		slice("// 1d. Tile workspaces", "// ---------------------------------------------------------------------------\n// 2. Markdown"),
+		slice("function getVisibleTileLeaves()", "// The focused tile id always names a chat leaf"),
+		slice("function escapeKeyBelongsToField(el)", "function escapeLeavesShownToolTile(e)"),
+	}, "\n")
+}
+
+func runTileWorkspacesVM(t *testing.T, name, script string) {
+	t.Helper()
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for the tile workspaces VM tests")
+	}
+	cmd := exec.Command(nodeBin, "-e", tileWorkspacesVMHarness+script+"\nconsole.log(\"ok\");\n")
+	cmd.Env = append(os.Environ(), "SEC_CODE="+tileWorkspacesVMCode(t))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s VM test failed: %v\n%s", name, err, out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(string(out)), "ok") {
+		t.Fatalf("%s: unexpected output: %s", name, out)
+	}
+}
+
+// A browser (one localStorage) with tabs (each its own sessionStorage and
+// app state). Rendering is counted, not done; the Pods' reconcile gives an
+// empty workspace the focused chat, as reconcileTileTreeWithPods does.
+const tileWorkspacesVMHarness = `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const store = new Map();
+const writes = [];
+const failKeys = new Set();
+const microtasks = [];
+const flush = () => { while (microtasks.length) microtasks.shift()(); };
+const bots = { "bot-a": "Alpha", "bot-b": "Bravo", "bot-c": "Charlie" };
+const pods = [{ id: "pod-1", bots: Object.keys(bots).map((id) => ({ id })) }];
+const tab = (name, opts = {}) => {
+  const sess = new Map();
+  const sb = {
+    name,
+    state: { tileRoot: null, focusedTileId: "", focusedToolTileId: "", narrowTileId: "", selectedBotId: opts.selectedBotId || "", mountedBotId: null, pods, tileMode: "wide", tileCollapsed: false, paneMenuOpen: false, userMenuOpen: false, unreadCountByBot: new Map(), botToolDots: new Map() },
+    calls: [],
+    renders: 0,
+    headers: 0,
+    presence: 0,
+    apiCalls: [],
+    voice: { state: "idle", target: null },
+    contextMenu: null,
+    activeWsContextMenu: null,
+    document: { activeElement: null, querySelector: () => null },
+    queueMicrotask: (fn) => microtasks.push(fn),
+    storageGet: (k) => (store.has(k) ? store.get(k) : null),
+    storageSet: (k, v) => { writes.push(name + ":" + k); if (!failKeys.has(k)) store.set(k, String(v)); },
+    storageRemove: (k) => { writes.push(name + ":-" + k); store.delete(k); },
+    sessionStorageGet: (k) => (sess.has(k) ? sess.get(k) : null),
+    sessionStorageSet: (k, v) => sess.set(k, String(v)),
+    findBot: (id) => (bots[id] ? { id, display_name: bots[id] } : null),
+    findPodForBot: () => pods[0],
+    findParentBot: () => null,
+    isTaskBot: () => false,
+    isPodLocked: () => false,
+    botLabel: (b) => b.display_name,
+    reconcileTileTreeWithPods: () => {
+      if (!vm.runInContext("collectChatTileLeaves", sb)(sb.state.tileRoot).length && sb.state.selectedBotId) {
+        const res = vm.runInContext("ensureChatTileLeaf", sb)(sb.state.tileRoot, sb.state.selectedBotId, "pod-1");
+        sb.state.tileRoot = res.root;
+        sb.state.focusedTileId = res.chatTileId;
+      }
+      sb.calls.push("reconcile");
+      vm.runInContext("persistTileLayout()", sb);
+    },
+    captureComposerDraft: (id) => sb.calls.push("draft:" + id),
+    showNarrowChat: () => { sb.state.narrowTileId = ""; },
+    closePaneMenu: () => {},
+    finishVoice: (send) => { sb.calls.push("voice:" + send); sb.voice.state = "idle"; },
+    syncBotHash: () => {},
+    pruneUnfocusedAutoTts: () => {},
+    renderSidebar: () => {},
+    renderMain: () => { sb.renders++; },
+    renderHeader: () => { sb.headers++; vm.runInContext("renderTileWorkspaceTabs()", sb); },
+    ensureVisibleTileThreadsLoaded: async () => {},
+    markShownChatsRead: () => sb.calls.push("read"),
+    syncTwaPttArm: () => {},
+    sendPresence: () => { sb.presence++; },
+    toast: (m) => sb.calls.push("toast:" + m),
+    prompt: () => sb.promptAnswer,
+    confirm: () => { sb.calls.push("confirm"); return sb.confirmAnswer; },
+    api: (url, o) => { sb.apiCalls.push((o && o.method) + " " + url); return Promise.resolve({}); },
+    focusTile: (id) => sb.calls.push("focus:" + id),
+    closeTile: (id) => sb.calls.push("close:" + id),
+    showNarrowTile: (id) => sb.calls.push("show:" + id),
+    narrowShownToolLeaf: () => null,
+    isOneTileShown: () => sb.state.tileMode === "narrow",
+    tiledRootNode: () => sb.state.tileRoot,
+    isModalOpen: () => false,
+    scheduleAdoptStoredTileLayout: () => {},
+  };
+  vm.createContext(sb);
+  if (opts.before) opts.before(sb);
+  vm.runInContext(process.env.SEC_CODE, sb); // module load: hydrates this tab's workspace
+  sb.run = (src) => vm.runInContext(src, sb);
+  sb.sess = sess;
+  return sb;
+};
+// What another tab's save does here: the storage event.
+const hear = (sb) => sb.run("adoptStoredTileWorkspaces()");
+const shape = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + shape(n.a) + "," + shape(n.b) + ")" : n.kind ? n.kind + "@" + n.podId : "chat:" + n.botId;
+const doc = () => JSON.parse(store.get("ratchet.tileWorkspaces.v1") || "null");
+const names = () => doc().workspaces.map((w) => w.name);
+const treeOf = (id) => shape((doc().workspaces.find((w) => w.id === id) || {}).tileRoot);
+// A browser whose old right sidebar was migrated (stage 2 or later).
+const fresh = () => { store.clear(); writes.length = 0; microtasks.length = 0; failKeys.clear(); store.set("ratchet.sidebarMigrated", "1"); };
+const grid = (sb, root) => { sb.state.tileRoot = root; const c = sb.run("collectChatTileLeaves")(root)[0]; sb.state.focusedTileId = c.id; sb.state.selectedBotId = c.botId; };
+const L = (id, botId) => ({ type: "leaf", id, botId, podId: "pod-1" });
+const T = (id, kind = "terminal") => ({ type: "leaf", id, kind, podId: "pod-1" });
+const S = (id, dir, a, b, ratio = 0.5) => ({ type: "split", id, dir, ratio, a, b });
+`
+
+// Switching, adding, renaming, closing and moving workspaces: each tab shows
+// its own and the set is shared; storage is written only to the new key and
+// survives a full storage; a hidden workspace is unmounted and not viewed.
+func TestTileWorkspacesSwitchingVM(t *testing.T) {
+	runTileWorkspacesVM(t, "switching", `
+// 1. Boot from a stage 2 profile: the v2 tree is workspace 1.
+fresh();
+store.set("ratchet.sidebarMigrated", "1");
+store.set("ratchet.tileLayout.v2", JSON.stringify({ v: 2, tileRoot: S("s1", "horizontal", L("c1", "bot-a"), T("t1")), focusedTileId: "c1" }));
+const A = tab("A");
+assert.equal(shape(A.state.tileRoot), "h(chat:bot-a,terminal@pod-1)");
+assert.equal(A.run("activeTileWorkspaceId"), "ws1");
+A.run("persistTileLayout()");
+assert.deepEqual(names(), ["Workspace 1"]);
+
+// 2. A new workspace: added after the active one, shown at once with the
+// focused chat; the tree left behind is saved, its chats' drafts kept.
+A.run("addTileWorkspaceTab()");
+const w2 = A.run("activeTileWorkspaceId");
+assert.notEqual(w2, "ws1");
+assert.deepEqual(names(), ["Workspace 1", "Workspace 2"]);
+assert.equal(shape(A.state.tileRoot), "chat:bot-a", "a new workspace starts with the focused chat");
+assert.equal(treeOf("ws1"), "h(chat:bot-a,terminal@pod-1)", "the tree left behind is saved");
+assert.equal(treeOf(w2), "chat:bot-a");
+assert.ok(A.calls.includes("draft:bot-a"));
+assert.ok(A.renders > 0 && A.presence > 0, "rendered (unmounting the hidden tiles) and presence sent");
+assert.ok(A.calls.includes("read"), "the chats now shown are read");
+assert.equal(A.sess.get("ratchet.activeTileWorkspace"), w2, "this tab's own");
+assert.equal(store.get("ratchet.lastTileWorkspace"), w2, "a new tab opens it");
+// Presence and unread go by the active workspace only.
+grid(A, S("s2", "vertical", L("c2", "bot-b"), L("c3", "bot-c")));
+A.run("persistTileLayout()");
+assert.deepEqual([...A.run("getVisibleTileBotIds()")], ["bot-b", "bot-c"], "bot-a (in the hidden workspace) is not viewed");
+
+// 3. Back to workspace 1: its tree as saved, the terminal under its tile id.
+A.calls.length = 0;
+assert.equal(A.run("switchTileWorkspace('ws1')"), true);
+assert.equal(shape(A.state.tileRoot), "h(chat:bot-a,terminal@pod-1)");
+assert.equal(A.run("collectToolTileLeaves(state.tileRoot)[0].id"), "t1", "same tile id: same tmux view");
+assert.equal(A.state.selectedBotId, "bot-a");
+assert.ok(A.calls.includes("draft:bot-b") && A.calls.includes("draft:bot-c"));
+assert.equal(A.run("switchTileWorkspace('ws1')"), false, "already shown");
+assert.equal(A.run("switchTileWorkspace('nope')"), false);
+assert.deepEqual([...A.run("getVisibleTileBotIds()")], ["bot-a"]);
+
+// 4. A recording aimed at a chat going out of sight is dropped; one aimed at
+// a chat that stays is kept.
+A.voice.state = "recording"; A.voice.target = { botId: "bot-a" };
+A.run("switchTileWorkspace(" + JSON.stringify(w2) + ")");
+assert.ok(A.calls.includes("voice:false"));
+A.calls.length = 0;
+A.voice.state = "recording"; A.voice.target = { botId: "bot-b" };
+A.run("cycleTileWorkspace(1)");
+assert.equal(A.run("activeTileWorkspaceId"), "ws1", "wraps around");
+assert.ok(A.calls.includes("voice:false"), "bot-b is not in workspace 1");
+A.calls.length = 0;
+A.voice.state = "recording"; A.voice.target = { botId: "bot-a" };
+grid(A, S("s5", "horizontal", L("c1", "bot-a"), T("t1")));
+A.run("persistTileLayout()");
+A.run("addTileWorkspaceTab()");
+assert.equal(A.calls.includes("voice:false"), false, "bot-a is in the new workspace too");
+A.voice.state = "idle";
+A.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+assert.equal(A.run("activeTileWorkspaceId"), w2, "the next one takes the place of a closed one");
+A.run("switchTileWorkspace('ws1')");
+
+// 5. A second tab opens the workspace last shown; switching there does not
+// switch the first; the set is shared.
+const B = tab("B");
+assert.equal(B.run("activeTileWorkspaceId"), "ws1", "the last shown");
+B.run("switchTileWorkspace(" + JSON.stringify(w2) + ")");
+assert.equal(A.run("activeTileWorkspaceId"), "ws1", "A still shows its own");
+assert.equal(shape(B.state.tileRoot), "v(chat:bot-b,chat:bot-c)");
+// A reload keeps each tab's own.
+const B2 = tab("B2", { before: (sb) => sb.sessionStorageSet("ratchet.activeTileWorkspace", "ws1") });
+assert.equal(B2.run("activeTileWorkspaceId"), "ws1");
+
+// 6. Rename and move in B: A hears of it and keeps its tree; A's next save
+// keeps B's name and order.
+B.promptAnswer = "  Logs  ";
+B.run("renameTileWorkspaceTab(" + JSON.stringify(w2) + ")");
+B.run("moveTileWorkspaceTab(" + JSON.stringify(w2) + ", 0)");
+assert.deepEqual(names(), ["Logs", "Workspace 1"]);
+const headersBefore = A.headers;
+hear(A);
+assert.ok(A.headers > headersBefore, "A redraws its tabs");
+assert.deepEqual([...A.run("currentTileWorkspaces().workspaces.map((w) => w.name)")], ["Logs", "Workspace 1"]);
+assert.equal(shape(A.state.tileRoot), "h(chat:bot-a,terminal@pod-1)", "A's own tree stays");
+grid(A, S("s3", "horizontal", L("c4", "bot-a"), L("c5", "bot-c")));
+A.run("persistTileLayout()");
+assert.deepEqual(names(), ["Logs", "Workspace 1"]);
+assert.equal(treeOf("ws1"), "h(chat:bot-a,chat:bot-c)");
+B.promptAnswer = "   ";
+B.run("renameTileWorkspaceTab(" + JSON.stringify(w2) + ")");
+assert.deepEqual(names(), ["Logs", "Workspace 1"], "an empty name changes nothing");
+B.promptAnswer = null;
+B.run("renameTileWorkspaceTab(" + JSON.stringify(w2) + ")");
+assert.deepEqual(names(), ["Logs", "Workspace 1"], "cancel changes nothing");
+
+// 7. Close: asks when there is more than one tile, deletes the workspace's
+// terminal views, and the tab showing it moves to another; its later save
+// does not bring it back.
+A.run("addTileWorkspaceTab()");
+const w3 = A.run("activeTileWorkspaceId");
+grid(A, S("s4", "horizontal", L("c6", "bot-b"), T("t9")));
+A.run("persistTileLayout()");
+assert.equal(B.run("switchTileWorkspace(" + JSON.stringify(w3) + ")"), false, "B has not heard of it yet");
+hear(B);
+B.run("switchTileWorkspace(" + JSON.stringify(w3) + ")");
+assert.equal(shape(B.state.tileRoot), "h(chat:bot-b,terminal@pod-1)");
+A.confirmAnswer = false;
+A.run("closeTileWorkspaceTab(" + JSON.stringify(w3) + ")");
+assert.ok(A.calls.includes("confirm"));
+assert.equal(doc().workspaces.length, 3, "refused: nothing closed");
+A.confirmAnswer = true;
+A.run("closeTileWorkspaceTab(" + JSON.stringify(w3) + ")");
+assert.equal(doc().workspaces.length, 2);
+assert.ok(doc().closed.includes(w3));
+assert.notEqual(A.run("activeTileWorkspaceId"), w3, "the closing tab shows the next one");
+assert.deepEqual(A.apiCalls, ["DELETE /api/pods/pod-1/terminal/views/t9"], "its terminal's tmux view goes");
+// B still shows w3 until it hears; a save before then changes nothing.
+B.run("persistTileLayout()");
+assert.equal(doc().workspaces.length, 2, "B's save does not bring it back");
+flush();
+assert.notEqual(B.run("activeTileWorkspaceId"), w3, "B moved to another workspace");
+assert.equal(doc().workspaces.length, 2);
+// Closing a hidden one with a single tile does not ask; the last one cannot close.
+const keep = A.run("activeTileWorkspaceId");
+A.run("addTileWorkspaceTab()");
+const single = A.run("activeTileWorkspaceId");
+A.run("switchTileWorkspace(" + JSON.stringify(keep) + ")");
+A.calls.length = 0;
+A.run("closeTileWorkspaceTab(" + JSON.stringify(single) + ")");
+assert.equal(A.calls.includes("confirm"), false);
+assert.equal(A.run("activeTileWorkspaceId"), keep, "closing a hidden one stays where it is");
+const others = doc().workspaces.map((w) => w.id).filter((id) => id !== keep);
+A.run("closeTileWorkspaceTab(" + JSON.stringify(others[0]) + ")");
+assert.equal(doc().workspaces.length, 1);
+A.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+assert.equal(doc().workspaces.length, 1, "the last workspace stays");
+hear(B);
+flush();
+assert.equal(B.run("activeTileWorkspaceId"), A.run("activeTileWorkspaceId"), "B rescued onto the one left");
+
+// 8. At most MAX_TILE_WORKSPACES.
+for (let i = 0; i < 20; i++) A.run("addTileWorkspaceTab()");
+assert.equal(doc().workspaces.length, A.run("MAX_TILE_WORKSPACES"));
+assert.ok(A.calls.some((c) => c.startsWith("toast:")));
+
+// 9. Storage that fails: the tab runs on in memory, nothing is lost by
+// switching, and the old keys are never written.
+fresh();
+const F = tab("F", { selectedBotId: "bot-a" });
+grid(F, L("c1", "bot-a"));
+F.run("persistTileLayout()");
+failKeys.add("ratchet.tileWorkspaces.v1");
+assert.equal(F.run("persistTileLayout()"), true, "nothing changed: what is stored is what was saved");
+grid(F, S("f1", "horizontal", L("c1", "bot-a"), L("c2", "bot-b")));
+assert.equal(F.run("persistTileLayout()"), false, "a save that does not read back");
+grid(F, L("c1", "bot-a"));
+F.run("addTileWorkspaceTab()");
+const fw = F.run("activeTileWorkspaceId");
+assert.notEqual(fw, "ws1", "added in memory");
+grid(F, L("c7", "bot-c"));
+F.run("switchTileWorkspace('ws1')");
+assert.equal(shape(F.state.tileRoot), "chat:bot-a");
+F.run("switchTileWorkspace(" + JSON.stringify(fw) + ")");
+assert.equal(shape(F.state.tileRoot), "chat:bot-c", "the unsaved workspace kept its tree");
+failKeys.clear();
+assert.equal(F.run("persistTileLayout()"), true);
+assert.equal(doc().workspaces.length, 2, "saved once storage has room");
+assert.equal(writes.filter((w) => /:-?ratchet\.tileLayout(\.v2)?$/.test(w)).length, 0, "the old keys are never written or removed");
+// A malformed document: the tab seeds (here from nothing) and the next save replaces it.
+fresh();
+store.set("ratchet.tileWorkspaces.v1", "{not json");
+const G = tab("G", { selectedBotId: "bot-b" });
+assert.equal(G.state.tileRoot, null);
+grid(G, L("g1", "bot-b"));
+G.run("persistTileLayout()");
+assert.equal(treeOf("ws1"), "chat:bot-b");
+`)
+}
+
+// The tabs in the header and the narrow switcher's menu: names, the active
+// one, unread counts and waiting shows of hidden workspaces; the header
+// redraws when those change.
+func TestTileWorkspaceTabsVM(t *testing.T) {
+	runTileWorkspacesVM(t, "tabs", `
+fresh();
+const A = tab("A", { selectedBotId: "bot-a" });
+grid(A, S("s1", "horizontal", L("c1", "bot-a"), L("c2", "bot-b")));
+A.run("persistTileLayout()");
+let html = A.run("renderTileWorkspaceTabs()");
+assert.match(html, /tile-ws-tabs is-single/);
+assert.match(html, /data-action="tile-ws-add"/);
+assert.doesNotMatch(html, /class="tile-ws-tab /, "one workspace: only its ＋");
+A.run("addTileWorkspaceTab()");
+grid(A, L("c3", "bot-c"));
+A.run("persistTileLayout()");
+A.state.unreadCountByBot.set("bot-a", 2);
+A.state.unreadCountByBot.set("bot-b", 1);
+A.state.unreadCountByBot.set("bot-c", 7);
+A.state.botToolDots.set("bot-b", { kind: "files" });
+html = A.run("renderTileWorkspaceTabs()");
+const tabsHtml = html.split('class="tile-ws-tab ');
+assert.equal(tabsHtml.length, 3, "two tabs");
+assert.match(tabsHtml[1], /^"[^>]*data-ws-id="ws1"/);
+assert.match(tabsHtml[1], /tile-ws-unread">3</, "hidden: its chats' unread replies, each bot once");
+assert.match(tabsHtml[1], /tile-ws-dot/, "and the dot of a show waiting");
+assert.match(tabsHtml[1], /Alpha, Bravo/, "its chats in the tooltip");
+assert.match(tabsHtml[2], /^is-active/);
+assert.doesNotMatch(tabsHtml[2], /tile-ws-unread|tile-ws-dot/, "the active one shows none");
+assert.match(tabsHtml[2], /aria-selected="true"/);
+assert.match(tabsHtml[2], /data-action="tile-ws-close"/);
+// Marks change: the sidebar's redraw redraws the header, once.
+const h0 = A.headers;
+A.run("syncTileWorkspaceMarks()");
+assert.equal(A.headers, h0, "nothing changed since drawn");
+A.state.unreadCountByBot.set("bot-a", 5);
+A.run("syncTileWorkspaceMarks()");
+assert.equal(A.headers, h0 + 1);
+A.state.unreadCountByBot.set("bot-c", 9);
+A.run("syncTileWorkspaceMarks()");
+assert.equal(A.headers, h0 + 1, "the active workspace's unread does not mark a tab");
+// Narrow: no header tabs; the switcher's menu has them, and its button a dot.
+A.state.tileMode = "narrow";
+assert.equal(A.run("renderTileWorkspaceTabs()"), "");
+const menu = A.run("tileWorkspaceMenuHTML()");
+assert.equal(menu.waiting, true);
+assert.match(menu.items, /data-action="tile-ws-switch" data-ws-id="ws1"/);
+assert.match(menu.items, /tile-ws-item active[^>]*data-ws-id="/);
+assert.match(menu.items, /data-action="tile-ws-add"/);
+assert.match(menu.items, /data-action="tile-ws-rename"/);
+assert.match(menu.items, /data-action="tile-ws-close" data-ws-id="/);
+A.state.unreadCountByBot.clear();
+A.state.botToolDots.clear();
+assert.equal(A.run("tileWorkspaceMenuHTML()").waiting, false);
+A.state.tileMode = "wide";
+assert.equal(A.run("tileWorkspaceMenuHTML()").items, "", "wide: not in the menu");
+// Names are escaped.
+A.promptAnswer = '<b>"x"</b>';
+A.run("renameTileWorkspaceTab(activeTileWorkspaceId)");
+assert.match(A.run("renderTileWorkspaceTabs()"), /&lt;b&gt;&quot;x&quot;&lt;\/b&gt;/);
+`)
+}
+
+// Dragging a tab onto another moves it before or after that one; a
+// double-click renames the active tab.
+func TestTileWorkspaceTabDragVM(t *testing.T) {
+	runTileWorkspacesVM(t, "tab drag", `
+fresh();
+const A = tab("A", { selectedBotId: "bot-a" });
+grid(A, L("c1", "bot-a"));
+A.run("persistTileLayout()");
+A.run("addTileWorkspaceTab(); addTileWorkspaceTab(); addTileWorkspaceTab()");
+const handlers = {};
+A.document.addEventListener = (type, fn) => { handlers[type] = fn; };
+A.$$ = () => [];
+A.run("wireTileWorkspaceTabDrag()");
+const ids = () => doc().workspaces.map((w) => w.id);
+const tabEl = (id) => ({ dataset: { wsId: id }, classList: { add() {}, remove() {} }, getBoundingClientRect: () => ({ left: 100, width: 80 }), closest(sel) { return sel === ".tile-ws-tab" ? this : null; } });
+const dt = () => { const d = new Map(); return { types: [], setData(k, v) { d.set(k, v); this.types = [...d.keys()]; }, getData: (k) => d.get(k) || "" }; };
+const drag = (fromId, toId, x) => {
+  const transfer = dt();
+  handlers.dragstart({ target: tabEl(fromId), dataTransfer: transfer });
+  let prevented = false;
+  handlers.dragover({ target: tabEl(toId), dataTransfer: transfer, clientX: x, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "a tab is a drop target for a tab");
+  handlers.drop({ target: tabEl(toId), dataTransfer: transfer, clientX: x, preventDefault() {} });
+};
+const [a, b, c, d] = ids();
+drag(a, c, 170); // after c
+assert.deepEqual(ids(), [b, c, a, d]);
+drag(a, b, 110); // before b
+assert.deepEqual(ids(), [a, b, c, d]);
+drag(d, b, 170); // after b
+assert.deepEqual(ids(), [a, b, d, c]);
+drag(b, c, 110); // before c, from before it
+assert.deepEqual(ids(), [a, d, b, c]);
+drag(c, a, 110); // before the first
+assert.deepEqual(ids(), [c, a, d, b]);
+// Something else dragged over a tab (a file, a bot) is not taken.
+let prevented = false;
+handlers.dragover({ target: tabEl(a), dataTransfer: { types: ["Files"] }, clientX: 110, preventDefault() { prevented = true; } });
+assert.equal(prevented, false);
+// Double-click renames the active tab only.
+A.promptAnswer = "Main";
+const active = A.run("activeTileWorkspaceId");
+const other = ids().find((id) => id !== active);
+const nameOf = (id) => doc().workspaces.find((w) => w.id === id).name;
+const before = nameOf(other);
+handlers.dblclick({ target: { closest: () => ({ dataset: { wsId: other } }) } });
+assert.equal(nameOf(other), before, "not a hidden one");
+handlers.dblclick({ target: { closest: () => ({ dataset: { wsId: active } }) } });
+assert.equal(nameOf(active), "Main");
+`)
+}

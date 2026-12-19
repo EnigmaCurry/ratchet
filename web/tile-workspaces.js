@@ -114,6 +114,26 @@ export function putTileWorkspaceTree(doc, ws) {
   return withWorkspaces(doc, [...doc.workspaces, { id: ws.id, name, tileRoot, focusedTileId }]);
 }
 
+// The stored document with what only this tab knows: the workspaces it added
+// whose save has not stuck yet (a full storage), unless the stored document
+// says they were closed, and the closes it made that have not stuck, whose
+// workspaces leave the stored list. The stored names, order and trees win for
+// every workspace both have. Either may be null.
+export function mergeTileWorkspaces(stored, local) {
+  if (!stored) return local || null;
+  if (!local) return stored;
+  const localClosed = new Set(local.closed);
+  const storedIds = new Set(stored.workspaces.map((w) => w.id));
+  const workspaces = stored.workspaces.filter((w) => !localClosed.has(w.id));
+  for (const w of local.workspaces) {
+    if (workspaces.length >= MAX_TILE_WORKSPACES) break;
+    if (!storedIds.has(w.id) && !stored.closed.includes(w.id)) workspaces.push(w);
+  }
+  if (!workspaces.length) return stored;
+  const closed = [...stored.closed, ...local.closed.filter((id) => !stored.closed.includes(id))];
+  return withWorkspaces(stored, workspaces, closed);
+}
+
 // A new, empty workspace after `afterId` (else at the end); null when there
 // are MAX_TILE_WORKSPACES or the id is taken or was closed.
 export function addTileWorkspace(doc, id, name = "", afterId = "") {
@@ -269,9 +289,10 @@ export function neighborTileId(root, fromId, dir) {
 //   Alt+W               "close-tile"
 //   Ctrl+Alt+PageUp     "workspace-prev"
 //   Ctrl+Alt+PageDown   "workspace-next"
-// Exactly those modifiers (Meta or an extra Shift makes it no shortcut); W by
-// its key position (e.code), as Alt+M is, so a layout that types another
-// letter there with Alt still works.
+// Exactly those modifiers (Meta or an extra Shift makes it no shortcut). W is
+// the letter the key types (so on AZERTY it is the key labelled W); when Alt
+// makes the key type no letter (macOS Option+W types "∑"), its position
+// (e.code KeyW) decides.
 export function tileShortcutOf(e) {
   if (!e || e.metaKey || e.shiftKey || !e.altKey) return "";
   if (e.ctrlKey) {
@@ -288,7 +309,10 @@ export function tileShortcutOf(e) {
       return "focus-up";
     case "ArrowDown":
       return "focus-down";
-    default:
+    default: {
+      const k = typeof e.key === "string" ? e.key : "";
+      if (/^[a-z]$/i.test(k)) return k.toLowerCase() === "w" ? "close-tile" : "";
       return e.code === "KeyW" ? "close-tile" : "";
+    }
   }
 }

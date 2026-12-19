@@ -45,6 +45,7 @@ func TestHeaderAndChatTileTitleBarsVM(t *testing.T) {
 		return appJS[s : s+e]
 	}
 	code := strings.Join([]string{
+		tileWorkspacesUIStubJS,
 		slice("const ESC_MAP =", "function num("),
 		slice("function isTaskBot(b)", "function nestedTasks("),
 		slice("function taskTitle(t)", "function selectedBot()"),
@@ -319,6 +320,7 @@ func TestTileTitleBarsLiveRefreshVM(t *testing.T) {
 		return appJS[s : s+e]
 	}
 	code := strings.Join([]string{
+		tileWorkspacesUIStubJS,
 		slice("const ESC_MAP =", "function num("),
 		slice("function isTaskBot(b)", "function nestedTasks("),
 		slice("function taskTitle(t)", "function selectedBot()"),

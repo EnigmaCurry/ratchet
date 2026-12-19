@@ -48,6 +48,7 @@ func TestNarrowTileSwitcherAndBackVM(t *testing.T) {
 	popBody := slice("const top = mobileBackStack.pop();", "\n  });\n\n  if (!sidebar) return;")
 	code := strings.Join([]string{
 		tilesScriptForVM(t),
+		tileWorkspacesUIStubJS,
 		slice("const ESC_MAP =", "function num("),
 		slice("const mobileBackStack = [];", "function sidebarCollapsed()"),
 		slice("function getVisibleTileLeaves()", "// The focused tile id always names a chat leaf"),

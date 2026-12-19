@@ -26,7 +26,7 @@ func TestSidebarMigrationAcrossTabsVM(t *testing.T) {
 		slice("const CHAT_TILE_LAYOUT_KEY = ", "const CHAT_TILE_RESIZER_PX"),
 		`const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";`,
 		`const SIDEBAR_MIGRATED_KEY = "ratchet.sidebarMigrated";`,
-		slice("function persistTileLayout()", "// ---------------------------------------------------------------------------\n// 1c."),
+		slice("// The workspaces this tab knows", "// ---------------------------------------------------------------------------\n// 1c."),
 		slice("// 1c. Tool tiles", "// The grid's layout mode for `root`"),
 		"function __listenStorage() {\n" + slice("  window.addEventListener(\"storage\", (ev) => {\n    if (ev.key === SIDEBAR_MIGRATED_KEY", "\n  });") + "\n  });\n}",
 	}, "\n")
@@ -42,6 +42,7 @@ const pods = [{ id: "pod-1", bots: [{ id: "bot-a" }, { id: "bot-b" }] }];
 const microtasks = [];
 const flush = () => { while (microtasks.length) microtasks.shift()(); };
 const tab = (name, selectedBotId) => {
+  const sess = new Map();
   const sb = {
     name,
     state: { tileRoot: null, focusedTileId: "", focusedToolTileId: "", narrowTileId: "", selectedBotId, pods: [], me: { username: "u" }, podPreviewEnabled: false, podPreviewCdpEnabled: false },
@@ -53,6 +54,8 @@ const tab = (name, selectedBotId) => {
     storageGet: (k) => (store.has(k) ? store.get(k) : null),
     storageSet: (k, v) => { writes.push(name + ":" + k); if (!failKeys.has(k)) store.set(k, String(v)); },
     storageRemove: (k) => { writes.push(name + ":-" + k); store.delete(k); },
+    sessionStorageGet: (k) => (sess.has(k) ? sess.get(k) : null),
+    sessionStorageSet: (k, v) => sess.set(k, String(v)),
     sidebarCollapsed: () => true,
     tileFollowPodId: () => (sb.state.selectedBotId ? "pod-1" : ""),
     findBot: (id) => pods[0].bots.find((b) => b.id === id) || null,
@@ -66,7 +69,8 @@ const tab = (name, selectedBotId) => {
   sb.run = (src) => vm.runInContext(src, sb);
   return sb;
 };
-const stored = () => { const t = JSON.parse(store.get("ratchet.tileLayout.v2") || "null"); const s = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + s(n.a) + "," + s(n.b) + ")" : n.kind ? n.kind : "chat:" + n.botId; return t ? s(t.tileRoot) : "none"; };
+// The stored tree: workspace 1's in the workspaces document.
+const stored = () => { const d = JSON.parse(store.get("ratchet.tileWorkspaces.v1") || "null"); const t = d ? d.workspaces.find((w) => w.id === "ws1") : null; const s = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + s(n.a) + "," + s(n.b) + ")" : n.kind ? n.kind : "chat:" + n.botId; return t ? s(t.tileRoot) : "none"; };
 const shape = (sb) => { const s = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + s(n.a) + "," + s(n.b) + ")" : n.kind ? n.kind : "chat:" + n.botId; return s(sb.state.tileRoot); };
 const fresh = () => {
   store.clear(); writes.length = 0; microtasks.length = 0;
@@ -85,11 +89,11 @@ fresh();
 let A = tab("A", "bot-a"), B = tab("B", "bot-a");
 boot(B);
 B.run("persistTileLayout()");
-assert.equal(store.has("ratchet.tileLayout.v2"), false, "an unsettled tab saves nothing");
+assert.equal(store.has("ratchet.tileWorkspaces.v1"), false, "an unsettled tab saves nothing");
 boot(A);
 assert.equal(migrate(A), true);
 assert.equal(stored(), "h(chat:bot-a,files)");
-assert.deepEqual(writes.filter((w) => w.startsWith("A:")), ["A:ratchet.tileLayout.v2", "A:ratchet.sidebarMigrated"], "the tree is stored before the flag");
+assert.deepEqual(writes.filter((w) => w.startsWith("A:")), ["A:ratchet.tileWorkspaces.v1", "A:ratchet.sidebarMigrated"], "the tree is stored before the flag");
 B.run("persistTileLayout()"); // B's reconcile
 assert.equal(stored(), "h(chat:bot-a,files)", "B's stale tree is not saved over A's");
 assert.equal(shape(B), "chat:bot-a", "B takes the stored tree once its turn ends");
@@ -132,7 +136,7 @@ A.run('state.tileRoot = createTileLeaf("", "pod-1")');
 A.run("persistTileLayout()");
 assert.equal(migrate(A), false, "a wait");
 A.run("persistTileLayout()");
-assert.equal(store.has("ratchet.tileLayout.v2"), false);
+assert.equal(store.has("ratchet.tileWorkspaces.v1"), false);
 assert.equal(store.has("ratchet.sidebarMigrated"), false);
 store.delete("ratchet.wsTileLayout");
 assert.equal(migrate(A), false, "nothing to move");
@@ -147,8 +151,8 @@ boot(A); boot(B);
 const flagThenTree = store.get("ratchet.sidebarMigrated");
 assert.equal(flagThenTree, undefined);
 const getBefore = B.storageGet;
-let staleFlagReads = 1;
-B.storageGet = (k) => (k === "ratchet.sidebarMigrated" && staleFlagReads-- > 0 ? null : getBefore(k)); // B read the flag just before A wrote it
+const staleReads = { "ratchet.sidebarMigrated": 1, "ratchet.tileWorkspaces.v1": 1 };
+B.storageGet = (k) => (staleReads[k] > 0 && staleReads[k]-- > 0 ? null : getBefore(k)); // B read the flag and the workspaces just before A wrote them
 assert.equal(migrate(A), true);
 assert.equal(migrate(B), true);
 B.storageGet = getBefore;
@@ -171,7 +175,7 @@ A = tab("A", "bot-a"); B = tab("B", "bot-b");
 boot(A); boot(B);
 B.run("__listenStorage()");
 assert.equal(migrate(A), true);
-B.onStorage({ key: "ratchet.tileLayout.v2", newValue: "{}" });
+B.onStorage({ key: "ratchet.someOtherKey", newValue: "{}" });
 flush();
 assert.equal(shape(B), "chat:bot-b", "another key's event changes nothing");
 B.onStorage({ key: "ratchet.sidebarMigrated", newValue: "1" });
@@ -218,18 +222,18 @@ assert.equal(stored(), "h(chat:bot-a,files)", "carried over to the new key");
 const files = (sb) => sb.run("collectToolTileLeaves(state.tileRoot)").length;
 fresh();
 oldSave("bot-a");
-failKeys.add("ratchet.tileLayout.v2");
+failKeys.add("ratchet.tileWorkspaces.v1");
 A = tab("A", "");
 boot(A);
 assert.equal(migrate(A), true);
 assert.equal(shape(A), "h(chat:bot-a,files)", "the tab runs on with the migrated tree");
-assert.equal(store.has("ratchet.tileLayout.v2"), false);
+assert.equal(store.has("ratchet.tileWorkspaces.v1"), false);
 assert.equal(store.has("ratchet.sidebarMigrated"), false, "no flag without the stored tree");
 assert.equal(writes.filter((w) => w === "A:ratchet.sidebarMigrated").length, 0, "the flag is not even written");
 assert.equal(migrate(A), false, "no second migration in the same tab");
 assert.equal(files(A), 1, "no duplicate tools");
 A.run("persistTileLayout()");
-assert.equal(writes.filter((w) => w === "A:ratchet.tileLayout.v2").length, 2, "one write per save, no retry loop");
+assert.equal(writes.filter((w) => w === "A:ratchet.tileWorkspaces.v1").length, 2, "one write per save, no retry loop");
 assert.equal(store.has("ratchet.sidebarMigrated"), false);
 failKeys.clear(); // the next load: storage has room again
 B = tab("B", "");
@@ -245,7 +249,7 @@ assert.equal(files(tab("B2", "")), 1);
 // and sets the flag; a later load is settled and migrates nothing more.
 fresh();
 oldSave("bot-a");
-failKeys.add("ratchet.tileLayout.v2");
+failKeys.add("ratchet.tileWorkspaces.v1");
 A = tab("A", "");
 boot(A);
 assert.equal(migrate(A), true);
@@ -255,7 +259,7 @@ assert.equal(stored(), "h(chat:bot-a,files)");
 assert.equal(store.get("ratchet.sidebarMigrated"), "1", "the flag follows the first save that sticks");
 const writesBefore = writes.length;
 A.run("persistTileLayout()");
-assert.deepEqual(writes.slice(writesBefore), ["A:ratchet.tileLayout.v2"], "then saves are plain again");
+assert.deepEqual(writes.slice(writesBefore), ["A:ratchet.tileWorkspaces.v1"], "then saves are plain again");
 const C2 = tab("C2", "");
 assert.equal(C2.run("tileLayoutMigrationSettled"), true);
 boot(C2);
@@ -271,11 +275,11 @@ failKeys.add("ratchet.sidebarMigrated");
 A = tab("A", "");
 boot(A);
 assert.equal(migrate(A), true);
-assert.equal(store.has("ratchet.tileLayout.v2"), false, "no stored tree without the flag");
+assert.equal(store.has("ratchet.tileWorkspaces.v1"), false, "no stored tree without the flag");
 // A later save while the flag still cannot be written: the tree is stored,
 // the flag tried again, and the tree taken back out once more.
 A.run("persistTileLayout()");
-assert.equal(store.has("ratchet.tileLayout.v2"), false, "a later save leaves no tree without the flag either");
+assert.equal(store.has("ratchet.tileWorkspaces.v1"), false, "a later save leaves no tree without the flag either");
 assert.equal(A.run("sidebarMigrationFlagPending"), true, "the flag is still owed");
 failKeys.clear();
 B = tab("B", "");
@@ -283,6 +287,31 @@ boot(B);
 assert.equal(migrate(B), true);
 assert.equal(stored(), "h(chat:bot-a,files)");
 assert.equal(files(B), 1);
+
+// 10. A browser that ran the app before workspaces: the flag and its tree
+// under the v2 key. That tree becomes workspace 1; the v2 key is never written
+// or removed, and is not read again once the workspaces are saved.
+fresh();
+store.set("ratchet.sidebarMigrated", "1");
+const v2 = JSON.stringify({ v: 2, tileRoot: { type: "split", id: "s1", dir: "horizontal", ratio: 0.6, a: { type: "leaf", id: "c1", botId: "bot-b", podId: "pod-1" }, b: { type: "leaf", id: "t1", kind: "terminal", podId: "pod-1" } }, focusedTileId: "c1" });
+store.set("ratchet.tileLayout.v2", v2);
+A = tab("A", "");
+assert.equal(shape(A), "h(chat:bot-b,terminal)", "the v2 tree is shown");
+assert.equal(A.state.selectedBotId, "bot-b");
+assert.equal(A.run("tileLayoutMigrationSettled"), true);
+assert.equal(store.has("ratchet.tileWorkspaces.v1"), false, "nothing is written by loading");
+boot(A);
+assert.equal(migrate(A), false, "the sidebar was migrated before");
+A.run("persistTileLayout()");
+assert.equal(stored(), "h(chat:bot-b,terminal)", "the v2 tree is workspace 1");
+assert.equal(JSON.parse(store.get("ratchet.tileWorkspaces.v1")).workspaces[0].tileRoot.b.id, "t1", "the terminal keeps its tile id (its tmux view)");
+// A tab still running that app saves its own tree under v2: unseen here.
+store.set("ratchet.tileLayout.v2", JSON.stringify({ v: 2, tileRoot: { type: "leaf", id: "z", botId: "bot-a", podId: "pod-1" }, focusedTileId: "z" }));
+B = tab("B", "");
+assert.equal(shape(B), "h(chat:bot-b,terminal)", "a new tab loads the workspaces, not v2");
+B.run("persistTileLayout()");
+assert.equal(writes.filter((w) => /:-?ratchet\.tileLayout(\.v2)?$/.test(w)).length, 0, "v2 and the old key are never written or removed");
+assert.equal(JSON.parse(store.get("ratchet.tileLayout.v2")).tileRoot.id, "z", "a rollback finds the old tab's tree");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
