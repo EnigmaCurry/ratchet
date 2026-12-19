@@ -135,7 +135,7 @@ export const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
 //     (no side-by-side width), so the width is worked out for a 1600 px window;
 //   - a dragged width was clamped to [220 | 300 stacked | 480 side by side,
 //     shell - 380] (here shell - 386, so the chat keeps 380 px beside the
-//     6 px resizer);
+//     6 px resizer, which the grid's MIN_CHAT_TILE_BESIDE_TOOLS_PX asks for);
 //   - with no dragged width: Files alone clamp(236px, 16.5vw, 288px), Terminal,
 //     Preview or a stack clamp(420px, 34vw, 620px), a side-by-side split
 //     clamp(640px, 54vw, 1080px), never more than shell - 420.
@@ -267,6 +267,20 @@ export function migrateSidebarLayout(chatRoot, rawLayout, opts = {}) {
     root: { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: chatRatio, a: chatRoot, b: tools },
     status: "moved",
   };
+}
+
+// The narrowest chat tile (px) when the grid is `width` wide, with `gutterPx`
+// taken by each side-by-side split's resizer; Infinity without a chat.
+export function minChatTileWidthPx(node, width, gutterPx = 0) {
+  if (!node) return Infinity;
+  if (node.type === "leaf") return isChatTileLeaf(node) ? width : Infinity;
+  if (node.type !== "split") return Infinity;
+  if (node.dir !== "horizontal") {
+    return Math.min(minChatTileWidthPx(node.a, width, gutterPx), minChatTileWidthPx(node.b, width, gutterPx));
+  }
+  const ratio = clampTileRatio(node.ratio);
+  const avail = Math.max(0, width - gutterPx);
+  return Math.min(minChatTileWidthPx(node.a, avail * ratio, gutterPx), minChatTileWidthPx(node.b, avail * (1 - ratio), gutterPx));
 }
 
 export function findTileLeafById(node, tileId) {

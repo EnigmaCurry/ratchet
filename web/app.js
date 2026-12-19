@@ -32,6 +32,7 @@ import {
   collectToolTileLeaves,
   findToolTileLeaf,
   migrateSidebarLayout,
+  minChatTileWidthPx,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -194,6 +195,9 @@ const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";
 const CHAT_TILE_RESIZER_PX = 6;
 const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_MAIN_PX = 640;
+// A tool tile never leaves a chat narrower than this (the old right sidebar
+// kept the chat at shell - 380 px); past it the grid shows one tile at a time.
+const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
 const TILE_TOOL_DRAG_MIME = "application/x-ratchet-tile-tool";
 
@@ -498,9 +502,32 @@ function migrateSidebarToTilesOnce() {
   return true;
 }
 
+// The grid's width now (it fills the shell beside the left sidebar).
+function chatGridWidthPx() {
+  const mainEl = $("#main");
+  if (mainEl && !mainEl.hidden && mainEl.clientWidth > 0) return mainEl.clientWidth;
+  return workspaceShellWidth();
+}
+
+// True when a tool tile would leave some chat tile narrower than
+// MIN_CHAT_TILE_BESIDE_TOOLS_PX in a grid `width` wide (tree `root`).
+function toolTilesSqueezeChat(root = state.tileRoot, width = chatGridWidthPx()) {
+  if (!collectTileLeaves(root).some(isToolTileLeaf)) return false;
+  // Half a pixel of slack: a split made to leave exactly the minimum holds.
+  return minChatTileWidthPx(root, width, CHAT_TILE_RESIZER_PX) < MIN_CHAT_TILE_BESIDE_TOOLS_PX - 0.5;
+}
+
+// One tile at a time (the header's tile switcher) on phones and narrow
+// windows; with tool tiles also wherever the old right sidebar was a single
+// pane (isNarrowWorkspace: a window of 640 px or less, or a shell under
+// 1100 px), and wherever a tool tile would squeeze a chat.
 function computeChatTilingCollapsed() {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   if (vw <= MIN_CHAT_TILING_VIEWPORT_PX) return true;
+  if (collectTileLeaves(state.tileRoot).some(isToolTileLeaf)) {
+    if (isNarrowWorkspace()) return true;
+    if (toolTilesSqueezeChat()) return true;
+  }
   if (isNarrowWorkspace()) {
     return workspaceShellWidth() < MIN_CHAT_TILING_MAIN_PX;
   }
@@ -26405,7 +26432,17 @@ function setupChatTileResizers() {
       raw = (e.clientX - rect.left - CHAT_TILE_RESIZER_PX / 2) / avail;
     }
     const ratio = clampTileRatio(raw);
-    state.tileRoot = setTileSplitRatio(state.tileRoot, splitId, ratio);
+    const next = setTileSplitRatio(state.tileRoot, splitId, ratio);
+    // A tool tile is not dragged over a chat's minimum width (which would
+    // drop the grid to one tile at a time); moving back out of it is.
+    if (
+      dir === "horizontal" &&
+      toolTilesSqueezeChat(next) &&
+      minChatTileWidthPx(next, chatGridWidthPx(), CHAT_TILE_RESIZER_PX) < minChatTileWidthPx(state.tileRoot, chatGridWidthPx(), CHAT_TILE_RESIZER_PX)
+    ) {
+      return;
+    }
+    state.tileRoot = next;
     const branchA = splitEl.children[0];
     const branchB = splitEl.children[2];
     if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
@@ -26436,7 +26473,9 @@ function setupChatTileResizers() {
     if (!handle) return;
     const splitId = handle.dataset.resizerSplitId;
     if (!splitId) return;
-    state.tileRoot = setTileSplitRatio(state.tileRoot, splitId, 0.5);
+    const next = setTileSplitRatio(state.tileRoot, splitId, 0.5);
+    if (toolTilesSqueezeChat(next) && !toolTilesSqueezeChat()) return; // as a drag would stop
+    state.tileRoot = next;
     syncSplitRatiosInPlace(mainEl, state.tileRoot);
     persistTileLayout();
   });

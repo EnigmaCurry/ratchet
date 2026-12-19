@@ -366,6 +366,17 @@ test("sidebar migration: a stacked split of three, with a multi-chat grid", () =
   assert.equal(T.collectToolTileLeaves(r2.root, "preview")[0].id, "pv");
 });
 
+test("minChatTileWidthPx: the narrowest chat in the grid", () => {
+  const term = { type: "leaf", id: "t", kind: "terminal", podId: "p" };
+  assert.equal(T.minChatTileWidthPx(null, 1000), Infinity);
+  assert.equal(T.minChatTileWidthPx(term, 1000), Infinity);
+  assert.equal(T.minChatTileWidthPx(chatOne, 1000), 1000);
+  near(T.minChatTileWidthPx(split("s", "horizontal", 0.25, chatOne, term), 1006, 6), 250);
+  near(T.minChatTileWidthPx(split("s", "vertical", 0.25, chatOne, term), 1000, 6), 1000);
+  const two = split("o", "horizontal", 0.5, split("i", "horizontal", 0.5, chatOne, leaf("cb", "bot-b")), term);
+  near(T.minChatTileWidthPx(two, 1006, 6), (1000 * 0.5 - 6) * 0.5);
+});
+
 test("sidebar migration: hidden, empty, corrupt and Pod-less layouts", () => {
   for (const raw of [null, "", wsLayout(null), "{not json", "[]", JSON.stringify({ root: wsLeaf("w", "nonsense") }), JSON.stringify({ lastFocusedTool: "files" })]) {
     const r = T.migrateSidebarLayout(chatOne, raw, { podId: "pod-1" });
