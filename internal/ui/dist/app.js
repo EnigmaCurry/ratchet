@@ -32,7 +32,8 @@ import {
   collectToolTileLeaves,
   findToolTileLeaf,
   migrateSidebarLayout,
-  minChatTileWidthPx,
+  tileLayoutMode,
+  workspaceShellPx,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -138,10 +139,11 @@ const WS_PREVIEW_MIN_SLIVER_PX = 120;
 const WS_TREE_RESIZER_PX = 6;
 let lastWorkspaceLayoutKey = null;
 
+// The shell's width once the left sidebar has settled: its open or closed
+// state, never its width mid-animation (workspaceShellPx in /tiles.js).
 function workspaceShellWidth() {
   const w = window.innerWidth || document.documentElement.clientWidth || 0;
-  const sidebarW = sidebarCollapsed() ? 0 : (w <= 860 ? 230 : 288);
-  return Math.max(0, w - sidebarW);
+  return workspaceShellPx(w, !sidebarCollapsed());
 }
 
 function workspaceViewportHeight() {
@@ -193,11 +195,6 @@ function syncResponsiveWorkspaceMode() {
 // Tiling chat window thresholds & recursive binary split tree constants.
 const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";
 const CHAT_TILE_RESIZER_PX = 6;
-const MIN_CHAT_TILING_VIEWPORT_PX = 720;
-const MIN_CHAT_TILING_MAIN_PX = 640;
-// A tool tile never leaves a chat narrower than this (the old right sidebar
-// kept the chat at shell - 380 px); past it the grid shows one tile at a time.
-const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
 const TILE_TOOL_DRAG_MIME = "application/x-ratchet-tile-tool";
 
@@ -502,40 +499,19 @@ function migrateSidebarToTilesOnce() {
   return true;
 }
 
-// The grid's width now (it fills the shell beside the left sidebar).
-function chatGridWidthPx() {
-  const mainEl = $("#main");
-  if (mainEl && !mainEl.hidden && mainEl.clientWidth > 0) return mainEl.clientWidth;
-  return workspaceShellWidth();
-}
-
-// True when a tool tile would leave some chat tile narrower than
-// MIN_CHAT_TILE_BESIDE_TOOLS_PX in a grid `width` wide (tree `root`).
-function toolTilesSqueezeChat(root = state.tileRoot, width = chatGridWidthPx()) {
-  if (!collectTileLeaves(root).some(isToolTileLeaf)) return false;
-  // Half a pixel of slack: a split made to leave exactly the minimum holds.
-  return minChatTileWidthPx(root, width, CHAT_TILE_RESIZER_PX) < MIN_CHAT_TILE_BESIDE_TOOLS_PX - 0.5;
-}
-
-// One tile at a time (the header's tile switcher) on phones and narrow
-// windows; with tool tiles also wherever the old right sidebar was a single
-// pane (isNarrowWorkspace: a window of 640 px or less, or a shell under
-// 1100 px), and wherever a tool tile would squeeze a chat.
-function computeChatTilingCollapsed() {
+// The grid's layout mode for `root` (tileLayoutMode in /tiles.js), from the
+// window's width and the left sidebar's settled state. Every input it reads is
+// final the moment it changes, so a resize, a left sidebar toggle, a tree
+// change and boot each get the right answer at once (renderMain and
+// syncResponsiveChatTiling ask again on each).
+function currentTileLayoutMode(root = state.tileRoot) {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-  if (vw <= MIN_CHAT_TILING_VIEWPORT_PX) return true;
-  if (collectTileLeaves(state.tileRoot).some(isToolTileLeaf)) {
-    if (isNarrowWorkspace()) return true;
-    if (toolTilesSqueezeChat()) return true;
-  }
-  if (isNarrowWorkspace()) {
-    return workspaceShellWidth() < MIN_CHAT_TILING_MAIN_PX;
-  }
-  const mainEl = $("#main");
-  if (mainEl && !mainEl.hidden && mainEl.clientWidth > 0) {
-    return mainEl.clientWidth < MIN_CHAT_TILING_MAIN_PX;
-  }
-  return workspaceShellWidth() < MIN_CHAT_TILING_MAIN_PX;
+  return tileLayoutMode(root, vw, !sidebarCollapsed());
+}
+
+// One tile at a time (the header's tile switcher): see tileLayoutMode.
+function computeChatTilingCollapsed() {
+  return currentTileLayoutMode() !== "wide";
 }
 
 function getVisibleTileLeaves() {
@@ -26433,15 +26409,9 @@ function setupChatTileResizers() {
     }
     const ratio = clampTileRatio(raw);
     const next = setTileSplitRatio(state.tileRoot, splitId, ratio);
-    // A tool tile is not dragged over a chat's minimum width (which would
-    // drop the grid to one tile at a time); moving back out of it is.
-    if (
-      dir === "horizontal" &&
-      toolTilesSqueezeChat(next) &&
-      minChatTileWidthPx(next, chatGridWidthPx(), CHAT_TILE_RESIZER_PX) < minChatTileWidthPx(state.tileRoot, chatGridWidthPx(), CHAT_TILE_RESIZER_PX)
-    ) {
-      return;
-    }
+    // A drag never changes the layout mode under the pointer: it stops where
+    // a tool tile would leave a chat under its minimum width.
+    if (currentTileLayoutMode(next) !== currentTileLayoutMode()) return;
     state.tileRoot = next;
     const branchA = splitEl.children[0];
     const branchB = splitEl.children[2];
@@ -26474,7 +26444,7 @@ function setupChatTileResizers() {
     const splitId = handle.dataset.resizerSplitId;
     if (!splitId) return;
     const next = setTileSplitRatio(state.tileRoot, splitId, 0.5);
-    if (toolTilesSqueezeChat(next) && !toolTilesSqueezeChat()) return; // as a drag would stop
+    if (currentTileLayoutMode(next) !== currentTileLayoutMode()) return; // as a drag would stop
     state.tileRoot = next;
     syncSplitRatiosInPlace(mainEl, state.tileRoot);
     persistTileLayout();

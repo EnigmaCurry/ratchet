@@ -25,7 +25,7 @@ func TestTilingCollapseBesideToolTilesVM(t *testing.T) {
 		slice("function workspaceShellWidth()", "function workspaceViewportHeight()"),
 		slice("function isNarrowWorkspace()", "// Breakpoint buckets"),
 		slice("const CHAT_TILE_RESIZER_PX = 6;", "const TILE_BOT_DRAG_MIME"),
-		slice("// The grid's width now", "function getVisibleTileLeaves()"),
+		slice("// The grid's layout mode for `root`", "function getVisibleTileLeaves()"),
 		slice("function setupChatTileResizers()", "// ---------------------------------------------------------------------------\n// 9b."),
 	}, "\n")
 	script := `
@@ -96,6 +96,16 @@ assert.equal(at(1500, true), true, "two chats of 362 px beside Files");
 sb.state.tileRoot = split("s", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal"));
 assert.equal(at(1600, true), false);
 assert.equal(at(1000, true), true);
+// The left sidebar's width animation: the page's widths lag behind it, the
+// answer does not (it is taken from the sidebar's settled state).
+sb.state.tileRoot = split("o", "horizontal", 0.5, twoChats, tool("f", "files"));
+sb.window.innerWidth = 1600;
+sb.leftCollapsed = true;
+mainEl.clientWidth = 1312; // still animating closed
+assert.equal(run("computeChatTilingCollapsed()"), false, "closing: two chats of 396 px");
+sb.leftCollapsed = false;
+mainEl.clientWidth = 1600; // still animating open
+assert.equal(run("computeChatTilingCollapsed()"), true, "opening: two chats of 324 px");
 
 // Dragging: a split beside tool tiles stops where a chat would go under 380.
 at(1600, true); // grid 1312 px

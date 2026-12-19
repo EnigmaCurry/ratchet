@@ -400,3 +400,24 @@ test("sidebar migration: hidden, empty, corrupt and Pod-less layouts", () => {
   assert.equal(terms.length, 1);
   assert.notEqual(terms[0].id, "sidebar");
 });
+
+test("the layout mode comes from settled inputs only", () => {
+  const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
+  const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p", follow: true });
+  assert.equal(T.workspaceShellPx(1600, true), 1312);
+  assert.equal(T.workspaceShellPx(1600, false), 1600);
+  assert.equal(T.workspaceShellPx(860, true), 630);
+  assert.equal(T.workspaceShellPx(861, true), 573);
+  const twoChatsFiles = split("o", "horizontal", 0.5, split("c", "horizontal", 0.5, chat("a"), chat("b")), tool("f", "files"));
+  // [chat|chat] | Files at 1600: chats of 396 px with the left sidebar closed.
+  assert.equal(T.tileLayoutMode(twoChatsFiles, 1600, false), "wide");
+  assert.notEqual(T.tileLayoutMode(twoChatsFiles, 1600, true), "wide");
+  // A chat-only grid: 720 px window, 640 px grid.
+  const twoChats = split("c", "horizontal", 0.5, chat("a"), chat("b"));
+  assert.equal(T.tileLayoutMode(twoChats, 721, false), "wide");
+  assert.equal(T.tileLayoutMode(twoChats, 720, false), "narrow");
+  assert.equal(T.tileLayoutMode(twoChats, 927, true), "narrow", "a grid of 639 px");
+  assert.equal(T.tileLayoutMode(twoChats, 928, true), "wide", "a grid of 640 px");
+  assert.equal(T.tileLayoutMode(null, 390, false), "narrow");
+  assert.equal(T.tileLayoutMode(chat("a"), 1600, true), "wide");
+});

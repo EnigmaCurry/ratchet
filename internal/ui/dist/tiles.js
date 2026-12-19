@@ -283,6 +283,45 @@ export function minChatTileWidthPx(node, width, gutterPx = 0) {
   return Math.min(minChatTileWidthPx(node.a, avail * ratio, gutterPx), minChatTileWidthPx(node.b, avail * (1 - ratio), gutterPx));
 }
 
+// ---- Where the grid tiles ---------------------------------------------------
+// Decided from settled inputs only: the window's width, whether the left
+// sidebar is open (its target state, not its width mid-animation) and the tree.
+// Nothing here reads the page, so the answer is the same during the left
+// sidebar's width animation as after it.
+export const TILE_RESIZER_PX = SIDEBAR_RESIZER_PX;
+// A tool tile never leaves a chat narrower than this (the old right sidebar
+// kept the chat at shell - 380 px).
+export const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
+const PHONE_VIEWPORT_PX = 640;
+const MIN_CHAT_TILING_VIEWPORT_PX = 720;
+const MIN_CHAT_TILING_SHELL_PX = 640;
+
+// The grid's width: the window less the left sidebar when it is open (288 px,
+// 230 px at 860 px and under), as styles.css lays it out once settled.
+export function workspaceShellPx(viewportWidth, leftSidebarOpen) {
+  const vw = Math.max(0, Number(viewportWidth) || 0);
+  return Math.max(0, vw - leftSidebarPx(vw, leftSidebarOpen));
+}
+
+// "wide" (every tile side by side) or "narrow" (one tile at a time, the
+// header's tile switcher), for the tree `root` in a window `viewportWidth`
+// wide with the left sidebar open or not:
+//   - narrow on phones and narrow windows (720 px and under, or a grid under
+//     640 px), whatever the tiles;
+//   - with tool tiles also where the old right sidebar was a single pane (a
+//     window of 640 px or less, or a grid under 1100 px), and where a tool
+//     tile would leave a chat under MIN_CHAT_TILE_BESIDE_TOOLS_PX.
+export function tileLayoutMode(root, viewportWidth, leftSidebarOpen) {
+  const vw = Math.max(0, Number(viewportWidth) || 0);
+  const shell = workspaceShellPx(vw, leftSidebarOpen);
+  if (vw <= MIN_CHAT_TILING_VIEWPORT_PX || shell < MIN_CHAT_TILING_SHELL_PX) return "narrow";
+  if (!collectTileLeaves(root).some(isToolTileLeaf)) return "wide";
+  if (vw <= PHONE_VIEWPORT_PX || shell < SIDEBAR_SIDE_BY_SIDE_SHELL_PX) return "narrow";
+  // Half a pixel of slack: a split made to leave exactly the minimum holds.
+  if (minChatTileWidthPx(root, shell, TILE_RESIZER_PX) < MIN_CHAT_TILE_BESIDE_TOOLS_PX - 0.5) return "narrow";
+  return "wide";
+}
+
 export function findTileLeafById(node, tileId) {
   if (!node || !tileId) return null;
   if (node.type === "leaf") return node.id === tileId ? node : null;
