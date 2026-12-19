@@ -2693,7 +2693,7 @@ function renderHeader() {
   const threadActionItems =
     bot && pod
       ? [
-          !narrow && activeWorkspaceView() === "hidden" ? renderWsViewPill() : "",
+          !narrow ? renderAddTileButton(pod) : "",
           narrow ? renderPaneSwitcher() : "",
           ...narrowTile.actions,
         ].filter(Boolean)
@@ -3420,16 +3420,16 @@ function vmPill(vm, pod) {
 
 // The `>_` Pod terminal button, shown on every unlocked Pod row whatever the
 // container state (none on a locked Pod's row): green while the Pod's tmux
-// session is running, muted otherwise. Its click opens the terminal view
-// (openPodTerminalFromSidebar); it never starts a tmux session or boots the
-// container by itself.
+// session is running, muted otherwise. Its click focuses the Pod's terminal
+// tile or adds one (focusOrOpenTerminalTileForPod); it never starts a tmux
+// session or boots the container by itself.
 function podTerminalButton(pod) {
   const vm = pod.vm_status || null;
   if (isPodLocked(pod) || (vm && vm.state === "locked")) return "";
   const running = Boolean(vm && vm.tmux_active);
   const tip = running
-    ? "Pod terminal: running (tmux session keeping the container alive) — click to open, Shift+click for a new terminal tile"
-    : "Pod terminal: not running — click to open the terminal view, Shift+click for a new terminal tile";
+    ? "Pod terminal: running (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one"
+    : "Pod terminal: not running — click to open a terminal tile, Shift+click for a new one";
   const label = running ? "Open Pod terminal (running)" : "Open Pod terminal (not running)";
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
 }
@@ -3602,7 +3602,7 @@ function renderPodSection(pod) {
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
         <span class="pod-pills">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}${podTerminalButton(pod)}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
-          <button type="button" class="icon-btn pod-settings-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings" aria-label="Pod settings">⚙</button>
+          <button type="button" class="icon-btn pod-settings-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings (right-click or long-press the row for its menu: tiles, new bot, settings)" aria-label="Pod settings">⚙</button>
         </span>
       </div>
       ${open && !locked ? `<div class="bot-list">${bots}</div>` : ""}
@@ -4169,11 +4169,21 @@ function openTaskMenu(trigger, point = null) {
 }
 
 // Right-click (or long-press) on a sidebar bot/task row opens that row's ⋯ menu
-// at the pointer. The row's ⋯ button stays the menu trigger so it shows the
-// open state; the native browser menu is suppressed and the row is not selected.
+// at the pointer; on a Pod row, the Pod menu (its ⚙ button is the trigger).
+// The row's button stays the menu trigger so it shows the open state; the
+// native browser menu is suppressed and the row is not selected.
 function handleSidebarRowContextMenu(e) {
   const target = e && e.target;
   if (!target || typeof target.closest !== "function") return false;
+  const podRow = target.closest(".pod-row");
+  if (podRow && typeof podRow.querySelector === "function") {
+    const podTrigger = podRow.querySelector(".pod-settings-btn");
+    if (!podTrigger) return false;
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    if (typeof e.stopPropagation === "function") e.stopPropagation();
+    openPodMenu(podTrigger, { x: e.clientX, y: e.clientY });
+    return true;
+  }
   const row = target.closest(".task-row, .bot-row");
   if (!row || typeof row.querySelector !== "function") {
     // A right-click elsewhere dismisses an open menu, like a left click does.
@@ -8748,6 +8758,103 @@ function openFilesTileForPod(podId) {
     return;
   }
   placeToolTileBeside("", "files", pod.id);
+}
+
+// ---- "＋ Tile": adding tool tiles -------------------------------------------
+// The header's ＋ Tile button (for the focused chat's Pod) and each Pod row's
+// menu (right-click or long-press the row; for that Pod) add a Terminal, Files
+// or Preview tile beside the focused tile.
+function addToolTileKinds() {
+  return isAnyPodPreviewEnabled() ? ["terminal", "files", "preview"] : ["terminal", "files"];
+}
+
+const TOOL_TILE_MENU_ICONS = { terminal: "&gt;_", files: "📁", preview: "🌐" };
+
+function addToolTileMenuItemsHTML(podId) {
+  return addToolTileKinds()
+    .map((kind) =>
+      contextMenuItemHTML(`${toolTileKindLabel(kind)} tile`, "add-tool-tile", {
+        icon: TOOL_TILE_MENU_ICONS[kind],
+        extra: `data-kind="${kind}" data-pod-id="${escAttr(podId)}"`,
+      })
+    )
+    .join("");
+}
+
+function addToolTileForPod(kind, podId) {
+  if (kind === "terminal") openTerminalTileForPod(podId);
+  else if (kind === "files") openFilesTileForPod(podId);
+  else if (kind === "preview" && isAnyPodPreviewEnabled()) openPreviewTileForPod(podId);
+}
+
+function renderAddTileButton(pod) {
+  const name = pod.display_name || pod.slug;
+  const tip = `Add a ${addToolTileKinds().map(toolTileKindLabel).join(", ").replace(/, ([^,]*)$/, " or $1")} tile for ${name}`;
+  return `<button type="button" class="add-tile-btn" data-action="open-add-tile-menu" data-pod-id="${escAttr(pod.id)}" aria-haspopup="menu" aria-expanded="false" title="${escAttr(tip)}" aria-label="${escAttr(tip)}">＋<span class="add-tile-label"> Tile</span></button>`;
+}
+
+function openAddTileMenu(trigger) {
+  const pod = state.pods.find((p) => p.id === (trigger && trigger.dataset.podId));
+  if (!pod) return;
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  openContextMenu(trigger, addToolTileMenuItemsHTML(pod.id));
+}
+
+// A Pod row's menu: tiles for the Pod, a new bot, its settings. The row's ⚙
+// button is the menu's trigger (it shows the open state).
+function openPodMenu(trigger, point = null) {
+  const pod = state.pods.find((p) => p.id === (trigger && trigger.dataset.podId));
+  if (!pod) return;
+  const extra = `data-pod-id="${escAttr(pod.id)}"`;
+  const locked = isPodLocked(pod);
+  const items = [
+    locked ? contextMenuItemHTML("Unlock", "open-unlock-pod", { icon: "🔓", extra }) : addToolTileMenuItemsHTML(pod.id),
+    locked ? "" : contextMenuItemHTML("New bot", "new-bot", { icon: "＋", extra }),
+    contextMenuItemHTML("Pod settings", "pod-settings", { icon: "⚙", extra }),
+  ].join("");
+  openContextMenu(trigger, items, point);
+}
+
+// The Pod's terminal tiles, in the order the >_ button picks them: the tile
+// holding keyboard focus, then tiles pinned to the Pod, then tiles following
+// the focused chat while it is in the Pod (each in tree order).
+function terminalTilesOfPod(podId) {
+  const tiles = collectToolTileLeaves(state.tileRoot, "terminal").filter((l) => toolTilePodId(l) === podId);
+  const rank = (l) => (l.id === state.focusedToolTileId ? 0 : l.follow ? 2 : 1);
+  return tiles.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map((x) => x.l);
+}
+
+// The Pod row's >_ button: focuses the Pod's terminal tile, or adds one beside
+// the focused tile when it has none (Shift+click: always a new one). It never
+// starts tmux or the container by itself: the tile's own Start does.
+function focusOrOpenTerminalTileForPod(podId, opts = {}) {
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod) return;
+  // No button is drawn on a locked Pod's row; a stale click still only asks to unlock.
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  if (!firstChatTileLeaf(state.tileRoot)) {
+    // Tool tiles sit beside a chat: with no chat at all, there is none to add.
+    toast(`Add a bot to “${pod.display_name || pod.slug}” to open its terminal`, "", {
+      actionLabel: "New bot",
+      onAction: () => openBotModal(null, pod.id),
+    });
+    return;
+  }
+  if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
+  const existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
+  if (!existing) {
+    openTerminalTileForPod(pod.id);
+    return;
+  }
+  focusToolTile(existing.id);
+  const ctrl = getTerminalTileCtrl(terminalViewIdForTile(existing.id));
+  if (ctrl && ctrl.term) requestAnimationFrame(() => ctrl.term && ctrl.term.focus());
 }
 
 // The title bar's 📌/⇄ switch: pin a following tile to the Pod it shows now,
@@ -32591,10 +32698,15 @@ document.addEventListener("click", (e) => {
       void deletePodPreviewBookmark(podPreviewCtrlForEl(el), el.dataset.bookmarkId);
       break;
     case "open-pod-terminal":
-      // Shift+click: a terminal tile of its own in the grid; plain click: the
-      // right sidebar's terminal, as before.
-      if (e.shiftKey) openTerminalTileForPod(el.dataset.podId);
-      else openPodTerminalFromSidebar(el.dataset.podId);
+      // Plain click: the Pod's terminal tile (added when it has none);
+      // Shift+click: a new terminal tile.
+      focusOrOpenTerminalTileForPod(el.dataset.podId, { newTile: e.shiftKey });
+      break;
+    case "open-add-tile-menu":
+      openAddTileMenu(el);
+      break;
+    case "add-tool-tile":
+      addToolTileForPod(el.dataset.kind, el.dataset.podId);
       break;
     case "tile-toggle-follow":
       toggleToolTileFollow(el.dataset.tileId);

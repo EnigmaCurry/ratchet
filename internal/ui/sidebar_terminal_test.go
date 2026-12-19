@@ -11,7 +11,8 @@ import (
 
 // The `>_` Pod terminal button is on every unlocked Pod row (running, idle,
 // reaped, no vm record), green only while tmux_active, absent on a locked
-// Pod's row; its click opens the terminal view without starting anything.
+// Pod's row; its click focuses or adds the Pod's terminal tile without starting
+// anything.
 func TestSidebarPodTerminalButtonVM(t *testing.T) {
 	h := Handler()
 	getAsset := func(path string) string {
@@ -31,14 +32,13 @@ func TestSidebarPodTerminalButtonVM(t *testing.T) {
 			t.Errorf("styles.css missing %q", want)
 		}
 	}
-	// A plain click opens the sidebar's terminal; Shift+click adds a terminal
-	// tile to the grid instead.
+	// A plain click focuses (or adds) the Pod's terminal tile; Shift+click
+	// always adds a new one.
 	if !strings.Contains(appJS, `case "open-pod-terminal":
-      // Shift+click: a terminal tile of its own in the grid; plain click: the
-      // right sidebar's terminal, as before.
-      if (e.shiftKey) openTerminalTileForPod(el.dataset.podId);
-      else openPodTerminalFromSidebar(el.dataset.podId);`) {
-		t.Error(`app.js: "open-pod-terminal" must go through openPodTerminalFromSidebar (Shift+click: openTerminalTileForPod)`)
+      // Plain click: the Pod's terminal tile (added when it has none);
+      // Shift+click: a new terminal tile.
+      focusOrOpenTerminalTileForPod(el.dataset.podId, { newTile: e.shiftKey });`) {
+		t.Error(`app.js: "open-pod-terminal" must go through focusOrOpenTerminalTileForPod (Shift+click: newTile)`)
 	}
 
 	nodeBin := findNodeBinary()
@@ -61,13 +61,14 @@ func TestSidebarPodTerminalButtonVM(t *testing.T) {
 	pillSection := slice("function vmPill(vm, pod)", "const SPEAKER_ON_SVG")
 	rowSection := slice("function renderPodSection(pod)", "function renderSidebar()")
 	lockSection := slice("function isPodLocked(pod)", "// Fully scrub")
+	openSection := slice("function terminalTilesOfPod(", "// The title bar's 📌/⇄ switch")
 
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const calls = [];
 const sandbox = {
-  state: { pods: [], closedPods: new Set(), unreadCountByBot: new Map(), selectedLockedPodId: null },
+  state: { pods: [], closedPods: new Set(), unreadCountByBot: new Map(), selectedLockedPodId: null, tileRoot: null, focusedToolTileId: "" },
   __selectedPodId: null,
   __mobile: false,
   __collapsed: false,
@@ -86,10 +87,18 @@ const sandbox = {
   isMobileDrawerViewport: () => sandbox.__mobile,
   sidebarCollapsed: () => sandbox.__collapsed,
   setSidebarCollapsed: (v) => { calls.push(["collapse", v]); sandbox.__collapsed = v; },
-  setWorkspaceView: (view, opts) => { calls.push(["view", view, Boolean(opts && opts.force)]); },
+  firstChatTileLeaf: () => (sandbox.__chats ? { id: "c1" } : null),
+  collectToolTileLeaves: (_root, kind) => sandbox.__tools.filter((l) => l.kind === kind),
+  toolTilePodId: (l) => (l.follow ? sandbox.__followPod : l.podId),
+  terminalViewIdForTile: (id) => id,
+  getTerminalTileCtrl: (view) => sandbox.__ctrls[view] || null,
+  focusToolTile: (id) => { calls.push(["focusTile", id]); },
+  openTerminalTileForPod: (id) => { calls.push(["newTile", id]); },
+  requestAnimationFrame: (fn) => fn(),
+  __chats: true, __tools: [], __followPod: "", __ctrls: {},
 };
 vm.createContext(sandbox);
-vm.runInContext(process.env.SEC_ESC + process.env.SEC_LOCK + process.env.SEC_PILL + process.env.SEC_ROW, sandbox);
+vm.runInContext(process.env.SEC_ESC + process.env.SEC_LOCK + process.env.SEC_PILL + process.env.SEC_ROW + process.env.SEC_OPEN, sandbox);
 
 const pods = {
   running: { id: "p-run", slug: "run", bots: [{ id: "b1" }], vm_status: { state: "active", tmux_active: true } },
@@ -146,27 +155,47 @@ assert.equal(btn(row(pods.warn)), null, "locking (vm_status event) hides it");
 pods.warn.vm_status = { state: "active", locked: false, encrypted: true, tmux_active: true };
 assert.ok(/\brunning\b/.test(btn(row(pods.warn))), "unlocking brings it back, green with tmux");
 
-// Clicks.
-const click = (id) => { calls.length = 0; sandbox.__id = id; vm.runInContext("openPodTerminalFromSidebar(__id)", sandbox); return calls.slice(); };
-assert.deepEqual(click(pods.reaped.id), [["selectBot", "b3"], ["view", "terminal", true]], "reaped: select its bot, open terminal view");
-sandbox.__selectedPodId = pods.reaped.id;
-assert.deepEqual(click(pods.reaped.id), [["view", "terminal", true]], "already selected: just open the view");
-sandbox.__selectedPodId = pods.running.id;
-const noBots = click(pods.novm.id);
-assert.equal(noBots.length, 1);
-assert.equal(noBots[0][0], "toast", "no bots: explain, do not open another Pod's terminal");
+// Clicks: focus the Pod's terminal tile, or add one; never start anything.
+const click = (id, opts) => { calls.length = 0; sandbox.__id = id; sandbox.__o = opts || {}; vm.runInContext("focusOrOpenTerminalTileForPod(__id, __o)", sandbox); return calls.slice(); };
+assert.deepEqual(click(pods.reaped.id), [["newTile", "p-reaped"]], "no terminal tile yet: add one (no bot selected, nothing started)");
+sandbox.__tools = [
+  { id: "t-other", kind: "terminal", podId: "p-idle" },
+  { id: "t-follow", kind: "terminal", podId: "p-x", follow: true },
+  { id: "t-pin", kind: "terminal", podId: "p-reaped" },
+  { id: "f-pin", kind: "files", podId: "p-reaped" },
+];
+sandbox.__followPod = "p-reaped";
+let focused = 0;
+sandbox.__ctrls = { "t-pin": { term: { focus: () => { focused++; } } } };
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-pin"]], "pinned tile of the Pod before a following one");
+assert.equal(focused, 1, "its xterm takes the keyboard");
+sandbox.state.focusedToolTileId = "t-follow";
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-follow"]], "the focused tile, when it shows the Pod, first");
+sandbox.state.focusedToolTileId = "t-other";
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-pin"]], "a focused tile of another Pod does not count");
+sandbox.__tools = sandbox.__tools.filter((l) => l.id !== "t-pin");
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-follow"]], "a following tile showing the Pod");
+sandbox.__followPod = "p-run";
+assert.deepEqual(click(pods.reaped.id), [["newTile", "p-reaped"]], "a following tile on another Pod does not count");
+assert.deepEqual(click(pods.idle.id, { newTile: true }), [["newTile", "p-idle"]], "Shift+click: always a new tile");
+assert.deepEqual(click(pods.idle.id), [["focusTile", "t-other"]]);
+sandbox.__chats = false;
+const noChat = click(pods.novm.id);
+assert.equal(noChat.length, 1);
+assert.equal(noChat[0][0], "toast", "no chat at all: explain, add nothing");
 sandbox.__toastOpts.onAction();
 assert.deepEqual(calls[calls.length - 1], ["botModal", "p-novm"]);
+sandbox.__chats = true;
 assert.deepEqual(click(pods.locked.id), [["unlock", "p-locked"]], "a stale click on a locked Pod asks to unlock");
-assert.deepEqual(click(pods.warn.id), [["selectBot", "b4"], ["view", "terminal", true]], "encrypted unlocked Pod opens its terminal");
+assert.deepEqual(click(pods.warn.id), [["newTile", "p-warn"]], "encrypted unlocked Pod opens its terminal");
 assert.deepEqual(click("missing"), []);
 sandbox.__mobile = true;
 sandbox.__collapsed = false;
-assert.deepEqual(click(pods.idle.id), [["selectBot", "b2"], ["collapse", true], ["view", "terminal", true]], "mobile: close the drawer");
+assert.deepEqual(click(pods.novm.id), [["collapse", true], ["newTile", "p-novm"]], "mobile: close the drawer");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Env = append(os.Environ(), "SEC_ESC="+escSection, "SEC_LOCK="+lockSection, "SEC_PILL="+pillSection, "SEC_ROW="+rowSection)
+	cmd.Env = append(os.Environ(), "SEC_ESC="+escSection, "SEC_LOCK="+lockSection, "SEC_PILL="+pillSection, "SEC_ROW="+rowSection, "SEC_OPEN="+openSection)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("sidebar terminal button VM test failed: %v\n%s", err, out)

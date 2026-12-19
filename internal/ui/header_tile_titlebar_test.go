@@ -53,6 +53,8 @@ func TestHeaderAndChatTileTitleBarsVM(t *testing.T) {
 		slice("function renderStatePill(s, bot)", "function pauseBanner("),
 		slice("function chatTitleTooltip(", "function createTileShellEl("),
 		slice("function updateTileHeadEl(", "function updateGlobalAutoLockBannerSlot("),
+		slice("function toolTileKindLabel(kind)", "function createToolTileShellEl("),
+		slice("function addToolTileKinds()", "function openAddTileMenu("),
 		slice("function renderPaneSwitcher()", "function renderViewerBreadcrumb("),
 	}, "\n")
 
@@ -141,7 +143,14 @@ for (const sel of ["b-coder", "b-idle", "t-1", "t-2", "b-keeper", null]) {
   assert.ok(html.includes('data-action="toggle-user-menu"'), "user menu stays");
   assert.ok(html.includes('id="header-error-badge"'), "errors badge stays");
   assert.ok(html.includes('id="header-schedules-badge"'), "schedules badge stays");
-  if (sel && sel !== "b-keeper") assert.ok(html.includes('data-action="set-workspace-view"'), sel + ": tool pill stays");
+  if (sel) {
+    // "＋ Tile" for the focused chat's Pod (the locked vault's too: its menu asks to unlock).
+    const pid = sel === "b-keeper" ? "p-vault" : "p-web";
+    const add = tag(html, /<button[^>]*data-action="open-add-tile-menu"[^>]*>/);
+    assert.ok(add && add.includes('data-pod-id="' + pid + '"'), sel + ": ＋ Tile for the focused chat's Pod");
+    assert.ok(add.includes("Terminal or Files tile"), add);
+  }
+  assert.ok(!html.includes("set-workspace-view"), "no sidebar pill in the header");
 }
 
 // 2. A single tile renders its own title bar, with its own controls and no ×.
