@@ -1294,3 +1294,13 @@ test("a chat beside a tool in a short row grows with the row; the fit gives it n
   assert.ok(Math.abs(drawn.get("C").h - 180) < 1e-6 && Math.abs(drawn.get("T").h - 180) < 1e-6, "the row at the tool's floor");
   assert.ok(Math.abs(drawn.get("D").h - (594 - 180)) < 1e-6, "the chat above gives up only that");
 });
+
+test("a drag ratio: the target when allowed, else the edge on the way, never a move from a disallowed start", () => {
+  const tree = split("s", "vertical", 0.5, leaf("a", "bot-a"), leaf("b", "bot-b"));
+  const upTo = (max) => (t) => T.findTileSplitById(t, "s").ratio <= max + 1e-12;
+  assert.equal(T.tileSplitDragRatio(tree, "s", 0.6, upTo(0.7)), 0.6);
+  assert.ok(Math.abs(T.tileSplitDragRatio(tree, "s", 0.8, upTo(0.7)) - 0.7) < 1e-9, "stops at the edge");
+  assert.equal(T.tileSplitDragRatio(tree, "s", 0.95, () => true), 0.85, "the ratio bounds clamp");
+  assert.equal(T.tileSplitDragRatio(tree, "s", 0.8, upTo(0.4)), null, "the current ratio is not allowed: no move");
+  assert.equal(T.tileSplitDragRatio(tree, "nope", 0.8, () => true), null);
+});
