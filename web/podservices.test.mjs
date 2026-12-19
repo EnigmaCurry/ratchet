@@ -23,7 +23,7 @@ const live = (over = {}) => ({
   pod_id: "p1",
   container_running: true,
   config_known: true,
-  services: [{ name: "web", state: "running", pid: 7, restarts: 0 }, { name: "job", state: "exited", last_exit_code: 1, restarts: 2 }],
+  services: [{ name: "web", state: "running" }, { name: "job", state: "exited" }],
   views: [{ name: "site", service: "web", mode: "iframe", title: "Site" }, { name: "docs", mode: "chrome" }],
   ...over,
 });
@@ -39,6 +39,9 @@ test("a full and a live body normalize to snapshots that say which they are", ()
   assert.equal(l.full, false);
   assert.equal(l.views[0].port, undefined);
   assert.equal(l.services[0].port, undefined);
+  // A live body never yields owner details, even if one were sent.
+  const leaky = S.normalizePodServices(live({ services: [{ name: "web", state: "exited", pid: 9, restarts: 4, last_exit_code: 3, started_at: "x", next_restart_at: "y" }] }));
+  assert.deepEqual(leaky.services[0], { name: "web", state: "exited" });
   assert.equal(S.normalizePodServices({}), null);
   assert.equal(S.normalizePodServices(live({ services: [{ name: "x", state: "weird" }] })).services[0].state, "stopped");
 });
@@ -52,16 +55,24 @@ test("configured view names need a read, valid, unlocked file", () => {
   assert.deepEqual(S.configuredViewNames(null), []);
 });
 
-test("an event updates live state and keeps an owner's definitions while views are unchanged", () => {
+test("an event updates states and keeps an owner's definitions while views are unchanged", () => {
   const prev = S.normalizePodServices(full());
-  const ev = live({ services: [{ name: "web", state: "backoff", restarts: 1, next_restart_at: "2026-01-01T00:00:00Z" }, { name: "job", state: "exited", last_exit_code: 1, restarts: 2 }] });
-  const { snap, refetch } = S.applyPodServicesEvent(prev, ev);
+  const ev = live({ services: [{ name: "web", state: "backoff" }, { name: "job", state: "exited" }] });
+  const { snap, refetch, detailsStale } = S.applyPodServicesEvent(prev, ev);
   assert.equal(refetch, false);
+  assert.equal(detailsStale, true);
   assert.equal(snap.full, true);
   assert.equal(snap.services[0].state, "backoff");
   assert.equal(snap.services[0].port, 8000);
-  assert.equal(snap.services[0].nextRestartAt, "2026-01-01T00:00:00Z");
+  assert.equal(snap.services[0].pid, 7);
+  assert.equal(snap.services[1].lastExitCode, 1);
   assert.equal(snap.views[0].path, "/app");
+  // The same states again (a view removed, say) leave the details as they are.
+  const same = S.applyPodServicesEvent(prev, live({ services: [{ name: "web", state: "running" }, { name: "job", state: "exited" }] }));
+  assert.equal(same.detailsStale, false);
+  assert.equal(S.applyPodServicesEvent(prev, live({ container_running: false })).detailsStale, true);
+  // A member's snapshot has no details to go stale.
+  assert.equal(S.applyPodServicesEvent(S.normalizePodServices(live()), live({ services: [{ name: "web", state: "failed" }] })).detailsStale, false);
 });
 
 test("an event an owner's snapshot cannot complete asks for a refetch", () => {

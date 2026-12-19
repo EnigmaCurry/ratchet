@@ -9811,12 +9811,35 @@ function handlePodServicesEvent(ev) {
     forgetPodServices(podId);
     return;
   }
-  const { snap, refetch } = applyPodServicesEvent(state.podServices.get(podId) || null, payload);
+  const { snap, refetch, detailsStale } = applyPodServicesEvent(state.podServices.get(podId) || null, payload);
   if (!snap) return;
   podServicesErrors.delete(podId);
   state.podServices.set(podId, snap);
   if (refetch || (!snap.full && isPodOwner(pod))) void fetchPodServices(podId);
+  else if (detailsStale && typeof schedulePodServicesDetails === "function") schedulePodServicesDetails(podId);
   onPodServicesChanged(podId);
+}
+
+// An event carries only states, so an owner's services panel (the one place
+// that shows pids' outcomes: exit codes and restart counts) fetches the full
+// status again a second after the last change, only while it is shown.
+const POD_SERVICES_DETAILS_DELAY_MS = 1000;
+const podServicesDetailsTimers = new Map();
+function schedulePodServicesDetails(podId) {
+  clearTimeout(podServicesDetailsTimers.get(podId));
+  podServicesDetailsTimers.set(
+    podId,
+    setTimeout(() => {
+      podServicesDetailsTimers.delete(podId);
+      if (podServicesPanelShown(podId)) void fetchPodServices(podId);
+    }, POD_SERVICES_DETAILS_DELAY_MS),
+  );
+}
+
+function podServicesPanelShown(podId) {
+  if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") return false;
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(podId) : podId;
+  return Boolean(document.querySelector(`[data-pod-services-panel="${escId}"]`));
 }
 
 // The Pod's services changed: its Webview tiles, the dot on its row and its
@@ -14507,20 +14530,19 @@ function podServicesPanelInnerHTML(podId) {
         ? `<button type="button" class="btn small ghost" data-action="pod-service-log-toggle" data-pod-id="${escAttr(podId)}" data-service="${escAttr(svc.name)}" aria-expanded="${logOpen}">${logOpen ? "Hide log" : "Log"}</button>`
         : "";
       const tip = [svc.message || "", svc.orphan ? "No longer in the file: stopped and dropped once it exits." : ""].filter(Boolean).join(" ");
-      const log = logOpen ? `<tr class="pod-service-log-row"><td colspan="${snap.full ? 6 : 4}">${podServiceLogHTML(podId, svc.name)}</td></tr>` : "";
+      const log = logOpen ? `<tr class="pod-service-log-row"><td colspan="${snap.full ? 6 : 3}">${podServiceLogHTML(podId, svc.name)}</td></tr>` : "";
       return `
         <tr data-service-row="${escAttr(svc.name)}">
           <td class="mono">${esc(svc.name)}${svc.orphan ? ` <span class="muted small">(removed)</span>` : ""}</td>
           <td><span class="pod-service-state state-${escAttr(svc.state)}" title="${escAttr(tip)}">${esc(d.state)}</span></td>
-          ${snap.full ? `<td class="mono">${esc(d.port || "—")}</td><td>${esc(d.restart || "—")}</td>` : ""}
-          <td>${esc(d.lastExit || "—")}</td>
+          ${snap.full ? `<td class="mono">${esc(d.port || "—")}</td><td>${esc(d.restart || "—")}</td><td>${esc(d.lastExit || "—")}</td>` : ""}
           <td class="pod-service-actions">${actions}${logBtn}</td>
         </tr>${log}`;
     })
     .join("");
   const table = snap.services.length
     ? `<div class="pod-top-table-wrap"><table class="pod-services-table">
-        <thead><tr><th>Service</th><th>State</th>${snap.full ? "<th>Port</th><th>Restart</th>" : ""}<th>Last exit</th><th></th></tr></thead>
+        <thead><tr><th>Service</th><th>State</th>${snap.full ? "<th>Port</th><th>Restart</th><th>Last exit</th>" : ""}<th></th></tr></thead>
         <tbody>${rows}</tbody></table></div>`
     : snap.known && !snap.invalid ? `<div class="muted small">No services.</div>` : "";
   const views = snap.views.length

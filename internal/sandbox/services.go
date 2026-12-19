@@ -687,12 +687,7 @@ func (sv *serviceSupervisor) eventLocked(p *podServices) *podsvc.Event {
 	}
 	for _, n := range sortedSvcNames(p) {
 		s := p.svcs[n]
-		ls := podsvc.LiveService{Name: n, State: s.state, PID: s.pid, StartedAt: s.startedAt, LastExitCode: s.lastExit, Restarts: s.restarts}
-		if s.state == podsvc.StateBackoff {
-			t := s.next
-			ls.NextRestartAt = &t
-		}
-		ev.Services = append(ev.Services, ls)
+		ev.Services = append(ev.Services, podsvc.LiveService{Name: n, State: s.state})
 	}
 	b, _ := json.Marshal(ev)
 	if string(b) == p.lastSent {

@@ -59,15 +59,13 @@ type Status struct {
 	Views    []View          `json:"views"`
 }
 
-// LiveService is the part of a service's state sent in pod_services events.
+// LiveService is the part of a service's state every Pod member may see, in
+// pod_services events and in the answers a member who is not the owner gets:
+// its name and state only. Pids, times, exit codes and restart counts are the
+// owner's (they say what the Pod's processes are doing), in the full Status.
 type LiveService struct {
-	Name          string     `json:"name"`
-	State         string     `json:"state"`
-	PID           int        `json:"pid,omitempty"`
-	StartedAt     *time.Time `json:"started_at,omitempty"`
-	LastExitCode  *int       `json:"last_exit_code,omitempty"`
-	Restarts      int        `json:"restarts"`
-	NextRestartAt *time.Time `json:"next_restart_at,omitempty"`
+	Name  string `json:"name"`
+	State string `json:"state"`
 }
 
 // LiveView is the part of a view every Pod member may see: enough to open a
@@ -85,8 +83,10 @@ type LiveView struct {
 // the owner gets from GET /api/pods/{podID}/services and from service
 // actions. It carries no definitions (commands, cwd, env names, ports),
 // messages, logs or error text, which can hold text from inside the Pod; the
-// owner fetches the full Status for those. View names and titles are the one
-// text from the file it carries (cleaned: no control or format characters).
+// owner fetches the full Status for those. Services carry only their name
+// and state. View names and titles are the one text from the file it carries
+// (a title with control or format characters makes the file invalid, and a
+// file with errors carries no views).
 type Event struct {
 	PodID            string        `json:"pod_id"`
 	ContainerRunning bool          `json:"container_running"`
@@ -110,14 +110,16 @@ func LiveViews(views []View) []LiveView {
 func LogPathFor(name string) string { return LogDir + "/" + name + ".log" }
 
 // Live returns the part of a status every Pod member may see: the same as a
-// pod_services event (names, states, pids, times, restart counts, and views'
-// names, titles and modes).
+// pod_services event (services' names and states, and views' names, titles
+// and modes; no views while the file has errors).
 func (st Status) Live() Event {
 	ev := Event{PodID: st.PodID, ContainerRunning: st.ContainerRunning, Locked: st.Locked, ConfigKnown: st.ConfigKnown,
-		ConfigInvalid: st.ConfigError != "", Services: []LiveService{}, Views: LiveViews(st.Views)}
+		ConfigInvalid: st.ConfigError != "", Services: []LiveService{}, Views: []LiveView{}}
+	if st.ConfigError == "" {
+		ev.Views = LiveViews(st.Views)
+	}
 	for _, s := range st.Services {
-		ev.Services = append(ev.Services, LiveService{Name: s.Name, State: s.State, PID: s.PID, StartedAt: s.StartedAt,
-			LastExitCode: s.LastExitCode, Restarts: s.Restarts, NextRestartAt: s.NextRestartAt})
+		ev.Services = append(ev.Services, LiveService{Name: s.Name, State: s.State})
 	}
 	return ev
 }

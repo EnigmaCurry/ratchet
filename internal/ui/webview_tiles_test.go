@@ -133,6 +133,7 @@ function mkHost(viewId) {
 const mounted = new Map();
 const dots = [];
 const panels = [];
+const timeouts = [];
 const full = (over = {}) => ({
   pod_id: "p1", container_running: true, config_path: "/workspace/etc/services.toml", config_found: true, config_known: true,
   services: [
@@ -160,7 +161,7 @@ const sb = {
   toast() {},
   setInterval: (fn) => { const id = nextId++; intervals.set(id, fn); return id; },
   clearInterval: (id) => intervals.delete(id),
-  setTimeout: () => 0, clearTimeout() {},
+  setTimeout: (fn) => { timeouts.push(fn); return timeouts.length; }, clearTimeout() {},
   fetch: async () => ({ ok: true }),
   api: (url, opts) => {
     apiCalls.push(url + (opts && opts.method ? " " + opts.method : ""));
@@ -180,6 +181,7 @@ const sb = {
     activeElement: null,
     addEventListener() {},
     body: { classList: { toggle() {}, contains: () => false } },
+    querySelector: (sel) => (sel.startsWith("[data-pod-services-panel=") ? panels.find((p) => sel.includes('"' + p.podId + '"')) || null : null),
     querySelectorAll: (sel) => (sel === "[data-pod-views-dot]" ? dots : sel.startsWith("[data-pod-services-panel=") ? panels.filter((p) => sel.includes('"' + p.podId + '"')) : []),
   },
   CSS: { escape: (s) => s },
@@ -413,6 +415,49 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
   apiCalls.length = 0;
   await run("runPodServicesAction")("p3", "api", "start");
   assert.deepEqual(apiCalls, [], "a viewer cannot act");
+
+  // An event carries states only: an owner's shown panel fetches the full
+  // status again (once, after a second), a hidden panel and members do not.
+  const liveViews = full().views.map(({ name, title, mode, service }) => ({ name, title, mode, service }));
+  const stateEvent = (podId, webState) => ({ pod_id: podId, payload: { pod_id: podId, container_running: true, config_known: true,
+    services: [{ name: "web", state: webState }, { name: "api", state: "stopped" }], views: podId === "p1" ? liveViews : [] } });
+  const servicesGets = () => apiCalls.filter((u) => /^\/api\/pods\/p\d\/services$/.test(u));
+  const runTimeouts = () => { const fns = timeouts.splice(0); for (const fn of fns) fn(); };
+  servicesBody = full();
+  run("setPodServicesSnapshot")("p1", full());
+  panels.push({ podId: "p1", dataset: {}, innerHTML: "", querySelectorAll: () => [] });
+  timeouts.length = 0;
+  apiCalls.length = 0;
+  run("handlePodServicesEvent")(stateEvent("p1", "exited"));
+  run("handlePodServicesEvent")(stateEvent("p1", "backoff"));
+  assert.deepEqual(servicesGets(), [], "no GET at once: " + apiCalls.join(" | "));
+  assert.equal(run("state.podServices.get('p1').services[0].lastExitCode"), 143, "details are kept until the GET");
+  runTimeouts();
+  await flush();
+  assert.deepEqual(servicesGets(), ["/api/pods/p1/services"], "one GET for the shown panel: " + apiCalls.join(" | "));
+  // The same states again: nothing went stale.
+  apiCalls.length = 0;
+  run("handlePodServicesEvent")(stateEvent("p1", "running"));
+  runTimeouts();
+  await flush();
+  apiCalls.length = 0;
+  run("handlePodServicesEvent")(stateEvent("p1", "running"));
+  runTimeouts();
+  await flush();
+  assert.deepEqual(servicesGets(), [], "unchanged states fetch nothing");
+  // No panel shown: no GET.
+  panels.splice(panels.findIndex((p) => p.podId === "p1"), 1);
+  run("handlePodServicesEvent")(stateEvent("p1", "failed"));
+  runTimeouts();
+  await flush();
+  assert.deepEqual(servicesGets(), [], "a hidden panel fetches nothing");
+  // A viewer's snapshot has no details: an event is all there is.
+  panels.push({ podId: "p3", dataset: {}, innerHTML: "", querySelectorAll: () => [] });
+  run("handlePodServicesEvent")(stateEvent("p3", "running"));
+  run("handlePodServicesEvent")(stateEvent("p3", "failed"));
+  runTimeouts();
+  await flush();
+  assert.deepEqual(servicesGets(), [], "a viewer fetches nothing");
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `

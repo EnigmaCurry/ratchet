@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -44,9 +45,69 @@ func (f *svcSandbox) callList() []string {
 	return append([]string(nil), f.calls...)
 }
 
+var (
+	svcTime = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	svcExit = 143
+)
+
+// checkMemberBody fails unless raw (or its "status", for an error body) is
+// what a member who is not the owner may receive: the Pod's flags, each
+// service's name and state only, and each view's name, title, mode and
+// service. It returns the decoded event.
+func checkMemberBody(t *testing.T, label string, raw []byte) podsvc.Event {
+	t.Helper()
+	allowTop := map[string]bool{"pod_id": true, "container_running": true, "locked": true, "config_known": true,
+		"config_invalid": true, "services": true, "views": true}
+	allowSvc := map[string]bool{"name": true, "state": true}
+	allowView := map[string]bool{"name": true, "title": true, "mode": true, "service": true}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("%s: %s (%v)", label, raw, err)
+	}
+	if _, ok := m["error"]; ok {
+		st, ok := m["status"]
+		if len(m) > 2 || (len(m) == 2 && !ok) {
+			t.Fatalf("%s: error body keys: %s", label, raw)
+		}
+		if !ok {
+			return podsvc.Event{}
+		}
+		raw = st
+		m = nil
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("%s: status %s (%v)", label, raw, err)
+		}
+	}
+	keys := func(what string, obj map[string]json.RawMessage, allow map[string]bool) {
+		for k := range obj {
+			if !allow[k] {
+				t.Fatalf("%s: %s key %q in %s", label, what, k, raw)
+			}
+		}
+	}
+	keys("top", m, allowTop)
+	var lists struct {
+		Services []map[string]json.RawMessage `json:"services"`
+		Views    []map[string]json.RawMessage `json:"views"`
+	}
+	_ = json.Unmarshal(raw, &lists)
+	for _, sv := range lists.Services {
+		keys("service", sv, allowSvc)
+	}
+	for _, v := range lists.Views {
+		keys("view", v, allowView)
+	}
+	var ev podsvc.Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		t.Fatalf("%s: %s (%v)", label, raw, err)
+	}
+	return ev
+}
+
 func svcStatus(pod model.Pod) podsvc.Status {
 	return podsvc.Status{PodID: pod.ID, ContainerRunning: true, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true,
 		Services: []podsvc.ServiceStatus{{Name: "web", State: podsvc.StateRunning, Port: 8000, PID: 7,
+			StartedAt: &svcTime, ExitedAt: &svcTime, LastExitCode: &svcExit, Restarts: 3, NextRestartAt: &svcTime,
 			Argv: []string{"SECRET-ARGV"}, Cwd: "/workspace/SECRET-CWD", EnvNames: []string{"SECRET_ENV"}, Message: "SECRET-MSG"}},
 		Views: []podsvc.View{{Name: "site", Service: "web", Port: 8000, Path: "/SECRET-PATH", Mode: "iframe", Title: "Site"}}}
 }
@@ -112,6 +173,14 @@ func TestPodServicesAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, m := range []struct {
+		u    model.User
+		role model.PodRole
+	}{{owner, model.PodRoleOwner}, {editor, model.PodRoleEditor}, {viewer, model.PodRoleViewer}} {
+		if err := st.SetPodMember(ctx, encPod.ID, m.u.ID, m.role); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	do := func(method, user, path string, hdr map[string]string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -174,8 +243,9 @@ func TestPodServicesAPI(t *testing.T) {
 				t.Fatalf("GET as %s shows %s: %s", u.ID, bad, body)
 			}
 		}
-		var ev podsvc.Event
-		if err := json.Unmarshal(rr.Body.Bytes(), &ev); err != nil || ev.PodID != pod.ID || !ev.ConfigKnown ||
+		ev := checkMemberBody(t, "GET as "+u.ID, rr.Body.Bytes())
+		var err error
+		if ev.PodID != pod.ID || !ev.ConfigKnown ||
 			len(ev.Views) != 1 || ev.Views[0] != (podsvc.LiveView{Name: "site", Title: "Site", Mode: "iframe", Service: "web"}) ||
 			len(ev.Services) != 1 || ev.Services[0].State != podsvc.StateRunning {
 			t.Fatalf("GET as %s: %s (%v)", u.ID, body, err)
@@ -187,6 +257,29 @@ func TestPodServicesAPI(t *testing.T) {
 	var got podsvc.Status
 	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil || got.PodID != pod.ID || len(got.Views) != 1 {
 		t.Fatalf("status body %s (%v)", rr.Body.String(), err)
+	}
+	if s := got.Services; len(s) != 1 || s[0].PID != 7 || s[0].Restarts != 3 || s[0].LastExitCode == nil || *s[0].LastExitCode != 143 ||
+		s[0].StartedAt == nil || s[0].NextRestartAt == nil {
+		t.Fatalf("owner status lost the live details: %s", rr.Body.String())
+	}
+
+	// The GET's error path answers a member who is not the owner with the
+	// generic text and the live part only, never the error itself.
+	for _, u := range []model.User{editor, viewer} {
+		sb.smu.Lock()
+		sb.nextErr = fmt.Errorf("docker exec: SECRET-GET-ERROR")
+		sb.smu.Unlock()
+		rr := do("GET", u.ID, base, nil)
+		if rr.Code != http.StatusInternalServerError || strings.Contains(rr.Body.String(), "SECRET") {
+			t.Fatalf("GET error as %s: %d %s", u.ID, rr.Code, rr.Body.String())
+		}
+		checkMemberBody(t, "GET error as "+u.ID, rr.Body.Bytes())
+	}
+	sb.smu.Lock()
+	sb.nextErr = fmt.Errorf("docker exec: SECRET-GET-ERROR")
+	sb.smu.Unlock()
+	if rr := do("GET", owner.ID, base, nil); rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "SECRET-GET-ERROR") {
+		t.Fatalf("GET error as owner: %d %s", rr.Code, rr.Body.String())
 	}
 
 	// Another user's Pod: 404 for its owner-to-be-guessed, never reached.
@@ -257,6 +350,13 @@ func TestPodServicesAPI(t *testing.T) {
 	if !got.Locked || len(got.Services) != 0 || len(got.Views) != 0 {
 		t.Fatalf("locked status: %s", rr.Body.String())
 	}
+	for _, u := range []model.User{editor, viewer} {
+		rr := do("GET", u.ID, encBase, nil)
+		ev := checkMemberBody(t, "locked GET as "+u.ID, rr.Body.Bytes())
+		if rr.Code != http.StatusOK || !ev.Locked || ev.ContainerRunning || ev.ConfigKnown || len(ev.Services) != 0 || len(ev.Views) != 0 {
+			t.Fatalf("locked GET as %s: %d %s", u.ID, rr.Code, rr.Body.String())
+		}
+	}
 	for _, c := range []struct{ m, p string }{
 		{"POST", encBase + "/reload"}, {"POST", encBase + "/web/start"}, {"POST", encBase + "/web/stop"}, {"GET", encBase + "/web/logs"},
 	} {
@@ -322,7 +422,6 @@ func TestPodServicesAPI(t *testing.T) {
 				if leaks || strings.Contains(body, "config_path") || strings.Contains(body, `"path"`) || strings.Contains(body, `"port"`) || strings.Contains(body, "log_path") {
 					t.Fatalf("editor POST %s with %v sees owner-only data: %s", path, e.err, body)
 				}
-				var ev podsvc.Event
 				raw := rr.Body.Bytes()
 				if e.err != nil {
 					var wrap struct {
@@ -332,11 +431,9 @@ func TestPodServicesAPI(t *testing.T) {
 					if err := json.Unmarshal(raw, &wrap); err != nil || wrap.Error == "" || wrap.Status == nil {
 						t.Fatalf("editor error body %s (%v)", body, err)
 					}
-					ev = *wrap.Status
-				} else if err := json.Unmarshal(raw, &ev); err != nil {
-					t.Fatalf("editor body %s (%v)", body, err)
 				}
-				if ev.PodID != pod.ID || len(ev.Services) != 1 || ev.Services[0].Name != "web" || ev.Services[0].State != podsvc.StateRunning || ev.Services[0].PID != 7 {
+				ev := checkMemberBody(t, "editor POST "+path, raw)
+				if ev.PodID != pod.ID || len(ev.Services) != 1 || ev.Services[0].Name != "web" || ev.Services[0].State != podsvc.StateRunning {
 					t.Fatalf("editor live status: %s", body)
 				}
 			}

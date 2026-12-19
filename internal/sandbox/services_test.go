@@ -1055,6 +1055,22 @@ func TestServicesEventCarriesViews(t *testing.T) {
 	if b, _ := json.Marshal(last); strings.Contains(string(b), "SECRET") || strings.Contains(string(b), "9000") {
 		t.Fatalf("event carries a path or port: %s", b)
 	}
+	// Every member gets the same event: services carry their name and state
+	// only (no pid, times, exit codes or restart counts, which are the owner's).
+	for _, ev := range h.events {
+		var raw struct {
+			Services []map[string]json.RawMessage `json:"services"`
+		}
+		b, _ := json.Marshal(ev)
+		_ = json.Unmarshal(b, &raw)
+		for _, sv := range raw.Services {
+			for k := range sv {
+				if k != "name" && k != "state" {
+					t.Fatalf("event service carries %q: %s", k, b)
+				}
+			}
+		}
+	}
 	n := len(h.events)
 	h.rt.setConfig("c1", svcFile)
 	if _, err := h.sv.Reload(context.Background(), h.pod); err != nil {

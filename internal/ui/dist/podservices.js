@@ -7,8 +7,10 @@
 //
 // The server answers GET /api/pods/{podID}/services with the full status to
 // the Pod's owner (it has `config_path`), and with the live part to any other
-// member (the shape of a pod_services event: states, and views' names, titles
-// and modes). A snapshot keeps whichever it got; `full` says which.
+// member (the shape of a pod_services event: services' names and states, and
+// views' names, titles and modes). A snapshot keeps whichever it got; `full`
+// says which. Pids, times, exit codes and restart counts come only in the
+// owner's full status, never in an event.
 
 const SERVICE_STATES = new Set(["stopped", "starting", "running", "backoff", "failed", "exited"]);
 
@@ -20,14 +22,14 @@ function normService(s, full) {
   const out = {
     name: str(s.name),
     state: SERVICE_STATES.has(s.state) ? s.state : "stopped",
-    pid: int(s.pid),
-    startedAt: str(s.started_at),
-    lastExitCode: intOrNull(s.last_exit_code),
-    restarts: int(s.restarts),
-    nextRestartAt: str(s.next_restart_at),
   };
   if (full) {
     Object.assign(out, {
+      pid: int(s.pid),
+      startedAt: str(s.started_at),
+      lastExitCode: intOrNull(s.last_exit_code),
+      restarts: int(s.restarts),
+      nextRestartAt: str(s.next_restart_at),
       exitedAt: str(s.exited_at),
       message: str(s.message),
       orphan: s.orphan === true,
@@ -75,16 +77,19 @@ export function configuredViewNames(snap) {
 }
 
 // A pod_services event applied to the snapshot held for its Pod. The event's
-// live state replaces the snapshot's; an owner's snapshot keeps each
-// service's definition and each view's port and path while the view is
-// unchanged. `refetch` asks for a new GET: there is no snapshot yet, or an
-// owner's snapshot can no longer be completed from the event (a service or
-// view added, or a view changed).
+// states replace the snapshot's; an owner's snapshot keeps each service's
+// definition and each view's port and path while the view is unchanged.
+// `refetch` asks for a new GET: there is no snapshot yet, or an owner's
+// snapshot can no longer be completed from the event (a service or view
+// added, or a view changed). `detailsStale` says an owner's snapshot kept a
+// service's pid, times, exit code or restart count across a change of its
+// state (the event does not carry them): a GET, which may wait, brings them.
 export function applyPodServicesEvent(prev, payload) {
   const ev = normalizePodServices(payload);
-  if (!ev) return { snap: prev || null, refetch: false };
-  if (!prev || prev.podId !== ev.podId || !prev.full) return { snap: ev, refetch: !prev || prev.podId !== ev.podId };
+  if (!ev) return { snap: prev || null, refetch: false, detailsStale: false };
+  if (!prev || prev.podId !== ev.podId || !prev.full) return { snap: ev, refetch: !prev || prev.podId !== ev.podId, detailsStale: false };
   let refetch = ev.invalid !== prev.invalid || ev.known !== prev.known;
+  let detailsStale = ev.containerRunning !== prev.containerRunning;
   const prevSvc = new Map(prev.services.map((s) => [s.name, s]));
   const services = ev.services.map((s) => {
     const old = prevSvc.get(s.name);
@@ -92,7 +97,8 @@ export function applyPodServicesEvent(prev, payload) {
       refetch = true;
       return s;
     }
-    return { ...old, ...s };
+    if (old.state !== s.state) detailsStale = true;
+    return { ...old, state: s.state };
   });
   const prevViews = new Map(prev.views.map((v) => [v.name, v]));
   const views = ev.views.map((v) => {
@@ -106,6 +112,7 @@ export function applyPodServicesEvent(prev, payload) {
   return {
     snap: { ...prev, containerRunning: ev.containerRunning, known: ev.known, invalid: ev.invalid, configError: ev.invalid ? prev.configError : "", services, views },
     refetch,
+    detailsStale,
   };
 }
 
