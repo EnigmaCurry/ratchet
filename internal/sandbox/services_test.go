@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 type fakeRun struct {
 	run   string
 	pid   int
+	start uint64
 	alive bool
 	exit  *int
 	spec  podsvc.Service
@@ -34,6 +37,7 @@ type fakeSvcRuntime struct {
 	stops     []string
 	launchErr error
 	reaps     []int
+	queries   []svcPollQuery
 	pollErr   error
 	readErr   error
 	polls     int
@@ -79,16 +83,17 @@ func (f *fakeSvcRuntime) launchCount(name string) int {
 	return n
 }
 
-func (f *fakeSvcRuntime) launch(_ context.Context, cid string, _ model.Pod, s podsvc.Service, run string) (int, error) {
+func (f *fakeSvcRuntime) launch(_ context.Context, cid string, _ model.Pod, s podsvc.Service, run string) (int, uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.launchErr != nil {
-		return 0, f.launchErr
+		return 0, 0, f.launchErr
 	}
 	f.nextPID++
-	f.ctr(cid).runs[s.Name] = &fakeRun{run: run, pid: f.nextPID, alive: true, spec: s}
+	start := uint64(f.nextPID) * 10
+	f.ctr(cid).runs[s.Name] = &fakeRun{run: run, pid: f.nextPID, start: start, alive: true, spec: s}
 	f.launches = append(f.launches, cid+"/"+s.Name)
-	return f.nextPID, nil
+	return f.nextPID, start, nil
 }
 
 func (f *fakeSvcRuntime) wait(ctx context.Context, cid string) {
@@ -103,18 +108,21 @@ func (f *fakeSvcRuntime) wait(ctx context.Context, cid string) {
 	}
 }
 
-func (f *fakeSvcRuntime) poll(ctx context.Context, cid string) ([]svcObs, error) {
+// poll reports every live run (the script's scan, or what it would find for
+// a tracked run) and every exit; the supervisor must match pid and start.
+func (f *fakeSvcRuntime) poll(ctx context.Context, cid string, q svcPollQuery) ([]svcObs, error) {
 	f.wait(ctx, cid)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.polls++
+	f.queries = append(f.queries, q)
 	if f.pollErr != nil {
 		return nil, f.pollErr
 	}
 	var out []svcObs
 	for n, r := range f.ctr(cid).runs {
 		if r.alive {
-			out = append(out, svcObs{name: n, run: r.run, pid: r.pid, alive: true})
+			out = append(out, svcObs{name: n, run: r.run, pid: r.pid, start: r.start, alive: true})
 		} else if r.exit != nil {
 			out = append(out, svcObs{name: n, run: r.run, exit: r.exit})
 		}
@@ -122,12 +130,12 @@ func (f *fakeSvcRuntime) poll(ctx context.Context, cid string) ([]svcObs, error)
 	return out, nil
 }
 
-func (f *fakeSvcRuntime) stop(_ context.Context, cid, name, run string, pid int) error {
+func (f *fakeSvcRuntime) stop(_ context.Context, cid string, o svcObs) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.stops = append(f.stops, cid+"/"+name)
-	r := f.ctr(cid).runs[name]
-	if r != nil && r.run == run && r.pid == pid && r.alive {
+	f.stops = append(f.stops, cid+"/"+o.name)
+	r := f.ctr(cid).runs[o.name]
+	if r != nil && r.run == o.run && r.pid == o.pid && r.start == o.start && r.alive {
 		code := 143
 		r.alive = false
 		r.exit = &code
@@ -149,10 +157,10 @@ func (f *fakeSvcRuntime) readConfig(ctx context.Context, cid string) ([]byte, bo
 	return []byte(*c), true, nil
 }
 
-func (f *fakeSvcRuntime) reap(_ context.Context, cid string, sid int) error {
+func (f *fakeSvcRuntime) reap(_ context.Context, cid string, o svcObs) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reaps = append(f.reaps, sid)
+	f.reaps = append(f.reaps, o.pid)
 	return nil
 }
 
@@ -704,25 +712,27 @@ func TestServicesStatusHidesEnvValues(t *testing.T) {
 
 func TestParseSvcPollHostile(t *testing.T) {
 	out := strings.Join([]string{
-		"L web abcd 42",
-		"L BAD abcd 44",     // bad name
-		"L x zz 45",         // bad run id
-		"L y abcd 1",        // pid 1 never trusted
-		"L q abcd 47 extra", // wrong field count
-		"E z abcd 999",      // exit out of range
-		"E z abcd -1",       // exit out of range
-		"E z abcd",          // missing code
-		"S web abcd 42 1 -", // old format
+		"L web abcd 42 777",
+		"L BAD abcd 44 1",     // bad name
+		"L x zz 45 1",         // bad run id
+		"L y abcd 1 1",        // pid 1 never trusted
+		"L q abcd 47 1 extra", // wrong field count
+		"L q abcd 47",         // no start time
+		"L q abcd 47 -3",      // bad start time
+		"E z abcd 999",        // exit out of range
+		"E z abcd -1",         // exit out of range
+		"E z abcd",            // missing code
+		"S web abcd 42 1 -",   // old format
 		"garbage",
 		"E ok ef01 3",
 	}, "\n")
 	obs := parseSvcPoll(out)
-	if len(obs) != 2 || obs[0].name != "web" || obs[0].pid != 42 || !obs[0].alive ||
+	if len(obs) != 2 || obs[0].name != "web" || obs[0].pid != 42 || obs[0].start != 777 || !obs[0].alive ||
 		obs[1].name != "ok" || obs[1].alive || obs[1].exit == nil || *obs[1].exit != 3 {
 		t.Fatalf("obs = %+v", obs)
 	}
 	// The output is capped.
-	big := strings.Repeat("L web abcd 42\n", 10000)
+	big := strings.Repeat("L web abcd 42 1\n", 10000)
 	if n := len(parseSvcPoll(big)); n > 320 {
 		t.Fatalf("%d observations from a flood", n)
 	}
@@ -915,4 +925,116 @@ func TestServicesSlowPodDoesNotStallOthers(t *testing.T) {
 func jsonString(v any) (string, error) {
 	b, err := json.Marshal(v)
 	return string(b), err
+}
+
+func TestServicesLivenessNeedsPidAndStart(t *testing.T) {
+	for _, forge := range []struct {
+		name string
+		f    func(r *fakeRun)
+	}{
+		{"same pid, other start (pid reused)", func(r *fakeRun) { r.start++ }},
+		{"other pid, same start", func(r *fakeRun) { r.pid++ }},
+		{"other run id", func(r *fakeRun) { r.run = "ffff" }},
+	} {
+		t.Run(forge.name, func(t *testing.T) {
+			h := newSvcHarness(t)
+			h.rt.setConfig("c1", svcFile)
+			h.boot("c1")
+			h.rt.mu.Lock()
+			forge.f(h.rt.ctrs["c1"].runs["web"]) // still "alive", but not the run
+			h.rt.mu.Unlock()
+			h.advance(2 * time.Second)
+			if s := h.svc("web"); s.State != podsvc.StateBackoff {
+				t.Fatalf("web = %+v, want it seen as gone", s)
+			}
+		})
+	}
+}
+
+func TestServicesPollQueries(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	web := h.svc("web")
+	h.advance(2 * time.Second)
+	q := h.rt.queries[len(h.rt.queries)-1]
+	names := func(q svcPollQuery) string {
+		n := append([]string(nil), q.names...)
+		sort.Strings(n)
+		return strings.Join(n, ",")
+	}
+	if q.scan || names(q) != "job,manual,web" {
+		t.Fatalf("query = %+v", q)
+	}
+	found := false
+	for _, tr := range q.track {
+		if tr.name == "web" {
+			found = tr.pid == web.PID && tr.start == uint64(web.PID)*10 && tr.run != ""
+		}
+		if tr.name == "manual" {
+			t.Fatal("a stopped service is tracked")
+		}
+	}
+	if !found {
+		t.Fatalf("web not tracked by pid and start: %+v", q.track)
+	}
+	// A new supervisor (Ratchet restarted) scans to adopt.
+	sv2 := newServiceSupervisor(h.rt)
+	sv2.now = h.sv.now
+	sv2.notify = func(podsvc.Event) {}
+	sv2.tick(context.Background(), h.pod, "c1")
+	q = h.rt.queries[len(h.rt.queries)-1]
+	if !q.scan || len(q.track) != 0 || names(q) != "job,manual,web" {
+		t.Fatalf("reconcile query = %+v", q)
+	}
+}
+
+func TestServicesRequestWaitsUnderItsContext(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	h.rt.mu.Lock()
+	h.rt.block = map[string]chan struct{}{"c1": make(chan struct{})}
+	h.rt.mu.Unlock()
+	h.now = h.now.Add(time.Minute) // a poll is due
+	done := make(chan struct{})
+	go func() { // a tick stuck on a poll holds the Pod's lock
+		defer close(done)
+		h.sv.tick(context.Background(), h.pod, "c1")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := h.sv.Status(ctx, h.pod); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Fatalf("Status: %v after %v", err, time.Since(start))
+	}
+	if _, err := h.sv.Action(ctx, h.pod, "web", "stop"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Action: %v", err)
+	}
+	close(h.rt.block["c1"])
+	<-done
+}
+
+func TestServicesInflightSkipSpawnsNothing(t *testing.T) {
+	rt := newFakeSvcRuntime()
+	rt.block = map[string]chan struct{}{"slow": make(chan struct{})}
+	rt.setConfig("slow", svcFile)
+	sv := newServiceSupervisor(rt)
+	sv.notify = func(podsvc.Event) {}
+	pod := model.Pod{ID: "a", Slug: "a"}
+	sv.noteBoot(pod, "slow")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sv.tickAsync(ctx, pod, "slow")
+	time.Sleep(20 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	for i := 0; i < 50; i++ {
+		sv.tickAsync(ctx, pod, "slow")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := runtime.NumGoroutine() - before; n > 2 {
+		t.Fatalf("%d goroutines started while the pod's tick was in flight", n)
+	}
+	close(rt.block["slow"])
 }

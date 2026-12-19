@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -527,17 +528,254 @@ ln -s /tmp/fifo /tmp/ratchet-services/ghost.exit`); code != 0 {
 	}
 
 	// Nothing of ours is left running in A: only the init, the box's sleep
-	// and chatty's wrapper and sleep.
-	out, _ := sh(ctrA, "0", `for p in /proc/[0-9]*; do [ "${p#/proc/}" = "$$" ] && continue; read -r c < $p/comm 2>/dev/null || continue; echo "$c"; done | sort | uniq -c`)
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		switch f[1] {
-		case "sleep", "bash", "catatonit", "tini", "docker-init", "podman-init", "init", "sort", "uniq":
+	// and chatty's wrapper, log sink and sleep.
+	assertNoLeftovers(t, rt, ctrA)
+}
+
+// assertNoLeftovers fails if the container runs anything but its init and
+// sleep, service wrappers (and their log sinks) and the services' sleeps.
+func assertNoLeftovers(t *testing.T, rt, ctr string) {
+	t.Helper()
+	out, err := exec.Command(rt, "exec", "-u", "0", ctr, "bash", "-c", `for p in /proc/[0-9]*; do
+  [ "${p#/proc/}" = "$$" ] && continue
+  a=(); mapfile -d '' -t a < "$p/cmdline" 2>/dev/null || continue
+  [ "${#a[@]}" -gt 0 ] || continue
+  c="${a[*]}"
+  printf '%s\t%s\n' "${p#/proc/}" "${c//$'\n'/ }"
+done`).CombinedOutput()
+	if err != nil {
+		t.Fatalf("list processes: %v: %s", err, out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		_, cmd, _ := strings.Cut(line, "\t")
+		switch {
+		case strings.HasPrefix(cmd, "/run/podman-init"), strings.HasPrefix(cmd, "/dev/init"), strings.HasPrefix(cmd, "/sbin/docker-init"),
+			strings.Contains(cmd, "catatonit"), strings.Contains(cmd, "tini"),
+			cmd == "sleep infinity", cmd == "sleep 1000",
+			strings.HasPrefix(cmd, `bash -c eval "$RATCHET_SVC_WRAPPER" ratchet-svc:`),
+			strings.HasPrefix(cmd, "split -b 1048576 --filter="), strings.HasPrefix(cmd, "sh -c if [ -L \"$SVC_LOG\""), strings.HasPrefix(cmd, "/bin/sh -c if [ -L \"$SVC_LOG\""),
+			strings.HasPrefix(cmd, "dd of=/workspace/var/log/services/"):
 		default:
-			t.Fatalf("left running in A: %s\n%s", f[1], out)
+			t.Fatalf("left running: %q\n%s", cmd, out)
 		}
 	}
+}
+
+// TestServicesRealForgeryAndRaces runs the identity and race cases in a real
+// container: forged wrapper processes (exact and near-miss command lines, and
+// more than any line cap), stop with a wrong identity, a fast log writer, and
+// files flipped between regular files and FIFOs while they are read.
+func TestServicesRealForgeryAndRaces(t *testing.T) {
+	rt, ctr, _ := newSvcBox(t)
+	ctx := context.Background()
+	sh := func(user, script string) (string, int) {
+		out, err := exec.Command(rt, "exec", "-u", user, ctr, "bash", "-c", script).CombinedOutput()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return string(out), ee.ExitCode()
+		}
+		if err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+		return string(out), 0
+	}
+	file := `
+[[service]]
+name = "ticker"
+command = "while true; do sleep 0.2; done"
+restart = "always"
+
+[[service]]
+name = "flood"
+command = "head -c 5000000 /dev/zero | tr '\\0' x; exec sleep 1000"
+restart = "no"
+`
+	if out, code := sh(sandboxUserSpec, "cat > /workspace/etc/services.toml <<'EOF'\n"+file+"EOF"); code != 0 {
+		t.Fatalf("write file: %s", out)
+	}
+	runtime := execSvcRuntime{exec: cliExec(rt)}
+	pod := model.Pod{ID: "forge", Slug: "forge"}
+	newSV := func() *serviceSupervisor {
+		sv := newServiceSupervisor(runtime)
+		sv.running = func(context.Context, model.Pod) (string, error) { return ctr, nil }
+		sv.ensure = sv.running
+		sv.locked = func(model.Pod) bool { return false }
+		return sv
+	}
+	sv := newSV()
+	sv.noteBoot(pod, ctr)
+	sv.tick(ctx, pod, ctr)
+	get := func(sv *serviceSupervisor, name string) (podsvc.ServiceStatus, *svcState) {
+		st, err := sv.Status(ctx, pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := sv.get(pod)
+		p.mu.Lock()
+		raw := *p.svcs[name]
+		p.mu.Unlock()
+		for _, s := range st.Services {
+			if s.Name == name {
+				return s, &raw
+			}
+		}
+		t.Fatalf("no service %s", name)
+		return podsvc.ServiceStatus{}, nil
+	}
+	waitFor := func(sv *serviceSupervisor, name, desc string, ok func(podsvc.ServiceStatus) bool) podsvc.ServiceStatus {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			sv.tick(ctx, pod, ctr)
+			s, _ := get(sv, name)
+			if ok(s) {
+				return s
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: never %s; last %+v", name, desc, s)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	waitFor(sv, "ticker", "running", func(s podsvc.ServiceStatus) bool { return s.State == podsvc.StateRunning })
+	_, tk := get(sv, "ticker")
+	forge := func(label, name, run string, extra string) {
+		// A process with (nearly) the wrapper's command line, in its own session.
+		script := fmt.Sprintf(`RATCHET_SVC_WRAPPER='sleep 1000' setsid bash -c 'eval "$RATCHET_SVC_WRAPPER"' %s %s %s %s </dev/null >/dev/null 2>&1 &`, label, name, run, extra)
+		if out, code := sh(sandboxUserSpec, script); code != 0 {
+			t.Fatalf("forge: %s", out)
+		}
+	}
+
+	// More forged copies of the ticker's exact run than any line cap: the
+	// tracked run is checked by pid and start time, so nothing changes.
+	if out, code := sh(sandboxUserSpec, fmt.Sprintf(`for i in $(seq 300); do RATCHET_SVC_WRAPPER='sleep 1000' setsid bash -c 'eval "$RATCHET_SVC_WRAPPER"' ratchet-svc:ticker ticker %s </dev/null >/dev/null 2>&1 & done`, tk.run)); code != 0 {
+		t.Fatalf("flood: %s", out)
+	}
+	time.Sleep(time.Second)
+	for i := 0; i < 5; i++ {
+		sv.tick(ctx, pod, ctr)
+		time.Sleep(500 * time.Millisecond)
+	}
+	if s, raw := get(sv, "ticker"); s.State != podsvc.StateRunning || raw.pid != tk.pid || s.Restarts != 0 {
+		t.Fatalf("ticker after a flood of forgeries: %+v (pid was %d)", s, tk.pid)
+	}
+	// Remove the forged copies (all but the real wrapper), by pid.
+	if out, code := sh("0", fmt.Sprintf(`for p in /proc/[0-9]*; do q=${p#/proc/}; [ "$q" = %d ] && continue; a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = ratchet-svc:ticker ] && kill -KILL -- "-$q"; done; true`, tk.pid)); code != 0 {
+		t.Fatalf("cleanup: %s", out)
+	}
+
+	// Stop with a wrong start time or run id leaves the run alone.
+	alive := func(pid int) bool {
+		_, code := sh("0", fmt.Sprintf("kill -0 %d", pid))
+		return code == 0
+	}
+	for _, wrong := range []svcObs{
+		{name: "ticker", run: tk.run, pid: tk.pid, start: tk.start + 1},
+		{name: "ticker", run: "ffff", pid: tk.pid, start: tk.start},
+		{name: "other", run: tk.run, pid: tk.pid, start: tk.start},
+	} {
+		if err := runtime.stop(ctx, ctr, wrong); err != nil {
+			t.Fatal(err)
+		}
+		if err := runtime.reap(ctx, ctr, wrong); err != nil {
+			t.Fatal(err)
+		}
+		if !alive(tk.pid) {
+			t.Fatalf("stop/reap with %+v killed the real run", wrong)
+		}
+	}
+
+	// An exact forgery started after the real wrapper dies is not the run:
+	// the supervisor sees the run gone and restarts it.
+	if out, code := sh("0", fmt.Sprintf("kill -KILL -- -%d", tk.pid)); code != 0 {
+		t.Fatalf("kill: %s", out)
+	}
+	forge("ratchet-svc:ticker", "ticker", tk.run, "")
+	re := waitFor(sv, "ticker", "restarted", func(s podsvc.ServiceStatus) bool {
+		return s.State == podsvc.StateRunning && s.Restarts == 1
+	})
+	_, tk2 := get(sv, "ticker")
+	if tk2.run == tk.run {
+		t.Fatalf("not relaunched: %+v", re)
+	}
+
+	// Adoption after a Ratchet restart: with the real ticker stopped, only
+	// near-miss command lines are left, and none is adopted.
+	if _, err := sv.Action(ctx, pod, "ticker", "stop"); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = ratchet-svc:ticker ] && kill -KILL -- "-${p#/proc/}"; done; true`); code != 0 {
+		t.Fatalf("cleanup: %s", out)
+	}
+	forge("ratchet-svc:other", "ticker", tk2.run, "")       // wrong label
+	forge("ratchet-svc:ticker", "ticker", tk2.run, "extra") // 7 arguments
+	forge("ratchet-svc:ticker", "ticker", "XYZ", "")        // bad run id
+	time.Sleep(500 * time.Millisecond)
+	sv2 := newSV()
+	sv2.tick(ctx, pod, ctr)
+	if s, _ := get(sv2, "ticker"); s.State == podsvc.StateRunning {
+		t.Fatalf("a near-miss forgery was adopted: %+v", s)
+	}
+	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; case "${a[3]-}" in ratchet-svc:*) [ "${a[4]-}" = ticker ] && kill -KILL -- "-${p#/proc/}";; esac; done; true`); code != 0 {
+		t.Fatalf("cleanup: %s", out)
+	}
+
+	// A fast writer: the sink keeps the log and .log.1 under twice the cap.
+	waitFor(sv, "flood", "running", func(s podsvc.ServiceStatus) bool { return s.State == podsvc.StateRunning })
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		out, _ := sh(sandboxUserSpec, `l=/workspace/var/log/services; cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' ' | grep -c '[h]ead -c 5000000' ; stat -c %s $l/flood.log $l/flood.log.1`)
+		f := strings.Fields(out)
+		if len(f) == 3 && f[0] == "0" {
+			a, _ := strconv.Atoi(f[1])
+			b, _ := strconv.Atoi(f[2])
+			if a+b > 2*svcLogCapBytes+4096 || b != svcLogCapBytes {
+				t.Fatalf("log %d + log.1 %d bytes after 5 MB of output", a, b)
+			}
+			t.Logf("after 5 MB of output: log %d, log.1 %d bytes", a, b)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("flood never finished: %q", out)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	// The services file and a log flipped between a regular file and a FIFO
+	// while they are read: every read is quick, whichever it meets.
+	flip := `f=$1; while :; do rm -f "$f"; mkfifo "$f"; sleep 0.01; rm -f "$f"; echo x > "$f"; sleep 0.01; done`
+	for _, f := range []string{"/workspace/etc/services.toml", "/workspace/var/log/services/flood.log"} {
+		cmd := exec.Command(rt, "exec", "-u", sandboxUserSpec, ctr, "bash", "-c", flip, "flip", f)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	}
+	var worst time.Duration
+	for i := 0; i < 20; i++ {
+		start := time.Now()
+		_, _, _ = runtime.readConfig(ctx, ctr)
+		if d := time.Since(start); d > worst {
+			worst = d
+		}
+		start = time.Now()
+		_, _ = runtime.tail(ctx, ctr, "flood", 10)
+		if d := time.Since(start); d > worst {
+			worst = d
+		}
+	}
+	t.Logf("slowest read while flipping: %v", worst)
+	if worst > 3*time.Second {
+		t.Fatalf("a read took %v while its file flipped to a FIFO", worst)
+	}
+	// Stop the flippers (their exec sessions) before the leftover check.
+	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = flip ] && kill -KILL "${p#/proc/}"; done; true`); code != 0 {
+		t.Fatalf("stop flippers: %s", out)
+	}
+	if _, err := sv.Action(ctx, pod, "flood", "stop"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	assertNoLeftovers(t, rt, ctr)
 }
