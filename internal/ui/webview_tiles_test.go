@@ -61,6 +61,12 @@ func TestWebviewTilesVM(t *testing.T) {
 		"${renderPodServicesPanel(podId)}",
 		"case \"webview-action\":\n      void runWebviewTileAction(el.dataset.tileId);",
 		"case \"restore-pod-views\":\n      restorePodViews(el.dataset.podId);",
+		"function otherTileWorkspaceRoots() {",
+		"const missing = locked || typeof missingPodViewNames !== \"function\" ? [] : missingPodViewNames(pod.id);",
+		"    // Its Webview tiles are gone: a view open only there gets the dot back.\n    if (typeof syncPodViewDots === \"function\") syncPodViewDots();",
+		"  // Another tab opened or closed a Webview tile in a workspace not shown here.\n  if (typeof syncPodViewDots === \"function\") syncPodViewDots();",
+		"const value = JSON.stringify(tileWorkspacesForStorage(next));",
+		"isKnownTileWorkspacesVersion(parsed.v)",
 		"(leaf.kind !== \"preview\" && leaf.kind !== \"webview\")) continue;",
 	} {
 		if !strings.Contains(appJS, want) {
@@ -132,6 +138,7 @@ function mkHost(viewId) {
 }
 const mounted = new Map();
 const dots = [];
+const otherRoots = [];
 const panels = [];
 const timeouts = [];
 const full = (over = {}) => ({
@@ -185,6 +192,7 @@ const sb = {
     querySelectorAll: (sel) => (sel === "[data-pod-views-dot]" ? dots : sel.startsWith("[data-pod-services-panel=") ? panels.filter((p) => sel.includes('"' + p.podId + '"')) : []),
   },
   CSS: { escape: (s) => s },
+  otherTileWorkspaceRoots: () => otherRoots.slice(),
   getVisibleTileLeaves: () => run("collectTileLeaves")(sb.state.tileRoot).filter((l) => !mounted.has(l.id) || mounted.get(l.id).host.isConnected),
   placeToolTileBeside: () => "N",
   syncTileFocusClasses() {},
@@ -238,6 +246,27 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
   dots.push(dot);
   run("syncPodViewDots")();
   assert.equal(dot.hidden, false, "the dot follows the views");
+
+  // ---- Workspaces: the dot shows while a view is open in no workspace;
+  // Restore (and its count) is about the shown workspace only.
+  otherRoots.push({ type: "leaf", id: "ow1", kind: "webview", podId: "p1", view: "site" });
+  assert.deepEqual([...run("podViewsOpenNowhere")("p1")], ["docs", "live"], "site is open in another workspace");
+  assert.deepEqual([...run("missingPodViewNames")("p1")], ["site", "docs", "live"], "but Restore still offers it here");
+  assert.ok(run("podViewsDotHTML")(pods[0]).includes("2 configured views not open in any workspace"));
+  otherRoots.push({ type: "split", id: "os", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "ow2", kind: "webview", podId: "p1", view: "docs" }, b: { type: "leaf", id: "ow3", kind: "webview", podId: "p2", view: "live" } });
+  run("syncPodViewDots")();
+  assert.equal(dot.hidden, false, "another Pod's tile of the same name does not count");
+  otherRoots.push({ type: "leaf", id: "ow4", kind: "webview", podId: "p1", view: "live" });
+  run("syncPodViewDots")();
+  assert.equal(dot.hidden, true, "every view is open somewhere: no dot");
+  assert.ok(run("podViewsDotHTML")(pods[0]).includes(" hidden"));
+  assert.equal(run("missingPodViewNames")("p1").length, 3, "Restore here still has 3");
+  run("setPodServicesSnapshot")("p1", full());
+  const wsPanel = run("podServicesPanelInnerHTML")("p1");
+  assert.ok(wsPanel.includes("open in another workspace") && !wsPanel.includes("· not open"), wsPanel);
+  otherRoots.length = 0;
+  run("syncPodViewDots")();
+  assert.equal(dot.hidden, false, "that workspace closed: the dot is back");
 
   // ---- Restore views: one tile per view, beside the focused tile; a second Restore adds nothing.
   const added = [...run("restorePodViews")("p1")];
@@ -470,4 +499,43 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
 	if !strings.Contains(string(out), "ok") {
 		t.Fatalf("unexpected output: %s", out)
 	}
+}
+
+// The workspaces' document is stored as version 2 while any of its trees has a
+// Webview tile (a build before Webview tiles would drop them and write the
+// rest back; it only reads a version it does not know), and as version 1
+// again once none is left. Tabs of this build read and write either; closing
+// a workspace with Webview tiles asks the server nothing.
+func TestTileWorkspacesWebviewVersionVM(t *testing.T) {
+	runTileWorkspacesVM(t, "webview version", `
+fresh();
+const WV = (id, view) => ({ type: "leaf", id, kind: "webview", podId: "pod-1", view });
+const A = tab("A", { selectedBotId: "bot-a" });
+grid(A, S("s1", "horizontal", L("c1", "bot-a"), WV("wv1", "site")));
+assert.equal(A.run("persistTileLayout()"), true);
+assert.equal(doc().v, 2, "stored as version 2 with a Webview tile");
+assert.equal(treeOf("ws1"), "h(chat:bot-a,webview@pod-1)");
+assert.equal(doc().workspaces[0].tileRoot.b.view, "site");
+// Another tab of this build reads it and may write it.
+const B = tab("B", { selectedBotId: "bot-a" });
+assert.equal(shape(B.state.tileRoot), "h(chat:bot-a,webview@pod-1)");
+assert.equal(B.run("persistTileLayout()"), true, "not read-only");
+assert.equal(B.calls.filter((c) => c.startsWith("toast:")).length, 0);
+assert.equal(doc().v, 2);
+// A second workspace; the dot's other trees are the workspaces not shown.
+A.run("addTileWorkspaceTab()");
+grid(A, S("s2", "vertical", L("c2", "bot-b"), WV("wv2", "docs")));
+A.run("persistTileLayout()");
+assert.deepEqual([...A.run("otherTileWorkspaceRoots()")].map(shape), ["h(chat:bot-a,webview@pod-1)"]);
+grid(A, L("c2", "bot-b"));
+A.run("persistTileLayout()");
+assert.equal(doc().v, 2, "the hidden workspace still has one");
+A.apiCalls.length = 0;
+A.confirmAnswer = true;
+A.run("closeTileWorkspaceTab")("ws1");
+assert.equal(doc().workspaces.length, 1);
+assert.equal(doc().v, 1, "no Webview tile left: version 1 again");
+assert.deepEqual(A.apiCalls, [], "closing a workspace with a Webview tile asks the server nothing");
+assert.deepEqual([...A.run("otherTileWorkspaceRoots()")], []);
+`)
 }

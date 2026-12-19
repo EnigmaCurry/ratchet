@@ -1057,11 +1057,20 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   snapshot. A hidden Webview tile (tucked behind the switcher on a narrow
   window, or a tool tile under 200 px) is unmounted like a Preview tile: it
   holds no preview ticket, keepalive or Live Chrome socket until it is shown.
-  **Restore views:** nothing opens by itself. A Pod row shows a small dot when
-  any of the Pod's configured views has no Webview tile (its tooltip says
-  how many), and the Pod's menu then has **Restore views (N)**, which adds a
-  tile for each missing view beside the focused tile and keeps the ones
-  already open; with nothing to restore the dot and the entry are hidden.
+  **Restore views:** nothing opens by itself. A Pod row shows a small dot
+  while any of the Pod's configured views has a Webview tile in **no**
+  workspace (its tooltip says how many). The Pod's menu has **Restore views
+  (N)** while the shown workspace lacks a tile for some of them: it adds one
+  for each view missing **from the shown workspace** beside the focused tile
+  and keeps the ones already open, so one view may be open in two workspaces
+  by the user's choice (never twice in one: one tile per view per Pod per
+  workspace, as for Preview); N is that number, and with none the entry is
+  hidden. The dot follows a switch, a workspace closed here or in another
+  tab, and another tab's tiles. The services panel marks each view "not
+  open", "open in another workspace", or nothing. A Webview tile in a
+  hidden workspace is unmounted like any tile there (no ticket, keepalive,
+  socket or request) and loads again when its workspace is shown; closing
+  a workspace asks the server nothing for its Webview tiles.
   The UI keeps one services snapshot per Pod: the GET answer (full for the
   owner, live state and view names for other members) updated by
   `pod_services` SSE events, fetched again on reconnect, after unlock, and

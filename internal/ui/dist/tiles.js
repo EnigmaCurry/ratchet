@@ -143,9 +143,12 @@ export function findWebviewTileLeaf(node, podId, view) {
 }
 
 // The names in `viewNames` (a Pod's configured views, in file order) that have
-// no Webview tile for `podId` in the tree: what "Restore views" would add.
+// no Webview tile for `podId` in the tree, or in any of the trees when `root`
+// is an array of them: in the shown workspace's tree, what "Restore views"
+// adds there; in every workspace's, what no workspace shows (the dot).
 export function missingViewNames(root, podId, viewNames) {
-  const open = new Set(collectToolTileLeaves(root, "webview").filter((l) => l.podId === podId).map((l) => l.view));
+  const roots = Array.isArray(root) ? root : [root];
+  const open = new Set(roots.flatMap((r) => collectToolTileLeaves(r, "webview")).filter((l) => l.podId === podId).map((l) => l.view));
   const out = [];
   for (const n of viewNames || []) if (isValidViewName(n) && !open.has(n) && !out.includes(n)) out.push(n);
   return out;

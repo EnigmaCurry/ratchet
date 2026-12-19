@@ -556,6 +556,14 @@ function currentTileWorkspaces() {
   return putTileWorkspaceTree(tileWorkspaceDoc || seedTileWorkspaces(null), liveTileWorkspace(), !tileWorkspaceDoc || pendingTileWorkspaceIds.has(activeTileWorkspaceId));
 }
 
+// The trees of the workspaces not shown in this tab, as last read or saved
+// (the dot on a Pod's row looks for its views in every workspace).
+function otherTileWorkspaceRoots() {
+  const doc = tileWorkspaceDoc;
+  if (!doc || !Array.isArray(doc.workspaces)) return [];
+  return doc.workspaces.filter((w) => w.id !== activeTileWorkspaceId).map((w) => w.tileRoot || null);
+}
+
 function persistTileLayout() {
   return saveTileWorkspaces();
 }
@@ -1587,7 +1595,11 @@ function closeTileWorkspaceTab(id) {
   });
   if (!nextId) return;
   if (id === activeTileWorkspaceId) switchTileWorkspace(nextId);
-  else renderHeader();
+  else {
+    renderHeader();
+    // Its Webview tiles are gone: a view open only there gets the dot back.
+    if (typeof syncPodViewDots === "function") syncPodViewDots();
+  }
   deleteClosedTerminalViews(views);
 }
 
@@ -1672,6 +1684,8 @@ function adoptStoredTileWorkspaces() {
     return;
   }
   renderHeader();
+  // Another tab opened or closed a Webview tile in a workspace not shown here.
+  if (typeof syncPodViewDots === "function") syncPodViewDots();
 }
 
 // What the hidden workspaces have waiting (tileWorkspaceMarks).
@@ -9862,13 +9876,26 @@ function onPodServicesChanged(podId) {
 }
 
 // ---- "Restore views" and the dot on a Pod's row ---------------------------------
-// Nothing opens by itself: a Pod's configured views with no tile are offered
-// by "Restore views" in its menu, and a dot on its row says there are some.
+// Nothing opens by itself. "Restore views" in a Pod's menu adds to the shown
+// workspace the Pod's configured views that have no tile in it (so one view
+// may be open in two workspaces, by the user's choice), and its count is how
+// many; the dot on the Pod's row shows only while some view is open in no
+// workspace at all.
 
+// The Pod's configured views with no tile in the shown workspace.
 function missingPodViewNames(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   if (!pod || isPodLocked(pod)) return [];
   return missingViewNames(state.tileRoot, podId, configuredViewNames(state.podServices.get(podId) || null));
+}
+
+// The Pod's configured views with no tile in any workspace: the shown one's
+// live tree and every other workspace's stored tree.
+function podViewsOpenNowhere(podId) {
+  const missing = missingPodViewNames(podId);
+  if (!missing.length) return missing;
+  const others = typeof otherTileWorkspaceRoots === "function" ? otherTileWorkspaceRoots() : [];
+  return missingViewNames(others, podId, missing);
 }
 
 function restorePodViews(podId) {
@@ -9891,11 +9918,11 @@ function restorePodViews(podId) {
 }
 
 function podViewsDotTitle(n) {
-  return `${n} configured view${n === 1 ? "" : "s"} not open: "Restore views" in the Pod's menu opens ${n === 1 ? "it" : "them"}`;
+  return `${n} configured view${n === 1 ? "" : "s"} not open in any workspace: "Restore views" in the Pod's menu opens ${n === 1 ? "it" : "them"} here`;
 }
 
 function podViewsDotHTML(pod) {
-  const n = missingPodViewNames(pod.id).length;
+  const n = podViewsOpenNowhere(pod.id).length;
   return `<span class="pod-views-dot" data-pod-views-dot="${escAttr(pod.id)}" role="img" title="${escAttr(podViewsDotTitle(n))}" aria-label="${escAttr(podViewsDotTitle(n))}"${n ? "" : " hidden"}></span>`;
 }
 
@@ -9904,7 +9931,7 @@ function podViewsDotHTML(pod) {
 function syncPodViewDots() {
   if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") return;
   for (const el of document.querySelectorAll("[data-pod-views-dot]")) {
-    const n = missingPodViewNames(el.dataset.podViewsDot).length;
+    const n = podViewsOpenNowhere(el.dataset.podViewsDot).length;
     el.hidden = n === 0;
     const t = podViewsDotTitle(n);
     if (el.title !== t) {
@@ -14555,7 +14582,11 @@ function podServicesPanelInnerHTML(podId) {
         .map((v) => {
           const where = snap.full ? ` <span class="mono muted small">:${esc(v.port)}${esc(v.path)}</span>` : "";
           const svc = v.service ? ` <span class="muted small">· ${esc(v.service)}</span>` : "";
-          const open = findWebviewTileLeaf(state.tileRoot, podId, v.name) ? "" : ` <span class="muted small">· not open</span>`;
+          const open = findWebviewTileLeaf(state.tileRoot, podId, v.name)
+            ? ""
+            : typeof otherTileWorkspaceRoots === "function" && otherTileWorkspaceRoots().some((r) => findWebviewTileLeaf(r, podId, v.name))
+              ? ` <span class="muted small">· open in another workspace</span>`
+              : ` <span class="muted small">· not open</span>`;
           return `<li><span class="mono">${esc(v.name)}</span> ${esc(v.title && v.title !== v.name ? v.title : "")} <span class="pill"><span class="pill-text">${esc(v.mode)}</span></span>${where}${svc}${open}</li>`;
         })
         .join("")}</ul></div>`

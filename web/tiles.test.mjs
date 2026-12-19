@@ -642,3 +642,14 @@ test("the old sidebar's layout never migrates a webview", () => {
   const res = T.migrateSidebarLayout(leaf("c", "bot-a"), raw, { podId: "p1", viewportWidth: 1600, leftSidebarOpen: true });
   assert.deepEqual(T.collectToolTileLeaves(res.root).map((l) => l.kind), ["files"]);
 });
+
+test("missing views across several trees: open in any of them is open", () => {
+  const w = (id, view, podId = "p1") => ({ type: "leaf", id, kind: "webview", podId, view });
+  const a = { type: "split", id: "s", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "c1", botId: "b1", podId: "p1" }, b: w("w1", "site") };
+  const b = w("w2", "docs");
+  const names = ["site", "docs", "api"];
+  assert.deepEqual(T.missingViewNames(a, "p1", names), ["docs", "api"]);
+  assert.deepEqual(T.missingViewNames([a, b], "p1", names), ["api"]);
+  assert.deepEqual(T.missingViewNames([a, null, w("w3", "api", "p2")], "p1", names), ["docs", "api"], "another Pod's tile does not count");
+  assert.deepEqual(T.missingViewNames([], "p1", names), names);
+});
