@@ -1258,6 +1258,10 @@ exit 0
 
 // svcReapScript KILLs what is left in a run's session once its wrapper's
 // pid is gone (and does nothing while the pid exists, whoever it is).
+// With the pid gone the session is known only by its id: if the Pod's pids
+// wrapped around since the poll that saw the wrapper alive and a new session
+// leader took that pid and exited, its session would be KILLed instead
+// (start times cannot tell the two apart). See docs/design.md section 4.7.
 const svcReapScript = svcProcFns + `p=$RATCHET_SVC_PID
 case "$p" in ''|*[!0-9]*) exit 0;; esac
 [ "$p" -gt 1 ] || exit 0
