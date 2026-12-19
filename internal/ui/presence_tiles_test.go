@@ -93,6 +93,19 @@ sb.run("renderMain()");
 assert.equal(sb.state.tileMode, "wide");
 assert.equal(drawn[drawn.length - 1], JSON.stringify(["c1", "c2", id]), "wide: the whole tree");
 assert.equal(posts.length, before, "the same chats in sight: no post");
+
+// Presence is sent after the draw, which is where the mode changes: a tool
+// shown in a tucked grid, then a resize to a wide window (the draw takes the
+// mode, and every tile is in sight): the post lists the chats.
+sb.window.innerWidth = 1200;
+sb.state.narrowTileId = id;
+sb.run("renderMain()");
+assert.equal(sb.state.tileMode, "tucked");
+assert.equal(last().visible_bot_ids, undefined, "the tool covers the chats");
+sb.window.innerWidth = 2000;
+sb.run("renderMain()");
+assert.equal(sb.state.tileMode, "wide");
+assert.deepEqual(last().visible_bot_ids, ["b1", "b2"], "the post follows the draw that went wide");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
