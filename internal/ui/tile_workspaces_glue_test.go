@@ -446,6 +446,75 @@ assert.equal(nameOf(active), "Main");
 `)
 }
 
+// Storage edges: a stored document settles the migration without the flag; a
+// tab that has not settled adopts nothing; a heard save keeps what only this
+// tab has; a closed workspace's tab lands on the one last shown; a locked
+// Pod's terminal views are left to the sweep.
+func TestTileWorkspacesStorageEdgesVM(t *testing.T) {
+	runTileWorkspacesVM(t, "storage edges", `
+// 1. Workspaces stored, flag missing (its write failed after the document
+// stuck): the migration counts as done, so the tab saves.
+fresh();
+store.delete("ratchet.sidebarMigrated");
+store.set("ratchet.tileWorkspaces.v1", JSON.stringify({ v: 1, workspaces: [{ id: "ws1", name: "Main", tileRoot: L("c1", "bot-a"), focusedTileId: "c1" }], closed: [] }));
+const A = tab("A");
+assert.equal(A.run("persistTileLayout()"), true, "a stored document settles the migration");
+
+// 2. A tab that has not settled the migration takes no other tab's save.
+fresh();
+store.delete("ratchet.sidebarMigrated");
+const U = tab("U", { selectedBotId: "bot-a" });
+store.set("ratchet.tileWorkspaces.v1", JSON.stringify({ v: 1, workspaces: [{ id: "ws1", name: "Main", tileRoot: L("c1", "bot-a") }, { id: "wx", name: "Other", tileRoot: null }], closed: [] }));
+hear(U);
+assert.equal(U.run("currentTileWorkspaces()").workspaces.length, 1, "unsettled: nothing adopted");
+
+// 3. A workspace added while storage is full stays through another tab's save.
+fresh();
+const P = tab("P", { selectedBotId: "bot-a" });
+const Q = tab("Q", { selectedBotId: "bot-b" });
+failKeys.add("ratchet.tileWorkspaces.v1");
+P.run("addTileWorkspaceTab()");
+const local = P.run("activeTileWorkspaceId");
+assert.notEqual(local, "ws1");
+failKeys.clear();
+Q.promptAnswer = "Renamed";
+Q.run("renameTileWorkspaceTab('ws1')");
+hear(P);
+assert.equal(P.run("activeTileWorkspaceId"), local, "P stays on its own workspace");
+assert.deepEqual([...P.run("currentTileWorkspaces()").workspaces.map((w) => w.name)], ["Renamed", "Workspace 2"]);
+
+// 4. A tab whose workspace was closed elsewhere shows the one last shown.
+fresh();
+const X = tab("X", { selectedBotId: "bot-a" });
+X.run("addTileWorkspaceTab()");
+const w2 = X.run("activeTileWorkspaceId");
+X.run("addTileWorkspaceTab()");
+const w3 = X.run("activeTileWorkspaceId");
+const Y = tab("Y", { selectedBotId: "bot-b" });
+assert.equal(Y.run("activeTileWorkspaceId"), w3);
+X.run("switchTileWorkspace")(w2);
+X.run("closeTileWorkspaceTab")(w3);
+hear(Y);
+flush();
+assert.equal(Y.run("activeTileWorkspaceId"), w2, "the last shown, not the first");
+// A rescue with its workspace still there does nothing.
+X.run("switchTileWorkspace")("ws1");
+Y.run("rescueClosedTileWorkspace()");
+assert.equal(Y.run("activeTileWorkspaceId"), w2);
+
+// 5. Closing a workspace whose Pod is locked deletes no tmux view.
+fresh();
+const K = tab("K", { selectedBotId: "bot-a" });
+K.run("addTileWorkspaceTab()");
+grid(K, S("s9", "horizontal", L("c9", "bot-b"), T("t9")));
+K.confirmAnswer = true;
+K.isPodLocked = () => true;
+K.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+assert.equal(K.run("activeTileWorkspaceId"), "ws1");
+assert.deepEqual(K.apiCalls, [], "a locked Pod's views are left to the sweep");
+`)
+}
+
 // The grid's shortcuts act only outside text fields and terminals, with no
 // menu, modal or drag in the way, and then always take the key from the
 // browser (Alt+Left would go back in history).
