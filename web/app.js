@@ -18999,13 +18999,13 @@ function renderTileSwitcher(pod) {
             `<button type="button" class="pane-dropdown-item pane-dropdown-add" role="menuitem" data-action="add-tool-tile" data-kind="${kind}" data-pod-id="${escAttr(pod.id)}"><span>＋ ${esc(toolTileKindLabel(kind))} tile</span></button>`
         )
       : [];
-  // With the tools tucked away beside several chats, the trigger says how many
-  // tool tiles are behind it.
+  // With the tools tucked away and the chats shown, the trigger names the tool
+  // tiles behind it and how many there are.
   const toolCount = leaves.filter(isToolTileLeaf).length;
   const tucked = state.tileMode === "tucked";
   const chatsLabel = tucked && collectChatTileLeaves(state.tileRoot).length > 1 ? "Chats" : "Chat";
   const toolBadge =
-    tucked && !shown && toolCount
+    tucked && toolCount
       ? `<span class="pane-tool-count" title="${escAttr(`${toolCount} tool tile${toolCount === 1 ? "" : "s"} here`)}">${TOOL_TILE_SWITCHER_ICONS[(leaves.find(isToolTileLeaf) || {}).kind] || ""}${toolCount > 1 ? ` ${toolCount}` : ""}</span>`
       : "";
   const curLabel = shown

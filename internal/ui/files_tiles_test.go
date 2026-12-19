@@ -114,7 +114,7 @@ const sb = {
   requestAnimationFrame: (fn) => fn(),
   setTimeout: () => 0, clearTimeout() {},
   computeChatTilingCollapsed: () => sb.collapsed,
-  applyTileLayoutMode: () => { const prev = { collapsed: sb.state.tileCollapsed }; sb.state.tileCollapsed = Boolean(sb.collapsed); sb.state.tileMode = sb.state.tileCollapsed ? "narrow" : "wide"; return prev; },
+  applyTileLayoutMode: () => { const prev = { collapsed: sb.state.tileCollapsed }; sb.state.tileCollapsed = Boolean(sb.collapsed); sb.state.tileMode = sb.collapsed === "tucked" ? "tucked" : sb.state.tileCollapsed ? "narrow" : "wide"; return prev; },
   showNarrowTile: (id) => calls.narrow.push(id),
   noteTileCollapsedChange: () => {},
   noteTileLayoutChange: () => {},
@@ -310,6 +310,12 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   const filesNow = run("collectTileLeaves")(sb.state.tileRoot).filter((l) => l.kind === "files");
   assert.equal(filesNow.length, 3, "a collapsed grid gets the tile too");
   assert.deepEqual(calls.narrow, [filesNow[2].id], "and a narrow window shows it");
+  // A tile whose adding tucks the tools away (it does not fit beside the
+  // chats) is shown in their place.
+  sb.collapsed = "tucked";
+  run("openFilesTileForPod")("p1");
+  const filesTucked = run("collectTileLeaves")(sb.state.tileRoot).filter((l) => l.kind === "files");
+  assert.deepEqual(calls.narrow.slice(1), [filesTucked[3].id], "the tools tucked away: the new tile is shown");
   assert.deepEqual(calls.toast, []);
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
