@@ -2636,7 +2636,7 @@ function sidebarCollapsed() {
 function setSidebarCollapsed(v, opts = {}) {
   const wasCollapsed = document.body.classList.contains("sidebar-collapsed");
   tabSidebarCollapsed = Boolean(v);
-  localStorage.setItem("ratchet.sidebar", v ? "collapsed" : "open");
+  storageSet("ratchet.sidebar", v ? "collapsed" : "open");
   document.body.classList.toggle("sidebar-collapsed", v);
 
   // Sync a lightweight history sentinel when opening/closing the phone drawer
