@@ -2139,6 +2139,48 @@ func TestReaperHoldsWithUserProcs(t *testing.T) {
 	}
 }
 
+// A running Pod service keeps its Pod awake with no traffic at all, and so
+// does the page a Webview tile shows (a live page needs a process serving its
+// port): the tile itself sends nothing, and the Pod sleeps the normal idle
+// time after the service stops (docs/design.md §4.7, backlog #82).
+func TestReaperHoldsWhileAServiceRuns(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	ctr := func() *fakeContainer { return f.containers["ratchet-pod-infra"] }
+	f.mu.Lock()
+	anchors := append([]*fakeProc(nil), ctr().procs...)
+	ctr().procs = append(ctr().procs,
+		&fakeProc{pid: 200, cmd: "bash -c eval ratchet-svc:web web r1", running: true},
+		&fakeProc{pid: 201, cmd: "python3 -m http.server 8000 --directory /workspace/site", running: true})
+	f.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		m.reapPass(ctx)
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	cid, idle := ps.containerID, ps.idleSince
+	ps.mu.Unlock()
+	if cid == "" || idle != nil {
+		t.Fatalf("a running service must hold its Pod (cid %q, idleSince %v)", cid, idle)
+	}
+	// The service stops: the Pod is idle at the next pass and reaped after it.
+	f.mu.Lock()
+	ctr().procs = anchors
+	f.mu.Unlock()
+	m.reapPass(ctx)
+	m.reapPass(ctx)
+	ps.mu.Lock()
+	cid = ps.containerID
+	ps.mu.Unlock()
+	if cid != "" {
+		t.Fatal("the Pod should sleep once its service stopped")
+	}
+}
+
 func TestReaperHoldsWithActiveTurns(t *testing.T) {
 	m, _ := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
 	pod := testPod("infra")
