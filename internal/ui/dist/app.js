@@ -1723,7 +1723,75 @@ function renderTileWorkspaceTabs() {
         <button type="button" class="tile-ws-close" data-action="tile-ws-close" data-ws-id="${escAttr(w.id)}" title="Close workspace" aria-label="${escAttr(`Close workspace ${w.name}`)}">×</button>
       </div>`;
   });
-  return `<div class="tile-ws-tabs" role="tablist" aria-label="Workspaces">${tabs.join("")}${add}</div>`;
+  // The tabs keep a readable width and scroll sideways in their strip when
+  // they do not fit (the arrows show which way there is more; ＋ stays put).
+  // The arrows lie over the strip's ends, so showing them never changes its
+  // width (which would scroll it again).
+  return `<div class="tile-ws-bar">
+      <div class="tile-ws-strip">
+        <div class="tile-ws-tabs" role="tablist" aria-label="Workspaces">${tabs.join("")}</div>
+        <button type="button" class="tile-ws-scroll is-left" data-action="tile-ws-scroll" data-dir="-1" tabindex="-1" title="More workspaces" aria-label="Scroll the workspaces left">‹</button>
+        <button type="button" class="tile-ws-scroll is-right" data-action="tile-ws-scroll" data-dir="1" tabindex="-1" title="More workspaces" aria-label="Scroll the workspaces right">›</button>
+      </div>
+      ${add}
+    </div>`;
+}
+
+// The tab strip's scroll position across header redraws, and the workspace
+// last brought into view: a redraw (an unread reply) keeps where the user
+// scrolled to; a switch brings the active tab into view.
+const tileWsStripScroll = { left: 0, activeId: "", width: 0 };
+
+// After each header draw and resize: put the strip back where it was, bring
+// the active tab into view when it changed or the strip's width did (never
+// against the user's own scrolling), and show the arrows on the sides with
+// more tabs.
+function syncTileWorkspaceStrip() {
+  const strip = document.querySelector("#header .tile-ws-tabs:not(.is-single)");
+  if (!strip) return;
+  const bar = strip.closest(".tile-ws-bar") || strip.parentElement;
+  const mark = () => {
+    const max = strip.scrollWidth - strip.clientWidth;
+    bar.classList.toggle("can-scroll-left", strip.scrollLeft > 1);
+    bar.classList.toggle("can-scroll-right", strip.scrollLeft < max - 1);
+  };
+  if (!strip.dataset.wired) {
+    strip.dataset.wired = "1";
+    strip.scrollLeft = tileWsStripScroll.left;
+    strip.addEventListener("scroll", () => {
+      tileWsStripScroll.left = strip.scrollLeft;
+      mark();
+    }, { passive: true });
+    // The strip's own width settles after the header's (the sidebar's
+    // animation, a font): look again when it changes.
+    if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => syncTileWorkspaceStrip()).observe(strip);
+  }
+  const active = strip.querySelector(".tile-ws-tab.is-active");
+  if (active) {
+    const sr = strip.getBoundingClientRect();
+    const ar = active.getBoundingClientRect();
+    const left = ar.left - sr.left + strip.scrollLeft;
+    const right = left + ar.width;
+    if (tileWsStripScroll.activeId !== activeTileWorkspaceId || tileWsStripScroll.width !== strip.clientWidth) {
+      tileWsStripScroll.activeId = activeTileWorkspaceId;
+      tileWsStripScroll.width = strip.clientWidth;
+      const pad = 30; // clear of the arrow and fade over each end
+      if (left - pad < strip.scrollLeft) strip.scrollLeft = Math.max(0, left - pad);
+      else if (right + pad > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right + pad - strip.clientWidth;
+      tileWsStripScroll.left = strip.scrollLeft;
+    }
+  }
+  mark();
+}
+
+function scrollTileWorkspaceStrip(dir) {
+  const strip = document.querySelector("#header .tile-ws-tabs:not(.is-single)");
+  if (!strip) return;
+  // Kept as the strip's place first: the click may redraw the header.
+  const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+  tileWsStripScroll.left = Math.min(max, Math.max(0, strip.scrollLeft + Math.sign(dir) * Math.max(80, strip.clientWidth * 0.8)));
+  const live = document.querySelector("#header .tile-ws-tabs:not(.is-single)");
+  if (live) live.scrollLeft = tileWsStripScroll.left;
 }
 
 // The workspaces in a narrow window's tile switcher menu (empty otherwise),
@@ -3083,6 +3151,7 @@ function fitHeaderToWidth() {
     if (level > 0) h.classList.add(HEADER_TIGHT_LEVELS[level - 1]);
     return { overflow: h.scrollWidth > h.clientWidth + 1, nameBelowFloor: headerNameBelowFloor(h) };
   });
+  syncTileWorkspaceStrip();
 }
 
 const mobileBackStack = []; // LIFO of "tile" | "ws" | "drawer" | "user-menu" | "pane-menu" | "composer-menu" | "modal"
@@ -31669,6 +31738,9 @@ document.addEventListener("click", (e) => {
     case "tile-ws-close":
       closePaneMenu();
       closeTileWorkspaceTab(el.dataset.wsId);
+      break;
+    case "tile-ws-scroll":
+      scrollTileWorkspaceStrip(Number(el.dataset.dir) || 1);
       break;
     case "ws-set-tree-mode":
       if (el.dataset.mode) setFilesTreeMode(el.dataset.mode);

@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"regexp"
@@ -15,6 +17,7 @@ const tileWorkspacesUIStubJS = `
 function renderTileWorkspaceTabs() { return ""; }
 function tileWorkspaceMenuHTML() { return { items: "", waiting: false }; }
 function syncTileWorkspaceMarks() {}
+function syncTileWorkspaceStrip() {}
 `
 
 // tileWorkspacesVMCode is app.js's storage of the workspaces (section 1b),
@@ -402,6 +405,12 @@ assert.match(tabsHtml[2], /^is-active/);
 assert.doesNotMatch(tabsHtml[2], /tile-ws-unread|tile-ws-dot/, "the active one shows none");
 assert.match(tabsHtml[2], /aria-selected="true"/);
 assert.match(tabsHtml[2], /data-action="tile-ws-close"/);
+// Crowded: the tabs scroll in their own strip, with an arrow over each end,
+// and ＋ stays outside it.
+assert.match(html, /<div class="tile-ws-bar">\s*<div class="tile-ws-strip">\s*<div class="tile-ws-tabs" role="tablist"/);
+assert.match(html, /data-action="tile-ws-scroll" data-dir="-1"/);
+assert.match(html, /data-action="tile-ws-scroll" data-dir="1"/);
+assert.match(html, /›<\/button>\s*<\/div>\s*<button type="button" class="tile-ws-add"/, "＋ after the strip");
 // Marks change: the sidebar's redraw redraws the header, once.
 const h0 = A.headers;
 A.run("syncTileWorkspaceMarks()");
@@ -441,6 +450,33 @@ assert.doesNotMatch(namedMenu, /<img/);
 assert.match(namedMenu, /<span>▦ &lt;img src=x onerror=1&gt;&quot;x<\/span>/, "the menu's name");
 A.state.tileMode = "wide";
 `)
+}
+
+// A crowded header: the bar gives way first, the tabs keep a readable width
+// (cut with an ellipsis), the strip scrolls with arrows laid over its ends.
+func TestTileWorkspaceTabsCSS(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/styles.css", nil))
+	css := rec.Body.String()
+	for _, re := range []string{
+		`(?s)\.tile-ws-bar \{[^}]*flex: 0 1000 auto;[^}]*min-width: min\(12\.5em, 100%\);`,
+		`(?s)\.tile-ws-tabs \{[^}]*overflow-x: auto;`,
+		`(?s)\.tile-ws-tab \{[^}]*flex: 0 0 auto;[^}]*max-width: 11em;`,
+		`(?s)\.tile-ws-name \{[^}]*text-overflow: ellipsis;`,
+		`(?s)\.tile-ws-scroll \{[^}]*display: none;[^}]*position: absolute;`,
+		`\.tile-ws-bar\.can-scroll-left \.tile-ws-scroll\.is-left,\s*\.tile-ws-bar\.can-scroll-right \.tile-ws-scroll\.is-right \{ display: inline-block; \}`,
+	} {
+		if !regexp.MustCompile(re).MatchString(css) {
+			t.Errorf("styles.css missing %s", re)
+		}
+	}
+	appJS, _ := appJSForVM(t)
+	if !strings.Contains(appJS, "    case \"tile-ws-scroll\":\n      scrollTileWorkspaceStrip(Number(el.dataset.dir) || 1);") {
+		t.Error("the strip's arrows must scroll it")
+	}
+	if !regexp.MustCompile(`(?s)function fitHeaderToWidth\(\) \{.*?\n  syncTileWorkspaceStrip\(\);\n\}`).MatchString(appJS) {
+		t.Error("each header fit must sync the tab strip")
+	}
 }
 
 // The workspaces are wired into the app: another tab's save is heard, the

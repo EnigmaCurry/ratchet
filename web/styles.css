@@ -4518,6 +4518,25 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 /* Workspace tabs (top bar, wide and tucked layouts): one per named tile tree.
    They shrink before anything else in the header and scroll sideways when
    there are more than fit; a narrow window has them in the tile switcher. */
+/* The workspace tabs (app.js renderTileWorkspaceTabs). The bar gives way
+   before the focused chat's name (it shrinks first, to about one tab), the
+   tabs keep a readable width (a name is cut with an ellipsis, never to a
+   letter), and the strip scrolls sideways when they do not fit: an arrow and
+   a fade on each side with more tabs. ＋ stays outside the strip. */
+.tile-ws-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1000 auto;
+  min-width: min(12.5em, 100%);
+  position: relative;
+}
+.tile-ws-strip {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
 .tile-ws-tabs {
   display: flex;
   align-items: center;
@@ -4525,15 +4544,40 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   flex: 0 1 auto;
   min-width: 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 .tile-ws-tabs::-webkit-scrollbar { display: none; }
+.tile-ws-tabs.is-single { flex: 0 0 auto; overflow: visible; }
+.tile-ws-bar.can-scroll-left .tile-ws-tabs { mask-image: linear-gradient(to right, transparent 0, transparent 14px, #000 34px); }
+.tile-ws-bar.can-scroll-right .tile-ws-tabs { mask-image: linear-gradient(to left, transparent 0, transparent 14px, #000 34px); }
+.tile-ws-bar.can-scroll-left.can-scroll-right .tile-ws-tabs { mask-image: linear-gradient(to right, transparent 0, transparent 14px, #000 34px, #000 calc(100% - 34px), transparent calc(100% - 14px), transparent 100%); }
+.tile-ws-scroll {
+  display: none;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-0);
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1;
+  padding: 3px 5px;
+  cursor: pointer;
+}
+.tile-ws-scroll.is-left { left: 0; }
+.tile-ws-scroll.is-right { right: 0; }
+.tile-ws-scroll:hover { color: var(--text); border-color: var(--border-strong); }
+.tile-ws-bar.can-scroll-left .tile-ws-scroll.is-left,
+.tile-ws-bar.can-scroll-right .tile-ws-scroll.is-right { display: inline-block; }
 .tile-ws-tab {
   display: inline-flex;
   align-items: center;
-  flex: 0 1 auto;
-  min-width: 3.5em;
-  max-width: 14em;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 11em;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--bg-0);

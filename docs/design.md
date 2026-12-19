@@ -1137,7 +1137,18 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     ＋ shows, so the header looks as before). Click switches; double-click
     on the active tab renames it (a prompt); `×` closes it, asking first when
     it holds more than one tile; tabs reorder by dragging. At most 12
-    workspaces, names up to 40 characters. On a narrow window (one tile) the
+    workspaces, names up to 40 characters. **A crowded header:** the tabs
+    give way before the focused chat's name (their bar shrinks first, down
+    to about one tab, before the name does); a tab never shrinks below its
+    name's width up to 11em, longer names end in an ellipsis ("A very long
+    worksp…", never "A …"); tabs that do not fit scroll sideways in their
+    strip, with a fade and an arrow (‹ ›, which scroll it) over each end
+    that has more tabs, and ＋ stays outside the strip. The active tab is
+    brought into view when it changes and when the strip's width changes,
+    never against the user's own scrolling; a redraw keeps the strip where
+    it was. Checked with 12 tabs of 40 characters at 1100, 1280 and 1920 px
+    (sidebar open and closed) and 3 tabs at 800 px: nothing off screen, the
+    chat name whole or at least 90 px. On a narrow window (one tile) the
     tabs are entries in the tile switcher's menu instead (a dot on the
     switcher when a hidden one has something waiting), with New workspace
     and, for the shown one, Rename and Close. A new workspace starts with the focused chat
