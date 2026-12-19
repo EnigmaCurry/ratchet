@@ -465,9 +465,9 @@ export const MIN_TOOL_TILE_PX = 200;
 // stacked tools on a window under about 820 px high, or a Restore of many
 // views, tuck.
 export const MIN_TOOL_TILE_HEIGHT_PX = 180;
-// A chat stacked with a tool that is short only because of its split's ratio
-// gives the tool its floor (fitTileTreeHeights) as far as the chat keeps this
-// much: its title bar, about three lines of the thread and the composer.
+// The height fit (fitTileTreeHeights) never takes a chat under this or under
+// its stored height, whichever is less (its title bar, about three lines of
+// the thread and the composer); it never pushes a chat up to it.
 export const MIN_CHAT_TILE_HEIGHT_PX = 200;
 // The window's height the grid does not get: the app header (styles.css
 // --header-h, which holds the workspace tabs too).
@@ -551,52 +551,108 @@ export function toolTilesTooShort(root, height) {
   return false;
 }
 
-// The least height `node` can be shown in with every tool tile at
-// MIN_TOOL_TILE_HEIGHT_PX and every chat at MIN_CHAT_TILE_HEIGHT_PX, its
-// stacked splits within the ratio bounds (neither side over
-// CHAT_TILE_RATIO_MAX of the height).
-export function minTileTreeHeightPx(node) {
-  if (!node) return 0;
-  if (node.type === "leaf") return isToolTileLeaf(node) ? MIN_TOOL_TILE_HEIGHT_PX : MIN_CHAT_TILE_HEIGHT_PX;
-  if (node.type !== "split") return 0;
-  const a = minTileTreeHeightPx(node.a);
-  const b = minTileTreeHeightPx(node.b);
-  if (node.dir === "horizontal") return Math.max(a, b);
-  return TILE_RESIZER_PX + Math.max(a + b, a / CHAT_TILE_RATIO_MAX, b / CHAT_TILE_RATIO_MAX);
+// Float slack (px) for the height fit: a ratio stored to leave a tool exactly
+// at its floor must read as meeting it.
+const TILE_FIT_EPS_PX = 1e-6;
+
+// True when a tool tile of `root` is under MIN_TOOL_TILE_HEIGHT_PX (no slack
+// beyond float rounding) in a grid `height` high, with the ratios as stored.
+function toolTilesUnderHeightFloor(root, height) {
+  for (const h of toolTileHeightsPx(root, height, TILE_RESIZER_PX).values()) {
+    if (h < MIN_TOOL_TILE_HEIGHT_PX - TILE_FIT_EPS_PX) return true;
+  }
+  return false;
 }
 
-// The tree as it is shown in a grid `height` high: a stacked split whose
-// ratio would leave a tool tile under MIN_TOOL_TILE_HEIGHT_PX is drawn with
-// the ratio moved, as little as it takes, so that every tool tile on both
-// sides gets its floor and every chat MIN_CHAT_TILE_HEIGHT_PX, when its height
-// allows that within the ratio bounds; otherwise it is left as it is (and the
-// tools tuck away). Only stacked splits move, and only to rescue a tool: a
-// layout where every tool has its floor is returned as it is (the same
-// object). The stored tree is never changed: a ratio is written only by a
+// What the height fit may not take from each chat of `root` in a grid
+// `height` high, by tile id: its height under the stored ratios, or
+// MIN_CHAT_TILE_HEIGHT_PX when that is less. A chat stored shorter keeps what
+// it has and is never pushed up to it.
+function chatHeightLimitsPx(root, height) {
+  const out = tileLeafHeightsPx(root, height, TILE_RESIZER_PX, isChatTileLeaf, new Map());
+  for (const [id, h] of out) out.set(id, Math.min(h, MIN_CHAT_TILE_HEIGHT_PX));
+  return out;
+}
+
+// The least height `node` needs for every tool tile in it to have
+// MIN_TOOL_TILE_HEIGHT_PX and every chat its limit (`limits`), its stacked
+// splits within the ratio bounds (neither side over CHAT_TILE_RATIO_MAX).
+// Memoised per node in `memo`. The fit gives each side of a split it moves
+// exactly this much (or more), so a parent never counts on a child for room
+// the child would not draw.
+function tileNodeHeightNeedPx(node, limits, memo) {
+  if (!node) return 0;
+  if (memo.has(node)) return memo.get(node);
+  let need = 0;
+  if (node.type === "leaf") {
+    need = isToolTileLeaf(node) ? MIN_TOOL_TILE_HEIGHT_PX : Math.max(0, limits.get(node.id) ?? 0);
+  } else if (node.type === "split") {
+    const a = tileNodeHeightNeedPx(node.a, limits, memo);
+    const b = tileNodeHeightNeedPx(node.b, limits, memo);
+    need = node.dir === "horizontal" ? Math.max(a, b) : TILE_RESIZER_PX + Math.max(a + b, a / CHAT_TILE_RATIO_MAX, b / CHAT_TILE_RATIO_MAX);
+  }
+  memo.set(node, need);
+  return need;
+}
+
+// The least grid height in which `root`, shown in a grid `height` high, can
+// give every tool tile MIN_TOOL_TILE_HEIGHT_PX without taking any chat under
+// its limit (chatHeightLimitsPx: its stored height, at most
+// MIN_CHAT_TILE_HEIGHT_PX), its stacked splits within the ratio bounds. The
+// grid fits the floors exactly when this is no more than `height`
+// (fitTileTreeHeights then draws them; tileLayoutMode tucks otherwise).
+export function minTileTreeHeightPx(root, height) {
+  const h = Math.max(0, Number(height) || 0);
+  return tileNodeHeightNeedPx(root, chatHeightLimitsPx(root, h), new Map());
+}
+
+// The tree as it is shown in a grid `height` high. The fit exists only to give
+// every tool tile MIN_TOOL_TILE_HEIGHT_PX where the grid can afford it:
+//   - a layout whose stored ratios already give every tool its floor is
+//     returned as it is (the same object);
+//   - otherwise, when the grid is high enough (minTileTreeHeightPx), each
+//     stacked split, from the top down, keeps its stored ratio if both sides
+//     get what they need (tileNodeHeightNeedPx) and else is moved just to the
+//     nearest ratio that gives them that, within the ratio bounds. A chat is
+//     never taken under its height as stored or MIN_CHAT_TILE_HEIGHT_PX,
+//     whichever is less, and is grown only where a ratio bound forces a split
+//     to give a side more than it needs;
+//   - when the grid is too short it is returned as it is (the tools tuck).
+// Drawn heights follow the window's height continuously; side by side splits
+// never move. The stored tree is never changed: a ratio is written only by a
 // drag, which stops where the drawn ratio would differ from it
 // (tileSplitShownAsStored).
 export function fitTileTreeHeights(root, height) {
-  return fitTileNodeHeight(root, Math.max(0, Number(height) || 0));
+  const h = Math.max(0, Number(height) || 0);
+  if (!root || root.type !== "split" || !toolTilesUnderHeightFloor(root, h)) return root;
+  const memo = new Map();
+  const limits = chatHeightLimitsPx(root, h);
+  if (tileNodeHeightNeedPx(root, limits, memo) > h + TILE_FIT_EPS_PX) return root;
+  return fitTileNodeHeight(root, h, limits, memo);
 }
 
-function fitTileNodeHeight(node, height) {
+function fitTileNodeHeight(node, height, limits, memo) {
   if (!node || node.type !== "split") return node;
   if (node.dir === "horizontal") {
-    const a = fitTileNodeHeight(node.a, height);
-    const b = fitTileNodeHeight(node.b, height);
+    const a = fitTileNodeHeight(node.a, height, limits, memo);
+    const b = fitTileNodeHeight(node.b, height, limits, memo);
     return a === node.a && b === node.b ? node : { ...node, a, b };
   }
   const avail = Math.max(0, height - TILE_RESIZER_PX);
-  let ratio = clampTileRatio(node.ratio);
-  if (avail > 0 && (toolTilesTooShort(node.a, avail * ratio) || toolTilesTooShort(node.b, avail * (1 - ratio)))) {
-    const lo = Math.max(CHAT_TILE_RATIO_MIN, minTileTreeHeightPx(node.a) / avail);
-    const hi = Math.min(CHAT_TILE_RATIO_MAX, 1 - minTileTreeHeightPx(node.b) / avail);
-    // A hair of slack: rounding must not make an exact fit look impossible.
-    if (lo <= hi + 1e-9) ratio = Math.min(Math.max(lo, hi), Math.max(lo, ratio));
+  const stored = clampTileRatio(node.ratio);
+  let ratio = stored;
+  if (avail > 0) {
+    const needA = tileNodeHeightNeedPx(node.a, limits, memo);
+    const needB = tileNodeHeightNeedPx(node.b, limits, memo);
+    if (avail * stored < needA - TILE_FIT_EPS_PX || avail * (1 - stored) < needB - TILE_FIT_EPS_PX) {
+      const lo = Math.max(CHAT_TILE_RATIO_MIN, needA / avail);
+      const hi = Math.min(CHAT_TILE_RATIO_MAX, 1 - needB / avail);
+      ratio = Math.min(Math.max(stored, lo), Math.max(lo, hi));
+    }
   }
-  const a = fitTileNodeHeight(node.a, avail * ratio);
-  const b = fitTileNodeHeight(node.b, avail * (1 - ratio));
-  if (ratio === clampTileRatio(node.ratio) && a === node.a && b === node.b) return node;
+  const a = fitTileNodeHeight(node.a, avail * ratio, limits, memo);
+  const b = fitTileNodeHeight(node.b, avail * (1 - ratio), limits, memo);
+  if (ratio === stored && a === node.a && b === node.b) return node;
   return { ...node, ratio, a, b };
 }
 
@@ -661,7 +717,9 @@ export function toolTilesSqueezeChats(root, width) {
 // floors too: one too narrow or too short tucks them (the switcher shows one).
 // Heights are those of the tree as drawn (fitTileTreeHeights): a tool short
 // only because of a stacked split's ratio is given its floor and stays shown;
-// only a grid too short for the floors tucks them.
+// only a grid too short for the floors (minTileTreeHeightPx: no ratios within
+// the bounds could give every tool its floor without taking a chat under its
+// limit) tucks them.
 // Without a height (an older caller), only widths decide.
 export function tileLayoutMode(root, viewportWidth, leftSidebarOpen, viewportHeight) {
   const vw = Math.max(0, Number(viewportWidth) || 0);
@@ -671,7 +729,7 @@ export function tileLayoutMode(root, viewportWidth, leftSidebarOpen, viewportHei
   if (!leaves.some(isToolTileLeaf)) return "wide";
   const vh = Number(viewportHeight);
   const gridH = workspaceGridHeightPx(vh);
-  const tooShort = Number.isFinite(vh) && vh > 0 && toolTilesTooShort(fitTileTreeHeights(root, gridH), gridH);
+  const tooShort = Number.isFinite(vh) && vh > 0 && minTileTreeHeightPx(root, gridH) > gridH + TILE_FIT_EPS_PX;
   if (!leaves.some(isChatTileLeaf)) return tooShort || toolTilesTooNarrow(root, shell) ? "tucked" : "wide";
   if (toolTilesSqueezeChats(root, shell) || toolTilesTooNarrow(root, shell) || tooShort) return "tucked";
   return "wide";

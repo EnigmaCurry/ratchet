@@ -1140,15 +1140,37 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     never shrinks to slivers: two tools stacked get 331 px each on a
     1280x720 window and three 219 px, so only four or more stacked on a
     window under about 820 px tuck. A tool short only because of its
-    stacked split's ratio is not a reason: such a split is drawn with the
-    ratio moved as little as gives every tool on both sides 180 px and every
-    chat 200 px (`MIN_CHAT_TILE_HEIGHT_PX`: its title bar, about three lines
-    of the thread and the composer), within the 0.15-0.85 ratio bounds
-    (`fitTileTreeHeights`); so a terminal strip stored at 0.85 under a chat
-    (154 px on a 1920x1080 window) is drawn at 180 px and stays shown,
-    draggable. The stored ratio is not rewritten: it is drawn moved at this
-    height and as stored again where the window has room. Only a grid too
-    short for the floors (`minTileTreeHeightPx`) tucks the tools; side by
+    stacked split's ratio is not a reason: the grid is drawn fitted
+    (`fitTileTreeHeights`, at render time only; the stored ratios are not
+    rewritten), and the fit exists for that one purpose, to give every tool
+    tile 180 px of height where the grid can afford it. Its contract:
+
+    - Stored ratios that already give every tool 180 px are drawn exactly as
+      stored. Otherwise each stacked split, from the top down, keeps its
+      stored ratio where both sides get what they need and else moves just to
+      the nearest ratio that gives them that, within 0.15-0.85.
+    - What a side needs (`minTileTreeHeightPx`) is one definition, used both
+      to decide the mode and to draw: 180 px for each tool, for each chat its
+      limit, and for a stacked split the least height whose ratios within
+      0.15-0.85 give both sides theirs. A parent never counts on a child for
+      room the child would not draw.
+    - A chat's 200 px (`MIN_CHAT_TILE_HEIGHT_PX`: its title bar, about three
+      lines of the thread and the composer) only limits what the fit may take
+      from it: a chat is never drawn under its stored height or 200 px,
+      whichever is less, and is never pushed up to 200. It is not grown either,
+      except where a ratio bound forces a split to give a side more than it
+      needs (a tool over a short chat: the tool may take only 85% of their
+      split, so the chat gets the other 15% even if it was stored shorter).
+    - Drawn heights follow the window's height continuously (a 1 px resize
+      moves a tile edge by about a pixel), the mode changes at most once as
+      the window grows (tucked to wide), side by side splits and every width
+      rule are untouched, and with no tool tiles nothing changes.
+
+    So a terminal strip stored at 0.85 under a chat (154 px on a 1920x1080
+    window) is drawn at 180 px and stays shown, draggable; it is drawn as
+    stored again where the window has room. Only a grid too short for the
+    floors tucks the tools: one where no ratios within the bounds could give
+    every tool 180 px without taking a chat under its limit. Side by
     side splits never move. A grid of tools and no chat follows
     both floors too: it shows one tool at a time, picked in the switcher.
     Chats as narrow without the tools are no reason: three chats of 344 px
