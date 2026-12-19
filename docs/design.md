@@ -1081,7 +1081,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   hidden Live Chrome stream would still cost the server a screencast) and
   picks up again when it is shown. Presence (`visible_bot_ids`) lists the
   chats on screen, so it is empty while a tool tile is shown; `bot_id` stays the
-  selected bot, as before, so its push notifications stay quiet. A reply for a
+  selected bot, as before, so its push notifications stay quiet. It is sent
+  after every draw of the grid (`renderMain`, posting only when it changed), so
+  every route that changes what is in sight sends it: a tool tile added and
+  shown (＋ Tile, `>_`), the switcher, Back, a tile closed, a mode change. A reply for a
   chat covered by a tool tile counts as **unread** (the user is not looking at
   it) and is marked read the moment the chat is shown again, by any route:
   Back, the switcher's chat entry, the window going wide, or picking the bot.

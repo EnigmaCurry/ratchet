@@ -8819,7 +8819,20 @@ function livePreviewTileEls(mainEl, visibleLeaves) {
   return out;
 }
 
+// Every change to which chat tiles are in sight is drawn here (the layout
+// mode, the header's switcher, a tool tile shown, hidden, added or closed, a
+// chat picked), so presence is sent from here, after each draw: the server
+// then knows which chats' notifications to hold back. sendPresence posts only
+// when what it says has changed.
 function renderMain(opts = {}) {
+  try {
+    renderMainTiles(opts);
+  } finally {
+    sendPresence();
+  }
+}
+
+function renderMainTiles(opts = {}) {
   const mainEl = $("#main");
   if (!mainEl) return;
 
