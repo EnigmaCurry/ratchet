@@ -138,7 +138,9 @@ export const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
 //     6 px resizer, which the grid's MIN_CHAT_TILE_BESIDE_TOOLS_PX asks for);
 //   - with no dragged width: Files alone clamp(236px, 16.5vw, 288px), Terminal,
 //     Preview or a stack clamp(420px, 34vw, 620px), a side-by-side split
-//     clamp(640px, 54vw, 1080px), never more than shell - 420.
+//     clamp(640px, 54vw, 1080px), never more than shell - 420;
+//   - either is raised to what the tools need to be shown (toolTreeMinWidthPx,
+//     MIN_TOOL_TILE_PX a tool tile) as far as the chat keeps 380 px.
 const SIDEBAR_SIDE_BY_SIDE_SHELL_PX = 1100;
 const SIDEBAR_REFERENCE_VIEWPORT_PX = 1600;
 const SIDEBAR_RESIZER_PX = 6; // the old sidebar's resizer, and the grid's
@@ -176,14 +178,32 @@ export function oldSidebarWidthPx(tools, splitPx, viewportWidth, leftSidebarOpen
   }
   const kind = toolTreeLayoutKind(tools);
   const clamp = (lo, v, hi) => Math.min(hi, Math.max(lo, v));
+  // Never narrower than the tools need to be shown at all (MIN_TOOL_TILE_PX
+  // each, which is a little over the sidebar's own floors), as far as the
+  // chat keeps its 380 px: otherwise the migrated tools would be tucked away
+  // on the very screen the sidebar showed them on.
+  const fit = (v) => Math.max(v, Math.min(toolTreeMinWidthPx(tools), shell - 380 - SIDEBAR_RESIZER_PX));
   const px = Number(splitPx);
   if (Number.isFinite(px) && px > 0) {
     const minPx = kind === "wide" ? 480 : kind === "stack" ? 300 : 220;
-    return { px: clamp(minPx, px, Math.max(minPx, shell - 380 - SIDEBAR_RESIZER_PX)), shell };
+    return { px: fit(clamp(minPx, px, Math.max(minPx, shell - 380 - SIDEBAR_RESIZER_PX))), shell };
   }
   const def =
     kind === "files" ? clamp(236, 0.165 * vw, 288) : kind === "wide" ? clamp(640, 0.54 * vw, 1080) : clamp(420, 0.34 * vw, 620);
-  return { px: Math.min(def, Math.max(0, shell - 420)), shell };
+  return { px: fit(Math.min(def, Math.max(0, shell - 420))), shell };
+}
+
+// The narrowest width (px) at which no tool tile of `node` is under
+// MIN_TOOL_TILE_PX, with a resizer per side-by-side split.
+export function toolTreeMinWidthPx(node) {
+  if (!node || typeof node !== "object") return 0;
+  if (node.type === "leaf") return isToolTileLeaf(node) ? MIN_TOOL_TILE_PX : 0;
+  if (node.type !== "split") return 0;
+  const a = toolTreeMinWidthPx(node.a);
+  const b = toolTreeMinWidthPx(node.b);
+  if (node.dir !== "horizontal") return Math.max(a, b);
+  const r = clampTileRatio(node.ratio);
+  return SIDEBAR_RESIZER_PX + Math.max(a / r, b / (1 - r));
 }
 
 // The old right sidebar's tool tree ({type:"leaf", id, tool} leaves, splits as
@@ -292,6 +312,15 @@ export const TILE_RESIZER_PX = SIDEBAR_RESIZER_PX;
 // A tool tile never leaves a chat narrower than this (the old right sidebar
 // kept the chat at shell - 380 px).
 export const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
+// A tool tile beside chats is never narrower than this; below it the tools
+// tuck away (the switcher shows one at full width). 240 px is what the
+// narrowest tool needs to stay usable: Files in its single-column layout
+// (tree or file, with its toolbar) and the Preview tile's compact bar (port,
+// address, Go on one line; its own container rules drop the rest under 320
+// px), and about 30 columns of terminal. It is just above the old right
+// sidebar's narrowest (a 220 px drag, Files' 236 px default floor), so no
+// tool is drawn narrower than the sidebar ever drew it.
+export const MIN_TOOL_TILE_PX = 240;
 const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_SHELL_PX = 640;
 
@@ -308,25 +337,46 @@ export function chatOnlyTileTree(root) {
   return pruneTileTree(root, (leaf) => (isChatTileLeaf(leaf) ? leaf : null));
 }
 
-// Each chat tile's width (px) by tile id when the grid is `width` wide, with
-// `gutterPx` taken by each side-by-side split's resizer.
-export function chatTileWidthsPx(node, width, gutterPx = 0, out = new Map()) {
+// Each leaf's width (px) by tile id, for the leaves `keep` accepts, when the
+// grid is `width` wide, with `gutterPx` taken by each side-by-side split's
+// resizer.
+function tileLeafWidthsPx(node, width, gutterPx, keep, out) {
   if (!node) return out;
   if (node.type === "leaf") {
-    if (isChatTileLeaf(node)) out.set(node.id, width);
+    if (keep(node)) out.set(node.id, width);
     return out;
   }
   if (node.type !== "split") return out;
   if (node.dir !== "horizontal") {
-    chatTileWidthsPx(node.a, width, gutterPx, out);
-    chatTileWidthsPx(node.b, width, gutterPx, out);
+    tileLeafWidthsPx(node.a, width, gutterPx, keep, out);
+    tileLeafWidthsPx(node.b, width, gutterPx, keep, out);
     return out;
   }
   const ratio = clampTileRatio(node.ratio);
   const avail = Math.max(0, width - gutterPx);
-  chatTileWidthsPx(node.a, avail * ratio, gutterPx, out);
-  chatTileWidthsPx(node.b, avail * (1 - ratio), gutterPx, out);
+  tileLeafWidthsPx(node.a, avail * ratio, gutterPx, keep, out);
+  tileLeafWidthsPx(node.b, avail * (1 - ratio), gutterPx, keep, out);
   return out;
+}
+
+// Each chat tile's width (px) by tile id when the grid is `width` wide, with
+// `gutterPx` taken by each side-by-side split's resizer.
+export function chatTileWidthsPx(node, width, gutterPx = 0, out = new Map()) {
+  return tileLeafWidthsPx(node, width, gutterPx, isChatTileLeaf, out);
+}
+
+// Each tool tile's width (px) by tile id, as chatTileWidthsPx.
+export function toolTileWidthsPx(node, width, gutterPx = 0, out = new Map()) {
+  return tileLeafWidthsPx(node, width, gutterPx, isToolTileLeaf, out);
+}
+
+// True when a tool tile of `root` would be narrower than MIN_TOOL_TILE_PX in
+// a grid `width` wide (half a pixel of slack, as for chats).
+export function toolTilesTooNarrow(root, width) {
+  for (const w of toolTileWidthsPx(root, width, TILE_RESIZER_PX).values()) {
+    if (w < MIN_TOOL_TILE_PX - 0.5) return true;
+  }
+  return false;
 }
 
 // True when showing the tool tiles of `root` in a grid `width` wide pushes a
@@ -347,10 +397,11 @@ export function toolTilesSqueezeChats(root, width) {
 //   - "narrow" (phones and narrow windows: 720 px and under, or a grid under
 //     640 px): one tile at a time, picked in the header's tile switcher;
 //   - "tucked" (the tools do not fit: showing them would push a chat under
-//     MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider without them; nothing else
-//     tucks them, so wherever every chat keeps that width they are shown, and
-//     a chat split narrow enough to be under it without the tools too never
-//     keeps them tucked): the chats are laid out as the grid with its tool tiles
+//     MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider without them, or a tool tile
+//     would be narrower than MIN_TOOL_TILE_PX; nothing else tucks them, so
+//     wherever every chat keeps that width and every tool its own they are
+//     shown, and a chat split narrow enough to be under it without the tools
+//     too never keeps them tucked): the chats are laid out as the grid with its tool tiles
 //     taken out (chatOnlyTileTree, under the chat-only rules), and the header's
 //     switcher shows one tool tile in place of them;
 //   - "wide": every tile side by side.
@@ -362,7 +413,8 @@ export function tileLayoutMode(root, viewportWidth, leftSidebarOpen) {
   if (vw <= MIN_CHAT_TILING_VIEWPORT_PX || shell < MIN_CHAT_TILING_SHELL_PX) return "narrow";
   const leaves = collectTileLeaves(root);
   if (!leaves.some(isToolTileLeaf)) return "wide";
-  if (toolTilesSqueezeChats(root, shell)) return "tucked";
+  if (!leaves.some(isChatTileLeaf)) return "wide";
+  if (toolTilesSqueezeChats(root, shell) || toolTilesTooNarrow(root, shell)) return "tucked";
   return "wide";
 }
 
