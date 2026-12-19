@@ -930,8 +930,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     over the migrated one. (Beyond that, two tabs still each save their own
     layout, the last save winning.)
 - **Chat grid and tool tiles:** `#main` is a binary split tree of tiles
-  (`web/tiles.js`, tested with `node --test`; saved per browser in
-  `localStorage["ratchet.tileLayout.v2"]`). A leaf has a kind: a **chat** (one tile
+  (`web/tiles.js`, tested with `node --test`; saved per browser as the
+  active workspace's tree in `localStorage["ratchet.tileWorkspaces.v1"]`,
+  see **Workspaces** below). A leaf has a kind: a **chat** (one tile
   per bot; leaves stored before kinds existed are chats and load unchanged) or a
   **tool**: `terminal`, `files` or `preview`.
   Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one
@@ -1114,6 +1115,82 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   it) and is marked read the moment the chat is shown again, by any route:
   Back, the switcher's chat entry, the window going wide, or picking the bot.
   Each chat that comes into sight when the layout mode changes is read once.
+- **Workspaces (tabs of tile trees):** a workspace is a named tile tree; the
+  grid shows the active one (`web/tile-workspaces.js`, pure functions tested
+  with `node --test`; the glue is in `web/app.js`, section 1d).
+  - **Tabs:** on wide and tucked layouts they sit in the header after the
+    title: one tab a workspace and ＋ to add one (with a single workspace only
+    ＋ shows, so the header looks as before). Click switches; double-click
+    on the active tab renames it (a prompt); `×` closes it, asking first when
+    it holds more than one tile; tabs reorder by dragging. At most 12
+    workspaces, names up to 40 characters. On a narrow window (one tile) the
+    tabs are entries in the tile switcher's menu instead (a dot on the
+    switcher when a hidden one has something waiting), with New workspace
+    and, for the shown one, Rename and Close. A new workspace starts with the focused chat
+    alone, named "Workspace N".
+  - **One of each per workspace:** a bot's chat tile and a Pod's Preview tile
+    are unique within a workspace, not across them, so a bot may have a chat
+    in two workspaces. A Pod's preview is still live in one tile at a time
+    (the hand-over above applies; a hidden workspace's tile has let it go).
+  - **Hidden workspaces disconnect:** only the active workspace's tiles are
+    mounted. Switching away unmounts the others: terminals detach (no
+    socket, no `/terminal/status` polling), Preview tiles stop (keepalive,
+    socket, Live Chrome stream) and Files views close.
+    Switching back mounts them again: a terminal tile keeps its tile id, so
+    it asks for status and re-attaches to the same tmux view (`v-<tile id>`)
+    and window; a Preview tile reloads its port and path. Closing a workspace
+    deletes its terminal tiles' tmux views, as closing those tiles would.
+  - **What a hidden workspace shows:** a chat there is not on screen, so it is
+    not in presence (`visible_bot_ids`) and its replies count as unread; the
+    count shows on the workspace's tab (summed over its chats) and clears
+    when the workspace is shown. A bot's `show_file` / `show_preview` adds or
+    loads a tile only when the bot's chat is in the active workspace and on
+    screen; otherwise the pulsing dot shows on the bot's sidebar row (and,
+    on narrow, the switcher) and on the tab of the workspace that holds the
+    bot's chat; the sidebar row's dot works as before.
+  - **Following tool tiles** follow the focused chat of their own workspace:
+    each workspace keeps its own focused tile.
+  - **Shortcuts** (none fires while the keyboard is in an input, textarea,
+    select, contenteditable or a terminal tile, during a drag or with a menu
+    or modal open): **Alt+Arrow** moves the focus to the tile beside the
+    focused one in that direction (by geometry: the nearest tile across the
+    edge that overlaps it most; nothing on the edge of the grid; with one
+    tile at a time it steps through the switcher's list instead; and the
+    browser's own Alt+Left/Right history navigation is prevented whenever
+    the grid takes the key), **Alt+W** closes the focused tile (the last
+    chat stays, as with `×`), **Ctrl+Alt+PageUp / PageDown** switch to the
+    previous / next workspace, wrapping. Checked with real key events (a
+    headless Wayland compositor and `wtype`) in Firefox 162 and Chromium
+    161: all reach the page and `preventDefault` stops Alt+Left/Right from
+    going back; Ctrl+PageUp/Down alone are the browsers' tab switching
+    (Chromium never passes them to the page), hence the Alt. Alt+W matches
+    the letter typed, so it works on layouts where W is elsewhere. In a
+    text field Alt+Left/Right still go back in history, as before. Not
+    checked in the Android app (TWA).
+  - **Storage:** `localStorage["ratchet.tileWorkspaces.v1"]` holds
+    `{v: 1, workspaces: [{id, name, tileRoot, focusedTileId}], closed: [ids]}`;
+    the active workspace is per tab in
+    `sessionStorage["ratchet.activeTileWorkspace"]`, and the last one shown
+    in any tab is `localStorage["ratchet.lastTileWorkspace"]`, where a new
+    tab opens. On the first load the stage 2 tree
+    (`ratchet.tileLayout.v2`, or the migration from older keys above) becomes
+    workspace 1. The migration flag counts as set once the workspaces key
+    exists, and is written only after the document reads back; a failed
+    flag write takes the document out again. The new code never writes or
+    removes `ratchet.tileLayout.v2` or any older key, so a tab still running
+    the old app goes on with its own tree and a rollback finds it as left.
+  - **Several tabs:** each tab has its own active workspace; the set of
+    workspaces, their names, order and trees is shared. A tab saves its
+    active workspace's tree into the stored document (merging, never
+    replacing the others) and adopts other tabs' changes from `storage`
+    events: added, renamed, reordered workspaces and their trees, the
+    active one included when its tree changed elsewhere (last writer wins
+    for two tabs on one workspace). Closed workspace ids are kept as
+    tombstones (the last 64), so a tab that loaded before a close cannot
+    bring the workspace back; a tab whose active workspace was closed
+    elsewhere shows the one last shown in any tab, else the first. When storage writes fail, a tab keeps
+    its own workspaces in memory and merges them in at its next save that
+    sticks.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
