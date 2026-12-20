@@ -18035,7 +18035,7 @@ async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = fa
         retryHost,
         "Your key is registered but needs one more verification to set up its Vault slot.",
         "Verify Key / Passkey",
-        () => navigator.credentials.get({ publicKey: decodeRequestOptions(activation.public_key) })
+        (signal) => navigator.credentials.get({ publicKey: decodeRequestOptions(activation.public_key), signal })
       );
       if (asserted === null) return null;
     }

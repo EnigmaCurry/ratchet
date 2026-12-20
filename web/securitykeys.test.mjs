@@ -199,3 +199,64 @@ test("click retry: a retry that settles after the modal closed is ignored", asyn
 test("click retry: no host resolves null", async () => {
   assert.equal(await offerWebAuthnClickRetry(null, "m", "r", () => "x"), null);
 });
+
+test("click retry: closing the modal aborts the pending WebAuthn prompt", async () => {
+  const host = new FakeHost();
+  const mo = fakeObserverClass();
+  let signal;
+  let rejectGet;
+  const p = offerWebAuthnClickRetry(
+    host,
+    "msg",
+    "Verify",
+    (sig) => {
+      signal = sig;
+      return new Promise((_, rej) => {
+        rejectGet = rej;
+        sig.addEventListener("abort", () => rej(domErr("AbortError")));
+      });
+    },
+    { MutationObserver: mo.FakeMO }
+  );
+  host.go.click();
+  assert.ok(signal instanceof AbortSignal, "run() gets an AbortSignal");
+  assert.equal(signal.aborted, false);
+  host.isConnected = false;
+  mo.fire();
+  assert.equal(await p, null);
+  assert.equal(signal.aborted, true, "the prompt was aborted when the modal closed");
+  await tick();
+  assert.equal(host.innerHTML, "");
+  void rejectGet;
+});
+
+test("click retry: Cancel aborts an in-flight prompt; success and failed attempts do not abort", async () => {
+  const host = new FakeHost();
+  let signal;
+  const p = offerWebAuthnClickRetry(host, "msg", "Verify", (sig) => {
+    signal = sig;
+    return new Promise(() => {});
+  });
+  host.go.click();
+  host.cancel.click();
+  assert.equal(await p, null);
+  assert.equal(signal.aborted, true);
+
+  const host2 = new FakeHost();
+  const signals = [];
+  const results = [Promise.reject(domErr("NotAllowedError")), Promise.resolve("ok")];
+  results[0].catch(() => {});
+  let n = 0;
+  const p2 = offerWebAuthnClickRetry(host2, "msg", "Verify", (sig) => {
+    signals.push(sig);
+    return results[n++];
+  });
+  host2.go.click();
+  await tick();
+  host2.go.click();
+  assert.equal(await p2, "ok");
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1], "each attempt gets its own signal");
+  assert.equal(signals[0].aborted, false);
+  assert.equal(signals[1].aborted, false);
+});

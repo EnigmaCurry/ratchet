@@ -55,7 +55,10 @@ export function isWebAuthnRetryableError(err) {
 // refused, cancelled or times out again keeps the control so the user can click
 // once more; any other error rejects. Resolves null on Cancel, or when host is
 // removed from the document (e.g. the Security modal was closed), so a caller
-// awaiting it never hangs.
+// awaiting it never hangs. run(signal) gets an AbortSignal to pass to
+// navigator.credentials.get(); it is aborted when the control settles some
+// other way (Cancel, or the modal closing), so the browser's WebAuthn prompt
+// closes with it instead of staying open.
 export function offerWebAuthnClickRetry(host, message, retryLabel, run, opts = {}) {
   return new Promise((resolve, reject) => {
     if (!host) {
@@ -65,10 +68,16 @@ export function offerWebAuthnClickRetry(host, message, retryLabel, run, opts = {
     let settled = false;
     let inflight = false;
     let observer = null;
+    let attempt = null; // AbortController of the in-flight run()
+    const AC = opts.AbortController || globalThis.AbortController;
     const settle = (fn, value) => {
       if (settled) return;
       settled = true;
       if (observer) observer.disconnect();
+      if (attempt) {
+        attempt.abort();
+        attempt = null;
+      }
       host.innerHTML = "";
       fn(value);
     };
@@ -87,6 +96,7 @@ export function offerWebAuthnClickRetry(host, message, retryLabel, run, opts = {
       const cancel = host.querySelector('[data-webauthn-retry="cancel"]');
       const retryFailed = (err) => {
         inflight = false;
+        attempt = null;
         if (settled) return;
         if (isWebAuthnRetryableError(err)) {
           render("The prompt was cancelled or timed out. Click the button to try again.");
@@ -100,15 +110,17 @@ export function offerWebAuthnClickRetry(host, message, retryLabel, run, opts = {
         if (settled || inflight) return;
         inflight = true;
         go.disabled = true;
+        attempt = AC ? new AC() : null;
         let p;
         try {
-          p = run(); // must start inside this click handler
+          p = run(attempt ? attempt.signal : undefined); // must start inside this click handler
         } catch (err) {
           retryFailed(err);
           return;
         }
         Promise.resolve(p).then((value) => {
           inflight = false;
+          attempt = null;
           settle(resolve, value);
         }, retryFailed);
       });
