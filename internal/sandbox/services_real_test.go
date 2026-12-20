@@ -473,86 +473,41 @@ name = "ticker"
 command = "while true; do sleep 0.2; done"
 `)
 
-	// Record every exec: container, when it ran, how it ended, and its
-	// script's first line. One still running has a zero end.
-	type execRec struct {
-		cid        string
-		start, end time.Time
-		code       int
-		err        error
-		script     string
-	}
-	var mu sync.Mutex
-	var recs []*execRec
+	// Record every exec; a request's own are tagged through its context.
+	var xl execLog
 	base := cliExec(rt)
-	counted := func(ctx context.Context, cid string, cfg ExecConfig) (string, string, int, error) {
-		sc := cfg.Cmd[len(cfg.Cmd)-1]
-		if i := strings.IndexByte(sc, '\n'); i >= 0 {
-			sc = sc[:i]
-		}
-		r := &execRec{cid: cid, start: time.Now(), script: sc}
-		mu.Lock()
-		recs = append(recs, r)
-		mu.Unlock()
-		so, se, code, err := base(ctx, cid, cfg)
-		mu.Lock()
-		r.end, r.code, r.err = time.Now(), code, err
-		mu.Unlock()
-		return so, se, code, err
-	}
-	// execsOf returns copies of cid's execs overlapping [from, to], the
-	// running ones ending at to.
-	execsOf := func(cid string, from, to time.Time) []execRec {
-		mu.Lock()
-		defer mu.Unlock()
-		var out []execRec
-		for _, r := range recs {
-			c := *r
-			if c.end.IsZero() {
-				c.end = to
-			}
-			if c.cid == cid && c.end.After(from) && c.start.Before(to) {
-				out = append(out, c)
-			}
-		}
-		return out
-	}
-	// idle returns the longest stretch of [from, to] in which cid ran no
-	// exec, and the time covered by its execs.
-	idle := func(cid string, from, to time.Time) (longest, covered time.Duration) {
-		rs := execsOf(cid, from, to)
-		sort.Slice(rs, func(i, j int) bool { return rs[i].start.Before(rs[j].start) })
-		at := from
-		for _, r := range rs {
-			s, e := r.start, r.end
-			if s.Before(at) {
-				s = at
-			}
-			if e.After(to) {
-				e = to
-			}
-			if s.After(at) {
-				longest = max(longest, s.Sub(at))
-			}
-			if e.After(at) {
-				covered += e.Sub(s)
-				at = e
-			}
-		}
-		longest = max(longest, to.Sub(at))
-		return longest, covered
-	}
-	// A request runs its own exec(s), after waiting at most for the Pod's
-	// in-flight ones; anything beyond A's exec time is a stall.
+	execsOf := func(cid string, from, to time.Time) []execRec { return xl.execs(from, to, onCtr(cid)) }
+	// A request's time must be its own execs', after waiting at most for A's
+	// execs that ran before its first one (the Pod's lock, held by the
+	// supervision loop). Execs the loop runs once the request's own are under
+	// way do not count, so they cannot hide a stall; anything else beyond the
+	// slack is one.
 	const stallSlack = time.Second
-	assertNoStall := func(what string, start, end time.Time) {
+	assertNoStall := func(what, tag string, start, end time.Time) {
 		t.Helper()
-		_, covered := idle(ctrA, start, end)
+		own := xl.execs(start, end, withTag(tag))
+		first := end
+		for _, r := range own {
+			if r.start.Before(first) {
+				first = r.start
+			}
+		}
+		cover := own
+		for _, r := range execsOf(ctrA, start, first) {
+			if r.tag == tag {
+				continue
+			}
+			if r.end.After(first) {
+				r.end = first
+			}
+			cover = append(cover, r)
+		}
+		_, covered := span(cover, start, end)
 		if d := end.Sub(start); d-covered > stallSlack {
-			t.Fatalf("%s took %v, of which only %v in A's execs", what, d, covered)
+			t.Fatalf("%s took %v, of which only %v in its own execs and those it waited on", what, d, covered)
 		}
 	}
-	sv := newServiceSupervisor(execSvcRuntime{exec: counted})
+	sv := newServiceSupervisor(execSvcRuntime{exec: xl.wrap(base)})
 	podA := model.Pod{ID: "hostile", Slug: "hostile"}
 	podB := model.Pod{ID: "calm", Slug: "calm"}
 	sv.running = func(_ context.Context, p model.Pod) (string, error) {
@@ -646,20 +601,20 @@ touch /workspace/burst`); code != 0 {
 	// The tail refuses it before opening it (code 3, an empty log); one
 	// that blocked would be KILLed (137) and fail.
 	start := time.Now()
-	if out, err := sv.Logs(ctx, podA, "chatty", 10); err != nil || out != "" {
+	if out, err := sv.Logs(withReqTag(ctx, "logs"), podA, "chatty", 10); err != nil || out != "" {
 		t.Fatalf("logs on a FIFO: %q, %v", out, err)
 	}
 	end := time.Now()
-	if rs := execsOf(ctrA, start, end); !slices.ContainsFunc(rs, func(r execRec) bool {
+	if rs := xl.execs(start, end, withTag("logs")); !slices.ContainsFunc(rs, func(r execRec) bool {
 		return strings.HasPrefix(r.script, "case \"$RATCHET_SVC_NAME\"") && r.code == 3 && r.err == nil
 	}) {
 		t.Fatalf("logs on a FIFO: no refusing tail among %+v", rs)
 	}
-	assertNoStall("logs on a FIFO", start, end)
+	assertNoStall("logs on a FIFO", "logs", start, end)
 
 	// The services file replaced by a FIFO, then by a symlink to one: reload
 	// refuses it quickly and changes nothing.
-	for _, trap := range []string{
+	for i, trap := range []string{
 		`f=/workspace/etc/services.toml; rm -f $f && mkfifo $f`,
 		`f=/workspace/etc/services.toml; rm -f $f && ln -s /tmp/fifo $f`,
 		`f=/workspace/etc/services.toml; rm -f $f && ln -s /dev/zero $f`,
@@ -669,13 +624,14 @@ touch /workspace/burst`); code != 0 {
 		}
 		// "not a regular file" is the refusal before the read; a read that
 		// blocked would be KILLed and report "timed out".
+		tag := fmt.Sprintf("reload-%d", i)
 		start := time.Now()
-		_, err := sv.Reload(ctx, podA)
+		_, err := sv.Reload(withReqTag(ctx, tag), podA)
 		end := time.Now()
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("reload with %q: %v", trap, err)
 		}
-		assertNoStall(fmt.Sprintf("reload with %q", trap), start, end)
+		assertNoStall(fmt.Sprintf("reload with %q", trap), tag, start, end)
 	}
 	if s := status(podA, "chatty"); s.State != podsvc.StateRunning {
 		t.Fatalf("chatty after bad reloads: %+v", s)
@@ -686,7 +642,7 @@ touch /workspace/burst`); code != 0 {
 	// interval (plus a supervision tick and slack) without an exec of its
 	// own, however long each exec took on this host.
 	t1 := time.Now()
-	gap, _ := idle(ctrB, t0, t1)
+	gap, _ := span(execsOf(ctrB, t0, t1), t0, t1)
 	bn := len(execsOf(ctrB, t0, t1))
 	if limit := svcPollEvery + 250*time.Millisecond + stallSlack; gap > limit {
 		t.Fatalf("B went %v without an exec (%d execs in %v), want at most %v", gap, bn, t1.Sub(t0), limit)
