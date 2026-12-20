@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // atomicWritePrefix returns the argv prefix (none for the host's sh, a
@@ -283,24 +285,33 @@ func TestAtomicWriteScript(t *testing.T) {
 			// temporary name would not fit (#115 L1): new, rewritten with
 			// the mode kept, a short write refused; nothing left behind
 			// (the deferred check walks ws).
-			for _, n := range []int{250, 255} {
-				name := strings.Repeat("l", n-4) + ".txt"
+			// Multibyte names too (#115 review): 120 x "é" (240 bytes) and
+			// 85 x "€" (255 bytes) are short in characters, so a script that
+			// counted characters (${#b}, as busybox does for UTF-8) would
+			// pick the descriptive temporary name and pass NAME_MAX.
+			for _, name := range []string{
+				strings.Repeat("l", 246) + ".txt",
+				strings.Repeat("l", 251) + ".txt",
+				strings.Repeat("é", 120),
+				strings.Repeat("€", 85),
+			} {
+				n := fmt.Sprintf("%d-byte/%d-char", len(name), utf8.RuneCountInString(name))
 				lp := filepath.Join(ws, name)
 				if err := write(lp, "one", 3); err != nil {
-					t.Fatalf("%d-byte name: new file failed", n)
+					t.Fatalf("%s name: new file failed", n)
 				}
 				os.Chmod(lp, 0o750)
 				if err := write(lp, "two!", 4); err != nil {
-					t.Fatalf("%d-byte name: rewrite failed", n)
+					t.Fatalf("%s name: rewrite failed", n)
 				}
 				if got := readOrEmpty(lp); got != "two!" {
-					t.Fatalf("%d-byte name = %q", n, got)
+					t.Fatalf("%s name = %q", n, got)
 				}
 				if fi, _ := os.Stat(lp); fi.Mode().Perm() != 0o750 {
-					t.Errorf("%d-byte name: mode %v", n, fi.Mode().Perm())
+					t.Errorf("%s name: mode %v", n, fi.Mode().Perm())
 				}
 				if err := write(lp, "cut", 99); err == nil || readOrEmpty(lp) != "two!" {
-					t.Errorf("%d-byte name: short write: err %v, content %q", n, err, readOrEmpty(lp))
+					t.Errorf("%s name: short write: err %v, content %q", n, err, readOrEmpty(lp))
 				}
 			}
 
