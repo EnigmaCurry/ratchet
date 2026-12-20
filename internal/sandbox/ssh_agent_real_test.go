@@ -102,7 +102,7 @@ func TestPodSSHAgentRealPersistsAcrossExecs(t *testing.T) {
 
 	// An agent that died leaves a stale socket: the next call starts a fresh,
 	// empty one on the same path.
-	b.mustSh(`kill $(for f in /proc/[0-9]*/comm; do [ "$(cat "$f")" = ssh-agent ] && basename "${f%/comm}"; done); sleep 0.2; test -S ` + podSSHAgentSock + ` || touch ` + podSSHAgentSock)
+	b.mustSh(`kill $(for f in /proc/[0-9]*/comm; do [ "$(cat "$f" 2>/dev/null)" = ssh-agent ] && basename "${f%/comm}"; done); sleep 0.2; test -S ` + podSSHAgentSock + ` || touch ` + podSSHAgentSock)
 	out, code := b.sh(sshAgentScript + `; ssh-add -l`)
 	if code != 1 {
 		t.Fatalf("ssh-add -l after restart: exit %d, want 1 (agent up, no keys): %s", code, out)
@@ -128,7 +128,7 @@ func TestPodSSHAgentRealRefusesSymlinkDir(t *testing.T) {
 // agentPIDs lists the PIDs of the Pod's own agent (exact command line).
 func agentPIDs(b *tmuxBox) []string {
 	b.t.Helper()
-	out := b.mustSh(`for p in /proc/[0-9]*; do [ "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" = "ssh-agent -a ` + podSSHAgentSock + ` " ] && echo "${p#/proc/}"; done; true`)
+	out := b.mustSh(`for p in /proc/[0-9]*; do [ "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" = "ssh-agent -a ` + podSSHAgentSock + ` " ] && echo "${p#/proc/}"; done; true`)
 	return strings.Fields(out)
 }
 
@@ -172,7 +172,7 @@ func TestPodSSHAgentRealKillGuard(t *testing.T) {
 	if got := agentPIDs(b); len(got) != 1 || got[0] != pids[0] {
 		t.Fatalf("Pod's agent gone after refused kill: %v", got)
 	}
-	user := b.mustSh(`ssh-agent -a /tmp/mine.sock >/dev/null; sleep 0.2; for p in /proc/[0-9]*; do [ "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" = "ssh-agent -a /tmp/mine.sock " ] && echo "${p#/proc/}"; done`)
+	user := b.mustSh(`ssh-agent -a /tmp/mine.sock >/dev/null; sleep 0.2; for p in /proc/[0-9]*; do [ "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" = "ssh-agent -a /tmp/mine.sock " ] && echo "${p#/proc/}"; done; true`)
 	upid, err := strconv.Atoi(user)
 	if err != nil {
 		t.Fatalf("user agent pid %q: %v", user, err)
