@@ -228,14 +228,11 @@ func acquireShaderSlot(ctx context.Context, ps *podState) (release func(), err e
 // renderShaderInContainer runs shaderRenderScript in containerID with page on
 // stdin and returns its stdout (at most maxOutput bytes).
 func renderShaderInContainer(ctx context.Context, docker *DockerClient, containerID string, page []byte, secs, maxOutput int) ([]byte, error) {
-	execID, err := docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Env:          []string{"PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser"},
-		Cmd:          shaderRenderCmd(secs),
-	})
+	}, []string{"PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser"}, shaderRenderCmd(secs)...))
 	if err != nil {
 		return nil, err
 	}

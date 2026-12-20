@@ -390,13 +390,10 @@ func (m *SandboxManager) KillPodTerminalView(ctx context.Context, pod model.Pod,
 	}
 	ctx, cancel := context.WithTimeout(ctx, terminalViewKillTimeout)
 	defer cancel()
-	_, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+	_, stderr, code, err := m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Env:          []string{terminalViewEnv + "=" + view},
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", killTerminalViewScript},
-	}, false)
+	}, []string{terminalViewEnv + "=" + view}, "sh", "-c", killTerminalViewScript), false)
 	if err != nil {
 		return false, err
 	}

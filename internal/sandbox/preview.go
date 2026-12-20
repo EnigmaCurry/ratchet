@@ -140,18 +140,14 @@ func (m *SandboxManager) DialPodPort(ctx context.Context, pod model.Pod, port in
 // dialContainerPort starts the relay exec in containerID and waits for it to
 // report whether it connected to the port.
 func (m *SandboxManager) dialContainerPort(ctx context.Context, containerID, name string, port int) (net.Conn, error) {
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		Tty:          false,
-		User:         sandboxUserSpec,
-		Env: []string{
-			"RATCHET_PREVIEW_PORT=" + strconv.Itoa(port),
-			"RATCHET_PREVIEW_RELAY=" + podPortRelayPython,
-		},
-		Cmd: []string{"sh", "-c", podPortRelayScript},
-	})
+	}, []string{
+		"RATCHET_PREVIEW_PORT=" + strconv.Itoa(port),
+		"RATCHET_PREVIEW_RELAY=" + podPortRelayPython,
+	}, "sh", "-c", podPortRelayScript))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrPodNotRunning
@@ -310,14 +306,11 @@ func (m *SandboxManager) StartPodHelper(ctx context.Context, pod model.Pod, prog
 	if containerID == "" {
 		return nil, ErrPodNotRunning
 	}
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Env:          append([]string{"RATCHET_POD_HELPER=" + program}, env...),
-		Cmd:          []string{"python3", "-c", podHelperLoader, PodHelperMarker},
-	})
+	}, append([]string{"RATCHET_POD_HELPER=" + program}, env...), "python3", "-c", podHelperLoader, PodHelperMarker))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrPodNotRunning

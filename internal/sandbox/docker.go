@@ -93,6 +93,7 @@ type ContainerInspect struct {
 		Hostname string            `json:"Hostname"`
 		User     string            `json:"User"`
 		Labels   map[string]string `json:"Labels"`
+		Env      []string          `json:"Env"`
 	} `json:"Config"`
 	HostConfig struct {
 		NetworkMode    string   `json:"NetworkMode"`

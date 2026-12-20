@@ -1319,11 +1319,12 @@ func (m *SandboxManager) killLocked(ctx context.Context, ps *podState, pod model
 		return fmt.Errorf("sandbox: no pid for %s", procID)
 	}
 	cmd := fmt.Sprintf("kill -TERM -%d 2>/dev/null || kill -TERM %d 2>/dev/null", pid, pid)
-	_, _, _, err = m.execInContainer(ctx, ps.containerID, ExecConfig{
+	kctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	_, _, _, err = m.execInContainer(kctx, ps.containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"sh", "-c", cmd},
-	}, false)
+	}, nil, "sh", "-c", cmd), false)
 	return err
 }
 
@@ -1517,11 +1518,12 @@ func (m *SandboxManager) ListWorkspaceDir(ctx context.Context, pod model.Pod, di
 }
 
 func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, containerID, clean string) ([]model.WorkspaceEntry, error) {
-	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+	ctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	stdout, stderr, code, err := m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"python3", "-c", workspaceListPy, clean},
-	}, false)
+	}, nil, "python3", "-c", workspaceListPy, clean), false)
 	if code == 44 {
 		return nil, fmt.Errorf("sandbox: directory %s: %w: %w", clean, model.ErrWorkspaceNotFound, os.ErrNotExist)
 	}
@@ -1535,11 +1537,10 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 	}
 	if err != nil || code != 0 {
 		// python3 unavailable (or script failed): fall back to POSIX sh + stat.
-		stdout, stderr, code, err = m.execInContainer(ctx, containerID, ExecConfig{
+		stdout, stderr, code, err = m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 			AttachStdout: true,
 			AttachStderr: true,
-			Cmd:          []string{"sh", "-c", workspaceListSh, "sh", clean},
-		}, false)
+		}, nil, "sh", "-c", workspaceListSh, "sh", clean), false)
 		if code == 44 {
 			return nil, fmt.Errorf("sandbox: directory %s: %w: %w", clean, model.ErrWorkspaceNotFound, os.ErrNotExist)
 		}
@@ -1596,8 +1597,8 @@ func sortWorkspaceEntries(entries []model.WorkspaceEntry) {
 // (podBinariesSh) whenever python3 is available in the sandbox image.
 const podBinariesPy = `import os, json, shutil, subprocess, sys
 
-path = os.environ.get("PATH", "")
-mise_data = os.environ.get("MISE_DATA_DIR", "/workspace/home/.local/share/mise")
+path = os.environ.get("RATCHET_SCAN_PATH", os.environ.get("PATH", ""))
+mise_data = os.environ.get("MISE_DATA_DIR") or "/workspace/home/.local/share/mise"
 
 def collect_bins(root):
     bins = {}
@@ -1717,7 +1718,7 @@ json.dump({"path": path, "mise_data_dir": mise_data, "path_dirs": path_dirs, "bi
 
 // podBinariesSh is the POSIX sh + stat fallback emitted when python3 is missing.
 // It scans the same PATH entries (best effort) but reports no mise tools.
-const podBinariesSh = `PATHVAR=${PATH:-}
+const podBinariesSh = `PATHVAR=${RATCHET_SCAN_PATH-${PATH:-}}
 esc() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
@@ -1786,6 +1787,25 @@ PYEOF
 exit $?
 fi
 ` + podBinariesSh
+
+// podScanEnv returns the PATH and MISE_DATA_DIR the binaries scan lists: the
+// container's (its Config.Env: the image's ENV and containerEnv), each
+// overridden by the Pod's own Env.
+func podScanEnv(containerEnv, podEnv []string) (path, miseData string) {
+	for _, list := range [][]string{containerEnv, podEnv} {
+		for _, kv := range list {
+			if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+				path = v
+			} else if v, ok := strings.CutPrefix(kv, "MISE_DATA_DIR="); ok {
+				miseData = v
+			}
+		}
+	}
+	if miseData == "" {
+		miseData = "/workspace/home/.local/share/mise"
+	}
+	return path, miseData
+}
 
 // rawPodBinariesScan is the raw JSON emitted by podBinariesCmd.
 type rawPodBinariesScan struct {
@@ -1875,13 +1895,15 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 	scanCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	stdout, stderr, code, err := m.execInContainer(scanCtx, insp.ID, ExecConfig{
+	// The scan lists the Pod's own PATH, but runs with a clean env and the
+	// fixed PATH (cleanUserExec): the PATH and mise data dir to scan are
+	// handed over as RATCHET_SCAN_PATH and MISE_DATA_DIR.
+	scanPath, miseData := podScanEnv(insp.Config.Env, podEnv(pod))
+	stdout, stderr, code, err := m.execInContainer(scanCtx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
-		Env:          podEnv(pod),
-		Cmd:          []string{"sh", "-c", podBinariesCmd},
-	}, false)
+	}, []string{"RATCHET_SCAN_PATH=" + scanPath, "MISE_DATA_DIR=" + miseData}, "sh", "-c", podBinariesCmd), false)
 	if err != nil {
 		return model.PodBinariesResponse{}, err
 	}
@@ -2204,12 +2226,10 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 		return err
 	}
 
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", exportWorkspace7zScript},
-	})
+	}, nil, "sh", "-c", exportWorkspace7zScript))
 	if err != nil {
 		return err
 	}
@@ -2282,13 +2302,11 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return err
 	}
 
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", importWorkspace7zScript},
-	})
+	}, nil, "sh", "-c", importWorkspace7zScript))
 	if err != nil {
 		return err
 	}
@@ -2499,12 +2517,12 @@ func (m *SandboxManager) InspectSecretTarget(ctx context.Context, pod model.Pod,
 	if err != nil {
 		return model.SecretTargetInfo{}, err
 	}
-	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+	ictx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	stdout, stderr, code, err := m.execInContainer(ictx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", inspectSecretTargetScript, "sh", clean},
-	}, false)
+	}, nil, "sh", "-c", inspectSecretTargetScript, "sh", clean), false)
 	if err != nil {
 		return model.SecretTargetInfo{}, err
 	}
@@ -2574,13 +2592,11 @@ func (m *SandboxManager) WriteSecretBytes(ctx context.Context, pod model.Pod, pa
 	m.touchPod(pod)
 	unlock()
 
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: false,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", writeSecretFileScript, "sh", clean},
-	})
+	}, nil, "sh", "-c", writeSecretFileScript, "sh", clean))
 	if err != nil {
 		return err
 	}
@@ -2641,13 +2657,11 @@ func (m *SandboxManager) WriteWorkspaceFile(ctx context.Context, pod model.Pod, 
 	m.touchPod(pod)
 	unlock()
 
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: false,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", writeWorkspaceFileScript, "sh", clean},
-	})
+	}, nil, "sh", "-c", writeWorkspaceFileScript, "sh", clean))
 	if err != nil {
 		return 0, err
 	}
@@ -3374,11 +3388,12 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 
 	var procs []model.ProcessInfo
 	pidToProc := map[int]string{}
-	stdout, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+	topCtx, topCancel := context.WithTimeout(ctx, serverExecTimeout)
+	stdout, _, code, err := m.execInContainer(topCtx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"bash", "-c", procTopScript},
-	}, false)
+	}, nil, "bash", "-c", procTopScript), false)
+	topCancel()
 	if err == nil && code == 0 {
 		procs, pidToProc = parseProcTopOutput(stdout, now, ps.lastMemLimit, ps)
 	}
@@ -3876,11 +3891,12 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 	}
 
 	script := killPodPIDScript(pid, sig)
-	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+	kctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	_, stderr, code, err := m.execInContainer(kctx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"sh", "-c", script},
-	}, false)
+	}, nil, "sh", "-c", script), false)
 	if err != nil {
 		return err
 	}
@@ -4311,11 +4327,12 @@ func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (
 	ps.containerID = insp.ID
 	ps.mu.Unlock()
 
-	_, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+	tctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	_, _, code, err := m.execInContainer(tctx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"sh", "-c", `tmux -S ` + webTermTmuxSocket + ` has-session -t main 2>/dev/null`},
-	}, false)
+	}, nil, "sh", "-c", `tmux -S `+webTermTmuxSocket+` has-session -t main 2>/dev/null`), false)
 	if err != nil {
 		return false, err
 	}
@@ -4459,11 +4476,12 @@ func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (in
 	ps.containerID = insp.ID
 	ps.mu.Unlock()
 
-	stdout, _, _, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+	sctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	stdout, _, _, err := m.execInContainer(sctx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"sh", "-c", stopTmuxScript},
-	}, false)
+	}, nil, "sh", "-c", stopTmuxScript), false)
 	if err != nil {
 		_, _ = m.PublishPodStatus(context.Background(), pod)
 		return 0, err
@@ -4484,11 +4502,12 @@ const botRenameScript = `if [ -d "/workspace/bots/$1" ] && [ ! -e "/workspace/bo
 // renameBotWorkspaceLocked executes the safe mv command in a running container.
 // Caller must hold ps.mu.
 func (m *SandboxManager) renameBotWorkspaceLocked(ctx context.Context, containerID, oldName, newName string) error {
-	_, _, _, err := m.execInContainer(ctx, containerID, ExecConfig{
+	ctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	_, _, _, err := m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          []string{"sh", "-c", botRenameScript, "sh", oldName, newName},
-	}, false)
+	}, nil, "sh", "-c", botRenameScript, "sh", oldName, newName), false)
 	return err
 }
 

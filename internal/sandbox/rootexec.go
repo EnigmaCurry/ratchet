@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // rootExecPath is the only PATH of a command Ratchet runs as root.
@@ -77,6 +78,37 @@ var userExecEnv = func() []string {
 	}
 	return env
 }()
+
+// serverExecTimeout bounds a short server-side exec (a listing, a stat, a
+// kill, a top scan) beyond the caller's own ctx, some of them under ps.mu.
+// A variable so tests can shorten it.
+var serverExecTimeout = 30 * time.Second
+
+// workspaceOpTimeout bounds one workspace op's exec (runWorkspaceOp, under
+// ps.mu) beyond the caller's ctx; large copies legitimately take a while.
+var workspaceOpTimeout = 10 * time.Minute
+
+// cleanUserExec makes ec run argv as the sandbox user through
+// `/usr/bin/env -i PATH=<rootExecPath> HOME=/workspace/home [env...] argv...`
+// (backlog #118): a server-side command (a listing, a workspace op, a top
+// scan, a tmux stop...) whose argv[0] is a bare interpreter name (sh, bash,
+// python3, tmux) found through the container's PATH, which starts with the
+// bot's own ~/.local/bin, ran a planted program in its place, one that could
+// hold the Pod's lock for the caller's whole ctx. Under env -i, argv[0]
+// resolves through the fixed PATH only (the system directories), and no
+// inherited variable (the Pod's Env, the image's ENV: LD_*, BASH_ENV, ENV,
+// PYTHONSTARTUP, PYTHONPATH...) reaches it; env (a NAME=VALUE list, which
+// may override HOME) is all the command gets besides PATH and HOME. ec.Env
+// is userExecEnv, for /usr/bin/env itself. ec's other fields (Attach*,
+// WorkingDir, Tty) are kept. Never use it for the bot's own commands
+// (RunBash's command, terminals, services), which keep the user's env.
+func cleanUserExec(ec ExecConfig, env []string, argv ...string) ExecConfig {
+	cmd := append([]string{"/usr/bin/env", "-i", rootExecPath, sandboxHomeEnv}, env...)
+	ec.User = sandboxUserSpec
+	ec.Env = append([]string(nil), userExecEnv...)
+	ec.Cmd = append(cmd, argv...)
+	return ec
+}
 
 // cleanShellExec builds rootShellExec and userShellExec execs.
 func cleanShellExec(user, home string, execEnv []string, script string, args ...string) ExecConfig {

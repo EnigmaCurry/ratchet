@@ -76,9 +76,15 @@ type fakeProc struct {
 type fakeExec struct {
 	id        string
 	container *fakeContainer
-	cfg       ExecConfig
-	running   bool
-	exitCode  int
+	// cfg is the exec as created, except that a cleanUserExec command
+	// (/usr/bin/env -i NAME=VALUE... prog args, prog a bare name) is
+	// unwrapped: Cmd is prog args and the assignments follow Env, so the
+	// fake's handlers and the tests' matchers see the program it runs. raw
+	// is the exec as created.
+	cfg      ExecConfig
+	raw      ExecConfig
+	running  bool
+	exitCode int
 }
 
 type fakeDocker struct {
@@ -127,6 +133,8 @@ type fakeDocker struct {
 	// remove request, with the container's name (or the name asked for, when
 	// no such container exists).
 	removeHook func(name string)
+	// rawExecs lists every exec as created (before unwrapCleanExec).
+	rawExecs []ExecConfig
 
 	statsCPUTotal  uint64
 	statsCPUSys    uint64
@@ -1035,25 +1043,48 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 	}
 	id := fmt.Sprintf("eid-%d", f.nextEID)
 	f.nextEID++
+	raw := ExecConfig{
+		AttachStdout: body.AttachStdout,
+		AttachStderr: body.AttachStderr,
+		AttachStdin:  body.AttachStdin,
+		Tty:          body.Tty,
+		Env:          body.Env,
+		WorkingDir:   body.WorkingDir,
+		Cmd:          body.Cmd,
+		User:         body.User,
+	}
 	ex := &fakeExec{
 		id:        id,
 		container: c,
-		cfg: ExecConfig{
-			AttachStdout: body.AttachStdout,
-			AttachStderr: body.AttachStderr,
-			AttachStdin:  body.AttachStdin,
-			Tty:          body.Tty,
-			Env:          body.Env,
-			WorkingDir:   body.WorkingDir,
-			Cmd:          body.Cmd,
-			User:         body.User,
-		},
-		running: true,
+		cfg:       unwrapCleanExec(raw),
+		raw:       raw,
+		running:   true,
 	}
 	f.execs[id] = ex
+	f.rawExecs = append(f.rawExecs, raw)
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusCreated)
 	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
+}
+
+// unwrapCleanExec returns cfg with a cleanUserExec command unwrapped (see
+// fakeExec.cfg); other execs (cleanShellExec's /bin/sh, rootShellExec) are
+// returned as they are.
+func unwrapCleanExec(cfg ExecConfig) ExecConfig {
+	if len(cfg.Cmd) < 3 || cfg.Cmd[0] != "/usr/bin/env" || cfg.Cmd[1] != "-i" {
+		return cfg
+	}
+	i := 2
+	for i < len(cfg.Cmd) && strings.Contains(cfg.Cmd[i], "=") {
+		i++
+	}
+	if i >= len(cfg.Cmd) || strings.Contains(cfg.Cmd[i], "/") {
+		return cfg
+	}
+	out := cfg
+	out.Env = append(append([]string(nil), cfg.Env...), cfg.Cmd[2:i]...)
+	out.Cmd = append([]string(nil), cfg.Cmd[i:]...)
+	return out
 }
 
 func (f *fakeDocker) handleExec(w http.ResponseWriter, r *http.Request, segs []string) {

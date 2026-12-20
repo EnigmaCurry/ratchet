@@ -463,21 +463,17 @@ func (m *SandboxManager) EnsurePodCDP(ctx context.Context, pod model.Pod, wake b
 		}
 	}
 
-	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+	stdout, stderr, code, err := m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Tty:          false,
-		User:         sandboxUserSpec,
-		Env: []string{
-			"HOME=/tmp/ratchet-cdp-home",
-			"XDG_CONFIG_HOME=/tmp/ratchet-cdp-home/.config",
-			"XDG_CACHE_HOME=/tmp/ratchet-cdp-home/.cache",
-			"PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser",
-			"RATCHET_CDP_PORT=0",
-			"RATCHET_CDP_DISCOVERY_PATH=" + podCDPDiscoveryPath,
-		},
-		Cmd: []string{"sh", "-c", ensurePodCDPScript},
-	}, false)
+	}, []string{
+		"HOME=/tmp/ratchet-cdp-home",
+		"XDG_CONFIG_HOME=/tmp/ratchet-cdp-home/.config",
+		"XDG_CACHE_HOME=/tmp/ratchet-cdp-home/.cache",
+		"PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser",
+		"RATCHET_CDP_PORT=0",
+		"RATCHET_CDP_DISCOVERY_PATH=" + podCDPDiscoveryPath,
+	}, "sh", "-c", ensurePodCDPScript), false)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return 0, ErrPodNotRunning
@@ -547,16 +543,10 @@ func (m *SandboxManager) StopPodCDP(ctx context.Context, pod model.Pod) error {
 		return nil
 	}
 
-	_, _, _, err = m.execInContainer(ctx, containerID, ExecConfig{
+	_, _, _, err = m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Tty:          false,
-		User:         sandboxUserSpec,
-		Env: []string{
-			"RATCHET_CDP_DISCOVERY_PATH=" + podCDPDiscoveryPath,
-		},
-		Cmd: []string{"sh", "-c", stopPodCDPScript},
-	}, false)
+	}, []string{"RATCHET_CDP_DISCOVERY_PATH=" + podCDPDiscoveryPath}, "sh", "-c", stopPodCDPScript), false)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}

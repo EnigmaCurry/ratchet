@@ -413,13 +413,15 @@ func (m *SandboxManager) runWorkspaceOp(ctx context.Context, pod model.Pod, payl
 	}
 	m.touchPod(pod)
 
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	// A backstop beyond the caller's ctx (the op runs under ps.mu); large
+	// copies legitimately take a while.
+	ctx, cancel := context.WithTimeout(ctx, workspaceOpTimeout)
+	defer cancel()
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"python3", "-c", workspaceOpsPy},
-	})
+	}, nil, "python3", "-c", workspaceOpsPy))
 	if err != nil {
 		return err
 	}

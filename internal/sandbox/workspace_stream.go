@@ -191,12 +191,12 @@ func (m *SandboxManager) StatWorkspaceFile(ctx context.Context, pod model.Pod, p
 	if err != nil {
 		return model.WorkspaceFileStat{}, err
 	}
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	ctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
+	defer cancel()
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"python3", "-c", workspaceStreamPy, "stat", workspaceDir, clean},
-	})
+	}, nil, "python3", "-c", workspaceStreamPy, "stat", workspaceDir, clean))
 	if err != nil {
 		return model.WorkspaceFileStat{}, err
 	}
@@ -234,13 +234,11 @@ func (m *SandboxManager) OpenWorkspaceFileRange(ctx context.Context, pod model.P
 		return nil, err
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
-	execID, err := m.docker.CreateExec(streamCtx, containerID, ExecConfig{
+	execID, err := m.docker.CreateExec(streamCtx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd: []string{"python3", "-c", workspaceStreamPy, "read", workspaceDir, clean,
-			strconv.FormatInt(offset, 10), strconv.FormatInt(length, 10)},
-	})
+	}, nil, "python3", "-c", workspaceStreamPy, "read", workspaceDir, clean,
+		strconv.FormatInt(offset, 10), strconv.FormatInt(length, 10)))
 	if err != nil {
 		cancel()
 		return nil, err
