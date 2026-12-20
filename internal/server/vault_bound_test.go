@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -219,5 +220,99 @@ func TestDeleteAcrossReplacedVaultIsRefused(t *testing.T) {
 	}
 	if _, err := st.GetWebAuthnCredentialByCredID(ctx, loginOnly.credIDB64()); err != nil {
 		t.Fatal("key deleted through a grant for a replaced Vault")
+	}
+}
+
+func (h *hookStore) DeleteVaultConfigIfOrphan(ctx context.Context, user string) (bool, error) {
+	h.fire()
+	return h.Store.DeleteVaultConfigIfOrphan(ctx, user)
+}
+
+// sessionClient signs user in with a fresh session cookie.
+func sessionClient(t *testing.T, st *store.SQLiteStore, srv http.Handler, user string) fidoClient {
+	t.Helper()
+	raw, hash, _ := auth.GenerateToken()
+	now := time.Now().UTC()
+	if _, err := st.CreateAuthSession(context.Background(), model.AuthSession{
+		TokenHash: hash, User: user, CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return fidoClient{t: t, srv: srv, cookie: &http.Cookie{Name: "__Host-ratchet_session", Value: raw, Path: "/"}}
+}
+
+// effectiveVaultConfig drops an orphan Vault (no Vault key, no encrypted Pod)
+// on reads. If a Vault slot is enabled or an encrypted Pod created after its
+// Go-side check but before the drop, the drop must not happen: the store
+// re-checks both in the same statement.
+func TestOrphanVaultDropRechecksAtomically(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		race  func(t *testing.T, st *store.SQLiteStore, user, loginKeyID string)
+		vault bool // has_unlock_factors afterwards
+	}{
+		{"vault slot enabled", func(t *testing.T, st *store.SQLiteStore, user, loginKeyID string) {
+			if err := st.EnableWebAuthnCredentialVault(context.Background(), loginKeyID, user, "wrapped-slot", "salt", "pub-orphan"); err != nil {
+				t.Error(err)
+			}
+		}, true},
+		{"encrypted pod created", func(t *testing.T, st *store.SQLiteStore, user, _ string) {
+			if _, err := st.CreatePod(context.Background(), model.Pod{
+				OwnerUserID: user, CreatedBy: user, Slug: "secret", DisplayName: "Secret", Encrypted: true, AutoLockSeconds: 3600,
+			}); err != nil {
+				t.Error(err)
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, hs, srv := newHookedFidoServer(t)
+			ctx := context.Background()
+			const user = "owner"
+			login, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+				User: user, Name: "Login Key", CredentialIDB64: "cred-orphan-login", PublicKeyAlg: -7, PublicKeyB64: "pkix", CanLogin: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveVaultConfig(ctx, model.VaultConfig{
+				User: user, PublicKeyB64: "pub-orphan", PRFSaltB64: "salt", RecoverySaltB64: "rs", RecoveryWrappedKey: "rw",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c := sessionClient(t, st, srv, user)
+			fired := false
+			hs.before = func() {
+				fired = true
+				tc.race(t, st, user, login.ID)
+			}
+			c.me() // runs effectiveVaultConfig: orphan by its Go-side check
+			if !fired {
+				t.Fatal("the orphan drop was not attempted")
+			}
+			if vcfg, _ := st.GetVaultConfig(ctx, user); vcfg == nil {
+				t.Fatal("Vault dropped although it gained a Vault key or an encrypted Pod before the drop")
+			}
+			if me := c.me(); !me.VaultInitialized || me.HasUnlockFactors != tc.vault {
+				t.Fatalf("me after = %+v", me)
+			}
+		})
+	}
+}
+
+// A real orphan is still dropped on read.
+func TestOrphanVaultIsDroppedOnRead(t *testing.T) {
+	st, _, srv := newHookedFidoServer(t)
+	ctx := context.Background()
+	if err := st.SaveVaultConfig(ctx, model.VaultConfig{
+		User: "owner", PublicKeyB64: "pub-orphan", PRFSaltB64: "salt", RecoverySaltB64: "rs", RecoveryWrappedKey: "rw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := sessionClient(t, st, srv, "owner")
+	if me := c.me(); me.VaultInitialized {
+		t.Fatalf("orphan Vault reported: %+v", me)
+	}
+	if vcfg, _ := st.GetVaultConfig(ctx, "owner"); vcfg != nil {
+		t.Fatalf("orphan Vault kept: %+v", vcfg)
 	}
 }
