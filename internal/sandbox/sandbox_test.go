@@ -158,6 +158,11 @@ type fakeDocker struct {
 	// NetworkMode "bridge", named only under NetworkSettings.Networks.
 	podmanInspect bool
 
+	// removedOrder lists removed containers by name, in order;
+	// removeRefused the removals refused for a dependent container.
+	removedOrder  []string
+	removeRefused []string
+
 	// inspectCaps, when set, replaces the CapDrop and CapAdd container
 	// inspect reports (an engine whose default capability set differs).
 	inspectCaps func(c *fakeContainer) (capDrop, capAdd []string)
@@ -616,8 +621,21 @@ func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, se
 		name := segs[1]
 		f.mu.Lock()
 		if c := f.lookup(name); c != nil {
+			// Like Podman, refuse to remove a container another one has
+			// joined the PID namespace of (an encrypted Pod's crypt helper),
+			// even with force=true.
+			for _, o := range f.containers {
+				if o != c && (o.pidMode == "container:"+c.id || o.pidMode == "container:"+c.name) {
+					f.removeRefused = append(f.removeRefused, c.name)
+					f.mu.Unlock()
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = fmt.Fprintf(w, `{"message":"container %s has dependent containers which must be removed before it: %s: container already exists"}`, c.id, o.id)
+					return
+				}
+			}
 			delete(f.containers, c.name)
 			delete(f.byID, c.id)
+			f.removedOrder = append(f.removedOrder, c.name)
 		}
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)

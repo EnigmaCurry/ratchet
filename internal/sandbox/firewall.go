@@ -351,13 +351,11 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
-		if err == nil && insp != nil && insp.ID != "" {
-			_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+		var stale string
+		if err == nil && insp != nil {
+			stale = insp.ID
 		}
-		if ps.containerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-		}
-		_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
+		m.removePodContainersLocked(ctx, ps, pod, stale)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)

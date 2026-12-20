@@ -264,10 +264,7 @@ func (m *SandboxManager) fireEncryptedRefusalLocked(pod model.Pod, uerr error) {
 // sidecar) and records it as not running, leaving its volume alone. Caller
 // must hold ps.mu.
 func (m *SandboxManager) teardownPodContainersLocked(ctx context.Context, ps *podState, pod model.Pod) {
-	_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
-	if ps.containerID != "" {
-		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-	}
+	m.removePodContainersLocked(ctx, ps, pod)
 	ps.containerID = ""
 	m.removePodFirewallLocked(ctx, ps, pod)
 	m.clearRunningPod(pod)
@@ -473,10 +470,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// or run, whatever the API allowed or the database says. A container
 	// already running from it (started before the rule) is torn down.
 	if m.podImageQuarantined(pod) {
-		_ = m.docker.RemoveContainer(ctx, cname, true)
-		if ps.containerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-		}
+		m.removePodContainersLocked(ctx, ps, pod)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
@@ -505,10 +499,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if pod.Encrypted {
 		dek, err = m.getPodDEK(pod)
 		if err != nil {
-			_ = m.docker.RemoveContainer(ctx, cname, true)
-			if ps.containerID != "" {
-				_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-			}
+			m.removePodContainersLocked(ctx, ps, pod)
 			ps.containerID = ""
 			m.removePodFirewallLocked(ctx, ps, pod)
 			m.clearRunningPod(pod)
@@ -535,10 +526,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			return "", fmt.Errorf("create network: %w", err)
 		}
 	} else if netInsp.Internal != wantInternal {
-		_ = m.docker.RemoveContainer(ctx, cname, true)
-		if ps.containerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-		}
+		m.removePodContainersLocked(ctx, ps, pod)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
@@ -572,10 +560,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			return "", derr
 		}
 		if !current {
-			_ = m.docker.RemoveContainer(ctx, cname, true)
-			if ps.containerID != "" {
-				_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-			}
+			m.removePodContainersLocked(ctx, ps, pod)
 			ps.containerID = ""
 			m.clearRunningPod(pod)
 			_ = m.docker.RemoveImage(ctx, image, true)
@@ -618,7 +603,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 					m.recordRunningPod(pod)
 					return insp.ID, nil
 				}
-				_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+				m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 			}
 			ps.containerID = ""
 			m.clearRunningPod(pod)
@@ -629,7 +614,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				m.recordRunningPod(pod)
 				return insp.ID, nil
 			}
-			_ = m.docker.RemoveContainer(ctx, cname, true)
+			m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 		}
 	} else {
 		fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
@@ -646,8 +631,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
 					if lerr := m.loadPodFirewallRules(ctx, fwInsp.ID, policy); lerr != nil {
-						_ = m.docker.RemoveContainer(ctx, insp.ID, true)
-						_ = m.docker.RemoveContainer(ctx, cname, true)
+						m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 						ps.containerID = ""
 						m.removePodFirewallLocked(ctx, ps, pod)
 						m.clearRunningPod(pod)
@@ -668,7 +652,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ok {
 					return cid, nil
 				}
-				_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
+				m.removePodContainersLocked(ctx, ps, pod)
 				ps.containerID = ""
 				m.clearRunningPod(pod)
 			}
@@ -680,10 +664,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				return cid, nil
 			}
 		}
-		_ = m.docker.RemoveContainer(ctx, cname, true)
-		if ps.containerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-		}
+		m.removePodContainersLocked(ctx, ps, pod)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
@@ -798,8 +779,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		return "", fmt.Errorf("create container: %w", err)
 	}
 	if err := m.docker.StartContainer(ctx, cid); err != nil {
-		_ = m.docker.RemoveContainer(ctx, cid, true)
-		_ = m.docker.RemoveContainer(ctx, cname, true)
+		m.removePodContainersLocked(ctx, ps, pod, cid)
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("start container: %w", err)
 	}
@@ -810,8 +790,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// 5. If encrypted, initialize/mount gocryptfs piping the 256-bit DEK via stdin.
 	if pod.Encrypted {
 		if err := m.mountEncryptedWorkspace(ctx, cid, dek); err != nil {
-			_ = m.docker.RemoveContainer(ctx, cid, true)
-			_ = m.docker.RemoveContainer(ctx, cname, true)
+			m.removePodContainersLocked(ctx, ps, pod, cid)
 			ps.containerID = ""
 			m.removePodFirewallLocked(ctx, ps, pod)
 			m.clearRunningPod(pod)
@@ -2786,13 +2765,11 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 	}
 	insp, err := m.docker.InspectContainer(ctx, ps.containerID)
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
-		if err == nil && insp != nil && insp.ID != "" {
-			_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+		var stale string
+		if err == nil && insp != nil {
+			stale = insp.ID
 		}
-		if ps.containerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-		}
-		_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
+		m.removePodContainersLocked(ctx, ps, pod, stale)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
@@ -3937,13 +3914,11 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
-		if err == nil && insp != nil && insp.ID != "" {
-			_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+		var stale string
+		if err == nil && insp != nil {
+			stale = insp.ID
 		}
-		if ps.containerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-		}
-		_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
+		m.removePodContainersLocked(ctx, ps, pod, stale)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
@@ -3979,7 +3954,7 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	// the container is idle, reap it now so the next boot starts uncapped.
 	clearedCap := (wantMem == 0 && curMem > 0) || (wantNano == 0 && curNano > 0)
 	if clearedCap && idle {
-		_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+		m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
@@ -4001,7 +3976,7 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	if upd.Memory > 0 || upd.NanoCPUs > 0 {
 		if uerr := m.docker.UpdateContainerResources(ctx, insp.ID, upd); uerr != nil {
 			if idle {
-				_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+				m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 				ps.containerID = ""
 				m.removePodFirewallLocked(ctx, ps, pod)
 				m.clearRunningPod(pod)
@@ -4027,12 +4002,9 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	if err := m.docker.RemoveContainer(ctx, PodContainerName(pod), true); err != nil {
+	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return err
-	}
-	if ps.containerID != "" {
-		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
 	}
 	ps.containerID = ""
 	m.removePodFirewallLocked(ctx, ps, pod)
@@ -4066,10 +4038,7 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
-	if ps.containerID != "" {
-		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
-	}
+	m.removePodContainersLocked(ctx, ps, pod)
 	m.removePodFirewallLocked(ctx, ps, pod)
 	_ = m.docker.RemoveNetwork(ctx, PodNetworkName(pod))
 	if removeVolume {
@@ -4740,8 +4709,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 			}
 		}
 		if dead {
-			_ = m.docker.RemoveContainer(ctx, cid, true)
-			_ = m.docker.RemoveContainer(ctx, PodContainerName(ps.pod), true)
+			m.removePodContainersLocked(ctx, ps, ps.pod, cid)
 			ps.containerID = ""
 			m.removePodFirewallLocked(ctx, ps, ps.pod)
 			m.clearRunningPod(ps.pod)
@@ -4766,8 +4734,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 		dur = time.Duration(m.cfg.DefaultIdleReapS) * time.Second
 	}
 	if time.Since(*ps.idleSince) >= dur {
-		_ = m.docker.RemoveContainer(ctx, cid, true)
-		_ = m.docker.RemoveContainer(ctx, PodContainerName(ps.pod), true)
+		m.removePodContainersLocked(ctx, ps, ps.pod, cid)
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, ps.pod)
 		m.clearRunningPod(ps.pod)
