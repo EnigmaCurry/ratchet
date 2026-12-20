@@ -162,6 +162,10 @@ type fakeDocker struct {
 	// createHook, when set, runs at the start of every container create
 	// (outside f.mu); a non-zero return fails the create with that status.
 	createHook func(name string) int
+	// versionKind is how GET /version answers: "" or "docker" as Docker
+	// Engine, "podman" as Podman's compatible API, "none" with a 403 (a
+	// proxy blocking it). The fake never answers GET /info.
+	versionKind string
 }
 
 func newFakeDocker() *fakeDocker {
@@ -228,8 +232,27 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleContainers(w, r, segs)
 	case "exec":
 		f.handleExec(w, r, segs)
+	case "version":
+		f.handleVersion(w, r)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeDocker) handleVersion(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	kind := f.versionKind
+	f.mu.Unlock()
+	switch kind {
+	case "none":
+		w.WriteHeader(http.StatusForbidden)
+	case "podman":
+		w.Header().Set("Libpod-API-Version", "5.2.0")
+		w.Header().Set("Server", "Libpod/5.2.0 (linux)")
+		_, _ = io.WriteString(w, `{"Platform":{"Name":"linux/amd64/arch-unknown"},"Components":[{"Name":"Podman Engine","Version":"5.2.0"}],"Version":"5.2.0","ApiVersion":"1.41"}`)
+	default:
+		w.Header().Set("Server", "Docker/28.1.1 (linux)")
+		_, _ = io.WriteString(w, `{"Platform":{"Name":"Docker Engine - Community"},"Components":[{"Name":"Engine","Version":"28.1.1"}],"Version":"28.1.1","ApiVersion":"1.49"}`)
 	}
 }
 

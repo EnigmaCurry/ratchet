@@ -2,11 +2,13 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,13 +64,14 @@ except OSError as e:
     print("AF_PACKET-DENIED", e)
 `
 
-// TestPodHardeningRawSocketDeniedOnPodmanReal boots real Pods (unencrypted in
-// standard mode, encrypted in offline mode) on a Podman service granting
-// Docker's default capabilities, NET_RAW included, and checks that neither a
-// cap_net_raw nor a setuid-root binary in the Pod image can open an AF_PACKET
-// socket (which would send frames past the firewall's nft output hook), that
-// uid 1000 holds no capabilities, and that Ratchet's root setup (ownership
-// fixup, gocryptfs mount) and bootstrap still work with the capabilities kept.
+// TestPodHardeningRawSocketDeniedOnPodmanReal boots a real unencrypted Pod in
+// standard mode on a Podman service granting Docker's default capabilities,
+// NET_RAW included, and checks that neither a cap_net_raw nor a setuid-root
+// binary in the Pod image can open an AF_PACKET socket (which would send
+// frames past the firewall's nft output hook), that uid 1000 holds no
+// capabilities, and that Ratchet's root setup (ownership fixup) and bootstrap
+// still work with the capabilities kept. Encrypted Pods are refused on Podman
+// (TestEncryptedPodRefusedOnPodmanReal).
 func TestPodHardeningRawSocketDeniedOnPodmanReal(t *testing.T) {
 	tb := newTmuxBox(t) // skips under -short or without a runtime
 	if tb.rt != "podman" {
@@ -87,17 +90,15 @@ func TestPodHardeningRawSocketDeniedOnPodmanReal(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name      string
-		encrypted bool
-		mode      string
+		name string
+		mode string
 	}{
-		{"unencrypted standard", false, model.EgressModeStandard},
-		{"encrypted offline", true, model.EgressModeOffline},
+		{"unencrypted standard", model.EgressModeStandard},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			slug := "bl101-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 			pod := model.Pod{
-				ID: "pod-" + slug, Slug: slug, Encrypted: tc.encrypted,
+				ID: "pod-" + slug, Slug: slug,
 				EgressPolicy: &model.PodEgressPolicy{Mode: tc.mode},
 			}
 			var m *SandboxManager
@@ -118,9 +119,6 @@ func TestPodHardeningRawSocketDeniedOnPodmanReal(t *testing.T) {
 				t.Fatal(err)
 			}
 			m = mgr
-			if tc.encrypted {
-				mgr.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: []byte("0123456789abcdef0123456789abcdef")}})
-			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if err := mgr.EnsurePodResources(ctx, pod); err != nil {
@@ -161,29 +159,17 @@ func TestPodHardeningRawSocketDeniedOnPodmanReal(t *testing.T) {
 			}
 			// Root (setup execs, and any setuid binary) draws only from the
 			// kept bounding set: never NET_RAW.
-			wantBnd := map[bool]string{false: "0000000000000003", true: "00000000002000cb"}[tc.encrypted]
-			if got := status("0:0", "CapBnd"); got != wantBnd {
-				t.Errorf("CapBnd = %s, want %s", got, wantBnd)
+			if got := status("0:0", "CapBnd"); got != "0000000000000003" {
+				t.Errorf("CapBnd = %s, want 0000000000000003", got)
 			}
-			if !tc.encrypted {
-				if got := status("", "NoNewPrivs"); got != "1" {
-					t.Errorf("NoNewPrivs = %q, want 1", got)
-				}
-				if got := status("", "CapEff"); got != "0000000000000000" {
-					t.Errorf("uid 1000 CapEff = %s, want none", got)
-				}
-				if out := podExec("", "stat", "-c", "%u:%g", "/workspace/.ratchet/uid"); strings.TrimSpace(out) != "1000:1000" {
-					t.Errorf("ownership fixup: /workspace/.ratchet/uid owner %q", out)
-				}
-			} else {
-				if out := podExec("", "grep", " /workspace fuse.gocryptfs ", "/proc/mounts"); !strings.Contains(out, "gocryptfs") {
-					t.Errorf("gocryptfs not mounted on /workspace: %q", out)
-				}
-				if out := podExec("", "sh", "-c", "echo ok > /workspace/probe && cat /workspace/probe"); strings.TrimSpace(out) != "ok" {
-					t.Errorf("encrypted workspace not writable by uid 1000: %q", out)
-				}
-				// Podman hands CapAdd (SYS_ADMIN) to uid 1000 as ambient.
-				t.Logf("encrypted Pod uid 1000 CapEff = %s", status("", "CapEff"))
+			if got := status("", "NoNewPrivs"); got != "1" {
+				t.Errorf("NoNewPrivs = %q, want 1", got)
+			}
+			if got := status("", "CapEff"); got != "0000000000000000" {
+				t.Errorf("uid 1000 CapEff = %s, want none", got)
+			}
+			if out := podExec("", "stat", "-c", "%u:%g", "/workspace/.ratchet/uid"); strings.TrimSpace(out) != "1000:1000" {
+				t.Errorf("ownership fixup: /workspace/.ratchet/uid owner %q", out)
 			}
 			if out := podExec("", "sh", "-c", "test -d /workspace/home/.ssh && echo yes"); strings.TrimSpace(out) != "yes" {
 				t.Errorf("bootstrap skeleton missing: %s", out)
@@ -262,5 +248,106 @@ func TestPodHardeningForgedLabelNotReusedOnPodmanReal(t *testing.T) {
 	}
 	if got := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(bnd)), "CapBnd:")); got != "0000000000000003" {
 		t.Errorf("recreated Pod root CapBnd = %s, want 0000000000000003", got)
+	}
+}
+
+// TestEncryptedPodRefusedOnPodmanReal (backlog #102): Podman's compatible
+// API hands CapAdd SYS_ADMIN to the bot's uid 1000 as an ambient capability,
+// so an unlocked encrypted Pod is refused on a real Podman service: ensure
+// fails with model.ErrEncryptedPodsUnavailable, a container left from before
+// (created with SYS_ADMIN) is removed, no container with SYS_ADMIN is
+// created, and the Pod's volume and its data are left as they were.
+func TestEncryptedPodRefusedOnPodmanReal(t *testing.T) {
+	tb := newTmuxBox(t) // skips under -short or without a runtime
+	if tb.rt != "podman" {
+		t.Skip("needs podman system service")
+	}
+	img := capsTestImage(t)
+	sock := startTestPodmanService(t)
+
+	slug := "bl102-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	pod := model.Pod{
+		ID: "pod-" + slug, Slug: slug, Encrypted: true,
+		EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline},
+	}
+	cname, vol := PodContainerName(pod), PodVolumeName(pod)
+	podman := func(args ...string) (string, error) {
+		out, err := exec.Command("podman", append([]string{"--url", "unix://" + sock}, args...)...).CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	var m *SandboxManager
+	t.Cleanup(func() {
+		_, _ = podman("rm", "-f", "-t", "0", cname)
+		_, _ = podman("rm", "-f", "-t", "0", PodFirewallContainerName(pod))
+		_, _ = podman("network", "rm", "-f", PodNetworkName(pod))
+		_, _ = podman("volume", "rm", "-f", vol)
+		if m != nil {
+			m.docker.transport.CloseIdleConnections()
+		}
+	})
+
+	// The Pod's existing (ciphertext) data, and a container from before
+	// the refusal holding SYS_ADMIN.
+	if out, err := podman("volume", "create", vol); err != nil {
+		t.Fatalf("volume create: %v: %s", err, out)
+	}
+	if out, err := podman("run", "--rm", "--user", "0:0", "-v", vol+":/data", img, "sh", "-c", "echo keep > /data/marker"); err != nil {
+		t.Fatalf("seed volume: %v: %s", err, out)
+	}
+	if out, err := podman("run", "-d", "--name", cname, "--cap-add", "SYS_ADMIN", img, "sleep", "infinity"); err != nil {
+		t.Fatalf("old container: %v: %s", err, out)
+	}
+
+	mgr, err := NewManager(config.Config{
+		DockerHost:   "unix://" + sock,
+		SandboxImage: strings.TrimPrefix(img, "localhost/"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = mgr
+	if !mgr.RuntimeInfo(context.Background()).IsPodman() {
+		t.Fatalf("service not identified as Podman: %+v", mgr.RuntimeInfo(context.Background()))
+	}
+	mgr.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: []byte("0123456789abcdef0123456789abcdef")}})
+	var statuses []model.PodVMStatus
+	var stMu sync.Mutex
+	mgr.SetVMStatusCallback(func(st model.PodVMStatus) {
+		stMu.Lock()
+		statuses = append(statuses, st)
+		stMu.Unlock()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	err = mgr.EnsurePodResources(ctx, pod)
+	if !errors.Is(err, model.ErrEncryptedPodsUnavailable) || !strings.Contains(err.Error(), "not available on Podman") {
+		t.Fatalf("EnsurePodResources = %v, want ErrEncryptedPodsUnavailable", err)
+	}
+	if err := mgr.EncryptedPodsAvailable(ctx); !errors.Is(err, model.ErrEncryptedPodsUnavailable) {
+		t.Fatalf("EncryptedPodsAvailable = %v", err)
+	}
+	if out, _ := podman("ps", "-a", "--filter", "name="+cname, "--format", "{{.Names}}"); out != "" {
+		t.Fatalf("Pod container still present: %q", out)
+	}
+	// No container on the service holds SYS_ADMIN.
+	ids, _ := podman("ps", "-aq")
+	for _, id := range strings.Fields(ids) {
+		caps, _ := podman("inspect", "--format", "{{.Name}} {{.HostConfig.CapAdd}}", id)
+		if strings.Contains(strings.ToUpper(caps), "SYS_ADMIN") {
+			t.Errorf("container with SYS_ADMIN: %s", caps)
+		}
+	}
+	if out, err := podman("run", "--rm", "-v", vol+":/data:ro", img, "cat", "/data/marker"); err != nil || out != "keep" {
+		t.Fatalf("volume data changed: %q %v", out, err)
+	}
+	st, err := mgr.PodStatus(ctx, pod)
+	if err != nil || !strings.Contains(st.Error, "not available on Podman") {
+		t.Fatalf("PodStatus = %+v, %v; want the refusal in Error", st, err)
+	}
+	stMu.Lock()
+	defer stMu.Unlock()
+	if len(statuses) == 0 || !strings.Contains(statuses[len(statuses)-1].Error, "not available on Podman") {
+		t.Fatalf("VM status callbacks %+v: want the refusal", statuses)
 	}
 }

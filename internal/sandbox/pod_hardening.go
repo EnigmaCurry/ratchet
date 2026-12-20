@@ -79,7 +79,9 @@ func podKeptCaps(encrypted bool) []string {
 //   - Podman's compatible API grants every CapAdd capability to a non-root
 //     container's processes as ambient capabilities, so CapDrop ALL plus
 //     adding the kept set back would hand CHOWN and DAC_OVERRIDE to uid 1000.
-//     Keeping its defaults by not dropping them grants uid 1000 nothing.
+//     Keeping its defaults by not dropping them grants uid 1000 nothing. (The
+//     same would hand an encrypted Pod's SYS_ADMIN to uid 1000, so encrypted
+//     Pods are never booted on Podman: EncryptedPodsUnavailableReason.)
 //   - Docker's default set holds every kept capability too, and Docker gives
 //     a non-root container process none of them, only the bounding set,
 //     which root execs (and setuid binaries) draw from.

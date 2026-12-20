@@ -133,12 +133,20 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	if err != nil {
 		info = DefaultDockerRuntimeInfo()
 		retryAt = time.Now().Add(runtimeProbeRetry)
+		// GET /info is blocked or failed: identify the engine from GET
+		// /version so a Podman behind a proxy is not taken for Docker.
+		if kind, kerr := m.docker.ProbeRuntimeKind(ctx); kerr == nil {
+			info.Kind = kind
+			info.KindKnown = true
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(m.cfg.ContainerRuntime)) {
 	case "podman":
 		info.Kind = "podman"
+		info.KindKnown = true
 	case "docker":
 		info.Kind = "docker"
+		info.KindKnown = true
 	}
 
 	m.rtMu.Lock()
@@ -149,10 +157,48 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 
 	if info.IsPodman() {
 		m.podmanWarnOnce.Do(func() {
-			log.Printf("ratchet [WARN] Podman container backend is EXPERIMENTAL (host=%s, rootless=%v); Docker is the primary supported backend and encrypted Pods or cgroup limits may behave differently on Podman", m.cfg.DockerHost, info.Rootless)
+			log.Printf("ratchet [WARN] Podman container backend is EXPERIMENTAL (host=%s, rootless=%v); Docker is the primary supported backend, encrypted Pods are refused on Podman (backlog #102) and cgroup limits may behave differently", m.cfg.DockerHost, info.Rootless)
 		})
 	}
 	return info
+}
+
+// encryptedPodsUnavailable returns an error wrapping
+// model.ErrEncryptedPodsUnavailable with the reason when encrypted Pods may
+// not be created or booted on this container engine, or nil.
+func (m *SandboxManager) encryptedPodsUnavailable(ctx context.Context) error {
+	if reason := m.RuntimeInfo(ctx).EncryptedPodsUnavailableReason(); reason != "" {
+		return &encryptedPodsUnavailableError{reason: reason}
+	}
+	return nil
+}
+
+// EncryptedPodsAvailable reports whether a new encrypted Pod may be created
+// on this container engine: nil on Docker, else an error wrapping
+// model.ErrEncryptedPodsUnavailable whose message is the user-facing reason.
+func (m *SandboxManager) EncryptedPodsAvailable(ctx context.Context) error {
+	return m.encryptedPodsUnavailable(ctx)
+}
+
+type encryptedPodsUnavailableError struct{ reason string }
+
+func (e *encryptedPodsUnavailableError) Error() string { return e.reason }
+
+func (e *encryptedPodsUnavailableError) Unwrap() error { return model.ErrEncryptedPodsUnavailable }
+
+// teardownPodContainersLocked removes a Pod's container (and its firewall
+// sidecar) and records it as not running, leaving its volume alone. Caller
+// must hold ps.mu.
+func (m *SandboxManager) teardownPodContainersLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
+	if ps.containerID != "" {
+		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
+	}
+	ps.containerID = ""
+	m.removePodFirewallLocked(ctx, ps, pod)
+	m.clearRunningPod(pod)
+	ps.idleSince = nil
+	resetStatsLocked(ps)
 }
 
 type podState struct {
@@ -349,6 +395,19 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	cname := PodContainerName(pod)
 	fwName := PodFirewallContainerName(pod)
 
+	// Encrypted Pods are refused on Podman (and on an engine that could not
+	// be identified): their container would hand uid 1000 SYS_ADMIN. Any
+	// container already up is torn down; the volume is never touched.
+	if pod.Encrypted {
+		if uerr := m.encryptedPodsUnavailable(ctx); uerr != nil {
+			m.teardownPodContainersLocked(ctx, ps, pod)
+			st := m.reapedStatus(pod)
+			st.Error = uerr.Error()
+			m.fireVMStatus(st)
+			return "", uerr
+		}
+	}
+
 	var dek []byte
 	if pod.Encrypted {
 		dek, err = m.getPodDEK(pod)
@@ -519,8 +578,11 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	var devices []DeviceMapping
 	workDir := workspaceDir
 	if pod.Encrypted {
-		if rt.IsPodman() {
-			log.Printf("ratchet [WARN] starting encrypted Pod %q on EXPERIMENTAL Podman backend (gocryptfs FUSE inside userns is experimental)", pod.Slug)
+		// Checked at the top of ensureLocked; never create a SYS_ADMIN
+		// container on an engine that would grant it to uid 1000.
+		if reason := rt.EncryptedPodsUnavailableReason(); reason != "" {
+			m.teardownPodContainersLocked(ctx, ps, pod)
+			return "", &encryptedPodsUnavailableError{reason: reason}
 		}
 		binds = []string{vol + ":" + cipherDir}
 		devices = []DeviceMapping{{
@@ -2768,6 +2830,11 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 // seeding cached CPU/RAM stats with a single one-shot sample when first called.
 func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	reaped := m.reapedStatus(pod)
+	if pod.Encrypted {
+		if uerr := m.encryptedPodsUnavailable(ctx); uerr != nil {
+			reaped.Error = uerr.Error()
+		}
+	}
 	if reaped.Locked {
 		return reaped, nil
 	}

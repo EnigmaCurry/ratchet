@@ -1,7 +1,10 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"reflect"
 	"slices"
@@ -417,5 +420,89 @@ func TestHardeningMismatchOfNewContainerWarnsOnce(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "capability-hardening check") {
 		t.Errorf("healthy engine warned:\n%s", buf.String())
+	}
+}
+
+// TestEncryptedPodRefusedOnPodman (backlog #102): on Podman (forced or
+// identified by GET /version) and on an engine identified by neither probe,
+// an unlocked encrypted Pod is never booted: ensure fails with
+// model.ErrEncryptedPodsUnavailable, an old container (holding SYS_ADMIN) is
+// removed, no container is created, the volume is left alone, and the
+// refusal is in the VM status. Docker (identified by /version, or forced
+// when both probes fail) boots it with SYS_ADMIN as before.
+func TestEncryptedPodRefusedOnPodman(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		forced  string // RATCHET_CONTAINER_RUNTIME
+		version string // fake GET /version answer
+		refused string // substring of the reason; "" = boots
+	}{
+		{"forced podman", "podman", "", "not available on Podman"},
+		{"podman via /version", "", "podman", "not available on Podman"},
+		{"unidentified", "", "none", "could not identify the container engine"},
+		{"docker via /version", "", "docker", ""},
+		{"forced docker, unidentified", "docker", "none", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := newTestManager(t, "", func(c *config.Config) { c.ContainerRuntime = tc.forced })
+			f.mu.Lock()
+			f.versionKind = tc.version
+			f.mu.Unlock()
+			pod := testPod("encrt")
+			pod.Encrypted = true
+			pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+			m.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}})
+			var last model.PodVMStatus
+			m.SetVMStatusCallback(func(st model.PodVMStatus) { last = st })
+			ctx := context.Background()
+
+			// A container from before the refusal, holding SYS_ADMIN, and
+			// the Pod's existing volume.
+			f.mu.Lock()
+			f.volumes[PodVolumeName(pod)] = true
+			f.mu.Unlock()
+			if tc.refused != "" {
+				f.mu.Lock()
+				f.nextCID++
+				old := &fakeContainer{id: fmt.Sprintf("old-%d", f.nextCID), name: PodContainerName(pod), running: true, capAdd: []string{"SYS_ADMIN"}}
+				f.containers[old.name], f.byID[old.id] = old, old
+				f.mu.Unlock()
+			}
+
+			err := m.EnsurePodResources(ctx, pod)
+			avail := m.EncryptedPodsAvailable(ctx)
+			st, serr := m.PodStatus(ctx, pod)
+			if serr != nil {
+				t.Fatalf("PodStatus: %v", serr)
+			}
+			f.mu.Lock()
+			c := f.containers[PodContainerName(pod)]
+			volKept := f.volumes[PodVolumeName(pod)]
+			f.mu.Unlock()
+			if !volKept {
+				t.Fatal("volume removed")
+			}
+			if tc.refused == "" {
+				if err != nil || avail != nil || st.Error != "" {
+					t.Fatalf("Docker: ensure=%v available=%v status error=%q", err, avail, st.Error)
+				}
+				if c == nil || !slices.Contains(c.capAdd, "SYS_ADMIN") {
+					t.Fatalf("Docker: encrypted Pod container %+v", c)
+				}
+				return
+			}
+			if !errors.Is(err, model.ErrEncryptedPodsUnavailable) || !strings.Contains(err.Error(), tc.refused) {
+				t.Fatalf("ensure = %v, want refusal %q", err, tc.refused)
+			}
+			if !errors.Is(avail, model.ErrEncryptedPodsUnavailable) || avail.Error() != err.Error() {
+				t.Fatalf("EncryptedPodsAvailable = %v", avail)
+			}
+			if c != nil {
+				t.Fatalf("container left or created: %+v", c)
+			}
+			if !strings.Contains(st.Error, tc.refused) || !strings.Contains(last.Error, tc.refused) {
+				t.Fatalf("status error %q, callback %+v", st.Error, last)
+			}
+		})
 	}
 }

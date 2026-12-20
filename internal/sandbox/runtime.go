@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -19,6 +20,10 @@ type RuntimeInfo struct {
 	AppArmor      bool
 	ServerVersion string
 	Probed        bool
+	// KindKnown is whether Kind was identified (by GET /info, by the GET
+	// /version fallback, or by an explicit RATCHET_CONTAINER_RUNTIME), not
+	// merely assumed to be Docker after both probes failed.
+	KindKnown bool
 }
 
 // DefaultDockerRuntimeInfo returns safe defaults used when GET /info is
@@ -35,6 +40,30 @@ func DefaultDockerRuntimeInfo() RuntimeInfo {
 // IsPodman reports whether the container engine is Podman.
 func (r RuntimeInfo) IsPodman() bool {
 	return strings.EqualFold(strings.TrimSpace(r.Kind), "podman")
+}
+
+// EncryptedPodsUnavailableReason returns why encrypted Pods may not be
+// created or booted on this engine, or "" when they may (Docker).
+//
+// Podman's compatible API grants every CapAdd capability to a non-root
+// container's processes as ambient capabilities, so the SYS_ADMIN the
+// encrypted Pod's fusermount3 needs would be held by the bot's uid 1000
+// itself: a container-escape risk. Until encrypted Pods mount without
+// SYS_ADMIN on Podman (backlog #102), they are refused there.
+//
+// An engine Ratchet could not identify is refused as well: it might be
+// Podman, and booting an encrypted Pod there would hand uid 1000 SYS_ADMIN.
+// Docker behind a socket proxy that blocks GET /info is still identified by
+// GET /version (allowed by default in tecnativa/docker-socket-proxy); an
+// operator whose proxy blocks both can set RATCHET_CONTAINER_RUNTIME=docker.
+func (r RuntimeInfo) EncryptedPodsUnavailableReason() string {
+	if r.IsPodman() {
+		return "Encrypted Pods are not available on Podman yet: Podman would grant the bot the SYS_ADMIN capability the encrypted mount needs. Use Docker for encrypted Pods."
+	}
+	if !r.KindKnown {
+		return "Encrypted Pods are unavailable: Ratchet could not identify the container engine (GET /info and GET /version failed), and it might be Podman. If it is Docker, set RATCHET_CONTAINER_RUNTIME=docker."
+	}
+	return ""
 }
 
 // UseInit reports whether HostConfig.Init should be requested on container
@@ -116,16 +145,10 @@ func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) 
 		SwapLimit:     payload.SwapLimit,
 		ServerVersion: strings.TrimSpace(payload.ServerVersion),
 		Probed:        true,
+		KindKnown:     true,
 	}
 
-	serverHdr := strings.ToLower(resp.Header.Get("Server"))
-	if strings.Contains(serverHdr, "libpod") || strings.Contains(serverHdr, "podman") ||
-		strings.Contains(strings.ToLower(payload.ServerVersion), "podman") {
-		info.Kind = "podman"
-	}
-	// Podman also includes "Libpod" or rootless hints in JSON keys; inspect raw
-	// lowercase only for unambiguous markers.
-	if info.Kind != "podman" && strings.Contains(strings.ToLower(resp.Header.Get("Libpod-API-Version")), ".") {
+	if podmanHeaders(resp.Header) || strings.Contains(strings.ToLower(payload.ServerVersion), "podman") {
 		info.Kind = "podman"
 	}
 
@@ -142,4 +165,61 @@ func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) 
 		}
 	}
 	return info, nil
+}
+
+// podmanHeaders reports whether a compatible-API response carries Podman's
+// markers: a Server header naming Libpod or Podman, or a Libpod-API-Version.
+func podmanHeaders(h http.Header) bool {
+	serverHdr := strings.ToLower(h.Get("Server"))
+	return strings.Contains(serverHdr, "libpod") || strings.Contains(serverHdr, "podman") ||
+		strings.Contains(h.Get("Libpod-API-Version"), ".")
+}
+
+// ProbeRuntimeKind identifies the engine ("docker" or "podman") from GET
+// /version, the fallback when GET /info is blocked (a docker-socket-proxy
+// without INFO=1 still allows /version by default). Podman answers with its
+// headers and a "Podman Engine" component; any other engine answering with
+// a version is taken to be Docker.
+func (c *DockerClient) ProbeRuntimeKind(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/version", nil), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
+	}
+	var payload struct {
+		Version    string `json:"Version"`
+		APIVersion string `json:"ApiVersion"`
+		Platform   struct {
+			Name string `json:"Name"`
+		} `json:"Platform"`
+		Components []struct {
+			Name string `json:"Name"`
+		} `json:"Components"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
+	}
+	if podmanHeaders(resp.Header) || strings.Contains(strings.ToLower(payload.Platform.Name), "podman") {
+		return "podman", nil
+	}
+	for _, comp := range payload.Components {
+		if strings.Contains(strings.ToLower(comp.Name), "podman") {
+			return "podman", nil
+		}
+	}
+	if strings.TrimSpace(payload.Version) == "" && strings.TrimSpace(payload.APIVersion) == "" {
+		return "", errors.New("sandbox: GET /version named no engine version")
+	}
+	return "docker", nil
 }
