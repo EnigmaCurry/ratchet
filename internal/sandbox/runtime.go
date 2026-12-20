@@ -51,8 +51,10 @@ func (r RuntimeInfo) IsPodman() bool {
 // itself: a container-escape risk. Until encrypted Pods mount without
 // SYS_ADMIN on Podman (backlog #102), they are refused there.
 //
-// An engine Ratchet could not identify is refused as well: it might be
-// Podman, and booting an encrypted Pod there would hand uid 1000 SYS_ADMIN.
+// An engine Ratchet could not identify is refused new encrypted Pod
+// containers as well: it might be Podman, and booting an encrypted Pod there
+// would hand uid 1000 SYS_ADMIN (a running one, created while the engine was
+// identified, is left alone).
 // Docker behind a socket proxy that blocks GET /info is still identified by
 // GET /version (allowed by default in tecnativa/docker-socket-proxy); an
 // operator whose proxy blocks both can set RATCHET_CONTAINER_RUNTIME=docker.
@@ -148,6 +150,9 @@ func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) 
 		KindKnown:     true,
 	}
 
+	// Podman's /info body carries no marker of its own (ServerVersion is a
+	// bare version), so only its headers tell it apart here; a proxy may
+	// strip them, and RuntimeInfo then asks GET /version as well.
 	if podmanHeaders(resp.Header) || strings.Contains(strings.ToLower(payload.ServerVersion), "podman") {
 		info.Kind = "podman"
 	}

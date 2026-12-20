@@ -90,7 +90,10 @@ type SandboxManager struct {
 	// rtRetryAt, when set, is when a failed GET /info probe (whose Docker
 	// fallback is in rtInfo) may be tried again; a failure is never cached
 	// for good.
-	rtRetryAt      time.Time
+	rtRetryAt time.Time
+	// rtLastKind is the engine kind last identified by a probe (not by the
+	// RATCHET_CONTAINER_RUNTIME override), kept when a later probe fails.
+	rtLastKind     string
 	podmanWarnOnce sync.Once
 
 	quotaMu         sync.RWMutex
@@ -116,9 +119,26 @@ type SandboxManager struct {
 // is served before the probe is tried again.
 const runtimeProbeRetry = 30 * time.Second
 
+// runtimeProbeTimeout bounds one engine probe (GET /info plus GET /version).
+const runtimeProbeTimeout = 10 * time.Second
+
 // RuntimeInfo returns cached container engine metadata probed from GET /info,
 // honoring any explicit RATCHET_CONTAINER_RUNTIME override and gracefully
 // falling back to Docker defaults when /info is blocked by docker-socket-proxy.
+//
+// The engine's kind gates encrypted Pods (EncryptedPodsUnavailableReason), so
+// it is identified with care:
+//
+//   - Podman's /info body carries no marker of its own (ServerVersion is a
+//     bare "6.2.1"); only its Server and Libpod-API-Version headers do, and a
+//     proxy may strip them. So when /info looks like Docker, GET /version is
+//     asked too, and its "Podman Engine" component is believed.
+//   - When /info fails, GET /version alone identifies the engine.
+//   - The probe runs on the caller's context values without its
+//     cancellation, bounded by runtimeProbeTimeout, so a request whose client
+//     went away does not record a failed probe.
+//   - A failed re-probe keeps the kind last identified (the engine does not
+//     change under a running daemon) rather than falling back to unknown.
 func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	m.rtMu.Lock()
 	if m.rtCached && (m.rtRetryAt.IsZero() || time.Now().Before(m.rtRetryAt)) {
@@ -128,18 +148,36 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	}
 	m.rtMu.Unlock()
 
-	info, err := m.docker.InspectRuntime(ctx)
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runtimeProbeTimeout)
+	defer cancel()
+	info, err := m.docker.InspectRuntime(pctx)
 	var retryAt time.Time
 	if err != nil {
 		info = DefaultDockerRuntimeInfo()
 		retryAt = time.Now().Add(runtimeProbeRetry)
 		// GET /info is blocked or failed: identify the engine from GET
 		// /version so a Podman behind a proxy is not taken for Docker.
-		if kind, kerr := m.docker.ProbeRuntimeKind(ctx); kerr == nil {
+		if kind, kerr := m.docker.ProbeRuntimeKind(pctx); kerr == nil {
 			info.Kind = kind
 			info.KindKnown = true
 		}
+	} else if !info.IsPodman() {
+		// /info named no Podman, which a header-stripping proxy would hide.
+		if kind, kerr := m.docker.ProbeRuntimeKind(pctx); kerr == nil && kind == "podman" {
+			info.Kind = "podman"
+		}
 	}
+
+	m.rtMu.Lock()
+	if !info.KindKnown && m.rtLastKind != "" {
+		info.Kind = m.rtLastKind
+		info.KindKnown = true
+	}
+	if info.KindKnown {
+		m.rtLastKind = info.Kind
+	}
+	m.rtMu.Unlock()
+
 	switch strings.ToLower(strings.TrimSpace(m.cfg.ContainerRuntime)) {
 	case "podman":
 		info.Kind = "podman"
@@ -185,6 +223,14 @@ type encryptedPodsUnavailableError struct{ reason string }
 func (e *encryptedPodsUnavailableError) Error() string { return e.reason }
 
 func (e *encryptedPodsUnavailableError) Unwrap() error { return model.ErrEncryptedPodsUnavailable }
+
+// fireEncryptedRefusalLocked reports an encrypted Pod's boot refusal in its
+// VM status. Caller must hold ps.mu.
+func (m *SandboxManager) fireEncryptedRefusalLocked(pod model.Pod, uerr error) {
+	st := m.reapedStatus(pod)
+	st.Error = uerr.Error()
+	m.fireVMStatus(st)
+}
 
 // teardownPodContainersLocked removes a Pod's container (and its firewall
 // sidecar) and records it as not running, leaving its volume alone. Caller
@@ -395,15 +441,17 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	cname := PodContainerName(pod)
 	fwName := PodFirewallContainerName(pod)
 
-	// Encrypted Pods are refused on Podman (and on an engine that could not
-	// be identified): their container would hand uid 1000 SYS_ADMIN. Any
-	// container already up is torn down; the volume is never touched.
+	// Encrypted Pods are refused on Podman: their container would hand
+	// uid 1000 SYS_ADMIN. On a positive Podman identification any container
+	// already up is torn down too, before the DEK is read; the volume is
+	// never touched. An engine that could not be identified (might be
+	// Podman) is refused new containers below, but a container already up,
+	// created while the engine was identified, is left running.
 	if pod.Encrypted {
-		if uerr := m.encryptedPodsUnavailable(ctx); uerr != nil {
+		if rt := m.RuntimeInfo(ctx); rt.IsPodman() {
+			uerr := &encryptedPodsUnavailableError{reason: rt.EncryptedPodsUnavailableReason()}
 			m.teardownPodContainersLocked(ctx, ps, pod)
-			st := m.reapedStatus(pod)
-			st.Error = uerr.Error()
-			m.fireVMStatus(st)
+			m.fireEncryptedRefusalLocked(pod, uerr)
 			return "", uerr
 		}
 	}
@@ -552,6 +600,16 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
+	}
+
+	// No new encrypted Pod container on an engine that refuses them (an
+	// unidentified one reaches here; Podman was refused above).
+	if pod.Encrypted {
+		if reason := rt.EncryptedPodsUnavailableReason(); reason != "" {
+			uerr := &encryptedPodsUnavailableError{reason: reason}
+			m.fireEncryptedRefusalLocked(pod, uerr)
+			return "", uerr
+		}
 	}
 
 	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -504,5 +505,139 @@ func TestEncryptedPodRefusedOnPodman(t *testing.T) {
 				t.Fatalf("status error %q, callback %+v", st.Error, last)
 			}
 		})
+	}
+}
+
+// TestRuntimeInfoIdentifiesEngine (#102 review): the engine kind that gates
+// encrypted Pods is identified from GET /info and GET /version, each of
+// Podman's signals (headers, "Podman Engine" component) counting alone, and
+// /info's own success marks the kind known.
+func TestRuntimeInfoIdentifiesEngine(t *testing.T) {
+	for _, tc := range []struct {
+		name, info, version string
+		kind                string
+		known               bool
+	}{
+		{"docker /info", "docker", "docker", "docker", true},
+		{"docker /info, /version blocked", "docker", "none", "docker", true},
+		{"podman /info headers", "podman", "none", "podman", true},
+		// Real Podman 6.2.1 /info has no marker in its body: a proxy that
+		// strips the headers must not make it Docker.
+		{"podman /info stripped, /version components", "podman-stripped", "podman-components", "podman", true},
+		{"podman /info stripped, /version headers", "podman-stripped", "podman-headers", "podman", true},
+		{"no /info, /version docker", "", "docker", "docker", true},
+		{"no /info, /version podman headers only", "", "podman-headers", "podman", true},
+		{"no /info, /version podman components only", "", "podman-components", "podman", true},
+		{"no /info, /version names no version", "", "empty", "docker", false},
+		{"no /info, no /version", "", "none", "docker", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := newTestManager(t, "", nil)
+			f.mu.Lock()
+			f.infoKind, f.versionKind = tc.info, tc.version
+			f.mu.Unlock()
+			rt := m.RuntimeInfo(context.Background())
+			if rt.Kind != tc.kind || rt.KindKnown != tc.known {
+				t.Fatalf("RuntimeInfo = kind %q known %v, want %q %v (%+v)", rt.Kind, rt.KindKnown, tc.kind, tc.known, rt)
+			}
+			if want := tc.kind == "docker" && tc.known; (rt.EncryptedPodsUnavailableReason() == "") != want {
+				t.Fatalf("encrypted Pods available = %v, want %v", rt.EncryptedPodsUnavailableReason() == "", want)
+			}
+		})
+	}
+}
+
+// TestRuntimeInfoSurvivesFailedProbe (#102 review F2): a probe made with a
+// cancelled request context still identifies the engine, and a failed
+// re-probe keeps the kind last identified instead of turning unknown (which
+// would refuse encrypted Pods on Docker).
+func TestRuntimeInfoSurvivesFailedProbe(t *testing.T) {
+	m, f := newTestManager(t, "", nil) // no /info; /version answers as Docker
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if rt := m.RuntimeInfo(cctx); !rt.KindKnown || rt.IsPodman() {
+		t.Fatalf("probe with a cancelled context: %+v", rt)
+	}
+	f.mu.Lock()
+	f.versionKind = "none" // e.g. the daemon restarting
+	f.mu.Unlock()
+	m.rtMu.Lock()
+	m.rtRetryAt = time.Now().Add(-time.Second)
+	m.rtMu.Unlock()
+	rt := m.RuntimeInfo(context.Background())
+	if !rt.KindKnown || rt.IsPodman() || rt.EncryptedPodsUnavailableReason() != "" {
+		t.Fatalf("failed re-probe lost the identified kind: %+v", rt)
+	}
+	m.rtMu.Lock()
+	retry := m.rtRetryAt
+	m.rtMu.Unlock()
+	if retry.IsZero() {
+		t.Fatal("failed re-probe cached for good")
+	}
+}
+
+// TestEncryptedPodUnknownEngineKeepsRunningContainer (#102 review F2): when
+// the engine cannot be identified, an encrypted Pod's running container
+// (created while it was identified) is reused, not torn down; only a new
+// container is refused.
+func TestEncryptedPodUnknownEngineKeepsRunningContainer(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("encunk")
+	pod.Encrypted = true
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}})
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot on Docker: %v", err)
+	}
+	cid := func() string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if c := f.containers[PodContainerName(pod)]; c != nil {
+			return c.id
+		}
+		return ""
+	}
+	first := cid()
+	// The engine turns unidentified (as at a start with the daemon down).
+	m.rtMu.Lock()
+	m.rtInfo = DefaultDockerRuntimeInfo()
+	m.rtRetryAt = time.Now().Add(time.Hour)
+	m.rtMu.Unlock()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("ensure with a running container on an unidentified engine: %v", err)
+	}
+	if got := cid(); got != first {
+		t.Fatalf("running container replaced: %s -> %s", first, got)
+	}
+	// Once it is gone, no new one is created.
+	f.mu.Lock()
+	delete(f.byID, first)
+	delete(f.containers, PodContainerName(pod))
+	f.mu.Unlock()
+	err := m.EnsurePodResources(ctx, pod)
+	if !errors.Is(err, model.ErrEncryptedPodsUnavailable) || !strings.Contains(err.Error(), "could not identify") {
+		t.Fatalf("new container on an unidentified engine: %v", err)
+	}
+	if got := cid(); got != "" {
+		t.Fatalf("container created: %s", got)
+	}
+}
+
+// TestEncryptedPodOnPodmanRefusedBeforeKeyRead: on Podman the refusal comes
+// before the Pod's DEK is taken from the keyring.
+func TestEncryptedPodOnPodmanRefusedBeforeKeyRead(t *testing.T) {
+	m, _ := newTestManager(t, "", func(c *config.Config) { c.ContainerRuntime = "podman" })
+	pod := testPod("enckey")
+	pod.Encrypted = true
+	kr := &fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}}
+	m.SetKeyring(kr)
+	if err := m.EnsurePodResources(context.Background(), pod); !errors.Is(err, model.ErrEncryptedPodsUnavailable) {
+		t.Fatalf("ensure = %v", err)
+	}
+	kr.mu.Lock()
+	defer kr.mu.Unlock()
+	if kr.gets != 0 {
+		t.Fatalf("DEK read %d times before the refusal", kr.gets)
 	}
 }

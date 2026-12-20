@@ -163,9 +163,17 @@ type fakeDocker struct {
 	// (outside f.mu); a non-zero return fails the create with that status.
 	createHook func(name string) int
 	// versionKind is how GET /version answers: "" or "docker" as Docker
-	// Engine, "podman" as Podman's compatible API, "none" with a 403 (a
-	// proxy blocking it). The fake never answers GET /info.
+	// Engine, "podman" as Podman's compatible API, "podman-headers" with
+	// only Podman's headers (a Docker-like body), "podman-components" with
+	// only its "Podman Engine" component (headers stripped by a proxy),
+	// "empty" with a body naming no version, "none" with a 403 (a proxy
+	// blocking it).
 	versionKind string
+	// infoKind is how GET /info answers: "" with a 404 (as before), "docker"
+	// as Docker Engine, "podman" as Podman with its headers, and
+	// "podman-stripped" as Podman's real body (no marker of its own) with
+	// its headers stripped by a proxy.
+	infoKind string
 }
 
 func newFakeDocker() *fakeDocker {
@@ -234,6 +242,27 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleExec(w, r, segs)
 	case "version":
 		f.handleVersion(w, r)
+	case "info":
+		f.handleInfo(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeDocker) handleInfo(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	kind := f.infoKind
+	f.mu.Unlock()
+	switch kind {
+	case "docker":
+		w.Header().Set("Server", "Docker/28.1.1 (linux)")
+		_, _ = io.WriteString(w, `{"ServerVersion":"28.1.1","CgroupVersion":"2","SwapLimit":true,"SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]}`)
+	case "podman", "podman-stripped":
+		if kind == "podman" {
+			w.Header().Set("Libpod-API-Version", "6.2.1")
+			w.Header().Set("Server", "Libpod/6.2.1 (linux)")
+		}
+		_, _ = io.WriteString(w, `{"ServerVersion":"6.2.1","CgroupVersion":"2","SwapLimit":false,"SecurityOptions":["name=seccomp,profile=default","name=rootless"],"OSType":"linux","OperatingSystem":"arch","Driver":"overlay"}`)
 	default:
 		http.NotFound(w, r)
 	}
@@ -250,6 +279,13 @@ func (f *fakeDocker) handleVersion(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Libpod-API-Version", "5.2.0")
 		w.Header().Set("Server", "Libpod/5.2.0 (linux)")
 		_, _ = io.WriteString(w, `{"Platform":{"Name":"linux/amd64/arch-unknown"},"Components":[{"Name":"Podman Engine","Version":"5.2.0"}],"Version":"5.2.0","ApiVersion":"1.41"}`)
+	case "podman-headers":
+		w.Header().Set("Libpod-API-Version", "5.2.0")
+		_, _ = io.WriteString(w, `{"Platform":{"Name":""},"Components":[{"Name":"Engine","Version":"5.2.0"}],"Version":"5.2.0","ApiVersion":"1.41"}`)
+	case "podman-components":
+		_, _ = io.WriteString(w, `{"Platform":{"Name":"linux/amd64/arch-unknown"},"Components":[{"Name":"Podman Engine","Version":"6.2.1"}],"Version":"6.2.1","ApiVersion":"1.41"}`)
+	case "empty":
+		_, _ = io.WriteString(w, `{}`)
 	default:
 		w.Header().Set("Server", "Docker/28.1.1 (linux)")
 		_, _ = io.WriteString(w, `{"Platform":{"Name":"Docker Engine - Community"},"Components":[{"Name":"Engine","Version":"28.1.1"}],"Version":"28.1.1","ApiVersion":"1.49"}`)
@@ -2969,11 +3005,13 @@ func TestPodResourceLimitsCreateLiveUpdateAndCeiling(t *testing.T) {
 type fakeKeyring struct {
 	mu   sync.Mutex
 	deks map[string][]byte
+	gets int // GetPodDEK calls
 }
 
 func (k *fakeKeyring) GetPodDEK(podID string) ([]byte, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.gets++
 	d, ok := k.deks[podID]
 	if !ok {
 		return nil, false
