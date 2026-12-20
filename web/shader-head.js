@@ -24,22 +24,22 @@
 //
 // A shader that is switched off, still being tried, or not allowed on this
 // server draws nothing here: the caller shows a built-in head instead.
+//
+// The trial, the watch and the notes are web/shader-guard.js, which the live
+// Shader view a Pod serves uses too.
 // ---------------------------------------------------------------------------
+
+import { COMPILE_MS, SMALL, createGuardNotes, hashOf, newWatch, probeLevel, probeSmall, watchFrame } from "./shader-guard.js";
 
 export const SHADER_MAX_BYTES = 12288;
 
-const BUDGET_MS = 7; // what a frame may take to draw
-const PROBE_FAIL_MS = 30; // a 16 or 64 pixel probe slower than this ends the trial
-const COMPILE_MS = 5000; // how long compiling may take
-const SMALL = [16, 64]; // probe sizes that are never shown
 const LEVELS = [128, 192, 256, 384, 512]; // sizes it may be shown at
+const LEVEL_PIXELS = LEVELS.map((s) => s * s);
 const STILL = 128; // the size of the still frame for thumbnails
 const MAX_PROGRAMS = 4; // compiled shaders kept at once
 const MAX_ENTRIES = 32;
-const STRIKES = 3; // slow frames in a row, more or less, before it is given fewer pixels
 const GUARD_KEY = "ratchet.shaderGuard";
-const GUARD_STALE_MS = 10000; // a "running" note older than this was left by a page that died
-const GUARD_KEEP_MS = 7 * 24 * 3600 * 1000;
+const levelWords = { describe: (l) => `at ${LEVELS[l]} by ${LEVELS[l]} pixels` };
 
 const VERTEX = "attribute vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
 
@@ -91,19 +91,6 @@ export function checkShaderSource(src) {
   return "";
 }
 
-// A short name for a source, for the note in localStorage.
-function hashOf(s) {
-  let a = 0xdeadbeef, b = 0x41c6ce57;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    a = Math.imul(a ^ c, 2654435761);
-    b = Math.imul(b ^ c, 1597334677);
-  }
-  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
-  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
-  return (b >>> 0).toString(16).padStart(8, "0") + (a >>> 0).toString(16).padStart(8, "0");
-}
-
 // The shader in an avatar_config (a JSON string or an object): { src, id }, or
 // null. The id is the server's name for this version of the source, which the
 // report of how it fared is filed under.
@@ -138,77 +125,34 @@ export function shaderLookKey(avatarConfig) {
 // The note of what is running, in localStorage
 // ---------------------------------------------------------------------------
 
-const running = new Set(); // the shaders this page has a "running" note for
+// localStorage, looked up at each use (there is none under node).
+const pageStorage = {
+  getItem: (k) => localStorage.getItem(k),
+  setItem: (k, v) => localStorage.setItem(k, v),
+  removeItem: (k) => localStorage.removeItem(k),
+};
+const notes = createGuardNotes(GUARD_KEY, pageStorage);
+const running = notes.running; // the shaders this page has a "running" note for
 let guardTimer = null;
-let guardSwept = false;
 
-function guardRead() {
-  try {
-    const g = JSON.parse(localStorage.getItem(GUARD_KEY) || "{}");
-    return g && typeof g === "object" ? g : {};
-  } catch {
-    return {};
-  }
-}
-function guardWrite(g) {
-  try {
-    localStorage.setItem(GUARD_KEY, JSON.stringify(g));
-  } catch {
-    /* no storage: the guard is off */
-  }
-}
-// Once a page: a "running" note that nothing has renewed was left by a page
-// that froze or crashed, and becomes "blocked".
-function guardSweep() {
-  if (guardSwept) return;
-  guardSwept = true;
-  const g = guardRead(), now = Date.now();
-  let changed = false;
-  for (const k of Object.keys(g)) {
-    const n = g[k] || {};
-    if (n.s === "running" && now - (n.at || 0) > GUARD_STALE_MS) {
-      g[k] = { s: "blocked", at: now };
-      changed = true;
-    } else if (now - (n.at || 0) > GUARD_KEEP_MS) {
-      delete g[k];
-      changed = true;
-    }
-  }
-  if (changed) guardWrite(g);
-}
 function guardBlocked(key) {
-  guardSweep();
-  const n = guardRead()[key];
-  return !!n && n.s === "blocked";
+  return notes.blocked(key);
 }
 function guardBeat() {
-  if (!running.size) return;
-  const g = guardRead(), now = Date.now();
-  for (const k of running) if (!g[k] || g[k].s !== "blocked") g[k] = { s: "running", at: now };
-  guardWrite(g);
+  notes.beat();
 }
 function guardBegin(key) {
-  if (running.has(key)) return;
-  running.add(key);
-  guardBeat();
+  notes.begin(key);
   if (!guardTimer && typeof setInterval === "function") guardTimer = setInterval(guardTick, 2000);
 }
 function guardEnd(key) {
-  if (!running.delete(key)) return;
-  const g = guardRead();
-  if (g[key] && g[key].s === "running") {
-    delete g[key];
-    guardWrite(g);
-  }
+  notes.end(key);
 }
 function guardEndAll() {
-  for (const k of Array.from(running)) guardEnd(k);
+  notes.endAll();
 }
 function guardBlock(key) {
-  running.delete(key);
-  const g = guardRead();
-  g[key] = { s: "blocked", at: Date.now() };
-  guardWrite(g);
+  notes.block(key);
 }
 // Every two seconds: renew the notes, and drop those for shaders no longer in use.
 function guardTick() {
@@ -222,11 +166,7 @@ function guardTick() {
 }
 // Forget which shaders froze the page, so that they are tried again.
 export function resetShaderGuard() {
-  try {
-    localStorage.removeItem(GUARD_KEY);
-  } catch {
-    /* no storage */
-  }
+  notes.reset();
   for (const e of entries.values()) if (e.stage === "blocked") requeue(e);
 }
 
@@ -332,7 +272,7 @@ function entryFor(sh) {
     stage: "", message: "", // why it failed: source, webgl, compile, cost, runtime, blocked
     program: null, vs: null, fs: null, u: null, loc: -1,
     step: 0, deadline: 0, best: 0, before: 0,
-    res: 0, ms: 0, strikes: 0, good: 0, frames: 0,
+    res: 0, ms: 0, watch: null,
     still: null, told: "", lastUsed: 0, lastDrawn: 0,
   };
   entries.set(sh.src, e);
@@ -515,8 +455,8 @@ function advance(e) {
     if (e.step < SMALL.length) {
       const size = SMALL[e.step];
       draw(e, size, BUSIEST); // the first frame at a size pays for setting it up
-      const ms = draw(e, size, BUSIEST);
-      if (ms > PROBE_FAIL_MS) return fail(e, "cost", `too slow: ${ms.toFixed(0)} ms to draw ${size} by ${size} pixels`);
+      const why = probeSmall(size, draw(e, size, BUSIEST));
+      if (why) return fail(e, "cost", why);
       e.step++;
       return;
     }
@@ -525,20 +465,15 @@ function advance(e) {
       const size = LEVELS[level];
       draw(e, size, BUSIEST);
       const ms = Math.min(draw(e, size, BUSIEST), draw(e, size, BUSIEST)); // the lower of two, for a steadier reading
-      if (ms <= BUDGET_MS + 1) {
+      const r = probeLevel(level, top, ms, !!e.best, LEVEL_PIXELS, levelWords);
+      if (r.fail) return fail(e, "cost", r.fail);
+      if (r.keep) {
         e.best = size;
         e.ms = ms;
-        // Not the next size up if that would plainly be too slow.
-        const next = LEVELS[level + 1];
-        if (level < top && ms * ((next * next) / (size * size)) <= 3 * BUDGET_MS) {
-          e.step++;
-          return;
-        }
-      } else if (!e.best) {
-        // Even the smallest size is over: a little is let pass, more is not.
-        if (ms > 2 * BUDGET_MS) return fail(e, "cost", `too slow: ${ms.toFixed(0)} ms a frame at ${size} by ${size} pixels, and the limit is ${2 * BUDGET_MS}`);
-        e.best = size;
-        e.ms = ms;
+      }
+      if (r.next) {
+        e.step++;
+        return;
       }
     }
     // The still frame for thumbnails, and it is ready.
@@ -550,7 +485,7 @@ function advance(e) {
     const c2 = e.still.getContext("2d");
     if (c2) c2.drawImage(canvas, 0, 0, STILL, STILL);
     e.res = e.best;
-    e.strikes = e.good = e.frames = 0;
+    e.watch = newWatch(LEVELS.indexOf(e.best), e.ms);
     e.status = "ok";
     e.stage = e.message = "";
     vetting = null;
@@ -577,38 +512,16 @@ function step() {
   if (vetting || Array.from(entries.values()).some((e) => e.status === "queued" && performance.now() - e.lastUsed < 5000)) kick();
 }
 
-// A frame it has just drawn. A few very slow frames count against it, and so
-// does being a little over for a second or so: either way it is given fewer pixels.
+// A frame it has just drawn (shader-guard.js's watch): given fewer pixels
+// when it slows down, switched off when even the smallest size is too slow.
 function watch(e, ms) {
-  e.ms += (ms - e.ms) * 0.1;
-  e.frames++;
-  if (ms > 3 * BUDGET_MS) {
-    e.strikes += ms > 400 ? STRIKES : 1;
-    e.good = 0;
-  } else if (++e.good >= 60) {
-    e.good = 0;
-    if (e.strikes > 0) e.strikes--;
+  const why = watchFrame(e.watch, ms, LEVEL_PIXELS, levelWords);
+  e.ms = e.watch.ms;
+  if (why) return fail(e, "runtime", why);
+  if (LEVELS[e.watch.level] !== e.res) {
+    e.res = LEVELS[e.watch.level];
+    tell(e);
   }
-  if (e.strikes >= STRIKES) lower(e, ms);
-  else if (e.frames > 30 && e.ms > (e.res === LEVELS[0] ? 2 : 1.5) * BUDGET_MS) lower(e, e.ms); // (the smallest size has the slack its trial gave it)
-}
-
-// Give it the largest smaller size at which a frame that took `ms` would have
-// been quick enough, going by its pixels. If even the smallest would not be,
-// it is switched off.
-function lower(e, ms) {
-  const was = e.res;
-  e.strikes = e.good = e.frames = 0;
-  for (let at = LEVELS.indexOf(was) - 1; at >= 0; at--) {
-    const guess = ms * ((LEVELS[at] * LEVELS[at]) / (was * was));
-    if (guess <= (at ? 1 : 2) * BUDGET_MS) {
-      e.res = LEVELS[at];
-      e.ms = guess;
-      tell(e);
-      return;
-    }
-  }
-  fail(e, "runtime", `it became too slow while running: ${ms.toFixed(0)} ms for a frame at ${was} by ${was} pixels`);
 }
 
 // ---------------------------------------------------------------------------
