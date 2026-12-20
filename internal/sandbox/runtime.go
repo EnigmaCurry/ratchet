@@ -30,13 +30,6 @@ type RuntimeInfo struct {
 	ProbedKind string
 }
 
-// PodmanIdentified reports whether the engine is positively Podman: probed
-// as Podman (which RATCHET_CONTAINER_RUNTIME=docker does not override for
-// encrypted Pods), or declared Podman by RATCHET_CONTAINER_RUNTIME.
-func (r RuntimeInfo) PodmanIdentified() bool {
-	return strings.EqualFold(r.ProbedKind, "podman") || r.IsPodman()
-}
-
 // DefaultDockerRuntimeInfo returns safe defaults used when GET /info is
 // blocked (for example behind a minimal docker-socket-proxy without INFO=1).
 func DefaultDockerRuntimeInfo() RuntimeInfo {
@@ -53,42 +46,6 @@ func (r RuntimeInfo) IsPodman() bool {
 	return strings.EqualFold(strings.TrimSpace(r.Kind), "podman")
 }
 
-// EncryptedPodsUnavailableReason returns why encrypted Pods may not be
-// created or booted on this engine, or "" when they may (Docker).
-//
-// Podman's compatible API grants every CapAdd capability to a non-root
-// container's processes as ambient capabilities, so the SYS_ADMIN the
-// encrypted Pod's fusermount3 needs would be held by the bot's uid 1000
-// itself: a container-escape risk. Until encrypted Pods mount without
-// SYS_ADMIN on Podman (backlog #102), they are refused there.
-//
-// An engine Ratchet could not identify is refused new encrypted Pod
-// containers as well: it might be Podman, and booting an encrypted Pod there
-// would hand uid 1000 SYS_ADMIN (a running one, created while the engine was
-// identified, is left alone).
-// Docker behind a socket proxy that blocks GET /info is still identified by
-// GET /version (allowed by default in tecnativa/docker-socket-proxy); an
-// operator whose proxy blocks both can set RATCHET_CONTAINER_RUNTIME=docker,
-// which counts only while no probe has identified the engine: a probe that
-// says Podman wins over it.
-func (r RuntimeInfo) EncryptedPodsUnavailableReason() string {
-	if r.PodmanIdentified() {
-		msg := podmanEncryptedRefusal
-		if !r.IsPodman() {
-			// RATCHET_CONTAINER_RUNTIME=docker, but the engine says Podman.
-			msg += " (The engine identifies itself as Podman; RATCHET_CONTAINER_RUNTIME=docker does not change that.)"
-		}
-		return msg
-	}
-	if !r.KindKnown {
-		return "Encrypted Pods are unavailable: Ratchet could not identify the container engine (GET /info and GET /version failed), and it might be Podman. If it is Docker, set RATCHET_CONTAINER_RUNTIME=docker."
-	}
-	return ""
-}
-
-// podmanEncryptedRefusal is the refusal for an engine identified as Podman.
-const podmanEncryptedRefusal = "Encrypted Pods are not available on Podman yet: Podman would grant the bot the SYS_ADMIN capability the encrypted mount needs. Use Docker for encrypted Pods."
-
 // UseInit reports whether HostConfig.Init should be requested on container
 // create. Ratchet's sandbox image already runs tini as PID 1, and Podman's
 // Init injects catatonit (which may be absent or double-wrap tini), so Init is
@@ -97,8 +54,10 @@ func (r RuntimeInfo) UseInit() bool {
 	return !r.IsPodman()
 }
 
-// EncryptedSecurityOpts returns the runtime-appropriate SecurityOpt list for
-// mounting /dev/fuse + gocryptfs inside an encrypted Pod container.
+// EncryptedSecurityOpts returns the runtime-appropriate MAC SecurityOpt list
+// for an encrypted Pod's crypt helper (crypt_helper.go), which opens
+// /dev/fuse and mounts it into the Pod's mount namespace: Docker's AppArmor
+// profile denies mount. The Pod container itself gets none of these.
 func (r RuntimeInfo) EncryptedSecurityOpts() []string {
 	if !r.IsPodman() {
 		return []string{"apparmor:unconfined"}

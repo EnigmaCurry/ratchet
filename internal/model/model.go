@@ -22,13 +22,6 @@ const DefaultAutoLockSeconds = 12 * 3600
 // workspace volume while its key is not unlocked in the Control Plane keyring.
 var ErrPodLocked = errors.New("pod workspace is locked")
 
-// ErrEncryptedPodsUnavailable is returned (wrapped, with the reason) when an
-// encrypted Pod cannot be created or booted on this container engine: on
-// Podman, whose compatible API would hand the SYS_ADMIN the gocryptfs mount
-// needs to the bot's uid 1000 as an ambient capability, or when the engine
-// could not be identified and might be Podman.
-var ErrEncryptedPodsUnavailable = errors.New("encrypted pods are unavailable on this container engine")
-
 // ErrPodImageNotApproved is returned when a Pod names a custom sandbox image
 // that no admin has set or approved: the Pod refuses to start until an admin
 // approves the image or the owner resets it to the server default.
