@@ -402,6 +402,89 @@ func (s *SQLiteStore) DeleteWebAuthnCredential(ctx context.Context, id, user str
 	return nil
 }
 
+// ErrLastVaultKey is returned by DeleteWebAuthnCredentialGuarded when the
+// credential is the user's last Vault-wrapped key and encrypted Pods exist.
+var ErrLastVaultKey = errors.New("store: cannot remove the last vault key while encrypted pods exist")
+
+// ErrLastLoginKey is returned by DeleteWebAuthnCredentialGuarded with
+// keepLastLogin when the credential is the user's last login passkey.
+var ErrLastLoginKey = errors.New("store: cannot remove the last login passkey")
+
+// ErrVaultChanged is returned when a write is bound to a Vault (by its public
+// key) that is no longer the user's current Vault.
+var ErrVaultChanged = errors.New("store: the vault changed")
+
+// encryptedPodsForUserSQL matches the Pods ListPodsForUser returns for a user
+// (two ? placeholders, both the user id), restricted to encrypted ones.
+const encryptedPodsForUserSQL = `EXISTS (SELECT 1 FROM pods p
+	LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ?
+	WHERE p.encrypted <> 0 AND (pm.user_id IS NOT NULL OR ` + unownedPodVisibleSQL + `))`
+
+// DeleteWebAuthnCredentialGuarded removes credential id of user in one
+// transaction that also enforces the Vault invariants, so concurrent requests
+// cannot race past them:
+//   - with keepLastLogin, the user's last login passkey is never removed
+//     (ErrLastLoginKey);
+//   - the user's last Vault-wrapped key is never removed while encrypted Pods
+//     exist (ErrLastVaultKey);
+//   - when no Vault-wrapped key remains and no encrypted Pods exist, the Vault
+//     configuration is dropped in the same transaction (vaultDropped).
+//
+// It returns ErrNotFound if the credential does not exist.
+func (s *SQLiteStore) DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool) (vaultDropped bool, err error) {
+	user = strings.TrimSpace(user)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var wrapped string
+	var canLogin bool
+	err = tx.QueryRowContext(ctx, `SELECT wrapped_key, can_login <> 0 FROM webauthn_credentials WHERE id = ? AND user = ?`, id, user).Scan(&wrapped, &canLogin)
+	if err == sql.ErrNoRows {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	var vaultKeys, loginKeys int
+	var encrypted bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM webauthn_credentials WHERE user = ? AND TRIM(wrapped_key) <> ''),
+		        (SELECT COUNT(*) FROM webauthn_credentials WHERE user = ? AND can_login <> 0), `+encryptedPodsForUserSQL,
+		user, user, user, user,
+	).Scan(&vaultKeys, &loginKeys, &encrypted); err != nil {
+		return false, err
+	}
+	if keepLastLogin && canLogin && loginKeys <= 1 {
+		return false, ErrLastLoginKey
+	}
+	isVaultKey := strings.TrimSpace(wrapped) != ""
+	if isVaultKey && vaultKeys <= 1 && encrypted {
+		return false, ErrLastVaultKey
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM webauthn_credentials WHERE id = ? AND user = ?`, id, user); err != nil {
+		return false, err
+	}
+	remaining := vaultKeys
+	if isVaultKey {
+		remaining--
+	}
+	if remaining <= 0 && !encrypted {
+		res, err := tx.ExecContext(ctx, `DELETE FROM vault_config WHERE user = ?`, user)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		vaultDropped = n > 0
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return vaultDropped, nil
+}
+
 // SetWebAuthnCredentialCanLogin toggles whether an enrolled credential may
 // authenticate the built-in FIDO2 login session.
 func (s *SQLiteStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID string, canLogin bool) error {

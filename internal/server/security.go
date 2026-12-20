@@ -922,7 +922,7 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 	if stepTok == "" {
 		stepTok = strings.TrimSpace(r.Header.Get("X-Step-Up-Token"))
 	}
-	vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user)
+	vcfg, _, err := s.effectiveVaultConfig(r.Context(), user)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -944,40 +944,27 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetID := r.PathValue("credID")
-	var target *model.WebAuthnCredential
-	loginCount := 0
-	for i := range creds {
-		if creds[i].CanLogin {
-			loginCount++
-		}
-		if creds[i].ID == targetID {
-			target = &creds[i]
-		}
-	}
-	if target == nil {
+	// The store checks the rules and deletes in one transaction, so concurrent
+	// deletes (one step-up grant is reusable for minutes) cannot race past
+	// them: in fido mode the last login passkey stays; the last key that can
+	// unlock the Vault stays while encrypted Pods exist, even if login-only
+	// passkeys remain (they cannot unlock Pods); and once nothing can unlock the
+	// Vault and nothing needs it, the Vault is dropped in the same transaction.
+	_, err = s.deps.Store.DeleteWebAuthnCredentialGuarded(r.Context(), r.PathValue("credID"), user, s.deps.Cfg.EffectiveAuthMode() == "fido")
+	switch {
+	case err == nil:
+	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "unknown security key")
 		return
-	}
-	// In fido mode, never allow deleting the last login passkey.
-	if s.deps.Cfg.EffectiveAuthMode() == "fido" && target.CanLogin && loginCount <= 1 {
+	case errors.Is(err, store.ErrLastLoginKey):
 		writeError(w, http.StatusBadRequest, "Cannot remove your last login passkey.")
 		return
-	}
-	// Never remove the last key that can unlock the Vault while encrypted Pods
-	// exist, even if login-only passkeys remain (they cannot unlock Pods).
-	if strings.TrimSpace(target.WrappedKey) != "" && len(vaultWrappedCredentials(creds)) <= 1 && s.hasAnyEncryptedPods(r.Context(), user) {
+	case errors.Is(err, store.ErrLastVaultKey):
 		writeError(w, http.StatusBadRequest, "Cannot remove your last Vault key while encrypted Pods exist. Enroll a backup key first.")
 		return
-	}
-
-	if err := s.deps.Store.DeleteWebAuthnCredential(r.Context(), targetID, user); err != nil {
+	default:
 		s.writeStoreError(w, err)
 		return
-	}
-	// Drop the Vault once nothing can unlock it and nothing needs it.
-	if remaining, lerr := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); lerr == nil && len(vaultWrappedCredentials(remaining)) == 0 && !s.hasAnyEncryptedPods(r.Context(), user) {
-		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -1454,6 +1454,9 @@ type Store interface {
 	UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error
 	EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error
 	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
+	// DeleteWebAuthnCredentialGuarded deletes a key and enforces the Vault
+	// invariants in one transaction (see the SQLite implementation).
+	DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool) (vaultDropped bool, err error)
 
 	// FIDO2 login sessions
 	CreateAuthSession(ctx context.Context, s AuthSession) (AuthSession, error)
