@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,66 +322,156 @@ func TestMidTurnMessageInjection(t *testing.T) {
 // Test 3: intra-pod coder -> tester -> coder handoff.
 // ---------------------------------------------------------------------------
 
+// TestIntraPodHandoff: the coder delegates to the tester, which replies. The
+// reply reaches the coder either as a new turn, when the coder's turn has
+// ended, or injected at the coder's next tool boundary, when its turn is
+// still running; which one happens depends on scheduling, so each subtest
+// pins one.
 func TestIntraPodHandoff(t *testing.T) {
-	env, ctx := newTestEnv(t)
-	pod := env.addPod("pod-webapp", "webapp")
-	coder := env.addBot("bot-coder", pod.ID, "coder")
-	tester := env.addBot("bot-tester", pod.ID, "tester")
-
-	env.llm.byModel[coder.Model] = []model.ChatResponse{
-		{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"tester","message":"Test /healthz"}`)}},
-		{Content: "delegated to tester"},
-		{Content: "tests passed, done"},
+	type handoff struct {
+		env           *testEnv
+		ctx           context.Context
+		coder, tester model.Bot
+		chain         string
 	}
-	env.llm.byModel[tester.Model] = []model.ChatResponse{
-		{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"coder","message":"18/18 tests passed"}`)}},
-		{Content: "reported back"},
+	start := func(t *testing.T, coderFirst model.ChatResponse, coderRest ...model.ChatResponse) handoff {
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-webapp", "webapp")
+		coder := env.addBot("bot-coder", pod.ID, "coder")
+		tester := env.addBot("bot-tester", pod.ID, "tester")
+		env.llm.byModel[coder.Model] = append([]model.ChatResponse{coderFirst}, coderRest...)
+		env.llm.byModel[tester.Model] = []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"coder","message":"18/18 tests passed"}`)}},
+			{Content: "reported back"},
+		}
+		return handoff{env: env, ctx: ctx, coder: coder, tester: tester}
 	}
-
-	userMsg, err := env.engine.SendUserMessage(ctx, coder.ID, "ryan", "Implement /healthz")
-	if err != nil {
-		t.Fatalf("SendUserMessage: %v", err)
+	send := func(t *testing.T, h *handoff) {
+		userMsg, err := h.env.engine.SendUserMessage(h.ctx, h.coder.ID, "ryan", "Implement /healthz")
+		if err != nil {
+			t.Fatalf("SendUserMessage: %v", err)
+		}
+		h.chain = userMsg.ChainID
 	}
-	chain := userMsg.ChainID
+	sleeping := func(env *testEnv, b model.Bot) bool {
+		st, ok := env.engine.LiveState(b.ID)
+		return ok && st.State == model.BotStateSleeping
+	}
+	// checkMessages verifies both envelopes, which are the same either way.
+	checkMessages := func(t *testing.T, h handoff) {
+		t.Helper()
+		testerMsgs, _ := h.env.store.ListMessages(h.ctx, h.tester.ID, 0, 0)
+		var toTester *model.Message
+		for i := range testerMsgs {
+			if testerMsgs[i].EventType == model.EventBotMessage {
+				toTester = &testerMsgs[i]
+			}
+		}
+		if toTester == nil {
+			t.Fatalf("tester never received a bot_message")
+		}
+		if toTester.Sender != "coder" || toTester.HopCount != 1 || toTester.ChainID != h.chain {
+			t.Errorf("unexpected tester bot_message: sender=%q hop=%d chain=%q", toTester.Sender, toTester.HopCount, toTester.ChainID)
+		}
+		if !strings.Contains(toTester.Content, `type="bot_message"`) ||
+			!strings.Contains(toTester.Content, `from="coder"`) ||
+			!strings.Contains(toTester.Content, `authority="delegated_user"`) ||
+			!strings.Contains(toTester.Content, `hop="1/12"`) {
+			t.Errorf("tester envelope malformed: %q", toTester.Content)
+		}
 
-	waitFor(t, func() bool {
-		return len(env.llm.requestsFor(coder.Model)) == 3 &&
-			len(env.llm.requestsFor(tester.Model)) == 2
-	}, "full coder/tester handoff")
-
-	testerMsgs, _ := env.store.ListMessages(ctx, tester.ID, 0, 0)
-	var toTester *model.Message
-	for i := range testerMsgs {
-		if testerMsgs[i].EventType == model.EventBotMessage {
-			toTester = &testerMsgs[i]
+		coderMsgs, _ := h.env.store.ListMessages(h.ctx, h.coder.ID, 0, 0)
+		var toCoder *model.Message
+		n := 0
+		for i := range coderMsgs {
+			if coderMsgs[i].EventType == model.EventBotMessage && coderMsgs[i].Sender == "tester" {
+				toCoder = &coderMsgs[i]
+				n++
+			}
+		}
+		if toCoder == nil {
+			t.Fatalf("coder never received the reply from tester")
+		}
+		if n != 1 {
+			t.Errorf("coder stored %d copies of the tester's reply, want 1", n)
+		}
+		if toCoder.HopCount != 2 || toCoder.ChainID != h.chain {
+			t.Errorf("unexpected coder reply: hop=%d chain=%q", toCoder.HopCount, toCoder.ChainID)
 		}
 	}
-	if toTester == nil {
-		t.Fatalf("tester never received a bot_message")
-	}
-	if toTester.Sender != "coder" || toTester.HopCount != 1 || toTester.ChainID != chain {
-		t.Errorf("unexpected tester bot_message: sender=%q hop=%d chain=%q", toTester.Sender, toTester.HopCount, toTester.ChainID)
-	}
-	if !strings.Contains(toTester.Content, `type="bot_message"`) ||
-		!strings.Contains(toTester.Content, `from="coder"`) ||
-		!strings.Contains(toTester.Content, `authority="delegated_user"`) ||
-		!strings.Contains(toTester.Content, `hop="1/12"`) {
-		t.Errorf("tester envelope malformed: %q", toTester.Content)
+	// requestHas reports whether a request carries the tester's reply.
+	requestHas := func(req model.ChatRequest) bool {
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, "18/18 tests passed") {
+				return true
+			}
+		}
+		return false
 	}
 
-	coderMsgs, _ := env.store.ListMessages(ctx, coder.ID, 0, 0)
-	var toCoder *model.Message
-	for i := range coderMsgs {
-		if coderMsgs[i].EventType == model.EventBotMessage && coderMsgs[i].Sender == "tester" {
-			toCoder = &coderMsgs[i]
+	t.Run("reply_after_coder_turn", func(t *testing.T) {
+		h := start(t,
+			model.ChatResponse{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"tester","message":"Test /healthz"}`)}},
+			model.ChatResponse{Content: "delegated to tester"},
+			model.ChatResponse{Content: "tests passed, done"},
+		)
+		// Hold the tester's first call until the coder's turn is over, so the
+		// reply finds the coder asleep and wakes it for a turn of its own.
+		var testerCalls atomic.Int32
+		h.env.llm.onCall = func(_ int, req model.ChatRequest) {
+			if req.Model != h.tester.Model || testerCalls.Add(1) != 1 {
+				return
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) && !(len(h.env.llm.requestsFor(h.coder.Model)) == 2 && sleeping(h.env, h.coder)) {
+				time.Sleep(time.Millisecond)
+			}
 		}
-	}
-	if toCoder == nil {
-		t.Fatalf("coder never received the reply from tester")
-	}
-	if toCoder.HopCount != 2 || toCoder.ChainID != chain {
-		t.Errorf("unexpected coder reply: hop=%d chain=%q", toCoder.HopCount, toCoder.ChainID)
-	}
+		send(t, &h)
+		waitFor(t, func() bool {
+			return len(h.env.llm.requestsFor(h.coder.Model)) == 3 &&
+				len(h.env.llm.requestsFor(h.tester.Model)) == 2
+		}, "full coder/tester handoff")
+		cr := h.env.llm.requestsFor(h.coder.Model)
+		if requestHas(cr[1]) || !requestHas(cr[2]) {
+			t.Errorf("the reply should reach the coder in its third request only (in 2nd: %v, in 3rd: %v)", requestHas(cr[1]), requestHas(cr[2]))
+		}
+		checkMessages(t, h)
+	})
+
+	t.Run("reply_injected_mid_turn", func(t *testing.T) {
+		h := start(t,
+			model.ChatResponse{ToolCalls: []model.ToolCall{
+				toolCall("send_bot_message", `{"to_bot":"tester","message":"Test /healthz"}`),
+				toolCall("bash", `{"command":"make test"}`),
+			}},
+			model.ChatResponse{Content: "tests passed, done"},
+		)
+		// Hold the coder's bash call until the tester has replied, so the
+		// reply arrives while the coder's turn is still running.
+		h.env.sandbox.onBash = func(model.BashRequest) (model.BashResult, error) {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) && !(len(h.env.llm.requestsFor(h.tester.Model)) == 2 && sleeping(h.env, h.tester)) {
+				time.Sleep(time.Millisecond)
+			}
+			return model.BashResult{}, nil
+		}
+		send(t, &h)
+		waitFor(t, func() bool {
+			return len(h.env.llm.requestsFor(h.coder.Model)) == 2 &&
+				len(h.env.llm.requestsFor(h.tester.Model)) == 2 && sleeping(h.env, h.coder)
+		}, "coder/tester handoff with the reply injected mid-turn")
+		cr := h.env.llm.requestsFor(h.coder.Model)
+		if !requestHas(cr[1]) {
+			t.Errorf("the reply was not injected into the coder's second request")
+		}
+		// Injected, it is consumed in this turn: no empty follow-up turn.
+		time.Sleep(200 * time.Millisecond)
+		if n := len(h.env.llm.requestsFor(h.coder.Model)); n != 2 {
+			t.Errorf("coder made %d requests, want 2 (no extra turn for an injected reply)", n)
+		}
+		checkMessages(t, h)
+	})
 }
 
 // ---------------------------------------------------------------------------
