@@ -68,6 +68,25 @@ func TestTileWorkspacesImports(t *testing.T) {
 	}
 }
 
+// TestTileModulesImportsAllUsed: every name app.js imports from /tiles.js
+// and /tile-workspaces.js is used in it (backlog #85: three imports had been
+// left behind).
+func TestTileModulesImportsAllUsed(t *testing.T) {
+	appJS, _ := appJSForVM(t)
+	for _, mod := range []string{"/tiles.js", "/tile-workspaces.js"} {
+		m := regexp.MustCompile(`(?s)import \{([^}]*)\} from "` + regexp.QuoteMeta(mod) + `";`).FindStringSubmatch(appJS)
+		if m == nil {
+			t.Fatalf("app.js does not import %s", mod)
+		}
+		rest := strings.Replace(appJS, m[0], "", 1)
+		for _, n := range strings.Split(m[1], ",") {
+			if n = strings.TrimSpace(n); n != "" && !regexp.MustCompile(`\b`+regexp.QuoteMeta(n)+`\b`).MatchString(rest) {
+				t.Errorf("app.js imports %s from %s and never uses it", n, mod)
+			}
+		}
+	}
+}
+
 // TestTileWorkspacesModuleNodeTests runs web/tile-workspaces.test.mjs (node
 // --test) against the tile workspaces module.
 func TestTileWorkspacesModuleNodeTests(t *testing.T) {
