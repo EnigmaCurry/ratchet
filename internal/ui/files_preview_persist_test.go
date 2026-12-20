@@ -1,0 +1,267 @@
+package ui
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// A Files tile remembers the file its preview shows (backlog #104), run in a
+// VM with the real app.js code: the leaf's `file` is reopened when the tile is
+// mounted again (a reload or a workspace switch) only while it shows the Pod
+// the file was opened in; opening and closing a file updates the leaf and
+// saves the layout, and the path survives the stored layout's round trip; a
+// stored file that is gone is dropped with a quiet note and the tile shows its
+// tree; a locked Pod keeps the path and opens it again after the unlock.
+func TestFilesTilePreviewPersistVM(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+	for _, want := range []string{
+		"restoreFilesTilePreview(ws, pod);\n  syncFilesTilePreviewLeaf(ws);",
+		"if (opts.restoring && !isPodLocked(pod)",
+		"view._previewRestored = false;",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for the Files preview VM test")
+	}
+	slice := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+	code := strings.Join([]string{
+		tilesScriptForVM(t),
+		slice("// Files state comes in two parts:", "function cancelWorkspaceAutoRefresh(ws)"),
+		slice("function renderWorkspacePaneIfVisible(podId)", "function syncWorkspacePane()"),
+		slice("function filterInternalEntries(entries)", "async function ensureWorkspaceDir("),
+		slice("async function loadWorkspaceFile(", "// ---- Debounced event-driven workspace auto-refresh"),
+		slice("function isAnyFilesViewVisibleForPod(podId)", "function workspaceEntriesSignature(entries)"),
+		slice("// ---- Files tiles ----", "function renderMain("),
+		slice("// A Pod locked: its Files cache drops", "function applyUnlockedPodState(podId, res)"),
+		slice("async function ensureWorkspaceDir(", "async function toggleWorkspaceFolder("),
+		"const normalizeWorkspaceDirPath = (p) => p;",
+	}, "\n")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const pods = [{ id: "p1", slug: "web" }, { id: "p2", slug: "infra" }];
+const locked = new Set();
+const views = [];
+const gone = new Set(["/workspace/gone.md"]);
+const calls = { toast: [], persist: 0 };
+const listing = (dir) => [{ name: "a.md", path: dir + "/a.md", is_dir: false, size: 1 }];
+const sb = {
+  state: { pods, workspaceByPod: new Map(), filesViews: new Map(), tileRoot: null, focusedTileId: "", focusedToolTileId: "" },
+  activeWsContextMenu: null,
+  storageGet: () => null,
+  clampWorkspaceGalleryZoom: (n) => n,
+  loadPersistedOpenDirsForPod: () => [],
+  persistOpenDirsForPod() {}, pruneOpenDir() {},
+  isPodLocked: (p) => Boolean(p && locked.has(p.id)),
+  fetchWorkspaceDir: (podId, dir) => Promise.resolve(listing(dir)),
+  api: (url) => {
+    const m = /^\/api\/pods\/([^/]+)\/workspace\/view\?path=(.*)$/.exec(url);
+    const podId = decodeURIComponent(m[1]), path = decodeURIComponent(m[2]);
+    views.push(podId + ":" + path);
+    if (gone.has(path)) return Promise.reject(new Error("404 not found"));
+    return Promise.resolve({ path, name: path.split("/").pop(), kind: "text", content: "x" });
+  },
+  normalizeAnchorInput: (a) => a,
+  parentDir: (p) => p.slice(0, p.lastIndexOf("/")) || "/workspace",
+  applyViewerRetargetInPlace: () => false,
+  workspacePreviewUnchanged: () => false,
+  ResizeObserver: class { observe() {} disconnect() {} },
+  wsSignature: (pod, ws) => JSON.stringify([pod.id, Boolean(ws.locked || locked.has(pod.id)), ws.hydratedTree, ws.filePath, ws.fileLoading, Boolean(ws.file)]),
+  renderWorkspacePane: (pod, ws) => {
+    const h = sb.filesViewHost(ws);
+    if (!h) return;
+    h.dataset.podId = pod.id;
+    h.dataset.signature = sb.wsSignature(pod, ws);
+    h.innerHTML = locked.has(pod.id) || ws.locked ? "LOCKED" : "file=" + ws.filePath + (ws.file ? " loaded" : "");
+  },
+  renderWorkspaceTree: (pod, ws) => sb.renderWorkspacePane(pod, ws),
+  renderWorkspaceViewer: (pod, ws) => sb.renderWorkspacePane(pod, ws),
+  closeWorkspaceFile: (ws) => { ws.filePath = ""; ws.dirPath = ""; ws.file = null; ws.fileError = ""; ws.fileDeleted = false; },
+  closeWorkspaceContextMenu() {},
+  cancelWorkspaceAutoRefresh() {},
+  flushWorkspaceAutoRefresh() {},
+  openWorkspaceTarget: (podId, path, opts) => { opts.view.dirPath = path; },
+  isDemoMode: () => false,
+  syncFilesViewLayoutFor() {},
+  requestAnimationFrame: (fn) => fn(),
+  setTimeout: () => 0, clearTimeout() {},
+  toast: (m, kind) => calls.toast.push([m, kind || ""]),
+  getTileElById: () => null,
+  persistTileLayout() { calls.persist++; },
+  renderMain() {},
+};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+const run = (src) => vm.runInContext(src, sb);
+const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r)); };
+
+function tileEl(id) {
+  const el = { dataset: { tileId: id, filesView: id } };
+  const host = {
+    dataset: { filesView: id },
+    innerHTML: "",
+    isConnected: true,
+    closest: (s) => (s === "[hidden]" ? null : s === ".chat-tile" ? el : s === ".ws-files-host[data-files-view]" ? host : null),
+  };
+  el.querySelector = (s) => (s === ".files-tile-host" ? host : null);
+  el.host = host;
+  return el;
+}
+const same = (a, b, msg) => assert.deepEqual(a === undefined ? a : JSON.parse(JSON.stringify(a)), b, msg);
+const leafOf = (id) => run("findTileLeafById")(sb.state.tileRoot, id);
+const reconcile = (el, podId) => run("reconcileFilesTileEl")(el, leafOf(el.dataset.tileId), pods.find((p) => p.id === podId) || null);
+const view = (id, podId) => run("getFilesView")(id, podId);
+// The layout as a reload reads it back: stored JSON, cleaned.
+const reload = () => {
+  const stored = JSON.stringify({ tileRoot: sb.state.tileRoot });
+  sb.state.tileRoot = run("sanitizeTileTreeFromJSON")(JSON.parse(stored).tileRoot);
+  sb.state.filesViews.clear();
+  sb.state.workspaceByPod.clear();
+  run("filesTileHosts").clear();
+};
+
+(async () => {
+  // A stored layout: F pinned to p1 showed a.md; G follows and last showed
+  // b.txt of p1; H showed a file that is gone since.
+  sb.state.tileRoot = run("sanitizeTileTreeFromJSON")({
+    type: "split", id: "s1", dir: "horizontal", ratio: 0.5,
+    a: { type: "leaf", id: "F", kind: "files", podId: "p1", file: { podId: "p1", path: "/workspace/a.md" } },
+    b: { type: "split", id: "s2", dir: "vertical", ratio: 0.5,
+      a: { type: "leaf", id: "G", kind: "files", podId: "p2", follow: true, file: { podId: "p1", path: "/workspace/b.txt" } },
+      b: { type: "leaf", id: "H", kind: "files", podId: "p1", file: { podId: "p1", path: "/workspace/gone.md" } } },
+  });
+  same(leafOf("F").file, { podId: "p1", path: "/workspace/a.md" }, "the path survives the layout's cleaning");
+
+  // ---- Reopened on mount.
+  const F = tileEl("F");
+  reconcile(F, "p1");
+  await flush();
+  assert.deepEqual(views, ["p1:/workspace/a.md"], "F's stored file is opened again");
+  assert.equal(view("F", "p1").filePath, "/workspace/a.md");
+  assert.equal(F.host.innerHTML, "file=/workspace/a.md loaded");
+  assert.equal(calls.persist, 0, "reopening the stored file saves nothing");
+
+  // ---- Pod mismatch: G shows p2 now; b.txt of p1 is never opened there.
+  const G = tileEl("G");
+  views.length = 0;
+  reconcile(G, "p2");
+  await flush();
+  assert.deepEqual(views, [], "a path of p1 is not opened against p2");
+  assert.equal(view("G", "p2").filePath, "");
+  same(leafOf("G").file, { podId: "p1", path: "/workspace/b.txt" }, "p1's file is kept while G shows p2");
+  assert.equal(calls.persist, 0);
+  // Back on p1, G opens it.
+  reconcile(G, "p1");
+  await flush();
+  assert.deepEqual(views, ["p1:/workspace/b.txt"]);
+  assert.equal(view("G", "p1").filePath, "/workspace/b.txt");
+
+  // ---- A stored file that is gone: dropped quietly, the tile shows its tree.
+  const H = tileEl("H");
+  views.length = 0;
+  reconcile(H, "p1");
+  await flush();
+  assert.deepEqual(views, ["p1:/workspace/gone.md"]);
+  const vh = view("H", "p1");
+  assert.equal(vh.filePath, "", "the gone file is closed");
+  assert.equal(vh.fileError, "", "no error is shown in the tile");
+  assert.equal(H.host.innerHTML, "file=");
+  assert.equal(leafOf("H").file, undefined, "the stale path is dropped");
+  assert.equal(calls.persist, 1, "and the layout saved without it");
+  assert.equal(calls.toast.length, 1);
+  assert.match(calls.toast[0][0], /gone\.md/);
+  assert.equal(calls.toast[0][1], "", "a quiet note, not an error");
+
+  // ---- Opening a file stores it; the stored layout carries it.
+  calls.persist = 0;
+  await run("loadWorkspaceFile")(vh, "/workspace/a.md");
+  same(leafOf("H").file, { podId: "p1", path: "/workspace/a.md" });
+  assert.ok(calls.persist >= 1, "opening a file saves the layout");
+  const stored = JSON.parse(JSON.stringify(sb.state.tileRoot));
+  assert.deepEqual(stored.b.b.file, { podId: "p1", path: "/workspace/a.md" });
+  assert.equal(JSON.stringify(stored).includes('"content"'), false, "no file contents in the layout");
+  // Opening a file in G's p2 view moves G's stored file to p2.
+  reconcile(G, "p2");
+  await run("loadWorkspaceFile")(view("G", "p2"), "/workspace/c.md");
+  same(leafOf("G").file, { podId: "p2", path: "/workspace/c.md" });
+
+  // ---- Closing the file forgets it.
+  calls.persist = 0;
+  sb.closeWorkspaceFile(vh);
+  run("renderFilesViewPaneIfVisible")(vh);
+  assert.equal(leafOf("H").file, undefined, "a closed file is forgotten");
+  assert.equal(calls.persist, 1);
+
+  // ---- Round trip through a reload: F and G reopen what they showed.
+  reload();
+  views.length = 0;
+  const F2 = tileEl("F"), G2 = tileEl("G"), H2 = tileEl("H");
+  reconcile(F2, "p1");
+  reconcile(G2, "p2");
+  reconcile(H2, "p1");
+  await flush();
+  assert.deepEqual(views.sort(), ["p1:/workspace/a.md", "p2:/workspace/c.md"]);
+  assert.equal(view("H", "p1").filePath, "", "H had closed its file");
+
+  // ---- Locked: the tile shows the lock screen and keeps the path; after the
+  // unlock the file opens again.
+  locked.add("p1");
+  run("purgeLockedPodFiles")("p1");
+  run("syncFilesTiles")();
+  assert.equal(F2.host.innerHTML, "LOCKED");
+  assert.equal(view("F", "p1").filePath, "");
+  same(leafOf("F").file, { podId: "p1", path: "/workspace/a.md" }, "a lock keeps the stored path");
+  locked.delete("p1");
+  run("resetUnlockedWorkspaceState")("p1");
+  views.length = 0;
+  run("syncFilesTiles")();
+  await flush();
+  run("syncFilesTiles")();
+  await flush();
+  assert.ok(views.includes("p1:/workspace/a.md"), "the file opens again after the unlock: " + views);
+  assert.equal(view("F", "p1").filePath, "/workspace/a.md");
+
+  // ---- A deleted Pod takes its stored file with it.
+  const pruned = run("repointFollowingToolLeaves")(sb.state.tileRoot, (id) => id === "p1", "p1");
+  const g = run("findTileLeafById")(pruned, "G");
+  assert.equal(g.file, undefined, "p2's file goes with p2");
+  assert.equal(g.podId, "p1");
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Files preview VM test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

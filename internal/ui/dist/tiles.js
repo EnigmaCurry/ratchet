@@ -16,9 +16,15 @@ let tileNodeSeq = 0;
 //              chat leaves and loads unchanged; a chat leaf with no botId and a
 //              podId is a locked Pod's lock screen.)
 //   Tool leaf: { type: "leaf", id: string, kind: "terminal" | "files" | "preview",
-//                podId: string, follow?: true }
+//                podId: string, follow?: true, file?: { podId: string, path: string } }
 //              Pinned to `podId`; with `follow` the app shows the focused
 //              chat's Pod instead and `podId` remembers the last one shown.
+//              A Files leaf's optional `file` is the file its preview showed
+//              (a path only, never its contents), with the Pod it belongs to:
+//              it is reopened after a reload or a workspace switch only while
+//              the tile shows that same Pod (filesTilePreviewPath). Layouts
+//              stored before it load unchanged, and a build that does not
+//              know it drops it, losing nothing but the reopened file.
 //   Webview leaf: { type: "leaf", id: string, kind: "webview", podId: string, view: string }
 //              A tool leaf pinned to a Pod and to the name of one of its
 //              [[view]]s (/workspace/etc/services.toml); it never follows.
@@ -104,7 +110,55 @@ export function createToolTileLeaf(kind, podId, opts = {}) {
   };
   if (leaf.kind === "webview") leaf.view = String(opts.view || "");
   else if (opts.follow === true) leaf.follow = true;
+  if (leaf.kind === "files") {
+    const file = cleanFilesTilePreview(opts.file);
+    if (file) leaf.file = file;
+  }
   return leaf;
+}
+
+// ---- A Files tile's previewed file ------------------------------------------
+
+export const MAX_FILES_TILE_PREVIEW_PATH = 4096;
+
+// `raw` as a Files leaf's `file` ({ podId, path }), or null when it is not
+// one: a Pod id and an absolute path under /workspace with no "." or ".."
+// segment, no control character and no trailing slash.
+export function cleanFilesTilePreview(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const podId = typeof raw.podId === "string" ? raw.podId.trim() : "";
+  const path = typeof raw.path === "string" ? raw.path : "";
+  if (!podId || !isFilesTilePreviewPath(path)) return null;
+  return { podId, path };
+}
+
+export function isFilesTilePreviewPath(path) {
+  if (typeof path !== "string" || path.length > MAX_FILES_TILE_PREVIEW_PATH) return false;
+  if (!path.startsWith("/workspace/") || path.endsWith("/")) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(path)) return false;
+  return path.slice("/workspace/".length).split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+// The file a Files leaf reopens while it shows `podId`, or "" (none stored,
+// or stored for another Pod: a path is never opened against another Pod).
+export function filesTilePreviewPath(leaf, podId) {
+  if (!leaf || tileLeafKind(leaf) !== "files" || !podId) return "";
+  const file = cleanFilesTilePreview(leaf.file);
+  return file && file.podId === podId ? file.path : "";
+}
+
+// A Files leaf's `file` after its view of `podId` shows `path` ("" for no
+// file): that file, or with no file the stored one cleared when it was this
+// Pod's and kept when it was another's. Returns `current` itself when nothing
+// changes.
+export function nextFilesTilePreview(current, podId, path) {
+  const cur = cleanFilesTilePreview(current);
+  if (podId && isFilesTilePreviewPath(path)) {
+    return cur && cur.podId === podId && cur.path === path ? current : { podId, path };
+  }
+  if (!cur || cur.podId === podId) return null;
+  return current;
 }
 
 export function collectTileLeaves(node, out = []) {
@@ -1219,7 +1273,13 @@ export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
     if (seenKeys.has(key)) return null;
     seenKeys.add(key);
   }
-  return podId === leaf.podId ? leaf : { ...leaf, podId };
+  // A Files leaf's previewed file goes with its Pod (it would never be opened
+  // again).
+  const dropFile = Boolean(leaf.file) && !exists(leaf.file.podId);
+  if (podId === leaf.podId && !dropFile) return leaf;
+  const next = { ...leaf, podId };
+  if (dropFile) delete next.file;
+  return next;
 }
 
 // Second pass of a reconcile, once the focused chat is known: following tool
@@ -1352,7 +1412,7 @@ export function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenK
         while (seenNodeIds.has(toolId));
       }
       seenNodeIds.add(toolId);
-      return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true, view });
+      return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true, view, file: rawNode.file });
     }
     const botId = typeof rawNode.botId === "string" ? rawNode.botId.trim() : "";
     const podId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";

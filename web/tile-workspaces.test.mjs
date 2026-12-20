@@ -318,3 +318,11 @@ test("a document is stored as version 2 while a tree has a Webview tile, and eit
   assert.equal(clean.workspaces[0].tileRoot.kind, "webview", "the second tile of the view in one workspace is dropped");
   assert.equal(clean.workspaces[1].tileRoot.kind, "webview", "the same view in another workspace stays");
 });
+
+test("a Files tile's previewed file keeps the document at version 1 and survives its cleaning", () => {
+  const root = split("s", "horizontal", 0.5, leaf("a", "bot-a"), { type: "leaf", id: "f1", kind: "files", podId: "pod-1", file: { podId: "pod-1", path: "/workspace/a.md" } });
+  const doc = W.seedTileWorkspaces(root, "a");
+  assert.equal(W.tileWorkspacesVersionFor(doc), W.TILE_WORKSPACES_VERSION);
+  const back = W.sanitizeTileWorkspaces(JSON.parse(JSON.stringify(W.tileWorkspacesForStorage(doc))));
+  assert.deepEqual(back.workspaces[0].tileRoot.b.file, { podId: "pod-1", path: "/workspace/a.md" });
+});

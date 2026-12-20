@@ -1402,3 +1402,76 @@ test("Restore views goes beside another tile when beside the focused one would t
   T.restoreViewsPlacement(root, "f", "p", names(3), 1280, true, 720);
   assert.equal(Number(T.nextTileNodeId("x").split("-")[1]), Number(before) + 1);
 });
+
+// ---- A Files tile's previewed file (backlog #104) ---------------------------
+
+const filesLeaf = (id, podId, extra = {}) => ({ type: "leaf", id, kind: "files", podId, ...extra });
+
+test("a Files leaf's previewed file survives the stored layout's round trip", () => {
+  const root = split("s", "horizontal", 0.5, leaf("c", "bot-a", { podId: "p1" }), filesLeaf("f1", "p1", { file: { podId: "p1", path: "/workspace/notes/a.md" } }));
+  const back = T.sanitizeTileTreeFromJSON(JSON.parse(JSON.stringify(root)));
+  assert.deepEqual(back.b.file, { podId: "p1", path: "/workspace/notes/a.md" });
+  assert.equal(T.filesTilePreviewPath(back.b, "p1"), "/workspace/notes/a.md");
+  // Only the path and its Pod are kept, nothing else that rode along.
+  const extra = T.sanitizeTileTreeFromJSON(filesLeaf("f2", "p1", { file: { podId: "p1", path: "/workspace/a.md", content: "secret" } }));
+  assert.deepEqual(Object.keys(extra.file).sort(), ["path", "podId"]);
+});
+
+test("layouts stored without a previewed file load unchanged", () => {
+  const back = T.sanitizeTileTreeFromJSON(filesLeaf("f1", "p1", { follow: true }));
+  assert.deepEqual(back, { type: "leaf", id: "f1", kind: "files", podId: "p1", follow: true });
+  assert.equal(T.filesTilePreviewPath(back, "p1"), "");
+});
+
+test("only Files leaves keep a previewed file, and only a clean path", () => {
+  assert.equal(T.sanitizeTileTreeFromJSON(term("t1", "p1", { file: { podId: "p1", path: "/workspace/a.md" } })).file, undefined);
+  for (const bad of [
+    null, "x", [], { podId: "", path: "/workspace/a.md" }, { podId: "p1" }, { podId: "p1", path: "" },
+    { podId: "p1", path: "/etc/passwd" }, { podId: "p1", path: "/workspace" }, { podId: "p1", path: "/workspace/" },
+    { podId: "p1", path: "/workspace/../etc/passwd" }, { podId: "p1", path: "/workspace/a/./b" },
+    { podId: "p1", path: "/workspace//a" }, { podId: "p1", path: "/workspace/dir/" }, { podId: "p1", path: "/workspace/a\nb" },
+    { podId: "p1", path: "/workspace/" + "x".repeat(T.MAX_FILES_TILE_PREVIEW_PATH) },
+  ]) {
+    const back = T.sanitizeTileTreeFromJSON(filesLeaf("f1", "p1", { file: bad }));
+    assert.ok(back, "a bad file never drops the tile itself");
+    assert.equal(back.file, undefined, JSON.stringify(bad));
+  }
+});
+
+test("a previewed file is never opened against another Pod", () => {
+  const f = T.sanitizeTileTreeFromJSON(filesLeaf("f1", "p2", { follow: true, file: { podId: "p1", path: "/workspace/a.md" } }));
+  assert.equal(T.filesTilePreviewPath(f, "p2"), "", "the tile shows p2: p1's path is not for it");
+  assert.equal(T.filesTilePreviewPath(f, "p1"), "/workspace/a.md");
+  assert.equal(T.filesTilePreviewPath(f, ""), "");
+  assert.equal(T.filesTilePreviewPath(term("t1", "p1", { file: { podId: "p1", path: "/workspace/a.md" } }), "p1"), "", "not a Files leaf");
+});
+
+test("nextFilesTilePreview: open, close, and another Pod's view", () => {
+  const a = { podId: "p1", path: "/workspace/a.md" };
+  assert.deepEqual(T.nextFilesTilePreview(undefined, "p1", "/workspace/a.md"), a, "opening stores the file");
+  assert.equal(T.nextFilesTilePreview(a, "p1", "/workspace/a.md"), a, "the same file: unchanged");
+  assert.deepEqual(T.nextFilesTilePreview(a, "p1", "/workspace/b.md"), { podId: "p1", path: "/workspace/b.md" });
+  assert.deepEqual(T.nextFilesTilePreview(a, "p2", "/workspace/c.md"), { podId: "p2", path: "/workspace/c.md" }, "a file opened for another Pod replaces it");
+  assert.equal(T.nextFilesTilePreview(a, "p1", ""), null, "closing the file forgets it");
+  assert.equal(T.nextFilesTilePreview(a, "p2", ""), a, "another Pod's view with no file keeps it");
+  assert.equal(T.nextFilesTilePreview(undefined, "p1", ""), null);
+  assert.equal(T.nextFilesTilePreview(a, "p1", "/etc/passwd"), null, "a path outside /workspace is not stored");
+});
+
+test("a previewed file goes with its Pod; moves and reconciles keep it otherwise", () => {
+  const file = { podId: "p1", path: "/workspace/a.md" };
+  const pinned = filesLeaf("f1", "p1", { file });
+  assert.equal(T.reconcileToolTileLeaf(pinned, { podExists: (id) => id === "p1" }), pinned, "unchanged leaf kept as is");
+  const follower = filesLeaf("f2", "p1", { follow: true, file });
+  const moved = T.reconcileToolTileLeaf(follower, { podExists: (id) => id === "p2", followPodId: "p2" });
+  assert.equal(moved.podId, "p2");
+  assert.equal(moved.file, undefined, "p1 is gone: its file goes too");
+  const otherPod = filesLeaf("f3", "p2", { follow: true, file });
+  const kept = T.reconcileToolTileLeaf(otherPod, { podExists: () => true });
+  assert.deepEqual(kept.file, file, "p1 still exists: kept while the tile shows p2");
+  // Dragging the tile elsewhere keeps the leaf, file and all.
+  const root = split("s", "horizontal", 0.5, leaf("c", "bot-a", { podId: "p1" }), pinned);
+  const res = T.applyToolTileDrop(root, "c", "c", "left", { tileId: "f1" });
+  const after = T.collectToolTileLeaves(res.root, "files")[0];
+  assert.deepEqual(after.file, file);
+});

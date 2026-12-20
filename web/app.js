@@ -43,6 +43,8 @@ import {
   restoreViewTiles,
   restoreViewsPlacement,
   TILE_GRID_CHROME_PX,
+  filesTilePreviewPath,
+  nextFilesTilePreview,
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
@@ -9385,6 +9387,8 @@ function syncFilesTileView(ws, pod) {
     void hydrateWorkspaceTree(pod.id, { force: true });
     return;
   }
+  restoreFilesTilePreview(ws, pod);
+  syncFilesTilePreviewLeaf(ws);
   if (!ws.hydratedTree && !ws.hydratingTree) {
     cancelWorkspaceAutoRefresh(ws);
     void hydrateWorkspaceTree(pod.id);
@@ -18681,6 +18685,8 @@ function resetUnlockedWorkspaceState(podId) {
     view._revealPath = null;
     view.selectedPaths.clear();
     view.selectionAnchorPath = "";
+    // The tile's stored file opens again now that the Pod is unlocked.
+    view._previewRestored = false;
   }
   cache.locked = false;
   cache.rootError = "";
@@ -23530,6 +23536,7 @@ function getFilesView(viewId, podId) {
     _loadReqId: 0,
     showTreeInCompactViewer: false,
     _revealPath: null,
+    _previewRestored: false, // the tile's stored file was reopened (or there was none)
     selectedPaths: new Set(),
     selectionAnchorPath: "",
     uploadStatus: null, // { active, text } while a drag-in/upload is running
@@ -23625,6 +23632,54 @@ function renderFilesTileViewIfVisible(ws, render) {
   if (!isFilesViewVisible(ws)) return;
   const pod = filesViewPod(ws);
   if (pod) render(pod);
+  syncFilesTilePreviewLeaf(ws);
+}
+
+// ---- A Files tile's previewed file, kept in the tile layout ---------------
+// A Files leaf's `file` ({ podId, path }, tiles.js) is the file its preview
+// shows, so a reload or a workspace switch opens it again. Only the path is
+// kept, and only for the Pod it was opened in: a tile showing another Pod
+// (one that follows the focused chat) never opens it there.
+
+// Once per view (and again after the Pod is unlocked): opens the file the
+// tile's leaf stored for this Pod, unless the view already shows something.
+function restoreFilesTilePreview(ws, pod) {
+  if (!ws || !pod || ws._previewRestored) return;
+  ws._previewRestored = true;
+  if (ws.filePath || ws.dirPath) return;
+  const leaf = findTileLeafById(state.tileRoot, ws.viewId);
+  const path = filesTilePreviewPath(leaf, pod.id);
+  if (path) void loadWorkspaceFile(ws, path, { restoring: true });
+}
+
+// Writes the file a Files view shows into its tile's leaf (and saves the
+// layout) when it changed. Not while the Pod is locked (its views are closed
+// then, and the file opens again after the unlock) nor before the stored
+// file was tried.
+function syncFilesTilePreviewLeaf(ws) {
+  if (!ws || !ws._previewRestored || ws.locked) return;
+  const pod = filesViewPod(ws);
+  if (!pod || isPodLocked(pod)) return;
+  const leaf = findTileLeafById(state.tileRoot, ws.viewId);
+  if (!leaf || leaf.kind !== "files") return;
+  const shown = ws.filePath && !ws.fileDeleted ? ws.filePath : "";
+  const next = nextFilesTilePreview(leaf.file, ws.podId, shown);
+  if ((next || null) === (leaf.file || null)) return;
+  if (next) leaf.file = next;
+  else delete leaf.file;
+  persistTileLayout();
+}
+
+// The stored file could not be opened again (gone, unreadable): the tile
+// shows its tree as usual, with a quiet note, and forgets the path.
+function dropRestoredFilesTilePreview(ws, filePath) {
+  closeWorkspaceFile(ws);
+  const leaf = findTileLeafById(state.tileRoot, ws.viewId);
+  if (leaf && leaf.kind === "files" && filesTilePreviewPath(leaf, ws.podId) === filePath) {
+    delete leaf.file;
+    persistTileLayout();
+  }
+  toast(`Could not reopen ${filePath.replace(/^\/workspace\//, "")}: it is gone or cannot be read.`);
 }
 
 // The Files tiles showing `podId` now.
@@ -25547,6 +25602,12 @@ async function loadWorkspaceFile(view, filePath, opts = {}) {
     if (reqId !== ws._loadReqId || ws.filePath !== filePath || !curPod || isPodLocked(curPod)) return;
     const msg = e.message || String(e);
     ws.fileLoading = false;
+    if (opts.restoring && !isPodLocked(pod) && !/423|locked/i.test(msg)) {
+      // The file the tile showed before the reload is gone or unreadable.
+      dropRestoredFilesTilePreview(ws, filePath);
+      renderFilesViewPaneIfVisible(ws);
+      return;
+    }
     if (/directory/i.test(msg) || /400/.test(msg)) {
       // `path` was actually a directory — open it in the tree instead.
       closeWorkspaceFile(ws);
