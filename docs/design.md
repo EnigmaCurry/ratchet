@@ -1410,7 +1410,16 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     that sticks. If other tabs meanwhile fill the stored document to 12
     workspaces, a pending one cannot be added: the tab drops it, tiles and
     all, tells the user once (a toast naming it), and moves to a workspace
-    that is there if it was the one shown.
+    that is there if it was the one shown. **Clearing the site's storage**
+    in one tab (or the browser's site data while tabs are open) is not
+    heard by the others (a `storage` event with no key is ignored): each
+    open tab keeps its workspaces in memory and writes them all back at its
+    next save, and the migration flag stays unset (the document is itself
+    the record that the migration is done). A tab loaded after the clear
+    starts with nothing until then, and takes the workspaces when that save
+    is heard. So to start from nothing, close the other tabs first; this is
+    accepted rather than treating a clear as a close of every workspace,
+    which a stray clear in one tab would turn into the loss of all.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
