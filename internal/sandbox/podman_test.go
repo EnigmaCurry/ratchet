@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -148,9 +149,10 @@ func TestInspectRuntimeAndPodmanHostConfig(t *testing.T) {
 	if rt.UseInit() {
 		t.Fatalf("Podman UseInit() = true, want false")
 	}
-	secOpts := rt.EncryptedSecurityOpts()
-	if len(secOpts) != 1 || secOpts[0] != "label=disable" {
-		t.Fatalf("Podman SELinux EncryptedSecurityOpts = %v, want [label=disable]", secOpts)
+	// The crypt helper never gets label=disable (encrypted Pods are refused
+	// on SELinux hosts), and Podman without AppArmor needs nothing.
+	if secOpts := rt.EncryptedSecurityOpts(); len(secOpts) != 0 {
+		t.Fatalf("Podman SELinux EncryptedSecurityOpts = %v, want none", secOpts)
 	}
 	if got := rt.MemorySwapFor(512 << 20); got != 0 {
 		t.Fatalf("MemorySwapFor with SwapLimit=false = %d, want 0", got)
@@ -185,9 +187,8 @@ func TestInspectRuntimeAndPodmanHostConfig(t *testing.T) {
 	if _, hasSwap := hc["MemorySwap"]; hasSwap {
 		t.Fatalf("HostConfig.MemorySwap should be omitted when SwapLimit=false, got %v", hc["MemorySwap"])
 	}
-	opts := hc["SecurityOpt"].([]any)
-	if len(opts) != 1 || opts[0] != "label=disable" {
-		t.Fatalf("HostConfig.SecurityOpt = %v, want [label=disable]", opts)
+	if opts, _ := hc["SecurityOpt"].([]any); len(opts) != 0 {
+		t.Fatalf("HostConfig.SecurityOpt = %v, want none", opts)
 	}
 
 	// Verify UpdateContainerResources omits MemorySwap when SwapLimit=false.
@@ -249,5 +250,48 @@ func TestPodmanRuntimeLogsExperimentalWarningOnce(t *testing.T) {
 	}
 	if strings.Count(out, "Podman container backend is EXPERIMENTAL") != 1 {
 		t.Fatalf("expected warning exactly once, got %q", out)
+	}
+}
+
+// TestEncryptedSecurityOptsNeverDisableLabels (#103 review N1): no engine
+// or host combination gives the crypt helper label=disable, and only an
+// exact name=selinux SecurityOptions field marks a host as SELinux.
+func TestEncryptedSecurityOptsNeverDisableLabels(t *testing.T) {
+	for _, rt := range []RuntimeInfo{
+		{Kind: "podman"},
+		{Kind: "podman", SELinux: true},
+		{Kind: "podman", AppArmor: true},
+		{Kind: "podman", SELinux: true, AppArmor: true},
+		{Kind: "docker"},
+		{Kind: "docker", SELinux: true},
+	} {
+		opts := rt.EncryptedSecurityOpts()
+		for _, o := range opts {
+			if strings.Contains(o, "label") {
+				t.Errorf("%+v: EncryptedSecurityOpts = %v", rt, opts)
+			}
+		}
+		want := "apparmor=unconfined"
+		if !rt.IsPodman() {
+			want = "apparmor:unconfined"
+		}
+		if (rt.AppArmor || !rt.IsPodman()) != slices.Contains(opts, want) {
+			t.Errorf("%+v: EncryptedSecurityOpts = %v", rt, opts)
+		}
+	}
+	for _, tc := range []struct {
+		opts []string
+		want bool
+	}{
+		{[]string{"name=selinux"}, true},
+		{[]string{"name=seccomp,profile=default", "NAME=SELinux"}, true},
+		{[]string{"name=seccomp,profile=default", "name=rootless"}, false},
+		{[]string{"name=selinuxish"}, false},
+		{[]string{"name=seccomp,profile=/etc/selinux/x.json"}, false},
+		{[]string{"label=selinux"}, false},
+	} {
+		if got := hasSecurityOption(tc.opts, "name=selinux"); got != tc.want {
+			t.Errorf("hasSecurityOption(%v) = %v, want %v", tc.opts, got, tc.want)
+		}
 	}
 }

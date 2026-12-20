@@ -59,23 +59,33 @@ func (r RuntimeInfo) UseInit() bool {
 // for an encrypted Pod's crypt helper (crypt_helper.go), which opens
 // /dev/fuse and mounts it into the Pod's mount namespace: Docker's AppArmor
 // profile denies mount. The Pod container itself gets none of these.
+//
+// Never label=disable: encrypted Pods are refused on SELinux hosts
+// (encrypted_selinux.go), so the helper never needs it, and no container
+// Ratchet makes runs as spc_t.
 func (r RuntimeInfo) EncryptedSecurityOpts() []string {
 	if !r.IsPodman() {
 		return []string{"apparmor:unconfined"}
 	}
-	var opts []string
-	if r.SELinux {
-		opts = append(opts, "label=disable")
-	}
 	if r.AppArmor {
-		opts = append(opts, "apparmor=unconfined")
+		// Podman uses '=' syntax.
+		return []string{"apparmor=unconfined"}
 	}
-	if len(opts) == 0 {
-		// Podman uses '=' syntax; disable MAC confinement when capabilities
-		// weren't reported so /dev/fuse mounts work out of the box.
-		opts = []string{"label=disable"}
+	return nil
+}
+
+// hasSecurityOption reports whether one of an engine's SecurityOptions
+// entries ("name=seccomp,profile=default", ...) has the exact field want
+// (e.g. "name=selinux"), case-insensitively.
+func hasSecurityOption(opts []string, want string) bool {
+	for _, opt := range opts {
+		for _, kv := range strings.Split(opt, ",") {
+			if strings.EqualFold(strings.TrimSpace(kv), want) {
+				return true
+			}
+		}
 	}
-	return opts
+	return false
 }
 
 // MemorySwapFor returns the MemorySwap limit to send alongside memBytes, or 0
@@ -143,13 +153,12 @@ func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) 
 		if strings.Contains(low, "rootless") {
 			info.Rootless = true
 		}
-		if strings.Contains(low, "selinux") {
-			info.SELinux = true
-		}
 		if strings.Contains(low, "apparmor") {
 			info.AppArmor = true
 		}
 	}
+	// Exactly as ProbeSELinux reads it.
+	info.SELinux = hasSecurityOption(payload.SecurityOptions, "name=selinux")
 	return info, nil
 }
 
@@ -230,13 +239,7 @@ func (c *DockerClient) ProbeSELinux(ctx context.Context, podman bool) (bool, err
 		if jerr := json.Unmarshal(raw, &payload); jerr != nil {
 			infoErr = jerr
 		} else {
-			for _, opt := range payload.SecurityOptions {
-				for _, kv := range strings.Split(opt, ",") {
-					if strings.EqualFold(strings.TrimSpace(kv), "name=selinux") {
-						enabled = true
-					}
-				}
-			}
+			enabled = hasSecurityOption(payload.SecurityOptions, "name=selinux")
 			podman = podman || podmanHeaders(resp.Header)
 		}
 	}
