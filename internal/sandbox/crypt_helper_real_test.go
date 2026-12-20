@@ -289,8 +289,9 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 	// operation holds the Pod's lock (review S1): the plaintext goes at
 	// once, not when the holder gives up; then both containers go and the
 	// volume stays. The holder used to be a ReadFile of a FIFO the bot
-	// planted; reads are bounded now (backlog #112), so it is modelled as
-	// a ps.mu holder blocked until its ctx ends, as a stuck exec is.
+	// planted; reads are bounded now (backlog #112), so the holder is a
+	// real exec that never ends (sleep 1000) run under ps.lock: Lock must
+	// cancel its ctx, which closes the exec's connection.
 	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
 		t.Fatalf("boot before Lock: %v", err)
 	}
@@ -302,14 +303,21 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 	readDone := make(chan struct{})
 	holding := make(chan struct{})
 	go func() {
+		defer close(readDone)
 		ps := mgr.getPodState(podKey(pod))
 		hctx, unlock := ps.lock(rctx)
+		defer unlock()
+		cid := ps.containerID
 		close(holding)
-		<-hctx.Done() // stuck, like an exec that never ends
-		unlock()
-		close(readDone)
+		_, _, _, _ = mgr.execInContainer(hctx, cid, ExecConfig{AttachStdout: true, AttachStderr: true, Cmd: []string{"sleep", "1000"}}, false)
 	}()
 	<-holding
+	time.Sleep(time.Second) // the exec is running, ps.mu held
+	select {
+	case <-readDone:
+		t.Fatal("the sleep 1000 exec returned at once; the hold is not reproduced")
+	default:
+	}
 	mgr.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
 	lockStart := time.Now()
 	lockDone := make(chan error, 1)
