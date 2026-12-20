@@ -274,9 +274,9 @@ func TestFirewallSidecarLifecycleLiveReloadAndOfflineSwitch(t *testing.T) {
 	if podCont.hostname != "" {
 		t.Errorf("podCont.hostname = %q, want empty when sharing sidecar netns", podCont.hostname)
 	}
-	if podCont.user != "1000:1000" || slices.Contains(podCont.capAdd, "NET_ADMIN") || slices.Contains(podCont.capAdd, "NET_RAW") ||
-		!reflect.DeepEqual(podCont.capDrop, []string{"ALL"}) {
-		t.Errorf("podCont must run as 1000:1000 with CapDrop ALL and no NET_ADMIN/NET_RAW, got user=%q capAdd=%v capDrop=%v", podCont.user, podCont.capAdd, podCont.capDrop)
+	if podCont.user != "1000:1000" || len(podCont.capAdd) != 0 ||
+		!slices.Contains(podCont.capDrop, "NET_ADMIN") || !slices.Contains(podCont.capDrop, "NET_RAW") {
+		t.Errorf("podCont must run as 1000:1000 with no CapAdd and NET_ADMIN/NET_RAW dropped, got user=%q capAdd=%v capDrop=%v", podCont.user, podCont.capAdd, podCont.capDrop)
 	}
 	fd.mu.Unlock()
 

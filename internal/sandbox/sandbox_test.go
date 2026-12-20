@@ -652,6 +652,7 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 			"NetworkMode":    netMode,
 			"CapAdd":         append([]string(nil), c.capAdd...),
 			"CapDrop":        append([]string(nil), c.capDrop...),
+			"SecurityOpt":    append([]string(nil), c.securityOpt...),
 			"ReadonlyRootfs": c.readonlyRootfs,
 			"Memory":         c.memory,
 			"MemorySwap":     c.memorySwap,

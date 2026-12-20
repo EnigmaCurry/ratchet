@@ -84,9 +84,13 @@ type SandboxManager struct {
 
 	reapOnce sync.Once
 
-	rtMu           sync.Mutex
-	rtCached       bool
-	rtInfo         RuntimeInfo
+	rtMu     sync.Mutex
+	rtCached bool
+	rtInfo   RuntimeInfo
+	// rtRetryAt, when set, is when a failed GET /info probe (whose Docker
+	// fallback is in rtInfo) may be tried again; a failure is never cached
+	// for good.
+	rtRetryAt      time.Time
 	podmanWarnOnce sync.Once
 
 	quotaMu         sync.RWMutex
@@ -108,12 +112,16 @@ type SandboxManager struct {
 	svcCb   func(podsvc.Event)
 }
 
+// runtimeProbeRetry is how long a failed GET /info probe's Docker fallback
+// is served before the probe is tried again.
+const runtimeProbeRetry = 30 * time.Second
+
 // RuntimeInfo returns cached container engine metadata probed from GET /info,
 // honoring any explicit RATCHET_CONTAINER_RUNTIME override and gracefully
 // falling back to Docker defaults when /info is blocked by docker-socket-proxy.
 func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	m.rtMu.Lock()
-	if m.rtCached {
+	if m.rtCached && (m.rtRetryAt.IsZero() || time.Now().Before(m.rtRetryAt)) {
 		info := m.rtInfo
 		m.rtMu.Unlock()
 		return info
@@ -121,8 +129,10 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	m.rtMu.Unlock()
 
 	info, err := m.docker.InspectRuntime(ctx)
+	var retryAt time.Time
 	if err != nil {
 		info = DefaultDockerRuntimeInfo()
+		retryAt = time.Now().Add(runtimeProbeRetry)
 	}
 	switch strings.ToLower(strings.TrimSpace(m.cfg.ContainerRuntime)) {
 	case "podman":
@@ -134,6 +144,7 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	m.rtMu.Lock()
 	m.rtInfo = info
 	m.rtCached = true
+	m.rtRetryAt = retryAt
 	m.rtMu.Unlock()
 
 	if info.IsPodman() {
@@ -405,7 +416,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		if ps.containerID != "" {
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-				if insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening.Label) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 					m.recordRunningPod(pod)
 					return insp.ID, nil
 				}
@@ -415,7 +426,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 		}
 		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-			if insp.State.Running && insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening.Label) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+			if insp.State.Running && insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
 				return insp.ID, nil
@@ -432,7 +443,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ierr != nil || !insp.State.Running {
 					return "", false, nil
 				}
-				if insp.Config.User != sandboxUserSpec || !sameImageRef(insp.Config.Image, image) || !hasPodHardening(insp, hardening.Label) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User != sandboxUserSpec || !sameImageRef(insp.Config.Image, image) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
 					return "", false, nil
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {

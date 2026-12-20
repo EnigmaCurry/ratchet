@@ -191,3 +191,76 @@ func TestPodHardeningRawSocketDeniedOnPodmanReal(t *testing.T) {
 		})
 	}
 }
+
+// TestPodHardeningForgedLabelNotReusedOnPodmanReal (review of #101): image
+// labels are copied onto a container whose create request does not set the
+// key, so a container made before the hardening profile, from an image that
+// carries a forged ratchet.hardening label, carries the label too. Ensure
+// must still recreate it: the label alone is not proof of the profile.
+func TestPodHardeningForgedLabelNotReusedOnPodmanReal(t *testing.T) {
+	tb := newTmuxBox(t)
+	if tb.rt != "podman" {
+		t.Skip("needs podman system service")
+	}
+	base := capsTestImage(t)
+	sock := startTestPodmanServiceConf(t, podmanDockerLikeCaps)
+	label := podContainerHardening(RuntimeInfo{Kind: "podman"}, false).Label
+	forged := "localhost/ratchet-forgedlabel:" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte("FROM "+base+"\nLABEL "+podHardeningLabel+"=\""+label+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("podman", "build", "-q", "-t", forged, dir).CombinedOutput(); err != nil {
+		t.Skipf("cannot build forged-label image (%v): %s", err, lastLines(out, 5))
+	}
+	t.Cleanup(func() { _ = exec.Command("podman", "rmi", "-f", forged).Run() })
+
+	slug := "bl101f-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	pod := model.Pod{ID: "pod-" + slug, Slug: slug, SandboxImage: forged, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
+	var m *SandboxManager
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
+		_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
+		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+		if m != nil {
+			m.docker.transport.CloseIdleConnections()
+		}
+	})
+	mk := func() *SandboxManager {
+		mgr, err := NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(base, "localhost/")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m = mgr
+		return mgr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := mk().EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	cname := PodContainerName(pod)
+	// A container as pre-#101 Ratchet made it: same spec, no caps flags, no label.
+	_ = exec.Command("podman", "--url", "unix://"+sock, "rm", "-f", "-t", "0", cname).Run()
+	out, err := exec.Command("podman", "--url", "unix://"+sock, "run", "-d", "--name", cname, "--user", "1000:1000",
+		"--network", PodNetworkName(pod), "-v", PodVolumeName(pod)+":/workspace", forged, "sleep", "infinity").Output()
+	if err != nil {
+		t.Fatalf("legacy run: %v %s", err, out)
+	}
+	legacyID := strings.TrimSpace(string(out))
+	lbl, _ := exec.Command("podman", "inspect", "--format", "{{index .Config.Labels \""+podHardeningLabel+"\"}}", cname).Output()
+	if strings.TrimSpace(string(lbl)) != label {
+		t.Fatalf("legacy container label = %q, want the image's forged %q (the probe proves nothing)", strings.TrimSpace(string(lbl)), label)
+	}
+	if err := mk().EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := exec.Command("podman", "inspect", "--format", "{{.Id}}", cname).Output()
+	bnd, _ := exec.Command("podman", "exec", "--user", "0:0", cname, "grep", "CapBnd", "/proc/self/status").Output()
+	if strings.TrimSpace(string(id)) == legacyID {
+		t.Fatalf("legacy unhardened container with a forged label reused; root %s", strings.TrimSpace(string(bnd)))
+	}
+	if got := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(bnd)), "CapBnd:")); got != "0000000000000003" {
+		t.Errorf("recreated Pod root CapBnd = %s, want 0000000000000003", got)
+	}
+}

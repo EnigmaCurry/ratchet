@@ -39,6 +39,8 @@ type podHardening struct {
 	CapDrop     []string
 	SecurityOpt []string
 	Label       string
+	// NoNewPrivileges is whether SecurityOpt sets no-new-privileges.
+	NoNewPrivileges bool
 }
 
 // podKeptCaps returns the capabilities a Pod container keeps in its bounding
@@ -64,16 +66,19 @@ func podKeptCaps(encrypted bool) []string {
 
 // podContainerHardening returns the capability profile for a Pod container.
 //
-// Docker: CapDrop ALL and CapAdd the kept capabilities; Docker gives a
-// non-root container process no capabilities, only the bounding set, which
-// root execs (and setuid binaries) draw from.
+// Every capability but the kept ones is dropped by name and none of them is
+// added back: only SYS_ADMIN (in no engine's default set) is added, for
+// encrypted Pods, as before. This is the same on both engines, so the
+// profile never depends on identifying the engine (a failed GET /info probe
+// falls back to assuming Docker):
 //
-// Podman: its compatible API grants every CapAdd capability to a non-root
-// container's processes as ambient capabilities, so adding the kept set back
-// after CapDrop ALL would hand CHOWN and DAC_OVERRIDE to uid 1000. Instead the
-// Pod drops every other capability by name and keeps the default ones it
-// needs without adding them; only SYS_ADMIN (not in Podman's defaults) is
-// added for encrypted Pods, as before.
+//   - Podman's compatible API grants every CapAdd capability to a non-root
+//     container's processes as ambient capabilities, so CapDrop ALL plus
+//     adding the kept set back would hand CHOWN and DAC_OVERRIDE to uid 1000.
+//     Keeping its defaults by not dropping them grants uid 1000 nothing.
+//   - Docker's default set holds every kept capability too, and Docker gives
+//     a non-root container process none of them, only the bounding set,
+//     which root execs (and setuid binaries) draw from.
 //
 // Unencrypted Pods also get no-new-privileges (where root execs keep their
 // capabilities under it: rootExecKeepsCapsUnderNNP), so no setuid binary or
@@ -83,18 +88,13 @@ func podKeptCaps(encrypted bool) []string {
 func podContainerHardening(rt RuntimeInfo, encrypted bool) podHardening {
 	kept := podKeptCaps(encrypted)
 	var h podHardening
-	if rt.IsPodman() {
-		for _, c := range podDropCaps {
-			if !slices.Contains(kept, c) {
-				h.CapDrop = append(h.CapDrop, c)
-			}
+	for _, c := range podDropCaps {
+		if !slices.Contains(kept, c) {
+			h.CapDrop = append(h.CapDrop, c)
 		}
-		if encrypted {
-			h.CapAdd = []string{"SYS_ADMIN"}
-		}
-	} else {
-		h.CapDrop = []string{"ALL"}
-		h.CapAdd = append([]string(nil), kept...)
+	}
+	if encrypted {
+		h.CapAdd = []string{"SYS_ADMIN"}
 	}
 	label := podHardeningVersion + ":caps=" + strings.Join(kept, ",")
 	if encrypted {
@@ -102,6 +102,7 @@ func podContainerHardening(rt RuntimeInfo, encrypted bool) podHardening {
 	} else if rootExecKeepsCapsUnderNNP(rt) {
 		h.SecurityOpt = []string{"no-new-privileges"}
 		label += ":nnp"
+		h.NoNewPrivileges = true
 	}
 	h.Label = label
 	return h
@@ -112,8 +113,9 @@ func podContainerHardening(rt RuntimeInfo, encrypted bool) podHardening {
 // ownership fixup needs. A root exec only has the container process's
 // permitted set to keep: no-new-privileges stops execve raising root to the
 // bounding set. Podman sets the exec's capabilities itself; Docker gives a
-// non-root container permitted capabilities only since Engine 25.0 (before,
-// only the bounding set, so the fixup's chown would fail). An older or
+// non-root container permitted capabilities only since Engine 24.0.6 (before,
+// only the bounding set, so the fixup's chown would fail); the gate is the
+// simpler major version 25, leaving 24.0.6-24.0.9 without it. An older or
 // unknown Docker version (GET /info blocked) gets no no-new-privileges; the
 // dropped capabilities still close the raw-socket path.
 func rootExecKeepsCapsUnderNNP(rt RuntimeInfo) bool {
@@ -130,7 +132,77 @@ func rootExecKeepsCapsUnderNNP(rt RuntimeInfo) bool {
 }
 
 // hasPodHardening reports whether a Pod container inspected as insp was
-// created with the hardening profile labelled want.
-func hasPodHardening(insp *ContainerInspect, want string) bool {
-	return insp != nil && want != "" && insp.Config.Labels[podHardeningLabel] == want
+// created with the hardening profile want.
+//
+// The label alone is not proof: an image's labels are copied onto a
+// container whose create request did not set the same key, so a container
+// made before profiles existed, from an image carrying a forged
+// ratchet.hardening label, would carry it too. The HostConfig is set only by
+// the create request, so it must agree as well:
+//
+//   - CapDrop is non-empty and drops none of the kept capabilities. Docker
+//     reports the list as sent; Podman reports only the drops from its own
+//     default set (never empty: its defaults include capabilities the profile
+//     drops). A container created without the profile reports none.
+//   - CapAdd is exactly SYS_ADMIN for an encrypted Pod and empty otherwise
+//     (Docker as sent, Podman relative to its defaults: the same here).
+//   - SecurityOpt has no-new-privileges when the profile sets it.
+func hasPodHardening(insp *ContainerInspect, want podHardening) bool {
+	if insp == nil || want.Label == "" || insp.Config.Labels[podHardeningLabel] != want.Label {
+		return false
+	}
+	drops := normalizeCaps(insp.HostConfig.CapDrop)
+	if len(drops) == 0 || slices.Contains(drops, "ALL") {
+		return false
+	}
+	for _, c := range drops {
+		if slices.Contains(want.keptCaps(), c) {
+			return false
+		}
+	}
+	if !slices.Equal(normalizeCaps(insp.HostConfig.CapAdd), normalizeCaps(want.CapAdd)) {
+		return false
+	}
+	if want.NoNewPrivileges && !hasNoNewPrivileges(insp.HostConfig.SecurityOpt) {
+		return false
+	}
+	return true
+}
+
+// keptCaps returns the capabilities profile h keeps (those it does not drop).
+func (h podHardening) keptCaps() []string {
+	var kept []string
+	for _, c := range podDropCaps {
+		if !slices.Contains(h.CapDrop, c) {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+// normalizeCaps upper-cases capability names, strips a "CAP_" prefix and
+// sorts them, as engines report them in either form and any order.
+func normalizeCaps(caps []string) []string {
+	out := make([]string, 0, len(caps))
+	for _, c := range caps {
+		c = strings.ToUpper(strings.TrimSpace(c))
+		if c == "" {
+			continue
+		}
+		out = append(out, strings.TrimPrefix(c, "CAP_"))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// hasNoNewPrivileges reports whether a SecurityOpt list (as inspect reports
+// it) sets no-new-privileges.
+func hasNoNewPrivileges(opts []string) bool {
+	for _, o := range opts {
+		switch strings.ToLower(strings.TrimSpace(o)) {
+		case "no-new-privileges", "no-new-privileges:true", "no-new-privileges=true":
+			return true
+		}
+	}
+	return false
 }

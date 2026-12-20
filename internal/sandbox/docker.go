@@ -80,6 +80,7 @@ type ContainerInspect struct {
 		NetworkMode    string   `json:"NetworkMode"`
 		CapAdd         []string `json:"CapAdd"`
 		CapDrop        []string `json:"CapDrop"`
+		SecurityOpt    []string `json:"SecurityOpt"`
 		ReadonlyRootfs bool     `json:"ReadonlyRootfs"`
 		Memory         int64    `json:"Memory"`
 		MemorySwap     int64    `json:"MemorySwap"`
