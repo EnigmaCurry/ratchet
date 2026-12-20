@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -286,6 +287,53 @@ func editShaderViewBlock(old []byte, name, src string, remove bool) ([]byte, sha
 	return []byte(out), ed, nil
 }
 
+// shaderViewEditTries is how often the services file is read and edited
+// again when it changed while shader_view was editing it.
+const shaderViewEditTries = 3
+
+// servicesEditLock is the Pod's lock around shader_view's read, edit and
+// write of the services file, so two calls in one Pod never drop each
+// other's view.
+func (e *Engine) servicesEditLock(podID string) *sync.Mutex {
+	mu, _ := e.servicesEditMu.LoadOrStore(podID, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// updateShaderViewBlock edits the managed block of the Pod's services file
+// under the Pod's lock. The file is read again just before it is written;
+// if anything else (a save in the UI, a bot's write_file) changed it in the
+// meantime, the edit is made again on the new text, so that change is kept.
+func (e *Engine) updateShaderViewBlock(tc *toolCtx, name, src string, remove bool) (shaderViewEdit, error) {
+	mu := e.servicesEditLock(tc.pod.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	for try := 1; ; try++ {
+		old, err := e.readServicesFile(tc)
+		if err != nil {
+			return shaderViewEdit{}, err
+		}
+		data, ed, err := editShaderViewBlock(old, name, src, remove)
+		if err != nil || !ed.Changed {
+			return ed, err
+		}
+		cur, err := e.readServicesFile(tc)
+		if err != nil {
+			return shaderViewEdit{}, err
+		}
+		if !bytes.Equal(cur, old) {
+			if try >= shaderViewEditTries {
+				return shaderViewEdit{}, fmt.Errorf("%s kept changing while shader_view edited it, so nothing was written; try again", podsvc.ConfigPath)
+			}
+			continue
+		}
+		if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, podsvc.ConfigPath, bytes.NewReader(data)); err != nil {
+			return shaderViewEdit{}, err
+		}
+		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{podsvc.ConfigPath}, "shader_view")
+		return ed, nil
+	}
+}
+
 // readServicesFile reads the Pod's services file ("" when there is none).
 func (e *Engine) readServicesFile(tc *toolCtx) ([]byte, error) {
 	if _, err := e.deps.Sandbox.StatWorkspaceFile(tc.ctx, tc.pod, podsvc.ConfigPath); err != nil {
@@ -353,19 +401,9 @@ func (e *Engine) toolShaderView(tc *toolCtx, args map[string]any) (string, error
 		}
 	}
 
-	old, err := e.readServicesFile(tc)
+	ed, err := e.updateShaderViewBlock(tc, name, src, remove)
 	if err != nil {
 		return "", err
-	}
-	data, ed, err := editShaderViewBlock(old, name, src, remove)
-	if err != nil {
-		return "", err
-	}
-	if ed.Changed {
-		if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, podsvc.ConfigPath, bytes.NewReader(data)); err != nil {
-			return "", err
-		}
-		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{podsvc.ConfigPath}, "shader_view")
 	}
 	st, err := mgr.ReloadPodServices(tc.ctx, tc.pod)
 	if err != nil {

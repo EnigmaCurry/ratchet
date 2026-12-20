@@ -57,6 +57,10 @@ type Engine struct {
 	wg        sync.WaitGroup
 	started   bool
 
+	// servicesEditMu holds a *sync.Mutex per Pod id: shader_view's lock
+	// around its edit of the Pod's services file (servicesEditLock).
+	servicesEditMu sync.Map
+
 	// EnableStartTask gates the start_task LLM tool registration. It defaults to
 	// true (set in NewEngine) so live servers let bots delegate work to tasks;
 	// tests can still construct an Engine and flip it false to exercise the

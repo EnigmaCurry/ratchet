@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -171,8 +173,42 @@ func TestDefaultShaderViewName(t *testing.T) {
 // reads the services file the tool wrote, and start runs a service.
 type shaderViewSandbox struct {
 	*fakeSandbox
+	svcMu   sync.Mutex
 	calls   []string
 	running map[string]bool
+	// onRead, when set, runs at each read of the services file (n counts
+	// them from 1), before the read: a stand-in for another writer.
+	onRead   func(n int)
+	reads    int
+	yieldOne bool // yield to other goroutines in each read, to let calls interleave
+}
+
+func (f *shaderViewSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	if path == podsvc.ConfigPath {
+		f.svcMu.Lock()
+		f.reads++
+		n, hook := f.reads, f.onRead
+		f.svcMu.Unlock()
+		if hook != nil {
+			hook(n)
+		}
+		if f.yieldOne {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return f.fakeSandbox.ReadFileBytes(ctx, pod, path, maxBytes)
+}
+
+func (f *shaderViewSandbox) setFile(path, data string) {
+	f.mu.Lock()
+	f.writtenFiles[path] = data
+	f.mu.Unlock()
+}
+
+func (f *shaderViewSandbox) file(path string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.writtenFiles[path]
 }
 
 func (f *shaderViewSandbox) StatWorkspaceFile(ctx context.Context, pod model.Pod, path string) (model.WorkspaceFileStat, error) {
@@ -186,9 +222,9 @@ func (f *shaderViewSandbox) StatWorkspaceFile(ctx context.Context, pod model.Pod
 }
 
 func (f *shaderViewSandbox) status() podsvc.Status {
-	f.mu.Lock()
-	data := f.writtenFiles[podsvc.ConfigPath]
-	f.mu.Unlock()
+	data := f.file(podsvc.ConfigPath)
+	f.svcMu.Lock()
+	defer f.svcMu.Unlock()
 	cfg, err := podsvc.Parse([]byte(data))
 	st := podsvc.Status{PodID: "pod-s", ContainerRunning: true, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: data != ""}
 	if err != nil {
@@ -209,12 +245,16 @@ func (f *shaderViewSandbox) PodServices(context.Context, model.Pod) (podsvc.Stat
 	return f.status(), nil
 }
 func (f *shaderViewSandbox) ReloadPodServices(context.Context, model.Pod) (podsvc.Status, error) {
+	f.svcMu.Lock()
 	f.calls = append(f.calls, "reload")
+	f.svcMu.Unlock()
 	return f.status(), nil
 }
 func (f *shaderViewSandbox) PodServiceAction(_ context.Context, _ model.Pod, name, action string) (podsvc.Status, error) {
+	f.svcMu.Lock()
 	f.calls = append(f.calls, action+":"+name)
 	f.running[name] = action != "stop"
+	f.svcMu.Unlock()
 	return f.status(), nil
 }
 func (f *shaderViewSandbox) PodServiceLogs(context.Context, model.Pod, string, int) (string, error) {
@@ -333,5 +373,67 @@ func TestToolShaderViewLockedPod(t *testing.T) {
 	}
 	if len(sb.calls) != 0 {
 		t.Fatalf("calls %v", sb.calls)
+	}
+}
+
+// Two shader_view calls in one Pod at once (two bots, or a bot and a task)
+// both keep their view: the edit is made under the Pod's lock.
+func TestToolShaderViewConcurrentCallsKeepEveryView(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "preview.example.com")
+	sb.yieldOne = true
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := *tc
+			_, err := e.dispatchTool(&c, "shader_view", map[string]any{"path": "wave.frag", "name": fmt.Sprintf("v%d", i)})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := sb.file(podsvc.ConfigPath)
+	for i := 0; i < n; i++ {
+		viewOf(t, file, fmt.Sprintf("v%d", i))
+	}
+}
+
+// A save of the services file by someone else between shader_view's read and
+// its write (the UI, a bot's write_file) is not lost: the file is read again
+// just before the write, and the edit is made on the new text.
+func TestToolShaderViewKeepsAConcurrentSave(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "preview.example.com")
+	sb.setFile(podsvc.ConfigPath, userServices)
+	saved := userServices + "\n[[service]]\nname = \"job\"\ncommand = \"true\"\n"
+	sb.onRead = func(n int) {
+		if n == 2 { // after the first read, before the check that precedes the write
+			sb.setFile(podsvc.ConfigPath, saved)
+		}
+	}
+	if _, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag"}); err != nil {
+		t.Fatal(err)
+	}
+	file := sb.file(podsvc.ConfigPath)
+	if !strings.HasPrefix(file, saved) {
+		t.Fatalf("the other save was lost:\n%s", file)
+	}
+	viewOf(t, file, "shader-wave")
+
+	// A file that changes at every read is left alone after a few tries.
+	sb.onRead = func(n int) { sb.setFile(podsvc.ConfigPath, fmt.Sprintf("# save %d\n", n)) }
+	_, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag", "name": "other"})
+	if err == nil || !strings.Contains(err.Error(), "kept changing") {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(sb.file(podsvc.ConfigPath), "[[view]]") {
+		t.Fatalf("it wrote anyway:\n%s", sb.file(podsvc.ConfigPath))
 	}
 }
