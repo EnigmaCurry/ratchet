@@ -310,7 +310,7 @@ func (m *SandboxManager) StartPodHelper(ctx context.Context, pod model.Pod, prog
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-	}, append([]string{"RATCHET_POD_HELPER=" + program}, env...), "python3", "-c", podHelperLoader, PodHelperMarker))
+	}, append([]string{"RATCHET_POD_HELPER=" + program}, env...), "python3", "-I", "-c", podHelperLoader, PodHelperMarker))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrPodNotRunning

@@ -30,7 +30,7 @@ func TestExecOutputIsCapped(t *testing.T) {
 	var sent atomic.Int64
 	f.mu.Lock()
 	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
-		if len(cfg.Cmd) == 0 || cfg.Cmd[0] != "flood" {
+		if len(cfg.Cmd) == 0 || cfg.Cmd[0] != "/fake/flood" {
 			return false
 		}
 		for sent.Load() < 1<<30 {
@@ -46,7 +46,7 @@ func TestExecOutputIsCapped(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&ms0)
 	start := time.Now()
-	_, _, _, err := m.execInContainer(context.Background(), ps.containerID, ExecConfig{AttachStdout: true, Cmd: []string{"flood"}}, false)
+	_, _, _, err := m.execInContainer(context.Background(), ps.containerID, ExecConfig{AttachStdout: true, Cmd: []string{"/fake/flood"}}, false)
 	runtime.ReadMemStats(&ms1)
 	if !errors.Is(err, errExecOutputTooLarge) {
 		t.Fatalf("err = %v, want errExecOutputTooLarge", err)
@@ -63,7 +63,7 @@ func TestExecOutputIsCapped(t *testing.T) {
 	f.streamHandler = nil
 	f.mu.Unlock()
 	f.setFS("/workspace/fine", "fine")
-	so, _, code, err := m.execInContainer(context.Background(), ps.containerID, ExecConfig{AttachStdout: true, Cmd: []string{"cat", "/workspace/fine"}}, false)
+	so, _, code, err := m.execInContainer(context.Background(), ps.containerID, cleanUserExec(ExecConfig{AttachStdout: true}, nil, "cat", "/workspace/fine"), false)
 	if err != nil || code != 0 || so != "fine" {
 		t.Fatalf("a normal exec: %q %d %v", so, code, err)
 	}

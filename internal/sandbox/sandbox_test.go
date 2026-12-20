@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -135,6 +136,9 @@ type fakeDocker struct {
 	removeHook func(name string)
 	// rawExecs lists every exec as created (before unwrapCleanExec).
 	rawExecs []ExecConfig
+	// badExecs lists the execs badServerExec refused; newTestManager fails
+	// the test if any.
+	badExecs []string
 
 	statsCPUTotal  uint64
 	statsCPUSys    uint64
@@ -1033,6 +1037,14 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 		User         string   `json:"User"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	if why := badServerExec(body.Cmd, body.Tty); why != "" {
+		f.mu.Lock()
+		f.badExecs = append(f.badExecs, why+": "+strings.Join(body.Cmd, " "))
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprintf(w, `{"message":%q}`, "fake: "+why)
+		return
+	}
 	f.mu.Lock()
 	c := f.lookup(containerName)
 	if c == nil {
@@ -1067,9 +1079,68 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
 }
 
+// userEnvExec reports whether cmd is one of the execs that run with the
+// bot's own env and PATH by design, so a bare command name is expected:
+// RunBash's wrapper and bootstrap stage B (bash -c), ServePodTerminal (a
+// tty sh -c starting the Pod's ssh-agent) and the ssh session (sh -c
+// sshdScript), cleanupProcs (rm -f of procs files), services (timeout ...
+// bash) and the volume-usage helper container's du.
+func userEnvExec(cmd []string, tty bool) bool {
+	if len(cmd) == 0 {
+		return false
+	}
+	switch cmd[0] {
+	case "bash":
+		return len(cmd) == 3 && cmd[1] == "-c" &&
+			(strings.Contains(cmd[2], `eval "$RATCHET_CMD"`) || strings.HasPrefix(cmd[2], "mkdir -p /workspace/home/.ssh "))
+	case "sh":
+		return len(cmd) == 3 && cmd[1] == "-c" && (cmd[2] == sshdScript || (tty && strings.HasPrefix(cmd[2], sshAgentScript)))
+	case "rm":
+		if len(cmd) < 3 || cmd[1] != "-f" {
+			return false
+		}
+		for _, p := range cmd[2:] {
+			if !strings.HasPrefix(p, procsDir+"/") {
+				return false
+			}
+		}
+		return true
+	case "timeout":
+		return slices.Contains(cmd, "bash")
+	case "du":
+		return true
+	}
+	return false
+}
+
+// badServerExec returns why the fake refuses an exec (backlog #118), or "":
+// a command found through the container's PATH (a bare Cmd[0]) that is not
+// one of userEnvExec's, or a cleanUserExec python3 call without -I.
+func badServerExec(cmd []string, tty bool) string {
+	if len(cmd) == 0 {
+		return "empty command"
+	}
+	if !strings.HasPrefix(cmd[0], "/") {
+		if userEnvExec(cmd, tty) {
+			return ""
+		}
+		return "server exec with a PATH-resolved command"
+	}
+	if cmd[0] == "/usr/bin/env" {
+		i := 1
+		for i < len(cmd) && (cmd[i] == "-i" || strings.Contains(cmd[i], "=")) {
+			i++
+		}
+		if i < len(cmd) && cmd[i] == "python3" && (i+1 >= len(cmd) || cmd[i+1] != "-I") {
+			return "python3 without -I"
+		}
+	}
+	return ""
+}
+
 // unwrapCleanExec returns cfg with a cleanUserExec command unwrapped (see
-// fakeExec.cfg); other execs (cleanShellExec's /bin/sh, rootShellExec) are
-// returned as they are.
+// fakeExec.cfg; a python3 call's -I is dropped too); other execs
+// (cleanShellExec's /bin/sh, rootShellExec) are returned as they are.
 func unwrapCleanExec(cfg ExecConfig) ExecConfig {
 	if len(cfg.Cmd) < 3 || cfg.Cmd[0] != "/usr/bin/env" || cfg.Cmd[1] != "-i" {
 		return cfg
@@ -1084,6 +1155,9 @@ func unwrapCleanExec(cfg ExecConfig) ExecConfig {
 	out := cfg
 	out.Env = append(append([]string(nil), cfg.Env...), cfg.Cmd[2:i]...)
 	out.Cmd = append([]string(nil), cfg.Cmd[i:]...)
+	if len(out.Cmd) > 1 && out.Cmd[0] == "python3" && out.Cmd[1] == "-I" {
+		out.Cmd = append(out.Cmd[:1:1], out.Cmd[2:]...)
+	}
 	return out
 }
 
@@ -1785,6 +1859,13 @@ func newTestManager(t *testing.T, image string, mod func(*config.Config)) (*Sand
 	f := newFakeDocker()
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, b := range f.badExecs {
+			t.Errorf("fake docker refused: %s", b)
+		}
+	})
 	if image == "" {
 		image = "ratchet-sandbox:latest"
 	}

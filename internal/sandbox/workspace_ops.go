@@ -421,7 +421,7 @@ func (m *SandboxManager) runWorkspaceOp(ctx context.Context, pod model.Pod, payl
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "python3", "-c", workspaceOpsPy))
+	}, nil, "python3", "-I", "-c", workspaceOpsPy))
 	if err != nil {
 		return err
 	}

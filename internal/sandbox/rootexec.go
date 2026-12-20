@@ -99,11 +99,23 @@ var workspaceOpTimeout = 10 * time.Minute
 // inherited variable (the Pod's Env, the image's ENV: LD_*, BASH_ENV, ENV,
 // PYTHONSTARTUP, PYTHONPATH...) reaches it; env (a NAME=VALUE list, which
 // may override HOME) is all the command gets besides PATH and HOME. ec.Env
-// is userExecEnv, for /usr/bin/env itself. ec's other fields (Attach*,
-// WorkingDir, Tty) are kept. Never use it for the bot's own commands
-// (RunBash's command, terminals, services), which keep the user's env.
+// is userExecEnv, for /usr/bin/env itself. ec's other fields (Attach*, Tty)
+// are kept; WorkingDir defaults to / (a bot-writable cwd is where python3
+// and other tools look for modules and config).
+//
+// python3 also runs code from the bot-writable HOME and cwd before the
+// server's script: ~/.local/lib/python3.X/site-packages/*.pth (the user
+// site) and a module in sys.path[0] (the cwd for -c and -) shadowing the
+// stdlib, e.g. /workspace/json.py. PYTHONNOUSERSITE=1 and PYTHONSAFEPATH=1
+// (3.11+) turn both off for every python3 the command starts, including
+// those inside sh scripts; direct python3 calls also pass -I, for older
+// Pythons. Never use it for the bot's own commands (RunBash's command,
+// terminals, services), which keep the user's env.
 func cleanUserExec(ec ExecConfig, env []string, argv ...string) ExecConfig {
-	cmd := append([]string{"/usr/bin/env", "-i", rootExecPath, sandboxHomeEnv}, env...)
+	cmd := append([]string{"/usr/bin/env", "-i", rootExecPath, sandboxHomeEnv, "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1"}, env...)
+	if ec.WorkingDir == "" {
+		ec.WorkingDir = "/"
+	}
 	ec.User = sandboxUserSpec
 	ec.Env = append([]string(nil), userExecEnv...)
 	ec.Cmd = append(cmd, argv...)

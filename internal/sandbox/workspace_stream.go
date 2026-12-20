@@ -196,7 +196,7 @@ func (m *SandboxManager) StatWorkspaceFile(ctx context.Context, pod model.Pod, p
 	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "python3", "-c", workspaceStreamPy, "stat", workspaceDir, clean))
+	}, nil, "python3", "-I", "-c", workspaceStreamPy, "stat", workspaceDir, clean))
 	if err != nil {
 		return model.WorkspaceFileStat{}, err
 	}
@@ -237,7 +237,7 @@ func (m *SandboxManager) OpenWorkspaceFileRange(ctx context.Context, pod model.P
 	execID, err := m.docker.CreateExec(streamCtx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "python3", "-c", workspaceStreamPy, "read", workspaceDir, clean,
+	}, nil, "python3", "-I", "-c", workspaceStreamPy, "read", workspaceDir, clean,
 		strconv.FormatInt(offset, 10), strconv.FormatInt(length, 10)))
 	if err != nil {
 		cancel()

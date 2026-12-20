@@ -1523,7 +1523,7 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 	stdout, stderr, code, err := m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "python3", "-c", workspaceListPy, clean), false)
+	}, nil, "python3", "-I", "-c", workspaceListPy, clean), false)
 	if code == 44 {
 		return nil, fmt.Errorf("sandbox: directory %s: %w: %w", clean, model.ErrWorkspaceNotFound, os.ErrNotExist)
 	}
@@ -1781,30 +1781,38 @@ printf '],"mise_tools":[]}'
 // sandbox_test.go recognize (and stub) this exact script.
 const podBinariesCmd = `# ratchet-pod-binaries-scan
 if command -v python3 >/dev/null 2>&1; then
-python3 - <<'PYEOF'
+python3 -I - <<'PYEOF'
 ` + podBinariesPy + `
 PYEOF
 exit $?
 fi
 ` + podBinariesSh
 
-// podScanEnv returns the PATH and MISE_DATA_DIR the binaries scan lists: the
-// container's (its Config.Env: the image's ENV and containerEnv), each
+// podScanEnv returns the variables the binaries scan runs with: the PATH it
+// lists (RATCHET_SCAN_PATH), MISE_DATA_DIR and, when set, MISE_CONFIG_DIR,
+// each the container's (its Config.Env: the image's ENV and containerEnv),
 // overridden by the Pod's own Env.
-func podScanEnv(containerEnv, podEnv []string) (path, miseData string) {
+func podScanEnv(containerEnv, podEnv []string) []string {
+	var path, miseData, miseConfig string
 	for _, list := range [][]string{containerEnv, podEnv} {
 		for _, kv := range list {
 			if v, ok := strings.CutPrefix(kv, "PATH="); ok {
 				path = v
 			} else if v, ok := strings.CutPrefix(kv, "MISE_DATA_DIR="); ok {
 				miseData = v
+			} else if v, ok := strings.CutPrefix(kv, "MISE_CONFIG_DIR="); ok {
+				miseConfig = v
 			}
 		}
 	}
 	if miseData == "" {
 		miseData = "/workspace/home/.local/share/mise"
 	}
-	return path, miseData
+	env := []string{"RATCHET_SCAN_PATH=" + path, "MISE_DATA_DIR=" + miseData}
+	if miseConfig != "" {
+		env = append(env, "MISE_CONFIG_DIR="+miseConfig)
+	}
+	return env
 }
 
 // rawPodBinariesScan is the raw JSON emitted by podBinariesCmd.
@@ -1898,12 +1906,11 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 	// The scan lists the Pod's own PATH, but runs with a clean env and the
 	// fixed PATH (cleanUserExec): the PATH and mise data dir to scan are
 	// handed over as RATCHET_SCAN_PATH and MISE_DATA_DIR.
-	scanPath, miseData := podScanEnv(insp.Config.Env, podEnv(pod))
 	stdout, stderr, code, err := m.execInContainer(scanCtx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
-	}, []string{"RATCHET_SCAN_PATH=" + scanPath, "MISE_DATA_DIR=" + miseData}, "sh", "-c", podBinariesCmd), false)
+	}, podScanEnv(insp.Config.Env, podEnv(pod)), "sh", "-c", podBinariesCmd), false)
 	if err != nil {
 		return model.PodBinariesResponse{}, err
 	}

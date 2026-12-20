@@ -50,7 +50,9 @@ var plantedNames = []string{"python3", "bash", "sh", "tmux", "awk", "tr", "cat",
 
 // TestServerExecsIgnorePlantedInterpretersOnPodmanReal (backlog #118): a bot
 // plants python3, bash, sh and the tools server-side scripts call in
-// ~/.local/bin; each planted program logs its call and sleeps for ten minutes.
+// ~/.local/bin, and python3 startup hooks (a user-site .pth, a json.py in
+// /workspace); each planted program or hook logs its call and sleeps for ten
+// minutes.
 // Every server-side exec (workspace listing, stat, ranged read, workspace ops,
 // process list and kill, secret-target inspection and write, workspace write,
 // PATH scan, terminal check and stop, bot workspace rename, 7z export and
@@ -121,6 +123,29 @@ tmux -S ` + webTermTmuxSocket + ` has-session -t main`})
 	// The Pod's own PATH now finds the planted interpreters first.
 	if got := podExec(`PATH=$(/usr/bin/env -i /bin/cat /proc/1/environ | /usr/bin/tr '\0' '\n' | /bin/sed -n 's/^PATH=//p'); command -v python3; command -v bash; command -v sh`); got != "/workspace/home/.local/bin/python3\n/workspace/home/.local/bin/bash\n/workspace/home/.local/bin/sh" {
 		t.Fatalf("the planted programs do not shadow the system ones on the Pod's PATH:\n%s", got)
+	}
+
+	// python3's own startup hooks, in the bot-writable HOME and /workspace:
+	// a user-site .pth line and a json.py shadowing the stdlib module (on
+	// sys.path[0], the cwd, for python3 -c and -). Each logs PLANTED-PY and
+	// sleeps for ten minutes, or, with PLANT_PROBE=1, just says it ran.
+	hook := func(tag string) string {
+		return `import os, sys, time
+open("/tmp/planted-hits", "a").write("PLANTED-PY ` + tag + ` " + " ".join(sys.argv) + "\n") if os.environ.get("PLANT_PROBE") != "1" else print("` + tag + `-live")
+os.environ.get("PLANT_PROBE") == "1" or time.sleep(600)
+`
+	}
+	pyVer := podExec(`/usr/bin/python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])'`)
+	site := "/workspace/home/.local/lib/python" + pyVer + "/site-packages"
+	podExec(`/bin/mkdir -p ` + site + ` && cat > /workspace/plantedhook.py <<'EOF'
+` + hook("pth") + `EOF
+cat > /workspace/json.py <<'EOF'
+` + hook("json") + `EOF
+echo 'import plantedhook' > ` + site + `/zz-planted.pth
+printf 'import sys; sys.path.insert(0, "/workspace")\n' > ` + site + `/aa-path.pth`)
+	// Both hooks are live for a plain python3 run as the bot.
+	if got := podExec(`cd /workspace && HOME=/workspace/home PLANT_PROBE=1 /usr/bin/python3 -c 'import json'`); got != "pth-live\njson-live" {
+		t.Fatalf("the planted python3 hooks are not live:\n%s", got)
 	}
 
 	ps := m.getPodState(podKey(pod))
@@ -317,7 +342,7 @@ tmux -S ` + webTermTmuxSocket + ` has-session -t main`})
 			calls++
 		}
 	}
-	if calls != 1 || !strings.HasPrefix(hits, "/workspace/home/.local/bin/bash -c mkdir -p /workspace/home/.ssh ") {
+	if calls != 1 || strings.Contains(hits, "PLANTED-PY") || !strings.HasPrefix(hits, "/workspace/home/.local/bin/bash -c mkdir -p /workspace/home/.ssh ") {
 		t.Fatalf("planted programs the import ran:\n%s", hits)
 	}
 }
