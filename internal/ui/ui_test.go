@@ -8795,20 +8795,22 @@ for (const tm of [undefined, { shoulderWidth: 1, chestScale: 1, torsoDrop: 0 }])
   const d = dispatchParts(tm, 1);
   const all = d.calls.filter((c) => c.kind === "line" || c.kind === "loop").flatMap((c) => c.pts);
   const b = bbox(all);
-  near(b.x0, 337, 1e-9, "default min x");
-  near(b.x1, 949, 1e-9, "default max x");
+  near(b.x0, 334, 1e-9, "default min x");
+  near(b.x1, 946, 1e-9, "default max x");
+  near(b.x0 + b.x1, 1280, 1e-9, "default layout mirrors about x = 640");
   assert.ok(b.x1 - b.x0 > 550, "full-chest span");
   for (let i = 0; i < 6; i++) {
-    near(d.hex.pts[i][0], 645 + 55 * Math.cos((Math.PI * i) / 3), 1e-9, "hex x");
+    near(d.hex.pts[i][0], 640 + 55 * Math.cos((Math.PI * i) / 3), 1e-9, "hex x");
     near(d.hex.pts[i][1], 757 + 55 * Math.sin((Math.PI * i) / 3), 1e-9, "hex y");
   }
   assert.equal(d.hex.w, 3.4);
-  // dc08f85 routing; roots snapped from (598|645|692, 776|805|776) onto the
-  // drawn hex edges (<3 px) so the wire never detaches from the hub.
+  // dc08f85 routing, centred on the head's axis x = 640 and mirrored;
+  // roots snapped from (593|640|687, 776|805|776) onto the drawn hex edges
+  // (<3 px) so the wire never detaches from the hub.
   const orig = [
-    [[598, 776], [574, 793], [424, 821], [400, 857]],
-    [[645, 805], [645, 857]],
-    [[692, 776], [717, 793], [866, 821], [886, 857]],
+    [[593, 776], [569, 793], [419, 821], [397, 857]],
+    [[640, 805], [640, 857]],
+    [[687, 776], [711, 793], [861, 821], [883, 857]],
   ];
   d.conduits.forEach((c, i) => {
     assert.equal(c.pts.length, orig[i].length);
@@ -8819,7 +8821,7 @@ for (const tm of [undefined, { shoulderWidth: 1, chestScale: 1, torsoDrop: 0 }])
     assert.ok(polyDist(c.pts[0], d.hex.pts) < 1e-9, "conduit " + i + " root on hex");
   });
   assert.deepEqual(d.heads.map((h) => [h.x0, h.x1, h.y0, h.y1]), [
-    [337, 463, 887, 966], [580, 706, 887, 966], [823, 949, 887, 966],
+    [334, 460, 887, 966], [577, 703, 887, 966], [820, 946, 887, 966],
   ]);
 }
 
@@ -8828,15 +8830,15 @@ for (const tm of [undefined, { shoulderWidth: 1, chestScale: 1, torsoDrop: 0 }])
   const { calls } = record("dispatch", 1, { dispatch: 0.5 });
   const pulse = calls[1];
   assert.equal(pulse.kind, "loop");
-  near(pulse.pts[0][0], 645 + 8 + 35 * 0.5, 1e-9, "pulse radius");
+  near(pulse.pts[0][0], 640 + 8 + 35 * 0.5, 1e-9, "pulse radius");
   near(pulse.pts[0][1], 757, 1e-9, "pulse center y");
   assert.ok(calls.some((c) => c.kind === "dot" && c.w === 6), "conduit activity dot while dispatching");
 }
 
 // ---- every built-in torso preset, with fine shoulderWidth extremes ----
-const cavityLeft = [[213, 1027], [213, 950], [292, 769], [574, 706]];
-const cavityRight = [[717, 720], [966, 792], [1035, 950], [1035, 1009]];
-const cavityBottom = [[295, 1026], [497, 1006], [645, 1002], [802, 1006], [958, 1026]];
+const cavityLeft = [[229, 1020], [229, 950], [303, 780], [568, 713]];
+const cavityRight = [[712, 713], [977, 780], [1051, 950], [1051, 1020]];
+const cavityBottom = [[308, 1026], [488, 1006], [640, 1002], [792, 1006], [972, 1026]];
 let checked = 0, minWall = Infinity, minBottom = Infinity, minGap = Infinity, minHex = Infinity;
 for (const shape of RATCHET_TORSO_SHAPES) {
   for (const sw of [0.65, 1, 1.45]) {
@@ -8871,7 +8873,7 @@ for (const shape of RATCHET_TORSO_SHAPES) {
         assert.ok(lx != null && x > lx + 15, label + ": bot " + i + " crosses left wall at y=" + y + " (" + x + " vs " + lx + ")");
         assert.ok(rx != null && x < rx - 15, label + ": bot " + i + " crosses right wall at y=" + y + " (" + x + " vs " + rx + ")");
       }
-      const BL = [[225, 924], [295, 1026]].map(T), BR = [[1029, 935], [958, 1026]].map(T);
+      const BL = [[238, 930], [308, 1026]].map(T), BR = [[1042, 930], [972, 1026]].map(T);
       for (const [x, y] of botPts) {
         const by = interp(B, x, true);
         if (by != null) minBottom = Math.min(minBottom, by - y);
@@ -8908,7 +8910,7 @@ for (const s of RATCHET_CHEST_STYLES) {
     const pts = a.flatMap((c) => c.pts);
     for (const p of pts) assert.ok(Number.isFinite(p[0]) && Number.isFinite(p[1]), s.id + " finite");
     const bb = bbox(pts);
-    near((bb.x0 + bb.x1) / 2, 645, 8, s.id + " centered x");
+    near((bb.x0 + bb.x1) / 2, 640, 8, s.id + " centered x");
     assert.ok(bb.x1 - bb.x0 < 108 * cs * 2.4, s.id + " stays a badge");
   }
 }

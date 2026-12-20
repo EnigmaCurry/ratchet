@@ -2104,21 +2104,29 @@ class RatchetBeamRenderer {
   body() {
     this.head = 0;
     const T = (pt) => morphTorso2D(pt, this.torsoMorph);
-    this.line(this.palette.secondary, [T([317, 651]), T([357, 631]), this.anchor([414, 585 + 5.28 * this.openJaw, 40])]);
-    this.line(this.palette.secondary, [T([357, 631]), T([574, 706])]);
-    this.line(this.palette.secondary, [T([425, 652]), this.anchor([475, 625 + 15 * this.openJaw, 92])]);
-    this.line(this.palette.secondary, [this.anchor([821, 620 + 13.5 * this.openJaw, 78]), T([799, 696]), T([782, 736])]);
-    this.line(this.palette.primary, [T([130, 1027]), T([20, 845]), T([96, 694]), T([257, 632]), T([398, 688])]);
-    this.line(this.palette.secondary, [T([96, 694]), T([262, 740]), T([398, 688]), T([423, 734])]);
-    this.line(this.palette.primary, [T([20, 845]), T([174, 931]), T([212, 1017])]);
-    this.line(this.palette.secondary, [T([174, 931]), T([262, 740])]);
-    this.line(this.palette.primary, [T([847, 711]), T([933, 662]), T([1129, 722]), T([1224, 861]), T([1137, 1026])]);
-    this.line(this.palette.primary, [T([1129, 722]), T([1021, 763]), T([1070, 940]), T([1224, 861])]);
-    this.line(this.palette.secondary, [T([799, 696]), T([1021, 763]), T([1070, 940]), T([1030, 1025])]);
-    this.line(this.palette.secondary, [T([213, 1027]), T([213, 950]), T([292, 769]), T([574, 706]), T([608, 691]), T([681, 693]), T([717, 720]), T([966, 792]), T([1035, 950]), T([1035, 1009])]);
-    this.line(this.palette.secondary, [T([225, 924]), T([295, 1026])]);
-    this.line(this.palette.secondary, [T([1029, 935]), T([958, 1026])]);
-    this.line(this.palette.primary, [T([295, 1026]), T([497, 1006]), T([645, 1002]), T([802, 1006]), T([958, 1026])]);
+    const j = this.openJaw;
+    // The torso is drawn exactly left-right symmetric about the head's centre
+    // line x = 640: only the viewer's-left half is written out and each beam
+    // is drawn again mirrored (x -> 1280 - x). Head anchors are 3D points on
+    // the jaw line, mirrored the same way so the neck follows yaw and jaw.
+    for (const s of [-1, 1]) {
+      const M = ([x, y]) => T([640 + s * (640 - x), y]);
+      const A = ([x, y, z]) => this.anchor([640 + s * (640 - x), y, z]);
+      // Neck: an outer strut from the jaw to the trapezius, which runs down
+      // onto the shoulder pad, and an inner strut onto the collar.
+      this.line(this.palette.secondary, [M([330, 660]), M([365, 635]), A([414, 585 + 5.28 * j, 40])]);
+      this.line(this.palette.secondary, [M([365, 635]), M([568, 713])]);
+      this.line(this.palette.secondary, [M([430, 660]), A([475, 625 + 15 * j, 92])]);
+      // Shoulder pad: top face, front face and the inner edge down to the chest.
+      this.line(this.palette.primary, [M([136, 1027]), M([38, 853]), M([123, 708]), M([302, 647]), M([415, 700])]);
+      this.line(this.palette.secondary, [M([123, 708]), M([260, 752]), M([415, 700]), M([425, 749])]);
+      this.line(this.palette.primary, [M([38, 853]), M([192, 936]), M([231, 1021])]);
+      this.line(this.palette.secondary, [M([192, 936]), M([260, 752])]);
+      // Chest cavity wall and lower bevel.
+      this.line(this.palette.secondary, [M([229, 1020]), M([229, 950]), M([303, 780]), M([568, 713]), M([604, 692]), M([640, 692])]);
+      this.line(this.palette.secondary, [M([238, 930]), M([308, 1026])]);
+      this.line(this.palette.primary, [M([308, 1026]), M([488, 1006]), M([640, 1002])]);
+    }
     emitRatchetChestPlate(this, this.cfg, this.palette, (this.torsoMorph && this.torsoMorph.chestScale) || 1, {
       t: this.t,
       openJaw: this.openJaw,

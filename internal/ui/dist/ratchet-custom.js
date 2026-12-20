@@ -294,13 +294,13 @@ export function morphHead3D(pt, morph) {
 
 /**
  * Morphs a 2D torso-space point: shoulderWidth widens/narrows the shoulder
- * band (y < ~900), chestScale scales the chest cavity around (645, 852), and
+ * band (y < ~900), chestScale scales the chest cavity around (640, 852), and
  * torsoDrop drops the shoulder assembly by N px.
  */
 export function morphTorso2D(pt, morph) {
   if (!pt) return [0, 0];
   if (!morph) return [pt[0], pt[1]];
-  const CX = 645;
+  const CX = 640;
   const CHEST_CY = 852;
   const dx = pt[0] - CX;
   const y = pt[1];
@@ -335,7 +335,7 @@ function ringPtsAt(cx, cy, r, m, angle = 0) {
 export function emitRatchetChestPlate(renderer, cfg, palette, chestScale, state = {}) {
   if (!renderer) return;
   const R = 108 * (chestScale || 1);
-  const cx = 645;
+  const cx = 640;
   const cy = 852;
   const style = (cfg && cfg.chestStyle) || "dispatch";
   const P = palette || {};
@@ -360,8 +360,8 @@ export function emitRatchetChestPlate(renderer, cfg, palette, chestScale, state 
 
     case "dispatch": {
       // Full-chest layout (restored from the pre-customization renderer): a
-      // hexagon hub in the upper chest at (645, 757) fans three conduits out
-      // to mini-bots spread across the chest cavity at x = 400 / 643 / 886,
+      // hexagon hub in the upper chest at (640, 757) fans three conduits out
+      // to mini-bots spread across the chest cavity at x = 397 / 640 / 883,
       // y = 926. Unlike the centered badge styles it does not use the shared
       // (cx, cy, R) emblem frame; instead every anchor follows the chest
       // cavity through morphTorso2D, and each mini-bot is drawn rigidly
@@ -371,7 +371,7 @@ export function emitRatchetChestPlate(renderer, cfg, palette, chestScale, state 
       const T = (pt) => morphTorso2D(pt, tm);
       const cs = tm.chestScale || chestScale || 1;
       const phase = state.dispatch != null ? state.dispatch : 1.5;
-      const hub = (r) => ringPtsAt(645, 757, r, 6).map(T);
+      const hub = (r) => ringPtsAt(640, 757, r, 6).map(T);
       const hex = hub(55);
       renderer.loop(accent, hex, 3.4);
       // Conduit roots sit exactly on the drawn hex edges (lower-left, bottom,
@@ -381,16 +381,16 @@ export function emitRatchetChestPlate(renderer, cfg, palette, chestScale, state 
       const roots = [mixPoint(hex[3], hex[2], fEdge), mixPoint(hex[1], hex[2], 0.5), mixPoint(hex[0], hex[1], fEdge)];
       if (phase < 1) renderer.loop(highlight, hub(8 + 35 * phase), 2, 1 - phase);
       for (let i = 0; i < 3; i++) {
-        const o = T([400 + i * 243, 926]);
+        const o = T([397 + i * 243, 926]);
         const p = phase - i * 0.23;
         // Conduits land on the antenna cap (local y = -69, inside the cap's
         // -61..-71 band). The middle wire drops straight down the hub's
-        // x = 645 axis, which crosses the cap of the x = 643 bot.
+        // x = 640 axis, which is the middle bot's own axis.
         const capY = o[1] - 69 * cs;
         const path = [
-          [roots[0], T([574, 793]), T([424, 821]), [o[0], capY]],
+          [roots[0], T([569, 793]), T([419, 821]), [o[0], capY]],
           [roots[1], [roots[1][0], capY]],
-          [roots[2], T([717, 793]), T([866, 821]), [o[0], capY]],
+          [roots[2], T([711, 793]), T([861, 821]), [o[0], capY]],
         ][i];
         renderer.line(accent, path, 2.15);
         if (p >= 0 && p < 0.65) {
@@ -402,9 +402,9 @@ export function emitRatchetChestPlate(renderer, cfg, palette, chestScale, state 
         const wire = lit > 0.5 ? highlight : primary;
         const L = ([a, b]) => [o[0] + a * cs, o[1] + b * cs];
         const bot = (pts) => pts.map(L);
-        renderer.line(wire, bot([[-11, -61], [9, -61], [5, -71], [-5, -71], [-11, -61]]), 2);
+        renderer.line(wire, bot([[-10, -61], [10, -61], [5, -71], [-5, -71], [-10, -61]]), 2);
         renderer.line(wire, bot([[0, -61], [0, -39]]), 2);
-        renderer.loop(wire, bot([[-46, -23], [-32, -39], [31, -39], [46, -23], [46, 22], [32, 40], [-32, 40], [-46, 22]]), 2.3);
+        renderer.loop(wire, bot([[-46, -23], [-32, -39], [32, -39], [46, -23], [46, 22], [32, 40], [-32, 40], [-46, 22]]), 2.3);
         renderer.line(wire, bot([[-46, -23], [0, -10], [46, -23]]), 2);
         for (const s of [-1, 1]) {
           renderer.line(wire, bot([[46 * s, -16], [63 * s, -13], [63 * s, 17], [46 * s, 21]]), 2);
@@ -1112,12 +1112,12 @@ const svgBeamCache = new Map();
 
 /**
  * Compiles an SVG string (or fragment of shape elements) into phosphor-beam
- * polylines fitted into [cx-R, cx+R] x [cy-R, cy+R] (default around 645,852
+ * polylines fitted into [cx-R, cx+R] x [cy-R, cy+R] (default around 640,852
  * with R=108*chestScale). Works in the browser and under Node without DOMParser.
  */
 export function compileSvgToBeams(svgText, opts = {}) {
   const text = String(svgText || "").trim();
-  const cx = opts.cx ?? 645;
+  const cx = opts.cx ?? 640;
   const cy = opts.cy ?? 852;
   const R = opts.R ?? 108;
   if (!text) return [];
