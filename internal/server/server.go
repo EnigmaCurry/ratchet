@@ -1610,6 +1610,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	s.podSSH.ClosePod(pod.ID)
 	s.ClosePodPreviewTunnels(pod.ID)
 	s.ClosePodCDPSessions(pod.ID)
+	s.closePodSpeech(pod.ID)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
 	}
@@ -1618,6 +1619,10 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.podPronMu.Lock()
+	delete(s.podPronSynced, pod.ID)
+	s.podPronMu.Unlock()
+	s.closePodSpeech(pod.ID)
 	s.removePodDiskDirs(pod.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -3593,8 +3598,13 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			s.podSSH.ClosePod(pod.ID)
 			s.ClosePodPreviewTunnels(pod.ID)
 			s.ClosePodCDPSessions(pod.ID)
+			s.closePodSpeech(pod.ID)
 			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
 			_ = s.deps.Store.DeletePod(bg, pod.ID)
+			s.podPronMu.Lock()
+			delete(s.podPronSynced, pod.ID)
+			s.podPronMu.Unlock()
+			s.closePodSpeech(pod.ID)
 			s.removePodDiskDirs(pod.ID)
 		}
 
@@ -3636,8 +3646,13 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			s.podSSH.ClosePod(pod.ID)
 			s.ClosePodPreviewTunnels(pod.ID)
 			s.ClosePodCDPSessions(pod.ID)
+			s.closePodSpeech(pod.ID)
 			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
 			_ = s.deps.Store.DeletePod(bg, pod.ID)
+			s.podPronMu.Lock()
+			delete(s.podPronSynced, pod.ID)
+			s.podPronMu.Unlock()
+			s.closePodSpeech(pod.ID)
 			s.removePodDiskDirs(pod.ID)
 		}
 		writeError(w, http.StatusBadRequest, rerr.Error())

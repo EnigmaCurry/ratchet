@@ -7,14 +7,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 type speechTestTTS struct{ fail bool }
@@ -170,4 +174,164 @@ func TestPodSpeechRelayEndToEnd(t *testing.T) {
 	if _, err := os.Stat(info); !os.IsNotExist(err) {
 		t.Fatalf("the relay left %s behind", info)
 	}
+}
+
+type speechHelperConn struct {
+	r      *io.PipeReader
+	w      *io.PipeWriter
+	mu     sync.Mutex
+	closed bool
+}
+
+func newSpeechHelperConn() *speechHelperConn {
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("{\"ready\":8890}\n"))
+	}()
+	return &speechHelperConn{r: pr, w: pw}
+}
+
+func (c *speechHelperConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *speechHelperConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *speechHelperConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	_ = c.w.Close()
+	return c.r.Close()
+}
+func (c *speechHelperConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+type speechHelperSandbox struct {
+	model.SandboxManager
+	mu    sync.Mutex
+	conns map[string]*speechHelperConn
+}
+
+func (s *speechHelperSandbox) StartPodHelper(_ context.Context, pod model.Pod, _ string, _ []string, _ func([]byte)) (io.ReadWriteCloser, error) {
+	conn := newSpeechHelperConn()
+	s.mu.Lock()
+	s.conns[pod.ID] = conn
+	s.mu.Unlock()
+	return conn, nil
+}
+
+func (s *speechHelperSandbox) WriteFileBytesIfActive(context.Context, model.Pod, string, []byte) (bool, error) {
+	return true, nil
+}
+
+func (s *speechHelperSandbox) RemovePodResources(context.Context, model.Pod, bool) error {
+	return nil
+}
+
+func TestDeletePodClearsSpeechState(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	const owner = "owner"
+	if _, err := st.EnsureUser(ctx, owner, owner, model.UserRoleAdmin); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	podOn, err := st.CreatePod(ctx, model.Pod{
+		OwnerUserID:   owner,
+		CreatedBy:     owner,
+		Slug:          "speak-on",
+		DisplayName:   "Speak On",
+		SpeechEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod(podOn): %v", err)
+	}
+	podOff, err := st.CreatePod(ctx, model.Pod{
+		OwnerUserID:   owner,
+		CreatedBy:     owner,
+		Slug:          "speak-off",
+		DisplayName:   "Speak Off",
+		SpeechEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod(podOff): %v", err)
+	}
+
+	sb := &speechHelperSandbox{conns: map[string]*speechHelperConn{}}
+	srv := New(Deps{
+		Cfg:             config.Config{AuthMode: "dev", DataDir: t.TempDir()},
+		Store:           st,
+		Sandbox:         sb,
+		TTS:             speechTestTTS{},
+		UserFromContext: func(context.Context) string { return owner },
+	})
+
+	srv.NotePodVMStatus(model.PodVMStatus{PodID: podOn.ID, State: "active", ContainerID: "c-on"})
+	srv.NotePodVMStatus(model.PodVMStatus{PodID: podOff.ID, State: "active", ContainerID: "c-off"})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.podSpeechMu.Lock()
+		_, hasOn := srv.podSpeechOn[podOn.ID]
+		_, hasOff := srv.podSpeechOn[podOff.ID]
+		liveOn := srv.podSpeech[podOn.ID] != nil
+		srv.podSpeechMu.Unlock()
+		if hasOn && hasOff && liveOn {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for speech state (hasOn=%v hasOff=%v liveOn=%v)", hasOn, hasOff, liveOn)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	sb.mu.Lock()
+	connOn := sb.conns[podOn.ID]
+	sb.mu.Unlock()
+	if connOn == nil {
+		t.Fatal("expected live speech helper connection for podOn")
+	}
+
+	for _, podID := range []string{podOn.ID, podOff.ID} {
+		req := httptest.NewRequest(http.MethodDelete, "/api/pods/"+podID, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("DELETE /api/pods/%s status=%d body=%s, want 204", podID, rec.Code, rec.Body.String())
+		}
+	}
+
+	if !connOn.isClosed() {
+		t.Fatal("expected deleted pod's speech helper connection to be closed")
+	}
+
+	srv.podSpeechMu.Lock()
+	for _, podID := range []string{podOn.ID, podOff.ID} {
+		if _, ok := srv.podSpeechOn[podID]; ok {
+			srv.podSpeechMu.Unlock()
+			t.Fatalf("podSpeechOn still contains deleted pod %s", podID)
+		}
+		if _, ok := srv.podSpeech[podID]; ok {
+			srv.podSpeechMu.Unlock()
+			t.Fatalf("podSpeech still contains deleted pod %s", podID)
+		}
+		if _, ok := srv.podSpeechTried[podID]; ok {
+			srv.podSpeechMu.Unlock()
+			t.Fatalf("podSpeechTried still contains deleted pod %s", podID)
+		}
+	}
+	srv.podSpeechMu.Unlock()
+
+	srv.podPronMu.Lock()
+	for _, podID := range []string{podOn.ID, podOff.ID} {
+		if _, ok := srv.podPronSynced[podID]; ok {
+			srv.podPronMu.Unlock()
+			t.Fatalf("podPronSynced still contains deleted pod %s", podID)
+		}
+	}
+	srv.podPronMu.Unlock()
 }

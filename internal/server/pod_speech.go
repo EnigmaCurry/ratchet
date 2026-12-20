@@ -267,10 +267,11 @@ func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID s
 	}()
 }
 
-// closePodSpeech drops a Pod's relay, if any (its container is gone).
+// closePodSpeech drops a Pod's relay and cached speech state (its container is gone).
 func (s *Server) closePodSpeech(podID string) {
 	s.podSpeechMu.Lock()
 	cur := s.podSpeech[podID]
+	delete(s.podSpeechOn, podID)
 	delete(s.podSpeech, podID)
 	delete(s.podSpeechTried, podID)
 	s.podSpeechMu.Unlock()
