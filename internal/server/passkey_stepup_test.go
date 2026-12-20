@@ -162,7 +162,7 @@ func loginOnlyStepUp(t *testing.T, c fidoClient, key *fidoKey, signCount uint32)
 	return su.StepUpToken
 }
 
-func newFidoTestServer(t *testing.T) (model.Store, *server.Server) {
+func newFidoTestServer(t *testing.T) (*store.SQLiteStore, *server.Server) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
 	if err != nil {

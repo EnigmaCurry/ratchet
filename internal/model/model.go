@@ -1438,10 +1438,11 @@ type Store interface {
 	ListSSHAuthorizedKeys(ctx context.Context, userID string) ([]SSHAuthorizedKey, error)
 	DeleteSSHAuthorizedKey(ctx context.Context, id string) error
 
-	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot)
-	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error
+	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot).
+	// Every write here is atomic and bound to the Vault it was authorized
+	// against; the unconditional upsert/delete of a Vault row exist only on the
+	// SQLite store, for tests and the admin vault-reset CLI.
 	GetVaultConfig(ctx context.Context, user string) (*VaultConfig, error)
-	DeleteVaultConfig(ctx context.Context, user string) error
 	// DeleteVaultConfigIfOrphan drops the Vault only if nothing can unlock it
 	// and no encrypted Pod needs it, atomically.
 	DeleteVaultConfigIfOrphan(ctx context.Context, user string) (bool, error)

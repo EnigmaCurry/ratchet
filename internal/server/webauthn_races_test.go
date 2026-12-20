@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
-	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 // enrollBackupKey adds key as a backup Vault key with a Vault step-up grant.
@@ -154,7 +153,7 @@ func TestStepUpGrantFromReplacedVaultIsRefused(t *testing.T) {
 	oldTok := recoveryStepUp(t, c, rk1)
 
 	// The Vault is dropped and a new one created (the session survives).
-	if _, _, err := st.(*store.SQLiteStore).AdminResetVault(ctx, user); err != nil {
+	if _, _, err := st.AdminResetVault(ctx, user); err != nil {
 		t.Fatal(err)
 	}
 	keyC, keyD := newFidoKey(t), newFidoKey(t)

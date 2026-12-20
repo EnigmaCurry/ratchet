@@ -30,11 +30,6 @@ func (h *hookStore) fire() {
 	}
 }
 
-func (h *hookStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error {
-	h.fire()
-	return h.Store.SaveVaultConfig(ctx, cfg)
-}
-
 func (h *hookStore) RotateVaultRecoveryKey(ctx context.Context, user, pub, salt, wrapped string, at time.Time) error {
 	h.fire()
 	return h.Store.RotateVaultRecoveryKey(ctx, user, pub, salt, wrapped, at)

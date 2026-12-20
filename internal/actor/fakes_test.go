@@ -1080,7 +1080,6 @@ func (s *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName strin
 	defer s.mu.Unlock()
 	return s.cachedSkills[podID+"/"+botName], nil
 }
-func (s *fakeStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error { return nil }
 func (s *fakeStore) DeleteVaultConfigIfOrphan(ctx context.Context, user string) (bool, error) {
 	return false, nil
 }
@@ -1098,9 +1097,6 @@ func (s *fakeStore) CreateVaultForCredential(ctx context.Context, cfg model.Vaul
 }
 func (s *fakeStore) GetVaultConfig(ctx context.Context, user string) (*model.VaultConfig, error) {
 	return nil, nil
-}
-func (s *fakeStore) DeleteVaultConfig(ctx context.Context, user string) error {
-	return nil
 }
 func (s *fakeStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
 	return cred, nil

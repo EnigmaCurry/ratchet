@@ -74,11 +74,11 @@ func normalizeVaultConfig(cfg model.VaultConfig) (model.VaultConfig, any, error)
 	return cfg, rotatedAt, nil
 }
 
-// SaveVaultConfig inserts or updates a user's zero-knowledge Vault public key,
-// PRF salt, and Offline Recovery Key wrapped slot. It overwrites an existing
-// configuration, so it must only be used to update a Vault the caller has
-// already loaded (e.g. recovery key rotation); creating a Vault goes through
-// CreateVaultWithCredential or CreateVaultForCredential.
+// SaveVaultConfig inserts or overwrites a user's Vault configuration
+// unconditionally. Tests only (seeding a Vault): it is deliberately not part of
+// model.Store, whose Vault writes are all atomic and Vault-bound (creating a
+// Vault goes through CreateVaultWithCredential or CreateVaultForCredential,
+// rotation through RotateVaultRecoveryKey).
 func (s *SQLiteStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error {
 	cfg, rotatedAt, err := normalizeVaultConfig(cfg)
 	if err != nil {
@@ -248,8 +248,11 @@ func (s *SQLiteStore) DeleteVaultConfigIfOrphan(ctx context.Context, user string
 	return n > 0, nil
 }
 
-// DeleteVaultConfig removes a user's Vault configuration when no hardware keys
-// or encrypted Pods remain (or during an explicit operator vault-reset).
+// DeleteVaultConfig removes a user's Vault configuration unconditionally.
+// Tests only: it is deliberately not part of model.Store (the server drops a
+// Vault through DeleteVaultConfigIfOrphan or DeleteWebAuthnCredentialGuarded,
+// which re-check that nothing needs it; the vault-reset CLI uses
+// AdminResetVault).
 func (s *SQLiteStore) DeleteVaultConfig(ctx context.Context, user string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM vault_config WHERE user = ?`, strings.TrimSpace(user))
 	return err
