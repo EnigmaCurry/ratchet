@@ -268,3 +268,200 @@ func TestStartPodPassesGuard(t *testing.T) {
 		t.Fatalf("Pod A: %d reap passes after its first ended, want 2", n)
 	}
 }
+
+// TestStatsStatusNotAfterReap (backlog #120): statsPod fires its status
+// under ps.mu, so a stats sample whose publish is delayed (here the status
+// callback waits for a "reaped" that can only come once ps.mu is free) is
+// still published before a reap that follows it, never after the reap's
+// "reaped". Firing it after releasing ps.mu lets the reap in first.
+func TestStatsStatusNotAfterReap(t *testing.T) {
+	m, _ := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("statsreap")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	ps := m.getPodState(podKey(pod))
+
+	var (
+		mu       sync.Mutex
+		states   []string
+		armed    atomic.Bool
+		reapedMu sync.Once
+	)
+	statsIn := make(chan struct{})
+	reaped := make(chan struct{})
+	m.SetVMStatusCallback(func(st model.PodVMStatus) {
+		if st.PodID != pod.ID {
+			return
+		}
+		if st.State == "reaped" {
+			reapedMu.Do(func() { close(reaped) })
+		} else if armed.CompareAndSwap(true, false) {
+			close(statsIn)
+			select { // the delayed publish
+			case <-reaped:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		mu.Lock()
+		states = append(states, st.State)
+		mu.Unlock()
+	})
+	armed.Store(true)
+
+	statsDone := make(chan struct{})
+	go func() { m.statsPod(ctx, ps); close(statsDone) }()
+	select {
+	case <-statsIn:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stats pass fired no status")
+	}
+	// The sample marked the Pod idle (idle reap 0s): this pass reaps it.
+	reapDone := make(chan struct{})
+	go func() { m.reapPod(ctx, ps); close(reapDone) }()
+	for _, ch := range []chan struct{}{statsDone, reapDone} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("stats or reap pass did not end")
+		}
+	}
+	waitFor(t, 2*time.Second, "both statuses published", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(states) >= 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	t.Logf("statuses in publish order: %v", states)
+	seenReaped := false
+	for _, s := range states {
+		if s == "reaped" {
+			seenReaped = true
+		} else if seenReaped {
+			t.Fatalf("%q status published after \"reaped\": %v", s, states)
+		}
+	}
+	if !seenReaped {
+		t.Fatalf("Pod not reaped: %v", states)
+	}
+}
+
+// TestReapRemovalsSurviveAbort (backlog #120): once a reap pass has decided
+// to reap, its removals run on the caller's ctx (bounded by
+// reapRemoveTimeout), not on the abortable holder ctx: a ResetPodVM that
+// starts waiting for ps.mu while the removals run does not cut them short.
+// When the reap fires "reaped" (still under ps.mu, before the reset can
+// run), the Pod container is already gone from the engine.
+func TestReapRemovalsSurviveAbort(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("reapabort")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	ps := m.getPodState(podKey(pod))
+	m.reapPod(ctx, ps) // marks it idle
+	if containerOf(m, pod) == "" {
+		t.Fatal("Pod reaped on its first pass")
+	}
+
+	podGone := func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.lookup(PodContainerName(pod)) == nil
+	}
+	var (
+		once         sync.Once
+		goneAtReaped atomic.Int32 // 0 unset, 1 gone, 2 still there
+	)
+	m.SetVMStatusCallback(func(st model.PodVMStatus) {
+		if st.PodID == pod.ID && st.State == "reaped" {
+			once.Do(func() {
+				if podGone() {
+					goneAtReaped.Store(1)
+				} else {
+					goneAtReaped.Store(2)
+				}
+			})
+		}
+	})
+	// The first removal is past the reap decision: start a reset there and
+	// hold the request until the reset has aborted ps.mu's holder.
+	var armed atomic.Bool
+	armed.Store(true)
+	resetDone := make(chan error, 1)
+	f.mu.Lock()
+	f.removeHook = func(string) {
+		if !armed.CompareAndSwap(true, false) {
+			return
+		}
+		go func() { resetDone <- m.ResetPodVM(ctx, pod) }()
+		// (Not waitFor: this runs in the fake engine's handler, where
+		// t.Fatal must not be called; a reset that never aborts fails the
+		// "reaped" check below instead.)
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			ps.abortMu.Lock()
+			aborting := ps.aborting > 0
+			ps.abortMu.Unlock()
+			if aborting {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond) // the abort reaches the holder ctx
+	}
+	f.mu.Unlock()
+
+	m.reapPod(ctx, ps)
+	select {
+	case err := <-resetDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reset did not end")
+	}
+	if armed.Load() {
+		t.Fatal("the reap removed nothing")
+	}
+	switch goneAtReaped.Load() {
+	case 0:
+		t.Fatal("the reap fired no \"reaped\" status")
+	case 2:
+		t.Fatal("reset aborted the reap's removals: Pod container still there when the reap fired \"reaped\"")
+	}
+}
+
+// TestStatsPodBoundsLock (backlog #120): a stats call that never ends holds
+// the stats pass, and so ps.mu, only up to statsPodTimeout: an ordinary
+// operation on the same Pod (ReadFile, which takes ps.mu without aborting
+// its holder) gets the lock within that bound.
+func TestStatsPodBoundsLock(t *testing.T) {
+	setVar(t, &statsPodTimeout, 300*time.Millisecond)
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("statsbound")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	var entered atomic.Int32
+	f.mu.Lock()
+	f.statsHook = blockHook(t, PodContainerName(pod), &entered)
+	f.mu.Unlock()
+	go m.statsPod(ctx, m.getPodState(podKey(pod)))
+	waitFor(t, 2*time.Second, "stats call blocked", func() bool { return entered.Load() == 1 })
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		_, _ = m.ReadFile(ctx, pod, "/workspace/projects/a.txt", 0, 0)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Logf("ReadFile got ps.mu after %s behind a stuck stats call", time.Since(start).Round(time.Millisecond))
+	case <-time.After(3 * time.Second):
+		t.Fatalf("ReadFile still waiting for ps.mu after 3s behind a stuck stats call (bound %s)", statsPodTimeout)
+	}
+}

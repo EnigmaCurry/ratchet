@@ -123,6 +123,10 @@ type fakeDocker struct {
 	// topHook and statsHook, when set, run (without f.mu) at the start of a
 	// container top or stats request, with the container's name.
 	topHook, statsHook func(name string)
+	// removeHook, when set, runs (without f.mu) at the start of a container
+	// remove request, with the container's name (or the name asked for, when
+	// no such container exists).
+	removeHook func(name string)
 
 	statsCPUTotal  uint64
 	statsCPUSys    uint64
@@ -671,6 +675,7 @@ func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, se
 	}
 	if len(segs) == 2 && r.Method == http.MethodDelete {
 		name := segs[1]
+		f.runNameHook(name, func() func(string) { return f.removeHook })
 		f.mu.Lock()
 		if c := f.lookup(name); c != nil {
 			// Like Podman, refuse to remove a container another one has
