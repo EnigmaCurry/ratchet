@@ -359,3 +359,17 @@ func TestAndroidPushConfig(t *testing.T) {
 		t.Fatal("expected PushAllowPrivateURLs=true")
 	}
 }
+
+func TestCompactionDefaults(t *testing.T) {
+	for _, k := range []string{"RATCHET_DEFAULT_CONTEXT_WINDOW", "RATCHET_COMPACT_HIGH_PCT", "RATCHET_COMPACT_LOW_PCT"} {
+		t.Setenv(k, "")
+	}
+	cfg := config.FromEnv()
+	if cfg.DefaultContextTokens != 262144 || cfg.CompactHighPct != 80 || cfg.CompactLowPct != 50 {
+		t.Fatalf("defaults = window %d, high %d, low %d; want 262144, 80, 50", cfg.DefaultContextTokens, cfg.CompactHighPct, cfg.CompactLowPct)
+	}
+	t.Setenv("RATCHET_DEFAULT_CONTEXT_WINDOW", "131072")
+	if got := config.FromEnv().DefaultContextTokens; got != 131072 {
+		t.Fatalf("override = %d", got)
+	}
+}

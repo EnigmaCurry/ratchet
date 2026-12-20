@@ -274,9 +274,9 @@ func FromEnv() Config {
 
 		MaxBotHops:           maxHops,
 		BlobSpillBytes:       envInt("RATCHET_BLOB_SPILL_BYTES", 12*1024),
-		CompactHighPct:       envInt("RATCHET_COMPACT_HIGH_PCT", 75),
-		CompactLowPct:        envInt("RATCHET_COMPACT_LOW_PCT", 35),
-		DefaultContextTokens: envInt("RATCHET_DEFAULT_CONTEXT_WINDOW", 32768),
+		CompactHighPct:       envInt("RATCHET_COMPACT_HIGH_PCT", 80),
+		CompactLowPct:        envInt("RATCHET_COMPACT_LOW_PCT", 50),
+		DefaultContextTokens: envInt("RATCHET_DEFAULT_CONTEXT_WINDOW", 262144),
 
 		AndroidPackage:                envStr("RATCHET_ANDROID_PACKAGE", "tech.rymcg.ratchet"),
 		AndroidSHA256CertFingerprints: parseSHA256Fingerprints(os.Getenv("RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS")),

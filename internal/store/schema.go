@@ -390,4 +390,10 @@ var schemaStatements = []string{
 		created_at  TEXT NOT NULL
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_ssh_authorized_keys_user ON ssh_authorized_keys(user_id, created_at DESC);`,
+
+	// One-shot data migrations that must not re-run (each a row by name).
+	`CREATE TABLE IF NOT EXISTS store_migrations (
+		name       TEXT PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	);`,
 }

@@ -17197,7 +17197,7 @@ function openBotModal(existing, podId, opts = {}) {
         ${field("Vision model (optional)", `<input type="text" name="vision_model" value="${escAttr(b.vision_model || "")}" placeholder="${escAttr((state.me && state.me.vision_model) || "same as Model (requires mmproj)")}">`, "Used automatically when a message includes drawings or images")}
         <div class="field-row">
           ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
-          ${field("Context window", `<input type="number" name="context_window" value="${num(b.context_window, 32768)}">`)}
+          ${field("Context window", `<input type="number" name="context_window" value="${num(b.context_window, 262144)}">`)}
         </div>
       </div>
       <div data-pane="runtime" hidden>
@@ -21079,7 +21079,7 @@ function collectBot(form) {
     vision_model: get("vision_model"),
     reasoning_effort: get("reasoning_effort"),
     temperature: parseFloat(get("temperature")),
-    context_window: parseInt(get("context_window") || "32768", 10) || 32768,
+    context_window: parseInt(get("context_window") || "262144", 10) || 262144,
     default_cwd: get("default_cwd"),
     tts_enabled: existing ? Boolean(existing.tts_enabled) : false,
     tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),

@@ -312,8 +312,8 @@ All Pods share the Control Plane's token-authenticated OpenAI-compatible connect
 
 1. **Tier 1 — Pod-Scoped Tool Output Spilling (>12 KB):**
    - Oversized command outputs and fetched web pages (`web_fetch`) spill to `/data/blobs/<pod_id>/<blob_id>.txt`; inline context keeps head + tail + blob reference (ACL-checked against the bot's `pod_id` on read).
-2. **Tier 2 — High/Low Watermark Structured Compaction (75% $\rightarrow$ 35%):**
-   - Triggered at 75% of `context_window`, compacting older messages down to ~35% using a structured template (`Objectives`, `Pod Workspace & Infra State` with exact paths/SHAs/IPs/contexts, `Decisions & Findings`, `Peer Bot Handoffs`, `Archive Pointers`).
+2. **Tier 2 — High/Low Watermark Structured Compaction (80% $\rightarrow$ 50%):**
+   - Triggered at 80% of `context_window` less the reply's `max_tokens` (the estimate counts exactly what the prompt sends, tool schemas included, or the provider-reported `prompt_tokens` when larger), compacting older messages down to ~50% (two thirds of it a verbatim tail that always keeps the latest turn) using a structured template (`Objectives`, `Pod Workspace & Infra State` with exact paths/SHAs/IPs/contexts, `Decisions & Findings`, `Peer Bot Handoffs`, `Archive Pointers`).
 3. **Lossless Recall (`MEMORY.md` + Pod/Bot-Scoped FTS5):**
    - Full raw history stays forever in SQLite `messages`, searchable via `search_transcript` (strictly filtered by `bot_id` / `pod_id`), paired with pinned notes in `/workspace/bots/<name>/MEMORY.md`.
 

@@ -96,6 +96,12 @@ func main() {
 		log.Fatalf("ratchet: open store %q: %v", cfg.DBPath, err)
 	}
 	defer st.Close()
+	// Bots created under the old 32768 default move to the current default once.
+	if n, err := st.MigrateLegacyContextWindow(context.Background(), cfg.DefaultContextTokens); err != nil {
+		log.Fatalf("ratchet: migrate bot context windows: %v", err)
+	} else if n > 0 {
+		log.Printf("ratchet: moved %d bot(s) from the old %d-token default context window to %d", n, store.LegacyDefaultContextWindow, cfg.DefaultContextTokens)
+	}
 
 	vt := vault.New()
 	sb, err := sandbox.NewManager(cfg)
