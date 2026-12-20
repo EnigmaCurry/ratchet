@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -553,10 +554,14 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	}
 	b.setup(false, "first", `date() { echo 1234; }
 `)
-	if !b.has("=x-first-1234") {
-		t.Fatal("the stale v-first was not moved aside")
+	// The moved name is x-<id>-<pid>-<epoch>: the pid keeps two moves in one
+	// second apart, and the epoch stays last for the sweep.
+	moved := b.sessionsNamed("x-first-")
+	if len(moved) != 1 || !regexp.MustCompile(`^x-first-[0-9]+-1234$`).MatchString(moved[0]) {
+		t.Fatalf("the stale v-first was not moved aside as x-first-<pid>-1234: %v", moved)
 	}
-	if w := b.sessionWindows("x-first-1234"); w != "0\n1\n2" {
+	xFirst := moved[0]
+	if w := b.sessionWindows(xFirst); w != "0\n1\n2" {
 		t.Fatalf("moved-aside session lost its windows: %q", w)
 	}
 	if g, mg := b.group("v-first"), b.group("main"); g == "" || g != mg {
@@ -569,28 +574,31 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	if _, code := b.sh(killTerminalViewScript, terminalViewEnv+"=first"); code != 0 {
 		t.Fatalf("closing the new v-first: exit %d", code)
 	}
-	if !b.has("=x-first-1234") {
+	if !b.has("=" + xFirst) {
 		t.Fatal("closing a view removed the moved-aside session")
 	}
 	// T4: a moved-aside session is swept once unattached and idle for over
 	// 7 days, counted from the latest of its move (the epoch in its name), its
-	// last attach and its activity. Recently moved ones and names without an
-	// epoch are kept.
+	// last attach and its activity. Recently moved ones, and names not of the
+	// shape x-<id>-<pid>-<epoch> (a session a user named), are kept.
 	b.setup(false, "first", "")
-	if !b.has("=x-first-1234") {
+	if !b.has("=" + xFirst) {
 		t.Fatal("a moved-aside session idle under 7 days was swept")
 	}
-	b.tmux(`new-session -d -s x-recent-99999999990`)
+	b.tmux(`new-session -d -s x-recent-1-99999999990`)
 	b.tmux(`new-session -d -s x-junk-12ab`)
-	b.tmux(`new-session -d -s x-attached-1`)
-	b.attachSession("x-attached-1")
+	b.tmux(`new-session -d -s x-build-2`)
+	b.tmux(`new-session -d -s x-1-2`)
+	b.tmux(`new-session -d -s x-my-build-2`)
+	b.tmux(`new-session -d -s x-attached-1-1`)
+	b.attachSession("x-attached-1-1")
 	winsBefore := b.windows()
 	b.setup(false, "first", `date() { echo 99999999999; }
 `)
-	if b.has("=x-first-1234") {
+	if b.has("=" + xFirst) {
 		t.Fatal("an old moved-aside session was not swept")
 	}
-	for _, keep := range []string{"=x-recent-99999999990", "=x-junk-12ab", "=x-attached-1", "=main", "=v-first"} {
+	for _, keep := range []string{"=x-recent-1-99999999990", "=x-junk-12ab", "=x-build-2", "=x-1-2", "=x-my-build-2", "=x-attached-1-1", "=main", "=v-first"} {
 		if !b.has(keep) {
 			t.Fatalf("sweep removed %s", keep)
 		}
@@ -598,6 +606,73 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	if w := b.windows(); w != winsBefore {
 		t.Fatalf("sweeping x-* changed main's windows: %q -> %q", winsBefore, w)
 	}
+	// F2: output in any of a moved-aside session's windows keeps it, however
+	// old its move, attach and session activity. Both sessions below are made
+	// at once; the busy one's second window prints every second. With the
+	// clock set to just over 7 days after their creation, the quiet one is
+	// swept and the busy one (output within the last 7 days) is kept, with
+	// its job running.
+	b.tmux(`new-session -d -s x-quiet-1-1234`)
+	b.tmux(`new-session -d -s x-busy-1-1234`)
+	b.tmux(`new-window -d -t '=x-busy-1-1234:' 'while :; do echo busy; sleep 1; done'`)
+	created, err := strconv.ParseInt(b.tmux(`display-message -p -t '=x-busy-1-1234:' '#{session_created}'`), 10, 64)
+	if err != nil {
+		t.Fatalf("session_created: %v", err)
+	}
+	b.waitFor("output in the busy window", func() bool {
+		wa, err := strconv.ParseInt(b.tmux(`display-message -p -t '=x-busy-1-1234:1' '#{window_activity}'`), 10, 64)
+		return err == nil && wa >= created+6
+	})
+	fakeNow := strconv.FormatInt(created+terminalViewOrphanSeconds+3, 10)
+	b.setup(false, "first", `date() { echo `+fakeNow+`; }
+`)
+	if b.has("=x-quiet-1-1234") {
+		t.Fatal("a quiet moved-aside session idle for over 7 days was not swept")
+	}
+	if !b.has("=x-busy-1-1234") {
+		t.Fatal("a moved-aside session with recent output was swept")
+	}
+	if n := len(strings.Fields(b.sessionWindows("x-busy-1-1234"))); n != 2 {
+		t.Fatalf("the busy moved-aside session has %d windows, want 2", n)
+	}
+	b.tmux(`kill-session -t '=x-busy-1-1234'`)
+	// Input counts too (session_activity, which only a client's keys move,
+	// not output or send-keys): a client attaches, types into a pane that
+	// echoes nothing a few seconds later, and leaves. Just over 7 days after
+	// the attach, the session is kept because of the later keypress.
+	b.tmux(`new-session -d -s x-typed-1-1234 "sh -c 'stty -echo; exec sleep 9999'"`)
+	b.mustSh(`rm -f /tmp/typed.fifo; mkfifo /tmp/typed.fifo`)
+	if out, err := exec.Command(b.rt, "exec", "-d", b.ctr, "sh", "-c",
+		`tail -f /tmp/typed.fifo | TERM=xterm-256color script -qfc "stty rows 24 cols 80; exec tmux -S `+webTermTmuxSocket+` attach-session -t =x-typed-1-1234" /dev/null`).CombinedOutput(); err != nil {
+		t.Fatalf("attach typing client: %v: %s", err, out)
+	}
+	b.waitFor("client on x-typed-1-1234", func() bool {
+		return b.tmux(`display-message -p -t '=x-typed-1-1234:' '#{session_attached}'`) != "0"
+	})
+	attached, err := strconv.ParseInt(b.tmux(`display-message -p -t '=x-typed-1-1234:' '#{session_last_attached}'`), 10, 64)
+	if err != nil {
+		t.Fatalf("session_last_attached: %v", err)
+	}
+	time.Sleep(4 * time.Second)
+	b.mustSh(`printf x > /tmp/typed.fifo`)
+	b.waitFor("the keypress to count as activity", func() bool {
+		act, err := strconv.ParseInt(b.tmux(`display-message -p -t '=x-typed-1-1234:' '#{session_activity}'`), 10, 64)
+		return err == nil && act >= attached+3
+	})
+	b.tmux(`detach-client -s '=x-typed-1-1234'`)
+	b.waitFor("x-typed-1-1234 detached", func() bool {
+		return b.tmux(`display-message -p -t '=x-typed-1-1234:' '#{session_attached}'`) == "0"
+	})
+	if wa := b.tmux(`display-message -p -t '=x-typed-1-1234:' '#{window_activity}'`); wa >= strconv.FormatInt(attached+3, 10) {
+		t.Fatalf("the typing test's pane printed something (window_activity %s): the check would not isolate input", wa)
+	}
+	fakeNow = strconv.FormatInt(attached+terminalViewOrphanSeconds+2, 10)
+	b.setup(false, "first", `date() { echo `+fakeNow+`; }
+`)
+	if !b.has("=x-typed-1-1234") {
+		t.Fatal("a moved-aside session with recent input was swept")
+	}
+	b.tmux(`kill-session -t '=x-typed-1-1234'`)
 
 	// 8f2. The same with a group named "main" left over (an old no-view
 	//      client grouped first): tmux would put a new view in that stale
@@ -636,15 +711,17 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	b.tmux(`new-window -d -t =v-hostile:`)
 	b.setup(true, "hostile", `date() { echo 77; }
 `)
-	if !b.has("=x-hostile-77") || b.sessionWindows("x-hostile-77") != "0\n1" {
-		t.Fatal("the pre-created v-hostile was not moved aside with its windows")
+	if moved := b.sessionsNamed("x-hostile-"); len(moved) != 1 || !strings.HasSuffix(moved[0], "-77") || b.sessionWindows(moved[0]) != "0\n1" {
+		t.Fatalf("the pre-created v-hostile was not moved aside with its windows: %v", moved)
 	}
 	if g, mg := b.group("v-hostile"), b.group("main"); g == "" || g != mg {
 		t.Fatalf("v-hostile group %q, main group %q", g, mg)
 	}
+	// A rename that fails (the moved name taken, say) leaves the view where
+	// it is: exit 47. The moved name has the script's pid in it, so the
+	// failure is simulated by a tmux that refuses to rename v-held.
 	b.tmux(`new-session -d -s v-held`)
-	b.tmux(`new-session -d -s x-held-1000`)
-	if code, out := b.setupCode(false, "held", `date() { echo 1000; }
+	if code, out := b.setupCode(false, "held", `tmux() { case "$*" in *rename-session*=v-held*) return 1 ;; esac; command tmux "$@"; }
 `); code != terminalExitViewHeld {
 		t.Fatalf("unmovable foreign view: exit %d (%s), want %d", code, out, terminalExitViewHeld)
 	}
@@ -655,21 +732,43 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	// 8h. T2 repro (A5): a view client and an old no-view client take turns
 	//     after main is killed twice. Every view attach now works (it was exit
 	//     47 until Stop); the windows the old clients made stay reachable.
+	//     The clock is frozen, so both moves of v-a5 fall in the same second
+	//     (F1: the moved names must still differ).
 	b.tmux(`kill-server`)
 	legacyStart := strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n")
-	b.setup(true, "a5", "")
+	sameSecond := `date() { echo 5555; }
+`
+	b.setup(true, "a5", sameSecond)
 	b.tmux(`kill-session -t =main`)
 	b.mustSh(legacyStart)
-	b.setup(false, "a5", "")
+	b.setup(false, "a5", sameSecond)
 	b.tmux(`kill-session -t =main`)
 	b.mustSh(legacyStart)
 	for i := 0; i < 3; i++ {
-		if code, out := b.setupCode(false, "a5", ""); code != 0 {
+		if code, out := b.setupCode(false, "a5", sameSecond); code != 0 {
 			t.Fatalf("A5 view attach %d: exit %d (%s), want 0", i, code, out)
 		}
 		if g, mg := b.group("v-a5"), b.group("main"); g == "" || g != mg {
 			t.Fatalf("A5 attach %d: view group %q, main group %q", i, g, mg)
 		}
+	}
+
+	if moved := b.sessionsNamed("x-a5-"); len(moved) != 2 {
+		t.Fatalf("A5: moved-aside sessions %v, want two (one per move, same second)", moved)
+	}
+
+	// 8h2. F3: if the regroup renames main but the new main is not made, the
+	//      renamed session holds the only copy of the windows: it is kept and
+	//      the attach exits 47. (Simulated: a tmux that runs only the rename.)
+	b.tmux(`kill-server`)
+	b.mustSh(legacyStart)
+	b.tmux(`new-window -d -t =main:`)
+	if code, out := b.setupCode(false, "f3", `tmux() { case "$3 $5" in "rename-session =main") command tmux -S "$2" rename-session -t =main "$6"; return 1 ;; esac; command tmux "$@"; }
+`); code != terminalExitViewHeld {
+		t.Fatalf("regroup with no new main: exit %d (%s), want %d", code, out, terminalExitViewHeld)
+	}
+	if held := b.sessionsNamed("g-"); len(held) != 1 || b.sessionWindows(held[0]) != "0\n1" {
+		t.Fatalf("the renamed main was not kept with its windows: %v", held)
 	}
 
 	// 8i. Regrouping main while an old no-view client is attached to it: the

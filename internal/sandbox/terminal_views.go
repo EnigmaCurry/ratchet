@@ -54,8 +54,9 @@ var ErrInvalidTerminalView = errors.New("invalid terminal view id")
 var ErrTerminalViewLimit = errors.New("this Pod has too many terminal views open; close some terminal tiles and try again")
 
 // ErrTerminalViewHeld is returned when a session outside the Pod terminal's
-// group holds the view's name and could not be moved aside, or when a stale
-// group named "main" is in the way of grouping (see terminalViewSetupScript).
+// group holds the view's name and could not be moved aside, or when a main
+// made by a client without views could not be regrouped under a unique name
+// (see terminalViewSetupScript).
 var ErrTerminalViewHeld = errors.New("this terminal view cannot be opened: another tmux session in the Pod is in its way; stop the terminal and start it again")
 
 // errKillTerminalView is the generic failure of KillPodTerminalView; the
@@ -133,23 +134,29 @@ exec tmux -S "$SOCK" attach-session -t main
 //     group of that name, so main is renamed aside to a unique g-<time>-<pid>
 //     and a new main is made in its group, in one tmux command list (atomic
 //     in the server: no client sees main missing). The renamed session is
-//     killed when no client is attached to it (the windows live on in main),
-//     else left for the orphan sweep. Only if that fails does the script exit
-//     47 ("out of step").
+//     killed when no client is attached to it and the new main is in its
+//     group (the windows live on in main), else left for the orphan sweep.
+//     If the new main was not made, the renamed session holds the only copy
+//     of the windows: it is kept and the script exits 47 ("out of step").
 //   - A view must be in main's group. A v-<id> session outside it (left over
 //     from before main was re-created, or made by another process) is never
 //     attached and never killed at once: it is renamed aside to
-//     x-<id>-<epoch> (its windows stay reachable inside tmux) and a fresh view
-//     is made. If it cannot be moved, the script exits 47.
+//     x-<id>-<pid>-<epoch> (its windows stay reachable inside tmux; the pid
+//     keeps two moves of one view in the same second apart, and the epoch
+//     stays last for the sweep) and a fresh view is made. If it cannot be
+//     moved, the script exits 47.
 //   - Orphan sweep, at every view attach (the only code that runs against the
 //     Pod's tmux while it is up): unattached sessions idle for more than
 //     terminalViewOrphanSeconds are killed: v-* views and g-* leftovers in
 //     main's group (killing them never loses a window: main holds them all),
-//     and x-* moved-aside sessions in any group, idle counted from the latest
-//     of their move (the epoch in the name), last attach and last activity.
-//     An x-* session can be the last holder of its windows, so this kills
-//     their processes; by then nothing has looked at them for a week, and
-//     only Stop reclaimed them before. Attached sessions, main, the attaching
+//     and moved-aside sessions in any group, only of the exact shape
+//     x-<id>-<pid>-<epoch> (a session a user names x-... is out of reach),
+//     idle counted from the latest of their move (the epoch in the name),
+//     last attach, last input (session_activity) and the last output in any
+//     of their windows (window_activity), so a job that still prints keeps
+//     its session. An x-* session can be the last holder of its windows, so
+//     this kills their processes; by then nothing has used them for a week,
+//     and only Stop reclaimed them before. Attached sessions, main, the attaching
 //     view and anything not named v-*, g-* or x-* are never swept.
 //   - At most terminalViewMax views per group: a new one beyond that exits 46.
 //     The count is checked again after creation by rank (tmux session ids
@@ -213,7 +220,13 @@ if [ -z "$MAINGROUP" ]; then
   MAINIDX=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{window_index}' 2>/dev/null)
   case "$MAINIDX" in ''|*[!0-9]*) MAINIDX=0 ;; esac
   tmux -S "$SOCK" rename-session -t '=main' "$REGROUP" \; new-session -d -t "=$REGROUP" -s main` + size + ` \; select-window -t "=main:$MAINIDX" >/dev/null 2>&1
-  if [ "$(tmux -S "$SOCK" display-message -p -t "=$REGROUP:" '#{session_attached}' 2>/dev/null)" = 0 ]; then
+  # Kill the renamed session only when the new main shares its group: if the
+  # new main was not made, the renamed session holds the only copy of the
+  # windows (and the check below exits 47).
+  REGROUPED=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+  if [ -n "$REGROUPED" ] &&
+    [ "$REGROUPED" = "$(tmux -S "$SOCK" display-message -p -t "=$REGROUP:" '#{session_group}' 2>/dev/null)" ] &&
+    [ "$(tmux -S "$SOCK" display-message -p -t "=$REGROUP:" '#{session_attached}' 2>/dev/null)" = 0 ]; then
     tmux -S "$SOCK" kill-session -t "=$REGROUP" >/dev/null 2>&1 || true
   fi
   MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
@@ -225,7 +238,7 @@ fi
 if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
   VIEWGROUP=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_group}' 2>/dev/null)
   if [ "$VIEWGROUP" != "$MAINGROUP" ]; then
-    tmux -S "$SOCK" rename-session -t "=$VIEW" "x-$` + terminalViewEnv + `-$NOW" >/dev/null 2>&1
+    tmux -S "$SOCK" rename-session -t "=$VIEW" "x-$` + terminalViewEnv + `-$$-$NOW" >/dev/null 2>&1
     if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
       echo "terminal view is held by another tmux session" >&2
       exit ` + strconv.Itoa(terminalExitViewHeld) + `
@@ -241,12 +254,32 @@ while IFS=: read -r att last act grp name; do
   case "$name" in
     v-*|g-*) [ "$grp" = "$MAINGROUP" ] || continue ;;
     x-*)
-      MOVED=${name##*-}
+      # Only the shape this script makes, x-<view id>-<pid>-<epoch>: a
+      # session a user names x-something is out of reach.
+      BODY=${name#x-}
+      MOVED=${BODY##*-}
+      REST=${BODY%-*}
+      MOVER=${REST##*-}
+      XID=${REST%-*}
+      [ "$REST" != "$BODY" ] && [ "$XID" != "$REST" ] || continue
       case "$MOVED" in ''|*[!0-9]*) continue ;; esac
+      case "$MOVER" in ''|*[!0-9]*) continue ;; esac
+      case "$XID" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+      [ "${#XID}" -le ` + strconv.Itoa(terminalViewIDMaxLen) + ` ] || continue
       [ "$MOVED" -le "$last" ] || last=$MOVED ;;
     *) continue ;;
   esac
   [ $((NOW - last)) -gt ` + strconv.Itoa(terminalViewOrphanSeconds) + ` ] || continue
+  case "$name" in
+    x-*)
+      # A moved-aside session may hold the only copy of its windows: output
+      # in any of them (a running job) keeps it, like input does.
+      WACT=$(tmux -S "$SOCK" list-windows -t "=$name" -F '#{window_activity}' 2>/dev/null |
+        while read -r wa; do case "$wa" in ''|*[!0-9]*) ;; *) echo "$wa" ;; esac; done | sort -n | tail -n 1)
+      [ -n "$WACT" ] || continue
+      [ "$WACT" -le "$last" ] || last=$WACT
+      [ $((NOW - last)) -gt ` + strconv.Itoa(terminalViewOrphanSeconds) + ` ] || continue ;;
+  esac
   tmux -S "$SOCK" kill-session -t "=$name" >/dev/null 2>&1 || true
 done
 if ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then

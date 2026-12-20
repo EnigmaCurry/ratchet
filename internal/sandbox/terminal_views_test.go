@@ -159,15 +159,23 @@ func TestTerminalViewScriptContents(t *testing.T) {
 			`[ $((NOW - last)) -gt 604800 ]`,
 			`[ "$name" = "$VIEW" ] && continue`,
 			`v-*|g-*) [ "$grp" = "$MAINGROUP" ] || continue ;;`,
-			`MOVED=${name##*-}`,
+			// x-* only of the shape x-<id>-<pid>-<epoch>, and kept while any
+			// of its windows had output in the last 7 days.
+			`BODY=${name#x-}`,
+			`MOVED=${BODY##*-}`,
+			`case "$MOVER" in ''|*[!0-9]*) continue ;; esac`,
+			`list-windows -t "=$name" -F '#{window_activity}'`,
+			`[ "$WACT" -le "$last" ] || last=$WACT`,
 			`[ "$MOVED" -le "$last" ] || last=$MOVED ;;`,
 			`kill-session -t "=$name"`,
 			// T2: an ungrouped main is regrouped under a unique name, atomically.
 			`tmux -S "$SOCK" rename-session -t '=main' "$REGROUP" \; new-session -d -t "=$REGROUP" -s main -x 100 -y 40 \; select-window -t "=main:$MAINIDX"`,
 			`kill-session -t "=$REGROUP"`,
+			// F3: the renamed session goes only when the new main shares its group.
+			`[ "$REGROUPED" = "$(tmux -S "$SOCK" display-message -p -t "=$REGROUP:" '#{session_group}' 2>/dev/null)" ]`,
 			// S1: a view outside main's group is moved aside, never attached.
 			`if [ "$VIEWGROUP" != "$MAINGROUP" ]; then`,
-			`rename-session -t "=$VIEW" "x-$RATCHET_TERM_VIEW-$NOW"`,
+			`rename-session -t "=$VIEW" "x-$RATCHET_TERM_VIEW-$$-$NOW"`,
 			"exit 47",
 			// S2: losing the creation race is not an error.
 			`elif ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then`,
