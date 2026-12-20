@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"os"
@@ -2070,6 +2071,11 @@ func TestRequestSecretFileHappyPathNoLeak(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "resumed turn after secret submit")
+
+	// An unknown secret request is a typed not-found (the HTTP layer's 404).
+	if _, err := env.engine.SubmitSecret(ctx, bot.ID, "ryan", model.SecretSubmitRequest{SecretID: "no-such-request", Value: "x"}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("unknown secret request: err = %v, want model.ErrNotFound", err)
+	}
 
 	env.sandbox.mu.Lock()
 	written := env.sandbox.writtenFiles[path]

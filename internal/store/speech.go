@@ -60,7 +60,7 @@ func (s *SQLiteStore) AppendSpeechEvent(ctx context.Context, ev model.SpeechEven
 		podID, enc, err := s.botPodEncryption(ctx, ev.BotID)
 		if err != nil {
 			if err == ErrNotFound {
-				return model.SpeechEvent{}, fmt.Errorf("store: bot %q not found", ev.BotID)
+				return model.SpeechEvent{}, notFoundError{what: fmt.Sprintf("bot %q", ev.BotID)}
 			}
 			return model.SpeechEvent{}, err
 		}
@@ -70,7 +70,7 @@ func (s *SQLiteStore) AppendSpeechEvent(ctx context.Context, ev model.SpeechEven
 		enc, err := s.podEncrypted(ctx, ev.PodID)
 		if err != nil {
 			if err == ErrNotFound {
-				return model.SpeechEvent{}, fmt.Errorf("store: pod %q not found", ev.PodID)
+				return model.SpeechEvent{}, notFoundError{what: fmt.Sprintf("pod %q", ev.PodID)}
 			}
 			return model.SpeechEvent{}, err
 		}

@@ -1442,7 +1442,7 @@ func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path 
 		// file. Report that as "not found" so HTTP callers answer 404 instead
 		// of logging a server error for a stale image link.
 		if code == 1 && strings.TrimSpace(string(stderr)) == "" {
-			return nil, fmt.Errorf("sandbox: file not found: %s", path)
+			return nil, fmt.Errorf("sandbox: file %s: %w: %w", path, model.ErrWorkspaceNotFound, os.ErrNotExist)
 		}
 		return nil, fmt.Errorf("sandbox: read %s failed (exit %d): %s", path, code, string(stderr))
 	}
@@ -1586,7 +1586,7 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 		Cmd:          []string{"python3", "-c", workspaceListPy, clean},
 	}, false)
 	if code == 44 {
-		return nil, fmt.Errorf("sandbox: directory %s not found: %w", clean, os.ErrNotExist)
+		return nil, fmt.Errorf("sandbox: directory %s: %w: %w", clean, model.ErrWorkspaceNotFound, os.ErrNotExist)
 	}
 	if code == 45 {
 		return nil, fmt.Errorf("sandbox: %s is not a directory", clean)
@@ -1599,7 +1599,7 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 			Cmd:          []string{"sh", "-c", workspaceListSh, "sh", clean},
 		}, false)
 		if code == 44 {
-			return nil, fmt.Errorf("sandbox: directory %s not found: %w", clean, os.ErrNotExist)
+			return nil, fmt.Errorf("sandbox: directory %s: %w: %w", clean, model.ErrWorkspaceNotFound, os.ErrNotExist)
 		}
 		if code == 45 {
 			return nil, fmt.Errorf("sandbox: %s is not a directory", clean)

@@ -45,8 +45,15 @@ var ErrInvalidArchive = errors.New("invalid or corrupted .7z archive")
 // ErrPathIsDirectory indicates a write was targeted at an existing directory.
 var ErrPathIsDirectory = errors.New("path is an existing directory")
 
-// ErrWorkspaceNotFound indicates a requested /workspace file or directory does not exist.
-var ErrWorkspaceNotFound = errors.New("workspace path not found")
+// ErrNotFound is the sentinel every "this does not exist" error wraps (a
+// store record, a /workspace path, a secret request, ...): the HTTP layer
+// answers 404 for an error that is (errors.Is) ErrNotFound or sql.ErrNoRows,
+// never for an error whose message merely says "not found".
+var ErrNotFound = errors.New("not found")
+
+// ErrWorkspaceNotFound indicates a requested /workspace file or directory does
+// not exist. It wraps ErrNotFound.
+var ErrWorkspaceNotFound = fmt.Errorf("workspace path %w", ErrNotFound)
 
 // ErrWorkspaceConflict indicates a rename or move destination already exists (or collides within a batch).
 var ErrWorkspaceConflict = errors.New("workspace destination already exists")

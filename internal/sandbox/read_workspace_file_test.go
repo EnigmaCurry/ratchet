@@ -54,3 +54,35 @@ func TestReadWorkspaceFileMissingIsTypedNotFound(t *testing.T) {
 		t.Fatalf("failed read: err = %v, want an error that is not a not-found", err)
 	}
 }
+
+// ReadFileBytes's silent `test -f` failure and a listing's missing folder
+// (exit 44) are typed not-founds; another failure is not.
+func TestReadFileBytesAndListMissingAreTypedNotFound(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("typed")
+	readCode, readErr := 1, ""
+	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
+		if len(cfg.Cmd) >= 3 && strings.Contains(cfg.Cmd[2], "test -f") {
+			return "", readErr, readCode, true
+		}
+		return "", "", 0, false
+	}
+	_, err := m.ReadFileBytes(ctx, pod, "/workspace/missing.png", 64)
+	if !errors.Is(err, model.ErrWorkspaceNotFound) || !errors.Is(err, model.ErrNotFound) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadFileBytes, missing: err = %v, want a typed not-found", err)
+	}
+	readCode, readErr = 2, "head: image not found"
+	_, err = m.ReadFileBytes(ctx, pod, "/workspace/a.png", 64)
+	if err == nil || errors.Is(err, model.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadFileBytes, failed read: err = %v, want an error that is not a not-found", err)
+	}
+
+	f.pythonHandler = func(cfg ExecConfig, _ []byte) (string, string, int) {
+		return "", "", 44
+	}
+	_, err = m.ListWorkspaceDir(ctx, pod, "/workspace/gone")
+	if !errors.Is(err, model.ErrWorkspaceNotFound) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ListWorkspaceDir, missing: err = %v, want a typed not-found", err)
+	}
+}

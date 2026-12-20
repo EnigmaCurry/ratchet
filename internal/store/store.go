@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,8 +20,18 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrNotFound is returned when a requested entity does not exist.
-var ErrNotFound = errors.New("store: not found")
+// ErrNotFound is returned when a requested entity does not exist. It wraps
+// model.ErrNotFound, which the HTTP layer answers with a 404.
+var ErrNotFound = fmt.Errorf("store: %w", model.ErrNotFound)
+
+// notFoundError names what was not found ("store: bot \"x\" not found") and
+// is ErrNotFound (and so model.ErrNotFound) for errors.Is.
+type notFoundError struct{ what string }
+
+func (e notFoundError) Error() string { return "store: " + e.what + " not found" }
+func (e notFoundError) Is(target error) bool {
+	return target == ErrNotFound || target == model.ErrNotFound
+}
 
 // SQLiteStore persists all Control Plane entities in a single SQLite database.
 type SQLiteStore struct {

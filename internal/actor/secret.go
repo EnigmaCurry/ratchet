@@ -482,7 +482,7 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 		}
 	}
 	if prompt == nil {
-		return model.Message{}, fmt.Errorf("secret request %q not found", req.SecretID)
+		return model.Message{}, fmt.Errorf("secret request %q %w", req.SecretID, model.ErrNotFound)
 	}
 	for i := range msgs {
 		if msgs[i].EventType == model.EventSecretResponse && extractSecretID(msgs[i].Content) == req.SecretID {

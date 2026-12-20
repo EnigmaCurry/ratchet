@@ -105,7 +105,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		podID, enc, err := s.botPodEncryption(ctx, msg.BotID)
 		if err != nil {
 			if err == ErrNotFound {
-				return model.Message{}, fmt.Errorf("store: bot %q not found", msg.BotID)
+				return model.Message{}, notFoundError{what: fmt.Sprintf("bot %q", msg.BotID)}
 			}
 			return model.Message{}, err
 		}
@@ -115,7 +115,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		enc, err := s.podEncrypted(ctx, msg.PodID)
 		if err != nil {
 			if err == ErrNotFound {
-				return model.Message{}, fmt.Errorf("store: pod %q not found", msg.PodID)
+				return model.Message{}, notFoundError{what: fmt.Sprintf("pod %q", msg.PodID)}
 			}
 			return model.Message{}, err
 		}

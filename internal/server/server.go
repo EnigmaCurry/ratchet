@@ -1741,7 +1741,7 @@ func (s *Server) handleGetBuiltinSystemPrompt(w http.ResponseWriter, r *http.Req
 		} else {
 			b, gerr := s.deps.Store.GetBot(r.Context(), botID)
 			if gerr != nil || b.PodID != pod.ID {
-				s.writeStoreError(w, fmt.Errorf("bot %q not found", botID))
+				s.writeStoreError(w, fmt.Errorf("bot %q %w", botID, model.ErrNotFound))
 				return
 			}
 			bot = b
@@ -3088,7 +3088,7 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, model.ErrPodLocked):
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
-		case strings.Contains(low, "not found"):
+		case isNotFoundError(err):
 			writeError(w, http.StatusNotFound, err.Error())
 		case strings.Contains(low, "already been completed"):
 			writeError(w, http.StatusConflict, err.Error())
@@ -3340,11 +3340,13 @@ func (s *Server) handleListWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 			return
 		}
-		low := strings.ToLower(err.Error())
-		if errors.Is(err, os.ErrNotExist) || strings.Contains(low, "not found") {
+		// 404 only for a typed not-found (os.ErrNotExist from the sandbox's
+		// listing, or model.ErrNotFound), never for a message saying "not found".
+		if errors.Is(err, os.ErrNotExist) || isNotFoundError(err) {
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
+		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "not a directory") {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -3480,7 +3482,7 @@ func (s *Server) writeWorkspaceViewError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.writeStoreErrorWith(w, err, false)
+	s.writeStoreError(w, err)
 }
 
 // lazyArchiveResponseWriter defers committing the HTTP status + download
@@ -4625,14 +4627,15 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
-	s.writeStoreErrorWith(w, err, true)
+// isNotFoundError reports whether err says, by its type, that the thing asked
+// for does not exist: sql.ErrNoRows or model.ErrNotFound (which store.ErrNotFound
+// and model.ErrWorkspaceNotFound wrap). A message that merely says "not found"
+// (an image missing while a Pod boots, "command not found") is not one.
+func isNotFoundError(err error) bool {
+	return errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrNotFound)
 }
 
-// writeStoreErrorWith is writeStoreError; with notFoundByText false a
-// message saying "not found" is not taken for a 404 (only sql.ErrNoRows is),
-// for callers that tell a missing thing by the error's type.
-func (s *Server) writeStoreErrorWith(w http.ResponseWriter, err error, notFoundByText bool) {
+func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, model.ErrPodLocked) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		return
@@ -4650,8 +4653,7 @@ func (s *Server) writeStoreErrorWith(w http.ResponseWriter, err error, notFoundB
 		return
 	}
 	msg := err.Error()
-	low := strings.ToLower(msg)
-	if errors.Is(err, sql.ErrNoRows) || (notFoundByText && strings.Contains(low, "not found")) {
+	if isNotFoundError(err) {
 		writeError(w, http.StatusNotFound, msg)
 		return
 	}
