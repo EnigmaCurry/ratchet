@@ -1310,7 +1310,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     is the Pod its live terminal is bound to in the shown workspace, else
     its workspace's focused chat's Pod. A view that a tile of a remaining
     workspace still uses (the same tile id on the same Pod) is kept, and a
-    locked Pod's views are left to the sweep. The close goes by the
+    locked Pod's views, and those of a Pod where the user is only a viewer
+    (the server refuses them; closing a single terminal tile does the same),
+    are left to the sweep. The close goes by the
     freshest stored copy of the workspace (read again for the confirm, which
     counts its tiles, and for the close), so tiles another tab added to it
     are counted and their views deleted too.

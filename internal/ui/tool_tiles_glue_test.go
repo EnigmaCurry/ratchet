@@ -58,6 +58,7 @@ const calls = { api: [], disposed: [], persistSelected: 0, botHash: [] };
 const sb = {
   state: {},
   voice: { state: "idle" },
+  isPodEditorOrOwner: () => true,
   document: { hidden: false },
   mountedTileEls: new Map(),
   tileRuntimeState: new Map(),

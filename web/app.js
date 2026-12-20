@@ -1807,10 +1807,13 @@ function closedTerminalViews(ws, rest) {
   return out;
 }
 
+// A view is deleted only where this user may (an editor or the owner: the
+// server refuses a viewer); a locked Pod's, or a viewer's, is left to the
+// Pod's sweep.
 function deleteClosedTerminalViews(views) {
   for (const { podId, view } of views) {
     const pod = state.pods.find((p) => p.id === podId);
-    if (!pod || isPodLocked(pod)) continue;
+    if (!pod || isPodLocked(pod) || !isPodEditorOrOwner(pod)) continue;
     void api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/views/${encodeURIComponent(view)}`, { method: "DELETE" }).catch(() => {
       /* best effort: an unused view is swept by the Pod after a week */
     });
@@ -20586,7 +20589,8 @@ function closeToolTile(leaf) {
     const ctrl = getTerminalTileCtrl(view);
     const podId = (ctrl && ctrl.podId) || toolTilePodId(leaf);
     const pod = state.pods.find((p) => p.id === podId);
-    if (pod && !isPodLocked(pod)) viewToDelete = { podId, view };
+    // Not for a viewer, whom the server refuses (the sweep takes the view).
+    if (pod && !isPodLocked(pod) && isPodEditorOrOwner(pod)) viewToDelete = { podId, view };
   }
   state.tileRoot = res.root;
   if (state.focusedToolTileId === leaf.id) state.focusedToolTileId = "";

@@ -98,6 +98,8 @@ const tab = (name, opts = {}) => {
     findParentBot: () => null,
     isTaskBot: () => false,
     isPodLocked: () => false,
+    viewerPods: new Set(),
+    isPodEditorOrOwner: (p) => !sb.viewerPods.has(p.id),
     botLabel: (b) => b.display_name,
     reconcileTileTreeWithPods: () => {
       if (!vm.runInContext("collectChatTileLeaves", sb)(sb.state.tileRoot).length && sb.state.selectedBotId) {
@@ -639,6 +641,15 @@ K.isPodLocked = () => true;
 K.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
 assert.equal(K.run("activeTileWorkspaceId"), "ws1");
 assert.deepEqual(K.apiCalls, [], "a locked Pod's views are left to the sweep");
+// Nor on a Pod where this user is only a viewer (the server would refuse it, 403).
+fresh();
+const VW = tab("VW", { selectedBotId: "bot-a" });
+VW.run("addTileWorkspaceTab()");
+grid(VW, S("sw", "horizontal", L("cw", "bot-b"), S("sw2", "vertical", T("tw1"), { type: "leaf", id: "tw2", kind: "terminal", podId: "pod-2" })));
+VW.confirmAnswer = true;
+VW.viewerPods.add("pod-1");
+VW.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+assert.deepEqual(VW.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tw2"], "a viewer's Pod: no DELETE; an editor's: deleted");
 
 // 5b. A closed workspace's terminal views are deleted on the Pod each tile is
 // on: a following tile's is its workspace's focused chat's Pod (hidden) or
@@ -844,4 +855,51 @@ notTaken(key("PageDown", { ctrlKey: true, defaultPrevented: true }));
 notTaken(key("PageDown", { ctrlKey: true, isComposing: true }));
 assert.equal(A.run("activeTileWorkspaceId"), w2, "none of those switched");
 `)
+}
+
+// Closing a terminal tile deletes its tmux view only where the user may: not
+// on a locked Pod, and not on one where they are only a viewer (the server
+// refuses it with 403; backlog #85). The view is then left to the Pod's sweep.
+func TestCloseTerminalTileDeletesViewOnlyForEditorsVM(t *testing.T) {
+	_, slice := appJSForVM(t)
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available")
+	}
+	code := tilesScriptForVM(t) + "\n" + slice("// Removes a tool tile from the grid", "function focusTile(")
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const calls = [];
+const sb = {
+  state: { tileRoot: null, focusedTileId: "c", focusedToolTileId: "", narrowTileId: "", pods: [{ id: "p1" }, { id: "p2" }, { id: "p3" }] },
+  getTerminalTileCtrl: () => null,
+  toolTilePodId: (leaf) => leaf.podId,
+  isPodLocked: (p) => p.id === "p3",
+  isPodEditorOrOwner: (p) => p.id !== "p2",
+  showNarrowChat: () => {},
+  disposeMountedTileEl: () => {},
+  persistTileLayout: () => {},
+  renderMain: () => {},
+  api: (url, o) => { calls.push(o.method + " " + url); return Promise.resolve({}); },
+};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+const t = (id, podId) => ({ type: "leaf", id, kind: "terminal", podId });
+for (const [podId, want] of [["p1", ["DELETE /api/pods/p1/terminal/views/t"]], ["p2", []], ["p3", []]]) {
+  calls.length = 0;
+  const leaf = t("t", podId);
+  sb.state.tileRoot = { type: "split", id: "s", dir: "horizontal", ratio: 0.5, a: { type: "leaf", id: "c", botId: "b" }, b: leaf };
+  vm.runInContext("closeToolTile", sb)(leaf);
+  assert.equal(sb.state.tileRoot.id, "c", podId + ": the tile closes either way");
+  assert.deepEqual(calls, want, podId);
+}
+console.log("ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "ok") {
+		t.Fatalf("close terminal tile VM test failed: %v\n%s", err, out)
+	}
 }
