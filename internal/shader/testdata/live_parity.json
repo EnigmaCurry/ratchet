@@ -1,0 +1,58 @@
+[
+  {
+    "name": "plain",
+    "path": "/workspace/shaders/wave.frag",
+    "src": "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n",
+    "log": "",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": ""
+  },
+  {
+    "name": "version line blanked",
+    "path": "/workspace/a.glsl",
+    "src": "#version 300 es\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n",
+    "log": "ERROR: 0:3: 'uv' : undeclared identifier",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\n\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": "/workspace/a.glsl:3: error: 'uv' : undeclared identifier\n     3 |   vec2 uv = fragCoord / iResolution.xy;"
+  },
+  {
+    "name": "indented version and CRLF",
+    "path": "/workspace/b.glsl",
+    "src": "  #  version 100\r\nvoid mainImage(out vec4 c, in vec2 p) {\r\n  c = vec4(1.0);\r\n}\r\n",
+    "log": "ERROR: 0:3: 'c' : bad\r\nERROR: 0:9: past the end\r\n",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\n\nvoid mainImage(out vec4 c, in vec2 p) {\r\n  c = vec4(1.0);\r\n}\r\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": "/workspace/b.glsl:3: error: 'c' : bad\n     3 |   c = vec4(1.0);\n/workspace/b.glsl: error: past the end"
+  },
+  {
+    "name": "every source string",
+    "path": "/workspace/c.frag",
+    "src": "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n",
+    "log": "WARNING: 0:2: 'uv' : unused\nERROR: 1:3: 'mainImage' : no matching overloaded function found\nERROR: 2:7: 'iTime' : redefinition\nERROR: 7:1: odd source\nERROR: 2 compilation errors.  No code generated.\n\n\u0000",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": "/workspace/c.frag:2: warning: 'uv' : unused\n     2 |   vec2 uv = fragCoord / iResolution.xy;\n(wrapper main(), which calls mainImage(fragColor, gl_FragCoord.xy)): error: 'mainImage' : no matching overloaded function found\n(wrapper prefix, line 7): error: 'iTime' : redefinition\nERROR: 7:1: odd source\nERROR: 2 compilation errors.  No code generated."
+  },
+  {
+    "name": "no space after colon and trailing spaces",
+    "path": "/workspace/d.frag",
+    "src": "x\ny\n",
+    "log": "  ERROR:0:1:'x' : syntax error   \n  WARNING: 0:2:   spaced message   ",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\nx\ny\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": "/workspace/d.frag:1: error: 'x' : syntax error\n     1 | x\n  WARNING: 0:2:   spaced message"
+  },
+  {
+    "name": "empty log",
+    "path": "/workspace/e.frag",
+    "src": "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n",
+    "log": " \n\u0000 ",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": ""
+  },
+  {
+    "name": "line zero",
+    "path": "/workspace/f.frag",
+    "src": "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n",
+    "log": "ERROR: 0:0: '' : no main",
+    "wrapped": "#version 300 es\n#line 1 2\n// Ratchet shader wrapper (prefix). The bot's file is inserted after this\n// prefix and before wrapper_suffix.glsl. See docs/design.md, \"Shaders\".\nprecision highp float;\nprecision highp int;\nuniform vec3 iResolution;  // viewport in pixels (width, height, 1.0)\nuniform float iTime;       // seconds\nuniform float iTimeDelta;  // seconds per frame (1/60)\nuniform float iFrameRate;  // frames per second (60)\nuniform int iFrame;        // round(iTime * 60)\nuniform vec4 iMouse;       // always zero when rendered by a bot tool\nuniform vec4 iDate;        // (2000, 0, 1, iTime): fixed date, seconds = iTime\nout vec4 ratchetFragColor;\n#line 1 0\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  vec2 uv = fragCoord / iResolution.xy;\n  fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0);\n}\n\n#line 1 1\nvoid main() {\n    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);\n    mainImage(ratchetColor, gl_FragCoord.xy);\n    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);\n}\n",
+    "mapped": "/workspace/f.frag: error: '' : no main"
+  }
+]

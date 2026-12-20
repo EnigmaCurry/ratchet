@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>shader</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; }
+  #ratchet-shader-view { position: fixed; inset: 0; display: flex; flex-direction: column; }
+  #view { flex: 1 1 auto; min-height: 0; width: 100%; display: block; touch-action: none; cursor: crosshair; }
+  #bar { flex: 0 0 auto; display: flex; gap: 8px; align-items: center; padding: 4px 8px; background: #111; border-top: 1px solid #333; }
+  #status { flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  button { font: inherit; color: #ddd; background: #222; border: 1px solid #444; border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+  button:hover { background: #2c2c2c; }
+  .panel { position: absolute; left: 8px; right: 8px; margin: 0; padding: 8px; border-radius: 4px; white-space: pre-wrap; overflow: auto; max-height: 45%; }
+  #error { top: 8px; background: rgba(60, 0, 0, 0.88); border: 1px solid #a33; color: #fdd; }
+  #note { bottom: 44px; background: rgba(40, 30, 0, 0.9); border: 1px solid #a83; color: #fec; }
+</style>
+</head>
+<body>
+<div id="ratchet-shader-view">
+  <canvas id="view" width="16" height="16" aria-label="Shader"></canvas>
+  <div id="bar">
+    <span id="status" aria-live="polite">loading…</span>
+    <button type="button" id="retry" hidden title="Forget that a shader froze this view, and try it again">Try again</button>
+    <button type="button" id="restart" title="Set iTime back to 0">⟲ Restart</button>
+    <button type="button" id="pause" title="Pause or resume iTime (space)">⏸ Pause</button>
+  </div>
+  <pre id="error" class="panel" hidden></pre>
+  <pre id="note" class="panel" hidden></pre>
+</div>
+<script type="module" src="./live.js"></script>
+</body>
+</html>

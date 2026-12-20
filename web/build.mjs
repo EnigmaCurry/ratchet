@@ -88,4 +88,10 @@ for (const name of extras) {
   copy(from, to, `${name} -> internal/ui/dist/${name}`);
 }
 
+// The live Shader view a Pod serves (internal/shader/live/, embedded by the Go
+// shader package) runs the same hang guard as the avatar's shader head: it
+// gets its own copy of web/shader-guard.js, which a Go test keeps identical.
+copyFileSync(join(srcDir, "shader-guard.js"), join(root, "internal", "shader", "live", "shader-guard.js"));
+console.log("  shader-guard.js -> internal/shader/live/shader-guard.js");
+
 console.log(`built ${assets.length + vendorAssets.length + extras.length} assets (${totalBytes} bytes)`);
