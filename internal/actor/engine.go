@@ -65,7 +65,9 @@ type Engine struct {
 
 	// liveMu guards the in-memory live turn state for every bot, keyed by botID.
 	// liveSeq is a monotonic counter bumped on every live-state mutation so a
-	// client can order snapshots and detect staleness across reloads.
+	// client can order snapshots and detect staleness across reloads. It starts
+	// at the boot time in microseconds (see initialLiveSeq) so it also stays
+	// monotonic across daemon restarts.
 	liveMu  sync.RWMutex
 	liveSeq uint64
 	live    map[string]*liveBotEntry
@@ -107,12 +109,29 @@ func NewEngine(deps Deps) *Engine {
 		cancels:             make(map[string]context.CancelFunc),
 		baseCtx:             context.Background(),
 		live:                make(map[string]*liveBotEntry),
+		liveSeq:             initialLiveSeq(time.Now()),
 		inFlightReqs:        make(map[string]chan struct{}),
 		promotableAdmitting: make(map[string]bool),
 		taskMetaStarted:     make(map[string]bool),
 		EnableStartTask:     true,
 		preview:             deps.Preview,
 	}
+}
+
+// initialLiveSeq is where a new Engine's liveSeq starts: the boot time in Unix
+// microseconds. A browser keeps the highest seq it has seen per bot and drops
+// any bot_state, delta or snapshot with a lower one, and its SSE stream
+// reconnects by itself across a daemon restart without reloading the page. A
+// counter that restarted at zero would leave every bot's last state frozen in
+// that browser (most visibly a durable waiting_input, "Awaiting your answer",
+// after the user answers). A process would need more than a million
+// increments per second on average to outrun the next boot's start; the value
+// stays below 2^53, so JavaScript numbers hold it exactly.
+func initialLiveSeq(now time.Time) uint64 {
+	if us := now.UnixMicro(); us > 0 {
+		return uint64(us)
+	}
+	return 0
 }
 
 // SetPreviewController attaches or replaces the PreviewController used by the

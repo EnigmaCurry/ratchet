@@ -1301,14 +1301,30 @@ function applyBotState(botId, nextState, nextActivity, nextSeq) {
 // (final assistant reply, error notice, or completed/closed task_event). It
 // preserves the current seq (dropping the optimistic flag) so any later real
 // bot_state with a higher seq still applies cleanly, and it only touches
-// thinking/running_tool — never compacting, waiting_input or paused_hops.
+// thinking/running_tool/waiting_input — never compacting or paused_hops. A bot
+// only writes a final reply after it has resumed from waiting_input, so a
+// stored waiting_input is stale by then.
 function settleBotToSleeping(botId) {
   const prev = state.botStates.get(botId);
   if (!prev) return;
-  const busy = prev.state === "thinking" || prev.state === "running_tool";
+  const busy = prev.state === "thinking" || prev.state === "running_tool" || prev.state === "waiting_input";
   if (!busy) return;
   state.botStates.set(botId, {
     state: "sleeping",
+    current_activity: "",
+    seq: prev.seq || 0,
+  });
+}
+
+// The server accepted the user's answer to an interview or secret prompt (its
+// interview_response / secret_response message arrived) and has woken the bot,
+// so leave "Awaiting your answer" now rather than waiting for the matching
+// bot_state. The seq is kept so the real bot_state still applies on top.
+function resumeBotFromWaitingInput(botId) {
+  const prev = state.botStates.get(botId);
+  if (!prev || prev.state !== "waiting_input") return;
+  state.botStates.set(botId, {
+    state: "thinking",
     current_activity: "",
     seq: prev.seq || 0,
   });
@@ -32018,6 +32034,9 @@ function handleMessageCreated(ev) {
   // be prematurely settled back to sleeping.
   if (isFinalAssistant || isErrorNotice || (isTerminalTaskEvent && taskEventPayload.task_id === botId)) {
     settleBotToSleeping(botId);
+  }
+  if ((msg.event_type === "interview_response" || msg.event_type === "secret_response") && msg.role === "user") {
+    resumeBotFromWaitingInput(botId);
   }
   if (msg.event_type === "interview_response") {
     const iid = extractEventAttr(msg.content, "interview_id");
