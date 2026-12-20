@@ -235,8 +235,20 @@ func TestAtomicWriteScript(t *testing.T) {
 			ldir := filepath.Join(sw, ".d.ratchet-tmp-1-"+hex16)
 			os.Mkdir(ldir, 0o755)
 			os.Chtimes(ldir, old, old)
+			// T1: old symlinks matching either form, to an old regular file
+			// of ours, so that only the ! -L check keeps them (find reads
+			// the link's own mtime: touch -h makes it old).
+			ltarget := plant("link-target.txt")
 			llink := filepath.Join(sw, ".l.ratchet-tmp-1-"+hex16)
-			os.Symlink(stale, llink)
+			slink := filepath.Join(sw, ".ratchet-tmp-2-"+hex16)
+			for _, l := range []string{llink, slink} {
+				if err := os.Symlink(ltarget, l); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := exec.Command("touch", "-h", "-t", "200001010000", l).CombinedOutput(); err != nil {
+					t.Fatalf("touch -h: %v: %s", err, out)
+				}
+			}
 			// The short form for long names (#115 L1): swept on the same
 			// strict terms.
 			sstale := plant(".ratchet-tmp-123-" + hex16)
@@ -245,7 +257,7 @@ func TestAtomicWriteScript(t *testing.T) {
 			sdir := filepath.Join(sw, ".ratchet-tmp-3-"+hex16)
 			os.Mkdir(sdir, 0o755)
 			os.Chtimes(sdir, old, old)
-			keep = append(keep, ldir, llink, sfresh, sdir,
+			keep = append(keep, ldir, llink, slink, ltarget, sfresh, sdir,
 				plant("ratchet-tmp-123-"+hex16),          // no leading dot
 				plant(".ratchet-tmp-12x-"+hex16),         // PID not digits
 				plant(".ratchet-tmp-123-abc"),            // short nonce
@@ -290,6 +302,36 @@ func TestAtomicWriteScript(t *testing.T) {
 				if err := write(lp, "cut", 99); err == nil || readOrEmpty(lp) != "two!" {
 					t.Errorf("%d-byte name: short write: err %v, content %q", n, err, readOrEmpty(lp))
 				}
+			}
+
+			// T2: fail() removes the temporary file only once this run
+			// created it. A file already at the exact temporary path (same
+			// PID: the planter execs the write shell; same nonce) makes the
+			// create fail, and must survive with the target untouched.
+			t2 := filepath.Join(root, "t2")
+			os.Mkdir(t2, 0o755)
+			for _, name := range []string{"f.txt", strings.Repeat("g", 251) + ".txt"} {
+				target := filepath.Join(t2, name)
+				os.WriteFile(target, []byte("orig"), 0o644)
+				ec := writeFileExec(target, 3)
+				cmd := append([]string{ec.Cmd[0], ec.Cmd[1], ec.Cmd[2], ec.Cmd[3], "/bin/sh", "-c",
+					`b=${2##*/}; if [ ${#b} -gt 200 ]; then b=; else b=.$b; fi
+p=${2%/*}/$b.ratchet-tmp-$$-$4
+printf planted > "$p"
+s=$1; shift
+exec /bin/sh -c "$s" sh "$@"`, "sh", ec.Cmd[6]}, ec.Cmd[8:]...)
+				out, err := runAtomicWriteCmd(prefix, ec, cmd, "new")
+				if err == nil {
+					t.Fatalf("%s: write succeeded although its temporary path was taken: %s", name[:5], out)
+				}
+				if got := readOrEmpty(target); got != "orig" {
+					t.Errorf("%s: target = %q", name[:5], got)
+				}
+				planted, _ := filepath.Glob(filepath.Join(t2, "*ratchet-tmp-*")) // Go's * matches a leading dot
+				if len(planted) != 1 || readOrEmpty(planted[0]) != "planted" {
+					t.Fatalf("%s: pre-existing temporary-path file removed or changed: %q (%s)", name[:5], planted, out)
+				}
+				os.Remove(planted[0])
 			}
 
 			// A writable file in a directory the user cannot write: staged in
