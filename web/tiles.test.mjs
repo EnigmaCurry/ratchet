@@ -513,10 +513,20 @@ test("tucked tools: the chats as without the tool tiles", () => {
   // Only tool tiles: no chat to squeeze, but each tool keeps its floors (the
   // switcher shows one at a time when one would be under them).
   assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.15, tool("f", "files"), tool("x", "terminal")), 1000, false), "tucked", "Files 149 px, no chat");
+  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.15, tool("f", "files"), tool("x", "terminal")), 721, false), "tucked", "Files 107 px at 721, no chat (backlog #80)");
   assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.25, tool("f", "files"), tool("x", "terminal")), 1000, false), "wide", "Files 248 px, no chat");
   // A chat as narrow without the tools is not a tool under its minimum.
   const thinChat = split("o", "horizontal", 0.5, split("c", "horizontal", 0.15, chat("a"), chat("b")), split("v", "vertical", 0.5, chat("e"), tool("f", "files")));
   assert.equal(T.tileLayoutMode(thinChat, 1600, false), "wide", "chat a 118 px either way, Files 797 px");
+  // Accepted (backlog #80): a chat dragged narrow while the tools were tucked
+  // can sit under 380 px right beside a tool once they show. c | Files | c at
+  // 1100, the chats' divider dragged to 0.15: c0 is 164 px beside Files, as
+  // narrow without the tools, so they are no reason to tuck (the same drag
+  // is allowed with every tile side by side).
+  const cFc = split("o", "horizontal", 0.15, chat("c0"), split("i", "horizontal", 0.5, tool("f", "files"), chat("c1")));
+  assert.equal(T.tileLayoutMode(cFc, 1100, false), "wide", "c0 164 px beside Files");
+  assert.ok(Math.abs(T.chatTileWidthsPx(cFc, 1100, 6).get("c0") - 0.15 * 1094) < 1e-9);
+  assert.equal(T.toolTilesSqueezeChats(cFc, 1100), false, "the squeeze rule: c0 is as narrow without the tools");
   // Phones stay one tile at a time; tool tiles alone squeeze no chat.
   assert.equal(T.tileLayoutMode(root, 390, false), "narrow");
   assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 1000, false), "wide");

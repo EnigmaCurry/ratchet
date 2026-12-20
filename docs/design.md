@@ -1203,7 +1203,12 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     freely as without tools. The mode is asked again when a drag ends, so the
     tools can come back then, never under the pointer. A chat dragged very
     narrow can keep the tools tucked on a wide screen too; dragging it back
-    brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
+    brings them back, and the switcher shows them meanwhile. The other way
+    round, a chat dragged narrow here can sit under 380 px right beside a
+    tool once the tools show (a chat | Files | chat grid at 1100 px, the
+    chats' divider dragged to 0.15: 164 px beside Files): it is as narrow
+    without the tools, so by the rule above they are no reason to tuck, and
+    the same drag is allowed with every tile side by side. A tool tile added here (＋ Tile, `>_`) is shown at once.
   - **Wide:** every tile side by side. A drag works on what is drawn: it
     moves the divider from where it is drawn, fitted splits included, and its
     first accepted move writes the tree as drawn, with that split moved, as
