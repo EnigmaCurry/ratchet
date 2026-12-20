@@ -893,7 +893,12 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     on the screen the sidebar showed them on. The window the migration happens to run in does not
     decide it: below a 1100 px shell (where the sidebar was one pane at a time)
     the share is that of a 1600 px window, and the chat side keeps at least a
-    quarter. Every tool becomes a tile **following** the focused chat's Pod,
+    quarter. It may only raise it: the tools also get what they need to be
+    shown in that window, as far as the chat keeps 380 px there (so the
+    default Files, 264 of a 1600 px window's 1306 px, is 200 px and shown at
+    1280 with the left sidebar open, not 199.3 px and tucked; a layout
+    migrated in a wider window and then made that small can still tuck, as
+    the sidebar was one pane there). Every tool becomes a tile **following** the focused chat's Pod,
     as the sidebar did. Preview is left out when the server said it has it off
     (not when `/api/me` gave no answer), or when the grid already has a Preview
     tile for the Pod. The migrated terminal

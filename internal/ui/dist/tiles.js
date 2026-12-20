@@ -439,7 +439,20 @@ export function migrateSidebarLayout(chatRoot, rawLayout, opts = {}) {
   if (!podId) return { root: chatRoot || null, status: "wait" };
   if (!chatRoot) return { root: tools, status: "moved" };
   const { px, shell } = oldSidebarWidthPx(tools, opts.splitPx, opts.viewportWidth, opts.leftSidebarOpen);
-  const chatRatio = Math.min(CHAT_TILE_RATIO_MAX, Math.max(MIGRATED_CHAT_RATIO_MIN, CHAT_TILE_RATIO_MIN, 1 - px / (shell - SIDEBAR_RESIZER_PX)));
+  let chatRatio = Math.min(CHAT_TILE_RATIO_MAX, Math.max(MIGRATED_CHAT_RATIO_MIN, CHAT_TILE_RATIO_MIN, 1 - px / (shell - SIDEBAR_RESIZER_PX)));
+  // The share is worked out for the sidebar's window (a 1600 px one below a
+  // 1100 px shell); in the window the migration runs in, the tools are also
+  // given what they need to be shown, as far as the chat keeps 380 px there,
+  // so the default Files (16.5vw of 1600: 264 of 1306 px) is not 199.3 px and
+  // tucked at 1280 with the left sidebar open.
+  const vwNow = Number(opts.viewportWidth);
+  if (Number.isFinite(vwNow) && vwNow > 0) {
+    const availNow = workspaceShellPx(vwNow, opts.leftSidebarOpen) - SIDEBAR_RESIZER_PX;
+    const need = toolTreeMinWidthPx(tools);
+    if (availNow > 0 && availNow - need >= MIN_CHAT_TILE_BESIDE_TOOLS_PX) {
+      chatRatio = Math.max(CHAT_TILE_RATIO_MIN, Math.min(chatRatio, 1 - need / availNow));
+    }
+  }
   return {
     root: { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: chatRatio, a: chatRoot, b: tools },
     status: "moved",

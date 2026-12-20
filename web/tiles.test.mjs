@@ -341,6 +341,34 @@ test("sidebar migration: the window it runs in cannot squeeze the chat", () => {
   assert.equal(floor, T.MIGRATED_CHAT_RATIO_MIN);
 });
 
+test("sidebar migration: the default Files is shown in the window it migrates in, 1280 with the left sidebar open included", () => {
+  const mig = (o) => T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: null, ...o }).root;
+  // Worked out for 1600 (264 of 1306 px), Files would be 986 x 264 / 1306 =
+  // 199.3 px at 1280 with the left sidebar open (shell 992) and tuck: it is
+  // raised to the 200 px it needs there, the chat keeping 786 px.
+  const r = mig({ viewportWidth: 1280, leftSidebarOpen: true });
+  near(r.ratio, 1 - 200 / 986, "Files 200 px at 1280, open");
+  assert.equal(T.tileLayoutMode(r, 1280, true, 800), "wide");
+  assert.ok([...T.toolTileWidthsPx(r, 992, 6).values()][0] >= 200 - 1e-9);
+  // Where the 1600 share already gives 200 px nothing changes.
+  near(mig({ viewportWidth: 1366, leftSidebarOpen: true }).ratio, 1 - 264 / 1306, "1366, open");
+  near(mig(at1600).ratio, 1 - 264 / 1306, "1600");
+  // The smallest grid that tiles (640 px) has room for both.
+  const small = mig({ viewportWidth: 928, leftSidebarOpen: true });
+  near(small.ratio, 1 - 200 / 634, "a 640 px grid");
+  assert.equal(T.tileLayoutMode(small, 928, true, 800), "wide");
+  // Never at the chat's 380 px: a phone's window gets the 1600 share.
+  near(mig({ viewportWidth: 390, leftSidebarOpen: false }).ratio, 1 - 264 / 1594, "a phone");
+  // Two side by side at 0.3 need 6 + 200 / 0.3 px: raised in a 1200 px window too.
+  const wide = T.migrateSidebarLayout(chatOne, wsLayout(split("s", "horizontal", 0.3, wsLeaf("a", "files"), wsLeaf("b", "terminal"))), {
+    podId: "pod-1",
+    splitPx: 50,
+    viewportWidth: 1200,
+    leftSidebarOpen: false,
+  }).root;
+  assert.equal(T.tileLayoutMode(wide, 1200, false, 800), "wide");
+});
+
 test("sidebar migration: a side-by-side split of two keeps its arrangement and ratio", () => {
   const old = split("ws", "horizontal", 0.4, wsLeaf("w1", "files"), wsLeaf("w2", "terminal"));
   const r = T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx: null, ...at1600 });
