@@ -191,19 +191,46 @@ func (m *SandboxManager) readProcFile(ctx context.Context, pod, cid, path string
 	}
 }
 
-// procLogLines returns the last n lines of s, joined like `tail -n` output
-// without its final newline. With partial set, s may start mid-line and its
-// first line is dropped (when there is more than one).
-func procLogLines(s string, n int, partial bool) string {
-	s = strings.TrimSuffix(s, "\n")
-	lines := strings.Split(s, "\n")
-	if partial && len(lines) > 1 {
-		lines = lines[1:]
+// readProcLogTail reads the last maxBytes (at most) of the log at path, like
+// readProcFile. When the log is longer, the window starts mid-line, so its
+// first, partial line is dropped (unless it is the only line). It reads one
+// byte more than maxBytes to tell a log of exactly maxBytes, whose first line
+// is whole, from a longer one.
+func (m *SandboxManager) readProcLogTail(ctx context.Context, pod, cid, path string, maxBytes int) (string, bool, error) {
+	content, ok, err := m.readProcFile(ctx, pod, cid, path, maxBytes+1, true)
+	return procLogTrim(content, maxBytes), ok, err
+}
+
+// procLogTrim cuts s, the last maxBytes+1 (at most) bytes of a log, to its
+// last maxBytes, dropping the first, partial line when s was cut.
+func procLogTrim(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	if n > 0 && n < len(lines) {
-		lines = lines[len(lines)-n:]
+	// s[0] is the byte before the window: when it is a newline, the window
+	// starts on a whole line.
+	if i := strings.IndexByte(s, '\n'); i >= 0 && i < len(s)-1 {
+		return s[i+1:]
 	}
-	return strings.Join(lines, "\n")
+	return s[len(s)-maxBytes:]
+}
+
+// procLogLines returns the last n lines of s like `tail -n` (s ending in a
+// newline keeps it); n <= 0 returns s whole.
+func procLogLines(s string, n int) string {
+	if n <= 0 {
+		return s
+	}
+	trailing := strings.HasSuffix(s, "\n")
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	if n >= len(lines) {
+		return s
+	}
+	out := strings.Join(lines[len(lines)-n:], "\n")
+	if trailing {
+		out += "\n"
+	}
+	return out
 }
 
 // procWarnLimiter logs each (pod, path) warning at most once per

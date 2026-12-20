@@ -271,14 +271,14 @@ func TestProcLogTails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := strings.Join(lines[len(lines)-3:], "\n"); got != want {
+	if want := strings.Join(lines[len(lines)-3:], "\n") + "\n"; got != want {
 		t.Fatalf("logs 3 = %q, want %q", got, want)
 	}
 	all, err := m.ManageProcess(ctx, pod, "logs", "p1", 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) > procFileLogsTail || !strings.HasSuffix(logText, all+"\n") || !strings.HasPrefix(all, strings.Repeat("x", 90)) {
+	if len(all) > procFileLogsTail || !strings.HasSuffix(logText, all) || !strings.HasPrefix(all, strings.Repeat("x", 90)) {
 		t.Fatalf("logs all: %d bytes, starts %q", len(all), all[:40])
 	}
 	if _, err := m.ManageProcess(ctx, pod, "logs", "p9", 3); err == nil {
@@ -294,7 +294,7 @@ func TestProcLogTails(t *testing.T) {
 		if n.ExitCode != 3 {
 			t.Errorf("exit code %d", n.ExitCode)
 		}
-		if len(n.TailOutput) > procFileNotifyTail || !strings.HasSuffix(logText, n.TailOutput+"\n") && !strings.HasSuffix(logText, n.TailOutput) {
+		if len(n.TailOutput) > procFileNotifyTail || !strings.HasSuffix(logText, n.TailOutput) {
 			t.Errorf("tail: %d bytes, not the log's end", len(n.TailOutput))
 		}
 		if !strings.HasPrefix(n.TailOutput, strings.Repeat("x", 90)) {
@@ -302,6 +302,73 @@ func TestProcLogTails(t *testing.T) {
 		}
 	default:
 		t.Fatal("no exit notice")
+	}
+}
+
+// TestProcLogsTailLinesDefault: tail_lines <= 0 returns the last 100 lines,
+// as `tail -n 100` did before the bounded reads.
+func TestProcLogsTailLinesDefault(t *testing.T) {
+	m, f, pod, _ := bootPodWithJob(t, true)
+	var b strings.Builder
+	for i := 0; i < 150; i++ {
+		b.WriteString("line " + time.Duration(i).String() + "\n")
+	}
+	f.setFS(procsDir+"/p1.log", b.String())
+	lines := strings.SplitAfter(b.String(), "\n")
+	want := strings.Join(lines[50:150], "")
+	for _, n := range []int{0, -1} {
+		got, err := m.ManageProcess(context.Background(), pod, "logs", "p1", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("logs %d = %d bytes, want the last 100 lines", n, len(got))
+		}
+	}
+}
+
+// TestProcLogTailExactCap: a log of exactly the cap keeps its first line; one
+// byte longer drops the (now partial) first line; a cut at a line boundary
+// keeps the whole line after it.
+func TestProcLogTailExactCap(t *testing.T) {
+	m, f, pod, ps := bootPodWithJob(t, true)
+	cid := ps.containerID
+	const max = 32
+	exact := "first line\n" + strings.Repeat("y", max-len("first line\n")-1) + "\n"
+	if len(exact) != max {
+		t.Fatalf("setup: %d bytes", len(exact))
+	}
+	for _, tc := range []struct{ log, want string }{
+		{exact, exact},
+		{"z" + exact, exact[len("first line\n"):]},
+		{"zzz\n" + exact, exact},
+		{"short\n", "short\n"},
+		{strings.Repeat("q", 3*max), strings.Repeat("q", max)},
+	} {
+		f.setFS(procsDir+"/p1.log", tc.log)
+		got, ok, err := m.readProcLogTail(context.Background(), pod.Slug, cid, procsDir+"/p1.log", max)
+		if err != nil || !ok || got != tc.want {
+			t.Errorf("tail of %q = %q, %v, %v; want %q", tc.log, got, ok, err, tc.want)
+		}
+	}
+}
+
+func TestProcLogLines(t *testing.T) {
+	for _, tc := range []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"a\nb\nc\n", 2, "b\nc\n"},
+		{"a\nb\nc", 2, "b\nc"},
+		{"a\nb\n", 5, "a\nb\n"},
+		{"", 3, ""},
+		{"\n", 3, "\n"},
+		{"a\nb\n", 0, "a\nb\n"},
+	} {
+		if got := procLogLines(tc.s, tc.n); got != tc.want {
+			t.Errorf("procLogLines(%q, %d) = %q, want %q", tc.s, tc.n, got, tc.want)
+		}
 	}
 }
 

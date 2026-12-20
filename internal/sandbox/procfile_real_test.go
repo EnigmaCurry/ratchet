@@ -163,6 +163,47 @@ func TestProcFilesTamperedOnPodmanReal(t *testing.T) {
 			ps.mu.Unlock()
 		})
 	}
+
+	// A job that tampers with its own log, then exits for real: the exit is
+	// reported, within the bound, with an empty tail.
+	logCases := []struct{ name, plant string }{
+		{"log-symlink-to-devzero", `ln -sf /dev/zero "$RATCHET_LOG.z" && mv -f "$RATCHET_LOG.z" "$RATCHET_LOG"`},
+		{"log-fifo", `rm -f "$RATCHET_LOG" && mkfifo "$RATCHET_LOG"`},
+		{"log-symlink-to-fifo", `mkfifo "$RATCHET_LOG.f" && ln -sf "$RATCHET_LOG.f" "$RATCHET_LOG.z" && mv -f "$RATCHET_LOG.z" "$RATCHET_LOG"`},
+	}
+	for _, tc := range logCases {
+		t.Run(tc.name, func(t *testing.T) {
+			bg, err := m.RunBash(ctx, model.BashRequest{Pod: pod, BotID: "b", Command: "echo before; " + tc.plant + "; exit 5", Background: true, NotifyOnExit: true})
+			if err != nil || !bg.Backgrounded {
+				t.Fatalf("background: %+v %v", bg, err)
+			}
+			var got *model.ProcessExitNotice
+			for deadline := time.Now().Add(30 * time.Second); got == nil && time.Now().Before(deadline); {
+				var ms0, ms1 runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&ms0)
+				start := time.Now()
+				m.monitorPass(ctx)
+				took := time.Since(start)
+				runtime.ReadMemStats(&ms1)
+				if took > 3*time.Second {
+					t.Fatalf("monitorPass took %s", took)
+				}
+				if grew := ms1.TotalAlloc - ms0.TotalAlloc; grew > 64<<20 {
+					t.Fatalf("monitorPass allocated %d MiB", grew>>20)
+				}
+				select {
+				case n := <-notices:
+					t.Logf("notice after a %s pass", took.Round(time.Millisecond))
+					got = &n
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			if got == nil || got.ProcID != bg.ProcID || got.ExitCode != 5 || got.TailOutput != "" {
+				t.Fatalf("exit notice = %+v", got)
+			}
+		})
+	}
 }
 
 // TestProcFilePlantedToolsOnPodmanReal (backlog #111, review F1): a bot
@@ -253,7 +294,7 @@ command -v sh timeout dd stat`})
 	defer lcancel()
 	start := time.Now()
 	logs, err := m.ManageProcess(lctx, pod, "logs", bg.ProcID, 10)
-	if err != nil || strings.TrimSpace(logs) != "planted-ok" {
+	if err != nil || logs != "planted-ok\n" {
 		t.Fatalf("logs = %q, %v", logs, err)
 	}
 	if d := time.Since(start); d > 2*time.Second {

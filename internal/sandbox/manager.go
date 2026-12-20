@@ -1286,14 +1286,14 @@ func (m *SandboxManager) logsLocked(ctx context.Context, ps *podState, pod model
 		return "", err
 	}
 	logPath := procsDir + "/" + procID + ".log"
-	content, ok, err := m.readProcFile(ctx, pod.Slug, containerID, logPath, procFileLogsTail, true)
+	content, ok, err := m.readProcLogTail(ctx, pod.Slug, containerID, logPath, procFileLogsTail)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
 		return "", fmt.Errorf("sandbox: no log for %s", procID)
 	}
-	return procLogLines(content, tailLines, len(content) >= procFileLogsTail), nil
+	return procLogLines(content, tailLines), nil
 }
 
 func (m *SandboxManager) killLocked(ctx context.Context, ps *podState, pod model.Pod, procID string) error {
@@ -4680,10 +4680,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			job.ExitCode = &code
 			job.FinishedAt = &now
 			if job.NotifyOnExit {
-				tail, _, _ := m.readProcFile(mctx, ps.pod.Slug, cid, job.LogPath, procFileNotifyTail, true)
-				if len(tail) >= procFileNotifyTail {
-					tail = procLogLines(tail, 0, true)
-				}
+				tail, _, _ := m.readProcLogTail(mctx, ps.pod.Slug, cid, job.LogPath, procFileNotifyTail)
 				notices = append(notices, model.ProcessExitNotice{
 					PodID:      job.PodID,
 					PodSlug:    job.PodSlug,
