@@ -1022,20 +1022,32 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 		sshAgentScript + " ; " +
 		"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then mise reshim >/dev/null 2>&1 || true; fi ; " +
 		"if test -x /workspace/etc/bootstrap.sh; then /workspace/etc/bootstrap.sh; fi"
-	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+	// The user's bootstrap.sh may print without limit: only the end of its
+	// output is kept (for the error), never the whole of it, and it never
+	// meets StartExecAttached's cap (backlog #112).
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		User:         sandboxUserSpec,
 		AttachStdout: true,
 		AttachStderr: true,
 		Cmd:          []string{"bash", "-c", script},
-	}, false)
+	})
+	if err != nil {
+		return err
+	}
+	stdout, stderr := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
+	code, err := m.docker.StartExecStream(ctx, execID, nil, stdout, stderr)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout, stderr)
+		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout.buf, stderr.buf)
 	}
 	return nil
 }
+
+// bootstrapOutputTail is how much of the end of bootstrap's stdout and of
+// its stderr is kept.
+const bootstrapOutputTail = 16 << 10
 
 // execInContainer creates and starts an exec. When detach is false the stdout,
 // stderr and exit code of the (attached) process are returned. Every exec
@@ -1516,6 +1528,11 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 	if code == 45 {
 		return nil, fmt.Errorf("sandbox: %s is not a directory", clean)
 	}
+	if errors.Is(err, errExecOutputTooLarge) {
+		// The listing is past StartExecAttached's cap (some 400k entries):
+		// the fallback would be cut off too.
+		return nil, fmt.Errorf("sandbox: directory %s has too many entries to list", clean)
+	}
 	if err != nil || code != 0 {
 		// python3 unavailable (or script failed): fall back to POSIX sh + stat.
 		stdout, stderr, code, err = m.execInContainer(ctx, containerID, ExecConfig{
@@ -1528,6 +1545,9 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 		}
 		if code == 45 {
 			return nil, fmt.Errorf("sandbox: %s is not a directory", clean)
+		}
+		if errors.Is(err, errExecOutputTooLarge) {
+			return nil, fmt.Errorf("sandbox: directory %s has too many entries to list", clean)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: list %s failed: %w", clean, err)

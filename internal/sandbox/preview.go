@@ -251,8 +251,8 @@ type podPortAddr string
 func (a podPortAddr) Network() string { return "pod-exec" }
 func (a podPortAddr) String() string  { return string(a) }
 
-// tailBuffer keeps the last max bytes written to it (the relay's stderr), for
-// error messages.
+// tailBuffer keeps the last max bytes written to it (the relay's stderr,
+// bootstrap's output), for error messages.
 type tailBuffer struct {
 	mu  sync.Mutex
 	max int
@@ -266,6 +266,12 @@ func (t *tailBuffer) write(p []byte) {
 	if len(t.buf) > t.max {
 		t.buf = t.buf[len(t.buf)-t.max:]
 	}
+}
+
+// Write is write as an io.Writer (bootstrap's output).
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.write(p)
+	return len(p), nil
 }
 
 func (t *tailBuffer) String() string {

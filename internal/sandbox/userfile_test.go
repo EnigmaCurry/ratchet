@@ -109,3 +109,41 @@ func TestUserFileReadsKeepTheirContract(t *testing.T) {
 		t.Fatalf("ReadFileBytes, exactly the limit: %q %v", b, err)
 	}
 }
+
+// TestChattyBootstrapBoots (backlog #112, review N1): a bootstrap.sh that
+// prints past StartExecAttached's cap still boots (only the end of its
+// output is kept), and a directory listing past it fails with a clear error.
+func TestChattyBootstrapBoots(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	prev := execStdoutMax
+	execStdoutMax = 1 << 20
+	t.Cleanup(func() { execStdoutMax = prev })
+	pod := testPod("chatty")
+	f.mu.Lock()
+	f.fs["/workspace/etc/bootstrap.sh"] = strings.Repeat("boot output\n", (3<<20)/12)
+	f.executable["/workspace/etc/bootstrap.sh"] = true
+	f.mu.Unlock()
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources with a chatty bootstrap: %v", err)
+	}
+
+	f.pythonHandler = func(cfg ExecConfig, _ []byte) (string, string, int) {
+		return "[" + strings.Repeat(`{"n":"x","d":false,"s":1,"m":0},`, (2<<20)/32) + `{"n":"y"}]`, "", 0
+	}
+	_, err := m.ListWorkspaceDir(context.Background(), pod, "/workspace")
+	if err == nil || !strings.Contains(err.Error(), "too many entries to list") {
+		t.Fatalf("ListWorkspaceDir past the cap: %v", err)
+	}
+}
+
+func TestTailBufferKeepsTheEnd(t *testing.T) {
+	tb := &tailBuffer{max: 8}
+	for _, p := range []string{"abc", "defghij", "klmnopqrstuvwxyz", "0"} {
+		if n, err := tb.Write([]byte(p)); err != nil || n != len(p) {
+			t.Fatalf("Write %q = %d, %v", p, n, err)
+		}
+	}
+	if got := string(tb.buf); got != "tuvwxyz0" {
+		t.Fatalf("tail = %q", got)
+	}
+}
