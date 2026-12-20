@@ -31,6 +31,7 @@ type MeResponse struct {
 	HasUnlockFactors       bool    `json:"has_unlock_factors"`
 	VaultInitialized       bool    `json:"vault_initialized"`
 	WebAuthnCount          int     `json:"webauthn_count"`
+	VaultKeyCount          int     `json:"vault_key_count"` // credentials with a Vault slot; the rest are login-only passkeys
 	ImageGenEnabled        bool    `json:"image_gen_enabled"`
 	ImageGenModel          string  `json:"image_gen_model,omitempty"`
 	AvatarShadersEnabled   bool    `json:"avatar_shaders_enabled"`

@@ -67,7 +67,7 @@ import {
   tileShortcutOf,
 } from "/tile-workspaces.js";
 import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService } from "/podservices.js";
-import { offerWebAuthnClickRetry } from "/securitykeys.js";
+import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -3071,7 +3071,7 @@ function renderHeader() {
     state.sse === "open" ? "Connected" : state.sse === "connecting" ? "Connecting…" : "Disconnected";
   const imgGenOn = Boolean(me && me.image_gen_enabled);
   const imgGenModel = (me && me.image_gen_model) || "gpt-image-1";
-  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
+  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${securityKeySummary(me).status}`;
   const narrowTile = narrow ? renderNarrowTileHeaderHTML(bot, pod) : { title: "", actions: [] };
   const titleHtml = narrowTile.title;
   // The tile switcher shows on a collapsed grid whenever there is a tile, so
@@ -3147,7 +3147,7 @@ function renderHeader() {
           <span class="mi-icon" aria-hidden="true">${vaultReady ? "🔑" : "🛡"}</span>
           <span class="mi-text">
             <span class="mi-title">Security</span>
-            <span class="mi-sub">${vaultReady ? `${me.webauthn_count} hardware key${me.webauthn_count === 1 ? "" : "s"}` : "Vault not configured"}</span>
+            <span class="mi-sub">${esc(securityKeySummary(me).menu)}</span>
           </span>
         </button>
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-ssh-access">

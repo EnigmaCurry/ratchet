@@ -1,7 +1,7 @@
 // node --test web/securitykeys.test.mjs — Security modal helpers (web/securitykeys.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isWebAuthnRetryableError, offerWebAuthnClickRetry } from "./securitykeys.js";
+import { securityKeySummary, isWebAuthnRetryableError, offerWebAuthnClickRetry } from "./securitykeys.js";
 
 class FakeButton {
   constructor() {
@@ -64,6 +64,37 @@ function fakeObserverClass() {
 
 const tick = () => new Promise((r) => setImmediate(r));
 const domErr = (name) => Object.assign(new Error(name), { name });
+
+test("securityKeySummary counts only Vault-wrapped keys as Vault keys", () => {
+  assert.deepEqual(
+    [securityKeySummary({ has_unlock_factors: true, webauthn_count: 2, vault_key_count: 2 }).menu],
+    ["2 Vault keys"]
+  );
+  const mixed = securityKeySummary({ has_unlock_factors: true, webauthn_count: 3, vault_key_count: 1 });
+  assert.equal(mixed.menu, "1 Vault key · 2 sign-in-only passkeys");
+  assert.equal(mixed.status, "1 Vault key, 2 sign-in-only passkeys");
+  assert.equal(mixed.loginOnly, 2);
+  const one = securityKeySummary({ has_unlock_factors: true, webauthn_count: 2, vault_key_count: 1 });
+  assert.equal(one.menu, "1 Vault key · 1 sign-in-only passkey");
+});
+
+test("securityKeySummary without a usable Vault", () => {
+  assert.equal(securityKeySummary(null).menu, "Vault not configured");
+  assert.equal(securityKeySummary({ webauthn_count: 0 }).status, "not configured");
+  const loginOnly = securityKeySummary({ has_unlock_factors: false, webauthn_count: 1, vault_key_count: 0 });
+  assert.equal(loginOnly.menu, "Vault not configured · 1 sign-in-only passkey");
+  assert.equal(loginOnly.status, "not configured (1 sign-in-only passkey)");
+  // Vault kept alive by encrypted Pods with only login-only keys left.
+  const orphan = securityKeySummary({ has_unlock_factors: false, vault_initialized: true, webauthn_count: 2, vault_key_count: 0 });
+  assert.equal(orphan.menu, "Vault not configured · 2 sign-in-only passkeys");
+});
+
+test("securityKeySummary falls back when the server has no vault_key_count", () => {
+  assert.equal(securityKeySummary({ has_unlock_factors: true, webauthn_count: 2 }).menu, "2 Vault keys");
+  assert.equal(securityKeySummary({ has_unlock_factors: false, webauthn_count: 2 }).menu, "Vault not configured · 2 sign-in-only passkeys");
+  // Out-of-range counts are clamped.
+  assert.equal(securityKeySummary({ has_unlock_factors: true, webauthn_count: 1, vault_key_count: 5 }).menu, "1 Vault key");
+});
 
 test("isWebAuthnRetryableError", () => {
   assert.equal(isWebAuthnRetryableError(domErr("NotAllowedError")), true);

@@ -255,6 +255,7 @@
       has_unlock_factors: false,
       vault_initialized: false,
       webauthn_count: 0,
+      vault_key_count: 0,
       image_gen_enabled: false,
     };
     world.pods = [];

@@ -433,7 +433,7 @@ func TestMeHasUnlockFactorsIgnoresLoginOnlyKeys(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if me := c.me(); me.VaultInitialized || me.HasUnlockFactors || me.WebAuthnCount != 1 {
+	if me := c.me(); me.VaultInitialized || me.HasUnlockFactors || me.WebAuthnCount != 1 || me.VaultKeyCount != 0 {
 		t.Fatalf("no vault, login-only: %+v", me)
 	}
 
@@ -460,7 +460,7 @@ func TestMeHasUnlockFactorsIgnoresLoginOnlyKeys(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if me := c.me(); !me.VaultInitialized || !me.HasUnlockFactors || me.WebAuthnCount != 2 {
+	if me := c.me(); !me.VaultInitialized || !me.HasUnlockFactors || me.WebAuthnCount != 2 || me.VaultKeyCount != 1 {
 		t.Fatalf("vault + wrapped key: %+v", me)
 	}
 }

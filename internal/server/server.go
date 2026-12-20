@@ -432,6 +432,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		VaultInitialized:       vaultInit,
 		HasUnlockFactors:       vaultInit && wrappedCount > 0,
 		WebAuthnCount:          webauthnCount,
+		VaultKeyCount:          wrappedCount,
 		ImageGenEnabled:        imageGenEnabled,
 		ImageGenModel:          imageModel,
 		AvatarShadersEnabled:   s.deps.Cfg.AvatarShaders,

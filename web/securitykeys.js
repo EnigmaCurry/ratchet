@@ -6,6 +6,41 @@ function skEsc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => SK_ESC_MAP[c]);
 }
 
+function skPlural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+// securityKeySummary describes the user's keys for the header (user menu line
+// and status tooltip) from /api/me. Only keys holding a Vault slot count as
+// Vault keys; login-only passkeys are listed separately, since they sign in but
+// cannot unlock encrypted Pods.
+export function securityKeySummary(me) {
+  const total = Math.max(0, Number((me && me.webauthn_count) || 0));
+  const vaultReady = Boolean(me && me.has_unlock_factors);
+  // An older server without vault_key_count: every key was counted as a Vault key.
+  const rawVault = me && me.vault_key_count != null ? Number(me.vault_key_count) : vaultReady ? total : 0;
+  const vaultKeys = Math.min(total, Math.max(0, rawVault || 0));
+  const loginOnly = total - vaultKeys;
+  const loginText = loginOnly > 0 ? skPlural(loginOnly, "sign-in-only passkey", "sign-in-only passkeys") : "";
+  if (vaultReady) {
+    const vaultText = skPlural(vaultKeys, "Vault key", "Vault keys");
+    return {
+      vaultReady,
+      vaultKeys,
+      loginOnly,
+      menu: loginText ? `${vaultText} · ${loginText}` : vaultText,
+      status: loginText ? `${vaultText}, ${loginText}` : vaultText,
+    };
+  }
+  return {
+    vaultReady,
+    vaultKeys,
+    loginOnly,
+    menu: loginText ? `Vault not configured · ${loginText}` : "Vault not configured",
+    status: loginText ? `not configured (${loginText})` : "not configured",
+  };
+}
+
 // isWebAuthnRetryableError: the WebAuthn prompt was refused for lack of a user
 // gesture, cancelled or timed out; another click may succeed.
 export function isWebAuthnRetryableError(err) {
