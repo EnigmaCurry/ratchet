@@ -140,6 +140,10 @@ build: build-ui
 run: build
     ./bin/ratchet
 
+# Run the dev stack (control plane + Phonon TTS + pod sandbox socket) as rootless Podman containers, building images on first run
+podman-run:
+    bash ./deploy/podman/run.sh
+
 # Watch upstream GitHub pushes via gh and automatically pull, rebuild, and restart Ratchet
 sync-dev:
     bash ./scripts/sync-dev.sh

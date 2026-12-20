@@ -12,6 +12,7 @@ result-*
 .direnv/
 .gocache/
 .ratchet-data/
+.ratchet-data-podman/
 .agent-face.toml
 
 # SQLite database files (WAL / shared-memory sidecars included)

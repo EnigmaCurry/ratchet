@@ -20,6 +20,21 @@ just run
 just sync-dev
 ```
 
+## Run with Podman (rootless containers)
+
+`just podman-run` (`deploy/podman/run.sh`) deploys the whole dev stack as
+rootless Podman containers: the control plane (self-signed TLS on
+`https://localhost:8443`, dev auth as `dev@localhost`), a Gradium Phonon TTS
+container (`ptts-openai-server`), and Pod sandboxes through the host's
+rootless `podman.socket`. It builds the `ratchet` and `ratchet-sandbox`
+images on first run when missing, and instance state persists in
+`.ratchet-data-podman/` (gitignored).
+
+Overrides: `RATCHET_TTS_BASE_URL` points at an external TTS backend instead
+of the bundled Phonon container (`RATCHET_ENABLE_TTS=false` disables TTS),
+`RATCHET_IMAGE`/`RATCHET_SANDBOX_IMAGE`/`RATCHET_PHONON_IMAGE` pick the
+images, `RATCHET_DATA_DIR`/`RATCHET_PORT` move state and the listen port.
+
 Ratchet is always **HTTPS-only**. By default it generates a persistent
 self-signed certificate under `$RATCHET_DATA_DIR/tls/` and listens on
 `127.0.0.1:8443` (open `https://localhost:8443` in your browser so WebAuthn
