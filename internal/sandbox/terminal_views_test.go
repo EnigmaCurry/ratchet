@@ -256,7 +256,7 @@ func TestServePodTerminalView(t *testing.T) {
 	var viewExec *ExecConfig
 	for _, ex := range snapshotExecs(f) {
 		ex := ex
-		if len(ex.Cmd) == 3 && ex.Cmd[2] == terminalViewScript(true, 30, 100) {
+		if len(ex.Cmd) == 3 && ex.Cmd[2] == sshAgentScript+"; "+terminalViewScript(true, 30, 100) {
 			viewExec = &ex
 		}
 	}
@@ -276,7 +276,7 @@ func TestServePodTerminalView(t *testing.T) {
 	}
 	var sawLegacy bool
 	for _, ex := range snapshotExecs(f) {
-		if len(ex.Cmd) == 3 && ex.Cmd[2] == legacyTerminalScript(true, 30, 100) {
+		if len(ex.Cmd) == 3 && ex.Cmd[2] == sshAgentScript+"; "+legacyTerminalScript(true, 30, 100) {
 			sawLegacy = true
 			for _, e := range ex.Env {
 				if strings.HasPrefix(e, terminalViewEnv+"=") {
@@ -331,7 +331,7 @@ func TestTerminalViewExitCodes(t *testing.T) {
 	var code atomic.Int32
 	f.mu.Lock()
 	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
-		if cfg.Cmd[2] == terminalViewScript(true, 24, 80) || cfg.Cmd[2] == killTerminalViewScript {
+		if cfg.Cmd[2] == sshAgentScript+"; "+terminalViewScript(true, 24, 80) || cfg.Cmd[2] == killTerminalViewScript {
 			return "", "SECRET-FROM-POD", int(code.Load()), true
 		}
 		return "", "", 0, false

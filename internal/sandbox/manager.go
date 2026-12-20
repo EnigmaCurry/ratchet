@@ -747,6 +747,7 @@ func containerEnv(pod model.Pod) []string {
 		"HOME=/workspace/home",
 		"USER=ratchet",
 		"LOGNAME=ratchet",
+		sshAgentEnv,
 		"MISE_DATA_DIR=/workspace/home/.local/share/mise",
 		"MISE_CONFIG_DIR=/workspace/home/.config/mise",
 		"MISE_CACHE_DIR=/workspace/home/.cache/mise",
@@ -833,13 +834,14 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 		}
 	}
 
-	// Stage B — unprivileged workspace skeleton, login profile, mise reshim and
-	// bootstrap.sh.
+	// Stage B — unprivileged workspace skeleton, login profile, the Pod's
+	// ssh-agent (ssh_agent.go), mise reshim and bootstrap.sh.
 	script := "mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 		"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
 		"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
 		"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
 		loginProfileScript + " ; " +
+		sshAgentScript + " ; " +
 		"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then mise reshim >/dev/null 2>&1 || true; fi ; " +
 		"if test -x /workspace/etc/bootstrap.sh; then /workspace/etc/bootstrap.sh; fi"
 	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
@@ -915,7 +917,10 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	pidPath := procsDir + "/" + procID + ".pid"
 	exitPath := procsDir + "/" + procID + ".exit"
 
-	env := sortedEnv(req.Pod.Env)
+	// SSH_AUTH_SOCK first, so a Pod or bot env can override it, and also for
+	// containers created before containerEnv carried it.
+	env := []string{sshAgentEnv}
+	env = append(env, sortedEnv(req.Pod.Env)...)
 	env = append(env, sortedEnv(req.BotEnv)...)
 	env = append(env,
 		"RATCHET_CMD="+req.Command,
@@ -924,7 +929,10 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 		"RATCHET_EXIT="+exitPath,
 	)
 
-	wrapper := `setsid bash -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' & echo $! > "$RATCHET_PID"`
+	// The Pod's ssh-agent is started first if it is not up (an agent that died,
+	// or a container created before it existed), so keys added with ssh-add in
+	// one call are there in the next.
+	wrapper := sshAgentScript + `; setsid bash -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' & echo $! > "$RATCHET_PID"`
 
 	if _, _, _, err := m.execInContainer(ctx, containerID, ExecConfig{
 		Env:        env,
@@ -3045,8 +3053,9 @@ func isGocryptfsLoggerArgs(args []string) bool {
 
 // isSystemAnchorProc reports whether a process entry (from either /proc inside
 // the container or Docker's host-PID ContainerTop) belongs to the container's
-// init/idle anchor chain (docker-init, tini, sleep infinity, gocryptfs, or
-// gocryptfs's sidecar logger) rather than a user workload.
+// init/idle anchor chain (docker-init, tini, sleep infinity, gocryptfs,
+// gocryptfs's sidecar logger, or the Pod's own ssh-agent) rather than a user
+// workload.
 func isSystemAnchorProc(pid int, cmd string) bool {
 	if pid == 1 {
 		return true
@@ -3071,6 +3080,9 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 		return true
 	}
 	if base == "logger" && isGocryptfsLoggerArgs(fields[1:]) {
+		return true
+	}
+	if isPodSSHAgentCmd(norm) {
 		return true
 	}
 	if base == "tini" {
@@ -3364,6 +3376,13 @@ func normalizeSignal(signal string) (string, error) {
 	}
 }
 
+// killPodPIDScript is the in-container script KillPodPID runs: it refuses the
+// init/idle anchors and the Pod's own ssh-agent (isSystemAnchorProc's list),
+// else signals the process group of pid, or pid alone.
+func killPodPIDScript(pid int, sig string) string {
+	return fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|catatonit*|"/usr/libexec/podman/catatonit"*|"/usr/bin/catatonit"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*|"ssh-agent -a `+podSSHAgentSock+`"|*"/ssh-agent -a `+podSSHAgentSock+`") echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+}
+
 // KillPodPID signals a single process (or its process group) inside a running
 // container, guarding the `sleep infinity` anchor.
 func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
@@ -3386,7 +3405,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return errors.New("sandbox: pod container is not running")
 	}
 
-	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|catatonit*|"/usr/libexec/podman/catatonit"*|"/usr/bin/catatonit"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	script := killPodPIDScript(pid, sig)
 	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
@@ -3856,10 +3875,10 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		}
 	}
 
-	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet"}
+	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet", sshAgentEnv}
 	env = append(env, sortedEnv(pod.Env)...)
 
-	script := podTerminalScript(start, view, rows, cols)
+	script := sshAgentScript + "; " + podTerminalScript(start, view, rows, cols)
 	if view != "" {
 		env = append(env, terminalViewEnv+"="+view)
 	}

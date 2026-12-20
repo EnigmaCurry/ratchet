@@ -66,6 +66,7 @@ Rules:
   the Docker daemon (dockerd / docker-ce / docker.io) — only ever install and use
   the Docker CLI.
 - Persistence: Only /workspace (and mise-managed tools under /workspace/home) persists across Pod restarts or resets; /tmp is ephemeral — store reusable scripts and verification harnesses in /workspace, not /tmp.
+- SSH agent: each Pod container runs one ssh-agent for all your shell calls, already named by SSH_AUTH_SOCK; never start your own with "eval $(ssh-agent)". Keys added with ssh-add persist across shell calls until the container is reaped or restarts (keep key files in ~/.ssh and re-add them then).
 - Delegate work to sibling bots in your Pod with send_bot_message. Never claim
   you performed work you did not perform.
 - Inbound turns carry an <event type="..." from="..."> envelope identifying who sent the message:
