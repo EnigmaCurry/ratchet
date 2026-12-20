@@ -20,23 +20,7 @@ import (
 // ancestors that leave /workspace, non-directory and dangling-symlink
 // ancestors, and unwritable parents.
 func TestSecretTargetOnPodmanReal(t *testing.T) {
-	tb := newTmuxBox(t) // skips under -short or without a runtime; prepares tmuxTestImage
-	if tb.rt != "podman" {
-		t.Skip("needs podman system service")
-	}
-	sock := startTestPodmanService(t)
-	slug := "bl122-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	pod := model.Pod{ID: "pod-" + slug, Slug: slug, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
-	m, err := NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(tmuxTestImage, "localhost/")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
-		_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
-		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
-		m.docker.transport.CloseIdleConnections()
-	})
+	m, pod := newSecretRealPod(t, "bl122")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -56,6 +40,9 @@ ln -s nowhere link-dangling
 ln -s dir link-dir
 ln -s /etc esc
 ln -s gone dangling-parent
+mkdir -p .ratchet 2>/dev/null || true
+ln -s .ratchet link-ratchet-dir
+ln -s .ratchet/x link-ratchet
 `
 	if out, err := exec.Command("podman", "exec", "--user", "1000:1000", PodContainerName(pod), "sh", "-c", setup).CombinedOutput(); err != nil {
 		t.Fatalf("setup: %v: %s", err, out)
@@ -121,10 +108,123 @@ ln -s gone dangling-parent
 		{"/workspace/fifo/x", "is an existing non-directory"},
 		{"/workspace/dangling-parent/x", "is an existing non-directory"},
 		{"/workspace/ro/new", "is not writable"},
+		{"/workspace/link-ratchet", "outside /workspace"},
+		{"/workspace/link-ratchet-dir", "outside /workspace"},
+		{"/workspace/link-ratchet-dir/x", "outside /workspace"},
 	} {
 		info, err := m.InspectSecretTarget(ctx, pod, tc.path)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: %+v, %v; want error containing %q", tc.path, info, err, tc.want)
 		}
+	}
+
+	// WriteSecretBytes refuses on its own (43), whatever the preflight said:
+	// a symlink at dst is not written through, and a directory that resolves
+	// into /workspace/.ratchet or out of /workspace is refused.
+	for _, tc := range []struct{ path, want string }{
+		{"/workspace/link-in", "refusing to overwrite symlink"},
+		{"/workspace/link-dangling", "refusing to overwrite symlink"},
+		{"/workspace/link-ratchet", "refusing to overwrite symlink"},
+		{"/workspace/link-ratchet-dir/x", "reserved .ratchet path"},
+		{"/workspace/esc/x", "path escapes /workspace"},
+	} {
+		err := m.WriteSecretBytes(ctx, pod, tc.path, []byte("nope"))
+		if err == nil || !strings.Contains(err.Error(), "secret write rejected") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("write %s: %v; want 43 %q", tc.path, err, tc.want)
+		}
+	}
+	if got, err := m.ReadFileBytes(ctx, pod, "/workspace/token.txt", 1<<10); err != nil || string(got) != "s3cret" {
+		t.Fatalf("symlink target after refused write: %q, %v", got, err)
+	}
+	if out, _ := exec.Command("podman", "exec", PodContainerName(pod), "sh", "-c", "cat /workspace/nowhere /workspace/.ratchet/x 2>/dev/null; ls -A /workspace | grep ratchet-secret").Output(); len(out) != 0 {
+		t.Fatalf("refused writes left %q", out)
+	}
+}
+
+// newSecretRealPod returns a manager on a private Podman service and an
+// offline Pod named after tag, removed (container, network, volume) at
+// cleanup. It skips under -short or without Podman.
+func newSecretRealPod(t *testing.T, tag string) (*SandboxManager, model.Pod) {
+	t.Helper()
+	tb := newTmuxBox(t) // skips under -short or without a runtime; prepares tmuxTestImage
+	if tb.rt != "podman" {
+		t.Skip("needs podman system service")
+	}
+	sock := startTestPodmanService(t)
+	slug := tag + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	pod := model.Pod{ID: "pod-" + slug, Slug: slug, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
+	m, err := NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(tmuxTestImage, "localhost/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
+		_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
+		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+		m.docker.transport.CloseIdleConnections()
+	})
+	return m, pod
+}
+
+// TestSecretWriteSwapRaceOnPodmanReal (#123): while the sandbox user swaps
+// dst between a regular file and a symlink to a directory outside /workspace,
+// and dst's directory between a real directory and such a symlink, hundreds
+// of secret writes land nothing outside /workspace. Before mv -T and the held
+// working directory, about one write in five landed in the outside directory.
+func TestSecretWriteSwapRaceOnPodmanReal(t *testing.T) {
+	m, pod := newSecretRealPod(t, "bl123")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	name := PodContainerName(pod)
+
+	if err := m.WriteFile(ctx, pod, "/workspace/race/seed", "x\n"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("podman", "exec", "--user", "1000:1000", name, "sh", "-c",
+		"mkdir -p /tmp/evil /tmp/evil2 && rm -f /tmp/stop-swap").CombinedOutput(); err != nil {
+		t.Fatalf("setup: %v: %s", err, out)
+	}
+	swappers := map[string]string{
+		// dst: a regular file, then a symlink to an outside directory.
+		"dst": `cd /workspace/race; while [ ! -e /tmp/stop-swap ]; do rm -f t; ln -s /tmp/evil t; rm -f t; : > t; done`,
+		// dst's directory: a real directory, then a symlink to an outside one.
+		// Each phase dwells a little so some writes also complete in the real
+		// directory and the dst swapper keeps the CPU.
+		"dir": `cd /workspace; while [ ! -e /tmp/stop-swap ]; do rm -rf d; mkdir d; sleep 0.005; rm -rf d; ln -s /tmp/evil2 d; sleep 0.005; done`,
+	}
+	for k, script := range swappers {
+		if out, err := exec.Command("podman", "exec", "-d", "--user", "1000:1000", name, "sh", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("start %s swapper: %v: %s", k, err, out)
+		}
+	}
+	t.Cleanup(func() { _ = exec.Command("podman", "exec", name, "touch", "/tmp/stop-swap").Run() })
+
+	const n = 150
+	ok := map[string]int{}
+	for i := 0; i < n; i++ {
+		for _, p := range []string{"/workspace/race/t", "/workspace/d/t"} {
+			if err := m.WriteSecretBytes(ctx, pod, p, []byte("SECRET-bl123")); err == nil {
+				ok[p]++
+			}
+		}
+	}
+	if out, err := exec.Command("podman", "exec", name, "touch", "/tmp/stop-swap").CombinedOutput(); err != nil {
+		t.Fatalf("stop swappers: %v: %s", err, out)
+	}
+	out, err := exec.Command("podman", "exec", name, "sh", "-c",
+		"find /tmp/evil -mindepth 1 | wc -l; find /tmp/evil2 -mindepth 1 | wc -l; grep -rl SECRET-bl123 /tmp 2>/dev/null | wc -l").Output()
+	if err != nil {
+		t.Fatalf("count: %v: %s", err, out)
+	}
+	f := strings.Fields(string(out))
+	if len(f) != 3 {
+		t.Fatalf("count output %q", out)
+	}
+	t.Logf("writes per target %d, ok %v; entries in /tmp/evil (dst swap) %s, in /tmp/evil2 (dir swap) %s; files under /tmp holding the secret %s", n, ok, f[0], f[1], f[2])
+	if f[0] != "0" || f[1] != "0" || f[2] != "0" {
+		t.Fatalf("secret landed outside /workspace: dst swap %s, dir swap %s, /tmp files with secret %s", f[0], f[1], f[2])
+	}
+	if ok["/workspace/race/t"] == 0 || ok["/workspace/d/t"] == 0 {
+		t.Fatalf("no write succeeded under the race (%v): the test proves nothing", ok)
 	}
 }

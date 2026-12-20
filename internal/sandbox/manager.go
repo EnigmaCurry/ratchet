@@ -2375,8 +2375,7 @@ trap - EXIT
 // leaf that is classified below, so an existing regular file (or FIFO) there
 // is FILE (or SPECIAL), not a non-directory parent component; a dangling
 // symlink among the ancestors stops the walk as a non-directory (44). Any
-// symlink at
-// dst, dangling or not, is refused (DIR or SPECIAL) because
+// symlink at dst, dangling or not, is refused (DIR or SPECIAL) because
 // writeSecretFileScript will not write through one; a symlink resolving
 // outside /workspace (or that cannot be resolved) is exit 43.
 const inspectSecretTargetScript = `# ratchet-secret-inspect
@@ -2453,32 +2452,48 @@ exit 0
 // stdin, never in Cmd/Env) to dst with mode 0600, refusing directories and
 // symlinks. Exit codes: 43 = reserved .ratchet / escapes /workspace / symlink,
 // 48 = existing directory.
+//
+// It holds against a bot (the same UID) that swaps path components while it
+// runs. It cds into dst's directory once with -P and checks that directory's
+// physical path, then works only relative to that held working directory, so
+// a later swap of any ancestor for a symlink cannot redirect the write (a
+// rename of the directory itself stays on the same filesystem; a cross-device
+// move removes it, so the create fails). The temp file is created and written
+// by one noclobber (O_EXCL) open, so a planted symlink at its name fails the
+// write rather than being followed. The final rename is mv -T, which replaces
+// whatever is at dst's name (a symlink swapped in after the check included)
+// instead of moving the temp file into the directory it points to; an mv
+// without -T fails the write. The temp name is short and fixed-length so a
+// NAME_MAX basename still fits.
 const writeSecretFileScript = `# ratchet-secret-write
 set -eu
 umask 077
 dst="$1"
 dir="$(dirname "$dst")"
+base="$(basename "$dst")"
 mkdir -p "$dir"
-real_ws="$(cd /workspace && pwd -P)"
-real_dir="$(cd "$dir" && pwd -P)"
+real_ws="$(cd -P /workspace && pwd -P)"
+cd -P "$dir"
+real_dir="$(pwd -P)"
 case "$real_dir" in
   "$real_ws/.ratchet"|"$real_ws/.ratchet"/*) echo "reserved .ratchet path" >&2; exit 43 ;;
   "$real_ws"|"$real_ws"/*) ;;
   *) echo "path escapes /workspace" >&2; exit 43 ;;
 esac
-if [ -d "$dst" ]; then
+if [ -d "./$base" ]; then
   echo "destination is an existing directory" >&2
   exit 48
 fi
-if [ -L "$dst" ]; then
+if [ -L "./$base" ]; then
   echo "refusing to overwrite symlink with secret" >&2
   exit 43
 fi
-tmp="$dir/.$(basename "$dst").ratchet-secret-$$"
+tmp="./.ratchet-secret-$$-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 trap 'rm -f "$tmp"' EXIT INT TERM
+set -C
 cat > "$tmp"
-chmod 0600 "$tmp"
-mv -f "$tmp" "$dst"
+set +C
+mv -f -T "$tmp" "./$base"
 trap - EXIT INT TERM
 `
 
