@@ -2201,6 +2201,198 @@ func TestReaperHoldsWhileAServiceRuns(t *testing.T) {
 	}
 }
 
+func TestReaperIgnoresDefunctProcesses(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	ctr := func() *fakeContainer { return f.containers["ratchet-pod-infra"] }
+
+	// Simulate an image without an init as PID 1 (host PIDs in ContainerTop):
+	// a live service and a live grep whose final argv token is "<defunct>" run
+	// alongside un-reaped procps `[comm] <defunct>` zombies from an earlier run.
+	f.mu.Lock()
+	ctr().procs = []*fakeProc{
+		{pid: 1001, cmd: "sleep infinity", running: true},
+		{pid: 201, cmd: "python3 -m http.server 8000", running: true},
+		{pid: 202, cmd: "[python3] <defunct>", running: false},
+		{pid: 203, cmd: "[sh] <defunct>", running: false},
+		{pid: 205, cmd: "grep --line-buffered <defunct>", running: true},
+	}
+	f.mu.Unlock()
+
+	list, err := m.ManageProcess(ctx, pod, "list", "", 0)
+	if err != nil {
+		t.Fatalf("ManageProcess list (with live+defunct): %v", err)
+	}
+	if !strings.Contains(list, "pid\t201\tpython3 -m http.server 8000") || !strings.Contains(list, "pid\t205\tgrep --line-buffered <defunct>") {
+		t.Fatalf("ManageProcess list missing live processes: %q", list)
+	}
+	if strings.Contains(list, "202") || strings.Contains(list, "203") || strings.Contains(list, "[python3]") || strings.Contains(list, "[sh]") {
+		t.Fatalf("ManageProcess list included defunct process: %q", list)
+	}
+
+	st, err := m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus (with live+defunct): %v", err)
+	}
+	if st.UserProcs != 2 || st.State != "active" {
+		t.Fatalf("PodStatus (with live+defunct) = (userProcs=%d, state=%q), want (2, active)", st.UserProcs, st.State)
+	}
+
+	// Even when `grep --line-buffered <defunct>` is the sole live user process,
+	// it is not in procps `[comm] <defunct>` form and must still count as live.
+	f.mu.Lock()
+	ctr().procs = []*fakeProc{
+		{pid: 1001, cmd: "sleep infinity", running: true},
+		{pid: 202, cmd: "[python3] <defunct>", running: false},
+		{pid: 205, cmd: "grep --line-buffered <defunct>", running: true},
+	}
+	f.mu.Unlock()
+	if stOnlyGrep, err := m.PodStatus(ctx, pod); err != nil || stOnlyGrep.UserProcs != 1 || stOnlyGrep.State != "active" {
+		t.Fatalf("PodStatus (grep <defunct> only) = (%+v, %v), want UserProcs=1 State=active", stOnlyGrep, err)
+	}
+
+	for i := 0; i < 3; i++ {
+		m.reapPass(ctx)
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	cid, idle := ps.containerID, ps.idleSince
+	ps.mu.Unlock()
+	if cid == "" || idle != nil {
+		t.Fatalf("live user process must hold Pod awake despite zombies (cid=%q, idleSince=%v)", cid, idle)
+	}
+
+	// The live processes exit, leaving only `sleep infinity` and defunct zombies.
+	f.mu.Lock()
+	ctr().procs = []*fakeProc{
+		{pid: 1001, cmd: "sleep infinity", running: true},
+		{pid: 202, cmd: "[python3] <defunct>", running: false},
+		{pid: 203, cmd: "[sh] <defunct>", running: false},
+		{pid: 204, cmd: "[my worker] <defunct>", running: false},
+	}
+	f.mu.Unlock()
+
+	list, err = m.ManageProcess(ctx, pod, "list", "", 0)
+	if err != nil {
+		t.Fatalf("ManageProcess list (only defunct): %v", err)
+	}
+	if list != "" {
+		t.Fatalf("ManageProcess list with only defunct processes = %q, want empty", list)
+	}
+
+	st, err = m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus (only defunct): %v", err)
+	}
+	if st.UserProcs != 0 || st.State != "idle_grace" {
+		t.Fatalf("PodStatus (only defunct) = (userProcs=%d, state=%q), want (0, idle_grace)", st.UserProcs, st.State)
+	}
+
+	topSt, err := m.PodTop(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodTop (only defunct): %v", err)
+	}
+	if topSt.UserProcs != 0 || topSt.State != "idle_grace" {
+		t.Fatalf("PodTop (only defunct) = (userProcs=%d, state=%q), want (0, idle_grace)", topSt.UserProcs, topSt.State)
+	}
+	// PodTop falls back to processesFromTop(ContainerTop) when /proc is absent:
+	// defunct rows must synthesize State="Z" with Running=false, while live
+	// anchor rows stay Running=true.
+	sawDefunct, sawAnchor := 0, false
+	for _, p := range topSt.Processes {
+		switch p.PID {
+		case 202, 203, 204:
+			sawDefunct++
+			if p.State != "Z" || p.Running {
+				t.Fatalf("PodTop fallback defunct process %d = %+v, want State=\"Z\" Running=false", p.PID, p)
+			}
+		case 1001:
+			sawAnchor = true
+			if !p.Running || p.State != "" {
+				t.Fatalf("PodTop fallback anchor process %d = %+v, want State=\"\" Running=true", p.PID, p)
+			}
+		}
+	}
+	if sawDefunct != 3 || !sawAnchor {
+		t.Fatalf("PodTop fallback processes = %+v, sawDefunct=%d sawAnchor=%v", topSt.Processes, sawDefunct, sawAnchor)
+	}
+
+	m.reapPass(ctx)
+	ps.mu.Lock()
+	cid = ps.containerID
+	ps.mu.Unlock()
+	if cid != "" {
+		t.Fatalf("expected Pod with only defunct user processes to be reaped, still had containerID=%q", cid)
+	}
+	f.mu.Lock()
+	_, exists := f.containers["ratchet-pod-infra"]
+	vol := f.volumes["ratchet-ws-infra"]
+	f.mu.Unlock()
+	if exists {
+		t.Fatal("expected container ratchet-pod-infra to be removed after reap")
+	}
+	if !vol {
+		t.Fatal("expected workspace volume ratchet-ws-infra to be preserved")
+	}
+
+	// Verify state-column listings (STAT / STATE / S with Z, Z+, Z (zombie)):
+	// an explicit live state (e.g. S or D) is authoritative even if COMMAND
+	// ends with `] <defunct>`.
+	statTop := &ContainerTopResponse{
+		Titles: []string{"USER", "PID", "STAT", "COMMAND"},
+		Processes: [][]string{
+			{"1000", "1", "Ss", "sleep infinity"},
+			{"1000", "30", "Z", "[python3]"},
+			{"1000", "31", "Z+", "[node]"},
+			{"1000", "32", "Z (zombie)", "worker"},
+			{"1000", "33", "S", "grep --line-buffered <defunct>"},
+			{"1000", "34", "D", "[notzombie] <defunct>"},
+		},
+	}
+	if n := countUserProcs(statTop); n != 2 {
+		t.Fatalf("countUserProcs(statTop) = %d, want 2", n)
+	}
+	if got := userProcesses(statTop); len(got) != 2 || got[0].PID != 33 || got[1].PID != 34 {
+		t.Fatalf("userProcesses(statTop) = %+v, want PIDs 33 and 34", got)
+	}
+	fromStatTop := processesFromTop(statTop)
+	if len(fromStatTop) != 6 {
+		t.Fatalf("processesFromTop(statTop) len = %d, want 6", len(fromStatTop))
+	}
+	for _, p := range fromStatTop {
+		wantRunning := p.PID == 1 || p.PID == 33 || p.PID == 34
+		if p.Running != wantRunning {
+			t.Fatalf("processesFromTop(statTop) PID %d Running = %v, want %v (%+v)", p.PID, p.Running, wantRunning, p)
+		}
+	}
+
+	// Verify /proc-based PodTop parsing (where a zombie has state Z and cmd
+	// "[comm]" without a "<defunct>" suffix) does not count zombies as active.
+	procOut := "1\t0\tratchet\tS\t1\t0\t0\t10\t64\t110000\tsleep infinity\n" +
+		"40\t1\tratchet\tZ\t1\t10\t5\t100\t0\t110000\t[python3]\n" +
+		"41\t1\tratchet\tS\t2\t20\t5\t200\t128\t110000\tpython3 worker.py\n"
+	parsed, _ := parseProcTopOutput(procOut, time.Now(), 8388608, &podState{procSamples: map[string]procCPUSample{}})
+	sorted, liveCount := sortProcesses(parsed)
+	if liveCount != 1 {
+		t.Fatalf("sortProcesses liveCount = %d, want 1 (procs=%+v)", liveCount, sorted)
+	}
+	for _, p := range sorted {
+		if p.PID == 40 && p.Running {
+			t.Fatalf("expected zombie PID 40 Running=false, got %+v", p)
+		}
+	}
+	if hasTmuxProcess([]model.ProcessInfo{{PID: 50, State: "Z", Command: "tmux"}, {PID: 51, Command: "[tmux] <defunct>"}}) {
+		t.Fatal("defunct tmux should not report TmuxActive")
+	}
+	if !hasTmuxProcess([]model.ProcessInfo{{PID: 52, State: "S", Command: "tmux new-session"}}) {
+		t.Fatal("live tmux should report TmuxActive")
+	}
+}
+
 func TestReaperHoldsWithActiveTurns(t *testing.T) {
 	m, _ := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
 	pod := testPod("infra")

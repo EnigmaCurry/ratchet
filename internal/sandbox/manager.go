@@ -3002,19 +3002,21 @@ func parseProcTopOutput(out string, now time.Time, memLimit uint64, ps *podState
 		if memLimit > 0 {
 			memPct = (float64(rssBytes) / float64(memLimit)) * 100.0
 		}
+		state := parts[3]
+		cmd := strings.TrimSpace(parts[10])
 		procs = append(procs, model.ProcessInfo{
 			PID:        pid,
 			PPID:       ppid,
 			User:       parts[2],
-			State:      parts[3],
+			State:      state,
 			Threads:    threads,
 			CPUPercent: cpuPct,
 			MemPercent: memPct,
 			RSSBytes:   rssBytes,
 			CPUTimeSec: cpuSec,
 			ElapsedSec: elapsedSec,
-			Command:    strings.TrimSpace(parts[10]),
-			Running:    true,
+			Command:    cmd,
+			Running:    !isDefunctProc(state, cmd),
 		})
 	}
 	return procs, pidToProc
@@ -3096,16 +3098,33 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 	return false
 }
 
+// isDefunctProc reports whether a process entry is a dead zombie awaiting
+// reaping: when a process state is present (from /proc/<pid>/stat or a ps
+// STAT/STATE/S column), it is authoritative (defunct iff state starts with Z);
+// otherwise (as in `ps -ef`) it requires procps's bracketed zombie form
+// `[<comm>] <defunct>`.
+func isDefunctProc(state, cmd string) bool {
+	if s := strings.TrimSpace(state); s != "" {
+		return strings.HasPrefix(s, "Z") || strings.HasPrefix(s, "z")
+	}
+	norm := strings.Join(strings.Fields(cmd), " ")
+	return strings.HasPrefix(norm, "[") && strings.HasSuffix(norm, "] <defunct>")
+}
+
 // sortProcesses orders user processes first (CPU desc, RSS desc, PID asc) and
-// init/anchor processes last. It returns the sorted slice and the user-process
-// count.
+// init/anchor processes last. It returns the sorted slice and the live
+// user-process count (excluding defunct zombies).
 func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
 	var users, anchors []model.ProcessInfo
+	liveUsers := 0
 	for _, p := range procs {
 		if isSystemAnchorProc(p.PID, p.Command) {
 			anchors = append(anchors, p)
 		} else {
 			users = append(users, p)
+			if !isDefunctProc(p.State, p.Command) {
+				liveUsers++
+			}
 		}
 	}
 	sort.Slice(users, func(i, j int) bool {
@@ -3118,7 +3137,7 @@ func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
 		return users[i].PID < users[j].PID
 	})
 	sort.Slice(anchors, func(i, j int) bool { return anchors[i].PID < anchors[j].PID })
-	return append(users, anchors...), len(users)
+	return append(users, anchors...), liveUsers
 }
 
 // PodTop gathers fresh container + per-process telemetry without booting a
@@ -4271,109 +4290,107 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	}
 }
 
-// countUserProcs counts processes other than the container init/idle anchor
-// chain (docker-init, tini, sleep infinity), including when ContainerTop
-// reports host PIDs rather than container namespace PID 1.
-func countUserProcs(top *ContainerTopResponse) int {
-	pidIdx, cmdIdx := -1, -1
-	for i, t := range top.Titles {
-		switch strings.ToUpper(t) {
+func topColumnIndices(titles []string) (pidIdx, cmdIdx, stateIdx int) {
+	pidIdx, cmdIdx, stateIdx = -1, -1, -1
+	for i, t := range titles {
+		switch strings.ToUpper(strings.TrimSpace(t)) {
 		case "PID":
 			pidIdx = i
-		case "CMD", "COMMAND":
+		case "CMD", "COMMAND", "ARGS":
 			cmdIdx = i
+		case "STAT", "STATE", "S":
+			stateIdx = i
 		}
 	}
+	return pidIdx, cmdIdx, stateIdx
+}
+
+// countUserProcs counts live processes other than the container init/idle
+// anchor chain (docker-init, tini, sleep infinity) and defunct zombies,
+// including when ContainerTop reports host PIDs rather than container
+// namespace PID 1.
+func countUserProcs(top *ContainerTopResponse) int {
+	return len(userProcesses(top))
+}
+
+func userProcesses(top *ContainerTopResponse) []model.ProcessInfo {
+	if top == nil {
+		return nil
+	}
+	pidIdx, cmdIdx, stateIdx := topColumnIndices(top.Titles)
 	if pidIdx < 0 || cmdIdx < 0 {
-		return 0
+		return nil
 	}
-	count := 0
+	need := pidIdx
+	if cmdIdx > need {
+		need = cmdIdx
+	}
+	var out []model.ProcessInfo
 	for _, p := range top.Processes {
-		need := pidIdx
-		if cmdIdx > need {
-			need = cmdIdx
-		}
 		if len(p) <= need {
 			continue
 		}
 		pid := strings.TrimSpace(p[pidIdx])
 		cmd := strings.TrimSpace(p[cmdIdx])
-		pi, _ := strconv.Atoi(pid)
-		if isSystemAnchorProc(pi, cmd) {
-			continue
+		state := ""
+		if stateIdx >= 0 && stateIdx < len(p) {
+			state = strings.TrimSpace(p[stateIdx])
 		}
-		count++
-	}
-	return count
-}
-
-func userProcesses(top *ContainerTopResponse) []model.ProcessInfo {
-	pidIdx, cmdIdx := -1, -1
-	for i, t := range top.Titles {
-		switch strings.ToUpper(t) {
-		case "PID":
-			pidIdx = i
-		case "CMD", "COMMAND":
-			cmdIdx = i
-		}
-	}
-	var out []model.ProcessInfo
-	for _, p := range top.Processes {
-		need := pidIdx
-		if cmdIdx > need {
-			need = cmdIdx
-		}
-		if pidIdx < 0 || cmdIdx < 0 || len(p) <= need {
-			continue
-		}
-		pid := strings.TrimSpace(p[pidIdx])
-		cmd := strings.TrimSpace(p[cmdIdx])
 		pi := 0
 		if n, err := strconv.Atoi(pid); err == nil {
 			pi = n
 		}
-		if isSystemAnchorProc(pi, cmd) {
+		if isSystemAnchorProc(pi, cmd) || isDefunctProc(state, cmd) {
 			continue
 		}
-		out = append(out, model.ProcessInfo{PID: pi, Command: cmd, Running: true})
+		out = append(out, model.ProcessInfo{PID: pi, State: state, Command: cmd, Running: true})
 	}
 	return out
 }
 
 func processesFromTop(top *ContainerTopResponse) []model.ProcessInfo {
-	pidIdx, cmdIdx := -1, -1
-	for i, t := range top.Titles {
-		switch strings.ToUpper(t) {
-		case "PID":
-			pidIdx = i
-		case "CMD", "COMMAND":
-			cmdIdx = i
-		}
+	if top == nil {
+		return nil
+	}
+	pidIdx, cmdIdx, stateIdx := topColumnIndices(top.Titles)
+	if pidIdx < 0 || cmdIdx < 0 {
+		return nil
+	}
+	need := pidIdx
+	if cmdIdx > need {
+		need = cmdIdx
 	}
 	var out []model.ProcessInfo
 	for _, p := range top.Processes {
-		need := pidIdx
-		if cmdIdx > need {
-			need = cmdIdx
-		}
-		if pidIdx < 0 || cmdIdx < 0 || len(p) <= need {
+		if len(p) <= need {
 			continue
 		}
 		pid := strings.TrimSpace(p[pidIdx])
 		cmd := strings.TrimSpace(p[cmdIdx])
+		state := ""
+		if stateIdx >= 0 && stateIdx < len(p) {
+			state = strings.TrimSpace(p[stateIdx])
+		}
+		defunct := isDefunctProc(state, cmd)
+		if defunct && state == "" {
+			state = "Z"
+		}
 		pi := 0
 		if n, err := strconv.Atoi(pid); err == nil {
 			pi = n
 		}
-		out = append(out, model.ProcessInfo{PID: pi, Command: cmd, Running: true})
+		out = append(out, model.ProcessInfo{PID: pi, State: state, Command: cmd, Running: !defunct})
 	}
 	return out
 }
 
-// hasTmuxProcess reports whether any process in procs has tmux as its
+// hasTmuxProcess reports whether any live process in procs has tmux as its
 // executable basename (the first token of its command).
 func hasTmuxProcess(procs []model.ProcessInfo) bool {
 	for _, p := range procs {
+		if isDefunctProc(p.State, p.Command) {
+			continue
+		}
 		fields := strings.Fields(p.Command)
 		if len(fields) == 0 {
 			continue
