@@ -471,3 +471,162 @@ func TestPodServicesAPI(t *testing.T) {
 		}
 	}
 }
+
+// sumSandbox adds cached services summaries (and running containers) to
+// svcSandbox for the Pod list's services_summary.
+type sumSandbox struct {
+	*svcSandbox
+	running map[string]string       // pod id -> running container id
+	cached  map[string]podsvc.Event // pod id -> cached live part
+	cids    map[string]string       // pod id -> container the cache belongs to
+	asked   []string
+}
+
+func (f *sumSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	if cid := f.running[pod.ID]; cid != "" {
+		return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "active", ContainerID: cid}, nil
+	}
+	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped"}, nil
+}
+
+func (f *sumSandbox) CachedPodServices(pod model.Pod, cid string) (podsvc.Event, bool) {
+	f.smu.Lock()
+	f.asked = append(f.asked, pod.ID)
+	f.smu.Unlock()
+	ev, ok := f.cached[pod.ID]
+	if !ok || cid == "" || f.cids[pod.ID] != cid {
+		return podsvc.Event{}, false
+	}
+	return ev, true
+}
+
+func TestPodListServicesSummary(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DefaultAutoLockS: 43200, MaxBotHops: 12}
+	sb := &sumSandbox{svcSandbox: &svcSandbox{fakeSandbox: newFakeSandbox()},
+		running: map[string]string{}, cached: map[string]podsvc.Event{}, cids: map[string]string{}}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vault.New(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	ctx := context.Background()
+	mkUser := func(id string) model.User {
+		u, err := st.EnsureUser(ctx, id, id, model.UserRoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	owner, viewer, outsider := mkUser("u-owner"), mkUser("u-viewer"), mkUser("u-outsider")
+	mkPod := func(slug string, enc bool) model.Pod {
+		p, err := st.CreatePod(ctx, model.Pod{OwnerUserID: owner.ID, CreatedBy: owner.ID, Slug: slug, DisplayName: slug, Encrypted: enc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetPodMember(ctx, p.ID, owner.ID, model.PodRoleOwner); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetPodMember(ctx, p.ID, viewer.ID, model.PodRoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	live := mkPod("live", false)         // running, cached: has a summary
+	stopped := mkPod("stopped", false)   // asleep (cache from before): none
+	uncached := mkPod("uncached", false) // running, nothing cached: none
+	stale := mkPod("stale", false)       // cache of an older container: none
+	locked := mkPod("locked", true)      // encrypted and locked: none
+	other, err := st.CreatePod(ctx, model.Pod{OwnerUserID: outsider.ID, CreatedBy: outsider.ID, Slug: "other", DisplayName: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := func(p model.Pod) podsvc.Event {
+		return podsvc.Event{PodID: p.ID, ContainerRunning: true, ConfigKnown: true,
+			Services: []podsvc.LiveService{{Name: "web", State: podsvc.StateRunning}},
+			Views:    []podsvc.LiveView{{Name: "site", Title: "Site", Mode: "iframe", Service: "web"}}}
+	}
+	for _, p := range []model.Pod{live, uncached, stale, locked, other} {
+		sb.running[p.ID] = "cid-" + p.ID
+	}
+	for _, p := range []model.Pod{live, stopped, stale, locked, other} {
+		sb.cached[p.ID] = ev(p)
+		sb.cids[p.ID] = "cid-" + p.ID
+	}
+	sb.cids[stale.ID] = "cid-old"
+	sb.cids[stopped.ID] = "cid-gone"
+
+	list := func(user string) map[string]map[string]json.RawMessage {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/pods", nil)
+		req.Header.Set("X-Forwarded-User", user)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET /api/pods as %s: %d %s", user, rr.Code, rr.Body.String())
+		}
+		var pods []map[string]json.RawMessage
+		if err := json.Unmarshal(rr.Body.Bytes(), &pods); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]map[string]json.RawMessage{}
+		for _, p := range pods {
+			var id string
+			_ = json.Unmarshal(p["id"], &id)
+			out[id] = p
+		}
+		return out
+	}
+	for _, user := range []string{owner.ID, viewer.ID} {
+		pods := list(user)
+		if _, ok := pods[other.ID]; ok {
+			t.Fatalf("%s sees another user's Pod", user)
+		}
+		raw, ok := pods[live.ID]["services_summary"]
+		if !ok {
+			t.Fatalf("%s: no services_summary on the live Pod: %v", user, pods[live.ID])
+		}
+		got := checkMemberBody(t, user+" summary", raw)
+		if got.PodID != live.ID || !got.ContainerRunning || len(got.Services) != 1 || len(got.Views) != 1 || got.Views[0].Name != "site" {
+			t.Fatalf("%s: summary = %s", user, raw)
+		}
+		for _, p := range []model.Pod{stopped, uncached, stale, locked} {
+			if _, ok := pods[p.ID]; !ok {
+				t.Fatalf("%s: Pod %s missing from the list", user, p.Slug)
+			}
+			if raw, ok := pods[p.ID]["services_summary"]; ok {
+				t.Fatalf("%s: Pod %s has services_summary %s", user, p.Slug, raw)
+			}
+			// The rest of the entry is unchanged.
+			for _, k := range []string{"vm_status", "bots"} {
+				if _, ok := pods[p.ID][k]; !ok {
+					t.Fatalf("%s: Pod %s lost %q", user, p.Slug, k)
+				}
+			}
+		}
+	}
+	outs := list(outsider.ID)
+	if len(outs) != 1 {
+		t.Fatalf("outsider sees %d Pods", len(outs))
+	}
+	if _, ok := outs[other.ID]["services_summary"]; !ok {
+		t.Fatal("outsider: no summary on their own running Pod")
+	}
+	// Listing never asks for the full status (no exec into Pods).
+	for _, c := range sb.callList() {
+		t.Fatalf("listing called the services API: %s", c)
+	}
+	// The locked and stopped Pods were never even looked up.
+	for _, id := range sb.asked {
+		if id == locked.ID || id == stopped.ID {
+			t.Fatalf("asked the cache for %s", id)
+		}
+	}
+}

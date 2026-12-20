@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -164,6 +165,19 @@ type podServices struct {
 	bootFails int
 	bootNext  time.Time
 	lastSent  string
+
+	// live is the live part last worked out for the Pod (every eventLocked
+	// call, sent or not) and the container it belongs to, read without the
+	// Pod's lock by CachedPodServices so the Pod list never waits on a tick
+	// or runs an exec.
+	live atomic.Pointer[liveSnap]
+}
+
+// liveSnap is a podServices' cached live part (podsvc.Event) and the
+// container id ("" = none) its states belong to.
+type liveSnap struct {
+	cid string
+	ev  podsvc.Event
 }
 
 type serviceSupervisor struct {
@@ -689,6 +703,7 @@ func (sv *serviceSupervisor) eventLocked(p *podServices) *podsvc.Event {
 		s := p.svcs[n]
 		ev.Services = append(ev.Services, podsvc.LiveService{Name: n, State: s.state})
 	}
+	p.live.Store(&liveSnap{cid: p.cid, ev: ev})
 	b, _ := json.Marshal(ev)
 	if string(b) == p.lastSent {
 		return nil
@@ -1526,6 +1541,16 @@ func (m *SandboxManager) PodServiceLogs(ctx context.Context, pod model.Pod, name
 	return m.services().Logs(ctx, pod, name, lines)
 }
 
+// CachedPodServices returns the live part of a running Pod's services (what
+// a pod_services event carries) from the supervisor's last tick or status
+// read, when it belongs to containerID, the Pod's running container. It is
+// cheap: no exec, no boot, no wait on a busy Pod. ok is false for a stopped
+// Pod, a container the supervisor has not seen yet, or no cached state; the
+// caller then leaves the summary out (GET /api/pods/{id}/services has it).
+func (m *SandboxManager) CachedPodServices(pod model.Pod, containerID string) (podsvc.Event, bool) {
+	return m.services().cached(pod, containerID)
+}
+
 // servicesLoop supervises every Pod's services once a second, apart from the
 // reaper loop so slow execs never delay reaping or exit notices.
 func (m *SandboxManager) servicesLoop(ctx context.Context) {
@@ -1587,6 +1612,26 @@ func (sv *serviceSupervisor) tickAsync(ctx context.Context, pod model.Pod, cid s
 		defer cancel()
 		sv.tick(tctx, pod, cid)
 	}()
+}
+
+// cached returns the Pod's live part as last worked out by the supervisor,
+// only while it belongs to the running container cid. It never execs, never
+// boots and never waits on the Pod's lock.
+func (sv *serviceSupervisor) cached(pod model.Pod, cid string) (podsvc.Event, bool) {
+	if cid == "" {
+		return podsvc.Event{}, false
+	}
+	sv.mu.Lock()
+	p, ok := sv.pods[podKey(pod)]
+	sv.mu.Unlock()
+	if !ok {
+		return podsvc.Event{}, false
+	}
+	snap := p.live.Load()
+	if snap == nil || snap.cid != cid || !snap.ev.ContainerRunning || snap.ev.PodID != pod.ID {
+		return podsvc.Event{}, false
+	}
+	return snap.ev, true
 }
 
 func (sv *serviceSupervisor) known(pod model.Pod) bool {

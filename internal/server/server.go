@@ -29,6 +29,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -1030,13 +1031,40 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out = append(out, model.PodWithDetails{
-			Pod:        p,
-			MemberRole: s.resolvePodMemberRole(r.Context(), p, u),
-			VMStatus:   vm,
-			Bots:       bots,
+			Pod:             p,
+			MemberRole:      s.resolvePodMemberRole(r.Context(), p, u),
+			VMStatus:        vm,
+			Bots:            bots,
+			ServicesSummary: s.podServicesSummary(p, vm, locked),
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// podServicesSummaryProvider is the sandbox's cached services state, read
+// for the Pod list (s.deps.Sandbox is type-asserted to it).
+type podServicesSummaryProvider interface {
+	CachedPodServices(pod model.Pod, containerID string) (podsvc.Event, bool)
+}
+
+// podServicesSummary is a Pod list entry's services_summary: the live part
+// any member may see (what GET /api/pods/{id}/services gives a member who is
+// not the owner), from the sandbox's cache for the container the Pod's VM
+// status names. nil for a locked or stopped Pod or when nothing is cached:
+// it never execs, boots or waits.
+func (s *Server) podServicesSummary(pod model.Pod, vm model.PodVMStatus, locked bool) *podsvc.Event {
+	if locked || vm.Locked || vm.ContainerID == "" {
+		return nil
+	}
+	prov, ok := s.deps.Sandbox.(podServicesSummaryProvider)
+	if !ok {
+		return nil
+	}
+	ev, ok := prov.CachedPodServices(pod, vm.ContainerID)
+	if !ok || ev.PodID != pod.ID || !ev.ContainerRunning {
+		return nil
+	}
+	return &ev
 }
 
 // handleReorderPods persists a new drag-and-drop ordering for the user's Pods.

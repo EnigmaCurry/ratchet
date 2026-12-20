@@ -1085,3 +1085,71 @@ func TestServicesEventCarriesViews(t *testing.T) {
 		t.Fatalf("bad file event = %+v", last)
 	}
 }
+
+// The Pod list's services summary: the live part the supervisor last worked
+// out, only for the running container it belongs to, read without the Pod's
+// lock (a busy tick never delays the list).
+func TestServicesCachedSummary(t *testing.T) {
+	h := newSvcHarness(t)
+	if _, ok := h.sv.cached(h.pod, "c1"); ok {
+		t.Fatal("summary before the supervisor ever saw the Pod")
+	}
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	ev, ok := h.sv.cached(h.pod, "c1")
+	if !ok || !ev.ContainerRunning || !ev.ConfigKnown || ev.PodID != "pod1" {
+		t.Fatalf("cached = %+v, %v", ev, ok)
+	}
+	if len(ev.Services) != 3 || ev.Services[0].Name != "web" || ev.Services[0].State != podsvc.StateRunning {
+		t.Fatalf("services = %+v", ev.Services)
+	}
+	if len(ev.Views) != 1 || ev.Views[0].Name != "site" || ev.Views[0].Service != "web" {
+		t.Fatalf("views = %+v", ev.Views)
+	}
+	if _, ok := h.sv.cached(h.pod, ""); ok {
+		t.Fatal("summary for no container")
+	}
+	if _, ok := h.sv.cached(h.pod, "c2"); ok {
+		t.Fatal("summary of another container")
+	}
+
+	// A state change is in the summary after the tick that saw it, even when
+	// the event it made was already sent.
+	h.wantState("manual", podsvc.StateStopped)
+	if _, err := h.sv.Action(context.Background(), h.pod, "manual", "start"); err != nil {
+		t.Fatal(err)
+	}
+	ev, _ = h.sv.cached(h.pod, "c1")
+	if ev.Services[2].Name != "manual" || ev.Services[2].State != podsvc.StateRunning {
+		t.Fatalf("after start: %+v", ev.Services)
+	}
+
+	// Read without the Pod's lock.
+	p := h.sv.get(h.pod)
+	p.mu.Lock()
+	done := make(chan bool, 1)
+	go func() { _, ok := h.sv.cached(h.pod, "c1"); done <- ok }()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("no summary while the Pod's lock is held")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cached waited on the Pod's lock")
+	}
+	p.mu.Unlock()
+
+	// The container goes: no summary (a stopped Pod has none).
+	h.cid = ""
+	h.tick()
+	if _, ok := h.sv.cached(h.pod, "c1"); ok {
+		t.Fatal("summary after the container went")
+	}
+	// Forgotten (Pod deleted): none.
+	h.cid = "c1"
+	h.tick()
+	h.sv.forget(h.pod)
+	if _, ok := h.sv.cached(h.pod, "c1"); ok {
+		t.Fatal("summary after forget")
+	}
+}

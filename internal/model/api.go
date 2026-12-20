@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+)
 
 // MeResponse is returned by GET /api/me.
 type MeResponse struct {
@@ -216,6 +220,12 @@ type PodWithDetails struct {
 	MemberRole PodRole     `json:"member_role,omitempty"`
 	VMStatus   PodVMStatus `json:"vm_status"`
 	Bots       []Bot       `json:"bots"`
+	// ServicesSummary is the live part of a running Pod's services (the shape
+	// of a pod_services event: names and states, and views' names, titles,
+	// modes and services) from the sandbox's cache, so the UI need not ask
+	// GET /api/pods/{id}/services per Pod. Omitted for a locked or stopped
+	// Pod, or when nothing is cached yet; clients then use that GET.
+	ServicesSummary *podsvc.Event `json:"services_summary,omitempty"`
 }
 
 // BuildPodPackagesRequest is posted to POST /api/pods/{podID}/packages/build.
