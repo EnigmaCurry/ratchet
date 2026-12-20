@@ -98,6 +98,13 @@ func randomTestSuffix() string {
 // buildRegistration builds a valid WebAuthn registration ceremony for a P-256 key.
 func (k *fidoKey) buildRegistration(t *testing.T, challengeB64 string) (clientDataJSONB64, attestationObjectB64 string) {
 	t.Helper()
+	return k.buildRegistrationFlags(t, challengeB64, 0x01|0x04|0x40) // UP | UV | AT
+}
+
+// buildRegistrationFlags is buildRegistration with explicit authenticator data
+// flags (AT must be set), so tests can clear UV.
+func (k *fidoKey) buildRegistrationFlags(t *testing.T, challengeB64 string, flags byte) (clientDataJSONB64, attestationObjectB64 string) {
+	t.Helper()
 	xBytes := make([]byte, 32)
 	yBytes := make([]byte, 32)
 	k.priv.PublicKey.X.FillBytes(xBytes)
@@ -119,7 +126,7 @@ func (k *fidoKey) buildRegistration(t *testing.T, challengeB64 string) (clientDa
 	rpHash := sha256.Sum256([]byte(fidoRPID))
 	var authData bytes.Buffer
 	authData.Write(rpHash[:])
-	authData.WriteByte(0x01 | 0x04 | 0x40) // UP | UV | AT
+	authData.WriteByte(flags)
 	_ = binary.Write(&authData, binary.BigEndian, uint32(0))
 	authData.Write(make([]byte, 16))
 	_ = binary.Write(&authData, binary.BigEndian, uint16(len(k.credID)))

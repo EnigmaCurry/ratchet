@@ -233,3 +233,62 @@ func TestConcurrentFirstKeyEnrollmentCannotOverwriteVault(t *testing.T) {
 		}
 	}
 }
+
+// fido mode requires user verification for Security enrollment. A 1-touch
+// create() that returns a PRF output but did not verify the user (UV=0, e.g. a
+// key without a PIN prompt) must not finalize: register/finish stages it and
+// asks for a 2nd-touch activation with UV required, and only that activation
+// stores the key and creates the Vault.
+func TestFidoOneTouchPRFWithoutUVForcesSecondTouch(t *testing.T) {
+	st, srv := newFidoTestServer(t)
+	passkey := newFidoKey(t)
+	_, cookie := bootstrapEnroll(t, st, srv, passkey, "")
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	tok := loginOnlyStepUp(t, c, passkey, 1)
+
+	var rb secBeginResp
+	code, body := c.post("/api/security/webauthn/register/begin", map[string]any{"name": "YubiKey", "step_up_token": tok})
+	mustDecode(t, code, http.StatusOK, body, &rb, "register/begin")
+	if uv := authenticatorSelection(t, rb.PublicKey)["userVerification"]; uv != "required" {
+		t.Fatalf("register/begin userVerification = %v, want required", uv)
+	}
+
+	yubi := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("55555555555555555555555555555555"))
+	cd, att := yubi.buildRegistrationFlags(t, rb.challenge(), 0x01|0x40) // UP | AT, no UV
+	var fin model.WebAuthnFinishRegisterResponse
+	code, body = c.post("/api/security/webauthn/register/finish", map[string]any{
+		"challenge_id": rb.ChallengeID, "name": "YubiKey", "step_up_token": tok, "prf_output": prf,
+		"credential": map[string]any{
+			"id": yubi.credIDB64(), "raw_id": yubi.credIDB64(), "type": "public-key",
+			"client_data_json": cd, "attestation_object": att, "transports": []string{"usb"},
+		},
+	})
+	mustDecode(t, code, http.StatusOK, body, &fin, "register/finish (PRF, UV=0)")
+	pk, _ := fin.PublicKey.(map[string]any)
+	if !fin.ActivationRequired || fin.PendingID == "" || fin.ChallengeID == "" || pk["userVerification"] != "required" {
+		t.Fatalf("finish = %+v, want a UV-required 2nd-touch activation", fin)
+	}
+	if fin.Credential != nil || fin.RecoveryKey != "" {
+		t.Fatalf("finish finalized a UV=0 enrollment: %+v", fin)
+	}
+	if _, err := st.GetWebAuthnCredentialByCredID(context.Background(), yubi.credIDB64()); err == nil {
+		t.Fatal("UV=0 key stored before activation")
+	}
+	if vcfg, _ := st.GetVaultConfig(context.Background(), user); vcfg != nil {
+		t.Fatal("Vault created from a UV=0 create()")
+	}
+
+	chal, _ := pk["challenge"].(string)
+	var done model.WebAuthnFinishRegisterResponse
+	code, body = c.post("/api/security/webauthn/register/activate", map[string]any{
+		"pending_id": fin.PendingID, "challenge_id": fin.ChallengeID, "prf_output": prf, "step_up_token": tok,
+		"credential": yubi.assertionPayload(t, chal, 1, 0x01|0x04),
+	})
+	mustDecode(t, code, http.StatusCreated, body, &done, "register/activate UV=1")
+	if done.RecoveryKey == "" {
+		t.Fatalf("activate = %+v, want the Vault created", done)
+	}
+	assertVaultUnlockable(t, st, user, yubi, prf, done.RecoveryKey)
+}
