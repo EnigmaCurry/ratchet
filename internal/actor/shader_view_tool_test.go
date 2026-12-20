@@ -1,0 +1,337 @@
+package actor
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+	"github.com/EnigmaCurry/ratchet/internal/shader"
+)
+
+const userServices = `# my services
+[[service]]
+name = "web"
+command = "python3 -m http.server 8000"
+port = 8000
+
+[[view]]
+name = "site"
+service = "web"
+path = "/"
+`
+
+func mustEdit(t *testing.T, old, name, src string, remove bool) (string, shaderViewEdit) {
+	t.Helper()
+	out, ed, err := editShaderViewBlock([]byte(old), name, src, remove)
+	if err != nil {
+		t.Fatalf("edit %s: %v", name, err)
+	}
+	return string(out), ed
+}
+
+func viewOf(t *testing.T, file, name string) podsvc.View {
+	t.Helper()
+	cfg, err := podsvc.Parse([]byte(file))
+	if err != nil {
+		t.Fatalf("result does not parse: %v\n%s", err, file)
+	}
+	for _, v := range cfg.Views {
+		if v.Name == name {
+			return v
+		}
+	}
+	t.Fatalf("no view %q in\n%s", name, file)
+	return podsvc.View{}
+}
+
+func TestEditShaderViewBlockAddsToANewFile(t *testing.T) {
+	out, ed := mustEdit(t, "", "shader-wave", "/workspace/shaders/wave.frag", false)
+	if !ed.Changed || ed.Port != shaderViewBasePort || strings.Join(ed.Views, ",") != "shader-wave" {
+		t.Fatalf("edit %+v", ed)
+	}
+	v := viewOf(t, out, "shader-wave")
+	if v.Service != shaderViewService || v.Port != shaderViewBasePort || v.Mode != podsvc.ViewModeIframe || v.Path != "/?src=%2Fworkspace%2Fshaders%2Fwave.frag" || v.Title != "Shader: wave.frag" {
+		t.Fatalf("view %+v", v)
+	}
+	cfg, _ := podsvc.Parse([]byte(out))
+	s, _ := cfg.Service(shaderViewService)
+	want := []string{"python3", shaderViewDir + "/server.py", "--port", fmt.Sprint(shaderViewBasePort), "--idle-exit", fmt.Sprint(shaderViewIdleExit)}
+	if strings.Join(s.Argv, " ") != strings.Join(want, " ") || s.Cwd != shaderViewDir || s.Autostart || s.Restart != podsvc.RestartOnFailure || s.Port != shaderViewBasePort {
+		t.Fatalf("service %+v", s)
+	}
+	if !strings.HasPrefix(out, shaderViewBegin+"\n") || !strings.HasSuffix(out, shaderViewEnd+"\n") {
+		t.Fatalf("markers:\n%s", out)
+	}
+}
+
+func TestEditShaderViewBlockIsIdempotentAndKeepsTheUsersFile(t *testing.T) {
+	out1, ed1 := mustEdit(t, userServices, "shader-wave", "/workspace/shaders/wave.frag", false)
+	if !strings.HasPrefix(out1, userServices+"\n"+shaderViewBegin) {
+		t.Fatalf("the user's part is not kept as it was:\n%s", out1)
+	}
+	out2, ed2 := mustEdit(t, out1, "shader-wave", "/workspace/shaders/wave.frag", false)
+	if ed2.Changed || out2 != out1 || ed2.Port != ed1.Port {
+		t.Fatalf("second call changed the file (%+v):\n%s", ed2, out2)
+	}
+	// A second shader: both views, one service, the user's part untouched.
+	out3, ed3 := mustEdit(t, out2, "shader-zz", "/workspace/b c.glsl", false)
+	if strings.Join(ed3.Views, ",") != "shader-wave,shader-zz" || !strings.HasPrefix(out3, userServices) {
+		t.Fatalf("views %v\n%s", ed3.Views, out3)
+	}
+	if v := viewOf(t, out3, "shader-zz"); v.Path != "/?src=%2Fworkspace%2Fb+c.glsl" {
+		t.Fatalf("path %q", v.Path)
+	}
+	if v := viewOf(t, out3, "site"); v.Port != 8000 {
+		t.Fatalf("the user's view %+v", v)
+	}
+	if strings.Count(out3, "[[service]]") != 2 {
+		t.Fatalf("services:\n%s", out3)
+	}
+	// Pointing a view at another file updates it in place.
+	out4, _ := mustEdit(t, out3, "shader-wave", "/workspace/shaders/other.frag", false)
+	if v := viewOf(t, out4, "shader-wave"); v.Path != "/?src=%2Fworkspace%2Fshaders%2Fother.frag" {
+		t.Fatalf("path %q", v.Path)
+	}
+	// Text after the block (the user added more later) is kept too.
+	tail := "\n[[service]]\nname = \"job\"\ncommand = \"true\"\n"
+	out5, _ := mustEdit(t, out4+tail, "shader-wave", "/workspace/x.frag", false)
+	if !strings.HasSuffix(out5, shaderViewEnd+"\n"+tail) || !strings.HasPrefix(out5, userServices) {
+		t.Fatalf("the text after the block moved:\n%s", out5)
+	}
+	// Removing every view takes the block away and gives back the user's file.
+	out6, ed6 := mustEdit(t, out4, "shader-wave", "", true)
+	if strings.Join(ed6.Views, ",") != "shader-zz" {
+		t.Fatalf("views left %v", ed6.Views)
+	}
+	out7, ed7 := mustEdit(t, out6, "shader-zz", "", true)
+	if len(ed7.Views) != 0 || out7 != userServices {
+		t.Fatalf("after removing every view:\n%q", out7)
+	}
+	// Removing what is not there changes nothing.
+	if out8, ed8 := mustEdit(t, userServices, "shader-none", "", true); ed8.Changed || out8 != userServices {
+		t.Fatalf("remove of nothing changed the file")
+	}
+}
+
+func TestEditShaderViewBlockAvoidsTheUsersPorts(t *testing.T) {
+	user := fmt.Sprintf("[[service]]\nname = \"a\"\ncommand = \"x\"\nport = %d\n\n[[view]]\nname = \"b\"\nport = %d\n", shaderViewBasePort, shaderViewBasePort+1)
+	_, ed := mustEdit(t, user, "shader-x", "/workspace/x.frag", false)
+	if ed.Port != shaderViewBasePort+2 {
+		t.Fatalf("port %d", ed.Port)
+	}
+}
+
+func TestEditShaderViewBlockRefuses(t *testing.T) {
+	for name, tc := range map[string]struct{ file, view, want string }{
+		"user view of that name":   {userServices, "site", `view named "site" of its own`},
+		"user service of the name": {"[[service]]\nname = \"ratchet-shader-view\"\ncommand = \"x\"\n", "shader-x", "already declares a service"},
+		"user file with errors":    {"[[service]]\nname = \"BAD\"\ncommand = \"x\"\n", "shader-x", "has errors"},
+		"begin without end":        {userServices + shaderViewBegin + "\n", "shader-x", "no \"# <<< ratchet shader_view\""},
+		"end without begin":        {userServices + shaderViewEnd + "\n", "shader-x", "without its"},
+		"two blocks":               {shaderViewBegin + "\n" + shaderViewEnd + "\n" + shaderViewBegin + "\n" + shaderViewEnd + "\n", "shader-x", "two shader_view blocks"},
+		"block edited badly":       {shaderViewBegin + "\n[[service]]\nname = 1\n" + shaderViewEnd + "\n", "shader-x", "shader_view block"},
+	} {
+		if _, _, err := editShaderViewBlock([]byte(tc.file), tc.view, "/workspace/x.frag", false); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestEditShaderViewBlockQuotesOddNames(t *testing.T) {
+	out, _ := mustEdit(t, "", "shader-q", "/workspace/a \"b\"\\c\u202e.frag", false)
+	v := viewOf(t, out, "shader-q")
+	if v.Title != "Shader: a \"b\"\\c.frag" {
+		t.Fatalf("title %q", v.Title)
+	}
+	if strings.ContainsRune(out, '\u202e') {
+		t.Fatal("a format character went into the file unescaped")
+	}
+}
+
+func TestDefaultShaderViewName(t *testing.T) {
+	for in, want := range map[string]string{
+		"/workspace/shaders/wave.frag":                    "shader-wave",
+		"/workspace/My Cool_Shader.v2.glsl":               "shader-my-cool_shader-v2",
+		"/workspace/---.frag":                             "shader",
+		"/workspace/" + strings.Repeat("a", 60) + ".frag": "shader-" + strings.Repeat("a", 25),
+		"/workspace/日本.frag":                              "shader",
+	} {
+		got := defaultShaderViewName(in)
+		if got != want || !podsvc.ValidName(got) {
+			t.Errorf("%s: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// shaderViewSandbox is a fake with the Pod services the tool drives: reload
+// reads the services file the tool wrote, and start runs a service.
+type shaderViewSandbox struct {
+	*fakeSandbox
+	calls   []string
+	running map[string]bool
+}
+
+func (f *shaderViewSandbox) StatWorkspaceFile(ctx context.Context, pod model.Pod, path string) (model.WorkspaceFileStat, error) {
+	f.mu.Lock()
+	_, ok := f.writtenFiles[path]
+	f.mu.Unlock()
+	if !ok {
+		return model.WorkspaceFileStat{}, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, path)
+	}
+	return f.fakeSandbox.StatWorkspaceFile(ctx, pod, path)
+}
+
+func (f *shaderViewSandbox) status() podsvc.Status {
+	f.mu.Lock()
+	data := f.writtenFiles[podsvc.ConfigPath]
+	f.mu.Unlock()
+	cfg, err := podsvc.Parse([]byte(data))
+	st := podsvc.Status{PodID: "pod-s", ContainerRunning: true, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: data != ""}
+	if err != nil {
+		st.ConfigError = err.Error()
+		return st
+	}
+	for _, s := range cfg.Services {
+		state := podsvc.StateStopped
+		if f.running[s.Name] {
+			state = podsvc.StateRunning
+		}
+		st.Services = append(st.Services, podsvc.ServiceStatus{Name: s.Name, State: state, Port: s.Port, LogPath: podsvc.LogPathFor(s.Name)})
+	}
+	st.Views = cfg.Views
+	return st
+}
+func (f *shaderViewSandbox) PodServices(context.Context, model.Pod) (podsvc.Status, error) {
+	return f.status(), nil
+}
+func (f *shaderViewSandbox) ReloadPodServices(context.Context, model.Pod) (podsvc.Status, error) {
+	f.calls = append(f.calls, "reload")
+	return f.status(), nil
+}
+func (f *shaderViewSandbox) PodServiceAction(_ context.Context, _ model.Pod, name, action string) (podsvc.Status, error) {
+	f.calls = append(f.calls, action+":"+name)
+	f.running[name] = action != "stop"
+	return f.status(), nil
+}
+func (f *shaderViewSandbox) PodServiceLogs(context.Context, model.Pod, string, int) (string, error) {
+	return "", nil
+}
+
+func newShaderViewEngine(t *testing.T, previewDomain string) (*Engine, *shaderViewSandbox, *toolCtx) {
+	t.Helper()
+	sb := &shaderViewSandbox{fakeSandbox: newFakeSandbox(), running: map[string]bool{}}
+	sb.writtenFiles["/workspace/shaders/wave.frag"] = goodShader
+	e := NewEngine(Deps{Cfg: config.Config{PreviewDomain: previewDomain}, Sandbox: sb, Hub: NewEventHub()})
+	tc := &toolCtx{engine: e, ctx: context.Background(), pod: model.Pod{ID: "pod-s", Slug: "s"}, bot: model.Bot{ID: "bot-s", Name: "s", DefaultCwd: "/workspace/shaders"}}
+	return e, sb, tc
+}
+
+func TestToolShaderViewNeedsThePreviewDomain(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "")
+	before := len(sb.writtenFiles)
+	_, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag"})
+	if err == nil || !strings.Contains(err.Error(), "RATCHET_PREVIEW_DOMAIN") || !strings.Contains(err.Error(), "Nothing was changed") {
+		t.Fatalf("err %v", err)
+	}
+	if len(sb.writtenFiles) != before || len(sb.calls) != 0 {
+		t.Fatalf("it touched the Pod: %v %v", sb.writtenFiles, sb.calls)
+	}
+}
+
+func TestToolShaderView(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "preview.example.com")
+	sb.writtenFiles[podsvc.ConfigPath] = userServices
+	out, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"View: shader-wave", "/workspace/shaders/wave.frag", "Service: ratchet-shader-view (loopback port 47615): running", "Only the Pod's owner", "You cannot see this view"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("result lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Join(sb.calls, ",") != "reload,start:ratchet-shader-view" {
+		t.Fatalf("calls %v", sb.calls)
+	}
+	for _, f := range shader.LiveFiles() {
+		if sb.writtenFiles[shaderViewDir+"/"+f.Name] != string(f.Data) {
+			t.Fatalf("%s not written into the Pod", f.Name)
+		}
+	}
+	file := sb.writtenFiles[podsvc.ConfigPath]
+	if !strings.HasPrefix(file, userServices) {
+		t.Fatalf("the user's services were not kept:\n%s", file)
+	}
+	viewOf(t, file, "shader-wave")
+
+	// Again: the file is the same, and a running service is left alone.
+	sb.calls = nil
+	if _, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "/workspace/shaders/wave.frag"}); err != nil {
+		t.Fatal(err)
+	}
+	if sb.writtenFiles[podsvc.ConfigPath] != file || strings.Join(sb.calls, ",") != "reload" {
+		t.Fatalf("second call: calls %v\n%s", sb.calls, sb.writtenFiles[podsvc.ConfigPath])
+	}
+
+	// A named view, then remove both.
+	if out, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag", "name": "big-wave"}); err != nil || !strings.Contains(out, "Shader views: big-wave, shader-wave") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := e.dispatchTool(tc, "shader_view", map[string]any{"name": "big-wave", "remove": true}); err != nil || !strings.Contains(out, "Shader views left: shader-wave") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag", "remove": true}); err != nil || !strings.Contains(out, "no shader views are left") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if sb.writtenFiles[podsvc.ConfigPath] != userServices {
+		t.Fatalf("after removing every view:\n%q", sb.writtenFiles[podsvc.ConfigPath])
+	}
+}
+
+func TestToolShaderViewArguments(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "preview.example.com")
+	sb.writtenFiles["/workspace/notashader.txt"] = "hello"
+	for _, c := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{}, "path is required"},
+		{map[string]any{"path": "/etc/passwd"}, "inside /workspace"},
+		{map[string]any{"path": "/workspace/.ratchet/x.frag"}, ".ratchet"},
+		{map[string]any{"path": "wave.frag", "name": "Bad Name"}, "must match"},
+		{map[string]any{"path": "missing.frag"}, "not found"},
+	} {
+		if _, err := e.dispatchTool(tc, "shader_view", c.args); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: %v, want %q", c.args, err, c.want)
+		}
+	}
+	// A file that is not a shader yet is shown anyway, with a note.
+	out, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "/workspace/notashader.txt"})
+	if err != nil || !strings.Contains(out, "Note: shader file does not define mainImage") || !strings.Contains(out, "View: shader-notashader") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	// A broken services file is left alone.
+	sb.writtenFiles[podsvc.ConfigPath] = "[[service]]\nname = 1\n"
+	if _, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag"}); err == nil || !strings.Contains(err.Error(), "has errors") {
+		t.Fatalf("err %v", err)
+	}
+	if sb.writtenFiles[podsvc.ConfigPath] != "[[service]]\nname = 1\n" {
+		t.Fatal("a broken services file was rewritten")
+	}
+}
+
+func TestToolShaderViewLockedPod(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "preview.example.com")
+	e.deps.IsPodLocked = func(model.Pod) bool { return true }
+	tc.pod.Encrypted = true
+	if _, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": "wave.frag"}); err == nil {
+		t.Fatal("a locked Pod was edited")
+	}
+	if len(sb.calls) != 0 {
+		t.Fatalf("calls %v", sb.calls)
+	}
+}

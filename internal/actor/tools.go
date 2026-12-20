@@ -170,6 +170,7 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"tail_lines": intProp("Number of trailing log lines to return (default 100)."),
 		}, "action")),
 		podServicesToolDef(),
+		shaderViewToolDef(),
 		toolDef("ask_questions", "Ask the user a multiple-choice question or run a structured multi-step interview, suspending this turn until they reply.", objSchema(map[string]any{
 			"title":          strProp("Short header/topic for the question card or interview."),
 			"question":       strProp("Question prompt (for a single question)."),
@@ -333,6 +334,8 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolManageProcess(*tc, args)
 	case "pod_services":
 		return e.toolPodServices(*tc, args)
+	case "shader_view":
+		return e.toolShaderView(tc, args)
 	case "ask_questions", "ask_question", "interview":
 		return e.toolAskQuestions(tc, args)
 	case "request_secret_file":
