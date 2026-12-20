@@ -388,3 +388,71 @@ func TestWriteFileNeedsSentinel(t *testing.T) {
 	}
 	t.Logf("refused: %v", err)
 }
+
+// TestAtomicWriteScriptOtherOwner (#114 N1) pins the script's `! -O` branch
+// in dash and busybox: in a container, root creates files in a directory
+// everyone may write, then the sandbox uid (1000) writes them. A root-owned
+// 0666 file is rewritten in place (owner kept); a root-owned 0644 one is
+// refused with its content intact; a root-owned stale file matching the
+// temporary-file pattern is not swept; nothing is left behind.
+func TestAtomicWriteScriptOtherOwner(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real Podman test skipped with -short")
+	}
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skip("needs podman")
+	}
+	ec := writeFileExec("/w/x", 3)
+	wrapped := ec.Cmd[6]
+	const stale = "/w/.x.ratchet-tmp-1-0123456789abcdef"
+	driver := `
+printf '%s' "$AW" > /tmp/aw.sh
+mkdir -p /w && chmod 777 /w
+echo old > /w/f666 && chmod 666 /w/f666
+echo old > /w/f644 && chmod 644 /w/f644
+echo x > ` + stale + ` && touch -t 200001010000 ` + stale + `
+if setpriv --reuid 1000 --regid 1000 --clear-groups true 2>/dev/null; then
+	asuser() { setpriv --reuid 1000 --regid 1000 --clear-groups sh -c "$1"; }
+else
+	adduser -D -u 1000 u >/dev/null 2>&1
+	asuser() { su u -s /bin/sh -c "$1"; }
+fi
+asuser 'id -u; printf new | /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh /tmp/aw.sh /w/f666 3 aaaaaaaaaaaaaaaa'; echo "A_rc=$?"
+echo "A_content=$(cat /w/f666) A_owner=$(stat -c %u /w/f666)"
+asuser 'printf new | /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh /tmp/aw.sh /w/f644 3 bbbbbbbbbbbbbbbb'; echo "C_rc=$?"
+echo "C_content=$(cat /w/f644)"
+[ -e ` + stale + ` ] && echo stale=kept || echo stale=gone
+echo "left=$(ls -A /w | grep -c ratchet-tmp)"
+`
+	for name, image := range map[string]string{"dash": "docker.io/library/debian:trixie-slim", "busybox": "docker.io/library/alpine:latest"} {
+		t.Run(name, func(t *testing.T) {
+			if exec.Command("podman", "image", "exists", image).Run() != nil {
+				t.Skipf("no %s", image)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, "podman", "run", "--rm", "--network=none", "-e", "AW="+wrapped, image, "sh", "-c", driver).CombinedOutput()
+			s := string(out)
+			t.Logf("%s", s)
+			if err != nil {
+				t.Fatalf("podman: %v", err)
+			}
+			want := []string{"1000\n", "A_rc=0", "A_content=new A_owner=0", "C_content=old", "stale=kept", "left=1"}
+			for _, w := range want {
+				if !strings.Contains(s, w) {
+					t.Errorf("missing %q", w)
+				}
+			}
+			if strings.Contains(s, "C_rc=0") {
+				t.Error("write to a root-owned 0644 file reported success")
+			}
+			aOut := s[:strings.Index(s, "A_rc=")]
+			if !hasSentinelLine(ec, []byte(aOut)) {
+				t.Error("in-place write printed no sentinel")
+			}
+			if hasSentinelLine(ec, []byte(s[strings.Index(s, "A_content="):])) {
+				t.Error("refused write printed the sentinel")
+			}
+		})
+	}
+}
