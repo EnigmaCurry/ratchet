@@ -37,18 +37,18 @@ func TestDeleteWebAuthnCredentialGuarded(t *testing.T) {
 		t.Fatalf("CreatePod: %v", err)
 	}
 
-	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, "missing", user, false); !errors.Is(err, ErrNotFound) {
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, "missing", user, false, "pub-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing: %v", err)
 	}
-	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, "someone-else", false); !errors.Is(err, ErrNotFound) {
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, "someone-else", false, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other user's key: %v", err)
 	}
 	// Last Vault key with an encrypted Pod (a login-only key remains): refused.
-	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, user, false); !errors.Is(err, ErrLastVaultKey) {
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, user, false, "pub-1"); !errors.Is(err, ErrLastVaultKey) {
 		t.Fatalf("last vault key: %v", err)
 	}
 	// keepLastLogin: with two login keys the login-only one may go, and the Vault stays.
-	dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, loginOnly.ID, user, true)
+	dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, loginOnly.ID, user, true, "pub-1")
 	if err != nil || dropped {
 		t.Fatalf("delete login-only: dropped=%v err=%v", dropped, err)
 	}
@@ -56,11 +56,11 @@ func TestDeleteWebAuthnCredentialGuarded(t *testing.T) {
 	if err := s.DeletePod(ctx, pod.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, user, true); !errors.Is(err, ErrLastLoginKey) {
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, user, true, "pub-1"); !errors.Is(err, ErrLastLoginKey) {
 		t.Fatalf("last login key: %v", err)
 	}
 	// Without the login rule and without encrypted Pods, it goes and the Vault is dropped with it.
-	dropped, err = s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, user, false)
+	dropped, err = s.DeleteWebAuthnCredentialGuarded(ctx, vaultKey.ID, user, false, "pub-1")
 	if err != nil || !dropped {
 		t.Fatalf("delete last vault key: dropped=%v err=%v", dropped, err)
 	}
@@ -153,7 +153,7 @@ func TestGuardedDeleteIgnoresUnencryptedPods(t *testing.T) {
 	if _, err := s.CreatePod(ctx, model.Pod{OwnerUserID: user, CreatedBy: user, Slug: "plain", DisplayName: "Plain"}); err != nil {
 		t.Fatalf("CreatePod: %v", err)
 	}
-	dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, k.ID, user, false)
+	dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, k.ID, user, false, "pub-1")
 	if err != nil || !dropped {
 		t.Fatalf("delete last vault key with only unencrypted pods: dropped=%v err=%v", dropped, err)
 	}
@@ -189,10 +189,74 @@ func TestGuardedDeleteCountsAdminsUnownedEncryptedPods(t *testing.T) {
 	admKey := addTestCred(t, s, "adm", "adm-key", "wrapped", true)
 	usrKey := addTestCred(t, s, "usr", "usr-key", "wrapped", true)
 
-	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, admKey.ID, "adm", false); !errors.Is(err, ErrLastVaultKey) {
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, admKey.ID, "adm", false, "pub-adm"); !errors.Is(err, ErrLastVaultKey) {
 		t.Fatalf("admin's last vault key with a legacy encrypted pod: %v", err)
 	}
-	if dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, usrKey.ID, "usr", false); err != nil || !dropped {
+	if dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, usrKey.ID, "usr", false, "pub-usr"); err != nil || !dropped {
 		t.Fatalf("non-admin's last vault key: dropped=%v err=%v", dropped, err)
+	}
+}
+
+// The guarded delete refuses when the Vault it was authorized against is no
+// longer the user's Vault (or when one appeared after "no Vault").
+func TestGuardedDeleteIsVaultBound(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const user = "hal"
+	a := addTestCred(t, s, user, "a", "", true)
+	b := addTestCred(t, s, user, "b", "", true)
+	if err := s.SaveVaultConfig(ctx, testVaultConfig(user, "2")); err != nil {
+		t.Fatal(err)
+	}
+	// Authorized while there was no Vault; one exists now.
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, a.ID, user, false, ""); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("no-vault authorization: %v", err)
+	}
+	// Authorized against another Vault.
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, a.ID, user, false, "pub-1"); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("replaced vault: %v", err)
+	}
+	if creds, _ := s.ListWebAuthnCredentials(ctx, user); len(creds) != 2 {
+		t.Fatalf("a key was deleted: %+v", creds)
+	}
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, b.ID, user, false, "pub-2"); err != nil {
+		t.Fatalf("current vault: %v", err)
+	}
+}
+
+// DeleteVaultConfigIfOrphan drops only a Vault nothing can unlock and nothing needs.
+func TestDeleteVaultConfigIfOrphan(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const user = "ida"
+	if dropped, err := s.DeleteVaultConfigIfOrphan(ctx, user); err != nil || dropped {
+		t.Fatalf("no vault: dropped=%v err=%v", dropped, err)
+	}
+	if err := s.SaveVaultConfig(ctx, testVaultConfig(user, "1")); err != nil {
+		t.Fatal(err)
+	}
+	k := addTestCred(t, s, user, "k", "wrapped", true)
+	if dropped, _ := s.DeleteVaultConfigIfOrphan(ctx, user); dropped {
+		t.Fatal("dropped a vault with a vault key")
+	}
+	if err := s.DeleteWebAuthnCredential(ctx, k.ID, user); err != nil {
+		t.Fatal(err)
+	}
+	pod, err := s.CreatePod(ctx, model.Pod{OwnerUserID: user, CreatedBy: user, Slug: "enc", DisplayName: "Enc", Encrypted: true, AutoLockSeconds: 3600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropped, _ := s.DeleteVaultConfigIfOrphan(ctx, user); dropped {
+		t.Fatal("dropped a vault an encrypted pod needs")
+	}
+	if err := s.DeletePod(ctx, pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	addTestCred(t, s, user, "login", "", true) // login-only keys do not keep it
+	if dropped, err := s.DeleteVaultConfigIfOrphan(ctx, user); err != nil || !dropped {
+		t.Fatalf("orphan: dropped=%v err=%v", dropped, err)
+	}
+	if v, _ := s.GetVaultConfig(ctx, user); v != nil {
+		t.Fatalf("vault kept: %+v", v)
 	}
 }

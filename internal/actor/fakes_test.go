@@ -1081,10 +1081,13 @@ func (s *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName strin
 	return s.cachedSkills[podID+"/"+botName], nil
 }
 func (s *fakeStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error { return nil }
+func (s *fakeStore) DeleteVaultConfigIfOrphan(ctx context.Context, user string) (bool, error) {
+	return false, nil
+}
 func (s *fakeStore) RotateVaultRecoveryKey(ctx context.Context, user, vaultPubB64, recoverySaltB64, recoveryWrappedKey string, rotatedAt time.Time) error {
 	return nil
 }
-func (s *fakeStore) DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool) (bool, error) {
+func (s *fakeStore) DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool, vaultPubB64 string) (bool, error) {
 	return false, nil
 }
 func (s *fakeStore) CreateVaultWithCredential(ctx context.Context, cfg model.VaultConfig, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {

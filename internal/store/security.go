@@ -229,6 +229,25 @@ func (s *SQLiteStore) RotateVaultRecoveryKey(ctx context.Context, user, vaultPub
 	return nil
 }
 
+// DeleteVaultConfigIfOrphan drops user's Vault configuration only if, at that
+// moment, no credential holds a slot of it and no encrypted Pod visible to the
+// user (as in ListPodsForUser) exists. One statement, so a concurrent Enable
+// Vault or Pod creation cannot be orphaned by it. Reports whether it dropped.
+func (s *SQLiteStore) DeleteVaultConfigIfOrphan(ctx context.Context, user string) (bool, error) {
+	user = strings.TrimSpace(user)
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM vault_config WHERE user = ?
+		   AND NOT EXISTS (SELECT 1 FROM webauthn_credentials WHERE user = ? AND TRIM(wrapped_key) <> '')
+		   AND NOT `+encryptedPodsForUserSQL,
+		user, user, user, user,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // DeleteVaultConfig removes a user's Vault configuration when no hardware keys
 // or encrypted Pods remain (or during an explicit operator vault-reset).
 func (s *SQLiteStore) DeleteVaultConfig(ctx context.Context, user string) error {
@@ -503,14 +522,35 @@ const encryptedPodsForUserSQL = `EXISTS (SELECT 1 FROM pods p
 //   - when no Vault-wrapped key remains and no encrypted Pods exist, the Vault
 //     configuration is dropped in the same transaction (vaultDropped).
 //
-// It returns ErrNotFound if the credential does not exist.
-func (s *SQLiteStore) DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool) (vaultDropped bool, err error) {
+// vaultPubB64 is the public key of the Vault the caller authorized the delete
+// against ("" if there was none); if the user's Vault differs now it returns
+// ErrVaultChanged and deletes nothing. It returns ErrNotFound if the credential
+// does not exist.
+func (s *SQLiteStore) DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool, vaultPubB64 string) (vaultDropped bool, err error) {
 	user = strings.TrimSpace(user)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+
+	// The caller authorized this delete against the Vault it read (by public
+	// key, or "" for no Vault); refuse if that is no longer the user's Vault.
+	if vaultPubB64 != "" {
+		if ok, err := vaultIs(ctx, tx, user, vaultPubB64); err != nil {
+			return false, err
+		} else if !ok {
+			return false, ErrVaultChanged
+		}
+	} else {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_config WHERE user = ?`, user).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return false, ErrVaultChanged
+		}
+	}
 
 	var wrapped string
 	var canLogin bool

@@ -50,6 +50,11 @@ func (h *hookStore) CreateWebAuthnCredentialInVault(ctx context.Context, cred mo
 	return h.Store.CreateWebAuthnCredentialInVault(ctx, cred, pub)
 }
 
+func (h *hookStore) DeleteWebAuthnCredentialGuarded(ctx context.Context, id, user string, keepLastLogin bool, pub string) (bool, error) {
+	h.fire()
+	return h.Store.DeleteWebAuthnCredentialGuarded(ctx, id, user, keepLastLogin, pub)
+}
+
 func newHookedFidoServer(t *testing.T) (*store.SQLiteStore, *hookStore, http.Handler) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
@@ -191,5 +196,33 @@ func TestBackupEnrollmentAcrossReplacedVaultIsRefused(t *testing.T) {
 	}
 	if _, err := st.GetWebAuthnCredentialByCredID(ctx, backup.credIDB64()); err == nil {
 		t.Fatal("backup key wrapped for a replaced Vault was stored")
+	}
+}
+
+// A delete authorized against one Vault must not remove a key once the Vault
+// has been replaced (checked inside the delete's transaction).
+func TestDeleteAcrossReplacedVaultIsRefused(t *testing.T) {
+	st, hs, srv := newHookedFidoServer(t)
+	keyA, loginOnly := newFidoKey(t), newFidoKey(t)
+	prfA := base64.RawURLEncoding.EncodeToString([]byte("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"))
+	fin, cookie := bootstrapEnroll(t, st, srv, keyA, prfA)
+	rk, _ := fin["recovery_key"].(string)
+	enrollWithToken(t, st, srv, loginOnly, "", "enroll", "ryan")
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	ctx := context.Background()
+	tok := recoveryStepUp(t, c, rk)
+
+	repl := replacementVault(t, user)
+	hs.before = func() {
+		if err := st.SaveVaultConfig(ctx, repl); err != nil {
+			t.Error(err)
+		}
+	}
+	if code, body := c.deleteKey(credRowID(t, st, loginOnly), tok); code != http.StatusConflict {
+		t.Fatalf("delete across a replaced Vault code=%d body=%s, want 409", code, body)
+	}
+	if _, err := st.GetWebAuthnCredentialByCredID(ctx, loginOnly.credIDB64()); err != nil {
+		t.Fatal("key deleted through a grant for a replaced Vault")
 	}
 }

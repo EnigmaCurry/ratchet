@@ -85,9 +85,12 @@ func (s *Server) effectiveVaultConfig(ctx context.Context, user string) (*model.
 	}
 	// A login-only passkey (WrappedKey == "") must never keep an orphaned empty
 	// Vault row alive: only vault-wrapped keys count as Vault unlock factors.
+	// The store re-checks both conditions in the same statement as the delete,
+	// so a concurrent Enable Vault or new encrypted Pod is never orphaned.
 	if vcfg != nil && len(vaultWrappedCredentials(creds)) == 0 && !s.hasAnyEncryptedPods(ctx, user) {
-		_ = s.deps.Store.DeleteVaultConfig(ctx, user)
-		vcfg = nil
+		if dropped, derr := s.deps.Store.DeleteVaultConfigIfOrphan(ctx, user); derr == nil && dropped {
+			vcfg = nil
+		}
 	}
 	return vcfg, creds, nil
 }
@@ -987,7 +990,15 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 	// unlock the Vault stays while encrypted Pods exist, even if login-only
 	// passkeys remain (they cannot unlock Pods); and once nothing can unlock the
 	// Vault and nothing needs it, the Vault is dropped in the same transaction.
-	_, err = s.deps.Store.DeleteWebAuthnCredentialGuarded(r.Context(), r.PathValue("credID"), user, s.deps.Cfg.EffectiveAuthMode() == "fido")
+	// The grant was checked against vcfg; the store re-checks in the delete's
+	// transaction that vcfg is still the user's Vault (or that there still is
+	// none), so a Vault replaced meanwhile cannot have a key removed through an
+	// old grant.
+	authorizedVault := ""
+	if vcfg != nil {
+		authorizedVault = vcfg.PublicKeyB64
+	}
+	_, err = s.deps.Store.DeleteWebAuthnCredentialGuarded(r.Context(), r.PathValue("credID"), user, s.deps.Cfg.EffectiveAuthMode() == "fido", authorizedVault)
 	switch {
 	case err == nil:
 	case errors.Is(err, store.ErrNotFound):
@@ -995,6 +1006,9 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, store.ErrLastLoginKey):
 		writeError(w, http.StatusBadRequest, "Cannot remove your last login passkey.")
+		return
+	case errors.Is(err, store.ErrVaultChanged):
+		writeError(w, http.StatusConflict, errVaultChanged.Error())
 		return
 	case errors.Is(err, store.ErrLastVaultKey):
 		writeError(w, http.StatusBadRequest, "Cannot remove your last Vault key while encrypted Pods exist. Enroll a backup key first.")
