@@ -158,3 +158,50 @@ test("a service is described for the panel", () => {
   assert.deepEqual(S.describeService({ state: "stopped", lastExitCode: null }), { state: "stopped", port: "", restart: "", lastExit: "" });
   assert.deepEqual(S.describeService(null), { state: "", port: "", restart: "", lastExit: "" });
 });
+
+// GET /api/pods: a running Pod's services_summary (the live part) is taken as
+// its snapshot without a GET of its own; a Pod without one is read with GET.
+test("planPodServicesFromList seeds from services_summary and falls back to GET", () => {
+  const summary = (id, over = {}) => ({
+    pod_id: id,
+    container_running: true,
+    config_known: true,
+    services: [{ name: "web", state: "running" }],
+    views: [{ name: "site", title: "Site", mode: "iframe", service: "web" }],
+    ...over,
+  });
+  const pods = [
+    { id: "a", services_summary: summary("a") }, // seeded, no GET
+    { id: "b" }, // no summary (stopped, or nothing cached): GET
+    { id: "c", services_summary: summary("c"), locked: true }, // locked: neither
+    { id: "d", services_summary: summary("d") }, // already held: neither
+    { id: "e" }, // no summary, last read failed: neither
+    { id: "f", services_summary: summary("other") }, // names another Pod: GET
+    { id: "g", services_summary: summary("g", { container_running: false }) }, // not running: GET
+    { id: "h", services_summary: summary("h", { config_path: "/workspace/etc/services.toml" }) }, // a full status is no summary: GET
+    { id: "i", services_summary: null }, // GET
+  ];
+  const { seed, fetch } = S.planPodServicesFromList(pods, {
+    isLocked: (p) => p.locked === true,
+    held: (id) => id === "d",
+    skip: (id) => id === "e",
+  });
+  assert.deepEqual(seed.map((s) => s.podId), ["a"]);
+  assert.deepEqual(fetch, ["b", "f", "g", "h", "i"]);
+  const snap = seed[0];
+  assert.equal(snap.full, false);
+  assert.equal(snap.containerRunning, true);
+  assert.deepEqual(S.configuredViewNames(snap), ["site"]);
+  assert.deepEqual(snap.services, [{ name: "web", state: "running" }]);
+  // A seeded snapshot answers a member's Webview tile without a GET; an
+  // owner's needs the full status (ports) only when a tile shows the view.
+  assert.equal(S.webviewPage(snap, "site", { podExists: true, owner: false }).page, "not-owner");
+  assert.equal(S.webviewPage(snap, "site", { podExists: true, owner: true }).page, "loading");
+  assert.equal(S.ownerNeedsFullServices(snap, true), true);
+  assert.equal(S.ownerNeedsFullServices(snap, false), false);
+  assert.equal(S.ownerNeedsFullServices(S.normalizePodServices(full()), true), false);
+  assert.equal(S.ownerNeedsFullServices(null, true), false);
+  // No summaries at all (an older server): every unheld Pod is read as before.
+  assert.deepEqual(S.planPodServicesFromList([{ id: "x" }, { id: "y" }]).fetch, ["x", "y"]);
+  assert.deepEqual(S.planPodServicesFromList(null), { seed: [], fetch: [] });
+});

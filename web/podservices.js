@@ -164,3 +164,34 @@ export function describeService(svc) {
   const lastExit = Number.isInteger(svc.lastExitCode) ? `code ${svc.lastExitCode}` : "";
   return { state: svc.state || "", port: svc.port > 0 ? String(svc.port) : "", restart, lastExit };
 }
+
+// What a GET /api/pods answer does for the Pods whose services are not held
+// yet. A running Pod's entry may carry `services_summary`, the live part from
+// the server's cache (the shape of a pod_services event): such a Pod takes it
+// as its snapshot (`seed`) instead of a GET of its own. A Pod without one (a
+// stopped Pod, or nothing cached on the server) is read with GET
+// /api/pods/{id}/services as before (`fetch`), unless `skip` says not to (its
+// last read failed). Pods already held, and locked Pods, are left alone: a
+// held snapshot (an owner's full one) is kept up to date by events.
+// opts = { isLocked(pod), held(id), skip(id) }.
+export function planPodServicesFromList(pods, opts = {}) {
+  const isLocked = opts.isLocked || (() => false);
+  const held = opts.held || (() => false);
+  const skip = opts.skip || (() => false);
+  const seed = [];
+  const fetch = [];
+  for (const p of Array.isArray(pods) ? pods : []) {
+    if (!p || !str(p.id) || isLocked(p) || held(p.id)) continue;
+    const snap = normalizePodServices(p.services_summary);
+    if (snap && snap.podId === p.id && !snap.full && !snap.locked && snap.containerRunning) seed.push(snap);
+    else if (!skip(p.id)) fetch.push(p.id);
+  }
+  return { seed, fetch };
+}
+
+// Whether a Pod's owner should read its full status (GET) for a snapshot
+// held: one from a summary or an event has no views' ports and paths, which
+// the owner's Webview tiles need to show a view.
+export function ownerNeedsFullServices(snap, owner) {
+  return Boolean(owner && snap && !snap.full && !snap.locked);
+}

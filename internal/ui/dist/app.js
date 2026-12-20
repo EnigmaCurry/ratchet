@@ -66,7 +66,7 @@ import {
   neighborTileId,
   tileShortcutOf,
 } from "/tile-workspaces.js";
-import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService } from "/podservices.js";
+import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices } from "/podservices.js";
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 
@@ -9777,6 +9777,11 @@ function syncWebviewTile(pv, leaf, pod) {
   const host = podPreviewHost(pv);
   if (!host) return;
   const pg = webviewPageFor(leaf, pod);
+  // An owner's snapshot from the Pod list's summary (or an event) has no
+  // views' ports yet: the full status is read once a tile needs it.
+  if (pg.page === "loading" && pod && !podServicesErrors.has(pod.id) && ownerNeedsFullServices(state.podServices.get(pod.id) || null, isPodOwner(pod))) {
+    void fetchPodServices(pod.id);
+  }
   if (pg.page !== "live") {
     if (pv.podId) releasePodPreviewView(pv);
     pv.webview = null;
@@ -10010,12 +10015,22 @@ function refreshAllPodServices() {
   for (const p of state.pods) if (!isPodLocked(p)) void fetchPodServices(p.id);
 }
 
-// The services of every unlocked Pod not read yet (boot, a new Pod).
+// The services of every unlocked Pod not read yet (boot, a new Pod). A
+// running Pod's list entry may carry services_summary (the live part, from
+// the server's cache): it becomes the Pod's snapshot without a GET of its own
+// (planPodServicesFromList). The rest are read with GET as before.
 function fetchMissingPodServices() {
-  for (const p of state.pods) {
-    if (isPodLocked(p) || state.podServices.has(p.id) || podServicesErrors.has(p.id)) continue;
-    void fetchPodServices(p.id);
+  const { seed, fetch } = planPodServicesFromList(state.pods, {
+    isLocked: isPodLocked,
+    held: (id) => state.podServices.has(id),
+    skip: (id) => podServicesErrors.has(id),
+  });
+  for (const snap of seed) {
+    podServicesErrors.delete(snap.podId);
+    state.podServices.set(snap.podId, snap);
+    onPodServicesChanged(snap.podId);
   }
+  for (const id of fetch) void fetchPodServices(id);
 }
 
 // A Pod locked: what was read of its services goes (an owner's has ports,
