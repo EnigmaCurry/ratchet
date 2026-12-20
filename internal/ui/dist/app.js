@@ -3907,8 +3907,12 @@ function renderPodSection(pod) {
   const locked = isPodLocked(pod);
   const open = !locked && !state.closedPods.has(pod.id);
   const vm = pod.vm_status || {};
-  const priv = pod.privileged ? `<span class="pill privileged" title="Privileged"><span class="pill-text">Privileged</span></span>` : "";
-  const restart = pod.privileged_restart_required ? `<span class="pill restart" title="Restart required"><span class="pill-text">Restart required</span></span>` : "";
+  // Each pill starts with an icon and its label gives way to it when the row
+  // is crowded (styles.css, .pod-status); the title names it on hover.
+  const privIcon = `<svg class="pill-icon" width="10" height="10" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L13.5 3.6V7.6C13.5 10.9 11.2 13.4 8 14.5C4.8 13.4 2.5 10.9 2.5 7.6V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
+  const restartIcon = `<svg class="pill-icon" width="10" height="10" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 8A5.2 5.2 0 1 1 11.6 4.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12.6 1.6V4.9H9.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const priv = pod.privileged ? `<span class="pill privileged" title="Privileged">${privIcon}<span class="pill-text">Privileged</span></span>` : "";
+  const restart = pod.privileged_restart_required ? `<span class="pill restart" title="Restart required">${restartIcon}<span class="pill-text">Restart required</span></span>` : "";
   const bots = locked ? "" : activePodBots(pod).map(renderBotWithTasks).join("");
   const isSelectedLocked = locked && !selectedBot() && state.selectedLockedPodId === pod.id;
   let podUnread = 0;
@@ -3923,14 +3927,15 @@ function renderPodSection(pod) {
   const podHover = pod.display_name && pod.slug && pod.display_name !== pod.slug ? `${pod.display_name} (${pod.slug})` : podTitle;
   const expInfo = getPodAutoLockExpiringInfo(pod);
   const autoLockWarnPill = expInfo
-    ? `<button type="button" class="pill autolock-warn ${expInfo.critical ? "critical" : ""}" data-action="pod-extend-unlock" data-pod-id="${escAttr(pod.id)}" data-extend-pod-btn="${escAttr(pod.id)}" title="${escAttr(`Warning: ${expInfo.pctLabel} of FIDO auth time left (auto-locks in ${fmtCountdown(expInfo.untilIso)}) — click to extend timeout with security key`)}" aria-label="${escAttr(`Extend FIDO auth timeout for ${podTitle}`)}">⏳ <span data-autolock-countdown-pod="${escAttr(pod.id)}">${esc(fmtCountdown(expInfo.untilIso))}</span></button>`
+    ? `<button type="button" class="pill autolock-warn ${expInfo.critical ? "critical" : ""}" data-action="pod-extend-unlock" data-pod-id="${escAttr(pod.id)}" data-extend-pod-btn="${escAttr(pod.id)}" title="${escAttr(`Warning: ${expInfo.pctLabel} of FIDO auth time left (auto-locks in ${fmtCountdown(expInfo.untilIso)}) — click to extend timeout with security key`)}" aria-label="${escAttr(`Extend FIDO auth timeout for ${podTitle}`)}"><span class="autolock-glyph" aria-hidden="true">⏳</span><span data-autolock-countdown-pod="${escAttr(pod.id)}">${esc(fmtCountdown(expInfo.untilIso))}</span></button>`
     : "";
   return `
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>${locked || typeof podViewsDotHTML !== "function" ? "" : podViewsDotHTML(pod)}
-        <span class="pod-pills">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}${podTerminalButton(pod)}
+        <span class="pod-status">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}</span>
+        <span class="pod-pills">${podTerminalButton(pod)}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn pod-settings-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings (right-click or long-press the row for its menu: tiles, new bot, settings)" aria-label="Pod settings">⚙</button>
         </span>

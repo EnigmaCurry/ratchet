@@ -838,17 +838,54 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 .pod-caret { color: var(--text-faint); font-size: 10px; width: 12px; flex: 0 0 auto; transition: transform 0.12s; }
 .pod-row.open .pod-caret { transform: rotate(90deg); }
 
-.pod-name { font-weight: 700; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The name gives way first, as it always has: from a zero basis it grows
+   back to its own width into whatever room the status leaves. */
+.pod-name { font-weight: 700; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 0; min-width: 0; max-width: max-content; }
 
-.pod-pills { display: flex; gap: 3px; margin-left: auto; flex: 0 0 auto; align-items: center; max-width: calc(100% - 24px); }
-/* The Pod's name gives way first (as it always has). Only when the pills alone
-   would overflow the row (max-width: row minus caret and gaps) do the
-   Privileged / Restart required pills shrink, ending in an ellipsis; icons,
-   the auto-lock warning and the unread badge never shrink. */
+/* A Pod row is caret, name, status (activity, auto-lock countdown,
+   Privileged, Restart required, unread badge), then its buttons (>_ + ⚙).
+   The buttons never shrink or move: they keep their columns at the row's
+   right edge (backlog #71). The name gives way first. A crowded row (a
+   narrow sidebar, the countdown showing, or Privileged with Restart
+   required) shows those two pills as icons, and a narrow row or a full
+   status (five items) also drops the countdown's hourglass. If the status
+   still does not fit beside the buttons it wraps onto another line (the
+   row grows taller) rather than push the buttons out or clip a pill. Its
+   negative right margin keeps it 3px from the buttons, as one strip. */
+.pod-row { container: pod-row / inline-size; }
+.pod-status { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 3px; margin-left: auto; margin-right: -3px; flex: 0 1 auto; min-width: 0; }
+.pod-status > * { flex: 0 0 auto; }
+.pod-status > .pill.privileged,
+.pod-status > .pill.restart { flex: 0 1 auto; min-width: 0; gap: 3px; padding: 1px 6px; position: relative; }
+.pod-status .pill-icon { flex: 0 0 10px; width: 10px; height: 10px; display: block; }
+.pod-status .pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pod-status:has(> .pill.autolock-warn) > .pill:is(.privileged, .restart),
+.pod-status:has(> .pill.privileged):has(> .pill.restart) > .pill:is(.privileged, .restart) { padding: 1px 4px; gap: 0; }
+.pod-status:has(> .pill.autolock-warn) > .pill:is(.privileged, .restart) > .pill-text,
+.pod-status:has(> .pill.privileged):has(> .pill.restart) > .pill:is(.privileged, .restart) > .pill-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.pod-status:has(> :nth-child(5)) > .pill.autolock-warn { padding: 1px 4px; }
+.pod-status:has(> :nth-child(5)) .autolock-glyph { display: none; }
+.pod-pills { display: flex; gap: 3px; flex: 0 0 auto; align-items: center; }
 .pod-pills > * { flex: 0 0 auto; }
-.pod-pills > .pill.privileged,
-.pod-pills > .pill.restart { flex: 0 1 auto; min-width: 0; }
-.pod-pills .pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container pod-row (max-width: 259.98px) {
+  .pod-status > .pill:is(.privileged, .restart) { padding: 1px 4px; gap: 0; }
+  .pod-status > .pill:is(.privileged, .restart) > .pill-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .pod-status > .pill.autolock-warn { padding: 1px 4px; }
+  .pod-status .autolock-glyph { display: none; }
+  .pod-status .pod-activity-emoji { padding-left: 2px; padding-right: 2px; }
+}
 
 .pod-add-bot {
   font-size: 14px;

@@ -374,7 +374,7 @@ function condValue(prelude, env) {
   if (!m) return null;
   const kind = m[1]; let q = m[2].trim();
   if (kind === "supports") return true;
-  if (kind === "container") { const n = q.match(/^([a-zA-Z][\w-]*)\s+/); if (n) { if (n[1] === "preview-tile") return false; /* a Preview tile's toolbar never holds a composer */ assert.equal(n[1], "composer", "only the composer and preview-tile containers are queried"); q = q.slice(n[0].length); } }
+  if (kind === "container") { const n = q.match(/^([a-zA-Z][\w-]*)\s+/); if (n) { if (n[1] === "preview-tile" || n[1] === "pod-row") return false; /* a Preview tile's toolbar and a sidebar Pod row never hold a composer */ assert.equal(n[1], "composer", "only the composer, preview-tile and pod-row containers are queried"); q = q.slice(n[0].length); } }
   const w = kind === "container" ? env.slot : env.vw;
   let any = false;
   for (const alt of splitTop(q, ",")) {
