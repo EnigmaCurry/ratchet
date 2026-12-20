@@ -601,7 +601,7 @@ type fakeSandbox struct {
 	termActive    bool
 	termActiveErr error
 	serveErr      error
-	serveStill    bool // tmuxStillActive returned with serveErr
+	serveStill    bool          // tmuxStillActive returned with serveErr
 	termBlock     chan struct{} // non-nil: PodTerminalActive and StopPodTerminal wait for ctx or its close
 	serveCalls    int
 	serveViews    []string
