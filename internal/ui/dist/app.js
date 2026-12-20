@@ -23713,11 +23713,12 @@ function handleFailedFilesTilePreviewRestore(ws, filePath, err) {
     dropRestoredFilesTilePreview(ws, filePath);
     return;
   }
-  if (err && (err.status === 401 || err.status === 409)) {
+  const parkOn = filesTilePreviewParkReason(ws, err);
+  if (parkOn) {
     closeWorkspaceFile(ws);
     cancelFilesTilePreviewRetry(ws, { resetDelay: true });
     ws._previewRestored = false;
-    ws._previewParked = err.status === 401 ? "auth" : "image";
+    ws._previewParked = parkOn;
     return;
   }
   closeWorkspaceFile(ws);
@@ -23736,13 +23737,31 @@ function handleFailedFilesTilePreviewRestore(ws, filePath, err) {
   }, ws._previewRetryDelay);
 }
 
-// The change a parked reopen waits for has come: "auth" after a reconnect
-// (the session is good again), "image" when `podId`'s image is no longer
-// awaiting approval. Its views try their stored file again.
+// Why a failed reopen should wait rather than retry on a timer, or "": a 401
+// (the session expired: "auth"), a 403 (no access to the Pod now: "access"),
+// or a 409 while the Pod's image is known to await approval ("image"). Any
+// other 409 (encrypted Pods unavailable on this engine, ...) backs off as a
+// passing failure: its own status event must not wake it into a loop.
+function filesTilePreviewParkReason(ws, err) {
+  const status = err && err.status;
+  if (status === 401) return "auth";
+  if (status === 403) return "access";
+  if (status === 409) {
+    const pod = filesViewPod(ws);
+    if (pod && pod.vm_status && pod.vm_status.image_quarantined) return "image";
+  }
+  return "";
+}
+
+// The change a parked reopen waits for has come: after a reconnect every
+// reason (the session is good again; an approval or an access change may have
+// been missed meanwhile), and "image" when `podId`'s image goes from awaiting
+// approval to approved. Its views try their stored file again; one still
+// refused parks again (one request, no loop).
 function rearmParkedFilesTilePreviews(reason, podId = "") {
   let any = false;
   for (const ws of state.filesViews.values()) {
-    if (ws._previewParked !== reason || (podId && ws.podId !== podId)) continue;
+    if (!ws._previewParked || (reason !== "*" && ws._previewParked !== reason) || (podId && ws.podId !== podId)) continue;
     ws._previewParked = "";
     any = true;
   }
@@ -25461,8 +25480,9 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
         ws.dirEntries.delete("/workspace");
       } else if (/423|locked/i.test(msg)) {
         ws.locked = true;
-      } else if (/404|not found/i.test(msg)) {
-        // Folder was deleted since last session: prune it and descendants.
+      } else if (r.reason && r.reason.status === 404) {
+        // Folder was deleted since last session: prune it and descendants
+        // (a 404 only: the server types it; a 5xx saying "not found" is not one).
         pruneOpenDir(ws, dirPath);
         persistOpenDirsForPod(podId, ws.openDirs);
       } else {
@@ -25539,7 +25559,7 @@ async function ensureWorkspaceDir(podId, dirPath, opts = {}) {
     }
     const msg = e.message || String(e);
     if (/423|locked/i.test(msg)) ws.locked = true;
-    else if (/404|not found/i.test(msg)) {
+    else if (e && e.status === 404) {
       pruneOpenDir(ws, normalized);
       persistOpenDirsForPod(podId, ws.openDirs);
       // A view showing the folder (or one inside it) falls back to the root's
@@ -25651,7 +25671,7 @@ async function loadWorkspaceFile(view, filePath, opts = {}) {
 
   ws.dirPath = "";
   ws.filePath = filePath;
-  if (!opts.restoring && ws._previewRetryAt) {
+  if (!opts.restoring && (ws._previewRetryAt || ws._previewParked)) {
     // A file opened by hand while a reopen waits to be retried supersedes it.
     ws._previewRestored = true;
     cancelFilesTilePreviewRetry(ws, { resetDelay: true });
@@ -25936,7 +25956,7 @@ async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedP
       renderWorkspacePaneIfVisible(pod.id);
       return;
     }
-    if (status === 404 || /404|not found/i.test(msg)) {
+    if (status === 404) {
       handlePreviewFileDeletedOnDisk(pod, ws, openPath);
       return;
     }
@@ -26110,7 +26130,7 @@ async function flushWorkspaceAutoRefresh(podId) {
             renderWorkspacePaneIfVisible(podId);
             return;
           }
-          if (status === 404 || /404|not found/i.test(msg)) {
+          if (status === 404) {
             if (dirPath !== "/workspace") {
               const hadDir = ws.openDirs.has(dirPath) || ws.dirEntries.has(dirPath);
               pruneOpenDir(ws, dirPath);
@@ -32087,8 +32107,9 @@ async function restoreLiveStateAfterReconnect() {
     // server-side live stream snapshot cleanly.
     state.streams.clear();
     await Promise.allSettled([refreshMeSilent(), syncOnResume(), refreshLogs()]);
-    // Signed in again: Files tiles whose reopen met an expired session retry.
-    rearmParkedFilesTilePreviews("auth");
+    // Back online and signed in: every parked Files tile reopen retries (an
+    // approval or an access change may have been missed while it was down).
+    rearmParkedFilesTilePreviews("*");
     const selPod = selectedPod();
     if (selPod && !isPodLocked(selPod) && !isDemoMode()) {
       scheduleWorkspaceAutoRefresh(selPod.id, []);
@@ -32681,9 +32702,12 @@ function handlePodVMStatus(ev) {
   if (pod) {
     const prevLocked = isPodLocked(pod);
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
+    const prevQuarantined = Boolean(pod.vm_status && pod.vm_status.image_quarantined);
     pod.vm_status = p;
-    // The Pod's image is approved (or reset): a reopen parked on it retries.
-    if (!p.image_quarantined) rearmParkedFilesTilePreviews("image", podId);
+    // The Pod's image went from awaiting approval to approved (or reset): a
+    // reopen parked on it retries. Only on that transition, never on any
+    // status that merely says "not quarantined".
+    if (prevQuarantined && !p.image_quarantined) rearmParkedFilesTilePreviews("image", podId);
     if (typeof p.locked === "boolean") pod.locked = p.locked;
     else if (p.state === "locked") pod.locked = true;
     const nowLocked = isPodLocked(pod);

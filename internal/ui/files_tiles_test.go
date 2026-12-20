@@ -88,7 +88,7 @@ const sb = {
   isPodLocked: (p) => Boolean(p && locked.has(p.id)),
   fetchWorkspaceDir: (podId, dir) => {
     fetches.push(podId + ":" + dir);
-    if (gone.has(dir)) return Promise.reject(new Error("404 not found"));
+    if (gone.has(dir)) return Promise.reject(Object.assign(new Error("404 not found"), { status: 404 }));
     return Promise.resolve(listing(dir));
   },
   ResizeObserver: FakeResizeObserver,

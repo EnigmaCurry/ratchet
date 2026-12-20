@@ -26,8 +26,8 @@ func TestFilesTilePreviewPersistVM(t *testing.T) {
 	for _, want := range []string{
 		"restoreFilesTilePreview(ws, pod);\n  syncFilesTilePreviewLeaf(ws);",
 		"handleFailedFilesTilePreviewRestore(ws, filePath, e);",
-		"rearmParkedFilesTilePreviews(\"auth\");",
-		"if (!p.image_quarantined) rearmParkedFilesTilePreviews(\"image\", podId);",
+		"rearmParkedFilesTilePreviews(\"*\");",
+		"if (prevQuarantined && !p.image_quarantined) rearmParkedFilesTilePreviews(\"image\", podId);",
 		"view._previewRestored = false;",
 	} {
 		if !strings.Contains(appJS, want) {
@@ -62,6 +62,7 @@ func TestFilesTilePreviewPersistVM(t *testing.T) {
 		slice("// A Pod locked: its Files cache drops", "function applyUnlockedPodState(podId, res)"),
 		slice("async function ensureWorkspaceDir(", "async function toggleWorkspaceFolder("),
 		slice("function handlePodVMStatus(ev)", "function handleCheckpointCreated(ev)"),
+		slice("async function restoreLiveStateAfterReconnect()", "\n}\n") + "\n}\n",
 		"const normalizeWorkspaceDirPath = (p) => p;",
 	}, "\n")
 
@@ -81,7 +82,7 @@ const fireTimer = (id) => { const t = timers.get(id); timers.delete(id); t.fn();
 const calls = { toast: [], persist: 0 };
 const listing = (dir) => [{ name: "a.md", path: dir + "/a.md", is_dir: false, size: 1 }];
 const sb = {
-  state: { pods, workspaceByPod: new Map(), filesViews: new Map(), tileRoot: null, focusedTileId: "", focusedToolTileId: "" },
+  state: { pods, workspaceByPod: new Map(), filesViews: new Map(), streams: new Map(), tileRoot: null, focusedTileId: "", focusedToolTileId: "" },
   activeWsContextMenu: null,
   storageGet: () => null,
   clampWorkspaceGalleryZoom: (n) => n,
@@ -139,6 +140,10 @@ const sb = {
   syncAutoLockWarnings() {}, fetchPodServices: async () => {}, syncPodTerminalsOnVMStatus() {},
   syncWorkspacePane: () => sb.syncFilesTiles(),
   podPreviewCtrls: new Map(),
+  // restoreLiveStateAfterReconnect's other parts (an SSE reconnect).
+  sseRestoring: false, pruneStaleTtsQueue() {}, isDisconnectModalVisible: () => false, renderDisconnectModal() {},
+  hideDisconnectModal() {}, syncLatestPill() {}, scheduleWorkspaceAutoRefresh() {},
+  refreshMeSilent: async () => {}, syncOnResume: async () => {}, refreshLogs: async () => {},
   schedulePodServiceLogs() {},
   paintPodServicesPanel() {},
 };
@@ -340,20 +345,27 @@ const reload = () => {
     assert.equal(rv._previewRetryDelay, 0, status + ": a reopen resets the back-off");
   }
 
-  // ---- An expired session (401) or an image awaiting approval (409) does
-  // not pass by itself: the path is kept, no retry timer is set, syncs do not
-  // ask again, and the reopen waits for the change that ends it.
-  for (const [status, message, reason, rearm] of [
+  // ---- An expired session (401), a refused access (403) or an image known
+  // to await approval (409 on a quarantined Pod) does not pass by itself: the
+  // path is kept, no retry timer is set, syncs do not ask again, and the
+  // reopen waits for the change that ends it (a re-login, an approval, or an
+  // SSE reconnect, which re-arms every parked reopen).
+  let parkSeq = 0;
+  for (const [status, message, reason, rearm, before] of [
     [401, "401 Unauthorized", "auth", () => run("rearmParkedFilesTilePreviews")("auth")],
+    [403, "403 Forbidden", "access", () => run("restoreLiveStateAfterReconnect")()],
+    [409, "Pod image awaiting approval (reconnect)", "image", () => run("restoreLiveStateAfterReconnect")(),
+      () => { pods[0].vm_status = { image_quarantined: true }; }],
     [409, "This Pod's custom sandbox image is awaiting admin approval.", "image", () => {
       // Still awaiting: stays parked.
       run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: true } });
       assert.equal(views.filter((v) => v.endsWith(".park409.md")).length, 1, "409: still awaiting, no retry");
       run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: false } });
-    }],
+    }, () => { pods[0].vm_status = { image_quarantined: true }; }],
   ]) {
-    const id = "P" + status;
+    const id = "P" + status + "-" + (++parkSeq);
     const path = "/workspace/.park" + status + ".md";
+    if (before) before();
     failing.set(path, [status, message]);
     sb.state.tileRoot = { type: "split", id: "s-" + id, dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
       b: run("createToolTileLeaf")("files", "p1", { id, file: { podId: "p1", path } }) };
@@ -379,7 +391,7 @@ const reload = () => {
     await flush();
     assert.equal(views.length, 1, status + ": no retry at later syncs");
     // Another reason's change does not wake it.
-    run("rearmParkedFilesTilePreviews")(reason === "auth" ? "image" : "auth");
+    for (const other of ["auth", "image", "access"]) if (other !== reason) run("rearmParkedFilesTilePreviews")(other);
     await flush();
     assert.equal(views.length, 1, status + ": another change does not wake it");
     // The change that ends it reopens the file.
@@ -390,6 +402,85 @@ const reload = () => {
     assert.equal(pv.filePath, path);
     assert.equal(pv._previewParked, "");
     same(leafOf(id).file, { podId: "p1", path });
+  }
+
+  // ---- A 409 on a Pod not known to be quarantined (encrypted Pods
+  // unavailable, say) is not parked: it backs off like any passing failure,
+  // and a pod_vm_status saying "not quarantined" (which that failure also
+  // sends) does not ask again: no fetch loop.
+  {
+    pods[0].vm_status = { image_quarantined: false };
+    const path = "/workspace/.enc409.md";
+    failing.set(path, [409, "409 Conflict: encrypted Pods are unavailable"]);
+    sb.state.tileRoot = { type: "split", id: "s-L", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id: "L", file: { podId: "p1", path } }) };
+    views.length = 0;
+    reconcile(tileEl("L"), "p1");
+    await flush();
+    const lv = view("L", "p1");
+    assert.deepEqual(views, ["p1:" + path], "loop: tried once");
+    assert.ok(!lv._previewParked, "loop: not parked on an unknown 409");
+    assert.equal(lv._previewRetryDelay, 5000, "loop: the normal back-off");
+    assert.ok(lv._previewRetryTimer && timers.has(lv._previewRetryTimer), "loop: a retry timer is set");
+    for (let i = 0; i < 5; i++) {
+      run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: false } });
+      await flush();
+    }
+    assert.equal(views.length, 1, "loop: a not-quarantined status does not refetch: " + views);
+    // The timer's retry fails again: the back-off doubles, still no park.
+    fireTimer(lv._previewRetryTimer);
+    await flush();
+    run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: false } });
+    await flush();
+    assert.equal(views.length, 2, "loop: only the timer asked again");
+    assert.equal(lv._previewRetryDelay, 10000, "loop: the back-off doubles");
+    failing.delete(path);
+    fireTimer(lv._previewRetryTimer);
+    await flush();
+    assert.equal(lv.filePath, path, "loop: reopened once the server answers");
+    // A reopen parked on the image re-arms only when the Pod goes from
+    // quarantined to not: a status that merely says "not quarantined" again
+    // does not ask.
+    failing.set(path, [409, "409 Conflict"]);
+    sb.closeWorkspaceFile(lv);
+    lv._previewRestored = false;
+    lv._previewParked = "image";
+    views.length = 0;
+    run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: false } });
+    await flush();
+    assert.deepEqual(views, [], "loop: no transition, no re-arm");
+    assert.equal(lv._previewParked, "image");
+    failing.delete(path);
+    run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: true } });
+    run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: false } });
+    await flush();
+    assert.deepEqual(views, ["p1:" + path], "loop: the approval re-arms it");
+    assert.equal(lv.filePath, path);
+  }
+
+  // ---- A file opened by hand while a reopen is parked is stored and ends
+  // the park.
+  {
+    const path = "/workspace/.parkhand.md";
+    failing.set(path, [401, "401 Unauthorized"]);
+    sb.state.tileRoot = { type: "split", id: "s-K", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id: "K", file: { podId: "p1", path } }) };
+    reconcile(tileEl("K"), "p1");
+    await flush();
+    const kv = view("K", "p1");
+    assert.equal(kv._previewParked, "auth");
+    calls.persist = 0;
+    await run("loadWorkspaceFile")(kv, "/workspace/a.md");
+    same(leafOf("K").file, { podId: "p1", path: "/workspace/a.md" }, "a by-hand open while parked is stored");
+    assert.ok(calls.persist >= 1, "and the layout saved");
+    assert.equal(kv._previewParked, "", "the park is over");
+    // A later re-login does not reopen the old path over it.
+    views.length = 0;
+    run("rearmParkedFilesTilePreviews")("*");
+    await flush();
+    assert.deepEqual(views.filter((v) => v.endsWith(path)), [], "the old path is not reopened");
+    assert.equal(kv.filePath, "/workspace/a.md");
+    failing.delete(path);
   }
 
   // ---- The back-off grows on repeated failures, and a lock resets it.

@@ -4995,7 +4995,7 @@ const sandbox = {
       const podId = decodeURIComponent(viewMatch[1]);
       const filePath = decodeURIComponent(viewMatch[2]);
       const file = fsFiles.get(podId + ":" + filePath);
-      if (!file) throw new Error("404 not found");
+      if (!file) throw Object.assign(new Error("404 not found"), { status: 404 });
       return file;
     }
     throw new Error("unexpected api call: " + url);
