@@ -353,11 +353,12 @@ func TestServicesRealHostileFiles(t *testing.T) {
 			t.Fatalf("write file: %s", out)
 		}
 	}
-	// A writes past the log cap at once, then idles; B just ticks.
+	// A writes past the log cap at once when told to (after the traps are
+	// set), then idles; B just ticks.
 	write(ctrA, `
 [[service]]
 name = "chatty"
-command = "sleep 4; head -c 1500000 /dev/zero | tr '\\0' x; echo; exec sleep 1000"
+command = "while [ ! -e /workspace/burst ]; do sleep 0.1; done; head -c 1500000 /dev/zero | tr '\\0' x; echo; exec sleep 1000"
 `)
 	write(ctrB, `
 [[service]]
@@ -440,7 +441,8 @@ command = "while true; do sleep 0.2; done"
 	if out, code := sh(ctrA, sandboxUserSpec, `set -e
 l=/workspace/var/log/services
 mkfifo $l/chatty.log.1 /tmp/ratchet-services/chatty.exit /tmp/fifo
-ln -s /tmp/fifo /tmp/ratchet-services/ghost.exit`); code != 0 {
+ln -s /tmp/fifo /tmp/ratchet-services/ghost.exit
+touch /workspace/burst`); code != 0 {
 		t.Fatalf("traps: %s", out)
 	}
 	mu.Lock()
