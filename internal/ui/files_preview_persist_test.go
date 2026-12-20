@@ -25,7 +25,7 @@ func TestFilesTilePreviewPersistVM(t *testing.T) {
 	appJS := rec.Body.String()
 	for _, want := range []string{
 		"restoreFilesTilePreview(ws, pod);\n  syncFilesTilePreviewLeaf(ws);",
-		"if (opts.restoring && !isPodLocked(pod)",
+		"handleFailedFilesTilePreviewRestore(ws, filePath, e);",
 		"view._previewRestored = false;",
 	} {
 		if !strings.Contains(appJS, want) {
@@ -59,6 +59,7 @@ func TestFilesTilePreviewPersistVM(t *testing.T) {
 		slice("// ---- Files tiles ----", "function renderMain("),
 		slice("// A Pod locked: its Files cache drops", "function applyUnlockedPodState(podId, res)"),
 		slice("async function ensureWorkspaceDir(", "async function toggleWorkspaceFolder("),
+		slice("function handlePodVMStatus(ev)", "function handleCheckpointCreated(ev)"),
 		"const normalizeWorkspaceDirPath = (p) => p;",
 	}, "\n")
 
@@ -69,6 +70,9 @@ const pods = [{ id: "p1", slug: "web" }, { id: "p2", slug: "infra" }];
 const locked = new Set();
 const views = [];
 const gone = new Set(["/workspace/gone.md"]);
+// Paths whose view request fails some other way: path -> [status, message].
+const failing = new Map();
+const httpError = (status, message) => Object.assign(new Error(message), { status });
 const calls = { toast: [], persist: 0 };
 const listing = (dir) => [{ name: "a.md", path: dir + "/a.md", is_dir: false, size: 1 }];
 const sb = {
@@ -78,13 +82,17 @@ const sb = {
   clampWorkspaceGalleryZoom: (n) => n,
   loadPersistedOpenDirsForPod: () => [],
   persistOpenDirsForPod() {}, pruneOpenDir() {},
-  isPodLocked: (p) => Boolean(p && locked.has(p.id)),
+  isPodLocked: (p) => Boolean(p && (locked.has(p.id) || p.locked)),
   fetchWorkspaceDir: (podId, dir) => Promise.resolve(listing(dir)),
   api: (url) => {
     const m = /^\/api\/pods\/([^/]+)\/workspace\/view\?path=(.*)$/.exec(url);
     const podId = decodeURIComponent(m[1]), path = decodeURIComponent(m[2]);
     views.push(podId + ":" + path);
-    if (gone.has(path)) return Promise.reject(new Error("404 not found"));
+    if (gone.has(path)) return Promise.reject(httpError(404, "404 Not Found: no such file"));
+    if (failing.has(path)) {
+      const [status, message] = failing.get(path);
+      return Promise.reject(status ? httpError(status, message) : new TypeError(message));
+    }
     return Promise.resolve({ path, name: path.split("/").pop(), kind: "text", content: "x" });
   },
   normalizeAnchorInput: (a) => a,
@@ -106,7 +114,7 @@ const sb = {
   closeWorkspaceContextMenu() {},
   cancelWorkspaceAutoRefresh() {},
   flushWorkspaceAutoRefresh() {},
-  openWorkspaceTarget: (podId, path, opts) => { opts.view.dirPath = path; },
+  openWorkspaceTarget: (podId, path, opts) => { calls.dirOpened = (calls.dirOpened || []).concat(podId + ":" + path); opts.view.dirPath = path; sb.renderFilesViewPaneIfVisible(opts.view); },
   isDemoMode: () => false,
   syncFilesViewLayoutFor() {},
   requestAnimationFrame: (fn) => fn(),
@@ -115,6 +123,17 @@ const sb = {
   getTileElById: () => null,
   persistTileLayout() { calls.persist++; },
   renderMain() {},
+  // handlePodVMStatus's other parts (an unlock or lock over SSE).
+  renderSidebar() {}, renderHeader() {}, sendPresence() {}, selectedPod: () => null,
+  purgeLockedPodClientState: (podId) => sb.purgeLockedPodFiles(podId),
+  terminalCtrlsForPod: () => [], teardownPodPreviewsForLock() {}, disposePodTerminals() {},
+  terminalTileHost: () => null, renderTerminalLocked() {}, updateGlobalAutoLockBannerSlot() {},
+  getVisibleTileLeaves: () => [], resolveLeafBotAndPod: () => ({}), updateTileBanner() {},
+  syncAutoLockWarnings() {}, fetchPodServices: async () => {}, syncPodTerminalsOnVMStatus() {},
+  syncWorkspacePane: () => sb.syncFilesTiles(),
+  podPreviewCtrls: new Map(),
+  schedulePodServiceLogs() {},
+  paintPodServicesPanel() {},
 };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
@@ -246,6 +265,91 @@ const reload = () => {
   await flush();
   assert.ok(views.includes("p1:/workspace/a.md"), "the file opens again after the unlock: " + views);
   assert.equal(view("F", "p1").filePath, "/workspace/a.md");
+
+  // ---- Locked and unlocked over SSE (another tab or a phone unlocks it):
+  // the file is closed while locked and opens again, its path kept.
+  const vmStatus = (lockedNow) => run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: lockedNow } });
+  vmStatus(true);
+  assert.equal(F2.host.innerHTML, "LOCKED");
+  assert.equal(view("F", "p1").filePath, "");
+  same(leafOf("F").file, { podId: "p1", path: "/workspace/a.md" }, "an SSE lock keeps the stored path");
+  views.length = 0;
+  calls.persist = 0;
+  vmStatus(false);
+  await flush();
+  run("syncFilesTiles")();
+  await flush();
+  assert.ok(views.includes("p1:/workspace/a.md"), "the file opens again after an SSE unlock: " + views);
+  assert.equal(view("F", "p1").filePath, "/workspace/a.md");
+  same(leafOf("F").file, { podId: "p1", path: "/workspace/a.md" }, "and its path is still stored");
+  assert.equal(calls.persist, 0, "nothing was dropped and saved");
+
+  // ---- A passing failure (server error, proxy, network, expired session)
+  // keeps the stored path, says nothing, and is tried again later.
+  for (const [status, message] of [[500, "500 Internal Server Error: sandbox error"], [503, "503 Service Unavailable"], [0, "NetworkError when attempting to fetch resource."], [401, "401 Unauthorized"]]) {
+    const id = "R" + status;
+    const path = "/workspace/r" + status + ".md";
+    failing.set(path, [status, message]);
+    sb.state.tileRoot = { type: "split", id: "s-" + id, dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id, file: { podId: "p1", path } }) };
+    const el = tileEl(id);
+    calls.toast.length = 0;
+    calls.persist = 0;
+    views.length = 0;
+    reconcile(el, "p1");
+    await flush();
+    assert.deepEqual(views, ["p1:" + path], status + ": the stored file was tried");
+    same(leafOf(id).file, { podId: "p1", path }, status + ": the path is kept");
+    assert.equal(calls.persist, 0, status + ": nothing saved");
+    assert.deepEqual(calls.toast, [], status + ": no note");
+    const rv = view(id, "p1");
+    assert.equal(rv.filePath, "", status + ": the view is closed quietly");
+    assert.equal(rv.fileError, "");
+    // Within the back-off a sync does not ask again.
+    views.length = 0;
+    run("syncFilesTiles")();
+    await flush();
+    assert.deepEqual(views.filter((v) => v.endsWith(path)), [], status + ": no retry within the back-off");
+    // Once it has run out (and the server is back), the next sync reopens it.
+    failing.delete(path);
+    rv._previewRetryAt = 1;
+    run("syncFilesTiles")();
+    await flush();
+    assert.ok(views.includes("p1:" + path), status + ": retried at a later sync: " + views);
+    assert.equal(rv.filePath, path);
+    same(leafOf(id).file, { podId: "p1", path });
+  }
+
+  // ---- A stored path that has become a folder opens in the tree.
+  failing.set("/workspace/now-a-dir", [400, "400 Bad Request: path is a directory"]);
+  sb.state.tileRoot = { type: "split", id: "s-D", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+    b: run("createToolTileLeaf")("files", "p1", { id: "D", file: { podId: "p1", path: "/workspace/now-a-dir" } }) };
+  calls.toast.length = 0;
+  reconcile(tileEl("D"), "p1");
+  await flush();
+  assert.deepEqual(calls.dirOpened, ["p1:/workspace/now-a-dir"], "the folder is opened in the tree");
+  assert.equal(view("D", "p1").dirPath, "/workspace/now-a-dir");
+  assert.deepEqual(calls.toast, [], "no note for a folder");
+  assert.equal(leafOf("D").file, undefined, "it is no longer a file to reopen");
+
+  // ---- A reopen that ends after its tile went (a workspace switch) says
+  // nothing and leaves the layout alone.
+  let rejectLate;
+  const realApi = sb.api;
+  sb.api = () => new Promise((_, rej) => { rejectLate = rej; });
+  sb.state.tileRoot = { type: "split", id: "s-W", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+    b: run("createToolTileLeaf")("files", "p1", { id: "W", file: { podId: "p1", path: "/workspace/late.md" } }) };
+  reconcile(tileEl("W"), "p1");
+  await flush();
+  run("disposeFilesTile")("W");
+  calls.toast.length = 0;
+  calls.persist = 0;
+  rejectLate(httpError(404, "404 Not Found"));
+  await flush();
+  sb.api = realApi;
+  assert.deepEqual(calls.toast, [], "no note for a tile no longer shown");
+  assert.equal(calls.persist, 0, "the layout is left alone");
+  same(leafOf("W").file, { podId: "p1", path: "/workspace/late.md" });
 
   // ---- A deleted Pod takes its stored file with it.
   const pruned = run("repointFollowingToolLeaves")(sb.state.tileRoot, (id) => id === "p1", "p1");
