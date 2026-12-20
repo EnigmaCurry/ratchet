@@ -166,10 +166,10 @@ func (m *SandboxManager) resolveStreamContainer(ctx context.Context, pod model.P
 		return "", "", fmt.Errorf("%w: %v", model.ErrWorkspaceInvalidPath, err)
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
-	ps.mu.Unlock()
+	containerID, err := m.ensureLocked(lctx, ps, pod)
+	unlock()
 	if err != nil {
 		return "", "", err
 	}

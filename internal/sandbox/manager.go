@@ -278,6 +278,14 @@ type podState struct {
 	// a boot that read the DEK before one undoes its own mount.
 	detachGen atomic.Uint64
 
+	// Holder aborts (see lock and abortHolders), guarded by abortMu, a leaf
+	// lock: abortCtx is the context every ps.mu holder's ctx also ends with;
+	// it stays cancelled while aborting > 0 (a teardown waits for ps.mu).
+	abortMu     sync.Mutex
+	abortCtx    context.Context
+	abortCancel context.CancelFunc
+	aborting    int
+
 	// Container stats delta state (last sample) for CPU percent computation.
 	lastCPUTotal   uint64
 	lastCPUSystem  uint64
@@ -290,6 +298,49 @@ type podState struct {
 
 	// Per-process CPU delta samples keyed by "<pid>:<starttime>".
 	procSamples map[string]procCPUSample
+}
+
+// lock takes ps.mu and returns ctx bound to the Pod's holder aborts: the
+// returned context also ends when a teardown (ResetPodVM, as on a Lock, or
+// RemovePodResources) starts waiting for ps.mu, so a holder stuck in the
+// engine (a ReadFile of a FIFO the bot planted) gives up at once instead of
+// when its own ctx expires. unlock cancels that context and releases ps.mu.
+// Use the returned context only while holding ps.mu.
+func (ps *podState) lock(ctx context.Context) (context.Context, func()) {
+	ps.mu.Lock()
+	ps.abortMu.Lock()
+	if ps.abortCtx == nil {
+		ps.abortCtx, ps.abortCancel = context.WithCancel(context.Background())
+	}
+	abort := ps.abortCtx
+	ps.abortMu.Unlock()
+	hctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(abort, cancel)
+	return hctx, func() {
+		stop()
+		cancel()
+		ps.mu.Unlock()
+	}
+}
+
+// abortHolders cancels the contexts of the Pod's current ps.mu holders (and
+// of any that take ps.mu before done is called), then returns done, to be
+// called once the caller holds ps.mu. Call it before waiting for ps.mu.
+func (ps *podState) abortHolders() (done func()) {
+	ps.abortMu.Lock()
+	ps.aborting++
+	if ps.abortCtx == nil {
+		ps.abortCtx, ps.abortCancel = context.WithCancel(context.Background())
+	}
+	ps.abortCancel()
+	ps.abortMu.Unlock()
+	return func() {
+		ps.abortMu.Lock()
+		defer ps.abortMu.Unlock()
+		if ps.aborting--; ps.aborting == 0 {
+			ps.abortCtx, ps.abortCancel = nil, nil
+		}
+	}
 }
 
 // procCPUSample is one per-process cumulative CPU observation.
@@ -422,8 +473,8 @@ func (m *SandboxManager) getPodState(key string) *podState {
 // EnsurePodResources boots the pod's volume, network and container on demand.
 func (m *SandboxManager) EnsurePodResources(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	_, err := m.ensureLocked(ctx, ps, pod)
 	return err
@@ -1011,12 +1062,12 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 		return model.BashResult{}, errors.New("sandbox: pod id/slug required")
 	}
 	ps := m.getPodState(podKey(req.Pod))
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = req.Pod
 
-	containerID, err := m.ensureLocked(ctx, ps, req.Pod)
+	containerID, err := m.ensureLocked(lctx, ps, req.Pod)
 	if err != nil {
-		ps.mu.Unlock()
+		unlock()
 		return model.BashResult{}, err
 	}
 
@@ -1051,12 +1102,12 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	// one call are there in the next.
 	wrapper := sshAgentScript + `; setsid bash -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' & echo $! > "$RATCHET_PID"`
 
-	if _, _, _, err := m.execInContainer(ctx, containerID, ExecConfig{
+	if _, _, _, err := m.execInContainer(lctx, containerID, ExecConfig{
 		Env:        env,
 		WorkingDir: cwd,
 		Cmd:        []string{"bash", "-c", wrapper},
 	}, true); err != nil {
-		ps.mu.Unlock()
+		unlock()
 		return model.BashResult{}, err
 	}
 
@@ -1075,13 +1126,13 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 
 	if req.Background {
 		m.trackJob(ps, newJob())
-		ps.mu.Unlock()
+		unlock()
 		return model.BashResult{Backgrounded: true, ProcID: procID, LogPath: logPath}, nil
 	}
 
 	// Foreground: release ps.mu and poll for the exit receipt up to wait_seconds.
 	// Concurrent same-pod operations are free to run while we wait.
-	ps.mu.Unlock()
+	unlock()
 
 	deadline := time.Now().Add(time.Duration(waitSecs) * time.Second)
 	for {
@@ -1174,8 +1225,8 @@ func (m *SandboxManager) cleanupProcs(ctx context.Context, containerID string, p
 // ManageProcess lists, tails, or kills tracked background processes.
 func (m *SandboxManager) ManageProcess(ctx context.Context, pod model.Pod, action, procID string, tailLines int) (string, error) {
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 
 	switch action {
@@ -1281,8 +1332,8 @@ func (m *SandboxManager) ReadFile(ctx context.Context, pod model.Pod, path strin
 		return "", err
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -1307,8 +1358,8 @@ func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path 
 		maxBytes = 16 << 20
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -1459,8 +1510,8 @@ func (m *SandboxManager) ListWorkspaceDir(ctx context.Context, pod model.Pod, di
 		return nil, err
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -2051,8 +2102,8 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 		maxBytes = 1 << 20
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -2166,10 +2217,10 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 		dst = io.Discard
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
-	ps.mu.Unlock()
+	containerID, err := m.ensureLocked(lctx, ps, pod)
+	unlock()
 	if err != nil {
 		return err
 	}
@@ -2244,10 +2295,10 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
-	ps.mu.Unlock()
+	containerID, err := m.ensureLocked(lctx, ps, pod)
+	unlock()
 	if err != nil {
 		return err
 	}
@@ -2453,8 +2504,8 @@ func (m *SandboxManager) InspectSecretTarget(ctx context.Context, pod model.Pod,
 		}
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -2525,15 +2576,15 @@ func (m *SandboxManager) WriteSecretBytes(ctx context.Context, pod model.Pod, pa
 		}
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
+	containerID, err := m.ensureLocked(lctx, ps, pod)
 	if err != nil {
-		ps.mu.Unlock()
+		unlock()
 		return err
 	}
 	m.touchPod(pod)
-	ps.mu.Unlock()
+	unlock()
 
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
@@ -2592,15 +2643,15 @@ func (m *SandboxManager) WriteWorkspaceFile(ctx context.Context, pod model.Pod, 
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
+	containerID, err := m.ensureLocked(lctx, ps, pod)
 	if err != nil {
-		ps.mu.Unlock()
+		unlock()
 		return 0, err
 	}
 	m.touchPod(pod)
-	ps.mu.Unlock()
+	unlock()
 
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
@@ -2639,8 +2690,8 @@ func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, con
 		return err
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -2661,8 +2712,8 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 		return false, err
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	if ps.containerID == "" {
 		return false, nil
 	}
@@ -2724,8 +2775,8 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 		return err
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {
@@ -2882,8 +2933,8 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	ps.containerID = insp.ID
 	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false), nil
@@ -3277,8 +3328,8 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	ps.containerID = insp.ID
 
@@ -3808,8 +3859,8 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 // container when a previously set limit is cleared back to unlimited).
 func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
@@ -3909,7 +3960,11 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		m.DetachEncryptedWorkspace(ctx, pod)
 	}
 	ps := m.getPodState(podKey(pod))
+	// Holders stuck on this Pod (a FIFO read) give up now, not when
+	// their own ctx ends, so the teardown gets ps.mu promptly.
+	doneAborting := ps.abortHolders()
 	ps.mu.Lock()
+	doneAborting()
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
@@ -3955,7 +4010,11 @@ func markJobsKilledLocked(ps *podState) {
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	ps := m.getPodState(podKey(pod))
+	// Holders stuck on this Pod (a FIFO read) give up now, not when
+	// their own ctx ends, so the teardown gets ps.mu promptly.
+	doneAborting := ps.abortHolders()
 	ps.mu.Lock()
+	doneAborting()
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
@@ -4262,10 +4321,10 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		}
 	} else {
 		ps := m.getPodState(podKey(pod))
-		ps.mu.Lock()
+		lctx, unlock := ps.lock(ctx)
 		ps.pod = pod
-		containerID, err = m.ensureLocked(ctx, ps, pod)
-		ps.mu.Unlock()
+		containerID, err = m.ensureLocked(lctx, ps, pod)
+		unlock()
 		if err != nil {
 			return false, 0, err
 		}
@@ -4418,8 +4477,8 @@ func (m *SandboxManager) RenameBotWorkspace(ctx context.Context, pod model.Pod, 
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
@@ -4526,22 +4585,22 @@ func (m *SandboxManager) statsPass(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, ps := range states {
-		ps.mu.Lock()
+		pctx, unlock := ps.lock(ctx)
 		if ps.containerID == "" && ps.activeTurns == 0 {
-			ps.mu.Unlock()
+			unlock()
 			continue
 		}
 		pod := ps.pod
 		cid := ps.containerID
 		if cid != "" {
-			if insp, err := m.docker.InspectContainer(ctx, cid); err == nil && insp.State.Running {
-				st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
-				ps.mu.Unlock()
+			if insp, err := m.docker.InspectContainer(pctx, cid); err == nil && insp.State.Running {
+				st := m.buildRunningStatusLocked(pctx, ps, pod, insp.ID, insp.Config.Image, true)
+				unlock()
 				m.fireVMStatus(st)
 				continue
 			}
 		}
-		ps.mu.Unlock()
+		unlock()
 	}
 }
 
@@ -4555,16 +4614,16 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, ps := range states {
-		ps.mu.Lock()
+		pctx, unlock := ps.lock(ctx)
 		if ps.containerID == "" {
-			ps.mu.Unlock()
+			unlock()
 			continue
 		}
 		cid := ps.containerID
 		// An encrypted Pod whose crypt helper stopped (gocryptfs crashed or
 		// was killed: the helper's main process exits with it) has a dead
 		// workspace (ENOTCONN): tear both down; the next use boots afresh.
-		if ps.pod.Encrypted && !m.cryptHelperRunning(ctx, ps.pod, cid) {
+		if ps.pod.Encrypted && !m.cryptHelperRunning(pctx, ps.pod, cid) {
 			log.Printf("ratchet [WARN] Pod %q: its encrypted workspace's helper stopped; removing the Pod container (it restarts on next use)", ps.pod.Slug)
 			m.removePodContainersLocked(ctx, ps, ps.pod, cid)
 			ps.containerID = ""
@@ -4574,7 +4633,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			resetStatsLocked(ps)
 			markJobsKilledLocked(ps)
 			m.fireVMStatus(m.reapedStatus(ps.pod))
-			ps.mu.Unlock()
+			unlock()
 			continue
 		}
 		var notices []model.ProcessExitNotice
@@ -4582,7 +4641,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			if job.FinishedAt != nil {
 				continue
 			}
-			exitContent, err := m.readFileRaw(ctx, cid, procsDir+"/"+job.ProcID+".exit")
+			exitContent, err := m.readFileRaw(pctx, cid, procsDir+"/"+job.ProcID+".exit")
 			if err != nil || strings.TrimSpace(exitContent) == "" {
 				continue
 			}
@@ -4591,7 +4650,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			job.ExitCode = &code
 			job.FinishedAt = &now
 			if job.NotifyOnExit {
-				tail, _ := m.readFileRaw(ctx, cid, job.LogPath)
+				tail, _ := m.readFileRaw(pctx, cid, job.LogPath)
 				notices = append(notices, model.ProcessExitNotice{
 					PodID:      job.PodID,
 					PodSlug:    job.PodSlug,
@@ -4605,7 +4664,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 				})
 			}
 		}
-		ps.mu.Unlock()
+		unlock()
 
 		for _, n := range notices {
 			m.fireExit(n)

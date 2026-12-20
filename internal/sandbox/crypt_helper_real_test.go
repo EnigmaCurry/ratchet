@@ -327,12 +327,23 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 	if gone > 3*time.Second {
 		t.Errorf("plaintext gone only %s into the Lock", gone)
 	}
-	rcancel()
-	if err := <-lockDone; err != nil {
-		t.Fatalf("ResetPodVM: %v", err)
+	// The Lock itself must not wait for the stuck reader's own ctx (20s
+	// here): it cancels the Pod's in-flight ps.mu holders (backlog #109).
+	select {
+	case err := <-lockDone:
+		if err != nil {
+			t.Fatalf("ResetPodVM: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Lock still waiting %s in, for the FIFO reader's ctx", time.Since(lockStart).Round(time.Millisecond))
 	}
 	t.Logf("Lock finished in %s", time.Since(lockStart).Round(time.Millisecond))
-	<-readDone
+	select {
+	case <-readDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FIFO reader still running after the Lock")
+	}
+	rcancel()
 	if exists(cname) || exists(hname) {
 		t.Fatalf("after Lock: Pod %v, helper %v", exists(cname), exists(hname))
 	}

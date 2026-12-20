@@ -404,8 +404,8 @@ func (m *SandboxManager) runWorkspaceOp(ctx context.Context, pod model.Pod, payl
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
 	if err != nil {

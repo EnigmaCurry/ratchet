@@ -45,11 +45,10 @@ func (m *SandboxManager) EnsurePodRunning(ctx context.Context, pod model.Pod) (s
 		}
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
-	ps.mu.Unlock()
-	return containerID, err
+	return m.ensureLocked(ctx, ps, pod)
 }
 
 // sshdScript is the zero-root, daemonless in-Pod OpenSSH bootstrap executed via

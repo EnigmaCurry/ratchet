@@ -203,10 +203,10 @@ func (m *SandboxManager) RenderShaderPage(ctx context.Context, pod model.Pod, pa
 	}
 	defer release()
 
-	ps.mu.Lock()
+	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
-	containerID, err := m.ensureLocked(ctx, ps, pod)
-	ps.mu.Unlock()
+	containerID, err := m.ensureLocked(lctx, ps, pod)
+	unlock()
 	if err != nil {
 		return nil, err
 	}

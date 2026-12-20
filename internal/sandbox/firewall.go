@@ -339,8 +339,8 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	prevPod := ps.pod
 	ps.pod = pod
 	defer func() {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -551,6 +553,136 @@ func TestEncryptedLockUnmountsWithoutPodLock(t *testing.T) {
 	if f.has(PodContainerName(pod)) || f.has(PodCryptHelperName(pod)) {
 		t.Fatal("containers left after Lock")
 	}
+}
+
+// TestLockAbortsStuckPodLockHolder (backlog #109): a Lock (ResetPodVM)
+// returns promptly while a ps.mu holder is stuck in the engine (a ReadFile
+// of a FIFO the bot planted, whose exec never ends), instead of when that
+// holder's own ctx expires: the teardown cancels the holder's context
+// before it waits for ps.mu. The encrypted workspace is still unmounted
+// first, and the holder gets an error, never the file.
+func TestLockAbortsStuckPodLockHolder(t *testing.T) {
+	for _, encrypted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("encrypted=%v", encrypted), func(t *testing.T) {
+			var (
+				m   *SandboxManager
+				f   *fakeDocker
+				pod model.Pod
+			)
+			if encrypted {
+				m, f, pod, _ = bootEncryptedPod(t, nil)
+			} else {
+				m, f = newTestManager(t, "", nil)
+				pod = testPod("plain")
+			}
+			ctx := context.Background()
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			f.mu.Lock()
+			f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+				if len(cfg.Cmd) == 2 && cfg.Cmd[0] == "cat" && cfg.Cmd[1] == "/workspace/fifo" {
+					entered <- struct{}{}
+					<-release // the FIFO's writer never comes
+					return true
+				}
+				return false
+			}
+			f.mu.Unlock()
+
+			rctx, rcancel := context.WithTimeout(ctx, 60*time.Second)
+			defer rcancel()
+			readErr := make(chan error, 1)
+			go func() {
+				_, err := m.ReadFile(rctx, pod, "/workspace/fifo", 0, 0)
+				readErr <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ReadFile never reached the FIFO")
+			}
+
+			start := time.Now()
+			done := make(chan error, 1)
+			go func() { done <- m.ResetPodVM(ctx, pod) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("ResetPodVM: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("ResetPodVM still waiting for the stuck ps.mu holder")
+			}
+			t.Logf("Lock with a stuck holder took %s", time.Since(start).Round(time.Millisecond))
+			select {
+			case err := <-readErr:
+				if err == nil {
+					t.Fatal("stuck ReadFile succeeded after the Lock")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("stuck ReadFile never returned")
+			}
+			if encrypted && mountedFake(f, pod) {
+				t.Fatal("workspace still mounted after the Lock")
+			}
+			if f.has(PodContainerName(pod)) || f.has(PodCryptHelperName(pod)) {
+				t.Fatal("containers left after the Lock")
+			}
+			// The abort ends with the teardown: the next holder works.
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatalf("boot after the reset: %v", err)
+			}
+		})
+	}
+}
+
+// TestPodHolderAbortWindow: a holder that takes ps.mu after a teardown
+// started aborting, but before the teardown got ps.mu, is aborted too (it
+// cannot get stuck in the teardown's way); once the teardown holds ps.mu
+// holders get live contexts again; other Pods are never touched.
+func TestPodHolderAbortWindow(t *testing.T) {
+	ps, other := &podState{}, &podState{}
+	ctx, unlock := ps.lock(context.Background())
+	octx, ounlock := other.lock(context.Background())
+	// context.AfterFunc cancels from its own goroutine.
+	aborted := func(ctx context.Context) bool {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-time.After(5 * time.Second):
+			return false
+		}
+	}
+	doneAborting := ps.abortHolders()
+	if !aborted(ctx) {
+		t.Fatal("current holder not aborted")
+	}
+	unlock()
+	ctx, unlock = ps.lock(context.Background())
+	if !aborted(ctx) {
+		t.Fatal("holder that took ps.mu while a teardown waited not aborted")
+	}
+	unlock()
+	ps.mu.Lock() // the teardown
+	doneAborting()
+	ps.mu.Unlock()
+	ctx, unlock = ps.lock(context.Background())
+	time.Sleep(10 * time.Millisecond)
+	if ctx.Err() != nil {
+		t.Fatal("holder after the teardown aborted")
+	}
+	unlock()
+	if ctx.Err() == nil {
+		t.Fatal("holder ctx still live after unlock")
+	}
+	if octx.Err() != nil {
+		t.Fatal("another Pod's holder aborted")
+	}
+	ounlock()
 }
 
 // TestEncryptedDetachTimeoutRemovesHelper: an unmount that hangs is given
