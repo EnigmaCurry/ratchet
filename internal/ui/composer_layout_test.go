@@ -614,7 +614,70 @@ func TestChatTileClipsItsOverflow(t *testing.T) {
 		t.Fatal("styles.css: no .chat-tile:not(.tool-tile) rule")
 	}
 	end := strings.Index(css[i:], "}")
-	if end < 0 || !strings.Contains(css[i:i+end], "overflow: hidden;") {
+	// clip, not hidden: a hidden box can still be scrolled by focus or
+	// scrollIntoView, which would shift the whole chat inside its tile.
+	if end < 0 || !strings.Contains(css[i:i+end], "overflow: clip;") {
 		t.Fatalf("styles.css: chat tiles must clip their overflow:\n%s", css[i:])
+	}
+}
+
+// The slash-command list opens upward inside the chat tile, which clips it: it
+// is fitted to the room above it, as the composer's popovers are, so in a
+// short tile (a chat at the 0.15 bound of a vertical split) it scrolls instead
+// of losing its first entries past the tile's top. The 0.15 tile was checked
+// in headless Firefox; here the call and the fitter's arithmetic are pinned.
+func TestSlashAutocompleteFitsItsTile(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	appJS := rec.Body.String()
+	slice := func(start, end string) string {
+		t.Helper()
+		i := strings.Index(appJS, start)
+		if i < 0 {
+			t.Fatalf("app.js missing %q", start)
+		}
+		j := strings.Index(appJS[i:], end)
+		if j <= 0 {
+			t.Fatalf("app.js missing %q after %q", end, start)
+		}
+		return appJS[i : i+j]
+	}
+	update := slice("function updateSlashAutocomplete(", "function hideSlashAutocomplete(")
+	shown := strings.Index(update, "pop.hidden = false;")
+	fit := strings.Index(update, "fitComposerMenuInTile(pop, tileEl);")
+	if shown < 0 || fit < shown {
+		t.Fatalf("updateSlashAutocomplete must fit the list to its tile after showing it:\n%s", update)
+	}
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for the fitter check")
+	}
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const box = (top, bottom) => ({ getBoundingClientRect: () => ({ top, bottom }) });
+const menu = (bottom, scrollHeight) => ({ style: { maxHeight: "stale" }, scrollHeight, getBoundingClientRect: () => ({ top: bottom - scrollHeight, bottom }) });
+const tile = (top, threadTop) => ({ getBoundingClientRect: () => ({ top }), querySelector: (s) => (s === ".thread-scroll" ? box(threadTop, threadTop + 10) : null) });
+const sb = {};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_FIT, sb);
+// A 111 px tile at y=689 (ratio 0.15 of a vertical split at 800): the list's
+// bottom 6 px above the composer at y=744, thread too short to use.
+let m = menu(744, 110);
+sb.fitComposerMenuInTile(m, tile(689, 720));
+assert.equal(m.style.maxHeight, "53px", "a short tile: the list is capped at the room up to the tile's top");
+// A tall tile: room up to the thread's top, which the list fits.
+m = menu(700, 110);
+sb.fitComposerMenuInTile(m, tile(100, 140));
+assert.equal(m.style.maxHeight, "", "a tall tile: the list keeps its own height");
+// Taller than the room above the thread: capped there.
+m = menu(300, 240);
+sb.fitComposerMenuInTile(m, tile(100, 140));
+assert.equal(m.style.maxHeight, "154px", "capped at the room up to the thread's top");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_FIT="+slice("function fitComposerMenuInTile(", "// Keys inside the"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fitter check failed: %v\n%s", err, out)
 	}
 }

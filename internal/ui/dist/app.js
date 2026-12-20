@@ -10611,7 +10611,8 @@ function toggleComposerMenu(menuCls, btnCls, triggerEl = null) {
   }
 }
 
-// A composer popover opens upward inside its own tile: cap its height at the
+// A composer popover (or the slash-command list) opens upward inside its own
+// tile, which clips its overflow: cap its height at the
 // room between the tile's thread top and the menu's bottom (or, in a tile too
 // short for that, the tile's own top), so it scrolls instead of leaving the tile.
 function fitComposerMenuInTile(menu, tileEl) {
@@ -11101,6 +11102,8 @@ function updateSlashAutocomplete(ta, tileElArg = null) {
   slashAC.tileEl = tileEl;
   pop.innerHTML = renderSlashAutocomplete(items, slashAC.active);
   pop.hidden = false;
+  // The chat tile clips its overflow: fit the list to the room above it.
+  fitComposerMenuInTile(pop, tileEl);
 }
 
 function hideSlashAutocomplete(tileElArg = null) {
