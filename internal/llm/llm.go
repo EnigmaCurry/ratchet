@@ -192,10 +192,18 @@ type requestBody struct {
 	Model           string                 `json:"model"`
 	Messages        []wireChatMessage      `json:"messages"`
 	Stream          bool                   `json:"stream"`
+	StreamOptions   *streamOptions         `json:"stream_options,omitempty"`
 	MaxTokens       int                    `json:"max_tokens"`
 	Temperature     *float64               `json:"temperature,omitempty"`
 	Tools           []model.ToolDefinition `json:"tools,omitempty"`
 	ReasoningEffort string                 `json:"reasoning_effort,omitempty"`
+}
+
+// streamOptions asks an OpenAI-compatible server to end the stream with a
+// usage chunk, so the compactor can see the real prompt size. Servers that
+// ignore it simply send no usage, and the compactor falls back to its estimate.
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 func toWireMessages(msgs []model.ChatMessage) []wireChatMessage {
@@ -324,6 +332,7 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		Model:           modelName,
 		Messages:        toWireMessages(messages),
 		Stream:          true,
+		StreamOptions:   &streamOptions{IncludeUsage: true},
 		MaxTokens:       maxTokens,
 		Temperature:     req.Temperature,
 		Tools:           req.Tools,

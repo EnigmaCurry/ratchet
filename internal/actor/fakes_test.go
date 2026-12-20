@@ -1999,12 +1999,14 @@ type fakeCompactor struct {
 }
 
 func (f *fakeCompactor) EstimateTokens(text string) int { return len(text) / 4 }
-func (f *fakeCompactor) ShouldCompact(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string) bool {
+func (f *fakeCompactor) RecordPromptUsage(botID, checkpointID string, promptTokens int, throughSeq int64) {
+}
+func (f *fakeCompactor) ShouldCompact(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.shouldCompact
 }
-func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
+func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, overhead model.PromptOverhead) (*model.Checkpoint, error) {
 	f.mu.Lock()
 	f.compactCalls++
 	f.mu.Unlock()

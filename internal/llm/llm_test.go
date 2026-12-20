@@ -593,3 +593,54 @@ func TestMultiTenantFairQueueingSFQ(t *testing.T) {
 		}
 	}
 }
+
+func TestCompleteStreamRequestsUsageAndReadsTrailingUsageChunk(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		chunks     []string
+		wantPrompt int
+	}{
+		{
+			name: "trailing usage chunk",
+			chunks: []string{
+				`{"choices":[{"delta":{"content":"hi"}}],"usage":null}`,
+				`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}`,
+				`{"choices":[],"usage":{"prompt_tokens":4321,"completion_tokens":7}}`,
+			},
+			wantPrompt: 4321,
+		},
+		{
+			name: "no usage",
+			chunks: []string{
+				`{"choices":[{"delta":{"content":"hi"}}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+			},
+			wantPrompt: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&gotBody)
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, c := range tc.chunks {
+					_, _ = io.WriteString(w, "data: "+c+"\n\n")
+				}
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			c := NewClient(srv.URL, "", "test-model", 1, 128)
+			resp, err := c.CompleteStream(context.Background(), model.ChatRequest{Priority: model.PriorityUI, Messages: chat("hi")}, nil)
+			if err != nil {
+				t.Fatalf("complete: %v", err)
+			}
+			if resp.Content != "hi" || resp.PromptTokens != tc.wantPrompt {
+				t.Fatalf("content=%q prompt_tokens=%d want %d", resp.Content, resp.PromptTokens, tc.wantPrompt)
+			}
+			so, _ := gotBody["stream_options"].(map[string]any)
+			if so["include_usage"] != true {
+				t.Fatalf("stream_options = %#v, want include_usage=true", gotBody["stream_options"])
+			}
+		})
+	}
+}

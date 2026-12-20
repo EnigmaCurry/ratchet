@@ -636,6 +636,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			})
 			if err == nil {
 				saved = true
+				// The prompt of this call held every transcript row before the reply.
+				if e.deps.Compactor != nil {
+					e.deps.Compactor.RecordPromptUsage(bot.ID, checkpointID(checkpoint), resp.PromptTokens, savedAsst.Seq-1)
+				}
 				// Clear the live streaming buffers before broadcasting the committed
 				// message so a snapshot taken after the assistant message is persisted
 				// never duplicates the committed text in Live.Content / Live.Reasoning.
@@ -984,7 +988,15 @@ func relocateTurnEventsToTail(recent []model.Message, afterSeq int64, ev *model.
 	return reordered
 }
 
-// maybeCompact runs the compactor when the watermark (>=75%) is reached.
+// checkpointID is the ID of cp, or "" when there is none.
+func checkpointID(cp *model.Checkpoint) string {
+	if cp == nil {
+		return ""
+	}
+	return cp.ID
+}
+
+// maybeCompact runs the compactor when the high watermark is reached.
 func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, checkpoint *model.Checkpoint) {
 	if e.deps.Compactor == nil {
 		return
@@ -994,12 +1006,13 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 		afterSeq = checkpoint.CoveredThroughSeq
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
-	if !e.deps.Compactor.ShouldCompact(bot, checkpoint, recent, systemPrefix) {
+	overhead := model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.maxTokens()}
+	if !e.deps.Compactor.ShouldCompact(bot, checkpoint, recent, systemPrefix, overhead) {
 		return
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
 	bot.Model = e.modelFor(bot)
-	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, systemPrefix)
+	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, systemPrefix, overhead)
 	if err != nil {
 		e.recordLog("error", "compaction", pod, bot, "Context compaction failed", err.Error())
 		return

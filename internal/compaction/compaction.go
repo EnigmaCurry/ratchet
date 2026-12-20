@@ -5,6 +5,7 @@ package compaction
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -330,7 +331,32 @@ type Compactor struct {
 	highPct              int
 	lowPct               int
 	defaultContextWindow int
+
+	usageMu sync.Mutex
+	usage   map[string]promptUsage // bot ID -> latest provider-reported prompt size
 }
+
+// promptUsage is the provider-reported prompt size of a bot's latest LLM call.
+type promptUsage struct {
+	checkpointID string // the checkpoint that prompt was built on
+	promptTokens int
+	throughSeq   int64 // transcript rows through this seq were in that prompt
+}
+
+const (
+	// defaultReplyReserve is the reply budget kept out of the window when the
+	// request does not name one (the LLM client's own default max_tokens).
+	defaultReplyReserve = 16384
+	// minTurnsBetweenCompactions is how many new user turns must follow a
+	// checkpoint before the next automatic compaction, unless the prompt would
+	// otherwise no longer fit the window.
+	minTurnsBetweenCompactions = 2
+	// summaryMaxTokens is the size the checkpoint summary is asked to stay under.
+	summaryMaxTokens = 2048
+	// summaryReasoningHeadroom is added to the summary's max_tokens so a
+	// reasoning model's thinking cannot use up the budget before the summary.
+	summaryReasoningHeadroom = 8192
+)
 
 // NewCompactor constructs a Tier 2 compactor.
 func NewCompactor(store model.Store, llm model.LLMClient, highPct, lowPct, defaultContextWindow int) *Compactor {
@@ -340,6 +366,7 @@ func NewCompactor(store model.Store, llm model.LLMClient, highPct, lowPct, defau
 		highPct:              highPct,
 		lowPct:               lowPct,
 		defaultContextWindow: defaultContextWindow,
+		usage:                map[string]promptUsage{},
 	}
 }
 
@@ -351,16 +378,43 @@ func (c *Compactor) EstimateTokens(text string) int {
 	return (len(text) + 3) / 4
 }
 
+// sentToModel reports whether BuildPromptMessages sends a transcript row.
+func sentToModel(m model.Message) bool {
+	return m.EventType != model.EventErrorNotice && m.Role != "system"
+}
+
+// estimateMessage counts what BuildPromptMessages sends for m: nothing for
+// UI-only rows, and no reasoning for assistant rows (it is stripped there).
 func (c *Compactor) estimateMessage(m model.Message) int {
-	n := c.EstimateTokens(m.Content) + c.EstimateTokens(m.ReasoningContent)
+	if !sentToModel(m) {
+		return 0
+	}
+	n := c.EstimateTokens(m.Content)
+	if m.Role != "assistant" {
+		n += c.EstimateTokens(m.ReasoningContent)
+	}
 	for _, tc := range m.ToolCalls {
 		n += c.EstimateTokens(tc.Function.Name) + c.EstimateTokens(tc.Function.Arguments) + toolCallOverhead
 	}
 	return n
 }
 
-func (c *Compactor) estimateTotal(systemPrefix string, checkpoint *model.Checkpoint, recent []model.Message) int {
-	total := c.EstimateTokens(systemPrefix)
+// estimateTools counts the tool schemas as they go on the wire.
+func (c *Compactor) estimateTools(tools []model.ToolDefinition) int {
+	if len(tools) == 0 {
+		return 0
+	}
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return 0
+	}
+	return (len(raw) + 3) / 4
+}
+
+// estimateTotal estimates the prompt a turn sends: the system prefix, the
+// checkpoint summary, the transcript after it, and the tool schemas.
+func (c *Compactor) estimateTotal(systemPrefix string, checkpoint *model.Checkpoint, recent []model.Message, tools []model.ToolDefinition) int {
+	total := c.EstimateTokens(systemPrefix) + c.estimateTools(tools)
 	if checkpoint != nil {
 		total += c.EstimateTokens(checkpoint.SummaryMarkdown) + toolCallOverhead
 	}
@@ -370,18 +424,115 @@ func (c *Compactor) estimateTotal(systemPrefix string, checkpoint *model.Checkpo
 	return total
 }
 
-// ShouldCompact reports whether the estimated context is at/above the high
-// watermark and there is enough history to compact.
-func (c *Compactor) ShouldCompact(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string) bool {
+// RecordPromptUsage remembers the provider-reported prompt size of a bot's
+// latest LLM call. Calls with no usage (promptTokens <= 0) are ignored, so a
+// provider that never reports usage leaves the compactor on its estimate.
+func (c *Compactor) RecordPromptUsage(botID, checkpointID string, promptTokens int, throughSeq int64) {
+	if botID == "" || promptTokens <= 0 {
+		return
+	}
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
+	if c.usage == nil {
+		c.usage = map[string]promptUsage{}
+	}
+	c.usage[botID] = promptUsage{checkpointID: checkpointID, promptTokens: promptTokens, throughSeq: throughSeq}
+}
+
+func (c *Compactor) forgetPromptUsage(botID string) {
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
+	delete(c.usage, botID)
+}
+
+// reportedTotal is the last provider-reported prompt size plus the estimate
+// of the rows added since, or 0 when there is no usable report (none, or one
+// made on a different checkpoint's prompt).
+func (c *Compactor) reportedTotal(botID string, checkpoint *model.Checkpoint, recent []model.Message) int {
+	c.usageMu.Lock()
+	u, ok := c.usage[botID]
+	c.usageMu.Unlock()
+	if !ok {
+		return 0
+	}
+	cpID := ""
+	if checkpoint != nil {
+		cpID = checkpoint.ID
+	}
+	if u.checkpointID != cpID {
+		return 0
+	}
+	total := u.promptTokens
+	for _, m := range recent {
+		if m.Seq > u.throughSeq {
+			total += c.estimateMessage(m)
+		}
+	}
+	return total
+}
+
+// contextWindow is the bot's context window, or the configured default.
+func (c *Compactor) contextWindow(bot model.Bot) int {
+	if bot.ContextWindow > 0 {
+		return bot.ContextWindow
+	}
+	return c.defaultContextWindow
+}
+
+// promptBudget is the part of the window the prompt may use: the window less
+// the reply reserve (the request's max_tokens, or 16384 when unset).
+func (c *Compactor) promptBudget(bot model.Bot, overhead model.PromptOverhead) int {
+	reserve := overhead.MaxTokens
+	if reserve <= 0 {
+		reserve = defaultReplyReserve
+	}
+	budget := c.contextWindow(bot) - reserve
+	if budget < 0 {
+		budget = 0
+	}
+	return budget
+}
+
+// contextUsage is the single measure ShouldCompact derives from: tokens is
+// the larger of the estimate and the provider-reported size (plus rows added
+// since), window is the bot's full context window, and compactAt is the token
+// count at which automatic compaction triggers (highPct of the window less
+// the reply reserve).
+func (c *Compactor) contextUsage(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) (tokens, window, compactAt int) {
+	tokens = c.estimateTotal(systemPrefix, checkpoint, recent, overhead.Tools)
+	if r := c.reportedTotal(bot.ID, checkpoint, recent); r > tokens {
+		tokens = r
+	}
+	return tokens, c.contextWindow(bot), c.promptBudget(bot, overhead) * c.highPct / 100
+}
+
+// userTurnsSince counts user turns that arrived after the checkpoint was made.
+func userTurnsSince(checkpoint *model.Checkpoint, recent []model.Message) int {
+	n := 0
+	for _, m := range recent {
+		if m.Role == "user" && sentToModel(m) && m.CreatedAt.After(checkpoint.CreatedAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// ShouldCompact reports whether the context is at/above the high watermark
+// and there is enough history to compact. After a checkpoint it waits for
+// minTurnsBetweenCompactions new user turns, unless the prompt no longer
+// leaves room for the reply.
+func (c *Compactor) ShouldCompact(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) bool {
 	if len(recent) < 4 {
 		return false
 	}
-	window := bot.ContextWindow
-	if window <= 0 {
-		window = c.defaultContextWindow
+	tokens, _, compactAt := c.contextUsage(bot, checkpoint, recent, systemPrefix, overhead)
+	if tokens < compactAt {
+		return false
 	}
-	threshold := window * c.highPct / 100
-	return c.estimateTotal(systemPrefix, checkpoint, recent) >= threshold
+	if checkpoint != nil && userTurnsSince(checkpoint, recent) < minTurnsBetweenCompactions && tokens < c.promptBudget(bot, overhead) {
+		return false
+	}
+	return true
 }
 
 // BuildPromptMessages assembles a KV-cache-stable prompt: static system prefix,
@@ -526,8 +677,8 @@ func orderToolResultsBeforeInterleaved(msgs []model.Message) []model.Message {
 // Compact folds messages older than the low watermark into a structured
 // checkpoint summary and persists it as the bot's active checkpoint. Returns
 // (nil, nil) when nothing older than the low-watermark tail needs compacting.
-func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
-	return c.compact(ctx, pod, bot, systemPrefix, false)
+func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, overhead model.PromptOverhead) (*model.Checkpoint, error) {
+	return c.compact(ctx, pod, bot, systemPrefix, overhead, false)
 }
 
 // CompactNow runs an explicit operator-triggered compaction ("Compact Now"),
@@ -535,10 +686,10 @@ func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, s
 // into a structured checkpoint even on brief conversations. Returns (nil, nil)
 // when there are no new compactable messages since the active checkpoint.
 func (c *Compactor) CompactNow(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
-	return c.compact(ctx, pod, bot, systemPrefix, true)
+	return c.compact(ctx, pod, bot, systemPrefix, model.PromptOverhead{}, true)
 }
 
-func (c *Compactor) compact(ctx context.Context, _ model.Pod, bot model.Bot, systemPrefix string, manual bool) (*model.Checkpoint, error) {
+func (c *Compactor) compact(ctx context.Context, _ model.Pod, bot model.Bot, systemPrefix string, overhead model.PromptOverhead, manual bool) (*model.Checkpoint, error) {
 	var prev *model.Checkpoint
 	if bot.ActiveCheckpointID != "" && c.store != nil {
 		if cp, err := c.store.GetCheckpoint(ctx, bot.ActiveCheckpointID); err == nil {
@@ -571,14 +722,11 @@ func (c *Compactor) compact(ctx context.Context, _ model.Pod, bot model.Bot, sys
 		split = len(msgs)
 		priority = model.PriorityUI
 	} else {
-		window := bot.ContextWindow
-		if window <= 0 {
-			window = c.defaultContextWindow
-		}
-		target := window * c.lowPct / 100
-		// Reserve roughly half the low watermark for the new summary, half for
-		// the recent tail that stays verbatim.
-		tailBudget := (target - c.EstimateTokens(systemPrefix)) / 2
+		target := c.promptBudget(bot, overhead) * c.lowPct / 100
+		// After the fixed prefix and tool schemas, give about two thirds of the
+		// low watermark to the recent tail that stays verbatim and the rest to
+		// the new summary.
+		tailBudget := (target - c.EstimateTokens(systemPrefix) - c.estimateTools(overhead.Tools)) * 2 / 3
 		if tailBudget < 0 {
 			tailBudget = 0
 		}
@@ -611,6 +759,8 @@ func (c *Compactor) compact(ctx context.Context, _ model.Pod, bot model.Bot, sys
 			return nil, err
 		}
 	}
+	// The last reported prompt size was for the old checkpoint's prompt.
+	c.forgetPromptUsage(bot.ID)
 	return &created, nil
 }
 
@@ -673,36 +823,66 @@ func groupTokens(msgs []model.Message, est func(model.Message) int) int {
 // groups under maxTailTokens, never splitting a tool-call assistant from its
 // tool results, and ensuring the remaining verbatim tail starts on a user turn
 // (so strict alternating user/assistant Jinja templates never see an orphaned
-// assistant message immediately after the system checkpoint).
+// assistant message immediately after the system checkpoint). The latest
+// turn, from its opening user message on, is never folded, even when it is
+// over budget.
 func chooseSplit(msgs []model.Message, maxTailTokens int, est func(model.Message) int) int {
 	groups := buildGroups(msgs, est)
-	split := len(msgs)
+	isUserStart := func(g int) bool {
+		m := msgs[groups[g].start]
+		return m.Role == "user" && m.EventType != model.EventErrorNotice
+	}
 	splitGroup := len(groups)
 	tailTokens := 0
 	for g := len(groups) - 1; g >= 0; g-- {
-		grp := groups[g]
-		if tailTokens+grp.tokens <= maxTailTokens {
-			tailTokens += grp.tokens
-			split = grp.start
-			splitGroup = g
-		} else {
+		if tailTokens+groups[g].tokens > maxTailTokens {
 			break
 		}
+		tailTokens += groups[g].tokens
+		splitGroup = g
 	}
-	if split > 0 {
-		for splitGroup < len(groups) {
-			startMsg := msgs[groups[splitGroup].start]
-			if startMsg.Role == "user" && startMsg.EventType != model.EventErrorNotice {
-				split = groups[splitGroup].start
-				break
+	if splitGroup == 0 {
+		return 0
+	}
+	turn := latestTurnStart(msgs, groups, isUserStart)
+	// Move forward to the first user turn inside the budgeted tail, but never
+	// past the latest turn's opening user message.
+	for g := splitGroup; g < len(groups); g++ {
+		if isUserStart(g) {
+			if turn >= 0 && turn < g {
+				return groups[turn].start
 			}
-			splitGroup++
-			if splitGroup == len(groups) {
-				split = len(msgs)
-			}
+			return groups[g].start
 		}
 	}
-	return split
+	if turn >= 0 {
+		return groups[turn].start
+	}
+	// No user turn after the checkpoint at all: fold everything.
+	return len(msgs)
+}
+
+// latestTurnStart returns the group index of the latest turn's opening user
+// message, or -1 if there is none. Walking back from the end, it skips the
+// turn's final reply (plain assistant messages) and stops at the previous
+// turn's final reply; the earliest user message in between opened the turn
+// (later ones were injected mid-turn at tool boundaries).
+func latestTurnStart(msgs []model.Message, groups []msgGroup, isUserStart func(int) bool) int {
+	isFinalReply := func(g int) bool {
+		m := msgs[groups[g].start]
+		return m.Role == "assistant" && len(m.ToolCalls) == 0
+	}
+	g := len(groups) - 1
+	for g >= 0 && isFinalReply(g) {
+		g--
+	}
+	turn := -1
+	for ; g >= 0 && !isFinalReply(g); g-- {
+		if isUserStart(g) {
+			turn = g
+		}
+	}
+	return turn
 }
 
 func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Checkpoint, msgs []model.Message, priority model.Priority) (string, error) {
@@ -711,6 +891,7 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 	sb.WriteString("Produce a concise structured Markdown summary using EXACTLY these sections:\n\n")
 	sb.WriteString("## Objectives\n\n## Pod Workspace & Infra State\n\n## Decisions & Findings\n\n## Peer Bot Handoffs\n\n## Archive Pointers\n\n")
 	sb.WriteString("Preserve exact paths, SHAs, IPs, hostnames and concrete facts. Do not invent details.\n")
+	sb.WriteString(fmt.Sprintf("Keep the whole summary under %d tokens (about %d words).\n", summaryMaxTokens, summaryMaxTokens*3/4))
 	if prev != nil && prev.SummaryMarkdown != "" {
 		sb.WriteString("\nFold this previous checkpoint summary into the new one:\n\n" + prev.SummaryMarkdown + "\n")
 	}
@@ -740,6 +921,9 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 		UserID:   userID,
 		Model:    bot.Model,
 		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},
+		// The summary is asked to stay under summaryMaxTokens; the headroom
+		// is for a reasoning model's thinking, which shares max_tokens.
+		MaxTokens: summaryMaxTokens + summaryReasoningHeadroom,
 	}
 	var out strings.Builder
 	resp, err := c.llm.CompleteStream(ctx, req, func(d model.StreamDelta) {

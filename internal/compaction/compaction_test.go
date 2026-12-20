@@ -417,6 +417,9 @@ func TestChooseSplitToolCallBoundary(t *testing.T) {
 	}
 }
 
+// noReserve keeps the reply reserve out of tests that use tiny windows.
+var noReserve = model.PromptOverhead{MaxTokens: 1}
+
 func TestShouldCompact(t *testing.T) {
 	c := NewCompactor(nil, nil, 75, 35, 400)
 	bot := model.Bot{ContextWindow: 400}
@@ -426,15 +429,15 @@ func TestShouldCompact(t *testing.T) {
 		{Seq: 3, Role: "user", Content: strings.Repeat("c", 100)},
 		{Seq: 4, Role: "assistant", Content: strings.Repeat("d", 100)},
 	}
-	if c.ShouldCompact(bot, nil, recent, "") {
+	if c.ShouldCompact(bot, nil, recent, "", noReserve) {
 		t.Fatal("should not compact below high watermark")
 	}
 	bigSystem := strings.Repeat("x", 2000) // ~500 tokens
-	if !c.ShouldCompact(bot, nil, recent, bigSystem) {
+	if !c.ShouldCompact(bot, nil, recent, bigSystem, noReserve) {
 		t.Fatal("should compact above high watermark")
 	}
 	// Fewer than 4 recent messages must not compact regardless of size.
-	if c.ShouldCompact(bot, nil, recent[:3], bigSystem) {
+	if c.ShouldCompact(bot, nil, recent[:3], bigSystem, noReserve) {
 		t.Fatal("should not compact with <4 messages")
 	}
 }
@@ -442,10 +445,14 @@ func TestShouldCompact(t *testing.T) {
 func TestCompactFlow(t *testing.T) {
 	store := newFakeStore()
 	for i := 1; i <= 10; i++ {
+		role := "user"
+		if i%2 == 0 {
+			role = "assistant"
+		}
 		store.messages = append(store.messages, model.Message{
 			Seq:     int64(i),
 			BotID:   "b1",
-			Role:    "user",
+			Role:    role,
 			Content: "msg " + strings.Repeat("z", 50),
 		})
 	}
@@ -453,7 +460,7 @@ func TestCompactFlow(t *testing.T) {
 	c := NewCompactor(store, llm, 75, 35, 400)
 
 	bot := model.Bot{ID: "b1", Name: "coder", ContextWindow: 400, Model: "test-model"}
-	cp, err := c.Compact(context.Background(), model.Pod{ID: "p1"}, bot, "system")
+	cp, err := c.Compact(context.Background(), model.Pod{ID: "p1"}, bot, "system", noReserve)
 	if err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
@@ -494,7 +501,7 @@ func TestCompactNowBriefConversation(t *testing.T) {
 	bot := model.Bot{ID: "b1", Name: "ops", ContextWindow: 32768, Model: "test-model"}
 
 	// Automatic watermark Compact does nothing on a tiny 2-message thread.
-	autoCP, err := c.Compact(context.Background(), model.Pod{ID: "p1"}, bot, "system")
+	autoCP, err := c.Compact(context.Background(), model.Pod{ID: "p1"}, bot, "system", noReserve)
 	if err != nil {
 		t.Fatalf("Compact: %v", err)
 	}

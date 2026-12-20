@@ -153,13 +153,26 @@ type BlobSpiller interface {
 	ReadBlob(podID, blobID string, startLine, endLine int) (string, error)
 }
 
-// ContextCompactor implements Tier 2 75% -> 35% watermark compaction and KV-stable prompt assembly.
+// PromptOverhead is what a turn's LLM request carries beside the transcript,
+// which the compactor must count when it compares the prompt with the window.
+type PromptOverhead struct {
+	// Tools are the tool schemas sent with the request.
+	Tools []ToolDefinition
+	// MaxTokens is the reply budget reserved out of the window (0 means 16384).
+	MaxTokens int
+}
+
+// ContextCompactor implements Tier 2 high/low watermark compaction and KV-stable prompt assembly.
 type ContextCompactor interface {
 	EstimateTokens(text string) int
-	ShouldCompact(bot Bot, checkpoint *Checkpoint, recent []Message, systemPrefix string) bool
-	Compact(ctx context.Context, pod Pod, bot Bot, systemPrefix string) (*Checkpoint, error)
+	ShouldCompact(bot Bot, checkpoint *Checkpoint, recent []Message, systemPrefix string, overhead PromptOverhead) bool
+	Compact(ctx context.Context, pod Pod, bot Bot, systemPrefix string, overhead PromptOverhead) (*Checkpoint, error)
 	CompactNow(ctx context.Context, pod Pod, bot Bot, systemPrefix string) (*Checkpoint, error)
 	BuildPromptMessages(systemPrefix string, checkpoint *Checkpoint, recent []Message) []ChatMessage
+	// RecordPromptUsage remembers the provider-reported prompt size of a bot's
+	// latest LLM call, made on checkpointID's prompt and covering transcript
+	// rows through throughSeq. promptTokens <= 0 (no usage reported) is ignored.
+	RecordPromptUsage(botID, checkpointID string, promptTokens int, throughSeq int64)
 }
 
 // EventBroadcaster publishes live SSE events to connected UI subscribers.

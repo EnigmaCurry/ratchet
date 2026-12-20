@@ -138,8 +138,12 @@ func parseSSE(ctx context.Context, body io.Reader, onDelta func(model.StreamDelt
 				resp.FinishReason = *chunk.Choices[0].FinishReason
 			}
 		}
-		if chunk.Usage != nil {
+		// Some servers send a zero usage object on every chunk and the real one
+		// last; never let a later empty object wipe a reported count.
+		if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
 			resp.PromptTokens = chunk.Usage.PromptTokens
+		}
+		if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
 			resp.CompletionTokens = chunk.Usage.CompletionTokens
 		}
 	}
