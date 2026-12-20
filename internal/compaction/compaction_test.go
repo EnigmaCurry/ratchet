@@ -781,6 +781,12 @@ func (f *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName strin
 	return nil, nil
 }
 func (f *fakeStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error { return nil }
+func (f *fakeStore) CreateVaultWithCredential(ctx context.Context, cfg model.VaultConfig, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	return cred, nil
+}
+func (f *fakeStore) CreateVaultForCredential(ctx context.Context, cfg model.VaultConfig, id, wrappedKey, prfSaltB64 string) error {
+	return nil
+}
 func (f *fakeStore) GetVaultConfig(ctx context.Context, user string) (*model.VaultConfig, error) {
 	return nil, nil
 }

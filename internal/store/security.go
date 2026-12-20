@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -51,12 +52,17 @@ func scanWebAuthnCred(sc rowScanner, c *model.WebAuthnCredential) error {
 	return nil
 }
 
-// SaveVaultConfig inserts or updates a user's zero-knowledge Vault public key,
-// PRF salt, and Offline Recovery Key wrapped slot.
-func (s *SQLiteStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error {
+// ErrVaultExists is returned by the Vault-creating methods when the user
+// already has a Vault configuration (e.g. a concurrent first-key enrollment won
+// the race). The existing configuration is left untouched.
+var ErrVaultExists = errors.New("store: vault already initialized")
+
+// normalizeVaultConfig validates cfg and returns the column values for an
+// INSERT into vault_config.
+func normalizeVaultConfig(cfg model.VaultConfig) (model.VaultConfig, any, error) {
 	cfg.User = strings.TrimSpace(cfg.User)
 	if cfg.User == "" || strings.TrimSpace(cfg.PublicKeyB64) == "" || strings.TrimSpace(cfg.PRFSaltB64) == "" {
-		return fmt.Errorf("store: vault_config user, public_key_b64, and prf_salt_b64 are required")
+		return cfg, nil, fmt.Errorf("store: vault_config user, public_key_b64, and prf_salt_b64 are required")
 	}
 	if cfg.CreatedAt.IsZero() {
 		cfg.CreatedAt = nowUTC()
@@ -65,7 +71,20 @@ func (s *SQLiteStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig
 	if cfg.RecoveryRotatedAt != nil && !cfg.RecoveryRotatedAt.IsZero() {
 		rotatedAt = toNanos(*cfg.RecoveryRotatedAt)
 	}
-	_, err := s.db.ExecContext(ctx,
+	return cfg, rotatedAt, nil
+}
+
+// SaveVaultConfig inserts or updates a user's zero-knowledge Vault public key,
+// PRF salt, and Offline Recovery Key wrapped slot. It overwrites an existing
+// configuration, so it must only be used to update a Vault the caller has
+// already loaded (e.g. recovery key rotation); creating a Vault goes through
+// CreateVaultWithCredential or CreateVaultForCredential.
+func (s *SQLiteStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error {
+	cfg, rotatedAt, err := normalizeVaultConfig(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO vault_config (user, public_key_b64, prf_salt_b64, recovery_salt_b64, recovery_wrapped_key, recovery_rotated_at, created_at)
 		 VALUES (?,?,?,?,?,?,?)
 		 ON CONFLICT(user) DO UPDATE SET
@@ -79,6 +98,85 @@ func (s *SQLiteStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig
 		toNanos(cfg.CreatedAt),
 	)
 	return err
+}
+
+// insertNewVaultConfig inserts cfg only if the user has no Vault yet, returning
+// ErrVaultExists (and writing nothing) otherwise.
+func insertNewVaultConfig(ctx context.Context, exe dbExecer, cfg model.VaultConfig) error {
+	cfg, rotatedAt, err := normalizeVaultConfig(cfg)
+	if err != nil {
+		return err
+	}
+	res, err := exe.ExecContext(ctx,
+		`INSERT INTO vault_config (user, public_key_b64, prf_salt_b64, recovery_salt_b64, recovery_wrapped_key, recovery_rotated_at, created_at)
+		 VALUES (?,?,?,?,?,?,?)
+		 ON CONFLICT(user) DO NOTHING`,
+		cfg.User, cfg.PublicKeyB64, cfg.PRFSaltB64,
+		cfg.RecoverySaltB64, cfg.RecoveryWrappedKey, rotatedAt,
+		toNanos(cfg.CreatedAt),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrVaultExists
+	}
+	return nil
+}
+
+// CreateVaultWithCredential atomically creates the user's Vault configuration
+// and stores cred (whose WrappedKey is the new Vault key's first PRF slot). If
+// the user already has a Vault it returns ErrVaultExists and stores neither, so
+// two concurrent first-key enrollments can never overwrite each other's Vault.
+func (s *SQLiteStore) CreateVaultWithCredential(ctx context.Context, cfg model.VaultConfig, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	if strings.TrimSpace(cfg.User) != strings.TrimSpace(cred.User) {
+		return model.WebAuthnCredential{}, fmt.Errorf("store: vault_config and credential belong to different users")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	defer tx.Rollback()
+	if err := insertNewVaultConfig(ctx, tx, cfg); err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	saved, err := insertWebAuthnCredential(ctx, tx, cred)
+	if err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	return saved, nil
+}
+
+// CreateVaultForCredential atomically creates the user's Vault configuration
+// and gives the existing login-only credential id its first PRF Vault slot. It
+// returns ErrVaultExists if the user already has a Vault, or ErrNotFound if the
+// credential is unknown or already Vault-wrapped; in both cases nothing changes.
+func (s *SQLiteStore) CreateVaultForCredential(ctx context.Context, cfg model.VaultConfig, id, wrappedKey, prfSaltB64 string) error {
+	if strings.TrimSpace(wrappedKey) == "" || strings.TrimSpace(prfSaltB64) == "" {
+		return fmt.Errorf("store: wrapped_key and prf_salt_b64 must not be empty")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := insertNewVaultConfig(ctx, tx, cfg); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE webauthn_credentials SET wrapped_key = ?, prf_salt_b64 = ? WHERE id = ? AND user = ? AND wrapped_key = ''`,
+		strings.TrimSpace(wrappedKey), strings.TrimSpace(prfSaltB64), id, strings.TrimSpace(cfg.User),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
 }
 
 // GetVaultConfig returns a user's zero-knowledge Vault configuration, or (nil, nil) if uninitialized.
@@ -149,6 +247,10 @@ func (s *SQLiteStore) AdminResetVault(ctx context.Context, user string) (credsDe
 // credential with an empty WrappedKey is a login-only passkey (can_login); one
 // with a non-empty WrappedKey also serves as a Vault-unlock factor.
 func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	return insertWebAuthnCredential(ctx, s.db, cred)
+}
+
+func insertWebAuthnCredential(ctx context.Context, exe dbExecer, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
 	cred.User = strings.TrimSpace(cred.User)
 	if cred.User == "" {
 		return model.WebAuthnCredential{}, fmt.Errorf("store: webauthn user must not be empty")
@@ -174,7 +276,7 @@ func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.W
 	if cred.LastUsedAt != nil && !cred.LastUsedAt.IsZero() {
 		lastUsed = toNanos(*cred.LastUsedAt)
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := exe.ExecContext(ctx,
 		`INSERT INTO webauthn_credentials (`+webAuthnColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		cred.ID, cred.User, cred.Name, cred.CredentialIDB64,
 		cred.PublicKeyAlg, cred.PublicKeyB64, cred.PRFSaltB64, cred.WrappedKey, canLogin, cred.UserVerification, int64(cred.SignCount),

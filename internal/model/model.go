@@ -1426,6 +1426,11 @@ type Store interface {
 	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error
 	GetVaultConfig(ctx context.Context, user string) (*VaultConfig, error)
 	DeleteVaultConfig(ctx context.Context, user string) error
+	// CreateVaultWithCredential and CreateVaultForCredential create a Vault
+	// atomically with its first PRF slot and fail (changing nothing) if the
+	// user already has one.
+	CreateVaultWithCredential(ctx context.Context, cfg VaultConfig, cred WebAuthnCredential) (WebAuthnCredential, error)
+	CreateVaultForCredential(ctx context.Context, cfg VaultConfig, id, wrappedKey, prfSaltB64 string) error
 	CreateWebAuthnCredential(ctx context.Context, cred WebAuthnCredential) (WebAuthnCredential, error)
 	ListWebAuthnCredentials(ctx context.Context, user string) ([]WebAuthnCredential, error)
 	GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (WebAuthnCredential, error)

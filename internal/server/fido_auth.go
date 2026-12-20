@@ -18,6 +18,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
@@ -524,18 +525,35 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	var recoveryKey string
+	var saved model.WebAuthnCredential
+	stored := false
 	if setupVault && strings.TrimSpace(req.PRFOutput) != "" {
-		wrapped, rk, verr := s.initVaultForCredential(r.Context(), userID, cred, req.PRFOutput)
-		if verr == nil {
-			cred.WrappedKey = wrapped
-			recoveryKey = rk
+		if cfg, wrapped, rk, verr := newFirstVaultSlot(userID, cred, req.PRFOutput); verr == nil {
+			withSlot := cred
+			withSlot.WrappedKey = wrapped
+			// Vault and passkey are stored in one transaction that fails if a
+			// concurrent enrollment created the Vault first; then this passkey
+			// is stored login-only instead of overwriting that Vault.
+			sv, cerr := s.deps.Store.CreateVaultWithCredential(r.Context(), cfg, withSlot)
+			switch {
+			case cerr == nil:
+				saved, recoveryKey, stored = sv, rk, true
+			case errors.Is(cerr, store.ErrVaultExists):
+				setupVault = false
+			default:
+				writeError(w, http.StatusBadRequest, cerr.Error())
+				return
+			}
 		}
 	}
 
-	saved, err := s.deps.Store.CreateWebAuthnCredential(r.Context(), cred)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	if !stored {
+		var err error
+		saved, err = s.deps.Store.CreateWebAuthnCredential(r.Context(), cred)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if consumedTok.Purpose == "bootstrap" {
 		// The first admin exists: every other bootstrap token (one is minted
@@ -635,14 +653,9 @@ func (s *Server) handleAuthVaultActivate(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	wrapped, recoveryKey, err := s.initVaultForCredential(r.Context(), user, stored, req.PRFOutput)
+	recoveryKey, err := s.initVaultForCredential(r.Context(), user, stored, req.PRFOutput)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := s.deps.Store.UpdateWebAuthnCredentialSlot(r.Context(), stored.ID, wrapped, stored.UserVerification); err != nil {
-		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
-		s.writeStoreError(w, err)
+		s.writeInitVaultError(w, err)
 		return
 	}
 	_ = s.deps.Store.UpdateWebAuthnCredentialUsage(r.Context(), stored.ID, newCount, time.Now().UTC())

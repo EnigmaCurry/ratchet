@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
@@ -435,9 +436,17 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 	}
 
 	if newVaultCfg != nil {
-		if err := s.deps.Store.SaveVaultConfig(ctx, *newVaultCfg); err != nil {
-			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, err
+		// Create the Vault and its first slot in one transaction that fails if
+		// a concurrent enrollment already created a Vault, so the winner's
+		// vault_config (and recovery key) is never overwritten.
+		saved, err := s.deps.Store.CreateVaultWithCredential(ctx, *newVaultCfg, cred)
+		if errors.Is(err, store.ErrVaultExists) {
+			return model.WebAuthnCredential{}, "", http.StatusConflict, errVaultCreatedConcurrently
 		}
+		if err != nil {
+			return model.WebAuthnCredential{}, "", http.StatusBadRequest, err
+		}
+		return saved, oneTimeRecovery, http.StatusCreated, nil
 	}
 	saved, err := s.deps.Store.CreateWebAuthnCredential(ctx, cred)
 	if err != nil {
@@ -445,6 +454,10 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 	}
 	return saved, oneTimeRecovery, http.StatusCreated, nil
 }
+
+// errVaultCreatedConcurrently is returned when a first-key Vault
+// initialization lost a race with another enrollment that created the Vault.
+var errVaultCreatedConcurrently = errors.New("the Vault was just set up by another key enrollment; verify a Vault key and add this key as a backup")
 
 // errEnrollStepUpRequired is returned when a new key would be added to an
 // account that already has login passkeys without a step-up grant.
@@ -518,26 +531,51 @@ func newVaultKeypair(user, prfSaltB64 string) (vaultPriv []byte, cfg model.Vault
 	}, rk, nil
 }
 
-// initVaultForCredential creates the Vault for user (which must not have one
-// yet) with cred as its first PRF unlock slot: it saves the vault config and
-// returns the credential's wrapped key and the one-time recovery key.
-func (s *Server) initVaultForCredential(ctx context.Context, user string, cred model.WebAuthnCredential, prfOutputB64 string) (wrappedKey, recoveryKey string, err error) {
-	if strings.TrimSpace(prfOutputB64) == "" {
-		return "", "", errors.New("security key did not return a WebAuthn PRF output")
-	}
+// newFirstVaultSlot generates a new Vault for user and wraps its private key
+// under cred's PRF output, returning the vault config to store, cred's wrapped
+// key and the one-time recovery key. Nothing is stored.
+func newFirstVaultSlot(user string, cred model.WebAuthnCredential, prfOutputB64 string) (cfg model.VaultConfig, wrappedKey, recoveryKey string, err error) {
 	priv, cfg, rk, err := newVaultKeypair(user, cred.PRFSaltB64)
 	if err != nil {
-		return "", "", err
+		return model.VaultConfig{}, "", "", err
 	}
 	defer vault.ZeroBytes(priv)
 	wrapped, err := vault.WrapVaultKeyWithPRF(priv, user, cred.CredentialIDB64, prfOutputB64)
 	if err != nil {
-		return "", "", err
+		return model.VaultConfig{}, "", "", err
 	}
-	if err := s.deps.Store.SaveVaultConfig(ctx, cfg); err != nil {
-		return "", "", err
+	return cfg, wrapped, rk, nil
+}
+
+// initVaultForCredential creates the Vault for user with the existing
+// login-only credential cred as its first PRF unlock slot, atomically: the
+// vault config and the credential's wrapped key are stored in one transaction
+// that fails with store.ErrVaultExists (changing nothing) if the user already
+// has a Vault. It returns the one-time recovery key.
+func (s *Server) initVaultForCredential(ctx context.Context, user string, cred model.WebAuthnCredential, prfOutputB64 string) (recoveryKey string, err error) {
+	if strings.TrimSpace(prfOutputB64) == "" {
+		return "", errors.New("security key did not return a WebAuthn PRF output")
 	}
-	return wrapped, rk, nil
+	cfg, wrapped, rk, err := newFirstVaultSlot(user, cred, prfOutputB64)
+	if err != nil {
+		return "", err
+	}
+	if err := s.deps.Store.CreateVaultForCredential(ctx, cfg, cred.ID, wrapped, cred.PRFSaltB64); err != nil {
+		return "", err
+	}
+	return rk, nil
+}
+
+// writeInitVaultError reports an initVaultForCredential failure.
+func (s *Server) writeInitVaultError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrVaultExists):
+		writeError(w, http.StatusConflict, errVaultCreatedConcurrently.Error())
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusConflict, "this key already unlocks the Vault")
+	default:
+		writeError(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.Request) {
@@ -1188,12 +1226,12 @@ func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var wrapped, recoveryKey string
+	var recoveryKey string
 	if vcfg == nil {
 		cred.PRFSaltB64 = ch.prfSaltB64
-		wrapped, recoveryKey, err = s.initVaultForCredential(r.Context(), user, cred, req.PRFOutput)
+		recoveryKey, err = s.initVaultForCredential(r.Context(), user, cred, req.PRFOutput)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			s.writeInitVaultError(w, err)
 			return
 		}
 	} else {
@@ -1207,19 +1245,16 @@ func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusForbidden, "step-up authorization expired; verify a Vault key or your offline recovery key")
 			return
 		}
-		wrapped, err = vault.WrapVaultKeyWithPRF(priv, user, cred.CredentialIDB64, req.PRFOutput)
+		wrapped, err := vault.WrapVaultKeyWithPRF(priv, user, cred.CredentialIDB64, req.PRFOutput)
 		vault.ZeroBytes(priv)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-	if err := s.deps.Store.EnableWebAuthnCredentialVault(r.Context(), cred.ID, user, wrapped, ch.prfSaltB64); err != nil {
-		if vcfg == nil {
-			_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
+		if err := s.deps.Store.EnableWebAuthnCredentialVault(r.Context(), cred.ID, user, wrapped, ch.prfSaltB64); err != nil {
+			s.writeStoreError(w, err)
+			return
 		}
-		s.writeStoreError(w, err)
-		return
 	}
 	_ = s.deps.Store.UpdateWebAuthnCredentialUsage(r.Context(), cred.ID, newCount, time.Now().UTC())
 	resp := map[string]any{"ok": true}
