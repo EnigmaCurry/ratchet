@@ -71,6 +71,9 @@ type Engine struct {
 	liveMu  sync.RWMutex
 	liveSeq uint64
 	live    map[string]*liveBotEntry
+	// bootSeq is liveSeq's starting value: above every seq the previous daemon
+	// process handed out and below every seq this one will. See BootSeq.
+	bootSeq uint64
 
 	// reqMu serializes concurrent deliver() admissions for the same
 	// (botID, requestID) pair so duplicate retries never race AppendMessage.
@@ -103,13 +106,15 @@ type liveBotEntry struct {
 
 // NewEngine builds an Engine from its dependencies.
 func NewEngine(deps Deps) *Engine {
+	bootSeq := initialLiveSeq(time.Now())
 	return &Engine{
 		deps:                deps,
 		running:             make(map[string]bool),
 		cancels:             make(map[string]context.CancelFunc),
 		baseCtx:             context.Background(),
 		live:                make(map[string]*liveBotEntry),
-		liveSeq:             initialLiveSeq(time.Now()),
+		liveSeq:             bootSeq,
+		bootSeq:             bootSeq,
 		inFlightReqs:        make(map[string]chan struct{}),
 		promotableAdmitting: make(map[string]bool),
 		taskMetaStarted:     make(map[string]bool),
@@ -938,6 +943,17 @@ func (e *Engine) wake(botID string) {
 
 	e.wg.Add(1)
 	go e.runActorLoop(botID)
+}
+
+// BootSeq is the seq to report with a bot's durable (SQLite) state when the
+// actor has no live entry for it, i.e. it has not changed state since this
+// daemon started. It beats any seq a browser kept from the previous process,
+// so the durable state (for instance a thinking or compacting bot that
+// healBotTransientState reset to sleeping at boot) replaces the frozen one,
+// and it loses to every live seq of this process, so it never overrides a
+// newer bot_state.
+func (e *Engine) BootSeq() uint64 {
+	return e.bootSeq
 }
 
 // LiveState returns the current in-memory live state for botID. The second

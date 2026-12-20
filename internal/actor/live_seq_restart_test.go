@@ -86,3 +86,53 @@ func TestLiveSeqStaysMonotonicAcrossEngineRestart(t *testing.T) {
 		t.Fatalf("last bot_state = %q, want sleeping", last.State)
 	}
 }
+
+// A bot caught mid-turn or mid-compaction by a daemon restart is healed to
+// sleeping in SQLite at boot and has no live entry in the new Engine. What the
+// server then reports for it (durable state + BootSeq, see the server's
+// applyBotLiveState) must beat the seq a browser kept from before the restart,
+// or the page keeps showing "Compacting"/"Thinking" until a full reload.
+func TestHealedTransientStateBeatsPreRestartSeq(t *testing.T) {
+	for _, transient := range []string{model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting} {
+		t.Run(transient, func(t *testing.T) {
+			env, ctx := newTestEnv(t)
+			pod := env.addPod("pod-webapp", "webapp")
+			bot := env.addBot("bot-coder", pod.ID, "coder")
+
+			// The old process's last word to the browser: a busy state.
+			env.engine.setState(ctx, pod.ID, bot.ID, transient, "")
+			before, ok := env.engine.LiveState(bot.ID)
+			if !ok || before.State != transient || before.Seq == 0 {
+				t.Fatalf("pre-restart live state = %+v (ok=%v)", before, ok)
+			}
+
+			// Restart: a fresh Engine on the same store heals the bot at Start.
+			restarted := NewEngine(env.engine.deps)
+			rctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if err := restarted.Start(rctx); err != nil {
+				t.Fatalf("Start restarted engine: %v", err)
+			}
+
+			b, err := env.store.GetBot(rctx, bot.ID)
+			if err != nil {
+				t.Fatalf("GetBot: %v", err)
+			}
+			if b.State != model.BotStateSleeping {
+				t.Fatalf("healed durable state = %q, want sleeping", b.State)
+			}
+			if _, ok := restarted.LiveState(bot.ID); ok {
+				t.Fatal("restarted engine unexpectedly has a live entry; this test covers the no-live-entry report")
+			}
+			if got := restarted.BootSeq(); got <= before.Seq {
+				t.Fatalf("restarted BootSeq %d <= pre-restart seq %d; the browser would drop the healed sleeping state", got, before.Seq)
+			}
+
+			// Every live seq of the new process still beats its boot seq.
+			restarted.setState(rctx, pod.ID, bot.ID, model.BotStateThinking, "")
+			if ls, _ := restarted.LiveState(bot.ID); ls.Seq <= restarted.BootSeq() {
+				t.Fatalf("live seq %d <= boot seq %d", ls.Seq, restarted.BootSeq())
+			}
+		})
+	}
+}

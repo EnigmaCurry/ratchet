@@ -46,6 +46,8 @@ type ActorService interface {
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
 	LiveState(botID string) (model.BotLiveState, bool)
+	// BootSeq is the state seq for a bot with no live state since boot.
+	BootSeq() uint64
 	RecoverPodInterruptedTurns(ctx context.Context, podID string)
 	// Bot tasks (Slice 4).
 	CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error)
@@ -979,6 +981,11 @@ func (s *Server) applyBotLiveState(b *model.Bot) {
 	}
 	ls, ok := s.deps.Actor.LiveState(b.ID)
 	if !ok {
+		// No state change since this daemon started: the durable state is
+		// current, and it must carry a seq that beats the previous process's
+		// (a browser drops a lower or missing seq), or a bot healed from
+		// thinking/compacting at boot stays frozen in an open page.
+		b.StateSeq = s.deps.Actor.BootSeq()
 		return
 	}
 	if ls.State != "" {
@@ -2900,7 +2907,7 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 		} else {
 			// Fallback so a reload always gets a canonical live state block even
 			// before the actor has run its first turn since daemon boot.
-			live = &model.BotLiveState{BotID: bot.ID, PodID: bot.PodID, State: bot.State, CurrentActivity: bot.CurrentActivity}
+			live = &model.BotLiveState{BotID: bot.ID, PodID: bot.PodID, State: bot.State, CurrentActivity: bot.CurrentActivity, Seq: s.deps.Actor.BootSeq()}
 		}
 	}
 

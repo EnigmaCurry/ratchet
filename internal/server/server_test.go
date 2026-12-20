@@ -57,6 +57,7 @@ type fakeActor struct {
 	lastWebhook   string
 	stopped       map[string]bool
 	live          map[string]model.BotLiveState
+	bootSeq       uint64
 	recoveredPods []string
 }
 
@@ -170,6 +171,8 @@ func (f *fakeActor) LiveState(botID string) (model.BotLiveState, bool) {
 	ls, ok := f.live[botID]
 	return ls, ok
 }
+
+func (f *fakeActor) BootSeq() uint64 { return f.bootSeq }
 
 func (f *fakeActor) RecoverPodInterruptedTurns(_ context.Context, podID string) {
 	f.mu.Lock()
@@ -486,8 +489,9 @@ func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
 	}
 
 	// 5. Fallback: with no actor live state, a canonical live block is still
-	// returned from the durable bot record.
+	// returned from the durable bot record, carrying the engine's boot seq.
 	fa.live = nil
+	fa.bootSeq = 1_800_000_000_000_000
 	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID+"/messages", nil)
 	authHdr(req)
 	rec = httptest.NewRecorder()
@@ -497,6 +501,36 @@ func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
 	if threadFallback.Live == nil || threadFallback.Live.State != model.BotStateSleeping ||
 		threadFallback.Live.BotID != bot.ID || threadFallback.Live.PodID != pod.ID {
 		t.Fatalf("unexpected fallback live block: %+v", threadFallback.Live)
+	}
+	if threadFallback.Live.Seq != fa.bootSeq {
+		t.Fatalf("fallback live block seq = %d, want boot seq %d", threadFallback.Live.Seq, fa.bootSeq)
+	}
+
+	// 6. A bot with no live state since boot (e.g. healed from thinking or
+	// compacting to sleeping at daemon start) reports its durable state with
+	// the boot seq, never seq 0: a browser that kept a seq from the previous
+	// process drops seq 0 and would show the old busy state forever.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	pods = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods: %v", err)
+	}
+	if got := pods[0].Bots[0]; got.State != model.BotStateSleeping || got.StateSeq != fa.bootSeq {
+		t.Fatalf("no-live-entry pod bot: state=%q state_seq=%d, want sleeping/%d", got.State, got.StateSeq, fa.bootSeq)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID, nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	gotSingle = model.Bot{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotSingle); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if gotSingle.State != model.BotStateSleeping || gotSingle.StateSeq != fa.bootSeq {
+		t.Fatalf("no-live-entry bot: state=%q state_seq=%d, want sleeping/%d", gotSingle.State, gotSingle.StateSeq, fa.bootSeq)
 	}
 }
 
