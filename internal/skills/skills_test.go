@@ -345,6 +345,12 @@ func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, er
 	f.pods[pod.ID] = pod
 	return pod, nil
 }
+func (f *fakeStore) SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (model.Pod, error) {
+	p := f.pods[podID]
+	p.SandboxImage, p.SandboxImageSetBy = image, setBy
+	f.pods[podID] = p
+	return p, nil
+}
 func (f *fakeStore) DeletePod(ctx context.Context, id string) error         { return nil }
 func (f *fakeStore) IsPodPrivilegedActive(podID string) bool                { return false }
 func (f *fakeStore) ReorderPods(ctx context.Context, podIDs []string) error { return nil }

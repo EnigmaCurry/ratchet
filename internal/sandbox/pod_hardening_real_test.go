@@ -202,7 +202,7 @@ func TestPodHardeningForgedLabelNotReusedOnPodmanReal(t *testing.T) {
 	t.Cleanup(func() { _ = exec.Command("podman", "rmi", "-f", forged).Run() })
 
 	slug := "bl101f-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	pod := model.Pod{ID: "pod-" + slug, Slug: slug, SandboxImage: forged, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
+	pod := model.Pod{ID: "pod-" + slug, Slug: slug, SandboxImage: forged, SandboxImageSetBy: "u-admin", EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
 	var m *SandboxManager
 	t.Cleanup(func() {
 		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()

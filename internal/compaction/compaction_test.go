@@ -600,6 +600,9 @@ func (f *fakeStore) ListPods(ctx context.Context) ([]model.Pod, error) { return 
 func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
 	return pod, nil
 }
+func (f *fakeStore) SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (model.Pod, error) {
+	return model.Pod{ID: podID, SandboxImage: image, SandboxImageSetBy: setBy}, nil
+}
 func (f *fakeStore) DeletePod(ctx context.Context, id string) error         { return nil }
 func (f *fakeStore) IsPodPrivilegedActive(podID string) bool                { return false }
 func (f *fakeStore) ReorderPods(ctx context.Context, podIDs []string) error { return nil }

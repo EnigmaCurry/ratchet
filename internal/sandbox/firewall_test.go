@@ -635,6 +635,8 @@ func TestFirewallSidecarRunsOperatorImageNotPodImage(t *testing.T) {
 			const tenantImg = "evil/tenant:latest"
 			pod := testPod("tenant")
 			pod.SandboxImage = tenantImg
+			pod.SandboxImageSetBy = "u-admin"
+			pod.SandboxImageSetBy = "u-admin" // approved; the sidecar still ignores it
 			pod.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
 			fd.mu.Lock()
 			fd.images[tenantImg] = true
@@ -744,6 +746,7 @@ func TestFirewallSidecarPullsOperatorImageWhenAbsent(t *testing.T) {
 	const tenantImg = "evil/tenant:latest"
 	pod := testPod("pull")
 	pod.SandboxImage = tenantImg
+	pod.SandboxImageSetBy = "u-admin"
 	fd.mu.Lock()
 	delete(fd.images, "ratchet-sandbox:admin")
 	fd.images[tenantImg] = true

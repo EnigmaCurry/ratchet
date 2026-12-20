@@ -464,6 +464,23 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	cname := PodContainerName(pod)
 	fwName := PodFirewallContainerName(pod)
 
+	// A custom base image no admin set or approved is never pulled, built on
+	// or run, whatever the API allowed or the database says. A container
+	// already running from it (started before the rule) is torn down.
+	if m.podImageQuarantined(pod) {
+		_ = m.docker.RemoveContainer(ctx, cname, true)
+		if ps.containerID != "" {
+			_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
+		}
+		ps.containerID = ""
+		m.removePodFirewallLocked(ctx, ps, pod)
+		m.clearRunningPod(pod)
+		ps.idleSince = nil
+		resetStatsLocked(ps)
+		m.fireVMStatus(m.reapedStatus(pod))
+		return "", model.ErrPodImageNotApproved
+	}
+
 	// Encrypted Pods are refused on Podman: their container would hand
 	// uid 1000 SYS_ADMIN. On a positive Podman identification any container
 	// already up is torn down too, before the DEK is read; the volume is
@@ -2963,6 +2980,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 		ContainerID:   cid,
 		Image:         image,
 	}
+	st.ImageQuarantined = m.podImageQuarantined(pod)
 
 	userProcs := 0
 	var procs []model.ProcessInfo
@@ -3086,6 +3104,7 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 		CPULimit:         m.effectiveCPULimit(pod),
 		MemoryLimitMB:    memMB,
 		MemoryLimitBytes: uint64(podMemoryBytes(memMB)),
+		ImageQuarantined: m.podImageQuarantined(pod),
 	}
 	m.applyLockMeta(pod, &st)
 	return st
@@ -3433,6 +3452,15 @@ func (m *SandboxManager) podBaseSandboxImage(pod model.Pod) string {
 	return "ratchet-sandbox:latest"
 }
 
+// podImageQuarantined reports whether pod names a custom base image (not the
+// operator's) that no admin set or approved. Such a Pod must not start.
+func (m *SandboxManager) podImageQuarantined(pod model.Pod) bool {
+	if m.podBaseSandboxImage(pod) == m.operatorSandboxImage() {
+		return false
+	}
+	return strings.TrimSpace(pod.SandboxImageSetBy) == ""
+}
+
 // sandboxImage returns the effective container image for pod (the derived
 // PodCustomImageName when ExtraPackages are configured, otherwise the base
 // sandbox image).
@@ -3537,6 +3565,9 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 		return "", nil
 	}
 
+	if m.podImageQuarantined(pod) {
+		return "", model.ErrPodImageNotApproved
+	}
 	baseImage, err := validateBaseSandboxImage(m.podBaseSandboxImage(pod))
 	if err != nil {
 		return "", err
@@ -4659,4 +4690,10 @@ func lineRange(content string, startLine, endLine int) string {
 		fmt.Fprintf(&sb, "%d: %s", i, lines[i-1])
 	}
 	return sb.String()
+}
+
+// ValidateBaseSandboxImage checks that raw is a plain OCI image reference fit
+// to be a Pod's base sandbox image, and returns it trimmed.
+func ValidateBaseSandboxImage(raw string) (string, error) {
+	return validateBaseSandboxImage(raw)
 }

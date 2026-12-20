@@ -29,6 +29,11 @@ var ErrPodLocked = errors.New("pod workspace is locked")
 // could not be identified and might be Podman.
 var ErrEncryptedPodsUnavailable = errors.New("encrypted pods are unavailable on this container engine")
 
+// ErrPodImageNotApproved is returned when a Pod names a custom sandbox image
+// that no admin has set or approved: the Pod refuses to start until an admin
+// approves the image or the owner resets it to the server default.
+var ErrPodImageNotApproved = errors.New("custom sandbox image awaiting admin approval")
+
 // ErrTerminalNotRunning is returned when attaching to a Pod's tmux terminal is
 // requested while no web terminal session is running (and never boots a
 // sleeping container or creates a new session).
@@ -326,7 +331,9 @@ type Pod struct {
 	Slug                    string            `json:"slug"`
 	DisplayName             string            `json:"display_name"`
 	CreatedBy               string            `json:"created_by"`
-	SandboxImage            string            `json:"sandbox_image"`
+	SandboxImage            string            `json:"sandbox_image"`                  // "" = the server default (RATCHET_SANDBOX_IMAGE)
+	SandboxImageSetBy       string            `json:"-"`                              // admin user id that set or approved a custom SandboxImage; "" = not approved
+	SandboxImageStatus      string            `json:"sandbox_image_status,omitempty"` // runtime derived: SandboxImageStatus* for the API/UI
 	ExtraPackages           []string          `json:"extra_packages,omitempty"`
 	EgressPolicy            *PodEgressPolicy  `json:"egress_policy,omitempty"`
 	Env                     map[string]string `json:"env"`
@@ -347,6 +354,45 @@ type Pod struct {
 	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
 	SortOrder               int               `json:"sort_order"`
 	CreatedAt               time.Time         `json:"created_at"`
+}
+
+// Sandbox image trust states reported as Pod.SandboxImageStatus.
+const (
+	SandboxImageStatusDefault     = "default"     // the server default image
+	SandboxImageStatusApproved    = "approved"    // a custom image set or approved by an admin
+	SandboxImageStatusQuarantined = "quarantined" // a custom image no admin approved: the Pod will not start
+)
+
+// DefaultSandboxImage is the operator image used when RATCHET_SANDBOX_IMAGE
+// is unset.
+const DefaultSandboxImage = "ratchet-sandbox:latest"
+
+// IsDefaultSandboxImage reports whether img means "use the server default":
+// empty, or the same as the operator image.
+func IsDefaultSandboxImage(img, operatorImage string) bool {
+	img = strings.TrimSpace(img)
+	if img == "" {
+		return true
+	}
+	op := strings.TrimSpace(operatorImage)
+	if op == "" {
+		op = DefaultSandboxImage
+	}
+	return img == op
+}
+
+// SandboxImageStatusFor classifies p's sandbox image against the operator
+// image. A custom image is trusted only when an admin set or approved it
+// (SandboxImageSetBy); approval is a point-in-time act and is not undone if
+// that admin is later demoted.
+func (p Pod) SandboxImageStatusFor(operatorImage string) string {
+	if IsDefaultSandboxImage(p.SandboxImage, operatorImage) {
+		return SandboxImageStatusDefault
+	}
+	if strings.TrimSpace(p.SandboxImageSetBy) != "" {
+		return SandboxImageStatusApproved
+	}
+	return SandboxImageStatusQuarantined
 }
 
 // Bot represents an event-driven agent inside a Pod with one lifelong thread.
@@ -802,7 +848,8 @@ type PodVMStatus struct {
 	IdleSince        *time.Time    `json:"idle_since,omitempty"`
 	// Error, when set, says why the Pod cannot boot (e.g. an encrypted Pod
 	// on Podman); the Pod's state and data are otherwise unchanged.
-	Error string `json:"error,omitempty"`
+	Error            string `json:"error,omitempty"`
+	ImageQuarantined bool   `json:"image_quarantined,omitempty"` // custom sandbox image awaiting admin approval: the Pod will not start
 }
 
 // PodVolumeUsage reports how much disk a Pod's persistent /workspace volume
@@ -1302,6 +1349,7 @@ type Store interface {
 	ListPodsForUser(ctx context.Context, userID string) ([]Pod, error)
 	CountPodsByOwner(ctx context.Context, ownerUserID string) (int, error)
 	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
+	SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (Pod, error)
 	DeletePod(ctx context.Context, id string) error
 	IsPodPrivilegedActive(podID string) bool
 	ReorderPods(ctx context.Context, podIDs []string) error

@@ -193,7 +193,9 @@ func TestFirewallSidecarIgnoresTenantImageOnPodmanReal(t *testing.T) {
 	pod := model.Pod{
 		ID: "pod-" + slug, Slug: slug,
 		SandboxImage: tenantImg,
-		EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeStandard},
+		// An admin approved it: the sidecar must still ignore it.
+		SandboxImageSetBy: "u-admin",
+		EgressPolicy:      &model.PodEgressPolicy{Mode: model.EgressModeStandard},
 	}
 	var m *SandboxManager
 	t.Cleanup(func() {

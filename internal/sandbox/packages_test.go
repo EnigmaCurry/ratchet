@@ -355,11 +355,12 @@ func TestSandboxManagerBuildPodImageAndEnsureAutoRebuild(t *testing.T) {
 	// 4. ensureLocked auto-rebuilds missing PodCustomImageName on 404 (and pulls missing baseImage,
 	//    NEVER calling PullImage on ratchet-pod-img-*).
 	autoPod := model.Pod{
-		ID:            "pod-auto-2",
-		OwnerUserID:   "u-alice",
-		Slug:          "autopod",
-		SandboxImage:  "custom-base:24.04", // not yet in fd.images!
-		ExtraPackages: []string{"ripgrep", "sqlite3"},
+		ID:                "pod-auto-2",
+		OwnerUserID:       "u-alice",
+		Slug:              "autopod",
+		SandboxImage:      "custom-base:24.04", // not yet in fd.images!
+		SandboxImageSetBy: "u-admin",
+		ExtraPackages:     []string{"ripgrep", "sqlite3"},
 	}
 	autoTag := PodCustomImageName(autoPod)
 	if err := mgr.EnsurePodResources(ctx, autoPod); err != nil {

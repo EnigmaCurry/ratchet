@@ -224,6 +224,9 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/admin/users/{id}", s.withAdmin(s.handleAdminUpdateUser))
 	authed.HandleFunc("DELETE /api/admin/users/{id}/sessions", s.withAdmin(s.handleAdminRevokeUserSessions))
 	authed.HandleFunc("POST /api/admin/users/{id}/recovery-link", s.withAdmin(s.handleAdminCreateRecoveryLink))
+	authed.HandleFunc("GET /api/admin/sandbox-images", s.withAdmin(s.handleAdminListSandboxImages))
+	authed.HandleFunc("PUT /api/admin/pods/{podID}/sandbox-image", s.withAdmin(s.handleAdminSetPodSandboxImage))
+	authed.HandleFunc("POST /api/admin/pods/{podID}/sandbox-image/approve", s.withAdmin(s.handleAdminApprovePodSandboxImage))
 	authed.HandleFunc("GET /api/admin/invites", s.withAdmin(s.handleAdminListInvites))
 	authed.HandleFunc("POST /api/admin/invites", s.withAdmin(s.handleAdminCreateInvite))
 	authed.HandleFunc("DELETE /api/admin/invites/{id}", s.withAdmin(s.handleAdminDeleteInvite))
@@ -264,6 +267,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}", s.withPodAccess(model.PodRoleViewer, s.handleGetPod))
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
 	authed.HandleFunc("PUT /api/pods/{podID}/firewall", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodFirewall))
+	authed.HandleFunc("POST /api/pods/{podID}/sandbox-image/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodSandboxImage))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
 	authed.HandleFunc("GET /api/pods/{podID}/preview", s.handleGetPodPreview)
@@ -898,6 +902,7 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 		var err error
 		st, err = s.deps.Sandbox.PodStatus(ctx, pod)
 		if err == nil {
+			st.ImageQuarantined = st.ImageQuarantined || pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
 			s.overlayVaultLockState(pod, &st)
 			return st
 		}
@@ -909,6 +914,7 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 		ContainerName: sandbox.PodContainerName(pod),
 		Image:         pod.SandboxImage,
 	}
+	st.ImageQuarantined = pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
 	s.overlayVaultLockState(pod, &st)
 	return st
 }
@@ -1032,6 +1038,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		vm := s.podVMStatus(r.Context(), p)
 		locked := s.isPodLocked(p)
 		p.Locked = vm.Locked
+		s.decoratePodSandboxImage(&p)
 		bots := []model.Bot{}
 		if !locked {
 			bots, err = s.deps.Store.ListBotsByPod(r.Context(), p.ID)
@@ -1324,9 +1331,15 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 	req.ID = uuid.NewString()
 	req.OwnerUserID = u.ID
 	req.CreatedBy = u.ID
-	if strings.TrimSpace(req.SandboxImage) == "" {
-		req.SandboxImage = s.deps.Cfg.SandboxImage
+	// "" stores "use the server default", so the Pod follows later changes
+	// to RATCHET_SANDBOX_IMAGE; only admins may name another image.
+	req.SandboxImage, req.SandboxImageSetBy = "", ""
+	img, setBy, status, msg := s.resolveSandboxImageRequest(u, body.Pod.SandboxImage, "", "")
+	if status != 0 {
+		writeError(w, status, msg)
+		return
 	}
+	req.SandboxImage, req.SandboxImageSetBy = img, setBy
 	if req.IdleReapSeconds <= 0 {
 		req.IdleReapSeconds = s.deps.Cfg.DefaultIdleReapS
 	}
@@ -1421,6 +1434,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.UnlockPodWithDEK(created, initialDEK)
 		created.Locked = false
 	}
+	s.decoratePodSandboxImage(&created)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -1451,6 +1465,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
+	s.decoratePodSandboxImage(&pod)
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
 		Pod:        pod,
 		MemberRole: s.resolvePodMemberRole(r.Context(), pod, u),
@@ -1539,9 +1554,12 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.DisplayName) == "" {
 		req.DisplayName = req.Slug
 	}
-	if strings.TrimSpace(req.SandboxImage) == "" {
-		req.SandboxImage = existing.SandboxImage
+	img, setBy, status, msg := s.resolveSandboxImageRequest(u, body.Pod.SandboxImage, existing.SandboxImage, existing.SandboxImageSetBy)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
 	}
+	req.SandboxImage, req.SandboxImageSetBy = img, setBy
 	if req.IdleReapSeconds <= 0 {
 		req.IdleReapSeconds = existing.IdleReapSeconds
 	}
@@ -1581,6 +1599,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 	}
 	updated.Locked = s.isPodLocked(updated)
+	s.decoratePodSandboxImage(&updated)
+	if !updated.Locked {
+		s.applyPodSandboxImageChange(r.Context(), existing, updated)
+	}
 	if updated.SpeechEnabled != existing.SpeechEnabled {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -4613,6 +4635,10 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	if errors.Is(err, model.ErrPodImageNotApproved) {
+		writeError(w, http.StatusConflict, msgSandboxImageAwaiting)
 		return
 	}
 	msg := err.Error()

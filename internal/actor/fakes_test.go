@@ -171,6 +171,14 @@ func (s *fakeStore) UpdatePod(ctx context.Context, p model.Pod) (model.Pod, erro
 	s.pods[p.ID] = p
 	return p, nil
 }
+func (s *fakeStore) SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (model.Pod, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pods[podID]
+	p.SandboxImage, p.SandboxImageSetBy = image, setBy
+	s.pods[podID] = p
+	return p, nil
+}
 func (s *fakeStore) DeletePod(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

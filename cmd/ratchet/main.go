@@ -103,6 +103,20 @@ func main() {
 		log.Printf("ratchet: moved %d bot(s) from the old %d-token default context window to %d", n, store.LegacyDefaultContextWindow, cfg.DefaultContextTokens)
 	}
 
+	// Custom sandbox images are admin-only: default rows move to "" (follow
+	// RATCHET_SANDBOX_IMAGE), admin-owned custom images are recorded as set by
+	// their owner, and non-admins' custom images are quarantined (once).
+	imgMig, err := st.MigrateSandboxImages(context.Background(), cfg.SandboxImage)
+	if err != nil {
+		log.Fatalf("ratchet: migrate pod sandbox images: %v", err)
+	}
+	if imgMig.Defaulted > 0 || imgMig.Approved > 0 || len(imgMig.Quarantined) > 0 {
+		log.Printf("ratchet: pod sandbox images: %d moved to the server default, %d admin-owned custom image(s) kept, %d custom image(s) quarantined until an admin approves them", imgMig.Defaulted, imgMig.Approved, len(imgMig.Quarantined))
+	}
+	for _, q := range imgMig.Quarantined {
+		log.Printf("ratchet [WARN] pod %s (%s): custom sandbox image %q quarantined: awaiting admin approval", q.PodSlug, q.PodID, q.SandboxImage)
+	}
+
 	vt := vault.New()
 	sb, err := sandbox.NewManager(cfg)
 	if err != nil {
@@ -164,6 +178,31 @@ func main() {
 		return cerr == nil && ok
 	})
 	logBuf := actor.NewLogBuffer(200, hub)
+	for _, q := range imgMig.Quarantined {
+		logBuf.Record(model.LogEntry{
+			Level:   "warn",
+			Source:  "sandbox",
+			PodID:   q.PodID,
+			PodSlug: q.PodSlug,
+			Message: "Custom sandbox image quarantined",
+			Details: fmt.Sprintf("Image %q was set by a non-admin; the Pod will not start until an admin approves it or the owner resets it to the server default.", q.SandboxImage),
+		})
+	}
+	// Stop any container still running from a quarantined image (one started
+	// before images became admin-only); the sandbox refuses to boot it again.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		pods, perr := st.ListPods(ctx)
+		if perr != nil {
+			return
+		}
+		for _, p := range pods {
+			if p.SandboxImageStatusFor(cfg.SandboxImage) == model.SandboxImageStatusQuarantined {
+				_ = sb.ResetPodVM(ctx, p)
+			}
+		}
+	}()
 
 	transcriber := transcribe.NewClient(cfg.STTBaseURL, cfg.STTAPIKey, cfg.STTModel, cfg.STTLanguage, cfg.STTTranscriptMode, nil)
 	phononClient := tts.NewClient(cfg.TTSBaseURL, cfg.TTSAPIKey, cfg.TTSDefaultVoice, nil)

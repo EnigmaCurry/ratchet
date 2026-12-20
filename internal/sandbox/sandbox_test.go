@@ -1698,6 +1698,7 @@ func TestEnsurePodResourcesPullsImage(t *testing.T) {
 	m, f := newTestManager(t, "", nil)
 	pod := testPod("infra")
 	pod.SandboxImage = "custom:latest"
+	pod.SandboxImageSetBy = "u-admin"
 	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
 		t.Fatalf("EnsurePodResources: %v", err)
 	}
