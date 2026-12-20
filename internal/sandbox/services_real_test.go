@@ -477,13 +477,13 @@ command = "while true; do sleep 0.2; done"
 	var xl execLog
 	base := cliExec(rt)
 	execsOf := func(cid string, from, to time.Time) []execRec { return xl.execs(from, to, onCtr(cid)) }
-	// A request's time must be its own execs', after waiting at most for A's
-	// execs that ran before its first one (the Pod's lock, held by the
-	// supervision loop). Execs the loop runs once the request's own are under
-	// way do not count, so they cannot hide a stall; anything else beyond the
-	// slack is one.
+	// A request's time must be its own execs', after waiting at most, if it
+	// takes the Pod's lock (locks), for A's execs that ran before its first
+	// one (the lock held by the supervision loop). One that takes no lock
+	// waits on nothing. Execs the loop runs otherwise do not count, so they
+	// cannot hide a stall; anything else beyond the slack is one.
 	const stallSlack = time.Second
-	assertNoStall := func(what, tag string, start, end time.Time) {
+	assertNoStall := func(what, tag string, locks bool, start, end time.Time) {
 		t.Helper()
 		own := xl.execs(start, end, withTag(tag))
 		first := end
@@ -491,6 +491,9 @@ command = "while true; do sleep 0.2; done"
 			if r.start.Before(first) {
 				first = r.start
 			}
+		}
+		if !locks {
+			first = start // takes no lock: waits on nothing
 		}
 		cover := own
 		for _, r := range execsOf(ctrA, start, first) {
@@ -610,7 +613,7 @@ touch /workspace/burst`); code != 0 {
 	}) {
 		t.Fatalf("logs on a FIFO: no refusing tail among %+v", rs)
 	}
-	assertNoStall("logs on a FIFO", "logs", start, end)
+	assertNoStall("logs on a FIFO", "logs", false, start, end)
 
 	// The services file replaced by a FIFO, then by a symlink to one: reload
 	// refuses it quickly and changes nothing.
@@ -631,7 +634,7 @@ touch /workspace/burst`); code != 0 {
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("reload with %q: %v", trap, err)
 		}
-		assertNoStall(fmt.Sprintf("reload with %q", trap), tag, start, end)
+		assertNoStall(fmt.Sprintf("reload with %q", trap), tag, true, start, end)
 	}
 	if s := status(podA, "chatty"); s.State != podsvc.StateRunning {
 		t.Fatalf("chatty after bad reloads: %+v", s)
@@ -901,13 +904,13 @@ restart = "no"
 	readErrs := map[string]int{}
 	for i := 0; i < 20; i++ {
 		// nil (read, or absent), refused before the read, refused after it,
-		// or the read itself failed (the file gone between check and open:
-		// dd's own message comes first).
+		// or the read itself failed (the file removed between check and
+		// open: dd's own message comes first).
 		if _, _, err := runtime.readConfig(fctx, ctr); err != nil {
 			msg := err.Error()
 			switch {
 			case msg == "not a regular file", msg == "changed while it was read", msg == "read failed",
-				strings.HasPrefix(msg, "dd: failed to open "):
+				strings.HasPrefix(msg, "dd: failed to open ") && strings.HasSuffix(msg, ": No such file or directory"):
 				readErrs[msg]++
 			default:
 				t.Fatalf("readConfig while flipping: %v", err)
