@@ -195,3 +195,12 @@ export function planPodServicesFromList(pods, opts = {}) {
 export function ownerNeedsFullServices(snap, owner) {
   return Boolean(owner && snap && !snap.full && !snap.locked);
 }
+
+// The view a shader_view tool step declared, from its result text (the tool
+// writes "View: <name>" on a line of its own), or "" when there is none (a
+// failed call, a removal, or a step still running).
+export function shaderViewStepView(toolName, resultText, status = "done") {
+  if (toolName !== "shader_view" || status !== "done") return "";
+  const m = /^View: ([a-z0-9][a-z0-9_-]{0,31})$/m.exec(str(resultText));
+  return m ? m[1] : "";
+}

@@ -47,7 +47,7 @@ func TestWebviewTilesVM(t *testing.T) {
 
 	// Wiring the VM below cannot reach.
 	for _, want := range []string{
-		`import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices } from "/podservices.js";`,
+		`import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices, shaderViewStepView } from "/podservices.js";`,
 		"case \"pod_services\":\n      handlePodServicesEvent(ev);",
 		"  syncPreviewTiles();\n  syncPodViewDots();",
 		"reconcileWebviewTileEl(tileEl, leaf, pod);",

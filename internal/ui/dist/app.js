@@ -38,6 +38,7 @@ import {
   tileSplitDragRatio,
   chatOnlyTileTree,
   findWebviewTileLeaf,
+  isValidViewName,
   missingViewNames,
   restoreViewTiles,
   restoreViewsPlacement,
@@ -66,7 +67,7 @@ import {
   neighborTileId,
   tileShortcutOf,
 } from "/tile-workspaces.js";
-import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices } from "/podservices.js";
+import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices, shaderViewStepView } from "/podservices.js";
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 
@@ -6973,6 +6974,7 @@ function toolIcon(name) {
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
   if (n === "show_preview") return "🌐";
+  if (n === "shader_view") return "🎨";
   if (/read/.test(n)) return "📄";
   if (/write|edit/.test(n)) return "✏️";
   if (/search/.test(n)) return "🔎";
@@ -7146,6 +7148,8 @@ function buildPairedSteps(steps, opts = {}) {
           entry.previewWidth = Number(rawArgs.width) > 0 ? Math.round(Number(rawArgs.width)) : 0;
           entry.previewHeight = Number(rawArgs.height) > 0 ? Math.round(Number(rawArgs.height)) : 0;
           entry.previewZoom = rawArgs.zoom !== undefined && rawArgs.zoom !== null ? String(rawArgs.zoom) : "";
+        } else if (name === "shader_view") {
+          entry.shaderView = shaderViewStepView(name, resultText, status);
         }
         entries.push(entry);
       }
@@ -7198,6 +7202,8 @@ function renderPairedStepHeader(e) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" data-anchor="${escAttr(e.anchor || "")}" title="Open in File Viewer">Open</button>`;
   } else if (e.toolName === "show_preview" && e.previewPort > 0 && isAnyPodPreviewEnabled()) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="pod-preview-open-step" data-port="${e.previewPort}" data-path="${escAttr(e.previewPath || "/")}" data-mode="${escAttr(e.previewMode || "")}" data-preset="${escAttr(e.previewPreset || "")}" data-width="${e.previewWidth || 0}" data-height="${e.previewHeight || 0}" data-zoom="${escAttr(e.previewZoom || "")}" title="Open in Pod Preview">Open</button>`;
+  } else if (e.toolName === "shader_view" && e.shaderView && podPreviewIframeAllowed()) {
+    openBtn = `<button type="button" class="btn small ghost step-open" data-action="shader-view-open-step" data-view="${escAttr(e.shaderView)}" title="Open the live view in a Webview tile">Open</button>`;
   }
   return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${openBtn}${status}</div>`;
 }
@@ -10118,8 +10124,25 @@ function podViewsOpenNowhere(podId) {
   return missingViewNames(others, podId, missing);
 }
 
-function restorePodViews(podId) {
-  const names = missingPodViewNames(podId);
+// A shader_view step's Open: the view's Webview tile, focused if the shown
+// workspace has one, else added beside the focused tile as "Restore views"
+// adds one (the tile itself says when the view is not there yet, or not the
+// viewer's to see).
+function openPodViewTile(podId, viewName) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || !isValidViewName(viewName)) return;
+  const leaf = findWebviewTileLeaf(state.tileRoot, podId, viewName);
+  if (leaf) {
+    if (state.tileCollapsed) showNarrowTile(leaf.id);
+    else focusTile(leaf.id);
+    return;
+  }
+  restorePodViews(podId, [viewName]);
+}
+
+function restorePodViews(podId, only = null) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const names = only ? (pod && !isPodLocked(pod) ? missingViewNames(state.tileRoot, podId, only) : []) : missingPodViewNames(podId);
   if (!names.length) return [];
   const root = state.tileRoot;
   const anchor = findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || collectTileLeaves(root)[0] || null;
@@ -32807,6 +32830,12 @@ document.addEventListener("click", (e) => {
         zoom: el.dataset.zoom || "",
         anchorTileId: (tileEl && tileEl.dataset && tileEl.dataset.tileId) || "",
       });
+      break;
+    }
+    case "shader-view-open-step": {
+      const tileEl = typeof el.closest === "function" ? el.closest(".chat-tile") : null;
+      const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
+      if (pod) openPodViewTile(pod.id, el.dataset.view || "");
       break;
     }
     case "pod-preview-toggle-bookmarks":

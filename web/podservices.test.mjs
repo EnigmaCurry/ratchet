@@ -205,3 +205,15 @@ test("planPodServicesFromList seeds from services_summary and falls back to GET"
   assert.deepEqual(S.planPodServicesFromList([{ id: "x" }, { id: "y" }]).fetch, ["x", "y"]);
   assert.deepEqual(S.planPodServicesFromList(null), { seed: [], fetch: [] });
 });
+
+test("shader_view steps name the view their Open button shows", () => {
+  const ok = 'Live view "shader-wave" shows /workspace/w.frag ...\nView: shader-wave\nService: ratchet-shader-view (loopback port 47615): running';
+  assert.equal(S.shaderViewStepView("shader_view", ok), "shader-wave");
+  assert.equal(S.shaderViewStepView("shader_view", ok, "failed"), "");
+  assert.equal(S.shaderViewStepView("shader_view", ok, "running"), "");
+  assert.equal(S.shaderViewStepView("show_preview", ok), "");
+  assert.equal(S.shaderViewStepView("shader_view", 'Removed view "shader-wave" from /workspace/etc/services.toml'), "");
+  assert.equal(S.shaderViewStepView("shader_view", "View: Bad Name"), "");
+  assert.equal(S.shaderViewStepView("shader_view", "error: View: shader-x is not here"), "", "only a line of its own");
+  assert.equal(S.shaderViewStepView("shader_view", null), "");
+});
