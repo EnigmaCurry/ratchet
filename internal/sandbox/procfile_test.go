@@ -14,7 +14,7 @@ import (
 )
 
 func isProcFileExec(cfg ExecConfig, suffix string) bool {
-	return len(cfg.Cmd) >= 7 && cfg.Cmd[0] == "sh" && strings.HasPrefix(cfg.Cmd[2], "# ratchet-procfile") && strings.HasSuffix(cfg.Cmd[5], suffix)
+	return len(cfg.Cmd) == 11 && cfg.Cmd[0] == "/usr/bin/env" && strings.Contains(cfg.Cmd[6], "# ratchet-procfile") && strings.HasSuffix(cfg.Cmd[9], suffix)
 }
 
 // captureLog sends the standard logger to a buffer for the test.
@@ -330,5 +330,27 @@ func TestProcWarnLimiter(t *testing.T) {
 	}
 	if !strings.Contains(logs(), `Pod "p": background job file /f treated as missing: x`) {
 		t.Fatalf("log: %s", logs())
+	}
+}
+
+// TestReadProcFileSentinel: the content is what precedes the exec's sentinel
+// line, even with no final newline of its own; a script that exits 0 without
+// running (no sentinel) reads as missing, logged.
+func TestReadProcFileSentinel(t *testing.T) {
+	logs := captureLog(t)
+	m, f, pod, ps := bootPodWithJob(t, false)
+	cid := ps.containerID
+	f.setFS(procsDir+"/p1.exit", "7")
+	if content, ok, err := m.readProcFile(context.Background(), pod.Slug, cid, procsDir+"/p1.exit", procFileExitMax, false); err != nil || !ok || content != "7" {
+		t.Fatalf("no final newline: %q, %v, %v", content, ok, err)
+	}
+	f.mu.Lock()
+	f.rootExecSkip = true
+	f.mu.Unlock()
+	if content, ok, err := m.readProcFile(context.Background(), pod.Slug, cid, procsDir+"/p1.exit", procFileExitMax, false); err != nil || ok || content != "" {
+		t.Fatalf("skipped script: %q, %v, %v; want missing", content, ok, err)
+	}
+	if !strings.Contains(logs(), "exits 0 without running") {
+		t.Fatalf("no warning; log:\n%s", logs())
 	}
 }

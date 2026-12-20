@@ -69,7 +69,7 @@ if [ "$mode" = tail ]; then
   sz=$(stat -c %s -- "$f" 2>/dev/null) || exit 1
   [ "$sz" -gt "$n" ] 2>/dev/null && off=$((sz - n))
 fi
-exec timeout -s KILL ` + strconv.Itoa(procFileKillAfter) + ` dd if="$f" iflag=nofollow,nonblock,skip_bytes,count_bytes skip="$off" count="$n" bs=65536 status=none`
+timeout -s KILL ` + strconv.Itoa(procFileKillAfter) + ` dd if="$f" iflag=nofollow,nonblock,skip_bytes,count_bytes skip="$off" count="$n" bs=65536 status=none`
 
 // capBuffer keeps at most max bytes; past that it records the overflow and
 // calls cut (which ends the exec).
@@ -96,6 +96,33 @@ func (c *capBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// procFileExec is the exec of one procFileScript read: a userShellExec (as
+// the sandbox user from /, `/usr/bin/env -i` with a fixed PATH and HOME), so
+// neither the Pod's Env nor the image's ENV nor the container's default PATH
+// (it starts with the bot's own ~/.local/bin) can put a planted sh, timeout,
+// stat or dd in its place: one that never ends would hold ps.mu for
+// monitorPodTimeout on every pass. Its stdout is the file's content followed
+// by the exec's sentinel line (procFileContent).
+func procFileExec(mode, path string, maxBytes int) ExecConfig {
+	ec := userShellExec(procFileScript, mode, path, strconv.Itoa(maxBytes))
+	ec.AttachStdout = true
+	ec.AttachStderr = true
+	return ec
+}
+
+// procFileContent returns the file's content from the stdout of the
+// procFileExec ec that exited 0: what precedes its sentinel line, which the
+// EXIT trap prints right after dd's output (so it ends stdout). ok is false
+// without it: the script did not run (a variable such as
+// LD_TRACE_LOADED_OBJECTS in the image's ENV makes the shell exit 0 at once).
+func procFileContent(ec ExecConfig, stdout []byte) (string, bool) {
+	s, ok := strings.CutSuffix(string(stdout), ec.rootSentinel+"\n")
+	if !ok || ec.rootSentinel == "" {
+		return "", false
+	}
+	return s, true
+}
+
 // readProcFile reads at most maxBytes of the proc file at path in container
 // cid (its end if tail), bounded as described above. ok is false when the
 // file is missing, or unreadable for any reason a bot could cause (then it
@@ -111,19 +138,16 @@ func (m *SandboxManager) readProcFile(ctx context.Context, pod, cid, path string
 	}
 	rctx, cancel := context.WithTimeout(ctx, procFileReadTimeout)
 	defer cancel()
-	execID, err := m.docker.CreateExec(rctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", procFileScript, "sh", mode, path, strconv.Itoa(maxBytes)},
-	})
+	ec := procFileExec(mode, path, maxBytes)
+	execID, err := m.docker.CreateExec(rctx, cid, ec)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
 		return "", false, err
 	}
-	stdout := &capBuffer{max: maxBytes, cut: cancel}
+	// Room for the content and the sentinel line after it.
+	stdout := &capBuffer{max: maxBytes + len(ec.rootSentinel) + 1, cut: cancel}
 	stderr := &capBuffer{max: 4 << 10}
 	code, err := m.docker.StartExecStream(rctx, execID, nil, stdout, stderr)
 	switch {
@@ -140,7 +164,16 @@ func (m *SandboxManager) readProcFile(ctx context.Context, pod, cid, path string
 	}
 	switch code {
 	case 0:
-		return string(stdout.buf), true, nil
+		content, ran := procFileContent(ec, stdout.buf)
+		switch {
+		case !ran:
+			m.procWarn.warn(pod, "", "background job files are unreadable: the read script exits 0 without running (does the sandbox image set LD_TRACE_LOADED_OBJECTS?)")
+			return "", false, nil
+		case len(content) > maxBytes:
+			m.procWarn.warn(pod, path, "it gave more than "+strconv.Itoa(maxBytes)+" bytes")
+			return "", false, nil
+		}
+		return content, true, nil
 	case 1:
 		return "", false, nil
 	case 3:

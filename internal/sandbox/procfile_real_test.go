@@ -165,6 +165,102 @@ func TestProcFilesTamperedOnPodmanReal(t *testing.T) {
 	}
 }
 
+// TestProcFilePlantedToolsOnPodmanReal (backlog #111, review F1): a bot
+// plants sh, timeout, dd and stat in ~/.local/bin, which leads the
+// container's default PATH; they never end when run the way procFileScript
+// runs them (and pass through otherwise, so the bot's own commands work). readProcFile runs the image's own
+// /bin/sh with PATH=/usr/bin:/bin, so monitorPass stays fast (far under
+// monitorPodTimeout) and real reads still work. Skipped under -short or
+// without Podman.
+func TestProcFilePlantedToolsOnPodmanReal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real Podman test skipped with -short")
+	}
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skip("needs podman")
+	}
+	img := capsTestImage(t)
+	sock := startTestPodmanService(t)
+
+	slug := "bl111t-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	pod := model.Pod{ID: "pod-" + slug, Slug: slug, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
+	var m *SandboxManager
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
+		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+		if m != nil {
+			m.docker.transport.CloseIdleConnections()
+		}
+	})
+	mgr, err := NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(img, "localhost/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = mgr
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	notices := make(chan model.ProcessExitNotice, 8)
+	m.SetExitCallback(func(n model.ProcessExitNotice) { notices <- n })
+
+	res, err := m.RunBash(ctx, model.BashRequest{Pod: pod, BotID: "b", WaitSeconds: 30, Command: `set -e
+d="$HOME/.local/bin"; mkdir -p "$d"
+for t in sh timeout dd stat; do
+  printf '#!/bin/bash\ncase "$*" in *ratchet-procfile*|"-s KILL "*|*iflag=nofollow*|"-c %%s "*) exec /bin/sleep 1000;; esac\nexec /usr/bin/%s "$@"\n' "$t" > "$d/$t"
+  chmod +x "$d/$t"
+done
+command -v sh timeout dd stat`})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("plant: %+v %v", res, err)
+	}
+	// The planted tools lead the container's PATH (as the reviewer's probe
+	// found), so a relative sh would run them.
+	for _, tool := range []string{"sh", "timeout", "dd", "stat"} {
+		if !strings.Contains(res.Output, "/workspace/home/.local/bin/"+tool) {
+			t.Fatalf("planted %s does not lead PATH:\n%s", tool, res.Output)
+		}
+	}
+
+	bg, err := m.RunBash(ctx, model.BashRequest{Pod: pod, BotID: "b", Command: "sleep 2; echo planted-ok; exit 4", Background: true, NotifyOnExit: true})
+	if err != nil || !bg.Backgrounded {
+		t.Fatalf("background: %+v %v", bg, err)
+	}
+	var got *model.ProcessExitNotice
+	var slowest time.Duration
+	passes := 0
+	for deadline := time.Now().Add(30 * time.Second); got == nil && time.Now().Before(deadline); {
+		start := time.Now()
+		m.monitorPass(ctx)
+		took := time.Since(start)
+		passes++
+		if took > slowest {
+			slowest = took
+		}
+		if took > 2*time.Second {
+			t.Fatalf("monitorPass took %s with planted tools", took)
+		}
+		select {
+		case n := <-notices:
+			got = &n
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	t.Logf("%d monitorPass runs, slowest %s", passes, slowest.Round(time.Millisecond))
+	if got == nil || got.ExitCode != 4 || got.TailOutput != "planted-ok\n" {
+		dbg, derr := m.RunBash(ctx, model.BashRequest{Pod: pod, BotID: "b", WaitSeconds: 10, Command: "ls -la " + procsDir + "; head -c 300 " + procsDir + "/*; ps auxww | head -30"})
+		t.Fatalf("exit notice = %+v\n%+v %v", got, dbg, derr)
+	}
+	lctx, lcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer lcancel()
+	start := time.Now()
+	logs, err := m.ManageProcess(lctx, pod, "logs", bg.ProcID, 10)
+	if err != nil || strings.TrimSpace(logs) != "planted-ok" {
+		t.Fatalf("logs = %q, %v", logs, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("logs took %s", d)
+	}
+}
+
 // TestProcFileScriptFailsSafeWithoutGNUTools: in an image whose dd lacks
 // iflag=nofollow,nonblock (busybox), the script refuses (exit 3) instead of
 // reading the file some unbounded way.

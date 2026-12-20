@@ -1096,7 +1096,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
 		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
 	}
-	if len(ex.cfg.Cmd) >= 3 && ex.cfg.Cmd[0] == "sh" && f.shHandler != nil {
+	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || isProcFileExec(ex.cfg, "")) && f.shHandler != nil {
 		if so, se, c, ok := f.shHandler(ex.cfg); ok {
 			stdout, stderr, code = so, se, c
 		}
@@ -1379,7 +1379,7 @@ var fakeRootSentinelRe = regexp.MustCompile(rootSentinelPrefix + `[0-9a-f]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
-	if strings.HasPrefix(script, "# ratchet-procfile") && len(cmd) >= 7 {
+	if strings.Contains(script, "# ratchet-procfile") && len(cmd) >= 7 {
 		return f.runProcFile(cmd[4], cmd[5], cmd[6])
 	}
 	if strings.Contains(script, cryptmountScript) {
