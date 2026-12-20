@@ -270,7 +270,8 @@
         slug,
         display_name: pd.name || slug,
         created_by: world.me.user,
-        sandbox_image: "ratchet-sandbox:latest",
+        sandbox_image: "",
+        sandbox_image_status: "default",
         extra_packages: Array.isArray(pd.extra_packages) ? pd.extra_packages.slice() : [],
         egress_policy: pd.egress_policy ? JSON.parse(JSON.stringify(pd.egress_policy)) : undefined,
         env: {},
@@ -587,6 +588,13 @@
       const p = findPod(s[1]);
       if (!p) return json(404, { error: "pod not found" });
       const b = body && typeof body === "object" ? body : {};
+      // Only admins may choose a sandbox image (the demo user is not one):
+      // "" keeps it, "default" resets it, anything else is refused.
+      const reqImage = typeof b.sandbox_image === "string" ? b.sandbox_image.trim() : "";
+      const resetImage = reqImage === "default" || reqImage === "ratchet-sandbox:latest";
+      if (reqImage && !resetImage && reqImage !== p.sandbox_image) {
+        return json(403, { error: "only admins may choose a custom sandbox image" });
+      }
       if (b.egress_policy !== undefined && b.egress_policy !== null) {
         if (p.locked) return json(423, { error: "Pod workspace is locked" });
         const pol = b.egress_policy;
@@ -611,7 +619,10 @@
         p.env = b.env && typeof b.env === "object" ? { ...b.env } : {};
       }
       if (typeof b.display_name === "string" && b.display_name.trim()) p.display_name = b.display_name.trim();
-      if (typeof b.sandbox_image === "string" && b.sandbox_image.trim()) p.sandbox_image = b.sandbox_image.trim();
+      if (resetImage) {
+        p.sandbox_image = "";
+        p.sandbox_image_status = "default";
+      }
       if (typeof b.idle_reap_seconds === "number" && b.idle_reap_seconds > 0) p.idle_reap_seconds = b.idle_reap_seconds;
       if (typeof b.cpu_limit === "number") p.cpu_limit = b.cpu_limit;
       if (typeof b.memory_limit_mb === "number") p.memory_limit_mb = b.memory_limit_mb;

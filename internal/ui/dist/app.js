@@ -69,6 +69,7 @@ import {
 } from "/tile-workspaces.js";
 import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices, shaderViewStepView } from "/podservices.js";
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
+import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -14118,7 +14119,7 @@ function openPodModal(existing, opts = {}) {
       </div>
       <div data-pane="runtime" ${activeTab === "runtime" ? "" : "hidden"}>
         <div class="field-row">
-          ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
+          ${renderSandboxImageField(p, { admin: isAdmin(), isNew }, field)}
           ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
         </div>
         <div class="field-row">
@@ -14621,6 +14622,8 @@ async function loadPodVMPane(podId, root) {
     const isLocked = vm.state === "locked" || vm.locked;
     const tableBody = isLocked
       ? `<tr><td colspan="10"><div class="pod-top-sleep">${POD_LOCKED_EMOJI} Encrypted workspace is locked — volume key is not in Control Plane RAM.</div></td></tr>`
+      : vm.image_quarantined
+        ? `<tr><td colspan="10"><div class="pod-top-sleep" data-sandbox-image-status="quarantined">⚠ ${esc(SANDBOX_IMAGE_AWAITING)} — the container will not start until an admin approves the image or the owner resets it to the server default (Runtime tab).</div></td></tr>`
       : vm.state === "reaped"
         ? `<tr><td colspan="10"><div class="pod-top-sleep">${vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : ""}Container is stopped (0 CPU, 0 RAM). It will boot automatically on the next sandbox tool call.</div></td></tr>`
         : renderPodTopRows(rows, vm, podId, true);
@@ -21092,7 +21095,7 @@ function collectPod(form) {
   const out = {
     display_name: get("display_name"),
     slug: get("slug"),
-    sandbox_image: get("sandbox_image"),
+    sandbox_image: sandboxImageRequestValue(get("sandbox_image"), { admin: isAdmin(), isNew: !form.dataset.podId }),
     idle_reap_seconds: parseInt(get("idle_reap_seconds") || "120", 10) || 120,
     cpu_limit: rawCPU === "" ? 0 : Math.max(0, parseFloat(rawCPU) || 0),
     memory_limit_mb: rawMem === "" ? 0 : Math.max(0, parseInt(rawMem, 10) || 0),
@@ -21739,7 +21742,11 @@ async function reloadAdminUsersModalBody() {
   const mb = $("#modal-root .modal-body");
   if (!mb) return;
   try {
-    const [uRes, iRes] = await Promise.all([api("/api/admin/users"), api("/api/admin/invites")]);
+    const [uRes, iRes, sRes] = await Promise.all([
+      api("/api/admin/users"),
+      api("/api/admin/invites"),
+      api("/api/admin/sandbox-images").catch(() => null),
+    ]);
     const users = Array.isArray(uRes && uRes.users) ? uRes.users : [];
     const invites = Array.isArray(iRes && iRes.invites) ? iRes.invites : [];
     adminUsersCache = users;
@@ -21846,7 +21853,11 @@ async function reloadAdminUsersModalBody() {
       <div class="admin-section">
         <div class="admin-section-title">Users (${users.length})</div>
         ${usersHtml}
-      </div>`;
+      </div>
+      ${sRes ? `<div class="admin-section" data-admin-section="sandbox-images">
+        <div class="admin-section-title">Custom Sandbox Images (${Array.isArray(sRes.pods) ? sRes.pods.length : 0})</div>
+        ${adminSandboxImagesHTML(sRes)}
+      </div>` : ""}`;
   } catch (e) {
     mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
   }
@@ -21879,6 +21890,48 @@ async function createAdminInvite(form) {
   } catch (e) {
     toast(e.message || String(e), "error");
     if (btn) btn.disabled = false;
+  }
+}
+
+// Pod sandbox images (admin-only; see web/sandboximage.js).
+async function afterPodSandboxImageChange(podId) {
+  await refreshPods();
+  if ($("#modal-root [data-admin-section=\"sandbox-images\"]")) {
+    await reloadAdminUsersModalBody();
+    return;
+  }
+  const form = $("#pod-settings-form");
+  if (form && form.dataset.podId === podId) {
+    const pod = (state.pods || []).find((x) => x.id === podId);
+    if (pod) openPodModal(pod, { initialTab: "runtime" });
+  }
+}
+
+async function approvePodSandboxImage(podId, image) {
+  if (!podId || !image) return;
+  if (!confirm(`Approve the sandbox image ${image}? It will run with root during this Pod's boot.`)) return;
+  try {
+    await api(`/api/admin/pods/${encodeURIComponent(podId)}/sandbox-image/approve`, { method: "POST", body: { sandbox_image: image } });
+    toast("Sandbox image approved", "ok");
+    await afterPodSandboxImageChange(podId);
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function resetPodSandboxImage(podId, { asAdmin = false } = {}) {
+  if (!podId) return;
+  if (!confirm("Reset this Pod to the server default sandbox image? Its container restarts; /workspace is kept.")) return;
+  try {
+    if (asAdmin) {
+      await api(`/api/admin/pods/${encodeURIComponent(podId)}/sandbox-image`, { method: "PUT", body: { sandbox_image: "" } });
+    } else {
+      await api(`/api/pods/${encodeURIComponent(podId)}/sandbox-image/reset`, { method: "POST", body: {} });
+    }
+    toast("Sandbox image reset to the server default", "ok");
+    await afterPodSandboxImageChange(podId);
+  } catch (e) {
+    toast(e.message || String(e), "error");
   }
 }
 
@@ -33232,6 +33285,15 @@ document.addEventListener("click", (e) => {
     }
     case "admin-delete-invite":
       if (el.dataset.inviteId) void revokeAdminInvite(el.dataset.inviteId);
+      break;
+    case "approve-pod-sandbox-image":
+      void approvePodSandboxImage(el.dataset.podId, el.dataset.image);
+      break;
+    case "reset-pod-sandbox-image":
+      void resetPodSandboxImage(el.dataset.podId);
+      break;
+    case "admin-reset-pod-sandbox-image":
+      void resetPodSandboxImage(el.dataset.podId, { asAdmin: true });
       break;
     case "admin-edit-user":
       if (el.dataset.userId) openAdminEditUserModal(el.dataset.userId);

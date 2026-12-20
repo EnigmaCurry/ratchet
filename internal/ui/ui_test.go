@@ -2905,6 +2905,8 @@ const sandbox = {
   POD_LOCKED_EMOJI: "🔒",
   newPodRestore: { file: null, submitting: false },
   state: { me: { user: "u-alice", role: "user" }, pods: [podObj], closedPods: new Set() },
+  isAdmin: () => false,
+  sandboxImageRequestValue: () => "", // web/sandboximage.js: a non-admin never sends an image
   $: (sel) => (sel === "#modal-root" ? modalRoot : null),
   $$: (sel, root = modalRoot) => (root && typeof root.querySelectorAll === "function" ? root.querySelectorAll(sel) : []),
   esc,
@@ -4114,6 +4116,8 @@ const sandbox = {
   renderSkillChecks: () => "",
   renderPodExtraPackagesSection: () => '<div data-mock-packages="1"></div>',
   renderPodFirewallSection: () => '<div data-mock-firewall="1"></div>',
+  renderSandboxImageField: () => '<div data-mock-sandbox-image="1"></div>',
+  sandboxImageRequestValue: (raw, o) => (o && o.admin ? String(raw || "").trim() : ""),
   wirePodExtraPackagesControls: () => {},
   wirePodFirewallControls: () => {},
   loadPodVMPane: async () => {},
