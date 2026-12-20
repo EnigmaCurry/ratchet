@@ -180,6 +180,10 @@ type podState struct {
 	// or the encrypted workspace is locked). Each entry is [oldName, newName].
 	pendingBotRenames [][2]string
 
+	// hardeningWarned records that a freshly created Pod container already
+	// failed its own hardening check once (warnHardeningMismatchLocked).
+	hardeningWarned bool
+
 	// Container stats delta state (last sample) for CPU percent computation.
 	lastCPUTotal   uint64
 	lastCPUSystem  uint64
@@ -585,6 +589,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 	ps.containerID = cid
 	m.recordRunningPod(pod)
+	m.warnHardeningMismatchLocked(ctx, ps, pod, cid, hardening)
 
 	// 5. If encrypted, initialize/mount gocryptfs piping the 256-bit DEK via stdin.
 	if pod.Encrypted {

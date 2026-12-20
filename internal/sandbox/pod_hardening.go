@@ -1,9 +1,13 @@
 package sandbox
 
 import (
+	"context"
+	"log"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // podHardeningLabel names the container label recording the capability and
@@ -205,4 +209,29 @@ func hasNoNewPrivileges(opts []string) bool {
 		}
 	}
 	return false
+}
+
+// warnHardeningMismatchLocked logs a warning, once per Pod, when the
+// container just created from hardening fails its own hasPodHardening check.
+// Podman reports CapDrop and CapAdd relative to its default capability set,
+// so a custom containers.conf default_capabilities can make the check fail
+// for every container Ratchet creates: one holding none of the capabilities
+// the profile drops reports an empty CapDrop, one holding SYS_ADMIN an empty
+// CapAdd for an encrypted Pod. That fails closed (no weaker container is
+// ever reused) but recreates, and so restarts, the Pod on every ensure.
+// Caller must hold ps.mu.
+func (m *SandboxManager) warnHardeningMismatchLocked(ctx context.Context, ps *podState, pod model.Pod, cid string, hardening podHardening) {
+	if ps.hardeningWarned {
+		return
+	}
+	insp, err := m.docker.InspectContainer(ctx, cid)
+	if err != nil || hasPodHardening(insp, hardening) {
+		return
+	}
+	ps.hardeningWarned = true
+	log.Printf("ratchet [WARN] Pod %q: its new container does not pass Ratchet's capability-hardening check "+
+		"(engine reports CapDrop=%v CapAdd=%v SecurityOpt=%v, want %s), so it will be recreated on every ensure; "+
+		"the engine's default capability set likely differs from Docker's and Podman's defaults "+
+		"(e.g. a custom containers.conf default_capabilities)",
+		pod.Slug, insp.HostConfig.CapDrop, insp.HostConfig.CapAdd, insp.HostConfig.SecurityOpt, hardening.Label)
 }

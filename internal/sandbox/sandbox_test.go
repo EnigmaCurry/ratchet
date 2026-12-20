@@ -145,6 +145,10 @@ type fakeDocker struct {
 	// NetworkMode "bridge", named only under NetworkSettings.Networks.
 	podmanInspect bool
 
+	// inspectCaps, when set, replaces the CapDrop and CapAdd container
+	// inspect reports (an engine whose default capability set differs).
+	inspectCaps func(c *fakeContainer) (capDrop, capAdd []string)
+
 	// du (volume usage helper) behaviour and observations.
 	duHandler    func(c *fakeContainer, cmd []string) (stdout, stderr string, exitCode int)
 	duRuns       []*fakeContainer // helper container seen by each du exec
@@ -622,6 +626,10 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		return
 	}
 	image, netMode := c.image, c.networkMode
+	capDrop, capAdd := append([]string(nil), c.capDrop...), append([]string(nil), c.capAdd...)
+	if f.inspectCaps != nil {
+		capDrop, capAdd = f.inspectCaps(c)
+	}
 	networks := map[string]any{}
 	if netMode != "" && !strings.HasPrefix(netMode, "container:") {
 		networks[netMode] = map[string]any{"NetworkID": "net-" + netMode}
@@ -650,8 +658,8 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		"NetworkSettings": map[string]any{"Networks": networks},
 		"HostConfig": map[string]any{
 			"NetworkMode":    netMode,
-			"CapAdd":         append([]string(nil), c.capAdd...),
-			"CapDrop":        append([]string(nil), c.capDrop...),
+			"CapAdd":         capAdd,
+			"CapDrop":        capDrop,
 			"SecurityOpt":    append([]string(nil), c.securityOpt...),
 			"ReadonlyRootfs": c.readonlyRootfs,
 			"Memory":         c.memory,

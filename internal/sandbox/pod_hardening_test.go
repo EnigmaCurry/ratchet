@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"log"
 	"reflect"
 	"slices"
 	"strings"
@@ -280,5 +281,141 @@ func TestRuntimeInfoRetriesFailedProbe(t *testing.T) {
 	m.rtMu.Unlock()
 	if rt := m.RuntimeInfo(ctx); !rt.IsPodman() {
 		t.Fatalf("probe not retried: %+v", rt)
+	}
+}
+
+// TestHasPodHardeningRejectsForgedLegacyWithoutNNP (review W2): on a Docker
+// older than 25.0 or of unknown version the profile has no
+// no-new-privileges, so a container made before the profile, from an image
+// with a forged label, is rejected by the empty CapDrop alone; in unit form
+// and through ensure (the fake has no GET /info: version unknown).
+func TestHasPodHardeningRejectsForgedLegacyWithoutNNP(t *testing.T) {
+	for _, v := range []string{"24.0.9", "20.10.24", ""} {
+		rt := DefaultDockerRuntimeInfo()
+		rt.ServerVersion = v
+		for _, enc := range []bool{false, true} {
+			want := podContainerHardening(rt, enc)
+			if want.NoNewPrivileges {
+				t.Fatalf("docker %q enc=%v: profile sets no-new-privileges", v, enc)
+			}
+			var legacy ContainerInspect
+			legacy.Config.Labels = map[string]string{podHardeningLabel: want.Label}
+			legacy.HostConfig.CapAdd = want.CapAdd // a legacy encrypted Pod added SYS_ADMIN too
+			legacy.HostConfig.SecurityOpt = want.SecurityOpt
+			if hasPodHardening(&legacy, want) {
+				t.Errorf("docker %q enc=%v: forged legacy container (empty CapDrop) accepted", v, enc)
+			}
+			legacy.HostConfig.CapDrop = want.CapDrop
+			if !hasPodHardening(&legacy, want) {
+				t.Errorf("docker %q enc=%v: hardened container rejected", v, enc)
+			}
+		}
+	}
+
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("w2")
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	want := podContainerHardening(m.RuntimeInfo(ctx), false)
+	if want.NoNewPrivileges {
+		t.Fatalf("unknown Docker version got no-new-privileges: %+v", want)
+	}
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	c := f.containers[PodContainerName(pod)]
+	first := c.id
+	c.capDrop, c.capAdd, c.securityOpt = nil, nil, nil // label kept: the image's forged one
+	f.mu.Unlock()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c := f.containers[PodContainerName(pod)]; c.id == first || !reflect.DeepEqual(c.capDrop, want.CapDrop) {
+		t.Errorf("forged legacy container reused (id %s -> %s, drop %v)", first, c.id, c.capDrop)
+	}
+}
+
+// TestHasPodHardeningCapPrefixedNames (review W7): capability names reported
+// with a CAP_ prefix, in any case or order, are matched as the bare names.
+func TestHasPodHardeningCapPrefixedNames(t *testing.T) {
+	rt := RuntimeInfo{Kind: "podman"}
+	prefix := func(caps []string) []string {
+		out := make([]string, 0, len(caps))
+		for i := len(caps) - 1; i >= 0; i-- {
+			out = append(out, "cap_"+strings.ToLower(caps[i]))
+		}
+		return out
+	}
+	for _, enc := range []bool{false, true} {
+		want := podContainerHardening(rt, enc)
+		var ci ContainerInspect
+		ci.Config.Labels = map[string]string{podHardeningLabel: want.Label}
+		ci.HostConfig.CapDrop = prefix(want.CapDrop)
+		ci.HostConfig.CapAdd = prefix(want.CapAdd)
+		ci.HostConfig.SecurityOpt = want.SecurityOpt
+		if !hasPodHardening(&ci, want) {
+			t.Errorf("enc=%v: CAP_-prefixed names rejected: %+v", enc, ci.HostConfig)
+		}
+		ci.HostConfig.CapDrop = append(ci.HostConfig.CapDrop, "CAP_CHOWN")
+		if hasPodHardening(&ci, want) {
+			t.Errorf("enc=%v: CAP_CHOWN (kept) dropped but accepted", enc)
+		}
+		ci.HostConfig.CapDrop = prefix(want.CapDrop)
+		ci.HostConfig.CapAdd = append(prefix(want.CapAdd), "CAP_NET_RAW")
+		if hasPodHardening(&ci, want) {
+			t.Errorf("enc=%v: CAP_NET_RAW added but accepted", enc)
+		}
+	}
+}
+
+// TestHardeningMismatchOfNewContainerWarnsOnce: an engine whose default
+// capability set makes every new container fail the hardening check (a
+// custom Podman default_capabilities: inspect reports no drops) recreates the
+// Pod on each ensure; Ratchet says so in the log, once per Pod.
+func TestHardeningMismatchOfNewContainerWarnsOnce(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.ContainerRuntime = "podman" })
+	f.mu.Lock()
+	f.podmanInspect = true
+	f.inspectCaps = func(*fakeContainer) ([]string, []string) { return nil, nil }
+	f.mu.Unlock()
+	var buf strings.Builder
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	ctx := context.Background()
+	pod := testPod("defcaps")
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	var ids []string
+	for i := 0; i < 3; i++ {
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatalf("ensure %d: %v", i, err)
+		}
+		f.mu.Lock()
+		ids = append(ids, f.containers[PodContainerName(pod)].id)
+		f.mu.Unlock()
+	}
+	if ids[0] == ids[1] || ids[1] == ids[2] {
+		t.Fatalf("container reused despite failing the check: %v", ids)
+	}
+	if n := strings.Count(buf.String(), "capability-hardening check"); n != 1 {
+		t.Errorf("hardening warnings = %d, want 1; log:\n%s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), `Pod "defcaps"`) || !strings.Contains(buf.String(), "default_capabilities") {
+		t.Errorf("warning lacks the Pod or the hint:\n%s", buf.String())
+	}
+
+	// A healthy engine never warns.
+	m2, _ := newTestManager(t, "", nil)
+	buf.Reset()
+	pod2 := testPod("healthy")
+	if err := m2.EnsurePodResources(ctx, pod2); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "capability-hardening check") {
+		t.Errorf("healthy engine warned:\n%s", buf.String())
 	}
 }
