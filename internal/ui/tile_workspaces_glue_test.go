@@ -360,6 +360,7 @@ N.run("closeTileWorkspaceTab")("ws1");
 assert.equal(store.get("ratchet.tileWorkspaces.v1"), future, "the newer document is untouched");
 assert.equal(writes.filter((w) => /tileWorkspaces/.test(w)).length, 0, "not even written");
 assert.equal(N.calls.filter((c) => c.startsWith("toast:")).length, 1, "the user is told once");
+assert.match(N.calls.find((c) => c.startsWith("toast:")), /A newer Ratchet saved the tile layout/, "a newer version: told so");
 // One it cannot understand at all: the tree of the app before workspaces, in
 // memory, and still nothing written.
 fresh();
@@ -372,6 +373,18 @@ M.run("addTileWorkspaceTab()");
 M.run("persistTileLayout()");
 assert.equal(store.get("ratchet.tileWorkspaces.v1"), "{not json");
 assert.equal(writes.filter((w) => /tileWorkspaces/.test(w)).length, 0);
+// Not told a newer Ratchet wrote it (backlog #85): it cannot be read.
+assert.deepEqual(M.calls.filter((c) => c.startsWith("toast:")).map((c) => /cannot be read/.test(c) && !/newer/.test(c)), [true]);
+// Nor for a version that is no newer build's (a string, 0, none, an array).
+for (const bad of [{ v: "1", workspaces: [] }, { v: 0, workspaces: [] }, { workspaces: [] }, [1, 2, 3], 42]) {
+  fresh();
+  store.set("ratchet.tileWorkspaces.v1", JSON.stringify(bad));
+  const J = tab("J", { selectedBotId: "bot-a" });
+  grid(J, L("j1", "bot-a"));
+  J.run("persistTileLayout()");
+  assert.deepEqual(J.calls.filter((c) => c.startsWith("toast:")).map((c) => /cannot be read/.test(c)), [true], JSON.stringify(bad));
+  assert.equal(store.get("ratchet.tileWorkspaces.v1"), JSON.stringify(bad));
+}
 `)
 }
 

@@ -1365,7 +1365,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     `workspaces` list is read as this version reads its own), else from the
     tree of the app before workspaces, in memory; layout changes in that tab
     hold until it is reloaded, the user is told once (a toast) that they are
-    not saved, and nothing is written or removed under the key, so going
+    not saved (that a newer Ratchet saved the layout only when its `v` is a
+    higher version number; for broken JSON, junk or another `v`, that the
+    saved layout cannot be read), and nothing is written or removed under the key, so going
     back to the newer build loses nothing. A `v: 1` document with nothing
     usable in it is this build's own and is replaced at the next save.
     **Version 2: a document with Webview tiles.** While any workspace's tree

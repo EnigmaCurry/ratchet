@@ -44,6 +44,7 @@ import {
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
+  TILE_WORKSPACES_WEBVIEW_VERSION,
   isKnownTileWorkspacesVersion,
   tileWorkspacesForStorage,
   FIRST_TILE_WORKSPACE_ID,
@@ -501,6 +502,10 @@ const pendingTileWorkspaceIds = new Set();
 // so going back to the newer build loses nothing.
 let tileWorkspacesForeign = false;
 let tileWorkspacesForeignToldUser = false;
+// Why: "newer" (a version number past this build's, as a newer build writes)
+// or "unreadable" (broken JSON, junk, a version that is no number this build
+// could fall behind), for the one toast that tells the user.
+let tileWorkspacesForeignKind = "";
 
 function readStoredTileWorkspaces() {
   const raw = storageGet(TILE_WORKSPACES_KEY);
@@ -513,12 +518,15 @@ function readStoredTileWorkspaces() {
     parsed = undefined;
   }
   let doc = null;
+  tileWorkspacesForeignKind = "";
   if (parsed && typeof parsed === "object" && isKnownTileWorkspacesVersion(parsed.v)) {
     // This build's own format (version 2 while it holds a Webview tile); when
     // nothing in it is usable it is replaced.
     doc = sanitizeTileWorkspaces(parsed);
   } else {
     tileWorkspacesForeign = true;
+    tileWorkspacesForeignKind =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed) && Number.isInteger(parsed.v) && parsed.v > TILE_WORKSPACES_WEBVIEW_VERSION ? "newer" : "unreadable";
     // Read what it can: a newer version that kept the workspaces' shape.
     if (parsed && typeof parsed === "object" && Array.isArray(parsed.workspaces)) {
       doc = sanitizeTileWorkspaces({ ...parsed, v: TILE_WORKSPACES_VERSION });
@@ -598,7 +606,12 @@ function saveTileWorkspaces(change = null) {
     // A newer build's document: this tab keeps its changes in memory only.
     if (!tileWorkspacesForeignToldUser) {
       tileWorkspacesForeignToldUser = true;
-      toast("A newer Ratchet saved the tile layout: this tab will not save layout changes. Reload to update.", "error");
+      toast(
+        tileWorkspacesForeignKind === "newer"
+          ? "A newer Ratchet saved the tile layout: this tab will not save layout changes. Reload to update."
+          : "The saved tile layout cannot be read: this tab will not save layout changes, so nothing is written over it.",
+        "error",
+      );
     }
     return false;
   }
