@@ -390,3 +390,101 @@ func TestEncryptedPodLimitsFollowToHelper(t *testing.T) {
 		t.Fatalf("helper after limit change: %+v", h)
 	}
 }
+
+// TestEncryptedPodHelperDownRebootsPod (backlog #103, decision 3): when the
+// crypt helper stops (gocryptfs died: its workspace answers ENOTCONN), the
+// monitor removes the helper and the Pod container and reports the Pod
+// reaped; the next use boots and mounts afresh.
+func TestEncryptedPodHelperDownRebootsPod(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		m, f, pod, sts := bootEncryptedPod(t, nil)
+		ctx := context.Background()
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		m.monitorPass(ctx) // healthy: nothing happens
+		if !f.has(PodContainerName(pod)) || !f.has(PodCryptHelperName(pod)) {
+			t.Fatal("healthy Pod torn down")
+		}
+		f.mu.Lock()
+		if gone {
+			delete(f.containers, PodCryptHelperName(pod))
+		} else {
+			f.containers[PodCryptHelperName(pod)].running = false
+		}
+		oldID := f.containers[PodContainerName(pod)].id
+		f.mu.Unlock()
+		*sts = nil
+		m.monitorPass(ctx)
+		if f.has(PodContainerName(pod)) || f.has(PodCryptHelperName(pod)) {
+			t.Fatalf("gone=%v: Pod or helper left after the helper stopped", gone)
+		}
+		if n := len(*sts); n == 0 || (*sts)[n-1].State == "active" {
+			t.Fatalf("gone=%v: status %+v", gone, *sts)
+		}
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		c := f.containers[PodContainerName(pod)]
+		ok := c != nil && c.id != oldID && c.gocryptfsMounted && f.containers[PodCryptHelperName(pod)] != nil
+		f.mu.Unlock()
+		if !ok {
+			t.Fatalf("gone=%v: not rebooted", gone)
+		}
+	}
+}
+
+// TestEncryptedPodLockUnmountsFirst (decision 5): an explicit lock (the
+// server's ResetPodVM after Vault.LockPod) and an ensure that finds the DEK
+// gone run cryptmount umount in the helper before removing any container.
+func TestEncryptedPodLockUnmountsFirst(t *testing.T) {
+	for _, path := range []string{"reset", "ensure locked"} {
+		m, f, pod, _ := bootEncryptedPod(t, nil)
+		ctx := context.Background()
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.removedOrder = nil
+		f.cryptExecs = nil
+		f.mu.Unlock()
+		umountAt := -1
+		// Vault.LockPod wiped the DEK first.
+		m.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
+		if path == "reset" {
+			if err := m.ResetPodVM(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := m.EnsurePodResources(ctx, pod); !errors.Is(err, model.ErrPodLocked) {
+				t.Fatalf("ensure = %v", err)
+			}
+		}
+		f.mu.Lock()
+		for i, ex := range f.cryptExecs {
+			if len(ex.cmd) > 1 && ex.cmd[1] == "umount" {
+				umountAt = i
+			}
+		}
+		order := append([]string(nil), f.removedOrder...)
+		f.mu.Unlock()
+		if umountAt < 0 {
+			t.Fatalf("%s: no cryptmount umount", path)
+		}
+		if len(order) == 0 || order[0] != PodCryptHelperName(pod) || f.has(PodContainerName(pod)) {
+			t.Fatalf("%s: removal order %v", path, order)
+		}
+	}
+}
+
+func TestCryptHelperProcessesAreAnchors(t *testing.T) {
+	for _, cmd := range []string{cryptmountPath + " supervise", "cryptmount supervise", "/usr/bin/gocryptfs -fg -q -allow_other -noprealloc /cipher /dev/fd/3"} {
+		if !isSystemAnchorProc(77, cmd) {
+			t.Errorf("%q is not an anchor", cmd)
+		}
+	}
+	if s := killPodPIDScript(77, "TERM"); !strings.Contains(s, `"`+cryptmountPath+`"*`) {
+		t.Errorf("kill guard does not protect cryptmount: %s", s)
+	}
+}

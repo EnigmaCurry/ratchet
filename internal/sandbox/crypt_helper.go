@@ -252,3 +252,14 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 	}
 	return m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
 }
+
+// cryptHelperRunning reports whether pod's crypt helper still runs joined to
+// the Pod container podCID. An engine error other than "not found" counts
+// as running: a hiccup must not tear a Pod down.
+func (m *SandboxManager) cryptHelperRunning(ctx context.Context, pod model.Pod, podCID string) bool {
+	insp, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod))
+	if err != nil {
+		return !errors.Is(err, ErrNotFound)
+	}
+	return insp.State.Running && insp.HostConfig.PidMode == "container:"+podCID
+}

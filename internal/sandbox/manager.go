@@ -498,6 +498,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if pod.Encrypted {
 		dek, err = m.getPodDEK(pod)
 		if err != nil {
+			m.stopCryptHelperLocked(ctx, pod)
 			m.removePodContainersLocked(ctx, ps, pod)
 			ps.containerID = ""
 			m.removePodFirewallLocked(ctx, ps, pod)
@@ -3199,8 +3200,9 @@ func isGocryptfsLoggerArgs(args []string) bool {
 // isSystemAnchorProc reports whether a process entry (from either /proc inside
 // the container or Docker's host-PID ContainerTop) belongs to the container's
 // init/idle anchor chain (docker-init, tini, sleep infinity, gocryptfs,
-// gocryptfs's sidecar logger, or the Pod's own ssh-agent) rather than a user
-// workload.
+// gocryptfs's sidecar logger, an encrypted Pod's crypt helper (cryptmount,
+// visible through the shared PID namespace), or the Pod's own ssh-agent)
+// rather than a user workload.
 func isSystemAnchorProc(pid int, cmd string) bool {
 	if pid == 1 {
 		return true
@@ -3221,7 +3223,8 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 	}
 	bin := fields[0]
 	base := filepath.Base(bin)
-	if base == "docker-init" || base == "catatonit" || bin == "/dev/init" || base == "gocryptfs" || strings.Contains(norm, cipherDir) {
+	if base == "docker-init" || base == "catatonit" || bin == "/dev/init" || base == "gocryptfs" || strings.Contains(norm, cipherDir) ||
+		bin == cryptmountPath || base == "cryptmount" {
 		return true
 	}
 	if base == "logger" && isGocryptfsLoggerArgs(fields[1:]) {
@@ -3787,7 +3790,7 @@ func normalizeSignal(signal string) (string, error) {
 // init/idle anchors and the Pod's own ssh-agent (isSystemAnchorProc's list),
 // else signals the process group of pid, or pid alone.
 func killPodPIDScript(pid int, sig string) string {
-	return fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|catatonit*|"/usr/libexec/podman/catatonit"*|"/usr/bin/catatonit"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*|"ssh-agent -a `+podSSHAgentSock+`"|*"/ssh-agent -a `+podSSHAgentSock+`") echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	return fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|catatonit*|"/usr/libexec/podman/catatonit"*|"/usr/bin/catatonit"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|"`+cryptmountPath+`"*|cryptmount*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*|"ssh-agent -a `+podSSHAgentSock+`"|*"/ssh-agent -a `+podSSHAgentSock+`") echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
 }
 
 // KillPodPID signals a single process (or its process group) inside a running
@@ -3931,6 +3934,12 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
+	// An explicit lock (or reset) of an encrypted Pod stops its gocryptfs
+	// and detaches the workspace first, so the plaintext is gone at once,
+	// however long the engine takes to remove the containers.
+	if pod.Encrypted {
+		m.stopCryptHelperLocked(ctx, pod)
+	}
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return err
@@ -3948,6 +3957,14 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
+	markJobsKilledLocked(ps)
+	m.fireVMStatus(m.reapedStatus(pod))
+	return nil
+}
+
+// markJobsKilledLocked records every unfinished background job of ps as
+// killed (exit 137) with its container. Caller must hold ps.mu.
+func markJobsKilledLocked(ps *podState) {
 	for _, j := range ps.jobs {
 		if j.FinishedAt == nil {
 			code := 137
@@ -3956,8 +3973,6 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 			j.FinishedAt = &now
 		}
 	}
-	m.fireVMStatus(m.reapedStatus(pod))
-	return nil
 }
 
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
@@ -4569,6 +4584,22 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			continue
 		}
 		cid := ps.containerID
+		// An encrypted Pod whose crypt helper stopped (gocryptfs crashed or
+		// was killed: the helper's main process exits with it) has a dead
+		// workspace (ENOTCONN): tear both down; the next use boots afresh.
+		if ps.pod.Encrypted && !m.cryptHelperRunning(ctx, ps.pod, cid) {
+			log.Printf("ratchet [WARN] Pod %q: its encrypted workspace's helper stopped; removing the Pod container (it restarts on next use)", ps.pod.Slug)
+			m.removePodContainersLocked(ctx, ps, ps.pod, cid)
+			ps.containerID = ""
+			m.removePodFirewallLocked(ctx, ps, ps.pod)
+			m.clearRunningPod(ps.pod)
+			ps.idleSince = nil
+			resetStatsLocked(ps)
+			markJobsKilledLocked(ps)
+			m.fireVMStatus(m.reapedStatus(ps.pod))
+			ps.mu.Unlock()
+			continue
+		}
 		var notices []model.ProcessExitNotice
 		for _, job := range ps.jobs {
 			if job.FinishedAt != nil {
