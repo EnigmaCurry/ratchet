@@ -33,16 +33,32 @@ func TestPodEnvDropsReservedKeys(t *testing.T) {
 	if !containsEnv(env, "GOOD_VAR=ok") || !containsEnv(env, "SSH_AUTH_SOCK=/tmp/agent") {
 		t.Errorf("container env lost a valid variable: %q", env)
 	}
-	if containsEnv(env, "PATH=/workspace/bin") || containsEnv(env, "HOME=/tmp") {
-		t.Errorf("container env let the Pod override Ratchet's own: %q", env)
+	// The owner's PATH and HOME still override Ratchet's defaults, as before
+	// env names were validated: they come after them (the last one wins).
+	last := func(key string) string {
+		v := ""
+		for _, e := range env {
+			if k, val, _ := strings.Cut(e, "="); k == key {
+				v = val
+			}
+		}
+		return v
 	}
-	if got := podEnv(pod); !slices.Equal(got, []string{"GOOD_VAR=ok", "SSH_AUTH_SOCK=/tmp/agent"}) {
+	if last("PATH") != "/workspace/bin" || last("HOME") != "/tmp" {
+		t.Errorf("the Pod's PATH/HOME do not override the defaults: %q", env)
+	}
+	if got := podEnv(pod); !slices.Equal(got, []string{"GOOD_VAR=ok", "HOME=/tmp", "PATH=/workspace/bin", "SSH_AUTH_SOCK=/tmp/agent"}) {
 		t.Errorf("podEnv = %q", got)
 	}
 }
 
 func TestPodEnvValidationRejectsReserved(t *testing.T) {
-	for _, k := range []string{"LD_PRELOAD", "LD_AUDIT", "ld_preload", "GCONV_PATH", "PATH", "RATCHET_X", "HOME", "MISE_DATA_DIR", "A-B", "1X", ""} {
+	for _, k := range []string{"PATH", "HOME", "USER", "LOGNAME", "GOPATH", "CARGO_HOME", "NPM_CONFIG_PREFIX", "MISE_DATA_DIR", "MISE_YES"} {
+		if err := model.ValidatePodEnv(map[string]string{k: "v"}); err != nil {
+			t.Errorf("ValidatePodEnv refused %q: %v", k, err)
+		}
+	}
+	for _, k := range []string{"LD_PRELOAD", "LD_AUDIT", "ld_preload", "GCONV_PATH", "GLIBC_TUNABLES", "RATCHET_X", "A-B", "1X", ""} {
 		if model.ValidatePodEnv(map[string]string{k: "v"}) == nil {
 			t.Errorf("ValidatePodEnv accepted %q", k)
 		}

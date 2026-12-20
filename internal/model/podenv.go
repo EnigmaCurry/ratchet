@@ -12,27 +12,16 @@ const MaxPodEnvNameLen = 256
 
 var podEnvNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// reservedPodEnvKeys are the variables Ratchet sets in every Pod container
-// itself (internal/sandbox's containerEnv) or that change how a program is
-// loaded or which program runs. A Pod's own Env may not name them: Pod Env is
-// owner-controlled and reaches every exec in the container, including the
-// ones Ratchet runs as root while booting it. SSH_AUTH_SOCK is not reserved:
-// a Pod or bot may point it at another agent.
+// reservedPodEnvKeys load code into programs or change how they are loaded.
+// Pod Env is owner-controlled and reaches every exec in the container;
+// Ratchet's root execs never inherit it (internal/sandbox's rootShellExec),
+// and these are refused as well, as defense in depth. Everything else a Pod
+// may set, including PATH, HOME and the variables Ratchet defaults in every
+// container (the Pod's value wins): those reach only the Pod's own uid-1000
+// processes.
 var reservedPodEnvKeys = map[string]string{
-	"PATH":                      "it chooses which programs run",
-	"GCONV_PATH":                "it loads code into programs",
-	"GLIBC_TUNABLES":            "it changes how programs are loaded",
-	"HOME":                      "Ratchet sets it",
-	"USER":                      "Ratchet sets it",
-	"LOGNAME":                   "Ratchet sets it",
-	"MISE_DATA_DIR":             "Ratchet sets it",
-	"MISE_CONFIG_DIR":           "Ratchet sets it",
-	"MISE_CACHE_DIR":            "Ratchet sets it",
-	"MISE_TRUSTED_CONFIG_PATHS": "Ratchet sets it",
-	"MISE_YES":                  "Ratchet sets it",
-	"NPM_CONFIG_PREFIX":         "Ratchet sets it",
-	"GOPATH":                    "Ratchet sets it",
-	"CARGO_HOME":                "Ratchet sets it",
+	"GCONV_PATH":     "it loads code into programs",
+	"GLIBC_TUNABLES": "it changes how programs are loaded",
 }
 
 // PodEnvKeyProblem returns why name may not be a Pod Env variable, or "" when

@@ -12,7 +12,7 @@ func TestPodEnvReservedNamesRefused(t *testing.T) {
 	ctx := context.Background()
 
 	// Create: 400 with a clear message, nothing stored.
-	for _, k := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "GCONV_PATH", "PATH", "RATCHET_CMD", "HOME", "bad-name"} {
+	for _, k := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "GCONV_PATH", "GLIBC_TUNABLES", "RATCHET_CMD", "bad-name"} {
 		rec := f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "envbad", "env": map[string]string{k: "/workspace/x.so"}})
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "pod env name") {
 			t.Fatalf("create with %s: status=%d body=%s", k, rec.Code, rec.Body.String())
@@ -22,7 +22,12 @@ func TestPodEnvReservedNamesRefused(t *testing.T) {
 		t.Fatalf("refused create stored a Pod: %+v", pods)
 	}
 
-	rec := f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "envok", "env": map[string]string{"GOOD_VAR": "1"}})
+	// PATH, HOME and Ratchet's other defaults stay the owner's to set.
+	rec := f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "envpath", "env": map[string]string{"PATH": "/workspace/bin:/usr/bin", "HOME": "/workspace/h", "GOPATH": "/workspace/go"}})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create with PATH/HOME/GOPATH: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "envok", "env": map[string]string{"GOOD_VAR": "1"}})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("valid create: status=%d body=%s", rec.Code, rec.Body.String())
 	}
