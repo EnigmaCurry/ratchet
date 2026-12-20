@@ -13,6 +13,15 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// removeRealPod removes what a real-Podman test's Pod left: its container,
+// firewall sidecar, network and volume.
+func removeRealPod(pod model.Pod) {
+	_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
+	_ = exec.Command("podman", "rm", "-f", "-t", "0", PodFirewallContainerName(pod)).Run()
+	_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
+	_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+}
+
 // TestProcFilesTamperedOnPodmanReal (backlog #111): a bot swaps a running
 // background job's .exit file for a FIFO, a symlink to a FIFO, a symlink to
 // /dev/zero or a FIFO with an endless trickling writer. monitorPass, which
@@ -34,8 +43,7 @@ func TestProcFilesTamperedOnPodmanReal(t *testing.T) {
 	pod := model.Pod{ID: "pod-" + slug, Slug: slug, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
 	var m *SandboxManager
 	t.Cleanup(func() {
-		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
-		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+		removeRealPod(pod)
 		if m != nil {
 			m.docker.transport.CloseIdleConnections()
 		}
@@ -227,8 +235,7 @@ func TestProcFilePlantedToolsOnPodmanReal(t *testing.T) {
 	pod := model.Pod{ID: "pod-" + slug, Slug: slug, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
 	var m *SandboxManager
 	t.Cleanup(func() {
-		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
-		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+		removeRealPod(pod)
 		if m != nil {
 			m.docker.transport.CloseIdleConnections()
 		}
