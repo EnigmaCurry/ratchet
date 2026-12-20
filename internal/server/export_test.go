@@ -15,3 +15,11 @@ func (s *Server) PreviewSessionCount() int {
 	defer s.preview.auth.mu.Unlock()
 	return len(s.preview.auth.sessions)
 }
+
+// SetPodTerminalTimeouts shortens the terminal status and stop exec timeouts
+// and returns a function that restores them.
+func SetPodTerminalTimeouts(status, stop time.Duration) func() {
+	oldStatus, oldStop := podTerminalStatusTimeout, podTerminalStopTimeout
+	podTerminalStatusTimeout, podTerminalStopTimeout = status, stop
+	return func() { podTerminalStatusTimeout, podTerminalStopTimeout = oldStatus, oldStop }
+}

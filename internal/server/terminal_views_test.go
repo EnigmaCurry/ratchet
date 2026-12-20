@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -288,18 +289,69 @@ func TestPodTerminalWebSocketViewParam(t *testing.T) {
 	}
 	// A view that cannot be made (too many, or its name is in the way) is a
 	// plain error message for the tile, not a detach or an exit.
-	for _, verr := range []error{sandbox.ErrTerminalViewLimit, sandbox.ErrTerminalViewHeld} {
-		sb.mu.Lock()
-		sb.serveErr = verr
-		sb.mu.Unlock()
-		_, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=start&view=sidebar")
-		m := wsReadText(t, br)
-		if m["type"] != "error" || m["message"] != verr.Error() {
-			t.Fatalf("view error %v: message %+v", verr, m)
+	// The Pod's tmux usually still runs then (stillActive): the tile must get
+	// the error and tmux_active true, not a "detached" with no message (T1/V9).
+	for _, still := range []bool{true, false} {
+		for _, verr := range []error{sandbox.ErrTerminalViewLimit, sandbox.ErrTerminalViewHeld} {
+			sb.mu.Lock()
+			sb.serveErr = verr
+			sb.serveStill = still
+			sb.mu.Unlock()
+			_, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=start&view=sidebar")
+			m := wsReadText(t, br)
+			if m["type"] != "error" || m["message"] != verr.Error() || m["tmux_active"] != still {
+				t.Fatalf("view error %v (still active %v): message %+v", verr, still, m)
+			}
+			wsReadClose(t, br)
 		}
-		wsReadClose(t, br)
 	}
 	sb.mu.Lock()
 	sb.serveErr = nil
+	sb.serveStill = false
+	sb.mu.Unlock()
+
+	// N4: status and stop are bounded when the Pod's tmux never answers.
+	restore := server.SetPodTerminalTimeouts(200*time.Millisecond, 200*time.Millisecond)
+	defer restore()
+	release := make(chan struct{})
+	sb.mu.Lock()
+	sb.termBlock = release
+	sb.mu.Unlock()
+	// If a request does hang, release it so the test server can shut down.
+	defer close(release)
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/pods/" + pod.ID + "/terminal/status"},
+		{http.MethodPost, "/api/pods/" + pod.ID + "/terminal/stop"},
+	} {
+		done := make(chan int, 1)
+		go func() {
+			req, _ := http.NewRequest(tc.method, ts.URL+tc.path, nil)
+			req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+			resp, err := client.Do(req)
+			if err != nil {
+				done <- -1
+				return
+			}
+			resp.Body.Close()
+			done <- resp.StatusCode
+		}()
+		select {
+		case code := <-done:
+			if code == -1 {
+				t.Fatalf("%s %s hung on a tmux that never answers", tc.method, tc.path)
+			}
+			if tc.method == http.MethodGet && code != http.StatusOK {
+				t.Fatalf("%s %s with a hung tmux: %d, want 200 (inactive)", tc.method, tc.path, code)
+			}
+			if tc.method == http.MethodPost && code != http.StatusInternalServerError {
+				t.Fatalf("%s %s with a hung tmux: %d, want 500", tc.method, tc.path, code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s %s hung on a tmux that never answers", tc.method, tc.path)
+		}
+	}
+	sb.mu.Lock()
+	sb.termBlock = nil
 	sb.mu.Unlock()
 }

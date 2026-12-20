@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // hostileTerminalViewIDs are ids that must never reach a tmux target or a shell.
@@ -384,5 +385,47 @@ func TestTerminalViewExitCodes(t *testing.T) {
 	code.Store(3)
 	if killed, err := m.KillPodTerminalView(ctx, pod, "sidebar"); err != nil || killed {
 		t.Fatalf("kill exit 3: %v %v", killed, err)
+	}
+}
+
+// N4: a kill exec that never answers (a stopped tmux server) is cut off by
+// KillPodTerminalView's own timeout, even when the caller's context has none.
+func TestKillPodTerminalViewTimesOut(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("termhang")
+	if _, _, err := m.ServePodTerminal(ctx, pod, true, "sidebar", 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	f.mu.Lock()
+	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
+		if cfg.Cmd[2] == killTerminalViewScript {
+			<-release
+			return "", "", 0, true
+		}
+		return "", "", 0, false
+	}
+	f.mu.Unlock()
+	old := terminalViewKillTimeout
+	terminalViewKillTimeout = 200 * time.Millisecond
+	defer func() { terminalViewKillTimeout = old }()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.KillPodTerminalView(ctx, pod, "sidebar")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a hung kill exec returned no error")
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Fatalf("kill returned after %v", d)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("KillPodTerminalView hung on an exec that never answers")
 	}
 }

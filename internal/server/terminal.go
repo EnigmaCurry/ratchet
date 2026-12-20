@@ -28,6 +28,15 @@ type podTerminalManager interface {
 	ResetPodVM(ctx context.Context, pod model.Pod) error
 }
 
+// The terminal status and stop requests exec into the Pod, where a stopped
+// (SIGSTOP) tmux server never answers; these bound them so the request cannot
+// hang. Status reads as "not active" when it times out; stop reports an error.
+// (Closing a view is bounded inside SandboxManager.KillPodTerminalView.)
+var (
+	podTerminalStatusTimeout = 10 * time.Second
+	podTerminalStopTimeout   = 30 * time.Second
+)
+
 // podUnlockedUntil returns the auto-lock deadline for an encrypted unlocked Pod
 // (nil for non-encrypted Pods, or when the Vault is unavailable).
 func (s *Server) podUnlockedUntil(pod model.Pod) *time.Time {
@@ -58,9 +67,11 @@ func (s *Server) handleGetPodTerminalStatus(w http.ResponseWriter, r *http.Reque
 
 	active := false
 	if tm, ok := s.deps.Sandbox.(podTerminalManager); ok {
-		if a, aerr := tm.PodTerminalActive(r.Context(), pod); aerr == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), podTerminalStatusTimeout)
+		if a, aerr := tm.PodTerminalActive(ctx, pod); aerr == nil {
 			active = a
 		}
+		cancel()
 	}
 	locked := s.isPodLocked(pod)
 	var until any
@@ -88,7 +99,9 @@ func (s *Server) handleStopPodTerminal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sandbox does not support pod terminal")
 		return
 	}
-	killed, err := tm.StopPodTerminal(r.Context(), pod)
+	ctx, cancel := context.WithTimeout(r.Context(), podTerminalStopTimeout)
+	killed, err := tm.StopPodTerminal(ctx, pod)
+	cancel()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

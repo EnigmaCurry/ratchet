@@ -601,6 +601,8 @@ type fakeSandbox struct {
 	termActive    bool
 	termActiveErr error
 	serveErr      error
+	serveStill    bool // tmuxStillActive returned with serveErr
+	termBlock     chan struct{} // non-nil: PodTerminalActive and StopPodTerminal wait for ctx or its close
 	serveCalls    int
 	serveViews    []string
 	viewKills     []string
@@ -1281,16 +1283,39 @@ func (f *fakeSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}
 func (f *fakeSandbox) SetVMStatusCallback(func(model.PodVMStatus))   {}
 func (f *fakeSandbox) StartReaper(context.Context)                   {}
 
-func (f *fakeSandbox) PodTerminalActive(_ context.Context, _ model.Pod) (bool, error) {
+func (f *fakeSandbox) PodTerminalActive(ctx context.Context, _ model.Pod) (bool, error) {
+	f.mu.Lock()
+	block := f.termBlock
+	f.mu.Unlock()
+	if block != nil {
+		// A stopped tmux server: the exec never answers.
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-block:
+			return false, errors.New("released")
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.termActive, f.termActiveErr
 }
 
-func (f *fakeSandbox) StopPodTerminal(_ context.Context, _ model.Pod) (int, error) {
+func (f *fakeSandbox) StopPodTerminal(ctx context.Context, _ model.Pod) (int, error) {
+	f.mu.Lock()
+	f.stopCalls++
+	block := f.termBlock
+	f.mu.Unlock()
+	if block != nil {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-block:
+			return 0, errors.New("released")
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.stopCalls++
 	return f.stopKilled, f.stopErr
 }
 
@@ -1307,10 +1332,11 @@ func (f *fakeSandbox) ServePodTerminal(ctx context.Context, pod model.Pod, start
 	f.serveViews = append(f.serveViews, view)
 	termActive := f.termActive
 	serveErr := f.serveErr
+	serveStill := f.serveStill
 	f.mu.Unlock()
 
 	if serveErr != nil {
-		return false, 0, serveErr
+		return serveStill, 0, serveErr
 	}
 	if !start && !termActive {
 		return false, 0, model.ErrTerminalNotRunning

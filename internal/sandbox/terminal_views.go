@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -40,6 +41,11 @@ const (
 	// from this variable, quoted, and re-check its charset themselves.
 	terminalViewEnv = "RATCHET_TERM_VIEW"
 )
+
+// terminalViewKillTimeout bounds KillPodTerminalView's exec: a stopped
+// (SIGSTOP) tmux server never answers, and the request must not hang. A
+// variable so tests can shorten it.
+var terminalViewKillTimeout = 15 * time.Second
 
 // ErrInvalidTerminalView is returned for a view id outside [A-Za-z0-9_-]{1,40}.
 var ErrInvalidTerminalView = errors.New("invalid terminal view id")
@@ -349,6 +355,8 @@ func (m *SandboxManager) KillPodTerminalView(ctx context.Context, pod model.Pod,
 	if err != nil || containerID == "" {
 		return false, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, terminalViewKillTimeout)
+	defer cancel()
 	_, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
