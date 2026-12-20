@@ -297,3 +297,52 @@ done`)
 		t.Fatalf("busybox image:\n%s\nwant:\n%s", out, want)
 	}
 }
+
+// TestUserFileBusyBoxFallbackRaceIsShort (backlog #112, review M1): on
+// BusyBox the read falls back to head -c, which a FIFO swapped in after the
+// checks blocks. Its kill is userFileFallbackKillAfter, so even when the bot
+// wins that race on every read, each read ends within a few seconds.
+func TestUserFileBusyBoxFallbackRaceIsShort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real Podman test skipped with -short")
+	}
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skip("needs podman")
+	}
+	const img = "docker.io/library/alpine:latest"
+	if exec.Command("podman", "image", "inspect", img).Run() != nil {
+		t.Skip("needs a local " + img)
+	}
+	const reads = 15
+	start := time.Now()
+	cmd := exec.Command("podman", "run", "--rm", "-e", "S", "--entrypoint", "sh", img, "-c", `
+printf 'abc\n' > /tmp/r
+(while :; do cp /tmp/r /tmp/s.n; mv -f /tmp/s.n /tmp/s; mkfifo /tmp/s.f; mv -f /tmp/s.f /tmp/s; done) &
+sleep 0.2
+i=0; while [ $i -lt `+strconv.Itoa(reads)+` ]; do sh -c "$S" sh head /tmp/s 64 0 >/dev/null 2>&1; echo "rc=$?"; i=$((i+1)); done
+kill $! 2>/dev/null; true`)
+	cmd.Env = append(cmd.Environ(), "S="+userFileScript)
+	out, err := cmd.CombinedOutput()
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("podman run: %v: %s", err, out)
+	}
+	counts := map[string]int{}
+	for _, l := range strings.Fields(string(out)) {
+		counts[l]++
+	}
+	t.Logf("%d reads in %s: %v", reads, took.Round(time.Millisecond), counts)
+	if counts["rc=137"] == 0 {
+		t.Log("the race was not won this run; the bound still holds")
+	}
+	if limit := time.Duration(counts["rc=137"]*(userFileFallbackKillAfter+1))*time.Second + 15*time.Second; took > limit {
+		t.Fatalf("took %s, over %s", took, limit)
+	}
+	for l := range counts {
+		switch l {
+		case "rc=0", "rc=1", "rc=4", "rc=5", "rc=137":
+		default:
+			t.Errorf("unexpected %q", l)
+		}
+	}
+}

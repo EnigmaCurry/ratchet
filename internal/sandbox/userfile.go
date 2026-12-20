@@ -41,8 +41,16 @@ const (
 	// many are read (ListPodSkillFilesIfActive).
 	userFileSkillMax   = 256 << 10
 	userFileSkillCount = 64
-	// userFileKillAfter is the in-container `timeout -s KILL` limit.
+	// userFileKillAfter is the in-container `timeout -s KILL` limit of a
+	// dd read.
 	userFileKillAfter = 30
+	// userFileFallbackKillAfter is the (short) limit of the head -c read
+	// used where dd lacks iflag=nonblock (BusyBox): a FIFO swapped in after
+	// the checks blocks it until the kill, with ps.mu held for read_file
+	// and edit_file. Refusing such images outright would break every file
+	// read on them; a few seconds bounds the hold while a regular file of
+	// up to the limits here reads well within it.
+	userFileFallbackKillAfter = 3
 )
 
 // userFileReadTimeout is the Go-side deadline of one read (a variable so
@@ -55,8 +63,9 @@ var userFileReadTimeout = 35 * time.Second
 // requires it inside /workspace. Exit 1: missing; 3: no timeout or stat;
 // 4: not a regular file; 5: the read failed; 6: too large; 43: outside
 // /workspace; 45: a directory; 137: killed by timeout. Without a dd that
-// takes iflag=nonblock,count_bytes (BusyBox) it reads with head -c, which
-// a FIFO swapped in after the checks holds until the timeout.
+// takes iflag=nonblock,count_bytes (BusyBox) it reads with head -c under a
+// short timeout (userFileFallbackKillAfter), which a FIFO swapped in after
+// the checks holds until the kill.
 var userFileScript = `# ratchet-userfile
 mode=$1 f=$2 n=$3 ws=$4
 command -v timeout >/dev/null 2>&1 && command -v stat >/dev/null 2>&1 || exit 3
@@ -78,7 +87,7 @@ fi
 if dd if=/dev/null of=/dev/null iflag=nonblock,count_bytes count=0 status=none 2>/dev/null; then
   timeout -s KILL ` + strconv.Itoa(userFileKillAfter) + ` dd if="$f" iflag=nonblock,count_bytes count="$m" bs=65536 status=none
 else
-  timeout -s KILL ` + strconv.Itoa(userFileKillAfter) + ` head -c "$m" -- "$f"
+  timeout -s KILL ` + strconv.Itoa(userFileFallbackKillAfter) + ` head -c "$m" -- "$f"
 fi
 rc=$?
 [ "$rc" -eq 0 ] && exit 0
@@ -143,7 +152,7 @@ func (m *SandboxManager) readUserFile(ctx context.Context, cid, path string, max
 		return userFileRead{}, err
 	}
 	// The size line, the content and the sentinel line.
-	stdout := &capBuffer{max: 24 + want + len(ec.rootSentinel) + 1, cut: cancel}
+	stdout := &userFileBuffer{capBuffer: capBuffer{max: 24 + want + len(ec.rootSentinel) + 1, cut: cancel}, want: want, tail: len(ec.rootSentinel) + 1}
 	stderr := &capBuffer{max: 4 << 10}
 	code, err := m.docker.StartExecStream(rctx, execID, nil, stdout, stderr)
 	switch {
@@ -177,28 +186,64 @@ func (m *SandboxManager) readUserFile(ctx context.Context, cid, path string, max
 	case 45:
 		return userFileRead{}, fmt.Errorf("sandbox: %s %w", path, errUserFileIsDir)
 	case 137:
-		return userFileRead{}, fmt.Errorf("sandbox: reading %s was killed after %ds", path, userFileKillAfter)
+		return userFileRead{}, fmt.Errorf("sandbox: reading %s was killed by its timeout", path)
 	default:
 		return userFileRead{}, fmt.Errorf("sandbox: read %s failed (exit %d): %s", path, code, strings.TrimSpace(string(stderr.buf)))
 	}
-	body, ran := procFileContent(ec, stdout.buf)
-	nl := strings.IndexByte(body, '\n')
-	if !ran || nl < 0 || size < 0 {
+	// The content is a slice of the buffer, not a copy (backlog #112, N3).
+	body, ran := bytes.CutSuffix(stdout.buf, []byte(ec.rootSentinel+"\n"))
+	nl := bytes.IndexByte(body, '\n')
+	if !ran || ec.rootSentinel == "" || nl < 0 || size < 0 {
 		return userFileRead{}, fmt.Errorf("sandbox: reading %s: the read script did not run (does the sandbox image set LD_TRACE_LOADED_OBJECTS?)", path)
 	}
-	data := []byte(body[nl+1:])
+	data := body[nl+1:]
 	if exact && len(data) > max {
 		return userFileRead{}, &userFileTooLargeError{path: path, size: size, max: max}
 	}
 	return userFileRead{data: data, size: size}, nil
 }
 
+// userFileBuffer is readUserFile's stdout: a capBuffer that, once the size
+// line has come, grows at once to hold the whole answer (at most want bytes
+// of content), so a large read is not copied over and over as it grows.
+type userFileBuffer struct {
+	capBuffer
+	want  int // the most content bytes the read asks for
+	tail  int // the sentinel line after the content
+	sized bool
+}
+
+func (b *userFileBuffer) Write(p []byte) (int, error) {
+	n, err := b.capBuffer.Write(p)
+	if !b.sized {
+		if nl := bytes.IndexByte(b.buf, '\n'); nl >= 0 {
+			b.sized = true
+			if size, perr := strconv.ParseInt(string(b.buf[:nl]), 10, 64); perr == nil && size >= 0 {
+				need := nl + 1 + int(min(size, int64(b.want))) + b.tail
+				if need <= b.max && cap(b.buf) < need {
+					grown := make([]byte, len(b.buf), need)
+					copy(grown, b.buf)
+					b.buf = grown
+				}
+			}
+		}
+	}
+	return n, err
+}
+
 // skillFindScript (args ROOT1 ROOT2 N) lists at most N regular SKILL.md
 // files under the two roots, one per line (ListPodSkillFilesIfActive). A
-// missing root is no error.
-const skillFindScript = `# ratchet-skill-find
-n=$3
+// missing root is no error. Each find runs under `timeout -s KILL` (where
+// the image has timeout), so a huge tree does not leave it running in the
+// container after the Go deadline.
+var skillFindScript = `# ratchet-skill-find
+n=$3 t=
+command -v timeout >/dev/null 2>&1 && t="timeout -s KILL ` + strconv.Itoa(skillFindKillAfter) + `"
 for r in "$1" "$2"; do
-  [ -d "$r" ] && find "$r" -name SKILL.md -type f 2>/dev/null
+  [ -d "$r" ] && $t find "$r" -name SKILL.md -type f 2>/dev/null
 done | head -n "$n"
 exit 0`
+
+// skillFindKillAfter bounds one skillFindScript find, well under
+// userFileReadTimeout.
+const skillFindKillAfter = 15
