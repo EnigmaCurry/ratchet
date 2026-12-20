@@ -19,6 +19,116 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
+// deleteKey sends DELETE /api/security/webauthn/{id} with a step-up token.
+func (c fidoClient) deleteKey(credRowID, stepUp string) (int, []byte) {
+	c.t.Helper()
+	rr := doFidoJSON(c.t, c.srv, http.MethodDelete, "/api/security/webauthn/"+credRowID,
+		map[string]any{"step_up_token": stepUp}, map[string]string{"Origin": fidoOrigin}, []*http.Cookie{c.cookie})
+	return rr.Code, rr.Body.Bytes()
+}
+
+func recoveryStepUp(t *testing.T, c fidoClient, rk string) string {
+	t.Helper()
+	code, body := c.post("/api/security/step-up", map[string]any{"method": "recovery", "recovery_key": rk})
+	var su model.StepUpVerifyResponse
+	mustDecode(t, code, http.StatusOK, body, &su, "recovery step-up")
+	return su.StepUpToken
+}
+
+func credRowID(t *testing.T, st model.Store, key *fidoKey) string {
+	t.Helper()
+	c, err := st.GetWebAuthnCredentialByCredID(context.Background(), key.credIDB64())
+	if err != nil {
+		t.Fatalf("GetWebAuthnCredentialByCredID: %v", err)
+	}
+	return c.ID
+}
+
+// Once a Vault exists, a login-only step-up grant cannot remove any key, and
+// the last Vault-wrapped key cannot be removed while encrypted Pods exist even
+// though a login-only passkey remains.
+func TestDeleteWebAuthnRequiresVaultStepUpAndKeepsLastVaultKey(t *testing.T) {
+	st, srv := newFidoTestServer(t)
+	vaultKey, loginOnly := newFidoKey(t), newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("33333333333333333333333333333333"))
+	fin, cookie := bootstrapEnroll(t, st, srv, vaultKey, prf)
+	rk, _ := fin["recovery_key"].(string)
+	if rk == "" {
+		t.Fatalf("bootstrap = %v", fin)
+	}
+	enrollWithToken(t, st, srv, loginOnly, "", "enroll", "ryan")
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	vaultID, loginID := credRowID(t, st, vaultKey), credRowID(t, st, loginOnly)
+
+	// A login-only grant (no Vault key).
+	var b secBeginResp
+	code, body := c.post("/api/security/webauthn/authenticate/begin", map[string]any{"purpose": "step_up"})
+	mustDecode(t, code, http.StatusOK, body, &b, "authenticate/begin step_up")
+	code, body = c.post("/api/security/step-up", map[string]any{
+		"method": "webauthn", "challenge_id": b.ChallengeID,
+		"credential": loginOnly.assertionPayload(t, b.challenge(), 1, 0x01|0x04),
+	})
+	var su model.StepUpVerifyResponse
+	mustDecode(t, code, http.StatusOK, body, &su, "login-only step-up")
+
+	for _, id := range []string{vaultID, loginID} {
+		if code, body := c.deleteKey(id, su.StepUpToken); code != http.StatusForbidden {
+			t.Fatalf("delete %s with login-only grant code=%d body=%s, want 403", id, code, body)
+		}
+	}
+	if code, body := c.deleteKey(vaultID, ""); code != http.StatusForbidden {
+		t.Fatalf("delete without grant code=%d body=%s, want 403", code, body)
+	}
+
+	// An encrypted Pod: the only Vault-wrapped key cannot go, even with a Vault grant.
+	if _, err := st.CreatePod(context.Background(), model.Pod{
+		OwnerUserID: user, CreatedBy: user, Slug: "secret", DisplayName: "Secret",
+		Encrypted: true, AutoLockSeconds: 3600,
+	}); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	vtok := recoveryStepUp(t, c, rk)
+	if code, body := c.deleteKey(vaultID, vtok); code != http.StatusBadRequest {
+		t.Fatalf("delete last Vault key with encrypted Pods code=%d body=%s, want 400", code, body)
+	}
+	if _, err := st.GetWebAuthnCredentialByCredID(context.Background(), vaultKey.credIDB64()); err != nil {
+		t.Fatal("last Vault key was removed")
+	}
+
+	// The login-only key can go with a Vault grant (the Vault key still logs in).
+	if code, body := c.deleteKey(loginID, vtok); code != http.StatusNoContent {
+		t.Fatalf("delete login-only key with Vault grant code=%d body=%s, want 204", code, body)
+	}
+	if vcfg, _ := st.GetVaultConfig(context.Background(), user); vcfg == nil {
+		t.Fatal("Vault removed while a Vault key and encrypted Pods remain")
+	}
+	if code, body := c.deleteKey("no-such-key", vtok); code != http.StatusNotFound {
+		t.Fatalf("delete unknown key code=%d body=%s, want 404", code, body)
+	}
+}
+
+// With a backup Vault key and no encrypted Pods, a Vault grant removes a Vault
+// key; removing the last Vault-wrapped key (only login-only keys left) drops
+// the Vault.
+func TestDeleteWebAuthnLastVaultKeyWithoutPodsDropsVault(t *testing.T) {
+	st, srv := newFidoTestServer(t)
+	vaultKey, loginOnly := newFidoKey(t), newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("44444444444444444444444444444444"))
+	fin, cookie := bootstrapEnroll(t, st, srv, vaultKey, prf)
+	rk, _ := fin["recovery_key"].(string)
+	enrollWithToken(t, st, srv, loginOnly, "", "enroll", "ryan")
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+
+	if code, body := c.deleteKey(credRowID(t, st, vaultKey), recoveryStepUp(t, c, rk)); code != http.StatusNoContent {
+		t.Fatalf("delete Vault key code=%d body=%s, want 204", code, body)
+	}
+	if vcfg, _ := st.GetVaultConfig(context.Background(), user); vcfg != nil {
+		t.Fatalf("Vault kept with no Vault key and no encrypted Pods: %+v", vcfg)
+	}
+}
+
 func newProxyTestServer(t *testing.T) (model.Store, *server.Server) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))

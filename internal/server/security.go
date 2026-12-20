@@ -922,50 +922,61 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 	if stepTok == "" {
 		stepTok = strings.TrimSpace(r.Header.Get("X-Step-Up-Token"))
 	}
-	if !s.deps.Vault.ValidStepUpToken(user, stepTok) {
-		writeError(w, http.StatusForbidden, "Step-up verification required before removing a hardware security key.")
-		return
-	}
-
-	creds, err := s.deps.Store.ListWebAuthnCredentials(r.Context(), user)
+	vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	// In fido mode, never allow deleting the last login passkey.
-	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
-		targetID := r.PathValue("credID")
-		loginCount := 0
-		var targetCanLogin bool
-		for i := range creds {
-			if creds[i].CanLogin {
-				loginCount++
-			}
-			if creds[i].ID == targetID {
-				targetCanLogin = creds[i].CanLogin
-			}
-		}
-		if targetCanLogin && loginCount <= 1 {
-			writeError(w, http.StatusBadRequest, "Cannot remove your last login passkey.")
+	// Once a Vault exists, removing a key needs a step-up grant that proves
+	// possession of the Vault key (a Vault-wrapped key or the offline recovery
+	// key); a grant from a login-only passkey is not enough. Without a Vault,
+	// any valid step-up grant will do.
+	if vcfg != nil {
+		priv, ok := s.deps.Vault.StepUpVaultKey(user, stepTok)
+		keyOK := ok && len(priv) == 32
+		vault.ZeroBytes(priv)
+		if !keyOK {
+			writeError(w, http.StatusForbidden, "Verify a Vault key or your offline recovery key before removing a hardware security key.")
 			return
 		}
-	}
-	if len(creds) <= 1 {
-		if pods, perr := s.deps.Store.ListPodsForUser(r.Context(), user); perr == nil {
-			for _, p := range pods {
-				if p.Encrypted {
-					writeError(w, http.StatusBadRequest, "Cannot remove your last hardware security key while encrypted Pods exist. Enroll a backup key first.")
-					return
-				}
-			}
-		}
+	} else if !s.deps.Vault.ValidStepUpToken(user, stepTok) {
+		writeError(w, http.StatusForbidden, "Step-up verification required before removing a hardware security key.")
+		return
 	}
 
-	if err := s.deps.Store.DeleteWebAuthnCredential(r.Context(), r.PathValue("credID"), user); err != nil {
+	targetID := r.PathValue("credID")
+	var target *model.WebAuthnCredential
+	loginCount := 0
+	for i := range creds {
+		if creds[i].CanLogin {
+			loginCount++
+		}
+		if creds[i].ID == targetID {
+			target = &creds[i]
+		}
+	}
+	if target == nil {
+		writeError(w, http.StatusNotFound, "unknown security key")
+		return
+	}
+	// In fido mode, never allow deleting the last login passkey.
+	if s.deps.Cfg.EffectiveAuthMode() == "fido" && target.CanLogin && loginCount <= 1 {
+		writeError(w, http.StatusBadRequest, "Cannot remove your last login passkey.")
+		return
+	}
+	// Never remove the last key that can unlock the Vault while encrypted Pods
+	// exist, even if login-only passkeys remain (they cannot unlock Pods).
+	if strings.TrimSpace(target.WrappedKey) != "" && len(vaultWrappedCredentials(creds)) <= 1 && s.hasAnyEncryptedPods(r.Context(), user) {
+		writeError(w, http.StatusBadRequest, "Cannot remove your last Vault key while encrypted Pods exist. Enroll a backup key first.")
+		return
+	}
+
+	if err := s.deps.Store.DeleteWebAuthnCredential(r.Context(), targetID, user); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	if remaining, lerr := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); lerr == nil && len(remaining) == 0 && !s.hasAnyEncryptedPods(r.Context(), user) {
+	// Drop the Vault once nothing can unlock it and nothing needs it.
+	if remaining, lerr := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); lerr == nil && len(vaultWrappedCredentials(remaining)) == 0 && !s.hasAnyEncryptedPods(r.Context(), user) {
 		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
 	}
 	w.WriteHeader(http.StatusNoContent)
