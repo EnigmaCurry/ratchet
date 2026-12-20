@@ -153,7 +153,7 @@ def main(argv):
     ROOT = os.path.realpath(args.workspace)
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     srv.daemon_threads = True
-    print("ratchet shader view on 127.0.0.1:%d" % srv.server_address[1], flush=True)
+    print("ratchet shader view on %s:%d" % srv.server_address[:2], flush=True)
     if args.idle_exit > 0:
         def watch():
             while time.monotonic() - LAST_REQUEST < args.idle_exit:

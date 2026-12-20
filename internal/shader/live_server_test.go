@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -49,6 +50,19 @@ func TestLiveServer(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(ws, "link.frag")); err != nil {
 		t.Fatal(err)
 	}
+	// A sibling folder whose name starts with the workspace's ("wsX" beside
+	// "ws"): the prefix check must be on "ws/", not "ws".
+	if err := os.MkdirAll(ws+"X", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws+"X", "s.frag"), []byte("sibling"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A FIFO: opening it would block the server, so it must be refused as
+	// not a regular file before it is opened.
+	if err := syscall.Mkfifo(filepath.Join(ws, "pipe.frag"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -63,18 +77,22 @@ func TestLiveServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("server did not start: %v", err)
 	}
-	m := regexp.MustCompile(`127\.0\.0\.1:(\d+)`).FindStringSubmatch(line)
+	m := regexp.MustCompile(`on (\S+):(\d+)`).FindStringSubmatch(line)
 	if m == nil {
-		t.Fatalf("no port in %q", line)
+		t.Fatalf("no address in %q", line)
 	}
-	base := "http://127.0.0.1:" + m[1]
+	if m[1] != "127.0.0.1" {
+		t.Fatalf("the server listens on %s; it must listen on loopback only (127.0.0.1)", m[1])
+	}
+	base := "http://127.0.0.1:" + m[2]
+	client := &http.Client{Timeout: 5 * time.Second}
 	get := func(path string, hdr map[string]string) (*http.Response, string) {
 		t.Helper()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 		for k, v := range hdr {
 			req.Header.Set(k, v)
 		}
-		res, err := http.DefaultClient.Do(req)
+		res, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,11 +126,14 @@ func TestLiveServer(t *testing.T) {
 		"/src?path=/workspace/shaders":                    404, // a directory
 		"/src?path=/workspace/missing.frag":               404,
 		"/src?path=/workspace/big.frag":                   413,
+		"/src?path=/workspace/../wsX/s.frag":              404, // a sibling folder named like the workspace
+		"/src?path=/workspace/pipe.frag":                  404, // a FIFO
+		"/src?path=/workspaceX/s.frag":                    404,
 		"/src":                                            404,
 		"/server.py":                                      404,
 		"/shaders/":                                       404,
 	} {
-		if res, body := get(path, nil); res.StatusCode != want || strings.Contains(body, "outside") || body == "no" {
+		if res, body := get(path, nil); res.StatusCode != want || strings.Contains(body, "outside") || strings.Contains(body, "sibling") || body == "no" {
 			t.Errorf("%s: %d %q, want %d", path, res.StatusCode, body, want)
 		}
 	}
