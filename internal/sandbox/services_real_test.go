@@ -86,6 +86,101 @@ func cliExec(rt string) svcExecFunc {
 	}
 }
 
+// svcReqTag tags a request's context, so execLog can tell its execs apart
+// from those of the supervision loop.
+type svcReqTag struct{}
+
+func withReqTag(ctx context.Context, tag string) context.Context {
+	return context.WithValue(ctx, svcReqTag{}, tag)
+}
+
+// execRec is one recorded exec: its container, the tag of the request that
+// ran it (if any), when it ran, how it ended and its script's first line.
+// One still running has a zero end.
+type execRec struct {
+	cid, tag   string
+	start, end time.Time
+	code       int
+	err        error
+	script     string
+}
+
+// execLog records the execs a svcExecFunc runs, so a test can judge them by
+// how they ended (a helper that blocks is KILLed by its in-container timeout,
+// code 137, or abandoned by its context, an error) rather than by wall-clock
+// time, which on a loaded host is mostly the runtime's exec latency.
+type execLog struct {
+	mu   sync.Mutex
+	recs []*execRec
+}
+
+func (l *execLog) wrap(base svcExecFunc) svcExecFunc {
+	return func(ctx context.Context, cid string, cfg ExecConfig) (string, string, int, error) {
+		sc := cfg.Cmd[len(cfg.Cmd)-1]
+		if i := strings.IndexByte(sc, '\n'); i >= 0 {
+			sc = sc[:i]
+		}
+		tag, _ := ctx.Value(svcReqTag{}).(string)
+		r := &execRec{cid: cid, tag: tag, start: time.Now(), script: sc}
+		l.mu.Lock()
+		l.recs = append(l.recs, r)
+		l.mu.Unlock()
+		so, se, code, err := base(ctx, cid, cfg)
+		l.mu.Lock()
+		r.end, r.code, r.err = time.Now(), code, err
+		l.mu.Unlock()
+		return so, se, code, err
+	}
+}
+
+// execs returns copies of the recorded execs that keep accepts and that
+// overlap [from, to], the running ones ending at to.
+func (l *execLog) execs(from, to time.Time, keep func(execRec) bool) []execRec {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []execRec
+	for _, r := range l.recs {
+		c := *r
+		if c.end.IsZero() {
+			c.end = to
+		}
+		if c.end.After(from) && c.start.Before(to) && keep(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func onCtr(cid string) func(execRec) bool { return func(r execRec) bool { return r.cid == cid } }
+
+func withTag(tag string) func(execRec) bool { return func(r execRec) bool { return r.tag == tag } }
+
+// span returns the longest stretch of [from, to] that none of rs covers, and
+// the time they cover.
+func span(rs []execRec, from, to time.Time) (longest, covered time.Duration) {
+	rs = slices.Clone(rs)
+	sort.Slice(rs, func(i, j int) bool { return rs[i].start.Before(rs[j].start) })
+	at := from
+	for _, r := range rs {
+		s, e := r.start, r.end
+		if s.Before(at) {
+			s = at
+		}
+		if e.After(to) {
+			e = to
+		}
+		if s.After(at) {
+			longest = max(longest, s.Sub(at))
+		}
+		if e.After(at) {
+			covered += e.Sub(s)
+			at = e
+		}
+	}
+	longest = max(longest, to.Sub(at))
+	return longest, covered
+}
+
 func TestServicesRealContainer(t *testing.T) {
 	rt, ctr, image := newSvcBox(t)
 	ctx := context.Background()
@@ -683,7 +778,8 @@ restart = "no"
 	if out, code := sh(sandboxUserSpec, "cat > /workspace/etc/services.toml <<'EOF'\n"+file+"EOF"); code != 0 {
 		t.Fatalf("write file: %s", out)
 	}
-	runtime := execSvcRuntime{exec: cliExec(rt)}
+	var xl execLog
+	runtime := execSvcRuntime{exec: xl.wrap(cliExec(rt))}
 	pod := model.Pod{ID: "forge", Slug: "forge"}
 	newSV := func() *serviceSupervisor {
 		sv := newServiceSupervisor(runtime)
@@ -833,7 +929,10 @@ restart = "no"
 	}
 
 	// The services file and a log flipped between a regular file and a FIFO
-	// while they are read: every read is quick, whichever it meets.
+	// while they are read: every read returns at once, whichever it meets.
+	// Its time is one exec's, so it is judged by how it ended: a read that
+	// blocked would be KILLed by its timeout (137: "timed out" from
+	// readConfig, an error from tail) or abandoned by its context.
 	flip := `f=$1; while :; do rm -f "$f"; mkfifo "$f"; sleep 0.01; rm -f "$f"; echo x > "$f"; sleep 0.01; done`
 	for _, f := range []string{"/workspace/etc/services.toml", "/workspace/var/log/services/flood.log"} {
 		cmd := exec.Command(rt, "exec", "-u", sandboxUserSpec, ctr, "bash", "-c", flip, "flip", f)
@@ -842,23 +941,40 @@ restart = "no"
 		}
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	}
-	var worst time.Duration
+	fctx := withReqTag(ctx, "flip")
+	readErrs := map[string]int{}
 	for i := 0; i < 20; i++ {
-		start := time.Now()
-		_, _, _ = runtime.readConfig(ctx, ctr)
-		if d := time.Since(start); d > worst {
-			worst = d
+		// nil (read, or absent), refused before the read, refused after it,
+		// or the read itself failed (the file gone between check and open:
+		// dd's own message comes first).
+		if _, _, err := runtime.readConfig(fctx, ctr); err != nil {
+			msg := err.Error()
+			switch {
+			case msg == "not a regular file", msg == "changed while it was read", msg == "read failed",
+				strings.HasPrefix(msg, "dd: failed to open "):
+				readErrs[msg]++
+			default:
+				t.Fatalf("readConfig while flipping: %v", err)
+			}
 		}
-		start = time.Now()
-		_, _ = runtime.tail(ctx, ctr, "flood", 10)
-		if d := time.Since(start); d > worst {
-			worst = d
+		if _, err := runtime.tail(fctx, ctr, "flood", 10); err != nil {
+			t.Fatalf("tail while flipping: %v", err)
 		}
 	}
-	t.Logf("slowest read while flipping: %v", worst)
-	if worst > 3*time.Second {
-		t.Fatalf("a read took %v while its file flipped to a FIFO", worst)
+	var worst time.Duration
+	rs := xl.execs(time.Time{}, time.Now(), withTag("flip"))
+	if len(rs) != 40 {
+		t.Fatalf("%d execs while flipping, want 40", len(rs))
 	}
+	for _, r := range rs {
+		ok := r.err == nil && (r.code == 0 || r.code == 3 ||
+			(strings.HasPrefix(r.script, "f=/workspace/etc/services.toml") && (r.code == 4 || r.code == 5)))
+		if !ok {
+			t.Fatalf("a read blocked or failed while its file flipped (%v, code %d, err %v): %q", r.end.Sub(r.start), r.code, r.err, r.script)
+		}
+		worst = max(worst, r.end.Sub(r.start))
+	}
+	t.Logf("slowest read while flipping: %v; readConfig refusals: %v", worst, readErrs)
 	// Stop the flippers (their exec sessions) before the leftover check.
 	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = flip ] && kill -KILL "${p#/proc/}"; done; true`); code != 0 {
 		t.Fatalf("stop flippers: %s", out)
