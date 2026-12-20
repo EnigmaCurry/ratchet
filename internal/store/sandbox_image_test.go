@@ -68,7 +68,7 @@ func TestMigrateSandboxImagesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if res.Defaulted != 3 || res.Approved != 1 || len(res.Quarantined) != 2 {
+	if res.Defaulted != 3 || len(res.DefaultedPodIDs) != 3 || res.Approved != 1 || len(res.Quarantined) != 2 {
 		t.Fatalf("migration result = %+v, want 3 defaulted, 1 approved, 2 quarantined", res)
 	}
 	want := map[string]struct{ image, setBy, status string }{

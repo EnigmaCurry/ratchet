@@ -2,7 +2,11 @@ package sandbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -83,4 +87,208 @@ func (f *fakeDocker) getContainer(name string) *fakeContainer {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.containers[name]
+}
+
+// restartedManager is a new SandboxManager on the same engine, as after a
+// control-plane restart: it knows the Pod's container by name only.
+func restartedManager(t *testing.T, m *SandboxManager) *SandboxManager {
+	t.Helper()
+	m2, err := NewManager(m.cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	return m2
+}
+
+// After a restart (container known by name only), a quarantined Pod's
+// running container is still torn down at the next ensure.
+func TestEnsureQuarantinedRemovesContainerByNameAfterRestart(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	ctx := context.Background()
+	pod := testPod("quarrestart")
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	m2 := restartedManager(t, mgr)
+	pod.SandboxImage = "attacker/img:1"
+	if err := m2.EnsurePodResources(ctx, pod); !errors.Is(err, model.ErrPodImageNotApproved) {
+		t.Fatalf("ensure after restart: %v", err)
+	}
+	if c := fd.getContainer(PodContainerName(pod)); c != nil {
+		t.Fatalf("container known only by name survived: %s", c.image)
+	}
+}
+
+// bootLegacyDerived boots pod with ExtraPackages on base (approved for the
+// setup), so its derived image is built FROM base and a container runs it.
+func bootLegacyDerived(t *testing.T, mgr *SandboxManager, fd *fakeDocker, pod model.Pod, base string) model.Pod {
+	t.Helper()
+	pod.ExtraPackages = []string{"jq"}
+	pod.SandboxImage = base
+	pod.SandboxImageSetBy = "setup"
+	fd.mu.Lock()
+	fd.images[base] = true
+	fd.mu.Unlock()
+	if err := mgr.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("legacy boot: %v", err)
+	}
+	return pod
+}
+
+func (f *fakeDocker) builds() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.buildCount
+}
+
+func (f *fakeDocker) imageID(tag string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fakeImageIDLocked(tag)
+}
+
+// A derived image built FROM a base the Pod no longer names (an unapproved
+// custom base before the row was defaulted by the migration or reset) is
+// rebuilt from the current base, and a container still running it (known by
+// name only, after a restart) is replaced, never reused.
+func TestEnsureRebuildsDerivedImageBuiltOnAnotherBase(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+		ctx := context.Background()
+		pod := bootLegacyDerived(t, mgr, fd, testPod("legacy"), "attacker/img:1")
+		tag := PodCustomImageName(pod)
+		staleID := fd.imageID(tag)
+		if c := fd.getContainer(PodContainerName(pod)); c == nil || c.imageID != staleID {
+			t.Fatalf("setup: container %+v not on the derived image", c)
+		}
+		builds := fd.builds()
+
+		// The row now reads "use the default", with no setter.
+		pod.SandboxImage, pod.SandboxImageSetBy = "", ""
+		m := mgr
+		if restart {
+			m = restartedManager(t, mgr)
+		}
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatalf("restart=%v ensure: %v", restart, err)
+		}
+		if fd.builds() != builds+1 {
+			t.Fatalf("restart=%v: stale derived image reused (builds %d -> %d)", restart, builds, fd.builds())
+		}
+		fd.mu.Lock()
+		df := fd.lastDockerfile
+		fd.mu.Unlock()
+		if !strings.HasPrefix(df, "FROM ratchet-sandbox:latest\n") || !strings.Contains(df, `ratchet.base-image-id="`+fd.imageID("ratchet-sandbox:latest")+`"`) {
+			t.Fatalf("restart=%v: rebuilt on the wrong base:\n%s", restart, df)
+		}
+		c := fd.getContainer(PodContainerName(pod))
+		if c == nil || c.imageID == staleID || c.imageID != fd.imageID(tag) {
+			t.Fatalf("restart=%v: container not recreated on the fresh build: %+v", restart, c)
+		}
+		// Now current: the next ensure reuses it without another build.
+		cid := c.id
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		if fd.builds() != builds+1 || fd.getContainer(PodContainerName(pod)).id != cid {
+			t.Fatalf("restart=%v: a current derived image was rebuilt or its container replaced", restart)
+		}
+	}
+}
+
+// A derived image is rebuilt when the base tag now names another image, and
+// when it carries no record of its base (built before the label existed).
+func TestEnsureRebuildsDerivedImageOnBaseIDChangeOrMissingLabel(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	ctx := context.Background()
+	pod := testPod("drift")
+	pod.ExtraPackages = []string{"jq"}
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	builds := fd.builds()
+
+	// The operator's base tag is re-pointed at a new image.
+	fd.mu.Lock()
+	fd.setFakeImageLocked("ratchet-sandbox:latest", "new-base", nil)
+	fd.mu.Unlock()
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if fd.builds() != builds+1 {
+		t.Fatalf("base ID change did not rebuild (builds %d -> %d)", builds, fd.builds())
+	}
+
+	// A legacy derived image without the label.
+	fd.mu.Lock()
+	fd.imageLabels[PodCustomImageName(pod)] = nil
+	fd.mu.Unlock()
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if fd.builds() != builds+2 {
+		t.Fatalf("unlabelled derived image was reused (builds %d -> %d)", builds, fd.builds())
+	}
+}
+
+// A running container is reused only if it runs the derived image's current
+// build (by image ID), not an older image under the same tag.
+func TestEnsureReplacesContainerOnOlderDerivedBuild(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	ctx := context.Background()
+	pod := testPod("rebuilt")
+	pod.ExtraPackages = []string{"jq"}
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	old := fd.getContainer(PodContainerName(pod))
+	if _, err := mgr.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	c := fd.getContainer(PodContainerName(pod))
+	if c == nil || c.id == old.id || c.imageID != fd.imageID(PodCustomImageName(pod)) {
+		t.Fatalf("container on an older build was reused: old=%s new=%+v", old.id, c)
+	}
+}
+
+// fakeImageIDLocked returns tag's image ID: the one a build or test set, else
+// one derived from the tag. Caller holds f.mu.
+func (f *fakeDocker) fakeImageIDLocked(tag string) string {
+	if id, ok := f.imageIDs[tag]; ok {
+		return id
+	}
+	sum := sha256.Sum256([]byte(tag))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// setFakeImageLocked gives tag a fresh image ID (from seed) and labels.
+func (f *fakeDocker) setFakeImageLocked(tag, seed string, labels map[string]string) {
+	if f.imageIDs == nil {
+		f.imageIDs = map[string]string{}
+	}
+	if f.imageLabels == nil {
+		f.imageLabels = map[string]map[string]string{}
+	}
+	sum := sha256.Sum256([]byte(seed))
+	f.imageIDs[tag] = "sha256:" + hex.EncodeToString(sum[:])
+	f.imageLabels[tag] = labels
+}
+
+var fakeLabelRe = regexp.MustCompile(`([A-Za-z0-9._-]+)="([^"]*)"`)
+
+func parseFakeDockerfileLabels(dockerfile string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(dockerfile, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "LABEL ") {
+			continue
+		}
+		for _, m := range fakeLabelRe.FindAllStringSubmatch(line, -1) {
+			out[m[1]] = m[2]
+		}
+	}
+	return out
 }

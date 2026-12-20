@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -189,17 +190,27 @@ func main() {
 		})
 	}
 	// Stop any container still running from a quarantined image (one started
-	// before images became admin-only); the sandbox refuses to boot it again.
+	// before images became admin-only; the sandbox refuses to boot it again),
+	// and the containers of Pods the migration moved to the default image
+	// (they may run an image built on the old base; the sandbox rebuilds a
+	// derived image whose recorded base is not the current one).
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		pods, perr := st.ListPods(ctx)
 		if perr != nil {
+			log.Printf("ratchet [WARN] sandbox image sweep: list pods: %v", perr)
 			return
 		}
+		defaulted := map[string]bool{}
+		for _, id := range imgMig.DefaultedPodIDs {
+			defaulted[id] = true
+		}
 		for _, p := range pods {
-			if p.SandboxImageStatusFor(cfg.SandboxImage) == model.SandboxImageStatusQuarantined {
-				_ = sb.ResetPodVM(ctx, p)
+			if defaulted[p.ID] || p.SandboxImageStatusFor(cfg.SandboxImage) == model.SandboxImageStatusQuarantined {
+				if rerr := sb.ResetPodVM(ctx, p); rerr != nil && !errors.Is(rerr, sandbox.ErrNotFound) {
+					log.Printf("ratchet [WARN] sandbox image sweep: stop pod %s: %v", p.Slug, rerr)
+				}
 			}
 		}
 	}()

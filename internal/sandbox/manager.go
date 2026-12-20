@@ -555,6 +555,48 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if hasExtraPkgs {
 		image = PodCustomImageName(pod)
 	}
+	// A derived extra-packages image is used only if it was built FROM the
+	// current base, by image ID. One built on another base (one the Pod no
+	// longer names, e.g. an unapproved custom image since reset, or an older
+	// image under the base's tag), or with no record of its base, is removed
+	// with any container from it and rebuilt, never reused.
+	derivedID := ""
+	if hasExtraPkgs {
+		id, current, derr := m.derivedImageCurrent(ctx, pod, baseImage)
+		if derr != nil {
+			return "", derr
+		}
+		if !current {
+			_ = m.docker.RemoveContainer(ctx, cname, true)
+			if ps.containerID != "" {
+				_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
+			}
+			ps.containerID = ""
+			m.clearRunningPod(pod)
+			_ = m.docker.RemoveImage(ctx, image, true)
+			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
+				m.removePodFirewallLocked(ctx, ps, pod)
+				return "", fmt.Errorf("build pod custom image %q: %w", image, berr)
+			}
+			id, current, derr = m.derivedImageCurrent(ctx, pod, baseImage)
+			if derr != nil {
+				return "", derr
+			}
+			if !current {
+				return "", fmt.Errorf("build pod custom image %q: the rebuilt image does not record base %s", image, baseImage)
+			}
+		}
+		derivedID = id
+	}
+	// imageMatches reports whether a container runs the target image and, for
+	// a derived image, exactly its current build.
+	imageMatches := func(insp *ContainerInspect) bool {
+		if !sameImageRef(insp.Config.Image, image) {
+			return false
+		}
+		return !hasExtraPkgs || normImageID(insp.Image) == normImageID(derivedID)
+	}
+
 	// The capability profile is part of the spec too: a container created
 	// with another one (or before profiles were labelled) is recreated.
 	rt := m.RuntimeInfo(ctx)
@@ -567,7 +609,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		if ps.containerID != "" {
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-				if insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 					m.recordRunningPod(pod)
 					return insp.ID, nil
 				}
@@ -577,7 +619,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 		}
 		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-			if insp.State.Running && insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
 				return insp.ID, nil
@@ -594,7 +636,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ierr != nil || !insp.State.Running {
 					return "", false, nil
 				}
-				if insp.Config.User != sandboxUserSpec || !sameImageRef(insp.Config.Image, image) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User != sandboxUserSpec || !imageMatches(insp) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
 					return "", false, nil
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
@@ -3494,10 +3536,24 @@ func validateBaseSandboxImage(raw string) (string, error) {
 	return img, nil
 }
 
-func buildPodImageContextTar(baseImage string, pkgs []string) ([]byte, error) {
+// Labels on a derived per-Pod image naming the exact base it was built FROM:
+// the base reference and its image ID at build time. ensureLocked rebuilds a
+// derived image whose recorded base ID is not the current base's.
+const (
+	labelDerivedBaseImage   = "ratchet.base-image"
+	labelDerivedBaseImageID = "ratchet.base-image-id"
+)
+
+var imageIDRe = regexp.MustCompile(`^(sha256:)?[0-9a-f]{12,64}$`)
+
+func buildPodImageContextTar(baseImage, baseImageID string, pkgs []string) ([]byte, error) {
+	if !imageIDRe.MatchString(baseImageID) {
+		return nil, fmt.Errorf("sandbox: invalid base image id %q", baseImageID)
+	}
 	dockerfile := fmt.Sprintf(
-		"FROM %s\nUSER 0\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\nUSER 1000:1000\n",
+		"FROM %s\nLABEL %s=%q %s=%q\nUSER 0\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\nUSER 1000:1000\n",
 		baseImage,
+		labelDerivedBaseImage, baseImage, labelDerivedBaseImageID, baseImageID,
 		strings.Join(pkgs, " "),
 	)
 	var buf bytes.Buffer
@@ -3572,7 +3628,11 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	if err != nil {
 		return "", err
 	}
-	tarBytes, err := buildPodImageContextTar(baseImage, cleanPkgs)
+	baseID, err := m.resolveBaseImageID(ctx, baseImage, onLog)
+	if err != nil {
+		return "", err
+	}
+	tarBytes, err := buildPodImageContextTar(baseImage, baseID, cleanPkgs)
 	if err != nil {
 		return "", err
 	}
@@ -3593,6 +3653,61 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 		return "", err
 	}
 	return customTag, nil
+}
+
+// resolveBaseImageID returns the image ID of baseImage, pulling it first when
+// it is not on the engine.
+func (m *SandboxManager) resolveBaseImageID(ctx context.Context, baseImage string, onLog func(line string)) (string, error) {
+	insp, err := m.docker.InspectImage(ctx, baseImage)
+	if errors.Is(err, ErrNotFound) {
+		if onLog != nil {
+			onLog(fmt.Sprintf("Base image %s not present locally; pulling...", baseImage))
+		}
+		if perr := m.docker.PullImage(ctx, baseImage); perr != nil {
+			return "", fmt.Errorf("pull base image %q: %w", baseImage, perr)
+		}
+		insp, err = m.docker.InspectImage(ctx, baseImage)
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspect base image %q: %w", baseImage, err)
+	}
+	if strings.TrimSpace(insp.ID) == "" {
+		return "", fmt.Errorf("inspect base image %q: no image id", baseImage)
+	}
+	return insp.ID, nil
+}
+
+func normImageID(id string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "sha256:")
+}
+
+// derivedImageCurrent reports whether pod's derived extra-packages image
+// exists and was built FROM the current base image, by image ID (so neither a
+// base the Pod no longer names nor an older image under the base's tag
+// counts). It returns the derived image's ID when current.
+func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod, baseImage string) (string, bool, error) {
+	di, err := m.docker.InspectImage(ctx, PodCustomImageName(pod))
+	if errors.Is(err, ErrNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("inspect pod image: %w", err)
+	}
+	want := normImageID(di.Config.Labels[labelDerivedBaseImageID])
+	if want == "" || strings.TrimSpace(di.Config.Labels[labelDerivedBaseImage]) != baseImage {
+		return "", false, nil
+	}
+	bi, err := m.docker.InspectImage(ctx, baseImage)
+	if errors.Is(err, ErrNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("inspect base image: %w", err)
+	}
+	if normImageID(bi.ID) != want {
+		return "", false, nil
+	}
+	return di.ID, true, nil
 }
 
 // normalizeSignal maps a user signal name to a kill(1) signal name.

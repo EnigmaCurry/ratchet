@@ -18,6 +18,11 @@ type SandboxImageMigration struct {
 	// a derived per-Pod package image) and now hold "" (follow
 	// RATCHET_SANDBOX_IMAGE).
 	Defaulted int
+	// DefaultedPodIDs are those rows' Pods. A container or derived
+	// extra-packages image from before may still be built on the old base:
+	// the caller stops their containers (the sandbox rebuilds a derived
+	// image whose recorded base is not the current one).
+	DefaultedPodIDs []string
 	// Approved rows hold a custom image on a Pod whose owner is an active
 	// admin; the owner is recorded as the admin who set it.
 	Approved int
@@ -105,6 +110,7 @@ func (s *SQLiteStore) MigrateSandboxImages(ctx context.Context, operatorImage st
 				return out, fmt.Errorf("store: migrate pods.sandbox_image: %w", err)
 			}
 			out.Defaulted++
+			out.DefaultedPodIDs = append(out.DefaultedPodIDs, r.id)
 		case strings.TrimSpace(r.setBy) != "":
 			continue
 		case r.ownerAdmin:

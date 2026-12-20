@@ -66,6 +66,7 @@ type ExecConfig struct {
 type ContainerInspect struct {
 	ID    string `json:"Id"`
 	Name  string `json:"Name"`
+	Image string `json:"Image"` // the image ID the container was created from
 	State struct {
 		Running bool   `json:"Running"`
 		Status  string `json:"Status"`
@@ -594,6 +595,26 @@ func (c *DockerClient) BuildImage(ctx context.Context, tag string, tarContext io
 		return fmt.Errorf("docker build %q: read stream: %w", tag, err)
 	}
 	return nil
+}
+
+// ImageInspect is the subset of `GET /images/<name>/json` Ratchet reads.
+type ImageInspect struct {
+	ID     string `json:"Id"`
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+}
+
+// InspectImage inspects an image by tag or ID, or returns ErrNotFound.
+func (c *DockerClient) InspectImage(ctx context.Context, image string) (*ImageInspect, error) {
+	var out ImageInspect
+	if _, err := c.doJSON(ctx, http.MethodGet, "/images/"+image+"/json", nil, nil, &out); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
 }
 
 // RemoveImage deletes a Docker image by tag or ID (`DELETE /images/<image>`),

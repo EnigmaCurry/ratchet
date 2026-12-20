@@ -159,7 +159,7 @@ func TestDockerClientBuildImageAndRemoveImage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewDockerClient: %v", err)
 		}
-		tarBytes, err := buildPodImageContextTar("ratchet-sandbox:latest", []string{"emacs-nox", "ffmpeg"})
+		tarBytes, err := buildPodImageContextTar("ratchet-sandbox:latest", "sha256:0123456789abcdef", []string{"emacs-nox", "ffmpeg"})
 		if err != nil {
 			t.Fatalf("buildPodImageContextTar: %v", err)
 		}
@@ -321,7 +321,11 @@ func TestSandboxManagerBuildPodImageAndEnsureAutoRebuild(t *testing.T) {
 	if !builtExists {
 		t.Fatalf("expected %q in fakeDocker images", wantTag)
 	}
+	fd.mu.Lock()
+	baseID := fd.fakeImageIDLocked("ratchet-sandbox:latest")
+	fd.mu.Unlock()
 	wantDF := "FROM ratchet-sandbox:latest\n" +
+		"LABEL ratchet.base-image=\"ratchet-sandbox:latest\" ratchet.base-image-id=\"" + baseID + "\"\n" +
 		"USER 0\n" +
 		"ENV DEBIAN_FRONTEND=noninteractive\n" +
 		"RUN apt-get update && apt-get install -y --no-install-recommends emacs-nox ffmpeg && rm -rf /var/lib/apt/lists/*\n" +
@@ -462,6 +466,8 @@ func TestSandboxManagerBuildPodImageConcurrentSerialization(t *testing.T) {
 		case strings.HasPrefix(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/json"):
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		case r.URL.Path == "/images/ratchet-sandbox:latest/json" && r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{"Id":"sha256:0123456789abcdef"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -527,6 +533,8 @@ func TestRemovePodResourcesSerializesWithInFlightBuild(t *testing.T) {
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "{\"stream\":\"Successfully built\\n\"}\n")
+		case r.URL.Path == "/images/ratchet-sandbox:latest/json" && r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{"Id":"sha256:0123456789abcdef"}`)
 		case strings.HasPrefix(r.URL.Path, "/images/") && r.Method == http.MethodDelete:
 			img := strings.TrimPrefix(r.URL.Path, "/images/")
 			mu.Lock()

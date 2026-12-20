@@ -36,6 +36,7 @@ type fakeContainer struct {
 	id               string
 	name             string
 	image            string
+	imageID          string
 	hostname         string
 	user             string
 	running          bool
@@ -129,6 +130,8 @@ type fakeDocker struct {
 
 	pulledImages   []string
 	removedImages  []string
+	imageIDs       map[string]string            // tag -> image ID (default: derived from the tag); see fakeImageIDLocked
+	imageLabels    map[string]map[string]string // tag -> labels (from a build's LABEL lines)
 	buildCount     int
 	lastBuildTag   string
 	lastDockerfile string
@@ -417,6 +420,26 @@ func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs
 }
 
 func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs []string) {
+	if r.Method == http.MethodGet && len(segs) >= 3 && segs[len(segs)-1] == "json" {
+		img := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/images/"), "/json")
+		f.mu.Lock()
+		exists := f.images[img]
+		var id string
+		var labels map[string]string
+		if exists {
+			id = f.fakeImageIDLocked(img)
+			labels = f.imageLabels[img]
+		}
+		f.mu.Unlock()
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprintf(w, `{"message":"No such image: %s"}`, img)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": map[string]any{"Labels": labels}})
+		return
+	}
 	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
 		img := r.URL.Query().Get("fromImage")
 		f.mu.Lock()
@@ -432,6 +455,8 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 		f.mu.Lock()
 		existed := f.images[img]
 		delete(f.images, img)
+		delete(f.imageIDs, img)
+		delete(f.imageLabels, img)
 		f.removedImages = append(f.removedImages, img)
 		f.mu.Unlock()
 		if !existed {
@@ -520,6 +545,7 @@ func (f *fakeDocker) handleBuild(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	if tag != "" {
 		f.images[tag] = true
+		f.setFakeImageLocked(tag, fmt.Sprintf("%s#build%d", tag, f.buildCount), parseFakeDockerfileLabels(dockerfile))
 	}
 	f.mu.Unlock()
 
@@ -641,6 +667,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		id:             id,
 		name:           name,
 		image:          body.Image,
+		imageID:        f.fakeImageIDLocked(body.Image),
 		hostname:       body.Hostname,
 		user:           body.User,
 		env:            body.Env,
@@ -702,8 +729,9 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		}
 	}
 	resp := map[string]any{
-		"Id":   c.id,
-		"Name": "/" + c.name,
+		"Id":    c.id,
+		"Name":  "/" + c.name,
+		"Image": c.imageID,
 		"State": map[string]any{
 			"Running": c.running,
 			"Status":  "running",

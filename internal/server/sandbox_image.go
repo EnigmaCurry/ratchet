@@ -71,9 +71,13 @@ func (s *Server) resolveSandboxImageRequest(u model.User, raw, current, currentS
 	return clean, u.ID, 0, ""
 }
 
-// applyPodSandboxImageChange restarts a Pod whose base image changed: its
-// container (and sidecar) are removed and any derived extra-packages image is
-// dropped so the next boot rebuilds it from the new base.
+// applyPodSandboxImageChange acts on a Pod whose base image changed: the
+// derived extra-packages image (built FROM the old base) is always dropped, so
+// the next boot rebuilds it from the new base, and the container (and
+// sidecar) is removed so it restarts on the new image. A locked encrypted Pod
+// has no container to restart, so only the restart is skipped for it; the
+// sandbox also rebuilds any derived image whose recorded base is not the
+// current one.
 func (s *Server) applyPodSandboxImageChange(ctx context.Context, before, after model.Pod) {
 	if strings.TrimSpace(before.SandboxImage) == strings.TrimSpace(after.SandboxImage) &&
 		before.SandboxImageStatusFor(s.operatorSandboxImage()) == after.SandboxImageStatusFor(s.operatorSandboxImage()) {
@@ -83,16 +87,18 @@ func (s *Server) applyPodSandboxImageChange(ctx context.Context, before, after m
 		return
 	}
 	if strings.TrimSpace(before.SandboxImage) != strings.TrimSpace(after.SandboxImage) {
-		if s.podSSH != nil {
-			s.podSSH.ClosePod(after.ID)
-		}
-		s.ClosePodPreviewTunnels(after.ID)
-		s.ClosePodCDPSessions(after.ID)
-		_ = s.deps.Sandbox.ResetPodVM(ctx, after)
 		if len(after.ExtraPackages) > 0 {
 			if builder, ok := s.deps.Sandbox.(podImageBuilder); ok {
 				_, _ = builder.BuildPodImage(ctx, after, nil, nil)
 			}
+		}
+		if !s.isPodLocked(after) {
+			if s.podSSH != nil {
+				s.podSSH.ClosePod(after.ID)
+			}
+			s.ClosePodPreviewTunnels(after.ID)
+			s.ClosePodCDPSessions(after.ID)
+			_ = s.deps.Sandbox.ResetPodVM(ctx, after)
 		}
 	}
 	s.publishPodVMStatus(ctx, after)

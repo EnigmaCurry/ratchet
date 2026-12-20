@@ -394,3 +394,51 @@ func TestPodArchiveDoesNotCarrySandboxImage(t *testing.T) {
 		t.Fatalf("import set the sandbox image: %q/%q", got.SandboxImage, got.SandboxImageSetBy)
 	}
 }
+
+// Resetting a locked encrypted Pod's quarantined image to the default still
+// drops its derived extra-packages image (built FROM the quarantined base),
+// so it cannot be booted after the Pod is unlocked. Only the restart is
+// skipped while locked.
+func TestResetLockedPodSandboxImageDropsDerivedImage(t *testing.T) {
+	f := newSandboxImageFixture(t)
+	ctx := context.Background()
+	pod, err := f.st.CreatePod(ctx, model.Pod{
+		OwnerUserID: f.alice.ID, CreatedBy: f.alice.ID, Slug: "lockedq",
+		SandboxImage: "attacker/img:1", ExtraPackages: []string{"jq"},
+		Encrypted: true, AutoLockSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		do   func() *httptest.ResponseRecorder
+	}{
+		{"PUT default", func() *httptest.ResponseRecorder {
+			return f.do(f.alice.ID, http.MethodPut, "/api/pods/"+pod.ID, map[string]any{"slug": "lockedq", "sandbox_image": "default"})
+		}},
+		{"admin set", func() *httptest.ResponseRecorder {
+			return f.do(f.admin.ID, http.MethodPut, "/api/admin/pods/"+pod.ID+"/sandbox-image", map[string]any{"sandbox_image": "registry.example/tools:2"})
+		}},
+	} {
+		f.sb.mu.Lock()
+		f.sb.buildCalls = nil
+		f.sb.mu.Unlock()
+		rec := tc.do()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s on locked Pod: %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+		f.sb.mu.Lock()
+		calls := append([]podBuildCall(nil), f.sb.buildCalls...)
+		f.sb.mu.Unlock()
+		dropped := false
+		for _, c := range calls {
+			if c.pod.ID == pod.ID && len(c.pkgs) == 0 {
+				dropped = true
+			}
+		}
+		if !dropped {
+			t.Fatalf("%s on a locked Pod did not drop the derived image (build calls %+v)", tc.name, calls)
+		}
+	}
+}
