@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -24,6 +25,9 @@ type Client struct {
 	maxConcurrent    int
 	defaultMaxTokens int
 	httpc            *http.Client
+	// noStreamOptions is set once the upstream rejects stream_options, so
+	// later requests leave it out instead of failing and retrying each time.
+	noStreamOptions atomic.Bool
 
 	mu         sync.Mutex
 	cond       *sync.Cond
@@ -237,6 +241,10 @@ func toWireMessages(msgs []model.ChatMessage) []wireChatMessage {
 func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	cur := req
 	resp, err := c.runStreamOnce(ctx, cur, onDelta)
+	if err != nil && !c.noStreamOptions.Load() && isUnsupportedStreamOptionsErr(err) {
+		c.noStreamOptions.Store(true)
+		resp, err = c.runStreamOnce(ctx, cur, onDelta)
+	}
 	if err != nil && cur.ReasoningEffort != "" && isUnsupportedReasoningEffortErr(err) {
 		cur.ReasoningEffort = ""
 		resp, err = c.runStreamOnce(ctx, cur, onDelta)
@@ -250,6 +258,17 @@ func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta f
 		}
 	}
 	return resp, err
+}
+
+// isUnsupportedStreamOptionsErr reports an upstream 400/422 that names
+// stream_options, from a server that does not accept the usage request.
+func isUnsupportedStreamOptionsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return (strings.Contains(s, "stream_options") || strings.Contains(s, "include_usage")) &&
+		(strings.Contains(s, "400") || strings.Contains(s, "422"))
 }
 
 func isUnsupportedReasoningEffortErr(err error) bool {
@@ -332,11 +351,13 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		Model:           modelName,
 		Messages:        toWireMessages(messages),
 		Stream:          true,
-		StreamOptions:   &streamOptions{IncludeUsage: true},
 		MaxTokens:       maxTokens,
 		Temperature:     req.Temperature,
 		Tools:           req.Tools,
 		ReasoningEffort: req.ReasoningEffort,
+	}
+	if !c.noStreamOptions.Load() {
+		body.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {

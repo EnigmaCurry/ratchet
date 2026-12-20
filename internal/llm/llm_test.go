@@ -610,6 +610,15 @@ func TestCompleteStreamRequestsUsageAndReadsTrailingUsageChunk(t *testing.T) {
 			wantPrompt: 4321,
 		},
 		{
+			name: "real usage then a zero usage object",
+			chunks: []string{
+				`{"choices":[{"delta":{"content":"hi"}}]}`,
+				`{"choices":[],"usage":{"prompt_tokens":987,"completion_tokens":3}}`,
+				`{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}`,
+			},
+			wantPrompt: 987,
+		},
+		{
 			name: "no usage",
 			chunks: []string{
 				`{"choices":[{"delta":{"content":"hi"}}]}`,
@@ -642,5 +651,43 @@ func TestCompleteStreamRequestsUsageAndReadsTrailingUsageChunk(t *testing.T) {
 				t.Fatalf("stream_options = %#v, want include_usage=true", gotBody["stream_options"])
 			}
 		})
+	}
+}
+
+func TestCompleteStreamDropsRejectedStreamOptions(t *testing.T) {
+	var mu sync.Mutex
+	var withOpts, without int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		_, has := body["stream_options"]
+		if has {
+			withOpts++
+		} else {
+			without++
+		}
+		mu.Unlock()
+		if has {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"Unrecognized request argument supplied: stream_options","type":"invalid_request_error"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "", "test-model", 1, 128)
+	for i := 0; i < 2; i++ {
+		resp, err := c.CompleteStream(context.Background(), model.ChatRequest{Priority: model.PriorityUI, Messages: chat("hi")}, nil)
+		if err != nil || resp.Content != "ok" {
+			t.Fatalf("call %d: content=%q err=%v", i, resp.Content, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if withOpts != 1 || without != 2 {
+		t.Fatalf("requests with stream_options=%d without=%d, want 1 and 2 (dropped after the first rejection)", withOpts, without)
 	}
 }
