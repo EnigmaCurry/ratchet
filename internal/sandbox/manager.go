@@ -2697,7 +2697,7 @@ func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, con
 	if err != nil {
 		return err
 	}
-	return m.writeFileRaw(ctx, containerID, clean, content)
+	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(content), len(content))
 }
 
 // WriteFileBytesIfActive writes raw bytes to a /workspace file only when the
@@ -2736,31 +2736,8 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 		return false, err
 	}
 	m.touchPod(pod)
-
-	dir := filepath.Dir(clean)
-	if _, _, _, err := m.execInContainer(ctx, ps.containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          []string{"mkdir", "-p", dir},
-	}, false); err != nil {
+	if err := m.writeFileAtomic(ctx, ps.containerID, clean, bytes.NewReader(data), len(data)); err != nil {
 		return false, err
-	}
-	execID, err := m.docker.CreateExec(ctx, ps.containerID, ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", `exec cat > "$1"`, "sh", clean},
-	})
-	if err != nil {
-		return false, err
-	}
-	_, stderr, code, err := m.docker.StartExecAttached(ctx, execID, bytes.NewReader(data))
-	if err != nil {
-		return false, err
-	}
-	if code != 0 {
-		return false, fmt.Errorf("sandbox: write %s failed (exit %d): %s", clean, code, string(stderr))
 	}
 	return true, nil
 }
@@ -2789,53 +2766,68 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 	if !strings.Contains(current, target) {
 		return fmt.Errorf("sandbox: edit_file target not found in %s", path)
 	}
-	return m.writeFileAtomic(ctx, containerID, clean, strings.ReplaceAll(current, target, replacement))
+	updated := strings.ReplaceAll(current, target, replacement)
+	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(updated), len(updated))
 }
 
-func (m *SandboxManager) writeFileRaw(ctx context.Context, containerID, path, content string) error {
-	dir := filepath.Dir(path)
-	if _, _, _, err := m.execInContainer(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          []string{"mkdir", "-p", dir},
-	}, false); err != nil {
-		return err
-	}
+// atomicWriteScript (sh -c SCRIPT sh PATH SIZE NONCE, data on stdin, run as
+// the sandbox user) replaces a file so that no abort or cancel can leave it
+// truncated or half-written: the data goes to a temporary file next to the
+// target first, is checked to be exactly SIZE bytes (a stdin cut short by a
+// cancelled client is refused, and the target left as it was), and is then
+// renamed over the target. It keeps what an in-place `cat > PATH` kept: a
+// symlink is written through (its target is replaced), an existing file's
+// mode is kept, and a file the sandbox user does not own, or one with other
+// hard links, is rewritten in place from the complete temporary copy so its
+// owner and links stay. Anything but a regular file (a FIFO, a directory)
+// is refused rather than opened.
+const atomicWriteScript = `# ratchet-atomic-write
+set -e
+t=$1 n=$2
+if [ -L "$t" ]; then
+	r=$(readlink -f -- "$t") || r=
+	[ -n "$r" ] || { echo "cannot resolve symlink $t" >&2; exit 1; }
+	t=$r
+fi
+if [ -e "$t" ] && [ ! -f "$t" ]; then echo "$t is not a regular file" >&2; exit 1; fi
+d=$(dirname -- "$t")
+mkdir -p -- "$d"
+inplace=
+if [ -w "$d" ]; then tmp=$t.ratchet-tmp-$$-$3; else tmp=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
+trap 'rm -f -- "$tmp"' EXIT
+(set -C; cat > "$tmp")
+got=$(($(wc -c < "$tmp")))
+[ "$got" -eq "$n" ] || { echo "short write to $t: $got of $n bytes" >&2; exit 1; }
+if [ -e "$t" ]; then
+	if [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
+	if [ -z "$inplace" ]; then chmod "$(stat -c %a -- "$t")" -- "$tmp"; fi
+fi
+if [ -n "$inplace" ]; then
+	cat -- "$tmp" > "$t"
+else
+	mv -f -- "$tmp" "$t"
+fi
+`
+
+// writeFileAtomic writes size bytes from data to path in the container
+// (atomicWriteScript): an aborted or cancelled write leaves the old file.
+func (m *SandboxManager) writeFileAtomic(ctx context.Context, containerID, path string, data io.Reader, size int) error {
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
 		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", `exec cat > "$1"`, "sh", path},
+		Cmd:          []string{"sh", "-c", atomicWriteScript, "sh", path, strconv.Itoa(size), strconv.FormatInt(time.Now().UnixNano(), 36)},
 	})
 	if err != nil {
 		return err
 	}
-	_, stderr, code, err := m.docker.StartExecAttached(ctx, execID, strings.NewReader(content))
+	_, stderr, code, err := m.docker.StartExecAttached(ctx, execID, data)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("sandbox: write %s failed (exit %d): %s", path, code, stderr)
-	}
-	return nil
-}
-
-func (m *SandboxManager) writeFileAtomic(ctx context.Context, containerID, path, content string) error {
-	tmp := fmt.Sprintf("%s.ratchet-tmp-%d", path, time.Now().UnixNano())
-	if err := m.writeFileRaw(ctx, containerID, tmp, content); err != nil {
-		return err
-	}
-	_, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          []string{"mv", "-f", tmp, path},
-	}, false)
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return fmt.Errorf("sandbox: atomic move failed: %s", stderr)
+		return fmt.Errorf("sandbox: write %s failed (exit %d): %s", path, code, strings.TrimSpace(string(stderr)))
 	}
 	return nil
 }

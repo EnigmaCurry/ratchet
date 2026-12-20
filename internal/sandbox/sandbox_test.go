@@ -1534,6 +1534,22 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	if strings.Contains(script, "ratchet-secret-write") {
 		return f.runSecretWrite(cmd, stdin)
 	}
+	if strings.Contains(script, "# ratchet-atomic-write") {
+		// writeFileAtomic: sh -c SCRIPT sh PATH SIZE NONCE; a short stdin
+		// leaves the file as it was.
+		if len(cmd) < 7 {
+			return "", "sh: bad args", 1
+		}
+		n, _ := strconv.Atoi(cmd[5])
+		if len(stdin) != n {
+			return "", fmt.Sprintf("short write to %s: %d of %d bytes\n", cmd[4], len(stdin), n), 1
+		}
+		f.mu.Lock()
+		f.dirs[filepath.Dir(cmd[4])] = true
+		f.fs[cmd[4]] = string(stdin)
+		f.mu.Unlock()
+		return "", "", 0
+	}
 	if strings.Contains(script, "cat >") {
 		if len(cmd) >= 5 {
 			f.mu.Lock()
