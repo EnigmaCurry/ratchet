@@ -40,10 +40,20 @@ func (e *DockerError) Error() string {
 }
 
 // Is reports whether e matches the given sentinel by status code.
+//
+// Podman can answer a container removal racing an exec operation with a 500
+// whose body still names the missing container ("retrieving exec session ...
+// from container ...: no container with ID ... found in database: no such
+// container") where Docker answers a clean 404. Such a 500 is a not-found in
+// substance — the container is gone — so errors.Is maps it to ErrNotFound as
+// well; a 500 that does not name a missing container (an engine failure, or
+// a different exec teardown race) stays a plain error.
 func (e *DockerError) Is(target error) bool {
 	switch target {
 	case ErrNotFound:
-		return e.Status == http.StatusNotFound
+		return e.Status == http.StatusNotFound ||
+			(e.Status == http.StatusInternalServerError &&
+				strings.Contains(strings.ToLower(e.Message), "no such container"))
 	case ErrConflict:
 		return e.Status == http.StatusConflict
 	}

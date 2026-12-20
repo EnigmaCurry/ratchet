@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -293,5 +295,168 @@ func TestEncryptedSecurityOptsNeverDisableLabels(t *testing.T) {
 		if got := hasSecurityOption(tc.opts, "name=selinux"); got != tc.want {
 			t.Errorf("hasSecurityOption(%v) = %v, want %v", tc.opts, got, tc.want)
 		}
+	}
+}
+
+// TestDockerErrorPodmanExecRemovalRaceIsNotFound: a container removal racing
+// an exec operation can make Podman answer the exec endpoint with a 500 whose
+// body still names the missing container, where Docker answers a clean 404.
+// The client classifies that 500 as ErrNotFound (the container is gone); a 500
+// that does not name a missing container (another exec teardown race, an
+// engine failure) stays a plain error.
+func TestDockerErrorPodmanExecRemovalRaceIsNotFound(t *testing.T) {
+	const raceBody = `{"cause":"no such container","message":"retrieving exec session 818b3e73289748be7ce64eeb4ef8e5ec18a06814cdb1735ef2a16ada3fdc6ba7 from container 862f2b69cf7800dfb6a414f1d8b4fcc46ee834252062a9d233ac8e53e59d79da: no container with ID 862f2b69cf7800dfb6a414f1d8b4fcc46ee834252062a9d233ac8e53e59d79da found in database: no such container","response":500}`
+	for _, tc := range []struct {
+		name string
+		err  *DockerError
+		want bool
+	}{
+		{"404 not found", &DockerError{Status: http.StatusNotFound, Message: `{"message":"No such container: abc123"}`}, true},
+		{"podman exec/removal race 500", &DockerError{Status: http.StatusInternalServerError, Message: raceBody}, true},
+		{"podman race 500, different casing", &DockerError{Status: http.StatusInternalServerError, Message: `{"message":"No Such Container: ratchet-pod-demo"}`}, true},
+		{"500 exec teardown race without the container name", &DockerError{Status: http.StatusInternalServerError, Message: `{"message":"retrieving exec session 818b from container 862f: getting the PID handle for pid 242727: no such process"}`}, false},
+		{"500 exec exit file timeout", &DockerError{Status: http.StatusInternalServerError, Message: `{"message":"retrieving exec session 818b from container 862f: timed out waiting for file /run/user/1000/containers/overlay-containers/862f/exec_pid"}`}, false},
+		{"500 engine failure", &DockerError{Status: http.StatusInternalServerError, Message: `{"message":"internal engine error"}`}, false},
+		{"409 conflict", &DockerError{Status: http.StatusConflict, Message: `{"message":"conflict"}`}, false},
+	} {
+		if got := errors.Is(tc.err, ErrNotFound); got != tc.want {
+			t.Errorf("%s: errors.Is(err, ErrNotFound) = %v, want %v (%v)", tc.name, got, tc.want, tc.err)
+		}
+	}
+
+	// End to end through the client: the race 500 on an exec inspect and on
+	// a container removal both read as "already gone".
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/exec/"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, raceBody)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, raceBody)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+	m, err := NewManager(config.Config{DockerHost: srv.URL})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := m.docker.InspectExec(ctx, "818b3e73"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("InspectExec race 500 err = %v, want ErrNotFound", err)
+	}
+	if err := m.docker.RemoveContainer(ctx, "ratchet-pod-demo", true); err != nil {
+		t.Errorf("RemoveContainer race 500 err = %v, want nil (already gone)", err)
+	}
+}
+
+// TestResetPodVMPodmanRemovalErrorWithGoneContainer: a container removal
+// racing an exec session can make Podman answer the removal with an error
+// even though the container is gone, and the error body need not name the
+// missing container (DockerError.Is only classifies the variants that do).
+// When the Pod container is really gone the reset succeeds; when the
+// container still exists the error surfaces.
+func TestResetPodVMPodmanRemovalErrorWithGoneContainer(t *testing.T) {
+	const raceBody = `{"cause":"no such process","message":"retrieving exec session 818b3e73 from container 862f2b69: getting the PID handle for pid 242727: no such process","response":500}`
+	var mu sync.Mutex
+	gone := true
+	var removed []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
+			name := strings.TrimPrefix(r.URL.Path, "/containers/")
+			mu.Lock()
+			removed = append(removed, name)
+			mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, raceBody)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json") && strings.HasPrefix(r.URL.Path, "/containers/"):
+			mu.Lock()
+			isGone := gone
+			mu.Unlock()
+			if isGone {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"no such container"}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":         "862f2b69cf78",
+				"State":      map[string]any{"Running": true, "Status": "running"},
+				"Config":     map[string]any{"Image": "ratchet-sandbox:latest"},
+				"HostConfig": map[string]any{},
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+
+	m, err := NewManager(config.Config{DockerHost: srv.URL, SandboxImage: "ratchet-sandbox:latest"})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx := context.Background()
+	pod := testPod("infra")
+
+	// The container is gone under the removal error: the reset succeeds.
+	gone = true
+	if err := m.ResetPodVM(ctx, pod); err != nil {
+		t.Fatalf("ResetPodVM with the container gone: %v", err)
+	}
+	mu.Lock()
+	sawPod := slices.Contains(removed, "ratchet-pod-infra")
+	mu.Unlock()
+	if !sawPod {
+		t.Errorf("ResetPodVM never asked to remove ratchet-pod-infra; removals = %v", removed)
+	}
+
+	// The removal errors but the container still exists: the error surfaces.
+	gone = false
+	err = m.ResetPodVM(ctx, pod)
+	if err == nil {
+		t.Fatal("ResetPodVM with the container still present: err = nil, want the removal error")
+	}
+	if !strings.Contains(err.Error(), "HTTP 500") {
+		t.Errorf("ResetPodVM err = %v, want the engine's 500", err)
+	}
+}
+
+// TestServePodTerminalContainerRemovedUnderTerminal: a container removed
+// under a running terminal (a reset, an idle reap) makes the terminal's
+// follow-up exec inspect fail once its stream ends. When Podman answers that
+// race with the 500 DockerError.Is classifies as ErrNotFound, the terminal
+// reports ErrTerminalNotRunning instead of surfacing the engine error.
+func TestServePodTerminalContainerRemovedUnderTerminal(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("termgone")
+
+	// Boot the container up front so ServePodTerminal's ensure reuses it
+	// and runs no boot execs of its own.
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	// The terminal's exec stream ends (the container died under it) and the
+	// follow-up inspect answers Podman's removal-race 500.
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, stdin io.Reader, stdout io.Writer) bool {
+		return true // serve nothing; the hijacked stream closes
+	}
+	f.execInspectHook = func(ex *fakeExec) (int, string) {
+		if ex.cfg.Tty {
+			return http.StatusInternalServerError, `{"cause":"no such container","message":"retrieving exec session 818b from container 862f: no container with ID 862f found in database: no such container","response":500}`
+		}
+		return 0, ""
+	}
+	f.mu.Unlock()
+
+	_, _, err := m.ServePodTerminal(ctx, pod, true, "", 24, 80, strings.NewReader(""), io.Discard, nil)
+	if !errors.Is(err, model.ErrTerminalNotRunning) {
+		t.Fatalf("ServePodTerminal err = %v, want ErrTerminalNotRunning", err)
 	}
 }

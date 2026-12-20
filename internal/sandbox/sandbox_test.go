@@ -177,6 +177,12 @@ type fakeDocker struct {
 	// message (e.g. an entrypoint missing from the image).
 	startHook func(c *fakeContainer) (status int, msg string)
 
+	// execInspectHook, when set, may answer an exec inspect with its own
+	// status and body (a non-zero status); zero falls through to the fake's
+	// own answer (e.g. a Podman 500 from an exec operation racing a
+	// container removal).
+	execInspectHook func(ex *fakeExec) (status int, body string)
+
 	// removedOrder lists removed containers by name, in order;
 	// removeRefused the removals refused for a dependent container.
 	removedOrder  []string
@@ -1012,6 +1018,7 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 		AttachStdout bool     `json:"AttachStdout"`
 		AttachStderr bool     `json:"AttachStderr"`
 		AttachStdin  bool     `json:"AttachStdin"`
+		Tty          bool     `json:"Tty"`
 		Env          []string `json:"Env"`
 		WorkingDir   string   `json:"WorkingDir"`
 		Cmd          []string `json:"Cmd"`
@@ -1035,6 +1042,7 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 			AttachStdout: body.AttachStdout,
 			AttachStderr: body.AttachStderr,
 			AttachStdin:  body.AttachStdin,
+			Tty:          body.Tty,
 			Env:          body.Env,
 			WorkingDir:   body.WorkingDir,
 			Cmd:          body.Cmd,
@@ -1139,6 +1147,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 func (f *fakeDocker) handleExecInspect(w http.ResponseWriter, _ *http.Request, id string) {
 	f.mu.Lock()
 	ex, ok := f.execs[id]
+	hook := f.execInspectHook
 	if !ok {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
@@ -1147,6 +1156,13 @@ func (f *fakeDocker) handleExecInspect(w http.ResponseWriter, _ *http.Request, i
 	}
 	running, code := ex.running, ex.exitCode
 	f.mu.Unlock()
+	if hook != nil {
+		if status, body := hook(ex); status != 0 {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, `{"ID":%q,"Running":%v,"ExitCode":%d}`, id, running, code)
 }

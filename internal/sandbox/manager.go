@@ -4009,8 +4009,16 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		m.stopCryptHelperLocked(ctx, pod)
 	}
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
-		m.removePodFirewallLocked(ctx, ps, pod)
-		return err
+		// A container removal racing an exec session can make Podman
+		// answer the removal with an error even though the container is
+		// gone, sometimes with a body that does not name the missing
+		// container (DockerError.Is only classifies the variants that
+		// do). If the Pod container is really gone the reset succeeded;
+		// carry on with the rest of the teardown.
+		if _, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod)); !errors.Is(ierr, ErrNotFound) {
+			m.removePodFirewallLocked(ctx, ps, pod)
+			return err
+		}
 	}
 	ps.containerID = ""
 	m.removePodFirewallLocked(ctx, ps, pod)
@@ -4410,6 +4418,14 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		case terminalExitViewHeld:
 			err = ErrTerminalViewHeld
 		}
+	}
+
+	// A container removed under the terminal (a reset, an idle reap) makes
+	// its exec operations fail; Podman can answer the removal race with a
+	// 500 that DockerError.Is classifies as ErrNotFound. The terminal died
+	// with its container: report it as not running, not as an engine error.
+	if err != nil && errors.Is(err, ErrNotFound) {
+		err = model.ErrTerminalNotRunning
 	}
 
 	bctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
