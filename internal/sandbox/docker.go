@@ -61,8 +61,11 @@ type ExecConfig struct {
 	Cmd          []string
 	User         string
 
-	// rootSentinel is the line a rootShellExec script prints on stdout when
-	// it succeeds (checkRootExec); never sent to the engine.
+	// rootSentinel is the line a rootShellExec or probeShellExec script
+	// prints on stdout when it succeeds (checkRootExec, probeSucceeded). It
+	// is part of Cmd, so the engine and the container see it; that is
+	// harmless, since knowing it does not let anyone write to the exec's
+	// stdout. It is not a field of the engine's exec request.
 	rootSentinel string
 }
 

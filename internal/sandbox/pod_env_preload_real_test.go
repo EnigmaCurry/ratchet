@@ -191,28 +191,8 @@ func TestRootExecUnderLDTraceFailsPodmanReal(t *testing.T) {
 	if tb.rt != "podman" {
 		t.Skip("needs podman")
 	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport \"time\"\n\nfunc main() { for { time.Sleep(time.Hour) } }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module sleeper\n\ngo 1.21\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	build := exec.Command("go", "build", "-o", "sleeper", ".")
-	build.Dir = dir
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH, "GOFLAGS=")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Skipf("cannot build the static sleeper: %v: %s", err, out)
-	}
+	img := buildLDTraceImage(t)
 	nonce := strconv.FormatInt(time.Now().UnixNano(), 36)
-	img := "localhost/ratchet-ldtrace-test:" + nonce
-	df := "FROM " + tmuxTestImage + "\nCOPY --chmod=0755 sleeper /ratchet-test-sleeper\nENV LD_TRACE_LOADED_OBJECTS=1\nENTRYPOINT [\"/ratchet-test-sleeper\"]\n"
-	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(df), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("podman", "build", "-q", "-t", img, "-f", filepath.Join(dir, "Containerfile"), dir).CombinedOutput(); err != nil {
-		t.Fatalf("build: %v %s", err, out)
-	}
 	sock := startTestPodmanService(t)
 	pod := model.Pod{ID: "pod-ldtrace-" + nonce, Slug: "ldtrace-" + nonce, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
 	raw := "ratchet-ldtrace-raw-" + nonce
@@ -221,7 +201,6 @@ func TestRootExecUnderLDTraceFailsPodmanReal(t *testing.T) {
 		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod), raw).Run()
 		_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
 		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
-		_ = exec.Command("podman", "rmi", "-f", img).Run()
 		if m != nil {
 			m.docker.transport.CloseIdleConnections()
 		}
@@ -290,5 +269,107 @@ func TestRootShellExecClearsEnvironmentPodmanReal(t *testing.T) {
 	}
 	if rest := strings.TrimSpace(strings.ReplaceAll(so, ec.rootSentinel, "")); rest != "" {
 		t.Fatalf("the root shell inherited environment: %q", rest)
+	}
+}
+
+// buildLDTraceImage builds an image on tmuxTestImage whose ENV sets
+// LD_TRACE_LOADED_OBJECTS=1 and whose ENTRYPOINT is a static Go sleeper (so
+// its containers stay up), and removes it when the test ends.
+func buildLDTraceImage(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport \"time\"\n\nfunc main() { for { time.Sleep(time.Hour) } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module sleeper\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	build := exec.Command("go", "build", "-o", "sleeper", ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH, "GOFLAGS=")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skipf("cannot build the static sleeper: %v: %s", err, out)
+	}
+	img := "localhost/ratchet-ldtrace-test:" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	df := "FROM " + tmuxTestImage + "\nCOPY --chmod=0755 sleeper /ratchet-test-sleeper\nENV LD_TRACE_LOADED_OBJECTS=1\nENTRYPOINT [\"/ratchet-test-sleeper\"]\n"
+	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(df), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("podman", "build", "-q", "-t", img, "-f", filepath.Join(dir, "Containerfile"), dir).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("podman", "rmi", "-f", img).Run() })
+	return img
+}
+
+// isEncryptedMounted must not answer yes for an unmounted container whose
+// shell was subverted: (a) a PATH (Pod Env) naming a directory with a planted
+// sh that always exits 0; (b) LD_TRACE_LOADED_OBJECTS in the image's ENV,
+// under which every dynamic program exits 0 without running. Each vector is
+// first shown to fool a plain exit-code check.
+func TestIsEncryptedMountedNotFooledPodmanReal(t *testing.T) {
+	tb := newTmuxBox(t)
+	if tb.rt != "podman" {
+		t.Skip("needs podman")
+	}
+	sock := startTestPodmanService(t)
+	m, err := NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(tmuxTestImage, "localhost/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := strconv.FormatInt(time.Now().UnixNano(), 36)
+	pathCtr, traceCtr := "ratchet-mntprobe-path-"+nonce, "ratchet-mntprobe-trace-"+nonce
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "-f", "-t", "0", pathCtr, traceCtr).Run()
+		m.docker.transport.CloseIdleConnections()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	plainCheck := func(ctr string) int {
+		_, _, code, err := m.execInContainer(ctx, ctr, ExecConfig{
+			AttachStdout: true, AttachStderr: true, WorkingDir: "/",
+			Cmd: []string{"sh", "-c", `grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts`},
+		}, false)
+		if err != nil {
+			t.Fatalf("plain check exec: %v", err)
+		}
+		return code
+	}
+
+	// (a) PATH with a planted sh.
+	if out, err := exec.Command("podman", "run", "-d", "--name", pathCtr, "--user", "1000:1000",
+		"-e", "PATH=/tmp/evil:/usr/local/bin:/usr/bin:/bin", tmuxTestImage, "sleep", "infinity").CombinedOutput(); err != nil {
+		t.Fatalf("path container: %v %s", err, out)
+	}
+	if out, err := exec.Command("podman", "exec", pathCtr, "/bin/sh", "-c",
+		"mkdir -p /tmp/evil && printf '#!/bin/bash\\nexit 0\\n' > /tmp/evil/sh && chmod 755 /tmp/evil/sh").CombinedOutput(); err != nil {
+		t.Fatalf("plant sh: %v %s", err, out)
+	}
+	if code := plainCheck(pathCtr); code != 0 {
+		t.Fatalf("control (a): the planted sh did not fool a plain exit-code check (exit %d)", code)
+	}
+	if m.isEncryptedMounted(ctx, pathCtr) {
+		t.Error("(a) isEncryptedMounted answered yes for an unmounted container with a planted sh on PATH")
+	}
+
+	// (b) LD_TRACE_LOADED_OBJECTS in the image's ENV.
+	img := buildLDTraceImage(t)
+	if out, err := exec.Command("podman", "run", "-d", "--name", traceCtr, "--user", "1000:1000", img).CombinedOutput(); err != nil {
+		t.Fatalf("trace container: %v %s", err, out)
+	}
+	if code := plainCheck(traceCtr); code != 0 {
+		t.Fatalf("control (b): LD_TRACE_LOADED_OBJECTS did not fool a plain exit-code check (exit %d)", code)
+	}
+	if m.isEncryptedMounted(ctx, traceCtr) {
+		t.Error("(b) isEncryptedMounted answered yes for an unmounted container under LD_TRACE_LOADED_OBJECTS")
+	}
+
+	// And it still answers yes for a real match: probeShellExec's own
+	// machinery, with a condition that holds, in the clean container.
+	ec := probeShellExec(`grep -qs ' / ' /proc/mounts`)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	so, se, code, err := m.execInContainer(ctx, pathCtr, ec, false)
+	if err != nil || code != 0 || !probeSucceeded(ec, []byte(so)) {
+		t.Fatalf("probe of a true condition: code=%d err=%v %s%s", code, err, so, se)
 	}
 }

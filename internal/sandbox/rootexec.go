@@ -88,10 +88,8 @@ func checkRootExec(ec ExecConfig, stdout []byte, what string) error {
 	if ec.rootSentinel == "" {
 		return fmt.Errorf("sandbox: %s: not a rootShellExec exec", what)
 	}
-	for _, line := range strings.Split(string(stdout), "\n") {
-		if strings.TrimRight(line, "\r") == ec.rootSentinel {
-			return nil
-		}
+	if hasSentinelLine(ec, stdout) {
+		return nil
 	}
 	return fmt.Errorf("sandbox: %s did not complete: the root shell exited 0 without running its script "+
 		"(an image ENV such as LD_TRACE_LOADED_OBJECTS?): %s", what, strings.TrimSpace(lastBytes(stdout, 512)))
@@ -103,4 +101,44 @@ func lastBytes(b []byte, n int) string {
 		b = b[len(b)-n:]
 	}
 	return string(b)
+}
+
+// hasSentinelLine reports whether stdout holds ec's sentinel as a line of its own.
+func hasSentinelLine(ec ExecConfig, stdout []byte) bool {
+	if ec.rootSentinel == "" {
+		return false
+	}
+	for _, line := range strings.Split(string(stdout), "\n") {
+		if strings.TrimRight(line, "\r") == ec.rootSentinel {
+			return true
+		}
+	}
+	return false
+}
+
+// probePath is the PATH of a probeShellExec shell.
+const probePath = "PATH=/usr/bin:/bin"
+
+// probeShellExec is the ExecConfig of a check whose answer Ratchet trusts
+// (isEncryptedMounted): run as the sandbox user from /, with rootExecEnv and
+// `/usr/bin/env -i PATH=/usr/bin:/bin /bin/sh -c 'test && printf TOKEN'`, so
+// neither the Pod's Env (a PATH naming a planted sh) nor the image's ENV
+// reaches it. The answer is yes only when probeSucceeded finds the per-call
+// token on stdout, never from the exit code alone: a variable an exec cannot
+// empty (LD_TRACE_LOADED_OBJECTS) makes the shell exit 0 without running.
+// test must be a shell condition (a pipeline or list, no `exit`).
+func probeShellExec(test string) ExecConfig {
+	sentinel := newRootSentinel()
+	return ExecConfig{
+		User:         sandboxUserSpec,
+		WorkingDir:   "/",
+		Env:          append([]string(nil), rootExecEnv...),
+		Cmd:          []string{"/usr/bin/env", "-i", probePath, "/bin/sh", "-c", "{ " + test + "; } && printf '%s\\n' " + sentinel},
+		rootSentinel: sentinel,
+	}
+}
+
+// probeSucceeded reports whether the probeShellExec ec ran and its test held.
+func probeSucceeded(ec ExecConfig, stdout []byte) bool {
+	return hasSentinelLine(ec, stdout)
 }

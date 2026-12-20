@@ -194,3 +194,69 @@ func TestEncryptedMountVerifiedAfterMountStep(t *testing.T) {
 		t.Fatalf("encrypted Pod container left running unmounted: %+v", c)
 	}
 }
+
+func TestProbeShellExecShape(t *testing.T) {
+	ec := probeShellExec("grep -qs x /proc/mounts")
+	if ec.User != sandboxUserSpec || ec.WorkingDir != "/" {
+		t.Fatalf("user/workdir = %q/%q", ec.User, ec.WorkingDir)
+	}
+	if !regexp.MustCompile(`^ratchet-root-exec-ok-[0-9a-f]{24}$`).MatchString(ec.rootSentinel) {
+		t.Fatalf("token = %q", ec.rootSentinel)
+	}
+	want := []string{"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-c",
+		"{ grep -qs x /proc/mounts; } && printf '%s\\n' " + ec.rootSentinel}
+	if !slices.Equal(ec.Cmd, want) {
+		t.Fatalf("cmd = %q, want %q", ec.Cmd, want)
+	}
+	if !slices.Equal(ec.Env, rootExecEnv) {
+		t.Fatalf("env = %q", ec.Env)
+	}
+	if probeShellExec("true").rootSentinel == ec.rootSentinel {
+		t.Fatal("two probes share a token")
+	}
+	if !probeSucceeded(ec, []byte(ec.rootSentinel+"\n")) {
+		t.Fatal("token line not accepted")
+	}
+	for _, out := range []string{"", "\tlinux-vdso.so.1\n", probeShellExec("true").rootSentinel + "\n", ec.rootSentinel + "x\n"} {
+		if probeSucceeded(ec, []byte(out)) {
+			t.Errorf("stdout %q accepted", out)
+		}
+	}
+	if probeSucceeded(ExecConfig{}, []byte("\n")) {
+		t.Error("an exec with no token accepted")
+	}
+}
+
+// isEncryptedMounted answers from the token, not the exit code: a shell that
+// exits 0 without running (LD_TRACE_LOADED_OBJECTS) gets no for an answer,
+// and a reused encrypted container is then not trusted.
+func TestIsEncryptedMountedNeedsToken(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{"pod-tok": bytes.Repeat([]byte{0xcd}, 32)}})
+	pod := testPod("tok")
+	pod.Encrypted = true
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	c := f.getContainer(PodContainerName(pod))
+	if c == nil || !m.isEncryptedMounted(ctx, c.id) {
+		t.Fatal("mounted container not reported mounted")
+	}
+	for _, ex := range snapshotExecs(f) {
+		if len(ex.Cmd) > 0 && ex.Cmd[0] == "sh" && strings.Contains(strings.Join(ex.Cmd, " "), "fuse\\.gocryptfs") {
+			t.Errorf("mount check ran a relative sh with the container env: %q", ex.Cmd)
+		}
+	}
+	f.mu.Lock()
+	f.rootExecSkip = true
+	f.mu.Unlock()
+	if m.isEncryptedMounted(ctx, c.id) {
+		t.Fatal("a shell that exited 0 without running was taken for a mount")
+	}
+	// Reuse is refused, and the reboot's mount step fails closed.
+	if err := m.EnsurePodResources(ctx, pod); err == nil {
+		t.Fatal("encrypted container reused or rebooted without a verified mount")
+	}
+}

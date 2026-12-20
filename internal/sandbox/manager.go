@@ -851,14 +851,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	return cid, nil
 }
 
+// isEncryptedMounted reports whether /workspace in containerID is a gocryptfs
+// mount. It gates booting and reusing encrypted Pod containers, so it runs
+// through probeShellExec: the Pod's Env and the image's ENV cannot answer
+// for it, and only the per-call token on stdout counts as yes.
 func (m *SandboxManager) isEncryptedMounted(ctx context.Context, containerID string) bool {
-	_, _, code, err := m.execInContainer(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		Cmd:          []string{"sh", "-c", `grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts`},
-	}, false)
-	return err == nil && code == 0
+	ec := probeShellExec(`grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts`)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	stdout, _, code, err := m.execInContainer(ctx, containerID, ec, false)
+	return err == nil && code == 0 && probeSucceeded(ec, []byte(stdout))
 }
 
 // mountEncryptedWorkspace initializes (on first boot) and FUSE-mounts
