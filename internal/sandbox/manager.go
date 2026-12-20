@@ -278,6 +278,9 @@ type podState struct {
 	// failed its own hardening check once (warnHardeningMismatchLocked).
 	hardeningWarned bool
 
+	// monitoring is set while a monitorPod pass runs for this Pod.
+	monitoring atomic.Bool
+
 	// detachGen counts DetachEncryptedWorkspace calls, made without ps.mu:
 	// a boot that read the DEK before one undoes its own mount.
 	detachGen atomic.Uint64
@@ -4571,6 +4574,7 @@ func (m *SandboxManager) fireVMStatus(st model.PodVMStatus) {
 func (m *SandboxManager) StartReaper(ctx context.Context) {
 	m.reapOnce.Do(func() {
 		go m.reaperLoop(ctx)
+		go m.monitorLoop(ctx)
 		go m.servicesLoop(ctx)
 	})
 }
@@ -4581,17 +4585,13 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 		reapInterval = 30 * time.Second
 	}
 	reapT := time.NewTicker(reapInterval)
-	monT := time.NewTicker(time.Second)
 	statsT := time.NewTicker(2 * time.Second)
 	defer reapT.Stop()
-	defer monT.Stop()
 	defer statsT.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-monT.C:
-			m.monitorPass(ctx)
 		case <-reapT.C:
 			m.reapPass(ctx)
 		case <-statsT.C:
@@ -4630,8 +4630,34 @@ func (m *SandboxManager) statsPass(ctx context.Context) {
 	}
 }
 
-// monitorPass polls tracked background jobs and fires exit callbacks once.
+// monitorLoop runs the background-job monitor on its own, apart from the
+// reaper and stats passes: every second it starts a pass for each Pod that
+// is not still in one (startMonitorPasses), without waiting for them, so a
+// slow or stuck Pod delays nobody else's exit notices, reaping or stats.
+func (m *SandboxManager) monitorLoop(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			m.startMonitorPasses(ctx)
+		}
+	}
+}
+
+// monitorPass runs one monitor pass over every Pod, concurrently, and waits
+// for the passes it started (a Pod still in an earlier pass is skipped).
 func (m *SandboxManager) monitorPass(ctx context.Context) {
+	m.startMonitorPasses(ctx).Wait()
+}
+
+// startMonitorPasses starts monitorPod for every known Pod not already in a
+// pass (ps.monitoring), each in its own goroutine: one Pod never runs two
+// passes at once, and the number of passes in flight is at most the number
+// of Pods.
+func (m *SandboxManager) startMonitorPasses(ctx context.Context) *sync.WaitGroup {
 	m.mu.Lock()
 	states := make([]*podState, 0, len(m.pods))
 	for _, ps := range m.pods {
@@ -4639,48 +4665,115 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, ps := range states {
-		pctx, unlock := ps.lock(ctx)
-		if ps.containerID == "" {
-			unlock()
+		if !ps.monitoring.CompareAndSwap(false, true) {
 			continue
 		}
-		cid := ps.containerID
-		// All of this Pod's reads under ps.mu share one deadline: a bot
-		// cannot hold the lock (and the reaper loop) with its proc files.
-		mctx, mcancel := context.WithTimeout(pctx, monitorPodTimeout)
-		// An encrypted Pod whose crypt helper stopped (gocryptfs crashed or
-		// was killed: the helper's main process exits with it) has a dead
-		// workspace (ENOTCONN): tear both down; the next use boots afresh.
-		if ps.pod.Encrypted && !m.cryptHelperRunning(mctx, ps.pod, cid) {
-			log.Printf("ratchet [WARN] Pod %q: its encrypted workspace's helper stopped; removing the Pod container (it restarts on next use)", ps.pod.Slug)
-			m.removePodContainersLocked(ctx, ps, ps.pod, cid)
-			ps.containerID = ""
-			m.removePodFirewallLocked(ctx, ps, ps.pod)
-			m.clearRunningPod(ps.pod)
-			ps.idleSince = nil
-			resetStatsLocked(ps)
-			markJobsKilledLocked(ps)
-			m.fireVMStatus(m.reapedStatus(ps.pod))
-			mcancel()
-			unlock()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer ps.monitoring.Store(false)
+			m.monitorPod(ctx, ps)
+		}()
+	}
+	return &wg
+}
+
+// monitorJobResult is what monitorPod read, outside ps.mu, for one job.
+type monitorJobResult struct {
+	job  *bgJob
+	code int
+	tail string
+}
+
+// monitorPod polls ps's unfinished background jobs and fires each exit
+// notice once. The proc-file reads (bounded together by monitorPodTimeout)
+// run outside ps.mu, on a snapshot of the container id and the jobs taken
+// under it; a result is applied, under ps.mu again, only if the container id
+// is unchanged and the job is still that Pod's same, unfinished job. A reset
+// (which marks jobs killed), a reboot, a removal or a job finished meanwhile
+// discards it, and marking a job finished under ps.mu is what decides the
+// one notice.
+func (m *SandboxManager) monitorPod(ctx context.Context, ps *podState) {
+	pctx, unlock := ps.lock(ctx)
+	if ps.containerID == "" {
+		unlock()
+		return
+	}
+	cid := ps.containerID
+	pod := ps.pod
+	// An encrypted Pod whose crypt helper stopped (gocryptfs crashed or
+	// was killed: the helper's main process exits with it) has a dead
+	// workspace (ENOTCONN): tear both down; the next use boots afresh.
+	hctx, hcancel := context.WithTimeout(pctx, monitorPodTimeout)
+	helperDead := pod.Encrypted && !m.cryptHelperRunning(hctx, pod, cid)
+	hcancel()
+	if helperDead {
+		log.Printf("ratchet [WARN] Pod %q: its encrypted workspace's helper stopped; removing the Pod container (it restarts on next use)", pod.Slug)
+		m.removePodContainersLocked(ctx, ps, pod, cid)
+		ps.containerID = ""
+		m.removePodFirewallLocked(ctx, ps, pod)
+		m.clearRunningPod(pod)
+		ps.idleSince = nil
+		resetStatsLocked(ps)
+		markJobsKilledLocked(ps)
+		m.fireVMStatus(m.reapedStatus(pod))
+		unlock()
+		return
+	}
+	var jobs []*bgJob
+	for _, job := range ps.jobs {
+		if job.FinishedAt == nil {
+			jobs = append(jobs, job)
+		}
+	}
+	notify := make(map[*bgJob]bool, len(jobs))
+	for _, job := range jobs {
+		notify[job] = job.NotifyOnExit
+	}
+	unlock()
+	if len(jobs) == 0 {
+		return
+	}
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].ProcID < jobs[j].ProcID })
+
+	// Read without ps.mu. All of this Pod's reads share one deadline.
+	mctx, mcancel := context.WithTimeout(ctx, monitorPodTimeout)
+	defer mcancel()
+	var results []monitorJobResult
+	for _, job := range jobs {
+		exitContent, _, err := m.readProcFile(mctx, pod.Slug, cid, procsDir+"/"+job.ProcID+".exit", procFileExitMax, false)
+		if err != nil || strings.TrimSpace(exitContent) == "" {
 			continue
 		}
-		var notices []model.ProcessExitNotice
-		for _, job := range ps.jobs {
-			if job.FinishedAt != nil {
+		r := monitorJobResult{job: job}
+		r.code, _ = strconv.Atoi(strings.TrimSpace(exitContent))
+		if notify[job] {
+			r.tail, _, _ = m.readProcLogTail(mctx, pod.Slug, cid, job.LogPath, procFileNotifyTail)
+		}
+		results = append(results, r)
+	}
+	if errors.Is(mctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		m.procWarn.warn(pod.Slug, "", "the job monitor gave up on this Pod after "+monitorPodTimeout.String())
+	}
+	if len(results) == 0 {
+		return
+	}
+
+	var notices []model.ProcessExitNotice
+	ps.mu.Lock()
+	if ps.containerID == cid {
+		for _, r := range results {
+			job := r.job
+			if ps.jobs[job.ProcID] != job || job.FinishedAt != nil {
 				continue
 			}
-			exitContent, _, err := m.readProcFile(mctx, ps.pod.Slug, cid, procsDir+"/"+job.ProcID+".exit", procFileExitMax, false)
-			if err != nil || strings.TrimSpace(exitContent) == "" {
-				continue
-			}
-			code, _ := strconv.Atoi(strings.TrimSpace(exitContent))
+			code := r.code
 			now := time.Now()
 			job.ExitCode = &code
 			job.FinishedAt = &now
 			if job.NotifyOnExit {
-				tail, _, _ := m.readProcLogTail(mctx, ps.pod.Slug, cid, job.LogPath, procFileNotifyTail)
 				notices = append(notices, model.ProcessExitNotice{
 					PodID:      job.PodID,
 					PodSlug:    job.PodSlug,
@@ -4689,20 +4782,16 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 					Command:    job.Command,
 					ExitCode:   code,
 					LogPath:    job.LogPath,
-					TailOutput: tail,
+					TailOutput: r.tail,
 					FinishedAt: now,
 				})
 			}
 		}
-		if errors.Is(mctx.Err(), context.DeadlineExceeded) && pctx.Err() == nil {
-			m.procWarn.warn(ps.pod.Slug, "", "the job monitor gave up on this Pod after "+monitorPodTimeout.String())
-		}
-		mcancel()
-		unlock()
+	}
+	ps.mu.Unlock()
 
-		for _, n := range notices {
-			m.fireExit(n)
-		}
+	for _, n := range notices {
+		m.fireExit(n)
 	}
 }
 

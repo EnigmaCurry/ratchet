@@ -14,10 +14,10 @@ import (
 //
 // The files under procsDir (pN.exit, pN.pid, pN.log) live in the bot's own
 // workspace and belong to its uid, so a bot can swap any of them for a FIFO,
-// a symlink (to a FIFO, /dev/zero, ...) or a huge file. Several readers hold
-// the Pod's ps.mu (monitorPass, ManageProcess logs and kill); a plain `cat`
-// there hung with the lock held, or streamed /dev/zero into the server's
-// memory. readProcFile bounds such a read three ways:
+// a symlink (to a FIFO, /dev/zero, ...) or a huge file. Some readers hold
+// the Pod's ps.mu (ManageProcess logs and kill) and the job monitor reads
+// them every second (monitorPod, outside ps.mu); a plain `cat` there hung
+// (with the lock held), or streamed /dev/zero into the server's memory. readProcFile bounds such a read three ways:
 //
 //   - in the container, the file must be a regular file and no symlink, and
 //     dd reads it with O_NOFOLLOW|O_NONBLOCK (a FIFO swapped in after the
@@ -50,7 +50,8 @@ const (
 var (
 	// procFileReadTimeout is the Go-side deadline of one read's exec.
 	procFileReadTimeout = 8 * time.Second
-	// monitorPodTimeout bounds monitorPass's work on one Pod under ps.mu.
+	// monitorPodTimeout bounds one monitorPod pass's proc-file reads (made
+	// outside ps.mu) and its crypt-helper check.
 	monitorPodTimeout = 10 * time.Second
 )
 
@@ -100,8 +101,9 @@ func (c *capBuffer) Write(p []byte) (int, error) {
 // the sandbox user from /, `/usr/bin/env -i` with a fixed PATH and HOME), so
 // neither the Pod's Env nor the image's ENV nor the container's default PATH
 // (it starts with the bot's own ~/.local/bin) can put a planted sh, timeout,
-// stat or dd in its place: one that never ends would hold ps.mu for
-// monitorPodTimeout on every pass. Its stdout is the file's content followed
+// stat or dd in its place: one that never ends would stall the Pod's job
+// monitor for monitorPodTimeout on every pass, or hold ps.mu in a
+// ManageProcess read. Its stdout is the file's content followed
 // by the exec's sentinel line (procFileContent).
 func procFileExec(mode, path string, maxBytes int) ExecConfig {
 	ec := userShellExec(procFileScript, mode, path, strconv.Itoa(maxBytes))

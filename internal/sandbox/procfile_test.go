@@ -64,8 +64,10 @@ func bootPodWithJob(t *testing.T, notify bool) (*SandboxManager, *fakeDocker, mo
 }
 
 // TestMonitorPassStuckExitReadBounded (backlog #111): a .exit read that
-// never ends (a FIFO the bot planted, whose exec hangs) holds ps.mu only up
-// to the monitor's per-Pod deadline; then the Pod's other operations run.
+// never ends (a FIFO the bot planted, whose exec hangs) ends the Pod's
+// monitor pass at its per-Pod deadline (the read runs outside ps.mu since
+// #113; TestMonitorStuckPodDoesNotDelayOthers checks that); then the Pod's
+// other operations run.
 func TestMonitorPassStuckExitReadBounded(t *testing.T) {
 	shortProcTimeouts(t, 30*time.Second, 300*time.Millisecond)
 	logs := captureLog(t)
@@ -88,7 +90,7 @@ func TestMonitorPassStuckExitReadBounded(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("monitorPass still holds ps.mu")
+		t.Fatal("monitorPass still running past its per-Pod deadline")
 	}
 	if d := time.Since(start); d < 250*time.Millisecond {
 		t.Fatalf("monitorPass returned after %s, before its deadline: the read was not stuck", d)
