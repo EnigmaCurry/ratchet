@@ -82,6 +82,14 @@ func (s *Server) podArchiveDEK(pod model.Pod) ([]byte, error) {
 	return dek, nil
 }
 
+// exportablePodEnv is env without the names a Pod may not set
+// (model.PodEnvKeyProblem), which a Pod stored before that rule may still
+// hold: restore refuses them, and the sandbox never uses them.
+func exportablePodEnv(env map[string]string) map[string]string {
+	clean, _ := model.SanitizePodEnv(env)
+	return clean
+}
+
 // buildPodArchiveManifest assembles and JSON-marshals the Pod archive manifest.
 // Blobs/media are best-effort (skipped when the DEK is unavailable or a file
 // cannot be read) so a locked/partial Pod still exports its workspace + config.
@@ -94,7 +102,7 @@ func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]
 			Name:            pod.Slug,
 			ExtraPackages:   pod.ExtraPackages,
 			EgressPolicy:    pod.EgressPolicy,
-			Env:             pod.Env,
+			Env:             exportablePodEnv(pod.Env),
 			DisabledSkills:  pod.DisabledSkills,
 			CPULimit:        pod.CPULimit,
 			MemoryLimitMB:   pod.MemoryLimitMB,
