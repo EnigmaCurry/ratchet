@@ -3,7 +3,9 @@ package server_test
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -624,10 +626,30 @@ func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
 	var aliceBot model.Bot
 	decodeJSONBody(t, rr, &aliceBot)
 
+	adminWebhook, err := st.CreateWebhook(context.Background(), model.Webhook{
+		Slug:        "admin-wh",
+		PodID:       adminPod.ID,
+		TargetBotID: adminBot.ID,
+		SecretMode:  "bearer",
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhook(admin): %v", err)
+	}
+	aliceWebhook, err := st.CreateWebhook(context.Background(), model.Webhook{
+		Slug:        "alice-wh",
+		PodID:       alicePod.ID,
+		TargetBotID: aliceBot.ID,
+		SecretMode:  "bearer",
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhook(alice): %v", err)
+	}
+
 	const (
-		missingPodID = "00000000-0000-0000-0000-000000000001"
-		missingBotID = "00000000-0000-0000-0000-000000000002"
-		wantBody     = "{\"error\":\"not found\"}\n"
+		missingPodID     = "00000000-0000-0000-0000-000000000001"
+		missingBotID     = "00000000-0000-0000-0000-000000000002"
+		missingWebhookID = "00000000-0000-0000-0000-000000000003"
+		wantBody         = "{\"error\":\"not found\"}\n"
 	)
 
 	assertIdentical404 := func(who string, cookies []*http.Cookie, method, nonMemberPath, missingPath string, body any) {
@@ -680,5 +702,115 @@ func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
 	for _, tc := range botCases {
 		assertIdentical404("alice", aliceCookies, tc.method, "/api/bots/"+adminBot.ID+tc.suffix, "/api/bots/"+missingBotID+tc.suffix, tc.body)
 		assertIdentical404("admin", adminCookies, tc.method, "/api/bots/"+aliceBot.ID+tc.suffix, "/api/bots/"+missingBotID+tc.suffix, tc.body)
+	}
+
+	webhookCases := []struct {
+		method string
+		body   any
+	}{
+		{http.MethodPut, map[string]any{"enabled": true}},
+		{http.MethodDelete, nil},
+	}
+	for _, tc := range webhookCases {
+		assertIdentical404("alice", aliceCookies, tc.method, "/api/webhooks/"+adminWebhook.ID, "/api/webhooks/"+missingWebhookID, tc.body)
+		assertIdentical404("admin", adminCookies, tc.method, "/api/webhooks/"+aliceWebhook.ID, "/api/webhooks/"+missingWebhookID, tc.body)
+	}
+}
+
+type lookupFaultStore struct {
+	model.Store
+	podFn     func(id string) (model.Pod, error)
+	botFn     func(id string) (model.Bot, error)
+	webhookFn func(id string) (model.Webhook, error)
+}
+
+func (f *lookupFaultStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	if f.podFn != nil {
+		return f.podFn(id)
+	}
+	return f.Store.GetPod(ctx, id)
+}
+
+func (f *lookupFaultStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	if f.botFn != nil {
+		return f.botFn(id)
+	}
+	return f.Store.GetBot(ctx, id)
+}
+
+func (f *lookupFaultStore) GetWebhook(ctx context.Context, id string) (model.Webhook, error) {
+	if f.webhookFn != nil {
+		return f.webhookFn(id)
+	}
+	return f.Store.GetWebhook(ctx, id)
+}
+
+func TestAccessLookupPreservesStoreErrors(t *testing.T) {
+	baseStore, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	const user = "alice"
+	if _, err := baseStore.EnsureUser(context.Background(), user, user, model.UserRoleUser); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	fault := &lookupFaultStore{Store: baseStore}
+	srv := server.New(server.Deps{
+		Cfg:             config.Config{AuthMode: "dev", DataDir: t.TempDir()},
+		Store:           fault,
+		Vault:           vault.New(),
+		UserFromContext: func(context.Context) string { return user },
+		UIHandler:       ui.Handler(),
+	})
+
+	do := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	dbErr := errors.New("sqlite3: disk I/O error")
+	const wantNotFound = "{\"error\":\"not found\"}\n"
+
+	// 1. Direct GetPod / GetBot / GetWebhook store errors stay 500 Internal Server Error.
+	fault.podFn = func(string) (model.Pod, error) { return model.Pod{}, dbErr }
+	fault.botFn = func(string) (model.Bot, error) { return model.Bot{}, dbErr }
+	fault.webhookFn = func(string) (model.Webhook, error) { return model.Webhook{}, dbErr }
+
+	if rec := do(http.MethodGet, "/api/pods/p1"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GetPod I/O error: status=%d body=%q, want 500", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodGet, "/api/bots/b1"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GetBot I/O error: status=%d body=%q, want 500", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodDelete, "/api/webhooks/w1"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GetWebhook I/O error: status=%d body=%q, want 500", rec.Code, rec.Body.String())
+	}
+
+	// 2. Parent GetPod store errors inside requireBotAccess and requireWebhookAccess stay 500,
+	// while store.ErrNotFound on the parent Pod returns the uniform 404 body.
+	fault.botFn = func(id string) (model.Bot, error) {
+		return model.Bot{ID: id, PodID: "parent-pod", Name: "bot"}, nil
+	}
+	fault.webhookFn = func(id string) (model.Webhook, error) {
+		return model.Webhook{ID: id, PodID: "parent-pod", Slug: "wh"}, nil
+	}
+	if rec := do(http.MethodGet, "/api/bots/b1"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("bot parent GetPod I/O error: status=%d body=%q, want 500", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodDelete, "/api/webhooks/w1"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("webhook parent GetPod I/O error: status=%d body=%q, want 500", rec.Code, rec.Body.String())
+	}
+
+	fault.podFn = func(string) (model.Pod, error) { return model.Pod{}, store.ErrNotFound }
+	if rec := do(http.MethodGet, "/api/bots/b1"); rec.Code != http.StatusNotFound || rec.Body.String() != wantNotFound {
+		t.Fatalf("bot parent GetPod ErrNotFound: status=%d body=%q, want 404 %q", rec.Code, rec.Body.String(), wantNotFound)
+	}
+	if rec := do(http.MethodDelete, "/api/webhooks/w1"); rec.Code != http.StatusNotFound || rec.Body.String() != wantNotFound {
+		t.Fatalf("webhook parent GetPod ErrNotFound: status=%d body=%q, want 404 %q", rec.Code, rec.Body.String(), wantNotFound)
 	}
 }
