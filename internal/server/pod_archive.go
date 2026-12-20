@@ -421,6 +421,9 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			pod.EgressPolicy = &cleanPol
 		}
 	}
+	if err := model.ValidatePodEnv(m.Pod.Env); err != nil {
+		return nil, fmt.Errorf("invalid pod archive env: %w", err)
+	}
 	if len(pod.Env) == 0 && len(m.Pod.Env) > 0 {
 		pod.Env = m.Pod.Env
 	}

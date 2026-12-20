@@ -750,6 +750,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	nanoCPUs := podNanoCPUs(m.effectiveCPULimit(pod))
 	memSwap := rt.MemorySwapFor(memBytes)
 
+	logDroppedPodEnv(pod)
 	cc := ContainerCreateConfig{
 		Image:      image,
 		Hostname:   podHostname,
@@ -980,7 +981,7 @@ func containerEnv(pod model.Pod) []string {
 		"CARGO_HOME=/workspace/home/.cargo",
 		"PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
-	return append(env, sortedEnv(pod.Env)...)
+	return append(env, podEnv(pod)...)
 }
 
 func sortedEnv(m map[string]string) []string {
@@ -1138,7 +1139,7 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	// SSH_AUTH_SOCK first, so a Pod or bot env can override it, and also for
 	// containers created before containerEnv carried it.
 	env := []string{sshAgentEnv}
-	env = append(env, sortedEnv(req.Pod.Env)...)
+	env = append(env, podEnv(req.Pod)...)
 	env = append(env, sortedEnv(req.BotEnv)...)
 	env = append(env,
 		"RATCHET_CMD="+req.Command,
@@ -1925,7 +1926,7 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
-		Env:          sortedEnv(pod.Env),
+		Env:          podEnv(pod),
 		Cmd:          []string{"sh", "-c", podBinariesCmd},
 	}, false)
 	if err != nil {
@@ -4327,7 +4328,7 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 	}
 
 	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet", sshAgentEnv}
-	env = append(env, sortedEnv(pod.Env)...)
+	env = append(env, podEnv(pod)...)
 
 	script := sshAgentScript + "; " + podTerminalScript(start, view, rows, cols)
 	if view != "" {

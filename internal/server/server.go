@@ -1286,6 +1286,10 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.EnvPtr != nil {
+		if err := model.ValidatePodEnv(*body.EnvPtr); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		req.Env = *body.EnvPtr
 	}
 	if body.CPULimitPtr != nil {
@@ -1583,6 +1587,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if body.EnvPtr != nil {
 		if s.isPodLocked(existing) {
 			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		if err := model.ValidatePodEnv(*body.EnvPtr); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		req.Env = *body.EnvPtr

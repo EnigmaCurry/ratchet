@@ -1310,7 +1310,7 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 	}
 	// The Pod's env applies to the launcher and wrapper; the service's own
 	// env only to the service (exported in its subshell).
-	env := sortedEnv(pod.Env)
+	env := podEnv(pod)
 	env = append(env,
 		"RATCHET_SVC_NAME="+s.Name,
 		"RATCHET_SVC_RUN="+run,
