@@ -343,6 +343,10 @@ ask_var "RATCHET_LLM_VISION_MODEL" \
     "Optional multimodal vision model identifier (leave empty to use RATCHET_LLM_DEFAULT_MODEL)" \
     ""
 
+ask_var "RATCHET_DEFAULT_CONTEXT_WINDOW" \
+    "Default per-bot context window in tokens (compaction triggers at RATCHET_COMPACT_HIGH_PCT of it, less the reply's max_tokens)" \
+    "262144"
+
 ask_var "RATCHET_ENABLE_TRANSCRIBE" \
     "Deploy Cohere Transcribe 2.0 voice STT service with 'just install'? (false / true for NVIDIA CDI GPU / cpu)" \
     "false"
