@@ -754,7 +754,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # uv (fast Python package manager) & mise (polyglot persistent tool manager) — static binaries.
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-COPY --from=jdxcode/mise:latest /usr/local/bin/mise /usr/local/bin/mise
+COPY --from=docker.io/jdxcode/mise:latest /usr/local/bin/mise /usr/local/bin/mise
 
 # cryptmount runs only in the root helper container of an encrypted Pod, never
 # in a Pod container (see internal/sandbox/cryptmount/main.go).
