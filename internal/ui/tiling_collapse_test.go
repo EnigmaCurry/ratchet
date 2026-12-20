@@ -269,6 +269,52 @@ assert.ok(Math.abs(vdrag(870) - floorV) < 1e-6, "174 px again: it stops at the f
 fire("window", "pointerup", {});
 assert.equal(sb.persists, 1, "a drag that moved saves once");
 assert.ok(run("tileTreeShownAsStored(state.tileRoot, 1028)"), "release: stored is drawn");
+// Escape cancels a drag: the stored tree goes back to what it was before the
+// pointerdown, nothing is saved, and the key goes no further (it neither
+// leaves a shown tool tile nor blurs a field).
+const beforeEsc = sb.state.tileRoot;
+const beforeEscJSON = JSON.stringify(beforeEsc);
+sb.persists = 0;
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+vdrag(700);
+assert.notEqual(JSON.stringify(sb.state.tileRoot), beforeEscJSON, "the drag moved");
+ratioSyncs.length = 0;
+let escPrevented = false, escStopped = false;
+const escKey = () => fire("window", "keydown", { key: "Escape", preventDefault() { escPrevented = true; }, stopPropagation() { escStopped = true; } });
+escKey();
+assert.equal(sb.state.tileRoot, beforeEsc, "Escape puts the stored tree back");
+assert.ok(escPrevented && escStopped, "and takes the key");
+assert.equal(ratioSyncs.length, 1, "and draws it again");
+assert.equal(sb.persists, 0, "nothing is saved");
+vdrag(600);
+assert.equal(sb.state.tileRoot, beforeEsc, "the drag is over: a move after Escape does nothing");
+fire("window", "pointerup", { pointerId: 1 });
+assert.equal(sb.persists, 0, "nor does the pointerup after it");
+escPrevented = escStopped = false;
+escKey();
+assert.ok(!escPrevented && !escStopped, "with no drag, Escape is not the resizer's");
+// Only the pointer that started the drag moves or ends it.
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+fire("window", "pointermove", { clientX: 0, clientY: 700, pointerId: 2 });
+assert.equal(sb.state.tileRoot, beforeEsc, "a second pointer does not drag");
+fire("window", "pointermove", { clientX: 0, clientY: 800, pointerId: 1 });
+const movedRoot = sb.state.tileRoot;
+assert.notEqual(movedRoot, beforeEsc, "the drag's own pointer does");
+fire("window", "pointerup", { pointerId: 2 });
+fire("window", "pointercancel", { pointerId: 2 });
+assert.equal(sb.persists, 0, "a second pointer's pointerup or pointercancel does not end it");
+fire("window", "pointermove", { clientX: 0, clientY: 810, pointerId: 1 });
+assert.notEqual(sb.state.tileRoot, movedRoot, "still dragging");
+// pointercancel (the browser took the pointer) ends the drag as pointerup
+// does: what moved is saved once and the mode is asked again.
+syncs = 0;
+fire("window", "pointercancel", { pointerId: 1 });
+assert.equal(sb.persists, 1, "pointercancel saves the drag that moved");
+assert.equal(syncs, 1, "and asks the mode again");
+const afterCancel = sb.state.tileRoot;
+vdrag(700);
+assert.equal(sb.state.tileRoot, afterCancel, "no drag after pointercancel");
+assert.ok(run("tileTreeShownAsStored(state.tileRoot, 1028)"));
 // Double-click to 50/50 works on what is drawn too: the fitted strip beside is
 // stored as drawn, and the whole tree is drawn as stored.
 sb.state.tileRoot = split("o", "horizontal", 0.5, split("v", "vertical", 0.85, chat("c"), tool("t", "terminal")), split("w", "vertical", 0.7, chat("d"), tool("x", "files")));

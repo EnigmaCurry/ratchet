@@ -687,9 +687,10 @@ function fitTileNodeHeight(node, height, limits, memo) {
 
 // True when every split of `root` is drawn at its stored ratio in a grid
 // `height` high (fitTileTreeHeights leaves the whole tree as it is). A drag
-// starts from the drawn tree written back as stored (fitTileTreeHeights at
-// pointerdown), and every ratio it then stores must keep this so: then no
-// other divider moves while one is dragged, and release stores what is shown.
+// works on the drawn tree (fitTileTreeHeights), which its first accepted move
+// stores with the dragged split moved (a click or a refused move stores
+// nothing), and every ratio it stores must keep this so: then no other
+// divider moves while one is dragged, and release stores what is shown.
 export function tileTreeShownAsStored(root, height) {
   return fitTileTreeHeights(root, height) === root;
 }

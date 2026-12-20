@@ -28005,14 +28005,19 @@ function setupChatTileResizers() {
     } catch {
       /* noop */
     }
-    activeDrag = { handle, splitEl, splitId, dir, pointerId: e.pointerId, moved: false };
+    // startRoot: the stored tree as it was, which Escape puts back.
+    activeDrag = { handle, splitEl, splitId, dir, pointerId: e.pointerId, moved: false, startRoot: state.tileRoot, lastRoot: null };
     handle.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
     document.body.classList.toggle("ws-resizing-row", dir === "vertical");
   });
 
+  // Only the pointer that started the drag moves or ends it: a second finger
+  // or pen on the page is not the drag.
+  const otherPointer = (e) => Boolean(activeDrag) && typeof e.pointerId === "number" && typeof activeDrag.pointerId === "number" && e.pointerId !== activeDrag.pointerId;
+
   window.addEventListener("pointermove", (e) => {
-    if (!activeDrag) return;
+    if (!activeDrag || otherPointer(e)) return;
     const { splitEl, splitId, dir } = activeDrag;
     if (!splitEl.isConnected) return;
     const rect = splitEl.getBoundingClientRect();
@@ -28040,16 +28045,30 @@ function setupChatTileResizers() {
     if (ratio === null || !current || Math.abs(ratio - clampTileRatio(current.ratio)) < 1e-6) return;
     state.tileRoot = setTileSplitRatio(from, splitId, ratio);
     activeDrag.moved = true;
+    activeDrag.lastRoot = state.tileRoot;
     const branchA = splitEl.children[0];
     const branchB = splitEl.children[2];
     if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
     if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
   });
 
-  const endDrag = () => {
-    if (!activeDrag) return;
-    const { handle, pointerId, moved } = activeDrag;
+  // A drag ends at pointerup or pointercancel (the browser took the pointer,
+  // a touch turned into a scroll); Escape cancels it (cancel: true), putting
+  // the stored tree back as it was before the drag and saving nothing.
+  const endDrag = (e, cancel = false) => {
+    if (!activeDrag || (e && otherPointer(e))) return;
+    const { handle, pointerId, startRoot, lastRoot } = activeDrag;
+    let { moved } = activeDrag;
     activeDrag = null;
+    if (cancel && moved) {
+      // Only when nothing else has changed the tree since the drag's last move
+      // (another tab's save, a tile closed): that change stays.
+      if (state.tileRoot === lastRoot) {
+        state.tileRoot = startRoot;
+        syncSplitRatiosInPlace(mainEl, tiledRootNode());
+      }
+      moved = false;
+    }
     try {
       if (handle && typeof handle.releasePointerCapture === "function") {
         handle.releasePointerCapture(pointerId);
@@ -28064,8 +28083,20 @@ function setupChatTileResizers() {
     syncResponsiveChatTiling();
   };
 
-  window.addEventListener("pointerup", endDrag);
-  window.addEventListener("pointercancel", endDrag);
+  window.addEventListener("pointerup", (e) => endDrag(e));
+  window.addEventListener("pointercancel", (e) => endDrag(e));
+  // Capture, so the drag's Escape is not also taken as leaving a shown tool
+  // tile or blurring a field.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (!activeDrag || e.key !== "Escape") return;
+      e.preventDefault();
+      if (typeof e.stopPropagation === "function") e.stopPropagation();
+      endDrag(null, true);
+    },
+    true,
+  );
 
   mainEl.addEventListener("dblclick", (e) => {
     const handle = e.target && e.target.closest ? e.target.closest(".chat-tile-resizer[data-resizer-split-id]") : null;

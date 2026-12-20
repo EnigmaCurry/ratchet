@@ -1212,6 +1212,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     would be drawn otherwise than stored (`tileTreeShownAsStored`), so on
     release what is stored is what is shown. A double-click sets 50/50, from
     the drawn tree, when a drag could go there, and otherwise does nothing.
+    Only the pointer that started a drag moves or ends it (a second finger or
+    pen is ignored); pointercancel ends it as pointerup does; **Escape**
+    cancels it, putting the stored tree back as it was before the
+    pointerdown and saving nothing (the key goes no further: it neither
+    leaves a shown tool tile nor blurs a field). A drag that goes out and
+    comes back to its starting pixel, or an accepted double-click whose
+    50/50 is already drawn, does store the drawn tree: the user did drag.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with
     the window; no split is pinned in pixels. A layout whose tools no longer
     fit on a smaller screen tucks the tools away: it never hides or squeezes a
