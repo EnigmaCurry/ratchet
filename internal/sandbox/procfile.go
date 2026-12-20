@@ -40,6 +40,10 @@ const (
 	// procFileLogsTail bounds a ManageProcess logs read (its tail lines
 	// are taken from the end of it).
 	procFileLogsTail = 256 << 10
+	// procFileBashTail bounds a foreground RunBash command's output: the end
+	// of its log (the agent's tool output spills to a blob past
+	// RATCHET_BLOB_SPILL_BYTES, so this only caps what is kept).
+	procFileBashTail = 1 << 20
 	// procFileKillAfter is the in-container `timeout -s KILL` limit.
 	procFileKillAfter = 5
 	procFileWarnEvery = 10 * time.Minute
@@ -199,8 +203,27 @@ func (m *SandboxManager) readProcFile(ctx context.Context, pod, cid, path string
 // byte more than maxBytes to tell a log of exactly maxBytes, whose first line
 // is whole, from a longer one.
 func (m *SandboxManager) readProcLogTail(ctx context.Context, pod, cid, path string, maxBytes int) (string, bool, error) {
-	content, ok, err := m.readProcFile(ctx, pod, cid, path, maxBytes+1, true)
-	return procLogTrim(content, maxBytes), ok, err
+	content, _, ok, err := m.readProcLogTailCut(ctx, pod, cid, path, maxBytes)
+	return content, ok, err
+}
+
+// readProcLogTailCut is readProcLogTail that also reports whether the log
+// was longer than maxBytes (cut).
+func (m *SandboxManager) readProcLogTailCut(ctx context.Context, pod, cid, path string, maxBytes int) (content string, cut, ok bool, err error) {
+	raw, ok, err := m.readProcFile(ctx, pod, cid, path, maxBytes+1, true)
+	return procLogTrim(raw, maxBytes), len(raw) > maxBytes, ok, err
+}
+
+// bashOutput is a foreground command's output for RunBash: the last
+// procFileBashTail bytes of its log (backlog #112), behind a note when the
+// log was longer. A log that is not a regular file reads as empty (and is
+// logged, as readProcFile does).
+func (m *SandboxManager) bashOutput(ctx context.Context, pod, cid, logPath string) string {
+	out, cut, _, _ := m.readProcLogTailCut(ctx, pod, cid, logPath, procFileBashTail)
+	if cut {
+		out = "[output truncated: showing its last " + strconv.Itoa(procFileBashTail>>10) + " KiB]\n" + out
+	}
+	return out
 }
 
 // procLogTrim cuts s, the last maxBytes+1 (at most) bytes of a log, to its

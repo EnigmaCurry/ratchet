@@ -584,7 +584,7 @@ func TestLockAbortsStuckPodLockHolder(t *testing.T) {
 			t.Cleanup(func() { close(release) })
 			f.mu.Lock()
 			f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
-				if len(cfg.Cmd) == 2 && cfg.Cmd[0] == "cat" && cfg.Cmd[1] == "/workspace/fifo" {
+				if isUserFileExec(cfg, "/workspace/fifo") {
 					entered <- struct{}{}
 					<-release // the FIFO's writer never comes
 					return true

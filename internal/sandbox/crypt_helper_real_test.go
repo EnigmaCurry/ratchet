@@ -285,29 +285,31 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 		t.Errorf("/workspace after unmount: %q, want only the empty read-only tmpfs", got)
 	}
 
-	// 8. Lock (the server wipes the DEK, then ResetPodVM) while a ReadFile
-	// of a FIFO the bot planted holds the Pod's lock (review S1): the
-	// plaintext goes at once, not when the reader gives up; then both
-	// containers go and the volume stays.
+	// 8. Lock (the server wipes the DEK, then ResetPodVM) while a stuck
+	// operation holds the Pod's lock (review S1): the plaintext goes at
+	// once, not when the holder gives up; then both containers go and the
+	// volume stays. The holder used to be a ReadFile of a FIFO the bot
+	// planted; reads are bounded now (backlog #112), so it is modelled as
+	// a ps.mu holder blocked until its ctx ends, as a stuck exec is.
 	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
 		t.Fatalf("boot before Lock: %v", err)
 	}
-	if got := podExec("", "sh", "-c", "mkfifo /workspace/f && cat /workspace/hello.txt"); got != "hello" {
-		t.Fatalf("mkfifo: %q", got)
+	if got := podExec("", "cat", "/workspace/hello.txt"); got != "hello" {
+		t.Fatalf("before Lock: %q", got)
 	}
 	rctx, rcancel := context.WithTimeout(ctx, 20*time.Second)
 	defer rcancel()
 	readDone := make(chan struct{})
+	holding := make(chan struct{})
 	go func() {
-		_, _ = mgr.ReadFile(rctx, pod, "/workspace/f", 0, 0)
+		ps := mgr.getPodState(podKey(pod))
+		hctx, unlock := ps.lock(rctx)
+		close(holding)
+		<-hctx.Done() // stuck, like an exec that never ends
+		unlock()
 		close(readDone)
 	}()
-	time.Sleep(time.Second) // the reader holds ps.mu, blocked in the FIFO
-	select {
-	case <-readDone:
-		t.Fatal("ReadFile of the FIFO returned at once; the hold is not reproduced")
-	default:
-	}
+	<-holding
 	mgr.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
 	lockStart := time.Now()
 	lockDone := make(chan error, 1)
@@ -319,7 +321,7 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 			break
 		}
 		if time.Since(lockStart) > 15*time.Second {
-			t.Fatal("bot still reads the plaintext 15s into a Lock held up by a FIFO reader")
+			t.Fatal("bot still reads the plaintext 15s into a Lock held up by a stuck holder")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -327,7 +329,7 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 	if gone > 3*time.Second {
 		t.Errorf("plaintext gone only %s into the Lock", gone)
 	}
-	// The Lock itself must not wait for the stuck reader's own ctx (20s
+	// The Lock itself must not wait for the stuck holder's own ctx (20s
 	// here): it cancels the Pod's in-flight ps.mu holders (backlog #109).
 	select {
 	case err := <-lockDone:
@@ -335,13 +337,13 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 			t.Fatalf("ResetPodVM: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatalf("Lock still waiting %s in, for the FIFO reader's ctx", time.Since(lockStart).Round(time.Millisecond))
+		t.Fatalf("Lock still waiting %s in, for the stuck holder's ctx", time.Since(lockStart).Round(time.Millisecond))
 	}
 	t.Logf("Lock finished in %s", time.Since(lockStart).Round(time.Millisecond))
 	select {
 	case <-readDone:
 	case <-time.After(5 * time.Second):
-		t.Fatal("FIFO reader still running after the Lock")
+		t.Fatal("the stuck holder still running after the Lock")
 	}
 	rcancel()
 	if exists(cname) || exists(hname) {

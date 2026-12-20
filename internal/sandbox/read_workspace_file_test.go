@@ -5,14 +5,13 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// ReadWorkspaceFile's missing-file exit (44, from its own sh script run for
-// real here) is a typed not-found, so /workspace/view answers it with a 404
+// ReadWorkspaceFile's missing-file exit (1, from the bounded read's script
+// run for real here) is a typed not-found, so /workspace/view answers it with a 404
 // by the error's type; a failed read is not.
 func TestReadWorkspaceFileMissingIsTypedNotFound(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
@@ -23,7 +22,7 @@ func TestReadWorkspaceFileMissingIsTypedNotFound(t *testing.T) {
 	}
 	m, f := newTestManager(t, "", nil)
 	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
-		if len(cfg.Cmd) < 3 || cfg.Cmd[1] != "-c" || !strings.Contains(cfg.Cmd[2], "head -c") {
+		if !isUserFileExec(cfg, "") {
 			return "", "", 0, false
 		}
 		out, err := exec.Command(cfg.Cmd[0], cfg.Cmd[1:]...).Output()
@@ -44,10 +43,10 @@ func TestReadWorkspaceFileMissingIsTypedNotFound(t *testing.T) {
 	}
 
 	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
-		if len(cfg.Cmd) < 3 || !strings.Contains(cfg.Cmd[2], "head -c") {
+		if !isUserFileExec(cfg, "") {
 			return "", "", 0, false
 		}
-		return "", "head: read error: image not found", 1, true
+		return "", "dd: error reading: Input/output error", 5, true
 	}
 	_, err = m.ReadWorkspaceFile(ctx, pod, "/workspace/a.md", 1024)
 	if err == nil || errors.Is(err, model.ErrWorkspaceNotFound) || errors.Is(err, os.ErrNotExist) {
@@ -55,15 +54,15 @@ func TestReadWorkspaceFileMissingIsTypedNotFound(t *testing.T) {
 	}
 }
 
-// ReadFileBytes's silent `test -f` failure and a listing's missing folder
-// (exit 44) are typed not-founds; another failure is not.
+// ReadFileBytes's missing file (exit 1 of the bounded read) and a listing's
+// missing folder (exit 44) are typed not-founds; another failure is not.
 func TestReadFileBytesAndListMissingAreTypedNotFound(t *testing.T) {
 	m, f := newTestManager(t, "", nil)
 	ctx := context.Background()
 	pod := testPod("typed")
 	readCode, readErr := 1, ""
 	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
-		if len(cfg.Cmd) >= 3 && strings.Contains(cfg.Cmd[2], "test -f") {
+		if isUserFileExec(cfg, "") {
 			return "", readErr, readCode, true
 		}
 		return "", "", 0, false

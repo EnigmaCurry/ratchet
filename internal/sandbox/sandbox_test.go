@@ -1096,7 +1096,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
 		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
 	}
-	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || isProcFileExec(ex.cfg, "")) && f.shHandler != nil {
+	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "")) && f.shHandler != nil {
 		if so, se, c, ok := f.shHandler(ex.cfg); ok {
 			stdout, stderr, code = so, se, c
 		}
@@ -1381,6 +1381,21 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	script := cmd[2]
 	if strings.Contains(script, "# ratchet-procfile") && len(cmd) >= 7 {
 		return f.runProcFile(cmd[4], cmd[5], cmd[6])
+	}
+	if strings.Contains(script, "# ratchet-userfile") && len(cmd) >= 8 {
+		return f.runUserFile(cmd[4], cmd[5], cmd[6], cmd[7])
+	}
+	if strings.Contains(script, "# ratchet-skill-find") && len(cmd) >= 7 {
+		out, se, code := f.runFind([]string{"find", cmd[4], cmd[5], "-name", "SKILL.md"})
+		if n, _ := strconv.Atoi(cmd[6]); n > 0 {
+			if lines := strings.Split(out, "\n"); len(lines) > n {
+				out = strings.Join(lines[:n], "\n")
+			}
+		}
+		if out != "" {
+			out += "\n"
+		}
+		return out, se, code
 	}
 	if strings.Contains(script, cryptmountScript) {
 		// cryptmountInHelper: sh -c '...cryptmount "$@"' sh ARGS...
@@ -5065,6 +5080,31 @@ func (f *fakeDocker) has(name string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.containers[name] != nil
+}
+
+// runUserFile emulates userFileScript (readUserFile) over the fake fs: the
+// size line, then the content (at most n bytes, or exit 6 in exact mode when
+// it is longer); exit 1 when missing, 45 for a directory.
+func (f *fakeDocker) runUserFile(mode, path, n, ws string) (string, string, int) {
+	max, _ := strconv.Atoi(n)
+	f.mu.Lock()
+	content, ok := f.fs[path]
+	isDir := f.dirs[path]
+	f.mu.Unlock()
+	if isDir && !ok {
+		return "", "", 45
+	}
+	if !ok {
+		return "", "", 1
+	}
+	head := strconv.Itoa(len(content)) + "\n"
+	if len(content) > max {
+		if mode == "exact" {
+			return head, "", 6
+		}
+		content = content[:max]
+	}
+	return head + content, "", 0
 }
 
 // runProcFile emulates procFileScript (readProcFile) over the fake fs: a

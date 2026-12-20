@@ -1060,7 +1060,7 @@ func (m *SandboxManager) execInContainer(ctx context.Context, containerID string
 // detached-wrapper launch, and background job tracking). It is released during
 // the foreground exit-receipt polling loop so other same-pod operations
 // (RunBash, ReadFile, WriteFile, ManageProcess, ...) can run concurrently while
-// a foreground command is still executing. readFileRaw/cleanupProcs/exec only
+// a foreground command is still executing. readProcFile/cleanupProcs/exec only
 // need the already-captured containerID, never ps itself, so polling without
 // ps.mu is safe; if the container disappears mid-poll the exec returns an error
 // and RunBash exits cleanly.
@@ -1149,12 +1149,12 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 		}
 		if strings.TrimSpace(exitContent) != "" {
 			code, _ := strconv.Atoi(strings.TrimSpace(exitContent))
-			logContent, _ := m.readFileRaw(ctx, containerID, logPath)
+			logContent := m.bashOutput(ctx, req.Pod.Slug, containerID, logPath)
 			m.cleanupProcs(ctx, containerID, logPath, pidPath, exitPath)
 			return model.BashResult{Backgrounded: false, Output: logContent, ExitCode: code}, nil
 		}
 		if time.Now().After(deadline) {
-			partial, _ := m.readFileRaw(ctx, containerID, logPath)
+			partial := m.bashOutput(ctx, req.Pod.Slug, containerID, logPath)
 			// Promote to a tracked background job. Re-acquire ps.mu briefly and
 			// guard against the pod (or its jobs map) having been torn down while
 			// we polled without the lock.
@@ -1202,22 +1202,6 @@ func (m *SandboxManager) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) 
 	}
 	sort.Strings(reassigned)
 	return reassigned
-}
-
-// readFileRaw cats a file inside the container, returning empty when missing.
-func (m *SandboxManager) readFileRaw(ctx context.Context, containerID, path string) (string, error) {
-	stdout, _, code, err := m.execInContainer(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          []string{"cat", path},
-	}, false)
-	if err != nil {
-		return "", err
-	}
-	if code != 0 {
-		return "", nil
-	}
-	return stdout, nil
 }
 
 func (m *SandboxManager) cleanupProcs(ctx context.Context, containerID string, paths ...string) {
@@ -1342,11 +1326,15 @@ func (m *SandboxManager) ReadFile(ctx context.Context, pod model.Pod, path strin
 	if err != nil {
 		return "", err
 	}
-	content, err := m.readFileRaw(ctx, containerID, clean)
+	// Bounded (backlog #112); a missing file reads as empty, as before.
+	rd, err := m.readUserFile(ctx, containerID, clean, userFileEditMax, true, false)
+	if errors.Is(err, errUserFileMissing) {
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
-	return lineRange(content, startLine, endLine), nil
+	return lineRange(string(rd.data), startLine, endLine), nil
 }
 
 // ReadFileBytes reads raw bytes (e.g. PNG/JPEG) from a /workspace file without
@@ -1368,33 +1356,23 @@ func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path 
 	if err != nil {
 		return nil, err
 	}
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", `test -f "$1" && head -c "$2" "$1"`, "sh", clean, strconv.Itoa(maxBytes + 1)},
-	})
-	if err != nil {
-		return nil, err
+	// Bounded (backlog #112): a missing file, or one that is not a regular
+	// file (a FIFO, a device, a directory), is "not found" so HTTP callers
+	// answer 404 instead of logging a server error for a stale image link.
+	// The checks and the read are one exec, so the file cannot be swapped
+	// between them.
+	rd, err := m.readUserFile(ctx, containerID, clean, maxBytes, true, false)
+	if errors.Is(err, errUserFileNotRegular) || errors.Is(err, errUserFileIsDir) {
+		return nil, fmt.Errorf("sandbox: file %s: %w: %w", path, model.ErrWorkspaceNotFound, os.ErrNotExist)
 	}
-	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, nil)
-	if err != nil {
-		return nil, err
-	}
-	if code != 0 {
-		// `test -f` exits 1 silently when the path is missing or not a regular
-		// file. Report that as "not found" so HTTP callers answer 404 instead
-		// of logging a server error for a stale image link.
-		if code == 1 && strings.TrimSpace(string(stderr)) == "" {
-			return nil, fmt.Errorf("sandbox: file %s: %w: %w", path, model.ErrWorkspaceNotFound, os.ErrNotExist)
-		}
-		return nil, fmt.Errorf("sandbox: read %s failed (exit %d): %s", path, code, string(stderr))
-	}
-	data := stdout // raw bytes, preserved 1:1 (no whitespace/newline trimming)
-	if len(data) > maxBytes {
+	var tooLarge *userFileTooLargeError
+	if errors.As(err, &tooLarge) {
 		return nil, fmt.Errorf("sandbox: file %s exceeds %d bytes", path, maxBytes)
 	}
-	return data, nil
+	if err != nil {
+		return nil, err
+	}
+	return rd.data, nil
 }
 
 // workspaceListPy is the Python 3 listing script used by ListWorkspaceDir.
@@ -2113,51 +2091,26 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 		return model.WorkspaceFilePreview{}, err
 	}
 
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd: []string{"sh", "-c",
-			`if [ ! -e "$1" ]; then exit 44; fi; real=$(readlink -f "$1" 2>/dev/null) || exit 44; case "$real" in /workspace|/workspace/*) ;; *) exit 43 ;; esac; if [ -d "$real" ]; then printf "DIR\n"; exit 0; fi; sz=$(wc -c < "$real"); printf "FILE %s\n" "$sz"; head -c "$2" "$real"`,
-			"sh", clean, strconv.Itoa(maxBytes)},
-	})
-	if err != nil {
-		return model.WorkspaceFilePreview{}, err
-	}
-	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, nil)
-	if err != nil {
-		return model.WorkspaceFilePreview{}, err
-	}
-	if code == 43 {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: path %s resolves outside /workspace", clean)
-	}
-	if code == 44 {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("%w: sandbox: file %s: %w", model.ErrWorkspaceNotFound, clean, os.ErrNotExist)
-	}
-	if code != 0 {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: read %s failed (exit %d): %s", clean, code, string(stderr))
-	}
-	if bytes.HasPrefix(stdout, []byte("DIR\n")) {
+	// Bounded (backlog #112): the size comes from stat (a FIFO or a device
+	// is refused, never read to its end), the read is capped at maxBytes and
+	// runs through userShellExec.
+	rd, err := m.readUserFile(ctx, containerID, clean, maxBytes, false, true)
+	switch {
+	case errors.Is(err, errUserFileIsDir):
 		return model.WorkspaceFilePreview{Path: clean, IsDir: true}, nil
+	case errors.Is(err, errUserFileOutside):
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: path %s resolves outside /workspace", clean)
+	case errors.Is(err, errUserFileMissing):
+		return model.WorkspaceFilePreview{}, fmt.Errorf("%w: sandbox: file %s: %w", model.ErrWorkspaceNotFound, clean, os.ErrNotExist)
+	case err != nil:
+		return model.WorkspaceFilePreview{}, err
 	}
-	if !bytes.HasPrefix(stdout, []byte("FILE ")) {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: unexpected output reading %s", clean)
-	}
-	nl := bytes.IndexByte(stdout, '\n')
-	if nl < 0 {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: malformed output reading %s", clean)
-	}
-	size, err := strconv.ParseInt(strings.TrimSpace(string(stdout[len("FILE "):nl])), 10, 64)
-	if err != nil {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: parse size for %s: %w", clean, err)
-	}
-	data := stdout[nl+1:]
 	return model.WorkspaceFilePreview{
 		Path:      clean,
 		IsDir:     false,
-		Data:      data,
-		TotalSize: size,
-		Truncated: size > int64(len(data)),
+		Data:      rd.data,
+		TotalSize: rd.size,
+		Truncated: rd.size > int64(len(rd.data)),
 	}, nil
 }
 
@@ -2762,10 +2715,12 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 	if err != nil {
 		return err
 	}
-	current, err := m.readFileRaw(ctx, containerID, clean)
-	if err != nil {
+	// Bounded (backlog #112); a missing file has no target, as before.
+	rd, err := m.readUserFile(ctx, containerID, clean, userFileEditMax, true, false)
+	if err != nil && !errors.Is(err, errUserFileMissing) {
 		return err
 	}
+	current := string(rd.data)
 	if !strings.Contains(current, target) {
 		return fmt.Errorf("sandbox: edit_file target not found in %s", path)
 	}
@@ -2888,11 +2843,15 @@ func (m *SandboxManager) ReadRawFileIfActive(ctx context.Context, pod model.Pod,
 	if !insp.State.Running {
 		return "", false, nil
 	}
-	content, err := m.readFileRaw(ctx, insp.ID, clean)
+	// Bounded (backlog #112); a missing file reads as empty, as before.
+	rd, err := m.readUserFile(ctx, insp.ID, clean, userFileMemoryMax, true, false)
+	if errors.Is(err, errUserFileMissing) {
+		return "", true, nil
+	}
 	if err != nil {
 		return "", false, err
 	}
-	return content, true, nil
+	return string(rd.data), true, nil
 }
 
 // ListPodSkillFilesIfActive lists pod/bot SKILL.md files without booting a reaped pod.
@@ -2911,18 +2870,29 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 		return nil, false, nil
 	}
 
+	// The listing and each file are bounded (backlog #112): at most
+	// userFileSkillCount files, each read up to userFileSkillMax bytes (a
+	// larger one, or one that is not a regular file, reads as empty), and
+	// find runs through userShellExec, so a planted find cannot answer.
 	roots := []string{"/workspace/skills", "/workspace/bots/" + botName + "/skills"}
-	args := append([]string{"find"}, roots...)
-	args = append(args, "-name", "SKILL.md", "-type", "f")
-	stdout, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          args,
-	}, false)
+	lctx, lcancel := context.WithTimeout(ctx, userFileReadTimeout)
+	defer lcancel()
+	ec := userShellExec(skillFindScript, roots[0], roots[1], strconv.Itoa(userFileSkillCount))
+	ec.AttachStdout, ec.AttachStderr = true, true
+	execID, err := m.docker.CreateExec(lctx, insp.ID, ec)
 	if err != nil {
 		return nil, true, err
 	}
-	if code != 0 {
+	listing := &capBuffer{max: userFileSkillCount*4096 + len(ec.rootSentinel) + 1, cut: lcancel}
+	code, err := m.docker.StartExecStream(lctx, execID, nil, listing, &capBuffer{max: 4 << 10})
+	if listing.over {
+		return nil, true, errors.New("sandbox: the SKILL.md listing is too long")
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	stdout, ran := procFileContent(ec, listing.buf)
+	if code != 0 || !ran {
 		return nil, true, nil
 	}
 
@@ -2932,7 +2902,12 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 		if p == "" {
 			continue
 		}
-		content, _ := m.readFileRaw(ctx, insp.ID, p)
+		var content string
+		if rd, err := m.readUserFile(ctx, insp.ID, p, userFileSkillMax, true, false); err == nil {
+			content = string(rd.data)
+		} else if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
 		scope := "pod"
 		if strings.HasPrefix(p, "/workspace/bots/") {
 			scope = "bot"
