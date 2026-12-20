@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -294,19 +295,38 @@ func TestShaderRenderReal(t *testing.T) {
 		if b.rt != "podman" {
 			t.Skip("needs podman system service")
 		}
-		sock := filepath.Join(t.TempDir(), "podman.sock")
+		tmp := t.TempDir()
+		// Podman's API exec defaults to exit_command_delay=300 (five minutes) so
+		// late exec-inspect calls still find the session, leaving two conmon
+		// processes per exec sleeping long after the container is removed.
+		// StartExecStream inspects immediately on stream EOF, so a 5s delay is
+		// plenty and lets conmon clean up each exec session before teardown.
+		conf := filepath.Join(tmp, "containers.conf")
+		if err := os.WriteFile(conf, []byte("[engine]\nexit_command_delay = 5\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(tmp, "podman.sock")
 		svc := exec.Command("podman", "system", "service", "--time=0", "unix://"+sock)
+		svc.Env = append(os.Environ(), "CONTAINERS_CONF_OVERRIDE="+conf)
 		if err := svc.Start(); err != nil {
 			t.Skipf("podman system service: %v", err)
 		}
-		t.Cleanup(func() { _ = svc.Process.Kill(); _ = svc.Wait() })
+		var dc *DockerClient
+		t.Cleanup(func() {
+			if dc != nil {
+				dc.transport.CloseIdleConnections()
+			}
+			stopCmdGracefully(svc, 5*time.Second)
+			drainPodmanExecSessions(t, b.ctr, 15*time.Second)
+		})
 		for i := 0; i < 100; i++ {
 			if _, err := os.Stat(sock); err == nil {
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		dc, err := NewDockerClient("unix://" + sock)
+		var err error
+		dc, err = NewDockerClient("unix://" + sock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,6 +353,7 @@ func TestShaderRenderReal(t *testing.T) {
 			t.Fatalf("want ErrShaderTimeout, got %v", err)
 		}
 		t.Logf("endless loop through the API: ErrShaderTimeout after %s", time.Since(start))
+		b.assertNoLeftovers()
 	})
 
 	t.Run("timings", func(t *testing.T) {
@@ -349,4 +370,106 @@ func TestShaderRenderReal(t *testing.T) {
 		}
 		t.Logf("ray-marcher filmstrip 8x640x360: total %s, draws %.0f ms", el, ms)
 	})
+}
+
+// stopCmdGracefully asks cmd to exit with SIGTERM and waits up to timeout
+// before falling back to SIGKILL.
+func stopCmdGracefully(cmd *exec.Cmd, timeout time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
+// drainPodmanExecSessions waits for every API exec conmon for ctr to finish its
+// exit-command cleanup and exit, and removes any stopped exec sessions still
+// recorded on ctr before the container itself is removed.
+func drainPodmanExecSessions(t *testing.T, ctr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	cleaned := false
+	for {
+		if !hasExecConmon(ctr) {
+			ids := podmanExecIDs(ctr)
+			if len(ids) == 0 {
+				return
+			}
+			if cleaned {
+				for _, id := range ids {
+					_ = exec.Command("podman", "container", "cleanup", "--stopped-only", "--rm", "--exec", id, ctr).Run()
+				}
+			}
+			cleaned = true
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("podman exec sessions for %s did not clean up within %s (conmon=%v, execIDs=%v)",
+				ctr, timeout, hasExecConmon(ctr), podmanExecIDs(ctr))
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func podmanExecIDs(ctr string) []string {
+	out, err := exec.Command("podman", "container", "inspect", "--format", "{{range .ExecIDs}}{{.}}\n{{end}}", ctr).Output()
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(string(out))
+}
+
+func hasExecConmon(ctr string) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid := ent.Name()
+		if pid[0] < '0' || pid[0] > '9' {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", pid, "cmdline"))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+		if filepath.Base(args[0]) != "conmon" {
+			continue
+		}
+		var matchName, isExec bool
+		for i := 1; i < len(args); i++ {
+			switch {
+			case args[i] == "-e" || args[i] == "--exec":
+				isExec = true
+			case args[i] == "-n" || args[i] == "--name":
+				if i+1 < len(args) && args[i+1] == ctr {
+					matchName = true
+					i++
+				}
+			case strings.HasPrefix(args[i], "--name="):
+				if strings.TrimPrefix(args[i], "--name=") == ctr {
+					matchName = true
+				}
+			}
+		}
+		if matchName && isExec {
+			return true
+		}
+	}
+	return false
 }
