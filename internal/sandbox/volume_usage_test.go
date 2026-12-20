@@ -846,17 +846,38 @@ func stressPodVolumeUsage(t *testing.T, withRemovals bool) {
 	m, f := newTestManager(t, "", nil)
 	setDuration(t, &volumeUsageQueueWait, 200*time.Millisecond)
 	setDuration(t, &volumeUsageRemovalWait, 2*time.Second)
-	var maxCur, cur atomic.Int32
+	// A du counts as running only while its helper exists: a real engine
+	// kills du when the helper is force-removed, which the measurement does
+	// before it gives back its global slot. The fake du notices removal only
+	// at its next poll (and an exec start can even reach it after removal),
+	// so a plain counter would still count a du the engine had killed.
+	// running and maxCur are guarded by f.mu, which removal also takes.
+	var maxCur int
+	running := map[*fakeContainer]int{}
 	f.mu.Lock()
 	f.inspectDelay = 2 * time.Millisecond
 	f.duHandler = func(c *fakeContainer, cmd []string) (string, string, int) {
-		n := cur.Add(1)
-		for {
-			o := maxCur.Load()
-			if n <= o || maxCur.CompareAndSwap(o, n) {
-				break
+		f.mu.Lock()
+		if f.containers[c.name] != c {
+			f.mu.Unlock()
+			return "", "helper removed", 137
+		}
+		running[c]++
+		n := 0
+		for x, k := range running {
+			if f.containers[x.name] == x {
+				n += k
 			}
 		}
+		maxCur = max(maxCur, n)
+		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			if running[c]--; running[c] == 0 {
+				delete(running, c)
+			}
+			f.mu.Unlock()
+		}()
 		// Like a real engine, du ends when its helper is removed.
 		end := time.Now().Add(time.Duration(rand.Intn(20)) * time.Millisecond)
 		for time.Now().Before(end) {
@@ -868,7 +889,6 @@ func stressPodVolumeUsage(t *testing.T, withRemovals bool) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		cur.Add(-1)
 		return "8\t/ratchet-volume\n", "", 0
 	}
 	f.mu.Unlock()
@@ -921,12 +941,12 @@ func stressPodVolumeUsage(t *testing.T, withRemovals bool) {
 		t.Errorf("user %s slot entry left: refs=%d units=%d", u, s.refs, len(s.ch))
 	}
 	m.volUsageMu.Unlock()
-	if n := maxCur.Load(); n > volumeUsageGlobalLimit {
-		t.Errorf("%d du at once, limit %d", n, volumeUsageGlobalLimit)
-	}
 	// With removals, a cancelled flight's inspect can still be running on
 	// the (fake) engine when the next flight's starts, so only check without.
 	f.mu.Lock()
+	if maxCur > volumeUsageGlobalLimit {
+		t.Errorf("%d du at once, limit %d", maxCur, volumeUsageGlobalLimit)
+	}
 	if !withRemovals && f.inspectMax > 1 {
 		t.Errorf("two flights for one Pod (concurrent inspects: %d)", f.inspectMax)
 	}
