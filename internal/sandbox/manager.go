@@ -2781,8 +2781,9 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 // hard links, is rewritten in place from the complete temporary copy so its
 // owner and links stay. Anything but a regular file (a FIFO, a directory)
 // is refused rather than opened. The temporary file is
-// DIR/.NAME.ratchet-tmp-PID-NONCE (NONCE: 16 hex digits); one a killed
-// write left behind is swept by a later write to the same directory. It
+// DIR/.NAME.ratchet-tmp-PID-NONCE (NONCE: 16 hex digits), or
+// DIR/.ratchet-tmp-PID-NONCE when NAME is over 200 bytes (so it stays within
+// NAME_MAX); one a killed write left behind is swept by a later write to the same directory. It
 // sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
 // removes the temporary file once it is ours.
@@ -2800,9 +2801,9 @@ mkdir -p -- "$d" || fail "cannot create $d"
 # Sweep the temporary files a write killed mid-stream (SIGKILL, as when a
 # reset removes the container) left in $d: only an exact match of our
 # pattern that is a regular file of ours, untouched for an hour.
-for o in "$d"/.*.ratchet-tmp-*; do
+for o in "$d"/.*.ratchet-tmp-* "$d"/.ratchet-tmp-*; do
 	case ${o##*/} in
-	.?*.ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+	.?*.ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | .ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
 	*) continue ;;
 	esac
 	case ${o##*/} in *.ratchet-tmp-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) continue ;; esac
@@ -2811,7 +2812,11 @@ for o in "$d"/.*.ratchet-tmp-*; do
 	fi
 done
 inplace=
-if [ -w "$d" ]; then t1=$d/.${t##*/}.ratchet-tmp-$$-$3; else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
+b=${t##*/}
+# A name too long to take the suffix within NAME_MAX (255 bytes) gets the
+# short form, which the sweep accepts too. Bytes, not characters: wc -c.
+if [ $(($(printf '%s' "$b" | wc -c))) -gt 200 ]; then b=; else b=.$b; fi
+if [ -w "$d" ]; then t1=$d/$b.ratchet-tmp-$$-$3; else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
 (set -C; : > "$t1") 2>/dev/null || fail "cannot create a temporary file for $t"
 tmp=$t1
 cat > "$tmp" || fail "cannot stage $t"

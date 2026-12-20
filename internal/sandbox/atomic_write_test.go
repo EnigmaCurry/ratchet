@@ -14,40 +14,41 @@ import (
 	"time"
 )
 
-// atomicWriteRunner runs atomicWriteScript for path with data on stdin,
-// claiming size bytes; tmpDir is the test's scratch directory.
-type atomicWriteRunner func(t *testing.T, tmpDir, path string, data string, size int) (string, error)
-
-func hostAtomicWrite(t *testing.T, tmpDir, path, data string, size int) (string, error) {
-	return runAtomicWrite(nil, path, data, size)
-}
+// atomicWritePrefix returns the argv prefix (none for the host's sh, a
+// podman run for an image) that runs a write command with root (the test's
+// scratch directory) mounted at its own path.
+type atomicWritePrefix func(root string) []string
 
 // runAtomicWrite runs writeFileExec's command (env -i, the sentinel trap,
 // atomicWriteScript), after prefix if any, and fails unless the script
 // printed its sentinel.
 func runAtomicWrite(prefix []string, path, data string, size int) (string, error) {
+	ec := writeFileExec(path, size)
+	return runAtomicWriteCmd(prefix, ec, ec.Cmd, data)
+}
+
+// runAtomicWriteCmd runs cmd (ec's own or a wrapper of it) after prefix and
+// checks ec's sentinel.
+func runAtomicWriteCmd(prefix []string, ec ExecConfig, cmd []string, data string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	ec := writeFileExec(path, size)
-	argv := append(append([]string(nil), prefix...), ec.Cmd...)
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdin = strings.NewReader(data)
+	argv := append(append([]string(nil), prefix...), cmd...)
+	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	c.Stdin = strings.NewReader(data)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	c.Stdout, c.Stderr = &stdout, &stderr
+	err := c.Run()
 	if err == nil {
-		err = checkRootExec(ec, stdout.Bytes(), "write "+path)
+		err = checkRootExec(ec, stdout.Bytes(), "write")
 	}
 	return stdout.String() + stderr.String(), err
 }
 
 // podmanAtomicWrite runs it in image (dash in Debian, busybox in Alpine) as
-// the host user, with the test's directory mounted at its own path.
-func podmanAtomicWrite(image string) atomicWriteRunner {
-	return func(t *testing.T, tmpDir, path, data string, size int) (string, error) {
-		root := filepath.Dir(tmpDir)
-		return runAtomicWrite([]string{"podman", "run", "--rm", "-i", "--network=none", "--userns=keep-id",
-			"-v", root + ":" + root, image}, path, data, size)
+// the host user.
+func podmanAtomicWrite(image string) atomicWritePrefix {
+	return func(root string) []string {
+		return []string{"podman", "run", "--rm", "-i", "--network=none", "--userns=keep-id", "-v", root + ":" + root, image}
 	}
 }
 
@@ -73,7 +74,7 @@ func readOrEmpty(p string) string {
 // host's sh, and (without -short, when Podman has the images) with dash and
 // busybox in the images Pods are built from.
 func TestAtomicWriteScript(t *testing.T) {
-	runners := map[string]atomicWriteRunner{"host-sh": hostAtomicWrite}
+	runners := map[string]atomicWritePrefix{"host-sh": func(string) []string { return nil }}
 	if !testing.Short() {
 		if _, err := exec.LookPath("podman"); err == nil {
 			for name, image := range map[string]string{"dash": "docker.io/library/debian:trixie-slim", "busybox": "docker.io/library/alpine:latest"} {
@@ -83,9 +84,10 @@ func TestAtomicWriteScript(t *testing.T) {
 			}
 		}
 	}
-	for name, run := range runners {
+	for name, mkPrefix := range runners {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
+			prefix := mkPrefix(root)
 			tmpDir := filepath.Join(root, "tmp")
 			ws := filepath.Join(root, "ws")
 			for _, d := range []string{tmpDir, ws} {
@@ -94,7 +96,7 @@ func TestAtomicWriteScript(t *testing.T) {
 				}
 			}
 			write := func(p, data string, size int) error {
-				out, err := run(t, tmpDir, p, data, size)
+				out, err := runAtomicWrite(prefix, p, data, size)
 				if err != nil {
 					t.Logf("write %s: %v: %s", p, err, out)
 				}
@@ -235,16 +237,58 @@ func TestAtomicWriteScript(t *testing.T) {
 			os.Chtimes(ldir, old, old)
 			llink := filepath.Join(sw, ".l.ratchet-tmp-1-"+hex16)
 			os.Symlink(stale, llink)
-			keep = append(keep, ldir, llink)
+			// The short form for long names (#115 L1): swept on the same
+			// strict terms.
+			sstale := plant(".ratchet-tmp-123-" + hex16)
+			sfresh := filepath.Join(sw, ".ratchet-tmp-78-"+hex16)
+			os.WriteFile(sfresh, []byte("x"), 0o600)
+			sdir := filepath.Join(sw, ".ratchet-tmp-3-"+hex16)
+			os.Mkdir(sdir, 0o755)
+			os.Chtimes(sdir, old, old)
+			keep = append(keep, ldir, llink, sfresh, sdir,
+				plant("ratchet-tmp-123-"+hex16),          // no leading dot
+				plant(".ratchet-tmp-12x-"+hex16),         // PID not digits
+				plant(".ratchet-tmp-123-abc"),            // short nonce
+				plant(".ratchet-tmp-123-"+hex16+"0"),     // long nonce
+				plant(".ratchet-tmp--"+hex16),            // no PID
+				plant("..ratchet-tmp-123-"+hex16+".bak"), // suffix after the nonce
+			)
 			if err := write(filepath.Join(sw, "new.txt"), "n", 1); err != nil {
 				t.Fatal("write into the sweep directory failed")
 			}
-			if _, err := os.Lstat(stale); !os.IsNotExist(err) {
-				t.Errorf("stale temporary file of ours not swept: %v", err)
+			for _, st := range []string{stale, sstale} {
+				if _, err := os.Lstat(st); !os.IsNotExist(err) {
+					t.Errorf("stale temporary file of ours %s not swept: %v", filepath.Base(st), err)
+				}
 			}
 			for _, k := range keep {
 				if _, err := os.Lstat(k); err != nil {
 					t.Errorf("sweep removed %s: %v", filepath.Base(k), err)
+				}
+			}
+
+			// Names of 250 and 255 bytes (NAME_MAX), whose descriptive
+			// temporary name would not fit (#115 L1): new, rewritten with
+			// the mode kept, a short write refused; nothing left behind
+			// (the deferred check walks ws).
+			for _, n := range []int{250, 255} {
+				name := strings.Repeat("l", n-4) + ".txt"
+				lp := filepath.Join(ws, name)
+				if err := write(lp, "one", 3); err != nil {
+					t.Fatalf("%d-byte name: new file failed", n)
+				}
+				os.Chmod(lp, 0o750)
+				if err := write(lp, "two!", 4); err != nil {
+					t.Fatalf("%d-byte name: rewrite failed", n)
+				}
+				if got := readOrEmpty(lp); got != "two!" {
+					t.Fatalf("%d-byte name = %q", n, got)
+				}
+				if fi, _ := os.Stat(lp); fi.Mode().Perm() != 0o750 {
+					t.Errorf("%d-byte name: mode %v", n, fi.Mode().Perm())
+				}
+				if err := write(lp, "cut", 99); err == nil || readOrEmpty(lp) != "two!" {
+					t.Errorf("%d-byte name: short write: err %v, content %q", n, err, readOrEmpty(lp))
 				}
 			}
 
