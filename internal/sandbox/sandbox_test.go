@@ -44,6 +44,7 @@ type fakeContainer struct {
 	workingDir       string
 	cmd              []string
 	networkMode      string
+	pidMode          string
 	binds            []string
 	capAdd           []string
 	capDrop          []string
@@ -667,6 +668,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 			ShmSize        int64             `json:"ShmSize"`
 			Init           bool              `json:"Init"`
 			NetworkMode    string            `json:"NetworkMode"`
+			PidMode        string            `json:"PidMode"`
 			Binds          []string          `json:"Binds"`
 			CapAdd         []string          `json:"CapAdd"`
 			CapDrop        []string          `json:"CapDrop"`
@@ -724,6 +726,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		workingDir:     body.WorkingDir,
 		cmd:            body.Cmd,
 		networkMode:    body.HostConfig.NetworkMode,
+		pidMode:        body.HostConfig.PidMode,
 		binds:          body.HostConfig.Binds,
 		capAdd:         body.HostConfig.CapAdd,
 		capDrop:        body.HostConfig.CapDrop,
@@ -795,6 +798,7 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		"NetworkSettings": map[string]any{"Networks": networks},
 		"HostConfig": map[string]any{
 			"NetworkMode":    netMode,
+			"PidMode":        c.pidMode,
 			"CapAdd":         capAdd,
 			"CapDrop":        capDrop,
 			"SecurityOpt":    append([]string(nil), c.securityOpt...),

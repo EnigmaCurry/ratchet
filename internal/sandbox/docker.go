@@ -86,6 +86,7 @@ type ContainerInspect struct {
 	} `json:"Config"`
 	HostConfig struct {
 		NetworkMode    string   `json:"NetworkMode"`
+		PidMode        string   `json:"PidMode"`
 		CapAdd         []string `json:"CapAdd"`
 		CapDrop        []string `json:"CapDrop"`
 		SecurityOpt    []string `json:"SecurityOpt"`
@@ -125,8 +126,11 @@ type DeviceMapping struct {
 
 // HostConfig is the subset of Docker's HostConfig we set.
 type HostConfig struct {
-	Init           bool
-	NetworkMode    string
+	Init        bool
+	NetworkMode string
+	// PidMode, when set (e.g. "container:<id>"), joins another container's
+	// PID namespace.
+	PidMode        string
 	Binds          []string
 	CapAdd         []string
 	CapDrop        []string
@@ -697,6 +701,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 		"Init":        cfg.HostConfig.Init,
 		"NetworkMode": cfg.HostConfig.NetworkMode,
 		"Binds":       cfg.HostConfig.Binds,
+	}
+	if cfg.HostConfig.PidMode != "" {
+		hc["PidMode"] = cfg.HostConfig.PidMode
 	}
 	if len(cfg.HostConfig.CapAdd) > 0 {
 		hc["CapAdd"] = cfg.HostConfig.CapAdd
