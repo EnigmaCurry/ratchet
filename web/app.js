@@ -40,7 +40,8 @@ import {
   findWebviewTileLeaf,
   missingViewNames,
   restoreViewTiles,
-  tileLeafBoxPx,
+  restoreViewsPlacement,
+  TILE_GRID_CHROME_PX,
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
@@ -10086,11 +10087,12 @@ function restorePodViews(podId) {
   // (the tools' floors). An anchor not on screen (tucked away, or one tile
   // shown) counts at the size it has with every tile side by side, where the
   // group is placed; an empty workspace gives the grid's own box.
+  // A layout shown wide is not tucked when the group fits beside another
+  // tile instead (restoreViewsPlacement).
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-  const grid = { width: workspaceShellPx(vw, !sidebarCollapsed()), height: tileGridHeightPx() };
-  const box = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : (anchor && tileLeafBoxPx(root, anchor.id, grid.width, grid.height)) || grid;
-  const zone = box.height > box.width ? "bottom" : "right";
-  const res = restoreViewTiles(root, anchor ? anchor.id : "", podId, names, zone, box);
+  const focusedBox = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null;
+  const at = restoreViewsPlacement(root, anchor ? anchor.id : "", podId, names, vw, !sidebarCollapsed(), tileGridHeightPx() + TILE_GRID_CHROME_PX, focusedBox);
+  const res = restoreViewTiles(root, at.anchorId, podId, names, at.zone, at.box);
   if (!res.changed) return [];
   state.tileRoot = res.root;
   state.focusedToolTileId = res.added[0];

@@ -1362,3 +1362,43 @@ test("a leaf's box takes off each resizer between it and the grid's edges", () =
   assert.deepEqual(T.tileLeafBoxPx(leaf("a", "bot-a"), "a", 800, 600), { width: 800, height: 600 }, "a lone leaf is the grid");
   assert.equal(T.tileLeafBoxPx(tree, "nope", 1006, 606), null);
 });
+
+test("Restore views goes beside another tile when beside the focused one would tuck a wide layout", () => {
+  const chat = leaf("c", "b", { podId: "p" });
+  const files = { type: "leaf", id: "f", kind: "files", podId: "p" };
+  const root = split("s", "horizontal", 0.7, chat, files);
+  const names = (n) => Array.from({ length: n }, (_, i) => "v" + i);
+  const placed = (focusedId, n, vw = 1280, open = true, vh = 720, r = root) => {
+    const at = T.restoreViewsPlacement(r, focusedId, "p", names(n), vw, open, vh);
+    const out = T.restoreViewTiles(r, at.anchorId, "p", names(n), at.zone, at.box).root;
+    return { at, mode: T.tileLayoutMode(out, vw, open, vh) };
+  };
+  assert.equal(T.tileLayoutMode(root, 1280, true, 720), "wide");
+  // Focus on Files (279 px wide): three views below it would tuck the tools;
+  // beside the chat (689 px) they fit, so they go there.
+  const r3 = placed("f", 3);
+  assert.equal(r3.at.anchorId, "c");
+  assert.equal(r3.mode, "wide");
+  // Two views fit below Files itself: the focused tile stays the first choice.
+  const r2 = placed("f", 2);
+  assert.equal(r2.at.anchorId, "f");
+  assert.equal(r2.mode, "wide");
+  assert.equal(placed("c", 3).at.anchorId, "c", "focus on the chat: beside it");
+  // Nothing keeps four views wide here: beside the focused tile all the same (they tuck).
+  const r4 = placed("f", 4);
+  assert.equal(r4.at.anchorId, "f");
+  assert.equal(r4.mode, "tucked");
+  // A layout already tucked is not searched: the focused tile.
+  const tucked = split("s", "horizontal", 0.25, chat, files);
+  assert.equal(T.tileLayoutMode(tucked, 1280, true, 720), "tucked");
+  assert.equal(placed("f", 1, 1280, true, 720, tucked).at.anchorId, "f");
+  // The focused tile's size on screen, when given, decides its side.
+  assert.equal(T.restoreViewsPlacement(root, "f", "p", names(1), 1280, true, 720, { width: 600, height: 300 }).zone, "right");
+  // An empty workspace: the grid's own box.
+  const empty = T.restoreViewsPlacement(null, "", "p", names(3), 1440, false, 900);
+  assert.deepEqual(empty, { anchorId: "", zone: "right", box: { width: 1440, height: 848 } });
+  // The dry runs leave the id counter alone: the next new node id is the same.
+  const before = T.nextTileNodeId("x").split("-")[1];
+  T.restoreViewsPlacement(root, "f", "p", names(3), 1280, true, 720);
+  assert.equal(Number(T.nextTileNodeId("x").split("-")[1]), Number(before) + 1);
+});

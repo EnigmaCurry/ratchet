@@ -1070,7 +1070,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   (N)** while the shown workspace lacks a tile for some of them: it adds one
   for each view missing **from the shown workspace** beside the focused tile,
   (a focused tile not on screen, tucked away or behind the one-tile view,
-  counts at the size it has with every tile side by side), or in the grid's
+  counts at the size it has with every tile side by side; where that would
+  tuck the tools of a layout shown wide, beside the first other tile,
+  largest first, where every tile stays shown, else beside the whole grid
+  where that does, and only when nothing keeps it wide beside the focused
+  tile all the same: `restoreViewsPlacement`; so with a chat and Files at
+  1280x720, focus on Files, three views go beside the chat and stay shown),
+  or in the grid's
   whole box in an empty workspace (as one group: a grid whose column count
   keeps every tile at 200 x 180 px where some count can, and of those gives
   each tile the most room, for its share of the focused tile's box, beside a chat at half of it, or

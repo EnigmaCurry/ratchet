@@ -271,6 +271,44 @@ export function restoreViewTiles(root, anchorTileId, podId, viewNames, zone = "r
   return { root: replaceTileNodeById(root, anchor.id, splitNode), added, changed: true };
 }
 
+// Where "Restore views" puts its group ({ anchorId, zone, box } for
+// restoreViewTiles) in a window `viewportWidth` x `viewportHeight` with the
+// left sidebar open or not. First choice: beside `focusedId` (the focused
+// tile; `focusedBox` is its size on screen when known, else its size with
+// every tile side by side), on the right, or below when it is taller than
+// wide. A layout shown wide is not tucked by the Restore when it need not
+// be: if the first choice would tuck it, the group goes beside the first
+// other tile, largest first, where every tile stays shown, else beside the
+// whole grid where that does; when nothing keeps it wide, beside the focused
+// tile all the same (the group tucks behind the switcher). An empty
+// workspace's group fills the grid.
+export function restoreViewsPlacement(root, focusedId, podId, viewNames, viewportWidth, leftSidebarOpen, viewportHeight, focusedBox = null) {
+  const shell = workspaceShellPx(viewportWidth, leftSidebarOpen);
+  const gridH = workspaceGridHeightPx(viewportHeight);
+  const grid = { width: shell, height: gridH };
+  const place = (anchorId, box) => ({ anchorId, zone: box.height > box.width ? "bottom" : "right", box });
+  const boxOf = (id) => tileLeafBoxPx(root, id, shell, gridH);
+  const focused = root && focusedId ? findTileLeafById(root, focusedId) : null;
+  const first = focused ? place(focused.id, focusedBox && focusedBox.width > 0 && focusedBox.height > 0 ? focusedBox : boxOf(focused.id)) : place("", grid);
+  if (!root || tileLayoutMode(root, viewportWidth, leftSidebarOpen, viewportHeight) !== "wide") return first;
+  const savedSeq = tileNodeSeq;
+  try {
+    const staysWide = (p) => {
+      const res = restoreViewTiles(root, p.anchorId, podId, viewNames, p.zone, p.box);
+      return !res.changed || tileLayoutMode(res.root, viewportWidth, leftSidebarOpen, viewportHeight) === "wide";
+    };
+    if (staysWide(first)) return first;
+    const others = collectTileLeaves(root)
+      .filter((l) => !focused || l.id !== focused.id)
+      .map((l) => place(l.id, boxOf(l.id)))
+      .sort((x, y) => y.box.width * y.box.height - x.box.width * x.box.height);
+    for (const p of [...others, place("", grid)]) if (staysWide(p)) return p;
+    return first;
+  } finally {
+    tileNodeSeq = savedSeq;
+  }
+}
+
 // A terminal tile's tmux view id: the tile id itself when it is a valid view id
 // ([A-Za-z0-9_-], 1 to 40), otherwise a cleaned, shortened copy. The terminal
 // migrated from the old right sidebar has the id "sidebar", so it keeps the
