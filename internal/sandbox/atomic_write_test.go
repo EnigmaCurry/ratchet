@@ -203,6 +203,51 @@ func TestAtomicWriteScript(t *testing.T) {
 				t.Errorf("FIFO write took %s", d)
 			}
 
+			// A later write to a directory sweeps the temporary files a
+			// killed write left there (#114 N2), and only those: exact
+			// pattern, regular file of ours, an hour old.
+			sw := filepath.Join(root, "sweep")
+			os.Mkdir(sw, 0o755)
+			hex16 := "0123456789abcdef"
+			old := time.Now().Add(-2 * time.Hour)
+			plant := func(name string) string {
+				p := filepath.Join(sw, name)
+				if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				os.Chtimes(p, old, old)
+				return p
+			}
+			stale := plant(".a.txt.ratchet-tmp-123-" + hex16)
+			fresh := filepath.Join(sw, ".b.txt.ratchet-tmp-77-"+hex16)
+			os.WriteFile(fresh, []byte("x"), 0o600)
+			keep := []string{
+				fresh,
+				plant("a.txt.ratchet-tmp-123-" + hex16),          // no leading dot
+				plant(".a.txt.ratchet-tmp-12x-" + hex16),         // PID not digits
+				plant(".a.txt.ratchet-tmp-123-abc"),              // short nonce
+				plant(".a.txt.ratchet-tmp-123-" + hex16 + "0"),   // long nonce
+				plant(".a.txt.ratchet-tmp-123-0123456789ABCDEF"), // not lowercase hex
+				plant(".a.txt.ratchet-tmp--" + hex16),            // no PID
+			}
+			ldir := filepath.Join(sw, ".d.ratchet-tmp-1-"+hex16)
+			os.Mkdir(ldir, 0o755)
+			os.Chtimes(ldir, old, old)
+			llink := filepath.Join(sw, ".l.ratchet-tmp-1-"+hex16)
+			os.Symlink(stale, llink)
+			keep = append(keep, ldir, llink)
+			if err := write(filepath.Join(sw, "new.txt"), "n", 1); err != nil {
+				t.Fatal("write into the sweep directory failed")
+			}
+			if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+				t.Errorf("stale temporary file of ours not swept: %v", err)
+			}
+			for _, k := range keep {
+				if _, err := os.Lstat(k); err != nil {
+					t.Errorf("sweep removed %s: %v", filepath.Base(k), err)
+				}
+			}
+
 			// A writable file in a directory the user cannot write: staged in
 			// /tmp (TMPDIR is emptied with the rest of the env), then rewritten in place.
 			if os.Geteuid() != 0 {

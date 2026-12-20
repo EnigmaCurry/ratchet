@@ -2780,7 +2780,10 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 // mode is kept, and a file the sandbox user does not own, or one with other
 // hard links, is rewritten in place from the complete temporary copy so its
 // owner and links stay. Anything but a regular file (a FIFO, a directory)
-// is refused rather than opened. It sets no EXIT trap (userShellExec's
+// is refused rather than opened. The temporary file is
+// DIR/.NAME.ratchet-tmp-PID-NONCE (NONCE: 16 hex digits); one a killed
+// write left behind is swept by a later write to the same directory. It
+// sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
 // removes the temporary file once it is ours.
 const atomicWriteScript = `# ratchet-atomic-write
@@ -2794,8 +2797,21 @@ fi
 if [ -e "$t" ] && [ ! -f "$t" ]; then fail "$t is not a regular file"; fi
 d=$(dirname -- "$t") || fail "bad path $t"
 mkdir -p -- "$d" || fail "cannot create $d"
+# Sweep the temporary files a write killed mid-stream (SIGKILL, as when a
+# reset removes the container) left in $d: only an exact match of our
+# pattern that is a regular file of ours, untouched for an hour.
+for o in "$d"/.*.ratchet-tmp-*; do
+	case ${o##*/} in
+	.?*.ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+	*) continue ;;
+	esac
+	case ${o##*/} in *.ratchet-tmp-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) continue ;; esac
+	if [ -f "$o" ] && [ ! -L "$o" ] && [ -O "$o" ] && [ -n "$(find "$o" -prune -mmin +60 2>/dev/null)" ]; then
+		rm -f -- "$o"
+	fi
+done
 inplace=
-if [ -w "$d" ]; then t1=$t.ratchet-tmp-$$-$3; else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
+if [ -w "$d" ]; then t1=$d/.${t##*/}.ratchet-tmp-$$-$3; else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
 (set -C; : > "$t1") 2>/dev/null || fail "cannot create a temporary file for $t"
 tmp=$t1
 cat > "$tmp" || fail "cannot stage $t"
