@@ -30,10 +30,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         procps \
         psmisc \
         lsof \
+        inotify-tools \
         less \
         file \
         tree \
         jq \
+        gettext-base \
         7zip \
         unzip \
         zip \
@@ -42,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         sqlite3 \
         ffmpeg \
         openssl \
+        apache2-utils \
         nano \
         vim-tiny \
         ripgrep \
@@ -49,6 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-client \
         openssh-server \
         iproute2 \
+        ipcalc \
         nftables \
         iputils-ping \
         netcat-openbsd \
