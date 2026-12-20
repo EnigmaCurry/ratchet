@@ -84,6 +84,11 @@ type ContainerInspect struct {
 		MemorySwap     int64    `json:"MemorySwap"`
 		NanoCPUs       int64    `json:"NanoCpus"`
 	} `json:"HostConfig"`
+	NetworkSettings struct {
+		Networks map[string]struct {
+			NetworkID string `json:"NetworkID"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
 }
 
 // ContainerCreateConfig carries the body for POST /containers/create.

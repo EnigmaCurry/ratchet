@@ -401,7 +401,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		if ps.containerID != "" {
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-				if insp.Config.User == sandboxUserSpec && insp.Config.Image == image && insp.HostConfig.NetworkMode == netName && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 					m.recordRunningPod(pod)
 					return insp.ID, nil
 				}
@@ -411,7 +411,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 		}
 		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-			if insp.State.Running && insp.Config.User == sandboxUserSpec && insp.Config.Image == image && insp.HostConfig.NetworkMode == netName && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+			if insp.State.Running && insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
 				return insp.ID, nil
@@ -420,7 +420,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	} else {
 		fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
-		fwHealthy := fwErr == nil && fwInsp.State.Running && fwInsp.Config.Image == baseImage && fwInsp.HostConfig.NetworkMode == netName
+		fwHealthy := fwErr == nil && fwInsp.State.Running && sameImageRef(fwInsp.Config.Image, baseImage) && onNetwork(fwInsp, netName)
 		if fwHealthy {
 			wantNetMode := "container:" + fwInsp.ID
 			tryReuse := func(target string) (string, bool, error) {
@@ -428,7 +428,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ierr != nil || !insp.State.Running {
 					return "", false, nil
 				}
-				if insp.Config.User != sandboxUserSpec || insp.Config.Image != image || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User != sandboxUserSpec || !sameImageRef(insp.Config.Image, image) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
 					return "", false, nil
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {

@@ -373,7 +373,7 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	netName := PodNetworkName(pod)
 	if policy.Mode == model.EgressModeOffline {
 		netInsp, nerr := m.docker.InspectNetwork(ctx, netName)
-		if insp.HostConfig.NetworkMode == netName && nerr == nil && netInsp.Internal {
+		if onNetwork(insp, netName) && nerr == nil && netInsp.Internal {
 			m.removePodFirewallLocked(ctx, ps, pod)
 			return true, false, nil
 		}

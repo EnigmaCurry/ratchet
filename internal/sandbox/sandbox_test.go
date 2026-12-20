@@ -137,6 +137,12 @@ type fakeDocker struct {
 	nftMissing bool
 	nftFailErr string
 
+	// podmanInspect makes container inspect answer the way Podman's
+	// Docker-compatible API does: Config.Image as the resolved reference
+	// ("localhost/<short name>") and a user-defined network reported as
+	// NetworkMode "bridge", named only under NetworkSettings.Networks.
+	podmanInspect bool
+
 	// du (volume usage helper) behaviour and observations.
 	duHandler    func(c *fakeContainer, cmd []string) (stdout, stderr string, exitCode int)
 	duRuns       []*fakeContainer // helper container seen by each du exec
@@ -611,6 +617,19 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		_, _ = io.WriteString(w, `{"message":"No such container"}`)
 		return
 	}
+	image, netMode := c.image, c.networkMode
+	networks := map[string]any{}
+	if netMode != "" && !strings.HasPrefix(netMode, "container:") {
+		networks[netMode] = map[string]any{"NetworkID": "net-" + netMode}
+	}
+	if f.podmanInspect {
+		if !strings.Contains(strings.SplitN(image, "/", 2)[0], ".") && !strings.HasPrefix(image, "localhost/") {
+			image = "localhost/" + image
+		}
+		if len(networks) > 0 {
+			netMode = "bridge"
+		}
+	}
 	resp := map[string]any{
 		"Id":   c.id,
 		"Name": "/" + c.name,
@@ -619,12 +638,13 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 			"Status":  "running",
 		},
 		"Config": map[string]any{
-			"Image":    c.image,
+			"Image":    image,
 			"Hostname": c.hostname,
 			"User":     c.user,
 		},
+		"NetworkSettings": map[string]any{"Networks": networks},
 		"HostConfig": map[string]any{
-			"NetworkMode":    c.networkMode,
+			"NetworkMode":    netMode,
 			"CapAdd":         append([]string(nil), c.capAdd...),
 			"CapDrop":        append([]string(nil), c.capDrop...),
 			"ReadonlyRootfs": c.readonlyRootfs,
