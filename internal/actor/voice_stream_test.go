@@ -311,6 +311,16 @@ func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
 	}
 }
 
+// subscribeFirehose subscribes like EventHub.Subscribe, with room for every
+// event of a long turn. The hub evicts (closes) a subscriber that is a full
+// subscriberBuffer behind when a critical event arrives, by design: a browser
+// then reconnects and resyncs. A test that reads every event of a turn of
+// hundreds of tool steps is not a browser, and on a loaded host its reader
+// can fall that far behind the actor.
+func subscribeFirehose(h *EventHub) (<-chan model.SSEEvent, func()) {
+	return h.subscribeBuffered(1 << 14)
+}
+
 // collectTurnEvents reads events until the assistant message_created whose
 // content contains want is observed, returning every event seen (including
 // token_delta / tts_speak that preceded it).
@@ -320,7 +330,10 @@ func collectTurnEvents(t *testing.T, ch <-chan model.SSEEvent, want string) []mo
 	deadline := time.After(5 * time.Second)
 	for {
 		select {
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("subscriber evicted after %d events, before the assistant message containing %q", len(out), want)
+			}
 			out = append(out, ev)
 			if ev.Type == "message_created" {
 				if p, ok := ev.Payload.(model.Message); ok && p.Role == "assistant" && strings.Contains(p.Content, want) {
@@ -341,7 +354,10 @@ func waitForTTSSpeakPhase(t *testing.T, ch <-chan model.SSEEvent, phase string) 
 	deadline := time.After(5 * time.Second)
 	for {
 		select {
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("subscriber evicted after %d events, before tts_speak phase=%q", len(events), phase)
+			}
 			events = append(events, ev)
 			if ev.Type == "tts_speak" {
 				if p, ok := ev.Payload.(model.TTSSpeakPayload); ok && p.Phase == phase {

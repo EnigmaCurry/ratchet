@@ -172,7 +172,12 @@ func (h *EventHub) evictLocked(sub *hubSubscriber) {
 // Subscribe returns a new buffered channel receiving all future events
 // (unscoped; intended for internal tests).
 func (h *EventHub) Subscribe() (<-chan model.SSEEvent, func()) {
-	ch := make(chan model.SSEEvent, subscriberBuffer)
+	return h.subscribeBuffered(subscriberBuffer)
+}
+
+// subscribeBuffered is Subscribe with a channel of n events.
+func (h *EventHub) subscribeBuffered(n int) (<-chan model.SSEEvent, func()) {
+	ch := make(chan model.SSEEvent, n)
 	sub := &hubSubscriber{ch: ch, unscoped: true}
 	h.mu.Lock()
 	h.subs[ch] = sub

@@ -384,7 +384,7 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 		resps = append(resps, model.ChatResponse{Content: finalText})
 		env.llm.byModel[bot.Model] = resps
 
-		ch, unsub := env.hub.Subscribe()
+		ch, unsub := subscribeFirehose(env.hub)
 		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "audit all twelve"); err != nil {
 			t.Fatalf("SendUserMessage: %v", err)
 		}
@@ -437,7 +437,7 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 		resps = append(resps, model.ChatResponse{Content: finalText})
 		env.llm.byModel[bot.Model] = resps
 
-		ch, unsub := env.hub.Subscribe()
+		ch, unsub := subscribeFirehose(env.hub)
 		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "audit all steps"); err != nil {
 			t.Fatalf("SendUserMessage: %v", err)
 		}
@@ -506,7 +506,7 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 		}
 		env.llm.byModel[bot.Model] = resps
 
-		ch, unsub := env.hub.Subscribe()
+		ch, unsub := subscribeFirehose(env.hub)
 		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "streamed cap"); err != nil {
 			t.Fatalf("SendUserMessage: %v", err)
 		}
