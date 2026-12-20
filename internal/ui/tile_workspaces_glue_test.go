@@ -666,6 +666,17 @@ V.confirmAnswer = true;
 V.run("closeTileWorkspaceTab")(hiddenWs);
 assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tf"], "hidden: its focused chat's Pod");
 V.apiCalls.length = 0;
+// With two chats on two Pods, it is the focused chat's Pod, not the first chat's.
+V.run("addTileWorkspaceTab()");
+const twoChatWs = V.run("activeTileWorkspaceId");
+V.state.tileRoot = S("st", "horizontal", S("st2", "vertical", L("cx", "bot-a"), L("cy", "bot-d")), { ...T("tf2"), follow: true });
+V.state.focusedTileId = "cy";
+V.state.selectedBotId = "bot-d";
+V.run("persistTileLayout()");
+V.run("switchTileWorkspace")("ws1");
+V.run("closeTileWorkspaceTab")(twoChatWs);
+assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tf2"], "hidden, two chats: the focused one's Pod");
+V.apiCalls.length = 0;
 V.run("addTileWorkspaceTab()");
 grid(V, S("sv2", "horizontal", L("ca", "bot-a"), { ...T("tg"), follow: true }));
 V.termCtrls.set("tg", { podId: "pod-2" });
@@ -716,6 +727,26 @@ Z.run("persistTileLayout()");
 assert.ok(!doc().workspaces.some((w) => w.id === zw), "not brought back by the sleeping tab's save");
 flush();
 assert.equal(Z.run("activeTileWorkspaceId"), "ws1", "the sleeping tab moves to a workspace that is there");
+
+// 6b. A switch reads the stored document again, not this tab's copy: a tab
+// that missed another tab's storage event shows the newer tree and its next
+// save does not write its stale one over it (backlog #85, m25).
+fresh();
+const SA = tab("SA", { selectedBotId: "bot-a" });
+SA.run("addTileWorkspaceTab()");
+const sw2 = SA.run("activeTileWorkspaceId");
+grid(SA, L("old1", "bot-a"));
+SA.run("persistTileLayout()");
+SA.run("switchTileWorkspace")("ws1");
+const SB2 = tab("SB2", { selectedBotId: "bot-b" });
+SB2.run("switchTileWorkspace")(sw2);
+grid(SB2, S("nw", "horizontal", L("new1", "bot-b"), T("tnew")));
+SB2.run("persistTileLayout()");
+// SA never hears it.
+SA.run("switchTileWorkspace")(sw2);
+assert.equal(shape(SA.state.tileRoot), "h(chat:bot-b,terminal@pod-1)", "the newer tree, read at the switch");
+SA.run("persistTileLayout()");
+assert.equal(treeOf(sw2), "h(chat:bot-b,terminal@pod-1)", "not written over by a stale copy");
 
 // 7. Pending ids stay bounded while writes fail (backlog #85): a workspace
 // added and closed here is pending no more, so 30 add+close pairs leave none.
@@ -901,5 +932,94 @@ console.log("ok");
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ok") {
 		t.Fatalf("close terminal tile VM test failed: %v\n%s", err, out)
+	}
+}
+
+// The tab strip, run in a VM with a stand-in strip (backlog #85, m12-m15,
+// m23): a redraw puts the strip back where it was and never brings the active
+// tab into view against the user's scrolling; a switch, or the strip's width
+// changing, does; the arrows show on the sides with more tabs and scroll that
+// way; a single workspace's ＋ is laid out without the strip's scrolling.
+func TestTileWorkspaceStripVM(t *testing.T) {
+	_, slice := appJSForVM(t)
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available")
+	}
+	code := slice("// The tab strip's scroll position across header redraws", "// The workspaces in a narrow window's tile switcher menu")
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+// 12 tabs of 100 px in a 300 px strip.
+const makeStrip = (activeIndex) => {
+  const bar = { cls: new Set(), classList: { toggle(c, on) { on ? bar.cls.add(c) : bar.cls.delete(c); } } };
+  const strip = {
+    scrollWidth: 1200, clientWidth: 300, scrollLeft: 0, dataset: {},
+    addEventListener(type, fn) { if (type === "scroll") strip.onscroll = fn; },
+    closest: () => bar,
+    parentElement: bar,
+    getBoundingClientRect: () => ({ left: 0, width: strip.clientWidth }),
+    querySelector: (sel) => (sel === ".tile-ws-tab.is-active" ? { getBoundingClientRect: () => ({ left: activeIndex * 100 - strip.scrollLeft, width: 100 }) } : null),
+  };
+  return { strip, bar };
+};
+let live = null;
+const sb = {
+  activeTileWorkspaceId: "w0",
+  document: { querySelector: (sel) => (sel === "#header .tile-ws-tabs:not(.is-single)" ? live && live.strip : null) },
+  Math, Number,
+};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+const sync = () => vm.runInContext("syncTileWorkspaceStrip()", sb);
+const userScroll = (s, x) => { s.strip.scrollLeft = x; s.strip.onscroll(); };
+// First draw, active tab 0: at the start; only the right arrow.
+live = makeStrip(0);
+sync();
+assert.equal(live.strip.scrollLeft, 0);
+assert.deepEqual([...live.bar.cls], ["can-scroll-right"]);
+// The user scrolls to the middle: both arrows.
+userScroll(live, 450);
+assert.deepEqual([...live.bar.cls].sort(), ["can-scroll-left", "can-scroll-right"]);
+// A redraw (an unread reply): a new strip, put back where the user left it,
+// not brought back to the active tab.
+live = makeStrip(0);
+sync();
+assert.equal(live.strip.scrollLeft, 450, "a redraw keeps the user's scroll");
+sync();
+assert.equal(live.strip.scrollLeft, 450, "and another sync does not fight it");
+// A switch to the last tab brings it into view (clear of the arrow).
+sb.activeTileWorkspaceId = "w11";
+live = makeStrip(11);
+sync();
+assert.equal(live.strip.scrollLeft, 1200 + 30 - 300, "the active tab in view");
+assert.deepEqual([...live.bar.cls], ["can-scroll-left"], "only the left arrow at the end");
+// The arrows scroll their way: left by 80% of the strip, right back.
+vm.runInContext("scrollTileWorkspaceStrip(-1)", sb);
+assert.equal(live.strip.scrollLeft, 930 - 240);
+vm.runInContext("scrollTileWorkspaceStrip(1)", sb);
+assert.equal(live.strip.scrollLeft, 900, "clamped to the end");
+vm.runInContext("scrollTileWorkspaceStrip(-1)", sb);
+vm.runInContext("scrollTileWorkspaceStrip(-1)", sb);
+vm.runInContext("scrollTileWorkspaceStrip(-1)", sb);
+vm.runInContext("scrollTileWorkspaceStrip(-1)", sb);
+assert.equal(live.strip.scrollLeft, 0, "clamped to the start");
+// The strip's width changing brings the active tab into view again.
+live.strip.onscroll();
+live.strip.clientWidth = 400;
+sync();
+assert.equal(live.strip.scrollLeft, 1200 + 30 - 400);
+console.log("ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "ok") {
+		t.Fatalf("tab strip VM test failed: %v\n%s", err, out)
+	}
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/styles.css", nil))
+	if !strings.Contains(rec.Body.String(), ".tile-ws-tabs.is-single { flex: 0 0 auto; overflow: visible; }") {
+		t.Error("styles.css: a single workspace's ＋ must not take the strip's shrinking, scrolling layout")
 	}
 }
