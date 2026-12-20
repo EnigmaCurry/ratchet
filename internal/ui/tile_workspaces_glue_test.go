@@ -705,6 +705,52 @@ Z.run("persistTileLayout()");
 assert.ok(!doc().workspaces.some((w) => w.id === zw), "not brought back by the sleeping tab's save");
 flush();
 assert.equal(Z.run("activeTileWorkspaceId"), "ws1", "the sleeping tab moves to a workspace that is there");
+
+// 7. Pending ids stay bounded while writes fail (backlog #85): a workspace
+// added and closed here is pending no more, so 30 add+close pairs leave none.
+fresh();
+const PB = tab("PB", { selectedBotId: "bot-a" });
+failKeys.add("ratchet.tileWorkspaces.v1");
+for (let i = 0; i < 30; i++) {
+  PB.run("addTileWorkspaceTab()");
+  PB.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+}
+assert.equal(PB.run("pendingTileWorkspaceIds.size"), 0, "closed here: nothing left pending");
+for (let i = 0; i < 20; i++) PB.run("addTileWorkspaceTab()");
+assert.ok(PB.run("pendingTileWorkspaceIds.size") <= PB.run("MAX_TILE_WORKSPACES"), "never more than the workspaces it holds");
+failKeys.clear();
+PB.run("persistTileLayout()");
+assert.equal(PB.run("pendingTileWorkspaceIds.size"), 0, "stored: none pending");
+assert.equal(PB.calls.filter((c) => /could not be kept/.test(c)).length, 0, "nothing was lost");
+
+// 8. A tab's unsaved workspace when other tabs fill the store to 12 meanwhile
+// (backlog #85): it cannot be kept, and the user is told (once); the tab
+// moves to a workspace that is there and never adds it back.
+fresh();
+const QA = tab("QA", { selectedBotId: "bot-a" });
+QA.run("persistTileLayout()");
+failKeys.add("ratchet.tileWorkspaces.v1");
+QA.run("addTileWorkspaceTab()");
+const unsaved = QA.run("activeTileWorkspaceId");
+QA.promptAnswer = "Mine";
+QA.run("renameTileWorkspaceTab(activeTileWorkspaceId)");
+grid(QA, S("qa", "horizontal", L("qa1", "bot-a"), T("tqa")));
+failKeys.clear();
+const QB = tab("QB", { selectedBotId: "bot-b" });
+for (let i = 0; i < 11; i++) QB.run("addTileWorkspaceTab()");
+assert.equal(doc().workspaces.length, 12, "the store is full");
+QA.calls.length = 0;
+hear(QA);
+flush();
+const lost = QA.calls.filter((c) => c.startsWith("toast:"));
+assert.equal(lost.length, 1, "told once");
+assert.match(lost[0], /"Mine" could not be kept: other tabs filled all 12 workspaces/);
+assert.equal(QA.run("pendingTileWorkspaceIds.size"), 0);
+assert.notEqual(QA.run("activeTileWorkspaceId"), unsaved, "moved to a workspace that is there");
+QA.run("persistTileLayout()");
+assert.ok(!doc().workspaces.some((w) => w.id === unsaved), "never added back");
+assert.equal(doc().workspaces.length, 12);
+assert.equal(QA.calls.filter((c) => c.startsWith("toast:")).length, 1, "and not told again");
 `)
 }
 

@@ -493,7 +493,28 @@ let activeTileWorkspaceId = FIRST_TILE_WORKSPACE_ID;
 // by this tab's saves: a workspace that was stored once and is gone was closed
 // in another tab, however long ago, so a tab that slept through the close
 // cannot bring it back (mergeTileWorkspaces).
+// Bounded by the workspaces this tab holds (at most MAX_TILE_WORKSPACES): an
+// id leaves the set once stored, closed here, or left out (takeTileWorkspaceDoc).
 const pendingTileWorkspaceIds = new Set();
+
+// Takes `next` as this tab's document. A pending workspace that `next` lacks
+// is pending no more: closed here (the close takes it out of the set first),
+// or left out because other tabs filled the stored document to
+// MAX_TILE_WORKSPACES while its save did not stick, which loses its tiles,
+// so the user is told.
+function takeTileWorkspaceDoc(next) {
+  const lost = [];
+  for (const id of [...pendingTileWorkspaceIds]) {
+    if (findTileWorkspace(next, id)) continue;
+    pendingTileWorkspaceIds.delete(id);
+    const had = findTileWorkspace(tileWorkspaceDoc, id);
+    lost.push(had && had.name ? `"${had.name}"` : "a new workspace");
+  }
+  tileWorkspaceDoc = next;
+  if (lost.length) {
+    toast(`${lost.join(", ")} could not be kept: other tabs filled all ${MAX_TILE_WORKSPACES} workspaces before it was saved.`, "error");
+  }
+}
 
 // The stored document is not this build's (a newer build wrote another
 // version, or something this build cannot read): this tab runs read-only,
@@ -592,14 +613,14 @@ function saveTileWorkspaces(change = null) {
   // takes the stored tree instead (adoptStoredTileLayout).
   if (!tileLayoutMigrationSettled) {
     const changed = change ? change(currentTileWorkspaces()) : null;
-    if (changed) tileWorkspaceDoc = changed;
+    if (changed) takeTileWorkspaceDoc(changed);
     if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") scheduleAdoptStoredTileLayout();
     return false;
   }
   const base = baseTileWorkspaces();
   const next = change ? change(base) : base;
   if (!next) return false;
-  tileWorkspaceDoc = next;
+  takeTileWorkspaceDoc(next);
   // The workspace shown here was closed in another tab: another takes its place.
   if (!findTileWorkspace(next, activeTileWorkspaceId)) scheduleTileWorkspaceRescue();
   if (tileWorkspacesForeign) {
@@ -622,6 +643,8 @@ function saveTileWorkspaces(change = null) {
   const value = JSON.stringify(tileWorkspacesForStorage(next));
   storageSet(TILE_WORKSPACES_KEY, value);
   const saved = storageGet(TILE_WORKSPACES_KEY) === value;
+  // What reads back is stored: pending no more.
+  if (saved) for (const w of next.workspaces) pendingTileWorkspaceIds.delete(w.id);
   if (saved && sidebarMigrationFlagPending) commitSidebarMigrationFlag();
   return saved;
 }
@@ -1661,7 +1684,7 @@ function switchTileWorkspace(id) {
   // The tree as saved, perhaps by another tab since this one last read it.
   const doc = baseTileWorkspaces();
   if (!findTileWorkspace(doc, id)) return false;
-  tileWorkspaceDoc = doc;
+  takeTileWorkspaceDoc(doc);
   activeTileWorkspaceId = id;
   sessionStorageSet(ACTIVE_TILE_WORKSPACE_KEY, id);
   storageSet(LAST_TILE_WORKSPACE_KEY, id);
@@ -1732,6 +1755,8 @@ function closeTileWorkspaceTab(id) {
   saveTileWorkspaces((d) => {
     const res = closeTileWorkspace(d, id);
     if (!res) return null;
+    // Closed here: never to be added by a later save (and not "lost").
+    pendingTileWorkspaceIds.delete(id);
     nextId = res.nextId;
     views = closedTerminalViews(findTileWorkspace(d, id), res.doc);
     return res.doc;
@@ -1821,7 +1846,7 @@ function adoptStoredTileWorkspaces() {
   if (!tileLayoutMigrationSettled) return;
   const stored = readStoredTileWorkspaces();
   if (!stored) return;
-  tileWorkspaceDoc = mergedTileWorkspaces(stored);
+  takeTileWorkspaceDoc(mergedTileWorkspaces(stored));
   if (!findTileWorkspace(tileWorkspaceDoc, activeTileWorkspaceId)) {
     rescueClosedTileWorkspace();
     return;
