@@ -34052,6 +34052,25 @@ function escapeLeavesShownToolTile(e) {
   return !escapeKeyBelongsToField(e.target) && !escapeKeyBelongsToField(document.activeElement);
 }
 
+// Escape with a Preview tile's bookmarks panel open, aimed at that tile but
+// not at a text field (its ★ toggle, a bookmark, the panel itself), closes the
+// panel, as Escape closes a menu, before it would leave a shown tool tile. The
+// panel's name field keeps its own Escape (blurring it), as the other fields.
+function previewBookmarksForEscape(e) {
+  if (e.defaultPrevented) return null;
+  if (escapeKeyBelongsToField(e.target) || escapeKeyBelongsToField(document.activeElement)) return null;
+  const el = e.target && typeof e.target.closest === "function" ? e.target : document.activeElement;
+  const pv = podPreviewCtrlForEl(el);
+  return pv && pv.bookmarksOpen ? pv : null;
+}
+
+function closePreviewBookmarksForEscape(pv) {
+  togglePodPreviewBookmarks(pv, false);
+  const host = podPreviewHost(pv);
+  const toggle = host && host.querySelector('[data-action="pod-preview-toggle-bookmarks"]');
+  if (toggle && typeof toggle.focus === "function") toggle.focus();
+}
+
 document.addEventListener("keydown", tileShortcutKeydown);
 
 document.addEventListener("keydown", (e) => {
@@ -34150,6 +34169,12 @@ document.addEventListener("keydown", (e) => {
     if (state.paneMenuOpen) {
       e.preventDefault();
       closePaneMenu();
+      return;
+    }
+    const bookmarksPv = previewBookmarksForEscape(e);
+    if (bookmarksPv) {
+      e.preventDefault();
+      closePreviewBookmarksForEscape(bookmarksPv);
       return;
     }
     if (escapeLeavesShownToolTile(e)) {

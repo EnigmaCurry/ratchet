@@ -103,6 +103,10 @@ Object.assign(sb, {
   closeModal: () => calls.push("closeModal"),
   closePaneMenu: () => { calls.push("closePaneMenu"); sb.state.paneMenuOpen = false; },
   showNarrowChat: () => { calls.push("showNarrowChat"); sb.shown = null; },
+  podPreviewCtrlForEl: (n) => (n && n.closest && n.closest(".preview-tile-host") ? sb.pv : null),
+  togglePodPreviewBookmarks: (pv, open) => { calls.push("bookmarks:" + open); pv.bookmarksOpen = Boolean(open); },
+  podPreviewHost: () => ({ querySelector: (sel) => (sel === '[data-action="pod-preview-toggle-bookmarks"]' ? bookmarksToggle : null) }),
+  pv: null,
 });
 vm.runInContext("function escBranch(e) {\n" + process.env.ESC_CODE + "\n}", sb);
 const press = (target) => {
@@ -128,6 +132,48 @@ assert.deepEqual(calls, [], "Escape in the Preview path field does not leave the
 assert.equal(blurred, 1, "it blurs the field, as before tool tiles");
 assert.ok(ev.defaultPrevented);
 assert.ok(sb.shown);
+sb.document.activeElement = null;
+// A Preview tile's bookmarks panel open (inline, not a menu): Escape on its
+// ★ toggle or on a bookmark closes the panel, puts the focus on ★ and keeps
+// the tool; the next Escape leaves the tool. In the panel's name field the
+// field keeps Escape (it blurs), and a closed panel changes nothing.
+let toggleFocused = 0;
+const bookmarksToggle = el("pod-preview-bookmarks-toggle", previewHost, { tagName: "BUTTON", focus() { toggleFocused += 1; } });
+const bookmarkOpen = el("pod-preview-bookmark-open", el("pod-preview-bookmarks", previewHost), { tagName: "BUTTON" });
+for (const target of [bookmarksToggle, bookmarkOpen]) {
+  sb.shown = { id: "t3", kind: "preview" };
+  sb.pv = { bookmarksOpen: true };
+  sb.document.activeElement = target;
+  calls.length = 0;
+  toggleFocused = 0;
+  const e1 = press(target);
+  assert.deepEqual(calls, ["bookmarks:false"], "Escape closes the bookmarks panel first");
+  assert.equal(sb.pv.bookmarksOpen, false);
+  assert.equal(toggleFocused, 1, "the focus goes back to the toggle");
+  assert.ok(e1.defaultPrevented);
+  assert.ok(sb.shown, "the tool stays shown");
+  press(target);
+  assert.deepEqual(calls, ["bookmarks:false", "showNarrowChat"], "the next Escape leaves the tool");
+}
+sb.shown = { id: "t3", kind: "preview" };
+sb.pv = { bookmarksOpen: true };
+bookmarkName.blur = () => { calls.push("blur"); };
+sb.document.activeElement = bookmarkName;
+calls.length = 0;
+press(bookmarkName);
+assert.deepEqual(calls, ["blur"], "the bookmark name field keeps Escape: it blurs, the panel stays");
+assert.equal(sb.pv.bookmarksOpen, true);
+sb.document.activeElement = bookmarksToggle;
+sb.pv = { bookmarksOpen: false };
+calls.length = 0;
+press(bookmarksToggle);
+assert.deepEqual(calls, ["showNarrowChat"], "a closed panel: Escape leaves the tool as before");
+// With every tile side by side (no tool shown), an open panel still closes.
+sb.shown = null;
+sb.pv = { bookmarksOpen: true };
+calls.length = 0;
+press(bookmarksToggle);
+assert.deepEqual(calls, ["bookmarks:false"]);
 sb.document.activeElement = null;
 console.log("ok");
 `

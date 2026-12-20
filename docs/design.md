@@ -1238,7 +1238,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   the chat leaves as before (drawer, menus and modals keep their own Back
   layers). **Escape** does the same from a shown tool tile (on a desktop),
   except while a menu or modal is open (Escape closes that, the switcher's
-  menu first), during a drag, when another handler took the key, or when the
+  menu first) or a Preview tile's bookmarks panel is open and the key is
+  aimed at that tile outside a field (Escape closes the panel and puts the
+  focus on its ★, with every tile side by side too), during a drag, when another handler took the key, or when the
   keyboard is in a text field (an input, textarea, select or contenteditable,
   in the tool or anywhere else: Escape blurs it, as it did before tool tiles;
   a Files rename, the Preview address, size and bookmark fields and the
