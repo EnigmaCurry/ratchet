@@ -1486,8 +1486,8 @@ func (m *SandboxManager) services() *serviceSupervisor {
 		sv.running = m.resolveRunningContainerID
 		sv.ensure = func(ctx context.Context, pod model.Pod) (string, error) {
 			ps := m.getPodState(podKey(pod))
-			ps.mu.Lock()
-			defer ps.mu.Unlock()
+			ctx, unlock := ps.lock(ctx)
+			defer unlock()
 			ps.pod = pod
 			return m.ensureLocked(ctx, ps, pod)
 		}

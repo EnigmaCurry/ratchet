@@ -640,6 +640,60 @@ func TestLockAbortsStuckPodLockHolder(t *testing.T) {
 	}
 }
 
+// TestLockAbortsStuckServicesEnsure (backlog #109 review F1): the services
+// supervisor's boot (ensure) holds ps.mu through the abortable lock too, so
+// a Lock does not wait for a boot stuck in bootstrap.sh the bot wrote.
+func TestLockAbortsStuckServicesEnsure(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("svc")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+		if strings.Contains(strings.Join(cfg.Cmd, " "), "bootstrap.sh") {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release // bootstrap.sh never finishes
+			return true
+		}
+		return false
+	}
+	f.mu.Unlock()
+	ectx, ecancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer ecancel()
+	ensureErr := make(chan error, 1)
+	go func() {
+		_, err := m.services().ensure(ectx, pod)
+		ensureErr <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("services ensure never reached bootstrap.sh")
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.ResetPodVM(context.Background(), pod) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ResetPodVM: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ResetPodVM still waiting for a services ensure stuck in bootstrap.sh")
+	}
+	select {
+	case <-ensureErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stuck services ensure never returned")
+	}
+	if f.has(PodContainerName(pod)) {
+		t.Fatal("Pod container left after the reset")
+	}
+}
+
 // TestPodHolderAbortWindow: a holder that takes ps.mu after a teardown
 // started aborting, but before the teardown got ps.mu, is aborted too (it
 // cannot get stuck in the teardown's way); once the teardown holds ps.mu
