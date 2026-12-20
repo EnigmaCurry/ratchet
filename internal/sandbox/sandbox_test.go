@@ -1109,6 +1109,16 @@ func (f *fakeDocker) run(cmd []string, env []string, stdin []byte, c *fakeContai
 		return "", "", 0
 	}
 	switch cmd[0] {
+	case "/usr/bin/env":
+		// rootShellExec: /usr/bin/env -i NAME=VALUE... PROGRAM ARGS...
+		rest := cmd[1:]
+		if len(rest) > 0 && rest[0] == "-i" {
+			rest = rest[1:]
+		}
+		for len(rest) > 0 && strings.Contains(rest[0], "=") {
+			rest = rest[1:]
+		}
+		return f.run(rest, nil, stdin, c)
 	case "cat":
 		return f.runCat(cmd)
 	case "tail":
@@ -1603,14 +1613,29 @@ func snapshotExecs(f *fakeDocker) []ExecConfig {
 	return out
 }
 
+// rootExecScript returns the script of a root exec made by rootShellExec, or
+// "" when ex is not one.
+func rootExecScript(ex ExecConfig) string {
+	want := rootShellExec("")
+	if ex.User != sandboxRootUserSpec || len(ex.Cmd) < len(want.Cmd) {
+		return ""
+	}
+	for i := 0; i < len(want.Cmd)-1; i++ {
+		if ex.Cmd[i] != want.Cmd[i] {
+			return ""
+		}
+	}
+	return ex.Cmd[len(want.Cmd)-1]
+}
+
 // ownershipFixupExec reports whether an exec is the hardened root ownership fixup.
 func ownershipFixupExec(ex ExecConfig) bool {
-	return len(ex.Cmd) >= 3 && ex.Cmd[0] == "/bin/sh" && strings.Contains(ex.Cmd[2], "chown -hR --from=0:0")
+	return strings.Contains(rootExecScript(ex), "chown -hR --from=0:0")
 }
 
 // firewallNftExec reports whether an exec is the sidecar firewall nftables load.
 func firewallNftExec(ex ExecConfig) bool {
-	return len(ex.Cmd) >= 3 && ex.Cmd[0] == "sh" && strings.Contains(ex.Cmd[2], "exec nft -f -")
+	return strings.Contains(rootExecScript(ex), "exec nft -f -")
 }
 
 // ---------------------------------------------------------------------------
@@ -3918,7 +3943,7 @@ func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
 		ex := &execs[i]
 		switch {
 		case ex.User == sandboxRootUserSpec:
-			isMount := len(ex.Cmd) >= 3 && ex.Cmd[0] == "sh" && strings.Contains(ex.Cmd[2], "gocryptfs -q")
+			isMount := strings.Contains(rootExecScript(*ex), "gocryptfs -q")
 			if isMount {
 				mountExec = ex
 			} else if firewallNftExec(*ex) {
@@ -3935,14 +3960,14 @@ func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
 	if mountExec == nil {
 		t.Fatal("gocryptfs mount exec not found running as root")
 	}
-	if !strings.Contains(mountExec.Cmd[2], "-allow_other") {
-		t.Errorf("mount script missing -allow_other: %q", mountExec.Cmd[2])
+	if !strings.Contains(rootExecScript(*mountExec), "-allow_other") {
+		t.Errorf("mount script missing -allow_other: %q", rootExecScript(*mountExec))
 	}
 	// gocryptfs itself runs as the sandbox user: as root it switches to each
 	// caller's credentials per operation, which fails with EPERM under
 	// concurrent load. The key goes in on stdin, which uid 1000 cannot reopen
 	// as /dev/stdin.
-	script := mountExec.Cmd[2]
+	script := rootExecScript(*mountExec)
 	if !strings.Contains(script, "setpriv --reuid=1000 --regid=1000 --clear-groups") ||
 		!strings.Contains(script, "asuser gocryptfs -q -allow_other") ||
 		!strings.Contains(script, "asuser gocryptfs -init") {

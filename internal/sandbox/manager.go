@@ -901,14 +901,9 @@ for f in /var/lib/ratchet-cipher/gocryptfs.conf /var/lib/ratchet-cipher/gocryptf
 done
 printf '%s\n' "$key" | asuser gocryptfs -q -allow_other -noprealloc /var/lib/ratchet-cipher /workspace
 `
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		User:         sandboxRootUserSpec,
-		Cmd:          []string{"sh", "-c", script},
-	})
+	ec := rootShellExec(script)
+	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
+	execID, err := m.docker.CreateExec(ctx, containerID, ec)
 	if err != nil {
 		return fmt.Errorf("sandbox: create gocryptfs exec: %w", err)
 	}
@@ -1046,13 +1041,9 @@ var loginProfileScript = `if ! { [ -e "$HOME/.bash_profile" ] || [ -L "$HOME/.ba
 func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encrypted bool) error {
 	if !encrypted {
 		// Stage A — hardened root volume ownership fixup.
-		stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
-			User:         sandboxRootUserSpec,
-			AttachStdout: true,
-			AttachStderr: true,
-			WorkingDir:   "/",
-			Cmd:          []string{"/bin/sh", "-c", ownershipScript},
-		}, false)
+		ec := rootShellExec(ownershipScript)
+		ec.AttachStdout, ec.AttachStderr = true, true
+		stdout, stderr, code, err := m.execInContainer(ctx, containerID, ec, false)
 		if err != nil {
 			return err
 		}

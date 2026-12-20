@@ -214,14 +214,9 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 	if err != nil {
 		return fmt.Errorf("sandbox: build nftables script: %w", err)
 	}
-	execID, err := m.docker.CreateExec(ctx, fwContainerID, ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		User:         sandboxRootUserSpec,
-		Cmd:          []string{"sh", "-c", loadNftWrapperScript},
-	})
+	ec := rootShellExec(loadNftWrapperScript)
+	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
+	execID, err := m.docker.CreateExec(ctx, fwContainerID, ec)
 	if err != nil {
 		return fmt.Errorf("sandbox: create firewall nft exec: %w", err)
 	}
