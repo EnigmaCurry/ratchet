@@ -85,14 +85,21 @@ func TestDerivedImageNoRebuildLoopPodmanReal(t *testing.T) {
 		t.Fatalf("first ensure: %v", err)
 	}
 	id1 := podmanImageID(t, PodCustomImageName(pod))
-	for i, mm := range []*SandboxManager{mgr, newMgr(), newMgr()} {
+	// A restarted server reuses a derived image built by an earlier process
+	// only once the one-time purge is recorded (main calls this then).
+	restarted := func() *SandboxManager {
+		mm := newMgr()
+		mm.SetDerivedPodImagesPurged()
+		return mm
+	}
+	for i, mm := range []*SandboxManager{mgr, restarted(), restarted()} {
 		c, err := ensureDerived(ctx, mm, pod)
 		if err != nil || c != cid {
 			t.Fatalf("re-ensure %d: cid %s -> %s err=%v", i, cid, c, err)
 		}
 	}
 	_ = mgr.ResetPodVM(ctx, pod)
-	if _, err := ensureDerived(ctx, newMgr(), pod); err != nil {
+	if _, err := ensureDerived(ctx, restarted(), pod); err != nil {
 		t.Fatalf("boot after reset: %v", err)
 	}
 	if id2 := podmanImageID(t, PodCustomImageName(pod)); id2 != id1 {

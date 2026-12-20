@@ -99,6 +99,11 @@ type SandboxManager struct {
 	// disagrees with a probe that identified Podman.
 	overrideWarnOnce sync.Once
 
+	// derivedMu guards derivedPurged and derivedBuilt (derivedImageTrusted).
+	derivedMu     sync.Mutex
+	derivedPurged bool
+	derivedBuilt  map[string]bool
+
 	quotaMu         sync.RWMutex
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
 	runningMu       sync.Mutex
@@ -3636,6 +3641,7 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 			}
 			if perr := m.docker.PullImage(ctx, baseImage); perr == nil {
 				if rerr := m.docker.BuildImage(ctx, customTag, bytes.NewReader(tarBytes), onLog); rerr == nil {
+					m.noteDerivedBuilt(ctx, customTag)
 					return customTag, nil
 				} else {
 					return "", rerr
@@ -3644,6 +3650,7 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 		}
 		return "", err
 	}
+	m.noteDerivedBuilt(ctx, customTag)
 	return customTag, nil
 }
 
@@ -3706,7 +3713,43 @@ func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod,
 	if !derivedLayersOnBase(bi.RootFS.Layers, di.RootFS.Layers) {
 		return "", false, nil
 	}
+	if !m.derivedImageTrusted(di.ID) {
+		return "", false, nil
+	}
 	return di.ID, true, nil
+}
+
+// SetDerivedPodImagesPurged records that the one-time purge of derived per-Pod
+// images built before custom images became admin-only has run
+// (store.MigrationDerivedPodImagesPurged). Until then only derived images
+// built by this process count as current (derivedImageCurrent): a legacy one
+// may sit on a tenant base that forged the operator base's labels and added
+// only metadata (ENV, ENTRYPOINT), which the label, ID and layer checks
+// cannot tell apart.
+func (m *SandboxManager) SetDerivedPodImagesPurged() {
+	m.derivedMu.Lock()
+	m.derivedPurged = true
+	m.derivedMu.Unlock()
+}
+
+func (m *SandboxManager) derivedImageTrusted(id string) bool {
+	m.derivedMu.Lock()
+	defer m.derivedMu.Unlock()
+	return m.derivedPurged || m.derivedBuilt[normImageID(id)]
+}
+
+// noteDerivedBuilt records the image now under tag as built by this process.
+func (m *SandboxManager) noteDerivedBuilt(ctx context.Context, tag string) {
+	insp, err := m.docker.InspectImage(ctx, tag)
+	if err != nil || normImageID(insp.ID) == "" {
+		return
+	}
+	m.derivedMu.Lock()
+	if m.derivedBuilt == nil {
+		m.derivedBuilt = map[string]bool{}
+	}
+	m.derivedBuilt[normImageID(insp.ID)] = true
+	m.derivedMu.Unlock()
 }
 
 // derivedLayersOnBase reports whether derived is base's layers plus exactly

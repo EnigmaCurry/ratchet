@@ -194,9 +194,13 @@ func main() {
 	// an image may sit on a tenant base whose inherited labels name the
 	// operator's base; all are rebuilt on demand. Done before any Pod boots;
 	// on failure it is retried at the next start.
+	// Until the purge is recorded, the sandbox reuses no derived image it did
+	// not build itself (SetDerivedPodImagesPurged).
 	if done, herr := st.HasMigration(context.Background(), store.MigrationDerivedPodImagesPurged); herr != nil {
 		log.Printf("ratchet [WARN] derived pod image purge: %v", herr)
-	} else if !done {
+	} else if done {
+		sb.SetDerivedPodImagesPurged()
+	} else {
 		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		pods, perr := st.ListPods(pctx)
 		if perr == nil {
@@ -208,6 +212,9 @@ func main() {
 		}
 		if perr == nil {
 			perr = st.RecordMigration(pctx, store.MigrationDerivedPodImagesPurged)
+		}
+		if perr == nil {
+			sb.SetDerivedPodImagesPurged()
 		}
 		pcancel()
 		if perr != nil {
