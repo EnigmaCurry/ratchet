@@ -48,7 +48,7 @@ func TestPodSSHAgentWiring(t *testing.T) {
 		}
 		script := ex.Cmd[len(ex.Cmd)-1]
 		switch {
-		case ex.Cmd[0] == "bash" && strings.Contains(script, "bootstrap.sh"):
+		case strings.Contains(script, "# ratchet-bootstrap-setup") && ex.Cmd[0] == "/usr/bin/env":
 			stageB = true
 			if ex.User != sandboxUserSpec {
 				t.Errorf("Stage B user = %q", ex.User)

@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -111,4 +112,31 @@ func TestListWorkspaceDirShFallbackUsesCleanEnv(t *testing.T) {
 		}
 	}
 	t.Fatal("the sh fallback did not run")
+}
+
+// TestBootstrapStagesOnFake (backlog #121): bootstrap's stage B is a
+// userShellExec; only stage C, which starts the user's bootstrap.sh, keeps
+// the container's env, from the absolute /bin/sh, with its time limit.
+func TestBootstrapStagesOnFake(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := m.EnsurePodResources(ctx, model.Pod{ID: "pod-boot", Slug: "boot"}); err != nil {
+		t.Fatal(err)
+	}
+	var setup, script bool
+	for _, ec := range snapshotExecs(f) {
+		if _, ok := bootstrapSetupExec(ec); ok {
+			setup = true
+		}
+		if len(ec.Cmd) == 4 && ec.Cmd[0] == "/bin/sh" && ec.Cmd[2] == bootstrapScriptLauncher {
+			script = true
+			if len(ec.Env) != 0 || ec.User != sandboxUserSpec || ec.Cmd[3] != strconv.Itoa(int(bootstrapScriptTimeout/time.Second)) {
+				t.Errorf("stage C exec = %+v", ec)
+			}
+		}
+	}
+	if !setup || !script {
+		t.Fatalf("stage B seen %v, stage C seen %v", setup, script)
+	}
 }

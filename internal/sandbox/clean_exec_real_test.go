@@ -316,33 +316,16 @@ printf 'import sys; sys.path.insert(0, "/workspace")\n' > ` + site + `/aa-path.p
 	}
 
 	// ImportWorkspace7z's exec (sh, mkdir, cat, 7z, find, rm, all planted)
-	// restores the archive; it then re-runs bootstrap outside ps.mu, whose
-	// stage B still runs the Pod's bash with the bot's env and PATH (left
-	// alone here: it runs the bot's bootstrap.sh). That planted bash is the
-	// only planted program called, and the import's ctx bounds it.
+	// restores the archive, then re-runs bootstrap, whose stages B and C no
+	// longer run a planted program either (backlog #121).
 	podExec(`/bin/rm -f /workspace/d/w.txt`)
-	ictx, icancel := context.WithTimeout(ctx, 15*time.Second)
-	defer icancel()
-	start := time.Now()
-	err = m.ImportWorkspace7z(ictx, pod, bytes.NewReader(archive.Bytes()))
-	t.Logf("ImportWorkspace7z: %v after %s", err, time.Since(start).Round(time.Millisecond))
-	if !ps.mu.TryLock() {
-		t.Fatal("ImportWorkspace7z returned with ps.mu still held")
-	}
-	ps.mu.Unlock()
+	step("ImportWorkspace7z", func(ctx context.Context) error {
+		return m.ImportWorkspace7z(ctx, pod, bytes.NewReader(archive.Bytes()))
+	})
 	if got := podExec(`/bin/cat /workspace/d/w.txt`); got != "written-118" {
 		t.Fatalf("after the import: %q", got)
 	}
-	hits := podExec(`/bin/cat /tmp/planted-hits 2>/dev/null || true`)
-	// A hit's line starts with the planted program's path (bootstrap's
-	// script spans lines).
-	calls := 0
-	for _, l := range strings.Split(hits, "\n") {
-		if strings.HasPrefix(l, "/workspace/home/.local/bin/") {
-			calls++
-		}
-	}
-	if calls != 1 || strings.Contains(hits, "PLANTED-PY") || !strings.HasPrefix(hits, "/workspace/home/.local/bin/bash -c mkdir -p /workspace/home/.ssh ") {
+	if hits := podExec(`/bin/cat /tmp/planted-hits 2>/dev/null || true`); hits != "" {
 		t.Fatalf("planted programs the import ran:\n%s", hits)
 	}
 }

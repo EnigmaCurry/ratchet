@@ -1081,7 +1081,7 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 
 // userEnvExec reports whether cmd is one of the execs that run with the
 // bot's own env and PATH by design, so a bare command name is expected:
-// RunBash's wrapper and bootstrap stage B (bash -c), ServePodTerminal (a
+// RunBash's wrapper (bash -c), ServePodTerminal (a
 // tty sh -c starting the Pod's ssh-agent) and the ssh session (sh -c
 // sshdScript), cleanupProcs (rm -f of procs files), services (timeout ...
 // bash) and the volume-usage helper container's du.
@@ -1091,8 +1091,7 @@ func userEnvExec(cmd []string, tty bool) bool {
 	}
 	switch cmd[0] {
 	case "bash":
-		return len(cmd) == 3 && cmd[1] == "-c" &&
-			(strings.Contains(cmd[2], `eval "$RATCHET_CMD"`) || strings.HasPrefix(cmd[2], "mkdir -p /workspace/home/.ssh "))
+		return len(cmd) == 3 && cmd[1] == "-c" && strings.Contains(cmd[2], `eval "$RATCHET_CMD"`)
 	case "sh":
 		return len(cmd) == 3 && cmd[1] == "-c" && (cmd[2] == sshdScript || (tty && strings.HasPrefix(cmd[2], sshAgentScript)))
 	case "rm":
@@ -1491,7 +1490,24 @@ func (f *fakeDocker) runBash(script string) (string, string, int) {
 	return "", "", 0
 }
 
+// bootstrapSetupExec returns the script of bootstrap's stage B exec
+// (a userShellExec), if ex is one.
+func bootstrapSetupExec(ex ExecConfig) (string, bool) {
+	if len(ex.Cmd) < 3 || ex.Cmd[0] != "/usr/bin/env" || ex.Cmd[1] != "-i" {
+		return "", false
+	}
+	script := ex.Cmd[len(ex.Cmd)-1]
+	return script, strings.Contains(script, "# ratchet-bootstrap-setup")
+}
+
+// runBootstrap runs both of bootstrap's stages (the old single bash exec).
 func (f *fakeDocker) runBootstrap() (string, string, int) {
+	f.runBootstrapSetup()
+	return f.runBootstrapScript()
+}
+
+// runBootstrapSetup is bootstrap's stage B: the workspace skeleton.
+func (f *fakeDocker) runBootstrapSetup() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, d := range []string{
@@ -1507,6 +1523,12 @@ func (f *fakeDocker) runBootstrap() (string, string, int) {
 	} {
 		f.dirs[d] = true
 	}
+}
+
+// runBootstrapScript is bootstrap's stage C: the user's bootstrap.sh.
+func (f *fakeDocker) runBootstrapScript() (string, string, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.executable["/workspace/etc/bootstrap.sh"] {
 		for name := range f.containers {
 			if strings.HasPrefix(name, "ratchet-pod-") {
@@ -1524,6 +1546,13 @@ var fakeRootSentinelRe = regexp.MustCompile(rootSentinelPrefix + `[0-9a-f]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "# ratchet-bootstrap-setup") {
+		f.runBootstrapSetup()
+		return "", "", 0
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-script") {
+		return f.runBootstrapScript()
+	}
 	if strings.Contains(script, "# ratchet-procfile") && len(cmd) >= 7 {
 		return f.runProcFile(cmd[4], cmd[5], cmd[6])
 	}
@@ -4167,7 +4196,7 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 					t.Errorf("unexpected root exec: %v", ex.Cmd)
 				}
 			case ex.User == sandboxUserSpec:
-				if len(ex.Cmd) >= 3 && ex.Cmd[0] == "bash" && strings.Contains(ex.Cmd[2], "bootstrap.sh") {
+				if _, ok := bootstrapSetupExec(ex); ok {
 					sawStageBUnpriv = true
 				}
 			default:

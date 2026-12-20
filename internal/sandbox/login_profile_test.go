@@ -18,12 +18,12 @@ func TestBootstrapSeedsLoginProfile(t *testing.T) {
 	}
 	var found bool
 	for _, ex := range snapshotExecs(f) {
-		if len(ex.Cmd) >= 3 && ex.Cmd[0] == "bash" && strings.Contains(ex.Cmd[2], "bootstrap.sh") {
+		if script, ok := bootstrapSetupExec(ex); ok {
 			if ex.User != sandboxUserSpec {
 				t.Errorf("Stage B user = %q, want %q", ex.User, sandboxUserSpec)
 			}
-			if !strings.Contains(ex.Cmd[2], loginProfileScript) {
-				t.Errorf("Stage B script lacks the login profile seed: %s", ex.Cmd[2])
+			if !strings.Contains(script, loginProfileScript) {
+				t.Errorf("Stage B script lacks the login profile seed: %s", script)
 			}
 			found = true
 		}

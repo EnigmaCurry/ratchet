@@ -1013,37 +1013,84 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	}
 
 	// Stage B — unprivileged workspace skeleton, login profile, the Pod's
-	// ssh-agent (ssh_agent.go), mise reshim and bootstrap.sh.
-	script := "mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
-		"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
-		"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
-		"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
-		loginProfileScript + " ; " +
-		sshAgentScript + " ; " +
-		"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then mise reshim >/dev/null 2>&1 || true; fi ; " +
-		"if test -x /workspace/etc/bootstrap.sh; then /workspace/etc/bootstrap.sh; fi"
-	// The user's bootstrap.sh may print without limit: only the end of its
-	// output is kept (for the error), never the whole of it, and it never
-	// meets StartExecAttached's cap (backlog #112).
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
-		User:         sandboxUserSpec,
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          []string{"bash", "-c", script},
-	})
-	if err != nil {
-		return err
-	}
-	stdout, stderr := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
-	code, err := m.docker.StartExecStream(ctx, execID, nil, stdout, stderr)
+	// ssh-agent (ssh_agent.go) and mise reshim, through userShellExec: a
+	// server-side script under ps.mu, so its sh, mkdir, chmod, ssh-agent,
+	// mise... resolve through the fixed PATH, never the bot's ~/.local/bin
+	// (backlog #121).
+	ec := userShellExec(bootstrapSetupScript)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	sctx, scancel := context.WithTimeout(ctx, bootstrapSetupTimeout)
+	stdout, stderr, code, err := m.execInContainer(sctx, containerID, ec, false)
+	scancel()
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout.buf, stderr.buf)
+		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout, stderr)
+	}
+	if err := checkRootExec(ec, []byte(stdout), "bootstrap"); err != nil {
+		return err
+	}
+
+	// Stage C — the user's own /workspace/etc/bootstrap.sh, with the Pod's
+	// env and PATH (it is the bot's script), started from the absolute
+	// /bin/sh and killed after bootstrapScriptTimeout: it runs under ps.mu.
+	// It may print without limit: only the end of its output is kept (for
+	// the error), never the whole of it, and it never meets
+	// StartExecAttached's cap (backlog #112).
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		User:         sandboxUserSpec,
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          bootstrapScriptCmd(bootstrapScriptTimeout),
+	})
+	if err != nil {
+		return err
+	}
+	bctx, bcancel := context.WithTimeout(ctx, bootstrapScriptTimeout+svcExecSlack)
+	defer bcancel()
+	so, se := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
+	code, err = m.docker.StartExecStream(bctx, execID, nil, so, se)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, so.buf, se.buf)
 	}
 	return nil
 }
+
+// bootstrapSetupScript is bootstrap's stage B (see bootstrap).
+var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
+	"mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
+	"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
+	"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
+	"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
+	loginProfileScript + " ; " +
+	sshAgentScript + " ; " +
+	"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then " +
+	"t=; command -v timeout >/dev/null && t=\"timeout -s KILL 20\"; " +
+	"MISE_TRUSTED_CONFIG_PATHS=/workspace MISE_YES=1 $t mise reshim >/dev/null 2>&1 || true; fi ; true"
+
+// bootstrapScriptLauncher starts /workspace/etc/bootstrap.sh, if there is
+// one, under timeout -s KILL $0 seconds when /usr/bin/timeout exists.
+const bootstrapScriptLauncher = `# ratchet-bootstrap-script
+[ -x /workspace/etc/bootstrap.sh ] || exit 0
+if [ -x /usr/bin/timeout ]; then exec /usr/bin/timeout -s KILL "$0" /workspace/etc/bootstrap.sh; fi
+exec /workspace/etc/bootstrap.sh`
+
+// bootstrapScriptCmd is bootstrap's stage C exec command.
+func bootstrapScriptCmd(limit time.Duration) []string {
+	return []string{"/bin/sh", "-c", bootstrapScriptLauncher, strconv.Itoa(int(limit / time.Second))}
+}
+
+// bootstrapSetupTimeout bounds bootstrap's stage B and bootstrapScriptTimeout
+// the user's bootstrap.sh (stage C); both run under ps.mu on a fresh boot.
+// Variables so tests can shorten them.
+var (
+	bootstrapSetupTimeout  = 60 * time.Second
+	bootstrapScriptTimeout = 5 * time.Minute
+)
 
 // bootstrapOutputTail is how much of the end of bootstrap's stdout and of
 // its stderr is kept.
