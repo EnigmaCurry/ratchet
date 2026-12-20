@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -144,23 +145,37 @@ func TestTerminalViewScriptContents(t *testing.T) {
 			`new-session -d -t '=main' -s "$VIEW" -x 100 -y 40`,
 			`new-window -t "=$VIEW:" -c /workspace`,
 			`select-window -t "=$VIEW:$MAINWIN"`,
-			// A grid tile's view opens a new window when another tile's view
-			// exists, even detached; the sidebar's view is left out both ways.
-			`if [ "$VIEW" != "v-sidebar" ] && [ -n "$MAINGROUP" ]; then`,
-			`case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac`,
-			`if [ "${OTHERS:-0}" -gt 0 ] || [ "${TILES:-0}" -gt 0 ]; then`,
+			// A grid tile's view opens a new window when an older tile view
+			// (by session id, decided after creation) is in main's group, even
+			// detached; the sidebar's view is left out both ways.
+			`MYID=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_id}' 2>/dev/null)`,
+			`[ "$grp" = "$MYGROUP" ] || continue`,
+			`[ "$sid" -le "$MYID" ] || continue`,
+			`case "$name" in v-sidebar|"$VIEW") ;; *) echo t ;; esac`,
+			`[ "$VIEW" != "v-sidebar" ] || OLDER=0`,
+			`if [ "${OTHERS:-0}" -gt 0 ] || [ "$OLDER" -gt 0 ]; then`,
+			// The sweep: v-*/g-* only in main's group, x-* by their move time.
 			`[ $((NOW - last)) -gt 604800 ]`,
 			`[ "$name" = "$VIEW" ] && continue`,
-			`[ "$grp" = "$MAINGROUP" ] || continue`,
+			`v-*|g-*) [ "$grp" = "$MAINGROUP" ] || continue ;;`,
+			`MOVED=${name##*-}`,
+			`[ "$MOVED" -le "$last" ] || last=$MOVED ;;`,
 			`kill-session -t "=$name"`,
+			// T2: an ungrouped main is regrouped under a unique name, atomically.
+			`tmux -S "$SOCK" rename-session -t '=main' "$REGROUP" \; new-session -d -t "=$REGROUP" -s main -x 100 -y 40 \; select-window -t "=main:$MAINIDX"`,
+			`kill-session -t "=$REGROUP"`,
 			// S1: a view outside main's group is moved aside, never attached.
-			`if [ -z "$MAINGROUP" ] || [ "$VIEWGROUP" != "$MAINGROUP" ]; then`,
+			`if [ "$VIEWGROUP" != "$MAINGROUP" ]; then`,
 			`rename-session -t "=$VIEW" "x-$RATCHET_TERM_VIEW-$NOW"`,
 			"exit 47",
 			// S2: losing the creation race is not an error.
 			`elif ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then`,
-			// N2: the cap.
+			// N2: the cap counts only views in main's group, before and (by
+			// rank, T5) after creation; an over-cap view closes itself.
+			`case "$name" in v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac`,
 			`if [ "$VIEWS" -ge 32 ]; then`,
+			`if [ "$RANK" -gt 32 ]; then
+      tmux -S "$SOCK" kill-session -t "=$VIEW" >/dev/null 2>&1 || true`,
 			"exit 46",
 		} {
 			if !strings.Contains(s, want) {
@@ -178,6 +193,7 @@ func TestTerminalViewScriptContents(t *testing.T) {
 				`new-session -d -t "=$SURVIVOR" -s main`,
 				`new-session -d -s "$ANCHOR" -c /workspace -x 100 -y 40`,
 				`new-session -d -t "=$ANCHOR" -s main -x 100 -y 40`,
+				`kill-session -t "=$ANCHOR"`,
 			} {
 				if !strings.Contains(s, want) {
 					t.Errorf("start-mode view script missing %q", want)
@@ -187,7 +203,11 @@ func TestTerminalViewScriptContents(t *testing.T) {
 				t.Error("start-mode view script must create main if missing, not exit 44")
 			}
 		} else {
-			if !strings.Contains(s, `has-session -t =main 2>/dev/null || exit 44`) || strings.Contains(s, "-s main") {
+			// The only "-s main" is the regroup, which replaces an existing
+			// main under a new name in one command list; attach never makes
+			// main from nothing.
+			regroup := regexp.MustCompile(`(?m)^.*rename-session -t '=main' "\$REGROUP" \\; new-session -d -t "=\$REGROUP" -s main.*$`)
+			if !strings.Contains(s, `has-session -t =main 2>/dev/null || exit 44`) || strings.Contains(regroup.ReplaceAllString(s, ""), "-s main") {
 				t.Error("attach-mode view script must require main and never create it")
 			}
 		}

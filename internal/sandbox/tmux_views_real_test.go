@@ -177,6 +177,38 @@ func (b *tmuxBox) attachClient(view string, rows, cols int) {
 	})
 }
 
+// attachSession attaches a real tmux client to any session by exact name
+// (a client without views attaches to main this way).
+func (b *tmuxBox) attachSession(session string) {
+	b.t.Helper()
+	inner := `stty rows 24 cols 80; exec tmux -S ` + webTermTmuxSocket + ` attach-session -t =` + session
+	if out, err := exec.Command(b.rt, "exec", "-d", b.ctr, "sh", "-c",
+		`sleep 3600 | TERM=xterm-256color script -qfc "`+inner+`" /dev/null`).CombinedOutput(); err != nil {
+		b.t.Fatalf("attach client: %v: %s", err, out)
+	}
+	b.waitFor("client on "+session, func() bool {
+		return b.tmux(`display-message -p -t '=`+session+`:' '#{session_attached}'`) != "0"
+	})
+}
+
+// sessions lists every session as "group:name" lines.
+func (b *tmuxBox) sessions() []string {
+	b.t.Helper()
+	return strings.Split(b.tmux(`list-sessions -F '#{session_group}:#{session_name}'`), "\n")
+}
+
+// sessionsNamed lists the session names with the given prefix.
+func (b *tmuxBox) sessionsNamed(prefix string) []string {
+	b.t.Helper()
+	var out []string
+	for _, line := range b.sessions() {
+		if i := strings.LastIndex(line, ":"); i >= 0 && strings.HasPrefix(line[i+1:], prefix) {
+			out = append(out, line[i+1:])
+		}
+	}
+	return out
+}
+
 func (b *tmuxBox) detachClients(view string) {
 	b.t.Helper()
 	b.tmux(`detach-client -s '=v-` + view + `'`)
@@ -217,6 +249,11 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	}
 	if g := b.group("v-first"); g != mainGroup {
 		t.Fatalf("v-first group = %q, want main's %q", g, mainGroup)
+	}
+	// The short-lived anchor that named the group is gone (T1/V5); its group
+	// lives on in main.
+	if g := b.sessionsNamed("g-"); len(g) != 0 {
+		t.Fatalf("start left anchor sessions %v", g)
 	}
 	if o := b.tmux(`show-options -gwv aggressive-resize`); o != "on" {
 		t.Fatalf("aggressive-resize = %q, want on", o)
@@ -438,8 +475,19 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 		}
 		return n
 	}
-	for i := 0; countViews() < terminalViewMax; i++ {
+	// v-* sessions outside main's group (v-rogue, ungrouped, and one in a
+	// group of its own) never count toward the cap (T1/V8): with 31 views in
+	// main's group and these beside them, a 32nd is still made.
+	b.tmux(`new-session -d -s othergrp`)
+	b.tmux(`new-session -d -t =othergrp -s v-othergrp`)
+	for i := 0; countViews() < terminalViewMax-1; i++ {
 		b.tmux(`new-session -d -t =main -s v-cap` + strconv.Itoa(i))
+	}
+	if n := len(b.sessionsNamed("v-")); n < terminalViewMax+1 {
+		t.Fatalf("only %d v-* sessions in all; the check needs more than the cap", n)
+	}
+	if code, out := b.setupCode(false, "the32nd", ""); code != 0 {
+		t.Fatalf("32nd view in main's group, with v-* in other groups: exit %d (%s), want 0", code, out)
 	}
 	if code, out := b.setupCode(false, "over", ""); code != terminalExitViewLimit {
 		t.Fatalf("33rd view: exit %d (%s), want %d", code, out, terminalExitViewLimit)
@@ -524,6 +572,32 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	if !b.has("=x-first-1234") {
 		t.Fatal("closing a view removed the moved-aside session")
 	}
+	// T4: a moved-aside session is swept once unattached and idle for over
+	// 7 days, counted from the latest of its move (the epoch in its name), its
+	// last attach and its activity. Recently moved ones and names without an
+	// epoch are kept.
+	b.setup(false, "first", "")
+	if !b.has("=x-first-1234") {
+		t.Fatal("a moved-aside session idle under 7 days was swept")
+	}
+	b.tmux(`new-session -d -s x-recent-99999999990`)
+	b.tmux(`new-session -d -s x-junk-12ab`)
+	b.tmux(`new-session -d -s x-attached-1`)
+	b.attachSession("x-attached-1")
+	winsBefore := b.windows()
+	b.setup(false, "first", `date() { echo 99999999999; }
+`)
+	if b.has("=x-first-1234") {
+		t.Fatal("an old moved-aside session was not swept")
+	}
+	for _, keep := range []string{"=x-recent-99999999990", "=x-junk-12ab", "=x-attached-1", "=main", "=v-first"} {
+		if !b.has(keep) {
+			t.Fatalf("sweep removed %s", keep)
+		}
+	}
+	if w := b.windows(); w != winsBefore {
+		t.Fatalf("sweeping x-* changed main's windows: %q -> %q", winsBefore, w)
+	}
 
 	// 8f2. The same with a group named "main" left over (an old no-view
 	//      client grouped first): tmux would put a new view in that stale
@@ -531,16 +605,28 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	b.tmux(`kill-server`)
 	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
 	b.setup(false, "a", "")
-	if g := b.group("v-a"); g != "main" {
-		t.Fatalf("view grouped with a legacy main: group %q", g)
+	if g, mg := b.group("v-a"), b.group("main"); !strings.HasPrefix(g, "g-") || g != mg {
+		t.Fatalf("view grouped with a legacy main: view group %q, main group %q; want one unique g-* group", g, mg)
 	}
+	// A group named "main" left over (from an older build) is never joined:
+	// main is regrouped under a unique name, and the view works (T2: this
+	// was exit 47 until Stop).
+	b.tmux(`kill-server`)
+	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
+	b.tmux(`new-session -d -t =main -s v-a`) // what an older build made: group "main"
 	b.tmux(`kill-session -t =main`)
 	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
-	if code, out := b.setupCode(false, "b", ""); code != terminalExitViewHeld {
-		t.Fatalf("view next to a stale group named main: exit %d (%s), want %d", code, out, terminalExitViewHeld)
+	if g := b.group("v-a"); g != "main" {
+		t.Fatalf("setup of the stale group failed: v-a group %q", g)
 	}
-	if b.has("=v-b") {
-		t.Fatal("a view was created in the stale group")
+	if code, out := b.setupCode(false, "b", ""); code != 0 {
+		t.Fatalf("view next to a stale group named main: exit %d (%s), want 0", code, out)
+	}
+	if g, mg := b.group("v-b"), b.group("main"); g == "main" || g != mg || !strings.HasPrefix(g, "g-") {
+		t.Fatalf("view next to a stale group: view group %q, main group %q", g, mg)
+	}
+	if g := b.group("v-a"); g != "main" {
+		t.Fatalf("the stale group's view was changed: group %q", g)
 	}
 
 	// 8g. A v-<id> pre-created outside the group by another process is moved
@@ -566,6 +652,74 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 		t.Fatalf("v-held was changed (group %q)", g)
 	}
 
+	// 8h. T2 repro (A5): a view client and an old no-view client take turns
+	//     after main is killed twice. Every view attach now works (it was exit
+	//     47 until Stop); the windows the old clients made stay reachable.
+	b.tmux(`kill-server`)
+	legacyStart := strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n")
+	b.setup(true, "a5", "")
+	b.tmux(`kill-session -t =main`)
+	b.mustSh(legacyStart)
+	b.setup(false, "a5", "")
+	b.tmux(`kill-session -t =main`)
+	b.mustSh(legacyStart)
+	for i := 0; i < 3; i++ {
+		if code, out := b.setupCode(false, "a5", ""); code != 0 {
+			t.Fatalf("A5 view attach %d: exit %d (%s), want 0", i, code, out)
+		}
+		if g, mg := b.group("v-a5"), b.group("main"); g == "" || g != mg {
+			t.Fatalf("A5 attach %d: view group %q, main group %q", i, g, mg)
+		}
+	}
+
+	// 8i. Regrouping main while an old no-view client is attached to it: the
+	//     client stays attached (to the renamed session, same windows), main
+	//     is never missing, and the renamed session is swept once the client
+	//     has left and a week has passed.
+	b.tmux(`kill-server`)
+	b.mustSh(legacyStart)
+	b.tmux(`new-window -d -t =main:`)
+	b.tmux(`select-window -t =main:1`)
+	b.attachSession("main")
+	b.setup(false, "regroup", `date() { echo 4242; }
+`)
+	held := b.sessionsNamed("g-4242-")
+	if len(held) != 1 {
+		t.Fatalf("regroup with an attached old client: g-4242-* sessions %v, want one", held)
+	}
+	if a := b.tmux(`display-message -p -t '=` + held[0] + `:' '#{session_attached}'`); a == "0" {
+		t.Fatal("the old client was detached by the regroup")
+	}
+	if g, mg, vg := b.group(held[0]), b.group("main"), b.group("v-regroup"); g != mg || vg != mg || mg != held[0] {
+		t.Fatalf("regroup: old %q, main %q, view %q; want all in group %q", g, mg, vg, held[0])
+	}
+	if w := b.curWindow("main"); w != "1" {
+		t.Fatalf("regrouped main is on window %s, want the old main's current (1)", w)
+	}
+	// Window 2 is the view's own (a client is attached elsewhere).
+	if w := b.sessionWindows("main"); w != "0\n1\n2" {
+		t.Fatalf("regrouped main has windows %q, want 0,1 and the view's 2", w)
+	}
+	b.tmux(`detach-client -s '=` + held[0] + `'`)
+	b.waitFor(held[0]+" detached", func() bool {
+		return b.tmux(`display-message -p -t '=`+held[0]+`:' '#{session_attached}'`) == "0"
+	})
+	b.setup(false, "regroup", `date() { echo 99999999999; }
+`)
+	if b.has("=" + held[0]) {
+		t.Fatal("the renamed old main was not swept after its client left")
+	}
+	if w := b.sessionWindows("main"); w != "0\n1\n2" {
+		t.Fatalf("sweeping the renamed old main lost windows: %q", w)
+	}
+	// Without an attached client the renamed session goes at once.
+	b.tmux(`kill-server`)
+	b.mustSh(legacyStart)
+	b.setup(false, "regroup", "")
+	if g := b.sessionsNamed("g-"); len(g) != 0 {
+		t.Fatalf("regroup with nobody attached left %v", g)
+	}
+
 	// 9. Attach mode never creates main.
 	b.tmux(`kill-server`)
 	if out, code := b.sh(terminalViewSetupScript(false, 24, 80), terminalViewEnv+"=first"); code != 44 {
@@ -573,5 +727,157 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	}
 	if _, code := b.sh(`tmux -S ` + webTermTmuxSocket + ` has-session 2>/dev/null`); code == 0 {
 		t.Fatal("attach mode started a tmux server")
+	}
+}
+
+// runConcurrentSetups runs the setup script for each view at the same moment:
+// every copy spins on a barrier file, and all are released together. It
+// returns each view's exit code.
+func (b *tmuxBox) runConcurrentSetups(start bool, round string, views []string) map[string]int {
+	b.t.Helper()
+	b.put("/tmp/setup-c.sh", terminalViewSetupScript(start, 24, 80))
+	gate := "/tmp/go-" + round
+	var sc strings.Builder
+	sc.WriteString(`rm -f ` + gate + "\n")
+	for _, v := range views {
+		sc.WriteString(`(while [ ! -e ` + gate + ` ]; do :; done; ` + terminalViewEnv + `=` + v + ` sh /tmp/setup-c.sh >/dev/null 2>&1; echo "` + v + `=$?") &` + "\n")
+	}
+	sc.WriteString("sleep 0.3; touch " + gate + "; wait\n")
+	out := b.mustSh(sc.String())
+	codes := map[string]int{}
+	for _, line := range strings.Fields(out) {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			b.t.Fatalf("bad result line %q", line)
+		}
+		codes[k] = n
+	}
+	if len(codes) != len(views) {
+		b.t.Fatalf("concurrent setups: got %v for views %v", codes, views)
+	}
+	return codes
+}
+
+// Fresh tile views created at the same moment, with no client attached and no
+// older tile view, must not both show main's current window: exactly one takes
+// it and each other one opens a window of its own. And distinct views created
+// at the same moment at the cap never exceed it (T5).
+func TestTerminalViewsRealTmuxConcurrentCreates(t *testing.T) {
+	b := newTmuxBox(t)
+	b.setup(true, "sidebar", "") // the sidebar's view neither counts nor is counted
+	b.tmux(`new-window -d -t =main:`)
+	b.tmux(`new-window -d -t =main:`)
+	b.tmux(`select-window -t =main:1`)
+	baseWindows := b.windows()
+	if baseWindows != "0\n1\n2" {
+		t.Fatalf("base windows %q", baseWindows)
+	}
+	mainGroup := b.group("main")
+
+	const rounds, perRound = 25, 3
+	for r := 0; r < rounds; r++ {
+		round := strconv.Itoa(r)
+		views := make([]string, perRound)
+		for i := range views {
+			views[i] = "r" + round + "t" + strconv.Itoa(i)
+		}
+		for v, code := range b.runConcurrentSetups(false, round, views) {
+			if code != 0 {
+				t.Fatalf("round %d: view %s exit %d", r, v, code)
+			}
+		}
+		// One exec for the whole state: "name group window" per session, then
+		// main's windows.
+		state := map[string][2]string{}
+		for _, line := range strings.Split(b.tmux(`list-sessions -F '#{session_name} #{session_group} #{window_index}'`), "\n") {
+			if f := strings.Fields(line); len(f) == 3 {
+				state[f[0]] = [2]string{f[1], f[2]}
+			}
+		}
+		seen := map[string]string{}
+		onMain := 0
+		for _, v := range views {
+			st, ok := state["v-"+v]
+			if !ok || st[0] != mainGroup {
+				t.Fatalf("round %d: v-%s group %q (present %v), want %q", r, v, st[0], ok, mainGroup)
+			}
+			w := st[1]
+			if other, dup := seen[w]; dup {
+				t.Fatalf("round %d: v-%s and v-%s both show window %s (windows %q)", r, other, v, w, strings.ReplaceAll(b.windows(), "\n", ","))
+			}
+			seen[w] = v
+			if w == "1" {
+				onMain++
+			}
+		}
+		if onMain != 1 {
+			t.Fatalf("round %d: %d of the fresh tile views show main's current window, want exactly 1", r, onMain)
+		}
+		if n, want := len(strings.Fields(b.windows())), len(strings.Fields(baseWindows))+perRound-1; n != want {
+			t.Fatalf("round %d: %d windows, want %d", r, n, want)
+		}
+		if w := state["main"][1]; w != "1" {
+			t.Fatalf("round %d: main moved to window %s", r, w)
+		}
+		// Reset in one exec: close the round's views and the windows they
+		// opened (every window past the base ones, 0 to 2).
+		var reset strings.Builder
+		for _, v := range views {
+			reset.WriteString(`tmux -S ` + webTermTmuxSocket + ` kill-session -t =v-` + v + "\n")
+		}
+		reset.WriteString(`for w in $(tmux -S ` + webTermTmuxSocket + ` list-windows -t =main -F '#{window_index}'); do [ "$w" -gt 2 ] && tmux -S ` + webTermTmuxSocket + ` kill-window -t "=main:$w"; done; true` + "\n")
+		b.mustSh(reset.String())
+		if w := b.windows(); w != baseWindows {
+			t.Fatalf("round %d: reset left windows %q", r, w)
+		}
+	}
+
+	// T5: with two slots left under the cap, six distinct views created at
+	// the same moment leave exactly the cap, never more; the others exit 46
+	// and leave no session behind.
+	countViews := func() int {
+		n := 0
+		for _, line := range b.sessions() {
+			if strings.HasPrefix(line, mainGroup+":v-") {
+				n++
+			}
+		}
+		return n
+	}
+	for i := 0; countViews() < terminalViewMax-2; i++ {
+		b.tmux(`new-session -d -t =main -s v-fill` + strconv.Itoa(i))
+	}
+	for r := 0; r < 10; r++ {
+		round := "cap" + strconv.Itoa(r)
+		views := make([]string, 6)
+		for i := range views {
+			views[i] = round + "v" + strconv.Itoa(i)
+		}
+		codes := b.runConcurrentSetups(false, round, views)
+		ok := 0
+		for v, code := range codes {
+			switch code {
+			case 0:
+				ok++
+			case terminalExitViewLimit:
+				if b.has("=v-" + v) {
+					t.Fatalf("round %s: v-%s exited 46 but its session is left", round, v)
+				}
+			default:
+				t.Fatalf("round %s: v-%s exit %d", round, v, code)
+			}
+		}
+		if n := countViews(); n != terminalViewMax || ok != 2 {
+			t.Fatalf("round %s: %d views in main's group after %d successes, want %d after 2 (codes %v)", round, n, ok, terminalViewMax, codes)
+		}
+		for v, code := range codes {
+			if code == 0 {
+				b.mustSh(killTerminalViewScript, terminalViewEnv+"="+v)
+			}
+		}
 	}
 }

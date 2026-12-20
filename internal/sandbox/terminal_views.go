@@ -122,22 +122,43 @@ exec tmux -S "$SOCK" attach-session -t main
 //     main created, through a short-lived g-<time>-<pid> anchor so its group
 //     gets a unique name: tmux names a group after the session it is made
 //     from and reuses an existing group of that name.
-//   - Grouping an ungrouped main (made by a client without views) while a
-//     group named "main" is left over would join that stale group, so it is
-//     refused (exit 47).
+//   - Regrouping an ungrouped main (made by a client without views): grouping
+//     with it directly would name the group "main" and could join a stale
+//     group of that name, so main is renamed aside to a unique g-<time>-<pid>
+//     and a new main is made in its group, in one tmux command list (atomic
+//     in the server: no client sees main missing). The renamed session is
+//     killed when no client is attached to it (the windows live on in main),
+//     else left for the orphan sweep. Only if that fails does the script exit
+//     47 ("out of step").
 //   - A view must be in main's group. A v-<id> session outside it (left over
 //     from before main was re-created, or made by another process) is never
-//     attached and never killed: it is renamed aside to x-<id>-<epoch> (its
-//     windows stay reachable inside tmux until Stop) and a fresh view is made.
-//     If it cannot be moved, the script exits 47.
+//     attached and never killed at once: it is renamed aside to
+//     x-<id>-<epoch> (its windows stay reachable inside tmux) and a fresh view
+//     is made. If it cannot be moved, the script exits 47.
+//   - Orphan sweep, at every view attach (the only code that runs against the
+//     Pod's tmux while it is up): unattached sessions idle for more than
+//     terminalViewOrphanSeconds are killed: v-* views and g-* leftovers in
+//     main's group (killing them never loses a window: main holds them all),
+//     and x-* moved-aside sessions in any group, idle counted from the latest
+//     of their move (the epoch in the name), last attach and last activity.
+//     An x-* session can be the last holder of its windows, so this kills
+//     their processes; by then nothing has looked at them for a week, and
+//     only Stop reclaimed them before. Attached sessions, main, the attaching
+//     view and anything not named v-*, g-* or x-* are never swept.
 //   - At most terminalViewMax views per group: a new one beyond that exits 46.
+//     The count is checked again after creation by rank (tmux session ids
+//     only grow), so distinct views created at the same moment never exceed
+//     the cap: the newest ones close themselves and exit 46.
 //   - Creation is idempotent: when two clients create the same view at once,
 //     the one that loses the race attaches to the winner's view.
 //   - A new view opens on main's current window when no other session has a
-//     client attached (the first tile of a Pod, as before views); otherwise it
-//     opens a new window, current only in that view. A new grouped session
-//     starts on the group's lowest window, not main's current one (checked
-//     against tmux 3.5a), so the window is selected explicitly.
+//     client attached and no older tile view is in main's group (the first
+//     tile of a Pod, as before views); otherwise it opens a new window,
+//     current only in that view. "Older" is by session id, decided after the
+//     view exists, so two tile views created at the same moment never both
+//     take main's current window. A new grouped session starts on the
+//     group's lowest window, not main's current one (checked against tmux
+//     3.5a), so the window is selected explicitly.
 func terminalViewSetupScript(start bool, rows, cols int) string {
 	size := ` -x ` + strconv.Itoa(cols) + ` -y ` + strconv.Itoa(rows)
 	var b strings.Builder
@@ -175,9 +196,29 @@ fi
 	b.WriteString(`tmux -S "$SOCK" set-option -gw aggressive-resize on >/dev/null 2>&1 || true
 tmux -S "$SOCK" set-option -gw window-size latest >/dev/null 2>&1 || true
 MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+if [ -z "$MAINGROUP" ]; then
+  # main was made by a client without views, so it has no group. Grouping
+  # with it directly would name the group "main" and join a stale group of
+  # that name, so main is regrouped under a unique name first: it is renamed
+  # aside and a new main is made in its group, in one tmux command list (no
+  # other client's command runs in between, so main never goes missing).
+  # Clients attached to the old main stay on it; it is killed when none are.
+  REGROUP="g-$NOW-$$"
+  MAINIDX=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{window_index}' 2>/dev/null)
+  case "$MAINIDX" in ''|*[!0-9]*) MAINIDX=0 ;; esac
+  tmux -S "$SOCK" rename-session -t '=main' "$REGROUP" \; new-session -d -t "=$REGROUP" -s main` + size + ` \; select-window -t "=main:$MAINIDX" >/dev/null 2>&1
+  if [ "$(tmux -S "$SOCK" display-message -p -t "=$REGROUP:" '#{session_attached}' 2>/dev/null)" = 0 ]; then
+    tmux -S "$SOCK" kill-session -t "=$REGROUP" >/dev/null 2>&1 || true
+  fi
+  MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+  if [ -z "$MAINGROUP" ]; then
+    echo "terminal sessions are out of step" >&2
+    exit ` + strconv.Itoa(terminalExitViewHeld) + `
+  fi
+fi
 if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
   VIEWGROUP=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_group}' 2>/dev/null)
-  if [ -z "$MAINGROUP" ] || [ "$VIEWGROUP" != "$MAINGROUP" ]; then
+  if [ "$VIEWGROUP" != "$MAINGROUP" ]; then
     tmux -S "$SOCK" rename-session -t "=$VIEW" "x-$` + terminalViewEnv + `-$NOW" >/dev/null 2>&1
     if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
       echo "terminal view is held by another tmux session" >&2
@@ -185,50 +226,71 @@ if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
     fi
   fi
 fi
-tmux -S "$SOCK" list-sessions -F '#{session_attached}:#{?session_last_attached,#{session_last_attached},#{session_created}}:#{session_group}:#{session_name}' 2>/dev/null |
-while IFS=: read -r att last grp name; do
-  case "$name" in v-*) ;; *) continue ;; esac
+tmux -S "$SOCK" list-sessions -F '#{session_attached}:#{?session_last_attached,#{session_last_attached},#{session_created}}:#{session_activity}:#{session_group}:#{session_name}' 2>/dev/null |
+while IFS=: read -r att last act grp name; do
   [ "$name" = "$VIEW" ] && continue
   [ "$att" = 0 ] || continue
-  [ -n "$MAINGROUP" ] && [ "$grp" = "$MAINGROUP" ] || continue
   case "$last" in ''|*[!0-9]*) continue ;; esac
+  case "$act" in ''|*[!0-9]*) ;; *) [ "$act" -le "$last" ] || last=$act ;; esac
+  case "$name" in
+    v-*|g-*) [ "$grp" = "$MAINGROUP" ] || continue ;;
+    x-*)
+      MOVED=${name##*-}
+      case "$MOVED" in ''|*[!0-9]*) continue ;; esac
+      [ "$MOVED" -le "$last" ] || last=$MOVED ;;
+    *) continue ;;
+  esac
   [ $((NOW - last)) -gt ` + strconv.Itoa(terminalViewOrphanSeconds) + ` ] || continue
   tmux -S "$SOCK" kill-session -t "=$name" >/dev/null 2>&1 || true
 done
 if ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
-  VIEWS=0
-  if [ -n "$MAINGROUP" ]; then
-    VIEWS=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
-      while IFS=: read -r grp name; do
-        case "$name" in v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac
-      done | wc -l)
-  fi
-  # tmux names a new group after the session it groups with, and reuses an
-  # existing group of that name: grouping an ungrouped main while a group named
-  # "main" is left over (main was killed and re-created outside it) would
-  # join that stale group. Refuse instead (Stop and Start clears it).
-  if [ -z "$MAINGROUP" ] && tmux -S "$SOCK" list-sessions -F '#{session_group}' 2>/dev/null | grep -qx main; then
-    echo "terminal sessions are out of step" >&2
-    exit ` + strconv.Itoa(terminalExitViewHeld) + `
-  fi
+  VIEWS=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
+    while IFS=: read -r grp name; do
+      case "$name" in v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac
+    done | wc -l)
   if [ "$VIEWS" -ge ` + strconv.Itoa(terminalViewMax) + ` ]; then
     echo "too many terminal views" >&2
     exit ` + strconv.Itoa(terminalExitViewLimit) + `
   fi
   OTHERS=$(tmux -S "$SOCK" list-sessions -F '#{session_attached}' 2>/dev/null | grep -vc '^0$')
-  # A grid tile's view also opens a new window when another tile's view is in
-  # main's group, attached or not, so a second tile never mirrors the first.
-  # The sidebar's view (v-sidebar) neither counts nor is counted.
-  TILES=0
-  if [ "$VIEW" != "v-sidebar" ] && [ -n "$MAINGROUP" ]; then
-    TILES=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
-      while IFS=: read -r grp name; do
-        case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac
-      done | wc -l)
-  fi
   MAINWIN=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{window_index}' 2>/dev/null)
   if tmux -S "$SOCK" new-session -d -t '=main' -s "$VIEW"` + size + ` 2>/dev/null; then
-    if [ "${OTHERS:-0}" -gt 0 ] || [ "${TILES:-0}" -gt 0 ]; then
+    # Decided after the view exists, by tmux's session ids, which only grow,
+    # so views created at the same moment see each other in a fixed order:
+    #   - the cap: a view whose rank among main's group's views (older ones
+    #     and itself) is above the cap closes itself (exit 46), so racing
+    #     creates of distinct views never exceed it;
+    #   - the window: a grid tile's view opens a new window when an older
+    #     tile view is in main's group, attached or not, so a second tile
+    #     never mirrors the first, even when both are made at once. The
+    #     sidebar's view (v-sidebar) neither counts nor is counted.
+    MYID=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_id}' 2>/dev/null)
+    MYID=${MYID#?}
+    MYGROUP=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_group}' 2>/dev/null)
+    case "$MYID" in ''|*[!0-9]*) MYID= ;; esac
+    RANK=0
+    OLDER=0
+    if [ -n "$MYID" ] && [ -n "$MYGROUP" ]; then
+      ORDER=$(tmux -S "$SOCK" list-sessions -F '#{session_id}:#{session_group}:#{session_name}' 2>/dev/null |
+        while IFS=: read -r sid grp name; do
+          case "$name" in v-*) ;; *) continue ;; esac
+          [ "$grp" = "$MYGROUP" ] || continue
+          sid=${sid#?}
+          case "$sid" in ''|*[!0-9]*) continue ;; esac
+          [ "$sid" -le "$MYID" ] || continue
+          echo c
+          case "$name" in v-sidebar|"$VIEW") ;; *) echo t ;; esac
+        done)
+      RANK=$(printf '%s\n' "$ORDER" | grep -c '^c$')
+      OLDER=$(printf '%s\n' "$ORDER" | grep -c '^t$')
+    fi
+    if [ "$RANK" -gt ` + strconv.Itoa(terminalViewMax) + ` ]; then
+      tmux -S "$SOCK" kill-session -t "=$VIEW" >/dev/null 2>&1 || true
+      echo "too many terminal views" >&2
+      exit ` + strconv.Itoa(terminalExitViewLimit) + `
+    fi
+    [ "$VIEW" != "v-sidebar" ] || OLDER=0
+    if [ "${OTHERS:-0}" -gt 0 ] || [ "$OLDER" -gt 0 ]; then
       tmux -S "$SOCK" new-window -t "=$VIEW:" -c /workspace >/dev/null 2>&1 || true
     else
       case "$MAINWIN" in
