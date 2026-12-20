@@ -733,3 +733,29 @@ func TestFirewallSidecarRunsOperatorImageNotPodImage(t *testing.T) {
 		})
 	}
 }
+
+// TestFirewallSidecarPullsOperatorImageWhenAbsent: when the operator's image
+// is not on the host, the sidecar's pull names it, never the Pod's own image.
+func TestFirewallSidecarPullsOperatorImageWhenAbsent(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:admin", nil)
+	ctx := context.Background()
+	const tenantImg = "evil/tenant:latest"
+	pod := testPod("pull")
+	pod.SandboxImage = tenantImg
+	fd.mu.Lock()
+	delete(fd.images, "ratchet-sandbox:admin")
+	fd.images[tenantImg] = true
+	fd.mu.Unlock()
+
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if !reflect.DeepEqual(fd.pulledImages, []string{"ratchet-sandbox:admin"}) {
+		t.Errorf("pulled images = %v, want only the operator's [ratchet-sandbox:admin]", fd.pulledImages)
+	}
+	if fw := fd.containers[PodFirewallContainerName(pod)]; fw == nil || fw.image != "ratchet-sandbox:admin" {
+		t.Errorf("sidecar = %+v, want one from ratchet-sandbox:admin", fw)
+	}
+}

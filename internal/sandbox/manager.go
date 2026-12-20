@@ -3236,8 +3236,6 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	return st, nil
 }
 
-// podBaseSandboxImage returns the underlying base sandbox image for pod (never
-// returning the derived PodCustomImageName tag).
 // operatorSandboxImage is the operator-configured sandbox image
 // (RATCHET_SANDBOX_IMAGE), never a Pod's own choice. Helpers that run with
 // more rights than the Pod (the ratchet-fw sidecar) or outside its sandbox
@@ -3249,6 +3247,8 @@ func (m *SandboxManager) operatorSandboxImage() string {
 	return "ratchet-sandbox:latest"
 }
 
+// podBaseSandboxImage returns the underlying base sandbox image for pod (never
+// returning the derived PodCustomImageName tag).
 func (m *SandboxManager) podBaseSandboxImage(pod model.Pod) string {
 	custom := PodCustomImageName(pod)
 	if img := strings.TrimSpace(pod.SandboxImage); img != "" && img != custom {
