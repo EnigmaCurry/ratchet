@@ -23649,6 +23649,9 @@ function fileIcon(name) {
 const ICON_WS_UPLOAD = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.5V2.5M8 2.5L4.75 5.75M8 2.5L11.25 5.75M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const ICON_WS_COLLAPSE_ALL = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5.25 8h5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
 const ICON_WS_TREE_COLLAPSE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="6.25" y1="2.5" x2="6.25" y2="13.5" stroke="currentColor" stroke-width="1.3"/><path d="M11.25 6.25L9.25 8l2 1.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+// An SVG like its neighbours, not the "↻" glyph: the glyph's fallback font
+// drew it 24 px wide, 2 px past the inside of its 24 px button.
+const ICON_WS_REFRESH = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M12.25 1.75v2.9h-2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const ICON_WS_TREE_EXPAND = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="6.25" y1="2.5" x2="6.25" y2="13.5" stroke="currentColor" stroke-width="1.3"/><path d="M9.25 6.25L11.25 8l-2 1.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 function normalizeFilesTreeMode(mode) {
@@ -23946,7 +23949,7 @@ function renderWorkspaceTreeHeader(pod, ws) {
       <div class="ws-tree-icon-actions">
         <button type="button" class="btn small ghost ws-icon-only-btn ws-upload-btn" data-action="ws-upload-pick" title="Upload files into /workspace" aria-label="Upload files into /workspace">${ICON_WS_UPLOAD}</button>
         <button type="button" class="btn small ghost ws-icon-only-btn ws-collapse-all-btn" data-action="ws-collapse-all" title="Collapse all folders" aria-label="Collapse all folders">${ICON_WS_COLLAPSE_ALL}</button>
-        <button type="button" class="btn small ghost ws-icon-only-btn ws-tree-refresh-btn" data-action="ws-refresh" title="Refresh files" aria-label="Refresh files">↻</button>
+        <button type="button" class="btn small ghost ws-icon-only-btn ws-tree-refresh-btn" data-action="ws-refresh" title="Refresh files" aria-label="Refresh files">${ICON_WS_REFRESH}</button>
       </div>
     </div>${selectionBar}`;
 }

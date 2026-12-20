@@ -5915,6 +5915,7 @@ const sandbox = {
   ICON_WS_TREE_COLLAPSE: "<svg></svg>",
   ICON_WS_UPLOAD: "<svg></svg>",
   ICON_WS_COLLAPSE_ALL: "<svg></svg>",
+  ICON_WS_REFRESH: "<svg></svg>",
   state: {
     me: { user: "u-editor", username: "editor", role: "user" },
     pods: [pod1],
