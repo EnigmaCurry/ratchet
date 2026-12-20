@@ -180,3 +180,115 @@ func TestPodEnvPreloadNeverRunsAsRootPodmanReal(t *testing.T) {
 		t.Fatalf("control: the probe did not load in a plain root exec of the LD_PRELOAD container: %q", got)
 	}
 }
+
+// An admin-approved image whose ENV sets LD_TRACE_LOADED_OBJECTS (which an
+// exec cannot empty: glibc acts on its mere presence) makes every dynamic
+// program list its libraries and exit 0 without running. Ratchet's root
+// steps must fail rather than be skipped. The image's ENTRYPOINT is a static
+// Go sleeper, so the container itself stays up.
+func TestRootExecUnderLDTraceFailsPodmanReal(t *testing.T) {
+	tb := newTmuxBox(t)
+	if tb.rt != "podman" {
+		t.Skip("needs podman")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport \"time\"\n\nfunc main() { for { time.Sleep(time.Hour) } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module sleeper\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	build := exec.Command("go", "build", "-o", "sleeper", ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH, "GOFLAGS=")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skipf("cannot build the static sleeper: %v: %s", err, out)
+	}
+	nonce := strconv.FormatInt(time.Now().UnixNano(), 36)
+	img := "localhost/ratchet-ldtrace-test:" + nonce
+	df := "FROM " + tmuxTestImage + "\nCOPY --chmod=0755 sleeper /ratchet-test-sleeper\nENV LD_TRACE_LOADED_OBJECTS=1\nENTRYPOINT [\"/ratchet-test-sleeper\"]\n"
+	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(df), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("podman", "build", "-q", "-t", img, "-f", filepath.Join(dir, "Containerfile"), dir).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	sock := startTestPodmanService(t)
+	pod := model.Pod{ID: "pod-ldtrace-" + nonce, Slug: "ldtrace-" + nonce, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline}}
+	raw := "ratchet-ldtrace-raw-" + nonce
+	var m *SandboxManager
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod), raw).Run()
+		_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
+		_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+		_ = exec.Command("podman", "rmi", "-f", img).Run()
+		if m != nil {
+			m.docker.transport.CloseIdleConnections()
+		}
+	})
+	var err error
+	m, err = NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(img, "localhost/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	// Control: under this image a root shell really exits 0 without running.
+	if out, err := exec.Command("podman", "run", "-d", "--name", raw, img).CombinedOutput(); err != nil {
+		t.Fatalf("raw container: %v %s", err, out)
+	}
+	ec := rootShellExec(`touch /tmp/script-ran`)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	so, se, code, err := m.execInContainer(ctx, raw, ec, false)
+	if err != nil || code != 0 {
+		t.Fatalf("control: root exec under LD_TRACE_LOADED_OBJECTS: code=%d err=%v %s%s", code, err, so, se)
+	}
+	if strings.Contains(so, ec.rootSentinel) {
+		t.Fatalf("control: the script ran under LD_TRACE_LOADED_OBJECTS (stdout %q); the test proves nothing here", so)
+	}
+	if cerr := checkRootExec(ec, []byte(so), "probe"); cerr == nil {
+		t.Fatalf("checkRootExec passed a root shell that ran nothing: stdout %q", so)
+	}
+
+	// Ratchet's boot fails at Stage A instead of skipping it.
+	err = m.EnsurePodResources(ctx, pod)
+	if err == nil || !strings.Contains(err.Error(), "workspace ownership fixup did not complete") {
+		t.Fatalf("EnsurePodResources under LD_TRACE_LOADED_OBJECTS: err = %v", err)
+	}
+}
+
+// env -i: the root shell sees none of the container's own environment.
+func TestRootShellExecClearsEnvironmentPodmanReal(t *testing.T) {
+	tb := newTmuxBox(t)
+	if tb.rt != "podman" {
+		t.Skip("needs podman")
+	}
+	sock := startTestPodmanService(t)
+	raw := "ratchet-envi-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	m, err := NewManager(config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(tmuxTestImage, "localhost/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "-f", "-t", "0", raw).Run()
+		m.docker.transport.CloseIdleConnections()
+	})
+	if out, err := exec.Command("podman", "run", "-d", "--name", raw, "-e", "RVW_FOO=1", "-e", "SHELLOPTS=xtrace", tmuxTestImage, "sleep", "infinity").CombinedOutput(); err != nil {
+		t.Fatalf("container: %v %s", err, out)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	ec := rootShellExec(`env | grep -v -E '^(PATH|HOME|PWD|SHLVL|_|OLDPWD)=' || true`)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	so, se, code, err := m.execInContainer(ctx, raw, ec, false)
+	if err != nil || code != 0 {
+		t.Fatalf("root exec: code=%d err=%v %s%s", code, err, so, se)
+	}
+	if err := checkRootExec(ec, []byte(so), "env probe"); err != nil {
+		t.Fatal(err)
+	}
+	if rest := strings.TrimSpace(strings.ReplaceAll(so, ec.rootSentinel, "")); rest != "" {
+		t.Fatalf("the root shell inherited environment: %q", rest)
+	}
+}

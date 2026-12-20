@@ -54,7 +54,7 @@ var nonPublicIPv6CIDRs = []string{
 const loadNftWrapperScript = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 command -v nft >/dev/null 2>&1 || { echo "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image" >&2; exit 127; }
-exec nft -f -
+nft -f -
 `
 
 // BuildNftablesScript validates policy (failing closed on any invalid rule or
@@ -234,7 +234,7 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 		}
 		return fmt.Errorf("sandbox: nftables load failed (exit %d)", code)
 	}
-	return nil
+	return checkRootExec(ec, stdout, "nftables load")
 }
 
 func (m *SandboxManager) bootFirewallSidecarLocked(

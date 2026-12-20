@@ -60,6 +60,10 @@ type ExecConfig struct {
 	WorkingDir   string
 	Cmd          []string
 	User         string
+
+	// rootSentinel is the line a rootShellExec script prints on stdout when
+	// it succeeds (checkRootExec); never sent to the engine.
+	rootSentinel string
 }
 
 // ContainerInspect mirrors the subset of Docker's container inspect payload we use.

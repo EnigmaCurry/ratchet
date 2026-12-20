@@ -143,7 +143,13 @@ type fakeDocker struct {
 	buildStreamErr string
 
 	nftMissing bool
-	nftFailErr string
+	// rootExecSkip makes every rootShellExec exec exit 0 without running its
+	// script (as LD_TRACE_LOADED_OBJECTS in an image's ENV does).
+	rootExecSkip bool
+	// gocryptfsNoMount makes the gocryptfs mount script exit 0 without
+	// mounting anything.
+	gocryptfsNoMount bool
+	nftFailErr       string
 
 	// podmanInspect makes container inspect answer the way Podman's
 	// Docker-compatible API does: Config.Image as the resolved reference
@@ -1118,7 +1124,20 @@ func (f *fakeDocker) run(cmd []string, env []string, stdin []byte, c *fakeContai
 		for len(rest) > 0 && strings.Contains(rest[0], "=") {
 			rest = rest[1:]
 		}
-		return f.run(rest, nil, stdin, c)
+		f.mu.Lock()
+		skip := f.rootExecSkip
+		f.mu.Unlock()
+		if skip {
+			return "\tlinux-vdso.so.1 (0x0000)\n", "", 0
+		}
+		so, se, code := f.run(rest, nil, stdin, c)
+		// The EXIT trap rootShellExec puts before the script.
+		if code == 0 && len(rest) >= 3 {
+			if sent := fakeRootSentinelRe.FindString(rest[2]); sent != "" {
+				so += sent + "\n"
+			}
+		}
+		return so, se, code
 	case "cat":
 		return f.runCat(cmd)
 	case "tail":
@@ -1275,9 +1294,11 @@ func (f *fakeDocker) runBootstrap() (string, string, int) {
 
 var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
+var fakeRootSentinelRe = regexp.MustCompile(rootSentinelPrefix + `[0-9a-f]+`)
+
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
-	if strings.Contains(script, "exec nft -f -") {
+	if strings.Contains(script, "nft -f -") {
 		f.mu.Lock()
 		missing := f.nftMissing
 		failErr := f.nftFailErr
@@ -1393,6 +1414,10 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 			return "", "empty volume encryption key", 1
 		}
 		f.mu.Lock()
+		if f.gocryptfsNoMount {
+			f.mu.Unlock()
+			return "", "", 0
+		}
 		c.gocryptfsMounted = true
 		c.gocryptfsStdin = key
 		pid := f.nextPID
@@ -1635,7 +1660,7 @@ func ownershipFixupExec(ex ExecConfig) bool {
 
 // firewallNftExec reports whether an exec is the sidecar firewall nftables load.
 func firewallNftExec(ex ExecConfig) bool {
-	return strings.Contains(rootExecScript(ex), "exec nft -f -")
+	return strings.Contains(rootExecScript(ex), "nft -f -")
 }
 
 // ---------------------------------------------------------------------------

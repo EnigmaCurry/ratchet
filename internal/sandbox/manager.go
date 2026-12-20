@@ -925,6 +925,13 @@ printf '%s\n' "$key" | asuser gocryptfs -q -allow_other -noprealloc /var/lib/rat
 	if code != 0 {
 		return fmt.Errorf("sandbox: gocryptfs mount failed (exit %d): %s%s", code, string(stdout), string(stderr))
 	}
+	if err := checkRootExec(ec, stdout, "gocryptfs mount"); err != nil {
+		return err
+	}
+	// Fail closed: never run an encrypted Pod on a plaintext /workspace.
+	if !m.isEncryptedMounted(ctx, containerID) {
+		return errors.New("sandbox: gocryptfs mount reported success but /workspace is not a gocryptfs mount")
+	}
 	return nil
 }
 
@@ -1055,6 +1062,9 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 		}
 		if code != 0 {
 			return fmt.Errorf("workspace ownership fixup failed (exit %d): %s%s", code, stdout, stderr)
+		}
+		if err := checkRootExec(ec, []byte(stdout), "workspace ownership fixup"); err != nil {
+			return err
 		}
 	}
 

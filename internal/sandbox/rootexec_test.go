@@ -3,9 +3,12 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 func TestRootShellExecShape(t *testing.T) {
@@ -13,9 +16,23 @@ func TestRootShellExecShape(t *testing.T) {
 	if ec.User != sandboxRootUserSpec || ec.WorkingDir != "/" {
 		t.Fatalf("user/workdir = %q/%q", ec.User, ec.WorkingDir)
 	}
-	want := []string{"/usr/bin/env", "-i", rootExecPath, "HOME=/root", "/bin/sh", "-c", "echo hi"}
+	// The exact command line, spelled out (no shared constants): env -i
+	// clears the environment, the PATH is fixed, the shell is absolute, and
+	// the script runs behind the sentinel's EXIT trap.
+	if !regexp.MustCompile(`^ratchet-root-exec-ok-[0-9a-f]{24}$`).MatchString(ec.rootSentinel) {
+		t.Fatalf("sentinel = %q", ec.rootSentinel)
+	}
+	want := []string{
+		"/usr/bin/env", "-i",
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+		"/bin/sh", "-c",
+		`trap 'st=$?; if [ "$st" -eq 0 ]; then printf "%s\n" ` + ec.rootSentinel + `; fi' EXIT` + "\necho hi",
+	}
 	if !slices.Equal(ec.Cmd, want) {
 		t.Fatalf("cmd = %q, want %q", ec.Cmd, want)
+	}
+	if rootShellExec("echo hi").rootSentinel == ec.rootSentinel {
+		t.Fatal("two root execs share a sentinel")
 	}
 	if rootExecPath != "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" {
 		t.Fatalf("root PATH = %q", rootExecPath)
@@ -101,4 +118,79 @@ func TestEncryptedMountRootExecHardened(t *testing.T) {
 		t.Fatal("gocryptfs mount did not run through rootShellExec")
 	}
 	assertRootExecsHardened(t, f)
+}
+
+func TestCheckRootExec(t *testing.T) {
+	ec := rootShellExec("true")
+	if err := checkRootExec(ec, []byte("some output\n"+ec.rootSentinel+"\n"), "step"); err != nil {
+		t.Fatalf("sentinel present: %v", err)
+	}
+	if err := checkRootExec(ec, []byte(ec.rootSentinel+"\r\n"), "step"); err != nil {
+		t.Fatalf("sentinel with CRLF: %v", err)
+	}
+	for _, out := range []string{"", "\tlinux-vdso.so.1 (0x0000)\n", rootShellExec("true").rootSentinel + "\n", "x" + ec.rootSentinel + "\n"} {
+		if err := checkRootExec(ec, []byte(out), "step"); err == nil || !strings.Contains(err.Error(), "step did not complete") {
+			t.Errorf("stdout %q passed: %v", out, err)
+		}
+	}
+	if err := checkRootExec(ExecConfig{}, []byte("x"), "step"); err == nil {
+		t.Error("an exec not made by rootShellExec passed")
+	}
+}
+
+// LD_TRACE_LOADED_OBJECTS in an image's ENV makes the root shell exit 0
+// without running its script; every root step then fails rather than being
+// skipped silently.
+func TestRootExecSkippedScriptFailsBoot(t *testing.T) {
+	for _, mode := range []string{model.EgressModeOffline, model.EgressModeStandard} {
+		m, f := newTestManager(t, "", nil)
+		f.mu.Lock()
+		f.rootExecSkip = true
+		f.mu.Unlock()
+		pod := testPod("skip-" + mode)
+		pod.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
+		err := m.EnsurePodResources(context.Background(), pod)
+		want := "workspace ownership fixup did not complete"
+		if mode == model.EgressModeStandard {
+			want = "nftables load did not complete"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: EnsurePodResources err = %v, want %q", mode, err, want)
+		}
+	}
+
+	m, f := newTestManager(t, "", nil)
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{"pod-skipenc": bytes.Repeat([]byte{0xcd}, 32)}})
+	pod := testPod("skipenc")
+	pod.Encrypted = true
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	f.mu.Lock()
+	f.rootExecSkip = true
+	f.mu.Unlock()
+	if err := m.EnsurePodResources(context.Background(), pod); err == nil || !strings.Contains(err.Error(), "gocryptfs mount did not complete") {
+		t.Fatalf("encrypted: EnsurePodResources err = %v", err)
+	}
+	if c := f.getContainer(PodContainerName(pod)); c != nil {
+		t.Fatalf("encrypted Pod container left running after a skipped mount: %+v", c)
+	}
+}
+
+// A mount step that exits 0 (sentinel and all) without mounting fails the
+// boot: an encrypted Pod never runs on a plaintext /workspace.
+func TestEncryptedMountVerifiedAfterMountStep(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{"pod-nomount": bytes.Repeat([]byte{0xcd}, 32)}})
+	pod := testPod("nomount")
+	pod.Encrypted = true
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	f.mu.Lock()
+	f.gocryptfsNoMount = true
+	f.mu.Unlock()
+	err := m.EnsurePodResources(context.Background(), pod)
+	if err == nil || !strings.Contains(err.Error(), "is not a gocryptfs mount") {
+		t.Fatalf("EnsurePodResources err = %v", err)
+	}
+	if c := f.getContainer(PodContainerName(pod)); c != nil {
+		t.Fatalf("encrypted Pod container left running unmounted: %+v", c)
+	}
 }

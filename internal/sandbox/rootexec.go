@@ -1,5 +1,12 @@
 package sandbox
 
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+)
+
 // rootExecPath is the only PATH of a command Ratchet runs as root.
 const rootExecPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -35,19 +42,65 @@ var rootExecEnv = []string{
 // `/usr/bin/env -i PATH=... HOME=/root /bin/sh -c script [args...]`, so the
 // shell starts with an empty environment (no inherited LD_*, BASH_ENV,
 // SHELLOPTS or exported functions) and a fixed PATH. Callers add the Attach*
-// flags they need. Use it for any new root exec; never set User to
+// flags they need (AttachStdout at least) and must pass the exec's stdout to
+// checkRootExec. Use it for any new root exec; never set User to
 // sandboxRootUserSpec by hand.
+//
+// The script runs behind an EXIT trap that prints a per-call sentinel line
+// when it exits 0 (so a script may `exit 0` early, but must not `exec` its
+// last command or set an EXIT trap of its own). A variable an exec cannot
+// empty, such as LD_TRACE_LOADED_OBJECTS in an image's ENV (glibc acts on its
+// mere presence: the loader lists libraries and exits 0 without running the
+// program), would otherwise make a skipped script look like a success.
 func rootShellExec(script string, args ...string) ExecConfig {
-	cmd := []string{"/usr/bin/env", "-i", rootExecPath, "HOME=/root", "/bin/sh", "-c", script}
+	sentinel := newRootSentinel()
+	wrapped := `trap 'st=$?; if [ "$st" -eq 0 ]; then printf "%s\n" ` + sentinel + `; fi' EXIT` + "\n" + script
+	cmd := []string{"/usr/bin/env", "-i", rootExecPath, "HOME=/root", "/bin/sh", "-c", wrapped}
 	if len(args) > 0 {
 		// $0 for the script, then its arguments.
 		cmd = append(cmd, "sh")
 		cmd = append(cmd, args...)
 	}
 	return ExecConfig{
-		User:       sandboxRootUserSpec,
-		WorkingDir: "/",
-		Env:        append([]string(nil), rootExecEnv...),
-		Cmd:        cmd,
+		User:         sandboxRootUserSpec,
+		WorkingDir:   "/",
+		Env:          append([]string(nil), rootExecEnv...),
+		Cmd:          cmd,
+		rootSentinel: sentinel,
 	}
+}
+
+// rootSentinelPrefix starts every rootShellExec sentinel.
+const rootSentinelPrefix = "ratchet-root-exec-ok-"
+
+func newRootSentinel() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("sandbox: crypto/rand: %v", err))
+	}
+	return rootSentinelPrefix + hex.EncodeToString(b[:])
+}
+
+// checkRootExec returns an error unless stdout of the exec made by ec (a
+// rootShellExec) holds its sentinel line, i.e. the script ran and exited 0.
+// what names the step for the error.
+func checkRootExec(ec ExecConfig, stdout []byte, what string) error {
+	if ec.rootSentinel == "" {
+		return fmt.Errorf("sandbox: %s: not a rootShellExec exec", what)
+	}
+	for _, line := range strings.Split(string(stdout), "\n") {
+		if strings.TrimRight(line, "\r") == ec.rootSentinel {
+			return nil
+		}
+	}
+	return fmt.Errorf("sandbox: %s did not complete: the root shell exited 0 without running its script "+
+		"(an image ENV such as LD_TRACE_LOADED_OBJECTS?): %s", what, strings.TrimSpace(lastBytes(stdout, 512)))
+}
+
+// lastBytes returns at most n trailing bytes of b as a string.
+func lastBytes(b []byte, n int) string {
+	if len(b) > n {
+		b = b[len(b)-n:]
+	}
+	return string(b)
 }
