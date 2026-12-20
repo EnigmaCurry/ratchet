@@ -2458,13 +2458,24 @@ exit 0
 // physical path, then works only relative to that held working directory, so
 // a later swap of any ancestor for a symlink cannot redirect the write (a
 // rename of the directory itself stays on the same filesystem; a cross-device
-// move removes it, so the create fails). The temp file is created and written
-// by one noclobber (O_EXCL) open, so a planted symlink at its name fails the
-// write rather than being followed. The final rename is mv -T, which replaces
-// whatever is at dst's name (a symlink swapped in after the check included)
-// instead of moving the temp file into the directory it points to; an mv
-// without -T fails the write. The temp name is short and fixed-length so a
-// NAME_MAX basename still fits.
+// move removes it, so the create fails).
+//
+// The temp file is opened once, under noclobber, on fd 3, made 0600 by an
+// explicit chmod (a default ACL on the directory overrides umask) before any
+// secret byte is written, and the bytes go through that same fd. Noclobber
+// is not O_EXCL for every name: the shell opens a name that does not exist
+// with O_CREAT|O_EXCL and refuses an existing regular file or a symlink to one
+// (or a dangling one), but it still opens an existing symlink to a FIFO or a
+// device. So the safety rests on the name being unguessable before that one
+// open: 64 bits from /dev/urandom, in the held cwd. (mktemp would create the
+// file O_EXCL but then leave a named, listable file for a second open to
+// follow after a swap.) This also assumes the tools run here are the image's
+// own, not ones the bot planted on PATH, which the exec's clean environment
+// provides. The final rename is mv -T, which replaces whatever is at dst's
+// name (a symlink swapped in after the check included) instead of moving the
+// temp file into the directory it points to; an mv without -T fails the
+// write. The temp name is short and fixed-length so a NAME_MAX basename still
+// fits.
 const writeSecretFileScript = `# ratchet-secret-write
 set -eu
 umask 077
@@ -2491,8 +2502,11 @@ fi
 tmp="./.ratchet-secret-$$-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 trap 'rm -f "$tmp"' EXIT INT TERM
 set -C
-cat > "$tmp"
+exec 3> "$tmp"
 set +C
+chmod 0600 "$tmp"
+cat >&3
+exec 3>&-
 mv -f -T "$tmp" "./$base"
 trap - EXIT INT TERM
 `
@@ -2500,10 +2514,15 @@ trap - EXIT INT TERM
 // validateSecretPath performs the Go-side safety checks shared by secret
 // preflight and write: the cleaned path must be strictly inside /workspace,
 // must not touch the reserved /workspace/.ratchet tree, and must contain no NUL
-// bytes.
+// byte or other control character (< 0x20, 0x7f): the scripts' $(dirname) and
+// $(basename) strip trailing newlines, so "/workspace/f\n" would be inspected
+// as missing and then overwrite /workspace/f.
 func validateSecretPath(p string) (string, error) {
 	if strings.IndexByte(p, 0) >= 0 {
 		return "", errors.New("sandbox: path contains NUL byte")
+	}
+	if strings.IndexFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return "", errors.New("sandbox: path contains a control character")
 	}
 	c := filepath.Clean(p)
 	if c == workspaceDir {

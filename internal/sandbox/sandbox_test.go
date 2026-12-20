@@ -5309,3 +5309,40 @@ func TestSecretInspectExistingFileAndFileParent(t *testing.T) {
 		}
 	}
 }
+
+// TestSecretPathRefusesControlCharacters (#123 N1): the scripts' $(dirname)
+// and $(basename) strip trailing newlines, so a secret path with a control
+// character is refused in Go before any exec: "/workspace/nlfile\n" can no
+// longer be inspected as missing and then overwrite /workspace/nlfile.
+func TestSecretPathRefusesControlCharacters(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	f.setFS("/workspace/nlfile", "keep")
+	for _, p := range []string{
+		"/workspace/nlfile\n",
+		"/workspace/nl\nfile",
+		"/workspace/dir\n/x",
+		"/workspace/tab\tfile",
+		"/workspace/cr\r",
+		"/workspace/esc\x1b[0m",
+		"/workspace/del\x7f",
+	} {
+		if _, err := m.InspectSecretTarget(ctx, pod, p); err == nil || !strings.Contains(err.Error(), "control character") {
+			t.Fatalf("inspect %q: %v, want control character refusal", p, err)
+		}
+		if err := m.WriteSecretBytes(ctx, pod, p, []byte("secret")); err == nil || !strings.Contains(err.Error(), "control character") {
+			t.Fatalf("write %q: %v, want control character refusal", p, err)
+		}
+	}
+	f.mu.Lock()
+	got := f.fs["/workspace/nlfile"]
+	f.mu.Unlock()
+	if got != "keep" {
+		t.Fatalf("/workspace/nlfile = %q after refused writes", got)
+	}
+	// Printable non-ASCII is still a valid name.
+	if _, err := m.InspectSecretTarget(ctx, pod, "/workspace/clé.txt"); err != nil {
+		t.Fatalf("inspect non-ASCII name: %v", err)
+	}
+}

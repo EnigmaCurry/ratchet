@@ -171,6 +171,9 @@ func newSecretRealPod(t *testing.T, tag string) (*SandboxManager, model.Pod) {
 // and dst's directory between a real directory and such a symlink, hundreds
 // of secret writes land nothing outside /workspace. Before mv -T and the held
 // working directory, about one write in five landed in the outside directory.
+// The dir-swap writes use a fresh name each time (d/t-N), so every leak is a
+// separate entry in /tmp/evil2: with a fixed name, leaks that completed their
+// rename through the symlink overwrote one another and counted as one.
 func TestSecretWriteSwapRaceOnPodmanReal(t *testing.T) {
 	m, pod := newSecretRealPod(t, "bl123")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -202,10 +205,11 @@ func TestSecretWriteSwapRaceOnPodmanReal(t *testing.T) {
 	const n = 150
 	ok := map[string]int{}
 	for i := 0; i < n; i++ {
-		for _, p := range []string{"/workspace/race/t", "/workspace/d/t"} {
-			if err := m.WriteSecretBytes(ctx, pod, p, []byte("SECRET-bl123")); err == nil {
-				ok[p]++
-			}
+		if err := m.WriteSecretBytes(ctx, pod, "/workspace/race/t", []byte("SECRET-bl123")); err == nil {
+			ok["dst"]++
+		}
+		if err := m.WriteSecretBytes(ctx, pod, "/workspace/d/t-"+strconv.Itoa(i), []byte("SECRET-bl123")); err == nil {
+			ok["dir"]++
 		}
 	}
 	if out, err := exec.Command("podman", "exec", name, "touch", "/tmp/stop-swap").CombinedOutput(); err != nil {
@@ -224,7 +228,53 @@ func TestSecretWriteSwapRaceOnPodmanReal(t *testing.T) {
 	if f[0] != "0" || f[1] != "0" || f[2] != "0" {
 		t.Fatalf("secret landed outside /workspace: dst swap %s, dir swap %s, /tmp files with secret %s", f[0], f[1], f[2])
 	}
-	if ok["/workspace/race/t"] == 0 || ok["/workspace/d/t"] == 0 {
+	if ok["dst"] == 0 || ok["dir"] == 0 {
 		t.Fatalf("no write succeeded under the race (%v): the test proves nothing", ok)
+	}
+}
+
+// TestSecretWriteModeUnderDefaultACLOnPodmanReal (#123 F1): a default ACL on
+// the target directory (set by the sandbox user, here with perl's setxattr
+// syscall since the image has no setfacl) overrides umask for new files, so
+// the secret is chmodded 0600 explicitly, before any byte is written: a new
+// file and an overwrite both land 0600.
+func TestSecretWriteModeUnderDefaultACLOnPodmanReal(t *testing.T) {
+	m, pod := newSecretRealPod(t, "bl123")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	name := PodContainerName(pod)
+
+	if err := m.WriteFile(ctx, pod, "/workspace/acl/old", "old\n"); err != nil {
+		t.Fatal(err)
+	}
+	// system.posix_acl_default = u::rwx g::r o::r (version 2, three entries).
+	setACL := `use POSIX; my $nr = (POSIX::uname())[4] eq "aarch64" ? 5 : 188;
+my $v = pack("V", 2) . pack("vvV", 1, 7, 0xffffffff) . pack("vvV", 4, 4, 0xffffffff) . pack("vvV", 0x20, 4, 0xffffffff);
+my ($p, $n) = ("/workspace/acl", "system.posix_acl_default");
+syscall($nr, $p, $n, $v, length($v), 0) == 0 or die "setxattr: $!\n";`
+	if out, err := exec.Command("podman", "exec", "--user", "1000:1000", name, "perl", "-e", setACL).CombinedOutput(); err != nil {
+		t.Fatalf("set default ACL: %v: %s", err, out)
+	}
+	// Control: under umask 077 a plain new file still gets the ACL's 0644.
+	out, err := exec.Command("podman", "exec", "--user", "1000:1000", name, "sh", "-c",
+		"umask 077; : > /workspace/acl/plain; stat -c %a /workspace/acl/plain").Output()
+	if err != nil {
+		t.Fatalf("control: %v: %s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "644" {
+		t.Skipf("default ACL not in effect on this volume (plain file mode %s)", got)
+	}
+
+	for _, p := range []string{"/workspace/acl/old", "/workspace/acl/new"} {
+		if err := m.WriteSecretBytes(ctx, pod, p, []byte("SECRET-acl")); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		out, err := exec.Command("podman", "exec", name, "stat", "-c", "%a", p).Output()
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if got := strings.TrimSpace(string(out)); got != "600" {
+			t.Fatalf("%s mode %s under a default ACL, want 600", p, got)
+		}
 	}
 }
