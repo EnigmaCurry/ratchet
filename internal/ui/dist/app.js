@@ -14016,15 +14016,18 @@ function openPodModal(existing, opts = {}) {
   const autoLockHoursVal = p.auto_lock_seconds > 0 ? Number((p.auto_lock_seconds / 3600).toFixed(2)) : defaultAutoLockHours;
   const lockedNow = isPodLocked(p);
   const vaultReady = Boolean(me.has_unlock_factors);
+  // Set when the container engine refuses encrypted Pods (Podman, backlog #102).
+  const encUnavailable = String(me.encrypted_pods_unavailable || "");
 
   const encryptionSection = isNew
     ? `
       <div class="vault-pod-box">
         <label class="toggle">
-          <input type="checkbox" name="encrypted" id="pod-encrypted-cb">
+          <input type="checkbox" name="encrypted" id="pod-encrypted-cb" ${encUnavailable ? "disabled" : ""}>
           <span class="track"></span>
           <span class="label">${POD_LOCKED_EMOJI} Encrypt workspace volume (zero-knowledge gocryptfs)</span>
         </label>
+        ${encUnavailable ? `<div class="vault-warn-inline" data-encrypted-unavailable="1" style="margin-top:6px"><span>⚠ ${esc(encUnavailable)}</span></div>` : ""}
         <div class="small muted" style="margin:4px 0 0 2px">
           Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Auto-locks when the FIDO auth timeout expires (12h default) and on every Ratchet restart. Incoming webhooks are disabled on encrypted Pods.
         </div>
@@ -14627,6 +14630,7 @@ async function loadPodVMPane(podId, root) {
         : `<button type="button" class="btn danger" data-action="lock-pod" data-pod-id="${escAttr(podId)}" title="Wipe volume key from RAM and tear down container immediately">${POD_LOCKED_EMOJI} Lock Pod</button>`
       : "";
     pane.innerHTML = `
+      ${vm.error ? `<div class="vault-warn-inline" data-vm-error="1" style="margin-bottom:8px"><span>⚠ ${esc(vm.error)}</span></div>` : ""}
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}${renderPodVolumeUsageStat(podId)}</div>
       ${renderPodServicesPanel(podId)}
       ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
@@ -16537,6 +16541,12 @@ function renderPodTopTableOnly() {
   if (!vm) return;
   const tbody = $("#pod-top-tbody");
   const note = $("#pod-top-note");
+  if (note) note.innerHTML = "";
+  if (vm.error) {
+    // The Pod cannot boot here (e.g. an encrypted Pod on Podman).
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">⚠ ${esc(vm.error)}</div></td></tr>`;
+    return;
+  }
   if (vm.state === "locked" || vm.locked) {
     if (tbody) {
       tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${POD_LOCKED_EMOJI} Encrypted workspace is locked — volume key is not in Control Plane RAM. <button type="button" class="btn small primary" style="margin-left:10px" data-action="open-unlock-pod" data-pod-id="${escAttr(podTop.podId)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button></div></td></tr>`;
