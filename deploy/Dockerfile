@@ -7,6 +7,9 @@
 FROM node:22-alpine AS web
 WORKDIR /src
 COPY web/ ./web/
+# build.mjs also syncs web/shader-guard.js into internal/shader/live/ (the Go
+# embed directory); this stage only carries web/, so create the target first.
+RUN mkdir -p internal/shader/live
 RUN node web/build.mjs
 
 # ---------------------------------------------------------------------------
