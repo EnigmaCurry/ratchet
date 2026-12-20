@@ -838,20 +838,21 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 .pod-caret { color: var(--text-faint); font-size: 10px; width: 12px; flex: 0 0 auto; transition: transform 0.12s; }
 .pod-row.open .pod-caret { transform: rotate(90deg); }
 
-/* The name gives way first, as it always has: from a zero basis it grows
-   back to its own width into whatever room the status leaves. */
-.pod-name { font-weight: 700; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 0; min-width: 0; max-width: max-content; }
+/* The name gives way first: from a zero basis it grows back to its own width
+   into whatever room the status leaves. It keeps 2.25em (a letter or two and
+   the ellipsis), so a crowded status wraps before the name vanishes. */
+.pod-name { font-weight: 700; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 0; min-width: 2.25em; max-width: max-content; }
 
 /* A Pod row is caret, name, status (activity, auto-lock countdown,
    Privileged, Restart required, unread badge), then its buttons (>_ + ⚙).
    The buttons never shrink or move: they keep their columns at the row's
-   right edge (backlog #71). The name gives way first. A crowded row (a
-   narrow sidebar, the countdown showing, or Privileged with Restart
-   required) shows those two pills as icons, and a narrow row or a full
-   status (five items) also drops the countdown's hourglass. If the status
-   still does not fit beside the buttons it wraps onto another line (the
-   row grows taller) rather than push the buttons out or clip a pill. Its
-   negative right margin keeps it 3px from the buttons, as one strip. */
+   right edge (backlog #71). The name gives way first, down to 2.25em. A
+   crowded row (a narrow sidebar, the countdown showing, or Privileged with
+   Restart required) shows those two pills as icons, and a narrow row or a
+   full status (five items) also drops the countdown's hourglass. If the
+   status still does not fit beside the buttons it wraps onto another line
+   (the row grows taller) rather than push the buttons out or clip a pill.
+   Its negative right margin keeps it 3px from the buttons, as one strip. */
 .pod-row { container: pod-row / inline-size; }
 .pod-status { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 3px; margin-left: auto; margin-right: -3px; flex: 0 1 auto; min-width: 0; }
 .pod-status > * { flex: 0 0 auto; }

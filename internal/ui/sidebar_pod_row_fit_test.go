@@ -93,8 +93,61 @@ func TestSidebarPodRowFitsItsButtons(t *testing.T) {
 			}
 		}
 	}
+	// expectIn checks a top-level rule whose selector list has sel as one of
+	// its selectors (split at the top-level commas only).
+	splitSels := func(list string) []string {
+		var out []string
+		depth, start := 0, 0
+		for i, c := range list {
+			switch c {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			case ',':
+				if depth == 0 {
+					out = append(out, norm(list[start:i]))
+					start = i + 1
+				}
+			}
+		}
+		return append(out, norm(list[start:]))
+	}
+	topLevel := css
+	if i := strings.Index(topLevel, "@container pod-row"); i >= 0 {
+		topLevel = topLevel[:i]
+	}
+	expectIn := func(sel string, want map[string]string) {
+		t.Helper()
+		got := map[string]string{}
+		found := false
+		for _, m := range regexp.MustCompile(`([^{};]+)\{([^{}]*)\}`).FindAllStringSubmatch(topLevel, -1) {
+			for _, s := range splitSels(m[1]) {
+				if s != sel {
+					continue
+				}
+				found = true
+				for _, d := range strings.Split(m[2], ";") {
+					if k, v, ok := strings.Cut(d, ":"); ok {
+						got[strings.TrimSpace(k)] = strings.TrimSpace(v)
+					}
+				}
+			}
+		}
+		if !found {
+			t.Errorf("styles.css: no rule for %q", sel)
+			return
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("styles.css %q: %s = %q, want %q", sel, k, got[k], v)
+			}
+		}
+	}
 	expect(".pod-row", "", map[string]string{"container": "pod-row / inline-size"})
-	expect(".pod-name", "", map[string]string{"flex": "1 1 0", "min-width": "0", "max-width": "max-content"})
+	// The name keeps a floor, so a crowded status wraps before the name is
+	// squeezed to nothing (a status at 0 px of name was the review's finding).
+	expect(".pod-name", "", map[string]string{"flex": "1 1 0", "min-width": "2.25em", "max-width": "max-content"})
 	expect(".pod-status", "", map[string]string{"flex-wrap": "wrap", "flex": "0 1 auto", "min-width": "0", "margin-left": "auto"})
 	expect(".pod-pills", "", map[string]string{"flex": "0 0 auto"})
 	expect(".pod-pills > *", "", map[string]string{"flex": "0 0 auto"})
@@ -103,6 +156,16 @@ func TestSidebarPodRowFitsItsButtons(t *testing.T) {
 	}
 	expect(".pod-status > .pill:is(.privileged, .restart) > .pill-text", "pod-row", map[string]string{"position": "absolute", "clip-path": "inset(50%)"})
 	expect(".pod-status .autolock-glyph", "pod-row", map[string]string{"display": "none"})
+
+	// Privileged with Restart required (at any width) and either beside the
+	// countdown show as icons: each crowded case has its selector in the rule
+	// that hides the label (still read by screen readers) and in the rule that
+	// tightens the pill.
+	pills := ` > .pill:is(.privileged, .restart)`
+	for _, crowded := range []string{".pod-status:has(> .pill.privileged):has(> .pill.restart)", ".pod-status:has(> .pill.autolock-warn)"} {
+		expectIn(crowded+pills+" > .pill-text", map[string]string{"position": "absolute", "width": "1px", "height": "1px", "overflow": "hidden", "clip-path": "inset(50%)"})
+		expectIn(crowded+pills, map[string]string{"padding": "1px 4px", "gap": "0"})
+	}
 
 	nodeBin := findNodeBinary()
 	if nodeBin == "" {
