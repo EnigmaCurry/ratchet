@@ -566,3 +566,119 @@ func TestMultiTenantQuotasDisableAndRecovery(t *testing.T) {
 		t.Fatalf("expected 2 login credentials for alice after recovery, got %d", len(creds))
 	}
 }
+
+func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
+	srv, st, _ := newMultiTenantFidoServer(t)
+	originHdr := map[string]string{"Origin": fidoOrigin}
+
+	_, adminCookies := bootstrapAdmin(t, srv, st, "owner", newFidoKey(t))
+
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/admin/invites", map[string]any{
+		"username": "alice",
+		"role":     "user",
+	}, originHdr, adminCookies)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("POST /api/admin/invites status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var inv struct {
+		Token string `json:"token"`
+	}
+	decodeJSONBody(t, rr, &inv)
+	_, aliceCookies := registerWithToken(t, srv, inv.Token, "alice", "Alice Key", newFidoKey(t))
+
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/pods", map[string]any{
+		"slug":         "admin-pod",
+		"display_name": "Admin Pod",
+	}, originHdr, adminCookies)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("admin create pod status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var adminPod model.Pod
+	decodeJSONBody(t, rr, &adminPod)
+
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/pods/"+adminPod.ID+"/bots", map[string]any{
+		"name": "admin-bot",
+	}, originHdr, adminCookies)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("admin create bot status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var adminBot model.Bot
+	decodeJSONBody(t, rr, &adminBot)
+
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/pods", map[string]any{
+		"slug":         "alice-pod",
+		"display_name": "Alice Pod",
+	}, originHdr, aliceCookies)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("alice create pod status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var alicePod model.Pod
+	decodeJSONBody(t, rr, &alicePod)
+
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/pods/"+alicePod.ID+"/bots", map[string]any{
+		"name": "alice-bot",
+	}, originHdr, aliceCookies)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("alice create bot status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var aliceBot model.Bot
+	decodeJSONBody(t, rr, &aliceBot)
+
+	const (
+		missingPodID = "00000000-0000-0000-0000-000000000001"
+		missingBotID = "00000000-0000-0000-0000-000000000002"
+		wantBody     = "{\"error\":\"not found\"}\n"
+	)
+
+	assertIdentical404 := func(who string, cookies []*http.Cookie, method, nonMemberPath, missingPath string, body any) {
+		t.Helper()
+		nm := doFidoJSON(t, srv, method, nonMemberPath, body, originHdr, cookies)
+		ms := doFidoJSON(t, srv, method, missingPath, body, originHdr, cookies)
+		if nm.Code != http.StatusNotFound {
+			t.Fatalf("%s %s %s (non-member): status=%d body=%q, want 404", who, method, nonMemberPath, nm.Code, nm.Body.String())
+		}
+		if ms.Code != http.StatusNotFound {
+			t.Fatalf("%s %s %s (nonexistent): status=%d body=%q, want 404", who, method, missingPath, ms.Code, ms.Body.String())
+		}
+		if nm.Code != ms.Code || nm.Body.String() != ms.Body.String() {
+			t.Fatalf("%s %s non-member=(%d, %q) != nonexistent=(%d, %q)", who, method, nm.Code, nm.Body.String(), ms.Code, ms.Body.String())
+		}
+		if nm.Body.String() != wantBody {
+			t.Fatalf("%s %s body=%q, want %q", who, method, nm.Body.String(), wantBody)
+		}
+	}
+
+	podCases := []struct {
+		method string
+		suffix string
+		body   any
+	}{
+		{http.MethodGet, "", nil},
+		{http.MethodPut, "", map[string]any{"display_name": "Probe"}},
+		{http.MethodDelete, "", nil},
+		{http.MethodGet, "/bots", nil},
+		{http.MethodGet, "/webhooks", nil},
+		{http.MethodGet, "/preview", nil},
+	}
+	for _, tc := range podCases {
+		assertIdentical404("alice", aliceCookies, tc.method, "/api/pods/"+adminPod.ID+tc.suffix, "/api/pods/"+missingPodID+tc.suffix, tc.body)
+		assertIdentical404("admin", adminCookies, tc.method, "/api/pods/"+alicePod.ID+tc.suffix, "/api/pods/"+missingPodID+tc.suffix, tc.body)
+	}
+
+	botCases := []struct {
+		method string
+		suffix string
+		body   any
+	}{
+		{http.MethodGet, "", nil},
+		{http.MethodPut, "", map[string]any{"name": "probe"}},
+		{http.MethodDelete, "", nil},
+		{http.MethodGet, "/messages", nil},
+		{http.MethodPost, "/messages", map[string]any{"content": "hi"}},
+		{http.MethodGet, "/schedules", nil},
+	}
+	for _, tc := range botCases {
+		assertIdentical404("alice", aliceCookies, tc.method, "/api/bots/"+adminBot.ID+tc.suffix, "/api/bots/"+missingBotID+tc.suffix, tc.body)
+		assertIdentical404("admin", adminCookies, tc.method, "/api/bots/"+aliceBot.ID+tc.suffix, "/api/bots/"+missingBotID+tc.suffix, tc.body)
+	}
+}

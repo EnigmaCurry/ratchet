@@ -98,7 +98,7 @@ func (s *Server) requirePodAccess(w http.ResponseWriter, r *http.Request, podID 
 	}
 	pod, err := s.deps.Store.GetPod(r.Context(), podID)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeAccessLookupError(w, err)
 		return model.Pod{}, model.User{}, false
 	}
 	allowed, err := s.deps.Store.CheckPodAccess(r.Context(), u.ID, pod.ID, minRole)
@@ -125,12 +125,12 @@ func (s *Server) requireBotAccess(w http.ResponseWriter, r *http.Request, botID 
 	}
 	bot, err := s.deps.Store.GetBot(r.Context(), botID)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeAccessLookupError(w, err)
 		return model.Bot{}, model.Pod{}, model.User{}, false
 	}
 	pod, err := s.deps.Store.GetPod(r.Context(), bot.PodID)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeAccessLookupError(w, err)
 		return model.Bot{}, model.Pod{}, model.User{}, false
 	}
 	allowed, err := s.deps.Store.CheckPodAccess(r.Context(), u.ID, pod.ID, minRole)
@@ -157,12 +157,12 @@ func (s *Server) requireWebhookAccess(w http.ResponseWriter, r *http.Request, we
 	}
 	wh, err := s.deps.Store.GetWebhook(r.Context(), webhookID)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeAccessLookupError(w, err)
 		return model.Webhook{}, model.Pod{}, model.User{}, false
 	}
 	pod, err := s.deps.Store.GetPod(r.Context(), wh.PodID)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeAccessLookupError(w, err)
 		return model.Webhook{}, model.Pod{}, model.User{}, false
 	}
 	allowed, err := s.deps.Store.CheckPodAccess(r.Context(), u.ID, pod.ID, minRole)
@@ -179,6 +179,17 @@ func (s *Server) requireWebhookAccess(w http.ResponseWriter, r *http.Request, we
 		}
 	}
 	return wh, pod, u, true
+}
+
+// writeAccessLookupError maps a missing target row to the same generic 404 body
+// returned when the caller lacks Pod membership, so status and body do not
+// distinguish nonexistent IDs from another tenant's resources.
+func (s *Server) writeAccessLookupError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	s.writeStoreError(w, err)
 }
 
 func (s *Server) effectiveUserMaxPods(u model.User) int {
