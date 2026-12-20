@@ -941,6 +941,11 @@ func (c *DockerClient) StartExecTTY(ctx context.Context, execID string, onReady 
 		return 0, err
 	}
 	defer conn.Close()
+	// Close the connection when ctx ends, from now on: an engine that never
+	// answers the request (or its headers) must not hold the caller, which
+	// may have a Pod's lock, past its deadline.
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopWatch()
 
 	body := []byte(`{"Detach":false,"Tty":true}`)
 	path := "/exec/" + url.PathEscape(execID) + "/start"
@@ -965,6 +970,9 @@ func (c *DockerClient) StartExecTTY(ctx context.Context, execID string, onReady 
 	br := bufio.NewReader(conn)
 	status, header, err := readResponseHeader(br)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, err
 	}
 	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
@@ -997,19 +1005,8 @@ func (c *DockerClient) StartExecTTY(ctx context.Context, execID string, onReady 
 		}()
 	}
 
-	// Abort the in-flight copy cleanly if the request context is cancelled
-	// while io.Copy is blocked reading the hijacked connection.
-	watcherDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-watcherDone:
-		}
-	}()
-
 	readErr := <-readDone
-	close(watcherDone)
+	stopWatch()
 
 	// Inspect with a fresh 3s background context so that even a cancelled
 	// request context can still retrieve the exit code cleanly.
@@ -1046,9 +1043,10 @@ func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, std
 
 // StartExecStream starts an exec attached and streams its demultiplexed stdout
 // and stderr directly into the provided writers (nil writers discard output).
-// It returns the process exit code from a follow-up exec inspect. A watcher
-// goroutine closes the hijacked connection if ctx is cancelled while demuxStream
-// is blocked, so cancelled HTTP requests abort in-flight exports cleanly.
+// It returns the process exit code from a follow-up exec inspect. From the
+// dial on, ctx ending closes the connection, so neither an engine that never
+// answers the request nor a demuxStream blocked on output outlives ctx
+// (cancelled HTTP requests abort in-flight exports cleanly).
 func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin io.Reader, stdout, stderr io.Writer) (exitCode int, err error) {
 	if stdout == nil {
 		stdout = io.Discard
@@ -1062,6 +1060,11 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 		return 0, err
 	}
 	defer conn.Close()
+	// Close the connection when ctx ends, from now on: an engine that never
+	// answers the request (or its headers) must not hold the caller, which
+	// may have a Pod's lock, past its deadline.
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopWatch()
 
 	body := []byte(`{"Detach":false,"Tty":false}`)
 	path := "/exec/" + url.PathEscape(execID) + "/start"
@@ -1086,6 +1089,9 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 	br := bufio.NewReader(conn)
 	status, header, err := readResponseHeader(br)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, err
 	}
 	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
@@ -1104,17 +1110,6 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 		readDone <- demuxStream(br, stdout, stderr)
 	}()
 
-	// Abort the in-flight demux cleanly if the request context is cancelled
-	// while demuxStream is blocked reading the hijacked connection.
-	watcherDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-watcherDone:
-		}
-	}()
-
 	if stdin != nil {
 		if _, err := io.Copy(conn, stdin); err != nil {
 			_ = conn.Close()
@@ -1125,7 +1120,7 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 	}
 
 	readErr := <-readDone
-	close(watcherDone)
+	stopWatch()
 
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return 0, readErr
@@ -1199,6 +1194,11 @@ func (c *DockerClient) startExecInteractive(ctx context.Context, execID string, 
 	if err != nil {
 		return nil, err
 	}
+	// Until the upgrade, ctx ending closes the connection (an engine that
+	// never answers must not hold the caller); the stream after it has its
+	// own lifetime.
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopWatch()
 
 	body := []byte(`{"Detach":false,"Tty":false}`)
 	path := "/exec/" + url.PathEscape(execID) + "/start"
@@ -1228,6 +1228,9 @@ func (c *DockerClient) startExecInteractive(ctx context.Context, execID string, 
 	status, header, err := readResponseHeader(br)
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
@@ -1240,6 +1243,11 @@ func (c *DockerClient) startExecInteractive(ctx context.Context, execID string, 
 		}
 		_ = conn.Close()
 		return nil, &DockerError{Status: status, Message: strings.TrimSpace(string(msg))}
+	}
+
+	if !stopWatch() {
+		// ctx ended just as the upgrade came: the watcher closed conn.
+		return nil, ctx.Err()
 	}
 
 	es := &execStream{
