@@ -105,12 +105,19 @@ func TestEncryptedMountRootExecHardened(t *testing.T) {
 	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
 		t.Fatalf("EnsurePodResources: %v", err)
 	}
+	// The mount runs in the crypt helper (backlog #103), as a rootShellExec
+	// of cryptmount with the key on stdin.
 	sawMount := false
 	for _, ex := range snapshotExecs(f) {
-		if strings.Contains(rootExecScript(ex), "gocryptfs -q") {
+		if strings.Contains(rootExecScript(ex), cryptmountScript) && slices.Contains(ex.Cmd, "mount") {
 			sawMount = true
 			if !ex.AttachStdin {
 				t.Error("gocryptfs mount exec must attach stdin for the key")
+			}
+			for _, a := range ex.Cmd {
+				if strings.Contains(a, strings.Repeat("cd", 32)) {
+					t.Error("key on the mount exec's command line")
+				}
 			}
 		}
 	}

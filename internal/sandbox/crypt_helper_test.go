@@ -208,7 +208,7 @@ func TestEncryptedPodBootProfile(t *testing.T) {
 				capDrop: []string{"ALL"}, capAdd: cryptHelperCaps,
 				binds:  []string{PodVolumeName(pod) + ":/cipher"},
 				memory: 256 << 20, nanoCPUs: 1_500_000_000,
-				env: cryptHelperEnv,
+				env: rootExecEnv,
 			}
 			if h.image != wantHelper.image || h.user != wantHelper.user || h.workingDir != "/" ||
 				!slices.Equal(h.entrypoint, wantHelper.entrypoint) || !slices.Equal(h.cmd, wantHelper.cmd) ||
@@ -242,13 +242,27 @@ func TestEncryptedPodBootProfile(t *testing.T) {
 					if strings.TrimSpace(ex.stdin) != hexKey {
 						t.Errorf("mount stdin = %q", ex.stdin)
 					}
-					if !slices.Equal(ex.env, cryptHelperEnv) {
-						t.Errorf("mount exec env = %v, want %v", ex.env, cryptHelperEnv)
-					}
 				}
 			}
 			if !sawMount {
 				t.Fatal("no cryptmount mount exec")
+			}
+			// Every exec in the helper is a rootShellExec running cryptmount
+			// (clean environment, sentinel-checked), the mount's with stdin.
+			// (f.mu is held.)
+			for _, ex := range f.execs {
+				if ex.container == nil || ex.container.name != PodCryptHelperName(pod) {
+					continue
+				}
+				if !strings.Contains(rootExecScript(ex.cfg), cryptmountScript) || !slices.Equal(ex.cfg.Env, rootExecEnv) {
+					t.Errorf("helper exec not a rootShellExec of cryptmount: %q env %q", ex.cfg.Cmd, ex.cfg.Env)
+				}
+				if strings.Contains(strings.Join(ex.cfg.Cmd, " ")+strings.Join(ex.cfg.Env, " "), hexKey) {
+					t.Errorf("key in helper exec: %q", ex.cfg.Cmd)
+				}
+				if slices.Contains(ex.cfg.Cmd, "mount") && !ex.cfg.AttachStdin {
+					t.Errorf("mount exec without stdin: %q", ex.cfg.Cmd)
+				}
 			}
 			for _, x := range []*fakeContainer{c, h} {
 				all := strings.Join(x.env, " ") + strings.Join(x.cmd, " ") + strings.Join(x.entrypoint, " ")

@@ -1379,6 +1379,14 @@ var fakeRootSentinelRe = regexp.MustCompile(rootSentinelPrefix + `[0-9a-f]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, cryptmountScript) {
+		// cryptmountInHelper: sh -c '...cryptmount "$@"' sh ARGS...
+		args := []string{cryptmountPath}
+		if len(cmd) > 4 {
+			args = append(args, cmd[4:]...)
+		}
+		return f.runCryptmount(args, nil, stdin, c)
+	}
 	if strings.Contains(script, "nft -f -") {
 		f.mu.Lock()
 		missing := f.nftMissing
@@ -4053,11 +4061,11 @@ func TestEncryptedPodNoRootExecInPod(t *testing.T) {
 	f.mu.Lock()
 	for _, ex := range f.execs {
 		switch {
-		case ex.cfg.User == sandboxRootUserSpec && len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == cryptmountPath:
+		case strings.Contains(rootExecScript(ex.cfg), cryptmountScript):
 			if ex.container.name != PodCryptHelperName(pod) {
 				t.Errorf("cryptmount exec in %s", ex.container.name)
 			}
-			if len(ex.cfg.Cmd) > 1 && ex.cfg.Cmd[1] == "mount" {
+			if strings.Contains(" "+strings.Join(ex.cfg.Cmd, " ")+" ", " sh mount ") {
 				mounts++
 			}
 		case ex.cfg.User == sandboxRootUserSpec && firewallNftExec(ex.cfg):
@@ -5010,9 +5018,15 @@ func (f *fakeDocker) runCryptmount(cmd, env []string, stdin []byte, c *fakeConta
 		if pod == nil || !pod.running {
 			return "", "cryptmount mount: no Pod", 1
 		}
+		if strings.TrimSpace(string(stdin)) == "" {
+			return "", "cryptmount mount: empty volume key", 1
+		}
+		if f.gocryptfsNoMount {
+			return "mounted /workspace\n", "", 0
+		}
 		pod.gocryptfsMounted = true
 		pod.gocryptfsStdin = strings.TrimSpace(string(stdin))
-		return "mounted /workspace", "", 0
+		return "mounted /workspace\n", "", 0
 	case "check":
 		if pod != nil && pod.running && pod.gocryptfsMounted && c.running {
 			return "", "", 0

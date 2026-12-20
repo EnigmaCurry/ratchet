@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strings"
 	"time"
@@ -58,12 +59,37 @@ const (
 // root) gets none.
 var cryptHelperCaps = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"}
 
-// cryptHelperEnv is the whole environment of the helper and of every exec in
-// it (root): a fixed PATH and no loader variables, never the Pod's Env.
-var cryptHelperEnv = []string{
-	"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-	"LD_PRELOAD=",
-	"LD_LIBRARY_PATH=",
+// cryptmountScript runs cryptmount with the exec's arguments as the last
+// command of a rootShellExec script (not exec'd, so rootShellExec's EXIT
+// trap prints the sentinel only when it exits 0). Its stdin (the key, for
+// mount) is the script's.
+const cryptmountScript = `"` + cryptmountPath + `" "$@"`
+
+// cryptmountInHelper runs `cryptmount args...` as root in the crypt helper
+// helperID through rootShellExec (an empty environment but rootExecEnv's
+// PATH and HOME, never the Pod's Env or the image's ENV), with stdin (nil
+// for none). It succeeds only when the exec exits 0 and its stdout holds the
+// per-call sentinel (checkRootExec): never on an exit code alone.
+func (m *SandboxManager) cryptmountInHelper(ctx context.Context, helperID string, stdin []byte, what string, args ...string) error {
+	ec := rootShellExec(cryptmountScript, args...)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	ec.AttachStdin = stdin != nil
+	execID, err := m.docker.CreateExec(ctx, helperID, ec)
+	if err != nil {
+		return fmt.Errorf("%s: create exec: %w", what, err)
+	}
+	var in io.Reader
+	if stdin != nil {
+		in = bytes.NewReader(stdin)
+	}
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, in)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("%s failed (exit %d): %s", what, code, strings.TrimSpace(string(stdout)+string(stderr)))
+	}
+	return checkRootExec(ec, stdout, what)
 }
 
 // encryptedPodTmpfs is the Pod container's tmpfs map for an encrypted Pod.
@@ -78,7 +104,7 @@ func (m *SandboxManager) cryptHelperConfig(rt RuntimeInfo, pod model.Pod, podCID
 		// Always the operator's image, never the Pod's (custom or derived):
 		// this container is root with SYS_ADMIN and gets the volume key.
 		Image:      m.operatorSandboxImage(),
-		Env:        append([]string(nil), cryptHelperEnv...),
+		Env:        append([]string(nil), rootExecEnv...),
 		WorkingDir: "/",
 		Entrypoint: []string{cryptmountPath},
 		Cmd:        []string{"supervise"},
@@ -128,15 +154,7 @@ func (m *SandboxManager) cryptHelperHealthy(ctx context.Context, pod model.Pod, 
 		insp.Config.Labels[podHardeningLabel] != cryptHelperHardening {
 		return false
 	}
-	_, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
-		User:         sandboxRootUserSpec,
-		Env:          append([]string(nil), cryptHelperEnv...),
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		Cmd:          []string{cryptmountPath, "check", "-pid", "1", "-target", workspaceDir},
-	}, false)
-	return err == nil && code == 0
+	return m.cryptmountInHelper(ctx, insp.ID, nil, "crypt helper check", "check", "-pid", "1", "-target", workspaceDir) == nil
 }
 
 // errCryptHelperMissing marks a helper that could not start because the
@@ -168,29 +186,18 @@ func (m *SandboxManager) startCryptHelperLocked(ctx context.Context, rt RuntimeI
 		}
 		return fmt.Errorf("encrypted workspace: start helper: %w", err)
 	}
-	execID, err := m.docker.CreateExec(ctx, hid, ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		User:         sandboxRootUserSpec,
-		Env:          append([]string(nil), cryptHelperEnv...),
-		Cmd: []string{cryptmountPath, "mount", "-pid", "1", "-target", workspaceDir,
-			"-cipher", cryptHelperCipherDir, "-uid", "1000", "-ruid", "1001"},
-	})
-	if err != nil {
-		return fmt.Errorf("encrypted workspace: create mount exec: %w", err)
-	}
 	hexKey := make([]byte, hex.EncodedLen(len(dek))+1)
 	hex.Encode(hexKey, dek)
 	hexKey[len(hexKey)-1] = '\n'
 	defer zeroKey(hexKey)
-	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, bytes.NewReader(hexKey))
-	if err != nil {
-		return fmt.Errorf("encrypted workspace: mount: %w", err)
+	if err := m.cryptmountInHelper(ctx, hid, hexKey, "gocryptfs mount", "mount", "-pid", "1", "-target", workspaceDir,
+		"-cipher", cryptHelperCipherDir, "-uid", "1000", "-ruid", "1001"); err != nil {
+		return fmt.Errorf("encrypted workspace: %w", err)
 	}
-	if code != 0 {
-		return fmt.Errorf("encrypted workspace: mount failed (exit %d): %s", code, strings.TrimSpace(string(stdout)+string(stderr)))
+	// Fail closed: never run an encrypted Pod on a plaintext /workspace. The
+	// Pod itself is asked (a clean probe, token-checked), not the helper.
+	if !m.isEncryptedMounted(ctx, podCID) {
+		return errors.New("encrypted workspace: sandbox: gocryptfs mount reported success but /workspace is not a gocryptfs mount")
 	}
 	return nil
 }
@@ -248,22 +255,13 @@ func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod) 
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		return
 	}
-	var stderr string
-	code := -1
 	if err == nil {
-		_, stderr, code, err = m.execInContainer(uctx, insp.ID, ExecConfig{
-			User:         sandboxRootUserSpec,
-			Env:          append([]string(nil), cryptHelperEnv...),
-			AttachStdout: true,
-			AttachStderr: true,
-			WorkingDir:   "/",
-			Cmd:          []string{cryptmountPath, "umount", "-pid", "1", "-target", workspaceDir},
-		}, false)
-		if err == nil && code == 0 {
+		err = m.cryptmountInHelper(uctx, insp.ID, nil, "crypt helper umount", "umount", "-pid", "1", "-target", workspaceDir)
+		if err == nil {
 			return
 		}
 	}
-	log.Printf("ratchet [WARN] Pod %q: unmounting its encrypted workspace failed (exit %d, %v): %s; removing its crypt helper", podKey(pod), code, err, strings.TrimSpace(stderr))
+	log.Printf("ratchet [WARN] Pod %q: unmounting its encrypted workspace failed (%v); removing its crypt helper", podKey(pod), err)
 	rctx, rcancel := context.WithTimeout(base, 30*time.Second)
 	defer rcancel()
 	if rerr := m.docker.RemoveContainer(rctx, name, true); rerr != nil && !errors.Is(rerr, ErrNotFound) {
