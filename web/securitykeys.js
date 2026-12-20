@@ -1,0 +1,97 @@
+// Security modal helpers for WebAuthn keys and passkeys (imported by app.js;
+// covered by securitykeys.test.mjs). No imports, so node --test can load it.
+
+const SK_ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+function skEsc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => SK_ESC_MAP[c]);
+}
+
+// isWebAuthnRetryableError: the WebAuthn prompt was refused for lack of a user
+// gesture, cancelled or timed out; another click may succeed.
+export function isWebAuthnRetryableError(err) {
+  return Boolean(err) && (err.name === "NotAllowedError" || err.name === "AbortError");
+}
+
+// offerWebAuthnClickRetry renders an inline "retry / cancel" control in host
+// and resolves with run()'s result once a retry succeeds. run() is invoked
+// synchronously inside the click handler so WebAuthn gets a fresh user
+// activation (Safari rejects navigator.credentials.get() with NotAllowedError
+// once the original gesture has expired). As in login.html, a retry that is
+// refused, cancelled or times out again keeps the control so the user can click
+// once more; any other error rejects. Resolves null on Cancel, or when host is
+// removed from the document (e.g. the Security modal was closed), so a caller
+// awaiting it never hangs.
+export function offerWebAuthnClickRetry(host, message, retryLabel, run, opts = {}) {
+  return new Promise((resolve, reject) => {
+    if (!host) {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    let inflight = false;
+    let observer = null;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (observer) observer.disconnect();
+      host.innerHTML = "";
+      fn(value);
+    };
+    const render = (errorText) => {
+      host.innerHTML = `
+      <div class="webauthn-retry" style="display:flex; flex-direction:column; gap:8px">
+        <div>${skEsc(message)}</div>${
+          errorText ? `\n        <div class="webauthn-retry-error small" role="alert">${skEsc(errorText)}</div>` : ""
+        }
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <button type="button" class="btn small primary" data-webauthn-retry="go">${skEsc(retryLabel)}</button>
+          <button type="button" class="btn small ghost" data-webauthn-retry="cancel">Cancel</button>
+        </div>
+      </div>`;
+      const go = host.querySelector('[data-webauthn-retry="go"]');
+      const cancel = host.querySelector('[data-webauthn-retry="cancel"]');
+      const retryFailed = (err) => {
+        inflight = false;
+        if (settled) return;
+        if (isWebAuthnRetryableError(err)) {
+          render("The prompt was cancelled or timed out. Click the button to try again.");
+        } else {
+          settle(reject, err);
+        }
+      };
+      go.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (settled || inflight) return;
+        inflight = true;
+        go.disabled = true;
+        let p;
+        try {
+          p = run(); // must start inside this click handler
+        } catch (err) {
+          retryFailed(err);
+          return;
+        }
+        Promise.resolve(p).then((value) => {
+          inflight = false;
+          settle(resolve, value);
+        }, retryFailed);
+      });
+      cancel.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        settle(resolve, null);
+      });
+    };
+    render("");
+
+    const MO = opts.MutationObserver || globalThis.MutationObserver;
+    const root = host.ownerDocument && host.ownerDocument.documentElement;
+    if (MO && root) {
+      observer = new MO(() => {
+        if (!host.isConnected) settle(resolve, null);
+      });
+      observer.observe(root, { childList: true, subtree: true });
+    }
+  });
+}

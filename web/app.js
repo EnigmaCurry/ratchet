@@ -67,6 +67,7 @@ import {
   tileShortcutOf,
 } from "/tile-workspaces.js";
 import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService } from "/podservices.js";
+import { offerWebAuthnClickRetry } from "/securitykeys.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -17914,61 +17915,6 @@ async function sendWebAuthnWithAutoMigrate(url, method, proof, onStatus) {
 
 async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
   return sendWebAuthnWithAutoMigrate(url, "POST", proof, onStatus);
-}
-
-// Renders an inline "retry / cancel" control in host and resolves with run()'s
-// result when the user clicks retry. run() is invoked synchronously inside the
-// click handler so WebAuthn gets a fresh user activation (Safari rejects
-// navigator.credentials.get() with NotAllowedError once the original gesture
-// from the Add Key click has expired). Resolves null on cancel.
-function offerWebAuthnClickRetry(host, message, retryLabel, run) {
-  return new Promise((resolve, reject) => {
-    if (!host) {
-      resolve(null);
-      return;
-    }
-    host.innerHTML = `
-      <div class="webauthn-retry" style="display:flex; flex-direction:column; gap:8px">
-        <div>${esc(message)}</div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap">
-          <button type="button" class="btn small primary" data-webauthn-retry="go">${esc(retryLabel)}</button>
-          <button type="button" class="btn small ghost" data-webauthn-retry="cancel">Cancel</button>
-        </div>
-      </div>`;
-    const go = host.querySelector('[data-webauthn-retry="go"]');
-    const cancel = host.querySelector('[data-webauthn-retry="cancel"]');
-    const done = () => {
-      host.innerHTML = "";
-    };
-    go.addEventListener(
-      "click",
-      (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        let p;
-        try {
-          p = run(); // must start inside this click handler
-        } catch (err) {
-          done();
-          reject(err);
-          return;
-        }
-        done();
-        Promise.resolve(p).then(resolve, reject);
-      },
-      { once: true }
-    );
-    cancel.addEventListener(
-      "click",
-      (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        done();
-        resolve(null);
-      },
-      { once: true }
-    );
-  });
 }
 
 // Registers a WebAuthn PRF-capable security key or passkey from the Security
