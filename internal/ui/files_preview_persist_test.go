@@ -63,6 +63,8 @@ func TestFilesTilePreviewPersistVM(t *testing.T) {
 		slice("async function ensureWorkspaceDir(", "async function toggleWorkspaceFolder("),
 		slice("function handlePodVMStatus(ev)", "function handleCheckpointCreated(ev)"),
 		slice("async function restoreLiveStateAfterReconnect()", "\n}\n") + "\n}\n",
+		// refreshPods up to its Pod list's handling (the rest is selection).
+		slice("async function refreshPods() {", "  // On initial boot, a `#/bot/<id>` deep link") + "}\n",
 		"const normalizeWorkspaceDirPath = (p) => p;",
 	}, "\n")
 
@@ -91,6 +93,7 @@ const sb = {
   isPodLocked: (p) => Boolean(p && (locked.has(p.id) || p.locked)),
   fetchWorkspaceDir: (podId, dir) => Promise.resolve(listing(dir)),
   api: (url) => {
+    if (url === "/api/pods") return Promise.resolve(JSON.parse(JSON.stringify(sb.podList)));
     const m = /^\/api\/pods\/([^/]+)\/workspace\/view\?path=(.*)$/.exec(url);
     const podId = decodeURIComponent(m[1]), path = decodeURIComponent(m[2]);
     views.push(podId + ":" + path);
@@ -143,7 +146,10 @@ const sb = {
   // restoreLiveStateAfterReconnect's other parts (an SSE reconnect).
   sseRestoring: false, pruneStaleTtsQueue() {}, isDisconnectModalVisible: () => false, renderDisconnectModal() {},
   hideDisconnectModal() {}, syncLatestPill() {}, scheduleWorkspaceAutoRefresh() {},
-  refreshMeSilent: async () => {}, syncOnResume: async () => {}, refreshLogs: async () => {},
+  refreshMeSilent: async () => {},
+  // refreshPods's other parts; podList is what /api/pods answers.
+  podList: null, forgetFilesOfGonePods() {}, forgetPreviewOfGonePods() {}, applyBotState() {},
+  nestedTasks: () => [], fetchMissingPodServices() {}, syncOnResume: async () => {}, refreshLogs: async () => {},
   schedulePodServiceLogs() {},
   paintPodServicesPanel() {},
 };
@@ -584,6 +590,56 @@ const reload = () => {
   assert.deepEqual(calls.toast, [], "no note for a tile no longer shown");
   assert.equal(calls.persist, 0, "the layout is left alone");
   same(leafOf("W").file, { podId: "p1", path: "/workspace/late.md" });
+
+  // ---- A Pod list refresh that shows the image approved (before, or
+  // instead of, the approval's pod_vm_status) wakes a reopen parked on the
+  // image; one that still shows it quarantined does not, nor does it wake
+  // another Pod's or another reason's park. A retry that fails again on the
+  // approved Pod backs off: no loop.
+  {
+    const path = "/workspace/.parkrefresh.md";
+    pods[0].vm_status = { image_quarantined: true };
+    failing.set(path, [409, "This Pod's custom sandbox image is awaiting admin approval."]);
+    sb.state.tileRoot = { type: "split", id: "s-Q", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id: "Q", file: { podId: "p1", path } }) };
+    views.length = 0;
+    reconcile(tileEl("Q"), "p1");
+    await flush();
+    const qv = view("Q", "p1");
+    assert.equal(qv._previewParked, "image", "refresh: parked on the quarantined image");
+    const authPath = "/workspace/.parkrefresh-auth.md";
+    failing.set(authPath, [401, "401 Unauthorized"]);
+    sb.state.tileRoot = { type: "split", id: "s-QA", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id: "QA", file: { podId: "p1", path: authPath } }) };
+    reconcile(tileEl("QA"), "p1");
+    await flush();
+    assert.equal(view("QA", "p1")._previewParked, "auth");
+    const listed = (q) => [{ id: "p1", slug: "web", vm_status: { image_quarantined: q } }, { id: "p2", slug: "infra", vm_status: {} }];
+    views.length = 0;
+    sb.podList = listed(true);
+    await run("refreshPods")();
+    await flush();
+    assert.deepEqual(views, [], "refresh: still quarantined, no retry");
+    assert.equal(qv._previewParked, "image");
+    // Approved, but the view request still fails (a 409 of another kind).
+    failing.set(path, [409, "409 Conflict: encrypted Pods are unavailable"]);
+    sb.podList = listed(false);
+    await run("refreshPods")();
+    await flush();
+    assert.deepEqual(views, ["p1:" + path], "refresh: shown approved, the reopen retries once");
+    assert.ok(!qv._previewParked, "refresh: a 409 on an approved Pod does not park again");
+    assert.equal(qv._previewRetryDelay, 5000, "refresh: it backs off instead");
+    assert.equal(view("QA", "p1")._previewParked, "auth", "refresh: another reason's park is left alone");
+    await run("refreshPods")();
+    await flush();
+    assert.equal(views.length, 1, "refresh: a later refresh does not loop");
+    failing.delete(path);
+    fireTimer(qv._previewRetryTimer);
+    await flush();
+    assert.equal(qv.filePath, path, "refresh: reopened once the server answers");
+    failing.delete(authPath);
+    sb.state.pods = pods;
+  }
 
   // ---- A deleted Pod takes its stored file with it.
   const pruned = run("repointFollowingToolLeaves")(sb.state.tileRoot, (id) => id === "p1", "p1");

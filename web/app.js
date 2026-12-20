@@ -20118,6 +20118,13 @@ async function refreshPods() {
     for (const p of state.pods) {
       if (isPodLocked(p)) purgeLockedPodClientState(p.id);
     }
+    // The list replaces each Pod's status wholesale, so an approval it shows
+    // before (or instead of) its pod_vm_status would never wake a Files reopen
+    // parked on the image. It parks only on a quarantined Pod, so a retry that
+    // fails on a Pod shown approved backs off rather than parking again.
+    for (const p of state.pods) {
+      if (!(p.vm_status && p.vm_status.image_quarantined)) rearmParkedFilesTilePreviews("image", p.id);
+    }
     fetchMissingPodServices();
   } catch (e) {
     toast(e.message, "error");
