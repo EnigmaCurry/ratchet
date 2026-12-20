@@ -1379,6 +1379,9 @@ var fakeRootSentinelRe = regexp.MustCompile(rootSentinelPrefix + `[0-9a-f]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.HasPrefix(script, "# ratchet-procfile") && len(cmd) >= 7 {
+		return f.runProcFile(cmd[4], cmd[5], cmd[6])
+	}
 	if strings.Contains(script, cryptmountScript) {
 		// cryptmountInHelper: sh -c '...cryptmount "$@"' sh ARGS...
 		args := []string{cryptmountPath}
@@ -5062,4 +5065,25 @@ func (f *fakeDocker) has(name string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.containers[name] != nil
+}
+
+// runProcFile emulates procFileScript (readProcFile) over the fake fs: a
+// regular file read from its head or tail, at most n bytes; exit 1 when
+// missing.
+func (f *fakeDocker) runProcFile(mode, path, n string) (string, string, int) {
+	max, _ := strconv.Atoi(n)
+	f.mu.Lock()
+	content, ok := f.fs[path]
+	f.mu.Unlock()
+	if !ok {
+		return "", "", 1
+	}
+	if len(content) > max {
+		if mode == "tail" {
+			content = content[len(content)-max:]
+		} else {
+			content = content[:max]
+		}
+	}
+	return content, "", 0
 }

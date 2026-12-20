@@ -73,6 +73,10 @@ type SandboxManager struct {
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
 
+	// procWarn rate-limits the warnings for tampered or unreadable proc
+	// files (procfile.go).
+	procWarn procWarnLimiter
+
 	vmCbMu sync.RWMutex
 	vmCb   func(model.PodVMStatus)
 
@@ -1136,7 +1140,7 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 
 	deadline := time.Now().Add(time.Duration(waitSecs) * time.Second)
 	for {
-		exitContent, err := m.readFileRaw(ctx, containerID, exitPath)
+		exitContent, _, err := m.readProcFile(ctx, req.Pod.Slug, containerID, exitPath, procFileExitMax, false)
 		if err != nil {
 			return model.BashResult{}, err
 		}
@@ -1282,18 +1286,14 @@ func (m *SandboxManager) logsLocked(ctx context.Context, ps *podState, pod model
 		return "", err
 	}
 	logPath := procsDir + "/" + procID + ".log"
-	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Cmd:          []string{"tail", "-n", strconv.Itoa(tailLines), logPath},
-	}, false)
+	content, ok, err := m.readProcFile(ctx, pod.Slug, containerID, logPath, procFileLogsTail, true)
 	if err != nil {
 		return "", err
 	}
-	if code != 0 {
-		return "", fmt.Errorf("sandbox: no log for %s: %s", procID, stderr)
+	if !ok {
+		return "", fmt.Errorf("sandbox: no log for %s", procID)
 	}
-	return stdout, nil
+	return procLogLines(content, tailLines, len(content) >= procFileLogsTail), nil
 }
 
 func (m *SandboxManager) killLocked(ctx context.Context, ps *podState, pod model.Pod, procID string) error {
@@ -1308,7 +1308,7 @@ func (m *SandboxManager) killLocked(ctx context.Context, ps *podState, pod model
 		return errors.New("sandbox: pod container is not running")
 	}
 	pidPath := procsDir + "/" + procID + ".pid"
-	pidStr, err := m.readFileRaw(ctx, ps.containerID, pidPath)
+	pidStr, _, err := m.readProcFile(ctx, pod.Slug, ps.containerID, pidPath, procFileExitMax, false)
 	if err != nil {
 		return err
 	}
@@ -4646,10 +4646,13 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			continue
 		}
 		cid := ps.containerID
+		// All of this Pod's reads under ps.mu share one deadline: a bot
+		// cannot hold the lock (and the reaper loop) with its proc files.
+		mctx, mcancel := context.WithTimeout(pctx, monitorPodTimeout)
 		// An encrypted Pod whose crypt helper stopped (gocryptfs crashed or
 		// was killed: the helper's main process exits with it) has a dead
 		// workspace (ENOTCONN): tear both down; the next use boots afresh.
-		if ps.pod.Encrypted && !m.cryptHelperRunning(pctx, ps.pod, cid) {
+		if ps.pod.Encrypted && !m.cryptHelperRunning(mctx, ps.pod, cid) {
 			log.Printf("ratchet [WARN] Pod %q: its encrypted workspace's helper stopped; removing the Pod container (it restarts on next use)", ps.pod.Slug)
 			m.removePodContainersLocked(ctx, ps, ps.pod, cid)
 			ps.containerID = ""
@@ -4659,6 +4662,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			resetStatsLocked(ps)
 			markJobsKilledLocked(ps)
 			m.fireVMStatus(m.reapedStatus(ps.pod))
+			mcancel()
 			unlock()
 			continue
 		}
@@ -4667,7 +4671,7 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			if job.FinishedAt != nil {
 				continue
 			}
-			exitContent, err := m.readFileRaw(pctx, cid, procsDir+"/"+job.ProcID+".exit")
+			exitContent, _, err := m.readProcFile(mctx, ps.pod.Slug, cid, procsDir+"/"+job.ProcID+".exit", procFileExitMax, false)
 			if err != nil || strings.TrimSpace(exitContent) == "" {
 				continue
 			}
@@ -4676,7 +4680,10 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 			job.ExitCode = &code
 			job.FinishedAt = &now
 			if job.NotifyOnExit {
-				tail, _ := m.readFileRaw(pctx, cid, job.LogPath)
+				tail, _, _ := m.readProcFile(mctx, ps.pod.Slug, cid, job.LogPath, procFileNotifyTail, true)
+				if len(tail) >= procFileNotifyTail {
+					tail = procLogLines(tail, 0, true)
+				}
 				notices = append(notices, model.ProcessExitNotice{
 					PodID:      job.PodID,
 					PodSlug:    job.PodSlug,
@@ -4690,6 +4697,10 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 				})
 			}
 		}
+		if errors.Is(mctx.Err(), context.DeadlineExceeded) && pctx.Err() == nil {
+			m.procWarn.warn(ps.pod.Slug, "", "the job monitor gave up on this Pod after "+monitorPodTimeout.String())
+		}
+		mcancel()
 		unlock()
 
 		for _, n := range notices {

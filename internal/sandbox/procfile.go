@@ -1,0 +1,221 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Bounded reads of a background job's proc files (backlog #111).
+//
+// The files under procsDir (pN.exit, pN.pid, pN.log) live in the bot's own
+// workspace and belong to its uid, so a bot can swap any of them for a FIFO,
+// a symlink (to a FIFO, /dev/zero, ...) or a huge file. Several readers hold
+// the Pod's ps.mu (monitorPass, ManageProcess logs and kill); a plain `cat`
+// there hung with the lock held, or streamed /dev/zero into the server's
+// memory. readProcFile bounds such a read three ways:
+//
+//   - in the container, the file must be a regular file and no symlink, and
+//     dd reads it with O_NOFOLLOW|O_NONBLOCK (a FIFO swapped in after the
+//     check reads EOF or fails, never blocks), at most maxBytes of it, under
+//     `timeout -s KILL`;
+//   - in Go, the exec's stdout is capped at maxBytes: once past it the exec
+//     is cut off, so even a shadowed dd cannot grow the server's memory;
+//   - the exec has its own deadline (procFileReadTimeout).
+//
+// A file that fails any of these reads as missing, and is logged (rate
+// limited). If the image lacks timeout, dd (with those flags) or stat, the
+// file is unreadable too: there is no fallback to an unbounded read.
+
+const (
+	// procFileExitMax bounds a .exit or .pid read: an exit code or a PID.
+	procFileExitMax = 64
+	// procFileNotifyTail is how much of a job's log end a NotifyOnExit
+	// notice carries.
+	procFileNotifyTail = 64 << 10
+	// procFileLogsTail bounds a ManageProcess logs read (its tail lines
+	// are taken from the end of it).
+	procFileLogsTail = 256 << 10
+	// procFileKillAfter is the in-container `timeout -s KILL` limit.
+	procFileKillAfter = 5
+	procFileWarnEvery = 10 * time.Minute
+	procFileWarnMax   = 512
+)
+
+// Variables so tests can shorten them.
+var (
+	// procFileReadTimeout is the Go-side deadline of one read's exec.
+	procFileReadTimeout = 8 * time.Second
+	// monitorPodTimeout bounds monitorPass's work on one Pod under ps.mu.
+	monitorPodTimeout = 10 * time.Second
+)
+
+// procFileScript reads $2 (mode $1 = head|tail, at most $3 bytes). Exit 1:
+// missing or unreadable; 3: the image lacks a tool; 4: not a regular file,
+// or a symlink; 137: killed by timeout.
+var procFileScript = `# ratchet-procfile
+mode=$1 f=$2 n=$3
+command -v timeout >/dev/null 2>&1 && command -v stat >/dev/null 2>&1 || exit 3
+dd if=/dev/null of=/dev/null iflag=nofollow,nonblock,skip_bytes,count_bytes count=0 status=none 2>/dev/null || exit 3
+[ -L "$f" ] && exit 4
+[ -e "$f" ] || exit 1
+[ -f "$f" ] || exit 4
+off=0
+if [ "$mode" = tail ]; then
+  sz=$(stat -c %s -- "$f" 2>/dev/null) || exit 1
+  [ "$sz" -gt "$n" ] 2>/dev/null && off=$((sz - n))
+fi
+exec timeout -s KILL ` + strconv.Itoa(procFileKillAfter) + ` dd if="$f" iflag=nofollow,nonblock,skip_bytes,count_bytes skip="$off" count="$n" bs=65536 status=none`
+
+// capBuffer keeps at most max bytes; past that it records the overflow and
+// calls cut (which ends the exec).
+type capBuffer struct {
+	buf  []byte
+	max  int
+	over bool
+	cut  func()
+}
+
+func (c *capBuffer) Write(p []byte) (int, error) {
+	if c.over {
+		return len(p), nil
+	}
+	if room := c.max - len(c.buf); len(p) > room {
+		c.buf = append(c.buf, p[:room]...)
+		c.over = true
+		if c.cut != nil {
+			c.cut()
+		}
+		return len(p), nil
+	}
+	c.buf = append(c.buf, p...)
+	return len(p), nil
+}
+
+// readProcFile reads at most maxBytes of the proc file at path in container
+// cid (its end if tail), bounded as described above. ok is false when the
+// file is missing, or unreadable for any reason a bot could cause (then it
+// is logged, rate limited, for pod). err is set only when the engine fails
+// or ctx ends, never for the file itself.
+func (m *SandboxManager) readProcFile(ctx context.Context, pod, cid, path string, maxBytes int, tail bool) (content string, ok bool, err error) {
+	if ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	mode := "head"
+	if tail {
+		mode = "tail"
+	}
+	rctx, cancel := context.WithTimeout(ctx, procFileReadTimeout)
+	defer cancel()
+	execID, err := m.docker.CreateExec(rctx, cid, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		User:         sandboxUserSpec,
+		Cmd:          []string{"sh", "-c", procFileScript, "sh", mode, path, strconv.Itoa(maxBytes)},
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		return "", false, err
+	}
+	stdout := &capBuffer{max: maxBytes, cut: cancel}
+	stderr := &capBuffer{max: 4 << 10}
+	code, err := m.docker.StartExecStream(rctx, execID, nil, stdout, stderr)
+	switch {
+	case stdout.over:
+		m.procWarn.warn(pod, path, "it gave more than "+strconv.Itoa(maxBytes)+" bytes")
+		return "", false, nil
+	case ctx.Err() != nil:
+		return "", false, ctx.Err()
+	case err != nil && rctx.Err() != nil:
+		m.procWarn.warn(pod, path, "its read did not end in "+procFileReadTimeout.String())
+		return "", false, nil
+	case err != nil:
+		return "", false, err
+	}
+	switch code {
+	case 0:
+		return string(stdout.buf), true, nil
+	case 1:
+		return "", false, nil
+	case 3:
+		m.procWarn.warn(pod, "", "the sandbox image lacks timeout, stat or a dd with iflag=nofollow,nonblock; background job files are unreadable (jobs never report their exit)")
+		return "", false, nil
+	case 4:
+		m.procWarn.warn(pod, path, "it is not a regular file (or is a symlink)")
+		return "", false, nil
+	case 137:
+		m.procWarn.warn(pod, path, "its read was killed after "+strconv.Itoa(procFileKillAfter)+"s")
+		return "", false, nil
+	default:
+		m.procWarn.warn(pod, path, "its read failed (exit "+strconv.Itoa(code)+"): "+strings.TrimSpace(string(stderr.buf)))
+		return "", false, nil
+	}
+}
+
+// procLogLines returns the last n lines of s, joined like `tail -n` output
+// without its final newline. With partial set, s may start mid-line and its
+// first line is dropped (when there is more than one).
+func procLogLines(s string, n int, partial bool) string {
+	s = strings.TrimSuffix(s, "\n")
+	lines := strings.Split(s, "\n")
+	if partial && len(lines) > 1 {
+		lines = lines[1:]
+	}
+	if n > 0 && n < len(lines) {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// procWarnLimiter logs each (pod, path) warning at most once per
+// procFileWarnEvery, remembering at most procFileWarnMax keys.
+type procWarnLimiter struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+	now  func() time.Time // tests
+}
+
+var errProcWarnSuppressed = errors.New("suppressed")
+
+// warn logs a warning unless the same one was logged recently. It returns
+// errProcWarnSuppressed when it did not log (for tests).
+func (l *procWarnLimiter) warn(pod, path, why string) error {
+	l.mu.Lock()
+	now := time.Now()
+	if l.now != nil {
+		now = l.now()
+	}
+	if l.last == nil {
+		l.last = map[string]time.Time{}
+	}
+	key := pod + "\x00" + path + "\x00" + why
+	if t, seen := l.last[key]; seen && now.Sub(t) < procFileWarnEvery {
+		l.mu.Unlock()
+		return errProcWarnSuppressed
+	}
+	if len(l.last) >= procFileWarnMax {
+		for k, t := range l.last {
+			if now.Sub(t) >= procFileWarnEvery {
+				delete(l.last, k)
+			}
+		}
+		if len(l.last) >= procFileWarnMax {
+			l.mu.Unlock()
+			return errProcWarnSuppressed
+		}
+	}
+	l.last[key] = now
+	l.mu.Unlock()
+	if path == "" {
+		log.Printf("ratchet [WARN] Pod %q: %s", pod, why)
+	} else {
+		log.Printf("ratchet [WARN] Pod %q: background job file %s treated as missing: %s", pod, path, why)
+	}
+	return nil
+}
