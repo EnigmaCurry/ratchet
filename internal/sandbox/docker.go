@@ -1032,14 +1032,33 @@ func (c *DockerClient) StartExecTTY(ctx context.Context, execID string, onReady 
 // StartExecAttached starts an exec attached, optionally streaming stdin, and
 // demultiplexes the Docker 8-byte framed stream into stdout/stderr. It returns
 // the process exit code obtained from a follow-up exec inspect.
+//
+// The output is bounded (backlog #112): many execs run tools or read paths
+// the bot controls, so none may grow the server's memory without limit.
+// Past execStdoutMax bytes of stdout the exec is cut off and fails with
+// errExecOutputTooLarge; stderr past execStderrMax is dropped.
 func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, stdin io.Reader) (stdout, stderr []byte, exitCode int, err error) {
-	var stdoutBuf, stderrBuf bytes.Buffer
-	code, err := c.StartExecStream(ctx, execID, stdin, &stdoutBuf, &stderrBuf)
-	if err != nil {
-		return stdoutBuf.Bytes(), stderrBuf.Bytes(), 0, err
+	xctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	so := &capBuffer{max: execStdoutMax, cut: cancel}
+	se := &capBuffer{max: execStderrMax}
+	code, err := c.StartExecStream(xctx, execID, stdin, so, se)
+	if so.over {
+		return nil, se.buf, 0, errExecOutputTooLarge
 	}
-	return stdoutBuf.Bytes(), stderrBuf.Bytes(), code, nil
+	if err != nil {
+		return so.buf, se.buf, 0, err
+	}
+	return so.buf, se.buf, code, nil
 }
+
+// Caps of StartExecAttached's output (variables so tests can lower them).
+var (
+	execStdoutMax = 32 << 20
+	execStderrMax = 1 << 20
+)
+
+var errExecOutputTooLarge = errors.New("sandbox: exec output exceeds its limit")
 
 // StartExecStream starts an exec attached and streams its demultiplexed stdout
 // and stderr directly into the provided writers (nil writers discard output).

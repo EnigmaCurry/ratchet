@@ -1,16 +1,72 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // isUserFileExec reports whether cfg is a readUserFile exec, of a path
 // ending in suffix.
 func isUserFileExec(cfg ExecConfig, suffix string) bool {
 	return len(cfg.Cmd) == 12 && cfg.Cmd[0] == "/usr/bin/env" && strings.Contains(cfg.Cmd[6], "# ratchet-userfile") && strings.HasSuffix(cfg.Cmd[9], suffix)
+}
+
+// TestExecOutputIsCapped (backlog #112): an exec whose stdout never ends (a
+// planted tool, a read of /dev/zero) is cut off at execStdoutMax and fails,
+// instead of growing the server's memory; stderr is cut at execStderrMax.
+func TestExecOutputIsCapped(t *testing.T) {
+	m, f, _, ps := bootPodWithJob(t, false)
+	prevOut, prevErr := execStdoutMax, execStderrMax
+	execStdoutMax, execStderrMax = 1<<20, 4<<10
+	t.Cleanup(func() { execStdoutMax, execStderrMax = prevOut, prevErr })
+	chunk := bytes.Repeat([]byte("z"), 64<<10)
+	var sent atomic.Int64
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if len(cfg.Cmd) == 0 || cfg.Cmd[0] != "flood" {
+			return false
+		}
+		for sent.Load() < 1<<30 {
+			if _, err := stdout.Write(chunk); err != nil {
+				break
+			}
+			sent.Add(int64(len(chunk)))
+		}
+		return true
+	}
+	f.mu.Unlock()
+	var ms0, ms1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms0)
+	start := time.Now()
+	_, _, _, err := m.execInContainer(context.Background(), ps.containerID, ExecConfig{AttachStdout: true, Cmd: []string{"flood"}}, false)
+	runtime.ReadMemStats(&ms1)
+	if !errors.Is(err, errExecOutputTooLarge) {
+		t.Fatalf("err = %v, want errExecOutputTooLarge", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	if grew := ms1.TotalAlloc - ms0.TotalAlloc; grew > 64<<20 {
+		t.Fatalf("allocated %d MiB", grew>>20)
+	}
+	t.Logf("cut off after %d KiB sent", sent.Load()>>10)
+
+	f.mu.Lock()
+	f.streamHandler = nil
+	f.mu.Unlock()
+	f.setFS("/workspace/fine", "fine")
+	so, _, code, err := m.execInContainer(context.Background(), ps.containerID, ExecConfig{AttachStdout: true, Cmd: []string{"cat", "/workspace/fine"}}, false)
+	if err != nil || code != 0 || so != "fine" {
+		t.Fatalf("a normal exec: %q %d %v", so, code, err)
+	}
 }
 
 // TestUserFileReadsKeepTheirContract: the bounded reads keep each caller's
