@@ -1,12 +1,13 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -14,32 +15,39 @@ import (
 )
 
 // atomicWriteRunner runs atomicWriteScript for path with data on stdin,
-// claiming size bytes; tmpDir is its TMPDIR.
+// claiming size bytes; tmpDir is the test's scratch directory.
 type atomicWriteRunner func(t *testing.T, tmpDir, path string, data string, size int) (string, error)
 
 func hostAtomicWrite(t *testing.T, tmpDir, path, data string, size int) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", atomicWriteScript, "sh", path, strconv.Itoa(size), "n1")
-	cmd.Env = append(os.Environ(), "TMPDIR="+tmpDir)
-	cmd.Stdin = strings.NewReader(data)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	return runAtomicWrite(nil, path, data, size)
 }
 
-// podmanAtomicWrite runs the script in image (dash in Debian, busybox in
-// Alpine) as the host user, with the test's directory mounted at its own path.
+// runAtomicWrite runs writeFileExec's command (env -i, the sentinel trap,
+// atomicWriteScript), after prefix if any, and fails unless the script
+// printed its sentinel.
+func runAtomicWrite(prefix []string, path, data string, size int) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ec := writeFileExec(path, size)
+	argv := append(append([]string(nil), prefix...), ec.Cmd...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdin = strings.NewReader(data)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err == nil {
+		err = checkRootExec(ec, stdout.Bytes(), "write "+path)
+	}
+	return stdout.String() + stderr.String(), err
+}
+
+// podmanAtomicWrite runs it in image (dash in Debian, busybox in Alpine) as
+// the host user, with the test's directory mounted at its own path.
 func podmanAtomicWrite(image string) atomicWriteRunner {
 	return func(t *testing.T, tmpDir, path, data string, size int) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
 		root := filepath.Dir(tmpDir)
-		cmd := exec.CommandContext(ctx, "podman", "run", "--rm", "-i", "--network=none", "--userns=keep-id",
-			"-v", root+":"+root, "-e", "TMPDIR="+tmpDir, image,
-			"sh", "-c", atomicWriteScript, "sh", path, strconv.Itoa(size), "n1")
-		cmd.Stdin = strings.NewReader(data)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return runAtomicWrite([]string{"podman", "run", "--rm", "-i", "--network=none", "--userns=keep-id",
+			"-v", root + ":" + root, image}, path, data, size)
 	}
 }
 
@@ -196,7 +204,7 @@ func TestAtomicWriteScript(t *testing.T) {
 			}
 
 			// A writable file in a directory the user cannot write: staged in
-			// TMPDIR, then rewritten in place.
+			// /tmp (TMPDIR is emptied with the rest of the env), then rewritten in place.
 			if os.Geteuid() != 0 {
 				ro := filepath.Join(ws, "ro")
 				os.Mkdir(ro, 0o755)
@@ -230,7 +238,7 @@ func TestWriteFileAtomicAbortKeepsOldContent(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	f.mu.Lock()
 	f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
-		if len(cfg.Cmd) >= 3 && strings.Contains(cfg.Cmd[2], "# ratchet-atomic-write") {
+		if strings.Contains(strings.Join(cfg.Cmd, " "), "# ratchet-atomic-write") {
 			entered <- struct{}{}
 			<-release // the data never all arrives
 			return true
@@ -268,4 +276,70 @@ func TestWriteFileAtomicAbortKeepsOldContent(t *testing.T) {
 	if got := f.getFS("/workspace/a.txt"); got != "edited content" {
 		t.Fatalf("EditFile = %q", got)
 	}
+}
+
+// TestWriteFileNeedsSentinel (#114 N3): the write runs through userShellExec
+// (env -i, the sandbox user, from /) and succeeds only when its per-call
+// sentinel comes back: an image ENV such as LD_TRACE_LOADED_OBJECTS, which
+// makes sh exit 0 without running the script, is a failed write.
+func TestWriteFileNeedsSentinel(t *testing.T) {
+	ec := writeFileExec("/workspace/a.txt", 3)
+	if ec.User != sandboxUserSpec || ec.WorkingDir != "/" || ec.rootSentinel == "" {
+		t.Fatalf("write exec: user %q dir %q sentinel %q", ec.User, ec.WorkingDir, ec.rootSentinel)
+	}
+	if len(ec.Cmd) < 6 || ec.Cmd[0] != "/usr/bin/env" || ec.Cmd[1] != "-i" || ec.Cmd[2] != rootExecPath || ec.Cmd[3] != sandboxHomeEnv || ec.Cmd[4] != "/bin/sh" {
+		t.Fatalf("write exec cmd %q", ec.Cmd)
+	}
+	if !slices.Contains(ec.Env, "LD_PRELOAD=") || !slices.Contains(ec.Env, sandboxHomeEnv) {
+		t.Fatalf("write exec env %q", ec.Env)
+	}
+	if writeFileExec("/workspace/a.txt", 3).rootSentinel == ec.rootSentinel {
+		t.Fatal("sentinel reused")
+	}
+
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("plain")
+	ctx := context.Background()
+	if err := m.WriteFile(ctx, pod, "/workspace/a.txt", "old"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.rootExecSkip = true // the shell exits 0 without running anything
+	f.mu.Unlock()
+	if err := m.WriteFile(ctx, pod, "/workspace/a.txt", "new"); err == nil {
+		t.Fatal("WriteFile succeeded although its script never ran")
+	}
+	if _, err := m.WriteFileBytesIfActive(ctx, pod, "/workspace/a.txt", []byte("new")); err == nil {
+		t.Fatal("WriteFileBytesIfActive succeeded although its script never ran")
+	}
+	if err := m.EditFile(ctx, pod, "/workspace/a.txt", "old", "new"); err == nil {
+		t.Fatal("EditFile succeeded although its script never ran")
+	}
+	if got := f.getFS("/workspace/a.txt"); got != "old" {
+		t.Fatalf("content = %q", got)
+	}
+
+	// The same against a real glibc image whose ENV has the variable.
+	if testing.Short() {
+		return
+	}
+	image := "docker.io/library/debian:trixie-slim"
+	if _, err := exec.LookPath("podman"); err != nil || exec.Command("podman", "image", "exists", image).Run() != nil {
+		t.Logf("skipping the real LD_TRACE_LOADED_OBJECTS check: no podman or %s", image)
+		return
+	}
+	root := t.TempDir()
+	target := filepath.Join(root, "a.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runAtomicWrite([]string{"podman", "run", "--rm", "-i", "--network=none", "--userns=keep-id",
+		"-e", "LD_TRACE_LOADED_OBJECTS=1", "-v", root + ":" + root, image}, target, "new", 3)
+	if err == nil {
+		t.Fatalf("write under LD_TRACE_LOADED_OBJECTS succeeded: %s", out)
+	}
+	if got := readOrEmpty(target); got != "old" {
+		t.Fatalf("content = %q", got)
+	}
+	t.Logf("refused: %v", err)
 }

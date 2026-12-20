@@ -53,18 +53,45 @@ var rootExecEnv = []string{
 // mere presence: the loader lists libraries and exits 0 without running the
 // program), would otherwise make a skipped script look like a success.
 func rootShellExec(script string, args ...string) ExecConfig {
+	return cleanShellExec(sandboxRootUserSpec, "HOME=/root", rootExecEnv, script, args...)
+}
+
+// userShellExec is rootShellExec for a script Ratchet runs as the sandbox
+// user but whose outcome it trusts (writeFileAtomic): the same empty
+// environment, fixed PATH, working directory / and sentinel, with the
+// sandbox user's HOME. Pass its stdout to checkRootExec.
+func userShellExec(script string, args ...string) ExecConfig {
+	return cleanShellExec(sandboxUserSpec, sandboxHomeEnv, userExecEnv, script, args...)
+}
+
+// sandboxHomeEnv is the sandbox user's HOME.
+const sandboxHomeEnv = "HOME=/workspace/home"
+
+// userExecEnv is rootExecEnv with the sandbox user's HOME.
+var userExecEnv = func() []string {
+	env := append([]string(nil), rootExecEnv...)
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "HOME=") {
+			env[i] = sandboxHomeEnv
+		}
+	}
+	return env
+}()
+
+// cleanShellExec builds rootShellExec and userShellExec execs.
+func cleanShellExec(user, home string, execEnv []string, script string, args ...string) ExecConfig {
 	sentinel := newRootSentinel()
 	wrapped := `trap 'st=$?; if [ "$st" -eq 0 ]; then printf "%s\n" ` + sentinel + `; fi' EXIT` + "\n" + script
-	cmd := []string{"/usr/bin/env", "-i", rootExecPath, "HOME=/root", "/bin/sh", "-c", wrapped}
+	cmd := []string{"/usr/bin/env", "-i", rootExecPath, home, "/bin/sh", "-c", wrapped}
 	if len(args) > 0 {
 		// $0 for the script, then its arguments.
 		cmd = append(cmd, "sh")
 		cmd = append(cmd, args...)
 	}
 	return ExecConfig{
-		User:         sandboxRootUserSpec,
+		User:         user,
 		WorkingDir:   "/",
-		Env:          append([]string(nil), rootExecEnv...),
+		Env:          append([]string(nil), execEnv...),
 		Cmd:          cmd,
 		rootSentinel: sentinel,
 	}
@@ -73,25 +100,28 @@ func rootShellExec(script string, args ...string) ExecConfig {
 // rootSentinelPrefix starts every rootShellExec sentinel.
 const rootSentinelPrefix = "ratchet-root-exec-ok-"
 
-func newRootSentinel() string {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
+func newRootSentinel() string { return rootSentinelPrefix + randomHex(12) }
+
+// randomHex returns n random bytes from crypto/rand as 2n hex digits.
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
 		panic(fmt.Sprintf("sandbox: crypto/rand: %v", err))
 	}
-	return rootSentinelPrefix + hex.EncodeToString(b[:])
+	return hex.EncodeToString(b)
 }
 
 // checkRootExec returns an error unless stdout of the exec made by ec (a
-// rootShellExec) holds its sentinel line, i.e. the script ran and exited 0.
+// rootShellExec or userShellExec) holds its sentinel line, i.e. the script ran and exited 0.
 // what names the step for the error.
 func checkRootExec(ec ExecConfig, stdout []byte, what string) error {
 	if ec.rootSentinel == "" {
-		return fmt.Errorf("sandbox: %s: not a rootShellExec exec", what)
+		return fmt.Errorf("sandbox: %s: not a rootShellExec or userShellExec exec", what)
 	}
 	if hasSentinelLine(ec, stdout) {
 		return nil
 	}
-	return fmt.Errorf("sandbox: %s did not complete: the root shell exited 0 without running its script "+
+	return fmt.Errorf("sandbox: %s did not complete: the shell exited 0 without running its script "+
 		"(an image ENV such as LD_TRACE_LOADED_OBJECTS?): %s", what, strings.TrimSpace(lastBytes(stdout, 512)))
 }
 

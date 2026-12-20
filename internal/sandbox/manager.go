@@ -2770,8 +2770,8 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(updated), len(updated))
 }
 
-// atomicWriteScript (sh -c SCRIPT sh PATH SIZE NONCE, data on stdin, run as
-// the sandbox user) replaces a file so that no abort or cancel can leave it
+// atomicWriteScript (args PATH SIZE NONCE, data on stdin, run through
+// userShellExec) replaces a file so that no abort or cancel can leave it
 // truncated or half-written: the data goes to a temporary file next to the
 // target first, is checked to be exactly SIZE bytes (a stdin cut short by a
 // cancelled client is refused, and the target left as it was), and is then
@@ -2780,56 +2780,69 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 // mode is kept, and a file the sandbox user does not own, or one with other
 // hard links, is rewritten in place from the complete temporary copy so its
 // owner and links stay. Anything but a regular file (a FIFO, a directory)
-// is refused rather than opened.
+// is refused rather than opened. It sets no EXIT trap (userShellExec's
+// prints the success sentinel): every failure goes through fail, which
+// removes the temporary file once it is ours.
 const atomicWriteScript = `# ratchet-atomic-write
-set -e
-t=$1 n=$2
+t=$1 n=$2 tmp=
+fail() { [ -z "$tmp" ] || rm -f -- "$tmp"; printf '%s\n' "$*" >&2; exit 1; }
 if [ -L "$t" ]; then
 	r=$(readlink -f -- "$t") || r=
-	[ -n "$r" ] || { echo "cannot resolve symlink $t" >&2; exit 1; }
+	[ -n "$r" ] || fail "cannot resolve symlink $t"
 	t=$r
 fi
-if [ -e "$t" ] && [ ! -f "$t" ]; then echo "$t is not a regular file" >&2; exit 1; fi
-d=$(dirname -- "$t")
-mkdir -p -- "$d"
+if [ -e "$t" ] && [ ! -f "$t" ]; then fail "$t is not a regular file"; fi
+d=$(dirname -- "$t") || fail "bad path $t"
+mkdir -p -- "$d" || fail "cannot create $d"
 inplace=
-if [ -w "$d" ]; then tmp=$t.ratchet-tmp-$$-$3; else tmp=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
-trap 'rm -f -- "$tmp"' EXIT
-(set -C; cat > "$tmp")
-got=$(($(wc -c < "$tmp")))
-[ "$got" -eq "$n" ] || { echo "short write to $t: $got of $n bytes" >&2; exit 1; }
+if [ -w "$d" ]; then t1=$t.ratchet-tmp-$$-$3; else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
+(set -C; : > "$t1") 2>/dev/null || fail "cannot create a temporary file for $t"
+tmp=$t1
+cat > "$tmp" || fail "cannot stage $t"
+got=$(($(wc -c < "$tmp"))) || fail "cannot size $tmp"
+[ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
 if [ -e "$t" ]; then
 	if [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
-	if [ -z "$inplace" ]; then chmod "$(stat -c %a -- "$t")" -- "$tmp"; fi
+	if [ -z "$inplace" ]; then
+		m=$(stat -c %a -- "$t") && chmod "$m" -- "$tmp" || fail "cannot copy the mode of $t"
+	fi
 fi
 if [ -n "$inplace" ]; then
-	cat -- "$tmp" > "$t"
+	cat -- "$tmp" > "$t" || fail "cannot write $t"
+	rm -f -- "$tmp"
 else
-	mv -f -- "$tmp" "$t"
+	mv -f -- "$tmp" "$t" || fail "cannot rename over $t"
 fi
 `
 
+// writeFileExec is the exec of one atomicWriteScript run for path and size
+// bytes on stdin: a userShellExec (an empty environment, so neither the
+// image's ENV nor the Pod's Env reaches the shell, and a per-call sentinel)
+// with a random 16-hex-digit nonce in the temporary file's name.
+func writeFileExec(path string, size int) ExecConfig {
+	ec := userShellExec(atomicWriteScript, path, strconv.Itoa(size), randomHex(8))
+	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
+	return ec
+}
+
 // writeFileAtomic writes size bytes from data to path in the container
-// (atomicWriteScript): an aborted or cancelled write leaves the old file.
+// (atomicWriteScript): an aborted or cancelled write leaves the old file. It
+// succeeds only when the script exits 0 and its sentinel is on stdout: an
+// image ENV such as LD_TRACE_LOADED_OBJECTS makes sh exit 0 without running.
 func (m *SandboxManager) writeFileAtomic(ctx context.Context, containerID, path string, data io.Reader, size int) error {
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", atomicWriteScript, "sh", path, strconv.Itoa(size), strconv.FormatInt(time.Now().UnixNano(), 36)},
-	})
+	ec := writeFileExec(path, size)
+	execID, err := m.docker.CreateExec(ctx, containerID, ec)
 	if err != nil {
 		return err
 	}
-	_, stderr, code, err := m.docker.StartExecAttached(ctx, execID, data)
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, data)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
 		return fmt.Errorf("sandbox: write %s failed (exit %d): %s", path, code, strings.TrimSpace(string(stderr)))
 	}
-	return nil
+	return checkRootExec(ec, stdout, "write "+path)
 }
 
 // ReadRawFileIfActive reads a raw file only when the pod container is running.
