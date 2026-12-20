@@ -641,3 +641,111 @@ func TestEncryptedPodOnPodmanRefusedBeforeKeyRead(t *testing.T) {
 		t.Fatalf("DEK read %d times before the refusal", kr.gets)
 	}
 }
+
+// TestDockerOverrideLosesToPodmanProbe: RATCHET_CONTAINER_RUNTIME=docker
+// counts for encrypted Pods only while no probe has identified the engine. A
+// probe that says Podman (by /info headers or by /version) wins: the
+// disagreement is logged once, the refusal does not suggest the override as
+// the remedy, an old container is torn down and the DEK is never read.
+func TestDockerOverrideLosesToPodmanProbe(t *testing.T) {
+	for _, tc := range []struct{ name, info, version string }{
+		{"podman /version", "", "podman"},
+		{"podman /info headers", "podman", "none"},
+		{"podman /info stripped, /version components", "podman-stripped", "podman-components"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&buf)
+			defer log.SetOutput(prev)
+
+			m, f := newTestManager(t, "", func(c *config.Config) { c.ContainerRuntime = "docker" })
+			f.mu.Lock()
+			f.infoKind, f.versionKind = tc.info, tc.version
+			f.mu.Unlock()
+			ctx := context.Background()
+			rt := m.RuntimeInfo(ctx)
+			if rt.IsPodman() || rt.ProbedKind != "podman" || !rt.PodmanIdentified() {
+				t.Fatalf("RuntimeInfo = %+v, want Kind docker (override) probed podman", rt)
+			}
+			reason := rt.EncryptedPodsUnavailableReason()
+			if !strings.Contains(reason, "not available on Podman") || strings.Contains(reason, "set RATCHET_CONTAINER_RUNTIME") {
+				t.Fatalf("reason = %q", reason)
+			}
+			pod := testPod("encovr")
+			pod.Encrypted = true
+			kr := &fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}}
+			m.SetKeyring(kr)
+			f.mu.Lock()
+			old := &fakeContainer{id: "old-ovr", name: PodContainerName(pod), running: true, capAdd: []string{"SYS_ADMIN"}}
+			f.containers[old.name], f.byID[old.id] = old, old
+			f.mu.Unlock()
+			err := m.EnsurePodResources(ctx, pod)
+			if !errors.Is(err, model.ErrEncryptedPodsUnavailable) || err.Error() != reason {
+				t.Fatalf("ensure = %v", err)
+			}
+			if aerr := m.EncryptedPodsAvailable(ctx); !errors.Is(aerr, model.ErrEncryptedPodsUnavailable) {
+				t.Fatalf("EncryptedPodsAvailable = %v", aerr)
+			}
+			f.mu.Lock()
+			left := f.containers[PodContainerName(pod)]
+			f.mu.Unlock()
+			kr.mu.Lock()
+			gets := kr.gets
+			kr.mu.Unlock()
+			if left != nil || gets != 0 {
+				t.Fatalf("container left %+v, DEK reads %d", left, gets)
+			}
+			// Asked again after the retry time, it warns only once.
+			m.rtMu.Lock()
+			m.rtCached = false
+			m.rtMu.Unlock()
+			_ = m.RuntimeInfo(ctx)
+			if n := strings.Count(buf.String(), "RATCHET_CONTAINER_RUNTIME=docker, but the container engine"); n != 1 {
+				t.Fatalf("disagreement warnings = %d, log %q", n, buf.String())
+			}
+		})
+	}
+}
+
+// TestEncryptedBootFreshProbeRefusesPodman: just before an encrypted Pod's
+// container is created the engine is asked afresh; a cached Docker
+// identification does not let a container with SYS_ADMIN be created on an
+// engine that now says Podman. On Docker the fresh probe lets it boot.
+func TestEncryptedBootFreshProbeRefusesPodman(t *testing.T) {
+	for _, version := range []string{"podman", "podman-components", "docker", "none"} {
+		t.Run(version, func(t *testing.T) {
+			m, f := newTestManager(t, "", nil)
+			ctx := context.Background()
+			if rt := m.RuntimeInfo(ctx); !rt.KindKnown || rt.IsPodman() {
+				t.Fatalf("cached kind not Docker: %+v", rt)
+			}
+			f.mu.Lock()
+			f.versionKind = version
+			f.mu.Unlock()
+			pod := testPod("encfresh")
+			pod.Encrypted = true
+			pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+			m.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}})
+			var last model.PodVMStatus
+			m.SetVMStatusCallback(func(st model.PodVMStatus) { last = st })
+			err := m.EnsurePodResources(ctx, pod)
+			f.mu.Lock()
+			c := f.containers[PodContainerName(pod)]
+			f.mu.Unlock()
+			if strings.HasPrefix(version, "podman") {
+				if !errors.Is(err, model.ErrEncryptedPodsUnavailable) || !strings.Contains(err.Error(), "not available on Podman") {
+					t.Fatalf("ensure = %v", err)
+				}
+				if c != nil || !strings.Contains(last.Error, "not available on Podman") {
+					t.Fatalf("container %+v, status %+v", c, last)
+				}
+				return
+			}
+			// Docker, or a failed fresh probe (the cached kind stands).
+			if err != nil || c == nil || !slices.Contains(c.capAdd, "SYS_ADMIN") {
+				t.Fatalf("ensure = %v, container %+v", err, c)
+			}
+		})
+	}
+}

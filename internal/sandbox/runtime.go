@@ -24,6 +24,17 @@ type RuntimeInfo struct {
 	// /version fallback, or by an explicit RATCHET_CONTAINER_RUNTIME), not
 	// merely assumed to be Docker after both probes failed.
 	KindKnown bool
+	// ProbedKind is the kind a probe (GET /info, GET /version, or the last
+	// successful one) identified, before any RATCHET_CONTAINER_RUNTIME
+	// override; "" when no probe has identified the engine.
+	ProbedKind string
+}
+
+// PodmanIdentified reports whether the engine is positively Podman: probed
+// as Podman (which RATCHET_CONTAINER_RUNTIME=docker does not override for
+// encrypted Pods), or declared Podman by RATCHET_CONTAINER_RUNTIME.
+func (r RuntimeInfo) PodmanIdentified() bool {
+	return strings.EqualFold(r.ProbedKind, "podman") || r.IsPodman()
 }
 
 // DefaultDockerRuntimeInfo returns safe defaults used when GET /info is
@@ -57,16 +68,26 @@ func (r RuntimeInfo) IsPodman() bool {
 // identified, is left alone).
 // Docker behind a socket proxy that blocks GET /info is still identified by
 // GET /version (allowed by default in tecnativa/docker-socket-proxy); an
-// operator whose proxy blocks both can set RATCHET_CONTAINER_RUNTIME=docker.
+// operator whose proxy blocks both can set RATCHET_CONTAINER_RUNTIME=docker,
+// which counts only while no probe has identified the engine: a probe that
+// says Podman wins over it.
 func (r RuntimeInfo) EncryptedPodsUnavailableReason() string {
-	if r.IsPodman() {
-		return "Encrypted Pods are not available on Podman yet: Podman would grant the bot the SYS_ADMIN capability the encrypted mount needs. Use Docker for encrypted Pods."
+	if r.PodmanIdentified() {
+		msg := podmanEncryptedRefusal
+		if !r.IsPodman() {
+			// RATCHET_CONTAINER_RUNTIME=docker, but the engine says Podman.
+			msg += " (The engine identifies itself as Podman; RATCHET_CONTAINER_RUNTIME=docker does not change that.)"
+		}
+		return msg
 	}
 	if !r.KindKnown {
 		return "Encrypted Pods are unavailable: Ratchet could not identify the container engine (GET /info and GET /version failed), and it might be Podman. If it is Docker, set RATCHET_CONTAINER_RUNTIME=docker."
 	}
 	return ""
 }
+
+// podmanEncryptedRefusal is the refusal for an engine identified as Podman.
+const podmanEncryptedRefusal = "Encrypted Pods are not available on Podman yet: Podman would grant the bot the SYS_ADMIN capability the encrypted mount needs. Use Docker for encrypted Pods."
 
 // UseInit reports whether HostConfig.Init should be requested on container
 // create. Ratchet's sandbox image already runs tini as PID 1, and Podman's

@@ -95,6 +95,9 @@ type SandboxManager struct {
 	// RATCHET_CONTAINER_RUNTIME override), kept when a later probe fails.
 	rtLastKind     string
 	podmanWarnOnce sync.Once
+	// overrideWarnOnce logs once that RATCHET_CONTAINER_RUNTIME=docker
+	// disagrees with a probe that identified Podman.
+	overrideWarnOnce sync.Once
 
 	quotaMu         sync.RWMutex
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
@@ -178,11 +181,21 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	}
 	m.rtMu.Unlock()
 
+	if info.KindKnown {
+		info.ProbedKind = info.Kind
+	}
 	switch strings.ToLower(strings.TrimSpace(m.cfg.ContainerRuntime)) {
 	case "podman":
 		info.Kind = "podman"
 		info.KindKnown = true
 	case "docker":
+		if info.ProbedKind == "podman" {
+			// The override still shapes the container profile, but encrypted
+			// Pods go by the probe (PodmanIdentified).
+			m.overrideWarnOnce.Do(func() {
+				log.Printf("ratchet [WARN] RATCHET_CONTAINER_RUNTIME=docker, but the container engine at %s identifies itself as Podman; encrypted Pods stay refused (backlog #102)", m.cfg.DockerHost)
+			})
+		}
 		info.Kind = "docker"
 		info.KindKnown = true
 	}
@@ -223,6 +236,16 @@ type encryptedPodsUnavailableError struct{ reason string }
 func (e *encryptedPodsUnavailableError) Error() string { return e.reason }
 
 func (e *encryptedPodsUnavailableError) Unwrap() error { return model.ErrEncryptedPodsUnavailable }
+
+// freshProbeSaysPodman asks GET /version, bypassing the RuntimeInfo cache,
+// and reports whether it positively identifies Podman. A failed probe says
+// nothing (the cached identification stands).
+func (m *SandboxManager) freshProbeSaysPodman(ctx context.Context) bool {
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runtimeProbeTimeout)
+	defer cancel()
+	kind, err := m.docker.ProbeRuntimeKind(pctx)
+	return err == nil && kind == "podman"
+}
 
 // fireEncryptedRefusalLocked reports an encrypted Pod's boot refusal in its
 // VM status. Caller must hold ps.mu.
@@ -448,7 +471,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// Podman) is refused new containers below, but a container already up,
 	// created while the engine was identified, is left running.
 	if pod.Encrypted {
-		if rt := m.RuntimeInfo(ctx); rt.IsPodman() {
+		if rt := m.RuntimeInfo(ctx); rt.PodmanIdentified() {
 			uerr := &encryptedPodsUnavailableError{reason: rt.EncryptedPodsUnavailableReason()}
 			m.teardownPodContainersLocked(ctx, ps, pod)
 			m.fireEncryptedRefusalLocked(pod, uerr)
@@ -636,11 +659,19 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	var devices []DeviceMapping
 	workDir := workspaceDir
 	if pod.Encrypted {
-		// Checked at the top of ensureLocked; never create a SYS_ADMIN
-		// container on an engine that would grant it to uid 1000.
-		if reason := rt.EncryptedPodsUnavailableReason(); reason != "" {
+		// Checked above; never create a SYS_ADMIN container on an engine
+		// that would grant it to uid 1000. The cached kind is checked
+		// again, and the engine asked afresh (one GET /version per
+		// encrypted boot): a probe that says Podman refuses it.
+		reason := rt.EncryptedPodsUnavailableReason()
+		if reason == "" && m.freshProbeSaysPodman(ctx) {
+			reason = podmanEncryptedRefusal
+		}
+		if reason != "" {
+			uerr := &encryptedPodsUnavailableError{reason: reason}
 			m.teardownPodContainersLocked(ctx, ps, pod)
-			return "", &encryptedPodsUnavailableError{reason: reason}
+			m.fireEncryptedRefusalLocked(pod, uerr)
+			return "", uerr
 		}
 		binds = []string{vol + ":" + cipherDir}
 		devices = []DeviceMapping{{
