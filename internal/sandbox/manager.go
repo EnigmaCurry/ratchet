@@ -278,8 +278,11 @@ type podState struct {
 	// failed its own hardening check once (warnHardeningMismatchLocked).
 	hardeningWarned bool
 
-	// monitoring is set while a monitorPod pass runs for this Pod.
+	// monitoring, reaping and statting are set while a monitorPod, reapPod
+	// or statsPod pass runs for this Pod (startPodPasses).
 	monitoring atomic.Bool
+	reaping    atomic.Bool
+	statting   atomic.Bool
 
 	// detachGen counts DetachEncryptedWorkspace calls, made without ps.mu:
 	// a boot that read the DEK before one undoes its own mount.
@@ -4554,6 +4557,21 @@ func (m *SandboxManager) StartReaper(ctx context.Context) {
 	})
 }
 
+// Per-Pod bounds of the reap and stats passes (variables so tests can
+// shorten them).
+var (
+	// reapProbeTimeout bounds one reapPod pass's probes (top, inspect).
+	reapProbeTimeout = 10 * time.Second
+	// reapRemoveTimeout bounds one reapPod pass's removals.
+	reapRemoveTimeout = 2 * time.Minute
+	// statsPodTimeout bounds one statsPod pass's engine calls.
+	statsPodTimeout = 10 * time.Second
+)
+
+// reaperLoop runs the reap and stats passes. Like monitorLoop, each tick
+// starts a pass per Pod not already in one of that kind (startPodPasses)
+// without waiting, so a Pod whose engine calls are slow or stuck delays no
+// other Pod's reaping or stats; each pass also bounds its own engine calls.
 func (m *SandboxManager) reaperLoop(ctx context.Context) {
 	reapInterval := time.Duration(m.cfg.ReaperIntervalS) * time.Second
 	if reapInterval <= 0 {
@@ -4568,40 +4586,35 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-reapT.C:
-			m.reapPass(ctx)
+			m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
 		case <-statsT.C:
-			m.statsPass(ctx)
+			m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.statting }, m.statsPod)
 		}
 	}
 }
 
 // statsPass samples live container stats for known pods and broadcasts
-// pod_vm_status every 2 seconds while a Pod is active or idle_grace.
+// pod_vm_status every 2 seconds while a Pod is active or idle_grace: one
+// statsPod per Pod, concurrently; it waits for the passes it started.
 func (m *SandboxManager) statsPass(ctx context.Context) {
-	m.mu.Lock()
-	states := make([]*podState, 0, len(m.pods))
-	for _, ps := range m.pods {
-		states = append(states, ps)
-	}
-	m.mu.Unlock()
+	m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.statting }, m.statsPod).Wait()
+}
 
-	for _, ps := range states {
-		pctx, unlock := ps.lock(ctx)
-		if ps.containerID == "" && ps.activeTurns == 0 {
-			unlock()
-			continue
-		}
-		pod := ps.pod
-		cid := ps.containerID
-		if cid != "" {
-			if insp, err := m.docker.InspectContainer(pctx, cid); err == nil && insp.State.Running {
-				st := m.buildRunningStatusLocked(pctx, ps, pod, insp.ID, insp.Config.Image, true)
-				unlock()
-				m.fireVMStatus(st)
-				continue
-			}
-		}
-		unlock()
+// statsPod samples ps's container stats and fires its status. Its engine
+// calls share one deadline (statsPodTimeout) and the lock is the abortable
+// one (a reset cancels them). The status is fired under ps.mu, as the reap
+// and reset statuses are, so a sample taken before a reap can never be
+// published after the reap's "reaped" status.
+func (m *SandboxManager) statsPod(ctx context.Context, ps *podState) {
+	pctx, unlock := ps.lock(ctx)
+	defer unlock()
+	if ps.containerID == "" {
+		return
+	}
+	sctx, cancel := context.WithTimeout(pctx, statsPodTimeout)
+	defer cancel()
+	if insp, err := m.docker.InspectContainer(sctx, ps.containerID); err == nil && insp.State.Running {
+		m.fireVMStatus(m.buildRunningStatusLocked(sctx, ps, ps.pod, insp.ID, insp.Config.Image, true))
 	}
 }
 
@@ -4629,10 +4642,17 @@ func (m *SandboxManager) monitorPass(ctx context.Context) {
 }
 
 // startMonitorPasses starts monitorPod for every known Pod not already in a
-// pass (ps.monitoring), each in its own goroutine: one Pod never runs two
-// passes at once, and the number of passes in flight is at most the number
-// of Pods.
+// monitor pass (ps.monitoring).
 func (m *SandboxManager) startMonitorPasses(ctx context.Context) *sync.WaitGroup {
+	return m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.monitoring }, m.monitorPod)
+}
+
+// startPodPasses runs pass for every known Pod whose flag (one per kind of
+// pass) is not already set, each in its own goroutine that holds the flag
+// while it runs: one Pod never runs two passes of a kind at once, and the
+// passes in flight are at most the number of Pods. It returns at once; the
+// WaitGroup counts the passes it started.
+func (m *SandboxManager) startPodPasses(ctx context.Context, flag func(*podState) *atomic.Bool, pass func(context.Context, *podState)) *sync.WaitGroup {
 	m.mu.Lock()
 	states := make([]*podState, 0, len(m.pods))
 	for _, ps := range m.pods {
@@ -4642,14 +4662,15 @@ func (m *SandboxManager) startMonitorPasses(ctx context.Context) *sync.WaitGroup
 
 	var wg sync.WaitGroup
 	for _, ps := range states {
-		if !ps.monitoring.CompareAndSwap(false, true) {
+		f := flag(ps)
+		if !f.CompareAndSwap(false, true) {
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer ps.monitoring.Store(false)
-			m.monitorPod(ctx, ps)
+			defer f.Store(false)
+			pass(ctx, ps)
 		}()
 	}
 	return &wg
@@ -4770,42 +4791,45 @@ func (m *SandboxManager) monitorPod(ctx context.Context, ps *podState) {
 	}
 }
 
-// reapPass evaluates each known pod and reaps idle containers.
+// reapPass evaluates each known pod and reaps idle containers: one reapPod
+// per Pod, concurrently; it waits for the passes it started.
 func (m *SandboxManager) reapPass(ctx context.Context) {
-	m.mu.Lock()
-	states := make([]*podState, 0, len(m.pods))
-	for _, ps := range m.pods {
-		states = append(states, ps)
-	}
-	m.mu.Unlock()
-
-	for _, ps := range states {
-		m.reapPod(ctx, ps)
-	}
+	m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod).Wait()
 }
 
+// reapPod reaps ps's container when it is dead or idle past its grace. It
+// holds ps.mu (the abortable lock) throughout, so it never races a boot or
+// a reset. Its probes (top, inspect) share a reapProbeTimeout deadline and
+// end when a reset aborts the holder: a probe that fails that way reaps
+// nothing (only a container the engine reports gone, stopped or idle is
+// reaped). The removals, once decided, run on the caller's ctx bounded by
+// reapRemoveTimeout, so a reset waiting for ps.mu does not cut them short.
 func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	pctx, unlock := ps.lock(ctx)
+	defer unlock()
+	rctx, rcancel := context.WithTimeout(ctx, reapRemoveTimeout)
+	defer rcancel()
 	if ps.containerID == "" {
 		if ps.fwContainerID != "" {
-			m.removePodFirewallLocked(ctx, ps, ps.pod)
+			m.removePodFirewallLocked(rctx, ps, ps.pod)
 		}
 		return
 	}
+	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
+	defer pcancel()
 	cid := ps.containerID
-	top, err := m.docker.ContainerTop(ctx, cid)
+	top, err := m.docker.ContainerTop(probe, cid)
 	if err != nil {
 		dead := errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict)
 		if !dead {
-			if insp, ierr := m.docker.InspectContainer(ctx, cid); errors.Is(ierr, ErrNotFound) || (ierr == nil && !insp.State.Running) {
+			if insp, ierr := m.docker.InspectContainer(probe, cid); errors.Is(ierr, ErrNotFound) || (ierr == nil && !insp.State.Running) {
 				dead = true
 			}
 		}
 		if dead {
-			m.removePodContainersLocked(ctx, ps, ps.pod, cid)
+			m.removePodContainersLocked(rctx, ps, ps.pod, cid)
 			ps.containerID = ""
-			m.removePodFirewallLocked(ctx, ps, ps.pod)
+			m.removePodFirewallLocked(rctx, ps, ps.pod)
 			m.clearRunningPod(ps.pod)
 			ps.idleSince = nil
 			resetStatsLocked(ps)
@@ -4828,9 +4852,9 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 		dur = time.Duration(m.cfg.DefaultIdleReapS) * time.Second
 	}
 	if time.Since(*ps.idleSince) >= dur {
-		m.removePodContainersLocked(ctx, ps, ps.pod, cid)
+		m.removePodContainersLocked(rctx, ps, ps.pod, cid)
 		ps.containerID = ""
-		m.removePodFirewallLocked(ctx, ps, ps.pod)
+		m.removePodFirewallLocked(rctx, ps, ps.pod)
 		m.clearRunningPod(ps.pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)

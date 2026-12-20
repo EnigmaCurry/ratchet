@@ -120,6 +120,9 @@ type fakeDocker struct {
 	// it (a real daemon passes those bytes to the process unchanged) and a writer
 	// that frames stdout, and returns false to decline the exec.
 	streamHandler func(cfg ExecConfig, stdin io.Reader, stdout io.Writer) bool
+	// topHook and statsHook, when set, run (without f.mu) at the start of a
+	// container top or stats request, with the container's name.
+	topHook, statsHook func(name string)
 
 	statsCPUTotal  uint64
 	statsCPUSys    uint64
@@ -940,6 +943,7 @@ func (f *fakeDocker) handleContainerStart(w http.ResponseWriter, _ *http.Request
 }
 
 func (f *fakeDocker) handleContainerTop(w http.ResponseWriter, _ *http.Request, name string) {
+	f.runNameHook(name, func() func(string) { return f.topHook })
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := f.lookup(name)
@@ -964,7 +968,22 @@ func (f *fakeDocker) handleContainerTop(w http.ResponseWriter, _ *http.Request, 
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// runNameHook runs the hook get returns (read under f.mu) with the name of
+// the container name or id refers to, without f.mu.
+func (f *fakeDocker) runNameHook(name string, get func() func(string)) {
+	f.mu.Lock()
+	hook := get()
+	if c := f.lookup(name); c != nil {
+		name = c.name
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+}
+
 func (f *fakeDocker) handleContainerStats(w http.ResponseWriter, _ *http.Request, name string) {
+	f.runNameHook(name, func() func(string) { return f.statsHook })
 	f.mu.Lock()
 	c := f.lookup(name)
 	total, sys, cores := f.statsCPUTotal, f.statsCPUSys, f.statsOnlineCPU
