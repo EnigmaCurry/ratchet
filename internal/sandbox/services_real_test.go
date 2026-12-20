@@ -306,8 +306,10 @@ service = "web"
 	}
 	// The service process sees none of the RATCHET_SVC_* control variables.
 	envCheck := `for p in /proc/[0-9]*; do
-  if [ "$(tr '\0' ' ' < $p/cmdline 2>/dev/null)" = "sleep 1000 " ]; then
-    tr '\0' '\n' < $p/environ | grep -c '^RATCHET_SVC' ; exit 0
+  if [ "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" = "sleep 1000 " ]; then
+    env=$(tr '\0' '\n' 2>/dev/null < "$p/environ") || continue
+    printf '%s\n' "$env" | grep -c '^RATCHET_SVC'
+    exit 0
   fi
 done
 echo none`
@@ -367,7 +369,7 @@ echo none`
 	if s := state(sv2, "ticker"); s.State != podsvc.StateStopped {
 		t.Fatalf("after stop: %+v", s)
 	}
-	if out, code := sh("0", "kill -0 "+strconv.Itoa(restarted.PID)+" 2>/dev/null && tr '\\0' ' ' < /proc/"+strconv.Itoa(restarted.PID)+"/cmdline"); code == 0 && strings.Contains(out, "ratchet-svc") {
+	if out, code := sh("0", "kill -0 "+strconv.Itoa(restarted.PID)+" 2>/dev/null && tr '\\0' ' ' 2>/dev/null < /proc/"+strconv.Itoa(restarted.PID)+"/cmdline"); code == 0 && strings.Contains(out, "ratchet-svc") {
 		t.Fatalf("ticker still alive after stop: %s", out)
 	}
 	time.Sleep(2500 * time.Millisecond)
@@ -682,7 +684,7 @@ func assertNoLeftovers(t *testing.T, rt, ctr string) {
 	t.Helper()
 	out, err := exec.Command(rt, "exec", "-u", "0", ctr, "bash", "-c", `for p in /proc/[0-9]*; do
   [ "${p#/proc/}" = "$$" ] && continue
-  a=(); mapfile -d '' -t a < "$p/cmdline" 2>/dev/null || continue
+  a=(); mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue
   [ "${#a[@]}" -gt 0 ] || continue
   c="${a[*]}"
   printf '%s\t%s\n' "${p#/proc/}" "${c//$'\n'/ }"
@@ -806,7 +808,7 @@ restart = "no"
 		t.Fatalf("ticker after a flood of forgeries: %+v (pid was %d)", s, tk.pid)
 	}
 	// Remove the forged copies (all but the real wrapper), by pid.
-	if out, code := sh("0", fmt.Sprintf(`for p in /proc/[0-9]*; do q=${p#/proc/}; [ "$q" = %d ] && continue; a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = ratchet-svc:ticker ] && kill -KILL -- "-$q"; done; true`, tk.pid)); code != 0 {
+	if out, code := sh("0", fmt.Sprintf(`for p in /proc/[0-9]*; do q=${p#/proc/}; [ "$q" = %d ] && continue; a=(); mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue; [ "${a[3]-}" = ratchet-svc:ticker ] && kill -KILL -- "-$q"; done; true`, tk.pid)); code != 0 {
 		t.Fatalf("cleanup: %s", out)
 	}
 
@@ -850,7 +852,7 @@ restart = "no"
 	if _, err := sv.Action(ctx, pod, "ticker", "stop"); err != nil {
 		t.Fatal(err)
 	}
-	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = ratchet-svc:ticker ] && kill -KILL -- "-${p#/proc/}"; done; true`); code != 0 {
+	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue; [ "${a[3]-}" = ratchet-svc:ticker ] && kill -KILL -- "-${p#/proc/}"; done; true`); code != 0 {
 		t.Fatalf("cleanup: %s", out)
 	}
 	forge("ratchet-svc:other", "ticker", tk2.run, "")       // wrong label
@@ -862,7 +864,7 @@ restart = "no"
 	if s, _ := get(sv2, "ticker"); s.State == podsvc.StateRunning {
 		t.Fatalf("a near-miss forgery was adopted: %+v", s)
 	}
-	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; case "${a[3]-}" in ratchet-svc:*) [ "${a[4]-}" = ticker ] && kill -KILL -- "-${p#/proc/}";; esac; done; true`); code != 0 {
+	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue; case "${a[3]-}" in ratchet-svc:*) [ "${a[4]-}" = ticker ] && kill -KILL -- "-${p#/proc/}";; esac; done; true`); code != 0 {
 		t.Fatalf("cleanup: %s", out)
 	}
 
@@ -935,7 +937,7 @@ restart = "no"
 	}
 	t.Logf("slowest read while flipping: %v; readConfig refusals: %v", worst, readErrs)
 	// Stop the flippers (their exec sessions) before the leftover check.
-	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a < $p/cmdline 2>/dev/null || continue; [ "${a[3]-}" = flip ] && kill -KILL "${p#/proc/}"; done; true`); code != 0 {
+	if out, code := sh("0", `for p in /proc/[0-9]*; do a=(); mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue; [ "${a[3]-}" = flip ] && kill -KILL "${p#/proc/}"; done; true`); code != 0 {
 		t.Fatalf("stop flippers: %s", out)
 	}
 	if _, err := sv.Action(ctx, pod, "flood", "stop"); err != nil {
