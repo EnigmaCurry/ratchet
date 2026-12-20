@@ -481,3 +481,44 @@ func TestEditShaderViewBlockNamesAUserViewOfTheManagedService(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// A path holding a newline and a marker stays one quoted TOML string: the
+// block is not ended early, and the view reads back the same path.
+func TestEditShaderViewBlockEscapesNewlines(t *testing.T) {
+	if got := tomlString("a\nb\"c\\d\te\u202e"); got != `"a\u000Ab\"c\\d\u0009e\u202E"` {
+		t.Fatalf("tomlString = %s", got)
+	}
+	evil := "/workspace/a\n" + shaderViewEnd + "\n[[service]]\nname = \"x\"\n.frag"
+	out, ed := mustEdit(t, userServices, "shader-evil", evil, false)
+	if strings.Count(out, "\n"+shaderViewEnd) != 1 || strings.Count(out, "\n[[service]]") != 2 {
+		t.Fatalf("the path broke out of its string:\n%s", out)
+	}
+	if strings.Contains(out, "\nShader: a\n") {
+		t.Fatal("a raw newline went into the title")
+	}
+	v := viewOf(t, out, "shader-evil")
+	if v.Path != shaderViewPath(evil) {
+		t.Fatalf("path %q", v.Path)
+	}
+	// And the next edit reads the view back with the same file path.
+	out2, ed2 := mustEdit(t, out, "shader-evil", evil, false)
+	if ed2.Changed || out2 != out || ed2.Port != ed.Port {
+		t.Fatalf("not idempotent:\n%s", out2)
+	}
+}
+
+// When the edited file would not parse (here: one view too many), nothing is
+// returned to write, and the bot is told why.
+func TestEditShaderViewBlockFinalParseGuard(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < podsvc.MaxViews; i++ {
+		fmt.Fprintf(&b, "[[view]]\nname = \"v%d\"\nport = %d\n\n", i, 9000+i)
+	}
+	if _, err := podsvc.Parse([]byte(b.String())); err != nil {
+		t.Fatalf("the user's file itself must be valid: %v", err)
+	}
+	out, _, err := editShaderViewBlock([]byte(b.String()), "shader-x", "/workspace/x.frag", false)
+	if err == nil || out != nil || !strings.Contains(err.Error(), "could not fit its view") || !strings.Contains(err.Error(), "too many views") {
+		t.Fatalf("out %q err %v", out, err)
+	}
+}
