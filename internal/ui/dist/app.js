@@ -14028,15 +14028,18 @@ function openPodModal(existing, opts = {}) {
   const autoLockHoursVal = p.auto_lock_seconds > 0 ? Number((p.auto_lock_seconds / 3600).toFixed(2)) : defaultAutoLockHours;
   const lockedNow = isPodLocked(p);
   const vaultReady = Boolean(me.has_unlock_factors);
+  // Set when the container host refuses encrypted Pods (SELinux, backlog #103).
+  const encUnavailable = String(me.encrypted_pods_unavailable || "");
 
   const encryptionSection = isNew
     ? `
       <div class="vault-pod-box">
         <label class="toggle">
-          <input type="checkbox" name="encrypted" id="pod-encrypted-cb">
+          <input type="checkbox" name="encrypted" id="pod-encrypted-cb" ${encUnavailable ? "disabled" : ""}>
           <span class="track"></span>
           <span class="label">${POD_LOCKED_EMOJI} Encrypt workspace volume (zero-knowledge gocryptfs)</span>
         </label>
+        ${encUnavailable ? `<div class="vault-warn-inline" data-encrypted-unavailable="1" style="margin-top:6px"><span>⚠ ${esc(encUnavailable)}</span></div>` : ""}
         <div class="small muted" style="margin:4px 0 0 2px">
           Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Auto-locks when the FIDO auth timeout expires (12h default) and on every Ratchet restart. Incoming webhooks are disabled on encrypted Pods.
         </div>

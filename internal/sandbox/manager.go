@@ -103,6 +103,13 @@ type SandboxManager struct {
 	derivedPurged bool
 	derivedBuilt  map[string]bool
 
+	// selinuxMu guards the last SELinux probe of the engine host
+	// (encrypted_selinux.go).
+	selinuxMu      sync.Mutex
+	selinuxAt      time.Time
+	selinuxEnabled bool
+	selinuxErr     error
+
 	quotaMu         sync.RWMutex
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
 	runningMu       sync.Mutex
@@ -214,6 +221,20 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 		})
 	}
 	return info
+}
+
+// refuseEncryptedBootLocked removes an encrypted Pod's containers (helper
+// first) and firewall sidecar, leaving its volume alone, and reports the
+// refusal in its VM status. Caller must hold ps.mu.
+func (m *SandboxManager) refuseEncryptedBootLocked(ctx context.Context, ps *podState, pod model.Pod, uerr error) {
+	m.stopCryptHelperLocked(ctx, pod)
+	m.removePodContainersLocked(ctx, ps, pod)
+	ps.containerID = ""
+	m.removePodFirewallLocked(ctx, ps, pod)
+	m.clearRunningPod(pod)
+	ps.idleSince = nil
+	resetStatsLocked(ps)
+	m.fireBootErrorLocked(pod, uerr)
 }
 
 // fireBootErrorLocked reports why a Pod could not boot (e.g. its encrypted
@@ -436,6 +457,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		return "", model.ErrPodImageNotApproved
 	}
 
+	// An encrypted Pod on a host known to have SELinux enabled is refused
+	// (and any container of it left from before is removed) before its DEK
+	// is read.
+	if pod.Encrypted && m.selinuxKnownEnabled() {
+		uerr := &encryptedPodsUnavailableError{reason: selinuxEncryptedRefusal}
+		m.refuseEncryptedBootLocked(ctx, ps, pod, uerr)
+		return "", uerr
+	}
+
 	var dek []byte
 	// Read before the DEK: a DetachEncryptedWorkspace (a lock) after this
 	// point makes the boot below undo its mount.
@@ -613,6 +643,17 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		ps.containerID = ""
 		m.removePodFirewallLocked(ctx, ps, pod)
 		m.clearRunningPod(pod)
+	}
+
+	// No new encrypted Pod container on an SELinux host, or on one that
+	// could not be checked (the engine is asked afresh, one probe per
+	// encrypted boot). A running one is reused above even when the probe
+	// fails; one known to be on an SELinux host is refused before its DEK.
+	if pod.Encrypted {
+		if uerr := m.EncryptedPodsAvailable(ctx); uerr != nil {
+			m.refuseEncryptedBootLocked(ctx, ps, pod, uerr)
+			return "", uerr
+		}
 	}
 
 	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas

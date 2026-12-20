@@ -68,14 +68,15 @@ func TestPodContainerHardeningProfiles(t *testing.T) {
 	if old := "v1:caps=CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID,SYS_ADMIN"; enc.Label == old {
 		t.Error("encrypted label unchanged from the in-Pod mount profile")
 	}
-	// SELinux hosts (untested stop-gap): label=disable on the encrypted Pod
-	// only.
-	sel := RuntimeInfo{Kind: "podman", SELinux: true}
-	if h := podContainerHardening(sel, true); !slices.Contains(h.SecurityOpt, "label=disable") || !slices.Contains(h.SecurityOpt, "no-new-privileges") || !strings.HasSuffix(h.Label, ":nolabel") {
-		t.Errorf("selinux encrypted = %+v", h)
-	}
-	if h := podContainerHardening(sel, false); slices.Contains(h.SecurityOpt, "label=disable") {
-		t.Errorf("selinux unencrypted = %+v", h)
+	// No Pod ever gets label=disable (spc_t, unconfined), not even on an
+	// SELinux host: encrypted Pods are refused there instead.
+	for _, kind := range []string{"podman", "docker"} {
+		sel := RuntimeInfo{Kind: kind, SELinux: true, ServerVersion: "28.1.1"}
+		for _, encrypted := range []bool{true, false} {
+			if h := podContainerHardening(sel, encrypted); slices.Contains(h.SecurityOpt, "label=disable") || strings.Contains(h.Label, "nolabel") {
+				t.Errorf("%s selinux encrypted=%v = %+v", kind, encrypted, h)
+			}
+		}
 	}
 }
 

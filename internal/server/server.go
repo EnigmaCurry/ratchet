@@ -390,6 +390,25 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// encryptedPodsSandbox is the slice of SandboxManager that says whether
+// encrypted Pods may be created or unlocked on its container host (not on
+// one with SELinux enabled). *sandbox.SandboxManager implements it;
+// s.deps.Sandbox is type-asserted to it.
+type encryptedPodsSandbox interface {
+	EncryptedPodsAvailable(ctx context.Context) error
+	EncryptedPodsStatus(ctx context.Context) error
+}
+
+// encryptedPodsAvailable asks the sandbox afresh and returns nil when a new
+// encrypted Pod may be created or unlocked, else an error (wrapping
+// model.ErrEncryptedPodsUnavailable) whose message is the reason.
+func (s *Server) encryptedPodsAvailable(ctx context.Context) error {
+	if sb, ok := s.deps.Sandbox.(encryptedPodsSandbox); ok && sb != nil {
+		return sb.EncryptedPodsAvailable(ctx)
+	}
+	return nil
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sttEnabled := s.deps.Transcriber != nil && s.deps.Transcriber.Enabled()
 	ttsEnabled := s.deps.TTS != nil && s.deps.TTS.Enabled()
@@ -444,6 +463,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		PreviewEnabled:         s.preview != nil,
 		PodPreviewEnabled:      s.preview != nil,
 		PodPreviewCDPEnabled:   s.previewCDPEnabled(),
+	}
+	if sb, ok := s.deps.Sandbox.(encryptedPodsSandbox); ok && sb != nil {
+		if err := sb.EncryptedPodsStatus(r.Context()); err != nil {
+			resp.EncryptedPodsUnavailable = err.Error()
+		}
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -1330,6 +1354,10 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 
 	var initialDEK []byte
 	if req.Encrypted {
+		if err := s.encryptedPodsAvailable(r.Context()); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if s.deps.Vault == nil {
 			writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
 			return
@@ -4622,6 +4650,10 @@ func isNotFoundError(err error) bool {
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, model.ErrPodLocked) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		return
+	}
+	if errors.Is(err, model.ErrEncryptedPodsUnavailable) {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {

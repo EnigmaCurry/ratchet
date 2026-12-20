@@ -92,11 +92,10 @@ func podKeptCaps() []string {
 // An encrypted Pod has exactly this profile too (backlog #103): its
 // workspace is a gocryptfs mount the crypt helper puts into the Pod's mount
 // namespace. Its label carries ":encext" (and its own version) so a
-// container made with the old in-Pod mount profile is recreated. On an
-// SELinux host it also gets label=disable, untested: the FUSE mount made from
-// the helper may carry a label the Pod's confined type cannot use (a
-// stop-gap until a context= mount option is proven on such a host; it
-// costs MAC labelling only, not capabilities).
+// container made with the old in-Pod mount profile is recreated. It never
+// gets label=disable (which would run it as spc_t, with no SELinux
+// confinement at all): encrypted Pods are refused on SELinux hosts instead
+// (encrypted_selinux.go), until a context= mount option is tested on one.
 func podContainerHardening(rt RuntimeInfo, encrypted bool) podHardening {
 	kept := podKeptCaps()
 	var h podHardening
@@ -117,10 +116,6 @@ func podContainerHardening(rt RuntimeInfo, encrypted bool) podHardening {
 	}
 	if encrypted {
 		label += ":encext"
-		if rt.SELinux {
-			h.SecurityOpt = append(h.SecurityOpt, "label=disable")
-			label += ":nolabel"
-		}
 	}
 	h.Label = label
 	return h

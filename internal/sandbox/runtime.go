@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -207,4 +208,84 @@ func (c *DockerClient) ProbeRuntimeKind(ctx context.Context) (string, error) {
 		return "", errors.New("sandbox: GET /version named no engine version")
 	}
 	return "docker", nil
+}
+
+// ProbeSELinux asks the engine, afresh, whether its host has SELinux
+// enabled: Docker's GET /info lists "name=selinux" in SecurityOptions, and
+// Podman's GET /libpod/info says host.security.selinuxEnabled (asked when
+// /info names Podman by its headers, when podman is set, or when /info
+// fails). An error means neither answered, so it is not known.
+func (c *DockerClient) ProbeSELinux(ctx context.Context, podman bool) (bool, error) {
+	var (
+		enabled bool
+		infoErr error
+	)
+	resp, raw, err := c.getRaw(ctx, "/info")
+	if err != nil {
+		infoErr = err
+	} else {
+		var payload struct {
+			SecurityOptions []string `json:"SecurityOptions"`
+		}
+		if jerr := json.Unmarshal(raw, &payload); jerr != nil {
+			infoErr = jerr
+		} else {
+			for _, opt := range payload.SecurityOptions {
+				for _, kv := range strings.Split(opt, ",") {
+					if strings.EqualFold(strings.TrimSpace(kv), "name=selinux") {
+						enabled = true
+					}
+				}
+			}
+			podman = podman || podmanHeaders(resp.Header)
+		}
+	}
+	if enabled || (infoErr == nil && !podman) {
+		return enabled, nil
+	}
+	_, raw, err = c.getRaw(ctx, "/v4.0.0/libpod/info")
+	if err != nil {
+		if infoErr == nil {
+			// Podman whose libpod API is blocked: its compatible /info
+			// still lists name=selinux when SELinux is enabled.
+			return false, nil
+		}
+		return false, fmt.Errorf("GET /info: %v; GET /libpod/info: %w", infoErr, err)
+	}
+	var lp struct {
+		Host struct {
+			Security struct {
+				SELinuxEnabled *bool `json:"selinuxEnabled"`
+			} `json:"security"`
+		} `json:"host"`
+	}
+	if jerr := json.Unmarshal(raw, &lp); jerr != nil || lp.Host.Security.SELinuxEnabled == nil {
+		if infoErr == nil {
+			return false, nil
+		}
+		return false, fmt.Errorf("GET /info: %v; GET /libpod/info named no SELinux state", infoErr)
+	}
+	return *lp.Host.Security.SELinuxEnabled, nil
+}
+
+// getRaw GETs path and returns the response (body closed) and up to 1 MiB of
+// its body, or an error for a transport failure or a non-2xx status.
+func (c *DockerClient) getRaw(ctx context.Context, path string) (*http.Response, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(path, nil), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil, &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
+	}
+	return resp, raw, nil
 }

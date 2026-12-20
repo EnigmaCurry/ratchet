@@ -42,6 +42,9 @@ type MeResponse struct {
 	PreviewEnabled         bool    `json:"preview_enabled"`         // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
 	PodPreviewEnabled      bool    `json:"pod_preview_enabled"`     // Native <iframe> & standalone tab preview enabled (RATCHET_PREVIEW_DOMAIN)
 	PodPreviewCDPEnabled   bool    `json:"pod_preview_cdp_enabled"` // Live Headless Chrome CDP preview enabled
+	// EncryptedPodsUnavailable, when set, is why new encrypted Pods cannot be
+	// created on this container host (SELinux); empty when they can.
+	EncryptedPodsUnavailable string `json:"encrypted_pods_unavailable,omitempty"`
 }
 
 // APIConfig is returned by GET /api/config to advertise server capabilities.

@@ -32,6 +32,9 @@ services:
       LOG_LEVEL: "warning"
       CONTAINERS: "1"
       EXEC: "1"
+      # GET /info: engine identity and SELinux check (encrypted Pods are
+      # refused when the host cannot be checked).
+      INFO: "1"
       VOLUMES: "1"
       NETWORKS: "1"
       IMAGES: "1"

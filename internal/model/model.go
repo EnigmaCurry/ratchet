@@ -22,6 +22,13 @@ const DefaultAutoLockSeconds = 12 * 3600
 // workspace volume while its key is not unlocked in the Control Plane keyring.
 var ErrPodLocked = errors.New("pod workspace is locked")
 
+// ErrEncryptedPodsUnavailable is returned (wrapped, with the reason) when an
+// encrypted Pod cannot be created, unlocked or booted on this container
+// host: SELinux is enabled there (the crypt helper's FUSE mount is untested
+// under SELinux, and the Pod would otherwise need label=disable, running it
+// unconfined), or the host could not be checked.
+var ErrEncryptedPodsUnavailable = errors.New("encrypted pods are unavailable on this container host")
+
 // ErrPodImageNotApproved is returned when a Pod names a custom sandbox image
 // that no admin has set or approved: the Pod refuses to start until an admin
 // approves the image or the owner resets it to the server default.

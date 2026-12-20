@@ -632,6 +632,10 @@ func (s *Server) handleSSHUnlockFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "pod is not encrypted")
 		return
 	}
+	if err := s.encryptedPodsAvailable(r.Context()); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 
 	var req model.SSHUnlockFinishRequest
 	if err := decodeJSON(r, &req); err != nil {

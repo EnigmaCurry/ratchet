@@ -204,6 +204,13 @@ type fakeDocker struct {
 	// "podman-stripped" as Podman's real body (no marker of its own) with
 	// its headers stripped by a proxy.
 	infoKind string
+	// selinux makes GET /info list "name=selinux" and GET /libpod/info
+	// say selinuxEnabled. libpodInfo: "always" (the default) answers it
+	// whatever infoKind says, "" only when infoKind or versionKind is a
+	// Podman kind, "blocked" never (403). selinuxProbes counts GET /info.
+	selinux       bool
+	libpodInfo    string
+	selinuxProbes int
 }
 
 func newFakeDocker() *fakeDocker {
@@ -221,6 +228,10 @@ func newFakeDocker() *fakeDocker {
 		executable:      map[string]bool{},
 		bootstrapRan:    map[string]bool{},
 		nextPID:         10,
+		// Most tests run with no GET /info; the SELinux probe still gets an
+		// answer (SELinux off) so encrypted Pods boot. Tests of a failed
+		// probe set "blocked".
+		libpodInfo: "always",
 
 		sevenzOutput: []byte("fake-7z-archive"),
 
@@ -274,6 +285,12 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleVersion(w, r)
 	case "info":
 		f.handleInfo(w, r)
+	case "v4.0.0":
+		if len(segs) == 3 && segs[1] == "libpod" && segs[2] == "info" {
+			f.handleLibpodInfo(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -281,21 +298,41 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeDocker) handleInfo(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	kind := f.infoKind
+	kind, selinux := f.infoKind, f.selinux
+	f.selinuxProbes++
 	f.mu.Unlock()
+	sel := ""
+	if selinux {
+		sel = `,"name=selinux"`
+	}
 	switch kind {
 	case "docker":
 		w.Header().Set("Server", "Docker/28.1.1 (linux)")
-		_, _ = io.WriteString(w, `{"ServerVersion":"28.1.1","CgroupVersion":"2","SwapLimit":true,"SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]}`)
+		_, _ = io.WriteString(w, `{"ServerVersion":"28.1.1","CgroupVersion":"2","SwapLimit":true,"SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"`+sel+`]}`)
 	case "podman", "podman-stripped":
 		if kind == "podman" {
 			w.Header().Set("Libpod-API-Version", "6.2.1")
 			w.Header().Set("Server", "Libpod/6.2.1 (linux)")
 		}
+		// Podman's compatible /info does not list name=selinux here: only
+		// /libpod/info says, as host.security.selinuxEnabled.
 		_, _ = io.WriteString(w, `{"ServerVersion":"6.2.1","CgroupVersion":"2","SwapLimit":false,"SecurityOptions":["name=seccomp,profile=default","name=rootless"],"OSType":"linux","OperatingSystem":"arch","Driver":"overlay"}`)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (f *fakeDocker) handleLibpodInfo(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	kind, selinux, mode := f.infoKind, f.selinux, f.libpodInfo
+	f.mu.Unlock()
+	podman := strings.HasPrefix(kind, "podman") || strings.HasPrefix(f.versionKind, "podman")
+	if mode == "blocked" || (mode != "always" && !podman) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Libpod-API-Version", "6.2.1")
+	_, _ = fmt.Fprintf(w, `{"host":{"security":{"rootless":true,"seccompEnabled":true,"selinuxEnabled":%v}}}`, selinux)
 }
 
 func (f *fakeDocker) handleVersion(w http.ResponseWriter, r *http.Request) {

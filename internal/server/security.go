@@ -1040,6 +1040,11 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.encryptedPodsAvailable(r.Context()); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+
 	var req model.UnlockPodRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
