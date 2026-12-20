@@ -7146,6 +7146,27 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   gap: 3px;
   flex: 0 0 auto;
 }
+/* Context usage pie (web/context-pie.js): fills clockwise from 12 o'clock as
+   the bot's context fills; the tick on the rim is the compaction threshold.
+   Amber from 10% of the window before it, red at or past it (the server's
+   exact compact_at, in tokens). */
+.ctx-pie {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  color: var(--text-dim);
+  cursor: help;
+}
+.ctx-pie svg { display: block; overflow: visible; }
+.ctx-pie .ctx-pie-bg { fill: var(--bg-3); stroke: var(--border-strong); stroke-width: 1; }
+.ctx-pie .ctx-pie-fill { fill: currentColor; }
+.ctx-pie .ctx-pie-tick { stroke: var(--text-faint); stroke-width: 1.4; stroke-linecap: round; }
+.ctx-pie.near { color: var(--amber); }
+.ctx-pie.due { color: var(--red); }
+.header-thread-actions .ctx-pie { margin-right: 2px; }
 .chat-tile-stop {
   padding: 1px 6px;
   font-size: 10.5px;

@@ -166,6 +166,11 @@ type PromptOverhead struct {
 type ContextCompactor interface {
 	EstimateTokens(text string) int
 	ShouldCompact(bot Bot, checkpoint *Checkpoint, recent []Message, systemPrefix string, overhead PromptOverhead) bool
+	// ContextUsage measures the prompt against the window and the automatic
+	// compaction trigger, exactly as ShouldCompact does (for the UI's gauge).
+	ContextUsage(bot Bot, checkpoint *Checkpoint, recent []Message, systemPrefix string, overhead PromptOverhead) ContextUsage
+	// CompactionCheck is ShouldCompact plus the ContextUsage it decided on.
+	CompactionCheck(bot Bot, checkpoint *Checkpoint, recent []Message, systemPrefix string, overhead PromptOverhead) (ContextUsage, bool)
 	Compact(ctx context.Context, pod Pod, bot Bot, systemPrefix string, overhead PromptOverhead) (*Checkpoint, error)
 	CompactNow(ctx context.Context, pod Pod, bot Bot, systemPrefix string) (*Checkpoint, error)
 	BuildPromptMessages(systemPrefix string, checkpoint *Checkpoint, recent []Message) []ChatMessage

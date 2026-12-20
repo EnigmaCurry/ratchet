@@ -523,6 +523,13 @@ func userTurnsSince(checkpoint *model.Checkpoint, recent []model.Message) int {
 	return n
 }
 
+// ContextUsage is contextUsage for the UI's context gauge: the same tokens,
+// window and trigger point (compact_at, in tokens) automatic compaction uses.
+func (c *Compactor) ContextUsage(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) model.ContextUsage {
+	tokens, window, compactAt := c.contextUsage(bot, checkpoint, recent, systemPrefix, overhead)
+	return model.ContextUsage{Tokens: tokens, Window: window, CompactAt: compactAt}
+}
+
 // ShouldCompact reports whether the context is at/above the high watermark
 // and there is enough history to compact. After a checkpoint it waits for
 // minTurnsBetweenCompactions new user turns, but only while the prompt is
@@ -530,18 +537,22 @@ func userTurnsSince(checkpoint *model.Checkpoint, recent []model.Message) int {
 // one more turn from there could overflow the window, since nothing compacts
 // mid-turn.
 func (c *Compactor) ShouldCompact(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) bool {
-	if len(recent) < 4 {
-		return false
+	_, due := c.CompactionCheck(bot, checkpoint, recent, systemPrefix, overhead)
+	return due
+}
+
+// CompactionCheck is ShouldCompact together with the measurement it decided
+// on, so a caller can report exactly what the decision saw (one estimate).
+func (c *Compactor) CompactionCheck(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) (model.ContextUsage, bool) {
+	u := c.ContextUsage(bot, checkpoint, recent, systemPrefix, overhead)
+	if len(recent) < 4 || u.Tokens < u.CompactAt {
+		return u, false
 	}
-	tokens, _, compactAt := c.contextUsage(bot, checkpoint, recent, systemPrefix, overhead)
-	if tokens < compactAt {
-		return false
+	gapBypass := u.CompactAt + (c.promptBudget(bot, overhead)-u.CompactAt)/2
+	if checkpoint != nil && userTurnsSince(checkpoint, recent) < minTurnsBetweenCompactions && u.Tokens < gapBypass {
+		return u, false
 	}
-	gapBypass := compactAt + (c.promptBudget(bot, overhead)-compactAt)/2
-	if checkpoint != nil && userTurnsSince(checkpoint, recent) < minTurnsBetweenCompactions && tokens < gapBypass {
-		return false
-	}
-	return true
+	return u, true
 }
 
 // BuildPromptMessages assembles a KV-cache-stable prompt: static system prefix,

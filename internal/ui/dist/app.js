@@ -68,6 +68,7 @@ import {
 } from "/tile-workspaces.js";
 import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService } from "/podservices.js";
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
+import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -270,6 +271,7 @@ const state = {
   sseClientId: "", // client_id assigned by the server on the SSE "connected" event (presence heartbeat)
   syncingOnResume: false, // true while proactively refreshing state after wake / notification deep link
   streams: new Map(), // botId -> {botId, content, reasoning, seq, hydrated, pendingDeltas} live assistant replies
+  contextUsage: new Map(), // botId -> {tokens, window, compactAt, seq}: the compactor's last measurement (web/context-pie.js)
   closedPods: new Set(),
   logs: [],
   unreadErrors: 0,
@@ -3589,6 +3591,7 @@ function purgeLockedPodClientState(podId) {
     state.threads.delete(botId);
     // Wipe in-flight token/reasoning buffers.
     state.streams.delete(botId);
+    state.contextUsage.delete(botId);
     // No stale "Thinking" badge while locked.
     const prevState = state.botStates.get(botId);
     state.botStates.set(botId, {
@@ -7926,6 +7929,29 @@ function renderStatePill(s, bot) {
   return `<span class="thread-state-pill ${esc(s)}" title="${escAttr(label)}"><span class="dot"></span><span class="state-pill-label">${esc(label)}</span></span>`;
 }
 
+// The context usage pie: how full the bot's context is against its window, as
+// the server's compactor measured it after the last turn or compaction (so it
+// predicts compaction). Nothing until a measurement has arrived since the
+// daemon started.
+function contextPieHTML(bot) {
+  const u = bot && state.contextUsage ? state.contextUsage.get(bot.id) : null;
+  if (!u) return "";
+  const view = contextUsageView(u);
+  if (!view) return "";
+  return `<span class="ctx-pie ${escAttr(view.level)}" data-bot-id="${escAttr(bot.id)}" role="img" aria-label="${escAttr(view.label)}" title="${escAttr(view.label)}">${contextPieSVG(view)}</span>`;
+}
+
+// Keep the newest context usage for a bot (by seq); returns whether it changed.
+function setContextUsage(botId, raw) {
+  const next = normalizeContextUsage(raw);
+  if (!botId || !next) return false;
+  const prev = state.contextUsage.get(botId) || null;
+  const merged = mergeContextUsage(prev, next);
+  if (merged === prev) return false;
+  state.contextUsage.set(botId, merged);
+  return true;
+}
+
 function taskStatusPillHTML(task) {
   const open = !task || task.task_status !== "closed";
   return `<span class="task-status-pill ${open ? "open" : "closed"}">${open ? "Open" : "Closed"}</span>`;
@@ -8210,6 +8236,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
       ${botToolDotHTML(bot, "tile-tool-dot")}
     </div>
     <div class="chat-tile-actions">
+      ${contextPieHTML(bot)}
       ${active ? chatStopButtonHTML(bot, "chat-tile-stop") : ""}
       ${chatMenuButtonHTML(bot, "chat-tile-menu")}
       ${closeBtn}
@@ -8265,6 +8292,7 @@ function renderNarrowTileHeaderHTML(bot, pod) {
   return {
     title,
     actions: [
+      contextPieHTML(bot),
       isBotActive(bot) ? chatStopButtonHTML(bot, "header-stop", `■<span class="header-stop-label"> Stop</span>`) : "",
       chatMenuButtonHTML(bot, "header-bot-menu"),
     ],
@@ -20203,6 +20231,7 @@ async function loadThread(botId, opts = {}) {
     if (!opts.older && res.live) {
       const live = res.live;
       applyBotState(botId, live.state, live.current_activity, live.seq);
+      if (live.context_usage) setContextUsage(botId, live.context_usage);
       const liveSeq = Number(live.seq) || 0;
       if (live.state === "thinking" || live.content || live.reasoning) {
         const prevStream = state.streams.get(botId);
@@ -31960,6 +31989,9 @@ function handleSSEEvent(data) {
     case "checkpoint_created":
       handleCheckpointCreated(ev);
       break;
+    case "context_usage":
+      handleContextUsage(ev);
+      break;
     case "log_entry":
       handleLogEntry(ev);
       break;
@@ -32342,6 +32374,7 @@ function handleBotDeleted(ev) {
   }
   state.threads.delete(botId);
   state.lastReadSeqByBot.delete(botId);
+  state.contextUsage.delete(botId);
   state.speechHistory.delete(botId);
   state.lastInterruptedCaptionByBot.delete(botId);
   if (state.speechHistoryModalBotId === botId) closeModal();
@@ -32442,6 +32475,18 @@ function handleCheckpointCreated(ev) {
   if (!thread.checkpoints.some((c) => c.id === cp.id)) thread.checkpoints.push(cp);
   const tileEl = findTileElForBot(botId);
   if (tileEl) updateTileTimeline(tileEl, findBot(botId), findPodForBot(botId), { scroll: "bottom" });
+}
+
+function handleContextUsage(ev) {
+  const botId = ev.bot_id;
+  if (!botId || ssePodLocked(ev)) return;
+  if (!setContextUsage(botId, ev.payload)) return;
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) {
+    const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId) || { id: tileEl.dataset.tileId, botId };
+    updateTileHeadEl(tileEl, leaf, findBot(botId), findPodForBot(botId));
+  }
+  if (state.selectedBotId === botId) renderHeader();
 }
 
 function handleLogEntry(ev) {

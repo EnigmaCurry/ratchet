@@ -2004,6 +2004,10 @@ type fakeCompactor struct {
 	compactNowErr   error
 	usage           []recordedUsage
 	lastOverhead    model.PromptOverhead
+	// usageOverheads is the overhead of every ContextUsage/CompactionCheck
+	// measurement, in order; checkCalls counts CompactionCheck calls.
+	usageOverheads []model.PromptOverhead
+	checkCalls     int
 }
 
 func (f *fakeCompactor) EstimateTokens(text string) int { return len(text) / 4 }
@@ -2031,6 +2035,30 @@ func (f *fakeCompactor) ShouldCompact(bot model.Bot, cp *model.Checkpoint, recen
 	defer f.mu.Unlock()
 	f.lastOverhead = overhead
 	return f.shouldCompact
+}
+func (f *fakeCompactor) ContextUsage(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) model.ContextUsage {
+	f.mu.Lock()
+	f.usageOverheads = append(f.usageOverheads, overhead)
+	f.mu.Unlock()
+	tokens := f.EstimateTokens(systemPrefix)
+	if cp != nil {
+		tokens += f.EstimateTokens(cp.SummaryMarkdown)
+	}
+	for _, m := range recent {
+		tokens += f.EstimateTokens(m.Content)
+	}
+	window := bot.ContextWindow
+	if window <= 0 {
+		window = 32768
+	}
+	return model.ContextUsage{Tokens: tokens, Window: window, CompactAt: window * 3 / 4}
+}
+func (f *fakeCompactor) CompactionCheck(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) (model.ContextUsage, bool) {
+	f.mu.Lock()
+	f.checkCalls++
+	f.mu.Unlock()
+	u := f.ContextUsage(bot, cp, recent, systemPrefix, overhead)
+	return u, f.ShouldCompact(bot, cp, recent, systemPrefix, overhead)
 }
 func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, overhead model.PromptOverhead) (*model.Checkpoint, error) {
 	f.mu.Lock()

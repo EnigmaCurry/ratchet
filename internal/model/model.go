@@ -424,6 +424,22 @@ type BotLiveState struct {
 	Reasoning       string    `json:"reasoning,omitempty"`
 	Seq             uint64    `json:"seq"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	// ContextUsage is the bot's last measured prompt size against its context
+	// window (nil until a turn or compaction has measured it since boot).
+	ContextUsage *ContextUsage `json:"context_usage,omitempty"`
+}
+
+// ContextUsage is how full a bot's context is, as the compactor measures it:
+// Tokens of the prompt (system prefix, tool schemas, active checkpoint and the
+// messages after it, or the provider-reported size when larger) against the
+// full context Window, with automatic compaction due at CompactAt tokens (the
+// high watermark of the window less the reply reserve). Seq orders updates (a
+// newer one replaces an older one in the UI).
+type ContextUsage struct {
+	Tokens    int    `json:"tokens"`
+	Window    int    `json:"window"`
+	CompactAt int    `json:"compact_at"`
+	Seq       uint64 `json:"seq,omitempty"`
 }
 
 // TTSPronunciationRule maps a written term (e.g. "doctl") to its preferred

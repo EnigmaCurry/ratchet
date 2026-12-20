@@ -1041,3 +1041,46 @@ func TestBlobStoreEncryptedPod(t *testing.T) {
 		t.Fatalf("ReadBlob locked = %v, want ErrPodLocked", err)
 	}
 }
+
+func TestContextUsageMatchesShouldCompact(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 1000)
+	overhead := model.PromptOverhead{MaxTokens: 200} // budget 800, trigger 600
+	msgs := func(lastLen int) []model.Message {
+		return []model.Message{
+			{Seq: 1, Role: "user", Content: strings.Repeat("a", 600)},
+			{Seq: 2, Role: "assistant", Content: strings.Repeat("b", 600)},
+			{Seq: 3, Role: "user", Content: strings.Repeat("c", 600)},
+			{Seq: 4, Role: "assistant", Content: strings.Repeat("d", lastLen)},
+		}
+	}
+
+	// Exactly at the trigger: 4 x 150 tokens = 600 = compact_at -> due.
+	at := msgs(600)
+	u := c.ContextUsage(model.Bot{}, nil, at, "", overhead)
+	if u != (model.ContextUsage{Tokens: 600, Window: 1000, CompactAt: 600}) {
+		t.Fatalf("usage = %+v", u)
+	}
+	tok, win, compactAt := c.contextUsage(model.Bot{}, nil, at, "", overhead)
+	if tok != u.Tokens || win != u.Window || compactAt != u.CompactAt {
+		t.Fatalf("ContextUsage %+v differs from contextUsage (%d, %d, %d)", u, tok, win, compactAt)
+	}
+	cu, due := c.CompactionCheck(model.Bot{}, nil, at, "", overhead)
+	if !due || cu != u || !c.ShouldCompact(model.Bot{}, nil, at, "", overhead) {
+		t.Fatalf("at the trigger: CompactionCheck = %+v, %v; want %+v, true", cu, due, u)
+	}
+
+	// One token below: 599 < 600 -> not due, and the usage says so.
+	below := msgs(596)
+	cu, due = c.CompactionCheck(model.Bot{}, nil, below, "", overhead)
+	if due || cu.Tokens != 599 || cu.Tokens >= cu.CompactAt || c.ShouldCompact(model.Bot{}, nil, below, "", overhead) {
+		t.Fatalf("one below the trigger: CompactionCheck = %+v, %v", cu, due)
+	}
+
+	// The bot's own window and the tool schemas are part of the measure.
+	bot := model.Bot{ContextWindow: 2000}
+	withTools := model.PromptOverhead{MaxTokens: 200, Tools: []model.ToolDefinition{{Type: "function", Function: model.ToolFunctionSchema{Name: "bash", Description: "run a command"}}}}
+	u2 := c.ContextUsage(bot, nil, at, "", withTools)
+	if u2.Window != 2000 || u2.CompactAt != (2000-200)*75/100 || u2.Tokens <= 600 {
+		t.Fatalf("bot window / tools not counted: %+v", u2)
+	}
+}

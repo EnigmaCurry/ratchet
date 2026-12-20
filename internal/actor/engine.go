@@ -102,6 +102,9 @@ type liveBotEntry struct {
 	reasoning strings.Builder
 	seq       uint64
 	updatedAt time.Time
+	// contextUsage is the last compactor measurement of the bot's prompt
+	// against its context window; it survives state changes.
+	contextUsage *model.ContextUsage
 }
 
 // NewEngine builds an Engine from its dependencies.
@@ -925,6 +928,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	if cp != nil {
 		_ = e.deps.Store.SetBotActiveCheckpoint(context.Background(), botID, cp.ID)
 		e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
+		e.measureContextUsage(context.Background(), pod, bot, prefix, cp)
 	}
 	return cp, nil
 }
@@ -976,6 +980,10 @@ func (e *Engine) LiveState(botID string) (model.BotLiveState, bool) {
 		Reasoning:       entry.reasoning.String(),
 		Seq:             entry.seq,
 		UpdatedAt:       entry.updatedAt,
+	}
+	if entry.contextUsage != nil {
+		cu := *entry.contextUsage
+		st.ContextUsage = &cu
 	}
 	e.liveMu.RUnlock()
 
@@ -1039,6 +1047,45 @@ func (e *Engine) setState(ctx context.Context, podID, botID, state, activity str
 		BotID:   botID,
 		Payload: botStatePayload{State: state, Activity: activity, CurrentActivity: activity, Seq: seq},
 	})
+}
+
+// measureContextUsage asks the compactor how full the bot's prompt is (the
+// system prefix, the tool schemas and reply reserve, the given active
+// checkpoint and every message after it: the same inputs ShouldCompact weighs)
+// and records and publishes the result.
+func (e *Engine) measureContextUsage(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, checkpoint *model.Checkpoint) {
+	if e.deps.Compactor == nil {
+		return
+	}
+	afterSeq := int64(0)
+	if checkpoint != nil {
+		afterSeq = checkpoint.CoveredThroughSeq
+	}
+	recent, err := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
+	if err != nil {
+		return
+	}
+	e.recordContextUsage(pod, bot.ID, e.deps.Compactor.ContextUsage(bot, checkpoint, recent, systemPrefix, e.promptOverhead(pod, bot)))
+}
+
+// recordContextUsage keeps u as the bot's live context usage and publishes a
+// context_usage event. Its seq comes from the live counter so a browser keeps
+// the newest of an SSE event and a thread snapshot fetched around it. A bot
+// with no live entry yet (none has a turn without a state change first) is
+// only published, so its snapshot keeps reporting the boot seq.
+func (e *Engine) recordContextUsage(pod model.Pod, botID string, u model.ContextUsage) {
+	if e.isPodLocked(pod) {
+		return
+	}
+	e.liveMu.Lock()
+	e.liveSeq++
+	u.Seq = e.liveSeq
+	if entry, ok := e.live[botID]; ok {
+		cu := u
+		entry.contextUsage = &cu
+	}
+	e.liveMu.Unlock()
+	e.publish(model.SSEEvent{Type: "context_usage", PodID: pod.ID, BotID: botID, Payload: u})
 }
 
 func (e *Engine) publish(ev model.SSEEvent) {

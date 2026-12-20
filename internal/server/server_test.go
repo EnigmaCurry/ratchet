@@ -413,6 +413,9 @@ func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
 			Content:   "hello ",
 			Reasoning: "step 1...",
 			Seq:       7,
+			ContextUsage: &model.ContextUsage{
+				Tokens: 53000, Window: 128000, CompactAt: 89702, Seq: 6,
+			},
 		},
 	}}
 	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
@@ -476,6 +479,13 @@ func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
 		thread.Live.Content != "hello " || thread.Live.Reasoning != "step 1..." || thread.Live.Seq != 7 {
 		t.Fatalf("unexpected live block: %+v", thread.Live)
 	}
+	// The live block carries the compactor's context usage for the pie.
+	if cu := thread.Live.ContextUsage; cu == nil || cu.Tokens != 53000 || cu.Window != 128000 || cu.CompactAt != 89702 || cu.Seq != 6 {
+		t.Fatalf("unexpected live context usage: %+v", thread.Live.ContextUsage)
+	}
+	if !strings.Contains(rec.Body.String(), `"context_usage":{"tokens":53000,"window":128000,"compact_at":89702,"seq":6}`) {
+		t.Fatalf("thread JSON lacks context_usage: %s", rec.Body.String())
+	}
 
 	// 4. Incremental fetch (before_seq != 0) must NOT include a live block.
 	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID+"/messages?before_seq=1", nil)
@@ -504,6 +514,10 @@ func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
 	}
 	if threadFallback.Live.Seq != fa.bootSeq {
 		t.Fatalf("fallback live block seq = %d, want boot seq %d", threadFallback.Live.Seq, fa.bootSeq)
+	}
+	// Nothing measured since boot: no usage, so the UI hides the pie.
+	if threadFallback.Live.ContextUsage != nil || strings.Contains(rec.Body.String(), "context_usage") {
+		t.Fatalf("expected no context usage in fallback live block: %s", rec.Body.String())
 	}
 
 	// 6. A bot with no live state since boot (e.g. healed from thinking or

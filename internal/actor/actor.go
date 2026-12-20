@@ -274,6 +274,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// A task's first prompt seeds a one-shot async title/description inference,
 	// spawned right after this turn's first LLM call returns (below).
 	metaPrompt := e.firstTaskPromptForMetadata(bot, checkpoint, recent)
+	// A turn that ends early (Stop, an LLM failure) returns before
+	// maybeCompact; it still reports how full the context is now. The store
+	// read uses the engine context, so it is skipped cleanly at shutdown.
+	measureOnEarlyExit := func() { e.measureContextUsage(ctx, pod, bot, systemPrefix, checkpoint) }
 	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
 	var turnMedia []podMediaFile
 	chatMsgs, turnMedia = e.enrichMessagesWithPodMedia(pod, chatMsgs)
@@ -294,6 +298,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		iter++
 		if turnCtx.Err() != nil {
 			finishTurnEvents(model.MailboxDone)
+			measureOnEarlyExit()
 			return
 		}
 
@@ -510,6 +515,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if turnCtx.Err() != nil {
 				// User clicked Stop (or daemon shutting down): mark event done cleanly.
 				finishTurnEvents(model.MailboxDone)
+				measureOnEarlyExit()
 				return
 			}
 			if isTruncatedToolCallErr(lerr) && truncationRetries < maxTruncationRetries {
@@ -529,6 +535,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
 			finishTurnEvents(model.MailboxFailed)
+			measureOnEarlyExit()
 			return
 		}
 		if resp.VisionFallbackError != "" && !visionWarned {
@@ -727,6 +734,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// never writes a stale running_tool state after StopBot restored sleeping.
 			if turnCtx.Err() != nil {
 				finishTurnEvents(model.MailboxDone)
+				measureOnEarlyExit()
 				return
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)
@@ -806,6 +814,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			} else {
 				finishTurnEvents(model.MailboxDone)
 				e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting user answer")
+				// The turn stops here, before maybeCompact: still report
+				// how full the context is (no compaction while waiting).
+				measureOnEarlyExit()
 				return
 			}
 		}
@@ -1006,8 +1017,12 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 		afterSeq = checkpoint.CoveredThroughSeq
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
-	overhead := model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.replyReserveTokens()}
-	if !e.deps.Compactor.ShouldCompact(bot, checkpoint, recent, systemPrefix, overhead) {
+	overhead := e.promptOverhead(pod, bot)
+	// One measurement decides compaction and feeds the UI's context gauge, so
+	// the gauge shows exactly what the decision saw.
+	usage, due := e.deps.Compactor.CompactionCheck(bot, checkpoint, recent, systemPrefix, overhead)
+	e.recordContextUsage(pod, bot.ID, usage)
+	if !due {
 		return
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
@@ -1022,6 +1037,13 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 	}
 	_ = e.deps.Store.SetBotActiveCheckpoint(ctx, bot.ID, cp.ID)
 	e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
+	e.measureContextUsage(ctx, pod, bot, systemPrefix, cp)
+}
+
+// promptOverhead is what a turn's request carries beside the transcript (the
+// tool schemas and the reply reserve), as the compactor must count it.
+func (e *Engine) promptOverhead(pod model.Pod, bot model.Bot) model.PromptOverhead {
+	return model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.replyReserveTokens()}
 }
 
 // materializeEvent appends a user-role Message for a not-yet-appended mailbox
