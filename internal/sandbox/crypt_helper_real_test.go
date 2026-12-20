@@ -285,12 +285,54 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 		t.Errorf("/workspace after unmount: %q, want only the empty read-only tmpfs", got)
 	}
 
-	// 8. Lock (the server wipes the DEK, then ResetPodVM): both containers
-	// go, the volume stays.
+	// 8. Lock (the server wipes the DEK, then ResetPodVM) while a ReadFile
+	// of a FIFO the bot planted holds the Pod's lock (review S1): the
+	// plaintext goes at once, not when the reader gives up; then both
+	// containers go and the volume stays.
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot before Lock: %v", err)
+	}
+	if got := podExec("", "sh", "-c", "mkfifo /workspace/f && cat /workspace/hello.txt"); got != "hello" {
+		t.Fatalf("mkfifo: %q", got)
+	}
+	rctx, rcancel := context.WithTimeout(ctx, 20*time.Second)
+	defer rcancel()
+	readDone := make(chan struct{})
+	go func() {
+		_, _ = mgr.ReadFile(rctx, pod, "/workspace/f", 0, 0)
+		close(readDone)
+	}()
+	time.Sleep(time.Second) // the reader holds ps.mu, blocked in the FIFO
+	select {
+	case <-readDone:
+		t.Fatal("ReadFile of the FIFO returned at once; the hold is not reproduced")
+	default:
+	}
 	mgr.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
-	if err := mgr.ResetPodVM(ctx, pod); err != nil {
+	lockStart := time.Now()
+	lockDone := make(chan error, 1)
+	go func() { lockDone <- mgr.ResetPodVM(ctx, pod) }()
+	var gone time.Duration
+	for {
+		if got := podExec("", "cat", "/workspace/hello.txt"); got != "hello" {
+			gone = time.Since(lockStart)
+			break
+		}
+		if time.Since(lockStart) > 15*time.Second {
+			t.Fatal("bot still reads the plaintext 15s into a Lock held up by a FIFO reader")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("plaintext gone %s into the Lock", gone.Round(time.Millisecond))
+	if gone > 3*time.Second {
+		t.Errorf("plaintext gone only %s into the Lock", gone)
+	}
+	rcancel()
+	if err := <-lockDone; err != nil {
 		t.Fatalf("ResetPodVM: %v", err)
 	}
+	t.Logf("Lock finished in %s", time.Since(lockStart).Round(time.Millisecond))
+	<-readDone
 	if exists(cname) || exists(hname) {
 		t.Fatalf("after Lock: Pod %v, helper %v", exists(cname), exists(hname))
 	}

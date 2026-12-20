@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -201,26 +203,72 @@ func looksLikeMissingExecutable(err error) bool {
 		strings.Contains(msg, "executable file not found")
 }
 
-// stopCryptHelperLocked stops gocryptfs and detaches pod's workspace at once
-// (cryptmount umount), before the helper and the Pod container are removed:
-// on an explicit lock the plaintext disappears in milliseconds, however long
-// the engine takes to remove containers. Best effort. Caller must hold ps.mu.
+// cryptUmountTimeout bounds the "cryptmount umount" exec of an unmount; when
+// it runs out (or the exec fails) the helper container is removed instead,
+// which kills gocryptfs just as surely. A variable for tests.
+var cryptUmountTimeout = 10 * time.Second
+
+// DetachEncryptedWorkspace stops pod's gocryptfs and detaches its plaintext
+// workspace at once, without taking the Pod's lock: a lock holder stuck on
+// the mount (a read of a FIFO the bot planted, a slow file listing) must not
+// keep the plaintext served after the Vault wiped the key. It bumps the
+// Pod's detach generation first, so a boot already past reading the DEK
+// undoes its own mount (ensureLocked), whichever of the two comes first.
+// Callers (ResetPodVM, the lock paths) then tear the containers down under
+// the lock as usual. Safe to call for any Pod; a no-op if it is not
+// encrypted or its helper does not run.
+func (m *SandboxManager) DetachEncryptedWorkspace(ctx context.Context, pod model.Pod) {
+	if !pod.Encrypted || strings.TrimSpace(podResourceKey(pod)) == "" {
+		return
+	}
+	m.getPodState(podKey(pod)).detachGen.Add(1)
+	m.unmountCryptHelper(ctx, pod)
+}
+
+// stopCryptHelperLocked is unmountCryptHelper for a caller holding ps.mu.
 func (m *SandboxManager) stopCryptHelperLocked(ctx context.Context, pod model.Pod) {
+	m.unmountCryptHelper(ctx, pod)
+}
+
+// unmountCryptHelper stops gocryptfs and detaches pod's workspace
+// (cryptmount umount), before the helper and the Pod container are removed:
+// on a lock the plaintext disappears in milliseconds, however long the
+// engine takes to remove containers. The exec is bounded by
+// cryptUmountTimeout and survives the caller's cancellation; if it fails or
+// times out the helper container is removed. Needs no lock.
+func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod) {
 	if strings.TrimSpace(podResourceKey(pod)) == "" {
 		return
 	}
-	insp, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod))
-	if err != nil || !insp.State.Running {
+	base := context.WithoutCancel(ctx)
+	uctx, cancel := context.WithTimeout(base, cryptUmountTimeout)
+	defer cancel()
+	name := PodCryptHelperName(pod)
+	insp, err := m.docker.InspectContainer(uctx, name)
+	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		return
 	}
-	_, _, _, _ = m.execInContainer(ctx, insp.ID, ExecConfig{
-		User:         sandboxRootUserSpec,
-		Env:          append([]string(nil), cryptHelperEnv...),
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		Cmd:          []string{cryptmountPath, "umount", "-pid", "1", "-target", workspaceDir},
-	}, false)
+	var stderr string
+	code := -1
+	if err == nil {
+		_, stderr, code, err = m.execInContainer(uctx, insp.ID, ExecConfig{
+			User:         sandboxRootUserSpec,
+			Env:          append([]string(nil), cryptHelperEnv...),
+			AttachStdout: true,
+			AttachStderr: true,
+			WorkingDir:   "/",
+			Cmd:          []string{cryptmountPath, "umount", "-pid", "1", "-target", workspaceDir},
+		}, false)
+		if err == nil && code == 0 {
+			return
+		}
+	}
+	log.Printf("ratchet [WARN] Pod %q: unmounting its encrypted workspace failed (exit %d, %v): %s; removing its crypt helper", podKey(pod), code, err, strings.TrimSpace(stderr))
+	rctx, rcancel := context.WithTimeout(base, 30*time.Second)
+	defer rcancel()
+	if rerr := m.docker.RemoveContainer(rctx, name, true); rerr != nil && !errors.Is(rerr, ErrNotFound) {
+		log.Printf("ratchet [WARN] Pod %q: removing its crypt helper: %v", podKey(pod), rerr)
+	}
 }
 
 // PodCryptHelperName returns the name of an encrypted Pod's helper

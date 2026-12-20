@@ -253,6 +253,10 @@ type podState struct {
 	// failed its own hardening check once (warnHardeningMismatchLocked).
 	hardeningWarned bool
 
+	// detachGen counts DetachEncryptedWorkspace calls, made without ps.mu:
+	// a boot that read the DEK before one undoes its own mount.
+	detachGen atomic.Uint64
+
 	// Container stats delta state (last sample) for CPU percent computation.
 	lastCPUTotal   uint64
 	lastCPUSystem  uint64
@@ -433,6 +437,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	var dek []byte
+	// Read before the DEK: a DetachEncryptedWorkspace (a lock) after this
+	// point makes the boot below undo its mount.
+	detachGen := ps.detachGen.Load()
 	if pod.Encrypted {
 		dek, err = m.getPodDEK(pod)
 		if err != nil {
@@ -708,6 +715,22 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 			m.fireBootErrorLocked(pod, err)
 			return "", err
+		}
+		// A lock (or reset) detached the workspace while this boot mounted
+		// it: its unmount may have come before the mount, so undo it here.
+		if ps.detachGen.Load() != detachGen {
+			m.stopCryptHelperLocked(ctx, pod)
+			m.removePodContainersLocked(ctx, ps, pod, cid)
+			ps.containerID = ""
+			m.removePodFirewallLocked(ctx, ps, pod)
+			m.clearRunningPod(pod)
+			ps.idleSince = nil
+			resetStatsLocked(ps)
+			m.fireVMStatus(m.reapedStatus(pod))
+			if _, derr := m.getPodDEK(pod); derr != nil {
+				return "", model.ErrPodLocked
+			}
+			return "", errors.New("sandbox: the encrypted workspace was reset while it booted; try again")
 		}
 	}
 
@@ -3838,14 +3861,18 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 // ResetPodVM removes the stateless container (and its ratchet-fw sidecar),
 // preserving the workspace volume.
 func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
+	// A lock (or reset) of an encrypted Pod stops its gocryptfs and
+	// detaches the workspace first, before waiting for ps.mu (whose holder
+	// may be stuck on the mount), so the plaintext is gone at once.
+	if pod.Encrypted {
+		m.DetachEncryptedWorkspace(ctx, pod)
+	}
 	ps := m.getPodState(podKey(pod))
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	// An explicit lock (or reset) of an encrypted Pod stops its gocryptfs
-	// and detaches the workspace first, so the plaintext is gone at once,
-	// however long the engine takes to remove the containers.
+	// Again under the lock, for a boot that mounted it meanwhile.
 	if pod.Encrypted {
 		m.stopCryptHelperLocked(ctx, pod)
 	}

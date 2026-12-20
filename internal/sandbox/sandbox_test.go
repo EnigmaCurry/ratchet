@@ -161,6 +161,11 @@ type fakeDocker struct {
 	// cryptMountFail, when set, fails "cryptmount mount" with that message.
 	cryptExecs     []fakeCryptExec
 	cryptMountFail string
+	// cryptMountHook, when set, runs (without f.mu) as "cryptmount mount"
+	// starts; cryptUmountBlock, when set, holds "cryptmount umount" until
+	// it is closed.
+	cryptMountHook   func()
+	cryptUmountBlock chan struct{}
 	// startHook, when set, may fail a container start with a status and
 	// message (e.g. an entrypoint missing from the image).
 	startHook func(c *fakeContainer) (status int, msg string)
@@ -4941,6 +4946,15 @@ type fakeCryptExec struct {
 // container the helper joined (PidMode) as mounted with the key from stdin,
 // "check" reports whether it is, "umount" unmounts it.
 func (f *fakeDocker) runCryptmount(cmd, env []string, stdin []byte, c *fakeContainer) (string, string, int) {
+	f.mu.Lock()
+	hook, blk := f.cryptMountHook, f.cryptUmountBlock
+	f.mu.Unlock()
+	if len(cmd) >= 2 && cmd[1] == "mount" && hook != nil {
+		hook()
+	}
+	if len(cmd) >= 2 && cmd[1] == "umount" && blk != nil {
+		<-blk
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cryptExecs = append(f.cryptExecs, fakeCryptExec{helper: c.name, cmd: append([]string(nil), cmd...), env: append([]string(nil), env...), stdin: string(stdin)})

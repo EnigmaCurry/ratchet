@@ -6,7 +6,9 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -486,5 +488,121 @@ func TestCryptHelperProcessesAreAnchors(t *testing.T) {
 	}
 	if s := killPodPIDScript(77, "TERM"); !strings.Contains(s, `"`+cryptmountPath+`"*`) {
 		t.Errorf("kill guard does not protect cryptmount: %s", s)
+	}
+}
+
+// mountedFake reports whether the fake Pod container of pod is gocryptfs-mounted.
+func mountedFake(f *fakeDocker, pod model.Pod) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.containers[PodContainerName(pod)]
+	return c != nil && c.gocryptfsMounted
+}
+
+// TestEncryptedLockUnmountsWithoutPodLock (#103 review S1): a ps.mu holder
+// stuck on the mount (a ReadFile of a FIFO the bot planted) must not delay
+// the unmount of a Lock: ResetPodVM detaches the workspace before it waits
+// for ps.mu, and tears the containers down once it gets it.
+func TestEncryptedLockUnmountsWithoutPodLock(t *testing.T) {
+	m, f, pod, _ := bootEncryptedPod(t, nil)
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if !mountedFake(f, pod) {
+		t.Fatal("not mounted after boot")
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock() // the stuck reader
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
+	done := make(chan error, 1)
+	go func() { done <- m.ResetPodVM(ctx, pod) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for mountedFake(f, pod) {
+		if time.Now().After(deadline) {
+			ps.mu.Unlock()
+			t.Fatal("workspace still mounted while a ps.mu holder is stuck")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("ResetPodVM returned (%v) while ps.mu was held", err)
+	default:
+	}
+	ps.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("ResetPodVM: %v", err)
+	}
+	if f.has(PodContainerName(pod)) || f.has(PodCryptHelperName(pod)) {
+		t.Fatal("containers left after Lock")
+	}
+}
+
+// TestEncryptedDetachTimeoutRemovesHelper: an unmount that hangs is given
+// up after cryptUmountTimeout and the helper container is removed instead
+// (which kills gocryptfs).
+func TestEncryptedDetachTimeoutRemovesHelper(t *testing.T) {
+	m, f, pod, _ := bootEncryptedPod(t, nil)
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	prev := cryptUmountTimeout
+	cryptUmountTimeout = 200 * time.Millisecond
+	defer func() { cryptUmountTimeout = prev }()
+	blk := make(chan struct{})
+	defer close(blk)
+	f.mu.Lock()
+	f.cryptUmountBlock = blk
+	f.mu.Unlock()
+	start := time.Now()
+	m.DetachEncryptedWorkspace(ctx, pod)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("detach took %s", d)
+	}
+	if f.has(PodCryptHelperName(pod)) {
+		t.Fatal("helper left after a hung unmount")
+	}
+	if !f.has(PodContainerName(pod)) {
+		t.Fatal("detach removed the Pod container itself (that is ResetPodVM's job, under ps.mu)")
+	}
+}
+
+// TestEncryptedDetachDuringBootUndoesMount: a lock (or reset) that detaches
+// while a boot, already past reading the DEK, mounts the workspace leaves it
+// unmounted whichever comes first: the boot sees the detach generation move,
+// unmounts and removes both containers.
+func TestEncryptedDetachDuringBootUndoesMount(t *testing.T) {
+	for _, lock := range []bool{true, false} {
+		m, f, pod, _ := bootEncryptedPod(t, nil)
+		ctx := context.Background()
+		var once sync.Once
+		f.mu.Lock()
+		f.cryptMountHook = func() {
+			once.Do(func() {
+				if lock {
+					m.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
+				}
+				// Before the mount lands: its unmount finds nothing.
+				m.DetachEncryptedWorkspace(ctx, pod)
+			})
+		}
+		f.mu.Unlock()
+		err := m.EnsurePodResources(ctx, pod)
+		if lock && !errors.Is(err, model.ErrPodLocked) {
+			t.Fatalf("lock during boot: ensure = %v, want ErrPodLocked", err)
+		}
+		if !lock && (err == nil || !strings.Contains(err.Error(), "reset while it booted")) {
+			t.Fatalf("reset during boot: ensure = %v", err)
+		}
+		if f.has(PodContainerName(pod)) || f.has(PodCryptHelperName(pod)) || mountedFake(f, pod) {
+			t.Fatalf("lock=%v: Pod or helper left mounted after a detach during boot", lock)
+		}
+		if !lock {
+			if err := m.EnsurePodResources(ctx, pod); err != nil || !mountedFake(f, pod) {
+				t.Fatalf("next boot: %v", err)
+			}
+		}
 	}
 }

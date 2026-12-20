@@ -347,6 +347,8 @@ func main() {
 		if gerr != nil {
 			return
 		}
+		// The key is gone: unmount the plaintext workspace first.
+		sb.DetachEncryptedWorkspace(ctx, pod)
 		srv.ClosePodSSHSessions(podID)
 		srv.ClosePodPreviewTunnels(podID)
 		srv.ClosePodCDPSessions(podID)
