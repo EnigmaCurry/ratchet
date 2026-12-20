@@ -23664,6 +23664,8 @@ function restoreFilesTilePreview(ws, pod) {
   // A reopen that failed for a passing reason (a server or network error)
   // is tried again at a later sync, not before its back-off has run out.
   if (ws._previewRetryAt && Date.now() < ws._previewRetryAt) return;
+  // Parked on a session or an image approval: waits for that to change.
+  if (ws._previewParked) return;
   ws._previewRestored = true;
   if (ws.filePath || ws.dirPath) return;
   const leaf = findTileLeafById(state.tileRoot, ws.viewId);
@@ -23698,14 +23700,24 @@ function isLiveFilesView(ws) {
 }
 
 // The stored file could not be opened again: a 404 forgets it (the tile
-// shows its tree as usual, with a quiet note); any other failure (a server
-// or proxy error, the network, an expired session) keeps it, closes the view
+// shows its tree as usual, with a quiet note). A 401 (session expired) or a
+// 409 (the Pod's image awaits an admin's approval) will not pass by itself:
+// the path is kept and the reopen waits, with no timer, for the change that
+// ends it (a re-login, an approval; rearmParkedFilesTilePreviews). Any other
+// failure (a server or proxy error, the network) keeps it, closes the view
 // quietly and tries again at a later sync, backing off up to a minute.
 function handleFailedFilesTilePreviewRestore(ws, filePath, err) {
   if (!isLiveFilesView(ws)) return;
   if (err && err.status === 404) {
     cancelFilesTilePreviewRetry(ws, { resetDelay: true });
     dropRestoredFilesTilePreview(ws, filePath);
+    return;
+  }
+  if (err && (err.status === 401 || err.status === 409)) {
+    closeWorkspaceFile(ws);
+    cancelFilesTilePreviewRetry(ws, { resetDelay: true });
+    ws._previewRestored = false;
+    ws._previewParked = err.status === 401 ? "auth" : "image";
     return;
   }
   closeWorkspaceFile(ws);
@@ -23724,10 +23736,24 @@ function handleFailedFilesTilePreviewRestore(ws, filePath, err) {
   }, ws._previewRetryDelay);
 }
 
+// The change a parked reopen waits for has come: "auth" after a reconnect
+// (the session is good again), "image" when `podId`'s image is no longer
+// awaiting approval. Its views try their stored file again.
+function rearmParkedFilesTilePreviews(reason, podId = "") {
+  let any = false;
+  for (const ws of state.filesViews.values()) {
+    if (ws._previewParked !== reason || (podId && ws.podId !== podId)) continue;
+    ws._previewParked = "";
+    any = true;
+  }
+  if (any) syncFilesTiles();
+}
+
 // Stops a waiting reopen's retry (a lock, a by-hand open, the tile gone);
 // with `resetDelay` the next failure backs off from the start again.
 function cancelFilesTilePreviewRetry(ws, { resetDelay = false } = {}) {
   if (!ws) return;
+  ws._previewParked = "";
   if (ws._previewRetryTimer) clearTimeout(ws._previewRetryTimer);
   ws._previewRetryTimer = 0;
   ws._previewRetryAt = 0;
@@ -32061,6 +32087,8 @@ async function restoreLiveStateAfterReconnect() {
     // server-side live stream snapshot cleanly.
     state.streams.clear();
     await Promise.allSettled([refreshMeSilent(), syncOnResume(), refreshLogs()]);
+    // Signed in again: Files tiles whose reopen met an expired session retry.
+    rearmParkedFilesTilePreviews("auth");
     const selPod = selectedPod();
     if (selPod && !isPodLocked(selPod) && !isDemoMode()) {
       scheduleWorkspaceAutoRefresh(selPod.id, []);
@@ -32654,6 +32682,8 @@ function handlePodVMStatus(ev) {
     const prevLocked = isPodLocked(pod);
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     pod.vm_status = p;
+    // The Pod's image is approved (or reset): a reopen parked on it retries.
+    if (!p.image_quarantined) rearmParkedFilesTilePreviews("image", podId);
     if (typeof p.locked === "boolean") pod.locked = p.locked;
     else if (p.state === "locked") pod.locked = true;
     const nowLocked = isPodLocked(pod);

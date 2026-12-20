@@ -26,6 +26,8 @@ func TestFilesTilePreviewPersistVM(t *testing.T) {
 	for _, want := range []string{
 		"restoreFilesTilePreview(ws, pod);\n  syncFilesTilePreviewLeaf(ws);",
 		"handleFailedFilesTilePreviewRestore(ws, filePath, e);",
+		"rearmParkedFilesTilePreviews(\"auth\");",
+		"if (!p.image_quarantined) rearmParkedFilesTilePreviews(\"image\", podId);",
 		"view._previewRestored = false;",
 	} {
 		if !strings.Contains(appJS, want) {
@@ -297,7 +299,6 @@ const reload = () => {
     [500, "500 Internal Server Error: sandbox: read /workspace/directory.md failed (exit 1): locked", "directory.md"],
     [503, "503 Service Unavailable", "r503.md"],
     [0, "NetworkError when attempting to fetch resource.", "r0.md"],
-    [401, "401 Unauthorized", "r401.md"],
   ]) {
     const id = "R" + name.replace(/\W/g, "");
     const path = "/workspace/" + name;
@@ -337,6 +338,58 @@ const reload = () => {
     assert.equal(rv.filePath, path);
     same(leafOf(id).file, { podId: "p1", path });
     assert.equal(rv._previewRetryDelay, 0, status + ": a reopen resets the back-off");
+  }
+
+  // ---- An expired session (401) or an image awaiting approval (409) does
+  // not pass by itself: the path is kept, no retry timer is set, syncs do not
+  // ask again, and the reopen waits for the change that ends it.
+  for (const [status, message, reason, rearm] of [
+    [401, "401 Unauthorized", "auth", () => run("rearmParkedFilesTilePreviews")("auth")],
+    [409, "This Pod's custom sandbox image is awaiting admin approval.", "image", () => {
+      // Still awaiting: stays parked.
+      run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: true } });
+      assert.equal(views.filter((v) => v.endsWith(".park409.md")).length, 1, "409: still awaiting, no retry");
+      run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false, image_quarantined: false } });
+    }],
+  ]) {
+    const id = "P" + status;
+    const path = "/workspace/.park" + status + ".md";
+    failing.set(path, [status, message]);
+    sb.state.tileRoot = { type: "split", id: "s-" + id, dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id, file: { podId: "p1", path } }) };
+    calls.toast.length = 0;
+    calls.persist = 0;
+    views.length = 0;
+    const timersBefore = timers.size;
+    reconcile(tileEl(id), "p1");
+    await flush();
+    const pv = view(id, "p1");
+    assert.deepEqual(views, ["p1:" + path], status + ": tried once");
+    assert.equal(pv._previewParked, reason, status + ": parked");
+    assert.equal(pv._previewRetryTimer, 0, status + ": no retry timer");
+    assert.equal(timers.size, timersBefore, status + ": no timer at all");
+    same(leafOf(id).file, { podId: "p1", path }, status + ": the path is kept");
+    assert.equal(calls.persist, 0, status + ": nothing saved");
+    assert.deepEqual(calls.toast, [], status + ": no note");
+    assert.equal(pv.filePath, "", status + ": the view is closed quietly");
+    // Syncs and renders do not ask again, however long it waits.
+    pv._previewRetryAt = 0;
+    run("syncFilesTiles")();
+    run("syncFilesTiles")();
+    await flush();
+    assert.equal(views.length, 1, status + ": no retry at later syncs");
+    // Another reason's change does not wake it.
+    run("rearmParkedFilesTilePreviews")(reason === "auth" ? "image" : "auth");
+    await flush();
+    assert.equal(views.length, 1, status + ": another change does not wake it");
+    // The change that ends it reopens the file.
+    failing.delete(path);
+    rearm();
+    await flush();
+    assert.ok(views.includes("p1:" + path), status + ": reopened after the change: " + views);
+    assert.equal(pv.filePath, path);
+    assert.equal(pv._previewParked, "");
+    same(leafOf(id).file, { podId: "p1", path });
   }
 
   // ---- The back-off grows on repeated failures, and a lock resets it.
