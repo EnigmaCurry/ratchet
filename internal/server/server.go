@@ -3467,17 +3467,20 @@ func (s *Server) writeWorkspaceViewError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		return
 	}
-	low := strings.ToLower(err.Error())
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, model.ErrWorkspaceNotFound) || strings.Contains(low, "not found") {
+	// 404 only for a path that does not exist, told by the error's type: a
+	// message is not enough ("image not found" while the Pod boots is a passing
+	// server error, and the web UI forgets a Files tile's file on a 404).
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, model.ErrWorkspaceNotFound) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	low := strings.ToLower(err.Error())
 	if errors.Is(err, model.ErrWorkspaceInvalidPath) || errors.Is(err, model.ErrWorkspaceNotRegularFile) ||
 		strings.Contains(low, "outside") || strings.Contains(low, "escape") {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.writeStoreError(w, err)
+	s.writeStoreErrorWith(w, err, false)
 }
 
 // lazyArchiveResponseWriter defers committing the HTTP status + download
@@ -4623,6 +4626,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	s.writeStoreErrorWith(w, err, true)
+}
+
+// writeStoreErrorWith is writeStoreError; with notFoundByText false a
+// message saying "not found" is not taken for a 404 (only sql.ErrNoRows is),
+// for callers that tell a missing thing by the error's type.
+func (s *Server) writeStoreErrorWith(w http.ResponseWriter, err error, notFoundByText bool) {
 	if errors.Is(err, model.ErrPodLocked) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		return
@@ -4641,7 +4651,7 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
-	if errors.Is(err, sql.ErrNoRows) || strings.Contains(low, "not found") {
+	if errors.Is(err, sql.ErrNoRows) || (notFoundByText && strings.Contains(low, "not found")) {
 		writeError(w, http.StatusNotFound, msg)
 		return
 	}

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -417,5 +419,47 @@ func TestGetPodFileEncryptedNoStore(t *testing.T) {
 	rec := h.do(http.MethodGet, "/api/pods/"+enc.ID+"/files?path=/workspace/clip.mp4", "")
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("encrypted: code %d cache-control %q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+}
+
+// /workspace/view answers 404 only for a path that does not exist, told by
+// the error's type; an error that only says "not found" (an image missing
+// while the Pod boots) is a server error, so the web UI keeps a Files tile's
+// stored file and tries again.
+func TestWorkspaceViewNotFoundIsTypedOnly(t *testing.T) {
+	h := newPodFileHarness(t)
+	view := func(p string) *httptest.ResponseRecorder {
+		return h.do(http.MethodGet, "/api/pods/"+h.pod.ID+"/workspace/view?path="+p, "")
+	}
+	// Missing: the fake returns os.ErrNotExist (text) and ErrWorkspaceNotFound (video).
+	if rec := view("/workspace/missing.md"); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing file: expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := view("/workspace/missing.mp4"); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing video: expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+	h.sb.readWorkspaceErr = fmt.Errorf("%w: sandbox: file /workspace/gone.md: %w", model.ErrWorkspaceNotFound, os.ErrNotExist)
+	if rec := view("/workspace/gone.md"); rec.Code != http.StatusNotFound {
+		t.Fatalf("typed not found: expected 404, got %d", rec.Code)
+	}
+
+	// Errors that merely say "not found" are not a missing file.
+	for _, msg := range []string{
+		`sandbox: ensure container: image "ratchet-sandbox:latest" not found`,
+		"sandbox: read /workspace/a.md failed (exit 1): command not found",
+		"Error response from daemon: No such container: abc (not found)",
+	} {
+		h.sb.readWorkspaceErr = errors.New(msg)
+		rec := view("/workspace/a.md")
+		if rec.Code == http.StatusNotFound || rec.Code < 500 {
+			t.Fatalf("%q: expected a 5xx, got %d", msg, rec.Code)
+		}
+		h.sb.readWorkspaceErr = nil
+		h.sb.statErr = errors.New(msg)
+		rec = view("/workspace/a.mp4")
+		if rec.Code == http.StatusNotFound || rec.Code < 500 {
+			t.Fatalf("%q (video): expected a 5xx, got %d", msg, rec.Code)
+		}
+		h.sb.statErr = nil
 	}
 }

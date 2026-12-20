@@ -127,7 +127,7 @@ func (m *memSandbox) ReadWorkspaceFile(_ context.Context, pod model.Pod, path st
 	defer m.mu.Unlock()
 	v, ok := m.files[pod.ID+":"+path]
 	if !ok {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("file not found: %s", path)
+		return model.WorkspaceFilePreview{}, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, path)
 	}
 	data := []byte(v)
 	if maxBytes > 0 && len(data) > maxBytes {

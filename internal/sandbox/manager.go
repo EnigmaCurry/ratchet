@@ -2188,7 +2188,7 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: path %s resolves outside /workspace", clean)
 	}
 	if code == 44 {
-		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: file %s not found: %w", clean, os.ErrNotExist)
+		return model.WorkspaceFilePreview{}, fmt.Errorf("%w: sandbox: file %s: %w", model.ErrWorkspaceNotFound, clean, os.ErrNotExist)
 	}
 	if code != 0 {
 		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: read %s failed (exit %d): %s", clean, code, string(stderr))
