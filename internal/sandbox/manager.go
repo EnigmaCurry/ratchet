@@ -791,6 +791,30 @@ if [ "$(stat -c '%u:%g' /workspace 2>/dev/null || true)" != "1000:1000" ] || [ "
 fi
 `
 
+// loginProfileLines are what a seeded ~/.profile holds, in the manner of
+// Debian's skel: tmux starts login shells, which read the first of
+// ~/.bash_profile, ~/.bash_login and ~/.profile that exists and not ~/.bashrc,
+// so it sources ~/.bashrc (under bash only) and one file configures login and
+// non-login shells alike. Seeding ~/.profile rather than ~/.bash_profile keeps
+// it open to tools that append to ~/.profile and lets a later ~/.bash_profile
+// (a workspace import, bootstrap.sh) take over.
+var loginProfileLines = []string{
+	`# ~/.profile: seeded by ratchet for login shells (tmux starts login shells).`,
+	`if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi`,
+}
+
+// loginProfileScript seeds $HOME/.profile with loginProfileLines, mode 0644
+// whatever the umask, at every container start (HOME is on the persistent
+// workspace volume, not the image) when bash would find none of its login
+// files. An existing ~/.bash_profile, ~/.bash_login or ~/.profile (a dangling
+// symlink included) is the user's and is never touched or appended to;
+// noclobber keeps a file made concurrently, and a failure never fails Stage B.
+var loginProfileScript = `if ! { [ -e "$HOME/.bash_profile" ] || [ -L "$HOME/.bash_profile" ] || ` +
+	`[ -e "$HOME/.bash_login" ] || [ -L "$HOME/.bash_login" ] || ` +
+	`[ -e "$HOME/.profile" ] || [ -L "$HOME/.profile" ]; }; then ` +
+	`( set -C; printf '%s\n' '` + strings.Join(loginProfileLines, `' '`) + `' > "$HOME/.profile" ) 2>/dev/null && ` +
+	`chmod 0644 "$HOME/.profile" 2>/dev/null ; true; fi`
+
 func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encrypted bool) error {
 	if !encrypted {
 		// Stage A — hardened root volume ownership fixup.
@@ -809,11 +833,13 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 		}
 	}
 
-	// Stage B — unprivileged workspace skeleton, mise reshim and bootstrap.sh.
+	// Stage B — unprivileged workspace skeleton, login profile, mise reshim and
+	// bootstrap.sh.
 	script := "mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 		"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
 		"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
 		"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
+		loginProfileScript + " ; " +
 		"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then mise reshim >/dev/null 2>&1 || true; fi ; " +
 		"if test -x /workspace/etc/bootstrap.sh; then /workspace/etc/bootstrap.sh; fi"
 	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
