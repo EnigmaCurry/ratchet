@@ -1112,27 +1112,40 @@ func userEnvExec(cmd []string, tty bool) bool {
 	return false
 }
 
-// badServerExec returns why the fake refuses an exec (backlog #118), or "":
-// a command found through the container's PATH (a bare Cmd[0]) that is not
-// one of userEnvExec's, or a cleanUserExec python3 call without -I.
+// badServerExec returns why the fake refuses an exec (backlog #118), or "".
+// An exec must be one of userEnvExec's (the bot's own commands, a bare name
+// expected), bootstrap's stage C (the absolute /bin/sh starting the user's
+// bootstrap.sh), a test's own /fake/ command, or start with
+// /usr/bin/env -i and a fixed PATH (rootExecPath, or probePath for
+// probeShellExec): cleanUserExec, cleanShellExec and friends. Anything else
+// (a bare name, env without -i, a plain /bin/sh -c whose script finds its
+// tools through the container's PATH) is refused, as is a cleanUserExec
+// python3 without -I.
 func badServerExec(cmd []string, tty bool) string {
 	if len(cmd) == 0 {
 		return "empty command"
 	}
+	if userEnvExec(cmd, tty) {
+		return ""
+	}
+	if len(cmd) == 4 && cmd[0] == "/bin/sh" && cmd[1] == "-c" && cmd[2] == bootstrapScriptLauncher {
+		return ""
+	}
+	if strings.HasPrefix(cmd[0], "/fake/") {
+		return ""
+	}
 	if !strings.HasPrefix(cmd[0], "/") {
-		if userEnvExec(cmd, tty) {
-			return ""
-		}
 		return "server exec with a PATH-resolved command"
 	}
-	if cmd[0] == "/usr/bin/env" {
-		i := 1
-		for i < len(cmd) && (cmd[i] == "-i" || strings.Contains(cmd[i], "=")) {
-			i++
-		}
-		if i < len(cmd) && cmd[i] == "python3" && (i+1 >= len(cmd) || cmd[i+1] != "-I") {
-			return "python3 without -I"
-		}
+	if len(cmd) < 4 || cmd[0] != "/usr/bin/env" || cmd[1] != "-i" || (cmd[2] != rootExecPath && cmd[2] != probePath) {
+		return "server exec without /usr/bin/env -i and a fixed PATH"
+	}
+	i := 2
+	for i < len(cmd) && strings.Contains(cmd[i], "=") {
+		i++
+	}
+	if i < len(cmd) && cmd[i] == "python3" && (i+1 >= len(cmd) || cmd[i+1] != "-I") {
+		return "python3 without -I"
 	}
 	return ""
 }
