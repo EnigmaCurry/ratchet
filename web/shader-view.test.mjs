@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as L from "../internal/shader/live/live.js";
+import * as G from "./shader-guard.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
@@ -180,3 +181,35 @@ test("the page shows the server's answer for a missing file", async () => {
   assert.equal(p.els.error.textContent, "/workspace/gone.frag: file not found");
   assert.equal(p.els.error.hidden, false);
 });
+
+// The hang guard's note: a shader that froze or crashed this view last time
+// (a "blocked" note, or a "running" note no page renewed) is not compiled
+// again; Try again forgets the notes and reloads the view.
+for (const [what, note] of [
+  ["blocked", (now) => ({ s: "blocked", at: now })],
+  ["left running by a page that died", (now) => ({ s: "running", at: now - G.GUARD_STALE_MS - 1 })],
+]) {
+  test(`the page does not run a shader the guard noted as ${what}`, async () => {
+    const text = "void mainImage(out vec4 c, in vec2 p) { for (;;) {} }";
+    let contexts = 0, reloads = 0;
+    const p = fakePage("?src=/workspace/hang.frag", {
+      fetchImpl: async () => ({ status: 200, ok: true, headers: { get: () => '"9-9"' }, text: async () => text }),
+    });
+    p.els.view.getContext = () => {
+      contexts++;
+      return null;
+    };
+    p.win.location.reload = () => reloads++;
+    p.win.localStorage.setItem("ratchet.shaderViewGuard", JSON.stringify({ [G.hashOf(text)]: note(Date.now()) }));
+    L.start({ prefix: PREFIX, suffix: SUFFIX }, p.win);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(p.els.note.textContent, /froze or crashed this view the last time it ran/);
+    assert.equal(p.els.note.hidden, false);
+    assert.equal(p.els.retry.hidden, false, "Try again is offered");
+    assert.equal(contexts, 0, "no WebGL context was even asked for");
+    // Try again: the notes are forgotten and the view loads afresh.
+    for (const fn of p.listeners["retry:click"]) fn();
+    assert.equal(p.win.localStorage.getItem("ratchet.shaderViewGuard"), null);
+    assert.equal(reloads, 1);
+  });
+}
