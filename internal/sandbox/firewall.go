@@ -246,18 +246,23 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 	ctx context.Context,
 	ps *podState,
 	pod model.Pod,
-	baseImage string,
 	netName string,
 	rt RuntimeInfo,
 	policy model.PodEgressPolicy,
 	policyKey string,
 ) (string, error) {
 	fwName := PodFirewallContainerName(pod)
+	// The sidecar runs as root with NET_ADMIN, so it always runs the
+	// operator's sandbox image, never the Pod's own (tenant-chosen) base, and
+	// replaces the image's ENTRYPOINT: nothing from a tenant image runs with
+	// those rights, and the nft/sh it execs are the operator's binaries.
+	fwImage := m.firewallSidecarImage()
 	fwCfg := ContainerCreateConfig{
-		Image:      baseImage,
+		Image:      fwImage,
 		Hostname:   PodHostname(pod),
 		WorkingDir: "/",
-		Cmd:        []string{"sleep", "infinity"},
+		Entrypoint: []string{"sleep"},
+		Cmd:        []string{"infinity"},
 		User:       sandboxRootUserSpec,
 		HostConfig: HostConfig{
 			Init:           rt.UseInit(),
@@ -272,8 +277,8 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 
 	fwID, err := m.docker.CreateContainer(ctx, fwName, fwCfg)
 	if errors.Is(err, ErrNotFound) {
-		if perr := m.docker.PullImage(ctx, baseImage); perr != nil {
-			return "", fmt.Errorf("pull firewall base image %q: %w", baseImage, perr)
+		if perr := m.docker.PullImage(ctx, fwImage); perr != nil {
+			return "", fmt.Errorf("pull firewall image %q: %w", fwImage, perr)
 		}
 		fwID, err = m.docker.CreateContainer(ctx, fwName, fwCfg)
 	}
@@ -294,6 +299,13 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 	ps.fwContainerID = fwID
 	ps.fwPolicyJSON = policyKey
 	return fwID, nil
+}
+
+// firewallSidecarImage is the image the ratchet-fw sidecar runs: the
+// operator-configured sandbox image (RATCHET_SANDBOX_IMAGE), whatever image
+// the Pod itself names.
+func (m *SandboxManager) firewallSidecarImage() string {
+	return m.operatorSandboxImage()
 }
 
 // removePodFirewallLocked best-effort removes the Pod's ratchet-fw sidecar
@@ -387,7 +399,10 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	}
 	fwName := PodFirewallContainerName(pod)
 	fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
-	if fwErr != nil || !fwInsp.State.Running || insp.HostConfig.NetworkMode != "container:"+fwInsp.ID {
+	// A sidecar not built from the operator's image (one made before the
+	// sidecar stopped using the Pod's image) is never exec'd into as root:
+	// the reset recreates it from the operator's image.
+	if fwErr != nil || !fwInsp.State.Running || insp.HostConfig.NetworkMode != "container:"+fwInsp.ID || !sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) {
 		return false, true, nil
 	}
 

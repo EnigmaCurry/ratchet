@@ -556,10 +556,7 @@ func (m *SandboxManager) unrefUserSlotByPtr(s *volumeUsageUserSlot) {
 
 // volumeUsageImage is the operator-configured sandbox image the helper runs.
 func (m *SandboxManager) volumeUsageImage() string {
-	if img := strings.TrimSpace(m.cfg.SandboxImage); img != "" {
-		return img
-	}
-	return "ratchet-sandbox:latest"
+	return m.operatorSandboxImage()
 }
 
 // measureVolumeUsage runs du on pod's existing volume in the helper.

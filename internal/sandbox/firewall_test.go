@@ -619,3 +619,117 @@ func TestFirewallFailClosedAndZeroOrphanCleanup(t *testing.T) {
 		})
 	}
 }
+
+// TestFirewallSidecarRunsOperatorImageNotPodImage: the ratchet-fw sidecar
+// runs as root with NET_ADMIN, so it must run the operator's sandbox image
+// with its ENTRYPOINT replaced, never the Pod's own (tenant-chosen) base
+// image, and a sidecar left over from a tenant image is never reused or
+// exec'd into.
+func TestFirewallSidecarRunsOperatorImageNotPodImage(t *testing.T) {
+	for _, mode := range []string{model.EgressModeStandard, model.EgressModeStrict} {
+		t.Run(mode, func(t *testing.T) {
+			mgr, fd := newTestManager(t, "ratchet-sandbox:admin", nil)
+			ctx := context.Background()
+			const tenantImg = "evil/tenant:latest"
+			pod := testPod("tenant")
+			pod.SandboxImage = tenantImg
+			pod.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
+			fd.mu.Lock()
+			fd.images[tenantImg] = true
+			fd.mu.Unlock()
+
+			if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatalf("EnsurePodResources: %v", err)
+			}
+			fwName, podName := PodFirewallContainerName(pod), PodContainerName(pod)
+			ids := func() (string, string) {
+				fd.mu.Lock()
+				defer fd.mu.Unlock()
+				var fw, pc string
+				if c := fd.containers[fwName]; c != nil {
+					fw = c.id
+				}
+				if c := fd.containers[podName]; c != nil {
+					pc = c.id
+				}
+				return fw, pc
+			}
+
+			fd.mu.Lock()
+			fw, pc := fd.containers[fwName], fd.containers[podName]
+			if fw == nil || pc == nil {
+				fd.mu.Unlock()
+				t.Fatalf("expected sidecar and pod containers, got fw=%v pod=%v", fw, pc)
+			}
+			if fw.image != "ratchet-sandbox:admin" {
+				t.Errorf("sidecar image = %q, want the operator's ratchet-sandbox:admin", fw.image)
+			}
+			if !reflect.DeepEqual(fw.entrypoint, []string{"sleep"}) || !reflect.DeepEqual(fw.cmd, []string{"infinity"}) {
+				t.Errorf("sidecar entrypoint=%v cmd=%v, want [sleep] [infinity] (image ENTRYPOINT replaced)", fw.entrypoint, fw.cmd)
+			}
+			if !reflect.DeepEqual(fw.capDrop, []string{"ALL"}) || !reflect.DeepEqual(fw.capAdd, []string{"NET_ADMIN"}) {
+				t.Errorf("sidecar caps drop=%v add=%v", fw.capDrop, fw.capAdd)
+			}
+			if len(fw.nftScripts) != 1 {
+				t.Errorf("sidecar nft loads = %d, want 1", len(fw.nftScripts))
+			}
+			if pc.image != tenantImg {
+				t.Errorf("pod image = %q, want the Pod's own %q", pc.image, tenantImg)
+			}
+			fd.mu.Unlock()
+
+			// Reuse still works, also after a restart forgets in-memory IDs.
+			fwID, podID := ids()
+			mgr.mu.Lock()
+			mgr.pods = map[string]*podState{}
+			mgr.mu.Unlock()
+			if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatalf("second EnsurePodResources: %v", err)
+			}
+			if f2, p2 := ids(); f2 != fwID || p2 != podID {
+				t.Fatalf("healthy Pod recreated: fw %s -> %s, pod %s -> %s", fwID, f2, podID, p2)
+			}
+
+			// A sidecar left over from before: built from the tenant's image.
+			fd.mu.Lock()
+			legacy := fd.containers[fwName]
+			legacy.image = tenantImg
+			legacy.entrypoint = nil
+			loads := len(legacy.nftScripts)
+			fd.mu.Unlock()
+
+			// A live policy change never execs into it as root: reset instead.
+			live, needsReset, err := mgr.ApplyPodFirewall(ctx, pod)
+			if err != nil || live || !needsReset {
+				t.Fatalf("ApplyPodFirewall with tenant-image sidecar = (%v, %v, %v), want (false, true, nil)", live, needsReset, err)
+			}
+			fd.mu.Lock()
+			if n := len(legacy.nftScripts); n != loads {
+				t.Errorf("nft exec'd into tenant-image sidecar: loads %d -> %d", loads, n)
+			}
+			fd.mu.Unlock()
+
+			// The next ensure recreates the sidecar (and the Pod sharing its
+			// network namespace) from the operator's image.
+			mgr.mu.Lock()
+			mgr.pods = map[string]*podState{}
+			mgr.mu.Unlock()
+			if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatalf("EnsurePodResources over legacy sidecar: %v", err)
+			}
+			f3, p3 := ids()
+			if f3 == fwID || p3 == podID {
+				t.Fatalf("tenant-image sidecar reused: fw %s -> %s, pod %s -> %s", fwID, f3, podID, p3)
+			}
+			fd.mu.Lock()
+			defer fd.mu.Unlock()
+			fw = fd.containers[fwName]
+			if fw.image != "ratchet-sandbox:admin" || !reflect.DeepEqual(fw.entrypoint, []string{"sleep"}) {
+				t.Errorf("recreated sidecar image=%q entrypoint=%v", fw.image, fw.entrypoint)
+			}
+			if pc := fd.containers[podName]; pc.networkMode != "container:"+fw.id || pc.image != tenantImg {
+				t.Errorf("recreated pod netmode=%q image=%q", pc.networkMode, pc.image)
+			}
+		})
+	}
+}

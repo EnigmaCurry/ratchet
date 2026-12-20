@@ -420,7 +420,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	} else {
 		fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
-		fwHealthy := fwErr == nil && fwInsp.State.Running && sameImageRef(fwInsp.Config.Image, baseImage) && onNetwork(fwInsp, netName)
+		fwHealthy := fwErr == nil && fwInsp.State.Running && sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) && onNetwork(fwInsp, netName)
 		if fwHealthy {
 			wantNetMode := "container:" + fwInsp.ID
 			tryReuse := func(target string) (string, bool, error) {
@@ -489,7 +489,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	podNetMode := netName
 	podHostname := PodHostname(pod)
 	if !isOffline {
-		fwID, ferr := m.bootFirewallSidecarLocked(ctx, ps, pod, baseImage, netName, rt, policy, policyKey)
+		fwID, ferr := m.bootFirewallSidecarLocked(ctx, ps, pod, netName, rt, policy, policyKey)
 		if ferr != nil {
 			return "", ferr
 		}
@@ -3238,6 +3238,17 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 
 // podBaseSandboxImage returns the underlying base sandbox image for pod (never
 // returning the derived PodCustomImageName tag).
+// operatorSandboxImage is the operator-configured sandbox image
+// (RATCHET_SANDBOX_IMAGE), never a Pod's own choice. Helpers that run with
+// more rights than the Pod (the ratchet-fw sidecar) or outside its sandbox
+// (the volume-usage helper) run this image only.
+func (m *SandboxManager) operatorSandboxImage() string {
+	if img := strings.TrimSpace(m.cfg.SandboxImage); img != "" {
+		return img
+	}
+	return "ratchet-sandbox:latest"
+}
+
 func (m *SandboxManager) podBaseSandboxImage(pod model.Pod) string {
 	custom := PodCustomImageName(pod)
 	if img := strings.TrimSpace(pod.SandboxImage); img != "" && img != custom {
