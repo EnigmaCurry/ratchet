@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -599,7 +598,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		if ps.containerID != "" {
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-				if insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 					m.recordRunningPod(pod)
 					return insp.ID, nil
 				}
@@ -609,7 +608,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 		}
 		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
 				return insp.ID, nil
@@ -626,7 +625,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ierr != nil || !insp.State.Running {
 					return "", false, nil
 				}
-				if insp.Config.User != sandboxUserSpec || !imageMatches(insp) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User != sandboxUserSpec || !imageMatches(insp) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 					return "", false, nil
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
@@ -701,7 +700,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	var binds []string
-	var devices []DeviceMapping
+	var tmpfs map[string]string
 	workDir := workspaceDir
 	if pod.Encrypted {
 		// Checked above; never create a SYS_ADMIN container on an engine
@@ -718,12 +717,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.fireEncryptedRefusalLocked(pod, uerr)
 			return "", uerr
 		}
-		binds = []string{vol + ":" + cipherDir}
-		devices = []DeviceMapping{{
-			PathOnHost:        "/dev/fuse",
-			PathInContainer:   "/dev/fuse",
-			CgroupPermissions: "rwm",
-		}}
+		// No volume, no /dev/fuse and no capability of its own: the crypt
+		// helper mounts the workspace over this read-only placeholder.
+		tmpfs = encryptedPodTmpfs()
 		workDir = "/"
 	} else {
 		binds = []string{vol + ":/workspace"}
@@ -751,7 +747,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			Binds:       binds,
 			CapAdd:      hardening.CapAdd,
 			CapDrop:     hardening.CapDrop,
-			Devices:     devices,
+			Tmpfs:       tmpfs,
 			SecurityOpt: hardening.SecurityOpt,
 			Memory:      memBytes,
 			MemorySwap:  memSwap,
@@ -787,13 +783,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	m.recordRunningPod(pod)
 	m.warnHardeningMismatchLocked(ctx, ps, pod, cid, hardening)
 
-	// 5. If encrypted, initialize/mount gocryptfs piping the 256-bit DEK via stdin.
+	// 5. If encrypted, start the crypt helper, which mounts and serves the
+	// workspace (the 256-bit DEK goes over its exec's stdin).
 	if pod.Encrypted {
-		if err := m.mountEncryptedWorkspace(ctx, cid, dek); err != nil {
+		if err := m.startCryptHelperLocked(ctx, rt, pod, cid, dek); err != nil {
 			m.removePodContainersLocked(ctx, ps, pod, cid)
 			ps.containerID = ""
 			m.removePodFirewallLocked(ctx, ps, pod)
 			m.clearRunningPod(pod)
+			m.fireEncryptedRefusalLocked(pod, err)
 			return "", err
 		}
 	}
@@ -839,80 +837,6 @@ func (m *SandboxManager) isEncryptedMounted(ctx context.Context, containerID str
 	ec.AttachStdout, ec.AttachStderr = true, true
 	stdout, _, code, err := m.execInContainer(ctx, containerID, ec, false)
 	return err == nil && code == 0 && probeSucceeded(ec, []byte(stdout))
-}
-
-// mountEncryptedWorkspace initializes (on first boot) and FUSE-mounts
-// /var/lib/ratchet-cipher onto /workspace inside containerID using gocryptfs.
-// The hex-encoded 256-bit DEK is piped strictly over docker exec stdin so it
-// never appears in container environment variables, CLI arguments, or disk files.
-func (m *SandboxManager) mountEncryptedWorkspace(ctx context.Context, containerID string, dek []byte) error {
-	script := `set -e
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-mkdir -p /var/lib/ratchet-cipher /workspace
-chmod 0700 /var/lib/ratchet-cipher
-if grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts; then
-  exit 0
-fi
-if ! command -v gocryptfs >/dev/null 2>&1; then
-  echo "gocryptfs is not installed in this sandbox image (rebuild ratchet-sandbox:latest)" >&2
-  exit 1
-fi
-(grep -qxF 'user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf) 2>/dev/null || true
-key=$(cat)
-if [ -z "$key" ]; then
-  echo "empty volume encryption key" >&2
-  exit 1
-fi
-# gocryptfs runs as the unprivileged 1000:1000 sandbox user, not root. As root
-# with -allow_other it switches to each caller's credentials per operation,
-# and under concurrent load (uv, pip, cargo) creates and mkdirs then fail at
-# random with EPERM. As the owner of the files it needs no switching. The
-# ciphertext directory and the mountpoint must belong to 1000:1000; fix a
-# volume made by an older root-run gocryptfs once (later boots skip it in one
-# stat), and always re-own the two files gocryptfs -init creates. The key goes
-# in on stdin (gocryptfs reads a non-terminal stdin): uid 1000 cannot reopen
-# root's pipe through /dev/stdin.
-if [ "$(stat -c '%u:%g' /var/lib/ratchet-cipher)" != "1000:1000" ]; then
-  chown -hR --from=0:0 1000:1000 /var/lib/ratchet-cipher
-  chown -h 1000:1000 /var/lib/ratchet-cipher
-fi
-chown -h 1000:1000 /workspace
-asuser() { setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all "$@"; }
-if [ ! -f /var/lib/ratchet-cipher/gocryptfs.conf ]; then
-  printf '%s\n' "$key" | asuser gocryptfs -init -q -scryptn 10 /var/lib/ratchet-cipher
-fi
-for f in /var/lib/ratchet-cipher/gocryptfs.conf /var/lib/ratchet-cipher/gocryptfs.diriv; do
-  [ ! -e "$f" ] || chown -h 1000:1000 "$f"
-done
-printf '%s\n' "$key" | asuser gocryptfs -q -allow_other -noprealloc /var/lib/ratchet-cipher /workspace
-`
-	ec := rootShellExec(script)
-	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
-	execID, err := m.docker.CreateExec(ctx, containerID, ec)
-	if err != nil {
-		return fmt.Errorf("sandbox: create gocryptfs exec: %w", err)
-	}
-	hexKey := make([]byte, hex.EncodedLen(len(dek))+1)
-	hex.Encode(hexKey, dek)
-	hexKey[len(hexKey)-1] = '\n'
-	defer zeroKey(hexKey)
-
-	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, bytes.NewReader(hexKey))
-	if err != nil {
-		return fmt.Errorf("sandbox: mount encrypted workspace: %w", err)
-	}
-	if code != 0 {
-		return fmt.Errorf("sandbox: gocryptfs mount failed (exit %d): %s%s", code, string(stdout), string(stderr))
-	}
-	if err := checkRootExec(ec, stdout, "gocryptfs mount"); err != nil {
-		return err
-	}
-	// Fail closed: never run an encrypted Pod on a plaintext /workspace.
-	if !m.isEncryptedMounted(ctx, containerID) {
-		return errors.New("sandbox: gocryptfs mount reported success but /workspace is not a gocryptfs mount")
-	}
-	return nil
 }
 
 func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
@@ -3987,6 +3911,11 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 			}
 			return uerr
 		}
+		// An encrypted Pod's crypt helper (gocryptfs) has the Pod's CPU limit
+		// too, so a bot cannot use the FUSE server to get around its own.
+		if pod.Encrypted && upd.NanoCPUs > 0 {
+			_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs})
+		}
 	}
 
 	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
@@ -4502,7 +4431,7 @@ func (m *SandboxManager) RenameBotWorkspace(ctx context.Context, pod model.Pod, 
 	ps.pod = pod
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
-	if err == nil && insp.State.Running && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+	if err == nil && insp.State.Running && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 		return m.renameBotWorkspaceLocked(ctx, insp.ID, oldName, newName)
 	}
 

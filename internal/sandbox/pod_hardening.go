@@ -47,68 +47,80 @@ type podHardening struct {
 	NoNewPrivileges bool
 }
 
+// podEncryptedHardeningVersion versions the encrypted Pod profile on its
+// own: v2 is the profile of an unencrypted Pod, with the workspace mounted
+// from the crypt helper (backlog #103); v1 kept SYS_ADMIN and /dev/fuse in
+// the Pod. Bumping it recreates every running encrypted Pod container once.
+const podEncryptedHardeningVersion = "v2"
+
 // podKeptCaps returns the capabilities a Pod container keeps in its bounding
-// set. The container runs as 1000:1000, which holds no capabilities; these
-// exist only for Ratchet's own root setup execs:
+// set: CHOWN and DAC_OVERRIDE. The container runs as 1000:1000, which holds
+// no capabilities; these exist only for Ratchet's own root setup exec, the
+// one-time ownership fixup of an unencrypted volume (ownershipScript: chown
+// -hR through 0700 directories owned by 1000 and writes into them).
 //
-//   - every Pod: CHOWN and DAC_OVERRIDE, for the one-time ownership fixup
-//     (ownershipScript: chown -hR through 0700 directories owned by 1000 and
-//     writes into them) and the encrypted mount script's chown;
-//   - encrypted Pods also: FOWNER (chmod of the 1000-owned ciphertext
-//     directory), SETUID and SETGID (setpriv drops to 1000 for gocryptfs) and
-//     SYS_ADMIN (the setuid fusermount3 mounts the FUSE filesystem).
+// Encrypted Pods keep the same set: their gocryptfs workspace is mounted
+// from the crypt helper container (crypt_helper.go), so nothing in the Pod
+// needs SYS_ADMIN, SETUID, SETGID or FOWNER any more.
 //
 // Everything else (NET_RAW above all: with it a setuid or cap_net_raw binary
 // in a Pod image could open an AF_PACKET socket and send frames past the
 // firewall's nft output hook) is dropped.
-func podKeptCaps(encrypted bool) []string {
-	if encrypted {
-		return []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "SYS_ADMIN"}
-	}
+func podKeptCaps() []string {
 	return []string{"CHOWN", "DAC_OVERRIDE"}
 }
 
 // podContainerHardening returns the capability profile for a Pod container.
 //
-// Every capability but the kept ones is dropped by name and none of them is
-// added back: only SYS_ADMIN (in no engine's default set) is added, for
-// encrypted Pods, as before. This is the same on both engines, so the
-// profile never depends on identifying the engine (a failed GET /info probe
-// falls back to assuming Docker):
+// Every capability but the kept ones is dropped by name and none is added
+// back. This is the same on both engines, so the profile never depends on
+// identifying the engine (a failed GET /info probe falls back to assuming
+// Docker):
 //
 //   - Podman's compatible API grants every CapAdd capability to a non-root
 //     container's processes as ambient capabilities, so CapDrop ALL plus
 //     adding the kept set back would hand CHOWN and DAC_OVERRIDE to uid 1000.
-//     Keeping its defaults by not dropping them grants uid 1000 nothing. (The
-//     same would hand an encrypted Pod's SYS_ADMIN to uid 1000, so encrypted
-//     Pods are never booted on Podman: EncryptedPodsUnavailableReason.)
+//     Keeping its defaults by not dropping them grants uid 1000 nothing.
 //   - Docker's default set holds every kept capability too, and Docker gives
 //     a non-root container process none of them, only the bounding set,
 //     which root execs (and setuid binaries) draw from.
 //
-// Unencrypted Pods also get no-new-privileges (where root execs keep their
-// capabilities under it: rootExecKeepsCapsUnderNNP), so no setuid binary or
-// file capability raises a process above uid 1000's empty set. Encrypted Pods
-// cannot have it: gocryptfs runs as uid 1000 and mounts through the setuid
-// fusermount3; they keep their runtime-specific MAC options instead.
+// Pods also get no-new-privileges (where root execs keep their capabilities
+// under it: rootExecKeepsCapsUnderNNP), so no setuid binary or file
+// capability raises a process above uid 1000's empty set.
+//
+// An encrypted Pod has exactly this profile too (backlog #103): its
+// workspace is a gocryptfs mount the crypt helper puts into the Pod's mount
+// namespace. Its label carries ":encext" (and its own version) so a
+// container made with the old in-Pod mount profile is recreated. On an
+// SELinux host it also gets label=disable, untested: the FUSE mount made from
+// the helper may carry a label the Pod's confined type cannot use (a
+// stop-gap until a context= mount option is proven on such a host; it
+// costs MAC labelling only, not capabilities).
 func podContainerHardening(rt RuntimeInfo, encrypted bool) podHardening {
-	kept := podKeptCaps(encrypted)
+	kept := podKeptCaps()
 	var h podHardening
 	for _, c := range podDropCaps {
 		if !slices.Contains(kept, c) {
 			h.CapDrop = append(h.CapDrop, c)
 		}
 	}
+	version := podHardeningVersion
 	if encrypted {
-		h.CapAdd = []string{"SYS_ADMIN"}
+		version = podEncryptedHardeningVersion
 	}
-	label := podHardeningVersion + ":caps=" + strings.Join(kept, ",")
-	if encrypted {
-		h.SecurityOpt = rt.EncryptedSecurityOpts()
-	} else if rootExecKeepsCapsUnderNNP(rt) {
+	label := version + ":caps=" + strings.Join(kept, ",")
+	if rootExecKeepsCapsUnderNNP(rt) {
 		h.SecurityOpt = []string{"no-new-privileges"}
 		label += ":nnp"
 		h.NoNewPrivileges = true
+	}
+	if encrypted {
+		label += ":encext"
+		if rt.SELinux {
+			h.SecurityOpt = append(h.SecurityOpt, "label=disable")
+			label += ":nolabel"
+		}
 	}
 	h.Label = label
 	return h
@@ -150,8 +162,8 @@ func rootExecKeepsCapsUnderNNP(rt RuntimeInfo) bool {
 //     reports the list as sent; Podman reports only the drops from its own
 //     default set (never empty: its defaults include capabilities the profile
 //     drops). A container created without the profile reports none.
-//   - CapAdd is exactly SYS_ADMIN for an encrypted Pod and empty otherwise
-//     (Docker as sent, Podman relative to its defaults: the same here).
+//   - CapAdd is empty (Docker as sent, Podman relative to its defaults: the
+//     same here), for an encrypted Pod too.
 //   - SecurityOpt has no-new-privileges when the profile sets it.
 func hasPodHardening(insp *ContainerInspect, want podHardening) bool {
 	if insp == nil || want.Label == "" || insp.Config.Labels[podHardeningLabel] != want.Label {
@@ -218,8 +230,7 @@ func hasNoNewPrivileges(opts []string) bool {
 // Podman reports CapDrop and CapAdd relative to its default capability set,
 // so a custom containers.conf default_capabilities can make the check fail
 // for every container Ratchet creates: one holding none of the capabilities
-// the profile drops reports an empty CapDrop, one holding SYS_ADMIN an empty
-// CapAdd for an encrypted Pod. That fails closed (no weaker container is
+// the profile drops reports an empty CapDrop. That fails closed (no weaker container is
 // ever reused) but recreates, and so restarts, the Pod on every ensure.
 // Caller must hold ps.mu.
 func (m *SandboxManager) warnHardeningMismatchLocked(ctx context.Context, ps *podState, pod model.Pod, cid string, hardening podHardening) {

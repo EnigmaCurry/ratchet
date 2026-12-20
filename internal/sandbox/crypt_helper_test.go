@@ -110,7 +110,13 @@ func TestRemovePodContainersHelperFirst(t *testing.T) {
 			if err := m.EnsurePodResources(ctx, pod); err != nil {
 				t.Fatalf("boot: %v", err)
 			}
-			addFakeCryptHelper(t, m, f, pod)
+			old, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod)); err != nil || h.HostConfig.PidMode != "container:"+old.ID {
+				t.Fatalf("crypt helper %+v, %v", h, err)
+			}
 
 			tc.run(t, m, f, kr, pod)
 
@@ -119,7 +125,7 @@ func TestRemovePodContainersHelperFirst(t *testing.T) {
 			if len(f.removeRefused) > 0 {
 				t.Fatalf("removals refused for a dependent helper: %v", f.removeRefused)
 			}
-			if c := f.containers[PodCryptHelperName(pod)]; c != nil && c.pidMode != "" && strings.HasSuffix(c.pidMode, "cid-0") {
+			if c := f.containers[PodCryptHelperName(pod)]; c != nil && c.pidMode == "container:"+old.ID {
 				t.Fatal("the old crypt helper was left behind")
 			}
 			helperAt, podAt := slices.Index(f.removedOrder, PodCryptHelperName(pod)), slices.Index(f.removedOrder, PodContainerName(pod))
@@ -133,23 +139,254 @@ func TestRemovePodContainersHelperFirst(t *testing.T) {
 	}
 }
 
-// addFakeCryptHelper starts a container joined to pod's container's PID
-// namespace under the crypt helper's name.
-func addFakeCryptHelper(t *testing.T, m *SandboxManager, f *fakeDocker, pod model.Pod) {
+// bootEncryptedPod boots an unlocked encrypted Pod on a fake Docker 28.
+func bootEncryptedPod(t *testing.T, mod func(*model.Pod)) (*SandboxManager, *fakeDocker, model.Pod, *[]model.PodVMStatus) {
 	t.Helper()
+	m, f := newTestManager(t, "", nil)
+	f.mu.Lock()
+	f.infoKind = "docker"
+	f.mu.Unlock()
+	pod := testPod("secret")
+	pod.Encrypted = true
+	if mod != nil {
+		mod(&pod)
+	}
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}})
+	var sts []model.PodVMStatus
+	m.SetVMStatusCallback(func(st model.PodVMStatus) { sts = append(sts, st) })
+	return m, f, pod, &sts
+}
+
+// TestEncryptedPodBootProfile (backlog #103): the encrypted Pod container
+// has exactly the unencrypted profile (no SYS_ADMIN, no /dev/fuse, no
+// ciphertext volume, no-new-privileges) plus a read-only placeholder at
+// /workspace, and its crypt helper is created exactly as planned, from the
+// operator's image even when the Pod runs a custom one.
+func TestEncryptedPodBootProfile(t *testing.T) {
+	for _, mode := range []string{model.EgressModeOffline, model.EgressModeStandard} {
+		t.Run(mode, func(t *testing.T) {
+			m, f, pod, _ := bootEncryptedPod(t, func(p *model.Pod) {
+				p.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
+				p.CPULimit = 1.5
+				p.SandboxImage = "registry.example/custom:1"
+				p.SandboxImageSetBy = "admin"
+			})
+			f.mu.Lock()
+			f.images["registry.example/custom:1"] = true
+			f.mu.Unlock()
+			ctx := context.Background()
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatalf("ensure: %v", err)
+			}
+			rt := m.RuntimeInfo(ctx)
+			plain := podContainerHardening(rt, false)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			c, h := f.containers[PodContainerName(pod)], f.containers[PodCryptHelperName(pod)]
+			if c == nil || h == nil {
+				t.Fatalf("pod %v, helper %v", c, h)
+			}
+			if c.image != "registry.example/custom:1" || c.user != sandboxUserSpec {
+				t.Errorf("pod image %q user %q", c.image, c.user)
+			}
+			if len(c.capAdd) != 0 || !slices.Equal(c.capDrop, plain.CapDrop) || !slices.Equal(c.securityOpt, []string{"no-new-privileges"}) ||
+				len(c.devices) != 0 || len(c.binds) != 0 {
+				t.Errorf("encrypted Pod container profile: add=%v drop=%v secopt=%v devices=%v binds=%v", c.capAdd, c.capDrop, c.securityOpt, c.devices, c.binds)
+			}
+			if got := c.tmpfs[workspaceDir]; got != encryptedWorkspacePlaceholderOpts || !strings.Contains(got, "ro") {
+				t.Errorf("workspace placeholder tmpfs = %q", got)
+			}
+			if lbl := c.labels[podHardeningLabel]; lbl != podContainerHardening(rt, true).Label || !strings.HasSuffix(lbl, ":nnp:encext") {
+				t.Errorf("pod hardening label = %q", lbl)
+			}
+			wantHelper := fakeContainer{
+				image: "ratchet-sandbox:latest", user: sandboxRootUserSpec, workingDir: "/",
+				entrypoint: []string{cryptmountPath}, cmd: []string{"supervise"},
+				pidMode: "container:" + c.id, networkMode: "none", readonlyRootfs: true,
+				capDrop: []string{"ALL"}, capAdd: cryptHelperCaps,
+				binds:  []string{PodVolumeName(pod) + ":/cipher"},
+				memory: 256 << 20, nanoCPUs: 1_500_000_000,
+				env: cryptHelperEnv,
+			}
+			if h.image != wantHelper.image || h.user != wantHelper.user || h.workingDir != "/" ||
+				!slices.Equal(h.entrypoint, wantHelper.entrypoint) || !slices.Equal(h.cmd, wantHelper.cmd) ||
+				h.pidMode != wantHelper.pidMode || h.networkMode != "none" || !h.readonlyRootfs || h.init ||
+				!slices.Equal(h.capDrop, wantHelper.capDrop) || !slices.Equal(h.capAdd, wantHelper.capAdd) ||
+				!slices.Equal(h.binds, wantHelper.binds) || h.memory != wantHelper.memory || h.nanoCPUs != wantHelper.nanoCPUs ||
+				!slices.Equal(h.env, wantHelper.env) {
+				t.Errorf("crypt helper = %+v", h)
+			}
+			if len(h.devices) != 1 || h.devices[0].PathOnHost != "/dev/fuse" || h.devices[0].PathInContainer != "/dev/fuse" {
+				t.Errorf("helper devices = %v", h.devices)
+			}
+			if !slices.Contains(h.securityOpt, "no-new-privileges") || !slices.Contains(h.securityOpt, "apparmor:unconfined") {
+				t.Errorf("helper security options = %v", h.securityOpt)
+			}
+			if h.tmpfs["/run/cryptmount"] == "" {
+				t.Errorf("helper tmpfs = %v", h.tmpfs)
+			}
+			if h.labels["ratchet.role"] != cryptHelperRole || h.labels[podHardeningLabel] != cryptHelperHardening || h.labels["ratchet.pod"] != podResourceKey(pod) {
+				t.Errorf("helper labels = %v", h.labels)
+			}
+			// The volume key went in on the mount exec's stdin only.
+			hexKey := strings.Repeat("ab", 32)
+			var sawMount bool
+			for _, ex := range f.cryptExecs {
+				if strings.Contains(strings.Join(ex.cmd, " ")+strings.Join(ex.env, " "), hexKey) {
+					t.Errorf("key in exec cmd/env: %+v", ex)
+				}
+				if len(ex.cmd) > 1 && ex.cmd[1] == "mount" {
+					sawMount = true
+					if strings.TrimSpace(ex.stdin) != hexKey {
+						t.Errorf("mount stdin = %q", ex.stdin)
+					}
+					if !slices.Equal(ex.env, cryptHelperEnv) {
+						t.Errorf("mount exec env = %v, want %v", ex.env, cryptHelperEnv)
+					}
+				}
+			}
+			if !sawMount {
+				t.Fatal("no cryptmount mount exec")
+			}
+			for _, x := range []*fakeContainer{c, h} {
+				all := strings.Join(x.env, " ") + strings.Join(x.cmd, " ") + strings.Join(x.entrypoint, " ")
+				for k, v := range x.labels {
+					all += k + v
+				}
+				if strings.Contains(all, hexKey) {
+					t.Errorf("key in container %s", x.name)
+				}
+			}
+		})
+	}
+}
+
+// TestEncryptedPodReuseNeedsLiveHelper: a running encrypted Pod is reused
+// only with its current profile and a live crypt helper joined to it. An old
+// in-Pod-mount (v1) container, a stopped helper or a dead mount recreate
+// both, helper first.
+func TestEncryptedPodReuseNeedsLiveHelper(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(f *fakeDocker, pod model.Pod)
+	}{
+		{"healthy", nil},
+		{"v1 label", func(f *fakeDocker, pod model.Pod) {
+			f.containers[PodContainerName(pod)].labels[podHardeningLabel] = "v1:caps=CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID,SYS_ADMIN"
+		}},
+		{"helper stopped", func(f *fakeDocker, pod model.Pod) { f.containers[PodCryptHelperName(pod)].running = false }},
+		{"mount dead", func(f *fakeDocker, pod model.Pod) { f.containers[PodContainerName(pod)].gocryptfsMounted = false }},
+		{"helper joined elsewhere", func(f *fakeDocker, pod model.Pod) { f.containers[PodCryptHelperName(pod)].pidMode = "container:other" }},
+		{"helper from another image", func(f *fakeDocker, pod model.Pod) {
+			f.images["evil:1"] = true
+			f.containers[PodCryptHelperName(pod)].image = "evil:1"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f, pod, _ := bootEncryptedPod(t, nil)
+			ctx := context.Background()
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			oldID := f.containers[PodContainerName(pod)].id
+			if tc.break_ != nil {
+				tc.break_(f, pod)
+			}
+			f.removedOrder = nil
+			f.mu.Unlock()
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatalf("second ensure: %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			c, h := f.containers[PodContainerName(pod)], f.containers[PodCryptHelperName(pod)]
+			if c == nil || h == nil || !h.running || h.pidMode != "container:"+c.id || !c.gocryptfsMounted {
+				t.Fatalf("after ensure: pod %+v helper %+v", c, h)
+			}
+			if recreated := c.id != oldID; recreated != (tc.break_ != nil) {
+				t.Fatalf("recreated = %v", recreated)
+			}
+			if tc.break_ != nil {
+				hAt, pAt := slices.Index(f.removedOrder, PodCryptHelperName(pod)), slices.Index(f.removedOrder, PodContainerName(pod))
+				if hAt < 0 || pAt < 0 || hAt > pAt || len(f.removeRefused) > 0 {
+					t.Fatalf("removal order %v refused %v", f.removedOrder, f.removeRefused)
+				}
+			}
+		})
+	}
+}
+
+// TestEncryptedPodMountFailureRemovesBoth: a failed cryptmount mount (wrong
+// key, ...) removes the helper then the Pod container and reports why.
+func TestEncryptedPodMountFailureRemovesBoth(t *testing.T) {
+	m, f, pod, sts := bootEncryptedPod(t, nil)
+	f.mu.Lock()
+	f.cryptMountFail = "volume key check: Password incorrect."
+	f.mu.Unlock()
+	err := m.EnsurePodResources(context.Background(), pod)
+	if err == nil || !strings.Contains(err.Error(), "Password incorrect") {
+		t.Fatalf("ensure = %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.containers[PodContainerName(pod)] != nil || f.containers[PodCryptHelperName(pod)] != nil {
+		t.Fatal("containers left after a failed mount")
+	}
+	hAt, pAt := slices.Index(f.removedOrder, PodCryptHelperName(pod)), slices.Index(f.removedOrder, PodContainerName(pod))
+	if hAt < 0 || pAt < 0 || hAt > pAt || len(f.removeRefused) > 0 {
+		t.Fatalf("removal order %v refused %v", f.removedOrder, f.removeRefused)
+	}
+	if !f.volumes[PodVolumeName(pod)] {
+		t.Fatal("volume removed")
+	}
+	if n := len(*sts); n == 0 || !strings.Contains((*sts)[n-1].Error, "Password incorrect") {
+		t.Fatalf("status = %+v", *sts)
+	}
+}
+
+// TestEncryptedPodOldOperatorImageRefused (backlog #103, decision 1): an
+// operator image without cryptmount refuses encrypted boots with a clear
+// "rebuild" message, in the error and the VM status.
+func TestEncryptedPodOldOperatorImageRefused(t *testing.T) {
+	m, f, pod, sts := bootEncryptedPod(t, nil)
+	f.mu.Lock()
+	f.startHook = func(c *fakeContainer) (int, string) {
+		if c.name == PodCryptHelperName(pod) {
+			return 500, `crun: executable file "` + cryptmountPath + `" not found in $PATH: No such file or directory: OCI runtime attempted to invoke a command that was not found`
+		}
+		return 0, ""
+	}
+	f.mu.Unlock()
+	err := m.EnsurePodResources(context.Background(), pod)
+	if !errors.Is(err, errCryptHelperMissing) || !strings.Contains(err.Error(), "ratchet sandbox build") {
+		t.Fatalf("ensure = %v", err)
+	}
+	if f.has(PodContainerName(pod)) || f.has(PodCryptHelperName(pod)) {
+		t.Fatal("containers left")
+	}
+	if n := len(*sts); n == 0 || !strings.Contains((*sts)[n-1].Error, "rebuild") {
+		t.Fatalf("status = %+v", *sts)
+	}
+}
+
+// TestEncryptedPodLimitsFollowToHelper: a live CPU limit change reaches the
+// crypt helper too; its memory cap stays its own.
+func TestEncryptedPodLimitsFollowToHelper(t *testing.T) {
+	m, f, pod, _ := bootEncryptedPod(t, func(p *model.Pod) { p.CPULimit = 1 })
 	ctx := context.Background()
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
-	if err != nil {
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	id, err := m.docker.CreateContainer(ctx, PodCryptHelperName(pod), ContainerCreateConfig{
-		Image:      "ratchet-sandbox:latest",
-		HostConfig: HostConfig{PidMode: "container:" + insp.ID},
-	})
-	if err != nil {
+	m.BeginTurn(pod.ID) // busy: updated live, not reaped
+	pod.CPULimit = 2
+	if err := m.ApplyPodLimits(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.docker.StartContainer(ctx, id); err != nil {
-		t.Fatal(err)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h := f.containers[PodCryptHelperName(pod)]
+	if h == nil || h.nanoCPUs != 2_000_000_000 || h.memory != cryptHelperMemory {
+		t.Fatalf("helper after limit change: %+v", h)
 	}
 }

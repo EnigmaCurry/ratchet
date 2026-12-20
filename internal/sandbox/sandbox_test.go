@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -157,6 +156,14 @@ type fakeDocker struct {
 	// ("localhost/<short name>") and a user-defined network reported as
 	// NetworkMode "bridge", named only under NetworkSettings.Networks.
 	podmanInspect bool
+
+	// cryptExecs records every cryptmount exec (in a crypt helper);
+	// cryptMountFail, when set, fails "cryptmount mount" with that message.
+	cryptExecs     []fakeCryptExec
+	cryptMountFail string
+	// startHook, when set, may fail a container start with a status and
+	// message (e.g. an entrypoint missing from the image).
+	startHook func(c *fakeContainer) (status int, msg string)
 
 	// removedOrder lists removed containers by name, in order;
 	// removeRefused the removals refused for a dependent container.
@@ -873,6 +880,14 @@ func (f *fakeDocker) handleContainerStart(w http.ResponseWriter, _ *http.Request
 		_, _ = io.WriteString(w, `{"message":"No such container"}`)
 		return
 	}
+	if f.startHook != nil {
+		if status, msg := f.startHook(c); status != 0 {
+			f.mu.Unlock()
+			w.WriteHeader(status)
+			_, _ = fmt.Fprintf(w, `{"message":%q}`, msg)
+			return
+		}
+	}
 	c.running = true
 	c.procs = []*fakeProc{
 		{pid: 1, cmd: "/usr/bin/tini -- sleep infinity", running: true},
@@ -1198,6 +1213,8 @@ func (f *fakeDocker) run(cmd []string, env []string, stdin []byte, c *fakeContai
 			return h(c, cmd)
 		}
 		return "4\t" + cmd[len(cmd)-1] + "\n", "", 0
+	case cryptmountPath:
+		return f.runCryptmount(cmd, env, stdin, c)
 	case "python3":
 		// ListWorkspaceDir's listing script; the fake reports an empty directory.
 		return "[]", "", 0
@@ -3218,30 +3235,34 @@ func TestEncryptedPodGocryptfsBootReapAndLock(t *testing.T) {
 		t.Fatalf("expected unlocked+reaped status, got %+v", st)
 	}
 
-	// 3. Boot container -> volume mounted at /var/lib/ratchet-cipher, FUSE capabilities set,
-	// hex DEK piped via stdin (never in Env or Cmd), and gocryptfs treated as a system anchor.
+	// 3. Boot -> the Pod container has no volume, /dev/fuse or capability of
+	// its own; its crypt helper holds the ciphertext volume and gets the hex
+	// DEK over its mount exec's stdin (never in Env or Cmd); gocryptfs is
+	// treated as a system anchor.
 	if err := m.EnsurePodResources(ctx, pod); err != nil {
 		t.Fatalf("EnsurePodResources unlocked: %v", err)
 	}
 	f.mu.Lock()
 	c := f.containers["ratchet-pod-secret"]
-	if c == nil {
+	h := f.containers[PodCryptHelperName(pod)]
+	if c == nil || h == nil {
 		f.mu.Unlock()
-		t.Fatal("expected ratchet-pod-secret container")
+		t.Fatalf("expected ratchet-pod-secret and its helper: %v %v", c, h)
 	}
 	binds := append([]string(nil), c.binds...)
 	caps := append([]string(nil), c.capAdd...)
 	devs := append([]DeviceMapping(nil), c.devices...)
+	hbinds := append([]string(nil), h.binds...)
 	mounted := c.gocryptfsMounted
 	stdinHex := c.gocryptfsStdin
-	envStr := strings.Join(c.env, "\n")
+	envStr := strings.Join(append(append([]string(nil), c.env...), h.env...), "\n")
 	f.mu.Unlock()
 
-	if len(binds) == 0 || binds[0] != "ratchet-ws-secret:/var/lib/ratchet-cipher" {
-		t.Fatalf("unexpected encrypted binds: %v", binds)
+	if len(binds) != 0 || len(caps) != 0 || len(devs) != 0 {
+		t.Fatalf("encrypted Pod container binds=%v caps=%v devs=%v, want none", binds, caps, devs)
 	}
-	if !slices.Contains(caps, "SYS_ADMIN") || len(devs) != 1 || devs[0].PathOnHost != "/dev/fuse" {
-		t.Fatalf("missing FUSE capability/device: caps=%v devs=%v", caps, devs)
+	if len(hbinds) != 1 || hbinds[0] != "ratchet-ws-secret:/cipher" {
+		t.Fatalf("unexpected crypt helper binds: %v", hbinds)
 	}
 	if !mounted || len(stdinHex) != 64 {
 		t.Fatalf("expected 64-char hex DEK over stdin, mounted=%v len=%d", mounted, len(stdinHex))
@@ -3956,7 +3977,7 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 	assertUsers()
 }
 
-func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
+func TestEncryptedPodNoRootExecInPod(t *testing.T) {
 	m, f := newTestManager(t, "", nil)
 	kr := &fakeKeyring{deks: map[string][]byte{"pod-secret": bytes.Repeat([]byte{0xab}, 32)}}
 	m.SetKeyring(kr)
@@ -3984,53 +4005,34 @@ func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
 		t.Fatal("encrypted Pod must not run the unencrypted ownership chown")
 	}
 
-	execs := snapshotExecs(f)
-	var mountExec *ExecConfig
-	for i := range execs {
-		ex := &execs[i]
+	// Backlog #103: no root exec runs in the Pod container. The only root
+	// execs are the firewall sidecar's and cryptmount's, in the crypt helper.
+	mounts := 0
+	f.mu.Lock()
+	for _, ex := range f.execs {
 		switch {
-		case ex.User == sandboxRootUserSpec:
-			isMount := strings.Contains(rootExecScript(*ex), "gocryptfs -q")
-			if isMount {
-				mountExec = ex
-			} else if firewallNftExec(*ex) {
-				// runs strictly inside the isolated ratchet-fw-* sidecar
-			} else {
-				t.Errorf("unexpected root exec: %v", ex.Cmd)
+		case ex.cfg.User == sandboxRootUserSpec && len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == cryptmountPath:
+			if ex.container.name != PodCryptHelperName(pod) {
+				t.Errorf("cryptmount exec in %s", ex.container.name)
 			}
-		case ex.User == sandboxUserSpec:
-			// expected for the FUSE-mount probe and any other unprivileged exec
+			if len(ex.cfg.Cmd) > 1 && ex.cfg.Cmd[1] == "mount" {
+				mounts++
+			}
+		case ex.cfg.User == sandboxRootUserSpec && firewallNftExec(ex.cfg):
+			// runs strictly inside the isolated ratchet-fw-* sidecar
+		case ex.cfg.User == sandboxRootUserSpec:
+			t.Errorf("unexpected root exec in %s: %v", ex.container.name, ex.cfg.Cmd)
+		case ex.cfg.User == sandboxUserSpec:
+			if ex.container.name != PodContainerName(pod) {
+				t.Errorf("unprivileged exec outside the Pod: %s %v", ex.container.name, ex.cfg.Cmd)
+			}
 		default:
-			t.Errorf("unexpected exec user %q: %v", ex.User, ex.Cmd)
+			t.Errorf("unexpected exec user %q: %v", ex.cfg.User, ex.cfg.Cmd)
 		}
 	}
-	if mountExec == nil {
-		t.Fatal("gocryptfs mount exec not found running as root")
-	}
-	if !strings.Contains(rootExecScript(*mountExec), "-allow_other") {
-		t.Errorf("mount script missing -allow_other: %q", rootExecScript(*mountExec))
-	}
-	// gocryptfs itself runs as the sandbox user: as root it switches to each
-	// caller's credentials per operation, which fails with EPERM under
-	// concurrent load. The key goes in on stdin, which uid 1000 cannot reopen
-	// as /dev/stdin.
-	script := rootExecScript(*mountExec)
-	if !strings.Contains(script, "setpriv --reuid=1000 --regid=1000 --clear-groups") ||
-		!strings.Contains(script, "asuser gocryptfs -q -allow_other") ||
-		!strings.Contains(script, "asuser gocryptfs -init") {
-		t.Errorf("mount script must run gocryptfs (init and mount) as 1000:1000: %q", script)
-	}
-	if strings.Contains(script, "-force_owner") || strings.Contains(script, "-passfile /dev/stdin") {
-		t.Errorf("mount script still uses root-mode gocryptfs options: %q", script)
-	}
-	// The ciphertext dir and mountpoint must belong to the sandbox user before the mount.
-	chownAt := strings.Index(script, "chown -h 1000:1000 /var/lib/ratchet-cipher")
-	mountAt := strings.Index(script, "gocryptfs -q -allow_other")
-	if chownAt < 0 || mountAt < 0 || chownAt > mountAt {
-		t.Errorf("mount script must chown /var/lib/ratchet-cipher to 1000:1000 before mounting: %q", script)
-	}
-	if at := strings.Index(script, "chown -h 1000:1000 /workspace"); at < 0 || at > mountAt {
-		t.Errorf("mount script must chown the /workspace mountpoint to 1000:1000 before mounting: %q", script)
+	f.mu.Unlock()
+	if mounts != 1 {
+		t.Fatalf("cryptmount mount execs = %d, want 1", mounts)
 	}
 
 	// A bot/file exec after the mount must be unprivileged.
@@ -4925,4 +4927,58 @@ func TestSandboxDockerfileIncludesBasicUnixAndNetworkingTools(t *testing.T) {
 			t.Errorf("sandbox Dockerfile lists apt package %q %d times; deduplicate", pkg, count)
 		}
 	}
+}
+
+// fakeCryptExec is one cryptmount exec seen by the fake engine.
+type fakeCryptExec struct {
+	helper string // the helper container's name
+	cmd    []string
+	env    []string
+	stdin  string
+}
+
+// runCryptmount imitates cryptmount in a crypt helper: "mount" marks the Pod
+// container the helper joined (PidMode) as mounted with the key from stdin,
+// "check" reports whether it is, "umount" unmounts it.
+func (f *fakeDocker) runCryptmount(cmd, env []string, stdin []byte, c *fakeContainer) (string, string, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cryptExecs = append(f.cryptExecs, fakeCryptExec{helper: c.name, cmd: append([]string(nil), cmd...), env: append([]string(nil), env...), stdin: string(stdin)})
+	var pod *fakeContainer
+	if target, ok := strings.CutPrefix(c.pidMode, "container:"); ok {
+		pod = f.lookup(target)
+	}
+	if len(cmd) < 2 {
+		return "", "usage", 2
+	}
+	switch cmd[1] {
+	case "mount":
+		if f.cryptMountFail != "" {
+			return "", "cryptmount mount: " + f.cryptMountFail, 1
+		}
+		if pod == nil || !pod.running {
+			return "", "cryptmount mount: no Pod", 1
+		}
+		pod.gocryptfsMounted = true
+		pod.gocryptfsStdin = strings.TrimSpace(string(stdin))
+		return "mounted /workspace", "", 0
+	case "check":
+		if pod != nil && pod.running && pod.gocryptfsMounted && c.running {
+			return "", "", 0
+		}
+		return "", "cryptmount check: not mounted", 1
+	case "umount":
+		if pod != nil {
+			pod.gocryptfsMounted = false
+		}
+		return "", "", 0
+	}
+	return "", "usage", 2
+}
+
+// has reports whether a container named name exists.
+func (f *fakeDocker) has(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.containers[name] != nil
 }

@@ -29,14 +29,14 @@ func TestPodContainerHardeningProfiles(t *testing.T) {
 		// on every engine, identified or not.
 		for _, rt := range []RuntimeInfo{podman, unprobed} {
 			o := podContainerHardening(rt, enc)
-			if !reflect.DeepEqual(o.CapDrop, h.CapDrop) || !reflect.DeepEqual(o.CapAdd, h.CapAdd) || strings.TrimSuffix(o.Label, ":nnp") != strings.TrimSuffix(h.Label, ":nnp") {
+			if !reflect.DeepEqual(o.CapDrop, h.CapDrop) || !reflect.DeepEqual(o.CapAdd, h.CapAdd) || strings.Replace(o.Label, ":nnp", "", 1) != strings.Replace(h.Label, ":nnp", "", 1) {
 				t.Errorf("enc=%v: profile for %+v = %+v, differs from docker's %+v", enc, rt, o, h)
 			}
 		}
 		if slices.Contains(h.CapDrop, "ALL") {
 			t.Errorf("enc=%v: CapDrop ALL", enc)
 		}
-		for _, c := range podKeptCaps(enc) {
+		for _, c := range podKeptCaps() {
 			if slices.Contains(h.CapDrop, c) {
 				t.Errorf("enc=%v drops kept %s", enc, c)
 			}
@@ -46,22 +46,38 @@ func TestPodContainerHardeningProfiles(t *testing.T) {
 				t.Errorf("enc=%v keeps %s", enc, c)
 			}
 		}
-		if !enc {
-			if len(h.CapAdd) != 0 || !slices.Contains(h.CapDrop, "SETUID") || !reflect.DeepEqual(h.SecurityOpt, []string{"no-new-privileges"}) || !h.NoNewPrivileges {
-				t.Errorf("unencrypted = %+v", h)
-			}
-		} else {
-			if !reflect.DeepEqual(h.CapAdd, []string{"SYS_ADMIN"}) || h.NoNewPrivileges || slices.Contains(h.SecurityOpt, "no-new-privileges") ||
-				!reflect.DeepEqual(h.SecurityOpt, docker.EncryptedSecurityOpts()) {
-				t.Errorf("encrypted = %+v", h)
-			}
-			if !reflect.DeepEqual(podContainerHardening(podman, true).SecurityOpt, podman.EncryptedSecurityOpts()) {
-				t.Error("podman encrypted MAC options")
+		// Encrypted or not, the Pod has the same profile (backlog #103: the
+		// crypt helper mounts the workspace): nothing added, SETUID, SETGID,
+		// FOWNER and SYS_ADMIN dropped, no-new-privileges, no MAC opt-out.
+		if len(h.CapAdd) != 0 || !reflect.DeepEqual(h.SecurityOpt, []string{"no-new-privileges"}) || !h.NoNewPrivileges {
+			t.Errorf("enc=%v = %+v", enc, h)
+		}
+		for _, c := range []string{"SETUID", "SETGID", "FOWNER", "SYS_ADMIN"} {
+			if !slices.Contains(h.CapDrop, c) {
+				t.Errorf("enc=%v keeps %s", enc, c)
 			}
 		}
 	}
-	if a, b := podContainerHardening(docker, false).Label, podContainerHardening(docker, true).Label; a == b || a == "" {
-		t.Errorf("labels must differ and be set: %q %q", a, b)
+	plain, enc := podContainerHardening(docker, false), podContainerHardening(docker, true)
+	if !reflect.DeepEqual(plain.CapDrop, enc.CapDrop) || !reflect.DeepEqual(plain.SecurityOpt, enc.SecurityOpt) {
+		t.Errorf("encrypted profile %+v differs from unencrypted %+v", enc, plain)
+	}
+	// The label still tells them apart, and an in-Pod-mount (v1) encrypted
+	// container is recreated.
+	if plain.Label == enc.Label || plain.Label == "" || !strings.HasPrefix(enc.Label, "v2:") || !strings.HasSuffix(enc.Label, ":encext") {
+		t.Errorf("labels: unencrypted %q, encrypted %q", plain.Label, enc.Label)
+	}
+	if old := "v1:caps=CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID,SYS_ADMIN"; enc.Label == old {
+		t.Error("encrypted label unchanged from the in-Pod mount profile")
+	}
+	// SELinux hosts (untested stop-gap): label=disable on the encrypted Pod
+	// only.
+	sel := RuntimeInfo{Kind: "podman", SELinux: true}
+	if h := podContainerHardening(sel, true); !slices.Contains(h.SecurityOpt, "label=disable") || !slices.Contains(h.SecurityOpt, "no-new-privileges") || !strings.HasSuffix(h.Label, ":nolabel") {
+		t.Errorf("selinux encrypted = %+v", h)
+	}
+	if h := podContainerHardening(sel, false); slices.Contains(h.SecurityOpt, "label=disable") {
+		t.Errorf("selinux unencrypted = %+v", h)
 	}
 }
 
@@ -104,9 +120,6 @@ func TestHasPodHardeningNeedsHostConfigWitness(t *testing.T) {
 			return &ci
 		}
 		var podmanAdd []string
-		if enc {
-			podmanAdd = []string{"CAP_SYS_ADMIN"}
-		}
 		ok := []*ContainerInspect{
 			mk(want.CapDrop, want.CapAdd, want.SecurityOpt),
 			// Podman: only the drops from its default set, CAP_ prefixed.
@@ -129,11 +142,7 @@ func TestHasPodHardeningNeedsHostConfigWitness(t *testing.T) {
 				return c
 			}(),
 		}
-		if !enc {
-			bad["no nnp"] = mk(want.CapDrop, want.CapAdd, nil)
-		} else {
-			bad["no SYS_ADMIN"] = mk(want.CapDrop, nil, want.SecurityOpt)
-		}
+		bad["no nnp"] = mk(want.CapDrop, want.CapAdd, nil)
 		for name, ci := range bad {
 			if hasPodHardening(ci, want) {
 				t.Errorf("enc=%v %s accepted", enc, name)
@@ -487,7 +496,7 @@ func TestEncryptedPodRefusedOnPodman(t *testing.T) {
 				if err != nil || avail != nil || st.Error != "" {
 					t.Fatalf("Docker: ensure=%v available=%v status error=%q", err, avail, st.Error)
 				}
-				if c == nil || !slices.Contains(c.capAdd, "SYS_ADMIN") {
+				if c == nil || !f.has(PodCryptHelperName(pod)) {
 					t.Fatalf("Docker: encrypted Pod container %+v", c)
 				}
 				return
@@ -743,7 +752,7 @@ func TestEncryptedBootFreshProbeRefusesPodman(t *testing.T) {
 				return
 			}
 			// Docker, or a failed fresh probe (the cached kind stands).
-			if err != nil || c == nil || !slices.Contains(c.capAdd, "SYS_ADMIN") {
+			if err != nil || c == nil || !f.has(PodCryptHelperName(pod)) {
 				t.Fatalf("ensure = %v, container %+v", err, c)
 			}
 		})

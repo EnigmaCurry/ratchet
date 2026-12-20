@@ -1,7 +1,11 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -11,6 +15,213 @@ import (
 // helper binary (internal/sandbox/cryptmount), which mounts an encrypted
 // Pod's gocryptfs workspace from its helper container (backlog #103).
 const cryptmountPath = "/usr/local/libexec/ratchet/cryptmount"
+
+// An encrypted Pod's workspace (backlog #103). The Pod container has the
+// profile of an unencrypted Pod (pod_hardening.go) and only a read-only
+// placeholder tmpfs at /workspace. Its crypt helper container,
+// ratchet-crypt-<pod>, runs the operator's sandbox image as root, joins only
+// the Pod container's PID namespace, and has the ciphertext volume and
+// /dev/fuse. cryptmount (internal/sandbox/cryptmount) mounts the FUSE
+// filesystem at /workspace inside the Pod's mount namespace and serves it
+// with gocryptfs from the helper: the plaintext mount exists in the Pod's
+// mount namespace only, the bot never sees the ciphertext, and gocryptfs
+// runs non-dumpable with no capabilities. The helper's main process
+// (cryptmount supervise) exits when gocryptfs does, so a running helper
+// means a serving workspace.
+const (
+	// cryptHelperRole is the helper's ratchet.role label.
+	cryptHelperRole = "cryptmount"
+	// cryptHelperHardening is the helper's ratchet.hardening label; bump it
+	// when cryptHelperConfig changes in a way that must recreate helpers.
+	cryptHelperHardening = "crypt-v1"
+	// cryptHelperCipherDir is where the helper mounts the ciphertext volume.
+	cryptHelperCipherDir = "/cipher"
+	// cryptHelperMemory caps the helper (gocryptfs's page cache and buffers),
+	// outside the user's quota; its CPU limit is the Pod's.
+	cryptHelperMemory = 256 << 20
+	// encryptedWorkspacePlaceholderOpts is the Pod's /workspace before the
+	// mount (and if it ever goes): read-only, so nothing written there lands
+	// as plaintext in the container's layer.
+	encryptedWorkspacePlaceholderOpts = "ro,nosuid,nodev,noexec,mode=0555,size=4k"
+	cryptHelperRunTmpfsOpts           = "rw,nosuid,nodev,noexec,size=1m,mode=0700"
+	cryptHelperTmpTmpfsOpts           = "rw,nosuid,nodev,noexec,size=64k,mode=0700"
+)
+
+// cryptHelperCaps are the helper's capabilities (all else dropped): setns()
+// into the Pod's mount namespace needs SYS_ADMIN and SYS_CHROOT, opening
+// another uid's /proc/1/ns/mnt SYS_PTRACE, the FUSE mount SYS_ADMIN, starting
+// gocryptfs as 1001/1000 SETUID and SETGID, re-owning an old root-owned
+// volume CHOWN, DAC_OVERRIDE and FOWNER, and stopping gocryptfs on an
+// explicit lock KILL. Root keeps them under no-new-privileges; gocryptfs (non
+// root) gets none.
+var cryptHelperCaps = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"}
+
+// cryptHelperEnv is the whole environment of the helper and of every exec in
+// it (root): a fixed PATH and no loader variables, never the Pod's Env.
+var cryptHelperEnv = []string{
+	"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	"LD_PRELOAD=",
+	"LD_LIBRARY_PATH=",
+}
+
+// encryptedPodTmpfs is the Pod container's tmpfs map for an encrypted Pod.
+func encryptedPodTmpfs() map[string]string {
+	return map[string]string{workspaceDir: encryptedWorkspacePlaceholderOpts}
+}
+
+// cryptHelperConfig returns the create request for pod's crypt helper,
+// joined to the Pod container podCID.
+func (m *SandboxManager) cryptHelperConfig(rt RuntimeInfo, pod model.Pod, podCID string) ContainerCreateConfig {
+	return ContainerCreateConfig{
+		// Always the operator's image, never the Pod's (custom or derived):
+		// this container is root with SYS_ADMIN and gets the volume key.
+		Image:      m.operatorSandboxImage(),
+		Env:        append([]string(nil), cryptHelperEnv...),
+		WorkingDir: "/",
+		Entrypoint: []string{cryptmountPath},
+		Cmd:        []string{"supervise"},
+		User:       sandboxRootUserSpec,
+		Labels: map[string]string{
+			"ratchet.pod":     podResourceKey(pod),
+			"ratchet.role":    cryptHelperRole,
+			podHardeningLabel: cryptHelperHardening,
+		},
+		HostConfig: HostConfig{
+			// The Pod's /proc/1/ns/mnt is all it needs from the Pod; with
+			// Init its own init would be PID 1 of nothing.
+			Init:           false,
+			PidMode:        "container:" + podCID,
+			NetworkMode:    "none",
+			ReadonlyRootfs: true,
+			Binds:          []string{PodVolumeName(pod) + ":" + cryptHelperCipherDir},
+			CapDrop:        []string{"ALL"},
+			CapAdd:         append([]string(nil), cryptHelperCaps...),
+			Devices: []DeviceMapping{{
+				PathOnHost:        "/dev/fuse",
+				PathInContainer:   "/dev/fuse",
+				CgroupPermissions: "rwm",
+			}},
+			SecurityOpt: append([]string{"no-new-privileges"}, rt.EncryptedSecurityOpts()...),
+			Tmpfs: map[string]string{
+				"/run/cryptmount": cryptHelperRunTmpfsOpts,
+				"/tmp":            cryptHelperTmpTmpfsOpts,
+				"/var/tmp":        cryptHelperTmpTmpfsOpts,
+			},
+			Memory:     cryptHelperMemory,
+			MemorySwap: rt.MemorySwapFor(cryptHelperMemory),
+			NanoCPUs:   podNanoCPUs(m.effectiveCPULimit(pod)),
+		},
+	}
+}
+
+// cryptHelperHealthy reports whether pod's crypt helper serves the workspace
+// of the Pod container podCID: it runs from the operator's image with the
+// current profile, joined to podCID, and cryptmount check finds a live
+// gocryptfs mount at /workspace in the Pod (a mount whose gocryptfs died
+// stays listed but answers ENOTCONN; check stats it, with a timeout).
+func (m *SandboxManager) cryptHelperHealthy(ctx context.Context, pod model.Pod, podCID string) bool {
+	insp, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod))
+	if err != nil || !insp.State.Running || insp.HostConfig.PidMode != "container:"+podCID ||
+		!sameImageRef(insp.Config.Image, m.operatorSandboxImage()) ||
+		insp.Config.Labels[podHardeningLabel] != cryptHelperHardening {
+		return false
+	}
+	_, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+		User:         sandboxRootUserSpec,
+		Env:          append([]string(nil), cryptHelperEnv...),
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/",
+		Cmd:          []string{cryptmountPath, "check", "-pid", "1", "-target", workspaceDir},
+	}, false)
+	return err == nil && code == 0
+}
+
+// errCryptHelperMissing marks a helper that could not start because the
+// operator's sandbox image predates cryptmount.
+var errCryptHelperMissing = errors.New("the operator sandbox image has no cryptmount helper")
+
+// startCryptHelperLocked creates and starts pod's crypt helper joined to the
+// running Pod container podCID, then mounts and serves the encrypted
+// workspace in it: the hex DEK goes on the exec's stdin only, never in a
+// command line, the environment, a label or a file. On error the caller
+// removes the helper and the Pod container. Caller must hold ps.mu.
+func (m *SandboxManager) startCryptHelperLocked(ctx context.Context, rt RuntimeInfo, pod model.Pod, podCID string, dek []byte) error {
+	name := PodCryptHelperName(pod)
+	_ = m.docker.RemoveContainer(ctx, name, true)
+	cfg := m.cryptHelperConfig(rt, pod, podCID)
+	hid, err := m.docker.CreateContainer(ctx, name, cfg)
+	if errors.Is(err, ErrNotFound) {
+		if perr := m.docker.PullImage(ctx, cfg.Image); perr != nil {
+			return fmt.Errorf("encrypted workspace: pull operator sandbox image %q: %w", cfg.Image, perr)
+		}
+		hid, err = m.docker.CreateContainer(ctx, name, cfg)
+	}
+	if err != nil {
+		return fmt.Errorf("encrypted workspace: create helper: %w", err)
+	}
+	if err := m.docker.StartContainer(ctx, hid); err != nil {
+		if looksLikeMissingExecutable(err) {
+			return fmt.Errorf("encrypted workspace: %w %s (%v): rebuild it with `ratchet sandbox build` (or `just build-sandbox`) and try again", errCryptHelperMissing, cryptmountPath, err)
+		}
+		return fmt.Errorf("encrypted workspace: start helper: %w", err)
+	}
+	execID, err := m.docker.CreateExec(ctx, hid, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/",
+		User:         sandboxRootUserSpec,
+		Env:          append([]string(nil), cryptHelperEnv...),
+		Cmd: []string{cryptmountPath, "mount", "-pid", "1", "-target", workspaceDir,
+			"-cipher", cryptHelperCipherDir, "-uid", "1000", "-ruid", "1001"},
+	})
+	if err != nil {
+		return fmt.Errorf("encrypted workspace: create mount exec: %w", err)
+	}
+	hexKey := make([]byte, hex.EncodedLen(len(dek))+1)
+	hex.Encode(hexKey, dek)
+	hexKey[len(hexKey)-1] = '\n'
+	defer zeroKey(hexKey)
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, bytes.NewReader(hexKey))
+	if err != nil {
+		return fmt.Errorf("encrypted workspace: mount: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("encrypted workspace: mount failed (exit %d): %s", code, strings.TrimSpace(string(stdout)+string(stderr)))
+	}
+	return nil
+}
+
+// looksLikeMissingExecutable reports whether a container start failed
+// because its entrypoint does not exist in the image.
+func looksLikeMissingExecutable(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, cryptmountPath) && (strings.Contains(msg, "no such file") || strings.Contains(msg, "not found")) ||
+		strings.Contains(msg, "executable file not found")
+}
+
+// stopCryptHelperLocked stops gocryptfs and detaches pod's workspace at once
+// (cryptmount umount), before the helper and the Pod container are removed:
+// on an explicit lock the plaintext disappears in milliseconds, however long
+// the engine takes to remove containers. Best effort. Caller must hold ps.mu.
+func (m *SandboxManager) stopCryptHelperLocked(ctx context.Context, pod model.Pod) {
+	if strings.TrimSpace(podResourceKey(pod)) == "" {
+		return
+	}
+	insp, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod))
+	if err != nil || !insp.State.Running {
+		return
+	}
+	_, _, _, _ = m.execInContainer(ctx, insp.ID, ExecConfig{
+		User:         sandboxRootUserSpec,
+		Env:          append([]string(nil), cryptHelperEnv...),
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/",
+		Cmd:          []string{cryptmountPath, "umount", "-pid", "1", "-target", workspaceDir},
+	}, false)
+}
 
 // PodCryptHelperName returns the name of an encrypted Pod's helper
 // container, which joins the Pod container's PID namespace and serves its
