@@ -2345,10 +2345,19 @@ trap - EXIT
 // where KIND is MISSING, DIR, SPECIAL or FILE. Exit codes: 43 = path resolves
 // outside /workspace (or reserved .ratchet), 44 = an intermediate parent is an
 // existing non-directory, 45 = nearest existing ancestor is not writable.
+//
+// The ancestor walk starts at dst's parent, never at dst itself: dst is the
+// leaf that is classified below, so an existing regular file (or FIFO) there
+// is FILE (or SPECIAL), not a non-directory parent component; a dangling
+// symlink among the ancestors stops the walk as a non-directory (44). Any
+// symlink at
+// dst, dangling or not, is refused (DIR or SPECIAL) because
+// writeSecretFileScript will not write through one; a symlink resolving
+// outside /workspace (or that cannot be resolved) is exit 43.
 const inspectSecretTargetScript = `# ratchet-secret-inspect
 dst="$1"
-anc="$dst"
-while [ ! -e "$anc" ]; do
+anc="$(dirname "$dst")"
+while [ ! -e "$anc" ] && [ ! -L "$anc" ]; do
   anc="$(dirname "$anc")"
 done
 if [ ! -d "$anc" ]; then
@@ -2361,7 +2370,7 @@ case "$real_anc" in
   "$real_ws"|"$real_ws"/*) ;;
   *) echo "path escapes /workspace" >&2; exit 43 ;;
 esac
-if [ ! -e "$dst" ]; then
+if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
   if ! { [ -w "$anc" ] && [ -x "$anc" ]; }; then
     echo "ERR:parent directory $anc is not writable" >&2
     exit 45
@@ -2395,7 +2404,7 @@ if [ -d "$dst" ]; then
   printf 'DIR|0|0\n'
   exit 0
 fi
-if [ ! -f "$dst" ]; then
+if [ -L "$dst" ] || [ ! -f "$dst" ]; then
   printf 'SPECIAL|0|0\n'
   exit 0
 fi

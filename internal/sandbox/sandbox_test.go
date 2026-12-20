@@ -1636,7 +1636,10 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	return "", "", 0
 }
 
-// runSecretInspect emulates inspectSecretTargetScript against the fake FS.
+// runSecretInspect emulates inspectSecretTargetScript against the fake FS
+// (which has no symlinks or special files): the ancestor walk starts at dst's
+// parent, an existing file among the ancestors is exit 44, an existing file at
+// dst is FILE, a directory at dst is DIR.
 func (f *fakeDocker) runSecretInspect(cmd []string) (string, string, int) {
 	if len(cmd) < 5 {
 		return "", "sh: bad args", 1
@@ -1645,39 +1648,37 @@ func (f *fakeDocker) runSecretInspect(cmd []string) (string, string, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	_, fileExists := f.fs[dst]
-	_, dirExists := f.dirs[dst]
+	inWS := func(p string) bool { return p == "/workspace" || strings.HasPrefix(p, "/workspace/") }
+	reserved := func(p string) bool {
+		return p == "/workspace/.ratchet" || strings.HasPrefix(p, "/workspace/.ratchet/")
+	}
+	isDir := func(p string) bool { return p == "/" || p == "/workspace" || f.dirs[p] }
+	exists := func(p string) bool {
+		_, fe := f.fs[p]
+		return fe || isDir(p)
+	}
 
-	if !fileExists && !dirExists {
-		anc := dst
-		for {
-			if _, fe := f.fs[anc]; fe {
-				break
-			}
-			if _, de := f.dirs[anc]; de {
-				break
-			}
-			parent := filepath.Dir(anc)
-			if parent == anc {
-				break
-			}
-			anc = parent
-		}
-		if _, fe := f.fs[anc]; fe {
-			if _, de := f.dirs[anc]; !de {
-				return "", "ERR:parent component " + anc + " is an existing non-directory", 44
-			}
-		}
-		if anc != "/workspace" && !strings.HasPrefix(anc, "/workspace/") {
-			return "", "path escapes /workspace", 43
-		}
-		if anc == "/workspace/.ratchet" || strings.HasPrefix(anc, "/workspace/.ratchet/") {
+	anc := filepath.Dir(dst)
+	for !exists(anc) {
+		anc = filepath.Dir(anc)
+	}
+	if !isDir(anc) {
+		return "", "ERR:parent component " + anc + " is an existing non-directory", 44
+	}
+	if !inWS(anc) {
+		return "", "path escapes /workspace", 43
+	}
+	if !exists(dst) {
+		if !inWS(dst) || dst == "/workspace" || reserved(dst) {
 			return "", "path escapes /workspace", 43
 		}
 		return "MISSING|1|0\n", "", 0
 	}
-	if dirExists {
+	if isDir(dst) {
 		return "DIR|0|0\n", "", 0
+	}
+	if dir := filepath.Dir(dst); reserved(dir) || !inWS(dir) {
+		return "", "path escapes /workspace", 43
 	}
 	return fmt.Sprintf("FILE|1|%d\n", len(f.fs[dst])), "", 0
 }
@@ -5150,4 +5151,33 @@ func (f *fakeDocker) runProcFile(mode, path, n string) (string, string, int) {
 		}
 	}
 	return content, "", 0
+}
+
+// TestSecretInspectExistingFileAndFileParent (#122): the preflight walks
+// ancestors from dst's parent, so an existing file at dst is FILE while an
+// existing file used as a parent component is refused with exit 44.
+func TestSecretInspectExistingFileAndFileParent(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	f.setFS("/workspace/sub/token.txt", "abcde")
+	f.mu.Lock()
+	f.dirs["/workspace/sub"] = true
+	f.mu.Unlock()
+
+	info, err := m.InspectSecretTarget(ctx, pod, "/workspace/sub/token.txt")
+	if err != nil {
+		t.Fatalf("existing file: %v", err)
+	}
+	if !info.Exists || !info.IsRegular || info.IsDir || !info.Writable || info.Size != 5 {
+		t.Fatalf("existing file: %+v", info)
+	}
+	if err := m.WriteSecretBytes(ctx, pod, "/workspace/sub/token.txt", []byte("new")); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	for _, p := range []string{"/workspace/sub/token.txt/x", "/workspace/sub/token.txt/x/y"} {
+		if _, err := m.InspectSecretTarget(ctx, pod, p); err == nil || !strings.Contains(err.Error(), "existing non-directory") {
+			t.Fatalf("%s: got %v, want non-directory refusal", p, err)
+		}
+	}
 }
