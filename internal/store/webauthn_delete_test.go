@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -106,5 +107,35 @@ func TestVaultBoundCredentialWrites(t *testing.T) {
 	}
 	if err := s.EnableWebAuthnCredentialVault(ctx, login.ID, user, "w3", "salt-2", "pub-2"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("enable twice: %v", err)
+	}
+}
+
+// Recovery rotation writes only to the Vault whose key it wrapped.
+func TestRotateVaultRecoveryKeyIsVaultBound(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const user = "fay"
+	now := time.Now().UTC()
+	if err := s.RotateVaultRecoveryKey(ctx, user, "pub-1", "rs-x", "rw-x", now); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("no vault: %v", err)
+	}
+	if v, _ := s.GetVaultConfig(ctx, user); v != nil {
+		t.Fatalf("rotation created a vault: %+v", v)
+	}
+	if err := s.SaveVaultConfig(ctx, testVaultConfig(user, "2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RotateVaultRecoveryKey(ctx, user, "pub-1", "rs-x", "rw-x", now); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("replaced vault: %v", err)
+	}
+	if v, _ := s.GetVaultConfig(ctx, user); v.RecoveryWrappedKey != "rw-2" || v.PublicKeyB64 != "pub-2" {
+		t.Fatalf("replaced vault overwritten: %+v", v)
+	}
+	if err := s.RotateVaultRecoveryKey(ctx, user, "pub-2", "rs-y", "rw-y", now); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := s.GetVaultConfig(ctx, user)
+	if v.RecoveryWrappedKey != "rw-y" || v.RecoverySaltB64 != "rs-y" || v.PublicKeyB64 != "pub-2" || v.PRFSaltB64 != "salt-2" || v.RecoveryRotatedAt == nil {
+		t.Fatalf("rotation = %+v", v)
 	}
 }

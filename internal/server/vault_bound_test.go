@@ -1,0 +1,159 @@
+package server_test
+
+import (
+	"context"
+	"encoding/base64"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+)
+
+// hookStore runs before() right before the Vault-dependent writes a handler
+// makes after it has authorized against the Vault it read, so tests can
+// replace or drop the Vault inside that window. Both the Vault-bound methods
+// and their unbound counterparts are hooked, so a handler that regresses to an
+// unbound write is caught too.
+type hookStore struct {
+	model.Store
+	before func()
+}
+
+func (h *hookStore) fire() {
+	if f := h.before; f != nil {
+		h.before = nil
+		f()
+	}
+}
+
+func (h *hookStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error {
+	h.fire()
+	return h.Store.SaveVaultConfig(ctx, cfg)
+}
+
+func (h *hookStore) RotateVaultRecoveryKey(ctx context.Context, user, pub, salt, wrapped string, at time.Time) error {
+	h.fire()
+	return h.Store.RotateVaultRecoveryKey(ctx, user, pub, salt, wrapped, at)
+}
+
+func (h *hookStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	h.fire()
+	return h.Store.CreateWebAuthnCredential(ctx, cred)
+}
+
+func (h *hookStore) CreateWebAuthnCredentialInVault(ctx context.Context, cred model.WebAuthnCredential, pub string) (model.WebAuthnCredential, error) {
+	h.fire()
+	return h.Store.CreateWebAuthnCredentialInVault(ctx, cred, pub)
+}
+
+func newHookedFidoServer(t *testing.T) (*store.SQLiteStore, *hookStore, http.Handler) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	hs := &hookStore{Store: st}
+	return st, hs, newFidoServer(t, hs, vault.New())
+}
+
+// replacementVault is another user's-Vault row (a different keypair) for user.
+func replacementVault(t *testing.T, user string) model.VaultConfig {
+	t.Helper()
+	priv, pub, err := vault.GenerateVaultKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault.ZeroBytes(priv)
+	return model.VaultConfig{User: user, PublicKeyB64: pub, PRFSaltB64: "salt-new", RecoverySaltB64: "rs-new", RecoveryWrappedKey: "rw-new"}
+}
+
+func rotateRecovery(t *testing.T, c fidoClient, rk string) (int, model.RotateRecoveryKeyResponse) {
+	t.Helper()
+	code, body := c.post("/api/security/recovery/rotate", map[string]any{"method": "recovery", "recovery_key": rk})
+	var out model.RotateRecoveryKeyResponse
+	if code == http.StatusOK {
+		mustDecode(t, code, http.StatusOK, body, &out, "rotate")
+	}
+	return code, out
+}
+
+// Rotation works, and the new recovery key opens the same Vault.
+func TestRotateRecoveryKey(t *testing.T) {
+	st, _, srv := newHookedFidoServer(t)
+	key := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("ffffffffffffffffffffffffffffffff"))
+	fin, cookie := bootstrapEnroll(t, st, srv, key, prf)
+	rk, _ := fin["recovery_key"].(string)
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	code, out := rotateRecovery(t, c, rk)
+	if code != http.StatusOK || out.RecoveryKey == "" || out.RecoveryKey == rk {
+		t.Fatalf("rotate code=%d out=%+v", code, out)
+	}
+	assertVaultUnlockable(t, st, userIDOf(t, st, "ryan"), key, prf, out.RecoveryKey)
+	if code, _ := rotateRecovery(t, c, rk); code == http.StatusOK {
+		t.Fatal("the old recovery key still rotates")
+	}
+}
+
+// The Vault is dropped and re-created (another keypair) while a rotation is
+// between unwrapping the old Vault's key and writing: the rotation must not
+// overwrite the new Vault with the old key's recovery slot.
+func TestRotateRecoveryKeyRaceWithReplacedVault(t *testing.T) {
+	st, hs, srv := newHookedFidoServer(t)
+	key := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("gggggggggggggggggggggggggggggggg"))
+	fin, cookie := bootstrapEnroll(t, st, srv, key, prf)
+	rk, _ := fin["recovery_key"].(string)
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	ctx := context.Background()
+
+	repl := replacementVault(t, user)
+	hs.before = func() {
+		if err := st.DeleteVaultConfig(ctx, user); err != nil {
+			t.Error(err)
+		}
+		if _, err := st.CreateVaultWithCredential(ctx, repl, model.WebAuthnCredential{
+			User: user, CredentialIDB64: "new-vault-key", PublicKeyAlg: -7, PublicKeyB64: "pk", WrappedKey: "w-new", CanLogin: true,
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	if code, out := rotateRecovery(t, c, rk); code != http.StatusConflict {
+		t.Fatalf("rotate across a replaced Vault code=%d out=%+v, want 409", code, out)
+	}
+	got, _ := st.GetVaultConfig(ctx, user)
+	if got == nil || got.PublicKeyB64 != repl.PublicKeyB64 || got.RecoveryWrappedKey != repl.RecoveryWrappedKey || got.RecoverySaltB64 != repl.RecoverySaltB64 {
+		t.Fatalf("new Vault was overwritten: %+v", got)
+	}
+}
+
+// The Vault is dropped (not re-created) mid-rotation: the rotation must not
+// resurrect it.
+func TestRotateRecoveryKeyRaceWithDroppedVault(t *testing.T) {
+	st, hs, srv := newHookedFidoServer(t)
+	key := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"))
+	fin, cookie := bootstrapEnroll(t, st, srv, key, prf)
+	rk, _ := fin["recovery_key"].(string)
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	ctx := context.Background()
+
+	hs.before = func() {
+		if err := st.DeleteVaultConfig(ctx, user); err != nil {
+			t.Error(err)
+		}
+	}
+	if code, out := rotateRecovery(t, c, rk); code != http.StatusConflict {
+		t.Fatalf("rotate across a dropped Vault code=%d out=%+v, want 409", code, out)
+	}
+	if got, _ := st.GetVaultConfig(ctx, user); got != nil {
+		t.Fatalf("dropped Vault was re-created: %+v", got)
+	}
+}

@@ -1442,6 +1442,9 @@ type Store interface {
 	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error
 	GetVaultConfig(ctx context.Context, user string) (*VaultConfig, error)
 	DeleteVaultConfig(ctx context.Context, user string) error
+	// RotateVaultRecoveryKey replaces the recovery slot only while the user's
+	// Vault still has public key vaultPubB64 (ErrVaultChanged otherwise).
+	RotateVaultRecoveryKey(ctx context.Context, user, vaultPubB64, recoverySaltB64, recoveryWrappedKey string, rotatedAt time.Time) error
 	// CreateVaultWithCredential and CreateVaultForCredential create a Vault
 	// atomically with its first PRF slot and fail (changing nothing) if the
 	// user already has one.

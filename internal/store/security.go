@@ -206,6 +206,29 @@ func (s *SQLiteStore) GetVaultConfig(ctx context.Context, user string) (*model.V
 	return &cfg, nil
 }
 
+// RotateVaultRecoveryKey replaces the Offline Recovery Key slot of user's
+// Vault, but only while that Vault is the one with public key vaultPubB64 (the
+// key the new slot wraps). If the Vault was dropped, or dropped and re-created,
+// meanwhile it changes nothing and returns ErrVaultChanged: it never re-creates
+// a dropped Vault row nor overwrites a newer Vault.
+func (s *SQLiteStore) RotateVaultRecoveryKey(ctx context.Context, user, vaultPubB64, recoverySaltB64, recoveryWrappedKey string, rotatedAt time.Time) error {
+	if strings.TrimSpace(vaultPubB64) == "" || strings.TrimSpace(recoverySaltB64) == "" || strings.TrimSpace(recoveryWrappedKey) == "" {
+		return fmt.Errorf("store: vault public key and recovery slot are required")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE vault_config SET recovery_salt_b64 = ?, recovery_wrapped_key = ?, recovery_rotated_at = ?
+		 WHERE user = ? AND public_key_b64 = ?`,
+		recoverySaltB64, recoveryWrappedKey, toNanos(rotatedAt), strings.TrimSpace(user), strings.TrimSpace(vaultPubB64),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrVaultChanged
+	}
+	return nil
+}
+
 // DeleteVaultConfig removes a user's Vault configuration when no hardware keys
 // or encrypted Pods remain (or during an explicit operator vault-reset).
 func (s *SQLiteStore) DeleteVaultConfig(ctx context.Context, user string) error {

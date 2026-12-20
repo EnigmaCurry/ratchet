@@ -925,10 +925,20 @@ func (s *Server) handleRotateRecoveryKey(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	now := time.Now().UTC()
-	vcfg.RecoverySaltB64 = saltB64
-	vcfg.RecoveryWrappedKey = wrappedB64
-	vcfg.RecoveryRotatedAt = &now
-	if err := s.deps.Store.SaveVaultConfig(r.Context(), *vcfg); err != nil {
+	// Bound to the Vault the key was unwrapped from (its public key derived
+	// from the unwrapped private key): if that Vault was dropped or replaced
+	// meanwhile, nothing is written, so a dropped Vault is never re-created and
+	// a newer Vault never gets a recovery slot for another key.
+	pubB64, err := vault.VaultPublicKeyB64(vaultPriv)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.deps.Store.RotateVaultRecoveryKey(r.Context(), user, pubB64, saltB64, wrappedB64, now); err != nil {
+		if errors.Is(err, store.ErrVaultChanged) {
+			writeError(w, http.StatusConflict, errVaultChanged.Error())
+			return
+		}
 		s.writeStoreError(w, err)
 		return
 	}
