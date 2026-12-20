@@ -108,9 +108,23 @@ func (s *Server) NotePodVMStatus(st model.PodVMStatus) {
 		defer cancel()
 		pod, err := s.deps.Store.GetPod(ctx, st.PodID)
 		if err != nil {
+			if fresh {
+				s.podPronMu.Lock()
+				if s.podPronSynced[st.PodID] == st.ContainerID {
+					delete(s.podPronSynced, st.PodID)
+				}
+				s.podPronMu.Unlock()
+			}
 			return
 		}
-		s.syncPodSpeech(ctx, pod, st.ContainerID)
+		if !s.syncPodSpeech(ctx, pod, st.ContainerID) {
+			s.podPronMu.Lock()
+			if s.podPronSynced[st.PodID] == st.ContainerID {
+				delete(s.podPronSynced, st.PodID)
+			}
+			s.podPronMu.Unlock()
+			return
+		}
 		if !fresh {
 			return
 		}

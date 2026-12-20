@@ -208,8 +208,10 @@ func (c *speechHelperConn) isClosed() bool {
 
 type speechHelperSandbox struct {
 	model.SandboxManager
-	mu    sync.Mutex
-	conns map[string]*speechHelperConn
+	mu            sync.Mutex
+	conns         map[string]*speechHelperConn
+	importErr     error
+	manifestBytes []byte
 }
 
 func (s *speechHelperSandbox) StartPodHelper(_ context.Context, pod model.Pod, _ string, _ []string, _ func([]byte)) (io.ReadWriteCloser, error) {
@@ -226,6 +228,57 @@ func (s *speechHelperSandbox) WriteFileBytesIfActive(context.Context, model.Pod,
 
 func (s *speechHelperSandbox) RemovePodResources(context.Context, model.Pod, bool) error {
 	return nil
+}
+
+func (s *speechHelperSandbox) ImportWorkspace7z(_ context.Context, _ model.Pod, src io.Reader) error {
+	_, _ = io.Copy(io.Discard, src)
+	s.mu.Lock()
+	err := s.importErr
+	s.mu.Unlock()
+	return err
+}
+
+func (s *speechHelperSandbox) ReadFileBytes(_ context.Context, _ model.Pod, path string, _ int) ([]byte, error) {
+	s.mu.Lock()
+	b := s.manifestBytes
+	s.mu.Unlock()
+	if path == podArchiveManifestPath && b != nil {
+		return b, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func (s *speechHelperSandbox) RunBash(context.Context, model.BashRequest) (model.BashResult, error) {
+	return model.BashResult{}, nil
+}
+
+func assertPodSpeechAndPronCleared(t *testing.T, srv *Server, podIDs ...string) {
+	t.Helper()
+	srv.podSpeechMu.Lock()
+	for _, podID := range podIDs {
+		if _, ok := srv.podSpeechOn[podID]; ok {
+			srv.podSpeechMu.Unlock()
+			t.Fatalf("podSpeechOn still contains deleted pod %s", podID)
+		}
+		if _, ok := srv.podSpeech[podID]; ok {
+			srv.podSpeechMu.Unlock()
+			t.Fatalf("podSpeech still contains deleted pod %s", podID)
+		}
+		if _, ok := srv.podSpeechTried[podID]; ok {
+			srv.podSpeechMu.Unlock()
+			t.Fatalf("podSpeechTried still contains deleted pod %s", podID)
+		}
+	}
+	srv.podSpeechMu.Unlock()
+
+	srv.podPronMu.Lock()
+	for _, podID := range podIDs {
+		if _, ok := srv.podPronSynced[podID]; ok {
+			srv.podPronMu.Unlock()
+			t.Fatalf("podPronSynced still contains deleted pod %s", podID)
+		}
+	}
+	srv.podPronMu.Unlock()
 }
 
 func TestDeletePodClearsSpeechState(t *testing.T) {
@@ -309,29 +362,256 @@ func TestDeletePodClearsSpeechState(t *testing.T) {
 		t.Fatal("expected deleted pod's speech helper connection to be closed")
 	}
 
-	srv.podSpeechMu.Lock()
-	for _, podID := range []string{podOn.ID, podOff.ID} {
-		if _, ok := srv.podSpeechOn[podID]; ok {
-			srv.podSpeechMu.Unlock()
-			t.Fatalf("podSpeechOn still contains deleted pod %s", podID)
-		}
-		if _, ok := srv.podSpeech[podID]; ok {
-			srv.podSpeechMu.Unlock()
-			t.Fatalf("podSpeech still contains deleted pod %s", podID)
-		}
-		if _, ok := srv.podSpeechTried[podID]; ok {
-			srv.podSpeechMu.Unlock()
-			t.Fatalf("podSpeechTried still contains deleted pod %s", podID)
-		}
-	}
-	srv.podSpeechMu.Unlock()
+	assertPodSpeechAndPronCleared(t, srv, podOn.ID, podOff.ID)
+}
 
-	srv.podPronMu.Lock()
-	for _, podID := range []string{podOn.ID, podOff.ID} {
-		if _, ok := srv.podPronSynced[podID]; ok {
-			srv.podPronMu.Unlock()
-			t.Fatalf("podPronSynced still contains deleted pod %s", podID)
+type speechRaceStore struct {
+	model.Store
+	mu     sync.Mutex
+	hookFn func(ctx context.Context, id string) (model.Pod, bool, error)
+}
+
+func (r *speechRaceStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	r.mu.Lock()
+	fn := r.hookFn
+	r.mu.Unlock()
+	if fn != nil {
+		if pod, handled, err := fn(ctx, id); handled {
+			return pod, err
 		}
 	}
-	srv.podPronMu.Unlock()
+	return r.Store.GetPod(ctx, id)
+}
+
+func TestLateSyncPodSpeechAfterDeleteDoesNotLeak(t *testing.T) {
+	baseStore, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	ctx := context.Background()
+	const owner = "owner"
+	if _, err := baseStore.EnsureUser(ctx, owner, owner, model.UserRoleAdmin); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	podOn, err := baseStore.CreatePod(ctx, model.Pod{
+		OwnerUserID:   owner,
+		CreatedBy:     owner,
+		Slug:          "race-on",
+		DisplayName:   "Race On",
+		SpeechEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod(podOn): %v", err)
+	}
+	podOff, err := baseStore.CreatePod(ctx, model.Pod{
+		OwnerUserID:   owner,
+		CreatedBy:     owner,
+		Slug:          "race-off",
+		DisplayName:   "Race Off",
+		SpeechEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod(podOff): %v", err)
+	}
+
+	st := &speechRaceStore{Store: baseStore}
+	sb := &speechHelperSandbox{conns: map[string]*speechHelperConn{}}
+	srv := New(Deps{
+		Cfg:             config.Config{AuthMode: "dev", DataDir: t.TempDir()},
+		Store:           st,
+		Sandbox:         sb,
+		TTS:             speechTestTTS{},
+		UserFromContext: func(context.Context) string { return owner },
+	})
+
+	// Pause each NotePodVMStatus goroutine right after it reads its Pod (before
+	// DeletePod runs), then delete both Pods and release the goroutines so
+	// syncPodSpeech runs after deletePodAndResources's final closePodSpeech.
+	var interceptedMu sync.Mutex
+	intercepted := map[string]bool{}
+	fetchedCh := make(chan string, 2)
+	releaseCh := make(chan struct{})
+	recheckedCh := make(chan string, 4)
+
+	st.hookFn = func(ctx context.Context, id string) (model.Pod, bool, error) {
+		interceptedMu.Lock()
+		first := !intercepted[id]
+		if first {
+			intercepted[id] = true
+		}
+		interceptedMu.Unlock()
+		if first {
+			pod, err := baseStore.GetPod(ctx, id)
+			fetchedCh <- id
+			<-releaseCh
+			return pod, true, err
+		}
+		select {
+		case <-releaseCh:
+			pod, err := baseStore.GetPod(ctx, id)
+			recheckedCh <- id
+			return pod, true, err
+		default:
+			return model.Pod{}, false, nil
+		}
+	}
+
+	srv.NotePodVMStatus(model.PodVMStatus{PodID: podOn.ID, State: "active", ContainerID: "c-on"})
+	srv.NotePodVMStatus(model.PodVMStatus{PodID: podOff.ID, State: "active", ContainerID: "c-off"})
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-fetchedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for NotePodVMStatus GetPod before delete")
+		}
+	}
+
+	for _, podID := range []string{podOn.ID, podOff.ID} {
+		req := httptest.NewRequest(http.MethodDelete, "/api/pods/"+podID, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("DELETE /api/pods/%s status=%d body=%s, want 204", podID, rec.Code, rec.Body.String())
+		}
+	}
+
+	close(releaseCh)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-recheckedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for syncPodSpeech GetPod re-check after delete")
+		}
+	}
+
+	// Wait for both background NotePodVMStatus goroutines to finish clearing
+	// their transient entries, then assert nothing remains and no helper started.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		srv.podSpeechMu.Lock()
+		_, hasOn := srv.podSpeechOn[podOn.ID]
+		_, hasOff := srv.podSpeechOn[podOff.ID]
+		srv.podSpeechMu.Unlock()
+		srv.podPronMu.Lock()
+		_, hasPronOn := srv.podPronSynced[podOn.ID]
+		_, hasPronOff := srv.podPronSynced[podOff.ID]
+		srv.podPronMu.Unlock()
+		if !hasOn && !hasOff && !hasPronOn && !hasPronOff {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("deleted pod state leaked after late syncPodSpeech (hasOn=%v hasOff=%v hasPronOn=%v hasPronOff=%v)", hasOn, hasOff, hasPronOn, hasPronOff)
+		}
+	}
+
+	// Also verify a status arriving completely after deletion leaves no podPronSynced entry.
+	srv.NotePodVMStatus(model.PodVMStatus{PodID: podOn.ID, State: "active", ContainerID: "c-late"})
+	select {
+	case <-recheckedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-delete NotePodVMStatus GetPod")
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		srv.podPronMu.Lock()
+		_, hasPron := srv.podPronSynced[podOn.ID]
+		srv.podPronMu.Unlock()
+		if !hasPron {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("post-delete NotePodVMStatus leaked podPronSynced entry")
+		}
+	}
+
+	sb.mu.Lock()
+	started := len(sb.conns)
+	sb.mu.Unlock()
+	if started != 0 {
+		t.Fatalf("StartPodHelper called %d times for deleted pods, want 0", started)
+	}
+	assertPodSpeechAndPronCleared(t, srv, podOn.ID, podOff.ID)
+}
+
+func TestImportWorkspaceRollbackClearsSpeechState(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	const owner = "owner"
+	if _, err := st.EnsureUser(ctx, owner, owner, model.UserRoleAdmin); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	sb := &speechHelperSandbox{conns: map[string]*speechHelperConn{}}
+	srv := New(Deps{
+		Cfg:             config.Config{AuthMode: "dev", DataDir: t.TempDir()},
+		Store:           st,
+		Sandbox:         sb,
+		TTS:             speechTestTTS{},
+		UserFromContext: func(context.Context) string { return owner },
+	})
+
+	runRollbackCase := func(name, slug string, importErr error, manifestBytes []byte) {
+		t.Helper()
+		pod, err := st.CreatePod(ctx, model.Pod{
+			OwnerUserID:   owner,
+			CreatedBy:     owner,
+			Slug:          slug,
+			DisplayName:   slug,
+			SpeechEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("%s CreatePod: %v", name, err)
+		}
+		srv.NotePodVMStatus(model.PodVMStatus{PodID: pod.ID, State: "active", ContainerID: "c-" + slug})
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			srv.podSpeechMu.Lock()
+			live := srv.podSpeechOn[pod.ID] && srv.podSpeech[pod.ID] != nil
+			srv.podSpeechMu.Unlock()
+			srv.podPronMu.Lock()
+			_, pron := srv.podPronSynced[pod.ID]
+			srv.podPronMu.Unlock()
+			if live && pron {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s timed out waiting for speech/pronunciation state", name)
+			}
+		}
+
+		sb.mu.Lock()
+		conn := sb.conns[pod.ID]
+		sb.importErr = importErr
+		sb.manifestBytes = manifestBytes
+		sb.mu.Unlock()
+		if conn == nil {
+			t.Fatalf("%s expected live speech helper connection", name)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/workspace/import?rollback_on_error=1", strings.NewReader("archive-bytes"))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s POST import status=%d body=%s, want 400", name, rec.Code, rec.Body.String())
+		}
+
+		if _, err := st.GetPod(ctx, pod.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s expected rolled-back pod to be deleted, GetPod err=%v", name, err)
+		}
+		if !conn.isClosed() {
+			t.Fatalf("%s expected speech helper connection to close on rollback", name)
+		}
+		assertPodSpeechAndPronCleared(t, srv, pod.ID)
+	}
+
+	// Branch 1: ImportWorkspace7z fails directly.
+	runRollbackCase("import-7z-error", "rb-import-err", model.ErrInvalidArchive, nil)
+	// Branch 2: ImportWorkspace7z succeeds, restorePodArchiveFromWorkspace fails on malformed manifest.
+	runRollbackCase("manifest-restore-error", "rb-manifest-err", nil, []byte("{malformed-json"))
 }

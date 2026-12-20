@@ -1598,8 +1598,19 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		}
 		vault.ZeroBytes(dek)
 	}
+	if err := s.deletePodAndResources(r.Context(), pod); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deletePodAndResources stops a Pod's bots, locks its Vault slot, closes active
+// tunnels and speech relays, removes sandbox resources, deletes the Pod row,
+// and clears cached per-Pod state and disk directories.
+func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error {
 	if s.deps.Actor != nil {
-		if bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); err == nil {
+		if bots, err := s.deps.Store.ListBotsByPod(ctx, pod.ID); err == nil {
 			for _, b := range bots {
 				s.deps.Actor.StopBot(b.ID)
 			}
@@ -1608,24 +1619,26 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Vault != nil {
 		s.deps.Vault.LockPod(pod.ID)
 	}
-	s.podSSH.ClosePod(pod.ID)
+	if s.podSSH != nil {
+		s.podSSH.ClosePod(pod.ID)
+	}
 	s.ClosePodPreviewTunnels(pod.ID)
 	s.ClosePodCDPSessions(pod.ID)
 	s.closePodSpeech(pod.ID)
 	if s.deps.Sandbox != nil {
-		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
+		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
 	}
-	s.purgePodTTSSummaries(r.Context(), pod.ID)
-	if err := s.deps.Store.DeletePod(r.Context(), pod.ID); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
+	s.purgePodTTSSummaries(ctx, pod.ID)
+	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
 	s.closePodSpeech(pod.ID)
+	if err != nil {
+		return err
+	}
 	s.removePodDiskDirs(pod.ID)
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) handleGetPodVM(w http.ResponseWriter, r *http.Request) {
@@ -3585,28 +3598,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body)
 	if err != nil {
 		if rollbackOnErr {
-			bg := context.Background()
-			if s.deps.Actor != nil {
-				if bots, lerr := s.deps.Store.ListBotsByPod(bg, pod.ID); lerr == nil {
-					for _, b := range bots {
-						s.deps.Actor.StopBot(b.ID)
-					}
-				}
-			}
-			if pod.Encrypted && s.deps.Vault != nil {
-				s.deps.Vault.LockPod(pod.ID)
-			}
-			s.podSSH.ClosePod(pod.ID)
-			s.ClosePodPreviewTunnels(pod.ID)
-			s.ClosePodCDPSessions(pod.ID)
-			s.closePodSpeech(pod.ID)
-			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
-			_ = s.deps.Store.DeletePod(bg, pod.ID)
-			s.podPronMu.Lock()
-			delete(s.podPronSynced, pod.ID)
-			s.podPronMu.Unlock()
-			s.closePodSpeech(pod.ID)
-			s.removePodDiskDirs(pod.ID)
+			_ = s.deletePodAndResources(context.Background(), pod)
 		}
 
 		if errors.Is(err, model.ErrPodLocked) {
@@ -3633,28 +3625,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	restoredBots := []string{}
 	if restored, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
 		if rollbackOnErr {
-			bg := context.Background()
-			if s.deps.Actor != nil {
-				if bots, lerr := s.deps.Store.ListBotsByPod(bg, pod.ID); lerr == nil {
-					for _, b := range bots {
-						s.deps.Actor.StopBot(b.ID)
-					}
-				}
-			}
-			if pod.Encrypted && s.deps.Vault != nil {
-				s.deps.Vault.LockPod(pod.ID)
-			}
-			s.podSSH.ClosePod(pod.ID)
-			s.ClosePodPreviewTunnels(pod.ID)
-			s.ClosePodCDPSessions(pod.ID)
-			s.closePodSpeech(pod.ID)
-			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
-			_ = s.deps.Store.DeletePod(bg, pod.ID)
-			s.podPronMu.Lock()
-			delete(s.podPronSynced, pod.ID)
-			s.podPronMu.Unlock()
-			s.closePodSpeech(pod.ID)
-			s.removePodDiskDirs(pod.ID)
+			_ = s.deletePodAndResources(context.Background(), pod)
 		}
 		writeError(w, http.StatusBadRequest, rerr.Error())
 		return

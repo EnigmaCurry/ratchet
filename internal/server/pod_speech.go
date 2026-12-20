@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 // Pod speech: a Pod whose owner has switched on "speech_enabled" may use the
@@ -201,8 +202,9 @@ func (s *Server) podSpeechAvailable() bool {
 
 // syncPodSpeech brings one Pod's relay in line with its setting: started if
 // the Pod allows speech and is running, stopped otherwise. containerID may be
-// "" when the caller does not know it. It never boots a Pod.
-func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID string) {
+// "" when the caller does not know it. It never boots a Pod. It returns false
+// when the Pod no longer exists in the store.
+func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID string) bool {
 	s.podSpeechMu.Lock()
 	if s.podSpeechOn == nil {
 		s.podSpeechOn = map[string]bool{}
@@ -217,7 +219,7 @@ func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID s
 			cur.containerID = containerID
 		}
 		s.podSpeechMu.Unlock()
-		return
+		return true
 	}
 	if cur != nil {
 		delete(s.podSpeech, pod.ID)
@@ -231,8 +233,20 @@ func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID s
 	if cur != nil {
 		_ = cur.conn.Close()
 	}
+	// A NotePodVMStatus or handleUpdatePod goroutine may have read the Pod right
+	// before DeletePod ran; re-checking after storing ensures either delete's
+	// post-DeletePod closePodSpeech or this check removes the entry.
+	if s.deps.Store != nil {
+		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := s.deps.Store.GetPod(checkCtx, pod.ID)
+		cancel()
+		if errors.Is(err, store.ErrNotFound) {
+			s.closePodSpeech(pod.ID)
+			return false
+		}
+	}
 	if !want {
-		return
+		return true
 	}
 
 	starter := s.deps.Sandbox.(podHelperStarter)
@@ -243,7 +257,7 @@ func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID s
 	if err != nil {
 		// A sleeping or locked Pod is the ordinary case; it is tried again when it boots.
 		slog.Debug("pod speech: relay not started", "pod", pod.Slug, "err", err)
-		return
+		return true
 	}
 	b := &podSpeechBridge{containerID: containerID, conn: conn}
 	s.podSpeechMu.Lock()
@@ -251,7 +265,7 @@ func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID s
 		// Someone else started one meanwhile, or the setting was switched off.
 		s.podSpeechMu.Unlock()
 		_ = conn.Close()
-		return
+		return true
 	}
 	s.podSpeech[pod.ID] = b
 	s.podSpeechMu.Unlock()
@@ -265,6 +279,7 @@ func (s *Server) syncPodSpeech(ctx context.Context, pod model.Pod, containerID s
 		s.podSpeechMu.Unlock()
 		slog.Info("pod speech: relay stopped", "pod", pod.Slug, "err", err)
 	}()
+	return true
 }
 
 // closePodSpeech drops a Pod's relay and cached speech state (its container is gone).
