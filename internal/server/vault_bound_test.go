@@ -157,3 +157,39 @@ func TestRotateRecoveryKeyRaceWithDroppedVault(t *testing.T) {
 		t.Fatalf("dropped Vault was re-created: %+v", got)
 	}
 }
+
+// A backup enrollment authorized against one Vault must not store its key
+// (wrapped for that Vault) once the Vault has been replaced.
+func TestBackupEnrollmentAcrossReplacedVaultIsRefused(t *testing.T) {
+	st, hs, srv := newHookedFidoServer(t)
+	keyA := newFidoKey(t)
+	prfA := base64.RawURLEncoding.EncodeToString([]byte("iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"))
+	fin, cookie := bootstrapEnroll(t, st, srv, keyA, prfA)
+	rk, _ := fin["recovery_key"].(string)
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	ctx := context.Background()
+	tok := recoveryStepUp(t, c, rk)
+
+	var rb secBeginResp
+	code, body := c.post("/api/security/webauthn/register/begin", map[string]any{"name": "Backup", "step_up_token": tok})
+	mustDecode(t, code, http.StatusOK, body, &rb, "register/begin (backup)")
+	repl := replacementVault(t, user)
+	hs.before = func() {
+		if err := st.SaveVaultConfig(ctx, repl); err != nil {
+			t.Error(err)
+		}
+	}
+	backup := newFidoKey(t)
+	code, body = c.post("/api/security/webauthn/register/finish", map[string]any{
+		"challenge_id": rb.ChallengeID, "name": "Backup", "step_up_token": tok,
+		"prf_output": base64.RawURLEncoding.EncodeToString([]byte("jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj")),
+		"credential": backup.registrationPayload(t, rb.challenge()),
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("backup enrollment across a replaced Vault code=%d body=%s, want 409", code, body)
+	}
+	if _, err := st.GetWebAuthnCredentialByCredID(ctx, backup.credIDB64()); err == nil {
+		t.Fatal("backup key wrapped for a replaced Vault was stored")
+	}
+}

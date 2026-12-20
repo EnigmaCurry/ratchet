@@ -139,3 +139,60 @@ func TestRotateVaultRecoveryKeyIsVaultBound(t *testing.T) {
 		t.Fatalf("rotation = %+v", v)
 	}
 }
+
+// Only encrypted Pods keep the last Vault key: with just unencrypted Pods the
+// last Vault key may go, and the Vault is dropped with it.
+func TestGuardedDeleteIgnoresUnencryptedPods(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const user = "gus"
+	if err := s.SaveVaultConfig(ctx, testVaultConfig(user, "1")); err != nil {
+		t.Fatal(err)
+	}
+	k := addTestCred(t, s, user, "only", "wrapped", true)
+	if _, err := s.CreatePod(ctx, model.Pod{OwnerUserID: user, CreatedBy: user, Slug: "plain", DisplayName: "Plain"}); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, k.ID, user, false)
+	if err != nil || !dropped {
+		t.Fatalf("delete last vault key with only unencrypted pods: dropped=%v err=%v", dropped, err)
+	}
+	if v, _ := s.GetVaultConfig(ctx, user); v != nil {
+		t.Fatalf("vault kept: %+v", v)
+	}
+}
+
+// Legacy unowned encrypted Pods are visible to active admins (as in
+// ListPodsForUser), so they keep an admin's last Vault key; they do not keep a
+// non-admin's.
+func TestGuardedDeleteCountsAdminsUnownedEncryptedPods(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, u := range []model.User{
+		{ID: "adm", Username: "adm", Role: model.UserRoleAdmin},
+		{ID: "usr", Username: "usr", Role: model.UserRoleUser},
+	} {
+		if _, err := s.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser %s: %v", u.ID, err)
+		}
+		if err := s.SaveVaultConfig(ctx, testVaultConfig(u.ID, u.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy, err := s.CreatePod(ctx, model.Pod{Slug: "legacy", DisplayName: "Legacy", Encrypted: true, AutoLockSeconds: 3600})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if legacy.OwnerUserID != "" {
+		t.Fatalf("legacy pod has an owner: %+v", legacy)
+	}
+	admKey := addTestCred(t, s, "adm", "adm-key", "wrapped", true)
+	usrKey := addTestCred(t, s, "usr", "usr-key", "wrapped", true)
+
+	if _, err := s.DeleteWebAuthnCredentialGuarded(ctx, admKey.ID, "adm", false); !errors.Is(err, ErrLastVaultKey) {
+		t.Fatalf("admin's last vault key with a legacy encrypted pod: %v", err)
+	}
+	if dropped, err := s.DeleteWebAuthnCredentialGuarded(ctx, usrKey.ID, "usr", false); err != nil || !dropped {
+		t.Fatalf("non-admin's last vault key: dropped=%v err=%v", dropped, err)
+	}
+}
