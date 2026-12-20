@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -332,6 +334,16 @@ func state2(t *testing.T, sv *serviceSupervisor, ctx context.Context, pod model.
 // and write (services.toml, the log, .log.1, an exit file) in one Pod and
 // shows every exec still returns quickly, nothing is left running, and a
 // second Pod's supervision keeps its cadence meanwhile.
+//
+// "Quickly" is judged by what a blocked helper would do, not by wall-clock
+// time, which on a loaded host is mostly the runtime's exec latency (seconds
+// per `podman exec`): a helper stuck on a FIFO is KILLed by its in-container
+// timeout (code 137) or abandoned by its context (an error), and an exec
+// that refuses a hostile file exits with its refusal code. So every exec in A
+// must end without 137 or an error, the refusals must be the ones that never
+// open the file, a request must spend its time in execs (not waiting on
+// something A holds), and B must never wait longer than its poll interval
+// between its own execs.
 func TestServicesRealHostileFiles(t *testing.T) {
 	rt, ctrA, _ := newSvcBox(t)
 	_, ctrB, _ := newSvcBox(t)
@@ -366,21 +378,84 @@ name = "ticker"
 command = "while true; do sleep 0.2; done"
 `)
 
-	// Count execs per container, and time A's.
+	// Record every exec: container, when it ran, how it ended, and its
+	// script's first line. One still running has a zero end.
+	type execRec struct {
+		cid        string
+		start, end time.Time
+		code       int
+		err        error
+		script     string
+	}
 	var mu sync.Mutex
-	calls := map[string]int{}
-	var slowest time.Duration
+	var recs []*execRec
 	base := cliExec(rt)
 	counted := func(ctx context.Context, cid string, cfg ExecConfig) (string, string, int, error) {
-		start := time.Now()
+		sc := cfg.Cmd[len(cfg.Cmd)-1]
+		if i := strings.IndexByte(sc, '\n'); i >= 0 {
+			sc = sc[:i]
+		}
+		r := &execRec{cid: cid, start: time.Now(), script: sc}
+		mu.Lock()
+		recs = append(recs, r)
+		mu.Unlock()
 		so, se, code, err := base(ctx, cid, cfg)
 		mu.Lock()
-		calls[cid]++
-		if d := time.Since(start); cid == ctrA && d > slowest {
-			slowest = d
-		}
+		r.end, r.code, r.err = time.Now(), code, err
 		mu.Unlock()
 		return so, se, code, err
+	}
+	// execsOf returns copies of cid's execs overlapping [from, to], the
+	// running ones ending at to.
+	execsOf := func(cid string, from, to time.Time) []execRec {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []execRec
+		for _, r := range recs {
+			c := *r
+			if c.end.IsZero() {
+				c.end = to
+			}
+			if c.cid == cid && c.end.After(from) && c.start.Before(to) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	// idle returns the longest stretch of [from, to] in which cid ran no
+	// exec, and the time covered by its execs.
+	idle := func(cid string, from, to time.Time) (longest, covered time.Duration) {
+		rs := execsOf(cid, from, to)
+		sort.Slice(rs, func(i, j int) bool { return rs[i].start.Before(rs[j].start) })
+		at := from
+		for _, r := range rs {
+			s, e := r.start, r.end
+			if s.Before(at) {
+				s = at
+			}
+			if e.After(to) {
+				e = to
+			}
+			if s.After(at) {
+				longest = max(longest, s.Sub(at))
+			}
+			if e.After(at) {
+				covered += e.Sub(s)
+				at = e
+			}
+		}
+		longest = max(longest, to.Sub(at))
+		return longest, covered
+	}
+	// A request runs its own exec(s), after waiting at most for the Pod's
+	// in-flight ones; anything beyond A's exec time is a stall.
+	const stallSlack = time.Second
+	assertNoStall := func(what string, start, end time.Time) {
+		t.Helper()
+		_, covered := idle(ctrA, start, end)
+		if d := end.Sub(start); d-covered > stallSlack {
+			t.Fatalf("%s took %v, of which only %v in A's execs", what, d, covered)
+		}
 	}
 	sv := newServiceSupervisor(execSvcRuntime{exec: counted})
 	podA := model.Pod{ID: "hostile", Slug: "hostile"}
@@ -445,9 +520,6 @@ ln -s /tmp/fifo /tmp/ratchet-services/ghost.exit
 touch /workspace/burst`); code != 0 {
 		t.Fatalf("traps: %s", out)
 	}
-	mu.Lock()
-	b0 := calls[ctrB]
-	mu.Unlock()
 	t0 := time.Now()
 
 	// The oversized log is rotated past the FIFO: .log.1 becomes a regular
@@ -476,13 +548,19 @@ touch /workspace/burst`); code != 0 {
 	if out, code := sh(ctrA, sandboxUserSpec, `l=/workspace/var/log/services/chatty.log; rm -f $l && mkfifo $l`); code != 0 {
 		t.Fatalf("fifo log: %s", out)
 	}
+	// The tail refuses it before opening it (code 3, an empty log); one
+	// that blocked would be KILLed (137) and fail.
 	start := time.Now()
-	if _, err := sv.Logs(ctx, podA, "chatty", 10); err != nil {
-		t.Logf("logs on a FIFO: %v", err)
+	if out, err := sv.Logs(ctx, podA, "chatty", 10); err != nil || out != "" {
+		t.Fatalf("logs on a FIFO: %q, %v", out, err)
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("logs on a FIFO took %v", d)
+	end := time.Now()
+	if rs := execsOf(ctrA, start, end); !slices.ContainsFunc(rs, func(r execRec) bool {
+		return strings.HasPrefix(r.script, "case \"$RATCHET_SVC_NAME\"") && r.code == 3 && r.err == nil
+	}) {
+		t.Fatalf("logs on a FIFO: no refusing tail among %+v", rs)
 	}
+	assertNoStall("logs on a FIFO", start, end)
 
 	// The services file replaced by a FIFO, then by a symlink to one: reload
 	// refuses it quickly and changes nothing.
@@ -494,38 +572,48 @@ touch /workspace/burst`); code != 0 {
 		if out, code := sh(ctrA, sandboxUserSpec, trap); code != 0 {
 			t.Fatalf("trap %q: %s", trap, out)
 		}
+		// "not a regular file" is the refusal before the read; a read that
+		// blocked would be KILLed and report "timed out".
 		start := time.Now()
 		_, err := sv.Reload(ctx, podA)
+		end := time.Now()
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("reload with %q: %v", trap, err)
 		}
-		if d := time.Since(start); d > 5*time.Second {
-			t.Fatalf("reload with %q took %v", trap, d)
-		}
+		assertNoStall(fmt.Sprintf("reload with %q", trap), start, end)
 	}
 	if s := status(podA, "chatty"); s.State != podsvc.StateRunning {
 		t.Fatalf("chatty after bad reloads: %+v", s)
 	}
 	time.Sleep(3 * time.Second)
 
-	// B kept its cadence: a poll every 2s through all of it.
-	elapsed := time.Since(t0)
-	mu.Lock()
-	bn := calls[ctrB] - b0
-	worst := slowest
-	mu.Unlock()
-	if want := int(elapsed/svcPollEvery) - 2; bn < want {
-		t.Fatalf("B had %d execs in %v, want at least %d", bn, elapsed, want)
+	// B kept its cadence through all of it: never longer than a poll
+	// interval (plus a supervision tick and slack) without an exec of its
+	// own, however long each exec took on this host.
+	t1 := time.Now()
+	gap, _ := idle(ctrB, t0, t1)
+	bn := len(execsOf(ctrB, t0, t1))
+	if limit := svcPollEvery + 250*time.Millisecond + stallSlack; gap > limit {
+		t.Fatalf("B went %v without an exec (%d execs in %v), want at most %v", gap, bn, t1.Sub(t0), limit)
 	}
-	if worst > 5*time.Second {
-		t.Fatalf("an exec in A took %v", worst)
+	// No exec in A blocked: none was KILLed by its timeout or abandoned.
+	var worst time.Duration
+	for _, r := range execsOf(ctrA, time.Time{}, t1) {
+		if r.end.Equal(t1) {
+			continue // still running
+		}
+		if r.code == 137 || r.err != nil {
+			t.Fatalf("an exec in A blocked (%v, code %d, err %v): %q", r.end.Sub(r.start), r.code, r.err, r.script)
+		}
+		worst = max(worst, r.end.Sub(r.start))
 	}
-	t.Logf("B: %d polls in %v; slowest exec in A: %v", bn, elapsed.Round(time.Millisecond), worst.Round(time.Millisecond))
+	t.Logf("B: %d polls in %v, longest wait %v; slowest exec in A: %v", bn, t1.Sub(t0).Round(time.Millisecond), gap.Round(time.Millisecond), worst.Round(time.Millisecond))
 
-	// A helper that does block is killed in the container by its timeout.
+	// A helper that does block is killed in the container by its timeout
+	// (137), before its context would abandon it (an error).
 	start = time.Now()
 	_, _, code, err := execSvcRuntime{exec: base}.run(ctx, ctrA, time.Second, nil, "cat /tmp/fifo")
-	if err != nil || code != 137 || time.Since(start) > 4*time.Second {
+	if err != nil || code != 137 {
 		t.Fatalf("blocked helper: code %d err %v after %v", code, err, time.Since(start))
 	}
 
