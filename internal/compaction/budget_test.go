@@ -109,8 +109,13 @@ func TestShouldCompactUsesReportedPromptTokens(t *testing.T) {
 	if !c.ShouldCompact(bot, nil, recent, "", ov) {
 		t.Fatal("79500 reported + 1000 added should cross the threshold")
 	}
-	// A report made on another checkpoint's prompt is ignored.
-	cp := &model.Checkpoint{ID: "cp2", SummaryMarkdown: "s"}
+	// A report made on another checkpoint's prompt is ignored. The rows are
+	// all newer than the checkpoint, so the turn gap does not decide this.
+	made := time.Now()
+	cp := &model.Checkpoint{ID: "cp2", SummaryMarkdown: "s", CreatedAt: made}
+	for i := range recent {
+		recent[i].CreatedAt = made.Add(time.Minute)
+	}
 	if c.ShouldCompact(bot, cp, recent, "", ov) {
 		t.Fatal("usage recorded before the checkpoint must not count")
 	}
@@ -149,13 +154,21 @@ func TestShouldCompactWaitsTwoTurnsAfterCheckpoint(t *testing.T) {
 	if !c.ShouldCompact(bot, cp, recent, "", ov) {
 		t.Fatal("two user turns since the checkpoint")
 	}
-	// Even one turn after a checkpoint compacts when the reply no longer fits.
-	full := fill(6, 17000) // 102000 > 99999
-	for i := range full {
-		full[i].CreatedAt = made.Add(-time.Minute)
+	// Even one turn after a checkpoint compacts from the midpoint between the
+	// high watermark (79999) and the full budget (99999) on: 89999.
+	near := fill(6, 15000) // 90000
+	for i := range near {
+		near[i].CreatedAt = made.Add(-time.Minute)
 	}
-	if !c.ShouldCompact(bot, cp, full, "", ov) {
-		t.Fatal("must compact when the prompt no longer leaves room for the reply")
+	if !c.ShouldCompact(bot, cp, near, "", ov) {
+		t.Fatal("must bypass the turn gap at the midpoint to the full budget")
+	}
+	below := fill(6, 14990) // 89940
+	for i := range below {
+		below[i].CreatedAt = made.Add(-time.Minute)
+	}
+	if c.ShouldCompact(bot, cp, below, "", ov) {
+		t.Fatal("the turn gap still holds just below the midpoint")
 	}
 }
 
@@ -213,5 +226,22 @@ func TestCompactKeepsTwoThirdsTailAndCapsSummary(t *testing.T) {
 	}
 	if !strings.Contains(llm.lastReq.Messages[0].Content, "under 2048 tokens") {
 		t.Fatal("summary prompt does not ask for the size cap")
+	}
+}
+
+func TestReplyReserveNeverTakesMoreThanHalfTheWindow(t *testing.T) {
+	c := NewCompactor(nil, nil, 80, 50, 32768)
+	bot := model.Bot{ID: "b", ContextWindow: 32768}
+	// A boosted 32768 reserve on a 32768 window would leave no prompt budget
+	// and compact after every turn; it is clamped to half the window.
+	if got := c.promptBudget(bot, model.PromptOverhead{MaxTokens: 32768}); got != 16384 {
+		t.Fatalf("budget = %d, want 16384", got)
+	}
+	if c.ShouldCompact(bot, nil, fill(4, 1000), "", model.PromptOverhead{MaxTokens: 32768}) {
+		t.Fatal("4k of a 32k window must not compact")
+	}
+	big := model.Bot{ID: "b", ContextWindow: 262144}
+	if got := c.promptBudget(big, model.PromptOverhead{MaxTokens: 32768}); got != 262144-32768 {
+		t.Fatalf("large window budget = %d", got)
 	}
 }

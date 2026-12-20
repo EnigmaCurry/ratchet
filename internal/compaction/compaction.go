@@ -480,13 +480,19 @@ func (c *Compactor) contextWindow(bot model.Bot) int {
 }
 
 // promptBudget is the part of the window the prompt may use: the window less
-// the reply reserve (the request's max_tokens, or 16384 when unset).
+// the reply reserve (the request's max_tokens, or 16384 when unset). The
+// reserve never takes more than half the window, so a small window still
+// leaves the prompt room instead of compacting after every turn.
 func (c *Compactor) promptBudget(bot model.Bot, overhead model.PromptOverhead) int {
+	window := c.contextWindow(bot)
 	reserve := overhead.MaxTokens
 	if reserve <= 0 {
 		reserve = defaultReplyReserve
 	}
-	budget := c.contextWindow(bot) - reserve
+	if reserve > window/2 {
+		reserve = window / 2
+	}
+	budget := window - reserve
 	if budget < 0 {
 		budget = 0
 	}
@@ -519,8 +525,10 @@ func userTurnsSince(checkpoint *model.Checkpoint, recent []model.Message) int {
 
 // ShouldCompact reports whether the context is at/above the high watermark
 // and there is enough history to compact. After a checkpoint it waits for
-// minTurnsBetweenCompactions new user turns, unless the prompt no longer
-// leaves room for the reply.
+// minTurnsBetweenCompactions new user turns, but only while the prompt is
+// below the midpoint between the high watermark and the full prompt budget:
+// one more turn from there could overflow the window, since nothing compacts
+// mid-turn.
 func (c *Compactor) ShouldCompact(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) bool {
 	if len(recent) < 4 {
 		return false
@@ -529,7 +537,8 @@ func (c *Compactor) ShouldCompact(bot model.Bot, checkpoint *model.Checkpoint, r
 	if tokens < compactAt {
 		return false
 	}
-	if checkpoint != nil && userTurnsSince(checkpoint, recent) < minTurnsBetweenCompactions && tokens < c.promptBudget(bot, overhead) {
+	gapBypass := compactAt + (c.promptBudget(bot, overhead)-compactAt)/2
+	if checkpoint != nil && userTurnsSince(checkpoint, recent) < minTurnsBetweenCompactions && tokens < gapBypass {
 		return false
 	}
 	return true

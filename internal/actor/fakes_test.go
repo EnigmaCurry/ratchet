@@ -1996,14 +1996,34 @@ type fakeCompactor struct {
 	compactNowCalls int
 	compactNowNil   bool
 	compactNowErr   error
+	usage           []recordedUsage
+	lastOverhead    model.PromptOverhead
 }
 
 func (f *fakeCompactor) EstimateTokens(text string) int { return len(text) / 4 }
+
+type recordedUsage struct {
+	botID        string
+	checkpointID string
+	promptTokens int
+	throughSeq   int64
+}
+
 func (f *fakeCompactor) RecordPromptUsage(botID, checkpointID string, promptTokens int, throughSeq int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.usage = append(f.usage, recordedUsage{botID, checkpointID, promptTokens, throughSeq})
+}
+
+func (f *fakeCompactor) recordedUsage() []recordedUsage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]recordedUsage(nil), f.usage...)
 }
 func (f *fakeCompactor) ShouldCompact(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastOverhead = overhead
 	return f.shouldCompact
 }
 func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, overhead model.PromptOverhead) (*model.Checkpoint, error) {

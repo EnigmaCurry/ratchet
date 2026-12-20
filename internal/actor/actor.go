@@ -1006,7 +1006,7 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 		afterSeq = checkpoint.CoveredThroughSeq
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
-	overhead := model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.maxTokens()}
+	overhead := model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.replyReserveTokens()}
 	if !e.deps.Compactor.ShouldCompact(bot, checkpoint, recent, systemPrefix, overhead) {
 		return
 	}
@@ -1101,6 +1101,17 @@ func (e *Engine) maxTokens() int {
 // maxTruncationRetries caps automatic self-healing retries after a truncated
 // tool-call JSON or an all-reasoning max_tokens stop.
 const maxTruncationRetries = 2
+
+// replyReserveTokens is the largest max_tokens a turn can request: the
+// configured budget raised by every truncation retry. The compactor keeps this
+// much of the window free so a retry near the top of the budget still fits.
+func (e *Engine) replyReserveTokens() int {
+	n := e.maxTokens()
+	for i := 0; i < maxTruncationRetries; i++ {
+		n = boostMaxTokens(n)
+	}
+	return n
+}
 
 // boostMaxTokens raises the per-turn token budget on truncation so the model has
 // headroom to finish its reply (or a chunked write_file) without running out.
