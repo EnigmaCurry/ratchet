@@ -587,7 +587,10 @@ func (f *fakeStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id string
 func (f *fakeStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error {
 	return nil
 }
-func (f *fakeStore) EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error {
+func (f *fakeStore) CreateWebAuthnCredentialInVault(ctx context.Context, cred model.WebAuthnCredential, vaultPubB64 string) (model.WebAuthnCredential, error) {
+	return cred, nil
+}
+func (f *fakeStore) EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64, vaultPubB64 string) error {
 	return nil
 }
 func (f *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {

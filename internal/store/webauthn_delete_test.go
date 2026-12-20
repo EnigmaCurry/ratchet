@@ -67,3 +67,44 @@ func TestDeleteWebAuthnCredentialGuarded(t *testing.T) {
 		t.Fatalf("vault kept: %+v", vcfg)
 	}
 }
+
+// Writes bound to a Vault by its public key fail, changing nothing, once that
+// Vault is no longer the user's (dropped, or dropped and re-created).
+func TestVaultBoundCredentialWrites(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const user = "erin"
+	cred := model.WebAuthnCredential{User: user, CredentialIDB64: "b", PublicKeyAlg: -7, PublicKeyB64: "pkb", WrappedKey: "w"}
+
+	// No Vault at all.
+	if _, err := s.CreateWebAuthnCredentialInVault(ctx, cred, "pub-1"); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("no vault: %v", err)
+	}
+	if err := s.SaveVaultConfig(ctx, testVaultConfig(user, "2")); err != nil {
+		t.Fatal(err)
+	}
+	// Another Vault (pub-2) than the one the slot was wrapped for (pub-1).
+	if _, err := s.CreateWebAuthnCredentialInVault(ctx, cred, "pub-1"); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("replaced vault: %v", err)
+	}
+	if creds, _ := s.ListWebAuthnCredentials(ctx, user); len(creds) != 0 {
+		t.Fatalf("credential stored for a replaced vault: %+v", creds)
+	}
+	if _, err := s.CreateWebAuthnCredentialInVault(ctx, cred, "pub-2"); err != nil {
+		t.Fatalf("current vault: %v", err)
+	}
+
+	login := addTestCred(t, s, user, "l", "", true)
+	if err := s.EnableWebAuthnCredentialVault(ctx, login.ID, user, "w2", "salt-2", "pub-1"); !errors.Is(err, ErrVaultChanged) {
+		t.Fatalf("enable for replaced vault: %v", err)
+	}
+	if err := s.EnableWebAuthnCredentialVault(ctx, "missing", user, "w2", "salt-2", "pub-2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("enable missing: %v", err)
+	}
+	if err := s.EnableWebAuthnCredentialVault(ctx, login.ID, user, "w2", "salt-2", "pub-2"); err != nil {
+		t.Fatalf("enable for current vault: %v", err)
+	}
+	if err := s.EnableWebAuthnCredentialVault(ctx, login.ID, user, "w3", "salt-2", "pub-2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("enable twice: %v", err)
+	}
+}

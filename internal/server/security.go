@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -413,9 +414,8 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 		oneTimeRecovery = rk
 	} else {
 		// Backup key enrollment: unwrap existing Vault private key from step-up grant.
-		priv, ok := s.deps.Vault.StepUpVaultKey(user, stepUpToken)
-		if !ok || len(priv) != 32 {
-			vault.ZeroBytes(priv)
+		priv, ok := s.stepUpVaultKeyFor(user, stepUpToken, vcfg)
+		if !ok {
 			return model.WebAuthnCredential{}, "", http.StatusForbidden, errors.New("step-up authorization expired; verify an existing hardware key or offline recovery key")
 		}
 		vaultPriv = priv
@@ -448,12 +448,22 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 		}
 		return saved, oneTimeRecovery, http.StatusCreated, nil
 	}
-	saved, err := s.deps.Store.CreateWebAuthnCredential(ctx, cred)
+	// Backup key: stored only if vcfg is still the user's Vault, in the same
+	// transaction, so a deletion that drops the Vault meanwhile cannot leave
+	// this key wrapped for a Vault that no longer exists.
+	saved, err := s.deps.Store.CreateWebAuthnCredentialInVault(ctx, cred, vcfg.PublicKeyB64)
+	if errors.Is(err, store.ErrVaultChanged) {
+		return model.WebAuthnCredential{}, "", http.StatusConflict, errVaultChanged
+	}
 	if err != nil {
 		return model.WebAuthnCredential{}, "", http.StatusBadRequest, err
 	}
 	return saved, oneTimeRecovery, http.StatusCreated, nil
 }
+
+// errVaultChanged is returned when the Vault a request was authorized for was
+// dropped or replaced before the request could finish.
+var errVaultChanged = errors.New("the Vault changed during setup; verify again and retry")
 
 // errVaultCreatedConcurrently is returned when a first-key Vault
 // initialization lost a race with another enrollment that created the Vault.
@@ -467,19 +477,37 @@ var errEnrollStepUpRequired = errors.New("Verify an existing key or passkey befo
 // existing Vault without a step-up grant carrying the unwrapped Vault key.
 var errEnrollVaultStepUpRequired = errors.New("step-up authorization expired; verify an existing Vault key or offline recovery key")
 
+// stepUpVaultKeyFor returns the Vault private key carried by stepUpToken when
+// it is the private key of vcfg, the user's current Vault. A grant issued for a
+// Vault that has since been dropped and re-created (same user, within the
+// grant's lifetime) carries another key and is refused. The caller must zero
+// the returned key.
+func (s *Server) stepUpVaultKeyFor(user, stepUpToken string, vcfg *model.VaultConfig) ([]byte, bool) {
+	priv, ok := s.deps.Vault.StepUpVaultKey(user, stepUpToken)
+	if !ok || len(priv) != 32 || vcfg == nil {
+		vault.ZeroBytes(priv)
+		return nil, false
+	}
+	pub, err := vault.VaultPublicKeyB64(priv)
+	if err != nil || subtle.ConstantTimeCompare([]byte(pub), []byte(strings.TrimSpace(vcfg.PublicKeyB64))) != 1 {
+		vault.ZeroBytes(priv)
+		return nil, false
+	}
+	return priv, true
+}
+
 // checkKeyEnrollmentStepUp enforces the step-up policy for Security key
 // enrollment given the user's current Vault config and credentials:
-//   - Vault exists: the grant must carry the 32-byte Vault key (a login-only
+//   - Vault exists: the grant must carry this Vault's private key (a login-only
 //     grant cannot wrap the new key's slot).
 //   - No Vault, but login passkeys exist (fido mode): any valid grant, which a
 //     login-only passkey can obtain via authenticate/begin {"purpose":"step_up"}.
 //   - First key: no grant needed.
 func (s *Server) checkKeyEnrollmentStepUp(user string, vcfg *model.VaultConfig, creds []model.WebAuthnCredential, stepUpToken string) (int, error) {
 	if vcfg != nil {
-		priv, ok := s.deps.Vault.StepUpVaultKey(user, stepUpToken)
-		keyOK := ok && len(priv) == 32
+		priv, ok := s.stepUpVaultKeyFor(user, stepUpToken, vcfg)
 		vault.ZeroBytes(priv)
-		if !keyOK {
+		if !ok {
 			return http.StatusForbidden, errEnrollVaultStepUpRequired
 		}
 		return 0, nil
@@ -932,10 +960,9 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 	// key); a grant from a login-only passkey is not enough. Without a Vault,
 	// any valid step-up grant will do.
 	if vcfg != nil {
-		priv, ok := s.deps.Vault.StepUpVaultKey(user, stepTok)
-		keyOK := ok && len(priv) == 32
+		priv, ok := s.stepUpVaultKeyFor(user, stepTok, vcfg)
 		vault.ZeroBytes(priv)
-		if !keyOK {
+		if !ok {
 			writeError(w, http.StatusForbidden, "Verify a Vault key or your offline recovery key before removing a hardware security key.")
 			return
 		}
@@ -1148,12 +1175,11 @@ func (s *Server) handleEnableVaultBegin(w http.ResponseWriter, r *http.Request) 
 	}
 	var salt string
 	if vcfg != nil {
-		if priv, ok := s.deps.Vault.StepUpVaultKey(user, req.StepUpToken); !ok || len(priv) == 0 {
-			vault.ZeroBytes(priv)
+		priv, ok := s.stepUpVaultKeyFor(user, req.StepUpToken, vcfg)
+		vault.ZeroBytes(priv)
+		if !ok {
 			writeError(w, http.StatusForbidden, "Verify a Vault key or your offline recovery key before enabling the Vault on this key.")
 			return
-		} else {
-			vault.ZeroBytes(priv)
 		}
 		salt = vcfg.PRFSaltB64
 	} else {
@@ -1237,9 +1263,8 @@ func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusConflict, "the Vault changed during setup; try again")
 			return
 		}
-		priv, ok := s.deps.Vault.StepUpVaultKey(user, req.StepUpToken)
-		if !ok || len(priv) != 32 {
-			vault.ZeroBytes(priv)
+		priv, ok := s.stepUpVaultKeyFor(user, req.StepUpToken, vcfg)
+		if !ok {
 			writeError(w, http.StatusForbidden, "step-up authorization expired; verify a Vault key or your offline recovery key")
 			return
 		}
@@ -1249,7 +1274,11 @@ func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := s.deps.Store.EnableWebAuthnCredentialVault(r.Context(), cred.ID, user, wrapped, ch.prfSaltB64); err != nil {
+		if err := s.deps.Store.EnableWebAuthnCredentialVault(r.Context(), cred.ID, user, wrapped, ch.prfSaltB64, vcfg.PublicKeyB64); err != nil {
+			if errors.Is(err, store.ErrVaultChanged) {
+				writeError(w, http.StatusConflict, errVaultChanged.Error())
+				return
+			}
 			s.writeStoreError(w, err)
 			return
 		}

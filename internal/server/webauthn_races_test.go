@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 // enrollBackupKey adds key as a backup Vault key with a Vault step-up grant.
@@ -135,5 +136,53 @@ func TestConcurrentDeletesKeepLastLoginPasskey(t *testing.T) {
 		if ok != 1 || len(creds) != 1 {
 			t.Fatalf("round %d: codes %v, %d keys left; want one delete and one key", round, codes, len(creds))
 		}
+	}
+}
+
+// A Vault grant issued before the Vault was dropped and re-created (same user,
+// within the grant's lifetime) carries the old Vault's key: it must not
+// authorize enrolling, deleting or enabling a key on the new Vault.
+func TestStepUpGrantFromReplacedVaultIsRefused(t *testing.T) {
+	st, srv := newFidoTestServer(t)
+	ctx := context.Background()
+	keyA := newFidoKey(t)
+	prfA := base64.RawURLEncoding.EncodeToString([]byte("cccccccccccccccccccccccccccccccc"))
+	fin, cookie := bootstrapEnroll(t, st, srv, keyA, prfA)
+	rk1, _ := fin["recovery_key"].(string)
+	c := fidoClient{t: t, srv: srv, cookie: cookie}
+	user := userIDOf(t, st, "ryan")
+	oldTok := recoveryStepUp(t, c, rk1)
+
+	// The Vault is dropped and a new one created (the session survives).
+	if _, _, err := st.(*store.SQLiteStore).AdminResetVault(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	keyC, keyD := newFidoKey(t), newFidoKey(t)
+	prfC := base64.RawURLEncoding.EncodeToString([]byte("dddddddddddddddddddddddddddddddd"))
+	fin2, _ := enrollWithToken(t, st, srv, keyC, prfC, "enroll", "ryan")
+	rk2, _ := fin2["recovery_key"].(string)
+	if rk2 == "" {
+		t.Fatalf("re-enroll did not create a new Vault: %v", fin2)
+	}
+	enrollWithToken(t, st, srv, keyD, "", "enroll", "ryan") // login-only
+
+	if code, body := c.post("/api/security/webauthn/register/begin", map[string]any{"step_up_token": oldTok}); code != http.StatusForbidden {
+		t.Fatalf("register/begin with old-Vault grant code=%d body=%s, want 403", code, body)
+	}
+	if code, body := c.deleteKey(credRowID(t, st, keyD), oldTok); code != http.StatusForbidden {
+		t.Fatalf("delete with old-Vault grant code=%d body=%s, want 403", code, body)
+	}
+	prfD := base64.RawURLEncoding.EncodeToString([]byte("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"))
+	if code, _ := enableVault(t, st, srv, cookie, keyD, prfD, oldTok, 1); code != http.StatusForbidden {
+		t.Fatalf("enable-vault with old-Vault grant code=%d, want 403", code)
+	}
+
+	// A grant for the current Vault still works.
+	newTok := recoveryStepUp(t, c, rk2)
+	if code, out := enableVault(t, st, srv, cookie, keyD, prfD, newTok, 2); code != http.StatusOK {
+		t.Fatalf("enable-vault with current grant code=%d out=%v", code, out)
+	}
+	if code, body := c.deleteKey(credRowID(t, st, keyD), newTok); code != http.StatusNoContent {
+		t.Fatalf("delete with current grant code=%d body=%s, want 204", code, body)
 	}
 }

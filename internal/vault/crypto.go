@@ -63,6 +63,16 @@ func GenerateVaultKeypair() (privBytes []byte, pubB64 string, err error) {
 	return cp, base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
 }
 
+// VaultPublicKeyB64 returns the base64 public key (as stored in vault_config)
+// of a 32-byte P-256 Vault private key.
+func VaultPublicKeyB64(priv []byte) (string, error) {
+	k, err := ecdh.P256().NewPrivateKey(priv)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(k.PublicKey().Bytes()), nil
+}
+
 // GenerateRecoveryKey creates a 256-bit high-entropy Offline Recovery Key
 // formatted as RATCHET-RK-XXXX-XXXX-... (52 Base32 characters in 13 groups of 4).
 func GenerateRecoveryKey() (string, error) {

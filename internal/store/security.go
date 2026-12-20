@@ -368,15 +368,39 @@ func (s *SQLiteStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrap
 	return nil
 }
 
-// EnableWebAuthnCredentialVault adds a Vault PRF slot (wrapped key + the
-// Vault's PRF salt) to an existing login-only credential owned by user.
-func (s *SQLiteStore) EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error {
+// vaultIs reports whether user's current Vault has public key vaultPubB64.
+func vaultIs(ctx context.Context, exe dbExecer, user, vaultPubB64 string) (bool, error) {
+	rows, err := exe.QueryContext(ctx, `SELECT 1 FROM vault_config WHERE user = ? AND public_key_b64 = ?`, user, strings.TrimSpace(vaultPubB64))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	return rows.Next(), rows.Err()
+}
+
+// EnableWebAuthnCredentialVault adds a PRF Vault slot (wrapped under the
+// Vault whose public key is vaultPubB64) to the login-only credential id of
+// user. In one transaction it checks that this is still the user's Vault
+// (ErrVaultChanged otherwise, e.g. the Vault was dropped concurrently) and that
+// the credential exists without a slot (ErrNotFound otherwise).
+func (s *SQLiteStore) EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64, vaultPubB64 string) error {
 	if strings.TrimSpace(wrappedKey) == "" || strings.TrimSpace(prfSaltB64) == "" {
 		return fmt.Errorf("store: wrapped_key and prf_salt_b64 must not be empty")
 	}
-	res, err := s.db.ExecContext(ctx,
+	user = strings.TrimSpace(user)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if ok, err := vaultIs(ctx, tx, user, vaultPubB64); err != nil {
+		return err
+	} else if !ok {
+		return ErrVaultChanged
+	}
+	res, err := tx.ExecContext(ctx,
 		`UPDATE webauthn_credentials SET wrapped_key = ?, prf_salt_b64 = ? WHERE id = ? AND user = ? AND wrapped_key = ''`,
-		strings.TrimSpace(wrappedKey), strings.TrimSpace(prfSaltB64), id, strings.TrimSpace(user),
+		strings.TrimSpace(wrappedKey), strings.TrimSpace(prfSaltB64), id, user,
 	)
 	if err != nil {
 		return err
@@ -384,7 +408,33 @@ func (s *SQLiteStore) EnableWebAuthnCredentialVault(ctx context.Context, id, use
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
+}
+
+// CreateWebAuthnCredentialInVault stores cred, whose WrappedKey is a slot of
+// the Vault with public key vaultPubB64, only if that is still the user's
+// Vault (ErrVaultChanged otherwise), in one transaction. A backup enrollment
+// racing a deletion that drops the Vault so cannot leave a key wrapped for a
+// Vault that no longer exists.
+func (s *SQLiteStore) CreateWebAuthnCredentialInVault(ctx context.Context, cred model.WebAuthnCredential, vaultPubB64 string) (model.WebAuthnCredential, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	defer tx.Rollback()
+	if ok, err := vaultIs(ctx, tx, strings.TrimSpace(cred.User), vaultPubB64); err != nil {
+		return model.WebAuthnCredential{}, err
+	} else if !ok {
+		return model.WebAuthnCredential{}, ErrVaultChanged
+	}
+	saved, err := insertWebAuthnCredential(ctx, tx, cred)
+	if err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+	return saved, nil
 }
 
 // DeleteWebAuthnCredential removes a hardware security key owned by user.

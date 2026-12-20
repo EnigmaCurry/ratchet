@@ -1452,7 +1452,10 @@ type Store interface {
 	GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (WebAuthnCredential, error)
 	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error
 	UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error
-	EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error
+	// EnableWebAuthnCredentialVault and CreateWebAuthnCredentialInVault fail
+	// with ErrVaultChanged unless vaultPubB64 is the user's current Vault.
+	EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64, vaultPubB64 string) error
+	CreateWebAuthnCredentialInVault(ctx context.Context, cred WebAuthnCredential, vaultPubB64 string) (WebAuthnCredential, error)
 	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
 	// DeleteWebAuthnCredentialGuarded deletes a key and enforces the Vault
 	// invariants in one transaction (see the SQLite implementation).
