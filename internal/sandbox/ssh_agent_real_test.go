@@ -178,5 +178,5 @@ func TestPodSSHAgentRealKillGuard(t *testing.T) {
 		t.Fatalf("user agent pid %q: %v", user, err)
 	}
 	b.mustSh(killPodPIDScript(upid, "TERM"))
-	b.mustSh(`sleep 0.2; ! [ -e /proc/` + user + ` ] || grep -q '^State:.*Z' /proc/` + user + `/status`)
+	b.mustSh(`sleep 0.2; grep -qs '^State:.*Z' /proc/` + user + `/status || ! [ -e /proc/` + user + ` ]`)
 }
