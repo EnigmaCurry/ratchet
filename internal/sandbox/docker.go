@@ -71,9 +71,10 @@ type ContainerInspect struct {
 		Status  string `json:"Status"`
 	} `json:"State"`
 	Config struct {
-		Image    string `json:"Image"`
-		Hostname string `json:"Hostname"`
-		User     string `json:"User"`
+		Image    string            `json:"Image"`
+		Hostname string            `json:"Hostname"`
+		User     string            `json:"User"`
+		Labels   map[string]string `json:"Labels"`
 	} `json:"Config"`
 	HostConfig struct {
 		NetworkMode    string   `json:"NetworkMode"`
@@ -102,6 +103,7 @@ type ContainerCreateConfig struct {
 	Entrypoint []string
 	Cmd        []string
 	User       string
+	Labels     map[string]string
 	HostConfig HostConfig
 }
 
@@ -693,6 +695,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	}
 	if len(cfg.Entrypoint) > 0 {
 		body["Entrypoint"] = cfg.Entrypoint
+	}
+	if len(cfg.Labels) > 0 {
+		body["Labels"] = cfg.Labels
 	}
 	if cfg.User != "" {
 		body["User"] = cfg.User

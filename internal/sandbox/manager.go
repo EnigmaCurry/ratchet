@@ -393,6 +393,10 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if hasExtraPkgs {
 		image = PodCustomImageName(pod)
 	}
+	// The capability profile is part of the spec too: a container created
+	// with another one (or before profiles were labelled) is recreated.
+	rt := m.RuntimeInfo(ctx)
+	hardening := podContainerHardening(rt, pod.Encrypted)
 
 	// 3. Reuse the running container (and sidecar firewall in standard/strict)
 	// if it is alive, runs as the unprivileged user, matches the target image
@@ -401,7 +405,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		if ps.containerID != "" {
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-				if insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening.Label) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 					m.recordRunningPod(pod)
 					return insp.ID, nil
 				}
@@ -411,7 +415,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 		}
 		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-			if insp.State.Running && insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+			if insp.State.Running && insp.Config.User == sandboxUserSpec && sameImageRef(insp.Config.Image, image) && hasPodHardening(insp, hardening.Label) && onNetwork(insp, netName) && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
 				return insp.ID, nil
@@ -428,7 +432,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ierr != nil || !insp.State.Running {
 					return "", false, nil
 				}
-				if insp.Config.User != sandboxUserSpec || !sameImageRef(insp.Config.Image, image) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
+				if insp.Config.User != sandboxUserSpec || !sameImageRef(insp.Config.Image, image) || !hasPodHardening(insp, hardening.Label) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.isEncryptedMounted(ctx, insp.ID)) {
 					return "", false, nil
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
@@ -484,7 +488,6 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 
 	// 4. Create (building custom Pod image or pulling base image on 404) and
 	// start a fresh container (plus ratchet-fw sidecar in standard/strict).
-	rt := m.RuntimeInfo(ctx)
 
 	podNetMode := netName
 	podHostname := PodHostname(pod)
@@ -498,22 +501,18 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	var binds []string
-	var capAdd []string
 	var devices []DeviceMapping
-	var securityOpt []string
 	workDir := workspaceDir
 	if pod.Encrypted {
 		if rt.IsPodman() {
 			log.Printf("ratchet [WARN] starting encrypted Pod %q on EXPERIMENTAL Podman backend (gocryptfs FUSE inside userns is experimental)", pod.Slug)
 		}
 		binds = []string{vol + ":" + cipherDir}
-		capAdd = []string{"SYS_ADMIN"}
 		devices = []DeviceMapping{{
 			PathOnHost:        "/dev/fuse",
 			PathInContainer:   "/dev/fuse",
 			CgroupPermissions: "rwm",
 		}}
-		securityOpt = rt.EncryptedSecurityOpts()
 		workDir = "/"
 	} else {
 		binds = []string{vol + ":/workspace"}
@@ -533,13 +532,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		WorkingDir: workDir,
 		Cmd:        []string{"sleep", "infinity"},
 		User:       sandboxUserSpec,
+		Labels:     map[string]string{podHardeningLabel: hardening.Label},
 		HostConfig: HostConfig{
 			Init:        rt.UseInit(),
 			NetworkMode: podNetMode,
 			Binds:       binds,
-			CapAdd:      capAdd,
+			CapAdd:      hardening.CapAdd,
+			CapDrop:     hardening.CapDrop,
 			Devices:     devices,
-			SecurityOpt: securityOpt,
+			SecurityOpt: hardening.SecurityOpt,
 			Memory:      memBytes,
 			MemorySwap:  memSwap,
 			NanoCPUs:    nanoCPUs,

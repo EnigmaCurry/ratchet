@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,7 @@ type fakeContainer struct {
 	shmSize          int64
 	nftScripts       []string
 	procs            []*fakeProc
+	labels           map[string]string
 }
 
 type fakeProc struct {
@@ -513,13 +515,14 @@ func (f *fakeDocker) lookup(name string) *fakeContainer {
 
 func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Image      string   `json:"Image"`
-		Hostname   string   `json:"Hostname"`
-		Env        []string `json:"Env"`
-		WorkingDir string   `json:"WorkingDir"`
-		Cmd        []string `json:"Cmd"`
-		Entrypoint []string `json:"Entrypoint"`
-		User       string   `json:"User"`
+		Image      string            `json:"Image"`
+		Hostname   string            `json:"Hostname"`
+		Env        []string          `json:"Env"`
+		WorkingDir string            `json:"WorkingDir"`
+		Cmd        []string          `json:"Cmd"`
+		Entrypoint []string          `json:"Entrypoint"`
+		User       string            `json:"User"`
+		Labels     map[string]string `json:"Labels"`
 		HostConfig struct {
 			Tmpfs          map[string]string `json:"Tmpfs"`
 			ShmSize        int64             `json:"ShmSize"`
@@ -595,6 +598,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		entrypoint:     body.Entrypoint,
 		tmpfs:          body.HostConfig.Tmpfs,
 		shmSize:        body.HostConfig.ShmSize,
+		labels:         body.Labels,
 	}
 	// Like Docker and Podman, binding a missing named volume creates it.
 	for _, b := range body.HostConfig.Binds {
@@ -641,6 +645,7 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 			"Image":    image,
 			"Hostname": c.hostname,
 			"User":     c.user,
+			"Labels":   c.labels,
 		},
 		"NetworkSettings": map[string]any{"Networks": networks},
 		"HostConfig": map[string]any{
@@ -3020,7 +3025,7 @@ func TestEncryptedPodGocryptfsBootReapAndLock(t *testing.T) {
 	if len(binds) == 0 || binds[0] != "ratchet-ws-secret:/var/lib/ratchet-cipher" {
 		t.Fatalf("unexpected encrypted binds: %v", binds)
 	}
-	if len(caps) != 1 || caps[0] != "SYS_ADMIN" || len(devs) != 1 || devs[0].PathOnHost != "/dev/fuse" {
+	if !slices.Contains(caps, "SYS_ADMIN") || len(devs) != 1 || devs[0].PathOnHost != "/dev/fuse" {
 		t.Fatalf("missing FUSE capability/device: caps=%v devs=%v", caps, devs)
 	}
 	if !mounted || len(stdinHex) != 64 {

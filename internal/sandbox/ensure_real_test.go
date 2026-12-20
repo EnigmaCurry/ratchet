@@ -61,9 +61,16 @@ func fwTestImage(t *testing.T) string {
 // registers later.
 func startTestPodmanService(t *testing.T) string {
 	t.Helper()
+	return startTestPodmanServiceConf(t, "")
+}
+
+// startTestPodmanServiceConf is startTestPodmanService with extra
+// containers.conf text (e.g. a [containers] table) for the service.
+func startTestPodmanServiceConf(t *testing.T, extraConf string) string {
+	t.Helper()
 	tmp := t.TempDir()
 	conf := filepath.Join(tmp, "containers.conf")
-	if err := os.WriteFile(conf, []byte("[engine]\nexit_command_delay = 5\n"), 0o644); err != nil {
+	if err := os.WriteFile(conf, []byte("[engine]\nexit_command_delay = 5\n"+extraConf), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(tmp, "podman.sock")
