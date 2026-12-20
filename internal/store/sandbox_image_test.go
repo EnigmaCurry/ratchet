@@ -147,3 +147,22 @@ func TestUpdatePodKeepsSandboxImageSetterOnlyWhileImageUnchanged(t *testing.T) {
 		t.Fatal("SetPodSandboxImage on a missing Pod should fail")
 	}
 }
+
+func TestRecordMigrationMarker(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if done, err := s.HasMigration(ctx, MigrationDerivedPodImagesPurged); err != nil || done {
+		t.Fatalf("fresh store: done=%v err=%v", done, err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := s.RecordMigration(ctx, MigrationDerivedPodImagesPurged); err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+	}
+	if done, err := s.HasMigration(ctx, MigrationDerivedPodImagesPurged); err != nil || !done {
+		t.Fatalf("after record: done=%v err=%v", done, err)
+	}
+	if done, _ := s.HasMigration(ctx, "other"); done {
+		t.Fatal("unrelated marker reported done")
+	}
+}

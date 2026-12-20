@@ -603,6 +603,25 @@ type ImageInspect struct {
 	Config struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
+	// RootFS.Layers are the image's layer diff IDs, base layers first.
+	RootFS struct {
+		Layers []string `json:"Layers"`
+	} `json:"RootFS"`
+}
+
+// ImageSummary is one entry of `GET /images/json`.
+type ImageSummary struct {
+	ID       string   `json:"Id"`
+	RepoTags []string `json:"RepoTags"`
+}
+
+// ListImages lists the engine's images (`GET /images/json`).
+func (c *DockerClient) ListImages(ctx context.Context) ([]ImageSummary, error) {
+	var out []ImageSummary
+	if _, err := c.doJSON(ctx, http.MethodGet, "/images/json", nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // InspectImage inspects an image by tag or ID, or returns ErrNotFound.

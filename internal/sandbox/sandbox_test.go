@@ -131,7 +131,9 @@ type fakeDocker struct {
 	pulledImages   []string
 	removedImages  []string
 	imageIDs       map[string]string            // tag -> image ID (default: derived from the tag); see fakeImageIDLocked
-	imageLabels    map[string]map[string]string // tag -> labels (from a build's LABEL lines)
+	imageLabels    map[string]map[string]string // tag -> labels (inherited from FROM, then a build's LABEL lines)
+	imageLayers    map[string][]string          // tag -> layer diff IDs (default: one derived from the image ID); see fakeImageLayersLocked
+	buildNoLabels  bool                         // a build records no labels (an engine that drops them)
 	buildCount     int
 	lastBuildTag   string
 	lastDockerfile string
@@ -420,15 +422,30 @@ func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs
 }
 
 func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs []string) {
+	if r.Method == http.MethodGet && len(segs) == 2 && segs[1] == "json" {
+		f.mu.Lock()
+		list := []map[string]any{}
+		for tag, ok := range f.images {
+			if ok {
+				list = append(list, map[string]any{"Id": f.fakeImageIDLocked(tag), "RepoTags": []string{tag}})
+			}
+		}
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(list)
+		return
+	}
 	if r.Method == http.MethodGet && len(segs) >= 3 && segs[len(segs)-1] == "json" {
 		img := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/images/"), "/json")
 		f.mu.Lock()
 		exists := f.images[img]
 		var id string
 		var labels map[string]string
+		var layers []string
 		if exists {
 			id = f.fakeImageIDLocked(img)
 			labels = f.imageLabels[img]
+			layers = f.fakeImageLayersLocked(img)
 		}
 		f.mu.Unlock()
 		if !exists {
@@ -437,7 +454,7 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": map[string]any{"Labels": labels}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": map[string]any{"Labels": labels}, "RootFS": map[string]any{"Layers": layers}})
 		return
 	}
 	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
@@ -453,10 +470,22 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 	if len(segs) >= 2 && r.Method == http.MethodDelete {
 		img := strings.TrimPrefix(r.URL.Path, "/images/")
 		f.mu.Lock()
-		existed := f.images[img]
-		delete(f.images, img)
-		delete(f.imageIDs, img)
-		delete(f.imageLabels, img)
+		tags := []string{img}
+		if strings.HasPrefix(img, "sha256:") {
+			tags = nil
+			for tag, ok := range f.images {
+				if ok && f.fakeImageIDLocked(tag) == img {
+					tags = append(tags, tag)
+				}
+			}
+		}
+		existed := len(tags) > 0 && f.images[tags[0]]
+		for _, tag := range tags {
+			delete(f.images, tag)
+			delete(f.imageIDs, tag)
+			delete(f.imageLabels, tag)
+			delete(f.imageLayers, tag)
+		}
 		f.removedImages = append(f.removedImages, img)
 		f.mu.Unlock()
 		if !existed {
@@ -544,8 +573,22 @@ func (f *fakeDocker) handleBuild(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	if tag != "" {
+		// Like a real engine: labels are inherited from the FROM image and
+		// overridden by LABEL lines; the build adds one layer (the RUN).
+		labels := map[string]string{}
+		for k, v := range f.imageLabels[baseImage] {
+			labels[k] = v
+		}
+		for k, v := range parseFakeDockerfileLabels(dockerfile) {
+			labels[k] = v
+		}
+		if f.buildNoLabels {
+			labels = nil
+		}
+		baseLayers := f.fakeImageLayersLocked(baseImage)
 		f.images[tag] = true
-		f.setFakeImageLocked(tag, fmt.Sprintf("%s#build%d", tag, f.buildCount), parseFakeDockerfileLabels(dockerfile))
+		f.setFakeImageLocked(tag, fmt.Sprintf("%s#build%d", tag, f.buildCount), labels)
+		f.imageLayers[tag] = append(append([]string(nil), baseLayers...), "layer-"+f.fakeImageIDLocked(tag))
 	}
 	f.mu.Unlock()
 

@@ -130,3 +130,27 @@ func (s *SQLiteStore) MigrateSandboxImages(ctx context.Context, operatorImage st
 	}
 	return out, nil
 }
+
+// MigrationDerivedPodImagesPurged marks that every derived per-Pod image from
+// before custom images became admin-only has been removed from the engine
+// (cmd/ratchet records it once SandboxManager.PurgeDerivedPodImages succeeds).
+const MigrationDerivedPodImagesPurged = "sandbox.derived_pod_images.purged"
+
+// HasMigration reports whether the one-shot step name has been recorded.
+func (s *SQLiteStore) HasMigration(ctx context.Context, name string) (bool, error) {
+	var got string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM store_migrations WHERE name = ?`, name).Scan(&got)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RecordMigration records the one-shot step name as done (idempotent).
+func (s *SQLiteStore) RecordMigration(ctx context.Context, name string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO store_migrations (name, applied_at) VALUES (?, ?)`, name, toNanos(nowUTC()))
+	return err
+}

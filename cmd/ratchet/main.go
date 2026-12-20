@@ -189,6 +189,31 @@ func main() {
 			Details: fmt.Sprintf("Image %q was set by a non-admin; the Pod will not start until an admin approves it or the owner resets it to the server default.", q.SandboxImage),
 		})
 	}
+	// Once, after custom images became admin-only: remove every derived
+	// per-Pod image built before then (and stop containers running one). Such
+	// an image may sit on a tenant base whose inherited labels name the
+	// operator's base; all are rebuilt on demand. Done before any Pod boots;
+	// on failure it is retried at the next start.
+	if done, herr := st.HasMigration(context.Background(), store.MigrationDerivedPodImagesPurged); herr != nil {
+		log.Printf("ratchet [WARN] derived pod image purge: %v", herr)
+	} else if !done {
+		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		pods, perr := st.ListPods(pctx)
+		if perr == nil {
+			var n int
+			n, perr = sb.PurgeDerivedPodImages(pctx, pods)
+			if n > 0 {
+				log.Printf("ratchet: removed %d derived pod image(s) built before custom images became admin-only; they are rebuilt on demand", n)
+			}
+		}
+		if perr == nil {
+			perr = st.RecordMigration(pctx, store.MigrationDerivedPodImagesPurged)
+		}
+		pcancel()
+		if perr != nil {
+			log.Printf("ratchet [WARN] derived pod image purge (retried at next start): %v", perr)
+		}
+	}
 	// Stop any container still running from a quarantined image (one started
 	// before images became admin-only; the sandbox refuses to boot it again),
 	// and the containers of Pods the migration moved to the default image

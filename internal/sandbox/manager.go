@@ -3707,7 +3707,118 @@ func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod,
 	if normImageID(bi.ID) != want {
 		return "", false, nil
 	}
+	// Labels are inherited from the FROM image, so a derived image built FROM
+	// another image that carries forged labels could pass the check above.
+	// Ratchet's build adds exactly one layer (the apt RUN) on the base: the
+	// derived image's layers must be the base's plus one.
+	if !derivedLayersOnBase(bi.RootFS.Layers, di.RootFS.Layers) {
+		return "", false, nil
+	}
 	return di.ID, true, nil
+}
+
+// derivedLayersOnBase reports whether derived is base's layers plus exactly
+// one. An engine that reports no layers for either image cannot be checked;
+// that passes (the label and ID checks still apply).
+func derivedLayersOnBase(base, derived []string) bool {
+	if len(base) == 0 && len(derived) == 0 {
+		return true
+	}
+	if len(base) == 0 || len(derived) != len(base)+1 {
+		return false
+	}
+	for i := range base {
+		if base[i] != derived[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// derivedPodImagePrefix starts the repository name of every derived per-Pod
+// image (PodCustomImageName).
+const derivedPodImagePrefix = "ratchet-pod-img-"
+
+func isDerivedPodImageTag(tag string) bool {
+	repo := tag
+	if i := strings.LastIndex(repo, "@"); i >= 0 {
+		repo = repo[:i]
+	}
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		repo = repo[:i]
+	}
+	if i := strings.LastIndex(repo, "/"); i >= 0 {
+		repo = repo[i+1:]
+	}
+	return strings.HasPrefix(repo, derivedPodImagePrefix)
+}
+
+// PurgeDerivedPodImages removes every derived per-Pod image on the engine
+// ("ratchet-pod-img-*"; all are rebuilt on demand) and first stops the
+// containers of pods that run one. It is run once, when custom images became
+// admin-only: a derived image built before then may sit on a tenant base whose
+// inherited labels name the operator's base. It returns how many images it
+// removed; on error the caller retries at a later start.
+func (m *SandboxManager) PurgeDerivedPodImages(ctx context.Context, pods []model.Pod) (int, error) {
+	return m.purgeDerivedPodImages(ctx, pods, isDerivedPodImageTag)
+}
+
+// purgeDerivedPodImages is PurgeDerivedPodImages for the tags isDerived
+// accepts (tests narrow it to their own images on a shared engine).
+func (m *SandboxManager) purgeDerivedPodImages(ctx context.Context, pods []model.Pod, isDerived func(tag string) bool) (int, error) {
+	imgs, err := m.docker.ListImages(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("list images: %w", err)
+	}
+	purgeIDs := map[string]bool{}
+	var refs []string
+	for _, img := range imgs {
+		var derived []string
+		for _, tag := range img.RepoTags {
+			if isDerived(tag) {
+				derived = append(derived, tag)
+			}
+		}
+		id := normImageID(img.ID)
+		if len(derived) == 0 {
+			continue
+		}
+		if id != "" {
+			purgeIDs[id] = true
+		}
+		if id != "" && len(derived) == len(img.RepoTags) {
+			// Only derived tags: remove the image itself, by ID.
+			refs = append(refs, "sha256:"+id)
+		} else {
+			refs = append(refs, derived...)
+		}
+	}
+	var errs []error
+	for _, pod := range pods {
+		insp, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod))
+		if errors.Is(ierr, ErrNotFound) {
+			continue
+		}
+		if ierr != nil {
+			errs = append(errs, fmt.Errorf("inspect container of pod %s: %w", pod.Slug, ierr))
+			continue
+		}
+		if !purgeIDs[normImageID(insp.Image)] && !isDerived(insp.Config.Image) {
+			continue
+		}
+		if rerr := m.ResetPodVM(ctx, pod); rerr != nil && !errors.Is(rerr, ErrNotFound) {
+			errs = append(errs, fmt.Errorf("stop pod %s: %w", pod.Slug, rerr))
+		}
+	}
+	removed := 0
+	for _, ref := range refs {
+		if rerr := m.docker.RemoveImage(ctx, ref, true); rerr != nil {
+			errs = append(errs, fmt.Errorf("remove image %s: %w", ref, rerr))
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
 }
 
 // normalizeSignal maps a user signal name to a kill(1) signal name.

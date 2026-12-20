@@ -272,9 +272,22 @@ func (f *fakeDocker) setFakeImageLocked(tag, seed string, labels map[string]stri
 	if f.imageLabels == nil {
 		f.imageLabels = map[string]map[string]string{}
 	}
+	if f.imageLayers == nil {
+		f.imageLayers = map[string][]string{}
+	}
 	sum := sha256.Sum256([]byte(seed))
 	f.imageIDs[tag] = "sha256:" + hex.EncodeToString(sum[:])
 	f.imageLabels[tag] = labels
+	delete(f.imageLayers, tag)
+}
+
+// fakeImageLayersLocked returns tag's layers: the ones a build or test set,
+// else one layer named after its image ID. Caller holds f.mu.
+func (f *fakeDocker) fakeImageLayersLocked(tag string) []string {
+	if l, ok := f.imageLayers[tag]; ok {
+		return l
+	}
+	return []string{"layer-" + f.fakeImageIDLocked(tag)}
 }
 
 var fakeLabelRe = regexp.MustCompile(`([A-Za-z0-9._-]+)="([^"]*)"`)
@@ -291,4 +304,181 @@ func parseFakeDockerfileLabels(dockerfile string) map[string]string {
 		}
 	}
 	return out
+}
+
+// forgeLegacyDerived makes pod's derived tag look like one built before the
+// labels existed, FROM a tenant base "evil/base:1" that carries forged
+// ratchet.base-image* labels naming the operator's current base (so the
+// derived image inherits them). The tenant base adds a layer of its own.
+func forgeLegacyDerived(fd *fakeDocker, pod model.Pod, base string) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	forged := map[string]string{
+		labelDerivedBaseImage:   base,
+		labelDerivedBaseImageID: fd.fakeImageIDLocked(base),
+	}
+	evil := "evil/base:1"
+	fd.images[evil] = true
+	fd.setFakeImageLocked(evil, "evil", forged)
+	fd.imageLayers[evil] = append(append([]string(nil), fd.fakeImageLayersLocked(base)...), "layer-evil")
+	tag := PodCustomImageName(pod)
+	fd.images[tag] = true
+	fd.setFakeImageLocked(tag, "legacy-derived", forged)
+	fd.imageLayers[tag] = append(append([]string(nil), fd.imageLayers[evil]...), "layer-apt")
+}
+
+// A legacy derived image whose inherited labels forge the current base (and
+// its ID) is still rebuilt: its layers are not the base's plus one.
+func TestEnsureRebuildsDerivedImageWithForgedInheritedLabels(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	ctx := context.Background()
+	pod := testPod("forged")
+	pod.ExtraPackages = []string{"jq"}
+	forgeLegacyDerived(fd, pod, "ratchet-sandbox:latest")
+	forgedID := fd.imageID(PodCustomImageName(pod))
+	builds := fd.builds()
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if fd.builds() != builds+1 {
+		t.Fatalf("derived image with forged inherited labels was reused (builds %d -> %d)", builds, fd.builds())
+	}
+	c := fd.getContainer(PodContainerName(pod))
+	if c == nil || c.imageID == forgedID || c.imageID != fd.imageID(PodCustomImageName(pod)) {
+		t.Fatalf("container not on the rebuilt image: %+v", c)
+	}
+	fd.mu.Lock()
+	layers := fd.fakeImageLayersLocked(PodCustomImageName(pod))
+	fd.mu.Unlock()
+	for _, l := range layers {
+		if l == "layer-evil" {
+			t.Fatalf("rebuilt image still carries the tenant layer: %v", layers)
+		}
+	}
+	// The rebuild is current: no further build.
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil || fd.builds() != builds+1 {
+		t.Fatalf("rebuilt image not reused: err=%v builds %d -> %d", err, builds, fd.builds())
+	}
+}
+
+// After a rebuild the image is checked again: one that still does not record
+// its base (an engine that drops labels) fails the boot rather than looping
+// or running an unverified image.
+func TestEnsureFailsWhenRebuiltDerivedImageDoesNotRecordBase(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	fd.mu.Lock()
+	fd.buildNoLabels = true
+	fd.mu.Unlock()
+	pod := testPod("nolabel")
+	pod.ExtraPackages = []string{"jq"}
+	err := mgr.EnsurePodResources(context.Background(), pod)
+	if err == nil || !strings.Contains(err.Error(), "does not record base") {
+		t.Fatalf("ensure err = %v, want the re-check failure", err)
+	}
+	if c := fd.getContainer(PodContainerName(pod)); c != nil {
+		t.Fatalf("container started on an unverified image: %+v", c)
+	}
+	if fd.builds() != 1 {
+		t.Fatalf("builds = %d, want exactly one (no rebuild loop)", fd.builds())
+	}
+}
+
+func TestDerivedLayersOnBase(t *testing.T) {
+	cases := []struct {
+		base, derived []string
+		want          bool
+	}{
+		{[]string{"a", "b"}, []string{"a", "b", "c"}, true},
+		{nil, nil, true},
+		{[]string{"a", "b"}, []string{"a", "b", "x", "c"}, false},
+		{[]string{"a", "b"}, []string{"a", "b"}, false},
+		{[]string{"a", "b"}, []string{"a", "x", "c"}, false},
+		{nil, []string{"c"}, false},
+		{[]string{"a"}, nil, false},
+	}
+	for _, c := range cases {
+		if got := derivedLayersOnBase(c.base, c.derived); got != c.want {
+			t.Errorf("derivedLayersOnBase(%v, %v) = %v, want %v", c.base, c.derived, got, c.want)
+		}
+	}
+}
+
+func TestIsDerivedPodImageTag(t *testing.T) {
+	for tag, want := range map[string]bool{
+		"ratchet-pod-img-a-0123:latest":           true,
+		"localhost/ratchet-pod-img-a-0123:latest": true,
+		"ratchet-pod-img-a-0123":                  true,
+		"localhost:5000/ratchet-pod-img-a:1":      true,
+		"ratchet-sandbox:latest":                  false,
+		"ratchet-pod-img-evil/base:1":             false,
+		"evil/ratchet-pod-img:1":                  false,
+		"localhost:5000/other:ratchet-pod-img-":   false,
+	} {
+		if got := isDerivedPodImageTag(tag); got != want {
+			t.Errorf("isDerivedPodImageTag(%q) = %v, want %v", tag, got, want)
+		}
+	}
+}
+
+// The one-shot purge removes every derived per-Pod image (also one no Pod in
+// the store names) and stops the containers running one; other images and
+// containers are left alone, and the next boot rebuilds from the base.
+func TestPurgeDerivedPodImages(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	ctx := context.Background()
+	withPkgs := testPod("purgea")
+	withPkgs.ExtraPackages = []string{"jq"}
+	plain := testPod("purgeb")
+	if err := mgr.EnsurePodResources(ctx, withPkgs); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsurePodResources(ctx, plain); err != nil {
+		t.Fatal(err)
+	}
+	orphan := "localhost/ratchet-pod-img-gone-0000:latest"
+	fd.mu.Lock()
+	fd.images[orphan] = true
+	fd.images["tenant/keep:1"] = true
+	fd.mu.Unlock()
+	plainCID := fd.getContainer(PodContainerName(plain)).id
+
+	n, err := mgr.PurgeDerivedPodImages(ctx, []model.Pod{withPkgs, plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("removed %d images, want 2", n)
+	}
+	fd.mu.Lock()
+	left := map[string]bool{}
+	for tag, ok := range fd.images {
+		if ok {
+			left[tag] = true
+		}
+	}
+	fd.mu.Unlock()
+	if left[PodCustomImageName(withPkgs)] || left[orphan] {
+		t.Fatalf("derived image survived the purge: %v", left)
+	}
+	if !left["ratchet-sandbox:latest"] || !left["tenant/keep:1"] {
+		t.Fatalf("purge removed a non-derived image: %v", left)
+	}
+	if c := fd.getContainer(PodContainerName(withPkgs)); c != nil {
+		t.Fatalf("container on a purged image survived: %+v", c)
+	}
+	if c := fd.getContainer(PodContainerName(plain)); c == nil || c.id != plainCID {
+		t.Fatal("purge touched a container on the base image")
+	}
+	builds := fd.builds()
+	if err := mgr.EnsurePodResources(ctx, withPkgs); err != nil {
+		t.Fatal(err)
+	}
+	if fd.builds() != builds+1 {
+		t.Fatal("boot after purge did not rebuild the derived image")
+	}
+	// A second call would take the fresh build too (it is not selective,
+	// which is why cmd/ratchet runs it once, behind a store marker).
+	if n, err := mgr.PurgeDerivedPodImages(ctx, nil); err != nil || n != 1 {
+		t.Fatalf("second purge: n=%d err=%v (want the fresh rebuild only)", n, err)
+	}
 }
