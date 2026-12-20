@@ -12,7 +12,11 @@ const checkpointColumns = `id, bot_id, covered_through_seq, summary_markdown, to
 
 func scanCheckpoint(sc rowScanner, cp *model.Checkpoint) error {
 	var createdAt int64
-	return sc.Scan(&cp.ID, &cp.BotID, &cp.CoveredThroughSeq, &cp.SummaryMarkdown, &cp.TokenEstimate, &createdAt)
+	if err := sc.Scan(&cp.ID, &cp.BotID, &cp.CoveredThroughSeq, &cp.SummaryMarkdown, &cp.TokenEstimate, &createdAt); err != nil {
+		return err
+	}
+	cp.CreatedAt = fromNanos(createdAt)
+	return nil
 }
 
 // CreateCheckpoint inserts a compaction checkpoint. For encrypted Pods the

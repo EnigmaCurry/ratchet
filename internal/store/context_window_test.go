@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -45,5 +46,31 @@ func TestMigrateLegacyContextWindowOnlyTouchesOldDefaultOnce(t *testing.T) {
 	}
 	if b, _ := s.GetBot(ctx, ids[65536]); b.ContextWindow != 32768 {
 		t.Fatalf("re-run migration overwrote a deliberate 32768: %d", b.ContextWindow)
+	}
+}
+
+func TestCheckpointCreatedAtRoundTrips(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	p := mustCreatePod(t, s, "infra")
+	b, err := s.CreateBot(ctx, model.Bot{PodID: p.ID, Name: "coder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 20, 10, 30, 0, 123456789, time.UTC)
+	cp, err := s.CreateCheckpoint(ctx, model.Checkpoint{BotID: b.ID, SummaryMarkdown: "s", CreatedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetCheckpoint(ctx, cp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.CreatedAt.Equal(at) {
+		t.Fatalf("GetCheckpoint CreatedAt = %v, want %v", got.CreatedAt, at)
+	}
+	list, err := s.ListCheckpoints(ctx, b.ID)
+	if err != nil || len(list) != 1 || !list[0].CreatedAt.Equal(at) {
+		t.Fatalf("ListCheckpoints = %+v, %v", list, err)
 	}
 }
