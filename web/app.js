@@ -9419,7 +9419,7 @@ function lockFilesView(ws) {
   // The file is closed while locked; the tile's stored one opens again at
   // whatever unlock comes next (this tab's modal or another's, over SSE).
   ws._previewRestored = false;
-  ws._previewRetryAt = 0;
+  cancelFilesTilePreviewRetry(ws, { resetDelay: true });
   if (ws.filePath || ws.dirPath || ws.file || ws.anchor || ws._needsTargetScroll || ws.showTreeInCompactViewer) {
     closeWorkspaceFile(ws);
   }
@@ -9470,6 +9470,7 @@ function disposeFilesTile(viewId) {
   for (const [key, ws] of [...state.filesViews]) {
     if (ws.viewId !== viewId) continue;
     if (activeWsContextMenu && activeWsContextMenu.view === ws) closeWorkspaceContextMenu();
+    cancelFilesTilePreviewRetry(ws);
     state.filesViews.delete(key);
   }
 }
@@ -18648,7 +18649,7 @@ function purgeLockedPodFiles(podId) {
     closeWorkspaceFile(lockedWs);
     // Its stored file opens again at whatever unlock comes next.
     lockedWs._previewRestored = false;
-    lockedWs._previewRetryAt = 0;
+    cancelFilesTilePreviewRetry(lockedWs, { resetDelay: true });
     lockedWs._revealPath = null;
     if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
     lockedWs.selectionAnchorPath = "";
@@ -18690,12 +18691,18 @@ function resetUnlockedWorkspaceState(podId) {
   cancelWorkspaceAutoRefresh(cache);
   // Every Files view of the Pod starts over.
   for (const view of filesViewsOfPod(podId)) {
-    closeWorkspaceFile(view);
+    // A modal unlock resets twice (at once, and again once the Pod is
+    // fetched): the stored file the first one reopened stays open, so it is
+    // fetched once, not closed and reopened.
+    const keepRestored = Boolean(view._previewRestored && view._previewRestoredPath && view.filePath === view._previewRestoredPath && !view.locked);
+    if (!keepRestored) {
+      closeWorkspaceFile(view);
+      // The tile's stored file opens again now that the Pod is unlocked.
+      view._previewRestored = false;
+    }
     view._revealPath = null;
     view.selectedPaths.clear();
     view.selectionAnchorPath = "";
-    // The tile's stored file opens again now that the Pod is unlocked.
-    view._previewRestored = false;
   }
   cache.locked = false;
   cache.rootError = "";
@@ -23661,7 +23668,9 @@ function restoreFilesTilePreview(ws, pod) {
   if (ws.filePath || ws.dirPath) return;
   const leaf = findTileLeafById(state.tileRoot, ws.viewId);
   const path = filesTilePreviewPath(leaf, pod.id);
-  if (path) void loadWorkspaceFile(ws, path, { restoring: true });
+  if (!path) return;
+  ws._previewRestoredPath = path;
+  void loadWorkspaceFile(ws, path, { restoring: true });
 }
 
 // Writes the file a Files view shows into its tile's leaf (and saves the
@@ -23695,8 +23704,7 @@ function isLiveFilesView(ws) {
 function handleFailedFilesTilePreviewRestore(ws, filePath, err) {
   if (!isLiveFilesView(ws)) return;
   if (err && err.status === 404) {
-    ws._previewRetryDelay = 0;
-    ws._previewRetryAt = 0;
+    cancelFilesTilePreviewRetry(ws, { resetDelay: true });
     dropRestoredFilesTilePreview(ws, filePath);
     return;
   }
@@ -23704,6 +23712,26 @@ function handleFailedFilesTilePreviewRestore(ws, filePath, err) {
   ws._previewRestored = false;
   ws._previewRetryDelay = Math.min(60000, (ws._previewRetryDelay || 2500) * 2);
   ws._previewRetryAt = Date.now() + ws._previewRetryDelay;
+  // An idle page tries again at the retry time, not at the next unrelated
+  // render; a view gone by then (its tile closed, the workspace switched) is
+  // left alone.
+  if (ws._previewRetryTimer) clearTimeout(ws._previewRetryTimer);
+  ws._previewRetryTimer = setTimeout(() => {
+    ws._previewRetryTimer = 0;
+    if (!isLiveFilesView(ws) || ws._previewRestored) return;
+    ws._previewRetryAt = 0;
+    syncFilesTiles();
+  }, ws._previewRetryDelay);
+}
+
+// Stops a waiting reopen's retry (a lock, a by-hand open, the tile gone);
+// with `resetDelay` the next failure backs off from the start again.
+function cancelFilesTilePreviewRetry(ws, { resetDelay = false } = {}) {
+  if (!ws) return;
+  if (ws._previewRetryTimer) clearTimeout(ws._previewRetryTimer);
+  ws._previewRetryTimer = 0;
+  ws._previewRetryAt = 0;
+  if (resetDelay) ws._previewRetryDelay = 0;
 }
 
 // The stored file is gone: the tile shows its tree as usual, with a quiet
@@ -25600,7 +25628,7 @@ async function loadWorkspaceFile(view, filePath, opts = {}) {
   if (!opts.restoring && ws._previewRetryAt) {
     // A file opened by hand while a reopen waits to be retried supersedes it.
     ws._previewRestored = true;
-    ws._previewRetryAt = 0;
+    cancelFilesTilePreviewRetry(ws, { resetDelay: true });
   }
   if (!opts.preserveCompactTree) ws.showTreeInCompactViewer = false;
   ws.startLine = startLine;
@@ -25634,6 +25662,7 @@ async function loadWorkspaceFile(view, filePath, opts = {}) {
     const unchanged = sameOpenFile && ws.file && workspacePreviewUnchanged(ws.file, res);
     ws.file = res;
     ws.fileLoading = false;
+    if (opts.restoring) ws._previewRetryDelay = 0; // reopened: the next failure backs off afresh
     ws._needsTargetScroll = Boolean(anchor || startLine > 0);
     if (unchanged && ws.mdView === prevMdView && applyViewerRetargetInPlace(ws)) {
       return;
@@ -25643,10 +25672,25 @@ async function loadWorkspaceFile(view, filePath, opts = {}) {
     if (reqId !== ws._loadReqId || ws.filePath !== filePath || !curPod || isPodLocked(curPod)) return;
     const msg = e.message || String(e);
     ws.fileLoading = false;
-    if (opts.restoring && !isLiveFilesView(ws)) return; // its tile is gone
-    if (opts.restoring && !isPodLocked(pod) && !/423|locked/i.test(msg) && !/directory/i.test(msg) && e.status !== 400) {
-      // The file the tile showed before the reload could not be opened again.
-      handleFailedFilesTilePreviewRestore(ws, filePath, e);
+    if (opts.restoring) {
+      // The file the tile showed before the reload, opened again: decided by
+      // the status alone (the message carries the path, which may say
+      // "directory" or "locked").
+      if (!isLiveFilesView(ws)) return; // its tile is gone
+      if (e.status === 400) {
+        // The path is a folder now: open it in the tree.
+        closeWorkspaceFile(ws);
+        openWorkspaceTarget(podId, filePath, { isDir: true, view: ws });
+        return;
+      }
+      if (e.status === 423 || isPodLocked(pod)) {
+        // Locked: the lock screen; the file opens again after the unlock.
+        ws.file = null;
+        ws.fileError = msg;
+        ws.locked = true;
+      } else {
+        handleFailedFilesTilePreviewRestore(ws, filePath, e);
+      }
       renderFilesViewPaneIfVisible(ws);
       return;
     }

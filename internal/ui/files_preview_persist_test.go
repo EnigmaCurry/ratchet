@@ -73,6 +73,9 @@ const gone = new Set(["/workspace/gone.md"]);
 // Paths whose view request fails some other way: path -> [status, message].
 const failing = new Map();
 const httpError = (status, message) => Object.assign(new Error(message), { status });
+const timers = new Map();
+let timerSeq = 0;
+const fireTimer = (id) => { const t = timers.get(id); timers.delete(id); t.fn(); };
 const calls = { toast: [], persist: 0 };
 const listing = (dir) => [{ name: "a.md", path: dir + "/a.md", is_dir: false, size: 1 }];
 const sb = {
@@ -118,7 +121,9 @@ const sb = {
   isDemoMode: () => false,
   syncFilesViewLayoutFor() {},
   requestAnimationFrame: (fn) => fn(),
-  setTimeout: () => 0, clearTimeout() {},
+  // Timers are recorded, never run by themselves: fireTimer runs one.
+  setTimeout: (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { timers.delete(id); },
   toast: (m, kind) => calls.toast.push([m, kind || ""]),
   getTileElById: () => null,
   persistTileLayout() { calls.persist++; },
@@ -286,9 +291,16 @@ const reload = () => {
 
   // ---- A passing failure (server error, proxy, network, expired session)
   // keeps the stored path, says nothing, and is tried again later.
-  for (const [status, message] of [[500, "500 Internal Server Error: sandbox error"], [503, "503 Service Unavailable"], [0, "NetworkError when attempting to fetch resource."], [401, "401 Unauthorized"]]) {
-    const id = "R" + status;
-    const path = "/workspace/r" + status + ".md";
+  for (const [status, message, name] of [
+    [500, "500 Internal Server Error: sandbox error", "r500.md"],
+    // A path whose name says "directory" or "locked": the status decides.
+    [500, "500 Internal Server Error: sandbox: read /workspace/directory.md failed (exit 1): locked", "directory.md"],
+    [503, "503 Service Unavailable", "r503.md"],
+    [0, "NetworkError when attempting to fetch resource.", "r0.md"],
+    [401, "401 Unauthorized", "r401.md"],
+  ]) {
+    const id = "R" + name.replace(/\W/g, "");
+    const path = "/workspace/" + name;
     failing.set(path, [status, message]);
     sb.state.tileRoot = { type: "split", id: "s-" + id, dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
       b: run("createToolTileLeaf")("files", "p1", { id, file: { podId: "p1", path } }) };
@@ -310,14 +322,92 @@ const reload = () => {
     run("syncFilesTiles")();
     await flush();
     assert.deepEqual(views.filter((v) => v.endsWith(path)), [], status + ": no retry within the back-off");
-    // Once it has run out (and the server is back), the next sync reopens it.
+    assert.equal(rv.dirPath, "", status + ": not taken for a folder");
+    assert.equal(rv.locked, false, status + ": not taken for a lock");
+    // A one-shot timer at the retry time reopens it on an idle page (the
+    // server is back by then), with no render in between.
+    assert.equal(rv._previewRetryDelay, 5000, status + ": first back-off");
+    const tid = rv._previewRetryTimer;
+    assert.ok(tid && timers.has(tid), status + ": a retry timer is set");
+    assert.equal(timers.get(tid).ms, 5000);
     failing.delete(path);
-    rv._previewRetryAt = 1;
-    run("syncFilesTiles")();
+    fireTimer(tid);
     await flush();
-    assert.ok(views.includes("p1:" + path), status + ": retried at a later sync: " + views);
+    assert.ok(views.includes("p1:" + path), status + ": retried by the timer: " + views);
     assert.equal(rv.filePath, path);
     same(leafOf(id).file, { podId: "p1", path });
+    assert.equal(rv._previewRetryDelay, 0, status + ": a reopen resets the back-off");
+  }
+
+  // ---- The back-off grows on repeated failures, and a lock resets it.
+  {
+    const path = "/workspace/flaky.md";
+    failing.set(path, [502, "502 Bad Gateway"]);
+    sb.state.tileRoot = { type: "split", id: "s-B", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id: "B", file: { podId: "p1", path } }) };
+    reconcile(tileEl("B"), "p1");
+    await flush();
+    const bv = view("B", "p1");
+    assert.equal(bv._previewRetryDelay, 5000);
+    fireTimer(bv._previewRetryTimer);
+    await flush();
+    assert.equal(bv._previewRetryDelay, 10000, "a second failure doubles the back-off");
+    const pending = bv._previewRetryTimer;
+    run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: true } });
+    assert.equal(bv._previewRetryDelay, 0, "a lock resets the back-off");
+    assert.ok(!timers.has(pending), "and clears the retry timer");
+    run("handlePodVMStatus")({ pod_id: "p1", payload: { pod_id: "p1", locked: false } });
+    await flush();
+    run("syncFilesTiles")();
+    await flush();
+    assert.equal(bv._previewRetryDelay, 5000, "after the unlock the back-off starts afresh");
+    // A file opened by hand clears the waiting retry.
+    const waiting = bv._previewRetryTimer;
+    await run("loadWorkspaceFile")(bv, "/workspace/a.md");
+    assert.ok(!timers.has(waiting), "a by-hand open clears the retry timer");
+    assert.equal(bv._previewRetryAt, 0);
+    same(leafOf("B").file, { podId: "p1", path: "/workspace/a.md" });
+    // Closing the tile clears a waiting retry too.
+    bv.filePath = "";
+    bv._previewRestored = false;
+    sb.state.tileRoot = run("pruneTileTree")(sb.state.tileRoot, (l) => (l.id === "B" ? { ...l, file: { podId: "p1", path } } : l));
+    run("syncFilesTiles")();
+    await flush();
+    const left = bv._previewRetryTimer;
+    assert.ok(left && timers.has(left), "a retry is waiting");
+    run("disposeFilesTile")("B");
+    assert.ok(!timers.has(left), "closing the tile clears its retry timer");
+    failing.delete(path);
+  }
+
+  // ---- A 404 whose message says "directory" is still a file that is gone.
+  {
+    const path = "/workspace/old-directory-notes.md";
+    gone.add(path);
+    sb.state.tileRoot = { type: "split", id: "s-N", dir: "horizontal", ratio: 0.5, a: sb.state.tileRoot,
+      b: run("createToolTileLeaf")("files", "p1", { id: "N", file: { podId: "p1", path } }) };
+    calls.toast.length = 0;
+    reconcile(tileEl("N"), "p1");
+    await flush();
+    assert.equal(leafOf("N").file, undefined, "a 404 drops the path");
+    assert.equal(calls.toast.length, 1, "with the quiet note");
+    assert.equal(view("N", "p1").dirPath, "", "not opened as a folder");
+  }
+
+  // ---- A modal unlock resets twice: the stored file is fetched once.
+  {
+    run("purgeLockedPodFiles")("p1");
+    views.length = 0;
+    run("resetUnlockedWorkspaceState")("p1");
+    run("syncFilesTiles")();
+    await flush();
+    const first = views.filter((v) => v === "p1:/workspace/a.md").length;
+    assert.ok(first >= 1, "the first reset reopens the stored file");
+    run("resetUnlockedWorkspaceState")("p1");
+    run("syncFilesTiles")();
+    await flush();
+    assert.equal(views.filter((v) => v === "p1:/workspace/a.md").length, first, "the second reset does not fetch it again");
+    assert.equal(view("F", "p1").filePath, "/workspace/a.md", "and it stays open");
   }
 
   // ---- A stored path that has become a folder opens in the tree.
