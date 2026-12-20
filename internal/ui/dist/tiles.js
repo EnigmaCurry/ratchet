@@ -443,7 +443,10 @@ function sidebarTreeToToolTiles(node, ctx) {
 // Returns { root, status }:
 //   - "moved": the sidebar's tools sit on the right of the grid in a horizontal
 //     split, in their old arrangement, the chat side keeping the share it had
-//     (oldSidebarWidthPx), never less than MIGRATED_CHAT_RATIO_MIN;
+//     (oldSidebarWidthPx), at least MIGRATED_CHAT_RATIO_MIN; but lowered
+//     further (down to CHAT_TILE_RATIO_MIN) when the tools need more room to
+//     be shown in the window the migration runs in, as long as the chat keeps
+//     MIN_CHAT_TILE_BESIDE_TOOLS_PX there;
 //   - "none": nothing to move (no stored layout, the sidebar hidden, unreadable
 //     JSON, no usable tool); `root` is `chatRoot`;
 //   - "wait": the sidebar had tools but no Pod is known yet to show them; call
