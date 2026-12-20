@@ -437,3 +437,47 @@ func TestToolShaderViewKeepsAConcurrentSave(t *testing.T) {
 		t.Fatalf("it wrote anyway:\n%s", sb.file(podsvc.ConfigPath))
 	}
 }
+
+func TestToolShaderViewRefusesControlCharactersAndRatchetPaths(t *testing.T) {
+	e, sb, tc := newShaderViewEngine(t, "preview.example.com")
+	sb.setFile("/workspace/.ratchet/x.frag", goodShader)
+	sb.setFile("/workspace/a\nView: other.frag", goodShader)
+	for _, c := range []struct{ path, want string }{
+		{"/workspace/a\nView: other.frag", "control or invisible characters"},
+		{"/workspace/a\x00.frag", "control or invisible characters"},
+		{"/workspace/a\u202e.frag", "control or invisible characters"},
+		{"/workspace/a\u2028.frag", "control or invisible characters"},
+		{"/workspace/.ratchet/x.frag", "must not be inside /workspace/.ratchet"},
+		{"/workspace/shaders/../.ratchet/x.frag", "must not be inside /workspace/.ratchet"},
+	} {
+		if _, err := e.dispatchTool(tc, "shader_view", map[string]any{"path": c.path}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q: %v, want %q", c.path, err, c.want)
+		}
+	}
+	if sb.file(podsvc.ConfigPath) != "" || len(sb.calls) != 0 {
+		t.Fatalf("a refused path touched the Pod: %v", sb.calls)
+	}
+}
+
+// A view of the user's own that uses the managed service is named in the
+// refusal, rather than called an error in the file.
+func TestEditShaderViewBlockNamesAUserViewOfTheManagedService(t *testing.T) {
+	out, _ := mustEdit(t, userServices, "shader-wave", "/workspace/w.frag", false)
+	mine := "\n[[view]]\nname = \"mine\"\nservice = \"ratchet-shader-view\"\npath = \"/\"\n"
+	for _, file := range []string{out + mine, userServices + mine + "\n" + strings.TrimPrefix(out, userServices)} {
+		_, _, err := editShaderViewBlock([]byte(file), "shader-x", "/workspace/x.frag", false)
+		if err == nil || !strings.Contains(err.Error(), "(mine)") || !strings.Contains(err.Error(), "which shader_view manages") || strings.Contains(err.Error(), "has errors") {
+			t.Fatalf("err %v", err)
+		}
+	}
+	// With no block at all it is still named (the file was already invalid).
+	_, _, err := editShaderViewBlock([]byte(userServices+mine), "shader-x", "/workspace/x.frag", false)
+	if err == nil || !strings.Contains(err.Error(), "(mine)") {
+		t.Fatalf("err %v", err)
+	}
+	// A real error in the user's part is still reported as one.
+	_, _, err = editShaderViewBlock([]byte(userServices+mine+"[[service]]\nname = \"BAD\"\ncommand = \"x\"\n"), "shader-x", "/workspace/x.frag", false)
+	if err == nil || !strings.Contains(err.Error(), "has errors") {
+		t.Fatalf("err %v", err)
+	}
+}

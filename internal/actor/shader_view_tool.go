@@ -116,6 +116,18 @@ func splitShaderViewBlock(data string) (before, block, after string, found bool,
 	return strings.Join(lines[:begin], ""), strings.Join(lines[begin:end+1], ""), strings.Join(lines[end+1:], ""), true, nil
 }
 
+// hasControlOrInvisible reports control characters, format characters
+// (bidi overrides, zero-width marks) and U+2028/U+2029: none belongs in a
+// shader file's path, and the viewer refuses a path with them.
+func hasControlOrInvisible(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
 // tomlString quotes s as a TOML basic string.
 func tomlString(s string) string {
 	var b strings.Builder
@@ -181,6 +193,28 @@ func parseServices(data string, what string) (podsvc.Config, error) {
 	return cfg, fmt.Errorf("could not read %s: %w (try again)", what, err)
 }
 
+// userViewsOfManagedService names the views in `user` (the services file
+// without the managed block) that use the managed service, when that is the
+// only reason the text does not parse on its own.
+func userViewsOfManagedService(user string) []string {
+	stub := fmt.Sprintf("\n[[service]]\nname = %s\ncommand = \"true\"\nport = 1\n", tomlString(shaderViewService))
+	text := user
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	cfg, err := podsvc.Parse([]byte(text + stub))
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, v := range cfg.Views {
+		if v.Service == shaderViewService {
+			names = append(names, v.Name)
+		}
+	}
+	return names
+}
+
 // editShaderViewBlock adds, updates or (remove) drops the view `name` showing
 // `src` in the managed block of a services file, and returns the new file.
 // Everything outside the block is kept byte for byte; the user's own services
@@ -194,6 +228,9 @@ func editShaderViewBlock(old []byte, name, src string, remove bool) ([]byte, sha
 	}
 	user, err := parseServices(before+after, podsvc.ConfigPath)
 	if err != nil {
+		if names := userViewsOfManagedService(before + after); len(names) > 0 {
+			return nil, ed, fmt.Errorf("%s has a view of its own outside the shader_view block (%s) that uses the service %q, which shader_view manages and may remove; point that view at a port or a service of your own (or call shader_view for it), then try again", podsvc.ConfigPath, strings.Join(names, ", "), shaderViewService)
+		}
 		return nil, ed, err
 	}
 	if _, clash := user.Service(shaderViewService); clash {
@@ -360,6 +397,9 @@ func (e *Engine) toolShaderView(tc *toolCtx, args map[string]any) (string, error
 	name := strings.TrimSpace(strArg(args, "name"))
 	var src string
 	if raw := strings.TrimSpace(strArg(args, "path")); raw != "" || !remove || name == "" {
+		if hasControlOrInvisible(raw) {
+			return "", errors.New("path must not contain control or invisible characters")
+		}
 		p, err := resolveWorkspacePath(raw, tc.bot.DefaultCwd, "path")
 		if err != nil {
 			return "", err
