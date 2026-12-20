@@ -600,3 +600,21 @@ assert.ok(RULES.some((r) => /composer-input-wrap/.test(r.sel) && /::before$/.tes
 }
 console.log("ok");
 `
+
+// A chat tile clips what does not fit it: a chat dragged to the 0.15 bound
+// (about 40 px tall) must not spill its composer over the divider below, where
+// a click would land in the chat instead of on the divider (backlog #86).
+// Checked in headless Firefox; here the rule is pinned.
+func TestChatTileClipsItsOverflow(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/styles.css", nil))
+	css := rec.Body.String()
+	i := strings.Index(css, ".chat-tile:not(.tool-tile) {")
+	if i < 0 {
+		t.Fatal("styles.css: no .chat-tile:not(.tool-tile) rule")
+	}
+	end := strings.Index(css[i:], "}")
+	if end < 0 || !strings.Contains(css[i:i+end], "overflow: hidden;") {
+		t.Fatalf("styles.css: chat tiles must clip their overflow:\n%s", css[i:])
+	}
+}

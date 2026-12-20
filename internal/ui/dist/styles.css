@@ -6984,6 +6984,13 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .chat-tile.is-tile-dragging {
   opacity: 0.72;
 }
+/* A chat dragged down to the ratio bound (about 40 px tall) is shorter than
+   its composer: clip it, so nothing spills over the divider below (a click
+   there must reach the divider, not the chat). Its menus stay inside it
+   (the composer's opens upward and fits the tile) or live on <body>. */
+.chat-tile:not(.tool-tile) {
+  overflow: hidden;
+}
 
 /* Single-pane mode: zero visual chrome overhead (identical to legacy view) */
 .chat-tile.is-single {
