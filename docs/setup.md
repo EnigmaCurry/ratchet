@@ -234,6 +234,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
   chosen in `config` (dispatching to Podman here). `just podman-status` /
   `podman-logs` / `podman-stop` / `podman-uninstall` are Podman-only
   equivalents; `podman-uninstall` keeps the data and volumes.
+- **Lingering `conmon` processes are expected**: Podman's Docker-compatible
+  API keeps each exec's `conmon` for `exit_command_delay` (default 300 s)
+  after the exec ends, as Docker keeps a finished exec for 5 minutes. They stay
+  even after the Pod is deleted or the podman service exits, and then go by
+  themselves; they are not a leak.
 - **acme-dns**: after the stack is up, run `just acme-dns` (or
   `podman exec ratchet /usr/local/bin/ratchet tls acme-dns register
   --if-missing`) and publish the printed CNAME (same flow as the Compose
