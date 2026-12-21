@@ -243,6 +243,11 @@ printf 'import sys; sys.path.insert(0, "/workspace")\n' > ` + site + `/aa-path.p
 		for _, p := range st.Processes {
 			if p.PID > 0 && strings.TrimSpace(p.Command) == "sleep 1118" {
 				target = p.PID
+				// backlog #127: the right stat fields and RSS in bytes.
+				if p.RSSBytes == 0 || p.Threads != 1 || p.ElapsedSec > 600 || p.MemPercent <= 0 {
+					t.Fatalf("PodTop row for sleep 1118 = %+v", p)
+				}
+				t.Logf("PodTop: sleep 1118 rss %d B, threads %d, elapsed %d s", p.RSSBytes, p.Threads, p.ElapsedSec)
 			}
 		}
 		if target == 0 {

@@ -3554,30 +3554,46 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 
 // procTopScript gathers rich per-process telemetry from /proc. It skips its own
 // shell ($$) so the probe never appears in `top`, and emits tab-separated rows:
-// pid, ppid, user, state, threads, utime, stime, starttime, rss_pages, uptime
+// pid, ppid, user, state, threads, utime, stime, starttime, rss_kb, uptime
 // (centiseconds), cmdline — plus "PROC\t<procID>\t<pid>" rows for tracked jobs.
+// It reads /proc, or $RATCHET_TOP_PROC in tests (the exec's env is empty).
 const procTopScript = `set -u
-uptime=$(awk '{printf "%.0f", $1 * 100}' /proc/uptime 2>/dev/null || echo 0)
+P=${RATCHET_TOP_PROC:-/proc}
+uptime=$(awk '{printf "%.0f", $1 * 100}' "$P/uptime" 2>/dev/null || echo 0)
 mypid=$$
 for pf in /workspace/.ratchet/procs/*.pid; do
   [ -f "$pf" ] || continue
   procid=${pf##*/}; procid=${procid%.pid}
   jpid=$(cat "$pf" 2>/dev/null)
-  [ -n "$jpid" ] && printf 'PROC\t%s\t%s\n' "$procid" "$jpid"
+  # The bot names and fills these files: nothing in a row may hold a tab
+  # or a line break (a forged row).
+  case $procid in *[$'\t\n\r']*) continue ;; esac
+  case $jpid in ''|*[!0-9]*) continue ;; esac
+  printf 'PROC\t%s\t%s\n' "$procid" "$jpid"
 done
-for p in /proc/[0-9]*; do
+for p in "$P"/[0-9]*; do
   pid=${p##*/}
   [ "$pid" = "$mypid" ] && continue
   stat=$(cat "$p/stat" 2>/dev/null) || continue
-  comm=$(printf '%s' "$stat" | awk '{s=$0; sub(/^[^(]*\(/,"",s); sub(/\)[^)]*$/,"",s); print s}')
-  rest=$(printf '%s' "$stat" | awk '{s=$0; sub(/^.*\)/,"",s); sub(/^ /,"",s); print s}')
-  read -r state ppid _ _ _ _ _ _ _ _ _ utime stime _ _ _ _ _ threads _ start _ rss <<< "$rest" || continue
+  # comm is between the first "(" and the last ") "; it may hold spaces,
+  # parentheses or newlines, so it is cut by the shell, never split.
+  comm=${stat#*\(}; comm=${comm%\) *}
+  rest=${stat##*\) }
+  # Fields 3 on: state ppid pgrp session tty_nr tpgid flags minflt cminflt
+  # majflt cmajflt utime stime cutime cstime priority nice num_threads
+  # itrealvalue starttime ...
+  read -r state ppid _ _ _ _ _ _ _ _ _ utime stime _ _ _ _ threads _ start _ <<< "$rest" || continue
   [ -n "$state" ] || continue
-  uid=$(awk '/^Uid:/{print $2}' "$p/status" 2>/dev/null)
+  # RSS in kB from status (VmRSS; none for a kernel thread), so the page
+  # size does not matter.
+  read -r uid rss <<< "$(awk '/^Uid:/{u=$2} /^VmRSS:/{r=$2} END{print (u==""?"?":u), (r==""?0:r)}' "$p/status" 2>/dev/null)"
+  [ "$uid" = "?" ] && uid=
   user=$(awk -F: -v u="$uid" '$3 == u {print $1}' /etc/passwd 2>/dev/null)
   [ -n "$user" ] || user="uid-${uid:-?}"
-  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
-  [ -n "$cmd" ] || cmd="[$comm]"
+  # cmdline and comm are the process's own: tabs and line breaks become
+  # spaces, so they cannot split the row or forge one.
+  cmd=$(tr '\0\t\n\r' '    ' < "$p/cmdline" 2>/dev/null)
+  [ -n "$cmd" ] || cmd="[${comm//[$'\t\n\r']/ }]"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$user" "$state" "$threads" "$utime" "$stime" "$start" "$rss" "$uptime" "$cmd"
 done`
 
@@ -3608,7 +3624,7 @@ func parseProcTopOutput(out string, now time.Time, memLimit uint64, ps *podState
 		utime, _ := strconv.ParseUint(parts[5], 10, 64)
 		stime, _ := strconv.ParseUint(parts[6], 10, 64)
 		start, _ := strconv.ParseUint(parts[7], 10, 64)
-		rssPages, _ := strconv.ParseUint(parts[8], 10, 64)
+		rssKB, _ := strconv.ParseUint(parts[8], 10, 64)
 		uptimeTicks, _ := strconv.ParseUint(parts[9], 10, 64)
 
 		cpuSec := float64(utime+stime) / 100.0
@@ -3616,7 +3632,7 @@ func parseProcTopOutput(out string, now time.Time, memLimit uint64, ps *podState
 		if uptimeTicks >= start {
 			elapsedSec = int64((uptimeTicks - start) / 100)
 		}
-		rssBytes := rssPages * 4096
+		rssBytes := rssKB * 1024
 
 		key := fmt.Sprintf("%d:%d", pid, start)
 		cpuPct := 0.0

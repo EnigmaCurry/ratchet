@@ -3324,7 +3324,7 @@ func TestParseProcTopOutput(t *testing.T) {
 		t.Fatalf("pidToProc = %v", pidToProc)
 	}
 	p := procs[0]
-	if p.PID != 100 || p.RSSBytes != 256*4096 || p.CPUTimeSec != 10.0 || p.ElapsedSec != 1090 {
+	if p.PID != 100 || p.RSSBytes != 256*1024 || p.CPUTimeSec != 10.0 || p.ElapsedSec != 1090 {
 		t.Fatalf("parsed process = %+v", p)
 	}
 }
