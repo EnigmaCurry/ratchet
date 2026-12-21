@@ -29,3 +29,6 @@ video/examples/*.takes.json
 
 # Pronunciation rules edited in the studio (personal to a checkout)
 video/pronunciations.json
+.claude
+.mj
+android/.kotlin
