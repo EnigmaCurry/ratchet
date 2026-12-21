@@ -14122,7 +14122,7 @@ function openPodModal(existing, opts = {}) {
           ${field(
             isNew ? "Slug (optional)" : "Slug",
             `<input type="text" name="slug" id="pod-slug-input" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="${escAttr(isNew ? initDefaults.slugPlaceholder : "infra")}">`,
-            isNew ? esc("Auto-generated if blank (used for Docker volume & cross-pod <slug>/<bot>)") : ""
+            isNew ? esc("Auto-generated if blank (used for container volume & cross-pod <slug>/<bot>)") : ""
           )}
         </div>
         ${encryptionSection}
@@ -15360,7 +15360,7 @@ function podFirewallModeMeta(mode) {
         mode: "offline",
         status: "Offline · Air-gapped",
         pillClass: "pill reaped",
-        note: "Zero external network access (air-gapped Docker network with Internal: true), including DNS. In-Pod loopback (127.0.0.1 / ::1) remains available.",
+        note: "Zero external network access (air-gapped container network with Internal: true), including DNS. In-Pod loopback (127.0.0.1 / ::1) remains available.",
       };
     default:
       return {
