@@ -42,6 +42,7 @@ import {
   missingViewNames,
   restoreViewTiles,
   restoreViewsPlacement,
+  toolTilePlacement,
   TILE_GRID_CHROME_PX,
   filesTilePreviewPath,
   nextFilesTilePreview,
@@ -842,6 +843,19 @@ function scheduleAdoptStoredTileLayout() {
 function currentTileLayoutMode(root = state.tileRoot) {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   return tileLayoutMode(root, vw, !sidebarCollapsed(), tileLayoutViewportHeight(vw));
+}
+
+// Where a new tool tile (`item`) goes beside the leaf `anchor` of `root`
+// ({ anchorId, zone } for applyToolTileDrop), in the window as it is now. The
+// side comes from the anchor's place in the tree, and a layout shown wide
+// stays wide when the tile fits elsewhere (toolTilePlacement in /tiles.js):
+// two Files tiles side by side in a 320 px column would tuck every tool away.
+function currentToolTilePlacement(root, anchor, item) {
+  const anchorEl = anchor ? getTileElById(anchor.id) : null;
+  const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+  const anchorBox = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  return toolTilePlacement(root, anchor ? anchor.id : "", item, vw, !sidebarCollapsed(), tileLayoutViewportHeight(vw), anchorBox);
 }
 
 // The window's height for the tools' height floor. An on-screen keyboard
@@ -9179,10 +9193,9 @@ function placeToolTileBeside(anchorId, kind, podId, opts = {}) {
   const leaves = collectTileLeaves(root);
   const anchor =
     findTileLeafById(root, anchorId) || findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || leaves[0] || null;
-  const anchorEl = anchor ? getTileElById(anchor.id) : null;
-  const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
-  const zone = rect && rect.height > rect.width ? "bottom" : "right";
-  const res = applyToolTileDrop(root, state.focusedTileId, anchor ? anchor.id : "", zone, { kind, podId });
+  const item = { kind, podId };
+  const at = currentToolTilePlacement(root, anchor, item);
+  const res = applyToolTileDrop(root, state.focusedTileId, at.anchorId, at.zone, item);
   if (!res.changed) return "";
   state.tileRoot = res.root;
   if (opts.focus !== false) state.focusedToolTileId = res.toolTileId;

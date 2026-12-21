@@ -120,6 +120,8 @@ const sb = {
   noteTileLayoutChange: () => {},
   toast: (m) => calls.toast.push(m),
   openUnlockPodModal: (id) => calls.unlock.push(id),
+  // Where a new tool tile goes (app.js reads the window there): beside the anchor, on its right.
+  currentToolTilePlacement: (root, anchor) => ({ anchorId: anchor ? anchor.id : "", zone: "right" }),
   getTileElById: () => null,
   persistTileLayout() {},
   renderMain() { calls.render++; },

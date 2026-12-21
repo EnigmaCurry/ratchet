@@ -54,6 +54,10 @@ const sb = {
 vm.createContext(sb);
 sb.run = (src) => vm.runInContext(src, sb);
 sb.run(process.env.SEC_CODE);
+// A new tile goes on the anchor's right, as it did before toolTilePlacement
+// looked for a place that keeps the grid wide: this test is about presence
+// when an add tucks the tools.
+sb.run('currentToolTilePlacement = (root, anchor) => ({ anchorId: anchor ? anchor.id : "", zone: "right" })');
 const last = () => posts[posts.length - 1];
 const chat = (id, botId) => ({ type: "leaf", id, botId, podId: "p" });
 sb.state.tileRoot = { type: "split", id: "s", dir: "horizontal", ratio: 0.5, a: chat("c1", "b1"), b: chat("c2", "b2") };

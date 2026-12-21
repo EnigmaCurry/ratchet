@@ -92,6 +92,8 @@ const sb = {
   isPodLocked: (p) => Boolean(p && p.locked),
   openUnlockPodModal: (id) => calls.push(["unlock", id]),
   normalizeAnchorInput: (a) => a,
+  // Where a new tool tile goes (app.js reads the window there): beside the anchor, on its right.
+  currentToolTilePlacement: (root, anchor) => ({ anchorId: anchor ? anchor.id : "", zone: "right" }),
   getTileElById: () => null,
   persistTileLayout: () => {},
   renderMain: () => calls.push(["renderMain", sb.podPreviewShowInFlight]),

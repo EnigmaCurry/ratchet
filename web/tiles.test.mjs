@@ -1475,3 +1475,36 @@ test("a previewed file goes with its Pod; moves and reconciles keep it otherwise
   const after = T.collectToolTileLeaves(res.root, "files")[0];
   assert.deepEqual(after.file, file);
 });
+
+// #130: a second Files tile at 1600-1920 px must not tuck every tool away.
+test("toolTilePlacement keeps a wide layout wide when the new tool fits elsewhere", () => {
+  const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p" });
+  const root = split("s1", "horizontal", 0.5, leaf("c", "bot-a", { podId: "p" }), split("s2", "horizontal", 0.5, tool("t", "terminal"), tool("f", "files")));
+  const item = { kind: "files", podId: "p" };
+  for (const vw of [1600, 1920]) {
+    assert.equal(T.tileLayoutMode(root, vw, true, 1000), "wide");
+    // The old placement: a Files tile reported as wide as the grid (or not on
+    // screen) is split side by side, two ~160 px tiles that tuck every tool.
+    const old = T.applyToolTileDrop(root, "c", "f", "right", item);
+    assert.equal(T.tileLayoutMode(old.root, vw, true, 1000), "tucked", `old placement at ${vw}`);
+    for (const box of [null, { width: 0, height: 0 }, { width: 1400, height: 900 }]) {
+      const at = T.toolTilePlacement(root, "f", item, vw, true, 1000, box);
+      const res = T.applyToolTileDrop(root, "c", at.anchorId, at.zone, item);
+      assert.equal(res.changed, true);
+      assert.equal(T.tileLayoutMode(res.root, vw, true, 1000), "wide", `${vw} ${JSON.stringify(box)} -> ${JSON.stringify(at)}`);
+    }
+  }
+  // A tall anchor still goes below, and a wide one with room to the right.
+  assert.deepEqual(T.toolTilePlacement(root, "f", item, 1600, true, 1000), { anchorId: "f", zone: "bottom" });
+  const roomy = split("s1", "horizontal", 0.5, leaf("c", "bot-a"), tool("f", "files"));
+  assert.deepEqual(T.toolTilePlacement(roomy, "f", item, 2400, false, 700, { width: 1200, height: 648 }), { anchorId: "f", zone: "right" });
+  // When nothing keeps it wide, the first choice all the same.
+  const cramped = split("s1", "horizontal", 0.5, leaf("c", "bot-a"), tool("f", "files"));
+  const at = T.toolTilePlacement(cramped, "f", item, 1000, true, 420);
+  assert.equal(at.anchorId, "f");
+  // A dry run never advances the id counter.
+  const before = T.nextTileNodeId("probe");
+  T.toolTilePlacement(root, "f", item, 1600, true, 1000);
+  const after = T.nextTileNodeId("probe");
+  assert.equal(Number(after.split("-")[1]), Number(before.split("-")[1]) + 1);
+});

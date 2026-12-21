@@ -363,6 +363,55 @@ export function restoreViewsPlacement(root, focusedId, podId, viewNames, viewpor
   }
 }
 
+// Where a new tool tile (`item`, as for applyToolTileDrop) goes when it is
+// added beside `anchorId` ({ anchorId, zone } for applyToolTileDrop), in a
+// window `viewportWidth` x `viewportHeight` with the left sidebar open or not.
+// First choice: beside the anchor, on the right, or below it when the anchor
+// is taller than wide. `anchorBox` is the anchor's size on screen; it counts
+// only while the layout is wide (tucked, the tile on screen is the
+// switcher's, drawn at the whole grid's width, which says nothing of where
+// it sits in the tree), else the anchor's size with every tile side by side
+// is used. A layout shown wide is not tucked by the new tile when it need
+// not be: if the first choice would tuck it (a tool under MIN_TOOL_TILE_PX,
+// say two 160 px Files tiles at 1600 px), the anchor's other side is tried,
+// then each other tile, largest first (its preferred side, then the other),
+// and the first that keeps every tile shown wins; when none does, the first
+// choice all the same (the tools tuck behind the switcher, as before).
+export function toolTilePlacement(root, anchorId, item, viewportWidth, leftSidebarOpen, viewportHeight, anchorBox = null) {
+  const anchor = root ? findTileLeafById(root, anchorId) : null;
+  if (!anchor) return { anchorId: anchorId || "", zone: "right" };
+  const shell = workspaceShellPx(viewportWidth, leftSidebarOpen);
+  const gridH = workspaceGridHeightPx(viewportHeight);
+  const wide = tileLayoutMode(root, viewportWidth, leftSidebarOpen, viewportHeight) === "wide";
+  const zoneOf = (box) => (box && box.height > box.width ? "bottom" : "right");
+  const other = (zone) => (zone === "bottom" ? "right" : "bottom");
+  const boxOf = (id) => tileLeafBoxPx(root, id, shell, gridH);
+  const ownBox = wide && anchorBox && anchorBox.width > 0 && anchorBox.height > 0 ? anchorBox : boxOf(anchor.id);
+  const first = { anchorId: anchor.id, zone: zoneOf(ownBox) };
+  if (!wide) return first;
+  const savedSeq = tileNodeSeq;
+  try {
+    const staysWide = (p) => {
+      const res = applyToolTileDrop(root, "", p.anchorId, p.zone, item);
+      return !res.changed || tileLayoutMode(res.root, viewportWidth, leftSidebarOpen, viewportHeight) === "wide";
+    };
+    const candidates = [first, { anchorId: anchor.id, zone: other(first.zone) }];
+    const others = collectTileLeaves(root)
+      .filter((l) => l.id !== anchor.id)
+      .map((l) => ({ id: l.id, box: boxOf(l.id) }))
+      .filter((x) => x.box)
+      .sort((x, y) => y.box.width * y.box.height - x.box.width * x.box.height);
+    for (const o of others) {
+      const z = zoneOf(o.box);
+      candidates.push({ anchorId: o.id, zone: z }, { anchorId: o.id, zone: other(z) });
+    }
+    for (const p of candidates) if (staysWide(p)) return p;
+    return first;
+  } finally {
+    tileNodeSeq = savedSeq;
+  }
+}
+
 // A terminal tile's tmux view id: the tile id itself when it is a valid view id
 // ([A-Za-z0-9_-], 1 to 40), otherwise a cleaned, shortened copy. The terminal
 // migrated from the old right sidebar has the id "sidebar", so it keeps the
