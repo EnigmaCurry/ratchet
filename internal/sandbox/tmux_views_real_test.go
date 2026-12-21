@@ -1015,6 +1015,15 @@ func TestTerminalViewsRealTmuxCompactStatus(t *testing.T) {
 		t.Fatalf("80-column status line = %q, want the window list and the time alone", line)
 	}
 
+	// Set once, when the server is made: a status the user sets by hand is
+	// kept when another tile attaches (start and attach mode alike).
+	b.tmux(`set-option -g status-right 'mine'`)
+	b.setup(true, "terminal-3-fghij", "")
+	b.setup(false, "terminal-4-klmno", "")
+	if o := b.tmux(`show-options -gv status-right`); o != "mine" {
+		t.Fatalf("status-right after another tile attached = %q, want the user's own", o)
+	}
+
 	// With a tmux.conf of the user's own, a fresh server keeps their status.
 	b.mustSh(`tmux -S ` + webTermTmuxSocket + ` kill-server; printf 'set -g status-left "[mine] "\n' > /workspace/home/.tmux.conf`)
 	b.setup(true, "terminal-2-abcde", "")

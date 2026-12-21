@@ -1508,3 +1508,30 @@ test("toolTilePlacement keeps a wide layout wide when the new tool fits elsewher
   const after = T.nextTileNodeId("probe");
   assert.equal(Number(after.split("-")[1]), Number(before.split("-")[1]) + 1);
 });
+
+// A drop that changes nothing wins only as the first choice: a Preview tile
+// already open where a later candidate would put it is not "placed" there.
+test("toolTilePlacement takes a no-op drop only as its first choice", () => {
+  const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p" });
+  const item = { kind: "preview", podId: "p" };
+  for (let n = 0; n < 200; n++) {
+    // Random trees of a chat and up to four tools, one of them the Pod's Preview.
+    let root = leaf("c", "bot-a", { podId: "p" });
+    const kinds = ["preview", "terminal", "files", "files"].slice(0, 1 + (n % 4));
+    kinds.forEach((k, i) => {
+      const dir = (n >> i) & 1 ? "horizontal" : "vertical";
+      root = split(`s${i}`, dir, 0.5, root, tool(`${k}-${i}`, k));
+    });
+    for (const anchor of T.collectTileLeaves(root)) {
+      for (const [vw, vh] of [[1600, 1000], [1920, 1080], [1280, 720], [1600, 700]]) {
+        const at = T.toolTilePlacement(root, anchor.id, item, vw, true, vh);
+        const res = T.applyToolTileDrop(root, "", at.anchorId, at.zone, item);
+        if (res.changed || T.tileLayoutMode(root, vw, true, vh) !== "wide") continue;
+        // A no-op is only ever the first choice (the anchor's preferred side).
+        const box = T.tileLeafBoxPx(root, anchor.id, T.workspaceShellPx(vw, true), T.workspaceGridHeightPx(vh));
+        assert.equal(at.anchorId, anchor.id, `no-op beside another tile: ${JSON.stringify(at)}`);
+        assert.equal(at.zone, box.height > box.width ? "bottom" : "right", "no-op on the anchor's other side");
+      }
+    }
+  }
+});

@@ -391,9 +391,13 @@ export function toolTilePlacement(root, anchorId, item, viewportWidth, leftSideb
   if (!wide) return first;
   const savedSeq = tileNodeSeq;
   try {
-    const staysWide = (p) => {
+    // A drop that changes nothing (a Preview or Webview already open, which
+    // the drop moves rather than adds) counts only as the first choice: a
+    // later candidate that is where the tile already sits must not win.
+    const staysWide = (p, i) => {
       const res = applyToolTileDrop(root, "", p.anchorId, p.zone, item);
-      return !res.changed || tileLayoutMode(res.root, viewportWidth, leftSidebarOpen, viewportHeight) === "wide";
+      if (!res.changed) return i === 0;
+      return tileLayoutMode(res.root, viewportWidth, leftSidebarOpen, viewportHeight) === "wide";
     };
     const candidates = [first, { anchorId: anchor.id, zone: other(first.zone) }];
     const others = collectTileLeaves(root)
@@ -405,7 +409,7 @@ export function toolTilePlacement(root, anchorId, item, viewportWidth, leftSideb
       const z = zoneOf(o.box);
       candidates.push({ anchorId: o.id, zone: z }, { anchorId: o.id, zone: other(z) });
     }
-    for (const p of candidates) if (staysWide(p)) return p;
+    for (const [i, p] of candidates.entries()) if (staysWide(p, i)) return p;
     return first;
   } finally {
     tileNodeSeq = savedSeq;

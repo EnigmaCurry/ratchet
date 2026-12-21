@@ -143,10 +143,6 @@ func TestTerminalViewScriptContents(t *testing.T) {
 			`VIEW="v-$RATCHET_TERM_VIEW"`,
 			`set-option -gw aggressive-resize on`,
 			`set-option -gw window-size latest`,
-			// A compact status line for narrow tiles, unless the user has a tmux config.
-			`if [ ! -e "$HOME/.tmux.conf" ] && [ ! -e "$HOME/.config/tmux/tmux.conf" ]; then`,
-			`set-option -g status-left ''`,
-			`set-option -g status-right '#{?#{e|<:#{client_width},50},,%H:%M}'`,
 			`new-session -d -t '=main' -s "$VIEW" -x 100 -y 40`,
 			`new-window -t "=$VIEW:" -c /workspace`,
 			`select-window -t "=$VIEW:$MAINWIN"`,
@@ -193,6 +189,27 @@ func TestTerminalViewScriptContents(t *testing.T) {
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("start=%v: view script missing %q", start, want)
+			}
+		}
+		// A compact status line for narrow tiles, unless the user has a tmux
+		// config: set only where the start script makes the server, so a
+		// status the user sets by hand is not reset by the next tile attach.
+		status := []string{
+			`if [ ! -e "$HOME/.tmux.conf" ] && [ ! -e "$HOME/.config/tmux/tmux.conf" ]; then`,
+			`set-option -g status-left ''`,
+			`set-option -g status-right '#{?#{e|<:#{client_width},50},,%H:%M}'`,
+		}
+		for _, want := range status {
+			if strings.Contains(s, want) != start {
+				t.Errorf("start=%v: status option %q present = %v, want %v", start, want, !start, start)
+			}
+		}
+		if start {
+			made := strings.Index(s, `tmux -S "$SOCK" new-session -d -t "=$ANCHOR" -s main`)
+			opt := strings.Index(s, `set-option -g status-left ''`)
+			end := strings.Index(s, `MAINGROUP=$(`)
+			if made < 0 || !(made < opt && opt < end) || strings.Count(s, `set-option -g status-left ''`) != 1 {
+				t.Errorf("start=true: the status options must be set once, in the block that makes main")
 			}
 		}
 		if !strings.HasSuffix(s, "exec tmux -S \"$SOCK\" attach-session -t \"=$VIEW\"\n") {

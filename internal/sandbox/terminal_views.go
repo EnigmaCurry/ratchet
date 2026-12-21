@@ -100,8 +100,10 @@ VIEW="v-$` + terminalViewEnv + `"
 // nothing to the user) on the left and '"hostname" HH:MM DD-Mon-YY' on the
 // right, which squeezes the window list out of a narrow tile. Here the left
 // is empty, so the window list comes first, and the right is the time alone,
-// dropped below 50 columns. It is set at every view attach, so a Pod whose
-// tmux was started before keeps it too, but only when the user has no tmux
+// dropped below 50 columns. It is set once, when the tmux server is created
+// (as mouse and history-limit are), so status settings the user makes in
+// tmux by hand are kept across tile attaches; a Pod whose tmux was already
+// running gets it at its next start. It is skipped when the user has a tmux
 // config of their own (HOME is /workspace/home): theirs is read when the
 // server starts and is never overridden.
 const terminalStatusScript = `if [ ! -e "$HOME/.tmux.conf" ] && [ ! -e "$HOME/.config/tmux/tmux.conf" ]; then
@@ -215,7 +217,7 @@ if ! tmux -S "$SOCK" has-session -t =main 2>/dev/null; then
   tmux -S "$SOCK" set-option -g mouse on >/dev/null 2>&1 || true
   tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
   tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
-fi
+` + terminalStatusScript + `fi
 `)
 	} else {
 		b.WriteString(`tmux -S "$SOCK" has-session -t =main 2>/dev/null || exit ` + strconv.Itoa(terminalExitNotRunning) + `
@@ -223,7 +225,7 @@ fi
 	}
 	b.WriteString(`tmux -S "$SOCK" set-option -gw aggressive-resize on >/dev/null 2>&1 || true
 tmux -S "$SOCK" set-option -gw window-size latest >/dev/null 2>&1 || true
-` + terminalStatusScript + `MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
 if [ -z "$MAINGROUP" ]; then
   # main was made by a client without views, so it has no group. Grouping
   # with it directly would name the group "main" and join a stale group of
