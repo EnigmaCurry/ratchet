@@ -23,6 +23,9 @@ type tmuxBox struct {
 	t   *testing.T
 	rt  string
 	ctr string
+	// user, when set, is the --user of sh (and so mustSh, tmux); empty is the
+	// image's root.
+	user string
 }
 
 func containerRuntime() string {
@@ -82,6 +85,9 @@ func lastLines(b []byte, n int) string {
 func (b *tmuxBox) sh(script string, env ...string) (string, int) {
 	b.t.Helper()
 	args := []string{"exec"}
+	if b.user != "" {
+		args = append(args, "--user", b.user)
+	}
 	for _, e := range env {
 		args = append(args, "-e", e)
 	}

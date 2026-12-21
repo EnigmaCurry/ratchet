@@ -458,3 +458,90 @@ func TestKillPodTerminalViewTimesOut(t *testing.T) {
 		t.Fatal("KillPodTerminalView hung on an exec that never answers")
 	}
 }
+
+// TestServePodTerminalDetachesClientOnDisconnect: when the client goes (ctx
+// ends) while the terminal exec is attached, ServePodTerminal runs
+// terminalClientDetachScript, as the sandbox user, with the attach exec's own
+// tag; an attach that ends by itself runs no detach (backlog #133).
+func TestServePodTerminalDetachesClientOnDisconnect(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("termdetach")
+	attached := make(chan struct{}, 1)
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, stdin io.Reader, _ io.Writer) bool {
+		if !cfg.Tty {
+			return false
+		}
+		attached <- struct{}{}
+		_, _ = io.Copy(io.Discard, stdin) // until the client's connection closes
+		return true
+	}
+	f.mu.Unlock()
+
+	tagOf := func(ex ExecConfig) string {
+		for _, e := range ex.Env {
+			if v, ok := strings.CutPrefix(e, terminalClientEnv+"="); ok {
+				return v
+			}
+		}
+		return ""
+	}
+	detaches := func() []ExecConfig {
+		var out []ExecConfig
+		for _, ex := range snapshotExecs(f) {
+			if len(ex.Cmd) == 3 && ex.Cmd[2] == terminalClientDetachScript {
+				out = append(out, ex)
+			}
+		}
+		return out
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stdinR, stdinW := io.Pipe()
+	defer stdinW.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := m.ServePodTerminal(ctx, pod, true, "tile1", 24, 80, stdinR, io.Discard, nil)
+		done <- err
+	}()
+	select {
+	case <-attached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("terminal exec never attached")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("ServePodTerminal did not return after its ctx ended")
+	}
+
+	var tty *ExecConfig
+	for _, ex := range snapshotExecs(f) {
+		ex := ex
+		if ex.Tty {
+			tty = &ex
+		}
+	}
+	if tty == nil || len(tagOf(*tty)) != 32 {
+		t.Fatalf("terminal exec carries no 32-hex %s tag: %+v", terminalClientEnv, tty)
+	}
+	d := detaches()
+	if len(d) != 1 {
+		t.Fatalf("%d detach execs after a disconnect, want 1", len(d))
+	}
+	if tagOf(d[0]) != tagOf(*tty) || d[0].User != sandboxUserSpec {
+		t.Fatalf("detach exec tag=%q user=%q, want the attach's tag %q as %q", tagOf(d[0]), d[0].User, tagOf(*tty), sandboxUserSpec)
+	}
+
+	// An attach whose exec ends by itself (tmux exited) runs no detach.
+	f.mu.Lock()
+	f.streamHandler = nil
+	f.mu.Unlock()
+	if _, _, err := m.ServePodTerminal(context.Background(), pod, true, "tile1", 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {
+		t.Fatalf("ServePodTerminal: %v", err)
+	}
+	if n := len(detaches()); n != 1 {
+		t.Fatalf("%d detach execs after an attach that ended by itself, want still 1", n)
+	}
+}

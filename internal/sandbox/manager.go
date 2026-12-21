@@ -4518,6 +4518,10 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 	if view != "" {
 		env = append(env, terminalViewEnv+"="+view)
 	}
+	// Tag this attach's tmux client so it can be found and detached when the
+	// client goes (detachTerminalClient).
+	clientTag := randomHex(16)
+	env = append(env, terminalClientEnv+"="+clientTag)
 
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
@@ -4544,6 +4548,13 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 	}
 
 	exitCode, err := m.docker.StartExecTTY(ctx, execID, onReady, stdin, stdout)
+	if ctx.Err() != nil {
+		// The client went (the WebSocket closed) while tmux was attached.
+		// Closing the attach connection does not end a TTY exec: the engine
+		// keeps the PTY open, so the tmux client would stay attached in the
+		// Pod, still counted by the view scripts and still sizing windows.
+		m.detachTerminalClient(containerID, clientTag)
+	}
 
 	if !start && exitCode == 44 {
 		return false, 44, model.ErrTerminalNotRunning

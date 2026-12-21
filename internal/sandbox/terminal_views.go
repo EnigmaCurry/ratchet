@@ -435,3 +435,52 @@ func truncateForLog(s string, n int) string {
 	}
 	return s[:n] + "..."
 }
+
+// terminalClientEnv carries a random tag into a terminal attach exec, so the
+// tmux client it becomes can be told apart from every other client.
+const terminalClientEnv = "RATCHET_TERM_CLIENT"
+
+// terminalClientDetachTimeout bounds detachTerminalClient's exec. A variable
+// so tests can shorten it.
+var terminalClientDetachTimeout = 10 * time.Second
+
+// terminalClientDetachScript detaches the tmux clients whose environment
+// carries $RATCHET_TERM_CLIENT (one attach's tag), on both the view and the
+// legacy paths. Their sessions and windows are kept. A client that does not
+// detach is sent SIGHUP.
+const terminalClientDetachScript = `SOCK=` + webTermTmuxSocket + `
+case "${` + terminalClientEnv + `:-}" in ''|*[!0-9a-f]*) exit 45 ;; esac
+TAG="` + terminalClientEnv + `=$` + terminalClientEnv + `"
+tmux -S "$SOCK" list-clients -F '#{client_pid} #{client_tty}' 2>/dev/null |
+while read -r pid tty; do
+  case "$pid" in ''|*[!0-9]*) continue ;; esac
+  tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qxF "$TAG" || continue
+  tmux -S "$SOCK" detach-client -t "$tty" >/dev/null 2>&1 || kill -HUP "$pid" 2>/dev/null || true
+done
+exit 0
+`
+
+// detachTerminalClient detaches the tmux client of one terminal attach,
+// found by its tag (terminalClientEnv), after the attach connection has
+// closed. Docker and Podman keep a TTY exec's PTY open when its attach
+// connection closes, so without this the client stays attached in the Pod
+// until the container stops (backlog #133). It is best effort: errors are
+// logged, and a stopped container or a client that already exited is a
+// no-op.
+func (m *SandboxManager) detachTerminalClient(containerID, tag string) {
+	ctx, cancel := context.WithTimeout(context.Background(), terminalClientDetachTimeout)
+	defer cancel()
+	_, stderr, code, err := m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+	}, []string{terminalClientEnv + "=" + tag}, "sh", "-c", terminalClientDetachScript), false)
+	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			log.Printf("sandbox: detach terminal client: %v", err)
+		}
+		return
+	}
+	if code != 0 {
+		log.Printf("sandbox: detach terminal client exited %d: %s", code, strings.TrimSpace(stderr))
+	}
+}
