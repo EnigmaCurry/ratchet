@@ -19,6 +19,54 @@ import (
 
 const tmuxTestImage = "localhost/ratchet-tmuxtest:trixie"
 
+// Labels on every container the tmux tests make: tmuxTestLabel marks it as
+// theirs, tmuxTestCreatedLabel holds its creation time (Unix seconds), so a
+// later run can sweep what an interrupted run left (sweepStaleTmuxBoxes).
+const (
+	tmuxTestLabelKey     = "ratchet-test"
+	tmuxTestLabelValue   = "tmux-views"
+	tmuxTestLabel        = tmuxTestLabelKey + "=" + tmuxTestLabelValue
+	tmuxTestCreatedLabel = "ratchet-test-created"
+	// tmuxTestBoxLifetime bounds a test container: its command exits then
+	// (and --rm removes it), and the sweep removes older ones.
+	tmuxTestBoxLifetime = time.Hour
+)
+
+// tmuxTestLabels are the run flags that label a tmux test container.
+func tmuxTestLabels() []string {
+	return []string{"--label", tmuxTestLabel, "--label", tmuxTestCreatedLabel + "=" + strconv.FormatInt(time.Now().Unix(), 10)}
+}
+
+// sweepStaleTmuxBoxes removes the tmux tests' containers that an interrupted
+// run left behind: only containers labelled tmuxTestLabel whose
+// tmuxTestCreatedLabel is older than tmuxTestBoxLifetime. A container
+// without both labels is never touched.
+func sweepStaleTmuxBoxes(t *testing.T, rt string) {
+	t.Helper()
+	out, err := exec.Command(rt, "ps", "-a", "-q", "--no-trunc", "--filter", "label="+tmuxTestLabel).Output()
+	if err != nil {
+		return
+	}
+	for _, id := range strings.Fields(string(out)) {
+		lab, err := exec.Command(rt, "inspect", "--format",
+			`{{index .Config.Labels "`+tmuxTestLabelKey+`"}} {{index .Config.Labels "`+tmuxTestCreatedLabel+`"}}`, id).Output()
+		if err != nil {
+			continue
+		}
+		f := strings.Fields(string(lab))
+		if len(f) != 2 || f[0] != tmuxTestLabelValue {
+			continue
+		}
+		created, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil || time.Since(time.Unix(created, 0)) <= tmuxTestBoxLifetime {
+			continue
+		}
+		if err := exec.Command(rt, "rm", "-f", "-t", "0", id).Run(); err == nil {
+			t.Logf("swept stale tmux test container %.12s", id)
+		}
+	}
+}
+
 type tmuxBox struct {
 	t   *testing.T
 	rt  string
@@ -49,10 +97,13 @@ func newTmuxBox(t *testing.T) *tmuxBox {
 	if rt == "" {
 		t.Skip("neither podman nor docker is available")
 	}
+	sweepStaleTmuxBoxes(t, rt)
 	if exec.Command(rt, "image", "inspect", tmuxTestImage).Run() != nil {
 		name := "ratchet-tmuxtest-build-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-		out, err := exec.Command(rt, "run", "--name", name, "docker.io/library/debian:trixie-slim",
-			"sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tmux >/dev/null").CombinedOutput()
+		args := append([]string{"run", "--name", name}, tmuxTestLabels()...)
+		args = append(args, "docker.io/library/debian:trixie-slim",
+			"sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tmux >/dev/null")
+		out, err := exec.Command(rt, args...).CombinedOutput()
 		if err != nil {
 			_ = exec.Command(rt, "rm", "-f", name).Run()
 			t.Skipf("cannot prepare debian:trixie-slim with tmux (%v): %s", err, lastLines(out, 5))
@@ -64,7 +115,11 @@ func newTmuxBox(t *testing.T) *tmuxBox {
 		}
 	}
 	name := "ratchet-tmuxtest-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	if out, err := exec.Command(rt, "run", "-d", "--rm", "--name", name, tmuxTestImage, "sleep", "infinity").CombinedOutput(); err != nil {
+	// The container ends itself after tmuxTestBoxLifetime (and --rm removes
+	// it) even when the test is killed before its cleanup runs.
+	args := append([]string{"run", "-d", "--rm", "--name", name}, tmuxTestLabels()...)
+	args = append(args, tmuxTestImage, "sleep", strconv.Itoa(int(tmuxTestBoxLifetime/time.Second)))
+	if out, err := exec.Command(rt, args...).CombinedOutput(); err != nil {
 		t.Fatalf("%s run: %v: %s", rt, err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command(rt, "rm", "-f", "-t", "0", name).Run() })
