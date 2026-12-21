@@ -144,6 +144,10 @@ run: build
 podman-dev:
     bash ./deploy/podman/dev.sh
 
+# Tear down the podman dev stack (containers + networks; add --keep-data to keep the instance data, model cache and Pod workspaces)
+podman-dev-clean *args:
+    bash ./deploy/podman/clean.sh {{args}}
+
 # Install/update the production stack as rootless Podman Quadlet units (control plane on :443 + Phonon TTS), e.g. `just podman-install --domain ratchet.example.com`
 podman-install *args:
     bash ./deploy/podman/install.sh install {{args}}
