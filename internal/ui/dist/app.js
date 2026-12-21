@@ -7150,6 +7150,814 @@ function toolIcon(name) {
   return "🔧";
 }
 
+const BASH_SUM_COMPOUND_OPENERS = {
+  if: "fi",
+  for: "done",
+  while: "done",
+  until: "done",
+  select: "done",
+  case: "esac",
+};
+
+const BASH_SUM_CMD_PREFIX_RESETS = new Set(["then", "else", "elif", "do", "if", "while", "until", "!"]);
+
+const BASH_SUM_BOILERPLATE_VERBS = new Set([
+  "export",
+  "unset",
+  "set",
+  "shopt",
+  "umask",
+  "ulimit",
+  "cd",
+  "pushd",
+  "popd",
+  "source",
+  ".",
+  "readonly",
+  "declare",
+  "typeset",
+  "local",
+  "true",
+  ":",
+  "trap",
+  "hash",
+  "sleep",
+]);
+
+const BASH_SUM_GUARD_VERBS = new Set(["[", "[[", "test"]);
+
+// Quote- and heredoc-aware shell command summarizer: extracts the primary literal
+// command from a multi-statement bash script (skipping leading `export`, `set -e`,
+// `cd`, `source`, `[ -f ... ]` guards, inline `VAR=val`/`env` prefixes, and trailing
+// `2>&1` / `| tail -25` / `|| true` plumbing) while leaving full arguments untouched
+// in the expandable Steps drawer.
+function summarizeBashCommand(raw, maxLen = 72, _depth = 0) {
+  const input = String(raw ?? "").trim();
+  if (!input) return "";
+
+  const withoutHeredocs = bashSumStripHeredocs(input);
+  const joined = bashSumJoinContinuations(withoutHeredocs);
+  const clauses = bashSumExtractClauses(joined);
+  if (!clauses.length) {
+    return bashSumTruncate(bashSumCollapseWS(withoutHeredocs), maxLen);
+  }
+
+  let chosen = "";
+  for (const c of clauses) {
+    if (!bashSumIsBoilerplateClause(c)) {
+      chosen = c;
+      break;
+    }
+  }
+  if (!chosen) {
+    chosen = clauses[clauses.length - 1];
+  }
+
+  const cleaned = bashSumCleanPrimary(chosen, _depth);
+  return bashSumTruncate(cleaned || bashSumCollapseWS(chosen), maxLen);
+}
+
+function bashSumStripHeredocs(src) {
+  const lines = src.split(/\r?\n/);
+  const out = [];
+  let pending = [];
+
+  for (const line of lines) {
+    if (pending.length > 0) {
+      const cur = pending[0];
+      const candidate = cur.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (candidate.trimEnd() === cur.delim) {
+        pending.shift();
+      }
+      continue;
+    }
+    const hds = bashSumFindHeredocs(line);
+    if (hds.length > 0) {
+      pending = hds;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+function bashSumFindHeredocs(line) {
+  const found = [];
+  const stack = [];
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const top = stack[stack.length - 1];
+    if (top === "single") {
+      if (ch === "'") stack.pop();
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (top === "double") {
+      if (ch === '"') stack.pop();
+      else if (ch === "$" && line[i + 1] === "(") {
+        stack.push("cmdsub");
+        i++;
+      } else if (ch === "`") {
+        stack.push("backtick");
+      }
+      continue;
+    }
+    if (top === "backtick") {
+      if (ch === "`") stack.pop();
+      continue;
+    }
+    if (ch === "'") {
+      stack.push("single");
+      continue;
+    }
+    if (ch === '"') {
+      stack.push("double");
+      continue;
+    }
+    if (ch === "`") {
+      stack.push("backtick");
+      continue;
+    }
+    if (ch === "$" && line[i + 1] === "(") {
+      stack.push("cmdsub");
+      i++;
+      continue;
+    }
+    if (ch === ")" && top === "cmdsub") {
+      stack.pop();
+      continue;
+    }
+    if (stack.length > 0) continue;
+
+    if (ch === "#" && (i === 0 || /[\s;(|&{]/.test(line[i - 1]))) {
+      break;
+    }
+    if (ch === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+      const rest = line.slice(i + 2);
+      const m = /^(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([A-Za-z_][A-Za-z0-9_.-]*))/.exec(rest);
+      if (m) {
+        const delim = m[2] ?? m[3] ?? m[4];
+        if (delim) {
+          found.push({ delim, stripTabs: m[1] === "-" });
+        }
+        i += 1 + m[0].length;
+      }
+    }
+  }
+  return found;
+}
+
+function bashSumJoinContinuations(src) {
+  let out = "";
+  let inSingle = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "'") {
+      inSingle = !inSingle;
+      out += ch;
+      continue;
+    }
+    if (!inSingle && ch === "\\") {
+      if (src[i + 1] === "\n") {
+        out += " ";
+        i++;
+        while (i + 1 < src.length && (src[i + 1] === " " || src[i + 1] === "\t")) i++;
+        continue;
+      }
+      if (src[i + 1] === "\r" && src[i + 2] === "\n") {
+        out += " ";
+        i += 2;
+        while (i + 1 < src.length && (src[i + 1] === " " || src[i + 1] === "\t")) i++;
+        continue;
+      }
+      if (i + 1 < src.length) {
+        out += ch + src[i + 1];
+        i++;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function bashSumReadBareWord(src, pos) {
+  let j = pos;
+  while (j < src.length && !/[\s;|&()<>'"`\\]/.test(src[j])) j++;
+  return src.slice(pos, j);
+}
+
+function bashSumSplitTopLevel(src, mode) {
+  const parts = [];
+  let buf = "";
+  const quoteStack = [];
+  let braceDepth = 0;
+  const compoundStack = [];
+  let atCmdStart = true;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const top = quoteStack[quoteStack.length - 1];
+
+    if (top === "single") {
+      buf += ch;
+      if (ch === "'") quoteStack.pop();
+      continue;
+    }
+    if (ch === "\\") {
+      buf += ch;
+      if (i + 1 < src.length) {
+        buf += src[i + 1];
+        i++;
+      }
+      atCmdStart = false;
+      continue;
+    }
+    if (top === "double") {
+      buf += ch;
+      if (ch === '"') {
+        quoteStack.pop();
+      } else if (ch === "$" && src[i + 1] === "(") {
+        buf += "(";
+        quoteStack.push("cmdsub");
+        i++;
+      } else if (ch === "`") {
+        quoteStack.push("backtick");
+      }
+      continue;
+    }
+    if (top === "backtick") {
+      buf += ch;
+      if (ch === "`") quoteStack.pop();
+      continue;
+    }
+
+    if (ch === "'") {
+      quoteStack.push("single");
+      buf += ch;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === '"') {
+      quoteStack.push("double");
+      buf += ch;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === "`") {
+      quoteStack.push("backtick");
+      buf += ch;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === "$" && src[i + 1] === "(") {
+      quoteStack.push("cmdsub");
+      buf += "$(";
+      i++;
+      atCmdStart = false;
+      continue;
+    }
+    if (ch === "(") {
+      quoteStack.push("paren");
+      buf += ch;
+      atCmdStart = true;
+      continue;
+    }
+    if (ch === ")" && (top === "cmdsub" || top === "paren")) {
+      quoteStack.pop();
+      buf += ch;
+      atCmdStart = quoteStack.length === 0 && compoundStack[compoundStack.length - 1] === "esac";
+      continue;
+    }
+    if (ch === ")" && quoteStack.length === 0 && compoundStack[compoundStack.length - 1] === "esac") {
+      buf += ch;
+      atCmdStart = true;
+      continue;
+    }
+
+    if (quoteStack.length > 0) {
+      buf += ch;
+      continue;
+    }
+
+    // Unquoted `#` comment at word boundary: skip to end of line without breaking groups.
+    if (ch === "#" && (i === 0 || /[\s;(|&{]/.test(src[i - 1]))) {
+      const nl = src.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl - 1;
+      continue;
+    }
+
+    if (
+      ch === "{" &&
+      (atCmdStart || i === 0 || /[\s;(]/.test(src[i - 1])) &&
+      (i + 1 >= src.length || /[\s;]/.test(src[i + 1]))
+    ) {
+      braceDepth++;
+      buf += ch;
+      atCmdStart = true;
+      continue;
+    }
+    if (ch === "}" && braceDepth > 0 && atCmdStart) {
+      braceDepth--;
+      buf += ch;
+      atCmdStart = false;
+      continue;
+    }
+
+    const isTop = braceDepth === 0 && compoundStack.length === 0;
+
+    if (ch === "\n" || ch === ";") {
+      if (ch === ";" && src[i + 1] === ";") {
+        buf += ";;";
+        i++;
+        atCmdStart = true;
+        continue;
+      }
+      if (mode === "clause" && isTop) {
+        const seg = buf.trim();
+        if (seg) parts.push(seg);
+        buf = "";
+      } else {
+        buf += ch;
+      }
+      atCmdStart = true;
+      continue;
+    }
+
+    if (ch === "&" && src[i + 1] === "&") {
+      if (mode === "clause" && isTop) {
+        const seg = buf.trim();
+        if (seg) parts.push(seg);
+        buf = "";
+      } else {
+        buf += "&&";
+      }
+      i++;
+      atCmdStart = true;
+      continue;
+    }
+
+    if (
+      ch === "&" &&
+      src[i + 1] !== "&" &&
+      src[i + 1] !== ">" &&
+      src[i - 1] !== "&" &&
+      src[i - 1] !== "|" &&
+      src[i - 1] !== ">" &&
+      src[i - 1] !== "<" &&
+      src[i - 1] !== ";"
+    ) {
+      if (mode === "clause" && isTop) {
+        const seg = (buf + "&").trim();
+        if (seg !== "&") parts.push(seg);
+        buf = "";
+      } else {
+        buf += ch;
+      }
+      atCmdStart = true;
+      continue;
+    }
+
+    if (ch === "|" && src[i + 1] === "|") {
+      if (mode === "or" && isTop) {
+        parts.push(buf.trim());
+        buf = "";
+      } else {
+        buf += "||";
+      }
+      i++;
+      atCmdStart = true;
+      continue;
+    }
+
+    if (ch === "|" && src[i + 1] !== "|" && src[i - 1] !== "|") {
+      const isPipeAmp = src[i + 1] === "&";
+      if (mode === "pipe" && isTop) {
+        parts.push(buf.trim());
+        buf = "";
+        if (isPipeAmp) i++;
+      } else {
+        buf += isPipeAmp ? "|&" : "|";
+        if (isPipeAmp) i++;
+      }
+      atCmdStart = true;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      buf += ch;
+      continue;
+    }
+
+    if (mode === "clause" && atCmdStart && /[A-Za-z_!]/.test(ch)) {
+      const word = bashSumReadBareWord(src, i);
+      if (word) {
+        const expectedClose = compoundStack[compoundStack.length - 1];
+        if (expectedClose && word === expectedClose) {
+          compoundStack.pop();
+          buf += word;
+          i += word.length - 1;
+          atCmdStart = false;
+          continue;
+        }
+        if (Object.prototype.hasOwnProperty.call(BASH_SUM_COMPOUND_OPENERS, word)) {
+          compoundStack.push(BASH_SUM_COMPOUND_OPENERS[word]);
+          buf += word;
+          i += word.length - 1;
+          atCmdStart = BASH_SUM_CMD_PREFIX_RESETS.has(word);
+          continue;
+        }
+        if (BASH_SUM_CMD_PREFIX_RESETS.has(word)) {
+          buf += word;
+          i += word.length - 1;
+          atCmdStart = true;
+          continue;
+        }
+        if (bashSumIsEnvAssignment(word)) {
+          buf += word;
+          i += word.length - 1;
+          atCmdStart = true;
+          continue;
+        }
+      }
+    }
+
+    buf += ch;
+    atCmdStart = false;
+  }
+
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function bashSumUnwrapGroup(clause) {
+  const s = clause.trim();
+  if (s.startsWith("(") && s.endsWith(")") && bashSumMatchesOuterPair(s, "(", ")")) {
+    return s.slice(1, -1).trim();
+  }
+  if (
+    s.startsWith("{") &&
+    s.endsWith("}") &&
+    s.length > 2 &&
+    /[\s;]/.test(s[1]) &&
+    bashSumMatchesOuterPair(s, "{", "}")
+  ) {
+    return s.slice(1, -1).replace(/;\s*$/, "").trim();
+  }
+  return s;
+}
+
+function bashSumMatchesOuterPair(s, open, close) {
+  let depth = 0;
+  const quoteStack = [];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const top = quoteStack[quoteStack.length - 1];
+    if (top === "single") {
+      if (ch === "'") quoteStack.pop();
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (top === "double") {
+      if (ch === '"') quoteStack.pop();
+      else if (ch === "$" && s[i + 1] === "(") {
+        quoteStack.push("cmdsub");
+        i++;
+      } else if (ch === "`") {
+        quoteStack.push("backtick");
+      }
+      continue;
+    }
+    if (top === "backtick") {
+      if (ch === "`") quoteStack.pop();
+      continue;
+    }
+    if (ch === "'") {
+      quoteStack.push("single");
+      continue;
+    }
+    if (ch === '"') {
+      quoteStack.push("double");
+      continue;
+    }
+    if (ch === "`") {
+      quoteStack.push("backtick");
+      continue;
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      quoteStack.push("cmdsub");
+      i++;
+      continue;
+    }
+    if (ch === ")" && top === "cmdsub") {
+      quoteStack.pop();
+      continue;
+    }
+    if (quoteStack.length > 0) continue;
+
+    if (ch === open) {
+      depth++;
+    } else if (ch === close) {
+      depth--;
+      if (depth === 0 && i < s.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function bashSumExtractClauses(src) {
+  const raw = bashSumSplitTopLevel(src, "clause");
+  const out = [];
+  for (const c of raw) {
+    const unwrapped = bashSumUnwrapGroup(c);
+    if (unwrapped !== c) {
+      out.push(...bashSumExtractClauses(unwrapped));
+    } else if (unwrapped) {
+      out.push(unwrapped);
+    }
+  }
+  return out;
+}
+
+function bashSumScanWords(clause) {
+  const words = [];
+  let i = 0;
+  const n = clause.length;
+  while (i < n) {
+    while (i < n && /\s/.test(clause[i])) i++;
+    if (i >= n) break;
+    const start = i;
+    const stack = [];
+    while (i < n) {
+      const ch = clause[i];
+      const top = stack[stack.length - 1];
+      if (top === "single") {
+        if (ch === "'") stack.pop();
+        i++;
+        continue;
+      }
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (top === "double") {
+        if (ch === '"') stack.pop();
+        else if (ch === "$" && clause[i + 1] === "(") {
+          stack.push("cmdsub");
+          i += 2;
+          continue;
+        } else if (ch === "`") {
+          stack.push("backtick");
+        }
+        i++;
+        continue;
+      }
+      if (top === "backtick") {
+        if (ch === "`") stack.pop();
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        stack.push("single");
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        stack.push("double");
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        stack.push("backtick");
+        i++;
+        continue;
+      }
+      if (ch === "$" && clause[i + 1] === "(") {
+        stack.push("cmdsub");
+        i += 2;
+        continue;
+      }
+      if (ch === "(") {
+        stack.push("paren");
+        i++;
+        continue;
+      }
+      if (ch === ")" && (top === "cmdsub" || top === "paren")) {
+        stack.pop();
+        i++;
+        continue;
+      }
+      if (stack.length === 0 && /\s/.test(ch)) break;
+      i++;
+    }
+    words.push({ text: clause.slice(start, i), start, end: i });
+  }
+  return words;
+}
+
+function bashSumIsEnvAssignment(w) {
+  return /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w);
+}
+
+function bashSumIsBoilerplateClause(clause) {
+  const trimmed = clause.trim();
+  if (!trimmed) return true;
+
+  const orBranches = bashSumSplitTopLevel(trimmed, "or");
+  if (orBranches.length > 1) {
+    return orBranches.every((b) => bashSumIsBoilerplateClause(b));
+  }
+
+  if (/^if[\s;(]/.test(trimmed) && /(?:^|[\s;])fi$/.test(trimmed)) {
+    const inner = trimmed.replace(/^if\b/, "").replace(/\bfi$/, "");
+    const rawParts = bashSumSplitTopLevel(inner, "clause")
+      .map((p) => p.trim().replace(/^(?:then|elif|else)\b\s*/, "").trim())
+      .filter(Boolean);
+    if (rawParts.length > 0 && rawParts.every((p) => bashSumIsBoilerplateClause(p))) {
+      return true;
+    }
+  }
+
+  return bashSumIsBoilerplateSingle(trimmed);
+}
+
+function bashSumIsBoilerplateSingle(clause) {
+  const pipeStages = bashSumSplitTopLevel(clause, "pipe");
+  if (pipeStages.length > 1) {
+    const meaningfulStages = pipeStages.filter((st, idx) => idx === 0 || !bashSumIsDisplayPipeStage(st));
+    if (meaningfulStages.length > 1) return false;
+  }
+
+  const words = bashSumScanWords(clause);
+  if (!words.length) return true;
+  let idx = 0;
+  while (idx < words.length && (bashSumIsEnvAssignment(words[idx].text) || words[idx].text === "!")) idx++;
+  if (idx >= words.length) return true;
+  const verb = words[idx].text;
+  if (BASH_SUM_BOILERPLATE_VERBS.has(verb) || BASH_SUM_GUARD_VERBS.has(verb)) return true;
+  if (verb === "eval" && /ssh-agent|completion|keychain|mise\s+activate|direnv|pyenv|rbenv|fnm|conda|brew\s+shellenv/.test(clause)) {
+    return true;
+  }
+  return false;
+}
+
+function bashSumCleanPrimary(clause, depth = 0) {
+  let s = clause.trim();
+  let trailingBg = false;
+  if (s.endsWith("&") && !s.endsWith("&&") && !/[><|;&]&$/.test(s)) {
+    trailingBg = true;
+    s = s.slice(0, -1).trimEnd();
+  }
+
+  const orParts = bashSumSplitTopLevel(s, "or");
+  if (orParts.length > 1) {
+    const last = bashSumStripTrailingNoiseRedirects(orParts[orParts.length - 1].trim());
+    if (last === "true" || last === ":" || /^exit\s+0\b/.test(last)) {
+      s = orParts.slice(0, -1).join(" || ").trim();
+    }
+  }
+
+  const pipeParts = bashSumSplitTopLevel(s, "pipe");
+  while (pipeParts.length > 1 && bashSumIsDisplayPipeStage(pipeParts[pipeParts.length - 1])) {
+    pipeParts.pop();
+  }
+  s = pipeParts.join(" | ").trim();
+
+  s = bashSumStripLeadingEnvAndWrappers(s);
+  s = bashSumStripTrailingNoiseRedirects(s);
+
+  const innerGroup = bashSumUnwrapGroup(s);
+  if (innerGroup !== s && depth < 3) {
+    const res = summarizeBashCommand(innerGroup, 0, depth + 1);
+    return trailingBg && res ? `${res} &` : res;
+  }
+
+  if (depth < 2) {
+    const innerScript = bashSumUnwrapShellDashC(s);
+    if (innerScript) {
+      const res = summarizeBashCommand(innerScript, 0, depth + 1);
+      if (res) return trailingBg ? `${res} &` : res;
+    }
+  }
+
+  const out = bashSumCollapseWS(s);
+  return trailingBg && out ? `${out} &` : out;
+}
+
+function bashSumUnwrapShellDashC(s) {
+  const words = bashSumScanWords(s);
+  if (words.length !== 3) return "";
+  const bin = words[0].text.replace(/^\/usr\/bin\/|^\/bin\//, "");
+  if (bin !== "bash" && bin !== "sh") return "";
+  if (!/^-[a-zA-Z]*c$/.test(words[1].text)) return "";
+  const arg = words[2].text;
+  if (arg.length >= 2 && arg.startsWith("'") && arg.endsWith("'") && arg.indexOf("'", 1) === arg.length - 1) {
+    return arg.slice(1, -1);
+  }
+  if (arg.length >= 2 && arg.startsWith('"') && arg.endsWith('"')) {
+    const body = arg.slice(1, -1);
+    if (!/(?<!\\)"/.test(body)) {
+      return body.replace(/\\(["\\$`])/g, "$1");
+    }
+  }
+  return "";
+}
+
+function bashSumIsDisplayPipeStage(stage) {
+  const cleaned = bashSumStripTrailingNoiseRedirects(stage.trim());
+  const words = bashSumScanWords(cleaned).map((w) => w.text);
+  if (!words.length) return false;
+  const cmd = words[0].replace(/^\/usr\/bin\/|^\/bin\//, "");
+  if (cmd === "cat") {
+    return words.slice(1).every((w) => w.startsWith("-"));
+  }
+  if (cmd === "head") {
+    return words.slice(1).every((w) => /^(-[nc]?\d*|--lines(=.*)?|--bytes(=.*)?|\d+)$/.test(w));
+  }
+  if (cmd === "tail") {
+    if (words.some((w) => /^(-[0-9a-zA-Z]*[fF]|--follow)/.test(w))) return false;
+    return words.slice(1).every((w) => /^(-[nc]?\+?\d*|--lines(=.*)?|--bytes(=.*)?|[+-]?\d+)$/.test(w));
+  }
+  if (cmd === "tee") {
+    return words.length === 2 && /^\/tmp\/|^\/workspace\/\.ratchet\//.test(words[1]);
+  }
+  return false;
+}
+
+function bashSumStripLeadingEnvAndWrappers(s) {
+  const words = bashSumScanWords(s);
+  if (!words.length) return s;
+  let idx = 0;
+  while (idx < words.length) {
+    const w = words[idx].text;
+    if (bashSumIsEnvAssignment(w)) {
+      idx++;
+      continue;
+    }
+    if (w === "env" || w === "/usr/bin/env") {
+      idx++;
+      while (idx < words.length) {
+        const cur = words[idx].text;
+        if (cur === "-i" || bashSumIsEnvAssignment(cur)) {
+          idx++;
+        } else if (cur === "-u" && idx + 1 < words.length) {
+          idx += 2;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    if (w === "command" && words[idx + 1] && !words[idx + 1].text.startsWith("-")) {
+      idx++;
+      continue;
+    }
+    if (w === "nohup") {
+      idx++;
+      continue;
+    }
+    if (w === "stdbuf" || w === "/usr/bin/stdbuf") {
+      idx++;
+      while (idx < words.length && /^(-[ioe]|--(input|output|error)=)/.test(words[idx].text)) {
+        const cur = words[idx].text;
+        idx++;
+        if (/^-[ioe]$/.test(cur) && idx < words.length) idx++;
+      }
+      continue;
+    }
+    break;
+  }
+  if (idx > 0 && idx < words.length) {
+    return s.slice(words[idx].start).trim();
+  }
+  return s;
+}
+
+function bashSumStripTrailingNoiseRedirects(s) {
+  let cur = s.trimEnd();
+  const re = /\s+(?:[12]>&[12]|<[0-9]?&\s*-|(?:[012]|&)?(?:>>?|<)\s*\/dev\/null)\s*$/;
+  while (re.test(cur)) {
+    cur = cur.replace(re, "").trimEnd();
+  }
+  return cur;
+}
+
+function bashSumCollapseWS(s) {
+  return String(s || "").replace(/\s+/g, " ").trim();
+}
+
+function bashSumTruncate(s, maxLen) {
+  if (!maxLen || s.length <= maxLen) return s;
+  return s.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+}
+
 // A concise one-line preview for a tool call (e.g. "bash — python3 check.py").
 function toolSummary(name, args) {
   let a = {};
@@ -7161,8 +7969,10 @@ function toolSummary(name, args) {
   const n = name || "tool";
   const first = (v) => (typeof v === "string" ? v : Array.isArray(v) && v.length ? v[0] : "");
   switch (n) {
-    case "bash":
-      return a.command ? `bash — ${String(a.command).slice(0, 60)}` : "bash";
+    case "bash": {
+      const cmd = summarizeBashCommand(a.command, 72);
+      return cmd ? `bash — ${cmd}` : "bash";
+    }
     case "write_file":
     case "write":
       return a.path || a.file_path ? `write_file — ${String(a.path || a.file_path).slice(0, 60)}` : "write_file";
@@ -7222,7 +8032,10 @@ function toolSummary(name, args) {
         const desc = `monitor — ${String(a.description).slice(0, 60)}`;
         return a.persistent ? `${desc} (persistent)` : desc;
       }
-      if (a.command) return `monitor — ${String(a.command).slice(0, 60)}`;
+      if (a.command) {
+        const cmd = summarizeBashCommand(a.command, 60);
+        if (cmd) return a.persistent ? `monitor — ${cmd} (persistent)` : `monitor — ${cmd}`;
+      }
       return "monitor";
     }
     case "monitor_stop":

@@ -7030,6 +7030,43 @@ assert.ok(monitorHTML.includes('class="event-badge monitor"'), "monitor_event re
 assert.ok(monitorHTML.includes("📡 Monitor m1"), "monitor_event badge shows the radar icon and monitor id");
 assert.ok(monitorHTML.includes("READY"), "monitor_event XML envelope is unwrapped to show clean output");
 assert.equal(monitorHTML.includes("<event"), false, "monitor_event must not leak the raw XML envelope");
+
+// 8. Smart bash command summarization in live command box & Steps header (preserving full Args body):
+{
+  const noisyCmd = 'export PATH="/workspace/d.rymcg.tech/_scripts/user:$PATH"; export DRT_ENV_DIR="${HOME}/.local/share/d.rymcg.tech/env"\nd.rymcg.tech make forgejo install 2>&1 | tail -25';
+  assert.equal(
+    sandbox.toolSummary("bash", JSON.stringify({ command: noisyCmd })),
+    "bash — d.rymcg.tech make forgejo install",
+    "toolSummary skips leading exports and strips trailing 2>&1 | tail -25"
+  );
+  const noisyMsg = {
+    seq: 40,
+    role: "assistant",
+    event_type: "assistant_reply",
+    content: "",
+    reasoning_content: "",
+    tool_calls: [{ id: "tc-drt", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: noisyCmd }) } }],
+  };
+  botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+  streams.clear();
+  sandbox.state.openGroups.add("act-40");
+  const liveNoisyHTML = sandbox.renderTimeline(bot, { messages: [{ seq: 39, role: "user", content: "install forgejo" }, noisyMsg] }, pod);
+  assert.ok(
+    liveNoisyHTML.includes("⚙️ bash — d.rymcg.tech make forgejo install"),
+    "live command box and step header show clean primary command"
+  );
+  assert.equal(
+    liveNoisyHTML.includes("bash — export PATH"),
+    false,
+    "live command box must not show leading export boilerplate"
+  );
+  assert.ok(
+    liveNoisyHTML.includes("DRT_ENV_DIR") && liveNoisyHTML.includes("tail -25"),
+    "expanded Steps drawer Args body still preserves the full verbatim bash command"
+  );
+  sandbox.state.openGroups.delete("act-40");
+  sandbox.clearLiveCmdGroup("bot-1");
+}
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(
