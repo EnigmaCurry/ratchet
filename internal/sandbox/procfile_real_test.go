@@ -98,8 +98,11 @@ func TestProcFilesTamperedOnPodmanReal(t *testing.T) {
 	}
 	t.Logf("dd on a FIFO with a writer: %q in %s", out, time.Since(start).Round(time.Millisecond))
 	// And O_NOFOLLOW refuses a symlink swapped in after the checks.
-	out, _ = podExec(`ln -sf /dev/zero /tmp/z111 && dd if=/tmp/z111 iflag=nofollow,nonblock,skip_bytes,count_bytes count=64 status=none | wc -c`)
-	if !strings.Contains(out, "Too many levels of symbolic links") || !strings.HasSuffix(out, "\n0") {
+	// dd's stderr goes to its own file, printed after wc's count, so the
+	// count's line does not depend on how the two streams interleave.
+	out, _ = podExec(`ln -sf /dev/zero /tmp/z111 && n=$(dd if=/tmp/z111 iflag=nofollow,nonblock,skip_bytes,count_bytes count=64 status=none 2>/tmp/z111.err | wc -c) && echo "bytes=$n" && cat /tmp/z111.err`)
+	if lines := strings.Split(out, "\n"); len(lines) < 2 || strings.TrimSpace(lines[0]) != "bytes=0" ||
+		!strings.Contains(strings.Join(lines[1:], "\n"), "Too many levels of symbolic links") {
 		t.Fatalf("dd of a symlink to /dev/zero: %q", out)
 	}
 	t.Logf("dd of a symlink to /dev/zero: %q", out)
