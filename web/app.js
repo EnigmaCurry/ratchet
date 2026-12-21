@@ -14224,6 +14224,15 @@ function openPodModal(existing, opts = {}) {
       <div data-pane="skills" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       <div data-pane="danger" hidden>
         <div class="pod-danger-zone">
+          <div class="pod-danger-head"><strong>⚠ Delete &amp; recreate workspace</strong></div>
+          <p class="small muted" style="margin:6px 0 12px">
+            Stops any running container and processes, permanently deletes the persistent <code>/workspace</code> volume (<code>ratchet-ws-${esc(p.slug)}</code>), and creates a clean empty <code>/workspace</code> — while keeping the Pod configuration, bots, chat transcripts, schedules, environment variables, packages, access settings, and encryption key. Cannot be undone.
+          </p>
+          <div style="display:flex; justify-content:flex-end">
+            <button type="button" class="btn danger" data-action="recreate-pod-workspace" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to reset workspace"' : ""}>${p.encrypted ? "🔑 Delete &amp; Recreate Workspace" : "Delete &amp; Recreate Workspace"}</button>
+          </div>
+        </div>
+        <div class="pod-danger-zone">
           <div class="pod-danger-head"><strong>⚠ Permanently delete ${esc(p.display_name || p.slug)}</strong></div>
           <p class="small muted" style="margin:6px 0 12px">
             Deleting this Pod permanently destroys all of its bots, chat transcripts, schedules, container, isolated network, and its persistent <code>/workspace</code> volume (<code>ratchet-ws-${esc(p.slug)}</code>). This action cannot be undone.
@@ -21045,6 +21054,84 @@ async function deletePod(id) {
     toast(e.message, "error");
   }
 }
+
+// Recreates the Pod's persistent /workspace volume: it is permanently deleted
+// and replaced with a clean empty one, while the Pod (bots, transcripts,
+// schedules, env, packages, access, encryption key) is kept.
+async function recreatePodWorkspace(id) {
+  const pod = state.pods.find((p) => p.id === id);
+  const label = (pod && (pod.display_name || pod.slug)) || id;
+  const url = `/api/pods/${encodeURIComponent(id)}/workspace/reset`;
+  if (pod && pod.encrypted) {
+    if (!confirm(`Delete and recreate the encrypted /workspace volume for Pod "${label}"?\n\nAll files in /workspace will be permanently destroyed, while Pod settings, bots, chat transcripts, and encryption config will be kept.\n\nYou will need to touch your hardware security key to confirm.`)) {
+      return;
+    }
+    try {
+      let res;
+      if (hasVaultUnlockKey()) {
+        try {
+          toast("Touch your hardware security key to confirm recreating encrypted workspace…");
+          const proof = await runWebAuthnPRFAssertion();
+          res = await sendWebAuthnWithAutoMigrate(url, "POST", proof);
+        } catch (err) {
+          const rk = prompt(`${err.message}\n\nOr enter your Offline Recovery Key (RATCHET-RK-…) to confirm recreating the workspace of "${label}":`);
+          if (!rk || !rk.trim()) return;
+          res = await api(url, { method: "POST", body: { method: "recovery", recovery_key: rk.trim() } });
+        }
+      } else {
+        const rk = prompt(`Enter your Offline Recovery Key (RATCHET-RK-…) to confirm recreating the encrypted workspace of Pod "${label}":`);
+        if (!rk || !rk.trim()) return;
+        res = await api(url, { method: "POST", body: { method: "recovery", recovery_key: rk.trim() } });
+      }
+      recreatePodWorkspaceAfter(id, pod, res);
+      toast("Encrypted Pod workspace recreated", "ok");
+    } catch (e) {
+      toast(e.message || String(e), "error");
+    }
+    return;
+  }
+
+  if (!confirm(`Delete and recreate the /workspace volume for Pod "${label}"?\n\nAll files in /workspace will be permanently destroyed, while Pod settings, bots, and chat transcripts will be kept.`)) return;
+  try {
+    const res = await api(url, { method: "POST" });
+    recreatePodWorkspaceAfter(id, pod, res);
+    toast("Pod workspace recreated", "ok");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+// Shared post-reset client cleanup: the Pod still exists, but its workspace is
+// brand new, so every view that cached files/processes from it starts fresh.
+function recreatePodWorkspaceAfter(id, pod, res) {
+  if (pod && res && res.vm_status) pod.vm_status = res.vm_status;
+  renderSidebar();
+  if (podTop.podId === id && res && res.vm_status) {
+    podTop.vm = res.vm_status;
+    renderPodTopUI();
+  }
+  // Files browser: drop the stale tree cache and any open (now deleted) file
+  // previews, then re-render any visible Files pane from a clean /workspace.
+  resetUnlockedWorkspaceState(id);
+  syncWorkspacePane();
+  // Terminals: the container and its tmux session are gone, so close any dead
+  // sessions and put their tiles back to "Start".
+  const termTiles = terminalCtrlsForPod(id).map((c) => c.tileId);
+  disposePodTerminals(id, { status: "off" });
+  for (const tileId of termTiles) {
+    const host = terminalTileHost(tileId);
+    if (host && !host.hidden) renderTerminalOff(host, pod, {});
+  }
+  // Lazy Pod Settings panes (vm/binaries/skills) fetched the old workspace:
+  // refetch whichever are mounted so they show the recreated volume.
+  const modalRoot = $("#modal-root");
+  if (modalRoot) {
+    if (modalRoot.querySelector('[data-pane="vm"]')) loadPodVMPane(id, modalRoot);
+    if (modalRoot.querySelector('[data-pane="binaries"]')) loadPodBinariesPane(id, modalRoot, { wake: false });
+    if (modalRoot.querySelector('[data-pane="skills"]')) loadPodSkillsPane(id, modalRoot);
+  }
+}
+
 async function setBotArchived(botId, archived, opts = {}) {
   const bot = findBot(botId);
   if (!bot) return;
@@ -34106,6 +34193,9 @@ document.addEventListener("click", (e) => {
       break;
     case "delete-pod":
       deletePod(el.dataset.podId);
+      break;
+    case "recreate-pod-workspace":
+      recreatePodWorkspace(el.dataset.podId);
       break;
     case "delete-bot":
       deleteBot(el.dataset.botId);

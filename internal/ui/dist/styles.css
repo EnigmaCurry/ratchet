@@ -6137,6 +6137,9 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   padding: 14px 16px;
   margin-top: 6px;
 }
+.pod-danger-zone + .pod-danger-zone {
+  margin-top: 12px;
+}
 .pod-danger-head strong {
   color: #fca5a5;
   font-size: 13px;

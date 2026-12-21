@@ -4599,6 +4599,96 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	return nil
 }
 
+// RecreatePodWorkspace deletes a Pod's /workspace volume and immediately
+// recreates it fresh and empty, while keeping every other piece of Pod state
+// — the Pod row, bots, chat transcripts, schedules, webhooks, access members
+// and the encryption key — intact. The derived extra_packages image
+// (PodCustomImageName) is likewise preserved because it is Pod config, not
+// workspace data. An unlocked encrypted Pod keeps its DEK in memory so the
+// next EnsurePodResources / cryptmount runs gocryptfs -init on the fresh
+// volume seamlessly; a locked one stays locked until unlocked, when the
+// cryptmount will initialize the fresh volume the same way.
+func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod) error {
+	// A reset of an encrypted Pod stops its gocryptfs and detaches the
+	// workspace first, before waiting for ps.mu (whose holder may be stuck
+	// on the mount), so the plaintext is gone at once.
+	if pod.Encrypted {
+		m.DetachEncryptedWorkspace(ctx, pod)
+	}
+	ps := m.getPodState(podKey(pod))
+	// Holders stuck on this Pod (a FIFO read) give up now, not when their
+	// own ctx ends, so the teardown gets ps.mu promptly.
+	doneAborting := ps.abortHolders()
+	ps.mu.Lock()
+	doneAborting()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+
+	// Foreign-instance pre-checks, matching ResetPodVM (backlog #135): a
+	// resource of another instance stops the reset before anything of this
+	// Pod's is torn down.
+	if pod.Encrypted {
+		if err := m.stopCryptHelperLocked(ctx, pod); errors.Is(err, ErrForeignInstance) {
+			return err
+		}
+	}
+	vol := PodVolumeName(pod)
+	if vinsp, verr := m.docker.InspectVolume(ctx, vol); verr == nil {
+		if err := m.foreignResource(kindPodVolume, vol, vinsp.Labels); err != nil {
+			return err
+		}
+	} else if !errors.Is(verr, ErrNotFound) {
+		return fmt.Errorf("inspect volume: %w", verr)
+	}
+	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
+		if errors.Is(err, ErrForeignInstance) {
+			return err
+		}
+		// A container removal racing an exec session can make Podman answer
+		// the removal with an error even though the container is gone (the
+		// same race ResetPodVM tolerates). If the Pod container is really
+		// gone the reset succeeded; carry on with the rest of the teardown.
+		if _, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod)); !errors.Is(ierr, ErrNotFound) {
+			m.removePodFirewallLocked(ctx, ps, pod)
+			return err
+		}
+	}
+	_ = m.removePodFirewallLocked(ctx, ps, pod)
+	// Remove the network only if its Internal flag differs from the Pod's
+	// egress policy (as ResetPodVM does), never touching another instance's.
+	if pol, perr := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy); perr == nil {
+		netName := PodNetworkName(pod)
+		wantInternal := pol.Mode == model.EgressModeOffline
+		if netInsp, nerr := m.docker.InspectNetwork(ctx, netName); nerr == nil && netInsp.Internal != wantInternal && m.foreignResource(kindPodNetwork, netName, netInsp.Labels) == nil {
+			_ = m.docker.RemoveNetwork(ctx, netName)
+		}
+	}
+
+	// Remove the volume and recreate it fresh. Lock volume usage so a
+	// helper's bind cannot re-create the volume after it is removed; the
+	// returned release also clears cached volume usage.
+	release := m.lockVolumeUsageForRemoval(ctx, pod)
+	if err := m.removeOwnedVolume(ctx, vol); err != nil {
+		release()
+		return err
+	}
+	if err := m.docker.CreateVolume(ctx, vol, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
+		release()
+		return err
+	}
+	release()
+
+	ps.containerID = ""
+	ps.cdpPort = 0
+	m.clearRunningPod(pod)
+	ps.idleSince = nil
+	resetStatsLocked(ps)
+	ps.jobs = map[string]*bgJob{}
+	m.services().forget(pod)
+	m.fireVMStatus(m.reapedStatus(pod))
+	return nil
+}
+
 // stopTmuxScript surgically kills the pod-wide tmux server and its entire
 // descendant process tree (server, panes, and their children) so countUserProcs
 // drops to 0 and the container can be reaped again. It prefers python3 and falls

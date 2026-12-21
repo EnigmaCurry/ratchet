@@ -3567,6 +3567,7 @@ func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
 	ttsPronJS := sliceSection("const DEFAULT_TTS_PRONUNCIATIONS =", "async function handleFormSubmit(form)")
 	logsModalJS := sliceSection("async function openLogsModal()", "async function clearLogs()")
 	destroyTmuxJS := sliceSection("function openDestroyPodTerminalModal(pod)", "async function stopPodTerminal(pod)")
+	recreateWorkspaceJS := sliceSection("async function recreatePodWorkspace(id)", "async function setBotArchived(botId, archived, opts = {})")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -4154,6 +4155,11 @@ const sandbox = {
   selectBot: () => {},
   applyUnlockedPodState: () => {},
   terminalCtrlsForPod: () => [],
+  resetUnlockedWorkspaceState: () => {},
+  disposePodTerminals: () => {},
+  renderTerminalOff: () => {},
+  confirm: () => true,
+  prompt: () => "",
   has7zMagic: () => true,
   uploadWorkspaceArchive7z: async () => {},
   createTaskForBot: async (botId, payload) => {
@@ -4195,6 +4201,7 @@ for (const envKey of [
   "TTS_PRON",
   "LOGS_MODAL",
   "DESTROY_TMUX",
+  "RECREATE_WORKSPACE",
 ]) {
   vm.runInContext(process.env[envKey], sandbox);
 }
@@ -4282,6 +4289,43 @@ function assertNoModalFooter(label) {
     sandbox.curTabBtn = tabBtn;
     vm.runInContext("switchTab(curTabBtn)", sandbox);
     assert.equal(editPod.foot.hidden, false, "Pod .modal-foot must be visible on tab " + formTab);
+  }
+
+  // 2b. Danger Zone pane renders both recreate-workspace and delete-pod actions:
+  {
+    const dangerTab = editPod.modal.querySelector('.tab[data-tab="danger"]');
+    assert.ok(dangerTab, "missing danger tab");
+    sandbox.curTabBtn = dangerTab;
+    vm.runInContext("switchTab(curTabBtn)", sandbox);
+    const dangerPane = editPod.modal.querySelector('[data-pane="danger"]');
+    assert.ok(dangerPane, "missing danger pane");
+    assert.equal(dangerPane.hidden, false, "danger pane must be visible after switchTab");
+
+    const recreateBtn = dangerPane.querySelector('button[data-action="recreate-pod-workspace"]');
+    assert.ok(recreateBtn, "danger zone must render recreate-pod-workspace button");
+    assert.equal(recreateBtn.getAttribute("data-pod-id"), "pod-1");
+    assert.equal(recreateBtn.textContent, "Delete & Recreate Workspace");
+
+    const deleteBtn = dangerPane.querySelector('button[data-action="delete-pod"]');
+    assert.ok(deleteBtn, "danger zone must render delete-pod button");
+    assert.equal(deleteBtn.getAttribute("data-pod-id"), "pod-1");
+    assert.equal(deleteBtn.textContent, "Permanently Delete Pod");
+
+    // recreatePodWorkspace (unencrypted) POSTs /api/pods/{id}/workspace/reset
+    // with no body, refreshes vm_status + podTop, and toasts success:
+    apiCalls = [];
+    toasts = [];
+    sandbox.podTop.podId = "pod-1";
+    apiImpl = async () => ({ pod_id: "pod-1", vm_status: { state: "reaped", running: false, tmux_active: false } });
+    await vm.runInContext('recreatePodWorkspace("pod-1")', sandbox);
+    assert.equal(apiCalls.length, 1, "recreatePodWorkspace must POST exactly once");
+    assert.equal(apiCalls[0].url, "/api/pods/pod-1/workspace/reset");
+    assert.equal(apiCalls[0].opts.method, "POST");
+    assert.equal(apiCalls[0].opts.body, undefined, "unencrypted recreate sends no body");
+    assert.equal(sandbox.state.pods[0].vm_status.state, "reaped", "vm_status must update from the reset response");
+    assert.equal(sandbox.podTop.vm.state, "reaped", "podTop must refresh for the recreated Pod");
+    assert.ok(toasts.some((t) => t.msg === "Pod workspace recreated" && t.kind === "ok"), "success toast shown");
+    sandbox.podTop.podId = null;
   }
 
   // Opening Pod Settings directly on initialTab: "bots" mounts .modal-foot hidden immediately:
@@ -4713,6 +4757,7 @@ function assertNoModalFooter(label) {
 		"TTS_PRON="+ttsPronJS,
 		"LOGS_MODAL="+logsModalJS,
 		"DESTROY_TMUX="+destroyTmuxJS,
+		"RECREATE_WORKSPACE="+recreateWorkspaceJS,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Pinned Modal Footers UI VM test failed: %v\n%s", err, string(out))

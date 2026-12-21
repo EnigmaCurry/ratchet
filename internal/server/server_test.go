@@ -621,6 +621,8 @@ type fakeSandbox struct {
 	sshServedKeys [][]string
 
 	resetErr           error
+	recreatedPods      []string
+	recreateErr        error
 	buildLogs          []string
 	buildErr           error
 	buildCalls         []podBuildCall
@@ -1268,6 +1270,15 @@ func (f *fakeSandbox) BuildPodImage(_ context.Context, pod model.Pod, pkgs []str
 	return sandbox.PodCustomImageName(pod), nil
 }
 func (f *fakeSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
+func (f *fakeSandbox) RecreatePodWorkspace(_ context.Context, pod model.Pod) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recreateErr != nil {
+		return f.recreateErr
+	}
+	f.recreatedPods = append(f.recreatedPods, pod.ID)
+	return nil
+}
 func (f *fakeSandbox) hasRename(oldName, newName string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

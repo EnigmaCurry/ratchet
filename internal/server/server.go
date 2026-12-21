@@ -349,6 +349,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.withPodAccess(model.PodRoleViewer, s.handleViewWorkspaceFile))
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.withPodAccess(model.PodRoleOwner, s.handleExportWorkspace))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.withPodAccess(model.PodRoleOwner, s.handleImportWorkspace))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodWorkspace))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/upload", s.withPodAccess(model.PodRoleEditor, s.handleUploadWorkspaceFile))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/delete", s.withPodAccess(model.PodRoleEditor, s.handleDeleteWorkspacePaths))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/rename", s.withPodAccess(model.PodRoleEditor, s.handleRenameWorkspacePath))
@@ -1678,38 +1679,105 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pod.Encrypted {
-		var req model.DeletePodRequest
-		if r.Body != nil {
-			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
-		}
-		if strings.TrimSpace(req.Method) == "" {
-			writeError(w, http.StatusForbidden, "Hardware security key re-authentication (or offline recovery key) is required to delete an encrypted Pod.")
+		if s.verifyEncryptedPodStepUp(w, r, pod, "Hardware security key re-authentication (or offline recovery key) is required to delete an encrypted Pod.") {
 			return
 		}
-		user := s.deps.UserFromContext(r.Context())
-		vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
-		if err != nil {
-			writeError(w, status, err.Error())
-			return
-		}
-		if pinMig != nil {
-			writeJSON(w, http.StatusOK, model.DeletePodResponse{PINMigration: pinMig})
-			return
-		}
-		defer vault.ZeroBytes(vaultPriv)
-
-		dek, err := vault.UnsealPodDEKWithPrivateKey(vaultPriv, pod.ID, pod.EncryptedDEK)
-		if err != nil {
-			writeError(w, http.StatusUnauthorized, "Security key could not verify encrypted Pod ownership: "+err.Error())
-			return
-		}
-		vault.ZeroBytes(dek)
 	}
 	if err := s.deletePodAndResources(r.Context(), pod); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// verifyEncryptedPodStepUp performs the destructive-action step-up for an
+// encrypted Pod: a fresh WebAuthn PRF hardware-key touch or the Offline
+// Recovery Key, proven against the Pod's wrapped DEK. It writes the response
+// itself and returns done=true when the caller must stop (a forbidden or
+// failed proof, or a PIN-migration handoff), and done=false when the caller
+// may proceed with the destructive action.
+func (s *Server) verifyEncryptedPodStepUp(w http.ResponseWriter, r *http.Request, pod model.Pod, missingMethodMsg string) (done bool) {
+	var req model.DeletePodRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	}
+	if strings.TrimSpace(req.Method) == "" {
+		writeError(w, http.StatusForbidden, missingMethodMsg)
+		return true
+	}
+	user := s.deps.UserFromContext(r.Context())
+	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return true
+	}
+	if pinMig != nil {
+		writeJSON(w, http.StatusOK, model.DeletePodResponse{PINMigration: pinMig})
+		return true
+	}
+	defer vault.ZeroBytes(vaultPriv)
+
+	dek, err := vault.UnsealPodDEKWithPrivateKey(vaultPriv, pod.ID, pod.EncryptedDEK)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "Security key could not verify encrypted Pod ownership: "+err.Error())
+		return true
+	}
+	vault.ZeroBytes(dek)
+	return false
+}
+
+// podWorkspaceResetter is the slice of SandboxManager the workspace reset
+// endpoint needs. *sandbox.SandboxManager implements it; s.deps.Sandbox is
+// type-asserted to it (same pattern as volumeUsageSandbox).
+type podWorkspaceResetter interface {
+	RecreatePodWorkspace(ctx context.Context, pod model.Pod) error
+}
+
+// handleResetPodWorkspace deletes a Pod's /workspace volume and recreates it
+// fresh and empty, keeping the Pod, its bots, chat transcripts, schedules,
+// webhooks, access members and encryption key intact.
+func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if pod.Encrypted {
+		if s.verifyEncryptedPodStepUp(w, r, pod, "Hardware security key re-authentication (or offline recovery key) is required to reset an encrypted Pod's workspace.") {
+			return
+		}
+	}
+	resetter, ok := s.deps.Sandbox.(podWorkspaceResetter)
+	if s.deps.Sandbox == nil || !ok {
+		writeError(w, http.StatusServiceUnavailable, "sandbox workspace reset unavailable")
+		return
+	}
+	if s.deps.Actor != nil {
+		if bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); err == nil {
+			for _, b := range bots {
+				s.deps.Actor.StopBot(b.ID)
+			}
+		}
+	}
+	if s.podSSH != nil {
+		s.podSSH.ClosePod(pod.ID)
+	}
+	s.ClosePodPreviewTunnels(pod.ID)
+	s.ClosePodCDPSessions(pod.ID)
+	s.closePodSpeech(pod.ID)
+	if err := resetter.RecreatePodWorkspace(r.Context(), pod); err != nil {
+		writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
+		return
+	}
+	s.podPronMu.Lock()
+	delete(s.podPronSynced, pod.ID)
+	s.podPronMu.Unlock()
+	if pod.Encrypted && !s.isPodLocked(pod) && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	s.publishPodVMStatus(r.Context(), pod)
+	s.publishWorkspaceChanged(pod, []string{"/workspace"}, "reset")
+	writeJSON(w, http.StatusOK, map[string]any{"pod_id": pod.ID, "vm_status": s.podVMStatus(r.Context(), pod)})
 }
 
 // deletePodAndResources stops a Pod's bots, locks its Vault slot, closes active

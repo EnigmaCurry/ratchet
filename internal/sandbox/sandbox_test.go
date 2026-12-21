@@ -467,6 +467,19 @@ func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs 
 		f.mu.Lock()
 		delete(f.volumes, segs[1])
 		delete(f.volumeLabels, segs[1])
+		// A removed Pod volume loses its contents: the fake's file model
+		// keys workspace paths absolutely, and every pod volume mounts at
+		// /workspace, so wiping it empties /workspace.
+		for p := range f.fs {
+			if p == "/workspace" || strings.HasPrefix(p, "/workspace/") {
+				delete(f.fs, p)
+			}
+		}
+		for p := range f.dirs {
+			if p == "/workspace" || strings.HasPrefix(p, "/workspace/") {
+				delete(f.dirs, p)
+			}
+		}
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return
