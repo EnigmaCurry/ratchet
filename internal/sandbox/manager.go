@@ -1035,6 +1035,8 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	// Stage C — the user's own /workspace/etc/bootstrap.sh, with the Pod's
 	// env and PATH (it is the bot's script), started from the absolute
 	// /bin/sh and killed after bootstrapScriptTimeout: it runs under ps.mu.
+	// Without /usr/bin/timeout in the image, the exec's ctx still ends the
+	// wait (and frees ps.mu), but bootstrap.sh keeps running in the Pod.
 	// It may print without limit: only the end of its output is kept (for
 	// the error), never the whole of it, and it never meets
 	// StartExecAttached's cap (backlog #112).
@@ -1060,7 +1062,12 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	return nil
 }
 
-// bootstrapSetupScript is bootstrap's stage B (see bootstrap).
+// bootstrapSetupScript is bootstrap's stage B (see bootstrap). Its mise
+// reshim runs with an empty throwaway MISE_CONFIG_DIR: mise always trusts
+// its global config, ~/.config/mise/config.toml in the bot's home, whose
+// exec() and _.source templates would run the bot's code under ps.mu;
+// reshim needs only what is installed in MISE_DATA_DIR, not the config.
+// Its working directory is /, so no project config is read either.
 var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
 	"mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 	"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
@@ -1068,9 +1075,10 @@ var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
 	"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
 	loginProfileScript + " ; " +
 	sshAgentScript + " ; " +
-	"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then " +
+	"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml && c=$(mktemp -d); then " +
 	"t=; command -v timeout >/dev/null && t=\"timeout -s KILL 20\"; " +
-	"MISE_TRUSTED_CONFIG_PATHS=/workspace MISE_YES=1 $t mise reshim >/dev/null 2>&1 || true; fi ; true"
+	"MISE_CONFIG_DIR=\"$c\" MISE_GLOBAL_CONFIG_FILE=\"$c/config.toml\" MISE_YES=1 $t mise reshim >/dev/null 2>&1 || true; " +
+	"rm -rf \"$c\"; fi ; true"
 
 // bootstrapScriptLauncher starts /workspace/etc/bootstrap.sh, if there is
 // one, under timeout -s KILL $0 seconds when /usr/bin/timeout exists.
