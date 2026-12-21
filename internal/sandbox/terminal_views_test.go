@@ -113,17 +113,17 @@ if ! tmux -S "$SOCK" has-session -t main 2>/dev/null; then
   tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
   tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
 fi
-exec tmux -S "$SOCK" attach-session -t main
+exec ${TERMTAG:+env RATCHET_TERM_CLIENT=$TERMTAG} tmux -S "$SOCK" attach-session -t main
 `
 	wantAttach := `SOCK=/tmp/ratchet-webterm.sock
 export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
 tmux -S "$SOCK" has-session -t main 2>/dev/null || exit 44
-exec tmux -S "$SOCK" attach-session -t main
+exec ${TERMTAG:+env RATCHET_TERM_CLIENT=$TERMTAG} tmux -S "$SOCK" attach-session -t main
 `
-	if got := podTerminalScript(true, "", 40, 100); got != wantStart {
+	if got := legacyTerminalScript(true, 40, 100); got != wantStart {
 		t.Fatalf("legacy start script changed:\n%s", got)
 	}
-	if got := podTerminalScript(false, "", 40, 100); got != wantAttach {
+	if got := legacyTerminalScript(false, 40, 100); got != wantAttach {
 		t.Fatalf("legacy attach script changed:\n%s", got)
 	}
 }
@@ -212,7 +212,7 @@ func TestTerminalViewScriptContents(t *testing.T) {
 				t.Errorf("start=true: the status options must be set once, in the block that makes main")
 			}
 		}
-		if !strings.HasSuffix(s, "exec tmux -S \"$SOCK\" attach-session -t \"=$VIEW\"\n") {
+		if !strings.HasSuffix(s, "exec ${TERMTAG:+env RATCHET_TERM_CLIENT=$TERMTAG} tmux -S \"$SOCK\" attach-session -t \"=$VIEW\"\n") {
 			t.Errorf("start=%v: view script must end by attaching to its own view", start)
 		}
 		if strings.Contains(s, "attach-session -t main") {
@@ -306,7 +306,7 @@ func TestServePodTerminalView(t *testing.T) {
 	var viewExec *ExecConfig
 	for _, ex := range snapshotExecs(f) {
 		ex := ex
-		if len(ex.Cmd) == 3 && ex.Cmd[2] == sshAgentScript+"; "+terminalViewScript(true, 30, 100) {
+		if len(ex.Cmd) == 3 && ex.Cmd[2] == sshAgentScript+"; "+terminalClientTagScript+terminalViewScript(true, 30, 100) {
 			viewExec = &ex
 		}
 	}
@@ -326,7 +326,7 @@ func TestServePodTerminalView(t *testing.T) {
 	}
 	var sawLegacy bool
 	for _, ex := range snapshotExecs(f) {
-		if len(ex.Cmd) == 3 && ex.Cmd[2] == sshAgentScript+"; "+legacyTerminalScript(true, 30, 100) {
+		if len(ex.Cmd) == 3 && ex.Cmd[2] == sshAgentScript+"; "+terminalClientTagScript+legacyTerminalScript(true, 30, 100) {
 			sawLegacy = true
 			for _, e := range ex.Env {
 				if strings.HasPrefix(e, terminalViewEnv+"=") {
@@ -381,7 +381,7 @@ func TestTerminalViewExitCodes(t *testing.T) {
 	var code atomic.Int32
 	f.mu.Lock()
 	f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
-		if cfg.Cmd[2] == sshAgentScript+"; "+terminalViewScript(true, 24, 80) || cfg.Cmd[2] == killTerminalViewScript {
+		if cfg.Cmd[2] == sshAgentScript+"; "+terminalClientTagScript+terminalViewScript(true, 24, 80) || cfg.Cmd[2] == killTerminalViewScript {
 			return "", "SECRET-FROM-POD", int(code.Load()), true
 		}
 		return "", "", 0, false

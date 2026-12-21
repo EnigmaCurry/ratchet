@@ -37,6 +37,17 @@ func tmuxTestLabels() []string {
 	return []string{"--label", tmuxTestLabel, "--label", tmuxTestCreatedLabel + "=" + strconv.FormatInt(time.Now().Unix(), 10)}
 }
 
+// forceRemoveContainer removes a container at once on either engine:
+// podman's rm takes -t 0 (no stop timeout); Docker's has no -t, and its
+// rm -f kills the container straight away.
+func forceRemoveContainer(rt, nameOrID string) error {
+	args := []string{"rm", "-f"}
+	if rt == "podman" {
+		args = append(args, "-t", "0")
+	}
+	return exec.Command(rt, append(args, nameOrID)...).Run()
+}
+
 // sweepStaleTmuxBoxes removes the tmux tests' containers that an interrupted
 // run left behind: only containers labelled tmuxTestLabel whose
 // tmuxTestCreatedLabel is older than tmuxTestBoxLifetime. A container
@@ -61,7 +72,7 @@ func sweepStaleTmuxBoxes(t *testing.T, rt string) {
 		if err != nil || time.Since(time.Unix(created, 0)) <= tmuxTestBoxLifetime {
 			continue
 		}
-		if err := exec.Command(rt, "rm", "-f", "-t", "0", id).Run(); err == nil {
+		if err := forceRemoveContainer(rt, id); err == nil {
 			t.Logf("swept stale tmux test container %.12s", id)
 		}
 	}
@@ -122,7 +133,7 @@ func newTmuxBox(t *testing.T) *tmuxBox {
 	if out, err := exec.Command(rt, args...).CombinedOutput(); err != nil {
 		t.Fatalf("%s run: %v: %s", rt, err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command(rt, "rm", "-f", "-t", "0", name).Run() })
+	t.Cleanup(func() { _ = forceRemoveContainer(rt, name) })
 	b := &tmuxBox{t: t, rt: rt, ctr: name}
 	b.mustSh(`mkdir -p /workspace/home`)
 	return b
@@ -609,7 +620,7 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	b.tmux(`new-window -d -t =main:`)
 	b.tmux(`new-window -d -t =main:`)
 	b.tmux(`kill-session -t =main`)
-	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
+	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), terminalAttachExec+"main\n"))
 	if g := b.group("main"); g != "" {
 		t.Fatalf("legacy start made main in group %q, want ungrouped", g)
 	}
@@ -739,7 +750,7 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	//      client grouped first): tmux would put a new view in that stale
 	//      group, so the view is refused (47) rather than attached to it.
 	b.tmux(`kill-server`)
-	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
+	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), terminalAttachExec+"main\n"))
 	b.setup(false, "a", "")
 	if g, mg := b.group("v-a"), b.group("main"); !strings.HasPrefix(g, "g-") || g != mg {
 		t.Fatalf("view grouped with a legacy main: view group %q, main group %q; want one unique g-* group", g, mg)
@@ -748,10 +759,10 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	// main is regrouped under a unique name, and the view works (T2: this
 	// was exit 47 until Stop).
 	b.tmux(`kill-server`)
-	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
+	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), terminalAttachExec+"main\n"))
 	b.tmux(`new-session -d -t =main -s v-a`) // what an older build made: group "main"
 	b.tmux(`kill-session -t =main`)
-	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n"))
+	b.mustSh(strings.TrimSuffix(legacyTerminalScript(true, 24, 80), terminalAttachExec+"main\n"))
 	if g := b.group("v-a"); g != "main" {
 		t.Fatalf("setup of the stale group failed: v-a group %q", g)
 	}
@@ -796,7 +807,7 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	//     The clock is frozen, so both moves of v-a5 fall in the same second
 	//     (F1: the moved names must still differ).
 	b.tmux(`kill-server`)
-	legacyStart := strings.TrimSuffix(legacyTerminalScript(true, 24, 80), "exec tmux -S \"$SOCK\" attach-session -t main\n")
+	legacyStart := strings.TrimSuffix(legacyTerminalScript(true, 24, 80), terminalAttachExec+"main\n")
 	sameSecond := `date() { echo 5555; }
 `
 	b.setup(true, "a5", sameSecond)

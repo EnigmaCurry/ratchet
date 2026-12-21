@@ -124,13 +124,13 @@ if ! tmux -S "$SOCK" has-session -t main 2>/dev/null; then
   tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
   tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
 fi
-exec tmux -S "$SOCK" attach-session -t main
+` + terminalAttachExec + `main
 `
 	}
 	return `SOCK=` + webTermTmuxSocket + `
 export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
 tmux -S "$SOCK" has-session -t main 2>/dev/null || exit 44
-exec tmux -S "$SOCK" attach-session -t main
+` + terminalAttachExec + `main
 `
 }
 
@@ -364,7 +364,7 @@ fi
 
 // terminalViewScript is the full exec script for a client that names a view.
 func terminalViewScript(start bool, rows, cols int) string {
-	return terminalViewSetupScript(start, rows, cols) + `exec tmux -S "$SOCK" attach-session -t "=$VIEW"
+	return terminalViewSetupScript(start, rows, cols) + terminalAttachExec + `"=$VIEW"
 `
 }
 
@@ -380,12 +380,14 @@ VIEWGROUP=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_group}' 2
 tmux -S "$SOCK" kill-session -t "=$VIEW" || exit 1
 `
 
-// podTerminalScript picks the exec script for ServePodTerminal.
+// podTerminalScript picks the exec script for ServePodTerminal. It starts
+// with terminalClientTagScript, so only the final tmux client carries the
+// attach's tag.
 func podTerminalScript(start bool, view string, rows, cols int) string {
 	if view == "" {
-		return legacyTerminalScript(start, rows, cols)
+		return terminalClientTagScript + legacyTerminalScript(start, rows, cols)
 	}
-	return terminalViewScript(start, rows, cols)
+	return terminalClientTagScript + terminalViewScript(start, rows, cols)
 }
 
 // KillPodTerminalView kills one terminal view session (v-<view>) and nothing
@@ -439,6 +441,21 @@ func truncateForLog(s string, n int) string {
 // terminalClientEnv carries a random tag into a terminal attach exec, so the
 // tmux client it becomes can be told apart from every other client.
 const terminalClientEnv = "RATCHET_TERM_CLIENT"
+
+// terminalClientTagScript moves the attach's tag out of the environment into
+// TERMTAG, which the attach scripts' final exec gives back to the tmux client
+// alone. The first attach starts the tmux server; with the tag still in the
+// environment, the server, its panes and a tmux attach run inside a pane
+// would carry it too, and that nested client would be detached when the
+// first WebSocket closes. A tag that is not plain hex is dropped.
+const terminalClientTagScript = `TERMTAG=${` + terminalClientEnv + `:-}
+case "$TERMTAG" in *[!0-9a-f]*) TERMTAG= ;; esac
+unset ` + terminalClientEnv + `
+`
+
+// terminalAttachExec begins the attach scripts' last line (the target
+// follows): it execs the tmux client, giving it the tag in TERMTAG back.
+const terminalAttachExec = `exec ${TERMTAG:+env ` + terminalClientEnv + `=$TERMTAG} tmux -S "$SOCK" attach-session -t `
 
 // terminalClientDetachTimeout bounds detachTerminalClient's exec. A variable
 // so tests can shorten it.

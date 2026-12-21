@@ -4519,7 +4519,8 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		env = append(env, terminalViewEnv+"="+view)
 	}
 	// Tag this attach's tmux client so it can be found and detached when the
-	// client goes (detachTerminalClient).
+	// client goes (detachTerminalClient). The script hands the tag to the
+	// final tmux client only (terminalClientTagScript).
 	clientTag := randomHex(16)
 	env = append(env, terminalClientEnv+"="+clientTag)
 

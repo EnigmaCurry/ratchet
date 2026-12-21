@@ -52,6 +52,13 @@ func startPrivatePodmanService(t *testing.T) *DockerClient {
 // WebSocket goes (cancel the ctx, close stdin) and waits for StartExecTTY.
 func attachViewOverAPI(t *testing.T, b *tmuxBox, c *DockerClient, view, tag string) (disconnect func()) {
 	t.Helper()
+	return attachViewOverAPIMode(t, b, c, false, view, tag)
+}
+
+// attachViewOverAPIMode is attachViewOverAPI with ServePodTerminal's start
+// mode: start=true may start the tmux server.
+func attachViewOverAPIMode(t *testing.T, b *tmuxBox, c *DockerClient, start bool, view, tag string) (disconnect func()) {
+	t.Helper()
 	execID, err := c.CreateExec(context.Background(), b.ctr, ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
@@ -59,7 +66,7 @@ func attachViewOverAPI(t *testing.T, b *tmuxBox, c *DockerClient, view, tag stri
 		Tty:          true,
 		User:         sandboxUserSpec,
 		Env:          []string{"TERM=xterm-256color", terminalViewEnv + "=" + view, terminalClientEnv + "=" + tag},
-		Cmd:          []string{"sh", "-c", terminalViewScript(false, 24, 80)},
+		Cmd:          []string{"sh", "-c", podTerminalScript(start, view, 24, 80)},
 	})
 	if err != nil {
 		t.Fatalf("create exec: %v", err)
@@ -148,7 +155,32 @@ func TestTerminalViewAPIClientGoneAfterDisconnect(t *testing.T) {
 	b := newSandboxUserTmuxBox(t)
 	c := startPrivatePodmanService(t)
 	m := &SandboxManager{docker: c}
-	b.setup(true, "first", "")
+
+	// The first attach starts the tmux server (start mode, tagged). Its tag
+	// must reach that tmux client only: not the server's global environment
+	// and not the first pane, or a tmux attach run in a pane would carry it
+	// and be detached with the first client.
+	firstTag := randomHex(16)
+	disconnectStarter := attachViewOverAPIMode(t, b, c, true, "starter", firstTag)
+	if env := b.tmux(`show-environment -g`); strings.Contains(env, terminalClientEnv) {
+		t.Errorf("the tmux server's global environment carries the tag: %q", env)
+	}
+	panes := b.tmux(`list-panes -a -F '#{pane_pid}'`)
+	for _, pid := range strings.Fields(panes) {
+		if out, _ := b.sh(`tr '\0' '\n' < /proc/` + pid + `/environ | grep -c '^` + terminalClientEnv + `=' || true`); strings.TrimSpace(out) != "0" {
+			t.Errorf("pane process %s carries the tag", pid)
+		}
+	}
+	if a, p := b.viewClients("starter"); a != 1 || p != 1 {
+		t.Fatalf("starter client: session_attached=%d procs=%d", a, p)
+	}
+	disconnectStarter()
+	m.detachTerminalClient(b.ctr, firstTag)
+	if a, p, _ := b.waitClientsGone("starter"); a != 0 || p != 0 {
+		t.Fatalf("starter client still attached after detach: %d, %d", a, p)
+	}
+
+	b.setup(false, "first", "")
 	b.setup(false, "other", "")
 
 	// Another tile's client, which must survive the first one's detach.
