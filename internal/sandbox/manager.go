@@ -2288,7 +2288,7 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 		}
 	}
 
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		res := empty()
 		res.PodID = pod.ID
@@ -3339,7 +3339,7 @@ func (m *SandboxManager) ReadRawFileIfActive(ctx context.Context, pod model.Pod,
 	if err != nil {
 		return "", false, err
 	}
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return "", false, nil
 	}
@@ -3365,7 +3365,7 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 	if locked, _ := m.podLockState(pod); locked {
 		return nil, false, nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return nil, false, nil
 	}
@@ -3431,7 +3431,7 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 		return reaped, nil
 	}
 
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return reaped, nil
 	}
@@ -3843,7 +3843,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	if reaped := m.reapedStatus(pod); reaped.Locked {
 		return reaped, nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return m.reapedStatus(pod), nil
 	}
@@ -4298,7 +4298,7 @@ func (m *SandboxManager) purgeDerivedPodImages(ctx context.Context, pods []model
 	}
 	var errs []error
 	for _, pod := range pods {
-		insp, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod))
+		insp, ierr := m.inspectPodContainer(ctx, pod)
 		if errors.Is(ierr, ErrNotFound) {
 			continue
 		}
@@ -4357,7 +4357,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return err
 	}
 
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return errors.New("sandbox: pod container is not running")
 	}
@@ -4393,7 +4393,7 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	defer unlock()
 	ps.pod = pod
 
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		var stale string
 		if err == nil && insp != nil {
@@ -4502,9 +4502,13 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	// Again under the lock, for a boot that mounted it meanwhile.
+	// Again under the lock, for a boot that mounted it meanwhile. A helper
+	// of another instance stops the reset before anything of this Pod's
+	// state is torn down (backlog #135).
 	if pod.Encrypted {
-		m.stopCryptHelperLocked(ctx, pod)
+		if err := m.stopCryptHelperLocked(ctx, pod); errors.Is(err, ErrForeignInstance) {
+			return err
+		}
 	}
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		// A container removal racing an exec session can make Podman
@@ -4560,16 +4564,21 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	m.removePodContainersLocked(ctx, ps, pod)
-	m.removePodFirewallLocked(ctx, ps, pod)
-	// Network and volume by name only if they are not another instance's
-	// (backlog #135).
-	_ = m.removeOwnedNetwork(ctx, PodNetworkName(pod))
+	// Resources labelled for another instance are left, with a warning
+	// (backlog #135); the rest is removed.
+	skipped := func(err error) {
+		if errors.Is(err, ErrForeignInstance) {
+			log.Printf("ratchet [WARN] removing Pod %q: left in place: %v", podKey(pod), err)
+		}
+	}
+	skipped(m.removePodContainersLocked(ctx, ps, pod))
+	skipped(m.removePodFirewallLocked(ctx, ps, pod))
+	skipped(m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
 	if removeVolume {
 		// Exclude volume-usage measurements (cancelling one in flight) so a
 		// helper's bind cannot re-create the volume after it is removed.
 		release := m.lockVolumeUsageForRemoval(ctx, pod)
-		_ = m.removeOwnedVolume(ctx, PodVolumeName(pod))
+		skipped(m.removeOwnedVolume(ctx, PodVolumeName(pod)))
 		release()
 	}
 	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu
@@ -4771,7 +4780,7 @@ echo "$count"
 // resolveRunningContainerID returns the running container ID for pod (or "" if
 // reaped/stopped), recording it on ps so the reaper knows about it.
 func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod model.Pod) (string, error) {
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -4796,7 +4805,7 @@ func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (
 			return false, nil
 		}
 	}
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -4957,7 +4966,7 @@ func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (in
 			return 0, nil
 		}
 	}
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return 0, nil
 	}
@@ -5048,7 +5057,10 @@ func (m *SandboxManager) RenameBotWorkspace(ctx context.Context, pod model.Pod, 
 	defer unlock()
 	ps.pod = pod
 
-	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	insp, err := m.inspectPodContainer(ctx, pod)
+	if errors.Is(err, ErrForeignInstance) {
+		return err
+	}
 	if err == nil && insp.State.Running && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 		return m.renameBotWorkspaceLocked(ctx, insp.ID, oldName, newName)
 	}

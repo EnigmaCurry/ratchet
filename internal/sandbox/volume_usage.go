@@ -262,7 +262,7 @@ func (m *SandboxManager) lockVolumeUsageForRemoval(ctx context.Context, pod mode
 		t.Stop()
 	}
 	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	_ = m.docker.RemoveContainer(rctx, PodVolumeUsageHelperName(pod), true)
+	_ = m.removeOwnedContainer(rctx, kindVolumeUsageHelper, PodVolumeUsageHelperName(pod))
 	rcancel()
 	return func() {
 		m.volUsageMu.Lock()
@@ -617,7 +617,7 @@ func (m *SandboxManager) measureVolumeUsage(ctx context.Context, pod model.Pod, 
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_ = m.docker.RemoveContainer(cctx, name, true)
+		_ = m.removeOwnedContainer(cctx, kindVolumeUsageHelper, name)
 	}()
 	cid, err := m.createVolumeUsageHelper(sctx, name, cfg)
 	if err != nil {
@@ -663,7 +663,10 @@ func (m *SandboxManager) measureVolumeUsage(ctx context.Context, pod model.Pod, 
 // retrying once on a name conflict (an AutoRemove still in progress).
 func (m *SandboxManager) createVolumeUsageHelper(ctx context.Context, name string, cfg ContainerCreateConfig) (string, error) {
 	for attempt := 0; ; attempt++ {
-		_ = m.docker.RemoveContainer(ctx, name, true)
+		// Not another instance's measurement (backlog #135).
+		if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); errors.Is(err, ErrForeignInstance) {
+			return "", err
+		}
 		cid, err := m.docker.CreateContainer(ctx, name, cfg)
 		if !errors.Is(err, ErrConflict) || attempt >= 1 {
 			return cid, err

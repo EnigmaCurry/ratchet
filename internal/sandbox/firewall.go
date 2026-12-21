@@ -455,10 +455,14 @@ func (m *SandboxManager) firewallSidecarImage() string {
 // removePodFirewallLocked best-effort removes the Pod's ratchet-fw sidecar
 // container (by name and cached ID) and clears cached firewall state on ps.
 // Caller must hold ps.mu.
-func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) {
+func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) error {
+	var foreign error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
-		// By name only if it is not another instance's (backlog #135).
-		_ = m.removeOwnedContainer(ctx, kindFirewall, PodFirewallContainerName(pod))
+		// By name only if it is not another instance's (backlog #135),
+		// whose foreignResourceError is returned.
+		if err := m.removeOwnedContainer(ctx, kindFirewall, PodFirewallContainerName(pod)); errors.Is(err, ErrForeignInstance) {
+			foreign = err
+		}
 	}
 	if ps != nil {
 		if ps.fwContainerID != "" {
@@ -467,6 +471,7 @@ func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podSta
 		ps.fwContainerID = ""
 		ps.fwPolicyJSON = ""
 	}
+	return foreign
 }
 
 // ApplyPodFirewall applies pod.EgressPolicy to a running Pod atomically in

@@ -1,6 +1,8 @@
 package sandbox
 
 import (
+	"github.com/EnigmaCurry/ratchet/internal/model"
+
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +30,12 @@ func (e *foreignResourceError) Is(target error) bool { return target == ErrForei
 // instance's InstanceLabel. A resource without the label (made before it, or
 // by an instance without an id) is not foreign, and nothing is when this
 // manager has no instance id.
+//
+// Limits: a workspace volume made before the label (#129) stays unlabelled
+// for good (engines cannot relabel a volume), so either instance sharing the
+// engine can still reuse or remove it. Containers are recreated, and the
+// first instance to boot a Pod labels its new containers: another instance
+// with the same Pod key is then refused until that one stops it.
 func (m *SandboxManager) foreignResource(kind, name string, labels map[string]string) error {
 	ours := m.cfg.InstanceID
 	theirs := labels[InstanceLabel]
@@ -69,6 +77,8 @@ const (
 	kindCryptHelper  = "crypt helper container"
 	kindPodNetwork   = "pod network"
 	kindPodVolume    = "workspace volume"
+
+	kindVolumeUsageHelper = "volume usage helper container"
 )
 
 // foreignNetwork is foreignContainer for the network name.
@@ -103,4 +113,21 @@ func (m *SandboxManager) removeOwnedVolume(ctx context.Context, name string) err
 		}
 	}
 	return m.docker.RemoveVolume(ctx, name)
+}
+
+// inspectPodContainer inspects pod's container by name, as the paths
+// outside ensure that act on or read from a running Pod do, and refuses one
+// labelled for another instance with its foreignResourceError (so it is
+// never exec'd into, read, limited, signalled or kept in ps.containerID).
+// Engine errors, ErrNotFound included, come back as they are.
+func (m *SandboxManager) inspectPodContainer(ctx context.Context, pod model.Pod) (*ContainerInspect, error) {
+	name := PodContainerName(pod)
+	insp, err := m.docker.InspectContainer(ctx, name)
+	if err != nil {
+		return insp, err
+	}
+	if ferr := m.foreignResource(kindPodContainer, name, insp.Config.Labels); ferr != nil {
+		return nil, ferr
+	}
+	return insp, nil
 }

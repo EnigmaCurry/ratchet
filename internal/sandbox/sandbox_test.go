@@ -225,6 +225,9 @@ type fakeDocker struct {
 	// createHook, when set, runs at the start of every container create
 	// (outside f.mu); a non-zero return fails the create with that status.
 	createHook func(name string) int
+	// requestHook, when set, sees every request first (method and path,
+	// without f.mu); a non-zero status answers it with that status.
+	requestHook func(method, path string) int
 	// versionKind is how GET /version answers: "" or "docker" as Docker
 	// Engine, "podman" as Podman's compatible API, "podman-headers" with
 	// only Podman's headers (a Docker-like body), "podman-components" with
@@ -298,6 +301,16 @@ func (f *fakeDocker) getMode(path string) string {
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	hook := f.requestHook
+	f.mu.Unlock()
+	if hook != nil {
+		if status := hook(r.Method, r.URL.Path); status != 0 {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"message":"injected engine error"}`)
+			return
+		}
+	}
 	segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(segs) == 0 {
 		http.NotFound(w, r)

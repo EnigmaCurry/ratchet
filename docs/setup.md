@@ -324,6 +324,15 @@ containers only when Quadlet manages them.
   `.env`: the dev stack, `just run` and the production install all read that
   file, so they would share one label, and cleaning one would remove the
   others' Pods and workspaces.
+  A Pod container, network or volume found under a Pod's name but labelled
+  for another instance is never reused, removed or exec'd into: the action
+  fails with an error naming it and both ids. Unlabelled ones are still
+  used. That includes every workspace volume made before the label existed:
+  volumes are never relabelled, so such a volume stays unlabelled and either
+  instance sharing the host can use or remove it. Containers are recreated,
+  and the first instance to boot a Pod labels its new containers with its
+  own id; another instance with the same Pod then gets that error until the
+  first one stops the Pod.
 
 ## Pod Preview
 

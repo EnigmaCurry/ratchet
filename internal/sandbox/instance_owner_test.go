@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -307,4 +309,272 @@ func mustFreshManager(t *testing.T, m *SandboxManager) *SandboxManager {
 		t.Fatal(err)
 	}
 	return fresh
+}
+
+// execsIn counts the execs made in the container name whose command line
+// holds substr (all of them for "").
+func execsIn(f *fakeDocker, name, substr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, ex := range f.execs {
+		if ex.container != nil && ex.container.name == name && strings.Contains(strings.Join(ex.raw.Cmd, " "), substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestCryptHelperOfOtherInstanceIsNotUnmounted (backlog #135, M1, the
+// review's probe 1): a lock (DetachEncryptedWorkspace) or ResetPodVM of a
+// Pod whose crypt helper is labelled for another instance runs no
+// "cryptmount umount" in it and never removes it; the reset fails with
+// ErrForeignInstance before tearing down anything of this Pod.
+func TestCryptHelperOfOtherInstanceIsNotUnmounted(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
+	ctx := context.Background()
+	pod := testPod("enclock")
+	pod.Encrypted = true
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}})
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	helper := PodCryptHelperName(pod)
+	f.mu.Lock()
+	f.containers[helper].labels[InstanceLabel] = "inst-b"
+	f.mu.Unlock()
+	before := execsIn(f, helper, "umount")
+
+	m.DetachEncryptedWorkspace(ctx, pod)
+	if n := execsIn(f, helper, "umount"); n != before || !f.has(helper) {
+		t.Fatalf("DetachEncryptedWorkspace: umount execs %d -> %d, helper there %v", before, n, f.has(helper))
+	}
+	err := m.ResetPodVM(ctx, pod)
+	if !errors.Is(err, ErrForeignInstance) || !strings.Contains(err.Error(), helper) {
+		t.Fatalf("ResetPodVM: err = %v, want ErrForeignInstance naming %s", err, helper)
+	}
+	if n := execsIn(f, helper, "umount"); n != before || !f.has(helper) || !f.has(PodContainerName(pod)) {
+		t.Fatalf("ResetPodVM: umount execs %d -> %d, helper there %v, Pod container there %v", before, n, f.has(helper), f.has(PodContainerName(pod)))
+	}
+}
+
+// TestPathsOutsideEnsureRefuseOtherInstancesContainer (backlog #135, S1,
+// the review's probe 2): every path that finds the running Pod container by
+// name outside ensure refuses one labelled for another instance with
+// ErrForeignInstance: nothing is exec'd in it, read from it, limited,
+// signalled or renamed, and its ID never lands in ps.containerID.
+func TestPathsOutsideEnsureRefuseOtherInstancesContainer(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
+	pod := testPod("byname")
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	name := PodContainerName(pod)
+	f.mu.Lock()
+	f.containers[name].labels[InstanceLabel] = "inst-b"
+	f.mu.Unlock()
+	fresh := mustFreshManager(t, m)
+	ps := fresh.getPodState(podKey(pod))
+	execs := execsIn(f, name, "")
+	limits := func() (int64, int64) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.containers[name].memory, f.containers[name].nanoCPUs
+	}
+	mem, cpu := limits()
+	calls := map[string]func() error{
+		"resolveRunningContainerID": func() error { _, err := fresh.resolveRunningContainerID(ctx, pod); return err },
+		"RenameBotWorkspace":        func() error { return fresh.RenameBotWorkspace(ctx, pod, "old", "new") },
+		"ApplyPodLimits": func() error {
+			p := pod
+			p.CPULimit, p.MemoryLimitMB = 0.5, 256
+			return fresh.ApplyPodLimits(ctx, p)
+		},
+		"StopPodTerminal":           func() error { _, err := fresh.StopPodTerminal(ctx, pod); return err },
+		"PodTerminalActive":         func() error { _, err := fresh.PodTerminalActive(ctx, pod); return err },
+		"KillPodPID":                func() error { return fresh.KillPodPID(ctx, pod, 42, "TERM") },
+		"ReadRawFileIfActive":       func() error { _, _, err := fresh.ReadRawFileIfActive(ctx, pod, "/workspace/x"); return err },
+		"ListPodSkillFilesIfActive": func() error { _, _, err := fresh.ListPodSkillFilesIfActive(ctx, pod, "bot"); return err },
+		"ListPodBinaries":           func() error { _, err := fresh.ListPodBinaries(ctx, pod, false); return err },
+		"PodStatus":                 func() error { _, err := fresh.PodStatus(ctx, pod); return err },
+		"PodTop":                    func() error { _, err := fresh.PodTop(ctx, pod); return err },
+	}
+	for what, call := range calls {
+		if err := call(); !errors.Is(err, ErrForeignInstance) || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: err = %v, want ErrForeignInstance naming %s", what, err, name)
+		}
+	}
+	if n := execsIn(f, name, ""); n != execs {
+		t.Errorf("execs in the other instance's container: %d -> %d", execs, n)
+	}
+	if m2, c2 := limits(); m2 != mem || c2 != cpu {
+		t.Errorf("limits of the other instance's container changed: %d/%d -> %d/%d", mem, cpu, m2, c2)
+	}
+	if ps.containerID != "" {
+		t.Errorf("ps.containerID = %q, want none", ps.containerID)
+	}
+}
+
+// TestVolumeUsageHelperOfOtherInstanceIsLeft (backlog #135, N5): a
+// volume-usage helper container labelled for another instance is neither
+// removed nor replaced; the measurement fails naming it.
+func TestVolumeUsageHelperOfOtherInstanceIsLeft(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
+	f.mu.Lock()
+	f.duHandler = func(c *fakeContainer, cmd []string) (string, string, int) { return "4\t/ratchet-volume\n", "", 0 }
+	f.mu.Unlock()
+	pod := testPod("duowner")
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	other, err := NewManager(config.Config{DockerHost: m.cfg.DockerHost, SandboxImage: m.cfg.SandboxImage, InstanceID: "inst-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := PodVolumeUsageHelperName(pod)
+	if _, err := other.docker.CreateContainer(ctx, helper, ContainerCreateConfig{Image: m.cfg.SandboxImage}); err != nil {
+		t.Fatalf("create the other instance's helper: %v", err)
+	}
+	// Measurement errors reach the caller as ErrVolumeUsageUnavailable, with
+	// the cause in the text.
+	if _, err := m.PodVolumeUsage(ctx, pod, "alice", true); !errors.Is(err, ErrVolumeUsageUnavailable) || !strings.Contains(err.Error(), `belongs to Ratchet instance "inst-b"`) {
+		t.Fatalf("PodVolumeUsage: err = %v, want the other instance's helper refused", err)
+	}
+	f.mu.Lock()
+	c := f.containers[helper]
+	f.mu.Unlock()
+	if c == nil || c.labels[InstanceLabel] != "inst-b" {
+		t.Fatalf("the other instance's helper was removed or replaced: %+v", c)
+	}
+}
+
+// TestNoInstanceIDAsksTheEngineNothingMore (backlog #135, N6): without an
+// instance id the ownership helpers make no engine call of their own (the
+// removals are bare removals), and with or without an id a steady-state
+// ensure makes exactly the same engine calls (the checks use the inspects
+// it already makes).
+func TestNoInstanceIDAsksTheEngineNothingMore(t *testing.T) {
+	ctx := context.Background()
+	record := func(f *fakeDocker) func() []string {
+		var mu sync.Mutex
+		var log []string
+		f.mu.Lock()
+		f.requestHook = func(method, path string) int {
+			mu.Lock()
+			log = append(log, method+" "+path)
+			mu.Unlock()
+			return 0
+		}
+		f.mu.Unlock()
+		return func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			out := log
+			log = nil
+			return out
+		}
+	}
+
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("noid")
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	take := record(f)
+	_ = m.foreignContainer(ctx, kindPodContainer, PodContainerName(pod))
+	_ = m.foreignNetwork(ctx, PodNetworkName(pod))
+	_ = m.removeOwnedContainer(ctx, kindVolumeUsageHelper, "ratchet-du-nothing")
+	_ = m.removeOwnedNetwork(ctx, "ratchet-net-nothing")
+	_ = m.removeOwnedVolume(ctx, "ratchet-ws-nothing")
+	got := take()
+	want := []string{"DELETE /containers/ratchet-du-nothing", "DELETE /networks/ratchet-net-nothing", "DELETE /volumes/ratchet-ws-nothing"}
+	if len(got) != len(want) {
+		t.Fatalf("engine calls without an instance id = %q, want only %q", got, want)
+	}
+	for i := range want {
+		if !strings.HasPrefix(got[i], want[i]) {
+			t.Fatalf("engine calls without an instance id = %q, want only %q", got, want)
+		}
+	}
+
+	steady := func(id string) []string {
+		mm, ff := newTestManager(t, "", func(c *config.Config) { c.InstanceID = id })
+		p := testPod("steady")
+		if err := mm.EnsurePodResources(ctx, p); err != nil {
+			t.Fatalf("boot (id %q): %v", id, err)
+		}
+		take := record(ff)
+		if err := mm.EnsurePodResources(ctx, p); err != nil {
+			t.Fatalf("steady ensure (id %q): %v", id, err)
+		}
+		return take()
+	}
+	without, with := steady(""), steady("inst-a")
+	if strings.Join(without, "\n") != strings.Join(with, "\n") {
+		t.Fatalf("steady-state ensure engine calls differ:\nwithout an id:\n%s\nwith one:\n%s", strings.Join(without, "\n"), strings.Join(with, "\n"))
+	}
+}
+
+// TestOwnershipInspectErrorFailsOpen (backlog #135, N6): when the engine
+// cannot inspect a container, the removal guard does not treat it as
+// foreign and removes it as before (the documented fail-open).
+func TestOwnershipInspectErrorFailsOpen(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
+	other, err := NewManager(config.Config{DockerHost: m.cfg.DockerHost, SandboxImage: m.cfg.SandboxImage, InstanceID: "inst-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "ratchet-du-failopen"
+	if _, err := other.docker.CreateContainer(ctx, name, ContainerCreateConfig{Image: m.cfg.SandboxImage}); err != nil {
+		t.Fatal(err)
+	}
+	// With the inspect answered, the guard refuses.
+	if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); !errors.Is(err, ErrForeignInstance) || !f.has(name) {
+		t.Fatalf("guard with a working inspect: err %v, still there %v", err, f.has(name))
+	}
+	f.mu.Lock()
+	f.requestHook = func(method, path string) int {
+		if method == http.MethodGet && path == "/containers/"+name+"/json" {
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	f.mu.Unlock()
+	if err := m.foreignContainer(ctx, kindVolumeUsageHelper, name); err != nil {
+		t.Fatalf("foreignContainer on an inspect error = %v, want nil (fail-open)", err)
+	}
+	if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); err != nil || f.has(name) {
+		t.Fatalf("removal on an inspect error: err %v, still there %v (want removed, fail-open)", err, f.has(name))
+	}
+}
+
+// TestCryptHelperHealthCheckSkipsOtherInstancesHelper (backlog #135): the
+// crypt helper health check (a root "cryptmount check" exec, run e.g. by
+// RenameBotWorkspace) never runs in a helper labelled for another instance;
+// such a helper counts as not serving this Pod.
+func TestCryptHelperHealthCheckSkipsOtherInstancesHelper(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
+	ctx := context.Background()
+	pod := testPod("enccheck")
+	pod.Encrypted = true
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{pod.ID: bytes.Repeat([]byte{0xab}, 32)}})
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	helper := PodCryptHelperName(pod)
+	f.mu.Lock()
+	f.containers[helper].labels[InstanceLabel] = "inst-b"
+	f.mu.Unlock()
+	before := execsIn(f, helper, "check")
+	if err := m.RenameBotWorkspace(ctx, pod, "old", "new"); err != nil {
+		t.Fatalf("RenameBotWorkspace: %v", err)
+	}
+	if n := execsIn(f, helper, "check"); n != before {
+		t.Fatalf("cryptmount check execs in the other instance's helper: %d -> %d", before, n)
+	}
 }
