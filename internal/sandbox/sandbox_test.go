@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -107,6 +108,10 @@ type fakeDocker struct {
 	executable map[string]bool
 
 	bootstrapRan map[string]bool
+	// bootstrapRuns counts bootstrap.sh runs; bootstrapExit, when set, is
+	// the exit code of the user's bootstrap.sh (stage C).
+	bootstrapRuns int
+	bootstrapExit int
 
 	sevenzOutput  []byte
 	sevenzMissing bool
@@ -1562,9 +1567,27 @@ func (f *fakeDocker) runBootstrapScript() (string, string, int) {
 				f.bootstrapRan[strings.TrimPrefix(name, "ratchet-pod-")] = true
 			}
 		}
+		f.bootstrapRuns++
+		if f.bootstrapExit != 0 {
+			return "", "bootstrap.sh: failing on purpose", f.bootstrapExit
+		}
 		return f.fs["/workspace/etc/bootstrap.sh"], "", 0
 	}
 	return "", "", 0
+}
+
+// runBootstrapFingerprint answers bootstrapFingerprintScript from the fake
+// fs: bootstrap.sh's length and a hash of its content, or "none".
+func (f *fakeDocker) runBootstrapFingerprint() (string, string, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	body, ok := f.fs["/workspace/etc/bootstrap.sh"]
+	if !ok {
+		return "none\n", "", 0
+	}
+	h := fnv.New64a()
+	_, _ = io.WriteString(h, body)
+	return fmt.Sprintf("%d %x %v\n", len(body), h.Sum64(), f.executable["/workspace/etc/bootstrap.sh"]), "", 0
 }
 
 var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
@@ -1579,6 +1602,9 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	}
 	if strings.Contains(script, "# ratchet-bootstrap-script") {
 		return f.runBootstrapScript()
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-fingerprint") {
+		return f.runBootstrapFingerprint()
 	}
 	if strings.Contains(script, "# ratchet-procfile") && len(cmd) >= 7 {
 		return f.runProcFile(cmd[4], cmd[5], cmd[6])

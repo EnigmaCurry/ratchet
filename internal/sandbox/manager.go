@@ -70,6 +70,15 @@ type SandboxManager struct {
 	mu   sync.Mutex
 	pods map[string]*podState
 
+	// bootExecs maps a container ID to the exec ID of its bootstrap.sh run
+	// (bootstrap's stage C) whose wait ended before the exec did (the
+	// caller's ctx ended, the attach broke): bootstrap never starts another
+	// while that one still runs (backlog #126). In memory only: after a
+	// control-plane restart a bootstrap.sh still running is not known, and
+	// a later bootstrap of that container may start beside it.
+	bootExecMu sync.Mutex
+	bootExecs  map[string]string
+
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
 
@@ -259,10 +268,14 @@ type podState struct {
 	// shaderSlot is a one-slot semaphore serializing shader renders
 	// (RenderShaderPage) per Pod, so a waiter can give up when its ctx ends.
 	// Created by getPodState; never held while waiting for ps.mu.
-	shaderSlot    chan struct{}
-	cdpPort       int
-	pod           model.Pod
-	containerID   string
+	shaderSlot  chan struct{}
+	cdpPort     int
+	pod         model.Pod
+	containerID string
+	// bootPending is set when bootstrap failed on a fresh boot of
+	// containerID (backlog #126), which is kept running so the bot can
+	// still fix /workspace/etc/bootstrap.sh; see resumePendingBootLocked.
+	bootPending   *pendingBoot
 	fwContainerID string
 	fwPolicyJSON  string
 	activeTurns   int
@@ -351,6 +364,14 @@ func (ps *podState) abortHolders() (done func()) {
 			ps.abortCtx, ps.abortCancel = nil, nil
 		}
 	}
+}
+
+// tearingDown reports whether a teardown is aborting the Pod's ps.mu
+// holders (abortHolders).
+func (ps *podState) tearingDown() bool {
+	ps.abortMu.Lock()
+	defer ps.abortMu.Unlock()
+	return ps.aborting > 0
 }
 
 // procCPUSample is one per-process cumulative CPU observation.
@@ -645,7 +666,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
 				if insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 					m.recordRunningPod(pod)
-					return insp.ID, nil
+					return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 				}
 				m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 			}
@@ -656,7 +677,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
-				return insp.ID, nil
+				return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
 			m.removePodContainersLocked(ctx, ps, pod, insp.ID)
 		}
@@ -686,12 +707,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				}
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
-				return insp.ID, true, nil
+				return insp.ID, true, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
 			if ps.containerID != "" {
 				cid, ok, rerr := tryReuse(ps.containerID)
 				if rerr != nil {
-					return "", rerr
+					return cid, rerr
 				}
 				if ok {
 					return cid, nil
@@ -702,7 +723,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			}
 			cid, ok, rerr := tryReuse(cname)
 			if rerr != nil {
-				return "", rerr
+				return cid, rerr
 			}
 			if ok {
 				return cid, nil
@@ -845,21 +866,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
-	// 6. Bootstrap the workspace on a fresh boot.
-	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
-		return cid, err
-	}
-	// Start the Pod's autostart services (services.go) in the background.
-	m.services().noteBoot(pod, cid)
-
-	// 7. Replay any queued bot workspace renames onto the freshly-booted volume.
-	if len(ps.pendingBotRenames) > 0 {
-		for _, r := range ps.pendingBotRenames {
-			_ = m.renameBotWorkspaceLocked(ctx, cid, r[0], r[1])
-		}
-		ps.pendingBotRenames = nil
-	}
-	// Publish a fresh container status so the Web UI reflects the boot immediately.
+	// 6. Bootstrap the workspace on a fresh boot, then 7. finish it.
 	bootSt := model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
@@ -873,8 +880,178 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		MemoryLimitBytes: uint64(memBytes),
 	}
 	m.applyLockMeta(pod, &bootSt)
-	m.fireVMStatus(bootSt)
+	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
+		m.failBootLocked(ctx, ps, cid, bootSt, nil, err)
+		return cid, err
+	}
+	m.finishBootLocked(ctx, ps, pod, cid, bootSt)
 	return cid, nil
+}
+
+// pendingBoot is a fresh boot whose bootstrap failed (podState.bootPending).
+type pendingBoot struct {
+	cid string
+	// fingerprint is bootstrapScriptFingerprint after the failed run.
+	fingerprint string
+	// interrupted: the run's outcome is unknown (not a bootstrapExitError:
+	// the caller's ctx ended, the engine or the attach failed, or the
+	// previous bootstrap.sh still runs or its state is unknown), so it is
+	// retried even with bootstrap.sh unchanged; a recorded stage C exec
+	// that has since exited 0 then finishes the boot without a re-run.
+	interrupted bool
+	// failures counts failed re-runs; retryAt is when the next may start
+	// (bootstrapRetryDelay), whatever bootstrap.sh does meanwhile.
+	failures int
+	retryAt  time.Time
+	status   model.PodVMStatus
+	err      string
+}
+
+// bootstrapRetryBase and bootstrapRetryMax bound re-runs of a pending boot:
+// after the nth failed re-run the next waits base<<(n-1), at most max.
+// Variables so tests can shorten them.
+var (
+	bootstrapRetryBase = 30 * time.Second
+	bootstrapRetryMax  = 10 * time.Minute
+)
+
+// bootstrapRetryDelay is the wait after the nth failed re-run (n >= 1).
+func bootstrapRetryDelay(n int) time.Duration {
+	d := bootstrapRetryBase
+	for i := 1; i < n && d < bootstrapRetryMax; i++ {
+		d *= 2
+	}
+	return min(d, bootstrapRetryMax)
+}
+
+// bootPendingError is the bootstrap error of a pending boot of cid, or "";
+// running-container statuses carry it while the boot is pending. Caller
+// holds ps.mu.
+func (ps *podState) bootPendingError(cid string) string {
+	if ps.bootPending != nil && ps.bootPending.cid == cid {
+		return ps.bootPending.err
+	}
+	return ""
+}
+
+// failBootLocked records that bootstrap failed on cid (backlog #126): on its
+// fresh boot (prev nil) or on a re-run of a pending boot (prev). The
+// container keeps running, so the Pod's files stay reachable and the bot
+// can fix /workspace/etc/bootstrap.sh, but the boot is not finished: no
+// autostart services, no replayed bot renames. The error goes to the caller
+// and into the Pod's VM status; resumePendingBootLocked re-runs bootstrap
+// once bootstrap.sh changes (or the run was interrupted), at most as often
+// as bootstrapRetryDelay allows. Caller holds ps.mu.
+func (m *SandboxManager) failBootLocked(ctx context.Context, ps *podState, cid string, st model.PodVMStatus, prev *pendingBoot, err error) {
+	pb := &pendingBoot{
+		cid:         cid,
+		interrupted: ctx.Err() != nil || !definiteBootFailure(err),
+		status:      st,
+		err:         err.Error(),
+	}
+	// A ctx that ended must not record "" (which never matches), so the
+	// fingerprint is read on a ctx of its own; but not when a teardown
+	// aborted the run: the container is about to go, and the teardown is
+	// waiting for ps.mu.
+	if ctx.Err() == nil || !ps.tearingDown() {
+		pb.fingerprint = m.bootstrapScriptFingerprint(context.WithoutCancel(ctx), cid)
+	}
+	if prev != nil {
+		pb.failures = prev.failures + 1
+		pb.retryAt = time.Now().Add(bootstrapRetryDelay(pb.failures))
+	}
+	ps.bootPending = pb
+	st.Error = pb.err
+	m.fireVMStatus(st)
+}
+
+// finishBootLocked completes a fresh boot of cid after bootstrap: it queues
+// the Pod's autostart services (services.go), replays queued bot workspace
+// renames onto the volume and publishes the container's status. Caller
+// holds ps.mu.
+func (m *SandboxManager) finishBootLocked(ctx context.Context, ps *podState, pod model.Pod, cid string, st model.PodVMStatus) {
+	ps.bootPending = nil
+	m.services().noteBoot(pod, cid)
+	if len(ps.pendingBotRenames) > 0 {
+		for _, r := range ps.pendingBotRenames {
+			_ = m.renameBotWorkspaceLocked(ctx, cid, r[0], r[1])
+		}
+		ps.pendingBotRenames = nil
+	}
+	st.ActiveTurns = ps.activeTurns
+	m.fireVMStatus(st)
+}
+
+// resumePendingBootLocked is called when ensure reuses the running
+// container cid. If bootstrap failed on it (failBootLocked) and
+// /workspace/etc/bootstrap.sh's content has changed since (or is gone), or
+// that run was interrupted, bootstrap runs again: on success the boot is
+// finished (services, renames); on failure its error is returned again.
+// While bootstrap.sh is unchanged nothing is re-run (a bootstrap.sh that
+// hangs until bootstrapScriptTimeout would hold ps.mu on every call) and
+// the container is used as it is. After a failed re-run the next waits
+// bootstrapRetryDelay: until then nothing re-runs and the container is used
+// as it is too (the bot must be able to fix bootstrap.sh through Files or
+// the terminal), the error staying in the Pod's status. Caller holds ps.mu.
+func (m *SandboxManager) resumePendingBootLocked(ctx context.Context, ps *podState, pod model.Pod, cid string) error {
+	pb := ps.bootPending
+	if pb == nil {
+		return nil
+	}
+	if pb.cid != cid {
+		ps.bootPending = nil
+		return nil
+	}
+	if time.Now().Before(pb.retryAt) {
+		return nil
+	}
+	if !pb.interrupted && m.bootstrapScriptFingerprint(ctx, cid) == pb.fingerprint {
+		return nil
+	}
+	if m.prevBootstrapSucceeded(ctx, cid) {
+		m.finishBootLocked(ctx, ps, pod, cid, pb.status)
+		return nil
+	}
+	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
+		m.failBootLocked(ctx, ps, cid, pb.status, pb, err)
+		return err
+	}
+	m.finishBootLocked(ctx, ps, pod, cid, pb.status)
+	return nil
+}
+
+// bootstrapFingerprintScript prints /workspace/etc/bootstrap.sh's size,
+// whether it is executable and a SHA-256 of its first MiB (following a
+// symlink; never opening anything but a regular file), or "none", "other"
+// or "unreadable". Metadata alone (a touch, an editor saving the same
+// bytes) never changes it.
+const bootstrapFingerprintScript = `# ratchet-bootstrap-fingerprint
+f=/workspace/etc/bootstrap.sh
+if [ -f "$f" ]; then
+  [ -r "$f" ] || { echo unreadable; exit 0; }
+  x=-; [ -x "$f" ] && x=x
+  t=; command -v timeout >/dev/null && t="timeout -s KILL 5"
+  s=$(stat -L -c %s "$f") && h=$($t head -c 1048576 "$f" | sha256sum) && echo "$s $x ${h%% *}" || echo unreadable
+elif [ -e "$f" ] || [ -L "$f" ]; then echo other
+else echo none; fi`
+
+// bootstrapFingerprintTimeout bounds bootstrapScriptFingerprint's exec.
+const bootstrapFingerprintTimeout = 10 * time.Second
+
+// bootstrapScriptFingerprint identifies the current bootstrap.sh in cid, or
+// returns "" if it cannot be read (which never equals a recorded one, so a
+// pending boot is then retried).
+func (m *SandboxManager) bootstrapScriptFingerprint(ctx context.Context, cid string) string {
+	ec := userShellExec(bootstrapFingerprintScript)
+	ec.AttachStdout = true
+	fctx, cancel := context.WithTimeout(ctx, bootstrapFingerprintTimeout)
+	defer cancel()
+	stdout, _, code, err := m.execInContainer(fctx, cid, ec, false)
+	if err != nil || code != 0 || checkRootExec(ec, []byte(stdout), "bootstrap fingerprint") != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(stdout, "\n")
+	return strings.TrimSpace(line)
 }
 
 // isEncryptedMounted reports whether /workspace in containerID is a gocryptfs
@@ -1015,6 +1192,9 @@ var loginProfileScript = `if ! { [ -e "$HOME/.bash_profile" ] || [ -L "$HOME/.ba
 	`chmod 0644 "$HOME/.profile" 2>/dev/null ; true; fi`
 
 func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encrypted bool) error {
+	if err := m.checkPrevBootstrap(ctx, containerID); err != nil {
+		return err
+	}
 	if !encrypted {
 		// Stage A — hardened root volume ownership fixup.
 		ec := rootShellExec(ownershipScript)
@@ -1024,10 +1204,10 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 			return err
 		}
 		if code != 0 {
-			return fmt.Errorf("workspace ownership fixup failed (exit %d): %s%s", code, stdout, stderr)
+			return &bootstrapExitError{fmt.Errorf("workspace ownership fixup failed (exit %d): %s%s", code, stdout, stderr)}
 		}
 		if err := checkRootExec(ec, []byte(stdout), "workspace ownership fixup"); err != nil {
-			return err
+			return &bootstrapExitError{err}
 		}
 	}
 
@@ -1045,10 +1225,10 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout, stderr)
+		return &bootstrapExitError{fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout, stderr)}
 	}
 	if err := checkRootExec(ec, []byte(stdout), "bootstrap"); err != nil {
-		return err
+		return &bootstrapExitError{err}
 	}
 
 	// Stage C — the user's own /workspace/etc/bootstrap.sh, with the Pod's
@@ -1073,11 +1253,104 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	so, se := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
 	code, err = m.docker.StartExecStream(bctx, execID, nil, so, se)
 	if err != nil {
+		// bootstrap.sh may still be running: only timeout ends it.
+		m.bootExecMu.Lock()
+		if m.bootExecs == nil {
+			m.bootExecs = map[string]string{}
+		}
+		m.bootExecs[containerID] = execID
+		m.bootExecMu.Unlock()
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("bootstrap failed (exit %d): %s%s", code, so.buf, se.buf)
+		return &bootstrapExitError{fmt.Errorf("bootstrap failed (exit %d): %s%s", code, so.buf, se.buf)}
 	}
+	return nil
+}
+
+// bootstrapExitError is a definite bootstrap failure: a stage that ran to an
+// exit code (or failed its sentinel check). Every other bootstrap error (the
+// engine failed, the attach broke, the ctx ended, the previous run's state
+// is unknown) leaves the outcome unknown: failBootLocked marks such a boot
+// interrupted, so it is retried after the backoff with bootstrap.sh
+// unchanged.
+type bootstrapExitError struct{ err error }
+
+func (e *bootstrapExitError) Error() string { return e.err.Error() }
+func (e *bootstrapExitError) Unwrap() error { return e.err }
+
+// definiteBootFailure reports whether err is a bootstrapExitError.
+func definiteBootFailure(err error) bool {
+	var ee *bootstrapExitError
+	return errors.As(err, &ee)
+}
+
+// forgetBootExecs drops the bootExecs entries of the containers in ids
+// (removePodContainersLocked: they are gone).
+func (m *SandboxManager) forgetBootExecs(ids map[string]bool) {
+	m.bootExecMu.Lock()
+	defer m.bootExecMu.Unlock()
+	for id := range ids {
+		delete(m.bootExecs, id)
+	}
+}
+
+// prevBootstrapSucceeded reports whether the stage C exec recorded in
+// bootExecs for containerID has since finished with exit code 0: its
+// bootstrap then succeeded after all (its wait only ended early), and the
+// entry is dropped. Any doubt (no entry, still running, another exit code,
+// an engine error) is false.
+func (m *SandboxManager) prevBootstrapSucceeded(ctx context.Context, containerID string) bool {
+	m.bootExecMu.Lock()
+	execID := m.bootExecs[containerID]
+	m.bootExecMu.Unlock()
+	if execID == "" {
+		return false
+	}
+	ictx, cancel := context.WithTimeout(ctx, bootstrapFingerprintTimeout)
+	defer cancel()
+	insp, err := m.docker.InspectExec(ictx, execID)
+	if err != nil || insp.Running || insp.ExitCode != 0 {
+		return false
+	}
+	m.bootExecMu.Lock()
+	if m.bootExecs[containerID] == execID {
+		delete(m.bootExecs, containerID)
+	}
+	m.bootExecMu.Unlock()
+	return true
+}
+
+// errBootstrapStillRunning: bootstrap.sh from an earlier bootstrap of the
+// container (whose wait ended early) is still running.
+var errBootstrapStillRunning = errors.New("a previous /workspace/etc/bootstrap.sh is still running in the Pod; not starting another")
+
+// checkPrevBootstrap returns errBootstrapStillRunning while the stage C
+// exec recorded in bootExecs for containerID still runs, so two
+// bootstrap.sh never run at once (backlog #126). It asks the engine
+// (InspectExec), which the bot cannot influence; a finished or unknown
+// exec is forgotten.
+func (m *SandboxManager) checkPrevBootstrap(ctx context.Context, containerID string) error {
+	m.bootExecMu.Lock()
+	execID := m.bootExecs[containerID]
+	m.bootExecMu.Unlock()
+	if execID == "" {
+		return nil
+	}
+	ictx, cancel := context.WithTimeout(ctx, bootstrapFingerprintTimeout)
+	defer cancel()
+	insp, err := m.docker.InspectExec(ictx, execID)
+	switch {
+	case err != nil && !errors.Is(err, ErrNotFound):
+		return fmt.Errorf("bootstrap: cannot tell whether the previous bootstrap.sh still runs: %w", err)
+	case err == nil && insp.Running:
+		return fmt.Errorf("bootstrap failed: %w", errBootstrapStillRunning)
+	}
+	m.bootExecMu.Lock()
+	if m.bootExecs[containerID] == execID {
+		delete(m.bootExecs, containerID)
+	}
+	m.bootExecMu.Unlock()
 	return nil
 }
 
@@ -2413,8 +2686,26 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
 	}
 
-	if err := m.bootstrap(ctx, containerID, pod.Encrypted); err != nil {
+	// Re-bootstrap under ps.mu, so a boot still pending on this container
+	// (failBootLocked) is finished by a successful run, or keeps the new
+	// error, as resumePendingBootLocked would.
+	lctx, unlock = ps.lock(ctx)
+	defer unlock()
+	if err := lctx.Err(); err != nil {
 		return err
+	}
+	pb := ps.bootPending
+	if pb != nil && pb.cid != containerID {
+		pb = nil
+	}
+	if err := m.bootstrap(lctx, containerID, pod.Encrypted); err != nil {
+		if pb != nil {
+			m.failBootLocked(lctx, ps, containerID, pb.status, pb, err)
+		}
+		return err
+	}
+	if pb != nil {
+		m.finishBootLocked(lctx, ps, pod, containerID, pb.status)
 	}
 	return nil
 }
@@ -3170,6 +3461,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 		st.State = "idle_grace"
 	}
 	st.IdleSince = ps.idleSince
+	st.Error = ps.bootPendingError(st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st
 }
@@ -3577,6 +3869,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 		st.State = "idle_grace"
 	}
 	st.IdleSince = ps.idleSince
+	st.Error = ps.bootPendingError(st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st, nil
 }

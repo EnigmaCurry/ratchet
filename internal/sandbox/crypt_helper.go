@@ -289,6 +289,9 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 	seen := map[string]bool{}
 	if ps != nil {
 		ids = append(ids, ps.containerID)
+		if ps.bootPending != nil {
+			ids = append(ids, ps.bootPending.cid)
+		}
 	}
 	for _, id := range ids {
 		if id == "" || seen[id] {
@@ -297,6 +300,7 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 		seen[id] = true
 		_ = m.docker.RemoveContainer(ctx, id, true)
 	}
+	m.forgetBootExecs(seen)
 	return m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
 }
 
