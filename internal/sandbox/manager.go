@@ -1068,6 +1068,15 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 // exec() and _.source templates would run the bot's code under ps.mu;
 // reshim needs only what is installed in MISE_DATA_DIR, not the config.
 // Its working directory is /, so no project config is read either.
+//
+// Accepted residual (backlog #121, L3): reshim still runs the bot's own
+// asdf and vfox plugin scripts in MISE_DATA_DIR (an asdf plugin's
+// bin/list-bin-paths, per installed version) when their result is not in
+// ~/.cache/mise, which the bot can delete. That is at most 20 s of the
+// bot's own code, as the bot, under ps.mu, per boot, bounded by the
+// timeout -s KILL, small next to stage C's bootstrap.sh. Rejected:
+// MISE_DISABLE_BACKENDS=asdf,vfox, because reshim then deletes those
+// tools' shims on every boot.
 var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
 	"mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 	"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
