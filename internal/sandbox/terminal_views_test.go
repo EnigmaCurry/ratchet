@@ -143,6 +143,10 @@ func TestTerminalViewScriptContents(t *testing.T) {
 			`VIEW="v-$RATCHET_TERM_VIEW"`,
 			`set-option -gw aggressive-resize on`,
 			`set-option -gw window-size latest`,
+			// A compact status line for narrow tiles, unless the user has a tmux config.
+			`if [ ! -e "$HOME/.tmux.conf" ] && [ ! -e "$HOME/.config/tmux/tmux.conf" ]; then`,
+			`set-option -g status-left ''`,
+			`set-option -g status-right '#{?#{e|<:#{client_width},50},,%H:%M}'`,
 			`new-session -d -t '=main' -s "$VIEW" -x 100 -y 40`,
 			`new-window -t "=$VIEW:" -c /workspace`,
 			`select-window -t "=$VIEW:$MAINWIN"`,

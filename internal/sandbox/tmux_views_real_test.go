@@ -980,3 +980,45 @@ func TestTerminalViewsRealTmuxConcurrentCreates(t *testing.T) {
 		}
 	}
 }
+
+// A terminal tile's tmux gets a compact status line: no session name on the
+// left and only the time on the right (none under 50 columns), so a narrow
+// tile shows its window list. A user's own tmux config is left alone.
+func TestTerminalViewsRealTmuxCompactStatus(t *testing.T) {
+	b := newTmuxBox(t)
+	b.setup(true, "terminal-2-abcde", "")
+	if o := b.tmux(`show-options -gv status-left`); o != "" {
+		t.Fatalf("status-left = %q, want empty", o)
+	}
+	if o := b.tmux(`show-options -gv status-right`); o != "#{?#{e|<:#{client_width},50},,%H:%M}" {
+		t.Fatalf("status-right = %q", o)
+	}
+	// What a 40-column tile shows on its status line, drawn by a real client
+	// (attached inside an outer tmux of that size).
+	render := func(cols int) string {
+		b.t.Helper()
+		b.mustSh(`tmux -L outer kill-server 2>/dev/null; tmux -L outer new-session -d -x ` + strconv.Itoa(cols) + ` -y 6 "tmux -S ` + webTermTmuxSocket + ` attach-session -t =v-terminal-2-abcde"; sleep 1`)
+		out := b.mustSh(`tmux -L outer capture-pane -p -t =0: | tail -n 1; tmux -L outer kill-server`)
+		return out
+	}
+	line := render(40)
+	t.Logf("40 columns: %q", line)
+	if strings.Contains(line, "v-termina") || !strings.HasPrefix(line, "0:") {
+		t.Fatalf("40-column status line = %q, want the window list first and no session name", line)
+	}
+	if regexp.MustCompile(`\d\d:\d\d`).MatchString(line) {
+		t.Fatalf("40-column status line = %q, want no clock under 50 columns", line)
+	}
+	line = render(80)
+	t.Logf("80 columns: %q", line)
+	if !regexp.MustCompile(`\d\d:\d\d$`).MatchString(line) || strings.Contains(line, "-") {
+		t.Fatalf("80-column status line = %q, want the window list and the time alone", line)
+	}
+
+	// With a tmux.conf of the user's own, a fresh server keeps their status.
+	b.mustSh(`tmux -S ` + webTermTmuxSocket + ` kill-server; printf 'set -g status-left "[mine] "\n' > /workspace/home/.tmux.conf`)
+	b.setup(true, "terminal-2-abcde", "")
+	if o := b.tmux(`show-options -gv status-left`); o != "[mine]" { // mustSh trims the trailing space
+		t.Fatalf("status-left with a user tmux.conf = %q, want theirs", o)
+	}
+}

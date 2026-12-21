@@ -94,6 +94,21 @@ esac
 VIEW="v-$` + terminalViewEnv + `"
 `
 
+// terminalStatusScript gives the Pod's tmux a compact status line, for
+// terminal tiles that are often 30-60 columns wide. tmux's defaults spend
+// them on "[v-terminal-2-xxxxx] " (the view session's name, which means
+// nothing to the user) on the left and '"hostname" HH:MM DD-Mon-YY' on the
+// right, which squeezes the window list out of a narrow tile. Here the left
+// is empty, so the window list comes first, and the right is the time alone,
+// dropped below 50 columns. It is set at every view attach, so a Pod whose
+// tmux was started before keeps it too, but only when the user has no tmux
+// config of their own (HOME is /workspace/home): theirs is read when the
+// server starts and is never overridden.
+const terminalStatusScript = `if [ ! -e "$HOME/.tmux.conf" ] && [ ! -e "$HOME/.config/tmux/tmux.conf" ]; then
+  tmux -S "$SOCK" set-option -g status-left '' \; set-option -g status-left-length 0 \; set-option -g status-right '#{?#{e|<:#{client_width},50},,%H:%M}' \; set-option -g status-right-length 8 >/dev/null 2>&1 || true
+fi
+`
+
 // legacyTerminalScript is the script for clients that name no view: they
 // attach straight to main (and so mirror each other), exactly as before views.
 func legacyTerminalScript(start bool, rows, cols int) string {
@@ -208,7 +223,7 @@ fi
 	}
 	b.WriteString(`tmux -S "$SOCK" set-option -gw aggressive-resize on >/dev/null 2>&1 || true
 tmux -S "$SOCK" set-option -gw window-size latest >/dev/null 2>&1 || true
-MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+` + terminalStatusScript + `MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
 if [ -z "$MAINGROUP" ]; then
   # main was made by a client without views, so it has no group. Grouping
   # with it directly would name the group "main" and join a stale group of
