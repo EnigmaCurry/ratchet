@@ -1862,6 +1862,13 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   overflow: hidden;
 }
 .turn-live-box.compacting { border-left-color: rgba(57, 197, 207, 0.55); }
+.turn-live-cmds {
+  max-height: 164px;
+  overflow-y: auto;
+}
+.turn-live-cmds .turn-live-status + .turn-live-status {
+  border-top: 1px solid rgba(255, 255, 255, 0.04);
+}
 .turn-live-status {
   width: 100%;
   display: flex;
@@ -1891,6 +1898,18 @@ button.turn-live-status:hover {
   background: var(--purple);
   animation: pulse 1.3s infinite;
 }
+.turn-live-check {
+  flex: 0 0 auto;
+  width: 10px;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  color: rgba(74, 222, 128, 0.85);
+}
+.turn-live-status.failed .turn-live-check {
+  color: #f87171;
+}
 .turn-live-status.running .turn-live-dot {
   background: var(--accent);
 }
@@ -1904,6 +1923,15 @@ button.turn-live-status:hover {
 }
 .turn-live-status.running .turn-live-verb {
   color: var(--accent);
+}
+.turn-live-status.done .turn-live-verb {
+  color: rgba(74, 222, 128, 0.85);
+}
+.turn-live-status.done .turn-live-cmd {
+  color: var(--text-dim);
+}
+.turn-live-status.failed .turn-live-verb {
+  color: #f87171;
 }
 .turn-live-status.compacting .turn-live-verb {
   color: var(--cyan);

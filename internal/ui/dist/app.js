@@ -1362,6 +1362,7 @@ function applyBotState(botId, nextState, nextActivity, nextSeq) {
 // only writes a final reply after it has resumed from waiting_input, so a
 // stored waiting_input is stale by then.
 function settleBotToSleeping(botId) {
+  if (typeof clearLiveCmdGroup === "function") clearLiveCmdGroup(botId);
   const prev = state.botStates.get(botId);
   if (!prev) return;
   const busy = prev.state === "thinking" || prev.state === "running_tool" || prev.state === "waiting_input";
@@ -6867,6 +6868,152 @@ function detectToolFailure(toolName, resultText) {
   return null;
 }
 
+// Rapid tool calls in an in-flight turn stack inside .turn-live-box instead of
+// flashing in and out one by one, then disappear together as a group 2.5s after
+// the last command in the burst finishes (or immediately once final prose begins
+// streaming or the turn settles).
+const LIVE_CMD_GROUP_HOLD_MS = 2500;
+const liveCmdGroups = new Map();
+
+let liveCmdClock = null;
+function setLiveCmdClock(fn) {
+  liveCmdClock = typeof fn === "function" ? fn : null;
+}
+
+function liveCmdNow() {
+  return liveCmdClock ? liveCmdClock() : Date.now();
+}
+
+function cancelLiveCmdGroupTimer(g) {
+  if (g && g.timerId != null) {
+    if (typeof clearTimeout === "function") clearTimeout(g.timerId);
+    g.timerId = null;
+  }
+}
+
+function clearLiveCmdGroup(botId) {
+  if (!botId) return;
+  const g = liveCmdGroups.get(botId);
+  if (g) {
+    cancelLiveCmdGroupTimer(g);
+    liveCmdGroups.delete(botId);
+  }
+}
+
+function scheduleLiveCmdGroupExpiry(botId, g, delayMs) {
+  cancelLiveCmdGroupTimer(g);
+  if (!botId || typeof setTimeout !== "function") return;
+  const timer = setTimeout(() => {
+    g.timerId = null;
+    if (liveCmdGroups.get(botId) !== g) return;
+    if (g.expiresAt > 0 && liveCmdNow() >= g.expiresAt) {
+      g.startIndex = g.lastCount;
+      g.expiresAt = 0;
+      g.fallbackActivity = "";
+      if (typeof findBot === "function" && typeof findPodForBot === "function" && typeof updateThreadTimeline === "function") {
+        const bot = findBot(botId);
+        const pod = bot ? findPodForBot(botId) : null;
+        if (bot) updateThreadTimeline(bot, pod);
+      }
+    }
+  }, Math.max(10, delayMs));
+  if (timer && typeof timer.unref === "function") timer.unref();
+  g.timerId = timer;
+}
+
+function resolveLiveCmdStack(cfg, toolEntries) {
+  // Settled historical turns render before the live streaming tail in multi-turn
+  // threads; never touch the active turn's liveCmdGroups state for them.
+  if (!cfg.inFlight) {
+    return { entries: [], fallbackActivity: "" };
+  }
+  const key = cfg.botId || cfg.turnKey || "";
+  if (cfg.hasContent) {
+    clearLiveCmdGroup(key);
+    return { entries: [], fallbackActivity: "" };
+  }
+  const now = liveCmdNow();
+  let g = key ? liveCmdGroups.get(key) : null;
+  if (g && g.turnKey !== cfg.turnKey) {
+    const sameTurnUpgrade =
+      String(g.turnKey || "").startsWith("stream-") && String(cfg.turnKey || "").startsWith("act-");
+    if (!sameTurnUpgrade || toolEntries.length < g.lastCount) {
+      cancelLiveCmdGroupTimer(g);
+      g = null;
+    } else {
+      g.turnKey = cfg.turnKey;
+    }
+  }
+  if (!g) {
+    g = {
+      turnKey: cfg.turnKey || "",
+      startIndex: 0,
+      lastCount: 0,
+      wasRunning: false,
+      expiresAt: 0,
+      fallbackActivity: "",
+      timerId: null,
+    };
+    if (key) liveCmdGroups.set(key, g);
+  }
+  if (toolEntries.length < g.startIndex) {
+    g.startIndex = 0;
+    g.lastCount = 0;
+  }
+  if (g.expiresAt > 0 && now >= g.expiresAt) {
+    g.startIndex = g.lastCount;
+    g.expiresAt = 0;
+    g.fallbackActivity = "";
+    cancelLiveCmdGroupTimer(g);
+  }
+
+  const visibleEntries = toolEntries.slice(g.startIndex);
+  const hasEntryRunning = visibleEntries.some((e) => e.status === "running");
+  const preStepRunning =
+    toolEntries.length === 0 && cfg.botState === "running_tool" && Boolean(cfg.currentActivity);
+  const anyRunning = hasEntryRunning || preStepRunning;
+  const gainedCompletedEntries = toolEntries.length > g.lastCount && !anyRunning;
+
+  if (preStepRunning) g.fallbackActivity = cfg.currentActivity;
+  if (toolEntries.length > 0) g.fallbackActivity = "";
+
+  if (anyRunning) {
+    g.wasRunning = true;
+    g.expiresAt = 0;
+    cancelLiveCmdGroupTimer(g);
+  } else if ((g.wasRunning || gainedCompletedEntries) && (visibleEntries.length > 0 || g.fallbackActivity)) {
+    g.wasRunning = false;
+    g.expiresAt = now + LIVE_CMD_GROUP_HOLD_MS;
+    if (cfg.botId) scheduleLiveCmdGroupExpiry(cfg.botId, g, LIVE_CMD_GROUP_HOLD_MS);
+  }
+  g.lastCount = toolEntries.length;
+
+  if (anyRunning || (g.expiresAt > 0 && now < g.expiresAt)) {
+    return { entries: visibleEntries, fallbackActivity: visibleEntries.length ? "" : g.fallbackActivity };
+  }
+  return { entries: [], fallbackActivity: "" };
+}
+
+function renderLiveCmdRowHTML(entry, actKey, legacyActKey) {
+  const iconAndSummary = esc(toolIcon(entry.toolName) + " " + entry.summary);
+  let stateCls = "done";
+  let marker = `<span class="turn-live-check" aria-hidden="true">✓</span>`;
+  let verb = "Done";
+  if (entry.status === "running") {
+    stateCls = "running";
+    marker = `<span class="turn-live-dot"></span>`;
+    verb = "Running";
+  } else if (entry.status === "failed") {
+    stateCls = "failed";
+    marker = `<span class="turn-live-check" aria-hidden="true">✕</span>`;
+    verb = (entry.failure && entry.failure.badge) || "Failed";
+  }
+  if (actKey) {
+    return `<button type="button" class="turn-live-status ${stateCls}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""} title="Click to inspect tool steps">${marker}<span class="turn-live-verb">${esc(verb)}</span><span class="turn-live-cmd mono">${iconAndSummary}</span></button>`;
+  }
+  return `<div class="turn-live-status ${stateCls}">${marker}<span class="turn-live-verb">${esc(verb)}</span><span class="turn-live-cmd mono">${iconAndSummary}</span></div>`;
+}
+
 // Renders a single compact one-line turn header combining datetime, Thinking
 // expander, and Steps expander (plus collapsible drawers and a calm
 // non-jittering live progress box while the bot is working).
@@ -6945,28 +7092,23 @@ function renderTurnHeaderAndDrawers(cfg) {
 
   // Calm live progress window shown while the bot is thinking or executing tools
   // before streaming final prose, so the user sees live thoughts and active tool
-  // commands without having to expand a drawer first.
+  // commands without having to expand a drawer first. Rapid tool calls stack up
+  // in .turn-live-cmds and dismiss together 2.5s after the last one finishes.
   let liveBox = "";
+  const liveStack = resolveLiveCmdStack(cfg, toolEntries);
   if (cfg.inFlight && !cfg.hasContent && !thoughtOpen) {
-    let runningEntry = null;
-    for (let i = toolEntries.length - 1; i >= 0; i--) {
-      if (toolEntries[i].status === "running") {
-        runningEntry = toolEntries[i];
-        break;
-      }
+    let statusRows = "";
+    if (cfg.botState === "compacting") {
+      statusRows = `<div class="turn-live-status compacting"><span class="turn-live-dot"></span><span class="turn-live-verb">Compacting</span><span class="turn-live-cmd mono">conversation…</span></div>`;
+    } else if (liveStack.entries.length > 0) {
+      statusRows = `<div class="turn-live-cmds">${liveStack.entries.map((entry) => renderLiveCmdRowHTML(entry, actKey, legacyActKey)).join("")}</div>`;
+    } else if (liveStack.fallbackActivity) {
+      statusRows = `<div class="turn-live-cmds"><div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(liveStack.fallbackActivity) + " " + liveStack.fallbackActivity)}</span></div></div>`;
     }
-    let statusRow = "";
-    if (runningEntry) {
-      statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""} title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
-    } else if (cfg.botState === "running_tool" && cfg.currentActivity) {
-      statusRow = `<div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(cfg.currentActivity) + " " + cfg.currentActivity)}</span></div>`;
-    } else if (cfg.botState === "compacting") {
-      statusRow = `<div class="turn-live-status compacting"><span class="turn-live-dot"></span><span class="turn-live-verb">Compacting</span><span class="turn-live-cmd mono">conversation…</span></div>`;
-    }
-    if (statusRow || hasThought) {
+    if (statusRows || hasThought) {
       liveBox = `
       <div class="turn-live-box${cfg.botState === "compacting" ? " compacting" : ""}">
-        ${statusRow}
+        ${statusRows}
         <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
       </div>`;
     }
@@ -7913,6 +8055,7 @@ function renderTimeline(bot, thread, pod) {
   const botWorking =
     botSt.state === "thinking" || botSt.state === "running_tool" || botSt.state === "compacting";
   const turnInFlight = botWorking || Boolean(liveStream);
+  if (!turnInFlight) clearLiveCmdGroup(bot.id);
   const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: turnInFlight });
   const activeIds = computeActiveInterviewIds(thread);
   const activeSecretIds = computeActiveSecretIds(thread);
@@ -8797,6 +8940,10 @@ function restoreActivityScroll(root, snap) {
     if (s.atBottom && isStreamReasoning) el.scrollTop = el.scrollHeight;
     else el.scrollTop = s.scrollTop;
   });
+  const liveCmds = root.querySelector(".turn-live-cmds");
+  if (liveCmds) {
+    liveCmds.scrollTop = liveCmds.scrollHeight;
+  }
   const liveThought = root.querySelector(".stream-thought-live");
   if (liveThought && !liveThought.hidden) {
     liveThought.scrollTop = liveThought.scrollHeight;
@@ -21151,6 +21298,7 @@ async function purgePodHistoryClientState(id, opts = {}) {
   // Drop every cached transcript/stream/context/attachment entry for the Pod's
   // bots and child tasks, and settle each to a clean sleeping state.
   for (const bid of allIds) {
+    if (typeof clearLiveCmdGroup === "function") clearLiveCmdGroup(bid);
     state.threads.delete(bid);
     state.streams.delete(bid);
     state.contextUsage.delete(bid);

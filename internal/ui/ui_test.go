@@ -6799,6 +6799,82 @@ const settledThread = {
   messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result, step2Msg, tool2Result, finalMsg],
 };
 const settledHTML = sandbox.renderTimeline(bot, settledThread, pod);
+
+// 4. Rapid consecutive commands stack in .turn-live-cmds (even with prior settled
+//    turns in the thread) and disappear together as a group 2.5s after the last
+//    command finishes (no per-command flash):
+{
+  let fakeNow = 10000;
+  sandbox.setLiveCmdClock(() => fakeNow);
+  sandbox.clearLiveCmdGroup("bot-1");
+  const priorMsgs = settledThread.messages;
+  const fast1 = {
+    seq: 10,
+    role: "assistant",
+    event_type: "assistant_reply",
+    content: "",
+    reasoning_content: "",
+    tool_calls: [{ id: "fc-1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "cmd-one" }) } }],
+  };
+  const fast1Res = { seq: 11, role: "tool", event_type: "tool_result", tool_call_id: "fc-1", content: "ok" };
+  const fast2 = {
+    seq: 12,
+    role: "assistant",
+    event_type: "assistant_reply",
+    content: "",
+    reasoning_content: "",
+    tool_calls: [{ id: "fc-2", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "cmd-two" }) } }],
+  };
+  const fast2Res = { seq: 13, role: "tool", event_type: "tool_result", tool_call_id: "fc-2", content: "ok" };
+  const fast3 = {
+    seq: 14,
+    role: "assistant",
+    event_type: "assistant_reply",
+    content: "",
+    reasoning_content: "",
+    tool_calls: [{ id: "fc-3", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "cmd-three" }) } }],
+  };
+
+  // t=0ms: cmd-one starts running on a thread that already has a settled turn
+  botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+  streams.clear();
+  let html = sandbox.renderTimeline(bot, { messages: [...priorMsgs, { seq: 9, role: "user", content: "go" }, fast1] }, pod);
+  assert.ok(html.includes("turn-live-cmds") && html.includes("cmd-one"), "cmd-one renders while running");
+
+  // t=40ms: cmd-one exits quickly and bot is thinking (no <think> text!) — box must NOT vanish
+  fakeNow += 40;
+  botStates.set("bot-1", { state: "thinking", current_activity: "" });
+  html = sandbox.renderTimeline(bot, { messages: [...priorMsgs, { seq: 9, role: "user", content: "go" }, fast1, fast1Res] }, pod);
+  assert.ok(html.includes("turn-live-box") && html.includes("cmd-one"), "finished fast command holds box open during inter-tool gap");
+
+  // t=300ms: cmd-two starts — stacks underneath cmd-one!
+  fakeNow += 260;
+  botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+  html = sandbox.renderTimeline(bot, { messages: [...priorMsgs, { seq: 9, role: "user", content: "go" }, fast1, fast1Res, fast2] }, pod);
+  assert.ok(html.includes("cmd-one") && html.includes("cmd-two"), "cmd-two stacks beneath cmd-one");
+  assert.ok(html.indexOf("cmd-one") < html.indexOf("cmd-two"), "stacked commands preserve chronological order");
+
+  // t=340ms: cmd-two finishes — both remain stacked during the 2.5s hold
+  fakeNow += 40;
+  botStates.set("bot-1", { state: "thinking", current_activity: "" });
+  html = sandbox.renderTimeline(bot, { messages: [...priorMsgs, { seq: 9, role: "user", content: "go" }, fast1, fast1Res, fast2, fast2Res] }, pod);
+  assert.ok(html.includes("cmd-one") && html.includes("cmd-two"), "stacked group stays visible right after last command finishes");
+
+  // t=2840ms (+2500ms after last command finished): entire group disappears together
+  fakeNow += 2500;
+  html = sandbox.renderTimeline(bot, { messages: [...priorMsgs, { seq: 9, role: "user", content: "go" }, fast1, fast1Res, fast2, fast2Res] }, pod);
+  assert.equal(html.includes("turn-live-box"), false, "stacked group disappears together 2.5s after last command finishes");
+
+  // t=4000ms: a later command in the same turn starts a fresh stack without resurrecting dismissed group
+  fakeNow += 1160;
+  botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+  html = sandbox.renderTimeline(bot, { messages: [...priorMsgs, { seq: 9, role: "user", content: "go" }, fast1, fast1Res, fast2, fast2Res, fast3] }, pod);
+  assert.ok(html.includes("cmd-three"), "new burst renders cmd-three");
+  assert.equal(html.includes("cmd-one") || html.includes("cmd-two"), false, "already-dismissed group is not resurrected");
+
+  sandbox.setLiveCmdClock(null);
+  sandbox.clearLiveCmdGroup("bot-1");
+}
 assert.equal(sandbox.state.openThoughts.size, 0, "openThoughts must remain empty");
 assert.ok(settledHTML.includes("turn-chip thought"), "collapsed ▸ Thought chip must render");
 assert.equal(settledHTML.includes("turn-drawer thought"), false, "thought drawer must NOT render when openThoughts is empty");
