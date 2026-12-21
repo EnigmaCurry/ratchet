@@ -1,8 +1,12 @@
 [Unit]
 Description=Ratchet Control Plane (rootless Podman)
-# Pod sandboxes are managed through the user's rootless podman socket.
-Wants=podman.socket
-After=podman.socket
+# Pod sandboxes are managed through the user's rootless podman socket, filtered
+# by the ratchet-socket-proxy sidecar on the internal ratchet-control network
+# (the same topology as the Docker Compose deployment).
+Wants=podman.socket ratchet-socket-proxy.service
+After=podman.socket ratchet-socket-proxy.service
+Wants=network-online.target
+After=network-online.target
 
 [Container]
 Image=localhost/ratchet:latest
@@ -13,15 +17,15 @@ ContainerName=ratchet
 #   sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
 # (or run on a higher port; see deploy/podman/install.sh --port).
 PublishPort=443:8443
+# ratchet.network first so the default route stays there; ratchet-control is the
+# internal network shared with the ratchet-socket-proxy sidecar.
 Network=ratchet.network
+Network=ratchet-control.network
 # Instance state (SQLite DB, TLS cert, blobs, skills) lives on the host, owned
 # by the user. UserNS=keep-id runs the container as the host user so it can
 # write here (a named volume would be owned by the image's ratchet uid instead).
+# install.sh appends :Z on SELinux hosts so podman relabels the bind mount.
 Volume=%h/.local/share/ratchet-podman/data:/data
-# Rootless podman API socket so Ratchet can create/manage Pod sandbox containers.
-Volume=%t/podman/podman.sock:/run/podman/podman.sock
-# /dev/fuse for gocryptfs encrypted Pod workspaces (the "-" adds it only if present).
-AddDevice=-/dev/fuse:/dev/fuse:rwm
 UserNS=keep-id
 # User-facing config (domain, TLS mode, LLM, auth, TTS backend, ...). Generated
 # by deploy/podman/install.sh; the Environment= wiring below overrides it.
@@ -29,9 +33,14 @@ EnvironmentFile=%h/.config/ratchet/ratchet.env
 # Container wiring: these win over the env file (podman --env beats --env-file).
 Environment=RATCHET_DATA_DIR=/data
 Environment=RATCHET_CONTAINER_RUNTIME=podman
-Environment=RATCHET_DOCKER_HOST=unix:///run/podman/podman.sock
+Environment=RATCHET_DOCKER_HOST=tcp://ratchet-socket-proxy:2375
 Environment=RATCHET_SANDBOX_IMAGE=ratchet-sandbox:latest
 Environment=RATCHET_LISTEN_ADDR=:8443
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=300
 
 [Install]
 WantedBy=default.target

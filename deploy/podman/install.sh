@@ -2,36 +2,25 @@
 # install.sh — install or update the Ratchet production stack as rootless
 # Podman Quadlet units (`just podman-install`):
 #
-#   * ratchet         — the control plane, binding host :443 directly (it
-#                       terminates its own TLS and serves FIDO2 login; no
-#                       reverse proxy), with Pod sandboxes over the user's
-#                       rootless podman.socket.
-#   * ratchet-phonon  — the Gradium Phonon TTS sidecar.
+#   * ratchet              — the control plane, binding host :443 directly (it
+#                            terminates its own TLS and serves FIDO2 login; no
+#                            reverse proxy), with Pod sandboxes over the
+#                            user's rootless podman.socket via the socket proxy.
+#   * ratchet-socket-proxy — allowlist-filtered podman API proxy on the internal
+#                            ratchet-control network (Compose parity).
+#   * ratchet-phonon       — the Gradium Phonon TTS sidecar (optional).
+#   * ratchet-transcribe   — the Cohere Transcribe 2.0 STT sidecar (optional).
 #
 # The units live in deploy/podman/quadlet/ and are copied into the user's
 # Quadlet directory (~/.config/containers/systemd/). User-facing configuration
-# (domain, TLS mode, LLM, auth, TTS backend) lives in a single env file at
-# ~/.config/ratchet/ratchet.env; container wiring is fixed in the unit.
+# (domain, TLS mode, LLM, auth, TTS/STT backends) lives in a single env file at
+# ~/.config/ratchet/ratchet.env; container wiring is fixed in the units.
 #
-# Re-runnable: rebuilds missing images, re-copies units, restarts the stack.
-# Instance state persists in ~/.local/share/ratchet-podman/data.
+# Re-runnable: rebuilds images (pass --no-build to skip), re-copies units,
+# restarts the stack. Instance state persists in ~/.local/share/ratchet-podman/data.
 #
 # Usage:
 #   deploy/podman/install.sh [install|uninstall] [flags]
-#
-# Flags (also settable via the matching environment variables):
-#   --domain HOST        Public hostname (required unless --tls-mode selfsigned)
-#                        RATCHET_DOMAIN
-#   --tls-mode MODE      acme-alpn | acme-dns | files | selfsigned  RATCHET_TLS_MODE
-#   --llm-url URL        OpenAI-compatible LLM base URL             RATCHET_LLM_BASE_URL
-#   --llm-key KEY        LLM API key                                RATCHET_LLM_API_KEY
-#   --llm-model MODEL    Default LLM model                          RATCHET_LLM_DEFAULT_MODEL
-#   --acme-email EMAIL   Let's Encrypt contact                      RATCHET_ACME_EMAIL
-#   --auth-mode MODE     fido (default)                             RATCHET_AUTH_MODE
-#   --port N             Host HTTPS port (default 443)              RATCHET_PODMAN_PORT
-#   --data-dir PATH      Instance state directory                   RATCHET_PODMAN_DATA_DIR
-#   --force-env          (accepted for compatibility; the runtime env is now
-#                        always regenerated from the repo .env)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -55,6 +44,8 @@ fi
 IMAGE="${RATCHET_IMAGE:-ratchet:latest}"
 SANDBOX_IMAGE="${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
 PHONON_IMAGE="${RATCHET_PHONON_IMAGE:-ghcr.io/gradium-ai/ptts-openai-server:latest}"
+SOCKET_PROXY_IMAGE="${RATCHET_SOCKET_PROXY_IMAGE:-docker.io/tecnativa/docker-socket-proxy:latest}"
+TRANSCRIBE_IMAGE="${RATCHET_TRANSCRIBE_IMAGE:-localhost/ratchet-cohere-transcribe:latest}"
 
 ACTION="install"
 [[ "${1:-}" == "install" || "${1:-}" == "uninstall" ]] && { ACTION="$1"; shift; }
@@ -75,6 +66,7 @@ AUTH_MODE="${RATCHET_AUTH_MODE:-fido}"
 PORT="${RATCHET_PODMAN_PORT:-443}"
 DATA_DIR="${RATCHET_PODMAN_DATA_DIR:-$HOME/.local/share/ratchet-podman/data}"
 FORCE_ENV="false"
+NO_BUILD="false"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -87,8 +79,32 @@ while [[ $# -gt 0 ]]; do
         --auth-mode)   AUTH_MODE="$2"; AUTH_MODE_EXPLICIT="true"; shift 2 ;;
         --port)        PORT="$2"; shift 2 ;;
         --data-dir)    DATA_DIR="$2"; shift 2 ;;
+        --no-build)    NO_BUILD="true"; shift ;;
         --force-env)   FORCE_ENV="true"; shift ;;
-        -h|--help)     sed -n '2,40p' "$0"; exit 0 ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: deploy/podman/install.sh [install|uninstall] [flags]
+
+Install or update the Ratchet production stack as rootless Podman Quadlet
+units: ratchet (control plane on :443), ratchet-socket-proxy (filtered
+podman.socket on an internal ratchet-control network), ratchet-phonon (TTS)
+and optionally ratchet-transcribe (STT).
+
+Flags (also settable via the matching environment variables):
+  --domain HOST        Public hostname (required unless --tls-mode selfsigned)  RATCHET_DOMAIN
+  --tls-mode MODE      acme-alpn | acme-dns | files | selfsigned  RATCHET_TLS_MODE
+  --llm-url URL        OpenAI-compatible LLM base URL             RATCHET_LLM_BASE_URL
+  --llm-key KEY        LLM API key                                RATCHET_LLM_API_KEY
+  --llm-model MODEL    Default LLM model                          RATCHET_LLM_DEFAULT_MODEL
+  --acme-email EMAIL   Let's Encrypt contact                      RATCHET_ACME_EMAIL
+  --auth-mode MODE     fido (default)                             RATCHET_AUTH_MODE
+  --port N             Host HTTPS port (default 443)              RATCHET_PODMAN_PORT
+  --data-dir PATH      Instance state directory                   RATCHET_PODMAN_DATA_DIR
+  --no-build           skip rebuilding images that already exist
+  --force-env          (accepted for compatibility; the runtime env is always
+                       regenerated from the repo .env)
+EOF
+            exit 0 ;;
         *) echo "unknown flag: $1" >&2; exit 2 ;;
     esac
 done
@@ -99,15 +115,66 @@ DATA_DIR="$(cd "$DATA_DIR" && pwd)"
 
 log() { printf '==> %s\n' "$*"; }
 
-# emit_env KEY — append KEY=<value> to the runtime env when the variable (from
-# the sourced .env) is set and non-empty. Always returns 0 (a bare
-# `[[ -n ]] && printf` would trip `set -e` on an empty variable).
+# quote_env_value — emit a systemd EnvironmentFile value. Plain KEY=val when the
+# value is "safe"; double-quoted (with \" and \\ escaped) otherwise, since
+# systemd supports double-quoted values for spaces/hash and plain values only
+# for simple tokens.
+quote_env_value() {
+    local val="$1"
+    if [[ "$val" =~ ^[A-Za-z0-9_./:@+=-]+$ ]]; then
+        printf '%s' "$val"
+    else
+        local esc="${val//\\/\\\\}"
+        esc="${esc//\"/\\\"}"
+        printf '"%s"' "$esc"
+    fi
+}
+
+# emit_env KEY — append KEY=<value> when the variable (from the sourced .env) is
+# set and non-empty. Always returns 0.
 emit_env() {
     local val="${!1:-}"
     if [[ -n "$val" ]]; then
-        printf '%s=%s\n' "$1" "$val"
+        printf '%s=%s\n' "$1" "$(quote_env_value "$val")"
     fi
 }
+
+# emit_env_default KEY DEFAULT — append KEY=<value>, falling back to DEFAULT when
+# unset/empty (used for the transcribe sidecar env, which Compose always sets).
+emit_env_default() {
+    local key="$1" default="${2:-}"
+    local val="${!key:-}"
+    [[ -n "$val" ]] || val="$default"
+    printf '%s=%s\n' "$key" "$(quote_env_value "$val")"
+}
+
+# emit_kv KEY VALUE — append an explicit KEY=<value> line, quoting the value the
+# same way emit_env does (so keys/URLs/domains with spaces or '#' stay valid).
+emit_kv() {
+    printf '%s=%s\n' "$1" "$(quote_env_value "$2")"
+}
+
+selinux_enabled() {
+    if command -v getenforce >/dev/null 2>&1; then
+        local mode
+        mode="$(getenforce 2>/dev/null || true)"
+        [[ -n "$mode" && "$mode" != "Disabled" ]] && return 0
+        [[ "$mode" == "Disabled" ]] && return 1
+    fi
+    [[ -e /sys/fs/selinux/enforce ]]
+}
+
+# Optional sidecar toggles (case-insensitive), reused by env generation and
+# unit installation.
+TTS_DISABLED="false"
+case "${RATCHET_ENABLE_TTS:-true}" in
+    false|FALSE|0|no|NO|off|OFF) TTS_DISABLED="true" ;;
+esac
+TRANSCRIBE_MODE="off"
+case "${RATCHET_ENABLE_TRANSCRIBE:-false}" in
+    true|TRUE|1|yes|YES|on|ON|cuda|CUDA|gpu|GPU) TRANSCRIBE_MODE="gpu" ;;
+    cpu|CPU) TRANSCRIBE_MODE="cpu" ;;
+esac
 
 # ---------------------------------------------------------------------------
 # uninstall
@@ -116,11 +183,17 @@ if [[ "$ACTION" == "uninstall" ]]; then
     log "Stopping the Ratchet Quadlet stack (data + volumes kept)..."
     # Quadlet services are generated, so `systemctl disable` does not apply;
     # removing the unit files and reloading makes the generator drop them.
-    systemctl --user stop ratchet.service ratchet-phonon.service 2>/dev/null || true
-    rm -f "$QUADLET_DIR/ratchet.container" "$QUADLET_DIR/ratchet-phonon.container" "$QUADLET_DIR/ratchet.network"
+    systemctl --user stop ratchet.service ratchet-phonon.service ratchet-transcribe.service ratchet-socket-proxy.service 2>/dev/null || true
+    rm -f \
+        "$QUADLET_DIR/ratchet.container" \
+        "$QUADLET_DIR/ratchet-phonon.container" \
+        "$QUADLET_DIR/ratchet-transcribe.container" \
+        "$QUADLET_DIR/ratchet-socket-proxy.container" \
+        "$QUADLET_DIR/ratchet.network" \
+        "$QUADLET_DIR/ratchet-control.network"
     systemctl --user daemon-reload
     log "Removed the Quadlet units. Instance state is kept in $DATA_DIR."
-    log "Remove it manually (and the ratchet-phonon-cache volume) to fully clean up."
+    log "Remove it manually (and the ratchet-phonon-cache / ratchet-hf-cache volumes) to fully clean up."
     exit 0
 fi
 
@@ -129,162 +202,286 @@ fi
 # ---------------------------------------------------------------------------
 command -v podman >/dev/null 2>&1 || { echo "error: podman not found in PATH" >&2; exit 1; }
 
-# 1. Build the control plane + sandbox images on first run.
-if ! podman image exists "$IMAGE"; then
-    log "Building $IMAGE (podman build -f deploy/Dockerfile)..."
-    podman build -f "$REPO_ROOT/deploy/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
+# 1. Rootless preflight checks, so failures are clear before any build/start.
+SUBUID_FILE="${RATCHET_SUBUID_FILE:-/etc/subuid}"
+SUBGID_FILE="${RATCHET_SUBGID_FILE:-/etc/subgid}"
+subuid_user="$(id -un)"
+if [[ ! -r "$SUBUID_FILE" ]] || ! grep -qE "^${subuid_user}:" "$SUBUID_FILE"; then
+    echo "error: user '$subuid_user' has no entry in ${SUBUID_FILE} (rootless podman needs a subuid range)." >&2
+    echo "       run: sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 '$subuid_user' && podman system migrate" >&2
+    exit 1
 fi
-if ! podman image exists "$SANDBOX_IMAGE"; then
-    log "Building $SANDBOX_IMAGE (podman build -f deploy/sandbox/Dockerfile)..."
-    podman build -f "$REPO_ROOT/deploy/sandbox/Dockerfile" -t "$SANDBOX_IMAGE" "$REPO_ROOT/deploy/sandbox/"
+if [[ ! -r "$SUBGID_FILE" ]] || ! grep -qE "^${subuid_user}:" "$SUBGID_FILE"; then
+    echo "error: user '$subuid_user' has no entry in ${SUBGID_FILE} (rootless podman needs a subgid range)." >&2
+    echo "       run: sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 '$subuid_user' && podman system migrate" >&2
+    exit 1
 fi
 
-# 2. Make sure the rootless podman socket is up and the user services survive
+CGROUP_V2_FILE="${RATCHET_CGROUP_V2_FILE:-/sys/fs/cgroup/cgroup.controllers}"
+USER_CGROUP_FILE="${RATCHET_USER_CGROUP_FILE:-/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers}"
+if [[ -f "$CGROUP_V2_FILE" ]]; then
+    if [[ ! -f "$USER_CGROUP_FILE" ]]; then
+        echo "warning: cgroup v2 detected but no per-user delegation file at ${USER_CGROUP_FILE};" >&2
+        echo "         per-Pod CPU/RAM limits require systemd user delegation." >&2
+    else
+        for ctrl in cpu memory; do
+            if ! grep -qw "$ctrl" "$USER_CGROUP_FILE"; then
+                echo "warning: cgroup v2 '${ctrl}' controller is not delegated to the user session;" >&2
+                echo "         per-Pod CPU/RAM limits require systemd user delegation." >&2
+            fi
+        done
+    fi
+fi
+
+if [[ "$PORT" =~ ^[0-9]+$ ]] && [[ "$PORT" -lt 1024 ]]; then
+    start="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)"
+    if [[ "$start" =~ ^[0-9]+$ ]] && [[ "$start" -gt "$PORT" ]]; then
+        echo "error: binding host :${PORT} rootless needs net.ipv4.ip_unprivileged_port_start<=${PORT} (current ${start})." >&2
+        echo "       run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=${PORT}" >&2
+        echo "       (add it to /etc/sysctl.d/ to make it persist), or install with --port <high>." >&2
+        exit 1
+    fi
+fi
+
+# 2. Build the images (rebuild by default so `just install`/`reinstall`/
+#    `sync-reinstall` deploy updated code; --no-build skips when they exist).
+build_image() {
+    local img="$1" dockerfile="$2" context="$3"
+    if [[ "$NO_BUILD" == "true" ]] && podman image exists "$img"; then
+        log "Skipping $img build (--no-build)"
+        return 0
+    fi
+    log "Building $img ..."
+    podman build -f "$dockerfile" -t "$img" "$context"
+}
+
+build_image "$IMAGE" "$REPO_ROOT/deploy/Dockerfile" "$REPO_ROOT"
+build_image "$SANDBOX_IMAGE" "$REPO_ROOT/deploy/sandbox/Dockerfile" "$REPO_ROOT/deploy/sandbox/"
+if [[ "$TRANSCRIBE_MODE" != "off" ]]; then
+    build_image "$TRANSCRIBE_IMAGE" "$REPO_ROOT/deploy/transcribe/Dockerfile" "$REPO_ROOT/deploy/transcribe"
+fi
+
+# 3. Make sure the rootless podman socket is up and the user services survive
 #    logout / come back at boot.
 if ! systemctl --user is-active --quiet podman.socket; then
     log "Starting podman.socket..."
     systemctl --user enable --now podman.socket
 fi
-if ! loginctl show-user "$USER" --property=Linger 2>/dev/null | grep -q 'yes'; then
+if [[ "$(loginctl show-user "$USER" --property=Linger 2>/dev/null || true)" != *yes* ]]; then
     log "Enabling linger for $USER so the stack starts at boot (may prompt)..."
     loginctl enable-linger "$USER" 2>/dev/null || \
         echo "    note: could not enable linger; run 'loginctl enable-linger $USER' if needed."
 fi
 
-# 3. Generate the runtime env file from the repo .env — the single source of
-#    truth written by `just config`. Regenerated on every install so config
-#    changes propagate; the Quadlet unit's Environment= lines still override
-#    the container wiring (data dir, socket, sandbox image, listen port).
-mkdir -p "$ENV_DIR"
-    if [[ "$TLS_MODE" != "selfsigned" && -z "$DOMAIN" ]]; then
-        echo "error: --tls-mode $TLS_MODE needs --domain HOST (or use --tls-mode selfsigned)" >&2
-        exit 1
+# 4. Validate TLS/auth, then generate the runtime env file from the repo .env —
+#    the single source of truth written by `just config`. Regenerated on every
+#    install so config changes propagate; the Quadlet unit's Environment= lines
+#    still override the container wiring (data dir, socket proxy, sandbox image,
+#    listen port).
+if [[ "$TLS_MODE" != "selfsigned" && -z "$DOMAIN" ]]; then
+    echo "error: --tls-mode $TLS_MODE needs --domain HOST (or use --tls-mode selfsigned)" >&2
+    exit 1
+fi
+# A selfsigned install with no domain is a local/self-hosted instance: pin
+# the WebAuthn origin to localhost. Default to FIDO2 (dev auth needs no
+# passkey, so it does not belong on the 0.0.0.0 bind the Quadlet unit uses)
+# unless an auth mode was chosen explicitly.
+if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" ]]; then
+    if [[ "$AUTH_MODE_EXPLICIT" == "false" ]]; then
+        AUTH_MODE="fido"
     fi
-    # A selfsigned install with no domain is a local/self-hosted instance: pin
-    # the WebAuthn origin to localhost. Default to FIDO2 (dev auth needs no
-    # passkey, so it does not belong on the 0.0.0.0 bind the Quadlet unit uses)
-    # unless an auth mode was chosen explicitly.
-    if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" ]]; then
-        if [[ "$AUTH_MODE_EXPLICIT" == "false" ]]; then
-            AUTH_MODE="fido"
-        fi
-        RATCHET_PUBLIC_URL="${RATCHET_PUBLIC_URL:-https://localhost:${PORT}}"
-        log "selfsigned install without a domain: pinning the FIDO2 origin to ${RATCHET_PUBLIC_URL}."
-        log "  Enroll your first passkey at the bootstrap URL printed by: journalctl -u ratchet.service"
-    fi
-    if [[ "$AUTH_MODE" == "dev" ]]; then
-        echo "warning: RATCHET_AUTH_MODE=dev needs no passkey and the Quadlet unit binds 0.0.0.0 —" >&2
-        echo "         anyone reachable on the network can sign in. Prefer fido for anything shared." >&2
-    fi
-    # FIDO2 pins the WebAuthn origin/RP ID. The container listens on :8443 (not
-    # loopback), so fido needs a public URL — derived from --domain or supplied
-    # via RATCHET_PUBLIC_URL. Without one ratchet refuses to start.
-    if [[ "$AUTH_MODE" == "fido" && -z "$DOMAIN" && -z "${RATCHET_PUBLIC_URL:-}" ]]; then
-        echo "error: RATCHET_AUTH_MODE=fido needs --domain HOST (to derive" >&2
-        echo "       RATCHET_PUBLIC_URL) or RATCHET_PUBLIC_URL set in the environment;" >&2
-        echo "       or use --auth-mode dev for a local selfsigned instance." >&2
-        exit 1
-    fi
-    log "Writing $ENV_FILE ..."
-    {
-        echo "# Ratchet production configuration (rootless Podman Quadlet)."
-        echo "# Generated from the repo .env by deploy/podman/install.sh. Container"
-        echo "# wiring (data dir, podman socket, sandbox image, listen port) is fixed"
-        echo "# in ~/.config/containers/systemd/ratchet.container and wins over anything"
-        echo "# set here. Edit this file, then: systemctl --user restart ratchet.service"
-        echo "RATCHET_AUTH_MODE=${AUTH_MODE}"
-        [[ "$AUTH_MODE" == "dev" ]] && echo "RATCHET_DEV_USER=${RATCHET_DEV_USER:-dev@localhost}"
-        echo "RATCHET_TLS_MODE=${TLS_MODE}"
-        if [[ -n "$DOMAIN" ]]; then
-            echo "RATCHET_TLS_DOMAIN=${DOMAIN}"
-            echo "RATCHET_PUBLIC_URL=${RATCHET_PUBLIC_URL:-https://${DOMAIN}}"
-        elif [[ -n "${RATCHET_PUBLIC_URL:-}" ]]; then
-            echo "RATCHET_PUBLIC_URL=${RATCHET_PUBLIC_URL}"
-        fi
-        [[ "$TLS_MODE" == "acme-dns" ]] && echo "RATCHET_ACME_DNS_SERVER=${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
-        [[ -n "$ACME_EMAIL" ]] && echo "RATCHET_ACME_EMAIL=${ACME_EMAIL}"
-        emit_env RATCHET_ACME_STAGING
-        # LLM (--llm-url/--llm-key/--llm-model override .env)
-        [[ -n "$LLM_URL" ]]   && echo "RATCHET_LLM_BASE_URL=${LLM_URL}"
-        [[ -n "$LLM_KEY" ]]   && echo "RATCHET_LLM_API_KEY=${LLM_KEY}"
-        [[ -n "$LLM_MODEL" ]] && echo "RATCHET_LLM_DEFAULT_MODEL=${LLM_MODEL}"
-        emit_env RATCHET_LLM_VISION_MODEL
-        emit_env RATCHET_LLM_MAX_CONCURRENT
-        emit_env RATCHET_LLM_MAX_TOKENS
-        # Context window & compaction
-        emit_env RATCHET_DEFAULT_CONTEXT_WINDOW
-        emit_env RATCHET_COMPACT_HIGH_PCT
-        emit_env RATCHET_COMPACT_LOW_PCT
-        emit_env RATCHET_BLOB_SPILL_BYTES
-        # Speech-to-text
-        emit_env RATCHET_STT_BASE_URL
-        emit_env RATCHET_STT_API_KEY
-        emit_env RATCHET_STT_MODEL
-        emit_env RATCHET_STT_LANGUAGE
-        emit_env RATCHET_STT_TRANSCRIPT_MODE
-        # Text-to-speech: the bundled Phonon sidecar unless .env points elsewhere
-        echo "RATCHET_TTS_BASE_URL=${RATCHET_TTS_BASE_URL:-http://ratchet-phonon:8880/v1}"
-        emit_env RATCHET_TTS_API_KEY
-        emit_env RATCHET_TTS_DEFAULT_VOICE
-        # Web research
-        emit_env RATCHET_SEARXNG_URL
-        emit_env RATCHET_SEARXNG_AUTH_HEADER
-        # Pod preview
-        emit_env RATCHET_PREVIEW_DOMAIN
-        # Per-pod resource limits & quotas
-        emit_env RATCHET_POD_DEFAULT_CPUS
-        emit_env RATCHET_POD_DEFAULT_MEMORY_MB
-        emit_env RATCHET_POD_MAX_CPUS
-        emit_env RATCHET_POD_MAX_MEMORY_MB
-        emit_env RATCHET_POD_AUTO_LOCK_SECONDS
-        emit_env RATCHET_DEFAULT_USER_MAX_PODS
-        emit_env RATCHET_DEFAULT_USER_MAX_RUNNING_PODS
-        emit_env RATCHET_DEFAULT_USER_MAX_CPUS
-        emit_env RATCHET_DEFAULT_USER_MAX_MEMORY_MB
-        # Android TWA / push / avatar shaders
-        emit_env RATCHET_ANDROID_PACKAGE
-        emit_env RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS
-        emit_env RATCHET_PUSH_ALLOW_PRIVATE_URLS
-        emit_env RATCHET_AVATAR_SHADERS
-        # Hugging Face token (transcribe weight downloads)
-        emit_env HF_TOKEN
-    } > "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
+    RATCHET_PUBLIC_URL="${RATCHET_PUBLIC_URL:-https://localhost:${PORT}}"
+    log "selfsigned install without a domain: pinning the FIDO2 origin to ${RATCHET_PUBLIC_URL}."
+    log "  Enroll your first passkey at the bootstrap URL printed by: journalctl -u ratchet.service"
+fi
+if [[ "$AUTH_MODE" == "dev" ]]; then
+    echo "warning: RATCHET_AUTH_MODE=dev needs no passkey and the Quadlet unit binds 0.0.0.0 —" >&2
+    echo "         anyone reachable on the network can sign in. Prefer fido for anything shared." >&2
+fi
+# FIDO2 pins the WebAuthn origin/RP ID. The container listens on :8443 (not
+# loopback), so fido needs a public URL — derived from --domain or supplied
+# via RATCHET_PUBLIC_URL. Without one ratchet refuses to start.
+if [[ "$AUTH_MODE" == "fido" && -z "$DOMAIN" && -z "${RATCHET_PUBLIC_URL:-}" ]]; then
+    echo "error: RATCHET_AUTH_MODE=fido needs --domain HOST (to derive" >&2
+    echo "       RATCHET_PUBLIC_URL) or RATCHET_PUBLIC_URL set in the environment;" >&2
+    echo "       or use --auth-mode dev for a local selfsigned instance." >&2
+    exit 1
+fi
 
-# 4. Install the Quadlet units, applying the optional port / data-dir overrides.
+mkdir -p "$ENV_DIR"
+log "Writing $ENV_FILE ..."
+{
+    echo "# Ratchet production configuration (rootless Podman Quadlet)."
+    echo "# Generated from the repo .env by deploy/podman/install.sh. Container"
+    echo "# wiring (data dir, socket proxy, sandbox image, listen port) is fixed"
+    echo "# in ~/.config/containers/systemd/ratchet.container and wins over anything"
+    echo "# set here. Edit this file, then: systemctl --user restart ratchet.service"
+    echo "RATCHET_AUTH_MODE=${AUTH_MODE}"
+    [[ "$AUTH_MODE" == "dev" ]] && emit_kv RATCHET_DEV_USER "${RATCHET_DEV_USER:-dev@localhost}"
+    echo "RATCHET_TLS_MODE=${TLS_MODE}"
+    if [[ -n "$DOMAIN" ]]; then
+        emit_kv RATCHET_TLS_DOMAIN "$DOMAIN"
+        emit_kv RATCHET_PUBLIC_URL "${RATCHET_PUBLIC_URL:-https://${DOMAIN}}"
+    elif [[ -n "${RATCHET_PUBLIC_URL:-}" ]]; then
+        emit_kv RATCHET_PUBLIC_URL "$RATCHET_PUBLIC_URL"
+    fi
+    [[ "$TLS_MODE" == "acme-dns" ]] && emit_kv RATCHET_ACME_DNS_SERVER "${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
+    [[ -n "$ACME_EMAIL" ]] && emit_kv RATCHET_ACME_EMAIL "$ACME_EMAIL"
+    emit_env RATCHET_ACME_STAGING
+    # Ingress/auth hardening
+    emit_env RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS
+    emit_env RATCHET_MAX_BOT_HOPS
+    emit_env RATCHET_GLOBAL_SKILLS_HOST_PATH
+    # WebAuthn origin/RP overrides
+    emit_env RATCHET_WEBAUTHN_RP_ID
+    emit_env RATCHET_WEBAUTHN_ORIGIN
+    # Pod lifecycle
+    emit_env RATCHET_IDLE_REAP_SECONDS
+    # LLM (--llm-url/--llm-key/--llm-model override .env)
+    [[ -n "$LLM_URL" ]]   && emit_kv RATCHET_LLM_BASE_URL "$LLM_URL"
+    [[ -n "$LLM_KEY" ]]   && emit_kv RATCHET_LLM_API_KEY "$LLM_KEY"
+    [[ -n "$LLM_MODEL" ]] && emit_kv RATCHET_LLM_DEFAULT_MODEL "$LLM_MODEL"
+    emit_env RATCHET_LLM_VISION_MODEL
+    emit_env RATCHET_LLM_MAX_CONCURRENT
+    emit_env RATCHET_LLM_MAX_TOKENS
+    # Context window & compaction
+    emit_env RATCHET_DEFAULT_CONTEXT_WINDOW
+    emit_env RATCHET_COMPACT_HIGH_PCT
+    emit_env RATCHET_COMPACT_LOW_PCT
+    emit_env RATCHET_BLOB_SPILL_BYTES
+    # Speech-to-text: the bundled transcribe sidecar unless .env points elsewhere.
+    if [[ "$TRANSCRIBE_MODE" != "off" ]]; then
+        emit_kv RATCHET_STT_BASE_URL "${RATCHET_STT_BASE_URL:-http://transcribe:8000/v1}"
+    elif [[ -n "${RATCHET_STT_BASE_URL:-}" ]]; then
+        if [[ "$RATCHET_STT_BASE_URL" == "http://transcribe:8000/v1" ]]; then
+            echo "warning: RATCHET_ENABLE_TRANSCRIBE is disabled but RATCHET_STT_BASE_URL is still" >&2
+            echo "         http://transcribe:8000/v1 — not emitting that broken URL; set a real" >&2
+            echo "         STT endpoint or enable transcribe." >&2
+        else
+            emit_kv RATCHET_STT_BASE_URL "$RATCHET_STT_BASE_URL"
+        fi
+    fi
+    emit_env RATCHET_STT_API_KEY
+    emit_env RATCHET_STT_MODEL
+    emit_env RATCHET_STT_LANGUAGE
+    emit_env RATCHET_STT_TRANSCRIPT_MODE
+    # transcribe sidecar env (COHERE_ASR_*), also picked up by ratchet-transcribe
+    # via the shared ratchet.env EnvironmentFile.
+    if [[ "$TRANSCRIBE_MODE" != "off" ]]; then
+        emit_env_default COHERE_ASR_MODEL "CohereLabs/cohere-transcribe-2.0"
+        emit_env_default COHERE_ASR_TRANSCRIPT_MODE "clean"
+        emit_env_default COHERE_ASR_DEFAULT_LANGUAGE ""
+        if [[ "$TRANSCRIBE_MODE" == "cpu" ]]; then
+            emit_env_default COHERE_ASR_DTYPE "float32"
+        else
+            emit_env_default COHERE_ASR_DTYPE "auto"
+        fi
+        emit_env_default COHERE_ASR_PRELOAD "1"
+        emit_env_default COHERE_ASR_IDLE_UNLOAD_SECONDS "0"
+        emit_env_default COHERE_ASR_API_KEY ""
+    fi
+    # Text-to-speech: the bundled Phonon sidecar unless .env points elsewhere.
+    if [[ "$TTS_DISABLED" == "true" ]]; then
+        if [[ -n "${RATCHET_TTS_BASE_URL:-}" && "$RATCHET_TTS_BASE_URL" != "http://ratchet-phonon:8880/v1" && "$RATCHET_TTS_BASE_URL" != "http://phonon:8880/v1" ]]; then
+            emit_kv RATCHET_TTS_BASE_URL "$RATCHET_TTS_BASE_URL"
+        fi
+    else
+        emit_kv RATCHET_TTS_BASE_URL "${RATCHET_TTS_BASE_URL:-http://ratchet-phonon:8880/v1}"
+    fi
+    emit_env RATCHET_TTS_API_KEY
+    emit_env RATCHET_TTS_DEFAULT_VOICE
+    # Caramel-2 streaming TTS
+    emit_env RATCHET_CARAMEL_BASE_URL
+    emit_env RATCHET_CARAMEL_API_KEY
+    emit_env RATCHET_CARAMEL_API_KEY_FILE
+    emit_env RATCHET_CARAMEL_TONE
+    emit_env RATCHET_CARAMEL_GAIN
+    emit_env RATCHET_CARAMEL_STEPS
+    emit_env RATCHET_CARAMEL_STREAM
+    # Web research
+    emit_env RATCHET_SEARXNG_URL
+    emit_env RATCHET_SEARXNG_AUTH_HEADER
+    # Pod preview
+    emit_env RATCHET_PREVIEW_DOMAIN
+    # Per-pod resource limits & quotas
+    emit_env RATCHET_POD_DEFAULT_CPUS
+    emit_env RATCHET_POD_DEFAULT_MEMORY_MB
+    emit_env RATCHET_POD_MAX_CPUS
+    emit_env RATCHET_POD_MAX_MEMORY_MB
+    emit_env RATCHET_POD_AUTO_LOCK_SECONDS
+    emit_env RATCHET_DEFAULT_USER_MAX_PODS
+    emit_env RATCHET_DEFAULT_USER_MAX_RUNNING_PODS
+    emit_env RATCHET_DEFAULT_USER_MAX_CPUS
+    emit_env RATCHET_DEFAULT_USER_MAX_MEMORY_MB
+    # Android TWA / push / avatar shaders
+    emit_env RATCHET_ANDROID_PACKAGE
+    emit_env RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS
+    emit_env RATCHET_PUSH_ALLOW_PRIVATE_URLS
+    emit_env RATCHET_AVATAR_SHADERS
+    # Hugging Face token (transcribe weight downloads)
+    emit_env HF_TOKEN
+} > "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+
+# 5. Install the Quadlet units, applying the optional port / data-dir overrides.
 mkdir -p "$QUADLET_DIR"
-install -m 644 "$QUADLET_SRC/ratchet.network"         "$QUADLET_DIR/ratchet.network"
-install -m 644 "$QUADLET_SRC/ratchet-phonon.container" "$QUADLET_DIR/ratchet-phonon.container"
-install -m 644 "$QUADLET_SRC/ratchet.container"       "$QUADLET_DIR/ratchet.container"
+install -m 644 "$QUADLET_SRC/ratchet.network"                "$QUADLET_DIR/ratchet.network"
+install -m 644 "$QUADLET_SRC/ratchet-control.network"        "$QUADLET_DIR/ratchet-control.network"
+install -m 644 "$QUADLET_SRC/ratchet-socket-proxy.container" "$QUADLET_DIR/ratchet-socket-proxy.container"
+install -m 644 "$QUADLET_SRC/ratchet.container"              "$QUADLET_DIR/ratchet.container"
+
+# Optional TTS sidecar: remove a previously-installed unit when now disabled.
+if [[ "$TTS_DISABLED" == "true" ]]; then
+    if [[ -f "$QUADLET_DIR/ratchet-phonon.container" ]]; then
+        log "RATCHET_ENABLE_TTS is false: stopping and removing ratchet-phonon..."
+        systemctl --user stop ratchet-phonon.service 2>/dev/null || true
+        rm -f "$QUADLET_DIR/ratchet-phonon.container"
+    fi
+else
+    install -m 644 "$QUADLET_SRC/ratchet-phonon.container" "$QUADLET_DIR/ratchet-phonon.container"
+fi
+
+# Optional STT sidecar: remove a previously-installed unit when now disabled.
+if [[ "$TRANSCRIBE_MODE" == "off" ]]; then
+    if [[ -f "$QUADLET_DIR/ratchet-transcribe.container" ]]; then
+        log "RATCHET_ENABLE_TRANSCRIBE is off: stopping and removing ratchet-transcribe..."
+        systemctl --user stop ratchet-transcribe.service 2>/dev/null || true
+        rm -f "$QUADLET_DIR/ratchet-transcribe.container"
+    fi
+else
+    install -m 644 "$QUADLET_SRC/ratchet-transcribe.container" "$QUADLET_DIR/ratchet-transcribe.container"
+    if [[ "$TRANSCRIBE_MODE" == "gpu" ]]; then
+        sed -i 's|^# AddDevice=nvidia.com/gpu=all|AddDevice=nvidia.com/gpu=all|' "$QUADLET_DIR/ratchet-transcribe.container"
+    fi
+fi
+
 if [[ "$PORT" != "443" ]]; then
     sed -i "s|PublishPort=443:8443|PublishPort=${PORT}:8443|" "$QUADLET_DIR/ratchet.container"
 fi
 if [[ "$DATA_DIR" != "$HOME/.local/share/ratchet-podman/data" ]]; then
     sed -i "s|Volume=%h/.local/share/ratchet-podman/data:/data|Volume=${DATA_DIR}:/data|" "$QUADLET_DIR/ratchet.container"
 fi
-
-# 5. Warn early if a rootless :443 bind will fail.
-if [[ "$PORT" -lt 1024 ]]; then
-    start="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)"
-    if [[ "$start" -gt "$PORT" ]]; then
-        echo "warning: binding host :${PORT} rootless needs net.ipv4.ip_unprivileged_port_start<=${PORT} (current ${start})." >&2
-        echo "         run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=${PORT}" >&2
-        echo "         (add it to /etc/sysctl.d/ to make it persist), or install with --port <high>." >&2
-    fi
+# SELinux relabel for the /data host bind mount (never the socket, which the
+# socket-proxy mounts :ro).
+if selinux_enabled; then
+    sed -i 's|:/data$|:/data:Z|' "$QUADLET_DIR/ratchet.container"
 fi
 
 # 6. Load the units and start the stack. Quadlet services are generated by
 #    systemd, so they are NOT `systemctl enable`d; the generator applies each
-#    unit's [Install] section (WantedBy=default.target) automatically, which is
-#    what makes them come back at boot. `start` brings them up now.
-log "Reloading systemd and starting ratchet + ratchet-phonon..."
+#    unit's [Install] section (WantedBy=default.target) automatically. The
+#    network units are RemainAfterExit oneshots, so re-run them (podman network
+#    create --ignore is idempotent) after a network was removed out-of-band.
+log "Reloading systemd and starting the Ratchet Quadlet stack..."
 systemctl --user daemon-reload
-# The network unit is a RemainAfterExit oneshot, so it can sit stale-"active"
-# after ratchet-net was removed out-of-band (e.g. `just podman-dev-clean`).
-# Re-run it — `podman network create --ignore` is idempotent — so the containers
-# always find the network.
-systemctl --user restart ratchet-network.service
-systemctl --user start ratchet.service ratchet-phonon.service
+systemctl --user restart ratchet-network.service ratchet-control-network.service
+
+START_UNITS=(ratchet-socket-proxy.service ratchet.service)
+[[ "$TTS_DISABLED" != "true" ]] && START_UNITS+=(ratchet-phonon.service)
+[[ "$TRANSCRIBE_MODE" != "off" ]] && START_UNITS+=(ratchet-transcribe.service)
+# `restart` (not `start`) so an already-running unit is recreated with the fresh
+# image and regenerated ratchet.env — `start` would be a no-op for active units.
+systemctl --user restart "${START_UNITS[@]}"
 
 log "Installed. Ratchet: https://${DOMAIN:-localhost}:${PORT}"
 echo ""

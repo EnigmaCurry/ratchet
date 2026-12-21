@@ -46,27 +46,144 @@ dotenv_load() {
 dotenv_load "$ENV_FILE"
 
 # --- Runtime dispatch -------------------------------------------------------
+# check_protection/confirm are defined here (before the Podman branch) so the
+# Podman lifecycle actions can reuse them.
+check_protection() {
+    case "${RATCHET_INSTANCE_PROTECTION:-false}" in
+        true|TRUE|1|yes|YES)
+            echo "## Error: refusing to modify protected instance — RATCHET_INSTANCE_PROTECTION=${RATCHET_INSTANCE_PROTECTION} in ${ENV_FILE}." >&2
+            exit 1
+            ;;
+    esac
+}
+
+confirm() {
+    printf '%s [y/N]: ' "$1"
+    read -r ans
+    if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
+        echo "Canceled."
+        exit 2
+    fi
+}
+
 # RATCHET_RUNTIME=podman (set by `just config`) routes the stack lifecycle to the
 # rootless Podman Quadlet backend; the default (docker/unset) keeps the Docker
 # Compose path below. `just config` chooses the runtime; these targets follow it.
 if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
-    PODMAN_UNITS=(ratchet.service ratchet-phonon.service)
+    QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+    DATA_DIR="${RATCHET_PODMAN_DATA_DIR:-$HOME/.local/share/ratchet-podman/data}"
+
+    # The socket proxy is always part of the Quadlet stack; phonon/transcribe are
+    # optional sidecars (installed only when their unit files are present).
+    podman_units=(ratchet.service ratchet-socket-proxy.service)
+    [[ -f "$QUADLET_DIR/ratchet-phonon.container" ]] && podman_units+=(ratchet-phonon.service)
+    [[ -f "$QUADLET_DIR/ratchet-transcribe.container" ]] && podman_units+=(ratchet-transcribe.service)
+
+    # App units only (no socket-proxy HAProxy chatter) for `logs` unless `all`.
+    podman_app_units=(ratchet.service)
+    [[ -f "$QUADLET_DIR/ratchet-phonon.container" ]] && podman_app_units+=(ratchet-phonon.service)
+    [[ -f "$QUADLET_DIR/ratchet-transcribe.container" ]] && podman_app_units+=(ratchet-transcribe.service)
+
     case "$ACTION" in
         install|reinstall) exec bash ./deploy/podman/install.sh install "$@" ;;
         uninstall|down)    exec bash ./deploy/podman/install.sh uninstall "$@" ;;
-        start)             exec systemctl --user start "${PODMAN_UNITS[@]}" ;;
-        stop)              exec systemctl --user stop "${PODMAN_UNITS[@]}" ;;
-        restart)           exec systemctl --user restart "${PODMAN_UNITS[@]}" ;;
+        start)             exec systemctl --user start "${podman_units[@]}" ;;
+        stop)              exec systemctl --user stop "${podman_units[@]}" ;;
+        restart)           exec systemctl --user restart "${podman_units[@]}" ;;
         status|ps)
-            systemctl --user status "${PODMAN_UNITS[@]}" --no-pager || true
+            systemctl --user status "${podman_units[@]}" --no-pager || true
             exec podman ps --filter name=ratchet --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' ;;
         logs)
             tail_lines="${RATCHET_LOG_TAIL:-200}"
-            exec journalctl --user -u ratchet.service -u ratchet-phonon.service -n "$tail_lines" -f ;;
+            units=("${podman_app_units[@]}")
+            if [[ $# -gt 0 && "$1" == "all" ]]; then
+                units=("${podman_units[@]}")
+            fi
+            args=()
+            for u in "${units[@]}"; do args+=(-u "$u"); done
+            exec journalctl --user "${args[@]}" -n "$tail_lines" -f ;;
+        acme-dns)
+            sub="${1:-register}"; [[ $# -gt 0 ]] && shift
+            case "$sub" in
+                register) exec podman exec ratchet /usr/local/bin/ratchet tls acme-dns register --if-missing "$@" ;;
+                check)    exec podman exec ratchet /usr/local/bin/ratchet tls acme-dns check "$@" ;;
+                *) echo "usage: just acme-dns [register|check]" >&2; exit 2 ;;
+            esac ;;
+        auth)
+            exec podman exec ratchet /usr/local/bin/ratchet auth "$@" ;;
+        vault-reset)
+            check_protection
+            podman exec ratchet /usr/local/bin/ratchet vault-reset "$@"
+            exec systemctl --user restart ratchet.service ;;
+        open)
+            port_suffix=""
+            [[ "${RATCHET_PODMAN_PORT:-443}" != "443" ]] && port_suffix=":${RATCHET_PODMAN_PORT}"
+            url="https://${RATCHET_DOMAIN:-${RATCHET_TRAEFIK_HOST:-localhost}}${port_suffix}"
+            echo "Opening ${url} ..."
+            if [[ -n "${BROWSER:-}" ]]; then
+                "$BROWSER" "$url"
+            elif command -v xdg-open >/dev/null 2>&1; then
+                xdg-open "$url"
+            elif command -v open >/dev/null 2>&1; then
+                open "$url"
+            else
+                echo "$url"
+            fi
+            exit 0 ;;
+        config-render)
+            env_file="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet/ratchet.env"
+            if [[ -f "$env_file" ]]; then
+                sed -E 's/^((RATCHET_LLM_API_KEY|RATCHET_STT_API_KEY|RATCHET_TTS_API_KEY|RATCHET_CARAMEL_API_KEY|RATCHET_SEARXNG_AUTH_HEADER|HF_TOKEN|COHERE_ASR_API_KEY)=).*/\1<redacted>/' "$env_file"
+            else
+                echo "# no ${env_file}"
+            fi
+            echo ""
+            echo "Installed Quadlet unit files:"
+            ls -1 "$QUADLET_DIR"/ratchet*.container "$QUADLET_DIR"/ratchet.network "$QUADLET_DIR"/ratchet-control.network 2>/dev/null || true
+            exit 0 ;;
+        reset)
+            check_protection
+            echo "Reset ${RATCHET_PROJECT_NAME:-ratchet} on rootless Podman: delete the database,"
+            echo "all users/passkeys, bots, pods and their workspaces. Keeps the data dir's tls/"
+            echo "(certificate + acme-dns registration)."
+            confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet}?"
+            # Stop the installed units (the control-plane containers stay put, stopped).
+            systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
+            # Remove Pod containers: crypt helpers first (they share the pod PID
+            # namespace), then the pod/fw/du sidecars.
+            mapfile -t crypt < <(podman ps -a --format '{{.Names}}' | grep -E '^ratchet-crypt-' || true)
+            [[ ${#crypt[@]} -gt 0 ]] && podman rm -f "${crypt[@]}" >/dev/null || true
+            mapfile -t podctrs < <(podman ps -a --format '{{.Names}}' | grep -E '^ratchet-(pod|fw|du)-' || true)
+            [[ ${#podctrs[@]} -gt 0 ]] && podman rm -f "${podctrs[@]}" >/dev/null || true
+            # Per-pod networks (label ratchet.pod) and their ratchet-ws-* volumes.
+            mapfile -t nets < <(podman network ls --filter label=ratchet.pod --format '{{.Name}}' || true)
+            [[ ${#nets[@]} -gt 0 ]] && podman network rm "${nets[@]}" >/dev/null 2>&1 || true
+            mapfile -t vols < <(podman volume ls -q | grep '^ratchet-ws-' || true)
+            [[ ${#vols[@]} -gt 0 ]] && podman volume rm "${vols[@]}" >/dev/null || true
+            find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + 2>/dev/null || true
+            echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
+            exit 0 ;;
+        destroy)
+            check_protection
+            confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_DIR} (including the TLS certificate)?"
+            bash ./deploy/podman/install.sh uninstall
+            # crypt helpers first (share pod PID namespaces), then everything else.
+            mapfile -t crypt < <(podman ps -a --format '{{.Names}}' | grep -E '^ratchet-crypt-' || true)
+            [[ ${#crypt[@]} -gt 0 ]] && podman rm -f "${crypt[@]}" >/dev/null || true
+            mapfile -t ctrs < <(podman ps -a --format '{{.Names}}' | grep -E '^(ratchet|ratchet-phonon|ratchet-transcribe|ratchet-socket-proxy|ratchet-(pod|fw|du)-)' || true)
+            [[ ${#ctrs[@]} -gt 0 ]] && podman rm -f "${ctrs[@]}" >/dev/null || true
+            mapfile -t nets < <({ podman network ls --filter label=ratchet.pod --format '{{.Name}}'; podman network ls --format '{{.Name}}'; } | grep -E '^ratchet-net(-|$)|^ratchet-control$' | sort -u || true)
+            [[ ${#nets[@]} -gt 0 ]] && podman network rm "${nets[@]}" >/dev/null 2>&1 || true
+            mapfile -t vols < <(podman volume ls -q | grep -E '^(ratchet-ws-|ratchet-phonon-cache|ratchet-hf-cache)' || true)
+            [[ ${#vols[@]} -gt 0 ]] && podman volume rm "${vols[@]}" >/dev/null 2>&1 || true
+            mapfile -t imgs < <(podman image ls --format '{{.Repository}}:{{.Tag}}' | grep -E '^(localhost/)?ratchet-pod-img-' || true)
+            [[ ${#imgs[@]} -gt 0 ]] && podman image rm "${imgs[@]}" >/dev/null 2>&1 || true
+            rm -rf "$DATA_DIR"
+            echo "==> Destroy complete."
+            exit 0 ;;
         *)
-            echo "RATCHET_RUNTIME=podman: action '$ACTION' has no Podman mapping yet." >&2
-            echo "Supported: install, uninstall, start, stop, restart, status, logs." >&2
-            echo "For anything else use podman / systemctl --user directly." >&2
+            echo "RATCHET_RUNTIME=podman: action '$ACTION' has no Podman mapping." >&2
+            echo "Supported: install, uninstall, start, stop, restart, status, logs, acme-dns, auth, bootstrap, vault-reset, open, config-render, reset, destroy." >&2
             exit 2 ;;
     esac
 fi
@@ -193,15 +310,6 @@ dc() {
         "$@"
 }
 
-check_protection() {
-    case "${RATCHET_INSTANCE_PROTECTION:-false}" in
-        true|TRUE|1|yes|YES)
-            echo "## Error: refusing to modify protected instance — RATCHET_INSTANCE_PROTECTION=${RATCHET_INSTANCE_PROTECTION} in ${ENV_FILE}." >&2
-            exit 1
-            ;;
-    esac
-}
-
 # Pod sandboxes are created by Ratchet through the Docker API (not Compose),
 # so `compose down` never removes them.
 list_pod_resources() {
@@ -219,15 +327,6 @@ remove_pod_resources() {
     names="$(docker "${DOCKER_ARGS[@]}" network ls --format '{{.Name}}' | grep '^ratchet-net-' || true)"
     [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" network rm $names >/dev/null
     return 0
-}
-
-confirm() {
-    printf '%s [y/N]: ' "$1"
-    read -r ans
-    if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
-        echo "Canceled."
-        exit 2
-    fi
 }
 
 active_target_label() {

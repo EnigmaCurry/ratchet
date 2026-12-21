@@ -1,0 +1,32 @@
+[Unit]
+Description=Ratchet Podman Socket Proxy
+Wants=podman.socket
+After=podman.socket
+
+[Container]
+Image=docker.io/tecnativa/docker-socket-proxy:latest
+ContainerName=ratchet-socket-proxy
+Network=ratchet-control.network
+NetworkAlias=docker-socket-proxy
+# Read-only view of the user's rootless podman socket. No UserNS=keep-id here:
+# rootless podman maps container root to the host UID, so HAProxy reads the
+# 0660/0600 socket cleanly.
+Volume=%t/podman/podman.sock:/var/run/docker.sock:ro
+AutoUpdate=registry
+Environment=LOG_LEVEL=warning
+Environment=CONTAINERS=1
+Environment=EXEC=1
+Environment=INFO=1
+Environment=VOLUMES=1
+Environment=NETWORKS=1
+Environment=IMAGES=1
+Environment=BUILD=1
+Environment=POST=1
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

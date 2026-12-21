@@ -351,9 +351,16 @@ if [[ -n "$PREVIEW_DOMAIN_VAL" ]]; then
     fi
 fi
 
+if [[ "$RUNTIME" == "podman" ]]; then
+    LLM_URL_PROMPT="Bifrost / OpenAI-compatible LLM base URL — rootless Podman Quadlet cannot auto-join Docker's bifrost_default network, so use a host-reachable URL (http://host.containers.internal:8080/v1 or https://...)"
+    LLM_URL_DEFAULT="http://host.containers.internal:8080/v1"
+else
+    LLM_URL_PROMPT="Bifrost / OpenAI-compatible LLM base URL"
+    LLM_URL_DEFAULT="http://bifrost:8080/v1"
+fi
 ask_var "RATCHET_LLM_BASE_URL" \
-    "Bifrost / OpenAI-compatible LLM base URL" \
-    "http://bifrost:8080/v1"
+    "$LLM_URL_PROMPT" \
+    "$LLM_URL_DEFAULT"
 
 ask_secret "RATCHET_LLM_API_KEY" \
     "Bifrost / LLM bearer token"
@@ -399,14 +406,21 @@ ask_var "RATCHET_ENABLE_TTS" \
 
 ENABLE_TTS="$(dotenv_get "$ENV_FILE" "RATCHET_ENABLE_TTS")"
 DEFAULT_TTS_URL=""
+TTS_URL_HINT=""
 case "${ENABLE_TTS,,}" in
     true|1|yes|on)
-        DEFAULT_TTS_URL="http://phonon:8880/v1"
+        if [[ "$RUNTIME" == "podman" ]]; then
+            DEFAULT_TTS_URL="http://ratchet-phonon:8880/v1"
+            TTS_URL_HINT="http://ratchet-phonon:8880/v1 in Podman (the phonon alias also works)"
+        else
+            DEFAULT_TTS_URL="http://phonon:8880/v1"
+            TTS_URL_HINT="http://phonon:8880/v1 in Compose"
+        fi
         ;;
 esac
 
 ask_var "RATCHET_TTS_BASE_URL" \
-    "Text-to-speech endpoint (http://phonon:8880/v1 in Compose, or ssh://${CFG_CTX}:8892/v1 for local dev; empty disables)" \
+    "Text-to-speech endpoint (${TTS_URL_HINT:-http://phonon:8880/v1 in Compose}, or ssh://${CFG_CTX}:8892/v1 for local dev; empty disables)" \
     "$DEFAULT_TTS_URL"
 
 ask_var "RATCHET_TTS_DEFAULT_VOICE" \

@@ -140,33 +140,39 @@ build: build-ui
 run: build
     ./bin/ratchet
 
-# Run the dev stack (control plane + Phonon TTS + pod sandbox socket) as rootless Podman containers, building images on first run
-podman-dev:
-    bash ./deploy/podman/dev.sh
+# Run the dev stack (control plane + socket proxy + Phonon TTS) as rootless Podman containers, building images on first run (pass --build to force a rebuild)
+podman-dev *args:
+    bash ./deploy/podman/dev.sh {{args}}
+
+# Build the Ratchet control plane and sandbox images with podman (for the dev / Quadlet stacks)
+podman-build:
+    podman build -f deploy/Dockerfile -t ratchet:latest .
+    podman build -f deploy/sandbox/Dockerfile -t ratchet-sandbox:latest deploy/sandbox/
 
 # Tear down the podman dev stack (containers + networks; add --keep-data to keep the instance data, model cache and Pod workspaces)
 podman-dev-clean *args:
     bash ./deploy/podman/clean.sh {{args}}
 
-# Install/update the production stack as rootless Podman Quadlet units (control plane on :443 + Phonon TTS), e.g. `just podman-install --domain ratchet.example.com`
+# Install/update the production stack as rootless Podman Quadlet units (control plane on :443 + socket proxy + Phonon TTS), e.g. `just podman-install --domain ratchet.example.com`
 podman-install *args:
     bash ./deploy/podman/install.sh install {{args}}
 
-# Remove the production Quadlet units (keeps instance state and the phonon cache volume)
+# Remove the production Quadlet units (keeps instance state and the phonon/hf cache volumes)
 podman-uninstall:
     bash ./deploy/podman/install.sh uninstall
 
-# Show the production Quadlet stack status
+# Show the production Quadlet stack status (optional sidecars may not be installed)
 podman-status:
-    systemctl --user status ratchet.service ratchet-phonon.service --no-pager
+    systemctl --user status ratchet.service ratchet-socket-proxy.service ratchet-phonon.service ratchet-transcribe.service --no-pager || true
 
-# Follow the production Quadlet stack logs
+# Follow the production Quadlet stack logs (app units only by default)
 podman-logs *args:
-    journalctl --user -u ratchet.service -u ratchet-phonon.service -f {{args}}
+    journalctl --user -u ratchet.service -u ratchet-phonon.service -u ratchet-transcribe.service -f {{args}}
 
-# Stop the production Quadlet stack
+# Stop the production Quadlet stack (required units; optional sidecars best-effort)
 podman-stop:
-    systemctl --user stop ratchet.service ratchet-phonon.service
+    systemctl --user stop ratchet.service ratchet-socket-proxy.service
+    systemctl --user stop ratchet-phonon.service ratchet-transcribe.service 2>/dev/null || true
 
 # Watch upstream GitHub pushes via gh and automatically pull, rebuild, and restart Ratchet
 sync-dev:

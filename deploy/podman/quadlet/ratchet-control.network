@@ -1,0 +1,6 @@
+[Network]
+NetworkName=ratchet-control
+Internal=true
+
+[Install]
+WantedBy=default.target

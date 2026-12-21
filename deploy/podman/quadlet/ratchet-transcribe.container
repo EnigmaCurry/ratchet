@@ -1,0 +1,27 @@
+[Unit]
+Description=Cohere Transcribe 2.0 STT sidecar (rootless Podman)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=localhost/ratchet-cohere-transcribe:latest
+ContainerName=ratchet-transcribe
+Network=ratchet.network
+NetworkAlias=transcribe
+# Downloaded model weights survive restarts (named volume, auto-created by podman).
+Volume=ratchet-hf-cache:/root/.cache/huggingface
+# Shared host IPC namespace (torch DataLoader workers use /dev/shm heavily).
+PodmanArgs=--ipc=host
+# GPU (NVIDIA CDI). Uncommented by install.sh when RATCHET_ENABLE_TRANSCRIBE is a
+# GPU mode (true/1/yes/on/cuda/gpu); left commented for cpu mode.
+# AddDevice=nvidia.com/gpu=all
+# COHERE_ASR_* / HF_TOKEN come from the shared ~/.config/ratchet/ratchet.env.
+EnvironmentFile=%h/.config/ratchet/ratchet.env
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target

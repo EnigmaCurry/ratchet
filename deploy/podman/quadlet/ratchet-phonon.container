@@ -1,11 +1,24 @@
+[Unit]
+Description=Gradium Phonon TTS sidecar (rootless Podman)
+Wants=network-online.target
+After=network-online.target
+
 [Container]
 Image=ghcr.io/gradium-ai/ptts-openai-server:latest
 ContainerName=ratchet-phonon
 Network=ratchet.network
+# Also reachable as http://phonon:8880/v1 (Compose parity) via this alias.
+NetworkAlias=phonon
 # Downloaded model cache survives restarts (named volume, auto-created by podman).
 Volume=ratchet-phonon-cache:/home/phonon/.cache/huggingface
 Environment=PTTS_LANG=en
 Environment=PTTS_QUANT=q8
+AutoUpdate=registry
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=300
 
 [Install]
 WantedBy=default.target
