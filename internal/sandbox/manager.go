@@ -1106,7 +1106,7 @@ func bootstrapScriptCmd(limit time.Duration) []string {
 // Variables so tests can shorten them.
 var (
 	bootstrapSetupTimeout  = 60 * time.Second
-	bootstrapScriptTimeout = 5 * time.Minute
+	bootstrapScriptTimeout = 15 * time.Minute
 )
 
 // bootstrapOutputTail is how much of the end of bootstrap's stdout and of
