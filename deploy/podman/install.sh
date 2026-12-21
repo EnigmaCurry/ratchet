@@ -52,6 +52,10 @@ LLM_URL="${RATCHET_LLM_BASE_URL:-}"
 LLM_KEY="${RATCHET_LLM_API_KEY:-}"
 LLM_MODEL="${RATCHET_LLM_DEFAULT_MODEL:-}"
 ACME_EMAIL="${RATCHET_ACME_EMAIL:-}"
+# Whether the auth mode was chosen explicitly (--auth-mode or RATCHET_AUTH_MODE);
+# when not, a selfsigned install with no domain falls back to dev auth below.
+AUTH_MODE_EXPLICIT="false"
+[[ -n "${RATCHET_AUTH_MODE:-}" ]] && AUTH_MODE_EXPLICIT="true"
 AUTH_MODE="${RATCHET_AUTH_MODE:-fido}"
 PORT="${RATCHET_PODMAN_PORT:-443}"
 DATA_DIR="${RATCHET_PODMAN_DATA_DIR:-$HOME/.local/share/ratchet-podman/data}"
@@ -65,7 +69,7 @@ while [[ $# -gt 0 ]]; do
         --llm-key)     LLM_KEY="$2"; shift 2 ;;
         --llm-model)   LLM_MODEL="$2"; shift 2 ;;
         --acme-email)  ACME_EMAIL="$2"; shift 2 ;;
-        --auth-mode)   AUTH_MODE="$2"; shift 2 ;;
+        --auth-mode)   AUTH_MODE="$2"; AUTH_MODE_EXPLICIT="true"; shift 2 ;;
         --port)        PORT="$2"; shift 2 ;;
         --data-dir)    DATA_DIR="$2"; shift 2 ;;
         --force-env)   FORCE_ENV="true"; shift ;;
@@ -130,6 +134,22 @@ if [[ ! -f "$ENV_FILE" || "$FORCE_ENV" == "true" ]]; then
         echo "error: --tls-mode $TLS_MODE needs --domain HOST (or use --tls-mode selfsigned)" >&2
         exit 1
     fi
+    # A selfsigned install with no domain is a local/test instance; default it
+    # to dev auth (like `just podman-dev`) unless an auth mode was given.
+    if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" && "$AUTH_MODE_EXPLICIT" == "false" ]]; then
+        AUTH_MODE="dev"
+        log "selfsigned install without --domain: defaulting to dev auth (dev@localhost)."
+        log "  For FIDO2 passkey login use: --auth-mode fido --domain HOST"
+    fi
+    # FIDO2 pins the WebAuthn origin/RP ID. The container listens on :8443 (not
+    # loopback), so fido needs a public URL — derived from --domain or supplied
+    # via RATCHET_PUBLIC_URL. Without one ratchet refuses to start.
+    if [[ "$AUTH_MODE" == "fido" && -z "$DOMAIN" && -z "${RATCHET_PUBLIC_URL:-}" ]]; then
+        echo "error: RATCHET_AUTH_MODE=fido needs --domain HOST (to derive" >&2
+        echo "       RATCHET_PUBLIC_URL) or RATCHET_PUBLIC_URL set in the environment;" >&2
+        echo "       or use --auth-mode dev for a local selfsigned instance." >&2
+        exit 1
+    fi
     log "Writing $ENV_FILE ..."
     {
         echo "# Ratchet production configuration (rootless Podman Quadlet)."
@@ -144,6 +164,8 @@ if [[ ! -f "$ENV_FILE" || "$FORCE_ENV" == "true" ]]; then
         if [[ -n "$DOMAIN" ]]; then
             echo "RATCHET_TLS_DOMAIN=${DOMAIN}"
             echo "RATCHET_PUBLIC_URL=https://${DOMAIN}"
+        elif [[ -n "${RATCHET_PUBLIC_URL:-}" ]]; then
+            echo "RATCHET_PUBLIC_URL=${RATCHET_PUBLIC_URL}"
         fi
         if [[ "$TLS_MODE" == "acme-dns" ]]; then
             echo "RATCHET_ACME_DNS_SERVER=${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
@@ -189,6 +211,11 @@ fi
 #    what makes them come back at boot. `start` brings them up now.
 log "Reloading systemd and starting ratchet + ratchet-phonon..."
 systemctl --user daemon-reload
+# The network unit is a RemainAfterExit oneshot, so it can sit stale-"active"
+# after ratchet-net was removed out-of-band (e.g. `just podman-dev-clean`).
+# Re-run it — `podman network create --ignore` is idempotent — so the containers
+# always find the network.
+systemctl --user restart ratchet-network.service
 systemctl --user start ratchet.service ratchet-phonon.service
 
 log "Installed. Ratchet: https://${DOMAIN:-localhost}:${PORT}"
