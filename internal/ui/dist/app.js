@@ -74,6 +74,7 @@ import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webvi
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
+import { podSlugProblem, POD_SLUG_INPUT_PATTERN, POD_SLUG_MAX_LEN, POD_SLUG_RULE } from "/podslug.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -14134,8 +14135,8 @@ function openPodModal(existing, opts = {}) {
           ${field("Display name", `<input type="text" name="display_name" id="pod-display-name-input" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(isNew ? initDefaults.displayPlaceholder : "My Pod")}">`)}
           ${field(
             isNew ? "Slug (optional)" : "Slug",
-            `<input type="text" name="slug" id="pod-slug-input" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="${escAttr(isNew ? initDefaults.slugPlaceholder : "infra")}">`,
-            isNew ? esc("Auto-generated if blank (used for container volume & cross-pod <slug>/<bot>)") : ""
+            `<input type="text" name="slug" id="pod-slug-input" value="${escAttr(p.slug || "")}" ${isNew ? `maxlength="${POD_SLUG_MAX_LEN}" pattern="${escAttr(POD_SLUG_INPUT_PATTERN)}" title="${escAttr(POD_SLUG_RULE)}" autocapitalize="none" spellcheck="false"` : "disabled"} placeholder="${escAttr(isNew ? initDefaults.slugPlaceholder : "infra")}">`,
+            isNew ? esc(`Auto-generated if blank; otherwise ${POD_SLUG_RULE} (used for container volume & cross-pod <slug>/<bot>)`) : ""
           )}
         </div>
         ${encryptionSection}
@@ -14266,6 +14267,9 @@ function openPodModal(existing, opts = {}) {
       };
       if (sshCb) sshCb.addEventListener("change", syncSSHHint);
       if (slugInp) slugInp.addEventListener("input", syncSSHHint);
+      if (slugInp && isNew && typeof slugInp.setCustomValidity === "function") {
+        slugInp.addEventListener("input", () => slugInp.setCustomValidity(podSlugProblem(slugInp.value)));
+      }
       syncSSHHint();
       wirePodExtraPackagesControls(root, p, { isNew });
       wirePodFirewallControls(root, p, { isNew });
@@ -21253,6 +21257,13 @@ async function savePod(form) {
   const podId = (form && form.dataset && form.dataset.podId) || "";
   if (!podId && newPodRestore.file && newPodRestore.submitting) return;
   const body = collectPod(form);
+  const slugProblem = podId ? "" : podSlugProblem(body.slug);
+  if (slugProblem) {
+    const slugInp = form && typeof form.querySelector === "function" ? form.querySelector("#pod-slug-input") : null;
+    if (slugInp && typeof slugInp.focus === "function") slugInp.focus();
+    toast(slugProblem, "error");
+    return;
+  }
   const existing = podId && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podId) : null;
   const fwModeSel = form && typeof form.querySelector === "function" ? form.querySelector("#pod-firewall-mode-select") : null;
   const modalEl = (form && typeof form.closest === "function" && form.closest(".modal")) || $("#modal-root");

@@ -2907,6 +2907,10 @@ const sandbox = {
   state: { me: { user: "u-alice", role: "user" }, pods: [podObj], closedPods: new Set() },
   isAdmin: () => false,
   sandboxImageRequestValue: () => "", // web/sandboximage.js: a non-admin never sends an image
+  podSlugProblem: () => "", // web/podslug.js (covered by web/podslug.test.mjs)
+  POD_SLUG_INPUT_PATTERN: "[a-z0-9][a-z0-9_\\-]{0,62}",
+  POD_SLUG_MAX_LEN: 63,
+  POD_SLUG_RULE: "1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit",
   $: (sel) => (sel === "#modal-root" ? modalRoot : null),
   $$: (sel, root = modalRoot) => (root && typeof root.querySelectorAll === "function" ? root.querySelectorAll(sel) : []),
   esc,
@@ -4118,6 +4122,10 @@ const sandbox = {
   renderPodFirewallSection: () => '<div data-mock-firewall="1"></div>',
   renderSandboxImageField: () => '<div data-mock-sandbox-image="1"></div>',
   sandboxImageRequestValue: (raw, o) => (o && o.admin ? String(raw || "").trim() : ""),
+  podSlugProblem: () => "", // web/podslug.js (covered by web/podslug.test.mjs)
+  POD_SLUG_INPUT_PATTERN: "[a-z0-9][a-z0-9_\\-]{0,62}",
+  POD_SLUG_MAX_LEN: 63,
+  POD_SLUG_RULE: "1-63 lowercase letters, digits, hyphens or underscores, starting with a letter or digit",
   wirePodExtraPackagesControls: () => {},
   wirePodFirewallControls: () => {},
   loadPodVMPane: async () => {},
