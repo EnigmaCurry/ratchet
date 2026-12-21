@@ -1336,6 +1336,11 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	// Explicit and generated slugs alike must use the documented charset.
+	if err := model.ValidatePodSlug(req.Slug); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	req.ID = uuid.NewString()
 	req.OwnerUserID = u.ID
 	req.CreatedBy = u.ID
@@ -1556,8 +1561,15 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.ID = existing.ID
-	if strings.TrimSpace(req.Slug) == "" {
+	if req.Slug = strings.TrimSpace(req.Slug); req.Slug == "" {
 		req.Slug = existing.Slug
+	} else if req.Slug != existing.Slug {
+		// A rename must use the documented charset; a Pod stored before the
+		// rule keeps its slug as long as the update does not change it.
+		if err := model.ValidatePodSlug(req.Slug); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if strings.TrimSpace(req.DisplayName) == "" {
 		req.DisplayName = req.Slug
