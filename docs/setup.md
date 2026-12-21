@@ -168,6 +168,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
     --llm-url https://bifrost.example.com/v1 --llm-key <key> --llm-model <model>
 ```
 
+- **TLS & auth**: `--tls-mode selfsigned` is a valid production mode for
+  LAN / self-hosted use — FIDO2 is pinned to `https://localhost:<port>`
+  automatically. For a public hostname use `--domain` with `--tls-mode
+  acme-alpn` (or `acme-dns`). Dev auth is opt-in via `--auth-mode dev`; it
+  needs no passkey, so it is never the default on the `0.0.0.0` bind.
 - **Config** lives in `~/.config/ratchet/ratchet.env` (domain, TLS mode, LLM,
   auth, TTS backend). Container wiring — data dir, podman socket, sandbox
   image, listen port — is fixed in the unit and overrides the env file. Edit

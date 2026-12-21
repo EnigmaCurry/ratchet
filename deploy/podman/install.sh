@@ -134,12 +134,19 @@ if [[ ! -f "$ENV_FILE" || "$FORCE_ENV" == "true" ]]; then
         echo "error: --tls-mode $TLS_MODE needs --domain HOST (or use --tls-mode selfsigned)" >&2
         exit 1
     fi
-    # A selfsigned install with no domain is a local/test instance; default it
-    # to dev auth (like `just podman-dev`) unless an auth mode was given.
+    # A selfsigned install with no domain is a local/self-hosted instance. Pin
+    # FIDO2 auth to localhost by default: selfsigned is a fine production TLS
+    # mode, but dev auth needs no passkey, so it does not belong on the 0.0.0.0
+    # bind the Quadlet unit uses. Pass --auth-mode dev to use it anyway.
     if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" && "$AUTH_MODE_EXPLICIT" == "false" ]]; then
-        AUTH_MODE="dev"
-        log "selfsigned install without --domain: defaulting to dev auth (dev@localhost)."
-        log "  For FIDO2 passkey login use: --auth-mode fido --domain HOST"
+        AUTH_MODE="fido"
+        RATCHET_PUBLIC_URL="${RATCHET_PUBLIC_URL:-https://localhost:${PORT}}"
+        log "selfsigned install without --domain: defaulting to FIDO2 auth pinned to ${RATCHET_PUBLIC_URL}."
+        log "  Enroll your first passkey at the bootstrap URL printed by: journalctl -u ratchet.service"
+    fi
+    if [[ "$AUTH_MODE" == "dev" ]]; then
+        echo "warning: RATCHET_AUTH_MODE=dev needs no passkey and the Quadlet unit binds 0.0.0.0 —" >&2
+        echo "         anyone reachable on the network can sign in. Prefer fido for anything shared." >&2
     fi
     # FIDO2 pins the WebAuthn origin/RP ID. The container listens on :8443 (not
     # loopback), so fido needs a public URL — derived from --domain or supplied
