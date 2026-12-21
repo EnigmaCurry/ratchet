@@ -4,9 +4,10 @@ How to configure and deploy Ratchet. For what Ratchet is, see the
 [README](../README.md); for how it works, [design.md](design.md).
 
 Ratchet is always **HTTPS-only** and handles its own TLS certificates and
-FIDO2/WebAuthn passkey authentication. You can run it either as a **standalone
-single Go binary** (no reverse proxy required) or in **Docker Compose** behind
-Traefik TCP TLS passthrough.
+FIDO2/WebAuthn passkey authentication. You can run it as a **standalone single
+Go binary** (no reverse proxy required), in **Docker Compose** behind Traefik
+TCP TLS passthrough, or as **rootless Podman Quadlet** units with Ratchet bound
+directly to `:443`.
 
 ## Requirements
 
@@ -148,6 +149,49 @@ Encrypt's rate limits. `just acme-dns` prints the record again, and
 After first install, run `just bootstrap` to print a one-time enrollment URL
 (valid for 15 minutes) and open it to register your first login passkey. The
 URL is also in `just logs` from first boot.
+
+## Option C: Rootless Podman (Quadlet)
+
+On hosts that run Podman instead of Docker, `just podman-install`
+(`deploy/podman/install.sh`, units in `deploy/podman/quadlet/`) deploys the
+production stack as rootless Podman **Quadlet** units — systemd services
+generated from `.container`/`.network` files: the `ratchet` control plane and
+the `ratchet-phonon` TTS sidecar. Ratchet binds host `:443` **directly** and
+terminates its own TLS with the built-in FIDO2 login, so no reverse proxy or
+Traefik is involved. Pod sandboxes run through the user's rootless
+`podman.socket`, and `/dev/fuse` backs encrypted Pod workspaces.
+
+```bash
+# Builds the images on first run, writes ~/.config/ratchet/ratchet.env,
+# installs the Quadlet units, and starts the stack. Re-runnable to update.
+just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
+    --llm-url https://bifrost.example.com/v1 --llm-key <key> --llm-model <model>
+```
+
+- **Config** lives in `~/.config/ratchet/ratchet.env` (domain, TLS mode, LLM,
+  auth, TTS backend). Container wiring — data dir, podman socket, sandbox
+  image, listen port — is fixed in the unit and overrides the env file. Edit
+  the env file, then `systemctl --user restart ratchet.service`.
+- **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
+  DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
+  volume. `--data-dir` moves the state directory.
+- **Boot**: Quadlet services are systemd-generated, so the generator applies
+  each unit's `[Install]` section automatically — there is no
+  `systemctl enable`, and `is-enabled` shows `generated`. The installer turns
+  on `loginctl enable-linger` so the stack survives logout and returns at boot.
+- **Binding `:443` rootless** needs
+  `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443` (persist it in
+  `/etc/sysctl.d/`); the installer warns when it is not set. Pass `--port` to
+  run on a higher port instead.
+- **Lifecycle**: `just podman-status`, `just podman-logs`, `just podman-stop`,
+  `just podman-uninstall` (removes the units, keeps the data and volumes).
+- **acme-dns**: after the stack is up, run
+  `podman exec ratchet /usr/local/bin/ratchet tls acme-dns register --if-missing`
+  and publish the printed CNAME (same flow as the Compose option).
+
+The rootless-Podman *development* stack (`just podman-run`, dev auth +
+self-signed TLS on `:8443`) is described in
+[development.md](development.md#run-with-podman-rootless-containers).
 
 ## Operating (Compose)
 

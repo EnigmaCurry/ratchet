@@ -1,0 +1,5 @@
+[Network]
+NetworkName=ratchet-net
+
+[Install]
+WantedBy=default.target

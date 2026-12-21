@@ -1,0 +1,37 @@
+[Unit]
+Description=Ratchet Control Plane (rootless Podman)
+# Pod sandboxes are managed through the user's rootless podman socket.
+Wants=podman.socket
+After=podman.socket
+
+[Container]
+Image=localhost/ratchet:latest
+ContainerName=ratchet
+# Host :443 -> container :8443. Ratchet terminates its own TLS (acme-alpn /
+# acme-dns / files) and serves the built-in FIDO2 login directly; no reverse
+# proxy is involved. Binding :443 rootless needs
+#   sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+# (or run on a higher port; see deploy/podman/install.sh --port).
+PublishPort=443:8443
+Network=ratchet.network
+# Instance state (SQLite DB, TLS cert, blobs, skills) lives on the host, owned
+# by the user. UserNS=keep-id runs the container as the host user so it can
+# write here (a named volume would be owned by the image's ratchet uid instead).
+Volume=%h/.local/share/ratchet-podman/data:/data
+# Rootless podman API socket so Ratchet can create/manage Pod sandbox containers.
+Volume=%t/podman/podman.sock:/run/podman/podman.sock
+# /dev/fuse for gocryptfs encrypted Pod workspaces (the "-" adds it only if present).
+AddDevice=-/dev/fuse:/dev/fuse:rwm
+UserNS=keep-id
+# User-facing config (domain, TLS mode, LLM, auth, TTS backend, ...). Generated
+# by deploy/podman/install.sh; the Environment= wiring below overrides it.
+EnvironmentFile=%h/.config/ratchet/ratchet.env
+# Container wiring: these win over the env file (podman --env beats --env-file).
+Environment=RATCHET_DATA_DIR=/data
+Environment=RATCHET_CONTAINER_RUNTIME=podman
+Environment=RATCHET_DOCKER_HOST=unix:///run/podman/podman.sock
+Environment=RATCHET_SANDBOX_IMAGE=ratchet-sandbox:latest
+Environment=RATCHET_LISTEN_ADDR=:8443
+
+[Install]
+WantedBy=default.target

@@ -144,6 +144,26 @@ run: build
 podman-run:
     bash ./deploy/podman/run.sh
 
+# Install/update the production stack as rootless Podman Quadlet units (control plane on :443 + Phonon TTS), e.g. `just podman-install --domain ratchet.example.com`
+podman-install *args:
+    bash ./deploy/podman/install.sh install {{args}}
+
+# Remove the production Quadlet units (keeps instance state and the phonon cache volume)
+podman-uninstall:
+    bash ./deploy/podman/install.sh uninstall
+
+# Show the production Quadlet stack status
+podman-status:
+    systemctl --user status ratchet.service ratchet-phonon.service --no-pager
+
+# Follow the production Quadlet stack logs
+podman-logs *args:
+    journalctl --user -u ratchet.service -u ratchet-phonon.service -f {{args}}
+
+# Stop the production Quadlet stack
+podman-stop:
+    systemctl --user stop ratchet.service ratchet-phonon.service
+
 # Watch upstream GitHub pushes via gh and automatically pull, rebuild, and restart Ratchet
 sync-dev:
     bash ./scripts/sync-dev.sh

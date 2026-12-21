@@ -35,6 +35,10 @@ of the bundled Phonon container (`RATCHET_ENABLE_TTS=false` disables TTS),
 `RATCHET_IMAGE`/`RATCHET_SANDBOX_IMAGE`/`RATCHET_PHONON_IMAGE` pick the
 images, `RATCHET_DATA_DIR`/`RATCHET_PORT` move state and the listen port.
 
+For a **production** rootless-Podman deployment (control plane on `:443` with
+real TLS + FIDO2, managed by systemd Quadlet units), see
+[Option C in setup.md](setup.md#option-c-rootless-podman-quadlet).
+
 Ratchet is always **HTTPS-only**. By default it generates a persistent
 self-signed certificate under `$RATCHET_DATA_DIR/tls/` and listens on
 `127.0.0.1:8443` (open `https://localhost:8443` in your browser so WebAuthn

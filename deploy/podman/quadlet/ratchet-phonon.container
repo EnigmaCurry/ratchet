@@ -1,0 +1,11 @@
+[Container]
+Image=ghcr.io/gradium-ai/ptts-openai-server:latest
+ContainerName=ratchet-phonon
+Network=ratchet.network
+# Downloaded model cache survives restarts (named volume, auto-created by podman).
+Volume=ratchet-phonon-cache:/home/phonon/.cache/huggingface
+Environment=PTTS_LANG=en
+Environment=PTTS_QUANT=q8
+
+[Install]
+WantedBy=default.target
