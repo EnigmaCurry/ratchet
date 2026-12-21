@@ -711,6 +711,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         less \
         file \
         tree \
+        bsdextrautils \
+        gawk \
         jq \
         gettext-base \
         7zip \

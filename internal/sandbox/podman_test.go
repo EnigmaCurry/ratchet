@@ -37,6 +37,8 @@ func TestSandboxDockerfileUsesDebianTrixieSlim(t *testing.T) {
 		"\nFROM debian:trixie-slim\n",
 		"https://download.docker.com/linux/debian/gpg",
 		"https://download.docker.com/linux/debian ",
+		"bsdextrautils \\",
+		"gawk \\",
 		"bind9-dnsutils \\",
 		"rm -rf /etc/sudoers /etc/sudoers.d",
 		"groupadd -g 1000 ratchet",
