@@ -98,6 +98,26 @@ func (r RuntimeInfo) MemorySwapFor(memBytes int64) int64 {
 	return memBytes * 2
 }
 
+// CPUUpdateFor returns the CPU portion of a live resource update imposing
+// wantNano NanoCPUs (0 = no CPU limit), in the form the engine honors.
+// Docker accepts NanoCpus directly, but Podman 6.2.1 silently ignores NanoCpus
+// on POST /containers/{id}/update while honoring CpuPeriod+CpuQuota (and
+// deriving NanoCpus from them). One CPU is 1e9 NanoCPUs over a 100 000 µs
+// period, so the quota is wantNano/1e4 µs, rounded and clamped to the CFS
+// 1 000 µs minimum.
+func (r RuntimeInfo) CPUUpdateFor(wantNano int64) ContainerResourcesUpdate {
+	if wantNano <= 0 {
+		return ContainerResourcesUpdate{}
+	}
+	if r.IsPodman() {
+		return ContainerResourcesUpdate{
+			CPUPeriod: 100_000,
+			CPUQuota:  max(int64(1000), (wantNano+5_000)/10_000),
+		}
+	}
+	return ContainerResourcesUpdate{NanoCPUs: wantNano}
+}
+
 // InspectRuntime queries GET /info on the Docker/Podman compatible socket and
 // returns detected runtime metadata.
 func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) {

@@ -4078,10 +4078,14 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 		upd.Memory = wantMem
 		upd.MemorySwap = rt.MemorySwapFor(wantMem)
 	}
+	var cpuUpd ContainerResourcesUpdate
 	if wantNano > 0 && wantNano != curNano {
-		upd.NanoCPUs = wantNano
+		cpuUpd = rt.CPUUpdateFor(wantNano)
+		upd.NanoCPUs = cpuUpd.NanoCPUs
+		upd.CPUPeriod = cpuUpd.CPUPeriod
+		upd.CPUQuota = cpuUpd.CPUQuota
 	}
-	if upd.Memory > 0 || upd.NanoCPUs > 0 {
+	if upd.Memory > 0 || upd.NanoCPUs > 0 || upd.CPUPeriod > 0 || upd.CPUQuota > 0 {
 		if uerr := m.docker.UpdateContainerResources(ctx, insp.ID, upd); uerr != nil {
 			if idle {
 				m.removePodContainersLocked(ctx, ps, pod, insp.ID)
@@ -4097,8 +4101,8 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 		}
 		// An encrypted Pod's crypt helper (gocryptfs) has the Pod's CPU limit
 		// too, so a bot cannot use the FUSE server to get around its own.
-		if pod.Encrypted && upd.NanoCPUs > 0 {
-			_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs})
+		if pod.Encrypted && (cpuUpd.NanoCPUs > 0 || cpuUpd.CPUQuota > 0) {
+			_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), cpuUpd)
 		}
 	}
 

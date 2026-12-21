@@ -163,6 +163,12 @@ type ContainerResourcesUpdate struct {
 	Memory     int64
 	MemorySwap int64
 	NanoCPUs   int64
+	// CPUPeriod and CPUQuota express a CPU limit as a CFS quota over a period
+	// (both in microseconds). Podman 6.2.1 silently ignores NanoCpus on
+	// /update but honors CpuPeriod+CpuQuota (deriving NanoCpus from them), so
+	// the Podman path sends these instead. 0 = omit.
+	CPUPeriod int64
+	CPUQuota  int64
 }
 
 // ContainerTopResponse mirrors Docker's container top payload.
@@ -803,6 +809,12 @@ func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, 
 	}
 	if res.NanoCPUs > 0 {
 		body["NanoCpus"] = res.NanoCPUs
+	}
+	if res.CPUPeriod > 0 {
+		body["CpuPeriod"] = res.CPUPeriod
+	}
+	if res.CPUQuota > 0 {
+		body["CpuQuota"] = res.CPUQuota
 	}
 	if len(body) == 0 {
 		return nil

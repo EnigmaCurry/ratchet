@@ -223,6 +223,92 @@ func TestInspectRuntimeAndPodmanHostConfig(t *testing.T) {
 	_ = model.Pod{}
 }
 
+// TestCPUUpdateForPodmanUsesQuotaAndPeriod pins the live CPU update
+// conversion: Podman gets a CFS quota over a 100 000 µs period (because
+// Podman 6.2.1 silently ignores NanoCpus on /update), Docker keeps NanoCpus,
+// and 0 stays unlimited on both.
+func TestCPUUpdateForPodmanUsesQuotaAndPeriod(t *testing.T) {
+	podman := RuntimeInfo{Kind: "podman"}
+	docker := RuntimeInfo{Kind: "docker"}
+
+	for _, tc := range []struct {
+		wantNano  int64
+		wantQuota int64
+	}{
+		{2_500_000_000, 250_000}, // 2.5 CPUs
+		{1_000_000_000, 100_000}, // 1.0 CPU
+		{100_000_000, 10_000},    // 0.1 CPU
+		{5_000_000, 1_000},       // below the 1 ms CFS minimum
+	} {
+		pu := podman.CPUUpdateFor(tc.wantNano)
+		if pu.NanoCPUs != 0 {
+			t.Errorf("podman %d: NanoCPUs = %d, want 0", tc.wantNano, pu.NanoCPUs)
+		}
+		if pu.CPUPeriod != 100_000 {
+			t.Errorf("podman %d: CPUPeriod = %d, want 100000", tc.wantNano, pu.CPUPeriod)
+		}
+		if pu.CPUQuota != tc.wantQuota {
+			t.Errorf("podman %d: CPUQuota = %d, want %d", tc.wantNano, pu.CPUQuota, tc.wantQuota)
+		}
+
+		du := docker.CPUUpdateFor(tc.wantNano)
+		if du.NanoCPUs != tc.wantNano {
+			t.Errorf("docker %d: NanoCPUs = %d, want %d", tc.wantNano, du.NanoCPUs, tc.wantNano)
+		}
+		if du.CPUPeriod != 0 || du.CPUQuota != 0 {
+			t.Errorf("docker %d: CPUPeriod/CPUQuota = %d/%d, want 0/0", tc.wantNano, du.CPUPeriod, du.CPUQuota)
+		}
+	}
+
+	if pu := podman.CPUUpdateFor(0); pu.NanoCPUs != 0 || pu.CPUPeriod != 0 || pu.CPUQuota != 0 {
+		t.Errorf("podman 0: = %+v, want empty", pu)
+	}
+	if du := docker.CPUUpdateFor(0); du.NanoCPUs != 0 || du.CPUPeriod != 0 || du.CPUQuota != 0 {
+		t.Errorf("docker 0: = %+v, want empty", du)
+	}
+}
+
+// TestUpdateContainerResourcesSerializesPodmanCPUQuota verifies the client
+// sends CpuPeriod/CpuQuota (and omits NanoCpus) when a caller asks for them.
+func TestUpdateContainerResourcesSerializesPodmanCPUQuota(t *testing.T) {
+	var mu sync.Mutex
+	var updated map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/update") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			updated = body
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"Warnings":[]}`)
+	}))
+	defer srv.Close()
+
+	m, err := NewManager(config.Config{DockerHost: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.docker.UpdateContainerResources(context.Background(), "cid-1", ContainerResourcesUpdate{
+		CPUPeriod: 100_000,
+		CPUQuota:  250_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if updated == nil {
+		t.Fatal("no update body captured")
+	}
+	if _, hasNano := updated["NanoCpus"]; hasNano {
+		t.Errorf("update body carries NanoCpus: %v", updated)
+	}
+	if updated["CpuPeriod"] != float64(100_000) || updated["CpuQuota"] != float64(250_000) {
+		t.Errorf("update body = %v, want CpuPeriod=100000 CpuQuota=250000", updated)
+	}
+}
+
 func TestPodmanRuntimeLogsExperimentalWarningOnce(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Server", "Libpod/5.2.0")

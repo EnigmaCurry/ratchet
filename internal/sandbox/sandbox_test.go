@@ -915,6 +915,8 @@ func (f *fakeDocker) handleContainerUpdate(w http.ResponseWriter, r *http.Reques
 		Memory     int64 `json:"Memory"`
 		MemorySwap int64 `json:"MemorySwap"`
 		NanoCPUs   int64 `json:"NanoCpus"`
+		CpuPeriod  int64 `json:"CpuPeriod"`
+		CpuQuota   int64 `json:"CpuQuota"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
@@ -933,6 +935,9 @@ func (f *fakeDocker) handleContainerUpdate(w http.ResponseWriter, r *http.Reques
 	}
 	if body.NanoCPUs > 0 {
 		c.nanoCPUs = body.NanoCPUs
+	}
+	if body.CpuQuota > 0 && body.CpuPeriod > 0 {
+		c.nanoCPUs = (body.CpuQuota * 1_000_000_000) / body.CpuPeriod
 	}
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusOK)
