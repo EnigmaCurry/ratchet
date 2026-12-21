@@ -1733,9 +1733,30 @@ type podWorkspaceResetter interface {
 	RecreatePodWorkspace(ctx context.Context, pod model.Pod) error
 }
 
+// podHistoryResetter is the slice of the store the workspace reset endpoint
+// uses to wipe a Pod's chat/history rows in one transaction.
+// *store.SQLiteStore implements it.
+type podHistoryResetter interface {
+	ResetPodHistory(ctx context.Context, podID string) error
+}
+
+// podTasksLister is the optional store seam for listing a Pod's child tasks
+// (kind == "task") so the reset stops and wipes them too.
+type podTasksLister interface {
+	ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error)
+}
+
+// actorHistoryResetter is the optional actor seam that stops bots and clears
+// their in-memory live stream and prompt-usage state in one call.
+type actorHistoryResetter interface {
+	ResetBotHistoryState(botIDs []string)
+}
+
 // handleResetPodWorkspace deletes a Pod's /workspace volume and recreates it
-// fresh and empty, keeping the Pod, its bots, chat transcripts, schedules,
-// webhooks, access members and encryption key intact.
+// fresh and empty, and wipes the Pod's chat transcripts, child tasks,
+// checkpoints, mailbox/speech events, spilled blobs, and uploaded chat media —
+// while keeping the Pod, its config, access members, webhooks, bookmarks,
+// encryption key, and surviving parent bots (with their settings) intact.
 func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -1752,32 +1773,159 @@ func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "sandbox workspace reset unavailable")
 		return
 	}
-	if s.deps.Actor != nil {
-		if bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); err == nil {
-			for _, b := range bots {
-				s.deps.Actor.StopBot(b.ID)
+
+	// Collect parent bots and (when the store supports it) child tasks so both
+	// are stopped and cleared before the workspace and DB are wiped.
+	var parents []model.Bot
+	if bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); err == nil {
+		parents = bots
+	}
+	var tasks []model.Bot
+	if lister, ok := s.deps.Store.(podTasksLister); ok {
+		if ts, err := lister.ListTasksByPod(r.Context(), pod.ID); err == nil {
+			tasks = ts
+		}
+	}
+	allBotIDs := make([]string, 0, len(parents)+len(tasks))
+	for _, b := range parents {
+		allBotIDs = append(allBotIDs, b.ID)
+	}
+	for _, t := range tasks {
+		allBotIDs = append(allBotIDs, t.ID)
+	}
+
+	stopAllBots := func() {
+		if ar, ok := s.deps.Actor.(actorHistoryResetter); ok {
+			ar.ResetBotHistoryState(allBotIDs)
+			return
+		}
+		if s.deps.Actor != nil {
+			for _, id := range allBotIDs {
+				s.deps.Actor.StopBot(id)
 			}
 		}
 	}
+	stopAllBots()
+
+	// Best-effort: read surviving parent bots' custom avatar texture files
+	// (referenced from AvatarConfig) before the volume is recreated. Only done
+	// while the Pod is unlocked (a locked encrypted Pod cannot read the volume).
+	var savedAvatarFiles map[string][]byte
+	if !s.isPodLocked(pod) && s.deps.Sandbox != nil {
+		savedAvatarFiles = s.saveBotAvatarTextureFiles(r.Context(), pod, parents)
+	}
+
 	if s.podSSH != nil {
 		s.podSSH.ClosePod(pod.ID)
 	}
 	s.ClosePodPreviewTunnels(pod.ID)
 	s.ClosePodCDPSessions(pod.ID)
 	s.closePodSpeech(pod.ID)
+
+	// Recreate the volume FIRST: if it fails (e.g. 409 ErrForeignInstance) the
+	// chat history and child tasks are left untouched.
 	if err := resetter.RecreatePodWorkspace(r.Context(), pod); err != nil {
 		writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
 		return
 	}
+
+	if hreset, ok := s.deps.Store.(podHistoryResetter); ok {
+		if err := hreset.ResetPodHistory(r.Context(), pod.ID); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
+
+	s.purgePodTTSSummaries(r.Context(), pod.ID)
+	s.ttsSummaryMu.Lock()
+	for _, id := range allBotIDs {
+		delete(s.ttsSummaries, id)
+	}
+	s.ttsSummaryMu.Unlock()
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
+	s.removePodDiskDirs(pod.ID)
+	s.closePodSpeech(pod.ID)
+
+	// Re-run the in-memory reset now that the DB rows are gone so any turn
+	// goroutine that exited during RecreatePodWorkspace cannot leave a stale
+	// live/usage entry behind.
+	stopAllBots()
+
+	if len(savedAvatarFiles) > 0 && !s.isPodLocked(pod) {
+		for path, data := range savedAvatarFiles {
+			_, _ = s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, path, bytes.NewReader(data))
+		}
+	}
 	if pod.Encrypted && !s.isPodLocked(pod) && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
+
 	s.publishPodVMStatus(r.Context(), pod)
 	s.publishWorkspaceChanged(pod, []string{"/workspace"}, "reset")
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_history_reset", PodID: pod.ID, Payload: map[string]any{"pod_id": pod.ID}})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"pod_id": pod.ID, "vm_status": s.podVMStatus(r.Context(), pod)})
+}
+
+// avatarTextureWorkspacePath resolves an avatar_config texture field to a clean
+// /workspace/bots/... path. It returns "" when the field is not a files URL
+// (whose `path` query parameter names a /workspace/bots/ file) or a bare
+// /workspace/bots/ path.
+func avatarTextureWorkspacePath(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if i := strings.Index(v, "?"); i >= 0 {
+		if q, err := url.ParseQuery(v[i+1:]); err == nil {
+			if p := q.Get("path"); p != "" {
+				v = p
+			}
+		}
+	}
+	if !strings.HasPrefix(v, "/workspace/bots/") {
+		return ""
+	}
+	clean := filepath.Clean(v)
+	if !strings.HasPrefix(clean, "/workspace/bots/") {
+		return ""
+	}
+	return clean
+}
+
+// saveBotAvatarTextureFiles reads (best-effort, capped at 8 MiB) the avatar
+// texture files referenced by surviving bots' AvatarConfig so they can be
+// restored after RecreatePodWorkspace deletes the volume.
+func (s *Server) saveBotAvatarTextureFiles(ctx context.Context, pod model.Pod, bots []model.Bot) map[string][]byte {
+	saved := map[string][]byte{}
+	for _, b := range bots {
+		if strings.TrimSpace(b.AvatarConfig) == "" {
+			continue
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(b.AvatarConfig), &cfg); err != nil {
+			continue
+		}
+		for _, key := range []string{"texture", "torsoTexture"} {
+			raw, _ := cfg[key].(string)
+			clean := avatarTextureWorkspacePath(raw)
+			if clean == "" {
+				continue
+			}
+			if _, ok := saved[clean]; ok {
+				continue
+			}
+			preview, err := s.deps.Sandbox.ReadWorkspaceFile(ctx, pod, clean, 8<<20)
+			if err != nil {
+				continue
+			}
+			saved[clean] = preview.Data
+		}
+	}
+	return saved
 }
 
 // deletePodAndResources stops a Pod's bots, locks its Vault slot, closes active

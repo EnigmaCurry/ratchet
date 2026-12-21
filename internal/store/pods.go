@@ -382,6 +382,61 @@ func (s *SQLiteStore) DeletePod(ctx context.Context, id string) error {
 	return nil
 }
 
+// ResetPodHistory wipes a Pod's chat transcripts and everything derived from
+// them — messages (and their FTS index), speech events, checkpoints, mailbox
+// events, task chains, cached memory/skills, one-shot and child-task schedules,
+// and every child task — while preserving the Pod's configuration, members,
+// webhooks, bookmarks, encryption key, and its surviving parent bots (including
+// their settings and sealed env/task columns). Surviving parent bots' runtime
+// columns are reset to clean idle defaults. The wipe runs atomically in a
+// single transaction and succeeds without unlocking a locked encrypted Pod,
+// because it only touches the bots' runtime columns (state,
+// active_checkpoint_id, next_task_seq) and never the sealed env_json or the
+// encrypted task text fields.
+func (s *SQLiteStore) ResetPodHistory(ctx context.Context, podID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var one int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM pods WHERE id = ?`, podID).Scan(&one); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+
+	// Pod-scoped bot IDs, resolved before the child-task rows are removed so the
+	// subqueries see every bot (parents and tasks) of the Pod.
+	podBots := `SELECT id FROM bots WHERE pod_id = ?`
+	stmts := []struct {
+		query string
+		args  []any
+	}{
+		{`DELETE FROM messages_fts WHERE bot_id IN (` + podBots + `)`, []any{podID}},
+		{`DELETE FROM messages WHERE pod_id = ?`, []any{podID}},
+		{`DELETE FROM speech_events WHERE pod_id = ?`, []any{podID}},
+		{`DELETE FROM checkpoints WHERE bot_id IN (` + podBots + `)`, []any{podID}},
+		{`DELETE FROM mailbox_events WHERE pod_id = ?`, []any{podID}},
+		{`DELETE FROM task_chains WHERE pod_id = ?`, []any{podID}},
+		{`DELETE FROM cached_bot_memory WHERE bot_id IN (` + podBots + `)`, []any{podID}},
+		{`DELETE FROM cached_pod_skills WHERE pod_id = ?`, []any{podID}},
+		// Child-task schedules and one-shot conversation timers go; parent bots'
+		// recurring cron schedules survive.
+		{`DELETE FROM schedules WHERE bot_id IN (` + podBots + `) AND (kind = 'once' OR bot_id IN (SELECT id FROM bots WHERE pod_id = ? AND kind = 'task'))`, []any{podID, podID}},
+		{`DELETE FROM bots WHERE pod_id = ? AND kind = 'task'`, []any{podID}},
+		{`UPDATE bots SET state = 'sleeping', active_checkpoint_id = '', next_task_seq = 0 WHERE pod_id = ?`, []any{podID}},
+	}
+	for _, st := range stmts {
+		if _, err := tx.ExecContext(ctx, st.query, st.args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // ReorderPods persists a new drag-and-drop ordering for all Pods. podIDs is the
 // desired full (or partial) order; every supplied ID must exist (duplicates are
 // ignored). Unmentioned Pods keep their relative order and are appended after

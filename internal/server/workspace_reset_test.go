@@ -9,9 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -23,9 +26,11 @@ import (
 )
 
 // TestResetPodWorkspace verifies the unencrypted Pod path: the owner can reset
-// the workspace (calling StopBot and RecreatePodWorkspace) while the Pod, its
-// bots, chat messages, env, schedules and access members all stay intact; a
-// non-owner is denied; and a foreign-instance error maps to 409 Conflict.
+// the workspace (recreating the volume and wiping chat messages, child tasks,
+// spilled blobs and uploaded chat media) while the Pod config, parent bots,
+// their settings, recurring cron schedules, and access members all stay intact;
+// a bot's custom /workspace/bots avatar texture is preserved; a non-owner is
+// denied; and a foreign-instance error maps to 409 without wiping history.
 func TestResetPodWorkspace(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
@@ -38,32 +43,73 @@ func TestResetPodWorkspace(t *testing.T) {
 	owner := "ryan@rymcg.tech"
 	viewer := "viewer@example.com"
 
+	blobsDir := filepath.Join(tmp, "blobs")
+	dataDir := filepath.Join(tmp, "data")
+
 	pod, err := st.CreatePod(ctx, model.Pod{Slug: "reset-me", DisplayName: "Reset Me", CreatedBy: owner, Env: map[string]string{"FOO": "bar"}})
 	if err != nil {
 		t.Fatalf("CreatePod: %v", err)
 	}
-	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "resetbot", DisplayName: "Reset Bot"})
+	texturePath := "/workspace/bots/resetbot/goldeneye-texture.png"
+	avatarCfg := `{"texture":"/api/pods/` + pod.ID + `/files?path=` + url.QueryEscape(texturePath) + `"}`
+	bot, err := st.CreateBot(ctx, model.Bot{
+		PodID: pod.ID, Name: "resetbot", DisplayName: "Reset Bot", SystemPrompt: "sys",
+		Model: "m1", AvatarHead: model.AvatarHeadGoldeneye, AvatarConfig: avatarCfg,
+		Env: map[string]string{"B": "1"}, DisabledSkills: []string{"web_search"},
+	})
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
+	}
+	task, err := st.CreateTask(ctx, model.Bot{ParentBotID: bot.ID, TaskTitle: "child task"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
 	}
 	if _, err := st.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage, Sender: owner, ChainID: "chain-1", Content: "hello"}); err != nil {
 		t.Fatalf("AppendMessage: %v", err)
 	}
-	if _, err := st.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", Spec: "2027-01-01T00:00:00Z", Prompt: "run", Enabled: true}); err != nil {
-		t.Fatalf("CreateSchedule: %v", err)
+	if _, err := st.AppendMessage(ctx, model.Message{BotID: task.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage, Sender: owner, ChainID: "chain-2", Content: "task note"}); err != nil {
+		t.Fatalf("AppendMessage task: %v", err)
+	}
+	// Recurring cron survives; the one-shot conversation timer is wiped.
+	if _, err := st.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "cron", Spec: "0 * * * *", Prompt: "tick", Enabled: true, NextRunAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatalf("CreateSchedule cron: %v", err)
+	}
+	if _, err := st.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", Spec: "60", Prompt: "once", Enabled: true, NextRunAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatalf("CreateSchedule once: %v", err)
 	}
 	if err := st.SetPodMember(ctx, pod.ID, viewer, model.PodRoleViewer); err != nil {
 		t.Fatalf("SetPodMember: %v", err)
 	}
 
+	// Real spilled-blob and uploaded-chat-media dirs the reset must remove.
+	blobFile := filepath.Join(blobsDir, pod.ID, "spilled.txt")
+	mediaFile := filepath.Join(dataDir, "media", pod.ID, "upload.png")
+	if err := os.MkdirAll(filepath.Dir(blobFile), 0o755); err != nil {
+		t.Fatalf("mkdir blobs: %v", err)
+	}
+	if err := os.WriteFile(blobFile, []byte("blob"), 0o644); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(mediaFile), 0o755); err != nil {
+		t.Fatalf("mkdir media: %v", err)
+	}
+	if err := os.WriteFile(mediaFile, []byte("media"), 0o644); err != nil {
+		t.Fatalf("write media: %v", err)
+	}
+
 	sb := newFakeSandbox()
+	sb.mu.Lock()
+	sb.bytes[texturePath] = []byte("texture-bytes")
+	sb.mu.Unlock()
 	fa := &fakeActor{st: st}
-	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User"}
+	hub := &fakeHub{}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", BlobsDir: blobsDir, DataDir: dataDir}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
 		Sandbox:         sb,
 		Actor:           fa,
+		Hub:             hub,
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
 	})
@@ -89,43 +135,94 @@ func TestResetPodWorkspace(t *testing.T) {
 		t.Errorf("pod_id = %v, want %q", resp["pod_id"], pod.ID)
 	}
 
-	// RecreatePodWorkspace and StopBot were called.
+	// RecreatePodWorkspace was called once.
 	sb.mu.Lock()
 	recreated := append([]string(nil), sb.recreatedPods...)
 	sb.mu.Unlock()
 	if len(recreated) != 1 || recreated[0] != pod.ID {
 		t.Errorf("RecreatePodWorkspace calls = %v, want [%s]", recreated, pod.ID)
 	}
+
+	// Both the parent bot and the child task were stopped.
 	fa.mu.Lock()
-	stopped := fa.stopped[bot.ID]
+	stoppedBot := fa.stopped[bot.ID]
+	stoppedTask := fa.stopped[task.ID]
 	fa.mu.Unlock()
-	if !stopped {
-		t.Error("StopBot not called for the pod's bot")
+	if !stoppedBot {
+		t.Error("parent bot not stopped")
+	}
+	if !stoppedTask {
+		t.Error("child task not stopped")
 	}
 
-	// Pod, bot, message, env, schedule and members are all intact.
-	got, err := st.GetPod(ctx, pod.ID)
+	// Pod config, parent bot settings and the recurring cron schedule survive.
+	gotPod, err := st.GetPod(ctx, pod.ID)
 	if err != nil {
 		t.Fatalf("pod gone after reset: %v", err)
 	}
-	if got.Slug != "reset-me" || got.Env["FOO"] != "bar" {
-		t.Errorf("pod config lost: slug=%q env=%v", got.Slug, got.Env)
+	if gotPod.Slug != "reset-me" || gotPod.Env["FOO"] != "bar" {
+		t.Errorf("pod config lost: slug=%q env=%v", gotPod.Slug, gotPod.Env)
 	}
 	bots, err := st.ListBotsByPod(ctx, pod.ID)
 	if err != nil || len(bots) != 1 {
 		t.Fatalf("bots after reset = %v (err %v)", bots, err)
 	}
-	msgs, err := st.ListMessages(ctx, bot.ID, 0, 100)
-	if err != nil || len(msgs) != 1 || msgs[0].Content != "hello" {
-		t.Fatalf("messages after reset = %+v (err %v)", msgs, err)
+	gotBot := bots[0]
+	if gotBot.Name != "resetbot" || gotBot.Model != "m1" || gotBot.SystemPrompt != "sys" ||
+		gotBot.AvatarHead != model.AvatarHeadGoldeneye || gotBot.AvatarConfig != avatarCfg ||
+		gotBot.Env["B"] != "1" || len(gotBot.DisabledSkills) != 1 || gotBot.DisabledSkills[0] != "web_search" {
+		t.Errorf("parent bot settings lost: %+v", gotBot)
+	}
+	if gotBot.State != model.BotStateSleeping || gotBot.ActiveCheckpointID != "" {
+		t.Errorf("parent runtime not reset: state=%q cp=%q", gotBot.State, gotBot.ActiveCheckpointID)
 	}
 	schedules, err := st.ListSchedulesByBot(ctx, bot.ID)
-	if err != nil || len(schedules) != 1 {
-		t.Fatalf("schedules after reset = %+v (err %v)", schedules, err)
+	if err != nil || len(schedules) != 1 || schedules[0].Kind != "cron" {
+		t.Fatalf("schedules after reset = %+v (err %v), want only the cron", schedules, err)
 	}
 	members, err := st.ListPodMembers(ctx, pod.ID)
 	if err != nil || len(members) != 2 {
 		t.Fatalf("members after reset = %+v (err %v)", members, err)
+	}
+
+	// Chat messages and child tasks are wiped.
+	msgs, err := st.ListMessages(ctx, bot.ID, 0, 100)
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("messages after reset = %+v (err %v), want empty", msgs, err)
+	}
+	tasks, err := st.ListTasksByPod(ctx, pod.ID)
+	if err != nil || len(tasks) != 0 {
+		t.Fatalf("tasks after reset = %+v (err %v), want none", tasks, err)
+	}
+
+	// Spilled blobs and uploaded chat media dirs are wiped.
+	if _, err := os.Stat(blobFile); !os.IsNotExist(err) {
+		t.Errorf("blob file still exists after reset (stat err %v)", err)
+	}
+	if _, err := os.Stat(mediaFile); !os.IsNotExist(err) {
+		t.Errorf("media file still exists after reset (stat err %v)", err)
+	}
+
+	// The bot's avatar texture file was restored after RecreatePodWorkspace.
+	sb.mu.Lock()
+	restored := append([]byte(nil), sb.workspaceFiles[texturePath]...)
+	sb.mu.Unlock()
+	if string(restored) != "texture-bytes" {
+		t.Errorf("avatar texture not restored: %q", restored)
+	}
+
+	// pod_history_reset SSE event published.
+	hub.mu.Lock()
+	evts := append([]model.SSEEvent(nil), hub.evts...)
+	hub.mu.Unlock()
+	found := false
+	for _, ev := range evts {
+		if ev.Type == "pod_history_reset" && ev.PodID == pod.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("pod_history_reset SSE event not published; events = %+v", evts)
 	}
 
 	// A non-owner (viewer) member is denied: the pod_members ACL seam answers
@@ -135,13 +232,20 @@ func TestResetPodWorkspace(t *testing.T) {
 		t.Fatalf("viewer reset expected 404, got %d", rec.Code)
 	}
 
-	// A foreign-instance refusal from the sandbox maps to 409 Conflict.
+	// A foreign-instance refusal maps to 409 and leaves DB history intact.
+	if _, err := st.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage, Sender: owner, ChainID: "chain-3", Content: "keep me"}); err != nil {
+		t.Fatalf("AppendMessage before foreign reset: %v", err)
+	}
 	sb.mu.Lock()
 	sb.recreateErr = sandbox.ErrForeignInstance
 	sb.mu.Unlock()
 	rec = do(owner, http.MethodPost, "/api/pods/"+pod.ID+"/workspace/reset")
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("foreign reset expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	msgs, err = st.ListMessages(ctx, bot.ID, 0, 100)
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "keep me" {
+		t.Fatalf("foreign reset wiped history: messages = %+v (err %v)", msgs, err)
 	}
 }
 

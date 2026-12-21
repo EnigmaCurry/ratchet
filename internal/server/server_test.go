@@ -147,6 +147,17 @@ func (f *fakeActor) StopBot(botID string) bool {
 	return true
 }
 
+func (f *fakeActor) ResetBotHistoryState(botIDs []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopped == nil {
+		f.stopped = map[string]bool{}
+	}
+	for _, id := range botIDs {
+		f.stopped[id] = true
+	}
+}
+
 func (f *fakeActor) ResumeBotHops(ctx context.Context, botID string) (int, error) {
 	return f.st.ResumePausedMailbox(ctx, botID)
 }

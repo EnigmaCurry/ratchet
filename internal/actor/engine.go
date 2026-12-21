@@ -830,6 +830,32 @@ func (e *Engine) StopBot(botID string) bool {
 	return true
 }
 
+// ResetBotHistoryState stops any in-flight turn for every bot in botIDs, then
+// clears the in-memory live-stream entries, task-metadata start markers, and
+// compactor prompt-usage memory so a wiped transcript leaves no stale live
+// state or token count behind. It is idempotent and safe for bot IDs that no
+// longer exist in the store.
+func (e *Engine) ResetBotHistoryState(botIDs []string) {
+	for _, id := range botIDs {
+		e.StopBot(id)
+	}
+	e.mu.Lock()
+	for _, id := range botIDs {
+		delete(e.taskMetaStarted, id)
+	}
+	e.mu.Unlock()
+	e.liveMu.Lock()
+	for _, id := range botIDs {
+		delete(e.live, id)
+	}
+	e.liveMu.Unlock()
+	if f, ok := e.deps.Compactor.(interface{ ForgetPromptUsage(string) }); ok {
+		for _, id := range botIDs {
+			f.ForgetPromptUsage(id)
+		}
+	}
+}
+
 // ResumeBotHops resumes paused_hop_limit mailbox events for botID and wakes it.
 func (e *Engine) ResumeBotHops(ctx context.Context, botID string) (int, error) {
 	bot, err := e.deps.Store.GetBot(ctx, botID)

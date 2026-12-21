@@ -4065,6 +4065,11 @@ const sandbox = {
     previewAvatarHead: "",
     previewAvatarConfig: "",
     selectedBotId: "bot-1",
+    threads: new Map(),
+    streams: new Map(),
+    contextUsage: new Map(),
+    botStates: new Map(),
+    pendingAttachments: new Map(),
   },
   $: (sel, root = documentStub) => (root && typeof root.querySelector === "function" ? root.querySelector(sel) : null),
   $$: (sel, root = documentStub) => (root && typeof root.querySelectorAll === "function" ? root.querySelectorAll(sel) : []),
@@ -4304,7 +4309,7 @@ function assertNoModalFooter(label) {
     const recreateBtn = dangerPane.querySelector('button[data-action="recreate-pod-workspace"]');
     assert.ok(recreateBtn, "danger zone must render recreate-pod-workspace button");
     assert.equal(recreateBtn.getAttribute("data-pod-id"), "pod-1");
-    assert.equal(recreateBtn.textContent, "Delete & Recreate Workspace");
+    assert.equal(recreateBtn.textContent, "Reset Workspace & History");
 
     const deleteBtn = dangerPane.querySelector('button[data-action="delete-pod"]');
     assert.ok(deleteBtn, "danger zone must render delete-pod button");
@@ -4312,11 +4317,25 @@ function assertNoModalFooter(label) {
     assert.equal(deleteBtn.textContent, "Permanently Delete Pod");
 
     // recreatePodWorkspace (unencrypted) POSTs /api/pods/{id}/workspace/reset
-    // with no body, refreshes vm_status + podTop, and toasts success:
+    // with no body, refreshes vm_status + podTop, purges cached chat/task state,
+    // and toasts success:
     apiCalls = [];
     toasts = [];
     sandbox.podTop.podId = "pod-1";
     apiImpl = async () => ({ pod_id: "pod-1", vm_status: { state: "reaped", running: false, tmux_active: false } });
+
+    // Seed cached transcripts, streams, context usage, bot state, and a nested
+    // child task so the reset's client purge can be verified below.
+    vm.runInContext('state.threads.set("bot-1", { messages: [{ seq: 1, role: "user" }] }); ' +
+      'state.threads.set("bot-2", { messages: [{ seq: 1, role: "user" }] }); ' +
+      'state.threads.set("task-1", { messages: [{ seq: 1, role: "user" }] }); ' +
+      'state.streams.set("bot-1", { botId: "bot-1", content: "streaming" }); ' +
+      'state.streams.set("task-1", { botId: "task-1", content: "streaming" }); ' +
+      'state.contextUsage.set("bot-1", { tokens: 123, window: 8000 }); ' +
+      'state.contextUsage.set("bot-2", { tokens: 45, window: 8000 }); ' +
+      'state.botStates.set("bot-1", { state: "thinking", current_activity: "bash", seq: 9 }); ' +
+      'state.pods[0].bots[0].tasks = [{ id: "task-1", kind: "task", parent_bot_id: "bot-1", name: "task-1", task_title: "Fix modal footer" }];', sandbox);
+
     await vm.runInContext('recreatePodWorkspace("pod-1")', sandbox);
     assert.equal(apiCalls.length, 1, "recreatePodWorkspace must POST exactly once");
     assert.equal(apiCalls[0].url, "/api/pods/pod-1/workspace/reset");
@@ -4324,8 +4343,20 @@ function assertNoModalFooter(label) {
     assert.equal(apiCalls[0].opts.body, undefined, "unencrypted recreate sends no body");
     assert.equal(sandbox.state.pods[0].vm_status.state, "reaped", "vm_status must update from the reset response");
     assert.equal(sandbox.podTop.vm.state, "reaped", "podTop must refresh for the recreated Pod");
-    assert.ok(toasts.some((t) => t.msg === "Pod workspace recreated" && t.kind === "ok"), "success toast shown");
+    assert.ok(toasts.some((t) => t.msg === "Pod workspace and history reset" && t.kind === "ok"), "success toast shown");
     sandbox.podTop.podId = null;
+
+    // The reset purges every cached transcript, stream, and context-usage entry
+    // for the Pod's bots and child tasks, clears the parent's nested child
+    // tasks, and keeps the parent bots (and their settings) intact:
+    assert.equal(sandbox.state.threads.size, 0, "reset must clear all cached threads for pod-1");
+    assert.equal(sandbox.state.streams.size, 0, "reset must clear all cached streams for pod-1");
+    assert.equal(sandbox.state.contextUsage.size, 0, "reset must clear all cached context usage for pod-1");
+    assert.equal(sandbox.state.pods[0].bots[0].tasks.length, 0, "reset must clear the parent bot's child tasks");
+    assert.equal(sandbox.state.pods[0].bots.length, 3, "reset must keep the Pod's bots intact");
+    assert.equal(sandbox.state.pods[0].bots[0].id, "bot-1", "parent bot-1 survives");
+    assert.equal(sandbox.state.pods[0].bots[0].display_name, "Coder", "parent bot-1 keeps its settings");
+    assert.equal(sandbox.state.pods[0].bots[1].id, "bot-2", "parent bot-2 survives");
   }
 
   // Opening Pod Settings directly on initialTab: "bots" mounts .modal-foot hidden immediately:

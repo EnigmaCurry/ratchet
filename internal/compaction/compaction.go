@@ -439,7 +439,10 @@ func (c *Compactor) RecordPromptUsage(botID, checkpointID string, promptTokens i
 	c.usage[botID] = promptUsage{checkpointID: checkpointID, promptTokens: promptTokens, throughSeq: throughSeq}
 }
 
-func (c *Compactor) forgetPromptUsage(botID string) {
+// ForgetPromptUsage clears any remembered provider-reported prompt size for
+// botID so a subsequent ContextUsage measurement starts from zero instead of a
+// stale report made on a deleted transcript or superseded checkpoint.
+func (c *Compactor) ForgetPromptUsage(botID string) {
 	c.usageMu.Lock()
 	defer c.usageMu.Unlock()
 	delete(c.usage, botID)
@@ -780,7 +783,7 @@ func (c *Compactor) compact(ctx context.Context, _ model.Pod, bot model.Bot, sys
 		}
 	}
 	// The last reported prompt size was for the old checkpoint's prompt.
-	c.forgetPromptUsage(bot.ID)
+	c.ForgetPromptUsage(bot.ID)
 	return &created, nil
 }
 

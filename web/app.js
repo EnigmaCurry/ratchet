@@ -4983,14 +4983,18 @@ function reconcileUnread() {
 }
 
 function forgetPodUnread(pod) {
+  const ids = [];
   for (const b of (pod && pod.bots) || []) {
-    state.lastReadSeqByBot.delete(b.id);
-    state.unreadCountByBot.delete(b.id);
-    cancelBotSpeech(b.id);
-    for (const t of nestedTasks(b)) {
-      state.lastReadSeqByBot.delete(t.id);
-      state.unreadCountByBot.delete(t.id);
-      cancelBotSpeech(t.id);
+    ids.push(b.id);
+    for (const t of nestedTasks(b)) ids.push(t.id);
+  }
+  for (const id of ids) {
+    state.lastReadSeqByBot.delete(id);
+    state.unreadCountByBot.delete(id);
+    cancelBotSpeech(id);
+    // Drop dedupe markers so a fresh turn is never silently swallowed.
+    for (const key of [...state.countedUnreadSeqs]) {
+      if (key === id || key.startsWith(id + ":")) state.countedUnreadSeqs.delete(key);
     }
   }
   persistLastReadSeqByBot();
@@ -6568,11 +6572,13 @@ function purgeSpeechHistoryForPod(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const bots = (pod && pod.bots) || [];
   for (const bot of bots) {
-    state.speechHistory.delete(bot.id);
-    state.lastInterruptedCaptionByBot.delete(bot.id);
-    if (state.speechHistoryModalBotId === bot.id) {
-      state.speechHistoryModalBotId = "";
-      closeModal();
+    for (const b of [bot, ...nestedTasks(bot)]) {
+      state.speechHistory.delete(b.id);
+      state.lastInterruptedCaptionByBot.delete(b.id);
+      if (state.speechHistoryModalBotId === b.id) {
+        state.speechHistoryModalBotId = "";
+        closeModal();
+      }
     }
   }
 }
@@ -14224,12 +14230,12 @@ function openPodModal(existing, opts = {}) {
       <div data-pane="skills" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       <div data-pane="danger" hidden>
         <div class="pod-danger-zone">
-          <div class="pod-danger-head"><strong>⚠ Delete &amp; recreate workspace</strong></div>
+          <div class="pod-danger-head"><strong>⚠ Reset workspace &amp; chat history</strong></div>
           <p class="small muted" style="margin:6px 0 12px">
-            Stops any running container and processes, permanently deletes the persistent <code>/workspace</code> volume (<code>ratchet-ws-${esc(p.slug)}</code>), and creates a clean empty <code>/workspace</code> — while keeping the Pod configuration, bots, chat transcripts, schedules, environment variables, packages, access settings, and encryption key. Cannot be undone.
+            Stops any running container and processes, permanently deletes and recreates the <code>/workspace</code> volume (<code>ratchet-ws-${esc(p.slug)}</code>), and deletes all chat transcripts, child tasks, and artifacts — while keeping the Pod configuration, bots, models, system prompts, avatars, recurring schedules, access settings, and encryption key. This action cannot be undone.
           </p>
           <div style="display:flex; justify-content:flex-end">
-            <button type="button" class="btn danger" data-action="recreate-pod-workspace" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to reset workspace"' : ""}>${p.encrypted ? "🔑 Delete &amp; Recreate Workspace" : "Delete &amp; Recreate Workspace"}</button>
+            <button type="button" class="btn danger" data-action="recreate-pod-workspace" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to reset workspace and history"' : ""}>${p.encrypted ? "🔑 Reset Workspace &amp; History" : "Reset Workspace &amp; History"}</button>
           </div>
         </div>
         <div class="pod-danger-zone">
@@ -21055,80 +21061,162 @@ async function deletePod(id) {
   }
 }
 
-// Recreates the Pod's persistent /workspace volume: it is permanently deleted
-// and replaced with a clean empty one, while the Pod (bots, transcripts,
-// schedules, env, packages, access, encryption key) is kept.
+// Resets the Pod's persistent /workspace volume AND its chat history: the
+// volume is permanently deleted and recreated clean, and all chat transcripts,
+// child tasks, and artifacts are deleted, while the Pod configuration, bots,
+// models, system prompts, avatars, schedules, access settings, and encryption
+// key are kept.
 async function recreatePodWorkspace(id) {
   const pod = state.pods.find((p) => p.id === id);
   const label = (pod && (pod.display_name || pod.slug)) || id;
   const url = `/api/pods/${encodeURIComponent(id)}/workspace/reset`;
   if (pod && pod.encrypted) {
-    if (!confirm(`Delete and recreate the encrypted /workspace volume for Pod "${label}"?\n\nAll files in /workspace will be permanently destroyed, while Pod settings, bots, chat transcripts, and encryption config will be kept.\n\nYou will need to touch your hardware security key to confirm.`)) {
+    if (!confirm(`Reset the encrypted /workspace volume and chat history for Pod "${label}"?\n\nAll /workspace files, chat transcripts, child tasks, and artifacts will be permanently deleted, while Pod settings and bots will be kept.\n\nYou will need to touch your hardware security key to confirm.`)) {
       return;
     }
     try {
       let res;
       if (hasVaultUnlockKey()) {
         try {
-          toast("Touch your hardware security key to confirm recreating encrypted workspace…");
+          toast("Touch your hardware security key to confirm resetting encrypted workspace and history…");
           const proof = await runWebAuthnPRFAssertion();
           res = await sendWebAuthnWithAutoMigrate(url, "POST", proof);
         } catch (err) {
-          const rk = prompt(`${err.message}\n\nOr enter your Offline Recovery Key (RATCHET-RK-…) to confirm recreating the workspace of "${label}":`);
+          const rk = prompt(`${err.message}\n\nOr enter your Offline Recovery Key (RATCHET-RK-…) to confirm resetting the workspace and chat history of "${label}":`);
           if (!rk || !rk.trim()) return;
           res = await api(url, { method: "POST", body: { method: "recovery", recovery_key: rk.trim() } });
         }
       } else {
-        const rk = prompt(`Enter your Offline Recovery Key (RATCHET-RK-…) to confirm recreating the encrypted workspace of Pod "${label}":`);
+        const rk = prompt(`Enter your Offline Recovery Key (RATCHET-RK-…) to confirm resetting the encrypted workspace and chat history of Pod "${label}":`);
         if (!rk || !rk.trim()) return;
         res = await api(url, { method: "POST", body: { method: "recovery", recovery_key: rk.trim() } });
       }
-      recreatePodWorkspaceAfter(id, pod, res);
-      toast("Encrypted Pod workspace recreated", "ok");
+      await recreatePodWorkspaceAfter(id, pod, res);
+      toast("Encrypted Pod workspace and history reset", "ok");
     } catch (e) {
       toast(e.message || String(e), "error");
     }
     return;
   }
 
-  if (!confirm(`Delete and recreate the /workspace volume for Pod "${label}"?\n\nAll files in /workspace will be permanently destroyed, while Pod settings, bots, and chat transcripts will be kept.`)) return;
+  if (!confirm(`Reset the /workspace volume and chat history for Pod "${label}"?\n\nAll /workspace files, chat transcripts, child tasks, and artifacts will be permanently deleted, while Pod settings and bots will be kept.`)) return;
   try {
     const res = await api(url, { method: "POST" });
-    recreatePodWorkspaceAfter(id, pod, res);
-    toast("Pod workspace recreated", "ok");
+    await recreatePodWorkspaceAfter(id, pod, res);
+    toast("Pod workspace and history reset", "ok");
   } catch (e) {
     toast(e.message, "error");
   }
 }
 
-// Shared post-reset client cleanup: the Pod still exists, but its workspace is
-// brand new, so every view that cached files/processes from it starts fresh.
-function recreatePodWorkspaceAfter(id, pod, res) {
-  if (pod && res && res.vm_status) pod.vm_status = res.vm_status;
-  renderSidebar();
+// Shared post-reset client cleanup: the Pod still exists, but its workspace and
+// chat history are brand new, so every view that cached files/processes or
+// transcripts from it starts fresh.
+async function recreatePodWorkspaceAfter(id, pod, res) {
   if (podTop.podId === id && res && res.vm_status) {
     podTop.vm = res.vm_status;
     renderPodTopUI();
   }
-  // Files browser: drop the stale tree cache and any open (now deleted) file
-  // previews, then re-render any visible Files pane from a clean /workspace.
-  resetUnlockedWorkspaceState(id);
-  syncWorkspacePane();
-  // Terminals: the container and its tmux session are gone, so close any dead
-  // sessions and put their tiles back to "Start".
-  const termTiles = terminalCtrlsForPod(id).map((c) => c.tileId);
-  disposePodTerminals(id, { status: "off" });
-  for (const tileId of termTiles) {
-    const host = terminalTileHost(tileId);
-    if (host && !host.hidden) renderTerminalOff(host, pod, {});
+  await purgePodHistoryClientState(id, { vmStatus: res && res.vm_status });
+}
+
+// Comprehensive client-side purge after a Pod's workspace + history reset: the
+// Pod still exists with its configuration and parent bots intact, but every
+// cached transcript, child task, stream, unread marker, spoken-history entry,
+// and workspace file/terminal/preview cache for the Pod starts over from empty.
+async function purgePodHistoryClientState(id, opts = {}) {
+  const { vmStatus = null, refresh = true } = opts;
+  const pod = state.pods.find((p) => p.id === id);
+  if (!pod) return;
+
+  // Collect every parent bot id and every nested child-task id, with the
+  // task -> parent mapping used to re-point a deleted child-task selection.
+  const botIds = [];
+  const taskIds = new Set();
+  const taskParent = new Map();
+  for (const b of pod.bots || []) {
+    botIds.push(b.id);
+    for (const t of b.tasks || []) {
+      taskIds.add(t.id);
+      taskParent.set(t.id, b.id);
+    }
   }
-  // Lazy Pod Settings panes (vm/binaries/skills) fetched the old workspace:
-  // refetch whichever are mounted so they show the recreated volume.
-  const modalRoot = $("#modal-root");
-  if (modalRoot) {
-    if (modalRoot.querySelector('[data-pane="vm"]')) loadPodVMPane(id, modalRoot);
-    if (modalRoot.querySelector('[data-pane="binaries"]')) loadPodBinariesPane(id, modalRoot, { wake: false });
-    if (modalRoot.querySelector('[data-pane="skills"]')) loadPodSkillsPane(id, modalRoot);
+  const allIds = new Set([...botIds, ...taskIds]);
+
+  // Stop/cancel active Pod speech and drop cached spoken history + unread state.
+  if (typeof cancelPodSpeech === "function") cancelPodSpeech(id);
+  if (typeof purgeSpeechHistoryForPod === "function") purgeSpeechHistoryForPod(id);
+  if (typeof forgetPodUnread === "function") forgetPodUnread(pod);
+
+  // Drop every cached transcript/stream/context/attachment entry for the Pod's
+  // bots and child tasks, and settle each to a clean sleeping state.
+  for (const bid of allIds) {
+    state.threads.delete(bid);
+    state.streams.delete(bid);
+    state.contextUsage.delete(bid);
+    const prev = state.botStates.get(bid);
+    state.botStates.set(bid, {
+      state: "sleeping",
+      current_activity: "",
+      activity: "",
+      seq: prev ? prev.seq || 0 : 0,
+    });
+    // Uploaded media attachments point at now-deleted /api/pods/<id>/media/…
+    // URLs; drop them. Text drafts (composerDrafts) are left alone.
+    if (state.pendingAttachments) state.pendingAttachments.delete(bid);
+  }
+
+  // Pod-level server-truth: fresh vm_status, and each parent bot starts over
+  // with zero child tasks and a clean checkpoint/sequence.
+  if (vmStatus) pod.vm_status = vmStatus;
+  for (const b of pod.bots || []) {
+    b.tasks = [];
+    b.state = "sleeping";
+    b.active_checkpoint_id = "";
+    b.next_task_seq = 0;
+  }
+
+  // If the focused chat was a now-deleted child task, fall back to its parent.
+  if (taskIds.has(state.selectedBotId) && taskParent.has(state.selectedBotId)) {
+    state.selectedBotId = taskParent.get(state.selectedBotId);
+  }
+
+  // Reconcile tile leaves so any split tile pointing at a deleted child task
+  // falls back to its surviving parent (or is dropped cleanly).
+  if (typeof reconcileTileTreeWithPods === "function") reconcileTileTreeWithPods();
+
+  // Files/terminals/previews cached the old workspace: reset them.
+  if (typeof resetUnlockedWorkspaceState === "function") resetUnlockedWorkspaceState(id);
+  const termTiles = typeof terminalCtrlsForPod === "function" ? terminalCtrlsForPod(id).map((c) => c.tileId) : [];
+  if (typeof disposePodTerminals === "function") disposePodTerminals(id, { status: "off" });
+  if (termTiles.length && typeof terminalTileHost === "function") {
+    for (const tileId of termTiles) {
+      const host = terminalTileHost(tileId);
+      if (host && !host.hidden && typeof renderTerminalOff === "function") renderTerminalOff(host, pod, {});
+    }
+  }
+
+  // Force chat/header/sidebar re-render so an already-mounted tile showing a
+  // surviving parent bot immediately clears its .thread-scroll to the empty
+  // thread state instead of leaving stale message nodes on screen.
+  state.mountedBotId = null;
+  if (typeof renderSidebar === "function") renderSidebar();
+  if (typeof renderHeader === "function") renderHeader();
+  if (typeof renderMain === "function") renderMain();
+  if (typeof syncWorkspacePane === "function") syncWorkspacePane();
+
+  if (refresh) {
+    if (typeof refreshPods === "function") await refreshPods();
+    // Re-render the Pod Settings modal panes if they're open for this Pod: the
+    // Bots pane task counts changed to 0, and vm/binaries/skills cached the old
+    // volume.
+    if (typeof refreshOpenPodBotsPane === "function") refreshOpenPodBotsPane();
+    const modalRoot = $("#modal-root");
+    if (modalRoot) {
+      if (typeof loadPodVMPane === "function" && modalRoot.querySelector('[data-pane="vm"]')) loadPodVMPane(id, modalRoot);
+      if (typeof loadPodBinariesPane === "function" && modalRoot.querySelector('[data-pane="binaries"]')) loadPodBinariesPane(id, modalRoot, { wake: false });
+      if (typeof loadPodSkillsPane === "function" && modalRoot.querySelector('[data-pane="skills"]')) loadPodSkillsPane(id, modalRoot);
+    }
   }
 }
 
@@ -32365,7 +32453,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -32435,6 +32523,9 @@ function handleSSEEvent(data) {
     case "bots_reordered":
       handleBotsReordered(ev);
       break;
+    case "pod_history_reset":
+      handlePodHistoryReset(ev);
+      break;
   }
 }
 
@@ -32464,6 +32555,15 @@ function handleBotsReordered(ev) {
   for (const b of pod.bots) if (!ids.includes(b.id)) ordered.push(b);
   pod.bots = ordered;
   renderSidebar();
+}
+
+// A Pod's workspace + chat history were reset (this or another tab/phone did
+// it): clear transcripts, child tasks, unread/speech state, and files for the
+// Pod across every open client immediately, then re-sync server truth.
+function handlePodHistoryReset(ev) {
+  const podId = (ev && (ev.pod_id || (ev.payload && ev.payload.pod_id))) || null;
+  if (!podId) return;
+  void purgePodHistoryClientState(podId, { refresh: true });
 }
 
 function handleTtsSpeakEvent(ev) {
