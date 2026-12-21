@@ -1176,6 +1176,7 @@ func containerEnv(pod model.Pod) []string {
 		"NPM_CONFIG_PREFIX=/workspace/home/.local",
 		"GOPATH=/workspace/home/go",
 		"CARGO_HOME=/workspace/home/.cargo",
+		"DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env",
 		"PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 	return append(env, podEnv(pod)...)
@@ -1417,6 +1418,7 @@ func (m *SandboxManager) checkPrevBootstrap(ctx context.Context, containerID str
 var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
 	"mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 	"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
+	"/workspace/home/.local/share/d.rymcg.tech/env " +
 	"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
 	"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
 	loginProfileScript + " ; " +

@@ -53,7 +53,7 @@ func TestPodEnvDropsReservedKeys(t *testing.T) {
 }
 
 func TestPodEnvValidationRejectsReserved(t *testing.T) {
-	for _, k := range []string{"PATH", "HOME", "USER", "LOGNAME", "GOPATH", "CARGO_HOME", "NPM_CONFIG_PREFIX", "MISE_DATA_DIR", "MISE_YES"} {
+	for _, k := range []string{"PATH", "HOME", "USER", "LOGNAME", "GOPATH", "CARGO_HOME", "NPM_CONFIG_PREFIX", "MISE_DATA_DIR", "MISE_YES", "DRT_ENV_DIR"} {
 		if err := model.ValidatePodEnv(map[string]string{k: "v"}); err != nil {
 			t.Errorf("ValidatePodEnv refused %q: %v", k, err)
 		}
@@ -89,5 +89,40 @@ func TestStoredPodEnvDroppedAtBoot(t *testing.T) {
 		if containsEnv(ex.Env, "LD_PRELOAD=/workspace/x.so") {
 			t.Errorf("exec Env carries the Pod's LD_PRELOAD: %q", ex.Cmd)
 		}
+	}
+}
+
+func TestSandboxDefaultEnvAndDRTEnvDir(t *testing.T) {
+	const wantDRT = "DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env"
+	base := containerEnv(testPod("drt"))
+	if !containsEnv(base, wantDRT) {
+		t.Fatalf("containerEnv lacks %q: %v", wantDRT, base)
+	}
+	for _, kv := range base {
+		if kv == sshAgentEnv {
+			continue // set dynamically at container creation, not in the image
+		}
+		if !strings.Contains(EmbeddedSandboxDockerfile, kv) {
+			t.Errorf("EmbeddedSandboxDockerfile missing containerEnv default %q", kv)
+		}
+	}
+	if !strings.Contains(bootstrapSetupScript, " /workspace/home/.local/share/d.rymcg.tech/env ") {
+		t.Errorf("bootstrapSetupScript does not pre-create default DRT_ENV_DIR: %s", bootstrapSetupScript)
+	}
+
+	pod := testPod("drt-custom")
+	pod.Env = map[string]string{"DRT_ENV_DIR": "/workspace/custom-drt-env"}
+	env := containerEnv(pod)
+	defIdx, customIdx := -1, -1
+	for i, e := range env {
+		switch e {
+		case wantDRT:
+			defIdx = i
+		case "DRT_ENV_DIR=/workspace/custom-drt-env":
+			customIdx = i
+		}
+	}
+	if defIdx < 0 || customIdx <= defIdx {
+		t.Fatalf("expected Pod DRT_ENV_DIR override after default (def=%d, custom=%d): %v", defIdx, customIdx, env)
 	}
 }

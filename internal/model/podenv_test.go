@@ -9,7 +9,7 @@ import (
 func TestValidatePodEnv(t *testing.T) {
 	ok := map[string]string{"GOOD": "1", "_x9": "", "SSH_AUTH_SOCK": "/tmp/a", "MISE_EXPERIMENTAL": "1", "LDX": "fine",
 		"PATH": "/w/bin:/usr/bin", "HOME": "/w", "USER": "u", "LOGNAME": "u", "MISE_DATA_DIR": "/w", "MISE_CONFIG_DIR": "/w",
-		"MISE_CACHE_DIR": "/w", "MISE_TRUSTED_CONFIG_PATHS": "/w", "MISE_YES": "1", "NPM_CONFIG_PREFIX": "/w", "GOPATH": "/w", "CARGO_HOME": "/w"}
+		"MISE_CACHE_DIR": "/w", "MISE_TRUSTED_CONFIG_PATHS": "/w", "MISE_YES": "1", "NPM_CONFIG_PREFIX": "/w", "GOPATH": "/w", "CARGO_HOME": "/w", "DRT_ENV_DIR": "/w"}
 	if err := ValidatePodEnv(ok); err != nil {
 		t.Fatalf("valid env refused: %v", err)
 	}

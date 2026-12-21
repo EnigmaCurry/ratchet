@@ -1565,6 +1565,7 @@ func (f *fakeDocker) runBootstrapSetup() {
 		"/workspace/home/.docker/contexts",
 		"/workspace/home/.config",
 		"/workspace/home/.local/bin",
+		"/workspace/home/.local/share/d.rymcg.tech/env",
 		"/workspace/projects",
 		"/workspace/skills",
 		"/workspace/bots",
@@ -2159,6 +2160,9 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if !containsEnv(c.env, "MISE_DATA_DIR=/workspace/home/.local/share/mise") {
 		t.Error("MISE_DATA_DIR env missing")
 	}
+	if !containsEnv(c.env, "DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env") {
+		t.Error("DRT_ENV_DIR env missing")
+	}
 	if !containsEnv(c.env, "PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
 		t.Error("PATH env missing")
 	}
@@ -2168,7 +2172,7 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if !f.bootstrapRan["infra"] {
 		t.Error("bootstrap.sh not run")
 	}
-	if !f.dirs["/workspace/home/.ssh"] || !f.dirs["/workspace/.ratchet/procs"] {
+	if !f.dirs["/workspace/home/.ssh"] || !f.dirs["/workspace/home/.local/share/d.rymcg.tech/env"] || !f.dirs["/workspace/.ratchet/procs"] {
 		t.Error("workspace directories not initialized")
 	}
 }

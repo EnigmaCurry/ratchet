@@ -816,6 +816,7 @@ ENV USER=ratchet \
     NPM_CONFIG_PREFIX=/workspace/home/.local \
     GOPATH=/workspace/home/go \
     CARGO_HOME=/workspace/home/.cargo \
+    DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env \
     PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /workspace
 USER 1000:1000
