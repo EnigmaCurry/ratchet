@@ -5,6 +5,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { availableParallelism, tmpdir } from "node:os";
@@ -57,18 +58,35 @@ async function serve(timeline) {
   return server;
 }
 
+const NO_SANDBOX = ["--no-sandbox", "--disable-dev-shm-usage"];
+
+// Inside a Ratchet Pod, /workspace/.ratchet is the control plane's own
+// directory.
+const inRatchetPod = () => existsSync("/workspace/.ratchet");
+
 // A headless Chromium driven over the DevTools protocol on a pipe (file
 // descriptors 3 and 4, messages ending in a zero byte): no port, no WebSocket.
 class Chrome {
+  // In a container Chromium often cannot build its own sandbox. How it fails
+  // depends on the engine: Docker says "No usable sandbox", while rootless
+  // podman (no unprivileged user namespaces inside) aborts in the zygote host
+  // ("zygote_host_impl_linux.cc ... Check failed"). The only pages loaded are
+  // this tool's own, from this machine.
+  //
+  // In a Ratchet Pod it starts with --no-sandbox at once, rather than trying
+  // the sandbox and matching whatever error comes back. The Pod is already
+  // the isolation boundary, and Ratchet starts its own browsers there the
+  // same way (internal/sandbox/cdp.go, shader.go). It also does not depend on
+  // the wording of a Chromium FATAL message, which changes between versions
+  // and engines. Elsewhere it tries the sandbox first and falls back on
+  // either known failure.
   static async launch(opts) {
+    if (inRatchetPod()) return Chrome.start(opts, NO_SANDBOX);
     try {
       return await Chrome.start(opts, []);
     } catch (err) {
-      // In a container Chromium cannot build its own sandbox (Ratchet's Pods
-      // are one such place, and Ratchet starts its browser there the same
-      // way). The only pages loaded are this tool's own, from this machine.
-      if (!/No usable sandbox/.test(err.message)) throw err;
-      return Chrome.start(opts, ["--no-sandbox", "--disable-dev-shm-usage"]);
+      if (!/No usable sandbox|zygote_host/.test(err.message)) throw err;
+      return Chrome.start(opts, NO_SANDBOX);
     }
   }
 
