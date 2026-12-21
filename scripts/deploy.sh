@@ -45,6 +45,32 @@ dotenv_load() {
 
 dotenv_load "$ENV_FILE"
 
+# --- Runtime dispatch -------------------------------------------------------
+# RATCHET_RUNTIME=podman (set by `just config`) routes the stack lifecycle to the
+# rootless Podman Quadlet backend; the default (docker/unset) keeps the Docker
+# Compose path below. `just config` chooses the runtime; these targets follow it.
+if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
+    PODMAN_UNITS=(ratchet.service ratchet-phonon.service)
+    case "$ACTION" in
+        install|reinstall) exec bash ./deploy/podman/install.sh install "$@" ;;
+        uninstall|down)    exec bash ./deploy/podman/install.sh uninstall "$@" ;;
+        start)             exec systemctl --user start "${PODMAN_UNITS[@]}" ;;
+        stop)              exec systemctl --user stop "${PODMAN_UNITS[@]}" ;;
+        restart)           exec systemctl --user restart "${PODMAN_UNITS[@]}" ;;
+        status|ps)
+            systemctl --user status "${PODMAN_UNITS[@]}" --no-pager || true
+            exec podman ps --filter name=ratchet --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' ;;
+        logs)
+            tail_lines="${RATCHET_LOG_TAIL:-200}"
+            exec journalctl --user -u ratchet.service -u ratchet-phonon.service -n "$tail_lines" -f ;;
+        *)
+            echo "RATCHET_RUNTIME=podman: action '$ACTION' has no Podman mapping yet." >&2
+            echo "Supported: install, uninstall, start, stop, restart, status, logs." >&2
+            echo "For anything else use podman / systemctl --user directly." >&2
+            exit 2 ;;
+    esac
+fi
+
 PROJECT="${RATCHET_PROJECT_NAME:-ratchet}"
 SANDBOX_IMG="${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
 TRAEFIK_HOST="${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}"

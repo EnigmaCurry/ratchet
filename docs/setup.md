@@ -7,7 +7,9 @@ Ratchet is always **HTTPS-only** and handles its own TLS certificates and
 FIDO2/WebAuthn passkey authentication. You can run it as a **standalone single
 Go binary** (no reverse proxy required), in **Docker Compose** behind Traefik
 TCP TLS passthrough, or as **rootless Podman Quadlet** units with Ratchet bound
-directly to `:443`.
+directly to `:443`. For the two containerized options, `just config` asks which
+runtime to use (Docker or Podman) and walks every setting; `just install` then
+deploys to the runtime you picked.
 
 ## Requirements
 
@@ -152,18 +154,23 @@ URL is also in `just logs` from first boot.
 
 ## Option C: Rootless Podman (Quadlet)
 
-On hosts that run Podman instead of Docker, `just podman-install`
-(`deploy/podman/install.sh`, units in `deploy/podman/quadlet/`) deploys the
-production stack as rootless Podman **Quadlet** units — systemd services
-generated from `.container`/`.network` files: the `ratchet` control plane and
-the `ratchet-phonon` TTS sidecar. Ratchet binds host `:443` **directly** and
-terminates its own TLS with the built-in FIDO2 login, so no reverse proxy or
-Traefik is involved. Pod sandboxes run through the user's rootless
-`podman.socket`, and `/dev/fuse` backs encrypted Pod workspaces.
+On hosts that run Podman instead of Docker, picking **podman** as the runtime in
+`just config` makes `just install` deploy the production stack as rootless Podman
+**Quadlet** units — systemd services generated from `.container`/`.network` files
+(`deploy/podman/quadlet/`, driven by `deploy/podman/install.sh`): the `ratchet`
+control plane and the `ratchet-phonon` TTS sidecar. Ratchet binds host `:443`
+**directly** and terminates its own TLS with the built-in FIDO2 login, so no
+reverse proxy or Traefik is involved. Pod sandboxes run through the user's
+rootless `podman.socket`, and `/dev/fuse` backs encrypted Pod workspaces.
 
 ```bash
-# Builds the images on first run, writes ~/.config/ratchet/ratchet.env,
-# installs the Quadlet units, and starts the stack. Re-runnable to update.
+# `just config` asks which runtime to deploy (pick "podman") and walks every
+# setting; `just install` then deploys the Quadlet stack. Both re-runnable.
+just config
+just install
+
+# Or skip the wizard and pass flags directly — builds the images on first run,
+# writes ~/.config/ratchet/ratchet.env, installs the units, starts the stack:
 just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
     --llm-url https://bifrost.example.com/v1 --llm-key <key> --llm-model <model>
 ```
@@ -188,8 +195,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
   `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443` (persist it in
   `/etc/sysctl.d/`); the installer warns when it is not set. Pass `--port` to
   run on a higher port instead.
-- **Lifecycle**: `just podman-status`, `just podman-logs`, `just podman-stop`,
-  `just podman-uninstall` (removes the units, keeps the data and volumes).
+- **Lifecycle**: the generic `just status` / `logs` / `stop` / `restart` /
+  `uninstall` recipes follow the runtime chosen in `config` (dispatching to
+  Podman here). `just podman-status` / `podman-logs` / `podman-stop` /
+  `podman-uninstall` are Podman-only equivalents; `podman-uninstall` keeps the
+  data and volumes.
 - **acme-dns**: after the stack is up, run
   `podman exec ratchet /usr/local/bin/ratchet tls acme-dns register --if-missing`
   and publish the printed CNAME (same flow as the Compose option).

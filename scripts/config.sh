@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# config.sh — Interactive d.rymcg.tech-style .env configuration wizard for Ratchet.
+# config.sh — Interactive .env configuration wizard for Ratchet. Asks which
+# container runtime `just install` should deploy (docker Compose or rootless
+# Podman Quadlet) plus every option, and writes them to .env.
 # Usage:
 #   just config              # interactive prompt wizard (preserves existing .env values)
 #   just config --defaults   # non-interactive initialization from defaults / server probe
@@ -261,28 +263,49 @@ if [[ "$FRESH_ENV" -eq 1 && -n "$ACTIVE_CTX" ]]; then
     dotenv_set "$ENV_FILE" "RATCHET_DOCKER_CONTEXT" "$ACTIVE_CTX"
 fi
 
-printf '\n============================================================\n'
-printf ' Ratchet Configuration Wizard (%s)\n' "$ENV_FILE"
-printf ' Active Docker context: %s\n' "$ACTIVE_CTX"
-printf '============================================================\n'
-
-ask_var "RATCHET_DOCKER_CONTEXT" \
-    "Docker context to deploy Ratchet and Pod sandboxes onto" \
-    "$ACTIVE_CTX"
-
+# The runtime decides which backend `just install` deploys (Docker Compose or
+# rootless Podman Quadlet). Ask first — the wizard and `just install` follow it.
+ask_var "RATCHET_RUNTIME" \
+    "Deploy with which container runtime? (docker | podman)" \
+    "docker"
+RUNTIME="$(dotenv_get "$ENV_FILE" "RATCHET_RUNTIME")"
+RUNTIME="${RUNTIME:-docker}"
+# Always defined (the Docker branch re-reads it after asking); the STT/TTS prompt
+# hints and summary reference it under `set -u`.
 CFG_CTX="$(dotenv_get "$ENV_FILE" "RATCHET_DOCKER_CONTEXT")"
 
-probe_server "$CFG_CTX"
-if [[ "$SERVER_REACHABLE" -eq 1 ]]; then
-    if [[ "$SERVER_HAS_TRAEFIK" -eq 1 ]]; then
-        printf '  ✓ Detected d.rymcg.tech Traefik (host network) on context %s\n' "$CFG_CTX"
-    else
-        printf '  ! Warning: Traefik container not found on context %s\n' "$CFG_CTX"
-    fi
-    if [[ "$SERVER_HAS_BIFROST" -eq 1 ]]; then
-        printf '  ✓ Detected Bifrost on context %s (network=%s — http://bifrost:8080/v1 auto-linked on install)\n' "$CFG_CTX" "${SERVER_BIFROST_NET:-bifrost_default}"
+printf '\n============================================================\n'
+printf ' Ratchet Configuration Wizard (%s)\n' "$ENV_FILE"
+if [[ "$RUNTIME" == "podman" ]]; then
+    printf ' Runtime: rootless Podman (Quadlet) — this host, Ratchet binds the port directly\n'
+else
+    printf ' Runtime: Docker Compose — active context: %s\n' "$ACTIVE_CTX"
+fi
+printf '============================================================\n'
+
+if [[ "$RUNTIME" != "podman" ]]; then
+    ask_var "RATCHET_DOCKER_CONTEXT" \
+        "Docker context to deploy Ratchet and Pod sandboxes onto" \
+        "$ACTIVE_CTX"
+
+    CFG_CTX="$(dotenv_get "$ENV_FILE" "RATCHET_DOCKER_CONTEXT")"
+
+    probe_server "$CFG_CTX"
+    if [[ "$SERVER_REACHABLE" -eq 1 ]]; then
+        if [[ "$SERVER_HAS_TRAEFIK" -eq 1 ]]; then
+            printf '  ✓ Detected d.rymcg.tech Traefik (host network) on context %s\n' "$CFG_CTX"
+        else
+            printf '  ! Warning: Traefik container not found on context %s\n' "$CFG_CTX"
+        fi
+        if [[ "$SERVER_HAS_BIFROST" -eq 1 ]]; then
+            printf '  ✓ Detected Bifrost on context %s (network=%s — http://bifrost:8080/v1 auto-linked on install)\n' "$CFG_CTX" "${SERVER_BIFROST_NET:-bifrost_default}"
+        fi
     fi
 fi
+
+ask_var "RATCHET_AUTH_MODE" \
+    "Auth mode? (fido = WebAuthn passkeys | dev = no passkey; dev is only sensible on loopback)" \
+    "fido"
 
 DEFAULT_TRAEFIK_HOST="ratchet.d.rymcg.tech"
 if [[ -n "$SERVER_ROOT_DOMAIN" ]]; then
@@ -293,7 +316,7 @@ if [[ -n "$SERVER_ROOT_DOMAIN" ]]; then
 fi
 
 ask_var "RATCHET_TRAEFIK_HOST" \
-    "Enter the Ratchet domain name (Traefik TCP TLS passthrough)" \
+    "Ratchet public domain — TLS certificate name and WebAuthn origin" \
     "$DEFAULT_TRAEFIK_HOST"
 
 ask_var "RATCHET_TLS_MODE" \
@@ -399,6 +422,15 @@ ask_var "RATCHET_INSTANCE_PROTECTION" \
     "Enable instance protection against accidental uninstall/destroy? (false/true)" \
     "false"
 
+if [[ "$RUNTIME" == "podman" ]]; then
+    ask_var "RATCHET_PODMAN_PORT" \
+        "Host HTTPS port for the Podman stack (443 rootless needs net.ipv4.ip_unprivileged_port_start<=443; pick a higher port otherwise)" \
+        "443"
+    ask_var "RATCHET_PODMAN_DATA_DIR" \
+        "Instance state directory (SQLite DB, TLS cert, blobs, Pod workspaces)" \
+        "$HOME/.local/share/ratchet-podman/data"
+fi
+
 # Ensure non-prompted defaults remain present in .env
 dotenv_set "$ENV_FILE" "RATCHET_PROJECT_NAME" "$(cur_or_default "RATCHET_PROJECT_NAME" "ratchet")"
 dotenv_set "$ENV_FILE" "RATCHET_TRAEFIK_ENTRYPOINT" "$(cur_or_default "RATCHET_TRAEFIK_ENTRYPOINT" "websecure")"
@@ -407,8 +439,13 @@ chmod 600 "$ENV_FILE" 2>/dev/null || true
 
 FINAL_HOST="$(dotenv_get "$ENV_FILE" "RATCHET_TRAEFIK_HOST")"
 FINAL_TLS="$(dotenv_get "$ENV_FILE" "RATCHET_TLS_MODE")"
+FINAL_AUTH="$(dotenv_get "$ENV_FILE" "RATCHET_AUTH_MODE")"
 printf '\n------------------------------------------------------------\n'
-printf ' Configured %s (context=%s, host=%s, tls=passthrough/%s, auth=fido)\n' "$ENV_FILE" "$CFG_CTX" "$FINAL_HOST" "${FINAL_TLS:-acme-alpn}"
+if [[ "$RUNTIME" == "podman" ]]; then
+    printf ' Configured %s (runtime=podman, host=%s, tls=%s, auth=%s)\n' "$ENV_FILE" "$FINAL_HOST" "${FINAL_TLS:-acme-alpn}" "${FINAL_AUTH:-fido}"
+else
+    printf ' Configured %s (context=%s, host=%s, tls=passthrough/%s, auth=%s)\n' "$ENV_FILE" "${CFG_CTX:-}" "$FINAL_HOST" "${FINAL_TLS:-acme-alpn}" "${FINAL_AUTH:-fido}"
+fi
 printf '%s\n\n' '------------------------------------------------------------'
 printf "Remember to run the 'install' command to deploy your changes:\n\n"
 printf '   just install\n\n'

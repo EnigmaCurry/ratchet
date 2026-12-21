@@ -30,7 +30,8 @@
 #   --auth-mode MODE     fido (default)                             RATCHET_AUTH_MODE
 #   --port N             Host HTTPS port (default 443)              RATCHET_PODMAN_PORT
 #   --data-dir PATH      Instance state directory                   RATCHET_PODMAN_DATA_DIR
-#   --force-env          Regenerate the env file even if it exists
+#   --force-env          (accepted for compatibility; the runtime env is now
+#                        always regenerated from the repo .env)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -39,6 +40,18 @@ QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet"
 ENV_FILE="$ENV_DIR/ratchet.env"
 
+# Unified deploy config: the repo-root .env written by `just config`. Source it so
+# this script reads the same settings the Compose path uses — both standalone
+# `podman-install` and the `just install` dispatch land here. Flags below
+# still override whatever .env sets.
+REPO_ENV="$REPO_ROOT/.env"
+if [[ -f "$REPO_ENV" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$REPO_ENV"
+    set +a
+fi
+
 IMAGE="${RATCHET_IMAGE:-ratchet:latest}"
 SANDBOX_IMAGE="${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
 PHONON_IMAGE="${RATCHET_PHONON_IMAGE:-ghcr.io/gradium-ai/ptts-openai-server:latest}"
@@ -46,7 +59,9 @@ PHONON_IMAGE="${RATCHET_PHONON_IMAGE:-ghcr.io/gradium-ai/ptts-openai-server:late
 ACTION="install"
 [[ "${1:-}" == "install" || "${1:-}" == "uninstall" ]] && { ACTION="$1"; shift; }
 
-DOMAIN="${RATCHET_DOMAIN:-}"
+# Domain: --domain flag wins; then RATCHET_DOMAIN; then the .env/compose key
+# RATCHET_TRAEFIK_HOST (the public hostname, Traefik or not).
+DOMAIN="${RATCHET_DOMAIN:-${RATCHET_TRAEFIK_HOST:-}}"
 TLS_MODE="${RATCHET_TLS_MODE:-acme-alpn}"
 LLM_URL="${RATCHET_LLM_BASE_URL:-}"
 LLM_KEY="${RATCHET_LLM_API_KEY:-}"
@@ -83,6 +98,16 @@ mkdir -p "$DATA_DIR"
 DATA_DIR="$(cd "$DATA_DIR" && pwd)"
 
 log() { printf '==> %s\n' "$*"; }
+
+# emit_env KEY — append KEY=<value> to the runtime env when the variable (from
+# the sourced .env) is set and non-empty. Always returns 0 (a bare
+# `[[ -n ]] && printf` would trip `set -e` on an empty variable).
+emit_env() {
+    local val="${!1:-}"
+    if [[ -n "$val" ]]; then
+        printf '%s=%s\n' "$1" "$val"
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # uninstall
@@ -126,22 +151,25 @@ if ! loginctl show-user "$USER" --property=Linger 2>/dev/null | grep -q 'yes'; t
         echo "    note: could not enable linger; run 'loginctl enable-linger $USER' if needed."
 fi
 
-# 3. Generate the user config env file on first run (never clobber an existing
-#    one unless --force-env).
+# 3. Generate the runtime env file from the repo .env — the single source of
+#    truth written by `just config`. Regenerated on every install so config
+#    changes propagate; the Quadlet unit's Environment= lines still override
+#    the container wiring (data dir, socket, sandbox image, listen port).
 mkdir -p "$ENV_DIR"
-if [[ ! -f "$ENV_FILE" || "$FORCE_ENV" == "true" ]]; then
     if [[ "$TLS_MODE" != "selfsigned" && -z "$DOMAIN" ]]; then
         echo "error: --tls-mode $TLS_MODE needs --domain HOST (or use --tls-mode selfsigned)" >&2
         exit 1
     fi
-    # A selfsigned install with no domain is a local/self-hosted instance. Pin
-    # FIDO2 auth to localhost by default: selfsigned is a fine production TLS
-    # mode, but dev auth needs no passkey, so it does not belong on the 0.0.0.0
-    # bind the Quadlet unit uses. Pass --auth-mode dev to use it anyway.
-    if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" && "$AUTH_MODE_EXPLICIT" == "false" ]]; then
-        AUTH_MODE="fido"
+    # A selfsigned install with no domain is a local/self-hosted instance: pin
+    # the WebAuthn origin to localhost. Default to FIDO2 (dev auth needs no
+    # passkey, so it does not belong on the 0.0.0.0 bind the Quadlet unit uses)
+    # unless an auth mode was chosen explicitly.
+    if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" ]]; then
+        if [[ "$AUTH_MODE_EXPLICIT" == "false" ]]; then
+            AUTH_MODE="fido"
+        fi
         RATCHET_PUBLIC_URL="${RATCHET_PUBLIC_URL:-https://localhost:${PORT}}"
-        log "selfsigned install without --domain: defaulting to FIDO2 auth pinned to ${RATCHET_PUBLIC_URL}."
+        log "selfsigned install without a domain: pinning the FIDO2 origin to ${RATCHET_PUBLIC_URL}."
         log "  Enroll your first passkey at the bootstrap URL printed by: journalctl -u ratchet.service"
     fi
     if [[ "$AUTH_MODE" == "dev" ]]; then
@@ -160,35 +188,68 @@ if [[ ! -f "$ENV_FILE" || "$FORCE_ENV" == "true" ]]; then
     log "Writing $ENV_FILE ..."
     {
         echo "# Ratchet production configuration (rootless Podman Quadlet)."
-        echo "# Container wiring (data dir, podman socket, sandbox image, listen port)"
-        echo "# is fixed in ~/.config/containers/systemd/ratchet.container and wins over"
-        echo "# anything set here. Edit this file, then: systemctl --user restart ratchet.service"
+        echo "# Generated from the repo .env by deploy/podman/install.sh. Container"
+        echo "# wiring (data dir, podman socket, sandbox image, listen port) is fixed"
+        echo "# in ~/.config/containers/systemd/ratchet.container and wins over anything"
+        echo "# set here. Edit this file, then: systemctl --user restart ratchet.service"
         echo "RATCHET_AUTH_MODE=${AUTH_MODE}"
-        if [[ "$AUTH_MODE" == "dev" ]]; then
-            echo "RATCHET_DEV_USER=${RATCHET_DEV_USER:-dev@localhost}"
-        fi
+        [[ "$AUTH_MODE" == "dev" ]] && echo "RATCHET_DEV_USER=${RATCHET_DEV_USER:-dev@localhost}"
         echo "RATCHET_TLS_MODE=${TLS_MODE}"
         if [[ -n "$DOMAIN" ]]; then
             echo "RATCHET_TLS_DOMAIN=${DOMAIN}"
-            echo "RATCHET_PUBLIC_URL=https://${DOMAIN}"
+            echo "RATCHET_PUBLIC_URL=${RATCHET_PUBLIC_URL:-https://${DOMAIN}}"
         elif [[ -n "${RATCHET_PUBLIC_URL:-}" ]]; then
             echo "RATCHET_PUBLIC_URL=${RATCHET_PUBLIC_URL}"
         fi
-        if [[ "$TLS_MODE" == "acme-dns" ]]; then
-            echo "RATCHET_ACME_DNS_SERVER=${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
-        fi
+        [[ "$TLS_MODE" == "acme-dns" ]] && echo "RATCHET_ACME_DNS_SERVER=${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
         [[ -n "$ACME_EMAIL" ]] && echo "RATCHET_ACME_EMAIL=${ACME_EMAIL}"
+        emit_env RATCHET_ACME_STAGING
+        # LLM (--llm-url/--llm-key/--llm-model override .env)
         [[ -n "$LLM_URL" ]]   && echo "RATCHET_LLM_BASE_URL=${LLM_URL}"
         [[ -n "$LLM_KEY" ]]   && echo "RATCHET_LLM_API_KEY=${LLM_KEY}"
         [[ -n "$LLM_MODEL" ]] && echo "RATCHET_LLM_DEFAULT_MODEL=${LLM_MODEL}"
-        # TTS backend: the bundled Phonon sidecar (override to point elsewhere
-        # or set empty to disable).
+        emit_env RATCHET_LLM_VISION_MODEL
+        emit_env RATCHET_LLM_MAX_CONCURRENT
+        emit_env RATCHET_LLM_MAX_TOKENS
+        # Context window & compaction
+        emit_env RATCHET_DEFAULT_CONTEXT_WINDOW
+        emit_env RATCHET_COMPACT_HIGH_PCT
+        emit_env RATCHET_COMPACT_LOW_PCT
+        emit_env RATCHET_BLOB_SPILL_BYTES
+        # Speech-to-text
+        emit_env RATCHET_STT_BASE_URL
+        emit_env RATCHET_STT_API_KEY
+        emit_env RATCHET_STT_MODEL
+        emit_env RATCHET_STT_LANGUAGE
+        emit_env RATCHET_STT_TRANSCRIPT_MODE
+        # Text-to-speech: the bundled Phonon sidecar unless .env points elsewhere
         echo "RATCHET_TTS_BASE_URL=${RATCHET_TTS_BASE_URL:-http://ratchet-phonon:8880/v1}"
+        emit_env RATCHET_TTS_API_KEY
+        emit_env RATCHET_TTS_DEFAULT_VOICE
+        # Web research
+        emit_env RATCHET_SEARXNG_URL
+        emit_env RATCHET_SEARXNG_AUTH_HEADER
+        # Pod preview
+        emit_env RATCHET_PREVIEW_DOMAIN
+        # Per-pod resource limits & quotas
+        emit_env RATCHET_POD_DEFAULT_CPUS
+        emit_env RATCHET_POD_DEFAULT_MEMORY_MB
+        emit_env RATCHET_POD_MAX_CPUS
+        emit_env RATCHET_POD_MAX_MEMORY_MB
+        emit_env RATCHET_POD_AUTO_LOCK_SECONDS
+        emit_env RATCHET_DEFAULT_USER_MAX_PODS
+        emit_env RATCHET_DEFAULT_USER_MAX_RUNNING_PODS
+        emit_env RATCHET_DEFAULT_USER_MAX_CPUS
+        emit_env RATCHET_DEFAULT_USER_MAX_MEMORY_MB
+        # Android TWA / push / avatar shaders
+        emit_env RATCHET_ANDROID_PACKAGE
+        emit_env RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS
+        emit_env RATCHET_PUSH_ALLOW_PRIVATE_URLS
+        emit_env RATCHET_AVATAR_SHADERS
+        # Hugging Face token (transcribe weight downloads)
+        emit_env HF_TOKEN
     } > "$ENV_FILE"
     chmod 600 "$ENV_FILE"
-else
-    log "Keeping existing $ENV_FILE (use --force-env to regenerate)."
-fi
 
 # 4. Install the Quadlet units, applying the optional port / data-dir overrides.
 mkdir -p "$QUADLET_DIR"
