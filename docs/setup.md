@@ -189,7 +189,7 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
   `podman exec ratchet /usr/local/bin/ratchet tls acme-dns register --if-missing`
   and publish the printed CNAME (same flow as the Compose option).
 
-The rootless-Podman *development* stack (`just podman-run`, dev auth +
+The rootless-Podman *development* stack (`just podman-dev`, dev auth +
 self-signed TLS on `:8443`) is described in
 [development.md](development.md#run-with-podman-rootless-containers).
 

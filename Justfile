@@ -141,8 +141,8 @@ run: build
     ./bin/ratchet
 
 # Run the dev stack (control plane + Phonon TTS + pod sandbox socket) as rootless Podman containers, building images on first run
-podman-run:
-    bash ./deploy/podman/run.sh
+podman-dev:
+    bash ./deploy/podman/dev.sh
 
 # Install/update the production stack as rootless Podman Quadlet units (control plane on :443 + Phonon TTS), e.g. `just podman-install --domain ratchet.example.com`
 podman-install *args:

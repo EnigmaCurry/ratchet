@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rootless podman dev deployment of the Ratchet control plane
-# (`just podman-run`):
+# (`just podman-dev`):
 #   * self-signed TLS (RATCHET_TLS_MODE=selfsigned), HTTPS on :8443
 #   * dev auth (RATCHET_AUTH_MODE=dev, user dev@localhost)
 #   * Pod sandboxes via the host's rootless podman socket

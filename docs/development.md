@@ -22,7 +22,7 @@ just sync-dev
 
 ## Run with Podman (rootless containers)
 
-`just podman-run` (`deploy/podman/run.sh`) deploys the whole dev stack as
+`just podman-dev` (`deploy/podman/dev.sh`) deploys the whole dev stack as
 rootless Podman containers: the control plane (self-signed TLS on
 `https://localhost:8443`, dev auth as `dev@localhost`), a Gradium Phonon TTS
 container (`ptts-openai-server`), and Pod sandboxes through the host's
