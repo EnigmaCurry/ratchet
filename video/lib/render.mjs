@@ -85,6 +85,10 @@ class Chrome {
     try {
       return await Chrome.start(opts, []);
     } catch (err) {
+      // Deliberately broad: rootless podman's FATAL names only the file
+      // (zygote_host_impl_linux.cc, "Check failed: . : No such file or
+      // directory"), so any zygote-host failure gets one retry without the
+      // sandbox, for this tool's own local pages.
       if (!/No usable sandbox|zygote_host/.test(err.message)) throw err;
       return Chrome.start(opts, NO_SANDBOX);
     }
@@ -151,7 +155,9 @@ class Chrome {
     this.dead = ""; // why the browser stopped, once it has
     child.stderr.on("data", (d) => (log = (log + d).slice(-4000)));
     child.stdio[3].on("error", () => {});
-    child.on("exit", () => {
+    // "close", not "exit": exit can fire before stderr has drained, which
+    // would lose the FATAL line that launch() matches on.
+    child.on("close", () => {
       const fatal = log.split("\n").find((l) => /FATAL|No usable sandbox/.test(l));
       this.dead = "the browser exited: " + (fatal || log.trim().split("\n").pop() || "no message").slice(0, 300);
       for (const w of this.waiting.values()) w.reject(new Error(this.dead));
