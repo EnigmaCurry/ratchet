@@ -52,6 +52,26 @@ ENGINE=(podman)
 # shellcheck source=deploy/lib/pod-resources.sh
 source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 
+# reset/destroy flags (taken out of the arguments passed on to compose):
+#   --legacy  also remove unlabelled workspace volumes of ownerless Pods, whose
+#             names are the slug alone and could be another stack's
+#   --force   (Compose) go ahead when the instance id and database cannot be
+#             read from the ratchet-data volume
+LEGACY="false"
+FORCE="false"
+if [[ "$ACTION" == "reset" || "$ACTION" == "destroy" ]]; then
+    pass_args=()
+    for a in "$@"; do
+        case "$a" in
+            --legacy) LEGACY="true" ;;
+            --force)  FORCE="true" ;;
+            *)        pass_args+=("$a") ;;
+        esac
+    done
+    set -- "${pass_args[@]}"
+    [[ "$LEGACY" == "true" ]] || PR_SKIP_OWNERLESS_VOLS="true"
+fi
+
 # --- Runtime dispatch -------------------------------------------------------
 # check_protection/confirm are defined here (before the Podman branch) so the
 # Podman lifecycle actions can reuse them.
@@ -221,8 +241,15 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # This stack's Pod containers, networks and workspace volumes, plus
             # the Quadlet stack's own fixed names (exact, never a prefix).
             podman_select_pods
+            # The fixed names only when Quadlet manages them: a dev.sh stack
+            # uses the same names and is not this stack's.
             for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
-                pr_exists container "$n" && PR_CTRS+=("$n")
+                pr_exists container "$n" || continue
+                if [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]]; then
+                    PR_CTRS+=("$n")
+                else
+                    echo "  keeping container $n: not managed by Quadlet (a dev.sh stack's?)"
+                fi
             done
             for n in ratchet-net ratchet-control; do
                 pr_exists network "$n" && PR_NETS+=("$n")
@@ -382,19 +409,70 @@ dc() {
 # sqlite3), never by name prefix, so other instances and test runs on the same
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
 select_pod_resources() {
-    local id tmp
+    local vol id tmp read_ok="true"
+    local runner
     ENGINE=(docker "${DOCKER_ARGS[@]}")
-    id="$(dc run --rm --no-deps -T --entrypoint cat ratchet /data/instance-id 2>/dev/null || true)"
+    # The stack's ratchet-data volume, by compose's own labels. It is read with
+    # a plain `docker run` of the already-present control-plane image (never
+    # built or pulled for this), read-only and with no network.
+    if ! vol="$(docker "${DOCKER_ARGS[@]}" volume ls -q --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.volume=ratchet-data")"; then
+        if [[ "$FORCE" != "true" ]]; then
+            echo "Error: cannot list the ${PROJECT} project's volumes on $(active_target_label); refusing to ${ACTION} (pass --force to go ahead without removing any Pod resources)." >&2
+            exit 1
+        fi
+        echo "  warning: cannot list volumes; --force: going ahead without removing any Pod resources"
+        return 0
+    fi
+    local vols=()
+    mapfile -t vols < <(printf '%s\n' "$vol" | pr_dedup)
+    if [[ ${#vols[@]} -gt 1 ]]; then
+        if [[ "$FORCE" != "true" ]]; then
+            echo "Error: ${#vols[@]} volumes carry the ${PROJECT} project's ratchet-data labels (${vols[*]}); cannot tell which holds this instance's id, refusing to ${ACTION} (pass --force to go ahead without removing any Pod resources)." >&2
+            exit 1
+        fi
+        echo "  warning: ${#vols[@]} ratchet-data volumes for project ${PROJECT} (${vols[*]}); --force: going ahead without removing any Pod resources"
+        return 0
+    fi
+    vol="${vols[0]:-}"
+    # Compose's own name for it, when the labels are missing (a volume made by
+    # hand or by an older compose).
+    if [[ -z "$vol" ]] && docker "${DOCKER_ARGS[@]}" volume inspect "${PROJECT}_ratchet-data" >/dev/null 2>&1; then
+        vol="${PROJECT}_ratchet-data"
+    fi
+    if [[ -z "$vol" ]]; then
+        echo "  no ratchet-data volume for project ${PROJECT}: no instance id or database to select by"
+        pr_select "" ""
+        return 0
+    fi
+    runner=(docker "${DOCKER_ARGS[@]}" run --rm --pull never --network none -v "${vol}:/data:ro" --entrypoint sh ratchet:latest -c)
+    tmp="$(mktemp -d)"
+    if ! id="$("${runner[@]}" 'if [ -f /data/instance-id ]; then cat /data/instance-id; fi' 2>/dev/null)"; then
+        read_ok="false"
+        id=""
+    fi
     id="$(pr_trim "$id")"
     if [[ -n "$id" ]] && ! pr_valid_id "$id"; then
         echo "Error: malformed instance id '${id}' in the ratchet-data volume; refusing to select by it." >&2
+        rm -rf "$tmp"
         exit 1
     fi
-    tmp="$(mktemp -d)"
     # The database (and its WAL, so recent Pods are seen) out of the volume.
-    dc run --rm --no-deps -T --entrypoint sh ratchet -c \
+    if [[ "$read_ok" == "true" ]] && ! "${runner[@]}" \
         'cd /data && if [ -f ratchet.db ]; then if [ -f ratchet.db-wal ]; then tar cf - ratchet.db ratchet.db-wal; else tar cf - ratchet.db; fi; fi' \
-        >"$tmp/data.tar" 2>/dev/null || true
+        >"$tmp/data.tar" 2>/dev/null; then
+        read_ok="false"
+    fi
+    if [[ "$read_ok" != "true" ]]; then
+        if [[ "$FORCE" != "true" ]]; then
+            rm -rf "$tmp"
+            echo "Error: cannot read the instance id and database from the ${vol} volume (docker run of ratchet:latest failed; is the image present?)." >&2
+            echo "Refusing to ${ACTION}: that would delete them and leave this instance's Pod containers, networks and workspaces orphaned. Fix the cause, or pass --force to go ahead without removing any Pod resources." >&2
+            exit 1
+        fi
+        echo "  warning: cannot read the ${vol} volume; --force: going ahead without removing any Pod resources"
+        rm -rf "$tmp"
+        return 0
+    fi
     if [[ -s "$tmp/data.tar" ]]; then
         tar xf "$tmp/data.tar" -C "$tmp" 2>/dev/null || true
     fi

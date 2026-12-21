@@ -4,36 +4,57 @@
 # kind being container, network or volume; uses/<container> lists the
 # volumes a container mounts, one a line (for ps --filter volume=); every
 # removal is appended to $STUB_STATE/removed as "<kind> <name>"; labels/<name>
-# holds a container's other labels as KEY=VALUE lines. As docker (same stub),
-# `compose ... run ... --entrypoint cat|sh ratchet ...` reads or runs against
-# $STUB_DATA in place of the stack's /data volume, and other compose commands
-# are logged to $STUB_STATE/compose.
+# holds a resource's other labels as KEY=VALUE lines. As docker (same stub),
+# `compose ... run ... --entrypoint cat|sh ratchet ...` and
+# `run ... -v VOLUME:/data:ro --entrypoint sh IMAGE -c SCRIPT` read or run
+# against $STUB_DATA in place of the stack's /data volume (`run` fails when
+# $STUB_RUN_FAIL is set; volume ls fails when $STUB_VOLUME_LS_FAIL is), and
+# other compose commands are logged to
+# $STUB_STATE/compose.
 set -euo pipefail
 S="$STUB_STATE"
-filter_arg() { # args...: prints the value of --filter
+filters() { # args...: prints each --filter value, one a line
     local next=""
     for a in "$@"; do
-        if [[ "$next" == 1 ]]; then echo "$a"; return; fi
+        if [[ "$next" == 1 ]]; then echo "$a"; next=""; fi
         [[ "$a" == "--filter" ]] && next=1
     done
+    return 0
 }
-list() { # kind args...
+matches() { # kind name filter
+    local kind="$1" n="$2" f="$3"
+    case "$f" in
+        volume=*) [[ "$kind" == container && -e "$S/uses/$n" ]] && grep -qxF "${f#volume=}" "$S/uses/$n" ;;
+        label=ratchet.instance=*) [[ "$(cat "$S/$kind/$n")" == "${f#label=ratchet.instance=}" ]] ;;
+        label=*=*) [[ -e "$S/labels/$n" ]] && grep -qxF "${f#label=}" "$S/labels/$n" ;;
+        *) echo "podman-stub: unexpected filter: $f" >&2; exit 99 ;;
+    esac
+}
+list() { # kind args...: names matching every --filter
     local kind="$1"; shift
-    local filter want; filter="$(filter_arg "$@")"
-    if [[ "$kind" == container && "$filter" == volume=* ]]; then
-        for f in "$S/uses"/*; do
-            [[ -e "$f" && -e "$S/container/$(basename "$f")" ]] || continue
-            grep -qxF "${filter#volume=}" "$f" && basename "$f"
-        done
-        return 0
-    fi
-    [[ "$filter" == label=ratchet.instance=* ]] || { echo "podman-stub: unexpected filter: $filter" >&2; exit 99; }
-    want="${filter#label=ratchet.instance=}"
+    local fl f ok
+    [[ -z "${STUB_VOLUME_LS_FAIL:-}" || "$kind" != volume ]] || { echo "podman-stub: volume ls failed" >&2; exit 1; }
+    mapfile -t fl < <(filters "$@")
+    [[ ${#fl[@]} -gt 0 ]] || { echo "podman-stub: unfiltered ls" >&2; exit 99; }
     for f in "$S/$kind"/*; do
         [[ -e "$f" ]] || continue
-        [[ "$(cat "$f")" == "$want" ]] && basename "$f"
+        ok=1
+        for flt in "${fl[@]}"; do matches "$kind" "$(basename "$f")" "$flt" || { ok=""; break; }; done
+        [[ -n "$ok" ]] && basename "$f"
     done
     return 0
+}
+run() { # docker run ... -v VOLUME:/data:ro --entrypoint sh IMAGE -c SCRIPT
+    local a next="" vol="" script=""
+    [[ -z "${STUB_RUN_FAIL:-}" ]] || { echo "podman-stub: run failed (STUB_RUN_FAIL)" >&2; exit 125; }
+    for a in "$@"; do
+        if [[ "$next" == v ]]; then vol="${a%%:*}"; next=""; continue; fi
+        if [[ "$next" == c ]]; then script="$a"; next=""; continue; fi
+        case "$a" in -v) next=v ;; -c) next=c ;; esac
+    done
+    [[ -e "$S/volume/$vol" ]] || { echo "podman-stub: no volume $vol" >&2; exit 125; }
+    echo "run $*" >> "$S/runs"
+    (cd "$STUB_DATA" && sh -c "${script//\/data/$STUB_DATA}")
 }
 last() { local a; for a in "$@"; do :; done; printf '%s' "$a"; }
 inspect() { # kind args...: exit 1 if absent; print the label the --format asks for
@@ -80,6 +101,7 @@ rmres() { # kind names...
     done
 }
 if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
+if [[ "$1" == run ]]; then shift; run "$@"; exit; fi
 case "$1 ${2:-}" in
     "ps -a") shift 2; list container "$@" ;;
     "network ls") shift 2; list network "$@" ;;

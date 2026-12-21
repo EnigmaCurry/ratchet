@@ -22,6 +22,12 @@ PR_CTRS=()        # containers to remove
 PR_NETS=()        # networks to remove
 PR_VOLS=()        # volumes to remove
 PR_LEGACY_VOLS=() # unlabelled volumes matched by name only (see pr_settle_legacy_vols)
+# When true, an unlabelled workspace volume of an ownerless Pod (named after
+# the slug alone, which another stack can share) is not taken but listed in
+# PR_SKIPPED_OWNERLESS; owned Pods' names carry a hash of the Pod id and stay
+# selectable.
+PR_SKIP_OWNERLESS_VOLS="false"
+PR_SKIPPED_OWNERLESS=()
 declare -A PR_PROTECTED=()  # name -> whose database derives it
 PR_PROTECTED_OK="true"      # false when a protected database could not be read
 PR_PROTECTED_FAIL=""        # whose database that was
@@ -89,7 +95,8 @@ PR_PLAIN_SQL="id NOT GLOB '*[^A-Za-z0-9._-]*' AND owner_user_id NOT GLOB '*[^A-Z
 
 # pr_pod_keys DB — print podResourceKey of each plain Pod in DB, one a line
 # (the slug, plus "-" and the first 8 hex of sha256(id) when the Pod has an
-# owner); fails when the database cannot be read.
+# owner), after "O " for an owned Pod or "- " for an ownerless one; fails
+# when the database cannot be read.
 pr_pod_keys() {
     local rows pod_id owner slug key
     rows="$(sqlite3 -readonly -separator $'\x1f' "$1" "SELECT id, owner_user_id, slug FROM pods WHERE $PR_PLAIN_SQL;")" || return 1
@@ -99,11 +106,11 @@ pr_pod_keys() {
             echo "  skipping a Pod with an unexpected slug in $1" >&2
             continue
         fi
-        key="$slug"
         if [[ -n "$owner" && -n "$pod_id" ]]; then
-            key="$slug-$(printf '%s' "$pod_id" | sha256sum | cut -c1-8)"
+            printf 'O %s\n' "$slug-$(printf '%s' "$pod_id" | sha256sum | cut -c1-8)"
+        else
+            printf -- '- %s\n' "$slug"
         fi
-        printf '%s\n' "$key"
     done <<< "$rows"
 }
 
@@ -174,7 +181,7 @@ pr_protected() {
 # and PR_LEGACY_VOLS: those labelled ratchet.instance=ID (skipped when ID is
 # empty), and unlabelled ones named after a Pod in DB.
 pr_select() {
-    local id="$1" db="$2" filter odd keys key name label
+    local id="$1" db="$2" filter odd keys key owned name label
     if [[ -n "$id" ]]; then
         filter="label=${POD_INSTANCE_LABEL}=${id}"
         mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')
@@ -203,7 +210,7 @@ pr_select() {
     fi
     # Take a resource labelled ours, or unlabelled and not a protected name;
     # never one labelled for another instance.
-    while IFS= read -r key; do
+    while read -r owned key; do
         [[ -n "$key" ]] || continue
         for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
             pr_exists container "$name" || continue
@@ -225,10 +232,17 @@ pr_select() {
             if [[ -n "$id" && "$label" == "$id" ]]; then
                 PR_VOLS+=("$name")
             elif [[ -z "$label" ]] && ! pr_protected "$name" "$label"; then
-                PR_LEGACY_VOLS+=("$name")
+                if [[ "$PR_SKIP_OWNERLESS_VOLS" == "true" && "$owned" != "O" ]]; then
+                    PR_SKIPPED_OWNERLESS+=("$name")
+                else
+                    PR_LEGACY_VOLS+=("$name")
+                fi
             fi
         fi
     done <<< "$keys"
+    if [[ ${#PR_SKIPPED_OWNERLESS[@]} -gt 0 ]]; then
+        echo "  keeping unlabelled workspace volumes of ownerless Pods (named after the slug alone, which another stack on this host can share): ${PR_SKIPPED_OWNERLESS[*]}; pass --legacy to remove them too"
+    fi
 }
 
 # pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.

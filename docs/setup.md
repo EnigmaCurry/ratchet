@@ -262,17 +262,25 @@ self-signed TLS on `:8443`) is described in
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
 | `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
 | `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just bootstrap` | Print a one-time passkey enrollment URL |
+| `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
 
 `just reset` and `just destroy` remove only this instance's pod resources: those
 labelled `ratchet.instance=<id>` with the id in its data (the `ratchet-data`
 volume, or the Podman data dir), plus older unlabelled ones named after the
 pods in its database (read with a local `sqlite3`; without it they are left
 and the command says so). Other instances' and test runs' resources on the
-same container host are left alone. On rootless Podman, the dev stack's
-resources are protected too, and both commands refuse when the dev stack
-shares the instance id or data directory.
-| `just bootstrap` | Print a one-time passkey enrollment URL |
-| `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
+same container host are left alone. An older unlabelled workspace volume of a
+pod with no owner is named after its slug alone, which another stack on the
+host can share, so it is kept and listed unless you pass `--legacy`
+(`just destroy --legacy`). With Compose, the id and database are read from the
+`ratchet-data` volume with the already-built `ratchet:latest` image; if that
+fails, both commands refuse rather than delete the volume and orphan the
+pods (`--force` goes ahead without removing any pod resources). On rootless
+Podman, the dev stack's resources are protected too: both commands refuse
+when the dev stack shares the instance id or data directory, and destroy
+removes the `ratchet`/`ratchet-phonon`/`ratchet-transcribe`/`ratchet-socket-proxy`
+containers only when Quadlet manages them.
 
 `just help` lists every recipe.
 
