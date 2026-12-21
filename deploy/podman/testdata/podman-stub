@@ -3,7 +3,11 @@
 # <kind>/<name> holds the resource's ratchet.instance label ("" if none),
 # kind being container, network or volume; uses/<container> lists the
 # volumes a container mounts, one a line (for ps --filter volume=); every
-# removal is appended to $STUB_STATE/removed as "<kind> <name>".
+# removal is appended to $STUB_STATE/removed as "<kind> <name>"; labels/<name>
+# holds a container's other labels as KEY=VALUE lines. As docker (same stub),
+# `compose ... run ... --entrypoint cat|sh ratchet ...` reads or runs against
+# $STUB_DATA in place of the stack's /data volume, and other compose commands
+# are logged to $STUB_STATE/compose.
 set -euo pipefail
 S="$STUB_STATE"
 filter_arg() { # args...: prints the value of --filter
@@ -32,6 +36,42 @@ list() { # kind args...
     return 0
 }
 last() { local a; for a in "$@"; do :; done; printf '%s' "$a"; }
+inspect() { # kind args...: exit 1 if absent; print the label the --format asks for
+    local kind="$1"; shift
+    local n fmt="" key a next=""
+    n="$(last "$@")"
+    [[ -e "$S/$kind/$n" ]] || return 1
+    for a in "$@"; do
+        if [[ "$next" == 1 ]]; then fmt="$a"; next=""; fi
+        [[ "$a" == "--format" ]] && next=1
+    done
+    [[ -n "$fmt" ]] || return 0
+    key="$(sed -n 's/.*index [^"]*"\([^"]*\)".*/\1/p' <<<"$fmt")"
+    if [[ "$key" == ratchet.instance ]]; then
+        cat "$S/$kind/$n"
+    elif [[ -e "$S/labels/$n" ]]; then
+        sed -n "s/^${key}=//p" "$S/labels/$n"
+    fi
+    return 0
+}
+compose() { # args after "compose"
+    local a ep="" next="" run_seen="" svc_seen="" rest=()
+    for a in "$@"; do
+        if [[ -n "$svc_seen" ]]; then rest+=("$a"); continue; fi
+        if [[ "$next" == ep ]]; then ep="$a"; next=""; continue; fi
+        case "$a" in
+            --entrypoint) next=ep ;;
+            run) run_seen=1 ;;
+            ratchet) [[ -n "$run_seen" ]] && svc_seen=1 ;;
+        esac
+    done
+    if [[ -z "$svc_seen" ]]; then echo "compose $*" >> "$S/compose"; return 0; fi
+    case "$ep" in
+        cat) cat "$STUB_DATA${rest[0]#/data}" ;;
+        sh) [[ "${rest[0]}" == -c ]]; (cd "$STUB_DATA" && sh -c "${rest[1]//\/data/$STUB_DATA}") ;;
+        *) echo "podman-stub: unexpected compose run: $*" >&2; exit 99 ;;
+    esac
+}
 rmres() { # kind names...
     local kind="$1"; shift
     for n in "$@"; do
@@ -39,6 +79,7 @@ rmres() { # kind names...
         if [[ -e "$S/$kind/$n" ]]; then rm "$S/$kind/$n"; echo "$kind $n" >> "$S/removed"; fi
     done
 }
+if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
 case "$1 ${2:-}" in
     "ps -a") shift 2; list container "$@" ;;
     "network ls") shift 2; list network "$@" ;;
@@ -46,9 +87,9 @@ case "$1 ${2:-}" in
     "container exists") [[ -e "$S/container/$3" ]] ;;
     "network exists") [[ -e "$S/network/$3" ]] ;;
     "volume exists") [[ -e "$S/volume/$3" ]] ;;
-    "container inspect") n="$(last "$@")"; [[ -e "$S/container/$n" ]] && cat "$S/container/$n" ;;
-    "network inspect") n="$(last "$@")"; [[ -e "$S/network/$n" ]] && cat "$S/network/$n" ;;
-    "volume inspect") n="$(last "$@")"; [[ -e "$S/volume/$n" ]] && cat "$S/volume/$n" ;;
+    "container inspect") shift 2; inspect container "$@" ;;
+    "network inspect") shift 2; inspect network "$@" ;;
+    "volume inspect") shift 2; inspect volume "$@" ;;
     "rm -f") shift 2; rmres container "$@" ;;
     "network rm") shift 2; rmres network "$@" ;;
     "volume rm") shift 2; rmres volume "$@" ;;

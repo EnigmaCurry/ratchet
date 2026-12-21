@@ -31,11 +31,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ENGINE=(podman)
+# shellcheck source=deploy/lib/pod-resources.sh
+source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 DATA_DIR="${RATCHET_DATA_DIR:-$REPO_ROOT/.ratchet-data-podman}"
 DB_PATH="$DATA_DIR/ratchet.db"
 NET="${RATCHET_NETWORK:-ratchet-net}"
 PHONON_VOLUME="ratchet-phonon-cache"
-INSTANCE_LABEL="ratchet.instance"
 
 KEEP_DATA="false"
 ASSUME_YES="false"
@@ -75,27 +77,15 @@ EOF
     esac
 done
 
-# trim S — S without leading and trailing whitespace (Go's strings.TrimSpace).
-trim() {
-    local s="$1"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s"
-}
-
 # The instance id: this stack's own $DATA_DIR/instance-id, with the control
 # plane's format check, so it is safe in a label filter. RATCHET_INSTANCE_ID is
 # deliberately not used: the Justfile loads the repo .env, which every stack
 # started from this checkout reads, so an id there would be shared.
-INSTANCE_ID=""
-if [[ -r "$DATA_DIR/instance-id" ]]; then
-    INSTANCE_ID="$(trim "$(<"$DATA_DIR/instance-id")")"
-fi
-if [[ -n "$INSTANCE_ID" && ! "$INSTANCE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
-    echo "clean.sh: malformed instance id '$INSTANCE_ID' in $DATA_DIR/instance-id; refusing to select by it" >&2
+if ! INSTANCE_ID="$(pr_read_id "$DATA_DIR" 2>&1)"; then
+    echo "clean.sh: $INSTANCE_ID" >&2
     exit 1
 fi
-env_id="$(trim "${RATCHET_INSTANCE_ID:-}")"
+env_id="$(pr_trim "${RATCHET_INSTANCE_ID:-}")"
 if [[ -n "$env_id" && "$env_id" != "$INSTANCE_ID" ]]; then
     echo "  ignoring RATCHET_INSTANCE_ID ($env_id): clean.sh uses this stack's own $DATA_DIR/instance-id"
 fi
@@ -127,27 +117,23 @@ refuse_prod() {
     echo "clean.sh: $1; refusing to touch the production stack (use 'just podman-uninstall' for that)" >&2
     exit 1
 }
-# nested A B — true when physical paths A and B are equal or one contains the
-# other (compared on a path-component boundary).
-nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
-data_real=""
-if [[ -d "$DATA_DIR" ]]; then data_real="$(cd "$DATA_DIR" && pwd -P)"; fi
+data_real="$(pr_real "$DATA_DIR")"
 prod_reals=()
 while IFS= read -r pdir; do
     [[ -n "$pdir" && -d "$pdir" ]] || continue
-    prod_real="$(cd "$pdir" && pwd -P)"
+    prod_real="$(pr_real "$pdir")"
     prod_reals+=("$prod_real")
-    if [[ -n "$data_real" ]] && nested "$prod_real" "$data_real"; then
+    if [[ -n "$data_real" ]] && pr_nested "$prod_real" "$data_real"; then
         refuse_prod "$DATA_DIR and the production stack's data directory $pdir contain one another"
     fi
-    if [[ -n "$INSTANCE_ID" && -r "$pdir/instance-id" && "$(trim "$(<"$pdir/instance-id")")" == "$INSTANCE_ID" ]]; then
+    if [[ -n "$INSTANCE_ID" && -r "$pdir/instance-id" && "$(pr_trim "$(<"$pdir/instance-id")")" == "$INSTANCE_ID" ]]; then
         refuse_prod "instance id $INSTANCE_ID is the production stack's ($pdir/instance-id)"
     fi
 done < <(prod_data_dirs)
 if [[ -n "$INSTANCE_ID" && -r "$PROD_ENV_FILE" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" == RATCHET_INSTANCE_ID=* ]] || continue
-        v="$(trim "${line#RATCHET_INSTANCE_ID=}")"
+        v="$(pr_trim "${line#RATCHET_INSTANCE_ID=}")"
         v="${v#[\"\']}"
         v="${v%[\"\']}"
         if [[ "$v" == "$INSTANCE_ID" ]]; then
@@ -160,17 +146,10 @@ fi
 # plainly a Ratchet data dir (/, $HOME or one of its ancestors, or a non-empty
 # dir with neither an instance-id nor a ratchet.db), so a stray
 # RATCHET_DATA_DIR in the repo .env cannot delete something else.
-if [[ "$KEEP_DATA" == "false" && -n "$data_real" ]]; then
-    home_real="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
-    if [[ "$data_real" == "/" || "${home_real%/}/" == "${data_real%/}/"* ]]; then
-        echo "clean.sh: refusing to wipe $DATA_DIR: it is / or your home directory or one of its parents" >&2
-        exit 1
-    fi
-    shopt -s nullglob dotglob
-    entries=("$DATA_DIR"/*)
-    shopt -u nullglob dotglob
-    if [[ ! -e "$DATA_DIR/instance-id" && ! -e "$DATA_DIR/ratchet.db" && ${#entries[@]} -gt 0 ]]; then
-        echo "clean.sh: refusing to wipe $DATA_DIR: it has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir" >&2
+if [[ "$KEEP_DATA" == "false" ]]; then
+    why="$(pr_unsafe_wipe "$DATA_DIR")"
+    if [[ -n "$why" ]]; then
+        echo "clean.sh: refusing to wipe $DATA_DIR: $why" >&2
         exit 1
     fi
 fi
@@ -189,209 +168,29 @@ fi
 
 echo "==> Tearing down the podman dev stack..."
 
-ctrs=()
-nets=()
-vols=()
-legacy_vols=() # unlabelled workspace volumes matched by name only
-
-# Labelled resources (made since the control plane labels them).
-if [[ -n "$INSTANCE_ID" ]]; then
-    filter="label=${INSTANCE_LABEL}=${INSTANCE_ID}"
-    mapfile -t -O "${#ctrs[@]}" ctrs < <(podman ps -a --filter "$filter" --format '{{.Names}}')
-    mapfile -t -O "${#nets[@]}" nets < <(podman network ls --filter "$filter" --format '{{.Name}}')
-    mapfile -t -O "${#vols[@]}" vols < <(podman volume ls --filter "$filter" --format '{{.Name}}')
-else
-    echo "  no instance id ($DATA_DIR/instance-id): skipping labelled Pod resources"
-fi
-
-# The instance label a network or volume carries, or "" if none.
-instance_label_of() { # network|volume NAME
-    podman "$1" inspect --format "{{index .Labels \"${INSTANCE_LABEL}\"}}" "$2" 2>/dev/null || true
-}
-container_instance_label() { # NAME
-    podman container inspect --format "{{index .Config.Labels \"${INSTANCE_LABEL}\"}}" "$1" 2>/dev/null || true
-}
-# Take a legacy resource only if it carries no instance label or ours.
-ours_or_unlabelled() { [[ -z "$1" || "$1" == "<no value>" || "$1" == "$INSTANCE_ID" ]]; }
-
-# Only rows whose fields are all plain [A-Za-z0-9._-] reach the shell, so a
-# newline or separator inside a slug cannot forge a record (older sqlite3
-# prints control characters raw). \x1f separates the fields: a tab is IFS
-# whitespace, so read would merge the two tabs around an empty owner and
-# shift the slug.
-PLAIN_SQL="id NOT GLOB '*[^A-Za-z0-9._-]*' AND owner_user_id NOT GLOB '*[^A-Za-z0-9._-]*' AND slug NOT GLOB '*[^A-Za-z0-9._-]*'"
-# pod_keys DB — print podResourceKey of each plain Pod in DB, one a line (the
-# slug, plus "-" and the first 8 hex of sha256(id) when the Pod has an owner);
-# fails when the database cannot be read.
-pod_keys() {
-    local rows pod_id owner slug key
-    rows="$(sqlite3 -readonly -separator $'\x1f' "$1" "SELECT id, owner_user_id, slug FROM pods WHERE $PLAIN_SQL;")" || return 1
-    while IFS=$'\x1f' read -r pod_id owner slug; do
-        [[ -n "$pod_id$owner$slug" ]] || continue
-        if [[ ! "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-            echo "  skipping a Pod with an unexpected slug in $1" >&2
-            continue
-        fi
-        key="$slug"
-        if [[ -n "$owner" && -n "$pod_id" ]]; then
-            key="$slug-$(printf '%s' "$pod_id" | sha256sum | cut -c1-8)"
-        fi
-        printf '%s\n' "$key"
-    done <<< "$rows"
-}
-
-# prod_pod_keys DB — pod_keys for the production database, filtered on the
-# slug only: an owned Pod's id is hashed, so any id is safe and an odd one must
-# not hide a twin. sqlite3 decides whether the Pod is owned (owner and id
-# non-blank, as podResourceKey trims them) and hands over the id as hex, so
-# no raw id or owner reaches the shell; the hash is over the untrimmed id.
-prod_pod_keys() {
-    local ws rows slug idhex esc i key
-    ws="' '||char(9)||char(10)||char(11)||char(12)||char(13)"
-    rows="$(sqlite3 -readonly -separator $'\x1f' "$1" "SELECT slug, CASE WHEN trim(owner_user_id, $ws) <> '' AND trim(id, $ws) <> '' THEN hex(id) ELSE '' END FROM pods WHERE slug NOT GLOB '*[^A-Za-z0-9._-]*';")" || return 1
-    while IFS=$'\x1f' read -r slug idhex; do
-        [[ "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$idhex" =~ ^([0-9A-F]{2})*$ ]] || continue
-        key="$slug"
-        if [[ -n "$idhex" ]]; then
-            esc=""
-            for ((i = 0; i < ${#idhex}; i += 2)); do esc+="\\x${idhex:i:2}"; done
-            # shellcheck disable=SC2059 # esc is \xHH escapes built from hex digits only
-            key="$slug-$(printf "$esc" | sha256sum | cut -c1-8)"
-        fi
-        printf '%s\n' "$key"
-    done <<< "$rows"
-}
-
-# The production stack's own legacy names: an ownerless Pod's key is just its
-# slug, so prod and this instance can derive the same unlabelled names.
-# Those are never taken by name here. When a production database exists but
-# cannot be read, name-only selection is skipped altogether.
-declare -A prod_legacy=()
-prod_legacy_ok="true"
+# The production stack's own legacy names are never taken by name.
 for prod_real in "${prod_reals[@]}"; do
-    [[ -f "$prod_real/ratchet.db" ]] || continue
-    if ! command -v sqlite3 >/dev/null 2>&1; then
-        continue # no sqlite3: the name-only step below is skipped anyway
-    fi
-    if ! prod_keys="$(prod_pod_keys "$prod_real/ratchet.db" 2>/dev/null)"; then
-        prod_legacy_ok="false"
-        continue
-    fi
-    while IFS= read -r k; do
-        [[ -n "$k" ]] || continue
-        for part in crypt du fw pod net ws; do prod_legacy["ratchet-$part-$k"]=1; done
-    done <<< "$prod_keys"
+    pr_protect_db "$prod_real/ratchet.db" "the production stack"
 done
-# prod_twin NAME LABEL — true, saying so, when NAME is unlabelled and also a
-# name the production stack's database derives.
-prod_twin() {
-    [[ -z "$2" || "$2" == "<no value>" ]] || return 1
-    [[ -n "${prod_legacy[$1]:-}" ]] || return 1
-    echo "  keeping unlabelled $1: the production stack's database derives the same name"
-}
-
-# Unlabelled resources made before the label existed: exact names computed
-# from this instance's Pods (podResourceKey: the slug, plus "-" and the first
-# 8 hex of sha256(id) when the Pod has an owner). A resource that carries
-# another instance's label is never taken.
-if [[ ! -f "$DB_PATH" ]]; then
-    echo "  no instance database ($DB_PATH): skipping unlabelled Pod resources"
-elif ! command -v sqlite3 >/dev/null 2>&1; then
-    echo "  sqlite3 not found: skipping unlabelled Pod resources made before the ${INSTANCE_LABEL} label (install sqlite3 to remove those too)"
-elif [[ "$prod_legacy_ok" != "true" ]]; then
-    echo "  the production stack's database cannot be read: skipping unlabelled Pod resources (they could be the production stack's)"
-else
-    odd="$(sqlite3 -readonly "$DB_PATH" "SELECT count(*) FROM pods WHERE NOT ($PLAIN_SQL);")"
-    if [[ "$odd" != "0" ]]; then
-        echo "  skipping $odd Pod(s) in $DB_PATH whose id, owner or slug has characters outside A-Z a-z 0-9 . _ -"
-    fi
-    my_keys="$(pod_keys "$DB_PATH")"
-    while IFS= read -r key; do
-        [[ -n "$key" ]] || continue
-        for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
-            if podman container exists "$name" 2>/dev/null; then
-                label="$(container_instance_label "$name")"
-                if ours_or_unlabelled "$label" && ! prod_twin "$name" "$label"; then
-                    ctrs+=("$name")
-                fi
-            fi
-        done
-        name="ratchet-net-$key"
-        if podman network exists "$name" 2>/dev/null; then
-            label="$(instance_label_of network "$name")"
-            if ours_or_unlabelled "$label" && ! prod_twin "$name" "$label"; then
-                nets+=("$name")
-            fi
-        fi
-        name="ratchet-ws-$key"
-        if podman volume exists "$name" 2>/dev/null; then
-            label="$(instance_label_of volume "$name")"
-            if [[ "$label" == "$INSTANCE_ID" && -n "$label" ]]; then
-                vols+=("$name")
-            elif ours_or_unlabelled "$label" && ! prod_twin "$name" "$label"; then
-                legacy_vols+=("$name")
-            fi
-        fi
-    done <<< "$my_keys"
-fi
+pr_select "$INSTANCE_ID" "$DB_PATH"
 
 # The fixed-name stack pieces, as before.
 for name in ratchet ratchet-phonon; do
-    if podman container exists "$name" 2>/dev/null; then ctrs+=("$name"); fi
+    if pr_exists container "$name"; then PR_CTRS+=("$name"); fi
 done
-if podman network exists "$NET" 2>/dev/null; then nets+=("$NET"); fi
+if pr_exists network "$NET"; then PR_NETS+=("$NET"); fi
 
-# De-duplicate, keeping order.
-dedup() { awk 'NF && !seen[$0]++'; }
-mapfile -t ctrs < <(printf '%s\n' "${ctrs[@]}" | dedup)
-mapfile -t nets < <(printf '%s\n' "${nets[@]}" | dedup)
-mapfile -t vols < <(printf '%s\n' "${vols[@]}" | dedup)
+# An unlabelled volume still used by a container this run does not remove
+# belongs to someone else (only matters when volumes are removed).
+if [[ "$KEEP_DATA" == "false" ]]; then pr_settle_legacy_vols; fi
+mapfile -t ctrs < <(printf '%s\n' "${PR_CTRS[@]}" | pr_dedup)
+mapfile -t nets < <(printf '%s\n' "${PR_NETS[@]}" | pr_dedup)
+mapfile -t vols < <(printf '%s\n' "${PR_VOLS[@]}" | pr_dedup)
 
-# An unlabelled volume is matched by name only, and two instances can compute
-# the same name (an ownerless Pod's key is just its slug). Keep one that a
-# container this run does not remove still uses: it belongs to someone else.
-if [[ "$KEEP_DATA" == "false" ]]; then
-    for v in "${legacy_vols[@]}"; do
-        foreign=""
-        while IFS= read -r user; do
-            [[ -n "$user" ]] || continue
-            if ! printf '%s\n' "${ctrs[@]}" | awk -v u="$user" '$0 == u { f = 1 } END { exit !f }'; then
-                foreign="$user"
-                break
-            fi
-        done < <(podman ps -a --filter "volume=$v" --format '{{.Names}}')
-        if [[ -n "$foreign" ]]; then
-            echo "  keeping unlabelled volume $v: still used by container $foreign, which is not this instance's"
-        else
-            vols+=("$v")
-        fi
-    done
-    mapfile -t vols < <(printf '%s\n' "${vols[@]}" | dedup)
-fi
-
-# Containers first: the ratchet control plane before anything else, so it
-# cannot recreate a helper or restart a Pod mid-teardown; then the control
-# plane's own teardown order: the crypt and volume-usage helpers, then the
-# Pods and the rest, then the firewall sidecars. Podman refuses to remove a container another one depends on: a
-# crypt helper shares its Pod's PID namespace, and a Pod shares its firewall
-# sidecar's network namespace.
+# Containers first (pr_rm_containers: the control plane, then the Pods'
+# helpers, Pods and firewall sidecars in dependency order).
 if [[ ${#ctrs[@]} -gt 0 ]]; then
-    control=()
-    first=()
-    middle=()
-    last=()
-    for c in "${ctrs[@]}"; do
-        case "$c" in
-            ratchet) control+=("$c") ;;
-            ratchet-crypt-*|ratchet-du-*) first+=("$c") ;;
-            ratchet-fw-*) last+=("$c") ;;
-            *) middle+=("$c") ;;
-        esac
-    done
-    if [[ ${#control[@]} -gt 0 ]]; then podman rm -f "${control[@]}" >/dev/null; fi
-    if [[ ${#first[@]} -gt 0 ]]; then podman rm -f "${first[@]}" >/dev/null; fi
-    if [[ ${#middle[@]} -gt 0 ]]; then podman rm -f "${middle[@]}" >/dev/null; fi
-    if [[ ${#last[@]} -gt 0 ]]; then podman rm -f "${last[@]}" >/dev/null; fi
+    pr_rm_containers "${ctrs[@]}"
     echo "  removed containers: ${ctrs[*]}"
 else
     echo "  no ratchet containers present"

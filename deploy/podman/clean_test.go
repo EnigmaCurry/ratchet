@@ -28,6 +28,13 @@ type cleanRun struct {
 	home      string   // $HOME (a fresh temp dir when empty)
 	env       []string // extra environment
 	args      []string
+	// For other scripts than clean.sh (deploy_sh_test.go):
+	script    string            // script to run (default clean.sh, relative to this dir)
+	dir       string            // working directory (default this dir)
+	stdin     string            // fed to the script
+	labels    map[string]string // container -> extra labels, KEY=VALUE lines
+	stubData  string            // STUB_DATA: the compose stack's /data volume
+	noDataEnv bool              // do not set RATCHET_DATA_DIR
 }
 
 // runClean runs clean.sh against a stub podman (testdata/podman-stub) holding
@@ -54,6 +61,14 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 			t.Fatal(err)
 		}
 	}
+	if err := os.MkdirAll(filepath.Join(state, "labels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for c, l := range o.labels {
+		if err := os.WriteFile(filepath.Join(state, "labels", c), []byte(l), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, r := range resources {
 		dir := filepath.Join(state, r.kind)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -65,8 +80,10 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	}
 	bin := t.TempDir()
 	stub, _ := filepath.Abs("testdata/podman-stub")
-	if err := os.Symlink(stub, filepath.Join(bin, "podman")); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"podman", "docker"} {
+		if err := os.Symlink(stub, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tool := range tools {
 		p, err := exec.LookPath(tool)
@@ -81,12 +98,22 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	if err != nil {
 		t.Skip("needs bash")
 	}
-	cmd := exec.Command(bash, append([]string{"clean.sh"}, args...)...)
+	script := o.script
+	if script == "" {
+		script = "clean.sh"
+	}
+	script, _ = filepath.Abs(script)
+	cmd := exec.Command(bash, append([]string{script}, args...)...)
+	cmd.Dir = o.dir
+	cmd.Stdin = strings.NewReader(o.stdin)
 	home := o.home
 	if home == "" {
 		home = t.TempDir()
 	}
-	cmd.Env = append([]string{"PATH=" + bin, "STUB_STATE=" + state, "RATCHET_DATA_DIR=" + dataDir, "HOME=" + home}, o.env...)
+	cmd.Env = append([]string{"PATH=" + bin, "STUB_STATE=" + state, "STUB_DATA=" + o.stubData, "HOME=" + home}, o.env...)
+	if !o.noDataEnv {
+		cmd.Env = append(cmd.Env, "RATCHET_DATA_DIR="+dataDir)
+	}
 	b, runErr := cmd.CombinedOutput()
 	if r, err := os.ReadFile(filepath.Join(state, "removed")); err == nil {
 		removed = strings.Split(strings.TrimSpace(string(r)), "\n")
@@ -101,7 +128,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	return removed, kept, string(b), runErr
 }
 
-var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "cat", "basename", "dirname", "grep"}
+var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "cat", "basename", "dirname", "grep", "sed"}
 
 // instance sets up a data dir with an instance id and, when sqlite3 is
 // available, a database holding the given Pods (id, owner, slug).

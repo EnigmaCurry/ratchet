@@ -261,7 +261,16 @@ self-signed TLS on `:8443`) is described in
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
 | `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
-| `just destroy` | Remove every volume including the TLS certificate, plus all pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+
+`just reset` and `just destroy` remove only this instance's pod resources: those
+labelled `ratchet.instance=<id>` with the id in its data (the `ratchet-data`
+volume, or the Podman data dir), plus older unlabelled ones named after the
+pods in its database (read with a local `sqlite3`; without it they are left
+and the command says so). Other instances' and test runs' resources on the
+same container host are left alone. On rootless Podman, the dev stack's
+resources are protected too, and both commands refuse when the dev stack
+shares the instance id or data directory.
 | `just bootstrap` | Print a one-time passkey enrollment URL |
 | `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
 

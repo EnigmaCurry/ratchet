@@ -1,0 +1,282 @@
+# shellcheck shell=bash
+# pod-resources.sh — select one Ratchet instance's Pod resources (containers,
+# per-Pod networks, workspace volumes) on a container engine, for the scripts
+# that tear an instance down: deploy/podman/clean.sh and scripts/deploy.sh.
+# Sourced, not run.
+#
+# A resource is the instance's when it carries the label
+# ratchet.instance=<id> (the id in the instance's data dir, instance-id), or,
+# for resources made before that label existed, when it is unlabelled and its
+# exact name is derived from a Pod in the instance's database (needs
+# sqlite3). Nothing is ever selected by a name prefix alone, nothing labelled
+# for another instance is ever taken, and an unlabelled name that a protected
+# stack's database also derives (pr_protect_db) is kept.
+#
+# The caller sets ENGINE to the engine command (ENGINE=(podman), or
+# ENGINE=(docker --context NAME)); the templates used work on both.
+
+POD_INSTANCE_LABEL="ratchet.instance"
+ENGINE=("${ENGINE[@]:-podman}")
+
+PR_CTRS=()        # containers to remove
+PR_NETS=()        # networks to remove
+PR_VOLS=()        # volumes to remove
+PR_LEGACY_VOLS=() # unlabelled volumes matched by name only (see pr_settle_legacy_vols)
+declare -A PR_PROTECTED=()  # name -> whose database derives it
+PR_PROTECTED_OK="true"      # false when a protected database could not be read
+PR_PROTECTED_FAIL=""        # whose database that was
+
+# pr_trim S — S without leading and trailing whitespace (Go's strings.TrimSpace).
+pr_trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# pr_valid_id ID — the control plane's instance id format: safe in a label
+# filter and unquoted in a shell word.
+pr_valid_id() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+
+# pr_read_id DIR — print the instance id kept in DIR/instance-id ("" if none);
+# fails, saying so, when it is malformed.
+pr_read_id() {
+    local id=""
+    if [[ -r "$1/instance-id" ]]; then
+        id="$(pr_trim "$(<"$1/instance-id")")"
+    fi
+    if [[ -n "$id" ]] && ! pr_valid_id "$id"; then
+        echo "malformed instance id '$id' in $1/instance-id; refusing to select by it" >&2
+        return 1
+    fi
+    printf '%s' "$id"
+}
+
+# pr_nested A B — true when physical paths A and B are equal or one contains
+# the other (compared on a path-component boundary).
+pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
+
+# pr_real DIR — DIR's physical path, or "" when it is not a directory.
+pr_real() { if [[ -d "$1" ]]; then (cd "$1" && pwd -P); fi; }
+
+# pr_unsafe_wipe DIR — print why DIR must not be wiped (/, $HOME or one of its
+# parents, or a non-empty dir with neither an instance-id nor a ratchet.db),
+# or nothing when it looks like a Ratchet data dir (or does not exist).
+pr_unsafe_wipe() {
+    local real home_real entries
+    real="$(pr_real "$1")"
+    [[ -n "$real" ]] || return 0
+    home_real="$(pr_real "$HOME")"
+    home_real="${home_real:-$HOME}"
+    if [[ "$real" == "/" || "${home_real%/}/" == "${real%/}/"* ]]; then
+        printf '%s is / or your home directory or one of its parents' "$1"
+        return 0
+    fi
+    shopt -s nullglob dotglob
+    entries=("$1"/*)
+    shopt -u nullglob dotglob
+    if [[ ! -e "$1/instance-id" && ! -e "$1/ratchet.db" && ${#entries[@]} -gt 0 ]]; then
+        printf '%s has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir' "$1"
+    fi
+}
+
+# Only rows whose fields are all plain [A-Za-z0-9._-] reach the shell, so a
+# newline or separator inside a slug cannot forge a record (older sqlite3
+# prints control characters raw). \x1f separates the fields: a tab is IFS
+# whitespace, so read would merge the two tabs around an empty owner and
+# shift the slug.
+PR_PLAIN_SQL="id NOT GLOB '*[^A-Za-z0-9._-]*' AND owner_user_id NOT GLOB '*[^A-Za-z0-9._-]*' AND slug NOT GLOB '*[^A-Za-z0-9._-]*'"
+
+# pr_pod_keys DB — print podResourceKey of each plain Pod in DB, one a line
+# (the slug, plus "-" and the first 8 hex of sha256(id) when the Pod has an
+# owner); fails when the database cannot be read.
+pr_pod_keys() {
+    local rows pod_id owner slug key
+    rows="$(sqlite3 -readonly -separator $'\x1f' "$1" "SELECT id, owner_user_id, slug FROM pods WHERE $PR_PLAIN_SQL;")" || return 1
+    while IFS=$'\x1f' read -r pod_id owner slug; do
+        [[ -n "$pod_id$owner$slug" ]] || continue
+        if [[ ! "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "  skipping a Pod with an unexpected slug in $1" >&2
+            continue
+        fi
+        key="$slug"
+        if [[ -n "$owner" && -n "$pod_id" ]]; then
+            key="$slug-$(printf '%s' "$pod_id" | sha256sum | cut -c1-8)"
+        fi
+        printf '%s\n' "$key"
+    done <<< "$rows"
+}
+
+# pr_protected_pod_keys DB — pr_pod_keys for a protected stack's database,
+# filtered on the slug only: an owned Pod's id is hashed, so any id is safe
+# and an odd one must not hide a twin. sqlite3 decides whether the Pod is
+# owned (owner and id non-blank, as podResourceKey trims them) and hands over
+# the id as hex, so no raw id or owner reaches the shell; the hash is over the
+# untrimmed id.
+pr_protected_pod_keys() {
+    local ws rows slug idhex esc i key
+    ws="' '||char(9)||char(10)||char(11)||char(12)||char(13)"
+    rows="$(sqlite3 -readonly -separator $'\x1f' "$1" "SELECT slug, CASE WHEN trim(owner_user_id, $ws) <> '' AND trim(id, $ws) <> '' THEN hex(id) ELSE '' END FROM pods WHERE slug NOT GLOB '*[^A-Za-z0-9._-]*';")" || return 1
+    while IFS=$'\x1f' read -r slug idhex; do
+        [[ "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$idhex" =~ ^([0-9A-F]{2})*$ ]] || continue
+        key="$slug"
+        if [[ -n "$idhex" ]]; then
+            esc=""
+            for ((i = 0; i < ${#idhex}; i += 2)); do esc+="\\x${idhex:i:2}"; done
+            # shellcheck disable=SC2059 # esc is \xHH escapes built from hex digits only
+            key="$slug-$(printf "$esc" | sha256sum | cut -c1-8)"
+        fi
+        printf '%s\n' "$key"
+    done <<< "$rows"
+}
+
+# pr_protect_db DB WHO — never take an unlabelled name that the stack WHO
+# ("the production stack") derives from DB: an ownerless Pod's key is just its
+# slug, so two stacks can derive the same names. When DB exists but cannot be
+# read, name-only selection is skipped altogether (pr_select says so).
+pr_protect_db() {
+    local keys k part
+    [[ -f "$1" ]] || return 0
+    command -v sqlite3 >/dev/null 2>&1 || return 0 # no sqlite3: no name-only selection anyway
+    if ! keys="$(pr_protected_pod_keys "$1" 2>/dev/null)"; then
+        PR_PROTECTED_OK="false"
+        PR_PROTECTED_FAIL="$2"
+        return 0
+    fi
+    while IFS= read -r k; do
+        [[ -n "$k" ]] || continue
+        for part in crypt du fw pod net ws; do PR_PROTECTED["ratchet-$part-$k"]="$2"; done
+    done <<< "$keys"
+}
+
+# pr_exists KIND NAME — KIND is container, network or volume.
+pr_exists() { "${ENGINE[@]}" "$1" inspect "$2" >/dev/null 2>&1; }
+
+# pr_label_of KIND NAME [KEY] — the value of label KEY (default the instance
+# label) on a resource, or "" if it has none.
+pr_label_of() {
+    local key="${3:-$POD_INSTANCE_LABEL}" field=".Labels" v
+    [[ "$1" == container ]] && field=".Config.Labels"
+    v="$("${ENGINE[@]}" "$1" inspect --format "{{index $field \"$key\"}}" "$2" 2>/dev/null || true)"
+    [[ "$v" == "<no value>" ]] && v=""
+    printf '%s' "$v"
+}
+
+# pr_protected NAME LABEL — true, saying so, when NAME is unlabelled and a
+# protected stack's database derives it too.
+pr_protected() {
+    [[ -z "$2" ]] || return 1
+    [[ -n "${PR_PROTECTED[$1]:-}" ]] || return 1
+    echo "  keeping unlabelled $1: ${PR_PROTECTED[$1]}'s database derives the same name"
+}
+
+# pr_select ID DB — add the instance's resources to PR_CTRS, PR_NETS, PR_VOLS
+# and PR_LEGACY_VOLS: those labelled ratchet.instance=ID (skipped when ID is
+# empty), and unlabelled ones named after a Pod in DB.
+pr_select() {
+    local id="$1" db="$2" filter odd keys key name label
+    if [[ -n "$id" ]]; then
+        filter="label=${POD_INSTANCE_LABEL}=${id}"
+        mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')
+        mapfile -t -O "${#PR_NETS[@]}" PR_NETS < <("${ENGINE[@]}" network ls --filter "$filter" --format '{{.Name}}')
+        mapfile -t -O "${#PR_VOLS[@]}" PR_VOLS < <("${ENGINE[@]}" volume ls --filter "$filter" --format '{{.Name}}')
+    else
+        echo "  no instance id: skipping labelled Pod resources"
+    fi
+    if [[ -z "$db" || ! -f "$db" ]]; then
+        echo "  no instance database${db:+ ($db)}: skipping unlabelled Pod resources"
+        return 0
+    elif ! command -v sqlite3 >/dev/null 2>&1; then
+        echo "  sqlite3 not found: skipping unlabelled Pod resources made before the ${POD_INSTANCE_LABEL} label (install sqlite3 to remove those too)"
+        return 0
+    elif [[ "$PR_PROTECTED_OK" != "true" ]]; then
+        echo "  ${PR_PROTECTED_FAIL}'s database cannot be read: skipping unlabelled Pod resources (they could be ${PR_PROTECTED_FAIL}'s)"
+        return 0
+    fi
+    if ! odd="$(sqlite3 -readonly "$db" "SELECT count(*) FROM pods WHERE NOT ($PR_PLAIN_SQL);" 2>&1)" ||
+        ! keys="$(pr_pod_keys "$db")"; then
+        echo "  cannot read $db: skipping unlabelled Pod resources"
+        return 0
+    fi
+    if [[ "$odd" != "0" ]]; then
+        echo "  skipping $odd Pod(s) in $db whose id, owner or slug has characters outside A-Z a-z 0-9 . _ -"
+    fi
+    # Take a resource labelled ours, or unlabelled and not a protected name;
+    # never one labelled for another instance.
+    while IFS= read -r key; do
+        [[ -n "$key" ]] || continue
+        for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
+            pr_exists container "$name" || continue
+            label="$(pr_label_of container "$name")"
+            if [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
+                PR_CTRS+=("$name")
+            fi
+        done
+        name="ratchet-net-$key"
+        if pr_exists network "$name"; then
+            label="$(pr_label_of network "$name")"
+            if [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
+                PR_NETS+=("$name")
+            fi
+        fi
+        name="ratchet-ws-$key"
+        if pr_exists volume "$name"; then
+            label="$(pr_label_of volume "$name")"
+            if [[ -n "$id" && "$label" == "$id" ]]; then
+                PR_VOLS+=("$name")
+            elif [[ -z "$label" ]] && ! pr_protected "$name" "$label"; then
+                PR_LEGACY_VOLS+=("$name")
+            fi
+        fi
+    done <<< "$keys"
+}
+
+# pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.
+pr_dedup() { awk 'NF && !seen[$0]++'; }
+
+# pr_settle_legacy_vols — move each unlabelled volume matched by name only
+# into PR_VOLS unless a container outside PR_CTRS still uses it (it then
+# belongs to someone else). Call once PR_CTRS is complete.
+pr_settle_legacy_vols() {
+    local v user foreign
+    for v in "${PR_LEGACY_VOLS[@]}"; do
+        foreign=""
+        while IFS= read -r user; do
+            [[ -n "$user" ]] || continue
+            if ! printf '%s\n' "${PR_CTRS[@]}" | awk -v u="$user" '$0 == u { f = 1 } END { exit !f }'; then
+                foreign="$user"
+                break
+            fi
+        done < <("${ENGINE[@]}" ps -a --filter "volume=$v" --format '{{.Names}}')
+        if [[ -n "$foreign" ]]; then
+            echo "  keeping unlabelled volume $v: still used by container $foreign, which is not this instance's"
+        else
+            PR_VOLS+=("$v")
+        fi
+    done
+    PR_LEGACY_VOLS=()
+}
+
+# pr_rm_containers NAME... — remove containers with the control plane
+# (ratchet) first, so it cannot recreate a helper or restart a Pod
+# mid-teardown, then in the control plane's own teardown order: crypt and
+# volume-usage helpers, then Pods and the rest, then firewall sidecars. The
+# engine refuses to remove a container another depends on: a crypt helper
+# shares its Pod's PID namespace, and a Pod its firewall sidecar's network
+# namespace.
+pr_rm_containers() {
+    local c control=() first=() middle=() last=()
+    for c in "$@"; do
+        case "$c" in
+            ratchet) control+=("$c") ;;
+            ratchet-crypt-*|ratchet-du-*) first+=("$c") ;;
+            ratchet-fw-*) last+=("$c") ;;
+            *) middle+=("$c") ;;
+        esac
+    done
+    if [[ ${#control[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${control[@]}" >/dev/null; fi
+    if [[ ${#first[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${first[@]}" >/dev/null; fi
+    if [[ ${#middle[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${middle[@]}" >/dev/null; fi
+    if [[ ${#last[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${last[@]}" >/dev/null; fi
+    return 0
+}

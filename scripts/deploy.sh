@@ -45,6 +45,13 @@ dotenv_load() {
 
 dotenv_load "$ENV_FILE"
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Pod resource selection for reset/destroy (by the ratchet.instance label and
+# exact legacy names, never by name prefix); ENGINE is set per runtime below.
+ENGINE=(podman)
+# shellcheck source=deploy/lib/pod-resources.sh
+source "$REPO_ROOT/deploy/lib/pod-resources.sh"
+
 # --- Runtime dispatch -------------------------------------------------------
 # check_protection/confirm are defined here (before the Podman branch) so the
 # Podman lifecycle actions can reuse them.
@@ -78,6 +85,51 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
     podman_units=(ratchet.service ratchet-socket-proxy.service)
     [[ -f "$QUADLET_DIR/ratchet-phonon.container" ]] && podman_units+=(ratchet-phonon.service)
     [[ -f "$QUADLET_DIR/ratchet-transcribe.container" ]] && podman_units+=(ratchet-transcribe.service)
+
+    # podman_select_pods — select this stack's Pod resources into PR_CTRS,
+    # PR_NETS and PR_VOLS (pod-resources.sh): labelled with the id in
+    # $DATA_DIR/instance-id, or unlabelled and named after a Pod in its
+    # database. The dev stacks on this host (deploy/podman/dev.sh's data dir,
+    # and RATCHET_DATA_DIR) are protected: refuse when one shares this
+    # stack's id or nests with its data dir, and never take an unlabelled
+    # name their databases derive.
+    podman_select_pods() {
+        local id data_real dev dev_real
+        if ! id="$(pr_read_id "$DATA_DIR" 2>&1)"; then
+            echo "Error: $id" >&2
+            exit 1
+        fi
+        data_real="$(pr_real "$DATA_DIR")"
+        for dev in "$REPO_ROOT/.ratchet-data-podman" "${RATCHET_DATA_DIR:-}"; do
+            [[ -n "$dev" ]] || continue
+            dev_real="$(pr_real "$dev")"
+            [[ -n "$dev_real" ]] || continue
+            if [[ -n "$data_real" ]] && pr_nested "$dev_real" "$data_real"; then
+                echo "Error: ${DATA_DIR} and the dev stack's data directory ${dev} contain one another; refusing." >&2
+                exit 1
+            fi
+            if [[ -n "$id" && "$(pr_read_id "$dev_real" 2>/dev/null || true)" == "$id" ]]; then
+                echo "Error: instance id ${id} is also the dev stack's (${dev}/instance-id); refusing to select by it." >&2
+                exit 1
+            fi
+            pr_protect_db "$dev_real/ratchet.db" "the dev stack"
+        done
+        pr_select "$id" "$DATA_DIR/ratchet.db"
+    }
+    podman_list_pods() {
+        local n
+        for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
+        for n in "${PR_NETS[@]}"; do echo "  network   $n"; done
+        for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
+    }
+    podman_refuse_unsafe_wipe() {
+        local why
+        why="$(pr_unsafe_wipe "$DATA_DIR")"
+        if [[ -n "$why" ]]; then
+            echo "Error: refusing to wipe ${DATA_DIR}: ${why}" >&2
+            exit 1
+        fi
+    }
 
     # App units only (no socket-proxy HAProxy chatter) for `logs` unless `all`.
     podman_app_units=(ratchet.service)
@@ -146,36 +198,48 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             echo "Reset ${RATCHET_PROJECT_NAME:-ratchet} on rootless Podman: delete the database,"
             echo "all users/passkeys, bots, pods and their workspaces. Keeps the data dir's tls/"
             echo "(certificate + acme-dns registration)."
+            podman_refuse_unsafe_wipe
+            # This stack's Pod containers, networks and workspace volumes only.
+            podman_select_pods
+            pr_settle_legacy_vols
+            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} )) -gt 0 ]]; then
+                echo "Pod resources to delete:"
+                podman_list_pods
+            fi
             confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet}?"
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
-            # Remove Pod containers: crypt helpers first (they share the pod PID
-            # namespace), then the pod/fw/du sidecars.
-            mapfile -t crypt < <(podman ps -a --format '{{.Names}}' | grep -E '^ratchet-crypt-' || true)
-            [[ ${#crypt[@]} -gt 0 ]] && podman rm -f "${crypt[@]}" >/dev/null || true
-            mapfile -t podctrs < <(podman ps -a --format '{{.Names}}' | grep -E '^ratchet-(pod|fw|du)-' || true)
-            [[ ${#podctrs[@]} -gt 0 ]] && podman rm -f "${podctrs[@]}" >/dev/null || true
-            # Per-pod networks (label ratchet.pod) and their ratchet-ws-* volumes.
-            mapfile -t nets < <(podman network ls --filter label=ratchet.pod --format '{{.Name}}' || true)
-            [[ ${#nets[@]} -gt 0 ]] && podman network rm "${nets[@]}" >/dev/null 2>&1 || true
-            mapfile -t vols < <(podman volume ls -q | grep '^ratchet-ws-' || true)
-            [[ ${#vols[@]} -gt 0 ]] && podman volume rm "${vols[@]}" >/dev/null || true
+            [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
+            [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
+            [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null || true
             find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + 2>/dev/null || true
             echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
             exit 0 ;;
         destroy)
             check_protection
+            podman_refuse_unsafe_wipe
+            # This stack's Pod containers, networks and workspace volumes, plus
+            # the Quadlet stack's own fixed names (exact, never a prefix).
+            podman_select_pods
+            for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
+                pr_exists container "$n" && PR_CTRS+=("$n")
+            done
+            for n in ratchet-net ratchet-control; do
+                pr_exists network "$n" && PR_NETS+=("$n")
+            done
+            pr_settle_legacy_vols
+            for n in ratchet-phonon-cache ratchet-hf-cache; do
+                pr_exists volume "$n" && PR_VOLS+=("$n")
+            done
+            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} )) -gt 0 ]]; then
+                echo "Resources to delete:"
+                podman_list_pods
+            fi
             confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_DIR} (including the TLS certificate)?"
             bash ./deploy/podman/install.sh uninstall
-            # crypt helpers first (share pod PID namespaces), then everything else.
-            mapfile -t crypt < <(podman ps -a --format '{{.Names}}' | grep -E '^ratchet-crypt-' || true)
-            [[ ${#crypt[@]} -gt 0 ]] && podman rm -f "${crypt[@]}" >/dev/null || true
-            mapfile -t ctrs < <(podman ps -a --format '{{.Names}}' | grep -E '^(ratchet|ratchet-phonon|ratchet-transcribe|ratchet-socket-proxy|ratchet-(pod|fw|du)-)' || true)
-            [[ ${#ctrs[@]} -gt 0 ]] && podman rm -f "${ctrs[@]}" >/dev/null || true
-            mapfile -t nets < <({ podman network ls --filter label=ratchet.pod --format '{{.Name}}'; podman network ls --format '{{.Name}}'; } | grep -E '^ratchet-net(-|$)|^ratchet-control$' | sort -u || true)
-            [[ ${#nets[@]} -gt 0 ]] && podman network rm "${nets[@]}" >/dev/null 2>&1 || true
-            mapfile -t vols < <(podman volume ls -q | grep -E '^(ratchet-ws-|ratchet-phonon-cache|ratchet-hf-cache)' || true)
-            [[ ${#vols[@]} -gt 0 ]] && podman volume rm "${vols[@]}" >/dev/null 2>&1 || true
+            [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
+            [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
+            [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null 2>&1 || true
             mapfile -t imgs < <(podman image ls --format '{{.Repository}}:{{.Tag}}' | grep -E '^(localhost/)?ratchet-pod-img-' || true)
             [[ ${#imgs[@]} -gt 0 ]] && podman image rm "${imgs[@]}" >/dev/null 2>&1 || true
             rm -rf "$DATA_DIR"
@@ -311,21 +375,45 @@ dc() {
 }
 
 # Pod sandboxes are created by Ratchet through the Docker API (not Compose),
-# so `compose down` never removes them.
+# so `compose down` never removes them. select_pod_resources picks this
+# stack's own (pod-resources.sh) from its ratchet-data volume: the Pod
+# containers, networks and workspace volumes labelled with its instance id,
+# and unlabelled ones named after a Pod in its database (read with the local
+# sqlite3), never by name prefix, so other instances and test runs on the same
+# Docker host keep theirs. Call it before `compose down -v` deletes the volume.
+select_pod_resources() {
+    local id tmp
+    ENGINE=(docker "${DOCKER_ARGS[@]}")
+    id="$(dc run --rm --no-deps -T --entrypoint cat ratchet /data/instance-id 2>/dev/null || true)"
+    id="$(pr_trim "$id")"
+    if [[ -n "$id" ]] && ! pr_valid_id "$id"; then
+        echo "Error: malformed instance id '${id}' in the ratchet-data volume; refusing to select by it." >&2
+        exit 1
+    fi
+    tmp="$(mktemp -d)"
+    # The database (and its WAL, so recent Pods are seen) out of the volume.
+    dc run --rm --no-deps -T --entrypoint sh ratchet -c \
+        'cd /data && if [ -f ratchet.db ]; then if [ -f ratchet.db-wal ]; then tar cf - ratchet.db ratchet.db-wal; else tar cf - ratchet.db; fi; fi' \
+        >"$tmp/data.tar" 2>/dev/null || true
+    if [[ -s "$tmp/data.tar" ]]; then
+        tar xf "$tmp/data.tar" -C "$tmp" 2>/dev/null || true
+    fi
+    pr_select "$id" "$tmp/ratchet.db"
+    pr_settle_legacy_vols
+    rm -rf "$tmp"
+}
+
 list_pod_resources() {
-    docker "${DOCKER_ARGS[@]}" ps -a --format '{{.Names}}' 2>/dev/null | grep '^ratchet-pod-' | sed 's/^/  container /' || true
-    docker "${DOCKER_ARGS[@]}" volume ls -q 2>/dev/null | grep '^ratchet-ws-' | sed 's/^/  volume    /' || true
-    docker "${DOCKER_ARGS[@]}" network ls --format '{{.Name}}' 2>/dev/null | grep '^ratchet-net-' | sed 's/^/  network   /' || true
+    local n
+    for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
+    for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
+    for n in "${PR_NETS[@]}"; do echo "  network   $n"; done
 }
 
 remove_pod_resources() {
-    local names
-    names="$(docker "${DOCKER_ARGS[@]}" ps -a --format '{{.Names}}' | grep '^ratchet-pod-' || true)"
-    [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" rm -f $names >/dev/null
-    names="$(docker "${DOCKER_ARGS[@]}" volume ls -q | grep '^ratchet-ws-' || true)"
-    [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" volume rm $names >/dev/null
-    names="$(docker "${DOCKER_ARGS[@]}" network ls --format '{{.Name}}' | grep '^ratchet-net-' || true)"
-    [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" network rm $names >/dev/null
+    [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
+    [[ ${#PR_VOLS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" volume rm "${PR_VOLS[@]}" >/dev/null
+    [[ ${#PR_NETS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" network rm "${PR_NETS[@]}" >/dev/null
     return 0
 }
 
@@ -425,6 +513,7 @@ case "$ACTION" in
         ;;
     destroy)
         check_protection
+        select_pod_resources
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
@@ -442,6 +531,7 @@ case "$ACTION" in
         check_protection
         echo "Reset ${PROJECT} on $(active_target_label): delete the database, all users/passkeys,"
         echo "bots, pods and their workspaces. Keeps /data/tls (certificate + acme-dns registration)."
+        select_pod_resources
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
