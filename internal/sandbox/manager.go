@@ -5058,15 +5058,15 @@ func (m *SandboxManager) RenameBotWorkspace(ctx context.Context, pod model.Pod, 
 	ps.pod = pod
 
 	insp, err := m.inspectPodContainer(ctx, pod)
-	if errors.Is(err, ErrForeignInstance) {
-		return err
-	}
 	if err == nil && insp.State.Running && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 		return m.renameBotWorkspaceLocked(ctx, insp.ID, oldName, newName)
 	}
 
-	// Container is reaped/stopped or the encrypted workspace is locked: queue
-	// the rename so the next boot applies it to the volume.
+	// Container is reaped/stopped, the encrypted workspace is locked, or the
+	// container under the Pod's name is another instance's (backlog #135,
+	// #139: never renamed in it; the callers ignore errors, so returning one
+	// would lose the rename): queue the rename so this instance's next boot
+	// applies it to the volume.
 	ps.pendingBotRenames = coalesceBotRenames(ps.pendingBotRenames, oldName, newName)
 	return nil
 }

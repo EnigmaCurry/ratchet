@@ -902,6 +902,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStatus {
 	var st model.PodVMStatus
+	var foreign bool
+	var foreignErr string
 	if s.deps.Sandbox != nil {
 		var err error
 		st, err = s.deps.Sandbox.PodStatus(ctx, pod)
@@ -910,6 +912,10 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 			s.overlayVaultLockState(pod, &st)
 			return st
 		}
+		foreign = errors.Is(err, sandbox.ErrForeignInstance)
+		if foreign {
+			foreignErr = err.Error()
+		}
 	}
 	st = model.PodVMStatus{
 		PodID:         pod.ID,
@@ -917,6 +923,11 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 		State:         "reaped",
 		ContainerName: sandbox.PodContainerName(pod),
 		Image:         pod.SandboxImage,
+	}
+	// The container under the Pod's name is another instance's: say so,
+	// rather than a bare "reaped" (backlog #139).
+	if foreign {
+		st.Error = foreignErr
 	}
 	st.ImageQuarantined = pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
 	s.overlayVaultLockState(pod, &st)
@@ -1644,7 +1655,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		} else if egressPolicyProvided {
 			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
 				s.restorePodEgressPolicy(r.Context(), existing.ID, existing.EgressPolicy)
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to apply pod firewall: %v", ferr))
+				writeError(w, foreignStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
 		}
@@ -1796,7 +1807,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
 			return
 		}
 	}
@@ -1943,12 +1954,12 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Sandbox.KillPodPID(r.Context(), pod, pid, req.Signal); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, foreignStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
 	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, foreignStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
 	if s.deps.Hub != nil {
@@ -4659,7 +4670,22 @@ func isNotFoundError(err error) bool {
 	return errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrNotFound)
 }
 
+// foreignStatus is http.StatusConflict for an error that refuses a Pod
+// resource labelled for another Ratchet instance (sandbox.ErrForeignInstance,
+// backlog #139), else def: the user is told what is in the way, and it is
+// not logged as a server fault.
+func foreignStatus(err error, def int) int {
+	if errors.Is(err, sandbox.ErrForeignInstance) {
+		return http.StatusConflict
+	}
+	return def
+}
+
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sandbox.ErrForeignInstance) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, model.ErrPodLocked) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		return

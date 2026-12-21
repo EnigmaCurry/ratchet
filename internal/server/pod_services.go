@@ -198,7 +198,7 @@ func (s *Server) writePodServicesErrorAs(w http.ResponseWriter, err error, st *p
 	var pe *podsvc.ParseError
 	code := 0
 	switch {
-	case errors.Is(err, model.ErrPodLocked), errors.Is(err, model.ErrUserQuotaExceeded):
+	case errors.Is(err, model.ErrPodLocked), errors.Is(err, model.ErrUserQuotaExceeded), errors.Is(err, sandbox.ErrForeignInstance):
 		s.writeStoreError(w, err)
 		return
 	case errors.Is(err, sandbox.ErrServiceNotFound):

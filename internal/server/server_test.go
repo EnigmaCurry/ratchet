@@ -583,6 +583,7 @@ type fakeSandbox struct {
 
 	topStatus   model.PodVMStatus
 	topErr      error
+	statusErr   error // PodStatus error; nil returns a reaped status
 	killErr     error
 	killed      []killReq
 	resetPods   []string
@@ -1180,6 +1181,12 @@ func (f *fakeSandbox) ListPodSkillFilesIfActive(context.Context, model.Pod, stri
 	return nil, false, nil
 }
 func (f *fakeSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	f.mu.Lock()
+	serr := f.statusErr
+	f.mu.Unlock()
+	if serr != nil {
+		return model.PodVMStatus{}, serr
+	}
 	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped"}, nil
 }
 func (f *fakeSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {

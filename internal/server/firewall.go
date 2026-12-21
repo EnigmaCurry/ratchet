@@ -136,7 +136,7 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 	applied, err := s.applyPodFirewallAfterPersist(r.Context(), updated)
 	if err != nil {
 		s.restorePodEgressPolicy(r.Context(), pod.ID, prevPolicy)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to apply pod firewall: %v", err))
+		writeError(w, foreignStatus(err, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", err))
 		return
 	}
 

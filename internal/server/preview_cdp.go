@@ -3414,6 +3414,8 @@ func (s *Server) handlePodPreviewScreenshot(w http.ResponseWriter, r *http.Reque
 			s.ClosePodPreviewTunnels(pod.ID)
 			s.ClosePodCDPSessions(pod.ID)
 			writeJSON(w, http.StatusLocked, map[string]any{"error": "Pod is locked", "code": "pod_locked"})
+		case errors.Is(err, sandbox.ErrForeignInstance):
+			writeError(w, http.StatusConflict, err.Error())
 		case errors.Is(err, sandbox.ErrPodNotRunning):
 			writeError(w, http.StatusServiceUnavailable, "Pod is asleep — wake it first to capture a preview screenshot.")
 		case errors.Is(err, sandbox.ErrCDPBrowserNotFound):

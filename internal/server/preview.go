@@ -374,6 +374,8 @@ func (p *previewProxy) handleProxyError(w http.ResponseWriter, r *http.Request, 
 	case errors.Is(err, sandbox.ErrPodPortRefused):
 		p.writeError(w, r, http.StatusBadGateway, "port_refused", "Nothing is listening",
 			fmt.Sprintf("Nothing in this Pod is listening on port %d. This page retries every few seconds.", target.port), true)
+	case errors.Is(err, sandbox.ErrForeignInstance):
+		p.writeError(w, r, http.StatusConflict, "foreign_instance", "Pod belongs to another instance", err.Error(), false)
 	case errors.Is(err, sandbox.ErrPodNotRunning):
 		p.writeError(w, r, http.StatusServiceUnavailable, "pod_asleep", "Pod is asleep", "Wake this Pod in Ratchet to preview it.", false)
 	case errors.Is(err, model.ErrPodLocked):

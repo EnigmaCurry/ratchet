@@ -386,7 +386,6 @@ func TestPathsOutsideEnsureRefuseOtherInstancesContainer(t *testing.T) {
 	mem, cpu := limits()
 	calls := map[string]func() error{
 		"resolveRunningContainerID": func() error { _, err := fresh.resolveRunningContainerID(ctx, pod); return err },
-		"RenameBotWorkspace":        func() error { return fresh.RenameBotWorkspace(ctx, pod, "old", "new") },
 		"ApplyPodLimits": func() error {
 			p := pod
 			p.CPULimit, p.MemoryLimitMB = 0.5, 256
@@ -414,6 +413,21 @@ func TestPathsOutsideEnsureRefuseOtherInstancesContainer(t *testing.T) {
 	}
 	if ps.containerID != "" {
 		t.Errorf("ps.containerID = %q, want none", ps.containerID)
+	}
+
+	// A bot rename is not run in it but queued for this instance's next
+	// boot, with no error (its callers ignore errors: backlog #139).
+	if err := fresh.RenameBotWorkspace(ctx, pod, "old", "new"); err != nil {
+		t.Errorf("RenameBotWorkspace: %v, want nil (queued)", err)
+	}
+	ps.mu.Lock()
+	queued := append([][2]string(nil), ps.pendingBotRenames...)
+	ps.mu.Unlock()
+	if len(queued) != 1 || queued[0] != [2]string{"old", "new"} {
+		t.Errorf("pending bot renames = %v, want [old new]", queued)
+	}
+	if n := execsIn(f, name, ""); n != execs {
+		t.Errorf("execs in the other instance's container after the rename: %d -> %d", execs, n)
 	}
 }
 
