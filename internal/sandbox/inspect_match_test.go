@@ -53,11 +53,15 @@ func TestOnNetwork(t *testing.T) {
 		var ci ContainerInspect
 		ci.HostConfig.NetworkMode = mode
 		ci.NetworkSettings.Networks = map[string]struct {
-			NetworkID string `json:"NetworkID"`
+			NetworkID   string `json:"NetworkID"`
+			Gateway     string `json:"Gateway"`
+			IPv6Gateway string `json:"IPv6Gateway"`
 		}{}
 		for _, n := range nets {
 			ci.NetworkSettings.Networks[n] = struct {
-				NetworkID string `json:"NetworkID"`
+				NetworkID   string `json:"NetworkID"`
+				Gateway     string `json:"Gateway"`
+				IPv6Gateway string `json:"IPv6Gateway"`
 			}{}
 		}
 		return &ci

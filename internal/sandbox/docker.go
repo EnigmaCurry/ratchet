@@ -107,8 +107,12 @@ type ContainerInspect struct {
 		NanoCPUs       int64    `json:"NanoCpus"`
 	} `json:"HostConfig"`
 	NetworkSettings struct {
-		Networks map[string]struct {
-			NetworkID string `json:"NetworkID"`
+		Gateway     string `json:"Gateway"`
+		IPv6Gateway string `json:"IPv6Gateway"`
+		Networks    map[string]struct {
+			NetworkID   string `json:"NetworkID"`
+			Gateway     string `json:"Gateway"`
+			IPv6Gateway string `json:"IPv6Gateway"`
 		} `json:"Networks"`
 	} `json:"NetworkSettings"`
 }
@@ -488,6 +492,12 @@ type NetworkInspect struct {
 	Driver   string            `json:"Driver"`
 	Internal bool              `json:"Internal"`
 	Labels   map[string]string `json:"Labels"`
+	IPAM     struct {
+		Config []struct {
+			Subnet  string `json:"Subnet"`
+			Gateway string `json:"Gateway"`
+		} `json:"Config"`
+	} `json:"IPAM"`
 }
 
 // InspectNetwork returns the network metadata or ErrNotFound.

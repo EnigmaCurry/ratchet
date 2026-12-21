@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/netip"
 	"reflect"
 	"regexp"
 	"slices"
@@ -29,6 +30,10 @@ var validNftStatementLineRe = regexp.MustCompile(
 		`\t\tip6 hoplimit 255 icmpv6 type \{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert \} accept|` +
 		`\t\tip daddr \{ [0-9./, ]+ \} drop|` +
 		`\t\tip6 daddr \{ [0-9a-f:./, ]+ \} drop|` +
+		`\t\tip daddr [0-9.]+ udp dport 53 accept|` +
+		`\t\tip daddr [0-9.]+ tcp dport 53 accept|` +
+		`\t\tip6 daddr [0-9a-f:.]+ udp dport 53 accept|` +
+		`\t\tip6 daddr [0-9a-f:.]+ tcp dport 53 accept|` +
 		`\t\t(?:ip daddr [0-9.]+/[0-9]{1,2} |ip6 daddr [0-9a-f:.]+/[0-9]{1,3} )?(?:(?:tcp|udp) dport [0-9]{1,5}(?:-[0-9]{1,5})? |meta l4proto (?:tcp|udp|icmp|ipv6-icmp|\{ icmp, ipv6-icmp \}) )?(?:accept|drop)|` +
 		`\t\}|` +
 		`\}` +
@@ -185,6 +190,173 @@ func TestBuildNftablesScriptStrictAndOrderingAndNoCommentInjection(t *testing.T)
 	// Invalid policy fails closed.
 	if _, err := BuildNftablesScript(model.PodEgressPolicy{Mode: "bogus"}); err == nil {
 		t.Fatal("expected BuildNftablesScript to fail closed on invalid policy")
+	}
+}
+
+func TestSanitizeResolvers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []netip.Addr
+		want []netip.Addr
+	}{
+		{
+			name: "drops invalid, unspecified, loopback and multicast",
+			in: []netip.Addr{
+				netip.Addr{},                           // invalid
+				netip.MustParseAddr("0.0.0.0"),         // unspecified v4
+				netip.MustParseAddr("::"),              // unspecified v6
+				netip.MustParseAddr("127.0.0.1"),       // loopback v4
+				netip.MustParseAddr("::1"),             // loopback v6
+				netip.MustParseAddr("224.0.0.1"),       // multicast v4
+				netip.MustParseAddr("ff02::1"),         // multicast v6
+				netip.MustParseAddr("::ffff:10.0.0.1"), // v4-mapped -> 10.0.0.1
+			},
+			want: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+		},
+		{
+			name: "dedupes and sorts deterministically",
+			in: []netip.Addr{
+				netip.MustParseAddr("10.2.0.1"),
+				netip.MustParseAddr("10.1.0.1"),
+				netip.MustParseAddr("10.2.0.1"),
+				netip.MustParseAddr("fd00::2"),
+				netip.MustParseAddr("fd00::1"),
+			},
+			want: []netip.Addr{
+				netip.MustParseAddr("10.1.0.1"),
+				netip.MustParseAddr("10.2.0.1"),
+				netip.MustParseAddr("fd00::1"),
+				netip.MustParseAddr("fd00::2"),
+			},
+		},
+		{
+			name: "caps at eight",
+			in: []netip.Addr{
+				netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"),
+				netip.MustParseAddr("10.0.0.3"), netip.MustParseAddr("10.0.0.4"),
+				netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("10.0.0.6"),
+				netip.MustParseAddr("10.0.0.7"), netip.MustParseAddr("10.0.0.8"),
+				netip.MustParseAddr("10.0.0.9"),
+			},
+			want: []netip.Addr{
+				netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"),
+				netip.MustParseAddr("10.0.0.3"), netip.MustParseAddr("10.0.0.4"),
+				netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("10.0.0.6"),
+				netip.MustParseAddr("10.0.0.7"), netip.MustParseAddr("10.0.0.8"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeResolvers(tc.in); !slices.Equal(got, tc.want) {
+				t.Fatalf("sanitizeResolvers(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseNameserverAddrs(t *testing.T) {
+	got := parseNameserverAddrs("search dns.podman\n# comment\nnameserver 10.89.0.1\nnameserver\tfd00::1\nnameserver not-an-ip\nnameserver 127.0.0.1\nratchet-root-exec-ok-deadbeef\n")
+	want := []netip.Addr{
+		netip.MustParseAddr("10.89.0.1"),
+		netip.MustParseAddr("fd00::1"),
+		netip.MustParseAddr("127.0.0.1"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseNameserverAddrs = %v, want %v", got, want)
+	}
+}
+
+func TestBuildNftablesScriptWithResolvers(t *testing.T) {
+	resolvers := []netip.Addr{
+		netip.MustParseAddr("10.89.0.1"),
+		netip.MustParseAddr("fd00::1"),
+		netip.MustParseAddr("127.0.0.1"), // loopback: dropped, lo already allows it
+	}
+
+	// Standard mode: resolver rules sit after the user's allow rules and
+	// before the mode's default non-public drop.
+	script, err := BuildNftablesScriptWithResolvers(model.PodEgressPolicy{
+		Mode:       model.EgressModeStandard,
+		AllowRules: []model.EgressRule{{CIDR: "1.1.1.1/32", Protocol: "tcp", Port: 443}},
+	}, resolvers)
+	if err != nil {
+		t.Fatalf("standard: %v", err)
+	}
+	assertValidNftablesSyntax(t, script)
+	for _, tok := range []string{
+		`ip daddr 1.1.1.1/32 tcp dport 443 accept`,
+		`ip daddr 10.89.0.1 udp dport 53 accept`,
+		`ip daddr 10.89.0.1 tcp dport 53 accept`,
+		`ip6 daddr fd00::1 udp dport 53 accept`,
+		`ip6 daddr fd00::1 tcp dport 53 accept`,
+	} {
+		if !strings.Contains(script, tok) {
+			t.Fatalf("standard script missing %q:\n%s", tok, script)
+		}
+	}
+	// Resolver rules are ordered after allow rules and before the default drop.
+	last := -1
+	for _, tok := range []string{
+		`ip daddr 1.1.1.1/32 tcp dport 443 accept`,
+		`ip daddr 10.89.0.1 udp dport 53 accept`,
+		`ip6 daddr fd00::1 tcp dport 53 accept`,
+		`ip daddr { `,
+	} {
+		pos := strings.Index(script, tok)
+		if pos < 0 {
+			t.Fatalf("missing %q:\n%s", tok, script)
+		}
+		if pos <= last {
+			t.Fatalf("out of order %q (pos %d <= %d):\n%s", tok, pos, last, script)
+		}
+		last = pos
+	}
+	if strings.Contains(script, "127.0.0.1") {
+		t.Fatalf("loopback resolver must be dropped (lo already allows it):\n%s", script)
+	}
+
+	// Strict mode mirrors the DNS gate: AllowDNS=true emits them, false emits none.
+	allowDNS, denyDNS := true, false
+	strictAllow, err := BuildNftablesScriptWithResolvers(model.PodEgressPolicy{Mode: model.EgressModeStrict, AllowDNS: &allowDNS}, resolvers)
+	if err != nil {
+		t.Fatalf("strict allow: %v", err)
+	}
+	assertValidNftablesSyntax(t, strictAllow)
+	if !strings.Contains(strictAllow, `ip daddr 10.89.0.1 udp dport 53 accept`) {
+		t.Fatalf("strict AllowDNS=true missing resolver accept:\n%s", strictAllow)
+	}
+	strictDeny, err := BuildNftablesScriptWithResolvers(model.PodEgressPolicy{Mode: model.EgressModeStrict, AllowDNS: &denyDNS}, resolvers)
+	if err != nil {
+		t.Fatalf("strict deny: %v", err)
+	}
+	assertValidNftablesSyntax(t, strictDeny)
+	if strings.Contains(strictDeny, "dport 53") {
+		t.Fatalf("strict AllowDNS=false must emit no DNS resolver rules:\n%s", strictDeny)
+	}
+
+	// Offline mode emits none either.
+	offline, err := BuildNftablesScriptWithResolvers(model.PodEgressPolicy{Mode: model.EgressModeOffline}, resolvers)
+	if err != nil {
+		t.Fatalf("offline: %v", err)
+	}
+	assertValidNftablesSyntax(t, offline)
+	if strings.Contains(offline, "dport 53") {
+		t.Fatalf("offline mode must emit no DNS resolver rules:\n%s", offline)
+	}
+
+	// An explicit user deny of the resolver's CIDR always wins: it is emitted
+	// before the engine resolver accept rules.
+	denyScript, err := BuildNftablesScriptWithResolvers(model.PodEgressPolicy{
+		Mode:      model.EgressModeStandard,
+		DenyRules: []model.EgressRule{{CIDR: "10.89.0.0/16"}},
+	}, []netip.Addr{netip.MustParseAddr("10.89.0.1")})
+	if err != nil {
+		t.Fatalf("deny: %v", err)
+	}
+	denyPos := strings.Index(denyScript, `ip daddr 10.89.0.0/16 drop`)
+	acceptPos := strings.Index(denyScript, `ip daddr 10.89.0.1 udp dport 53 accept`)
+	if denyPos < 0 || acceptPos < 0 || denyPos >= acceptPos {
+		t.Fatalf("explicit user deny must precede resolver accept rules:\n%s", denyScript)
 	}
 }
 

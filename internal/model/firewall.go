@@ -58,8 +58,10 @@ func (p PodEgressPolicy) EffectiveMode() string {
 	return m
 }
 
-// EffectiveAllowDNS reports whether Docker embedded DNS (127.0.0.11) is
-// allowed when Mode == EgressModeStrict. Defaults to true when AllowDNS is nil.
+// EffectiveAllowDNS reports whether the Pod's engine DNS is allowed when
+// Mode == EgressModeStrict: Docker's embedded DNS (127.0.0.11) on loopback,
+// and Podman's network DNS resolvers (aardvark-dns, or a pasta/slirp4netns
+// forwarder, queried on udp/tcp port 53). Defaults to true when AllowDNS is nil.
 func (p PodEgressPolicy) EffectiveAllowDNS() bool {
 	if p.AllowDNS == nil {
 		return true

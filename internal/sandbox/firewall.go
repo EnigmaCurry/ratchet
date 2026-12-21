@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -59,12 +60,26 @@ nft -f -
 
 // BuildNftablesScript validates policy (failing closed on any invalid rule or
 // mode) and renders an idempotent, atomic `nft -f -` ruleset for `table inet ratchet_fw`.
-// Rule comments are NEVER interpolated into the generated script.
+// Rule comments are NEVER interpolated into the generated script. It is
+// BuildNftablesScriptWithResolvers with no engine DNS resolvers.
 func BuildNftablesScript(policy model.PodEgressPolicy) (string, error) {
+	return BuildNftablesScriptWithResolvers(policy, nil)
+}
+
+// BuildNftablesScriptWithResolvers is BuildNftablesScript with the Pod's
+// engine DNS resolver addresses. Docker's embedded DNS (127.0.0.11) is
+// handled by the loopback rule; Podman's network gateway resolvers (e.g.
+// 10.89.x.1 for aardvark-dns) are allowlisted here. resolvers are sanitized
+// and, in Standard mode or Strict mode with DNS allowed, emitted as
+// `ip/ip6 daddr <resolver> udp/tcp dport 53 accept` rules AFTER the user's
+// explicit deny/allow rules and BEFORE the mode's default drop, so an
+// explicit user deny of port 53 or a resolver CIDR always wins.
+func BuildNftablesScriptWithResolvers(policy model.PodEgressPolicy, resolvers []netip.Addr) (string, error) {
 	norm, err := model.NormalizeAndValidateEgressPolicy(&policy)
 	if err != nil {
 		return "", err
 	}
+	dnsResolvers := sanitizeResolvers(resolvers)
 
 	var b strings.Builder
 	b.WriteString("add table inet ratchet_fw\n")
@@ -117,7 +132,31 @@ func BuildNftablesScript(policy model.PodEgressPolicy) (string, error) {
 			b.WriteByte('\n')
 		}
 
-		// 5. Mode default policy.
+		// 5. Engine DNS resolver rules: allowlist the Pod's DNS server(s) on
+		//    udp/tcp 53. Emitted AFTER the user's explicit deny/allow rules so
+		//    an explicit user deny of port 53 or a resolver CIDR always wins,
+		//    and BEFORE the mode's default drop. Standard always allows DNS;
+		//    Strict allows it only when EffectiveAllowDNS(); Offline emits none.
+		if norm.Mode == model.EgressModeStandard || (norm.Mode == model.EgressModeStrict && norm.EffectiveAllowDNS()) {
+			for _, r := range dnsResolvers {
+				fam := "ip "
+				if !r.Is4() {
+					fam = "ip6 "
+				}
+				b.WriteString("\t\t")
+				b.WriteString(fam)
+				b.WriteString("daddr ")
+				b.WriteString(r.String())
+				b.WriteString(" udp dport 53 accept\n")
+				b.WriteString("\t\t")
+				b.WriteString(fam)
+				b.WriteString("daddr ")
+				b.WriteString(r.String())
+				b.WriteString(" tcp dport 53 accept\n")
+			}
+		}
+
+		// 6. Mode default policy.
 		switch norm.Mode {
 		case model.EgressModeStandard:
 			b.WriteString("\t\tip daddr { ")
@@ -138,6 +177,37 @@ func BuildNftablesScript(policy model.PodEgressPolicy) (string, error) {
 	b.WriteString("\t}\n")
 	b.WriteString("}\n")
 	return b.String(), nil
+}
+
+// maxResolverAddrs caps the number of engine DNS resolver addresses emitted
+// into the firewall ruleset (and thus the script size and rule count).
+const maxResolverAddrs = 8
+
+// sanitizeResolvers canonicalizes engine DNS resolver addresses for the
+// firewall script: each is unmapped (::ffff:a.b.c.d -> a.b.c.d) and
+// zone-stripped; invalid, unspecified, loopback and multicast addresses are
+// dropped (loopback is already allowed by the lo rule); the rest are
+// deduplicated, sorted deterministically (netip.Addr.Compare), and capped at
+// maxResolverAddrs.
+func sanitizeResolvers(resolvers []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]bool, len(resolvers))
+	out := make([]netip.Addr, 0, len(resolvers))
+	for _, a := range resolvers {
+		a = a.Unmap().WithZone("")
+		if !a.IsValid() || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() {
+			continue
+		}
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(x, y netip.Addr) int { return x.Compare(y) })
+	if len(out) > maxResolverAddrs {
+		out = out[:maxResolverAddrs]
+	}
+	return out
 }
 
 func formatNftRule(r model.EgressRule, verdict string) (string, error) {
@@ -210,7 +280,11 @@ func egressPolicyCacheKey(norm model.PodEgressPolicy) string {
 }
 
 func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID string, policy model.PodEgressPolicy) error {
-	script, err := BuildNftablesScript(policy)
+	var resolvers []netip.Addr
+	if m.RuntimeInfo(ctx).IsPodman() {
+		resolvers = m.discoverPodmanResolvers(ctx, fwContainerID)
+	}
+	script, err := BuildNftablesScriptWithResolvers(policy, resolvers)
 	if err != nil {
 		return fmt.Errorf("sandbox: build nftables script: %w", err)
 	}
@@ -235,6 +309,81 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 		return fmt.Errorf("sandbox: nftables load failed (exit %d)", code)
 	}
 	return checkRootExec(ec, stdout, "nftables load")
+}
+
+// podmanResolverDiscoveryScript reads the network resolver configuration from
+// inside the firewall sidecar: only a non-symlink regular file owned by 0:0,
+// capped at 4096 bytes. Podman's aardvark-dns (or a pasta/slirp4netns
+// forwarder when DNS is disabled) writes the nameserver(s) there; the sidecar
+// runs the operator's read-only image as root, so a tenant cannot replace the
+// file, and the guards defend against a symlink/FIFO swap anyway.
+const podmanResolverDiscoveryScript = `if [ ! -L /etc/resolv.conf ] && [ -f /etc/resolv.conf ] && [ "$(stat -c '%u:%g' /etc/resolv.conf 2>/dev/null)" = "0:0" ]; then head -c 4096 /etc/resolv.conf; fi`
+
+// discoverPodmanResolvers returns the DNS resolver addresses a Podman Pod's
+// firewall sidecar must be allowed to reach: the network gateway(s) reported
+// by container inspect, plus any `nameserver` lines from /etc/resolv.conf
+// inside the sidecar. It is best-effort: any failure leaves those resolvers
+// out, so the firewall fails closed (DNS is dropped) rather than opening a
+// hole on unverified addresses.
+func (m *SandboxManager) discoverPodmanResolvers(ctx context.Context, fwContainerID string) []netip.Addr {
+	var resolvers []netip.Addr
+	if insp, err := m.docker.InspectContainer(ctx, fwContainerID); err == nil && insp != nil {
+		resolvers = appendAddrIfValid(resolvers, insp.NetworkSettings.Gateway)
+		resolvers = appendAddrIfValid(resolvers, insp.NetworkSettings.IPv6Gateway)
+		for _, nw := range insp.NetworkSettings.Networks {
+			resolvers = appendAddrIfValid(resolvers, nw.Gateway)
+			resolvers = appendAddrIfValid(resolvers, nw.IPv6Gateway)
+		}
+	}
+	resolvers = append(resolvers, m.podmanResolvConfResolvers(ctx, fwContainerID)...)
+	return resolvers
+}
+
+// appendAddrIfValid parses raw as a single IP address and appends it to addrs
+// when it is non-empty and valid.
+func appendAddrIfValid(addrs []netip.Addr, raw string) []netip.Addr {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return addrs
+	}
+	if a, err := netip.ParseAddr(raw); err == nil {
+		return append(addrs, a)
+	}
+	return addrs
+}
+
+// podmanResolvConfResolvers runs podmanResolverDiscoveryScript in the sidecar
+// and parses the `nameserver <ip>` lines it prints. It never fails the boot:
+// a missing, tampered or unreadable resolv.conf just yields no resolvers.
+func (m *SandboxManager) podmanResolvConfResolvers(ctx context.Context, fwContainerID string) []netip.Addr {
+	ec := rootShellExec(podmanResolverDiscoveryScript)
+	ec.AttachStdout = true
+	execID, err := m.docker.CreateExec(ctx, fwContainerID, ec)
+	if err != nil {
+		return nil
+	}
+	stdout, _, code, err := m.docker.StartExecAttached(ctx, execID, nil)
+	if err != nil || code != 0 {
+		return nil
+	}
+	if checkRootExec(ec, stdout, "podman resolv.conf") != nil {
+		return nil
+	}
+	return parseNameserverAddrs(string(stdout))
+}
+
+// parseNameserverAddrs extracts the addresses of `nameserver <ip>` lines.
+func parseNameserverAddrs(s string) []netip.Addr {
+	var addrs []netip.Addr
+	for _, line := range strings.Split(s, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "nameserver" {
+			if a, err := netip.ParseAddr(fields[1]); err == nil {
+				addrs = append(addrs, a)
+			}
+		}
+	}
+	return addrs
 }
 
 func (m *SandboxManager) bootFirewallSidecarLocked(
