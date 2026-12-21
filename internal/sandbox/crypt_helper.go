@@ -138,6 +138,7 @@ func (m *SandboxManager) cryptHelperConfig(rt RuntimeInfo, pod model.Pod, podCID
 			Memory:     cryptHelperMemory,
 			MemorySwap: rt.MemorySwapFor(cryptHelperMemory),
 			NanoCPUs:   podNanoCPUs(m.effectiveCPULimit(pod)),
+			PidsLimit:  256,
 		},
 	}
 }

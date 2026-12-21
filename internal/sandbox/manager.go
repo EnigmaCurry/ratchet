@@ -749,7 +749,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		binds = []string{vol + ":/workspace"}
 	}
 	if m.cfg.GlobalSkillsHostPath != "" {
-		binds = append(binds, m.cfg.GlobalSkillsHostPath+":/opt/ratchet/skills:ro")
+		binds = append(binds, globalSkillsBind(m.cfg.GlobalSkillsHostPath, rt.SELinux))
 	}
 
 	memBytes := podMemoryBytes(m.effectiveMemoryLimitMB(pod))
@@ -776,6 +776,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			Memory:      memBytes,
 			MemorySwap:  memSwap,
 			NanoCPUs:    nanoCPUs,
+			PidsLimit:   4096,
 		},
 	}
 
@@ -919,6 +920,16 @@ func podMemoryBytes(memMB int64) int64 {
 		return 0
 	}
 	return memMB * 1024 * 1024
+}
+
+// globalSkillsBind returns the bind spec for the operator's global skills
+// host path, read-only, shared read-only SELinux content-labeled (,z) when the
+// host has SELinux enabled so the mount carries a type every Pod can read.
+func globalSkillsBind(hostPath string, selinux bool) string {
+	if selinux {
+		return hostPath + ":/opt/ratchet/skills:ro,z"
+	}
+	return hostPath + ":/opt/ratchet/skills:ro"
 }
 
 func containerEnv(pod model.Pod) []string {

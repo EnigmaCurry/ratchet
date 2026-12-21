@@ -650,6 +650,11 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 				}
 				detail = fmt.Sprintf("%s [%s, cgroup=v%s, swap_limit=%v, selinux=%v, apparmor=%v]",
 					cfg.DockerHost, mode, info.CgroupVersion, info.SwapLimit, info.SELinux, info.AppArmor)
+				if info.IsPodman() && info.Rootless && cfg.GlobalSkillsHostPath != "" {
+					if st, serr := os.Stat(cfg.GlobalSkillsHostPath); serr == nil && st.Mode().Perm()&0o005 != 0o005 {
+						add("global-skills", "WARN", fmt.Sprintf("%s lacks world read+execute (mode %04o): rootless Podman maps container uid 1000 to a host subuid, so the global skills path needs o+rX (e.g. chmod o+rX %s) to be readable inside Pods", cfg.GlobalSkillsHostPath, st.Mode().Perm(), cfg.GlobalSkillsHostPath))
+					}
+				}
 			}
 		}
 		if isPodman {

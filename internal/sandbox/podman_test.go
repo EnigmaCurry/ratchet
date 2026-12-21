@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -544,5 +545,80 @@ func TestServePodTerminalContainerRemovedUnderTerminal(t *testing.T) {
 	_, _, err := m.ServePodTerminal(ctx, pod, true, "", 24, 80, strings.NewReader(""), io.Discard, nil)
 	if !errors.Is(err, model.ErrTerminalNotRunning) {
 		t.Fatalf("ServePodTerminal err = %v, want ErrTerminalNotRunning", err)
+	}
+}
+
+// TestInspectImageEscapesReference verifies GET /images/<name>/json path-
+// escapes the reference so slashes, '?' and '#' in a tag or digest never break
+// URL parsing.
+func TestInspectImageEscapesReference(t *testing.T) {
+	var mu sync.Mutex
+	var reqURI, rawPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqURI, rawPath = r.RequestURI, r.URL.RawPath
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Id":     "sha256:abc",
+			"Config": map[string]any{},
+			"RootFS": map[string]any{"Layers": []string{}},
+		})
+	}))
+	defer srv.Close()
+
+	m, err := NewManager(config.Config{DockerHost: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := "registry.example.com/repo?name#tag:latest"
+	if _, err := m.docker.InspectImage(context.Background(), image); err != nil {
+		t.Fatalf("InspectImage: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := "/images/" + url.PathEscape(image) + "/json"
+	if reqURI != want {
+		t.Errorf("request URI = %q, want %q", reqURI, want)
+	}
+	if rawPath != want {
+		t.Errorf("URL.RawPath = %q, want %q", rawPath, want)
+	}
+}
+
+// TestGlobalSkillsBindSELinux verifies the shared read-only skills bind gains
+// the SELinux shared content label (,z) only on SELinux hosts.
+func TestGlobalSkillsBindSELinux(t *testing.T) {
+	if got := globalSkillsBind("/data/skills", false); got != "/data/skills:/opt/ratchet/skills:ro" {
+		t.Errorf("globalSkillsBind(false) = %q", got)
+	}
+	if got := globalSkillsBind("/data/skills", true); got != "/data/skills:/opt/ratchet/skills:ro,z" {
+		t.Errorf("globalSkillsBind(true) = %q", got)
+	}
+}
+
+// TestPodPidsLimit verifies Pod containers get a PidsLimit so a fork-bombing
+// bot cannot exhaust the host user's cgroup PID limit.
+func TestPodPidsLimit(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("pids")
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-pids"]
+	got := c.pidsLimit
+	f.mu.Unlock()
+	if got != 4096 {
+		t.Errorf("Pod PidsLimit = %d, want 4096", got)
+	}
+}
+
+// TestCryptHelperPidsLimit verifies the crypt helper gets a smaller PidsLimit
+// than the Pod, so a misbehaving helper cannot exhaust the PID budget either.
+func TestCryptHelperPidsLimit(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	cfg := m.cryptHelperConfig(RuntimeInfo{Kind: "docker"}, testPod("crypt"), "podCID")
+	if cfg.HostConfig.PidsLimit != 256 {
+		t.Errorf("crypt helper PidsLimit = %d, want 256", cfg.HostConfig.PidsLimit)
 	}
 }

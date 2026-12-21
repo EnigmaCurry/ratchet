@@ -62,6 +62,7 @@ type fakeContainer struct {
 	entrypoint       []string
 	tmpfs            map[string]string
 	shmSize          int64
+	pidsLimit        int64
 	nftScripts       []string
 	procs            []*fakeProc
 	labels           map[string]string
@@ -759,6 +760,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		HostConfig struct {
 			Tmpfs          map[string]string `json:"Tmpfs"`
 			ShmSize        int64             `json:"ShmSize"`
+			PidsLimit      int64             `json:"PidsLimit"`
 			Init           bool              `json:"Init"`
 			NetworkMode    string            `json:"NetworkMode"`
 			PidMode        string            `json:"PidMode"`
@@ -834,6 +836,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		entrypoint:     body.Entrypoint,
 		tmpfs:          body.HostConfig.Tmpfs,
 		shmSize:        body.HostConfig.ShmSize,
+		pidsLimit:      body.HostConfig.PidsLimit,
 		labels:         body.Labels,
 	}
 	// Like Docker and Podman, binding a missing named volume creates it.

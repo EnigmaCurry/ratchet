@@ -156,6 +156,9 @@ type HostConfig struct {
 	Tmpfs map[string]string
 	// ShmSize is the size of /dev/shm in bytes; 0 = engine default.
 	ShmSize int64
+	// PidsLimit bounds the number of PIDs in the container (cgroup pids.max);
+	// 0 = engine default.
+	PidsLimit int64
 }
 
 // ContainerResourcesUpdate carries live cgroup resource updates for POST /containers/{id}/update.
@@ -652,13 +655,35 @@ func (c *DockerClient) ListImages(ctx context.Context) ([]ImageSummary, error) {
 	return out, nil
 }
 
-// InspectImage inspects an image by tag or ID, or returns ErrNotFound.
+// InspectImage inspects an image by tag or ID, or returns ErrNotFound. The
+// reference is path-escaped in the raw URL (matching RemoveImage) so slashes,
+// '?' and '#' in a tag or digest never break URL parsing.
 func (c *DockerClient) InspectImage(ctx context.Context, image string) (*ImageInspect, error) {
+	u := url.URL{
+		Scheme:  c.scheme,
+		Host:    c.host,
+		Path:    "/images/" + image + "/json",
+		RawPath: "/images/" + url.PathEscape(image) + "/json",
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, ErrNotFound
+	}
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return nil, &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+	}
 	var out ImageInspect
-	if _, err := c.doJSON(ctx, http.MethodGet, "/images/"+image+"/json", nil, nil, &out); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrNotFound
-		}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	return &out, nil
@@ -739,6 +764,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	}
 	if cfg.HostConfig.ShmSize > 0 {
 		hc["ShmSize"] = cfg.HostConfig.ShmSize
+	}
+	if cfg.HostConfig.PidsLimit > 0 {
+		hc["PidsLimit"] = cfg.HostConfig.PidsLimit
 	}
 	if len(cfg.HostConfig.Devices) > 0 {
 		hc["Devices"] = cfg.HostConfig.Devices

@@ -604,6 +604,7 @@ func (m *SandboxManager) measureVolumeUsage(ctx context.Context, pod model.Pod, 
 			Memory:     volumeUsageMemory,
 			MemorySwap: rt.MemorySwapFor(volumeUsageMemory),
 			NanoCPUs:   volumeUsageNanoCPUs,
+			PidsLimit:  256,
 			AutoRemove: true,
 		},
 	}
