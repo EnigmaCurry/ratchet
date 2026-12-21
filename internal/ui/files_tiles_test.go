@@ -417,7 +417,11 @@ function filesHost(viewId, podId) {
   const scroll = mk("div", "ws-tree-scroll", {}, rail);
   const dir = mk("button", "ws-tree-row ws-tree-dir", { path: "/workspace/docs", kind: "dir" }, scroll);
   const file = mk("button", "ws-tree-row ws-tree-file", { path: "/workspace/a.txt", kind: "file" }, scroll);
-  return { tile, host, dir, file };
+  // A folder's gallery (the folder preview): one image card, its name in the caption.
+  const gallery = mk("div", "ws-gallery", {}, host);
+  const card = mk("div", "ws-gallery-card is-image", { wsDragPath: "/workspace/docs/pic.png", wsDragKind: "file" }, gallery);
+  const caption = mk("span", "ws-gallery-name", {}, mk("div", "ws-gallery-caption", {}, card));
+  return { tile, host, dir, file, card, caption };
 }
 
 const pods = [{ id: "p1", slug: "web" }, { id: "p2", slug: "infra" }];
@@ -508,6 +512,18 @@ assert.equal(menu.podId, "p2");
 assert.equal(menu.view, tileView, "the context menu acts on the tile's view");
 assert.deepEqual(Array.from(menu.paths), ["/workspace/a.txt"]);
 assert.ok(tileView.selectedPaths.has("/workspace/a.txt") && !sideView.selectedPaths.has("/workspace/a.txt"), "the right-click selects in the tile only");
+run("closeWorkspaceContextMenu()");
+
+// ---- Context menu on a gallery card (folder preview): the same menu, for the card's entry.
+e = ev(T.caption, null, { clientX: 20, clientY: 20 });
+assert.equal(run("handleWorkspaceTreeContextMenu")(e), true, "a right-click on a gallery card opens the menu");
+assert.equal(e.defaultPrevented, true, "and the browser's own menu is suppressed");
+const cardMenu = run("activeWsContextMenu");
+assert.equal(cardMenu.podId, "p2");
+assert.equal(cardMenu.view, tileView);
+assert.deepEqual(Array.from(cardMenu.paths), ["/workspace/docs/pic.png"], "the card's entry alone is selected");
+assert.match(cardMenu.el.innerHTML, /ws-ctx-rename/);
+assert.match(cardMenu.el.innerHTML, /ws-ctx-delete/);
 run("closeWorkspaceContextMenu()");
 console.log("ok");
 `

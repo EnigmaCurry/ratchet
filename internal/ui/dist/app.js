@@ -26857,16 +26857,21 @@ function closeWorkspaceContextMenu() {
   }
 }
 
+// A Files view's right-click menu (Rename…, Delete…) on a tree row, or on a
+// card of a folder's gallery (the folder preview), which names its entry in
+// data-ws-drag-path: the card's entry is selected as a row's would be.
 function handleWorkspaceTreeContextMenu(e) {
   const target = e && e.target;
-  const row = target && typeof target.closest === "function" ? target.closest(".ws-tree-row[data-path]") : null;
+  const row =
+    target && typeof target.closest === "function" ? target.closest(".ws-tree-row[data-path], .ws-gallery-card[data-ws-drag-path]") : null;
   if (!row) {
     if (activeWsContextMenu && !(target && typeof target.closest === "function" && target.closest(".ws-context-menu"))) {
       closeWorkspaceContextMenu();
     }
     return false;
   }
-  const rawPath = row.dataset ? row.dataset.path : "";
+  const isCard = Boolean(row.classList && typeof row.classList.contains === "function" && row.classList.contains("ws-gallery-card"));
+  const rawPath = row.dataset ? (isCard ? row.dataset.wsDragPath : row.dataset.path) : "";
   if (!isValidSelectableWorkspacePath(rawPath)) return false;
   const path = normalizeWorkspaceDirPath(rawPath);
   const ws = filesViewForEl(row);
@@ -26885,7 +26890,9 @@ function handleWorkspaceTreeContextMenu(e) {
     const host = filesViewHost(ws);
     const scroll = host && typeof host.querySelector === "function" ? host.querySelector(".ws-tree-scroll") : null;
     const rows = scroll && typeof scroll.querySelectorAll === "function" ? [...scroll.querySelectorAll(".ws-tree-row")] : [];
-    const liveRow = rows.find((r) => r && r.dataset && normalizeWorkspaceDirPath(r.dataset.path || "") === path);
+    // A gallery card stays the menu's anchor (it is not re-rendered); a tree
+    // row is replaced by the re-render, so its live copy takes the focus.
+    const liveRow = isCard ? null : rows.find((r) => r && r.dataset && normalizeWorkspaceDirPath(r.dataset.path || "") === path);
     focusTarget = liveRow || (row.isConnected !== false ? row : scroll);
   }
 
