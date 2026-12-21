@@ -200,6 +200,23 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"category": strEnumProp("Alert category (default secret_exposure).", []string{"secret_exposure", "security", "action_required", "notice"}),
 		}, "title", "message")),
 	}
+	if _, ok := e.deps.Sandbox.(actorMonitorSandbox); ok {
+		defs = append(defs,
+			toolDef("monitor", "Start a background shell command whose stdout is streamed back to this bot as monitor_event wakeups. Use for long-running or watchful work (waiting on a droplet, cloud-init, DNS, a build, dev-server logs, or a file) instead of polling in a loop: pass a quiet filter/watch command that prints nothing while waiting and only prints concise lines on state changes, errors, or readiness. You are woken automatically whenever stdout is emitted or the monitor exits; do NOT poll.", objSchema(map[string]any{
+				"command":         strProp("The shell command to run in the background (e.g. `until curl -sf http://localhost:3000 >/dev/null; do sleep 5; done; echo ready`, or `tail -n0 -f app.log | grep --line-buffered -E 'ERROR|Listening'`)."),
+				"description":     strProp("Short human-readable label for this monitor (e.g. 'Wait for droplet SSH')."),
+				"cwd":             strProp("Working directory inside the sandbox (defaults to the bot's default_cwd)."),
+				"timeout_seconds": intProp("Maximum runtime before an automatic timeout notice (default 600, max 86400; ignored when persistent=true)."),
+				"persistent":      boolProp("Run until the command exits on its own or is stopped with monitor_stop (default false; non-persistent monitors auto-timeout)."),
+			}, "command", "description")),
+			toolDef("monitor_stop", "Stop a running background monitor started by this bot (or any monitor in this Pod).", objSchema(map[string]any{
+				"monitor_id": strProp("Monitor id to stop."),
+			}, "monitor_id")),
+			toolDef("monitor_list", "List active background monitors (this bot's by default, or all monitors in this Pod).", objSchema(map[string]any{
+				"all_pod_bots": boolProp("List every active monitor in this Pod instead of only this bot's (default false)."),
+			})),
+		)
+	}
 	if _, ok := e.deps.Sandbox.(model.ShaderRenderer); ok {
 		defs = append(defs, shaderToolDefinitions()...)
 	}
@@ -371,6 +388,12 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolStartTask(tc, args)
 	case "send_to_task":
 		return e.toolSendToTask(tc, args)
+	case "monitor":
+		return e.toolMonitor(tc, args)
+	case "monitor_stop":
+		return e.toolMonitorStop(tc, args)
+	case "monitor_list":
+		return e.toolMonitorList(tc, args)
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}
@@ -410,7 +433,7 @@ func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
 		return "", err
 	}
 	if res.Backgrounded {
-		return fmt.Sprintf("Background process started: proc_id=%s log=%s", res.ProcID, res.LogPath), nil
+		return fmt.Sprintf("Background process started: proc_id=%s log=%s\nDo NOT poll manage_process in a loop — end your turn now (or do independent work) and you will be woken automatically when it exits.", res.ProcID, res.LogPath), nil
 	}
 	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, nil, "bash")
 	inline, blobID, _ := e.spill(tc.pod.ID, res.Output)

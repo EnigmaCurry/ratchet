@@ -1478,6 +1478,18 @@ type fakeSandbox struct {
 	beginCalls map[string]int
 	endCalls   map[string]int
 	exitCB     func(model.ProcessExitNotice)
+
+	// Background shell monitors (actorMonitorSandbox + podMonitorAborter).
+	monitors     map[string]model.MonitorInfo
+	monitorSeq   int
+	monitorCB    func(model.MonitorNotice)
+	abortedCalls []abortedMonitorsCall
+}
+
+// abortedMonitorsCall records an AbortPodMonitors invocation.
+type abortedMonitorsCall struct {
+	podID string
+	botID string
 }
 
 func newFakeSandbox() *fakeSandbox {
@@ -1775,6 +1787,67 @@ func (f *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {
 }
 func (f *fakeSandbox) SetVMStatusCallback(fn func(model.PodVMStatus)) {}
 func (f *fakeSandbox) StartReaper(ctx context.Context)                {}
+
+// monitor support (actorMonitorSandbox + podMonitorAborter).
+func (f *fakeSandbox) StartMonitor(_ context.Context, req model.MonitorRequest) (model.MonitorInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.monitors == nil {
+		f.monitors = map[string]model.MonitorInfo{}
+	}
+	f.monitorSeq++
+	id := fmt.Sprintf("m%d", f.monitorSeq)
+	info := model.MonitorInfo{
+		MonitorID:      id,
+		PodID:          req.Pod.ID,
+		PodSlug:        req.Pod.Slug,
+		BotID:          req.BotID,
+		Description:    req.Description,
+		Command:        req.Command,
+		Cwd:            req.Cwd,
+		Persistent:     req.Persistent,
+		TimeoutSeconds: req.TimeoutSeconds,
+		StartedAt:      time.Now(),
+	}
+	f.monitors[id] = info
+	return info, nil
+}
+func (f *fakeSandbox) StopMonitor(_ context.Context, _ model.Pod, monitorID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.monitors[monitorID]
+	if ok {
+		delete(f.monitors, monitorID)
+	}
+	return ok, nil
+}
+func (f *fakeSandbox) ListMonitors(_ context.Context, _ model.Pod, botID string) ([]model.MonitorInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.MonitorInfo
+	for _, m := range f.monitors {
+		if botID == "" || m.BotID == botID {
+			out = append(out, m)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].MonitorID < out[j].MonitorID })
+	return out, nil
+}
+func (f *fakeSandbox) SetMonitorCallback(cb func(model.MonitorNotice)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.monitorCB = cb
+}
+func (f *fakeSandbox) AbortPodMonitors(pod model.Pod, botID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id, m := range f.monitors {
+		if botID == "" || m.BotID == botID {
+			delete(f.monitors, id)
+		}
+	}
+	f.abortedCalls = append(f.abortedCalls, abortedMonitorsCall{pod.ID, botID})
+}
 
 func (f *fakeSandbox) beginTurnCount(podID string) int {
 	f.mu.Lock()

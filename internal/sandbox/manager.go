@@ -82,6 +82,12 @@ type SandboxManager struct {
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
 
+	// monSeq numbers background shell monitors (m1, m2, ...).
+	monSeq atomic.Uint64
+	// monitorCb receives MonitorNotice events from streaming monitors.
+	monitorCbMu sync.RWMutex
+	monitorCb   func(model.MonitorNotice)
+
 	// procWarn rate-limits the warnings for tampered or unreadable proc
 	// files (procfile.go).
 	procWarn procWarnLimiter
@@ -281,6 +287,12 @@ type podState struct {
 	activeTurns   int
 	idleSince     *time.Time
 	jobs          map[string]*bgJob
+
+	// monMu guards monitors (background shell monitors). It is a leaf lock,
+	// never held while ps.mu is held, so listing/stopping/cancelling a monitor
+	// never deadlocks with a holder of ps.mu. monitors is keyed by monitor ID.
+	monMu    sync.Mutex
+	monitors map[string]*podMonitor
 
 	// pendingBotRenames holds queued /workspace/bots/<old> -> <new> directory
 	// renames to replay on the next boot (when the container is reaped/stopped
@@ -503,7 +515,7 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	defer m.mu.Unlock()
 	ps, ok := m.pods[key]
 	if !ok {
-		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1)}
+		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
 		m.pods[key] = ps
 	}
 	return ps
@@ -4496,6 +4508,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		m.DetachEncryptedWorkspace(ctx, pod)
 	}
 	ps := m.getPodState(podKey(pod))
+	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
 	doneAborting := ps.abortHolders()
@@ -4558,6 +4571,7 @@ func markJobsKilledLocked(ps *podState) {
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	ps := m.getPodState(podKey(pod))
+	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
 	doneAborting := ps.abortHolders()
@@ -4616,6 +4630,7 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 		m.DetachEncryptedWorkspace(ctx, pod)
 	}
 	ps := m.getPodState(podKey(pod))
+	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when their
 	// own ctx ends, so the teardown gets ps.mu promptly.
 	doneAborting := ps.abortHolders()

@@ -605,7 +605,7 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Task created: id=%s title=%q", task.ID, displayTaskTitle(task)), nil
+	return fmt.Sprintf("Task created: id=%s title=%q\nDo NOT poll list_tasks or read_task in a loop — end your turn now (or do independent work) and you will be woken automatically when the task reports back.", task.ID, displayTaskTitle(task)), nil
 }
 
 func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error) {
@@ -660,7 +660,7 @@ func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error
 	}); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Sent revision notes back to task %q.", taskID), nil
+	return fmt.Sprintf("Sent revision notes back to task %q.\nDo NOT poll list_tasks or read_task in a loop — end your turn now (or do independent work) and you will be woken automatically when the task reports back.", taskID), nil
 }
 
 func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, error) {

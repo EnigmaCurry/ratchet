@@ -255,6 +255,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Unlock()
 
 	e.deps.Sandbox.SetExitCallback(e.handleProcessExit)
+	if ms, ok := e.deps.Sandbox.(actorMonitorSandbox); ok {
+		ms.SetMonitorCallback(e.handleMonitorNotice)
+	}
 
 	// Heal any stale transient states (thinking, running_tool, compacting)
 	// persisted in SQLite from a previous daemon run before waking pending work.
@@ -411,6 +414,57 @@ func (e *Engine) handleProcessExit(n model.ProcessExitNotice) {
 		hopCount:      0,
 		chainID:       newChainID(),
 	})
+}
+
+// handleMonitorNotice is registered as the SandboxManager monitor callback. It
+// enqueues a monitor_event wakeup in the owning bot's mailbox and wakes it.
+func (e *Engine) handleMonitorNotice(n model.MonitorNotice) {
+	ctx := context.Background()
+	bot, err := e.deps.Store.GetBot(ctx, n.BotID)
+	if err != nil {
+		return
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return
+	}
+	if e.isPodLocked(pod) {
+		return
+	}
+	content := formatMonitorNotice(n)
+	_, _, _ = e.deliver(ctx, pod, bot, deliverSpec{
+		eventType:     model.EventMonitor,
+		content:       content,
+		sender:        "monitor:" + n.MonitorID,
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      0,
+		chainID:       newChainID(),
+	})
+}
+
+// formatMonitorNotice renders the clear, concise event body for a monitor
+// stdout batch or terminal notice.
+func formatMonitorNotice(n model.MonitorNotice) string {
+	title := fmt.Sprintf("Monitor %s (%s)", n.MonitorID, n.Description)
+	switch {
+	case n.RateStopped:
+		return title + " produced excessive unfiltered output and was stopped automatically. Filter stdout (e.g. grep --line-buffered or print only on state changes) when starting a monitor.\n" + n.Output
+	case n.TimedOut:
+		return title + " timed out.\n" + n.Output
+	case n.Exited:
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s exited with code %d.", title, n.ExitCode)
+		if n.Output != "" {
+			b.WriteString("\n" + n.Output)
+		}
+		if n.StderrTail != "" && n.ExitCode != 0 {
+			b.WriteString("\nStderr:\n" + n.StderrTail)
+		}
+		return b.String()
+	default:
+		return title + ":\n" + n.Output
+	}
 }
 
 // deliver is the single, consistent inbound path: it formats the XML envelope,
@@ -852,6 +906,15 @@ func (e *Engine) ResetBotHistoryState(botIDs []string) {
 	if f, ok := e.deps.Compactor.(interface{ ForgetPromptUsage(string) }); ok {
 		for _, id := range botIDs {
 			f.ForgetPromptUsage(id)
+		}
+	}
+	if aborter, ok := e.deps.Sandbox.(podMonitorAborter); ok {
+		for _, id := range botIDs {
+			if bot, err := e.deps.Store.GetBot(context.Background(), id); err == nil {
+				if pod, perr := e.deps.Store.GetPod(context.Background(), bot.PodID); perr == nil {
+					aborter.AbortPodMonitors(pod, id)
+				}
+			}
 		}
 	}
 }

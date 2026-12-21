@@ -1,0 +1,368 @@
+package sandbox
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// shortMonitorBatch shortens the monitor batch window for a test.
+func shortMonitorBatch(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := monitorBatchWindow
+	monitorBatchWindow = d
+	t.Cleanup(func() { monitorBatchWindow = prev })
+}
+
+// shortMonitorEventsPerMin lowers the flood threshold for a test.
+func shortMonitorEventsPerMin(t *testing.T, n int) {
+	t.Helper()
+	prev := maxMonitorEventsPerMin
+	maxMonitorEventsPerMin = n
+	t.Cleanup(func() { maxMonitorEventsPerMin = prev })
+}
+
+// isMonitorExec reports whether an exec is one of our background monitor execs.
+func isMonitorExec(cfg ExecConfig) bool {
+	return len(cfg.Cmd) == 3 && cfg.Cmd[0] == "bash" && cfg.Cmd[1] == "-c" &&
+		strings.Contains(cfg.Cmd[2], "$RATCHET_MON_PID") && strings.Contains(cfg.Cmd[2], `eval "$RATCHET_CMD"`)
+}
+
+// noticeRecorder collects MonitorNotice events from a monitor callback.
+type noticeRecorder struct {
+	mu      sync.Mutex
+	notices []model.MonitorNotice
+}
+
+func (r *noticeRecorder) add(n model.MonitorNotice) {
+	r.mu.Lock()
+	r.notices = append(r.notices, n)
+	r.mu.Unlock()
+}
+
+func (r *noticeRecorder) snapshot() []model.MonitorNotice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]model.MonitorNotice, len(r.notices))
+	copy(out, r.notices)
+	return out
+}
+
+func waitForCond(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", msg)
+}
+
+// bootMonitorPod boots a fake Pod and returns the manager, fake and a recorder.
+func bootMonitorPod(t *testing.T, slug string) (*SandboxManager, *fakeDocker, model.Pod, *noticeRecorder) {
+	t.Helper()
+	m, f := newTestManager(t, "", nil)
+	pod := testPod(slug)
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	rec := &noticeRecorder{}
+	m.SetMonitorCallback(rec.add)
+	return m, f, pod, rec
+}
+
+// TestMonitorStreamBatchesStdout: several stdout lines arriving within the
+// batch window coalesce into a single non-exit MonitorNotice.
+func TestMonitorStreamBatchesStdout(t *testing.T) {
+	shortMonitorBatch(t, 30*time.Millisecond)
+	m, f, pod, rec := bootMonitorPod(t, "monbatch")
+
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		_, _ = stdout.Write([]byte("line1\n"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = stdout.Write([]byte("line2\n"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = stdout.Write([]byte("line3\n"))
+		time.Sleep(80 * time.Millisecond) // let the debounce fire before EOF
+		return true
+	}
+	f.mu.Unlock()
+
+	info, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+		Pod: pod, BotID: "b", Command: "printf 'line1\\nline2\\nline3\\n'", Description: "batch", Persistent: true,
+	})
+	if err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+	if info.MonitorID != "m1" {
+		t.Fatalf("monitor id = %q, want m1", info.MonitorID)
+	}
+
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 1 }, "first batch notice")
+
+	got := rec.snapshot()
+	if got[0].Output != "line1\nline2\nline3\n" {
+		t.Fatalf("batched output = %q, want %q", got[0].Output, "line1\nline2\nline3\n")
+	}
+	if got[0].Exited {
+		t.Fatalf("batch notice must not be an exit notice: %+v", got[0])
+	}
+	if got[0].BotID != "b" || got[0].Description != "batch" {
+		t.Fatalf("batch notice metadata = %+v", got[0])
+	}
+}
+
+// TestMonitorStreamCoalescesExit: trailing stdout plus a quick exit coalesce
+// into a single exit notice.
+func TestMonitorStreamCoalescesExit(t *testing.T) {
+	shortMonitorBatch(t, 500*time.Millisecond)
+	m, f, pod, rec := bootMonitorPod(t, "monexit")
+
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		_, _ = stdout.Write([]byte("ready\n"))
+		return true // exit before the debounce fires
+	}
+	f.mu.Unlock()
+
+	if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+		Pod: pod, BotID: "b", Command: "echo ready", Description: "wait",
+	}); err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 1 }, "exit notice")
+
+	got := rec.snapshot()
+	if len(got) != 1 {
+		t.Fatalf("got %d notices, want exactly 1: %+v", len(got), got)
+	}
+	if got[0].Output != "ready\n" || !got[0].Exited || got[0].ExitCode != 0 {
+		t.Fatalf("coalesced exit notice = %+v", got[0])
+	}
+}
+
+// TestMonitorStreamTimeout: a non-persistent monitor emits a timed-out notice
+// once TimeoutSeconds elapses.
+func TestMonitorStreamTimeout(t *testing.T) {
+	shortMonitorBatch(t, 30*time.Millisecond)
+	m, f, pod, rec := bootMonitorPod(t, "montimeout")
+
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		_, _ = stdout.Write([]byte("started\n"))
+		time.Sleep(3 * time.Second) // outlive the 1s timeout
+		return true
+	}
+	f.mu.Unlock()
+
+	if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+		Pod: pod, BotID: "b", Command: "sleep 30", Description: "long", TimeoutSeconds: 1,
+	}); err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+
+	waitForCond(t, 5*time.Second, func() bool {
+		for _, n := range rec.snapshot() {
+			if n.TimedOut {
+				return true
+			}
+		}
+		return false
+	}, "timeout notice")
+
+	for _, n := range rec.snapshot() {
+		if n.TimedOut && (!n.Exited || n.ExitCode != 0) {
+			t.Fatalf("timeout notice = %+v", n)
+		}
+	}
+}
+
+// TestMonitorStreamRateStop: a noisy monitor past the flood threshold is
+// auto-stopped with a single rate-stopped notice.
+func TestMonitorStreamRateStop(t *testing.T) {
+	shortMonitorBatch(t, 10*time.Millisecond)
+	shortMonitorEventsPerMin(t, 3)
+	m, f, pod, rec := bootMonitorPod(t, "monrate")
+
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		for i := 0; i < 20; i++ {
+			_, _ = stdout.Write([]byte(fmt.Sprintf("line%d\n", i)))
+			time.Sleep(15 * time.Millisecond) // each line becomes its own batch
+		}
+		return true
+	}
+	f.mu.Unlock()
+
+	if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+		Pod: pod, BotID: "b", Command: "yes", Description: "noisy", Persistent: true,
+	}); err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+
+	waitForCond(t, 3*time.Second, func() bool {
+		for _, n := range rec.snapshot() {
+			if n.RateStopped {
+				return true
+			}
+		}
+		return false
+	}, "rate-stopped notice")
+
+	var rateStopped *model.MonitorNotice
+	for i := range rec.snapshot() {
+		if rec.snapshot()[i].RateStopped {
+			rateStopped = &rec.snapshot()[i]
+		}
+	}
+	if rateStopped == nil || !rateStopped.Exited {
+		t.Fatalf("rate-stopped notice missing or not marked exited: %+v", rateStopped)
+	}
+	// The monitor must be gone from the active map.
+	ps := m.getPodState(podKey(pod))
+	ps.monMu.Lock()
+	active := len(ps.monitors)
+	ps.monMu.Unlock()
+	if active != 0 {
+		t.Fatalf("%d active monitors after rate-stop, want 0", active)
+	}
+}
+
+// TestMonitorStreamSuppressesOnStopAndAbort: StopMonitor and AbortPodMonitors
+// suppress the exit notice.
+func TestMonitorStreamSuppressesOnStopAndAbort(t *testing.T) {
+	for _, tc := range []string{"stop", "abort"} {
+		t.Run(tc, func(t *testing.T) {
+			shortMonitorBatch(t, time.Second)
+			m, f, pod, rec := bootMonitorPod(t, "monsuppress-"+tc)
+
+			f.mu.Lock()
+			f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+				if !isMonitorExec(cfg) {
+					return false
+				}
+				_, _ = stdout.Write([]byte("partial\n"))
+				time.Sleep(2 * time.Second) // keep the stream open past the stop/abort
+				return true
+			}
+			f.mu.Unlock()
+
+			info, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+				Pod: pod, BotID: "b", Command: "sleep 5", Description: "watch", Persistent: true,
+			})
+			if err != nil {
+				t.Fatalf("StartMonitor: %v", err)
+			}
+
+			waitForCond(t, 3*time.Second, func() bool {
+				ps := m.getPodState(podKey(pod))
+				ps.monMu.Lock()
+				defer ps.monMu.Unlock()
+				return len(ps.monitors) == 1
+			}, "monitor registered")
+
+			switch tc {
+			case "stop":
+				if stopped, err := m.StopMonitor(context.Background(), pod, info.MonitorID); err != nil || !stopped {
+					t.Fatalf("StopMonitor = (%v, %v)", stopped, err)
+				}
+			case "abort":
+				m.AbortPodMonitors(pod, "b")
+			}
+
+			// Give the stream time to unwind; no notice should arrive.
+			time.Sleep(150 * time.Millisecond)
+			if got := rec.snapshot(); len(got) != 0 {
+				t.Fatalf("%s emitted %d notices, want 0: %+v", tc, len(got), got)
+			}
+		})
+	}
+}
+
+// TestListMonitorsFiltersAndDoesNotBoot: ListMonitors filters by bot and never
+// boots a sleeping Pod.
+func TestListMonitorsFiltersAndDoesNotBoot(t *testing.T) {
+	m, f, pod, _ := bootMonitorPod(t, "monlist")
+
+	// Keep the monitors running so they stay active while we list them.
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		time.Sleep(3 * time.Second)
+		return true
+	}
+	f.mu.Unlock()
+
+	start := func(botID, desc string) string {
+		info, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+			Pod: pod, BotID: botID, Command: "sleep 5", Description: desc,
+		})
+		if err != nil {
+			t.Fatalf("StartMonitor(%s): %v", botID, err)
+		}
+		return info.MonitorID
+	}
+	start("b1", "first")
+	start("b1", "second")
+	start("b2", "third")
+
+	all, err := m.ListMonitors(context.Background(), pod, "")
+	if err != nil {
+		t.Fatalf("ListMonitors: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("ListMonitors(all) = %d, want 3", len(all))
+	}
+	b1, _ := m.ListMonitors(context.Background(), pod, "b1")
+	if len(b1) != 2 {
+		t.Fatalf("ListMonitors(b1) = %d, want 2", len(b1))
+	}
+	b2, _ := m.ListMonitors(context.Background(), pod, "b2")
+	if len(b2) != 1 {
+		t.Fatalf("ListMonitors(b2) = %d, want 1", len(b2))
+	}
+	if len(b1) == 2 && (b1[0].BotID != "b1" || b1[1].BotID != "b1") {
+		t.Fatalf("ListMonitors(b1) returned wrong bots: %+v", b1)
+	}
+
+	// A never-booted Pod lists empty and creates no container.
+	m2, f2 := newTestManager(t, "", nil)
+	sleeping := testPod("monlist-sleeping")
+	got, err := m2.ListMonitors(context.Background(), sleeping, "")
+	if err != nil {
+		t.Fatalf("ListMonitors(sleeping): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("ListMonitors(sleeping) = %d, want 0", len(got))
+	}
+	f2.mu.Lock()
+	containers := len(f2.containers)
+	f2.mu.Unlock()
+	if containers != 0 {
+		t.Fatalf("ListMonitors booted a sleeping Pod: %d containers", containers)
+	}
+}

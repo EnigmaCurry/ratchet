@@ -276,6 +276,7 @@ const (
 	EventWebhook           = "webhook_event"
 	EventProcessExit       = "process_event"
 	EventTimer             = "timer_event"
+	EventMonitor           = "monitor_event"
 	EventAssistant         = "assistant_reply"
 	EventToolResult        = "tool_result"
 	EventInterviewPrompt   = "interview_prompt"
@@ -1010,6 +1011,50 @@ type ProcessExitNotice struct {
 	LogPath    string    `json:"log_path"`
 	TailOutput string    `json:"tail_output"`
 	FinishedAt time.Time `json:"finished_at"`
+}
+
+// MonitorRequest configures a background streaming shell monitor in a Pod sandbox.
+type MonitorRequest struct {
+	Pod            Pod
+	BotID          string
+	BotEnv         map[string]string
+	Command        string
+	Description    string
+	Cwd            string
+	TimeoutSeconds int
+	Persistent     bool
+}
+
+// MonitorInfo describes one active (or just-started) background shell monitor.
+type MonitorInfo struct {
+	MonitorID      string    `json:"monitor_id"`
+	PodID          string    `json:"pod_id"`
+	PodSlug        string    `json:"pod_slug"`
+	BotID          string    `json:"bot_id"`
+	Description    string    `json:"description"`
+	Command        string    `json:"command"`
+	Cwd            string    `json:"cwd"`
+	Persistent     bool      `json:"persistent"`
+	TimeoutSeconds int       `json:"timeout_seconds,omitempty"`
+	EventsSent     int       `json:"events_sent"`
+	StartedAt      time.Time `json:"started_at"`
+}
+
+// MonitorNotice is emitted by SandboxManager whenever a running monitor
+// flushes a batched stdout chunk or exits / times out / is rate-stopped.
+type MonitorNotice struct {
+	MonitorID   string
+	PodID       string
+	PodSlug     string
+	BotID       string
+	Description string
+	Command     string
+	Output      string // batched stdout lines (may be empty on pure exit/timeout)
+	StderrTail  string // included only on non-zero exit / failure
+	Exited      bool
+	TimedOut    bool
+	RateStopped bool
+	ExitCode    int
 }
 
 // WorkspaceEntry is one directory entry in a Pod's /workspace file browser listing.

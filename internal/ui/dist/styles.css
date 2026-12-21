@@ -1982,6 +1982,7 @@ button.turn-live-status:hover {
 .event-badge.webhook { color: var(--cyan); border-color: rgba(57, 197, 207, 0.35); background: rgba(57, 197, 207, 0.08); }
 .event-badge.proc { color: var(--amber); border-color: rgba(227, 179, 65, 0.4); background: rgba(227, 179, 65, 0.1); }
 .event-badge.timer { color: var(--purple); border-color: rgba(180, 136, 249, 0.4); background: rgba(180, 136, 249, 0.1); }
+.event-badge.monitor { color: #2dd4bf; border-color: rgba(45, 212, 191, 0.4); background: rgba(45, 212, 191, 0.1); }
 .event-badge.error { color: #ff8e88; border-color: rgba(248, 81, 73, 0.55); background: rgba(248, 81, 73, 0.15); }
 .event-badge.system { color: var(--text-dim); }
 .event-badge.interview { color: var(--purple); border-color: rgba(180, 136, 249, 0.45); background: rgba(180, 136, 249, 0.12); }

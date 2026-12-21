@@ -229,6 +229,7 @@ var cryptUmountTimeout = 10 * time.Second
 // the lock as usual. Safe to call for any Pod; a no-op if it is not
 // encrypted or its helper does not run.
 func (m *SandboxManager) DetachEncryptedWorkspace(ctx context.Context, pod model.Pod) {
+	m.AbortPodMonitors(pod, "")
 	if !pod.Encrypted || strings.TrimSpace(podResourceKey(pod)) == "" {
 		return
 	}

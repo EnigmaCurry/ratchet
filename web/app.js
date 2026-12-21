@@ -7137,6 +7137,7 @@ function toolIcon(name) {
   const n = name || "";
   if (n === "request_secret_file" || n === "request_secret_env") return "🔐";
   if (n === "flag_alert") return "🚨";
+  if (n === "monitor" || n === "monitor_stop" || n === "monitor_list") return "📡";
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
   if (n === "show_preview") return "🌐";
@@ -7216,6 +7217,18 @@ function toolSummary(name, args) {
       return `request_secret_env — ${String(a.var_name || a.name || "VAR").slice(0, 32)} in ${String(a.path || ".env").slice(0, 40)}`;
     case "flag_alert":
       return a.title ? `flag_alert — ${String(a.title).slice(0, 56)}` : "flag_alert";
+    case "monitor": {
+      if (a.description) {
+        const desc = `monitor — ${String(a.description).slice(0, 60)}`;
+        return a.persistent ? `${desc} (persistent)` : desc;
+      }
+      if (a.command) return `monitor — ${String(a.command).slice(0, 60)}`;
+      return "monitor";
+    }
+    case "monitor_stop":
+      return a.monitor_id ? `monitor_stop — ${String(a.monitor_id).slice(0, 40)}` : "monitor_stop";
+    case "monitor_list":
+      return "monitor_list";
     default: {
       const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
       return val ? `${n} — ${String(val).slice(0, 60)}` : n;
@@ -7409,6 +7422,10 @@ function eventBadge(m, pod) {
   if (ev === "webhook_event") return { cls: "webhook", badge: `<span class="event-badge webhook">Webhook: ${esc(m.sender || "inbound")}</span>` };
   if (ev === "process_event") return { cls: "proc", badge: `<span class="event-badge proc">Process Exited</span>` };
   if (ev === "timer_event") return { cls: "timer", badge: `<span class="event-badge timer">Timer</span>` };
+  if (ev === "monitor_event") {
+    const monId = String(m.sender || "").replace(/^monitor:/, "").trim();
+    return { cls: "monitor", badge: `<span class="event-badge monitor">📡 Monitor${monId ? " " + esc(monId) : ""}</span>` };
+  }
   if (ev === "error_notice") return { cls: "error", badge: `<span class="event-badge error">Error</span>` };
   if (ev === "system_notice") return { cls: "system", badge: `<span class="event-badge system">System</span>` };
   if (ev === "secret_response") {
@@ -7650,6 +7667,7 @@ function renderMessage(m, pod, ctx = {}) {
     m.event_type === "webhook_event" ||
     m.event_type === "process_event" ||
     m.event_type === "timer_event" ||
+    m.event_type === "monitor_event" ||
     m.event_type === "error_notice" ||
     m.event_type === "system_notice"
   ) {

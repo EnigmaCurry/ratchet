@@ -6988,6 +6988,48 @@ for (const mode of ["marked", "fallback"]) {
     sandbox.marked = savedMarked;
   }
 }
+
+// 7. Claude Code-style monitor tools & monitor_event wake notifications:
+assert.equal(sandbox.toolIcon("monitor"), "📡", "monitor tool icon is a radar dish");
+assert.equal(sandbox.toolIcon("monitor_stop"), "📡", "monitor_stop tool icon is a radar dish");
+assert.equal(sandbox.toolIcon("monitor_list"), "📡", "monitor_list tool icon is a radar dish");
+assert.equal(
+  sandbox.toolSummary("monitor", JSON.stringify({ description: "Wait for droplet SSH", command: "ssh droplet" })),
+  "monitor — Wait for droplet SSH",
+  "monitor tool summary prefers description over command"
+);
+assert.equal(
+  sandbox.toolSummary("monitor", JSON.stringify({ command: "tail -f /var/log/x.log" })),
+  "monitor — tail -f /var/log/x.log",
+  "monitor tool summary falls back to command"
+);
+assert.equal(
+  sandbox.toolSummary("monitor", JSON.stringify({ description: "Watch logs", persistent: true })),
+  "monitor — Watch logs (persistent)",
+  "persistent monitor flags the summary"
+);
+assert.equal(
+  sandbox.toolSummary("monitor_stop", JSON.stringify({ monitor_id: "m1" })),
+  "monitor_stop — m1",
+  "monitor_stop summary shows the monitor id"
+);
+assert.equal(sandbox.toolSummary("monitor_list", "{}"), "monitor_list", "monitor_list summary is plain");
+
+const monitorEventMsg = {
+  seq: 30,
+  role: "user",
+  event_type: "monitor_event",
+  sender: "monitor:m1",
+  content: '<event type="monitor_event" from="monitor:m1" time="2026-12-21T12:00:00Z">Monitor m1 (Wait for droplet SSH):\nREADY</event>',
+  created_at: "2026-12-21T12:00:00Z",
+};
+assert.equal(sandbox.isUnreadEligibleMessage(monitorEventMsg), false, "monitor_event must not count as an unread assistant reply");
+assert.equal(sandbox.isFinalAssistantReply(monitorEventMsg), false, "monitor_event must not count as a final assistant (TTS) reply");
+const monitorHTML = sandbox.renderMessage(monitorEventMsg, pod);
+assert.ok(monitorHTML.includes('class="event-badge monitor"'), "monitor_event renders a .event-badge.monitor");
+assert.ok(monitorHTML.includes("📡 Monitor m1"), "monitor_event badge shows the radar icon and monitor id");
+assert.ok(monitorHTML.includes("READY"), "monitor_event XML envelope is unwrapped to show clean output");
+assert.equal(monitorHTML.includes("<event"), false, "monitor_event must not leak the raw XML envelope");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(

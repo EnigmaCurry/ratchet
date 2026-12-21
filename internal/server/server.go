@@ -1752,6 +1752,12 @@ type actorHistoryResetter interface {
 	ResetBotHistoryState(botIDs []string)
 }
 
+// podMonitorAborter is the slice of SandboxManager the bot delete path uses to
+// stop a deleted bot's active background monitors immediately.
+type podMonitorAborter interface {
+	AbortPodMonitors(pod model.Pod, botID string)
+}
+
 // handleResetPodWorkspace deletes a Pod's /workspace volume and recreates it
 // fresh and empty, and wipes the Pod's chat transcripts, child tasks,
 // checkpoints, mailbox/speech events, spilled blobs, and uploaded chat media —
@@ -3158,6 +3164,11 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Actor != nil {
 		s.deps.Actor.StopBot(botID)
+	}
+	if aborter, ok := s.deps.Sandbox.(podMonitorAborter); ok && s.deps.Sandbox != nil {
+		if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
+			aborter.AbortPodMonitors(pod, bot.ID)
+		}
 	}
 	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
 		s.writeStoreError(w, err)
