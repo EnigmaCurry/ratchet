@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# A stand-in for podman for clean_test.go. State lives in $STUB_STATE:
+# <kind>/<name> holds the resource's ratchet.instance label ("" if none),
+# kind being container, network or volume; uses/<container> lists the
+# volumes a container mounts, one a line (for ps --filter volume=); every
+# removal is appended to $STUB_STATE/removed as "<kind> <name>".
+set -euo pipefail
+S="$STUB_STATE"
+filter_arg() { # args...: prints the value of --filter
+    local next=""
+    for a in "$@"; do
+        if [[ "$next" == 1 ]]; then echo "$a"; return; fi
+        [[ "$a" == "--filter" ]] && next=1
+    done
+}
+list() { # kind args...
+    local kind="$1"; shift
+    local filter want; filter="$(filter_arg "$@")"
+    if [[ "$kind" == container && "$filter" == volume=* ]]; then
+        for f in "$S/uses"/*; do
+            [[ -e "$f" && -e "$S/container/$(basename "$f")" ]] || continue
+            grep -qxF "${filter#volume=}" "$f" && basename "$f"
+        done
+        return 0
+    fi
+    [[ "$filter" == label=ratchet.instance=* ]] || { echo "podman-stub: unexpected filter: $filter" >&2; exit 99; }
+    want="${filter#label=ratchet.instance=}"
+    for f in "$S/$kind"/*; do
+        [[ -e "$f" ]] || continue
+        [[ "$(cat "$f")" == "$want" ]] && basename "$f"
+    done
+    return 0
+}
+last() { local a; for a in "$@"; do :; done; printf '%s' "$a"; }
+rmres() { # kind names...
+    local kind="$1"; shift
+    for n in "$@"; do
+        [[ "$n" == -* ]] && continue
+        if [[ -e "$S/$kind/$n" ]]; then rm "$S/$kind/$n"; echo "$kind $n" >> "$S/removed"; fi
+    done
+}
+case "$1 ${2:-}" in
+    "ps -a") shift 2; list container "$@" ;;
+    "network ls") shift 2; list network "$@" ;;
+    "volume ls") shift 2; list volume "$@" ;;
+    "container exists") [[ -e "$S/container/$3" ]] ;;
+    "network exists") [[ -e "$S/network/$3" ]] ;;
+    "volume exists") [[ -e "$S/volume/$3" ]] ;;
+    "container inspect") n="$(last "$@")"; [[ -e "$S/container/$n" ]] && cat "$S/container/$n" ;;
+    "network inspect") n="$(last "$@")"; [[ -e "$S/network/$n" ]] && cat "$S/network/$n" ;;
+    "volume inspect") n="$(last "$@")"; [[ -e "$S/volume/$n" ]] && cat "$S/volume/$n" ;;
+    "rm -f") shift 2; rmres container "$@" ;;
+    "network rm") shift 2; rmres network "$@" ;;
+    "volume rm") shift 2; rmres volume "$@" ;;
+    *) echo "podman-stub: unexpected: $*" >&2; exit 99 ;;
+esac

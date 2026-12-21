@@ -43,6 +43,19 @@ of the bundled Phonon container (`RATCHET_ENABLE_TTS=false` disables TTS),
 `RATCHET_SOCKET_PROXY_IMAGE` pick the images, `RATCHET_DATA_DIR`/`RATCHET_PORT`
 move state and the listen port.
 
+`just podman-dev-clean` (`deploy/podman/clean.sh`) tears the dev stack down
+(`--keep-data` keeps the instance data and Pod workspaces). It removes only
+this instance's Pod containers, networks and volumes: those labelled
+`ratchet.instance=<id>` with the id in the dev stack's own
+`$RATCHET_DATA_DIR/instance-id` (`RATCHET_INSTANCE_ID` is ignored there), plus
+older unlabelled ones it finds by exact name from the Pods in the instance
+database (with `sqlite3`), keeping an unlabelled volume another container
+still uses or whose name the production stack's database also derives.
+Other instances' and test runs' resources on the same host are left alone. It
+refuses to run against the production Quadlet stack's id or a data directory
+that contains or sits inside prod's, and refuses to wipe `/`, `$HOME` or a
+directory that does not look like a Ratchet data dir.
+
 For a **production** rootless-Podman deployment (control plane on `:443` with
 real TLS + FIDO2, managed by systemd Quadlet units), see
 [Option C in setup.md](setup.md#option-c-rootless-podman-quadlet).
