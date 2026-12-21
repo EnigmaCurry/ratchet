@@ -1,0 +1,106 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// ErrForeignInstance marks a Pod resource (container, network or volume)
+// found by name that is labelled for another Ratchet instance (backlog
+// #135): ensureLocked neither reuses nor removes it.
+var ErrForeignInstance = errors.New("sandbox: resource belongs to another Ratchet instance")
+
+// foreignResourceError names the resource and both instance ids. It
+// matches ErrForeignInstance.
+type foreignResourceError struct {
+	kind, name, theirs, ours string
+}
+
+func (e *foreignResourceError) Error() string {
+	return fmt.Sprintf("sandbox: %s %q belongs to Ratchet instance %q, not this instance %q: refusing to reuse or remove it "+
+		"(remove it from that instance, or give each instance its own engine or Pod names)", e.kind, e.name, e.theirs, e.ours)
+}
+
+func (e *foreignResourceError) Is(target error) bool { return target == ErrForeignInstance }
+
+// foreignResource returns a foreignResourceError when labels carry another
+// instance's InstanceLabel. A resource without the label (made before it, or
+// by an instance without an id) is not foreign, and nothing is when this
+// manager has no instance id.
+func (m *SandboxManager) foreignResource(kind, name string, labels map[string]string) error {
+	ours := m.cfg.InstanceID
+	theirs := labels[InstanceLabel]
+	if ours == "" || theirs == "" || theirs == ours {
+		return nil
+	}
+	return &foreignResourceError{kind: kind, name: name, theirs: theirs, ours: ours}
+}
+
+// foreignContainer inspects the container name and returns
+// foreignResource's verdict on it. A missing container, or one the engine
+// cannot inspect, is not foreign: the caller goes on as it did before
+// (a later create by that name fails on its own if one is there). Without
+// an instance id it asks the engine nothing.
+func (m *SandboxManager) foreignContainer(ctx context.Context, kind, name string) error {
+	if m.cfg.InstanceID == "" || name == "" {
+		return nil
+	}
+	insp, err := m.docker.InspectContainer(ctx, name)
+	if err != nil {
+		return nil
+	}
+	return m.foreignResource(kind, name, insp.Config.Labels)
+}
+
+// removeOwnedContainer removes the container name (forced) unless it is
+// labelled for another instance (foreignContainer), whose error it then
+// returns without removing anything.
+func (m *SandboxManager) removeOwnedContainer(ctx context.Context, kind, name string) error {
+	if err := m.foreignContainer(ctx, kind, name); err != nil {
+		return err
+	}
+	return m.docker.RemoveContainer(ctx, name, true)
+}
+
+const (
+	kindPodContainer = "pod container"
+	kindFirewall     = "firewall sidecar container"
+	kindCryptHelper  = "crypt helper container"
+	kindPodNetwork   = "pod network"
+	kindPodVolume    = "workspace volume"
+)
+
+// foreignNetwork is foreignContainer for the network name.
+func (m *SandboxManager) foreignNetwork(ctx context.Context, name string) error {
+	if m.cfg.InstanceID == "" {
+		return nil
+	}
+	insp, err := m.docker.InspectNetwork(ctx, name)
+	if err != nil {
+		return nil
+	}
+	return m.foreignResource(kindPodNetwork, name, insp.Labels)
+}
+
+// removeOwnedNetwork removes the network name unless it is labelled for
+// another instance.
+func (m *SandboxManager) removeOwnedNetwork(ctx context.Context, name string) error {
+	if err := m.foreignNetwork(ctx, name); err != nil {
+		return err
+	}
+	return m.docker.RemoveNetwork(ctx, name)
+}
+
+// removeOwnedVolume removes the volume name unless it is labelled for
+// another instance: never another instance's workspace data.
+func (m *SandboxManager) removeOwnedVolume(ctx context.Context, name string) error {
+	if m.cfg.InstanceID != "" {
+		if insp, err := m.docker.InspectVolume(ctx, name); err == nil {
+			if ferr := m.foreignResource(kindPodVolume, name, insp.Labels); ferr != nil {
+				return ferr
+			}
+		}
+	}
+	return m.docker.RemoveVolume(ctx, name)
+}

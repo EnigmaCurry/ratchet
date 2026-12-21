@@ -169,7 +169,9 @@ var errCryptHelperMissing = errors.New("the operator sandbox image has no cryptm
 // removes the helper and the Pod container. Caller must hold ps.mu.
 func (m *SandboxManager) startCryptHelperLocked(ctx context.Context, rt RuntimeInfo, pod model.Pod, podCID string, dek []byte) error {
 	name := PodCryptHelperName(pod)
-	_ = m.docker.RemoveContainer(ctx, name, true)
+	if err := m.removeOwnedContainer(ctx, kindCryptHelper, name); errors.Is(err, ErrForeignInstance) {
+		return err
+	}
 	cfg := m.cryptHelperConfig(rt, pod, podCID)
 	hid, err := m.docker.CreateContainer(ctx, name, cfg)
 	if errors.Is(err, ErrNotFound) {
@@ -281,10 +283,16 @@ func PodCryptHelperName(pod model.Pod) string { return "ratchet-crypt-" + podRes
 // one (the helper) has joined its PID namespace. The Pod container is then
 // removed by each id given, by ps.containerID and by name. It returns the
 // error of removing the Pod container by name. Every removal of a Pod
-// container goes through here. Caller must hold ps.mu (ps may be nil).
+// container goes through here. A helper or Pod container found by name that
+// is labelled for another instance is left alone, and its
+// foreignResourceError returned (backlog #135). Caller must hold ps.mu (ps
+// may be nil).
 func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
+	var foreign error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
-		_ = m.docker.RemoveContainer(ctx, PodCryptHelperName(pod), true)
+		if err := m.removeOwnedContainer(ctx, kindCryptHelper, PodCryptHelperName(pod)); errors.Is(err, ErrForeignInstance) {
+			foreign = err
+		}
 	}
 	seen := map[string]bool{}
 	if ps != nil {
@@ -298,10 +306,16 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 			continue
 		}
 		seen[id] = true
-		_ = m.docker.RemoveContainer(ctx, id, true)
+		if err := m.removeOwnedContainer(ctx, kindPodContainer, id); errors.Is(err, ErrForeignInstance) && foreign == nil {
+			foreign = err
+		}
 	}
 	m.forgetBootExecs(seen)
-	return m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
+	// By name only if it is not another instance's (backlog #135).
+	if err := m.removeOwnedContainer(ctx, kindPodContainer, PodContainerName(pod)); err != nil || foreign == nil {
+		return err
+	}
+	return foreign
 }
 
 // cryptHelperRunning reports whether pod's crypt helper still runs joined to

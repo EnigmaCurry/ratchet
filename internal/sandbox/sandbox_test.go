@@ -94,6 +94,7 @@ type fakeDocker struct {
 	mu sync.Mutex
 
 	volumes         map[string]bool
+	volumeLabels    map[string]map[string]string // labels of each existing volume, as created
 	createdLabels   map[string]map[string]string // labels of every create request, keyed "container:NAME", "volume:NAME" or "network:NAME" (kept after removal)
 	networks        map[string]map[string]string
 	networkInternal map[string]bool
@@ -248,6 +249,7 @@ type fakeDocker struct {
 func newFakeDocker() *fakeDocker {
 	return &fakeDocker{
 		volumes:         map[string]bool{},
+		volumeLabels:    map[string]map[string]string{},
 		createdLabels:   map[string]map[string]string{},
 		networks:        map[string]map[string]string{},
 		networkInternal: map[string]bool{},
@@ -408,6 +410,7 @@ func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs 
 			return
 		}
 		f.volumes[body.Name] = true
+		f.volumeLabels[body.Name] = body.Labels
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprintf(w, `{"Name":%q,"Driver":"local"}`, body.Name)
@@ -431,6 +434,7 @@ func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs 
 		f.mu.Lock()
 		f.inspectCur[segs[1]]--
 		exists, status := f.volumes[segs[1]], f.volumeGetErr
+		vlabels, _ := json.Marshal(f.volumeLabels[segs[1]])
 		f.mu.Unlock()
 		if status != 0 {
 			w.WriteHeader(status)
@@ -443,12 +447,13 @@ func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs 
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `{"Name":%q,"Driver":"local","Mountpoint":"/var/lib/docker/volumes/%s/_data"}`, segs[1], segs[1])
+		_, _ = fmt.Fprintf(w, `{"Name":%q,"Driver":"local","Mountpoint":"/var/lib/docker/volumes/%s/_data","Labels":%s}`, segs[1], segs[1], vlabels)
 		return
 	}
 	if len(segs) == 2 && r.Method == http.MethodDelete {
 		f.mu.Lock()
 		delete(f.volumes, segs[1])
+		delete(f.volumeLabels, segs[1])
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return

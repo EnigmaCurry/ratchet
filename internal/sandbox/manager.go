@@ -576,8 +576,16 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		defer zeroKey(dek)
 	}
 
-	// 1. Ensure the persistent workspace volume.
-	if err := m.docker.CreateVolume(ctx, vol, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
+	// 1. Ensure the persistent workspace volume. One found by name is
+	// reused only if it is not labelled for another instance (backlog #135;
+	// as for the network and containers below).
+	if vinsp, verr := m.docker.InspectVolume(ctx, vol); verr == nil {
+		if err := m.foreignResource(kindPodVolume, vol, vinsp.Labels); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(verr, ErrNotFound) {
+		return "", fmt.Errorf("ensure volume: %w", verr)
+	} else if err := m.docker.CreateVolume(ctx, vol, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
 		return "", fmt.Errorf("ensure volume: %w", err)
 	}
 
@@ -590,6 +598,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		if err := m.docker.CreateNetworkWithOptions(ctx, netName, "bridge", wantInternal, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
 			return "", fmt.Errorf("create network: %w", err)
 		}
+	} else if err := m.foreignResource(kindPodNetwork, netName, netInsp.Labels); err != nil {
+		return "", err
 	} else if netInsp.Internal != wantInternal {
 		m.removePodContainersLocked(ctx, ps, pod)
 		ps.containerID = ""
@@ -657,6 +667,14 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	rt := m.RuntimeInfo(ctx)
 	hardening := podContainerHardening(rt, pod.Encrypted)
 
+	// An encrypted Pod's crypt helper, reused below when it serves the Pod
+	// (cryptHelperHealthy) or replaced, must not be another instance's.
+	if pod.Encrypted {
+		if err := m.foreignContainer(ctx, kindCryptHelper, PodCryptHelperName(pod)); err != nil {
+			return "", err
+		}
+	}
+
 	// 3. Reuse the running container (and sidecar firewall in standard/strict)
 	// if it is alive, runs as the unprivileged user, matches the target image
 	// and expected NetworkMode, and is FUSE-mounted when encrypted.
@@ -664,6 +682,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		if ps.containerID != "" {
 			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
+				if ferr := m.foreignResource(kindPodContainer, cname, insp.Config.Labels); ferr != nil {
+					return "", ferr
+				}
 				if insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 					m.recordRunningPod(pod)
 					return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
@@ -674,6 +695,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			m.clearRunningPod(pod)
 		}
 		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
+			if ferr := m.foreignResource(kindPodContainer, cname, insp.Config.Labels); ferr != nil {
+				return "", ferr
+			}
 			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
@@ -683,12 +707,23 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	} else {
 		fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
+		if fwErr == nil {
+			if ferr := m.foreignResource(kindFirewall, fwName, fwInsp.Config.Labels); ferr != nil {
+				return "", ferr
+			}
+		}
 		fwHealthy := fwErr == nil && fwInsp.State.Running && sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) && onNetwork(fwInsp, netName)
 		if fwHealthy {
 			wantNetMode := "container:" + fwInsp.ID
 			tryReuse := func(target string) (string, bool, error) {
 				insp, ierr := m.docker.InspectContainer(ctx, target)
-				if ierr != nil || !insp.State.Running {
+				if ierr != nil {
+					return "", false, nil
+				}
+				if ferr := m.foreignResource(kindPodContainer, cname, insp.Config.Labels); ferr != nil {
+					return "", false, ferr
+				}
+				if !insp.State.Running {
 					return "", false, nil
 				}
 				if insp.Config.User != sandboxUserSpec || !imageMatches(insp) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.cryptHelperHealthy(ctx, pod, insp.ID)) {
@@ -754,6 +789,16 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 
 	// 4. Create (building custom Pod image or pulling base image on 404) and
 	// start a fresh container (plus ratchet-fw sidecar in standard/strict).
+	// Not over another instance's containers of these names (backlog #135):
+	// the removals above left them alone.
+	if err := m.foreignContainer(ctx, kindPodContainer, cname); err != nil {
+		return "", err
+	}
+	if !isOffline {
+		if err := m.foreignContainer(ctx, kindFirewall, fwName); err != nil {
+			return "", err
+		}
+	}
 
 	podNetMode := netName
 	podHostname := PodHostname(pod)
@@ -4478,7 +4523,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	if pol, perr := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy); perr == nil {
 		netName := PodNetworkName(pod)
 		wantInternal := pol.Mode == model.EgressModeOffline
-		if netInsp, nerr := m.docker.InspectNetwork(ctx, netName); nerr == nil && netInsp.Internal != wantInternal {
+		if netInsp, nerr := m.docker.InspectNetwork(ctx, netName); nerr == nil && netInsp.Internal != wantInternal && m.foreignResource(kindPodNetwork, netName, netInsp.Labels) == nil {
 			_ = m.docker.RemoveNetwork(ctx, netName)
 		}
 	}
@@ -4517,12 +4562,14 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 
 	m.removePodContainersLocked(ctx, ps, pod)
 	m.removePodFirewallLocked(ctx, ps, pod)
-	_ = m.docker.RemoveNetwork(ctx, PodNetworkName(pod))
+	// Network and volume by name only if they are not another instance's
+	// (backlog #135).
+	_ = m.removeOwnedNetwork(ctx, PodNetworkName(pod))
 	if removeVolume {
 		// Exclude volume-usage measurements (cancelling one in flight) so a
 		// helper's bind cannot re-create the volume after it is removed.
 		release := m.lockVolumeUsageForRemoval(ctx, pod)
-		_ = m.docker.RemoveVolume(ctx, PodVolumeName(pod))
+		_ = m.removeOwnedVolume(ctx, PodVolumeName(pod))
 		release()
 	}
 	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu

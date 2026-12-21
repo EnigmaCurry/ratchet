@@ -493,9 +493,10 @@ func (c *DockerClient) CreateVolume(ctx context.Context, name string, labels map
 
 // VolumeInspect mirrors the subset of Docker's volume inspect payload we use.
 type VolumeInspect struct {
-	Name       string `json:"Name"`
-	Driver     string `json:"Driver"`
-	Mountpoint string `json:"Mountpoint"`
+	Name       string            `json:"Name"`
+	Driver     string            `json:"Driver"`
+	Mountpoint string            `json:"Mountpoint"`
+	Labels     map[string]string `json:"Labels"`
 }
 
 // InspectVolume inspects a named volume, or returns ErrNotFound. It never

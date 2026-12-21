@@ -457,11 +457,12 @@ func (m *SandboxManager) firewallSidecarImage() string {
 // Caller must hold ps.mu.
 func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) {
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
-		_ = m.docker.RemoveContainer(ctx, PodFirewallContainerName(pod), true)
+		// By name only if it is not another instance's (backlog #135).
+		_ = m.removeOwnedContainer(ctx, kindFirewall, PodFirewallContainerName(pod))
 	}
 	if ps != nil {
 		if ps.fwContainerID != "" {
-			_ = m.docker.RemoveContainer(ctx, ps.fwContainerID, true)
+			_ = m.removeOwnedContainer(ctx, kindFirewall, ps.fwContainerID)
 		}
 		ps.fwContainerID = ""
 		ps.fwPolicyJSON = ""
@@ -499,6 +500,12 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	}()
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+	if err == nil {
+		// Never another instance's Pod (backlog #135).
+		if ferr := m.foreignResource(kindPodContainer, PodContainerName(pod), insp.Config.Labels); ferr != nil {
+			return false, false, ferr
+		}
+	}
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		var stale string
 		if err == nil && insp != nil {
@@ -514,7 +521,7 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 		// remove it now so next boot creates the network with the new mode.
 		netName := PodNetworkName(pod)
 		wantInternal := policy.Mode == model.EgressModeOffline
-		if netInsp, nerr := m.docker.InspectNetwork(ctx, netName); nerr == nil && netInsp.Internal != wantInternal {
+		if netInsp, nerr := m.docker.InspectNetwork(ctx, netName); nerr == nil && netInsp.Internal != wantInternal && m.foreignResource(kindPodNetwork, netName, netInsp.Labels) == nil {
 			_ = m.docker.RemoveNetwork(ctx, netName)
 		}
 		return false, false, nil
@@ -541,6 +548,12 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	}
 	fwName := PodFirewallContainerName(pod)
 	fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
+	if fwErr == nil {
+		// Never exec as root into another instance's sidecar (backlog #135).
+		if ferr := m.foreignResource(kindFirewall, fwName, fwInsp.Config.Labels); ferr != nil {
+			return false, false, ferr
+		}
+	}
 	// A sidecar not built from the operator's image (one made before the
 	// sidecar stopped using the Pod's image) is never exec'd into as root:
 	// the reset recreates it from the operator's image.
