@@ -1523,3 +1523,30 @@ Ratchet also ships a `Justfile` Compose workflow (automatically loading `.env` v
 - **`just config`** (`scripts/config.sh`): Interactive `.env` wizard (defaulting to the active `docker context`, probing the target Docker daemon for `traefik`, `bifrost`, `TRAEFIK_ROOT_DOMAIN`, and `searxng`, and preserving prior values/secrets on re-run) configuring `RATCHET_DOCKER_CONTEXT`, `RATCHET_TRAEFIK_HOST`, `RATCHET_TLS_MODE` (`acme-alpn` default), `RATCHET_ACME_EMAIL`, `RATCHET_LLM_*`, optional GPU `RATCHET_ENABLE_TRANSCRIBE` (`CohereLabs/cohere-transcribe-2.0`), `RATCHET_SEARXNG_URL`, and `RATCHET_INSTANCE_PROTECTION` (plus `just config-dist`, `just config-edit`, and `just config-render`).
 - **`just install`** (`scripts/deploy.sh`): Builds `ratchet-sandbox:latest`, the Control Plane image, and (when `RATCHET_ENABLE_TRANSCRIBE=true`) the GPU `transcribe` profile directly on the configured Docker context and brings up the stack behind host-network Traefik TCP TLS passthrough (`proxyProtocol.version=2`).
 - **Lifecycle Targets:** `just start`, `just stop`, `just restart`, `just status` / `just ps`, `just logs`, `just open`, `just uninstall` (removes containers while keeping `ratchet-data`, `ratchet-hf-cache`, and `ratchet-ws-*` volumes intact), `just reinstall`, and `just destroy` (confirmation-gated volume teardown, guarded by `RATCHET_INSTANCE_PROTECTION`).
+
+### Rootless Podman Quadlet Workflow
+Ratchet also ships a rootless-Podman deployment (`RATCHET_RUNTIME=podman` in
+`.env`) that runs the same control plane as systemd **Quadlet** units
+(`deploy/podman/quadlet/`, installed and started by `deploy/podman/install.sh`):
+
+- **`ratchet.container`** binds host `:443` directly (Ratchet terminates its own
+  TLS; no reverse proxy or Traefik), runs with `UserNS=keep-id` so the container
+  process maps to the host user and can write the `/data` bind mount, and reaches
+  the sandbox engine through a `ratchet-socket-proxy` sidecar that mounts the
+  user's rootless `podman.sock` **read-only** on an internal `ratchet-control`
+  network (`RATCHET_DOCKER_HOST=tcp://ratchet-socket-proxy:2375`). The control
+  plane never mounts the socket or `/dev/fuse`; the host daemon attaches
+  `/dev/fuse` directly to the `ratchet-crypt-<pod>` helper for encrypted Pods.
+  Optional `ratchet-phonon.container` (TTS) and `ratchet-transcribe.container`
+  (STT) sidecars join `ratchet.network`, and `NetworkAlias=phonon` /
+  `NetworkAlias=transcribe` keep the Compose service DNS names working.
+- **Podman bridge gateway DNS in `ratchet-fw`:** on Podman, name resolution for a
+  Pod is answered by the bridge gateway of `ratchet-net-<slug>` (aardvark-dns)
+  rather than Docker's embedded `127.0.0.11` resolver; the `ratchet-fw` nftables
+  egress ruleset accounts for that difference so DNS keeps working under
+  standard/strict egress policies on both backends.
+- **Live resource updates:** per-Pod CPU/RAM limits are applied (and resized
+  live) on the running `ratchet-pod-<slug>` through the engine's container-update
+  API using `NanoCpus` (mapped to `CpuPeriod`/`CpuQuota`) and
+  `Memory`/`MemorySwap`, the same as the Docker backend; on Podman the crypt
+  helper is capped to the Pod's CPU limit too.

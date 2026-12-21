@@ -25,15 +25,23 @@ just sync-dev
 `just podman-dev` (`deploy/podman/dev.sh`) deploys the whole dev stack as
 rootless Podman containers: the control plane (self-signed TLS on
 `https://localhost:8443`, dev auth as `dev@localhost`), a Gradium Phonon TTS
-container (`ptts-openai-server`), and Pod sandboxes through the host's
-rootless `podman.socket`. It builds the `ratchet` and `ratchet-sandbox`
-images on first run when missing, and instance state persists in
+container (`ptts-openai-server`), and Pod sandboxes through the host's rootless
+`podman.socket` — mounted read-only into a `ratchet-socket-proxy` sidecar on an
+internal `ratchet-control` network rather than directly into Ratchet (matching
+the Compose topology). It builds the `ratchet` and `ratchet-sandbox` images on
+first run when missing, and instance state persists in
 `.ratchet-data-podman/` (gitignored).
+
+Pass `--build` (or `RATCHET_BUILD=true`) to force-rebuild `ratchet` and
+`ratchet-sandbox`; without it the dev inner loop only builds when an image is
+missing. `just podman-build` rebuilds both images on their own with `podman
+build`.
 
 Overrides: `RATCHET_TTS_BASE_URL` points at an external TTS backend instead
 of the bundled Phonon container (`RATCHET_ENABLE_TTS=false` disables TTS),
-`RATCHET_IMAGE`/`RATCHET_SANDBOX_IMAGE`/`RATCHET_PHONON_IMAGE` pick the
-images, `RATCHET_DATA_DIR`/`RATCHET_PORT` move state and the listen port.
+`RATCHET_IMAGE`/`RATCHET_SANDBOX_IMAGE`/`RATCHET_PHONON_IMAGE` and
+`RATCHET_SOCKET_PROXY_IMAGE` pick the images, `RATCHET_DATA_DIR`/`RATCHET_PORT`
+move state and the listen port.
 
 For a **production** rootless-Podman deployment (control plane on `:443` with
 real TLS + FIDO2, managed by systemd Quadlet units), see

@@ -154,10 +154,14 @@ with its own revocable credential.
 ## What you need
 
 - A Docker host for Pod sandboxes (rootless Podman is also available as an
-  experimental backend). The Ratchet control plane itself can run either as a
+  experimental backend). The Ratchet control plane itself can run as a
   standalone single Go binary (`ratchet init`, `ratchet sandbox build`,
-  `ratchet service systemd`) or in Docker Compose behind Traefik TCP TLS
-  passthrough (as in [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech)).
+  `ratchet service systemd`), in Docker Compose behind Traefik TCP TLS
+  passthrough (as in [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech)),
+  or as rootless **Podman Quadlet** units bound directly to `:443` (also
+  experimental, with a `just podman-dev` dev stack; encrypted Pods are not
+  supported under SELinux — see
+  [Option C in setup.md](docs/setup.md#option-c-rootless-podman-quadlet)).
 - A FIDO2 security key or passkey that supports WebAuthn PRF (`hmac-secret`),
   such as a YubiKey 5 or a PRF-capable platform/synced passkey. Login and Vault
   keys are bundled: each key both signs you in and unlocks encrypted Pods. A

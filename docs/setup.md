@@ -158,10 +158,15 @@ On hosts that run Podman instead of Docker, picking **podman** as the runtime in
 `just config` makes `just install` deploy the production stack as rootless Podman
 **Quadlet** units — systemd services generated from `.container`/`.network` files
 (`deploy/podman/quadlet/`, driven by `deploy/podman/install.sh`): the `ratchet`
-control plane and the `ratchet-phonon` TTS sidecar. Ratchet binds host `:443`
-**directly** and terminates its own TLS with the built-in FIDO2 login, so no
-reverse proxy or Traefik is involved. Pod sandboxes run through the user's
-rootless `podman.socket`, and `/dev/fuse` backs encrypted Pod workspaces.
+control plane, a `ratchet-socket-proxy` sidecar (an allowlist-filtered view of the
+user's rootless `podman.socket` on an internal `ratchet-control` network, matching
+the Compose `docker-socket-proxy` topology), and the optional `ratchet-phonon` TTS
+and `ratchet-transcribe` STT sidecars. Ratchet binds host `:443` **directly** and
+terminates its own TLS with the built-in FIDO2 login, so no reverse proxy or
+Traefik is involved. Pod sandboxes run through the socket proxy; encrypted Pod
+workspaces use `/dev/fuse`, which the host daemon attaches to the
+`ratchet-crypt-<pod>` helper (Ratchet itself never mounts the socket or
+`/dev/fuse`).
 
 ```bash
 # `just config` asks which runtime to deploy (pick "podman") and walks every
@@ -169,40 +174,70 @@ rootless `podman.socket`, and `/dev/fuse` backs encrypted Pod workspaces.
 just config
 just install
 
-# Or skip the wizard and pass flags directly — builds the images on first run,
-# writes ~/.config/ratchet/ratchet.env, installs the units, starts the stack:
+# Or skip the wizard and pass flags directly — rebuilds the images, writes
+# ~/.config/ratchet/ratchet.env, installs the units, starts the stack:
 just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
     --llm-url https://bifrost.example.com/v1 --llm-key <key> --llm-model <model>
 ```
 
 - **TLS & auth**: `--tls-mode selfsigned` is a valid production mode for
-  LAN / self-hosted use — FIDO2 is pinned to `https://localhost:<port>`
-  automatically. For a public hostname use `--domain` with `--tls-mode
-  acme-alpn` (or `acme-dns`). Dev auth is opt-in via `--auth-mode dev`; it
-  needs no passkey, so it is never the default on the `0.0.0.0` bind.
+  self-hosted use, but **without `--domain` it pins FIDO2/WebAuthn to
+  `https://localhost:<port>`**, which only works from a browser on the same
+  machine. To reach Ratchet from other devices on your LAN you must pass
+  `--domain <lan-hostname>` — a hostname, **not** a raw IP, because WebAuthn RP
+  IDs require a domain name. For a public hostname use `--domain` with
+  `--tls-mode acme-alpn` (or `acme-dns`). Dev auth is opt-in via
+  `--auth-mode dev`; it needs no passkey, so it is never the default on the
+  `0.0.0.0` bind.
+- **Topology**: only `ratchet-socket-proxy` mounts `podman.sock` (read-only);
+  Ratchet reaches it over the internal `ratchet-control` network via
+  `tcp://ratchet-socket-proxy:2375`, so Pod sandboxes never see the socket
+  directly.
+- **Prerequisites** (rootless): your user needs a `subuid`/`subgid` range
+  (`sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535
+  "$USER" && podman system migrate`); on cgroup v2 hosts the `cpu` and `memory`
+  controllers must be delegated to the user session for per-Pod CPU/RAM limits.
+  The installer checks both and warns (or exits with the remediation command).
+  On SELinux hosts the installer relabels the `/data` bind mount with `:Z`
+  (never the socket); encrypted Pods (gocryptfs over `/dev/fuse`) are not
+  supported under SELinux.
 - **Config** lives in `~/.config/ratchet/ratchet.env` (domain, TLS mode, LLM,
-  auth, TTS backend). Container wiring — data dir, podman socket, sandbox
-  image, listen port — is fixed in the unit and overrides the env file. Edit
+  auth, TTS/STT backends). Container wiring — data dir, socket proxy, sandbox
+  image, listen port — is fixed in the units and overrides the env file. Edit
   the env file, then `systemctl --user restart ratchet.service`.
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
   DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
-  volume. `--data-dir` moves the state directory.
+  volume and STT weights in `ratchet-hf-cache`. `--data-dir` moves the state
+  directory.
 - **Boot**: Quadlet services are systemd-generated, so the generator applies
   each unit's `[Install]` section automatically — there is no
   `systemctl enable`, and `is-enabled` shows `generated`. The installer turns
   on `loginctl enable-linger` so the stack survives logout and returns at boot.
 - **Binding `:443` rootless** needs
   `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443` (persist it in
-  `/etc/sysctl.d/`); the installer warns when it is not set. Pass `--port` to
-  run on a higher port instead.
-- **Lifecycle**: the generic `just status` / `logs` / `stop` / `restart` /
-  `uninstall` recipes follow the runtime chosen in `config` (dispatching to
-  Podman here). `just podman-status` / `podman-logs` / `podman-stop` /
-  `podman-uninstall` are Podman-only equivalents; `podman-uninstall` keeps the
-  data and volumes.
-- **acme-dns**: after the stack is up, run
-  `podman exec ratchet /usr/local/bin/ratchet tls acme-dns register --if-missing`
-  and publish the printed CNAME (same flow as the Compose option).
+  `/etc/sysctl.d/`); the installer now **fails fast** when it is not set. Pass
+  `--port` to run on a higher port instead.
+- **Image updates**: `just install` and `just reinstall` rebuild `ratchet` and
+  `ratchet-sandbox` (and the transcribe image when enabled) on every run, so
+  `just sync-reinstall` picks up new code automatically; `just podman-build`
+  rebuilds the two main images on their own, and `--no-build` skips rebuilds
+  when the images already exist.
+- **Optional sidecars**: `RATCHET_ENABLE_TTS=false` skips `ratchet-phonon`
+  (removing a stale unit); `RATCHET_ENABLE_TRANSCRIBE=true` (or `cuda`/`gpu`)
+  installs `ratchet-transcribe` with NVIDIA CDI (`nvidia.com/gpu=all`), and
+  `cpu` runs it without a GPU. When transcribe is disabled, a leftover
+  `RATCHET_STT_BASE_URL` of `http://transcribe:8000/v1` is not emitted (it
+  would be a broken URL).
+- **Lifecycle**: the generic `just start` / `stop` / `restart` / `status` /
+  `logs` / `uninstall` / `reinstall` / `reset` / `destroy` / `open` /
+  `bootstrap` / `auth` / `acme-dns` / `vault-reset` recipes follow the runtime
+  chosen in `config` (dispatching to Podman here). `just podman-status` /
+  `podman-logs` / `podman-stop` / `podman-uninstall` are Podman-only
+  equivalents; `podman-uninstall` keeps the data and volumes.
+- **acme-dns**: after the stack is up, run `just acme-dns` (or
+  `podman exec ratchet /usr/local/bin/ratchet tls acme-dns register
+  --if-missing`) and publish the printed CNAME (same flow as the Compose
+  option).
 
 The rootless-Podman *development* stack (`just podman-dev`, dev auth +
 self-signed TLS on `:8443`) is described in
