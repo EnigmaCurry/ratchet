@@ -296,6 +296,17 @@ self-signed TLS on `:8443`) is described in
   `RATCHET_POD_MAX_MEMORY_MB`.
 - **Pod Preview:** set `RATCHET_PREVIEW_DOMAIN` to view HTTP servers running
   inside your Pods; see [Pod Preview](#pod-preview) below.
+- **Instance id:** every Pod container, workspace volume and network Ratchet
+  creates carries the label `ratchet.instance=<id>`, so tools can tell one
+  instance's resources from another's on a shared container host
+  (`deploy/podman/clean.sh` removes only its own). Each stack generates its
+  own id once and keeps it in its data directory, `$RATCHET_DATA_DIR/instance-id`;
+  nothing needs configuring. Advanced, per-stack override only:
+  `RATCHET_INSTANCE_ID` (1-64 characters of `A-Z a-z 0-9 . _ -`, starting
+  with a letter or digit) chooses it instead. Never set it in the shared repo
+  `.env`: the dev stack, `just run` and the production install all read that
+  file, so they would share one label, and cleaning one would remove the
+  others' Pods and workspaces.
 
 ## Pod Preview
 

@@ -57,6 +57,7 @@ type Config struct {
 	ContainerRuntime          string // ""/"auto", "docker", "podman" (experimental)
 	DockerHost                string
 	SandboxImage              string
+	InstanceID                string // label ratchet.instance on every created resource; see EnsureInstanceID
 	DefaultIdleReapS          int
 	ReaperIntervalS           int
 	DefaultPodCPUs            float64
@@ -227,6 +228,7 @@ func FromEnv() Config {
 		ContainerRuntime:          containerRuntime,
 		DockerHost:                dockerHost,
 		SandboxImage:              envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
+		InstanceID:                strings.TrimSpace(os.Getenv("RATCHET_INSTANCE_ID")),
 		DefaultIdleReapS:          envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
 		ReaperIntervalS:           envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
 		DefaultPodCPUs:            envFloat("RATCHET_POD_DEFAULT_CPUS", 0),
@@ -596,6 +598,9 @@ func (c Config) SecureCookies() bool {
 
 // Validate rejects unsafe or contradictory authentication configuration.
 func (c Config) Validate() error {
+	if c.InstanceID != "" && !ValidInstanceID(c.InstanceID) {
+		return fmt.Errorf("config: invalid RATCHET_INSTANCE_ID %q (1-64 characters of a-z, A-Z, 0-9, '.', '_' or '-', starting with a letter or digit)", c.InstanceID)
+	}
 	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
 	case "", "proxy", "fido", "dev":
 	default:

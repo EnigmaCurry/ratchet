@@ -91,6 +91,11 @@ func main() {
 			log.Fatalf("ratchet: create data dir %q: %v", dir, err)
 		}
 	}
+	instanceID, err := config.EnsureInstanceID(cfg.DataDir, cfg.InstanceID)
+	if err != nil {
+		log.Fatalf("ratchet: instance id: %v", err)
+	}
+	cfg.InstanceID = instanceID
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {

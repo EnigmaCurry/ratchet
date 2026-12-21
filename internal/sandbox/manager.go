@@ -378,8 +378,16 @@ func NewManager(cfg config.Config) (*SandboxManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.InstanceID != "" {
+		dc.instanceLabels = map[string]string{InstanceLabel: cfg.InstanceID}
+	}
 	return &SandboxManager{docker: dc, cfg: cfg, pods: map[string]*podState{}}, nil
 }
+
+// InstanceLabel is the label every container, volume and network the manager
+// creates carries, set to config.Config.InstanceID (when one is configured),
+// so a host's resources can be told apart by instance.
+const InstanceLabel = "ratchet.instance"
 
 // SetKeyring attaches the zero-knowledge in-memory Pod keyring used to mount
 // gocryptfs encrypted Pod workspaces.
@@ -548,7 +556,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	// 1. Ensure the persistent workspace volume.
-	if err := m.docker.CreateVolume(ctx, vol); err != nil {
+	if err := m.docker.CreateVolume(ctx, vol, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
 		return "", fmt.Errorf("ensure volume: %w", err)
 	}
 

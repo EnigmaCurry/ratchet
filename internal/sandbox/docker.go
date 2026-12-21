@@ -217,6 +217,27 @@ type DockerClient struct {
 	dialer    func(ctx context.Context, network, addr string) (net.Conn, error)
 	transport *http.Transport
 	httpc     *http.Client
+
+	// instanceLabels are merged into every container, volume and network
+	// this client creates (ratchet.instance=<id>), so each create path
+	// carries the instance label without having to remember it.
+	instanceLabels map[string]string
+}
+
+// withInstanceLabels returns labels plus the client's instance labels (which
+// win), or labels unchanged when there are none.
+func (c *DockerClient) withInstanceLabels(labels map[string]string) map[string]string {
+	if len(c.instanceLabels) == 0 {
+		return labels
+	}
+	out := make(map[string]string, len(labels)+len(c.instanceLabels))
+	for k, v := range labels {
+		out[k] = v
+	}
+	for k, v := range c.instanceLabels {
+		out[k] = v
+	}
+	return out
 }
 
 // NewDockerClient builds a client from a DockerHost value.
@@ -451,9 +472,15 @@ func (c *DockerClient) doJSON(ctx context.Context, method, path string, query ur
 	return resp.StatusCode, nil
 }
 
-// CreateVolume ensures a named volume exists (idempotent on 409 Conflict).
-func (c *DockerClient) CreateVolume(ctx context.Context, name string) error {
-	status, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, map[string]any{"Name": name}, nil)
+// CreateVolume ensures a named volume exists (idempotent on 409 Conflict),
+// creating it with labels plus the instance labels. An existing volume keeps
+// the labels it was created with (engines cannot relabel a volume).
+func (c *DockerClient) CreateVolume(ctx context.Context, name string, labels map[string]string) error {
+	body := map[string]any{"Name": name}
+	if l := c.withInstanceLabels(labels); len(l) > 0 {
+		body["Labels"] = l
+	}
+	status, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, body, nil)
 	if err != nil {
 		if errors.Is(err, ErrConflict) {
 			return nil
@@ -524,7 +551,7 @@ func (c *DockerClient) CreateNetworkWithOptions(ctx context.Context, name, drive
 	body := map[string]any{
 		"Name":   name,
 		"Driver": driver,
-		"Labels": labels,
+		"Labels": c.withInstanceLabels(labels),
 	}
 	if internal {
 		body["Internal"] = true
@@ -806,8 +833,8 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	if len(cfg.Entrypoint) > 0 {
 		body["Entrypoint"] = cfg.Entrypoint
 	}
-	if len(cfg.Labels) > 0 {
-		body["Labels"] = cfg.Labels
+	if l := c.withInstanceLabels(cfg.Labels); len(l) > 0 {
+		body["Labels"] = l
 	}
 	if cfg.User != "" {
 		body["User"] = cfg.User

@@ -93,6 +93,7 @@ type fakeDocker struct {
 	mu sync.Mutex
 
 	volumes         map[string]bool
+	createdLabels   map[string]map[string]string // labels of every create request, keyed "container:NAME", "volume:NAME" or "network:NAME" (kept after removal)
 	networks        map[string]map[string]string
 	networkInternal map[string]bool
 	images          map[string]bool
@@ -242,6 +243,7 @@ type fakeDocker struct {
 func newFakeDocker() *fakeDocker {
 	return &fakeDocker{
 		volumes:         map[string]bool{},
+		createdLabels:   map[string]map[string]string{},
 		networks:        map[string]map[string]string{},
 		networkInternal: map[string]bool{},
 		images:          map[string]bool{"ratchet-sandbox:latest": true},
@@ -388,10 +390,12 @@ func (f *fakeDocker) handleVersion(w http.ResponseWriter, r *http.Request) {
 func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs []string) {
 	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
 		var body struct {
-			Name string `json:"Name"`
+			Name   string            `json:"Name"`
+			Labels map[string]string `json:"Labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
+		f.createdLabels["volume:"+body.Name] = body.Labels
 		if f.volumes[body.Name] {
 			f.mu.Unlock()
 			w.WriteHeader(http.StatusConflict)
@@ -464,6 +468,7 @@ func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs
 			return
 		}
 		f.networks[body.Name] = body.Labels
+		f.createdLabels["network:"+body.Name] = body.Labels
 		f.networkInternal[body.Name] = body.Internal
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
@@ -847,6 +852,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 	}
 	f.containers[name] = c
 	f.byID[id] = c
+	f.createdLabels["container:"+name] = body.Labels
 	w.WriteHeader(http.StatusCreated)
 	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
 }
