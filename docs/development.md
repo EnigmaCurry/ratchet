@@ -54,7 +54,12 @@ still uses or whose name the production stack's database also derives.
 Other instances' and test runs' resources on the same host are left alone. It
 refuses to run against the production Quadlet stack's id or a data directory
 that contains or sits inside prod's, and refuses to wipe `/`, `$HOME` or a
-directory that does not look like a Ratchet data dir.
+directory that does not look like a Ratchet data dir. The dev and production
+stacks share the `ratchet`/`ratchet-phonon` container names, the `ratchet-net`
+network and the `ratchet-phonon-cache` volume: `just podman-dev-clean` never
+removes a container Quadlet manages and keeps that network and volume while
+a production stack is installed, and `just podman-dev` refuses to start while
+the production containers run.
 
 For a **production** rootless-Podman deployment (control plane on `:443` with
 real TLS + FIDO2, managed by systemd Quadlet units), see

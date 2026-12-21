@@ -655,3 +655,106 @@ func TestCleanProdTwinsWhateverProdID(t *testing.T) {
 		})
 	}
 }
+
+// TestCleanKeepsQuadletManagedFixedNames (#137): a ratchet / ratchet-phonon
+// container carrying Quadlet's PODMAN_SYSTEMD_UNIT label is the production
+// stack's and is never removed; with no prod installed the dev network and
+// Phonon cache still go.
+func TestCleanKeepsQuadletManagedFixedNames(t *testing.T) {
+	data := instance(t, "bl137-mine", nil)
+	removed, kept, out, err := runCleanWith(t, cleanRun{
+		resources: []res{
+			{"container", "ratchet", ""}, {"container", "ratchet-phonon", ""},
+			{"network", "ratchet-net", ""}, {"volume", "ratchet-phonon-cache", ""},
+			{"container", "ratchet-pod-a-1", "bl137-mine"},
+		},
+		labels: map[string]string{
+			"ratchet":        "PODMAN_SYSTEMD_UNIT=ratchet.service\n",
+			"ratchet-phonon": "PODMAN_SYSTEMD_UNIT=ratchet-phonon.service\n",
+		},
+		tools: baseTools, dataDir: data, args: []string{"--yes"},
+	})
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if strings.Join(removed, ",") != "container ratchet-pod-a-1,network ratchet-net,volume ratchet-phonon-cache" {
+		t.Errorf("removed %v\n%s", removed, out)
+	}
+	if strings.Join(kept, ",") != "container ratchet,container ratchet-phonon" {
+		t.Errorf("kept %v", kept)
+	}
+	for _, note := range []string{"keeping container ratchet: it is the production stack's (Quadlet unit ratchet.service)", "keeping container ratchet-phonon"} {
+		if !strings.Contains(out, note) {
+			t.Errorf("missing note %q:\n%s", note, out)
+		}
+	}
+}
+
+// TestCleanKeepsProdSharedPiecesWhenInstalled (#137): while a production
+// stack is installed (its Quadlet unit or data dir exists), the ratchet-net
+// network and ratchet-phonon-cache volume it shares are kept even when its
+// containers are down; an unmanaged ratchet container (dev's) still goes.
+func TestCleanKeepsProdSharedPiecesWhenInstalled(t *testing.T) {
+	for _, how := range []string{"quadlet unit", "data dir"} {
+		t.Run(how, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".config/containers/systemd/ratchet.container")
+			content := "[Container]\nVolume=%h/.local/share/ratchet-podman/data:/data\n"
+			if how == "data dir" {
+				path = filepath.Join(home, ".local/share/ratchet-podman/data/instance-id")
+				content = "prod-id\n"
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			data := instance(t, "bl137-mine", nil)
+			removed, kept, out, err := runCleanWith(t, cleanRun{
+				resources: []res{{"container", "ratchet", ""}, {"network", "ratchet-net", ""}, {"volume", "ratchet-phonon-cache", ""}},
+				tools:     baseTools, dataDir: data, home: home, args: []string{"--yes"},
+			})
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if strings.Join(removed, ",") != "container ratchet" || strings.Join(kept, ",") != "network ratchet-net,volume ratchet-phonon-cache" {
+				t.Errorf("removed %v, kept %v\n%s", removed, kept, out)
+			}
+			if !strings.Contains(out, "keeping the ratchet-phonon-cache volume") || !strings.Contains(out, "keeping network ratchet-net") {
+				t.Errorf("missing notes:\n%s", out)
+			}
+			if _, err := os.Stat(data); !os.IsNotExist(err) {
+				t.Errorf("dev data dir survived: %v", err)
+			}
+		})
+	}
+}
+
+// TestDevRefusesBesideQuadletProd (#137): dev.sh refuses, before replacing
+// anything, while a container it would replace belongs to the production
+// Quadlet stack; an unmanaged one does not stop it.
+func TestDevRefusesBesideQuadletProd(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		labels := map[string]string{}
+		if managed {
+			labels["ratchet"] = "PODMAN_SYSTEMD_UNIT=ratchet.service\n"
+		}
+		removed, _, out, err := runCleanWith(t, cleanRun{
+			script:    "dev.sh",
+			resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-socket-proxy", ""}},
+			labels:    labels,
+			tools:     append(baseTools, "id"), dataDir: t.TempDir(),
+		})
+		refused := strings.Contains(out, "belongs to the production Quadlet stack")
+		if managed && (err == nil || !refused) {
+			t.Errorf("managed: not refused: %v\n%s", err, out)
+		}
+		if !managed && refused {
+			t.Errorf("unmanaged: refused:\n%s", out)
+		}
+		if len(removed) != 0 {
+			t.Errorf("managed=%v: removed %v", managed, removed)
+		}
+	}
+}

@@ -50,6 +50,19 @@ EOF
     esac
 done
 
+# The production Quadlet stack uses the same container names. Replacing them
+# (podman rm -f below) would stop prod's control plane, so refuse while a
+# Quadlet-managed one (PODMAN_SYSTEMD_UNIT label) exists: dev and prod cannot
+# run side by side on one rootless podman.
+for name in ratchet ratchet-phonon ratchet-socket-proxy; do
+  unit="$(podman container inspect --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' "$name" 2>/dev/null || true)"
+  if [[ -n "$unit" && "$unit" != "<no value>" ]]; then
+    echo "dev.sh: container $name belongs to the production Quadlet stack ($unit); refusing to replace it." >&2
+    echo "dev.sh: the dev and production stacks share container names; stop production first (systemctl --user stop ratchet.service ratchet-phonon.service ratchet-socket-proxy.service)." >&2
+    exit 1
+  fi
+done
+
 selinux_enabled() {
     if command -v getenforce >/dev/null 2>&1; then
         local mode

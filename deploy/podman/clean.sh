@@ -25,9 +25,12 @@
 # does not look like a Ratchet data dir.
 #
 # The prod Quadlet stack shares the ratchet/ratchet-phonon container names, the
-# ratchet-net network and the ratchet-phonon-cache volume, so a full clean also
-# tears those down if they are running (use `just podman-uninstall` for the
-# prod units themselves; this never touches ~/.local/share/ratchet-podman).
+# ratchet-net network and the ratchet-phonon-cache volume. A fixed-name
+# container that Quadlet manages (it carries the PODMAN_SYSTEMD_UNIT label) is
+# never removed, and when a prod stack is installed (its data dir or Quadlet
+# units exist) the ratchet-net network and the Phonon model cache are kept
+# too; use `just podman-uninstall` for the prod units themselves. This never
+# touches ~/.local/share/ratchet-podman.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -51,7 +54,10 @@ Usage: deploy/podman/clean.sh [--keep-data] [--yes]
 
 Tear down the `just podman-dev` stack: the ratchet / ratchet-phonon
 containers, the ratchet-net network, and this instance's Pod containers
-(ratchet-pod/-fw/-crypt/-du) and per-Pod networks.
+(ratchet-pod/-fw/-crypt/-du) and per-Pod networks. A ratchet / ratchet-phonon
+container managed by the production Quadlet stack is never removed, and while
+a production stack is installed the ratchet-net network and the
+ratchet-phonon-cache volume are kept.
 
   --keep-data   keep the instance data (.ratchet-data-podman/), the Phonon
                 model cache (ratchet-phonon-cache) and this instance's Pod
@@ -174,11 +180,29 @@ for prod_real in "${prod_reals[@]}"; do
 done
 pr_select "$INSTANCE_ID" "$DB_PATH"
 
-# The fixed-name stack pieces, as before.
+# The fixed-name stack pieces, which the prod Quadlet stack uses too: never a
+# container Quadlet manages, and not prod's network while prod is installed.
+QUADLET_DIR="$(dirname "$QUADLET_UNIT")"
+PROD_INSTALLED="false"
+if [[ ${#prod_reals[@]} -gt 0 || -e "$QUADLET_UNIT" || -e "$QUADLET_DIR/ratchet-phonon.container" || -e "$QUADLET_DIR/ratchet.network" ]]; then
+    PROD_INSTALLED="true"
+fi
 for name in ratchet ratchet-phonon; do
-    if pr_exists container "$name"; then PR_CTRS+=("$name"); fi
+    pr_exists container "$name" || continue
+    unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)"
+    if [[ -n "$unit" ]]; then
+        echo "  keeping container $name: it is the production stack's (Quadlet unit $unit)"
+    else
+        PR_CTRS+=("$name")
+    fi
 done
-if pr_exists network "$NET"; then PR_NETS+=("$NET"); fi
+if pr_exists network "$NET"; then
+    if [[ "$PROD_INSTALLED" == "true" && "$NET" == "ratchet-net" ]]; then
+        echo "  keeping network $NET: the production Quadlet stack uses it"
+    else
+        PR_NETS+=("$NET")
+    fi
+fi
 
 # An unlabelled volume still used by a container this run does not remove
 # belongs to someone else (only matters when volumes are removed).
@@ -212,9 +236,15 @@ else
         podman volume rm "${vols[@]}" >/dev/null
         echo "  removed volumes: ${vols[*]}"
     fi
-    podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
-    rm -rf "$DATA_DIR"
-    echo "  removed: $PHONON_VOLUME volume, $DATA_DIR"
+    if [[ "$PROD_INSTALLED" == "true" ]]; then
+        echo "  keeping the $PHONON_VOLUME volume: the production Quadlet stack uses it"
+        rm -rf "$DATA_DIR"
+        echo "  removed: $DATA_DIR"
+    else
+        podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
+        rm -rf "$DATA_DIR"
+        echo "  removed: $PHONON_VOLUME volume, $DATA_DIR"
+    fi
 fi
 
 echo "==> Done. Run 'just podman-dev' to start fresh."
