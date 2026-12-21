@@ -731,6 +731,15 @@ func TestWSClientHTTPError403(t *testing.T) {
 		t.Error("403 should not parse as pod_locked")
 	}
 	_ = <-srv.done
+
+	withJSON := &HTTPError{
+		StatusCode: 403,
+		Status:     "403 Forbidden",
+		Body:       []byte(`{"error":"SSH access is not enabled for this Pod. Enable it in Pod Settings.","code":"ssh_disabled"}`),
+	}
+	if got := withJSON.Error(); !strings.Contains(got, "SSH access is not enabled for this Pod") {
+		t.Errorf("HTTPError.Error() did not surface JSON error message: %q", got)
+	}
 }
 
 func TestWSWriteChunking(t *testing.T) {

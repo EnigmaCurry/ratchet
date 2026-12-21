@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -53,6 +54,14 @@ type HTTPError struct {
 }
 
 func (e *HTTPError) Error() string {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if len(e.Body) > 0 && json.Unmarshal(e.Body, &payload) == nil {
+		if msg := strings.TrimSpace(payload.Error); msg != "" {
+			return fmt.Sprintf("websocket: server returned HTTP %d %s: %s", e.StatusCode, e.Status, msg)
+		}
+	}
 	return fmt.Sprintf("websocket: server returned HTTP %d %s", e.StatusCode, e.Status)
 }
 
