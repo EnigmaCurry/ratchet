@@ -56,16 +56,10 @@ func (e *Engine) notifyToolPush(ctx context.Context, pod model.Pod, bot model.Bo
 			SpokenText: spoken, TTSVoice: voice, TriggerEventType: eventType,
 		})
 	case model.EventBashApprovalPrompt:
+		// Never include command text in push notifications: push bodies traverse
+		// external relays, persist in push_devices.latest_event_json, and render
+		// on device lock screens.
 		body := "Command approval required."
-		if tc.approvalOut != nil {
-			cmd := strings.TrimSpace(tc.approvalOut.Command)
-			if len(cmd) > 120 {
-				cmd = cmd[:120] + "…"
-			}
-			if cmd != "" {
-				body = "Approve command: " + cmd
-			}
-		}
 		spoken, voice := spokenFor("A bot is waiting for command approval.")
 		e.notifyPush(ctx, pod, bot, model.PushEvent{
 			Kind: "approval", MessageSeq: savedTool.Seq, Body: body,

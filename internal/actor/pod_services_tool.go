@@ -45,13 +45,49 @@ mode = "iframe"                   # iframe | chrome
 
 Then call pod_services action=reload.`
 
-func (e *Engine) toolPodServices(tc toolCtx, args map[string]any) (string, error) {
+func (e *Engine) toolPodServices(tc *toolCtx, args map[string]any) (string, error) {
 	mgr, ok := e.deps.Sandbox.(actorPodServices)
 	if !ok {
 		return "", errors.New("pod services are not supported by this sandbox")
 	}
 	action := strArg(args, "action")
 	name := strings.TrimSpace(strArg(args, "name"))
+
+	// In mode "all", gate pod_services actions that start/reload/restart service
+	// commands declared in /workspace/etc/services.toml using the same approval
+	// machinery as bash/monitor (prevents write_file(services.toml)+pod_services
+	// from executing commands without approval in mode "all").
+	if action == "reload" || action == "start" || action == "restart" {
+		if (action == "start" || action == "restart") && name == "" {
+			return "", fmt.Errorf("name is required for %s", action)
+		}
+		pod := tc.pod
+		if e.deps.Store != nil {
+			if fresh, ferr := e.deps.Store.GetPod(tc.ctx, tc.pod.ID); ferr == nil {
+				pod = fresh
+			}
+		}
+		if pod.BashApprovalPolicy != nil && pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeAll {
+			cmdDesc := "pod_services " + action
+			if name != "" {
+				cmdDesc += " " + name
+			}
+			promptJSON, gated, gerr := e.checkBashApprovalGate(tc, model.BashApprovalPayload{
+				Tool:          model.BashApprovalToolPodServices,
+				Command:       cmdDesc,
+				Cwd:           "/workspace",
+				ServiceAction: action,
+				ServiceName:   name,
+			})
+			if gerr != nil {
+				return "", gerr
+			}
+			if gated {
+				return promptJSON, nil
+			}
+		}
+	}
+
 	var (
 		st  podsvc.Status
 		err error

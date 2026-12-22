@@ -610,16 +610,19 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		// the actor. MailboxAdmitting hides the row from ClaimNextMailbox /
 		// DrainPendingMailbox until AppendMessage has committed.
 		admitPayload, _ := json.Marshal(inboxPayload{
-			Content:         content,
-			Sender:          spec.sender,
-			SenderBotID:     spec.senderBotID,
-			SenderPodID:     spec.senderPodID,
-			SenderPodSlug:   spec.senderPodSlug,
-			SenderTaskID:    spec.task,
-			Origin:          spec.origin,
-			Authority:       spec.authority,
-			Privileged:      spec.privileged,
-			AlreadyAppended: true,
+			Content:          content,
+			Sender:           spec.sender,
+			SenderBotID:      spec.senderBotID,
+			SenderPodID:      spec.senderPodID,
+			SenderPodSlug:    spec.senderPodSlug,
+			SenderTaskID:     spec.task,
+			Origin:           spec.origin,
+			Authority:        spec.authority,
+			Privileged:       spec.privileged,
+			AlreadyAppended:  true,
+			NonHumanResponse: spec.nonHumanResponse,
+			OriginNonHuman:   spec.originNonHuman,
+			OriginRequester:  spec.originRequester,
 		})
 		mb := model.MailboxEvent{
 			BotID:       bot.ID,
@@ -697,17 +700,20 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 
 	payload, _ := json.Marshal(inboxPayload{
-		Content:         content,
-		Sender:          spec.sender,
-		SenderBotID:     spec.senderBotID,
-		SenderPodID:     spec.senderPodID,
-		SenderPodSlug:   spec.senderPodSlug,
-		SenderTaskID:    spec.task,
-		Origin:          spec.origin,
-		Authority:       spec.authority,
-		Privileged:      spec.privileged,
-		AlreadyAppended: true,
-		MessageSeq:      saved.Seq,
+		Content:          content,
+		Sender:           spec.sender,
+		SenderBotID:      spec.senderBotID,
+		SenderPodID:      spec.senderPodID,
+		SenderPodSlug:    spec.senderPodSlug,
+		SenderTaskID:     spec.task,
+		Origin:           spec.origin,
+		Authority:        spec.authority,
+		Privileged:       spec.privileged,
+		AlreadyAppended:  true,
+		MessageSeq:       saved.Seq,
+		NonHumanResponse: spec.nonHumanResponse,
+		OriginNonHuman:   spec.originNonHuman,
+		OriginRequester:  spec.originRequester,
 	})
 	mb := model.MailboxEvent{
 		BotID:       bot.ID,
@@ -873,8 +879,11 @@ func (e *Engine) SendUserMessageFrom(ctx context.Context, botID, sender, content
 }
 
 // SubmitInterviewReply records the user's answers to a pending InterviewPrompt
-// and delivers them back to the bot as an interview_response wakeup on a fresh
-// chain, then wakes the bot.
+// and delivers them back to the bot as an interview_response wakeup. If the
+// user skipped (no real content) OR the originating interview prompt was asked
+// during a non-human turn, the original hop count, chain ID, peer requester,
+// and non-human taint are preserved so skipping/answering cannot launder a
+// webhook/timer/bot turn into an ungated human-started turn or reset hops.
 func (e *Engine) SubmitInterviewReply(ctx context.Context, botID, sender string, req model.InterviewReplyRequest) (model.Message, error) {
 	bot, err := e.deps.Store.GetBot(ctx, botID)
 	if err != nil {
@@ -887,16 +896,78 @@ func (e *Engine) SubmitInterviewReply(ctx context.Context, botID, sender string,
 	if e.isPodLocked(pod) {
 		return model.Message{}, model.ErrPodLocked
 	}
+
+	prompt := e.findInterviewPrompt(ctx, bot.ID, req.InterviewID)
+	hasContent := interviewReplyHasContent(req)
+	nonHumanResp := !hasContent
+	originNonHuman := prompt != nil && prompt.OriginNonHuman
+
+	hopCount := 0
+	chainID := newChainID()
+	var originRequester *model.BashApprovalRequester
+	if prompt != nil && (nonHumanResp || originNonHuman) {
+		hopCount = prompt.OriginHop
+		if strings.TrimSpace(prompt.OriginChainID) != "" {
+			chainID = prompt.OriginChainID
+		}
+		originRequester = prompt.OriginRequester
+	}
+
 	content := formatInterviewReplyMarkdown(req)
 	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
-		eventType:   model.EventInterviewResponse,
-		content:     content,
-		sender:      sender,
-		interviewID: req.InterviewID,
-		hopCount:    0,
-		chainID:     newChainID(),
+		eventType:        model.EventInterviewResponse,
+		content:          content,
+		sender:           sender,
+		interviewID:      req.InterviewID,
+		hopCount:         hopCount,
+		chainID:          chainID,
+		nonHumanResponse: nonHumanResp,
+		originNonHuman:   originNonHuman,
+		originRequester:  originRequester,
 	})
 	return msg, err
+}
+
+func (e *Engine) findInterviewPrompt(ctx context.Context, botID, interviewID string) *model.InterviewPrompt {
+	msgs, err := e.deps.Store.ListMessagesAfterSeq(ctx, botID, 0)
+	if err != nil {
+		return nil
+	}
+	var latest *model.InterviewPrompt
+	wantID := strings.TrimSpace(interviewID)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].EventType != model.EventInterviewPrompt {
+			continue
+		}
+		var p model.InterviewPrompt
+		if err := json.Unmarshal([]byte(msgs[i].Content), &p); err != nil {
+			continue
+		}
+		if latest == nil {
+			cp := p
+			latest = &cp
+		}
+		if wantID != "" && p.ID == wantID {
+			cp := p
+			return &cp
+		}
+	}
+	return latest
+}
+
+func interviewReplyHasContent(req model.InterviewReplyRequest) bool {
+	if req.Skipped {
+		return false
+	}
+	for _, a := range req.Answers {
+		if a.Skipped {
+			continue
+		}
+		if len(a.Selected) > 0 || strings.TrimSpace(a.Other) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // formatInterviewReplyMarkdown renders clean readable Markdown for the body of
@@ -1406,21 +1477,24 @@ func renderWebhookPrompt(template, rawBody string) string {
 
 // deliverSpec describes one inbound event for the single deliver path.
 type deliverSpec struct {
-	eventType     string
-	content       string
-	sender        string
-	senderBotID   string
-	senderPodID   string
-	senderPodSlug string
-	requestID     string
-	origin        string
-	authority     string
-	privileged    bool
-	hopCount      int
-	chainID       string
-	interviewID   string
-	secretID      string
-	task          string
+	eventType        string
+	content          string
+	sender           string
+	senderBotID      string
+	senderPodID      string
+	senderPodSlug    string
+	requestID        string
+	origin           string
+	authority        string
+	privileged       bool
+	hopCount         int
+	chainID          string
+	interviewID      string
+	secretID         string
+	task             string
+	nonHumanResponse bool
+	originNonHuman   bool
+	originRequester  *model.BashApprovalRequester
 }
 
 // inboxPayload is the JSON body of a mailbox event's Payload.
@@ -1440,4 +1514,7 @@ type inboxPayload struct {
 	ApprovalDecision   string                        `json:"approval_decision,omitempty"`
 	ApprovalWakeSource *model.BashApprovalWakeSource `json:"approval_wake_source,omitempty"`
 	ApprovalRequester  *model.BashApprovalRequester  `json:"approval_requester,omitempty"`
+	NonHumanResponse   bool                          `json:"non_human_response,omitempty"`
+	OriginNonHuman     bool                          `json:"origin_non_human,omitempty"`
+	OriginRequester    *model.BashApprovalRequester  `json:"origin_requester,omitempty"`
 }

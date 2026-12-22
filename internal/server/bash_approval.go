@@ -18,6 +18,7 @@ type bashApprovalActor interface {
 	ResolveBashApproval(ctx context.Context, botID, approvalID, who string, req model.BashApprovalActionRequest, isPodOwner bool) (model.BashApprovalActionResponse, error)
 	SweepPodExpiredApprovals(ctx context.Context, podID string) int
 	CancelBotBashApprovals(ctx context.Context, botID, cancelledBy string) int
+	CancelApprovedBashApprovalsForPod(ctx context.Context, podID, cancelledBy string) int
 }
 
 var _ bashApprovalActor = (*actor.Engine)(nil)

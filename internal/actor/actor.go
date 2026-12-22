@@ -180,6 +180,12 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.recoverStrandedForClaimedBot(ctx, botID)
 		}
 
+		// Sweep any overdue pending approval for this bot synchronously before
+		// checking the hold or claiming the next mailbox event so an expired
+		// row records its timeline expiry and never blocks a subsequent turn
+		// with ErrBashApprovalAlreadyOpen.
+		e.sweepExpiredApprovalsForBot(ctx, botID)
+
 		// Hold non-approval mailbox wakes queued while a bash approval is
 		// pending for this bot so a second wake never executes the pending
 		// command, bypasses the gate, creates a second pending approval, or
@@ -2084,6 +2090,30 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 		return
 	}
 	if isHumanUserEvent(ev.EventType) {
+		p := parseInboxPayload(ev.Payload)
+		// Interview Skip, Secret Cancel, or a response to a prompt originated
+		// in a non-human turn must never launder the turn into human-started or
+		// reset hop count / peer requester / chain ID.
+		if p.NonHumanResponse || p.OriginNonHuman {
+			if !state.userOwned {
+				if p.OriginRequester != nil && p.OriginRequester.BotID != "" {
+					state.requester = taskRequester{
+						botID:   p.OriginRequester.BotID,
+						podID:   p.OriginRequester.PodID,
+						chainID: p.OriginRequester.ChainID,
+						hop:     p.OriginRequester.Hop,
+						taskID:  p.OriginRequester.TaskID,
+					}
+				}
+				if ev.ChainID != "" {
+					state.chainID = ev.ChainID
+				}
+				if ev.HopCount > state.hop {
+					state.hop = ev.HopCount
+				}
+			}
+			return
+		}
 		if state.requester.botID != "" && state.chainID != "" {
 			state.clearedPeerChain = state.chainID
 		}

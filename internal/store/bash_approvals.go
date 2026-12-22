@@ -329,16 +329,39 @@ func (s *SQLiteStore) CreateBashApproval(ctx context.Context, apr model.BashAppr
 		expiresAtNanos = toNanos(*apr.ExpiresAt)
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.BashApproval{}, err
+	}
+	defer tx.Rollback()
+
+	// Expire any overdue pending row for this bot inside the same transaction
+	// so an expired row awaiting the background sweeper can never block a new
+	// approval with ErrBashApprovalAlreadyOpen.
+	nowNanos := toNanos(apr.CreatedAt)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE bash_approvals
+		 SET status = ?, decided_by = 'system:timeout', decided_at = ?
+		 WHERE bot_id = ? AND status = ? AND expires_at > 0 AND expires_at <= ?`,
+		model.BashApprovalStatusExpired, nowNanos,
+		apr.BotID, model.BashApprovalStatusPending, nowNanos,
+	); err != nil {
+		return model.BashApproval{}, err
+	}
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO bash_approvals (`+bashApprovalColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		apr.ID, apr.PodID, apr.BotID, apr.ToolCallID, apr.Status,
 		apr.CommandSHA256, payloadRaw, apr.DecidedBy,
-		decidedAtNanos, expiresAtNanos, toNanos(apr.CreatedAt),
+		decidedAtNanos, expiresAtNanos, nowNanos,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return model.BashApproval{}, model.ErrBashApprovalAlreadyOpen
 		}
+		return model.BashApproval{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return model.BashApproval{}, err
 	}
 	return apr, nil
@@ -806,6 +829,25 @@ func (s *SQLiteStore) CancelPendingBashApprovalsForExactBot(ctx context.Context,
 		model.BashApprovalStatusCancelled, cancelledBy, toNanos(now),
 		botID,
 		model.BashApprovalStatusPending, model.BashApprovalStatusApproved,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// CancelApprovedBashApprovalsByPod cancels approvals in status='approved'
+// (approved-not-yet-run) for podID when an encrypted Pod is locked or
+// auto-locked so stale approvals never execute automatically on a future
+// unlock. Pending rows remain intact (sealed) across lock/unlock. Lock-safe.
+func (s *SQLiteStore) CancelApprovedBashApprovalsByPod(ctx context.Context, podID, cancelledBy string, now time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE bash_approvals
+		 SET status = ?, decided_by = ?, decided_at = ?
+		 WHERE pod_id = ? AND status = ?`,
+		model.BashApprovalStatusCancelled, cancelledBy, toNanos(now),
+		podID, model.BashApprovalStatusApproved,
 	)
 	if err != nil {
 		return 0, err

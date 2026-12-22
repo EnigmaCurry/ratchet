@@ -303,7 +303,7 @@ func (e *Engine) toolRequestSecretFile(tc *toolCtx, args map[string]any) (string
 		return "", fmt.Errorf("path %s is not writable by sandbox user", cleanPath)
 	}
 
-	tc.secretOut = &model.SecretPrompt{
+	prompt := &model.SecretPrompt{
 		ID:              "sec-" + uuid.NewString()[:8],
 		Kind:            "file",
 		Name:            name,
@@ -312,7 +312,20 @@ func (e *Engine) toolRequestSecretFile(tc *toolCtx, args map[string]any) (string
 		Overwrite:       overwrite,
 		TrailingNewline: trailingNewline,
 		FileExists:      info.Exists,
+		OriginNonHuman:  !tc.wakeSource.HumanStarted,
+		OriginHop:       tc.hop,
+		OriginChainID:   tc.chainID,
 	}
+	if tc.requester.botID != "" {
+		prompt.OriginRequester = &model.BashApprovalRequester{
+			BotID:   tc.requester.botID,
+			PodID:   tc.requester.podID,
+			ChainID: tc.requester.chainID,
+			Hop:     tc.requester.hop,
+			TaskID:  tc.requester.taskID,
+		}
+	}
+	tc.secretOut = prompt
 	b, err := json.Marshal(tc.secretOut)
 	if err != nil {
 		return "", err
@@ -382,17 +395,30 @@ func (e *Engine) toolRequestSecretEnv(tc *toolCtx, args map[string]any) (string,
 		}
 	}
 
-	tc.secretOut = &model.SecretPrompt{
-		ID:          "sec-" + uuid.NewString()[:8],
-		Kind:        "env",
-		Name:        displayName,
-		Description: desc,
-		Path:        cleanPath,
-		VarName:     varName,
-		Overwrite:   overwrite,
-		FileExists:  info.Exists,
-		VarExists:   varExists,
+	prompt := &model.SecretPrompt{
+		ID:             "sec-" + uuid.NewString()[:8],
+		Kind:           "env",
+		Name:           displayName,
+		Description:    desc,
+		Path:           cleanPath,
+		VarName:        varName,
+		Overwrite:      overwrite,
+		FileExists:     info.Exists,
+		VarExists:      varExists,
+		OriginNonHuman: !tc.wakeSource.HumanStarted,
+		OriginHop:      tc.hop,
+		OriginChainID:  tc.chainID,
 	}
+	if tc.requester.botID != "" {
+		prompt.OriginRequester = &model.BashApprovalRequester{
+			BotID:   tc.requester.botID,
+			PodID:   tc.requester.podID,
+			ChainID: tc.requester.chainID,
+			Hop:     tc.requester.hop,
+			TaskID:  tc.requester.taskID,
+		}
+	}
+	tc.secretOut = prompt
 	b, err := json.Marshal(tc.secretOut)
 	if err != nil {
 		return "", err
@@ -492,7 +518,7 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 
 	if req.Cancelled {
 		content := fmt.Sprintf("User declined secret request %q for `%s`.", prompt.Name, prompt.Path)
-		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt.ID, content)
+		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt, content, true)
 	}
 
 	if req.Value == "" {
@@ -539,7 +565,7 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 		}
 		e.publishWorkspaceChanged(pod, bot.ID, []string{prompt.Path}, "secret_write")
 		content := fmt.Sprintf("Secret %q saved to `%s` (%d bytes, mode 0600). Do not read or print the raw secret value; invoke commands that consume `%s` directly.", prompt.Name, prompt.Path, writtenLen, prompt.Path)
-		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt.ID, content)
+		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt, content, false)
 
 	case "env":
 		var merged []byte
@@ -583,21 +609,42 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 		}
 		e.publishWorkspaceChanged(pod, bot.ID, []string{prompt.Path}, "secret_write")
 		content := fmt.Sprintf("Secret variable `%s` (%s) saved in `%s` (value length: %d chars, mode 0600). Do not read or print the raw secret value; load or pass `%s` directly to commands.", prompt.VarName, prompt.Name, prompt.Path, valueLen, prompt.Path)
-		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt.ID, content)
+		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt, content, false)
 
 	default:
 		return model.Message{}, fmt.Errorf("unknown secret kind %q", prompt.Kind)
 	}
 }
 
-func (e *Engine) deliverSecretResponse(ctx context.Context, pod model.Pod, bot model.Bot, sender, secretID, content string) (model.Message, error) {
+func (e *Engine) deliverSecretResponse(ctx context.Context, pod model.Pod, bot model.Bot, sender string, prompt *model.SecretPrompt, content string, cancelled bool) (model.Message, error) {
+	hopCount := 0
+	chainID := newChainID()
+	originNonHuman := false
+	var originRequester *model.BashApprovalRequester
+	if prompt != nil {
+		originNonHuman = prompt.OriginNonHuman
+		if cancelled || originNonHuman {
+			hopCount = prompt.OriginHop
+			if strings.TrimSpace(prompt.OriginChainID) != "" {
+				chainID = prompt.OriginChainID
+			}
+			originRequester = prompt.OriginRequester
+		}
+	}
+	secretID := ""
+	if prompt != nil {
+		secretID = prompt.ID
+	}
 	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
-		eventType: model.EventSecretResponse,
-		content:   content,
-		sender:    sender,
-		secretID:  secretID,
-		hopCount:  0,
-		chainID:   newChainID(),
+		eventType:        model.EventSecretResponse,
+		content:          content,
+		sender:           sender,
+		secretID:         secretID,
+		hopCount:         hopCount,
+		chainID:          chainID,
+		nonHumanResponse: cancelled,
+		originNonHuman:   originNonHuman,
+		originRequester:  originRequester,
 	})
 	return msg, err
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 )
 
 // ErrBashApprovalOwnerRequired is returned when a non-owner attempts to use
@@ -129,6 +130,42 @@ func (e *Engine) updateWakeSource(state *turnEventContext, pod model.Pod, ev *mo
 	}
 
 	if isHumanUserEvent(ev.EventType) {
+		// Interview Skip, Secret Cancel, or a response to a prompt that began
+		// in a non-human turn stays non-human-tainted (mixed is sticky-false)
+		// and preserves the originating hop count.
+		if p.NonHumanResponse || p.OriginNonHuman {
+			label := ev.EventType
+			switch {
+			case p.NonHumanResponse && ev.EventType == model.EventInterviewResponse:
+				label = "interview skipped"
+			case p.NonHumanResponse && ev.EventType == model.EventSecretResponse:
+				label = "secret declined"
+			case p.OriginNonHuman:
+				label = mixedWakeLabel("non-human", formatHumanWakeLabel(p.Sender, p.Origin))
+			}
+			nonHuman := model.BashApprovalWakeSource{
+				EventType:    ev.EventType,
+				Sender:       p.Sender,
+				Origin:       p.Origin,
+				Hop:          ev.HopCount,
+				MaxHops:      e.maxHops(),
+				HumanStarted: false,
+				Mixed:        p.OriginNonHuman && !p.NonHumanResponse,
+				Label:        label,
+			}
+			state.nonHumanTainted = true
+			if !state.wakeInitialized {
+				state.wakeInitialized = true
+				state.wakeSource = nonHuman
+				return
+			}
+			if state.hasHumanWake {
+				nonHuman.Mixed = true
+				nonHuman.Label = mixedWakeLabel(state.wakeSource.Label, nonHuman.Label)
+			}
+			state.wakeSource = nonHuman
+			return
+		}
 		humanLabel := formatHumanWakeLabel(p.Sender, p.Origin)
 		state.hasHumanWake = true
 		if !state.wakeInitialized {
@@ -296,6 +333,11 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		return "", false, fmt.Errorf("approval gate is enabled but store does not support bash approvals")
 	}
 
+	// Synchronously expire any overdue pending row for this bot before creating
+	// a new approval so its timeline decision is recorded and it never blocks
+	// CreateBashApproval with ErrBashApprovalAlreadyOpen.
+	e.sweepExpiredApprovalsForBot(tc.ctx, tc.bot.ID)
+
 	now := e.now()
 	var expiresAt *time.Time
 	if h := policy.EffectiveTimeoutHours(); h > 0 {
@@ -311,6 +353,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 	payload.OpaqueReason = dec.OpaqueReason
 	payload.TriggerCommands = dec.TriggerCommands
 	payload.SuggestedAllowPattern = dec.SuggestedAllowPattern
+	payload.AllowPatternExactOnly = dec.AllowPatternExactOnly
 	payload.CanAlwaysAllow = dec.CanAlwaysAllow
 	payload.WakeSource = tc.wakeSource
 	payload.ChainID = tc.chainID
@@ -424,8 +467,8 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		if alwaysPattern == "" {
 			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: pattern is required", ErrBashApprovalPolicyInvalid)
 		}
-		if _, verr := bashgate.InsertAllowRule(*pod.BashApprovalPolicy, alwaysPattern, existing.Payload.MatchedRuleIndex, "Added via Approve and always allow"); verr != nil {
-			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: %v", ErrBashApprovalPolicyInvalid, verr)
+		if _, verr := e.planAlwaysAllowInsertion(ctx, *pod.BashApprovalPolicy, existing.Payload, alwaysPattern); verr != nil {
+			return model.BashApprovalActionResponse{}, verr
 		}
 	}
 
@@ -436,10 +479,12 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 
 	var updatedPolicy *model.PodBashApprovalPolicy
 	if req.AlwaysAllow && alwaysPattern != "" {
-		// Re-fetch fresh policy so concurrent unrelated policy edits are preserved.
+		// Re-fetch fresh policy and re-evaluate against the current rules so a
+		// concurrent edit/reorder while the approval was pending inserts at the
+		// live matching rule index rather than a stale one.
 		freshPod, ferr := e.deps.Store.GetPod(ctx, pod.ID)
 		if ferr == nil && freshPod.BashApprovalPolicy != nil && freshPod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeRules {
-			if nextPol, ierr := bashgate.InsertAllowRule(*freshPod.BashApprovalPolicy, alwaysPattern, approved.Payload.MatchedRuleIndex, "Added via Approve and always allow"); ierr == nil {
+			if nextPol, ierr := e.planAlwaysAllowInsertion(ctx, *freshPod.BashApprovalPolicy, approved.Payload, alwaysPattern); ierr == nil {
 				if savedPod, uerr := aprStore.UpdatePodBashApprovalPolicy(ctx, pod.ID, &nextPol); uerr == nil {
 					updatedPolicy = savedPod.BashApprovalPolicy
 					e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: savedPod})
@@ -634,9 +679,12 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 
 		var output string
 		var runErr error
-		if toolLabel == model.BashApprovalToolMonitor {
+		switch toolLabel {
+		case model.BashApprovalToolMonitor:
 			output, runErr = e.executeApprovedMonitor(turnCtx, freshPod, bot, apr.Payload)
-		} else {
+		case model.BashApprovalToolPodServices:
+			output, runErr = e.executeApprovedPodServices(turnCtx, freshPod, apr.Payload)
+		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
 		_ = aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
@@ -735,6 +783,80 @@ func (e *Engine) executeApprovedMonitor(turnCtx context.Context, pod model.Pod, 
 	return string(res), nil
 }
 
+func (e *Engine) executeApprovedPodServices(turnCtx context.Context, pod model.Pod, p model.BashApprovalPayload) (string, error) {
+	mgr, ok := e.deps.Sandbox.(actorPodServices)
+	if !ok {
+		return "", errors.New("pod services are not supported by this sandbox")
+	}
+	var (
+		st  podsvc.Status
+		err error
+	)
+	switch p.ServiceAction {
+	case "reload":
+		st, err = mgr.ReloadPodServices(turnCtx, pod)
+	case "start", "restart":
+		st, err = mgr.PodServiceAction(turnCtx, pod, p.ServiceName, p.ServiceAction)
+	default:
+		return "", fmt.Errorf("unsupported approved pod_services action %q", p.ServiceAction)
+	}
+	text := formatPodServices(st)
+	if err != nil {
+		if st.PodID == "" {
+			return "", err
+		}
+		return "", fmt.Errorf("%v\n\n%s", err, text)
+	}
+	return text, nil
+}
+
+// planAlwaysAllowInsertion re-evaluates payload.Command against the live policy
+// before inserting alwaysPattern, enforcing exact-match-only on destructive
+// preset matches and refusing stale/ineffective insertions cleanly.
+func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodBashApprovalPolicy, payload model.BashApprovalPayload, alwaysPattern string) (model.PodBashApprovalPolicy, error) {
+	if policy.EffectiveMode() != model.BashApprovalModeRules {
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: always-allow is only available in rules mode", ErrBashApprovalPolicyInvalid)
+	}
+	evalReq := bashgate.EvalRequest{
+		Command:      payload.Command,
+		Cwd:          payload.Cwd,
+		Tool:         payload.Tool,
+		Background:   payload.Background,
+		HumanStarted: payload.WakeSource.HumanStarted,
+		Policy:       policy,
+	}
+	liveDec, err := e.bashGate().Evaluate(ctx, evalReq)
+	if err != nil {
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: failed to evaluate current policy: %v", ErrBashApprovalPolicyInvalid, err)
+	}
+	if liveDec.Opaque {
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: opaque commands cannot be auto-allowed by rule", ErrBashApprovalPolicyInvalid)
+	}
+	if payload.AllowPatternExactOnly || liveDec.AllowPatternExactOnly {
+		exact := strings.TrimSpace(payload.SuggestedAllowPattern)
+		if exact == "" {
+			exact = strings.TrimSpace(liveDec.SuggestedAllowPattern)
+		}
+		if exact == "" || alwaysPattern != exact {
+			return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: commands matched by a destructive rule only allow exact-match (%q)", ErrBashApprovalPolicyInvalid, exact)
+		}
+	}
+	if liveDec.Action == bashgate.ActionAllow {
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: Pod policy changed while pending and already allows this command; approve without adding a rule", ErrBashApprovalPolicyInvalid)
+	}
+	nextPol, ierr := bashgate.InsertAllowRule(policy, alwaysPattern, liveDec.MatchedRuleIndex, "Added via Approve and always allow")
+	if ierr != nil {
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: %v", ErrBashApprovalPolicyInvalid, ierr)
+	}
+	verifyReq := evalReq
+	verifyReq.Policy = nextPol
+	afterDec, err := e.bashGate().Evaluate(ctx, verifyReq)
+	if err != nil || afterDec.Action != bashgate.ActionAllow {
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: pattern %q does not allow this command under the current policy", ErrBashApprovalPolicyInvalid, alwaysPattern)
+	}
+	return nextPol, nil
+}
+
 // approvalExpiryLoop periodically sweeps expired pending approvals.
 func (e *Engine) approvalExpiryLoop(ctx context.Context) {
 	defer e.wg.Done()
@@ -766,7 +888,22 @@ func (e *Engine) SweepPodExpiredApprovals(ctx context.Context, podID string) int
 	return e.sweepExpiredApprovalsForPod(ctx, podID)
 }
 
+func (e *Engine) sweepExpiredApprovalsForBot(ctx context.Context, botID string) int {
+	if strings.TrimSpace(botID) == "" || e.deps.Store == nil {
+		return 0
+	}
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return 0
+	}
+	return e.sweepExpiredApprovalsFiltered(ctx, bot.PodID, botID)
+}
+
 func (e *Engine) sweepExpiredApprovalsForPod(ctx context.Context, podID string) int {
+	return e.sweepExpiredApprovalsFiltered(ctx, podID, "")
+}
+
+func (e *Engine) sweepExpiredApprovalsFiltered(ctx context.Context, podID, botID string) int {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
 		return 0
@@ -782,6 +919,9 @@ func (e *Engine) sweepExpiredApprovalsForPod(ctx context.Context, podID string) 
 
 	expiredCount := 0
 	for _, ref := range refs {
+		if botID != "" && ref.BotID != botID {
+			continue
+		}
 		pod, perr := e.deps.Store.GetPod(ctx, ref.PodID)
 		if perr != nil || e.isPodLocked(pod) {
 			// Locked encrypted Pod: defer decision timeline & wake until unlock.
@@ -868,6 +1008,22 @@ func (e *Engine) CancelBotBashApprovals(ctx context.Context, botID, cancelledBy 
 		if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil && b.State == model.BotStateWaitingInput {
 			e.setState(ctx, b.PodID, b.ID, model.BotStateSleeping, "")
 		}
+	}
+	return n
+}
+
+// CancelApprovedBashApprovalsForPod cancels approvals in status='approved'
+// (approved-not-yet-run) for podID when an encrypted Pod is locked or
+// auto-locked so stale approvals are never executed on a future unlock.
+// Pending approvals stay pending (sealed).
+func (e *Engine) CancelApprovedBashApprovalsForPod(ctx context.Context, podID, cancelledBy string) int {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil || strings.TrimSpace(podID) == "" {
+		return 0
+	}
+	n, err := aprStore.CancelApprovedBashApprovalsByPod(ctx, podID, cancelledBy, e.now())
+	if err != nil {
+		return 0
 	}
 	return n
 }

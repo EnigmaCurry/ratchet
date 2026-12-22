@@ -335,9 +335,13 @@ type InstallSkillRequest struct {
 // InterviewPrompt is stored as the JSON Content of an EventInterviewPrompt
 // (role="tool") message when a bot calls ask_questions / interview.
 type InterviewPrompt struct {
-	ID        string              `json:"id"`
-	Title     string              `json:"title,omitempty"`
-	Questions []InterviewQuestion `json:"questions"`
+	ID              string                 `json:"id"`
+	Title           string                 `json:"title,omitempty"`
+	Questions       []InterviewQuestion    `json:"questions"`
+	OriginNonHuman  bool                   `json:"origin_non_human,omitempty"`
+	OriginHop       int                    `json:"origin_hop,omitempty"`
+	OriginChainID   string                 `json:"origin_chain_id,omitempty"`
+	OriginRequester *BashApprovalRequester `json:"origin_requester,omitempty"`
 }
 
 // InterviewQuestion describes one multiple-choice or free-text interview step.
@@ -382,8 +386,12 @@ type SecretPrompt struct {
 	VarName         string `json:"var_name,omitempty"` // for kind == "env"
 	Overwrite       bool   `json:"overwrite,omitempty"`
 	TrailingNewline bool   `json:"trailing_newline,omitempty"` // for kind == "file"
-	FileExists      bool   `json:"file_exists,omitempty"`
-	VarExists       bool   `json:"var_exists,omitempty"`
+	FileExists      bool                   `json:"file_exists,omitempty"`
+	VarExists       bool                   `json:"var_exists,omitempty"`
+	OriginNonHuman  bool                   `json:"origin_non_human,omitempty"`
+	OriginHop       int                    `json:"origin_hop,omitempty"`
+	OriginChainID   string                 `json:"origin_chain_id,omitempty"`
+	OriginRequester *BashApprovalRequester `json:"origin_requester,omitempty"`
 }
 
 // SecretSubmitRequest is posted to POST /api/bots/{botID}/secret.

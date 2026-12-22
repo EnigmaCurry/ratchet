@@ -414,6 +414,7 @@ func main() {
 				engine.StopBot(tk.ID)
 			}
 		}
+		engine.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_auto_locked")
 		_ = sb.ResetPodVM(ctx, pod)
 		if vmSt, serr := sb.PodStatus(ctx, pod); serr == nil {
 			hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: vmSt})

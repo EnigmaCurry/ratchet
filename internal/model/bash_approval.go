@@ -51,8 +51,9 @@ const (
 
 // Tool names that pass through the bash approval gate.
 const (
-	BashApprovalToolBash    = "bash"
-	BashApprovalToolMonitor = "monitor"
+	BashApprovalToolBash        = "bash"
+	BashApprovalToolMonitor     = "monitor"
+	BashApprovalToolPodServices = "pod_services"
 )
 
 // Sentinel errors returned by bash approval transitions.
@@ -257,6 +258,8 @@ type BashApprovalPayload struct {
 	Description           string                 `json:"description,omitempty"`     // monitor tool
 	TimeoutSeconds        int                    `json:"timeout_seconds,omitempty"` // monitor tool
 	Persistent            bool                   `json:"persistent,omitempty"`      // monitor tool
+	ServiceAction         string                 `json:"service_action,omitempty"`  // pod_services tool ("reload" | "start" | "restart")
+	ServiceName           string                 `json:"service_name,omitempty"`    // pod_services tool
 	Mode                  string                 `json:"mode"`                      // "rules" | "all"
 	Reason                string                 `json:"reason,omitempty"`
 	MatchedRuleIndex      int                    `json:"matched_rule_index"` // -1 if none matched
@@ -265,6 +268,7 @@ type BashApprovalPayload struct {
 	OpaqueReason          string                 `json:"opaque_reason,omitempty"`
 	TriggerCommands       []string               `json:"trigger_commands,omitempty"`
 	SuggestedAllowPattern string                 `json:"suggested_allow_pattern,omitempty"`
+	AllowPatternExactOnly bool                   `json:"allow_pattern_exact_only,omitempty"`
 	CanAlwaysAllow        bool                   `json:"can_always_allow,omitempty"`
 	WakeSource            BashApprovalWakeSource `json:"wake_source"`
 	ChainID               string                 `json:"chain_id,omitempty"`
@@ -313,6 +317,8 @@ type BashApprovalPrompt struct {
 	Description           string                 `json:"description,omitempty"`
 	TimeoutSeconds        int                    `json:"timeout_seconds,omitempty"`
 	Persistent            bool                   `json:"persistent,omitempty"`
+	ServiceAction         string                 `json:"service_action,omitempty"`
+	ServiceName           string                 `json:"service_name,omitempty"`
 	CommandSHA256         string                 `json:"command_sha256"`
 	Mode                  string                 `json:"mode"`
 	Reason                string                 `json:"reason,omitempty"`
@@ -322,6 +328,7 @@ type BashApprovalPrompt struct {
 	OpaqueReason          string                 `json:"opaque_reason,omitempty"`
 	TriggerCommands       []string               `json:"trigger_commands,omitempty"`
 	SuggestedAllowPattern string                 `json:"suggested_allow_pattern,omitempty"`
+	AllowPatternExactOnly bool                   `json:"allow_pattern_exact_only,omitempty"`
 	CanAlwaysAllow        bool                   `json:"can_always_allow,omitempty"`
 	WakeSource            BashApprovalWakeSource `json:"wake_source"`
 	ExpiresAt             *time.Time             `json:"expires_at,omitempty"`
@@ -341,6 +348,8 @@ func (a BashApproval) ToPrompt() BashApprovalPrompt {
 		Description:           a.Payload.Description,
 		TimeoutSeconds:        a.Payload.TimeoutSeconds,
 		Persistent:            a.Payload.Persistent,
+		ServiceAction:         a.Payload.ServiceAction,
+		ServiceName:           a.Payload.ServiceName,
 		CommandSHA256:         a.CommandSHA256,
 		Mode:                  a.Payload.Mode,
 		Reason:                a.Payload.Reason,
@@ -350,6 +359,7 @@ func (a BashApproval) ToPrompt() BashApprovalPrompt {
 		OpaqueReason:          a.Payload.OpaqueReason,
 		TriggerCommands:       append([]string(nil), a.Payload.TriggerCommands...),
 		SuggestedAllowPattern: a.Payload.SuggestedAllowPattern,
+		AllowPatternExactOnly: a.Payload.AllowPatternExactOnly,
 		CanAlwaysAllow:        a.Payload.CanAlwaysAllow,
 		WakeSource:            a.Payload.WakeSource,
 		ExpiresAt:             a.ExpiresAt,
@@ -422,6 +432,8 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 		Description    string `json:"description"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
 		Persistent     bool   `json:"persistent"`
+		ServiceAction  string `json:"service_action"`
+		ServiceName    string `json:"service_name"`
 	}{
 		PodID:          podID,
 		BotID:          botID,
@@ -434,6 +446,8 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 		Description:    p.Description,
 		TimeoutSeconds: p.TimeoutSeconds,
 		Persistent:     p.Persistent,
+		ServiceAction:  p.ServiceAction,
+		ServiceName:    p.ServiceName,
 	}
 	b, _ := json.Marshal(canon)
 	sum := sha256.Sum256(b)
@@ -460,4 +474,5 @@ type BashApprovalStore interface {
 	ListRunningBashApprovalRefs(ctx context.Context, podID string) ([]BashApprovalRef, error)
 	CancelPendingBashApprovalsByBot(ctx context.Context, botID, cancelledBy string, now time.Time) (int, error)
 	CancelPendingBashApprovalsForExactBot(ctx context.Context, botID, cancelledBy string, now time.Time) (int, error)
+	CancelApprovedBashApprovalsByPod(ctx context.Context, podID, cancelledBy string, now time.Time) (int, error)
 }

@@ -359,7 +359,7 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 	case "manage_process":
 		return e.toolManageProcess(*tc, args)
 	case "pod_services":
-		return e.toolPodServices(*tc, args)
+		return e.toolPodServices(tc, args)
 	case "shader_view":
 		return e.toolShaderView(tc, args)
 	case "ask_questions", "ask_question", "interview":
@@ -1683,6 +1683,20 @@ func (e *Engine) toolAskQuestions(tc *toolCtx, args map[string]any) (string, err
 	for i := range prompt.Questions {
 		if prompt.Questions[i].ID == "" {
 			prompt.Questions[i].ID = fmt.Sprintf("q%d", i+1)
+		}
+	}
+	// Record turn origin so SubmitInterviewReply preserves non-human taint and
+	// hop/chain/requester on skipped replies or non-human-origin interviews.
+	prompt.OriginNonHuman = !tc.wakeSource.HumanStarted
+	prompt.OriginHop = tc.hop
+	prompt.OriginChainID = tc.chainID
+	if tc.requester.botID != "" {
+		prompt.OriginRequester = &model.BashApprovalRequester{
+			BotID:   tc.requester.botID,
+			PodID:   tc.requester.podID,
+			ChainID: tc.requester.chainID,
+			Hop:     tc.requester.hop,
+			TaskID:  tc.requester.taskID,
 		}
 	}
 
