@@ -334,6 +334,8 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		Background:   payload.Background,
 		HumanStarted: tc.wakeSource.HumanStarted,
 		Policy:       policy,
+		PodEnv:       tc.pod.Env, // what RunBash and StartMonitor pass on
+		BotEnv:       tc.bot.Env,
 	})
 	if err != nil {
 		return "", false, fmt.Errorf("approval gate evaluation failed: %w", err)
@@ -484,7 +486,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		if alwaysPattern == "" {
 			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: pattern is required", ErrBashApprovalPolicyInvalid)
 		}
-		if _, verr := e.planAlwaysAllowInsertion(ctx, *pod.BashApprovalPolicy, existing.Payload, alwaysPattern); verr != nil {
+		if _, verr := e.planAlwaysAllowInsertion(ctx, *pod.BashApprovalPolicy, pod.Env, bot.Env, existing.Payload, alwaysPattern); verr != nil {
 			return model.BashApprovalActionResponse{}, verr
 		}
 	}
@@ -502,7 +504,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 			if current == nil {
 				return model.PodBashApprovalPolicy{}, ErrBashApprovalPolicyInvalid
 			}
-			return e.planAlwaysAllowInsertion(ctx, *current, approved.Payload, alwaysPattern)
+			return e.planAlwaysAllowInsertion(ctx, *current, pod.Env, bot.Env, approved.Payload, alwaysPattern)
 		})
 		if uerr == nil {
 			updatedPolicy = savedPod.BashApprovalPolicy
@@ -867,7 +869,7 @@ func (e *Engine) executeApprovedPodServices(turnCtx context.Context, pod model.P
 // planAlwaysAllowInsertion re-evaluates payload.Command against the live policy
 // before inserting alwaysPattern, enforcing exact-match-only on destructive
 // preset matches and refusing stale/ineffective insertions cleanly.
-func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodBashApprovalPolicy, payload model.BashApprovalPayload, alwaysPattern string) (model.PodBashApprovalPolicy, error) {
+func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodBashApprovalPolicy, podEnv, botEnv map[string]string, payload model.BashApprovalPayload, alwaysPattern string) (model.PodBashApprovalPolicy, error) {
 	if policy.EffectiveMode() != model.BashApprovalModeRules {
 		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: always-allow is only available in rules mode", ErrBashApprovalPolicyInvalid)
 	}
@@ -878,6 +880,8 @@ func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodB
 		Background:   payload.Background,
 		HumanStarted: payload.WakeSource.HumanStarted,
 		Policy:       policy,
+		PodEnv:       podEnv,
+		BotEnv:       botEnv,
 	}
 	liveDec, err := e.bashGate().Evaluate(ctx, evalReq)
 	if err != nil {

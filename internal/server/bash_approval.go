@@ -196,6 +196,7 @@ func (s *Server) handleTestPodBashApprovalPolicy(w http.ResponseWriter, r *http.
 		Tool:         model.BashApprovalToolBash,
 		HumanStarted: humanStarted,
 		Policy:       policy,
+		PodEnv:       pod.Env,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

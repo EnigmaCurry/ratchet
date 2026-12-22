@@ -49,7 +49,9 @@ type EvalRequest struct {
 	Background   bool
 	HumanStarted bool
 	Policy       model.PodBashApprovalPolicy
-	Parsed       *ParsedCommand // optional pre-parsed command; ParseCommand is called if nil
+	PodEnv       map[string]string // the Env of the Pod and of the bot, as the command gets them:
+	BotEnv       map[string]string // they can change PATH and HOME
+	Parsed       *ParsedCommand    // optional pre-parsed command; ParseCommand is called if nil
 }
 
 // CommandEvaluation records the rule evaluation outcome for one extracted

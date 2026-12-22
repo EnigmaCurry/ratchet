@@ -48,7 +48,7 @@ func TestG8SB_AlwaysAllowBroaderThanApproved(t *testing.T) {
 		pol := model.PodBashApprovalPolicy{Mode: "rules"}
 		d := g8Judge(t, c.approved, false, pol)
 		p := model.BashApprovalPayload{Tool: "bash", Command: c.approved, Cwd: "/workspace", SuggestedAllowPattern: d.SuggestedAllowPattern, CanAlwaysAllow: d.CanAlwaysAllow}
-		next, err := h.engine.planAlwaysAllowInsertion(ctx, pol, p, d.SuggestedAllowPattern)
+		next, err := h.engine.planAlwaysAllowInsertion(ctx, pol, nil, nil, p, d.SuggestedAllowPattern)
 		if err != nil {
 			t.Errorf("refused %q: %v", c.approved, err)
 			continue
@@ -129,7 +129,10 @@ func TestG8SB_ConcurrentApproveRunsOnce(t *testing.T) {
 			ok++
 		}
 	}
-	waitFor(t, func() bool { a, _ := h.st.GetBashApproval(ctx, l[0].ID); return a.Status == model.BashApprovalStatusExecuted }, "executed")
+	waitFor(t, func() bool {
+		a, _ := h.st.GetBashApproval(ctx, l[0].ID)
+		return a.Status == model.BashApprovalStatusExecuted
+	}, "executed")
 	if _, err := h.st.ClaimApprovedBashApprovalForRun(ctx, l[0].ID, bot.ID); err == nil {
 		t.Error("claimed twice")
 	}
