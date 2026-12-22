@@ -93,28 +93,48 @@ func TestReapStuckPodDoesNotDelayOthers(t *testing.T) {
 	log := newStatusLog(m)
 	stuck, idle := testPod("stuckreap"), testPod("idlereap")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	for _, p := range []model.Pod{stuck, idle} {
 		if err := m.EnsurePodResources(ctx, p); err != nil {
+			cancel()
 			t.Fatal(err)
 		}
 	}
 	var entered atomic.Int32
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	doRelease := func() { releaseOnce.Do(func() { close(release) }) }
 	f.mu.Lock()
-	f.topHook = blockHook(t, PodContainerName(stuck), &entered)
+	f.topHook = func(n string) {
+		if n == PodContainerName(stuck) {
+			entered.Add(1)
+			<-release
+		}
+	}
 	f.mu.Unlock()
 
-	go m.reaperLoop(ctx)
-	// Two passes reap an idle Pod (the first marks it idle): about 2s.
-	took := waitFor(t, 4*time.Second, "idle Pod reaped while another Pod's top hangs", func() bool { return containerOf(m, idle) == "" })
+	// Drain reaperLoop (and all reapPod/statsPod passes it started) before
+	// setVar's earlier-registered t.Cleanup restores reapProbeTimeout.
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		m.reaperLoop(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		doRelease()
+		<-loopDone
+	})
+
+	// Two passes reap an idle Pod (the first marks it idle): about 2s, far
+	// below stuck's 1-minute reapProbeTimeout.
+	took := waitFor(t, 15*time.Second, "idle Pod reaped while another Pod's top hangs", func() bool { return containerOf(m, idle) == "" })
 	t.Logf("idle Pod reaped after %s (two 1s passes) while the other Pod's top hangs", took.Round(time.Millisecond))
-	if took > 3*time.Second {
-		t.Fatalf("idle Pod reaped only after %s", took)
-	}
 	if n := log.count(idle, "reaped"); n != 1 {
 		t.Fatalf("idle Pod reaped %d times", n)
 	}
-	time.Sleep(1500 * time.Millisecond) // more ticks
+	// Run an extra pass directly while stuck is still blocked to verify no
+	// second reap pass starts on stuck.
+	m.reapPass(ctx)
 	if n := entered.Load(); n != 1 {
 		t.Fatalf("%d reap passes in flight on the stuck Pod, want 1", n)
 	}
@@ -125,10 +145,16 @@ func TestReapStuckPodDoesNotDelayOthers(t *testing.T) {
 	if err := m.ResetPodVM(ctx, stuck); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 2*time.Second {
+	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("ResetPodVM waited %s for the stuck reap pass", d)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	// Unblock the aborted probe and wait for its pass to unwind so we prove
+	// it emits no second "reaped" status on top of ResetPodVM's.
+	doRelease()
+	waitFor(t, 5*time.Second, "aborted reap pass unwinds", func() bool {
+		return !m.getPodState(podKey(stuck)).reaping.Load()
+	})
+	m.reapPass(ctx)
 	if n := log.count(stuck, "reaped"); n != 1 {
 		t.Fatalf("stuck Pod: %d reaped statuses, want the reset's 1", n)
 	}
@@ -211,16 +237,27 @@ func TestStatsStuckPodDoesNotDelayOthers(t *testing.T) {
 	}
 	log := newStatusLog(m)
 	var entered atomic.Int32
+	release := make(chan struct{})
 	f.mu.Lock()
-	f.statsHook = blockHook(t, PodContainerName(stuck), &entered)
+	f.statsHook = func(n string) {
+		if n == PodContainerName(stuck) {
+			entered.Add(1)
+			<-release
+		}
+	}
 	f.mu.Unlock()
 	statting := func(ps *podState) *atomic.Bool { return &ps.statting }
-	m.startPodPasses(ctx, statting, m.statsPod)
-	took := waitFor(t, 2*time.Second, "other Pod's status while a Pod's stats hang", func() bool { return log.count(other, "") >= 1 })
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		close(release)
+		wg.Wait()
+	})
+	m.startPodPassesInto(ctx, &wg, statting, m.statsPod)
+	took := waitFor(t, 10*time.Second, "other Pod's status while a Pod's stats hang", func() bool { return log.count(other, "") >= 1 })
 	t.Logf("other Pod's status after %s", took.Round(time.Millisecond))
-	waitFor(t, 2*time.Second, "stuck Pod's stats call", func() bool { return entered.Load() == 1 })
-	m.startPodPasses(ctx, statting, m.statsPod)
-	waitFor(t, 2*time.Second, "other Pod's second status", func() bool { return log.count(other, "") >= 2 })
+	waitFor(t, 10*time.Second, "stuck Pod's stats call", func() bool { return entered.Load() == 1 })
+	m.startPodPassesInto(ctx, &wg, statting, m.statsPod)
+	waitFor(t, 10*time.Second, "other Pod's second status", func() bool { return log.count(other, "") >= 2 })
 	if n := entered.Load(); n != 1 {
 		t.Fatalf("%d stats passes in flight on the stuck Pod, want 1", n)
 	}

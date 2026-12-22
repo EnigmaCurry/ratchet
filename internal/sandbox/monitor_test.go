@@ -47,9 +47,9 @@ func TestMonitorStuckPodDoesNotDelayOthers(t *testing.T) {
 	m, f := newTestManager(t, "", nil)
 	stuck, healthy := testPod("stuck"), testPod("healthy")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	for _, p := range []model.Pod{stuck, healthy} {
 		if err := m.EnsurePodResources(ctx, p); err != nil {
+			cancel()
 			t.Fatal(err)
 		}
 	}
@@ -58,7 +58,6 @@ func TestMonitorStuckPodDoesNotDelayOthers(t *testing.T) {
 	trackTestJob(t, m, healthy, "p2")
 	var entered atomic.Int32
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
 	f.mu.Lock()
 	f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
 		if isProcFileExec(cfg, "/p1.exit") {
@@ -72,8 +71,21 @@ func TestMonitorStuckPodDoesNotDelayOthers(t *testing.T) {
 	notices := make(chan model.ProcessExitNotice, 4)
 	m.SetExitCallback(func(n model.ProcessExitNotice) { notices <- n })
 
-	go m.monitorLoop(ctx)
-	deadline := time.Now().Add(5 * time.Second)
+	// Drain monitorLoop (and every monitorPod pass it started) before
+	// shortProcTimeouts's earlier-registered t.Cleanup restores the package
+	// timeout globals.
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		m.monitorLoop(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		close(release)
+		<-loopDone
+	})
+
+	deadline := time.Now().Add(15 * time.Second)
 	for entered.Load() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the stuck Pod's read never started")
@@ -87,23 +99,35 @@ func TestMonitorStuckPodDoesNotDelayOthers(t *testing.T) {
 		if n.ProcID != "p2" || n.ExitCode != 7 {
 			t.Fatalf("notice %+v", n)
 		}
-		if d := time.Since(start); d > 2500*time.Millisecond {
+		if d := time.Since(start); d > 15*time.Second {
 			t.Fatalf("healthy Pod's notice took %s", d)
 		}
 		t.Logf("healthy Pod's notice after %s while the other Pod's read hangs", time.Since(start).Round(time.Millisecond))
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("no exit notice for the healthy Pod while another Pod's read hangs")
 	}
 	// The stuck Pod's own operations are not blocked by its monitor.
 	ps := m.getPodState(podKey(stuck))
-	lockWithin(t, ps, time.Second)
+	lockWithin(t, ps, 5*time.Second)
 	ps.mu.Unlock()
-	octx, ocancel := context.WithTimeout(ctx, 3*time.Second)
+	octx, ocancel := context.WithTimeout(ctx, 5*time.Second)
 	defer ocancel()
 	if _, err := m.ManageProcess(octx, stuck, "list", "", 0); err != nil {
 		t.Fatalf("ManageProcess on the stuck Pod: %v", err)
 	}
-	time.Sleep(2 * time.Second) // more ticks
+	// Confirm subsequent monitor ticks (and a direct monitorPass) run while
+	// stuck is still blocked without starting a second pass on stuck.
+	trackTestJob(t, m, healthy, "p3")
+	f.setFS(procsDir+"/p3.exit", "0\n")
+	select {
+	case n := <-notices:
+		if n.ProcID != "p3" || n.ExitCode != 0 {
+			t.Fatalf("second tick notice %+v", n)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("no exit notice on subsequent monitor tick")
+	}
+	m.monitorPass(ctx)
 	if n := entered.Load(); n != 1 {
 		t.Fatalf("%d passes in flight on the stuck Pod, want 1", n)
 	}

@@ -5265,14 +5265,16 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 	statsT := time.NewTicker(2 * time.Second)
 	defer reapT.Stop()
 	defer statsT.Stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-reapT.C:
-			m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
+			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
 		case <-statsT.C:
-			m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.statting }, m.statsPod)
+			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.statting }, m.statsPod)
 		}
 	}
 }
@@ -5309,12 +5311,14 @@ func (m *SandboxManager) statsPod(ctx context.Context, ps *podState) {
 func (m *SandboxManager) monitorLoop(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			m.startMonitorPasses(ctx)
+			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.monitoring }, m.monitorPod)
 		}
 	}
 }
@@ -5337,6 +5341,14 @@ func (m *SandboxManager) startMonitorPasses(ctx context.Context) *sync.WaitGroup
 // passes in flight are at most the number of Pods. It returns at once; the
 // WaitGroup counts the passes it started.
 func (m *SandboxManager) startPodPasses(ctx context.Context, flag func(*podState) *atomic.Bool, pass func(context.Context, *podState)) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	m.startPodPassesInto(ctx, &wg, flag, pass)
+	return &wg
+}
+
+// startPodPassesInto is startPodPasses accounting spawned passes into wg so
+// long-running loops (monitorLoop, reaperLoop) can drain them on shutdown.
+func (m *SandboxManager) startPodPassesInto(ctx context.Context, wg *sync.WaitGroup, flag func(*podState) *atomic.Bool, pass func(context.Context, *podState)) {
 	m.mu.Lock()
 	states := make([]*podState, 0, len(m.pods))
 	for _, ps := range m.pods {
@@ -5344,7 +5356,6 @@ func (m *SandboxManager) startPodPasses(ctx context.Context, flag func(*podState
 	}
 	m.mu.Unlock()
 
-	var wg sync.WaitGroup
 	for _, ps := range states {
 		f := flag(ps)
 		if !f.CompareAndSwap(false, true) {
@@ -5357,7 +5368,6 @@ func (m *SandboxManager) startPodPasses(ctx context.Context, flag func(*podState
 			pass(ctx, ps)
 		}()
 	}
-	return &wg
 }
 
 // monitorJobResult is what monitorPod read, outside ps.mu, for one job.
