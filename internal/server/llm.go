@@ -402,6 +402,25 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	// Assign response-scoped opaque endpoint_group tokens across own and
+	// granted models so clients can detect cross-endpoint task configurations
+	// without exposing endpoint_id or base_url on granted model views.
+	epGroupByID := map[string]string{}
+	epGroupFor := func(endpointID string) string {
+		endpointID = strings.TrimSpace(endpointID)
+		if endpointID == "" {
+			return ""
+		}
+		if g, ok := epGroupByID[endpointID]; ok {
+			return g
+		}
+		g := fmt.Sprintf("ep-%d", len(epGroupByID)+1)
+		epGroupByID[endpointID] = g
+		return g
+	}
+	for i := range models {
+		models[i].EndpointGroup = epGroupFor(models[i].EndpointID)
+	}
 	granted := []model.GrantedLLMModelView{}
 	for _, a := range accessible {
 		if a.Granted && a.Model.Enabled && a.Endpoint.Enabled {
@@ -416,6 +435,7 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 				ModelID:                a.Model.ModelID,
 				DisplayName:            a.Model.DisplayName,
 				SharedBy:               sharedBy,
+				EndpointGroup:          epGroupFor(a.Endpoint.ID),
 				ContextWindow:          a.Model.ContextWindow,
 				MaxTokens:              a.Model.MaxTokens,
 				SupportsTools:          a.Model.SupportsTools,
@@ -448,6 +468,85 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		Models:                    models,
 		GrantedModels:             granted,
 	})
+}
+
+// validateSelectableTaskModel enforces server-side selection rules for a task
+// model (both bot.task_llm_model_id and TaskCreateRequest.llm_model_id):
+//   - accessible to the Pod owner (and also to the acting editor if distinct),
+//   - model enabled and its endpoint enabled,
+//   - model supports tool calling (SupportsTools == true).
+//
+// Error messages intentionally omit model names, wire IDs, and grantors so
+// inaccessible models cannot be probed or enumerated.
+func (s *Server) validateSelectableTaskModel(ctx context.Context, botOwnerID, actorUserID, modelRowID, fieldName string) (*model.AccessibleLLMModel, string) {
+	modelRowID = strings.TrimSpace(modelRowID)
+	if modelRowID == "" {
+		return nil, ""
+	}
+	if s.deps.Store == nil {
+		return nil, fieldName + " cannot be validated"
+	}
+	acc, err := s.deps.Store.GetAccessibleLLMModel(ctx, botOwnerID, modelRowID)
+	if err != nil || acc == nil {
+		return nil, "selected " + fieldName + " is not accessible to this account"
+	}
+	if actorUserID != "" && actorUserID != botOwnerID {
+		if actorAcc, aerr := s.deps.Store.GetAccessibleLLMModel(ctx, actorUserID, modelRowID); aerr != nil || actorAcc == nil {
+			return nil, "selected " + fieldName + " is not accessible to this account"
+		}
+	}
+	if !acc.Model.Enabled || !acc.Endpoint.Enabled {
+		return nil, "selected " + fieldName + " is disabled"
+	}
+	if !acc.Model.SupportsTools {
+		return nil, "selected " + fieldName + " must support tool calling"
+	}
+	return acc, ""
+}
+
+// areModelsCrossEndpoint reports whether taskModelID resolves to a different
+// endpoint than parentModelID (falling back to ownerID's Account Default when
+// parentModelID is empty). Returns false when taskModelID is empty (inherits
+// parent's model), and fails closed (true) when endpoints cannot be confirmed
+// identical.
+func (s *Server) areModelsCrossEndpoint(ctx context.Context, ownerID, parentModelID, taskModelID string) bool {
+	taskModelID = strings.TrimSpace(taskModelID)
+	if taskModelID == "" || s.deps.Store == nil {
+		return false
+	}
+	taskAcc, err := s.deps.Store.GetAccessibleLLMModel(ctx, ownerID, taskModelID)
+	if err != nil || taskAcc == nil {
+		return true
+	}
+	parentID := strings.TrimSpace(parentModelID)
+	if parentID == "" {
+		if us, uerr := s.deps.Store.GetUserSettings(ctx, ownerID); uerr == nil && us != nil {
+			parentID = strings.TrimSpace(us.DefaultLLMModelID)
+		}
+	}
+	if parentID == "" {
+		return true
+	}
+	parentAcc, err := s.deps.Store.GetAccessibleLLMModel(ctx, ownerID, parentID)
+	if err != nil || parentAcc == nil {
+		return true
+	}
+	return strings.TrimSpace(taskAcc.Endpoint.ID) != strings.TrimSpace(parentAcc.Endpoint.ID)
+}
+
+func writeCrossEndpointConfirmationRequired(w http.ResponseWriter) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error": "Explicit confirmation is required before sending task context to a different model endpoint on an encrypted Pod.",
+		"code":  "cross_endpoint_confirmation_required",
+	})
+}
+
+func (s *Server) actingUserID(ctx context.Context) string {
+	if s.deps.UserFromContext == nil {
+		return ""
+	}
+	u := s.resolveUserReadOnly(ctx, s.deps.UserFromContext(ctx))
+	return strings.TrimSpace(u.ID)
 }
 
 func (s *Server) handleSetAccountLLMDefault(w http.ResponseWriter, r *http.Request) {

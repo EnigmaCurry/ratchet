@@ -78,8 +78,27 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req.LLMModelID = strings.TrimSpace(req.LLMModelID)
+	if req.LLMModelID != "" {
+		botOwnerID := s.botOwnerUserIDForLLM(r.Context(), pod)
+		actorUserID := s.actingUserID(r.Context())
+		if _, msg := s.validateSelectableTaskModel(r.Context(), botOwnerID, actorUserID, req.LLMModelID, "llm_model_id"); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		if pod.Encrypted && !req.ConfirmCrossEndpoint && s.areModelsCrossEndpoint(r.Context(), botOwnerID, bot.LLMModelID, req.LLMModelID) {
+			writeCrossEndpointConfirmationRequired(w)
+			return
+		}
+	}
 	if strings.TrimSpace(req.Prompt) != "" || strings.TrimSpace(req.Description) != "" {
-		if !s.requireBotLLMReady(w, r, pod, bot, false) {
+		probe := model.Bot{
+			Kind:        model.BotKindTask,
+			PodID:       pod.ID,
+			ParentBotID: bot.ID,
+			LLMModelID:  req.LLMModelID,
+		}
+		if !s.requireBotLLMReady(w, r, pod, probe, false) {
 			return
 		}
 	}
@@ -87,7 +106,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
-	task, err := s.deps.Actor.CreateTask(r.Context(), bot.ID, req.Title, req.Description, req.Prompt, 0)
+	task, err := s.deps.Actor.CreateTaskWithOptions(r.Context(), bot.ID, req, 0)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

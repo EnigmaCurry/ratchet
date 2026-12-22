@@ -55,6 +55,7 @@ type ActorService interface {
 	RecoverPodInterruptedTurns(ctx context.Context, podID string)
 	// Bot tasks (Slice 4).
 	CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error)
+	CreateTaskWithOptions(ctx context.Context, parentBotID string, req model.TaskCreateRequest, hop int) (model.Bot, error)
 	CloseTaskWithOptions(ctx context.Context, taskID string, opts model.TaskCloseOptions) (model.Bot, error)
 	ReopenTask(ctx context.Context, taskID string) (model.Bot, error)
 }
@@ -2323,11 +2324,15 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, model.ErrPodLocked)
 		return
 	}
-	var req model.Bot
-	if err := decodeJSON(r, &req); err != nil {
+	var body struct {
+		model.Bot
+		ConfirmCrossEndpoint bool `json:"confirm_cross_endpoint"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req := body.Bot
 	req.ID = ""
 	req.PodID = pod.ID
 	if strings.TrimSpace(req.DisplayName) == "" {
@@ -2335,7 +2340,9 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	req.LLMModelID = strings.TrimSpace(req.LLMModelID)
 	req.VisionLLMModelID = strings.TrimSpace(req.VisionLLMModelID)
+	req.TaskLLMModelID = strings.TrimSpace(req.TaskLLMModelID)
 	botOwnerID := s.botOwnerUserIDForLLM(r.Context(), pod)
+	actorUserID := s.actingUserID(r.Context())
 	if req.LLMModelID != "" && s.deps.Store != nil {
 		if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, req.LLMModelID); merr != nil {
 			writeError(w, http.StatusBadRequest, "selected llm_model_id is not accessible to this account")
@@ -2345,6 +2352,18 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	if req.VisionLLMModelID != "" && s.deps.Store != nil {
 		if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, req.VisionLLMModelID); merr != nil {
 			writeError(w, http.StatusBadRequest, "selected vision_llm_model_id is not accessible to this account")
+			return
+		}
+	}
+	if req.TaskLLMModelID != "" {
+		if _, msg := s.validateSelectableTaskModel(r.Context(), botOwnerID, actorUserID, req.TaskLLMModelID, "task_llm_model_id"); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+	if pod.Encrypted && !body.ConfirmCrossEndpoint {
+		if req.TaskShareParentContext || (req.TaskLLMModelID != "" && s.areModelsCrossEndpoint(r.Context(), botOwnerID, req.LLMModelID, req.TaskLLMModelID)) {
+			writeCrossEndpointConfirmationRequired(w)
 			return
 		}
 	}
@@ -2402,19 +2421,22 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 // field can be distinguished from an explicit zero value.
 type botMutationRequest struct {
 	model.Bot
-	EnvPtr              *map[string]string `json:"env"`
-	LLMModelIDPtr       *string            `json:"llm_model_id"`
-	VisionLLMModelIDPtr *string            `json:"vision_llm_model_id"`
-	ContextWindowPtr    *int               `json:"context_window"`
-	TTSEnabledPtr       *bool              `json:"tts_enabled"`
-	TTSVoicePtr         *string            `json:"tts_voice"`
-	TTSStylePtr         *string            `json:"tts_style"`
-	TTSStylePromptPtr   *string            `json:"tts_style_prompt"`
-	AvatarHeadPtr       *string            `json:"avatar_head"`
-	AvatarConfigPtr     *string            `json:"avatar_config"`
-	TemperaturePtr      *float64           `json:"temperature"`
-	ArchivedPtr         *bool              `json:"archived"`
-	DisableAutoTasksPtr *bool              `json:"disable_auto_tasks"`
+	EnvPtr                    *map[string]string `json:"env"`
+	LLMModelIDPtr             *string            `json:"llm_model_id"`
+	VisionLLMModelIDPtr       *string            `json:"vision_llm_model_id"`
+	TaskLLMModelIDPtr         *string            `json:"task_llm_model_id"`
+	TaskShareParentContextPtr *bool              `json:"task_share_parent_context"`
+	ConfirmCrossEndpoint      bool               `json:"confirm_cross_endpoint"`
+	ContextWindowPtr          *int               `json:"context_window"`
+	TTSEnabledPtr             *bool              `json:"tts_enabled"`
+	TTSVoicePtr               *string            `json:"tts_voice"`
+	TTSStylePtr               *string            `json:"tts_style"`
+	TTSStylePromptPtr         *string            `json:"tts_style_prompt"`
+	AvatarHeadPtr             *string            `json:"avatar_head"`
+	AvatarConfigPtr           *string            `json:"avatar_config"`
+	TemperaturePtr            *float64           `json:"temperature"`
+	ArchivedPtr               *bool              `json:"archived"`
+	DisableAutoTasksPtr       *bool              `json:"disable_auto_tasks"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -2447,10 +2469,17 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	req.VisionModel = strings.TrimSpace(req.VisionModel)
 	req.LLMModelID = existing.LLMModelID
 	req.VisionLLMModelID = existing.VisionLLMModelID
+	req.TaskLLMModelID = existing.TaskLLMModelID
+	req.TaskShareParentContext = existing.TaskShareParentContext
 	var botOwnerID string
-	if pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID); perr == nil {
+	var pod model.Pod
+	var hasPod bool
+	if p, perr := s.deps.Store.GetPod(r.Context(), existing.PodID); perr == nil {
+		pod = p
+		hasPod = true
 		botOwnerID = s.botOwnerUserIDForLLM(r.Context(), pod)
 	}
+	actorUserID := s.actingUserID(r.Context())
 	if body.LLMModelIDPtr != nil {
 		nextID := strings.TrimSpace(*body.LLMModelIDPtr)
 		if nextID != "" && nextID != existing.LLMModelID {
@@ -2470,6 +2499,28 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		req.VisionLLMModelID = nextID
+	}
+	if body.TaskLLMModelIDPtr != nil {
+		nextID := strings.TrimSpace(*body.TaskLLMModelIDPtr)
+		if nextID != "" && nextID != existing.TaskLLMModelID {
+			if _, msg := s.validateSelectableTaskModel(r.Context(), botOwnerID, actorUserID, nextID, "task_llm_model_id"); msg != "" {
+				writeError(w, http.StatusBadRequest, msg)
+				return
+			}
+		}
+		req.TaskLLMModelID = nextID
+	}
+	if body.TaskShareParentContextPtr != nil {
+		req.TaskShareParentContext = *body.TaskShareParentContextPtr
+	}
+	if hasPod && pod.Encrypted && !body.ConfirmCrossEndpoint {
+		enablingShare := !existing.TaskShareParentContext && req.TaskShareParentContext
+		wasCross := existing.TaskLLMModelID != "" && s.areModelsCrossEndpoint(r.Context(), botOwnerID, existing.LLMModelID, existing.TaskLLMModelID)
+		nowCross := req.TaskLLMModelID != "" && s.areModelsCrossEndpoint(r.Context(), botOwnerID, req.LLMModelID, req.TaskLLMModelID)
+		if enablingShare || (nowCross && (!wasCross || req.TaskLLMModelID != existing.TaskLLMModelID)) {
+			writeCrossEndpointConfirmationRequired(w)
+			return
+		}
 	}
 	if body.ContextWindowPtr != nil {
 		if *body.ContextWindowPtr < 0 {

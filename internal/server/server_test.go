@@ -192,11 +192,20 @@ func (f *fakeActor) RecoverPodInterruptedTurns(_ context.Context, podID string) 
 }
 
 func (f *fakeActor) CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error) {
+	return f.CreateTaskWithOptions(ctx, parentBotID, model.TaskCreateRequest{
+		Title:       title,
+		Description: description,
+		Prompt:      prompt,
+	}, hop)
+}
+
+func (f *fakeActor) CreateTaskWithOptions(ctx context.Context, parentBotID string, req model.TaskCreateRequest, hop int) (model.Bot, error) {
 	return f.st.CreateTask(ctx, model.Bot{
 		ParentBotID:     parentBotID,
-		TaskTitle:       title,
-		TaskTitleManual: title != "",
-		TaskDescription: description,
+		LLMModelID:      strings.TrimSpace(req.LLMModelID),
+		TaskTitle:       req.Title,
+		TaskTitleManual: req.Title != "",
+		TaskDescription: req.Description,
 	})
 }
 
