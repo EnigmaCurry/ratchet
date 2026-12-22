@@ -14,6 +14,8 @@ import {
   isCrossEndpointTaskModels,
   resolveTaskModelBadge,
   formatCrossEndpointRefusalError,
+  isOwnedEndpointEnabled,
+  buildCreateTaskPayload,
 } from "/llm-models.js";
 import {
   createUsageRequestGuard,
@@ -4557,6 +4559,7 @@ function openContextMenu(trigger, itemsHTML, point = null) {
   menu.setAttribute("role", "menu");
   menu.innerHTML = itemsHTML;
   document.body.appendChild(menu);
+  state.lastContextMenuTrigger = trigger && trigger.isConnected ? trigger : null;
   contextMenu = {
     el: menu,
     trigger,
@@ -4648,12 +4651,19 @@ function upsertBotOrTaskInPods(record, fallbackPodId = "") {
 async function createTaskForBot(botId, payload = {}) {
   // Only send keys the caller actually filled in: a blank `{}` creates an empty
   // sleeping task, while `{ prompt }` lets the backend infer the task's title
-  // and description from that first prompt.
-  const body = {};
-  for (const key of ["title", "description", "prompt"]) {
-    const v = payload ? payload[key] : undefined;
-    if (typeof v === "string" && v.trim()) body[key] = v;
-  }
+  // and description from that first prompt. Forward optional llm_model_id and
+  // confirm_cross_endpoint from the New Task Options modal.
+  const body = typeof buildCreateTaskPayload === "function"
+    ? buildCreateTaskPayload(payload)
+    : (() => {
+        const out = {};
+        for (const key of ["title", "description", "prompt", "llm_model_id"]) {
+          const v = payload ? payload[key] : undefined;
+          if (typeof v === "string" && v.trim()) out[key] = key === "llm_model_id" ? v.trim() : v;
+        }
+        if (payload && payload.confirm_cross_endpoint === true) out.confirm_cross_endpoint = true;
+        return out;
+      })();
   const task = await api(`/api/bots/${encodeURIComponent(botId)}/tasks`, {
     method: "POST",
     body,
@@ -4902,16 +4912,23 @@ async function taskDeleteAction(taskId) {
 }
 
 function newTaskDefaultModelLabel(bot, llmData) {
+  const isAvailable = (m, requireTools) =>
+    Boolean(
+      m &&
+      m.enabled &&
+      (!requireTools || m.supports_tools) &&
+      (typeof isOwnedEndpointEnabled !== "function" || isOwnedEndpointEnabled(llmData, m))
+    );
   const taskDefId = String((bot && bot.task_llm_model_id) || "").trim();
   if (taskDefId) {
     const m = findAccessibleModel(llmData, taskDefId);
-    if (m) return `Inherit bot's task model (${m.display_name || m.model_id})`;
-    return "Inherit bot's task model";
+    if (m && isAvailable(m, true)) return `Inherit bot's task model (${m.display_name || m.model_id})`;
+    return "Inherit bot's task model (unavailable — falls back to parent)";
   }
   const botModelId = String((bot && bot.llm_model_id) || "").trim();
   if (botModelId) {
     const m = findAccessibleModel(llmData, botModelId);
-    if (m) return `Inherit bot model (${m.display_name || m.model_id})`;
+    if (m && isAvailable(m, false)) return `Inherit bot model (${m.display_name || m.model_id})`;
   }
   return "Inherit bot model";
 }
@@ -4961,14 +4978,16 @@ function openTaskOptionsModal(botId) {
       )}
       <div id="task-create-cross-endpoint-warn" class="task-cross-endpoint-warn" hidden></div>
       <div id="task-create-confirm-cross-wrap" class="field" hidden>
-        <label class="checkbox-row">
+        <label class="check-row">
           <input type="checkbox" name="confirm_cross_endpoint" id="task-create-confirm-cross">
           <span>I confirm sending this encrypted Pod's task prompt and MEMORY.md to a different model endpoint</span>
         </label>
       </div>
       <div id="task-create-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
     </form>`, {
-    footerHTML: `<button type="submit" form="task-create-options-form" class="btn primary">Create Task</button>`,
+    footerHTML: `
+      <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+      <button type="submit" form="task-create-options-form" class="btn primary">Create Task</button>`,
     onMount: (root) => {
       const sel = root.querySelector("#task-create-model-select");
       const errEl = root.querySelector("#task-create-error");
@@ -5029,7 +5048,7 @@ async function submitTaskOptionsCreate(form) {
       toast(msg, "error");
       return;
     }
-    const msg = e && e.status === 403
+    const msg = e && (e.status === 403 || e.status === 409 || e.status === 423)
       ? (typeof formatCrossEndpointRefusalError === "function"
           ? formatCrossEndpointRefusalError(e, "Only the Pod owner may choose a cross-endpoint model here.")
           : (e.message || "Only the Pod owner may choose a cross-endpoint model here."))
@@ -18450,6 +18469,15 @@ function setModalFooter(rootOrModal, footerHTML, opts = {}) {
 }
 
 function openModal(title, bodyHTML, opts = {}) {
+  const rootBefore = $("#modal-root");
+  if (!rootBefore || rootBefore.childElementCount === 0) {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const activeValid = active && active !== document.body && active !== document.documentElement && active.isConnected;
+    state.modalReturnFocusEl =
+      opts.returnFocusTo ||
+      (activeValid && !active.closest?.(".context-menu") ? active : null) ||
+      (state.lastContextMenuTrigger && state.lastContextMenuTrigger.isConnected ? state.lastContextMenuTrigger : null);
+  }
   if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
@@ -18493,6 +18521,17 @@ function closeModal(opts = {}) {
   const hadModal = Boolean(root && root.childElementCount > 0);
   if (root) root.innerHTML = "";
   if (hadModal) popMobileBackLayer("modal", Boolean(opts.fromPopstate));
+  if (hadModal && state.modalReturnFocusEl) {
+    const returnEl = state.modalReturnFocusEl;
+    state.modalReturnFocusEl = null;
+    if (returnEl.isConnected && typeof returnEl.focus === "function") {
+      try {
+        returnEl.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   if (hadModal && state.pendingLLMOnboardingAfterProfile) {
     state.pendingLLMOnboardingAfterProfile = false;
     if (state.me && state.me.llm_ready === false) {
@@ -22031,7 +22070,7 @@ function openBotModal(existing, podId, opts = {}) {
         <div id="bot-task-cross-endpoint-warn" class="task-cross-endpoint-warn" hidden></div>
         <div id="bot-task-policy-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
         <div class="field" id="bot-task-share-field">
-          <label class="checkbox-row">
+          <label class="check-row">
             <input type="checkbox" name="task_share_parent_context" id="bot-task-share-parent-context" ${b.task_share_parent_context ? "checked" : ""}>
             <span>Share parent conversation history across endpoints</span>
           </label>
@@ -22340,10 +22379,16 @@ function openBotModal(existing, podId, opts = {}) {
           : `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt and MEMORY.md on a different endpoint than this bot. Parent snapshots, read_parent_history, list_tasks, and sibling task transcripts are withheld unless you opt in below.${esc(routingNote)}${esc(encNote)}`;
         warn.hidden = false;
       };
+      const botFormEl = root.querySelector('form[data-form="bot"]');
+      if (botFormEl) botFormEl._syncBotCrossWarn = () => syncBotCrossWarn(typeof accountLLMCache !== "undefined" ? accountLLMCache : null);
       syncBotCrossWarn(typeof accountLLMCache !== "undefined" ? accountLLMCache : null);
       for (const selId of ["#bot-llm-model-select", "#bot-task-llm-model-select", "#bot-task-share-parent-context"]) {
         const el = root.querySelector(selId);
-        if (el) el.addEventListener("change", () => syncBotCrossWarn(accountLLMCache));
+        if (el) el.addEventListener("change", () => {
+          const policyErrEl = root.querySelector("#bot-task-policy-error");
+          if (policyErrEl) { policyErrEl.hidden = true; policyErrEl.textContent = ""; }
+          syncBotCrossWarn(accountLLMCache);
+        });
       }
       if (typeof refreshAccountLLMCache === "function") void refreshAccountLLMCache().then((llmData) => {
         if (!llmData) return;
@@ -26562,6 +26607,7 @@ async function runBotAutosave(st) {
             if (chatSel) chatSel.value = savedBot.llm_model_id || "";
             if (shareCb) shareCb.checked = Boolean(savedBot.task_share_parent_context);
             st.lastJSON = JSON.stringify(collectBotBody(st.form));
+            if (typeof st.form._syncBotCrossWarn === "function") st.form._syncBotCrossWarn();
           }
           if (botAutosave === st) setBotAutosaveStatus("Change cancelled");
           return;
@@ -26594,7 +26640,7 @@ async function runBotAutosave(st) {
     if (botAutosave === st) setBotAutosaveStatus("Saved");
   } catch (e) {
     let errText = e.message || String(e);
-    if (e && e.status === 403) {
+    if (e && (e.status === 403 || e.status === 409 || e.status === 423)) {
       errText = typeof formatCrossEndpointRefusalError === "function"
         ? formatCrossEndpointRefusalError(e, "Only the Pod owner may change this cross-endpoint setting.")
         : (e.message || "Only the Pod owner may change this cross-endpoint setting.");
@@ -26607,6 +26653,7 @@ async function runBotAutosave(st) {
         if (chatSel) chatSel.value = savedBot.llm_model_id || "";
         if (shareCb) shareCb.checked = Boolean(savedBot.task_share_parent_context);
         st.lastJSON = JSON.stringify(collectBotBody(st.form));
+        if (typeof st.form._syncBotCrossWarn === "function") st.form._syncBotCrossWarn();
         const policyErrEl = st.form.querySelector("#bot-task-policy-error");
         if (policyErrEl) { policyErrEl.textContent = errText; policyErrEl.hidden = false; }
       }
@@ -28054,7 +28101,7 @@ async function openLLMDeleteConfirmModal(kind, id) {
     ? `<div class="llm-delete-warn">
         <strong>${bots.length} bot${bots.length === 1 ? "" : "s"} explicitly use${bots.length === 1 ? "s" : ""} this ${isEp ? "endpoint" : "model"}:</strong>
         <ul class="llm-affected-bots">
-          ${bots.map((b) => `<li><strong>${esc(b.bot_display_name || b.bot_name)}</strong> <span class="muted small">in ${esc(b.pod_display_name || b.pod_slug)} (${[b.uses_chat ? "chat" : "", b.uses_vision ? "vision" : ""].filter(Boolean).join(", ")})</span></li>`).join("")}
+          ${bots.map((b) => `<li><strong>${esc(b.bot_display_name || b.bot_name)}</strong> <span class="muted small">in ${esc(b.pod_display_name || b.pod_slug)} (${[b.uses_chat ? "chat" : "", b.uses_vision ? "vision" : "", b.uses_tasks ? "tasks" : ""].filter(Boolean).join(", ")})</span></li>`).join("")}
         </ul>
         <p class="small muted" style="margin:6px 0 8px">Bots whose selected model is deleted fail closed until switched to another model.</p>
         <label class="toggle">

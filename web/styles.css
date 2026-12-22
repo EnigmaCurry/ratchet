@@ -6988,8 +6988,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 
 /* Task model badge shown on sidebar rows and tile headers when a task runs on a different model from its parent. */
 .task-model-badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  vertical-align: middle;
   max-width: 112px;
   padding: 1px 6px;
   border-radius: 999px;

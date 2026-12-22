@@ -13,6 +13,8 @@ import {
   isCrossEndpointTaskModels,
   resolveTaskModelBadge,
   formatCrossEndpointRefusalError,
+  isOwnedEndpointEnabled,
+  buildCreateTaskPayload,
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
@@ -300,11 +302,12 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
   assert.equal(b3.unavailable, true);
   assert.equal(b3.title.includes("foreign-secret-id"), false);
 
-  // Sticky holds_parent_context: cross-endpoint with share off stays on parent's model -> no badge.
-  assert.equal(
-    resolveTaskModelBadge({ id: "t4", kind: "task", llm_model_id: "m-b1", holds_parent_context: true }, parent, llmData, null),
-    null,
-  );
+  // Sticky holds_parent_context: cross-endpoint with share off stays on parent's model -> amber badge consistent with fallback.
+  const bHeld = resolveTaskModelBadge({ id: "t4", kind: "task", llm_model_id: "m-b1", holds_parent_context: true }, parent, llmData, null);
+  assert.ok(bHeld);
+  assert.equal(bHeld.label, "parent model");
+  assert.equal(bHeld.unavailable, true);
+  assert.equal(bHeld.heldOnParent, true);
   // Sticky holds_parent_context: same-endpoint override still runs on m-a2 -> shows badge.
   const bSame = resolveTaskModelBadge(
     { id: "t4", kind: "task", llm_model_id: "", holds_parent_context: true },
@@ -322,7 +325,36 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
   );
   assert.equal(bShared.label, "Model B1");
 
-  // 403 refusal formatter always gives a clear human reason, never a bare 403.
+  // U6: Owned model on a disabled endpoint shows amber "unavailable model" badge (matching runtime fallback).
+  const llmDisabledEp = {
+    ...llmData,
+    endpoints: [
+      { id: "ep1", name: "Local", enabled: true },
+      { id: "ep-off", name: "Disabled EP", enabled: false },
+    ],
+    models: [
+      ...llmData.models,
+      { id: "m-epoff", endpoint_id: "ep-off", endpoint_group: "ep-3", model_id: "epoff", display_name: "EP Off Model", enabled: true, supports_tools: true },
+    ],
+  };
+  assert.equal(isOwnedEndpointEnabled(llmDisabledEp, llmDisabledEp.models[2]), false);
+  const bEpOff = resolveTaskModelBadge({ id: "t5", kind: "task", llm_model_id: "m-epoff" }, parent, llmDisabledEp, null);
+  assert.equal(bEpOff.label, "unavailable model");
+  assert.equal(bEpOff.unavailable, true);
+  const optsEpOff = buildBotModelOptions(llmDisabledEp, "m-epoff", null, { kind: "task" });
+  assert.ok(optsEpOff.unavailableOption && optsEpOff.unavailableOption.label.includes("endpoint disabled"));
+
+  // U1: buildCreateTaskPayload forwards llm_model_id and confirm_cross_endpoint while omitting blanks.
+  assert.deepEqual(
+    buildCreateTaskPayload({ title: "Audit", prompt: "Check logs", llm_model_id: " m-b1 ", confirm_cross_endpoint: true }),
+    { title: "Audit", prompt: "Check logs", llm_model_id: "m-b1", confirm_cross_endpoint: true },
+  );
+  assert.deepEqual(
+    buildCreateTaskPayload({ title: " ", prompt: "Hi", llm_model_id: "", confirm_cross_endpoint: false }),
+    { prompt: "Hi" },
+  );
+
+  // 403/409/423 refusal formatter always gives a clear human reason, never a bare HTTP status.
   assert.equal(
     formatCrossEndpointRefusalError({ status: 403, message: "Only the Pod owner may enable cross-endpoint parent context sharing." }),
     "Only the Pod owner may enable cross-endpoint parent context sharing.",
@@ -330,5 +362,9 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
   assert.equal(
     formatCrossEndpointRefusalError({ status: 403, message: "403 Forbidden" }, "Only the Pod owner may choose a cross-endpoint model here."),
     "Only the Pod owner may choose a cross-endpoint model here.",
+  );
+  assert.equal(
+    formatCrossEndpointRefusalError({ status: 423, message: "423 Locked" }),
+    "This encrypted Pod is locked. Unlock it before changing model settings.",
   );
 });

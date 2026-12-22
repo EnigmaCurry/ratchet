@@ -194,6 +194,36 @@ export function isCrossEndpointTaskModels(llmData, parentModelId, taskModelId, m
 }
 
 /**
+ * Reports whether an owned model's parent endpoint is enabled in llmData.
+ * Granted models are filtered to enabled endpoints server-side, so models
+ * without an owned endpoint_id return true.
+ */
+export function isOwnedEndpointEnabled(llmData, model) {
+  if (!model || !model.endpoint_id) return true;
+  const endpoints = Array.isArray(llmData && llmData.endpoints) ? llmData.endpoints : [];
+  const ep = endpoints.find((e) => e && e.id === model.endpoint_id);
+  return ep ? Boolean(ep.enabled) : true;
+}
+
+/**
+ * Builds the POST /api/bots/{id}/tasks request body, forwarding only populated
+ * task-creation fields (including optional llm_model_id and confirm_cross_endpoint).
+ */
+export function buildCreateTaskPayload(payload = {}) {
+  const body = {};
+  for (const key of ["title", "description", "prompt", "llm_model_id"]) {
+    const v = payload ? payload[key] : undefined;
+    if (typeof v === "string" && v.trim()) {
+      body[key] = key === "llm_model_id" ? v.trim() : v;
+    }
+  }
+  if (payload && payload.confirm_cross_endpoint === true) {
+    body.confirm_cross_endpoint = true;
+  }
+  return body;
+}
+
+/**
  * Computes the model badge for a task when its effective model differs from
  * its parent bot's model. Returns null when the task inherits or matches the
  * parent's model. Never reveals model names, wire IDs, or grantors for models
@@ -209,13 +239,18 @@ export function resolveTaskModelBadge(task, parent, llmData, me) {
   if (parentEffId && overrideId === parentEffId) return null;
   // Sticky parent-context containment: a task that already holds parent context
   // stays on the parent's model when its configured override is on a different
-  // endpoint and sharing is off, so the sidebar/header show the model actually used.
+  // endpoint and sharing is off — render an amber badge consistent with fallback.
   const shareOn = Boolean(parent && parent.task_share_parent_context);
   if (task.holds_parent_context && !shareOn && isCrossEndpointTaskModels(llmData, parent && parent.llm_model_id, overrideId, me)) {
-    return null;
+    return {
+      label: "parent model",
+      unavailable: true,
+      heldOnParent: true,
+      title: "Stays on parent bot's model because this task already holds parent context (turn on sharing or start a new task to use a cross-endpoint model)",
+    };
   }
   const m = findAccessibleModel(llmData, overrideId);
-  if (!m || !m.enabled || !m.supports_tools) {
+  if (!m || !m.enabled || !m.supports_tools || !isOwnedEndpointEnabled(llmData, m)) {
     return {
       label: "unavailable model",
       unavailable: true,
@@ -333,9 +368,11 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
     } else {
       const reason = !existing
         ? "deleted or unavailable"
-        : kind === "task" && existing.enabled && !existing.supports_tools
-          ? "no tool support"
-          : "disabled";
+        : !isOwnedEndpointEnabled(llmData, existing)
+          ? "endpoint disabled"
+          : kind === "task" && existing.enabled && !existing.supports_tools
+            ? "no tool support"
+            : "disabled";
       const name = existing ? (existing.display_name || existing.model_id) : selected;
       unavailableOption = {
         value: selected,
@@ -405,11 +442,14 @@ export function formatShareAllToast(res) {
 
 /**
  * Extracts a clear human-readable refusal reason from an API error (never
- * returning a bare "403 Forbidden" or empty string).
+ * returning a bare "403 Forbidden", "409 Conflict", "423 Locked", or empty string).
  */
 export function formatCrossEndpointRefusalError(err, fallback = "Only the Pod owner may make this cross-endpoint change.") {
+  const status = err && typeof err.status === "number" ? err.status : 0;
   const raw = String((err && err.message) || err || "").trim();
-  if (!raw || /^403\b/i.test(raw) || /^forbidden$/i.test(raw)) {
+  if (!raw || /^(403|409|423)\b/i.test(raw) || /^(forbidden|conflict|locked)$/i.test(raw)) {
+    if (status === 423) return "This encrypted Pod is locked. Unlock it before changing model settings.";
+    if (status === 409) return "This change could not be saved because the Pod or model requires confirmation or is not ready.";
     return fallback;
   }
   return raw;
