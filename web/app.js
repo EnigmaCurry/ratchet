@@ -10248,6 +10248,336 @@ function findLineBlockPrefix(rawDoc, startOff) {
   return m[1];
 }
 
+function extractInlineSliceFromTokens(tokens, baseOff, src, selStart, selEnd, out) {
+  let cursor = baseOff;
+  for (const tok of tokens || []) {
+    const raw = typeof tok.raw === "string" ? tok.raw : "";
+    let tokStart = cursor;
+    if (raw) {
+      const found = src.indexOf(raw, cursor);
+      if (found >= 0) tokStart = found;
+    }
+    const tokEnd = tokStart + raw.length;
+    cursor = tokEnd;
+
+    if (tokEnd <= selStart || tokStart >= selEnd) continue;
+
+    switch (tok.type) {
+      case "em":
+      case "strong":
+      case "del": {
+        const inner = typeof tok.text === "string" ? tok.text : "";
+        const delimLen = inner ? Math.floor((raw.length - inner.length) / 2) : 0;
+        const innerStart = tokStart + Math.max(0, delimLen);
+        const innerEnd = innerStart + inner.length;
+        const clampedStart = Math.max(selStart, innerStart);
+        const clampedEnd = Math.min(selEnd, innerEnd);
+        if (clampedEnd > clampedStart) {
+          if (Array.isArray(tok.tokens) && tok.tokens.length) {
+            extractInlineSliceFromTokens(tok.tokens, innerStart, src, clampedStart, clampedEnd, out);
+          } else {
+            const chunk = src.slice(clampedStart, clampedEnd);
+            out.push(typeof decodeBasicEntities === "function" ? decodeBasicEntities(chunk) : chunk);
+          }
+        }
+        break;
+      }
+      case "link": {
+        if (raw.startsWith("[")) {
+          const inner = typeof tok.text === "string" ? tok.text : "";
+          const labelStart = tokStart + 1;
+          const labelEnd = labelStart + inner.length;
+          const clampedStart = Math.max(selStart, labelStart);
+          const clampedEnd = Math.min(selEnd, labelEnd);
+          if (clampedEnd > clampedStart) {
+            if (Array.isArray(tok.tokens) && tok.tokens.length) {
+              extractInlineSliceFromTokens(tok.tokens, labelStart, src, clampedStart, clampedEnd, out);
+            } else {
+              const chunk = src.slice(clampedStart, clampedEnd);
+              out.push(typeof decodeBasicEntities === "function" ? decodeBasicEntities(chunk) : chunk);
+            }
+          }
+        } else if (raw.startsWith("<") && raw.endsWith(">")) {
+          const s = Math.max(tokStart + 1, selStart);
+          const e = Math.min(tokEnd - 1, selEnd);
+          if (e > s) out.push(src.slice(s, e));
+        } else {
+          const s = Math.max(tokStart, selStart);
+          const e = Math.min(tokEnd, selEnd);
+          if (e > s) out.push(src.slice(s, e));
+        }
+        break;
+      }
+      case "codespan": {
+        const m = raw.match(/^(`+)/);
+        const tickLen = m ? m[1].length : 0;
+        let innerStart = tokStart + tickLen;
+        let innerEnd = tokEnd - tickLen;
+        const body = src.slice(innerStart, innerEnd);
+        if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
+          innerStart += 1;
+          innerEnd -= 1;
+        }
+        const s = Math.max(innerStart, selStart);
+        const e = Math.min(innerEnd, selEnd);
+        if (e > s) out.push(src.slice(s, e));
+        break;
+      }
+      case "escape": {
+        if (selEnd > tokStart + 1) {
+          out.push(tok.text || "");
+        }
+        break;
+      }
+      case "br": {
+        out.push(" ");
+        break;
+      }
+      case "image": {
+        // Rendered as <img> (no text node) unless image src is rejected and falls back to alt text.
+        if (
+          typeof sanitizeImageSrc === "function" &&
+          !sanitizeImageSrc(tok.href) &&
+          typeof tok.text === "string" &&
+          tok.text &&
+          raw.startsWith("![")
+        ) {
+          const altStart = tokStart + 2;
+          const altEnd = altStart + tok.text.length;
+          const s = Math.max(altStart, selStart);
+          const e = Math.min(altEnd, selEnd);
+          if (e > s) out.push(src.slice(s, e));
+        }
+        break;
+      }
+      case "html": {
+        // configureMarkdown escapes raw HTML tokens into literal text nodes.
+        const s = Math.max(tokStart, selStart);
+        const e = Math.min(tokEnd, selEnd);
+        if (e > s) out.push(src.slice(s, e));
+        break;
+      }
+      default: {
+        if (Array.isArray(tok.tokens) && tok.tokens.length) {
+          extractInlineSliceFromTokens(tok.tokens, tokStart, src, selStart, selEnd, out);
+        } else {
+          const s = Math.max(tokStart, selStart);
+          const e = Math.min(tokEnd, selEnd);
+          if (e > s) {
+            const chunk = src.slice(s, e);
+            out.push(typeof decodeBasicEntities === "function" ? decodeBasicEntities(chunk) : chunk);
+          }
+        }
+      }
+    }
+  }
+}
+
+function splitMarkdownTableRowSpans(line, lineStart) {
+  const spans = [];
+  let i = 0;
+  while (i < line.length && line[i] === " ") i++;
+  if (i < line.length && line[i] === "|") i++;
+  let end = line.length;
+  while (end > i && line[end - 1] === " ") end--;
+  if (end > i && line[end - 1] === "|" && (end < 2 || line[end - 2] !== "\\")) end--;
+
+  let cellStart = i;
+  let inCode = 0;
+  for (let k = i; k < end; k++) {
+    const ch = line[k];
+    if (ch === "\\" && inCode === 0 && k + 1 < end) {
+      k++;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 1;
+      while (k + run < end && line[k + run] === "`") run++;
+      if (inCode === 0) inCode = run;
+      else if (inCode === run) inCode = 0;
+      k += run - 1;
+      continue;
+    }
+    if (ch === "|" && inCode === 0) {
+      spans.push({ start: lineStart + cellStart, end: lineStart + k });
+      cellStart = k + 1;
+    }
+  }
+  spans.push({ start: lineStart + cellStart, end: lineStart + end });
+  return spans;
+}
+
+function lexInlineSegmentSlice(rawDoc, segs, selStart, selEnd, chunks) {
+  if (!segs.length) return;
+  let clean = "";
+  const rawPos = [];
+  for (let si = 0; si < segs.length; si++) {
+    const seg = segs[si];
+    if (si > 0) {
+      clean += "\n";
+      rawPos.push(segs[si - 1].end);
+    }
+    for (let p = seg.start; p < seg.end; p++) {
+      clean += rawDoc[p];
+      rawPos.push(p);
+    }
+  }
+  if (!clean.trim()) return;
+
+  let cleanS = rawPos.length;
+  for (let i = 0; i < rawPos.length; i++) {
+    if (rawPos[i] >= selStart) {
+      cleanS = i;
+      break;
+    }
+  }
+  let cleanE = rawPos.length;
+  for (let i = 0; i < rawPos.length; i++) {
+    if (rawPos[i] >= selEnd) {
+      cleanE = i;
+      break;
+    }
+  }
+  if (cleanE <= cleanS) return;
+
+  const tokens = window.marked.Lexer.lexInline(clean);
+  const out = [];
+  extractInlineSliceFromTokens(tokens, 0, clean, cleanS, cleanE, out);
+  const txt = normalizeForSelectionMatch(out.join(""));
+  if (txt) chunks.push(txt);
+}
+
+function extractNonFenceInlineRange(rawDoc, boundStart, boundEnd, selStart, selEnd, chunks) {
+  const startPara = enclosingParagraphBounds(rawDoc, selStart);
+  const endPara = enclosingParagraphBounds(rawDoc, Math.max(selStart, selEnd - 1));
+  const regionStart = Math.max(boundStart, startPara.start);
+  const regionEnd = Math.min(boundEnd, endPara.end);
+  if (regionEnd <= regionStart) return;
+
+  const lines = [];
+  let pos = regionStart;
+  while (pos <= regionEnd) {
+    const nl = rawDoc.indexOf("\n", pos);
+    const lineEnd = nl < 0 || nl > regionEnd ? regionEnd : nl;
+    lines.push({ start: pos, end: lineEnd, text: rawDoc.slice(pos, lineEnd) });
+    if (nl < 0 || nl >= regionEnd) break;
+    pos = nl + 1;
+  }
+
+  // Mark which contiguous line runs belong to a GFM table (have a delimiter row).
+  const isTableLine = new Array(lines.length).fill(false);
+  if (typeof isTableDelimiterRow === "function") {
+    for (let i = 0; i < lines.length; i++) {
+      if (!isTableDelimiterRow(lines[i].text)) continue;
+      if (i > 0 && lines[i - 1].text.includes("|")) {
+        isTableLine[i] = true;
+        isTableLine[i - 1] = true;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (!lines[j].text.trim() || !lines[j].text.includes("|")) break;
+          isTableLine[j] = true;
+        }
+      }
+    }
+  }
+
+  let paraSegs = [];
+  const flushPara = () => {
+    if (!paraSegs.length) return;
+    const firstStart = paraSegs[0].start;
+    const lastEnd = paraSegs[paraSegs.length - 1].end;
+    if (lastEnd > selStart && firstStart < selEnd) {
+      lexInlineSegmentSlice(rawDoc, paraSegs, selStart, selEnd, chunks);
+    }
+    paraSegs = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln.text.trim()) {
+      flushPara();
+      continue;
+    }
+    if (isTableLine[i]) {
+      flushPara();
+      if (typeof isTableDelimiterRow === "function" && isTableDelimiterRow(ln.text)) continue;
+      if (ln.end <= selStart || ln.start >= selEnd) continue;
+      const cells = splitMarkdownTableRowSpans(ln.text, ln.start);
+      for (const cell of cells) {
+        if (cell.end <= selStart || cell.start >= selEnd) continue;
+        lexInlineSegmentSlice(rawDoc, [cell], selStart, selEnd, chunks);
+      }
+      continue;
+    }
+    const hm = ln.text.match(/^ {0,3}#{1,6}[ \t]+/);
+    if (hm) {
+      flushPara();
+      let hEnd = ln.end;
+      const strippedTrail = ln.text.slice(hm[0].length).replace(/[ \t]+#+[ \t]*$/, "");
+      hEnd = ln.start + hm[0].length + strippedTrail.length;
+      if (hEnd > selStart && ln.start + hm[0].length < selEnd) {
+        lexInlineSegmentSlice(rawDoc, [{ start: ln.start + hm[0].length, end: hEnd }], selStart, selEnd, chunks);
+      }
+      continue;
+    }
+    const bq = ln.text.match(/^ {0,3}(?:>[ \t]?)+/);
+    const afterBqOff = bq ? bq[0].length : 0;
+    const rest = ln.text.slice(afterBqOff);
+    const lm = rest.match(/^ *(?:[-*+]|\d+[.)])[ \t]+/);
+    if (lm) {
+      flushPara();
+      const bodyStart = ln.start + afterBqOff + lm[0].length;
+      paraSegs.push({ start: bodyStart, end: ln.end });
+    } else {
+      paraSegs.push({ start: ln.start + afterBqOff, end: ln.end });
+    }
+  }
+  flushPara();
+}
+
+function extractMarkedInlineNeedle(rawDoc, rawStart, rawEnd, fences) {
+  if (
+    typeof window === "undefined" ||
+    !window.marked ||
+    !window.marked.Lexer ||
+    typeof window.marked.Lexer.lexInline !== "function"
+  ) {
+    return null;
+  }
+  const chunks = [];
+  let pos = rawStart;
+  let prevFenceEnd = 0;
+
+  for (const b of fences || []) {
+    if (b.closeLineEnd < pos) {
+      prevFenceEnd = Math.min(rawDoc.length, b.closeLineEnd + 1);
+      continue;
+    }
+    if (b.openLineStart >= rawEnd) {
+      if (pos < rawEnd) {
+        extractNonFenceInlineRange(rawDoc, prevFenceEnd, b.openLineStart, pos, rawEnd, chunks);
+      }
+      pos = rawEnd;
+      break;
+    }
+    if (pos < b.openLineStart) {
+      extractNonFenceInlineRange(rawDoc, prevFenceEnd, b.openLineStart, pos, b.openLineStart, chunks);
+    }
+    const bs = Math.max(rawStart, b.bodyStart);
+    const be = Math.min(rawEnd, b.bodyEnd);
+    if (be > bs) {
+      const codeChunk = normalizeForSelectionMatch(rawDoc.slice(bs, be));
+      if (codeChunk) chunks.push(codeChunk);
+    }
+    prevFenceEnd = Math.min(rawDoc.length, b.closeLineEnd + 1);
+    pos = Math.max(pos, Math.min(rawEnd, prevFenceEnd));
+  }
+
+  if (pos < rawEnd) {
+    extractNonFenceInlineRange(rawDoc, prevFenceEnd, rawDoc.length, pos, rawEnd, chunks);
+  }
+  return normalizeForSelectionMatch(chunks.join(" "));
+}
+
 function repairInlineSelectionBoundaries(rawDoc, rawStart, rawEnd, repairStart = true, repairEnd = true) {
   let snippet = rawDoc.slice(rawStart, rawEnd);
   if (!snippet || (!repairStart && !repairEnd)) return snippet;
@@ -10280,29 +10610,31 @@ function repairInlineSelectionBoundaries(rawDoc, rawStart, rawEnd, repairStart =
 
   if (startLink && endLink && startLink === endLink) {
     if (rawStart < startLink.textEnd) {
-      const s = Math.max(rawStart, startLink.textStart);
-      const e = Math.min(rawEnd, startLink.textEnd);
-      return rawDoc.slice(s, Math.max(s, e));
+      rawStart = Math.max(rawStart, startLink.textStart);
+      rawEnd = Math.min(rawEnd, startLink.textEnd);
+      effStart = rawStart;
+      effEnd = rawEnd;
+    } else {
+      return "";
     }
-    return "";
-  }
-  if (startLink && rawStart > startLink.linkStart) {
-    if (rawStart < startLink.textEnd) {
-      leadPrefix = rawDoc.slice(Math.max(rawStart, startLink.textStart), startLink.textEnd);
+  } else {
+    if (startLink && rawStart > startLink.linkStart) {
+      if (rawStart < startLink.textEnd) {
+        leadPrefix = rawDoc.slice(Math.max(rawStart, startLink.textStart), startLink.textEnd);
+      }
+      effStart = startLink.linkEnd;
     }
-    effStart = startLink.linkEnd;
-  }
-  if (endLink && rawEnd < endLink.linkEnd) {
-    if (rawEnd > endLink.textStart) {
-      trailSuffix = rawDoc.slice(endLink.textStart, Math.min(rawEnd, endLink.textEnd));
+    if (endLink && rawEnd < endLink.linkEnd) {
+      if (rawEnd > endLink.textStart) {
+        trailSuffix = rawDoc.slice(endLink.textStart, Math.min(rawEnd, endLink.textEnd));
+      }
+      effEnd = endLink.linkStart;
     }
-    effEnd = endLink.linkStart;
   }
 
   snippet = leadPrefix + (effEnd > effStart ? rawDoc.slice(effStart, effEnd) : "") + trailSuffix;
 
-  // 2. Repair paired inline delimiters (`code`, **bold**, __bold__, ~~strike~~, *em*, _em_)
-  //    strictly straddling rawStart or rawEnd without touching literal * or _ outside real spans.
+  // 2. Fallback delimiter repair when marked.Lexer.lexInline is unavailable.
   const spans = [];
   const codeRanges = [];
   const codeRe = /(`+)(?!`)([\s\S]+?)(?<!`)\1/g;
@@ -10327,8 +10659,8 @@ function repairInlineSelectionBoundaries(rawDoc, rawStart, rawEnd, repairStart =
     { delim: "**", re: /\*\*(?!\s)(?:[^*\n]|\*(?!\*))+?(?<!\s)\*\*/g },
     { delim: "__", re: /(?<![\w])__(?!\s)(?:[^_\n]|_(?!_))+?(?<!\s)__(?![\w])/g },
     { delim: "~~", re: /~~(?!\s)[^~\n]+?(?<!\s)~~/g },
-    { delim: "*", re: /(?<!\*)\*(?!\s|\*)[^*\n]+?(?<!\s)\*(?!\*)/g },
-    { delim: "_", re: /(?<![\w_])_(?!\s|_)[^_\n]+?(?<!\s)_(?![\w_])/g },
+    { delim: "*", re: /(?<!\*)\*(?!\s|\*)(?:[^*\n]|\*\*)+?(?<!\s)\*(?!\*)/g },
+    { delim: "_", re: /(?<![\w_])_(?!\s|_)(?:[^_\n]|__)+?(?<!\s)_(?![\w_])/g },
   ];
   for (const pat of inlinePatterns) {
     let im;
@@ -10442,6 +10774,11 @@ function renderMarkdownNeedle(rawDoc, rawStart, rawEnd, rawFallbackText, withInl
     }
 
     if (e <= s) return "";
+
+    if (withInlineRepair) {
+      const astNorm = extractMarkedInlineNeedle(rawDoc, rawStart, rawEnd, fences);
+      if (astNorm !== null) return astNorm;
+    }
 
     const tableCtx = !fencePrefix ? findEnclosingRawTableContext(rawDoc, s, e) : { prefix: "", suffix: "" };
     let snippet = withInlineRepair

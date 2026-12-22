@@ -1448,6 +1448,24 @@ verifyFinalizeCase(
 
   const codeToItalicMd = "Compare \x60first_fn()\x60 with *second option* today.";
   verifyFinalizeCase("two-inline-spans-code-to-italic", codeToItalicMd, "fn()\x60 with *second", "fn() with second");
+
+  // Nested inline formatting: bold in italic, italic in bold, code inside either, links with emphasis, strikethrough.
+  const boldInItalic = "See *italic **bold text** more* end.";
+  verifyFinalizeCase("nested-bold-in-italic-before-to-inside", boldInItalic, "See *italic **bold", "See italic bold");
+  verifyFinalizeCase("nested-bold-in-italic-inside-to-after", boldInItalic, "text** more* end.", "text more end.");
+
+  const italicInBold = "See **bold *italic text* more** end.";
+  verifyFinalizeCase("nested-italic-in-bold-before-to-inside", italicInBold, "See **bold *ital", "See bold ital");
+  verifyFinalizeCase("nested-italic-in-bold-inside-to-after", italicInBold, "text* more** end.", "text more end.");
+
+  const codeInItalic = "See *italic \x60code_fn()\x60 more* end.";
+  verifyFinalizeCase("nested-code-in-italic-before-to-inside", codeInItalic, "See *italic \x60code_fn", "See italic code_fn");
+
+  const linkWithEm = "See [**bold text** and *italic*](https://example.com) now.";
+  verifyFinalizeCase("nested-link-with-emphasis-inside", linkWithEm, "text** and *ital", "text and ital");
+
+  const strikeNested = "See ~~strike **bold** and *italic* more~~ end.";
+  verifyFinalizeCase("nested-strike-with-bold-italic", strikeNested, "ld** and *it", "ld and it");
 }
 
 // Extra 11: literal asterisks and underscores that are NOT markup
