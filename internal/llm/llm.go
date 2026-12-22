@@ -39,6 +39,8 @@ type Client struct {
 	seq        uint64
 	heap       jobHeap
 	act        int
+	wg         sync.WaitGroup
+	activeWG   *sync.WaitGroup
 	vclock     map[model.Priority]uint64
 	userFinish map[model.Priority]map[string]uint64
 }
@@ -52,7 +54,7 @@ type job struct {
 	ctx            context.Context
 	req            model.ChatRequest
 	beforeDispatch func(context.Context) error
-	afterDispatch  func(model.ChatResponse, time.Duration, error)
+	afterDispatch  func(model.ChatRequest, model.ChatResponse, time.Duration, error)
 	onDelta        func(model.StreamDelta)
 	resultCh       chan jobResult
 }
@@ -69,6 +71,10 @@ func NewClient(baseURL, apiKey, defaultModel string, maxConcurrent, defaultMaxTo
 }
 
 func newClientWithOptions(baseURL, apiKey string, headers map[string]string, defaultModel string, maxConcurrent, defaultMaxTokens int, httpc *http.Client) *Client {
+	return newClientWithWG(baseURL, apiKey, headers, defaultModel, maxConcurrent, defaultMaxTokens, httpc, nil)
+}
+
+func newClientWithWG(baseURL, apiKey string, headers map[string]string, defaultModel string, maxConcurrent, defaultMaxTokens int, httpc *http.Client, activeWG *sync.WaitGroup) *Client {
 	if maxConcurrent < 1 {
 		maxConcurrent = 1
 	}
@@ -94,8 +100,12 @@ func newClientWithOptions(baseURL, apiKey string, headers map[string]string, def
 		maxConcurrent:    maxConcurrent,
 		defaultMaxTokens: defaultMaxTokens,
 		httpc:            httpc,
+		activeWG:         activeWG,
 		vclock:           map[model.Priority]uint64{},
 		userFinish:       map[model.Priority]map[string]uint64{},
+	}
+	if c.activeWG == nil {
+		c.activeWG = &c.wg
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.schedulerLoop()
@@ -139,7 +149,7 @@ func (c *Client) completeStreamWithPreCheck(ctx context.Context, req model.ChatR
 	return c.completeStreamWithHooks(ctx, req, beforeDispatch, nil, onDelta)
 }
 
-func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, afterDispatch func(model.ChatResponse, time.Duration, error), onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, afterDispatch func(model.ChatRequest, model.ChatResponse, time.Duration, error), onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	userID := strings.TrimSpace(req.UserID)
 	if userID == "" {
 		userID = "_default"
@@ -197,11 +207,15 @@ func (c *Client) schedulerLoop() {
 			return
 		}
 		for c.act < c.maxConcurrent {
+			if c.closed {
+				return
+			}
 			j := c.popPendingLocked()
 			if j == nil {
 				break
 			}
 			c.act++
+			c.activeWG.Add(1)
 			c.mu.Unlock()
 			go c.runAndRelease(j)
 			c.mu.Lock()
@@ -227,6 +241,7 @@ func (c *Client) popPendingLocked() *job {
 }
 
 func (c *Client) runAndRelease(j *job) {
+	defer c.activeWG.Done()
 	var resp model.ChatResponse
 	var err error
 	if j.beforeDispatch != nil {
@@ -234,10 +249,11 @@ func (c *Client) runAndRelease(j *job) {
 	}
 	if err == nil {
 		start := time.Now()
-		resp, err = c.runStream(j.ctx, j.req, j.onDelta)
+		var sentReq model.ChatRequest
+		resp, sentReq, err = c.runStream(j.ctx, j.req, j.onDelta)
 		dur := time.Since(start)
 		if j.afterDispatch != nil {
-			j.afterDispatch(resp, dur, err)
+			j.afterDispatch(sentReq, resp, dur, err)
 		}
 	}
 	j.resultCh <- jobResult{resp: resp, err: err}
@@ -314,7 +330,7 @@ func toWireMessages(msgs []model.ChatMessage) []wireChatMessage {
 	return out
 }
 
-func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, model.ChatRequest, error) {
 	cur := req
 	resp, err := c.runStreamOnce(ctx, cur, onDelta)
 	if err != nil && !c.noStreamOptions.Load() && isUnsupportedStreamOptionsErr(err) {
@@ -333,7 +349,7 @@ func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta f
 			resp.VisionFallbackError = origErr
 		}
 	}
-	return resp, err
+	return resp, cur, err
 }
 
 // isUnsupportedStreamOptionsErr reports an upstream 400/422 that names
@@ -442,6 +458,11 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 
 	var requestSent atomic.Bool
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) {
+			// Reset on each transport connection attempt so a transport-level
+			// retry (e.g. HTTP/2 REFUSED_STREAM) is judged afresh.
+			requestSent.Store(false)
+		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				requestSent.Store(true)

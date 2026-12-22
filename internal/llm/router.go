@@ -19,6 +19,11 @@ import (
 const (
 	defaultRouterPoolIdleTTL      = 10 * time.Minute
 	defaultRouterPoolReapInterval = 1 * time.Minute
+	// routerCloseDrainTimeout bounds how long Router.Close waits for active
+	// runAndRelease goroutines to finish their afterDispatch usage callbacks
+	// before closing the async usage writer (preventing shutdown loss on
+	// cancelled calls without deadlocking if an upstream call hangs forever).
+	routerCloseDrainTimeout = 3 * time.Second
 )
 
 // Router resolves per-user / per-bot LLM endpoints and models and dispatches
@@ -30,11 +35,13 @@ type Router struct {
 	cfg    config.Config
 	usage  *usageWriter
 
-	mu      sync.Mutex
-	closed  bool
-	pools   map[string]*endpointPool
-	idleTTL time.Duration
-	stopCh  chan struct{}
+	mu           sync.Mutex
+	closed       bool
+	pools        map[string]*endpointPool
+	idleTTL      time.Duration
+	drainTimeout time.Duration
+	stopCh       chan struct{}
+	activeWG     sync.WaitGroup
 }
 
 type endpointPool struct {
@@ -47,13 +54,14 @@ type endpointPool struct {
 // NewRouter constructs an llm.Router backed by st and sealer.
 func NewRouter(st model.Store, sealer *secrets.Sealer, cfg config.Config) *Router {
 	r := &Router{
-		store:   st,
-		sealer:  sealer,
-		cfg:     cfg,
-		usage:   newUsageWriter(st),
-		pools:   map[string]*endpointPool{},
-		idleTTL: defaultRouterPoolIdleTTL,
-		stopCh:  make(chan struct{}),
+		store:        st,
+		sealer:       sealer,
+		cfg:          cfg,
+		usage:        newUsageWriter(st),
+		pools:        map[string]*endpointPool{},
+		idleTTL:      defaultRouterPoolIdleTTL,
+		drainTimeout: routerCloseDrainTimeout,
+		stopCh:       make(chan struct{}),
 	}
 	go r.reapIdlePoolsLoop(defaultRouterPoolReapInterval)
 	return r
@@ -123,11 +131,32 @@ func (r *Router) Close() {
 		pools = append(pools, p)
 	}
 	r.pools = map[string]*endpointPool{}
+	drainTimeout := r.drainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = routerCloseDrainTimeout
+	}
 	r.mu.Unlock()
 
 	for _, p := range pools {
 		p.client.Close()
 	}
+
+	// Wait with a bounded timeout for active runAndRelease goroutines to finish
+	// unwinding and invoke afterDispatch before closing the async usage writer.
+	// Because every pool has been closed above and r.closed is true, no new
+	// activeWG.Add(1) calls can happen after this point.
+	drained := make(chan struct{})
+	go func() {
+		r.activeWG.Wait()
+		close(drained)
+	}()
+	timer := time.NewTimer(drainTimeout)
+	select {
+	case <-drained:
+	case <-timer.C:
+	}
+	timer.Stop()
+
 	if r.usage != nil {
 		r.usage.Close()
 	}
@@ -179,16 +208,15 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 		req.ReasoningEffort = target.DefaultReasoningEffort
 	}
 	var preCheck func(context.Context) error
-	var afterDispatch func(model.ChatResponse, time.Duration, error)
+	var afterDispatch func(model.ChatRequest, model.ChatResponse, time.Duration, error)
 	if r.store != nil && strings.TrimSpace(target.ModelRowID) != "" {
 		reqUID := req.UserID
 		preCheck = func(pctx context.Context) error {
 			return r.verifyTargetBeforeDispatch(pctx, target, reqUID)
 		}
 		if r.usage != nil {
-			reqSnapshot := req
-			afterDispatch = func(resp model.ChatResponse, dur time.Duration, callErr error) {
-				r.recordCompletedCallUsage(target, reqSnapshot, resp, dur, callErr)
+			afterDispatch = func(sentReq model.ChatRequest, resp model.ChatResponse, dur time.Duration, callErr error) {
+				r.recordCompletedCallUsage(target, sentReq, resp, dur, callErr)
 			}
 		}
 	}
@@ -373,7 +401,7 @@ func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), erro
 	}
 	if entry == nil {
 		httpc := NewHTTPClient(URLPolicy{AllowPrivate: t.AllowPrivateURLs}, 0)
-		client := newClientWithOptions(t.BaseURL, t.APIKey, t.Headers, "", maxConc, fallbackMaxTokens, httpc)
+		client := newClientWithWG(t.BaseURL, t.APIKey, t.Headers, "", maxConc, fallbackMaxTokens, httpc, &r.activeWG)
 		entry = &endpointPool{
 			client:     client,
 			configHash: hash,

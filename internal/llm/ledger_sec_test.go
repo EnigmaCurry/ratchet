@@ -3,12 +3,17 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -257,4 +262,320 @@ func TestLedgerSec_HostileEndpointOverflowAndNegativeUsage(t *testing.T) {
 			t.Fatalf("mode 4 negative cached failed: %+v", rep4.Totals)
 		}
 	})
+}
+
+// Verifies Router.Close() drains active runAndRelease goroutines (within a
+// bounded timeout) before closing usageWriter so cancelled in-flight calls'
+// estimated usage is preserved on graceful shutdown.
+func TestLedgerSec_ShutdownDropsCancelledInFlightUsage(t *testing.T) {
+	ctx := context.Background()
+	bodyReceived := make(chan struct{})
+	releaseServer := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		close(bodyReceived)
+		<-releaseServer
+	}))
+	defer srv.Close()
+
+	st, r, u, _, tgt := setupLedgerSecRouter(t, srv.URL, "", nil)
+	callCtx, cancelCall := context.WithCancel(ctx)
+	req := model.ChatRequest{
+		UserID:   u.ID,
+		BotID:    "bot-sec",
+		Purpose:  model.UsagePurposeTurn,
+		Target:   tgt,
+		Messages: []model.ChatMessage{{Role: "user", Content: "prompt sent before shutdown"}},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.CompleteStream(callCtx, req, func(model.StreamDelta) {})
+		done <- err
+	}()
+
+	<-bodyReceived
+	cancelCall()
+	<-done
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		close(releaseServer)
+	}()
+	r.Close()
+
+	rep, err := st.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: u.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Totals.Calls != 1 || rep.Totals.EstimatedCalls != 1 {
+		t.Fatalf("Router.Close() lost cancelled in-flight usage: %+v", rep.Totals)
+	}
+}
+
+// Verifies Router.Close() never deadlocks when an upstream call never returns.
+func TestRouterCloseDrainTimeoutDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	inHandler := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inHandler)
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	_, r, u, _, tgt := setupLedgerSecRouter(t, srv.URL, "", nil)
+	r.drainTimeout = 60 * time.Millisecond
+
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		_, _ = r.CompleteStream(callCtx, model.ChatRequest{
+			UserID:   u.ID,
+			BotID:    "bot-sec",
+			Purpose:  model.UsagePurposeTurn,
+			Target:   tgt,
+			Messages: []model.ChatMessage{{Role: "user", Content: "hung call"}},
+		}, nil)
+	}()
+
+	<-inHandler
+	start := time.Now()
+	r.Close()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Router.Close() did not respect bounded drain timeout: took %s", elapsed)
+	}
+}
+
+// Verifies vision-fallback retry (where ImageURLs are stripped after an
+// unsupported-image error) estimates prompt tokens from the stripped text-only
+// request actually sent rather than overcounting EstimatedTokensPerImage.
+func TestVisionFallbackEstimatesStrippedRequest(t *testing.T) {
+	ctx := context.Background()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, `{"error":{"message":"image_url multimodal input not supported"}}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"no vision available\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	st, r, u, _, tgt := setupLedgerSecRouter(t, srv.URL, "", nil)
+	_, err := r.CompleteStream(ctx, model.ChatRequest{
+		UserID:  u.ID,
+		BotID:   "bot-sec",
+		Purpose: model.UsagePurposeTurn,
+		Target:  tgt,
+		Messages: []model.ChatMessage{{
+			Role:      "user",
+			Content:   "describe these images",
+			ImageURLs: []string{"data:image/png;base64,AAA", "data:image/png;base64,BBB"},
+		}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("CompleteStream vision fallback: %v", err)
+	}
+	if err := r.FlushUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := st.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: u.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Totals.Calls != 1 || rep.Totals.EstimatedCalls != 1 {
+		t.Fatalf("expected 1 estimated call, got %+v", rep.Totals)
+	}
+	// Two images would add 2*765=1530 tokens if estimated from the pre-strip request;
+	// the stripped text-only fallback prompt is ~100 tokens.
+	if rep.Totals.PromptTokens >= EstimatedTokensPerImage {
+		t.Fatalf("vision fallback overcounted stripped images: prompt_tokens=%d (per-image=%d)", rep.Totals.PromptTokens, EstimatedTokensPerImage)
+	}
+}
+
+// No secrets in ledger rows or logs; slow DB does not block turns; retries
+// (stream_options + reasoning_effort) do not double-record.
+func TestLedgerSec_NoSecretsSlowDBAndNoDoubleRecord(t *testing.T) {
+	ctx := context.Background()
+	const (
+		secretPrompt = "SUPER_SECRET_PROMPT_DO_NOT_LOG_12345"
+		secretKey    = "sk-super-secret-api-key-987654321"
+		secretHdrVal = "Bearer-Custom-Secret-Header-55555"
+	)
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			http.Error(w, `{"error":{"message":"unknown field stream_options"}}`, http.StatusBadRequest)
+			return
+		}
+		if n == 2 {
+			http.Error(w, `{"error":{"message":"unsupported parameter reasoning_effort"}}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"TOP_SECRET_COMPLETION_ABCDE\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	st, r, u, _, tgt := setupLedgerSecRouter(t, srv.URL, secretKey, map[string]string{"X-Custom-Auth": secretHdrVal})
+	req := model.ChatRequest{
+		UserID:          u.ID,
+		BotID:           "bot-sec",
+		Purpose:         model.UsagePurposeTurn,
+		ReasoningEffort: "high",
+		Target:          tgt,
+		Messages:        []model.ChatMessage{{Role: "user", Content: secretPrompt}},
+	}
+	if _, err := r.CompleteStream(ctx, req, func(model.StreamDelta) {}); err != nil {
+		t.Fatalf("CompleteStream with retries: %v", err)
+	}
+	if err := r.FlushUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 HTTP attempts (2 retries + 1 success), got %d", attempts.Load())
+	}
+	rep, err := st.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: u.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Totals.Calls != 1 || rep.Totals.PromptTokens != 120 || rep.Totals.CompletionTokens != 30 {
+		t.Fatalf("double-record or wrong counts on retry: %+v", rep.Totals)
+	}
+
+	logs := logBuf.String()
+	for _, secret := range []string{secretPrompt, secretKey, secretHdrVal, "TOP_SECRET_COMPLETION_ABCDE"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("SECRET LEAKED IN LOGS (%q): %s", secret, logs)
+		}
+	}
+
+	slowSt := &slowUsageStore{Store: st, delay: 100 * time.Millisecond}
+	w := newUsageWriter(slowSt)
+	start := time.Now()
+	for i := 0; i < 700; i++ {
+		w.enqueue(model.LLMUsageEvent{
+			SpenderUserID: u.ID,
+			LLMModelID:    "m-sec",
+			Purpose:       model.UsagePurposeTurn,
+			PromptTokens:  10,
+		})
+	}
+	elapsed := time.Since(start)
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("usageWriter.enqueue blocked caller for %s under slow DB", elapsed)
+	}
+	if w.dropped.Load() == 0 {
+		t.Fatalf("expected buffer cap (512) to drop excess events under slow DB, dropped=0")
+	}
+	w.Close()
+}
+
+type slowUsageStore struct {
+	model.Store
+	delay time.Duration
+	mu    sync.Mutex
+}
+
+func (s *slowUsageStore) InsertLLMUsageBatch(ctx context.Context, events []model.LLMUsageEvent) error {
+	select {
+	case <-time.After(s.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
+// Verify httptrace.WroteRequest works over real HTTP/2 (cancel before vs after body written).
+func TestLedgerSec_HTTP2CancelBeforeAndAfterBodyWritten(t *testing.T) {
+	ctx := context.Background()
+	bodyWritten := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2 request, got %s", r.Proto)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		select {
+		case <-bodyWritten:
+		default:
+			close(bodyWritten)
+		}
+		<-release
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	tr.ForceAttemptHTTP2 = true
+	httpc := &http.Client{Transport: tr}
+
+	client := newClientWithOptions(srv.URL, "", nil, "m-h2", 2, 1024, httpc)
+	defer client.Close()
+
+	preCtx, preCancel := context.WithCancel(ctx)
+	preCancel()
+	var reachedPre atomic.Bool
+	donePre := make(chan struct{})
+	_, _ = client.completeStreamWithHooks(preCtx, model.ChatRequest{
+		Model:    "m-h2",
+		Messages: []model.ChatMessage{{Role: "user", Content: "pre-cancel h2"}},
+	}, nil, func(_ model.ChatRequest, resp model.ChatResponse, _ time.Duration, _ error) {
+		reachedPre.Store(resp.ReachedEndpoint)
+		close(donePre)
+	}, func(model.StreamDelta) {})
+	select {
+	case <-donePre:
+		if reachedPre.Load() {
+			t.Fatalf("HTTP/2 pre-cancelled call wrongly reported ReachedEndpoint=true")
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	postCtx, postCancel := context.WithCancel(ctx)
+	var reachedPost atomic.Bool
+	donePost := make(chan struct{})
+	go func() {
+		_, _ = client.completeStreamWithHooks(postCtx, model.ChatRequest{
+			Model:    "m-h2",
+			Messages: []model.ChatMessage{{Role: "user", Content: "post-body-cancel h2"}},
+		}, nil, func(_ model.ChatRequest, resp model.ChatResponse, _ time.Duration, _ error) {
+			reachedPost.Store(resp.ReachedEndpoint)
+			close(donePost)
+		}, func(model.StreamDelta) {})
+	}()
+
+	<-bodyWritten
+	postCancel()
+	select {
+	case <-donePost:
+		if !reachedPost.Load() {
+			t.Fatalf("HTTP/2 post-body pre-header cancel reported ReachedEndpoint=false, want true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for HTTP/2 afterDispatch")
+	}
 }
