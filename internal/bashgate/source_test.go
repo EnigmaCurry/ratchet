@@ -49,6 +49,14 @@ func TestSourceLayout(t *testing.T) {
 		{"cat <<'E'\nx\\\n\tE\ny\nE", ActionAsk},
 		{"cat <<\\\n-E\n\tb\n\tE\nrm -rf data", ActionAsk},
 		{"cat <<E\n$(cat <<F\na\nF\n)\nE", ActionAsk},
+		// a body line that starts like the end marker and has a `)`
+		{"echo $(cat <<'E'\nb\nE evil x; evil c)", ActionAsk},
+		{"echo \"$(cat <<'EOF'\nb\nEOFx; evil c)\"\nEOF\n)\"", ActionAsk},
+		{"echo \"$(cat <<EOF\nb\nEOF evil c)\"\nEOF\n)\"", ActionAsk},
+		{"echo \"$(cat <<-EOF\nb\n\t\tEOF evil c)\"\nEOF\n)\"", ActionAsk},
+		{"cat <<EOF\nEOF (old)\nEOF", ActionAsk},
+		{"cat <<EOF\nEOF old\n(EOF)\nEOF", ActionAllow},
+		{"cat <<'EOF'\n EOF (old)\nEOF", ActionAllow},
 		// here-document inside a substitution
 		{"git commit -m \"$(cat <<'EOF'\nfix: x\n\nit's \"y\"\nEOF\n)\"", ActionAllow},
 		{"git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\" && git push", ActionAllow},

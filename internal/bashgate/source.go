@@ -137,11 +137,22 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 						return false
 					}
 				}
+				marker := strings.Trim(word, `'"`)
+				lines := strings.Split(text(body), "\n")
+				for _, line := range lines {
+					if x.Op == syntax.DashHdoc {
+						line = strings.TrimLeft(line, "\t")
+					}
+					// Inside `$(...)` bash ends the text at such a line and
+					// runs the rest of it.
+					if rest, ok := strings.CutPrefix(line, marker); ok && strings.Contains(rest, ")") {
+						fail("uses a here-document with a line that starts like its end marker and has a closing parenthesis; bash can end the text there and run the rest, so choose another end marker")
+						return false
+					}
+				}
 				if word[0] != '\'' && word[0] != '"' {
 					return true
 				}
-				marker := strings.Trim(word, `'"`)
-				lines := strings.Split(text(body), "\n")
 				for i := 0; i+1 < len(lines); i++ {
 					if strings.HasSuffix(lines[i], `\`) && strings.HasPrefix(strings.TrimLeft(lines[i+1], " \t"), marker) {
 						return true // stays refused below

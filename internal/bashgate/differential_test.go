@@ -40,8 +40,9 @@ func newDiffWorker(t testing.TB) *diffWorker {
 	if err := os.Mkdir(w.bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// One write per command, so that lines of commands running at the same time stay apart.
-	stub := "#!/bin/bash\nr=${0##*/}; for a in \"$@\"; do r+=$'\\037'$a; done; printf '%s\\0' \"$r\" >>\"$RATCHET_LOG\"\n"
+	// One write per command, so that lines of commands running at the same time
+	// stay apart. bash writes up to each newline, so newlines travel as \x1e.
+	stub := "#!/bin/bash\nr=${0##*/}; for a in \"$@\"; do r+=$'\\037'$a; done; printf '%s\\0' \"${r//$'\\n'/$'\\036'}\" >>\"$RATCHET_LOG\"\n"
 	for _, s := range differentialStubs {
 		if err := os.WriteFile(filepath.Join(w.bin, s), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
@@ -72,7 +73,7 @@ func (w *diffWorker) run(script string) ([]string, bool) {
 	msg, _ := c.CombinedOutput() // also waits for background jobs, which hold the pipe
 	w.refused = strings.Contains(string(msg), "syntax error")
 	b, _ := os.ReadFile(w.log)
-	out := strings.TrimSuffix(string(b), "\x00")
+	out := strings.ReplaceAll(strings.TrimSuffix(string(b), "\x00"), "\x1e", "\n")
 	if out == "" {
 		return nil, ctx.Err() == nil
 	}
@@ -172,12 +173,13 @@ var differentialBases = []string{
 	"echo \"$(echo \"$(evil x)\")\"", "while evil x; do exit; done", "echo \"$(cat <<E\n)\nE\nevil x)\"", "echo \"$(cat <<'E'\n)\nE\n)\"; evil x", "echo `echo \\`evil x\\``",
 	"git commit -m \"$(cat <<'EOF'\nfix: it's a \"test\"\n\nbody $(evil y)\nEOF\n)\"; evil x",
 	"echo \"$(cat <<E\nb\nE\nevil a ; ok c)\"", "echo $(cat <<'E'\nb\nE\nevil a; ok c)", "echo \"$(ok \"$(cat <<E\nb\nE\n)\"; evil x)\"", "echo \"$(cat <<'E')\nb\nE\n)\"; evil x", "cat <<E\n$(ok <<F\na\nF\n)\nE\nevil x",
+	"echo $(cat <<'E'\nb\nE evil x; evil c)", "echo \"$(cat <<E\nb\nEF evil c)\"\nE\n)\"", "echo $(cat <<-E\n\tb\n\tE evil c)",
 	"evil 'a b' \"c d\" e\\ f", "evil -f --x=y a", "evil \"$A\" b", "evil a*b ./c", "evil ~/x '~/x'", "evil {a,b}", "evil D=~/x 'D=~/x' D=a:~", "evil D=a\\\":~ D=\"a\":~/x D[1]=~ D+=~", "evil a=~ --x=~/y", "evil '' \"\"", "evil \u00e9 '\u00a0'",
 }
 
 var differentialInserts = []string{
 	"\\\n", "\\\n", "\\\n", " \\\n", " \\\n ", "\\\r\n", "\r", "\r\n", "\\", "\\\\", "\n", "'", "\"", "`", "$", "#", " #", " ", "\t", "{", "}", "(", ")", "''", "\"\"",
-	"\\\n\\\n", "!", "-", "<", "<<E\n", "<<'E'\n", "<<-E\n", "\nE\n", "\n\tE\n", "E", "&", ";", "=", "\u00a0", "\u0085", "\u2028", "\v", "\f", "\x01", "\u200b", "$(", "${", "\\$", "\\\"", "\\'",
+	"\\\n\\\n", "!", "-", "<", "<<E\n", "<<'E'\n", "<<-E\n", "\nE\n", "\n\tE\n", "E", "&", ";", "=", "\u00a0", "\u0085", "\u2028", "\v", "\f", "\x01", "\u200b", "$(", "${", "\\$", "\\\"", "\\'", "\nE evil z)", "\nEF; evil z)\nE\n",
 }
 
 var differentialPieces = []string{
@@ -286,6 +288,8 @@ func TestDifferentialSeesKnownDifferences(t *testing.T) {
 		"cat <<E\nx\nE\\\n\nevil x",
 		"cat <<\\\n-E\n\tb\n\tE\nevil x",
 		"echo ok \\\r\nevil x",
+		"echo $(cat <<'E'\nb\nE evil x; evil c)",
+		"echo \"$(cat <<-E\nb\n\tE evil x)\"\nE\n)\"",
 	} {
 		if p := ParseCommand(s); !p.Opaque {
 			t.Errorf("%q is readable", s)
