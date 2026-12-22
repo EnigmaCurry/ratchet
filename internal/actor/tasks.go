@@ -761,7 +761,8 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	if facts != "" {
 		result += "\n\n" + facts
 	}
-	if _, err := e.deps.Store.CloseTask(tc.ctx, tc.bot.ID, result); err != nil {
+	closed, err := e.deps.Store.CloseTask(tc.ctx, tc.bot.ID, result)
+	if err != nil {
 		return "", err
 	}
 
@@ -769,6 +770,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		Action:          model.TaskActionCompleted,
 		TaskID:          tc.bot.ID,
 		TaskTitle:       displayTaskTitle(tc.bot),
+		TaskMode:        closed.EffectiveTaskMode(),
 		Summary:         summary,
 		Output:          output,
 		Facts:           facts,
@@ -797,6 +799,9 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 			task:          tc.bot.ID,
 		})
 	}
+
+	// Notify live UI clients that the task transitioned to closed.
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: closed.ID, Payload: closed})
 
 	// Terminal: stop any further tool calls this turn. The turn's own context is
 	// deliberately NOT cancelled — only a user Close cancels an active turn.

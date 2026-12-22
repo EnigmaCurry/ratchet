@@ -468,6 +468,9 @@ func TestCompleteTaskTerminalAndHandover(t *testing.T) {
 	sc, _ := env.store.CreateSchedule(ctx, model.Schedule{BotID: task.ID, Prompt: "tick", Enabled: true})
 	env.sandbox.reassignedProcs = []string{"proc-1", "proc-2"}
 
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
 	// The task's turn calls complete_task; the parent's wakeup turn then
 	// acknowledges it (both use the parent's effective model).
 	env.llm.byModel[parent.Model] = []model.ChatResponse{
@@ -563,6 +566,26 @@ func TestCompleteTaskTerminalAndHandover(t *testing.T) {
 	// then the parent's acknowledgment) and no further task iteration.
 	if env.llm.requestCount() != 2 {
 		t.Errorf("expected 2 LLM calls (task + parent ack), got %d", env.llm.requestCount())
+	}
+
+	// complete_task must publish bot_updated with task_status=closed so live UI
+	// clients immediately see the one-off task close without reloading.
+	var sawClosedUpdate bool
+	for drain := true; drain; {
+		select {
+		case ev := <-ch:
+			if ev.Type == "bot_updated" && ev.BotID == task.ID {
+				b, ok := ev.Payload.(model.Bot)
+				if ok && b.TaskStatus == model.TaskStatusClosed && b.TaskMode == model.TaskModeOneOff {
+					sawClosedUpdate = true
+				}
+			}
+		default:
+			drain = false
+		}
+	}
+	if !sawClosedUpdate {
+		t.Errorf("expected bot_updated SSE with task_status=closed and task_mode=one_off on complete_task")
 	}
 }
 
