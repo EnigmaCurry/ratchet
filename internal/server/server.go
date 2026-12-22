@@ -111,10 +111,13 @@ type Server struct {
 	authRateLimit    *ipRateLimiter
 	loginDecoyOnce   sync.Once
 	loginDecoyKey    []byte
-	webhookRateLimit   *ipRateLimiter
-	llmProbeRateLimit  *ipRateLimiter
-	fallbackSealerOnce sync.Once
-	fallbackSealer     *secrets.Sealer
+	webhookRateLimit       *ipRateLimiter
+	llmProbeRateLimit      *ipRateLimiter
+	llmProbeSemMu          sync.Mutex
+	llmProbeInFlightGlobal int
+	llmProbeInFlightByUser map[string]int
+	fallbackSealerOnce     sync.Once
+	fallbackSealer         *secrets.Sealer
 	podSSH           *podSSHManager
 	preview          *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
 	previewCDP       *previewCDPManager // Pod-local headless Chromium CDP preview manager
@@ -142,9 +145,10 @@ func New(deps Deps) *Server {
 		pushRateLimit:    newIPRateLimiter(5, 15*time.Minute),
 		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
 		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
-		webhookRateLimit:  newIPRateLimiter(120, time.Minute),
-		llmProbeRateLimit: newIPRateLimiter(20, time.Minute),
-		podSSH:           newPodSSHManager(),
+		webhookRateLimit:       newIPRateLimiter(120, time.Minute),
+		llmProbeRateLimit:      newIPRateLimiter(20, time.Minute),
+		llmProbeInFlightByUser: map[string]int{},
+		podSSH:                 newPodSSHManager(),
 		fidoChals:        map[string]*fidoChallenge{},
 	}
 	if deps.Cfg.PreviewEnabled() {

@@ -54,6 +54,28 @@ func (l *ipRateLimiter) record(key string) {
 	l.mu.Unlock()
 }
 
+// allowAndRecord atomically checks whether key is below the window limit and,
+// if so, records the current request under the same lock to prevent TOCTOU
+// concurrency races.
+func (l *ipRateLimiter) allowAndRecord(key string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-l.window)
+	var kept []time.Time
+	for _, t := range l.windows[key] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= l.limit {
+		l.windows[key] = kept
+		return false
+	}
+	l.windows[key] = append(kept, now)
+	return true
+}
+
 // clientIP derives the remote client IP from reverse-proxy headers, falling
 // back to the connection's remote address. Moved to hardening.go as a method
 // that only trusts forwarding headers in proxy mode; see (*Server).clientIP.

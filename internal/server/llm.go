@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/llm"
@@ -15,6 +17,24 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/google/uuid"
 )
+
+const (
+	// MaxLLMEndpointsPerUser caps how many LLM endpoints one account may own.
+	MaxLLMEndpointsPerUser = 50
+	// MaxLLMModelsPerEndpoint caps how many models may be registered on one endpoint.
+	MaxLLMModelsPerEndpoint = 200
+
+	// Probe concurrency caps bound simultaneous outbound HTTP probes per user and
+	// across the whole server.
+	maxConcurrentLLMProbesPerUser = 2
+	maxConcurrentLLMProbesGlobal  = 16
+
+	// Persistence caps bound how much probe diagnostic text is stored in SQLite.
+	maxPersistedTestErrorChars = 1200
+	maxPersistedTestJSONBytes  = 8192
+)
+
+var errLLMRequestInvalid = errors.New("invalid LLM request")
 
 func (s *Server) registerAccountLLMRoutes(authed *http.ServeMux) {
 	authed.HandleFunc("GET /api/account/llm", s.handleGetAccountLLM)
@@ -43,7 +63,13 @@ func (s *Server) secretsSealer() *secrets.Sealer {
 	s.fallbackSealerOnce.Do(func() {
 		path := secrets.ResolveKeyPath(s.deps.Cfg.SecretsKeyFile, s.deps.Cfg.DataDir)
 		if path != "" {
-			s.fallbackSealer = secrets.NewFileSealer(path)
+			sealer := secrets.NewFileSealer(path)
+			if s.deps.Store != nil {
+				sealer.SetHasSealedDataCheck(func() (bool, error) {
+					return s.deps.Store.HasSealedLLMEndpoints(context.Background())
+				})
+			}
+			s.fallbackSealer = sealer
 		}
 	})
 	return s.fallbackSealer
@@ -51,20 +77,51 @@ func (s *Server) secretsSealer() *secrets.Sealer {
 
 func (s *Server) urlPolicyForUser(u model.User) llm.URLPolicy {
 	return llm.URLPolicy{
-		AllowPrivate: u.IsAdmin() || u.AllowPrivateLLMEndpoints,
+		AllowPrivate: !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
 	}
 }
 
-func (s *Server) requireLLMProbeQuota(w http.ResponseWriter, userID string) bool {
-	if s.llmProbeRateLimit == nil {
-		return true
+func (s *Server) requireLLMProbeQuota(w http.ResponseWriter, userID string) (func(), bool) {
+	s.llmProbeSemMu.Lock()
+	if s.llmProbeInFlightByUser == nil {
+		s.llmProbeInFlightByUser = map[string]int{}
 	}
-	if !s.llmProbeRateLimit.allowed(userID) {
+	if s.llmProbeInFlightByUser[userID] >= maxConcurrentLLMProbesPerUser {
+		s.llmProbeSemMu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "too many concurrent LLM test/discovery requests — please wait for current checks to finish")
+		return nil, false
+	}
+	if s.llmProbeInFlightGlobal >= maxConcurrentLLMProbesGlobal {
+		s.llmProbeSemMu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "server is busy running LLM tests — please retry shortly")
+		return nil, false
+	}
+	s.llmProbeInFlightByUser[userID]++
+	s.llmProbeInFlightGlobal++
+	s.llmProbeSemMu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			s.llmProbeSemMu.Lock()
+			if s.llmProbeInFlightGlobal > 0 {
+				s.llmProbeInFlightGlobal--
+			}
+			if cur := s.llmProbeInFlightByUser[userID]; cur <= 1 {
+				delete(s.llmProbeInFlightByUser, userID)
+			} else {
+				s.llmProbeInFlightByUser[userID] = cur - 1
+			}
+			s.llmProbeSemMu.Unlock()
+		})
+	}
+
+	if s.llmProbeRateLimit != nil && !s.llmProbeRateLimit.allowAndRecord(userID) {
+		release()
 		writeError(w, http.StatusTooManyRequests, "too many LLM test/discovery requests — please wait a minute")
-		return false
+		return nil, false
 	}
-	s.llmProbeRateLimit.record(userID)
-	return true
+	return release, true
 }
 
 func writeAccountLLMJSON(w http.ResponseWriter, status int, payload any) {
@@ -74,10 +131,11 @@ func writeAccountLLMJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeSecretsOrStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, secrets.ErrKeyUnavailable) || errors.Is(err, secrets.ErrDecryptFailed) {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("ratchet [ERROR] llm secrets error: %v", err)
+		writeError(w, http.StatusInternalServerError, "server secrets key unavailable — contact administrator")
 		return
 	}
-	if errors.Is(err, llm.ErrSSRFBlocked) {
+	if errors.Is(err, llm.ErrSSRFBlocked) || errors.Is(err, errLLMRequestInvalid) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -86,6 +144,34 @@ func writeSecretsOrStoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusInternalServerError, err.Error())
+}
+
+func truncatePersistedString(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if maxChars <= 0 || len(s) <= maxChars {
+		return s
+	}
+	return s[:maxChars] + "… (truncated)"
+}
+
+func marshalBoundedModelTestJSON(res llm.ModelTestResult) string {
+	raw, err := json.Marshal(res)
+	if err == nil && len(raw) <= maxPersistedTestJSONBytes {
+		return string(raw)
+	}
+	compact := map[string]any{
+		"status":    res.Status,
+		"tested_at": res.TestedAt,
+		"truncated": true,
+		"error":     truncatePersistedString(res.Error, 256),
+		"checks": map[string]any{
+			"completion": map[string]any{"ok": res.Checks.Completion.OK, "skipped": res.Checks.Completion.Skipped, "error": truncatePersistedString(res.Checks.Completion.Error, 256)},
+			"tools":      map[string]any{"ok": res.Checks.Tools.OK, "skipped": res.Checks.Tools.Skipped, "error": truncatePersistedString(res.Checks.Tools.Error, 256)},
+			"vision":     map[string]any{"ok": res.Checks.Vision.OK, "skipped": res.Checks.Vision.Skipped, "error": truncatePersistedString(res.Checks.Vision.Error, 256)},
+		},
+	}
+	b, _ := json.Marshal(compact)
+	return string(b)
 }
 
 // accountLLMSummary computes the /api/me LLM fields for userID.
@@ -146,7 +232,7 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		DefaultLLMModelID:     defID,
 		DefaultLLMModelName:   defName,
 		LLMReady:              ready,
-		AllowPrivateEndpoints: u.IsAdmin() || u.AllowPrivateLLMEndpoints,
+		AllowPrivateEndpoints: !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
 		Endpoints:             endpoints,
 		Models:                models,
 		GrantedModels:         []model.LLMModel{},
@@ -338,6 +424,16 @@ func (s *Server) handleCreateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		enabled = *req.Enabled
 	}
 
+	existingEps, err := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), u.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if len(existingEps) >= MaxLLMEndpointsPerUser {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("endpoint limit reached (maximum %d endpoints per account)", MaxLLMEndpointsPerUser))
+		return
+	}
+
 	epID := uuid.NewString()
 	var keyEnc, keyHint string
 	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
@@ -414,6 +510,16 @@ func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		if verr != nil {
 			writeError(w, http.StatusBadRequest, verr.Error())
 			return
+		}
+		if !llm.SameOrigin(normURL, existing.BaseURL) {
+			hasKey := existing.APIKeyEnc != ""
+			keyHandled := req.ClearAPIKey || (req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "")
+			hasHdrs := existing.HeadersEnc != ""
+			hdrsHandled := req.ClearHeaders || req.Headers != nil
+			if (hasKey && !keyHandled) || (hasHdrs && !hdrsHandled) {
+				writeError(w, http.StatusBadRequest, "changing endpoint base_url origin requires replacing or clearing stored credentials in the same request")
+				return
+			}
 		}
 		ep.BaseURL = normURL
 	}
@@ -511,9 +617,11 @@ func (s *Server) handleTestLLMEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.requireLLMProbeQuota(w, u.ID) {
+	release, ok := s.requireLLMProbeQuota(w, u.ID)
+	if !ok {
 		return
 	}
+	defer release()
 	id := strings.TrimSpace(r.PathValue("id"))
 	ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, id)
 	if err != nil {
@@ -540,7 +648,7 @@ func (s *Server) handleTestLLMEndpoint(w http.ResponseWriter, r *http.Request) {
 	if res.OK {
 		status = model.LLMTestStatusOK
 	}
-	_ = s.deps.Store.UpdateLLMEndpointTestResult(r.Context(), ep.ID, status, res.Error, time.Now().UTC())
+	_ = s.deps.Store.UpdateLLMEndpointTestResult(r.Context(), ep.ID, status, truncatePersistedString(res.Error, maxPersistedTestErrorChars), time.Now().UTC())
 	writeAccountLLMJSON(w, http.StatusOK, res)
 }
 
@@ -549,9 +657,11 @@ func (s *Server) handleDiscoverLLMEndpointModels(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	if !s.requireLLMProbeQuota(w, u.ID) {
+	release, ok := s.requireLLMProbeQuota(w, u.ID)
+	if !ok {
 		return
 	}
+	defer release()
 	id := strings.TrimSpace(r.PathValue("id"))
 	ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, id)
 	if err != nil {
@@ -608,28 +718,33 @@ func (s *Server) resolveDraftProbeConfig(ctx context.Context, u model.User, req 
 		if err != nil {
 			return llm.ProbeEndpointConfig{}, err
 		}
-		storedKey, storedHeaders, err := s.openEndpointSecrets(ep)
-		if err != nil {
-			return llm.ProbeEndpointConfig{}, err
-		}
 		if cfg.APIType == "" {
 			cfg.APIType = ep.APIType
 		}
 		if cfg.BaseURL == "" {
 			cfg.BaseURL = ep.BaseURL
 		}
-		if cfg.APIKey == "" {
-			cfg.APIKey = storedKey
-		}
-		if len(cfg.Headers) == 0 {
-			cfg.Headers = storedHeaders
+		// Only inherit stored write-only credentials when targeting the exact
+		// same origin (scheme + host + port) as the saved endpoint; otherwise
+		// callers must supply credentials explicitly in the draft request.
+		if llm.SameOrigin(cfg.BaseURL, ep.BaseURL) {
+			storedKey, storedHeaders, err := s.openEndpointSecrets(ep)
+			if err != nil {
+				return llm.ProbeEndpointConfig{}, err
+			}
+			if cfg.APIKey == "" {
+				cfg.APIKey = storedKey
+			}
+			if len(cfg.Headers) == 0 {
+				cfg.Headers = storedHeaders
+			}
 		}
 	}
 	if cfg.APIType == "" {
 		cfg.APIType = model.LLMAPITypeOpenAIChat
 	}
 	if cfg.APIType != model.LLMAPITypeOpenAIChat {
-		return llm.ProbeEndpointConfig{}, fmt.Errorf("unsupported api_type %q", cfg.APIType)
+		return llm.ProbeEndpointConfig{}, fmt.Errorf("%w: unsupported api_type %q", errLLMRequestInvalid, cfg.APIType)
 	}
 	return cfg, nil
 }
@@ -639,9 +754,11 @@ func (s *Server) handleDiscoverDraftLLMModels(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	if !s.requireLLMProbeQuota(w, u.ID) {
+	release, ok := s.requireLLMProbeQuota(w, u.ID)
+	if !ok {
 		return
 	}
+	defer release()
 	var req llmDraftProbeRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -669,9 +786,11 @@ func (s *Server) handleTestDraftLLM(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.requireLLMProbeQuota(w, u.ID) {
+	release, ok := s.requireLLMProbeQuota(w, u.ID)
+	if !ok {
 		return
 	}
+	defer release()
 	var req llmDraftProbeRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -736,6 +855,15 @@ func (s *Server) handleCreateLLMModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeStoreError(w, err)
+		return
+	}
+	existingModels, err := s.deps.Store.ListLLMModelsByEndpoint(r.Context(), endpointID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if len(existingModels) >= MaxLLMModelsPerEndpoint {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("model limit reached (maximum %d models per endpoint)", MaxLLMModelsPerEndpoint))
 		return
 	}
 	displayName := modelID
@@ -922,9 +1050,11 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.requireLLMProbeQuota(w, u.ID) {
+	release, ok := s.requireLLMProbeQuota(w, u.ID)
+	if !ok {
 		return
 	}
+	defer release()
 	id := strings.TrimSpace(r.PathValue("id"))
 	acc, err := s.deps.Store.GetAccessibleLLMModel(r.Context(), u.ID, id)
 	if err != nil {
@@ -964,7 +1094,7 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 		Policy:  policy,
 	}, acc.Model.ModelID, req.IncludeVision)
 
-	rawJSON, _ := json.Marshal(res)
+	rawJSON := marshalBoundedModelTestJSON(res)
 	var supportsTools *bool
 	if !res.Checks.Tools.Skipped {
 		v := res.Checks.Tools.OK
@@ -975,6 +1105,6 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 		v := res.Checks.Vision.OK
 		supportsVision = &v
 	}
-	_ = s.deps.Store.UpdateLLMModelTestResult(r.Context(), acc.Model.ID, res.Status, string(rawJSON), supportsTools, supportsVision, res.TestedAt)
+	_ = s.deps.Store.UpdateLLMModelTestResult(r.Context(), acc.Model.ID, res.Status, rawJSON, supportsTools, supportsVision, res.TestedAt)
 	writeAccountLLMJSON(w, http.StatusOK, res)
 }
