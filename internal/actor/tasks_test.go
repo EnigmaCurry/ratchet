@@ -256,6 +256,68 @@ func TestStartTaskGatedByFlag(t *testing.T) {
 	}
 }
 
+func TestMainBotTaskDelegationPromptGating(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+
+	// Main bot with start_task enabled gets the delegation section.
+	env.engine.EnableStartTask = true
+	mainBuiltin, err := env.engine.BuiltinSystemPrompt(ctx, pod, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mainBuiltin, "## Working Through Tasks") ||
+		!strings.Contains(mainBuiltin, `mode="one_off"`) ||
+		!strings.Contains(mainBuiltin, `mode="open_ended"`) {
+		t.Errorf("main bot builtin prompt missing task delegation guidance: %s", mainBuiltin)
+	}
+	mainPrefix, err := env.engine.buildSystemPrefix(ctx, pod, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mainPrefix, "## Working Through Tasks") {
+		t.Errorf("main bot system prefix missing task delegation guidance")
+	}
+
+	// Main bot with start_task disabled omits the delegation section.
+	env.engine.EnableStartTask = false
+	disabledBuiltin, err := env.engine.BuiltinSystemPrompt(ctx, pod, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(disabledBuiltin, "## Working Through Tasks") {
+		t.Errorf("bot with start_task disabled must not see task delegation guidance")
+	}
+
+	// Child tasks (one-off, bot open-ended, user open-ended) must NEVER see the
+	// delegation section even when EnableStartTask is true.
+	env.engine.EnableStartTask = true
+	oneOffTask := env.addBotTask("task-one-off", parent.ID, "install pkg")
+	botOpenTask, err := env.store.CreateTask(ctx, model.Bot{
+		ID:              "task-bot-open",
+		ParentBotID:     parent.ID,
+		TaskTitle:       "Build app",
+		TaskDescription: "build a small app",
+		TaskOrigin:      model.TaskOriginBot,
+		TaskMode:        model.TaskModeOpenEnded,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userTask := env.addTask("task-user", parent.ID, "chat")
+	for _, tk := range []model.Bot{oneOffTask, botOpenTask, userTask} {
+		eff := env.engine.effectiveBot(ctx, tk)
+		prefix, err := env.engine.buildSystemPrefix(ctx, pod, eff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(prefix, "## Working Through Tasks") {
+			t.Errorf("task %s (mode=%s) must never inherit main-bot delegation guidance", tk.ID, tk.EffectiveTaskMode())
+		}
+	}
+}
+
 func TestStartTaskCreatesTaskAndEnqueuesInitialWork(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-1", "pod1")

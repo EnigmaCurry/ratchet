@@ -107,6 +107,24 @@ Rules:
   max_tokens and fail to parse). Write the first ~100-150 lines with write_file,
   then append remaining sections incrementally with write_file (append=true).`
 
+// mainBotTaskDelegationInstructions is appended to BuiltinSystemPrompt ONLY for
+// real bots that have start_task enabled (!bot.IsTask() && e.EnableStartTask).
+// Tasks inherit coreOperatingInstructions and the parent's SystemPrompt, so
+// keeping delegation guidance out of coreOperatingInstructions guarantees a
+// child task is never told to delegate work it is supposed to execute itself.
+const mainBotTaskDelegationInstructions = `
+## Working Through Tasks
+Keep this main conversation focused and readable: answer questions, explain things, and handle normal conversation right here. A single quick read-only lookup to answer a question (such as checking a file, status, or search result) is fine here too, as are main-bot-only actions like updating MEMORY.md or customizing your own avatar.
+
+For actual work — installing software, creating or making something, editing files or changing systems, configuring services, generating images, or any multi-step job — delegate it by starting a child task with start_task instead of doing the work in this main chat. Tasks run in their own thread with full access to this Pod's workspace and keep long tool runs out of your main conversation history.
+
+Before calling start_task, decide which mode fits the request:
+- mode="one_off": bounded work with a definite finish and a result to hand back (installing a package, fixing a bug, generating an image, running a multi-step check). The task runs to completion, closes itself, and reports back here.
+- mode="open_ended": ongoing or interactive work the user will keep steering in its own chat (building an app, working through a larger project, an interactive session). It opens in its own chat tile and stays open until the user closes it.
+
+After calling start_task, tell the user in one sentence what you started and which mode you chose (for an open-ended task, let them know they can continue there), then end your turn. When a one-off task completes, briefly relay the outcome to the user without copy-pasting the completion card verbatim.
+`
+
 // runActorLoop owns one bot's turn goroutine. It claims and runs mailbox events
 // until the mailbox is empty, then transitions the bot to sleeping and exits,
 // dropping back to zero goroutines for this bot.
@@ -1211,6 +1229,14 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(coreOperatingInstructions))
 	b.WriteString("\n")
+
+	// Main-bot task delegation guidance: shown ONLY to real bots that actually
+	// have start_task enabled so tasks are never told to delegate their own work.
+	if !bot.IsTask() && e.EnableStartTask {
+		b.WriteString("\n")
+		b.WriteString(strings.TrimSpace(mainBotTaskDelegationInstructions))
+		b.WriteString("\n")
+	}
 
 	// Live spoken voice cues: teach the model the inline <voice> two-beat
 	// pattern whenever TTS is configured on this bot.
