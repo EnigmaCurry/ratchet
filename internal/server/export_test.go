@@ -31,19 +31,35 @@ func (s *Server) SetFidoClock(now func() time.Time) {
 	s.fidoChals.now = now
 }
 
-// SetFidoChallengeLimits overrides the per-source and global caps on live FIDO
-// challenges (test hook).
+// SetFidoChallengeLimits overrides the per-source and global caps on live
+// unauthenticated FIDO challenges (test hook).
 func (s *Server) SetFidoChallengeLimits(perSource, global int) {
 	s.fidoChals.mu.Lock()
 	defer s.fidoChals.mu.Unlock()
-	s.fidoChals.maxPerSource = perSource
-	s.fidoChals.maxGlobal = global
+	s.fidoChals.unauth.maxPerSource = perSource
+	s.fidoChals.unauth.maxGlobal = global
 }
 
-// FidoChallengeCount returns the number of live FIDO challenges currently held
-// in memory.
+// FidoChallengeCount returns the total number of live FIDO challenges currently
+// held in memory across both unauthenticated and authenticated pools.
 func (s *Server) FidoChallengeCount() int {
 	s.fidoChals.mu.Lock()
 	defer s.fidoChals.mu.Unlock()
-	return len(s.fidoChals.chals)
+	return len(s.fidoChals.unauth.chals) + len(s.fidoChals.authed.chals)
+}
+
+// FidoUnauthChallengeCount returns the number of live unauthenticated FIDO
+// challenges currently held in memory.
+func (s *Server) FidoUnauthChallengeCount() int {
+	s.fidoChals.mu.Lock()
+	defer s.fidoChals.mu.Unlock()
+	return len(s.fidoChals.unauth.chals)
+}
+
+// FidoAuthedChallengeCount returns the number of live authenticated ("user:")
+// FIDO challenges currently held in memory.
+func (s *Server) FidoAuthedChallengeCount() int {
+	s.fidoChals.mu.Lock()
+	defer s.fidoChals.mu.Unlock()
+	return len(s.fidoChals.authed.chals)
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 )
 
@@ -46,6 +47,30 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// clientBucketKey normalizes a client address (or non-IP rate-limit key) into a
+// shared fairness/rate-limit bucket key:
+//   - IPv4 (including IPv4-mapped IPv6 such as ::ffff:192.0.2.1 via Unmap) ->
+//     canonical IPv4 address (/32), preserving IPv4 behavior unchanged.
+//   - IPv6 -> masked /64 prefix (e.g. "2001:db8:dead:beef::/64") with any zone
+//     stripped, so rotating /128 host addresses within a single /64 allocation
+//     cannot multiply per-source challenge or rate-limit budgets.
+//   - Non-IP keys (e.g. "user:<id>", "mxid:@u:h") -> trimmed string unchanged.
+func clientBucketKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if addr.Is6() {
+			return netip.PrefixFrom(addr, 64).Masked().String()
+		}
+		return addr.String()
+	}
+	return s
 }
 
 // expectedOrigin returns the origin a browser request must carry, preferring the
