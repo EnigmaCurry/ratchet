@@ -469,3 +469,78 @@ run	vim -c ':!rm x'
 run	make SHELL=/tmp/x
 ask	perl -e 'unlink "x"'
 run	perl x.pl
+#PROGRAM-FOLDERS-AND-SETTINGS
+ask	echo x > config && git status
+ask	cd repo && echo x > config && git status
+ask	cp config config.bak && git status
+ask	cp config.example config && git add -A
+run	cp .env.example .env && git status
+ask	echo x > src/hooks/useThing.ts && git add -A
+ask	cat > src/hooks/useAuth.ts <<'EOF'\nx\nEOF\ngit add src && git commit -m x
+run	touch src/hooks/useThing.ts && git add -A
+run	mkdir -p src/hooks && git add -A
+ask	cp a.ts src/hooks/ && git status
+ask	cp -r a/hooks b && git status
+ask	echo x > docs/info/a.md && git add docs
+ask	mv src/util.ts src/hooks/util.ts && git add -A
+run	rm src/hooks/old.ts && git add -A
+run	chmod +x hooks/build.sh && git add hooks
+ask	echo x > hooks/deploy.sh && git add hooks
+ask	echo x > .husky/pre-commit && git add .husky
+run	echo x > .pre-commit-config.yaml && git add .
+ask	cp tool ~/.local/bin/
+ask	cp tool ~/go/bin/
+run	go build -o ~/go/bin/tool ./cmd/tool
+ask	go build -o tool . && cp tool ~/.local/bin/tool
+ask	install -m 755 tool ~/.local/bin/tool
+ask	ln -s "$PWD/tool" ~/.local/bin/tool
+ask	mkdir -p ~/.local/bin
+ask	mkdir -p ~/go/bin
+ask	rm ~/go/bin/tool
+run	ls ~/go/bin
+run	go install ./...
+ask	go install ./cmd/tool && tool --version
+ask	go install golang.org/x/tools/gopls@latest && gopls version
+run	cargo install ripgrep
+ask	cargo install ripgrep && rg --version
+run	npm install -g typescript && tsc --version
+ask	curl -Lo ~/.local/bin/jq https://h/jq
+run	tar xzf go.tgz -C /usr/local
+run	tar xf a.tar -C ~
+ask	cd ~ && tar xf a.tar && ls
+run	tar xf a.tar && cd a && make
+run	tar xf a.tar -C build && git status
+run	cp -r dotfiles ~/ && ls ~/dotfiles
+ask	cp -r x/. ~/ && ls
+run	rsync -a src/ ~/backup/ && ls ~/backup
+ask	rsync -a src/ ~/ && ls
+run	scp h:a.txt ~/ && cat ~/a.txt
+ask	scp 'h:*.txt' ~/ && git status
+ask	cp *.txt ~/ && git status
+ask	cp "$F" ~/ && git status
+run	wget https://h/a.tgz && tar xf a.tgz
+run	wget -P ~ https://h/a.tgz && git status
+ask	wget -P /tmp "$URL" && tar xf /tmp/a.tgz -C /tmp
+run	git clone https://h/x && cd x && make
+ask	git clone https://h/x "$D" && ls "$D"
+ask	git clone https://h/x "$D" && git -C "$D" log
+run	git clone https://h/x ~/x && ls ~/x
+run	mkdir -p "$DIR" && git add ./x
+ask	D=$(mktemp -d) && cp a "$D/" && git status
+ask	cd "$DIR" && echo hi > out.txt && git add out.txt
+ask	git status && cp a "$F"
+ask	git pull && cp build/out "$DEST"
+ask	git log > /tmp/l && cp /tmp/l "$OUT"
+ask	curl -o a.json https://h/a && cp a.json "$DEST"
+run	touch src/{index,app}.js && git add src
+run	mkdir -p ./src/{a,b}
+run	mv a.{js,ts}
+run	cp config.yml{,.bak} && git status
+run	chmod +x bin/{a,b}.py
+ask	rm -f .git/index.lock
+ask	chmod 600 ~/.ssh/id_ed25519
+run	ssh-keygen -t ed25519 -f ~/.ssh/id -N ''
+ask	git checkout src/
+run	git checkout package-lock.json
+ask	git checkout Cargo.lock
+run	git checkout main

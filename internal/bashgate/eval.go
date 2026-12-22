@@ -376,14 +376,15 @@ func parseCommandIn(raw, cwd string) ParsedCommand {
 // parsedWord represents one shell word extracted from a *syntax.Word.
 type parsedWord struct {
 	text              string
-	dynamic           bool       // true if it contains $VAR, $(...), unquoted glob, or unquoted brace expansion
-	unquoted          bool       // true if the word has an unquoted dynamic part (can expand to 0 or multiple words)
-	hasUnquotedExp    bool       // true if an unquoted $VAR or $(...) appeared (word-splitting risk)
-	hasBrace          bool       // true if an unquoted brace expansion appeared anywhere in the word
-	hasMultiWordParam bool       // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
-	hasUnquotedGlob   bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
-	tilde             bool       // true if the word starts with an unquoted ~ that bash replaces with HOME
-	parts             []TmplAtom // exact literal+wildcard atom sequence for template matching
+	dynamic           bool         // true if it contains $VAR, $(...), unquoted glob, or unquoted brace expansion
+	unquoted          bool         // true if the word has an unquoted dynamic part (can expand to 0 or multiple words)
+	hasUnquotedExp    bool         // true if an unquoted $VAR or $(...) appeared (word-splitting risk)
+	hasBrace          bool         // true if an unquoted brace expansion appeared anywhere in the word
+	hasMultiWordParam bool         // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
+	hasUnquotedGlob   bool         // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
+	tilde             bool         // true if the word starts with an unquoted ~ that bash replaces with HOME
+	braces            []parsedWord // the words a fixed brace expansion stands for, nil if it is not fixed
+	parts             []TmplAtom   // exact literal+wildcard atom sequence for template matching
 }
 
 func staticWord(s string) parsedWord {
@@ -429,10 +430,13 @@ type astExtractor struct {
 	// `{ X=$(python3 /dev/stdin); } <<< CODE`.
 	stdinFed bool
 
-	dirs         workDirs
-	unknownWrite bool   // something was written to a place that is not known
-	loopChecked  string // checked program seen in the current loop
-	loopRelWrite bool   // a relative path was written in the current loop
+	dirs          workDirs
+	commandNumber int                        // commands seen so far
+	current       int                        // number of the command whose writes are recorded, 0 for a redirection
+	seen          [neighbours]seenPrograms   // see controlpath.go
+	pending       [neighbours][]pendingWrite // writes that matter next to another command
+	loopWrites    []func()                   // checks to repeat at the end of the outermost loop
+	replaying     bool
 
 	shape         commandShape // of the statement being read
 	openCtx       int          // > 0 inside a redirected compound command or a loop over unknown words
@@ -442,7 +446,7 @@ type astExtractor struct {
 	redirOpen     bool
 	loopItemsOpen bool // set by checkWordIter
 
-	bareVars bool // the script sets variables in statements of their own
+	bareVars bool // the script sets variables outside of one command: X=1, export, for
 }
 
 func (p *astExtractor) noteLeadingGlob(reason string) {
@@ -491,6 +495,10 @@ func (p *astExtractor) leaveNode() {
 
 func (p *astExtractor) extract(file *syntax.File) {
 	p.walkNode(file, false)
+	if p.opaque {
+		return
+	}
+	p.settlePending()
 	if p.opaque {
 		return
 	}
@@ -819,6 +827,9 @@ func (p *astExtractor) checkWordIter(loop *syntax.WordIter) {
 		open = open || w.dynamic
 	}
 	p.loopItemsOpen = open || len(loop.Items) == 0
+	// A lower-case loop variable is taken for the script's own: programs read
+	// upper-case names, and the lower-case ones they do read ask above.
+	p.bareVars = p.bareVars || strings.ToLower(loop.Name.Value) != loop.Name.Value
 }
 
 func (p *astExtractor) checkCaseItem(item *syntax.CaseItem, hasPipeOrStdin bool) {
@@ -886,7 +897,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 			p.failOpaque(fmt.Sprintf("redirects output to sensitive control file %q", w.text))
 			return false, false
 		}
-		p.noteWrite(w)
+		p.noteWrite(w, writesContent)
 		if p.opaque {
 			return false, false
 		}
@@ -964,7 +975,7 @@ func isSensitiveControlPath(raw string) bool {
 		homeRel = strings.TrimPrefix(cleaned, "/workspace/home/")
 	}
 
-	if cleaned == "/workspace/etc/bootstrap.sh" || cleaned == "/workspace/etc/services.toml" || strings.HasPrefix(cleaned, "/workspace/etc/") {
+	if cleaned == "/workspace/etc" || strings.HasPrefix(cleaned, "/workspace/etc/") {
 		return true
 	}
 	if homeRel != "" {
@@ -1066,6 +1077,7 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 		p.failOpaque("export without variable arguments is not allowed without approval")
 		return
 	}
+	p.bareVars = true
 	words := []parsedWord{staticWord("export")}
 	for _, a := range dc.Args {
 		if a.Name == nil {
@@ -1371,6 +1383,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			hasBrace:          true,
 			hasMultiWordParam: hasMultiWordParam,
 			hasUnquotedGlob:   hasUnquotedGlob,
+			braces:            p.expandBraces(w),
 			parts:             []TmplAtom{{Kind: TmplStar}},
 		}
 	}
@@ -1687,24 +1700,21 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsed
 // Loops and cd
 // ---------------------------------------------------------------------------
 
-// leaveLoop ends a loop. Its next pass would run checked programs after writes
-// that came later in the text, and relative writes in folders entered later.
+// leaveLoop ends a loop. Its next pass writes relative paths in folders that
+// were entered later in the text.
 func (p *astExtractor) leaveLoop() {
 	p.loopDepth--
 	if p.loopDepth > 0 {
 		return
 	}
-	if p.loopRelWrite && p.dirs.unknown {
-		p.noteUnknownWriteInLoop()
+	p.replaying = true
+	for _, check := range p.loopWrites {
+		if p.opaque {
+			break
+		}
+		check()
 	}
-	p.loopChecked, p.loopRelWrite = "", false
-}
-
-func (p *astExtractor) noteUnknownWriteInLoop() {
-	p.unknownWrite = true
-	if p.loopChecked != "" {
-		p.failOpaque(fmt.Sprintf(unknownWriteReason, p.loopChecked))
-	}
+	p.replaying, p.loopWrites, p.current = false, nil, 0
 }
 
 func isStaticCdCommand(words []parsedWord) bool {

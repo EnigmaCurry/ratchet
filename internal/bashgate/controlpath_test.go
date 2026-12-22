@@ -96,7 +96,7 @@ func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 		{"for d in a b; do echo x > config; git status; cd \"$d\"; done", ""},
 		{"while git status; do cp a \"$F\"; done", ""},
 		{"f() { git status; }; echo x > \"$F\"; f", ""},
-		{"cp a {.git/config,b}", ""},
+		{"cp a {b,.git/config}", ""},
 		{"echo x > \"$D/.git/config\"", ""},
 		{"echo x > \"$D/.ssh/config\"", ""},
 		{"cp a \"$D\"/hooks/pre-commit", ""},
@@ -112,7 +112,7 @@ func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 
 func TestOrdinaryWritesStillRun(t *testing.T) {
 	for _, cmd := range []string{
-		"echo x > notes.txt && git add notes.txt && git commit -m x", "cp a b && git status", "cd repo && echo x > config && git status",
+		"echo x > notes.txt && git add notes.txt && git commit -m x", "cp a b && git status", "cd repo && echo x > config.toml && git status",
 		"cd repo && mkdir -p src/hooks && touch src/hooks/useThing.ts && git add -A", "mkdir -p build && tar -czf build/out.tgz src && ls",
 		"curl -o /tmp/f https://e.test/f && tar xf /tmp/f -C /tmp", "echo x > .gitignore && git add .gitignore", "cat .git/config", "ls ~/.ssh", "cp .git/config /tmp/x",
 		"git status > /tmp/s; git log > /tmp/l", "rsync -avz --exclude .git src/ /tmp/dst/", "rsync -av --exclude=.git a b", "rsync -a src/ h:/srv/src/",

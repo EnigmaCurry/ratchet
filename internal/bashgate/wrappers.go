@@ -354,10 +354,9 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 
 func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInterpWithFile bool) {
 	prog := programName(words)
-	if readsSettings(prog) {
-		p.noteCheckedProgram(prog)
-	}
+	p.noteProgram(prog)
 	p.noteToolWrites(prog, words)
+	p.current = 0
 	p.totalCmds++
 	if !isStaticCdCommand(words) {
 		p.nonStaticCdCmds++
