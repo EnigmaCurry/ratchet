@@ -873,3 +873,98 @@ func TestRoomsCreatedDuringRemovalAreNotAdopted(t *testing.T) {
 		t.Fatalf("cleanup = %+v; want the Space and both rooms", rows)
 	}
 }
+
+func TestOutboundBlockedOnUserDisable(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	// Admin disables the user: room must go idle immediately without waiting
+	// for the periodic reconciler, and neither inbound nor outbound may flow.
+	u, err := e.st.GetUser(ctx, e.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Disabled = true
+	if _, err := e.st.UpdateUserAdmin(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.room().State; got != model.MatrixRoomIdle {
+		t.Fatalf("room state after disabling user = %q, want idle", got)
+	}
+
+	e.handle(e.event(me, "should be rejected"))
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("unexpected inbound delivery to disabled user: %q", got)
+	}
+
+	e.reply("confidential reply after user disabled")
+	if err := e.b.drain(ctx, e.bot.ID); err != nil {
+		t.Fatalf("drain for disabled user returned error (must drop, not retry): %v", err)
+	}
+	if strings.Contains(e.posted(), "confidential reply after user disabled") {
+		t.Fatalf("outbound leaked to disabled user: %q", e.posted())
+	}
+
+	// Re-enabling the user and resuming must not replay messages written while disabled.
+	u.Disabled = false
+	if _, err := e.st.UpdateUserAdmin(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	e.b.Kick()
+	e.eventually("resumed after re-enable", func() bool { return e.room().State == model.MatrixRoomActive })
+	e.reply("after re-enable")
+	e.eventually("new reply delivered", func() bool { return strings.Contains(e.posted(), "after re-enable") })
+	if strings.Contains(e.posted(), "confidential reply after user disabled") {
+		t.Fatalf("disabled-period reply replayed after re-enable: %q", e.posted())
+	}
+}
+
+func TestOutboundDrainChecksAuthzAndImmediateIdle(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	// Bot archive idles the room immediately and blocks outbound.
+	bot := e.bot
+	bot.Archived = true
+	if _, err := e.st.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.room().State; got != model.MatrixRoomIdle {
+		t.Fatalf("room state after archiving bot = %q, want idle", got)
+	}
+	e.reply("reply while archived")
+	if err := e.b.drain(ctx, e.bot.ID); err != nil {
+		t.Fatalf("drain for archived bot returned error: %v", err)
+	}
+	if strings.Contains(e.posted(), "reply while archived") {
+		t.Fatalf("outbound leaked for archived bot: %q", e.posted())
+	}
+
+	// Restore and verify MXID mismatch blocks drain even if room state were forced active.
+	bot.Archived = false
+	if _, err := e.st.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	e.b.Kick()
+	e.eventually("active after unarchive", func() bool { return e.room().State == model.MatrixRoomActive })
+
+	if err := e.st.SetMatrixRoomMXID(ctx, e.bot.ID, "@old-owner:example.com"); err != nil {
+		t.Fatal(err)
+	}
+	e.reply("reply with mismatched mxid")
+	if err := e.b.drain(ctx, e.bot.ID); err != nil {
+		t.Fatalf("drain for mismatched mxid returned error: %v", err)
+	}
+	if strings.Contains(e.posted(), "reply with mismatched mxid") {
+		t.Fatalf("outbound leaked with mismatched room MXID: %q", e.posted())
+	}
+
+	// Also verify ResumeMatrixRoom refuses to reactivate a room with mismatched MXID.
+	if resumed, err := e.st.ResumeMatrixRoom(ctx, e.bot.ID, time.Now()); err != nil || resumed {
+		t.Fatalf("ResumeMatrixRoom with mismatched MXID = (%v, %v), want (false, nil)", resumed, err)
+	}
+}

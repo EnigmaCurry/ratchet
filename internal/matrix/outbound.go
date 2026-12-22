@@ -120,26 +120,62 @@ func backoff(failures int) time.Duration {
 	return min(d, maxBackoff)
 }
 
+// canSend verifies that outbound messages may still be posted to botID's room:
+// the room is active with an MXID, the bot is not archived or a task, the Pod
+// is unencrypted with the bridge enabled, the owner is active with access to
+// the Pod, and the room's MXID still matches the owner's current linked MXID.
+func (b *Bridge) canSend(ctx context.Context, botID string) (model.MatrixRoom, bool, error) {
+	room, err := b.store.GetMatrixRoom(ctx, botID)
+	if errors.Is(err, model.ErrNotFound) || (err == nil && (room.State != model.MatrixRoomActive || room.MXID == "")) {
+		return model.MatrixRoom{}, false, nil
+	}
+	if err != nil {
+		return model.MatrixRoom{}, false, err
+	}
+	bot, err := b.store.GetBot(ctx, botID)
+	if errors.Is(err, model.ErrNotFound) || (err == nil && (bot.Archived || bot.IsTask())) {
+		return model.MatrixRoom{}, false, nil
+	}
+	if err != nil {
+		return model.MatrixRoom{}, false, err
+	}
+	pod, err := b.store.GetPod(ctx, bot.PodID)
+	if errors.Is(err, model.ErrNotFound) || (err == nil && (pod.Encrypted || pod.OwnerUserID == "")) {
+		return model.MatrixRoom{}, false, nil
+	}
+	if err != nil {
+		return model.MatrixRoom{}, false, err
+	}
+	mp, err := b.store.GetMatrixPod(ctx, pod.ID)
+	if err != nil {
+		return model.MatrixRoom{}, false, err
+	}
+	if !mp.Enabled {
+		return model.MatrixRoom{}, false, nil
+	}
+	link, err := b.store.GetMatrixLink(ctx, pod.OwnerUserID)
+	if errors.Is(err, model.ErrNotFound) || (err == nil && (link.MXID == "" || link.MXID != room.MXID)) {
+		return model.MatrixRoom{}, false, nil
+	}
+	if err != nil {
+		return model.MatrixRoom{}, false, err
+	}
+	active, err := b.ownerActive(ctx, pod)
+	if err != nil {
+		return model.MatrixRoom{}, false, err
+	}
+	if !active {
+		return model.MatrixRoom{}, false, nil
+	}
+	return room, true, nil
+}
+
 // drain posts everything after a room's cursor.
 func (b *Bridge) drain(ctx context.Context, botID string) error {
 	for {
-		room, err := b.store.GetMatrixRoom(ctx, botID)
-		if errors.Is(err, model.ErrNotFound) || (err == nil && room.State != model.MatrixRoomActive) {
-			return nil
-		}
-		if err != nil {
+		room, ok, err := b.canSend(ctx, botID)
+		if err != nil || !ok {
 			return err
-		}
-		bot, err := b.store.GetBot(ctx, botID)
-		if err != nil {
-			return ignoreNotFound(err)
-		}
-		pod, err := b.store.GetPod(ctx, bot.PodID)
-		if err != nil {
-			return ignoreNotFound(err)
-		}
-		if pod.Encrypted {
-			return nil
 		}
 		msgs, err := b.store.ListMessagesRange(ctx, botID, room.LastBridgedSeq+1, messageBatch)
 		if err != nil {
@@ -156,25 +192,29 @@ func (b *Bridge) drain(ctx context.Context, botID string) error {
 			if len(parts) == 0 {
 				continue
 			}
-			// Switching the bridge off must stop a backlog midway.
-			now, err := b.store.GetMatrixRoom(ctx, botID)
+			// Re-verify authorization and room state before every send so
+			// disabling a user/Pod, unlinking, ownership transfer, or archiving
+			// stops a backlog immediately without queuing.
+			now, ok, err := b.canSend(ctx, botID)
 			if err != nil {
-				return ignoreNotFound(err)
+				return err
 			}
-			if now.State != model.MatrixRoomActive || now.LastBridgedSeq >= m.Seq {
-				break
+			if !ok || now.RoomID != room.RoomID || now.MXID != room.MXID {
+				return nil
 			}
-			if err := b.post(ctx, room, m.Seq, parts); err != nil {
+			if now.LastBridgedSeq >= m.Seq {
+				continue
+			}
+			if err := b.post(ctx, now, m.Seq, parts); err != nil {
 				return err
 			}
 			if err := b.store.AdvanceMatrixCursor(ctx, botID, m.Seq); err != nil {
 				return err
 			}
 		}
-		if now, err := b.store.GetMatrixRoom(ctx, botID); err != nil {
-			return ignoreNotFound(err)
-		} else if now.State != model.MatrixRoomActive {
-			return nil
+		now, ok, err := b.canSend(ctx, botID)
+		if err != nil || !ok || now.RoomID != room.RoomID || now.MXID != room.MXID {
+			return err
 		}
 		if err := b.store.AdvanceMatrixCursor(ctx, botID, msgs[len(msgs)-1].Seq); err != nil {
 			return err

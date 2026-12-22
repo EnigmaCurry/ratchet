@@ -3147,10 +3147,14 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	wasArchived := bot.Archived
 	bot.Archived = req.Archived
 	if _, err := s.deps.Store.UpdateBot(r.Context(), bot); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if !wasArchived && bot.Archived && s.deps.Matrix != nil {
+		s.deps.Matrix.OnBotArchived(r.Context(), bot.ID)
 	}
 	updated, err := s.deps.Store.GetBot(r.Context(), bot.ID)
 	if err != nil {

@@ -313,3 +313,43 @@ func (b *Bridge) RemovePod(ctx context.Context, podID string) error {
 	b.Kick()
 	return nil
 }
+
+// OnUserDisabled stops bridging for a newly disabled user immediately and
+// wakes the reconciler.
+func (b *Bridge) OnUserDisabled(_ context.Context, _ string) {
+	b.Kick()
+}
+
+// OnBotArchived notifies a newly archived bot's Matrix room if the Pod bridge
+// is enabled and the owner is active and still linked to that room.
+func (b *Bridge) OnBotArchived(ctx context.Context, botID string) {
+	room, err := b.store.GetMatrixRoom(ctx, botID)
+	if err != nil || room.RoomID == "" || room.MXID == "" {
+		b.Kick()
+		return
+	}
+	bot, err := b.store.GetBot(ctx, botID)
+	if err != nil || bot.IsTask() {
+		b.Kick()
+		return
+	}
+	pod, err := b.store.GetPod(ctx, bot.PodID)
+	if err != nil || pod.Encrypted || pod.OwnerUserID == "" {
+		b.Kick()
+		return
+	}
+	mp, err := b.store.GetMatrixPod(ctx, pod.ID)
+	if err != nil || !mp.Enabled {
+		b.Kick()
+		return
+	}
+	link, err := b.store.GetMatrixLink(ctx, pod.OwnerUserID)
+	if err != nil || link.MXID != room.MXID {
+		b.Kick()
+		return
+	}
+	if active, err := b.ownerActive(ctx, pod); err == nil && active {
+		b.noticeLater(room, "This bot was archived in Ratchet, so messages here no longer reach it.")
+	}
+	b.Kick()
+}

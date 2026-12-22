@@ -283,14 +283,24 @@ func (s *SQLiteStore) CreateMatrixRoom(ctx context.Context, r model.MatrixRoom) 
 
 // ResumeMatrixRoom starts bridging a room from now on: Matrix events before
 // from, and Ratchet messages that already exist, are skipped. It does nothing
-// (and returns false) if the Pod has been switched off in the meantime.
+// (and returns false) if the Pod has been switched off, the owner disabled or
+// unlinked, the bot archived, or the linked MXID changed in the meantime.
 func (s *SQLiteStore) ResumeMatrixRoom(ctx context.Context, botID string, from time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE matrix_rooms SET state = 'active', last_error = '', bridge_from = ?,
 		   last_bridged_seq = (SELECT COALESCE(MAX(seq), 0) FROM messages)
-		 WHERE bot_id = ? AND state != 'unusable' AND EXISTS
-		   (SELECT 1 FROM bots b JOIN matrix_pods mp ON mp.pod_id = b.pod_id JOIN pods p ON p.id = b.pod_id
-		    WHERE b.id = matrix_rooms.bot_id AND mp.enabled = 1 AND p.encrypted = 0)`,
+		 WHERE bot_id = ? AND state != 'unusable' AND mxid != '' AND EXISTS
+		   (SELECT 1 FROM bots b
+		    JOIN matrix_pods mp ON mp.pod_id = b.pod_id
+		    JOIN pods p ON p.id = b.pod_id
+		    JOIN users u ON u.id = p.owner_user_id
+		    JOIN matrix_links ml ON ml.user_id = p.owner_user_id
+		    WHERE b.id = matrix_rooms.bot_id
+		      AND b.archived = 0
+		      AND mp.enabled = 1
+		      AND p.encrypted = 0
+		      AND u.disabled = 0
+		      AND ml.mxid = matrix_rooms.mxid)`,
 		toNanos(from), botID)
 	if err != nil {
 		return false, err

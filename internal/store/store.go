@@ -324,6 +324,27 @@ func (s *SQLiteStore) migrate() error {
 	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
 	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
 
+	// Matrix bridge immediate-idle triggers. Created after ALTER TABLE
+	// migrations so legacy DBs have users.disabled, pods.owner_user_id, and
+	// bots.archived before the triggers reference them.
+	for _, trg := range []string{
+		`CREATE TRIGGER IF NOT EXISTS users_disabled_matrix_au AFTER UPDATE OF disabled ON users WHEN new.disabled = 1 AND old.disabled = 0 BEGIN
+			UPDATE matrix_rooms SET state = 'idle' WHERE state IN ('active','left') AND bot_id IN
+				(SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.owner_user_id = new.id);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS pods_owner_matrix_au AFTER UPDATE OF owner_user_id ON pods WHEN old.owner_user_id != new.owner_user_id BEGIN
+			UPDATE matrix_rooms SET state = 'idle' WHERE state IN ('active','left') AND bot_id IN
+				(SELECT id FROM bots WHERE pod_id = new.id);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS bots_archived_matrix_au AFTER UPDATE OF archived ON bots WHEN new.archived = 1 AND old.archived = 0 BEGIN
+			UPDATE matrix_rooms SET state = 'idle' WHERE state IN ('active','left') AND bot_id = new.id;
+		END;`,
+	} {
+		if _, err := s.db.Exec(trg); err != nil {
+			return fmt.Errorf("store: migrate matrix idle trigger: %w", err)
+		}
+	}
+
 	// Backfill task_mode for legacy task rows created before task_mode existed:
 	// bot-origin tasks keep auto-close ("one_off") behaviour and user-origin
 	// tasks stay "open_ended". Real bots keep task_mode = ''.
