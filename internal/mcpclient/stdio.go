@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -54,7 +55,7 @@ func StartStdio(srv ExpandedServer, redactor *Redactor, debugf func(string, ...a
 		cmd.Dir = srv.Cwd
 	}
 	cmd.Env = mergeProcessEnv(os.Environ(), srv.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureStdioSysProcAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -75,7 +76,22 @@ func StartStdio(srv ExpandedServer, redactor *Redactor, debugf func(string, ...a
 	sort.Strings(envKeyList)
 	debugf("stdio start server=%s cmd=%q args=%q env_keys=%v", srv.Name, srv.Command, srv.Args, envKeyList)
 
-	if err := cmd.Start(); err != nil {
+	// Start and Wait on one OS-thread-locked goroutine so Linux Pdeathsig
+	// stays tied to a live OS thread for the entire lifetime of the child and
+	// delivers SIGKILL if ratchet-mcp itself is SIGKILLed.
+	waitCh := make(chan error, 1)
+	started := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := cmd.Start(); err != nil {
+			started <- err
+			return
+		}
+		started <- nil
+		waitCh <- cmd.Wait()
+	}()
+	if err := <-started; err != nil {
 		_ = stdin.Close()
 		msg := fmt.Sprintf("failed to start stdio server %q (%s): %v", srv.Name, srv.Command, err)
 		return nil, &TransportError{Msg: redactor.Redact(msg)}
@@ -87,14 +103,11 @@ func StartStdio(srv ExpandedServer, redactor *Redactor, debugf func(string, ...a
 		stdin:    stdin,
 		stdout:   bufio.NewReaderSize(stdout, 64*1024),
 		stderr:   stderrBuf,
-		waitCh:   make(chan error, 1),
+		waitCh:   waitCh,
 		redactor: redactor,
 		debugf:   debugf,
 		maxBytes: MaxMessageBytes,
 	}
-	go func() {
-		t.waitCh <- cmd.Wait()
-	}()
 	return t, nil
 }
 

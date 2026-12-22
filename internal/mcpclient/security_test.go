@@ -9,9 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -466,4 +470,64 @@ func TestHTTP401StaticCredentialVsOAuthOnly(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), OAuthUnsupportedMsg) {
 		t.Fatalf("expected OAuth-only when resource_metadata advertised, got: %v", err)
 	}
+}
+
+func TestStdioChildDiesOnParentSIGKILL(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Pdeathsig is Linux-specific")
+	}
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "ratchet-mcp-bin")
+	build := exec.Command("go", "build", "-o", binPath, "../../cmd/ratchet-mcp")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build ratchet-mcp: %v\n%s", err, out)
+	}
+
+	childPIDFile := filepath.Join(dir, "child.pid")
+	script := filepath.Join(dir, "child.sh")
+	if err := os.WriteFile(script, []byte(fmt.Sprintf("#!/bin/sh\necho $$ > %q\nsleep 60\n", childPIDFile)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "mcp.json")
+	writeTestJSON(t, cfgPath, map[string]any{
+		"mcpServers": map[string]any{
+			"hang": map[string]any{"command": script},
+		},
+	})
+
+	cmd := exec.Command(binPath, "--config", cfgPath, "--timeout", "30s", "tools", "hang")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(childPIDFile); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
+				childPID = n
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		t.Fatal("child process did not write its PID")
+	}
+
+	// SIGKILL ratchet-mcp itself; Linux Pdeathsig must terminate the child.
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
+
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if !pidAlive(childPID) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("child PID %d survived SIGKILL of ratchet-mcp", childPID)
 }
