@@ -133,10 +133,28 @@ func InsertAllowRule(policy model.PodBashApprovalPolicy, pattern string, insertB
 		insertAt = insertBeforeIdx
 	}
 
+	// An ignored rule of an older version with the same text is replaced: it
+	// would otherwise pass for the new one.
+	kept := rules[:0]
+	for i, r := range rules {
+		if IsLegacyAlwaysAllowRule(r) && r.Pattern == rule.Pattern {
+			if i < insertAt {
+				insertAt--
+			}
+			continue
+		}
+		kept = append(kept, r)
+	}
+	dropped := len(kept) < len(rules)
+	rules = kept
+
 	// Avoid duplicating an identical allow rule that is already reachable at or
 	// above insertAt.
 	for i := 0; i <= insertAt && i < len(rules); i++ {
 		if rules[i].Action == model.BashApprovalActionAllow && rules[i].Pattern == rule.Pattern {
+			if dropped {
+				cleanPolicy.Rules = rules
+			}
 			return cleanPolicy, nil
 		}
 	}
