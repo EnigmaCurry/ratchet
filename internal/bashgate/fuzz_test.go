@@ -119,6 +119,20 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		"if then fi ((",
 		"<<!(0)",
 		"declare a[$(echo 1)]=2",
+		"declare -i x='a[$(rm -rf /workspace)]'",
+		"typeset -i x='a[$(rm -rf /workspace)]'",
+		"[[ 'a[$(rm -rf /workspace)]' -eq 0 ]]",
+		"[[ -v 'a[$(rm -rf /workspace)]' ]]",
+		"printf -v 'a[$(rm -rf /workspace)]' 1",
+		"read 'a[$(rm -rf /workspace)]' <<< 1",
+		"a=(1); unset 'a[$(rm -rf /workspace)]'",
+		`awk 'BEGIN { a=1; x = a++ / 1; system("rm -rf \057workspace"); y = a++ / 1 }'`,
+		`echo '\' | sed 's/[\]/rm -rf \/workspace/e;#]/x/g'`,
+		`env -- FOO=bar rm -rf /workspace`,
+		`bash -c - 'rm -rf /workspace'`,
+		`sudo -s 'echo ok; rm -rf /workspace'`,
+		`deno eval 'Deno.removeSync("/workspace", {recursive:true})'`,
+		`rm café/{a,b}`,
 		"exec {PATH}>/tmp/x",
 	}
 	for _, s := range seeds {
@@ -265,12 +279,19 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			t.Fatalf("ActionAllow disagreed with ParseCommand.Opaque for %q: %s", cmd, parsed.OpaqueReason)
 		}
 		for _, sc := range parsed.Commands {
-			if strings.ContainsAny(sc.Program, "*?[]") {
+			if sc.Program != "[" && strings.ContainsAny(sc.Program, "*?[]") {
 				t.Fatalf("ActionAllow leaked glob in command name %q for %q", sc.Program, cmd)
 			}
 			switch sc.Program {
-			case "eval", "source", ".", "alias", "trap":
-				t.Fatalf("ActionAllow leaked opaque builtin %q in %q", sc.Program, cmd)
+			case "eval", "source", ".", "alias", "trap", "awk", "gawk", "mawk", "nawk", "deno", "script", "su", "runuser", "strace", "ltrace", "flock", "watch", "busybox", "toybox":
+				if !isPureInfoInvocation(sc.Program, []parsedWord{staticWord(sc.Program), staticWord(func() string {
+					if len(sc.Argv) == 2 {
+						return sc.Argv[1]
+					}
+					return ""
+				}())}) {
+					t.Fatalf("ActionAllow leaked opaque command %q in %q", sc.Program, cmd)
+				}
 			}
 			if sc.HasDynamicArgs {
 				for _, r := range starter.Rules {

@@ -335,8 +335,6 @@ func parseCommandDepth(raw string, depth int) ParsedCommand {
 		stdinRedirStmt:  map[*syntax.Stmt]bool{},
 		stmtForCmd:      map[syntax.Command]*syntax.Stmt{},
 		stmtDynamicHdoc: map[*syntax.Stmt]bool{},
-		writtenFiles:    map[string]bool{},
-		writtenBases:    map[string]bool{},
 	}
 	p.extract(file)
 	if p.opaque {
@@ -399,8 +397,7 @@ type astExtractor struct {
 	stmtForCmd      map[syntax.Command]*syntax.Stmt
 	stmtDynamicHdoc map[*syntax.Stmt]bool
 	curDir          string
-	writtenFiles    map[string]bool
-	writtenBases    map[string]bool
+	hasFileWrite    bool
 }
 
 func (p *astExtractor) failOpaque(reason string) {
@@ -469,14 +466,28 @@ func (p *astExtractor) walkNode(root syntax.Node) {
 			if n.Cmd != nil {
 				p.stmtForCmd[n.Cmd] = n
 			}
+			// Mark stdin redirections and validate all redirects up front; record
+			// file-creating output redirects (hasFileWrite) right AFTER the
+			// statement's own command executes so later commands see it (Ruling 4).
+			stmtWritesFile := false
 			for _, rd := range n.Redirs {
 				if isStdinRedirectOp(rd.Op) {
 					markStmtTree(n, p.stdinRedirStmt)
 				}
-				p.checkRedirect(n, rd)
+				if p.checkRedirect(n, rd) {
+					stmtWritesFile = true
+				}
 				if p.opaque {
 					return false
 				}
+			}
+			if stmtWritesFile && n.Cmd != nil {
+				p.walkNode(n.Cmd)
+				p.hasFileWrite = true
+				return false
+			}
+			if stmtWritesFile {
+				p.hasFileWrite = true
 			}
 
 		case *syntax.Redirect:
@@ -543,6 +554,22 @@ func (p *astExtractor) walkNode(root syntax.Node) {
 			}
 			return false
 
+		case *syntax.TimeClause:
+			if n.Stmt == nil {
+				p.failOpaque("time is missing an inner command")
+				return false
+			}
+			if ce, ok := n.Stmt.Cmd.(*syntax.CallExpr); ok && len(ce.Args) > 0 {
+				w0 := p.extractWord(ce.Args[0], wordPosCmd)
+				if p.opaque {
+					return false
+				}
+				if strings.HasPrefix(w0.text, "-") {
+					p.failOpaque(fmt.Sprintf("unrecognised option %q for time", w0.text))
+					return false
+				}
+			}
+
 		case *syntax.TestClause:
 			p.checkTestExpr(n.X)
 			return false
@@ -565,9 +592,47 @@ func (p *astExtractor) checkTestExpr(expr syntax.TestExpr) {
 	}
 	switch x := expr.(type) {
 	case *syntax.BinaryTest:
+		switch x.Op {
+		case syntax.TsEql, syntax.TsNeq, syntax.TsLss, syntax.TsLeq, syntax.TsGtr, syntax.TsGeq:
+			// Ruling 3: numeric comparisons in [[ ... ]] evaluate operands in
+			// bash arithmetic context — require plain static decimal literals.
+			lw, lok := x.X.(*syntax.Word)
+			rw, rok := x.Y.(*syntax.Word)
+			if !lok || !rok {
+				p.failOpaque("numeric comparison in [[ ... ]] uses a non-literal arithmetic operand")
+				return
+			}
+			l := p.extractWord(lw, wordPosArg)
+			r := p.extractWord(rw, wordPosArg)
+			if p.opaque {
+				return
+			}
+			if l.dynamic || r.dynamic || !isPlainSignedDecimal(l.text) || !isPlainSignedDecimal(r.text) {
+				p.failOpaque("numeric comparison in [[ ... ]] evaluates non-decimal operands as shell arithmetic")
+				return
+			}
+			return
+		}
 		p.checkTestExpr(x.X)
 		p.checkTestExpr(x.Y)
 	case *syntax.UnaryTest:
+		if x.Op == syntax.TsVarSet || x.Op == syntax.TsRefVar {
+			// Ruling 3: [[ -v VAR ]] and [[ -R VAR ]] evaluate subscripts in arithmetic context.
+			uw, ok := x.X.(*syntax.Word)
+			if !ok {
+				p.failOpaque("variable test in [[ ... ]] uses a non-literal operand")
+				return
+			}
+			w := p.extractWord(uw, wordPosArg)
+			if p.opaque {
+				return
+			}
+			if w.dynamic || !isPlainIdent(w.text) {
+				p.failOpaque("variable test (-v/-R) in [[ ... ]] evaluates subscripts as shell arithmetic")
+				return
+			}
+			return
+		}
 		p.checkTestExpr(x.X)
 	case *syntax.ParenTest:
 		p.checkTestExpr(x.X)
@@ -594,43 +659,45 @@ func isOutputRedirectOp(op syntax.RedirOperator) bool {
 	}
 }
 
-func (p *astExtractor) checkRedirect(stmt *syntax.Stmt, rd *syntax.Redirect) {
+// checkRedirect validates rd and reports whether it creates or writes a file
+// (i.e. an output redirection other than /dev/null and fd duplications).
+func (p *astExtractor) checkRedirect(stmt *syntax.Stmt, rd *syntax.Redirect) bool {
 	if rd == nil || p.opaque {
-		return
+		return false
 	}
 	if rd.N != nil && strings.HasPrefix(rd.N.Value, "{") {
 		p.failOpaque("uses a named file descriptor redirection")
-		return
+		return false
 	}
 	if rd.Op == syntax.Hdoc || rd.Op == syntax.DashHdoc {
 		if rd.Word != nil {
 			p.extractWord(rd.Word, wordPosOutRedir)
 			if p.opaque {
-				return
+				return false
 			}
 		}
 		if rd.Hdoc != nil {
 			hw := p.extractWord(rd.Hdoc, wordPosHdoc)
 			if p.opaque {
-				return
+				return false
 			}
 			if hw.dynamic && stmt != nil {
 				p.stmtDynamicHdoc[stmt] = true
 			}
 		}
-		return
+		return false
 	}
 	if rd.Op == syntax.WordHdoc {
 		if rd.Word != nil {
 			hw := p.extractWord(rd.Word, wordPosHdoc)
 			if p.opaque {
-				return
+				return false
 			}
 			if hw.dynamic && stmt != nil {
 				p.stmtDynamicHdoc[stmt] = true
 			}
 		}
-		return
+		return false
 	}
 	if rd.Word != nil {
 		pos := wordPosArg
@@ -639,21 +706,22 @@ func (p *astExtractor) checkRedirect(stmt *syntax.Stmt, rd *syntax.Redirect) {
 		}
 		w := p.extractWord(rd.Word, pos)
 		if p.opaque {
-			return
+			return false
 		}
 		if isOutputRedirectOp(rd.Op) {
 			resolved := p.resolvePath(w.text)
 			if isSensitiveControlPath(w.text) || isSensitiveControlPath(resolved) {
 				p.failOpaque(fmt.Sprintf("redirects output to sensitive control file %q", w.text))
-				return
+				return false
 			}
-			p.recordWrittenPath(w.text)
+			return strings.TrimSpace(w.text) != "/dev/null"
 		}
-		return
+		return false
 	}
 	if isOutputRedirectOp(rd.Op) {
 		p.failOpaque("output redirection is missing its target path")
 	}
+	return false
 }
 
 func isSensitiveControlPath(raw string) bool {
@@ -715,8 +783,8 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 					p.failOpaque(fmt.Sprintf("%s uses a dynamic flag or variable name", variant))
 					return
 				}
-				if strings.HasPrefix(w.text, "-") && strings.ContainsAny(w.text, "fFn") {
-					p.failOpaque(fmt.Sprintf("%s uses function or nameref option %q", variant, w.text))
+				if strings.HasPrefix(w.text, "-") && strings.ContainsAny(w.text, "fFni") {
+					p.failOpaque(fmt.Sprintf("%s uses function, nameref, or integer-arithmetic option %q", variant, w.text))
 					return
 				}
 				if isExecEnvVar(w.text) {
@@ -760,7 +828,7 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 			words = append(words, staticWord(varName))
 		}
 	}
-	p.commands = append(p.commands, buildSimpleCommand(words))
+	p.commands = append(p.commands, buildSimpleCommand(words, false))
 }
 
 func concatAssignWord(varName string, val parsedWord) parsedWord {
@@ -905,7 +973,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 				continue
 			}
 			val, sawGlob := unescapeUnquotedLit(raw)
-			if sawGlob {
+			if sawGlob && !(pos == wordPosCmd && len(w.Parts) == 1 && raw == "[") {
 				hasUnquotedGlob = true
 				if pos == wordPosCmd {
 					p.failOpaque("uses a wildcard pattern in the command name")
@@ -1118,6 +1186,9 @@ func isUserTargetedTilde(s string) bool {
 }
 
 func hasUnquotedBrace(s string) bool {
+	if s == "{}" {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' && i+1 < len(s) {
 			i++
@@ -1131,21 +1202,23 @@ func hasUnquotedBrace(s string) bool {
 }
 
 // appendBraceSegments replaces unquoted {..} spans with TmplStar while keeping
-// literal characters outside braces intact so `rm -{r,}f` -> `"-" * "f"` and
-// `mkdir -p src/{api,web}` -> `"src/" *`.
+// literal characters outside braces intact (iterating UTF-8 runes, Ruling 6)
+// so `rm -{r,}f` -> `"-" * "f"` and `rm café/{a,b}` -> `"café/" *`.
 func (p *astExtractor) appendBraceSegments(raw string, textB *strings.Builder, atoms *[]TmplAtom) {
 	depth := 0
 	inBrace := false
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\\' && i+1 < len(raw) {
+	runes := []rune(raw)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if r == '\\' && i+1 < len(runes) {
 			i++
 			if !inBrace {
-				textB.WriteByte(raw[i])
-				*atoms = append(*atoms, TmplAtom{Kind: TmplLit, Ch: rune(raw[i])})
+				textB.WriteRune(runes[i])
+				*atoms = append(*atoms, TmplAtom{Kind: TmplLit, Ch: runes[i]})
 			}
 			continue
 		}
-		if raw[i] == '{' {
+		if r == '{' {
 			if depth == 0 {
 				inBrace = true
 				textB.WriteString("{...}")
@@ -1154,7 +1227,7 @@ func (p *astExtractor) appendBraceSegments(raw string, textB *strings.Builder, a
 			depth++
 			continue
 		}
-		if raw[i] == '}' {
+		if r == '}' {
 			if depth > 0 {
 				depth--
 				if depth == 0 {
@@ -1162,14 +1235,14 @@ func (p *astExtractor) appendBraceSegments(raw string, textB *strings.Builder, a
 				}
 			} else {
 				// Unmatched closing brace: treat conservatively as wildcard.
-				textB.WriteByte('}')
+				textB.WriteRune('}')
 				*atoms = append(*atoms, TmplAtom{Kind: TmplStar})
 			}
 			continue
 		}
 		if !inBrace {
-			textB.WriteByte(raw[i])
-			*atoms = append(*atoms, TmplAtom{Kind: TmplLit, Ch: rune(raw[i])})
+			textB.WriteRune(r)
+			*atoms = append(*atoms, TmplAtom{Kind: TmplLit, Ch: r})
 		}
 	}
 }
@@ -1249,9 +1322,9 @@ func buildWordTemplate(words []parsedWord) []TmplAtom {
 	return coalesceTmplAtoms(out)
 }
 
-func buildSimpleCommand(words []parsedWord) SimpleCommand {
+func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
 	argv := make([]string, len(words))
-	hasDyn := false
+	hasDyn := hasDynamicHdoc
 	for i, w := range words {
 		argv[i] = w.text
 		if i > 0 && w.dynamic {
@@ -1280,7 +1353,7 @@ func buildSimpleCommand(words []parsedWord) SimpleCommand {
 	}
 
 	// Derive global-flag-normalized forms (for git, kubectl, terraform, doctl).
-	extraWordForms := normalizeGlobalFlagForms(prog, words)
+	extraWordForms, _ := normalizeCLIGlobalFlags(prog, words)
 	if hasDyn {
 		tmpls := make([][]TmplAtom, 0, 2+len(extraWordForms))
 		tmpls = append(tmpls, buildWordTemplate(words))
@@ -1325,40 +1398,6 @@ func (p *astExtractor) resolvePath(raw string) string {
 	return path.Clean(s)
 }
 
-func (p *astExtractor) recordWrittenPath(raw string) {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "/dev/null" || s == "-" {
-		return
-	}
-	cleaned := path.Clean(s)
-	p.writtenFiles[cleaned] = true
-	resolved := p.resolvePath(s)
-	if resolved != "" {
-		p.writtenFiles[resolved] = true
-		p.writtenBases[path.Base(resolved)] = true
-	}
-	p.writtenBases[path.Base(cleaned)] = true
-}
-
-func (p *astExtractor) isWrittenPath(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return false
-	}
-	cleaned := path.Clean(s)
-	if p.writtenFiles[cleaned] {
-		return true
-	}
-	resolved := p.resolvePath(s)
-	if resolved != "" && p.writtenFiles[resolved] {
-		return true
-	}
-	if !strings.Contains(s, "/") && p.writtenBases[s] {
-		return true
-	}
-	return false
-}
-
 func (p *astExtractor) trackCd(words []parsedWord) {
 	idx := 1
 	for idx < len(words) && !words[idx].dynamic && strings.HasPrefix(words[idx].text, "-") && words[idx].text != "-" {
@@ -1373,7 +1412,6 @@ func (p *astExtractor) trackCd(words []parsedWord) {
 		return
 	}
 	if words[idx].dynamic {
-		// Dynamic cd target: do not pretend we know curDir.
 		p.curDir = ""
 		return
 	}
@@ -1395,19 +1433,26 @@ func (p *astExtractor) trackCd(words []parsedWord) {
 	}
 }
 
-func (p *astExtractor) checkSensitiveDest(dest string) bool {
-	resolved := p.resolvePath(dest)
-	if isSensitiveControlPath(dest) || isSensitiveControlPath(resolved) {
-		p.failOpaque(fmt.Sprintf("writes or links to sensitive control file %q", dest))
+func (p *astExtractor) checkSensitiveArg(raw string) bool {
+	if raw == "" || raw == "-" || raw == "/dev/null" {
+		return false
+	}
+	resolved := p.resolvePath(raw)
+	if isSensitiveControlPath(raw) || isSensitiveControlPath(resolved) {
+		p.failOpaque(fmt.Sprintf("writes or links to sensitive control file %q", raw))
 		return true
 	}
-	p.recordWrittenPath(dest)
 	return false
 }
 
+// trackFileWritingCommand implements Ruling 4's simplified write-then-run flag:
+// any command in the tracked file-creating set marks p.hasFileWrite = true
+// (without attempting destination matching), and writes targeting sensitive
+// control paths (or dynamic tee destinations) fail opaque immediately.
 func (p *astExtractor) trackFileWritingCommand(prog string, words []parsedWord) {
 	switch prog {
 	case "tee":
+		p.hasFileWrite = true
 		afterOpts := false
 		for i := 1; i < len(words); i++ {
 			a := words[i]
@@ -1419,214 +1464,96 @@ func (p *astExtractor) trackFileWritingCommand(prog string, words []parsedWord) 
 				continue
 			}
 			if a.dynamic {
-				continue
+				p.failOpaque("tee writes to a dynamic file destination")
+				return
 			}
-			if p.checkSensitiveDest(a.text) {
+			if p.checkSensitiveArg(a.text) {
 				return
 			}
 		}
 
-	case "cp", "mv", "install", "ln":
-		var pos []parsedWord
-		var targetDir string
-		afterOpts := false
+	case "cp", "mv", "ln", "install":
+		p.hasFileWrite = true
 		for i := 1; i < len(words); i++ {
 			a := words[i]
-			if !afterOpts && !a.dynamic && a.text == "--" {
-				afterOpts = true
+			if a.dynamic {
 				continue
 			}
-			if !afterOpts && !a.dynamic && strings.HasPrefix(a.text, "-") {
-				if a.text == "-t" || a.text == "--target-directory" {
-					if i+1 < len(words) && !words[i+1].dynamic {
-						targetDir = words[i+1].text
-						i++
-					}
-					continue
-				}
-				if strings.HasPrefix(a.text, "--target-directory=") {
-					targetDir = strings.TrimPrefix(a.text, "--target-directory=")
-					continue
-				}
-				if strings.HasPrefix(a.text, "-t") && len(a.text) > 2 {
-					targetDir = a.text[2:]
-					continue
-				}
-				if (prog == "install") && (a.text == "-m" || a.text == "-o" || a.text == "-g" || a.text == "-S") {
-					i++
-					continue
-				}
-				if (prog == "cp" || prog == "mv" || prog == "ln") && (a.text == "-S" || a.text == "--suffix") {
-					i++
-					continue
+			t := a.text
+			if strings.HasPrefix(t, "--target-directory=") {
+				if p.checkSensitiveArg(strings.TrimPrefix(t, "--target-directory=")) {
+					return
 				}
 				continue
 			}
-			pos = append(pos, a)
-		}
-		if targetDir != "" {
-			for _, src := range pos {
-				if src.dynamic {
-					continue
-				}
-				dst := path.Join(targetDir, path.Base(src.text))
-				if p.checkSensitiveDest(dst) {
-					return
-				}
+			if strings.HasPrefix(t, "-") {
+				continue
 			}
-			return
-		}
-		if len(pos) >= 2 {
-			dst := pos[len(pos)-1]
-			if !dst.dynamic {
-				if p.checkSensitiveDest(dst.text) {
-					return
-				}
-			}
-		} else if prog == "ln" && len(pos) == 1 && !pos[0].dynamic {
-			// `ln -s /tmp/foo.sh` creates ./foo.sh in current directory.
-			dst := path.Base(pos[0].text)
-			if p.checkSensitiveDest(dst) {
+			if p.checkSensitiveArg(t) {
 				return
 			}
 		}
 
 	case "dd":
+		p.hasFileWrite = true
 		for _, a := range words[1:] {
 			if a.dynamic {
 				continue
 			}
 			if strings.HasPrefix(a.text, "of=") {
-				dst := strings.TrimPrefix(a.text, "of=")
-				if p.checkSensitiveDest(dst) {
+				if p.checkSensitiveArg(strings.TrimPrefix(a.text, "of=")) {
 					return
 				}
 			}
 		}
+
+	case "wget", "unzip", "patch":
+		p.hasFileWrite = true
 
 	case "curl":
-		remoteName := false
-		var urls []string
 		for i := 1; i < len(words); i++ {
 			a := words[i]
 			if a.dynamic {
+				p.hasFileWrite = true
 				continue
 			}
-			switch {
-			case a.text == "-o" || a.text == "--output":
-				if i+1 < len(words) && !words[i+1].dynamic {
-					if p.checkSensitiveDest(words[i+1].text) {
-						return
-					}
-					i++
-				}
-			case strings.HasPrefix(a.text, "--output="):
-				if p.checkSensitiveDest(strings.TrimPrefix(a.text, "--output=")) {
-					return
-				}
-			case strings.HasPrefix(a.text, "-o") && len(a.text) > 2:
-				if p.checkSensitiveDest(a.text[2:]) {
-					return
-				}
-			case a.text == "-O" || a.text == "--remote-name" || a.text == "--remote-name-all":
-				remoteName = true
-			case strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && len(a.text) > 2:
-				// Combined short flags like `curl -so /tmp/x.sh`, `curl -so/tmp/x.sh`, `curl -sLO`.
-				flags := a.text[1:]
-				for k := 0; k < len(flags); k++ {
-					if flags[k] == 'o' {
-						if k+1 < len(flags) {
-							if p.checkSensitiveDest(flags[k+1:]) {
-								return
-							}
-						} else if i+1 < len(words) && !words[i+1].dynamic {
-							if p.checkSensitiveDest(words[i+1].text) {
-								return
-							}
-							i++
-						}
-						break
-					}
-					if flags[k] == 'O' {
-						remoteName = true
-					}
-				}
-			case !strings.HasPrefix(a.text, "-"):
-				urls = append(urls, a.text)
-			}
-		}
-		if remoteName {
-			for _, u := range urls {
-				base := path.Base(strings.SplitN(u, "?", 2)[0])
-				if base != "" && base != "." && base != "/" {
-					if p.checkSensitiveDest(base) {
-						return
-					}
-				}
+			t := a.text
+			if t == "-o" || t == "-O" || t == "--output" || t == "--remote-name" || t == "--remote-name-all" ||
+				strings.HasPrefix(t, "--output=") ||
+				(strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsAny(t[1:], "oO")) {
+				p.hasFileWrite = true
+				break
 			}
 		}
 
-	case "wget":
-		explicitOut := false
-		var urls []string
+	case "git":
+		// Detect git clone / checkout / pull (including after normalized global flags).
+		for i := 1; i < len(words); i++ {
+			if words[i].dynamic {
+				break
+			}
+			if strings.HasPrefix(words[i].text, "-") {
+				continue
+			}
+			switch words[i].text {
+			case "clone", "checkout", "pull":
+				p.hasFileWrite = true
+			}
+			break
+		}
+
+	case "tar":
 		for i := 1; i < len(words); i++ {
 			a := words[i]
 			if a.dynamic {
 				continue
 			}
-			switch {
-			case a.text == "-O" || a.text == "--output-document":
-				explicitOut = true
-				if i+1 < len(words) && !words[i+1].dynamic {
-					if words[i+1].text != "-" && p.checkSensitiveDest(words[i+1].text) {
-						return
-					}
-					i++
-				}
-			case strings.HasPrefix(a.text, "--output-document="):
-				explicitOut = true
-				dst := strings.TrimPrefix(a.text, "--output-document=")
-				if dst != "-" && p.checkSensitiveDest(dst) {
-					return
-				}
-			case strings.HasPrefix(a.text, "-O") && len(a.text) > 2:
-				explicitOut = true
-				dst := a.text[2:]
-				if dst != "-" && p.checkSensitiveDest(dst) {
-					return
-				}
-			case strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && len(a.text) > 2:
-				// Combined short flags like `wget -qO /tmp/x.sh` or `wget -qO/tmp/x.sh`.
-				flags := a.text[1:]
-				for k := 0; k < len(flags); k++ {
-					if flags[k] == 'O' {
-						explicitOut = true
-						if k+1 < len(flags) {
-							dst := flags[k+1:]
-							if dst != "-" && p.checkSensitiveDest(dst) {
-								return
-							}
-						} else if i+1 < len(words) && !words[i+1].dynamic {
-							if words[i+1].text != "-" && p.checkSensitiveDest(words[i+1].text) {
-								return
-							}
-							i++
-						}
-						break
-					}
-				}
-			case !strings.HasPrefix(a.text, "-"):
-				urls = append(urls, a.text)
-			}
-		}
-		if !explicitOut {
-			for _, u := range urls {
-				base := path.Base(strings.SplitN(u, "?", 2)[0])
-				if base != "" && base != "." && base != "/" {
-					if p.checkSensitiveDest(base) {
-						return
-					}
-				}
+			t := a.text
+			if t == "--extract" || t == "--get" ||
+				(strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'x')) ||
+				(i == 1 && !strings.HasPrefix(t, "-") && strings.ContainsRune(t, 'x')) {
+				p.hasFileWrite = true
+				break
 			}
 		}
 	}
