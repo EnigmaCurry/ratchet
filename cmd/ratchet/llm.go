@@ -780,12 +780,24 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 		return 1
 	}
 
-	var affected []string
+	var newlyGranted []string
+	var defaultTargets []string
 	if *allUsers {
-		affected, err = st.GrantLLMModelToAllActiveUsers(ctx, owner.ID, m.ID)
+		newlyGranted, err = st.GrantLLMModelToAllActiveUsers(ctx, owner.ID, m.ID)
 		if err != nil {
 			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
 			return 1
+		}
+		if *setDefault {
+			if users, uerr := st.ListUsers(ctx); uerr == nil {
+				defaultTargets = make([]string, 0, len(users))
+				for _, cand := range users {
+					if cand.ID == owner.ID || cand.Disabled {
+						continue
+					}
+					defaultTargets = append(defaultTargets, cand.ID)
+				}
+			}
 		}
 	} else {
 		target, uerr := resolveCLIExistingUser(ctx, st, *toRef)
@@ -801,25 +813,28 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "ratchet llm grant: cannot share a model with disabled user %q\n", target.Username)
 			return 1
 		}
+		alreadyGranted := false
+		if existing, gerr := st.ListLLMGrantsForGrantee(ctx, target.ID); gerr == nil {
+			for _, g := range existing {
+				if g.LLMModelID == m.ID {
+					alreadyGranted = true
+					break
+				}
+			}
+		}
 		if _, err := st.GrantLLMModel(ctx, target.ID, owner.ID, m.ID); err != nil {
 			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
 			return 1
 		}
-		affected = []string{target.ID}
-	}
-	if *setDefault {
-		defaultTargets := affected
-		if *allUsers {
-			if users, uerr := st.ListUsers(ctx); uerr == nil {
-				defaultTargets = make([]string, 0, len(users))
-				for _, cand := range users {
-					if cand.ID == owner.ID || cand.Disabled {
-						continue
-					}
-					defaultTargets = append(defaultTargets, cand.ID)
-				}
-			}
+		if !alreadyGranted {
+			newlyGranted = []string{target.ID}
 		}
+		if *setDefault {
+			defaultTargets = []string{target.ID}
+		}
+	}
+	defaultsSet := 0
+	if *setDefault {
 		for _, uid := range defaultTargets {
 			us, _ := st.GetUserSettings(ctx, uid)
 			hasUsable := false
@@ -829,7 +844,9 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 				}
 			}
 			if !hasUsable {
-				_ = st.SetUserDefaultLLMModel(ctx, uid, m.ID)
+				if serr := st.SetUserDefaultLLMModel(ctx, uid, m.ID); serr == nil {
+					defaultsSet++
+				}
 			}
 		}
 	}
@@ -839,12 +856,17 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(map[string]any{
 			"model_id":      m.ID,
-			"granted_count": len(affected),
+			"granted_count": len(newlyGranted),
+			"defaults_set":  defaultsSet,
 			"grants":        grants,
 		})
 		return 0
 	}
-	fmt.Fprintf(out, "Granted %s (%s) to %d user(s); total grants: %d\n", m.DisplayName, m.ID, len(affected), len(grants))
+	if defaultsSet > 0 {
+		fmt.Fprintf(out, "Granted %s (%s) to %d new user(s); defaults set: %d; total grants: %d\n", m.DisplayName, m.ID, len(newlyGranted), defaultsSet, len(grants))
+	} else {
+		fmt.Fprintf(out, "Granted %s (%s) to %d new user(s); total grants: %d\n", m.DisplayName, m.ID, len(newlyGranted), len(grants))
+	}
 	return 0
 }
 

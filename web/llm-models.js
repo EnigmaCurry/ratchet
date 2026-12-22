@@ -282,3 +282,18 @@ export function buildResetBotModelPayload(bot, purpose = "chat") {
   };
   return out;
 }
+
+/**
+ * Formats the toast shown after "Share with All Current Users" based on the
+ * server response { granted_count, defaults_set }.
+ */
+export function formatShareAllToast(res) {
+  const granted = res && typeof res.granted_count === "number" ? res.granted_count : null;
+  const defaultsSet = res && typeof res.defaults_set === "number" ? res.defaults_set : 0;
+  if (granted === null) return "Shared with all users";
+  const base = `Shared with ${granted} new ${granted === 1 ? "user" : "users"}`;
+  if (defaultsSet > 0) {
+    return `${base} (default set for ${defaultsSet})`;
+  }
+  return base;
+}

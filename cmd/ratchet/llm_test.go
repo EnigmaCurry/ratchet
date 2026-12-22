@@ -316,12 +316,18 @@ func TestLLMCLIGrantRevokeAndGrants(t *testing.T) {
 	if code := executeLLM([]string{"grant", "--user", "admin", "--model", "qwen-35b", "--to", "bob", "--set-default"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("grant to bob failed (%d): %s", code, errOut.String())
 	}
+	if !strings.Contains(out.String(), "to 1 new user(s); defaults set: 1; total grants: 1") {
+		t.Fatalf("unexpected CLI grant bob output: %s", out.String())
+	}
 
-	// Admin grants to --all-users (adds carol).
+	// Admin grants to --all-users --set-default (bob already granted+default, adds carol -> granted_count=1, defaults_set=1).
 	out.Reset()
 	errOut.Reset()
-	if code := executeLLM([]string{"grant", "--user", "admin", "--model", m.ID, "--all-users", "--json"}, strings.NewReader(""), &out, &errOut); code != 0 {
+	if code := executeLLM([]string{"grant", "--user", "admin", "--model", m.ID, "--all-users", "--set-default", "--json"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("grant --all-users failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), `"granted_count": 1`) || !strings.Contains(out.String(), `"defaults_set": 1`) {
+		t.Fatalf("unexpected CLI grant --all-users JSON counts: %s", out.String())
 	}
 
 	// List grants in JSON.

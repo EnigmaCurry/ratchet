@@ -9,6 +9,7 @@ import {
   formatContextWindow,
   buildBotModelOptions,
   buildResetBotModelPayload,
+  formatShareAllToast,
 } from "/llm-models.js";
 import {
   clampTileRatio,
@@ -27377,7 +27378,7 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
             method: "POST",
             body: { all_current_users: true, set_default_if_unset: Boolean(setDefCb && setDefCb.checked) },
           });
-          toast(`Shared with ${res && typeof res.granted_count === "number" ? res.granted_count : "all"} user(s)`, "ok");
+          toast(formatShareAllToast(res), "ok");
           await refreshAccountLLMCache();
           await reloadLLMModelSharingModalBody(modelRowId, modal);
         } catch (e) {

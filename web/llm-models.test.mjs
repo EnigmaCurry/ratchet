@@ -9,6 +9,7 @@ import {
   formatContextWindow,
   buildBotModelOptions,
   buildResetBotModelPayload,
+  formatShareAllToast,
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
@@ -215,4 +216,20 @@ test("buildResetBotModelPayload sends full bot fields without wiping metadata", 
   const visionReset = buildResetBotModelPayload(bot, "vision");
   assert.equal(visionReset.llm_model_id, "deleted-chat");
   assert.equal(visionReset.vision_llm_model_id, "");
+});
+
+test("formatShareAllToast reports newly granted users and defaults_set without double-counting", () => {
+  assert.equal(
+    formatShareAllToast({ granted_count: 1, defaults_set: 2 }),
+    "Shared with 1 new user (default set for 2)",
+  );
+  assert.equal(
+    formatShareAllToast({ granted_count: 2, defaults_set: 0 }),
+    "Shared with 2 new users",
+  );
+  assert.equal(
+    formatShareAllToast({ granted_count: 0, defaults_set: 1 }),
+    "Shared with 0 new users (default set for 1)",
+  );
+  assert.equal(formatShareAllToast(null), "Shared with all users");
 });

@@ -667,6 +667,7 @@ func TestStage3Beh_AllCurrentUsersSetDefaultForExistingGrantee(t *testing.T) {
 	srv, st, _, _, hub := newStage3SecProxyServer(t)
 
 	adm, _ := st.CreateUser(ctx, model.User{ID: "n1-adm", Username: "n1adm", Role: model.UserRoleAdmin})
+	alice, _ := st.CreateUser(ctx, model.User{ID: "n1-alice", Username: "n1alice", Role: model.UserRoleUser})
 	bob, _ := st.CreateUser(ctx, model.User{ID: "n1-bob", Username: "n1bob", Role: model.UserRoleUser})
 	carol, _ := st.CreateUser(ctx, model.User{ID: "n1-carol", Username: "n1carol", Role: model.UserRoleUser})
 
@@ -684,7 +685,26 @@ func TestStage3Beh_AllCurrentUsersSetDefaultForExistingGrantee(t *testing.T) {
 		Enabled:     true,
 	})
 
-	// Grant to Bob WITHOUT setting default (Bob holds grant, but llm_ready=false).
+	type grantResp struct {
+		GrantedCount int `json:"granted_count"`
+		DefaultsSet  int `json:"defaults_set"`
+	}
+
+	// 0. Single new user WITH set_default_if_unset=true -> granted_count=1, defaults_set=1 (never double-counted).
+	recAlice := doAsUser(t, srv, adm.ID, http.MethodPost, "/api/account/llm/models/"+m.ID+"/grants", map[string]any{
+		"user_id":              alice.ID,
+		"set_default_if_unset": true,
+	})
+	if recAlice.Code != http.StatusCreated {
+		t.Fatalf("grant alice: %d %s", recAlice.Code, recAlice.Body.String())
+	}
+	var gAlice grantResp
+	_ = json.Unmarshal(recAlice.Body.Bytes(), &gAlice)
+	if gAlice.GrantedCount != 1 || gAlice.DefaultsSet != 1 {
+		t.Fatalf("single user with set_default: got %+v, want granted_count=1 defaults_set=1", gAlice)
+	}
+
+	// 1. Grant to Bob WITHOUT setting default (Bob holds grant, but llm_ready=false).
 	rec := doAsUser(t, srv, adm.ID, http.MethodPost, "/api/account/llm/models/"+m.ID+"/grants", map[string]any{
 		"user_id":              bob.ID,
 		"set_default_if_unset": false,
@@ -692,22 +712,38 @@ func TestStage3Beh_AllCurrentUsersSetDefaultForExistingGrantee(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("initial grant bob: %d %s", rec.Code, rec.Body.String())
 	}
+	var gBob grantResp
+	_ = json.Unmarshal(rec.Body.Bytes(), &gBob)
+	if gBob.GrantedCount != 1 || gBob.DefaultsSet != 0 {
+		t.Fatalf("single user without default: got %+v, want granted_count=1 defaults_set=0", gBob)
+	}
 	if us, _ := st.GetUserSettings(ctx, bob.ID); us != nil && us.DefaultLLMModelID != "" {
 		t.Fatalf("expected Bob to have no default initially, got %+v", us)
 	}
 
+	_, aliceCh, unsubAlice := hub.SubscribeClientWithRole(alice.ID, false)
+	defer unsubAlice()
 	_, bobCh, unsubBob := hub.SubscribeClientWithRole(bob.ID, false)
 	defer unsubBob()
 	_, carolCh, unsubCarol := hub.SubscribeClientWithRole(carol.ID, false)
 	defer unsubCarol()
 
-	// Now share with all_current_users + set_default_if_unset=true.
+	// 2. Share with all_current_users + set_default_if_unset=true:
+	//    - alice already has grant + default (untouched -> 0 SSE)
+	//    - bob already has grant, lacks default (default set -> 1 SSE)
+	//    - carol is newly granted + default set (1 SSE)
+	//    Expect granted_count=1 (carol only), defaults_set=2 (bob + carol).
 	allRec := doAsUser(t, srv, adm.ID, http.MethodPost, "/api/account/llm/models/"+m.ID+"/grants", map[string]any{
 		"all_current_users":    true,
 		"set_default_if_unset": true,
 	})
 	if allRec.Code != http.StatusCreated {
 		t.Fatalf("all_current_users + set_default: %d %s", allRec.Code, allRec.Body.String())
+	}
+	var gAll grantResp
+	_ = json.Unmarshal(allRec.Body.Bytes(), &gAll)
+	if gAll.GrantedCount != 1 || gAll.DefaultsSet != 2 {
+		t.Fatalf("all_current_users + set_default: got %+v, want granted_count=1 defaults_set=2", gAll)
 	}
 
 	// Both Bob (pre-existing grantee with no default) and Carol (new grantee) get default + SSE!
@@ -736,7 +772,7 @@ func TestStage3Beh_AllCurrentUsersSetDefaultForExistingGrantee(t *testing.T) {
 			}
 		}
 	}
-	if b, c := drainOne(bobCh), drainOne(carolCh); b != 1 || c != 1 {
-		t.Fatalf("expected 1 account_llm_updated SSE each for bob and carol, got bob=%d carol=%d", b, c)
+	if a, b, c := drainOne(aliceCh), drainOne(bobCh), drainOne(carolCh); a != 0 || b != 1 || c != 1 {
+		t.Fatalf("expected SSE alice=0 bob=1 carol=1, got alice=%d bob=%d carol=%d", a, b, c)
 	}
 }

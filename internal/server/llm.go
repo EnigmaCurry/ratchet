@@ -1432,14 +1432,26 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	affected := []string{}
+	newlyGranted := []string{}
+	defaultTargets := []string{}
 	if req.AllCurrentUsers {
 		ids, err := s.deps.Store.GrantLLMModelToAllActiveUsers(r.Context(), u.ID, m.ID)
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
-		affected = append(affected, ids...)
+		newlyGranted = append(newlyGranted, ids...)
+		if req.SetDefault {
+			if users, uerr := s.deps.Store.ListUsers(r.Context()); uerr == nil {
+				defaultTargets = make([]string, 0, len(users))
+				for _, cand := range users {
+					if cand.ID == u.ID || cand.Disabled {
+						continue
+					}
+					defaultTargets = append(defaultTargets, cand.ID)
+				}
+			}
+		}
 	} else {
 		targetID := strings.TrimSpace(req.UserID)
 		if targetID == "" {
@@ -1463,41 +1475,49 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusBadRequest, "cannot share a model with a disabled user")
 			return
 		}
+		alreadyGranted := false
+		if existing, gerr := s.deps.Store.ListLLMGrantsForGrantee(r.Context(), target.ID); gerr == nil {
+			for _, g := range existing {
+				if g.LLMModelID == m.ID {
+					alreadyGranted = true
+					break
+				}
+			}
+		}
 		if _, err := s.deps.Store.GrantLLMModel(r.Context(), target.ID, u.ID, m.ID); err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
-		affected = append(affected, target.ID)
-	}
-	if req.SetDefault {
-		defaultTargets := affected
-		if req.AllCurrentUsers {
-			if users, uerr := s.deps.Store.ListUsers(r.Context()); uerr == nil {
-				defaultTargets = make([]string, 0, len(users))
-				for _, cand := range users {
-					if cand.ID == u.ID || cand.Disabled {
-						continue
-					}
-					defaultTargets = append(defaultTargets, cand.ID)
-				}
-			}
+		if !alreadyGranted {
+			newlyGranted = append(newlyGranted, target.ID)
 		}
+		if req.SetDefault {
+			defaultTargets = []string{target.ID}
+		}
+	}
+	notifyIDs := make([]string, 0, 1+len(newlyGranted)+len(defaultTargets))
+	notifyIDs = append(notifyIDs, u.ID)
+	notifyIDs = append(notifyIDs, newlyGranted...)
+	defaultsSet := 0
+	if req.SetDefault {
 		for _, uid := range defaultTargets {
 			if sum := s.accountLLMSummary(r.Context(), uid); !sum.Ready {
 				if serr := s.deps.Store.SetUserDefaultLLMModel(r.Context(), uid, m.ID); serr == nil {
-					affected = append(affected, uid)
+					defaultsSet++
+					notifyIDs = append(notifyIDs, uid)
 				}
 			}
 		}
 	}
-	s.publishAccountLLMUpdated(append([]string{u.ID}, affected...)...)
+	s.publishAccountLLMUpdated(notifyIDs...)
 	grants, err := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, m.ID)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	writeAccountLLMJSON(w, http.StatusCreated, map[string]any{
-		"granted_count": len(affected),
+		"granted_count": len(newlyGranted),
+		"defaults_set":  defaultsSet,
 		"grants":        grants,
 	})
 }
