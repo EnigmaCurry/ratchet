@@ -794,6 +794,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
             </select>
             <button type="button" class="btn small ghost" data-action="pod-ba-test" data-pod-id="${escAttr(pod.id)}">Test</button>
           </div>
+          <div class="small muted">Uses this Pod's own PATH and HOME. A bot that sets its own is judged with those, so it can be asked where this test says a command runs.</div>
           <div class="pod-ba-test-result small" id="pod-ba-test-result" hidden></div>
         </div>
       </div>
