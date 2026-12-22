@@ -155,8 +155,7 @@ func (m *SandboxManager) StartMonitor(ctx context.Context, req model.MonitorRequ
 	pidFile := "/tmp/ratchet-monitors/" + monID + ".pid"
 
 	env := []string{sshAgentEnv}
-	env = append(env, podEnv(req.Pod)...)
-	env = append(env, sortedEnv(req.BotEnv)...)
+	env = append(env, commandEnv(req.Pod, req.BotEnv)...)
 	env = append(env,
 		"RATCHET_CMD="+req.Command,
 		"RATCHET_MON_PID="+pidFile,

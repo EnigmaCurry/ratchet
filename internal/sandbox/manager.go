@@ -1526,8 +1526,7 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	// SSH_AUTH_SOCK first, so a Pod or bot env can override it, and also for
 	// containers created before containerEnv carried it.
 	env := []string{sshAgentEnv}
-	env = append(env, podEnv(req.Pod)...)
-	env = append(env, sortedEnv(req.BotEnv)...)
+	env = append(env, commandEnv(req.Pod, req.BotEnv)...)
 	if botName := strings.TrimSpace(req.BotName); botName != "" {
 		env = append(env, "RATCHET_BOT="+botName)
 	}

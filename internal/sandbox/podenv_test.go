@@ -126,3 +126,68 @@ func TestSandboxDefaultEnvAndDRTEnvDir(t *testing.T) {
 		t.Fatalf("expected Pod DRT_ENV_DIR override after default (def=%d, custom=%d): %v", defIdx, customIdx, env)
 	}
 }
+
+// The approval gate judges with model.PodPathsFor, so a command gets exactly
+// these values, also in a container that was made with other ones.
+func TestCommandEnvIsWhatTheGateReckonsWith(t *testing.T) {
+	for _, c := range []struct{ pod, bot map[string]string }{
+		{nil, nil},
+		{map[string]string{"PATH": "/a", "HOME": "/h", "LD_PRELOAD": "x"}, nil},
+		{map[string]string{"PATH": "/a", "HOME": "/h"}, map[string]string{"PATH": "/b", "HOME": "/i", "X": "1"}},
+	} {
+		pod := testPod("cmdenv")
+		pod.Env = c.pod
+		got := map[string]string{}
+		for _, e := range commandEnv(pod, c.bot) {
+			k, v, _ := strings.Cut(e, "=")
+			if _, twice := got[k]; twice || k == "LD_PRELOAD" {
+				t.Errorf("%s is there twice or not allowed", k)
+			}
+			got[k] = v
+		}
+		want := model.PodPathsFor(c.pod, c.bot)
+		if got["HOME"] != want.Home {
+			t.Errorf("HOME = %q, the gate takes %q", got["HOME"], want.Home)
+		}
+		for name, v := range want.Vars {
+			if got[name] != v {
+				t.Errorf("%s = %q, the gate takes %q", name, got[name], v)
+			}
+		}
+		for _, d := range strings.Split(got["PATH"], ":") {
+			if !slices.Contains(want.Dirs, d) {
+				t.Errorf("PATH has %q, which the gate does not know: %q", d, want.Dirs)
+			}
+		}
+	}
+}
+
+func TestRunBashAndMonitorSetPathAndHome(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("cmdpath")
+	pod.Env = map[string]string{"PATH": "/workspace/old"}
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Env = nil // the owner removes it; the container stays
+	if _, err := m.RunBash(context.Background(), model.BashRequest{Pod: pod, BotID: "b", Command: "true", Background: true}); err != nil {
+		t.Fatal(err)
+	}
+	mon, err := m.StartMonitor(context.Background(), model.MonitorRequest{Pod: pod, BotID: "b", Command: "true", Description: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopMonitor(context.Background(), pod, mon.MonitorID)
+	found := 0
+	for _, ex := range snapshotExecs(f) {
+		if containsEnv(ex.Env, "RATCHET_CMD=true") {
+			found++
+			if !containsEnv(ex.Env, "PATH="+model.PodPath()) || !containsEnv(ex.Env, "HOME="+model.PodHome) {
+				t.Errorf("the command keeps the container's PATH or HOME: %q", ex.Env)
+			}
+		}
+	}
+	if found != 2 {
+		t.Errorf("found %d commands, want 2", found)
+	}
+}

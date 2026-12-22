@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"log"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -14,6 +15,19 @@ import (
 func podEnv(pod model.Pod) []string {
 	clean, _ := model.SanitizePodEnv(pod.Env)
 	return sortedEnv(clean)
+}
+
+// commandEnv is the environment of a bot's command. PATH, HOME and the other
+// folders the approval gate reckons with are always in it, so that a container
+// made before the owner removed one from the Pod's Env does not keep the old
+// value. The bot's variables win over the Pod's; no name is there twice.
+func commandEnv(pod model.Pod, botEnv map[string]string) []string {
+	env := maps.Clone(model.PodPathVars)
+	env["PATH"] = model.PodPath()
+	clean, _ := model.SanitizePodEnv(pod.Env)
+	maps.Copy(env, clean)
+	maps.Copy(env, botEnv)
+	return sortedEnv(env)
 }
 
 // logDroppedPodEnv logs the Pod Env variables podEnv drops, once per
