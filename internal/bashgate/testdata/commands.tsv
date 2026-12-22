@@ -475,18 +475,18 @@ ask	cd repo && echo x > config && git status
 ask	cp config config.bak && git status
 ask	cp config.example config && git add -A
 run	cp .env.example .env && git status
-ask	echo x > src/hooks/useThing.ts && git add -A
-ask	cat > src/hooks/useAuth.ts <<'EOF'\nx\nEOF\ngit add src && git commit -m x
+run	echo x > src/hooks/useThing.ts && git add -A
+run	cat > src/hooks/useAuth.ts <<'EOF'\nx\nEOF\ngit add src && git commit -m x
 run	touch src/hooks/useThing.ts && git add -A
 run	mkdir -p src/hooks && git add -A
-ask	cp a.ts src/hooks/ && git status
-ask	cp -r a/hooks b && git status
-ask	echo x > docs/info/a.md && git add docs
-ask	mv src/util.ts src/hooks/util.ts && git add -A
+run	cp a.ts src/hooks/ && git status
+run	cp -r a/hooks b && git status
+run	echo x > docs/info/a.md && git add docs
+run	mv src/util.ts src/hooks/util.ts && git add -A
 run	rm src/hooks/old.ts && git add -A
 run	chmod +x hooks/build.sh && git add hooks
-ask	echo x > hooks/deploy.sh && git add hooks
-ask	echo x > .husky/pre-commit && git add .husky
+run	echo x > hooks/deploy.sh && git add hooks
+run	echo x > .husky/pre-commit && git add .husky
 run	echo x > .pre-commit-config.yaml && git add .
 ask	cp tool ~/.local/bin/
 ask	cp tool ~/go/bin/
@@ -494,9 +494,9 @@ run	go build -o ~/go/bin/tool ./cmd/tool
 ask	go build -o tool . && cp tool ~/.local/bin/tool
 ask	install -m 755 tool ~/.local/bin/tool
 ask	ln -s "$PWD/tool" ~/.local/bin/tool
-ask	mkdir -p ~/.local/bin
-ask	mkdir -p ~/go/bin
-ask	rm ~/go/bin/tool
+run	mkdir -p ~/.local/bin
+run	mkdir -p ~/go/bin
+run	rm ~/go/bin/tool
 run	ls ~/go/bin
 run	go install ./...
 ask	go install ./cmd/tool && tool --version
@@ -537,8 +537,8 @@ run	mkdir -p ./src/{a,b}
 run	mv a.{js,ts}
 run	cp config.yml{,.bak} && git status
 run	chmod +x bin/{a,b}.py
-ask	rm -f .git/index.lock
-ask	chmod 600 ~/.ssh/id_ed25519
+run	rm -f .git/index.lock
+run	chmod 600 ~/.ssh/id_ed25519
 run	ssh-keygen -t ed25519 -f ~/.ssh/id -N ''
 ask	git checkout src/
 run	git checkout package-lock.json

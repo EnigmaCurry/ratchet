@@ -48,6 +48,7 @@ var gitHookNames = map[string]bool{
 	"pre-push": true, "pre-receive": true, "update": true, "proc-receive": true, "post-receive": true, "post-update": true,
 	"reference-transaction": true, "push-to-checkout": true, "pre-auto-gc": true, "post-rewrite": true, "sendemail-validate": true,
 	"fsmonitor-watchman": true, "post-index-change": true,
+	"p4-changelist": true, "p4-prepare-changelist": true, "p4-post-changelist": true, "p4-pre-submit": true,
 }
 
 // inPathDir reports whether p is or lies in a folder the shell looks for
@@ -111,25 +112,13 @@ func holdsPathDir(p string) bool {
 	return p == "/etc"
 }
 
-// isGitRepoPath matches the files that make any folder a git repository or a
-// hook of one: git needs no `.git` in the name.
-func isGitRepoPath(p string, mayBeDir bool) bool {
-	comps := strings.Split(p, "/")
-	for i, c := range comps {
-		last := i == len(comps)-1
-		switch c {
-		case "HEAD", "config", "commondir", "gitdir":
-			if last {
-				return true
-			}
-		case "hooks", "info", "objects", "refs":
-			if !last || mayBeDir {
-				return true
-			}
-		}
-		if last && c != "update" && gitHookNames[c] {
-			return true // core.hooksPath can point at any folder, such as .husky
-		}
+// isGitRepoFile matches the files that make any folder a git repository: git
+// needs no `.git` in the name. Files below its objects, refs and info folders
+// are left out, because ordinary projects have folders of those names.
+func isGitRepoFile(p string) bool {
+	switch path.Base(p) {
+	case "HEAD", "config", "commondir", "gitdir":
+		return true
 	}
 	return false
 }
@@ -295,15 +284,15 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 type writeKind uint8
 
 const (
-	writesContent writeKind = iota // puts content into the file
-	writesInto                     // the same, and the path may be a folder that receives files
-	writesNothing                  // makes empty things, removes, or changes modes
+	writesContent writeKind = iota // puts content into the file, or files into the folder
+	reaches                        // moves it away, or makes it reachable by another name
+	writesNothing                  // makes empty things, removes, or changes modes: never asks
 )
 
 // noteWrite records that the script writes to w. Writing to a path that decides
 // what programs run asks at once.
 func (p *astExtractor) noteWrite(w parsedWord, kind writeKind) {
-	if p.opaque {
+	if p.opaque || kind == writesNothing {
 		return
 	}
 	if w.hasBrace && w.braces != nil {
@@ -321,7 +310,7 @@ func (p *astExtractor) noteWrite(w parsedWord, kind writeKind) {
 		p.failOpaque(controlWriteReason(w))
 		return
 	}
-	if kind != writesNothing {
+	if kind == writesContent {
 		p.noteUnknownWrite()
 	}
 }
@@ -351,14 +340,14 @@ func (p *astExtractor) notePath(target string, relative bool, kind writeKind, w 
 				p.failOpaque(controlWriteReason(w))
 				return
 			}
-			if kind != writesNothing && isGitRepoPath(full, kind == writesInto) {
-				p.waitFor(nextToGit, fmt.Sprintf("writes to %s, which git can take for its settings or hooks, next to %%s", escapePercent(echoWord(w, "a file"))))
+			if kind == writesContent && isGitRepoFile(full) {
+				p.waitFor(nextToGit, fmt.Sprintf("writes to %s, which git can take for its settings, next to %%s", escapePercent(echoWord(w, "a file"))))
 			}
 		}
 		if relative && p.dirs.unknown {
 			if namesHomePathDir(target) {
 				p.failOpaque(controlWriteReason(w))
-			} else if kind != writesNothing {
+			} else if kind == writesContent {
 				p.noteUnknownWrite()
 			}
 		}
@@ -383,7 +372,7 @@ func (p *astExtractor) noteInto(dest parsedWord, things []copied) {
 		}
 		return
 	}
-	p.noteWrite(dest, writesInto)
+	p.noteWrite(dest, writesContent)
 	if p.opaque {
 		return
 	}
@@ -427,8 +416,8 @@ func (p *astExtractor) noteCopied(dir string, c copied) {
 			p.failOpaque(controlWriteReason(c.word))
 			return
 		}
-		if isGitRepoPath(full, true) {
-			p.waitFor(nextToGit, fmt.Sprintf("puts %s where git can take it for its settings or hooks, next to %%s", escapePercent(echoWord(c.word, "a file"))))
+		if isGitRepoFile(full) {
+			p.waitFor(nextToGit, fmt.Sprintf("puts %s where git can take it for its settings, next to %%s", escapePercent(echoWord(c.word, "a file"))))
 		}
 	} else if dir == podHome {
 		p.waitFor(nextToChecked, "puts files whose names are not known into the home folder, next to %s, which reads settings from there")
@@ -471,6 +460,7 @@ type neighbour uint8
 const (
 	nextToChecked neighbour = iota // a program with an option table
 	nextToGit
+	nextToChmod
 	nextToAny // any program found through PATH
 	neighbours
 )
@@ -516,6 +506,9 @@ func (p *astExtractor) noteProgram(prog string) {
 	}
 	if prog == "git" {
 		see(nextToGit)
+	}
+	if prog == "chmod" {
+		see(nextToChmod)
 	}
 	if !allowedBuiltins[prog] {
 		see(nextToAny)
@@ -575,6 +568,9 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 				plain = true
 			} else if plain || !startsWithDash(w) {
 				p.noteWrite(w, kind)
+				if prog == "touch" || prog == "truncate" {
+					p.noteEmptyProgram(prog, w)
+				}
 			}
 		}
 		return
@@ -649,6 +645,33 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 	}
 }
 
+// noteEmptyProgram is for an empty file in a PATH folder: once executable, it
+// replaces a program by one that does nothing and reports success. A new file
+// needs a chmod for that, a program that is emptied is executable already.
+func (p *astExtractor) noteEmptyProgram(prog string, w parsedWord) {
+	with := nextToChmod
+	if prog == "truncate" {
+		with = nextToAny
+	}
+	for _, b := range expandBraceWords([]parsedWord{w}) {
+		target, relative, ok := fixedPath(b)
+		if !ok {
+			continue
+		}
+		p.inLoop(relative, func() {
+			dirs := []string{""}
+			if relative {
+				dirs = p.dirs.known
+			}
+			for _, d := range dirs {
+				if full := path.Join(d, target); inPathDir(full) || strings.HasPrefix(full, unknownStart) && namesHomePathDir(full) {
+					p.waitFor(with, fmt.Sprintf("empties %s in a folder the shell looks for programs in, next to %%s; an empty program does nothing and reports success", escapePercent(echoWord(b, "a file"))))
+				}
+			}
+		})
+	}
+}
+
 // noteUnpack records an archive unpacked into dirs, or into the current folder.
 // tar reads a second -C from the folder of the first.
 func (p *astExtractor) noteUnpack(dirs []parsedWord) {
@@ -720,10 +743,7 @@ func (p *astExtractor) noteCopy(prog string, args []parsedWord) {
 	}
 	operands = expandBraceWords(operands)
 	if onlyFolders {
-		for _, w := range operands {
-			p.noteWrite(w, writesNothing)
-		}
-		return
+		return // install -d
 	}
 	sources := operands
 	if len(folders) == 0 {
@@ -748,7 +768,7 @@ func (p *astExtractor) noteCopy(prog string, args []parsedWord) {
 	unsure := false
 	for _, src := range sources {
 		if prog == "mv" || prog == "ln" {
-			p.noteWrite(src, writesNothing) // moved away, or reachable by another name
+			p.noteWrite(src, reaches) // moved away, or reachable by another name
 		}
 		unsure = unsure || src.unquoted || src.hasMultiWordParam
 		c := copied{word: src, name: sourceName(prog, src), tree: recursive}
@@ -871,7 +891,7 @@ func (p *astExtractor) noteGitClone(args []parsedWord) {
 		return
 	}
 	target, relative, _ := fixedPath(dest)
-	p.notePath(target, relative, writesNothing, dest)
+	p.notePath(target, relative, reaches, dest)
 	if relative && p.dirs.unknown {
 		p.noteUnknownWrite()
 	}

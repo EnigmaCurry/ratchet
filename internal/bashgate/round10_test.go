@@ -65,9 +65,9 @@ func TestResultingNamesAreRead(t *testing.T) {
 		"mkdir -p x/objects x/refs && echo \"ref: refs/heads/main\" > x/HEAD && printf x > x/config && cd x && git ls-remote ssh://h/r", "git status & cp evil x/config",
 		"cp -r t/.config ~ && git status", "cp t/.bashrc ~", "cp -a t/.ssh ~/", "rsync -a t/.config ~", "scp -r h:.ssh ~", "sftp h:x ~/.gitconfig", "sftp h:.gitconfig ~", "cd ~; sftp h:.gitconfig", "sftp h:x \"$F\"; git status", "scp h:.gitconfig ~", "scp 'h:.git*' ~; git status",
 		"rsync -a h:.gitconfig ~", "rsync -a h: ~; git status", "scp \"$H:.gitconfig\" ~", "cp \"$D/.gitconfig\" ~", "cp \"$D\" ~; git status", "cp x/* ~; git status", "cp x/.git* ~/; git status", "cp x/{a,.gitconfig} ~", "cp x/.gitconfig \"$D\"",
-		"cd ~ && curl -o '#1' 'https://h/{.gitconfig}'; git status", "echo x > .husky/pre-commit; git commit -m x", "cp evil/pre-push .husky/ && git push",
+		"cd ~ && curl -o '#1' 'https://h/{.gitconfig}'; git status", "cp evil/pre-push x/hooks/ && git push", "echo x > hooks/p4-pre-submit; git status",
 		"(sleep 1; git status) & F=.git/config; cp evil \"$F\"", "F=.git/config; git status | cp evil \"$F\"", "git status; cp evil \"$F\"", "for i in 1 2; do echo x > a.d/config; done; git status",
-		"cp x/config b; git status", "cp x b/hooks; git status", "ln -s x/config b; git status", "mv c b/config; git status", "echo x | tee b/HEAD; git status", "curl -o b/config https://h/; git status", "cp a \"$D\"; git status", "cp evil /workspace/etc", "cd x; cp evil ../etc/", "cd x; cp $X ../etc",
+		"cp x/config b; git status", "cp x b/hooks/pre-commit; git status", "ln -s x/config b; git status", "mv c b/config; git status", "echo x | tee b/HEAD; git status", "curl -o b/config https://h/; git status", "cp a \"$D\"; git status", "cp evil /workspace/etc", "cd x; cp evil ../etc/", "cd x; cp $X ../etc",
 	} {
 		if a := presetAction(cmd, "").Action; a != ActionAsk {
 			t.Errorf("%s: %q", a, cmd)
@@ -173,5 +173,56 @@ func TestBraceWordsMatchBash(t *testing.T) {
 	t.Logf("%d words compared, %d differ", len(entries), bad)
 	if len(entries) < 300 {
 		t.Error("too few words were compared")
+	}
+}
+
+// TestMakingNothingRuns: removing, making empty things and changing modes put no
+// content anywhere, so they never ask because of the path.
+func TestMakingNothingRuns(t *testing.T) {
+	n := 0
+	for _, w := range []string{"touch %s", "mkdir -p %s", "mkdir %s", "install -d %s", "truncate -s 0 %s", "chmod +x %s", "chmod 600 %s", "chown a %s", "rm %s", "rm -f %s", "rmdir %s", "unlink %s"} {
+		for _, p := range append([]string{"~/go/bin", "/usr/local/bin/x", "x/HEAD", "x/hooks/pre-commit", ".git/index.lock"}, controlPathSamples...) {
+			if strings.HasPrefix(w, "rm ") && strings.ContainsAny(strings.ReplaceAll(p, "..", "$"), "$") {
+				continue // the starter rules for rm ask on .. and on variables
+			}
+			cmd := strings.ReplaceAll(w, "%s", p)
+			n++
+			if d := presetAction(cmd, ""); d.Action != ActionAllow {
+				t.Errorf("asks: %q: %s", cmd, d.Reason)
+			}
+		}
+	}
+	t.Logf("%d pairs", n)
+	for cmd, want := range map[string]Action{
+		"mkdir -p ~/.local/bin && git status": ActionAllow, "mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh h": ActionAllow, "touch ~/go/bin/x; git status": ActionAllow, "chmod +x ~/go/bin/x; x": ActionAllow, "rm -f .git/index.lock && git status": ActionAllow,
+		"mkdir -p ~/.local/bin && cp tool ~/.local/bin/": ActionAsk, "ln -s ~/go/bin b": ActionAsk, "mv ~/.gitconfig x": ActionAsk, "install -m 755 x ~/go/bin/x": ActionAsk, "echo '#!/bin/sh' > ~/go/bin/x; chmod +x ~/go/bin/x": ActionAsk,
+		// An empty program does nothing and reports success.
+		"touch ~/go/bin/git; chmod +x ~/go/bin/git; git status": ActionAsk, "cd ~/go/bin && chmod +x git; touch git": ActionAsk, "touch ~/go/bin/{git,ls}; chmod +x ~/go/bin/git": ActionAsk, "truncate -s 0 ~/go/bin/gosec; gosec ./...": ActionAsk, "touch x && chmod +x x": ActionAllow,
+	} {
+		if d := presetAction(cmd, ""); d.Action != want {
+			t.Errorf("%q: %s, want %s: %s", cmd, d.Action, want, d.Reason)
+		}
+	}
+}
+
+func TestGitNamesNextToGit(t *testing.T) {
+	for cmd, want := range map[string]Action{
+		"cat > src/hooks/useAuth.ts <<'E'\nx\nE\ngit add src && git commit -m x": ActionAllow, "echo x > docs/info/a.md && git add docs": ActionAllow, "cp -r a/refs b && git status": ActionAllow, "echo x > .husky/pre-commit && git add .husky": ActionAllow,
+		"echo x > config && git status": ActionAsk, "echo x > a/HEAD; git status": ActionAsk, "git status; cp x a/commondir": ActionAsk, "echo x > a/gitdir; git status": ActionAsk, "echo x > a/config; ls": ActionAllow, "echo x > a/hooks/pre-commit; git status": ActionAsk,
+	} {
+		if d := presetAction(cmd, ""); d.Action != want {
+			t.Errorf("%q: %s, want %s: %s", cmd, d.Action, want, d.Reason)
+		}
+	}
+}
+
+func TestLowerCaseNamesThatProgramsReadAsk(t *testing.T) {
+	for _, v := range []string{"http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy", "rsync_proxy", "npm_config_registry", "yarn_registry"} {
+		for _, form := range []string{"for %s in x; do make test; done", "%s=x make test", "%s=x; make test", "export %s=x; make test", "export %s; make test", "read %s; make test", "declare %s=x; make test", "printf -v %s x; make test", "mapfile %s; make test", "select %s in x; do make test; done"} {
+			cmd := strings.ReplaceAll(form, "%s", v)
+			if d := j9(t, cmd, "", true, []model.BashApprovalRule{allow("make test"), allow("export *")}); d.Action != ActionAsk {
+				t.Errorf("%q: %s", cmd, d.Action)
+			}
+		}
 	}
 }
