@@ -1,0 +1,198 @@
+// Pure helpers for per-user LLM endpoint & model management UI.
+
+/**
+ * Parses an `<llm_model_unavailable bot_id="..." model_id="..." purpose="...">...</llm_model_unavailable>`
+ * error notice emitted by the actor when a bot's explicit LLM model fails closed.
+ * Returns null if content does not contain the structured notice.
+ */
+export function parseModelUnavailableNotice(content) {
+  const raw = String(content || "");
+  const m = raw.match(/<llm_model_unavailable\s+([^>]+)>([\s\S]*?)<\/llm_model_unavailable>/i);
+  if (!m) return null;
+  const attrs = m[1] || "";
+  const inner = (m[2] || "").trim();
+  const attr = (name) => {
+    const re = new RegExp(`\\b${name}="([^"]*)"`, "i");
+    const hit = attrs.match(re);
+    return hit ? hit[1] : "";
+  };
+  return {
+    botId: attr("bot_id"),
+    modelId: attr("model_id"),
+    purpose: attr("purpose") || "chat",
+    innerMarkdown: inner,
+  };
+}
+
+/**
+ * Parses multi-line `Header-Name: value` text into a plain object suitable for
+ * POST/PUT /api/account/llm/endpoints. Ignores blank lines and comments.
+ */
+export function parseHeadersText(raw) {
+  const out = {};
+  const lines = String(raw || "").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const idx = trimmed.indexOf(":");
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+
+/**
+ * Parses a persisted model.last_test_json payload safely.
+ */
+export function parseModelTestJSON(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Summarizes the individual sub-checks from a ModelTestResult for display.
+ * Returns an array of { key, label, state: "ok"|"error"|"skipped", detail, error }.
+ */
+export function summarizeModelTestChecks(result) {
+  const r = parseModelTestJSON(result);
+  if (!r || !r.checks) return [];
+  const checks = r.checks;
+  const out = [];
+
+  if (checks.completion) {
+    const c = checks.completion;
+    const parts = [];
+    if (typeof c.latency_ms === "number" && c.latency_ms >= 0) parts.push(`${c.latency_ms}ms`);
+    if (typeof c.ttft_ms === "number" && c.ttft_ms > 0) parts.push(`TTFT ${c.ttft_ms}ms`);
+    if (c.streaming) parts.push("SSE");
+    if (c.usage_reported) parts.push("usage");
+    if (c.reasoning_seen) parts.push("reasoning");
+    out.push({
+      key: "completion",
+      label: "Completion",
+      state: c.skipped ? "skipped" : c.ok ? "ok" : "error",
+      detail: parts.join(" · "),
+      error: c.error || "",
+    });
+  }
+  if (checks.tools) {
+    const t = checks.tools;
+    const parts = [];
+    if (!t.skipped && typeof t.latency_ms === "number" && t.latency_ms >= 0) parts.push(`${t.latency_ms}ms`);
+    out.push({
+      key: "tools",
+      label: "Tool calls",
+      state: t.skipped ? "skipped" : t.ok ? "ok" : "error",
+      detail: t.skipped ? "skipped" : parts.join(" · "),
+      error: t.error || "",
+    });
+  }
+  if (checks.vision) {
+    const v = checks.vision;
+    const parts = [];
+    if (!v.skipped && typeof v.latency_ms === "number" && v.latency_ms >= 0) parts.push(`${v.latency_ms}ms`);
+    out.push({
+      key: "vision",
+      label: "Vision",
+      state: v.skipped ? "skipped" : v.ok ? "ok" : "error",
+      detail: v.skipped ? "skipped" : parts.join(" · "),
+      error: v.error || "",
+    });
+  }
+  return out;
+}
+
+/**
+ * Formats a context window token count compactly (e.g. 262144 -> "256k", 131072 -> "128k").
+ */
+export function formatContextWindow(tokens) {
+  const n = Number(tokens) || 0;
+  if (n <= 0) return "default";
+  if (n >= 1000 && n % 1000 === 0) return `${n / 1000}k`;
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024}k`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+/**
+ * Builds structured option groups for Bot Settings model & vision dropdowns.
+ *
+ * @param {object|null} llmData - Response from GET /api/account/llm
+ * @param {string} currentId - Current bot.llm_model_id or bot.vision_llm_model_id
+ * @param {object|null} me - /api/me payload
+ * @param {{ kind?: "chat"|"vision" }} opts
+ */
+export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
+  const kind = opts.kind === "vision" ? "vision" : "chat";
+  const selected = String(currentId || "").trim();
+  const endpoints = Array.isArray(llmData && llmData.endpoints) ? llmData.endpoints : [];
+  const models = Array.isArray(llmData && llmData.models) ? llmData.models : [];
+  const epById = new Map(endpoints.map((ep) => [ep.id, ep]));
+
+  let defaultLabel = "Account default";
+  if (kind === "vision") {
+    defaultLabel = "Same as Model";
+  } else {
+    const defId = (llmData && llmData.default_llm_model_id) || (me && me.default_llm_model_id) || "";
+    const defModel = defId ? models.find((m) => m.id === defId) : null;
+    const defEp = defModel ? epById.get(defModel.endpoint_id) : null;
+    if (defModel) {
+      const mLabel = defModel.display_name || defModel.model_id;
+      defaultLabel = defEp ? `Account default (${mLabel} · ${defEp.name})` : `Account default (${mLabel})`;
+    } else if (me && me.default_llm_model_name) {
+      defaultLabel = `Account default (${me.default_llm_model_name})`;
+    } else if (me && me.default_model) {
+      defaultLabel = `Account default (server: ${me.default_model})`;
+    }
+  }
+
+  const groups = [];
+  let foundSelected = selected === "";
+  for (const ep of endpoints) {
+    if (!ep.enabled) continue;
+    const epModels = models.filter((m) => m.endpoint_id === ep.id && m.enabled);
+    if (!epModels.length) continue;
+    const items = epModels.map((m) => {
+      if (m.id === selected) foundSelected = true;
+      const baseLabel = m.display_name && m.display_name !== m.model_id
+        ? `${m.display_name} (${m.model_id})`
+        : m.model_id;
+      const suffix = kind === "vision" && m.supports_vision ? " [vision]" : "";
+      return {
+        value: m.id,
+        label: baseLabel + suffix,
+        contextWindow: Number(m.context_window) || 0,
+        supportsVision: Boolean(m.supports_vision),
+      };
+    });
+    groups.push({
+      label: ep.name || ep.base_url,
+      items,
+    });
+  }
+
+  let unavailableOption = null;
+  if (selected && !foundSelected) {
+    const existing = models.find((m) => m.id === selected);
+    const reason = existing ? "disabled" : "deleted or unavailable";
+    const name = existing ? (existing.display_name || existing.model_id) : selected;
+    unavailableOption = {
+      value: selected,
+      label: `⚠ Unavailable model (${name} — ${reason})`,
+    };
+  }
+
+  return {
+    defaultOption: { value: "", label: defaultLabel },
+    unavailableOption,
+    groups,
+  };
+}
