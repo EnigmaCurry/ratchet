@@ -23,6 +23,12 @@ dotenv_key_allowed() {
         DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST)
             return 0
             ;;
+        COMPOSE_PROFILES|DOCKER_BUILDKIT|BUILDKIT_PROGRESS|TZ)
+            return 0
+            ;;
+        HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy)
+            return 0
+            ;;
         IDLE_REAP_GRACE_SECONDS|MAX_BOT_HOPS)
             return 0
             ;;

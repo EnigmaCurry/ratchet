@@ -234,7 +234,15 @@ Compose override file at `deploy/docker-compose.override.yml` (or
 `RATCHET_COMPOSE_OVERRIDE_FILE`), which `scripts/deploy.sh` layers in
 automatically and never overwrites or deletes. `RATCHET_AUTH_MODE=dev` is
 refused for Docker Compose deployments (use `just run` or `just podman-dev` for
-local dev).
+local dev). For safety, the `.env` loader (`deploy/lib/dotenv.sh`) used by
+`scripts/deploy.sh` and `deploy/podman/install.sh` parses values without shell
+execution and only exports allowlisted keys (`RATCHET_*`, `BIFROST_*`,
+`COHERE_ASR_*`, `PTTS_*`, `SYNC_*`, `HF_TOKEN`, `LLM_MAX_CONCURRENT`,
+`TRANSCRIBE_BIND`/`PORT`, `PHONON_BIND`/`PORT`, `DOCKER_HOST`,
+`DOCKER_CONTEXT`, `CONTAINER_HOST`, `COMPOSE_PROFILES`, `DOCKER_BUILDKIT`,
+`BUILDKIT_PROGRESS`, `TZ`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` and lowercase
+equivalents, `IDLE_REAP_GRACE_SECONDS`, `MAX_BOT_HOPS`); disallowed keys (such
+as `PATH`, `COMPOSE_FILE`, or `COMPOSE_PROJECT_NAME`) are skipped with a warning.
 
 ## Option C: Rootless Podman (Quadlet)
 

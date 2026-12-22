@@ -2,6 +2,7 @@ package podman_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -407,4 +408,77 @@ func TestDeployComposeDataVolumeLookup(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	expectSet(t, "removed (exact name)", removed, "container ratchet-pod-a-1")
+}
+
+func TestDotenvLoadAllowlistAndCRLF(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "test.env")
+	// Use CRLF line endings to verify both allowlist filtering and CR stripping.
+	content := strings.Join([]string{
+		`RATCHET_AUTH_MODE="fido"`,
+		`RATCHET_MATRIX_ENABLED=true`,
+		`COMPOSE_PROFILES=tts,transcribe`,
+		`DOCKER_BUILDKIT=1`,
+		`BUILDKIT_PROGRESS=plain`,
+		`TZ=UTC`,
+		`HTTP_PROXY=http://proxy.example:8080`,
+		`HTTPS_PROXY=https://proxy.example:8443`,
+		`NO_PROXY=localhost,127.0.0.1`,
+		`http_proxy=http://lower.example:8080`,
+		`https_proxy=https://lower.example:8443`,
+		`no_proxy=localhost`,
+		`HF_TOKEN='hf-single'`,
+		`COMPOSE_FILE=/tmp/blocked-compose.yml`,
+		`COMPOSE_PROJECT_NAME=blocked-proj`,
+		`PATH=/tmp/blocked-path`,
+		`LD_PRELOAD=/tmp/blocked-secret-value`,
+	}, "\r\n") + "\r\n"
+	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dotenvScript, err := filepath.Abs("../lib/dotenv.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-euo", "pipefail", "-c", `
+source "$1"
+dotenv_load "$2"
+for k in RATCHET_AUTH_MODE RATCHET_MATRIX_ENABLED COMPOSE_PROFILES DOCKER_BUILDKIT BUILDKIT_PROGRESS TZ HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy HF_TOKEN COMPOSE_FILE COMPOSE_PROJECT_NAME; do
+    printf '%s=%s\n' "$k" "${!k-<unset>}"
+done
+`, "bash", dotenvScript, envPath)
+	outBytes, err := cmd.CombinedOutput()
+	out := string(outBytes)
+	if err != nil {
+		t.Fatalf("dotenv_load failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"RATCHET_AUTH_MODE=fido\n",
+		"RATCHET_MATRIX_ENABLED=true\n",
+		"COMPOSE_PROFILES=tts,transcribe\n",
+		"DOCKER_BUILDKIT=1\n",
+		"BUILDKIT_PROGRESS=plain\n",
+		"TZ=UTC\n",
+		"HTTP_PROXY=http://proxy.example:8080\n",
+		"HTTPS_PROXY=https://proxy.example:8443\n",
+		"NO_PROXY=localhost,127.0.0.1\n",
+		"http_proxy=http://lower.example:8080\n",
+		"https_proxy=https://lower.example:8443\n",
+		"no_proxy=localhost\n",
+		"HF_TOKEN=hf-single\n",
+		"COMPOSE_FILE=<unset>\n",
+		"COMPOSE_PROJECT_NAME=<unset>\n",
+		"ignoring disallowed environment key COMPOSE_FILE",
+		"ignoring disallowed environment key COMPOSE_PROJECT_NAME",
+		"ignoring disallowed environment key PATH",
+		"ignoring disallowed environment key LD_PRELOAD",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "blocked-secret-value") {
+		t.Errorf("disallowed key warning leaked value:\n%s", out)
+	}
 }
