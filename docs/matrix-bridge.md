@@ -1,7 +1,7 @@
 # Matrix Bridge
 
-**Status: implemented, not yet proven.** All phases in §13 are written and
-tested against a simulated homeserver. It has not been run against a real one.
+**Status: implemented.** All phases in §13 are written, and tested against both a
+simulated homeserver and a real one (Synapse). Other homeservers are untested.
 
 This document describes an optional bridge between Ratchet and a self-hosted
 Matrix homeserver. Each bot in an opted-in Pod gets its own Matrix user and a
@@ -481,7 +481,9 @@ update can't change it by accident.
 - **Delivery:** replayed batches, crashes at each step, no echo, no backfill.
 - **Off versus restart:** both paths in §7.3, in both directions.
 - **Encrypted Pods:** refused by the API, the worker and the inbound handler.
-- A manual check against a real homeserver before release.
+- **Real homeserver:** `scripts/matrix-test.sh` starts a disposable Synapse
+  container and runs linking, provisioning, messages both ways, leaving,
+  re-inviting and removal against it. Run it after changing the bridge.
 
 ---
 
