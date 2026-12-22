@@ -7928,3 +7928,20 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   .modal.llm-onboarding-modal .field-row,
   .llm-invite-model-row { grid-template-columns: 1fr; }
 }
+
+/* Account -> Models & Endpoints -> Usage ledger tables */
+.llm-usage-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.llm-usage-range-wrap { display: flex; align-items: center; gap: 8px; }
+.llm-usage-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.llm-usage-stat { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-1, rgba(255, 255, 255, 0.02)); }
+.llm-usage-note { margin-bottom: 14px; line-height: 1.4; }
+.llm-usage-section { margin-top: 14px; }
+.llm-usage-section .admin-section-title { margin-bottom: 6px; }
+.llm-usage-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+.llm-usage-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.llm-usage-table th, .llm-usage-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+.llm-usage-table tbody tr:last-child td { border-bottom: none; }
+.llm-usage-table th { color: var(--muted); font-weight: 600; background: var(--bg-0); }
+.llm-usage-table th.num, .llm-usage-table td.num { text-align: right; }
+.llm-usage-label { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.llm-usage-est-badge { font-size: 10px; }

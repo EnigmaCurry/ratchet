@@ -12,6 +12,10 @@ import {
   formatShareAllToast,
 } from "/llm-models.js";
 import {
+  normalizeUsageRange,
+  renderAccountLLMUsageHTML,
+} from "/llm-usage.js";
+import {
   clampTileRatio,
   nextTileNodeId,
   createTileLeaf,
@@ -26980,7 +26984,15 @@ function renderEndpointDiscoveredHTML(ep, existingModels) {
   </div>`;
 }
 
-async function openAccountLLMModal() {
+let accountLLMModalTab = "models";
+let accountLLMUsageRange = "30d";
+
+async function openAccountLLMModal(initialTab = null) {
+  if (initialTab === "models" || initialTab === "usage") {
+    accountLLMModalTab = initialTab;
+  } else {
+    accountLLMModalTab = "models";
+  }
   let mountedModal = null;
   openModal(
     "Account · Models & Endpoints",
@@ -26991,7 +27003,63 @@ async function openAccountLLMModal() {
       },
     }
   );
+  if (accountLLMModalTab === "usage") {
+    await reloadAccountLLMUsageTab(mountedModal);
+    return;
+  }
   await reloadAccountLLMModalBody(mountedModal);
+}
+
+function renderAccountLLMModalTabsHTML(activeTab) {
+  return `<div class="tabs" role="tablist">
+    <button type="button" class="tab ${activeTab === "models" ? "active" : ""}" role="tab" aria-selected="${activeTab === "models" ? "true" : "false"}" data-llm-modal-tab="models">Models &amp; Endpoints</button>
+    <button type="button" class="tab ${activeTab === "usage" ? "active" : ""}" role="tab" aria-selected="${activeTab === "usage" ? "true" : "false"}" data-llm-modal-tab="usage">Usage</button>
+  </div>`;
+}
+
+function wireAccountLLMModalTabs(mb, modal) {
+  mb.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.llmModalTab === "usage" ? "usage" : "models";
+      if (next === accountLLMModalTab) return;
+      accountLLMModalTab = next;
+      if (next === "usage") {
+        void reloadAccountLLMUsageTab(modal);
+      } else {
+        void reloadAccountLLMModalBody(modal);
+      }
+    });
+  });
+}
+
+async function reloadAccountLLMUsageTab(expectedModal = null) {
+  const modal = expectedModal || resolveModalElement($("#modal-root"));
+  if (!modal || !isActiveModalElement(modal)) return;
+  const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
+  const range = normalizeUsageRange(accountLLMUsageRange);
+  accountLLMUsageRange = range;
+  mb.innerHTML = `${renderAccountLLMModalTabsHTML("usage")}<div class="muted small"><span class="spinner"></span> Loading token usage…</div>`;
+  wireAccountLLMModalTabs(mb, modal);
+  try {
+    const data = await api(`/api/account/llm/usage?range=${encodeURIComponent(range)}`);
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || accountLLMModalTab !== "usage") return;
+    mb.innerHTML = `${renderAccountLLMModalTabsHTML("usage")}${renderAccountLLMUsageHTML(data, { range })}`;
+    wireAccountLLMModalTabs(mb, modal);
+    const rangeSel = mb.querySelector("#account-llm-usage-range");
+    if (rangeSel) {
+      rangeSel.addEventListener("change", () => {
+        accountLLMUsageRange = normalizeUsageRange(rangeSel.value);
+        void reloadAccountLLMUsageTab(modal);
+      });
+    }
+    setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
+  } catch (e) {
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+    mb.innerHTML = `${renderAccountLLMModalTabsHTML("usage")}<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    wireAccountLLMModalTabs(mb, modal);
+    setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
+  }
 }
 
 async function reloadAccountLLMModalBody(expectedModal = null) {
@@ -27168,6 +27236,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
       : "";
 
     mb.innerHTML = `
+      ${renderAccountLLMModalTabsHTML("models")}
       <div class="llm-default-bar">
         <div class="llm-default-field">
           <label for="account-llm-default-select" class="small muted" style="display:block; margin-bottom:4px">Account Default Model</label>
@@ -27186,6 +27255,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
       <div class="llm-endpoints-list">${endpointsHtml}</div>
       ${grantedHtml}`;
 
+    wireAccountLLMModalTabs(mb, modal);
     const defSel = mb.querySelector("#account-llm-default-select");
     if (defSel) {
       defSel.addEventListener("change", () => {
