@@ -115,6 +115,10 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 			}
 			switch x := n.(type) {
 			case *syntax.CmdSubst:
+				if x.Backquotes {
+					fail(backquoteReason)
+					return false
+				}
 				if r := checkSubstWithHeredoc(raw, x); r != "" {
 					fail(r)
 					return false
@@ -218,6 +222,11 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 	}
 	return ""
 }
+
+// bash ends a backquote substitution at the first backquote without a
+// backslash, whatever quotes stand around it, and reads the text inside a second
+// time. The parser does not, so commands can hide behind the difference.
+const backquoteReason = "uses backquotes to run a command, which bash and this reader can read differently; write $(...) instead of backquotes"
 
 func isLit(n syntax.Node) bool {
 	_, ok := n.(*syntax.Lit)

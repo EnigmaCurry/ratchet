@@ -1479,6 +1479,10 @@ func (p *astExtractor) evalCmdSubst(cs *syntax.CmdSubst) {
 	if cs == nil || p.opaque {
 		return
 	}
+	if cs.Backquotes {
+		p.failOpaque(backquoteReason)
+		return
+	}
 	if cs.TempFile || cs.ReplyVar {
 		p.failOpaque("uses non-standard command substitution syntax")
 		return

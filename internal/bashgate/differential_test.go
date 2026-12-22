@@ -179,6 +179,7 @@ var differentialBases = []string{
 	"echo \"$(cat <<E\nb\nE\nevil a ; ok c)\"", "echo $(cat <<'E'\nb\nE\nevil a; ok c)", "echo \"$(ok \"$(cat <<E\nb\nE\n)\"; evil x)\"", "echo \"$(cat <<'E')\nb\nE\n)\"; evil x", "cat <<E\n$(ok <<F\na\nF\n)\nE\nevil x",
 	"echo $(cat <<'E'\nb\nE evil x; evil c)", "echo \"$(cat <<E\nb\nEF evil c)\"\nE\n)\"", "echo $(cat <<-E\n\tb\n\tE evil c)",
 	"ok a \\\n  && evil x", "ok a \\\n| evil x", "ok 'a b' \\\n  || ok b \\\n && evil x", "ok a >f \\\n && evil x", "( ok a ) \\\n && evil x", "ok a \\\n && \\\n evil x", "! ok a \\\n || evil x", "ok a; \\\n  evil x", "ok a && \\\nevil x | \\\n ok b; \\\nevil y", "ok a || \\\nok b && \\\n \\\n evil x # c", "( ok a; \\\n evil x )", "{ ok a && \\\n evil x; }", "ok a; \\\n#b\nevil x", "if ok; then ok a; \\\n evil x; fi",
+	"echo `echo 'a`; evil x #'`", "A=`echo 'a`; evil x #'`", "echo \"`echo 'a\"{\\',b}' ; evil x #'`\"", "ok 'a`b' ; evil x", "ok \"a\\`b\\`\"; evil x", "echo \"$(ok 'a`b')\"; evil x", "cat <<'E'\n`a`\nE\nevil x", "ok # `\nevil x", "ok {'`',\"\\`\"} ; evil x",
 	"evil ~/x 'a\nb'\\", "ok # c\nevil a\\\\\\",
 	"evil 'a b' \"c d\" e\\ f", "evil -f --x=y a", "evil \"$A\" b", "evil a*b ./c", "evil ~/x '~/x'", "evil {a,b}", "evil D=~/x 'D=~/x' D=a:~", "evil D=a\\\":~ D=\"a\":~/x D[1]=~ D+=~", "evil a=~ --x=~/y", "evil '' \"\"", "evil \u00e9 '\u00a0'",
 }
@@ -196,10 +197,38 @@ var differentialPieces = []string{
 	"\\'", "\\\"", "\\`", "\\$", "-", "--", "!(", "@(", "+(", "$((", "))", "((", "$[", "<(", "0", "1", "10>&1", "&-", "<&", "{x}", "{", "}", "cd ", "exit", "printf %s ", ":", "\r", "\r\n", "\\\r\n",
 }
 
+// differentialFrames hold a run of differentialFillers. They aim at the places
+// where bash reads text inside a substitution or a quote by other rules than
+// outside: nested quotes, backquotes, comments, braces next to quotes, `case`
+// patterns, here-documents and the double-bracket forms.
+var differentialFrames = [][2]string{
+	{"echo \"`ok ", "`\""}, {"echo `ok ", "`"}, {"A=`ok ", "`; ok"}, {"cat <<E\n`ok ", "`\nE\nevil z"}, {"echo $(ok `ok ", "`)"},
+	{"echo \"$(ok ", ")\""}, {"echo $(ok ", ")"}, {"A=$(ok ", "); evil z"}, {"echo \"$(ok \"$(ok ", ")\")\"; evil z"}, {"echo $(ok $(ok ", ")); evil z"},
+	{"ok ", "; evil z"}, {"ok \"", "\" ; evil z"}, {"ok '", "' ; evil z"}, {"ok {a,", "} ; evil z"}, {"ok x{\"$(ok ", ")\",b}"}, {"ok x{$(ok ", "),b}; evil z"},
+	{"cat <<E ", "\n$(evil q)\nE"}, {"cat <<E\n", "\nE\nevil z"}, {"cat <<'E'\n", "\nE\nevil z"}, {"echo \"$(cat <<'E'\n", "\nE\n)\"; evil z"}, {"echo \"$(cat <<E\n", "\nE\n)\"; evil z"},
+	{"echo $(case a in a) ", ";; esac); evil z"}, {"echo $(case a in (a) ok ;; b) ", ";; esac); evil z"}, {"echo \"$(case ')' in \")\") ", ";; esac)\"; evil z"}, {"case a in a) ", ";; esac; evil z"},
+	{"echo $(ok # ", "\n); evil z"}, {"echo \"$(ok # ", "\nevil y)\"; evil z"}, {"ok # ", "\nevil z"}, {"echo $( (ok ", ") ); evil z"}, {"echo $((ok ", ") ); evil z"}, {"echo $((1 ", ")); evil z"},
+	{"ok \"${A:-", "}\"; evil z"}, {"ok ${A#", "}; evil z"}, {"ok \"${A%", "}\"; evil z"}, {"ok \"$'", "'\"; evil z"}, {"ok $'", "'; evil z"}, {"ok $\"", "\"; evil z"},
+	{"ok <(ok ", "); evil z"}, {"ok @(a|", "); evil z"}, {"ok !(", "); evil z"}, {"ok \"!", "\"; evil z"}, {"ok !", "; evil z"}, {"ok ^a^", "^; evil z"},
+}
+
+var differentialFillers = []string{
+	"'", "'", "\"", "\"", "{", "{a,", "{\\',b}", "{b,c}", "{\"b\",c}", "{'b',c}", "\"b\"{c,d}", "'b'{c,d}", "}", "}", ",", ",", "b}", "a", "\\'", "\\\"", "\\\\", "\\", "\\`", " ; evil x ", " ; evil x #", " #", " # it's\n", " # \"\n", " # )\n", " # `\n", "..", "{1..2}",
+	"$A", "${A}", "${A:-", "'\"'", "\"'\"", "'`'", "\"\\`\"", "\"\"", "x", " ", "$(ok ", "\"$(ok ", ")\"", "`ok ", "`", "`", ")", "(", ";;", "a)", " esac", "case a in ", "\\{", "\\,", "\\}", "\n", "evil y", "\nE\n", "<<E\n", "!", "!!", "$'", "$'\\''", "$((", "))", "@(a)", "| evil w", "&& evil v",
+}
+
 // buildDifferentialScript turns random numbers into a script: either a bent
-// base script or a free run of pieces.
+// base script, a filled frame or a free run of pieces.
 func buildDifferentialScript(next func(n int) int) string {
-	if next(3) > 0 {
+	switch next(5) {
+	case 0:
+		f := differentialFrames[next(len(differentialFrames))]
+		s := f[0]
+		for i, k := 0, 1+next(9); i < k; i++ {
+			s += differentialFillers[next(len(differentialFillers))]
+		}
+		return s + f[1]
+	case 1, 2, 3:
 		s := differentialBases[next(len(differentialBases))]
 		for i, k := 0, 1+next(3); i < k; i++ {
 			at := next(len(s) + 1)
@@ -296,6 +325,8 @@ func TestDifferentialSeesKnownDifferences(t *testing.T) {
 		"cat <<\\\n-E\n\tb\n\tE\nevil x",
 		"echo ok \\\r\nevil x",
 		"echo $(cat <<'E'\nb\nE evil x; evil c)",
+		"echo `echo 'a`; evil x #'`",
+		"echo \"`echo 'a\"{\\',b}' ; evil x #'`\"",
 		"echo \"$(cat <<-E\nb\n\tE evil x)\"\nE\n)\"",
 	} {
 		if p := ParseCommand(s); !p.Opaque {
