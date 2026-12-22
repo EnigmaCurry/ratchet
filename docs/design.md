@@ -713,23 +713,38 @@ sequenceDiagram
   task falls back directly to the parent bot's model (never a third model) and
   appends a UI-only `system_notice` once per `(model_id, cause)` tracked in
   `bots.task_fallback_noticed_key` (cleared if the model recovers so a later
-  loss notifies again). Notices and UI badges never disclose an inaccessible
+  loss notifies again). When fallback triggers, the task's own content is sent
+  to the parent's model. Notices and UI badges never disclose an inaccessible
   model's name, wire ID, or grantor (showing `"unavailable model"`). Grant
   budget exhaustion (`model.ErrGrantBudgetExceeded`) is explicitly **not** a
-  fallback trigger and fails closed.
-- **Cross-endpoint isolation & encrypted Pods:** when a task's model runs on a
-  different endpoint ID from its parent's model, the task still receives its
-  prompt, `MEMORY.md` (with a UI warning), and workspace files, but parent
-  conversation context (`task_context_snapshot` suppressed at both creation and
-  prompt assembly, `read_parent_history`, `list_tasks`, and sibling `read_task`)
-  is withheld with legible refusals unless the parent bot has opted in via
-  `task_share_parent_context`. On encrypted Pods, saving a cross-endpoint task
-  model, enabling `task_share_parent_context`, or creating a task pinned to a
-  cross-endpoint model requires explicit `confirm_cross_endpoint: true`
-  (`409 cross_endpoint_confirmation_required` otherwise). `GET /api/account/llm`
-  exposes response-scoped opaque `endpoint_group` tokens across own and granted
-  models so the UI detects cross-endpoint combinations without exposing
-  `endpoint_id` or `base_url` on granted views.
+  fallback trigger and fails closed (including during pre-turn overflow
+  compaction and as a permanent refusal in the Matrix bridge).
+- **Cross-endpoint isolation & encrypted Pods:** cross-endpoint-ness is a
+  property of the task's **chat** model endpoint vs the parent's **chat** model
+  endpoint, computed from resolved chat targets only (never from vision,
+  compaction, TTS, or title targets), failing closed whenever a task has an
+  override and either chat endpoint cannot be resolved. When a task's chat
+  model runs on a different endpoint ID from its parent's chat model, the task
+  still receives its prompt, `MEMORY.md` (with a UI warning), and workspace
+  files, but parent conversation context (`task_context_snapshot` suppressed at
+  creation and re-evaluated per turn iteration so a mid-turn live switch strips
+  the frozen snapshot before the next request leaves, `read_parent_history`,
+  `list_tasks`, and sibling `read_task`) is withheld with legible refusals
+  unless the parent bot has opted in via `task_share_parent_context`. Note that
+  a task on a non-vision model sends its images, prompt, and `MEMORY.md` to the
+  parent's vision model, wherever that vision model is hosted (while keeping
+  parent history withheld if the task's chat model is cross-endpoint). Enabling
+  `task_share_parent_context` is strictly Pod-owner-only on **any** Pod (no
+  editor or admin fallback). On encrypted Pods, configuring a cross-endpoint
+  task model (on a bot or new task) or enabling `task_share_parent_context` is
+  likewise Pod-owner-only (`403` for non-owners) and requires explicit
+  `confirm_cross_endpoint: true` (`409 cross_endpoint_confirmation_required`
+  otherwise; locked Pods always return `423` first); archive restore onto an
+  encrypted Pod clears `task_share_parent_context` and any cross-endpoint bot
+  or task model pins with restore warnings. `GET /api/account/llm` exposes
+  response-scoped opaque `endpoint_group` tokens across own and granted models
+  so the UI detects cross-endpoint combinations without exposing `endpoint_id`
+  or `base_url` on granted views.
 - **`WorkspaceBotName`:** filesystem-scoped resources — `/workspace/bots/<name>/`
   (MEMORY.md), per-bot skills, and avatars — resolve to the **parent's live
   name** for a task, never the internal `<parent>--t<N>` slug, so a task and its

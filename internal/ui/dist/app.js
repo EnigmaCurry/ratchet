@@ -4935,7 +4935,8 @@ function updateTaskCreateCrossEndpointUI(root, bot, pod, llmData) {
   const historyNote = shareOn
     ? "This bot has parent conversation history sharing enabled, so the parent snapshot and read_parent_history results will also be sent to that endpoint."
     : "Parent conversation snapshots, read_parent_history, list_tasks, and sibling task transcripts will be withheld; the task's prompt, MEMORY.md, and workspace files remain available.";
-  warn.innerHTML = `<strong>Different model endpoint:</strong> This task will send its prompt and MEMORY.md to a different model endpoint than ${esc(botLabel(bot))}. ${esc(historyNote)}`;
+  const routingNote = "If this model lacks vision, image turns send the task's images, prompt, and MEMORY.md to the parent's vision model (wherever it is hosted); if the task's model becomes unavailable, fallback sends the task's content to the parent's model.";
+  warn.innerHTML = `<strong>Different model endpoint:</strong> This task will send its prompt and MEMORY.md to a different model endpoint than ${esc(botLabel(bot))}. ${esc(historyNote)} ${esc(routingNote)}`;
   warn.hidden = false;
   const needsExplicitConfirm = Boolean(pod && pod.encrypted && chosenId && isCrossEndpointTaskModels(llmData, bot && bot.llm_model_id, chosenId, state.me));
   if (confirmWrap) confirmWrap.hidden = !needsExplicitConfirm;
@@ -22315,10 +22316,11 @@ function openBotModal(existing, podId, opts = {}) {
           return;
         }
         const shareOn = Boolean(shareCb && shareCb.checked);
-        const encNote = pod && pod.encrypted ? " Saving this on an encrypted Pod requires explicit confirmation." : "";
+        const routingNote = " Tasks on a non-vision model send their images, prompt, and MEMORY.md to this bot's vision model (wherever it is hosted); if a task model becomes unavailable, fallback sends the task's content to this bot's model.";
+        const encNote = pod && pod.encrypted ? " Saving this on an encrypted Pod requires the Pod owner and explicit confirmation." : "";
         warn.innerHTML = shareOn
-          ? `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt, MEMORY.md, parent conversation snapshots, and read_parent_history results on a different endpoint than this bot.${esc(encNote)}`
-          : `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt and MEMORY.md on a different endpoint than this bot. Parent snapshots, read_parent_history, list_tasks, and sibling task transcripts are withheld unless you opt in below.${esc(encNote)}`;
+          ? `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt, MEMORY.md, parent conversation snapshots, and read_parent_history results on a different endpoint than this bot.${esc(routingNote)}${esc(encNote)}`
+          : `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt and MEMORY.md on a different endpoint than this bot. Parent snapshots, read_parent_history, list_tasks, and sibling task transcripts are withheld unless you opt in below.${esc(routingNote)}${esc(encNote)}`;
         warn.hidden = false;
       };
       syncBotCrossWarn(typeof accountLLMCache !== "undefined" ? accountLLMCache : null);
