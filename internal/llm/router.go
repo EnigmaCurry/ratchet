@@ -28,6 +28,7 @@ type Router struct {
 	store  model.Store
 	sealer *secrets.Sealer
 	cfg    config.Config
+	usage  *usageWriter
 
 	mu      sync.Mutex
 	closed  bool
@@ -49,12 +50,22 @@ func NewRouter(st model.Store, sealer *secrets.Sealer, cfg config.Config) *Route
 		store:   st,
 		sealer:  sealer,
 		cfg:     cfg,
+		usage:   newUsageWriter(st),
 		pools:   map[string]*endpointPool{},
 		idleTTL: defaultRouterPoolIdleTTL,
 		stopCh:  make(chan struct{}),
 	}
 	go r.reapIdlePoolsLoop(defaultRouterPoolReapInterval)
 	return r
+}
+
+// FlushUsage waits until all currently queued usage ledger rows have been
+// written to the store (primarily for deterministic tests and clean shutdown).
+func (r *Router) FlushUsage(ctx context.Context) error {
+	if r == nil || r.usage == nil {
+		return nil
+	}
+	return r.usage.Flush(ctx)
 }
 
 func (r *Router) reapIdlePoolsLoop(interval time.Duration) {
@@ -117,6 +128,9 @@ func (r *Router) Close() {
 	for _, p := range pools {
 		p.client.Close()
 	}
+	if r.usage != nil {
+		r.usage.Close()
+	}
 }
 
 // InvalidateEndpoint closes and evicts the cached scheduler pool for
@@ -165,13 +179,83 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 		req.ReasoningEffort = target.DefaultReasoningEffort
 	}
 	var preCheck func(context.Context) error
+	var afterDispatch func(model.ChatResponse, time.Duration, error)
 	if r.store != nil && strings.TrimSpace(target.ModelRowID) != "" {
 		reqUID := req.UserID
 		preCheck = func(pctx context.Context) error {
 			return r.verifyTargetBeforeDispatch(pctx, target, reqUID)
 		}
+		if r.usage != nil {
+			reqSnapshot := req
+			afterDispatch = func(resp model.ChatResponse, dur time.Duration, callErr error) {
+				r.recordCompletedCallUsage(target, reqSnapshot, resp, dur, callErr)
+			}
+		}
 	}
-	return pool.completeStreamWithPreCheck(ctx, req, preCheck, onDelta)
+	return pool.completeStreamWithHooks(ctx, req, preCheck, afterDispatch, onDelta)
+}
+
+func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.ChatRequest, resp model.ChatResponse, dur time.Duration, callErr error) {
+	if r.usage == nil || target == nil || !resp.ReachedEndpoint {
+		return
+	}
+	modelRowID := strings.TrimSpace(target.ModelRowID)
+	spender := strings.TrimSpace(target.CallerUserID)
+	if spender == "" {
+		spender = strings.TrimSpace(req.UserID)
+	}
+	if modelRowID == "" || spender == "" {
+		return
+	}
+	purpose := strings.TrimSpace(req.Purpose)
+	if purpose == "" {
+		purpose = model.UsagePurposeTurn
+	}
+
+	var promptTok, compTok int64
+	var cachedPtr *int64
+	estimated := false
+
+	if callErr == nil && resp.UsageReported {
+		promptTok = int64(resp.PromptTokens)
+		compTok = int64(resp.CompletionTokens)
+		if resp.CachedPromptTokens != nil && *resp.CachedPromptTokens >= 0 {
+			v := int64(*resp.CachedPromptTokens)
+			if promptTok > 0 && v > promptTok {
+				v = promptTok
+			}
+			cachedPtr = &v
+		}
+		// Defensive fallback if an endpoint reported prompt tokens but omitted
+		// completion tokens on a non-empty response.
+		if compTok == 0 && (resp.Content != "" || resp.ReasoningContent != "" || len(resp.ToolCalls) > 0) {
+			compTok = int64(EstimateResponseCompletionTokens(resp))
+			estimated = true
+		}
+	} else {
+		promptTok = int64(EstimateRequestPromptTokens(req))
+		compTok = int64(EstimateResponseCompletionTokens(resp))
+		estimated = true
+	}
+
+	now := time.Now().UTC()
+	r.usage.enqueue(model.LLMUsageEvent{
+		SpenderUserID:       spender,
+		EndpointOwnerUserID: strings.TrimSpace(target.OwnerUserID),
+		EndpointID:          strings.TrimSpace(target.EndpointID),
+		LLMModelID:          modelRowID,
+		BotID:               strings.TrimSpace(req.BotID),
+		TaskID:              strings.TrimSpace(req.TaskID),
+		Purpose:             purpose,
+		Priority:            req.Priority,
+		PromptTokens:        promptTok,
+		CompletionTokens:    compTok,
+		CachedPromptTokens:  cachedPtr,
+		Estimated:           estimated,
+		DurationMS:          dur.Milliseconds(),
+		Day:                 now.Format("2006-01-02"),
+		CreatedAt:           now,
+	})
 }
 
 // verifyTargetBeforeDispatch re-validates model/grant access when the endpoint

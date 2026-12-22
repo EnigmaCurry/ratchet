@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
@@ -50,6 +51,7 @@ type job struct {
 	ctx            context.Context
 	req            model.ChatRequest
 	beforeDispatch func(context.Context) error
+	afterDispatch  func(model.ChatResponse, time.Duration, error)
 	onDelta        func(model.StreamDelta)
 	resultCh       chan jobResult
 }
@@ -133,6 +135,10 @@ func (c *Client) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 }
 
 func (c *Client) completeStreamWithPreCheck(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	return c.completeStreamWithHooks(ctx, req, beforeDispatch, nil, onDelta)
+}
+
+func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, afterDispatch func(model.ChatResponse, time.Duration, error), onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	userID := strings.TrimSpace(req.UserID)
 	if userID == "" {
 		userID = "_default"
@@ -143,6 +149,7 @@ func (c *Client) completeStreamWithPreCheck(ctx context.Context, req model.ChatR
 		req:            req,
 		ctx:            ctx,
 		beforeDispatch: beforeDispatch,
+		afterDispatch:  afterDispatch,
 		onDelta:        onDelta,
 		resultCh:       make(chan jobResult, 1),
 	}
@@ -225,7 +232,12 @@ func (c *Client) runAndRelease(j *job) {
 		err = j.beforeDispatch(j.ctx)
 	}
 	if err == nil {
+		start := time.Now()
 		resp, err = c.runStream(j.ctx, j.req, j.onDelta)
+		dur := time.Since(start)
+		if j.afterDispatch != nil {
+			j.afterDispatch(resp, dur, err)
+		}
 	}
 	j.resultCh <- jobResult{resp: resp, err: err}
 
@@ -436,6 +448,12 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 
 	resp, err := c.httpc.Do(httpReq)
 	if err != nil {
+		// If the caller canceled/timed out after we dispatched the HTTP request,
+		// the endpoint may already have evaluated the prompt. Non-context dial /
+		// transport errors did not reach an upstream completion.
+		if ctx.Err() != nil {
+			return model.ChatResponse{ReachedEndpoint: true}, c.scrubErr(err)
+		}
 		return model.ChatResponse{}, c.scrubErr(err)
 	}
 	defer resp.Body.Close()
@@ -447,9 +465,11 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 	ct := resp.Header.Get("Content-Type")
 	if strings.Contains(ct, "application/json") {
 		cr, perr := parseNonStreaming(resp.Body)
+		cr.ReachedEndpoint = true
 		return cr, c.scrubErr(perr)
 	}
 	cr, perr := parseSSE(ctx, resp.Body, onDelta)
+	cr.ReachedEndpoint = true
 	return cr, c.scrubErr(perr)
 }
 

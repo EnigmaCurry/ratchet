@@ -435,6 +435,30 @@ func main() {
 		log.Fatalf("ratchet: start actor engine: %v", err)
 	}
 
+	// Roll up raw token usage ledger rows older than 30 UTC days at startup and
+	// hourly thereafter. The rollup is transactional and idempotent.
+	if res, rerr := st.RollupLLMUsage(ctx, time.Now().UTC()); rerr != nil {
+		log.Printf("ratchet [WARN] startup llm usage rollup: %v", rerr)
+	} else if res.RawRowsRolled > 0 {
+		log.Printf("ratchet: rolled up %d llm usage row(s) across %d day(s)", res.RawRowsRolled, res.DaysProcessed)
+	}
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-t.C:
+				if res, rerr := st.RollupLLMUsage(ctx, now.UTC()); rerr != nil {
+					log.Printf("ratchet [WARN] hourly llm usage rollup: %v", rerr)
+				} else if res.RawRowsRolled > 0 {
+					log.Printf("ratchet: rolled up %d llm usage row(s) across %d day(s)", res.RawRowsRolled, res.DaysProcessed)
+				}
+			}
+		}
+	}()
+
 	if cfg.EffectiveAuthMode() == "fido" {
 		// Hourly cleanup of expired login sessions and consumed bootstrap tokens.
 		go func() {

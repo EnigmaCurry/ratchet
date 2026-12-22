@@ -124,9 +124,13 @@ func (e *Engine) inferTaskMetadata(ctx context.Context, pod model.Pod, task mode
 		return
 	}
 	var streamed strings.Builder
+	usageBotID, usageTaskID := model.BotUsageIDs(task)
 	resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
 		Priority:        model.PriorityCompaction,
 		UserID:          podOwnerID(pod),
+		BotID:           usageBotID,
+		TaskID:          usageTaskID,
+		Purpose:         model.UsagePurposeTaskTitle,
 		Model:           target.ModelID,
 		Target:          target,
 		ReasoningEffort: "low",

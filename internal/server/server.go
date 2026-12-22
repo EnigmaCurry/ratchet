@@ -2737,11 +2737,15 @@ func (s *Server) buildGoldeneyeAlignOptions(ctx context.Context, pod model.Pod, 
 			if ownerID == "" {
 				ownerID = strings.TrimSpace(pod.CreatedBy)
 			}
+			usageBotID, usageTaskID := model.BotUsageIDs(effBot)
 			opts.FallbackVision = func(vctx context.Context, rulerPNG []byte, prompt string) (string, error) {
 				zero := 0.0
 				resp, err := s.deps.LLM.CompleteStream(vctx, model.ChatRequest{
 					Priority:    model.PriorityUI,
 					UserID:      ownerID,
+					BotID:       usageBotID,
+					TaskID:      usageTaskID,
+					Purpose:     model.UsagePurposeVision,
 					Model:       target.ModelID,
 					Target:      target,
 					Temperature: &zero,

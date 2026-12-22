@@ -631,9 +631,13 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 			if target != nil && target.ModelID != "" {
 				reqModel = target.ModelID
 			}
+			usageBotID, usageTaskID := model.BotUsageIDs(effBot)
 			resp, lerr := s.deps.LLM.CompleteStream(llmCtx, model.ChatRequest{
 				Priority:        model.PriorityUI,
 				UserID:          ownerID,
+				BotID:           usageBotID,
+				TaskID:          usageTaskID,
+				Purpose:         model.UsagePurposeTTSText,
 				Model:           reqModel,
 				Target:          target,
 				ReasoningEffort: "low",

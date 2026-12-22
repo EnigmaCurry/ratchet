@@ -953,9 +953,13 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 			reqModel = resolved.ModelID
 		}
 	}
+	usageBotID, usageTaskID := model.BotUsageIDs(bot)
 	req := model.ChatRequest{
 		Priority: priority,
 		UserID:   userID,
+		BotID:    usageBotID,
+		TaskID:   usageTaskID,
+		Purpose:  model.UsagePurposeCompaction,
 		Model:    reqModel,
 		Target:   target,
 		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},

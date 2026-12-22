@@ -408,9 +408,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		if ttsActive {
 			msgs = e.injectVoiceReminder(chatMsgs, bot, style, iter, toolKickoffSpoken)
 		}
+		usageBotID, usageTaskID := model.BotUsageIDs(bot)
 		req := model.ChatRequest{
 			Priority:        priority,
 			UserID:          podOwnerID(pod),
+			BotID:           usageBotID,
+			TaskID:          usageTaskID,
+			Purpose:         model.UsagePurposeTurn,
 			Model:           modelName,
 			Target:          target,
 			Messages:        msgs,

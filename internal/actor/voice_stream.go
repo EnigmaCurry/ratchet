@@ -225,9 +225,13 @@ func (e *Engine) summarizeForFallbackSpeech(ctx context.Context, pod model.Pod, 
 	if rerr != nil {
 		return cleanVoiceTextFor(style, content)
 	}
+	usageBotID, usageTaskID := model.BotUsageIDs(bot)
 	req := model.ChatRequest{
 		Priority:        model.PriorityUI,
 		UserID:          podOwnerID(pod),
+		BotID:           usageBotID,
+		TaskID:          usageTaskID,
+		Purpose:         model.UsagePurposeVoiceSummary,
 		Model:           target.ModelID,
 		Target:          target,
 		MaxTokens:       1024,

@@ -606,11 +606,15 @@ func (e *Engine) goldeneyeAlignOptions(ctx context.Context, pod model.Pod, bot m
 		target, rerr := e.resolveBotModel(ctx, pod, bot, "vision")
 		if rerr == nil && target != nil && target.SupportsVision {
 			ownerID := podOwnerID(pod)
+			usageBotID, usageTaskID := model.BotUsageIDs(bot)
 			opts.FallbackVision = func(vctx context.Context, rulerPNG []byte, prompt string) (string, error) {
 				zero := 0.0
 				resp, err := e.deps.LLM.CompleteStream(vctx, model.ChatRequest{
 					Priority:    model.PriorityUI,
 					UserID:      ownerID,
+					BotID:       usageBotID,
+					TaskID:      usageTaskID,
+					Purpose:     model.UsagePurposeVision,
 					Model:       target.ModelID,
 					Target:      target,
 					Temperature: &zero,
