@@ -142,6 +142,11 @@ const taskEvMsg = {
 const taskEvHtml = sandbox.renderTaskEventCard(taskEvMsg, pod);
 assert.ok(taskEvHtml.includes('data-copy-kind="task-event"'), "task event card has copy button");
 assert.ok(taskEvHtml.includes('data-copy-kind="task-event-output"'), "task event deliverable has copy button");
+// Valid ARIA: card copy button must be a sibling of .task-event-head[role="button"], never nested inside it!
+const roleBtnStart = taskEvHtml.indexOf('class="task-event-head" data-action="select-bot"');
+const roleBtnEnd = taskEvHtml.indexOf("</div>", roleBtnStart);
+const copyIdx = taskEvHtml.indexOf('data-copy-kind="task-event"');
+assert.ok(roleBtnStart >= 0 && roleBtnEnd > roleBtnStart && copyIdx > roleBtnEnd, "task-event Copy button must sit outside role=button .task-event-head");
 
 const bottomHtml = sandbox.renderTaskBottomSummaryCard(taskBot, { messages: [taskEvMsg] });
 assert.ok(bottomHtml.includes('data-copy-kind="task-bottom"'), "task bottom completion card has copy button");

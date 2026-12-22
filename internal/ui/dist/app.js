@@ -9155,7 +9155,7 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   const whenHtml = when ? `<span class="task-event-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : "";
   const hasCopyBody = Boolean(summaryTrim || outputTrim || String(p.facts || "").trim());
   const cardCopyBtn = hasCopyBody
-    ? renderBotOutputCopyButton({ kind: "task-event", msgSeq: m.seq, label: "Copy task update", extraClass: when ? "" : "push-right" })
+    ? renderBotOutputCopyButton({ kind: "task-event", msgSeq: m.seq, label: "Copy task update", extraClass: deleted && !when ? "push-right" : "" })
     : "";
   if (deleted) {
     return `
@@ -9166,7 +9166,10 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   }
   return `
     <div class="msg task-event-card ${meta.cls}" data-msg-seq="${m.seq}">
-      <div class="task-event-head" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" aria-label="${escAttr("Open task")}" title="${escAttr("Open task")}">${badge}${titleHtml}${whenHtml}${cardCopyBtn}<span class="task-event-open" aria-hidden="true">Open task ›</span></div>
+      <div class="task-event-head-row">
+        <div class="task-event-head" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" aria-label="${escAttr("Open task")}" title="${escAttr("Open task")}">${badge}${titleHtml}${whenHtml}<span class="task-event-open" aria-hidden="true">Open task ›</span></div>
+        ${cardCopyBtn}
+      </div>
       ${details}
     </div>`;
 }
@@ -9861,52 +9864,152 @@ function isUserSelectingIn(containerEl) {
   return hasTextSelectionIn(containerEl);
 }
 
-function collectSelectableTextNodes(root) {
-  const nodes = [];
-  if (!root) return nodes;
-  const walk = (n) => {
-    for (let c = n.firstChild; c; c = c.nextSibling) {
-      if (c.nodeType === 3) {
-        if (c.data) nodes.push(c);
-      } else if (c.nodeType === 1) {
-        if (c.hidden) continue;
-        const tag = c.tagName;
-        if (tag === "BUTTON" || tag === "STYLE" || tag === "SCRIPT") continue;
-        if (
-          c.classList &&
-          (c.classList.contains("turn-bar") ||
-            c.classList.contains("code-block-head") ||
-            c.classList.contains("stream-cursor"))
-        ) {
-          continue;
-        }
-        walk(c);
-      }
-    }
-  };
-  walk(root);
-  return nodes;
+const SELECTION_BLOCK_TAGS = new Set([
+  "P", "DIV", "LI", "H1", "H2", "H3", "H4", "H5", "H6",
+  "BLOCKQUOTE", "PRE", "TR", "BR", "HR", "SECTION", "ARTICLE",
+  "DT", "DD", "FIGCAPTION", "SUMMARY",
+]);
+
+function isSelectionSkippedElement(el) {
+  if (!el || el.nodeType !== 1) return true;
+  if (el.hidden) return true;
+  const tag = el.tagName;
+  if (tag === "BUTTON" || tag === "STYLE" || tag === "SCRIPT") return true;
+  if (
+    el.classList &&
+    (el.classList.contains("turn-bar") ||
+      el.classList.contains("code-block-head") ||
+      el.classList.contains("visual-toolbar") ||
+      el.classList.contains("thought-drawer-actions") ||
+      el.classList.contains("stream-cursor"))
+  ) {
+    return true;
+  }
+  return false;
 }
 
-function linearOffsetInRoot(root, node, offset) {
-  if (!root || !node) return -1;
-  const textNodes = collectSelectableTextNodes(root);
-  let acc = 0;
-  for (const tn of textNodes) {
-    if (tn === node) return acc + Math.max(0, Math.min(offset, tn.data.length));
-    acc += tn.data.length;
-  }
-  // Endpoint is an Element node: approximate by first text node at or after childNodes[offset].
-  if (node.nodeType === 1 && node.childNodes) {
-    const ref = node.childNodes[offset] || null;
-    acc = 0;
-    for (const tn of textNodes) {
-      if (ref && typeof ref.contains === "function" && ref.contains(tn)) return acc;
-      acc += tn.data.length;
+function buildNormalizedTextMap(root, points = []) {
+  const chars = [];
+  const charMap = [];
+  let needSep = false;
+  for (const pt of points) pt.normOffset = -1;
+
+  const walk = (n) => {
+    const childList = n.childNodes || [];
+    for (let ci = 0; ci < childList.length; ci++) {
+      for (const pt of points) {
+        if (pt.node === n && pt.offset === ci && pt.normOffset < 0) pt.normOffset = chars.length;
+      }
+      const c = childList[ci];
+      if (c.nodeType === 3) {
+        const data = c.data || "";
+        if (data.length > 0 && needSep && chars.length > 0 && chars[chars.length - 1] !== " ") {
+          chars.push(" ");
+          charMap.push({ node: c, offset: 0, endOffset: 0, synthetic: true });
+        }
+        if (data.length > 0) needSep = false;
+        for (const pt of points) {
+          if (pt.node === c && pt.offset <= 0 && pt.normOffset < 0) pt.normOffset = chars.length;
+        }
+        for (let k = 0; k < data.length; k++) {
+          const ch = data[k];
+          if (/\s/.test(ch)) {
+            if (chars.length > 0 && chars[chars.length - 1] !== " ") {
+              chars.push(" ");
+              charMap.push({ node: c, offset: k, endOffset: k + 1, isSpace: true });
+            }
+          } else {
+            chars.push(ch);
+            charMap.push({ node: c, offset: k, endOffset: k + 1 });
+          }
+          for (const pt of points) {
+            if (pt.node === c && pt.offset === k + 1 && pt.normOffset < 0) pt.normOffset = chars.length;
+          }
+        }
+        for (const pt of points) {
+          if (pt.node === c && pt.normOffset < 0) pt.normOffset = chars.length;
+        }
+      } else if (c.nodeType === 1) {
+        if (isSelectionSkippedElement(c)) continue;
+        const isBlock = SELECTION_BLOCK_TAGS.has(c.tagName);
+        if (isBlock) needSep = true;
+        walk(c);
+        if (isBlock) needSep = true;
+      }
     }
-    return acc;
+    for (const pt of points) {
+      if (pt.node === n && pt.normOffset < 0) pt.normOffset = chars.length;
+    }
+  };
+  if (root) walk(root);
+  return { norm: chars.join(""), charMap };
+}
+
+function normalizeForSelectionMatch(s) {
+  return String(s ?? "").replace(/\s+/g, " ").trim();
+}
+
+function stripMarkdownForSelectionMatch(s) {
+  return String(s ?? "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, "")
+    .replace(/[`*_~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function findClosestSubstringMatch(haystack, needle, nearOffset, matchEndPos = false) {
+  if (!haystack || !needle) return null;
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  let from = 0;
+  while (from <= haystack.length) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx < 0) break;
+    const pos = matchEndPos ? idx + needle.length : idx;
+    const dist = Math.abs(pos - nearOffset);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = idx;
+    }
+    from = idx + 1;
   }
-  return -1;
+  return bestIdx >= 0 ? { idx: bestIdx, len: needle.length } : null;
+}
+
+function findNormalizedTextMatch(norm, rawNeedle, nearOffset, matchEndPos = false) {
+  const exact = normalizeForSelectionMatch(rawNeedle);
+  if (exact) {
+    const m = findClosestSubstringMatch(norm, exact, nearOffset, matchEndPos);
+    if (m) return m;
+  }
+  const stripped = stripMarkdownForSelectionMatch(rawNeedle);
+  if (stripped && stripped.length >= 2 && stripped !== exact) {
+    const m = findClosestSubstringMatch(norm, stripped, nearOffset, matchEndPos);
+    if (m) return m;
+  }
+  return null;
+}
+
+function boundaryAtNormStart(map, normIdx) {
+  const cm = map.charMap;
+  if (!cm.length) return null;
+  let i = Math.max(0, Math.min(normIdx, cm.length - 1));
+  while (i < cm.length && cm[i].synthetic) i++;
+  if (i >= cm.length) {
+    const last = cm[cm.length - 1];
+    return { node: last.node, offset: last.endOffset };
+  }
+  return { node: cm[i].node, offset: cm[i].offset };
+}
+
+function boundaryAtNormEnd(map, normEnd) {
+  const cm = map.charMap;
+  if (!cm.length) return null;
+  if (normEnd <= 0) return boundaryAtNormStart(map, 0);
+  let i = Math.max(0, Math.min(normEnd - 1, cm.length - 1));
+  while (i > 0 && cm[i].synthetic) i--;
+  return { node: cm[i].node, offset: cm[i].endOffset };
 }
 
 function captureSelectionSnapshot(rootEl) {
@@ -9914,95 +10017,175 @@ function captureSelectionSnapshot(rootEl) {
   try {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
-    const selectedText = sel.toString();
-    if (!selectedText) return null;
-    if (!nodeInsideContainer(sel.anchorNode, rootEl) || !nodeInsideContainer(sel.focusNode, rootEl)) {
-      return null;
-    }
+    const rawSelectedText = sel.toString();
+    if (!rawSelectedText) return null;
+    const anchorIn = nodeInsideContainer(sel.anchorNode, rootEl);
+    const focusIn = nodeInsideContainer(sel.focusNode, rootEl);
+    if (!anchorIn && !focusIn) return null;
+
     const contentEl = typeof rootEl.querySelector === "function" ? rootEl.querySelector(".msg-content") : null;
-    const inContent = Boolean(
-      contentEl &&
-        nodeInsideContainer(sel.anchorNode, contentEl) &&
-        nodeInsideContainer(sel.focusNode, contentEl)
-    );
+
+    if (anchorIn && focusIn) {
+      const inContent = Boolean(
+        contentEl &&
+          nodeInsideContainer(sel.anchorNode, contentEl) &&
+          nodeInsideContainer(sel.focusNode, contentEl)
+      );
+      const scopeEl = inContent ? contentEl : rootEl;
+      const aPt = { node: sel.anchorNode, offset: sel.anchorOffset, normOffset: -1 };
+      const fPt = { node: sel.focusNode, offset: sel.focusOffset, normOffset: -1 };
+      const map = buildNormalizedTextMap(scopeEl, [aPt, fPt]);
+      const aOff = aPt.normOffset >= 0 ? aPt.normOffset : 0;
+      const fOff = fPt.normOffset >= 0 ? fPt.normOffset : map.norm.length;
+      const startOffset = Math.min(aOff, fOff);
+      const endOffset = Math.max(aOff, fOff);
+      const backwards = aPt.normOffset >= 0 && fPt.normOffset >= 0 ? aOff > fOff : false;
+      const selectedText = map.norm.slice(startOffset, endOffset).trim() || normalizeForSelectionMatch(rawSelectedText);
+      return { mode: "inside", selectedText, rawSelectedText, startOffset, endOffset, backwards, inContent };
+    }
+
+    // Cross-message selection: one endpoint is inside rootEl, the other is in an untouched sibling.
+    const insideNode = anchorIn ? sel.anchorNode : sel.focusNode;
+    const insideOffset = anchorIn ? sel.anchorOffset : sel.focusOffset;
+    const outsideNode = anchorIn ? sel.focusNode : sel.anchorNode;
+    const outsideOffset = anchorIn ? sel.focusOffset : sel.anchorOffset;
+    let insideIsEnd = !anchorIn;
+    if (typeof sel.getRangeAt === "function") {
+      try {
+        const rng = sel.getRangeAt(0);
+        if (rng) insideIsEnd = nodeInsideContainer(rng.endContainer, rootEl);
+      } catch {
+        /* use anchorIn heuristic */
+      }
+    }
+    const inContent = Boolean(contentEl && nodeInsideContainer(insideNode, contentEl));
     const scopeEl = inContent ? contentEl : rootEl;
-    const aOff = linearOffsetInRoot(scopeEl, sel.anchorNode, sel.anchorOffset);
-    const fOff = linearOffsetInRoot(scopeEl, sel.focusNode, sel.focusOffset);
-    const startOffset = aOff >= 0 && fOff >= 0 ? Math.min(aOff, fOff) : 0;
-    const backwards = aOff >= 0 && fOff >= 0 ? aOff > fOff : false;
-    return { selectedText, startOffset, backwards, inContent };
+    const inPt = { node: insideNode, offset: insideOffset, normOffset: -1 };
+    const map = buildNormalizedTextMap(scopeEl, [inPt]);
+    const inOff = inPt.normOffset >= 0 ? inPt.normOffset : insideIsEnd ? map.norm.length : 0;
+    const piece = insideIsEnd ? map.norm.slice(0, inOff).trimEnd() : map.norm.slice(inOff).trimStart();
+    const anchorText =
+      piece.length > 64
+        ? insideIsEnd
+          ? piece.slice(piece.length - 64).trimStart()
+          : piece.slice(0, 64).trimEnd()
+        : piece;
+    return {
+      mode: "cross",
+      insideIsEnd,
+      anchorInside: anchorIn,
+      outsideNode,
+      outsideOffset,
+      inContent,
+      targetOffset: inOff,
+      anchorText,
+      fullPiece: piece,
+    };
   } catch {
     return null;
   }
 }
 
-function locateTextBoundary(spans, linearPos) {
-  if (!spans.length) return null;
-  for (const sp of spans) {
-    if (linearPos <= sp.end) {
-      return { node: sp.node, offset: Math.max(0, Math.min(sp.node.data.length, linearPos - sp.start)) };
-    }
-  }
-  const last = spans[spans.length - 1];
-  return { node: last.node, offset: last.node.data.length };
-}
-
 function restoreSelectionSnapshot(newRootEl, snap) {
-  if (!newRootEl || !snap || !snap.selectedText) return false;
+  if (!newRootEl || !snap) return false;
   if (typeof window === "undefined" || typeof window.getSelection !== "function" || typeof document === "undefined") {
     return false;
   }
   try {
+    const sel = window.getSelection();
+    if (!sel) return false;
     const scopeEl =
       (snap.inContent && typeof newRootEl.querySelector === "function" && newRootEl.querySelector(".msg-content")) ||
       newRootEl;
-    const textNodes = collectSelectableTextNodes(scopeEl);
-    if (!textNodes.length) return false;
-    let fullText = "";
-    const spans = [];
-    for (const tn of textNodes) {
-      const start = fullText.length;
-      fullText += tn.data;
-      spans.push({ node: tn, start, end: fullText.length });
-    }
-    let needle = snap.selectedText;
-    let bestIdx = -1;
-    let bestDist = Infinity;
-    let from = 0;
-    while (from <= fullText.length) {
-      const idx = fullText.indexOf(needle, from);
-      if (idx < 0) break;
-      const dist = Math.abs(idx - snap.startOffset);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIdx = idx;
-      }
-      from = idx + 1;
-    }
-    if (bestIdx < 0) {
-      // Fallback: strip basic inline markdown markers when transitioning stream -> rendered markdown.
-      const stripped = needle.replace(/[`*_~]/g, "").trim();
-      if (stripped && stripped.length >= 2) {
-        needle = stripped;
-        from = 0;
-        while (from <= fullText.length) {
-          const idx = fullText.indexOf(needle, from);
-          if (idx < 0) break;
-          const dist = Math.abs(idx - snap.startOffset);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestIdx = idx;
+    const map = buildNormalizedTextMap(scopeEl);
+    if (!map.charMap.length) return false;
+
+    if (snap.mode === "cross") {
+      const outNode = snap.outsideNode;
+      if (!outNode || outNode.isConnected === false) return false;
+      if (outNode.nodeType === 3 && (!outNode.parentNode || outNode.parentNode.isConnected === false)) return false;
+      let newInside = null;
+      if (snap.insideIsEnd) {
+        if (!snap.anchorText) {
+          newInside = boundaryAtNormStart(map, 0);
+        } else {
+          let m = findNormalizedTextMatch(map.norm, snap.anchorText, snap.targetOffset, true);
+          if (!m && snap.anchorText.length > 20) {
+            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(-24), snap.targetOffset, true);
           }
-          from = idx + 1;
+          if (!m && snap.anchorText.length > 8) {
+            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(-12), snap.targetOffset, true);
+          }
+          if (m) newInside = boundaryAtNormEnd(map, m.idx + m.len);
+        }
+      } else {
+        if (!snap.anchorText) {
+          newInside = boundaryAtNormEnd(map, map.norm.length);
+        } else {
+          let m = findNormalizedTextMatch(map.norm, snap.anchorText, snap.targetOffset, false);
+          if (!m && snap.anchorText.length > 20) {
+            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(0, 24), snap.targetOffset, false);
+          }
+          if (!m && snap.anchorText.length > 8) {
+            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(0, 12), snap.targetOffset, false);
+          }
+          if (m) newInside = boundaryAtNormStart(map, m.idx);
+        }
+      }
+      if (!newInside) return false;
+      const outside = { node: outNode, offset: snap.outsideOffset };
+      const anchor = snap.anchorInside ? newInside : outside;
+      const focus = snap.anchorInside ? outside : newInside;
+      if (typeof sel.setBaseAndExtent === "function") {
+        sel.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
+        return true;
+      }
+      if (typeof document.createRange !== "function") return false;
+      const startB = snap.insideIsEnd ? outside : newInside;
+      const endB = snap.insideIsEnd ? newInside : outside;
+      const range = document.createRange();
+      range.setStart(startB.node, startB.offset);
+      range.setEnd(endB.node, endB.offset);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    }
+
+    const needleSrc = snap.selectedText || snap.rawSelectedText;
+    if (!needleSrc) return false;
+    let matchStart = -1;
+    let matchEnd = -1;
+    const direct = findNormalizedTextMatch(map.norm, needleSrc, snap.startOffset, false);
+    if (direct) {
+      matchStart = direct.idx;
+      matchEnd = direct.idx + direct.len;
+    } else {
+      // Anchor-pair fallback when multi-paragraph selection spans complex markdown transformations.
+      const stripped = stripMarkdownForSelectionMatch(needleSrc);
+      if (stripped.length >= 12) {
+        const headLen = Math.min(28, Math.floor(stripped.length / 2));
+        const tailLen = Math.min(28, Math.floor(stripped.length / 2));
+        const headM = findClosestSubstringMatch(map.norm, stripped.slice(0, headLen).trim(), snap.startOffset, false);
+        if (headM) {
+          const tailNeedle = stripped.slice(stripped.length - tailLen).trim();
+          const tailSearch = map.norm.slice(headM.idx);
+          const tailRel = findClosestSubstringMatch(
+            tailSearch,
+            tailNeedle,
+            Math.max(0, (snap.endOffset || snap.startOffset + stripped.length) - headM.idx),
+            true
+          );
+          if (tailRel) {
+            matchStart = headM.idx;
+            matchEnd = headM.idx + tailRel.idx + tailRel.len;
+          }
         }
       }
     }
-    if (bestIdx < 0) return false;
-    const startB = locateTextBoundary(spans, bestIdx);
-    const endB = locateTextBoundary(spans, bestIdx + needle.length);
+    if (matchStart < 0 || matchEnd <= matchStart) return false;
+    const startB = boundaryAtNormStart(map, matchStart);
+    const endB = boundaryAtNormEnd(map, matchEnd);
     if (!startB || !endB) return false;
-    const sel = window.getSelection();
-    if (!sel) return false;
     if (snap.backwards && typeof sel.setBaseAndExtent === "function") {
       sel.setBaseAndExtent(endB.node, endB.offset, startB.node, startB.offset);
       return true;
@@ -10087,6 +10270,11 @@ function placeChildrenInOrder(parent, desiredNodes) {
   }
 }
 
+const turnBarSlotHtmlMap = new WeakMap();
+const activityStepSigMap = new WeakMap();
+const interimNoteTextMap = new WeakMap();
+const liveBoxStatusHtmlMap = new WeakMap();
+
 function reconcileTurnBarInPlace(barEl, parts) {
   let changed = false;
   if (barEl.className !== parts.barClass) {
@@ -10101,7 +10289,7 @@ function reconcileTurnBarInPlace(barEl, parts) {
   const desiredNodes = [];
   for (const spec of parts.barSlots) {
     const cur = existingBySlot.get(spec.slot);
-    if (cur && cur.dataset && cur.dataset.slotHtml === spec.html) {
+    if (cur && turnBarSlotHtmlMap.get(cur) === spec.html) {
       desiredNodes.push(cur);
       continue;
     }
@@ -10109,7 +10297,7 @@ function reconcileTurnBarInPlace(barEl, parts) {
       cur && typeof document !== "undefined" && document.activeElement && (document.activeElement === cur || (typeof cur.contains === "function" && cur.contains(document.activeElement)))
     );
     const fresh = parseSingleElementHTML(spec.html);
-    if (fresh && fresh.dataset) fresh.dataset.slotHtml = spec.html;
+    if (fresh) turnBarSlotHtmlMap.set(fresh, spec.html);
     if (cur && fresh) {
       barEl.replaceChild(fresh, cur);
       if (hadFocus && typeof fresh.focus === "function") {
@@ -10164,14 +10352,16 @@ function reconcileActivityStepsInPlace(bodyEl, entries, pod, botId = "") {
     const key = activityStepKey(e);
     const sig = activityStepSignature(e);
     const cur = existingByKey.get(key);
-    if (cur && cur.dataset && cur.dataset.stepSig === sig) {
+    if (cur && activityStepSigMap.get(cur) === sig) {
       desiredNodes.push(cur);
       continue;
     }
     const selSnap = cur ? captureSelectionSnapshot(cur) : null;
-    const fresh = parseSingleElementHTML(renderSingleActivityStep(e, botId));
+    const wasTouchOpen = Boolean(cur && cur.classList && cur.classList.contains("step-actions-open"));
+    const fresh = parseSingleElementHTML(renderSingleActivityStep(e));
     if (fresh) {
-      if (fresh.dataset) fresh.dataset.stepSig = sig;
+      activityStepSigMap.set(fresh, sig);
+      if (wasTouchOpen && fresh.classList) fresh.classList.add("step-actions-open");
       if (cur) bodyEl.replaceChild(fresh, cur);
       hydrateTimelineNode(fresh, pod);
       if (selSnap) restoreSelectionSnapshot(fresh, selSnap);
@@ -10200,7 +10390,7 @@ function reconcileInterimNotesInPlace(notesEl, notes, pod, botId = "") {
     const n = notes[i];
     const key = n.seq != null && n.seq !== "" ? String(n.seq) : `i:${i}`;
     const cur = existingByKey.get(key);
-    if (cur && cur.dataset && cur.dataset.noteText === n.text) {
+    if (cur && interimNoteTextMap.get(cur) === n.text) {
       desiredNodes.push(cur);
       continue;
     }
@@ -10208,7 +10398,7 @@ function reconcileInterimNotesInPlace(notesEl, notes, pod, botId = "") {
       `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderBotOutputCopyButton({ kind: "interim-note", botId, stepSeq: n.seq, label: "Copy message", extraClass: "floating" })}<div class="turn-interim-note-body">${renderInterimMarkdown(n.text)}</div></div>`
     );
     if (fresh) {
-      if (fresh.dataset) fresh.dataset.noteText = n.text;
+      interimNoteTextMap.set(fresh, n.text);
       if (cur) notesEl.replaceChild(fresh, cur);
       hydrateTimelineNode(fresh, pod);
       desiredNodes.push(fresh);
@@ -10368,7 +10558,7 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
             <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
           </div>
         </div>`);
-      if (liveBoxEl && liveBoxEl.dataset) liveBoxEl.dataset.statusHtml = lb.statusRows;
+      if (liveBoxEl) liveBoxStatusHtmlMap.set(liveBoxEl, lb.statusRows);
       changed = true;
     } else {
       if (liveBoxEl.className !== cls) {
@@ -10378,7 +10568,7 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
       let liveThoughtWrap = liveBoxEl.querySelector(".turn-live-thought-wrap");
       let liveThoughtEl = liveBoxEl.querySelector(".stream-thought-live");
       const keepEl = liveThoughtWrap || liveThoughtEl;
-      if (liveBoxEl.dataset.statusHtml !== lb.statusRows) {
+      if (liveBoxStatusHtmlMap.get(liveBoxEl) !== lb.statusRows) {
         for (const c of [...liveBoxEl.children]) {
           if (c !== keepEl) c.remove();
         }
@@ -10386,7 +10576,7 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
           const statusNode = parseSingleElementHTML(lb.statusRows);
           if (statusNode) liveBoxEl.insertBefore(statusNode, keepEl || null);
         }
-        liveBoxEl.dataset.statusHtml = lb.statusRows;
+        liveBoxStatusHtmlMap.set(liveBoxEl, lb.statusRows);
         changed = true;
       }
       if (!liveThoughtEl) {
@@ -10553,7 +10743,8 @@ function reconcileTileTimeline(scrollEl, bot, thread, pod, opts = {}) {
     existingStreamRec &&
     existingStreamRec.el &&
     activeTimelinePointerEl &&
-    nodeInsideContainer(activeTimelinePointerEl, existingStreamRec.el)
+    (nodeInsideContainer(activeTimelinePointerEl, existingStreamRec.el) ||
+      hasTextSelectionIn(existingStreamRec.el))
   ) {
     if (opts.tileEl) {
       deferredTimelineFinalizes.set(opts.tileEl, { botId: bot.id, opts: opts.scrollOpts || {} });
@@ -37374,7 +37565,20 @@ document.addEventListener("click", (e) => {
   // output block must never trigger the card's select-bot navigation.
   if (e.target.closest(".task-event-output") && !e.target.closest('[data-action="copy-bot-output"]')) return;
   const el = e.target.closest("[data-action]");
-  if (!el) return;
+  if (!el) {
+    const stepEl = e.target.closest ? e.target.closest(".activity-step") : null;
+    if (stepEl && !e.target.closest("button, a, input, textarea, select") && !hasTextSelectionIn(stepEl)) {
+      const open = !stepEl.classList.contains("step-actions-open");
+      const strip = stepEl.closest(".activity-strip-body");
+      if (strip) {
+        strip.querySelectorAll(".activity-step.step-actions-open").forEach((s) => {
+          if (s !== stepEl) s.classList.remove("step-actions-open");
+        });
+      }
+      stepEl.classList.toggle("step-actions-open", open);
+    }
+    return;
+  }
   const action = el.dataset.action;
   switch (action) {
     case "close-tile":
@@ -38921,6 +39125,7 @@ document.addEventListener("submit", (e) => {
 // Enter/Space run the same delegated "select-bot" click.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+  if (e.target && e.target.closest && e.target.closest("button, a, input, textarea, select")) return;
   const card = e.target.closest ? e.target.closest('.msg.task-event-card .task-event-head[role="button"][data-action="select-bot"]') : null;
   if (!card) return;
   e.preventDefault();

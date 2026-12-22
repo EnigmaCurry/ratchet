@@ -1802,6 +1802,8 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   background: transparent;
   color: var(--text-faint);
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   opacity: 0;
   transition: opacity 0.12s, color 0.12s, background 0.12s, border-color 0.12s;
 }
@@ -1871,10 +1873,29 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   border-color: rgba(126, 231, 135, 0.4);
 }
 @media (hover: none), (pointer: coarse) {
+  /* Show one copy button per bot message / turn-level output at reduced prominence */
   .msg-copy-btn {
+    opacity: 0.45;
+    width: 24px;
+    height: 22px;
+  }
+  .msg-copy-btn:active,
+  .msg-copy-btn:focus-visible,
+  .msg-copy-btn.copied {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  /* Hide per-step and live-row copy buttons by default on touch; reveal per-step ones when a step is expanded */
+  .turn-live-row .live-cmd-copy-btn,
+  .activity-step .msg-copy-btn,
+  .task-event-output:not([open]) > summary > .msg-copy-btn,
+  .task-completion-output:not([open]) > summary > .msg-copy-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .activity-step.step-actions-open .msg-copy-btn {
     opacity: 0.72;
-    width: 26px;
-    height: 24px;
+    pointer-events: auto;
   }
 }
 
@@ -1903,6 +1924,8 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   float: right;
   margin: -2px -2px 2px 8px;
   white-space: normal;
+  user-select: none;
+  -webkit-user-select: none;
   z-index: 1;
 }
 .thought-drawer-text {
@@ -2038,7 +2061,7 @@ button.turn-live-status:hover {
   font-size: 11px;
 }
 .turn-live-thought {
-  padding: 6px 10px 8px;
+  padding: 6px 36px 8px 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.05);
   font-size: 11.5px;
   line-height: 1.5;
@@ -2111,7 +2134,7 @@ button.turn-live-status:hover {
 }
 .msg.assistant .turn-interim-notes .turn-interim-note.msg-content {
   position: relative;
-  padding: 5px 11px;
+  padding: 5px 36px 5px 11px;
   border-left: 2px solid rgba(79, 156, 249, 0.38);
   border-radius: 0 6px 6px 0;
   background: rgba(21, 26, 37, 0.45);
@@ -2441,6 +2464,8 @@ button.turn-live-status:hover {
   padding: 5px 12px;
   background: var(--bg-2);
   border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
 }
 .code-lang { font-size: 11px; font-weight: 700; letter-spacing: 0.4px; text-transform: uppercase; color: var(--text-dim); font-family: var(--mono); }
 .code-copy {
@@ -2451,6 +2476,8 @@ button.turn-live-status:hover {
   font-size: 11px;
   padding: 2px 8px;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .code-copy:hover { color: var(--text); background: var(--bg-3); }
 .code-block pre { margin: 0; padding: 12px 14px; overflow-x: auto; font-family: var(--mono); font-size: calc(12px * var(--chat-text-scale)); line-height: 1.55; }
@@ -2458,7 +2485,7 @@ button.turn-live-status:hover {
 
 /* Visual cards (Mermaid + SVG) */
 .visual-card { margin: 0 0 12px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg-1); }
-.visual-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px; background: var(--bg-2); border-bottom: 1px solid var(--border); }
+.visual-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px; background: var(--bg-2); border-bottom: 1px solid var(--border); user-select: none; -webkit-user-select: none; }
 .visual-tabs { display: flex; gap: 2px; }
 .visual-tab {
   background: transparent;
@@ -2469,6 +2496,8 @@ button.turn-live-status:hover {
   font-weight: 600;
   padding: 4px 10px;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .visual-tab:hover { color: var(--text); }
 .visual-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
@@ -2481,6 +2510,8 @@ button.turn-live-status:hover {
   font-size: 12px;
   padding: 2px 7px;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .visual-btn:hover { color: var(--text); background: var(--bg-3); border-color: var(--border-strong); }
 
@@ -6943,6 +6974,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .task-event-card.closed { border-left-color: var(--text-faint); }
 .task-event-card.reopened { border-left-color: var(--cyan); }
 .task-event-card.titled { border-left-color: var(--purple); }
+.task-event-head-row { display: flex; align-items: center; gap: 6px; }
+.task-event-head-row > .task-event-head { flex: 1 1 auto; min-width: 0; }
 .task-event-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .task-event-head[role="button"] { cursor: pointer; user-select: none; }
 .task-event-head[role="button"]:hover .task-event-title { color: var(--accent, #4f9cf9); }

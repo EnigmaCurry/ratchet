@@ -363,8 +363,16 @@ function makeSelection(docRoot) {
     get anchorOffset() { const r = liveRange(); return r ? r.startOffset : 0; },
     get focusNode() { const r = liveRange(); return r ? r.endContainer : null; },
     get focusOffset() { const r = liveRange(); return r ? r.endOffset : 0; },
+    getRangeAt(i) {
+      const r = liveRange();
+      if (!r || i !== 0) throw new Error("no range");
+      return r;
+    },
     removeAllRanges() { range = null; },
     addRange(r) { range = { ...r }; },
+    setBaseAndExtent(an, ao, fn, fo) {
+      range = { startContainer: an, startOffset: ao, endContainer: fn, endOffset: fo };
+    },
     toString() {
       const r = liveRange();
       if (!r) return "";
@@ -510,7 +518,10 @@ const sandbox = {
   fmtDate: () => "Dec 21, 10:00 AM",
   renderMarkdown: (md) => {
     renderMarkdownCalls++;
-    return "<p>" + String(md || "").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>") + "</p>";
+    return String(md || "")
+      .split(/\n{2,}/)
+      .map((p) => "<p>" + p.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>") + "</p>")
+      .join("\n");
   },
   hydrateVisuals: () => { hydrateCalls++; },
   wireInterviews: () => {},
@@ -653,6 +664,82 @@ for (let i = 2; i <= 15; i++) {
 }
 assert.strictEqual(liveThoughtEl.firstChild, ltTextNode, "live thought Text node preserved via appendData");
 assert.equal(selection.toString(), "thought", "selection inside live thought box survived 14 reasoning deltas");
+
+// 8. Multi-paragraph selection inside .msg-stream (including **strong** markdown) survives stream finalization!
+selection.removeAllRanges();
+streams.delete("bot-1");
+botStates.set("bot-1", { state: "thinking", current_activity: "" });
+const multiParaMd = "Alpha paragraph with unique phrase.\n\nBeta paragraph with **strong emphasis** and end.";
+sandbox.handleTokenDelta({ bot_id: "bot-1", payload: { delta: multiParaMd, seq: 401 } });
+const mpStreamEl = scrollEl.querySelector(".msg-stream");
+const mpParas = mpStreamEl.querySelectorAll("p.stream-para");
+assert.equal(mpParas.length, 2, "two streaming paragraphs rendered");
+const mpRange = documentMock.createRange();
+mpRange.setStart(mpParas[0].firstChild, mpParas[0].firstChild.data.indexOf("unique phrase."));
+mpRange.setEnd(mpParas[1].firstChild, mpParas[1].firstChild.data.indexOf(" and end."));
+selection.removeAllRanges();
+selection.addRange(mpRange);
+assert.ok(selection.toString().includes("unique phrase.") && selection.toString().includes("**strong emphasis**"));
+
+streams.delete("bot-1");
+botStates.set("bot-1", { state: "sleeping", current_activity: "" });
+threads.get("bot-1").messages.push({
+  seq: 20,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: multiParaMd,
+  created_at: "2026-12-21T10:02:00Z",
+});
+sandbox.updateTileTimeline(tileEl, bot, pod, { scroll: "assistant", targetMsgSeq: 20 });
+assert.equal(selection.isCollapsed, false, "multi-paragraph selection must not collapse on stream finalization");
+const mpFinalSel = selection.toString();
+assert.ok(mpFinalSel.includes("unique phrase."), "restored multi-para selection keeps first-para start: " + mpFinalSel);
+assert.ok(mpFinalSel.includes("Beta paragraph with strong emphasis"), "restored multi-para selection keeps second-para strong text: " + mpFinalSel);
+
+// 9. Cross-message selection (starts in earlier msg 2, ends in .msg-stream) survives finalization!
+selection.removeAllRanges();
+botStates.set("bot-1", { state: "thinking", current_activity: "" });
+const crossMd = "Fresh stream start.\n\nTail **marker** word continues.";
+sandbox.handleTokenDelta({ bot_id: "bot-1", payload: { delta: crossMd, seq: 501 } });
+const crossStream = scrollEl.querySelector(".msg-stream");
+const crossParas = crossStream.querySelectorAll("p.stream-para");
+const msg2Strong = msg2Before.querySelector("strong").firstChild;
+const crossRange = documentMock.createRange();
+crossRange.setStart(msg2Strong, 0);
+crossRange.setEnd(crossParas[1].firstChild, crossParas[1].firstChild.data.indexOf(" word"));
+selection.removeAllRanges();
+selection.addRange(crossRange);
+assert.ok(selection.toString().startsWith("important") && selection.toString().includes("Tail **marker**"));
+
+streams.delete("bot-1");
+botStates.set("bot-1", { state: "sleeping", current_activity: "" });
+threads.get("bot-1").messages.push({
+  seq: 21,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: crossMd,
+  created_at: "2026-12-21T10:03:00Z",
+});
+sandbox.updateTileTimeline(tileEl, bot, pod, { scroll: "assistant", targetMsgSeq: 21 });
+assert.equal(selection.isCollapsed, false, "cross-message selection must survive finalization");
+assert.strictEqual(selection.anchorNode, msg2Strong, "earlier message anchor node preserved untouched");
+const crossFinalSel = selection.toString();
+assert.ok(crossFinalSel.startsWith("important"), "cross-message selection keeps earlier start");
+assert.ok(crossFinalSel.includes("Tail marker"), "cross-message selection preserves finalized tail: " + crossFinalSel);
+
+// 10. Activity step & interim note signatures stay in WeakMaps (never written to data-step-sig / data-note-text)
+sandbox.state.openGroups.add("act:bot-1:30");
+botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+threads.get("bot-1").messages.push(
+  { seq: 30, role: "assistant", event_type: "assistant_reply", content: "Interim note body", tool_calls: [{ id: "tc-big", type: "function", function: { name: "bash", arguments: '{"command":"echo big"}' } }] },
+  { seq: 31, role: "tool", event_type: "tool_result", tool_call_id: "tc-big", content: "HUGE_OUTPUT_PAYLOAD" }
+);
+sandbox.updateTileTimeline(tileEl, bot, pod, { scroll: "bottom" });
+const bigStepEl = scrollEl.querySelector('.activity-step[data-step-key="tool:tc-big"]');
+const bigNoteEl = scrollEl.querySelector('.turn-interim-note[data-step-seq="30"]');
+assert.ok(bigStepEl && bigNoteEl, "step and interim note mounted");
+assert.equal("stepSig" in bigStepEl.dataset, false, "large step signature must not be duplicated into data-step-sig DOM attribute");
+assert.equal("noteText" in bigNoteEl.dataset, false, "interim note text must not be duplicated into data-note-text DOM attribute");
 `
 
 	cmd := exec.Command(nodeBin, "-e", script)
