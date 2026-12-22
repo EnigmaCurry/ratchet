@@ -611,9 +611,14 @@ type Message struct {
 	ToolErrorResolved   bool       `json:"tool_error_resolved,omitempty"`
 	ToolErrorResolution string     `json:"tool_error_resolution,omitempty"`
 	BlobID              string     `json:"blob_id,omitempty"`
+	Origin              string     `json:"origin,omitempty"` // where a user message was typed: "" (Ratchet) or MessageOriginMatrix
 	TokenEstimate       int        `json:"token_estimate"`
 	CreatedAt           time.Time  `json:"created_at"`
 }
+
+// MessageOriginMatrix marks a user message that arrived through the Matrix
+// bridge, so the bridge never posts it back.
+const MessageOriginMatrix = "matrix"
 
 // IsToolResultError reports whether a persisted tool-result content string
 // represents a tool failure ("error: ..." or a non-zero "exit_code: <N>").
