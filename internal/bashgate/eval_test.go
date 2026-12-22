@@ -83,24 +83,22 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"while loop body", "while false; do rm -rf /workspace; done", true, ActionAsk, false},
 		{"case clause body", "case x in x) rm -rf /workspace;; esac", true, ActionAsk, false},
 
-		// Static sh -c unwrapped recursively:
-		{"static sh -c caught", `sh -c 'echo ok && rm -rf /workspace'`, true, ActionAsk, false},
+		// Shells & execution wrappers are always opaque (Safe Subset (g), zero unwrapping):
+		{"static sh -c opaque", `sh -c 'echo ok && rm -rf /workspace'`, true, ActionAsk, true},
 		{"static bash -lc opaque", `bash -lc 'echo ok; /bin/rm -rf /workspace'`, true, ActionAsk, true},
-		{"static sh -c benign allowed", `sh -c 'echo ok && ls -la'`, true, ActionAllow, false},
+		{"static sh -c benign opaque", `sh -c 'echo ok && ls -la'`, true, ActionAsk, true},
 		{"static sh -c dynamic argv0 opaque", `sh -c '"$1" -rf /' _ rm`, true, ActionAsk, true},
-		{"static sh -c exceeds depth 2", `sh -c "sh -c \"sh -c 'echo ok'\""`, true, ActionAsk, true},
-
-		// Wrappers unwrapped:
-		{"nohup wrapper", "nohup rm -rf /workspace", true, ActionAsk, false},
-		{"timeout wrapper", "timeout 10 rm -rf /workspace", true, ActionAsk, false},
-		{"nice wrapper", "nice -n 5 rm -rf /workspace", true, ActionAsk, false},
-		{"command wrapper", "command rm -rf /workspace", true, ActionAsk, false},
-		{"env benign var wrapper", "env FOO=1 rm -rf /workspace", true, ActionAsk, false},
-		{"exec wrapper", "exec rm -rf /workspace", true, ActionAsk, false},
+		{"static sh -c nested opaque", `sh -c "sh -c \"sh -c 'echo ok'\""`, true, ActionAsk, true},
+		{"nohup opaque", "nohup rm -rf /workspace", true, ActionAsk, true},
+		{"timeout opaque", "timeout 10 rm -rf /workspace", true, ActionAsk, true},
+		{"nice opaque", "nice -n 5 rm -rf /workspace", true, ActionAsk, true},
+		{"command opaque", "command rm -rf /workspace", true, ActionAsk, true},
+		{"env opaque", "env FOO=1 rm -rf /workspace", true, ActionAsk, true},
+		{"exec opaque", "exec rm -rf /workspace", true, ActionAsk, true},
 		{"busybox opaque", "busybox rm -rf /workspace", true, ActionAsk, true},
-		{"sudo wrapper", "sudo rm -rf /workspace", true, ActionAsk, false},
+		{"sudo opaque", "sudo rm -rf /workspace", true, ActionAsk, true},
 		{"wrapper around opaque sh -c", `nohup sh -c "$CMD"`, true, ActionAsk, true},
-		{"command -v query allowed", "command -v git", true, ActionAllow, false},
+		{"command -v opaque", "command -v git", true, ActionAsk, true},
 
 		// Opaque constructs (must ask & report opaque=true, even on human turn):
 		{"cmd subst dollar", `$(echo cm0= | base64 -d) -rf /`, true, ActionAsk, true},
@@ -144,13 +142,13 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"declare -n", "declare -n ref=x", true, ActionAsk, true},
 		{"env PATH", "env PATH=/tmp ls", true, ActionAsk, true},
 		{"env -S", `env -S "rm -rf /"`, true, ActionAsk, true},
-		{"xargs unwraps rm asks", "echo /tmp/a | xargs rm -rf", true, ActionAsk, false},
-		{"xargs benign whitelisted flags allows human", "find /workspace -name '*.go' -print0 | xargs -0 wc -l", true, ActionAllow, false},
-		{"xargs benign whitelisted flags asks non-human", "find /workspace -name '*.go' -print0 | xargs -0 wc -l", false, ActionAsk, false},
+		{"xargs rm opaque", "echo /tmp/a | xargs rm -rf", true, ActionAsk, true},
+		{"xargs benign opaque human", "find /workspace -name '*.go' -print0 | xargs -0 wc -l", true, ActionAsk, true},
+		{"xargs benign opaque non-human", "find /workspace -name '*.go' -print0 | xargs -0 wc -l", false, ActionAsk, true},
 		{"xargs unlisted flag opaque", "echo /tmp/a | xargs -a /tmp/f echo", true, ActionAsk, true},
 		{"parallel opaque", "parallel echo ::: a b", true, ActionAsk, true},
-		{"find -exec simple shape unwraps rm", "find /workspace -name '*.tmp' -exec rm {} +", true, ActionAsk, false},
-		{"find -exec simple shape benign allows human", "find /workspace -name '*.go' -exec wc -l {} +", true, ActionAllow, false},
+		{"find -exec rm opaque", "find /workspace -name '*.tmp' -exec rm {} +", true, ActionAsk, true},
+		{"find -exec benign opaque", "find /workspace -name '*.go' -exec wc -l {} +", true, ActionAsk, true},
 		{"find -execdir opaque", "find /workspace -execdir sh {} ;", true, ActionAsk, true},
 		{"find normal allowed", "find /workspace -name '*.go'", true, ActionAllow, false},
 		{"python3 -c opaque", `python3 -c "import os; os.system('rm -rf /')"`, true, ActionAsk, true},
@@ -319,7 +317,7 @@ func TestProposeAllowPatternAndInsertAllowRule(t *testing.T) {
 		{"ls -la", "ls -la"},
 		{"ls -la /workspace", "ls -la /workspace"},
 		{"rm -rf /workspace/build", "rm -rf /workspace/build"},
-		{"ls *.txt", `ls \*.txt`},
+		{"ls '*.txt'", `ls \*.txt`},
 		{"git status", "git status"},
 		{"git status -s", "git status -s"},
 		{"git push --force origin main", "git push --force origin main"},
@@ -335,6 +333,15 @@ func TestProposeAllowPatternAndInsertAllowRule(t *testing.T) {
 		if got := ProposeAllowPattern(parsed.Commands[0]); got != tc.want {
 			t.Errorf("ProposeAllowPattern(%q) = %q, want %q", tc.cmd, got, tc.want)
 		}
+	}
+
+	// Unquoted glob in argument position is a wildcard (F8): HasDynamicArgs=true, ProposeAllowPattern="".
+	parsedGlob := ParseCommand("ls *.txt")
+	if parsedGlob.Opaque || len(parsedGlob.Commands) != 1 || !parsedGlob.Commands[0].HasDynamicArgs {
+		t.Fatalf("ParseCommand('ls *.txt') = %+v, want HasDynamicArgs=true", parsedGlob)
+	}
+	if got := ProposeAllowPattern(parsedGlob.Commands[0]); got != "" {
+		t.Fatalf("ProposeAllowPattern('ls *.txt') = %q, want empty for dynamic command", got)
 	}
 
 	// Destructive preset matches set AllowPatternExactOnly = true.

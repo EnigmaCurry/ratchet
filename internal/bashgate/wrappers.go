@@ -8,73 +8,135 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Positive-whitelist tables (single source of truth for runtime + tests)
+// Safe Subset Declarative Tables (single source of truth for runtime + tests)
 // ---------------------------------------------------------------------------
 
-// alwaysOpaqueBuiltins cannot be verified statically regardless of arguments.
-var alwaysOpaqueBuiltins = map[string]bool{
-	"eval":     true,
-	"source":   true,
-	".":        true,
-	"trap":     true,
-	"alias":    true,
-	"enable":   true,
-	"bind":     true,
-	"shopt":    true,
-	"fc":       true,
-	"hash":     true,
-	"compgen":  true,
-	"complete": true,
+// allowedSyntaxNodeNames lists the exact mvdan.cc/sh/v3/syntax concrete Node
+// struct names accepted by the Safe Subset AST walker in eval.go. Every other
+// exported syntax.Node type hits walkNode's default branch and fails opaque.
+var allowedSyntaxNodeNames = map[string]bool{
+	"File":        true,
+	"Stmt":        true,
+	"Comment":     true,
+	"BinaryCmd":   true,
+	"CallExpr":    true,
+	"DeclClause":  true,
+	"IfClause":    true,
+	"WhileClause": true,
+	"ForClause":   true,
+	"WordIter":    true,
+	"CaseClause":  true,
+	"CaseItem":    true,
+	"Block":       true,
+	"Subshell":    true,
+	"Assign":      true,
+	"Redirect":    true,
+	"Word":        true,
+	"Lit":         true,
+	"SglQuoted":   true,
+	"DblQuoted":   true,
+	"ParamExp":    true,
+	"CmdSubst":    true,
 }
 
-// alwaysOpaqueTools are special-cased wrappers/interpreters/little-languages
-// whose semantics are intentionally NOT parsed (Rulings 1 & 2): any non-info
-// invocation asks as opaque.
-var alwaysOpaqueTools = map[string]string{
-	"awk":     "awk programs are not inspected",
-	"gawk":    "awk programs are not inspected",
-	"mawk":    "awk programs are not inspected",
-	"nawk":    "awk programs are not inspected",
-	"script":  "script runs an inner shell session and is not inspected",
-	"su":      "su runs a command under another user shell and is not inspected",
-	"runuser": "runuser runs a command under another user shell and is not inspected",
-	"strace":  "strace wraps execution and is not inspected",
-	"ltrace":  "ltrace wraps execution and is not inspected",
-	"flock":   "flock wraps execution and is not inspected",
-	"taskset": "taskset wraps execution and is not inspected",
-	"prlimit": "prlimit wraps execution and is not inspected",
-	"setarch": "setarch wraps execution and is not inspected",
-	"linux32": "linux32 wraps execution and is not inspected",
-	"linux64": "linux64 wraps execution and is not inspected",
-	"watch":   "watch executes a command string repeatedly and is not inspected",
-	"chrt":    "chrt wraps execution and is not inspected",
-	"unshare": "unshare runs commands in altered namespaces and is not inspected",
-	"nsenter": "nsenter enters another namespace to run commands and is not inspected",
-	"chroot":  "chroot changes root before executing commands and is not inspected",
-	"parallel": "parallel executes dynamic command arguments and is not inspected",
-	"busybox": "busybox multi-call applets are not inspected",
-	"toybox":  "toybox multi-call applets are not inspected",
-	"deno":    "deno subcommands are not inspected",
-	"zsh":     "shell zsh is not inspected",
-	"ksh":     "shell ksh is not inspected",
-	"ash":     "shell ash is not inspected",
-	"csh":     "shell csh is not inspected",
-	"tcsh":    "shell tcsh is not inspected",
-	"fish":    "shell fish is not inspected",
-	"mksh":    "shell mksh is not inspected",
-	"rbash":   "shell rbash is not inspected",
+// bashBuiltins is the complete sorted list of GNU bash builtins from
+// `bash -c 'compgen -b | sort'` on the sandbox image (verified by
+// TestBashBuiltinsTableMatchesBash). Any builtin NOT in allowedBashBuiltins
+// is unconditionally opaque (Safe Subset (f)).
+var bashBuiltins = []string{
+	".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd",
+	"command", "compgen", "complete", "compopt", "continue", "declare", "dirs",
+	"disown", "echo", "enable", "eval", "exec", "exit", "export", "false", "fc",
+	"fg", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local",
+	"logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray",
+	"readonly", "return", "set", "shift", "shopt", "source", "suspend", "test",
+	"times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias",
+	"unset", "wait",
 }
 
-// whitelistedShells accept ONLY `-c 'STATIC'` (exact 3 words) or a single
-// script-file path plus plain arguments (and pure-info flags).
-var whitelistedShells = map[string]bool{
-	"sh":   true,
-	"bash": true,
-	"dash": true,
+// allowedBashBuiltins is the exact Safe Subset (f) allow-list of bash builtins.
+var allowedBashBuiltins = map[string]bool{
+	":":      true,
+	"[":      true,
+	"cd":     true,
+	"echo":   true,
+	"exit":   true,
+	"export": true,
+	"false":  true,
+	"printf": true,
+	"pwd":    true,
+	"return": true,
+	"test":   true,
+	"true":   true,
 }
 
-// whitelistedInterpreters accept ONLY a single script-file path plus plain
-// arguments (no flags before the script) or pure-info flags.
+var opaqueBashBuiltins = func() map[string]bool {
+	m := make(map[string]bool, len(bashBuiltins))
+	for _, b := range bashBuiltins {
+		if !allowedBashBuiltins[b] {
+			m[b] = true
+		}
+	}
+	return m
+}()
+
+// alwaysOpaquePrograms lists every shell, execution wrapper, and little
+// language that runs other commands or code (Safe Subset (g)): ZERO unwrapping;
+// every invocation is unconditionally opaque.
+var alwaysOpaquePrograms = map[string]string{
+	// Shells
+	"sh":    "runs commands through shell sh",
+	"bash":  "runs commands through shell bash",
+	"dash":  "runs commands through shell dash",
+	"zsh":   "runs commands through shell zsh",
+	"ksh":   "runs commands through shell ksh",
+	"ash":   "runs commands through shell ash",
+	"csh":   "runs commands through shell csh",
+	"tcsh":  "runs commands through shell tcsh",
+	"fish":  "runs commands through shell fish",
+	"mksh":  "runs commands through shell mksh",
+	"rbash": "runs commands through shell rbash",
+	// Execution wrappers
+	"env":      "runs another command through env",
+	"sudo":     "runs another command through sudo",
+	"doas":     "runs another command through doas",
+	"su":       "runs another command through su",
+	"runuser":  "runs another command through runuser",
+	"xargs":    "runs another command through xargs",
+	"parallel": "runs another command through parallel",
+	"nohup":    "runs another command through nohup",
+	"time":     "runs another command through time",
+	"nice":     "runs another command through nice",
+	"ionice":   "runs another command through ionice",
+	"timeout":  "runs another command through timeout",
+	"stdbuf":   "runs another command through stdbuf",
+	"setsid":   "runs another command through setsid",
+	"script":   "runs an inner shell session through script",
+	"strace":   "runs another command through strace",
+	"ltrace":   "runs another command through ltrace",
+	"flock":    "runs another command through flock",
+	"taskset":  "runs another command through taskset",
+	"prlimit":  "runs another command through prlimit",
+	"setarch":  "runs another command through setarch",
+	"linux32":  "runs another command through linux32",
+	"linux64":  "runs another command through linux64",
+	"watch":    "runs a command repeatedly through watch",
+	"chrt":     "runs another command through chrt",
+	"unshare":  "runs another command in altered namespaces through unshare",
+	"nsenter":  "runs another command in another namespace through nsenter",
+	"chroot":   "runs another command under chroot",
+	"busybox":  "runs multi-call applets through busybox",
+	"toybox":   "runs multi-call applets through toybox",
+	// Little languages & runtimes
+	"awk":  "awk programs are not inspected",
+	"gawk": "awk programs are not inspected",
+	"mawk": "awk programs are not inspected",
+	"nawk": "awk programs are not inspected",
+	"deno": "deno subcommands are not inspected",
+}
+
+// whitelistedInterpreters accept ONLY `INTERP FILE [args...]` (static non-flag
+// FILE, no piped/redirected stdin) or 2-word pure-info flags (--version/-V/--help).
 var whitelistedInterpreters = map[string]bool{
 	"python":  true,
 	"python2": true,
@@ -89,26 +151,14 @@ var whitelistedInterpreters = map[string]bool{
 	"luajit":  true,
 }
 
-// exactWrapperPrograms lists every transparent wrapper with an exact positive
-// flag whitelist (Ruling 2). Any unlisted flag makes the command opaque.
-var exactWrapperPrograms = map[string]bool{
-	"env":     true,
-	"sudo":    true,
-	"doas":    true,
-	"xargs":   true,
-	"nohup":   true,
-	"time":    true,
-	"nice":    true,
-	"ionice":  true,
-	"timeout": true,
-	"stdbuf":  true,
-	"setsid":  true,
-	"command": true,
-	"builtin": true,
-	"exec":    true,
+func isWhitelistedInterpreter(prog string) bool {
+	if whitelistedInterpreters[prog] {
+		return true
+	}
+	return strings.HasPrefix(prog, "python3.") || strings.HasPrefix(prog, "python2.") || strings.HasPrefix(prog, "lua5")
 }
 
-// sedSafeOptions is the exact positive flag whitelist for sed/gsed (Ruling 1).
+// sedSafeOptions is the exact positive flag whitelist for sed/gsed (Safe Subset (h)).
 var sedSafeOptions = map[string]bool{
 	"-n": true,
 	"-E": true,
@@ -117,7 +167,7 @@ var sedSafeOptions = map[string]bool{
 }
 
 // findReadOnlyNoArgFlags and findReadOnlyArgFlags define the positive
-// read-only predicate/option whitelist for find (Rulings 2 & 10).
+// read-only predicate/option whitelist for find (Safe Subset (g), (h)).
 var findReadOnlyNoArgFlags = map[string]bool{
 	"-H": true, "-L": true, "-P": true, "-depth": true, "-d": true,
 	"-daystart": true, "-follow": true, "-empty": true,
@@ -141,13 +191,14 @@ var findReadOnlyArgFlags = map[string]bool{
 }
 
 // cliGlobalFlagSpec defines the explicit pre-subcommand global-flag table for
-// git, kubectl, terraform, and doctl (Ruling 5). Any token before the
-// subcommand starting with '-' that is NOT in the table makes the command opaque.
+// git, kubectl, terraform, and doctl (Safe Subset (i)). Every token before the
+// subcommand must be static and in the table; any dynamic or unlisted token
+// makes the command opaque.
 type cliGlobalFlagSpec struct {
-	noArg       map[string]bool // exact boolean flags (e.g. --no-pager)
-	eqBool      map[string]bool // boolean flags also accepting =true/=false
-	withArg     map[string]bool // flags taking next token or =val (e.g. -C, --git-dir)
-	shortAttach map[string]bool // short 2-char flags that also accept attached value (-Cdir, -nprod)
+	noArg       map[string]bool
+	eqBool      map[string]bool
+	withArg     map[string]bool
+	shortAttach map[string]bool
 }
 
 var cliGlobalFlagTables = map[string]cliGlobalFlagSpec{
@@ -162,10 +213,9 @@ var cliGlobalFlagTables = map[string]cliGlobalFlagSpec{
 		withArg: map[string]bool{
 			"-C": true, "--git-dir": true, "--work-tree": true,
 			"--namespace": true, "--super-prefix": true, "--attr-source": true,
-			"-c": true, "--config-env": true, "--exec-path": true,
 		},
 		shortAttach: map[string]bool{
-			"-C": true, "-c": true,
+			"-C": true,
 		},
 	},
 	"kubectl": {
@@ -203,27 +253,21 @@ var cliGlobalFlagTables = map[string]cliGlobalFlagSpec{
 	},
 }
 
-// allSpecialCasedPrograms returns every program name governed by the positive
-// whitelist tables, sorted and deduplicated, so tests can automatically assert
-// that every special-cased program rejects unlisted flags as opaque (Ruling 10).
+// allSpecialCasedPrograms returns every program/builtin governed by the Safe
+// Subset tables, sorted and deduplicated, so tests can automatically assert
+// that every one of them rejects unlisted flags as opaque.
 func allSpecialCasedPrograms() []string {
 	seen := map[string]bool{
 		"sed": true, "gsed": true, "find": true,
-		"unset": true, "mapfile": true, "readarray": true,
+		"printf": true, "exit": true, "return": true, "export": true, "test": true,
 	}
-	for k := range alwaysOpaqueBuiltins {
+	for k := range opaqueBashBuiltins {
 		seen[k] = true
 	}
-	for k := range alwaysOpaqueTools {
-		seen[k] = true
-	}
-	for k := range whitelistedShells {
+	for k := range alwaysOpaquePrograms {
 		seen[k] = true
 	}
 	for k := range whitelistedInterpreters {
-		seen[k] = true
-	}
-	for k := range exactWrapperPrograms {
 		seen[k] = true
 	}
 	for k := range cliGlobalFlagTables {
@@ -237,32 +281,21 @@ func allSpecialCasedPrograms() []string {
 	return out
 }
 
-func isWhitelistedInterpreter(prog string) bool {
-	if whitelistedInterpreters[prog] {
-		return true
-	}
-	return strings.HasPrefix(prog, "python3.") || strings.HasPrefix(prog, "python2.") || strings.HasPrefix(prog, "lua5")
-}
-
 // ---------------------------------------------------------------------------
-// Command inspection & positive-whitelist unwrapping
+// Command inspection (Safe Subset (e)-(j), zero unwrapping)
 // ---------------------------------------------------------------------------
 
-func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDynamicHdoc bool, unwrapDepth int) {
+func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDynamicHdoc bool) {
 	if p.opaque || len(words) == 0 {
-		return
-	}
-	if unwrapDepth > MaxWrapperUnwrapDepth {
-		p.failOpaque("command wrapper nesting exceeds the allowed depth")
 		return
 	}
 	w0 := words[0]
 	if w0.dynamic {
-		p.failOpaque("uses a variable or substitution in the unwrapped command name")
+		p.failOpaque("uses a variable or substitution in the command name")
 		return
 	}
 	if strings.TrimSpace(w0.text) == "" {
-		p.failOpaque("has an empty unwrapped command name")
+		p.failOpaque("has an empty command name")
 		return
 	}
 	if w0.hasUnquotedGlob || (w0.text != "[" && strings.ContainsAny(w0.text, "*?[]")) {
@@ -271,105 +304,122 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	}
 
 	prog := filepath.Base(w0.text)
+	hasSlash := strings.Contains(w0.text, "/")
 
-	// Ruling 4: if an earlier command or redirection in the same script wrote a
-	// file, executing any path containing '/', source/'.', or a shell/interpreter
-	// given a file path is opaque.
-	if p.hasFileWrite && strings.Contains(w0.text, "/") {
-		p.failOpaque(fmt.Sprintf("script writes files and then executes path %q in the same command", w0.text))
-		return
-	}
-
-	if prog == "cd" {
-		p.trackCd(words)
-	}
-
-	// 1. Always-opaque shell builtins (`eval`, `source`, `.`, `trap`, `alias`, ...).
-	if alwaysOpaqueBuiltins[prog] {
+	// 1. Opaque bash builtins (every builtin from compgen -b minus the 12 allowed).
+	if opaqueBashBuiltins[prog] {
 		p.failOpaque(fmt.Sprintf("uses opaque shell builtin %q", prog))
 		return
 	}
 
-	// 2. Bash arithmetic-sink / variable-mutation builtins (Ruling 3).
+	// 2. Always-opaque shells, exec wrappers, and little languages (Safe Subset (g)).
+	if reason, ok := alwaysOpaquePrograms[prog]; ok {
+		p.failOpaque(reason)
+		return
+	}
+
+	// 3. Allowed builtins with Safe Subset (f) guards.
 	switch prog {
+	case "cd":
+		p.trackCd(words)
+	case "exit", "return":
+		if reason := checkExitReturnBuiltin(prog, words); reason != "" {
+			p.failOpaque(reason)
+			return
+		}
+	case "test", "[":
+		if reason := checkTestBuiltin(prog, words); reason != "" {
+			p.failOpaque(reason)
+			return
+		}
 	case "printf":
 		if reason := checkPrintfBuiltin(words); reason != "" {
 			p.failOpaque(reason)
 			return
 		}
-	case "read":
-		if reason := checkReadBuiltin(words); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
-	case "mapfile", "readarray":
-		if reason := checkMapfileBuiltin(words); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
-	case "unset":
-		if reason := checkUnsetBuiltin(words); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
+	case "export":
+		// Plain `export NAME=word` is parsed as *syntax.DeclClause; reaching
+		// CallExpr means `export` was quoted/escaped/path-prefixed (e.g.
+		// `"export" FOO=$X`), which disables bash's declaration-builtin rules
+		// and enables word-splitting into arbitrary variable assignments.
+		p.failOpaque("quoted or escaped export is not allowed without approval")
+		return
 	}
 
-	// 3. Pure-info flags (--version / -V / --help) on special-cased programs.
-	if isPureInfoInvocation(prog, words) {
+	// 4. Pure-info flags (--version / -V / --help) on whitelisted interpreters,
+	// sed/gsed, find, and global-flag CLIs (requires no piped/redirected stdin).
+	if !hasPipeOrStdin && isPureInfoInvocation(prog, words) {
+		p.recordExecutedCommand(words, hasSlash, false)
 		p.emitCommand(words, hasDynamicHdoc)
 		return
 	}
 
-	// 4. Always-opaque tools (`awk`, `script`, `su`, `strace`, `flock`, `deno`, ...).
-	if reason, ok := alwaysOpaqueTools[prog]; ok {
-		p.failOpaque(reason)
-		return
-	}
-
-	// 5. Exact-shape transparent wrappers (`env`, `sudo`, `doas`, `xargs`, `nohup`,
-	// `time`, `nice`, `ionice`, `timeout`, `stdbuf`, `setsid`, `command`, `builtin`, `exec`).
-	if exactWrapperPrograms[prog] {
-		p.inspectExactWrapper(prog, words, hasPipeOrStdin, hasDynamicHdoc, unwrapDepth)
-		return
-	}
-
-	// 6. Whitelisted shells (`sh`, `bash`, `dash`).
-	if whitelistedShells[prog] {
-		if hasPipeOrStdin {
-			p.failOpaque(fmt.Sprintf("pipes or redirects standard input into shell %q", prog))
-			return
-		}
-		p.inspectWhitelistedShell(prog, words, hasDynamicHdoc)
-		return
-	}
-
-	// 7. Whitelisted code interpreters (`python*`, `node`, `nodejs`, `bun`, `perl`, `ruby`, `php`, `lua*`).
+	// 5. Whitelisted code interpreters (Safe Subset (g)): ONLY `INTERP FILE [args]`
+	// with no flags before FILE and no piped/redirected stdin.
 	if isWhitelistedInterpreter(prog) {
 		if hasPipeOrStdin {
 			p.failOpaque(fmt.Sprintf("pipes or redirects standard input into %s", prog))
 			return
 		}
-		p.inspectWhitelistedInterpreter(prog, words, hasDynamicHdoc)
+		if len(words) < 2 {
+			p.failOpaque(fmt.Sprintf("interactive or standard-input %s invocation", prog))
+			return
+		}
+		if words[1].dynamic {
+			p.failOpaque(fmt.Sprintf("%s uses a dynamic option or script path", prog))
+			return
+		}
+		if words[1].text == "" || strings.HasPrefix(words[1].text, "-") {
+			p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", prog, words[1].text))
+			return
+		}
+		p.recordExecutedCommand(words, hasSlash, true)
+		p.emitCommand(words, hasDynamicHdoc)
 		return
 	}
 
-	// 8. `sed` / `gsed` positive whitelist (Ruling 1).
+	// 6. `sed` / `gsed` static-only positive whitelist (Safe Subset (h)).
 	if prog == "sed" || prog == "gsed" {
 		if reason := checkSedWhitelist(prog, words); reason != "" {
 			p.failOpaque(reason)
 			return
 		}
+		p.recordExecutedCommand(words, hasSlash, false)
 		p.emitCommand(words, hasDynamicHdoc)
 		return
 	}
 
-	// 9. `find` positive whitelist + simple `-exec CMD ARGS {} ;|+` unwrap (Ruling 2).
+	// 7. `find` static-only read-only predicate whitelist (Safe Subset (g), (h)).
 	if prog == "find" {
-		p.inspectFind(words, hasPipeOrStdin, hasDynamicHdoc, unwrapDepth)
+		if reason := checkFindWhitelist(words); reason != "" {
+			p.failOpaque(reason)
+			return
+		}
+		p.recordExecutedCommand(words, hasSlash, false)
+		p.emitCommand(words, hasDynamicHdoc)
 		return
 	}
 
-	// 10. Global-flag table validation for `git`, `kubectl`, `terraform`, `doctl` (Ruling 5).
+	// 8. Shape-checked transport & archive programs (`tar`, `rsync`, `ssh`,
+	// `scp`, `sftp`, `curl`, `wget`): static option tokens + GNU long-option
+	// prefix matching for execution/config flags (F11).
+	switch prog {
+	case "tar", "rsync", "ssh", "scp", "sftp", "curl", "wget":
+		if reason := checkTransportProgram(prog, words); reason != "" {
+			p.failOpaque(reason)
+			return
+		}
+	}
+
+	// 9. `git` with -c / --config-env / --exec-path anywhere is opaque (Safe Subset (g)).
+	if prog == "git" {
+		if reason := checkGitDangerousFlagsAnywhere(words); reason != "" {
+			p.failOpaque(reason)
+			return
+		}
+	}
+
+	// 10. Static-only pre-subcommand global-flag table for git/kubectl/terraform/doctl (Safe Subset (i)).
 	if _, hasGlobalTable := cliGlobalFlagTables[prog]; hasGlobalTable {
 		if _, reason := normalizeCLIGlobalFlags(prog, words); reason != "" {
 			p.failOpaque(reason)
@@ -377,23 +427,27 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 		}
 	}
 
-	// 11. Track file-writing commands (Ruling 4) and sensitive control-path writes
-	// AFTER evaluating whether this command itself violated write-then-run.
-	p.trackFileWritingCommand(prog, words)
-	if p.opaque {
-		return
-	}
-
+	p.recordExecutedCommand(words, hasSlash, false)
 	p.emitCommand(words, hasDynamicHdoc)
 }
 
-func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
-	sc := buildSimpleCommand(words, hasDynamicHdoc)
-	p.commands = append(p.commands, sc)
+func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInterpWithFile bool) {
+	p.totalCmds++
+	if !isStaticCdCommand(words) {
+		p.nonStaticCdCmds++
+	}
+	if hasSlash || isInterpWithFile {
+		if !p.hasPathOrInterpRun {
+			p.hasPathOrInterpRun = true
+			p.pathOrInterpName = words[0].text
+		}
+	}
 }
 
-// isPureInfoInvocation matches exact 2-word `--version`, `-V`, or `--help`
-// invocations on special-cased programs (never treats `python3 --version` as stdin).
+func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
+	p.commands = append(p.commands, buildSimpleCommand(words, hasDynamicHdoc))
+}
+
 func isPureInfoInvocation(prog string, words []parsedWord) bool {
 	if len(words) != 2 || words[1].dynamic {
 		return false
@@ -403,20 +457,15 @@ func isPureInfoInvocation(prog string, words []parsedWord) bool {
 	default:
 		return false
 	}
-	if whitelistedShells[prog] || isWhitelistedInterpreter(prog) || exactWrapperPrograms[prog] || prog == "sed" || prog == "gsed" || prog == "find" {
+	if isWhitelistedInterpreter(prog) || prog == "sed" || prog == "gsed" || prog == "find" {
 		return true
 	}
-	if _, ok := alwaysOpaqueTools[prog]; ok {
-		return true
-	}
-	if _, ok := cliGlobalFlagTables[prog]; ok {
-		return true
-	}
-	return false
+	_, ok := cliGlobalFlagTables[prog]
+	return ok
 }
 
 // ---------------------------------------------------------------------------
-// Arithmetic-sink & variable-mutation builtins (Ruling 3)
+// Allowed builtin guards (Safe Subset (f))
 // ---------------------------------------------------------------------------
 
 func isPlainIdent(s string) bool {
@@ -438,25 +487,6 @@ func isPlainIdent(s string) bool {
 	return true
 }
 
-func isPlainSignedDecimal(s string) bool {
-	if s == "" {
-		return false
-	}
-	i := 0
-	if s[0] == '-' || s[0] == '+' {
-		if len(s) == 1 {
-			return false
-		}
-		i = 1
-	}
-	for ; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func isPlainUnsignedDecimal(s string) bool {
 	if s == "" {
 		return false
@@ -469,566 +499,204 @@ func isPlainUnsignedDecimal(s string) bool {
 	return true
 }
 
-func isStaticDuration(s string) bool {
-	if s == "" {
-		return false
+func checkExitReturnBuiltin(prog string, words []parsedWord) string {
+	if len(words) == 1 {
+		return ""
 	}
-	end := len(s)
-	switch s[end-1] {
-	case 's', 'm', 'h', 'd':
-		end--
+	if len(words) != 2 || words[1].dynamic || !isPlainUnsignedDecimal(words[1].text) {
+		return fmt.Sprintf("%s requires no operand or a single static exit code", prog)
 	}
-	if end == 0 {
-		return false
-	}
-	seenDot := false
-	seenDigit := false
-	for i := 0; i < end; i++ {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			seenDigit = true
-		} else if c == '.' && !seenDot {
-			seenDot = true
-		} else {
-			return false
-		}
-	}
-	return seenDigit
+	return ""
 }
 
+// checkPrintfBuiltin enforces Safe Subset (f): printf's FIRST argument MUST be
+// a static literal not starting with '-' (closing -v and dynamic option bypasses).
 func checkPrintfBuiltin(words []parsedWord) string {
-	for i := 1; i < len(words); i++ {
-		w := words[i]
-		if w.dynamic {
-			continue
-		}
-		a := w.text
-		if a == "--" {
-			break
-		}
-		if a == "-v" {
-			if i+1 >= len(words) {
-				return "printf -v is missing a target variable"
-			}
-			t := words[i+1]
-			if t.dynamic || !isPlainIdent(t.text) {
-				return "printf -v writes to a dynamic or non-identifier variable target"
-			}
-			if isExecEnvVar(t.text) {
-				return fmt.Sprintf("printf -v modifies execution-affecting variable %s", t.text)
-			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "-v") && len(a) > 2 {
-			target := a[2:]
-			if !isPlainIdent(target) {
-				return "printf -v writes to a non-identifier variable target"
-			}
-			if isExecEnvVar(target) {
-				return fmt.Sprintf("printf -v modifies execution-affecting variable %s", target)
-			}
-			continue
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-	}
-	return ""
-}
-
-func checkReadBuiltin(words []parsedWord) string {
-	i := 1
-	for i < len(words) {
-		w := words[i]
-		if w.dynamic {
-			return "read uses a dynamic option or variable target"
-		}
-		a := w.text
-		if a == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		if a == "-a" {
-			if i+1 >= len(words) || words[i+1].dynamic || !isPlainIdent(words[i+1].text) {
-				return "read -a requires a static identifier array name"
-			}
-			if isExecEnvVar(words[i+1].text) {
-				return fmt.Sprintf("read modifies execution-affecting variable %s", words[i+1].text)
-			}
-			i += 2
-			continue
-		}
-		if a == "-d" || a == "-i" || a == "-n" || a == "-N" || a == "-p" || a == "-t" || a == "-u" {
-			i += 2
-			continue
-		}
-		i++
-	}
-	for ; i < len(words); i++ {
-		w := words[i]
-		if w.dynamic || !isPlainIdent(w.text) {
-			return "read assigns to a dynamic or non-identifier variable target"
-		}
-		if isExecEnvVar(w.text) {
-			return fmt.Sprintf("read modifies execution-affecting variable %s", w.text)
-		}
-	}
-	return ""
-}
-
-func checkMapfileBuiltin(words []parsedWord) string {
-	prog := filepath.Base(words[0].text)
-	i := 1
-	for i < len(words) {
-		w := words[i]
-		if w.dynamic {
-			return fmt.Sprintf("%s uses a dynamic option or target", prog)
-		}
-		a := w.text
-		if a == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		switch a {
-		case "-C":
-			return fmt.Sprintf("%s -C executes a callback command", prog)
-		case "-d", "-n", "-O", "-s", "-u", "-c":
-			i += 2
-		case "-t":
-			i++
-		default:
-			return fmt.Sprintf("unrecognised option %q for %s", a, prog)
-		}
-	}
-	for ; i < len(words); i++ {
-		w := words[i]
-		if w.dynamic || !isPlainIdent(w.text) {
-			return fmt.Sprintf("%s assigns to a dynamic or non-identifier array target", prog)
-		}
-		if isExecEnvVar(w.text) {
-			return fmt.Sprintf("%s modifies execution-affecting variable %s", prog, w.text)
-		}
-	}
-	return ""
-}
-
-func checkUnsetBuiltin(words []parsedWord) string {
-	i := 1
-	for i < len(words) {
-		w := words[i]
-		if w.dynamic {
-			return "unset uses a dynamic option or variable name"
-		}
-		a := w.text
-		if a == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		if a == "-v" {
-			i++
-			continue
-		}
-		return fmt.Sprintf("unrecognised option %q for unset", a)
-	}
-	for ; i < len(words); i++ {
-		w := words[i]
-		if w.dynamic || !isPlainIdent(w.text) {
-			return "unset targets a dynamic or subscripted variable (evaluated as shell arithmetic)"
-		}
-		if isExecEnvVar(w.text) {
-			return fmt.Sprintf("unset modifies execution-affecting variable %s", w.text)
-		}
-	}
-	return ""
-}
-
-// ---------------------------------------------------------------------------
-// Exact-shape transparent wrappers (Ruling 2)
-// ---------------------------------------------------------------------------
-
-func dynamicStarWord() parsedWord {
-	return parsedWord{
-		text:     "$ARG",
-		dynamic:  true,
-		unquoted: true,
-		parts:    []TmplAtom{{Kind: TmplStar}},
-	}
-}
-
-func (p *astExtractor) inspectExactWrapper(prog string, words []parsedWord, hasPipeOrStdin, hasDynamicHdoc bool, unwrapDepth int) {
-	switch prog {
-	case "env":
-		// ONLY `env [NAME=VALUE]... CMD ARGS` — NO options at all (no `--`, -i, -u, -S, -C).
-		i := 1
-		for i < len(words) {
-			w := words[i]
-			if !w.dynamic && strings.HasPrefix(w.text, "-") {
-				p.failOpaque(fmt.Sprintf("env option %q is not allowed without approval", w.text))
-				return
-			}
-			// Check for NAME=VALUE assignment.
-			eq := strings.IndexByte(w.text, '=')
-			if eq >= 0 {
-				name := w.text[:eq]
-				if eq == 0 || !isPlainIdent(name) {
-					p.failOpaque("env uses a dynamic or invalid environment assignment")
-					return
-				}
-				if w.dynamic {
-					// Ensure the '=' precedes any dynamic part (variable name itself must be static).
-					if !hasStaticPrefixBeforeEq(w, eq) {
-						p.failOpaque("env uses a dynamic variable name")
-						return
-					}
-				}
-				if isExecEnvVar(name) {
-					p.failOpaque(fmt.Sprintf("env sets execution-affecting environment variable %s", name))
-					return
-				}
-				i++
-				continue
-			}
-			break
-		}
-		if i >= len(words) {
-			p.emitCommand(words, hasDynamicHdoc)
-			return
-		}
-		p.inspectCommand(words[i:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "sudo", "doas":
-		// ONLY `sudo CMD ARGS` or `sudo -u USER CMD ARGS`.
-		i := 1
-		if i < len(words) && !words[i].dynamic && words[i].text == "-u" {
-			if i+1 >= len(words) || words[i+1].dynamic || strings.HasPrefix(words[i+1].text, "-") {
-				p.failOpaque(fmt.Sprintf("%s -u requires a static user name", prog))
-				return
-			}
-			i += 2
-		}
-		if i >= len(words) {
-			p.failOpaque(fmt.Sprintf("%s is missing an inner command", prog))
-			return
-		}
-		if !words[i].dynamic && strings.HasPrefix(words[i].text, "-") {
-			p.failOpaque(fmt.Sprintf("unrecognised option %q for %s", words[i].text, prog))
-			return
-		}
-		p.emitCommand(words, hasDynamicHdoc)
-		p.inspectCommand(words[i:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "xargs":
-		// ONLY flags from {-0, -r, -n N, -I STR, -P N} then CMD ARGS.
-		i := 1
-		for i < len(words) {
-			w := words[i]
-			if w.dynamic {
-				p.failOpaque("xargs uses a dynamic option")
-				return
-			}
-			a := w.text
-			if !strings.HasPrefix(a, "-") || a == "-" {
-				break
-			}
-			switch a {
-			case "-0", "-r":
-				i++
-			case "-n", "-P":
-				if i+1 >= len(words) || words[i+1].dynamic || !isPlainUnsignedDecimal(words[i+1].text) {
-					p.failOpaque(fmt.Sprintf("xargs %s requires a static decimal argument", a))
-					return
-				}
-				i += 2
-			case "-I":
-				if i+1 >= len(words) || words[i+1].dynamic || words[i+1].text == "" {
-					p.failOpaque("xargs -I requires a static replacement string")
-					return
-				}
-				i += 2
-			default:
-				p.failOpaque(fmt.Sprintf("unrecognised option %q for xargs", a))
-				return
-			}
-		}
-		if i >= len(words) {
-			// Bare xargs defaults to echo with dynamic stdin arguments.
-			p.emitCommand([]parsedWord{staticWord("echo"), dynamicStarWord()}, true)
-			return
-		}
-		inner := make([]parsedWord, 0, len(words)-i+1)
-		inner = append(inner, words[i:]...)
-		inner = append(inner, dynamicStarWord())
-		p.inspectCommand(inner, false, hasDynamicHdoc, unwrapDepth+1)
-
-	case "nohup", "setsid", "exec", "builtin":
-		// ONLY `PROG CMD ARGS` (no flags at all).
-		if len(words) < 2 {
-			p.failOpaque(fmt.Sprintf("%s is missing an inner command", prog))
-			return
-		}
-		if !words[1].dynamic && strings.HasPrefix(words[1].text, "-") {
-			p.failOpaque(fmt.Sprintf("unrecognised option %q for %s", words[1].text, prog))
-			return
-		}
-		p.inspectCommand(words[1:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "time":
-		// ONLY `time CMD ARGS` or `time -p CMD ARGS`.
-		i := 1
-		if i < len(words) && !words[i].dynamic && words[i].text == "-p" {
-			i++
-		}
-		if i >= len(words) {
-			p.failOpaque("time is missing an inner command")
-			return
-		}
-		if !words[i].dynamic && strings.HasPrefix(words[i].text, "-") {
-			p.failOpaque(fmt.Sprintf("unrecognised option %q for time", words[i].text))
-			return
-		}
-		p.inspectCommand(words[i:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "nice":
-		// ONLY `nice CMD ARGS` or `nice -n N CMD ARGS`.
-		i := 1
-		if i < len(words) && !words[i].dynamic && words[i].text == "-n" {
-			if i+1 >= len(words) || words[i+1].dynamic || !isPlainSignedDecimal(words[i+1].text) {
-				p.failOpaque("nice -n requires a static integer priority")
-				return
-			}
-			i += 2
-		}
-		if i >= len(words) {
-			p.failOpaque("nice is missing an inner command")
-			return
-		}
-		if !words[i].dynamic && strings.HasPrefix(words[i].text, "-") {
-			p.failOpaque(fmt.Sprintf("unrecognised option %q for nice", words[i].text))
-			return
-		}
-		p.inspectCommand(words[i:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "ionice":
-		// ONLY `ionice [-c CLASS] [-n LEVEL] CMD ARGS`.
-		i := 1
-		seenC, seenN := false, false
-		for i < len(words) {
-			w := words[i]
-			if w.dynamic || !strings.HasPrefix(w.text, "-") {
-				break
-			}
-			if w.text == "-c" && !seenC {
-				if i+1 >= len(words) || words[i+1].dynamic || !isPlainUnsignedDecimal(words[i+1].text) {
-					p.failOpaque("ionice -c requires a static scheduling class")
-					return
-				}
-				seenC = true
-				i += 2
-				continue
-			}
-			if w.text == "-n" && !seenN {
-				if i+1 >= len(words) || words[i+1].dynamic || !isPlainUnsignedDecimal(words[i+1].text) {
-					p.failOpaque("ionice -n requires a static priority level")
-					return
-				}
-				seenN = true
-				i += 2
-				continue
-			}
-			p.failOpaque(fmt.Sprintf("unrecognised option %q for ionice", w.text))
-			return
-		}
-		if i >= len(words) {
-			p.failOpaque("ionice is missing an inner command")
-			return
-		}
-		p.inspectCommand(words[i:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "timeout":
-		// ONLY `timeout DURATION CMD ARGS` (no flags at all).
-		if len(words) < 3 {
-			p.failOpaque("timeout requires a static duration and an inner command")
-			return
-		}
-		if words[1].dynamic {
-			p.failOpaque("timeout requires a static duration")
-			return
-		}
-		if strings.HasPrefix(words[1].text, "-") {
-			p.failOpaque(fmt.Sprintf("unrecognised option %q for timeout", words[1].text))
-			return
-		}
-		if !isStaticDuration(words[1].text) {
-			p.failOpaque(fmt.Sprintf("timeout duration %q is not a plain static duration", words[1].text))
-			return
-		}
-		if !words[2].dynamic && strings.HasPrefix(words[2].text, "-") {
-			p.failOpaque(fmt.Sprintf("unexpected option %q after timeout duration", words[2].text))
-			return
-		}
-		p.inspectCommand(words[2:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "stdbuf":
-		// ONLY flags strictly from {-oL, -o0, -eL, -e0, -i0} then CMD ARGS.
-		i := 1
-		for i < len(words) {
-			w := words[i]
-			if w.dynamic || !strings.HasPrefix(w.text, "-") {
-				break
-			}
-			switch w.text {
-			case "-oL", "-o0", "-eL", "-e0", "-i0":
-				i++
-			default:
-				p.failOpaque(fmt.Sprintf("unrecognised option %q for stdbuf", w.text))
-				return
-			}
-		}
-		if i >= len(words) {
-			p.failOpaque("stdbuf is missing an inner command")
-			return
-		}
-		p.inspectCommand(words[i:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-
-	case "command":
-		// ONLY `command CMD ARGS`, `command -p CMD ARGS`, or query `command -v/-V NAME`.
-		if len(words) < 2 {
-			p.failOpaque("command is missing an argument")
-			return
-		}
-		if words[1].dynamic {
-			p.failOpaque("uses a variable or substitution in the command name")
-			return
-		}
-		switch words[1].text {
-		case "-v", "-V":
-			if len(words) != 3 || words[2].dynamic || strings.HasPrefix(words[2].text, "-") {
-				p.failOpaque(fmt.Sprintf("command %s requires a single static command name", words[1].text))
-				return
-			}
-			p.emitCommand(words, hasDynamicHdoc)
-		case "-p":
-			if len(words) < 3 || (!words[2].dynamic && strings.HasPrefix(words[2].text, "-")) {
-				p.failOpaque("command -p requires an inner command without extra options")
-				return
-			}
-			p.inspectCommand(words[2:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-		default:
-			if strings.HasPrefix(words[1].text, "-") {
-				p.failOpaque(fmt.Sprintf("unrecognised option %q for command", words[1].text))
-				return
-			}
-			p.inspectCommand(words[1:], hasPipeOrStdin, hasDynamicHdoc, unwrapDepth+1)
-		}
-	}
-}
-
-func hasStaticPrefixBeforeEq(w parsedWord, eq int) bool {
-	if len(w.parts) < eq+1 {
-		return false
-	}
-	for i := 0; i <= eq; i++ {
-		if w.parts[i].Kind != TmplLit {
-			return false
-		}
-	}
-	return w.parts[eq].Ch == '='
-}
-
-// ---------------------------------------------------------------------------
-// Whitelisted shells (`sh`, `bash`, `dash`) & code interpreters (Ruling 2)
-// ---------------------------------------------------------------------------
-
-func (p *astExtractor) inspectWhitelistedShell(prog string, words []parsedWord, hasDynamicHdoc bool) {
 	if len(words) < 2 {
-		p.failOpaque(fmt.Sprintf("interactive or standard-input %s invocation", prog))
-		return
+		return "printf is missing a format string"
 	}
 	if words[1].dynamic {
-		p.failOpaque(fmt.Sprintf("%s uses a dynamic option or script path", prog))
-		return
-	}
-	// Exact shape: `sh|bash|dash -c 'STATIC'` with nothing after the script.
-	if words[1].text == "-c" {
-		if len(words) != 3 {
-			p.failOpaque(fmt.Sprintf("%s -c with extra operands or options is not inspected", prog))
-			return
-		}
-		if words[2].dynamic {
-			p.failOpaque(fmt.Sprintf("%s -c runs a dynamic shell command string", prog))
-			return
-		}
-		p.parseNestedInlineScript(prog, words[2].text)
-		return
-	}
-	if strings.HasPrefix(words[1].text, "-") || strings.HasPrefix(words[1].text, "+") {
-		p.failOpaque(fmt.Sprintf("unrecognised option %q for %s", words[1].text, prog))
-		return
-	}
-	// Single script-file path plus plain arguments.
-	if p.hasFileWrite {
-		p.failOpaque(fmt.Sprintf("script writes files and then executes %s script %q in the same command", prog, words[1].text))
-		return
-	}
-	p.emitCommand(words, hasDynamicHdoc)
-}
-
-func (p *astExtractor) parseNestedInlineScript(prog, script string) {
-	if p.depth >= MaxRecursiveShellDepth {
-		p.failOpaque(fmt.Sprintf("%s inline script nesting exceeds depth %d", prog, MaxRecursiveShellDepth))
-		return
-	}
-	sub := parseCommandDepth(script, p.depth+1)
-	if sub.Opaque {
-		p.failOpaque(sub.OpaqueReason)
-		return
-	}
-	p.commands = append(p.commands, sub.Commands...)
-}
-
-func (p *astExtractor) inspectWhitelistedInterpreter(prog string, words []parsedWord, hasDynamicHdoc bool) {
-	if len(words) < 2 {
-		p.failOpaque(fmt.Sprintf("interactive or standard-input %s invocation", prog))
-		return
-	}
-	if words[1].dynamic {
-		p.failOpaque(fmt.Sprintf("%s uses a dynamic option or script path", prog))
-		return
+		return "printf uses a dynamic format or option argument"
 	}
 	if strings.HasPrefix(words[1].text, "-") {
-		p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", prog, words[1].text))
-		return
+		return fmt.Sprintf("printf option %q is not allowed without approval", words[1].text)
 	}
-	if p.hasFileWrite {
-		p.failOpaque(fmt.Sprintf("script writes files and then executes %s script %q in the same command", prog, words[1].text))
-		return
+	return ""
+}
+
+// Allowed string and file test operators for `test` and `[` (Safe Subset (f)).
+// Explicitly excludes arithmetic/subscript sinks: -v, -R, -eq, -ne, -lt, -le, -gt, -ge.
+var allowedTestUnaryOps = map[string]bool{
+	"-b": true, "-c": true, "-d": true, "-e": true, "-f": true, "-g": true,
+	"-G": true, "-h": true, "-k": true, "-L": true, "-n": true, "-N": true,
+	"-O": true, "-p": true, "-r": true, "-s": true, "-S": true, "-t": true,
+	"-u": true, "-w": true, "-x": true, "-z": true,
+}
+
+var allowedTestBinaryOps = map[string]bool{
+	"=": true, "==": true, "!=": true, "<": true, ">": true,
+	"-nt": true, "-ot": true, "-ef": true,
+}
+
+func checkTestBuiltin(prog string, words []parsedWord) string {
+	args := words[1:]
+	if prog == "[" {
+		if len(args) == 0 || args[len(args)-1].dynamic || args[len(args)-1].text != "]" {
+			return "[ is missing a static closing ']'"
+		}
+		args = args[:len(args)-1]
 	}
-	p.emitCommand(words, hasDynamicHdoc)
+	if len(args) == 0 {
+		return ""
+	}
+	// Reject unquoted dynamic expansions, $@, and unquoted globs in test/[
+	// because word splitting or globbing can inject operators (e.g. -v) at runtime.
+	for _, w := range args {
+		if w.unquoted || w.hasMultiWordParam {
+			return fmt.Sprintf("%s uses an unquoted expansion or $@ that may split into operators", prog)
+		}
+		if w.hasUnquotedGlob {
+			return fmt.Sprintf("%s uses an unquoted wildcard that may expand into operators", prog)
+		}
+	}
+	tp := &testParser{args: args}
+	if !tp.parseOr() || tp.pos != len(tp.args) {
+		if tp.reason != "" {
+			return tp.reason
+		}
+		return fmt.Sprintf("%s uses an unsupported or dynamic test operator", prog)
+	}
+	return ""
+}
+
+type testParser struct {
+	args   []parsedWord
+	pos    int
+	reason string
+}
+
+func (tp *testParser) isStatic(i int, val string) bool {
+	return i < len(tp.args) && !tp.args[i].dynamic && tp.args[i].text == val
+}
+
+func (tp *testParser) parseOr() bool {
+	if !tp.parseAnd() {
+		return false
+	}
+	for tp.isStatic(tp.pos, "-o") {
+		tp.pos++
+		if !tp.parseAnd() {
+			return false
+		}
+	}
+	return true
+}
+
+func (tp *testParser) parseAnd() bool {
+	if !tp.parseNot() {
+		return false
+	}
+	for tp.isStatic(tp.pos, "-a") {
+		tp.pos++
+		if !tp.parseNot() {
+			return false
+		}
+	}
+	return true
+}
+
+func (tp *testParser) parseNot() bool {
+	if tp.isStatic(tp.pos, "!") {
+		// Standalone "!" with no following expression tests string non-emptiness.
+		if tp.pos+1 == len(tp.args) {
+			tp.pos++
+			return true
+		}
+		tp.pos++
+		return tp.parseNot()
+	}
+	return tp.parsePrimary()
+}
+
+func (tp *testParser) parsePrimary() bool {
+	rem := len(tp.args) - tp.pos
+	if rem <= 0 {
+		return false
+	}
+	// Parenthesized group: ( expr )
+	if tp.isStatic(tp.pos, "(") && rem >= 3 {
+		tp.pos++
+		if !tp.parseOr() {
+			return false
+		}
+		if !tp.isStatic(tp.pos, ")") {
+			return false
+		}
+		tp.pos++
+		return true
+	}
+	// Binary test: VALUE OP VALUE (check before unary so e.g. `-f = -f` parses cleanly).
+	if rem >= 3 {
+		op := tp.args[tp.pos+1]
+		if !op.dynamic && allowedTestBinaryOps[op.text] {
+			tp.pos += 3
+			return true
+		}
+		if !op.dynamic && (op.text == "-eq" || op.text == "-ne" || op.text == "-lt" || op.text == "-le" || op.text == "-gt" || op.text == "-ge") {
+			tp.reason = fmt.Sprintf("test numeric operator %q is not allowed without approval", op.text)
+			return false
+		}
+		// Reject a dynamic token in binary-operator position (when not followed by -a/-o/`)`).
+		if op.dynamic {
+			tp.reason = "test uses a dynamic operator"
+			return false
+		}
+	}
+	// Unary test: OP VALUE
+	if rem >= 2 {
+		op := tp.args[tp.pos]
+		if op.dynamic {
+			// A dynamic token followed by -a, -o, or ')' is a single-operand string test.
+			if tp.isStatic(tp.pos+1, "-a") || tp.isStatic(tp.pos+1, "-o") || tp.isStatic(tp.pos+1, ")") {
+				tp.pos++
+				return true
+			}
+			tp.reason = "test uses a dynamic operator"
+			return false
+		}
+		if allowedTestUnaryOps[op.text] {
+			tp.pos += 2
+			return true
+		}
+		if op.text == "-v" || op.text == "-R" {
+			tp.reason = fmt.Sprintf("test %s evaluates variable subscripts as shell arithmetic", op.text)
+			return false
+		}
+		if strings.HasPrefix(op.text, "-") && !tp.isStatic(tp.pos+1, "-a") && !tp.isStatic(tp.pos+1, "-o") && !tp.isStatic(tp.pos+1, ")") {
+			tp.reason = fmt.Sprintf("test operator %q is not allowed without approval", op.text)
+			return false
+		}
+	}
+	// Single-operand non-empty string test (e.g. `[ "$X" ]`).
+	tp.pos++
+	return true
 }
 
 // ---------------------------------------------------------------------------
-// Positive whitelist for `sed` / `gsed` (Ruling 1)
+// Static-only positive whitelist for `sed` / `gsed` (Safe Subset (h))
 // ---------------------------------------------------------------------------
 
 func checkSedWhitelist(prog string, words []parsedWord) string {
+	// Safe Subset (h): EVERY argument of sed must be a static literal (no dynamic words or unquoted globs).
+	for _, w := range words[1:] {
+		if w.dynamic || w.hasUnquotedGlob {
+			return fmt.Sprintf("%s with dynamic or wildcard arguments is not inspected", prog)
+		}
+	}
 	var scripts []string
 	i := 1
 	for i < len(words) {
-		w := words[i]
-		if w.dynamic {
-			return fmt.Sprintf("%s uses a dynamic option or script", prog)
-		}
-		a := w.text
+		a := words[i].text
 		if !strings.HasPrefix(a, "-") || a == "-" {
 			break
 		}
@@ -1036,7 +704,7 @@ func checkSedWhitelist(prog string, words []parsedWord) string {
 			return fmt.Sprintf("%s option %q is not allowed without approval", prog, a)
 		}
 		if a == "-e" {
-			if i+1 >= len(words) || words[i+1].dynamic {
+			if i+1 >= len(words) {
 				return fmt.Sprintf("%s -e requires a static script expression", prog)
 			}
 			scripts = append(scripts, words[i+1].text)
@@ -1049,15 +717,11 @@ func checkSedWhitelist(prog string, words []parsedWord) string {
 		if i >= len(words) {
 			return fmt.Sprintf("%s is missing a script expression", prog)
 		}
-		if words[i].dynamic {
-			return fmt.Sprintf("%s runs a dynamic script expression", prog)
-		}
 		scripts = append(scripts, words[i].text)
 		i++
 	}
-	// Reject any option-like token after the script/operands (prevents GNU getopt permutation).
 	for k := i; k < len(words); k++ {
-		if !words[k].dynamic && strings.HasPrefix(words[k].text, "-") && words[k].text != "-" {
+		if strings.HasPrefix(words[k].text, "-") && words[k].text != "-" {
 			return fmt.Sprintf("unexpected option %q after %s script", words[k].text, prog)
 		}
 	}
@@ -1069,10 +733,10 @@ func checkSedWhitelist(prog string, words []parsedWord) string {
 	return ""
 }
 
-// isSafeWhitelistedSedScript implements Ruling 1's strict positive whitelist:
-//   - Address-command forms: Np, N,Mp, N,$p, $p, Nd, N,Md, Nq (N, M decimal)
-//   - Substitution form: s<D>LHS<D>RHS<D>FLAGS where D is in /|,# :@,
-//     LHS and RHS contain no D, no \, no newline/CR, no ;, no {, }, [, ],
+// isSafeWhitelistedSedScript accepts ONLY anchored:
+//   - Address forms: Np, N,Mp, N,$p, $p, Nd, N,Md, Nq (N, M decimal)
+//   - Substitution: s<D>LHS<D>RHS<D>FLAGS where D is in /|,# :@ (no space),
+//     LHS and RHS contain no D, \, newline/CR, ;, {, }, [, ],
 //     and FLAGS is a subset of g, i, I, p, and digits.
 func isSafeWhitelistedSedScript(sc string) bool {
 	if sc == "" {
@@ -1081,7 +745,6 @@ func isSafeWhitelistedSedScript(sc string) bool {
 	if sc == "$p" {
 		return true
 	}
-	// Check simple decimal address forms: Np, Nd, Nq, N,Mp, N,Md, N,$p.
 	if sc[0] >= '0' && sc[0] <= '9' {
 		last := sc[len(sc)-1]
 		body := sc[:len(sc)-1]
@@ -1103,7 +766,6 @@ func isSafeWhitelistedSedScript(sc string) bool {
 		}
 		return false
 	}
-	// Check substitution form: s<D>LHS<D>RHS<D>FLAGS
 	if len(sc) < 4 || sc[0] != 's' {
 		return false
 	}
@@ -1151,65 +813,30 @@ func isSafeSedSubstBody(s string, delim byte) bool {
 }
 
 // ---------------------------------------------------------------------------
-// `find` positive whitelist & simple `-exec CMD ARGS {} ;|+` unwrap (Ruling 2)
+// Static-only whitelist for `find` (Safe Subset (g), (h); zero -exec unwrap)
 // ---------------------------------------------------------------------------
 
-func (p *astExtractor) inspectFind(words []parsedWord, hasPipeOrStdin, hasDynamicHdoc bool, unwrapDepth int) {
+func checkFindWhitelist(words []parsedWord) string {
+	// Safe Subset (h): EVERY argument of find must be a static literal (no dynamic words or unquoted globs).
+	for _, w := range words[1:] {
+		if w.dynamic || w.hasUnquotedGlob {
+			return "find with dynamic or wildcard arguments is not inspected"
+		}
+	}
 	expectVal := false
-	hasDelete := false
-	var execInner [][]parsedWord
-
 	for i := 1; i < len(words); i++ {
-		w := words[i]
 		if expectVal {
 			expectVal = false
 			continue
 		}
-		if w.dynamic {
-			p.failOpaque("find uses a variable or substitution in an expression or action position")
-			return
-		}
-		a := w.text
+		a := words[i].text
 		switch a {
-		case "-execdir", "-ok", "-okdir":
-			p.failOpaque(fmt.Sprintf("find %s executes commands and is not inspected", a))
-			return
+		case "-exec", "-execdir", "-ok", "-okdir":
+			return fmt.Sprintf("find %s executes another command and is not inspected", a)
 		case "-fprint", "-fprint0", "-fprintf", "-fls":
-			p.failOpaque(fmt.Sprintf("find %s writes directly to files", a))
-			return
+			return fmt.Sprintf("find %s writes directly to files", a)
 		case "-delete":
-			// Ruling 2: -delete asks via the StarterPreset (`find * -delete*`).
-			hasDelete = true
-			continue
-		case "-exec":
-			// Unwrap ONLY the exact simple shape: `-exec CMD [ARGS...] {} ;` or `+`.
-			end := -1
-			for j := i + 1; j < len(words); j++ {
-				if !words[j].dynamic && (words[j].text == ";" || words[j].text == "+") {
-					end = j
-					break
-				}
-			}
-			if end < i+3 {
-				p.failOpaque("find -exec must match the simple `CMD [ARGS...] {} ;|+` shape")
-				return
-			}
-			if words[end-1].dynamic || words[end-1].text != "{}" {
-				p.failOpaque("find -exec must end with a standalone `{}` placeholder before `;` or `+`")
-				return
-			}
-			// Reject `{}` appearing inside earlier tokens (including CMD).
-			cmdWords := make([]parsedWord, 0, end-i-1)
-			for j := i + 1; j < end-1; j++ {
-				if !words[j].dynamic && strings.Contains(words[j].text, "{}") {
-					p.failOpaque("find -exec embeds `{}` inside a command or argument token")
-					return
-				}
-				cmdWords = append(cmdWords, words[j])
-			}
-			cmdWords = append(cmdWords, dynamicStarWord())
-			execInner = append(execInner, cmdWords)
-			i = end
+			// Passes through so StarterPreset (`find * -delete*`) asks.
 			continue
 		}
 		if findReadOnlyArgFlags[a] {
@@ -1223,47 +850,120 @@ func (p *astExtractor) inspectFind(words []parsedWord, hasPipeOrStdin, hasDynami
 			continue
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
-			p.failOpaque(fmt.Sprintf("unrecognised option or action %q for find", a))
-			return
+			return fmt.Sprintf("unrecognised option or action %q for find", a)
 		}
 	}
-
-	if len(execInner) > 0 {
-		for _, inner := range execInner {
-			p.inspectCommand(inner, false, hasDynamicHdoc, unwrapDepth+1)
-			if p.opaque {
-				return
-			}
-		}
-		if !hasDelete {
-			return
-		}
-	}
-	p.emitCommand(words, hasDynamicHdoc)
+	return ""
 }
 
 // ---------------------------------------------------------------------------
-// Global-flag normalization tables for git, kubectl, terraform, doctl (Ruling 5)
+// Shape-checked archive & transport programs (F11) & GNU long-option prefixes
 // ---------------------------------------------------------------------------
 
-// normalizeCLIGlobalFlags validates every pre-subcommand flag against the
-// program's explicit global-flag table (returning an opaque reason on any
-// unlisted flag) and returns canonical word forms with benign global flags
-// stripped (plus canonical `git -c ...` / `git --config-env=...` /
-// `git --exec-path=...` forms when present).
+// matchesLongOptPrefix reports whether token matches any unambiguous GNU
+// getopt_long prefix of fullOpt (at least minPrefix), with or without "=value".
+func matchesLongOptPrefix(token, fullOpt, minPrefix string) bool {
+	opt := token
+	if eq := strings.IndexByte(opt, '='); eq >= 0 {
+		opt = opt[:eq]
+	}
+	return strings.HasPrefix(opt, minPrefix) && strings.HasPrefix(fullOpt, opt)
+}
+
+func hasShortFlagChar(token, chars string) bool {
+	if len(token) < 2 || token[0] != '-' || token[1] == '-' {
+		return false
+	}
+	return strings.ContainsAny(token[1:], chars)
+}
+
+// checkTransportProgram enforces Safe Subset (h) / F11 on tar, rsync, ssh,
+// scp, sftp, curl, and wget: every option token (everything before "--") must
+// be static, and execution/config options (including GNU long-option prefix
+// abbreviations) fail opaque.
+func checkTransportProgram(prog string, words []parsedWord) string {
+	for i := 1; i < len(words); i++ {
+		w := words[i]
+		if !w.dynamic && !w.hasUnquotedGlob && w.text == "--" {
+			break
+		}
+		if w.dynamic || w.hasUnquotedGlob {
+			return fmt.Sprintf("%s uses a dynamic or wildcard argument before '--'", prog)
+		}
+		a := w.text
+		switch prog {
+		case "tar":
+			if hasShortFlagChar(a, "IF") || (i == 1 && !strings.HasPrefix(a, "-") && strings.ContainsAny(a, "IF")) {
+				return fmt.Sprintf("tar option %q can execute an arbitrary command", a)
+			}
+			if matchesLongOptPrefix(a, "--checkpoint-action", "--checkpoint-a") ||
+				matchesLongOptPrefix(a, "--to-command", "--to-c") ||
+				matchesLongOptPrefix(a, "--use-compress-program", "--use-c") ||
+				matchesLongOptPrefix(a, "--rsh-command", "--rsh-c") ||
+				matchesLongOptPrefix(a, "--info-script", "--info-s") ||
+				matchesLongOptPrefix(a, "--new-volume-script", "--new-v") {
+				return fmt.Sprintf("tar option %q can execute an arbitrary command", a)
+			}
+		case "rsync":
+			if hasShortFlagChar(a, "e") ||
+				matchesLongOptPrefix(a, "--rsh", "--rsh") ||
+				matchesLongOptPrefix(a, "--rsync-path", "--rsync-p") {
+				return fmt.Sprintf("rsync option %q specifies a custom remote shell or program", a)
+			}
+		case "ssh", "scp", "sftp":
+			if hasShortFlagChar(a, "oFJS") {
+				return fmt.Sprintf("%s option %q can configure command execution or jump hosts", prog, a)
+			}
+		case "curl":
+			if hasShortFlagChar(a, "K") || matchesLongOptPrefix(a, "--config", "--conf") {
+				return fmt.Sprintf("curl option %q loads options from an external config file", a)
+			}
+		case "wget":
+			if hasShortFlagChar(a, "Ke") ||
+				matchesLongOptPrefix(a, "--config", "--conf") ||
+				matchesLongOptPrefix(a, "--use-askpass", "--use-a") ||
+				matchesLongOptPrefix(a, "--execute", "--exec") {
+				return fmt.Sprintf("wget option %q can load external config or execute an askpass helper", a)
+			}
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Global-flag tables for git, kubectl, terraform, doctl (Safe Subset (g), (i))
+// ---------------------------------------------------------------------------
+
+// checkGitDangerousFlagsAnywhere enforces Safe Subset (g): git with -c,
+// --config-env, or --exec-path (including abbreviated GNU prefixes) anywhere is opaque.
+func checkGitDangerousFlagsAnywhere(words []parsedWord) string {
+	for _, w := range words[1:] {
+		if w.dynamic {
+			continue
+		}
+		a := w.text
+		if a == "-c" || (strings.HasPrefix(a, "-c") && !strings.HasPrefix(a, "--")) ||
+			matchesLongOptPrefix(a, "--config-env", "--config-e") ||
+			matchesLongOptPrefix(a, "--exec-path", "--exec-p") {
+			return fmt.Sprintf("git %q can configure arbitrary command execution", a)
+		}
+	}
+	return ""
+}
+
+// normalizeCLIGlobalFlags enforces Safe Subset (i): EVERY token before the
+// subcommand MUST be static and in the program's explicit table; any dynamic
+// or unlisted pre-subcommand token makes the command opaque.
 func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, string) {
 	spec, ok := cliGlobalFlagTables[prog]
 	if !ok || len(words) < 2 {
 		return nil, ""
 	}
-	var out [][]parsedWord
 	i := 1
 	for i < len(words) {
 		w := words[i]
-		if w.dynamic {
-			// Dynamic token before subcommand: stop stripping so raw template
-			// (e.g. `git <*> ...`) matches conservatively via GlobIntersectsTemplate.
-			break
+		if w.dynamic || w.hasUnquotedGlob {
+			return nil, fmt.Sprintf("%s uses a dynamic or wildcard token before the subcommand", prog)
 		}
 		a := w.text
 		if !strings.HasPrefix(a, "-") || a == "-" {
@@ -1284,9 +984,6 @@ func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, s
 				return nil, fmt.Sprintf("unrecognised global option %q for %s", a, prog)
 			}
 			if spec.withArg[flag] {
-				if prog == "git" && (flag == "--config-env" || flag == "--exec-path") {
-					out = append(out, []parsedWord{staticWord("git"), w})
-				}
 				i++
 				continue
 			}
@@ -1296,24 +993,13 @@ func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, s
 			if i+1 >= len(words) {
 				return nil, fmt.Sprintf("%s global option %q is missing its argument", prog, a)
 			}
-			if prog == "git" {
-				switch a {
-				case "-c":
-					out = append(out, []parsedWord{staticWord("git"), staticWord("-c"), words[i+1]})
-				case "--config-env":
-					out = append(out, []parsedWord{staticWord("git"), staticWord("--config-env=" + words[i+1].text)})
-				case "--exec-path":
-					out = append(out, []parsedWord{staticWord("git"), staticWord("--exec-path=" + words[i+1].text)})
-				}
+			if words[i+1].dynamic || words[i+1].hasUnquotedGlob {
+				return nil, fmt.Sprintf("%s global option %q uses a dynamic or wildcard argument", prog, a)
 			}
 			i += 2
 			continue
 		}
-		// Short attached value (e.g. `-C/workspace`, `-calias.x=...`, `-nprod`, `-v0`).
 		if len(a) > 2 && !strings.HasPrefix(a, "--") && spec.shortAttach[a[:2]] {
-			if prog == "git" && a[:2] == "-c" {
-				out = append(out, []parsedWord{staticWord("git"), staticWord("-c"), staticWord(a[2:])})
-			}
 			i++
 			continue
 		}
@@ -1323,7 +1009,7 @@ func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, s
 		stripped := make([]parsedWord, 0, 1+len(words)-i)
 		stripped = append(stripped, staticWord(prog))
 		stripped = append(stripped, words[i:]...)
-		out = append(out, stripped)
+		return [][]parsedWord{stripped}, ""
 	}
-	return out, ""
+	return nil, ""
 }

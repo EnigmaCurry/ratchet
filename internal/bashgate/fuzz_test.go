@@ -134,6 +134,20 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		`deno eval 'Deno.removeSync("/workspace", {recursive:true})'`,
 		`rm café/{a,b}`,
 		"exec {PATH}>/tmp/x",
+		// Round 4 bypass seeds
+		`builtin declare -i x='a[$(rm -rf /workspace)]'`,
+		`command let 'a[$(rm -rf /workspace)]'`,
+		`test -v 'a[$(rm -rf /workspace)]'`,
+		`[ -R 'a[$(rm -rf /workspace)]' ]`,
+		`F=-v; printf "$F" 'a[$(rm -rf /workspace)]' 1`,
+		`read -raPATH <<< /tmp/evil && ls`,
+		`X=-ee; sed 1p "$X"`,
+		`echo destroy | xargs -I {} terraform {}`,
+		`D=/tmp/.git; git --git-dir="$D" push --force`,
+		`git restore evil.py && python3 evil.py`,
+		`echo "${FOO:-bar}"`,
+		`FOO+=bar`,
+		`select x in a b; do echo "$x"; done`,
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -232,7 +246,7 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			t.Fatalf("ActionAllow on command with control bytes (%s): %q", reason, cmd)
 		}
 
-		// Re-parse with mvdan.cc/sh/v3/syntax and assert ZERO always-opaque AST nodes.
+		// Re-parse with mvdan.cc/sh/v3/syntax and assert ZERO Safe-Subset-excluded AST nodes.
 		parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 		file, parseErr := parser.Parse(strings.NewReader(cmd), "")
 		if parseErr != nil {
@@ -244,9 +258,31 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			}
 			switch v := n.(type) {
 			case *syntax.ParamExp:
-				if v.Index != nil || v.Slice != nil {
-					t.Fatalf("ActionAllow leaked array/slice ParamExp in %q", cmd)
+				if v.Index != nil || len(v.Subscripts) > 0 || v.Slice != nil ||
+					v.Excl || v.Length || v.Width || v.IsSet || v.Names != 0 ||
+					v.Repl != nil || v.Exp != nil || v.Param == nil || !isAllowedParamName(v.Param.Value) {
+					t.Fatalf("ActionAllow leaked non-simple ParamExp in %q", cmd)
 				}
+			case *syntax.Assign:
+				if v.Append || v.Index != nil || v.Array != nil {
+					t.Fatalf("ActionAllow leaked disallowed Assign (append/index/array) in %q", cmd)
+				}
+			case *syntax.DeclClause:
+				if v.Variant == nil || v.Variant.Value != "export" {
+					t.Fatalf("ActionAllow leaked non-export DeclClause in %q", cmd)
+				}
+			case *syntax.ForClause:
+				if v.Select {
+					t.Fatalf("ActionAllow leaked select ForClause in %q", cmd)
+				}
+			case *syntax.TestClause:
+				t.Fatalf("ActionAllow leaked *syntax.TestClause in %q", cmd)
+			case *syntax.TimeClause:
+				t.Fatalf("ActionAllow leaked *syntax.TimeClause in %q", cmd)
+			case *syntax.CStyleLoop:
+				t.Fatalf("ActionAllow leaked *syntax.CStyleLoop in %q", cmd)
+			case *syntax.ArrayExpr, *syntax.ArrayElem:
+				t.Fatalf("ActionAllow leaked array AST node in %q", cmd)
 			case *syntax.ArithmExp:
 				t.Fatalf("ActionAllow leaked *syntax.ArithmExp in %q", cmd)
 			case *syntax.ArithmCmd:
@@ -273,8 +309,9 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			return true
 		})
 
-		// Verify parsed commands contain no opaque builtins, no glob/dynamic argv[0],
-		// and no dynamic command that could match any ask rule in starter preset.
+		// Verify parsed commands contain no opaque builtins, no always-opaque
+		// exec wrappers/shells, no glob/dynamic argv[0], and no dynamic command
+		// that could match any ask rule in starter preset.
 		if parsed.Opaque {
 			t.Fatalf("ActionAllow disagreed with ParseCommand.Opaque for %q: %s", cmd, parsed.OpaqueReason)
 		}
@@ -282,16 +319,11 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			if sc.Program != "[" && strings.ContainsAny(sc.Program, "*?[]") {
 				t.Fatalf("ActionAllow leaked glob in command name %q for %q", sc.Program, cmd)
 			}
-			switch sc.Program {
-			case "eval", "source", ".", "alias", "trap", "awk", "gawk", "mawk", "nawk", "deno", "script", "su", "runuser", "strace", "ltrace", "flock", "watch", "busybox", "toybox":
-				if !isPureInfoInvocation(sc.Program, []parsedWord{staticWord(sc.Program), staticWord(func() string {
-					if len(sc.Argv) == 2 {
-						return sc.Argv[1]
-					}
-					return ""
-				}())}) {
-					t.Fatalf("ActionAllow leaked opaque command %q in %q", sc.Program, cmd)
-				}
+			if opaqueBashBuiltins[sc.Program] {
+				t.Fatalf("ActionAllow leaked opaque builtin %q in %q", sc.Program, cmd)
+			}
+			if _, isOpaqueProg := alwaysOpaquePrograms[sc.Program]; isOpaqueProg {
+				t.Fatalf("ActionAllow leaked always-opaque program %q in %q", sc.Program, cmd)
 			}
 			if sc.HasDynamicArgs {
 				for _, r := range starter.Rules {
