@@ -165,6 +165,7 @@ ask_secret() {
 
 # Server discovery state populated by probe_server
 SERVER_REACHABLE=0
+SERVER_PROBE_TARGET=""
 SERVER_HAS_TRAEFIK=0
 SERVER_HAS_OAUTH2_PROXY=0
 SERVER_HAS_BIFROST=0
@@ -177,23 +178,34 @@ probe_server() {
     command -v docker >/dev/null 2>&1 || return 0
     [[ "${RATCHET_SKIP_PROBE:-0}" == "1" ]] && return 0
 
-    local -a dargs=()
-    if [[ -n "$ctx" && "$ctx" != "default" ]]; then
-        dargs+=(--context "$ctx")
+    local docker_host="${DOCKER_HOST:-${RATCHET_DOCKER_HOST:-}}"
+    if [[ -z "$docker_host" ]]; then
+        docker_host="$(dotenv_get "$ENV_FILE" "RATCHET_DOCKER_HOST")"
+    fi
+
+    local -a dcmd=(docker)
+    if [[ -n "$docker_host" ]]; then
+        dcmd=(env "DOCKER_HOST=$docker_host" docker)
+        SERVER_PROBE_TARGET="$docker_host"
+    else
+        SERVER_PROBE_TARGET="context ${ctx}"
+        if [[ -n "$ctx" && "$ctx" != "default" ]]; then
+            dcmd+=(--context "$ctx")
+        fi
     fi
 
     local ids
-    if ! ids="$(docker "${dargs[@]}" ps -a -q 2>/dev/null)"; then
+    if ! ids="$("${dcmd[@]}" ps -a -q 2>/dev/null)"; then
         return 0
     fi
     SERVER_REACHABLE=1
     [[ -n "$ids" ]] || return 0
 
     if ! command -v jq >/dev/null 2>&1; then
-        if [[ -n "$(docker "${dargs[@]}" ps -a -q --filter label=com.docker.compose.service=oauth2-proxy 2>/dev/null)" ]]; then
+        if [[ -n "$("${dcmd[@]}" ps -a -q --filter label=com.docker.compose.service=oauth2-proxy 2>/dev/null)" ]]; then
             SERVER_HAS_OAUTH2_PROXY=1
         fi
-        if [[ -n "$(docker "${dargs[@]}" ps -a -q --filter label=com.docker.compose.service=traefik 2>/dev/null)" ]]; then
+        if [[ -n "$("${dcmd[@]}" ps -a -q --filter label=com.docker.compose.service=traefik 2>/dev/null)" ]]; then
             SERVER_HAS_TRAEFIK=1
         fi
         return 0
@@ -201,7 +213,7 @@ probe_server() {
 
     local inspect_json
     # shellcheck disable=SC2086
-    inspect_json="$(docker "${dargs[@]}" inspect $ids 2>/dev/null || true)"
+    inspect_json="$("${dcmd[@]}" inspect $ids 2>/dev/null || true)"
     [[ -n "$inspect_json" ]] || return 0
 
     if jq -e '.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "traefik")' >/dev/null 2>&1 <<<"$inspect_json"; then
@@ -252,6 +264,10 @@ FRESH_ENV=0
 if [[ ! -f "$ENV_FILE" ]]; then
     cp "$DIST_FILE" "$ENV_FILE"
     FRESH_ENV=1
+    # .env.example keeps local-dev defaults (dev/selfsigned) for `just config-dist` + `just run`.
+    # A fresh .env initialized by `just config` defaults to production values (fido/acme-alpn).
+    dotenv_set "$ENV_FILE" "RATCHET_AUTH_MODE" "fido"
+    dotenv_set "$ENV_FILE" "RATCHET_TLS_MODE" "acme-alpn"
 fi
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 
@@ -293,19 +309,31 @@ if [[ "$RUNTIME" != "podman" ]]; then
     probe_server "$CFG_CTX"
     if [[ "$SERVER_REACHABLE" -eq 1 ]]; then
         if [[ "$SERVER_HAS_TRAEFIK" -eq 1 ]]; then
-            printf '  ✓ Detected d.rymcg.tech Traefik (host network) on context %s\n' "$CFG_CTX"
+            printf '  ✓ Detected d.rymcg.tech Traefik (host network) on %s\n' "$SERVER_PROBE_TARGET"
         else
-            printf '  ! Warning: Traefik container not found on context %s\n' "$CFG_CTX"
+            printf '  ! Warning: Traefik container not found on %s\n' "$SERVER_PROBE_TARGET"
         fi
         if [[ "$SERVER_HAS_BIFROST" -eq 1 ]]; then
-            printf '  ✓ Detected Bifrost on context %s (network=%s — http://bifrost:8080/v1 auto-linked on install)\n' "$CFG_CTX" "${SERVER_BIFROST_NET:-bifrost_default}"
+            printf '  ✓ Detected Bifrost on %s (network=%s — http://bifrost:8080/v1 auto-linked on install)\n' "$SERVER_PROBE_TARGET" "${SERVER_BIFROST_NET:-bifrost_default}"
         fi
     fi
 fi
 
+if [[ "$RUNTIME" == "podman" ]]; then
+    AUTH_PROMPT="Auth mode? (fido = WebAuthn passkeys | dev = no passkey; dev is only sensible on loopback)"
+else
+    AUTH_PROMPT="Auth mode? (fido = WebAuthn passkeys [recommended for Docker Compose]; dev is local/Podman only)"
+fi
 ask_var "RATCHET_AUTH_MODE" \
-    "Auth mode? (fido = WebAuthn passkeys | dev = no passkey; dev is only sensible on loopback)" \
+    "$AUTH_PROMPT" \
     "fido"
+CHOSEN_AUTH="$(dotenv_get "$ENV_FILE" "RATCHET_AUTH_MODE")"
+if [[ "$RUNTIME" != "podman" && "${CHOSEN_AUTH,,}" == "dev" ]]; then
+    printf '  ! Warning: RATCHET_AUTH_MODE=dev is not supported in Docker Compose deployments\n' >&2
+    printf '    (deploy/docker-compose.yml intentionally omits RATCHET_DEV_USER). Leaving\n' >&2
+    printf '    RATCHET_AUTH_MODE=dev untouched in %s; switch to fido before '\''just install'\''\n' "$ENV_FILE" >&2
+    printf '    (or use '\''just run'\'' / '\''just podman-dev'\'' for local dev).\n' >&2
+fi
 
 DEFAULT_TRAEFIK_HOST="ratchet.d.rymcg.tech"
 if [[ -n "$SERVER_ROOT_DOMAIN" ]]; then

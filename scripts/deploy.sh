@@ -285,6 +285,20 @@ PROJECT="${RATCHET_PROJECT_NAME:-ratchet}"
 SANDBOX_IMG="${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
 TRAEFIK_HOST="${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}"
 
+AUTH_MODE_LC="${RATCHET_AUTH_MODE:-fido}"
+if [[ "${AUTH_MODE_LC,,}" == "dev" ]]; then
+    case "$ACTION" in
+        install|reinstall|start|restart)
+            echo "Error: RATCHET_AUTH_MODE=dev is not supported for Docker Compose deployments (deploy/docker-compose.yml intentionally omits RATCHET_DEV_USER so dev auth cannot be exposed behind Traefik)." >&2
+            echo "       Set RATCHET_AUTH_MODE=fido in ${ENV_FILE} (or use 'just run' / 'just podman-dev' for local dev)." >&2
+            exit 1
+            ;;
+        config-render)
+            echo "Warning: RATCHET_AUTH_MODE=dev is not supported for Docker Compose deployments; 'just install' will refuse until RATCHET_AUTH_MODE=fido (or proxy) is set in ${ENV_FILE}." >&2
+            ;;
+    esac
+fi
+
 DOCKER_ARGS=()
 if [[ -n "${RATCHET_DOCKER_HOST:-}" && -z "${DOCKER_HOST:-}" ]]; then
     export DOCKER_HOST="$RATCHET_DOCKER_HOST"
