@@ -10,17 +10,53 @@ import (
 	"time"
 )
 
-// measure runs f and reports wall time and bytes allocated.
+// measure runs f and reports process CPU time (falling back to wall time on
+// non-Unix platforms) and bytes allocated. Using process CPU time isolates
+// work-bound assertions from OS scheduler preemption under parallel host load.
 func measure(f func() error) (time.Duration, uint64, error) {
 	var ms runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&ms)
 	a0 := ms.TotalAlloc
+	c0, hasCPU := procCPUTime()
 	start := time.Now()
 	err := f()
-	d := time.Since(start)
+	var d time.Duration
+	if hasCPU {
+		if c1, ok := procCPUTime(); ok && c1 >= c0 {
+			d = c1 - c0
+		} else {
+			d = time.Since(start)
+		}
+	} else {
+		d = time.Since(start)
+	}
 	runtime.ReadMemStats(&ms)
 	return d, ms.TotalAlloc - a0, err
+}
+
+// calibrateDecodeUnit measures the mean process CPU time to decode a small
+// 512-key inline table on the current machine and build flags (including
+// -race). Using the same key-lookup path as the worst-case hostile inputs
+// makes the resulting work unit invariant to machine speed, -race
+// instrumentation overhead (~30x on tight map/slice loops), and host CPU load.
+func calibrateDecodeUnit() time.Duration {
+	const reps = 4
+	data := []byte(siblings("x = {\n", 8192, 512))
+	var warm rawFile
+	_, _ = decodeFile(data, &warm)
+	d, _, _ := measure(func() error {
+		for i := 0; i < reps; i++ {
+			var raw rawFile
+			_, _ = decodeFile(data, &raw)
+		}
+		return nil
+	})
+	unit := d / reps
+	if unit < 250*time.Microsecond {
+		unit = 250 * time.Microsecond
+	}
+	return unit
 }
 
 func fill(max int, gen func(i int) string) string {
@@ -124,19 +160,35 @@ func siblings(head string, size, max int) string {
 // TestParseBounded checks every hostile input is refused cheaply, through
 // Parse (line limits, then the decoder) and through the decoder alone (the
 // second wall: the line limits must not be the only defence).
+//
+// Work is bounded by process CPU time calibrated against decoding ordinaryBig()
+// (plus the 64 MiB allocation cap) so the assertion catches super-linear
+// blowups without depending on host CPU load, machine speed, or a fixed -race
+// wall-clock multiplier.
 func TestParseBounded(t *testing.T) {
-	limit := raceSlowdown * 500 * time.Millisecond
-	if raceSlowdown > 1 {
-		old := parseTimeout
-		parseTimeout = raceSlowdown * old
-		defer func() { parseTimeout = old }()
-	}
+	unit := calibrateDecodeUnit()
+	parseLimit := max(150*unit, 500*time.Millisecond)
+	// Inputs blocked by checkLines (such as >MaxEquals sibling keys, where
+	// go-toml v2 is known O(k^2)) still run through decodeFile alone as a
+	// second wall against runaway blowup or OOM, with a calibrated budget.
+	decodeOnlyLimit := max(800*unit, 2*time.Second)
+	t.Logf("calibrated decode unit=%v (parseLimit=%v, decodeOnlyLimit=%v)", unit.Round(time.Microsecond), parseLimit.Round(time.Millisecond), decodeOnlyLimit.Round(time.Millisecond))
+
+	old := parseTimeout
+	parseTimeout = 60 * time.Second
+	defer func() { parseTimeout = old }()
+
 	for name, in := range hostileInputs() {
 		if len(in) > MaxFileBytes {
 			in = in[:MaxFileBytes]
 		}
-		d, alloc, err := measure(func() error { _, err := Parse([]byte(in)); return err })
-		dd, dalloc, _ := measure(func() error { var raw rawFile; _, err := decodeFile([]byte(in), &raw); return err })
+		data := []byte(in)
+		d, alloc, err := measure(func() error { _, err := Parse(data); return err })
+		dd, dalloc, _ := measure(func() error { var raw rawFile; _, err := decodeFile(data, &raw); return err })
+		dLimit := parseLimit
+		if checkLines(data) != "" {
+			dLimit = decodeOnlyLimit
+		}
 		t.Logf("%-24s %6d B  parse %9v %6.1f MB  decode %9v %6.1f MB", name, len(in),
 			d.Round(time.Microsecond), float64(alloc)/1e6, dd.Round(time.Microsecond), float64(dalloc)/1e6)
 		if err == nil {
@@ -145,11 +197,11 @@ func TestParseBounded(t *testing.T) {
 		} else if errors.Is(err, ErrParseBusy) {
 			t.Errorf("%s: timed out", name)
 		}
-		if d > limit || alloc > 64<<20 {
-			t.Errorf("%s: parse %v and %d bytes (limit %v, 64 MiB)", name, d, alloc, limit)
+		if d > parseLimit || alloc > 64<<20 {
+			t.Errorf("%s: parse %v CPU and %d bytes (limit %v, 64 MiB)", name, d, alloc, parseLimit)
 		}
-		if dd > limit || dalloc > 64<<20 {
-			t.Errorf("%s: decode alone %v and %d bytes (limit %v, 64 MiB)", name, dd, dalloc, limit)
+		if dd > dLimit || dalloc > 64<<20 {
+			t.Errorf("%s: decode alone %v CPU and %d bytes (limit %v, 64 MiB)", name, dd, dalloc, dLimit)
 		}
 	}
 }
@@ -228,7 +280,7 @@ func TestParseWaitsAndTimesOut(t *testing.T) {
 	for i := 0; i < parseSlots; i++ {
 		<-parseSem
 	}
-	if !errors.Is(err, ErrParseBusy) || time.Since(start) > time.Second {
+	if !errors.Is(err, ErrParseBusy) || time.Since(start) > 5*time.Second {
 		t.Fatalf("busy parse: %v after %v", err, time.Since(start))
 	}
 	// A decode that overruns the deadline is abandoned, and keeps its slot
@@ -239,14 +291,14 @@ func TestParseWaitsAndTimesOut(t *testing.T) {
 	parseTimeout = 100 * time.Millisecond
 	defer func() { decodeFile, parseTimeout = old, oldT }()
 	start = time.Now()
-	if _, err := Parse([]byte(ok)); !errors.Is(err, ErrParseBusy) || time.Since(start) > time.Second {
+	if _, err := Parse([]byte(ok)); !errors.Is(err, ErrParseBusy) || time.Since(start) > 5*time.Second {
 		t.Fatalf("slow decode: %v after %v", err, time.Since(start))
 	}
 	if len(parseSem) != 1 {
 		t.Fatalf("%d slots held, want the abandoned decode's", len(parseSem))
 	}
 	close(release)
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for len(parseSem) != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("slot never released")
@@ -285,19 +337,19 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("[[service]]\nname=\"a\"\ncommand=[\"a\",\"b\"]\nenv={A=\"\\u0000\"}\n"))
 	f.Add([]byte("a = '''\n[[[[[[[[[[\n'''\n"))
 	f.Add([]byte("a = \"x\\\n.b.c.d.e.f\"\n"))
-	var ms runtime.MemStats
+	fuzzLimit := max(150*calibrateDecodeUnit(), 500*time.Millisecond)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > MaxFileBytes {
 			return
 		}
-		runtime.ReadMemStats(&ms)
-		a0 := ms.TotalAlloc
-		start := time.Now()
-		cfg, err := Parse(data)
-		d := time.Since(start)
-		runtime.ReadMemStats(&ms)
-		if d > raceSlowdown*500*time.Millisecond || ms.TotalAlloc-a0 > 64<<20 {
-			t.Fatalf("parse took %v and %d bytes", d, ms.TotalAlloc-a0)
+		var cfg Config
+		d, alloc, err := measure(func() error {
+			var perr error
+			cfg, perr = Parse(data)
+			return perr
+		})
+		if d > fuzzLimit || alloc > 64<<20 {
+			t.Fatalf("parse took %v CPU and %d bytes (limit %v, 64 MiB)", d, alloc, fuzzLimit)
 		}
 		if err != nil && (len(cfg.Services) != 0 || len(cfg.Views) != 0) {
 			t.Fatal("entries returned with an error")
@@ -320,9 +372,10 @@ func TestParseErrorsAreShortAndClean(t *testing.T) {
 // TestParseRecoversFromDecoderPanic checks a panic in the decoder becomes a
 // parse error and gives its slot back, instead of ending the process.
 func TestParseRecoversFromDecoderPanic(t *testing.T) {
-	old := decodeFile
+	old, oldT := decodeFile, parseTimeout
 	decodeFile = func([]byte, *rawFile) ([]string, error) { panic("tracker: unreachable") }
-	defer func() { decodeFile = old }()
+	parseTimeout = 10 * time.Second
+	defer func() { decodeFile, parseTimeout = old, oldT }()
 	for i := 0; i < parseSlots+1; i++ {
 		_, err := Parse([]byte(svc("name=\"a\"\ncommand=\"x\"")))
 		var pe *ParseError

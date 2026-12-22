@@ -346,17 +346,19 @@ func ParseContext(ctx context.Context, data []byte) (Config, error) {
 	done := make(chan result, 1)
 	decode := decodeFile
 	go func() {
-		defer func() { <-parseSem }()
 		var r result
 		// A panic in the decoder would otherwise end the control plane: this
-		// goroutine is not a request's, so nothing above it recovers.
+		// goroutine is not a request's, so nothing above it recovers. Release
+		// the semaphore slot before sending on done so the caller observes the
+		// slot freed as soon as ParseContext returns.
 		defer func() {
 			if v := recover(); v != nil {
-				done <- result{err: fmt.Errorf("the TOML decoder failed on this file (%v)", v)}
+				r = result{err: fmt.Errorf("the TOML decoder failed on this file (%v)", v)}
 			}
+			<-parseSem
+			done <- r
 		}()
 		r.unknown, r.err = decode(data, &r.raw)
-		done <- r
 	}()
 	var res result
 	select {
