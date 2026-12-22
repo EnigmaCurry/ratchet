@@ -188,6 +188,8 @@ func (b *Bridge) StartLink(ctx context.Context, userID, mxid string) error {
 
 // VerifyLink completes a link with the code its owner received.
 func (b *Bridge) VerifyLink(ctx context.Context, userID, code string) error {
+	b.linkMu.Lock()
+	defer b.linkMu.Unlock()
 	pending, err := b.store.GetMatrixLinkCode(ctx, userID)
 	if errors.Is(err, model.ErrNotFound) || (err == nil && !time.Now().Before(pending.ExpiresAt)) {
 		return refuse(http.StatusGone, "That code has expired. Request a new one")
@@ -220,6 +222,8 @@ func (b *Bridge) VerifyLink(ctx context.Context, userID, code string) error {
 // Unlink removes userID's Matrix account, or cancels a pending request, and
 // stops bridging all their Pods.
 func (b *Bridge) Unlink(ctx context.Context, userID string) error {
+	b.linkMu.Lock()
+	defer b.linkMu.Unlock()
 	if err := b.store.DeleteMatrixLinkCode(ctx, userID, true); err != nil {
 		return err
 	}
@@ -341,6 +345,13 @@ func (b *Bridge) RemovePod(ctx context.Context, podID string) error {
 // wakes the reconciler.
 func (b *Bridge) OnUserDisabled(ctx context.Context, userID string) {
 	b.stopTypingForUser(ctx, userID)
+	b.Kick()
+}
+
+// OnPodDeleted clears active typing indicators for a deleted Pod and wakes
+// the reconciler to process queued room cleanups immediately.
+func (b *Bridge) OnPodDeleted(podID string) {
+	b.stopTypingForPod(podID)
 	b.Kick()
 }
 

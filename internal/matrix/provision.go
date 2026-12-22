@@ -126,12 +126,21 @@ func (b *Bridge) leaveRoom(ctx context.Context, c model.MatrixCleanup) error {
 	}
 	if c.Kind != model.MatrixCleanupDM {
 		steps = append(steps, func() error {
-			return b.client.DeleteAlias(ctx, as, "#"+b.aliasLocalpart(c.Kind, c.RefID)+":"+b.cfg.MatrixServerName)
-		}, func() error {
-			if c.MXID == "" {
-				return nil
+			alias := "#" + b.aliasLocalpart(c.Kind, c.RefID) + ":" + b.cfg.MatrixServerName
+			err := b.client.DeleteAlias(ctx, as, alias)
+			if isStatus(err, http.StatusForbidden) && as != b.botID() {
+				err = b.client.DeleteAlias(ctx, b.botID(), alias)
 			}
-			return b.client.Kick(ctx, c.RoomID, as, c.MXID, "Removed from Ratchet")
+			return err
+		})
+	}
+	if c.MXID != "" {
+		reason := "Removed from Ratchet"
+		if c.Kind == model.MatrixCleanupDM {
+			reason = "Link cancelled"
+		}
+		steps = append(steps, func() error {
+			return b.client.Kick(ctx, c.RoomID, as, c.MXID, reason)
 		})
 	}
 	steps = append(steps, func() error { return b.client.Leave(ctx, c.RoomID, as) })

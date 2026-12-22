@@ -1681,6 +1681,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Slug != existing.Slug || updated.Encrypted != existing.Encrypted) {
+		s.deps.Matrix.Kick()
+	}
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{
 			Type:    "pod_vm_status",
@@ -1985,6 +1988,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	s.closePodSpeech(pod.ID)
 	if err != nil {
 		return err
+	}
+	if s.deps.Matrix != nil {
+		s.deps.Matrix.OnPodDeleted(pod.ID)
 	}
 	s.removePodDiskDirs(pod.ID)
 	return nil

@@ -3,6 +3,7 @@ package matrix
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -116,12 +117,109 @@ func (c *Client) CreateRoom(ctx context.Context, asUser, serverName string, o cr
 		if err := c.do(ctx, http.MethodGet, "/_matrix/client/v3/directory/room/"+url.PathEscape(alias), asUser, nil, nil, &out); err != nil {
 			return "", err
 		}
-		return out.RoomID, c.EnsureInvited(ctx, out.RoomID, asUser, o.Invite)
+		joined, verr := c.verifyAdoptedRoom(ctx, out.RoomID, asUser, o)
+		if verr != nil {
+			return "", verr
+		}
+		if joined {
+			return out.RoomID, c.EnsureInvited(ctx, out.RoomID, asUser, o.Invite)
+		}
+		// Alias points to a room asUser is no longer in (e.g. left after an
+		// earlier failed DeleteAlias). Clear the stale alias and retry once.
+		derr := c.DeleteAlias(ctx, asUser, alias)
+		if isStatus(derr, http.StatusForbidden) && c.id != "" {
+			bridgeBot := "@" + c.id + ":" + serverName
+			if bridgeBot != asUser {
+				derr = c.DeleteAlias(ctx, bridgeBot, alias)
+			}
+		}
+		if derr != nil && !isStatus(derr, http.StatusNotFound) {
+			return "", errRoomNotOwned
+		}
+		out.RoomID = ""
+		err = c.do(ctx, http.MethodPost, "/_matrix/client/v3/createRoom", asUser, nil, req, &out)
 	}
 	if err == nil && out.RoomID == "" {
 		err = errors.New("homeserver returned no room ID")
 	}
 	return out.RoomID, err
+}
+
+type roomStateEvent struct {
+	Type     string          `json:"type"`
+	StateKey string          `json:"state_key"`
+	Sender   string          `json:"sender"`
+	Content  json.RawMessage `json:"content"`
+}
+
+// verifyAdoptedRoom confirms an existing room resolved from a colliding alias
+// was created by asUser with the bridge's expected security invariants
+// (unfederated, invite-only, matching Space/room type, and no unexpected
+// members). Returns (false, nil) when asUser is not joined to the room.
+func (c *Client) verifyAdoptedRoom(ctx context.Context, roomID, asUser string, o createRoomOptions) (bool, error) {
+	var state []roomStateEvent
+	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state"), asUser, nil, nil, &state)
+	if isStatus(err, http.StatusForbidden, http.StatusNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var sawCreate, sawJoinRules, asUserJoined bool
+	for _, ev := range state {
+		switch ev.Type {
+		case "m.room.create":
+			sawCreate = true
+			var cc struct {
+				Federate *bool  `json:"m.federate"`
+				Creator  string `json:"creator"`
+				Type     string `json:"type"`
+			}
+			if json.Unmarshal(ev.Content, &cc) != nil {
+				return true, errRoomNotOwned
+			}
+			if ev.Sender == "" && cc.Creator == "" {
+				return true, errRoomNotOwned
+			}
+			if (ev.Sender != "" && ev.Sender != asUser) || (cc.Creator != "" && cc.Creator != asUser) {
+				return true, errRoomNotOwned
+			}
+			if cc.Federate == nil || *cc.Federate {
+				return true, errRoomNotOwned
+			}
+			if o.Space != (cc.Type == "m.space") {
+				return true, errRoomNotOwned
+			}
+		case "m.room.join_rules":
+			sawJoinRules = true
+			var jr struct {
+				JoinRule string `json:"join_rule"`
+			}
+			if json.Unmarshal(ev.Content, &jr) != nil || jr.JoinRule != "invite" {
+				return true, errRoomNotOwned
+			}
+		case "m.room.member":
+			var m struct {
+				Membership string `json:"membership"`
+			}
+			if json.Unmarshal(ev.Content, &m) != nil {
+				continue
+			}
+			if ev.StateKey == asUser && m.Membership == "join" {
+				asUserJoined = true
+			}
+			if (m.Membership == "join" || m.Membership == "invite") && ev.StateKey != asUser && ev.StateKey != o.Invite {
+				return true, errRoomNotOwned
+			}
+		}
+	}
+	if !asUserJoined {
+		return false, nil
+	}
+	if !sawCreate || !sawJoinRules {
+		return true, errRoomNotOwned
+	}
+	return true, nil
 }
 
 // IsEncrypted reports whether a room has end-to-end encryption switched on.

@@ -39,12 +39,12 @@ type fakeHS struct {
 }
 
 type fakeRoom struct {
-	owner, name, kind string
-	members           map[string]string
-	messages          []fakeMessage
-	encrypted         bool
-	children          map[string]bool
-	create            map[string]any
+	owner, name, kind, joinRule string
+	members                     map[string]string
+	messages                    []fakeMessage
+	encrypted                   bool
+	children                    map[string]bool
+	create                      map[string]any
 }
 
 type fakeMessage struct {
@@ -125,7 +125,7 @@ func (h *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		id := fmt.Sprintf("!room%d:example.com", len(h.rooms))
-		room := &fakeRoom{owner: as, name: str("name"), members: map[string]string{as: "join"}, encrypted: h.encrypts, children: map[string]bool{}, create: body}
+		room := &fakeRoom{owner: as, name: str("name"), joinRule: "invite", members: map[string]string{as: "join"}, encrypted: h.encrypts, children: map[string]bool{}, create: body}
 		cc, _ := body["creation_content"].(map[string]any)
 		room.kind, _ = cc["type"].(string)
 		for _, inv := range body["invite"].([]any) {
@@ -167,6 +167,27 @@ func (h *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch seg[4] {
 		case "state":
+			if len(seg) == 5 && r.Method == http.MethodGet {
+				cc, _ := room.create["creation_content"].(map[string]any)
+				if cc == nil {
+					cc = map[string]any{}
+				}
+				jr := room.joinRule
+				if jr == "" {
+					jr = "invite"
+				}
+				state := []map[string]any{
+					{"type": "m.room.create", "state_key": "", "sender": room.owner, "content": cc},
+					{"type": "m.room.join_rules", "state_key": "", "sender": room.owner, "content": map[string]string{"join_rule": jr}},
+				}
+				for uid, mem := range room.members {
+					state = append(state, map[string]any{
+						"type": "m.room.member", "state_key": uid, "sender": room.owner, "content": map[string]string{"membership": mem},
+					})
+				}
+				reply(200, state)
+				return
+			}
 			switch {
 			case seg[5] == "m.room.encryption" && !room.encrypted:
 				fail(404, "M_NOT_FOUND")
@@ -1514,4 +1535,180 @@ func TestSpawnWakeShutdownNoRaceAndCancelsRetryTimers(t *testing.T) {
 		}
 	}
 	e.b.mu.Unlock()
+}
+
+func TestRoomInUseAdoptionVerification(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		setup func(ghost, alias string, hs *fakeHS)
+	}{
+		{
+			name: "federated room refused",
+			setup: func(ghost, alias string, hs *fakeHS) {
+				hs.rooms["!bad:example.com"] = &fakeRoom{
+					owner: ghost, joinRule: "invite",
+					members: map[string]string{ghost: "join", me: "invite"},
+					create:  map[string]any{"creation_content": map[string]any{"m.federate": true}},
+				}
+				hs.aliases[alias] = "!bad:example.com"
+			},
+		},
+		{
+			name: "wrong creator refused",
+			setup: func(ghost, alias string, hs *fakeHS) {
+				hs.rooms["!bad:example.com"] = &fakeRoom{
+					owner: "@attacker:example.com", joinRule: "invite",
+					members: map[string]string{ghost: "join", "@attacker:example.com": "join"},
+					create:  map[string]any{"creation_content": map[string]any{"m.federate": false}},
+				}
+				hs.aliases[alias] = "!bad:example.com"
+			},
+		},
+		{
+			name: "public join_rule refused",
+			setup: func(ghost, alias string, hs *fakeHS) {
+				hs.rooms["!bad:example.com"] = &fakeRoom{
+					owner: ghost, joinRule: "public",
+					members: map[string]string{ghost: "join", me: "invite"},
+					create:  map[string]any{"creation_content": map[string]any{"m.federate": false}},
+				}
+				hs.aliases[alias] = "!bad:example.com"
+			},
+		},
+		{
+			name: "unexpected member refused",
+			setup: func(ghost, alias string, hs *fakeHS) {
+				hs.rooms["!bad:example.com"] = &fakeRoom{
+					owner: ghost, joinRule: "invite",
+					members: map[string]string{ghost: "join", me: "invite", "@eve:example.com": "join"},
+					create:  map[string]any{"creation_content": map[string]any{"m.federate": false}},
+				}
+				hs.aliases[alias] = "!bad:example.com"
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.link()
+			ghost := e.b.ghostID(e.bot.ID)
+			alias := "#" + e.b.aliasLocalpart(model.MatrixCleanupBot, e.bot.ID) + ":example.com"
+			e.hs.mu.Lock()
+			e.hs.users[ghost] = true
+			tc.setup(ghost, alias, e.hs)
+			e.hs.mu.Unlock()
+
+			if err := e.b.SetPodEnabled(ctx, e.pod, true); err != nil {
+				t.Fatal(err)
+			}
+			e.eventually("adoption refused with error", func() bool {
+				st, _ := e.b.PodStatus(ctx, e.pod)
+				return strings.Contains(st.Error, "could not be verified")
+			})
+			if r := e.room(); r.RoomID != "" {
+				t.Fatalf("unsafe room was adopted: %+v", r)
+			}
+		})
+	}
+}
+
+func TestStaleAliasRecoveryAfterFailedDeleteAlias(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	oldRoom := e.enable()
+	ctx := context.Background()
+
+	// Simulate DeleteAlias returning 403 during RemovePod so the ghost leaves
+	// the old room with the alias still pointing to it.
+	e.hs.mu.Lock()
+	e.hs.fail = func(p string) int {
+		if strings.HasPrefix(p, "client/v3/directory/room/") {
+			return 403
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+	if err := e.b.RemovePod(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("cleanup finished despite 403 DeleteAlias", func() bool {
+		rows, _ := e.st.ListMatrixCleanup(ctx)
+		return len(rows) == 0
+	})
+	e.hs.mu.Lock()
+	staleAliases := len(e.hs.aliases)
+	e.hs.fail = nil
+	e.hs.mu.Unlock()
+	if staleAliases == 0 {
+		t.Fatal("expected stale aliases to remain after 403 DeleteAlias")
+	}
+
+	// Re-enabling must clear the stale alias and create a brand-new room
+	// instead of wedging with M_ROOM_IN_USE -> 403 M_FORBIDDEN.
+	newRoom := e.enable()
+	if newRoom.RoomID == "" || newRoom.RoomID == oldRoom.RoomID {
+		t.Fatalf("expected fresh room after stale alias recovery, got %q (old %q)", newRoom.RoomID, oldRoom.RoomID)
+	}
+}
+
+func TestCancelledLinkDMKicksInvitedUserAndLinkMuSerializes(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	if err := e.b.StartLink(ctx, e.user.ID, me); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := e.st.GetMatrixLinkCode(ctx, e.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.b.Unlink(ctx, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("cancelled DM cleaned up and target kicked", func() bool {
+		rows, _ := e.st.ListMatrixCleanup(ctx)
+		return len(rows) == 0 && e.hs.member(pending.DMRoomID, me) == "leave" && e.hs.member(pending.DMRoomID, "@ratchet:example.com") == "leave"
+	})
+
+	// Concurrent StartLink / VerifyLink / Unlink must not race or leave orphan state.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(3)
+		go func() { defer wg.Done(); _ = e.b.StartLink(ctx, e.user.ID, me) }()
+		go func() { defer wg.Done(); _ = e.b.VerifyLink(ctx, e.user.ID, "AAAA-AAAA") }()
+		go func() { defer wg.Done(); _ = e.b.Unlink(ctx, e.user.ID) }()
+	}
+	wg.Wait()
+}
+
+func TestPodRenameAndDeleteKickReconciler(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+	mp, _ := e.st.GetMatrixPod(ctx, e.pod.ID)
+
+	// Pod rename + pod_updated kicks reconciler immediately to update Space name.
+	pod := e.pod
+	pod.DisplayName = "Renamed Pod"
+	if _, err := e.st.UpdatePod(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	e.hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID})
+	e.eventually("Space renamed promptly", func() bool {
+		e.hs.mu.Lock()
+		defer e.hs.mu.Unlock()
+		return e.hs.rooms[mp.SpaceRoomID].name == "Renamed Pod"
+	})
+
+	// Pod delete + OnPodDeleted triggers cleanup immediately.
+	if err := e.st.DeletePod(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.b.OnPodDeleted(e.pod.ID)
+	e.eventually("deleted Pod rooms cleaned up promptly", func() bool {
+		rows, _ := e.st.ListMatrixCleanup(ctx)
+		return len(rows) == 0
+	})
 }

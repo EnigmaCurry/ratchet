@@ -276,7 +276,7 @@ func (b *Bridge) watch(ctx context.Context) {
 				b.wake(ev.BotID)
 			case "bot_state":
 				b.onBotState(ev)
-			case "bot_created":
+			case "bot_created", "pod_updated":
 				b.Kick()
 			case "bot_updated":
 				if isArchivedBotPayload(ev.Payload) {
