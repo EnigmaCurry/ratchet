@@ -21,6 +21,7 @@ type Config struct {
 	ListenAddrExplicit   bool
 	DataDir              string
 	DBPath               string
+	SecretsKeyFile       string
 	BlobsDir             string
 	GlobalSkillsDir      string
 	GlobalSkillsHostPath string
@@ -199,6 +200,7 @@ func FromEnv() Config {
 		ListenAddrExplicit:   listenAddrExplicit,
 		DataDir:              dataDir,
 		DBPath:               envStr("RATCHET_DB_PATH", filepath.Join(dataDir, "ratchet.db")),
+		SecretsKeyFile:       envStr("RATCHET_SECRETS_KEY_FILE", filepath.Join(dataDir, "auth", "secrets.key")),
 		BlobsDir:             filepath.Join(dataDir, "blobs"),
 		GlobalSkillsDir:      filepath.Join(dataDir, "skills"),
 		GlobalSkillsHostPath: os.Getenv("RATCHET_GLOBAL_SKILLS_HOST_PATH"),
