@@ -531,4 +531,55 @@ var schemaStatements = []string{
 		UNIQUE(grantee_user_id, llm_model_id)
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_user_llm_grants_grantee ON user_llm_grants(grantee_user_id);`,
+
+	// Raw per-call token usage ledger (retained 30 days, then rolled into
+	// llm_usage_daily). Intentionally has NO cascading foreign keys and stores
+	// counts and IDs only (never prompts, completions, display names, or Pod/bot
+	// names), so history survives grant revocation, re-grant, deletion, and
+	// ResetPodHistory and remains readable for encrypted Pods.
+	`CREATE TABLE IF NOT EXISTS llm_usage_events (
+		id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+		spender_user_id        TEXT NOT NULL,
+		endpoint_owner_user_id TEXT NOT NULL DEFAULT '',
+		endpoint_id            TEXT NOT NULL DEFAULT '',
+		llm_model_id           TEXT NOT NULL,
+		bot_id                 TEXT NOT NULL DEFAULT '',
+		task_id                TEXT NOT NULL DEFAULT '',
+		purpose                TEXT NOT NULL,
+		priority               INTEGER NOT NULL DEFAULT 0,
+		prompt_tokens          INTEGER NOT NULL DEFAULT 0,
+		completion_tokens      INTEGER NOT NULL DEFAULT 0,
+		cached_prompt_tokens   INTEGER,
+		estimated              INTEGER NOT NULL DEFAULT 0,
+		duration_ms            INTEGER NOT NULL DEFAULT 0,
+		day                    TEXT NOT NULL,
+		created_at             INTEGER NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_spender ON llm_usage_events(spender_user_id, day, llm_model_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_owner ON llm_usage_events(endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_day ON llm_usage_events(day, id);`,
+
+	// Permanent UTC daily rollups per (day, spender, model, bot, purpose).
+	// Strictly disjoint from llm_usage_events (rows are rolled and deleted in
+	// the same transaction). Indexes serve both own-usage views and Stage 2
+	// owner-of-grantees views (totals split by purpose, never bot/Pod names).
+	`CREATE TABLE IF NOT EXISTS llm_usage_daily (
+		day                    TEXT NOT NULL,
+		spender_user_id        TEXT NOT NULL,
+		endpoint_owner_user_id TEXT NOT NULL DEFAULT '',
+		endpoint_id            TEXT NOT NULL DEFAULT '',
+		llm_model_id           TEXT NOT NULL,
+		bot_id                 TEXT NOT NULL DEFAULT '',
+		purpose                TEXT NOT NULL,
+		call_count             INTEGER NOT NULL DEFAULT 0,
+		estimated_calls        INTEGER NOT NULL DEFAULT 0,
+		prompt_tokens          INTEGER NOT NULL DEFAULT 0,
+		completion_tokens      INTEGER NOT NULL DEFAULT 0,
+		cached_prompt_tokens   INTEGER NOT NULL DEFAULT 0,
+		cached_reported_calls  INTEGER NOT NULL DEFAULT 0,
+		duration_ms            INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (day, spender_user_id, llm_model_id, bot_id, purpose)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_spender ON llm_usage_daily(spender_user_id, day, llm_model_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_owner ON llm_usage_daily(endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose);`,
 }

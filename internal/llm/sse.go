@@ -28,6 +28,57 @@ type sseErrorPayload struct {
 	Type    string `json:"type"`
 }
 
+type wireUsagePromptDetails struct {
+	CachedTokens *int `json:"cached_tokens"`
+}
+
+type wireUsage struct {
+	PromptTokens         int                     `json:"prompt_tokens"`
+	CompletionTokens     int                     `json:"completion_tokens"`
+	PromptTokensDetails  *wireUsagePromptDetails `json:"prompt_tokens_details"`
+	PromptCacheHitTokens *int                    `json:"prompt_cache_hit_tokens"`
+	CacheReadInputTokens *int                    `json:"cache_read_input_tokens"`
+}
+
+// wireTimings captures llama.cpp's top-level timings object on the final chunk,
+// used as a fallback for cached prompt tokens when usage.prompt_tokens_details
+// is absent.
+type wireTimings struct {
+	CacheN *int `json:"cache_n"`
+}
+
+// extractCachedPromptTokens defensively reads cached prompt token counts from
+// OpenAI-compatible usage variants and llama.cpp timings. Returns nil when
+// absent (unknown), distinct from a reported 0.
+func extractCachedPromptTokens(u *wireUsage, t *wireTimings) *int {
+	if u != nil {
+		if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && *u.PromptTokensDetails.CachedTokens >= 0 {
+			v := *u.PromptTokensDetails.CachedTokens
+			return &v
+		}
+		if u.PromptCacheHitTokens != nil && *u.PromptCacheHitTokens >= 0 {
+			v := *u.PromptCacheHitTokens
+			return &v
+		}
+		if u.CacheReadInputTokens != nil && *u.CacheReadInputTokens >= 0 {
+			v := *u.CacheReadInputTokens
+			return &v
+		}
+	}
+	if t != nil && t.CacheN != nil && *t.CacheN >= 0 {
+		v := *t.CacheN
+		return &v
+	}
+	return nil
+}
+
+func clampCachedPromptTokens(resp *model.ChatResponse) {
+	if resp.CachedPromptTokens != nil && resp.PromptTokens > 0 && *resp.CachedPromptTokens > resp.PromptTokens {
+		v := resp.PromptTokens
+		resp.CachedPromptTokens = &v
+	}
+}
+
 type sseChunk struct {
 	Error   *sseErrorPayload `json:"error"`
 	Choices []struct {
@@ -47,10 +98,8 @@ type sseChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-	} `json:"usage"`
+	Usage   *wireUsage   `json:"usage"`
+	Timings *wireTimings `json:"timings"`
 }
 
 func truncateErrorText(s string, maxChars int) string {
@@ -111,6 +160,8 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 		case <-ctx.Done():
 			resp.Content = contentSB.String()
 			resp.ReasoningContent = reasoningSB.String()
+			resp.ToolCalls = assembleToolCalls(tools)
+			clampCachedPromptTokens(&resp)
 			return resp, ctx.Err()
 		default:
 		}
@@ -118,6 +169,8 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 			if err := ctx.Err(); err != nil {
 				resp.Content = contentSB.String()
 				resp.ReasoningContent = reasoningSB.String()
+				resp.ToolCalls = assembleToolCalls(tools)
+				clampCachedPromptTokens(&resp)
 				return resp, err
 			}
 			if bytesRead > maxBodyBytes {
@@ -126,6 +179,8 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 			if err := sc.Err(); err != nil {
 				resp.Content = contentSB.String()
 				resp.ReasoningContent = reasoningSB.String()
+				resp.ToolCalls = assembleToolCalls(tools)
+				clampCachedPromptTokens(&resp)
 				return resp, err
 			}
 			break
@@ -159,6 +214,10 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 			if msg == "" {
 				msg = chunk.Error.Type
 			}
+			resp.Content = contentSB.String()
+			resp.ReasoningContent = reasoningSB.String()
+			resp.ToolCalls = assembleToolCalls(tools)
+			clampCachedPromptTokens(&resp)
 			return resp, fmt.Errorf("llm stream error: %s", truncateErrorText(msg, maxErrorMsgChars))
 		}
 
@@ -223,11 +282,19 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 		}
 		// Some servers send a zero usage object on every chunk and the real one
 		// last; never let a later empty object wipe a reported count.
+		hasRealUsage := chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0)
 		if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
 			resp.PromptTokens = chunk.Usage.PromptTokens
+			resp.UsageReported = true
 		}
 		if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
 			resp.CompletionTokens = chunk.Usage.CompletionTokens
+			resp.UsageReported = true
+		}
+		if cached := extractCachedPromptTokens(chunk.Usage, chunk.Timings); cached != nil {
+			if hasRealUsage || resp.CachedPromptTokens == nil || *cached > *resp.CachedPromptTokens {
+				resp.CachedPromptTokens = cached
+			}
 		}
 	}
 
@@ -247,17 +314,24 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 
 	resp.Content = contentSB.String()
 	resp.ReasoningContent = reasoningSB.String()
+	resp.ToolCalls = assembleToolCalls(tools)
+	clampCachedPromptTokens(&resp)
+	return resp, nil
+}
 
-	// Assemble tool calls in ascending index order.
+func assembleToolCalls(tools map[int]*toolCallBuilder) []model.ToolCall {
+	if len(tools) == 0 {
+		return []model.ToolCall{}
+	}
 	idxs := make([]int, 0, len(tools))
 	for i := range tools {
 		idxs = append(idxs, i)
 	}
 	sort.Ints(idxs)
-	resp.ToolCalls = make([]model.ToolCall, 0, len(idxs))
+	out := make([]model.ToolCall, 0, len(idxs))
 	for _, i := range idxs {
 		tb := tools[i]
-		resp.ToolCalls = append(resp.ToolCalls, model.ToolCall{
+		out = append(out, model.ToolCall{
 			ID:   tb.id,
 			Type: tb.typ,
 			Function: model.ToolCallFunction{
@@ -266,7 +340,7 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 			},
 		})
 	}
-	return resp, nil
+	return out
 }
 
 type countingReader struct {
@@ -308,10 +382,8 @@ func parseNonStreamingWithLimits(body io.Reader, maxBodyBytes int64) (model.Chat
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage *struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
+		Usage   *wireUsage   `json:"usage"`
+		Timings *wireTimings `json:"timings"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		return model.ChatResponse{}, err
@@ -338,7 +410,14 @@ func parseNonStreamingWithLimits(body io.Reader, maxBodyBytes int64) (model.Chat
 	if r.Usage != nil {
 		resp.PromptTokens = r.Usage.PromptTokens
 		resp.CompletionTokens = r.Usage.CompletionTokens
+		if r.Usage.PromptTokens > 0 || r.Usage.CompletionTokens > 0 {
+			resp.UsageReported = true
+		}
 	}
+	if cached := extractCachedPromptTokens(r.Usage, r.Timings); cached != nil {
+		resp.CachedPromptTokens = cached
+	}
+	clampCachedPromptTokens(&resp)
 	if resp.ToolCalls == nil {
 		resp.ToolCalls = []model.ToolCall{}
 	}

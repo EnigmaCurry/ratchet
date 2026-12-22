@@ -1373,6 +1373,9 @@ type ChatMessage struct {
 type ChatRequest struct {
 	Priority        Priority
 	UserID          string // tenant user ID for fair per-user LLM slot scheduling
+	BotID           string // parent bot ID (for tasks) or bot ID, for usage ledger attribution
+	TaskID          string // child task ID when invoked by a task, for usage ledger attribution
+	Purpose         string // usage ledger purpose (turn, compaction, vision, task_title, voice_summary, tts_text)
 	Model           string
 	Target          *LLMTarget `json:"-"` // resolved endpoint+model target (required by llm.Router)
 	Messages        []ChatMessage
@@ -1396,6 +1399,9 @@ type ChatResponse struct {
 	FinishReason        string     `json:"finish_reason,omitempty"`
 	PromptTokens        int        `json:"prompt_tokens,omitempty"`
 	CompletionTokens    int        `json:"completion_tokens,omitempty"`
+	CachedPromptTokens  *int       `json:"cached_prompt_tokens,omitempty"` // nil when provider did not report cached prompt tokens
+	UsageReported       bool       `json:"-"`                              // true when upstream returned a usage block
+	ReachedEndpoint     bool       `json:"-"`                              // true when request reached upstream endpoint (incl. mid-stream cancel/error)
 	VisionFallbackError string     `json:"vision_fallback_error,omitempty"`
 }
 
@@ -1654,6 +1660,11 @@ type Store interface {
 	ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]LLMBotReference, error)
 	HasSealedLLMEndpoints(ctx context.Context) (bool, error)
 	CountLLMEndpointsAndModels(ctx context.Context) (endpoints int, models int, err error)
+
+	// Token Usage Ledger (raw 30-day rows + permanent UTC daily rollups)
+	InsertLLMUsageBatch(ctx context.Context, events []LLMUsageEvent) error
+	QueryUserLLMUsage(ctx context.Context, q LLMUsageQuery) (LLMUsageStoreReport, error)
+	RollupLLMUsage(ctx context.Context, now time.Time) (LLMUsageRollupResult, error)
 
 	// Push Notifications (Android UnifiedPush devices & single-use pairing codes)
 	CreatePushPairCode(ctx context.Context, code PushPairCode) (PushPairCode, error)

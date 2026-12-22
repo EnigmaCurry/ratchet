@@ -1805,6 +1805,23 @@ func (s *fakeStore) CountLLMEndpointsAndModels(ctx context.Context) (int, int, e
 	return len(s.llmEndpoints), len(s.llmModels), nil
 }
 
+func (s *fakeStore) InsertLLMUsageBatch(ctx context.Context, events []model.LLMUsageEvent) error {
+	return nil
+}
+
+func (s *fakeStore) QueryUserLLMUsage(ctx context.Context, q model.LLMUsageQuery) (model.LLMUsageStoreReport, error) {
+	return model.LLMUsageStoreReport{
+		ByModel:   []model.LLMUsageModelRow{},
+		ByBot:     []model.LLMUsageBotRow{},
+		ByPurpose: []model.LLMUsagePurposeRow{},
+		ByDay:     []model.LLMUsageDayRow{},
+	}, nil
+}
+
+func (s *fakeStore) RollupLLMUsage(ctx context.Context, now time.Time) (model.LLMUsageRollupResult, error) {
+	return model.LLMUsageRollupResult{}, nil
+}
+
 // ---------------------------------------------------------------------------
 // fakeSandbox: in-memory implementation of model.SandboxManager.
 // ---------------------------------------------------------------------------
