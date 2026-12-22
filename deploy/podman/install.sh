@@ -27,18 +27,21 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 QUADLET_SRC="$REPO_ROOT/deploy/podman/quadlet"
 QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet"
-ENV_FILE="$ENV_DIR/ratchet.env"
+RUNTIME_ENV_FILE="$ENV_DIR/ratchet.env"
 
-# Unified deploy config: the repo-root .env written by `just config`. Source it so
-# this script reads the same settings the Compose path uses — both standalone
-# `podman-install` and the `just install` dispatch land here. Flags below
-# still override whatever .env sets.
-REPO_ENV="$REPO_ROOT/.env"
+# shellcheck source=deploy/lib/dotenv.sh
+source "$REPO_ROOT/deploy/lib/dotenv.sh"
+
+# Unified deploy config: the repo-root .env (or explicit ENV_FILE) written by
+# `just config`. Loaded with the same safe parser scripts/deploy.sh uses (never
+# `source`). Flags below still override whatever .env sets.
+REPO_ENV="${ENV_FILE:-$REPO_ROOT/.env}"
+if [[ -n "${ENV_FILE:-}" && ! -f "$REPO_ENV" ]]; then
+    echo "error: ENV_FILE=${REPO_ENV} not found" >&2
+    exit 1
+fi
 if [[ -f "$REPO_ENV" ]]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$REPO_ENV"
-    set +a
+    dotenv_load "$REPO_ENV"
 fi
 
 IMAGE="${RATCHET_IMAGE:-ratchet:latest}"
@@ -92,8 +95,8 @@ Flags (also settable via the matching environment variables):
   --port N             Host HTTPS port (default 443)              RATCHET_PODMAN_PORT
   --data-dir PATH      Instance state directory                   RATCHET_PODMAN_DATA_DIR
   --no-build           skip rebuilding images that already exist
-  --force-env          (accepted for compatibility; the runtime env is always
-                       regenerated from the repo .env)
+  --force-env          regenerate ratchet.env strictly from repo .env (drop any
+                       legacy RATCHET_LLM_* preserved only in ratchet.env)
 EOF
             exit 0 ;;
         *) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -127,7 +130,7 @@ quote_env_value() {
 }
 
 # unquote_env_value — inverse of quote_env_value for reading existing lines
-# back from $ENV_FILE without eval/source (handles double-quoted \" and \\
+# back from $RUNTIME_ENV_FILE without eval/source (handles double-quoted \" and \\
 # escapes as well as single-quoted and plain values).
 unquote_env_value() {
     local raw="$1"
@@ -177,6 +180,34 @@ emit_env_default() {
 # same way emit_env does (so keys/URLs/domains with spaces or '#' stay valid).
 emit_kv() {
     printf '%s=%s\n' "$1" "$(quote_env_value "$2")"
+}
+
+# quadlet_image_ref — ensure unqualified local build tags carry a localhost/
+# prefix in Quadlet Image= while keeping explicit registries (ghcr.io/...,
+# docker.io/..., localhost/...) intact.
+quadlet_image_ref() {
+    local img="$1"
+    if [[ "$img" == */* ]]; then
+        local first="${img%%/*}"
+        if [[ "$first" == "localhost" || "$first" == *.* || "$first" == *:* ]]; then
+            printf '%s' "$img"
+            return 0
+        fi
+    fi
+    printf 'localhost/%s' "$img"
+}
+
+# replace_quadlet_line FILE PREFIX VALUE — replace any line starting with PREFIX.
+replace_quadlet_line() {
+    local file="$1" prefix="$2" value="$3" tmp
+    tmp="$(mktemp)"
+    PREFIX="$prefix" VALUE="$value" awk '
+        BEGIN { p = ENVIRON["PREFIX"]; v = ENVIRON["VALUE"]; n = length(p) }
+        substr($0, 1, n) == p { print p v; next }
+        { print }
+    ' "$file" >"$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$file"
 }
 
 selinux_enabled() {
@@ -317,7 +348,7 @@ if [[ "$TLS_MODE" == "selfsigned" && -z "$DOMAIN" ]]; then
     fi
     RATCHET_PUBLIC_URL="${RATCHET_PUBLIC_URL:-https://localhost:${PORT}}"
     log "selfsigned install without a domain: pinning the FIDO2 origin to ${RATCHET_PUBLIC_URL}."
-    log "  Enroll your first passkey at the bootstrap URL printed by: journalctl -u ratchet.service"
+    log "  Enroll your first passkey at the bootstrap URL printed by: journalctl --user -u ratchet.service"
 fi
 if [[ "$AUTH_MODE" == "dev" ]]; then
     echo "warning: RATCHET_AUTH_MODE=dev needs no passkey and the Quadlet unit binds 0.0.0.0 —" >&2
@@ -335,9 +366,13 @@ fi
 
 mkdir -p "$ENV_DIR"
 
-# Preserve any existing legacy RATCHET_LLM_* / RATCHET_BIFROST_* entries from
-# $ENV_FILE when upgrading an older Podman install so one-time DB import and
-# legacy STT/TTS key inheritance still see them. Fresh installs never emit them.
+# Preserve any existing legacy RATCHET_LLM_* / RATCHET_BIFROST_* entries that
+# exist ONLY in $RUNTIME_ENV_FILE (e.g. from pre-#149 `--llm-*` flags or direct
+# edits) so one-time DB import and legacy STT/TTS key inheritance still see them
+# on upgrade. Keys that originated from repo .env (tracked via the
+# `# legacy-llm-from-repo:` header) are NOT resurrected once removed from repo
+# .env, and `--force-env` drops all runtime-only legacy entries. Fresh installs
+# never emit legacy keys.
 LEGACY_LLM_KEYS=(
     RATCHET_LLM_BASE_URL
     RATCHET_LLM_API_KEY
@@ -352,7 +387,23 @@ LEGACY_LLM_KEYS=(
     BIFROST_API_KEY
     LLM_MAX_CONCURRENT
 )
-if [[ -f "$ENV_FILE" ]]; then
+LEGACY_FROM_REPO=()
+for lk in "${LEGACY_LLM_KEYS[@]}"; do
+    if [[ -n "${!lk:-}" ]]; then
+        LEGACY_FROM_REPO+=("$lk")
+    fi
+done
+
+PRESERVED_ONLY_IN_RUNTIME=()
+if [[ "$FORCE_ENV" != "true" && -f "$RUNTIME_ENV_FILE" ]]; then
+    PREV_FROM_REPO=" "
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        if [[ "$line" == "# legacy-llm-from-repo:"* ]]; then
+            PREV_FROM_REPO+=" ${line#"# legacy-llm-from-repo:"} "
+        fi
+    done < "$RUNTIME_ENV_FILE"
+
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         [[ -n "$line" && "$line" != \#* && "$line" == *=* ]] || continue
@@ -360,14 +411,20 @@ if [[ -f "$ENV_FILE" ]]; then
         v="$(unquote_env_value "${line#*=}")"
         for lk in "${LEGACY_LLM_KEYS[@]}"; do
             if [[ "$k" == "$lk" && -z "${!lk:-}" && -n "$v" ]]; then
-                printf -v "$lk" '%s' "$v"
+                if [[ "$PREV_FROM_REPO" != *" ${lk} "* ]]; then
+                    printf -v "$lk" '%s' "$v"
+                    PRESERVED_ONLY_IN_RUNTIME+=("$lk")
+                fi
                 break
             fi
         done
-    done < "$ENV_FILE"
+    done < "$RUNTIME_ENV_FILE"
+fi
+if [[ ${#PRESERVED_ONLY_IN_RUNTIME[@]} -gt 0 ]]; then
+    log "preserving legacy LLM variable(s) found only in ${RUNTIME_ENV_FILE} (${PRESERVED_ONLY_IN_RUNTIME[*]}); edit that file or re-run with --force-env to drop them after upgrade"
 fi
 
-log "Writing $ENV_FILE ..."
+log "Writing $RUNTIME_ENV_FILE ..."
 {
     echo "# Ratchet production configuration (rootless Podman Quadlet)."
     echo "# Generated from the repo .env by deploy/podman/install.sh. Container"
@@ -401,6 +458,9 @@ log "Writing $ENV_FILE ..."
         if [[ -n "${!lk:-}" ]]; then
             if [[ "$has_legacy_llm" == "false" ]]; then
                 echo "# Deprecated legacy LLM pass-through (upgrade compatibility only; safe to remove after one-time import and explicit STT/TTS keys)"
+                if [[ ${#LEGACY_FROM_REPO[@]} -gt 0 ]]; then
+                    echo "# legacy-llm-from-repo: ${LEGACY_FROM_REPO[*]}"
+                fi
                 has_legacy_llm=true
             fi
             emit_kv "$lk" "${!lk}"
@@ -492,15 +552,19 @@ log "Writing $ENV_FILE ..."
     emit_env RATCHET_MATRIX_APPSERVICE_URL
     # Hugging Face token (transcribe weight downloads)
     emit_env HF_TOKEN
-} > "$ENV_FILE"
-chmod 600 "$ENV_FILE"
+} > "$RUNTIME_ENV_FILE"
+chmod 600 "$RUNTIME_ENV_FILE"
 
-# 5. Install the Quadlet units, applying the optional port / data-dir overrides.
+# 5. Install the Quadlet units, applying image, port, and data-dir overrides.
 mkdir -p "$QUADLET_DIR"
 install -m 644 "$QUADLET_SRC/ratchet.network"                "$QUADLET_DIR/ratchet.network"
 install -m 644 "$QUADLET_SRC/ratchet-control.network"        "$QUADLET_DIR/ratchet-control.network"
 install -m 644 "$QUADLET_SRC/ratchet-socket-proxy.container" "$QUADLET_DIR/ratchet-socket-proxy.container"
 install -m 644 "$QUADLET_SRC/ratchet.container"              "$QUADLET_DIR/ratchet.container"
+
+replace_quadlet_line "$QUADLET_DIR/ratchet.container" "Image=" "$(quadlet_image_ref "$IMAGE")"
+replace_quadlet_line "$QUADLET_DIR/ratchet.container" "Environment=RATCHET_SANDBOX_IMAGE=" "$SANDBOX_IMAGE"
+replace_quadlet_line "$QUADLET_DIR/ratchet-socket-proxy.container" "Image=" "$SOCKET_PROXY_IMAGE"
 
 # Optional TTS sidecar: remove a previously-installed unit when now disabled.
 if [[ "$TTS_DISABLED" == "true" ]]; then
@@ -511,6 +575,7 @@ if [[ "$TTS_DISABLED" == "true" ]]; then
     fi
 else
     install -m 644 "$QUADLET_SRC/ratchet-phonon.container" "$QUADLET_DIR/ratchet-phonon.container"
+    replace_quadlet_line "$QUADLET_DIR/ratchet-phonon.container" "Image=" "$PHONON_IMAGE"
 fi
 
 # Optional STT sidecar: remove a previously-installed unit when now disabled.
@@ -522,6 +587,7 @@ if [[ "$TRANSCRIBE_MODE" == "off" ]]; then
     fi
 else
     install -m 644 "$QUADLET_SRC/ratchet-transcribe.container" "$QUADLET_DIR/ratchet-transcribe.container"
+    replace_quadlet_line "$QUADLET_DIR/ratchet-transcribe.container" "Image=" "$(quadlet_image_ref "$TRANSCRIBE_IMAGE")"
     if [[ "$TRANSCRIBE_MODE" == "gpu" ]]; then
         sed -i 's|^# AddDevice=nvidia.com/gpu=all|AddDevice=nvidia.com/gpu=all|' "$QUADLET_DIR/ratchet-transcribe.container"
     fi
@@ -563,5 +629,5 @@ echo "  * First passkey:     the one-time bootstrap URL is printed by ratchet.se
 if [[ "$TLS_MODE" == "acme-dns" ]]; then
     echo "  * acme-dns record:   podman exec ratchet /usr/local/bin/ratchet tls acme-dns register --if-missing"
 fi
-echo "  * Config:            ${ENV_FILE}"
+echo "  * Config:            ${RUNTIME_ENV_FILE}"
 echo "  * Instance state:    ${DATA_DIR}"

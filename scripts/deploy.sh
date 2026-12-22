@@ -11,6 +11,7 @@ ACTION="${1:-status}"
 shift || true
 
 ENV_FILE="${ENV_FILE:-.env}"
+export ENV_FILE
 COMPOSE_FILE="deploy/docker-compose.yml"
 OVERRIDE_FILE="deploy/.compose.override.yml"
 
@@ -19,33 +20,11 @@ if [[ ! -f "$ENV_FILE" ]]; then
     exit 1
 fi
 
-dotenv_load() {
-    local file="$1" line key val
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line#"${line%%[![:space:]]*}"}"
-        [[ -z "$line" || "$line" == \#* ]] && continue
-        line="${line#export }"
-        [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-        key="${BASH_REMATCH[1]}"
-        val="${BASH_REMATCH[2]}"
-        if [[ "$val" =~ ^\'(.*)\'$ ]]; then
-            val="${BASH_REMATCH[1]}"
-        elif [[ "$val" =~ ^\"(.*)\"$ ]]; then
-            val="${BASH_REMATCH[1]}"
-            val="${val//\\\"/\"}"
-            val="${val//\\\$/\$}"
-            val="${val//\\\\/\\}"
-        else
-            val="${val%%[[:space:]]#*}"
-            val="${val%"${val##*[![:space:]]}"}"
-        fi
-        export "$key=$val"
-    done <"$file"
-}
-
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=deploy/lib/dotenv.sh
+source "$REPO_ROOT/deploy/lib/dotenv.sh"
 dotenv_load "$ENV_FILE"
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Pod resource selection for reset/destroy (by the ratchet.instance label and
 # exact legacy names, never by name prefix); ENGINE is set per runtime below.
 ENGINE=(podman)
