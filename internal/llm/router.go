@@ -9,10 +9,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
+)
+
+const (
+	defaultRouterPoolIdleTTL      = 10 * time.Minute
+	defaultRouterPoolReapInterval = 1 * time.Minute
 )
 
 // Router resolves per-user / per-bot LLM endpoints and models and dispatches
@@ -25,14 +31,18 @@ type Router struct {
 	cfg      config.Config
 	fallback *Client
 
-	mu     sync.Mutex
-	closed bool
-	pools  map[string]*endpointPool
+	mu      sync.Mutex
+	closed  bool
+	pools   map[string]*endpointPool
+	idleTTL time.Duration
+	stopCh  chan struct{}
 }
 
 type endpointPool struct {
 	client     *Client
 	configHash string
+	lastUsed   time.Time
+	inFlight   int
 }
 
 // NewRouter constructs an llm.Router backed by st and sealer, with a Stage 1
@@ -49,13 +59,50 @@ func NewRouter(st model.Store, sealer *secrets.Sealer, cfg config.Config) *Route
 		cfg.LLMMaxConcurrent,
 		defaultMaxTokens,
 	)
-	return &Router{
+	r := &Router{
 		store:    st,
 		sealer:   sealer,
 		cfg:      cfg,
 		fallback: fallback,
 		pools:    map[string]*endpointPool{},
+		idleTTL:  defaultRouterPoolIdleTTL,
+		stopCh:   make(chan struct{}),
 	}
+	go r.reapIdlePoolsLoop(defaultRouterPoolReapInterval)
+	return r
+}
+
+func (r *Router) reapIdlePoolsLoop(interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case now := <-t.C:
+			r.evictIdlePools(now)
+		}
+	}
+}
+
+func (r *Router) evictIdlePools(now time.Time) int {
+	r.mu.Lock()
+	ttl := r.idleTTL
+	if ttl <= 0 {
+		ttl = defaultRouterPoolIdleTTL
+	}
+	var evicted []*Client
+	for id, p := range r.pools {
+		if p.inFlight == 0 && now.Sub(p.lastUsed) >= ttl {
+			evicted = append(evicted, p.client)
+			delete(r.pools, id)
+		}
+	}
+	r.mu.Unlock()
+	for _, c := range evicted {
+		c.Close()
+	}
+	return len(evicted)
 }
 
 var (
@@ -74,6 +121,7 @@ func (r *Router) Close() {
 		return
 	}
 	r.closed = true
+	close(r.stopCh)
 	pools := make([]*endpointPool, 0, len(r.pools))
 	for _, p := range r.pools {
 		pools = append(pools, p)
@@ -121,10 +169,11 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 	if _, err := ValidateEndpointURL(ctx, target.BaseURL, policy); err != nil {
 		return model.ChatResponse{}, err
 	}
-	pool, err := r.poolForTarget(target)
+	pool, release, err := r.acquirePoolForTarget(target)
 	if err != nil {
 		return model.ChatResponse{}, err
 	}
+	defer release()
 	if req.Model == "" {
 		req.Model = target.ModelID
 	}
@@ -137,7 +186,7 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 	return pool.CompleteStream(ctx, req, onDelta)
 }
 
-func (r *Router) poolForTarget(t *model.LLMTarget) (*Client, error) {
+func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), error) {
 	maxConc := effectiveMaxConcurrent(t.MaxConcurrent, t.BaseURL)
 	defaultMaxTokens := t.MaxTokens
 	if defaultMaxTokens <= 0 {
@@ -151,29 +200,41 @@ func (r *Router) poolForTarget(t *model.LLMTarget) (*Client, error) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, context.Canceled
+		return nil, nil, context.Canceled
 	}
 	var stale *Client
+	var entry *endpointPool
 	if existing, ok := r.pools[t.EndpointID]; ok {
 		if existing.configHash == hash {
-			c := existing.client
-			r.mu.Unlock()
-			return c, nil
+			entry = existing
+		} else {
+			stale = existing.client
 		}
-		stale = existing.client
 	}
-	httpc := NewHTTPClient(URLPolicy{AllowPrivate: t.AllowPrivateURLs}, 0)
-	client := newClientWithOptions(t.BaseURL, t.APIKey, t.Headers, t.ModelID, maxConc, defaultMaxTokens, httpc)
-	r.pools[t.EndpointID] = &endpointPool{
-		client:     client,
-		configHash: hash,
+	if entry == nil {
+		httpc := NewHTTPClient(URLPolicy{AllowPrivate: t.AllowPrivateURLs}, 0)
+		client := newClientWithOptions(t.BaseURL, t.APIKey, t.Headers, t.ModelID, maxConc, defaultMaxTokens, httpc)
+		entry = &endpointPool{
+			client:     client,
+			configHash: hash,
+		}
+		r.pools[t.EndpointID] = entry
 	}
+	entry.inFlight++
+	entry.lastUsed = time.Now()
+	client := entry.client
 	r.mu.Unlock()
 
 	if stale != nil {
 		stale.Close()
 	}
-	return client, nil
+	release := func() {
+		r.mu.Lock()
+		entry.inFlight--
+		entry.lastUsed = time.Now()
+		r.mu.Unlock()
+	}
+	return client, release, nil
 }
 
 func effectiveMaxConcurrent(configured int, baseURL string) int {
@@ -343,7 +404,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 	allowPrivate := false
 	if r.store != nil {
 		if owner, err := r.store.GetUser(ctx, ep.OwnerUserID); err == nil {
-			allowPrivate = owner.IsAdmin() || owner.AllowPrivateLLMEndpoints
+			allowPrivate = !owner.Disabled && (owner.IsAdmin() || owner.AllowPrivateLLMEndpoints)
 		}
 	}
 

@@ -245,4 +245,47 @@ func TestRouterResolutionOrderFailClosedAndPerEndpointConcurrency(t *testing.T) 
 	if _, err := router.ResolveBotModel(ctx, pod, botB, "chat"); !errors.Is(err, model.ErrBotModelUnavailable) {
 		t.Fatalf("deleted explicit model must fail closed, got %v", err)
 	}
+
+	// 8. Disabled user with AllowPrivateLLMEndpoints=true must NOT get AllowPrivate on runtime resolution.
+	disabledUser, err := st.CreateUser(ctx, model.User{
+		ID:                       "disabled-priv",
+		Username:                 "disabled-priv",
+		Role:                     model.UserRoleUser,
+		AllowPrivateLLMEndpoints: true,
+		Disabled:                 true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser disabled: %v", err)
+	}
+	epDis, err := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: disabledUser.ID,
+		Name:        "Disabled Private Ep",
+		BaseURL:     srvA.URL + "/v1",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMEndpoint disabled: %v", err)
+	}
+	mDis, err := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID:  epDis.ID,
+		OwnerUserID: disabledUser.ID,
+		ModelID:     "model-dis",
+		DisplayName: "Model Dis",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMModel disabled: %v", err)
+	}
+	disPod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: disabledUser.ID, CreatedBy: disabledUser.ID, Slug: "dis-pod"})
+	disBot, _ := st.CreateBot(ctx, model.Bot{PodID: disPod.ID, Name: "dis-bot", LLMModelID: mDis.ID})
+	tDis, err := router.ResolveBotModel(ctx, disPod, disBot, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel disabled: %v", err)
+	}
+	if tDis.AllowPrivateURLs {
+		t.Fatalf("disabled user must not have AllowPrivateURLs=true on resolved target")
+	}
+	if _, err := router.CompleteStream(ctx, model.ChatRequest{Target: tDis, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil); !errors.Is(err, llm.ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked for disabled user hitting private endpoint, got %v", err)
+	}
 }

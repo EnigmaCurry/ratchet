@@ -105,6 +105,7 @@ const (
 	toolsProbeTimeout      = 15 * time.Second
 	visionProbeTimeout     = 12 * time.Second
 	maxModelsBodyBytes     = 4 * 1024 * 1024
+	maxDiscoveredModels    = 2000
 )
 
 func collectSecretValues(apiKey string, headers map[string]string) []string {
@@ -120,11 +121,29 @@ func collectSecretValues(apiKey string, headers map[string]string) []string {
 	return vals
 }
 
+func scrubProbeText(s string, apiKey string, headers map[string]string) string {
+	if s == "" {
+		return ""
+	}
+	scrubbed := secrets.ScrubSecrets(s, collectSecretValues(apiKey, headers)...)
+	return truncateErrorText(scrubbed, maxErrorMsgChars)
+}
+
 func scrubProbeErr(err error, apiKey string, headers map[string]string) string {
 	if err == nil {
 		return ""
 	}
-	return secrets.ScrubSecrets(err.Error(), collectSecretValues(apiKey, headers)...)
+	return scrubProbeText(err.Error(), apiKey, headers)
+}
+
+func scrubModelTestResult(res *ModelTestResult, apiKey string, headers map[string]string) {
+	if res == nil {
+		return
+	}
+	res.Error = scrubProbeText(res.Error, apiKey, headers)
+	res.Checks.Completion.Error = scrubProbeText(res.Checks.Completion.Error, apiKey, headers)
+	res.Checks.Tools.Error = scrubProbeText(res.Checks.Tools.Error, apiKey, headers)
+	res.Checks.Vision.Error = scrubProbeText(res.Checks.Vision.Error, apiKey, headers)
 }
 
 func applyEndpointHeaders(req *http.Request, apiKey string, headers map[string]string) {
@@ -153,7 +172,7 @@ func normalizeAPIKeyToken(apiKey string) string {
 	return token
 }
 
-func parseModelsList(raw []byte) ([]DiscoveredModel, error) {
+func parseModelsList(raw []byte) ([]DiscoveredModel, bool, error) {
 	type modelEntry struct {
 		ID               string `json:"id"`
 		Name             string `json:"name"`
@@ -169,14 +188,19 @@ func parseModelsList(raw []byte) ([]DiscoveredModel, error) {
 		Models []modelEntry `json:"models"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	src := env.Data
 	if len(src) == 0 && len(env.Models) > 0 {
 		src = env.Models
 	}
-	seen := make(map[string]struct{}, len(src))
-	out := make([]DiscoveredModel, 0, len(src))
+	capHint := len(src)
+	if capHint > maxDiscoveredModels {
+		capHint = maxDiscoveredModels
+	}
+	seen := make(map[string]struct{}, capHint)
+	out := make([]DiscoveredModel, 0, capHint)
+	truncated := false
 	for _, item := range src {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
@@ -187,6 +211,10 @@ func parseModelsList(raw []byte) ([]DiscoveredModel, error) {
 		}
 		if _, dup := seen[id]; dup {
 			continue
+		}
+		if len(out) >= maxDiscoveredModels {
+			truncated = true
+			break
 		}
 		seen[id] = struct{}{}
 		ctxWin := item.ContextLength
@@ -202,7 +230,7 @@ func parseModelsList(raw []byte) ([]DiscoveredModel, error) {
 		out = append(out, DiscoveredModel{ID: id, ContextWindow: ctxWin})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return out, truncated, nil
 }
 
 // DiscoverModels queries GET {base_url}/models on an OpenAI-compatible
@@ -215,7 +243,8 @@ func DiscoverModels(ctx context.Context, cfg ProbeEndpointConfig) (DiscoverResul
 	tctx, cancel := context.WithTimeout(ctx, discoverTimeout)
 	defer cancel()
 
-	httpc := NewHTTPClient(cfg.Policy, discoverTimeout)
+	httpc := NewProbeHTTPClient(cfg.Policy, discoverTimeout)
+	defer httpc.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(tctx, http.MethodGet, baseURL+"/models", nil)
 	if err != nil {
 		return DiscoverResult{}, fmt.Errorf("llm: build discover request: %w", err)
@@ -249,13 +278,18 @@ func DiscoverModels(ctx context.Context, cfg ProbeEndpointConfig) (DiscoverResul
 	if err != nil {
 		return DiscoverResult{}, fmt.Errorf("llm: read models response: %s", scrubProbeErr(err, cfg.APIKey, cfg.Headers))
 	}
-	models, err := parseModelsList(raw)
+	models, truncated, err := parseModelsList(raw)
 	if err != nil {
-		return DiscoverResult{}, fmt.Errorf("llm: parse /models JSON: %v", err)
+		return DiscoverResult{}, fmt.Errorf("llm: parse /models JSON: %s", scrubProbeErr(err, cfg.APIKey, cfg.Headers))
+	}
+	var note string
+	if truncated {
+		note = fmt.Sprintf("Showing first %d models returned by /models; enter other model IDs manually.", maxDiscoveredModels)
 	}
 	return DiscoverResult{
 		Models:    models,
 		Supported: true,
+		Note:      note,
 	}, nil
 }
 
@@ -274,7 +308,8 @@ func TestEndpoint(ctx context.Context, cfg ProbeEndpointConfig) EndpointTestResu
 	tctx, cancel := context.WithTimeout(ctx, endpointTestTimeout)
 	defer cancel()
 
-	httpc := NewHTTPClient(cfg.Policy, endpointTestTimeout)
+	httpc := NewProbeHTTPClient(cfg.Policy, endpointTestTimeout)
+	defer httpc.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(tctx, http.MethodGet, baseURL+"/models", nil)
 	if err != nil {
 		return EndpointTestResult{
@@ -339,7 +374,7 @@ func TestEndpoint(ctx context.Context, cfg ProbeEndpointConfig) EndpointTestResu
 			Error:      scrubProbeErr(err, cfg.APIKey, cfg.Headers),
 		}
 	}
-	models, perr := parseModelsList(raw)
+	models, _, perr := parseModelsList(raw)
 	if perr != nil {
 		return EndpointTestResult{
 			OK:         true,
@@ -388,11 +423,13 @@ func TestModel(ctx context.Context, cfg ProbeEndpointConfig, modelID string, inc
 	totalCtx, totalCancel := context.WithTimeout(ctx, modelTestTotalTimeout)
 	defer totalCancel()
 
+	httpc := NewProbeHTTPClient(cfg.Policy, 0)
+	defer httpc.CloseIdleConnections()
 	probeClient := &probeInvoker{
 		baseURL: baseURL,
 		apiKey:  cfg.APIKey,
 		headers: cfg.Headers,
-		httpc:   NewHTTPClient(cfg.Policy, 0),
+		httpc:   httpc,
 	}
 
 	// 1. Streaming completion probe.
@@ -401,6 +438,7 @@ func TestModel(ctx context.Context, cfg ProbeEndpointConfig, modelID string, inc
 	if !comp.OK {
 		res.Status = model.LLMTestStatusError
 		res.Error = comp.Error
+		scrubModelTestResult(&res, cfg.APIKey, cfg.Headers)
 		return res
 	}
 
@@ -424,6 +462,7 @@ func TestModel(ctx context.Context, cfg ProbeEndpointConfig, modelID string, inc
 			res.Error = "vision failed: " + res.Checks.Vision.Error
 		}
 	}
+	scrubModelTestResult(&res, cfg.APIKey, cfg.Headers)
 	return res
 }
 
@@ -485,18 +524,18 @@ func (p *probeInvoker) callOnce(ctx context.Context, req model.ChatRequest, onDe
 	}
 	ct := resp.Header.Get("Content-Type")
 	if strings.Contains(ct, "application/json") {
-		cr, perr := parseNonStreaming(resp.Body)
+		cr, perr := parseNonStreamingWithLimits(resp.Body, maxProbeBodyBytes)
 		return cr, false, perr
 	}
 	sawDelta := false
-	cr, perr := parseSSE(ctx, resp.Body, func(d model.StreamDelta) {
+	cr, perr := parseSSEWithLimits(ctx, resp.Body, func(d model.StreamDelta) {
 		if d.ContentDelta != "" || d.ReasoningDelta != "" {
 			sawDelta = true
 		}
 		if onDelta != nil {
 			onDelta(d)
 		}
-	})
+	}, maxProbeBodyBytes, maxProbeContentBytes)
 	return cr, sawDelta, perr
 }
 
@@ -595,10 +634,11 @@ func runToolsProbe(parent context.Context, p *probeInvoker, modelID string) Tool
 	}
 	tc := resp1.ToolCalls[0]
 	if tc.Function.Name != "ratchet_test_ping" {
+		gotName := truncateErrorText(scrubProbeText(tc.Function.Name, p.apiKey, p.headers), 128)
 		return ToolsCheckResult{
 			OK:        false,
 			LatencyMS: time.Since(start).Milliseconds(),
-			Error:     fmt.Sprintf("model called unexpected tool %q instead of ratchet_test_ping", tc.Function.Name),
+			Error:     fmt.Sprintf("model called unexpected tool %q instead of ratchet_test_ping", gotName),
 		}
 	}
 	var parsedArgs map[string]any
@@ -606,7 +646,7 @@ func runToolsProbe(parent context.Context, p *probeInvoker, modelID string) Tool
 		return ToolsCheckResult{
 			OK:        false,
 			LatencyMS: time.Since(start).Milliseconds(),
-			Error:     fmt.Sprintf("tool call arguments are not valid JSON: %v", err),
+			Error:     fmt.Sprintf("tool call arguments are not valid JSON: %s", scrubProbeErr(err, p.apiKey, p.headers)),
 		}
 	}
 	callID := strings.TrimSpace(tc.ID)

@@ -118,6 +118,9 @@ func (c *Client) Close() {
 	}
 	c.mu.Unlock()
 	c.cond.Broadcast()
+	if c.httpc != nil {
+		c.httpc.CloseIdleConnections()
+	}
 }
 
 var _ model.LLMClient = (*Client)(nil)
