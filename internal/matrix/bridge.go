@@ -321,9 +321,11 @@ func (b *Bridge) onHistoryReset(podID string) {
 	b.spawn(noticeTimeout, func(ctx context.Context) {
 		rooms, _ := b.store.ListMatrixRooms(ctx, podID)
 		for _, r := range rooms {
-			if r.State == model.MatrixRoomActive {
-				b.sendNotice(ctx, r, "This bot's history was reset in Ratchet. The messages above stay in Matrix, but the bot no longer remembers them.")
+			room, ok, err := b.canSend(ctx, r.BotID)
+			if err != nil || !ok {
+				continue
 			}
+			b.sendNotice(ctx, room, "This bot's history was reset in Ratchet. The messages above stay in Matrix, but the bot no longer remembers them.")
 		}
 	})
 }

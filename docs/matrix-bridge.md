@@ -120,10 +120,12 @@ namespaces:
   rooms: []
 ```
 
-`ratchet doctor` checks the token and server name, then uses the appservice ping
-endpoint to test both directions. The homeserver must trust Ratchet's TLS
-certificate, so `RATCHET_TLS_MODE=selfsigned` fails this check unless that
-certificate is explicitly trusted there.
+`ratchet doctor` checks the token and server name, checks the homeserver's
+HTTP `Date` header for clock skew against Ratchet (warning if they differ by
+more than 5 seconds), and uses the appservice ping endpoint to test both
+directions. The homeserver must trust Ratchet's TLS certificate, so
+`RATCHET_TLS_MODE=selfsigned` fails this check unless that certificate is
+explicitly trusted there.
 
 ### When disabled
 
@@ -283,10 +285,13 @@ persists acknowledged transaction IDs (`matrix_transactions`) and handled event
 IDs (`matrix_seen_events`) across restarts, caps each batch (8 MiB, 1,000
 events) and bounds concurrent transactions and background tasks. It returns
 `200` once each event is stored or deliberately rejected — including
-non-transient engine refusals, which post a sanitized room notice rather than
-retrying — and `503` only for temporary faults such as a locked database. A
-transiently failing event that fails five times is dropped, with a notice
-asking the owner to send it again.
+allowlisted permanent engine refusals (locked Pod, disabled account, quota,
+unapproved image), which post a sanitized room notice rather than retrying —
+and `503` for temporary or unknown faults (such as a locked or closing
+database, context cancellation or shutdown), never recording undelivered events
+as seen while shutting down. A transiently failing event that fails five times
+during normal operation is dropped, with a notice asking the owner to send it
+again.
 
 ### 7.2 Ratchet to Matrix
 
@@ -334,6 +339,13 @@ up in both directions. After being **switched off**, it must not replay anything
   before any idle-room reply or leave transition. This matters because a
   homeserver queues events while Ratchet isn't accepting them, and stale
   prompts or delayed leave events must not execute or undo a re-invite.
+- Keep the Ratchet host and the Matrix homeserver synchronized with NTP: if the
+  homeserver's clock trails Ratchet's, messages sent right after enabling or
+  resetting will have `origin_server_ts < bridge_from` and be dropped as stale.
+  Every dropped stale owner message is logged (IDs and timestamps only, never
+  content), and recent drops in an active room post one rate-limited notice
+  asking the owner to resend. `ratchet doctor` also warns when the homeserver's
+  clock differs by more than 5 seconds.
 - Resetting a Pod's history advances `bridge_from` inside the reset transaction
   and keeps `matrix_seen_events`, so wiping `mailbox_events` never reopens
   replay.
@@ -391,7 +403,7 @@ All tables are created whether or not the bridge is enabled.
 ```sql
 CREATE TABLE matrix_links (
     user_id     TEXT PRIMARY KEY,
-    mxid        TEXT NOT NULL UNIQUE,
+    mxid        TEXT NOT NULL UNIQUE,            -- plus UNIQUE INDEX on LOWER(mxid)
     dm_room_id  TEXT NOT NULL DEFAULT '',
     verified_at INTEGER NOT NULL
 );

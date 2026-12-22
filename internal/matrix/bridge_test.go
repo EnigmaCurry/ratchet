@@ -1905,3 +1905,35 @@ func TestStaleOwnerMessageLogsAndPostsRateLimitedNotice(t *testing.T) {
 		t.Fatalf("log leaked message content:\n%s", logged)
 	}
 }
+
+func TestHistoryResetUsesCanSendAndArchiveSkipsUnusableRoom(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	// 1. onHistoryReset must check canSend(): if room MXID no longer matches
+	// the owner's current link, no reset notice may be posted.
+	if err := e.st.SetMatrixRoomMXID(ctx, e.bot.ID, "@former:example.com"); err != nil {
+		t.Fatal(err)
+	}
+	e.b.onHistoryReset(e.pod.ID)
+	e.stop()
+	if got := e.posted(); got != "" {
+		t.Fatalf("onHistoryReset posted notice despite canSend=false: %q", got)
+	}
+
+	// 2. OnBotArchived must skip unusable (homeserver-encrypted) rooms.
+	e.start()
+	if err := e.st.SetMatrixRoomMXID(ctx, e.bot.ID, me); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.SetMatrixRoomState(ctx, e.bot.ID, model.MatrixRoomActive, model.MatrixRoomUnusable); err != nil {
+		t.Fatal(err)
+	}
+	e.b.OnBotArchived(ctx, e.bot.ID)
+	e.stop()
+	if got := e.posted(); got != "" {
+		t.Fatalf("OnBotArchived posted notice to unusable room: %q", got)
+	}
+}

@@ -362,7 +362,7 @@ func (b *Bridge) OnPodDeleted(podID string) {
 func (b *Bridge) OnBotArchived(ctx context.Context, botID string) {
 	b.stopTyping(botID)
 	room, err := b.store.GetMatrixRoom(ctx, botID)
-	if err != nil || room.RoomID == "" || room.MXID == "" {
+	if err != nil || room.RoomID == "" || room.MXID == "" || room.State == model.MatrixRoomUnusable {
 		b.Kick()
 		return
 	}
