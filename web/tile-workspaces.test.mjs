@@ -390,3 +390,82 @@ test("per-workspace arrangeAlgo persists, defaults to grid, and follows rename/m
   assert.equal(W.workspaceArrangeAlgo(corrupt.workspaces[0]), "grid");
   assert.equal("arrangeAlgo" in corrupt.workspaces[0], false);
 });
+
+test("temporary maximized workspace id is rejected by every persistent workspace operation", () => {
+  const doc = W.seedTileWorkspaces(leaf("c1", "bot-a"), "c1");
+  assert.equal(W.isMaximizedTileWorkspaceId(W.MAXIMIZED_TILE_WORKSPACE_ID), true);
+  assert.equal(W.isMaximizedTileWorkspaceId("ws1"), false);
+  assert.equal(W.isTileWorkspaceId(W.MAXIMIZED_TILE_WORKSPACE_ID), false, "cannot enter stored document");
+  assert.equal(W.addTileWorkspace(doc, W.MAXIMIZED_TILE_WORKSPACE_ID), null);
+  assert.equal(W.putTileWorkspaceTree(doc, { id: W.MAXIMIZED_TILE_WORKSPACE_ID, tileRoot: leaf("c1", "bot-a") }), doc);
+  assert.equal(W.renameTileWorkspace(doc, W.MAXIMIZED_TILE_WORKSPACE_ID, "Renamed"), null);
+  assert.equal(W.closeTileWorkspace(doc, W.MAXIMIZED_TILE_WORKSPACE_ID), null);
+  assert.equal(W.moveTileWorkspace(doc, W.MAXIMIZED_TILE_WORKSPACE_ID, 0), null);
+  const cleaned = W.sanitizeTileWorkspaces({
+    v: 1,
+    workspaces: [
+      { id: "ws1", name: "Workspace 1", tileRoot: leaf("c1", "bot-a"), focusedTileId: "c1" },
+      { id: W.MAXIMIZED_TILE_WORKSPACE_ID, name: "Temp", tileRoot: leaf("c1", "bot-a") },
+    ],
+    closed: [W.MAXIMIZED_TILE_WORKSPACE_ID],
+  });
+  assert.deepEqual(ids(cleaned), ["ws1"]);
+  assert.deepEqual(cleaned.closed, []);
+});
+
+test("createMaximizedTileState, reconcileMaximizedTileState, workspaceTabEntries, and cycle target", () => {
+  let doc = W.seedTileWorkspaces(split("s1", "horizontal", 0.5, leaf("c1", "bot-a"), term("t1", "pod-1")), "c1");
+  doc = W.addTileWorkspace(doc, "w2", "Second");
+
+  // Creating state requires an existing workspace and an existing tile leaf.
+  assert.equal(W.createMaximizedTileState(doc, "missing", "c1"), null);
+  assert.equal(W.createMaximizedTileState(doc, "ws1", "nope"), null);
+  assert.equal(W.createMaximizedTileState(doc, "w2", "c1"), null);
+  const maxChat = W.createMaximizedTileState(doc, "ws1", "c1");
+  assert.deepEqual(maxChat, { homeWorkspaceId: "ws1", tileId: "c1" });
+  const maxTerm = W.createMaximizedTileState(doc, "ws1", "t1");
+  assert.deepEqual(maxTerm, { homeWorkspaceId: "ws1", tileId: "t1" });
+
+  // Live tree override works even before the home workspace is saved to doc.
+  const liveRoot = split("s2", "vertical", 0.5, leaf("c1", "bot-a"), prev("p1", "pod-1"));
+  const maxLive = W.createMaximizedTileState(doc, "ws1", "p1", liveRoot);
+  assert.deepEqual(maxLive, { homeWorkspaceId: "ws1", tileId: "p1" });
+  assert.equal(W.reconcileMaximizedTileState(maxLive, doc, "ws1", liveRoot), maxLive);
+  assert.equal(W.reconcileMaximizedTileState(maxLive, doc, "ws1", leaf("c1", "bot-a")), null, "cleared when tile closes");
+
+  // Deleting the home workspace invalidates the maximized state.
+  const afterCloseHome = W.closeTileWorkspace(doc, "ws1").doc;
+  assert.equal(W.reconcileMaximizedTileState(maxChat, afterCloseHome), null);
+
+  // Tab entries show normal workspaces inactive and append the active temporary tab.
+  const normalEntries = W.workspaceTabEntries(doc, "ws1", null, "");
+  assert.equal(normalEntries.length, 2);
+  assert.equal(normalEntries[0].active, true);
+  assert.equal(normalEntries[0].temporary, false);
+  assert.equal(normalEntries[1].active, false);
+
+  const maxEntries = W.workspaceTabEntries(doc, "ws1", maxTerm, "  Terminal · Alpha  ");
+  assert.equal(maxEntries.length, 3);
+  assert.equal(maxEntries[0].active, false);
+  assert.equal(maxEntries[1].active, false);
+  assert.deepEqual(maxEntries[2], {
+    id: W.MAXIMIZED_TILE_WORKSPACE_ID,
+    name: "Terminal · Alpha",
+    temporary: true,
+    active: true,
+    homeWorkspaceId: "ws1",
+    tileId: "t1",
+    workspace: null,
+  });
+
+  // Blank label falls back to "Maximized"; long label truncates to MAX_TILE_WORKSPACE_NAME.
+  assert.equal(W.workspaceTabEntries(doc, "ws1", maxTerm, "   ")[2].name, "Maximized");
+  assert.equal(W.workspaceTabEntries(doc, "ws1", maxTerm, "A".repeat(80))[2].name.length, W.MAX_TILE_WORKSPACE_NAME);
+
+  // Cycling from temporary tab at end: prev -> last workspace, next -> first workspace.
+  assert.equal(W.cycleWorkspaceTargetFromMaximized(doc, -1), "w2");
+  assert.equal(W.cycleWorkspaceTargetFromMaximized(doc, 1), "ws1");
+  const singleDoc = W.seedTileWorkspaces(leaf("c1", "bot-a"), "c1");
+  assert.equal(W.cycleWorkspaceTargetFromMaximized(singleDoc, -1), "ws1");
+  assert.equal(W.cycleWorkspaceTargetFromMaximized(singleDoc, 1), "ws1");
+});

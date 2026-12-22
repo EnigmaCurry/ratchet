@@ -75,6 +75,12 @@ import {
   neighborTileId,
   tileShortcutOf,
   workspaceArrangeAlgo,
+  MAXIMIZED_TILE_WORKSPACE_ID,
+  isMaximizedTileWorkspaceId,
+  createMaximizedTileState,
+  reconcileMaximizedTileState,
+  workspaceTabEntries,
+  cycleWorkspaceTargetFromMaximized,
 } from "/tile-workspaces.js";
 import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices, shaderViewStepView } from "/podservices.js";
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
@@ -848,6 +854,7 @@ function adoptStoredTileLayout(opts = {}) {
   }
   state.focusedToolTileId = "";
   state.narrowTileId = "";
+  if (typeof leaveMaximizedTile === "function") leaveMaximizedTile({ render: false });
   if (state.pods.length) reconcileTileTreeWithPods();
   else persistTileLayout();
   if (opts.render === false || !initialDeepLinkHandled) return;
@@ -1028,6 +1035,8 @@ function tiledRootNode() {
 }
 
 function getVisibleTileLeaves() {
+  const maxLeaf = typeof maximizedTileLeaf === "function" ? maximizedTileLeaf() : null;
+  if (maxLeaf) return [maxLeaf];
   const all = collectTileLeaves(state.tileRoot);
   if (!all.length) return [];
   if (state.tileCollapsed || all.length === 1) {
@@ -1150,6 +1159,7 @@ function reconcileTileTreeWithPods() {
   syncFocusedSelectionFromTileTree();
   if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
   if (state.narrowTileId && !findTileLeafById(state.tileRoot, state.narrowTileId)) showNarrowChat({ skipRender: true });
+  if (typeof syncMaximizedTileState === "function") syncMaximizedTileState();
   persistTileLayout();
   persistSelectedBot();
 }
@@ -1662,13 +1672,168 @@ function newTileWorkspaceId() {
   return `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 }
 
+// ---- Maximized tile temporary workspace ------------------------------------
+// In-memory only (never persisted to storage or synced across tabs): while set,
+// that single tile fills #main and appears as a gold temporary tab in the
+// header, leaving the home workspace's stored tree untouched.
+let maximizedTile = null;
+
+function syncMaximizedTileState() {
+  if (!maximizedTile) return null;
+  const doc = currentTileWorkspaces();
+  const next = reconcileMaximizedTileState(maximizedTile, doc, activeTileWorkspaceId, state.tileRoot);
+  if (!next) {
+    leaveMaximizedTile({ render: false });
+    return null;
+  }
+  return next;
+}
+
+function maximizedTileLeaf() {
+  const cur = syncMaximizedTileState();
+  if (!cur || cur.homeWorkspaceId !== activeTileWorkspaceId) return null;
+  return findTileLeafById(state.tileRoot, cur.tileId) || null;
+}
+
+function isAnyTileMaximized() {
+  return Boolean(maximizedTileLeaf());
+}
+
+function isTileMaximized(tileId) {
+  const leaf = maximizedTileLeaf();
+  return Boolean(leaf && tileId && leaf.id === tileId);
+}
+
+function effectiveActiveWorkspaceId() {
+  return isAnyTileMaximized() ? MAXIMIZED_TILE_WORKSPACE_ID : activeTileWorkspaceId;
+}
+
+function tileDisplayTitle(leaf) {
+  if (!leaf) return "Maximized";
+  if (isToolTileLeaf(leaf)) {
+    const pod = (state.pods || []).find((p) => p.id === toolTilePodId(leaf)) || null;
+    const podName = pod ? pod.display_name || pod.slug : "";
+    const label = typeof toolTileLeafLabel === "function" ? toolTileLeafLabel(leaf) : typeof toolTileKindLabel === "function" ? toolTileKindLabel(leaf.kind) : leaf.kind || "Tool";
+    return podName ? `${label} · ${podName}` : label;
+  }
+  const bot = leaf.botId ? findBot(leaf.botId) : null;
+  const pod = bot ? findPodForBot(bot.id) : leaf.podId ? (state.pods || []).find((p) => p.id === leaf.podId) || null : null;
+  if (pod && isPodLocked(pod)) return pod.display_name || pod.slug || "Locked Pod";
+  if (!bot) return "Empty pane";
+  if (isTaskBot(bot)) {
+    const parent = findParentBot(bot.id);
+    const title = typeof taskTitle === "function" ? taskTitle(bot) : botLabel(bot);
+    return `${parent ? botLabel(parent) : "Task"} › ${title}`;
+  }
+  return botLabel(bot);
+}
+
+function maximizeTile(tileId) {
+  if (!tileId || isAnyTileMaximized()) return false;
+  const doc = currentTileWorkspaces();
+  const next = createMaximizedTileState(doc, activeTileWorkspaceId, tileId, state.tileRoot);
+  if (!next) return false;
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!leaf) return false;
+
+  if (typeof closeContextMenu === "function") closeContextMenu();
+  closePaneMenu();
+
+  if (isToolTileLeaf(leaf)) {
+    state.focusedToolTileId = leaf.id;
+  } else {
+    state.focusedToolTileId = "";
+    if (state.focusedTileId !== leaf.id) {
+      state.focusedTileId = leaf.id;
+      if (typeof syncFocusedSelectionFromTileTree === "function") syncFocusedSelectionFromTileTree();
+      state.mountedBotId = state.selectedBotId || null;
+      persistTileLayout();
+      if (typeof persistSelectedBot === "function") persistSelectedBot();
+      if (state.selectedBotId) {
+        syncBotHash(state.selectedBotId);
+        if (typeof ensureSpeechHistoryLoaded === "function") ensureSpeechHistoryLoaded(state.selectedBotId);
+      }
+    }
+  }
+  // Prune auto-TTS from other tiles while multi-tile is still active (before
+  // maximizedTile hides them and isMultiTileActive() becomes false).
+  pruneUnfocusedAutoTts();
+
+  maximizedTile = next;
+
+  if (
+    typeof pushMobileBackLayer === "function" &&
+    (state.tileCollapsed || (typeof isNarrowWorkspace === "function" && isNarrowWorkspace()))
+  ) {
+    pushMobileBackLayer("maximize");
+  }
+  // A recording aimed at a chat that is now hidden is dropped.
+  if (voice.state !== "idle" && voice.target && voice.target.botId && (!isChatTileLeaf(leaf) || leaf.botId !== voice.target.botId)) {
+    finishVoice(false);
+  }
+  renderSidebar();
+  renderMain({ scroll: "keep" });
+  markShownChatsRead();
+  syncTwaPttArm();
+  return true;
+}
+
+// The single exit from maximize. By default (render: true), restores the home
+// workspace immediately so any caller that opens/places/focuses/scrolls tiles
+// sees real home geometry (sibling chat scroll positions are preserved by
+// renderMainTiles's rt.detachedScrollSnap and armOpenBottomPin). Callers that
+// immediately render themselves (closeTile/closeToolTile) or switch away from
+// the home workspace (switchTileWorkspace, rescue) pass `{ render: false }`.
+function leaveMaximizedTile(opts = {}) {
+  if (!maximizedTile) return false;
+  maximizedTile = null;
+  if (!opts.skipHistory && typeof popMobileBackLayer === "function") {
+    popMobileBackLayer("maximize", Boolean(opts.fromPopstate));
+  }
+  if (typeof closeContextMenu === "function") closeContextMenu();
+  closePaneMenu();
+  if (opts.render === false) return true;
+  renderSidebar();
+  renderMain({ scroll: "keep" });
+  void ensureVisibleTileThreadsLoaded();
+  markShownChatsRead();
+  syncTwaPttArm();
+  sendPresence();
+  return true;
+}
+
+function restoreMaximizedTile(opts = {}) {
+  return leaveMaximizedTile(opts);
+}
+
+function toggleMaximizeTile(tileId) {
+  if (isTileMaximized(tileId)) return leaveMaximizedTile();
+  if (isAnyTileMaximized()) return false;
+  return maximizeTile(tileId);
+}
+
+function tileMaximizeMenuItemHTML(tileId) {
+  if (!tileId || typeof contextMenuItemHTML !== "function") return "";
+  if (isTileMaximized(tileId)) {
+    return contextMenuItemHTML("Restore", "tile-restore", { icon: "↩", extra: `data-tile-id="${escAttr(tileId)}"` });
+  }
+  if (isAnyTileMaximized()) return "";
+  return contextMenuItemHTML("Maximize", "tile-maximize", { icon: "⤢", extra: `data-tile-id="${escAttr(tileId)}"` });
+}
+
 // Shows workspace `id` in this tab. The tiles going out of sight are
 // unmounted by the render (renderMainTiles disposes every mounted tile not in
 // the tree); what was typed in their chats is kept as drafts first. Empty
 // workspaces stay empty and display their workspace desktop.
 function switchTileWorkspace(id) {
-  if (!id || id === activeTileWorkspaceId) return false;
+  if (!id || isMaximizedTileWorkspaceId(id)) return false;
+  if (isAnyTileMaximized()) {
+    if (id === activeTileWorkspaceId) return leaveMaximizedTile();
+  } else if (id === activeTileWorkspaceId) {
+    return false;
+  }
   if (!findTileWorkspace(currentTileWorkspaces(), id)) return false;
+  leaveMaximizedTile({ render: false });
   for (const leaf of collectChatTileLeaves(state.tileRoot)) if (leaf.botId) captureComposerDraft(leaf.botId);
   if (state.narrowTileId) showNarrowChat({ skipRender: true });
   closePaneMenu();
@@ -1713,7 +1878,15 @@ function switchTileWorkspace(id) {
 
 // The workspace `delta` tabs away (wrapping around).
 function cycleTileWorkspace(delta) {
-  const id = adjacentTileWorkspaceId(currentTileWorkspaces(), activeTileWorkspaceId, delta);
+  const doc = currentTileWorkspaces();
+  if (isAnyTileMaximized()) {
+    const id = cycleWorkspaceTargetFromMaximized(doc, delta);
+    if (!id) return;
+    if (id === activeTileWorkspaceId) restoreMaximizedTile();
+    else switchTileWorkspace(id);
+    return;
+  }
+  const id = adjacentTileWorkspaceId(doc, activeTileWorkspaceId, delta);
   if (id) switchTileWorkspace(id);
 }
 
@@ -1753,6 +1926,10 @@ function renameTileWorkspaceTab(id) {
 // copy of the workspace (another tab may have added tiles to it), read again
 // for the confirm and once more for the close itself.
 function closeTileWorkspaceTab(id) {
+  if (isMaximizedTileWorkspaceId(id)) {
+    restoreMaximizedTile();
+    return;
+  }
   const doc = baseTileWorkspaces();
   const ws = findTileWorkspace(doc, id);
   if (!ws || doc.workspaces.length <= 1) return;
@@ -1852,9 +2029,18 @@ function adoptStoredTileWorkspaces() {
   if (!tileLayoutMigrationSettled) return;
   const stored = readStoredTileWorkspaces();
   if (!stored) return;
+  const hadMax = maximizedTile;
+  const storedHome = hadMax ? findTileWorkspace(stored, hadMax.homeWorkspaceId) : null;
+  const homeChangedOutFromUnder = Boolean(hadMax && (!storedHome || !findTileLeafById(storedHome.tileRoot, hadMax.tileId)));
   takeTileWorkspaceDoc(mergedTileWorkspaces(stored));
   if (!findTileWorkspace(tileWorkspaceDoc, activeTileWorkspaceId)) {
+    leaveMaximizedTile({ render: false });
     rescueClosedTileWorkspace();
+    return;
+  }
+  if (homeChangedOutFromUnder) {
+    leaveMaximizedTile();
+    if (typeof syncPodViewDots === "function") syncPodViewDots();
     return;
   }
   renderHeader();
@@ -1864,9 +2050,11 @@ function adoptStoredTileWorkspaces() {
 
 // What the hidden workspaces have waiting (tileWorkspaceMarks).
 function currentTileWorkspaceMarks(doc = currentTileWorkspaces()) {
-  return tileWorkspaceMarks(doc, activeTileWorkspaceId, {
-    unreadOf: (botId) => state.unreadCountByBot.get(botId) || 0,
-    hasDot: (botId) => state.botToolDots.has(botId),
+  const maxActive = isAnyTileMaximized();
+  const visibleBots = maxActive && typeof getVisibleTileBotIds === "function" ? new Set(getVisibleTileBotIds()) : null;
+  return tileWorkspaceMarks(doc, maxActive ? MAXIMIZED_TILE_WORKSPACE_ID : activeTileWorkspaceId, {
+    unreadOf: (botId) => (visibleBots && visibleBots.has(botId) ? 0 : state.unreadCountByBot.get(botId) || 0),
+    hasDot: (botId) => (visibleBots && visibleBots.has(botId) ? false : state.botToolDots.has(botId)),
   });
 }
 
@@ -1904,6 +2092,9 @@ function tileWorkspaceMarkHTML(mark) {
 // workspace, since at least one workspace always stays).
 function renderTileWorkspaceTabs() {
   const doc = currentTileWorkspaces();
+  const maxLeaf = maximizedTileLeaf();
+  const maxLabel = maxLeaf ? tileDisplayTitle(maxLeaf) : "";
+  const entries = workspaceTabEntries(doc, activeTileWorkspaceId, maxLeaf ? maximizedTile : null, maxLabel);
   const marks = currentTileWorkspaceMarks(doc);
   drawnTileWorkspaceMarksKey = tileWorkspaceMarksKey(marks);
   const add =
@@ -1911,8 +2102,16 @@ function renderTileWorkspaceTabs() {
       ? `<button type="button" class="tile-ws-add" data-action="tile-ws-add" title="New workspace (Ctrl+Alt+PageUp/PageDown switch)" aria-label="New workspace">＋</button>`
       : "";
   const canClose = doc.workspaces.length > 1;
-  const tabs = doc.workspaces.map((w) => {
-    const active = w.id === activeTileWorkspaceId;
+  const hasMultipleTabs = entries.length > 1;
+  const tabs = entries.map((entry) => {
+    if (entry.temporary) {
+      const title = `${entry.name} · temporary maximized workspace (click × to restore)`;
+      return `<div class="tile-ws-tab is-active is-temp" draggable="false" data-ws-id="${escAttr(entry.id)}" data-ws-temp="1">
+        <button type="button" class="tile-ws-tab-btn" role="tab" aria-selected="true" data-action="tile-ws-switch" data-ws-id="${escAttr(entry.id)}" title="${escAttr(title)}"><span class="tile-ws-name">${esc(entry.name)}</span></button><button type="button" class="tile-ws-close" data-action="tile-ws-close" data-ws-id="${escAttr(entry.id)}" title="Restore tile to its workspace" aria-label="${escAttr(`Close temporary workspace ${entry.name}`)}">×</button>
+      </div>`;
+    }
+    const w = entry.workspace;
+    const active = entry.active;
     const mark = marks.get(w.id);
     const title = tileWorkspaceTitle(w, mark) + (active ? " · double-click to rename" : "");
     const closeBtn = canClose
@@ -1928,7 +2127,7 @@ function renderTileWorkspaceTabs() {
   // width (which would scroll it again).
   return `<div class="tile-ws-bar">
       <div class="tile-ws-strip">
-        <div class="tile-ws-tabs${canClose ? "" : " is-single"}" role="tablist" aria-label="Workspaces">${tabs.join("")}</div>
+        <div class="tile-ws-tabs${hasMultipleTabs ? "" : " is-single"}" role="tablist" aria-label="Workspaces">${tabs.join("")}</div>
         <button type="button" class="tile-ws-scroll is-left" data-action="tile-ws-scroll" data-dir="-1" tabindex="-1" title="More workspaces" aria-label="Scroll the workspaces left">‹</button>
         <button type="button" class="tile-ws-scroll is-right" data-action="tile-ws-scroll" data-dir="1" tabindex="-1" title="More workspaces" aria-label="Scroll the workspaces right">›</button>
       </div>
@@ -1971,8 +2170,9 @@ function syncTileWorkspaceStrip() {
     const ar = active.getBoundingClientRect();
     const left = ar.left - sr.left + strip.scrollLeft;
     const right = left + ar.width;
-    if (tileWsStripScroll.activeId !== activeTileWorkspaceId || tileWsStripScroll.width !== strip.clientWidth) {
-      tileWsStripScroll.activeId = activeTileWorkspaceId;
+    const curActiveId = typeof effectiveActiveWorkspaceId === "function" ? effectiveActiveWorkspaceId() : activeTileWorkspaceId;
+    if (tileWsStripScroll.activeId !== curActiveId || tileWsStripScroll.width !== strip.clientWidth) {
+      tileWsStripScroll.activeId = curActiveId;
       tileWsStripScroll.width = strip.clientWidth;
       const pad = 30; // clear of the arrow and fade over each end
       if (left - pad < strip.scrollLeft) strip.scrollLeft = Math.max(0, left - pad);
@@ -2010,14 +2210,14 @@ function wireTileWorkspaceTabDrag() {
   };
   document.addEventListener("dragstart", (e) => {
     const tab = tabOf(e);
-    if (!tab || !e.dataTransfer) return;
+    if (!tab || tab.dataset.wsTemp === "1" || !e.dataTransfer) return;
     e.dataTransfer.setData(TILE_WORKSPACE_DRAG_MIME, tab.dataset.wsId || "");
     e.dataTransfer.effectAllowed = "move";
     tab.classList.add("is-dragging");
   });
   document.addEventListener("dragover", (e) => {
     const tab = tabOf(e);
-    if (!tab || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes(TILE_WORKSPACE_DRAG_MIME)) return;
+    if (!tab || tab.dataset.wsTemp === "1" || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes(TILE_WORKSPACE_DRAG_MIME)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     clearMarks();
@@ -2025,7 +2225,7 @@ function wireTileWorkspaceTabDrag() {
   });
   document.addEventListener("drop", (e) => {
     const tab = tabOf(e);
-    if (!tab || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes(TILE_WORKSPACE_DRAG_MIME)) return;
+    if (!tab || tab.dataset.wsTemp === "1" || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes(TILE_WORKSPACE_DRAG_MIME)) return;
     e.preventDefault();
     clearMarks();
     const id = e.dataTransfer.getData(TILE_WORKSPACE_DRAG_MIME);
@@ -2045,11 +2245,13 @@ function wireTileWorkspaceTabDrag() {
   // any workspace tab opens Rename / Close actions on touch and desktop alike.
   document.addEventListener("dblclick", (e) => {
     const btn = e.target && e.target.closest ? e.target.closest(".tile-ws-tab-btn") : null;
-    if (btn && btn.dataset.wsId === activeTileWorkspaceId) renameTileWorkspaceTab(btn.dataset.wsId);
+    if (btn && !isMaximizedTileWorkspaceId(btn.dataset.wsId) && !isAnyTileMaximized() && btn.dataset.wsId === activeTileWorkspaceId) {
+      renameTileWorkspaceTab(btn.dataset.wsId);
+    }
   });
   document.addEventListener("contextmenu", (e) => {
     const tab = tabOf(e);
-    if (!tab || typeof openContextMenu !== "function" || typeof contextMenuItemHTML !== "function") return;
+    if (!tab || tab.dataset.wsTemp === "1" || typeof openContextMenu !== "function" || typeof contextMenuItemHTML !== "function") return;
     const wsId = tab.dataset.wsId || "";
     const doc = currentTileWorkspaces();
     if (!findTileWorkspace(doc, wsId)) return;
@@ -2086,6 +2288,11 @@ function tileShortcutKeydown(e) {
 function runTileShortcut(action) {
   if (action === "workspace-prev") return cycleTileWorkspace(-1);
   if (action === "workspace-next") return cycleTileWorkspace(1);
+  const maxLeaf = maximizedTileLeaf();
+  if (maxLeaf) {
+    if (action === "close-tile") closeTile(maxLeaf.id);
+    return;
+  }
   const shownTool = narrowShownToolLeaf();
   // A focused tool tile counts while it is on screen (tucked away, it is not).
   const shownLeaves = getVisibleTileLeaves();
@@ -2130,6 +2337,7 @@ function currentTileGridBox() {
 }
 
 function isArrangeControlVisible() {
+  if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) return false;
   const isNarrow = state.tileMode ? state.tileMode === "narrow" : Boolean(state.tileCollapsed);
   if (isNarrow) return false;
   return collectTileLeaves(state.tileRoot).length >= 2;
@@ -2183,6 +2391,7 @@ function scrollDisplayedChatTilesToBottom() {
 }
 
 function applyArrangeAlgo(algoId, opts = {}) {
+  if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) return false;
   const algo = normalizeTileArrangeAlgo(algoId);
   state.arrangeAlgo = algo;
   if (collectTileLeaves(state.tileRoot).length < 2) {
@@ -3459,7 +3668,7 @@ function fitHeaderToWidth() {
   syncTileWorkspaceStrip();
 }
 
-const mobileBackStack = []; // LIFO of "tile" | "ws" | "drawer" | "user-menu" | "pane-menu" | "composer-menu" | "modal"
+const mobileBackStack = []; // LIFO of "tile" | "ws" | "maximize" | "drawer" | "user-menu" | "pane-menu" | "composer-menu" | "modal"
 let ignoringBackPops = 0;
 let pendingBackRestoreHash = null;
 let pendingUnwindSteps = 0;
@@ -4225,7 +4434,7 @@ function resolveContextMenuScrollAnchor(chain) {
 function contextMenuTriggerKey(el) {
   if (!el || !el.dataset) return "";
   const action = el.dataset.action || "";
-  const id = el.dataset.botId || el.dataset.taskId || "";
+  const id = el.dataset.botId || el.dataset.taskId || el.dataset.tileId || "";
   if (!action) return "";
   if (!id && action !== "open-arrange-menu") return "";
   const zone =
@@ -4638,7 +4847,13 @@ async function taskDeleteAction(taskId) {
 function openBotMenu(trigger, point = null) {
   const bot = findBot(trigger.dataset.botId);
   if (!bot) return;
+  const tileId =
+    (trigger.dataset && trigger.dataset.tileId) ||
+    (typeof trigger.closest === "function" && trigger.closest(".chat-tile[data-tile-id]")?.dataset?.tileId) ||
+    "";
+  const maxItem = tileId && typeof tileMaximizeMenuItemHTML === "function" ? tileMaximizeMenuItemHTML(tileId) : "";
   const items = [
+    maxItem,
     contextMenuItemHTML("New Task", "new-task", { icon: "＋", extra: `data-bot-id="${escAttr(bot.id)}"`, disabled: Boolean(bot.archived) }),
     contextMenuItemHTML("Settings", "bot-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(bot.id)}"` }),
     bot.archived
@@ -4658,13 +4873,30 @@ function openTaskMenu(trigger, point = null) {
   const closeExtra = tileId
     ? `data-task-id="${escAttr(task.id)}" data-tile-id="${escAttr(tileId)}"`
     : `data-task-id="${escAttr(task.id)}"`;
+  const maxItem = tileId && typeof tileMaximizeMenuItemHTML === "function" ? tileMaximizeMenuItemHTML(tileId) : "";
   const items = [
+    maxItem,
     contextMenuItemHTML("Edit", "task-edit", { icon: "✎", extra: `data-task-id="${escAttr(task.id)}"` }),
     isClosed
       ? contextMenuItemHTML("Reopen", "task-reopen", { icon: "↻", extra: `data-task-id="${escAttr(task.id)}"` })
       : contextMenuItemHTML("Close", "task-close", { icon: "✓", extra: closeExtra }),
     contextMenuItemHTML("Parent Settings", "parent-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(parent ? parent.id : "")}"`, disabled: !parent }),
     isClosed ? contextMenuItemHTML("Delete", "task-delete", { icon: "🗑", danger: true, extra: `data-task-id="${escAttr(task.id)}"` }) : "",
+  ].join("");
+  openContextMenu(trigger, items, point);
+}
+
+function openTileMenu(trigger, point = null, tileIdArg = "") {
+  const tileId =
+    tileIdArg ||
+    (trigger && trigger.dataset && trigger.dataset.tileId) ||
+    (trigger && typeof trigger.closest === "function" && trigger.closest(".chat-tile[data-tile-id]")?.dataset?.tileId) ||
+    "";
+  if (!tileId || typeof findTileLeafById !== "function" || !findTileLeafById(state.tileRoot, tileId)) return;
+  const maxItem = typeof tileMaximizeMenuItemHTML === "function" ? tileMaximizeMenuItemHTML(tileId) : "";
+  const items = [
+    maxItem,
+    contextMenuItemHTML("Close pane", "close-tile", { icon: "×", extra: `data-tile-id="${escAttr(tileId)}"` }),
   ].join("");
   openContextMenu(trigger, items, point);
 }
@@ -9377,6 +9609,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
   const locked = Boolean(pod && isPodLocked(pod));
   const closeBtn = `<button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>`;
   if (locked && pod) {
+    const fallbackMenu = `<button type="button" class="icon-btn chat-tile-menu" data-action="tile-menu" data-tile-id="${escAttr(leaf.id)}" title="Tile menu" aria-label="Tile menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`;
     return `
       <div class="chat-tile-badge locked">
         <span class="tile-lock-icon" aria-hidden="true">${POD_LOCKED_EMOJI}</span>
@@ -9384,7 +9617,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
         <span class="tile-locked-pill">Locked</span>
       </div>
       <div class="chat-tile-actions">
-        ${bot ? chatMenuButtonHTML(bot, "chat-tile-menu", leaf.id) : ""}
+        ${bot ? chatMenuButtonHTML(bot, "chat-tile-menu", leaf.id) : fallbackMenu}
         ${closeBtn}
       </div>`;
   }
@@ -9392,6 +9625,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
     return `
       <div class="chat-tile-badge"><span class="tile-bot-name muted">Empty pane</span></div>
       <div class="chat-tile-actions">
+        <button type="button" class="icon-btn chat-tile-menu" data-action="tile-menu" data-tile-id="${escAttr(leaf.id)}" title="Tile menu" aria-label="Tile menu" aria-haspopup="menu" aria-expanded="false">⋯</button>
         ${closeBtn}
       </div>`;
   }
@@ -9519,7 +9753,8 @@ function updateTileHeadEl(tileEl, leaf, bot, pod) {
   // Every tile always renders its own title bar at every viewport width.
   headEl.hidden = false;
   headEl.innerHTML = renderTileHeadHTML(leaf, bot, pod);
-  if (bot && !(pod && isPodLocked(pod))) {
+  const isMax = typeof isTileMaximized === "function" && isTileMaximized(leaf.id);
+  if (bot && !(pod && isPodLocked(pod)) && !isMax) {
     headEl.dataset.tileDragBotId = bot.id;
     headEl.draggable = true;
   } else {
@@ -10366,6 +10601,7 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
   const focused = multiTile ? leaf.id === (state.focusedToolTileId || state.focusedTileId) : true;
   tileEl.classList.toggle("is-single", !multiTile);
   tileEl.classList.toggle("is-focused", focused);
+  tileEl.classList.toggle("is-maximized", typeof isTileMaximized === "function" && isTileMaximized(leaf.id));
   tileEl.dataset.tileId = leaf.id;
   tileEl.dataset.botId = bot && !locked ? bot.id : "";
   tileEl.dataset.podId = pod ? pod.id : leaf.podId || "";
@@ -10507,6 +10743,7 @@ function renderToolTileHeadHTML(leaf, pod) {
       <span class="tile-pod-sub">${esc(podName)}</span>
     </div>
     <div class="chat-tile-actions">
+      <button type="button" class="icon-btn chat-tile-menu" data-action="tile-menu" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(`${kindLabel} tile menu`)}" aria-label="${escAttr(`${kindLabel} tile menu`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>
       <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}" aria-label="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}">×</button>
     </div>`;
 }
@@ -10527,6 +10764,7 @@ function renderWebviewTileHeadHTML(leaf, pod, podName) {
     </div>
     <div class="chat-tile-actions">
       <button type="button" class="icon-btn" data-action="webview-reload" data-tile-id="${escAttr(leaf.id)}" title="Reload" aria-label="${escAttr(`Reload ${title}`)}">↻</button>${tab}
+      <button type="button" class="icon-btn chat-tile-menu" data-action="tile-menu" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(`${title} tile menu`)}" aria-label="${escAttr(`${title} tile menu`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>
       <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close view tile" aria-label="${escAttr(`Close ${title} tile`)}">×</button>
     </div>`;
 }
@@ -10540,8 +10778,14 @@ function updateToolTileHeadEl(tileEl, leaf, pod) {
     headEl.dataset.html = html;
     headEl.innerHTML = html;
   }
-  headEl.dataset.tileDragToolId = leaf.id;
-  headEl.draggable = true;
+  const isMax = typeof isTileMaximized === "function" && isTileMaximized(leaf.id);
+  if (isMax) {
+    delete headEl.dataset.tileDragToolId;
+    headEl.draggable = false;
+  } else {
+    headEl.dataset.tileDragToolId = leaf.id;
+    headEl.draggable = true;
+  }
 }
 
 // Refresh only a terminal tile's title bar (its connection dot), after its
@@ -10560,6 +10804,7 @@ function reconcileToolTileEl(tileEl, leaf, multiTile) {
   const pod = state.pods.find((p) => p.id === podId) || null;
   tileEl.classList.toggle("is-single", !multiTile);
   tileEl.classList.toggle("is-focused", multiTile ? leaf.id === (state.focusedToolTileId || state.focusedTileId) : true);
+  tileEl.classList.toggle("is-maximized", typeof isTileMaximized === "function" && isTileMaximized(leaf.id));
   tileEl.dataset.tileId = leaf.id;
   tileEl.dataset.podId = podId;
   tileEl.dataset.botId = "";
@@ -10617,6 +10862,7 @@ function openTerminalTileForPod(podId) {
 // `opts.show === false` leaves a narrow window on what it shows, and
 // `opts.focus === false` leaves the keyboard focus where it is (a bot's show).
 function placeToolTileBeside(anchorId, kind, podId, opts = {}) {
+  if (opts.show !== false && typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
   const root = state.tileRoot;
   const leaves = collectTileLeaves(root);
   const anchor =
@@ -10730,6 +10976,7 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
     return;
   }
   if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
+  if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
   const existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
   if (!existing) {
     openTerminalTileForPod(pod.id);
@@ -11137,6 +11384,7 @@ function openPreviewTileForPod(podId, opts = {}) {
     openUnlockPodModal(pod.id);
     return "";
   }
+  if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
   const existingId = previewTileOfPod(pod.id);
   const existing = existingId ? findTileLeafById(state.tileRoot, existingId) : null;
   if (existing) {
@@ -11516,10 +11764,15 @@ function podServicesPanelShown(podId) {
 // The Pod's services changed: its Webview tiles, the dot on its row and its
 // services panel follow.
 function onPodServicesChanged(podId) {
+  let updatedWebview = false;
   for (const leaf of collectToolTileLeaves(state.tileRoot, "webview")) {
     if (leaf.podId !== podId) continue;
+    updatedWebview = true;
     const tileEl = getTileElById(leaf.id);
     if (tileEl) updateToolTileHeadEl(tileEl, leaf, state.pods.find((p) => p.id === podId) || null);
+  }
+  if (updatedWebview && typeof isAnyTileMaximized === "function" && isAnyTileMaximized() && typeof renderHeader === "function") {
+    renderHeader();
   }
   syncPreviewTiles();
   syncPodViewDots();
@@ -11559,6 +11812,7 @@ function openPodViewTile(podId, viewName) {
   if (!pod || !isValidViewName(viewName)) return;
   const leaf = findWebviewTileLeaf(state.tileRoot, podId, viewName);
   if (leaf) {
+    if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
     if (state.tileCollapsed) showNarrowTile(leaf.id);
     else focusTile(leaf.id);
     return;
@@ -11570,6 +11824,7 @@ function restorePodViews(podId, only = null) {
   const pod = state.pods.find((p) => p.id === podId);
   const names = only ? (pod && !isPodLocked(pod) ? missingViewNames(state.tileRoot, podId, only) : []) : missingPodViewNames(podId);
   if (!names.length) return [];
+  if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
   const root = state.tileRoot;
   const anchor = findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || collectTileLeaves(root)[0] || null;
   const anchorEl = anchor ? getTileElById(anchor.id) : null;
@@ -11647,7 +11902,13 @@ function replaceMainTree(mainEl, treeDOM, multiTile, liveTiles) {
     }
     slot.remove();
   }
-  for (const old of oldChildren) old.remove();
+  // Only remove old direct children of #main that were not moved as live tiles
+  // (e.g. a single->multi restore moves a live Preview/Webview tile from #main
+  // into a new split branch, where old.remove() would delete it).
+  const liveSet = liveTiles && liveTiles.size ? new Set(liveTiles.values()) : null;
+  for (const old of oldChildren) {
+    if (old.parentNode === mainEl && (!liveSet || !liveSet.has(old))) old.remove();
+  }
 }
 
 // The Preview tiles of visibleLeaves that are in #main now, by tile id, when
@@ -11691,6 +11952,7 @@ function renderMainTiles(opts = {}) {
   const allTreeLeafIds = new Set(collectTileLeaves(state.tileRoot).map((l) => l.id));
   disposeAllMountedTileEls(allTreeLeafIds);
 
+  if (typeof syncMaximizedTileState === "function") syncMaximizedTileState();
   const visibleLeaves = getVisibleTileLeaves();
   if (!visibleLeaves.length) {
     state.mountedBotId = null;
@@ -11748,6 +12010,8 @@ function renderMainTiles(opts = {}) {
     if (!el.isConnected) continue;
     const sc = el.querySelector(".thread-scroll");
     if (sc) {
+      const rt = tileRuntimeState.get(el);
+      if (hasOpenBottomPinDrifted(rt, sc)) cancelOpenBottomPin(el);
       scrollSnapshots.set(id, {
         scrollTop: sc.scrollTop,
         nearBottom: isNearBottom(sc),
@@ -21988,6 +22252,9 @@ function isOneTileShown() {
 // chat (which takes the focus, as a click on it would).
 function showNarrowTile(tileId, opts = {}) {
   const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!opts.skipRender && typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) {
+    leaveMaximizedTile();
+  }
   if (isChatTileLeaf(leaf)) {
     if (leaf.id === state.focusedTileId) showNarrowChat(opts);
     else focusTile(leaf.id);
@@ -22019,6 +22286,9 @@ function markShownChatsRead() {
 
 // Back to the focused chat on a narrow window.
 function showNarrowChat(opts = {}) {
+  if (!opts.skipRender && typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) {
+    leaveMaximizedTile({ fromPopstate: Boolean(opts.fromPopstate) });
+  }
   const had = Boolean(state.narrowTileId);
   state.narrowTileId = "";
   if (had) state.focusedToolTileId = "";
@@ -22036,6 +22306,9 @@ function noteTileCollapsedChange(prev, next) {
   if (Boolean(prev) === Boolean(next)) return;
   state.narrowTileId = "";
   popMobileBackPredicate((k) => k === "tile" || k === "ws");
+  if (!prev && next && typeof isAnyTileMaximized === "function" && isAnyTileMaximized() && typeof pushMobileBackLayer === "function") {
+    pushMobileBackLayer("maximize");
+  }
   markShownChatsRead();
 }
 
@@ -22051,6 +22324,9 @@ function noteTileLayoutChange(prev) {
 
 // A tool tile comes into view: shown on a narrow window, focused on a wide one.
 function revealToolTile(tileId) {
+  if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized() && !isTileMaximized(tileId)) {
+    leaveMaximizedTile();
+  }
   if (state.tileCollapsed) showNarrowTile(tileId);
   else focusToolTile(tileId);
 }
@@ -22075,7 +22351,8 @@ const TOOL_TILE_SWITCHER_ICONS = { terminal: "&gt;_", files: "📁", preview: "�
 // adding a tool tile for the focused chat's Pod.
 function renderTileSwitcher(pod) {
   const open = Boolean(state.paneMenuOpen);
-  const shown = narrowShownToolLeaf();
+  const maxLeaf = typeof maximizedTileLeaf === "function" ? maximizedTileLeaf() : null;
+  const shown = maxLeaf ? (isToolTileLeaf(maxLeaf) ? maxLeaf : null) : narrowShownToolLeaf();
   const leaves = collectTileLeaves(state.tileRoot);
   const podOf = (l) => state.pods.find((p) => p.id === toolTilePodId(l)) || null;
   const podName = (p) => (p ? p.display_name || p.slug : "Pod not found");
@@ -22092,12 +22369,12 @@ function renderTileSwitcher(pod) {
       seen.set(key, n);
       const num = kindCount.get(key) > 1 ? ` ${n}` : "";
       const live = l.kind === "terminal" && Boolean(tp && tp.vm_status && tp.vm_status.tmux_active);
-      const active = Boolean(shown && shown.id === l.id);
+      const active = maxLeaf ? maxLeaf.id === l.id : Boolean(shown && shown.id === l.id);
       return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileLeafLabel(l) + num)} · ${esc(podName(tp))}</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>`;
     }
     const bot = l.botId ? findBot(l.botId) : null;
     const label = bot ? (isTaskBot(bot) ? taskTitle(bot) : botLabel(bot)) : "Chat";
-    const active = !shown && l.id === state.focusedTileId;
+    const active = maxLeaf ? maxLeaf.id === l.id : !shown && l.id === state.focusedTileId;
     return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>💬 ${esc(label)}</span></button>`;
   });
   const adds =
@@ -22108,9 +22385,10 @@ function renderTileSwitcher(pod) {
         )
       : [];
   // With the tools tucked away and the chats shown, the trigger names the tool
-  // tiles behind it and how many there are.
+  // tiles behind it and how many there are. While a single tile is maximized,
+  // the trigger reflects only that maximized tile.
   const toolCount = leaves.filter(isToolTileLeaf).length;
-  const tucked = state.tileMode === "tucked";
+  const tucked = !maxLeaf && state.tileMode === "tucked";
   const chatsLabel = tucked && collectChatTileLeaves(state.tileRoot).length > 1 ? "Chats" : "Chat";
   const toolBadge =
     tucked && toolCount
@@ -22145,6 +22423,9 @@ function renderTileSwitcher(pod) {
 // Closing a terminal tile deletes only its own tmux view (the Pod's windows and
 // every other tile stay); "Stop" in a terminal stays Pod-wide.
 function closeToolTile(leaf) {
+  if (typeof isTileMaximized === "function" && isTileMaximized(leaf.id)) {
+    leaveMaximizedTile({ render: false });
+  }
   const res = closeTileInTree(state.tileRoot, state.focusedTileId, leaf.id);
   if (!res.closedLeaf) return;
   let viewToDelete = null;
@@ -22238,6 +22519,9 @@ function closeTile(tileId) {
     closeToolTile(leaf);
     return;
   }
+  if (typeof isTileMaximized === "function" && isTileMaximized(tileId)) {
+    leaveMaximizedTile({ render: false });
+  }
   if (leaf.botId) {
     captureComposerDraft(leaf.botId);
     if (voice.state !== "idle" && voice.target && voice.target.botId === leaf.botId) {
@@ -22276,9 +22560,12 @@ function selectBot(botId) {
   if (!botId) return;
   if (state.unreadCountByBot.get(botId) > 0) markBotRead(botId);
 
-  // 1. Already open in the active workspace: focus its tile here.
+  const wasMaximized = typeof isAnyTileMaximized === "function" && isAnyTileMaximized();
+
+  // 1. Already open in the active workspace: leave maximize and focus its tile here.
   const existingHere = findTileLeafByBotId(state.tileRoot, botId);
   if (existingHere) {
+    if (wasMaximized) leaveMaximizedTile();
     if (state.focusedTileId === existingHere.id && state.selectedBotId === botId && !state.focusedToolTileId && !state.narrowTileId) {
       return;
     }
@@ -22286,7 +22573,7 @@ function selectBot(botId) {
     return;
   }
 
-  // 2. Already open in another workspace: switch to that workspace and focus it.
+  // 2. Already open in another workspace: switch to that workspace (closes temp) and focus it.
   if (typeof currentTileWorkspaces === "function" && typeof switchTileWorkspace === "function" && typeof activeTileWorkspaceId === "string") {
     const hit = findTileWorkspaceForBot(currentTileWorkspaces(), botId, activeTileWorkspaceId);
     if (hit && switchTileWorkspace(hit.workspace.id)) {
@@ -22296,7 +22583,9 @@ function selectBot(botId) {
     }
   }
 
-  // 3. Not open in any workspace: open a new chat tile on the current workspace.
+  // 3. Not open in any workspace: restore home workspace (and sibling scrolls)
+  // first, then open a new chat tile on the current workspace.
+  if (wasMaximized) leaveMaximizedTile();
   const bot = findBot(botId);
   const pod = bot ? findPodForBot(botId) : null;
   const podId = pod ? pod.id : "";
@@ -26869,6 +27158,10 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   }
 
   let ws = opts.view || filesViewForPod(podId);
+  const openingInMaximizedView = Boolean(ws && typeof isTileMaximized === "function" && isTileMaximized(ws.viewId));
+  if (opts.reveal && !openingInMaximizedView && typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) {
+    leaveMaximizedTile();
+  }
   if (!ws) {
     const tileId = placeToolTileBeside(opts.anchorTileId || "", "files", podId);
     if (!tileId) return;
@@ -28014,6 +28307,9 @@ function openBotToolDot(botId) {
   ) {
     const hit = findTileWorkspaceForBot(currentTileWorkspaces(), botId, activeTileWorkspaceId);
     if (hit) switchTileWorkspace(hit.workspace.id);
+  }
+  if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) {
+    leaveMaximizedTile();
   }
   let tileId = dot.tileId && findTileLeafById(state.tileRoot, dot.tileId) ? dot.tileId : "";
   let applied = Boolean(tileId && dot.applied);
@@ -29785,11 +30081,49 @@ function wireChatTileDragAndFocus() {
     }
   });
 
+  // Double-clicking a tile's title bar maximizes it into a temporary workspace
+  // (or restores it), ignoring clicks on the title bar's own controls.
+  mainEl.addEventListener("dblclick", (e) => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    const headEl = e.target.closest(".chat-tile-head");
+    if (!headEl) return;
+    if (e.target.closest("button, a, input, select, textarea, .icon-btn, [data-action]")) return;
+    const tileEl = headEl.closest(".chat-tile[data-tile-id]");
+    if (tileEl && tileEl.dataset.tileId && findTileLeafById(state.tileRoot, tileEl.dataset.tileId)) {
+      toggleMaximizeTile(tileEl.dataset.tileId);
+    }
+  });
+
+  // Right-clicking any tile's title bar opens its context menu at the pointer.
+  mainEl.addEventListener("contextmenu", (e) => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    const headEl = e.target.closest(".chat-tile-head");
+    if (!headEl) return;
+    const tileEl = headEl.closest(".chat-tile[data-tile-id]");
+    const tileId = tileEl && tileEl.dataset ? tileEl.dataset.tileId : "";
+    if (!tileId || !findTileLeafById(state.tileRoot, tileId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const point = { x: e.clientX, y: e.clientY };
+    const botBtn = headEl.querySelector('[data-action="bot-menu"]');
+    if (botBtn) {
+      openBotMenu(botBtn, point);
+      return;
+    }
+    const taskBtn = headEl.querySelector('[data-action="task-menu"]');
+    if (taskBtn) {
+      openTaskMenu(taskBtn, point);
+      return;
+    }
+    const tileBtn = headEl.querySelector('[data-action="tile-menu"]') || headEl;
+    openTileMenu(tileBtn, point, tileId);
+  });
+
   // Tool tiles (terminal, Files) move by their title bar, like chat tiles.
   mainEl.addEventListener("dragstart", (e) => {
     const headEl = e.target && e.target.closest ? e.target.closest(".chat-tile-head[data-tile-drag-tool-id]") : null;
     if (!headEl) return;
-    if (lastPointerDownInIconBtn) {
+    if (lastPointerDownInIconBtn || (typeof isAnyTileMaximized === "function" && isAnyTileMaximized())) {
       e.preventDefault();
       return;
     }
@@ -29807,6 +30141,11 @@ function wireChatTileDragAndFocus() {
 
   mainEl.addEventListener("dragover", (e) => {
     if (!hasToolTileDrag(e)) return;
+    if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) {
+      clearAllTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
     const tileEl = e.target && e.target.closest ? e.target.closest(".chat-tile[data-tile-id]") : null;
     const dragId = readToolTileDragId(e);
     const dragLeaf = dragId ? findTileLeafById(state.tileRoot, dragId) : null;
@@ -29840,7 +30179,7 @@ function wireChatTileDragAndFocus() {
     activeToolTileDrag = null;
     $$("#main .chat-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
     clearAllTileDropOverlays();
-    if (!tileEl || !dragId || state.tileCollapsed) return;
+    if (!tileEl || !dragId || state.tileCollapsed || (typeof isAnyTileMaximized === "function" && isAnyTileMaximized())) return;
     const zone = detectTileDropZone(tileEl.getBoundingClientRect(), e.clientX, e.clientY);
     const res = applyToolTileDrop(state.tileRoot, state.focusedTileId, tileEl.dataset.tileId, zone, { tileId: dragId });
     if (!res.changed) return;
@@ -29854,7 +30193,7 @@ function wireChatTileDragAndFocus() {
   mainEl.addEventListener("dragstart", (e) => {
     const headEl = e.target && e.target.closest ? e.target.closest(".chat-tile-head[data-tile-drag-bot-id]") : null;
     if (!headEl) return;
-    if (lastPointerDownInIconBtn) {
+    if (lastPointerDownInIconBtn || (typeof isAnyTileMaximized === "function" && isAnyTileMaximized())) {
       e.preventDefault();
       return;
     }
@@ -29882,6 +30221,11 @@ function wireChatTileDragAndFocus() {
 
   mainEl.addEventListener("dragover", (e) => {
     if (!hasChatTileBotDrag(e)) return;
+    if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) {
+      clearAllTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
     const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile[data-tile-id]")) || getFocusedTileEl();
     if (!tileEl) {
       clearAllTileDropOverlays();
@@ -29955,6 +30299,7 @@ function wireChatTileDragAndFocus() {
     clearSidebarReorderHighlights();
     $$("#main .chat-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
     clearAllTileDropOverlays();
+    if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) return;
 
     const dragBot = dragBotId ? findBot(dragBotId) : null;
     if (!dragBot || dragBot.archived) return;
@@ -34521,7 +34866,7 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
   if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
   if (!e.target.closest(".pane-dropdown-wrap")) closePaneMenu();
-  if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu'], [data-action='open-arrange-menu']")) closeContextMenu();
+  if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu'], [data-action='tile-menu'], [data-action='open-arrange-menu']")) closeContextMenu();
   // Markdown heading permalinks, in-document `#section` TOC links, and
   // `/workspace/...` links all stay inside the app without clobbering `#/bot/<id>`.
   const anchor = e.target.closest("a[href]");
@@ -34626,6 +34971,15 @@ document.addEventListener("click", (e) => {
   switch (action) {
     case "close-tile":
       closeTile(el.dataset.tileId);
+      break;
+    case "tile-menu":
+      openTileMenu(el);
+      break;
+    case "tile-maximize":
+      maximizeTile(el.dataset.tileId);
+      break;
+    case "tile-restore":
+      restoreMaximizedTile();
       break;
     case "close-modal":
       closeModal();
@@ -36140,7 +36494,7 @@ function tilePointerDragActive() {
 }
 
 function escapeLeavesShownToolTile(e) {
-  if (e.defaultPrevented || !narrowShownToolLeaf()) return false;
+  if (e.defaultPrevented || (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) || !narrowShownToolLeaf()) return false;
   if (contextMenu || activeWsContextMenu || state.userMenuOpen || state.paneMenuOpen || isModalOpen()) return false;
   if (tilePointerDragActive()) return false;
   return !escapeKeyBelongsToField(e.target) && !escapeKeyBelongsToField(document.activeElement);
@@ -36329,6 +36683,7 @@ window.addEventListener("blur", () => {
 function togglePod(id) {
   const pod = state.pods.find((p) => p.id === id);
   if (pod && isPodLocked(pod)) {
+    if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
     // Only a chat tile shows the lock screen: a tool tile of the Pod is never
     // focused for it, and tool tiles stay when the lock screen takes the chat.
     const existingLeaf = collectChatTileLeaves(state.tileRoot).find((l) => l.podId === id);
@@ -36572,10 +36927,16 @@ function setupMobileSidebarGestures() {
       if (!sidebarCollapsed()) {
         setSidebarCollapsed(true, { fromPopstate: true });
       }
+    } else if (top === "maximize") {
+      if (typeof leaveMaximizedTile === "function") leaveMaximizedTile({ fromPopstate: true });
     } else if (top === "ws") {
       // A folder step in the Files tile a narrow window shows; at its root,
-      // Back goes on to the chat (taking the tile's own Back layer).
-      if (narrowShownFilesView() && !stepBackInMobileFiles()) showNarrowChat();
+      // Back goes on to the chat (taking the tile's own Back layer), or exits maximize.
+      if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) {
+        if (narrowShownFilesView() && !stepBackInMobileFiles()) leaveMaximizedTile();
+      } else {
+        if (narrowShownFilesView() && !stepBackInMobileFiles()) showNarrowChat();
+      }
     } else if (top === "tile") {
       showNarrowChat({ fromPopstate: true });
     }
@@ -36799,11 +37160,18 @@ async function init() {
     if (!id) return;
     const pod = findPodForBot(id);
     if (pod && !isPodLocked(pod)) {
-      if (state.selectedBotId !== id) {
+      if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) {
+        leaveMaximizedTile();
+      }
+      if (state.selectedBotId !== id || !findTileLeafByBotId(state.tileRoot, id)) {
         selectBot(id);
       } else {
+        const leaf = findTileLeafByBotId(state.tileRoot, id);
+        if (leaf && (state.focusedToolTileId || state.narrowTileId)) {
+          focusTile(leaf.id);
+        }
         scrollToLatest(findTileElForBot(id));
-        markBotRead(id);
+        if (isBotVisibleInTiles(id)) markBotRead(id);
       }
       closeModal();
       closeUserMenu();
@@ -36818,6 +37186,9 @@ async function init() {
     }
     const lockedPods = state.pods.filter((p) => isPodLocked(p));
     if (lockedPods.length > 0) {
+      if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) {
+        leaveMaximizedTile();
+      }
       if (collectTileLeaves(state.tileRoot).length <= 1) {
         const leaf = createTileLeaf("", lockedPods[0].id);
         state.tileRoot = leaf;

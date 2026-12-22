@@ -13,6 +13,9 @@
   --accent-soft: #2b5b8f;
   --green: #7ee787;
   --amber: #e3b341;
+  --ws-temp-bg: rgba(234, 179, 8, 0.26);
+  --ws-temp-border: #eab308;
+  --ws-temp-text: #fef08a;
   --red: #f85149;
   --cyan: #39c5cf;
   --purple: #b488f9;
@@ -4659,6 +4662,14 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 }
 .tile-ws-close:hover { color: var(--text); }
 .tile-ws-tab:not(.is-active):not(:hover):not(:focus-within) .tile-ws-close { visibility: hidden; }
+.tile-ws-tab.is-temp {
+  border-color: var(--ws-temp-border);
+  background: var(--ws-temp-bg);
+  box-shadow: inset 0 0 0 1px rgba(234, 179, 8, 0.18);
+}
+.tile-ws-tab.is-temp .tile-ws-tab-btn { color: var(--ws-temp-text); }
+.tile-ws-tab.is-temp .tile-ws-close { color: var(--ws-temp-text); opacity: 0.85; visibility: visible; }
+.tile-ws-tab.is-temp .tile-ws-close:hover { color: #fff; opacity: 1; }
 .tile-ws-add {
   flex: 0 0 auto;
   border: 1px solid transparent;

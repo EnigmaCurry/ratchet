@@ -400,3 +400,74 @@ export function tileShortcutOf(e) {
       return "";
   }
 }
+
+// ---- Temporary workspace for a maximized tile ------------------------------
+// A maximized tile is shown as a temporary workspace tab in the header without
+// modifying or moving anything in the home workspace's stored tree. Its id sits
+// outside WORKSPACE_ID_RE so storage and workspace mutations always refuse it.
+
+export const MAXIMIZED_TILE_WORKSPACE_ID = "~maximized";
+
+export function isMaximizedTileWorkspaceId(id) {
+  return id === MAXIMIZED_TILE_WORKSPACE_ID;
+}
+
+function hasTileLeaf(root, tileId) {
+  if (!root || !tileId) return false;
+  return collectTileLeaves(root).some((l) => l.id === tileId);
+}
+
+// Builds an in-memory maximized-tile state `{ homeWorkspaceId, tileId }`, or
+// `null` when the workspace or tile does not exist.
+export function createMaximizedTileState(doc, homeWorkspaceId, tileId, liveTileRoot = undefined) {
+  const ws = findTileWorkspace(doc, homeWorkspaceId);
+  if (!ws || typeof tileId !== "string" || !tileId) return null;
+  const root = liveTileRoot !== undefined ? liveTileRoot : ws.tileRoot;
+  if (!hasTileLeaf(root, tileId)) return null;
+  return { homeWorkspaceId: ws.id, tileId };
+}
+
+// Keeps `maxState` only while its home workspace still exists in `doc` and its
+// tile still exists in that workspace's tree; returns `null` otherwise.
+export function reconcileMaximizedTileState(maxState, doc, liveWorkspaceId = "", liveTileRoot = undefined) {
+  if (!maxState || typeof maxState !== "object") return null;
+  const ws = findTileWorkspace(doc, maxState.homeWorkspaceId);
+  if (!ws) return null;
+  const root = liveWorkspaceId && ws.id === liveWorkspaceId && liveTileRoot !== undefined ? liveTileRoot : ws.tileRoot;
+  if (!hasTileLeaf(root, maxState.tileId)) return null;
+  return maxState;
+}
+
+// The ordered tab entries for the workspace strip: every stored workspace,
+// followed by the temporary maximized workspace when `maxState` is active.
+export function workspaceTabEntries(doc, activeId, maxState = null, maxLabel = "") {
+  const workspaces = doc && Array.isArray(doc.workspaces) ? doc.workspaces : [];
+  const validMax = maxState && findTileWorkspace(doc, maxState.homeWorkspaceId) ? maxState : null;
+  const entries = workspaces.map((w) => ({
+    id: w.id,
+    name: w.name,
+    temporary: false,
+    active: !validMax && w.id === activeId,
+    workspace: w,
+  }));
+  if (validMax) {
+    entries.push({
+      id: MAXIMIZED_TILE_WORKSPACE_ID,
+      name: cleanTileWorkspaceName(maxLabel) || "Maximized",
+      temporary: true,
+      active: true,
+      homeWorkspaceId: validMax.homeWorkspaceId,
+      tileId: validMax.tileId,
+      workspace: null,
+    });
+  }
+  return entries;
+}
+
+// Target permanent workspace when cycling with Ctrl+Alt+PageUp/PageDown from
+// the temporary maximized tab (placed at the end of the strip).
+export function cycleWorkspaceTargetFromMaximized(doc, delta) {
+  const list = doc && Array.isArray(doc.workspaces) ? doc.workspaces : [];
+  if (!list.length) return "";
+  return Number(delta) < 0 ? list[list.length - 1].id : list[0].id;
+}
