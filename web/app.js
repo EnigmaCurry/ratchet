@@ -9065,6 +9065,7 @@ function getTileRuntime(tileEl) {
   if (!rt) {
     rt = {
       turnJumpPending: null,
+      turnJumpRAF: 0,
       turnNavObserver: null,
       turnNavRAF: 0,
       turnNavHudTimer: 0,
@@ -9101,6 +9102,7 @@ function disposeMountedTileEl(tileId) {
       }
       rt.turnNavObserver = null;
     }
+    if (rt.turnJumpRAF) cancelAnimationFrame(rt.turnJumpRAF);
     if (rt.turnNavRAF) cancelAnimationFrame(rt.turnNavRAF);
     if (rt.turnNavHudTimer) clearTimeout(rt.turnNavHudTimer);
     if (rt.turnNavScrollHideTimer) clearTimeout(rt.turnNavScrollHideTimer);
@@ -9582,10 +9584,23 @@ function scrollToLatest(tileElArg = null) {
 // ---- User-turn thread margin navigation (↑ / ↓) -----------------------------
 const TURN_NAV_TOP_PAD = 14;
 const TURN_NAV_EPS = 6;
+const TURN_JUMP_DURATION_MS = 220;
+
+function isTurnJumpActive(tileEl) {
+  if (!tileEl) return false;
+  const rt = getTileRuntime(tileEl);
+  return Boolean(rt.turnJumpRAF || (rt.turnJumpPending && Date.now() < rt.turnJumpPending.until));
+}
 
 function clearTurnJumpPending(tileElArg = null) {
   const tileEl = resolveTileEl(tileElArg);
-  if (tileEl) getTileRuntime(tileEl).turnJumpPending = null;
+  if (!tileEl) return;
+  const rt = getTileRuntime(tileEl);
+  if (rt.turnJumpRAF) {
+    cancelAnimationFrame(rt.turnJumpRAF);
+    rt.turnJumpRAF = 0;
+  }
+  rt.turnJumpPending = null;
 }
 
 function computeTurnTargets(scrollEl) {
@@ -9593,14 +9608,101 @@ function computeTurnTargets(scrollEl) {
   if (!scrollEl) return targets;
   const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
   const scrollRect = scrollEl.getBoundingClientRect();
+  const clientTop = Number(scrollEl.clientTop) || 0;
   const turnEls = [...scrollEl.querySelectorAll(".msg.user, .msg.interview-response")];
   const totalTurns = turnEls.length;
   turnEls.forEach((el, idx) => {
-    const rawTop = Math.max(0, scrollEl.scrollTop + (el.getBoundingClientRect().top - scrollRect.top) - TURN_NAV_TOP_PAD);
+    const rawTop = Math.max(
+      0,
+      scrollEl.scrollTop + (el.getBoundingClientRect().top - scrollRect.top - clientTop) - TURN_NAV_TOP_PAD
+    );
     const targetTop = Math.min(maxScroll, rawTop);
-    targets.push({ el, rawTop, targetTop, turnIndex: idx + 1, totalTurns });
+    const seq = el && el.dataset && el.dataset.msgSeq ? String(el.dataset.msgSeq) : "";
+    targets.push({ el, seq, rawTop, targetTop, turnIndex: idx + 1, totalTurns });
   });
   return targets;
+}
+
+function resolveLiveTurnTargetTop(scrollEl, spec) {
+  const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+  if (!spec || spec.toBottom) return maxScroll;
+  let liveEl = null;
+  if (spec.seq) {
+    const escSeq = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(spec.seq)) : String(spec.seq);
+    liveEl = scrollEl.querySelector(`.msg.user[data-msg-seq="${escSeq}"], .msg.interview-response[data-msg-seq="${escSeq}"]`);
+  }
+  if (!liveEl && Number.isInteger(spec.turnIndex) && spec.turnIndex >= 1) {
+    const all = scrollEl.querySelectorAll(".msg.user, .msg.interview-response");
+    liveEl = all[spec.turnIndex - 1] || null;
+  }
+  if (!liveEl && spec.el && spec.el.isConnected !== false) {
+    liveEl = spec.el;
+  }
+  if (!liveEl) return Math.min(maxScroll, Math.max(0, Number(spec.top) || 0));
+  const scrollRect = scrollEl.getBoundingClientRect();
+  const clientTop = Number(scrollEl.clientTop) || 0;
+  const rawTop = Math.max(
+    0,
+    scrollEl.scrollTop + (liveEl.getBoundingClientRect().top - scrollRect.top - clientTop) - TURN_NAV_TOP_PAD
+  );
+  return Math.min(maxScroll, rawTop);
+}
+
+function animateTurnJump(tileEl, scrollEl, spec) {
+  const rt = getTileRuntime(tileEl);
+  if (rt.turnJumpRAF) {
+    cancelAnimationFrame(rt.turnJumpRAF);
+    rt.turnJumpRAF = 0;
+  }
+  const reduceMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    Boolean(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const startTop = scrollEl.scrollTop;
+  const initialTop = resolveLiveTurnTargetTop(scrollEl, spec);
+  if (reduceMotion || Math.abs(initialTop - startTop) <= 1) {
+    rt.turnJumpPending = null;
+    scrollEl.scrollTop = initialTop;
+    syncLatestPill(scrollEl, tileEl);
+    updateTurnNav(tileEl);
+    return;
+  }
+  const nowFn = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+  const startTime = nowFn();
+  const pending = {
+    ...spec,
+    top: initialTop,
+    until: Date.now() + TURN_JUMP_DURATION_MS + 160,
+  };
+  rt.turnJumpPending = pending;
+  const step = () => {
+    if (rt.turnJumpPending !== pending) {
+      rt.turnJumpRAF = 0;
+      return;
+    }
+    const destTop = resolveLiveTurnTargetTop(scrollEl, pending);
+    pending.top = destTop;
+    const elapsed = Math.max(0, nowFn() - startTime);
+    const progress = Math.min(1, elapsed / TURN_JUMP_DURATION_MS);
+    if (progress >= 1) {
+      rt.turnJumpRAF = 0;
+      rt.turnJumpPending = null;
+      scrollEl.scrollTop = destTop;
+      const settledTop = resolveLiveTurnTargetTop(scrollEl, spec);
+      if (Math.abs(scrollEl.scrollTop - settledTop) > 0.5) {
+        scrollEl.scrollTop = settledTop;
+      }
+      syncLatestPill(scrollEl, tileEl);
+      updateTurnNav(tileEl);
+      return;
+    }
+    const ease = 1 - Math.pow(1 - progress, 3);
+    scrollEl.scrollTop = startTop + (destTop - startTop) * ease;
+    pending.until = Date.now() + 160;
+    rt.turnJumpRAF = requestAnimationFrame(step);
+  };
+  rt.turnJumpRAF = requestAnimationFrame(step);
 }
 
 function dedupeTurnTargets(targets) {
@@ -9701,22 +9803,21 @@ function jumpUserTurn(dir, tileElArg = null) {
   if (!targets.length) return;
   const totalTurns = targets[0].totalTurns || targets.length;
   const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-  const inFlight = rt.turnJumpPending && Date.now() < rt.turnJumpPending.until;
-  const refTop = inFlight ? rt.turnJumpPending.top : scrollEl.scrollTop;
+  const inFlight = Boolean(rt.turnJumpPending && (rt.turnJumpRAF || Date.now() < rt.turnJumpPending.until));
+  const refTop = inFlight ? resolveLiveTurnTargetTop(scrollEl, rt.turnJumpPending) : scrollEl.scrollTop;
   const bot = botForTileEl(tileEl) || selectedBot();
+  let jumpSpec = null;
 
   if (dir === 1) {
     const next = targets.find((t) => t.targetTop > refTop + TURN_NAV_EPS) || null;
     if (next) {
-      rt.turnJumpPending = { top: next.targetTop, until: Date.now() + 700 };
-      scrollEl.scrollTo({ top: next.targetTop, behavior: "smooth" });
+      jumpSpec = { top: next.targetTop, seq: next.seq, turnIndex: next.turnIndex, el: next.el, toBottom: false };
       next.el.classList.add("turn-jump-flash");
       setTimeout(() => next.el.classList.remove("turn-jump-flash"), 700);
       const ago = fmtTurnElapsedAgo(next.el && next.el.dataset ? next.el.dataset.createdAt : "");
       flashTurnNavHud(`${next.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, 1, tileEl);
     } else if (refTop < maxScroll - TURN_NAV_EPS) {
-      rt.turnJumpPending = { top: maxScroll, until: Date.now() + 700 };
-      scrollEl.scrollTo({ top: maxScroll, behavior: "smooth" });
+      jumpSpec = { top: maxScroll, seq: "", turnIndex: 0, el: null, toBottom: true };
       showLatestPill(false, tileEl);
       const lastAgo = lastThreadElapsedAgo(targets, bot);
       flashTurnNavHud(`${totalTurns}/${totalTurns} ↓${lastAgo ? " " + lastAgo : ""}`, 1, tileEl);
@@ -9732,19 +9833,19 @@ function jumpUserTurn(dir, tileElArg = null) {
       }
     }
     if (!chosen) return;
-    rt.turnJumpPending = { top: chosen.targetTop, until: Date.now() + 700 };
-    scrollEl.scrollTo({ top: chosen.targetTop, behavior: "smooth" });
+    jumpSpec = { top: chosen.targetTop, seq: chosen.seq, turnIndex: chosen.turnIndex, el: chosen.el, toBottom: false };
     chosen.el.classList.add("turn-jump-flash");
     setTimeout(() => chosen.el.classList.remove("turn-jump-flash"), 700);
     const ago = fmtTurnElapsedAgo(chosen.el && chosen.el.dataset ? chosen.el.dataset.createdAt : "");
     flashTurnNavHud(`${chosen.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, -1, tileEl);
   }
 
-  const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, rt.turnJumpPending.top);
+  const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, jumpSpec.top);
   const up = tileEl.querySelector(".turn-nav-btn.up");
   const down = tileEl.querySelector(".turn-nav-btn.down");
   if (up) up.hidden = !hasPrev;
   if (down) down.hidden = !hasNext;
+  animateTurnJump(tileEl, scrollEl, jumpSpec);
 }
 
 // Auto-advance scroll while a reply streams, but keep the TOP of the turn
@@ -9840,7 +9941,9 @@ function updateTileTimeline(tileEl, bot, pod, opts = {}) {
   wireSecrets(scrollEl);
   restoreActivityScroll(scrollEl, activitySnap);
   syncSinglePaneLegacyIds();
-  if (opts.scroll === "stream") {
+  if (isTurnJumpActive(tileEl)) {
+    scrollEl.scrollTop = prevScroll;
+  } else if (opts.scroll === "stream") {
     const streamEl = scrollEl.querySelector(".msg-stream");
     if (streamEl) scrollForStreamingTurn(scrollEl, streamEl, tileEl);
     else scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -12404,6 +12507,7 @@ async function submitComposer(tileElArg = null) {
     optimistic: true,
   });
   renderSidebar();
+  clearTurnJumpPending(tileEl);
   updateThreadHead(bot);
   updateThreadBanner(bot, pod, tileEl);
   updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
@@ -33690,6 +33794,7 @@ function handleMessageCreated(ev) {
 
 function smartScroll(tileElArg = null) {
   const tileEl = resolveTileEl(tileElArg);
+  if (isTurnJumpActive(tileEl)) return;
   const el = tileEl ? tileEl.querySelector(".thread-scroll") : null;
   if (!el) return;
   const streamEl = el.querySelector(".msg-stream");
