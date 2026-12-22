@@ -579,6 +579,9 @@ func (f *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot
 func (f *fakeStore) SetTaskFallbackNoticedKey(ctx context.Context, taskID, key string) error {
 	return nil
 }
+func (f *fakeStore) SetTaskHoldsParentContext(ctx context.Context, taskID string) error {
+	return nil
+}
 func (f *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
 	return nil
 }

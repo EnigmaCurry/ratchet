@@ -72,8 +72,18 @@ func TestTaskModelColumnsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBot task: %v", err)
 	}
-	if gotTask.LLMModelID != "m-task-explicit" || gotTask.TaskFallbackNoticedKey != "" {
+	if gotTask.LLMModelID != "m-task-explicit" || gotTask.TaskFallbackNoticedKey != "" || gotTask.HoldsParentContext {
 		t.Fatalf("CreateTask round-trip mismatch: %+v", gotTask)
+	}
+	if err := st.SetTaskHoldsParentContext(ctx, task.ID); err != nil {
+		t.Fatalf("SetTaskHoldsParentContext: %v", err)
+	}
+	gotTask, err = st.GetBot(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotTask.HoldsParentContext {
+		t.Fatalf("expected HoldsParentContext=true after SetTaskHoldsParentContext")
 	}
 
 	if err := st.SetTaskFallbackNoticedKey(ctx, task.ID, "m-task-explicit:disabled"); err != nil {
@@ -98,14 +108,15 @@ func TestTaskModelColumnsRoundTrip(t *testing.T) {
 	}
 
 	restored, err := st.RestoreTask(ctx, model.Bot{
-		PodID:       pod.ID,
-		ParentBotID: parent.ID,
-		LLMModelID:  "m-restored",
-		TaskTitle:   "Restored task",
-		TaskStatus:  model.TaskStatusOpen,
-		TaskSeq:     9,
-		TaskOrigin:  model.TaskOriginUser,
-		TaskMode:    model.TaskModeOpenEnded,
+		PodID:              pod.ID,
+		ParentBotID:        parent.ID,
+		LLMModelID:         "m-restored",
+		TaskTitle:          "Restored task",
+		TaskStatus:         model.TaskStatusOpen,
+		TaskSeq:            9,
+		TaskOrigin:         model.TaskOriginUser,
+		TaskMode:           model.TaskModeOpenEnded,
+		HoldsParentContext: true,
 	})
 	if err != nil {
 		t.Fatalf("RestoreTask: %v", err)
@@ -113,6 +124,9 @@ func TestTaskModelColumnsRoundTrip(t *testing.T) {
 	gotRestored, err := st.GetBot(ctx, restored.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !gotRestored.HoldsParentContext {
+		t.Fatalf("RestoreTask did not preserve HoldsParentContext=true")
 	}
 	if gotRestored.LLMModelID != "m-restored" {
 		t.Fatalf("RestoreTask LLMModelID = %q, want m-restored", gotRestored.LLMModelID)
@@ -362,6 +376,7 @@ func TestTaskModelsUpgradeFromMasterAndIntegrationReachIdenticalSchema(t *testin
 		`ALTER TABLE bots DROP COLUMN task_llm_model_id`,
 		`ALTER TABLE bots DROP COLUMN task_share_parent_context`,
 		`ALTER TABLE bots DROP COLUMN task_fallback_noticed_key`,
+		`ALTER TABLE bots DROP COLUMN holds_parent_context`,
 	} {
 		if _, err := masterDB.db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("downgrade master (%s): %v", stmt, err)
@@ -396,6 +411,7 @@ func TestTaskModelsUpgradeFromMasterAndIntegrationReachIdenticalSchema(t *testin
 		`ALTER TABLE bots DROP COLUMN task_llm_model_id`,
 		`ALTER TABLE bots DROP COLUMN task_share_parent_context`,
 		`ALTER TABLE bots DROP COLUMN task_fallback_noticed_key`,
+		`ALTER TABLE bots DROP COLUMN holds_parent_context`,
 	} {
 		if _, err := integDB.db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("downgrade integration (%s): %v", stmt, err)

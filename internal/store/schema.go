@@ -75,6 +75,7 @@ var schemaStatements = []string{
 		task_llm_model_id    TEXT NOT NULL DEFAULT '',
 		task_share_parent_context INTEGER NOT NULL DEFAULT 0,
 		task_fallback_noticed_key TEXT NOT NULL DEFAULT '',
+		holds_parent_context INTEGER NOT NULL DEFAULT 0,
 		reasoning_effort     TEXT NOT NULL DEFAULT '',
 		temperature          REAL NOT NULL DEFAULT 0,
 		tts_enabled          INTEGER NOT NULL DEFAULT 0,

@@ -74,10 +74,11 @@ func (e *GrantBudgetExceededError) Is(target error) bool {
 // TaskFallbackCause values distinguish why a task fell back to its parent's
 // model (used to emit at most one notice per task per cause).
 const (
-	TaskFallbackCauseUnavailable      = "unavailable"
-	TaskFallbackCauseDisabled         = "disabled"
-	TaskFallbackCauseEndpointDisabled = "endpoint_disabled"
-	TaskFallbackCauseNoTools          = "no_tools"
+	TaskFallbackCauseUnavailable        = "unavailable"
+	TaskFallbackCauseDisabled           = "disabled"
+	TaskFallbackCauseEndpointDisabled   = "endpoint_disabled"
+	TaskFallbackCauseNoTools            = "no_tools"
+	TaskFallbackCauseHoldsParentContext = "holds_parent_context"
 )
 
 // TaskModelFallback describes a runtime fallback from a task's chosen model

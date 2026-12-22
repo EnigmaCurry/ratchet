@@ -20,6 +20,7 @@ type TaskOverlayInfo struct {
 	OverrideID     string // winning task override: OwnLLMModelID else parent.TaskLLMModelID ("" = inherit parent)
 	OverrideSource string // TaskModelSourceTask | TaskModelSourceParentTaskDefault | ""
 	Parent         Bot    // live parent bot snapshot overlaid onto this task
+	Frozen         bool   // when true, ResolveEffectiveBot reuses this consistent snapshot without re-fetching parent
 }
 
 // BotGetter is the minimal store seam needed by ResolveEffectiveBot.
@@ -113,9 +114,14 @@ func OverlayTaskFromParent(bot, parent Bot) Bot {
 
 // ResolveEffectiveBot fetches a task's live parent bot from getter and returns
 // OverlayTaskFromParent(bot, parent). Real bots (or tasks without a store or
-// missing parent) are returned unchanged.
+// missing parent) are returned unchanged. When bot.TaskOverlay.Frozen is true,
+// the already-overlaid snapshot is reused directly so callers making multiple
+// decisions in one turn iteration see a single consistent read.
 func ResolveEffectiveBot(ctx context.Context, getter BotGetter, bot Bot) Bot {
 	if !bot.IsTask() || bot.ParentBotID == "" || getter == nil {
+		return bot
+	}
+	if bot.TaskOverlay != nil && bot.TaskOverlay.Frozen {
 		return bot
 	}
 	parent, err := getter.GetBot(ctx, bot.ParentBotID)
@@ -123,4 +129,79 @@ func ResolveEffectiveBot(ctx context.Context, getter BotGetter, bot Bot) Bot {
 		return bot
 	}
 	return OverlayTaskFromParent(bot, parent)
+}
+
+// FreezeTaskOverlay returns a shallow copy of bot whose TaskOverlay (if any) is
+// marked Frozen so subsequent ResolveEffectiveBot calls within the same turn
+// iteration reuse this exact parent snapshot without a second DB read.
+func FreezeTaskOverlay(bot Bot) Bot {
+	if bot.TaskOverlay == nil {
+		return bot
+	}
+	cp := *bot.TaskOverlay
+	cp.Frozen = true
+	bot.TaskOverlay = &cp
+	return bot
+}
+
+// ConfiguredModelStore is the minimal store seam for resolving a configured
+// model ID (or account default) to its endpoint ID directly from stored rows,
+// independent of runtime model availability or fallback state.
+type ConfiguredModelStore interface {
+	GetLLMModel(ctx context.Context, id string) (LLMModel, error)
+	GetUserSettings(ctx context.Context, userID string) (*UserSettings, error)
+}
+
+// ResolveConfiguredModelEndpoint resolves modelID (falling back to ownerUserID's
+// DefaultLLMModelID when empty) to its stored EndpointID. Returns ("", false)
+// when the model or endpoint is unknown, missing, or st is nil.
+func ResolveConfiguredModelEndpoint(ctx context.Context, st ConfiguredModelStore, ownerUserID, modelID string) (string, bool) {
+	if st == nil {
+		return "", false
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		ownerUserID = strings.TrimSpace(ownerUserID)
+		if ownerUserID == "" {
+			return "", false
+		}
+		us, err := st.GetUserSettings(ctx, ownerUserID)
+		if err != nil || us == nil {
+			return "", false
+		}
+		id = strings.TrimSpace(us.DefaultLLMModelID)
+	}
+	if id == "" {
+		return "", false
+	}
+	m, err := st.GetLLMModel(ctx, id)
+	if err != nil {
+		return "", false
+	}
+	ep := strings.TrimSpace(m.EndpointID)
+	if ep == "" {
+		return "", false
+	}
+	return ep, true
+}
+
+// AreConfiguredModelsCrossEndpoint reports whether taskModelID is configured
+// on a different endpoint than parentModelID (with empty parentModelID
+// resolving to ownerUserID's Account Default). Empty taskModelID inherits the
+// parent's model (returns false). Unknown or missing endpoints fail closed
+// (returns true) regardless of runtime availability or fallback state.
+func AreConfiguredModelsCrossEndpoint(ctx context.Context, st ConfiguredModelStore, ownerUserID, parentModelID, taskModelID string) bool {
+	taskModelID = strings.TrimSpace(taskModelID)
+	if taskModelID == "" {
+		return false
+	}
+	taskEP, okTask := ResolveConfiguredModelEndpoint(ctx, st, ownerUserID, taskModelID)
+	if !okTask {
+		return true
+	}
+	parentEP, okParent := ResolveConfiguredModelEndpoint(ctx, st, ownerUserID, parentModelID)
+	if !okParent {
+		return true
+	}
+	return taskEP != parentEP
 }

@@ -12,7 +12,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, llm_model_id, vision_llm_model_id, task_llm_model_id, task_share_parent_context, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, task_mode, disable_auto_tasks, task_requester_bot_id, task_requester_pod_id, task_requester_chain_id, task_requester_hop, task_requester_task_id, task_fallback_noticed_key`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, llm_model_id, vision_llm_model_id, task_llm_model_id, task_share_parent_context, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, task_mode, disable_auto_tasks, task_requester_bot_id, task_requester_pod_id, task_requester_chain_id, task_requester_hop, task_requester_task_id, task_fallback_noticed_key, holds_parent_context`
 
 // maxTaskNameLen keeps task internal names within the restorable bot slug
 // length (63 chars, matching the server's archivedBotName limit).
@@ -100,13 +100,13 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var taskSeq int
 	var taskClosedAt int64
 	var taskOrigin, taskMode string
-	var taskReportedToParentInt, disableAutoTasksInt, taskShareParentContextInt int
+	var taskReportedToParentInt, disableAutoTasksInt, taskShareParentContextInt, holdsParentContextInt int
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
 		&b.Model, &b.VisionModel, &b.LLMModelID, &b.VisionLLMModelID, &b.TaskLLMModelID, &taskShareParentContextInt, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.TTSStyle, &b.TTSStylePrompt, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &archivedInt, &createdAt,
 		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw, &taskOrigin, &taskReportedToParentInt, &taskDescManualInt, &taskMode, &disableAutoTasksInt,
-		&b.TaskRequesterBotID, &b.TaskRequesterPodID, &b.TaskRequesterChainID, &b.TaskRequesterHop, &b.TaskRequesterTaskID, &b.TaskFallbackNoticedKey,
+		&b.TaskRequesterBotID, &b.TaskRequesterPodID, &b.TaskRequesterChainID, &b.TaskRequesterHop, &b.TaskRequesterTaskID, &b.TaskFallbackNoticedKey, &holdsParentContextInt,
 		&b.LatestReplySeq,
 		&b.ActiveScheduleCount,
 		&podEncrypted,
@@ -144,6 +144,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	b.TaskReportedToParent = taskReportedToParentInt != 0
 	b.DisableAutoTasks = disableAutoTasksInt != 0
 	b.TaskShareParentContext = taskShareParentContextInt != 0
+	b.HoldsParentContext = holdsParentContextInt != 0
 	if taskClosedAt != 0 {
 		t := fromNanos(taskClosedAt)
 		b.TaskClosedAt = &t
@@ -210,13 +211,13 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 	bot.Kind = model.BotKindBot
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.LLMModelID, bot.VisionLLMModelID, bot.TaskLLMModelID, boolInt(bot.TaskShareParentContext), bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.SortOrder, boolInt(bot.Archived), toNanos(bot.CreatedAt),
 		bot.Kind, "", "", 0, "", "", 0, 0, "", "", "", 0, 0, "", boolInt(bot.DisableAutoTasks),
-		"", "", "", 0, "", "",
+		"", "", "", 0, "", "", 0,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -724,11 +725,11 @@ func (s *SQLiteStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bo
 		closedAt = toNanos(*task.TaskClosedAt)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO bots (id, pod_id, name, llm_model_id, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_mode, task_reported_to_parent, task_description_manual, task_requester_bot_id, task_requester_pod_id, task_requester_chain_id, task_requester_hop, task_requester_task_id, archived, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (id, pod_id, name, llm_model_id, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_mode, task_reported_to_parent, task_description_manual, task_requester_bot_id, task_requester_pod_id, task_requester_chain_id, task_requester_hop, task_requester_task_id, holds_parent_context, archived, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		task.ID, parent.PodID, name, task.LLMModelID, model.BotKindTask, task.ParentBotID,
 		titleRaw, boolInt(task.TaskTitleManual), descRaw, task.TaskStatus, task.TaskSeq, closedAt, resultRaw, snapshotRaw, task.TaskOrigin, task.TaskMode, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual),
-		task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID, task.TaskRequesterHop, task.TaskRequesterTaskID, boolInt(parent.Archived), toNanos(task.CreatedAt),
+		task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID, task.TaskRequesterHop, task.TaskRequesterTaskID, boolInt(task.HoldsParentContext), boolInt(parent.Archived), toNanos(task.CreatedAt),
 	); err != nil {
 		return model.Bot{}, err
 	}
@@ -1111,6 +1112,21 @@ func (s *SQLiteStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapsh
 // turns and restarts and re-announces if the model recovers and fails again.
 func (s *SQLiteStore) SetTaskFallbackNoticedKey(ctx context.Context, taskID, key string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_fallback_noticed_key = ? WHERE id = ? AND kind = ?`, strings.TrimSpace(key), taskID, model.BotKindTask)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetTaskHoldsParentContext permanently marks a task as holding parent
+// conversation context (from a sent frozen snapshot or a parent/sibling
+// history tool result) so it will not later send its transcript to a different
+// model endpoint while TaskShareParentContext is off.
+func (s *SQLiteStore) SetTaskHoldsParentContext(ctx context.Context, taskID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET holds_parent_context = 1 WHERE id = ? AND kind = ?`, taskID, model.BotKindTask)
 	if err != nil {
 		return err
 	}

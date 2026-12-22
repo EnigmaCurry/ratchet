@@ -128,3 +128,82 @@ func TestGrantBudgetExceededErrorDistinctFromUnavailable(t *testing.T) {
 		t.Fatal("GrantBudgetExceededError must NOT match ErrNoLLMConfigured")
 	}
 }
+
+type stubConfiguredModelStore struct {
+	models   map[string]LLMModel
+	settings map[string]*UserSettings
+}
+
+func (s stubConfiguredModelStore) GetLLMModel(_ context.Context, id string) (LLMModel, error) {
+	if m, ok := s.models[id]; ok {
+		return m, nil
+	}
+	return LLMModel{}, ErrNotFound
+}
+
+func (s stubConfiguredModelStore) GetUserSettings(_ context.Context, userID string) (*UserSettings, error) {
+	if us, ok := s.settings[userID]; ok {
+		return us, nil
+	}
+	return nil, ErrNotFound
+}
+
+func TestFreezeTaskOverlayAndConfiguredEndpointHelpers(t *testing.T) {
+	ctx := context.Background()
+	parentA := Bot{ID: "p1", Kind: BotKindBot, LLMModelID: "m-a1", TaskLLMModelID: "m-a2"}
+	parentB := Bot{ID: "p1", Kind: BotKindBot, LLMModelID: "m-a1", TaskLLMModelID: "m-b1"}
+	task := Bot{ID: "t1", Kind: BotKindTask, ParentBotID: "p1", HoldsParentContext: true}
+
+	getter := stubBotGetter{"p1": parentA}
+	eff := ResolveEffectiveBot(ctx, getter, task)
+	if !eff.HoldsParentContext {
+		t.Fatal("OverlayTaskFromParent must preserve task HoldsParentContext")
+	}
+	frozen := FreezeTaskOverlay(eff)
+	// Mutate backing getter; frozen overlay must NOT re-fetch parentB.
+	getter["p1"] = parentB
+	reused := ResolveEffectiveBot(ctx, getter, frozen)
+	if reused.TaskOverlay == nil || reused.TaskOverlay.OverrideID != "m-a2" {
+		t.Fatalf("frozen overlay unexpectedly re-fetched parent: %+v", reused.TaskOverlay)
+	}
+	// Non-frozen overlay DOES pick up parentB live.
+	live := ResolveEffectiveBot(ctx, getter, eff)
+	if live.TaskOverlay == nil || live.TaskOverlay.OverrideID != "m-b1" {
+		t.Fatalf("unfrozen overlay did not pick up live parent change: %+v", live.TaskOverlay)
+	}
+
+	st := stubConfiguredModelStore{
+		models: map[string]LLMModel{
+			"m-a1": {ID: "m-a1", EndpointID: "ep-a", Enabled: true},
+			"m-a2": {ID: "m-a2", EndpointID: "ep-a", Enabled: false}, // disabled still resolves configured endpoint
+			"m-b1": {ID: "m-b1", EndpointID: "ep-b", Enabled: false},
+		},
+		settings: map[string]*UserSettings{
+			"u1": {DefaultLLMModelID: "m-a1"},
+		},
+	}
+	if AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "m-a1", "") {
+		t.Fatal("empty taskModelID should not be cross-endpoint")
+	}
+	if AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "m-a1", "m-a2") {
+		t.Fatal("same-endpoint disabled model should not be cross-endpoint")
+	}
+	if AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "", "m-a2") {
+		t.Fatal("account-default parent on ep-a with task on ep-a should not be cross-endpoint")
+	}
+	if !AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "m-a1", "m-b1") {
+		t.Fatal("different endpoints (even when disabled) must be cross-endpoint")
+	}
+	if !AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "", "m-b1") {
+		t.Fatal("account-default parent on ep-a with task on ep-b must be cross-endpoint")
+	}
+	if !AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "m-a1", "m-missing") {
+		t.Fatal("missing task model must fail closed as cross-endpoint")
+	}
+	if !AreConfiguredModelsCrossEndpoint(ctx, st, "u1", "m-missing", "m-a2") {
+		t.Fatal("missing parent model must fail closed as cross-endpoint")
+	}
+	if !AreConfiguredModelsCrossEndpoint(ctx, st, "u-none", "", "m-a2") {
+		t.Fatal("unknown account default must fail closed as cross-endpoint")
+	}
+}

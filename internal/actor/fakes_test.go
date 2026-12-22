@@ -993,6 +993,17 @@ func (s *fakeStore) SetTaskFallbackNoticedKey(ctx context.Context, taskID, key s
 	s.bots[taskID] = b
 	return nil
 }
+func (s *fakeStore) SetTaskHoldsParentContext(ctx context.Context, taskID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return errFakeNotFound
+	}
+	b.HoldsParentContext = true
+	s.bots[taskID] = b
+	return nil
+}
 func (s *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

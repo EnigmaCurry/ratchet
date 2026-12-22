@@ -497,6 +497,7 @@ type Bot struct {
 	TaskRequesterHop       int              `json:"task_requester_hop,omitempty"`     // hop count of the peer request that triggered this task
 	TaskRequesterTaskID    string           `json:"task_requester_task_id,omitempty"` // optional task id if the peer request originated from a task
 	TaskFallbackNoticedKey string           `json:"-"`                                // dedup key ("<model_id>:<cause>") for task model fallback notice
+	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`   // sticky: task has already received parent context (snapshot or history/sibling tools)
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                // in-memory provenance from OverlayTaskFromParent
 }
 
@@ -1553,6 +1554,7 @@ type Store interface {
 	ReopenTask(ctx context.Context, taskID string) (Bot, error)
 	SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (Bot, error)
 	SetTaskFallbackNoticedKey(ctx context.Context, taskID, key string) error
+	SetTaskHoldsParentContext(ctx context.Context, taskID string) error
 
 	// Task chains (Slice 2).
 	RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error

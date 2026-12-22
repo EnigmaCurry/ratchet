@@ -303,6 +303,7 @@ func (s *SQLiteStore) migrate() error {
 		{"bots.task_llm_model_id", `ALTER TABLE bots ADD COLUMN task_llm_model_id TEXT NOT NULL DEFAULT ''`},
 		{"bots.task_share_parent_context", `ALTER TABLE bots ADD COLUMN task_share_parent_context INTEGER NOT NULL DEFAULT 0`},
 		{"bots.task_fallback_noticed_key", `ALTER TABLE bots ADD COLUMN task_fallback_noticed_key TEXT NOT NULL DEFAULT ''`},
+		{"bots.holds_parent_context", `ALTER TABLE bots ADD COLUMN holds_parent_context INTEGER NOT NULL DEFAULT 0`},
 		{"user_settings.default_llm_model_id", `ALTER TABLE user_settings ADD COLUMN default_llm_model_id TEXT NOT NULL DEFAULT ''`},
 		{"user_settings.default_vision_llm_model_id", `ALTER TABLE user_settings ADD COLUMN default_vision_llm_model_id TEXT NOT NULL DEFAULT ''`},
 	} {
