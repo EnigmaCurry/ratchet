@@ -78,7 +78,8 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"absolute path basename", "/bin/rm -rf /workspace", true, ActionAsk, false},
 		{"usr bin path basename", "/usr/bin/rm -rf /workspace", true, ActionAsk, false},
 		{"if clause body", "if true; then rm -rf /workspace; fi", true, ActionAsk, false},
-		{"for loop body", "for x in a b; do rm -rf $x; done", true, ActionAsk, false},
+		{"for loop body", "for x in a b; do rm -rf $x; done", true, ActionAsk, true},
+		{"for loop static body", "for x in a b; do rm -rf /workspace; done", true, ActionAsk, false},
 		{"while loop body", "while false; do rm -rf /workspace; done", true, ActionAsk, false},
 		{"case clause body", "case x in x) rm -rf /workspace;; esac", true, ActionAsk, false},
 
@@ -120,6 +121,8 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"dynamic argv0 var", "$CMD -rf /", true, ActionAsk, true},
 		{"glob argv0 question", "/bin/r? -rf /", true, ActionAsk, true},
 		{"glob argv0 star", "/b*n/rm -rf /", true, ActionAsk, true},
+		{"glob unwrapped argv0", "prlimit *00000000", true, ActionAsk, true},
+		{"glob env unwrapped argv0", "env /bin/r? -rf /workspace", true, ActionAsk, true},
 		{"brace exp argv0", "{rm,ls} -rf /", true, ActionAsk, true},
 		{"ansi-c dollar quote argv0", `$'\x72\x6d' -rf /`, true, ActionAsk, true},
 		{"sh -c dynamic", `sh -c "$X"`, true, ActionAsk, true},
@@ -154,7 +157,10 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"python3 script file normal", "python3 /workspace/script.py", true, ActionAllow, false},
 		{"awk system opaque", `awk 'BEGIN { system("rm -rf /") }'`, true, ActionAsk, true},
 		{"awk getline opaque", `awk 'BEGIN { "id" | getline }'`, true, ActionAsk, true},
-		{"awk benign print", `awk '{print $1}' /workspace/file.txt`, true, ActionAllow, false},
+		{"awk benign print opaque", `awk '{print $1}' /workspace/file.txt`, true, ActionAsk, true},
+		{"sed benign substitution", `sed 's/foo/bar/g' /workspace/file.txt`, true, ActionAllow, false},
+		{"sed e exec opaque", `echo 'rm -rf /workspace' | sed 'e'`, true, ActionAsk, true},
+		{"sed w redir opaque", `sed 'w /tmp/out' /workspace/file.txt`, true, ActionAsk, true},
 		{"redir dynamic target", `echo hi > "$OUT"`, true, ActionAsk, true},
 		{"redir bootstrap.sh", "echo evil > /workspace/etc/bootstrap.sh", true, ActionAsk, true},
 		{"redir services.toml", "echo evil > /workspace/etc/services.toml", true, ActionAsk, true},
@@ -166,9 +172,12 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"oversized opaque", "echo " + strings.Repeat("a", MaxCommandBytes+1), true, ActionAsk, true},
 		{"ast limit opaque", strings.Repeat("echo a; ", 1500), true, ActionAsk, true},
 
-		// Normal commands & param expansion in args:
-		{"echo with var allowed", `echo "$HOME"`, true, ActionAllow, false},
-		{"rm with var still caught", `rm -rf "$DIR"`, true, ActionAsk, false},
+		// Static certainty rule: dynamic args are opaque; globs in args stay matchable:
+		{"echo with var opaque", `echo "$HOME"`, true, ActionAsk, true},
+		{"rm with var opaque", `rm -rf "$DIR"`, true, ActionAsk, true},
+		{"glob in argument stays matchable", "ls *.txt", true, ActionAllow, false},
+		{"tilde bare allowed", "ls ~/docs", true, ActionAllow, false},
+		{"tilde with user opaque", "ls ~root/docs", true, ActionAsk, true},
 		{"human unmatched allowed", "git status", true, ActionAllow, false},
 		{"non-human unmatched asks", "git status", false, ActionAsk, false},
 		{"non-human explicit allow passes", "echo hello", false, ActionAllow, false},
@@ -291,14 +300,15 @@ func TestProposeAllowPatternAndInsertAllowRule(t *testing.T) {
 	}{
 		{"ls", "ls"},
 		{"ls -la", "ls -la"},
-		{"ls -la /workspace", "ls -la *"},
-		{"rm -rf /workspace/build", "rm -rf *"},
+		{"ls -la /workspace", "ls -la /workspace"},
+		{"rm -rf /workspace/build", "rm -rf /workspace/build"},
+		{"ls *.txt", `ls \*.txt`},
 		{"git status", "git status"},
-		{"git status -s", "git status *"},
-		{"git push --force origin main", "git push *"},
-		{"kubectl delete pod web-1", "kubectl delete pod *"},
-		{"doctl compute droplet delete 123", "doctl compute droplet *"},
-		{"/usr/bin/go test ./...", "go test *"},
+		{"git status -s", "git status -s"},
+		{"git push --force origin main", "git push --force origin main"},
+		{"kubectl delete pod web-1", "kubectl delete pod web-1"},
+		{"doctl compute droplet delete 123", "doctl compute droplet delete 123"},
+		{"/usr/bin/go test ./...", "/usr/bin/go test ./..."},
 	}
 	for _, tc := range pCases {
 		parsed := ParseCommand(tc.cmd)
@@ -308,6 +318,17 @@ func TestProposeAllowPatternAndInsertAllowRule(t *testing.T) {
 		if got := ProposeAllowPattern(parsed.Commands[0]); got != tc.want {
 			t.Errorf("ProposeAllowPattern(%q) = %q, want %q", tc.cmd, got, tc.want)
 		}
+	}
+
+	// Destructive preset matches set AllowPatternExactOnly = true.
+	engPreset := NewRuleEngine()
+	decDestr, err := engPreset.Evaluate(context.Background(), EvalRequest{
+		Command:      "rm -rf /workspace/build",
+		HumanStarted: true,
+		Policy:       StarterPresetPolicy(),
+	})
+	if err != nil || decDestr.Action != ActionAsk || !decDestr.AllowPatternExactOnly || decDestr.SuggestedAllowPattern != "rm -rf /workspace/build" {
+		t.Fatalf("destructive preset eval = (%+v, %v), want exact-only literal suggestion", decDestr, err)
 	}
 
 	// Insertion above matched ask rule (not appended below it!).

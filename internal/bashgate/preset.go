@@ -10,19 +10,23 @@ import (
 // StarterPresetRules returns the short, one-click example rule set offered in
 // Pod Settings when switching the approval gate on. These rules are examples to
 // catch common destructive commands—NOT a security sandbox or protection boundary
-// (a bot can still evade them via write_file + script execution; egress policy
-// and container isolation are the real boundary).
+// (a human-started turn in rules mode can still run unlisted commands, including
+// interpreters on scripts written earlier; mode "all" is the strong setting,
+// and container isolation + egress firewall remain the real boundary).
 func StarterPresetRules() []model.BashApprovalRule {
 	return []model.BashApprovalRule{
-		{Action: model.BashApprovalActionAsk, Pattern: "rm *..*", Comment: "Ask on recursive/path-traversal deletes"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm *..*", Comment: "Ask on path-traversal deletes"},
 		{Action: model.BashApprovalActionAsk, Pattern: "rm -rf /tmp/* *", Comment: "Ask on multi-target rm -rf outside /tmp"},
 		{Action: model.BashApprovalActionAllow, Pattern: "rm -rf /tmp/?*", Comment: "Allow single-target cleanup inside /tmp"},
 		{Action: model.BashApprovalActionAsk, Pattern: "rm -rf /var/tmp/* *", Comment: "Ask on multi-target rm -rf outside /var/tmp"},
 		{Action: model.BashApprovalActionAllow, Pattern: "rm -rf /var/tmp/?*", Comment: "Allow single-target cleanup inside /var/tmp"},
-		{Action: model.BashApprovalActionAsk, Pattern: "rm -rf *", Comment: "Ask before recursive force delete"},
-		{Action: model.BashApprovalActionAsk, Pattern: "rm -fr *", Comment: "Ask before recursive force delete"},
-		{Action: model.BashApprovalActionAsk, Pattern: "rm -r *", Comment: "Ask before recursive delete"},
-		{Action: model.BashApprovalActionAsk, Pattern: "rm --recursive *", Comment: "Ask before recursive delete"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm -*r*", Comment: "Ask before recursive delete (any short flag order)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm -*R*", Comment: "Ask before recursive delete (-R / -Rf)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm * -*r*", Comment: "Ask before recursive delete (trailing/split flags)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm * -*R*", Comment: "Ask before recursive delete (trailing/split -R)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm *--recursive*", Comment: "Ask before recursive delete (--recursive)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rm *--force*", Comment: "Ask before force delete (--force)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "find * -delete*", Comment: "Ask before find -delete"},
 		{Action: model.BashApprovalActionAsk, Pattern: "git push *--force*", Comment: "Ask before git force push"},
 		{Action: model.BashApprovalActionAsk, Pattern: "git push -f*", Comment: "Ask before git force push (-f)"},
 		{Action: model.BashApprovalActionAsk, Pattern: "git push * -f", Comment: "Ask before git force push (-f)"},
@@ -45,6 +49,23 @@ func StarterPresetPolicy() model.PodBashApprovalPolicy {
 		TimeoutHours: &h,
 		Rules:        StarterPresetRules(),
 	}
+}
+
+// IsDestructivePresetPattern reports whether pattern corresponds to one of the
+// destructive ask rules in StarterPresetRules. Commands matched by a
+// destructive preset rule offer exact-match-only always-allow so clicking
+// "Approve & always allow" cannot accidentally neutralize a destructive rule.
+func IsDestructivePresetPattern(pattern string) bool {
+	pat := strings.TrimSpace(pattern)
+	if pat == "" {
+		return false
+	}
+	for _, r := range StarterPresetRules() {
+		if r.Action == model.BashApprovalActionAsk && r.Pattern == pat {
+			return true
+		}
+	}
+	return false
 }
 
 // InsertAllowRule returns a validated copy of policy with a new allow rule for
@@ -93,94 +114,14 @@ func InsertAllowRule(policy model.PodBashApprovalPolicy, pattern string, insertB
 	return model.NormalizeAndValidateBashApprovalPolicy(&cleanPolicy)
 }
 
-// ProposeAllowPattern suggests a conservative glob pattern for a single parsed
-// simple command: program plus subcommand words (and leading flag when no
-// subcommand follows), with '*' for trailing arguments.
+// ProposeAllowPattern returns the exact literal glob pattern for cmd (never
+// broader than the approved command text), escaping any glob metacharacters so
+// an operator cannot accidentally allow arbitrary future arguments by clicking
+// "Approve & always allow".
 func ProposeAllowPattern(cmd SimpleCommand) string {
-	if len(cmd.Argv) == 0 {
+	raw := strings.TrimSpace(cmd.Raw)
+	if raw == "" {
 		return ""
 	}
-	prog := strings.TrimSpace(cmd.Program)
-	if prog == "" {
-		prog = strings.TrimSpace(cmd.Argv[0])
-	}
-	if prog == "" {
-		return ""
-	}
-
-	prefix := []string{EscapeGlobLiteral(prog)}
-	maxSub := 1
-	if isMultiSubcommandCLI(prog) {
-		maxSub = 2
-	}
-
-	idx := 1
-	subCount := 0
-	for idx < len(cmd.Argv) && subCount < maxSub {
-		tok := cmd.Argv[idx]
-		if !isSubcommandWord(tok) {
-			break
-		}
-		prefix = append(prefix, EscapeGlobLiteral(tok))
-		subCount++
-		idx++
-	}
-
-	// If no subcommand word was consumed and the first argument is a flag (e.g.
-	// "rm -rf /workspace/build" or "ls -la /workspace"), include that single
-	// flag in the prefix when more arguments follow so we propose "rm -rf *"
-	// rather than the overly broad "rm *".
-	if subCount == 0 && idx < len(cmd.Argv) && isSimpleFlag(cmd.Argv[idx]) {
-		prefix = append(prefix, EscapeGlobLiteral(cmd.Argv[idx]))
-		idx++
-	}
-
-	if idx < len(cmd.Argv) {
-		return strings.Join(prefix, " ") + " *"
-	}
-	return strings.Join(prefix, " ")
-}
-
-func isMultiSubcommandCLI(prog string) bool {
-	switch prog {
-	case "doctl", "gh", "docker", "podman", "kubectl", "gcloud", "aws", "az", "fly", "flyctl", "helm", "systemctl", "journalctl":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSubcommandWord(tok string) bool {
-	if tok == "" || strings.HasPrefix(tok, "-") {
-		return false
-	}
-	if len(tok) > 32 {
-		return false
-	}
-	hasLetter := false
-	for _, r := range tok {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
-			hasLetter = true
-		case (r >= '0' && r <= '9') || r == '-' || r == '_':
-		default:
-			return false
-		}
-	}
-	return hasLetter
-}
-
-func isSimpleFlag(tok string) bool {
-	if len(tok) < 2 || !strings.HasPrefix(tok, "-") || tok == "--" {
-		return false
-	}
-	if len(tok) > 32 {
-		return false
-	}
-	for _, r := range tok[1:] {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-') {
-			return false
-		}
-	}
-	return true
+	return EscapeGlobLiteral(raw)
 }

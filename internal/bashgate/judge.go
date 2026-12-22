@@ -67,6 +67,7 @@ type Decision struct {
 	TriggerCommands       []string            `json:"trigger_commands,omitempty"`
 	Evaluations           []CommandEvaluation `json:"evaluations,omitempty"`
 	SuggestedAllowPattern string              `json:"suggested_allow_pattern,omitempty"`
+	AllowPatternExactOnly bool                `json:"allow_pattern_exact_only,omitempty"`
 	CanAlwaysAllow        bool                `json:"can_always_allow,omitempty"`
 }
 
