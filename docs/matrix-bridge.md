@@ -173,7 +173,7 @@ dependencies, including a second SQLite driver, to a deliberately short
 
 | Area | Change |
 | :--- | :--- |
-| `actor.Engine` | New `SendUserMessageFrom` taking an origin and a request ID; `deliver` already deduplicates on `(bot_id, request_id)` |
+| `actor.Engine` | `SendUserMessageFrom` taking an origin and a request ID (`deliver` deduplicates on `(bot_id, request_id)`) plus `CheckBotLLMReady` for pre-delivery LLM readiness checks |
 | `messages` table | New `origin` column, `''` or `matrix` |
 | `store` | Tables for links, opt-ins, rooms and cleanup (§9) |
 | `server` | Routes, and `matrix_enabled` in `/api/me` |
@@ -285,10 +285,11 @@ persists acknowledged transaction IDs (`matrix_transactions`) and handled event
 IDs (`matrix_seen_events`) across restarts, caps each batch (8 MiB, 1,000
 events) and bounds concurrent transactions and background tasks. It returns
 `200` once each event is stored or deliberately rejected — including
-allowlisted permanent engine refusals (locked Pod, disabled account, quota,
-unapproved image), which post a sanitized room notice rather than retrying —
+allowlisted permanent refusals (locked Pod, disabled account, quota,
+unapproved image, missing or unavailable LLM model including dormant grants),
+which post a sanitized room notice rather than retrying —
 and `503` for temporary or unknown faults (such as a locked or closing
-database, context cancellation or shutdown), never recording undelivered events
+database, unavailable secrets key, context cancellation or shutdown), never recording undelivered events
 as seen while shutting down. A transiently failing event that fails five times
 during normal operation is dropped, with a notice asking the owner to send it
 again.
