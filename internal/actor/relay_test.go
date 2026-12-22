@@ -300,6 +300,15 @@ func TestCrossBotTaskRelayCrossPod(t *testing.T) {
 		return false
 	}, "ops/admin final user-facing reply after cross-pod task relay")
 
+	// ops/admin runs concurrently with studio/graphics finishing its post-tool
+	// turn step after send_bot_message; wait for graphics to observe its tool
+	// result before asserting on it.
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return replyToolResult != ""
+	}, "studio/graphics post-reply send_bot_message tool result")
+
 	mu.Lock()
 	gotCompletion := completionPrompt
 	gotReplyResult := replyToolResult
