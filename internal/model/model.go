@@ -440,8 +440,10 @@ type Bot struct {
 	SystemPrompt        string            `json:"system_prompt"`
 	Model               string            `json:"model"`
 	VisionModel         string            `json:"vision_model,omitempty"`
-	LLMModelID          string            `json:"llm_model_id"`
-	VisionLLMModelID    string            `json:"vision_llm_model_id"`
+	LLMModelID             string            `json:"llm_model_id"`
+	VisionLLMModelID       string            `json:"vision_llm_model_id"`
+	TaskLLMModelID         string            `json:"task_llm_model_id"`
+	TaskShareParentContext bool              `json:"task_share_parent_context"`
 	ReasoningEffort     string            `json:"reasoning_effort"`
 	Temperature         float64           `json:"temperature"`
 	TTSEnabled          bool              `json:"tts_enabled"`
@@ -492,8 +494,10 @@ type Bot struct {
 	TaskRequesterBotID    string     `json:"task_requester_bot_id,omitempty"`   // peer bot that triggered this task (empty when user-requested)
 	TaskRequesterPodID    string     `json:"task_requester_pod_id,omitempty"`   // pod of the peer bot that triggered this task
 	TaskRequesterChainID  string     `json:"task_requester_chain_id,omitempty"` // original chain_id of the peer request (preserved for replyAllowed/task_chains)
-	TaskRequesterHop      int        `json:"task_requester_hop,omitempty"`      // hop count of the peer request that triggered this task
-	TaskRequesterTaskID   string     `json:"task_requester_task_id,omitempty"`  // optional task id if the peer request originated from a task
+	TaskRequesterHop       int              `json:"task_requester_hop,omitempty"`     // hop count of the peer request that triggered this task
+	TaskRequesterTaskID    string           `json:"task_requester_task_id,omitempty"` // optional task id if the peer request originated from a task
+	TaskFallbackNoticedKey string           `json:"-"`                                // dedup key ("<model_id>:<cause>") for task model fallback notice
+	TaskOverlay            *TaskOverlayInfo `json:"-"`                                // in-memory provenance from OverlayTaskFromParent
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.
@@ -1548,6 +1552,7 @@ type Store interface {
 	MarkTaskReportedToParent(ctx context.Context, taskID string) error
 	ReopenTask(ctx context.Context, taskID string) (Bot, error)
 	SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (Bot, error)
+	SetTaskFallbackNoticedKey(ctx context.Context, taskID, key string) error
 
 	// Task chains (Slice 2).
 	RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error

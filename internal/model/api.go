@@ -289,9 +289,11 @@ type SendMessageRequest struct {
 // TaskCreateRequest is posted to POST /api/bots/{botID}/tasks to create a task
 // child of a real bot. Prompt defaults to Description when omitted.
 type TaskCreateRequest struct {
-	Title       string `json:"title,omitempty"`
-	Description string `json:"description,omitempty"`
-	Prompt      string `json:"prompt,omitempty"`
+	Title                string `json:"title,omitempty"`
+	Description          string `json:"description,omitempty"`
+	Prompt               string `json:"prompt,omitempty"`
+	LLMModelID           string `json:"llm_model_id,omitempty"`
+	ConfirmCrossEndpoint bool   `json:"confirm_cross_endpoint,omitempty"`
 }
 
 // ScheduleListItem is a Schedule enriched with its owning bot's task lineage so

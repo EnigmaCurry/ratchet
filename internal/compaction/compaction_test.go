@@ -751,6 +751,9 @@ func (f *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, e
 func (f *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (model.Bot, error) {
 	return model.Bot{}, nil
 }
+func (f *fakeStore) SetTaskFallbackNoticedKey(ctx context.Context, taskID, key string) error {
+	return nil
+}
 func (f *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
 	return nil
 }

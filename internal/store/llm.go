@@ -283,16 +283,26 @@ func (s *SQLiteStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id str
 	}
 	if resetBots {
 		const podOwnerClause = `(owner_user_id = ? OR (owner_user_id = '' AND created_by = ?) OR (owner_user_id = '' AND created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))`
+		// Scope resets to real bots (kind='bot'): task rows keep their stored
+		// llm_model_id so they fall back directly to their parent's model with
+		// a notice rather than silently switching to a third model.
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
-			id, ownerUserID, ownerUserID, ownerUserID,
+			`UPDATE bots SET llm_model_id = '' WHERE kind = ? AND llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			model.BotKindBot, id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
-			id, ownerUserID, ownerUserID, ownerUserID,
+			`UPDATE bots SET vision_llm_model_id = '' WHERE kind = ? AND vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			model.BotKindBot, id, ownerUserID, ownerUserID, ownerUserID,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET task_llm_model_id = '' WHERE kind = ? AND task_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			model.BotKindBot, id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
@@ -559,16 +569,26 @@ func (s *SQLiteStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string
 	}
 	if resetBots {
 		const podOwnerClause = `(owner_user_id = ? OR (owner_user_id = '' AND created_by = ?) OR (owner_user_id = '' AND created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))`
+		// Scope resets to real bots (kind='bot'): task rows keep their stored
+		// llm_model_id so they fall back directly to their parent's model with
+		// a notice rather than silently switching to a third model.
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
-			id, ownerUserID, ownerUserID, ownerUserID,
+			`UPDATE bots SET llm_model_id = '' WHERE kind = ? AND llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			model.BotKindBot, id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
-			id, ownerUserID, ownerUserID, ownerUserID,
+			`UPDATE bots SET vision_llm_model_id = '' WHERE kind = ? AND vision_llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			model.BotKindBot, id, ownerUserID, ownerUserID, ownerUserID,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET task_llm_model_id = '' WHERE kind = ? AND task_llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			model.BotKindBot, id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
@@ -900,6 +920,7 @@ func (s *SQLiteStore) ListLLMGrantsForModel(ctx context.Context, grantorUserID, 
 		            AND (p.owner_user_id = g.grantee_user_id OR (p.owner_user_id = '' AND p.created_by = g.grantee_user_id))
 		            AND (b.llm_model_id = g.llm_model_id
 		              OR b.vision_llm_model_id = g.llm_model_id
+		              OR b.task_llm_model_id = g.llm_model_id
 		              OR (b.llm_model_id = '' AND us.default_llm_model_id = g.llm_model_id)
 		              OR (b.vision_llm_model_id = '' AND us.default_vision_llm_model_id = g.llm_model_id))) AS bot_count
 		   FROM user_llm_grants g
@@ -1208,14 +1229,14 @@ func (s *SQLiteStore) ListBotsUsingLLMModel(ctx context.Context, ownerUserID, mo
 		return []model.LLMBotReference{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT b.id, b.name, b.display_name, b.pod_id, p.slug, p.display_name, b.llm_model_id, b.vision_llm_model_id
+		`SELECT b.id, b.name, b.display_name, b.pod_id, p.slug, p.display_name, b.llm_model_id, b.vision_llm_model_id, b.task_llm_model_id
 		 FROM bots b
 		 JOIN pods p ON p.id = b.pod_id
 		 WHERE b.kind = ?
 		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?) OR (p.owner_user_id = '' AND p.created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))
-		   AND (b.llm_model_id = ? OR b.vision_llm_model_id = ?)
+		   AND (b.llm_model_id = ? OR b.vision_llm_model_id = ? OR b.task_llm_model_id = ?)
 		 ORDER BY p.slug ASC, b.name ASC`,
-		model.BotKindBot, ownerUserID, ownerUserID, ownerUserID, modelRowID, modelRowID,
+		model.BotKindBot, ownerUserID, ownerUserID, ownerUserID, modelRowID, modelRowID, modelRowID,
 	)
 	if err != nil {
 		return nil, err
@@ -1224,12 +1245,13 @@ func (s *SQLiteStore) ListBotsUsingLLMModel(ctx context.Context, ownerUserID, mo
 	out := []model.LLMBotReference{}
 	for rows.Next() {
 		var r model.LLMBotReference
-		var chatID, visionID string
-		if err := rows.Scan(&r.BotID, &r.BotName, &r.BotDisplayName, &r.PodID, &r.PodSlug, &r.PodDisplayName, &chatID, &visionID); err != nil {
+		var chatID, visionID, taskID string
+		if err := rows.Scan(&r.BotID, &r.BotName, &r.BotDisplayName, &r.PodID, &r.PodSlug, &r.PodDisplayName, &chatID, &visionID, &taskID); err != nil {
 			return nil, err
 		}
 		r.UsesChat = chatID == modelRowID
 		r.UsesVision = visionID == modelRowID
+		r.UsesTasks = taskID == modelRowID
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1246,15 +1268,17 @@ func (s *SQLiteStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID,
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT b.id, b.name, b.display_name, b.pod_id, p.slug, p.display_name,
 		        CASE WHEN b.llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) THEN 1 ELSE 0 END,
-		        CASE WHEN b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) THEN 1 ELSE 0 END
+		        CASE WHEN b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) THEN 1 ELSE 0 END,
+		        CASE WHEN b.task_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) THEN 1 ELSE 0 END
 		 FROM bots b
 		 JOIN pods p ON p.id = b.pod_id
 		 WHERE b.kind = ?
 		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?) OR (p.owner_user_id = '' AND p.created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))
 		   AND (b.llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?)
-		     OR b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?))
+		     OR b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?)
+		     OR b.task_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?))
 		 ORDER BY p.slug ASC, b.name ASC`,
-		endpointID, endpointID, model.BotKindBot, ownerUserID, ownerUserID, ownerUserID, endpointID, endpointID,
+		endpointID, endpointID, endpointID, model.BotKindBot, ownerUserID, ownerUserID, ownerUserID, endpointID, endpointID, endpointID,
 	)
 	if err != nil {
 		return nil, err
@@ -1263,12 +1287,13 @@ func (s *SQLiteStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID,
 	out := []model.LLMBotReference{}
 	for rows.Next() {
 		var r model.LLMBotReference
-		var usesChat, usesVision int
-		if err := rows.Scan(&r.BotID, &r.BotName, &r.BotDisplayName, &r.PodID, &r.PodSlug, &r.PodDisplayName, &usesChat, &usesVision); err != nil {
+		var usesChat, usesVision, usesTasks int
+		if err := rows.Scan(&r.BotID, &r.BotName, &r.BotDisplayName, &r.PodID, &r.PodSlug, &r.PodDisplayName, &usesChat, &usesVision, &usesTasks); err != nil {
 			return nil, err
 		}
 		r.UsesChat = usesChat != 0
 		r.UsesVision = usesVision != 0
+		r.UsesTasks = usesTasks != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()

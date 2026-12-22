@@ -36,7 +36,68 @@ var (
 	// usable by the owning user. Callers must fail closed rather than silently
 	// falling back to another model.
 	ErrBotModelUnavailable = errors.New("bot's selected LLM model is unavailable")
+
+	// ErrGrantBudgetExceeded indicates a granted LLM model's usage budget has
+	// been exhausted (reserved seam for usage-ledger stage 2). Task model
+	// fallback MUST NOT treat this as ErrBotModelUnavailable.
+	ErrGrantBudgetExceeded = errors.New("shared LLM model budget exhausted")
 )
+
+// GrantBudgetExceededError wraps ErrGrantBudgetExceeded with model context.
+// It intentionally does NOT match ErrBotModelUnavailable or ErrNoLLMConfigured
+// so task fallback never silently switches models on budget exhaustion.
+type GrantBudgetExceededError struct {
+	BotID      string
+	ModelRowID string
+	ModelLabel string
+	Reason     string
+}
+
+func (e *GrantBudgetExceededError) Error() string {
+	label := e.ModelLabel
+	if label == "" {
+		label = e.ModelRowID
+	}
+	if label == "" {
+		label = "shared model"
+	}
+	if e.Reason != "" {
+		return fmt.Sprintf("budget exhausted for %s: %s", label, e.Reason)
+	}
+	return fmt.Sprintf("budget exhausted for %s", label)
+}
+
+func (e *GrantBudgetExceededError) Is(target error) bool {
+	return target == ErrGrantBudgetExceeded
+}
+
+// TaskFallbackCause values distinguish why a task fell back to its parent's
+// model (used to emit at most one notice per task per cause).
+const (
+	TaskFallbackCauseUnavailable      = "unavailable"
+	TaskFallbackCauseDisabled         = "disabled"
+	TaskFallbackCauseEndpointDisabled = "endpoint_disabled"
+	TaskFallbackCauseNoTools          = "no_tools"
+)
+
+// TaskModelFallback describes a runtime fallback from a task's chosen model
+// (own override or parent's task default) to the parent bot's model.
+type TaskModelFallback struct {
+	ModelRowID string
+	ModelLabel string
+	Cause      string // TaskFallbackCause*
+	Reason     string
+	Source     string // "task" | "parent_task_default"
+}
+
+// NoticedKey returns the canonical dedup key ("<model_row_id>:<cause>") stored
+// on the task row so each cause is announced once and re-announces after recovery.
+func (f *TaskModelFallback) NoticedKey() string {
+	if f == nil {
+		return ""
+	}
+	return f.ModelRowID + ":" + f.Cause
+}
 
 // BotModelUnavailableError wraps ErrBotModelUnavailable with human-readable
 // context naming the unavailable model and why it could not be used.
@@ -46,6 +107,7 @@ type BotModelUnavailableError struct {
 	ModelRowID       string
 	ModelLabel       string
 	Purpose          string // "chat" | "vision"
+	Cause            string // optional TaskFallbackCause*
 	Reason           string
 	IsAccountDefault bool
 }
@@ -128,6 +190,10 @@ type LLMModel struct {
 	LastTestAt             time.Time `json:"last_test_at,omitempty"`
 	CreatedAt              time.Time `json:"created_at"`
 	UpdatedAt              time.Time `json:"updated_at"`
+	// EndpointGroup is a response-scoped opaque equivalence token populated by
+	// GET /api/account/llm so clients can compare whether own and granted
+	// models share an endpoint without exposing endpoint_id or base_url.
+	EndpointGroup string `json:"endpoint_group,omitempty"`
 }
 
 // GrantedLLMModelView is the minimal read-only projection of a model shared
@@ -139,6 +205,7 @@ type GrantedLLMModelView struct {
 	ModelID                string `json:"model_id"`
 	DisplayName            string `json:"display_name"`
 	SharedBy               string `json:"shared_by,omitempty"`
+	EndpointGroup          string `json:"endpoint_group,omitempty"`
 	ContextWindow          int    `json:"context_window"`
 	MaxTokens              int    `json:"max_tokens"`
 	SupportsTools          bool   `json:"supports_tools"`
@@ -211,6 +278,7 @@ type LLMBotReference struct {
 	PodDisplayName string `json:"pod_display_name"`
 	UsesChat       bool   `json:"uses_chat"`
 	UsesVision     bool   `json:"uses_vision"`
+	UsesTasks      bool   `json:"uses_tasks"`
 }
 
 // LLMTarget is a fully resolved runtime dispatch target for llm.Router.
@@ -236,8 +304,11 @@ type LLMTarget struct {
 	SupportsTools          bool              `json:"-"`
 	SupportsVision         bool              `json:"-"`
 	DefaultReasoningEffort string            `json:"-"`
-	Granted                bool              `json:"-"`
-	IsEnvFallback          bool              `json:"-"`
+	Granted                bool               `json:"-"`
+	IsEnvFallback          bool               `json:"-"`
+	IsTaskOverride         bool               `json:"-"`
+	RequireTools           bool               `json:"-"`
+	TaskFallback           *TaskModelFallback `json:"-"`
 }
 
 // EffectiveName returns the best human-readable label for this target's model.

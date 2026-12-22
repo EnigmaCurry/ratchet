@@ -982,6 +982,17 @@ func (s *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot
 	s.bots[taskID] = b
 	return b, nil
 }
+func (s *fakeStore) SetTaskFallbackNoticedKey(ctx context.Context, taskID, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return errFakeNotFound
+	}
+	b.TaskFallbackNoticedKey = key
+	s.bots[taskID] = b
+	return nil
+}
 func (s *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1571,11 +1582,17 @@ func (s *fakeStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id strin
 			delete(s.llmModels, mid)
 			if resetBots {
 				for bid, b := range s.bots {
+					if b.IsTask() {
+						continue
+					}
 					if b.LLMModelID == mid {
 						b.LLMModelID = ""
 					}
 					if b.VisionLLMModelID == mid {
 						b.VisionLLMModelID = ""
+					}
+					if b.TaskLLMModelID == mid {
+						b.TaskLLMModelID = ""
 					}
 					s.bots[bid] = b
 				}
@@ -1683,11 +1700,17 @@ func (s *fakeStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string, 
 	delete(s.llmModels, id)
 	if resetBots {
 		for bid, b := range s.bots {
+			if b.IsTask() {
+				continue
+			}
 			if b.LLMModelID == id {
 				b.LLMModelID = ""
 			}
 			if b.VisionLLMModelID == id {
 				b.VisionLLMModelID = ""
+			}
+			if b.TaskLLMModelID == id {
+				b.TaskLLMModelID = ""
 			}
 			s.bots[bid] = b
 		}

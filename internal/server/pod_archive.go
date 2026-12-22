@@ -540,23 +540,40 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				visionLLMModelID = ""
 			}
 		}
+		taskLLMModelID := strings.TrimSpace(bundle.Bot.TaskLLMModelID)
+		if taskLLMModelID != "" {
+			if importOwnerID == "" || s.deps.Store == nil {
+				taskLLMModelID = ""
+			} else if acc, merr := s.deps.Store.GetAccessibleLLMModel(ctx, importOwnerID, taskLLMModelID); merr != nil || !acc.Model.Enabled || !acc.Endpoint.Enabled || !acc.Model.SupportsTools {
+				log.Printf("ratchet [WARN] pod archive import (pod=%s bot=%s): archived task_llm_model_id %q is unavailable or lacks tool support for owner %q; resetting to inherit", pod.Slug, name, taskLLMModelID, importOwnerID)
+				warnings = append(warnings, fmt.Sprintf("bot %q: archived task model is not available or lacks tool support for this account; reset to inherit bot model", name))
+				taskLLMModelID = ""
+			}
+		}
+		taskShareParentContext := bundle.Bot.TaskShareParentContext
+		if pod.Encrypted && taskShareParentContext {
+			taskShareParentContext = false
+			warnings = append(warnings, fmt.Sprintf("bot %q: cross-endpoint parent context sharing cleared on encrypted Pod restore; re-enable in bot settings if intended", name))
+		}
 
 		newID := parentID[bundle.Bot.ID]
 		if newID == "" {
 			newID = uuid.NewString()
 		}
 		newBot := model.Bot{
-			ID:               newID,
-			PodID:            pod.ID,
-			Name:             name,
-			DisplayName:      bundle.Bot.DisplayName,
-			Description:      bundle.Bot.Description,
-			SystemPrompt:     bundle.Bot.SystemPrompt,
-			Model:            bundle.Bot.Model,
-			VisionModel:      bundle.Bot.VisionModel,
-			LLMModelID:       llmModelID,
-			VisionLLMModelID: visionLLMModelID,
-			ReasoningEffort:  bundle.Bot.ReasoningEffort,
+			ID:                     newID,
+			PodID:                  pod.ID,
+			Name:                   name,
+			DisplayName:            bundle.Bot.DisplayName,
+			Description:            bundle.Bot.Description,
+			SystemPrompt:           bundle.Bot.SystemPrompt,
+			Model:                  bundle.Bot.Model,
+			VisionModel:            bundle.Bot.VisionModel,
+			LLMModelID:             llmModelID,
+			VisionLLMModelID:       visionLLMModelID,
+			TaskLLMModelID:         taskLLMModelID,
+			TaskShareParentContext: taskShareParentContext,
+			ReasoningEffort:        bundle.Bot.ReasoningEffort,
 			Temperature:      bundle.Bot.Temperature,
 			TTSEnabled:       bundle.Bot.TTSEnabled,
 			TTSVoice:         bundle.Bot.TTSVoice,
@@ -614,10 +631,21 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				reqChainID = remappedChain
 			}
 		}
+		taskModelID := strings.TrimSpace(tb.Bot.LLMModelID)
+		if taskModelID != "" {
+			if importOwnerID == "" || s.deps.Store == nil {
+				taskModelID = ""
+			} else if acc, merr := s.deps.Store.GetAccessibleLLMModel(ctx, importOwnerID, taskModelID); merr != nil || !acc.Model.Enabled || !acc.Endpoint.Enabled || !acc.Model.SupportsTools {
+				log.Printf("ratchet [WARN] pod archive import (pod=%s task=%s): archived llm_model_id %q is unavailable or lacks tool support for owner %q; resetting to inherit", pod.Slug, tb.Bot.TaskTitle, taskModelID, importOwnerID)
+				warnings = append(warnings, fmt.Sprintf("task %q: archived LLM model is not available or lacks tool support for this account; reset to inherit parent model", tb.Bot.TaskTitle))
+				taskModelID = ""
+			}
+		}
 		task := model.Bot{
 			ID:                    newTaskID[tb.Bot.ID],
 			PodID:                 pod.ID,
 			ParentBotID:           parent,
+			LLMModelID:            taskModelID,
 			TaskTitle:             tb.Bot.TaskTitle,
 			TaskTitleManual:       tb.Bot.TaskTitleManual,
 			TaskDescription:       tb.Bot.TaskDescription,
