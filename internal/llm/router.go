@@ -188,14 +188,15 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 
 func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), error) {
 	maxConc := effectiveMaxConcurrent(t.MaxConcurrent, t.BaseURL)
-	defaultMaxTokens := t.MaxTokens
-	if defaultMaxTokens <= 0 {
-		defaultMaxTokens = r.cfg.LLMMaxTokens
+	// Pool identity depends ONLY on endpoint-level settings; per-model
+	// max_tokens and model ID travel on each ChatRequest so multiple models on
+	// the same endpoint share one scheduler pool without thrashing or violating
+	// max_concurrent.
+	fallbackMaxTokens := r.cfg.LLMMaxTokens
+	if fallbackMaxTokens <= 0 {
+		fallbackMaxTokens = 16384
 	}
-	if defaultMaxTokens <= 0 {
-		defaultMaxTokens = 16384
-	}
-	hash := targetPoolHash(t.BaseURL, t.APIKey, t.Headers, maxConc, defaultMaxTokens, t.AllowPrivateURLs)
+	hash := targetPoolHash(t.BaseURL, t.APIKey, t.Headers, maxConc, t.AllowPrivateURLs)
 
 	r.mu.Lock()
 	if r.closed {
@@ -213,7 +214,7 @@ func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), erro
 	}
 	if entry == nil {
 		httpc := NewHTTPClient(URLPolicy{AllowPrivate: t.AllowPrivateURLs}, 0)
-		client := newClientWithOptions(t.BaseURL, t.APIKey, t.Headers, t.ModelID, maxConc, defaultMaxTokens, httpc)
+		client := newClientWithOptions(t.BaseURL, t.APIKey, t.Headers, "", maxConc, fallbackMaxTokens, httpc)
 		entry = &endpointPool{
 			client:     client,
 			configHash: hash,
@@ -247,9 +248,9 @@ func effectiveMaxConcurrent(configured int, baseURL string) int {
 	return 4
 }
 
-func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc, maxTokens int, allowPrivate bool) string {
+func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc int, allowPrivate bool) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%d\x00%d\x00%t\x00", baseURL, apiKey, maxConc, maxTokens, allowPrivate)
+	fmt.Fprintf(h, "%s\x00%s\x00%d\x00%t\x00", baseURL, apiKey, maxConc, allowPrivate)
 	if len(headers) > 0 {
 		keys := make([]string, 0, len(headers))
 		for k := range headers {
@@ -413,6 +414,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 		ctxWin = r.cfg.DefaultContextTokens
 	}
 	maxTok := m.MaxTokens
+	ceiling := m.MaxTokens
 	if maxTok <= 0 {
 		maxTok = r.cfg.LLMMaxTokens
 	}
@@ -433,6 +435,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 		DisplayName:            modelDisplayLabel(m),
 		ContextWindow:          ctxWin,
 		MaxTokens:              maxTok,
+		MaxTokensCeiling:       ceiling,
 		SupportsTools:          m.SupportsTools,
 		SupportsVision:         m.SupportsVision,
 		DefaultReasoningEffort: m.DefaultReasoningEffort,

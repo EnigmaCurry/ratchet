@@ -23,11 +23,12 @@ import (
 // ProbeEndpointConfig specifies the connection parameters for DiscoverModels,
 // TestEndpoint, and TestModel.
 type ProbeEndpointConfig struct {
-	APIType string
-	BaseURL string
-	APIKey  string
-	Headers map[string]string
-	Policy  URLPolicy
+	APIType         string
+	BaseURL         string
+	APIKey          string
+	Headers         map[string]string
+	Policy          URLPolicy
+	ReasoningEffort string
 }
 
 // DiscoveredModel describes one model entry parsed from GET {base_url}/models.
@@ -426,10 +427,11 @@ func TestModel(ctx context.Context, cfg ProbeEndpointConfig, modelID string, inc
 	httpc := NewProbeHTTPClient(cfg.Policy, 0)
 	defer httpc.CloseIdleConnections()
 	probeClient := &probeInvoker{
-		baseURL: baseURL,
-		apiKey:  cfg.APIKey,
-		headers: cfg.Headers,
-		httpc:   httpc,
+		baseURL:         baseURL,
+		apiKey:          cfg.APIKey,
+		headers:         cfg.Headers,
+		httpc:           httpc,
+		reasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
 	}
 
 	// 1. Streaming completion probe.
@@ -456,11 +458,14 @@ func TestModel(ctx context.Context, cfg ProbeEndpointConfig, modelID string, inc
 		res.Status = model.LLMTestStatusOK
 	} else {
 		res.Status = model.LLMTestStatusPartial
+		var parts []string
 		if !tools.OK && tools.Error != "" {
-			res.Error = "tool calling failed: " + tools.Error
-		} else if !res.Checks.Vision.Skipped && !res.Checks.Vision.OK && res.Checks.Vision.Error != "" {
-			res.Error = "vision failed: " + res.Checks.Vision.Error
+			parts = append(parts, "tool calling failed: "+tools.Error)
 		}
+		if !res.Checks.Vision.Skipped && !res.Checks.Vision.OK && res.Checks.Vision.Error != "" {
+			parts = append(parts, "vision failed: "+res.Checks.Vision.Error)
+		}
+		res.Error = strings.Join(parts, "; ")
 	}
 	scrubModelTestResult(&res, cfg.APIKey, cfg.Headers)
 	return res
@@ -471,6 +476,7 @@ type probeInvoker struct {
 	apiKey          string
 	headers         map[string]string
 	httpc           *http.Client
+	reasoningEffort string
 	noStreamOptions bool
 }
 
@@ -491,13 +497,18 @@ func (p *probeInvoker) callOnce(ctx context.Context, req model.ChatRequest, onDe
 	if maxTokens <= 0 {
 		maxTokens = 64
 	}
+	effort := strings.TrimSpace(req.ReasoningEffort)
+	if effort == "" {
+		effort = p.reasoningEffort
+	}
 	body := requestBody{
-		Model:       req.Model,
-		Messages:    toWireMessages(coalesceLeadingSystemMessages(req.Messages)),
-		Stream:      true,
-		MaxTokens:   maxTokens,
-		Temperature: req.Temperature,
-		Tools:       req.Tools,
+		Model:           req.Model,
+		Messages:        toWireMessages(coalesceLeadingSystemMessages(req.Messages)),
+		Stream:          true,
+		MaxTokens:       maxTokens,
+		Temperature:     req.Temperature,
+		ReasoningEffort: effort,
+		Tools:           req.Tools,
 	}
 	if !p.noStreamOptions {
 		body.StreamOptions = &streamOptions{IncludeUsage: true}

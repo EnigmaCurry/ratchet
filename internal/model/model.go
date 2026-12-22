@@ -119,7 +119,7 @@ type User struct {
 	Email            string    `json:"email,omitempty"`
 	Role             string    `json:"role"` // "admin" | "user"
 	Disabled                 bool      `json:"disabled"`
-	AllowPrivateLLMEndpoints bool      `json:"allow_private_llm_endpoints,omitempty"`
+	AllowPrivateLLMEndpoints bool      `json:"allow_private_llm_endpoints"`
 	MaxPods                  int       `json:"max_pods"`            // 0 = unlimited / default
 	MaxRunningPods   int       `json:"max_running_pods"`    // 0 = unlimited / default
 	MaxTotalCPUs     float64   `json:"max_total_cpus"`      // 0 = unlimited / default
@@ -440,8 +440,8 @@ type Bot struct {
 	SystemPrompt        string            `json:"system_prompt"`
 	Model               string            `json:"model"`
 	VisionModel         string            `json:"vision_model,omitempty"`
-	LLMModelID          string            `json:"llm_model_id,omitempty"`
-	VisionLLMModelID    string            `json:"vision_llm_model_id,omitempty"`
+	LLMModelID          string            `json:"llm_model_id"`
+	VisionLLMModelID    string            `json:"vision_llm_model_id"`
 	ReasoningEffort     string            `json:"reasoning_effort"`
 	Temperature         float64           `json:"temperature"`
 	TTSEnabled          bool              `json:"tts_enabled"`

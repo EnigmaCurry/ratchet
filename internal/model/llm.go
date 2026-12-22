@@ -82,7 +82,7 @@ type LLMEndpoint struct {
 	APIKeyHint     string    `json:"api_key_hint"`
 	HasAPIKey      bool      `json:"has_api_key"`
 	HeadersEnc     string    `json:"-"`
-	HeaderNames    []string  `json:"header_names,omitempty"`
+	HeaderNames    []string  `json:"header_names"`
 	MaxConcurrent  int       `json:"max_concurrent"` // 0 = auto (1 private/local, 4 public HTTPS)
 	Enabled        bool      `json:"enabled"`
 	LastTestStatus string    `json:"last_test_status"` // "" | "ok" | "error"
@@ -161,6 +161,7 @@ type LLMTarget struct {
 	DisplayName            string            `json:"-"`
 	ContextWindow          int               `json:"-"`
 	MaxTokens              int               `json:"-"`
+	MaxTokensCeiling       int               `json:"-"` // non-zero when the model configured an explicit max_tokens ceiling
 	SupportsTools          bool              `json:"-"`
 	SupportsVision         bool              `json:"-"`
 	DefaultReasoningEffort string            `json:"-"`

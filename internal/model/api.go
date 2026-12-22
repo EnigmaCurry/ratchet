@@ -26,11 +26,11 @@ type MeResponse struct {
 	DefaultModel             string  `json:"default_model"`
 	VisionModel              string  `json:"vision_model,omitempty"`
 	LLMBaseURL               string  `json:"llm_base_url"`
-	DefaultLLMModelID        string  `json:"default_llm_model_id,omitempty"`
-	DefaultLLMModelName      string  `json:"default_llm_model_name,omitempty"`
+	DefaultLLMModelID        string  `json:"default_llm_model_id"`
+	DefaultLLMModelName      string  `json:"default_llm_model_name"`
 	LLMModelCount            int     `json:"llm_model_count"`
 	LLMReady                 bool    `json:"llm_ready"`
-	AllowPrivateLLMEndpoints bool    `json:"allow_private_llm_endpoints,omitempty"`
+	AllowPrivateLLMEndpoints bool    `json:"allow_private_llm_endpoints"`
 	MaxBotHops             int     `json:"max_bot_hops"`
 	DefaultPodCPUs         float64 `json:"default_pod_cpus,omitempty"`
 	DefaultPodMemoryMB     int64   `json:"default_pod_memory_mb,omitempty"`

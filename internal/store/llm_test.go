@@ -221,4 +221,60 @@ func TestLLMEndpointsModelsCRUDCascadeAndIsolation(t *testing.T) {
 	if err != nil || adm.ID != alice.ID {
 		t.Fatalf("GetFirstActiveAdmin = %+v, err=%v", adm, err)
 	}
+
+	// Legacy unowned pod usage & reset queries cover active admins but NOT non-admins.
+	epLeg, err := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: alice.ID,
+		Name:        "Admin Legacy EP",
+		BaseURL:     "http://127.0.0.1:8080/v1",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMEndpoint legacy: %v", err)
+	}
+	mLeg, err := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID:  epLeg.ID,
+		OwnerUserID: alice.ID,
+		ModelID:     "legacy-admin-model",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMModel legacy: %v", err)
+	}
+	legPod, err := st.CreatePod(ctx, model.Pod{Slug: "legacy-unowned", DisplayName: "Legacy Unowned"})
+	if err != nil {
+		t.Fatalf("CreatePod legacy: %v", err)
+	}
+	legBot, err := st.CreateBot(ctx, model.Bot{
+		PodID:            legPod.ID,
+		Name:             "legbot",
+		LLMModelID:       mLeg.ID,
+		VisionLLMModelID: mLeg.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot legacy: %v", err)
+	}
+
+	// Admin sees the legacy pod bot in both model and endpoint usage lists.
+	mRefs, err := st.ListBotsUsingLLMModel(ctx, alice.ID, mLeg.ID)
+	if err != nil || len(mRefs) != 1 || mRefs[0].BotID != legBot.ID {
+		t.Fatalf("admin ListBotsUsingLLMModel missed legacy pod bot: %+v err=%v", mRefs, err)
+	}
+	eRefs, err := st.ListBotsUsingLLMEndpoint(ctx, alice.ID, epLeg.ID)
+	if err != nil || len(eRefs) != 1 || eRefs[0].BotID != legBot.ID {
+		t.Fatalf("admin ListBotsUsingLLMEndpoint missed legacy pod bot: %+v err=%v", eRefs, err)
+	}
+	// Non-admin bob must NOT see legacy pod bot.
+	bobRefs, err := st.ListBotsUsingLLMModel(ctx, bob.ID, mLeg.ID)
+	if err != nil || len(bobRefs) != 0 {
+		t.Fatalf("non-admin must not see legacy pod bots: %+v err=%v", bobRefs, err)
+	}
+	// Admin DeleteLLMModel(resetBots=true) resets the legacy pod bot cleanly.
+	if err := st.DeleteLLMModel(ctx, alice.ID, mLeg.ID, true); err != nil {
+		t.Fatalf("admin DeleteLLMModel(resetBots=true) on legacy pod: %v", err)
+	}
+	legBotAfter, _ := st.GetBot(ctx, legBot.ID)
+	if legBotAfter.LLMModelID != "" || legBotAfter.VisionLLMModelID != "" {
+		t.Fatalf("expected legacy pod bot model IDs reset, got %q / %q", legBotAfter.LLMModelID, legBotAfter.VisionLLMModelID)
+	}
 }

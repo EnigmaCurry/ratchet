@@ -29,6 +29,9 @@ func scanLLMEndpoint(sc rowScanner, ep *model.LLMEndpoint) error {
 	}
 	ep.HasAPIKey = ep.APIKeyEnc != ""
 	ep.HeaderNames = unmarshalStringSlice(headerNamesJSON)
+	if ep.HeaderNames == nil {
+		ep.HeaderNames = []string{}
+	}
 	ep.Enabled = enabledInt != 0
 	if lastTestAt != 0 {
 		ep.LastTestAt = fromNanos(lastTestAt)
@@ -238,16 +241,17 @@ func (s *SQLiteStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id str
 		return err
 	}
 	if resetBots {
+		const podOwnerClause = `(owner_user_id = ? OR (owner_user_id = '' AND created_by = ?) OR (owner_user_id = '' AND created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))`
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
-			id, ownerUserID, ownerUserID,
+			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
-			id, ownerUserID, ownerUserID,
+			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
@@ -475,16 +479,17 @@ func (s *SQLiteStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string
 		return err
 	}
 	if resetBots {
+		const podOwnerClause = `(owner_user_id = ? OR (owner_user_id = '' AND created_by = ?) OR (owner_user_id = '' AND created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))`
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
-			id, ownerUserID, ownerUserID,
+			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
-			id, ownerUserID, ownerUserID,
+			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE `+podOwnerClause+`)`,
+			id, ownerUserID, ownerUserID, ownerUserID,
 		); err != nil {
 			tx.Rollback()
 			return err
@@ -572,10 +577,10 @@ func (s *SQLiteStore) ListBotsUsingLLMModel(ctx context.Context, ownerUserID, mo
 		 FROM bots b
 		 JOIN pods p ON p.id = b.pod_id
 		 WHERE b.kind = ?
-		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?))
+		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?) OR (p.owner_user_id = '' AND p.created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))
 		   AND (b.llm_model_id = ? OR b.vision_llm_model_id = ?)
 		 ORDER BY p.slug ASC, b.name ASC`,
-		model.BotKindBot, ownerUserID, ownerUserID, modelRowID, modelRowID,
+		model.BotKindBot, ownerUserID, ownerUserID, ownerUserID, modelRowID, modelRowID,
 	)
 	if err != nil {
 		return nil, err
@@ -610,11 +615,11 @@ func (s *SQLiteStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID,
 		 FROM bots b
 		 JOIN pods p ON p.id = b.pod_id
 		 WHERE b.kind = ?
-		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?))
+		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?) OR (p.owner_user_id = '' AND p.created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))
 		   AND (b.llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?)
 		     OR b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?))
 		 ORDER BY p.slug ASC, b.name ASC`,
-		endpointID, endpointID, model.BotKindBot, ownerUserID, ownerUserID, endpointID, endpointID,
+		endpointID, endpointID, model.BotKindBot, ownerUserID, ownerUserID, ownerUserID, endpointID, endpointID,
 	)
 	if err != nil {
 		return nil, err

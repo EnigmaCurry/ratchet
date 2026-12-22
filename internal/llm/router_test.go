@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,5 +288,121 @@ func TestRouterResolutionOrderFailClosedAndPerEndpointConcurrency(t *testing.T) 
 	}
 	if _, err := router.CompleteStream(ctx, model.ChatRequest{Target: tDis, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil); !errors.Is(err, llm.ErrSSRFBlocked) {
 		t.Fatalf("expected ErrSSRFBlocked for disabled user hitting private endpoint, got %v", err)
+	}
+}
+
+// TestRouterTwoModelsOneEndpointNoPoolThrash verifies that two models on the
+// same endpoint with different max_tokens share a single scheduler pool without
+// evicting each other, canceling queued jobs, or violating max_concurrent.
+func TestRouterTwoModelsOneEndpointNoPoolThrash(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "auth", "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var inFlight, maxInFlight atomic.Int32
+	firstHit := make(chan struct{})
+	var firstOnce sync.Once
+	gate := make(chan struct{})
+	var reqMu sync.Mutex
+	seenMaxTok := map[string]int{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		var body struct {
+			Model     string `json:"model"`
+			MaxTokens int    `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		reqMu.Lock()
+		seenMaxTok[body.Model] = body.MaxTokens
+		reqMu.Unlock()
+		firstOnce.Do(func() { close(firstHit) })
+		<-gate
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{DataDir: tmp, LLMMaxTokens: 16384, DefaultContextTokens: 262144}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	ep, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID:   admin.ID,
+		Name:          "Shared GPU",
+		BaseURL:       srv.URL + "/v1",
+		MaxConcurrent: 1,
+		Enabled:       true,
+	})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "model-a", MaxTokens: 4096, Enabled: true,
+	})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "model-b", MaxTokens: 16384, Enabled: true,
+	})
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "p"})
+	botA, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "ba", LLMModelID: mA.ID})
+	botB, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "bb", LLMModelID: mB.ID})
+
+	tA, err := router.ResolveBotModel(ctx, pod, botA, "chat")
+	if err != nil {
+		t.Fatalf("Resolve mA: %v", err)
+	}
+	tB, err := router.ResolveBotModel(ctx, pod, botB, "chat")
+	if err != nil {
+		t.Fatalf("Resolve mB: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = router.CompleteStream(ctx, model.ChatRequest{Target: tA, Messages: []model.ChatMessage{{Role: "user", Content: "a1"}}}, nil)
+	}()
+	<-firstHit
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[1] = router.CompleteStream(ctx, model.ChatRequest{Target: tA, Messages: []model.ChatMessage{{Role: "user", Content: "a2"}}}, nil)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[2] = router.CompleteStream(ctx, model.ChatRequest{Target: tB, Messages: []model.ChatMessage{{Role: "user", Content: "b1"}}}, nil)
+	}()
+	time.Sleep(80 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("req %d failed (expected no cancellation/thrashing): %v", i, e)
+		}
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("max_concurrent=1 violated: maxInFlight=%d", maxInFlight.Load())
+	}
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	if seenMaxTok["model-a"] != 4096 || seenMaxTok["model-b"] != 16384 {
+		t.Fatalf("per-model max_tokens did not travel with request: %+v", seenMaxTok)
 	}
 }

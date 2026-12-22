@@ -322,3 +322,54 @@ func TestDiscoverModelsHandles404Gracefully(t *testing.T) {
 		t.Fatalf("expected TestEndpoint 404 to report reachable+ok with note, got %+v", epRes)
 	}
 }
+
+func TestModelProbeSendsReasoningEffortAndCombinesPartialErrors(t *testing.T) {
+	var seenEfforts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReasoningEffort string           `json:"reasoning_effort"`
+			Tools           []map[string]any `json:"tools"`
+			Messages        []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenEfforts = append(seenEfforts, body.ReasoningEffort)
+		if len(body.Tools) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"tools unsupported"}}`))
+			return
+		}
+		for _, m := range body.Messages {
+			if _, isArr := m["content"].([]any); isArr {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"vision unsupported"}}`))
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	res := TestModel(context.Background(), ProbeEndpointConfig{
+		BaseURL:         srv.URL + "/v1",
+		Policy:          URLPolicy{AllowPrivate: true},
+		ReasoningEffort: "high",
+	}, "m-test", true)
+
+	if res.Status != model.LLMTestStatusPartial {
+		t.Fatalf("expected partial status, got %+v", res)
+	}
+	if !strings.Contains(res.Error, "tool calling failed") || !strings.Contains(res.Error, "vision failed") {
+		t.Fatalf("expected top-level error to report both tools and vision failures, got %q", res.Error)
+	}
+	if len(seenEfforts) < 3 {
+		t.Fatalf("expected 3 probe requests, got %d", len(seenEfforts))
+	}
+	for i, eff := range seenEfforts {
+		if eff != "high" {
+			t.Fatalf("probe request %d sent reasoning_effort=%q, want high", i, eff)
+		}
+	}
+}
