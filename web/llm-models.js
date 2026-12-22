@@ -196,3 +196,38 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
     groups,
   };
 }
+
+/**
+ * Builds a complete PUT /api/bots/{id} payload from an existing bot record,
+ * clearing only llm_model_id (or vision_llm_model_id when purpose === "vision")
+ * so handleUpdateBot preserves display_name, description, system_prompt,
+ * vision_model, reasoning_effort, disabled_skills, and all other settings.
+ * Deliberately omits `env` so handleUpdateBot keeps existing.Env untouched.
+ */
+export function buildResetBotModelPayload(bot, purpose = "chat") {
+  const b = bot && typeof bot === "object" ? bot : {};
+  const out = {
+    name: b.name || "",
+    display_name: b.display_name || b.name || "",
+    description: b.description || "",
+    system_prompt: b.system_prompt || "",
+    model: b.model || "",
+    vision_model: b.vision_model || "",
+    llm_model_id: purpose === "vision" ? (b.llm_model_id || "") : "",
+    vision_llm_model_id: purpose === "vision" ? "" : (b.vision_llm_model_id || ""),
+    reasoning_effort: b.reasoning_effort || "",
+    temperature: typeof b.temperature === "number" ? b.temperature : 0.7,
+    context_window: Number(b.context_window) || 0,
+    default_cwd: b.default_cwd || "",
+    disabled_skills: Array.isArray(b.disabled_skills) ? [...b.disabled_skills] : [],
+    tts_enabled: Boolean(b.tts_enabled),
+    tts_voice: b.tts_voice || "",
+    tts_style: b.tts_style || "",
+    tts_style_prompt: b.tts_style_prompt || "",
+    avatar_head: b.avatar_head || "",
+    avatar_config: b.avatar_config || "",
+    archived: Boolean(b.archived),
+    disable_auto_tasks: Boolean(b.disable_auto_tasks),
+  };
+  return out;
+}

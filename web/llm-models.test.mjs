@@ -6,6 +6,7 @@ import {
   summarizeModelTestChecks,
   formatContextWindow,
   buildBotModelOptions,
+  buildResetBotModelPayload,
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
@@ -95,4 +96,46 @@ test("formatContextWindow formats token counts cleanly", () => {
   assert.equal(formatContextWindow(131072), "128k");
   assert.equal(formatContextWindow(262144), "256k");
   assert.equal(formatContextWindow(128000), "128k");
+});
+
+test("buildResetBotModelPayload sends full bot fields without wiping metadata", () => {
+  const bot = {
+    id: "bot-1",
+    name: "coder",
+    display_name: "Senior Coder",
+    description: "Builds code",
+    system_prompt: "You are a Go expert.",
+    model: "legacy-m",
+    vision_model: "legacy-v",
+    llm_model_id: "deleted-chat",
+    vision_llm_model_id: "kept-vision",
+    reasoning_effort: "high",
+    temperature: 0.4,
+    context_window: 65536,
+    default_cwd: "/workspace/src",
+    disabled_skills: ["web-search"],
+    tts_enabled: true,
+    tts_voice: "nova",
+    tts_style: "brief",
+    tts_style_prompt: "",
+    avatar_head: "ratchet",
+    avatar_config: "{\"theme\":\"amber\"}",
+    archived: false,
+    disable_auto_tasks: true,
+  };
+  const chatReset = buildResetBotModelPayload(bot, "chat");
+  assert.equal(chatReset.llm_model_id, "");
+  assert.equal(chatReset.vision_llm_model_id, "kept-vision");
+  assert.equal(chatReset.display_name, "Senior Coder");
+  assert.equal(chatReset.description, "Builds code");
+  assert.equal(chatReset.system_prompt, "You are a Go expert.");
+  assert.equal(chatReset.vision_model, "legacy-v");
+  assert.equal(chatReset.reasoning_effort, "high");
+  assert.deepEqual(chatReset.disabled_skills, ["web-search"]);
+  assert.equal(chatReset.disable_auto_tasks, true);
+  assert.equal("env" in chatReset, false);
+
+  const visionReset = buildResetBotModelPayload(bot, "vision");
+  assert.equal(visionReset.llm_model_id, "deleted-chat");
+  assert.equal(visionReset.vision_llm_model_id, "");
 });

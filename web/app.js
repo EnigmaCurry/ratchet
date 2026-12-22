@@ -6,6 +6,7 @@ import {
   summarizeModelTestChecks,
   formatContextWindow,
   buildBotModelOptions,
+  buildResetBotModelPayload,
 } from "/llm-models.js";
 import {
   clampTileRatio,
@@ -23962,6 +23963,11 @@ function openLLMEndpointFormModal(endpointId) {
     ? `Leave blank to keep existing (${ep.header_names.join(", ")})`
     : "HTTP-Referer: https://example.com\nX-Title: Ratchet";
 
+  const defId = (accountLLMCache && accountLLMCache.default_llm_model_id) || "";
+  const allModels = (accountLLMCache && accountLLMCache.models) || [];
+  const defModel = defId ? allModels.find((m) => m.id === defId) || null : null;
+  const providesAccountDefault = Boolean(isEdit && defModel && defModel.endpoint_id === ep.id);
+
   const body = `
     <form data-form="llm-endpoint" id="llm-endpoint-form" data-endpoint-id="${escAttr(isEdit ? ep.id : "")}">
       ${field("Endpoint name", `<input type="text" name="name" value="${escAttr(isEdit ? ep.name : "")}" placeholder="Local Bifrost, OpenAI, OpenRouter…" required>`)}
@@ -23986,16 +23992,27 @@ function openLLMEndpointFormModal(endpointId) {
           </label>
         </div>
       </div>
+      ${providesAccountDefault ? `<div class="llm-delete-warn small" id="llm-disable-default-warn" ${ep.enabled ? "hidden" : ""}><strong>Account Default warning:</strong> This endpoint provides your current Account Default model (<strong>${esc(defModel.display_name || defModel.model_id)}</strong>). Disabling it deactivates your Account Default (bots following Account Default fall back to the server default until re-enabled or changed, while bots explicitly pinning models on this endpoint fail closed with a reset action).</div>` : ""}
       <div style="display:flex; gap:8px; align-items:center; margin-top:8px">
         <button type="button" class="btn small" data-action="llm-test-endpoint-draft">Test Connection</button>
         <span id="llm-draft-test-status" class="small muted"></span>
       </div>
     </form>`;
 
-  openModal(isEdit ? `Edit Endpoint · ${esc(ep.name)}` : "Add LLM Endpoint", body, {
+  openModal(isEdit ? `Edit Endpoint · ${ep.name}` : "Add LLM Endpoint", body, {
     footerHTML: `
       <button type="button" class="btn ghost" data-action="open-account-llm">Back</button>
       <button type="submit" form="llm-endpoint-form" class="btn primary">${isEdit ? "Save Endpoint" : "Add Endpoint"}</button>`,
+    onMount: (root) => {
+      if (!providesAccountDefault) return;
+      const cb = root.querySelector('input[name="enabled"]');
+      const warn = root.querySelector("#llm-disable-default-warn");
+      if (cb && warn) {
+        cb.addEventListener("change", () => {
+          warn.hidden = Boolean(cb.checked);
+        });
+      }
+    },
   });
 }
 
@@ -24005,6 +24022,8 @@ async function testDraftLLMEndpointFromForm(form, btn) {
   const endpointId = form.dataset.endpointId || "";
   const baseURL = String(fd.get("base_url") || "").trim();
   const apiKey = String(fd.get("api_key") || "").trim();
+  const clearKey = Boolean(form.querySelector('[name="clear_api_key"]')?.checked);
+  const clearHeaders = Boolean(form.querySelector('[name="clear_headers"]')?.checked);
   const headers = parseHeadersText(fd.get("headers_text"));
   const statusEl = form.querySelector("#llm-draft-test-status");
   if (!baseURL) {
@@ -24016,8 +24035,10 @@ async function testDraftLLMEndpointFromForm(form, btn) {
   try {
     const body = { base_url: baseURL };
     if (endpointId) body.endpoint_id = endpointId;
-    if (apiKey) body.api_key = apiKey;
-    if (Object.keys(headers).length) body.headers = headers;
+    if (clearKey) body.clear_api_key = true;
+    else if (apiKey) body.api_key = apiKey;
+    if (clearHeaders) body.clear_headers = true;
+    else if (Object.keys(headers).length) body.headers = headers;
     const res = await api("/api/account/llm/test-draft", { method: "POST", body });
     if (statusEl) {
       if (res.ok) {
@@ -24165,6 +24186,9 @@ function openLLMModelFormModal(endpointId, modelRowId) {
   const ep = endpoints.find((x) => x.id === (isEdit ? m.endpoint_id : endpointId)) || null;
   const eff = isEdit ? (m.default_reasoning_effort || "") : "";
 
+  const defId = (accountLLMCache && accountLLMCache.default_llm_model_id) || "";
+  const isAccountDefault = Boolean(isEdit && defId && defId === m.id);
+
   const body = `
     <form data-form="llm-model" id="llm-model-form" data-endpoint-id="${escAttr(ep ? ep.id : endpointId)}" data-model-id="${escAttr(isEdit ? m.id : "")}">
       ${ep ? `<div class="muted small" style="margin-bottom:10px">Endpoint: <strong>${esc(ep.name)}</strong> (<span class="mono">${esc(ep.base_url)}</span>)</div>` : ""}
@@ -24192,12 +24216,23 @@ function openLLMModelFormModal(endpointId, modelRowId) {
       <div class="field" style="margin-top:8px">
         <label class="toggle"><input type="checkbox" name="enabled" ${!isEdit || m.enabled ? "checked" : ""}><span class="track"></span><span class="label">Model enabled</span></label>
       </div>
+      ${isAccountDefault ? `<div class="llm-delete-warn small" id="llm-disable-default-warn" ${m.enabled ? "hidden" : ""}><strong>Account Default warning:</strong> This is your current Account Default model. Disabling it deactivates your Account Default (bots following Account Default fall back to the server default until re-enabled or changed, while bots explicitly pinning this model fail closed with a reset action).</div>` : ""}
     </form>`;
 
-  openModal(isEdit ? `Edit Model · ${esc(m.display_name || m.model_id)}` : "Add Model", body, {
+  openModal(isEdit ? `Edit Model · ${m.display_name || m.model_id}` : "Add Model", body, {
     footerHTML: `
       <button type="button" class="btn ghost" data-action="open-account-llm">Back</button>
       <button type="submit" form="llm-model-form" class="btn primary">${isEdit ? "Save Model" : "Add Model"}</button>`,
+    onMount: (root) => {
+      if (!isAccountDefault) return;
+      const cb = root.querySelector('input[name="enabled"]');
+      const warn = root.querySelector("#llm-disable-default-warn");
+      if (cb && warn) {
+        cb.addEventListener("change", () => {
+          warn.hidden = Boolean(cb.checked);
+        });
+      }
+    },
   });
 }
 
@@ -24276,6 +24311,10 @@ async function openLLMDeleteConfirmModal(kind, id) {
   const label = item ? (isEp ? item.name : (item.display_name || item.model_id)) : id;
   const childCount = isEp ? models.filter((m) => m.endpoint_id === id).length : 0;
 
+  const defId = (accountLLMCache && accountLLMCache.default_llm_model_id) || "";
+  const defModel = defId ? models.find((m) => m.id === defId) || null : null;
+  const isAccountDefault = isEp ? Boolean(defModel && defModel.endpoint_id === id) : Boolean(defId && defId === id);
+
   let bots = [];
   try {
     const url = isEp
@@ -24284,6 +24323,13 @@ async function openLLMDeleteConfirmModal(kind, id) {
     const res = await api(url);
     bots = Array.isArray(res && res.bots) ? res.bots : [];
   } catch { /* show confirmation anyway */ }
+
+  const defaultWarnHtml = isAccountDefault
+    ? `<div class="llm-delete-warn" style="margin-bottom:10px">
+        <strong>This ${isEp ? "endpoint provides" : "model is"} your Account Default${isEp && defModel ? ` (${esc(defModel.display_name || defModel.model_id)})` : ""}.</strong>
+        <p class="small muted" style="margin:6px 0 0">Deleting it clears your Account Default. Bots following Account Default will fall back to the server's default model (or fail if none is configured) until you choose a new Account Default, while bots explicitly pinning this ${isEp ? "endpoint's models" : "model"} will fail closed with an error and reset action.</p>
+      </div>`
+    : "";
 
   const affectedHtml = bots.length
     ? `<div class="llm-delete-warn">
@@ -24303,6 +24349,7 @@ async function openLLMDeleteConfirmModal(kind, id) {
   const body = `
     <form data-form="llm-delete-confirm" id="llm-delete-confirm-form" data-kind="${escAttr(kind)}" data-target-id="${escAttr(id)}">
       <p style="margin-top:0">Delete ${isEp ? "endpoint" : "model"} <strong>${esc(label)}</strong>?${isEp && childCount > 0 ? ` This also deletes its ${childCount} configured model${childCount === 1 ? "" : "s"}.` : ""}</p>
+      ${defaultWarnHtml}
       ${affectedHtml}
     </form>`;
 
@@ -24345,12 +24392,19 @@ async function resetBotModelToDefault(botId, purpose, btn) {
     btn.textContent = "Updating…";
   }
   try {
-    const body = purpose === "vision" ? { vision_llm_model_id: "" } : { llm_model_id: "" };
+    let currentBot = findBot(botId);
+    try {
+      const fetched = await api(`/api/bots/${encodeURIComponent(botId)}`);
+      if (fetched && typeof fetched === "object" && fetched.id) currentBot = fetched;
+    } catch { /* fall back to local cache if GET fails */ }
+    if (!currentBot) throw new Error("Bot not found");
+    const body = buildResetBotModelPayload(currentBot, purpose);
     const updated = await api(`/api/bots/${encodeURIComponent(botId)}`, { method: "PUT", body });
     const bot = findBot(botId);
     if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
     toast("Bot switched to Account Default model", "ok");
     if (btn && btn.isConnected) btn.textContent = "✓ Using Account Default";
+    void refreshPods();
   } catch (e) {
     toast(e.message || String(e), "error");
     if (btn && btn.isConnected) {
@@ -35487,7 +35541,7 @@ function handleBotUpdated(ev) {
   } else {
     // Real-bot update. Only copy the mutable live/config keys; the payload for a
     // real-bot update omits `tasks`, so the nested task roster is preserved.
-    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived", "disable_auto_tasks"]) {
+    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "llm_model_id", "vision_llm_model_id", "context_window", "latest_reply_seq", "active_schedule_count", "archived", "disable_auto_tasks"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
   }
