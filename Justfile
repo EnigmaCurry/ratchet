@@ -96,6 +96,10 @@ bootstrap *args:
 auth *args:
     bash ./scripts/deploy.sh auth {{args}}
 
+# Per-user LLM endpoint/model admin on the running deployment: `just llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke`
+llm *args:
+    bash ./scripts/deploy.sh llm {{args}}
+
 # Matrix bridge: `just matrix registration > ratchet-registration.yaml` prints the homeserver's registration file
 matrix *args:
     @bash ./scripts/deploy.sh matrix {{args}}

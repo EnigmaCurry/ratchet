@@ -162,6 +162,8 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             esac ;;
         auth)
             exec podman exec ratchet /usr/local/bin/ratchet auth "$@" ;;
+        llm)
+            exec podman exec -i ratchet /usr/local/bin/ratchet llm "$@" ;;
         matrix)
             exec podman exec ratchet /usr/local/bin/ratchet matrix "$@" ;;
         vault-reset)
@@ -255,7 +257,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             exit 0 ;;
         *)
             echo "RATCHET_RUNTIME=podman: action '$ACTION' has no Podman mapping." >&2
-            echo "Supported: install, uninstall, start, stop, restart, status, logs, acme-dns, auth, bootstrap, matrix, vault-reset, open, config-render, reset, destroy." >&2
+            echo "Supported: install, uninstall, start, stop, restart, status, logs, acme-dns, auth, bootstrap, llm, matrix, vault-reset, open, config-render, reset, destroy." >&2
             exit 2 ;;
     esac
 fi
@@ -703,6 +705,12 @@ case "$ACTION" in
         # Built-in FIDO2 auth admin inside the running control plane:
         # `just auth bootstrap [--ttl 15m]`, `just auth sessions`, `just auth revoke-all`.
         dc exec ratchet /usr/local/bin/ratchet auth "$@"
+        ;;
+    llm)
+        # Per-user LLM endpoint/model management inside the running control plane:
+        # `just llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke`.
+        # Pass -T so `--api-key-stdin < /path/to/key` works cleanly over stdin.
+        dc exec -T ratchet /usr/local/bin/ratchet llm "$@"
         ;;
     matrix)
         # `just matrix registration`: print the appservice registration file.
