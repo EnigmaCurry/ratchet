@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
@@ -23,11 +24,19 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
+const (
+	fidoChallengeTTL           = 3 * time.Minute
+	fidoMaxChallengesPerSource = 32
+	fidoMaxChallengesGlobal    = 2048
+)
+
 // fidoChallenge is a short-lived, single-use server-issued WebAuthn challenge for
 // the built-in FIDO2 login / bootstrap / invite / passkey-enrollment ceremonies.
 type fidoChallenge struct {
 	id               string
-	purpose          string // "bootstrap-register" | "login" | "keys-register"
+	source           string // fairness bucket: "ip:<addr>" or "user:<id>"
+	seq              uint64 // monotonic insertion sequence for deterministic eviction
+	purpose          string // "bootstrap-register" | "login" | "vault-activate" | "enable-vault:<credID>"
 	tokenPurpose     string // "bootstrap" | "invite" | "enroll"
 	tokenHash        string // SHA-256 hash of the token that began this ceremony
 	user             string // immutable user ID (or target user ID for enroll)
@@ -44,6 +53,184 @@ type fidoChallenge struct {
 	expiresAt        time.Time
 }
 
+// fidoChallengeStore stores short-lived, single-use FIDO2 challenges in memory
+// without spawning a background goroutine. Expired entries are swept on every
+// insert (and rejected + deleted on consume), and live entries are capped both
+// per source and globally:
+//   - At the per-source cap, the oldest unconsumed challenge of that same source
+//     is evicted so one source cannot stall behind its own abandoned prompts or
+//     affect other sources.
+//   - At the global cap, the oldest unconsumed challenge of the heaviest source
+//     (highest live count; ties broken by oldest) is evicted so flooding sources
+//     absorb eviction before honest single-challenge users and new sign-ins are
+//     never globally locked out.
+type fidoChallengeStore struct {
+	mu           sync.Mutex
+	now          func() time.Time
+	maxPerSource int
+	maxGlobal    int
+	nextSeq      uint64
+	chals        map[string]*fidoChallenge
+	sourceCounts map[string]int
+}
+
+func (c *fidoChallengeStore) initLocked() {
+	if c.chals == nil {
+		c.chals = map[string]*fidoChallenge{}
+	}
+	if c.sourceCounts == nil {
+		c.sourceCounts = map[string]int{}
+	}
+	if c.maxPerSource <= 0 {
+		c.maxPerSource = fidoMaxChallengesPerSource
+	}
+	if c.maxGlobal <= 0 {
+		c.maxGlobal = fidoMaxChallengesGlobal
+	}
+	if c.maxPerSource > c.maxGlobal {
+		c.maxPerSource = c.maxGlobal
+	}
+}
+
+func (c *fidoChallengeStore) nowLocked() time.Time {
+	if c.now != nil {
+		return c.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (c *fidoChallengeStore) deleteLocked(id string) {
+	ch, ok := c.chals[id]
+	if !ok {
+		return
+	}
+	delete(c.chals, id)
+	if n := c.sourceCounts[ch.source] - 1; n <= 0 {
+		delete(c.sourceCounts, ch.source)
+	} else {
+		c.sourceCounts[ch.source] = n
+	}
+}
+
+func olderFidoChallenge(a, b *fidoChallenge) bool {
+	if !a.expiresAt.Equal(b.expiresAt) {
+		return a.expiresAt.Before(b.expiresAt)
+	}
+	return a.seq < b.seq
+}
+
+func (c *fidoChallengeStore) pruneExpiredLocked(now time.Time) {
+	pruned := 0
+	for id, ch := range c.chals {
+		if now.After(ch.expiresAt) {
+			c.deleteLocked(id)
+			pruned++
+		}
+	}
+	if pruned > 0 && len(c.chals) == 0 {
+		c.chals = map[string]*fidoChallenge{}
+		c.sourceCounts = map[string]int{}
+	}
+}
+
+func (c *fidoChallengeStore) evictOldestForSourceLocked(source string) bool {
+	var victimID string
+	var victim *fidoChallenge
+	for id, ch := range c.chals {
+		if ch.source != source {
+			continue
+		}
+		if victim == nil || olderFidoChallenge(ch, victim) {
+			victimID = id
+			victim = ch
+		}
+	}
+	if victim == nil {
+		return false
+	}
+	c.deleteLocked(victimID)
+	return true
+}
+
+func (c *fidoChallengeStore) evictHeaviestSourceOldestLocked() bool {
+	var victimID string
+	var victim *fidoChallenge
+	var victimCount int
+	for id, ch := range c.chals {
+		cnt := c.sourceCounts[ch.source]
+		if victim == nil || cnt > victimCount || (cnt == victimCount && olderFidoChallenge(ch, victim)) {
+			victimID = id
+			victim = ch
+			victimCount = cnt
+		}
+	}
+	if victim == nil {
+		return false
+	}
+	c.deleteLocked(victimID)
+	return true
+}
+
+func (c *fidoChallengeStore) insert(ch *fidoChallenge) string {
+	id := randomFidoID()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	now := c.nowLocked()
+	c.pruneExpiredLocked(now)
+
+	for _, exists := c.chals[id]; exists; _, exists = c.chals[id] {
+		id = randomFidoID()
+	}
+
+	for c.sourceCounts[ch.source] >= c.maxPerSource {
+		if !c.evictOldestForSourceLocked(ch.source) {
+			break
+		}
+	}
+	for len(c.chals) >= c.maxGlobal {
+		if !c.evictHeaviestSourceOldestLocked() {
+			break
+		}
+	}
+
+	c.nextSeq++
+	ch.id = id
+	ch.seq = c.nextSeq
+	ch.expiresAt = now.Add(fidoChallengeTTL)
+	c.chals[id] = ch
+	c.sourceCounts[ch.source]++
+	return id
+}
+
+func (c *fidoChallengeStore) consume(id, purpose string) (*fidoChallenge, error) {
+	c.mu.Lock()
+	now := c.nowLocked()
+	ch, ok := c.chals[id]
+	if ok {
+		c.deleteLocked(id)
+	}
+	c.mu.Unlock()
+	if !ok {
+		return nil, errors.New("unknown or already-used challenge")
+	}
+	if now.After(ch.expiresAt) {
+		return nil, errors.New("challenge expired; try again")
+	}
+	if ch.purpose != purpose {
+		return nil, errors.New("challenge purpose mismatch")
+	}
+	return ch, nil
+}
+
+func fidoSourceIP(ip string) string {
+	return "ip:" + strings.TrimSpace(ip)
+}
+
+func fidoSourceUser(user string) string {
+	return "user:" + strings.TrimSpace(user)
+}
+
 func randomFidoID() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -52,40 +239,20 @@ func randomFidoID() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *Server) issueFidoChallenge(purpose, user, challengeB64, rpID, uv, prfSaltB64 string) string {
-	id := randomFidoID()
-	s.fidoMu.Lock()
-	s.fidoChals[id] = &fidoChallenge{
-		id:           id,
+func (s *Server) issueFidoChallenge(source, purpose, user, challengeB64, rpID, uv, prfSaltB64 string) string {
+	return s.fidoChals.insert(&fidoChallenge{
+		source:       source,
 		purpose:      purpose,
 		user:         user,
 		challengeB64: challengeB64,
 		rpID:         rpID,
 		uv:           uv,
 		prfSaltB64:   prfSaltB64,
-		expiresAt:    time.Now().UTC().Add(3 * time.Minute),
-	}
-	s.fidoMu.Unlock()
-	return id
+	})
 }
 
 func (s *Server) consumeFidoChallenge(id, purpose string) (*fidoChallenge, error) {
-	s.fidoMu.Lock()
-	ch, ok := s.fidoChals[id]
-	if ok {
-		delete(s.fidoChals, id)
-	}
-	s.fidoMu.Unlock()
-	if !ok {
-		return nil, errors.New("unknown or already-used challenge")
-	}
-	if time.Now().After(ch.expiresAt) {
-		return nil, errors.New("challenge expired; try again")
-	}
-	if ch.purpose != purpose {
-		return nil, errors.New("challenge purpose mismatch")
-	}
-	return ch, nil
+	return s.fidoChals.consume(id, purpose)
 }
 
 // issueSession mints a persistent login session and sets the session cookie.
@@ -386,10 +553,8 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	vault.SetUserName(opts, username)
-	chalID := randomFidoID()
-	s.fidoMu.Lock()
-	s.fidoChals[chalID] = &fidoChallenge{
-		id:               chalID,
+	chalID := s.fidoChals.insert(&fidoChallenge{
+		source:           fidoSourceIP(s.clientIP(r)),
 		purpose:          "bootstrap-register",
 		tokenPurpose:     tok.Purpose,
 		tokenHash:        tok.TokenHash,
@@ -404,9 +569,7 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		rpID:             rpID,
 		uv:               "required",
 		prfSaltB64:       prfSalt,
-		expiresAt:        time.Now().UTC().Add(3 * time.Minute),
-	}
-	s.fidoMu.Unlock()
+	})
 	markSuccess()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": chalID,
@@ -625,7 +788,7 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		chalB64, opts, berr := vault.BuildAssertionOptionsWithUV(ch.rpID, ch.prfSaltB64, saved.UserVerification, []model.WebAuthnCredential{saved})
 		if berr == nil {
 			resp["vault_activation"] = map[string]any{
-				"challenge_id": s.issueFidoChallenge("vault-activate", userID, chalB64, ch.rpID, saved.UserVerification, ch.prfSaltB64),
+				"challenge_id": s.issueFidoChallenge(fidoSourceUser(userID), "vault-activate", userID, chalB64, ch.rpID, saved.UserVerification, ch.prfSaltB64),
 				"public_key":   opts,
 			}
 		}
@@ -758,7 +921,7 @@ func (s *Server) handleAuthLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	chalID := s.issueFidoChallenge("login", "", chalB64, rpID, "required", "")
+	chalID := s.issueFidoChallenge(fidoSourceIP(s.clientIP(r)), "login", "", chalB64, rpID, "required", "")
 	markSuccess()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": chalID,

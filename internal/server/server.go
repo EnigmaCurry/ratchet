@@ -130,8 +130,7 @@ type Server struct {
 	preview          *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
 	previewCDP       *previewCDPManager // Pod-local headless Chromium CDP preview manager
 
-	fidoMu    sync.Mutex
-	fidoChals map[string]*fidoChallenge
+	fidoChals fidoChallengeStore
 }
 
 // New constructs a Server with all routes registered.
@@ -159,7 +158,6 @@ func New(deps Deps) *Server {
 		llmProbeRateLimit:      newIPRateLimiter(20, time.Minute),
 		llmProbeInFlightByUser: map[string]int{},
 		podSSH:                 newPodSSHManager(),
-		fidoChals:        map[string]*fidoChallenge{},
 	}
 	if deps.Cfg.PreviewEnabled() {
 		s.preview = newPreviewProxy(s)

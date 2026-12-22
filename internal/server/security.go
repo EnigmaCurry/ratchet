@@ -1231,7 +1231,7 @@ func (s *Server) handleEnableVaultBegin(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	chalID := s.issueFidoChallenge("enable-vault:"+cred.ID, user, chalB64, rpID, cred.UserVerification, salt)
+	chalID := s.issueFidoChallenge(fidoSourceUser(user), "enable-vault:"+cred.ID, user, chalB64, rpID, cred.UserVerification, salt)
 	writeJSON(w, http.StatusOK, model.WebAuthnBeginResponse{
 		ChallengeID: chalID,
 		PRFSalt:     salt,

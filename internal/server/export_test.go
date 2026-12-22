@@ -23,3 +23,27 @@ func SetPodTerminalTimeouts(status, stop time.Duration) func() {
 	podTerminalStatusTimeout, podTerminalStopTimeout = status, stop
 	return func() { podTerminalStatusTimeout, podTerminalStopTimeout = oldStatus, oldStop }
 }
+
+// SetFidoClock replaces the clock used for FIDO challenge expiry and pruning.
+func (s *Server) SetFidoClock(now func() time.Time) {
+	s.fidoChals.mu.Lock()
+	defer s.fidoChals.mu.Unlock()
+	s.fidoChals.now = now
+}
+
+// SetFidoChallengeLimits overrides the per-source and global caps on live FIDO
+// challenges (test hook).
+func (s *Server) SetFidoChallengeLimits(perSource, global int) {
+	s.fidoChals.mu.Lock()
+	defer s.fidoChals.mu.Unlock()
+	s.fidoChals.maxPerSource = perSource
+	s.fidoChals.maxGlobal = global
+}
+
+// FidoChallengeCount returns the number of live FIDO challenges currently held
+// in memory.
+func (s *Server) FidoChallengeCount() int {
+	s.fidoChals.mu.Lock()
+	defer s.fidoChals.mu.Unlock()
+	return len(s.fidoChals.chals)
+}
