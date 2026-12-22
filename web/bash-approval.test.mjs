@@ -19,6 +19,14 @@ import {
   formatWakeSourceBadge,
   renderBashApprovalCardHTML,
   renderPodBashApprovalSectionHTML,
+  renderBashApprovalDecisionRowHTML,
+  renderBashApprovalRuleRowHTML,
+  renderPresetConfirmHTML,
+  planStarterPreset,
+  retiredRuleInfo,
+  hasHiddenChars,
+  visibleText,
+  MAX_BASH_APPROVAL_RULES,
 } from "./bash-approval.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -163,7 +171,7 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
     { botId: "b1", active: true, isOwner: true, nowMs: now }
   );
   assert.doesNotMatch(opaqueHTML, /bash-approval-always-allow/);
-  assert.match(opaqueHTML, /cannot be checked statically/i);
+  assert.match(opaqueHTML, /cannot read this command, so no rule could allow it/i);
   assert.doesNotMatch(opaqueHTML, /\*syntax\./);
 
   // Dynamic-arg command (non-opaque, can_always_allow=false) explains why always-allow is unavailable.
@@ -178,7 +186,7 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
     { botId: "b1", active: true, isOwner: true, nowMs: now }
   );
   assert.doesNotMatch(dynHTML, /bash-approval-always-allow/);
-  assert.match(dynHTML, /shell variables, brace expansions, or command substitutions/i);
+  assert.match(dynHTML, /only known when it runs/i);
 
   // Destructive preset match enforces exact-match-only readonly pattern input.
   const exactOnlyHTML = renderBashApprovalCardHTML(
@@ -186,7 +194,7 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
     { botId: "b1", active: true, isOwner: true, nowMs: now }
   );
   assert.match(exactOnlyHTML, /readonly/);
-  assert.match(exactOnlyHTML, /exact-match pattern only/i);
+  assert.match(exactOnlyHTML, /covers exactly this command/i);
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /tmp/*/*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /tmp/*/"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /var/tmp/*/*"));
@@ -361,5 +369,86 @@ test("renderBashApprovalCardHTML never elides or truncates long bash or 16-servi
   );
   assert.ok(html.includes("echo START"));
   assert.ok(html.includes("echo TAIL_END_MARKER"));
-  assert.ok(html.includes('<pre class="bash-approval-cmd"><code>'));
+  assert.match(html, /<pre class="bash-approval-cmd"[^>]*><code/);
+  assert.match(html, /1 line, \d+ characters\. Scroll to read all of it/);
+});
+
+const HIDDEN_SAMPLES = ["\u0000", "\u0007", "\r", "\u001b", "\u007f", "\u0085", "\u00a0", "\u00ad", "\u034f", "\u061c", "\u115f", "\u1680", "\u180e", "\u2000", "\u2003", "\u200b", "\u200d", "\u200e", "\u2028", "\u2029",
+  "\u202a", "\u202e", "\u2060", "\u2066", "\u2069", "\u2800", "\u3000", "\u3164", "\ufe0f", "\ufeff", "\uffa0", "\ue000", "\ud800", "\u{e0041}", "\u{1d173}", "\u{10ffff}"];
+
+test("every hidden character in a command is shown as a code with a warning", () => {
+  for (const ch of HIDDEN_SAMPLES) {
+    const name = visibleText(ch);
+    assert.match(name, /^\\u([0-9A-F]{4}|\{[0-9A-F]{5,6}\})$/, JSON.stringify(ch));
+    const command = `echo "a${ch}b"`;
+    const card = renderBashApprovalCardHTML(
+      { id: "a", tool: "bash", command, cwd: `/w${ch}`, description: `d${ch}`, reason: `r${ch}`, mode: "rules", can_always_allow: true, suggested_allow_pattern: "echo", wake_source: { event_type: "bot_message", sender: `s${ch}` } },
+      { active: true, isOwner: true }
+    );
+    const row = renderBashApprovalDecisionRowHTML({ approval_id: "a", command, verdict: "denied", who: "x", reason: `no${ch}` });
+    for (const html of [card, row]) {
+      assert.ok(!html.includes(ch), `raw ${name} in the page`);
+      assert.ok(html.includes(`<span class="hidden-char">${name}</span>`), name);
+      assert.match(html, /Contains hidden characters/);
+    }
+  }
+  for (const plain of ["echo 'é 漢字 שלום'\n\tls", "a b", "\\u202E"]) {
+    assert.equal(hasHiddenChars(plain), false, plain);
+    assert.equal(visibleText(plain), plain);
+  }
+  const plainCard = renderBashApprovalCardHTML({ id: "a", command: "echo '\\u202E'" }, { active: true, isOwner: true });
+  assert.ok(!plainCard.includes("hidden-char") && !plainCard.includes("Contains hidden"));
+  assert.match(plainCard, /<code class="approval-text" dir="ltr">/);
+});
+
+test("the decision row shows line breaks and never cuts a command silently", () => {
+  const short = renderBashApprovalDecisionRowHTML({ approval_id: "a", command: "echo hi\n  rm x", verdict: "approved" });
+  assert.match(short, /echo hi ⏎ rm x/);
+  const command = "echo " + "x".repeat(200) + " && rm -rf /TAIL";
+  const long = renderBashApprovalDecisionRowHTML({ approval_id: "a", command, verdict: "approved" });
+  assert.match(long, /<summary>.*\(121 more characters\)/s);
+  assert.ok(long.includes("rm -rf /TAIL"));
+});
+
+test("a rule or pattern with hidden characters is spelled out below its field", () => {
+  const row = renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm\u200b *", comment: "" }, 0, 1);
+  assert.match(row, /pod-ba-rule-note small" >.*rm<span class="hidden-char">\\u200B<\/span> \*/s);
+  assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm *" }, 0, 1), /pod-ba-rule-note small" hidden><\/div>/);
+});
+
+test("the card says why always-allow is not offered", () => {
+  const note = (p) => renderBashApprovalCardHTML({ id: "a", command: "x", mode: "rules", ...p }, { active: true, isOwner: true });
+  assert.match(note({ opaque: true }), /no rule could allow it\. Approve runs it once/);
+  assert.match(note({ mode: "all" }), /rules do not count then/);
+  assert.match(note({ trigger_commands: ["a", "b"] }), /more than one command in it needs approval/);
+  assert.match(note({ trigger_commands: ["a $X"] }), /only known when it runs/);
+  const offered = note({ can_always_allow: true, suggested_allow_pattern: "x" });
+  assert.match(offered, /in any folder, not the rest of a longer script/);
+  assert.ok(!offered.includes("not offered"));
+});
+
+test("loading the starter preset lists the rules it would remove, or keeps them", () => {
+  const own = { action: "allow", pattern: "make <test>", comment: "mine" };
+  const plan = planStarterPreset([STARTER_BASH_APPROVAL_RULES[3], own, { action: "ask", pattern: " " }]);
+  assert.deepEqual(plan.removed, [own]);
+  assert.deepEqual(plan.merged, [own, ...STARTER_BASH_APPROVAL_RULES]);
+  assert.deepEqual(plan.starter, [...STARTER_BASH_APPROVAL_RULES]);
+  assert.deepEqual(planStarterPreset([...STARTER_BASH_APPROVAL_RULES]).removed, []);
+  const html = renderPresetConfirmHTML(plan);
+  assert.match(html, /make &lt;test&gt;/);
+  for (const a of ["merge", "replace", "cancel"]) assert.ok(html.includes(`data-action="pod-ba-preset-${a}"`));
+  const many = Array.from({ length: MAX_BASH_APPROVAL_RULES }, (_, i) => ({ action: "ask", pattern: `p${i}` }));
+  assert.match(renderPresetConfirmHTML(planStarterPreset(many)), /pod-ba-preset-merge" disabled/);
+});
+
+test("rules of older presets and unused always-allow rules are marked", () => {
+  for (const pattern of ["rsync *-e*", "rsync *--rsh*", "tar *--checkpoint-action*", "tar *--to-command*", "ssh *-o*ProxyCommand*"]) {
+    assert.deepEqual(retiredRuleInfo({ action: "ask", pattern }).replacement, [], pattern);
+    assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern }, 0, 1), /No longer in the starter preset.*Remove this rule/s);
+  }
+  assert.equal(retiredRuleInfo({ action: "ask", pattern: "rm *..*" }).replacement.length, 3);
+  assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm *--force*" }, 0, 1), /Replace with the new rules/);
+  assert.match(retiredRuleInfo({ action: "allow", pattern: "make", comment: "Added via Approve and always allow" }).note, /Not used any more/);
+  assert.equal(retiredRuleInfo({ action: "allow", pattern: "rsync *-e*" }), null);
+  for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(retiredRuleInfo(r), null, r.pattern);
 });

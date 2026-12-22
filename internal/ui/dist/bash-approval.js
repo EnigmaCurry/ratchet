@@ -7,7 +7,9 @@ export const MAX_BASH_APPROVAL_RULES = 128;
 
 // Mirror of internal/bashgate.StarterPresetRules() for instant client-side load.
 export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
-  { action: "ask", pattern: "rm *..*", comment: "Ask on path-traversal deletes" },
+  { action: "ask", pattern: "rm *../*", comment: "Ask on path-traversal deletes" },
+  { action: "ask", pattern: "rm *..", comment: "Ask on path-traversal deletes" },
+  { action: "ask", pattern: "rm *.. *", comment: "Ask on path-traversal deletes" },
   { action: "ask", pattern: "rm -rf /tmp/* *", comment: "Ask on multi-target rm -rf outside /tmp" },
   { action: "ask", pattern: "rm -rf /tmp/*/*", comment: "Ask on nested path or symlink subpath under /tmp" },
   { action: "ask", pattern: "rm -rf /tmp/*/", comment: "Ask on trailing-slash symlink traversal under /tmp" },
@@ -22,8 +24,10 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "rm -R *", comment: "Ask before recursive delete (-R / -Rf)" },
   { action: "ask", pattern: "rm * -R *", comment: "Ask before recursive delete (bundled/split -R)" },
   { action: "ask", pattern: "rm * -R", comment: "Ask before recursive delete (trailing -R)" },
-  { action: "ask", pattern: "rm *--recursive*", comment: "Ask before recursive delete (--recursive)" },
-  { action: "ask", pattern: "rm *--force*", comment: "Ask before force delete (--force)" },
+  { action: "ask", pattern: "rm --recursive*", comment: "Ask before recursive delete (--recursive)" },
+  { action: "ask", pattern: "rm * --recursive*", comment: "Ask before recursive delete (--recursive)" },
+  { action: "ask", pattern: "rm --force*", comment: "Ask before force delete (--force)" },
+  { action: "ask", pattern: "rm * --force*", comment: "Ask before force delete (--force)" },
   { action: "ask", pattern: "find *-delete*", comment: "Ask before find -delete" },
   { action: "ask", pattern: "git push *--force*", comment: "Ask before git force push" },
   { action: "ask", pattern: "git push -f", comment: "Ask before git force push (-f)" },
@@ -43,12 +47,25 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "git -c*", comment: "Ask before git -c inline config override" },
   { action: "ask", pattern: "git --config-env*", comment: "Ask before git --config-env override" },
   { action: "ask", pattern: "git --exec-path*", comment: "Ask before git --exec-path override" },
+  { action: "ask", pattern: "git checkout -- *", comment: "Ask before discarding changes in the working tree" },
+  { action: "ask", pattern: "git checkout .*", comment: "Ask before discarding changes in the working tree" },
+  { action: "ask", pattern: "git checkout :*", comment: "Ask before discarding changes in the working tree" },
+  { action: "ask", pattern: "git restore *--worktree*", comment: "Ask before discarding changes in the working tree" },
   { action: "ask", pattern: "doctl * delete*", comment: "Ask before deleting DigitalOcean resources" },
+  { action: "ask", pattern: "doctl * rm", comment: "Ask before deleting DigitalOcean resources (short name)" },
+  { action: "ask", pattern: "doctl * rm *", comment: "Ask before deleting DigitalOcean resources (short name)" },
+  { action: "ask", pattern: "doctl * del", comment: "Ask before deleting DigitalOcean resources (short name)" },
+  { action: "ask", pattern: "doctl * del *", comment: "Ask before deleting DigitalOcean resources (short name)" },
+  { action: "ask", pattern: "doctl * d", comment: "Ask before deleting DigitalOcean resources (short name)" },
+  { action: "ask", pattern: "doctl * d *", comment: "Ask before deleting DigitalOcean resources (short name)" },
+  { action: "ask", pattern: "doctl registry * d[tm] *", comment: "Ask before deleting DigitalOcean resources (short name)" },
   { action: "ask", pattern: "terraform destroy*", comment: "Ask before terraform destroy" },
+  { action: "ask", pattern: "terraform apply *-destroy*", comment: "Ask before terraform apply -destroy" },
   { action: "ask", pattern: "kubectl delete*", comment: "Ask before deleting Kubernetes resources" },
   { action: "ask", pattern: "gh repo delete*", comment: "Ask before deleting GitHub repositories" },
   { action: "ask", pattern: "dd *", comment: "Ask before raw disk write (dd)" },
   { action: "ask", pattern: "mkfs*", comment: "Ask before formatting filesystems (mkfs)" },
+  { action: "ask", pattern: "mke2fs*", comment: "Ask before formatting filesystems (mke2fs)" },
 ]);
 
 function defaultEsc(s) {
@@ -60,6 +77,103 @@ function defaultEsc(s) {
 
 function defaultEscAttr(s) {
   return defaultEsc(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+// Characters that show nothing, look like a plain space or change the order of
+// the text around them. Line breaks and tabs are shown as they are.
+const HIDDEN_CHAR = /[^\P{C}\n\t]|[\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]|[^\P{Zs} ]/u;
+const HIDDEN_CHARS = new RegExp(HIDDEN_CHAR.source, "gu");
+
+export function hasHiddenChars(text) {
+  return HIDDEN_CHAR.test(String(text ?? ""));
+}
+
+function hiddenCharName(ch) {
+  const hex = ch.codePointAt(0).toString(16).toUpperCase();
+  return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
+}
+
+// visibleText writes hidden characters as \u202E and the like.
+export function visibleText(text) {
+  return String(text ?? "").replace(HIDDEN_CHARS, hiddenCharName);
+}
+
+// visibleHTML is visibleText as HTML, with those characters marked, so that they
+// cannot be taken for a \u202E that was typed as such.
+export function visibleHTML(text, esc = defaultEsc) {
+  const s = String(text ?? "");
+  let out = "";
+  let last = 0;
+  for (const m of s.matchAll(HIDDEN_CHARS)) {
+    out += esc(s.slice(last, m.index)) + `<span class="hidden-char">${hiddenCharName(m[0])}</span>`;
+    last = m.index + m[0].length;
+  }
+  return out + esc(s.slice(last));
+}
+
+const HIDDEN_CHARS_WARNING = "⚠ Contains hidden characters. They are shown as codes like \\u202E.";
+
+// Rules that earlier starter presets had. The tar, rsync and ssh ones only make
+// ordinary commands ask, because the gate reads those options itself. The rm ones
+// have narrower successors.
+const RETIRED_PRESET_RULES = new Map([
+  ...["rsync -e *", "rsync * -e *", "rsync *-e*", "rsync *--rsh*", "tar *--checkpoint-action*", "tar *--to-command*", "ssh *-o*ProxyCommand*", "ssh *ProxyCommand=*"].map((p) => [p, []]),
+  ["rm *..*", ["rm *../*", "rm *..", "rm *.. *"]],
+  ["rm *--recursive*", ["rm --recursive*", "rm * --recursive*"]],
+  ["rm *--force*", ["rm --force*", "rm * --force*"]],
+]);
+const LEGACY_ALWAYS_ALLOW_COMMENT = "Added via Approve and always allow";
+
+// retiredRuleInfo tells what is outdated about a saved rule, or returns null.
+export function retiredRuleInfo(rule) {
+  const action = String((rule && rule.action) || "ask").toLowerCase();
+  const pattern = String((rule && rule.pattern) || "").trim();
+  if (action === "allow") {
+    if (String((rule && rule.comment) || "").trim() !== LEGACY_ALWAYS_ALLOW_COMMENT) return null;
+    return {
+      note: "Not used any more: it was stored without the quotes of the approved command, so it could allow another one. Approve that command again to get an exact rule.",
+      replacement: [],
+    };
+  }
+  const successors = RETIRED_PRESET_RULES.get(pattern);
+  if (!successors) return null;
+  return {
+    note: successors.length
+      ? `No longer in the starter preset, which now has ${successors.join(", ")} instead. This one also asks for names like ./*.log.`
+      : "No longer in the starter preset. The gate checks these options itself, and this rule makes ordinary commands ask.",
+    replacement: STARTER_BASH_APPROVAL_RULES.filter((r) => successors.includes(r.pattern)).map((r) => ({ ...r })),
+  };
+}
+
+const ruleKey = (r) => `${String(r.action || "ask").toLowerCase()} ${String(r.pattern || "").trim()}`;
+
+// planStarterPreset tells what loading the starter preset does to rules:
+// removed are the owner's rules a replacement would drop, merged keeps them all
+// and puts them above the starter rules.
+export function planStarterPreset(rules) {
+  const starter = STARTER_BASH_APPROVAL_RULES.map((r) => ({ ...r }));
+  const known = new Set(starter.map(ruleKey));
+  const removed = (rules || []).filter((r) => String(r.pattern || "").trim() && !known.has(ruleKey(r)));
+  return { starter, removed, merged: [...removed.map((r) => ({ ...r })), ...starter] };
+}
+
+export function renderPresetConfirmHTML(plan, opts = {}) {
+  const esc = opts.esc || defaultEsc;
+  const n = plan.removed.length;
+  const tooMany = plan.merged.length > MAX_BASH_APPROVAL_RULES;
+  const items = plan.removed
+    .map((r) => `<li><strong>${r.action === "allow" ? "Allow" : "Ask"}</strong> <code class="mono approval-text" dir="ltr">${visibleHTML(r.pattern, esc)}</code>${r.comment ? ` <span class="muted">${visibleHTML(r.comment, esc)}</span>` : ""}</li>`)
+    .join("");
+  return `<div class="pod-ba-preset-confirm" role="group" aria-labelledby="pod-ba-preset-title">
+    <div id="pod-ba-preset-title"><strong>Replacing the list removes ${n === 1 ? "this rule" : `these ${n} rules`}:</strong></div>
+    <ul>${items}</ul>
+    <div class="pod-ba-rule-btns">
+      <button type="button" class="btn small" data-action="pod-ba-preset-merge" ${tooMany ? "disabled" : ""}>Keep ${n === 1 ? "it" : "them"} above the starter rules</button>
+      <button type="button" class="btn small danger" data-action="pod-ba-preset-replace">Remove ${n === 1 ? "it" : "them"}</button>
+      <button type="button" class="btn small ghost" data-action="pod-ba-preset-cancel">Cancel</button>
+    </div>
+    ${tooMany ? `<div class="small muted">Keeping them would make more than ${MAX_BASH_APPROVAL_RULES} rules.</div>` : ""}
+  </div>`;
 }
 
 export function normalizeBashApprovalPolicy(raw) {
@@ -423,6 +537,25 @@ export function formatDecisionBadge(decision) {
   }
 }
 
+// alwaysAllowUnavailableNote says why the card has no always-allow button.
+export function alwaysAllowUnavailableNote(prompt) {
+  if (prompt.mode === "all") return "Always-allow is not offered: this Pod asks for all commands, and rules do not count then. Approve runs it once.";
+  if (prompt.opaque) return "Always-allow is not offered: the gate cannot read this command, so no rule could allow it. Approve runs it once.";
+  if (Array.isArray(prompt.trigger_commands) && new Set(prompt.trigger_commands).size > 1) {
+    return "Always-allow is not offered: more than one command in it needs approval, and one rule covers only one of them. Approve runs it once.";
+  }
+  return "Always-allow is not offered: part of it is only known when it runs (a variable, wildcard, substitution or here-document), and Allow rules only cover fixed text. Approve runs it once.";
+}
+
+// commandBlockHTML shows a whole command. It is a finished .code-block, because
+// the timeline rebuilds any other <pre> from its bare text.
+function commandBlockHTML(command, esc) {
+  return `<div class="code-block">
+      <div class="code-block-head"><span class="code-lang">command</span><button type="button" class="code-copy" data-action="copy-code" title="Copy command as shown" aria-label="Copy command as shown">Copy</button></div>
+      <pre class="bash-approval-cmd" dir="ltr" tabindex="0" aria-label="Command"><code class="approval-text" dir="ltr">${visibleHTML(command, esc)}</code></pre>
+    </div>`;
+}
+
 export function renderBashApprovalCardHTML(prompt, opts = {}) {
   const esc = opts.esc || defaultEsc;
   const escAttr = opts.escAttr || defaultEscAttr;
@@ -445,7 +578,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
   const bgBadge = prompt.background ? `<span class="pill info">background</span>` : "";
   const toolBadge = `<span class="pill muted">${esc(tool)}</span>`;
   const wakeClass = prompt.wake_source && prompt.wake_source.human_started ? "muted" : "warn";
-  const wakeBadge = `<span class="pill ${wakeClass}" title="Turn wake source">${esc(wakeLabel)}</span>`;
+  const wakeBadge = `<span class="pill ${wakeClass}" title="Turn wake source">${visibleHTML(wakeLabel, esc)}</span>`;
   const expBadge = active && expiryText ? `<span class="bash-approval-expiry muted small">${esc(expiryText)}</span>` : "";
 
   const reasonText = prompt.reason
@@ -466,16 +599,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
         ? (prompt.suggested_allow_pattern || "")
         : (draft.allowPattern !== undefined ? draft.allowPattern : (prompt.suggested_allow_pattern || ""));
       const showAlwaysAllow = Boolean(prompt.can_always_allow && !prompt.opaque && prompt.mode === "rules");
-      const alwaysAllowDisabledNote =
-        !showAlwaysAllow
-          ? `<div class="bash-approval-hint muted small">${
-              prompt.mode === "all"
-                ? "Always-allow is unavailable while Pod approval mode is set to All commands."
-                : prompt.opaque
-                  ? "Always-allow is unavailable because this command cannot be checked statically."
-                  : "Always-allow is unavailable for commands containing shell variables, brace expansions, or command substitutions."
-            }</div>`
-          : "";
+      const alwaysAllowDisabledNote = showAlwaysAllow ? "" : `<div class="bash-approval-hint muted small">${esc(alwaysAllowUnavailableNote(prompt))}</div>`;
 
       actionsHTML = `
         <div class="bash-approval-actions" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" data-matched-rule-pattern="${escAttr(prompt.matched_rule_pattern || "")}">
@@ -488,10 +612,11 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
             showAlwaysAllow
               ? `<div class="bash-approval-always-row">
                   <label class="small muted" for="ba-pat-${escAttr(prompt.id)}">${exactOnly ? "Exact allow pattern:" : "Allow pattern:"}</label>
-                  <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${exactOnly ? "readonly" : ""} ${busy ? "disabled" : ""}>
+                  <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" dir="ltr" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${exactOnly ? "readonly" : ""} ${busy ? "disabled" : ""}>
                   <button type="button" class="btn ${draft.subsumeWarning ? "danger" : "ghost"} small" data-action="bash-approval-always-allow" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>${draft.subsumeWarning ? "Confirm &amp; always allow" : "Approve &amp; always allow"}</button>
                 </div>
-                ${exactOnly ? `<div class="bash-approval-hint muted small">Matched a destructive rule: exact-match pattern only.</div>` : ""}
+                <div class="bash-approval-hint muted small">${exactOnly ? "Matched a destructive rule, so the rule covers exactly this command" : "The rule covers this command"}, in any folder, not the rest of a longer script.</div>
+                <div class="bash-approval-pattern-hidden small" data-approval-pattern-hidden ${hasHiddenChars(allowPattern) ? "" : "hidden"}>${hiddenPatternNoteHTML(allowPattern, esc)}</div>
                 ${draft.subsumeWarning ? `<div class="bash-approval-subsume-warn small">${esc(draft.subsumeWarning)}</div>` : ""}`
               : alwaysAllowDisabledNote
           }
@@ -500,8 +625,12 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
     }
   } else if (decision) {
     const info = formatDecisionBadge(decision);
-    actionsHTML = info.detail ? `<div class="bash-approval-outcome small muted">${esc(info.detail)}</div>` : "";
+    actionsHTML = info.detail ? `<div class="bash-approval-outcome small muted">${visibleHTML(info.detail, esc)}</div>` : "";
   }
+
+  const command = String(prompt.command || "");
+  const lines = command.split("\n").length;
+  const cardHides = [command, prompt.cwd, prompt.description, reasonText].some(hasHiddenChars);
 
   return `<div class="msg bash-approval-card ${active ? "active" : "resolved"}" data-approval-card="${escAttr(prompt.id)}">
     <div class="bash-approval-head">
@@ -513,11 +642,13 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
       <div class="bash-approval-head-right">${expBadge}${statusPill}</div>
     </div>
     <div class="bash-approval-meta small muted">
-      <span>cwd: <code class="mono">${esc(prompt.cwd || "/workspace")}</code></span>
-      ${prompt.description ? `<span>description: ${esc(prompt.description)}</span>` : ""}
+      <span>cwd: <code class="mono approval-text" dir="ltr">${visibleHTML(prompt.cwd || "/workspace", esc)}</code></span>
+      ${prompt.description ? `<span>description: <bdi>${visibleHTML(prompt.description, esc)}</bdi></span>` : ""}
     </div>
-    <pre class="bash-approval-cmd"><code>${esc(prompt.command || "")}</code></pre>
-    ${reasonText ? `<div class="bash-approval-reason small muted">${esc(reasonText)}</div>` : ""}
+    ${cardHides ? `<div class="bash-approval-hidden-warn small" role="note">${esc(HIDDEN_CHARS_WARNING)}</div>` : ""}
+    ${commandBlockHTML(command, esc)}
+    ${lines > 10 || command.length > 700 ? `<div class="bash-approval-length small muted">The whole command is in the box: ${lines === 1 ? "1 line" : `${lines} lines`}, ${command.length} characters. Scroll to read all of it.</div>` : ""}
+    ${reasonText ? `<div class="bash-approval-reason small muted">${visibleHTML(reasonText, esc)}</div>` : ""}
     ${actionsHTML}
   </div>`;
 }
@@ -527,14 +658,41 @@ export function renderBashApprovalDecisionRowHTML(decision, opts = {}) {
   const escAttr = opts.escAttr || defaultEscAttr;
   const info = formatDecisionBadge(decision);
   const when = decision.when ? new Date(decision.when).toLocaleString() : "";
-  const cmdPreview = String(decision.command || "").replace(/\s+/g, " ").trim();
-  const shortCmd = cmdPreview.length > 100 ? cmdPreview.slice(0, 100) + "…" : cmdPreview;
+  const command = String(decision.command || "");
+  const chars = [...command.trim().replace(/[ \t]*\n[ \t]*/g, " ⏎ ")];
+  const code = (text) => `<code class="mono approval-text" dir="ltr">${visibleHTML(text, esc)}</code>`;
+  const cmdHTML =
+    chars.length > 100
+      ? `<details class="bash-approval-audit-cmd"><summary>${code(chars.slice(0, 100).join(""))}… <span class="muted">(${chars.length - 100} more characters)</span></summary>${commandBlockHTML(command, esc)}</details>`
+      : `<span class="bash-approval-audit-cmd">${code(chars.join(""))}</span>`;
+  const hides = hasHiddenChars(command) || hasHiddenChars(info.detail);
   return `<div class="msg bash-approval-audit small muted" data-approval-decision="${escAttr(decision.approval_id || "")}">
     <span class="pill ${escAttr(info.cls)}">${esc(info.label)}</span>
-    <code class="mono bash-approval-audit-cmd" title="${escAttr(decision.command || "")}">${esc(shortCmd)}</code>
-    ${info.detail ? `<span class="bash-approval-audit-detail">${esc(info.detail)}</span>` : ""}
+    ${cmdHTML}
+    ${info.detail ? `<span class="bash-approval-audit-detail approval-text" dir="ltr">${visibleHTML(info.detail, esc)}</span>` : ""}
+    ${hides ? `<span class="bash-approval-hidden-warn">${esc(HIDDEN_CHARS_WARNING)}</span>` : ""}
     ${when ? `<span class="bash-approval-audit-when">${esc(when)}</span>` : ""}
   </div>`;
+}
+
+// hiddenPatternNoteHTML shows a pattern whose input field hides something.
+export function hiddenPatternNoteHTML(pattern, esc = defaultEsc) {
+  if (!hasHiddenChars(pattern)) return "";
+  return `${esc(HIDDEN_CHARS_WARNING)} <code class="mono approval-text" dir="ltr">${visibleHTML(pattern, esc)}</code>`;
+}
+
+// renderBashApprovalRuleNoteHTML is the line below a rule that needs attention.
+export function renderBashApprovalRuleNoteHTML(rule, opts = {}) {
+  const esc = opts.esc || defaultEsc;
+  const parts = [];
+  const text = `${(rule && rule.pattern) || ""} ${(rule && rule.comment) || ""}`;
+  if (hasHiddenChars(text)) parts.push(`<div class="bash-approval-hidden-warn">${hiddenPatternNoteHTML(text, esc)}</div>`);
+  const old = retiredRuleInfo(rule);
+  if (old) {
+    const label = old.replacement.length ? "Replace with the new rules" : "Remove this rule";
+    parts.push(`<div class="pod-ba-retired"><span>${esc(old.note)}</span> <button type="button" class="btn small ghost" data-action="pod-ba-retire-rule">${label}</button></div>`);
+  }
+  return parts.join("");
 }
 
 export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
@@ -542,16 +700,18 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
   const escAttr = opts.escAttr || defaultEscAttr;
   const r = rule || { action: "ask", pattern: "", comment: "" };
   const action = String(r.action || "ask").toLowerCase() === "allow" ? "allow" : "ask";
+  const note = renderBashApprovalRuleNoteHTML(r, { esc });
   return `<div class="pod-ba-rule-row" data-ba-rule-row="${idx}">
     <select class="pod-ba-action" aria-label="Rule action">
       <option value="ask" ${action === "ask" ? "selected" : ""}>Ask</option>
       <option value="allow" ${action === "allow" ? "selected" : ""}>Allow</option>
     </select>
-    <input type="text" class="pod-ba-pattern mono" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
+    <input type="text" class="pod-ba-pattern mono" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
     <input type="text" class="pod-ba-comment" value="${escAttr(r.comment || "")}" placeholder="Optional note" maxlength="160" aria-label="Rule note">
     <button type="button" class="icon-btn pod-ba-move-up" data-action="pod-ba-move-up" title="Move rule up" aria-label="Move rule up" ${idx === 0 ? "disabled" : ""}>↑</button>
     <button type="button" class="icon-btn pod-ba-move-down" data-action="pod-ba-move-down" title="Move rule down" aria-label="Move rule down" ${idx >= total - 1 ? "disabled" : ""}>↓</button>
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
+    <div class="pod-ba-rule-note small" ${note ? "" : "hidden"}>${note}</div>
   </div>`;
 }
 
@@ -620,6 +780,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
             <button type="button" class="btn small ghost" data-action="pod-ba-add-rule" data-pod-id="${escAttr(pod.id)}">+ Add Rule</button>
           </div>
         </div>
+        <div id="pod-ba-preset-confirm" hidden></div>
         <div class="pod-ba-rules-list" id="pod-ba-rules-list">${rowsHTML}</div>
         <div class="small muted pod-fw-empty" id="pod-ba-rules-empty" ${norm.rules.length > 0 ? "hidden" : ""}>No rules configured. Human-started turns allow unmatched commands; non-human wakes ask on unmatched commands.</div>
 

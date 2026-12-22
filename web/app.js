@@ -14,6 +14,14 @@ import {
   renderBashApprovalCardHTML,
   renderBashApprovalDecisionRowHTML,
   renderBashApprovalRuleRowHTML,
+  renderBashApprovalRuleNoteHTML,
+  hiddenPatternNoteHTML,
+  retiredRuleInfo,
+  planStarterPreset,
+  renderPresetConfirmHTML,
+  visibleHTML,
+  visibleText,
+  hasHiddenChars,
   renderPodBashApprovalSectionHTML,
 } from "/bash-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
@@ -9185,6 +9193,7 @@ function renderPairedStepHeader(e) {
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
+  const showText = typeof visibleHTML === "function" ? visibleHTML : esc;
   let openBtn = "";
   if (e.toolName === "show_file" && e.path) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" data-anchor="${escAttr(e.anchor || "")}" title="Open in File Viewer">Open</button>`;
@@ -9193,7 +9202,7 @@ function renderPairedStepHeader(e) {
   } else if (e.toolName === "shader_view" && e.shaderView && podPreviewIframeAllowed()) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="shader-view-open-step" data-view="${escAttr(e.shaderView)}" title="Open the live view in a Webview tile">Open</button>`;
   }
-  return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${openBtn}${status}</div>`;
+  return `<div class="activity-step-head">#${e.index} ${showText(toolIcon(e.toolName) + " " + e.summary, esc)}${openBtn}${status}</div>`;
 }
 
 function renderPairedStepBody(e) {
@@ -9201,6 +9210,7 @@ function renderPairedStepBody(e) {
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
   if (e.kind === "commentary") return `<div class="activity-step-body commentary msg-content">${renderInterimMarkdown(e.text)}</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
+  const showText = typeof visibleHTML === "function" ? visibleHTML : esc;
   let html = "";
   if (e.argsText) {
     const inputLabel = e.toolName === "bash" || e.toolName === "monitor" ? "Copy command" : "Copy tool input";
@@ -9212,7 +9222,7 @@ function renderPairedStepBody(e) {
       callIndex: e.callIndex,
       label: inputLabel,
     });
-    html += `<div class="activity-step-subhead"><span>Args</span>${copyInputBtn}</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
+    html += `<div class="activity-step-subhead"><span>Args</span>${copyInputBtn}</div><div class="activity-step-body mono">${showText(e.argsText, esc)}</div>`;
   }
   if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
   else if (e.resultText) {
@@ -9396,7 +9406,7 @@ function renderEventMessage(m, pod) {
   const { cls, badge } = eventBadge(m, pod);
   const unavail = m.event_type === "error_notice" ? parseModelUnavailableNotice(m.content) : null;
   const rawBody = unavail ? unavail.innerMarkdown : unwrapEventContent(m.content);
-  const body = renderMarkdown(rawBody);
+  const body = renderMarkdown(m.event_type === "bash_approval_response" ? visibleText(rawBody) : rawBody); // it repeats the command
   const when = fmtShortWhen(m.created_at);
   const copyLabel = cls === "error" ? "Copy error" : "Copy notice";
   const copyBtn = String(rawBody || "").trim()
@@ -21070,11 +21080,25 @@ function syncPodBashApprovalRuleButtons(root) {
   });
 }
 
+// syncPodBashApprovalRuleNote updates the note below a rule while it is edited.
+function syncPodBashApprovalRuleNote(row) {
+  const noteEl = row ? row.querySelector(".pod-ba-rule-note") : null;
+  if (!noteEl) return;
+  const val = (sel) => (row.querySelector(sel) || {}).value || "";
+  const html = renderBashApprovalRuleNoteHTML({ action: val(".pod-ba-action"), pattern: val(".pod-ba-pattern"), comment: val(".pod-ba-comment") }, { esc });
+  noteEl.innerHTML = html;
+  noteEl.hidden = !html;
+}
+
 function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
   if (!root || !pod || isNew) return;
   const modeSel = root.querySelector("#pod-ba-mode-select");
   if (!modeSel) return;
   modeSel.addEventListener("change", () => syncPodBashApprovalModeUI(root));
+  const listEl = root.querySelector("#pod-ba-rules-list");
+  if (listEl && listEl.addEventListener) {
+    listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
+  }
   syncPodBashApprovalModeUI(root);
   syncPodBashApprovalRuleButtons(root);
 }
@@ -21155,15 +21179,67 @@ function movePodBashApprovalRuleRow(btnEl, delta, root = $("#modal-root")) {
   }
 }
 
-function loadPodBashApprovalPreset(root = $("#modal-root")) {
+function focusPodBashApprovalPresetButton(root) {
+  const btn = root.querySelector('[data-action="pod-ba-load-preset"]');
+  if (btn && typeof btn.focus === "function") btn.focus();
+}
+
+// loadPodBashApprovalPreset puts the starter rules in the editor. When that would
+// drop rules of the owner, it lists them and asks first; choice is the answer:
+// "merge", "replace" or "cancel".
+function loadPodBashApprovalPreset(root = $("#modal-root"), choice = "") {
   if (!root) return;
+  const confirmEl = root.querySelector("#pod-ba-preset-confirm");
+  const hideConfirm = () => {
+    if (!confirmEl) return;
+    confirmEl.hidden = true;
+    confirmEl.innerHTML = "";
+  };
+  if (choice === "cancel") {
+    hideConfirm();
+    focusPodBashApprovalPresetButton(root);
+    return;
+  }
   const modeSel = root.querySelector("#pod-ba-mode-select");
   if (modeSel && modeSel.value !== "rules") {
     modeSel.value = "rules";
     syncPodBashApprovalModeUI(root);
   }
-  renderPodBashApprovalRulesIntoDOM(root, STARTER_BASH_APPROVAL_RULES.map((r) => ({ ...r })));
+  const plan = planStarterPreset(collectPodBashApprovalDraftFromDOM(root).rules);
+  if (plan.removed.length && !choice && confirmEl) {
+    confirmEl.innerHTML = renderPresetConfirmHTML(plan, { esc });
+    confirmEl.hidden = false;
+    const first = confirmEl.querySelector("button:not([disabled])");
+    if (first) first.focus();
+    return;
+  }
+  hideConfirm();
+  renderPodBashApprovalRulesIntoDOM(root, choice === "merge" ? plan.merged : plan.starter);
+  if (choice) focusPodBashApprovalPresetButton(root);
   toast("Loaded starter example rules (save Pod settings to apply)", "ok");
+}
+
+// retirePodBashApprovalRule removes an outdated rule, or puts its successors in
+// its place when they are not in the list yet.
+function retirePodBashApprovalRule(btnEl, root = $("#modal-root")) {
+  const row = btnEl && btnEl.closest ? btnEl.closest(".pod-ba-rule-row") : null;
+  if (!row || !root) return;
+  const idx = parseInt(row.dataset.baRuleRow || "-1", 10);
+  const { rules } = collectPodBashApprovalDraftFromDOM(root);
+  const old = retiredRuleInfo(rules[idx]);
+  if (!old) return;
+  const others = rules.filter((_, i) => i !== idx);
+  const fresh = old.replacement.filter((n) => !others.some((r) => r.action === n.action && r.pattern.trim() === n.pattern));
+  if (others.length + fresh.length > MAX_BASH_APPROVAL_RULES) {
+    toast(`Maximum ${MAX_BASH_APPROVAL_RULES} rules reached.`, "error");
+    return;
+  }
+  rules.splice(idx, 1, ...fresh);
+  renderPodBashApprovalRulesIntoDOM(root, rules);
+  const rows = root.querySelectorAll("#pod-ba-rules-list .pod-ba-rule-row");
+  const near = rows[Math.min(idx, rows.length - 1)];
+  const target = near ? near.querySelector('[data-action="pod-ba-retire-rule"]') || near.querySelector(".pod-ba-remove") : root.querySelector('[data-action="pod-ba-add-rule"]');
+  if (target && typeof target.focus === "function") target.focus();
 }
 
 async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
@@ -21199,13 +21275,13 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
       ? `<ul class="pod-ba-test-evals">${dec.evaluations
           .map(
             (ev) =>
-              `<li><code class="mono">${esc(ev.command && ev.command.raw ? ev.command.raw : "")}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${esc(ev.reason || "")})</span></li>`
+              `<li><code class="mono approval-text" dir="ltr">${visibleHTML(ev.command && ev.command.raw ? ev.command.raw : "", esc)}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${visibleHTML(ev.reason || "", esc)})</span></li>`
           )
           .join("")}</ul>`
       : "";
     if (resEl) {
       resEl.hidden = false;
-      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${esc(dec.reason || "")}</span></div>${evalRows}`;
+      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${visibleHTML(dec.reason || "", esc)}</span></div>${evalRows}`;
     }
   } catch (err) {
     if (resEl) {
@@ -21274,7 +21350,9 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
       const pod = findPodForBot(botId);
       if (pod) pod.bash_approval_policy = resp.policy;
     }
-    toast(decision === "approve" ? (alwaysAllow ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
+    const ruleAdded = Boolean(alwaysAllow && resp && resp.policy);
+    if (alwaysAllow && !ruleAdded) toast("Approved once. No rule was added, because the Pod's rules changed.", "warn");
+    else toast(decision === "approve" ? (ruleAdded ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
     dropPendingBashApproval(botId, approvalId);
     renderBotTimelineEverywhere(botId);
     restoreBashApprovalFocus(botId, approvalId, focusedControl);
@@ -42083,6 +42161,14 @@ document.addEventListener("click", (e) => {
     case "pod-ba-load-preset":
       loadPodBashApprovalPreset($("#modal-root"));
       break;
+    case "pod-ba-preset-merge":
+    case "pod-ba-preset-replace":
+    case "pod-ba-preset-cancel":
+      loadPodBashApprovalPreset($("#modal-root"), el.dataset.action.replace("pod-ba-preset-", ""));
+      break;
+    case "pod-ba-retire-rule":
+      retirePodBashApprovalRule(el, $("#modal-root"));
+      break;
     case "pod-ba-test":
       void testPodBashApprovalCommand(el.dataset.podId, $("#modal-root"));
       break;
@@ -42554,6 +42640,11 @@ document.addEventListener("input", (e) => {
   const patInp = e.target && e.target.closest ? e.target.closest("[data-approval-pattern-input]") : null;
   if (patInp) {
     const aid = patInp.dataset.approvalPatternInput;
+    const hiddenEl = patInp.closest(".bash-approval-actions")?.querySelector("[data-approval-pattern-hidden]");
+    if (hiddenEl) {
+      hiddenEl.innerHTML = hiddenPatternNoteHTML(patInp.value, esc);
+      hiddenEl.hidden = !hasHiddenChars(patInp.value);
+    }
     const prev = aid ? state.bashApprovalDrafts.get(aid) : null;
     if (prev && (prev.subsumeWarning || prev.confirmedSubsumePattern)) {
       state.bashApprovalDrafts.set(aid, {

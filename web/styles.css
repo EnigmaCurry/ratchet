@@ -8048,6 +8048,22 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   word-break: break-word;
   font-size: 12.5px;
 }
+/* Text to approve: left to right in the order bash reads it, whatever script. */
+.approval-text {
+  direction: ltr;
+  unicode-bidi: isolate-override;
+}
+.hidden-char {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.3);
+  color: var(--warn, #fbbf24);
+  font-weight: 600;
+}
+.bash-approval-hidden-warn,
+.bash-approval-pattern-hidden {
+  color: var(--warn, #fbbf24);
+}
 .bash-approval-actions {
   display: flex;
   flex-direction: column;
@@ -8087,10 +8103,27 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   border-left: 2px solid var(--border);
 }
 .bash-approval-audit-cmd {
-  max-width: 420px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.bash-approval-audit-cmd summary {
+  cursor: pointer;
+}
+.pod-ba-rule-note {
+  grid-column: 1 / -1;
+}
+.pod-ba-preset-confirm {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.08);
+}
+.pod-ba-preset-confirm ul {
+  margin: 6px 0;
+  padding-left: 18px;
+  max-height: 200px;
+  overflow: auto;
 }
 .pod-ba-top-row {
   display: flex;
