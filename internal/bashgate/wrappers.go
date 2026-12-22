@@ -286,7 +286,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 			return
 		}
 		if subcommandInterpreters[prog] && !strings.ContainsAny(words[1].text, "./") {
-			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./%s", prog, words[1].text, words[1].text))
+			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./ in front", prog, words[1].text))
 			return
 		}
 		p.recordExecutedCommand(words, hasSlash, true)
