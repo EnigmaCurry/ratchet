@@ -304,29 +304,52 @@ func (e *Engine) requesterFromEvent(ctx context.Context, pod model.Pod, bot mode
 
 // resolveRequesterName returns the live send_bot_message address for a task's
 // recorded peer requester ("<bot>" same-pod, "<pod_slug>/<bot>" cross-pod), or
-// "" if no requester is recorded or the requester no longer exists.
-func (e *Engine) resolveRequesterName(ctx context.Context, currentPod model.Pod, reqBotID, reqPodID string) string {
+// "" if no requester is recorded, the requester is deleted/archived, its pod
+// cannot be loaded, or parentBot is not permitted to reply to it under the
+// same cross-pod access rule enforced by send_bot_message.
+func (e *Engine) resolveRequesterName(ctx context.Context, currentPod model.Pod, parentBot model.Bot, reqBotID, reqPodID, reqChainID string) string {
 	if reqBotID == "" || e.deps.Store == nil {
 		return ""
 	}
 	reqBot, err := e.deps.Store.GetBot(ctx, reqBotID)
-	if err != nil {
+	if err != nil || reqBot.Archived {
 		return ""
 	}
-	name := reqBot.Name
 	if reqBot.IsTask() {
-		name = e.WorkspaceBotName(ctx, reqBot)
+		if reqBot.ParentBotID == "" {
+			return ""
+		}
+		reqBot, err = e.deps.Store.GetBot(ctx, reqBot.ParentBotID)
+		if err != nil || reqBot.Archived {
+			return ""
+		}
 	}
 	podID := reqBot.PodID
 	if podID == "" {
 		podID = reqPodID
 	}
-	if podID != "" && podID != currentPod.ID {
-		if reqPod, perr := e.deps.Store.GetPod(ctx, podID); perr == nil && strings.TrimSpace(reqPod.Slug) != "" {
-			return reqPod.Slug + "/" + name
-		}
+	if podID == "" {
+		return ""
 	}
-	return name
+	if podID == currentPod.ID {
+		return reqBot.Name
+	}
+	reqPod, err := e.deps.Store.GetPod(ctx, podID)
+	if err != nil || strings.TrimSpace(reqPod.Slug) == "" {
+		return ""
+	}
+	replyTC := toolCtx{
+		engine:  e,
+		ctx:     ctx,
+		pod:     currentPod,
+		bot:     parentBot,
+		chainID: reqChainID,
+	}
+	allowed, _ := e.crossPodAllowed(replyTC, reqPod, reqBot)
+	if !allowed {
+		return ""
+	}
+	return reqPod.Slug + "/" + reqBot.Name
 }
 
 // appendTaskEvent persists a structured task_event message on bot's thread and
@@ -587,15 +610,21 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
+	wakeChainID := ""
 	if notifyParent {
 		payload.Action = model.TaskActionCompleted
 		payload.Summary = summary
 		payload.Output = output
 		payload.Facts = facts
 		if task.TaskRequesterBotID != "" {
-			payload.RequesterBotID = task.TaskRequesterBotID
-			payload.RequesterName = e.resolveRequesterName(ctx, pod, task.TaskRequesterBotID, task.TaskRequesterPodID)
-			payload.RequesterTaskID = task.TaskRequesterTaskID
+			if reqName := e.resolveRequesterName(ctx, pod, parent, task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID); reqName != "" {
+				payload.RequesterBotID = task.TaskRequesterBotID
+				payload.RequesterName = reqName
+				payload.RequesterTaskID = task.TaskRequesterTaskID
+				wakeChainID = task.TaskRequesterChainID
+			} else {
+				payload.RequesterUnreachable = true
+			}
 		}
 	}
 	// Persist the task_event on the task's own thread.
@@ -603,9 +632,9 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 
 	if notifyParent {
 		// Wake the parent by delivering the SAME task_event on the requester's
-		// original chain when peer-requested (or a fresh chain for user tasks)
-		// at hop 1, so the parent evaluates the deliverable or relays it back.
-		wakeChainID := task.TaskRequesterChainID
+		// original chain when peer-requested and reachable (or a fresh chain
+		// otherwise) at hop 1, so the parent evaluates the deliverable or
+		// relays it back.
 		if wakeChainID == "" {
 			wakeChainID = newChainID()
 		}
@@ -819,7 +848,7 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 		return "", err
 	}
 	if tc.requester.botID != "" {
-		reqName := e.resolveRequesterName(tc.ctx, tc.pod, tc.requester.botID, tc.requester.podID)
+		reqName := e.resolveRequesterName(tc.ctx, tc.pod, tc.bot, tc.requester.botID, tc.requester.podID, tc.requester.chainID)
 		if reqName != "" {
 			if mode == model.TaskModeOpenEnded {
 				return fmt.Sprintf("Task created: id=%s title=%q mode=%s (requested by %s)\nThis is an open-ended task: it opens as its own chat tile and stays open until the user closes it (it will not auto-close or report back on its own). Inform %q via send_bot_message that you started %q as an open-ended task where the user can continue, then end your turn.", task.ID, displayTaskTitle(task), mode, reqName, reqName, displayTaskTitle(task)), nil
@@ -964,21 +993,26 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
+	wakeChainID := ""
 	if fresh.TaskRequesterBotID != "" {
-		payload.RequesterBotID = fresh.TaskRequesterBotID
-		payload.RequesterName = e.resolveRequesterName(tc.ctx, tc.pod, fresh.TaskRequesterBotID, fresh.TaskRequesterPodID)
-		payload.RequesterTaskID = fresh.TaskRequesterTaskID
+		if reqName := e.resolveRequesterName(tc.ctx, tc.pod, parent, fresh.TaskRequesterBotID, fresh.TaskRequesterPodID, fresh.TaskRequesterChainID); reqName != "" {
+			payload.RequesterBotID = fresh.TaskRequesterBotID
+			payload.RequesterName = reqName
+			payload.RequesterTaskID = fresh.TaskRequesterTaskID
+			wakeChainID = fresh.TaskRequesterChainID
+		} else {
+			payload.RequesterUnreachable = true
+		}
 	}
 	// Persist the completion task_event on the task's own thread (Slice 5's
 	// bottom summary card reads it here).
 	e.appendTaskEvent(tc.ctx, tc.pod, tc.bot, payload)
 
 	// Wake the parent by delivering the SAME task_event carrying hop+1 forward.
-	// When this task was started on behalf of a peer bot, preserve the peer's
-	// original chain so cross-pod replyAllowed and task_chains routing hold
-	// when the parent relays the outcome back. Otherwise use a fresh chain so
-	// user-started work stays isolated from unrelated peer threads.
-	wakeChainID := fresh.TaskRequesterChainID
+	// When this task was started on behalf of a reachable peer bot, preserve
+	// the peer's original chain so cross-pod replyAllowed and task_chains
+	// routing hold when the parent relays the outcome back. Otherwise use a
+	// fresh chain so user-started or unreachable-peer work stays isolated.
 	if wakeChainID == "" {
 		wakeChainID = newChainID()
 	}

@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -940,5 +941,462 @@ func TestMaybeCompactUsesPreparedMessages(t *testing.T) {
 	}
 	if !strings.Contains(checked[0].Content, "Task Brief handed off by") {
 		t.Fatalf("CompactionCheck did not receive reframed open-ended brief: %s", checked[0].Content)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 10. Regression (Defect 1a): mid-turn EventUserMessage clears peer requester.
+// ---------------------------------------------------------------------------
+
+func TestMidTurnUserMessageClearsPeerRequester(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	worker := env.addBot("bot-worker", pod.ID, "worker")
+
+	firstToolStarted := make(chan struct{})
+	userInjected := make(chan struct{})
+	var workerCompletionPrompt string
+	var mu sync.Mutex
+	var step atomic.Int32
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		switch req.Model {
+		case admin.Model:
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Pinged worker."}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "a1",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"worker","message":"Just checking status."}`,
+					},
+				}},
+			}, true
+
+		case worker.Model:
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "t1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"Installed jq","output":"jq 1.7 installed for user"}`,
+						},
+					}},
+				}, true
+			}
+			if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+				mu.Lock()
+				workerCompletionPrompt = last
+				mu.Unlock()
+				return model.ChatResponse{Content: "Done."}, true
+			}
+			n := step.Add(1)
+			if n == 1 {
+				close(firstToolStarted)
+				<-userInjected
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "list_tasks",
+							Arguments: `{}`,
+						},
+					}},
+				}, true
+			}
+			if n == 2 {
+				if !strings.Contains(last, "Install jq for me") {
+					return model.ChatResponse{Content: "unexpected prompt: " + last}, true
+				}
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w2",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "start_task",
+							Arguments: `{"title":"Install jq","description":"Install jq for the human user","mode":"one_off"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{Content: "Started jq install for user."}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, admin.ID, "Ping worker", ""); err != nil {
+		t.Fatalf("SendUserMessage admin: %v", err)
+	}
+	<-firstToolStarted
+	if _, err := env.engine.SendUserMessage(ctx, worker.ID, "Install jq for me", ""); err != nil {
+		t.Fatalf("SendUserMessage worker: %v", err)
+	}
+	close(userInjected)
+
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return workerCompletionPrompt != ""
+	}, "worker receives completion of user-requested jq task")
+
+	tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	if tasks[0].TaskRequesterBotID != "" || tasks[0].TaskRequesterChainID != "" || tasks[0].TaskRequesterPodID != "" {
+		t.Fatalf("user task after mid-turn EventUserMessage inherited peer requester: bot=%q pod=%q chain=%q",
+			tasks[0].TaskRequesterBotID, tasks[0].TaskRequesterPodID, tasks[0].TaskRequesterChainID)
+	}
+	mu.Lock()
+	prompt := workerCompletionPrompt
+	mu.Unlock()
+	if !strings.Contains(prompt, "do NOT repeat, quote, or copy-paste the task's deliverable verbatim") || strings.Contains(prompt, "send_bot_message") {
+		t.Fatalf("user task completion prompt should use user wording, got: %s", prompt)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 11. Regression (Defect 1b): human user turn is not hijacked by coalesced or
+//     mid-turn peer events, and user-requested task events clear peer requester.
+// ---------------------------------------------------------------------------
+
+func TestUserTurnNotHijackedByPeerEvent(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	worker := env.addBot("bot-worker", pod.ID, "worker")
+
+	firstToolStarted := make(chan struct{})
+	peerInjected := make(chan struct{})
+	var step atomic.Int32
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		if req.Model == worker.Model {
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "t1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"User job done","output":"private user result"}`,
+						},
+					}},
+				}, true
+			}
+			n := step.Add(1)
+			if n == 1 {
+				close(firstToolStarted)
+				<-peerInjected
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "list_tasks",
+							Arguments: `{}`,
+						},
+					}},
+				}, true
+			}
+			if n == 2 {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w2",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "start_task",
+							Arguments: `{"title":"Private user job","description":"Do private user job","mode":"one_off"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{Content: "Done."}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, worker.ID, "Do my private user job", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	<-firstToolStarted
+	if _, _, err := env.engine.deliver(ctx, pod, worker, deliverSpec{
+		eventType:     model.EventBotMessage,
+		content:       "Hey worker, FYI",
+		sender:        admin.Name,
+		senderBotID:   admin.ID,
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      1,
+		chainID:       "admin-fyi-chain",
+	}); err != nil {
+		t.Fatalf("deliver peer msg: %v", err)
+	}
+	close(peerInjected)
+
+	waitFor(t, func() bool {
+		tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+		return len(tasks) == 1 && tasks[0].TaskStatus == model.TaskStatusClosed
+	}, "user task completes")
+
+	tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+	if tasks[0].TaskRequesterBotID != "" || tasks[0].TaskRequesterChainID != "" {
+		t.Fatalf("human user turn was hijacked by mid-turn peer event: bot=%q chain=%q",
+			tasks[0].TaskRequesterBotID, tasks[0].TaskRequesterChainID)
+	}
+
+	// Also verify turnEventContext rules directly for preDrained coalescing and
+	// user-requested task events vs unbroken peer task chains.
+	peerEv := &model.MailboxEvent{
+		EventType: model.EventBotMessage,
+		ChainID:   "c-admin",
+		HopCount:  1,
+		Payload:   mustMarshalInbox(inboxPayload{Sender: admin.Name, SenderBotID: admin.ID, SenderPodID: pod.ID}),
+	}
+	userEv := &model.MailboxEvent{
+		EventType: model.EventUserMessage,
+		ChainID:   "c-user",
+		HopCount:  0,
+	}
+	userTaskPayload, _ := json.Marshal(model.TaskEventPayload{TaskID: "ut-1", Action: model.TaskActionCompleted})
+	userTaskEv := &model.MailboxEvent{
+		EventType: model.EventTaskEvent,
+		ChainID:   "c-ut",
+		HopCount:  1,
+		Payload:   mustMarshalInbox(inboxPayload{Content: string(userTaskPayload)}),
+	}
+	peerTaskPayload, _ := json.Marshal(model.TaskEventPayload{TaskID: "pt-1", Action: model.TaskActionCompleted, RequesterBotID: admin.ID, RequesterName: admin.Name})
+	peerTaskEv := &model.MailboxEvent{
+		EventType: model.EventTaskEvent,
+		ChainID:   "c-admin",
+		HopCount:  3,
+		Payload:   mustMarshalInbox(inboxPayload{Content: string(peerTaskPayload)}),
+	}
+
+	// (a) User + coalesced peer -> user wins.
+	var st1 turnEventContext
+	env.engine.applyTurnEvent(ctx, pod, worker, userEv, &st1)
+	env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st1)
+	if st1.requester.botID != "" || st1.chainID != "c-user" || st1.hop != 0 {
+		t.Fatalf("user+peer coalesced should stay user-owned: %+v", st1)
+	}
+
+	// (b) Peer + coalesced user -> user wins and clears peer requester.
+	var st2 turnEventContext
+	env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st2)
+	env.engine.applyTurnEvent(ctx, pod, worker, userEv, &st2)
+	if st2.requester.botID != "" || st2.chainID != "c-user" || st2.hop != 0 {
+		t.Fatalf("peer+user coalesced should clear peer requester: %+v", st2)
+	}
+
+	// (c) Peer + user-requested task event -> clears peer requester.
+	var st3 turnEventContext
+	env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st3)
+	env.engine.applyTurnEvent(ctx, pod, worker, userTaskEv, &st3)
+	if st3.requester.botID != "" || st3.chainID != "c-ut" {
+		t.Fatalf("peer+userTaskEvent should clear peer requester: %+v", st3)
+	}
+
+	// (d) Unbroken peer -> same-requester task event -> preserves requester and advances hop.
+	var st4 turnEventContext
+	env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st4)
+	env.engine.applyTurnEvent(ctx, pod, worker, peerTaskEv, &st4)
+	if st4.requester.botID != admin.ID || st4.chainID != "c-admin" || st4.hop != 3 {
+		t.Fatalf("unbroken peer task chain should preserve requester and hop=3: %+v", st4)
+	}
+}
+
+func mustMarshalInbox(p inboxPayload) json.RawMessage {
+	b, _ := json.Marshal(p)
+	return b
+}
+
+// ---------------------------------------------------------------------------
+// 12. Regression (Defect 3b + Nit 1): resolveRequesterName enforces cross-pod
+//     access control, refuses missing pods, and treats archived/deleted/denied
+//     requesters as unreachable (cleared IDs + fresh wake chain + fallback note).
+// ---------------------------------------------------------------------------
+
+func TestResolveRequesterNameAccessControlAndUnreachableFallback(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	victimPod := env.addPod("pod-victim", "alice-secret-pod")
+	victimPod.PrivilegedActive = true
+	victimPod.OwnerUserID = "user-alice"
+	env.setPod(victimPod)
+	victimBot := env.addBot("bot-victim", victimPod.ID, "payroll-bot")
+
+	bobPod := env.addPod("pod-bob", "bob-pod")
+	bobPod.AllowPrivilegedMessages = true
+	bobPod.OwnerUserID = "user-bob"
+	env.setPod(bobPod)
+	bobWorker := env.addBot("bot-bob-worker", bobPod.ID, "worker")
+
+	// (i) Cross-tenant lookup MUST return "" (no metadata leak).
+	if got := env.engine.resolveRequesterName(ctx, bobPod, bobWorker, victimBot.ID, victimPod.ID, "c-any"); got != "" {
+		t.Fatalf("cross-tenant resolveRequesterName leaked %q", got)
+	}
+
+	// (ii) Cross-pod bot whose pod is missing MUST return "" (never bare name).
+	orphanBot := env.addBot("bot-orphan", "pod-deleted-999", "admin")
+	if got := env.engine.resolveRequesterName(ctx, bobPod, bobWorker, orphanBot.ID, "pod-deleted-999", "c-any"); got != "" {
+		t.Fatalf("missing-pod resolveRequesterName fell back to %q, want empty", got)
+	}
+
+	// (iii) Same-tenant cross-pod without an authorized chain MUST return "".
+	opsPod := env.addPod("pod-ops", "ops")
+	opsPod.PrivilegedActive = true
+	opsPod.OwnerUserID = "user-bob"
+	env.setPod(opsPod)
+	opsAdmin := env.addBot("bot-ops-admin", opsPod.ID, "opsadmin")
+	if got := env.engine.resolveRequesterName(ctx, bobPod, bobWorker, opsAdmin.ID, opsPod.ID, "c-unauth"); got != "" {
+		t.Fatalf("unauthorized cross-pod resolveRequesterName returned %q, want empty", got)
+	}
+	// Seed authorized inbound bot_message on "c-auth" -> now resolves to "ops/opsadmin".
+	if _, err := env.store.AppendMessage(ctx, model.Message{
+		BotID:         bobWorker.ID,
+		PodID:         bobPod.ID,
+		Role:          "user",
+		EventType:     model.EventBotMessage,
+		Sender:        opsAdmin.Name,
+		SenderPodID:   opsPod.ID,
+		SenderPodSlug: opsPod.Slug,
+		ChainID:       "c-auth",
+		HopCount:      1,
+		Content:       "authorized request",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.engine.resolveRequesterName(ctx, bobPod, bobWorker, opsAdmin.ID, opsPod.ID, "c-auth"); got != "ops/opsadmin" {
+		t.Fatalf("authorized cross-pod resolveRequesterName = %q, want ops/opsadmin", got)
+	}
+	// Revoking AllowPrivilegedMessages makes resolveRequesterName fail closed ("").
+	bobPod.AllowPrivilegedMessages = false
+	env.setPod(bobPod)
+	if got := env.engine.resolveRequesterName(ctx, bobPod, bobWorker, opsAdmin.ID, opsPod.ID, "c-auth"); got != "" {
+		t.Fatalf("revoked cross-pod resolveRequesterName = %q, want empty", got)
+	}
+
+	// (iv) Archived same-pod requester: resolveRequesterName returns "", and
+	// complete_task clears payload.RequesterBotID, uses a fresh wake chain, and
+	// appends the unreachable note on the user-requested fallback wording.
+	archivedPeer := env.addBot("bot-archived-peer", bobPod.ID, "old-peer")
+	archivedPeer.Archived = true
+	if _, err := env.store.UpdateBot(ctx, archivedPeer); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.engine.resolveRequesterName(ctx, bobPod, bobWorker, archivedPeer.ID, bobPod.ID, "c-old"); got != "" {
+		t.Fatalf("archived requester resolveRequesterName = %q, want empty", got)
+	}
+
+	var mu sync.Mutex
+	var completionPrompt string
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		if req.Model == bobWorker.Model && !isTaskPrompt(req) {
+			mu.Lock()
+			completionPrompt = lastMessageContent(req)
+			mu.Unlock()
+		}
+		return model.ChatResponse{Content: "Acknowledged."}, true
+	}
+
+	task, err := env.store.CreateTask(ctx, model.Bot{
+		ParentBotID:          bobWorker.ID,
+		TaskTitle:            "Archived requester job",
+		TaskOrigin:           model.TaskOriginBot,
+		TaskMode:             model.TaskModeOneOff,
+		TaskRequesterBotID:   archivedPeer.ID,
+		TaskRequesterPodID:   bobPod.ID,
+		TaskRequesterChainID: "c-dead-requester",
+		TaskRequesterHop:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff := env.engine.effectiveBot(ctx, task)
+	if _, err := env.engine.toolCompleteTask(&toolCtx{
+		engine:  env.engine,
+		ctx:     ctx,
+		pod:     bobPod,
+		bot:     eff,
+		chainID: "c-task",
+		hop:     2,
+	}, map[string]any{"summary": "Finished job", "output": "result"}); err != nil {
+		t.Fatalf("toolCompleteTask: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return completionPrompt != ""
+	}, "parent woken with unreachable-requester completion")
+
+	parentMsgs, _ := env.store.ListMessages(ctx, bobWorker.ID, 0, 0)
+	var wakeMsg *model.Message
+	for i := range parentMsgs {
+		if parentMsgs[i].EventType == model.EventTaskEvent {
+			wakeMsg = &parentMsgs[i]
+		}
+	}
+	if wakeMsg == nil {
+		t.Fatalf("expected completion task_event on parent")
+	}
+	if wakeMsg.ChainID == "c-dead-requester" {
+		t.Fatalf("unreachable requester wake reused dead chain %q, want fresh chain", wakeMsg.ChainID)
+	}
+	var payload model.TaskEventPayload
+	if err := json.Unmarshal([]byte(wakeMsg.Content), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.RequesterBotID != "" || payload.RequesterName != "" || payload.RequesterTaskID != "" || !payload.RequesterUnreachable {
+		t.Fatalf("unexpected unreachable requester payload: %+v", payload)
+	}
+	mu.Lock()
+	gotPrompt := completionPrompt
+	mu.Unlock()
+	if !strings.Contains(gotPrompt, "do NOT repeat, quote, or copy-paste the task's deliverable verbatim") {
+		t.Fatalf("unreachable requester prompt did not fall back to user wording: %s", gotPrompt)
+	}
+	if !strings.Contains(gotPrompt, "requesting peer bot is no longer reachable") {
+		t.Fatalf("unreachable requester prompt missing unreachable note: %s", gotPrompt)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 13. Regression (Nit 2): fakeStore.ResumePausedMailbox resets HopCount to 0.
+// ---------------------------------------------------------------------------
+
+func TestFakeStoreResumePausedMailboxResetsHopCount(t *testing.T) {
+	st := newFakeStore()
+	ctx := context.Background()
+	_, err := st.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     "bot-1",
+		PodID:     "pod-1",
+		EventType: model.EventBotMessage,
+		ChainID:   "c1",
+		HopCount:  5,
+		Status:    model.MailboxPausedHopLimit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.ResumePausedMailbox(ctx, "bot-1")
+	if err != nil || n != 1 {
+		t.Fatalf("ResumePausedMailbox = (%d, %v), want (1, nil)", n, err)
+	}
+	ev, err := st.ClaimNextMailbox(ctx, "bot-1")
+	if err != nil || ev == nil {
+		t.Fatalf("ClaimNextMailbox = (%+v, %v)", ev, err)
+	}
+	if ev.HopCount != 0 {
+		t.Fatalf("resumed HopCount = %d, want 0", ev.HopCount)
 	}
 }

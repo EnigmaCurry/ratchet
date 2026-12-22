@@ -602,7 +602,7 @@ func TestMaxBotHopsLoopBreakerAndResume(t *testing.T) {
 	waitFor(t, func() bool {
 		msgs, _ := env.store.ListMessages(ctx, b.ID, 0, 0)
 		for _, m := range msgs {
-			if m.EventType == model.EventBotMessage && m.HopCount == 3 {
+			if m.EventType == model.EventBotMessage && m.HopCount == 0 && strings.Contains(m.Content, "loop forever") {
 				return true
 			}
 		}

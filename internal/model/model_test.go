@@ -68,4 +68,22 @@ func TestTaskEventPayloadFormatForPrompt(t *testing.T) {
 	if !strings.Contains(gotTaskPeer, `reply_to_task="admin-task-9"`) {
 		t.Fatalf("task-initiated peer completion prompt missing reply_to_task hint: %s", gotTaskPeer)
 	}
+
+	unreachablePayload := TaskEventPayload{
+		TaskID:               "task-3",
+		TaskTitle:            "Archived requester job",
+		Action:               TaskActionCompleted,
+		Summary:              "Finished",
+		RequesterUnreachable: true,
+	}
+	gotUnreachable := unreachablePayload.FormatForPrompt()
+	if !strings.Contains(gotUnreachable, "do NOT repeat, quote, or copy-paste the task's deliverable verbatim") {
+		t.Fatalf("unreachable requester prompt must fall back to user-requested wording: %s", gotUnreachable)
+	}
+	if !strings.Contains(gotUnreachable, "requesting peer bot is no longer reachable") {
+		t.Fatalf("unreachable requester prompt missing unreachable note: %s", gotUnreachable)
+	}
+	if strings.Contains(gotUnreachable, "send_bot_message") {
+		t.Fatalf("unreachable requester prompt must not instruct send_bot_message: %s", gotUnreachable)
+	}
 }

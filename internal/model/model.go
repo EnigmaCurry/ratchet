@@ -815,9 +815,10 @@ type TaskEventPayload struct {
 	Summary         string   `json:"summary,omitempty"`
 	Output          string   `json:"output,omitempty"`
 	Facts           string   `json:"facts,omitempty"`
-	RequesterBotID  string   `json:"requester_bot_id,omitempty"`
-	RequesterName   string   `json:"requester_name,omitempty"`
-	RequesterTaskID string   `json:"requester_task_id,omitempty"`
+	RequesterBotID       string   `json:"requester_bot_id,omitempty"`
+	RequesterName        string   `json:"requester_name,omitempty"`
+	RequesterTaskID      string   `json:"requester_task_id,omitempty"`
+	RequesterUnreachable bool     `json:"requester_unreachable,omitempty"`
 	CancelledTimers []string `json:"cancelled_timers,omitempty"`
 	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
 }
@@ -870,6 +871,9 @@ func (p TaskEventPayload) FormatForPrompt() string {
 			}
 		} else {
 			fmt.Fprintf(&b, "\n[This task just completed. The user already sees this task's completion card (summary, output, and facts) directly above in this thread, so do NOT repeat, quote, or copy-paste the task's deliverable verbatim. Instead, briefly acknowledge, evaluate, or comment on it, consolidate any durable facts into MEMORY.md if warranted, or call send_to_task(task_id=%q) if revisions are needed. Never invent or replace the task's work, and if the output above looks truncated or you need the full transcript, call read_task(task_id=%q).]", p.TaskID, p.TaskID)
+			if p.RequesterUnreachable {
+				b.WriteString("\nNote: the requesting peer bot is no longer reachable, so do not attempt to reply to it.")
+			}
 		}
 	}
 	return b.String()

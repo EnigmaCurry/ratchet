@@ -284,21 +284,18 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 
 	// Track the active chain, hop count, and peer requester for tools run in
-	// this turn. A task started while handling a peer bot's message (or while
-	// handling a peer-requested task's completion) records that requester so
-	// its completion wakes this bot on the original chain and prompts a relay.
-	activeChainID := ev.ChainID
-	activeHop := ev.HopCount
-	activeRequester := e.requesterFromEvent(ctx, pod, bot, ev)
-	for i := range preDrained {
-		if req := e.requesterFromEvent(ctx, pod, bot, &preDrained[i]); req.botID != "" && activeRequester.botID == "" {
-			activeRequester = req
-			if preDrained[i].ChainID != "" {
-				activeChainID = preDrained[i].ChainID
-			}
-			if preDrained[i].HopCount > activeHop {
-				activeHop = preDrained[i].HopCount
-			}
+	// this turn. Requester correlation belongs to the triggering event: a
+	// human user message (or user-requested task event / non-peer event) clears
+	// any peer requester and wins over peer inputs in a mixed turn, so a user's
+	// work is never misdirected to a peer bot.
+	turnEv := turnEventContext{
+		chainID: ev.ChainID,
+		hop:     ev.HopCount,
+	}
+	if !bot.IsTask() {
+		e.applyTurnEvent(ctx, pod, bot, ev, &turnEv)
+		for i := range preDrained {
+			e.applyTurnEvent(ctx, pod, bot, &preDrained[i], &turnEv)
 		}
 	}
 
@@ -809,9 +806,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			ctx:           turnCtx,
 			pod:           pod,
 			bot:           bot,
-			chainID:       activeChainID,
-			hop:           activeHop,
-			requester:     activeRequester,
+			chainID:       turnEv.chainID,
+			hop:           turnEv.hop,
+			requester:     turnEv.requester,
 			assistantText: resp.Content,
 			pendingMedia:  turnMedia,
 			mediaSynced:   &mediaSynced,
@@ -844,8 +841,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				PodID:      pod.ID,
 				Role:       "tool",
 				EventType:  eventType,
-				ChainID:    activeChainID,
-				HopCount:   activeHop,
+				ChainID:    turnEv.chainID,
+				HopCount:   turnEv.hop,
 				Content:    result,
 				ToolCallID: call.ID,
 				CreatedAt:  time.Now().UTC(),
@@ -933,14 +930,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				turnMedia = append(turnMedia, extraMedia...)
 				mediaSynced = false
 			}
-			if req := e.requesterFromEvent(ctx, pod, bot, &mev); req.botID != "" && (mev.EventType == model.EventTaskEvent || activeRequester.botID == "") {
-				activeRequester = req
-				if mev.ChainID != "" {
-					activeChainID = mev.ChainID
-				}
-				if mev.HopCount > activeHop {
-					activeHop = mev.HopCount
-				}
+			if !bot.IsTask() {
+				e.applyTurnEvent(ctx, pod, bot, &mev, &turnEv)
 			}
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxDone)
 		}
@@ -1663,6 +1654,44 @@ type taskRequester struct {
 	chainID string
 	hop     int
 	taskID  string
+}
+
+// turnEventContext tracks the triggering event's chain, hop count, and peer
+// requester across coalesced and mid-turn mailbox arrivals on a main bot turn.
+type turnEventContext struct {
+	chainID      string
+	hop          int
+	requester    taskRequester
+	hasUserInput bool
+}
+
+// applyTurnEvent updates state for an inbound event entering a main-bot turn.
+// Any human/non-peer event clears the active peer requester and pins the turn
+// to user-owned so a mixed turn never misdirects user work to a peer bot.
+// Peer events update state only when no user/non-peer input is in the turn;
+// hop count advances monotonically along an unbroken chain for the same peer.
+func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, state *turnEventContext) {
+	if ev == nil {
+		return
+	}
+	req := e.requesterFromEvent(ctx, pod, bot, ev)
+	if req.botID == "" {
+		state.hasUserInput = true
+		state.requester = taskRequester{}
+		state.chainID = ev.ChainID
+		state.hop = ev.HopCount
+		return
+	}
+	if state.hasUserInput {
+		return
+	}
+	nextHop := ev.HopCount
+	if state.requester.botID == req.botID && state.chainID == ev.ChainID && state.hop > nextHop {
+		nextHop = state.hop
+	}
+	state.requester = req
+	state.chainID = ev.ChainID
+	state.hop = nextHop
 }
 
 // toolCtx is the per-turn context handed to tool implementations.

@@ -591,6 +591,7 @@ func (s *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int,
 	for _, ev := range s.mailbox[botID] {
 		if ev.Status == model.MailboxPausedHopLimit {
 			ev.Status = model.MailboxPending
+			ev.HopCount = 0
 			n++
 		}
 	}
