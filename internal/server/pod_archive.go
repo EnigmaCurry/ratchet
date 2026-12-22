@@ -478,10 +478,17 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 	}
 
-	// 4. Pre-allocate restored task IDs and fresh task-chain IDs so persisted
-	// task_event message payloads, message chain_ids and task_chains can be
-	// remapped while parents restore. Fresh chain IDs keep a restored Pod's
-	// chain→task routing independent of the (possibly still live) source Pod.
+	// 4. Pre-allocate restored bot, task, and fresh task-chain IDs so persisted
+	// task_event message payloads (including RequesterBotID across bots in any
+	// SortOrder), message chain_ids, and task_chains can be remapped while
+	// parents restore. Fresh chain IDs keep a restored Pod's chain→task routing
+	// independent of the (possibly still live) source Pod.
+	parentID := map[string]string{}
+	for _, bundle := range m.Bots {
+		if bundle.Bot.Name != "" && bundle.Bot.ID != "" {
+			parentID[bundle.Bot.ID] = uuid.NewString()
+		}
+	}
 	newTaskID := map[string]string{}
 	for _, tb := range m.Tasks {
 		if tb.Bot.ID != "" {
@@ -496,7 +503,6 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 	}
 
 	// 5. Restore each real bot in SortOrder order (parents before child tasks).
-	parentID := map[string]string{}
 	for _, bundle := range m.Bots {
 		name := bundle.Bot.Name
 		if name == "" {
@@ -535,8 +541,12 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			}
 		}
 
+		newID := parentID[bundle.Bot.ID]
+		if newID == "" {
+			newID = uuid.NewString()
+		}
 		newBot := model.Bot{
-			ID:               uuid.NewString(),
+			ID:               newID,
 			PodID:            pod.ID,
 			Name:             name,
 			DisplayName:      bundle.Bot.DisplayName,
@@ -568,7 +578,9 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		if err != nil {
 			return nil, nil, err
 		}
-		parentID[bundle.Bot.ID] = created.ID
+		if bundle.Bot.ID != "" {
+			parentID[bundle.Bot.ID] = created.ID
+		}
 		if err := s.restoreBundleData(ctx, pod, created, bundle, parentID, newTaskID, newChainID); err != nil {
 			return nil, nil, err
 		}
@@ -586,19 +598,21 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		if parent == "" {
 			continue
 		}
-		reqBotID := tb.Bot.TaskRequesterBotID
-		reqPodID := tb.Bot.TaskRequesterPodID
-		if remapped := parentID[reqBotID]; remapped != "" {
+		// Only retain requester correlation when it maps to a bot inside this
+		// same archive; foreign/cross-pod/unmapped requester IDs are cleared so
+		// archives can never carry dangling or cross-tenant references.
+		var reqBotID, reqPodID, reqChainID, reqTaskID string
+		var reqHop int
+		if remapped := parentID[tb.Bot.TaskRequesterBotID]; remapped != "" {
 			reqBotID = remapped
 			reqPodID = pod.ID
-		}
-		reqTaskID := tb.Bot.TaskRequesterTaskID
-		if remapped := newTaskID[reqTaskID]; remapped != "" {
-			reqTaskID = remapped
-		}
-		reqChainID := tb.Bot.TaskRequesterChainID
-		if remapped := newChainID[reqChainID]; remapped != "" {
-			reqChainID = remapped
+			reqHop = tb.Bot.TaskRequesterHop
+			if remappedTask := newTaskID[tb.Bot.TaskRequesterTaskID]; remappedTask != "" {
+				reqTaskID = remappedTask
+			}
+			if remappedChain := newChainID[tb.Bot.TaskRequesterChainID]; remappedChain != "" {
+				reqChainID = remappedChain
+			}
 		}
 		task := model.Bot{
 			ID:                    newTaskID[tb.Bot.ID],
@@ -619,7 +633,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			TaskRequesterBotID:    reqBotID,
 			TaskRequesterPodID:    reqPodID,
 			TaskRequesterChainID:  reqChainID,
-			TaskRequesterHop:      tb.Bot.TaskRequesterHop,
+			TaskRequesterHop:      reqHop,
 			TaskRequesterTaskID:   reqTaskID,
 			CreatedAt:             tb.Bot.CreatedAt,
 		}
@@ -730,8 +744,9 @@ func (s *Server) restoreBundleData(ctx context.Context, pod model.Pod, created m
 	return nil
 }
 
-// remapTaskEventContent rewrites a persisted task_event message's TaskID (and
-// any same-pod requester IDs) from the old IDs to their restored IDs.
+// remapTaskEventContent rewrites a persisted task_event message's TaskID and
+// same-archive requester IDs to their restored IDs, clearing any foreign or
+// unmapped requester references so archives never carry cross-pod/cross-tenant IDs.
 func remapTaskEventContent(content string, parentID, newTaskID map[string]string) string {
 	var p model.TaskEventPayload
 	if err := json.Unmarshal([]byte(content), &p); err != nil || p.TaskID == "" {
@@ -746,11 +761,22 @@ func remapTaskEventContent(content string, parentID, newTaskID map[string]string
 		if remapped := parentID[p.RequesterBotID]; remapped != "" {
 			p.RequesterBotID = remapped
 			changed = true
+		} else {
+			p.RequesterBotID = ""
+			p.RequesterName = ""
+			p.RequesterTaskID = ""
+			changed = true
 		}
+	} else if p.RequesterName != "" {
+		p.RequesterName = ""
+		changed = true
 	}
 	if p.RequesterTaskID != "" {
 		if remapped := newTaskID[p.RequesterTaskID]; remapped != "" {
 			p.RequesterTaskID = remapped
+			changed = true
+		} else {
+			p.RequesterTaskID = ""
 			changed = true
 		}
 	}
