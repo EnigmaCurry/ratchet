@@ -318,6 +318,100 @@ func TestMainBotTaskDelegationPromptGating(t *testing.T) {
 	}
 }
 
+func TestDisableAutoTasksGatingAndNextTurnEffect(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-main", pod.ID, "main")
+
+	// Default: automatic task creation is ON.
+	if bot.DisableAutoTasks {
+		t.Fatalf("new bot should default DisableAutoTasks=false")
+	}
+	if !hasTool(env.engine.toolDefinitions(pod, bot), "start_task") {
+		t.Fatalf("bot with DisableAutoTasks=false should have start_task tool")
+	}
+	if p, err := env.engine.BuiltinSystemPrompt(ctx, pod, bot); err != nil || !strings.Contains(p, "## Working Through Tasks") {
+		t.Fatalf("bot with DisableAutoTasks=false should include delegation prompt (err=%v)", err)
+	}
+
+	// Turn DisableAutoTasks ON (disabling automatic task creation) without restarting the engine.
+	bot.DisableAutoTasks = true
+	if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+
+	defsOff := env.engine.toolDefinitions(pod, bot)
+	if hasTool(defsOff, "start_task") {
+		t.Errorf("bot with DisableAutoTasks=true must NOT have start_task in tool list")
+	}
+	for _, keep := range []string{"list_tasks", "read_task", "send_to_task"} {
+		if !hasTool(defsOff, keep) {
+			t.Errorf("bot with DisableAutoTasks=true should keep %q tool", keep)
+		}
+	}
+	if p, err := env.engine.BuiltinSystemPrompt(ctx, pod, bot); err != nil || strings.Contains(p, "## Working Through Tasks") {
+		t.Errorf("bot with DisableAutoTasks=true must NOT see delegation prompt (err=%v)", err)
+	}
+
+	// Direct tool dispatch also refuses start_task when disabled for the bot.
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "c", hop: 0}
+	if _, err := env.engine.dispatchTool(tc, "start_task", map[string]any{
+		"title": "Install jq", "description": "install jq", "mode": model.TaskModeOneOff,
+	}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Errorf("expected start_task disabled error, got %v", err)
+	}
+
+	// Manual task creation (hop=0, e.g. UI / HTTP API) still works cleanly.
+	manualTask, err := env.engine.CreateTask(ctx, bot.ID, "Manual task", "", "", 0)
+	if err != nil {
+		t.Fatalf("manual CreateTask should still work when DisableAutoTasks=true: %v", err)
+	}
+	if manualTask.TaskMode != model.TaskModeOpenEnded || manualTask.TaskOrigin != model.TaskOriginUser {
+		t.Fatalf("manual task wrong: %+v", manualTask)
+	}
+
+	// Next live turn picks up DisableAutoTasks=true immediately without restart:
+	// the LLM request must omit start_task and the delegation prompt.
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{Content: "done inline"},
+		{Content: "back to delegating"},
+	}
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "install jq"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, bot.ID)
+		return env.llm.requestCount() >= 1 && b.State == model.BotStateSleeping && countAssistant(env, bot.ID) >= 1
+	}, "first turn completes with DisableAutoTasks=true")
+	req1 := env.llm.requests[0]
+	if hasTool(req1.Tools, "start_task") {
+		t.Errorf("turn 1 LLM tools must omit start_task when DisableAutoTasks=true")
+	}
+	if len(req1.Messages) == 0 || strings.Contains(req1.Messages[0].Content, "## Working Through Tasks") {
+		t.Errorf("turn 1 system prompt must omit delegation rule when DisableAutoTasks=true")
+	}
+
+	// Re-enable automatic tasks (DisableAutoTasks=false) without restart and verify next turn gets both back.
+	bot.DisableAutoTasks = false
+	if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "install rg"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, bot.ID)
+		return env.llm.requestCount() >= 2 && b.State == model.BotStateSleeping && countAssistant(env, bot.ID) >= 2
+	}, "second turn completes with DisableAutoTasks=false")
+	req2 := env.llm.requests[1]
+	if !hasTool(req2.Tools, "start_task") {
+		t.Errorf("turn 2 LLM tools must include start_task after re-enabling")
+	}
+	if len(req2.Messages) == 0 || !strings.Contains(req2.Messages[0].Content, "## Working Through Tasks") {
+		t.Errorf("turn 2 system prompt must include delegation rule after re-enabling")
+	}
+}
+
 func TestStartTaskCreatesTaskAndEnqueuesInitialWork(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-1", "pod1")

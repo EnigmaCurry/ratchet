@@ -2336,8 +2336,9 @@ type botMutationRequest struct {
 	TTSStylePromptPtr *string            `json:"tts_style_prompt"`
 	AvatarHeadPtr     *string            `json:"avatar_head"`
 	AvatarConfigPtr   *string            `json:"avatar_config"`
-	TemperaturePtr    *float64           `json:"temperature"`
-	ArchivedPtr       *bool              `json:"archived"`
+	TemperaturePtr      *float64           `json:"temperature"`
+	ArchivedPtr         *bool              `json:"archived"`
+	DisableAutoTasksPtr *bool              `json:"disable_auto_tasks"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -2421,11 +2422,15 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		req.Temperature = *body.TemperaturePtr
 	}
 
-	// Preserve archived unless the request explicitly sets it, so a normal Bot
-	// Settings save never accidentally unarchives an archived bot.
+	// Preserve archived and disable_auto_tasks unless the request explicitly
+	// sets them, so partial Bot Settings saves never clobber either flag.
 	req.Archived = existing.Archived
 	if body.ArchivedPtr != nil {
 		req.Archived = *body.ArchivedPtr
+	}
+	req.DisableAutoTasks = existing.DisableAutoTasks
+	if body.DisableAutoTasksPtr != nil {
+		req.DisableAutoTasks = *body.DisableAutoTasksPtr
 	}
 
 	pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID)

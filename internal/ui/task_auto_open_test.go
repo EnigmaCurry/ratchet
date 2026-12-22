@@ -360,3 +360,88 @@ console.log("ok");
 		t.Fatalf("unexpected output: %s", out)
 	}
 }
+
+func TestBotDisableAutoTasksToggleVM(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for bot disable_auto_tasks VM test")
+	}
+
+	appJS, slice := appJSForVM(t)
+	for _, want := range []string{
+		`name="auto_tasks"`,
+		`id="bot-auto-tasks-check"`,
+		`Let this bot start tasks on its own for work it is asked to do`,
+		`"disable_auto_tasks"`,
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+
+	code := strings.Join([]string{
+		slice("function collectBot(form)", "// Streams a raw"),
+		slice("function handleBotUpdated(ev)", "function handleBotDeleted(ev)"),
+	}, "\n")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const bot1 = { id: "b1", pod_id: "p1", name: "coder", display_name: "Coder", kind: "bot", disable_auto_tasks: false };
+class FakeFormData {
+  constructor(form) { this.form = form; }
+  get(k) { return this.form._vals[k] ?? ""; }
+}
+const sb = {
+  console,
+  FormData: FakeFormData,
+  state: { userMenuOpen: false },
+  normalizeAvatarHead: (h) => h || "ratchet",
+  parseAvatarConfigObject: () => ({}),
+  RATCHET_CONFIG_KEYS: [],
+  GOLDENEYE_CONFIG_KEYS: [],
+  PHOSPHOR_THEME_KEYS: {},
+  buildRatchetConfigFromForm: () => ({}),
+  findBot: (id) => (id === "b1" ? bot1 : null),
+  findParentBot: () => null,
+  findPodForBot: () => ({ id: "p1" }),
+  isTaskBot: (b) => Boolean(b && b.kind === "task"),
+  renderSidebar: () => {},
+  renderHeader: () => {},
+  findTileElForBot: () => null,
+  refreshTaskTileHeadsOfParent: () => {},
+  getVisibleTileLeaves: () => [],
+  deselectArchivedOrRemovedBot: () => {},
+  deselectChildTaskIfParentArchived: () => {},
+  refreshOpenPodBotsPane: () => {},
+};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+
+const makeForm = (checked) => ({
+  dataset: { podId: "p1", botId: "b1" },
+  _vals: { name: "coder", display_name: "Coder", avatar_head: "ratchet", temperature: "0.7", context_window: "262144" },
+  querySelector: (sel) => (sel === 'input[name="auto_tasks"]' ? { checked } : null),
+});
+
+assert.equal(sb.collectBot(makeForm(true)).disable_auto_tasks, false, "checked toggle means disable_auto_tasks=false");
+assert.equal(sb.collectBot(makeForm(false)).disable_auto_tasks, true, "unchecked toggle means disable_auto_tasks=true");
+
+sb.handleBotUpdated({ type: "bot_updated", bot_id: "b1", payload: { id: "b1", disable_auto_tasks: true } });
+assert.equal(bot1.disable_auto_tasks, true, "handleBotUpdated propagates disable_auto_tasks=true");
+sb.handleBotUpdated({ type: "bot_updated", bot_id: "b1", payload: { id: "b1", disable_auto_tasks: false } });
+assert.equal(bot1.disable_auto_tasks, false, "handleBotUpdated propagates disable_auto_tasks=false");
+
+console.log("ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bot disable_auto_tasks VM test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

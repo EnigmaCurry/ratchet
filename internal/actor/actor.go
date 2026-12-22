@@ -1231,8 +1231,9 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 	b.WriteString("\n")
 
 	// Main-bot task delegation guidance: shown ONLY to real bots that actually
-	// have start_task enabled so tasks are never told to delegate their own work.
-	if !bot.IsTask() && e.EnableStartTask {
+	// have start_task enabled so tasks (and bots with DisableAutoTasks) are
+	// never told to delegate work they cannot start tasks for.
+	if e.canStartTasks(bot) {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(mainBotTaskDelegationInstructions))
 		b.WriteString("\n")

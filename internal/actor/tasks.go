@@ -620,9 +620,20 @@ func (e *Engine) searchHistory(tc *toolCtx, botID string, args map[string]any) (
 	return formatTranscript(msgs, opts), nil
 }
 
+// canStartTasks is the single gate controlling whether bot may create child
+// tasks via start_task (and whether it receives the main-bot task delegation
+// prompt). Tasks never start child tasks, and a main bot opts out via
+// DisableAutoTasks (or when Engine.EnableStartTask is disabled).
+func (e *Engine) canStartTasks(bot model.Bot) bool {
+	return !bot.IsTask() && e.EnableStartTask && !bot.DisableAutoTasks
+}
+
 func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error) {
 	if tc.bot.IsTask() {
 		return "", fmt.Errorf("start_task is only available to bots (a task cannot spawn child tasks)")
+	}
+	if !e.canStartTasks(tc.bot) {
+		return "", fmt.Errorf("start_task is disabled for this bot")
 	}
 	title := strings.TrimSpace(strArg(args, "title"))
 	if title == "" {

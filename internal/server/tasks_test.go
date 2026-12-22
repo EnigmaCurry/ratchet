@@ -213,6 +213,68 @@ func TestTaskHTTPEndpointsLifecycle(t *testing.T) {
 	}
 }
 
+func TestDisableAutoTasksSettingsAPIAndManualTaskCreation(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "autotasks")
+
+	// POST /api/pods/{podID}/bots defaults disable_auto_tasks to false (ON).
+	rec := e.do(t, http.MethodPost, "/api/pods/"+pod.ID+"/bots", `{"name":"builder","display_name":"Builder"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot = %d: %s", rec.Code, rec.Body.String())
+	}
+	var bot model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &bot); err != nil {
+		t.Fatal(err)
+	}
+	if bot.DisableAutoTasks {
+		t.Fatalf("new bot should default disable_auto_tasks=false: %+v", bot)
+	}
+
+	// PUT /api/bots/{id} turns disable_auto_tasks ON (automatic tasks OFF).
+	rec = e.do(t, http.MethodPut, "/api/bots/"+bot.ID, `{"name":"builder","disable_auto_tasks":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put disable_auto_tasks=true = %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &updated)
+	if !updated.DisableAutoTasks {
+		t.Fatalf("PUT did not return disable_auto_tasks=true: %+v", updated)
+	}
+
+	// Partial PUT omitting disable_auto_tasks preserves true.
+	rec = e.do(t, http.MethodPut, "/api/bots/"+bot.ID, `{"name":"builder","description":"updated desc"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial put = %d: %s", rec.Code, rec.Body.String())
+	}
+	var partial model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &partial)
+	if !partial.DisableAutoTasks || partial.Description != "updated desc" {
+		t.Fatalf("partial PUT clobbered disable_auto_tasks: %+v", partial)
+	}
+
+	// Manual task creation via POST /api/bots/{id}/tasks still succeeds!
+	rec = e.do(t, http.MethodPost, "/api/bots/"+bot.ID+"/tasks", `{"title":"Manual job","description":"user created"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("manual create task with disable_auto_tasks=true = %d: %s", rec.Code, rec.Body.String())
+	}
+	var task model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &task)
+	if task.Kind != model.BotKindTask || task.TaskMode != model.TaskModeOpenEnded {
+		t.Fatalf("unexpected manual task: %+v", task)
+	}
+
+	// PUT disable_auto_tasks=false re-enables automatic tasks.
+	rec = e.do(t, http.MethodPut, "/api/bots/"+bot.ID, `{"name":"builder","disable_auto_tasks":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put disable_auto_tasks=false = %d: %s", rec.Code, rec.Body.String())
+	}
+	var reenabled model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &reenabled)
+	if reenabled.DisableAutoTasks {
+		t.Fatalf("PUT did not clear disable_auto_tasks: %+v", reenabled)
+	}
+}
+
 func TestTaskHTTPCloseWithOptions(t *testing.T) {
 	e := newTaskTestEnv(t)
 	pod := e.makePod(t, "closeopts")
@@ -568,7 +630,7 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreatePod A: %v", err)
 	}
-	parentA, err := st.CreateBot(ctx, model.Bot{PodID: podA.ID, Name: "ops", DisplayName: "Ops", State: model.BotStateSleeping})
+	parentA, err := st.CreateBot(ctx, model.Bot{PodID: podA.ID, Name: "ops", DisplayName: "Ops", DisableAutoTasks: true, State: model.BotStateSleeping})
 	if err != nil {
 		t.Fatalf("CreateBot A: %v", err)
 	}
@@ -645,6 +707,9 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	}
 	if restoredParent == nil {
 		t.Fatalf("restored parent missing: %+v", bots)
+	}
+	if !restoredParent.DisableAutoTasks {
+		t.Fatalf("restored parent lost DisableAutoTasks=true: %+v", restoredParent)
 	}
 
 	tasks, err := st.ListTasksByParent(ctx, restoredParent.ID)

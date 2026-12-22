@@ -2753,6 +2753,25 @@ func TestTaskModeMigrationFromLegacyRows(t *testing.T) {
 	if err != nil || parent.TaskMode != "" {
 		t.Fatalf("real bot should have empty task_mode, got %+v (err=%v)", parent, err)
 	}
+	if parent.DisableAutoTasks {
+		t.Fatalf("migrated real bot should default DisableAutoTasks=false (ON), got %+v", parent)
+	}
+	parent.DisableAutoTasks = true
+	if _, err := s.UpdateBot(ctx, parent); err != nil {
+		t.Fatalf("UpdateBot disable_auto_tasks=true: %v", err)
+	}
+	reloaded, err := s.GetBot(ctx, "bot-1")
+	if err != nil || !reloaded.DisableAutoTasks {
+		t.Fatalf("DisableAutoTasks=true did not persist: %+v (err=%v)", reloaded, err)
+	}
+	reloaded.DisableAutoTasks = false
+	if _, err := s.UpdateBot(ctx, reloaded); err != nil {
+		t.Fatalf("UpdateBot disable_auto_tasks=false: %v", err)
+	}
+	reloaded2, err := s.GetBot(ctx, "bot-1")
+	if err != nil || reloaded2.DisableAutoTasks {
+		t.Fatalf("DisableAutoTasks=false did not persist: %+v (err=%v)", reloaded2, err)
+	}
 	botTask, err := s.GetBot(ctx, "t-bot")
 	if err != nil || botTask.TaskMode != model.TaskModeOneOff || !botTask.IsOneOffTask() {
 		t.Fatalf("bot-origin task should migrate to one_off, got %+v (err=%v)", botTask, err)

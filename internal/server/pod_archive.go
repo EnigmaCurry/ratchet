@@ -534,8 +534,9 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			DisabledSkills:  bundle.Bot.DisabledSkills,
 			State:           model.BotStateSleeping,
 			CurrentActivity: "",
-			SortOrder:       bundle.Bot.SortOrder,
-			Archived:        bundle.Bot.Archived,
+			SortOrder:        bundle.Bot.SortOrder,
+			Archived:         bundle.Bot.Archived,
+			DisableAutoTasks: bundle.Bot.DisableAutoTasks,
 		}
 		created, err := s.deps.Store.CreateBot(ctx, newBot)
 		if err != nil {

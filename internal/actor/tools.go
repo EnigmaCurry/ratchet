@@ -293,16 +293,20 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			}, "summary")))
 		}
 	} else if e.EnableStartTask {
+		if e.canStartTasks(bot) {
+			defs = append(defs,
+				toolDef("start_task", "Create a new child task under this bot to perform work in its own thread.", objSchema(map[string]any{
+					"title":       strProp("Required short task name/title (2-6 words) shown in the task list."),
+					"description": strProp("Required one-sentence summary of what the task should accomplish."),
+					"mode": strEnumProp(
+						"Required lifecycle mode. Decide before creating the task: \"one_off\" for a bounded job with a definite end and a result to hand back (install X, fix a bug, generate a picture, run a multi-step check) — it runs to completion, closes itself, and reports back here; \"open_ended\" for ongoing or interactive work the user will keep steering in its own chat (build me an app, a long project, an interactive session) — it opens as its own tile and stays open until the user closes it.",
+						[]string{model.TaskModeOneOff, model.TaskModeOpenEnded},
+					),
+					"prompt": strProp("Optional initial work prompt (defaults to description). Include full context and specifics so the task can start immediately."),
+				}, "title", "description", "mode")),
+			)
+		}
 		defs = append(defs,
-			toolDef("start_task", "Create a new child task under this bot to perform work in its own thread.", objSchema(map[string]any{
-				"title":       strProp("Required short task name/title (2-6 words) shown in the task list."),
-				"description": strProp("Required one-sentence summary of what the task should accomplish."),
-				"mode": strEnumProp(
-					"Required lifecycle mode. Decide before creating the task: \"one_off\" for a bounded job with a definite end and a result to hand back (install X, fix a bug, generate a picture, run a multi-step check) — it runs to completion, closes itself, and reports back here; \"open_ended\" for ongoing or interactive work the user will keep steering in its own chat (build me an app, a long project, an interactive session) — it opens as its own tile and stays open until the user closes it.",
-					[]string{model.TaskModeOneOff, model.TaskModeOpenEnded},
-				),
-				"prompt": strProp("Optional initial work prompt (defaults to description). Include full context and specifics so the task can start immediately."),
-			}, "title", "description", "mode")),
 			toolDef("send_to_task", "Evaluate a child task's reported output and send it back with revision notes or a follow-up message (reopening it if closed).", objSchema(map[string]any{
 				"task_id": strProp("Task id to send back to."),
 				"message": strProp("The revision notes / message to deliver to the task."),

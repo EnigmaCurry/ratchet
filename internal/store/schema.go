@@ -85,6 +85,7 @@ var schemaStatements = []string{
 		state                TEXT NOT NULL DEFAULT 'sleeping',
 		sort_order           INTEGER NOT NULL DEFAULT 0,
 		archived             INTEGER NOT NULL DEFAULT 0,
+		disable_auto_tasks   INTEGER NOT NULL DEFAULT 0,
 		kind                 TEXT NOT NULL DEFAULT 'bot',
 		parent_bot_id        TEXT NOT NULL DEFAULT '',
 		task_title           TEXT NOT NULL DEFAULT '',

@@ -19026,6 +19026,11 @@ function openBotModal(existing, podId, opts = {}) {
           ${field("Display name", `<input type="text" name="display_name" id="bot-display-name-input" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
         </div>
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
+        ${field(
+          "Automatic tasks",
+          `<label class="check-row"><input type="checkbox" name="auto_tasks" id="bot-auto-tasks-check" value="1" ${b.disable_auto_tasks ? "" : "checked"}><span>Let this bot start tasks on its own for work it is asked to do</span></label>`,
+          "When off, this bot works in its main chat and cannot call start_task. You can still create tasks manually."
+        )}
         <div class="field">
           <details class="builtin-prompt">
             <summary>Built-in Ratchet system prompt</summary>
@@ -23114,6 +23119,12 @@ function collectBot(form) {
     avatar_head: head,
     avatar_config: avatarConfig,
   };
+  const autoTasksEl = form.querySelector('input[name="auto_tasks"]');
+  if (autoTasksEl) {
+    out.disable_auto_tasks = !autoTasksEl.checked;
+  } else if (existing) {
+    out.disable_auto_tasks = Boolean(existing.disable_auto_tasks);
+  }
   if (form.querySelector('[name="env"]')) {
     out.env = kvToObj(get("env"));
   }
@@ -23481,7 +23492,19 @@ async function runBotAutosave(st) {
     // The bot_updated event refreshes the visible UI; keep the rest of the
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
+    const prevDisableAutoTasks = bot ? Boolean(bot.disable_auto_tasks) : false;
     if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
+    const builtinEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-builtin-system-prompt") : null;
+    const podId = (st.form && st.form.dataset && st.form.dataset.podId) || (bot && bot.pod_id) || "";
+    if (builtinEl && builtinEl.isConnected && podId && prevDisableAutoTasks !== Boolean(body.disable_auto_tasks)) {
+      api(`/api/pods/${encodeURIComponent(podId)}/builtin-system-prompt?bot_id=${encodeURIComponent(st.botId)}`)
+        .then((res) => {
+          if (builtinEl.isConnected && res && typeof res.builtin_prompt === "string") {
+            builtinEl.value = res.builtin_prompt;
+          }
+        })
+        .catch(() => {});
+    }
     if (botAutosave === st) setBotAutosaveStatus("Saved");
   } catch (e) {
     if (botAutosave === st) setBotAutosaveStatus("Not saved: " + (e.message || e), true);
@@ -34687,7 +34710,7 @@ function handleBotUpdated(ev) {
   } else {
     // Real-bot update. Only copy the mutable live/config keys; the payload for a
     // real-bot update omits `tasks`, so the nested task roster is preserved.
-    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived"]) {
+    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived", "disable_auto_tasks"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
   }
