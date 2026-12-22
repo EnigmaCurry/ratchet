@@ -4433,17 +4433,19 @@ async function saveEditTask(form) {
   }
 }
 
-function taskCloseAction(taskId) {
+function taskCloseAction(taskId, opts = {}) {
   const task = findBot(taskId);
-  if (task && isTaskBot(task)) openCloseTaskModal(task);
+  if (task && isTaskBot(task)) openCloseTaskModal(task, opts);
 }
 
-function openCloseTaskModal(task) {
+function openCloseTaskModal(task, opts = {}) {
   if (!task || !isTaskBot(task)) return;
   const parent = findParentBot(task.id);
   const parentName = parent ? botLabel(parent) : (task.parent_bot_id || "parent");
+  const tileId = opts && opts.tileId ? String(opts.tileId) : "";
+  const tileAttr = tileId ? ` data-tile-id="${escAttr(tileId)}"` : "";
   openModal("Close Task", `
-    <form data-form="task-close" id="task-close-form" data-task-id="${escAttr(task.id)}">
+    <form data-form="task-close" id="task-close-form" data-task-id="${escAttr(task.id)}"${tileAttr}>
       ${field("Notify parent", `<label class="check-row"><input type="checkbox" name="notify_parent" value="1" /><span>Notify parent bot (${esc(parentName)})</span></label>`, "Leave unchecked to close quietly without waking the parent.")}
       <div class="task-close-notify-fields" hidden>
         ${field("Note / summary for parent", `<input type="text" name="summary" placeholder="e.g. Shipped the requested change" autocomplete="off">`)}
@@ -4468,6 +4470,7 @@ function openCloseTaskModal(task) {
 
 async function saveCloseTask(form) {
   const taskId = form.dataset.taskId;
+  const tileId = form.dataset.tileId || "";
   const notifyParent = Boolean(form.querySelector('input[name="notify_parent"]')?.checked);
   const summary = String(new FormData(form).get("summary") || "").trim();
   const output = String(new FormData(form).get("output") || "").trim();
@@ -4477,6 +4480,10 @@ async function saveCloseTask(form) {
     await closeTaskById(taskId, { notify_parent: notifyParent, summary, output });
     toast(notifyParent ? "Task closed & parent notified" : "Task closed", "ok");
     closeModal();
+    if (tileId && typeof closeTile === "function") {
+      const leaf = typeof findTileLeafById === "function" ? findTileLeafById(state.tileRoot, tileId) : null;
+      if (typeof findTileLeafById !== "function" || (leaf && leaf.botId === taskId)) closeTile(tileId);
+    }
   } catch (e) {
     toast(e.message, "error");
     if (btn) btn.disabled = false;
@@ -4522,11 +4529,16 @@ function openTaskMenu(trigger, point = null) {
   if (!task || !isTaskBot(task)) return;
   const parent = findParentBot(task.id);
   const isClosed = task.task_status === "closed";
+  const tileEl = typeof trigger.closest === "function" ? trigger.closest(".chat-tile") : null;
+  const tileId = (trigger.dataset && trigger.dataset.tileId) || (tileEl && tileEl.dataset && tileEl.dataset.tileId) || "";
+  const closeExtra = tileId
+    ? `data-task-id="${escAttr(task.id)}" data-tile-id="${escAttr(tileId)}"`
+    : `data-task-id="${escAttr(task.id)}"`;
   const items = [
     contextMenuItemHTML("Edit", "task-edit", { icon: "✎", extra: `data-task-id="${escAttr(task.id)}"` }),
     isClosed
       ? contextMenuItemHTML("Reopen", "task-reopen", { icon: "↻", extra: `data-task-id="${escAttr(task.id)}"` })
-      : contextMenuItemHTML("Close", "task-close", { icon: "✓", extra: `data-task-id="${escAttr(task.id)}"` }),
+      : contextMenuItemHTML("Close", "task-close", { icon: "✓", extra: closeExtra }),
     contextMenuItemHTML("Parent Settings", "parent-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(parent ? parent.id : "")}"`, disabled: !parent }),
     isClosed ? contextMenuItemHTML("Delete", "task-delete", { icon: "🗑", danger: true, extra: `data-task-id="${escAttr(task.id)}"` }) : "",
   ].join("");
@@ -9199,10 +9211,11 @@ function chatStopButtonHTML(bot, cls, label = "■") {
   return `<button type="button" class="btn danger small ${cls}" data-action="stop" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Stop ${botLabel(bot)}'s turn`)}" aria-label="${escAttr(`Stop ${botLabel(bot)}`)}">${label}</button>`;
 }
 
-function chatMenuButtonHTML(bot, cls) {
+function chatMenuButtonHTML(bot, cls, tileId = "") {
+  const tileAttr = tileId ? ` data-tile-id="${escAttr(tileId)}"` : "";
   return isTaskBot(bot)
-    ? `<button type="button" class="icon-btn ${cls}" data-action="task-menu" data-task-id="${escAttr(bot.id)}" title="${escAttr(`Task menu (${taskTitle(bot)})`)}" aria-label="${escAttr(`Task menu (${taskTitle(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>`
-    : `<button type="button" class="icon-btn ${cls}" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-label="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>`;
+    ? `<button type="button" class="icon-btn ${cls}" data-action="task-menu" data-task-id="${escAttr(bot.id)}"${tileAttr} title="${escAttr(`Task menu (${taskTitle(bot)})`)}" aria-label="${escAttr(`Task menu (${taskTitle(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>`
+    : `<button type="button" class="icon-btn ${cls}" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}"${tileAttr} title="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-label="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>`;
 }
 
 function renderTileHeadHTML(leaf, bot, pod) {
@@ -9216,7 +9229,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
         <span class="tile-locked-pill">Locked</span>
       </div>
       <div class="chat-tile-actions">
-        ${bot ? chatMenuButtonHTML(bot, "chat-tile-menu") : ""}
+        ${bot ? chatMenuButtonHTML(bot, "chat-tile-menu", leaf.id) : ""}
         ${closeBtn}
       </div>`;
   }
@@ -9246,7 +9259,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
     <div class="chat-tile-actions">
       ${contextPieHTML(bot)}
       ${active ? chatStopButtonHTML(bot, "chat-tile-stop") : ""}
-      ${chatMenuButtonHTML(bot, "chat-tile-menu")}
+      ${chatMenuButtonHTML(bot, "chat-tile-menu", leaf.id)}
       ${closeBtn}
     </div>`;
 }
@@ -35085,7 +35098,7 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "task-close":
-      void taskCloseAction(el.dataset.taskId);
+      void taskCloseAction(el.dataset.taskId, { tileId: el.dataset.tileId || "" });
       break;
     case "task-reopen":
       void taskReopenAction(el.dataset.taskId);

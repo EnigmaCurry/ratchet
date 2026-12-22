@@ -8495,7 +8495,7 @@ func TestTaskCreateEditAndBotUpdatedVM(t *testing.T) {
 
 	createSection := sliceSection("async function createTaskForBot(botId, payload = {})", "async function closeTaskById(taskId, opts = {})")
 	updateSection := sliceSection("async function updateTaskById(taskId, fields)", "async function deleteTaskById(taskId)")
-	editSection := sliceSection("function openEditTaskModal(task)", "function taskCloseAction(taskId)")
+	editSection := sliceSection("function openEditTaskModal(task)", "function taskCloseAction(")
 	slashSection := sliceSection("async function runTaskCommand(args, ctx)", "async function runInterviewCommand(args, ctx)")
 	botUpdatedSection := sliceSection("function handleBotUpdated(ev)", "function handleBotDeleted(ev)")
 	taskTitleSection := sliceSection("function taskTitle(t)", "// Human label for any bot or task")
