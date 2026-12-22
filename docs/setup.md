@@ -369,8 +369,8 @@ same container host are left alone. An older unlabelled workspace volume of a
 pod with no owner is named after its slug alone, which another stack on the
 host can share, so it is kept and listed unless you pass `--legacy`
 (`just destroy --legacy`). With Compose, the id and database are read from the
-`ratchet-data` volume with the already-built `ratchet:latest` image; if that
-fails, both commands refuse rather than delete the volume and orphan the
+`ratchet-data` volume with the already-built `$RATCHET_IMAGE` image (default
+`ratchet:latest`); if that fails, both commands refuse rather than delete the volume and orphan the
 pods (`--force` goes ahead without removing any pod resources). On rootless
 Podman, the dev stack's resources are protected too: both commands refuse
 when the dev stack shares the instance id or data directory, and destroy
