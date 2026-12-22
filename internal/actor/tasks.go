@@ -41,24 +41,30 @@ func (e *Engine) effectiveBot(ctx context.Context, bot model.Bot) model.Bot {
 }
 
 // isTaskCrossEndpoint reports whether a task's effective chat model resolves to
-// a different endpoint from its parent bot's chat model. Returns false when the
-// task inherits the parent's model, fell back to the parent's model, or runs in
-// a plain unit-test fake without router endpoints.
-func (e *Engine) isTaskCrossEndpoint(ctx context.Context, pod model.Pod, bot model.Bot, resolvedTaskTarget *model.LLMTarget) bool {
+// a different endpoint from its parent bot's chat model. Cross-endpoint-ness is
+// always computed from the resolved chat targets only (never vision, compaction,
+// TTS, or title targets). Returns false when the task inherits the parent's
+// model, fell back to the parent's model, or runs in a plain unit-test fake
+// without router endpoints. Fails closed (true) when the task has an override
+// and either the task or parent chat endpoint cannot be resolved.
+func (e *Engine) isTaskCrossEndpoint(ctx context.Context, pod model.Pod, bot model.Bot) bool {
 	if !bot.IsTask() || bot.ParentBotID == "" {
 		return false
 	}
 	eff := e.effectiveBot(ctx, bot)
-	if eff.TaskOverlay == nil || strings.TrimSpace(eff.TaskOverlay.OverrideID) == "" {
+	if eff.TaskOverlay == nil {
+		// Fail closed if the parent row could not be loaded while the task
+		// carries an explicit model pin.
+		return strings.TrimSpace(bot.LLMModelID) != ""
+	}
+	if strings.TrimSpace(eff.TaskOverlay.OverrideID) == "" {
 		return false
 	}
-	taskTarget := resolvedTaskTarget
-	if taskTarget == nil {
-		var err error
-		taskTarget, err = e.resolveBotModel(ctx, pod, eff, "chat")
-		if err != nil || taskTarget == nil {
-			return false
-		}
+	taskTarget, err := e.resolveBotModel(ctx, pod, eff, "chat")
+	if err != nil || taskTarget == nil {
+		// Fail closed when the task has an override and its chat target cannot
+		// be resolved (e.g. grant budget exhausted or resolution error).
+		return true
 	}
 	if taskTarget.IsEnvFallback || taskTarget.TaskFallback != nil {
 		return false
@@ -73,9 +79,9 @@ func (e *Engine) isTaskCrossEndpoint(ctx context.Context, pod model.Pod, bot mod
 
 // isTaskParentContextWithheld reports whether parent conversation context
 // (frozen snapshot, read_parent_history, list_tasks, sibling read_task) must be
-// withheld from bot because it runs on a different model endpoint from its
-// parent without the per-bot TaskShareParentContext opt-in.
-func (e *Engine) isTaskParentContextWithheld(ctx context.Context, pod model.Pod, bot model.Bot, resolvedTaskTarget *model.LLMTarget) bool {
+// withheld from bot because its chat model runs on a different endpoint from
+// its parent without the per-bot TaskShareParentContext opt-in.
+func (e *Engine) isTaskParentContextWithheld(ctx context.Context, pod model.Pod, bot model.Bot) bool {
 	if !bot.IsTask() {
 		return false
 	}
@@ -83,7 +89,7 @@ func (e *Engine) isTaskParentContextWithheld(ctx context.Context, pod model.Pod,
 	if eff.TaskShareParentContext {
 		return false
 	}
-	return e.isTaskCrossEndpoint(ctx, pod, eff, resolvedTaskTarget)
+	return e.isTaskCrossEndpoint(ctx, pod, eff)
 }
 
 // WorkspaceBotName returns the name used for filesystem-scoped resources
@@ -515,7 +521,7 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 	if err != nil {
 		return model.Bot{}, err
 	}
-	if !e.isTaskParentContextWithheld(ctx, pod, task, nil) {
+	if !e.isTaskParentContextWithheld(ctx, pod, task) {
 		if snapshot := e.captureTaskSnapshot(ctx, parent); snapshot != "" {
 			if updated, serr := e.deps.Store.SetTaskContextSnapshot(ctx, task.ID, snapshot); serr == nil {
 				task = updated
@@ -775,7 +781,7 @@ func (e *Engine) routeTaskTarget(ctx context.Context, targetBot model.Bot, sende
 // --- Task tools -------------------------------------------------------------
 
 func (e *Engine) toolListTasks(tc *toolCtx, _ map[string]any) (string, error) {
-	if tc.bot.IsTask() && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot, tc.taskTarget) {
+	if tc.bot.IsTask() && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot) {
 		return "Refused: sibling task list is withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow list_tasks.", nil
 	}
 	parentID := tc.bot.ID
@@ -828,7 +834,7 @@ func (e *Engine) toolReadTask(tc *toolCtx, args map[string]any) (string, error) 
 	if !task.IsTask() || task.ParentBotID != parentID {
 		return "", fmt.Errorf("task %q is not under this bot's parent", taskID)
 	}
-	if tc.bot.IsTask() && taskID != tc.bot.ID && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot, tc.taskTarget) {
+	if tc.bot.IsTask() && taskID != tc.bot.ID && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot) {
 		return "Refused: sibling task transcripts are withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow reading sibling tasks.", nil
 	}
 	return e.searchHistory(tc, taskID, args)
@@ -838,7 +844,7 @@ func (e *Engine) toolReadParentHistory(tc *toolCtx, args map[string]any) (string
 	if !tc.bot.IsTask() {
 		return "", fmt.Errorf("read_parent_history is only available to tasks")
 	}
-	if e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot, tc.taskTarget) {
+	if e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot) {
 		return "Refused: parent conversation history is withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow read_parent_history.", nil
 	}
 	return e.searchHistory(tc, tc.bot.ParentBotID, args)

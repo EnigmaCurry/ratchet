@@ -597,6 +597,8 @@ func refusalNotice(err error, link string) string {
 		return "Not delivered: no working LLM model is configured for this account. Set one up in Ratchet: " + link
 	case errors.Is(err, model.ErrBotModelUnavailable):
 		return "Not delivered: this bot's selected LLM model is unavailable. Choose a working model in Ratchet: " + link
+	case errors.Is(err, model.ErrGrantBudgetExceeded):
+		return "Not delivered: this bot's selected LLM model budget is exhausted. Check model settings in Ratchet: " + link
 	default:
 		return "Not delivered: Ratchet could not accept this message right now. Check the bot in Ratchet: " + link
 	}
@@ -616,6 +618,7 @@ var permanentDeliveryErrors = []error{
 	model.ErrEncryptedPodsUnavailable,
 	model.ErrNoLLMConfigured,
 	model.ErrBotModelUnavailable,
+	model.ErrGrantBudgetExceeded,
 }
 
 func isPermanentDeliveryError(err error) bool {

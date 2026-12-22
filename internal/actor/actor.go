@@ -255,8 +255,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 	}
 
-	// Static system prefix: byte-stable for the whole turn.
-	systemPrefix, err := e.buildSystemPrefix(ctx, pod, bot)
+	// Static system prefix: byte-stable for the whole turn unless a task's
+	// cross-endpoint withhold decision flips mid-turn.
+	withheldSystem := bot.IsTask() && e.isTaskParentContextWithheld(ctx, pod, bot)
+	systemPrefix, err := e.buildSystemPrefixWithWithhold(ctx, pod, bot, withheldSystem)
 	if err != nil {
 		e.recordLog("error", "actor", pod, bot, "Failed to build system prompt", err.Error())
 		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, "Failed to prepare bot prompt: "+err.Error())
@@ -353,6 +355,27 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// tts_voice change is picked up cleanly. A task re-overlays its parent's
 		// live config after the refresh.
 		bot = e.effectiveBot(ctx, e.refreshBotTTSState(ctx, bot.ID, bot))
+		// Re-evaluate the cross-endpoint withhold decision on every iteration so
+		// a mid-turn live switch to a cross-endpoint model immediately strips
+		// the parent's frozen context snapshot before the next request leaves.
+		if bot.IsTask() {
+			if nowWithheld := e.isTaskParentContextWithheld(turnCtx, pod, bot); nowWithheld != withheldSystem {
+				rebuiltPrefix, berr := e.buildSystemPrefixWithWithhold(turnCtx, pod, bot, nowWithheld)
+				if berr != nil {
+					e.clearLiveStream(pod.ID, bot.ID)
+					e.recordLog("error", "actor", pod, bot, "Failed to rebuild system prompt", berr.Error())
+					e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, "Failed to update task prompt after model change: "+berr.Error())
+					finishTurnEvents(model.MailboxFailed)
+					measureOnEarlyExit()
+					return
+				}
+				systemPrefix = rebuiltPrefix
+				withheldSystem = nowWithheld
+				if len(chatMsgs) > 0 && chatMsgs[0].Role == "system" {
+					chatMsgs[0].Content = systemPrefix
+				}
+			}
+		}
 		ttsActive := e.isBotTTSActive(pod, bot)
 		style := voiceStyleFor(bot)
 		maxCues := style.EffectiveMaxCuesPerTurn()
@@ -399,18 +422,31 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// Pre-turn overflow check for tasks: a live switch to a model with a
 		// smaller context window can leave an in-flight task over budget before
 		// the LLM call. Compact first; if still over budget, surface a legible
-		// error instead of looping on provider 400s.
-		if bot.IsTask() && target != nil && !target.IsEnvFallback &&
-			(iter == 0 || (lastCheckedWindow > 0 && target.ContextWindow > 0 && target.ContextWindow < lastCheckedWindow)) {
-			if target.ContextWindow > 0 {
-				lastCheckedWindow = target.ContextWindow
+		// error instead of looping on provider 400s. Track the effective window
+		// (falling back to DefaultContextTokens) so a zero target.ContextWindow
+		// on iteration 0 never disables the check on later iterations.
+		if bot.IsTask() && target != nil && !target.IsEnvFallback {
+			effWindow := e.applyResolvedTargetContext(bot, target).ContextWindow
+			if effWindow <= 0 {
+				effWindow = e.deps.Cfg.DefaultContextTokens
 			}
-			if ok, overflowNotice := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
-				e.clearLiveStream(pod.ID, bot.ID)
-				e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
-				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, overflowNotice)
-				finishTurnEvents(model.MailboxFailed)
-				return
+			shouldCheck := iter == 0 || (effWindow > 0 && (lastCheckedWindow == 0 || effWindow < lastCheckedWindow))
+			if effWindow > 0 {
+				lastCheckedWindow = effWindow
+			}
+			if shouldCheck {
+				if ok, overflowNotice, budgetErr := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
+					e.clearLiveStream(pod.ID, bot.ID)
+					if budgetErr != nil {
+						e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", budgetErr.Error())
+						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**Model budget exhausted**\n\n%s", budgetErr.Error()))
+					} else {
+						e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
+						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, overflowNotice)
+					}
+					finishTurnEvents(model.MailboxFailed)
+					return
+				}
 			}
 		}
 		modelName := target.ModelID
@@ -881,7 +917,6 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			ctx:              turnCtx,
 			pod:              pod,
 			bot:              bot,
-			taskTarget:       target,
 			chainID:          turnEv.chainID,
 			hop:              turnEv.hop,
 			requester:        turnEv.requester,
@@ -1334,46 +1369,13 @@ func promptBudgetForWindow(window, replyReserve int) int {
 	return 0
 }
 
-// estimatePromptTokensLocal computes a fast, side-effect-free token estimate
-// matching compaction.Compactor's heuristic (~4 chars/token) so the pre-turn
-// overflow gate avoids redundant Compactor.ContextUsage calls on normal turns.
-func estimatePromptTokensLocal(systemPrefix string, checkpoint *model.Checkpoint, recent []model.Message, tools []model.ToolDefinition) int {
-	est := func(s string) int {
-		if s == "" {
-			return 0
-		}
-		return (len(s) + 3) / 4
-	}
-	total := est(systemPrefix)
-	if len(tools) > 0 {
-		if raw, err := json.Marshal(tools); err == nil {
-			total += (len(raw) + 3) / 4
-		}
-	}
-	if checkpoint != nil {
-		total += est(checkpoint.SummaryMarkdown) + 20
-	}
-	for _, m := range recent {
-		if m.EventType == model.EventErrorNotice || m.Role == "system" {
-			continue
-		}
-		total += est(m.Content)
-		if m.Role != "assistant" {
-			total += est(m.ReasoningContent)
-		}
-		for _, tc := range m.ToolCalls {
-			total += est(tc.Function.Name) + est(tc.Function.Arguments) + 20
-		}
-	}
-	return total
-}
-
 // ensureFitsContextWindow checks whether the assembled prompt exceeds the
 // resolved model's prompt budget (e.g. after a live switch to a smaller-window
-// task model). Uses a side-effect-free local estimate first so normal turns
-// make zero extra Compactor.ContextUsage calls. When over budget, it runs
-// automatic compaction first and rebuilds the prompt; if still over budget, it
-// returns ok=false with a legible notice.
+// task model). Uses Compactor.ContextUsage so provider-reported prompt totals
+// (when larger than the local char heuristic) are honored. When over budget, it
+// runs automatic compaction first and rebuilds the prompt; if compaction fails
+// due to an exhausted grant budget, that error is surfaced directly instead of
+// being masked as a context-window overflow.
 func (e *Engine) ensureFitsContextWindow(
 	ctx, turnCtx context.Context,
 	pod model.Pod,
@@ -1385,9 +1387,9 @@ func (e *Engine) ensureFitsContextWindow(
 	promptRecent *[]model.Message,
 	chatMsgs *[]model.ChatMessage,
 	turnMedia *[]podMediaFile,
-) (bool, string) {
+) (bool, string, error) {
 	if e.deps.Compactor == nil || target == nil {
-		return true, ""
+		return true, "", nil
 	}
 	ctxBot := e.applyResolvedTargetContext(bot, target)
 	window := ctxBot.ContextWindow
@@ -1395,27 +1397,26 @@ func (e *Engine) ensureFitsContextWindow(
 		window = e.deps.Cfg.DefaultContextTokens
 	}
 	if window <= 0 {
-		return true, ""
+		return true, "", nil
 	}
 	overhead := e.promptOverheadFor(pod, ctxBot, target)
-	budget := promptBudgetForWindow(window, overhead.MaxTokens)
-	if budget <= 0 {
-		return true, ""
-	}
-	if estimatePromptTokensLocal(systemPrefix, *checkpoint, *promptRecent, overhead.Tools) <= budget {
-		return true, ""
-	}
 	usage := e.deps.Compactor.ContextUsage(ctxBot, *checkpoint, *promptRecent, systemPrefix, overhead)
+	effectiveWindow := window
 	if usage.Window > 0 {
-		budget = promptBudgetForWindow(usage.Window, overhead.MaxTokens)
+		effectiveWindow = usage.Window
 	}
-	if usage.Window <= 0 || budget <= 0 || usage.Tokens <= budget {
-		return true, ""
+	budget := promptBudgetForWindow(effectiveWindow, overhead.MaxTokens)
+	if effectiveWindow <= 0 || budget <= 0 || usage.Tokens <= budget {
+		return true, "", nil
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
 	ctxBot.Model = target.ModelID
 	cp, cerr := e.deps.Compactor.Compact(turnCtx, pod, ctxBot, systemPrefix, overhead)
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
+	if cerr != nil && errors.Is(cerr, model.ErrGrantBudgetExceeded) {
+		e.recordContextUsage(pod, bot.ID, usage)
+		return false, "", cerr
+	}
 	if cerr == nil && cp != nil {
 		_ = e.deps.Store.SetBotActiveCheckpoint(ctx, bot.ID, cp.ID)
 		e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
@@ -1430,12 +1431,12 @@ func (e *Engine) ensureFitsContextWindow(
 		usage = e.deps.Compactor.ContextUsage(ctxBot, *checkpoint, *promptRecent, systemPrefix, overhead)
 		e.recordContextUsage(pod, bot.ID, usage)
 		if usage.Tokens <= budget {
-			return true, ""
+			return true, "", nil
 		}
 	} else {
 		e.recordContextUsage(pod, bot.ID, usage)
 	}
-	return false, fmt.Sprintf("**Context exceeds model window (%d / %d tokens)**\n\nThis conversation exceeds the selected model's prompt budget (%d tokens within a %d-token window) even after attempting compaction. Switch to a model with a larger context window or start a new task.", usage.Tokens, usage.Window, budget, usage.Window)
+	return false, fmt.Sprintf("**Context exceeds model window (%d / %d tokens)**\n\nThis conversation exceeds the selected model's prompt budget (%d tokens within a %d-token window) even after attempting compaction. Switch to a model with a larger context window or start a new task.", usage.Tokens, effectiveWindow, budget, effectiveWindow), nil
 }
 
 func sanitizeResolveError(err error) string {
@@ -1773,6 +1774,11 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 // built-in Ratchet block first, then (when set) the bot's editable SystemPrompt
 // as a trailing "Bot Custom Instructions" section.
 func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model.Bot) (string, error) {
+	withhold := bot.IsTask() && e.isTaskParentContextWithheld(ctx, pod, bot)
+	return e.buildSystemPrefixWithWithhold(ctx, pod, bot, withhold)
+}
+
+func (e *Engine) buildSystemPrefixWithWithhold(ctx context.Context, pod model.Pod, bot model.Bot, withholdParentContext bool) (string, error) {
 	builtin, err := e.BuiltinSystemPrompt(ctx, pod, bot)
 	if err != nil {
 		return "", err
@@ -1780,8 +1786,7 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 	var b strings.Builder
 	b.WriteString(builtin)
 	if bot.IsTask() {
-		withhold := e.isTaskParentContextWithheld(ctx, pod, bot, nil)
-		b.WriteString(e.taskSystemSection(ctx, bot, withhold))
+		b.WriteString(e.taskSystemSection(ctx, bot, withholdParentContext))
 	}
 	if custom := strings.TrimSpace(bot.SystemPrompt); custom != "" {
 		b.WriteString("\n## Bot Custom Instructions\n")
@@ -2041,7 +2046,6 @@ type toolCtx struct {
 	ctx              context.Context
 	pod              model.Pod
 	bot              model.Bot
-	taskTarget       *model.LLMTarget
 	chainID          string
 	hop              int
 	requester        taskRequester

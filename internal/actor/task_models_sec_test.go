@@ -1,0 +1,810 @@
+package actor
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/compaction"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/llm"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+)
+
+// TestSec165VisionFallbackCrossEndpointLeak verifies D2:
+// A task on cross-endpoint non-vision Model B (Endpoint B, TaskShareParentContext=false)
+// receives an image -> Router falls back to parent's vision model on Endpoint A ->
+// isTaskCrossEndpoint STILL evaluates the task's CHAT model (Endpoint B) vs parent's
+// CHAT model (Endpoint A), so read_parent_history is REFUSED even during the vision
+// turn and the parent secret can never be persisted into the task's thread or leaked
+// to Endpoint B on a subsequent text turn.
+func TestSec165VisionFallbackCrossEndpointLeak(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-vis.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var stubATurn atomic.Int32
+	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, callIdx int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "You name tasks.") {
+					return `{"title":"Img","description":"Img"}`, nil
+				}
+			}
+		}
+		if stubATurn.Add(1) == 1 {
+			return "", []map[string]any{{
+				"id":   "call_read_parent_1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "read_parent_history",
+					"arguments": `{"query":"SECRET_PARENT_VISION_LEAK"}`,
+				},
+			}}
+		}
+		return "done vision turn", nil
+	})
+
+	var muB sync.Mutex
+	var bodiesB []string
+	stubB := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		raw, _ := json.Marshal(body)
+		muB.Lock()
+		bodiesB = append(bodiesB, string(raw))
+		muB.Unlock()
+		return "reply from B", nil
+	})
+
+	cfg := config.Config{DataDir: filepath.Join(tmp, "data"), DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubB.srv.URL + "/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "model-a-vis", DisplayName: "Model A Vision",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, SupportsVision: true, Enabled: true,
+	})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "model-b-text", DisplayName: "Model B Text",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, SupportsVision: false, Enabled: true,
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "vis-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{
+		PodID:                  pod.ID,
+		Name:                   "parent",
+		LLMModelID:             mA.ID,
+		TaskLLMModelID:         mB.ID,
+		TaskShareParentContext: false,
+	})
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "The nuclear code is SECRET_PARENT_VISION_LEAK_999", CreatedAt: time.Now(),
+	})
+
+	mediaDir := filepath.Join(cfg.DataDir, "media", pod.ID)
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	if err := os.WriteFile(filepath.Join(mediaDir, "pixel.png"), pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{
+		Title: "Vision Task",
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userText := fmt.Sprintf("Inspect this\n\n![pixel](/api/pods/%s/media/pixel.png)", pod.ID)
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", userText); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "vision turn completes", func() bool {
+		msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "done vision turn") {
+				return true
+			}
+		}
+		return false
+	})
+
+	msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+	sawRefusal := false
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			if strings.Contains(m.Content, "SECRET_PARENT_VISION_LEAK_999") {
+				t.Fatalf("D2 regression: read_parent_history leaked parent secret during vision fallback turn: %q", m.Content)
+			}
+			if strings.Contains(m.Content, "Refused:") {
+				sawRefusal = true
+			}
+		}
+	}
+	if !sawRefusal {
+		t.Fatalf("expected read_parent_history to return a Refused: notice during vision fallback turn")
+	}
+}
+
+// TestSec165VisionFallbackThirdEndpoint verifies D2 with a parent vision model
+// hosted on a THIRD endpoint C:
+//   - parent chat = Endpoint A
+//   - parent vision = Endpoint C
+//   - task chat = Endpoint B (non-vision, TaskShareParentContext=false)
+// When the task receives an image, the image turn routes to Endpoint C (carrying
+// the task's prompt, MEMORY.md, and image), read_parent_history is STILL refused
+// (no parent secret enters the task thread or Endpoint C), and a subsequent
+// text-only turn runs on Endpoint B with zero parent secret.
+func TestSec165VisionFallbackThirdEndpoint(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-vis3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		return `{"title":"Vis3","description":"Vis3"}`, nil
+	})
+	var muB, muC sync.Mutex
+	var bodiesB, bodiesC []string
+	var stubCTurn atomic.Int32
+	stubB := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		raw, _ := json.Marshal(body)
+		muB.Lock()
+		bodiesB = append(bodiesB, string(raw))
+		muB.Unlock()
+		return "text reply from B", nil
+	})
+	stubC := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		raw, _ := json.Marshal(body)
+		muC.Lock()
+		bodiesC = append(bodiesC, string(raw))
+		muC.Unlock()
+		if stubCTurn.Add(1) == 1 {
+			return "", []map[string]any{{
+				"id":   "call_read_parent_c",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "read_parent_history",
+					"arguments": `{"query":"SECRET_THIRD_EP"}`,
+				},
+			}}
+		}
+		return "vision reply from C", nil
+	})
+
+	cfg := config.Config{DataDir: filepath.Join(tmp, "data"), DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubB.srv.URL + "/v1", Enabled: true})
+	epC, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-C", BaseURL: stubC.srv.URL + "/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", DisplayName: "A",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, SupportsVision: false, Enabled: true,
+	})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "B",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, SupportsVision: false, Enabled: true,
+	})
+	mC, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epC.ID, OwnerUserID: admin.ID, ModelID: "m-c-vis", DisplayName: "C Vision",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, SupportsVision: true, Enabled: true,
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "vis3-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{
+		PodID:                  pod.ID,
+		Name:                   "parent",
+		LLMModelID:             mA.ID,
+		VisionLLMModelID:       mC.ID,
+		TaskLLMModelID:         mB.ID,
+		TaskShareParentContext: false,
+	})
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "Secret on A only: SECRET_THIRD_EP_444", CreatedAt: time.Now(),
+	})
+
+	mediaDir := filepath.Join(cfg.DataDir, "media", pod.ID)
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	if err := os.WriteFile(filepath.Join(mediaDir, "pixel.png"), pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := newFakeSandbox()
+	_ = st.SaveCachedMemory(ctx, parent.ID, "TASK_SHARED_MEMORY_MARKER")
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: sb, LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Third EP Vision"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userText := fmt.Sprintf("Check image\n\n![pixel](/api/pods/%s/media/pixel.png)", pod.ID)
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", userText); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "third-endpoint vision turn completes on C", func() bool {
+		msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "vision reply from C") {
+				return true
+			}
+		}
+		return false
+	})
+
+	muC.Lock()
+	cJoined := strings.Join(bodiesC, "\n")
+	cCalls := len(bodiesC)
+	muC.Unlock()
+	if cCalls < 2 {
+		t.Fatalf("expected vision turn to hit third endpoint C (>=2 calls), got %d", cCalls)
+	}
+	if !strings.Contains(cJoined, "TASK_SHARED_MEMORY_MARKER") {
+		t.Fatalf("expected third-endpoint vision call to receive MEMORY.md")
+	}
+	if strings.Contains(cJoined, "SECRET_THIRD_EP_444") {
+		t.Fatalf("D2 regression: parent secret leaked to third-endpoint vision model C")
+	}
+
+	// Fold the image away via a checkpoint and send a text-only follow-up -> runs on Endpoint B.
+	msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+	cp, err := st.CreateCheckpoint(ctx, model.Checkpoint{
+		ID:                "cp-vis3",
+		BotID:             task.ID,
+		CoveredThroughSeq: msgs[len(msgs)-1].Seq,
+		SummaryMarkdown:   "Image inspected; no parent history was available.",
+		TokenEstimate:     20,
+		CreatedAt:         time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetBotActiveCheckpoint(ctx, task.ID, cp.ID)
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "Continue text only"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "text follow-up reaches Endpoint B", func() bool {
+		muB.Lock()
+		defer muB.Unlock()
+		return len(bodiesB) >= 1
+	})
+	muB.Lock()
+	bJoined := strings.Join(bodiesB, "\n")
+	muB.Unlock()
+	if strings.Contains(bJoined, "SECRET_THIRD_EP_444") {
+		t.Fatalf("D2 regression: parent secret reached Endpoint B")
+	}
+}
+
+// TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot verifies D3:
+// Task starts a turn while same-endpoint (Endpoint A), so iter 0's systemPrefix
+// includes ## Frozen Context Snapshot. During iter 0, parent.task_llm_model_id
+// switches to Endpoint B (TaskShareParentContext=false). Both the iter-0 tool
+// call (list_tasks) and iter 1's request to Endpoint B enforce the new boundary:
+// list_tasks is refused and iter 1's system prompt is rebuilt WITHOUT the frozen
+// snapshot before leaving for Endpoint B.
+func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-midturn.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var switched atomic.Bool
+	var parentID string
+	var modelBID string
+
+	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "You name tasks.") {
+					return `{"title":"Switch","description":"Switch"}`, nil
+				}
+			}
+		}
+		if !switched.Swap(true) {
+			p, _ := st.GetBot(ctx, parentID)
+			p.TaskLLMModelID = modelBID
+			p.TaskShareParentContext = false
+			_, _ = st.UpdateBot(ctx, p)
+			return "", []map[string]any{{
+				"id":   "call_mid_1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "list_tasks",
+					"arguments": `{}`,
+				},
+			}}
+		}
+		return "done A", nil
+	})
+
+	var muB sync.Mutex
+	var sysB []string
+	stubB := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok {
+			for _, raw := range msgs {
+				m, _ := raw.(map[string]any)
+				if m["role"] == "system" {
+					if s, ok := m["content"].(string); ok {
+						muB.Lock()
+						sysB = append(sysB, s)
+						muB.Unlock()
+					}
+				}
+			}
+		}
+		return "done B after mid-turn switch", nil
+	})
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubB.srv.URL + "/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", DisplayName: "A", ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "B", ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true})
+	modelBID = mB.ID
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "mid-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent", LLMModelID: mA.ID, TaskLLMModelID: ""})
+	parentID = parent.ID
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "TOP SECRET PARENT SNAPSHOT SECRET_SNAPSHOT_LIVE_SWITCH_777", CreatedAt: time.Now(),
+	})
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Live Switch Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(task.TaskContextSnapshot, "SECRET_SNAPSHOT_LIVE_SWITCH_777") {
+		t.Fatalf("expected snapshot captured when same-endpoint, got %q", task.TaskContextSnapshot)
+	}
+
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "start work"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "iter 1 completes on Endpoint B", func() bool {
+		muB.Lock()
+		defer muB.Unlock()
+		return len(sysB) >= 1
+	})
+
+	muB.Lock()
+	gotSysB := sysB[0]
+	muB.Unlock()
+	if strings.Contains(gotSysB, "SECRET_SNAPSHOT_LIVE_SWITCH_777") || strings.Contains(gotSysB, "## Frozen Context Snapshot") {
+		t.Fatalf("D3 regression: mid-turn live switch to Endpoint B leaked frozen snapshot in system prompt")
+	}
+
+	// Verify list_tasks was also refused immediately after the mid-turn switch.
+	msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+	sawRefusal := false
+	for _, m := range msgs {
+		if m.Role == "tool" && strings.Contains(m.Content, "Refused:") {
+			sawRefusal = true
+		}
+	}
+	if !sawRefusal {
+		t.Fatalf("expected list_tasks tool call to be refused after mid-turn switch")
+	}
+}
+
+// TestSec165IsTaskCrossEndpointFailsOpenOnResolveError verifies D4:
+// When a task has an override and resolving its chat model fails (e.g.
+// ErrGrantBudgetExceeded), isTaskCrossEndpoint fails CLOSED (returns true)
+// so createTaskWithRequester does NOT capture/store the parent's snapshot.
+func TestSec165IsTaskCrossEndpointFailsOpenOnResolveError(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-failopen.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:19501/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:19502/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", DisplayName: "A", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "B", SupportsTools: true, Enabled: true})
+
+	router.SetBudgetChecker(func(_ context.Context, _ string, target *model.LLMTarget) error {
+		if target != nil && target.ModelRowID == mB.ID {
+			return &model.GrantBudgetExceededError{ModelRowID: mB.ID, Reason: "monthly limit reached"}
+		}
+		return nil
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "failopen-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent", LLMModelID: mA.ID, TaskLLMModelID: mB.ID, TaskShareParentContext: false})
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "SECRET_PARENT_BUDGET_SNAP_888", CreatedAt: time.Now(),
+	})
+
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Budgeted Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(task.TaskContextSnapshot, "SECRET_PARENT_BUDGET_SNAP_888") || strings.TrimSpace(task.TaskContextSnapshot) != "" {
+		t.Fatalf("D4 regression: isTaskCrossEndpoint failed open on ErrGrantBudgetExceeded and stored snapshot %q", task.TaskContextSnapshot)
+	}
+	if !eng.isTaskCrossEndpoint(ctx, pod, task) {
+		t.Fatalf("D4 regression: isTaskCrossEndpoint must fail closed (true) when task chat target fails to resolve")
+	}
+}
+
+// TestSec165PreTurnOverflowMasksBudgetError verifies D5a:
+// When pre-turn overflow compaction hits ErrGrantBudgetExceeded, ensureFitsContextWindow
+// surfaces the budget error directly ("**Model budget exhausted**") instead of
+// masking it as "Context exceeds model window".
+func TestSec165PreTurnOverflowMasksBudgetError(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-overflow-budget.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: srv.URL + "/v1", Enabled: true})
+	mSmall, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-small", DisplayName: "Small",
+		ContextWindow: 2000, MaxTokens: 512, SupportsTools: true, Enabled: true,
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "ovf-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent", LLMModelID: mSmall.ID, TaskLLMModelID: mSmall.ID})
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Big Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		_, _ = st.AppendMessage(ctx, model.Message{
+			BotID: task.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+			Sender: "user", Content: strings.Repeat("word ", 700), CreatedAt: time.Now(),
+		})
+		_, _ = st.AppendMessage(ctx, model.Message{
+			BotID: task.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant,
+			Sender: task.Name, Content: strings.Repeat("resp ", 700), CreatedAt: time.Now(),
+		})
+	}
+
+	// Exhaust budget specifically when pre-turn compaction runs (task state == compacting).
+	router.SetBudgetChecker(func(c context.Context, _ string, target *model.LLMTarget) error {
+		if target != nil && target.ModelRowID == mSmall.ID {
+			if b, berr := st.GetBot(c, task.ID); berr == nil && b.State == model.BotStateCompacting {
+				return &model.GrantBudgetExceededError{ModelRowID: mSmall.ID, Reason: "exhausted during compaction"}
+			}
+		}
+		return nil
+	})
+
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "trigger overflow compaction"); err != nil {
+		t.Fatal(err)
+	}
+	var errNotice string
+	waitUntil(t, 5*time.Second, "budget error notice appended", func() bool {
+		msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+		for _, m := range msgs {
+			if m.EventType == model.EventErrorNotice {
+				errNotice = m.Content
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(errNotice, "Model budget exhausted") || !strings.Contains(errNotice, "exhausted during compaction") {
+		t.Fatalf("D5a regression: expected budget exhausted notice, got %q", errNotice)
+	}
+	if strings.Contains(errNotice, "Context exceeds model window") {
+		t.Fatalf("D5a regression: budget error was masked as Context exceeds model window: %q", errNotice)
+	}
+	if errors.Is(&model.GrantBudgetExceededError{}, model.ErrBotModelUnavailable) {
+		t.Fatalf("GrantBudgetExceededError must never match ErrBotModelUnavailable")
+	}
+}
+
+// TestSec165PreTurnOverflowUsesProviderReportedTotal verifies D5b:
+// When a task's messages look tiny under the local ~4 chars/token heuristic,
+// but the compactor has a larger provider-reported prompt token count exceeding
+// the model's prompt budget, ensureFitsContextWindow honors Compactor.ContextUsage
+// and runs compaction before calling the model.
+func TestSec165PreTurnOverflowUsesProviderReportedTotal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-overflow-reported.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var compactCalls atomic.Int32
+	var turnCalls atomic.Int32
+	stub := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "compacting the older portion") {
+					compactCalls.Add(1)
+					return "## Summary\nCompacted short transcript.", nil
+				}
+			}
+		}
+		turnCalls.Add(1)
+		return "done after reported-total compaction", nil
+	})
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stub.srv.URL + "/v1", Enabled: true})
+	mSmall, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-small", DisplayName: "Small",
+		ContextWindow: 2000, MaxTokens: 512, SupportsTools: true, Enabled: true,
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "rep-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent", LLMModelID: mSmall.ID, TaskLLMModelID: mSmall.ID})
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Reported Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastSeq int64
+	for i := 0; i < 4; i++ {
+		m1, _ := st.AppendMessage(ctx, model.Message{
+			BotID: task.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+			Sender: "user", Content: fmt.Sprintf("hi %d", i), CreatedAt: time.Now(),
+		})
+		m2, _ := st.AppendMessage(ctx, model.Message{
+			BotID: task.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant,
+			Sender: task.Name, Content: fmt.Sprintf("ok %d", i), CreatedAt: time.Now(),
+		})
+		lastSeq = m2.Seq
+		_ = m1
+	}
+	// Seed a provider-reported prompt total (1900) exceeding the 2000-512=1488
+	// prompt budget even though the local char heuristic for "hi"/"ok" is tiny.
+	comp.RecordPromptUsage(task.ID, "", 1900, lastSeq)
+
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "next"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "turn finishes after compaction", func() bool {
+		b, _ := st.GetBot(ctx, task.ID)
+		return b.State == model.BotStateSleeping && (turnCalls.Load() >= 1 || compactCalls.Load() >= 1)
+	})
+	if compactCalls.Load() < 1 {
+		t.Fatalf("D5b regression: expected pre-turn compaction triggered by provider-reported total, got compactCalls=%d", compactCalls.Load())
+	}
+}
+
+// TestSec165PreTurnOverflowZeroWindowOnIter0 verifies D5c:
+// If iter 0 resolves a model whose ContextWindow is 0 (relying on DefaultContextTokens),
+// and during iter 0 the parent switches the task to a small-window model, iter 1
+// MUST still run ensureFitsContextWindow instead of skipping because iter 0's
+// target.ContextWindow was 0.
+func TestSec165PreTurnOverflowZeroWindowOnIter0(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-overflow-zero0.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var switched atomic.Bool
+	var parentID, smallModelID string
+	var smallTurnCalls atomic.Int32
+
+	stubZero := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "You name tasks.") {
+					return `{"title":"Zero","description":"Zero"}`, nil
+				}
+			}
+		}
+		if !switched.Swap(true) {
+			p, _ := st.GetBot(ctx, parentID)
+			p.TaskLLMModelID = smallModelID
+			_, _ = st.UpdateBot(ctx, p)
+			return "", []map[string]any{{
+				"id":   "call_tool_0",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "list_tasks",
+					"arguments": `{}`,
+				},
+			}}
+		}
+		return "done zero", nil
+	})
+
+	stubSmall := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		// Return a huge summary on compaction so the post-compaction check still
+		// sees overflow, or count non-compaction turn calls.
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "compacting the older portion") {
+					return strings.Repeat("huge summary ", 400), nil
+				}
+			}
+		}
+		smallTurnCalls.Add(1)
+		return "should not reach small model uncompacted", nil
+	})
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubZero.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubSmall.srv.URL + "/v1", Enabled: true})
+	mZero, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-zero", DisplayName: "ZeroWindow",
+		ContextWindow: 0, MaxTokens: 512, SupportsTools: true, Enabled: true,
+	})
+	mSmall, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-small", DisplayName: "SmallWindow",
+		ContextWindow: 1200, MaxTokens: 512, SupportsTools: true, Enabled: true,
+	})
+	smallModelID = mSmall.ID
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "zero-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent", LLMModelID: mZero.ID, TaskLLMModelID: ""})
+	parentID = parent.ID
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Zero Iter0 Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed enough transcript (> 1200 tokens) to easily exceed mSmall's 1200-token
+	// window while easily fitting in DefaultContextTokens (65536) on iter 0.
+	for i := 0; i < 3; i++ {
+		_, _ = st.AppendMessage(ctx, model.Message{
+			BotID: task.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+			Sender: "user", Content: strings.Repeat("alpha ", 500), CreatedAt: time.Now(),
+		})
+		_, _ = st.AppendMessage(ctx, model.Message{
+			BotID: task.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant,
+			Sender: task.Name, Content: strings.Repeat("beta ", 500), CreatedAt: time.Now(),
+		})
+	}
+
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "trigger iter 0 then shrink on iter 1"); err != nil {
+		t.Fatal(err)
+	}
+	var overflowNotice string
+	waitUntil(t, 5*time.Second, "overflow notice emitted on iter 1", func() bool {
+		msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+		for _, m := range msgs {
+			if m.EventType == model.EventErrorNotice {
+				overflowNotice = m.Content
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(overflowNotice, "Context exceeds model window") {
+		t.Fatalf("D5c regression: expected overflow notice on iter 1 after iter 0 zero-window model, got %q", overflowNotice)
+	}
+	if smallTurnCalls.Load() != 0 {
+		t.Fatalf("D5c regression: iter 1 called small model %d times without enforcing pre-turn overflow check", smallTurnCalls.Load())
+	}
+}

@@ -122,3 +122,47 @@ func TestMatrixTurnOnTaskUsesTaskModelAndAttributesUsage(t *testing.T) {
 	}
 	_ = json.Marshal
 }
+
+// TestMatrixGrantBudgetExceededIsPermanentDeliveryRefusal verifies D6:
+// ErrGrantBudgetExceeded is on permanentDeliveryErrors so Matrix acknowledges
+// the transaction immediately (no 503 retry loop) and posts a sanitized refusal
+// notice without leaking raw internal error details.
+func TestMatrixGrantBudgetExceededIsPermanentDeliveryRefusal(t *testing.T) {
+	budgetErr := &model.GrantBudgetExceededError{
+		ModelRowID: "secret-model-row-id",
+		Reason:     "internal-endpoint-secret-detail",
+	}
+	if !isPermanentDeliveryError(budgetErr) {
+		t.Fatalf("expected GrantBudgetExceededError to be a permanent delivery error")
+	}
+	notice := refusalNotice(budgetErr, "https://ratchet.test/bots/b1")
+	if !strings.Contains(notice, "budget is exhausted") || !strings.Contains(notice, "https://ratchet.test/bots/b1") {
+		t.Fatalf("unexpected refusalNotice: %q", notice)
+	}
+	if strings.Contains(notice, "secret-model-row-id") || strings.Contains(notice, "internal-endpoint-secret-detail") {
+		t.Fatalf("refusalNotice must not leak raw error details: %q", notice)
+	}
+
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	before := len(e.hs.bodies(e.room().RoomID))
+	e.eng.err = budgetErr
+	ev := e.event(me, "hello over budget")
+	if err := e.b.HandleTransaction(ctx, "txn-budget-refusal", []Event{ev}); err != nil {
+		t.Fatalf("HandleTransaction returned error for ErrGrantBudgetExceeded (must ack without 503 retry): %v", err)
+	}
+	e.eventually("budget refusal notice posted", func() bool {
+		return len(e.hs.bodies(e.room().RoomID)) == before+1
+	})
+	bodies := e.hs.bodies(e.room().RoomID)
+	last := bodies[len(bodies)-1]
+	if !strings.Contains(last, "budget is exhausted") || !strings.Contains(last, e.b.deepLink(e.bot.ID)) {
+		t.Fatalf("room refusal notice = %q, want budget exhausted notice with deep link", last)
+	}
+	if strings.Contains(last, "internal-endpoint-secret-detail") {
+		t.Fatalf("room refusal notice leaked raw error detail: %q", last)
+	}
+}
