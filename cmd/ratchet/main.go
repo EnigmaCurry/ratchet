@@ -22,6 +22,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
+	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/push"
@@ -79,6 +80,8 @@ func main() {
 			os.Exit(runDoctor(args[1:]))
 		case "sandbox":
 			os.Exit(runSandbox(args[1:]))
+		case "matrix":
+			os.Exit(runMatrix(args[1:]))
 		case "serve":
 			// same daemon boot as bare `ratchet`
 		}
@@ -345,6 +348,13 @@ func main() {
 		authMiddleware = auth.Middleware(cfg.AuthUserHeader, cfg.DevUser)
 	}
 
+	var bridge *matrix.Bridge
+	if cfg.MatrixEnabled {
+		bridge = matrix.New(cfg, st, engine, hub)
+	} else if err := st.SuspendMatrixRooms(context.Background()); err != nil {
+		log.Printf("ratchet [WARN] suspend matrix rooms: %v", err)
+	}
+
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -367,6 +377,7 @@ func main() {
 		UIHandler:       ui.Handler(),
 		Presence:        hub,
 		Push:            pushNotifier,
+		Matrix:          bridge,
 	})
 	engine.SetPreviewController(srv)
 
@@ -471,6 +482,14 @@ func main() {
 		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, epCount, modelCount, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
 	if cfg.PreviewEnabled() {
 		log.Printf("ratchet: Pod Preview enabled on %s (needs wildcard DNS and a certificate for that name)", cfg.PreviewWildcard())
+	}
+	if bridge != nil {
+		bridge.Start(ctx)
+		defer func() {
+			stop()
+			bridge.Wait()
+		}()
+		log.Printf("ratchet: Matrix bridge enabled (homeserver=%s, server_name=%s)", cfg.MatrixHomeserverURL, cfg.MatrixServerName)
 	}
 	if err := tlsMgr.Serve(ctx, srv); err != nil {
 		log.Fatalf("ratchet: server error: %v", err)

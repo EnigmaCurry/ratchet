@@ -320,6 +320,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		target.Role = role
 	}
+	wasDisabled := target.Disabled
 	if req.Disabled != nil {
 		target.Disabled = *req.Disabled
 	}
@@ -408,6 +409,11 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		// Disabling also ends the user's previews in proxy and dev modes,
 		// which have no login session to delete.
 		s.RevalidatePreviewSessions(r.Context())
+		if s.deps.Matrix != nil {
+			s.deps.Matrix.OnUserDisabled(r.Context(), updated.ID)
+		}
+	} else if wasDisabled && s.deps.Matrix != nil {
+		s.deps.Matrix.Kick()
 	}
 	writeJSON(w, http.StatusOK, updated)
 }

@@ -383,6 +383,9 @@ containers only when Quadlet manages them.
   `RATCHET_POD_MAX_MEMORY_MB`.
 - **Pod Preview:** set `RATCHET_PREVIEW_DOMAIN` to view HTTP servers running
   inside your Pods; see [Pod Preview](#pod-preview) below.
+- **Matrix bridge:** set `RATCHET_MATRIX_ENABLED=true` to chat with bots from
+  a Matrix client through your own homeserver; see
+  [matrix-bridge.md](matrix-bridge.md).
 - **Instance id:** every Pod container, workspace volume and network Ratchet
   creates carries the label `ratchet.instance=<id>`, so tools can tell one
   instance's resources from another's on a shared container host

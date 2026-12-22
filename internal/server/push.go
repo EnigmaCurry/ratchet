@@ -66,12 +66,34 @@ func (l *ipRateLimiter) record(key string) {
 	l.mu.Unlock()
 }
 
-// allowAndRecord atomically checks whether key is below the window limit and,
-// if so, records the current request under the same lock to prevent TOCTOU
-// concurrency races.
-func (l *ipRateLimiter) allowAndRecord(key string) bool {
-	ok, _ := l.acquire(key)
-	return ok
+// allowAndRecord atomically checks all keys against the window limit, prunes
+// expired entries (dropping empty map keys to bound growth), and records one
+// entry against every key if all are below the limit.
+func (l *ipRateLimiter) allowAndRecord(keys ...string) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keptByKey := make(map[string][]rateLimitEntry, len(keys))
+	for _, key := range keys {
+		kept := l.pruneLocked(key, now)
+		if len(kept) == 0 {
+			delete(l.windows, key)
+		} else {
+			l.windows[key] = kept
+		}
+		if len(kept) >= l.limit {
+			return false
+		}
+		keptByKey[key] = kept
+	}
+	for _, key := range keys {
+		l.nextID++
+		l.windows[key] = append(keptByKey[key], rateLimitEntry{at: now, id: l.nextID})
+	}
+	return true
 }
 
 // acquire atomically checks whether key is below the window limit and reserves
