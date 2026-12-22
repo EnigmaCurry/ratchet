@@ -2162,6 +2162,26 @@ function openArrangeMenu(trigger) {
   }
 }
 
+function scrollDisplayedChatTilesToBottom() {
+  if (typeof getVisibleTileLeaves !== "function" || typeof getTileElById !== "function") return;
+  for (const leaf of getVisibleTileLeaves()) {
+    if (!isChatTileLeaf(leaf)) continue;
+    const tileEl = getTileElById(leaf.id);
+    if (!tileEl || (tileEl.dataset && tileEl.dataset.toolKind)) continue;
+    if (typeof armOpenBottomPin === "function") {
+      armOpenBottomPin(tileEl);
+    } else {
+      const sc = typeof tileEl.querySelector === "function" ? tileEl.querySelector(".thread-scroll") : null;
+      if (!sc) continue;
+      if (typeof clearTurnJumpPending === "function") clearTurnJumpPending(tileEl);
+      if (typeof scrollToLatest === "function") scrollToLatest(tileEl);
+      else sc.scrollTop = sc.scrollHeight;
+      if (typeof syncLatestPill === "function") syncLatestPill(sc, tileEl);
+      if (typeof scheduleUpdateTurnNav === "function") scheduleUpdateTurnNav(tileEl);
+    }
+  }
+}
+
 function applyArrangeAlgo(algoId, opts = {}) {
   const algo = normalizeTileArrangeAlgo(algoId);
   state.arrangeAlgo = algo;
@@ -2181,6 +2201,7 @@ function applyArrangeAlgo(algoId, opts = {}) {
   if (state.narrowTileId && typeof showNarrowChat === "function") showNarrowChat({ skipRender: true });
   persistTileLayout();
   renderMain({ scroll: "keep" });
+  scrollDisplayedChatTilesToBottom();
   if (opts.restoreFocusSelector && typeof $ === "function") {
     const btn = $(opts.restoreFocusSelector);
     if (btn && typeof btn.focus === "function") btn.focus({ preventScroll: true });

@@ -154,6 +154,61 @@ A.showNarrowChat = (o) => {
 A.run('applyArrangeAlgo("columns")');
 assert.equal(leftSingleTool, 1, "left single-tool tucked view on arrange");
 assert.equal(A.state.narrowTileId, "", "narrowTileId cleared so arranged tiles render");
+
+// Arranging arms the app's open-bottom pin on every displayed chat tile (including
+// scrolled-up and unfocused ones) while leaving tool tiles untouched.
+A.state.tileMode = "wide";
+A.state.tileCollapsed = false;
+A.state.narrowTileId = "";
+const scrollRoot = S(
+  "sr1", "horizontal",
+  L("c1", "bot-a"),
+  S("sr2", "vertical", L("c2", "bot-b"), T("t1", "terminal"))
+);
+grid(A, scrollRoot);
+A.state.focusedTileId = "c1";
+const makeScrollBox = (top, height, clientHeight) => ({
+  _top: top,
+  scrollHeight: height,
+  clientHeight,
+  isConnected: true,
+  get scrollTop() { return this._top; },
+  set scrollTop(v) { this._top = Math.max(0, Math.min(Math.max(0, this.scrollHeight - this.clientHeight), v)); },
+});
+const c1Scroll = makeScrollBox(120, 3000, 600);
+const c2Scroll = makeScrollBox(40, 2600, 600);
+const t1Scroll = makeScrollBox(250, 2000, 600);
+const tileEls = new Map([
+  ["c1", { dataset: { tileId: "c1", botId: "bot-a" }, isConnected: true, querySelector: (s) => (s === ".thread-scroll" ? c1Scroll : null) }],
+  ["c2", { dataset: { tileId: "c2", botId: "bot-b" }, isConnected: true, querySelector: (s) => (s === ".thread-scroll" ? c2Scroll : null) }],
+  ["t1", { dataset: { tileId: "t1", toolKind: "terminal" }, isConnected: true, querySelector: (s) => (s === ".thread-scroll" ? t1Scroll : null) }],
+]);
+const armed = [];
+A.getTileElById = (id) => tileEls.get(id) || null;
+A.armOpenBottomPin = (el) => {
+  armed.push(el.dataset.tileId);
+  const sc = el.querySelector(".thread-scroll");
+  if (sc) sc.scrollTop = sc.scrollHeight;
+};
+
+A.run('applyArrangeAlgo("columns")');
+assert.deepEqual(armed, ["c1", "c2"], "arms open-bottom pin on displayed chat tiles only");
+assert.equal(c1Scroll.scrollTop, 2400, "focused scrolled-up chat tile scrolled to bottom");
+assert.equal(c2Scroll.scrollTop, 2000, "unfocused scrolled-up chat tile scrolled to bottom");
+assert.equal(t1Scroll.scrollTop, 250, "tool tile scroll untouched");
+
+// In tucked mode, only the displayed chat tiles are armed/scrolled to bottom.
+armed.length = 0;
+A.state.tileMode = "tucked";
+A.state.tileCollapsed = true;
+c1Scroll.scrollTop = 50;
+c2Scroll.scrollTop = 75;
+t1Scroll.scrollTop = 250;
+A.run('applyArrangeAlgo("rows")');
+assert.deepEqual(armed, ["c1", "c2"], "tucked: arms open-bottom pin on displayed chats only");
+assert.equal(c1Scroll.scrollTop, 2400, "tucked: displayed chat c1 scrolled to bottom");
+assert.equal(c2Scroll.scrollTop, 2000, "tucked: displayed chat c2 scrolled to bottom");
+assert.equal(t1Scroll.scrollTop, 250, "tucked: tool tile untouched");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
