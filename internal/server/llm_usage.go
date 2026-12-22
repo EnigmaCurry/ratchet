@@ -1,12 +1,26 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
+
+const (
+	llmUsageRateLimitMax        = 30
+	llmUsageRateLimitWindow     = time.Minute
+	defaultLLMUsageQueryTimeout = 5 * time.Second
+)
+
+// SetLLMUsageQueryTimeout overrides the per-request query deadline for
+// GET /api/account/llm/usage (intended for tests).
+func (s *Server) SetLLMUsageQueryTimeout(d time.Duration) {
+	s.llmUsageQueryTimeout = d
+}
 
 // handleGetAccountLLMUsage returns the authenticated caller's OWN token usage
 // (as spender) aggregated across daily rollups and raw 30-day ledger events.
@@ -19,6 +33,10 @@ import (
 func (s *Server) handleGetAccountLLMUsage(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.currentUser(w, r)
 	if !ok {
+		return
+	}
+	if s.llmUsageRateLimit != nil && !s.llmUsageRateLimit.allowAndRecord("user:"+u.ID) {
+		writeError(w, http.StatusTooManyRequests, "too many usage requests; try again shortly")
 		return
 	}
 	q := r.URL.Query()
@@ -34,7 +52,13 @@ func (s *Server) handleGetAccountLLMUsage(w http.ResponseWriter, r *http.Request
 	}
 	modelFilter := strings.TrimSpace(q.Get("model_id"))
 
-	ctx := r.Context()
+	timeout := s.llmUsageQueryTimeout
+	if timeout <= 0 {
+		timeout = defaultLLMUsageQueryTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
 	raw, err := s.deps.Store.QueryUserLLMUsage(ctx, model.LLMUsageQuery{
 		SpenderUserID: u.ID,
 		FromDay:       fromDay,
@@ -42,6 +66,10 @@ func (s *Server) handleGetAccountLLMUsage(w http.ResponseWriter, r *http.Request
 		LLMModelID:    modelFilter,
 	})
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			writeError(w, http.StatusServiceUnavailable, "usage query timed out; try a narrower date range")
+			return
+		}
 		s.writeStoreError(w, err)
 		return
 	}
@@ -56,27 +84,37 @@ func (s *Server) handleGetAccountLLMUsage(w http.ResponseWriter, r *http.Request
 			LLMUsageTotals: row.LLMUsageTotals,
 		}
 		if acc, aerr := s.deps.Store.GetAccessibleLLMModel(ctx, u.ID, row.LLMModelID); aerr == nil && acc != nil {
-			view.Deleted = false
-			view.ModelWireID = acc.Model.ModelID
-			if lbl := strings.TrimSpace(acc.Model.DisplayName); lbl != "" {
-				view.ModelLabel = lbl
+			if acc.Granted && (!acc.Model.Enabled || !acc.Endpoint.Enabled) {
+				// Granted model or its endpoint is disabled by its owner: hide
+				// live metadata just like /api/account/llm and revoked shares.
+				view.Deleted = false
+				view.Unavailable = true
+				view.Shared = false
+				view.ModelLabel = "unavailable model"
 			} else {
-				view.ModelLabel = acc.Model.ModelID
-			}
-			view.Shared = acc.Granted
-			if acc.Granted {
-				if acc.GrantorUsername != "" {
-					view.SharedBy = "@" + acc.GrantorUsername
-				} else if acc.GrantorDisplayName != "" {
-					view.SharedBy = acc.GrantorDisplayName
+				view.Deleted = false
+				view.ModelWireID = acc.Model.ModelID
+				if lbl := strings.TrimSpace(acc.Model.DisplayName); lbl != "" {
+					view.ModelLabel = lbl
+				} else {
+					view.ModelLabel = acc.Model.ModelID
+				}
+				view.Shared = acc.Granted
+				if acc.Granted {
+					if acc.GrantorUsername != "" {
+						view.SharedBy = "@" + acc.GrantorUsername
+					} else if acc.GrantorDisplayName != "" {
+						view.SharedBy = acc.GrantorDisplayName
+					}
 				}
 			}
 		} else if _, merr := s.deps.Store.GetLLMModel(ctx, row.LLMModelID); merr == nil {
 			// Model row still exists but the caller can no longer access it
 			// (e.g. revoked share or dormant grant). Never reveal its name,
-			// wire model ID, or grantor.
+			// wire model ID, shared status, or grantor.
 			view.Deleted = false
 			view.Unavailable = true
+			view.Shared = false
 			view.ModelLabel = "unavailable model"
 		}
 		byModel = append(byModel, view)

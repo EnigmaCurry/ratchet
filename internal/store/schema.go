@@ -555,7 +555,7 @@ var schemaStatements = []string{
 		day                    TEXT NOT NULL,
 		created_at             INTEGER NOT NULL
 	);`,
-	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_spender ON llm_usage_events(spender_user_id, day, llm_model_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_spender ON llm_usage_events(spender_user_id, day, llm_model_id, bot_id, purpose);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_owner ON llm_usage_events(endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_day ON llm_usage_events(day, id);`,
 

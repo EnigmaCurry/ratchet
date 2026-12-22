@@ -175,44 +175,16 @@ func (s *SQLiteStore) QueryUserLLMUsage(ctx context.Context, q model.LLMUsageQue
 
 	dailyWhere, dailyArgs := buildWhere("d")
 	rawWhere, rawArgs := buildWhere("e")
-	args := make([]any, 0, len(dailyArgs)+len(rawArgs))
-	args = append(args, dailyArgs...)
-	args = append(args, rawArgs...)
 
-	// Fetch at the rollup grain (day, model, owner, bot, purpose) across both
-	// strictly disjoint tables and fold in Go into totals + all 4 breakdowns
-	// in a single pass.
-	query := `
-		SELECT day, llm_model_id, endpoint_owner_user_id, bot_id, purpose,
-		       SUM(call_count), SUM(estimated_calls),
-		       SUM(prompt_tokens), SUM(completion_tokens),
-		       SUM(cached_prompt_tokens), SUM(cached_reported_calls),
-		       SUM(duration_ms)
-		FROM (
-			SELECT d.day, d.llm_model_id, d.endpoint_owner_user_id, d.bot_id, d.purpose,
-			       d.call_count, d.estimated_calls,
-			       d.prompt_tokens, d.completion_tokens,
-			       d.cached_prompt_tokens, d.cached_reported_calls,
-			       d.duration_ms
-			  FROM llm_usage_daily d
-			 WHERE ` + dailyWhere + `
-			UNION ALL
-			SELECT e.day, e.llm_model_id, e.endpoint_owner_user_id, e.bot_id, e.purpose,
-			       1 AS call_count, e.estimated AS estimated_calls,
-			       e.prompt_tokens, e.completion_tokens,
-			       COALESCE(e.cached_prompt_tokens, 0) AS cached_prompt_tokens,
-			       CASE WHEN e.cached_prompt_tokens IS NOT NULL THEN 1 ELSE 0 END AS cached_reported_calls,
-			       e.duration_ms
-			  FROM llm_usage_events e
-			 WHERE ` + rawWhere + `
-		)
-		GROUP BY day, llm_model_id, endpoint_owner_user_id, bot_id, purpose`
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// Read both strictly disjoint tables inside a single read-only transaction
+	// so concurrent RollupLLMUsage commits cannot double-count or omit a batch,
+	// while avoiding an outer GROUP BY over UNION ALL (which forces SQLite to
+	// materialize all raw rows into a temp B-tree).
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return model.LLMUsageStoreReport{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = tx.Rollback() }()
 
 	var totalAcc usageAcc
 	byModel := map[string]*modelUsageAcc{}
@@ -220,48 +192,89 @@ func (s *SQLiteStore) QueryUserLLMUsage(ctx context.Context, q model.LLMUsageQue
 	byPurpose := map[string]*usageAcc{}
 	byDay := map[string]*usageAcc{}
 
-	for rows.Next() {
-		var day, modelID, ownerID, botID, purpose string
-		var calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS int64
-		if err := rows.Scan(
-			&day, &modelID, &ownerID, &botID, &purpose,
-			&calls, &estCalls, &promptTok, &compTok, &cachedTok, &cachedCalls, &durMS,
-		); err != nil {
-			return model.LLMUsageStoreReport{}, err
-		}
-		totalAcc.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+	foldRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			var day, modelID, ownerID, botID, purpose string
+			var calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS int64
+			if err := rows.Scan(
+				&day, &modelID, &ownerID, &botID, &purpose,
+				&calls, &estCalls, &promptTok, &compTok, &cachedTok, &cachedCalls, &durMS,
+			); err != nil {
+				return err
+			}
+			totalAcc.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
 
-		ma := byModel[modelID]
-		if ma == nil {
-			ma = &modelUsageAcc{ownerID: ownerID}
-			byModel[modelID] = ma
-		} else if ma.ownerID == "" && ownerID != "" {
-			ma.ownerID = ownerID
-		}
-		ma.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+			ma := byModel[modelID]
+			if ma == nil {
+				ma = &modelUsageAcc{ownerID: ownerID}
+				byModel[modelID] = ma
+			} else if ma.ownerID == "" && ownerID != "" {
+				ma.ownerID = ownerID
+			}
+			ma.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
 
-		ba := byBot[botID]
-		if ba == nil {
-			ba = &usageAcc{}
-			byBot[botID] = ba
-		}
-		ba.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+			ba := byBot[botID]
+			if ba == nil {
+				ba = &usageAcc{}
+				byBot[botID] = ba
+			}
+			ba.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
 
-		pa := byPurpose[purpose]
-		if pa == nil {
-			pa = &usageAcc{}
-			byPurpose[purpose] = pa
-		}
-		pa.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+			pa := byPurpose[purpose]
+			if pa == nil {
+				pa = &usageAcc{}
+				byPurpose[purpose] = pa
+			}
+			pa.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
 
-		da := byDay[day]
-		if da == nil {
-			da = &usageAcc{}
-			byDay[day] = da
+			da := byDay[day]
+			if da == nil {
+				da = &usageAcc{}
+				byDay[day] = da
+			}
+			da.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
 		}
-		da.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+		return rows.Err()
 	}
-	if err := rows.Err(); err != nil {
+
+	// 1. Permanent UTC daily rollups (already at rollup grain — no GROUP BY).
+	dailyQuery := `
+		SELECT d.day, d.llm_model_id, d.endpoint_owner_user_id, d.bot_id, d.purpose,
+		       d.call_count, d.estimated_calls,
+		       d.prompt_tokens, d.completion_tokens,
+		       d.cached_prompt_tokens, d.cached_reported_calls,
+		       d.duration_ms
+		  FROM llm_usage_daily d
+		 WHERE ` + dailyWhere
+	dailyRows, err := tx.QueryContext(ctx, dailyQuery, dailyArgs...)
+	if err != nil {
+		return model.LLMUsageStoreReport{}, err
+	}
+	if err := foldRows(dailyRows); err != nil {
+		return model.LLMUsageStoreReport{}, err
+	}
+
+	// 2. Raw 30-day events grouped in exact idx_llm_usage_events_spender order
+	//    (spender_user_id, day, llm_model_id, bot_id, purpose) so SQLite
+	//    streams the GROUP BY without a temp B-tree.
+	rawQuery := `
+		SELECT e.day, e.llm_model_id, MAX(e.endpoint_owner_user_id), e.bot_id, e.purpose,
+		       COUNT(*),
+		       SUM(e.estimated),
+		       SUM(e.prompt_tokens),
+		       SUM(e.completion_tokens),
+		       SUM(COALESCE(e.cached_prompt_tokens, 0)),
+		       SUM(CASE WHEN e.cached_prompt_tokens IS NOT NULL THEN 1 ELSE 0 END),
+		       SUM(e.duration_ms)
+		  FROM llm_usage_events e
+		 WHERE ` + rawWhere + `
+		 GROUP BY e.day, e.llm_model_id, e.bot_id, e.purpose`
+	rawRows, err := tx.QueryContext(ctx, rawQuery, rawArgs...)
+	if err != nil {
+		return model.LLMUsageStoreReport{}, err
+	}
+	if err := foldRows(rawRows); err != nil {
 		return model.LLMUsageStoreReport{}, err
 	}
 

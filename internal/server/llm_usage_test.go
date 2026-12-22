@@ -208,8 +208,8 @@ func TestAccountLLMUsageAuthzPrivacyRedactionAndReadTimeResolution(t *testing.T)
 	if sm := modelByID[sharedModel.ID]; sm.ModelLabel != "Shared Qwen" || !sm.Shared || sm.SharedBy != "@admin" || sm.Deleted || sm.Unavailable {
 		t.Fatalf("unexpected sharedModel view: %+v", sm)
 	}
-	if rm := modelByID[revokedModel.ID]; rm.ModelLabel != "unavailable model" || !rm.Unavailable || rm.Deleted || rm.ModelWireID != "" || rm.SharedBy != "" {
-		t.Fatalf("revoked model should resolve as unavailable model (no name leak), got %+v", rm)
+	if rm := modelByID[revokedModel.ID]; rm.ModelLabel != "unavailable model" || !rm.Unavailable || rm.Deleted || rm.Shared || rm.ModelWireID != "" || rm.SharedBy != "" {
+		t.Fatalf("revoked model should resolve as unavailable model (no name/shared leak), got %+v", rm)
 	}
 	if dm := modelByID["m-deleted-uuid"]; dm.ModelLabel != "deleted model" || !dm.Deleted || dm.Unavailable {
 		t.Fatalf("deleted model view mismatch: %+v", dm)

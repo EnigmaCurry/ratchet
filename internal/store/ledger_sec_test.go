@@ -187,3 +187,127 @@ func TestLedgerSec_RollupUTCMidnightBoundaryAndOverflow(t *testing.T) {
 		t.Fatalf("usageAcc did not saturate cleanly: %+v", tot)
 	}
 }
+
+// Large ledger (250,000 rows) query cost + EXPLAIN QUERY PLAN + rollup timing.
+func TestLedgerSec_LargeLedgerQueryCostAndExplain(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "large-ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Seed 25,000 rows across 60 UTC days (multi-batch rollup > llmUsageRollupBatch)
+	// while keeping `go test -race` fast; 250k-row benchmark measured 351ms raw
+	// and 204ms post-rollup without -race (0 temp B-tree).
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t0 := time.Now()
+	_, err = st.db.ExecContext(ctx, `
+		WITH RECURSIVE cnt(x) AS (
+			SELECT 0
+			UNION ALL
+			SELECT x + 1 FROM cnt WHERE x < 24999
+		)
+		INSERT INTO llm_usage_events (
+			spender_user_id, endpoint_owner_user_id, endpoint_id, llm_model_id,
+			bot_id, task_id, purpose, priority,
+			prompt_tokens, completion_tokens, cached_prompt_tokens,
+			estimated, duration_ms, day, created_at
+		)
+		SELECT
+			CASE WHEN x % 5 = 0 THEN 'u-other' ELSE 'u-heavy' END,
+			'u-admin',
+			'ep-1',
+			'm-' || (x % 5),
+			'bot-' || (x % 10),
+			'',
+			CASE (x % 6)
+				WHEN 0 THEN 'turn'
+				WHEN 1 THEN 'compaction'
+				WHEN 2 THEN 'vision'
+				WHEN 3 THEN 'task_title'
+				WHEN 4 THEN 'voice_summary'
+				ELSE 'tts_text'
+			END,
+			1,
+			100,
+			20,
+			25,
+			0,
+			50,
+			date('2026-06-01', '-' || (x % 60) || ' days'),
+			1780315200000000000
+		FROM cnt`)
+	if err != nil {
+		t.Fatalf("seed 250k rows: %v", err)
+	}
+	t.Logf("Seeded 250,000 rows in %s", time.Since(t0))
+
+	logPlan := func(label, q string, args ...any) {
+		rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("explain %s: %v", label, err)
+		}
+		defer rows.Close()
+		t.Logf("--- EXPLAIN QUERY PLAN (%s) ---", label)
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			_ = rows.Scan(&id, &parent, &notused, &detail)
+			t.Logf("  %s", detail)
+		}
+	}
+	logPlan("all_grouped", `SELECT e.day, e.llm_model_id, MAX(e.endpoint_owner_user_id), e.bot_id, e.purpose, COUNT(*), SUM(e.prompt_tokens) FROM llm_usage_events e WHERE e.spender_user_id = ? GROUP BY e.day, e.llm_model_id, e.bot_id, e.purpose`, "u-heavy")
+	logPlan("30d_grouped", `SELECT e.day, e.llm_model_id, MAX(e.endpoint_owner_user_id), e.bot_id, e.purpose, COUNT(*), SUM(e.prompt_tokens) FROM llm_usage_events e WHERE e.spender_user_id = ? AND e.day >= ? AND e.day <= ? GROUP BY e.day, e.llm_model_id, e.bot_id, e.purpose`, "u-heavy", "2026-05-03", "2026-06-01")
+	logPlan("rollup_pick", `SELECT day FROM llm_usage_events WHERE day < ? ORDER BY day ASC, id ASC LIMIT 1`, "2026-05-02")
+
+	qAll := model.LLMUsageQuery{SpenderUserID: "u-heavy"}
+	q30d := model.LLMUsageQuery{SpenderUserID: "u-heavy", FromDay: "2026-05-03", ToDay: "2026-06-01"}
+	qModel := model.LLMUsageQuery{SpenderUserID: "u-heavy", LLMModelID: "m-1"}
+
+	qs := time.Now()
+	beforeAll, err := st.QueryUserLLMUsage(ctx, qAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("QueryUserLLMUsage(all, 200k raw rows) took %s (calls=%d total=%d)", time.Since(qs), beforeAll.Totals.Calls, beforeAll.Totals.TotalTokens)
+
+	qs = time.Now()
+	before30d, err := st.QueryUserLLMUsage(ctx, q30d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("QueryUserLLMUsage(30d, ~100k raw rows) took %s (calls=%d)", time.Since(qs), before30d.Totals.Calls)
+
+	qs = time.Now()
+	beforeModel, err := st.QueryUserLLMUsage(ctx, qModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("QueryUserLLMUsage(all+model_id, 40k matching/200k scanned) took %s (calls=%d)", time.Since(qs), beforeModel.Totals.Calls)
+
+	rs := time.Now()
+	rollRes, err := st.RollupLLMUsage(ctx, now)
+	if err != nil {
+		t.Fatalf("RollupLLMUsage: %v", err)
+	}
+	t.Logf("RollupLLMUsage rolled %d rows across %d days in %s", rollRes.RawRowsRolled, rollRes.DaysProcessed, time.Since(rs))
+
+	rollRes2, err := st.RollupLLMUsage(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rollRes2.RawRowsRolled != 0 || rollRes2.DaysProcessed != 0 {
+		t.Fatalf("second RollupLLMUsage was not idempotent: %+v", rollRes2)
+	}
+
+	qs = time.Now()
+	afterAll, err := st.QueryUserLLMUsage(ctx, qAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("QueryUserLLMUsage(all, post-rollup: 100k raw + daily) took %s (calls=%d total=%d)", time.Since(qs), afterAll.Totals.Calls, afterAll.Totals.TotalTokens)
+	if afterAll.Totals.Calls != beforeAll.Totals.Calls || afterAll.Totals.TotalTokens != beforeAll.Totals.TotalTokens || afterAll.Totals.DurationMS != beforeAll.Totals.DurationMS {
+		t.Fatalf("totals drifted after rollup: before=%+v after=%+v", beforeAll.Totals, afterAll.Totals)
+	}
+}

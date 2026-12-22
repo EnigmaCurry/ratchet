@@ -119,6 +119,8 @@ type Server struct {
 	webhookRateLimit       *ipRateLimiter
 	matrixRateLimit        *ipRateLimiter
 	llmProbeRateLimit      *ipRateLimiter
+	llmUsageRateLimit      *ipRateLimiter
+	llmUsageQueryTimeout   time.Duration
 	llmProbeSemMu          sync.Mutex
 	llmProbeInFlightGlobal int
 	llmProbeInFlightByUser map[string]int
@@ -156,6 +158,8 @@ func New(deps Deps) *Server {
 		webhookRateLimit:       newIPRateLimiter(120, time.Minute),
 		matrixRateLimit:        newIPRateLimiter(5, 15*time.Minute),
 		llmProbeRateLimit:      newIPRateLimiter(20, time.Minute),
+		llmUsageRateLimit:      newIPRateLimiter(llmUsageRateLimitMax, llmUsageRateLimitWindow),
+		llmUsageQueryTimeout:   defaultLLMUsageQueryTimeout,
 		llmProbeInFlightByUser: map[string]int{},
 		podSSH:                 newPodSSHManager(),
 	}

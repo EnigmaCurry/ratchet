@@ -26,6 +26,10 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "ratchet llm usage: unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
 
 	normRange, fromDay, toDay, valid := model.ResolveUsageDateRange(*rangeFlag, *fromFlag, *toFlag, time.Now().UTC())
 	if !valid {
@@ -51,7 +55,9 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 	modelFilter := strings.TrimSpace(*modelFlag)
 	if modelFilter != "" {
 		if acc, aerr := resolveAccessibleModelByRef(ctx, st, u.ID, modelFilter); aerr == nil && acc != nil {
-			modelFilter = acc.Model.ID
+			if !(acc.Granted && (!acc.Model.Enabled || !acc.Endpoint.Enabled)) {
+				modelFilter = acc.Model.ID
+			}
 		}
 		// Otherwise keep raw modelFilter so users can query historical deleted model IDs.
 	}
@@ -77,27 +83,37 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 			LLMUsageTotals: row.LLMUsageTotals,
 		}
 		if acc, aerr := st.GetAccessibleLLMModel(ctx, u.ID, row.LLMModelID); aerr == nil && acc != nil {
-			view.Deleted = false
-			view.ModelWireID = acc.Model.ModelID
-			if lbl := strings.TrimSpace(acc.Model.DisplayName); lbl != "" {
-				view.ModelLabel = lbl
+			if acc.Granted && (!acc.Model.Enabled || !acc.Endpoint.Enabled) {
+				// Granted model or its endpoint is disabled by its owner: hide
+				// live metadata just like /api/account/llm and revoked shares.
+				view.Deleted = false
+				view.Unavailable = true
+				view.Shared = false
+				view.ModelLabel = "unavailable model"
 			} else {
-				view.ModelLabel = acc.Model.ModelID
-			}
-			view.Shared = acc.Granted
-			if acc.Granted {
-				if acc.GrantorUsername != "" {
-					view.SharedBy = "@" + acc.GrantorUsername
-				} else if acc.GrantorDisplayName != "" {
-					view.SharedBy = acc.GrantorDisplayName
+				view.Deleted = false
+				view.ModelWireID = acc.Model.ModelID
+				if lbl := strings.TrimSpace(acc.Model.DisplayName); lbl != "" {
+					view.ModelLabel = lbl
+				} else {
+					view.ModelLabel = acc.Model.ModelID
+				}
+				view.Shared = acc.Granted
+				if acc.Granted {
+					if acc.GrantorUsername != "" {
+						view.SharedBy = "@" + acc.GrantorUsername
+					} else if acc.GrantorDisplayName != "" {
+						view.SharedBy = acc.GrantorDisplayName
+					}
 				}
 			}
 		} else if _, merr := st.GetLLMModel(ctx, row.LLMModelID); merr == nil {
 			// Model row still exists but caller can no longer access it
 			// (e.g. revoked share or dormant grant). Never reveal its name,
-			// wire model ID, or grantor.
+			// wire model ID, shared status, or grantor.
 			view.Deleted = false
 			view.Unavailable = true
+			view.Shared = false
 			view.ModelLabel = "unavailable model"
 		}
 		byModel = append(byModel, view)
@@ -173,8 +189,12 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 	}
 
 	rangeDesc := normRange
-	if fromDay != "" || toDay != "" {
+	if fromDay != "" && toDay != "" {
 		rangeDesc = fmt.Sprintf("%s (%s .. %s UTC)", normRange, fromDay, toDay)
+	} else if fromDay != "" {
+		rangeDesc = fmt.Sprintf("%s (from %s UTC)", normRange, fromDay)
+	} else if toDay != "" {
+		rangeDesc = fmt.Sprintf("%s (through %s UTC)", normRange, toDay)
 	}
 	fmt.Fprintf(out, "Token usage for %s (%s) — %s\n", u.Username, u.ID, rangeDesc)
 	fmt.Fprintf(out, "Total: %s tokens (prompt %s, completion %s, cached %s) across %d call(s)%s, duration %s\n",
