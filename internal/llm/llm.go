@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -439,7 +440,15 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		return model.ChatResponse{}, fmt.Errorf("llm: marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
+	var requestSent atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				requestSent.Store(true)
+			}
+		},
+	})
+	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		return model.ChatResponse{}, err
 	}
@@ -448,10 +457,13 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 
 	resp, err := c.httpc.Do(httpReq)
 	if err != nil {
-		// If the caller canceled/timed out after we dispatched the HTTP request,
-		// the endpoint may already have evaluated the prompt. Non-context dial /
-		// transport errors did not reach an upstream completion.
-		if ctx.Err() != nil {
+		// Record estimated spend only once the request headers and body have
+		// been written to the wire (WroteRequest with nil error). A call
+		// cancelled before dispatch, during dial/TLS, or while writing the
+		// request records nothing; once the body has been sent, cancellation or
+		// drop before response headers conservatively records estimated prompt
+		// spend since the upstream model may already be evaluating it.
+		if requestSent.Load() {
 			return model.ChatResponse{ReachedEndpoint: true}, c.scrubErr(err)
 		}
 		return model.ChatResponse{}, c.scrubErr(err)

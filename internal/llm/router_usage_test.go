@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -352,5 +355,199 @@ func TestRouterUsageWriteFailureDoesNotFailModelCall(t *testing.T) {
 	wrapped.mu.Unlock()
 	if calls == 0 {
 		t.Fatalf("expected async writer to attempt InsertLLMUsageBatch on Close")
+	}
+}
+
+func TestRouterUsagePreHeaderCancelOnlyRecordsAfterRequestBodyWritten(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "wire_cancel.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(t.TempDir(), "auth", "secrets.key"))
+
+	admin, err := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin, AllowPrivateLLMEndpoints: true})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	pod, err := st.CreatePod(ctx, model.Pod{ID: "pod-1", OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "main"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{ID: "bot-1", PodID: pod.ID, Name: "coder"})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	// 1. Endpoint whose TCP listener accepts connections and stalls the TLS
+	//    handshake, so the HTTP request body is NEVER written to the wire.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+	connAccepted := make(chan struct{}, 1)
+	stopAccept := make(chan struct{})
+	defer close(stopAccept)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		select {
+		case connAccepted <- struct{}{}:
+		default:
+		}
+		<-stopAccept
+	}()
+
+	epPreWire, err := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		ID:          "ep-prewire",
+		OwnerUserID: admin.ID,
+		Name:        "StalledTLS",
+		BaseURL:     "https://" + ln.Addr().String() + "/v1",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMEndpoint prewire: %v", err)
+	}
+	mdlPreWire, err := st.CreateLLMModel(ctx, model.LLMModel{
+		ID:          "m-prewire",
+		EndpointID:  epPreWire.ID,
+		OwnerUserID: admin.ID,
+		ModelID:     "m-prewire",
+		DisplayName: "PreWire",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMModel prewire: %v", err)
+	}
+
+	// 2. Endpoint that receives the complete HTTP request body and then stalls
+	//    before writing response headers (simulating prompt eval / TTFT).
+	bodyReceived := make(chan struct{}, 1)
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case bodyReceived <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer stallSrv.Close()
+
+	epPostWire, err := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		ID:          "ep-postwire",
+		OwnerUserID: admin.ID,
+		Name:        "StalledHeaders",
+		BaseURL:     stallSrv.URL + "/v1",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMEndpoint postwire: %v", err)
+	}
+	mdlPostWire, err := st.CreateLLMModel(ctx, model.LLMModel{
+		ID:          "m-postwire",
+		EndpointID:  epPostWire.ID,
+		OwnerUserID: admin.ID,
+		ModelID:     "m-postwire",
+		DisplayName: "PostWire",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMModel postwire: %v", err)
+	}
+
+	router := llm.NewRouter(st, sealer, config.Config{DefaultContextTokens: 65536})
+	defer router.Close()
+
+	// Case A: Cancelled during stalled TLS handshake (before request written).
+	bot.LLMModelID = mdlPreWire.ID
+	targetPre, err := router.ResolveBotModel(ctx, pod, bot, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel prewire: %v", err)
+	}
+	preCtx, preCancel := context.WithCancel(ctx)
+	preDone := make(chan error, 1)
+	go func() {
+		_, cerr := router.CompleteStream(preCtx, model.ChatRequest{
+			Priority: model.PriorityUI, UserID: admin.ID, BotID: bot.ID,
+			Purpose: model.UsagePurposeTurn, Target: targetPre,
+			Messages: []model.ChatMessage{{Role: "user", Content: "cancelled before request written"}},
+		}, nil)
+		preDone <- cerr
+	}()
+	select {
+	case <-connAccepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for TCP connection to stalled TLS listener")
+	}
+	preCancel()
+	if cerr := <-preDone; cerr == nil {
+		t.Fatal("expected error from pre-wire cancellation")
+	}
+
+	// Case B: Cancelled after request body is written to the wire, before
+	// response headers arrive.
+	bot.LLMModelID = mdlPostWire.ID
+	targetPost, err := router.ResolveBotModel(ctx, pod, bot, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel postwire: %v", err)
+	}
+	wroteReq := make(chan struct{}, 1)
+	postCtx, postCancel := context.WithCancel(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				select {
+				case wroteReq <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}))
+	postDone := make(chan error, 1)
+	go func() {
+		_, cerr := router.CompleteStream(postCtx, model.ChatRequest{
+			Priority: model.PriorityUI, UserID: admin.ID, BotID: bot.ID,
+			Purpose: model.UsagePurposeTurn, Target: targetPost,
+			Messages: []model.ChatMessage{{Role: "user", Content: strings.Repeat("prompt payload ", 40)}},
+		}, nil)
+		postDone <- cerr
+	}()
+	select {
+	case <-wroteReq:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for WroteRequest")
+	}
+	select {
+	case <-bodyReceived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to receive request body")
+	}
+	postCancel()
+	if cerr := <-postDone; cerr == nil {
+		t.Fatal("expected error from post-wire cancellation")
+	}
+
+	// Wait briefly for async afterDispatch enqueue, then flush.
+	time.Sleep(50 * time.Millisecond)
+	if err := router.FlushUsage(ctx); err != nil {
+		t.Fatalf("FlushUsage: %v", err)
+	}
+
+	rep, err := st.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: admin.ID})
+	if err != nil {
+		t.Fatalf("QueryUserLLMUsage: %v", err)
+	}
+	if rep.Totals.Calls != 1 || rep.Totals.EstimatedCalls != 1 {
+		t.Fatalf("expected exactly 1 estimated call (post-wire only), got %+v", rep.Totals)
+	}
+	if len(rep.ByModel) != 1 || rep.ByModel[0].LLMModelID != mdlPostWire.ID {
+		t.Fatalf("expected only post-wire model %q recorded, got %+v", mdlPostWire.ID, rep.ByModel)
+	}
+	if rep.Totals.PromptTokens <= 0 || rep.Totals.CompletionTokens != 0 {
+		t.Fatalf("expected positive estimated prompt tokens and 0 completion tokens, got %+v", rep.Totals)
 	}
 }
