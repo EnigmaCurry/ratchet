@@ -602,8 +602,8 @@ func TestTemporaryInboundFailureIsRetriedThenDropped(t *testing.T) {
 	if got := e.prompts(); len(got) != 1 {
 		t.Fatalf("prompts = %q", got)
 	}
-	// One event that always fails must not block the queue forever.
-	e.eng.err = errors.New("always")
+	// One event that always fails transiently must not block the queue forever.
+	e.eng.err = errors.New("database is locked")
 	bad := e.event(me, "poison")
 	tries := 0
 	for e.b.HandleEvents(ctx, []Event{bad}) != nil {
@@ -1385,4 +1385,133 @@ func TestTypingIndicatorCleanupOnDeleteDisableTimeoutAndShutdown(t *testing.T) {
 	if typingEntry(e.bot.ID) {
 		t.Fatal("b.typing entry survived bridge shutdown")
 	}
+}
+
+func TestTransactionIDPersistedAcrossRestart(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	// Failed transaction must NOT be persisted as seen.
+	ev1 := e.event(me, "transient first")
+	e.eng.err = errors.New("database is locked")
+	if err := e.b.HandleTransaction(ctx, "txn-retry", []Event{ev1}); err == nil {
+		t.Fatal("expected error for transient failure")
+	}
+	e.eng.err = nil
+	if err := e.b.HandleTransaction(ctx, "txn-retry", []Event{ev1}); err != nil {
+		t.Fatalf("retry after recovery: %v", err)
+	}
+	if got := e.prompts(); len(got) != 1 || got[0] != "transient first" {
+		t.Fatalf("prompts = %q", got)
+	}
+
+	// Restart bridge: re-sending the acknowledged txnID (even with a new event
+	// ID to prove txn-level short-circuiting) must acknowledge without
+	// reprocessing.
+	e.stop()
+	e.start()
+	ev2 := e.event(me, "should not run under already-seen txn")
+	if err := e.b.HandleTransaction(ctx, "txn-retry", []Event{ev2}); err != nil {
+		t.Fatalf("replayed txn after restart: %v", err)
+	}
+	if got := e.prompts(); len(got) != 1 {
+		t.Fatalf("replayed txn after restart was reprocessed: %q", got)
+	}
+}
+
+func TestNonTransientEngineRefusalHandledWithNotice(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	refusals := []error{
+		model.ErrPodLocked,
+		model.ErrUserDisabled,
+		errors.New("no LLM model configured for this bot (409)"),
+	}
+	for i, refusal := range refusals {
+		before := len(e.hs.bodies(e.room().RoomID))
+		e.eng.err = refusal
+		ev := e.event(me, fmt.Sprintf("prompt %d", i))
+		if err := e.b.HandleTransaction(ctx, fmt.Sprintf("txn-refuse-%d", i), []Event{ev}); err != nil {
+			t.Fatalf("refusal %v returned error (must not 503-retry): %v", refusal, err)
+		}
+		e.eventually("refusal notice posted", func() bool {
+			return len(e.hs.bodies(e.room().RoomID)) == before+1
+		})
+		bodies := e.hs.bodies(e.room().RoomID)
+		last := bodies[len(bodies)-1]
+		if !strings.Contains(last, "could not accept this message") || !strings.Contains(last, e.b.deepLink(e.bot.ID)) {
+			t.Fatalf("refusal notice = %q, want link to Ratchet", last)
+		}
+		if strings.Contains(last, "409") {
+			t.Fatalf("refusal notice leaked raw internal error: %q", last)
+		}
+	}
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("refused prompts unexpectedly delivered: %q", got)
+	}
+}
+
+func TestSpawnWakeShutdownNoRaceAndCancelsRetryTimers(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+
+	// Trigger an outbound retry timer.
+	e.hs.mu.Lock()
+	e.hs.fail = func(p string) int {
+		if strings.Contains(p, "/send/") {
+			return 502
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+	e.reply("triggers retry timer")
+	e.eventually("retry timer armed", func() bool {
+		e.b.mu.Lock()
+		defer e.b.mu.Unlock()
+		s := e.b.senders[e.bot.ID]
+		return s != nil && s.retry != nil
+	})
+
+	// Hammer spawn and wake concurrently with shutdown under -race.
+	var hammerWG sync.WaitGroup
+	done := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		hammerWG.Add(1)
+		go func() {
+			defer hammerWG.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					e.b.spawn(time.Second, func(ctx context.Context) {
+						select {
+						case <-ctx.Done():
+						case <-time.After(time.Millisecond):
+						}
+					})
+					e.b.wake(e.bot.ID)
+				}
+			}
+		}()
+	}
+	time.Sleep(15 * time.Millisecond)
+	e.stop()
+	close(done)
+	hammerWG.Wait()
+
+	// All retry timers must have been stopped on shutdown.
+	e.b.mu.Lock()
+	for id, s := range e.b.senders {
+		if s.retry != nil {
+			t.Errorf("sender %s still has active retry timer after shutdown", id)
+		}
+	}
+	e.b.mu.Unlock()
 }

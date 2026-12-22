@@ -25,7 +25,7 @@ type sender struct {
 func (b *Bridge) wake(botID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if botID == "" || b.ctx.Err() != nil {
+	if botID == "" || b.stopping || b.ctx.Err() != nil {
 		return
 	}
 	s := b.senders[botID]
@@ -61,7 +61,7 @@ func (b *Bridge) runSender(ctx context.Context, botID string, s *sender) {
 	for {
 		err := b.drain(ctx, botID)
 		b.mu.Lock()
-		if ctx.Err() != nil {
+		if b.stopping || ctx.Err() != nil {
 			s.running = false
 			b.mu.Unlock()
 			return
@@ -73,8 +73,11 @@ func (b *Bridge) runSender(ctx context.Context, botID string, s *sender) {
 			s.retry = time.AfterFunc(delay, func() {
 				b.mu.Lock()
 				s.retry = nil
+				stopped := b.stopping || b.ctx.Err() != nil
 				b.mu.Unlock()
-				b.wake(botID)
+				if !stopped {
+					b.wake(botID)
+				}
 			})
 			first := s.failures == 1
 			b.mu.Unlock()
@@ -361,7 +364,7 @@ func (b *Bridge) onBotState(ev model.SSEEvent) {
 
 	b.mu.Lock()
 	sess, on := b.typing[ev.BotID]
-	if busy == on || b.ctx.Err() != nil {
+	if busy == on || b.stopping || b.ctx.Err() != nil {
 		b.mu.Unlock()
 		return
 	}

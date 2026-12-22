@@ -26,6 +26,11 @@ const (
 	maxAdmitAttempts = 5
 	typingTimeout = 30 * time.Second
 	typingRefresh = 20 * time.Second
+	// maxBackgroundConcurrency caps simultaneous homeserver calls from best-effort
+	// background tasks (notices, read receipts, typing clears).
+	maxBackgroundConcurrency = 16
+	// maxBackgroundPending caps total queued + running background tasks.
+	maxBackgroundPending = 256
 )
 
 // typingMaxLifetime caps how long a typing indicator goroutine may stay alive
@@ -75,6 +80,8 @@ type Store interface {
 
 	HasMatrixSeenEvent(ctx context.Context, eventID string) (bool, error)
 	RecordMatrixSeenEvent(ctx context.Context, eventID string, at time.Time) error
+	HasMatrixTransaction(ctx context.Context, txnID string) (bool, error)
+	RecordMatrixTransaction(ctx context.Context, txnID string, at time.Time) error
 }
 
 // Engine delivers a message to a bot's main thread. Repeating a requestID must
@@ -91,13 +98,18 @@ type Bridge struct {
 	hub    model.EventBroadcaster
 	client *Client
 
-	kick chan struct{} // wakes the reconciler
-	wg   sync.WaitGroup
+	kick      chan struct{} // wakes the reconciler
+	bgSem     chan struct{} // bounds concurrent background tasks
+	bgPending chan struct{} // bounds queued + running background tasks
+	wg        sync.WaitGroup
 
-	mu         sync.Mutex
-	ctx        context.Context // set by Start; its end stops everything
-	registered map[string]bool // localparts known to exist
-	reinvite   map[string]bool // Pods whose owner asked for new invitations
+	mu          sync.Mutex
+	ctx         context.Context    // set by Start; its end stops everything
+	cancel      context.CancelFunc // cancels ctx on Wait
+	stopping    bool               // set before wg.Wait so wg.Add never races Wait
+	lastDropLog time.Time          // rate-limits background queue full log lines
+	registered map[string]bool    // localparts known to exist
+	reinvite   map[string]bool    // Pods whose owner asked for new invitations
 	senders    map[string]*sender
 	typing     map[string]*typingSession
 	attempts   map[string]int // failed admissions by event ID
@@ -112,6 +124,8 @@ func New(cfg config.Config, store Store, engine Engine, hub model.EventBroadcast
 		cfg: cfg, store: store, engine: engine, hub: hub,
 		client:     NewClient(cfg, nil),
 		kick:       make(chan struct{}, 1),
+		bgSem:      make(chan struct{}, maxBackgroundConcurrency),
+		bgPending:  make(chan struct{}, maxBackgroundPending),
 		ctx:        context.Background(),
 		registered: map[string]bool{},
 		reinvite:   map[string]bool{},
@@ -123,33 +137,88 @@ func New(cfg config.Config, store Store, engine Engine, hub model.EventBroadcast
 }
 
 // Start runs the bridge until ctx ends. Homeserver problems never stop it.
-func (b *Bridge) Start(ctx context.Context) {
+func (b *Bridge) Start(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
 	b.mu.Lock()
 	b.ctx = ctx
-	b.mu.Unlock()
+	b.cancel = cancel
+	b.stopping = false
 	b.wg.Add(2)
+	b.mu.Unlock()
 	go b.reconcileLoop(ctx)
 	go b.watch(ctx)
 }
 
 // Wait blocks until every goroutine has stopped, after Start's context ends.
-func (b *Bridge) Wait() { b.wg.Wait() }
-
-func (b *Bridge) background() context.Context {
+// It stops pending retry timers and prevents concurrent callers from starting
+// new background work while waiting.
+func (b *Bridge) Wait() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.ctx
+	b.stopping = true
+	cancel := b.cancel
+	cancels := b.stopTimersAndTypingLocked()
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, c := range cancels {
+		c()
+	}
+	b.wg.Wait()
 }
 
-// spawn runs fn in the background with a time limit.
+// stopTimersAndTypingLocked stops every outbound retry timer and detaches all
+// typing sessions. Caller must hold b.mu and invoke the returned cancel funcs
+// after releasing b.mu.
+func (b *Bridge) stopTimersAndTypingLocked() []context.CancelFunc {
+	for _, s := range b.senders {
+		if s.retry != nil {
+			s.retry.Stop()
+			s.retry = nil
+		}
+	}
+	var cancels []context.CancelFunc
+	for botID, sess := range b.typing {
+		cancels = append(cancels, sess.cancel)
+		delete(b.typing, botID)
+	}
+	return cancels
+}
+
+// spawn runs fn in the background with a time limit and bounded concurrency.
 func (b *Bridge) spawn(limit time.Duration, fn func(ctx context.Context)) {
-	parent := b.background()
-	if parent.Err() != nil {
+	b.mu.Lock()
+	if b.stopping || b.ctx.Err() != nil {
+		b.mu.Unlock()
+		return
+	}
+	parent := b.ctx
+	select {
+	case b.bgPending <- struct{}{}:
+	default:
+		shouldLog := time.Since(b.lastDropLog) >= 10*time.Second
+		if shouldLog {
+			b.lastDropLog = time.Now()
+		}
+		b.mu.Unlock()
+		if shouldLog {
+			log.Printf("ratchet [WARN] matrix: background task queue full; dropping task")
+		}
 		return
 	}
 	b.wg.Add(1)
+	b.mu.Unlock()
 	go func() {
-		defer b.wg.Done()
+		defer func() {
+			<-b.bgPending
+			b.wg.Done()
+		}()
+		select {
+		case b.bgSem <- struct{}{}:
+		case <-parent.Done():
+			return
+		}
+		defer func() { <-b.bgSem }()
 		ctx, cancel := context.WithTimeout(parent, limit)
 		defer cancel()
 		fn(ctx)
@@ -285,8 +354,24 @@ func (b *Bridge) noticeLaterForEvent(r model.MatrixRoom, eventID, text string) {
 // Matrix -> Ratchet
 // ---------------------------------------------------------------------------
 
-// HandleEvents implements EventSink.
+// HandleEvents processes a slice of events without a homeserver transaction ID.
 func (b *Bridge) HandleEvents(ctx context.Context, events []Event) error {
+	return b.HandleTransaction(ctx, "", events)
+}
+
+// HandleTransaction implements EventSink. A non-empty txnID that has already
+// been acknowledged is accepted immediately without reprocessing, including
+// across restarts.
+func (b *Bridge) HandleTransaction(ctx context.Context, txnID string, events []Event) error {
+	if txnID != "" {
+		seen, err := b.store.HasMatrixTransaction(ctx, txnID)
+		if err != nil {
+			return fmt.Errorf("txn %s: %w", txnID, err)
+		}
+		if seen {
+			return nil
+		}
+	}
 	for _, ev := range events {
 		err := b.handleEvent(ctx, ev)
 		if err == nil {
@@ -298,8 +383,16 @@ func (b *Bridge) HandleEvents(ctx context.Context, events []Event) error {
 		}
 		b.forgetAttempts(ev.ID)
 		log.Printf("ratchet [ERROR] matrix: giving up on event %s in %s: %v", ev.ID, ev.RoomID, err)
-		if room, rerr := b.store.GetMatrixRoomByID(ctx, ev.RoomID); rerr == nil {
-			b.noticeLater(room, "Ratchet could not accept that message. Please send it again.")
+		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
+		if ev.Type == "m.room.message" {
+			if room, rerr := b.store.GetMatrixRoomByID(ctx, ev.RoomID); rerr == nil && ev.Sender == room.MXID {
+				b.noticeLaterForEvent(room, ev.ID, "Ratchet could not accept that message. Please send it again.")
+			}
+		}
+	}
+	if txnID != "" {
+		if err := b.store.RecordMatrixTransaction(ctx, txnID, time.Now()); err != nil {
+			return fmt.Errorf("record txn %s: %w", txnID, err)
 		}
 	}
 	return nil
@@ -404,13 +497,60 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		return nil // deleted meanwhile
 	}
 	if err != nil {
-		return err
+		if isTransientDeliveryError(ctx, err) {
+			return err
+		}
+		// Non-transient refusal (e.g. locked Pod, disabled account, or
+		// unconfigured LLM model): acknowledge the transaction and tell the
+		// owner rather than stalling the homeserver queue with 503 retries.
+		log.Printf("ratchet [WARN] matrix: engine refused event %s for bot %s: %v", ev.ID, room.BotID, err)
+		b.noticeLaterForEvent(room, ev.ID, "Not delivered: Ratchet could not accept this message right now. Check the bot in Ratchet: "+b.deepLink(room.BotID))
+		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
+		return nil
 	}
 	_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 	b.spawn(noticeTimeout, func(ctx context.Context) {
 		_ = b.client.MarkRead(ctx, room.RoomID, b.ghostID(room.BotID), ev.ID)
 	})
 	return nil
+}
+
+// isTransientDeliveryError reports whether an error from Engine.SendUserMessageFrom
+// should be retried by returning HTTP 503 to the homeserver. Unknown errors
+// are treated as non-transient refusals so permanent rejections (such as an
+// unconfigured model) are surfaced in the room rather than stalling delivery.
+func isTransientDeliveryError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var temp interface{ Temporary() bool }
+	if errors.As(err, &temp) && temp.Temporary() {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"database is locked",
+		"database table is locked",
+		"sqlite_busy",
+		"sqlite_locked",
+		"disk i/o",
+		"i/o error",
+		"temporarily unavailable",
+		"try again",
+		"deadlock",
+	} {
+		if strings.Contains(low, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // authorize reports whether sender may talk to a room's bot, and returns the

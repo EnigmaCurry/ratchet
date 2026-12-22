@@ -421,6 +421,39 @@ func (s *SQLiteStore) RecordMatrixSeenEvent(ctx context.Context, eventID string,
 	})
 }
 
+// HasMatrixTransaction reports whether an appservice transaction ID has
+// already been acknowledged.
+func (s *SQLiteStore) HasMatrixTransaction(ctx context.Context, txnID string) (bool, error) {
+	if txnID == "" {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM matrix_transactions WHERE txn_id = ?`, txnID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// RecordMatrixTransaction persists an acknowledged appservice transaction ID
+// across restarts and prunes entries older than the retention window.
+func (s *SQLiteStore) RecordMatrixTransaction(ctx context.Context, txnID string, at time.Time) error {
+	if txnID == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = nowUTC()
+	}
+	cutoff := toNanos(at.Add(-matrixDedupRetention))
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO matrix_transactions (txn_id, seen_at) VALUES (?, ?)`, txnID, toNanos(at)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM matrix_transactions WHERE seen_at < ?`, cutoff)
+		return err
+	})
+}
+
 func (s *SQLiteStore) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

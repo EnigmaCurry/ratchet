@@ -106,15 +106,19 @@ func TestRegistrationYAML(t *testing.T) {
 	}
 }
 
-type sinkFunc func(context.Context, []Event) error
+type sinkFunc func(context.Context, string, []Event) error
 
-func (f sinkFunc) HandleEvents(ctx context.Context, ev []Event) error { return f(ctx, ev) }
+func (f sinkFunc) HandleTransaction(ctx context.Context, txnID string, ev []Event) error {
+	return f(ctx, txnID, ev)
+}
 
 func TestAppserviceHandler(t *testing.T) {
 	token := strings.Repeat("b", 64)
 	var got []Event
+	var gotTxnIDs []string
 	var sinkErr error
-	h := NewAppserviceHandler(token, sinkFunc(func(_ context.Context, ev []Event) error {
+	h := NewAppserviceHandler(token, sinkFunc(func(_ context.Context, txnID string, ev []Event) error {
+		gotTxnIDs = append(gotTxnIDs, txnID)
 		got = append(got, ev...)
 		return sinkErr
 	}))
@@ -150,15 +154,21 @@ func TestAppserviceHandler(t *testing.T) {
 	if rr := call("PUT", txn, auth, body); rr.Code != 200 || strings.TrimSpace(rr.Body.String()) != "{}" {
 		t.Fatalf("transaction: %d %s", rr.Code, rr.Body)
 	}
-	if len(got) != 1 || got[0].ID != "$1" || got[0].Sender != "@me:example.com" {
-		t.Fatalf("events = %+v", got)
+	if len(got) != 1 || got[0].ID != "$1" || got[0].Sender != "@me:example.com" || len(gotTxnIDs) != 1 || gotTxnIDs[0] != "1" {
+		t.Fatalf("events = %+v, txnIDs = %v", got, gotTxnIDs)
 	}
 	sinkErr = errors.New("database is locked")
 	if rr := call("PUT", txn, auth, body); rr.Code != 503 || strings.Contains(rr.Body.String(), "database") {
 		t.Fatalf("temporary failure: %d %s", rr.Code, rr.Body)
 	}
+	sinkErr = nil
 	if rr := call("PUT", txn, auth, "{"); rr.Code != 400 {
 		t.Fatalf("bad JSON: %d", rr.Code)
+	}
+	// Transaction with too many events is rejected with 413 M_TOO_LARGE.
+	tooMany := `{"events":[` + strings.Repeat(`{"event_id":"$e"},`, maxTransactionEvents) + `{"event_id":"$last"}]}`
+	if rr := call("PUT", "/_matrix/app/v1/transactions/too-many", auth, tooMany); rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("too many events: %d %s", rr.Code, rr.Body)
 	}
 	if rr := call("POST", "/_matrix/app/v1/ping", auth, `{"transaction_id":"x"}`); rr.Code != 200 {
 		t.Fatalf("ping: %d", rr.Code)

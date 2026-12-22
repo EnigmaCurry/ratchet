@@ -393,6 +393,13 @@ var schemaStatements = []string{
 		seen_at  INTEGER NOT NULL DEFAULT 0
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_matrix_seen_events_seen ON matrix_seen_events(seen_at);`,
+	// Acknowledged appservice transaction IDs, persisted across restarts so
+	// retried transactions are acknowledged without reprocessing.
+	`CREATE TABLE IF NOT EXISTS matrix_transactions (
+		txn_id  TEXT PRIMARY KEY,
+		seen_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_matrix_transactions_seen ON matrix_transactions(seen_at);`,
 
 	`CREATE TABLE IF NOT EXISTS push_devices (
 		id                 TEXT PRIMARY KEY,

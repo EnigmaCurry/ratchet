@@ -12,9 +12,15 @@ import (
 	"strings"
 )
 
-// maxTransactionBytes bounds one homeserver transaction. Homeservers batch at
-// most a few hundred events of up to 64 KiB each.
-const maxTransactionBytes = 32 << 20
+const (
+	// maxTransactionBytes bounds one homeserver transaction body. Homeservers
+	// batch at most a few hundred events of up to 64 KiB each.
+	maxTransactionBytes = 8 << 20
+	// maxTransactionEvents bounds the number of events accepted in one batch.
+	maxTransactionEvents = 1000
+	// maxConcurrentTransactions limits simultaneous in-flight transaction calls.
+	maxConcurrentTransactions = 4
+)
 
 // Event is a room event pushed by the homeserver.
 type Event struct {
@@ -27,11 +33,11 @@ type Event struct {
 	Content   json.RawMessage `json:"content"`
 }
 
-// EventSink receives the homeserver's events. An error makes the homeserver
-// retry the whole transaction, and holds up every later one, so it must be
-// returned only for temporary faults.
+// EventSink receives the homeserver's transactions. An error makes the
+// homeserver retry the whole transaction, and holds up every later one, so it
+// must be returned only for temporary faults.
 type EventSink interface {
-	HandleEvents(ctx context.Context, events []Event) error
+	HandleTransaction(ctx context.Context, txnID string, events []Event) error
 }
 
 // NewAppserviceHandler serves the application service API
@@ -39,7 +45,15 @@ type EventSink interface {
 // acknowledges and discards events.
 func NewAppserviceHandler(hsToken string, sink EventSink) http.Handler {
 	mux := http.NewServeMux()
+	txnSem := make(chan struct{}, maxConcurrentTransactions)
 	mux.HandleFunc("PUT /_matrix/app/v1/transactions/{txnID}", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case txnSem <- struct{}{}:
+			defer func() { <-txnSem }()
+		case <-r.Context().Done():
+			writeMatrixError(w, http.StatusServiceUnavailable, "M_UNKNOWN", "request cancelled")
+			return
+		}
 		var txn struct {
 			Events []Event `json:"events"`
 		}
@@ -52,8 +66,12 @@ func NewAppserviceHandler(hsToken string, sink EventSink) http.Handler {
 			writeMatrixError(w, http.StatusBadRequest, "M_NOT_JSON", "invalid transaction body")
 			return
 		}
+		if len(txn.Events) > maxTransactionEvents {
+			writeMatrixError(w, http.StatusRequestEntityTooLarge, "M_TOO_LARGE", "too many events in transaction")
+			return
+		}
 		if sink != nil {
-			if err := sink.HandleEvents(r.Context(), txn.Events); err != nil {
+			if err := sink.HandleTransaction(r.Context(), r.PathValue("txnID"), txn.Events); err != nil {
 				log.Printf("ratchet [WARN] matrix: transaction deferred: %v", err)
 				writeMatrixError(w, http.StatusServiceUnavailable, "M_UNKNOWN", "temporary failure; retry later")
 				return

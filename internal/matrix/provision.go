@@ -40,6 +40,12 @@ func (b *Bridge) reconcileLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			b.mu.Lock()
+			cancels := b.stopTimersAndTypingLocked()
+			b.mu.Unlock()
+			for _, c := range cancels {
+				c()
+			}
 			return
 		case <-timer.C:
 		case <-b.kick:
