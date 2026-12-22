@@ -220,10 +220,27 @@ func TestOutputSymlinkAndExclusiveHardening(t *testing.T) {
 	if _, err := writeExclusiveOutputFile(symDir, "test.txt", []byte("NOPE")); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("expected symlink dir refusal, got err=%v", err)
 	}
-	// Verify no file was created inside victimDir.
+	// 1b. Symlinked parent directory (both absolute and relative symlink) must ALSO be refused.
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"abs-parent", victimDir},
+		{"rel-parent", "victim"},
+	} {
+		symParent := filepath.Join(base, tc.name)
+		if err := os.Symlink(tc.target, symParent); err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(symParent, "mcp-output")
+		if _, err := writeExclusiveOutputFile(nested, "escape.png", []byte("NOPE")); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("%s: expected symlink parent refusal, got err=%v", tc.name, err)
+		}
+	}
+	// Verify no file or subdir was created inside victimDir.
 	entries, _ := os.ReadDir(victimDir)
 	if len(entries) != 1 || entries[0].Name() != "precious.txt" {
-		t.Fatalf("symlink dir allowed write into victimDir: %v", entries)
+		t.Fatalf("symlink dir/parent allowed write into victimDir: %v", entries)
 	}
 
 	// 2. Planted symlink at exact target filename must be refused via O_EXCL|O_NOFOLLOW.

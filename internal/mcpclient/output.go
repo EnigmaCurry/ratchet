@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -349,56 +348,183 @@ func writeSpillFile(dir, serverName, toolName, ts, content string) (string, erro
 	return writeExclusiveOutputFile(dir, fname, []byte(content))
 }
 
-// writeExclusiveOutputFile ensures dir is a real directory (refusing symlinks),
-// then creates dir/fname with O_CREATE|O_EXCL|O_NOFOLLOW and mode 0600 so
-// planted symlinks or concurrent calls can never clobber existing files.
+// writeExclusiveOutputFile opens (and creates as needed) dir strictly beneath
+// a trusted anchor via os.OpenRoot — refusing any symlink component anywhere
+// below that anchor — and creates fname via root.OpenFile with
+// O_WRONLY|O_CREATE|O_EXCL and mode 0600 so neither symlinked ancestors nor
+// concurrent swaps can escape or clobber files.
 func writeExclusiveOutputFile(dir, fname string, data []byte) (string, error) {
-	if err := ensureSafeOutputDir(dir); err != nil {
+	if fname == "" || strings.ContainsAny(fname, "/\\\x00") || fname == "." || fname == ".." {
+		return "", fmt.Errorf("invalid output filename %q", fname)
+	}
+	root, cleanDir, err := openSafeOutputRoot(dir)
+	if err != nil {
 		return "", err
 	}
-	fullPath := filepath.Join(dir, fname)
-	f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	defer root.Close()
+
+	fullPath := filepath.Join(cleanDir, fname)
+	f, err := root.OpenFile(fname, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("create %s: %w", fullPath, err)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(fullPath)
+		_ = root.Remove(fname)
 		return "", fmt.Errorf("write %s: %w", fullPath, err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(fullPath)
+		_ = root.Remove(fname)
 		return "", fmt.Errorf("close %s: %w", fullPath, err)
 	}
 	return fullPath, nil
 }
 
-func ensureSafeOutputDir(dir string) error {
-	clean := filepath.Clean(dir)
-	st, err := os.Lstat(clean)
-	if err == nil {
-		if st.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to write to symlink output directory %s", clean)
+// resolveTrustedOutputAnchor returns the trusted anchor directory and the
+// slash-separated relative segments below it for dir.
+//
+// Trusted anchors (no symlink may appear at any path component below them):
+//   - /workspace: Pod workspace mount when dir is /workspace or under /workspace/.
+//   - os.TempDir(): OS temporary directory when dir lies under it (e.g. tests).
+//   - Current working directory: when dir is a relative path.
+//   - Filesystem root "/": for any other absolute path on a host.
+func resolveTrustedOutputAnchor(dir string) (anchor, rel, cleanDir string, err error) {
+	raw := strings.TrimSpace(dir)
+	if raw == "" {
+		return "", "", "", errors.New("empty output directory")
+	}
+	cleanDir = filepath.Clean(raw)
+	if !filepath.IsAbs(cleanDir) {
+		cwd, cerr := os.Getwd()
+		if cerr != nil {
+			return "", "", "", fmt.Errorf("getwd: %w", cerr)
 		}
-		if !st.IsDir() {
-			return fmt.Errorf("output path %s is not a directory", clean)
+		absDir := filepath.Clean(filepath.Join(cwd, cleanDir))
+		r, rerr := filepath.Rel(cwd, absDir)
+		if rerr == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			return cwd, r, absDir, nil
 		}
-		return nil
+		cleanDir = absDir
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat output dir %s: %w", clean, err)
+
+	// Pod workspace mount is the primary trusted anchor inside Ratchet Pods.
+	if r, ok := relUnder("/workspace", cleanDir); ok {
+		return "/workspace", r, cleanDir, nil
 	}
-	if err := os.MkdirAll(clean, 0o755); err != nil {
-		return fmt.Errorf("create output dir %s: %w", clean, err)
+
+	// OS temp directory (checked in both raw and EvalSymlinks form for macOS /var).
+	if tmp := filepath.Clean(os.TempDir()); tmp != "" {
+		if r, ok := relUnder(tmp, cleanDir); ok {
+			return tmp, r, cleanDir, nil
+		}
+		if evalTmp, eerr := filepath.EvalSymlinks(tmp); eerr == nil {
+			evalTmp = filepath.Clean(evalTmp)
+			if r, ok := relUnder(evalTmp, cleanDir); ok {
+				return evalTmp, r, cleanDir, nil
+			}
+		}
 	}
-	st, err = os.Lstat(clean)
+
+	vol := filepath.VolumeName(cleanDir)
+	rootAnchor := vol + string(filepath.Separator)
+	r, rerr := filepath.Rel(rootAnchor, cleanDir)
+	if rerr != nil {
+		return "", "", "", fmt.Errorf("resolve output dir %s: %w", cleanDir, rerr)
+	}
+	return rootAnchor, r, cleanDir, nil
+}
+
+func relUnder(base, target string) (string, bool) {
+	base = filepath.Clean(base)
+	target = filepath.Clean(target)
+	if target == base {
+		return ".", true
+	}
+	r, err := filepath.Rel(base, target)
 	if err != nil {
-		return fmt.Errorf("stat output dir %s: %w", clean, err)
+		return "", false
 	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-		return fmt.Errorf("refusing to write to non-directory or symlink output path %s", clean)
+	if r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
+		return "", false
 	}
-	return nil
+	return r, true
+}
+
+// openSafeOutputRoot opens (and creates step-by-step via Root.Mkdir, never
+// os.MkdirAll by path) the final output directory as an *os.Root, rejecting any
+// symlink component anywhere below the trusted anchor.
+func openSafeOutputRoot(dir string) (*os.Root, string, error) {
+	anchor, rel, cleanDir, err := resolveTrustedOutputAnchor(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	cur, err := os.OpenRoot(anchor)
+	if err != nil {
+		return nil, "", fmt.Errorf("open output anchor %s: %w", anchor, err)
+	}
+	if rel == "." || rel == "" {
+		return cur, cleanDir, nil
+	}
+
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			_ = cur.Close()
+			return nil, "", fmt.Errorf("refusing output dir %s with parent traversal", cleanDir)
+		}
+		next, err := openOrCreateChildRoot(cur, anchor, seg)
+		if err != nil {
+			_ = cur.Close()
+			return nil, "", err
+		}
+		_ = cur.Close()
+		cur = next
+	}
+	return cur, cleanDir, nil
+}
+
+func openOrCreateChildRoot(parent *os.Root, anchor, seg string) (*os.Root, error) {
+	st, err := parent.Lstat(seg)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat %q under %s: %w", seg, anchor, err)
+		}
+		// Mkdir operates on the parent directory fd and never follows symlinks.
+		if merr := parent.Mkdir(seg, 0o755); merr != nil && !errors.Is(merr, os.ErrExist) {
+			return nil, fmt.Errorf("mkdir %q under %s: %w", seg, anchor, merr)
+		}
+		st, err = parent.Lstat(seg)
+		if err != nil {
+			return nil, fmt.Errorf("stat %q under %s: %w", seg, anchor, err)
+		}
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to traverse symlink component %q under output anchor %s", seg, anchor)
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("output path component %q under %s is not a directory", seg, anchor)
+	}
+
+	child, err := parent.OpenRoot(seg)
+	if err != nil {
+		return nil, fmt.Errorf("open %q under %s: %w", seg, anchor, err)
+	}
+	// Re-verify the opened root matches a non-symlink directory entry so a
+	// concurrent swap to a relative symlink within the anchor is caught.
+	stAfter, err := parent.Lstat(seg)
+	if err != nil || stAfter.Mode()&os.ModeSymlink != 0 {
+		_ = child.Close()
+		return nil, fmt.Errorf("refusing symlink race on %q under output anchor %s", seg, anchor)
+	}
+	childStat, err := child.Stat(".")
+	if err != nil || !os.SameFile(stAfter, childStat) {
+		_ = child.Close()
+		return nil, fmt.Errorf("refusing concurrent directory swap on %q under output anchor %s", seg, anchor)
+	}
+	return child, nil
 }
 
 func randomHex(nBytes int) string {
