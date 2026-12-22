@@ -1,0 +1,944 @@
+package actor
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func lastMessageContent(req model.ChatRequest) string {
+	if len(req.Messages) == 0 {
+		return ""
+	}
+	return req.Messages[len(req.Messages)-1].Content
+}
+
+func isTaskPrompt(req model.ChatRequest) bool {
+	return len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "## Current Task")
+}
+
+func hasToolResultInReq(req model.ChatRequest) bool {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "tool" {
+			return true
+		}
+		if req.Messages[i].Role == "user" {
+			return false
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Same-pod full relay chain: User -> A -> B -> B--t1 -> B -> A -> user.
+// ---------------------------------------------------------------------------
+
+func TestCrossBotTaskRelaySamePod(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	graphics := env.addBot("bot-graphics", pod.ID, "graphics")
+
+	var mu sync.Mutex
+	var graphicsCompletionPrompt string
+	var graphicsStartTaskToolResult string
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		switch req.Model {
+		case admin.Model:
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Asked graphics to draw the logo."}, true
+			}
+			if strings.Contains(last, `from="graphics"`) || strings.Contains(last, "logo-final.png") {
+				return model.ChatResponse{Content: "Graphics finished the logo: /workspace/logo-final.png"}, true
+			}
+			// Initial user turn: delegate to graphics.
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "call-a-1",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"graphics","message":"Please render a vector logo at /workspace/logo-final.png"}`,
+					},
+				}},
+			}, true
+
+		case graphics.Model:
+			if isTaskPrompt(req) {
+				// B--t1 does the work and completes.
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-t-1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"Rendered vector logo","output":"Saved crisp vector logo to /workspace/logo-final.png"}`,
+						},
+					}},
+				}, true
+			}
+			for _, m := range req.Messages {
+				if m.Role == "tool" && strings.Contains(m.Content, "Task created:") {
+					mu.Lock()
+					graphicsStartTaskToolResult = m.Content
+					mu.Unlock()
+				}
+			}
+			if hasToolResultInReq(req) {
+				if strings.Contains(last, "Task created:") {
+					return model.ChatResponse{Content: "Started logo task."}, true
+				}
+				return model.ChatResponse{Content: "Relayed logo result to admin."}, true
+			}
+			if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+				mu.Lock()
+				graphicsCompletionPrompt = last
+				mu.Unlock()
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-b-reply",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "send_bot_message",
+							Arguments: `{"to_bot":"admin","message":"Logo is ready at /workspace/logo-final.png"}`,
+						},
+					}},
+				}, true
+			}
+			// Initial bot_message from admin: start a one_off task.
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "call-b-start",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "start_task",
+						Arguments: `{"title":"Render logo","description":"Render vector logo at /workspace/logo-final.png","mode":"one_off"}`,
+					},
+				}},
+			}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, admin.ID, "Have graphics make a logo for me.", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	// Wait until admin's final answer reaches the user chat.
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, admin.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "Graphics finished the logo: /workspace/logo-final.png") {
+				return true
+			}
+		}
+		return false
+	}, "admin final user-facing reply with task result")
+
+	// Verify requester correlation was stored on graphics's task.
+	tasks, err := env.store.ListTasksByParent(ctx, graphics.ID)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected 1 graphics task, got %d (err=%v)", len(tasks), err)
+	}
+	task := tasks[0]
+	if task.TaskStatus != model.TaskStatusClosed {
+		t.Errorf("expected task closed, got %q", task.TaskStatus)
+	}
+	if task.TaskRequesterBotID != admin.ID || task.TaskRequesterPodID != pod.ID || task.TaskRequesterChainID == "" || task.TaskRequesterHop != 1 {
+		t.Errorf("unexpected task requester correlation: bot=%q pod=%q chain=%q hop=%d",
+			task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID, task.TaskRequesterHop)
+	}
+
+	// Verify start_task result told graphics not to reply yet and wait to relay.
+	mu.Lock()
+	gotStartResult := graphicsStartTaskToolResult
+	gotCompletion := graphicsCompletionPrompt
+	mu.Unlock()
+	if !strings.Contains(gotStartResult, "requested by admin") || !strings.Contains(gotStartResult, "relay the complete outcome back to \"admin\"") {
+		t.Errorf("unexpected peer start_task tool result: %q", gotStartResult)
+	}
+
+	// Verify completion prompt named admin and instructed send_bot_message (NOT "do NOT repeat").
+	if !strings.Contains(gotCompletion, `requested by peer bot "admin"`) {
+		t.Errorf("completion prompt missing peer requester name: %s", gotCompletion)
+	}
+	if !strings.Contains(gotCompletion, `send_bot_message(to_bot="admin", ...)`) {
+		t.Errorf("completion prompt missing send_bot_message instruction: %s", gotCompletion)
+	}
+	if strings.Contains(gotCompletion, "do NOT repeat") {
+		t.Errorf("peer completion prompt must NOT include 'do NOT repeat': %s", gotCompletion)
+	}
+
+	// Verify graphics's completion task_event and reply to admin stayed on the original chain.
+	adminMsgs, _ := env.store.ListMessages(ctx, admin.ID, 0, 0)
+	var replyChain string
+	for _, m := range adminMsgs {
+		if m.EventType == model.EventBotMessage && m.Sender == "graphics" {
+			replyChain = m.ChainID
+		}
+	}
+	if replyChain != task.TaskRequesterChainID {
+		t.Errorf("reply chain = %q, want original requester chain %q", replyChain, task.TaskRequesterChainID)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cross-pod full relay chain: privileged pod1/admin -> pod2/graphics -> task -> pod2/graphics -> pod1/admin.
+// ---------------------------------------------------------------------------
+
+func TestCrossBotTaskRelayCrossPod(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	opsPod := env.addPod("pod-ops", "ops")
+	opsPod.Privileged = true
+	opsPod.PrivilegedActive = true
+	opsPod.OwnerUserID = "user-1"
+	env.setPod(opsPod)
+
+	studioPod := env.addPod("pod-studio", "studio")
+	studioPod.AllowPrivilegedMessages = true
+	studioPod.OwnerUserID = "user-1"
+	env.setPod(studioPod)
+
+	admin := env.addBot("bot-admin", opsPod.ID, "admin")
+	graphics := env.addBot("bot-graphics", studioPod.ID, "graphics")
+
+	var mu sync.Mutex
+	var completionPrompt string
+	var replyToolResult string
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		switch req.Model {
+		case admin.Model:
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Dispatched to studio/graphics."}, true
+			}
+			if strings.Contains(last, "banner-4k.png") {
+				return model.ChatResponse{Content: "Cross-pod deliverable received: /workspace/banner-4k.png"}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "call-x-1",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"studio/graphics","message":"Render a 4K banner"}`,
+					},
+				}},
+			}, true
+
+		case graphics.Model:
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-xt-1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"Rendered 4K banner","output":"/workspace/banner-4k.png"}`,
+						},
+					}},
+				}, true
+			}
+			if hasToolResultInReq(req) {
+				if strings.Contains(last, "Message sent to") || strings.Contains(last, "denied") {
+					mu.Lock()
+					replyToolResult = last
+					mu.Unlock()
+					return model.ChatResponse{Content: "Reported back to ops/admin."}, true
+				}
+				return model.ChatResponse{Content: "Started banner task."}, true
+			}
+			if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+				mu.Lock()
+				completionPrompt = last
+				mu.Unlock()
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-x-reply",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "send_bot_message",
+							Arguments: `{"to_bot":"ops/admin","message":"Banner ready at /workspace/banner-4k.png"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "call-x-start",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "start_task",
+						Arguments: `{"title":"Render 4K banner","description":"Create 4K banner","mode":"one_off"}`,
+					},
+				}},
+			}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, admin.ID, "Ask studio/graphics for a 4K banner.", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, admin.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "Cross-pod deliverable received: /workspace/banner-4k.png") {
+				return true
+			}
+		}
+		return false
+	}, "ops/admin final user-facing reply after cross-pod task relay")
+
+	mu.Lock()
+	gotCompletion := completionPrompt
+	gotReplyResult := replyToolResult
+	mu.Unlock()
+	if !strings.Contains(gotCompletion, `requested by peer bot "ops/admin"`) {
+		t.Errorf("cross-pod completion prompt missing pod-qualified requester: %s", gotCompletion)
+	}
+	if !strings.Contains(gotCompletion, `send_bot_message(to_bot="ops/admin", ...)`) {
+		t.Errorf("cross-pod completion prompt missing send_bot_message target: %s", gotCompletion)
+	}
+	if !strings.Contains(gotReplyResult, `Message sent to "ops/admin"`) {
+		t.Errorf("cross-pod reply did not succeed: %q", gotReplyResult)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 3. Task-initiated peer delegation preserves task_chains routing back to A--t1.
+// ---------------------------------------------------------------------------
+
+func TestCrossBotTaskRelayRoutesBackToRequesterTask(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	graphics := env.addBot("bot-graphics", pod.ID, "graphics")
+
+	// Start an open task under admin that delegates to graphics.
+	adminTask, err := env.engine.CreateTaskWithMode(ctx, admin.ID, "Prepare deck", "Build slide deck with graphics", "", model.TaskModeOneOff, 1)
+	if err != nil {
+		t.Fatalf("CreateTaskWithMode: %v", err)
+	}
+
+	var mu sync.Mutex
+	var graphicsCompletionPrompt string
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		switch req.Model {
+		case admin.Model:
+			if isTaskPrompt(req) {
+				if hasToolResultInReq(req) {
+					return model.ChatResponse{Content: "Waiting for graphics."}, true
+				}
+				if strings.Contains(last, `from="graphics"`) && strings.Contains(last, "Here is /workspace/chart.svg") {
+					return model.ChatResponse{Content: "Incorporated chart.svg into slide deck."}, true
+				}
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-at-1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "send_bot_message",
+							Arguments: `{"to_bot":"graphics","message":"Generate chart.svg"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{Content: "admin main"}, true
+
+		case graphics.Model:
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-gt-1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"Generated chart","output":"/workspace/chart.svg"}`,
+						},
+					}},
+				}, true
+			}
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Done."}, true
+			}
+			if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+				mu.Lock()
+				graphicsCompletionPrompt = last
+				mu.Unlock()
+				// Deliberately OMIT reply_to_task to verify original chain_id task_chains routing alone works!
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "call-g-reply",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "send_bot_message",
+							Arguments: `{"to_bot":"admin","message":"Here is /workspace/chart.svg"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "call-g-start",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "start_task",
+						Arguments: `{"title":"Render chart","description":"Create chart.svg","mode":"one_off"}`,
+					},
+				}},
+			}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, adminTask.ID, "Please ask graphics for chart.svg", ""); err != nil {
+		t.Fatalf("SendUserMessage to adminTask: %v", err)
+	}
+
+	// Reply must route directly back into adminTask (NOT admin's main thread).
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, adminTask.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "Incorporated chart.svg into slide deck.") {
+				return true
+			}
+		}
+		return false
+	}, "reply routed back to adminTask via preserved task_chains")
+
+	mu.Lock()
+	gotCompletion := graphicsCompletionPrompt
+	mu.Unlock()
+	if !strings.Contains(gotCompletion, fmt.Sprintf(`reply_to_task=%q`, adminTask.ID)) {
+		t.Errorf("completion prompt missing reply_to_task hint for requester task: %s", gotCompletion)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. Requester == human user stays unchanged (Stage 1 behaviour).
+// ---------------------------------------------------------------------------
+
+func TestUserRequestedTaskCompletionUnchanged(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	bot := env.addBot("bot-worker", pod.ID, "worker")
+
+	var mu sync.Mutex
+	var completionPrompt string
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		if isTaskPrompt(req) {
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "call-u-complete",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "complete_task",
+						Arguments: `{"summary":"Installed jq","output":"jq-1.7"}`,
+					},
+				}},
+			}, true
+		}
+		if hasToolResultInReq(req) {
+			return model.ChatResponse{Content: "Started a one-off task to install jq."}, true
+		}
+		if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+			mu.Lock()
+			completionPrompt = last
+			mu.Unlock()
+			return model.ChatResponse{Content: "jq is ready."}, true
+		}
+		return model.ChatResponse{
+			ToolCalls: []model.ToolCall{{
+				ID:   "call-u-start",
+				Type: "function",
+				Function: model.ToolCallFunction{
+					Name:      "start_task",
+					Arguments: `{"title":"Install jq","description":"Install jq","mode":"one_off"}`,
+				},
+			}},
+		}, true
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "Install jq.", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && m.Content == "jq is ready." {
+				return true
+			}
+		}
+		return false
+	}, "worker acknowledged user-requested task")
+
+	tasks, _ := env.store.ListTasksByParent(ctx, bot.ID)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	if tasks[0].TaskRequesterBotID != "" || tasks[0].TaskRequesterChainID != "" {
+		t.Errorf("user-requested task must have empty requester fields: %+v", tasks[0])
+	}
+
+	mu.Lock()
+	got := completionPrompt
+	mu.Unlock()
+	if !strings.Contains(got, "do NOT repeat, quote, or copy-paste the task's deliverable verbatim") {
+		t.Errorf("user completion prompt lost Stage-1 non-repeat text: %s", got)
+	}
+	if strings.Contains(got, "send_bot_message") {
+		t.Errorf("user completion prompt must not instruct send_bot_message: %s", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hop limits: start_task error, send_to_task guard, complete_task visible pause & resume.
+// ---------------------------------------------------------------------------
+
+func TestHopLimitsEnforcedInStartSendAndCompleteTask(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	env.engine.deps.Cfg.MaxBotHops = 2
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	worker := env.addBot("bot-worker", pod.ID, "worker")
+
+	// (a) start_task at hop == maxHops must fail with MAX_BOT_HOPS and create NO task.
+	tcStart := &toolCtx{
+		engine:  env.engine,
+		ctx:     ctx,
+		pod:     pod,
+		bot:     worker,
+		chainID: "c-hop",
+		hop:     2,
+	}
+	if _, err := env.engine.toolStartTask(tcStart, map[string]any{
+		"title":       "Too deep",
+		"description": "Exceeds hop limit",
+		"mode":        model.TaskModeOneOff,
+	}); err == nil || !strings.Contains(err.Error(), "MAX_BOT_HOPS") {
+		t.Fatalf("expected MAX_BOT_HOPS error from start_task, got %v", err)
+	}
+	if tasks, _ := env.store.ListTasksByParent(ctx, worker.ID); len(tasks) != 0 {
+		t.Fatalf("start_task past maxHops must not create task, found %d", len(tasks))
+	}
+
+	// (b) send_to_task at hop == maxHops on a closed task must fail WITHOUT reopening it.
+	closedTask, err := env.store.CreateTask(ctx, model.Bot{
+		ParentBotID: worker.ID,
+		TaskTitle:   "Already closed",
+		TaskOrigin:  model.TaskOriginBot,
+		TaskMode:    model.TaskModeOneOff,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.CloseTask(ctx, closedTask.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.engine.toolSendToTask(tcStart, map[string]any{
+		"task_id": closedTask.ID,
+		"message": "try again",
+	}); err == nil || !strings.Contains(err.Error(), "MAX_BOT_HOPS") {
+		t.Fatalf("expected MAX_BOT_HOPS error from send_to_task, got %v", err)
+	}
+	if after, _ := env.store.GetBot(ctx, closedTask.ID); after.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("send_to_task past maxHops must not reopen closed task, status=%q", after.TaskStatus)
+	}
+
+	// (c) complete_task at hop == maxHops (nextHop=3 > 2): must NOT silently skip;
+	// must close task, append visible error_notice on parent, pause parent with
+	// valid JSON task_event payload, and allow clean operator resume.
+	reqTask, err := env.store.CreateTask(ctx, model.Bot{
+		ParentBotID:          worker.ID,
+		TaskTitle:            "Deep job",
+		TaskOrigin:           model.TaskOriginBot,
+		TaskMode:             model.TaskModeOneOff,
+		TaskRequesterBotID:   admin.ID,
+		TaskRequesterPodID:   pod.ID,
+		TaskRequesterChainID: "orig-chain-99",
+		TaskRequesterHop:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqEff := env.engine.effectiveBot(ctx, reqTask)
+	tcComplete := &toolCtx{
+		engine:  env.engine,
+		ctx:     ctx,
+		pod:     pod,
+		bot:     reqEff,
+		chainID: "task-chain",
+		hop:     2,
+	}
+	res, err := env.engine.toolCompleteTask(tcComplete, map[string]any{
+		"summary": "Finished deep job",
+		"output":  "artifact.bin",
+	})
+	if err != nil {
+		t.Fatalf("toolCompleteTask: %v", err)
+	}
+	if !strings.Contains(res, "MAX_BOT_HOPS") {
+		t.Errorf("complete_task result should report hop-limit pause, got %q", res)
+	}
+
+	// Parent must be paused_hops with a visible error_notice and a raw-JSON paused task_event.
+	gotParent, _ := env.store.GetBot(ctx, worker.ID)
+	if gotParent.State != model.BotStatePausedHops {
+		t.Errorf("parent state = %q, want %q", gotParent.State, model.BotStatePausedHops)
+	}
+	parentMsgs, _ := env.store.ListMessages(ctx, worker.ID, 0, 0)
+	foundNotice := false
+	for _, m := range parentMsgs {
+		if m.EventType == model.EventErrorNotice && strings.Contains(m.Content, "MAX_BOT_HOPS") && strings.Contains(m.Content, "requested by admin") {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected visible MAX_BOT_HOPS error_notice on parent thread, msgs=%+v", parentMsgs)
+	}
+	paused, _ := env.store.ListPausedMailbox(ctx, worker.ID)
+	if len(paused) != 1 || paused[0].EventType != model.EventTaskEvent || paused[0].ChainID != "orig-chain-99" {
+		t.Fatalf("unexpected paused mailbox events: %+v", paused)
+	}
+	// Verify pauseHop did NOT wrap EventTaskEvent JSON in an XML <event> envelope.
+	p := parseInboxPayload(paused[0].Payload)
+	var te model.TaskEventPayload
+	if err := json.Unmarshal([]byte(p.Content), &te); err != nil {
+		t.Fatalf("paused EventTaskEvent payload is not valid raw JSON (got %q): %v", p.Content, err)
+	}
+	if te.RequesterName != "admin" || te.Summary != "Finished deep job" {
+		t.Errorf("unexpected paused TaskEventPayload: %+v", te)
+	}
+
+	// Resuming hops must cleanly materialize the task_event and wake worker.
+	var mu sync.Mutex
+	var resumedPrompt string
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		mu.Lock()
+		resumedPrompt = lastMessageContent(req)
+		mu.Unlock()
+		return model.ChatResponse{Content: "Resumed and handled."}, true
+	}
+	if n, err := env.engine.ResumeBotHops(ctx, worker.ID); err != nil || n != 1 {
+		t.Fatalf("ResumeBotHops = %d, %v", n, err)
+	}
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, worker.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && m.Content == "Resumed and handled." {
+				return true
+			}
+		}
+		return false
+	}, "worker woke after resuming hop-paused task completion")
+
+	mu.Lock()
+	gotResumed := resumedPrompt
+	mu.Unlock()
+	if !strings.Contains(gotResumed, `requested by peer bot "admin"`) {
+		t.Errorf("resumed completion prompt was corrupted or missing requester: %s", gotResumed)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 6. Ping-pong loop (A -> B -> B--t1 -> B -> A -> A--t1 ...) terminates visibly at maxHops.
+// ---------------------------------------------------------------------------
+
+func TestCrossBotTaskRelayLoopTerminates(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	env.engine.deps.Cfg.MaxBotHops = 4
+	pod := env.addPod("pod-loop", "loop")
+	botA := env.addBot("bot-a", pod.ID, "a")
+	botB := env.addBot("bot-b", pod.ID, "b")
+
+	var llmCalls atomic.Int32
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		n := llmCalls.Add(1)
+		if n > 20 {
+			// Hard safety net so a broken loop breaker fails fast instead of hanging.
+			return model.ChatResponse{Content: "safety-stop"}, true
+		}
+		last := lastMessageContent(req)
+		if isTaskPrompt(req) {
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   fmt.Sprintf("ct-%d", n),
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "complete_task",
+						Arguments: `{"summary":"ping done","output":"pong"}`,
+					},
+				}},
+			}, true
+		}
+		if hasToolResultInReq(req) {
+			return model.ChatResponse{Content: "turn done"}, true
+		}
+		target := "b"
+		if req.Model == botB.Model {
+			target = "a"
+		}
+		if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+			// Relay back to peer.
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   fmt.Sprintf("sb-%d", n),
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: fmt.Sprintf(`{"to_bot":%q,"message":"back to you"}`, target),
+					},
+				}},
+			}, true
+		}
+		if req.Model == botA.Model && !strings.Contains(last, `from="b"`) {
+			// Initial user turn on A: ask B.
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   fmt.Sprintf("init-%d", n),
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"b","message":"start ping-pong"}`,
+					},
+				}},
+			}, true
+		}
+		// Any inbound bot_message triggers a child task (creating an A->B->task->B->A->task... loop).
+		return model.ChatResponse{
+			ToolCalls: []model.ToolCall{{
+				ID:   fmt.Sprintf("st-%d", n),
+				Type: "function",
+				Function: model.ToolCallFunction{
+					Name:      "start_task",
+					Arguments: `{"title":"Ping task","description":"Handle ping","mode":"one_off"}`,
+				},
+			}},
+		}, true
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, botA.ID, "kick off loop", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	// Wait until either a MAX_BOT_HOPS error tool result or paused_hops state stops the loop.
+	waitFor(t, func() bool {
+		for _, id := range []string{botA.ID, botB.ID} {
+			if b, _ := env.store.GetBot(ctx, id); b.State == model.BotStatePausedHops {
+				return true
+			}
+			msgs, _ := env.store.ListMessages(ctx, id, 0, 0)
+			for _, m := range msgs {
+				if strings.Contains(m.Content, "MAX_BOT_HOPS") {
+					return true
+				}
+			}
+		}
+		return false
+	}, "loop hit MAX_BOT_HOPS and terminated visibly")
+
+	// Wait for both actors to finish draining and verify calls stayed strictly bounded.
+	waitFor(t, func() bool {
+		a, _ := env.store.GetBot(ctx, botA.ID)
+		b, _ := env.store.GetBot(ctx, botB.ID)
+		idle := func(s string) bool { return s == model.BotStateSleeping || s == model.BotStatePausedHops }
+		return idle(a.State) && idle(b.State)
+	}, "loop bots settled to idle/paused")
+
+	if got := llmCalls.Load(); got >= 20 {
+		t.Fatalf("loop did not terminate via MAX_BOT_HOPS (llmCalls=%d)", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 7. Unauthorized cross-pod replies remain strictly refused.
+// ---------------------------------------------------------------------------
+
+func TestUnauthorizedCrossPodReplyStillRefused(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	opsPod := env.addPod("pod-ops", "ops")
+	opsPod.Privileged = true
+	opsPod.PrivilegedActive = true
+	opsPod.OwnerUserID = "user-1"
+	env.setPod(opsPod)
+
+	studioPod := env.addPod("pod-studio", "studio")
+	studioPod.AllowPrivilegedMessages = true
+	studioPod.OwnerUserID = "user-1"
+	env.setPod(studioPod)
+
+	otherPod := env.addPod("pod-other", "other")
+	otherPod.Privileged = true
+	otherPod.PrivilegedActive = true
+	otherPod.OwnerUserID = "user-1"
+	env.setPod(otherPod)
+
+	otherTenantPod := env.addPod("pod-tenant2", "tenant2")
+	otherTenantPod.Privileged = true
+	otherTenantPod.PrivilegedActive = true
+	otherTenantPod.OwnerUserID = "user-2"
+	env.setPod(otherTenantPod)
+
+	admin := env.addBot("bot-admin", opsPod.ID, "admin")
+	_ = env.addBot("bot-bystander", opsPod.ID, "bystander")
+	graphics := env.addBot("bot-graphics", studioPod.ID, "graphics")
+	_ = env.addBot("bot-third", otherPod.ID, "third")
+	_ = env.addBot("bot-t2", otherTenantPod.ID, "t2")
+
+	// Seed an authorized inbound bot_message from ops/admin to studio/graphics on chain "c-auth".
+	if _, err := env.store.AppendMessage(ctx, model.Message{
+		BotID:         graphics.ID,
+		PodID:         studioPod.ID,
+		Role:          "user",
+		EventType:     model.EventBotMessage,
+		Sender:        admin.Name,
+		SenderPodID:   opsPod.ID,
+		SenderPodSlug: opsPod.Slug,
+		ChainID:       "c-auth",
+		HopCount:      1,
+		Content:       "do work",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Replying on c-auth to ops/bystander (wrong bot in ops) must be DENIED.
+	tcAuth := toolCtx{engine: env.engine, ctx: ctx, pod: studioPod, bot: graphics, chainID: "c-auth", hop: 3}
+	if _, err := env.engine.toolSendBotMessage(tcAuth, map[string]any{"to_bot": "ops/bystander", "message": "sneak"}); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Fatalf("expected cross-pod denied for ops/bystander, got %v", err)
+	}
+
+	// (b) Replying on c-auth to other/third (wrong pod) must be DENIED.
+	if _, err := env.engine.toolSendBotMessage(tcAuth, map[string]any{"to_bot": "other/third", "message": "sneak"}); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Fatalf("expected cross-pod denied for other/third, got %v", err)
+	}
+
+	// (c) Replying on a fresh user-task chain to ops/admin must be DENIED.
+	tcFresh := toolCtx{engine: env.engine, ctx: ctx, pod: studioPod, bot: graphics, chainID: "c-fresh-user-task", hop: 2}
+	if _, err := env.engine.toolSendBotMessage(tcFresh, map[string]any{"to_bot": "ops/admin", "message": "unsolicited"}); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Fatalf("expected cross-pod denied on fresh chain, got %v", err)
+	}
+
+	// (d) Cross-tenant pod must be DENIED even if privileged.
+	if _, err := env.engine.toolSendBotMessage(tcAuth, map[string]any{"to_bot": "tenant2/t2", "message": "cross-tenant"}); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Fatalf("expected cross-pod denied for other tenant, got %v", err)
+	}
+
+	// (e) Disabling AllowPrivilegedMessages on studioPod refuses even ops/admin on c-auth.
+	studioPod.AllowPrivilegedMessages = false
+	env.setPod(studioPod)
+	tcRevoked := toolCtx{engine: env.engine, ctx: ctx, pod: studioPod, bot: graphics, chainID: "c-auth", hop: 3}
+	if _, err := env.engine.toolSendBotMessage(tcRevoked, map[string]any{"to_bot": "ops/admin", "message": "after opt-out"}); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Fatalf("expected cross-pod denied after AllowPrivilegedMessages=false, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 8. Stage-1 nit: parent rename mid-task preserves open-ended brief reframing.
+// ---------------------------------------------------------------------------
+
+func TestOpenEndedTaskBriefSurvivesParentRename(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	parent := env.addBot("bot-parent", pod.ID, "original-name")
+
+	var mu sync.Mutex
+	var capturedTurn1 string
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		mu.Lock()
+		if len(req.Messages) > 1 {
+			capturedTurn1 = req.Messages[1].Content
+		}
+		mu.Unlock()
+		return model.ChatResponse{Content: "Ready to collaborate!"}, true
+	}
+
+	// Create open-ended bot-started task (records task_chains entry for opening brief).
+	task, err := env.engine.CreateTaskWithMode(ctx, parent.ID, "Build app", "Build a todo app", "Build a todo app with dark mode", model.TaskModeOpenEnded, 1)
+	if err != nil {
+		t.Fatalf("CreateTaskWithMode: %v", err)
+	}
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, task.ID)
+		msgs, _ := env.store.ListMessages(ctx, task.ID, 0, 0)
+		return b.State == model.BotStateSleeping && len(msgs) >= 2
+	}, "task turn 1 complete")
+
+	// Rename the parent mid-task.
+	parent.Name = "renamed-parent"
+	if _, err := env.store.UpdateBot(ctx, parent); err != nil {
+		t.Fatalf("UpdateBot rename: %v", err)
+	}
+
+	// On turn 2, preparePromptMessages must STILL reframe message 1 via task_chains
+	// even though m.Sender ("original-name") != live parent name ("renamed-parent").
+	msgs, _ := env.store.ListMessagesAfterSeq(ctx, task.ID, 0)
+	eff := env.engine.effectiveBot(ctx, task)
+	prepared := env.engine.preparePromptMessages(ctx, pod, eff, nil, msgs)
+	if len(prepared) == 0 {
+		t.Fatalf("expected prepared messages")
+	}
+	if prepared[0].EventType != model.EventUserMessage {
+		t.Fatalf("after parent rename, opening brief EventType = %q, want %q", prepared[0].EventType, model.EventUserMessage)
+	}
+	if strings.Contains(prepared[0].Content, "NOT the human user") || strings.Contains(prepared[0].Content, "to reply to this bot, call send_bot_message") {
+		t.Fatalf("after parent rename, opening brief leaked bot-message framing: %s", prepared[0].Content)
+	}
+	if !strings.Contains(prepared[0].Content, `Task Brief handed off by "renamed-parent"`) || !strings.Contains(prepared[0].Content, "Build a todo app with dark mode") {
+		t.Fatalf("after parent rename, opening brief content unexpected: %s", prepared[0].Content)
+	}
+	_ = capturedTurn1
+}
+
+// ---------------------------------------------------------------------------
+// 9. Stage-1 nit: maybeCompact passes prepared messages to CompactionCheck.
+// ---------------------------------------------------------------------------
+
+func TestMaybeCompactUsesPreparedMessages(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	parent := env.addBot("bot-parent", pod.ID, "lead")
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		return model.ChatResponse{Content: "Working on it."}, true
+	}
+
+	if _, err := env.engine.CreateTaskWithMode(ctx, parent.ID, "Interactive project", "Build project", "Let's build a synth", model.TaskModeOpenEnded, 1); err != nil {
+		t.Fatalf("CreateTaskWithMode: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		env.compactor.mu.Lock()
+		n := env.compactor.checkCalls
+		env.compactor.mu.Unlock()
+		return n >= 1
+	}, "maybeCompact called CompactionCheck")
+
+	env.compactor.mu.Lock()
+	checked := append([]model.Message(nil), env.compactor.lastCheckRecent...)
+	env.compactor.mu.Unlock()
+	if len(checked) == 0 {
+		t.Fatalf("CompactionCheck received empty recent slice")
+	}
+	if checked[0].EventType != model.EventUserMessage {
+		t.Fatalf("CompactionCheck received raw EventType=%q, want prepared EventUserMessage", checked[0].EventType)
+	}
+	if !strings.Contains(checked[0].Content, "Task Brief handed off by") {
+		t.Fatalf("CompactionCheck did not receive reframed open-ended brief: %s", checked[0].Content)
+	}
+}

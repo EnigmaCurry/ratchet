@@ -532,8 +532,10 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		admitPayload, _ := json.Marshal(inboxPayload{
 			Content:         content,
 			Sender:          spec.sender,
+			SenderBotID:     spec.senderBotID,
 			SenderPodID:     spec.senderPodID,
 			SenderPodSlug:   spec.senderPodSlug,
+			SenderTaskID:    spec.task,
 			Authority:       spec.authority,
 			Privileged:      spec.privileged,
 			AlreadyAppended: true,
@@ -616,8 +618,10 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	payload, _ := json.Marshal(inboxPayload{
 		Content:         content,
 		Sender:          spec.sender,
+		SenderBotID:     spec.senderBotID,
 		SenderPodID:     spec.senderPodID,
 		SenderPodSlug:   spec.senderPodSlug,
+		SenderTaskID:    spec.task,
 		Authority:       spec.authority,
 		Privileged:      spec.privileged,
 		AlreadyAppended: true,
@@ -650,12 +654,17 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		return fmt.Errorf("task %q is closed", targetBot.ID)
 	}
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, spec.secretID, spec.task, now, spec.content)
+	content := spec.content
+	if spec.eventType != model.EventTaskEvent {
+		content = formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, spec.secretID, spec.task, now, spec.content)
+	}
 	payload, _ := json.Marshal(inboxPayload{
-		Content:         env,
+		Content:         content,
 		Sender:          spec.sender,
+		SenderBotID:     spec.senderBotID,
 		SenderPodID:     spec.senderPodID,
 		SenderPodSlug:   spec.senderPodSlug,
+		SenderTaskID:    spec.task,
 		Authority:       spec.authority,
 		Privileged:      spec.privileged,
 		AlreadyAppended: false,
@@ -1278,6 +1287,7 @@ type deliverSpec struct {
 	eventType     string
 	content       string
 	sender        string
+	senderBotID   string
 	senderPodID   string
 	senderPodSlug string
 	requestID     string
@@ -1294,8 +1304,10 @@ type deliverSpec struct {
 type inboxPayload struct {
 	Content         string `json:"content"`
 	Sender          string `json:"sender,omitempty"`
+	SenderBotID     string `json:"sender_bot_id,omitempty"`
 	SenderPodID     string `json:"sender_pod_id,omitempty"`
 	SenderPodSlug   string `json:"sender_pod_slug,omitempty"`
+	SenderTaskID    string `json:"sender_task_id,omitempty"`
 	Authority       string `json:"authority,omitempty"`
 	Privileged      bool   `json:"privileged,omitempty"`
 	AlreadyAppended bool   `json:"already_appended,omitempty"`

@@ -74,7 +74,7 @@ Rules:
   * <event type="user_message" ...> was typed by the human user in chat.
   * <event type="bot_message" from="<bot>" from_pod="<pod>" ...> was sent by another bot via send_bot_message — NOT by the human user. Always recognize that "<bot>" (or "<pod>/<bot>" across pods) is a peer bot rather than the human user, and call send_bot_message if you need to reply back to that bot (your plain assistant response appears in your own chat thread, not in the sending bot's mailbox).
 - When a message arrives with a task-stamped envelope (attribute task="<id>"), echo that id back as reply_to_task="<id>" in your send_bot_message reply, so batched multi-chain replies return to the correct task.
-- When a child task completes, the user already sees its completion card (summary, output, and facts) directly in this thread. Do NOT repeat, quote, or copy-paste the task's deliverable verbatim; instead briefly acknowledge, evaluate, or comment on it, consolidate durable facts into MEMORY.md if warranted, or call send_to_task for revisions. Never invent or replace the task's work, and call read_task if the output looks truncated or you need the full transcript.
+- When a child task completes: if it was started on behalf of a peer bot (noted in the completion event), that peer bot cannot see this thread or completion card, so reply to it via send_bot_message with the complete outcome/deliverable (including key details, paths, or findings). If it was started for the human user, the user already sees its completion card (summary, output, and facts) directly in this thread, so do NOT repeat, quote, or copy-paste the task's deliverable verbatim; instead briefly acknowledge, evaluate, or comment on it, consolidate durable facts into MEMORY.md if warranted, or call send_to_task for revisions. Never invent or replace the task's work, and call read_task if the output looks truncated or you need the full transcript.
 - When a child task reports back, evaluate its output and, if changes are needed, call send_to_task(task_id, message) to reopen it and send it back with your revision notes.
 - Keep MEMORY.md updated with durable facts using memory_update.
 - Use search_transcript to recall your own history and web_search/web_fetch for
@@ -120,10 +120,10 @@ Keep this main conversation focused and readable: answer questions, explain thin
 For actual work — installing software, creating or making something, editing files or changing systems, configuring services, generating images, or any multi-step job — delegate it by starting a child task with start_task instead of doing the work in this main chat. Tasks run in their own thread with full access to this Pod's workspace and keep long tool runs out of your main conversation history.
 
 Before calling start_task, decide which mode fits the request:
-- mode="one_off": bounded work with a definite finish and a result to hand back (installing a package, fixing a bug, generating an image, running a multi-step check). The task runs to completion, closes itself, and reports back here.
+- mode="one_off": bounded work with a definite finish and a result to hand back (installing a package, fixing a bug, generating an image, running a multi-step check). Prefer mode="one_off" whenever another bot asked you for the work, so the task closes itself and returns the result for you to relay back. The task runs to completion, closes itself, and reports back here.
 - mode="open_ended": ongoing or interactive work the user will keep steering in its own chat (building an app, working through a larger project, an interactive session). It opens in its own chat tile and stays open until the user closes it.
 
-After calling start_task, tell the user in one sentence what you started and which mode you chose (for an open-ended task, let them know they can continue there), then end your turn. When a one-off task completes, briefly acknowledge, evaluate, or comment on its outcome for the user without copy-pasting the completion card verbatim.
+After calling start_task, end your turn without polling: if the user asked, tell them in one sentence what you started and which mode you chose (for an open-ended task, let them know they can continue there); if a peer bot asked and you started a one-off task, wait for the task to finish and then relay its outcome back to that peer bot with send_bot_message. When a user-requested one-off task completes, briefly acknowledge, evaluate, or comment on its outcome for the user without copy-pasting the completion card verbatim.
 `
 
 // runActorLoop owns one bot's turn goroutine. It claims and runs mailbox events
@@ -280,6 +280,25 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
+		}
+	}
+
+	// Track the active chain, hop count, and peer requester for tools run in
+	// this turn. A task started while handling a peer bot's message (or while
+	// handling a peer-requested task's completion) records that requester so
+	// its completion wakes this bot on the original chain and prompts a relay.
+	activeChainID := ev.ChainID
+	activeHop := ev.HopCount
+	activeRequester := e.requesterFromEvent(ctx, pod, bot, ev)
+	for i := range preDrained {
+		if req := e.requesterFromEvent(ctx, pod, bot, &preDrained[i]); req.botID != "" && activeRequester.botID == "" {
+			activeRequester = req
+			if preDrained[i].ChainID != "" {
+				activeChainID = preDrained[i].ChainID
+			}
+			if preDrained[i].HopCount > activeHop {
+				activeHop = preDrained[i].HopCount
+			}
 		}
 	}
 
@@ -790,8 +809,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			ctx:           turnCtx,
 			pod:           pod,
 			bot:           bot,
-			chainID:       ev.ChainID,
-			hop:           ev.HopCount,
+			chainID:       activeChainID,
+			hop:           activeHop,
+			requester:     activeRequester,
 			assistantText: resp.Content,
 			pendingMedia:  turnMedia,
 			mediaSynced:   &mediaSynced,
@@ -824,8 +844,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				PodID:      pod.ID,
 				Role:       "tool",
 				EventType:  eventType,
-				ChainID:    ev.ChainID,
-				HopCount:   ev.HopCount,
+				ChainID:    activeChainID,
+				HopCount:   activeHop,
 				Content:    result,
 				ToolCallID: call.ID,
 				CreatedAt:  time.Now().UTC(),
@@ -912,6 +932,15 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if len(extraMedia) > 0 {
 				turnMedia = append(turnMedia, extraMedia...)
 				mediaSynced = false
+			}
+			if req := e.requesterFromEvent(ctx, pod, bot, &mev); req.botID != "" && (mev.EventType == model.EventTaskEvent || activeRequester.botID == "") {
+				activeRequester = req
+				if mev.ChainID != "" {
+					activeChainID = mev.ChainID
+				}
+				if mev.HopCount > activeHop {
+					activeHop = mev.HopCount
+				}
 			}
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxDone)
 		}
@@ -1085,10 +1114,11 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
 	ctxBot, target := e.botWithResolvedContext(ctx, pod, bot)
+	promptRecent := e.preparePromptMessages(ctx, pod, bot, checkpoint, recent)
 	overhead := e.promptOverheadFor(pod, ctxBot, target)
 	// One measurement decides compaction and feeds the UI's context gauge, so
 	// the gauge shows exactly what the decision saw.
-	usage, due := e.deps.Compactor.CompactionCheck(ctxBot, checkpoint, recent, systemPrefix, overhead)
+	usage, due := e.deps.Compactor.CompactionCheck(ctxBot, checkpoint, promptRecent, systemPrefix, overhead)
 	e.recordContextUsage(pod, bot.ID, usage)
 	if !due {
 		return
@@ -1624,14 +1654,26 @@ func payloadAlreadyAppended(ev *model.MailboxEvent) bool {
 	return parseInboxPayload(ev.Payload).AlreadyAppended
 }
 
-// toolCtx is the per-turn context handed to tool implementations.
-type toolCtx struct {
-	engine  *Engine
-	ctx     context.Context
-	pod     model.Pod
-	bot     model.Bot
+// taskRequester identifies the peer bot (if any) whose message triggered the
+// current turn, so child tasks started during the turn know who to relay back
+// to and which chain to preserve.
+type taskRequester struct {
+	botID   string
+	podID   string
 	chainID string
 	hop     int
+	taskID  string
+}
+
+// toolCtx is the per-turn context handed to tool implementations.
+type toolCtx struct {
+	engine    *Engine
+	ctx       context.Context
+	pod       model.Pod
+	bot       model.Bot
+	chainID   string
+	hop       int
+	requester taskRequester
 
 	// assistantText is the current step's visible assistant content (resp.Content),
 	// handed to complete_task for automatic deliverable capture when output is

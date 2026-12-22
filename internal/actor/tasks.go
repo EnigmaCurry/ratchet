@@ -206,7 +206,7 @@ func (e *Engine) preparePromptMessages(ctx context.Context, pod model.Pod, bot m
 		if m.EventType == model.EventErrorNotice || m.Role == "system" {
 			continue
 		}
-		if m.EventType == model.EventBotMessage && m.Sender == parentName && (m.SenderPodID == "" || m.SenderPodID == pod.ID) {
+		if e.isTaskOwnOpeningBrief(ctx, pod, bot, m, parentName) {
 			out := make([]model.Message, len(recent))
 			copy(out, recent)
 			out[i].EventType = model.EventUserMessage
@@ -216,6 +216,117 @@ func (e *Engine) preparePromptMessages(ctx context.Context, pod model.Pod, bot m
 		break
 	}
 	return recent
+}
+
+// isTaskOwnOpeningBrief reports whether m (the first non-system message on a
+// bot-started open-ended task's thread) is the opening brief handed off by its
+// parent bot. Matching via the task's recorded task_chains entry survives a
+// mid-task parent rename; matching m.Sender == parentName remains as fallback
+// for synthetic fixtures without task_chains rows.
+func (e *Engine) isTaskOwnOpeningBrief(ctx context.Context, pod model.Pod, bot model.Bot, m model.Message, parentName string) bool {
+	if m.EventType != model.EventBotMessage {
+		return false
+	}
+	if m.SenderPodID != "" && m.SenderPodID != pod.ID {
+		return false
+	}
+	if m.ChainID != "" && e.deps.Store != nil {
+		if owner, err := e.deps.Store.LookupTaskByChain(ctx, m.ChainID); err == nil && owner.ID == bot.ID {
+			return true
+		}
+	}
+	return m.Sender == parentName
+}
+
+// requesterFromEvent extracts the peer bot that triggered ev, if any, so a
+// child task started during this turn can record who requested the work.
+func (e *Engine) requesterFromEvent(ctx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent) taskRequester {
+	if ev == nil || bot.IsTask() || e.deps.Store == nil {
+		return taskRequester{}
+	}
+	switch ev.EventType {
+	case model.EventBotMessage:
+		p := parseInboxPayload(ev.Payload)
+		senderPodID := p.SenderPodID
+		if senderPodID == "" {
+			senderPodID = ev.SenderPodID
+		}
+		if senderPodID == "" {
+			senderPodID = pod.ID
+		}
+		senderBotID := p.SenderBotID
+		if senderBotID == "" && strings.TrimSpace(p.Sender) != "" {
+			if b, err := e.deps.Store.GetBotByPodAndName(ctx, senderPodID, p.Sender); err == nil {
+				senderBotID = b.ID
+			}
+		}
+		if senderBotID == "" || senderBotID == bot.ID {
+			return taskRequester{}
+		}
+		return taskRequester{
+			botID:   senderBotID,
+			podID:   senderPodID,
+			chainID: ev.ChainID,
+			hop:     ev.HopCount,
+			taskID:  p.SenderTaskID,
+		}
+	case model.EventTaskEvent:
+		p := parseInboxPayload(ev.Payload)
+		var te model.TaskEventPayload
+		if err := json.Unmarshal([]byte(p.Content), &te); err != nil {
+			return taskRequester{}
+		}
+		if te.RequesterBotID == "" || te.RequesterBotID == bot.ID {
+			return taskRequester{}
+		}
+		reqPodID := ""
+		if te.TaskID != "" {
+			if t, err := e.deps.Store.GetBot(ctx, te.TaskID); err == nil {
+				reqPodID = t.TaskRequesterPodID
+			}
+		}
+		if reqPodID == "" {
+			if rb, err := e.deps.Store.GetBot(ctx, te.RequesterBotID); err == nil {
+				reqPodID = rb.PodID
+			}
+		}
+		return taskRequester{
+			botID:   te.RequesterBotID,
+			podID:   reqPodID,
+			chainID: ev.ChainID,
+			hop:     ev.HopCount,
+			taskID:  te.RequesterTaskID,
+		}
+	default:
+		return taskRequester{}
+	}
+}
+
+// resolveRequesterName returns the live send_bot_message address for a task's
+// recorded peer requester ("<bot>" same-pod, "<pod_slug>/<bot>" cross-pod), or
+// "" if no requester is recorded or the requester no longer exists.
+func (e *Engine) resolveRequesterName(ctx context.Context, currentPod model.Pod, reqBotID, reqPodID string) string {
+	if reqBotID == "" || e.deps.Store == nil {
+		return ""
+	}
+	reqBot, err := e.deps.Store.GetBot(ctx, reqBotID)
+	if err != nil {
+		return ""
+	}
+	name := reqBot.Name
+	if reqBot.IsTask() {
+		name = e.WorkspaceBotName(ctx, reqBot)
+	}
+	podID := reqBot.PodID
+	if podID == "" {
+		podID = reqPodID
+	}
+	if podID != "" && podID != currentPod.ID {
+		if reqPod, perr := e.deps.Store.GetPod(ctx, podID); perr == nil && strings.TrimSpace(reqPod.Slug) != "" {
+			return reqPod.Slug + "/" + name
+		}
+	}
+	return name
 }
 
 // appendTaskEvent persists a structured task_event message on bot's thread and
@@ -283,6 +394,10 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 // CreateTaskWithMode creates a task child of parentBotID with an explicit
 // lifecycle mode ("one_off" or "open_ended").
 func (e *Engine) CreateTaskWithMode(ctx context.Context, parentBotID, title, description, prompt, mode string, hop int) (model.Bot, error) {
+	return e.createTaskWithRequester(ctx, parentBotID, title, description, prompt, mode, hop, taskRequester{})
+}
+
+func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title, description, prompt, mode string, hop int, req taskRequester) (model.Bot, error) {
 	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
 	if err != nil {
 		return model.Bot{}, err
@@ -328,6 +443,11 @@ func (e *Engine) CreateTaskWithMode(ctx context.Context, parentBotID, title, des
 		TaskDescriptionManual: description != "",
 		TaskOrigin:            origin,
 		TaskMode:              mode,
+		TaskRequesterBotID:    req.botID,
+		TaskRequesterPodID:    req.podID,
+		TaskRequesterChainID:  req.chainID,
+		TaskRequesterHop:      req.hop,
+		TaskRequesterTaskID:   req.taskID,
 	})
 	if err != nil {
 		return model.Bot{}, err
@@ -463,6 +583,7 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 		Action:          model.TaskActionClosed,
 		TaskID:          taskID,
 		TaskTitle:       displayTaskTitle(task),
+		TaskMode:        closed.EffectiveTaskMode(),
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
@@ -471,14 +592,23 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 		payload.Summary = summary
 		payload.Output = output
 		payload.Facts = facts
+		if task.TaskRequesterBotID != "" {
+			payload.RequesterBotID = task.TaskRequesterBotID
+			payload.RequesterName = e.resolveRequesterName(ctx, pod, task.TaskRequesterBotID, task.TaskRequesterPodID)
+			payload.RequesterTaskID = task.TaskRequesterTaskID
+		}
 	}
 	// Persist the task_event on the task's own thread.
 	e.appendTaskEvent(ctx, pod, task, payload)
 
 	if notifyParent {
-		// Wake the parent by delivering the SAME task_event on a fresh chain at
-		// hop 1, so the parent evaluates the deliverable (and can send it back
-		// with revision notes via send_to_task).
+		// Wake the parent by delivering the SAME task_event on the requester's
+		// original chain when peer-requested (or a fresh chain for user tasks)
+		// at hop 1, so the parent evaluates the deliverable or relays it back.
+		wakeChainID := task.TaskRequesterChainID
+		if wakeChainID == "" {
+			wakeChainID = newChainID()
+		}
 		if nextHop := 1; nextHop <= e.maxHops() {
 			raw, _ := json.Marshal(payload)
 			_, _, _ = e.deliver(ctx, pod, parent, deliverSpec{
@@ -489,7 +619,7 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 				senderPodSlug: pod.Slug,
 				authority:     "user",
 				hopCount:      nextHop,
-				chainID:       newChainID(),
+				chainID:       wakeChainID,
 				task:          taskID,
 			})
 		}
@@ -680,9 +810,22 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 	if mode != model.TaskModeOneOff && mode != model.TaskModeOpenEnded {
 		return "", fmt.Errorf("invalid mode %q (must be %q or %q)", mode, model.TaskModeOneOff, model.TaskModeOpenEnded)
 	}
-	task, err := e.CreateTaskWithMode(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), mode, tc.hop+1)
+	nextHop := tc.hop + 1
+	if nextHop > e.maxHops() {
+		return "", fmt.Errorf("MAX_BOT_HOPS (%d) reached; cannot start child task", e.maxHops())
+	}
+	task, err := e.createTaskWithRequester(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), mode, nextHop, tc.requester)
 	if err != nil {
 		return "", err
+	}
+	if tc.requester.botID != "" {
+		reqName := e.resolveRequesterName(tc.ctx, tc.pod, tc.requester.botID, tc.requester.podID)
+		if reqName != "" {
+			if mode == model.TaskModeOpenEnded {
+				return fmt.Sprintf("Task created: id=%s title=%q mode=%s (requested by %s)\nThis is an open-ended task: it opens as its own chat tile and stays open until the user closes it (it will not auto-close or report back on its own). Inform %q via send_bot_message that you started %q as an open-ended task where the user can continue, then end your turn.", task.ID, displayTaskTitle(task), mode, reqName, reqName, displayTaskTitle(task)), nil
+			}
+			return fmt.Sprintf("Task created: id=%s title=%q mode=%s (requested by %s)\nEnd your turn now without replying to %q yet and without polling — you will be woken automatically when the task finishes so you can relay the complete outcome back to %q via send_bot_message.", task.ID, displayTaskTitle(task), mode, reqName, reqName, reqName), nil
+		}
 	}
 	if mode == model.TaskModeOpenEnded {
 		return fmt.Sprintf("Task created: id=%s title=%q mode=%s\nThis is an open-ended task: it opens as its own chat tile and stays open until the user closes it (it will not auto-close or report back on its own). Tell the user in one sentence what you started as an open-ended task and that they can continue there, then end your turn.", task.ID, displayTaskTitle(task), mode), nil
@@ -714,6 +857,10 @@ func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error
 	if !task.IsBotStartedTask() && !task.TaskReportedToParent {
 		return "", fmt.Errorf("the user has not reported task %q to this parent yet; it cannot be sent back with revision notes", taskID)
 	}
+	nextHop := tc.hop + 1
+	if nextHop > e.maxHops() {
+		return "", fmt.Errorf("MAX_BOT_HOPS (%d) reached; cannot send back to task", e.maxHops())
+	}
 	// Reopen a closed task before delivering back to it.
 	if task.TaskStatus == model.TaskStatusClosed {
 		reopened, rerr := e.reopenTask(tc.ctx, task)
@@ -725,10 +872,6 @@ func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error
 	pod, err := e.deps.Store.GetPod(tc.ctx, task.PodID)
 	if err != nil {
 		return "", err
-	}
-	nextHop := tc.hop + 1
-	if nextHop > e.maxHops() {
-		return "", fmt.Errorf("MAX_BOT_HOPS (%d) reached; cannot send back to task", e.maxHops())
 	}
 	if _, _, err := e.deliver(tc.ctx, pod, task, deliverSpec{
 		eventType:     model.EventBotMessage,
@@ -821,27 +964,48 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
+	if fresh.TaskRequesterBotID != "" {
+		payload.RequesterBotID = fresh.TaskRequesterBotID
+		payload.RequesterName = e.resolveRequesterName(tc.ctx, tc.pod, fresh.TaskRequesterBotID, fresh.TaskRequesterPodID)
+		payload.RequesterTaskID = fresh.TaskRequesterTaskID
+	}
 	// Persist the completion task_event on the task's own thread (Slice 5's
 	// bottom summary card reads it here).
 	e.appendTaskEvent(tc.ctx, tc.pod, tc.bot, payload)
 
-	// Wake the parent by delivering the SAME task_event through deliver on a
-	// FRESH chain carrying hop+1 forward, so there is exactly one task_event
-	// message on the parent timeline and a later reopen cannot hijack
-	// parent<->sibling threads.
-	if nextHop := tc.hop + 1; nextHop <= e.maxHops() {
-		raw, _ := json.Marshal(payload)
-		_, _, _ = e.deliver(tc.ctx, tc.pod, parent, deliverSpec{
-			eventType:     model.EventTaskEvent,
-			content:       string(raw),
-			sender:        e.WorkspaceBotName(tc.ctx, tc.bot),
-			senderPodID:   tc.pod.ID,
-			senderPodSlug: tc.pod.Slug,
-			authority:     "delegated_user",
-			hopCount:      nextHop,
-			chainID:       newChainID(),
-			task:          tc.bot.ID,
-		})
+	// Wake the parent by delivering the SAME task_event carrying hop+1 forward.
+	// When this task was started on behalf of a peer bot, preserve the peer's
+	// original chain so cross-pod replyAllowed and task_chains routing hold
+	// when the parent relays the outcome back. Otherwise use a fresh chain so
+	// user-started work stays isolated from unrelated peer threads.
+	wakeChainID := fresh.TaskRequesterChainID
+	if wakeChainID == "" {
+		wakeChainID = newChainID()
+	}
+	raw, _ := json.Marshal(payload)
+	nextHop := tc.hop + 1
+	wakeSpec := deliverSpec{
+		eventType:     model.EventTaskEvent,
+		content:       string(raw),
+		sender:        e.WorkspaceBotName(tc.ctx, tc.bot),
+		senderPodID:   tc.pod.ID,
+		senderPodSlug: tc.pod.Slug,
+		authority:     "delegated_user",
+		hopCount:      nextHop,
+		chainID:       wakeChainID,
+		task:          tc.bot.ID,
+	}
+	hopPaused := false
+	if nextHop <= e.maxHops() {
+		_, _, _ = e.deliver(tc.ctx, tc.pod, parent, wakeSpec)
+	} else {
+		hopPaused = true
+		notice := fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed: automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID)
+		if payload.RequesterName != "" {
+			notice = fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed (requested by %s): automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID, payload.RequesterName)
+		}
+		e.appendErrorNotice(tc.ctx, tc.pod, parent, wakeChainID, nextHop, notice)
+		_ = e.pauseHop(tc.ctx, tc.pod, parent, wakeSpec, nextHop)
 	}
 
 	// Notify live UI clients that the task transitioned to closed.
@@ -850,5 +1014,8 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	// Terminal: stop any further tool calls this turn. The turn's own context is
 	// deliberately NOT cancelled — only a user Close cancels an active turn.
 	tc.completeTask = true
+	if hopPaused {
+		return fmt.Sprintf("Task completed (MAX_BOT_HOPS (%d) reached: parent wakeup paused and awaits operator resume in the UI). Result: %s", e.maxHops(), summary), nil
+	}
 	return fmt.Sprintf("Task completed. Result: %s", summary), nil
 }

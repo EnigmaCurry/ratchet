@@ -2162,6 +2162,7 @@ type fakeLLM struct {
 	blocking  bool
 	started   chan struct{}
 	onCall    func(call int, req model.ChatRequest)
+	respond   func(req model.ChatRequest) (model.ChatResponse, bool)
 	callCount int
 	err       error
 	errs      []error // scripted per-call errors, consumed in order
@@ -2249,6 +2250,15 @@ func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onD
 	}
 	for _, d := range deltas {
 		onDelta(d)
+	}
+
+	f.mu.Lock()
+	respond := f.respond
+	f.mu.Unlock()
+	if respond != nil {
+		if resp, ok := respond(req); ok {
+			return resp, nil
+		}
 	}
 
 	f.mu.Lock()
@@ -2383,8 +2393,9 @@ type fakeCompactor struct {
 	lastOverhead    model.PromptOverhead
 	// usageOverheads is the overhead of every ContextUsage/CompactionCheck
 	// measurement, in order; checkCalls counts CompactionCheck calls.
-	usageOverheads []model.PromptOverhead
-	checkCalls     int
+	usageOverheads  []model.PromptOverhead
+	checkCalls      int
+	lastCheckRecent []model.Message
 }
 
 func (f *fakeCompactor) EstimateTokens(text string) int { return len(text) / 4 }
@@ -2433,6 +2444,7 @@ func (f *fakeCompactor) ContextUsage(bot model.Bot, cp *model.Checkpoint, recent
 func (f *fakeCompactor) CompactionCheck(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string, overhead model.PromptOverhead) (model.ContextUsage, bool) {
 	f.mu.Lock()
 	f.checkCalls++
+	f.lastCheckRecent = append([]model.Message(nil), recent...)
 	f.mu.Unlock()
 	u := f.ContextUsage(bot, cp, recent, systemPrefix, overhead)
 	return u, f.ShouldCompact(bot, cp, recent, systemPrefix, overhead)
