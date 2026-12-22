@@ -55,8 +55,10 @@ The bridge is off by default at two levels:
   `<prefix>` or the server name once the bridge has been used: Ratchet would
   lose track of the rooms it made.
 - The deterministic aliases make provisioning idempotent. If Ratchet stops
-  between creating a room and saving its ID, the retry gets `M_ROOM_IN_USE` and
-  resolves the alias instead of creating a second room.
+  between creating a room and saving its ID, the retry gets `M_ROOM_IN_USE`,
+  resolves the alias, verifies that the ghost created it unfederated and
+  invite-only with no unexpected members, and adopts it (or clears a stale alias
+  if the ghost is no longer joined) instead of creating a duplicate room.
 - A bot's room contains only the ghost and the owner, so clients present it as a
   direct chat with the bot.
 
@@ -111,10 +113,10 @@ rate_limited: false
 namespaces:
   users:
     - exclusive: true
-      regex: '@ratchet_[0-9a-f-]{36}:example\.com'
+      regex: '^@ratchet_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:example\.com$'
   aliases:
     - exclusive: true
-      regex: '#ratchet_(pod|bot)_[0-9a-f-]{36}:example\.com'
+      regex: '^#ratchet_(pod|bot)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:example\.com$'
   rooms: []
 ```
 
@@ -190,18 +192,21 @@ outage only delays it. API requests change the database and return at once.
 
 A user must prove they control an MXID before any Pod can use it.
 
-1. In account settings, the user enters their MXID. It must be on
-   `RATCHET_MATRIX_SERVER_NAME`.
+1. In account settings, the user enters their MXID. It must match the Matrix
+   user-ID grammar on `RATCHET_MATRIX_SERVER_NAME`, is canonicalized to
+   lowercase for uniqueness, rate limits and bridge-namespace checks, and
+   cannot claim the bridge's own prefix.
 2. The bridge bot invites that account to a direct room and posts a one-time
    code. The message names the Ratchet server and says to ignore it if
    unexpected.
 3. The user enters the code in Ratchet, in their logged-in session.
 
 Codes are stored hashed, expire after 10 minutes and allow five attempts.
-Requests are rate-limited per user and per target MXID, so the form can't be
-used to spam someone. One MXID links to at most one Ratchet user.
+Requests are rate-limited per user and per canonical target MXID, so the form
+can't be used to spam someone. One MXID links to at most one Ratchet user.
 
-Unlinking stops bridging for all of that user's Pods immediately.
+Unlinking stops bridging for all of that user's Pods immediately and removes
+any pending DM invitation.
 
 ---
 
@@ -274,10 +279,14 @@ read receipt once the message is stored.
 
 **Acknowledgement.** Homeservers deliver transactions in order and retry
 failures, so one permanently failing event would block every room. Ratchet
-returns `200` once each event is stored or deliberately rejected, and an error
-only for temporary faults such as a failed database write. A retried batch is
-safe because each event is deduplicated on its own ID. An event that fails five
-times is dropped, with a notice asking the owner to send it again.
+persists acknowledged transaction IDs (`matrix_transactions`) and handled event
+IDs (`matrix_seen_events`) across restarts, caps each batch (8 MiB, 1,000
+events) and bounds concurrent transactions and background tasks. It returns
+`200` once each event is stored or deliberately rejected — including
+non-transient engine refusals, which post a sanitized room notice rather than
+retrying — and `503` only for temporary faults such as a locked database. A
+transiently failing event that fails five times is dropped, with a notice
+asking the owner to send it again.
 
 ### 7.2 Ratchet to Matrix
 
@@ -293,7 +302,7 @@ hub can't be the source because it evicts slow subscribers.
 | User alert | `m.text`, prefixed "Alert:" |
 | `ask_questions` prompt | The questions as text, with a link to the bot in Ratchet |
 | Secret request | The secret's name and a link. Never a value |
-| Error notice | `m.notice` |
+| Error notice | Sanitized generic `m.notice` with a link to Ratchet (never internal URLs, upstream bodies or internal control tags) |
 | Everything else | Not posted |
 
 - Final replies are bridged whatever triggered them, including timers, webhooks
@@ -306,17 +315,28 @@ hub can't be the source because it evicts slow subscribers.
 - Each send uses a transaction ID derived from the message sequence and part
   number, so a retry after a crash is normally deduplicated by the homeserver.
 - The cursor moves only after every part is accepted.
-- While the bot is working, the ghost shows a typing indicator.
+- Before every outbound send, the worker re-checks that the room is active, the
+  Pod bridge is enabled and unencrypted, the bot is not archived, the owner's
+  account is active with access to the Pod, and the room's MXID still matches
+  the owner's linked MXID; otherwise it drops without queuing.
+- While the bot is working, the ghost shows a typing indicator with a bounded
+  lifetime, cleared on completion, bot delete/archive, Pod disable, unlink,
+  user disable, hub reconnect and shutdown.
 
 ### 7.3 Restart, or deliberately off?
 
 These need opposite behaviour. After a **restart or outage**, the bridge catches
 up in both directions. After being **switched off**, it must not replay anything.
 
-- Each room stores `bridge_from`, the time bridging last started. Older inbound
-  events are acknowledged and dropped. This matters because a homeserver queues
-  events while Ratchet isn't accepting them, and stale prompts must not reach a
-  bot with shell access.
+- Each room stores `bridge_from`, the time bridging last started (or history
+  was last reset). Events with `origin_server_ts < bridge_from` (at millisecond
+  precision, with no backward skew allowance) are acknowledged and dropped
+  before any idle-room reply or leave transition. This matters because a
+  homeserver queues events while Ratchet isn't accepting them, and stale
+  prompts or delayed leave events must not execute or undo a re-invite.
+- Resetting a Pod's history advances `bridge_from` inside the reset transaction
+  and keeps `matrix_seen_events`, so wiping `mailbox_events` never reopens
+  replay.
 - Turning a Pod on sets `bridge_from` to now and the cursor to the newest message.
 - When Ratchet starts with the server setting **off**, it marks all rooms as
   idle. The next start with it **on** treats idle rooms as newly enabled. An
@@ -356,8 +376,11 @@ warning, because its bots can reach other Pods.
 - Both tokens stay in the control plane and are never passed to a Pod.
 - Matrix can't change settings, unlock Pods, supply secrets or approve anything.
 - Logs carry event, room and bot IDs, never message content or tokens.
-- Request bodies are size-limited, and requests with a bad token are rejected
-  before the body is parsed.
+- Homeserver transport errors are logged server-side and sanitized before
+  returning to non-admin users or storing in user-visible status fields, so
+  internal URLs and addresses are never disclosed.
+- Request bodies and event counts are size-limited, and requests with a bad
+  token are rejected before the body is parsed.
 
 ---
 
@@ -411,6 +434,17 @@ CREATE TABLE matrix_cleanup (
     mxid    TEXT NOT NULL DEFAULT ''
 );
 
+-- Persisted inbound deduplication (survives restarts and ResetPodHistory).
+CREATE TABLE matrix_seen_events (
+    event_id TEXT PRIMARY KEY,
+    seen_at  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE matrix_transactions (
+    txn_id  TEXT PRIMARY KEY,
+    seen_at INTEGER NOT NULL DEFAULT 0
+);
+
 ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT '';
 ```
 
@@ -426,7 +460,9 @@ Room states:
 Delete triggers on `matrix_rooms` and `matrix_pods` fill `matrix_cleanup`. They
 also fire on foreign key cascades and while the bridge is off, so deleting a Pod
 never waits for the homeserver and never forgets a room. A room that is still
-waiting for cleanup can't be saved as a live one again.
+waiting for cleanup can't be saved as a live one again. Update triggers on
+`users.disabled`, `pods.owner_user_id` and `bots.archived` immediately mark
+affected rooms `idle`.
 
 Resetting a Pod's history is safe for the cursor because `messages.seq` is
 `AUTOINCREMENT` and never reused.
@@ -468,7 +504,7 @@ update can't change it by accident.
 | Wrong token or missing registration | Bridging stops, status shows the error, and retries are slow |
 | Homeserver forces encryption on new rooms | Detected after creation; provisioning fails with instructions and the room stays unused |
 | Message permanently rejected | Replaced by a short notice linking to Ratchet; the cursor advances |
-| Pod ownership changes | The old owner loses access at once. Rooms move to the new owner's linked account, or go idle if there is none |
+| Pod ownership changes or account relinked | The old owner loses inbound and outbound access immediately (rooms go `idle`). The old MXID is kicked and confirmed removed from the Space and every bot room *before* the new MXID is invited or recorded; if kicking fails, outbound stays blocked and the error surfaces until removal succeeds |
 
 ---
 
