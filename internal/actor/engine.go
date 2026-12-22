@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,60 @@ type Deps struct {
 	PushNotifier model.PushNotifier
 }
 
+// engineWaitTimeout bounds Engine.Wait so a stuck goroutine cannot hang shutdown
+// indefinitely. Variable so unit tests can exercise the timeout path quickly.
+var engineWaitTimeout = 30 * time.Second
+
+// engineGoroutineTracker guards Engine's WaitGroup against concurrent Add/Wait
+// races during shutdown: once CloseAndWait closes admission, subsequent TryAdd
+// calls return false instead of racing wg.Wait().
+type engineGoroutineTracker struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (t *engineGoroutineTracker) TryAdd() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.wg.Add(1)
+	return true
+}
+
+func (t *engineGoroutineTracker) Done() {
+	t.wg.Done()
+}
+
+// CloseAndWait prevents further TryAdd admissions and waits up to timeout for
+// already-admitted goroutines to call Done. Returns true when all exited before
+// timeout.
+func (t *engineGoroutineTracker) CloseAndWait(timeout time.Duration) bool {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
 // goroutine per bot, drains the durable mailbox, and runs LLM/tool turns.
 type Engine struct {
@@ -54,7 +109,7 @@ type Engine struct {
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
 	baseCtx   context.Context
-	wg        sync.WaitGroup
+	wg        engineGoroutineTracker
 	started   bool
 
 	// servicesEditMu holds a *sync.Mutex per Pod id: shader_view's lock
@@ -285,8 +340,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	// "processing" from a previous daemon run (deferring locked encrypted Pods).
 	e.RecoverInterruptedTurns(ctx)
 
-	e.wg.Add(1)
-	go e.scheduleLoop(ctx)
+	if ctx.Err() == nil && e.wg.TryAdd() {
+		go e.scheduleLoop(ctx)
+	}
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
 		for _, id := range ids {
@@ -299,11 +355,14 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
-// Wait blocks until all goroutines launched by the engine (actor loops,
-// schedule ticker, recovery and metadata/TTS helpers) have exited. Call after
-// cancelling the context passed to Start.
+// Wait closes goroutine admission and blocks up to engineWaitTimeout for all
+// goroutines launched by the engine (actor loops, schedule ticker, recovery
+// and metadata/TTS helpers) to exit. Call after cancelling the context passed
+// to Start.
 func (e *Engine) Wait() {
-	e.wg.Wait()
+	if !e.wg.CloseAndWait(engineWaitTimeout) {
+		log.Printf("actor: Engine.Wait timed out after %s with goroutines still running", engineWaitTimeout)
+	}
 }
 
 // healBotTransientState resets a bot (or task) stuck in a transient runtime
@@ -1091,14 +1150,21 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 // an event enqueued immediately before wake() is never stranded.
 func (e *Engine) wake(botID string) {
 	e.mu.Lock()
+	if e.baseCtx != nil && e.baseCtx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
 	if e.running[botID] {
+		e.mu.Unlock()
+		return
+	}
+	if !e.wg.TryAdd() {
 		e.mu.Unlock()
 		return
 	}
 	e.running[botID] = true
 	e.mu.Unlock()
 
-	e.wg.Add(1)
 	go e.runActorLoop(botID)
 }
 

@@ -101,10 +101,18 @@ func (e *Engine) spawnTaskMetadataInference(pod model.Pod, task model.Bot, first
 	if !e.claimTaskMetadataInference(task.ID) {
 		return
 	}
-	e.wg.Add(1)
+	e.mu.Lock()
+	baseCtx := e.baseCtx
+	e.mu.Unlock()
+	if baseCtx != nil && baseCtx.Err() != nil {
+		return
+	}
+	if !e.wg.TryAdd() {
+		return
+	}
 	go func() {
 		defer e.wg.Done()
-		ctx, cancel := context.WithTimeout(e.baseCtx, taskMetadataTimeout)
+		ctx, cancel := context.WithTimeout(baseCtx, taskMetadataTimeout)
 		defer cancel()
 		e.inferTaskMetadata(ctx, pod, task, firstPrompt)
 	}()

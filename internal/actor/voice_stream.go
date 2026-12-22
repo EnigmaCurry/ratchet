@@ -135,10 +135,18 @@ func (e *Engine) injectVoiceReminder(chatMsgs []model.ChatMessage, bot model.Bot
 // kickoff) so redundant recaps are still suppressed.
 func (e *Engine) spawnFallbackTTSSummary(pod model.Pod, bot model.Bot, savedAsst model.Message, priorSpoken []string) {
 	prior := append([]string(nil), priorSpoken...)
-	e.wg.Add(1)
+	e.mu.Lock()
+	baseCtx := e.baseCtx
+	e.mu.Unlock()
+	if baseCtx != nil && baseCtx.Err() != nil {
+		return
+	}
+	if !e.wg.TryAdd() {
+		return
+	}
 	go func() {
 		defer e.wg.Done()
-		ctx, cancel := context.WithTimeout(e.baseCtx, 15*time.Second)
+		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 		defer cancel()
 		e.emitFallbackTTSSummary(ctx, pod, bot, savedAsst, prior)
 	}()

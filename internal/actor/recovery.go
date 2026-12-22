@@ -167,9 +167,14 @@ func (e *Engine) recoverOneBotLocked(ctx context.Context, botID string, evs []mo
 	shouldWake, allowPendingWake := e.recoverClaimedBotLocked(ctx, botID, evs)
 	wakeIfPendingOnRelease = allowPendingWake
 	if shouldWake {
-		handedOff = true
-		e.wg.Add(1)
-		go e.runActorLoopRecovered(botID)
+		e.mu.Lock()
+		cancelled := e.baseCtx != nil && e.baseCtx.Err() != nil
+		admitted := !cancelled && e.wg.TryAdd()
+		e.mu.Unlock()
+		if admitted {
+			handedOff = true
+			go e.runActorLoopRecovered(botID)
+		}
 	}
 }
 
