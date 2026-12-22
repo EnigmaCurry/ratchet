@@ -20,8 +20,33 @@ export function parseModelUnavailableNotice(content) {
     botId: attr("bot_id"),
     modelId: attr("model_id"),
     purpose: attr("purpose") || "chat",
+    accountDefault: attr("account_default") === "1",
     innerMarkdown: inner,
   };
+}
+
+/**
+ * Returns true when a ModelTestResult passed both the completion and tool-calling
+ * checks required by the onboarding gate.
+ */
+export function onboardingTestPassed(result) {
+  const r = parseModelTestJSON(result);
+  if (!r || !r.checks) return false;
+  const c = r.checks.completion;
+  const t = r.checks.tools;
+  return Boolean(c && c.ok && !c.skipped && t && t.ok && !t.skipped);
+}
+
+/**
+ * Derives a sensible short endpoint display name from a base URL when the user
+ * leaves the Endpoint Name field blank during onboarding.
+ */
+export function defaultEndpointNameFromURL(baseURL) {
+  try {
+    const u = new URL(String(baseURL || "").trim());
+    if (u.hostname) return u.hostname;
+  } catch { /* ignore */ }
+  return "My LLM Endpoint";
 }
 
 /**
@@ -135,53 +160,73 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
   const selected = String(currentId || "").trim();
   const endpoints = Array.isArray(llmData && llmData.endpoints) ? llmData.endpoints : [];
   const models = Array.isArray(llmData && llmData.models) ? llmData.models : [];
+  const grantedModels = Array.isArray(llmData && llmData.granted_models) ? llmData.granted_models : [];
   const epById = new Map(endpoints.map((ep) => [ep.id, ep]));
 
   let defaultLabel = "Account default";
   if (kind === "vision") {
-    defaultLabel = "Same as Model";
+    const defVisId = (llmData && llmData.default_vision_llm_model_id) || (me && me.default_vision_llm_model_id) || "";
+    const defVisModel = defVisId ? (models.find((m) => m.id === defVisId) || grantedModels.find((m) => m.id === defVisId)) : null;
+    const defVisEp = defVisModel ? epById.get(defVisModel.endpoint_id) : null;
+    if (defVisModel) {
+      const mLabel = defVisModel.display_name || defVisModel.model_id;
+      defaultLabel = defVisEp ? `Account default vision (${mLabel} · ${defVisEp.name})` : `Account default vision (${mLabel})`;
+    } else if (me && me.default_vision_llm_model_name) {
+      defaultLabel = `Account default vision (${me.default_vision_llm_model_name})`;
+    } else {
+      defaultLabel = "Same as Model";
+    }
   } else {
     const defId = (llmData && llmData.default_llm_model_id) || (me && me.default_llm_model_id) || "";
-    const defModel = defId ? models.find((m) => m.id === defId) : null;
+    const defModel = defId ? (models.find((m) => m.id === defId) || grantedModels.find((m) => m.id === defId)) : null;
     const defEp = defModel ? epById.get(defModel.endpoint_id) : null;
     if (defModel) {
       const mLabel = defModel.display_name || defModel.model_id;
       defaultLabel = defEp ? `Account default (${mLabel} · ${defEp.name})` : `Account default (${mLabel})`;
     } else if (me && me.default_llm_model_name) {
       defaultLabel = `Account default (${me.default_llm_model_name})`;
-    } else if (me && me.default_model) {
-      defaultLabel = `Account default (server: ${me.default_model})`;
+    } else {
+      defaultLabel = "Account default (not configured)";
     }
   }
 
   const groups = [];
   let foundSelected = selected === "";
+  const formatItem = (m) => {
+    if (m.id === selected) foundSelected = true;
+    const baseLabel = m.display_name && m.display_name !== m.model_id
+      ? `${m.display_name} (${m.model_id})`
+      : m.model_id;
+    const suffix = kind === "vision" && m.supports_vision ? " [vision]" : "";
+    return {
+      value: m.id,
+      label: baseLabel + suffix,
+      contextWindow: Number(m.context_window) || 0,
+      supportsVision: Boolean(m.supports_vision),
+    };
+  };
+
   for (const ep of endpoints) {
     if (!ep.enabled) continue;
     const epModels = models.filter((m) => m.endpoint_id === ep.id && m.enabled);
     if (!epModels.length) continue;
-    const items = epModels.map((m) => {
-      if (m.id === selected) foundSelected = true;
-      const baseLabel = m.display_name && m.display_name !== m.model_id
-        ? `${m.display_name} (${m.model_id})`
-        : m.model_id;
-      const suffix = kind === "vision" && m.supports_vision ? " [vision]" : "";
-      return {
-        value: m.id,
-        label: baseLabel + suffix,
-        contextWindow: Number(m.context_window) || 0,
-        supportsVision: Boolean(m.supports_vision),
-      };
-    });
     groups.push({
       label: ep.name || ep.base_url,
-      items,
+      items: epModels.map(formatItem),
+    });
+  }
+
+  const enabledGranted = grantedModels.filter((m) => m && m.enabled);
+  if (enabledGranted.length) {
+    groups.push({
+      label: "Shared with you",
+      items: enabledGranted.map(formatItem),
     });
   }
 
   let unavailableOption = null;
   if (selected && !foundSelected) {
-    const existing = models.find((m) => m.id === selected);
+    const existing = models.find((m) => m.id === selected) || grantedModels.find((m) => m.id === selected);
     const reason = existing ? "disabled" : "deleted or unavailable";
     const name = existing ? (existing.display_name || existing.model_id) : selected;
     unavailableOption = {

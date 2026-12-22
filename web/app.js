@@ -2,6 +2,8 @@ import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHea
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 import {
   parseModelUnavailableNotice,
+  onboardingTestPassed,
+  defaultEndpointNameFromURL,
   parseHeadersText,
   summarizeModelTestChecks,
   formatContextWindow,
@@ -3531,7 +3533,7 @@ function renderHeader() {
           <span class="mi-icon" aria-hidden="true">🧠</span>
           <span class="mi-text">
             <span class="mi-title">Models &amp; Endpoints</span>
-            <span class="mi-sub">${esc((me && me.default_llm_model_name) ? me.default_llm_model_name : (me && me.default_model ? `Server default · ${me.default_model}` : "Manage LLM endpoints & models"))}</span>
+            <span class="mi-sub">${esc((me && me.default_llm_model_name) ? me.default_llm_model_name : (me && me.llm_ready === false ? "Setup required — configure a model" : "Manage LLM endpoints & models"))}</span>
           </span>
         </button>
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-image-settings">
@@ -3610,7 +3612,7 @@ function renderHeader() {
             <span class="conn-pill ${state.sse}"><span class="lamp"></span></span>
             <span>${sseLabel}</span>
           </div>
-          <div class="user-menu-status-row"><span>Model</span><span class="mono">${esc((me && (me.default_llm_model_name || me.default_model)) || "…")}</span></div>
+          <div class="user-menu-status-row"><span>Model</span><span class="mono">${esc((me && me.default_llm_model_name) || (me && me.llm_ready === false ? "Not configured" : "…"))}</span></div>
           <div class="user-menu-status-row"><span>SearXNG</span><span>${me && me.searxng_enabled ? "Enabled" : "Disabled"}</span></div>
           <div class="user-menu-status-row"><span>Voice STT</span><span>${esc(me && me.stt_enabled ? (me.stt_model || "Enabled") : "Disabled")}</span></div>
           <div class="user-menu-status-row"><span>Phonon TTS</span><span>${esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
@@ -9078,10 +9080,16 @@ function renderEventMessage(m, pod) {
     ? renderBotOutputCopyButton({ kind: "event-message", msgSeq: m.seq, label: copyLabel, extraClass: "push-right" })
     : "";
   const actionsHtml = unavail && unavail.botId
-    ? `<div class="event-card-actions">
-        <button type="button" class="btn small primary" data-action="reset-bot-model" data-bot-id="${escAttr(unavail.botId)}" data-purpose="${escAttr(unavail.purpose || "chat")}">Use my default model</button>
-        <button type="button" class="btn small ghost" data-action="open-bot-model-settings" data-bot-id="${escAttr(unavail.botId)}">Choose model…</button>
-      </div>`
+    ? unavail.accountDefault
+      ? `<div class="event-card-actions">
+          <button type="button" class="btn small primary" data-action="open-llm-onboarding">Set up Default Model</button>
+          <button type="button" class="btn small ghost" data-action="open-account-llm">Models &amp; Endpoints</button>
+          <button type="button" class="btn small ghost" data-action="open-bot-model-settings" data-bot-id="${escAttr(unavail.botId)}">Choose model…</button>
+        </div>`
+      : `<div class="event-card-actions">
+          <button type="button" class="btn small primary" data-action="reset-bot-model" data-bot-id="${escAttr(unavail.botId)}" data-purpose="${escAttr(unavail.purpose || "chat")}">Use my default model</button>
+          <button type="button" class="btn small ghost" data-action="open-bot-model-settings" data-bot-id="${escAttr(unavail.botId)}">Choose model…</button>
+        </div>`
     : "";
   return `
     <div class="msg event-card ${cls}" data-msg-seq="${m.seq}">
@@ -14637,19 +14645,27 @@ function setComposerPlaceholder(ta, text) {
 function renderComposer(bot) {
   const atts = getAttachments(bot.id);
   const bid = escAttr(bot.id);
+  const llmBlocked = typeof isLLMReady === "function" && !isLLMReady();
+  const placeholder = llmBlocked
+    ? "Set up a default AI model to chat with this bot…"
+    : composerPlaceholderText(bot);
   const row = (side) =>
     COMPOSER_CONTROLS.filter((c) => c.side === side)
       .map((c) => c.row(bot))
       .join("");
   return `
-    <div class="composer" data-bot-id="${bid}">
+    <div class="composer${llmBlocked ? " llm-gated" : ""}" data-bot-id="${bid}">
       <input type="file" class="composer-file" accept="image/*" hidden />
       <input type="file" class="composer-generic-file" multiple hidden />
+      <div class="composer-llm-gate" ${llmBlocked ? "" : "hidden"}>
+        <span>Configure a default AI model before chatting with bots.</span>
+        <button type="button" class="btn small primary" data-action="open-llm-onboarding">Set up Model</button>
+      </div>
       <div class="voice-bar-slot"></div>
       <div class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
       <div class="composer-inner">${row("start")}
-        <div class="composer-input-wrap" data-placeholder="${escAttr(composerPlaceholderText(bot))}">
-          <textarea class="composer-input" rows="1" enterkeyhint="send" placeholder="${escAttr(composerPlaceholderText(bot))}"></textarea>
+        <div class="composer-input-wrap" data-placeholder="${escAttr(placeholder)}">
+          <textarea class="composer-input" rows="1" enterkeyhint="send" placeholder="${escAttr(placeholder)}"${llmBlocked ? " disabled" : ""}></textarea>
           <div class="slash-autocomplete" role="listbox" aria-label="Slash commands" hidden></div>
         </div>
         <div class="composer-menu-wrap composer-more-wrap" data-composer-ctl="more">
@@ -14657,7 +14673,7 @@ function renderComposer(bot) {
           <div class="composer-popover composer-more-menu" role="menu" aria-label="Composer menu" hidden>${renderComposerMoreMenu(bot)}
           </div>
         </div>${row("end")}
-        <button type="button" class="btn primary composer-send-btn" data-bot-id="${bid}" aria-label="Send" title="Enter or Ctrl+Enter to send · Shift+Enter for newline"><span class="composer-send-word">Send</span><span class="composer-send-glyph" aria-hidden="true">⏎</span></button>
+        <button type="button" class="btn primary composer-send-btn" data-bot-id="${bid}" aria-label="Send" title="Enter or Ctrl+Enter to send · Shift+Enter for newline"${llmBlocked ? " disabled" : ""}><span class="composer-send-word">Send</span><span class="composer-send-glyph" aria-hidden="true">⏎</span></button>
       </div>
     </div>`;
 }
@@ -15384,6 +15400,11 @@ async function submitComposer(tileElArg = null) {
   if (!rawText.trim() && !atts.length) return;
   if (atts.some((a) => a && a.uploading)) {
     toast("Please wait for file upload to finish…");
+    return;
+  }
+  if (state.me && state.me.llm_ready === false) {
+    toast("Set up a default AI model before chatting with bots", "warn");
+    void openLLMOnboardingModal();
     return;
   }
   if (pod && isPodLocked(pod)) {
@@ -17907,6 +17928,12 @@ function closeModal(opts = {}) {
   const hadModal = Boolean(root && root.childElementCount > 0);
   if (root) root.innerHTML = "";
   if (hadModal) popMobileBackLayer("modal", Boolean(opts.fromPopstate));
+  if (hadModal && state.pendingLLMOnboardingAfterProfile) {
+    state.pendingLLMOnboardingAfterProfile = false;
+    if (state.me && state.me.llm_ready === false) {
+      queueMicrotask(() => void openLLMOnboardingModal());
+    }
+  }
 }
 
 function openImageLightbox(src) {
@@ -21433,13 +21460,6 @@ function openBotModal(existing, podId, opts = {}) {
           ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
           ${field("Context window", `<input type="number" name="context_window" min="0" value="${b.context_window > 0 ? escAttr(String(b.context_window)) : ""}" placeholder="inherit from model (default 262144)">`, "Leave blank or 0 to inherit the resolved model's context window")}
         </div>
-        <details class="llm-legacy-details" ${!b.llm_model_id && b.model && state.me && b.model !== state.me.default_model ? "open" : ""}>
-          <summary class="small muted">Legacy server-fallback model override</summary>
-          <div class="field-row" style="margin-top:8px">
-            ${field("Legacy model name", `<input type="text" name="model" value="${escAttr(b.model || "")}" placeholder="${escAttr((state.me && state.me.default_model) || "Qwen4-35B-A3B")}">`, "Used only when no account model is configured")}
-            ${field("Legacy vision model", `<input type="text" name="vision_model" value="${escAttr(b.vision_model || "")}" placeholder="${escAttr((state.me && state.me.vision_model) || "same as Model")}">`)}
-          </div>
-        </details>
       </div>
       <div data-pane="runtime" hidden>
         ${field("Default cwd", `<input type="text" name="default_cwd" value="${escAttr(b.default_cwd || "")}" placeholder="/workspace/projects">`)}
@@ -22134,6 +22154,7 @@ function updateMe(me) {
       renderHeader();
     }
   }
+  if (typeof syncLLMGateUI === "function") syncLLMGateUI();
 }
 
 async function runWebAuthnPRFAssertion() {
@@ -25508,8 +25529,8 @@ function collectBot(form) {
     display_name: get("display_name"),
     description: get("description"),
     system_prompt: get("system_prompt"),
-    model: get("model"),
-    vision_model: get("vision_model"),
+    model: form.querySelector('[name="model"]') ? get("model") : (existing ? existing.model || "" : ""),
+    vision_model: form.querySelector('[name="vision_model"]') ? get("vision_model") : (existing ? existing.vision_model || "" : ""),
     llm_model_id: get("llm_model_id"),
     vision_llm_model_id: get("vision_llm_model_id"),
     reasoning_effort: get("reasoning_effort"),
@@ -26031,6 +26052,457 @@ async function installSkill(form) {
 let accountLLMCache = null; // { default_llm_model_id, default_llm_model_name, llm_ready, allow_private_endpoints, endpoints, models, granted_models }
 const llmDiscoveredByEndpoint = new Map(); // endpointId -> { models, supported, note, error }
 
+function isLLMReady() {
+  if (!state.me || typeof state.me !== "object") return true;
+  return state.me.llm_ready !== false;
+}
+
+function syncComposerLLMGate() {
+  const blocked = !isLLMReady();
+  $$("#main .composer").forEach((comp) => {
+    comp.classList.toggle("llm-gated", blocked);
+    const gate = comp.querySelector(".composer-llm-gate");
+    if (gate) gate.hidden = !blocked;
+    const ta = comp.querySelector(".composer-input");
+    const sendBtn = comp.querySelector(".composer-send-btn");
+    const botId = comp.dataset.botId || "";
+    const bot = botId ? findBot(botId) : null;
+    if (ta) {
+      ta.disabled = blocked;
+      const ph = blocked
+        ? "Set up a default AI model to chat with this bot…"
+        : (bot ? composerPlaceholderText(bot) : "Message…");
+      setComposerPlaceholder(ta, ph);
+    }
+    if (sendBtn) sendBtn.disabled = blocked;
+  });
+}
+
+function syncLLMGateUI() {
+  const blocked = !isLLMReady();
+  const appEl = $("#app");
+  if (appEl) appEl.classList.toggle("llm-not-ready", blocked);
+  const col = $(".app-main-col");
+  if (col) {
+    let banner = $("#llm-not-ready-banner");
+    if (blocked) {
+      if (!banner) {
+        banner = document.createElement("div");
+        banner.id = "llm-not-ready-banner";
+        banner.className = "llm-not-ready-banner";
+        banner.setAttribute("role", "status");
+        banner.innerHTML = `
+          <div class="llm-banner-text">
+            <strong>AI model setup required.</strong>
+            <span>Configure an OpenAI-compatible endpoint and default model to chat with bots.</span>
+          </div>
+          <div class="llm-banner-actions">
+            <button type="button" class="btn small primary" data-action="open-llm-onboarding">Set up Model</button>
+            <button type="button" class="btn small ghost" data-action="open-account-llm">Models &amp; Endpoints</button>
+          </div>`;
+        const shell = col.querySelector(".shell");
+        if (shell) col.insertBefore(banner, shell);
+        else col.appendChild(banner);
+      }
+      banner.hidden = false;
+    } else if (banner) {
+      banner.remove();
+    }
+  }
+  syncComposerLLMGate();
+}
+
+let llmSyncChannel = null;
+try {
+  if (typeof BroadcastChannel === "function") llmSyncChannel = new BroadcastChannel("ratchet.llm.v1");
+} catch {
+  /* BroadcastChannel unavailable */
+}
+
+let llmRemoteSyncInFlight = false;
+let llmRemoteSyncPending = false;
+
+function notifyAccountLLMChangedLocal() {
+  try {
+    if (llmSyncChannel) llmSyncChannel.postMessage({ type: "account_llm_updated", ts: Date.now() });
+  } catch { /* ignore */ }
+  try {
+    localStorage.setItem("ratchet.llm.sync", String(Date.now()));
+  } catch { /* ignore */ }
+}
+
+async function handleAccountLLMChangedRemote() {
+  if (llmRemoteSyncInFlight) {
+    llmRemoteSyncPending = true;
+    return;
+  }
+  llmRemoteSyncInFlight = true;
+  try {
+    const prevReady = isLLMReady();
+    const me = await api("/api/me");
+    if (!me) return;
+    updateMe(me);
+    await refreshAccountLLMCache();
+    renderHeader();
+    syncLLMGateUI();
+    const root = $("#modal-root");
+    const onboardingOpen = Boolean(root && root.querySelector("#llm-onboarding-form"));
+    if (me.llm_ready && onboardingOpen) {
+      closeModal();
+      if (!prevReady) toast("AI model configured", "ok");
+    } else if (root && root.querySelector("#account-llm-default-select")) {
+      await reloadAccountLLMModalBody();
+    }
+  } catch {
+    /* ignore transient refresh failure */
+  } finally {
+    llmRemoteSyncInFlight = false;
+    if (llmRemoteSyncPending) {
+      llmRemoteSyncPending = false;
+      void handleAccountLLMChangedRemote();
+    }
+  }
+}
+
+if (llmSyncChannel) {
+  llmSyncChannel.onmessage = (ev) => {
+    if (ev && ev.data && ev.data.type === "account_llm_updated") {
+      void handleAccountLLMChangedRemote();
+    }
+  };
+}
+window.addEventListener("storage", (ev) => {
+  if (ev && ev.key === "ratchet.llm.sync") {
+    void handleAccountLLMChangedRemote();
+  }
+});
+
+async function openLLMOnboardingModal() {
+  const llmData = (await refreshAccountLLMCache()) || accountLLMCache || {};
+  const allowPrivate = Boolean(
+    typeof llmData.allow_private_endpoints === "boolean"
+      ? llmData.allow_private_endpoints
+      : (isAdmin() || (state.me && state.me.allow_private_llm_endpoints))
+  );
+  const endpoints = Array.isArray(llmData.endpoints) ? llmData.endpoints : [];
+  const models = Array.isArray(llmData.models) ? llmData.models : [];
+  const grantedModels = Array.isArray(llmData.granted_models) ? llmData.granted_models : [];
+  const enabledExisting = [
+    ...models.filter((m) => {
+      const ep = endpoints.find((e) => e.id === m.endpoint_id);
+      return m.enabled && ep && ep.enabled;
+    }).map((m) => {
+      const ep = endpoints.find((e) => e.id === m.endpoint_id);
+      return { id: m.id, label: `${m.display_name || m.model_id}${ep ? " · " + ep.name : ""}` };
+    }),
+    ...grantedModels.filter((m) => m && m.enabled).map((m) => ({
+      id: m.id,
+      label: `Shared · ${m.display_name || m.model_id}`,
+    })),
+  ];
+
+  const existingPickHtml = enabledExisting.length
+    ? `<div class="llm-onboard-existing">
+        <div class="small"><strong>Use an existing model as Account Default</strong></div>
+        <div class="llm-onboard-existing-row">
+          <select id="llm-onboard-existing-select">
+            ${enabledExisting.map((item) => `<option value="${escAttr(item.id)}">${esc(item.label)}</option>`).join("")}
+          </select>
+          <button type="button" class="btn small primary" id="llm-onboard-use-existing-btn">Set as Default</button>
+        </div>
+      </div>`
+    : "";
+
+  const policyNote = allowPrivate
+    ? "Private/LAN and loopback URLs (e.g. http://127.0.0.1:8080/v1) and public https:// URLs are allowed on your account."
+    : "Only public https:// OpenAI-compatible endpoints (e.g. https://api.openai.com/v1) are allowed on your account.";
+
+  const body = `
+    <div class="llm-onboard-intro">
+      <strong>Connect an AI model to start using bots.</strong>
+      <div class="small muted" style="margin-top:4px">${esc(policyNote)} API keys are encrypted at rest and never shown again.</div>
+    </div>
+    ${existingPickHtml}
+    <form data-form="llm-onboarding" id="llm-onboarding-form">
+      ${field("Base URL", `<input type="url" name="base_url" id="llm-onboard-url" placeholder="${allowPrivate ? "http://127.0.0.1:8080/v1" : "https://api.openai.com/v1"}" required spellcheck="false">`, "OpenAI-compatible chat completions base URL ending in /v1.")}
+      <div class="field-row">
+        ${field("Endpoint name", `<input type="text" name="name" id="llm-onboard-name" placeholder="Auto-filled from URL if blank">`)}
+        ${field("API Key (write-only)", `<input type="password" name="api_key" id="llm-onboard-key" placeholder="${allowPrivate ? "Optional for local servers" : "sk-…"}" autocomplete="new-password" spellcheck="false">`)}
+      </div>
+      <div class="llm-onboard-model-row">
+        ${field("Model ID", `<input type="text" name="model_id" id="llm-onboard-model-id" placeholder="e.g. gpt-4o, Qwen4-35B-A3B" required spellcheck="false">`)}
+        <button type="button" class="btn small" id="llm-onboard-discover-btn">Discover Models</button>
+      </div>
+      <div id="llm-onboard-discover-out"></div>
+      <div style="margin-top:10px">
+        ${field("Display name (optional)", `<input type="text" name="display_name" id="llm-onboard-display-name" placeholder="Defaults to Model ID">`)}
+      </div>
+      <details class="llm-onboard-advanced">
+        <summary class="small muted">Advanced endpoint &amp; model options</summary>
+        <div style="margin-top:8px">
+          ${field("Custom Headers (optional, write-only)", `<textarea name="headers_text" id="llm-onboard-headers" rows="2" placeholder="HTTP-Referer: https://example.com&#10;X-Title: Ratchet" spellcheck="false"></textarea>`)}
+          <div class="field-row">
+            ${field("Context window (0 = default)", `<input type="number" name="context_window" id="llm-onboard-ctx" min="0" value="0">`)}
+            ${field("Max output tokens (0 = 16384)", `<input type="number" name="max_tokens" id="llm-onboard-max-tok" min="0" value="0">`)}
+          </div>
+          ${field("Max concurrent requests", `<input type="number" name="max_concurrent" min="0" max="64" value="0">`, "0 = auto (1 for private/local, 4 for public HTTPS)")}
+        </div>
+      </details>
+      <div class="llm-onboard-test-box" id="llm-onboard-test-box">
+        <div class="llm-onboard-test-head">
+          <button type="button" class="btn small primary" id="llm-onboard-test-btn">Test Model</button>
+          <span class="small muted" id="llm-onboard-test-hint">Verify streaming completion &amp; tool calling before saving.</span>
+        </div>
+        <div id="llm-onboard-test-out"></div>
+        <label class="toggle llm-save-anyway-toggle">
+          <input type="checkbox" name="save_anyway" id="llm-onboard-save-anyway">
+          <span class="track"></span>
+          <span class="label small">Save anyway (skip passing completion + tools check)</span>
+        </label>
+      </div>
+    </form>`;
+
+  openModal("Set Up Your AI Model", body, {
+    className: "llm-onboarding-modal",
+    footerHTML: `
+      <button type="button" class="btn ghost" data-action="close-modal">Dismiss</button>
+      <button type="submit" form="llm-onboarding-form" id="llm-onboard-save-btn" class="btn primary" disabled>Save &amp; Set as Default</button>`,
+    onMount: (root) => {
+      const form = root.querySelector("#llm-onboarding-form");
+      const saveBtn = root.querySelector("#llm-onboard-save-btn");
+      const saveAnyway = root.querySelector("#llm-onboard-save-anyway");
+      const testBtn = root.querySelector("#llm-onboard-test-btn");
+      const testOut = root.querySelector("#llm-onboard-test-out");
+      const testHint = root.querySelector("#llm-onboard-test-hint");
+      const discoverBtn = root.querySelector("#llm-onboard-discover-btn");
+      const discoverOut = root.querySelector("#llm-onboard-discover-out");
+      const useExistingBtn = root.querySelector("#llm-onboard-use-existing-btn");
+      const existingSel = root.querySelector("#llm-onboard-existing-select");
+
+      if (!form) return;
+      form._onboardTestPassed = false;
+      form._onboardLastTest = null;
+
+      const syncSaveEnabled = () => {
+        if (!saveBtn) return;
+        const ready = Boolean(form._onboardTestPassed || (saveAnyway && saveAnyway.checked));
+        saveBtn.disabled = !ready;
+      };
+
+      const invalidateTest = () => {
+        if (!form._onboardTestPassed && !form._onboardLastTest) return;
+        form._onboardTestPassed = false;
+        form._onboardLastTest = null;
+        if (testHint) {
+          testHint.textContent = "Settings changed — run Test Model again or enable Save anyway.";
+          testHint.style.color = "";
+        }
+        syncSaveEnabled();
+      };
+
+      for (const sel of ["#llm-onboard-url", "#llm-onboard-key", "#llm-onboard-model-id", "#llm-onboard-headers"]) {
+        const inp = root.querySelector(sel);
+        if (inp) inp.addEventListener("input", invalidateTest);
+      }
+      if (saveAnyway) saveAnyway.addEventListener("change", syncSaveEnabled);
+
+      if (useExistingBtn && existingSel) {
+        useExistingBtn.addEventListener("click", async () => {
+          const mid = existingSel.value;
+          if (!mid) return;
+          useExistingBtn.disabled = true;
+          try {
+            await api("/api/account/llm/default", { method: "PUT", body: { llm_model_id: mid } });
+            updateMe(await api("/api/me"));
+            await refreshAccountLLMCache();
+            renderHeader();
+            syncLLMGateUI();
+            notifyAccountLLMChangedLocal();
+            closeModal();
+            toast("Account default model updated", "ok");
+          } catch (e) {
+            toast(e.message || String(e), "error");
+            useExistingBtn.disabled = false;
+          }
+        });
+      }
+
+      if (discoverBtn && discoverOut) {
+        discoverBtn.addEventListener("click", async () => {
+          const fd = new FormData(form);
+          const baseURL = String(fd.get("base_url") || "").trim();
+          const apiKey = String(fd.get("api_key") || "").trim();
+          const headers = parseHeadersText(fd.get("headers_text"));
+          if (!baseURL) {
+            discoverOut.innerHTML = `<div class="llm-inline-err small">Enter a Base URL first.</div>`;
+            return;
+          }
+          discoverBtn.disabled = true;
+          discoverBtn.textContent = "Discovering…";
+          discoverOut.innerHTML = `<div class="small muted" style="margin-top:6px"><span class="spinner"></span> Querying /models…</div>`;
+          try {
+            const payload = { base_url: baseURL };
+            if (apiKey) payload.api_key = apiKey;
+            if (Object.keys(headers).length) payload.headers = headers;
+            const res = await api("/api/account/llm/discover", { method: "POST", body: payload });
+            const list = Array.isArray(res && res.models) ? res.models : [];
+            if (!list.length) {
+              discoverOut.innerHTML = `<div class="small muted" style="margin-top:6px">${esc((res && res.note) || "No models returned by /models — enter a Model ID manually.")}</div>`;
+            } else {
+              discoverOut.innerHTML = `<div class="llm-onboard-discover-chips">${list
+                .slice(0, 40)
+                .map((dm) => `<button type="button" class="llm-onboard-chip" data-onboard-pick-model="${escAttr(dm.id)}" data-onboard-pick-ctx="${Number(dm.context_window) || 0}">${esc(dm.id)}${dm.context_window > 0 ? ` (${esc(formatContextWindow(dm.context_window))})` : ""}</button>`)
+                .join("")}</div>`;
+              discoverOut.querySelectorAll("[data-onboard-pick-model]").forEach((chip) => {
+                chip.addEventListener("click", () => {
+                  const midInp = root.querySelector("#llm-onboard-model-id");
+                  const ctxInp = root.querySelector("#llm-onboard-ctx");
+                  if (midInp) midInp.value = chip.dataset.onboardPickModel || "";
+                  const cw = Number(chip.dataset.onboardPickCtx) || 0;
+                  if (ctxInp && cw > 0) ctxInp.value = String(cw);
+                  invalidateTest();
+                });
+              });
+            }
+          } catch (e) {
+            discoverOut.innerHTML = `<div class="llm-inline-err small">${esc(e.message || String(e))}</div>`;
+          } finally {
+            discoverBtn.disabled = false;
+            discoverBtn.textContent = "Discover Models";
+          }
+        });
+      }
+
+      if (testBtn && testOut) {
+        testBtn.addEventListener("click", async () => {
+          const fd = new FormData(form);
+          const baseURL = String(fd.get("base_url") || "").trim();
+          const modelID = String(fd.get("model_id") || "").trim();
+          const apiKey = String(fd.get("api_key") || "").trim();
+          const headers = parseHeadersText(fd.get("headers_text"));
+          if (!baseURL || !modelID) {
+            testOut.innerHTML = `<div class="llm-inline-err small">Enter both Base URL and Model ID before testing.</div>`;
+            return;
+          }
+          testBtn.disabled = true;
+          testBtn.textContent = "Testing…";
+          form._onboardTestPassed = false;
+          syncSaveEnabled();
+          testOut.innerHTML = `<div class="small muted" style="margin-top:8px"><span class="spinner"></span> Testing streaming completion and 2-turn tool calling…</div>`;
+          try {
+            const payload = { base_url: baseURL, model_id: modelID };
+            if (apiKey) payload.api_key = apiKey;
+            if (Object.keys(headers).length) payload.headers = headers;
+            const res = await api("/api/account/llm/test-draft", { method: "POST", body: payload });
+            form._onboardLastTest = res;
+            form._onboardTestPassed = onboardingTestPassed(res);
+            testOut.innerHTML = renderLLMTestChecksHTML(res) || (res && res.error ? `<div class="llm-inline-err small">${esc(res.error)}</div>` : "");
+            if (testHint) {
+              if (form._onboardTestPassed) {
+                testHint.textContent = "✓ Completion and tool calling passed — ready to save.";
+                testHint.style.color = "var(--ok, #22d3a5)";
+              } else {
+                testHint.textContent = "✗ Completion and tool calling must both pass (or enable Save anyway).";
+                testHint.style.color = "var(--danger, #f07178)";
+              }
+            }
+          } catch (e) {
+            form._onboardTestPassed = false;
+            form._onboardLastTest = null;
+            testOut.innerHTML = `<div class="llm-inline-err small">${esc(e.message || String(e))}</div>`;
+            if (testHint) {
+              testHint.textContent = "✗ Test failed.";
+              testHint.style.color = "var(--danger, #f07178)";
+            }
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = "Test Model";
+            syncSaveEnabled();
+          }
+        });
+      }
+      syncSaveEnabled();
+    },
+  });
+}
+
+async function saveLLMOnboarding(form) {
+  const saveAnyway = Boolean(form.querySelector('[name="save_anyway"]')?.checked);
+  if (!form._onboardTestPassed && !saveAnyway) {
+    toast("Run Test Model until completion and tool calls pass, or enable Save anyway", "error");
+    return;
+  }
+  const fd = new FormData(form);
+  const baseURL = String(fd.get("base_url") || "").trim();
+  const name = String(fd.get("name") || "").trim() || defaultEndpointNameFromURL(baseURL);
+  const apiKey = String(fd.get("api_key") || "").trim();
+  const headers = parseHeadersText(fd.get("headers_text"));
+  const modelID = String(fd.get("model_id") || "").trim();
+  const displayName = String(fd.get("display_name") || "").trim() || modelID;
+  const contextWindow = Math.max(0, parseInt(String(fd.get("context_window") || "0"), 10) || 0);
+  const maxTokens = Math.max(0, parseInt(String(fd.get("max_tokens") || "0"), 10) || 0);
+  const maxConcurrent = Math.max(0, parseInt(String(fd.get("max_concurrent") || "0"), 10) || 0);
+
+  if (!baseURL || !modelID) {
+    toast("Base URL and Model ID are required", "error");
+    return;
+  }
+
+  const btn = findFormSubmitButton(form);
+  if (btn) btn.disabled = true;
+
+  let createdEpId = "";
+  try {
+    const epBody = {
+      name,
+      base_url: baseURL,
+      api_type: "openai_chat",
+      max_concurrent: maxConcurrent,
+      enabled: true,
+    };
+    if (apiKey) epBody.api_key = apiKey;
+    if (Object.keys(headers).length) epBody.headers = headers;
+
+    const ep = await api("/api/account/llm/endpoints", { method: "POST", body: epBody });
+    createdEpId = ep && ep.id ? ep.id : "";
+
+    const lastTest = form._onboardLastTest;
+    const supportsTools = lastTest && lastTest.checks && lastTest.checks.tools && !lastTest.checks.tools.skipped
+      ? Boolean(lastTest.checks.tools.ok)
+      : true;
+
+    const m = await api("/api/account/llm/models", {
+      method: "POST",
+      body: {
+        endpoint_id: createdEpId,
+        model_id: modelID,
+        display_name: displayName,
+        context_window: contextWindow,
+        max_tokens: maxTokens,
+        supports_tools: supportsTools,
+        enabled: true,
+      },
+    });
+
+    await api("/api/account/llm/default", { method: "PUT", body: { llm_model_id: m.id } });
+    updateMe(await api("/api/me"));
+    await refreshAccountLLMCache();
+    renderHeader();
+    syncLLMGateUI();
+    notifyAccountLLMChangedLocal();
+    closeModal();
+    toast(`Default AI model set to ${displayName}`, "ok");
+  } catch (e) {
+    if (createdEpId) {
+      try {
+        await api(`/api/account/llm/endpoints/${encodeURIComponent(createdEpId)}`, { method: "DELETE" });
+      } catch { /* ignore rollback error */ }
+    }
+    toast(e.message || String(e), "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function refreshAccountLLMCache() {
   try {
     const data = await api("/api/account/llm");
@@ -26128,18 +26600,40 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
 
     const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
     const models = Array.isArray(data.models) ? data.models : [];
+    const grantedModels = Array.isArray(data.granted_models) ? data.granted_models : [];
     const defId = data.default_llm_model_id || "";
+    const defVisId = data.default_vision_llm_model_id || "";
     const enabledModels = models.filter((m) => {
       const ep = endpoints.find((e) => e.id === m.endpoint_id);
       return m.enabled && ep && ep.enabled;
     });
+    const enabledGranted = grantedModels.filter((m) => m && m.enabled);
 
     const defaultSelectOptions = [
-      `<option value="" ${!defId ? "selected" : ""}>${esc(state.me && state.me.default_model ? `Server fallback (${state.me.default_model})` : "None")}</option>`,
+      `<option value="" ${!defId ? "selected" : ""}>None (setup required)</option>`,
       ...enabledModels.map((m) => {
         const ep = endpoints.find((e) => e.id === m.endpoint_id);
         const label = `${m.display_name || m.model_id}${ep ? " · " + ep.name : ""}`;
         return `<option value="${escAttr(m.id)}" ${m.id === defId ? "selected" : ""}>${esc(label)}</option>`;
+      }),
+      ...enabledGranted.map((m) => {
+        const label = `Shared · ${m.display_name || m.model_id}`;
+        return `<option value="${escAttr(m.id)}" ${m.id === defId ? "selected" : ""}>${esc(label)}</option>`;
+      }),
+    ].join("");
+
+    const defaultVisionSelectOptions = [
+      `<option value="" ${!defVisId ? "selected" : ""}>Same as Account Default</option>`,
+      ...enabledModels.map((m) => {
+        const ep = endpoints.find((e) => e.id === m.endpoint_id);
+        const tag = m.supports_vision ? " [vision]" : "";
+        const label = `${m.display_name || m.model_id}${ep ? " · " + ep.name : ""}${tag}`;
+        return `<option value="${escAttr(m.id)}" ${m.id === defVisId ? "selected" : ""}>${esc(label)}</option>`;
+      }),
+      ...enabledGranted.map((m) => {
+        const tag = m.supports_vision ? " [vision]" : "";
+        const label = `Shared · ${m.display_name || m.model_id}${tag}`;
+        return `<option value="${escAttr(m.id)}" ${m.id === defVisId ? "selected" : ""}>${esc(label)}</option>`;
       }),
     ].join("");
 
@@ -26167,6 +26661,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
               ? `<div class="llm-model-list">${epModels
                   .map((m) => {
                     const isDef = m.id === defId;
+                    const isVisDef = m.id === defVisId;
                     const testBadge = m.last_test_status === "ok"
                       ? `<span class="badge llm-status-ok">Tested OK</span>`
                       : m.last_test_status === "partial"
@@ -26187,6 +26682,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
                           <div class="title">
                             ${esc(m.display_name || m.model_id)}
                             ${isDef ? `<span class="badge cred-current">Default</span>` : ""}
+                            ${isVisDef ? `<span class="badge">Vision Default</span>` : ""}
                             ${testBadge}
                           </div>
                           <div class="sub mono">${esc(m.model_id)} ${caps}</div>
@@ -26227,15 +26723,47 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
           })
           .join("")
       : `<div class="llm-empty-box muted small">
-          No personal LLM endpoints configured yet. Add an OpenAI-compatible endpoint (local llama.cpp/Bifrost, OpenAI, OpenRouter, Ollama) to manage models per account and per bot.
-          ${state.me && state.me.default_model ? `<div style="margin-top:6px">Currently using server fallback: <span class="mono">${esc(state.me.default_model)}</span></div>` : ""}
+          No personal LLM endpoints configured yet. Add an OpenAI-compatible endpoint (local llama.cpp/Bifrost, OpenAI, OpenRouter, Ollama) and pick a default model to chat with bots.
+          <div style="margin-top:10px"><button type="button" class="btn small primary" data-action="open-llm-onboarding">Quick Setup</button></div>
         </div>`;
+
+    const grantedHtml = enabledGranted.length
+      ? `<div class="llm-granted-section">
+          <div class="small muted" style="margin-bottom:8px"><strong>Shared with you</strong> (read-only models granted by an administrator)</div>
+          <div class="llm-model-list" style="margin-top:0; padding-top:0; border-top:none">${enabledGranted
+            .map((m) => {
+              const isDef = m.id === defId;
+              const isVisDef = m.id === defVisId;
+              const caps = [
+                m.supports_tools ? `<span class="badge">Tools</span>` : "",
+                m.supports_vision ? `<span class="badge">Vision</span>` : "",
+                m.context_window > 0 ? `<span class="badge mono">${esc(formatContextWindow(m.context_window))}</span>` : "",
+              ].filter(Boolean).join(" ");
+              return `<div class="llm-model-row" data-llm-granted-row="${escAttr(m.id)}">
+                <div class="llm-model-top">
+                  <div class="grow">
+                    <div class="title">${esc(m.display_name || m.model_id)} ${isDef ? `<span class="badge cred-current">Default</span>` : ""} ${isVisDef ? `<span class="badge">Vision Default</span>` : ""} <span class="badge">Shared</span></div>
+                    <div class="sub mono">${esc(m.model_id)} ${caps}</div>
+                  </div>
+                  <div class="llm-row-actions">
+                    ${!isDef ? `<button type="button" class="btn small" data-action="llm-set-default-model" data-model-id="${escAttr(m.id)}">Set Default</button>` : ""}
+                  </div>
+                </div>
+              </div>`;
+            })
+            .join("")}</div>
+        </div>`
+      : "";
 
     mb.innerHTML = `
       <div class="llm-default-bar">
-        <div class="grow">
+        <div class="llm-default-field">
           <label for="account-llm-default-select" class="small muted" style="display:block; margin-bottom:4px">Account Default Model</label>
           <select id="account-llm-default-select">${defaultSelectOptions}</select>
+        </div>
+        <div class="llm-default-field">
+          <label for="account-llm-default-vision-select" class="small muted" style="display:block; margin-bottom:4px">Account Default Vision Model</label>
+          <select id="account-llm-default-vision-select">${defaultVisionSelectOptions}</select>
         </div>
         <button type="button" class="btn primary" data-action="llm-open-add-endpoint" style="align-self:flex-end">+ Add Endpoint</button>
       </div>
@@ -26243,12 +26771,19 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
         API keys and custom headers are encrypted at rest and never shown again after saving.
         ${data.allow_private_endpoints ? "Private/LAN and loopback URLs are allowed on your account." : "Only public https:// endpoints are allowed on your account."}
       </div>
-      <div class="llm-endpoints-list">${endpointsHtml}</div>`;
+      <div class="llm-endpoints-list">${endpointsHtml}</div>
+      ${grantedHtml}`;
 
     const defSel = mb.querySelector("#account-llm-default-select");
     if (defSel) {
       defSel.addEventListener("change", () => {
         void setAccountLLMDefault(defSel.value);
+      });
+    }
+    const defVisSel = mb.querySelector("#account-llm-default-vision-select");
+    if (defVisSel) {
+      defVisSel.addEventListener("change", () => {
+        void setAccountLLMVisionDefault(defVisSel.value);
       });
     }
     setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
@@ -26266,7 +26801,24 @@ async function setAccountLLMDefault(modelRowID) {
       updateMe(await api("/api/me"));
       renderHeader();
     } catch { /* ignore */ }
-    toast(modelRowID ? "Default LLM model updated" : "Default model reset to server fallback", "ok");
+    toast(modelRowID ? "Default LLM model updated" : "Account default model cleared (bots on Account Default will fail closed until a new default is set)", "ok");
+    syncLLMGateUI();
+    notifyAccountLLMChangedLocal();
+    await reloadAccountLLMModalBody();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function setAccountLLMVisionDefault(modelRowID) {
+  try {
+    await api("/api/account/llm/default", { method: "PUT", body: { vision_llm_model_id: modelRowID || "" } });
+    try {
+      updateMe(await api("/api/me"));
+      renderHeader();
+    } catch { /* ignore */ }
+    toast(modelRowID ? "Default vision model updated" : "Default vision model reset to Account Default", "ok");
+    notifyAccountLLMChangedLocal();
     await reloadAccountLLMModalBody();
   } catch (e) {
     toast(e.message || String(e), "error");
@@ -26289,9 +26841,11 @@ function openLLMEndpointFormModal(endpointId) {
     : "HTTP-Referer: https://example.com\nX-Title: Ratchet";
 
   const defId = (accountLLMCache && accountLLMCache.default_llm_model_id) || "";
+  const defVisId = (accountLLMCache && accountLLMCache.default_vision_llm_model_id) || "";
   const allModels = (accountLLMCache && accountLLMCache.models) || [];
   const defModel = defId ? allModels.find((m) => m.id === defId) || null : null;
-  const providesAccountDefault = Boolean(isEdit && defModel && defModel.endpoint_id === ep.id);
+  const defVisModel = defVisId ? allModels.find((m) => m.id === defVisId) || null : null;
+  const providesAccountDefault = Boolean(isEdit && ((defModel && defModel.endpoint_id === ep.id) || (defVisModel && defVisModel.endpoint_id === ep.id)));
 
   const body = `
     <form data-form="llm-endpoint" id="llm-endpoint-form" data-endpoint-id="${escAttr(isEdit ? ep.id : "")}">
@@ -26317,7 +26871,7 @@ function openLLMEndpointFormModal(endpointId) {
           </label>
         </div>
       </div>
-      ${providesAccountDefault ? `<div class="llm-delete-warn small" id="llm-disable-default-warn" ${ep.enabled ? "hidden" : ""}><strong>Account Default warning:</strong> This endpoint provides your current Account Default model (<strong>${esc(defModel.display_name || defModel.model_id)}</strong>). Disabling it deactivates your Account Default (bots following Account Default fall back to the server default until re-enabled or changed, while bots explicitly pinning models on this endpoint fail closed with a reset action).</div>` : ""}
+      ${providesAccountDefault ? `<div class="llm-delete-warn small" id="llm-disable-default-warn" ${ep.enabled ? "hidden" : ""}><strong>Account Default warning:</strong> This endpoint provides your current Account Default${defVisModel && defVisModel.endpoint_id === ep.id && !(defModel && defModel.endpoint_id === ep.id) ? " Vision" : ""} model (<strong>${esc((defModel && defModel.endpoint_id === ep.id ? defModel : defVisModel).display_name || (defModel && defModel.endpoint_id === ep.id ? defModel : defVisModel).model_id)}</strong>). Disabling it deactivates your Account Default — bots following Account Default and bots pinning models on this endpoint will fail closed until you re-enable it or pick a new Account Default.</div>` : ""}
       <div style="display:flex; gap:8px; align-items:center; margin-top:8px">
         <button type="button" class="btn small" data-action="llm-test-endpoint-draft">Test Connection</button>
         <span id="llm-draft-test-status" class="small muted"></span>
@@ -26416,6 +26970,12 @@ async function saveAccountLLMEndpoint(form) {
       await api("/api/account/llm/endpoints", { method: "POST", body });
       toast("Endpoint added", "ok");
     }
+    try {
+      updateMe(await api("/api/me"));
+      renderHeader();
+      syncLLMGateUI();
+      notifyAccountLLMChangedLocal();
+    } catch { /* ignore */ }
     await openAccountLLMModal();
   } catch (e) {
     toast(e.message || String(e), "error");
@@ -26512,7 +27072,8 @@ function openLLMModelFormModal(endpointId, modelRowId) {
   const eff = isEdit ? (m.default_reasoning_effort || "") : "";
 
   const defId = (accountLLMCache && accountLLMCache.default_llm_model_id) || "";
-  const isAccountDefault = Boolean(isEdit && defId && defId === m.id);
+  const defVisId = (accountLLMCache && accountLLMCache.default_vision_llm_model_id) || "";
+  const isAccountDefault = Boolean(isEdit && ((defId && defId === m.id) || (defVisId && defVisId === m.id)));
 
   const body = `
     <form data-form="llm-model" id="llm-model-form" data-endpoint-id="${escAttr(ep ? ep.id : endpointId)}" data-model-id="${escAttr(isEdit ? m.id : "")}">
@@ -26541,7 +27102,7 @@ function openLLMModelFormModal(endpointId, modelRowId) {
       <div class="field" style="margin-top:8px">
         <label class="toggle"><input type="checkbox" name="enabled" ${!isEdit || m.enabled ? "checked" : ""}><span class="track"></span><span class="label">Model enabled</span></label>
       </div>
-      ${isAccountDefault ? `<div class="llm-delete-warn small" id="llm-disable-default-warn" ${m.enabled ? "hidden" : ""}><strong>Account Default warning:</strong> This is your current Account Default model. Disabling it deactivates your Account Default (bots following Account Default fall back to the server default until re-enabled or changed, while bots explicitly pinning this model fail closed with a reset action).</div>` : ""}
+      ${isAccountDefault ? `<div class="llm-delete-warn small" id="llm-disable-default-warn" ${m.enabled ? "hidden" : ""}><strong>Account Default warning:</strong> This is your current Account Default model. Disabling it deactivates your Account Default — bots following Account Default and bots pinning this model will fail closed until you re-enable it or pick a new Account Default.</div>` : ""}
     </form>`;
 
   openModal(isEdit ? `Edit Model · ${m.display_name || m.model_id}` : "Add Model", body, {
@@ -26590,6 +27151,8 @@ async function saveAccountLLMModel(form) {
     try {
       updateMe(await api("/api/me"));
       renderHeader();
+      syncLLMGateUI();
+      notifyAccountLLMChangedLocal();
     } catch { /* ignore */ }
     await openAccountLLMModal();
   } catch (e) {
@@ -26637,8 +27200,12 @@ async function openLLMDeleteConfirmModal(kind, id) {
   const childCount = isEp ? models.filter((m) => m.endpoint_id === id).length : 0;
 
   const defId = (accountLLMCache && accountLLMCache.default_llm_model_id) || "";
+  const defVisId = (accountLLMCache && accountLLMCache.default_vision_llm_model_id) || "";
   const defModel = defId ? models.find((m) => m.id === defId) || null : null;
-  const isAccountDefault = isEp ? Boolean(defModel && defModel.endpoint_id === id) : Boolean(defId && defId === id);
+  const defVisModel = defVisId ? models.find((m) => m.id === defVisId) || null : null;
+  const isAccountDefault = isEp
+    ? Boolean((defModel && defModel.endpoint_id === id) || (defVisModel && defVisModel.endpoint_id === id))
+    : Boolean((defId && defId === id) || (defVisId && defVisId === id));
 
   let bots = [];
   try {
@@ -26652,7 +27219,7 @@ async function openLLMDeleteConfirmModal(kind, id) {
   const defaultWarnHtml = isAccountDefault
     ? `<div class="llm-delete-warn" style="margin-bottom:10px">
         <strong>This ${isEp ? "endpoint provides" : "model is"} your Account Default${isEp && defModel ? ` (${esc(defModel.display_name || defModel.model_id)})` : ""}.</strong>
-        <p class="small muted" style="margin:6px 0 0">Deleting it clears your Account Default. Bots following Account Default will fall back to the server's default model (or fail if none is configured) until you choose a new Account Default, while bots explicitly pinning this ${isEp ? "endpoint's models" : "model"} will fail closed with an error and reset action.</p>
+        <p class="small muted" style="margin:6px 0 0">Deleting it clears your Account Default. Bots following Account Default will fail closed until you choose a new Account Default, and bots explicitly pinning this ${isEp ? "endpoint's models" : "model"} will fail closed with an error and reset action.</p>
       </div>`
     : "";
 
@@ -26702,6 +27269,8 @@ async function confirmAccountLLMDelete(form) {
     try {
       updateMe(await api("/api/me"));
       renderHeader();
+      syncLLMGateUI();
+      notifyAccountLLMChangedLocal();
     } catch { /* ignore */ }
     if (resetBots) void refreshPods();
     await openAccountLLMModal();
@@ -28445,6 +29014,7 @@ async function handleFormSubmit(form) {
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
   if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
   if (kind === "account-image-settings") return saveAccountImageSettings(form);
+  if (kind === "llm-onboarding") return saveLLMOnboarding(form);
   if (kind === "llm-endpoint") return saveAccountLLMEndpoint(form);
   if (kind === "llm-model") return saveAccountLLMModel(form);
   if (kind === "llm-delete-confirm") return confirmAccountLLMDelete(form);
@@ -37413,7 +37983,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset", "account_llm_updated"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -37485,6 +38055,9 @@ function handleSSEEvent(data) {
       break;
     case "pod_history_reset":
       handlePodHistoryReset(ev);
+      break;
+    case "account_llm_updated":
+      void handleAccountLLMChangedRemote();
       break;
   }
 }
@@ -38793,6 +39366,10 @@ document.addEventListener("click", (e) => {
     case "open-account-llm":
       closeUserMenu();
       void openAccountLLMModal();
+      break;
+    case "open-llm-onboarding":
+      closeUserMenu();
+      void openLLMOnboardingModal();
       break;
     case "llm-open-add-endpoint":
       openLLMEndpointFormModal(null);
@@ -40549,6 +41126,9 @@ async function init() {
       if (anyBotBusy()) {
         reconcileBotStates();
       }
+      if (state.me && (!isLLMReady() || hiddenMs >= 2000)) {
+        void handleAccountLLMChangedRemote();
+      }
     } else {
       lastHiddenAt = Date.now();
       if (pttVolumeHeld || pttMicHeld) {
@@ -40653,15 +41233,24 @@ async function init() {
   await refreshPods();
   if (isAdmin()) await refreshLogs();
   await handleUnlockDeepLink();
+  let openedWelcomeProfile = false;
   try {
     const params = new URLSearchParams(window.location.search);
     if (params.get("welcome") === "1") {
       params.delete("welcome");
       const qs = params.toString();
       history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash);
+      openedWelcomeProfile = true;
+      if (state.me && state.me.llm_ready === false) state.pendingLLMOnboardingAfterProfile = true;
       void openAccountProfileModal({ welcome: true });
     }
   } catch { /* ignore */ }
+  if (!openedWelcomeProfile && state.me && state.me.llm_ready === false) {
+    const modalRoot = $("#modal-root");
+    if (!modalRoot || modalRoot.childElementCount === 0) {
+      void openLLMOnboardingModal();
+    }
+  }
 }
 
 init();

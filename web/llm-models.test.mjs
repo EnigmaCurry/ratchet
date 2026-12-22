@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseModelUnavailableNotice,
+  onboardingTestPassed,
+  defaultEndpointNameFromURL,
   parseHeadersText,
   summarizeModelTestChecks,
   formatContextWindow,
@@ -10,14 +12,20 @@ import {
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
-  const raw = `<llm_model_unavailable bot_id="bot-1" model_id="mod-99" purpose="chat">**Selected LLM model unavailable (mod-99)** — deleted.</llm_model_unavailable>`;
+  const raw = `<llm_model_unavailable bot_id="bot-1" model_id="mod-99" purpose="chat" account_default="0">**Selected LLM model unavailable (mod-99)** — deleted.</llm_model_unavailable>`;
   const parsed = parseModelUnavailableNotice(raw);
   assert.deepEqual(parsed, {
     botId: "bot-1",
     modelId: "mod-99",
     purpose: "chat",
+    accountDefault: false,
     innerMarkdown: "**Selected LLM model unavailable (mod-99)** — deleted.",
   });
+  const accDef = parseModelUnavailableNotice(
+    `<llm_model_unavailable bot_id="bot-2" model_id="" purpose="chat" account_default="1">**Account Default unavailable**</llm_model_unavailable>`
+  );
+  assert.equal(accDef.accountDefault, true);
+  assert.equal(accDef.botId, "bot-2");
   assert.equal(parseModelUnavailableNotice("regular error text"), null);
   assert.equal(
     parseModelUnavailableNotice(
@@ -89,6 +97,74 @@ test("buildBotModelOptions handles default, groups, vision tag, and unavailable 
   const visOpts = buildBotModelOptions(data, "m2", {}, { kind: "vision" });
   assert.equal(visOpts.defaultOption.label, "Same as Model");
   assert.match(visOpts.groups[0].items[1].label, /\[vision\]/);
+
+  const visWithDefault = buildBotModelOptions({ ...data, default_vision_llm_model_id: "m2" }, "", {}, { kind: "vision" });
+  assert.equal(visWithDefault.defaultOption.label, "Account default vision (qwen-vl · Local GPU)");
+
+  const visWithMeDefault = buildBotModelOptions({ endpoints: [], models: [], granted_models: [] }, "", { default_vision_llm_model_name: "Shared VL" }, { kind: "vision" });
+  assert.equal(visWithMeDefault.defaultOption.label, "Account default vision (Shared VL)");
+
+  // Unconfigured account default shows "(not configured)", never server fallback.
+  const emptyOpts = buildBotModelOptions({ endpoints: [], models: [], granted_models: [] }, "", {}, { kind: "chat" });
+  assert.equal(emptyOpts.defaultOption.label, "Account default (not configured)");
+
+  // Granted models appear under "Shared with you" and resolve Account Default label.
+  const grantedOpts = buildBotModelOptions(
+    {
+      default_llm_model_id: "g1",
+      endpoints: [],
+      models: [],
+      granted_models: [{ id: "g1", model_id: "shared-qwen", display_name: "Shared Qwen", enabled: true }],
+    },
+    "g1",
+    {},
+    { kind: "chat" }
+  );
+  assert.equal(grantedOpts.defaultOption.label, "Account default (Shared Qwen)");
+  assert.equal(grantedOpts.unavailableOption, null);
+  assert.equal(grantedOpts.groups.length, 1);
+  assert.equal(grantedOpts.groups[0].label, "Shared with you");
+});
+
+test("onboardingTestPassed requires both completion and tools checks to succeed", () => {
+  assert.equal(
+    onboardingTestPassed({
+      status: "ok",
+      checks: {
+        completion: { ok: true, skipped: false },
+        tools: { ok: true, skipped: false },
+        vision: { skipped: true },
+      },
+    }),
+    true
+  );
+  assert.equal(
+    onboardingTestPassed({
+      status: "partial",
+      checks: {
+        completion: { ok: true, skipped: false },
+        tools: { ok: false, skipped: false, error: "no tool call" },
+      },
+    }),
+    false
+  );
+  assert.equal(
+    onboardingTestPassed({
+      status: "error",
+      checks: {
+        completion: { ok: false, skipped: false },
+        tools: { ok: true, skipped: false },
+      },
+    }),
+    false
+  );
+  assert.equal(onboardingTestPassed(null), false);
+});
+
+test("defaultEndpointNameFromURL derives hostname or fallback label", () => {
+  assert.equal(defaultEndpointNameFromURL("https://api.openai.com/v1"), "api.openai.com");
+  assert.equal(defaultEndpointNameFromURL("http://127.0.0.1:8080/v1"), "127.0.0.1");
+  assert.equal(defaultEndpointNameFromURL("not-a-url"), "My LLM Endpoint");
 });
 
 test("formatContextWindow formats token counts cleanly", () => {

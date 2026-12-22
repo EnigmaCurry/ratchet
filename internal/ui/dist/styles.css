@@ -7768,7 +7768,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .pod-services-views li { margin: 2px 0; }
 
 /* Account LLM Endpoints & Models modal */
-.llm-default-bar { display: flex; gap: 10px; align-items: flex-end; margin-bottom: 10px; }
+.llm-default-bar { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 10px; }
+.llm-default-field { flex: 1 1 200px; min-width: 0; }
 .llm-endpoints-list { display: flex; flex-direction: column; gap: 12px; }
 .llm-endpoint-card {
   background: var(--bg-1, rgba(255, 255, 255, 0.02));
@@ -7805,3 +7806,89 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .llm-legacy-details { margin-top: 8px; }
 .btn-link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
 .event-card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+
+/* Stage 2 LLM onboarding gate banner, composer gate & responsive onboarding modal */
+.llm-not-ready-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  background: rgba(230, 180, 80, 0.14);
+  border-bottom: 1px solid rgba(230, 180, 80, 0.4);
+  color: var(--text);
+  font-size: 13px;
+}
+.llm-not-ready-banner .llm-banner-text { display: flex; align-items: center; gap: 8px; flex: 1 1 200px; min-width: 0; }
+.llm-not-ready-banner .llm-banner-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.composer-llm-gate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border: 1px solid rgba(230, 180, 80, 0.38);
+  border-radius: 6px;
+  background: rgba(230, 180, 80, 0.1);
+  font-size: 12px;
+}
+.llm-onboard-intro {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-1, rgba(255, 255, 255, 0.02));
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+.llm-onboard-existing {
+  padding: 10px 12px;
+  border: 1px solid rgba(34, 211, 165, 0.35);
+  border-radius: 6px;
+  background: rgba(34, 211, 165, 0.06);
+  margin-bottom: 12px;
+}
+.llm-onboard-existing-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.llm-onboard-existing-row select { flex: 1 1 180px; min-width: 0; }
+.llm-onboard-model-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.llm-onboard-model-row .field { flex: 1 1 180px; min-width: 0; margin-bottom: 0; }
+.llm-onboard-discover-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; max-height: 120px; overflow: auto; }
+.llm-onboard-chip {
+  font-size: 12px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-0);
+  color: var(--text);
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.llm-onboard-chip:hover { border-color: var(--accent); }
+.llm-onboard-test-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-0);
+}
+.llm-onboard-test-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.llm-onboard-advanced { margin: 8px 0 10px; }
+.llm-onboard-advanced summary { cursor: pointer; user-select: none; }
+.llm-save-anyway-toggle { margin-top: 10px; display: flex; }
+.llm-granted-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+
+@media (max-width: 600px) {
+  .llm-default-bar { flex-direction: column; align-items: stretch; }
+  .llm-default-bar .btn { align-self: stretch !important; width: 100%; }
+  .llm-endpoint-head, .llm-model-top { flex-direction: column; align-items: stretch; }
+  .llm-row-actions { justify-content: flex-start; }
+  .llm-onboard-model-row { flex-direction: column; align-items: stretch; }
+  .llm-onboard-model-row .btn { width: 100%; }
+  .llm-not-ready-banner { padding: 8px 10px; }
+  .modal.llm-onboarding-modal .field-row { grid-template-columns: 1fr; }
+}
