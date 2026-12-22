@@ -149,7 +149,13 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 			}
 			tail := t.redactedStderr()
 			if tail != "" {
-				return nil, &TransportError{Msg: fmt.Sprintf("stdio server closed stdout during %s (%v); stderr: %s", method, err, tail)}
+				return nil, &TransportError{
+					Msg: frameUntrustedError(
+						fmt.Sprintf("stdio server closed stdout during %s (%v); stderr follows", method, err),
+						tail,
+						t.redactor,
+					),
+				}
 			}
 			return nil, &TransportError{Msg: fmt.Sprintf("stdio server closed stdout during %s: %v", method, err)}
 		}
@@ -160,8 +166,14 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 
 		var msg rpcMessage
 		if err := json.Unmarshal(trimmed, &msg); err != nil {
-			snippet := t.redactor.Redact(truncateSnippet(string(trimmed), 200))
-			return nil, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC response from stdio server: %v (line: %q)", err, snippet)}
+			snippet := truncateSnippet(string(trimmed), 200)
+			return nil, &TransportError{
+				Msg: frameUntrustedError(
+					fmt.Sprintf("malformed JSON-RPC response from stdio server: %v", err),
+					snippet,
+					t.redactor,
+				),
+			}
 		}
 
 		// Server-to-client request: reply with Method not found so server does not hang.
@@ -189,7 +201,9 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 			continue
 		}
 		if msg.Error != nil {
-			return nil, &ToolError{Msg: t.redactor.Redact(msg.Error.Error())}
+			return nil, &ToolError{
+				Msg: frameUntrustedError("MCP server returned JSON-RPC error", msg.Error.Error(), t.redactor),
+			}
 		}
 		if len(msg.Result) == 0 {
 			return nil, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC response for %s: missing result and error", method)}
@@ -223,7 +237,13 @@ func (t *StdioTransport) sendJSON(ctx context.Context, v any) error {
 	if _, err := t.stdin.Write(payload); err != nil {
 		tail := t.redactedStderr()
 		if tail != "" {
-			return &TransportError{Msg: fmt.Sprintf("write to stdio server failed (%v); stderr: %s", err, tail)}
+			return &TransportError{
+				Msg: frameUntrustedError(
+					fmt.Sprintf("write to stdio server failed (%v); stderr follows", err),
+					tail,
+					t.redactor,
+				),
+			}
 		}
 		return &TransportError{Msg: fmt.Sprintf("write to stdio server failed: %v", err)}
 	}

@@ -663,7 +663,7 @@ func TestStdioLifecyclePaginationCallAndOutputs(t *testing.T) {
 		t.Fatalf("call inline exit=%d stderr=%s", code, errOut)
 	}
 	if !strings.Contains(out, "BEGIN EXTERNAL MCP OUTPUT (nonce: ") ||
-		!strings.Contains(out, "server: stub, tool: echo)") ||
+		!strings.Contains(out, "Server: stub\nTool: echo\n") ||
 		!strings.Contains(out, "END EXTERNAL MCP OUTPUT (nonce: ") ||
 		!strings.Contains(out, "UNTRUSTED EXTERNAL DATA") ||
 		!strings.Contains(out, "echo: hello") ||
@@ -696,7 +696,7 @@ func TestStdioLifecyclePaginationCallAndOutputs(t *testing.T) {
 
 	// 6. isError: true returns ExitToolError (4) and still prints wrapped output.
 	code, out, errOut = run([]string{"call", "stub", "fail_tool"}, "")
-	if code != ExitToolError || !strings.Contains(out, "upstream quota exceeded") || !strings.Contains(out, "isError: true") {
+	if code != ExitToolError || !strings.Contains(out, "upstream quota exceeded") || !strings.Contains(out, "isError=true") {
 		t.Fatalf("fail_tool exit=%d out=%s err=%s", code, out, errOut)
 	}
 

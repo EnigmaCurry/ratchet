@@ -55,7 +55,7 @@ func ValidateArguments(tool Tool, rawArgs []byte) (map[string]any, error) {
 	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaRaw))
 	if err != nil {
 		return nil, &TransportError{
-			Msg: fmt.Sprintf("tool %q returned invalid inputSchema JSON: %v", tool.Name, err),
+			Msg: frameUntrustedError("tool returned invalid inputSchema JSON", err.Error(), nil),
 		}
 	}
 
@@ -64,13 +64,13 @@ func ValidateArguments(tool Tool, rawArgs []byte) (map[string]any, error) {
 	const schemaURL = "ratchet://tool/input-schema.json"
 	if err := compiler.AddResource(schemaURL, schemaDoc); err != nil {
 		return nil, &TransportError{
-			Msg: fmt.Sprintf("tool %q inputSchema could not be loaded: %v", tool.Name, err),
+			Msg: frameUntrustedError("tool inputSchema could not be loaded", err.Error(), nil),
 		}
 	}
 	sch, err := compiler.Compile(schemaURL)
 	if err != nil {
 		return nil, &TransportError{
-			Msg: fmt.Sprintf("tool %q inputSchema could not be compiled: %v", tool.Name, err),
+			Msg: frameUntrustedError("tool inputSchema could not be compiled", err.Error(), nil),
 		}
 	}
 
@@ -80,7 +80,7 @@ func ValidateArguments(tool Tool, rawArgs []byte) (map[string]any, error) {
 			return nil, &ValidationError{Msg: formatValidationError(tool.Name, ve)}
 		}
 		return nil, &ValidationError{
-			Msg: fmt.Sprintf("arguments for tool %q failed validation: %v", tool.Name, err),
+			Msg: frameUntrustedError("arguments failed schema validation", err.Error(), nil),
 		}
 	}
 
@@ -107,26 +107,26 @@ func formatValidationError(toolName string, ve *jsonschema.ValidationError) stri
 	if out := ve.DetailedOutput(); out != nil {
 		collectOutputLeaves(out, &lines, seen)
 	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "Tool: %s\n", collapseOneLine(toolName, 140))
 	if len(lines) == 0 {
-		return fmt.Sprintf("arguments for tool %q failed schema validation: %v", toolName, ve)
+		body.WriteString(ve.Error())
+		body.WriteByte('\n')
+	} else {
+		limit := len(lines)
+		if limit > maxValidationLines {
+			limit = maxValidationLines
+		}
+		for _, l := range lines[:limit] {
+			body.WriteString("- ")
+			body.WriteString(l)
+			body.WriteByte('\n')
+		}
+		if len(lines) > maxValidationLines {
+			fmt.Fprintf(&body, "... (%d more error(s))\n", len(lines)-maxValidationLines)
+		}
 	}
-	if len(lines) == 1 {
-		return fmt.Sprintf("arguments for tool %q failed schema validation: %s", toolName, lines[0])
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "arguments for tool %q failed schema validation:", toolName)
-	limit := len(lines)
-	if limit > maxValidationLines {
-		limit = maxValidationLines
-	}
-	for _, l := range lines[:limit] {
-		b.WriteString("\n  - ")
-		b.WriteString(l)
-	}
-	if len(lines) > maxValidationLines {
-		fmt.Fprintf(&b, "\n  ... (%d more error(s))", len(lines)-maxValidationLines)
-	}
-	return b.String()
+	return frameUntrustedError("arguments failed schema validation", body.String(), nil)
 }
 
 func collectOutputLeaves(u *jsonschema.OutputUnit, out *[]string, seen map[string]bool) {

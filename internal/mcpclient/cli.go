@@ -322,7 +322,7 @@ func runCall(ctx context.Context, cfg *Config, serverName, toolName, argSpec str
 		return &TransportError{Msg: fmt.Sprintf("format tool output: %v", err)}
 	}
 	if res.IsError {
-		return &ToolError{Msg: fmt.Sprintf("tool %q on server %q returned an error (isError: true)", toolName, serverName)}
+		return &ToolError{Msg: "MCP tool returned an error (isError: true)"}
 	}
 	return nil
 }
@@ -395,16 +395,20 @@ func findTool(tools []Tool, name string) (Tool, bool) {
 func unknownToolMessage(serverName, toolName string, tools []Tool) string {
 	names := make([]string, 0, len(tools))
 	for _, t := range tools {
-		names = append(names, t.Name)
+		names = append(names, collapseOneLine(t.Name, 140))
 	}
 	sort.Strings(names)
+	var body strings.Builder
+	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(serverName, 140))
+	fmt.Fprintf(&body, "Requested tool: %s\n", collapseOneLine(toolName, 140))
 	if len(names) == 0 {
-		return fmt.Sprintf("unknown tool %q on server %q (server advertises no tools)", toolName, serverName)
+		body.WriteString("Available tools: (none advertised)\n")
+	} else if len(names) > 15 {
+		fmt.Fprintf(&body, "Available tools: %s, ... (+%d more)\n", strings.Join(names[:15], ", "), len(names)-15)
+	} else {
+		fmt.Fprintf(&body, "Available tools: %s\n", strings.Join(names, ", "))
 	}
-	if len(names) > 15 {
-		return fmt.Sprintf("unknown tool %q on server %q (available: %s, ... +%d more)", toolName, serverName, strings.Join(names[:15], ", "), len(names)-15)
-	}
-	return fmt.Sprintf("unknown tool %q on server %q (available: %s)", toolName, serverName, strings.Join(names, ", "))
+	return frameUntrustedError("unknown MCP tool", body.String(), nil)
 }
 
 // parseFlexibleArgs accepts flags before or after the subcommand so both
