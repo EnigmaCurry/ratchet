@@ -307,7 +307,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	suspendedForInterview := false
 	visionWarned := false
 	truncationRetries := 0
-	turnMaxTokens := e.maxTokens()
+	turnMaxTokens := 0
 
 	// Live voice state across the whole turn (and per LLM iteration).
 	var allSpoken []string
@@ -365,10 +365,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			return
 		}
 		modelName := target.ModelID
-		reqMaxTokens := turnMaxTokens
-		if truncationRetries == 0 && target.MaxTokens > 0 {
-			reqMaxTokens = target.MaxTokens
+		baseMaxTokens := e.maxTokens()
+		if target.MaxTokens > 0 {
+			baseMaxTokens = target.MaxTokens
 		}
+		if turnMaxTokens <= 0 || truncationRetries == 0 {
+			turnMaxTokens = baseMaxTokens
+		}
+		if target.MaxTokensCeiling > 0 && turnMaxTokens > target.MaxTokensCeiling {
+			turnMaxTokens = target.MaxTokensCeiling
+		}
+		reqMaxTokens := turnMaxTokens
 		reasoningEffort := bot.ReasoningEffort
 		if reasoningEffort == "" && target.DefaultReasoningEffort != "" {
 			reasoningEffort = target.DefaultReasoningEffort
@@ -572,7 +579,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 			if isTruncatedToolCallErr(lerr) && truncationRetries < maxTruncationRetries {
 				truncationRetries++
-				turnMaxTokens = boostMaxTokens(turnMaxTokens)
+				turnMaxTokens = boostMaxTokensForTarget(turnMaxTokens, target)
 				e.recordLog("warn", "llm", pod, bot,
 					fmt.Sprintf("Truncated tool-call JSON detected (retry %d/%d, max_tokens=%d)", truncationRetries, maxTruncationRetries, turnMaxTokens),
 					lerr.Error())
@@ -626,7 +633,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		if lerr == nil && hasTruncatedLengthStop(resp) && truncationRetries < maxTruncationRetries {
 			e.clearLiveStream(pod.ID, bot.ID)
 			truncationRetries++
-			turnMaxTokens = boostMaxTokens(turnMaxTokens)
+			turnMaxTokens = boostMaxTokensForTarget(turnMaxTokens, target)
 			e.recordLog("warn", "llm", pod, bot,
 				fmt.Sprintf("Truncated generation at max_tokens detected (retry %d/%d, max_tokens=%d)", truncationRetries, maxTruncationRetries, turnMaxTokens),
 				"finish_reason=length with no complete reply or tool call")
@@ -1141,14 +1148,20 @@ func (e *Engine) resolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 }
 
 // botWithResolvedContext overlays the resolved model's context window onto bot
-// when the bot does not specify an explicit ContextWindow override.
+// when the bot does not specify an explicit ContextWindow override (0 = inherit),
+// or when an existing pre-Stage-1 bot row still carries the stamped server
+// DefaultContextTokens and a user-configured model has a smaller real window.
 func (e *Engine) botWithResolvedContext(ctx context.Context, pod model.Pod, bot model.Bot) (model.Bot, *model.LLMTarget) {
 	target, err := e.resolveBotModel(ctx, pod, bot, "chat")
 	if err != nil || target == nil {
 		return bot, nil
 	}
-	if bot.ContextWindow <= 0 && target.ContextWindow > 0 {
-		bot.ContextWindow = target.ContextWindow
+	if target.ContextWindow > 0 {
+		if bot.ContextWindow <= 0 {
+			bot.ContextWindow = target.ContextWindow
+		} else if !target.IsEnvFallback && e.deps.Cfg.DefaultContextTokens > 0 && bot.ContextWindow == e.deps.Cfg.DefaultContextTokens && target.ContextWindow < bot.ContextWindow {
+			bot.ContextWindow = target.ContextWindow
+		}
 	}
 	return bot, target
 }
@@ -1259,7 +1272,7 @@ func (e *Engine) replyReserveTokensFor(target *model.LLMTarget) int {
 		n = target.MaxTokens
 	}
 	for i := 0; i < maxTruncationRetries; i++ {
-		n = boostMaxTokens(n)
+		n = boostMaxTokensForTarget(n, target)
 	}
 	return n
 }
@@ -1274,6 +1287,16 @@ func boostMaxTokens(turnMaxTokens int) int {
 		return 32768
 	}
 	return turnMaxTokens
+}
+
+// boostMaxTokensForTarget boosts from the current turn budget while never
+// exceeding the resolved model's explicitly configured max_tokens ceiling.
+func boostMaxTokensForTarget(turnMaxTokens int, target *model.LLMTarget) int {
+	next := boostMaxTokens(turnMaxTokens)
+	if target != nil && target.MaxTokensCeiling > 0 && next > target.MaxTokensCeiling {
+		return target.MaxTokensCeiling
+	}
+	return next
 }
 
 // isTruncatedToolCallErr reports whether an upstream error indicates the model

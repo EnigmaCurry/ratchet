@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,5 +174,99 @@ func TestActorRouterFailClosedTaskInheritanceAndContextWindow(t *testing.T) {
 	}
 	if !strings.Contains(errNotice.Content, "<llm_model_unavailable") || !strings.Contains(errNotice.Content, m1.ID) {
 		t.Fatalf("error notice missing unavailable marker or model ID: %q", errNotice.Content)
+	}
+}
+
+func TestActorTruncationRetryRespectsModelMaxTokensAndCeiling(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "auth", "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "alice", Username: "alice", Role: model.UserRoleAdmin})
+
+	var (
+		mu         sync.Mutex
+		seenMaxTok []int
+		callNum    int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		callNum++
+		n := callNum
+		seenMaxTok = append(seenMaxTok, body.MaxTokens)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{DataDir: tmp, LLMMaxTokens: 16384, DefaultContextTokens: 262144, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	ep, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP", BaseURL: srv.URL + "/v1", Enabled: true})
+	mSmallTok, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "small-4k", ContextWindow: 32768, MaxTokens: 4096, Enabled: true,
+	})
+	_ = st.SetUserDefaultLLMModel(ctx, admin.ID, mSmallTok.ID)
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "p"})
+	// Also verify legacy stamped 262144 row inherits smaller 32768 model window.
+	bot, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "b", LLMModelID: "", ContextWindow: 262144})
+
+	hub := NewEventHub()
+	eng := NewEngine(Deps{
+		Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router,
+		Compactor: compaction.NewCompactor(st, router, 80, 50, 262144),
+		Hub: hub, Logs: NewLogBuffer(50, hub),
+	})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatalf("eng.Start: %v", err)
+	}
+
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "alice", "go"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		live, _ := eng.LiveState(bot.ID)
+		mu.Lock()
+		n := len(seenMaxTok)
+		mu.Unlock()
+		if n >= 2 && live.State == model.BotStateSleeping {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	got := append([]int(nil), seenMaxTok...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != 4096 || got[1] != 4096 {
+		t.Fatalf("model with configured ceiling 4096 must never exceed 4096 on truncation retry; got %v", got)
+	}
+	live, _ := eng.LiveState(bot.ID)
+	if live.ContextUsage == nil || live.ContextUsage.Window != 32768 {
+		t.Fatalf("legacy stamped 262144 bot on 32768 account default model should inherit 32768 window, got %+v", live.ContextUsage)
+	}
+
+	// Verify replyReserveTokensFor agrees with ceiling vs uncapped target.
+	if r := eng.replyReserveTokensFor(&model.LLMTarget{MaxTokens: 4096, MaxTokensCeiling: 4096}); r != 4096 {
+		t.Fatalf("replyReserveTokensFor capped model = %d, want 4096", r)
+	}
+	if r := boostMaxTokensForTarget(4096, &model.LLMTarget{MaxTokens: 4096}); r != 16384 {
+		t.Fatalf("boostMaxTokensForTarget uncapped 4096 = %d, want 16384", r)
 	}
 }
