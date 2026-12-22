@@ -57,7 +57,7 @@ const tab = (name, selectedBotId) => {
     sessionStorageGet: (k) => (sess.has(k) ? sess.get(k) : null),
     sessionStorageSet: (k, v) => sess.set(k, String(v)),
     sidebarCollapsed: () => true,
-    tileFollowPodId: () => (sb.state.selectedBotId ? "pod-1" : ""),
+    selectedPod: () => (sb.state.selectedBotId ? pods[0] : null),
     findBot: (id) => pods[0].bots.find((b) => b.id === id) || null,
     findPodForBot: () => pods[0],
     // What refreshPods' reconcile does to storage: saves the tree.

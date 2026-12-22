@@ -874,25 +874,25 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 ## 9. Web UI (Grouped by Pod) & `drtctl` Workflow
 
 ### Web Interface Layout
-- **Header and chat tile title bars:** the page header describes no bot. On
-  desktop it holds the sidebar toggle (the Avatar TV, which follows the focused
-  chat), **＋ Tile** (a menu adding a Terminal, Files or Preview tile for the
-  focused chat's Pod; Preview only while the server has it on), the errors and
-  schedules badges, and the user menu. Every chat tile has its own
-  title bar, **always shown, even for a single tile**: status dot, bot name and
-  Pod (or `parent › task`), the state pill, a `■` Stop button (screen-reader
-  label "Stop <bot>") while that bot works, its ⋯ bot or task menu, and `×` when
-  another chat tile remains. Stop and ⋯ carry their own tile's bot id, so they never
-  act on whichever tile has focus. On narrow windows and phones only one tile
-  shows (see below): a chat's title bar is hidden and the header carries the
-  focused chat's name, state, `■ Stop` and ⋯ next to the **tile switcher**.
-  When the header is too crowded (measured, not by breakpoint) the Pod
-  or parent name gives way first and the chat name shrinks to a readable floor
-  (about 12 characters), then text labels drop to icons and counts (the state
-  dot keeps its name as a tooltip and label), then the errors and schedules
-  badges fold into a dot on the user button, whose menu has Logs and Active
-  Schedules, and only then may the chat name shrink further, so every control
-  stays on screen.
+- **Header and tile title bars:** the page header describes no bot; at every
+  viewport width it is for workspaces and global controls only. It holds the
+  workspace tab bar (always shown, even with one workspace or on a narrow
+  window), **＋ Tile** on a wide grid or the **tile switcher** when tiles
+  collapse (tools tucked away or one-tile narrow mode), the errors and
+  schedules badges, and the user menu (the left sidebar toggle is the fixed
+  Avatar TV, which follows the focused chat). Every tile—chat or tool—always
+  has its own title bar at every width, even for a single tile or on a phone. A
+  chat tile's title bar shows its status dot, bot name and Pod (or
+  `parent › task`), the state pill, context usage pie, a `■` Stop button
+  (screen-reader label "Stop <bot>") while that bot works, its ⋯ bot or task
+  menu, and `×` to close the tile (including the last remaining tile). Stop, ⋯
+  and `×` carry their own tile's id/bot id, so they never act on whichever tile
+  has focus. When the header is too crowded (measured, not by breakpoint) the
+  workspace tab strip shrinks first (scrolling sideways down to about one tab),
+  then text labels drop to icons and counts, then the errors and schedules
+  badges fold into a dot on the user button (whose menu has Logs and Active
+  Schedules), and only then may the active workspace tab's name shrink further,
+  so every control stays on screen.
 - **One grid, no right sidebar:** the page is the Pods sidebar on the left and
   the tile grid. Terminal, Files and Preview are tiles in the grid; there is no
   right-hand workspace pane, resizer or Files / Terminal / Preview pill.
@@ -901,10 +901,12 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     Files or Preview tile for that Pod, Restore views when it has views with no
     tile, New bot, Pod settings; Unlock instead of
     the tiles while the Pod is locked) and the tile switcher's "＋ … tile"
-    entries on a narrow window. A new tool tile is pinned to its Pod and goes
-    beside the focused tile. A Pod row's green `>_` focuses (or, on a narrow
-    window, shows) the Pod's terminal tile, picking the focused one, then one
-    pinned to the Pod, then one following it; with none it adds one.
+    entries when tiles are collapsed. A new tool tile stays bound to its Pod
+    and goes beside the focused tile (or fills the grid in an empty workspace).
+    A Pod row's green `>_` focuses (or, on a narrow window, shows) the Pod's
+    terminal tile, picking the focused one for that Pod first, else its first
+    terminal tile, and adds one when none is open (including in an empty
+    workspace with no chat tile).
     **Shift+click** on `>_` always adds a new terminal tile. None of these
     starts tmux or wakes the container: the tile's own **Start** does.
   - **The old sidebar's layout moves in once:** a browser that had the right
@@ -929,8 +931,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     default Files, 264 of a 1600 px window's 1306 px, is 200 px and shown at
     1280 with the left sidebar open, not 199.3 px and tucked; a layout
     migrated in a wider window and then made that small can still tuck, as
-    the sidebar was one pane there). Every tool becomes a tile **following** the focused chat's Pod,
-    as the sidebar did. Preview is left out when the server said it has it off
+    the sidebar was one pane there). Every tool becomes a tile bound to the focused chat's Pod.
+    Preview is left out when the server said it has it off
     (not when `/api/me` gave no answer), or when the grid already has a Preview
     tile for the Pod. The migrated terminal
     keeps the tile id `sidebar`, so it attaches to the same tmux view (`v-sidebar`)
@@ -985,11 +987,11 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   see **Workspaces** below). A leaf has a kind: a **chat** (one tile
   per bot; leaves stored before kinds existed are chats and load unchanged) or a
   **tool**: `terminal`, `files` or `preview`.
-  Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one
-  **follow** the focused chat's Pod instead. Terminal and Files tiles may repeat
+  Tool tiles stay fixed to their Pod in their workspace (there is no pod-following
+  or pinning toggle). Terminal and Files tiles may repeat
   for a Pod, Preview at most once per Pod. A tool
   tile's title bar shows its kind (`>_ Terminal` with a connection dot,
-  `📁 Files` or `🌐 Preview`), the Pod, the follow switch and `×`; it drags,
+  `📁 Files` or `🌐 Preview`), the Pod and `×`; it drags,
   drops and resizes like a chat tile, and a drop never replaces it (an open
   tile swaps places with it; a new chat cannot be dropped on its center).
   **Files tiles:** the Files state is split in two. A **Pod cache** (directory
@@ -997,8 +999,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   `workspace_changed` auto-refresh queue) is shared by every Files tile of a
   Pod; a **view** (open file or folder, markdown view, line target, selection,
   scroll, upload status) belongs to one tile and Pod: each Files tile is a view
-  keyed by its tile id, keeping one view per Pod it has shown (a following tile
-  finds its file again when it comes back to a Pod). So two tiles on one Pod
+  keyed by its tile id for its Pod. So two tiles on one Pod
   show different files from one listing: a folder is fetched once, and a
   refresh or auto-refresh redraws every tile of the Pod. Everything works in
   a tile on that tile's own view and Pod: multi-select, the context menu,
@@ -1021,14 +1022,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   frames of one page would be two sessions of it, with nothing gained). The
   tile showing a Pod is the one the owner last picked (by opening the Pod's
   Preview, or with **Show here**) while it can still show the Pod, else the
-  tile already holding the Pod's page (so a tile following the focus onto the
-  Pod does not take it from where it is), else the first Preview tile in the
-  page showing it. A tile's **Show here** claim ends when the tile moves to
-  another Pod (a following tile), so coming back leaves the page where it went
-  meanwhile. Every other tile of the Pod shows "Shown in another Preview tile"
+  tile already holding the Pod's page, else the first candidate tile in the
+  page showing it. Every other candidate tile of the Pod shows "Shown in another Preview tile"
   with **Show here** and **Go to it**. Opening Preview for a Pod that has a
-  Preview tile focuses (or, on a narrow window, shows) the tile showing it, else
-  the one pinned to it, else one following it, rather than adding one. The
+  Preview tile focuses (or, on a narrow window, shows) that tile rather than adding one. The
   tile that hands a Pod over
   stops its keepalive and closes its socket, and leaves its mode and device
   viewport to the next tile: in Live Chrome the next tile joins the Pod's
@@ -1053,12 +1050,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   terminal tile deletes only
   its own tmux view (section 4.6); while its Pod is locked no delete is sent and
   the view is left to the orphan sweep (7 days). **Stop** stays Pod-wide. Focus: the focused
-  chat drives the selected bot, the Avatar TV and what following tiles show;
+  chat drives the selected bot and the Avatar TV;
   clicking a
   tool tile gives it keyboard focus and its highlight without changing the
-  selected bot (picking a bot or clicking a chat takes the focus back). The last chat tile cannot be closed, and a layout left with
-  tool tiles only gets a chat back when a bot is selected (the selected bot
-  always resolves to a chat tile). **Locked Pod:** its
+  selected bot (picking a bot or clicking a chat takes the focus back). Every tile, including the last chat tile, can be closed (`×` or **Alt+W**). When no tiles remain in the active workspace (`tileRoot === null`), `#main` renders a workspace **desktop** displaying the active workspace's name and instructions on adding tiles (clicking or dragging a conversation from the left sidebar, opening a Pod row's menu for Terminal / Files / Preview / New bot, or clicking a Pod's `>_`). **Locked Pod:** its
   tool tiles stay and show the lock screen (the terminal drops its connection,
   a Files tile closes its file and the Pod's listings are dropped, a Preview
   tile blanks its frame, clears its canvas, closes its socket, stops its
@@ -1066,8 +1061,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   terminal shows Start or
   re-attaches, never starting tmux by itself, Files tiles list the Pod
   again, and a Preview tile loads its port again. **Deleted Pod:** its tool
-  tiles are removed (a following tile moves to the Pod of the chat that has
-  the focus afterwards, and goes too when no chat or Pod is left), and its Files cache and views are dropped.
+  tiles are removed, and its Files cache and views are dropped.
   A Files view whose folder was deleted (also while its tile was hidden)
   goes back to the root's gallery.
   **Webview tiles:** a Webview tile is a tool tile pinned to a Pod and one of
@@ -1132,13 +1126,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   event's own Pod, never the selected one. Only a bot whose chat tile is on
   screen (in the active workspace, and not covered by a tool tile shown in
   its place) changes what is on screen: if the Pod has a tile of that kind,
-  it is used (Files: the focused Files tile of the Pod, else one pinned to it,
-  else one following it, in tree order; Preview: the Pod's Preview tile as
-  above), else a tile pinned to the Pod is added beside that chat tile and
+  it is used (Files: the focused Files tile of the Pod, else the first Files tile of the Pod
+  in tree order; Preview: the Pod's Preview tile as
+  above), else a tile for the Pod is added beside that chat tile and
   loaded. A bot whose chat is not on screen moves nothing, not even the Pod's
   own tile (it is not navigated): a pulsing dot
-  appears on the bot's chat title bar, on the narrow header, on its sidebar
-  row and on the tab of the workspace that holds its chat ("<bot> showed a
+  appears on the bot's chat title bar, on its sidebar
+  row, on the tile switcher when tiles are collapsed, and on the tab of the workspace that holds its chat ("<bot> showed a
   file / folder / page: open it"); clicking it brings the
   tile into view (adding it beside the bot's chat when there is none) and
   loads what was shown. A bot never takes the keyboard focus and never
@@ -1277,9 +1271,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   Pod`, numbered when a Pod has two of a kind, a live dot on a running
   terminal), then "＋ Terminal / Files / Preview tile" entries for the focused
   chat's Pod; it is there whenever the layout has a tile, so tool tiles stay
-  reachable even with no chat. A shown tool tile keeps its own title bar (kind,
-  Pod, follow switch, `×`) under the header, which keeps the focused chat's
-  name, state, Stop and ⋯, and it runs as on a wide window (a terminal
+  reachable even with no chat. A shown chat or tool tile keeps its own title bar
+  under the workspace header, and a shown tool tile runs as on a wide window (a terminal
   connects, a Preview tile loads). **Back** from a tool tile returns to the
   chat (in a Files tile it first steps back out of folders it opened), and from
   the chat leaves as before (drawer, menus and modals keep their own Back
@@ -1310,31 +1303,34 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 - **Workspaces (tabs of tile trees):** a workspace is a named tile tree; the
   grid shows the active one (`web/tile-workspaces.js`, pure functions tested
   with `node --test`; the glue is in `web/app.js`, section 1d).
-  - **Tabs:** on wide and tucked layouts they sit in the header after the
-    title: one tab a workspace and ＋ to add one (with a single workspace only
-    ＋ shows, so the header looks as before). Click switches; double-click
-    on the active tab renames it (a prompt); `×` closes it, asking first when
-    it holds more than one tile; tabs reorder by dragging. At most 12
-    workspaces, names up to 40 characters. **A crowded header:** the tabs
-    give way before the focused chat's name (their bar shrinks first, down
-    to about one tab, before the name does); a tab never shrinks below its
-    name's width up to 11em, longer names end in an ellipsis ("A very long
-    worksp…", never "A …"); tabs that do not fit scroll sideways in their
-    strip, with a fade and an arrow (‹ ›, which scroll it) over each end
-    that has more tabs, and ＋ stays outside the strip. The active tab is
-    brought into view when it changes and when the strip's width changes,
-    never against the user's own scrolling; a redraw keeps the strip where
-    it was. Checked with 12 tabs of 40 characters at 1100, 1280 and 1920 px
-    (sidebar open and closed) and 3 tabs at 800 px: nothing off screen, the
-    chat name whole or at least 90 px. On a narrow window (one tile) the
-    tabs are entries in the tile switcher's menu instead (a dot on the
-    switcher when a hidden one has something waiting), with New workspace
-    and, for the shown one, Rename and Close. A new workspace starts with the focused chat
-    alone, named "Workspace N".
-  - **One of each per workspace:** a bot's chat tile and a Pod's Preview tile
-    are unique within a workspace, not across them, so a bot may have a chat
-    in two workspaces. A Pod's preview is still live in one tile at a time
-    (the hand-over above applies; a hidden workspace's tile has let it go).
+  - **Tabs:** at every viewport width (wide, tools tucked away, and narrow
+    one-tile) the workspace tabs sit in the header: one tab per workspace and ＋
+    to add one (even with a single workspace, where the lone tab omits `×`).
+    Click switches; double-click on the active tab (or right-click → Rename)
+    renames it (a prompt); `×` (or right-click → Close when another workspace
+    remains) closes it, asking first when it holds more than one tile; tabs
+    reorder by dragging. At most 12 workspaces, names up to 40 characters. **A
+    crowded header:** the tab bar shrinks first, scrolling sideways down to
+    about one tab; a tab never shrinks below its name's width up to 11em,
+    longer names end in an ellipsis ("A very long worksp…", never "A …"); tabs
+    that do not fit scroll sideways in their strip, with a fade and an arrow
+    (‹ ›, which scroll it) over each end that has more tabs, and ＋ stays
+    outside the strip. The active tab is brought into view when it changes and
+    when the strip's width changes, never against the user's own scrolling; a
+    redraw keeps the strip where it was. A new workspace starts initially empty
+    (`tileRoot: null`), named "Workspace N", showing its workspace desktop.
+  - **Sticky conversations:** conversations stick to their workspace and never
+    follow across workspace switches or auto-populate a newly created
+    workspace. Clicking a conversation in the sidebar focuses and shows its
+    tile if it is already open in the active workspace; otherwise, if it is
+    open in another workspace, switches automatically to that workspace and
+    focuses it there; otherwise opens a new chat tile on the active workspace
+    (splitting beside the focused chat rather than replacing an open chat).
+    Dragging a conversation onto a workspace moves it there, removing any tile
+    for that conversation from other workspaces. A bot's chat tile and a Pod's
+    Preview tile remain unique within a workspace, and a Pod's preview is still
+    live in one tile at a time (the hand-over above applies; a hidden
+    workspace's tile has let it go).
   - **Hidden workspaces disconnect:** only the active workspace's tiles are
     mounted. Switching away unmounts the others: terminals detach (no
     socket, no `/terminal/status` polling), Preview tiles stop (keepalive,
@@ -1343,9 +1339,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     it asks for status and re-attaches to the same tmux view (`v-<tile id>`)
     and window; a Preview tile reloads its port and path. Closing a workspace
     deletes its terminal tiles' tmux views, as closing those tiles would,
-    each on the Pod the tile is on: a pinned tile's own; a following tile's
-    is the Pod its live terminal is bound to in the shown workspace, else
-    its workspace's focused chat's Pod. A view that a tile of a remaining
+    each on the tile's own Pod. A view that a tile of a remaining
     workspace still uses (the same tile id on the same Pod) is kept, and a
     locked Pod's views, and those of a Pod where the user is only a viewer
     (the server refuses them; closing a single terminal tile does the same),
@@ -1359,11 +1353,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     when the workspace is shown. A bot's `show_file` / `show_preview` adds or
     loads a tile (navigating an existing one included) only when the bot's
     chat is in the active workspace and on screen, with one workspace or
-    many; otherwise the pulsing dot shows on the bot's sidebar row (and, on
-    narrow, the switcher) and on the tab of the workspace that holds the
+    many; otherwise the pulsing dot shows on the bot's sidebar row (and, when
+    collapsed, the switcher) and on the tab of the workspace that holds the
     bot's chat; the sidebar row's dot works as before.
-  - **Following tool tiles** follow the focused chat of their own workspace:
-    each workspace keeps its own focused tile.
   - **Shortcuts** (none fires while the keyboard is in an input, textarea,
     select, contenteditable or a terminal tile, during a drag or with a menu
     or modal open): **Alt+Arrow** moves the focus to the tile beside the
@@ -1371,8 +1363,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     edge that overlaps it most; nothing on the edge of the grid; with one
     tile at a time it steps through the switcher's list instead; and the
     browser's own Alt+Left/Right history navigation is prevented whenever
-    the grid takes the key), **Alt+W** closes the focused tile (the last
-    chat stays, as with `×`), **Ctrl+Alt+PageUp / PageDown** switch to the
+    the grid takes the key), **Alt+W** closes the focused tile (including the
+    last tile, leaving the workspace desktop), **Ctrl+Alt+PageUp / PageDown** switch to the
     previous / next workspace, wrapping. Checked with real key events (a
     headless Wayland compositor and `wtype`) in Firefox 162 and Chromium
     161: all reach the page and `preventDefault` stops Alt+Left/Right from

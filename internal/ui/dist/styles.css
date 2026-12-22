@@ -119,71 +119,26 @@ body.sidebar-collapsed .header {
 
 .header-spacer { flex: 1 1 auto; }
 
-/* Narrow windows and phones only: the focused tile's title (its own title bar
-   is hidden there). On desktop each chat tile's .chat-tile-head carries it. */
-.header-bot-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  /* Keep a few letters of the name even when the row is crowded. */
-  min-width: 4.5em;
-  flex: 0 1 auto;
-  overflow: hidden;
-}
-.header-status-dot,
-.header-lock-icon {
-  flex: 0 0 auto;
-}
-.header-pod-name {
-  font-weight: 600;
-  font-size: 13.5px;
-  color: var(--text-dim);
-  white-space: nowrap;
-  /* The Pod name gives way before the bot name. */
-  flex: 0 100 auto;
-  min-width: 1.5em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.header-title-sep {
-  color: var(--text-faint);
-  font-size: 13px;
-  font-weight: 500;
-  flex: 0 0 auto;
-}
-.header-bot-name {
-  font-weight: 700;
-  font-size: 14.5px;
-  color: var(--text);
-  white-space: nowrap;
-  flex: 0 1 auto;
-  min-width: 2em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .header-thread-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
 }
-/* A crowded header (fitHeaderToWidth in app.js measures it): after the focused
-   tile's name has shrunk to a readable floor, level 1 drops text labels,
-   keeping icons, counts and the state dot; level 2 folds the errors and
-   schedules badges into a dot on the user button, whose menu has Logs and
-   Active Schedules, and lets the user's name shorten to a few letters; level 3
-   lets the title shrink further. Every control stays reachable. */
+/* A crowded header (fitHeaderToWidth in app.js measures it): after the active
+   workspace tab's name has shrunk to a readable floor, level 1 drops text
+   labels, keeping icons and counts; level 2 folds the errors and schedules
+   badges into a dot on the user button, whose menu has Logs and Active
+   Schedules, and lets the user's name shorten to a few letters; level 3 lets
+   the workspace bar shrink further. Every control stays reachable. */
 .header-tight-1 .header-error-label,
 .header-tight-1 .header-schedules-label,
-.header-tight-1 .header-stop-label,
 .header-tight-1 .pane-label,
 .header-tight-1 .add-tile-label,
-.header-tight-1 > .thread-state-pill,
 .header-tight-1 .user-email-btn .badge.role-admin { display: none; }
 .header-tight-2 .header-error-btn,
 .header-tight-2 .header-schedules-btn { display: none; }
-.header-tight-3 .header-bot-title { min-width: 2.5em; }
+.header-tight-3 .tile-ws-bar { min-width: 5.5em; }
 .header.header-tight-3 { gap: 2px; }
 .user-menu-alert { display: none; }
 .header-tight-2 .user-menu-alert {
@@ -4671,6 +4626,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   white-space: nowrap;
 }
 .tile-ws-tab.is-active .tile-ws-tab-btn { color: var(--text); }
+.tile-ws-tab.is-only .tile-ws-tab-btn { padding: 3px 9px; }
 .tile-ws-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tile-ws-unread {
   flex: 0 0 auto;
@@ -5633,9 +5589,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   :root { --sidebar-w: 230px; }
 }
 @media (max-width: 640px) {
-  .header-error-label,
-  .header-stop-label,
-  .header > .thread-state-pill { display: none; }
+  .header-error-label { display: none; }
   :root { --tv-big-size: min(calc(min(var(--sidebar-w), 86vw) - 5px), 220px); }
   /* Sidebar becomes a fixed full-height left slide-over drawer; clicking the
      always-visible top-left TV set (or Ratchet logo) toggles it open/closed. */
@@ -5684,11 +5638,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   body.sidebar-collapsed .header {
     padding-left: calc(10px + var(--tv-small-size) + 8px);
   }
-  .header-pod-name,
-  .header-title-sep,
-  .header-breadcrumb-parent {
-    display: none;
-  }
   .user-menu-wrap {
     flex: 0 0 auto;
   }
@@ -5698,7 +5647,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
     font-size: 12px;
     gap: 4px;
   }
-  .header-bot-title { min-width: 3.5em; }
   .draw-divider { display: none; }
   /* Full-width chat log on phones: turn-nav arrows float translucently over
      the text while scrolling and fade completely away 1s after scroll stops. */
@@ -6767,27 +6715,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .task-status-pill.open { color: var(--green); border-color: rgba(126, 231, 135, 0.4); background: rgba(126, 231, 135, 0.08); }
 .task-status-pill.closed { color: var(--text-faint); border-color: var(--border-strong); background: transparent; }
 
-/* Task thread header breadcrumb. */
-.header-bot-title.task { gap: 6px; }
-.header-breadcrumb-parent {
-  border: 0;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 13.5px;
-  font-weight: 600;
-  padding: 1px 4px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  /* The parent's name gives way before the task's. */
-  flex: 0 100 auto;
-  min-width: 1.5em;
-}
-.header-breadcrumb-parent:hover { color: var(--text); background: var(--bg-3, #232b3a); }
-
 /* Compact structured task_event meta cards (parent timeline + task thread). */
 .msg.task-event-card {
   display: block;
@@ -7116,7 +7043,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#main.is-multi-tile .chat-tile.is-focused .chat-tile-badge .tile-bot-name {
+.chat-tile.is-focused .chat-tile-badge .tile-bot-name,
+.chat-tile.is-single .chat-tile-badge .tile-bot-name {
   color: var(--text);
 }
 .chat-tile-badge .tile-pod-sub {
@@ -7147,12 +7075,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   min-width: 21px;
   overflow: hidden;
 }
-.chat-tile-badge .thread-state-pill .dot,
-.header > .thread-state-pill .dot {
+.chat-tile-badge .thread-state-pill .dot {
   flex: 0 0 auto;
 }
-.chat-tile-badge .state-pill-label,
-.header > .thread-state-pill .state-pill-label {
+.chat-tile-badge .state-pill-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -7165,11 +7091,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .chat-tile-badge .tile-pod-sub {
   flex: 0 10 auto;
   min-width: 0;
-}
-.header > .thread-state-pill {
-  flex: 0 3 auto;
-  min-width: 22px;
-  overflow: hidden;
 }
 
 .chat-tile-actions {
@@ -7255,24 +7176,27 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .term-tile-dot.busy { background: var(--amber); border-color: var(--amber); animation: pulse 1s infinite; }
 .term-tile-dot.error { background: var(--red); border-color: var(--red); }
 .term-tile-dot.locked { border-color: var(--amber); }
-.chat-tile-follow {
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  padding: 0;
-  display: inline-flex;
+
+.workspace-desktop {
+  display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
-  line-height: 1;
-  opacity: 0.7;
+  gap: 10px;
+  padding: 32px 24px;
+  text-align: center;
 }
-.chat-tile-follow:hover,
-.chat-tile-follow.is-following {
-  opacity: 1;
+.workspace-desktop-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
 }
-.chat-tile-follow.is-following {
-  color: var(--accent, #4f9cf9);
+.workspace-desktop-hint {
+  max-width: 440px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-dim);
 }
 
 #main.is-multi-tile .thread-scroll {

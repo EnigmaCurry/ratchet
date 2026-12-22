@@ -18,7 +18,7 @@
 // app.js): a workspace that was stored once and is gone was closed, however
 // long ago, and no tab brings it back.
 
-import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves } from "./tiles.js";
+import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves, findTileLeafByBotId, removeTileLeafById } from "./tiles.js";
 
 export const TILE_WORKSPACES_VERSION = 1;
 // The version a document is stored as while any of its trees has a Webview
@@ -253,6 +253,36 @@ export function tileWorkspaceMarks(doc, activeId, { unreadOf = () => 0, hasDot =
 export function tileWorkspaceLeaves(doc, id) {
   const w = findTileWorkspace(doc, id);
   return w ? collectTileLeaves(w.tileRoot) : [];
+}
+
+// Finds the first workspace (other than `skipId`, when given) whose tree holds
+// a chat tile for `botId`, returning `{ workspace, leaf }` or `null`.
+export function findTileWorkspaceForBot(doc, botId, skipId = "") {
+  const bid = String(botId || "");
+  if (!bid || !doc || !Array.isArray(doc.workspaces)) return null;
+  for (const w of doc.workspaces) {
+    if (skipId && w.id === skipId) continue;
+    const leaf = findTileLeafByBotId(w.tileRoot, bid);
+    if (leaf) return { workspace: w, leaf };
+  }
+  return null;
+}
+
+// Removes any chat leaf for `botId` from every workspace in `doc` except
+// `keepId`, so dragging a conversation onto another workspace moves it there.
+export function removeBotFromOtherTileWorkspaces(doc, botId, keepId) {
+  const bid = String(botId || "");
+  if (!bid || !doc || !Array.isArray(doc.workspaces)) return doc;
+  let changed = false;
+  const next = doc.workspaces.map((w) => {
+    if (w.id === keepId) return w;
+    const leaf = findTileLeafByBotId(w.tileRoot, bid);
+    if (!leaf) return w;
+    changed = true;
+    const tileRoot = removeTileLeafById(w.tileRoot, leaf.id);
+    return { ...w, tileRoot, focusedTileId: focusedChatIdIn(tileRoot, w.focusedTileId) };
+  });
+  return changed ? withWorkspaces(doc, next) : doc;
 }
 
 // ---- Moving the keyboard focus between tiles ------------------------------

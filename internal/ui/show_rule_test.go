@@ -23,7 +23,6 @@ func TestBotShowRuleVM(t *testing.T) {
 		`openBotToolDot(el.dataset.botId);`,
 		`routeBotShow("preview", podId, botId, p);`,
 		`${botToolDotHTML(bot, "tile-tool-dot")}`,
-		`${renderStatePill(s, bot)}${botToolDotHTML(bot, "header-tool-dot")}`,
 		`${locked ? "" : botToolDotHTML(bot, "row-tool-dot")}`,
 		`${locked ? "" : botToolDotHTML(task, "row-tool-dot")}`,
 	} {
@@ -44,7 +43,7 @@ func TestBotShowRuleVM(t *testing.T) {
 		slice("const ESC_MAP =", "function num("),
 		slice("const mobileBackStack = [];", "function sidebarCollapsed()"),
 		slice("function getVisibleTileLeaves()", "// The focused tile id always names a chat leaf"),
-		slice("// The Pod a tool tile with `follow` shows", "// Re-points tool tiles that follow"),
+		slice("// The Pod a tool leaf shows now", "// Responsive layout mode sync."),
 		slice("// `opts.show === false` leaves", "// Adds a Files tile for podId to the grid"),
 		slice("function focusToolTile(tileId)", "// ---- Narrow windows and phones"),
 		slice("// The tool tile a narrow window shows now", "const TOOL_TILE_SWITCHER_ICONS"),
@@ -144,16 +143,16 @@ showFile("b1", "p1", "/workspace/b.go");
 assert.equal(leaves("files").length, 1);
 assert.equal(opens()[0][3], f1);
 
-// 3. Deterministic pick: the focused tile, else pinned, else following.
+// 3. Deterministic pick: the focused tile, else first in tree order.
 sb.state.tileRoot = { type: "split", id: "sx", dir: "vertical", ratio: 0.5, a: sb.state.tileRoot,
-  b: { type: "leaf", id: "fol", kind: "files", podId: "p1", follow: true } };
+  b: { type: "leaf", id: "second", kind: "files", podId: "p1" } };
 calls.length = 0;
 showFile("b1", "p1", "/workspace/c.go");
-assert.equal(opens()[0][3], f1, "pinned beats following");
-sb.state.focusedToolTileId = "fol";
+assert.equal(opens()[0][3], f1, "first tile in tree order wins when neither has focus");
+sb.state.focusedToolTileId = "second";
 calls.length = 0;
 showFile("b1", "p1", "/workspace/d.go");
-assert.equal(opens()[0][3], "fol", "the focused tile comes first");
+assert.equal(opens()[0][3], "second", "the focused tile comes first");
 sb.state.focusedToolTileId = "";
 
 // 4. The bot's chat is not on screen: even the Pod's own tile is left as it

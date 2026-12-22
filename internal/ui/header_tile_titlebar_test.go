@@ -10,11 +10,10 @@ import (
 	"testing"
 )
 
-// The page header carries nothing bound to one bot on desktop; every chat tile
-// has its own title bar (even when it is the only tile) whose ■ Stop and ⋯ act
-// on that tile's own bot. On narrow windows and phones the one visible tile's
-// title bar is hidden and the header carries that focused tile's controls.
-// Close/Reopen of a task lives in the task's ⋯ menu.
+// The page header carries nothing bound to one bot at any width: it is for
+// workspaces and global chrome only. Every chat tile always has its own title
+// bar (even when it is the only tile, and even on narrow windows/phones) with
+// its own ■ Stop, ⋯ menu, and × close button.
 func TestHeaderAndChatTileTitleBarsVM(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
@@ -158,7 +157,7 @@ for (const sel of ["b-coder", "b-idle", "t-1", "t-2", "b-keeper", null]) {
   assert.ok(!html.includes("set-workspace-view"), "no sidebar pill in the header");
 }
 
-// 2. A single tile renders its own title bar, with its own controls and no ×.
+// 2. A single tile renders its own title bar, with its own controls and × close button.
 sb.state.selectedBotId = "b-coder";
 setLeaves("b-coder");
 let head = headFor(0);
@@ -168,7 +167,7 @@ assert.ok(head.innerHTML.includes("Thinking"), "single tile: state pill");
 assert.ok(/title="coder\nWrites code"/.test(head.innerHTML), "description is the name's tooltip");
 assert.ok(tag(head.innerHTML, /<button[^>]*data-action="stop"[^>]*>/).includes('data-bot-id="b-coder"'));
 assert.ok(tag(head.innerHTML, /<button[^>]*data-action="bot-menu"[^>]*>/).includes('aria-label="Bot menu (coder)"'));
-assert.ok(!head.innerHTML.includes("close-tile"), "single tile: no × (the last tile cannot close)");
+assert.ok(head.innerHTML.includes('data-action="close-tile" data-tile-id="L0"'), "single tile: × shown so all tiles can close");
 assert.equal(head.dataset.tileDragBotId, "b-coder");
 
 // 3. Several tiles: each title bar's Stop and ⋯ carry its own bot id, whichever has focus.
@@ -191,46 +190,38 @@ const menuFor = (id) => { vm.runInContext("openTaskMenu", sb)({ dataset: { taskI
 assert.ok(menuFor("t-1").includes('[task-close data-task-id="t-1"]'));
 assert.ok(menuFor("t-2").includes('[task-reopen data-task-id="t-2"]'));
 
-// 5. Narrow: the header carries the focused tile's controls; its title bar is hidden.
+// 5. Narrow: the main header still carries NO bot-bound controls (workspaces + tile switcher only),
+// and every tile keeps its own visible title bar with Stop, ⋯ and ×.
 sb.__narrow = true;
 sb.state.selectedBotId = "b-coder";
 setLeaves("b-coder", "t-1");
 let html = renderHeader();
-assert.ok(html.includes("header-bot-title") && html.includes(">coder<"), "narrow: focused title");
-assert.deepEqual([...html.matchAll(/data-action="stop" data-bot-id="([^"]+)"/g)].map((m) => m[1]), ["b-coder"]);
-assert.ok(html.includes('data-action="bot-menu" data-bot-id="b-coder"'));
+for (const banned of ["data-bot-id", "data-task-id", 'data-action="stop"', "bot-menu", "task-menu", "task-close", "task-reopen", "header-bot-title", "thread-state-pill"]) {
+  assert.ok(!html.includes(banned), "narrow header must not contain " + banned);
+}
 assert.ok(html.includes('data-action="toggle-pane-menu"'), "narrow: the tile switcher");
 assert.deepEqual([...html.matchAll(/data-action="narrow-show-tile" data-tile-id="([^"]+)"/g)].map((m) => m[1]), ["L0", "L1"], "narrow: every tile listed");
 assert.ok(html.includes('data-action="add-tool-tile" data-kind="terminal" data-pod-id="p-web"'), "narrow: ＋ entries for the focused chat's Pod");
 assert.ok(!html.includes("open-add-tile-menu"), "narrow: no separate ＋ Tile button");
 head = headFor(0);
-assert.equal(head.hidden, true, "narrow: tile title bar hidden");
-assert.equal(head.innerHTML, "");
-sb.state.selectedBotId = "t-1";
-html = renderHeader();
-assert.ok(html.includes('data-action="task-menu" data-task-id="t-1"'));
-assert.ok(html.includes('data-action="stop" data-bot-id="t-1"'));
-assert.ok(!html.includes("task-close") && !html.includes("task-reopen"), "Close/Reopen moved into the ⋯ menu");
-sb.state.selectedBotId = "b-idle";
-html = renderHeader();
-assert.ok(!html.includes('data-action="stop"'), "idle: no Stop");
-assert.ok(html.includes('data-action="bot-menu" data-bot-id="b-idle"'));
-sb.state.selectedBotId = "b-keeper";
-html = renderHeader();
-assert.ok(html.includes('aria-label="Locked"') && !html.includes('data-action="stop"'), "locked Pod: lock, no Stop");
+assert.equal(head.hidden, false, "narrow: tile title bar stays visible");
+assert.ok(head.innerHTML.includes(">coder<"), "narrow: tile title bar shows bot name");
+assert.ok(head.innerHTML.includes('data-action="stop" data-bot-id="b-coder"'), "narrow: tile title bar owns Stop");
+assert.ok(head.innerHTML.includes('data-action="bot-menu" data-bot-id="b-coder"'), "narrow: tile title bar owns ⋯");
+assert.ok(head.innerHTML.includes('data-action="close-tile" data-tile-id="L0"'), "narrow: tile title bar owns ×");
 
-// 6. Crossing the narrow breakpoint refreshes every visible tile's title bar.
+// 6. Crossing the narrow breakpoint never hides any tile's title bar.
 tiles.clear();
 sb.__narrow = false;
 setLeaves("b-coder", "b-idle");
 sb.state.selectedBotId = "b-coder";
 vm.runInContext("updateThreadHead(selectedBot())", sb);
-assert.equal(tileEl("L1").head.hidden, false, "wide: unfocused tile's title bar shown too");
+assert.equal(tileEl("L0").head.hidden, false);
 sb.__narrow = true;
-vm.runInContext("updateThreadHead(selectedBot())", sb);
-assert.equal(tileEl("L0").head.hidden, true, "narrow: focused tile's title bar hidden");
+vm.runInContext("updateThreadHead()", sb);
+assert.equal(tileEl("L0").head.hidden, false, "narrow: tile title bar stays shown");
 sb.__narrow = false;
-vm.runInContext("updateThreadHead(selectedBot())", sb);
+vm.runInContext("updateThreadHead()", sb);
 assert.equal(tileEl("L0").head.hidden, false);
 assert.equal(tileEl("L1").head.hidden, false);
 console.log("ok");
@@ -497,9 +488,9 @@ resized(810);
 assert.deepEqual([...fh.cls], ["header-tight-1", "header-tight-2"], "no re-fit when the content box did not change (no loop)");
 vm.runInContext("fitHeaderToWidth()", sb);
 assert.deepEqual([...fh.cls], [], "reset");
-// The name floor: a name squeezed under ~12 characters takes level 1 even without overflow.
+// The name floor: an active workspace name squeezed under ~12 characters takes level 1 even without overflow.
 const nameEl = { clientWidth: 30, scrollWidth: 400 };
-fh.querySelector = (q) => (q === ".header-bot-name" ? nameEl : null);
+fh.querySelector = (q) => (q === ".tile-ws-tab.is-active .tile-ws-name" ? nameEl : null);
 sb.getComputedStyle = () => ({ fontSize: "14px" });
 vm.runInContext("fitHeaderToWidth()", sb);
 assert.deepEqual([...fh.cls], ["header-tight-1", "header-tight-2"], "a squeezed name drops labels and folds badges, never level 3");

@@ -61,7 +61,7 @@ func TestSidebarPodTerminalButtonVM(t *testing.T) {
 	pillSection := slice("function vmPill(vm, pod)", "const SPEAKER_ON_SVG")
 	rowSection := slice("function renderPodSection(pod)", "function renderSidebar()")
 	lockSection := slice("function isPodLocked(pod)", "// Fully scrub")
-	openSection := slice("function terminalTilesOfPod(", "// The title bar's 📌/⇄ switch")
+	openSection := slice("function terminalTilesOfPod(", "// ---- Files tiles ----")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -89,7 +89,7 @@ const sandbox = {
   setSidebarCollapsed: (v) => { calls.push(["collapse", v]); sandbox.__collapsed = v; },
   firstChatTileLeaf: () => (sandbox.__chats ? { id: "c1" } : null),
   collectToolTileLeaves: (_root, kind) => sandbox.__tools.filter((l) => l.kind === kind),
-  toolTilePodId: (l) => (l.follow ? sandbox.__followPod : l.podId),
+  toolTilePodId: (l) => l.podId,
   terminalViewIdForTile: (id) => id,
   getTerminalTileCtrl: (view) => sandbox.__ctrls[view] || null,
   revealToolTile: (id) => { calls.push(["focusTile", id]); },
@@ -160,31 +160,22 @@ const click = (id, opts) => { calls.length = 0; sandbox.__id = id; sandbox.__o =
 assert.deepEqual(click(pods.reaped.id), [["newTile", "p-reaped"]], "no terminal tile yet: add one (no bot selected, nothing started)");
 sandbox.__tools = [
   { id: "t-other", kind: "terminal", podId: "p-idle" },
-  { id: "t-follow", kind: "terminal", podId: "p-x", follow: true },
-  { id: "t-pin", kind: "terminal", podId: "p-reaped" },
+  { id: "t-first", kind: "terminal", podId: "p-reaped" },
+  { id: "t-second", kind: "terminal", podId: "p-reaped" },
   { id: "f-pin", kind: "files", podId: "p-reaped" },
 ];
-sandbox.__followPod = "p-reaped";
 let focused = 0;
-sandbox.__ctrls = { "t-pin": { term: { focus: () => { focused++; } } } };
-assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-pin"]], "pinned tile of the Pod before a following one");
+sandbox.__ctrls = { "t-first": { term: { focus: () => { focused++; } } } };
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-first"]], "first terminal tile of the Pod in tree order");
 assert.equal(focused, 1, "its xterm takes the keyboard");
-sandbox.state.focusedToolTileId = "t-follow";
-assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-follow"]], "the focused tile, when it shows the Pod, first");
+sandbox.state.focusedToolTileId = "t-second";
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-second"]], "the focused tile, when it shows the Pod, first");
 sandbox.state.focusedToolTileId = "t-other";
-assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-pin"]], "a focused tile of another Pod does not count");
-sandbox.__tools = sandbox.__tools.filter((l) => l.id !== "t-pin");
-assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-follow"]], "a following tile showing the Pod");
-sandbox.__followPod = "p-run";
-assert.deepEqual(click(pods.reaped.id), [["newTile", "p-reaped"]], "a following tile on another Pod does not count");
+assert.deepEqual(click(pods.reaped.id), [["focusTile", "t-first"]], "a focused tile of another Pod does not count");
 assert.deepEqual(click(pods.idle.id, { newTile: true }), [["newTile", "p-idle"]], "Shift+click: always a new tile");
 assert.deepEqual(click(pods.idle.id), [["focusTile", "t-other"]]);
 sandbox.__chats = false;
-const noChat = click(pods.novm.id);
-assert.equal(noChat.length, 1);
-assert.equal(noChat[0][0], "toast", "no chat at all: explain, add nothing");
-sandbox.__toastOpts.onAction();
-assert.deepEqual(calls[calls.length - 1], ["botModal", "p-novm"]);
+assert.deepEqual(click(pods.novm.id), [["newTile", "p-novm"]], "empty workspace with no chat tile: opens terminal tile directly");
 sandbox.__chats = true;
 assert.deepEqual(click(pods.locked.id), [["unlock", "p-locked"]], "a stale click on a locked Pod asks to unlock");
 assert.deepEqual(click(pods.warn.id), [["newTile", "p-warn"]], "encrypted unlocked Pod opens its terminal");

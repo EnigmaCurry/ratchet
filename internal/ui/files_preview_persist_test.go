@@ -641,11 +641,14 @@ const reload = () => {
     sb.state.pods = pods;
   }
 
-  // ---- A deleted Pod takes its stored file with it.
-  const pruned = run("repointFollowingToolLeaves")(sb.state.tileRoot, (id) => id === "p1", "p1");
-  const g = run("findTileLeafById")(pruned, "G");
-  assert.equal(g.file, undefined, "p2's file goes with p2");
-  assert.equal(g.podId, "p1");
+  // ---- A deleted Pod takes its stored file with it (and drops any tile on the deleted Pod).
+  const seen = new Set();
+  const pruned = run("pruneTileTree")(sb.state.tileRoot, (l) =>
+    run("isToolTileLeaf")(l) ? run("reconcileToolTileLeaf")(l, { podExists: (id) => id === "p1" }, seen) : l
+  );
+  assert.equal(run("findTileLeafById")(pruned, "G"), null, "G on deleted p2 goes with p2");
+  const fAfter = run("findTileLeafById")(pruned, "F");
+  assert.ok(fAfter, "F on live p1 stays");
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `

@@ -94,7 +94,7 @@ const tab = (name, opts = {}) => {
     findPodForBot: (id) => pods.find((p) => p.bots.some((b) => b.id === id)) || null,
     termCtrls: new Map(),
     getTerminalTileCtrl: (id) => sb.termCtrls.get(id) || null,
-    toolTilePodId: (leaf) => (leaf.follow ? sb.followPodId || leaf.podId : leaf.podId),
+    toolTilePodId: (leaf) => leaf.podId || "",
     findParentBot: () => null,
     isTaskBot: () => false,
     isPodLocked: () => false,
@@ -102,11 +102,6 @@ const tab = (name, opts = {}) => {
     isPodEditorOrOwner: (p) => !sb.viewerPods.has(p.id),
     botLabel: (b) => b.display_name,
     reconcileTileTreeWithPods: () => {
-      if (!vm.runInContext("collectChatTileLeaves", sb)(sb.state.tileRoot).length && sb.state.selectedBotId) {
-        const res = vm.runInContext("ensureChatTileLeaf", sb)(sb.state.tileRoot, sb.state.selectedBotId, "pod-1");
-        sb.state.tileRoot = res.root;
-        sb.state.focusedTileId = res.chatTileId;
-      }
       sb.calls.push("reconcile");
       vm.runInContext("persistTileLayout()", sb);
     },
@@ -172,15 +167,16 @@ assert.equal(A.run("activeTileWorkspaceId"), "ws1");
 A.run("persistTileLayout()");
 assert.deepEqual(names(), ["Workspace 1"]);
 
-// 2. A new workspace: added after the active one, shown at once with the
-// focused chat; the tree left behind is saved, its chats' drafts kept.
+// 2. A new workspace: added after the active one, shown at once and initially
+// empty; the tree left behind is saved, its chats' drafts kept.
 A.run("addTileWorkspaceTab()");
 const w2 = A.run("activeTileWorkspaceId");
 assert.notEqual(w2, "ws1");
 assert.deepEqual(names(), ["Workspace 1", "Workspace 2"]);
-assert.equal(shape(A.state.tileRoot), "chat:bot-a", "a new workspace starts with the focused chat");
+assert.equal(shape(A.state.tileRoot), "-", "a new workspace starts initially empty");
+assert.equal(A.state.selectedBotId, null, "old conversation does not follow into new workspace");
 assert.equal(treeOf("ws1"), "h(chat:bot-a,terminal@pod-1)", "the tree left behind is saved");
-assert.equal(treeOf(w2), "chat:bot-a");
+assert.equal(treeOf(w2), "-");
 assert.ok(A.calls.includes("draft:bot-a"));
 assert.ok(A.renders > 0 && A.presence > 0, "rendered (unmounting the hidden tiles) and presence sent");
 assert.ok(A.calls.includes("read"), "the chats now shown are read");
@@ -217,7 +213,7 @@ A.voice.state = "recording"; A.voice.target = { botId: "bot-a" };
 grid(A, S("s5", "horizontal", L("c1", "bot-a"), T("t1")));
 A.run("persistTileLayout()");
 A.run("addTileWorkspaceTab()");
-assert.equal(A.calls.includes("voice:false"), false, "bot-a is in the new workspace too");
+assert.equal(A.calls.includes("voice:false"), true, "new workspace is empty so bot-a is out of sight and recording stops");
 A.voice.state = "idle";
 A.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
 assert.equal(A.run("activeTileWorkspaceId"), w2, "the next one takes the place of a closed one");
@@ -402,7 +398,8 @@ A.run("persistTileLayout()");
 let html = A.run("renderTileWorkspaceTabs()");
 assert.match(html, /tile-ws-tabs is-single/);
 assert.match(html, /data-action="tile-ws-add"/);
-assert.doesNotMatch(html, /class="tile-ws-tab /, "one workspace: only its ＋");
+assert.match(html, /class="tile-ws-tab is-active is-only"/, "one workspace: its own tab is shown in the workspace bar");
+assert.doesNotMatch(html, /data-action="tile-ws-close"/, "one workspace: no close × on the sole workspace");
 A.run("addTileWorkspaceTab()");
 grid(A, L("c3", "bot-c"));
 A.run("persistTileLayout()");
@@ -437,21 +434,16 @@ assert.equal(A.headers, h0 + 1);
 A.state.unreadCountByBot.set("bot-c", 9);
 A.run("syncTileWorkspaceMarks()");
 assert.equal(A.headers, h0 + 1, "the active workspace's unread does not mark a tab");
-// Narrow: no header tabs; the switcher's menu has them, and its button a dot.
+// Narrow: workspace tabs stay in the main header bar at all widths; switcher menu has none.
 A.state.tileMode = "narrow";
-assert.equal(A.run("renderTileWorkspaceTabs()"), "");
-const menu = A.run("tileWorkspaceMenuHTML()");
-assert.equal(menu.waiting, true);
-assert.match(menu.items, /data-action="tile-ws-switch" data-ws-id="ws1"/);
-assert.match(menu.items, /tile-ws-item active[^>]*data-ws-id="/);
-assert.match(menu.items, /data-action="tile-ws-add"/);
-assert.match(menu.items, /data-action="tile-ws-rename"/);
-assert.match(menu.items, /data-action="tile-ws-close" data-ws-id="/);
+const narrowTabs = A.run("renderTileWorkspaceTabs()");
+assert.match(narrowTabs, /tile-ws-bar/, "narrow still renders workspace tabs in #header");
+assert.match(narrowTabs, /tile-ws-unread">6</);
+assert.equal(A.run("tileWorkspaceMenuHTML()").items, "");
+assert.equal(A.run("tileWorkspaceMenuHTML()").waiting, false);
 A.state.unreadCountByBot.clear();
 A.state.botToolDots.clear();
-assert.equal(A.run("tileWorkspaceMenuHTML()").waiting, false);
 A.state.tileMode = "wide";
-assert.equal(A.run("tileWorkspaceMenuHTML()").items, "", "wide: not in the menu");
 // Names are escaped.
 A.promptAnswer = '<img src=x onerror=1>"x';
 A.run("renameTileWorkspaceTab(activeTileWorkspaceId)");
@@ -460,11 +452,6 @@ assert.doesNotMatch(named, /<img/, "never markup");
 assert.match(named, /<span class="tile-ws-name">&lt;img src=x onerror=1&gt;&quot;x<\/span>/, "the tab's name");
 assert.match(named, /title="&lt;img src=x onerror=1&gt;&quot;x · /, "the tab's title");
 assert.match(named, /aria-label="Close workspace &lt;img src=x onerror=1&gt;&quot;x"/);
-A.state.tileMode = "narrow";
-const namedMenu = A.run("tileWorkspaceMenuHTML()").items;
-assert.doesNotMatch(namedMenu, /<img/);
-assert.match(namedMenu, /<span>▦ &lt;img src=x onerror=1&gt;&quot;x<\/span>/, "the menu's name");
-A.state.tileMode = "wide";
 `)
 }
 
@@ -651,34 +638,22 @@ VW.viewerPods.add("pod-1");
 VW.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
 assert.deepEqual(VW.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tw2"], "a viewer's Pod: no DELETE; an editor's: deleted");
 
-// 5b. A closed workspace's terminal views are deleted on the Pod each tile is
-// on: a following tile's is its workspace's focused chat's Pod (hidden) or
-// its live controller's (shown), not the Pod stored in the leaf; a view a
-// remaining workspace still uses stays.
+// 5b. A closed workspace's terminal views are deleted on each tile's fixed Pod
+// (never following another chat's Pod), or its live controller's Pod when shown;
+// a view a remaining workspace still uses stays.
 fresh();
 const V = tab("V", { selectedBotId: "bot-a" });
 V.run("addTileWorkspaceTab()");
 const hiddenWs = V.run("activeTileWorkspaceId");
-grid(V, S("sv", "horizontal", L("cd", "bot-d"), { ...T("tf"), follow: true }));
+grid(V, S("sv", "horizontal", L("cd", "bot-d"), { ...T("tf"), podId: "pod-1" }));
 V.run("persistTileLayout()");
 V.run("switchTileWorkspace")("ws1");
 V.confirmAnswer = true;
 V.run("closeTileWorkspaceTab")(hiddenWs);
-assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tf"], "hidden: its focused chat's Pod");
-V.apiCalls.length = 0;
-// With two chats on two Pods, it is the focused chat's Pod, not the first chat's.
-V.run("addTileWorkspaceTab()");
-const twoChatWs = V.run("activeTileWorkspaceId");
-V.state.tileRoot = S("st", "horizontal", S("st2", "vertical", L("cx", "bot-a"), L("cy", "bot-d")), { ...T("tf2"), follow: true });
-V.state.focusedTileId = "cy";
-V.state.selectedBotId = "bot-d";
-V.run("persistTileLayout()");
-V.run("switchTileWorkspace")("ws1");
-V.run("closeTileWorkspaceTab")(twoChatWs);
-assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tf2"], "hidden, two chats: the focused one's Pod");
+assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-1/terminal/views/tf"], "hidden: tile's own fixed Pod");
 V.apiCalls.length = 0;
 V.run("addTileWorkspaceTab()");
-grid(V, S("sv2", "horizontal", L("ca", "bot-a"), { ...T("tg"), follow: true }));
+grid(V, S("sv2", "horizontal", L("ca", "bot-a"), { ...T("tg"), podId: "pod-2" }));
 V.termCtrls.set("tg", { podId: "pod-2" });
 V.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
 assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tg"], "shown: the Pod its live terminal is on");

@@ -16,9 +16,8 @@ let tileNodeSeq = 0;
 //              chat leaves and loads unchanged; a chat leaf with no botId and a
 //              podId is a locked Pod's lock screen.)
 //   Tool leaf: { type: "leaf", id: string, kind: "terminal" | "files" | "preview",
-//                podId: string, follow?: true, file?: { podId: string, path: string } }
-//              Pinned to `podId`; with `follow` the app shows the focused
-//              chat's Pod instead and `podId` remembers the last one shown.
+//                podId: string, file?: { podId: string, path: string } }
+//              Bound to `podId` in its workspace (never follows chat focus).
 //              A Files leaf's optional `file` is the file its preview showed
 //              (a path only, never its contents), with the Pod it belongs to:
 //              it is reopened after a reload or a workspace switch only while
@@ -26,18 +25,19 @@ let tileNodeSeq = 0;
 //              stored before it load unchanged, and a build that does not
 //              know it drops it, losing nothing but the reopened file.
 //   Webview leaf: { type: "leaf", id: string, kind: "webview", podId: string, view: string }
-//              A tool leaf pinned to a Pod and to the name of one of its
-//              [[view]]s (/workspace/etc/services.toml); it never follows.
+//              A tool leaf bound to a Pod and to the name of one of its
+//              [[view]]s (/workspace/etc/services.toml).
 //   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: TileNode, b: TileNode }
 //
 // Rules the functions below keep:
-//   - One chat tile per bot. Terminal and Files tiles may repeat for a Pod;
-//     at most one Preview tile per Pod (the server has one viewport per Pod),
-//     and at most one Webview tile per Pod and view.
-//   - The focused tile id handed in and returned is always a chat leaf (it
-//     drives the selected bot); a tool tile's focus is the app's own business.
-//   - The last chat leaf cannot be closed, and a tree that has tool leaves but
-//     no chat gets one back as soon as a bot is selected (ensureChatTileLeaf).
+//   - One chat tile per bot per workspace. Terminal and Files tiles may repeat
+//     for a Pod; at most one Preview tile per Pod (the server has one viewport
+//     per Pod), and at most one Webview tile per Pod and view.
+//   - The focused tile id handed in and returned is always a chat leaf (""
+//     when the tree holds no chat leaves); a tool tile's focus is the app's
+//     own business.
+//   - Any tile, including the last chat leaf, may be closed, leaving `null`
+//     when no tiles remain in the workspace.
 //
 // Split direction (`dir`) convention (layout axis of children `a` -> `b`):
 //   - dir === "horizontal": side-by-side columns — `a` is LEFT, `b` is RIGHT
@@ -109,7 +109,6 @@ export function createToolTileLeaf(kind, podId, opts = {}) {
     podId: String(podId || ""),
   };
   if (leaf.kind === "webview") leaf.view = String(opts.view || "");
-  else if (opts.follow === true) leaf.follow = true;
   if (leaf.kind === "files") {
     const file = cleanFilesTilePreview(opts.file);
     if (file) leaf.file = file;
@@ -509,10 +508,9 @@ export function toolTreeMinWidthPx(node) {
 }
 
 // The old right sidebar's tool tree ({type:"leaf", id, tool} leaves, splits as
-// here) as tool tile leaves that follow the focused chat. `podId` is the Pod
-// they show now (a tool leaf always names one). Unknown tools, a tool seen
-// twice, and Preview when `allowPreview` is false or `skipPreview` is set are
-// dropped; single-child splits collapse.
+// here) as tool tile leaves bound to `podId` (a tool leaf always names one).
+// Unknown tools, a tool seen twice, and Preview when `allowPreview` is false
+// or `skipPreview` is set are dropped; single-child splits collapse.
 function sidebarTreeToToolTiles(node, ctx) {
   if (!node || typeof node !== "object" || Array.isArray(node)) return null;
   if (node.type === "leaf") {
@@ -521,7 +519,7 @@ function sidebarTreeToToolTiles(node, ctx) {
     if (tool === "preview" && (!ctx.allowPreview || ctx.skipPreview)) return null;
     ctx.seen.add(tool);
     const id = tool === "terminal" && !ctx.ids.has(SIDEBAR_TERMINAL_TILE_ID) ? SIDEBAR_TERMINAL_TILE_ID : undefined;
-    return createToolTileLeaf(tool, ctx.podId, { id, follow: true });
+    return createToolTileLeaf(tool, ctx.podId, { id });
   }
   if (node.type === "split") {
     const a = sidebarTreeToToolTiles(node.a, ctx);
@@ -1243,7 +1241,7 @@ export function applyToolTileDrop(root, focusedTileId, targetTileId, zone, item)
     if (it.kind === "webview") moving = findWebviewTileLeaf(root, it.podId, it.view);
   }
   if (!root) {
-    const leaf = createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true, view: it.view });
+    const leaf = createToolTileLeaf(it.kind, it.podId, { view: it.view });
     return { root: leaf, focusedTileId, toolTileId: leaf.id, changed: true };
   }
   const target = findTileLeafById(root, targetTileId);
@@ -1260,7 +1258,7 @@ export function applyToolTileDrop(root, focusedTileId, targetTileId, zone, item)
   if (!targetNow) return unchanged();
   const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
   const newFirst = zone === "left" || zone === "top";
-  const newLeaf = moving || createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true, view: it.view });
+  const newLeaf = moving || createToolTileLeaf(it.kind, it.podId, { view: it.view });
   const splitNode = {
     type: "split",
     id: nextTileNodeId("split"),
@@ -1302,11 +1300,7 @@ export function ensureChatTileLeaf(root, botId, podId = "") {
 }
 
 // A tool leaf checked against the Pods that exist (`ctx.podExists(podId)`):
-//   - Deleted Pod: the leaf goes, unless it follows the focused chat and
-//     `ctx.followPodId` names a Pod that exists (it moves there). With
-//     `ctx.keepOrphanFollowers` such a leaf is kept as it is instead, for a
-//     first pass made before the focused chat is known (repointFollowingToolLeaves
-//     then moves it, or removes it when no chat's Pod is left).
+//   - Deleted Pod: the leaf goes.
 //   - Locked Pod: the leaf stays, as the sidebar's tools and chat tiles do; the
 //     app shows the lock screen in it and drops its connection.
 //   - A second Preview for one Pod, or a second Webview for one Pod and view,
@@ -1315,12 +1309,8 @@ export function ensureChatTileLeaf(root, botId, podId = "") {
 export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
   if (!isToolTileLeaf(leaf)) return null;
   const exists = (id) => Boolean(id) && Boolean(ctx && ctx.podExists && ctx.podExists(id));
-  let podId = leaf.podId || "";
-  if (!exists(podId)) {
-    if (leaf.follow && ctx && exists(ctx.followPodId)) podId = ctx.followPodId;
-    else if (leaf.follow && ctx && ctx.keepOrphanFollowers) return leaf;
-    else return null;
-  }
+  const podId = leaf.podId || "";
+  if (!exists(podId)) return null;
   const key = toolLeafUniqueKey(leaf.kind, podId, leaf.view);
   if (key) {
     if (seenKeys.has(key)) return null;
@@ -1329,25 +1319,19 @@ export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
   // A Files leaf's previewed file goes with its Pod (it would never be opened
   // again).
   const dropFile = Boolean(leaf.file) && !exists(leaf.file.podId);
-  if (podId === leaf.podId && !dropFile) return leaf;
+  if (!dropFile && !leaf.follow) return leaf;
   const next = { ...leaf, podId };
+  delete next.follow;
   if (dropFile) delete next.file;
   return next;
 }
 
-// Second pass of a reconcile, once the focused chat is known: following tool
-// leaves whose Pod is gone move to `followPodId` (or go when it names no Pod
-// that exists); every other tool leaf is checked again by the same rules.
-export function repointFollowingToolLeaves(root, podExists, followPodId) {
-  const seenKeys = new Set();
-  return pruneTileTree(root, (leaf) =>
-    isToolTileLeaf(leaf) ? reconcileToolTileLeaf(leaf, { podExists, followPodId }, seenKeys) : leaf
-  );
-}
-
-// Sidebar / link selection rule:
+// Sidebar / link selection rule within a workspace's tree:
 //   - If `botId` is already open in any leaf, focus that existing leaf (no duplicate).
-//   - Otherwise, load `botId` into the focused (or first) leaf.
+//   - If `root` is empty, create a single chat leaf for `botId`.
+//   - If only tool tiles are open, place the chat leaf beside them.
+//   - Otherwise, open a new chat leaf beside the focused (or first) chat leaf so
+//     existing conversations stay in their workspace until closed.
 export function selectBotInTileTree(root, focusedTileId, botId, podId = "") {
   const bid = String(botId || "");
   if (!bid) return { root, focusedTileId, focusedExisting: false, prevBotId: "" };
@@ -1375,20 +1359,26 @@ export function selectBotInTileTree(root, focusedTileId, botId, podId = "") {
     const res = ensureChatTileLeaf(root, bid, podId);
     return { root: res.root, focusedTileId: res.chatTileId, focusedExisting: false, prevBotId: "" };
   }
-  const updated = { ...target, botId: bid };
-  if (podId) updated.podId = String(podId);
-  else delete updated.podId;
+  const newLeaf = createTileLeaf(bid, podId);
+  const splitNode = {
+    type: "split",
+    id: nextTileNodeId("split"),
+    dir: "horizontal",
+    ratio: 0.5,
+    a: target,
+    b: newLeaf,
+  };
   return {
-    root: replaceTileNodeById(root, target.id, updated),
-    focusedTileId: updated.id,
+    root: replaceTileNodeById(root, target.id, splitNode),
+    focusedTileId: newLeaf.id,
     focusedExisting: false,
-    prevBotId: target.botId || "",
+    prevBotId: "",
   };
 }
 
-// Closes `tileId`, lifting its sibling. A chat tile closes only when another
-// chat tile is left, and focus then moves to an adjacent chat leaf; a tool tile
-// always closes and leaves the chat focus alone.
+// Closes `tileId`, lifting its sibling (or leaving `null` when the last tile
+// closes). Closing a chat tile moves focus to an adjacent chat leaf, or `""`
+// when no chat leaf remains; closing a tool tile leaves the chat focus alone.
 export function closeTileInTree(root, focusedTileId, tileId) {
   const target = findTileLeafById(root, tileId);
   if (!target) return { root, focusedTileId, closedLeaf: null };
@@ -1396,14 +1386,13 @@ export function closeTileInTree(root, focusedTileId, tileId) {
     return { root: removeTileLeafById(root, tileId), focusedTileId, closedLeaf: target };
   }
   const leaves = collectChatTileLeaves(root);
-  if (leaves.length <= 1) return { root, focusedTileId, closedLeaf: null };
   const idx = leaves.findIndex((l) => l.id === tileId);
   if (idx === -1) return { root, focusedTileId, closedLeaf: null };
   const closedLeaf = leaves[idx];
   const nextRoot = removeTileLeafById(root, tileId);
   const nextLeaves = collectChatTileLeaves(nextRoot);
-  let nextFocusId = focusedTileId;
-  if (!nextLeaves.some((l) => l.id === nextFocusId)) {
+  let nextFocusId = nextLeaves.length ? focusedTileId : "";
+  if (nextLeaves.length && !nextLeaves.some((l) => l.id === nextFocusId)) {
     const pick = nextLeaves[Math.min(idx, nextLeaves.length - 1)] || nextLeaves[0];
     nextFocusId = pick ? pick.id : "";
   }
@@ -1465,7 +1454,7 @@ export function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenK
         while (seenNodeIds.has(toolId));
       }
       seenNodeIds.add(toolId);
-      return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true, view, file: rawNode.file });
+      return createToolTileLeaf(kind, toolPodId, { id: toolId, view, file: rawNode.file });
     }
     const botId = typeof rawNode.botId === "string" ? rawNode.botId.trim() : "";
     const podId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";

@@ -411,7 +411,7 @@ const sandbox = {
   sidebarCollapsed: () => sandbox.leftCollapsed,
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
   storageSet: (k, v) => { store.set(k, String(v)); },
-  tileFollowPodId: () => sandbox.followPod,
+  selectedPod: () => (sandbox.followPod ? { id: sandbox.followPod } : null),
   // A save that sticks: the flag follows it while the migration waits on it.
   persistTileLayout: () => { persisted++; if (vm.runInContext("sidebarMigrationFlagPending", sandbox)) vm.runInContext("commitSidebarMigrationFlag()", sandbox); return true; },
   tileLayoutMigrationSettled: false,
@@ -443,7 +443,7 @@ assert.equal(persisted, 0);
 // dropped while the server has it off; the width comes from the sidebar's.
 sandbox.followPod = "pod-1";
 assert.equal(run("migrateSidebarToTilesOnce()"), true);
-assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,terminal~@pod-1)");
+assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,terminal@pod-1)");
 assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 400 / 1594)) < 1e-9, "400 px of 1600, less the resizer (left sidebar closed)");
 assert.equal(sandbox.state.tileRoot.b.id, "sidebar", "the terminal keeps the sidebar's tmux view");
 assert.equal(store.get("ratchet.sidebarMigrated"), "1");
@@ -476,7 +476,7 @@ store.set("ratchet.workspaceSplitPx", "wide");
 sandbox.state.tileRoot = chat;
 assert.equal(run("storedSidebarWidthPx()"), null);
 assert.equal(run("migrateSidebarToTilesOnce()"), true);
-assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,files~@pod-1)");
+assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,files@pod-1)");
 assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 264 / 1594)) < 1e-9, "Files alone: 16.5vw " + sandbox.state.tileRoot.ratio);
 
 // 7. The window it runs in: a 1000 px one with the left sidebar open (where
@@ -493,7 +493,7 @@ assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 700 / 1306)) < 1e-9, Stri
 
 // 8. Preview: dropped when the server said it is off, moved when /api/me gave
 // no answer (state.me unset).
-for (const [me, want] of [[{ username: "u" }, "terminal~@pod-1"], [null, "v(terminal~@pod-1,preview~@pod-1)"]]) {
+for (const [me, want] of [[{ username: "u" }, "terminal@pod-1"], [null, "v(terminal@pod-1,preview@pod-1)"]]) {
   store.clear();
   run("sidebarMigrationRanHere = false"); // a new load
   store.set("ratchet.wsTileLayout", layout({ type: "split", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "w1", tool: "terminal" }, b: { type: "leaf", id: "w2", tool: "preview" } }));
@@ -4877,7 +4877,7 @@ func TestScreenshotToastOpenAction(t *testing.T) {
 	chatTilesJS := tilesScriptForVM(t)
 	visibleTilesJS := sliceSection("function getVisibleTileLeaves()", "function isMultiTileActive()")
 	botLookupJS := sliceSection("function isTaskBot(b)", "function getThread(botId)")
-	followJS := sliceSection("function tileFollowPodId()", "// Re-points tool tiles")
+	followJS := sliceSection("// The Pod a tool leaf shows now", "// Responsive layout mode sync.")
 	tilingJS := sliceSection("// 1c. Tool tiles: Preview capability and the old right sidebar's migration", "function computeChatTilingCollapsed()")
 	toastJS := sliceSection("function toast(msg, kind = \"\", opts = null)", "// ---------------------------------------------------------------------------\n// Time / text helpers")
 	anchorJS := sliceSection("function normalizeAnchorInput(raw)", "function findHeadingByAnchor(container, rawAnchor)")

@@ -326,3 +326,21 @@ test("a Files tile's previewed file keeps the document at version 1 and survives
   const back = W.sanitizeTileWorkspaces(JSON.parse(JSON.stringify(W.tileWorkspacesForStorage(doc))));
   assert.deepEqual(back.workspaces[0].tileRoot.b.file, { podId: "pod-1", path: "/workspace/a.md" });
 });
+
+test("findTileWorkspaceForBot and removeBotFromOtherTileWorkspaces keep conversations sticky to their workspace", () => {
+  let doc = W.seedTileWorkspaces(split("s1", "horizontal", 0.5, leaf("c1", "bot-a"), leaf("c2", "bot-b")), "c1");
+  doc = W.addTileWorkspace(doc, "w2", "Second");
+  doc = W.putTileWorkspaceTree(doc, { id: "w2", tileRoot: leaf("c3", "bot-c"), focusedTileId: "c3" });
+  assert.equal(W.findTileWorkspaceForBot(doc, "bot-c").workspace.id, "w2");
+  assert.equal(W.findTileWorkspaceForBot(doc, "bot-c", "w2"), null);
+  assert.equal(W.findTileWorkspaceForBot(doc, "bot-a", "w2").workspace.id, "ws1");
+  assert.equal(W.findTileWorkspaceForBot(doc, "bot-missing"), null);
+
+  // Moving bot-b onto w2 removes bot-b from ws1 and keeps ws1's remaining leaf & focus intact.
+  doc = W.putTileWorkspaceTree(doc, { id: "w2", tileRoot: split("s2", "horizontal", 0.5, leaf("c3", "bot-c"), leaf("c4", "bot-b")), focusedTileId: "c4" });
+  const moved = W.removeBotFromOtherTileWorkspaces(doc, "bot-b", "w2");
+  assert.equal(W.findTileWorkspace(moved, "ws1").tileRoot.id, "c1");
+  assert.equal(W.findTileWorkspace(moved, "ws1").focusedTileId, "c1");
+  assert.equal(W.findTileWorkspaceForBot(moved, "bot-b").workspace.id, "w2");
+  assert.equal(W.removeBotFromOtherTileWorkspaces(moved, "bot-b", "w2"), moved, "already unique: unchanged");
+});

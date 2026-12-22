@@ -73,8 +73,9 @@ test("sanitize keeps tool leaves and their rules", () => {
   const root = T.sanitizeTileTreeFromJSON(raw);
   const leaves = T.collectTileLeaves(root);
   assert.deepEqual(leaves.map((l) => [l.id, T.tileLeafKind(l)]), [["ca", "chat"], ["t1", "terminal"], ["t2", "terminal"], ["p1", "preview"]]);
-  assert.deepEqual(leaves[1], { type: "leaf", id: "t1", kind: "terminal", podId: "pod-1", follow: true });
-  assert.equal("follow" in leaves[2], false); // only `true` turns follow on
+  assert.deepEqual(leaves[1], { type: "leaf", id: "t1", kind: "terminal", podId: "pod-1" });
+  assert.equal("follow" in leaves[1], false);
+  assert.equal("follow" in leaves[2], false);
   // A terminal leaf with the id of a chat leaf gets a fresh id.
   const dup = T.sanitizeTileTreeFromJSON({ type: "split", id: "s", dir: "horizontal", ratio: 0.5, a: { type: "leaf", id: "z", botId: "b" }, b: term("z", "pod-1") });
   assert.notEqual(dup.b.id, "z");
@@ -153,29 +154,36 @@ test("chat drops against tool tiles", () => {
   assert.ok(T.findTileLeafById(e.root, "tt"));
 });
 
-test("one chat tile per bot, and select never targets a tool tile", () => {
+test("one chat tile per bot, and select adds a new chat tile without replacing open ones", () => {
   const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), term("tt", "pod-1"));
   const again = T.selectBotInTileTree(root, "ca", "bot-a");
   assert.equal(again.focusedExisting, true);
   assert.equal(again.root, root);
-  // A stale tool focus still loads the bot into a chat leaf.
+  // Selecting an unopened bot opens a new chat leaf beside the focused/first chat leaf, keeping ca and tt.
   const r = T.selectBotInTileTree(root, "tt", "bot-b", "pod-1");
-  assert.equal(r.focusedTileId, "ca");
+  assert.notEqual(r.focusedTileId, "ca");
+  assert.equal(T.findTileLeafById(r.root, "ca").botId, "bot-a");
+  assert.equal(T.findTileLeafById(r.root, r.focusedTileId).botId, "bot-b");
   assert.equal(T.findTileLeafById(r.root, "tt").kind, "terminal");
-  assert.equal(T.collectChatTileLeaves(r.root).length, 1);
-  // Only tool tiles open: the chat comes back beside them.
+  assert.equal(T.collectChatTileLeaves(r.root).length, 2);
+  // Only tool tiles open: the chat goes beside them.
   const onlyTool = term("tt", "pod-1");
   const s = T.selectBotInTileTree(onlyTool, "", "bot-b", "pod-1");
   assert.equal(T.collectChatTileLeaves(s.root).length, 1);
   assert.equal(T.findTileLeafById(s.root, s.focusedTileId).botId, "bot-b");
   assert.ok(T.findTileLeafById(s.root, "tt"));
+  // Empty workspace: becomes the sole chat leaf.
+  const empty = T.selectBotInTileTree(null, "", "bot-c", "pod-1");
+  assert.equal(empty.root.botId, "bot-c");
+  assert.equal(empty.focusedTileId, empty.root.id);
 });
 
-test("closing: tool tiles always, the last chat never", () => {
+test("closing: every tile (including the last chat) can close down to null", () => {
   const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), split("s2", "vertical", 0.5, term("t1", "pod-1"), term("t2", "pod-1")));
-  const noLast = T.closeTileInTree(root, "ca", "ca");
-  assert.equal(noLast.closedLeaf, null);
-  assert.equal(noLast.root, root);
+  const lastChat = T.closeTileInTree(root, "ca", "ca");
+  assert.equal(lastChat.closedLeaf.id, "ca");
+  assert.equal(lastChat.focusedTileId, "");
+  assert.deepEqual(T.collectTileLeaves(lastChat.root).map((l) => l.id), ["t1", "t2"]);
   const c = T.closeTileInTree(root, "ca", "t1");
   assert.equal(c.closedLeaf.id, "t1");
   assert.equal(c.focusedTileId, "ca");
@@ -184,20 +192,24 @@ test("closing: tool tiles always, the last chat never", () => {
   const three = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), split("s2", "vertical", 0.5, term("t1", "pod-1"), leaf("cb", "bot-b")));
   const c2 = T.closeTileInTree(three, "ca", "ca");
   assert.equal(c2.focusedTileId, "cb");
-  // A lone tool tile closes to an empty tree.
+  // Lone chat or lone tool tile closes to an empty tree (null).
+  assert.equal(T.closeTileInTree(leaf("ca", "bot-a"), "ca", "ca").root, null);
+  assert.equal(T.closeTileInTree(leaf("ca", "bot-a"), "ca", "ca").focusedTileId, "");
   assert.equal(T.closeTileInTree(term("t", "pod-1"), "", "t").root, null);
 });
 
-test("reconcile: deleted Pod removes, locked Pod keeps, follow rebinds, one preview", () => {
+test("reconcile: deleted Pod removes, locked Pod keeps, one preview per Pod", () => {
   const pods = new Set(["pod-1", "pod-locked"]);
-  const ctx = { podExists: (id) => pods.has(id), followPodId: "pod-1" };
+  const ctx = { podExists: (id) => pods.has(id) };
   const seen = new Set();
   assert.equal(T.reconcileToolTileLeaf(term("t1", "pod-gone"), ctx, seen), null);
   const locked = term("t2", "pod-locked");
   assert.equal(T.reconcileToolTileLeaf(locked, ctx, seen), locked);
-  const fol = T.reconcileToolTileLeaf(term("t3", "pod-gone", { follow: true }), ctx, seen);
-  assert.equal(fol.podId, "pod-1");
-  assert.equal(T.reconcileToolTileLeaf(term("t4", "pod-gone", { follow: true }), { podExists: ctx.podExists, followPodId: "" }, seen), null);
+  // Even a legacy leaf with follow:true stays bound to its own Pod and drops when its Pod is deleted.
+  assert.equal(T.reconcileToolTileLeaf(term("t3", "pod-gone", { follow: true }), ctx, seen), null);
+  const stripped = T.reconcileToolTileLeaf(term("t4", "pod-1", { follow: true }), ctx, seen);
+  assert.equal(stripped.podId, "pod-1");
+  assert.equal(stripped.follow, undefined);
   assert.ok(T.reconcileToolTileLeaf(prev("p1", "pod-1"), ctx, seen));
   assert.equal(T.reconcileToolTileLeaf(prev("p2", "pod-1"), ctx, seen), null);
   assert.equal(T.reconcileToolTileLeaf(leaf("c", "bot"), ctx, seen), null);
@@ -247,47 +259,22 @@ test("stored tool ids that clean to one view id get fresh ids", () => {
   for (const id of ["x.y", "bad\"id"]) assert.ok(!kept.includes(id), id);
 });
 
-test("a following tile of a deleted Pod moves to the fallback chat's Pod", () => {
-  // The only chat and a following terminal are on pod-x; pod-x is deleted.
-  const pods = new Set(["pod-y"]);
-  const podExists = (id) => pods.has(id);
-  const root = split("s", "horizontal", 0.5, leaf("cx", "bot-x", { podId: "pod-x" }), term("tf", "pod-x", { follow: true }));
-  // First pass, before the fallback chat is known: the follower is kept.
-  const seen = new Set();
-  const first = T.pruneTileTree(root, (l) => (T.isToolTileLeaf(l) ? T.reconcileToolTileLeaf(l, { podExists, followPodId: "", keepOrphanFollowers: true }, seen) : null));
-  assert.deepEqual(first, term("tf", "pod-x", { follow: true }));
-  // A pinned tile of the deleted Pod still goes in that pass.
-  assert.equal(T.reconcileToolTileLeaf(term("tp", "pod-x"), { podExists, keepOrphanFollowers: true }), null);
-  // The fallback chat lands on pod-y: the follower moves there.
-  const withChat = T.ensureChatTileLeaf(first, "bot-y", "pod-y").root;
-  const done = T.repointFollowingToolLeaves(withChat, podExists, "pod-y");
-  assert.deepEqual(T.findTileLeafById(done, "tf"), term("tf", "pod-y", { follow: true }));
-  // No chat (no Pod) left: the follower goes too.
-  assert.equal(T.repointFollowingToolLeaves(first, podExists, ""), null);
-  // Second pass keeps the one-preview-per-Pod rule.
-  const two = split("s", "horizontal", 0.5, prev("p1", "pod-y"), { type: "leaf", id: "p2", kind: "preview", podId: "pod-x", follow: true });
-  assert.deepEqual(T.collectToolTileLeaves(T.repointFollowingToolLeaves(two, podExists, "pod-y")).map((l) => l.id), ["p1"]);
-});
-
 // ---- Moving the old right sidebar's tools into the grid (stage 2) ----------
 const wsLeaf = (id, tool) => ({ type: "leaf", id, tool });
 const wsLayout = (root) => JSON.stringify({ root, lastFocusedTool: "files" });
 const shape = (n) =>
-  !n ? "" : n.type === "leaf" ? (n.kind ? `${n.kind}${n.follow ? "~" : ""}@${n.podId}` : `chat:${n.botId}`) : `${n.dir[0]}(${shape(n.a)},${shape(n.b)})`;
+  !n ? "" : n.type === "leaf" ? (n.kind ? `${n.kind}@${n.podId}` : `chat:${n.botId}`) : `${n.dir[0]}(${shape(n.a)},${shape(n.b)})`;
 const chatOne = leaf("ca", "bot-a", { podId: "pod-1" });
-
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg || ""} ${a} != ${b}`);
-// The window master laid the sidebar out in: 1600 px with the left sidebar
-// open (288 px), so a 1312 px shell.
 const at1600 = { viewportWidth: 1600, leftSidebarOpen: true };
 
-test("sidebar migration: one tool goes on the right, following, with the chat's width kept", () => {
+test("sidebar migration: one tool goes on the right, fixed to the Pod, with the chat's width kept", () => {
   const r = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 400, ...at1600 });
   assert.equal(r.status, "moved");
-  assert.equal(shape(r.root), "h(chat:bot-a,files~@pod-1)");
+  assert.equal(shape(r.root), "h(chat:bot-a,files@pod-1)");
   near(r.root.ratio, 1 - 400 / 1306);
   assert.equal(r.root.a, chatOne, "the chat tree is kept as it is");
-  assert.equal(r.root.b.follow, true);
+  assert.equal(r.root.b.follow, undefined);
   // The left sidebar closed: the shell is the whole window.
   near(T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 400, viewportWidth: 1600, leftSidebarOpen: false }).root.ratio, 1 - 400 / 1594);
 });
@@ -372,7 +359,7 @@ test("sidebar migration: the default Files is shown in the window it migrates in
 test("sidebar migration: a side-by-side split of two keeps its arrangement and ratio", () => {
   const old = split("ws", "horizontal", 0.4, wsLeaf("w1", "files"), wsLeaf("w2", "terminal"));
   const r = T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx: null, ...at1600 });
-  assert.equal(shape(r.root), "h(chat:bot-a,h(files~@pod-1,terminal~@pod-1))");
+  assert.equal(shape(r.root), "h(chat:bot-a,h(files@pod-1,terminal@pod-1))");
   assert.equal(r.root.b.ratio, 0.4);
   // The terminal keeps the sidebar's tmux view.
   assert.equal(r.root.b.b.id, "sidebar");
@@ -383,19 +370,19 @@ test("sidebar migration: a side-by-side split of two keeps its arrangement and r
   assert.equal(T.findTileLeafById(back, "sidebar").kind, "terminal");
   // A split with no direction was stacked in the old sidebar.
   const noDir = { type: "split", id: "nd", ratio: 0.5, a: wsLeaf("a", "files"), b: wsLeaf("b", "terminal") };
-  assert.equal(shape(T.migrateSidebarLayout(chatOne, wsLayout(noDir), { podId: "pod-1", ...at1600 }).root.b), "v(files~@pod-1,terminal~@pod-1)");
+  assert.equal(shape(T.migrateSidebarLayout(chatOne, wsLayout(noDir), { podId: "pod-1", ...at1600 }).root.b), "v(files@pod-1,terminal@pod-1)");
 });
 
 test("sidebar migration: a stacked split of three, with a multi-chat grid", () => {
   const old = split("ws1", "vertical", 0.3, wsLeaf("w1", "preview"), split("ws2", "vertical", 0.5, wsLeaf("w2", "files"), wsLeaf("w3", "terminal")));
   const chats = split("cs", "vertical", 0.5, leaf("ca", "bot-a", { podId: "pod-1" }), leaf("cb", "bot-b", { podId: "pod-2" }));
   const r = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", splitPx: 500, ...at1600 });
-  assert.equal(shape(r.root), "h(v(chat:bot-a,chat:bot-b),v(preview~@pod-1,v(files~@pod-1,terminal~@pod-1)))");
+  assert.equal(shape(r.root), "h(v(chat:bot-a,chat:bot-b),v(preview@pod-1,v(files@pod-1,terminal@pod-1)))");
   near(r.root.ratio, 1 - 500 / 1306);
   assert.equal(r.root.b.ratio, 0.3);
   // Preview is dropped only when the server is known to have it off.
   const noPv = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", allowPreview: false });
-  assert.equal(shape(noPv.root.b), "v(files~@pod-1,terminal~@pod-1)");
+  assert.equal(shape(noPv.root.b), "v(files@pod-1,terminal@pod-1)");
   const unknown = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1" });
   assert.equal(T.collectToolTileLeaves(unknown.root, "preview").length, 1);
   // A Preview tile the grid has for the Pod already wins (one per Pod).
@@ -428,10 +415,10 @@ test("sidebar migration: hidden, empty, corrupt and Pod-less layouts", () => {
   assert.equal(w.root, chatOne);
   // No chat yet: the tools alone (a chat is added on their left when a bot is selected).
   const solo = T.migrateSidebarLayout(null, wsLayout(wsLeaf("w1", "terminal")), { podId: "pod-1" });
-  assert.equal(shape(solo.root), "terminal~@pod-1");
+  assert.equal(shape(solo.root), "terminal@pod-1");
   // Duplicate tools in a damaged tree are dropped.
   const dup = T.migrateSidebarLayout(chatOne, wsLayout(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "files"))), { podId: "pod-1" });
-  assert.equal(shape(dup.root), "h(chat:bot-a,files~@pod-1)");
+  assert.equal(shape(dup.root), "h(chat:bot-a,files@pod-1)");
   // A grid tile already named "sidebar" keeps its id; the terminal gets another.
   const taken = split("g", "horizontal", 0.5, chatOne, { type: "leaf", id: "sidebar", kind: "files", podId: "pod-2" });
   const t = T.migrateSidebarLayout(taken, wsLayout(wsLeaf("w", "terminal")), { podId: "pod-1" });
@@ -658,7 +645,8 @@ test("stored webview leaves load with a valid view name, once per Pod and view",
 
 test("reconcile keeps one webview per Pod and view and drops a deleted Pod's", () => {
   const root = split("s1", "horizontal", 0.5, wv("w1", "p1", "site"), split("s2", "vertical", 0.5, wv("w2", "p1", "site"), split("s3", "vertical", 0.5, wv("w3", "p1", "docs"), wv("w4", "gone", "site"))));
-  const out = T.repointFollowingToolLeaves(root, (id) => id === "p1", "p1");
+  const seen = new Set();
+  const out = T.pruneTileTree(root, (l) => (T.isToolTileLeaf(l) ? T.reconcileToolTileLeaf(l, { podExists: (id) => id === "p1" }, seen) : l));
   assert.deepEqual(T.collectToolTileLeaves(out).map((l) => l.id), ["w1", "w3"]);
 });
 
@@ -1417,9 +1405,9 @@ test("a Files leaf's previewed file survives the stored layout's round trip", ()
   assert.deepEqual(Object.keys(extra.file).sort(), ["path", "podId"]);
 });
 
-test("layouts stored without a previewed file load unchanged", () => {
+test("layouts stored without a previewed file load unchanged (and strip legacy follow)", () => {
   const back = T.sanitizeTileTreeFromJSON(filesLeaf("f1", "p1", { follow: true }));
-  assert.deepEqual(back, { type: "leaf", id: "f1", kind: "files", podId: "p1", follow: true });
+  assert.deepEqual(back, { type: "leaf", id: "f1", kind: "files", podId: "p1" });
   assert.equal(T.filesTilePreviewPath(back, "p1"), "");
 });
 
@@ -1462,11 +1450,11 @@ test("a previewed file goes with its Pod; moves and reconciles keep it otherwise
   const file = { podId: "p1", path: "/workspace/a.md" };
   const pinned = filesLeaf("f1", "p1", { file });
   assert.equal(T.reconcileToolTileLeaf(pinned, { podExists: (id) => id === "p1" }), pinned, "unchanged leaf kept as is");
-  const follower = filesLeaf("f2", "p1", { follow: true, file });
-  const moved = T.reconcileToolTileLeaf(follower, { podExists: (id) => id === "p2", followPodId: "p2" });
-  assert.equal(moved.podId, "p2");
-  assert.equal(moved.file, undefined, "p1 is gone: its file goes too");
-  const otherPod = filesLeaf("f3", "p2", { follow: true, file });
+  const deadFile = filesLeaf("f2", "p2", { file });
+  const dropped = T.reconcileToolTileLeaf(deadFile, { podExists: (id) => id === "p2" });
+  assert.equal(dropped.podId, "p2");
+  assert.equal(dropped.file, undefined, "p1 is gone: its file goes too");
+  const otherPod = filesLeaf("f3", "p2", { file });
   const kept = T.reconcileToolTileLeaf(otherPod, { podExists: () => true });
   assert.deepEqual(kept.file, file, "p1 still exists: kept while the tile shows p2");
   // Dragging the tile elsewhere keeps the leaf, file and all.

@@ -29,7 +29,6 @@ func TestContextPieModuleNodeTests(t *testing.T) {
 		"case \"context_usage\":\n      handleContextUsage(ev);",
 		"if (live.context_usage) setContextUsage(botId, live.context_usage);",
 		"${contextPieHTML(bot)}",
-		"      contextPieHTML(bot),\n",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js is missing %q", want)

@@ -26,9 +26,9 @@ func TestNarrowTileSwitcherAndBackVM(t *testing.T) {
 		`if (narrowShownFilesView() && !stepBackInMobileFiles()) showNarrowChat();`,
 		`const tileControl = state.tileCollapsed
     ? collectTileLeaves(state.tileRoot).length
-      ? renderTileSwitcher(bot && pod ? pod : null)
+      ? renderTileSwitcher(pod || null)
       : ""
-    : bot && pod
+    : pod
       ? renderAddTileButton(pod)
       : "";`,
 	} {
@@ -52,7 +52,7 @@ func TestNarrowTileSwitcherAndBackVM(t *testing.T) {
 		slice("const ESC_MAP =", "function num("),
 		slice("const mobileBackStack = [];", "function sidebarCollapsed()"),
 		slice("function getVisibleTileLeaves()", "// The focused tile id always names a chat leaf"),
-		slice("// The Pod a tool tile with `follow` shows", "// Re-points tool tiles that follow"),
+		slice("// The Pod a tool leaf shows now", "// Responsive layout mode sync."),
 		slice("function toolTileKindLabel(kind)", "function createToolTileShellEl("),
 		slice("function addToolTileKinds()", "const TOOL_TILE_MENU_ICONS"),
 		slice("function focusToolTile(tileId)", "// ---- Narrow windows and phones"),

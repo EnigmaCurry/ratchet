@@ -173,7 +173,7 @@ run("focusTile")("L0");
 assert.equal(sb.state.focusedToolTileId, "");
 assert.equal(sb.state.selectedBotId, "b-a");
 
-// --- selectBot (sidebar pick) drops the tool tile's highlight. ---
+// --- selectBot (sidebar pick) drops the tool tile's highlight and keeps existing chat tiles. ---
 // A bot that is already the focused chat:
 focusSetup();
 run("focusTile")("T1");
@@ -186,7 +186,7 @@ run("focusTile")("T1");
 run("selectBot")("b-a");
 assert.equal(sb.state.focusedToolTileId, "");
 assert.equal(sb.state.focusedTileId, "L0");
-// A bot not on the grid (the focused chat shows it):
+// A bot not on the grid yet: opens a new chat tile beside L0 without evicting b-a!
 reset({
   pods: [pod("p1", [bot("b-a", "p1"), bot("b-c", "p1")])],
   tileRoot: split("S0", chat("L0", "b-a", "p1"), term("T1", "p1")),
@@ -197,11 +197,24 @@ assert.equal(sb.state.focusedToolTileId, "T1");
 run("selectBot")("b-c");
 assert.equal(sb.state.focusedToolTileId, "");
 assert.equal(sb.state.selectedBotId, "b-c");
+assert.ok(run("findTileLeafByBotId")(sb.state.tileRoot, "b-a"), "b-a stays in its workspace");
+assert.ok(run("findTileLeafByBotId")(sb.state.tileRoot, "b-c"), "b-c opens beside it");
+
+// --- closeTile can close all tiles down to an empty workspace. ---
+reset({
+  pods: [pod("p1", [bot("b-a", "p1")])],
+  tileRoot: chat("L0", "b-a", "p1"),
+  focusedTileId: "L0", selectedBotId: "b-a",
+});
+run("closeTile")("L0");
+assert.equal(sb.state.tileRoot, null, "sole chat tile closes to empty desktop");
+assert.equal(sb.state.focusedTileId, "");
+assert.equal(sb.state.selectedBotId, null);
 
 // --- reconcileTileTreeWithPods with tool tiles. ---
-// The focused chat's Pod p3 is deleted: its chat goes, the other chat takes
-// focus, a pinned p3 tile goes, a following p3 tile moves to the new focused
-// chat's Pod, a locked Pod's tile stays, a live Pod's tile stays.
+// The focused chat's Pod p3 is deleted: its chat and its tool tiles go (tool
+// tiles never follow onto another Pod), the other chat takes focus, a locked
+// Pod's tile stays, and a live Pod's tile stays.
 reset({
   pods: [pod("p1", [bot("b-a", "p1")]), lockedPod("p2", [])],
   tileRoot: split("S0",
@@ -211,23 +224,22 @@ reset({
 });
 sb.state.focusedToolTileId = "T4";
 run("reconcileTileTreeWithPods")();
-assert.deepEqual(leafIds().sort(), ["L1", "T1", "T2", "T3"]);
+assert.deepEqual(leafIds().sort(), ["L1", "T1", "T2"]);
 assert.equal(sb.state.focusedTileId, "L1");
 assert.equal(sb.state.selectedBotId, "b-a");
-const t3 = run("findTileLeafById")(sb.state.tileRoot, "T3");
-assert.equal(t3.podId, "p1", "a following tile moves to the fallback chat's Pod");
-assert.equal(t3.follow, true);
+assert.equal(run("findTileLeafById")(sb.state.tileRoot, "T3"), null, "deleted Pod's tool tiles go instead of following");
 assert.equal(run("findTileLeafById")(sb.state.tileRoot, "T2").podId, "p2", "a locked Pod keeps its tile");
 assert.equal(sb.state.focusedToolTileId, "", "focus on a removed tile is dropped");
 
-// No chat or Pod remains: a following tile is removed too.
+// No chat or Pod remains: tree reconciles to null and stays empty even if active bots exist.
 reset({
-  pods: [],
-  tileRoot: split("S0", chat("L0", "b-c", "p3"), term("T3", "p3", true)),
-  focusedTileId: "L0", selectedBotId: "b-c",
+  pods: [pod("p1", [bot("b-a", "p1")])],
+  tileRoot: null,
+  focusedTileId: "", selectedBotId: null,
 });
 run("reconcileTileTreeWithPods")();
-assert.equal(sb.state.tileRoot, null);
+assert.equal(sb.state.tileRoot, null, "an empty workspace is never auto-populated with active bots");
+assert.equal(sb.state.selectedBotId, null);
 
 // --- A locked Pod clicked in the sidebar with only a tool tile open: its
 // lock screen becomes the focused chat and the tool focus goes. ---

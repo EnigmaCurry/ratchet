@@ -23,8 +23,6 @@ import {
   collectChatTileLeaves,
   firstChatTileLeaf,
   reconcileToolTileLeaf,
-  ensureChatTileLeaf,
-  repointFollowingToolLeaves,
   applyToolTileDrop,
   isToolTileDropNoOp,
   terminalViewIdForTile,
@@ -67,6 +65,8 @@ import {
   pickTileWorkspaceId,
   tileWorkspaceMarks,
   tileWorkspaceLeaves,
+  findTileWorkspaceForBot,
+  removeBotFromOtherTileWorkspaces,
   neighborTileId,
   tileShortcutOf,
 } from "/tile-workspaces.js";
@@ -662,12 +662,19 @@ function saveTileWorkspaces(change = null) {
 function loadTileWorkspaceTree(ws) {
   const root = (ws && ws.tileRoot) || null;
   const leaves = collectChatTileLeaves(root);
-  // Focus is always a chat leaf; a layout of only tool tiles gets a chat back
-  // when the Pods load (reconcileTileTreeWithPods).
   const focusLeaf = leaves.find((l) => l.id === (ws && ws.focusedTileId)) || leaves[0] || null;
   state.tileRoot = root;
   state.focusedTileId = focusLeaf ? focusLeaf.id : "";
-  if (focusLeaf && focusLeaf.botId) state.selectedBotId = focusLeaf.botId;
+  if (focusLeaf && focusLeaf.botId) {
+    state.selectedBotId = focusLeaf.botId;
+    state.selectedLockedPodId = null;
+  } else if (focusLeaf && focusLeaf.podId) {
+    state.selectedBotId = null;
+    state.selectedLockedPodId = focusLeaf.podId;
+  } else {
+    state.selectedBotId = null;
+    state.selectedLockedPodId = null;
+  }
 }
 
 // The tree the app kept before workspaces, as { root, focusedTileId }, or
@@ -776,8 +783,10 @@ function migrateSidebarToTilesOnce() {
     return false;
   }
   if (sidebarMigrationRanHere) return false;
+  const migPod = typeof selectedPod === "function" ? selectedPod() : null;
+  const migPodId = (migPod && migPod.id) || state.selectedLockedPodId || "";
   const res = migrateSidebarLayout(state.tileRoot, storageGet(WS_TILE_LAYOUT_KEY), {
-    podId: tileFollowPodId(),
+    podId: migPodId,
     splitPx: storedSidebarWidthPx(),
     viewportWidth: window.innerWidth || document.documentElement.clientWidth || 0,
     leftSidebarOpen: !sidebarCollapsed(),
@@ -812,9 +821,20 @@ function adoptStoredTileLayout(opts = {}) {
   state.focusedTileId = "";
   hydrateTileLayout();
   if (keepBotId && findBot(keepBotId)) {
-    const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, keepBotId, keepPod ? keepPod.id : "");
-    state.tileRoot = res.root;
-    state.focusedTileId = res.focusedTileId;
+    const podId = keepPod ? keepPod.id : "";
+    const existing = findTileLeafByBotId(state.tileRoot, keepBotId);
+    const first = firstChatTileLeaf(state.tileRoot);
+    if (existing) {
+      state.focusedTileId = existing.id;
+    } else if (first) {
+      const updated = createTileLeaf(keepBotId, podId, first.id);
+      state.tileRoot = replaceTileNodeById(state.tileRoot, first.id, updated);
+      state.focusedTileId = updated.id;
+    } else {
+      const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, keepBotId, podId);
+      state.tileRoot = res.root;
+      state.focusedTileId = res.focusedTileId;
+    }
     state.selectedBotId = keepBotId;
   }
   state.focusedToolTileId = "";
@@ -1012,7 +1032,8 @@ function getVisibleTileLeaves() {
       if (chats.length) return chats;
     }
     const focused = findTileLeafById(state.tileRoot, state.focusedTileId);
-    const pick = (isChatTileLeaf(focused) && focused) || firstChatTileLeaf(state.tileRoot) || all[0];
+    const focusedTool = state.focusedToolTileId ? findTileLeafById(state.tileRoot, state.focusedToolTileId) : null;
+    const pick = (isChatTileLeaf(focused) && focused) || firstChatTileLeaf(state.tileRoot) || focusedTool || all[0];
     return pick ? [pick] : [];
   }
   return all;
@@ -1049,6 +1070,8 @@ function syncFocusedSelectionFromTileTree() {
   const leaves = collectChatTileLeaves(state.tileRoot);
   if (!leaves.length) {
     state.focusedTileId = "";
+    state.selectedBotId = null;
+    state.selectedLockedPodId = null;
     return;
   }
   let focusLeaf = findTileLeafById(state.tileRoot, state.focusedTileId);
@@ -1073,14 +1096,12 @@ function syncFocusedSelectionFromTileTree() {
 // Reconciles `state.tileRoot` against `state.pods` (called after `/api/pods`,
 // bot archive/delete, task delete, or pod lock/unlock). Prunes deleted/archived
 // bots & tasks while keeping locked encrypted Pod tiles as scrubbed lock screens.
-function reconcileTileTreeWithPods(opts = {}) {
+// Workspaces with no chat tiles (or no tiles at all) stay empty.
+function reconcileTileTreeWithPods() {
   const seenKeys = new Set();
   const podExists = (podId) => state.pods.some((p) => p.id === podId);
-  // The focused chat may be among what goes: a following tool tile whose Pod
-  // was deleted is kept for now and moved once the chat to focus is known
-  // (finishToolTileReconcile).
-  const toolCtx = { podExists, followPodId: "", keepOrphanFollowers: true };
-  const pruned = pruneTileTree(state.tileRoot, (leaf) => {
+  const toolCtx = { podExists };
+  state.tileRoot = pruneTileTree(state.tileRoot, (leaf) => {
     // Tool tiles: gone with their Pod, kept (as a lock screen) while it is locked.
     if (isToolTileLeaf(leaf)) return reconcileToolTileLeaf(leaf, toolCtx, seenKeys);
     const bot = leaf.botId ? findBot(leaf.botId) : null;
@@ -1117,48 +1138,9 @@ function reconcileTileTreeWithPods(opts = {}) {
     return null;
   });
 
-  state.tileRoot = pruned;
-  if (state.tileRoot && collectChatTileLeaves(state.tileRoot).length) {
-    syncFocusedSelectionFromTileTree();
-    finishToolTileReconcile(podExists);
-    persistTileLayout();
-    persistSelectedBot();
-    return;
-  }
-
-  // Fallback when no chat tile survived (initial boot or last open bot removed):
-  // a chat comes back beside whatever tool tiles are left.
-  state.focusedTileId = "";
-  const fallbackBotId = opts.fallbackBotId || state.selectedBotId || "";
-  let pick = fallbackBotId ? findBot(fallbackBotId) : null;
-  if (pick && (pick.archived || (isTaskBot(pick) && (!findParentBot(pick.id) || findParentBot(pick.id).archived)))) {
-    pick = null;
-  }
-  if (!pick && opts.preferredPodId) {
-    const prefPod = state.pods.find((p) => p.id === opts.preferredPodId);
-    if (prefPod && !isPodLocked(prefPod)) pick = activePodBots(prefPod)[0] || null;
-  }
-  if (!pick && !opts.allowEmptySelection) {
-    const activeBots = state.pods.flatMap((p) => (isPodLocked(p) ? [] : activePodBots(p)));
-    pick =
-      activeBots.find((b) => {
-        const s = botStateOf(b).state || b.state;
-        return s && s !== "sleeping";
-      }) ||
-      activeBots[0] ||
-      null;
-  }
-  if (pick) {
-    const pod = findPodForBot(pick.id);
-    const res = ensureChatTileLeaf(state.tileRoot, pick.id, pod ? pod.id : "");
-    state.tileRoot = res.root;
-    state.focusedTileId = res.chatTileId;
-    state.selectedBotId = pick.id;
-    state.selectedLockedPodId = null;
-  } else {
-    state.selectedBotId = null;
-  }
-  finishToolTileReconcile(podExists);
+  syncFocusedSelectionFromTileTree();
+  if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
+  if (state.narrowTileId && !findTileLeafById(state.tileRoot, state.narrowTileId)) showNarrowChat({ skipRender: true });
   persistTileLayout();
   persistSelectedBot();
 }
@@ -1174,34 +1156,12 @@ function placeLockedPodChatLeaf(podId) {
   return leaf;
 }
 
-// Moves following tool tiles whose Pod is gone to the focused chat's Pod (or
-// removes them when there is none), and drops a stale tool focus.
-function finishToolTileReconcile(podExists) {
-  state.tileRoot = repointFollowingToolLeaves(state.tileRoot, podExists, tileFollowPodId());
-  if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
-  if (state.narrowTileId && !findTileLeafById(state.tileRoot, state.narrowTileId)) showNarrowChat({ skipRender: true });
-}
-
-// The Pod a tool tile with `follow` shows: the focused chat's (also when that
-// Pod is locked and its lock screen is shown), or "" when no chat is focused.
-function tileFollowPodId() {
-  const pod = selectedPod();
-  if (pod) return pod.id;
-  return state.selectedLockedPodId || "";
-}
-
-// The Pod a tool leaf shows now: its own, or the focused chat's when it follows.
+// The Pod a tool leaf shows now: always its own fixed Pod.
 function toolTilePodId(leaf) {
-  if (!leaf) return "";
-  if (leaf.follow) return tileFollowPodId() || leaf.podId || "";
-  return leaf.podId || "";
+  return (leaf && leaf.podId) || "";
 }
 
-// Re-points tool tiles that follow the focused chat (cheap when there are none).
-function syncFollowingToolTiles() {
-  if (!collectTileLeaves(state.tileRoot).some((l) => isToolTileLeaf(l) && l.follow)) return;
-  renderMain({ scroll: "keep", onlyTileId: "\u0000follow" });
-}
+// Responsive layout mode sync.
 
 function syncResponsiveChatTiling() {
   if (currentTileLayoutMode() === state.tileMode) {
@@ -1695,8 +1655,8 @@ function newTileWorkspaceId() {
 
 // Shows workspace `id` in this tab. The tiles going out of sight are
 // unmounted by the render (renderMainTiles disposes every mounted tile not in
-// the tree); what was typed in their chats is kept as drafts first. A new,
-// empty workspace starts with the chat that had the focus.
+// the tree); what was typed in their chats is kept as drafts first. Empty
+// workspaces stay empty and display their workspace desktop.
 function switchTileWorkspace(id) {
   if (!id || id === activeTileWorkspaceId) return false;
   if (!findTileWorkspace(currentTileWorkspaces(), id)) return false;
@@ -1715,15 +1675,21 @@ function switchTileWorkspace(id) {
   state.narrowTileId = "";
   state.tileRoot = null;
   state.focusedTileId = "";
+  state.selectedBotId = null;
+  state.selectedLockedPodId = null;
   loadTileWorkspaceTree(findTileWorkspace(doc, id));
   if (state.pods.length) reconcileTileTreeWithPods();
-  else persistTileLayout();
+  else {
+    persistTileLayout();
+    if (typeof persistSelectedBot === "function") persistSelectedBot();
+  }
   // A recording aimed at a chat that is now out of sight is dropped.
   if (voice.state !== "idle" && voice.target && voice.target.botId && !findTileLeafByBotId(state.tileRoot, voice.target.botId)) {
     finishVoice(false);
   }
   state.mountedBotId = state.selectedBotId || null;
   if (state.selectedBotId) syncBotHash(state.selectedBotId);
+  else if (typeof clearBotHash === "function") clearBotHash();
   pruneUnfocusedAutoTts();
   renderSidebar();
   renderMain({ scroll: "bottom" });
@@ -1740,7 +1706,7 @@ function cycleTileWorkspace(delta) {
   if (id) switchTileWorkspace(id);
 }
 
-// A new workspace, right after the active one, shown at once.
+// A new, initially empty workspace right after the active one, shown at once.
 function addTileWorkspaceTab() {
   const id = newTileWorkspaceId();
   pendingTileWorkspaceIds.add(id);
@@ -1753,6 +1719,11 @@ function addTileWorkspaceTab() {
   if (!switchTileWorkspace(id)) renderHeader();
 }
 
+function activeTileWorkspaceName() {
+  const ws = typeof currentTileWorkspaces === "function" ? findTileWorkspace(currentTileWorkspaces(), activeTileWorkspaceId) : null;
+  return (ws && ws.name) || "Workspace 1";
+}
+
 function renameTileWorkspaceTab(id) {
   const ws = findTileWorkspace(currentTileWorkspaces(), id);
   if (!ws) return;
@@ -1760,6 +1731,9 @@ function renameTileWorkspaceTab(id) {
   if (name === null) return;
   saveTileWorkspaces((doc) => renameTileWorkspace(doc, id, name));
   renderHeader();
+  if (id === activeTileWorkspaceId && !collectTileLeaves(state.tileRoot).length) {
+    renderMain({ scroll: "keep" });
+  }
 }
 
 // Closes a workspace (asking first when it holds more than one tile); the
@@ -1794,19 +1768,14 @@ function closeTileWorkspaceTab(id) {
   deleteClosedTerminalViews(views);
 }
 
-// The Pod a terminal tile of workspace `ws` is on: the one its live
-// controller is bound to (the shown workspace's), else, for a tile that
-// follows the focused chat, that workspace's focused chat's Pod, else its own.
+// The Pod a terminal tile of workspace `ws` is on: its live controller's Pod
+// when `ws` is the active workspace, else its own fixed Pod.
 function terminalPodInWorkspace(ws, leaf) {
   if (ws.id === activeTileWorkspaceId) {
     const ctrl = getTerminalTileCtrl(terminalViewIdForTile(leaf.id));
     return (ctrl && ctrl.podId) || toolTilePodId(leaf);
   }
-  if (!leaf.follow) return leaf.podId || "";
-  const chats = collectChatTileLeaves(ws.tileRoot);
-  const chat = chats.find((l) => l.id === ws.focusedTileId) || chats[0] || null;
-  const pod = chat && chat.botId ? findPodForBot(chat.botId) : null;
-  return (pod && pod.id) || leaf.podId || "";
+  return (leaf && leaf.podId) || "";
 }
 
 // The { podId, view } of each terminal tile of the closed workspace `ws`,
@@ -1919,26 +1888,27 @@ function tileWorkspaceMarkHTML(mark) {
   return unread + dot;
 }
 
-// The workspace tabs in the header row, on wide and tucked layouts (a narrow
-// window has them in the tile switcher's menu: tileWorkspaceMenuHTML). With a
-// single workspace only its ＋ shows.
+// The workspace tabs in the main header row, shown at every viewport width.
+// Even with one workspace its tab and ＋ show (without a close × on the sole
+// workspace, since at least one workspace always stays).
 function renderTileWorkspaceTabs() {
   const doc = currentTileWorkspaces();
   const marks = currentTileWorkspaceMarks(doc);
   drawnTileWorkspaceMarksKey = tileWorkspaceMarksKey(marks);
-  if (state.tileMode === "narrow") return "";
   const add =
     doc.workspaces.length < MAX_TILE_WORKSPACES
       ? `<button type="button" class="tile-ws-add" data-action="tile-ws-add" title="New workspace (Ctrl+Alt+PageUp/PageDown switch)" aria-label="New workspace">＋</button>`
       : "";
-  if (doc.workspaces.length < 2) return `<div class="tile-ws-tabs is-single">${add}</div>`;
+  const canClose = doc.workspaces.length > 1;
   const tabs = doc.workspaces.map((w) => {
     const active = w.id === activeTileWorkspaceId;
     const mark = marks.get(w.id);
     const title = tileWorkspaceTitle(w, mark) + (active ? " · double-click to rename" : "");
-    return `<div class="tile-ws-tab ${active ? "is-active" : ""}" draggable="true" data-ws-id="${escAttr(w.id)}">
-        <button type="button" class="tile-ws-tab-btn" role="tab" aria-selected="${active}" data-action="tile-ws-switch" data-ws-id="${escAttr(w.id)}" title="${escAttr(title)}"><span class="tile-ws-name">${esc(w.name)}</span>${tileWorkspaceMarkHTML(mark)}</button>
-        <button type="button" class="tile-ws-close" data-action="tile-ws-close" data-ws-id="${escAttr(w.id)}" title="Close workspace" aria-label="${escAttr(`Close workspace ${w.name}`)}">×</button>
+    const closeBtn = canClose
+      ? `<button type="button" class="tile-ws-close" data-action="tile-ws-close" data-ws-id="${escAttr(w.id)}" title="Close workspace" aria-label="${escAttr(`Close workspace ${w.name}`)}">×</button>`
+      : "";
+    return `<div class="tile-ws-tab ${active ? "is-active" : ""}${canClose ? "" : " is-only"}" draggable="${canClose ? "true" : "false"}" data-ws-id="${escAttr(w.id)}">
+        <button type="button" class="tile-ws-tab-btn" role="tab" aria-selected="${active}" data-action="tile-ws-switch" data-ws-id="${escAttr(w.id)}" title="${escAttr(title)}"><span class="tile-ws-name">${esc(w.name)}</span>${tileWorkspaceMarkHTML(mark)}</button>${closeBtn}
       </div>`;
   });
   // The tabs keep a readable width and scroll sideways in their strip when
@@ -1947,7 +1917,7 @@ function renderTileWorkspaceTabs() {
   // width (which would scroll it again).
   return `<div class="tile-ws-bar">
       <div class="tile-ws-strip">
-        <div class="tile-ws-tabs" role="tablist" aria-label="Workspaces">${tabs.join("")}</div>
+        <div class="tile-ws-tabs${canClose ? "" : " is-single"}" role="tablist" aria-label="Workspaces">${tabs.join("")}</div>
         <button type="button" class="tile-ws-scroll is-left" data-action="tile-ws-scroll" data-dir="-1" tabindex="-1" title="More workspaces" aria-label="Scroll the workspaces left">‹</button>
         <button type="button" class="tile-ws-scroll is-right" data-action="tile-ws-scroll" data-dir="1" tabindex="-1" title="More workspaces" aria-label="Scroll the workspaces right">›</button>
       </div>
@@ -2012,28 +1982,10 @@ function scrollTileWorkspaceStrip(dir) {
   if (live) live.scrollLeft = tileWsStripScroll.left;
 }
 
-// The workspaces in a narrow window's tile switcher menu (empty otherwise),
-// and whether a hidden one has something waiting (a dot on the menu button).
+// The workspaces in a narrow window's tile switcher menu: always empty now
+// that workspace tabs live permanently in the main header bar.
 function tileWorkspaceMenuHTML() {
-  if (state.tileMode !== "narrow") return { items: "", waiting: false };
-  const doc = currentTileWorkspaces();
-  const marks = currentTileWorkspaceMarks(doc);
-  drawnTileWorkspaceMarksKey = tileWorkspaceMarksKey(marks);
-  const many = doc.workspaces.length > 1;
-  const items = many
-    ? doc.workspaces.map((w) => {
-        const active = w.id === activeTileWorkspaceId;
-        const mark = marks.get(w.id);
-        return `<button type="button" class="pane-dropdown-item tile-ws-item ${active ? "active" : ""}" role="menuitem" data-action="tile-ws-switch" data-ws-id="${escAttr(w.id)}" title="${escAttr(tileWorkspaceTitle(w, mark))}"><span>▦ ${esc(w.name)}</span>${tileWorkspaceMarkHTML(mark)}</button>`;
-      })
-    : [];
-  if (doc.workspaces.length < MAX_TILE_WORKSPACES) items.push(`<button type="button" class="pane-dropdown-item pane-dropdown-add" role="menuitem" data-action="tile-ws-add"><span>＋ New workspace</span></button>`);
-  if (many) {
-    items.push(`<button type="button" class="pane-dropdown-item" role="menuitem" data-action="tile-ws-rename" data-ws-id="${escAttr(activeTileWorkspaceId)}"><span>✎ Rename workspace</span></button>`);
-    items.push(`<button type="button" class="pane-dropdown-item" role="menuitem" data-action="tile-ws-close" data-ws-id="${escAttr(activeTileWorkspaceId)}"><span>× Close workspace</span></button>`);
-  }
-  const waiting = [...marks.values()].some((m) => m.unread > 0 || m.dot);
-  return { items: `<div class="pane-dropdown-sep" role="separator"></div>${items.join("")}`, waiting };
+  return { items: "", waiting: false };
 }
 
 // Dragging a tab onto another moves it before or after that one.
@@ -2078,10 +2030,25 @@ function wireTileWorkspaceTabDrag() {
     if (tab) tab.classList.remove("is-dragging");
     clearMarks();
   });
-  // Double-clicking the active tab renames it.
+  // Double-clicking the active tab renames it; right-clicking (or long-pressing)
+  // any workspace tab opens Rename / Close actions on touch and desktop alike.
   document.addEventListener("dblclick", (e) => {
     const btn = e.target && e.target.closest ? e.target.closest(".tile-ws-tab-btn") : null;
     if (btn && btn.dataset.wsId === activeTileWorkspaceId) renameTileWorkspaceTab(btn.dataset.wsId);
+  });
+  document.addEventListener("contextmenu", (e) => {
+    const tab = tabOf(e);
+    if (!tab || typeof openContextMenu !== "function" || typeof contextMenuItemHTML !== "function") return;
+    const wsId = tab.dataset.wsId || "";
+    const doc = currentTileWorkspaces();
+    if (!findTileWorkspace(doc, wsId)) return;
+    e.preventDefault();
+    const extra = `data-ws-id="${escAttr(wsId)}"`;
+    const items = [
+      contextMenuItemHTML("Rename workspace", "tile-ws-rename", { icon: "✎", extra }),
+      doc.workspaces.length > 1 ? contextMenuItemHTML("Close workspace", "tile-ws-close", { icon: "×", extra }) : "",
+    ].join("");
+    openContextMenu(tab, items, { x: e.clientX, y: e.clientY });
   });
 }
 
@@ -2110,10 +2077,11 @@ function runTileShortcut(action) {
   if (action === "workspace-next") return cycleTileWorkspace(1);
   const shownTool = narrowShownToolLeaf();
   // A focused tool tile counts while it is on screen (tucked away, it is not).
-  const shownIds = new Set(getVisibleTileLeaves().map((l) => l.id));
+  const shownLeaves = getVisibleTileLeaves();
+  const shownIds = new Set(shownLeaves.map((l) => l.id));
   const focusedTool = state.focusedToolTileId && shownIds.has(state.focusedToolTileId) ? state.focusedToolTileId : "";
   if (action === "close-tile") {
-    const id = (shownTool && shownTool.id) || focusedTool || state.focusedTileId;
+    const id = (shownTool && shownTool.id) || focusedTool || state.focusedTileId || (shownLeaves[0] && shownLeaves[0].id) || "";
     if (id) closeTile(id);
     return;
   }
@@ -3122,33 +3090,30 @@ function renderHeader() {
   const vaultReady = Boolean(me && me.has_unlock_factors);
   const fidoMode = state.authMode === "fido";
   const open = Boolean(state.userMenuOpen);
-  // The header carries nothing bound to one bot on desktop: each chat tile's
-  // own title bar has its name, state, Stop and ⋯ menu (renderTileHeadHTML).
-  // Narrow windows and phones show one tile, whose title bar is hidden; there
-  // the header acts for that focused tile (renderNarrowTileHeaderHTML).
-  const narrow = isNarrowWorkspace();
+  // The main header is for workspaces and global chrome only, at every width:
+  // every chat tile and tool tile always renders its own title bar.
   const bot = selectedBot();
-  const pod = bot ? findPodForBot(bot.id) || selectedPod() : selectedPod();
+  const focusedTool = state.focusedToolTileId ? findTileLeafById(state.tileRoot, state.focusedToolTileId) : null;
+  const pod = bot
+    ? findPodForBot(bot.id) || selectedPod()
+    : focusedTool
+      ? (state.pods || []).find((p) => p.id === toolTilePodId(focusedTool)) || null
+      : selectedPod();
   const sseLabel =
     state.sse === "open" ? "Connected" : state.sse === "connecting" ? "Connecting…" : "Disconnected";
   const imgGenOn = Boolean(me && me.image_gen_enabled);
   const imgGenModel = (me && me.image_gen_model) || "gpt-image-1";
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${securityKeySummary(me).status}`;
-  const narrowTile = narrow ? renderNarrowTileHeaderHTML(bot, pod) : { title: "", actions: [] };
-  const titleHtml = narrowTile.title;
   // The tile switcher shows on a collapsed grid whenever there is a tile, so
-  // tool tiles stay reachable with no chat; ＋ Tile needs the focused chat's Pod.
+  // tool tiles stay reachable with no chat; ＋ Tile uses the focused tile's Pod.
   const tileControl = state.tileCollapsed
     ? collectTileLeaves(state.tileRoot).length
-      ? renderTileSwitcher(bot && pod ? pod : null)
+      ? renderTileSwitcher(pod || null)
       : ""
-    : bot && pod
+    : pod
       ? renderAddTileButton(pod)
       : "";
-  const threadActionItems = [tileControl, ...(bot && pod ? narrowTile.actions : [])].filter(Boolean);
-  const threadActionsHtml = threadActionItems.length
-    ? `<div class="header-thread-actions">${threadActionItems.join("")}</div>`
-    : "";
+  const threadActionsHtml = tileControl ? `<div class="header-thread-actions">${tileControl}</div>` : "";
   const errorBadgeHtml =
     errCount > 0
       ? `
@@ -3175,7 +3140,6 @@ function renderHeader() {
     activeSchedCount > 0 ? `${activeSchedCount} active schedule${activeSchedCount === 1 ? "" : "s"}` : "",
   ].filter(Boolean).join(", ");
   $("#header").innerHTML = `
-    ${titleHtml}
     ${renderTileWorkspaceTabs()}
     <div class="header-spacer"></div>
     ${threadActionsHtml}
@@ -3325,7 +3289,7 @@ const HEADER_NAME_FLOOR_CH = 12;
 let headerResizeObserver = null;
 
 function headerNameBelowFloor(h) {
-  const name = typeof h.querySelector === "function" ? h.querySelector(".header-bot-name") : null;
+  const name = typeof h.querySelector === "function" ? h.querySelector(".tile-ws-tab.is-active .tile-ws-name") : null;
   if (!name) return false;
   const cs = typeof getComputedStyle === "function" ? getComputedStyle(name) : null;
   const fontPx = (cs && parseFloat(cs.fontSize)) || 14;
@@ -4633,15 +4597,21 @@ function reportAvatarShader(result) {
 // that was archived or permanently deleted. Reclaims its tile cleanly (lifting
 // its surviving sibling in multi-tile mode, or picking a replacement active bot
 // when it was the sole open pane).
-function deselectArchivedOrRemovedBot(botId, preferredPodId, replacementId) {
+function deselectArchivedOrRemovedBot(botId, _preferredPodId, _replacementId) {
   cancelBotSpeech(botId);
   state.streams.delete(botId);
   state.unreadCountByBot.delete(botId);
   persistUnreadCountByBot();
   syncUnreadDocumentTitle();
+  if (typeof removeBotFromOtherTileWorkspaces === "function") {
+    saveTileWorkspaces((doc) => removeBotFromOtherTileWorkspaces(doc, botId, activeTileWorkspaceId));
+  }
   const inTiles = Boolean(findTileLeafByBotId(state.tileRoot, botId));
   const wasSelected = state.selectedBotId === botId;
-  if (!wasSelected && !inTiles) return;
+  if (!wasSelected && !inTiles) {
+    renderHeader();
+    return;
+  }
 
   if (state.tileRoot) {
     const leaf = findTileLeafByBotId(state.tileRoot, botId);
@@ -4650,18 +4620,10 @@ function deselectArchivedOrRemovedBot(botId, preferredPodId, replacementId) {
       state.tileRoot = removeTileLeafById(state.tileRoot, leaf.id);
     }
   }
-  reconcileTileTreeWithPods({
-    fallbackBotId: replacementId || "",
-    preferredPodId: preferredPodId || "",
-  });
-  state.mountedBotId = null;
-  if (state.selectedBotId) {
-    try {
-      history.replaceState(null, "", "#/bot/" + encodeURIComponent(state.selectedBotId));
-    } catch {
-      /* ignore */
-    }
-  }
+  reconcileTileTreeWithPods();
+  state.mountedBotId = state.selectedBotId || null;
+  if (state.selectedBotId) syncBotHash(state.selectedBotId);
+  else if (typeof clearBotHash === "function") clearBotHash();
   renderSidebar();
   renderHeader();
   renderMain();
@@ -9024,8 +8986,20 @@ function pauseBanner(botArg) {
     </div>`;
 }
 
+function renderWorkspaceDesktopHTML() {
+  const wsName = typeof activeTileWorkspaceName === "function" ? activeTileWorkspaceName() : "Workspace 1";
+  const hasPods = Array.isArray(state.pods) && state.pods.length > 0;
+  const hint = hasPods
+    ? "Select or drag a conversation from the sidebar to open a chat tile, or use a Pod’s >_ button or ⚙ menu to open Terminal, Files, or Preview tiles."
+    : "Create a Pod in the sidebar and add a bot to open conversations and tools in this workspace.";
+  return `<div class="empty workspace-desktop">
+    <div class="workspace-desktop-title">${esc(wsName)}</div>
+    <div class="workspace-desktop-hint">${esc(hint)}</div>
+  </div>`;
+}
+
 function emptyState() {
-  return `<div class="empty"><div class="big">▸_</div><div>Select a bot, or create a Pod and a bot to get started.</div></div>`;
+  return renderWorkspaceDesktopHTML();
 }
 
 // ---- Mounted Chat Tile Registry & Scoped Lookup Helpers ---------------------
@@ -9233,12 +9207,7 @@ function chatMenuButtonHTML(bot, cls) {
 
 function renderTileHeadHTML(leaf, bot, pod) {
   const locked = Boolean(pod && isPodLocked(pod));
-  // × only when there is another chat tile to fall back to (closeTile refuses
-  // the last one: the selected bot always has a chat tile).
-  const canClose = collectTileLeaves(state.tileRoot).filter((l) => !l.kind || l.kind === "chat").length > 1;
-  const closeBtn = canClose
-    ? `<button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>`
-    : "";
+  const closeBtn = `<button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>`;
   if (locked && pod) {
     return `
       <div class="chat-tile-badge locked">
@@ -9282,68 +9251,12 @@ function renderTileHeadHTML(leaf, bot, pod) {
     </div>`;
 }
 
-function lockedPodHeaderTitleHTML(pod) {
-  const name = pod.display_name || pod.slug;
-  return `
-    <div class="header-bot-title" title="${escAttr(`${name}: locked`)}">
-      <span class="header-lock-icon" role="img" aria-label="Locked">${POD_LOCKED_EMOJI}</span>
-      <span class="header-bot-name">${esc(name)}</span>
-    </div>`;
-}
-
-// Narrow windows and phones: the focused tile's title, state, ■ Stop and ⋯ for
-// the page header, standing in for that tile's hidden title bar.
-function renderNarrowTileHeaderHTML(bot, pod) {
-  const locked = Boolean(pod && isPodLocked(pod));
-  if (!bot) {
-    return {
-      title: pod && locked ? lockedPodHeaderTitleHTML(pod) : "",
-      actions: [],
-    };
-  }
-  if (!pod) return { title: "", actions: [] };
-  if (locked) {
-    return {
-      title: lockedPodHeaderTitleHTML(pod),
-      actions: [chatMenuButtonHTML(bot, "header-bot-menu")],
-    };
-  }
-  const s = botStateOf(bot).state || "sleeping";
-  const isTask = isTaskBot(bot);
-  const title = isTask
-    ? `
-    <div class="header-bot-title task" title="${escAttr(chatTitleTooltip(bot))}">
-      ${chatStatusDotHTML(bot, s, "header-status-dot")}
-      <button type="button" class="header-breadcrumb-parent" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr("Open parent bot")}">${esc(botLabel(findParentBot(bot.id)) || bot.parent_bot_id || "Parent")}</button>
-      <span class="header-title-sep" aria-hidden="true">›</span>
-      <span class="header-bot-name">${esc(taskTitle(bot))}</span>
-      ${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}
-    </div>
-    ${renderStatePill(s, bot)}${botToolDotHTML(bot, "header-tool-dot")}`
-    : `
-    <div class="header-bot-title" title="${escAttr(chatTitleTooltip(bot))}">
-      ${chatStatusDotHTML(bot, s, "header-status-dot")}
-      <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
-      <span class="header-title-sep" aria-hidden="true">/</span>
-      <span class="header-bot-name">${esc(botLabel(bot))}</span>
-    </div>
-    ${renderStatePill(s, bot)}${botToolDotHTML(bot, "header-tool-dot")}`;
-  return {
-    title,
-    actions: [
-      contextPieHTML(bot),
-      isBotActive(bot) ? chatStopButtonHTML(bot, "header-stop", `■<span class="header-stop-label"> Stop</span>`) : "",
-      chatMenuButtonHTML(bot, "header-bot-menu"),
-    ],
-  };
-}
-
 function createTileShellEl(leafId) {
   const sec = document.createElement("section");
   sec.className = "chat-tile";
   sec.dataset.tileId = leafId;
   sec.innerHTML = `
-    <div class="chat-tile-head" draggable="true" hidden></div>
+    <div class="chat-tile-head" draggable="true"></div>
     <div class="thread">
       <div class="thread-banner-slot"></div>
       <div class="thread-stage">
@@ -9411,15 +9324,8 @@ function updateTileHeadEl(tileEl, leaf, bot, pod) {
   if (tileEl && tileEl.dataset && tileEl.dataset.toolKind) return; // tool tiles have no thread
   const headEl = tileEl.querySelector(".chat-tile-head");
   if (!headEl) return;
-  // Always shown, even for a single tile, except on narrow windows and phones,
-  // where the page header carries the one visible tile's controls instead.
-  const narrow = isNarrowWorkspace();
-  headEl.hidden = narrow;
-  if (narrow) {
-    headEl.innerHTML = "";
-    delete headEl.dataset.tileDragBotId;
-    return;
-  }
+  // Every tile always renders its own title bar at every viewport width.
+  headEl.hidden = false;
   headEl.innerHTML = renderTileHeadHTML(leaf, bot, pod);
   if (bot && !(pod && isPodLocked(pod))) {
     headEl.dataset.tileDragBotId = bot.id;
@@ -9430,26 +9336,19 @@ function updateTileHeadEl(tileEl, leaf, bot, pod) {
   }
 }
 
-let tileHeadsNarrow = null;
-
 function updateThreadHead(_bot) {
   renderHeader();
-  const narrow = isNarrowWorkspace();
-  if (tileHeadsNarrow !== narrow) {
-    // Crossing the narrow breakpoint shows or hides every visible tile's title bar.
-    tileHeadsNarrow = narrow;
-    for (const leaf of getVisibleTileLeaves()) {
-      const tileEl = getTileElById(leaf.id);
-      if (!tileEl) continue;
-      const { bot, pod } = resolveLeafBotAndPod(leaf);
-      updateTileHeadEl(tileEl, leaf, bot, pod);
-    }
-    return;
-  }
   if (_bot) {
     const leaf = findTileLeafByBotId(state.tileRoot, _bot.id);
     const tileEl = leaf ? getTileElById(leaf.id) : null;
     if (tileEl && leaf) updateTileHeadEl(tileEl, leaf, _bot, findPodForBot(_bot.id));
+    return;
+  }
+  for (const leaf of getVisibleTileLeaves()) {
+    const tileEl = getTileElById(leaf.id);
+    if (!tileEl) continue;
+    const { bot, pod } = resolveLeafBotAndPod(leaf);
+    updateTileHeadEl(tileEl, leaf, bot, pod);
   }
 }
 
@@ -10188,9 +10087,6 @@ function renderToolTileHeadHTML(leaf, pod) {
     const ds = terminalTileDotState(getTerminalTileCtrl(terminalViewIdForTile(leaf.id)));
     dot = `<span class="term-tile-dot ${ds}" role="img" aria-label="${escAttr(TERMINAL_TILE_DOT_LABELS[ds])}" title="${escAttr(TERMINAL_TILE_DOT_LABELS[ds])}"></span>`;
   }
-  const followTitle = leaf.follow
-    ? `Following the focused chat's Pod (${podName}). Click to pin it to this Pod.`
-    : `Pinned to ${podName}. Click to follow the focused chat's Pod instead.`;
   return `
     <div class="chat-tile-badge tool-tile-badge" title="${escAttr(`${kindLabel} · ${podName}`)}">
       <span class="tool-tile-icon" aria-hidden="true">${leaf.kind === "terminal" ? "&gt;_" : leaf.kind === "files" ? "📁" : "🌐"}</span>
@@ -10199,7 +10095,6 @@ function renderToolTileHeadHTML(leaf, pod) {
       <span class="tile-pod-sub">${esc(podName)}</span>
     </div>
     <div class="chat-tile-actions">
-      <button type="button" class="icon-btn chat-tile-follow${leaf.follow ? " is-following" : ""}" data-action="tile-toggle-follow" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(followTitle)}" aria-label="${escAttr(leaf.follow ? "Pin to this Pod" : "Follow the focused chat")}" aria-pressed="${leaf.follow ? "true" : "false"}">${leaf.follow ? "⇄" : "📌"}</button>
       <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}" aria-label="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}">×</button>
     </div>`;
 }
@@ -10404,16 +10299,15 @@ function openPodMenu(trigger, point = null) {
 }
 
 // The Pod's terminal tiles, in the order the >_ button picks them: the tile
-// holding keyboard focus, then tiles pinned to the Pod, then tiles following
-// the focused chat while it is in the Pod (each in tree order).
+// holding keyboard focus when it is one of them, else in tree order.
 function terminalTilesOfPod(podId) {
   const tiles = collectToolTileLeaves(state.tileRoot, "terminal").filter((l) => toolTilePodId(l) === podId);
-  const rank = (l) => (l.id === state.focusedToolTileId ? 0 : l.follow ? 2 : 1);
+  const rank = (l) => (l.id === state.focusedToolTileId ? 0 : 1);
   return tiles.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map((x) => x.l);
 }
 
-// The Pod row's >_ button: focuses the Pod's terminal tile, or adds one beside
-// the focused tile when it has none (Shift+click: always a new one). It never
+// The Pod row's >_ button: focuses the Pod's terminal tile, or adds one to the
+// current workspace when it has none (Shift+click: always a new one). It never
 // starts tmux or the container by itself: the tile's own Start does.
 function focusOrOpenTerminalTileForPod(podId, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
@@ -10421,14 +10315,6 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
   // No button is drawn on a locked Pod's row; a stale click still only asks to unlock.
   if (isPodLocked(pod)) {
     openUnlockPodModal(pod.id);
-    return;
-  }
-  if (!firstChatTileLeaf(state.tileRoot)) {
-    // Tool tiles sit beside a chat: with no chat at all, there is none to add.
-    toast(`Add a bot to “${pod.display_name || pod.slug}” to open its terminal`, "", {
-      actionLabel: "New bot",
-      onAction: () => openBotModal(null, pod.id),
-    });
     return;
   }
   if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
@@ -10440,23 +10326,6 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
   revealToolTile(existing.id);
   const ctrl = getTerminalTileCtrl(terminalViewIdForTile(existing.id));
   if (ctrl && ctrl.term) requestAnimationFrame(() => ctrl.term && ctrl.term.focus());
-}
-
-// The title bar's 📌/⇄ switch: pin a following tile to the Pod it shows now,
-// or let a pinned tile follow the focused chat's Pod.
-function toggleToolTileFollow(tileId) {
-  const leaf = findTileLeafById(state.tileRoot, tileId);
-  if (!isToolTileLeaf(leaf)) return;
-  let next;
-  if (leaf.follow) {
-    next = { ...leaf, podId: toolTilePodId(leaf) || leaf.podId };
-    delete next.follow;
-  } else {
-    next = { ...leaf, follow: true };
-  }
-  state.tileRoot = replaceTileNodeById(state.tileRoot, leaf.id, next);
-  persistTileLayout();
-  renderMain({ scroll: "keep", onlyTileId: leaf.id });
 }
 
 // ---- Files tiles ------------------------------------------------------------
@@ -10834,14 +10703,13 @@ function showPodPreviewHere(viewId, podId) {
 }
 
 // The Pod's Preview tile ("" when it has none): the one showing its preview,
-// else one pinned to it, else one following the focused chat onto it. Tiles
-// out of sight (a narrow window) count too.
+// else the Pod's Preview tile in the tree. Tiles out of sight (a narrow window)
+// count too.
 function previewTileOfPod(podId) {
   const owner = podPreviewOwnerView(podId);
   const leaves = collectToolTileLeaves(state.tileRoot, "preview");
   const leaf =
     (owner && leaves.find((l) => l.id === owner)) ||
-    leaves.find((l) => !l.follow && l.podId === podId) ||
     leaves.find((l) => toolTilePodId(l) === podId) ||
     null;
   return leaf ? leaf.id : "";
@@ -11402,16 +11270,8 @@ function renderMainTiles(opts = {}) {
 
   noteTileLayoutChange(applyTileLayoutMode());
 
-  // Synchronize a single-leaf tileRoot when selectedBotId was set before tileRoot.
   const selBot = selectedBot();
   const selPod = selectedPod();
-  if (selBot && !collectChatTileLeaves(state.tileRoot).length) {
-    // No chat tile yet (none at all, or only tool tiles): the selected bot gets one.
-    const res = ensureChatTileLeaf(state.tileRoot, selBot.id, selPod ? selPod.id : "");
-    state.tileRoot = res.root;
-    state.focusedTileId = res.chatTileId;
-    persistTileLayout();
-  }
 
   // Prune cached DOM elements for leaves that no longer exist in state.tileRoot
   // (note: collapsed off-screen leaves keep their state in tileRoot, while dead
@@ -11428,7 +11288,7 @@ function renderMainTiles(opts = {}) {
       mainEl.innerHTML = `<section class="chat-tile is-single is-focused" data-tile-id="locked-placeholder" data-pod-id="${escAttr(selPod.id)}"><div class="thread"><div class="thread-banner-slot" id="thread-banner-slot"></div><div class="thread-stage"><div class="thread-scroll" id="thread-scroll">${renderLockedThreadScreen(selPod)}</div></div></div><div class="chat-tile-drop-overlay" hidden></div></section>`;
       updateTileBanner(mainEl.querySelector(".chat-tile"), null, selPod);
     } else {
-      mainEl.innerHTML = `<section class="chat-tile is-single is-focused" data-tile-id="empty-placeholder"><div class="thread"><div class="thread-banner-slot" id="thread-banner-slot"></div><div class="thread-stage">${emptyState()}</div></div><div class="chat-tile-drop-overlay" hidden></div></section>`;
+      mainEl.innerHTML = `<section class="chat-tile workspace-desktop-tile is-single is-focused" data-tile-id="empty-placeholder"><div class="thread"><div class="thread-banner-slot" id="thread-banner-slot"></div><div class="thread-stage">${emptyState()}</div></div><div class="chat-tile-drop-overlay" hidden></div></section>`;
       updateTileBanner(mainEl.querySelector(".chat-tile"), null, null);
     }
     renderHeader();
@@ -19896,19 +19756,7 @@ function applyUnlockedPodState(podId, res) {
       resetUnlockedWorkspaceState(podId);
 
       const hadPodTile = collectTileLeaves(state.tileRoot).some((l) => l.podId === podId);
-      const focusedLeaf = findTileLeafById(state.tileRoot, state.focusedTileId);
-      const focusedOtherPod = Boolean(
-        focusedLeaf &&
-          ((focusedLeaf.podId && focusedLeaf.podId !== podId) ||
-            (focusedLeaf.botId &&
-              (() => {
-                const fp = findPodForBot(focusedLeaf.botId);
-                return fp && fp.id !== podId;
-              })()))
-      );
-      const wasViewingLockedPod =
-        state.selectedLockedPodId === podId ||
-        (!selectedBot() && !state.selectedLockedPodId && !focusedOtherPod);
+      const wasViewingLockedPod = state.selectedLockedPodId === podId;
       if (wasViewingLockedPod && !hadPodTile && activePodBots(pNow).length > 0) {
         const savedId = storageGet("ratchet.selectedBotId");
         const pick = (savedId && activePodBots(pNow).find((b) => b.id === savedId)) || activePodBots(pNow)[0];
@@ -19917,7 +19765,7 @@ function applyUnlockedPodState(podId, res) {
         state.focusedTileId = sel.focusedTileId;
         state.focusedToolTileId = ""; // a chat takes focus
       }
-      reconcileTileTreeWithPods({ preferredPodId: podId });
+      reconcileTileTreeWithPods();
       for (const bid of getVisibleTileBotIds()) {
         const bp = findPodForBot(bid);
         if (bp && bp.id === podId) state.threads.delete(bid);
@@ -21250,6 +21098,16 @@ function syncBotHash(botId) {
   }
 }
 
+function clearBotHash() {
+  if (typeof location === "undefined" || typeof history === "undefined") return;
+  if (!(location.hash || "").startsWith("#/bot/")) return;
+  try {
+    history.replaceState(null, "", (location.pathname || "/") + (location.search || ""));
+  } catch {
+    /* some sandboxed/TWA contexts disallow history mutation */
+  }
+}
+
 async function refreshPods() {
   try {
     const data = await api("/api/pods");
@@ -21294,6 +21152,13 @@ async function refreshPods() {
       if (!par || par.archived) deepBot = null;
     }
     if (deepBot) {
+      const hit =
+        !findTileLeafByBotId(state.tileRoot, deepBot.id) && typeof currentTileWorkspaces === "function"
+          ? findTileWorkspaceForBot(currentTileWorkspaces(), deepBot.id, activeTileWorkspaceId)
+          : null;
+      if (hit && typeof switchTileWorkspace === "function") {
+        switchTileWorkspace(hit.workspace.id);
+      }
       const pod = findPodForBot(deepBot.id);
       const sel = selectBotInTileTree(state.tileRoot, state.focusedTileId, deepBot.id, pod ? pod.id : "");
       state.tileRoot = sel.root;
@@ -21306,35 +21171,20 @@ async function refreshPods() {
     }
   }
 
-  const savedId = state.selectedBotId || storageGet("ratchet.selectedBotId") || "";
-  reconcileTileTreeWithPods({
-    fallbackBotId: savedId,
-    allowEmptySelection: deepBotMissing && !collectTileLeaves(state.tileRoot).length,
-  });
+  reconcileTileTreeWithPods();
 
   if (deepBotMissing) {
     const lockedPods = state.pods.filter((p) => isPodLocked(p));
     if (lockedPods.length > 0) {
-      if (!collectTileLeaves(state.tileRoot).length) {
-        state.selectedLockedPodId = lockedPods[0].id;
-      }
       toast("That bot lives in a locked encrypted Pod — unlock it to open it", "warn");
     } else {
       toast("Deep-linked bot not found", "warn");
-      if (!collectTileLeaves(state.tileRoot).length) {
-        reconcileTileTreeWithPods({ fallbackBotId: savedId });
-      }
     }
   }
 
-  if (!collectTileLeaves(state.tileRoot).length) {
+  if (!collectChatTileLeaves(state.tileRoot).length) {
     state.selectedBotId = null;
-    if (
-      state.pods.length > 0 &&
-      (!state.selectedLockedPodId || !state.pods.some((p) => p.id === state.selectedLockedPodId && isPodLocked(p)))
-    ) {
-      state.selectedLockedPodId = state.pods[0].id;
-    }
+    state.selectedLockedPodId = null;
     state.mountedBotId = null;
     persistSelectedBot();
   }
@@ -21856,7 +21706,10 @@ function closeToolTile(leaf) {
     if (pod && !isPodLocked(pod) && isPodEditorOrOwner(pod)) viewToDelete = { podId, view };
   }
   state.tileRoot = res.root;
-  if (state.focusedToolTileId === leaf.id) state.focusedToolTileId = "";
+  if (state.focusedToolTileId === leaf.id) {
+    const remTools = collectToolTileLeaves(state.tileRoot);
+    state.focusedToolTileId = !state.focusedTileId && remTools.length ? remTools[0].id : "";
+  }
   if (state.narrowTileId === leaf.id) showNarrowChat({ skipRender: true });
   disposeMountedTileEl(leaf.id);
   persistTileLayout();
@@ -21918,8 +21771,6 @@ function focusTile(tileId, opts = {}) {
     renderSidebar();
     renderHeader();
     syncWorkspacePane();
-    // Tool tiles that follow the focused chat now show its Pod.
-    syncFollowingToolTiles();
   }
   syncTwaPttArm();
   sendPresence();
@@ -21936,7 +21787,6 @@ function closeTile(tileId) {
     closeToolTile(leaf);
     return;
   }
-  if (collectChatTileLeaves(state.tileRoot).length <= 1) return;
   if (leaf.botId) {
     captureComposerDraft(leaf.botId);
     if (voice.state !== "idle" && voice.target && voice.target.botId === leaf.botId) {
@@ -21949,6 +21799,10 @@ function closeTile(tileId) {
   state.focusedTileId = res.focusedTileId;
   disposeMountedTileEl(tileId);
   syncFocusedSelectionFromTileTree();
+  if (!state.focusedTileId && !state.focusedToolTileId) {
+    const remTools = collectToolTileLeaves(state.tileRoot);
+    if (remTools.length) state.focusedToolTileId = remTools[0].id;
+  }
   state.mountedBotId = state.selectedBotId || null;
   persistTileLayout();
   persistSelectedBot();
@@ -21956,6 +21810,8 @@ function closeTile(tileId) {
     syncBotHash(state.selectedBotId);
     if (!document.hidden) markBotRead(state.selectedBotId);
     ensureSpeechHistoryLoaded(state.selectedBotId);
+  } else if (typeof clearBotHash === "function") {
+    clearBotHash();
   }
   pruneUnfocusedAutoTts();
   renderSidebar();
@@ -21968,27 +21824,33 @@ function closeTile(tileId) {
 function selectBot(botId) {
   if (!botId) return;
   if (state.unreadCountByBot.get(botId) > 0) markBotRead(botId);
-  const bot = findBot(botId);
-  const pod = bot ? findPodForBot(botId) : null;
-  const podId = pod ? pod.id : "";
 
-  const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, botId, podId);
-  if (res.focusedExisting) {
-    state.tileRoot = res.root;
-    if (state.focusedTileId === res.focusedTileId && state.selectedBotId === botId && !state.focusedToolTileId) {
+  // 1. Already open in the active workspace: focus its tile here.
+  const existingHere = findTileLeafByBotId(state.tileRoot, botId);
+  if (existingHere) {
+    if (state.focusedTileId === existingHere.id && state.selectedBotId === botId && !state.focusedToolTileId && !state.narrowTileId) {
       return;
     }
-    // focusTile also takes the focus from a tool tile that had it.
-    focusTile(res.focusedTileId);
+    focusTile(existingHere.id);
     return;
   }
 
-  if (res.prevBotId && res.prevBotId !== botId) {
-    if (voice.state !== "idle" && voice.target && voice.target.botId === res.prevBotId) {
-      finishVoice(false);
+  // 2. Already open in another workspace: switch to that workspace and focus it.
+  if (typeof currentTileWorkspaces === "function" && typeof switchTileWorkspace === "function" && typeof activeTileWorkspaceId === "string") {
+    const hit = findTileWorkspaceForBot(currentTileWorkspaces(), botId, activeTileWorkspaceId);
+    if (hit && switchTileWorkspace(hit.workspace.id)) {
+      const leafNow = findTileLeafByBotId(state.tileRoot, botId);
+      if (leafNow) focusTile(leafNow.id);
+      return;
     }
-    captureComposerDraft(res.prevBotId);
-  } else if (voice.state !== "idle") {
+  }
+
+  // 3. Not open in any workspace: open a new chat tile on the current workspace.
+  const bot = findBot(botId);
+  const pod = bot ? findPodForBot(botId) : null;
+  const podId = pod ? pod.id : "";
+  const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, botId, podId);
+  if (voice.state !== "idle") {
     finishVoice(false);
   }
 
@@ -22007,7 +21869,7 @@ function selectBot(botId) {
   markBotRead(botId);
   pruneUnfocusedAutoTts();
   renderSidebar();
-  renderMain({ onlyTileId: state.focusedTileId, scroll: "bottom" });
+  renderMain({ scroll: "bottom" });
   const thread = getThread(botId);
   if (!thread.loaded) void loadThread(botId, { scroll: "bottom" });
   ensureSpeechHistoryLoaded(botId);
@@ -26516,12 +26378,10 @@ function pathDepth(p) {
 }
 
 // The Pod's Files tiles, in the order a file shown for the Pod picks them: the
-// tile holding keyboard focus when it is one of them, then tiles pinned to the
-// Pod, then tiles following the focused chat while it is in the Pod (each in
-// tree order).
+// tile holding keyboard focus when it is one of them, else in tree order.
 function filesTilesOfPod(podId) {
   const tiles = collectToolTileLeaves(state.tileRoot, "files").filter((l) => toolTilePodId(l) === podId);
-  const rank = (l) => (l.id === state.focusedToolTileId ? 0 : l.follow ? 2 : 1);
+  const rank = (l) => (l.id === state.focusedToolTileId ? 0 : 1);
   return tiles.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map((x) => x.l);
 }
 
@@ -27678,8 +27538,9 @@ function botToolDotHTML(bot, cls = "") {
   return `<button type="button" class="bot-tool-dot ${cls}" data-action="open-bot-tool-dot" data-bot-id="${escAttr(bot.id)}" title="${escAttr(title)}" aria-label="${escAttr(title)}"></button>`;
 }
 
-// A click on the dot: the tile comes into view (added beside the bot's chat
-// tile, else the focused tile, when it is gone), loaded with what was shown.
+// A click on the dot: switches to the bot's workspace if its chat tile is in
+// another workspace, then brings the Pod's tool tile into view (adding it
+// beside the bot's chat tile, else the focused tile, when gone) and loads it.
 function openBotToolDot(botId) {
   const dot = state.botToolDots.get(botId);
   if (!dot) return;
@@ -27693,6 +27554,15 @@ function openBotToolDot(botId) {
     refreshBotToolDot(botId);
     openUnlockPodModal(pod.id);
     return;
+  }
+  if (
+    !findTileLeafByBotId(state.tileRoot, botId) &&
+    typeof currentTileWorkspaces === "function" &&
+    typeof switchTileWorkspace === "function" &&
+    typeof activeTileWorkspaceId === "string"
+  ) {
+    const hit = findTileWorkspaceForBot(currentTileWorkspaces(), botId, activeTileWorkspaceId);
+    if (hit) switchTileWorkspace(hit.workspace.id);
   }
   let tileId = dot.tileId && findTileLeafById(state.tileRoot, dot.tileId) ? dot.tileId : "";
   let applied = Boolean(tileId && dot.applied);
@@ -29674,7 +29544,11 @@ function wireChatTileDragAndFocus() {
     if (voice.state !== "idle" && voice.target && voice.target.botId && !isBotVisibleInTiles(voice.target.botId)) {
       finishVoice(false);
     }
-    persistTileLayout();
+    if (typeof removeBotFromOtherTileWorkspaces === "function" && typeof saveTileWorkspaces === "function") {
+      saveTileWorkspaces((doc) => removeBotFromOtherTileWorkspaces(doc, dragBot.id, activeTileWorkspaceId));
+    } else {
+      persistTileLayout();
+    }
     persistSelectedBot();
     if (state.selectedBotId) syncBotHash(state.selectedBotId);
     if (!document.hidden) {
@@ -34476,9 +34350,6 @@ document.addEventListener("click", (e) => {
     case "add-tool-tile":
       closePaneMenu();
       addToolTileForPod(el.dataset.kind, el.dataset.podId);
-      break;
-    case "tile-toggle-follow":
-      toggleToolTileFollow(el.dataset.tileId);
       break;
     case "webview-reload":
       reloadWebviewTile(el.dataset.tileId);

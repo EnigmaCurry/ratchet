@@ -84,7 +84,7 @@ func TestWebviewTilesVM(t *testing.T) {
 	code := strings.Join([]string{
 		tilesScriptForVM(t),
 		podservicesJS,
-		slice("// The Pod a tool leaf shows now", "// Re-points tool tiles that follow"),
+		slice("// The Pod a tool leaf shows now", "// Responsive layout mode sync."),
 		slice("// What a tool tile is called in its title bar", "function createToolTileShellEl(leaf)"),
 		slice("// A Webview tile's title bar:", "function updateToolTileHeadEl("),
 		slice("// 9c. Pod Preview", "function observeTerminalResize(ctrl)"),
