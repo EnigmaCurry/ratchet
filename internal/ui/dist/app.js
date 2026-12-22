@@ -9634,8 +9634,17 @@ function renderTileHeadHTML(leaf, bot, pod) {
   const active = isBotActive(bot);
   const isTask = isTaskBot(bot);
   const parent = isTask ? findParentBot(bot.id) : null;
+  const taskPill = !isTask
+    ? ""
+    : bot.task_status === "closed"
+      ? taskStatusPillHTML(bot)
+      : bot.task_mode === "one_off"
+        ? `<span class="task-status-pill closed" title="One-off task — closes itself when finished">One-off</span>`
+        : bot.task_mode === "open_ended"
+          ? `<span class="task-status-pill open" title="Open-ended task — stays open until you close it">Open-ended</span>`
+          : "";
   const titleInner = isTask
-    ? `<button type="button" class="tile-parent-name" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr(`Open parent bot (${parent ? botLabel(parent) : "Parent"})`)}">${esc(parent ? botLabel(parent) : "Task")}</button><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}`
+    ? `<button type="button" class="tile-parent-name" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr(`Open parent bot (${parent ? botLabel(parent) : "Parent"})`)}">${esc(parent ? botLabel(parent) : "Task")}</button><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${taskPill}`
     : `<span class="tile-bot-name">${esc(botLabel(bot))}</span>${pod ? `<span class="tile-pod-sub">${esc(pod.display_name || pod.slug)}</span>` : ""}`;
   const stateChip = s !== "sleeping" ? renderStatePill(s, bot) : "";
   return `
@@ -34586,12 +34595,47 @@ function handleBotState(ev) {
   }
 }
 
+// Opens a chat tile beside its parent when a bot starts an open-ended task and
+// the parent's chat tile is in the current workspace. Never switches
+// workspaces, steals keyboard focus, or navigates away in the narrow single-tile
+// layout. Idempotent across SSE replays and multi-tab localStorage hydration.
+function autoOpenTaskTileBesideParent(record, botId, podId) {
+  if (!record || !isTaskBot(record)) return false;
+  if (record.task_origin !== "bot" || record.task_mode !== "open_ended") return false;
+  if (record.task_status === "closed") return false;
+  if (findTileLeafByBotId(state.tileRoot, botId)) return false;
+  if (
+    typeof currentTileWorkspaces === "function" &&
+    typeof findTileWorkspaceForBot === "function" &&
+    findTileWorkspaceForBot(currentTileWorkspaces(), botId, typeof activeTileWorkspaceId === "string" ? activeTileWorkspaceId : "")
+  ) {
+    return false;
+  }
+  const parentId = record.parent_bot_id || "";
+  const parentLeaf = parentId ? findTileLeafByBotId(state.tileRoot, parentId) : null;
+  if (!parentLeaf) return false;
+  if (state.tileCollapsed && state.tileMode !== "tucked") return false;
+  const res = applyTileDrop(state.tileRoot, state.focusedTileId, parentLeaf.id, "right", botId, podId);
+  if (!res.changed) return false;
+  state.tileRoot = res.root;
+  persistTileLayout();
+  renderMain({ scroll: "keep" });
+  if (isBotVisibleInTiles(botId)) {
+    const thread = getThread(botId);
+    if (!thread.loaded && !thread.loading) {
+      void loadThread(botId, { scroll: "bottom" });
+    }
+  }
+  return true;
+}
+
 function handleBotCreated(ev) {
   const payload = ev.payload || {};
   const botId = ev.bot_id || payload.id;
   const podId = ev.pod_id || payload.pod_id;
   if (!botId || !podId) return;
-  if (!upsertBotOrTaskInPods({ ...payload, id: botId, pod_id: podId }, podId)) return;
+  const record = { ...payload, id: botId, pod_id: podId };
+  if (!upsertBotOrTaskInPods(record, podId)) return;
 
   const leaf = findTileLeafByBotId(state.tileRoot, botId);
   if (leaf) {
@@ -34614,6 +34658,8 @@ function handleBotCreated(ev) {
       void loadThread(botId, { scroll: "bottom" });
     }
     sendPresence();
+  } else {
+    autoOpenTaskTileBesideParent(record, botId, podId);
   }
 
   renderSidebar();
@@ -34630,7 +34676,7 @@ function handleBotUpdated(ev) {
   if (isTaskBot(bot)) {
     // Task mutation: only task-identity/lifecycle/live fields change; never
     // overwrite the parent bot's nested roster or the task's frozen context.
-    for (const key of ["task_status", "task_closed_at", "task_result", "task_seq", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
     // task_title / task_description (+ *_manual) are omitted when empty, so a
