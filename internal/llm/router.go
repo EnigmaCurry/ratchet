@@ -560,15 +560,10 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 			if perr != nil {
 				return nil, perr
 			}
-			var blockedLabel string
-			if r.store != nil {
-				if acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, overrideID); aerr == nil && acc != nil {
-					blockedLabel = modelDisplayLabel(acc.Model)
-				}
-			}
+			// Never populate ModelLabel here: the notice is written into the shared
+			// Pod timeline and must not disclose private or disabled granted model names.
 			parentTarget.TaskFallback = &model.TaskModelFallback{
 				ModelRowID: overrideID,
-				ModelLabel: blockedLabel,
 				Cause:      model.TaskFallbackCauseHoldsParentContext,
 				Reason:     "task already holds parent context",
 				Source:     eff.TaskOverlay.OverrideSource,

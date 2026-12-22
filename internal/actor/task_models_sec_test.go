@@ -22,6 +22,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 // TestSec165VisionFallbackCrossEndpointLeak verifies D2:
@@ -450,7 +451,7 @@ func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
 		if m.Role == "tool" && strings.Contains(m.Content, "Refused:") {
 			sawRefusal = true
 		}
-		if m.EventType == model.EventSystemNotice && strings.Contains(m.Content, "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use Model B.") {
+		if m.EventType == model.EventSystemNotice && strings.Contains(m.Content, "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use the configured task model.") {
 			sawHoldsNotice = true
 		}
 	}
@@ -1132,7 +1133,7 @@ func TestSec165R2HoldsParentContextStaysOnParentModel(t *testing.T) {
 
 	// 1. taskTool (holds_parent_context=true) MUST stay on parent's Model A for 2 turns,
 	//    EP-B gets 0 calls, and exact notice appears ONCE!
-	wantNotice := "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use Model B."
+	wantNotice := "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use the configured task model."
 	for turn := 1; turn <= 2; turn++ {
 		beforeA := callsA.Load()
 		if _, err := eng.SendUserMessage(ctx, taskTool.ID, "admin", fmt.Sprintf("followup %d", turn)); err != nil {
@@ -1212,5 +1213,207 @@ func TestSec165R2HoldsParentContextStaysOnParentModel(t *testing.T) {
 	}
 	if n := countNotice(taskTool.ID); n != 2 {
 		t.Fatalf("expected notice to fire once more after share cycle, got %d", n)
+	}
+}
+
+// TestSec165R3HoldsParentContextNoticeLeaksPrivateAndDisabledModelName verifies R3-D1 (BLOCKING):
+// holds_parent_context notices written into the shared Pod timeline must NEVER interpolate
+// an owner's private model name or a disabled granted model's name (nor may budget notices).
+func TestSec165R3HoldsParentContextNoticeLeaksPrivateAndDisabledModelName(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-r3-leak.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+	alice, _ := st.CreateUser(ctx, model.User{ID: "u-alice", Username: "alice", Role: model.UserRoleUser, AllowPrivateLLMEndpoints: true})
+	bob, _ := st.CreateUser(ctx, model.User{ID: "u-bob", Username: "bob", Role: model.UserRoleUser})
+
+	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		return "reply from parent model", nil
+	})
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: alice.ID, Name: "Alice-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: alice.ID, Name: "Alice-B", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: alice.ID, ModelID: "alice-a", DisplayName: "Alice Primary", SupportsTools: true, Enabled: true})
+	mAlicePriv, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: alice.ID, ModelID: "secret-private-wire-42", DisplayName: "Alice-Secret-Private-Model-42", SupportsTools: true, Enabled: true})
+
+	epAdm, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "Admin-EP", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	mAdmDisabled, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epAdm.ID, OwnerUserID: admin.ID, ModelID: "secret-admin-wire-99", DisplayName: "Admin-Secret-Disabled-Model-99", SupportsTools: true, Enabled: true})
+	_, _ = st.GrantLLMModel(ctx, alice.ID, admin.ID, mAdmDisabled.ID)
+	mAdmDisabled.Enabled = false
+	_, _ = st.UpdateLLMModel(ctx, mAdmDisabled)
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: alice.ID, CreatedBy: alice.ID, Slug: "alice-shared"})
+	_ = st.SetPodMember(ctx, pod.ID, bob.ID, model.PodRoleViewer)
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "coder", LLMModelID: mA.ID, TaskLLMModelID: mAlicePriv.ID, TaskShareParentContext: false})
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	const wantGeneric = "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use the configured task model."
+	forbidden := []string{
+		"Alice-Secret-Private-Model-42",
+		"secret-private-wire-42",
+		"Admin-Secret-Disabled-Model-99",
+		"secret-admin-wire-99",
+		"Alice-B",
+		"Admin-EP",
+	}
+
+	// Case 1: Owner's private model on shared Pod must not leak into shared notice.
+	task1, _ := st.CreateTask(ctx, model.Bot{ParentBotID: parent.ID, TaskTitle: "t-priv"})
+	_ = st.SetTaskHoldsParentContext(ctx, task1.ID)
+	if _, err := eng.SendUserMessage(ctx, task1.ID, "alice", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	var notice1 string
+	waitUntil(t, 5*time.Second, "task1 notice written", func() bool {
+		msgs, _ := st.ListMessages(ctx, task1.ID, 0, 20)
+		for _, m := range msgs {
+			if m.Role == "system" && m.EventType == model.EventSystemNotice {
+				notice1 = m.Content
+				return true
+			}
+		}
+		return false
+	})
+	if notice1 != wantGeneric {
+		t.Fatalf("R3-D1 case 1 notice = %q, want %q", notice1, wantGeneric)
+	}
+	for _, secret := range forbidden {
+		if strings.Contains(notice1, secret) {
+			t.Fatalf("R3-D1 case 1 leaked %q in notice: %q", secret, notice1)
+		}
+	}
+
+	// Case 2: Disabled granted model must not leak into notice.
+	task2, _ := st.CreateTask(ctx, model.Bot{ParentBotID: parent.ID, TaskTitle: "t-disabled-grant", LLMModelID: mAdmDisabled.ID})
+	_ = st.SetTaskHoldsParentContext(ctx, task2.ID)
+	if _, err := eng.SendUserMessage(ctx, task2.ID, "alice", "hello2"); err != nil {
+		t.Fatal(err)
+	}
+	var notice2 string
+	waitUntil(t, 5*time.Second, "task2 notice written", func() bool {
+		msgs, _ := st.ListMessages(ctx, task2.ID, 0, 20)
+		for _, m := range msgs {
+			if m.Role == "system" && m.EventType == model.EventSystemNotice {
+				notice2 = m.Content
+				return true
+			}
+		}
+		return false
+	})
+	if notice2 != wantGeneric {
+		t.Fatalf("R3-D1 case 2 notice = %q, want %q", notice2, wantGeneric)
+	}
+	for _, secret := range forbidden {
+		if strings.Contains(notice2, secret) {
+			t.Fatalf("R3-D1 case 2 leaked %q in notice: %q", secret, notice2)
+		}
+	}
+
+	// Case 3: GrantBudgetExceededError notice omits ModelLabel and ModelRowID.
+	budgetNotice := formatGrantBudgetExceededNotice(&model.GrantBudgetExceededError{
+		ModelRowID: mAlicePriv.ID,
+		ModelLabel: "Alice-Secret-Private-Model-42",
+		Reason:     "monthly quota reached",
+	})
+	if strings.Contains(budgetNotice, "Alice-Secret-Private-Model-42") || strings.Contains(budgetNotice, mAlicePriv.ID) {
+		t.Fatalf("budget notice leaked model label or ID: %q", budgetNotice)
+	}
+	if !strings.Contains(budgetNotice, "Model budget exhausted") || !strings.Contains(budgetNotice, "monthly quota reached") {
+		t.Fatalf("budget notice missing expected generic text: %q", budgetNotice)
+	}
+}
+
+// TestSec165R3SendToTaskRefusesClosedCrossEndpointReopen verifies that the parent bot's
+// send_to_task tool cannot auto-reopen a closed pinned cross-endpoint task on an encrypted
+// or share-enabled Pod without explicit Pod owner confirmation.
+func TestSec165R3SendToTaskRefusesClosedCrossEndpointReopen(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-r3-send-to-task.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	v := vault.New()
+	st.SetKeyring(v)
+	owner, _ := st.CreateUser(ctx, model.User{ID: "u-owner", Username: "owner", Role: model.UserRoleAdmin})
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: owner.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:18101/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: owner.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:18102/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: owner.ID, ModelID: "m-a", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: owner.ID, ModelID: "m-b", SupportsTools: true, Enabled: true})
+
+	encPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-enc-stt", Slug: "enc-stt", OwnerUserID: owner.ID, CreatedBy: owner.ID, Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.UnlockPodWithDEK(encPod, make([]byte, 32))
+	parent, err := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "coder", LLMModelID: mB.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.CreateTask(ctx, model.Bot{ParentBotID: parent.ID, TaskTitle: "Pinned Closed", LLMModelID: mA.ID, TaskOrigin: model.TaskOriginUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkTaskReportedToParent(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CloseTask(ctx, task.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(Deps{Cfg: config.Config{MaxBotHops: 4}, Store: st, Sandbox: newFakeSandbox()})
+	tc := &toolCtx{engine: eng, ctx: ctx, pod: encPod, bot: parent}
+	if _, err := eng.toolSendToTask(tc, map[string]any{"task_id": task.ID, "message": "revise"}); err == nil || !strings.Contains(err.Error(), "different endpoint") {
+		t.Fatalf("expected send_to_task to refuse auto-reopening closed cross-endpoint pinned task on encrypted Pod, got err=%v", err)
+	}
+	got, err := st.GetBot(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("expected task to remain closed, got %q", got.TaskStatus)
+	}
+
+	// Unencrypted Pod with share=true also refuses automatic reopen of a closed cross-endpoint pinned task.
+	plainPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-plain-stt", Slug: "plain-stt", OwnerUserID: owner.ID, CreatedBy: owner.ID, Encrypted: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainParent, err := st.CreateBot(ctx, model.Bot{PodID: plainPod.ID, Name: "coder-plain", LLMModelID: mB.ID, TaskShareParentContext: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainTask, err := st.CreateTask(ctx, model.Bot{ParentBotID: plainParent.ID, TaskTitle: "Pinned Closed Share", LLMModelID: mA.ID, TaskOrigin: model.TaskOriginUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.MarkTaskReportedToParent(ctx, plainTask.ID)
+	_, _ = st.CloseTask(ctx, plainTask.ID, "done")
+	tcPlain := &toolCtx{engine: eng, ctx: ctx, pod: plainPod, bot: plainParent}
+	if _, err := eng.toolSendToTask(tcPlain, map[string]any{"task_id": plainTask.ID, "message": "revise"}); err == nil || !strings.Contains(err.Error(), "different endpoint") {
+		t.Fatalf("expected send_to_task to refuse auto-reopening closed cross-endpoint pinned task on share=true Pod, got err=%v", err)
+	}
+	gotPlain, err := st.GetBot(ctx, plainTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPlain.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("expected plainTask to remain closed, got %q", gotPlain.TaskStatus)
 	}
 }

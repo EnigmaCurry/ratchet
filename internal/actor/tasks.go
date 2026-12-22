@@ -968,8 +968,19 @@ func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error
 	if nextHop > e.maxHops() {
 		return "", fmt.Errorf("MAX_BOT_HOPS (%d) reached; cannot send back to task", e.maxHops())
 	}
-	// Reopen a closed task before delivering back to it.
+	// Reopen a closed task before delivering back to it, refusing to silently
+	// activate a cross-endpoint pinned task on an encrypted or share-enabled Pod.
 	if task.TaskStatus == model.TaskStatusClosed {
+		if strings.TrimSpace(task.LLMModelID) != "" {
+			ownerID := strings.TrimSpace(tc.pod.OwnerUserID)
+			if ownerID == "" {
+				ownerID = strings.TrimSpace(tc.pod.CreatedBy)
+			}
+			if (tc.pod.Encrypted || tc.bot.TaskShareParentContext) &&
+				model.AreConfiguredModelsCrossEndpoint(tc.ctx, e.deps.Store, ownerID, tc.bot.LLMModelID, task.LLMModelID) {
+				return "", fmt.Errorf("cannot automatically reopen closed task %q because its pinned model is on a different endpoint from this bot; ask the Pod owner to reopen it explicitly", taskID)
+			}
+		}
 		reopened, rerr := e.reopenTask(tc.ctx, task)
 		if rerr != nil {
 			return "", rerr

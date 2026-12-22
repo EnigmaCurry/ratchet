@@ -407,8 +407,8 @@ func TestRouterHoldsParentContextStaysOnParentModel(t *testing.T) {
 	if got.ModelRowID != mA1.ID || got.TaskFallback == nil {
 		t.Fatalf("expected parent model mA1 with TaskFallback, got %+v", got)
 	}
-	if got.TaskFallback.Cause != model.TaskFallbackCauseHoldsParentContext || got.TaskFallback.ModelLabel != "Model B" {
-		t.Fatalf("TaskFallback = %+v, want cause=%q label=%q", got.TaskFallback, model.TaskFallbackCauseHoldsParentContext, "Model B")
+	if got.TaskFallback.Cause != model.TaskFallbackCauseHoldsParentContext || got.TaskFallback.ModelLabel != "" {
+		t.Fatalf("TaskFallback = %+v, want cause=%q and empty ModelLabel (no leak)", got.TaskFallback, model.TaskFallbackCauseHoldsParentContext)
 	}
 
 	// 2. Same-endpoint task model (mA2 on epA) runs on mA2 even with HoldsParentContext=true and share=false.

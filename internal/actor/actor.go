@@ -399,7 +399,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			var unavail *model.BotModelUnavailableError
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
 				e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", rerr.Error())
-				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**Model budget exhausted**\n\n%s", rerr.Error()))
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(rerr))
 			} else if errors.As(rerr, &unavail) {
 				targetBotID := bot.ID
 				if bot.IsTask() && bot.ParentBotID != "" {
@@ -442,7 +442,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 					e.clearLiveStream(pod.ID, bot.ID)
 					if budgetErr != nil {
 						e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", budgetErr.Error())
-						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**Model budget exhausted**\n\n%s", budgetErr.Error()))
+						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(budgetErr))
 					} else {
 						e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
 						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, overflowNotice)
@@ -688,7 +688,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 			if errors.Is(lerr, model.ErrGrantBudgetExceeded) {
 				e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", lerr.Error())
-				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**Model budget exhausted**\n\n%s", lerr.Error()))
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(lerr))
 				finishTurnEvents(model.MailboxFailed)
 				measureOnEarlyExit()
 				return
@@ -1335,11 +1335,7 @@ func (e *Engine) reconcileTaskFallbackNotice(ctx context.Context, pod model.Pod,
 		}
 		var notice string
 		if target.TaskFallback.Cause == model.TaskFallbackCauseHoldsParentContext {
-			modelLabel := strings.TrimSpace(target.TaskFallback.ModelLabel)
-			if modelLabel == "" {
-				modelLabel = "that model"
-			}
-			notice = fmt.Sprintf("This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use %s.", modelLabel)
+			notice = "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use the configured task model."
 		} else {
 			notice = fmt.Sprintf("Task model unavailable (%s); falling back to parent bot's model.", target.TaskFallback.Reason)
 		}
@@ -1454,6 +1450,14 @@ func (e *Engine) ensureFitsContextWindow(
 		e.recordContextUsage(pod, bot.ID, usage)
 	}
 	return false, fmt.Sprintf("**Context exceeds model window (%d / %d tokens)**\n\nThis conversation exceeds the selected model's prompt budget (%d tokens within a %d-token window) even after attempting compaction. Switch to a model with a larger context window or start a new task.", usage.Tokens, effectiveWindow, budget, effectiveWindow), nil
+}
+
+func formatGrantBudgetExceededNotice(err error) string {
+	var gbe *model.GrantBudgetExceededError
+	if errors.As(err, &gbe) && strings.TrimSpace(gbe.Reason) != "" {
+		return fmt.Sprintf("**Model budget exhausted**\n\nThe selected LLM model's usage budget is exhausted (%s). Check model settings or contact the model owner.", strings.TrimSpace(gbe.Reason))
+	}
+	return "**Model budget exhausted**\n\nThe selected LLM model's usage budget has been exhausted. Check model settings or contact the model owner."
 }
 
 func sanitizeResolveError(err error) string {
