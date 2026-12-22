@@ -99,9 +99,11 @@ func TestEveryWordOfAWriterIsADestination(t *testing.T) {
 		{"tar xf a.tar .git/config && git status", names},
 		{"unzip a.zip .git/config && git status", names},
 		// parts of git without a table
-		{"git-status", "has no list of known options"},
+		{"git-status", "write it as `git status`"},
 		{"/usr/lib/git-core/git-receive-pack x", "has no list of known options"},
-		{"scalar list", "has no list of known options"},
+		{"scalar list", "has no list of known options. "},
+		{"git-lfs pull", "has no list of known options. "},
+		{"git-crypt unlock", "has no list of known options. "},
 	} {
 		if d := judgeIn(t, c.cmd, "", nil, nil); d.Action != ActionAsk || !strings.Contains(d.Reason, c.reason) {
 			t.Errorf("%s %q: %q, want %q", d.Action, c.cmd, d.Reason, c.reason)

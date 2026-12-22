@@ -807,10 +807,32 @@ type writerCommand struct {
 	sure     bool         // every option is in the table
 }
 
+const splittingChars = " \t\n*?[\\"
+
+// severalWords reports whether bash can make no word or more than one of w. In a
+// writing command that moves every word behind it to another place.
+// $HOME, $PWD and the like count as one when their value has nothing to split.
+func (p *astExtractor) severalWords(w parsedWord) bool {
+	several := w.unquoted || w.hasUnquotedExp
+	if several && !w.hasUnquotedGlob {
+		if target, relative, ok := p.fixedPath(w); ok {
+			several = strings.ContainsAny(target, splittingChars)
+			if relative {
+				several = several || p.dirs.unknown || strings.ContainsAny(strings.Join(p.dirs.known, ""), splittingChars)
+			}
+		}
+	}
+	return several || w.hasBrace || w.hasMultiWordParam || w.hasUnquotedGlob
+}
+
 // readWriter reads args by spec. A word with an option that is not in the table
 // makes the reading unsure: then nobody knows which word is the destination.
-func readWriter(args []parsedWord, spec optionAllowSpec) writerCommand {
-	c := writerCommand{values: map[string][]parsedWord{}, seen: map[string]bool{}, sure: true}
+func (p *astExtractor) readWriter(args []parsedWord, spec optionAllowSpec) (c writerCommand) {
+	c = writerCommand{values: map[string][]parsedWord{}, seen: map[string]bool{}, sure: true}
+	args = expandBraceWords(args)
+	for _, w := range args {
+		c.sure = c.sure && !p.severalWords(w)
+	}
 	value := func(opt string, w parsedWord) {
 		c.values[opt] = append(c.values[opt], w)
 		c.all = append(c.all, w)
@@ -825,6 +847,28 @@ func readWriter(args []parsedWord, spec optionAllowSpec) writerCommand {
 		home.tilde = true
 		return []parsedWord{home, w}
 	}
+	defer func() {
+		if c.sure {
+			return
+		}
+		// Any word can be an operand, a value or an option with its value.
+		c.all = nil
+		for _, w := range args {
+			c.all = append(c.all, w)
+			if !startsWithDash(w) {
+				continue
+			}
+			if _, _, eq := strings.Cut(w.text, "="); eq && strings.HasPrefix(w.text, "--") {
+				if at := strings.IndexByte(w.text, '='); fixedText(w.parts[:min(at, len(w.parts))]) {
+					c.all = append(c.all, attached(w, at+1)...)
+				}
+				continue
+			}
+			for k := 1; k < len(w.parts) && k < 10 && w.parts[k-1].Kind == TmplLit && w.parts[k-1].Ch < 0x80; k++ {
+				c.all = append(c.all, attached(w, k)...)
+			}
+		}
+	}()
 	next := func(opt string, i *int) {
 		if *i++; *i < len(args) {
 			value(opt, args[*i])
@@ -856,9 +900,6 @@ func readWriter(args []parsedWord, spec optionAllowSpec) writerCommand {
 				next(name, &i)
 			default:
 				c.sure = false
-				if eq {
-					c.all = append(c.all, attached(w, len(name)+1)...)
-				}
 			}
 			continue
 		}
@@ -880,14 +921,7 @@ func readWriter(args []parsedWord, spec optionAllowSpec) writerCommand {
 				}
 				break
 			}
-			// Not in the table: a value can start at any letter from here on.
 			c.sure = false
-			for k := j; k < len(w.parts) && k < j+8; k++ {
-				if w.parts[k].Kind != TmplLit || w.parts[k].Ch >= 0x80 {
-					break
-				}
-				c.all = append(c.all, attached(w, k)...)
-			}
 			break
 		}
 	}
@@ -928,12 +962,12 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 	}
 	switch prog {
 	case "dd":
-		for _, w := range args {
+		for _, w := range expandBraceWords(args) {
 			if strings.HasPrefix(w.text, "of=") {
 				p.noteWrite(wordTail(w, 3), writesContent)
 			} else if strings.HasPrefix(w.text, "if=") {
 				p.noteNamed(wordTail(w, 3))
-			} else if w.unquoted || w.hasMultiWordParam || w.dynamic && len(w.parts) > 0 && w.parts[0].Kind == TmplStar {
+			} else if p.severalWords(w) || w.dynamic && len(w.parts) > 0 && w.parts[0].Kind == TmplStar {
 				p.noteUnknownWrite()
 			}
 		}
@@ -954,7 +988,7 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 	if spec.legacyFirst && len(args) > 0 && !startsWithDash(args[0]) {
 		args = tarLetters(args, spec)
 	}
-	c := readWriter(args, spec)
+	c := p.readWriter(args, spec)
 	if !c.sure {
 		// Every word can be the destination, and the names in it are not known.
 		things := []copied{{word: staticWord("files"), tree: true, anyName: true}}
@@ -978,7 +1012,13 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 			p.noteWrite(w, writesContent)
 		}
 	case "patch":
-		for _, w := range append(c.get("-o", "--output", "-r", "--reject-file"), c.operands...) {
+		for _, w := range c.get("-o", "--output", "-r", "--reject-file") {
+			p.noteWrite(w, writesContent) // -o is emptied even by --dry-run
+		}
+		if c.has("--dry-run") {
+			return
+		}
+		for _, w := range c.operands {
 			p.noteWrite(w, writesContent)
 		}
 		for _, w := range c.get("-i", "--input") {
@@ -1016,16 +1056,14 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 				p.noteWrite(v, writesContent)
 			}
 		}
-		if creates || unpacks {
+		if unpacks { // the members of -c are only read
 			for _, w := range c.all {
 				p.noteNamed(w)
 			}
-		}
-		if unpacks {
 			p.noteUnpack(c.get("-C", "--directory"))
 		}
 	case "unzip":
-		if !c.has("-l", "-t", "-v") {
+		if !c.has("-l", "-t", "-v", "-p") {
 			for _, w := range c.operands {
 				p.noteNamed(w)
 			}
@@ -1138,7 +1176,7 @@ func (p *astExtractor) noteCopy(prog string, c writerCommand) {
 		}
 	}
 	for opt, values := range c.values {
-		if opt != "-t" && opt != "--target-directory" {
+		if opt != "-t" && opt != "--target-directory" && prog != "rsync" { // rsync's are patterns of names to leave out
 			for _, v := range values {
 				p.noteNamed(v)
 			}

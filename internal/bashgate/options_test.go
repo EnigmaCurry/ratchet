@@ -313,6 +313,7 @@ var probesNotPossible = map[string]string{
 	"--version": "prints and exits before reading the next word",
 	"--help":    "prints and exits before reading the next word",
 	"ssh -V":    "prints and exits before reading the next word",
+	"unzip -p":  "says nothing about an archive it cannot find",
 }
 
 func probeNotPossible(tab optionTable, opt string) bool {

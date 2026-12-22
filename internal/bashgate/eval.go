@@ -863,8 +863,12 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 		return false, false
 	}
 	defer p.leaveNode()
-	if rd.N != nil && !isPlainUnsignedDecimal(rd.N.Value) {
-		p.failOpaque("uses a named file descriptor redirection")
+	// bash takes a number in front of an operator for a descriptor only up to
+	// 2147483647, leading zeros aside; a larger one is an argument. The parser
+	// takes any number. One digit is the same for both. (In front of &> both take
+	// a number for an argument.)
+	if rd.N != nil && !isDigit(rd.N.Value) {
+		p.failOpaque("puts something other than one digit directly in front of a redirection; bash can read it as an argument")
 		return false, false
 	}
 
@@ -928,7 +932,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 			p.failOpaque("quotes the target of a file descriptor redirection")
 			return rd.Op == syntax.DplIn, false
 		}
-		if w.text != "-" && !isPlainUnsignedDecimal(w.text) {
+		if w.text != "-" && !isDigit(w.text) {
 			p.failOpaque(fmt.Sprintf("file descriptor redirection target %q must be a digit or '-'", w.text))
 			return rd.Op == syntax.DplIn, false
 		}
@@ -968,6 +972,8 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 		return false, false
 	}
 }
+
+func isDigit(s string) bool { return len(s) == 1 && s[0] >= '0' && s[0] <= '9' }
 
 func isSensitiveControlPath(raw string) bool {
 	s := strings.TrimSpace(raw)

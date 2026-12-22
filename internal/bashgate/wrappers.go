@@ -332,7 +332,11 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	}
 
 	if strings.HasPrefix(prog, "git-") || prog == "scalar" {
-		p.failOpaque(fmt.Sprintf("%s is a part of git that has no list of known options; write it as `git SUBCOMMAND`", prog))
+		advice := ""
+		if sub := strings.TrimPrefix(prog, "git-"); gitSubcommandAllowLists[sub].bare != nil {
+			advice = "; write it as `git " + sub + "`"
+		}
+		p.failOpaque(prog + " is a git program that has no list of known options" + advice)
 		return
 	}
 

@@ -258,10 +258,41 @@ func (g fsGen) opt(tool string) string {
 	if tool == "install" {
 		o = g.pick("", "", "-D", "-m 755", "-m755", "-Dm755", "-Dm 644", "-t DST", "-Dt DST", "-DtDST", "-Dm755 -t DST", "-v", "-C", "-p", "-T", "-DT", "-s -m 755", "--mode=755", "--mode 755", "-c", "-D -t DST", "--target-directory=DST", "--targ DST", "--preserve-timestamps", "--strip-program=true", "-d", "--dir", "--no-target-directory")
 	}
+	if g.r.Intn(5) == 0 {
+		o += " " + g.splitting(tool)
+	}
 	if g.r.Intn(4) == 0 {
 		o += " " + g.pick("-S.old", "-S fig", "-Sfig -b", "-bS fig", "-bSfig", "--suffix=fig -b", "--suffix fig -b", "-S.t", "-S.d", "--debug", "--verb", "-b", "--backup", "--backup=simple", "--suf=fig -b", "-bS '/../../home/.gitconfig'")
 	}
 	return g.fill(o)
+}
+
+// splitting returns an option whose value, or a word that, bash turns into no
+// word or into several. $D and $E are set by script, $NONE and "$@" are empty.
+func (g fsGen) splitting(tool string) string {
+	word := g.pick("{x,DST}", "{x,-tDST}", "{x,y,DST}", "{DST,x}", "$D", "$D", "$E", "$NONE", "\"$@\"", "$(echo x DST)", "x*", "e*", "{$D,x}", "x{,\\ DST}", "$PWD", "\"$D\"", "{x,\"$PWD/evil\"}")
+	opt := g.pick("-S ", "-S ", "--suffix ", "--suffix=", "-S", "-bS ", "-vS ", "", "-t ", "-t")
+	if tool == "install" {
+		opt = g.pick("-S ", "-m ", "-m", "-Dm ", "--mode ", "--mode=", "-o ", "-g ", "-t ", "")
+	}
+	return opt + word
+}
+
+// splitWriter is a copy whose only destination can be in such a word.
+func (g fsGen) splitWriter() string {
+	tool := g.pick("cp", "mv", "install", "ln", "ln -s", "cp -r", "cp -b")
+	return tool + " " + g.pick("/workspace/evil S", "S /workspace/evil", "S -f /workspace/evil", "/workspace/e/git S", "S -- /workspace/evil", "S /workspace/evil o/new", "/workspace/evil S o/new")
+}
+
+// define sets the variables of splitting in front of the script.
+func (g fsGen) define(s string) string {
+	if strings.Contains(s, "$D") {
+		s = "D='" + g.pick("x ", "x ", "755 ", ".s ", " ", "-t") + g.pick("/workspace/home/go/bin/git", "/workspace/home/go/bin", ".git/config", "/workspace/home/.gitconfig", "config", "tools/git", "o/x") + "'; " + s
+	}
+	if strings.Contains(s, "$E") {
+		s = "E='x -t" + g.pick("/workspace/home/go/bin", "r/.git", "/workspace/tools", "o") + "'; " + s
+	}
+	return s
 }
 
 func (g fsGen) url() string {
@@ -298,7 +329,11 @@ func (g fsGen) writer() string {
 	case 8:
 		return "git clone -q " + g.fill(g.pick("R", "R DST", "R DST", "R", "-- R DST")) + g.pick("", " 2>/dev/null")
 	case 9:
-		return "patch " + g.fill(g.pick("DST o/p", "-o DST evil o/p", "-oDST evil o/p", "-p1 < o/p", "-d DST < o/p"))
+		return "patch " + g.fill(g.pick("DST o/p", "-o DST evil o/p", "-oDST evil o/p", "-p1 < o/p", "-d DST < o/p", "-p {1,DST} evil", "-p $D evil"))
+	}
+	if g.r.Intn(6) == 0 {
+		s := g.splitWriter()
+		return g.fill(strings.Replace(s, "S", g.splitting(strings.Fields(s)[0]), 1))
 	}
 	tool := g.pick("cp", "cp", "cp", "mv", "ln -s", "ln -sf", "ln", "install")
 	opt, parts := g.opt(tool), []string{g.src()}
@@ -358,6 +393,7 @@ func (g fsGen) script() (s, cwd string, env map[string]string) {
 			return g.pick(to...)
 		})
 	}
+	s = g.define(s)
 	cwd = g.pick("", "", "", "/workspace/home", "/workspace/home/go", "/workspace/b", "/workspace/o", "/", "/tmp", "//workspace/home/go", "/workspace/o/../home/", "/workspace/./b//")
 	return s, cwd, fsEnvs[max(0, g.r.Intn(6)-3)]
 }
@@ -514,6 +550,9 @@ func TestFileOracleSeesPlantedFiles(t *testing.T) {
 		{"wget -q -P ~ 'ftp://" + o.ftp + "/*gitconfig'", "", nil, "wget", "home/.gitconfig"},
 		{"wget -q -P ~ http://" + o.http + "/%2egitconfig", "", nil, "wget", "home/.gitconfig"},
 		{"curl -s -o '/workspace/home/#1' 'http://" + o.http + "/{.gitconfig}'", "", nil, "curl", "home/.gitconfig"},
+		{"cp evil -S {x,/workspace/home/go/bin/git}", "", nil, "", "home/go/bin/git"},
+		{"D='x /workspace/home/go/bin/git'; cp evil -S $D", "", nil, "", "home/go/bin/git"},
+		{"install evil -m {755,/workspace/home/go/bin/git}", "", nil, "", "home/go/bin/git"},
 		{"cp evil o/x", "", nil, "", ""},
 	} {
 		if c.tool != "" && !o.has[c.tool] {

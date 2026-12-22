@@ -220,7 +220,9 @@ var differentialFillers = []string{
 // buildDifferentialScript turns random numbers into a script: either a bent
 // base script, a filled frame or a free run of pieces.
 func buildDifferentialScript(next func(n int) int) string {
-	switch next(5) {
+	switch next(6) {
+	case 5:
+		return buildRedirectionScript(next)
 	case 0:
 		f := differentialFrames[next(len(differentialFrames))]
 		s := f[0]
@@ -252,6 +254,31 @@ func buildDifferentialScript(next func(n int) int) string {
 		}
 	}
 	return b.String()
+}
+
+// buildRedirectionScript puts numbers and other short words next to redirection
+// operators, with and without blanks.
+func buildRedirectionScript(next func(n int) int) string {
+	pick := func(s ...string) string { return s[next(len(s))] }
+	number := func() string {
+		return pick("0", "1", "2", "3", "7", "9", "00", "01", "10", "12", "254", "255", "256", "1024", "99999", "2147483646", "2147483647", "2147483648", "4294967296", "4294967297", "1766400000000", "9223372036854775807", "9223372036854775808", "18446744073709551617", "99999999999999999999999", "00000000000000000000001", "0002147483648",
+			"-1", "+1", "1_0", "0x1", "1a", "a1", "'1'", "\"1\"", "\\1", "1''", "''1", "\u0661", "{v}", "{1}", "{v}1", "{1,2}", "{1..2}", "$A1", "\"$A\"1", "$(ok)1", "1-", "-", "~1", "=1", "A=1", "[1]", "1*")
+	}
+	blank := func() string { return pick("", "", "", "", " ", "\t") }
+	s := ""
+	for i, k := 0, 1+next(2); i < k; i++ {
+		s += pick("ok", "ok a", "evil", "evil x", "echo", "cat", "", "A=1 ok", "{ ok a; }", "(ok)")
+		for j, n := 0, 1+next(3); j < n; j++ {
+			op := pick(">", ">", ">>", "<", "<", ">&", ">&", "<&", "&>", "&>>", ">|", "<>", "<<<", ">&-", "<&-")
+			target := ""
+			if !strings.HasSuffix(op, "-") {
+				target = blank() + pick("f", "/dev/null", "/dev/null", "/dev/null", number(), number(), "-", "2-")
+			}
+			s += pick(" ", " ", " ", "") + pick("", number(), number(), number()) + blank() + op + target + pick("", " ", " b", number(), " "+number())
+		}
+		s += pick("; ", "\n", " && ", " | ", " & ")
+	}
+	return s + pick("evil z", "ok", "ok 5", "ok 2147483648")
 }
 
 func installedBash(t testing.TB) string {
@@ -319,6 +346,8 @@ func TestDifferentialSeesKnownDifferences(t *testing.T) {
 	installedBash(t)
 	w := newDiffWorker(t)
 	for _, s := range []string{
+		"evil 2147483648>f",
+		"evil <&-''",
 		"echo \"$\\\n(evil x)\"",
 		"cat <<E\nx\n\\\nE\nevil x",
 		"cat <<E\nx\nE\\\n\nevil x",

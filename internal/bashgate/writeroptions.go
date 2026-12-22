@@ -15,11 +15,14 @@ var writerOptions = map[string]optionAllowSpec{
 		optionRule{"--parents", argNone, "everyday: keep the folders of the source"},
 		optionRule{"-u", argNone, "everyday: copies less"},
 		optionRule{"--update --reflink", argOptional, "everyday: when and how to copy"},
+		optionRule{"--sparse", argRequired, "everyday: how to write empty blocks, takes a word"},
+		optionRule{"--no-clobber", argNone, "everyday: overwrite nothing"},
 		optionRule{"-x --one-file-system", argNone, "everyday: copies less"},
 	)...),
 	"mv": newOptionSpec(append(copyRules(),
 		optionRule{"-u", argNone, "everyday: moves less"},
 		optionRule{"--update", argOptional, "everyday: moves less"},
+		optionRule{"--no-clobber", argNone, "everyday: overwrite nothing"},
 	)...),
 	"ln": newOptionSpec(append(copyRules(),
 		optionRule{"-s --symbolic", argNone, "everyday: symbolic link"},
@@ -67,6 +70,8 @@ var writerOptions = map[string]optionAllowSpec{
 		optionRule{"-q", argNone, "output-only: print less"},
 		optionRule{"-j", argNone, "everyday: drop the folders"},
 		optionRule{"-l -t -v", argNone, "read-only: list or test"},
+		optionRule{"-p", argNone, "output-only: print the contents"},
+		optionRule{"-x", argNone, "everyday: the operands that follow are left out"},
 	),
 }
 
