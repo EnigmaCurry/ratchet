@@ -1,16 +1,61 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
 import {
   STARTER_BASH_APPROVAL_RULES,
   normalizeBashApprovalPolicy,
   validateBashApprovalPolicyDraft,
   reorderRule,
+  matchBashGlob,
+  patternSubsumesAskRule,
+  parseBashApprovalPrompt,
+  parseBashApprovalDecision,
   computeBashApprovalState,
+  formatDecisionBadge,
   formatApprovalExpiry,
   formatWakeSourceBadge,
   renderBashApprovalCardHTML,
   renderPodBashApprovalSectionHTML,
 } from "./bash-approval.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const appJS = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+
+function extractAppFunction(src, fnName) {
+  const sig = `function ${fnName}(`;
+  const start = src.indexOf(sig);
+  assert.notEqual(start, -1, `could not find ${sig} in web/app.js`);
+  const braceStart = src.indexOf("{", start);
+  let depth = 0;
+  let inStr = null;
+  let escaped = false;
+  for (let i = braceStart; i < src.length; i++) {
+    const c = src[i];
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (c === "\\") {
+        escaped = true;
+      } else if (c === inStr) {
+        inStr = null;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      inStr = c;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unterminated function ${fnName}`);
+}
 
 test("normalizeBashApprovalPolicy preserves explicit timeout_hours=0 and defaults nil to 24", () => {
   const def = normalizeBashApprovalPolicy(null);
@@ -139,4 +184,120 @@ test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter pr
   assert.match(openHTML, /Guardrail only, not a security sandbox/);
   assert.equal(formatApprovalExpiry("", 0), "Never expires");
   assert.equal(formatWakeSourceBadge({ human_started: true, sender: "alice", origin: "matrix" }), "user (alice via Matrix)");
+});
+
+test("app.js computeInterviewStepMap handles bash_approval_prompt with tool_call_id alongside secret_prompt (B1 regression)", () => {
+  const fnSrc = extractAppFunction(appJS, "computeInterviewStepMap");
+  const sandbox = {
+    parseInterviewPrompt: (m) => JSON.parse(m.content),
+    parseSecretPrompt: (m) => JSON.parse(m.content),
+    parseUserAlert: (m) => JSON.parse(m.content),
+    parseBashApprovalPrompt,
+    computeBashApprovalState,
+    formatDecisionBadge,
+    extractEventAttr: (s, name) => {
+      const m = new RegExp(`${name}="([^"]+)"`).exec(String(s || ""));
+      return m ? m[1] : "";
+    },
+    unwrapEventContent: (s) => String(s || ""),
+  };
+  vm.runInNewContext(`${fnSrc}; this.computeInterviewStepMap = computeInterviewStepMap;`, sandbox);
+
+  const thread = {
+    loaded: false,
+    messages: [
+      {
+        seq: 1,
+        event_type: "secret_prompt",
+        tool_call_id: "call-sec-1",
+        content: JSON.stringify({ id: "sec-1", name: "API_KEY" }),
+      },
+      {
+        seq: 2,
+        event_type: "secret_response",
+        role: "user",
+        content: `<event type="secret_response" secret_id="sec-1">saved</event>`,
+      },
+      {
+        seq: 3,
+        event_type: "bash_approval_prompt",
+        tool_call_id: "call-ba-1",
+        content: JSON.stringify({
+          id: "apr-1",
+          tool: "bash",
+          command: "rm -rf /workspace/x",
+          cwd: "/workspace",
+          expires_at: "2099-01-01T00:00:00Z",
+        }),
+      },
+    ],
+  };
+
+  // Must not throw ReferenceError: secretId is not defined!
+  const byCallId = sandbox.computeInterviewStepMap(thread, new Set(), new Set());
+  assert.equal(byCallId.get("call-sec-1").status, "answered");
+  assert.equal(byCallId.get("call-sec-1").resultText, "Completed (zero-exposure)");
+  assert.equal(byCallId.get("call-ba-1").status, "awaiting");
+
+  // Once a decision arrives, bash_approval_prompt transitions to answered with badge label.
+  thread.messages.push({
+    seq: 4,
+    event_type: "bash_approval_decision",
+    content: JSON.stringify({ approval_id: "apr-1", verdict: "approved", who: "owner" }),
+  });
+  const byCallId2 = sandbox.computeInterviewStepMap(thread, new Set(), new Set());
+  assert.equal(byCallId2.get("call-ba-1").status, "answered");
+  assert.equal(byCallId2.get("call-ba-1").resultText, "Approved by owner");
+});
+
+test("app.js eventBadge renders clean badges for bash_approval_response (B4 regression)", () => {
+  const fnSrc = extractAppFunction(appJS, "eventBadge");
+  const sandbox = { esc: (s) => String(s || "") };
+  vm.runInNewContext(`${fnSrc}; this.eventBadge = eventBadge;`, sandbox);
+
+  const ok = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: "Approved command (apr-1): exit_code: 0" }, {});
+  assert.match(ok.badge, /Approved command output/);
+  assert.doesNotMatch(ok.badge, />owner</);
+
+  const denied = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: "Command approval (apr-1) was refused by owner" }, {});
+  assert.match(denied.badge, /Approval refused/);
+
+  const exp = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "system:timeout", content: "Command approval (apr-1) timed out, not approved" }, {});
+  assert.match(exp.badge, /Approval timed out/);
+});
+
+test("patternSubsumesAskRule detects allow patterns that disable the triggering ask rule (B3)", () => {
+  assert.equal(matchBashGlob("rm -rf *", "rm -rf /workspace/x"), true);
+  assert.equal(patternSubsumesAskRule("rm -rf *", "rm -rf *"), true);
+  assert.equal(patternSubsumesAskRule("rm *", "rm -*r*"), true);
+  assert.equal(patternSubsumesAskRule("git push *", "git push *--force*"), true);
+  assert.equal(patternSubsumesAskRule("kubectl *", "kubectl delete*"), true);
+  assert.equal(patternSubsumesAskRule("*", "curl *"), true);
+
+  // Scoped or exact literal patterns do NOT subsume the ask rule.
+  assert.equal(patternSubsumesAskRule("git push --force origin main", "git push *--force*"), false);
+  assert.equal(patternSubsumesAskRule("rm -rf /workspace/build", "rm -*r*"), false);
+  assert.equal(patternSubsumesAskRule("kubectl delete pod web-*", "kubectl delete*"), false);
+
+  // Card renders warning and "Confirm & always allow" when draft.subsumeWarning is set.
+  const warnHTML = renderBashApprovalCardHTML(
+    {
+      id: "apr-warn",
+      tool: "bash",
+      command: "curl https://example.com",
+      cwd: "/workspace",
+      mode: "rules",
+      can_always_allow: true,
+      matched_rule_pattern: "curl *",
+      suggested_allow_pattern: "curl https://example.com",
+    },
+    {
+      botId: "b1",
+      active: true,
+      isOwner: true,
+      draft: { allowPattern: "curl *", subsumeWarning: 'Warning: "curl *" subsumes "curl *".' },
+    }
+  );
+  assert.match(warnHTML, /bash-approval-subsume-warn/);
+  assert.match(warnHTML, /Confirm &amp; always allow/);
 });

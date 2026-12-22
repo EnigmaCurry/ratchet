@@ -8035,13 +8035,15 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   gap: 12px;
   flex-wrap: wrap;
 }
-.bash-approval-cmd {
+.bash-approval-cmd,
+.bash-approval-card .code-block pre {
   margin: 0;
   padding: 10px 12px;
   border-radius: 6px;
   background: var(--bg-0);
   border: 1px solid var(--border);
-  overflow-x: auto;
+  max-height: 240px;
+  overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 12.5px;
@@ -8067,8 +8069,17 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .bash-approval-error {
   color: var(--danger, #f87171);
 }
+.bash-approval-subsume-warn {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--warn, #fbbf24);
+}
 .bash-approval-audit {
   display: flex;
+  flex-direction: row;
+  justify-content: flex-start;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
@@ -8155,9 +8166,30 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 }
 @media (max-width: 600px) {
   .pod-ba-rule-row {
-    grid-template-columns: 76px 1fr auto auto auto;
+    grid-template-columns: 72px minmax(0, 1fr) auto auto auto;
+  }
+  .pod-ba-rule-row .pod-ba-action {
+    grid-row: 1;
+    grid-column: 1;
+  }
+  .pod-ba-rule-row .pod-ba-pattern {
+    grid-row: 1;
+    grid-column: 2;
+  }
+  .pod-ba-rule-row .pod-ba-move-up {
+    grid-row: 1;
+    grid-column: 3;
+  }
+  .pod-ba-rule-row .pod-ba-move-down {
+    grid-row: 1;
+    grid-column: 4;
+  }
+  .pod-ba-rule-row .pod-ba-remove {
+    grid-row: 1;
+    grid-column: 5;
   }
   .pod-ba-rule-row .pod-ba-comment {
+    grid-row: 2;
     grid-column: 1 / -1;
   }
 }

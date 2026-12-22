@@ -5,6 +5,7 @@ import {
   canonicalizeBashApprovalPolicyForDiff,
   validateBashApprovalPolicyDraft,
   reorderRule,
+  patternSubsumesAskRule,
   bashApprovalModeMeta,
   parseBashApprovalPrompt,
   parseBashApprovalDecision,
@@ -9269,6 +9270,19 @@ function eventBadge(m, pod) {
     const declined = /declined/i.test(m.content || "");
     return { cls: "secret-response", badge: `<span class="event-badge secret">${declined ? "🔐 Secret declined" : "🔐 Secret saved"}</span>` };
   }
+  if (ev === "bash_approval_response") {
+    const txt = String(m.content || "");
+    if (/timed out, not approved/i.test(txt)) {
+      return { cls: "system", badge: `<span class="event-badge system">🛡 Approval timed out</span>` };
+    }
+    if (/was refused by/i.test(txt)) {
+      return { cls: "error", badge: `<span class="event-badge error">🛡 Approval refused</span>` };
+    }
+    if (/was interrupted by a Ratchet daemon restart/i.test(txt)) {
+      return { cls: "system", badge: `<span class="event-badge system">🛡 Command interrupted</span>` };
+    }
+    return { cls: "system", badge: `<span class="event-badge system">🛡 Approved command output</span>` };
+  }
   return { cls: "system", badge: `<span class="event-badge system">${esc(m.sender || m.event_type || "")}</span>` };
 }
 
@@ -10065,6 +10079,7 @@ function computeInterviewStepMap(thread, activeIds, activeSecretIds) {
         resultText: awaiting ? "" : "Completed (zero-exposure)",
       };
       byCallId.set(m.tool_call_id, rec);
+      if (secretId) bySecretId.set(secretId, rec);
     } else if (m.event_type === "bash_approval_prompt" && m.tool_call_id && typeof parseBashApprovalPrompt === "function") {
       const p = parseBashApprovalPrompt(m);
       const aprId = p ? p.id : "";
@@ -10075,7 +10090,6 @@ function computeInterviewStepMap(thread, activeIds, activeSecretIds) {
         status: awaiting ? "awaiting" : "answered",
         resultText: awaiting ? "" : dec && typeof formatDecisionBadge === "function" ? formatDecisionBadge(dec).label : "Resolved",
       });
-      if (secretId) bySecretId.set(secretId, rec);
     } else if (m.event_type === "user_alert" && m.tool_call_id) {
       const alert = parseUserAlert(m);
       byCallId.set(m.tool_call_id, {
@@ -12186,7 +12200,7 @@ function reconcileTileTimeline(scrollEl, bot, thread, pod, opts = {}) {
         const active = Boolean(p && baState.activeIds.has(p.id));
         const dec = p ? baState.decisionsById.get(p.id) : null;
         const d = active && p && state.bashApprovalDrafts ? state.bashApprovalDrafts.get(p.id) : null;
-        extraSig = `ba:${p ? p.id : ""}:${active ? 1 : 0}:${dec ? dec.verdict : ""}:${d ? `${d.submitting ? 1 : 0}:${d.error || ""}` : ""}`;
+        extraSig = `ba:${p ? p.id : ""}:${active ? 1 : 0}:${dec ? dec.verdict : ""}:${d ? `${d.submitting ? 1 : 0}:${d.error || ""}:${d.subsumeWarning || ""}` : ""}`;
       } else if (m.event_type === "task_event") {
         const p = parseTaskEventPayload(m);
         const t = p.task_id ? findBot(p.task_id) : null;
@@ -21117,8 +21131,22 @@ function movePodBashApprovalRuleRow(btnEl, delta, root = $("#modal-root")) {
   if (!row) return;
   const idx = parseInt(row.dataset.baRuleRow || "-1", 10);
   const draft = collectPodBashApprovalDraftFromDOM(root);
+  const targetIdx = idx + delta;
+  if (idx < 0 || idx >= draft.rules.length || targetIdx < 0 || targetIdx >= draft.rules.length) return;
   const next = reorderRule(draft.rules, idx, delta);
   renderPodBashApprovalRulesIntoDOM(root, next);
+  const movedRow = root.querySelector(`#pod-ba-rules-list .pod-ba-rule-row[data-ba-rule-row="${targetIdx}"]`);
+  if (movedRow) {
+    const preferredSel = delta < 0 ? ".pod-ba-move-up" : ".pod-ba-move-down";
+    const fallbackSel = delta < 0 ? ".pod-ba-move-down" : ".pod-ba-move-up";
+    let focusTarget = movedRow.querySelector(preferredSel);
+    if (!focusTarget || focusTarget.disabled) {
+      focusTarget = movedRow.querySelector(fallbackSel) || movedRow.querySelector(".pod-ba-pattern");
+    }
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      focusTarget.focus();
+    }
+  }
 }
 
 function loadPodBashApprovalPreset(root = $("#modal-root")) {
@@ -21184,12 +21212,34 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
 async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAllow, cmdHash) {
   if (!botId || !approvalId) return;
   const card = document.querySelector(`[data-approval-card="${CSS.escape(approvalId)}"]`);
+  const actionsEl = card ? card.querySelector(".bash-approval-actions") : null;
   const denyInp = card ? card.querySelector(`[data-approval-deny-input="${CSS.escape(approvalId)}"]`) : null;
   const patInp = card ? card.querySelector(`[data-approval-pattern-input="${CSS.escape(approvalId)}"]`) : null;
   const denyReason = denyInp ? denyInp.value.trim() : "";
   const allowPattern = patInp ? patInp.value.trim() : "";
   if (alwaysAllow && !allowPattern) {
     state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: false, error: "Allow pattern cannot be empty." });
+    renderBotTimelineEverywhere(botId);
+    return;
+  }
+  const prevDraft = state.bashApprovalDrafts.get(approvalId) || {};
+  const matchedRulePattern = actionsEl && actionsEl.dataset ? String(actionsEl.dataset.matchedRulePattern || "").trim() : "";
+  if (
+    alwaysAllow &&
+    matchedRulePattern &&
+    !(patInp && patInp.readOnly) &&
+    typeof patternSubsumesAskRule === "function" &&
+    patternSubsumesAskRule(allowPattern, matchedRulePattern) &&
+    prevDraft.confirmedSubsumePattern !== allowPattern
+  ) {
+    state.bashApprovalDrafts.set(approvalId, {
+      denyReason,
+      allowPattern,
+      submitting: false,
+      error: "",
+      subsumeWarning: `Warning: "${allowPattern}" subsumes the triggering Ask rule "${matchedRulePattern}" and would disable it. Click "Confirm & always allow" to proceed anyway.`,
+      confirmedSubsumePattern: allowPattern,
+    });
     renderBotTimelineEverywhere(botId);
     return;
   }
@@ -21216,6 +21266,24 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     }
     toast(decision === "approve" ? (alwaysAllow ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
   } catch (err) {
+    const status = err && typeof err.status === "number" ? err.status : 0;
+    if (status === 409 || status === 404) {
+      // Stale card (already decided, expired, cancelled, or task/bot closed):
+      // immediately disable the card and refresh authoritative thread + Pod counts.
+      state.bashApprovalDrafts.delete(approvalId);
+      const thread = state.threads.get(botId);
+      if (thread) {
+        if (Array.isArray(thread.pendingApprovals)) {
+          thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== approvalId);
+        }
+        if (thread.sseApprovalIds) thread.sseApprovalIds.delete(approvalId);
+      }
+      renderBotTimelineEverywhere(botId);
+      toast(err.message || "Approval is no longer pending.", "error");
+      if (typeof loadThread === "function") void loadThread(botId);
+      if (typeof refreshPods === "function") void refreshPods();
+      return;
+    }
     state.bashApprovalDrafts.set(approvalId, {
       denyReason,
       allowPattern,
@@ -21245,6 +21313,12 @@ function handlePodUpdated(ev) {
     if (updated.bash_approval_policy !== undefined) cur.bash_approval_policy = updated.bash_approval_policy;
     if (updated.egress_policy !== undefined) cur.egress_policy = updated.egress_policy;
     if (updated.display_name !== undefined) cur.display_name = updated.display_name;
+    if (updated.pending_approval_count !== undefined) {
+      cur.pending_approval_count = Math.max(0, Number(updated.pending_approval_count) || 0);
+      if (cur.pending_approval_count === 0 && cur._seenPendingApprovalIds) {
+        cur._seenPendingApprovalIds.clear();
+      }
+    }
     renderSidebar();
   }
 }
@@ -26611,6 +26685,9 @@ async function purgePodHistoryClientState(id, opts = {}) {
   if (typeof cancelPodSpeech === "function") cancelPodSpeech(id);
   if (typeof purgeSpeechHistoryForPod === "function") purgeSpeechHistoryForPod(id);
   if (typeof forgetPodUnread === "function") forgetPodUnread(pod);
+  pod.pending_approval_count = 0;
+  if (pod._seenPendingApprovalIds) pod._seenPendingApprovalIds.clear();
+  if (pod._seenResolvedApprovalIds) pod._seenResolvedApprovalIds.clear();
 
   // Drop every cached transcript/stream/context/attachment entry for the Pod's
   // bots and child tasks, and settle each to a clean sleeping state.
@@ -40162,11 +40239,18 @@ function handleMessageCreated(ev) {
       if (!thread.sseApprovalIds) thread.sseApprovalIds = new Set();
       thread.sseApprovalIds.add(p.id);
       if (!Array.isArray(thread.pendingApprovals)) thread.pendingApprovals = [];
-      if (!thread.pendingApprovals.some((x) => x && x.id === p.id)) thread.pendingApprovals.push(p);
+      const alreadyInThread = thread.pendingApprovals.some((x) => x && x.id === p.id);
+      if (!alreadyInThread) thread.pendingApprovals.push(p);
       const podObj = state.pods.find((x) => x.id === ev.pod_id) || findPodForBot(botId);
       if (podObj) {
-        podObj.pending_approval_count = (Number(podObj.pending_approval_count) || 0) + 1;
-        renderSidebar();
+        if (!podObj._seenPendingApprovalIds) podObj._seenPendingApprovalIds = new Set();
+        const alreadyCounted = alreadyInThread || podObj._seenPendingApprovalIds.has(p.id);
+        podObj._seenPendingApprovalIds.add(p.id);
+        if (podObj._seenResolvedApprovalIds) podObj._seenResolvedApprovalIds.delete(p.id);
+        if (!alreadyCounted) {
+          podObj.pending_approval_count = (Number(podObj.pending_approval_count) || 0) + 1;
+          renderSidebar();
+        }
       }
     }
   }
@@ -40177,10 +40261,17 @@ function handleMessageCreated(ev) {
       if (Array.isArray(thread.pendingApprovals)) {
         thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
       }
+      if (thread.sseApprovalIds) thread.sseApprovalIds.delete(d.approval_id);
       const podObj = state.pods.find((x) => x.id === ev.pod_id) || findPodForBot(botId);
-      if (podObj && (Number(podObj.pending_approval_count) || 0) > 0) {
-        podObj.pending_approval_count = Math.max(0, Number(podObj.pending_approval_count) - 1);
-        renderSidebar();
+      if (podObj) {
+        if (!podObj._seenResolvedApprovalIds) podObj._seenResolvedApprovalIds = new Set();
+        const alreadyResolved = podObj._seenResolvedApprovalIds.has(d.approval_id);
+        podObj._seenResolvedApprovalIds.add(d.approval_id);
+        if (podObj._seenPendingApprovalIds) podObj._seenPendingApprovalIds.delete(d.approval_id);
+        if (!alreadyResolved && (Number(podObj.pending_approval_count) || 0) > 0) {
+          podObj.pending_approval_count = Math.max(0, Number(podObj.pending_approval_count) - 1);
+          renderSidebar();
+        }
       }
       resumeBotFromWaitingInput(botId);
     }
@@ -42437,6 +42528,29 @@ document.addEventListener("change", (e) => {
 
 // Delegated gallery zoom slider (live CSS var update — zero image flicker).
 document.addEventListener("input", (e) => {
+  const patInp = e.target && e.target.closest ? e.target.closest("[data-approval-pattern-input]") : null;
+  if (patInp) {
+    const aid = patInp.dataset.approvalPatternInput;
+    const prev = aid ? state.bashApprovalDrafts.get(aid) : null;
+    if (prev && (prev.subsumeWarning || prev.confirmedSubsumePattern)) {
+      state.bashApprovalDrafts.set(aid, {
+        ...prev,
+        allowPattern: patInp.value,
+        subsumeWarning: "",
+        confirmedSubsumePattern: "",
+      });
+      const actions = patInp.closest(".bash-approval-actions");
+      const warnEl = actions ? actions.querySelector(".bash-approval-subsume-warn") : null;
+      if (warnEl) warnEl.remove();
+      const btn = actions ? actions.querySelector('[data-action="bash-approval-always-allow"]') : null;
+      if (btn) {
+        btn.textContent = "Approve & always allow";
+        btn.classList.remove("danger");
+        btn.classList.add("ghost");
+      }
+    }
+    return;
+  }
   const slider = e.target.closest(".ws-gallery-zoom-slider");
   if (!slider) return;
   const ws = filesViewForEl(slider);

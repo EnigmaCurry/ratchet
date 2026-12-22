@@ -127,6 +127,118 @@ export function reorderRule(rules, idx, delta) {
   return list;
 }
 
+// Linear-time glob matcher matching internal/bashgate.MatchGlob semantics
+// (* crosses / and whitespace, ? matches any single rune, [...] char classes, \ escapes).
+export function matchBashGlob(pattern, text) {
+  const p = Array.from(String(pattern || ""));
+  const s = Array.from(String(text || ""));
+  const n = s.length;
+  let dp = new Uint8Array(n + 1);
+  dp[0] = 1;
+  let i = 0;
+  while (i < p.length) {
+    const next = new Uint8Array(n + 1);
+    const ch = p[i];
+    if (ch === "*") {
+      while (i + 1 < p.length && p[i + 1] === "*") i++;
+      let seen = false;
+      for (let j = 0; j <= n; j++) {
+        if (dp[j]) seen = true;
+        if (seen) next[j] = 1;
+      }
+      dp = next;
+      i++;
+      continue;
+    }
+    if (ch === "?") {
+      for (let j = 0; j < n; j++) {
+        if (dp[j]) next[j + 1] = 1;
+      }
+      dp = next;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      let end = i + 1;
+      if (end < p.length && (p[end] === "!" || p[end] === "^")) end++;
+      if (end < p.length && p[end] === "]") end++;
+      while (end < p.length && p[end] !== "]") end++;
+      if (end < p.length && p[end] === "]") {
+        let neg = false;
+        let k = i + 1;
+        if (k < end && (p[k] === "!" || p[k] === "^")) {
+          neg = true;
+          k++;
+        }
+        const matchChar = (c) => {
+          let hit = false;
+          for (let m = k; m < end; m++) {
+            if (m + 2 < end && p[m + 1] === "-") {
+              if (c >= p[m] && c <= p[m + 2]) hit = true;
+              m += 2;
+            } else if (c === p[m]) {
+              hit = true;
+            }
+          }
+          return neg ? !hit : hit;
+        };
+        for (let j = 0; j < n; j++) {
+          if (dp[j] && matchChar(s[j])) next[j + 1] = 1;
+        }
+        dp = next;
+        i = end + 1;
+        continue;
+      }
+    }
+    let lit = ch;
+    if (ch === "\\" && i + 1 < p.length) {
+      i++;
+      lit = p[i];
+    }
+    for (let j = 0; j < n; j++) {
+      if (dp[j] && s[j] === lit) next[j + 1] = 1;
+    }
+    dp = next;
+    i++;
+  }
+  return dp[n] === 1;
+}
+
+// patternSubsumesAskRule reports whether inserting an Allow rule with
+// allowPattern above askPattern would match askPattern's own pattern class
+// (effectively disabling the ask rule that triggered the approval card).
+export function patternSubsumesAskRule(allowPattern, askPattern) {
+  const allow = String(allowPattern || "").trim();
+  const ask = String(askPattern || "").trim();
+  if (!allow || !ask) return false;
+  if (allow === ask || allow === "*" || allow === "**") return true;
+  if (matchBashGlob(allow, ask)) return true;
+
+  // Instantiate ask's unescaped wildcards with two distinct probe strings to
+  // detect broader allow patterns such as `git push *` over `git push *--force*`.
+  const instantiate = (starRep, qRep) => {
+    let out = "";
+    for (let i = 0; i < ask.length; i++) {
+      const c = ask[i];
+      if (c === "\\" && i + 1 < ask.length) {
+        out += ask[i + 1];
+        i++;
+      } else if (c === "*") {
+        out += starRep;
+      } else if (c === "?") {
+        out += qRep;
+      } else {
+        out += c;
+      }
+    }
+    return out;
+  };
+  const s1 = instantiate("__arg__", "x");
+  const s2 = instantiate("__a__ __b__", "y");
+  const s3 = instantiate("", "z");
+  return matchBashGlob(allow, s1) && matchBashGlob(allow, s2) && matchBashGlob(allow, s3);
+}
+
 export function bashApprovalModeMeta(mode) {
   switch (String(mode || "off").trim().toLowerCase()) {
     case "rules":
@@ -344,7 +456,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
           : "";
 
       actionsHTML = `
-        <div class="bash-approval-actions" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}">
+        <div class="bash-approval-actions" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" data-matched-rule-pattern="${escAttr(prompt.matched_rule_pattern || "")}">
           <div class="bash-approval-primary-row">
             <button type="button" class="btn primary small" data-action="bash-approval-approve" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>${busy ? "Working…" : "Approve"}</button>
             <input type="text" class="bash-approval-deny-input" data-approval-deny-input="${escAttr(prompt.id)}" value="${escAttr(denyReason)}" placeholder="Optional deny reason…" maxlength="500" ${busy ? "disabled" : ""}>
@@ -355,9 +467,10 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
               ? `<div class="bash-approval-always-row">
                   <label class="small muted" for="ba-pat-${escAttr(prompt.id)}">${exactOnly ? "Exact allow pattern:" : "Allow pattern:"}</label>
                   <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${exactOnly ? "readonly" : ""} ${busy ? "disabled" : ""}>
-                  <button type="button" class="btn ghost small" data-action="bash-approval-always-allow" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>Approve &amp; always allow</button>
+                  <button type="button" class="btn ${draft.subsumeWarning ? "danger" : "ghost"} small" data-action="bash-approval-always-allow" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>${draft.subsumeWarning ? "Confirm &amp; always allow" : "Approve &amp; always allow"}</button>
                 </div>
-                ${exactOnly ? `<div class="bash-approval-hint muted small">Matched a destructive rule: exact-match pattern only.</div>` : ""}`
+                ${exactOnly ? `<div class="bash-approval-hint muted small">Matched a destructive rule: exact-match pattern only.</div>` : ""}
+                ${draft.subsumeWarning ? `<div class="bash-approval-subsume-warn small">${esc(draft.subsumeWarning)}</div>` : ""}`
               : alwaysAllowDisabledNote
           }
           ${draft.error ? `<div class="bash-approval-error small">${esc(draft.error)}</div>` : ""}
