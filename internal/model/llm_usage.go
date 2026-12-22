@@ -111,3 +111,89 @@ type LLMUsageRollupResult struct {
 	RawRowsRolled int64
 	DaysProcessed int
 }
+
+// AccountLLMUsageModelView is one read-time-resolved per-model row returned by
+// GET /api/account/llm/usage and `ratchet llm usage`. It never exposes grantor
+// endpoint URLs, headers, keys, or owner user IDs.
+type AccountLLMUsageModelView struct {
+	LLMModelID  string `json:"llm_model_id"`
+	ModelLabel  string `json:"model_label"`
+	ModelWireID string `json:"model_wire_id,omitempty"`
+	Shared      bool   `json:"shared,omitempty"`
+	SharedBy    string `json:"shared_by,omitempty"`
+	Deleted     bool   `json:"deleted,omitempty"`
+	LLMUsageTotals
+}
+
+// AccountLLMUsageBotView is one read-time-resolved per-bot row returned by
+// GET /api/account/llm/usage and `ratchet llm usage`. Locked encrypted Pods
+// omit bot/Pod names to preserve zero-knowledge redaction.
+type AccountLLMUsageBotView struct {
+	BotID           string `json:"bot_id"`
+	BotName         string `json:"bot_name"`
+	PodID           string `json:"pod_id,omitempty"`
+	PodSlug         string `json:"pod_slug,omitempty"`
+	PodName         string `json:"pod_name,omitempty"`
+	Deleted         bool   `json:"deleted,omitempty"`
+	EncryptedLocked bool   `json:"encrypted_locked,omitempty"`
+	LLMUsageTotals
+}
+
+// AccountLLMUsageResponse is returned by GET /api/account/llm/usage and
+// `ratchet llm usage --json` (Stage 1: caller's own spend only).
+type AccountLLMUsageResponse struct {
+	Range     string                     `json:"range"`
+	From      string                     `json:"from,omitempty"`
+	To        string                     `json:"to,omitempty"`
+	Totals    LLMUsageTotals             `json:"totals"`
+	ByModel   []AccountLLMUsageModelView `json:"by_model"`
+	ByBot     []AccountLLMUsageBotView   `json:"by_bot"`
+	ByPurpose []LLMUsagePurposeRow       `json:"by_purpose"`
+	ByDay     []LLMUsageDayRow           `json:"by_day"`
+}
+
+// ResolveUsageDateRange validates a preset range ("today", "7d", "30d",
+// "month", "all") or explicit YYYY-MM-DD from/to UTC date bounds relative to
+// nowUTC.
+func ResolveUsageDateRange(rangeParam, fromParam, toParam string, nowUTC time.Time) (normRange, fromDay, toDay string, ok bool) {
+	now := nowUTC.UTC()
+	today := now.Format("2006-01-02")
+	from := strings.TrimSpace(fromParam)
+	to := strings.TrimSpace(toParam)
+	if from != "" || to != "" {
+		if from != "" {
+			if _, err := time.Parse("2006-01-02", from); err != nil {
+				return "", "", "", false
+			}
+		}
+		if to != "" {
+			if _, err := time.Parse("2006-01-02", to); err != nil {
+				return "", "", "", false
+			}
+		}
+		if from != "" && to != "" && from > to {
+			return "", "", "", false
+		}
+		return "custom", from, to, true
+	}
+
+	r := strings.ToLower(strings.TrimSpace(rangeParam))
+	if r == "" {
+		r = "30d"
+	}
+	switch r {
+	case "today":
+		return "today", today, today, true
+	case "7d":
+		return "7d", now.AddDate(0, 0, -6).Format("2006-01-02"), today, true
+	case "30d":
+		return "30d", now.AddDate(0, 0, -29).Format("2006-01-02"), today, true
+	case "month":
+		first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+		return "month", first, today, true
+	case "all":
+		return "all", "", "", true
+	default:
+		return "", "", "", false
+	}
+}

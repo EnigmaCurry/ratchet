@@ -129,6 +129,7 @@ var errLLMRequestInvalid = errors.New("invalid LLM request")
 
 func (s *Server) registerAccountLLMRoutes(authed *http.ServeMux) {
 	authed.HandleFunc("GET /api/account/llm", s.handleGetAccountLLM)
+	authed.HandleFunc("GET /api/account/llm/usage", s.handleGetAccountLLMUsage)
 	authed.HandleFunc("PUT /api/account/llm/default", s.handleSetAccountLLMDefault)
 	authed.HandleFunc("POST /api/account/llm/discover", s.handleDiscoverDraftLLMModels)
 	authed.HandleFunc("POST /api/account/llm/test-draft", s.handleTestDraftLLM)

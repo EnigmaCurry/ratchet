@@ -59,6 +59,8 @@ func executeLLM(args []string, in io.Reader, out, errOut io.Writer) int {
 		return runLLMRevoke(args[1:], out, errOut)
 	case "grants":
 		return runLLMGrants(args[1:], out, errOut)
+	case "usage":
+		return runLLMUsage(args[1:], out, errOut)
 	default:
 		fmt.Fprintf(errOut, "ratchet llm: unknown subcommand %q\n", args[0])
 		printLLMUsage(errOut)
@@ -77,7 +79,8 @@ Commands:
   test           Run completion + tool-calling (+ optional --vision) probe on a saved model
   grant          Share an admin-owned model with a user or --all-users
   revoke         Revoke a user's grant on an admin-owned model
-  grants         List active grants on an admin's shared model(s)`)
+  grants         List active grants on an admin's shared model(s)
+  usage          Show a user's token usage by model, bot, purpose, and day`)
 }
 
 func openLLMCLIStoreAndSealer(cfg config.Config) (*store.SQLiteStore, *secrets.Sealer, error) {
