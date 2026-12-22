@@ -138,6 +138,7 @@ services:
       # Optional server-side speech-to-text (CohereLabs/cohere-transcribe-2.0)
       RATCHET_STT_BASE_URL: "${RATCHET_STT_BASE_URL:-}"
       RATCHET_STT_API_KEY: "${RATCHET_STT_API_KEY:-}"
+      RATCHET_STT_API_KEY_FILE: "${RATCHET_STT_API_KEY_FILE:-}"
       RATCHET_STT_MODEL: "${RATCHET_STT_MODEL:-CohereLabs/cohere-transcribe-2.0}"
       RATCHET_STT_LANGUAGE: "${RATCHET_STT_LANGUAGE:-}"
       RATCHET_STT_TRANSCRIPT_MODE: "${RATCHET_STT_TRANSCRIPT_MODE:-clean}"
@@ -145,6 +146,7 @@ services:
       # Server-side text-to-speech (Gradium Phonon / ptts-openai-server)
       RATCHET_TTS_BASE_URL: "${RATCHET_TTS_BASE_URL-http://phonon:8880/v1}"
       RATCHET_TTS_API_KEY: "${RATCHET_TTS_API_KEY:-}"
+      RATCHET_TTS_API_KEY_FILE: "${RATCHET_TTS_API_KEY_FILE:-}"
       RATCHET_TTS_DEFAULT_VOICE: "${RATCHET_TTS_DEFAULT_VOICE:-default}"
 
       # Optional Caramel-2 streaming text-to-speech (48 kHz PCM)

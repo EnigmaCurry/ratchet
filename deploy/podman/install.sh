@@ -424,6 +424,7 @@ log "Writing $ENV_FILE ..."
         fi
     fi
     emit_env RATCHET_STT_API_KEY
+    emit_env RATCHET_STT_API_KEY_FILE
     emit_env RATCHET_STT_MODEL
     emit_env RATCHET_STT_LANGUAGE
     emit_env RATCHET_STT_TRANSCRIPT_MODE
@@ -451,6 +452,7 @@ log "Writing $ENV_FILE ..."
         emit_kv RATCHET_TTS_BASE_URL "${RATCHET_TTS_BASE_URL:-http://ratchet-phonon:8880/v1}"
     fi
     emit_env RATCHET_TTS_API_KEY
+    emit_env RATCHET_TTS_API_KEY_FILE
     emit_env RATCHET_TTS_DEFAULT_VOICE
     # Caramel-2 streaming TTS
     emit_env RATCHET_CARAMEL_BASE_URL
