@@ -1471,26 +1471,50 @@ func TestNonTransientEngineRefusalHandledWithNotice(t *testing.T) {
 
 	// Allowlisted permanent refusals are acknowledged immediately (200) with a
 	// visible sanitized notice and recorded as seen.
-	refusals := []error{
-		model.ErrPodLocked,
-		model.ErrUserDisabled,
-		model.ErrUserQuotaExceeded,
-		model.ErrPodImageNotApproved,
+	refusals := []struct {
+		err      error
+		wantText string
+	}{
+		{model.ErrPodLocked, "could not accept this message"},
+		{model.ErrUserDisabled, "could not accept this message"},
+		{model.ErrUserQuotaExceeded, "could not accept this message"},
+		{model.ErrPodImageNotApproved, "could not accept this message"},
+		{model.ErrNoLLMConfigured, "no working LLM model is configured"},
+		{model.ErrBotModelUnavailable, "selected LLM model is unavailable"},
+		{&model.BotModelUnavailableError{
+			BotID:            e.bot.ID,
+			ModelRowID:       "m-pinned",
+			ModelLabel:       "Private Secret Model",
+			Purpose:          "chat",
+			Reason:           "endpoint http://10.99.0.1:8000/v1 is disabled",
+			IsAccountDefault: false,
+		}, "selected LLM model is unavailable"},
+		{&model.BotModelUnavailableError{
+			BotID:            e.bot.ID,
+			ModelRowID:       "m-default",
+			ModelLabel:       "Shared Admin Model",
+			Purpose:          "chat",
+			Reason:           "its endpoint http://10.99.0.2:8000/v1 is disabled",
+			IsAccountDefault: true,
+		}, "no working LLM model is configured"},
 	}
-	for i, refusal := range refusals {
+	for i, tc := range refusals {
 		before := len(e.hs.bodies(e.room().RoomID))
-		e.eng.err = refusal
+		e.eng.err = tc.err
 		ev := e.event(me, fmt.Sprintf("prompt %d", i))
 		if err := e.b.HandleTransaction(ctx, fmt.Sprintf("txn-refuse-%d", i), []Event{ev}); err != nil {
-			t.Fatalf("allowlisted refusal %v returned error (must not 503-retry): %v", refusal, err)
+			t.Fatalf("allowlisted refusal %v returned error (must not 503-retry): %v", tc.err, err)
 		}
 		e.eventually("refusal notice posted", func() bool {
 			return len(e.hs.bodies(e.room().RoomID)) == before+1
 		})
 		bodies := e.hs.bodies(e.room().RoomID)
 		last := bodies[len(bodies)-1]
-		if !strings.Contains(last, "could not accept this message") || !strings.Contains(last, e.b.deepLink(e.bot.ID)) {
-			t.Fatalf("refusal notice = %q, want link to Ratchet", last)
+		if !strings.Contains(last, tc.wantText) || !strings.Contains(last, e.b.deepLink(e.bot.ID)) {
+			t.Fatalf("refusal notice for %v = %q, want %q and link to Ratchet", tc.err, last, tc.wantText)
+		}
+		if strings.Contains(last, "10.99.0.") || strings.Contains(last, "Private Secret Model") {
+			t.Fatalf("refusal notice leaked internal model/endpoint details: %q", last)
 		}
 		if seen, err := e.st.HasMatrixSeenEvent(ctx, ev.ID); err != nil || !seen {
 			t.Fatalf("allowlisted refusal event %s seen=(%v,%v), want (true,nil)", ev.ID, seen, err)

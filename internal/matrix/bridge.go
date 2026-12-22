@@ -559,7 +559,7 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 			// the transaction and tell the owner rather than stalling the
 			// homeserver queue with 503 retries.
 			log.Printf("ratchet [WARN] matrix: engine refused event %s for bot %s: %v", ev.ID, room.BotID, err)
-			b.noticeLaterForEvent(room, ev.ID, "Not delivered: Ratchet could not accept this message right now. Check the bot in Ratchet: "+b.deepLink(room.BotID))
+			b.noticeLaterForEvent(room, ev.ID, refusalNotice(err, b.deepLink(room.BotID)))
 			_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 			return nil
 		}
@@ -572,20 +572,34 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 	return nil
 }
 
-// permanentDeliveryErrors lists Engine.SendUserMessageFrom refusals that will
-// never succeed on retry and should be acknowledged (HTTP 200) with a visible
-// room notice rather than 503-retried. Everything not on this allowlist
-// (unknown errors, DB/closed-connection faults, context cancellation, shutdown)
-// is treated as transient and retried by the homeserver up to maxAdmitAttempts.
-//
-// Forward compatibility with master: add model.ErrNoLLMConfigured and
-// model.ErrBotModelUnavailable here when merging master's LLM-ready gate.
+// refusalNotice returns a sanitized user-facing room notice for a permanent
+// delivery refusal. It never interpolates raw error strings (which may name
+// internal endpoints or configuration details).
+func refusalNotice(err error, link string) string {
+	switch {
+	case errors.Is(err, model.ErrNoLLMConfigured):
+		return "Not delivered: no working LLM model is configured for this account. Set one up in Ratchet: " + link
+	case errors.Is(err, model.ErrBotModelUnavailable):
+		return "Not delivered: this bot's selected LLM model is unavailable. Choose a working model in Ratchet: " + link
+	default:
+		return "Not delivered: Ratchet could not accept this message right now. Check the bot in Ratchet: " + link
+	}
+}
+
+// permanentDeliveryErrors lists refusals that will never succeed on retry and
+// should be acknowledged (HTTP 200) with a visible room notice rather than
+// 503-retried. Everything not on this allowlist (unknown errors, DB/closed-
+// connection faults, secrets key unavailability, context cancellation,
+// shutdown) is treated as transient and retried by the homeserver up to
+// maxAdmitAttempts.
 var permanentDeliveryErrors = []error{
 	model.ErrPodLocked,
 	model.ErrUserDisabled,
 	model.ErrUserQuotaExceeded,
 	model.ErrPodImageNotApproved,
 	model.ErrEncryptedPodsUnavailable,
+	model.ErrNoLLMConfigured,
+	model.ErrBotModelUnavailable,
 }
 
 func isPermanentDeliveryError(err error) bool {
