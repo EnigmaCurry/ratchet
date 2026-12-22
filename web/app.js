@@ -27084,6 +27084,9 @@ async function reloadAccountLLMUsageTab(expectedModal = null) {
   accountLLMUsageRange = range;
   const panel = ensureAccountLLMModalShell(mb, modal, "usage");
   const { contentEl, windowEl } = ensureAccountLLMUsagePanel(panel, modal, range);
+  if (windowEl) {
+    windowEl.textContent = "";
+  }
   if (contentEl) {
     contentEl.innerHTML = `<div class="muted small"><span class="spinner"></span> Loading token usage…</div>`;
   }
@@ -27096,6 +27099,7 @@ async function reloadAccountLLMUsageTab(expectedModal = null) {
     setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
   } catch (e) {
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "usage")) return;
+    if (windowEl) windowEl.textContent = "";
     if (contentEl) {
       contentEl.innerHTML = renderAccountLLMUsageErrorHTML(e);
       const retryBtn = contentEl.querySelector("#account-llm-usage-retry");
