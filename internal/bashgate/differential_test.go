@@ -62,9 +62,13 @@ func (w *diffWorker) run(script string) ([]string, bool) {
 	os.Mkdir(w.home, 0o755)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	// The same form the sandbox uses to run a command. The limit ends an endless
-	// loop when the fuzzer stops this process in the middle of a script.
-	c := exec.CommandContext(ctx, "/bin/bash", "-c", `ulimit -t 2; eval "$RATCHET_CMD"`)
+	// The same form the sandbox uses to run a command. `timeout` and the limit end
+	// an endless loop when the fuzzer stops this process in the middle of a script.
+	args := []string{"/bin/bash", "-c", `ulimit -t 2; eval "$RATCHET_CMD"`}
+	if limit, err := exec.LookPath("timeout"); err == nil {
+		args = append([]string{limit, "-s", "KILL", "10"}, args...)
+	}
+	c := exec.CommandContext(ctx, args[0], args[1:]...)
 	c.Dir = w.home
 	c.Env = []string{"PATH=" + w.bin, "HOME=" + w.home, "TMPDIR=" + w.home, "LC_ALL=C.UTF-8", "RATCHET_LOG=" + w.log, "RATCHET_CMD=" + script}
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
