@@ -29,52 +29,114 @@ type sseErrorPayload struct {
 }
 
 type wireUsagePromptDetails struct {
-	CachedTokens *int `json:"cached_tokens"`
+	CachedTokens *int64 `json:"cached_tokens"`
 }
 
 type wireUsage struct {
-	PromptTokens         int                     `json:"prompt_tokens"`
-	CompletionTokens     int                     `json:"completion_tokens"`
+	PromptTokens         int64                   `json:"prompt_tokens"`
+	CompletionTokens     int64                   `json:"completion_tokens"`
 	PromptTokensDetails  *wireUsagePromptDetails `json:"prompt_tokens_details"`
-	PromptCacheHitTokens *int                    `json:"prompt_cache_hit_tokens"`
-	CacheReadInputTokens *int                    `json:"cache_read_input_tokens"`
+	PromptCacheHitTokens *int64                  `json:"prompt_cache_hit_tokens"`
+	CacheReadInputTokens *int64                  `json:"cache_read_input_tokens"`
 }
 
 // wireTimings captures llama.cpp's top-level timings object on the final chunk,
 // used as a fallback for cached prompt tokens when usage.prompt_tokens_details
 // is absent.
 type wireTimings struct {
-	CacheN *int `json:"cache_n"`
+	CacheN *int64 `json:"cache_n"`
+}
+
+func isUntrustedTokenCount(v int64) bool {
+	return v < 0 || v > model.MaxReasonableTokensPerCall
+}
+
+func clampReasonableTokens(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > model.MaxReasonableTokensPerCall {
+		return model.MaxReasonableTokensPerCall
+	}
+	return v
+}
+
+func hasUntrustedWireUsage(u *wireUsage, t *wireTimings) bool {
+	if u != nil {
+		if isUntrustedTokenCount(u.PromptTokens) || isUntrustedTokenCount(u.CompletionTokens) {
+			return true
+		}
+		if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && isUntrustedTokenCount(*u.PromptTokensDetails.CachedTokens) {
+			return true
+		}
+		if u.PromptCacheHitTokens != nil && isUntrustedTokenCount(*u.PromptCacheHitTokens) {
+			return true
+		}
+		if u.CacheReadInputTokens != nil && isUntrustedTokenCount(*u.CacheReadInputTokens) {
+			return true
+		}
+	}
+	if t != nil && t.CacheN != nil && isUntrustedTokenCount(*t.CacheN) {
+		return true
+	}
+	return false
+}
+
+func markUsageUntrusted(resp *model.ChatResponse) {
+	resp.UsageUntrusted = true
+	resp.UsageReported = false
+	resp.PromptTokens = 0
+	resp.CompletionTokens = 0
+	resp.CachedPromptTokens = nil
 }
 
 // extractCachedPromptTokens defensively reads cached prompt token counts from
 // OpenAI-compatible usage variants and llama.cpp timings. Returns nil when
-// absent (unknown), distinct from a reported 0.
+// absent (unknown), distinct from a reported 0. Caller validates bounds via
+// hasUntrustedWireUsage first.
 func extractCachedPromptTokens(u *wireUsage, t *wireTimings) *int {
 	if u != nil {
-		if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && *u.PromptTokensDetails.CachedTokens >= 0 {
-			v := *u.PromptTokensDetails.CachedTokens
+		if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && !isUntrustedTokenCount(*u.PromptTokensDetails.CachedTokens) {
+			v := int(*u.PromptTokensDetails.CachedTokens)
 			return &v
 		}
-		if u.PromptCacheHitTokens != nil && *u.PromptCacheHitTokens >= 0 {
-			v := *u.PromptCacheHitTokens
+		if u.PromptCacheHitTokens != nil && !isUntrustedTokenCount(*u.PromptCacheHitTokens) {
+			v := int(*u.PromptCacheHitTokens)
 			return &v
 		}
-		if u.CacheReadInputTokens != nil && *u.CacheReadInputTokens >= 0 {
-			v := *u.CacheReadInputTokens
+		if u.CacheReadInputTokens != nil && !isUntrustedTokenCount(*u.CacheReadInputTokens) {
+			v := int(*u.CacheReadInputTokens)
 			return &v
 		}
 	}
-	if t != nil && t.CacheN != nil && *t.CacheN >= 0 {
-		v := *t.CacheN
+	if t != nil && t.CacheN != nil && !isUntrustedTokenCount(*t.CacheN) {
+		v := int(*t.CacheN)
 		return &v
 	}
 	return nil
 }
 
+// clampCachedPromptTokens ensures cached_prompt_tokens <= prompt_tokens
+// unconditionally (including when prompt_tokens == 0) and clears any untrusted
+// counts.
 func clampCachedPromptTokens(resp *model.ChatResponse) {
-	if resp.CachedPromptTokens != nil && resp.PromptTokens > 0 && *resp.CachedPromptTokens > resp.PromptTokens {
-		v := resp.PromptTokens
+	if resp.UsageUntrusted {
+		markUsageUntrusted(resp)
+		return
+	}
+	if resp.CachedPromptTokens == nil {
+		return
+	}
+	if isUntrustedTokenCount(int64(*resp.CachedPromptTokens)) {
+		markUsageUntrusted(resp)
+		return
+	}
+	prompt := resp.PromptTokens
+	if prompt < 0 {
+		prompt = 0
+	}
+	if *resp.CachedPromptTokens > prompt {
+		v := prompt
 		resp.CachedPromptTokens = &v
 	}
 }
@@ -281,19 +343,27 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 			}
 		}
 		// Some servers send a zero usage object on every chunk and the real one
-		// last; never let a later empty object wipe a reported count.
-		hasRealUsage := chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0)
-		if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
-			resp.PromptTokens = chunk.Usage.PromptTokens
-			resp.UsageReported = true
-		}
-		if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-			resp.CompletionTokens = chunk.Usage.CompletionTokens
-			resp.UsageReported = true
-		}
-		if cached := extractCachedPromptTokens(chunk.Usage, chunk.Timings); cached != nil {
-			if hasRealUsage || resp.CachedPromptTokens == nil || *cached > *resp.CachedPromptTokens {
-				resp.CachedPromptTokens = cached
+		// last; never let a later empty object wipe a reported count. Any
+		// negative or out-of-range count marks usage untrusted for the whole
+		// call so the router falls back to estimation.
+		if !resp.UsageUntrusted {
+			if hasUntrustedWireUsage(chunk.Usage, chunk.Timings) {
+				markUsageUntrusted(&resp)
+			} else {
+				hasRealUsage := chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0)
+				if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
+					resp.PromptTokens = int(chunk.Usage.PromptTokens)
+					resp.UsageReported = true
+				}
+				if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
+					resp.CompletionTokens = int(chunk.Usage.CompletionTokens)
+					resp.UsageReported = true
+				}
+				if cached := extractCachedPromptTokens(chunk.Usage, chunk.Timings); cached != nil {
+					if hasRealUsage || resp.CachedPromptTokens == nil || *cached > *resp.CachedPromptTokens {
+						resp.CachedPromptTokens = cached
+					}
+				}
 			}
 		}
 	}
@@ -407,15 +477,19 @@ func parseNonStreamingWithLimits(body io.Reader, maxBodyBytes int64) (model.Chat
 		resp.ToolCalls = m.ToolCalls
 		resp.FinishReason = r.Choices[0].FinishReason
 	}
-	if r.Usage != nil {
-		resp.PromptTokens = r.Usage.PromptTokens
-		resp.CompletionTokens = r.Usage.CompletionTokens
-		if r.Usage.PromptTokens > 0 || r.Usage.CompletionTokens > 0 {
-			resp.UsageReported = true
+	if hasUntrustedWireUsage(r.Usage, r.Timings) {
+		markUsageUntrusted(&resp)
+	} else {
+		if r.Usage != nil {
+			resp.PromptTokens = int(r.Usage.PromptTokens)
+			resp.CompletionTokens = int(r.Usage.CompletionTokens)
+			if r.Usage.PromptTokens > 0 || r.Usage.CompletionTokens > 0 {
+				resp.UsageReported = true
+			}
 		}
-	}
-	if cached := extractCachedPromptTokens(r.Usage, r.Timings); cached != nil {
-		resp.CachedPromptTokens = cached
+		if cached := extractCachedPromptTokens(r.Usage, r.Timings); cached != nil {
+			resp.CachedPromptTokens = cached
+		}
 	}
 	clampCachedPromptTokens(&resp)
 	if resp.ToolCalls == nil {

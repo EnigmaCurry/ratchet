@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -14,7 +15,50 @@ import (
 const (
 	llmUsageRetentionDays = 30
 	llmUsageRollupBatch   = 5000
+	// maxReasonableDurationMS bounds per-call duration_ms stored in the ledger
+	// (24 hours) so SUM(duration_ms) cannot overflow int64 either.
+	maxReasonableDurationMS int64 = 24 * 60 * 60 * 1000
 )
+
+// clampLedgerTokenCount enforces [0, model.MaxReasonableTokensPerCall] as
+// defense in depth at the storage boundary (clamping rather than dropping rows).
+//
+// Overflow arithmetic: signed 64-bit MAX is 9,223,372,036,854,775,807 (~9.22e18).
+// With every inserted row capped at 100,000,000 (1e8) tokens, overflowing SQLite
+// SUM(prompt_tokens) or SUM(completion_tokens) would require > 9.22e10 (over 92
+// billion) max-cap calls — more than 2.9 million max-cap calls/sec continuously
+// for 1,000 years. Similarly, duration_ms capped at 8.64e7 ms requires > 1e11
+// calls to overflow. In Go, usageAcc additionally uses saturating int64 addition
+// so TotalTokens = prompt + completion can never wrap negative.
+func clampLedgerTokenCount(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > model.MaxReasonableTokensPerCall {
+		return model.MaxReasonableTokensPerCall
+	}
+	return v
+}
+
+func clampLedgerDurationMS(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxReasonableDurationMS {
+		return maxReasonableDurationMS
+	}
+	return v
+}
+
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
 
 // InsertLLMUsageBatch appends one or more raw token usage ledger entries in a
 // single SQLite transaction. It stores counts and IDs only (never names or
@@ -61,21 +105,16 @@ func (s *SQLiteStore) InsertLLMUsageBatch(ctx context.Context, events []model.LL
 		if purpose == "" {
 			purpose = model.UsagePurposeTurn
 		}
-		promptTok := ev.PromptTokens
-		if promptTok < 0 {
-			promptTok = 0
-		}
-		compTok := ev.CompletionTokens
-		if compTok < 0 {
-			compTok = 0
-		}
-		durMS := ev.DurationMS
-		if durMS < 0 {
-			durMS = 0
-		}
+		promptTok := clampLedgerTokenCount(ev.PromptTokens)
+		compTok := clampLedgerTokenCount(ev.CompletionTokens)
+		durMS := clampLedgerDurationMS(ev.DurationMS)
 		var cachedArg any
-		if ev.CachedPromptTokens != nil && *ev.CachedPromptTokens >= 0 {
-			cachedArg = *ev.CachedPromptTokens
+		if ev.CachedPromptTokens != nil {
+			v := clampLedgerTokenCount(*ev.CachedPromptTokens)
+			if v > promptTok {
+				v = promptTok
+			}
+			cachedArg = v
 		}
 		if _, err := stmt.ExecContext(ctx,
 			spender,
@@ -302,13 +341,13 @@ type modelUsageAcc struct {
 }
 
 func (a *usageAcc) add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS int64) {
-	a.calls += calls
-	a.estCalls += estCalls
-	a.promptTok += promptTok
-	a.compTok += compTok
-	a.cachedTok += cachedTok
-	a.cachedCalls += cachedCalls
-	a.durMS += durMS
+	a.calls = satAddInt64(a.calls, calls)
+	a.estCalls = satAddInt64(a.estCalls, estCalls)
+	a.promptTok = satAddInt64(a.promptTok, promptTok)
+	a.compTok = satAddInt64(a.compTok, compTok)
+	a.cachedTok = satAddInt64(a.cachedTok, cachedTok)
+	a.cachedCalls = satAddInt64(a.cachedCalls, cachedCalls)
+	a.durMS = satAddInt64(a.durMS, durMS)
 }
 
 func (a *usageAcc) toTotals() model.LLMUsageTotals {
@@ -322,7 +361,7 @@ func (a *usageAcc) toTotals() model.LLMUsageTotals {
 		EstimatedCalls:      a.estCalls,
 		PromptTokens:        a.promptTok,
 		CompletionTokens:    a.compTok,
-		TotalTokens:         a.promptTok + a.compTok,
+		TotalTokens:         satAddInt64(a.promptTok, a.compTok),
 		CachedPromptTokens:  cachedPtr,
 		CachedReportedCalls: a.cachedCalls,
 		DurationMS:          a.durMS,

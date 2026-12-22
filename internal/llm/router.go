@@ -216,12 +216,17 @@ func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.Cha
 	var cachedPtr *int64
 	estimated := false
 
-	if callErr == nil && resp.UsageReported {
+	untrusted := resp.UsageUntrusted ||
+		isUntrustedTokenCount(int64(resp.PromptTokens)) ||
+		isUntrustedTokenCount(int64(resp.CompletionTokens)) ||
+		(resp.CachedPromptTokens != nil && isUntrustedTokenCount(int64(*resp.CachedPromptTokens)))
+
+	if callErr == nil && resp.UsageReported && !untrusted {
 		promptTok = int64(resp.PromptTokens)
 		compTok = int64(resp.CompletionTokens)
-		if resp.CachedPromptTokens != nil && *resp.CachedPromptTokens >= 0 {
+		if resp.CachedPromptTokens != nil {
 			v := int64(*resp.CachedPromptTokens)
-			if promptTok > 0 && v > promptTok {
+			if v > promptTok {
 				v = promptTok
 			}
 			cachedPtr = &v
@@ -229,13 +234,17 @@ func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.Cha
 		// Defensive fallback if an endpoint reported prompt tokens but omitted
 		// completion tokens on a non-empty response.
 		if compTok == 0 && (resp.Content != "" || resp.ReasoningContent != "" || len(resp.ToolCalls) > 0) {
-			compTok = int64(EstimateResponseCompletionTokens(resp))
+			compTok = clampReasonableTokens(int64(EstimateResponseCompletionTokens(resp)))
 			estimated = true
 		}
 	} else {
-		promptTok = int64(EstimateRequestPromptTokens(req))
-		compTok = int64(EstimateResponseCompletionTokens(resp))
+		promptTok = clampReasonableTokens(int64(EstimateRequestPromptTokens(req)))
+		compTok = clampReasonableTokens(int64(EstimateResponseCompletionTokens(resp)))
 		estimated = true
+		if untrusted {
+			zero := int64(0)
+			cachedPtr = &zero
+		}
 	}
 
 	now := time.Now().UTC()

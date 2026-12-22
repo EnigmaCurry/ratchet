@@ -1400,7 +1400,8 @@ type ChatResponse struct {
 	PromptTokens        int        `json:"prompt_tokens,omitempty"`
 	CompletionTokens    int        `json:"completion_tokens,omitempty"`
 	CachedPromptTokens  *int       `json:"cached_prompt_tokens,omitempty"` // nil when provider did not report cached prompt tokens
-	UsageReported       bool       `json:"-"`                              // true when upstream returned a usage block
+	UsageReported       bool       `json:"-"`                              // true when upstream returned a valid usage block
+	UsageUntrusted      bool       `json:"-"`                              // true when upstream returned negative or out-of-range usage counts
 	ReachedEndpoint     bool       `json:"-"`                              // true when request reached upstream endpoint (incl. mid-stream cancel/error)
 	VisionFallbackError string     `json:"vision_fallback_error,omitempty"`
 }

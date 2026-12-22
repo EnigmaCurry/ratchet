@@ -14,6 +14,14 @@ const (
 	UsagePurposeTaskTitle    = "task_title"
 	UsagePurposeVoiceSummary = "voice_summary"
 	UsagePurposeTTSText      = "tts_text"
+
+	// MaxReasonableTokensPerCall is the sanity ceiling for any single token
+	// counter (prompt, completion, or cached prompt tokens) reported by an
+	// upstream LLM endpoint for one call. Provider counts below 0 or above this
+	// cap are treated as untrusted at the parse boundary (falling back to local
+	// estimation), and InsertLLMUsageBatch enforces the same cap as defense in
+	// depth so SQLite SUM() cannot overflow int64.
+	MaxReasonableTokensPerCall int64 = 100_000_000
 )
 
 // BotUsageIDs splits a bot (real bot or child task) into the parent bot ID and
