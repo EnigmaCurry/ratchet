@@ -51,26 +51,43 @@ func (s *Server) clientIP(r *http.Request) string {
 
 // clientBucketKey normalizes a client address (or non-IP rate-limit key) into a
 // shared fairness/rate-limit bucket key:
-//   - IPv4 (including IPv4-mapped IPv6 such as ::ffff:192.0.2.1 via Unmap) ->
-//     canonical IPv4 address (/32), preserving IPv4 behavior unchanged.
-//   - IPv6 -> masked /64 prefix (e.g. "2001:db8:dead:beef::/64") with any zone
-//     stripped, so rotating /128 host addresses within a single /64 allocation
-//     cannot multiply per-source challenge or rate-limit budgets.
+//   - IPv4 (including IPv4-mapped IPv6 such as ::ffff:192.0.2.1 via Unmap, with
+//     or without a port) -> canonical IPv4 address (/32), preserving IPv4
+//     behavior unchanged.
+//   - IPv6 (with or without brackets/port) -> masked /64 prefix (e.g.
+//     "2001:db8:dead:beef::/64") with any zone stripped, so rotating /128 host
+//     addresses within a single /64 allocation cannot multiply per-source
+//     challenge or rate-limit budgets.
 //   - Non-IP keys (e.g. "user:<id>", "mxid:@u:h") -> trimmed string unchanged.
 func clientBucketKey(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
-	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		addr = addr.Unmap().WithZone("")
-		if addr.Is6() {
-			return netip.PrefixFrom(addr, 64).Masked().String()
-		}
-		return addr.String()
+	candidate := s
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		candidate = s[1 : len(s)-1]
 	}
-	return s
+	addr, err := netip.ParseAddr(candidate)
+	if err != nil {
+		// Fallback for upstream proxies that include a port in X-Forwarded-For
+		// (e.g. "192.0.2.1:54321" or "[2001:db8::1]:54321"). Only accept the
+		// split host when it parses as an IP so non-IP keys ("user:alice",
+		// "mxid:@a:b.c") and bare IPv6 addresses are never mis-split.
+		host, _, serr := net.SplitHostPort(s)
+		if serr != nil {
+			return s
+		}
+		addr, err = netip.ParseAddr(host)
+		if err != nil {
+			return s
+		}
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
 }
 
 // expectedOrigin returns the origin a browser request must carry, preferring the
