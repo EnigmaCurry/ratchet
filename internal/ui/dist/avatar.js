@@ -3728,11 +3728,13 @@ function syncMeta(meta) {
       : nextCfg && typeof nextCfg === "object"
         ? JSON.stringify(nextCfg)
         : "";
-  const nextTitleText = resolveRatchetTitle(
-    nextCfg,
-    meta.titleText || (meta.botId || meta.isPreview ? label : ""),
-    "RATCHET"
-  );
+  const rawTitleText =
+    meta.titleText !== undefined
+      ? meta.titleText
+      : meta.botId || meta.isPreview
+        ? label
+        : "";
+  const nextTitleText = resolveRatchetTitle(nextCfg, rawTitleText, "RATCHET");
   const headOrCfgChanged =
     nextHead !== currentHeadId ||
     nextCfgKey !== lastAvatarConfigKey ||

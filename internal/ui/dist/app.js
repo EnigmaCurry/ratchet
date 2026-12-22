@@ -4699,6 +4699,25 @@ function clearAvatarTvPopTimer() {
   }
 }
 
+// Tasks inherit their parent bot's live avatar and TTS configuration rather
+// than storing per-task avatar_head / avatar_config / tts_* fields.
+function avatarOwnerBot(bot) {
+  if (!bot) return null;
+  if (isTaskBot(bot)) return findParentBot(bot.id) || bot;
+  return bot;
+}
+
+// Nameplate label beneath the "ratchet" avatar: a child task keeps its parent
+// bot's normal title rather than changing the avatar's nameplate to the task title.
+function ratchetTitleForBot(bot) {
+  if (!bot) return "";
+  if (isTaskBot(bot)) {
+    const parent = findParentBot(bot.id);
+    return parent ? botLabel(parent) : "";
+  }
+  return botLabel(bot);
+}
+
 // Refresh the TV lower-third text/attributes only — never recreate the canvas.
 function syncAvatarTVMeta() {
   const tv = window.avatarTV;
@@ -4710,6 +4729,7 @@ function syncAvatarTVMeta() {
   const sp = ttsPlayer.speaking && ttsPlayer.current;
   const collapsed = sidebarCollapsed();
   let label = "STANDBY";
+  let titleText;
   let channelNum = 1;
   let headId = "ratchet";
   let avatarConfig = "";
@@ -4725,15 +4745,18 @@ function syncAvatarTVMeta() {
     } else {
       const bot = findBot(sp.botId);
       if (bot) {
+        const owner = avatarOwnerBot(bot);
         const ch = resolveBotChannel(bot, all);
         channelNum = ch.channelNum;
-        headId = normalizeAvatarHead((bot && bot.avatar_head) || sp.headId);
-        avatarConfig = (bot && bot.avatar_config) || sp.avatarConfig || "";
+        headId = normalizeAvatarHead((owner && owner.avatar_head) || sp.headId);
+        avatarConfig = (owner && owner.avatar_config) || sp.avatarConfig || "";
         label = botLabel(bot) || sp.botName;
+        titleText = isTaskBot(bot) ? ratchetTitleForBot(bot) || sp.titleText || "" : label;
         botId = bot.id;
         podId = bot.pod_id;
       } else {
         label = sp.botName || "Bot";
+        titleText = sp.titleText !== undefined ? sp.titleText : label;
         headId = normalizeAvatarHead(sp.headId || "ratchet");
         avatarConfig = sp.avatarConfig || "";
       }
@@ -4743,14 +4766,17 @@ function syncAvatarTVMeta() {
     avatarConfig = state.previewAvatarConfig || "";
     const modalNameInput = document.querySelector('#modal-root form[data-form="bot"] input[name="display_name"], #modal-root form[data-form="bot"] input[name="name"]');
     const draftName = modalNameInput ? String(modalNameInput.value || "").trim() : "";
-    label = draftName || (sel && !lockedSel && botLabel(sel)) || "Preview";
+    label = draftName || (sel && !lockedSel && ratchetTitleForBot(sel)) || "Preview";
+    titleText = label;
     isPreview = true;
   } else if (sel && !lockedSel) {
+    const owner = avatarOwnerBot(sel);
     const ch = resolveBotChannel(sel, all);
     channelNum = ch.channelNum;
-    headId = normalizeAvatarHead(sel.avatar_head);
-    avatarConfig = sel.avatar_config || "";
+    headId = normalizeAvatarHead(owner && owner.avatar_head);
+    avatarConfig = (owner && owner.avatar_config) || "";
     label = botLabel(sel);
+    titleText = ratchetTitleForBot(sel);
     botId = sel.id;
     podId = sel.pod_id;
   }
@@ -4802,6 +4828,7 @@ function syncAvatarTVMeta() {
     botId,
     podId,
     label,
+    titleText,
     channelNum,
     headId,
     avatarConfig,
@@ -6145,7 +6172,8 @@ function enqueueTtsCue(bot, payload) {
   const text = String(payload.text || "").trim();
   const displaySummary = stripSpeechPauseTags(text);
   if (!text || !displaySummary) return;
-  const voiceName = String(payload.voice || bot.tts_voice || "").trim();
+  const owner = typeof avatarOwnerBot === "function" ? avatarOwnerBot(bot) || bot : bot;
+  const voiceName = String(payload.voice || owner.tts_voice || "").trim();
   const toneName = String(payload.tone || "").trim();
   // Persisted speech events carry a unique positive row ID: key by it across
   // all phases so repeating a short phrase (e.g. "Checking the logs now.") in a
@@ -6170,7 +6198,8 @@ function enqueueTtsCue(bot, payload) {
     kind: "direct",
     botId: bot.id,
     podId: bot.pod_id,
-    botName: bot.display_name || bot.name,
+    botName: (typeof botLabel === "function" && botLabel(bot)) || bot.display_name || bot.name,
+    titleText: typeof ratchetTitleForBot === "function" ? ratchetTitleForBot(bot) : bot.display_name || bot.name || "",
     seq: payload.seq || 0,
     phase: payload.phase || "",
     voice: voiceName === "default" ? "" : voiceName,
@@ -6180,8 +6209,8 @@ function enqueueTtsCue(bot, payload) {
     enqueuedAt: now,
     eventTs,
     unlockedAtEnqueue,
-    headId: normalizeAvatarHead(bot.avatar_head),
-    avatarConfig: bot.avatar_config || "",
+    headId: normalizeAvatarHead(owner.avatar_head),
+    avatarConfig: owner.avatar_config || "",
   };
   // Inside the verified Android TWA, route live foreground TTS through native
   // Kotlin (BackgroundVoiceService) so it plays on Android's dedicated
@@ -6538,30 +6567,33 @@ function auditionSpeechFromEl(el) {
 function auditionSpeechEntry(bot, entry, speechKey) {
   claimPrimaryAudioTab("audition");
   stopTtsPlayback({ clearQueue: true });
+  const owner = typeof avatarOwnerBot === "function" ? avatarOwnerBot(bot) || bot : bot;
   const voice =
     entry.voice && entry.voice !== "default"
       ? entry.voice
-      : bot.tts_voice && bot.tts_voice !== "default"
-        ? bot.tts_voice
+      : owner.tts_voice && owner.tts_voice !== "default"
+        ? owner.tts_voice
         : "";
   const tone = String(entry.tone || "").trim();
   const displaySummary = stripSpeechPauseTags(entry.text);
   if (!displaySummary) return;
+  const spokenLabel = (typeof botLabel === "function" && botLabel(bot)) || bot.display_name || bot.name;
   const item = {
     kind: "audition",
     speechKey,
     botId: bot.id,
     podId: bot.pod_id,
-    botName: bot.display_name || bot.name,
-    label: bot.display_name || bot.name,
+    botName: spokenLabel,
+    label: spokenLabel,
+    titleText: typeof ratchetTitleForBot === "function" ? ratchetTitleForBot(bot) : bot.display_name || bot.name || "",
     seq: entry.seq || 0,
     phase: entry.phase || "",
     voice,
     tone,
     text: entry.text,
     summary: displaySummary,
-    headId: normalizeAvatarHead(bot.avatar_head),
-    avatarConfig: bot.avatar_config || "",
+    headId: normalizeAvatarHead(owner.avatar_head),
+    avatarConfig: owner.avatar_config || "",
   };
   if (useTwaNativeTts() && sendTwaNativeTts(item)) return;
   unlockTtsAudioContext();
@@ -6588,7 +6620,8 @@ function playTtsCustomText(text, voice, opts = {}) {
   const clean = String(text || "").trim();
   if (!clean) return;
   const sel = selectedBot();
-  const label = (sel && (sel.display_name || sel.name)) || "Ratchet";
+  const owner = typeof avatarOwnerBot === "function" ? avatarOwnerBot(sel) || sel : sel;
+  const label = (owner && (owner.display_name || owner.name)) || "Ratchet";
   claimPrimaryAudioTab("preview");
   stopTtsPlayback({ clearQueue: true });
   const item = {
@@ -6602,8 +6635,8 @@ function playTtsCustomText(text, voice, opts = {}) {
     text: clean,
     summary: clean,
     skipPronunciations: Boolean(opts.skipPronunciations),
-    headId: normalizeAvatarHead(sel && sel.avatar_head),
-    avatarConfig: (sel && sel.avatar_config) || state.previewAvatarConfig || "",
+    headId: normalizeAvatarHead(owner && owner.avatar_head),
+    avatarConfig: (owner && owner.avatar_config) || state.previewAvatarConfig || "",
   };
   if (!opts.skipPronunciations && useTwaNativeTts() && sendTwaNativeTts(item)) {
     return;
@@ -12498,6 +12531,7 @@ function handleTwaNativeTtsState(msg) {
   const text = String((msg && msg.text) || "");
   if (speaking) {
     const bot = botId ? findBot(botId) : null;
+    const owner = typeof avatarOwnerBot === "function" ? avatarOwnerBot(bot) || bot : bot;
     const cached = (botId && twaNativeMetaByBot.get(botId)) || twaNativeLastMeta;
     const summaryText = stripSpeechPauseTags(text) || (cached && cached.summary) || stripSpeechPauseTags(cached && cached.text) || "";
     const item = {
@@ -12505,11 +12539,12 @@ function handleTwaNativeTtsState(msg) {
       speechKey: (cached && cached.speechKey) || "",
       botId: (bot && bot.id) || botId || (cached && cached.botId) || "",
       podId: (bot && bot.pod_id) || (cached && cached.podId) || "",
-      botName: (bot && (bot.display_name || bot.name)) || (cached && cached.botName) || "Ratchet",
+      botName: (bot && ((typeof botLabel === "function" && botLabel(bot)) || bot.display_name || bot.name)) || (cached && cached.botName) || "Ratchet",
+      titleText: bot && typeof ratchetTitleForBot === "function" ? ratchetTitleForBot(bot) : cached && cached.titleText,
       summary: summaryText,
       text: summaryText,
-      headId: bot ? normalizeAvatarHead(bot.avatar_head) : (cached && cached.headId) || "",
-      avatarConfig: (bot && bot.avatar_config) || (cached && cached.avatarConfig) || "",
+      headId: owner ? normalizeAvatarHead(owner.avatar_head) : (cached && cached.headId) || "",
+      avatarConfig: (owner && owner.avatar_config) || (cached && cached.avatarConfig) || "",
     };
     // Build a fresh per-word timeline for the native utterance (no PCM energy
     // is available, so word reveal is driven by wall-clock elapsed time).
@@ -33554,7 +33589,8 @@ function handleTtsSpeakEvent(ev) {
   // Record every unlocked tts_speak event into the per-bot spoken history,
   // regardless of the bot's tts_enabled toggle (which only gates playback).
   if (stripSpeechPauseTags(payload.text)) recordLiveSpeechEvent(bot, payload);
-  if (!ttsServerEnabled() || !bot.tts_enabled) return;
+  const owner = typeof avatarOwnerBot === "function" ? avatarOwnerBot(bot) || bot : bot;
+  if (!ttsServerEnabled() || !owner.tts_enabled) return;
   // In multi-tile mode, keep automatic live speech strictly on the focused tile
   // so concurrent replies across split panes never overlap or interleave speech.
   if (isMultiTileActive() && bot.id !== state.selectedBotId) return;
