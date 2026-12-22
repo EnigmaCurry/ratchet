@@ -199,17 +199,34 @@ quadlet_image_ref() {
     printf 'localhost/%s' "$img"
 }
 
+# reject_control_chars LABEL VALUE — fail loudly if VALUE contains CR, LF,
+# NUL, or any other ASCII control character (prevents Quadlet directive
+# injection via substituted unit fields).
+reject_control_chars() {
+    local label="$1" val="$2"
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] || LC_ALL=C grep -q '[[:cntrl:]]' <<<"$val"; then
+        echo "error: ${label} contains disallowed control characters or newlines; refusing to write Quadlet unit." >&2
+        exit 1
+    fi
+}
+
 # replace_quadlet_line FILE PREFIX VALUE — replace any line starting with PREFIX.
 replace_quadlet_line() {
     local file="$1" prefix="$2" value="$3" tmp
-    tmp="$(mktemp)"
-    PREFIX="$prefix" VALUE="$value" awk '
+    reject_control_chars "${prefix%=}" "$value"
+    tmp="$(mktemp "${file}.XXXXXX")"
+    if ! PREFIX="$prefix" VALUE="$value" awk '
         BEGIN { p = ENVIRON["PREFIX"]; v = ENVIRON["VALUE"]; n = length(p) }
         substr($0, 1, n) == p { print p v; next }
         { print }
-    ' "$file" >"$tmp"
-    chmod 644 "$tmp"
-    mv "$tmp" "$file"
+    ' "$file" >"$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! chmod 644 "$tmp" || ! mv "$tmp" "$file"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 selinux_enabled() {
@@ -301,8 +318,17 @@ if [[ "$PORT" =~ ^[0-9]+$ ]] && [[ "$PORT" -lt 1024 ]]; then
     fi
 fi
 
-# 2. Build the images (rebuild by default so `just install`/`reinstall`/
-#    `sync-reinstall` deploy updated code; --no-build skips when they exist).
+# 2. Validate substituted unit values early and build the images (rebuild by
+#    default so `just install`/`reinstall`/`sync-reinstall` deploy updated code;
+#    --no-build skips when they exist).
+reject_control_chars "RATCHET_IMAGE" "$IMAGE"
+reject_control_chars "RATCHET_SANDBOX_IMAGE" "$SANDBOX_IMAGE"
+reject_control_chars "RATCHET_SOCKET_PROXY_IMAGE" "$SOCKET_PROXY_IMAGE"
+reject_control_chars "RATCHET_PHONON_IMAGE" "$PHONON_IMAGE"
+reject_control_chars "RATCHET_TRANSCRIBE_IMAGE" "$TRANSCRIBE_IMAGE"
+reject_control_chars "RATCHET_PODMAN_PORT" "$PORT"
+reject_control_chars "RATCHET_PODMAN_DATA_DIR" "$DATA_DIR"
+
 build_image() {
     local img="$1" dockerfile="$2" context="$3"
     if [[ "$NO_BUILD" == "true" ]] && podman image exists "$img"; then
@@ -596,10 +622,10 @@ else
 fi
 
 if [[ "$PORT" != "443" ]]; then
-    sed -i "s|PublishPort=443:8443|PublishPort=${PORT}:8443|" "$QUADLET_DIR/ratchet.container"
+    replace_quadlet_line "$QUADLET_DIR/ratchet.container" "PublishPort=" "${PORT}:8443"
 fi
 if [[ "$DATA_DIR" != "$HOME/.local/share/ratchet-podman/data" ]]; then
-    sed -i "s|Volume=%h/.local/share/ratchet-podman/data:/data|Volume=${DATA_DIR}:/data|" "$QUADLET_DIR/ratchet.container"
+    replace_quadlet_line "$QUADLET_DIR/ratchet.container" "Volume=" "${DATA_DIR}:/data"
 fi
 # SELinux relabel for the /data host bind mount (never the socket, which the
 # socket-proxy mounts :ro).
