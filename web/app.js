@@ -10,6 +10,9 @@ import {
   buildBotModelOptions,
   buildResetBotModelPayload,
   formatShareAllToast,
+  findAccessibleModel,
+  isCrossEndpointTaskModels,
+  resolveTaskModelBadge,
 } from "/llm-models.js";
 import {
   createUsageRequestGuard,
@@ -1477,16 +1480,21 @@ async function api(path, opts = {}) {
       }
     }
     let msg = `${res.status} ${res.statusText}`;
+    let errCode = "";
     if (text) {
       try {
         const j = JSON.parse(text);
-        if (j && typeof j === "object") msg = j.error || j.message || msg;
+        if (j && typeof j === "object") {
+          msg = j.error || j.message || msg;
+          if (typeof j.code === "string") errCode = j.code;
+        }
       } catch {
         /* not json */
       }
     }
     const err = new Error(msg);
     err.status = res.status;
+    if (errCode) err.code = errCode;
     throw err;
   }
   if (!text) return null;
@@ -4249,6 +4257,12 @@ function renderBotRow(bot) {
     </div>`;
 }
 
+function taskModelBadgeHTML(task, parent) {
+  const info = resolveTaskModelBadge(task, parent, typeof accountLLMCache !== "undefined" ? accountLLMCache : null, state.me);
+  if (!info) return "";
+  return `<span class="task-model-badge${info.unavailable ? " unavailable" : ""}" title="${escAttr(info.title)}">${esc(info.label)}</span>`;
+}
+
 function renderTaskRow(task) {
   const st = botStateOf(task);
   const s = st.state || "sleeping";
@@ -4266,10 +4280,13 @@ function renderTaskRow(task) {
   const activity = s === "sleeping" ? "" : st.current_activity || activityLabel(s);
   const podIdAttr = task.pod_id || (pod && pod.id) || "";
   const desc = String(task.task_description || "").trim();
+  const parent = findParentBot(task.id);
+  const modelBadge = locked ? "" : taskModelBadgeHTML(task, parent);
   return `
     <div class="task-row ${selected ? "selected" : ""} ${tiled ? "is-tiled" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" ${desc ? `title="${escAttr(desc)}"` : ""} data-action="select-bot" data-bot-id="${escAttr(task.id)}" draggable="true" data-task-drag-id="${escAttr(task.id)}" data-task-pod-id="${escAttr(podIdAttr)}">
       <span class="task-status-dot ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}></span>
       <span class="task-title">${esc(taskTitle(task))}</span>
+      ${modelBadge}
       ${closed ? taskStatusPillHTML(task) : thinking ? `<span class="task-thinking" aria-hidden="true">…</span>` : ""}
       ${unreadBadge}
       ${locked ? "" : botToolDotHTML(task, "row-tool-dot")}
@@ -4882,6 +4899,130 @@ async function taskDeleteAction(taskId) {
   }
 }
 
+function newTaskDefaultModelLabel(bot, llmData) {
+  const taskDefId = String((bot && bot.task_llm_model_id) || "").trim();
+  if (taskDefId) {
+    const m = findAccessibleModel(llmData, taskDefId);
+    if (m) return `Inherit bot's task model (${m.display_name || m.model_id})`;
+    return "Inherit bot's task model";
+  }
+  const botModelId = String((bot && bot.llm_model_id) || "").trim();
+  if (botModelId) {
+    const m = findAccessibleModel(llmData, botModelId);
+    if (m) return `Inherit bot model (${m.display_name || m.model_id})`;
+  }
+  return "Inherit bot model";
+}
+
+function updateTaskCreateCrossEndpointUI(root, bot, pod, llmData) {
+  const sel = root.querySelector("#task-create-model-select");
+  const warn = root.querySelector("#task-create-cross-endpoint-warn");
+  const confirmWrap = root.querySelector("#task-create-confirm-cross-wrap");
+  const confirmCb = root.querySelector("#task-create-confirm-cross");
+  if (!sel || !warn) return;
+  const chosenId = String(sel.value || "").trim();
+  const effectiveTaskModelId = chosenId || String((bot && bot.task_llm_model_id) || "").trim();
+  const cross = isCrossEndpointTaskModels(llmData, bot && bot.llm_model_id, effectiveTaskModelId, state.me);
+  if (!cross) {
+    warn.hidden = true;
+    warn.innerHTML = "";
+    if (confirmWrap) confirmWrap.hidden = true;
+    if (confirmCb) confirmCb.checked = false;
+    return;
+  }
+  const shareOn = Boolean(bot && bot.task_share_parent_context);
+  const historyNote = shareOn
+    ? "This bot has parent conversation history sharing enabled, so the parent snapshot and read_parent_history results will also be sent to that endpoint."
+    : "Parent conversation snapshots, read_parent_history, list_tasks, and sibling task transcripts will be withheld; the task's prompt, MEMORY.md, and workspace files remain available.";
+  warn.innerHTML = `<strong>Different model endpoint:</strong> This task will send its prompt and MEMORY.md to a different model endpoint than ${esc(botLabel(bot))}. ${esc(historyNote)}`;
+  warn.hidden = false;
+  const needsExplicitConfirm = Boolean(pod && pod.encrypted && chosenId && isCrossEndpointTaskModels(llmData, bot && bot.llm_model_id, chosenId, state.me));
+  if (confirmWrap) confirmWrap.hidden = !needsExplicitConfirm;
+  if (!needsExplicitConfirm && confirmCb) confirmCb.checked = false;
+}
+
+function openNewTaskOptionsModal(botId) {
+  const bot = findBot(botId);
+  if (!bot || isTaskBot(bot) || bot.archived) return;
+  const pod = findPodForBot(bot.id);
+  const llmData = typeof accountLLMCache !== "undefined" ? accountLLMCache : null;
+  const defaultLabel = newTaskDefaultModelLabel(bot, llmData);
+  openModal(`New Task — ${botLabel(bot)}`, `
+    <form data-form="task-create-options" id="task-create-options-form" data-bot-id="${escAttr(bot.id)}" data-pod-id="${escAttr(pod ? pod.id : "")}">
+      ${field("Title (optional)", `<input type="text" name="title" placeholder="Auto-inferred from first prompt" autocomplete="off">`)}
+      ${field("Prompt (optional)", `<textarea name="prompt" rows="3" placeholder="What should this task work on? Leave blank to create an empty task." style="resize:vertical; min-height:72px"></textarea>`)}
+      ${field(
+        "Model",
+        `<select name="llm_model_id" id="task-create-model-select">${renderBotModelSelectHTML(llmData, "", "task", { defaultLabel })}</select>`,
+        "Fixed for the life of this task. Only enabled, tool-capable models are offered."
+      )}
+      <div id="task-create-cross-endpoint-warn" class="task-cross-endpoint-warn" hidden></div>
+      <div id="task-create-confirm-cross-wrap" class="field" hidden>
+        <label class="checkbox-row">
+          <input type="checkbox" name="confirm_cross_endpoint" id="task-create-confirm-cross">
+          <span>I confirm sending this encrypted Pod's task prompt and MEMORY.md to a different model endpoint</span>
+        </label>
+      </div>
+    </form>`, {
+    footerHTML: `<button type="submit" form="task-create-options-form" class="btn primary">Create Task</button>`,
+    onMount: (root) => {
+      const sel = root.querySelector("#task-create-model-select");
+      const refreshWarn = (data) => updateTaskCreateCrossEndpointUI(root, bot, pod, data || accountLLMCache);
+      refreshWarn(llmData);
+      if (sel) sel.addEventListener("change", () => refreshWarn(accountLLMCache));
+      if (typeof refreshAccountLLMCache === "function") {
+        void refreshAccountLLMCache().then((fresh) => {
+          if (!fresh || !sel || !sel.isConnected) return;
+          const cur = sel.value || "";
+          sel.innerHTML = renderBotModelSelectHTML(fresh, cur, "task", { defaultLabel: newTaskDefaultModelLabel(bot, fresh) });
+          sel.value = cur;
+          refreshWarn(fresh);
+        });
+      }
+      const inp = root.querySelector('textarea[name="prompt"]');
+      if (inp) setTimeout(() => inp.focus(), 0);
+    },
+  });
+}
+
+async function saveNewTaskOptions(form) {
+  const botId = form.dataset.botId;
+  const bot = findBot(botId);
+  const pod = findPodForBot(botId);
+  if (!bot) return;
+  const fd = new FormData(form);
+  const title = String(fd.get("title") || "").trim();
+  const prompt = String(fd.get("prompt") || "").trim();
+  const llmModelId = String(fd.get("llm_model_id") || "").trim();
+  const confirmCb = form.querySelector("#task-create-confirm-cross");
+  const confirmWrap = form.querySelector("#task-create-confirm-cross-wrap");
+  const needsConfirm = Boolean(confirmWrap && !confirmWrap.hidden);
+  if (needsConfirm && !(confirmCb && confirmCb.checked)) {
+    toast("Please confirm sending encrypted Pod task context to a different model endpoint.", "error");
+    return;
+  }
+  const payload = {};
+  if (title) payload.title = title;
+  if (prompt) payload.prompt = prompt;
+  if (llmModelId) payload.llm_model_id = llmModelId;
+  if (confirmCb && confirmCb.checked) payload.confirm_cross_endpoint = true;
+  const btn = findFormSubmitButton(form);
+  if (btn) btn.disabled = true;
+  try {
+    await startNewTaskForBot(bot.id, payload);
+    closeModal();
+  } catch (e) {
+    if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required" && pod && pod.encrypted) {
+      if (confirmWrap) confirmWrap.hidden = false;
+      toast("Encrypted Pod requires confirmation to use a model on a different endpoint.", "error");
+      return;
+    }
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function openBotMenu(trigger, point = null) {
   const bot = findBot(trigger.dataset.botId);
   if (!bot) return;
@@ -4893,6 +5034,7 @@ function openBotMenu(trigger, point = null) {
   const items = [
     maxItem,
     contextMenuItemHTML("New Task", "new-task", { icon: "＋", extra: `data-bot-id="${escAttr(bot.id)}"`, disabled: Boolean(bot.archived) }),
+    contextMenuItemHTML("New task with options…", "new-task-options", { icon: "⚙", extra: `data-bot-id="${escAttr(bot.id)}"`, disabled: Boolean(bot.archived) }),
     contextMenuItemHTML("Settings", "bot-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(bot.id)}"` }),
     bot.archived
       ? contextMenuItemHTML("Unarchive", "bot-menu-unarchive", { icon: "↩", extra: `data-bot-id="${escAttr(bot.id)}"` })
@@ -12365,8 +12507,9 @@ function renderTileHeadHTML(leaf, bot, pod) {
         : bot.task_mode === "open_ended"
           ? `<span class="task-status-pill open" title="Open-ended task — stays open until you close it">Open-ended</span>`
           : "";
+  const taskModelBadge = isTask ? taskModelBadgeHTML(bot, parent) : "";
   const titleInner = isTask
-    ? `<button type="button" class="tile-parent-name" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr(`Open parent bot (${parent ? botLabel(parent) : "Parent"})`)}">${esc(parent ? botLabel(parent) : "Task")}</button><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${taskPill}`
+    ? `<button type="button" class="tile-parent-name" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr(`Open parent bot (${parent ? botLabel(parent) : "Parent"})`)}">${esc(parent ? botLabel(parent) : "Task")}</button><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${taskPill}${taskModelBadge}`
     : `<span class="tile-bot-name">${esc(botLabel(bot))}</span>${pod ? `<span class="tile-pod-sub">${esc(pod.display_name || pod.slug)}</span>` : ""}`;
   const stateChip = s !== "sleeping" ? renderStatePill(s, bot) : "";
   return `
@@ -21862,6 +22005,19 @@ function openBotModal(existing, podId, opts = {}) {
           `<select name="vision_llm_model_id" id="bot-vision-llm-model-select" data-selected-id="${escAttr(b.vision_llm_model_id || "")}">${typeof renderBotModelSelectHTML === "function" ? renderBotModelSelectHTML(typeof accountLLMCache !== "undefined" ? accountLLMCache : null, b.vision_llm_model_id || "", "vision") : '<option value="">Same as Model</option>'}</select>`,
           "Used automatically when a message includes drawings or images"
         )}
+        ${field(
+          "Model for tasks (optional)",
+          `<select name="task_llm_model_id" id="bot-task-llm-model-select" data-selected-id="${escAttr(b.task_llm_model_id || "")}">${typeof renderBotModelSelectHTML === "function" ? renderBotModelSelectHTML(typeof accountLLMCache !== "undefined" ? accountLLMCache : null, b.task_llm_model_id || "", "task") : '<option value="">Inherit from bot model</option>'}</select>`,
+          "Default model for tasks started by this bot or by you. Leave empty to inherit the bot's model. Only enabled, tool-capable models are offered."
+        )}
+        <div id="bot-task-cross-endpoint-warn" class="task-cross-endpoint-warn" hidden></div>
+        <div class="field" id="bot-task-share-field">
+          <label class="checkbox-row">
+            <input type="checkbox" name="task_share_parent_context" id="bot-task-share-parent-context" ${b.task_share_parent_context ? "checked" : ""}>
+            <span>Share parent conversation history across endpoints</span>
+          </label>
+          <div class="hint">When a task runs on a different model endpoint from this bot, parent snapshots, read_parent_history, list_tasks, and sibling read_task are withheld by default (MEMORY.md and workspace files stay available). Enable to send parent history across endpoints.</div>
+        </div>
         <div class="field-row">
           ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
           ${field("Context window", `<input type="number" name="context_window" min="0" value="${b.context_window > 0 ? escAttr(String(b.context_window)) : ""}" placeholder="inherit from model (default 262144)">`, "Leave blank or 0 to inherit the resolved model's context window")}
@@ -22143,10 +22299,35 @@ function openBotModal(existing, podId, opts = {}) {
         const tabBtn = root.querySelector(`.tab[data-tab="${opts.tab}"]`);
         if (tabBtn) switchTab(tabBtn);
       }
+      const syncBotCrossWarn = (llmData) => {
+        const chatSel = root.querySelector("#bot-llm-model-select");
+        const taskSel = root.querySelector("#bot-task-llm-model-select");
+        const warn = root.querySelector("#bot-task-cross-endpoint-warn");
+        const shareCb = root.querySelector("#bot-task-share-parent-context");
+        if (!chatSel || !taskSel || !warn) return;
+        const cross = isCrossEndpointTaskModels(llmData || accountLLMCache, chatSel.value, taskSel.value, state.me);
+        if (!cross) {
+          warn.hidden = true;
+          warn.innerHTML = "";
+          return;
+        }
+        const shareOn = Boolean(shareCb && shareCb.checked);
+        const encNote = pod && pod.encrypted ? " Saving this on an encrypted Pod requires explicit confirmation." : "";
+        warn.innerHTML = shareOn
+          ? `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt, MEMORY.md, parent conversation snapshots, and read_parent_history results on a different endpoint than this bot.${esc(encNote)}`
+          : `<strong>Different model endpoint:</strong> Tasks on this model will receive their prompt and MEMORY.md on a different endpoint than this bot. Parent snapshots, read_parent_history, list_tasks, and sibling task transcripts are withheld unless you opt in below.${esc(encNote)}`;
+        warn.hidden = false;
+      };
+      syncBotCrossWarn(typeof accountLLMCache !== "undefined" ? accountLLMCache : null);
+      for (const selId of ["#bot-llm-model-select", "#bot-task-llm-model-select", "#bot-task-share-parent-context"]) {
+        const el = root.querySelector(selId);
+        if (el) el.addEventListener("change", () => syncBotCrossWarn(accountLLMCache));
+      }
       if (typeof refreshAccountLLMCache === "function") void refreshAccountLLMCache().then((llmData) => {
         if (!llmData) return;
         const chatSel = root.querySelector("#bot-llm-model-select");
         const visSel = root.querySelector("#bot-vision-llm-model-select");
+        const taskSel = root.querySelector("#bot-task-llm-model-select");
         if (chatSel && chatSel.isConnected) {
           const cur = chatSel.value || chatSel.dataset.selectedId || "";
           chatSel.innerHTML = renderBotModelSelectHTML(llmData, cur, "chat");
@@ -22157,6 +22338,12 @@ function openBotModal(existing, podId, opts = {}) {
           visSel.innerHTML = renderBotModelSelectHTML(llmData, cur, "vision");
           visSel.value = cur;
         }
+        if (taskSel && taskSel.isConnected) {
+          const cur = taskSel.value || taskSel.dataset.selectedId || "";
+          taskSel.innerHTML = renderBotModelSelectHTML(llmData, cur, "task");
+          taskSel.value = cur;
+        }
+        syncBotCrossWarn(llmData);
         const f = root.querySelector('form[data-form="bot"]');
         if (f && botAutosave && botAutosave.form === f && !botAutosave.timer && !botAutosave.saving) {
           botAutosave.lastJSON = JSON.stringify(collectBotBody(f));
@@ -25939,6 +26126,10 @@ function collectBot(form) {
     vision_model: form.querySelector('[name="vision_model"]') ? get("vision_model") : (existing ? existing.vision_model || "" : ""),
     llm_model_id: get("llm_model_id"),
     vision_llm_model_id: get("vision_llm_model_id"),
+    task_llm_model_id: form.querySelector('[name="task_llm_model_id"]') ? get("task_llm_model_id") : (existing ? existing.task_llm_model_id || "" : ""),
+    task_share_parent_context: form.querySelector('input[name="task_share_parent_context"]')
+      ? Boolean(form.querySelector('input[name="task_share_parent_context"]').checked)
+      : Boolean(existing && existing.task_share_parent_context),
     reasoning_effort: get("reasoning_effort"),
     temperature: parseFloat(get("temperature")),
     context_window: cwParsed,
@@ -26329,7 +26520,34 @@ async function runBotAutosave(st) {
   st.saving = true;
   if (botAutosave === st) setBotAutosaveStatus("Saving…");
   try {
-    const updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
+    let updated;
+    try {
+      updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
+    } catch (e) {
+      if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
+        const msg = body.task_share_parent_context
+          ? "This encrypted Pod will send task prompts, MEMORY.md, and parent conversation history (snapshots and read_parent_history) to a different model endpoint.\n\nConfirm this change?"
+          : "This encrypted Pod will send task prompts and MEMORY.md to a different model endpoint than this bot.\n\nConfirm this change?";
+        if (confirm(msg)) {
+          updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body: { ...body, confirm_cross_endpoint: true } });
+        } else {
+          const savedBot = findBot(st.botId);
+          if (savedBot && st.form) {
+            const taskSel = st.form.querySelector("#bot-task-llm-model-select");
+            const chatSel = st.form.querySelector("#bot-llm-model-select");
+            const shareCb = st.form.querySelector("#bot-task-share-parent-context");
+            if (taskSel) taskSel.value = savedBot.task_llm_model_id || "";
+            if (chatSel) chatSel.value = savedBot.llm_model_id || "";
+            if (shareCb) shareCb.checked = Boolean(savedBot.task_share_parent_context);
+            st.lastJSON = JSON.stringify(collectBotBody(st.form));
+          }
+          if (botAutosave === st) setBotAutosaveStatus("Change cancelled");
+          return;
+        }
+      } else {
+        throw e;
+      }
+    }
     st.lastJSON = json;
     st.lastDisableAutoTasks = nextDisableAutoTasks;
     st.savedAny = true;
@@ -26393,7 +26611,19 @@ async function saveBot(form) {
   if (btn) btn.disabled = true;
   let created = null;
   try {
-    created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
+    try {
+      created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
+    } catch (e) {
+      if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
+        if (confirm("This encrypted Pod will send task prompts and MEMORY.md (and parent history if enabled) to a different model endpoint.\n\nConfirm creating this bot?")) {
+          created = await api(`/api/pods/${podId}/bots`, { method: "POST", body: { ...body, confirm_cross_endpoint: true } });
+        } else {
+          return;
+        }
+      } else {
+        throw e;
+      }
+    }
     if (state.closedPods.delete(podId)) persistClosedPods();
     toast("Bot created", "ok");
     closeModal();
@@ -26549,7 +26779,9 @@ async function handleAccountLLMChangedRemote() {
     if (!me) return;
     updateMe(me);
     await refreshAccountLLMCache();
+    renderSidebar();
     renderHeader();
+    updateThreadHead();
     syncLLMGateUI();
     const root = $("#modal-root");
     const onboardingOpen = Boolean(root && root.querySelector("#llm-onboarding-form"));
@@ -26901,7 +27133,9 @@ async function saveLLMOnboarding(form) {
     await api("/api/account/llm/default", { method: "PUT", body: { llm_model_id: m.id } });
     updateMe(await api("/api/me"));
     await refreshAccountLLMCache();
+    renderSidebar();
     renderHeader();
+    updateThreadHead();
     syncLLMGateUI();
     notifyAccountLLMChangedLocal();
     closeModal();
@@ -26927,15 +27161,15 @@ async function refreshAccountLLMCache() {
   }
 }
 
-function renderBotModelSelectHTML(llmData, currentId, kind = "chat") {
-  const opts = buildBotModelOptions(llmData, currentId, state.me, { kind });
+function renderBotModelSelectHTML(llmData, currentId, kind = "chat", opts = {}) {
+  const built = buildBotModelOptions(llmData, currentId, state.me, { kind, ...opts });
   const parts = [];
   const cur = String(currentId || "").trim();
-  parts.push(`<option value="" ${cur === "" ? "selected" : ""}>${esc(opts.defaultOption.label)}</option>`);
-  if (opts.unavailableOption) {
-    parts.push(`<option value="${escAttr(opts.unavailableOption.value)}" selected>${esc(opts.unavailableOption.label)}</option>`);
+  parts.push(`<option value="" ${cur === "" ? "selected" : ""}>${esc(built.defaultOption.label)}</option>`);
+  if (built.unavailableOption) {
+    parts.push(`<option value="${escAttr(built.unavailableOption.value)}" selected>${esc(built.unavailableOption.label)}</option>`);
   }
-  for (const g of opts.groups) {
+  for (const g of built.groups) {
     const itemsHtml = g.items
       .map((it) => `<option value="${escAttr(it.value)}" ${it.value === cur ? "selected" : ""}>${esc(it.label)}</option>`)
       .join("");
@@ -29995,6 +30229,7 @@ async function handleFormSubmit(form) {
   if (kind === "pod") return savePod(form);
   if (kind === "bot") return saveBot(form);
   if (kind === "task-edit") return saveEditTask(form);
+  if (kind === "task-create-options") return saveNewTaskOptions(form);
   if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);
@@ -39425,7 +39660,7 @@ function handleBotUpdated(ev) {
   if (isTaskBot(bot)) {
     // Task mutation: only task-identity/lifecycle/live fields change; never
     // overwrite the parent bot's nested roster or the task's frozen context.
-    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
     // task_title / task_description (+ *_manual) are omitted when empty, so a
@@ -39436,7 +39671,7 @@ function handleBotUpdated(ev) {
   } else {
     // Real-bot update. Only copy the mutable live/config keys; the payload for a
     // real-bot update omits `tasks`, so the nested task roster is preserved.
-    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "llm_model_id", "vision_llm_model_id", "context_window", "latest_reply_seq", "active_schedule_count", "archived", "disable_auto_tasks"]) {
+    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "llm_model_id", "vision_llm_model_id", "task_llm_model_id", "task_share_parent_context", "context_window", "latest_reply_seq", "active_schedule_count", "archived", "disable_auto_tasks"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
   }
@@ -40768,6 +41003,9 @@ document.addEventListener("click", (e) => {
       break;
     case "new-task":
       void newTaskMenuAction(el.dataset.botId);
+      break;
+    case "new-task-options":
+      openNewTaskOptionsModal(el.dataset.botId);
       break;
     case "bot-menu-archive": {
       const b = findBot(el.dataset.botId);
@@ -42235,6 +42473,12 @@ async function init() {
     updateMe(await api("/api/me"));
     renderHeader();
     syncTwaPttArm();
+    if (typeof refreshAccountLLMCache === "function") {
+      void refreshAccountLLMCache().then(() => {
+        renderSidebar();
+        updateThreadHead();
+      });
+    }
   } catch {
     /* the header degrades gracefully without /api/me */
   }

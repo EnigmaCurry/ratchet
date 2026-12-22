@@ -6986,6 +6986,52 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .task-status-pill.open { color: var(--green); border-color: rgba(126, 231, 135, 0.4); background: rgba(126, 231, 135, 0.08); }
 .task-status-pill.closed { color: var(--text-faint); border-color: var(--border-strong); background: transparent; }
 
+/* Task model badge shown on sidebar rows and tile headers when a task runs on a different model from its parent. */
+.task-model-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 112px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--accent, #4f9cf9);
+  border: 1px solid rgba(79, 156, 249, 0.35);
+  background: rgba(79, 156, 249, 0.1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+.chat-tile-head .task-model-badge {
+  max-width: 160px;
+}
+.task-model-badge.unavailable {
+  color: var(--warn, #e3b341);
+  border-color: rgba(227, 179, 65, 0.45);
+  background: rgba(227, 179, 65, 0.12);
+}
+
+/* Cross-endpoint task context warning banner in Bot Settings & New Task Options modal. */
+.task-cross-endpoint-warn {
+  margin: 8px 0 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius, 8px);
+  border: 1px solid rgba(227, 179, 65, 0.45);
+  background: rgba(227, 179, 65, 0.1);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.task-cross-endpoint-warn strong {
+  color: var(--warn, #e3b341);
+}
+@media (max-width: 600px) {
+  .task-model-badge { max-width: 84px; font-size: 9px; padding: 1px 5px; }
+  .chat-tile-head .task-model-badge { max-width: 108px; }
+}
+
 /* Compact structured task_event meta cards (parent timeline + task thread). */
 .msg.task-event-card {
   display: block;

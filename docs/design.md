@@ -666,15 +666,70 @@ sequenceDiagram
     `send_bot_message` reply attempt to that peer during the same turn is
     refused with an explicit user-owned-turn error explaining why.
 
-### 8.3 Config Inheritance & Shared Workspace
+### 8.3 Config Inheritance, Per-Task Models & Shared Workspace
 
-- **`effectiveBot` (live overlay):** before every LLM iteration, a task's parent
-  is re-read and its live `Model`, `VisionModel`, `ReasoningEffort`,
-  `Temperature`, `ContextWindow`, `SystemPrompt`, `Env`, `DisabledSkills`,
-  `TTSEnabled`, `TTSVoice`, `TTSStyle`, `TTSStylePrompt`, `AvatarHead`,
-  `AvatarConfig`, and `DefaultCwd` are overlaid onto the task row. The task's own
-  identity fields (`ID`, `Name`, `Kind`, `ParentBotID`, task text/metadata,
-  `State`, `ActiveCheckpointID`) are preserved. A real bot is returned unchanged.
+- **Single shared live overlay (`model.ResolveEffectiveBot` / `model.OverlayTaskFromParent`):**
+  `actor.Engine.effectiveBot`, `llm.Router.ResolveBotModel`, and
+  `server.Server.effectiveBotForRequest` all share the exact same resolution
+  helper so they never disagree. Before every LLM iteration, compaction, vision,
+  or TTS summary call, a task's parent is re-read and its live `Model`,
+  `VisionModel`, `VisionLLMModelID`, `Temperature`, `SystemPrompt`, `Env`,
+  `DisabledSkills`, `TTSEnabled`, `TTSVoice`, `TTSStyle`, `TTSStylePrompt`,
+  `AvatarHead`, `AvatarConfig`, `DefaultCwd`, and `TaskShareParentContext` are
+  overlaid onto the task row while preserving the task's identity, metadata,
+  `State`, `ActiveCheckpointID`, and fixed per-task `LLMModelID`.
+- **Three-level task model precedence:**
+  1. The task row's own `llm_model_id` (optional per-task choice in
+     `TaskCreateRequest` / "New task with options…", fixed for the task's life
+     and rejected on `PUT /api/bots/{taskID}`).
+  2. The parent bot's live `task_llm_model_id` ("Model for tasks" in Bot
+     Settings; applies to both `one_off` and `open_ended` tasks, whether
+     started by `start_task` or by the user; changing it affects new tasks and
+     in-flight tasks with no explicit override).
+  3. The parent bot's own chat model (`parent.llm_model_id` → Account Default).
+  Bots cannot choose a model (`start_task` has no model parameter). Selectable
+  task models must be accessible to the Pod owner (and the acting editor when
+  distinct), enabled (model + endpoint), and tool-capable (`supports_tools`),
+  validated server-side on save and again at every use.
+- **Model-specific settings, vision, metadata, compaction, voice & usage:**
+  - When a task uses a task-specific model (level 1 or 2), its context window
+    (and compaction thresholds) and default reasoning effort come from the chosen
+    model's record rather than the parent's `ContextWindow` / `ReasoningEffort`.
+  - A pre-turn overflow check runs before calling the provider so a live switch
+    to a smaller-window task model compacts older history first (or surfaces a
+    legible error notice if still over budget — never a provider 400 loop).
+  - Task compaction and task TTS/voice summaries run on the task's model.
+  - Vision uses the task's model if it supports vision, otherwise the parent
+    bot's vision model.
+  - Async task title/description generation (`task_metadata.go`) stays on the
+    parent bot's model.
+  - Usage ledger rows attribute every call to the model actually used (task
+    model or fallback) with `(BotID = parent.ID, TaskID = task.ID)` across all
+    purposes (`turn`, `compaction`, `vision`, `voice_summary`, `tts_text`), and
+    `task_title` to the parent's model with `(parent.ID, task.ID)`.
+- **Fallback & deduped notice:** if a task's chosen model is deleted, disabled,
+  has a disabled endpoint, has its grant revoked/dormant, or loses
+  `supports_tools` (including mid-task or in `verifyTargetBeforeDispatch`), the
+  task falls back directly to the parent bot's model (never a third model) and
+  appends a UI-only `system_notice` once per `(model_id, cause)` tracked in
+  `bots.task_fallback_noticed_key` (cleared if the model recovers so a later
+  loss notifies again). Notices and UI badges never disclose an inaccessible
+  model's name, wire ID, or grantor (showing `"unavailable model"`). Grant
+  budget exhaustion (`model.ErrGrantBudgetExceeded`) is explicitly **not** a
+  fallback trigger and fails closed.
+- **Cross-endpoint isolation & encrypted Pods:** when a task's model runs on a
+  different endpoint ID from its parent's model, the task still receives its
+  prompt, `MEMORY.md` (with a UI warning), and workspace files, but parent
+  conversation context (`task_context_snapshot` suppressed at both creation and
+  prompt assembly, `read_parent_history`, `list_tasks`, and sibling `read_task`)
+  is withheld with legible refusals unless the parent bot has opted in via
+  `task_share_parent_context`. On encrypted Pods, saving a cross-endpoint task
+  model, enabling `task_share_parent_context`, or creating a task pinned to a
+  cross-endpoint model requires explicit `confirm_cross_endpoint: true`
+  (`409 cross_endpoint_confirmation_required` otherwise). `GET /api/account/llm`
+  exposes response-scoped opaque `endpoint_group` tokens across own and granted
+  models so the UI detects cross-endpoint combinations without exposing
+  `endpoint_id` or `base_url` on granted views.
 - **`WorkspaceBotName`:** filesystem-scoped resources — `/workspace/bots/<name>/`
   (MEMORY.md), per-bot skills, and avatars — resolve to the **parent's live
   name** for a task, never the internal `<parent>--t<N>` slug, so a task and its
@@ -789,7 +844,7 @@ sequenceDiagram
 | Endpoint | Method | Effect |
 | :--- | :--- | :--- |
 | `/api/bots/{botID}/tasks` | `GET` | List a real bot's child tasks (viewer). A task ID is rejected `400` ("tasks cannot have child tasks"). |
-| `/api/bots/{botID}/tasks` | `POST` | Create a task child (`TaskCreateRequest`: `title`, `description`, `prompt`, all optional; with no prompt/description the task is created blank and is not woken). `400` for a task parent; `409` if the parent is archived; `423` if locked; `201` with the task on success. |
+| `/api/bots/{botID}/tasks` | `POST` | Create a task child (`TaskCreateRequest`: `title`, `description`, `prompt`, optional `llm_model_id`, optional `confirm_cross_endpoint`; with no prompt/description the task is created blank and is not woken). `400` for a task parent or invalid/non-tool/disabled/inaccessible `llm_model_id`; `409` if the parent is archived or if an encrypted Pod requires `confirm_cross_endpoint: true`; `423` if locked; `201` with the task on success. |
 | `/api/bots/{botID}/close` | `POST` | User-initiated close (cancels turn, schedules, hands jobs over). Optional JSON body `{ notify_parent, summary, output, facts }`; an empty body / `io.EOF` closes silently (`notify_parent=false`). `notify_parent=true` marks the task reported and wakes the parent with the deliverable. `200` with the updated task. |
 | `/api/bots/{botID}/reopen` | `POST` | Reopen a closed task. `409` if the parent is archived. |
 | `/api/bots/{botID}` | `PUT` | On a task, only `task_title` and `task_description` are mutable (trimmed); any other field is rejected `400`. The edit is applied atomically and field-selectively (`Store.PatchTaskMetadata`): an omitted field keeps its value and manual flag, so a partial save never clobbers metadata inferred concurrently. Editing a field pins its manual flag (`task_title_manual` / `task_description_manual`) unless both the old and new values are blank, so saving only a description on a blank task leaves title inference open. A change to a non-empty title logs a `titled` `task_event`; the update broadcasts `bot_updated`. |

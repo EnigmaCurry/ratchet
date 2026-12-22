@@ -10,6 +10,8 @@ import {
   buildBotModelOptions,
   buildResetBotModelPayload,
   formatShareAllToast,
+  isCrossEndpointTaskModels,
+  resolveTaskModelBadge,
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
@@ -232,4 +234,68 @@ test("formatShareAllToast reports newly granted users and defaults_set without d
     "Shared with 0 new users (default set for 1)",
   );
   assert.equal(formatShareAllToast(null), "Shared with all users");
+});
+
+test("buildBotModelOptions kind=task filters to enabled tool-capable models and hides inaccessible IDs", () => {
+  const llmData = {
+    default_llm_model_id: "m-a",
+    endpoints: [{ id: "ep1", name: "Local", enabled: true }],
+    models: [
+      { id: "m-a", endpoint_id: "ep1", endpoint_group: "ep-1", model_id: "a", display_name: "Model A", enabled: true, supports_tools: true },
+      { id: "m-notool", endpoint_id: "ep1", endpoint_group: "ep-1", model_id: "nt", display_name: "NoTool", enabled: true, supports_tools: false },
+      { id: "m-off", endpoint_id: "ep1", endpoint_group: "ep-1", model_id: "off", display_name: "Off", enabled: false, supports_tools: true },
+    ],
+    granted_models: [
+      { id: "m-g-ok", endpoint_group: "ep-2", model_id: "g-ok", display_name: "Granted Tool", shared_by: "@admin", enabled: true, supports_tools: true },
+      { id: "m-g-notool", endpoint_group: "ep-2", model_id: "g-nt", display_name: "Granted NoTool", shared_by: "@admin", enabled: true, supports_tools: false },
+    ],
+  };
+  const opts = buildBotModelOptions(llmData, "", null, { kind: "task" });
+  assert.equal(opts.defaultOption.label, "Inherit from bot model");
+  const allVals = opts.groups.flatMap((g) => g.items.map((i) => i.value));
+  assert.deepEqual(allVals, ["m-a", "m-g-ok"]);
+
+  // Inaccessible model ID must NOT leak its ID, name, or grantor.
+  const hidden = buildBotModelOptions(llmData, "secret-model-id-xyz", null, { kind: "task" });
+  assert.ok(hidden.unavailableOption);
+  assert.equal(hidden.unavailableOption.label, "⚠ unavailable model");
+  assert.equal(hidden.unavailableOption.label.includes("secret-model-id-xyz"), false);
+});
+
+test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group and non-leaking fallback label", () => {
+  const llmData = {
+    default_llm_model_id: "m-a1",
+    endpoints: [{ id: "ep1", name: "Local", enabled: true }],
+    models: [
+      { id: "m-a1", endpoint_id: "ep1", endpoint_group: "ep-1", model_id: "a1", display_name: "Model A1", enabled: true, supports_tools: true },
+      { id: "m-a2", endpoint_id: "ep1", endpoint_group: "ep-1", model_id: "a2", display_name: "Model A2", enabled: true, supports_tools: true },
+    ],
+    granted_models: [
+      { id: "m-b1", endpoint_group: "ep-2", model_id: "b1", display_name: "Model B1", shared_by: "@admin", enabled: true, supports_tools: true },
+    ],
+  };
+
+  assert.equal(isCrossEndpointTaskModels(llmData, "m-a1", "", null), false);
+  assert.equal(isCrossEndpointTaskModels(llmData, "m-a1", "m-a2", null), false);
+  assert.equal(isCrossEndpointTaskModels(llmData, "m-a1", "m-b1", null), true);
+  assert.equal(isCrossEndpointTaskModels(llmData, "", "m-b1", null), true);
+
+  const parent = { id: "b1", kind: "bot", llm_model_id: "m-a1", task_llm_model_id: "" };
+  // Inheriting parent -> no badge.
+  assert.equal(resolveTaskModelBadge({ id: "t1", kind: "task", llm_model_id: "" }, parent, llmData, null), null);
+  // Same model as parent -> no badge.
+  assert.equal(resolveTaskModelBadge({ id: "t1", kind: "task", llm_model_id: "m-a1" }, parent, llmData, null), null);
+  // Different accessible model -> shows display name.
+  const b1 = resolveTaskModelBadge({ id: "t1", kind: "task", llm_model_id: "m-b1" }, parent, llmData, null);
+  assert.equal(b1.label, "Model B1");
+  assert.equal(b1.unavailable, false);
+  // Inherited from parent.task_llm_model_id -> shows display name.
+  const b2 = resolveTaskModelBadge({ id: "t2", kind: "task", llm_model_id: "" }, { ...parent, task_llm_model_id: "m-a2" }, llmData, null);
+  assert.equal(b2.label, "Model A2");
+  assert.equal(b2.unavailable, false);
+  // Inaccessible model -> shows "unavailable model" with no leak.
+  const b3 = resolveTaskModelBadge({ id: "t3", kind: "task", llm_model_id: "foreign-secret-id" }, parent, llmData, null);
+  assert.equal(b3.label, "unavailable model");
+  assert.equal(b3.unavailable, true);
+  assert.equal(b3.title.includes("foreign-secret-id"), false);
 });

@@ -148,15 +148,93 @@ export function formatContextWindow(tokens) {
 }
 
 /**
- * Builds structured option groups for Bot Settings model & vision dropdowns.
+ * Looks up a model row by ID in the viewer's own or granted models.
+ */
+export function findAccessibleModel(llmData, modelId) {
+  const id = String(modelId || "").trim();
+  if (!id || !llmData) return null;
+  const models = Array.isArray(llmData.models) ? llmData.models : [];
+  const granted = Array.isArray(llmData.granted_models) ? llmData.granted_models : [];
+  return models.find((m) => m && m.id === id) || granted.find((m) => m && m.id === id) || null;
+}
+
+/**
+ * Resolves a bot's effective chat model row ID (explicit or account default).
+ */
+export function resolveEffectiveModelId(modelId, llmData, me) {
+  const explicit = String(modelId || "").trim();
+  if (explicit) return explicit;
+  return String((llmData && llmData.default_llm_model_id) || (me && me.default_llm_model_id) || "").trim();
+}
+
+/**
+ * Returns the opaque endpoint equivalence token for a model row ID, or ""
+ * when unknown/inaccessible.
+ */
+export function resolveModelEndpointGroup(llmData, modelId, me) {
+  const effId = resolveEffectiveModelId(modelId, llmData, me);
+  if (!effId) return "";
+  const m = findAccessibleModel(llmData, effId);
+  if (!m) return "";
+  return String(m.endpoint_group || m.endpoint_id || "").trim();
+}
+
+/**
+ * Reports whether taskModelId resolves to a different endpoint from parentModelId.
+ * Empty taskModelId inherits the parent's model (same endpoint -> false).
+ */
+export function isCrossEndpointTaskModels(llmData, parentModelId, taskModelId, me) {
+  const taskId = String(taskModelId || "").trim();
+  if (!taskId) return false;
+  const taskGroup = resolveModelEndpointGroup(llmData, taskId, me);
+  if (!taskGroup) return false;
+  const parentGroup = resolveModelEndpointGroup(llmData, parentModelId, me);
+  if (!parentGroup) return true;
+  return taskGroup !== parentGroup;
+}
+
+/**
+ * Computes the model badge for a task when its effective model differs from
+ * its parent bot's model. Returns null when the task inherits or matches the
+ * parent's model. Never reveals model names, wire IDs, or grantors for models
+ * the viewer cannot access (shows "unavailable model").
+ */
+export function resolveTaskModelBadge(task, parent, llmData, me) {
+  if (!task || task.kind !== "task") return null;
+  const own = String(task.llm_model_id || "").trim();
+  const parentTask = String((parent && parent.task_llm_model_id) || "").trim();
+  const overrideId = own || parentTask;
+  if (!overrideId) return null;
+  const parentEffId = resolveEffectiveModelId(parent && parent.llm_model_id, llmData, me);
+  if (parentEffId && overrideId === parentEffId) return null;
+  const m = findAccessibleModel(llmData, overrideId);
+  if (!m || !m.enabled || !m.supports_tools) {
+    return {
+      label: "unavailable model",
+      unavailable: true,
+      title: "Task model is unavailable (will fall back to parent bot's model)",
+    };
+  }
+  const label = String(m.display_name || m.model_id || "").trim() || "model";
+  const sourceNote = own ? "Pinned task model" : "Inherited from parent bot's task model";
+  return {
+    label,
+    unavailable: false,
+    title: `${sourceNote}: ${label}`,
+  };
+}
+
+/**
+ * Builds structured option groups for Bot Settings model, vision, and task
+ * model dropdowns.
  *
  * @param {object|null} llmData - Response from GET /api/account/llm
- * @param {string} currentId - Current bot.llm_model_id or bot.vision_llm_model_id
+ * @param {string} currentId - Current model row ID
  * @param {object|null} me - /api/me payload
- * @param {{ kind?: "chat"|"vision" }} opts
+ * @param {{ kind?: "chat"|"vision"|"task", defaultLabel?: string }} opts
  */
 export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
-  const kind = opts.kind === "vision" ? "vision" : "chat";
+  const kind = opts.kind === "vision" ? "vision" : opts.kind === "task" ? "task" : "chat";
   const selected = String(currentId || "").trim();
   const endpoints = Array.isArray(llmData && llmData.endpoints) ? llmData.endpoints : [];
   const models = Array.isArray(llmData && llmData.models) ? llmData.models : [];
@@ -164,7 +242,9 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
   const epById = new Map(endpoints.map((ep) => [ep.id, ep]));
 
   let defaultLabel = "Account default";
-  if (kind === "vision") {
+  if (kind === "task") {
+    defaultLabel = opts.defaultLabel || "Inherit from bot model";
+  } else if (kind === "vision") {
     const defVisId = (llmData && llmData.default_vision_llm_model_id) || (me && me.default_vision_llm_model_id) || "";
     const defVisModel = defVisId ? (models.find((m) => m.id === defVisId) || grantedModels.find((m) => m.id === defVisId)) : null;
     const defVisEp = defVisModel ? epById.get(defVisModel.endpoint_id) : null;
@@ -203,12 +283,16 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
       label: baseLabel + suffix,
       contextWindow: Number(m.context_window) || 0,
       supportsVision: Boolean(m.supports_vision),
+      supportsTools: Boolean(m.supports_tools),
+      endpointGroup: String(m.endpoint_group || m.endpoint_id || ""),
     };
   };
 
+  const eligible = (m) => Boolean(m && m.enabled && (kind !== "task" || m.supports_tools));
+
   for (const ep of endpoints) {
     if (!ep.enabled) continue;
-    const epModels = models.filter((m) => m.endpoint_id === ep.id && m.enabled);
+    const epModels = models.filter((m) => m.endpoint_id === ep.id && eligible(m));
     if (!epModels.length) continue;
     groups.push({
       label: ep.name || ep.base_url,
@@ -216,7 +300,7 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
     });
   }
 
-  const enabledGranted = grantedModels.filter((m) => m && m.enabled);
+  const enabledGranted = grantedModels.filter(eligible);
   if (enabledGranted.length) {
     groups.push({
       label: "Shared with you",
@@ -233,12 +317,24 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
   let unavailableOption = null;
   if (selected && !foundSelected) {
     const existing = models.find((m) => m.id === selected) || grantedModels.find((m) => m.id === selected);
-    const reason = existing ? "disabled" : "deleted or unavailable";
-    const name = existing ? (existing.display_name || existing.model_id) : selected;
-    unavailableOption = {
-      value: selected,
-      label: `⚠ Unavailable model (${name} — ${reason})`,
-    };
+    if (kind === "task" && !existing) {
+      // Never leak inaccessible model IDs, names, or grantors to viewers who lack access.
+      unavailableOption = {
+        value: selected,
+        label: "⚠ unavailable model",
+      };
+    } else {
+      const reason = !existing
+        ? "deleted or unavailable"
+        : kind === "task" && existing.enabled && !existing.supports_tools
+          ? "no tool support"
+          : "disabled";
+      const name = existing ? (existing.display_name || existing.model_id) : selected;
+      unavailableOption = {
+        value: selected,
+        label: `⚠ Unavailable model (${name} — ${reason})`,
+      };
+    }
   }
 
   return {
@@ -266,6 +362,8 @@ export function buildResetBotModelPayload(bot, purpose = "chat") {
     vision_model: b.vision_model || "",
     llm_model_id: purpose === "vision" ? (b.llm_model_id || "") : "",
     vision_llm_model_id: purpose === "vision" ? "" : (b.vision_llm_model_id || ""),
+    task_llm_model_id: b.task_llm_model_id || "",
+    task_share_parent_context: Boolean(b.task_share_parent_context),
     reasoning_effort: b.reasoning_effort || "",
     temperature: typeof b.temperature === "number" ? b.temperature : 0.7,
     context_window: Number(b.context_window) || 0,
