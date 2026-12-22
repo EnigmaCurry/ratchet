@@ -80,7 +80,7 @@ func TestPrecedenceBotOverPodOverGlobal(t *testing.T) {
 	for i, s := range got {
 		names[i] = s.Name
 	}
-	if want := []string{"alpha", "bravo", "common", "podium"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"alpha", "bravo", "common", "mcp", "podium"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("names = %v, want %v", names, want)
 	}
 
@@ -105,13 +105,17 @@ func TestDisabledFiltering(t *testing.T) {
 	pod := model.Pod{ID: "p", DisabledSkills: []string{"alpha"}}
 	bot := model.Bot{Name: "b", DisabledSkills: []string{"bravo"}}
 
-	// ResolveForBot omits disabled skills entirely.
+	// ResolveForBot omits disabled skills entirely (built-in mcp stays enabled).
 	resolved, err := m.ResolveForBot(context.Background(), pod, bot)
 	if err != nil {
 		t.Fatalf("ResolveForBot: %v", err)
 	}
-	if len(resolved) != 1 || resolved[0].Name != "charlie" {
-		t.Fatalf("resolved = %+v", resolved)
+	resolvedNames := make([]string, len(resolved))
+	for i, s := range resolved {
+		resolvedNames[i] = s.Name
+	}
+	if want := []string{"charlie", "mcp"}; !reflect.DeepEqual(resolvedNames, want) {
+		t.Fatalf("resolved = %v, want %v", resolvedNames, want)
 	}
 
 	// ListAll keeps disabled skills with Enabled=false.
@@ -119,8 +123,8 @@ func TestDisabledFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAll: %v", err)
 	}
-	if len(all) != 3 {
-		t.Fatalf("ListAll len = %d", len(all))
+	if len(all) != 4 {
+		t.Fatalf("ListAll len = %d, want 4", len(all))
 	}
 	enabled := map[string]bool{}
 	for _, s := range all {
@@ -155,7 +159,7 @@ func TestReapedPodCacheFallback(t *testing.T) {
 		names[i] = s.Name
 	}
 	sort.Strings(names)
-	if want := []string{"cached-bot", "cached-pod"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"cached-bot", "cached-pod", "mcp"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("names = %v, want %v", names, want)
 	}
 	if !sandbox.listCalled {
@@ -296,6 +300,63 @@ func TestInstallPodScopeRunsBashAndRecordsSource(t *testing.T) {
 	}
 	if len(store.sources) != 1 {
 		t.Fatalf("sources recorded = %d", len(store.sources))
+	}
+}
+
+func TestBuiltinMCPSkillDiscoveryOverrideAndRead(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir, nil, nil)
+
+	// Built-in mcp skill is present by default.
+	got, err := m.ResolveForBot(context.Background(), model.Pod{ID: "p1"}, model.Bot{Name: "b1"})
+	if err != nil {
+		t.Fatalf("ResolveForBot: %v", err)
+	}
+	var mcpMeta *model.SkillMeta
+	for i := range got {
+		if got[i].Name == "mcp" {
+			mcpMeta = &got[i]
+		}
+	}
+	if mcpMeta == nil {
+		t.Fatalf("built-in mcp skill not discovered: %+v", got)
+	}
+	if mcpMeta.Scope != scopeBuiltin {
+		t.Errorf("mcp scope = %q, want %q", mcpMeta.Scope, scopeBuiltin)
+	}
+	if mcpMeta.SandboxPath != BuiltinSkillsRoot+"/mcp/SKILL.md" {
+		t.Errorf("mcp sandbox path = %q", mcpMeta.SandboxPath)
+	}
+
+	// ReadBuiltinFile returns the embedded content and rejects traversal.
+	body, ok := ReadBuiltinFile(mcpMeta.SandboxPath)
+	if !ok || !strings.Contains(body, "ratchet-mcp") || !strings.Contains(body, "@modelcontextprotocol/server-filesystem@1.0.0") {
+		t.Fatalf("ReadBuiltinFile(%q) failed or missing expected content", mcpMeta.SandboxPath)
+	}
+	if _, ok := ReadBuiltinFile(BuiltinSkillsRoot + "/../etc/passwd"); ok {
+		t.Fatal("ReadBuiltinFile allowed path traversal")
+	}
+
+	// A global skill named "mcp" overrides the built-in one.
+	writeSkill(t, dir, "mcp", "global override")
+	got2, err := m.ResolveForBot(context.Background(), model.Pod{ID: "p1"}, model.Bot{Name: "b1"})
+	if err != nil {
+		t.Fatalf("ResolveForBot override: %v", err)
+	}
+	for _, s := range got2 {
+		if s.Name == "mcp" && (s.Scope != scopeGlobal || s.Description != "global override") {
+			t.Fatalf("global override failed: %+v", s)
+		}
+	}
+
+	// DisabledSkills can disable the built-in skill.
+	m2 := NewManager(t.TempDir(), nil, nil)
+	got3, err := m2.ResolveForBot(context.Background(), model.Pod{ID: "p1", DisabledSkills: []string{"mcp"}}, model.Bot{Name: "b1"})
+	if err != nil {
+		t.Fatalf("ResolveForBot disabled: %v", err)
+	}
+	if len(got3) != 0 {
+		t.Fatalf("expected mcp to be disabled, got %+v", got3)
 	}
 }
 

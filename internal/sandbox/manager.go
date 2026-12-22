@@ -28,10 +28,11 @@ import (
 )
 
 const (
-	workspaceDir = "/workspace"
-	cipherDir    = "/var/lib/ratchet-cipher"
-	globalSkills = "/opt/ratchet/skills"
-	procsDir     = "/workspace/.ratchet/procs"
+	workspaceDir  = "/workspace"
+	cipherDir     = "/var/lib/ratchet-cipher"
+	globalSkills  = "/opt/ratchet/skills"
+	builtinSkills = "/opt/ratchet/builtin-skills"
+	procsDir      = "/workspace/.ratchet/procs"
 
 	// webTermTmuxSocket is the dedicated pod-wide tmux socket inside the
 	// container used by the interactive web terminal.
@@ -1527,6 +1528,9 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	env := []string{sshAgentEnv}
 	env = append(env, podEnv(req.Pod)...)
 	env = append(env, sortedEnv(req.BotEnv)...)
+	if botName := strings.TrimSpace(req.BotName); botName != "" {
+		env = append(env, "RATCHET_BOT="+botName)
+	}
 	env = append(env,
 		"RATCHET_CMD="+req.Command,
 		"RATCHET_LOG="+logPath,
@@ -1743,9 +1747,10 @@ func (m *SandboxManager) killLocked(ctx context.Context, ps *podState, pod model
 	return err
 }
 
-// ReadFile returns line-numbered text from /workspace or /opt/ratchet/skills.
+// ReadFile returns line-numbered text from /workspace, /opt/ratchet/skills, or
+// /opt/ratchet/builtin-skills.
 func (m *SandboxManager) ReadFile(ctx context.Context, pod model.Pod, path string, startLine, endLine int) (string, error) {
-	clean, err := validatePath(path, workspaceDir, globalSkills)
+	clean, err := validatePath(path, workspaceDir, globalSkills, builtinSkills)
 	if err != nil {
 		return "", err
 	}

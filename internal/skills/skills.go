@@ -22,9 +22,10 @@ import (
 
 // Scope constants for skills.
 const (
-	scopeBot    = "bot"
-	scopePod    = "pod"
-	scopeGlobal = "global"
+	scopeBot     = "bot"
+	scopePod     = "pod"
+	scopeGlobal  = "global"
+	scopeBuiltin = "builtin"
 )
 
 // Manager discovers and manages user-installable skills.
@@ -110,9 +111,17 @@ func (m *Manager) FormatSkillsIndex(skills []model.SkillMeta) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-// discover merges global, pod and bot skills with bot > pod > global precedence.
+// discover merges builtin, global, pod and bot skills with bot > pod > global > builtin precedence.
 func (m *Manager) discover(ctx context.Context, pod *model.Pod, bot *model.Bot) ([]model.SkillMeta, error) {
 	merged := map[string]model.SkillMeta{}
+
+	builtins, err := discoverBuiltin()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range builtins {
+		merged[s.Name] = s
+	}
 
 	globals, err := m.discoverGlobal()
 	if err != nil {

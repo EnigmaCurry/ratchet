@@ -18,6 +18,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/skills"
 	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 )
@@ -429,7 +430,7 @@ func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
 	res, err := e.deps.Sandbox.RunBash(tc.ctx, model.BashRequest{
 		Pod:          tc.pod,
 		BotID:        tc.bot.ID,
-		BotName:      tc.bot.Name,
+		BotName:      e.WorkspaceBotName(tc.ctx, tc.bot),
 		BotEnv:       tc.bot.Env,
 		Command:      command,
 		Cwd:          strArg(args, "cwd"),
@@ -487,6 +488,16 @@ func (e *Engine) toolReadFile(tc *toolCtx, args map[string]any) (string, error) 
 	// reaches for read_file on a /workspace/.../photo.png gets it on first try.
 	if visionMIME(cleanPath) != "" {
 		return e.toolViewImage(tc, map[string]any{"path": cleanPath})
+	}
+
+	// Serve built-in skills directly from the embedded FS so they work without
+	// waking a reaped Pod or requiring an immediate sandbox image rebuild.
+	if strings.HasPrefix(cleanPath, skills.BuiltinSkillsRoot+"/") {
+		content, ok := skills.ReadBuiltinFile(cleanPath)
+		if !ok {
+			return "", nil
+		}
+		return formatNumberedLines(content, start, end), nil
 	}
 
 	if strings.HasPrefix(cleanPath, "/workspace/uploads/") {
@@ -2178,6 +2189,38 @@ func (e *Engine) readBlob(podID, blobID string, start, end int) (string, error) 
 		return "", fmt.Errorf("blob storage is unavailable")
 	}
 	return e.deps.Blobs.ReadBlob(podID, blobID, start, end)
+}
+
+func formatNumberedLines(content string, startLine, endLine int) string {
+	if content == "" {
+		return ""
+	}
+	lines := strings.Split(content, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	start := startLine
+	if start <= 0 {
+		start = 1
+	}
+	end := endLine
+	if end <= 0 || end > len(lines) {
+		end = len(lines)
+	}
+	if start > len(lines) || start > end {
+		return ""
+	}
+	var sb strings.Builder
+	for i := start; i <= end; i++ {
+		if i > start {
+			sb.WriteByte('\n')
+		}
+		fmt.Fprintf(&sb, "%d: %s", i, lines[i-1])
+	}
+	return sb.String()
 }
 
 // ---- transcript formatting -------------------------------------------------
