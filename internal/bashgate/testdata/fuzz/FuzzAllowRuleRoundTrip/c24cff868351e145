@@ -1,0 +1,4 @@
+go test fuzz v1
+string("\x00\x87")
+string("\x00\xb4")
+string("0")

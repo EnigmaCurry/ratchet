@@ -378,6 +378,9 @@ func allowRuleMatches(cmd SimpleCommand, pattern string) bool {
 	}
 	var text []rune
 	for i, a := range cmd.Argv {
+		if !utf8.ValidString(a) {
+			return false // different bytes would look the same as runes
+		}
 		if i > 0 {
 			text = append(text, sepRune)
 		}
