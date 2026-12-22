@@ -1461,7 +1461,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		Name:          created.Slug,
 		DisplayName:   defaultBotDisplayName,
 		Model:         s.deps.Cfg.LLMDefaultModel,
-		ContextWindow: s.deps.Cfg.DefaultContextTokens,
+		ContextWindow: 0, // inherit from resolved model / server default
 		DefaultCwd:    "/workspace",
 		State:         model.BotStateSleeping,
 		AvatarConfig:  ensureDefaultRatchetThemeConfig("", ""),
@@ -2298,10 +2298,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	req.LLMModelID = strings.TrimSpace(req.LLMModelID)
 	req.VisionLLMModelID = strings.TrimSpace(req.VisionLLMModelID)
-	botOwnerID := strings.TrimSpace(pod.OwnerUserID)
-	if botOwnerID == "" {
-		botOwnerID = strings.TrimSpace(pod.CreatedBy)
-	}
+	botOwnerID := s.botOwnerUserIDForLLM(r.Context(), pod)
 	if req.LLMModelID != "" && s.deps.Store != nil {
 		if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, req.LLMModelID); merr != nil {
 			writeError(w, http.StatusBadRequest, "selected llm_model_id is not accessible to this account")
@@ -2317,8 +2314,9 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Model) == "" {
 		req.Model = s.deps.Cfg.LLMDefaultModel
 	}
-	if req.ContextWindow <= 0 && req.LLMModelID == "" {
-		req.ContextWindow = s.deps.Cfg.DefaultContextTokens
+	if req.ContextWindow < 0 {
+		writeError(w, http.StatusBadRequest, "context_window must be >= 0")
+		return
 	}
 	if strings.TrimSpace(req.DefaultCwd) == "" {
 		req.DefaultCwd = "/workspace"
@@ -2417,10 +2415,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	req.VisionLLMModelID = existing.VisionLLMModelID
 	var botOwnerID string
 	if pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID); perr == nil {
-		botOwnerID = strings.TrimSpace(pod.OwnerUserID)
-		if botOwnerID == "" {
-			botOwnerID = strings.TrimSpace(pod.CreatedBy)
-		}
+		botOwnerID = s.botOwnerUserIDForLLM(r.Context(), pod)
 	}
 	if body.LLMModelIDPtr != nil {
 		nextID := strings.TrimSpace(*body.LLMModelIDPtr)
@@ -4114,7 +4109,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	preRestorePod := pod
 	manifestRestored := false
 	restoredBots := []string{}
-	if restored, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
+	var importWarnings []string
+	if restored, warns, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
 		if rollbackOnErr {
 			_ = s.deletePodAndResources(context.Background(), pod)
 		}
@@ -4123,6 +4119,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	} else if present {
 		manifestRestored = true
 		restoredBots = restored
+		importWarnings = warns
 		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
 			pod = refreshed
 		}
@@ -4154,7 +4151,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 				Name:          ent.Name,
 				DisplayName:   ent.Name,
 				Model:         s.deps.Cfg.LLMDefaultModel,
-				ContextWindow: s.deps.Cfg.DefaultContextTokens,
+				ContextWindow: 0, // inherit from resolved model / server default
 				DefaultCwd:    "/workspace",
 				State:         model.BotStateSleeping,
 			}); cerr != nil {
@@ -4178,12 +4175,16 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	s.publishPodVMStatus(r.Context(), pod)
 	s.publishWorkspaceChanged(pod, nil, "import")
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"pod_id":          pod.ID,
 		"restored":        true,
 		"restored_bots":   restoredBots,
 		"discovered_bots": discoveredBots,
-	})
+	}
+	if len(importWarnings) > 0 {
+		resp["warnings"] = importWarnings
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // maxWorkspaceFileUploadBytes bounds a single streamed /workspace file upload

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -387,10 +388,10 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 // imported Pod workspace, immediately unlinks it, and restores the Pod. The
 // second return value reports whether a manifest file existed. A missing file is
 // treated as a legacy workspace-only archive (no error).
-func (s *Server) restorePodArchiveFromWorkspace(ctx context.Context, pod model.Pod) (restoredBots []string, manifestPresent bool, err error) {
+func (s *Server) restorePodArchiveFromWorkspace(ctx context.Context, pod model.Pod) (restoredBots []string, warnings []string, manifestPresent bool, err error) {
 	raw, rerr := s.deps.Sandbox.ReadFileBytes(ctx, pod, podArchiveManifestPath, 256<<20)
 	if rerr != nil {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	manifestPresent = true
 	// Unlink immediately so the manifest never lingers in live /workspace.
@@ -398,24 +399,24 @@ func (s *Server) restorePodArchiveFromWorkspace(ctx context.Context, pod model.P
 
 	var m podArchiveManifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, true, fmt.Errorf("invalid pod archive manifest: %w", err)
+		return nil, nil, true, fmt.Errorf("invalid pod archive manifest: %w", err)
 	}
-	restored, err := s.restorePodArchive(ctx, pod, m)
+	restored, warns, err := s.restorePodArchive(ctx, pod, m)
 	if err != nil {
-		return nil, true, err
+		return nil, nil, true, err
 	}
-	return restored, true, nil
+	return restored, warns, true, nil
 }
 
 // restorePodArchive restores Pod settings, blobs, media, and the full bot roster.
-func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, error) {
+func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, []string, error) {
 	s.rewritePodArchiveSource(&m, pod)
 
 	// 1. Validate any archived ExtraPackages up-front (rejecting tampered/invalid
 	// package names cleanly) and restore Pod settings (merge only into empty fields).
 	archivedExtraPkgs, err := model.ValidateAptPackages(m.Pod.ExtraPackages)
 	if err != nil {
-		return nil, fmt.Errorf("invalid pod archive extra_packages: %w", err)
+		return nil, nil, fmt.Errorf("invalid pod archive extra_packages: %w", err)
 	}
 	if len(pod.ExtraPackages) == 0 && len(archivedExtraPkgs) > 0 {
 		pod.ExtraPackages = archivedExtraPkgs
@@ -423,14 +424,14 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 	if m.Pod.EgressPolicy != nil {
 		cleanPol, perr := model.NormalizeAndValidateEgressPolicy(m.Pod.EgressPolicy)
 		if perr != nil {
-			return nil, fmt.Errorf("invalid pod archive egress_policy: %w", perr)
+			return nil, nil, fmt.Errorf("invalid pod archive egress_policy: %w", perr)
 		}
 		if pod.EgressPolicy == nil {
 			pod.EgressPolicy = &cleanPol
 		}
 	}
 	if err := model.ValidatePodEnv(m.Pod.Env); err != nil {
-		return nil, fmt.Errorf("invalid pod archive env: %w", err)
+		return nil, nil, fmt.Errorf("invalid pod archive env: %w", err)
 	}
 	if len(pod.Env) == 0 && len(m.Pod.Env) > 0 {
 		pod.Env = m.Pod.Env
@@ -445,23 +446,25 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		pod.MemoryLimitMB = m.Pod.MemoryLimitMB
 	}
 	if _, err := s.deps.Store.UpdatePod(ctx, pod); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 2. Restore blobs & media with the exact SealPodBytes AAD used at rest.
 	dek, err := s.podArchiveDEK(pod)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer vault.ZeroBytes(dek)
 	if err := s.restorePodBlobs(pod, dek, m.Blobs); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := s.restorePodMedia(pod, dek, m.Media); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	restoredBots := []string{}
+	warnings := []string{}
+	importOwnerID := s.botOwnerUserIDForLLM(ctx, pod)
 
 	// 3. Placeholder bot cleanup: on a fresh Pod restore, drop empty bots (e.g.
 	// the auto-created default assistant) so the archive's roster is exact.
@@ -511,40 +514,63 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			}
 		}
 
+		llmModelID := strings.TrimSpace(bundle.Bot.LLMModelID)
+		if llmModelID != "" {
+			if importOwnerID == "" || s.deps.Store == nil {
+				llmModelID = ""
+			} else if _, merr := s.deps.Store.GetAccessibleLLMModel(ctx, importOwnerID, llmModelID); merr != nil {
+				log.Printf("ratchet [WARN] pod archive import (pod=%s bot=%s): archived llm_model_id %q is unavailable to owner %q; falling back to Account Default", pod.Slug, name, llmModelID, importOwnerID)
+				warnings = append(warnings, fmt.Sprintf("bot %q: archived LLM model (%s) is not available to this account; reset to Account Default", name, llmModelID))
+				llmModelID = ""
+			}
+		}
+		visionLLMModelID := strings.TrimSpace(bundle.Bot.VisionLLMModelID)
+		if visionLLMModelID != "" {
+			if importOwnerID == "" || s.deps.Store == nil {
+				visionLLMModelID = ""
+			} else if _, merr := s.deps.Store.GetAccessibleLLMModel(ctx, importOwnerID, visionLLMModelID); merr != nil {
+				log.Printf("ratchet [WARN] pod archive import (pod=%s bot=%s): archived vision_llm_model_id %q is unavailable to owner %q; falling back to Account Default", pod.Slug, name, visionLLMModelID, importOwnerID)
+				warnings = append(warnings, fmt.Sprintf("bot %q: archived vision LLM model (%s) is not available to this account; reset to Account Default", name, visionLLMModelID))
+				visionLLMModelID = ""
+			}
+		}
+
 		newBot := model.Bot{
-			ID:              uuid.NewString(),
-			PodID:           pod.ID,
-			Name:            name,
-			DisplayName:     bundle.Bot.DisplayName,
-			Description:     bundle.Bot.Description,
-			SystemPrompt:    bundle.Bot.SystemPrompt,
-			Model:           bundle.Bot.Model,
-			VisionModel:     bundle.Bot.VisionModel,
-			ReasoningEffort: bundle.Bot.ReasoningEffort,
-			Temperature:     bundle.Bot.Temperature,
-			TTSEnabled:      bundle.Bot.TTSEnabled,
-			TTSVoice:        bundle.Bot.TTSVoice,
-			TTSStyle:        bundle.Bot.TTSStyle,
-			TTSStylePrompt:  bundle.Bot.TTSStylePrompt,
-			AvatarHead:      bundle.Bot.AvatarHead,
-			AvatarConfig:    bundle.Bot.AvatarConfig,
-			ContextWindow:   bundle.Bot.ContextWindow,
-			DefaultCwd:      bundle.Bot.DefaultCwd,
-			Env:             bundle.Bot.Env,
-			DisabledSkills:  bundle.Bot.DisabledSkills,
-			State:           model.BotStateSleeping,
-			CurrentActivity: "",
+			ID:               uuid.NewString(),
+			PodID:            pod.ID,
+			Name:             name,
+			DisplayName:      bundle.Bot.DisplayName,
+			Description:      bundle.Bot.Description,
+			SystemPrompt:     bundle.Bot.SystemPrompt,
+			Model:            bundle.Bot.Model,
+			VisionModel:      bundle.Bot.VisionModel,
+			LLMModelID:       llmModelID,
+			VisionLLMModelID: visionLLMModelID,
+			ReasoningEffort:  bundle.Bot.ReasoningEffort,
+			Temperature:      bundle.Bot.Temperature,
+			TTSEnabled:       bundle.Bot.TTSEnabled,
+			TTSVoice:         bundle.Bot.TTSVoice,
+			TTSStyle:         bundle.Bot.TTSStyle,
+			TTSStylePrompt:   bundle.Bot.TTSStylePrompt,
+			AvatarHead:       bundle.Bot.AvatarHead,
+			AvatarConfig:     bundle.Bot.AvatarConfig,
+			ContextWindow:    bundle.Bot.ContextWindow,
+			DefaultCwd:       bundle.Bot.DefaultCwd,
+			Env:              bundle.Bot.Env,
+			DisabledSkills:   bundle.Bot.DisabledSkills,
+			State:            model.BotStateSleeping,
+			CurrentActivity:  "",
 			SortOrder:        bundle.Bot.SortOrder,
 			Archived:         bundle.Bot.Archived,
 			DisableAutoTasks: bundle.Bot.DisableAutoTasks,
 		}
 		created, err := s.deps.Store.CreateBot(ctx, newBot)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		parentID[bundle.Bot.ID] = created.ID
 		if err := s.restoreBundleData(ctx, pod, created, bundle, newTaskID, newChainID); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		restoredBots = append(restoredBots, name)
 	}
@@ -580,10 +606,10 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := s.restoreBundleData(ctx, pod, created, tb, newTaskID, newChainID); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -595,7 +621,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				chainID = n
 			}
 			if err := s.deps.Store.RecordTaskChain(ctx, chainID, newID, pod.ID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
@@ -615,12 +641,12 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				continue
 			}
 			if _, err := st.CreatePreviewBookmark(ctx, model.PreviewBookmark{PodID: pod.ID, Name: name, Port: b.Port, Path: b.Path, CreatedAt: b.CreatedAt}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
 
-	return restoredBots, nil
+	return restoredBots, warnings, nil
 }
 
 // restoreBundleData replays a bot/task bundle's messages (remapping persisted

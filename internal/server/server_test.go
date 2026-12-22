@@ -2815,7 +2815,7 @@ func TestCreatePodAutoCreatesDefaultBot(t *testing.T) {
 	if b.Name != pod.Slug || b.DisplayName != pod.DisplayName {
 		t.Fatalf("default bot name/display mismatch: %+v", b)
 	}
-	if b.Model != cfg.LLMDefaultModel || b.ContextWindow != cfg.DefaultContextTokens ||
+	if b.Model != cfg.LLMDefaultModel || b.ContextWindow != 0 ||
 		b.DefaultCwd != "/workspace" || b.State != model.BotStateSleeping {
 		t.Fatalf("default bot fields mismatch: %+v", b)
 	}

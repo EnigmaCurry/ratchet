@@ -81,6 +81,27 @@ func (s *Server) urlPolicyForUser(u model.User) llm.URLPolicy {
 	}
 }
 
+// botOwnerUserIDForLLM resolves the user ID against whom LLM model access is
+// checked for bots in pod. For legacy unowned pods (empty owner_user_id and
+// created_by), only an active admin acting on the request resolves to their
+// own user ID; non-admins never gain access.
+func (s *Server) botOwnerUserIDForLLM(ctx context.Context, pod model.Pod) string {
+	if id := strings.TrimSpace(pod.OwnerUserID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(pod.CreatedBy); id != "" {
+		return id
+	}
+	if s.deps.UserFromContext != nil && s.deps.Store != nil {
+		if uid := strings.TrimSpace(s.deps.UserFromContext(ctx)); uid != "" {
+			if u, err := s.deps.Store.GetUser(ctx, uid); err == nil && u.IsAdmin() {
+				return u.ID
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Server) requireLLMProbeQuota(w http.ResponseWriter, userID string) (func(), bool) {
 	s.llmProbeSemMu.Lock()
 	if s.llmProbeInFlightByUser == nil {
@@ -696,22 +717,31 @@ func (s *Server) handleDiscoverLLMEndpointModels(w http.ResponseWriter, r *http.
 }
 
 type llmDraftProbeRequest struct {
-	EndpointID    string            `json:"endpoint_id,omitempty"`
-	APIType       string            `json:"api_type,omitempty"`
-	BaseURL       string            `json:"base_url,omitempty"`
-	APIKey        string            `json:"api_key,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	ModelID       string            `json:"model_id,omitempty"`
-	IncludeVision bool              `json:"include_vision,omitempty"`
+	EndpointID             string            `json:"endpoint_id,omitempty"`
+	APIType                string            `json:"api_type,omitempty"`
+	BaseURL                string            `json:"base_url,omitempty"`
+	APIKey                 string            `json:"api_key,omitempty"`
+	ClearAPIKey            bool              `json:"clear_api_key,omitempty"`
+	Headers                map[string]string `json:"headers,omitempty"`
+	ClearHeaders           bool              `json:"clear_headers,omitempty"`
+	ModelID                string            `json:"model_id,omitempty"`
+	DefaultReasoningEffort string            `json:"default_reasoning_effort,omitempty"`
+	IncludeVision          bool              `json:"include_vision,omitempty"`
 }
 
 func (s *Server) resolveDraftProbeConfig(ctx context.Context, u model.User, req llmDraftProbeRequest) (llm.ProbeEndpointConfig, error) {
+	cleanedHeaders, _ := cleanHeadersMap(req.Headers)
+	effort, eerr := normalizeReasoningEffort(req.DefaultReasoningEffort)
+	if eerr != nil {
+		return llm.ProbeEndpointConfig{}, fmt.Errorf("%w: %s", errLLMRequestInvalid, eerr.Error())
+	}
 	cfg := llm.ProbeEndpointConfig{
-		APIType: strings.TrimSpace(req.APIType),
-		BaseURL: strings.TrimSpace(req.BaseURL),
-		APIKey:  strings.TrimSpace(req.APIKey),
-		Headers: req.Headers,
-		Policy:  s.urlPolicyForUser(u),
+		APIType:         strings.TrimSpace(req.APIType),
+		BaseURL:         strings.TrimSpace(req.BaseURL),
+		APIKey:          strings.TrimSpace(req.APIKey),
+		Headers:         cleanedHeaders,
+		Policy:          s.urlPolicyForUser(u),
+		ReasoningEffort: effort,
 	}
 	if req.EndpointID != "" {
 		ep, err := s.deps.Store.GetLLMEndpointForOwner(ctx, u.ID, req.EndpointID)
@@ -725,17 +755,20 @@ func (s *Server) resolveDraftProbeConfig(ctx context.Context, u model.User, req 
 			cfg.BaseURL = ep.BaseURL
 		}
 		// Only inherit stored write-only credentials when targeting the exact
-		// same origin (scheme + host + port) as the saved endpoint; otherwise
-		// callers must supply credentials explicitly in the draft request.
-		if llm.SameOrigin(cfg.BaseURL, ep.BaseURL) {
+		// same origin (scheme + host + port) as the saved endpoint AND the
+		// caller did not request clearing them; otherwise callers must supply
+		// credentials explicitly in the draft request.
+		wantKey := !req.ClearAPIKey && cfg.APIKey == ""
+		wantHeaders := !req.ClearHeaders && len(cfg.Headers) == 0
+		if (wantKey || wantHeaders) && llm.SameOrigin(cfg.BaseURL, ep.BaseURL) {
 			storedKey, storedHeaders, err := s.openEndpointSecrets(ep)
 			if err != nil {
 				return llm.ProbeEndpointConfig{}, err
 			}
-			if cfg.APIKey == "" {
+			if wantKey {
 				cfg.APIKey = storedKey
 			}
-			if len(cfg.Headers) == 0 {
+			if wantHeaders {
 				cfg.Headers = storedHeaders
 			}
 		}
@@ -1087,11 +1120,12 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	res := llm.TestModel(r.Context(), llm.ProbeEndpointConfig{
-		APIType: acc.Endpoint.APIType,
-		BaseURL: acc.Endpoint.BaseURL,
-		APIKey:  apiKey,
-		Headers: headers,
-		Policy:  policy,
+		APIType:         acc.Endpoint.APIType,
+		BaseURL:         acc.Endpoint.BaseURL,
+		APIKey:          apiKey,
+		Headers:         headers,
+		Policy:          policy,
+		ReasoningEffort: acc.Model.DefaultReasoningEffort,
 	}, acc.Model.ModelID, req.IncludeVision)
 
 	rawJSON := marshalBoundedModelTestJSON(res)
