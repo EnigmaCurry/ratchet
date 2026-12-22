@@ -82,7 +82,7 @@ func TestLeadingWildcardOperandNeedsToStandAlone(t *testing.T) {
 		`touch a && git add *.go`:              "write ./*.go or put it after --",
 		`touch a && git add *`:                 "write ./* or put it after --",
 		`touch a && tar -czf o.tgz *.txt`:      "write ./*.txt or put it after --",
-		`touch a && rsync -av *.txt /tmp/dst/`: "write ./*.txt or put it after --",
+		`touch a && rsync -av *.txt /tmp/dst/`: "write ./*.txt",
 	} {
 		if dec := evalHuman(t, StarterPresetPolicy(), cmd); dec.Action != ActionAsk || !strings.Contains(dec.Reason, hint) {
 			t.Errorf("%q: reason %q does not say %q", cmd, dec.Reason, hint)
@@ -318,7 +318,14 @@ func TestReasonsSayWhatToChange(t *testing.T) {
 		{`git add "$@"`, "put it after --", "", `git add -- "$@"`},
 		{`git commit -m $MSG`, "double quotes around the value", "", `git commit -m "$MSG"`},
 		{`git commit --message=$MSG`, "double quotes around the value", "", `git commit --message="$MSG"`},
-		{`git commit -m$MSG`, "double quotes around the value", "", `git commit -m"$MSG"`},
+		{`git commit -m$MSG`, `like -m "$VALUE"`, "", `git commit -m "$MSG"`},
+		{`git commit -am"$MSG"`, `like -m "$VALUE"`, "", `git commit -am "$MSG"`},
+		{`git diff -U"$N"`, "start the value with fixed text", "", `git diff -U1"$N"`},
+		{`git push origin "$B"`, `like "refs/heads/$NAME"`, "--", `git push origin refs/heads/main`},
+		{`git clone "$URL"`, `like "https://$HOST/path"`, "--", `git clone "https://$HOST/r"`},
+		{`git clone "ex$X"`, `like "https://$HOST/path"`, "--", `git clone "./ex$X"`},
+		{`rsync -a -- "$SRC" b`, `like "./$NAME"`, "after --", `rsync -a -- "./$SRC" b`},
+		{`scp -- -x h:`, "write ./ in front", "", `scp -- ./-x h:`},
 		{`curl -H $HDR https://h/`, "double quotes around the value", "", `curl -H "$HDR" https://h/`},
 		{`curl "$URL"`, `"https://$HOST/path" or put it after --`, "", `curl -- "$URL"`},
 		{`wget -q "$URL"`, `"https://$HOST/path" or put it after --`, "", `wget -q "https://$HOST/x"`},

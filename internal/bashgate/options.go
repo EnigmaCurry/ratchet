@@ -53,6 +53,8 @@ type optionAllowSpec struct {
 	noOperands      bool     // operands are not part of any readable form
 	operandsNeedOpt []string // operands are readable only after one of these options
 	dashDashSafe    bool     // `-- WORD` means the same as `WORD`, so card reasons may suggest it
+	strictOperands  bool     // operands must not start with '-', also after `--`
+	repoOperand     bool     // git: the first operand names a repository, see repositoryReason
 	fixedStart      string   // example of a word with a fixed start, for card reasons
 }
 
@@ -94,6 +96,21 @@ func (s optionAllowSpec) with(mod func(*optionAllowSpec)) optionAllowSpec {
 func dashDashSafe(s *optionAllowSpec) { s.dashDashSafe = true }
 func noOperands(s *optionAllowSpec)   { s.noOperands = true }
 
+// strictOperands is for programs that hand their operands on to another program,
+// where `--` no longer protects them: git pull drops the `--` and runs
+// `git fetch OPERANDS`, and scp, sftp and rsync start ssh with the host name.
+func strictOperands(s *optionAllowSpec) { s.strictOperands = true }
+
+// repoOperands is strictOperands for git subcommands whose first operand is a
+// repository address or remote name; example is a fixed start for later ones.
+func repoOperands(example string) func(*optionAllowSpec) {
+	return func(s *optionAllowSpec) {
+		s.strictOperands = true
+		s.repoOperand = true
+		s.fixedStart = example
+	}
+}
+
 func urlOperands(s *optionAllowSpec) {
 	s.dashDashSafe = true
 	s.fixedStart = "https://$HOST/path"
@@ -126,22 +143,22 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 		optionRule{"--stats", argNone, "output-only: print totals"},
 		optionRule{"--version", argNone, "output-only: prints and exits"},
 		optionRule{"--help", argNone, "output-only: prints and exits"},
-	).with(dashDashSafe),
+	).with(strictOperands),
 	"ssh": newOptionSpec(
 		optionRule{"-p", argRequired, "everyday: port number"},
 		optionRule{"-q", argNone, "output-only: print less"},
 		optionRule{"-v", argNone, "output-only: print debug messages"},
 		optionRule{"-V", argNone, "output-only: prints the version and exits"},
-	).with(func(s *optionAllowSpec) { s.stopAfterPos = 2 }),
+	).with(func(s *optionAllowSpec) { s.stopAfterPos = 2; s.strictOperands = true }),
 	"scp": newOptionSpec(
 		optionRule{"-r", argNone, "everyday: copy a folder"},
 		optionRule{"-q", argNone, "output-only: print less"},
 		optionRule{"-v", argNone, "output-only: print debug messages"},
-	).with(dashDashSafe),
+	).with(strictOperands),
 	"sftp": newOptionSpec(
 		optionRule{"-q", argNone, "output-only: print less"},
 		optionRule{"-v", argNone, "output-only: print debug messages"},
-	).with(dashDashSafe),
+	).with(strictOperands),
 	"curl": newOptionSpec(
 		optionRule{"-s --silent", argNone, "output-only: no progress meter"},
 		optionRule{"-S --show-error", argNone, "output-only: print errors with -s"},
@@ -261,12 +278,12 @@ var gitSubcommandAllowLists = map[string]gitSubSpec{
 		optionRule{"-d --delete", argNone, "named by a starter ask rule, so the owner's rules decide"},
 		optionRule{"--mirror", argNone, "named by a starter ask rule, so the owner's rules decide"},
 		optionRule{"--prune", argNone, "named by a starter ask rule, so the owner's rules decide"},
-	).with(dashDashSafe)),
+	).with(repoOperands("refs/heads/$NAME"))),
 	"pull": plainGit(newOptionSpec(
 		optionRule{"--rebase", argNone, "everyday: replay local commits on top"},
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
 		optionRule{"-v --verbose", argNone, "output-only: print more"},
-	).with(dashDashSafe)),
+	).with(repoOperands("refs/heads/$NAME"))),
 	"checkout": plainGit(newOptionSpec(
 		optionRule{"-b", argRequired, "everyday: start a new branch, fails if it exists"},
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
@@ -280,11 +297,11 @@ var gitSubcommandAllowLists = map[string]gitSubSpec{
 		optionRule{"--dry-run", argNone, "read-only: stores nothing"},
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
 		optionRule{"-v --verbose", argNone, "output-only: print more"},
-	).with(dashDashSafe)),
+	).with(repoOperands("refs/heads/$NAME"))),
 	"clone": plainGit(newOptionSpec(
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
 		optionRule{"-v --verbose", argNone, "output-only: print more"},
-	).with(urlOperands)),
+	).with(repoOperands("./$NAME"))),
 	"rev-parse": plainGit(newOptionSpec(
 		optionRule{"--short", argOptional, "output-only: short commit id"},
 		optionRule{"--abbrev-ref", argOptional, "output-only: branch name"},
@@ -304,7 +321,7 @@ var gitSubcommandAllowLists = map[string]gitSubSpec{
 		optionRule{"--heads", argNone, "read-only: branches only"},
 		optionRule{"--tags", argNone, "read-only: tags only"},
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
-	).with(urlOperands)),
+	).with(repoOperands("refs/heads/$NAME"))),
 	"describe": plainGit(newOptionSpec(
 		optionRule{"--tags", argNone, "read-only: use any tag"},
 		optionRule{"--always", argNone, "output-only: fall back to the commit id"},
@@ -371,8 +388,8 @@ var gitSubcommandAllowLists = map[string]gitSubSpec{
 		"get-url": newOptionSpec(
 			optionRule{"--all", argNone, "read-only: every address"},
 			optionRule{"--push", argNone, "read-only: the push address"},
-		).with(dashDashSafe),
-		"show": newOptionSpec().with(dashDashSafe),
+		).with(repoOperands("origin")),
+		"show": newOptionSpec().with(repoOperands("origin")),
 	}),
 	"worktree": gitActions(nil, map[string]optionAllowSpec{
 		"list": newOptionSpec(
@@ -578,6 +595,67 @@ func staticLongOptionName(w parsedWord) string {
 	return ""
 }
 
+// attachedValueMayBeEmpty reports whether the value glued to a short option
+// (`-f"$X"`, opt is the letter found by shortOptionTakingValue) has no fixed
+// first character. If it expands to nothing, the program sees a bare `-f` and
+// takes the NEXT word, even `--`, as the value.
+func attachedValueMayBeEmpty(w parsedWord, opt rune) bool {
+	for i, a := range w.parts[1:] {
+		if a.Ch == opt {
+			return i+2 >= len(w.parts) || w.parts[i+2].Kind != TmplLit
+		}
+	}
+	return true
+}
+
+// gitURLSchemes are the address schemes git serves itself. Any other SCHEME://
+// and every NAME:: address runs a program called git-remote-NAME (`ext::` runs
+// an arbitrary command line, `fd::` uses open file descriptors).
+var gitURLSchemes = map[string]bool{
+	"http": true, "https": true, "ssh": true, "git": true, "file": true,
+	"git+ssh": true, "ssh+git": true,
+}
+
+// repositoryReason checks the first operand of a git command that talks to a
+// repository. It asks for transport helpers, and for a word whose fixed start
+// is too short to rule one out (`"ext$X"`).
+func repositoryReason(prog string, w parsedWord) string {
+	n := 0
+	for n < len(w.parts) && w.parts[n].Kind == TmplLit {
+		n++
+	}
+	lit, complete := make([]rune, n), n == len(w.parts)
+	for i := range lit {
+		lit[i] = w.parts[i].Ch
+	}
+	alnum := func(c rune) bool {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	}
+	i := 0
+	for i < n && (alnum(lit[i]) || i > 0 && strings.ContainsRune("+-.", lit[i])) {
+		i++
+	}
+	scheme, rest := string(lit[:i]), string(lit[i:])
+	unclear := fmt.Sprintf("%s uses %s, which could name a transport that runs a program; start it with a fixed address, like \"https://$HOST/path\"",
+		prog, echoWord(w, "a variable"))
+	switch {
+	case i == 0 && n > 0:
+		return "" // `./repo`, `/srv/repo`: a path
+	case rest == "":
+		if complete {
+			return "" // a remote name
+		}
+		return unclear
+	case rest[0] != ':':
+		return "" // `user@host:path`, `dir/repo`
+	case strings.HasPrefix(rest, "::"), strings.HasPrefix(rest, "://") && !gitURLSchemes[scheme]:
+		return fmt.Sprintf("%s uses the transport %q, which runs a separate program", prog, scheme)
+	case !complete && (rest == ":" || rest == ":/"):
+		return unclear
+	}
+	return ""
+}
+
 func isDashDigits(s string) bool {
 	return len(s) > 1 && s[0] == '-' && isPlainUnsignedDecimal(s[1:])
 }
@@ -593,7 +671,12 @@ func isDashDigits(s string) bool {
 //     option, or as an operand that starts with fixed text other than '-';
 //   - options must match an exact spelling, and a separate option value must not
 //     itself start with '-'. So even a wrong arity in the table cannot hide an
-//     option from this check.
+//     option from this check;
+//   - a value glued to a short option must have a fixed first character, because
+//     an empty one makes the program take the next word instead.
+//
+// After `--` words are plain operands, except for specs with strictOperands,
+// which check them like the operands before it.
 func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) (reason, leadingGlob string) {
 	seen := map[string]bool{}
 	operand := func(w parsedWord) string {
@@ -610,6 +693,37 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				prog, spec.operandsNeedOpt[len(spec.operandsNeedOpt)-1])
 		}
 		return ""
+	}
+	positionals := 0
+	// operandWord checks that a word cannot be read as an option.
+	operandWord := func(w parsedWord, legacyWord bool) string {
+		first := positionals == 0
+		positionals++
+		sp := spec
+		if spec.repoOperand && first {
+			sp.fixedStart = "https://$HOST/path"
+		}
+		switch {
+		case !w.dynamic && !w.hasUnquotedGlob:
+			if spec.strictOperands && strings.HasPrefix(w.text, "-") {
+				return dashOperandReason(prog, w)
+			}
+		case spec.stopAfterPos > 0:
+			return remoteCommandReason(prog, w)
+		case !legacyWord && startsStaticNonDash(w) && (isSafeSingleWordValue(w) || isPureGlob(w)):
+		case !legacyWord && !spec.repoOperand && isLeadingWildcardGlob(w):
+			if leadingGlob == "" {
+				leadingGlob = leadingGlobReason(prog, w, spec)
+			}
+		default:
+			return dynamicOperandReason(prog, w, sp)
+		}
+		if spec.repoOperand && first {
+			if r := repositoryReason(prog, w); r != "" {
+				return r
+			}
+		}
+		return operand(w)
 	}
 	// value checks the separate value of option opt at args[i].
 	value := func(opt string, i int) string {
@@ -634,12 +748,21 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 		return ""
 	}
 
-	positionals := 0
 	for i := 0; i < len(args); i++ {
 		w := args[i]
 		if !w.dynamic && !w.hasUnquotedGlob && w.text == "--" {
+			if spec.stopAfterPos > 0 && positionals > 0 {
+				break // `ssh HOST -- COMMAND`: ssh reads no options after this
+			}
 			for _, rest := range args[i+1:] {
-				if r := operand(rest); r != "" {
+				if spec.stopAfterPos > 0 && positionals >= spec.stopAfterPos {
+					break
+				}
+				check := operand
+				if spec.strictOperands {
+					check = func(w parsedWord) string { return operandWord(w, false) }
+				}
+				if r := check(rest); r != "" {
 					return r, ""
 				}
 			}
@@ -661,23 +784,16 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				continue
 			}
 			if r := shortOptionTakingValue(w, spec); r != 0 {
+				if attachedValueMayBeEmpty(w, r) {
+					return emptyValueReason(prog, "-"+string(r), strings.ContainsRune(spec.shortReqArg, r)), ""
+				}
 				if !isSafeSingleWordValue(w) {
 					return optionValueReason(prog, w), ""
 				}
 				seen["-"+string(r)] = true
 				continue
 			}
-			legacyWord := spec.legacyFirst && i == 0
-			switch {
-			case !legacyWord && startsStaticNonDash(w) && (isSafeSingleWordValue(w) || isPureGlob(w)):
-			case !legacyWord && isLeadingWildcardGlob(w):
-				if leadingGlob == "" {
-					leadingGlob = leadingGlobReason(prog, w, spec)
-				}
-			default:
-				return dynamicOperandReason(prog, w, spec), ""
-			}
-			if r := operand(w); r != "" {
+			if r := operandWord(w, spec.legacyFirst && i == 0); r != "" {
 				return r, ""
 			}
 			continue
@@ -706,10 +822,9 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 		}
 
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			if r := operand(w); r != "" {
+			if r := operandWord(w, false); r != "" {
 				return r, ""
 			}
-			positionals++
 			if spec.stopAfterPos > 0 && positionals >= spec.stopAfterPos {
 				break
 			}
@@ -823,6 +938,19 @@ func dynamicOperandReason(prog string, w parsedWord, spec optionAllowSpec) strin
 		return fmt.Sprintf("%s uses %s, which could begin with '-' and be read as an option; start it with fixed text, like \"%s\"%s",
 			prog, echoWord(w, "a variable"), spec.fixedStart, afterDashes)
 	}
+}
+
+func emptyValueReason(prog, opt string, separate bool) string {
+	fix := "start the value with fixed text"
+	if separate {
+		fix = fmt.Sprintf("write it as a separate quoted word, like %s \"$VALUE\"", opt)
+	}
+	return fmt.Sprintf("%s has a value glued to %s that could be empty, and then the next word would be taken as the value; %s", prog, opt, fix)
+}
+
+func dashOperandReason(prog string, w parsedWord) string {
+	return fmt.Sprintf("%s has %s where a host, repository or path belongs; it starts with '-' and can be read as an option even after --; for a file write ./ in front",
+		prog, echoWord(w, "a word"))
 }
 
 func optionValueReason(prog string, w parsedWord) string {
