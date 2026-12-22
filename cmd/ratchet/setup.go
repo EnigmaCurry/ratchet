@@ -28,6 +28,7 @@ Commands:
   init                          Interactive / scripted setup writing ratchet.env
   doctor                        Run preflight checks (config, auth, TLS, runtime, FUSE, LLM)
   sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or experimental Podman) without cloning
+  mcp servers|tools|call        Query and call configured MCP servers (stdio or Streamable HTTP)
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
   service systemd               Print a hardened systemd service unit (--user for rootless)
   auth bootstrap|invite|users|sessions|revoke-all

@@ -1,0 +1,353 @@
+package mcpclient
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// OAuthUnsupportedMsg is returned when an HTTP server answers 401 with an
+	// OAuth challenge.
+	OAuthUnsupportedMsg = "OAuth-only servers are not supported yet; use a static token"
+)
+
+// HTTPTransport speaks MCP Streamable HTTP (JSON or SSE responses to POST).
+type HTTPTransport struct {
+	endpoint   string
+	headers    map[string]string
+	httpClient *http.Client
+	redactor   *Redactor
+	debugf     func(string, ...any)
+	maxBytes   int
+
+	mu              sync.Mutex
+	sessionID       string
+	protocolVersion string
+}
+
+// NewHTTPTransport validates the endpoint URL and constructs a Streamable HTTP transport.
+func NewHTTPTransport(srv ExpandedServer, httpClient *http.Client, redactor *Redactor, debugf func(string, ...any)) (*HTTPTransport, error) {
+	u, err := url.Parse(srv.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, &UsageConfigError{
+			Msg: fmt.Sprintf("server %q: invalid HTTP URL %q (must be http:// or https://)", srv.Name, srv.URL),
+		}
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{}
+	}
+	if debugf == nil {
+		debugf = func(string, ...any) {}
+	}
+	hdrs := make(map[string]string, len(srv.Headers))
+	for k, v := range srv.Headers {
+		hdrs[k] = v
+	}
+	return &HTTPTransport{
+		endpoint:   srv.URL,
+		headers:    hdrs,
+		httpClient: httpClient,
+		redactor:   redactor,
+		debugf:     debugf,
+		maxBytes:   MaxMessageBytes,
+	}, nil
+}
+
+func (t *HTTPTransport) SetProtocolVersion(version string) {
+	t.mu.Lock()
+	t.protocolVersion = version
+	t.mu.Unlock()
+}
+
+func (t *HTTPTransport) Call(ctx context.Context, id int64, method string, params any) (json.RawMessage, error) {
+	payload, err := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		return nil, &TransportError{Msg: fmt.Sprintf("marshal JSON-RPC request: %v", err)}
+	}
+	t.debugf("http -> POST %s id=%d method=%s", t.redactor.Redact(t.endpoint), id, method)
+
+	resp, err := t.doPost(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if err := t.checkHTTPStatus(resp); err != nil {
+		return nil, err
+	}
+	t.captureSessionID(resp)
+
+	mediaType := parseMediaType(resp.Header.Get("Content-Type"))
+	switch mediaType {
+	case "text/event-stream":
+		return t.readSSEResponse(ctx, resp.Body, id, method)
+	case "application/json", "":
+		return t.readJSONResponse(resp.Body, id, method)
+	default:
+		return nil, &TransportError{
+			Msg: fmt.Sprintf("unexpected HTTP Content-Type %q from MCP server during %s", resp.Header.Get("Content-Type"), method),
+		}
+	}
+}
+
+func (t *HTTPTransport) Notify(ctx context.Context, method string, params any) error {
+	payload, err := json.Marshal(rpcNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		return &TransportError{Msg: fmt.Sprintf("marshal JSON-RPC notification: %v", err)}
+	}
+	t.debugf("http -> POST %s notify method=%s", t.redactor.Redact(t.endpoint), method)
+
+	resp, err := t.doPost(ctx, payload)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	if err := t.checkHTTPStatus(resp); err != nil {
+		return err
+	}
+	t.captureSessionID(resp)
+	return nil
+}
+
+func (t *HTTPTransport) Close() error {
+	t.mu.Lock()
+	sid := t.sessionID
+	ver := t.protocolVersion
+	t.sessionID = ""
+	t.mu.Unlock()
+	if sid == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	t.applyHeaders(req, sid, ver)
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+	return nil
+}
+
+func (t *HTTPTransport) doPost(ctx context.Context, payload []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, &TransportError{Msg: t.redactor.Redact(fmt.Sprintf("build HTTP request: %v", err))}
+	}
+	t.mu.Lock()
+	sid := t.sessionID
+	ver := t.protocolVersion
+	t.mu.Unlock()
+
+	t.applyHeaders(req, sid, ver)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return nil, &TransportError{Msg: t.redactor.Redact(fmt.Sprintf("HTTP request to %s failed: %v", t.endpoint, err))}
+	}
+	return resp, nil
+}
+
+func (t *HTTPTransport) applyHeaders(req *http.Request, sessionID, protocolVersion string) {
+	for k, v := range t.headers {
+		req.Header.Set(k, v)
+	}
+	if sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	if protocolVersion != "" {
+		req.Header.Set("MCP-Protocol-Version", protocolVersion)
+	}
+}
+
+func (t *HTTPTransport) captureSessionID(resp *http.Response) {
+	if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); sid != "" {
+		t.mu.Lock()
+		t.sessionID = sid
+		t.mu.Unlock()
+	}
+}
+
+func (t *HTTPTransport) checkHTTPStatus(resp *http.Response) error {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	bodyText := t.redactor.Redact(strings.TrimSpace(string(bodyBytes)))
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		if isOAuthChallenge(resp.Header.Values("WWW-Authenticate"), bodyText) {
+			return &TransportError{Msg: OAuthUnsupportedMsg}
+		}
+		if bodyText != "" {
+			return &TransportError{Msg: fmt.Sprintf("HTTP 401 Unauthorized: %s", bodyText)}
+		}
+		return &TransportError{Msg: "HTTP 401 Unauthorized (check your configured static token)"}
+	}
+
+	if bodyText != "" {
+		return &TransportError{Msg: fmt.Sprintf("HTTP %s: %s", resp.Status, truncateSnippet(bodyText, 300))}
+	}
+	return &TransportError{Msg: fmt.Sprintf("HTTP %s", resp.Status)}
+}
+
+func isOAuthChallenge(wwwAuthHeaders []string, body string) bool {
+	for _, h := range wwwAuthHeaders {
+		lower := strings.ToLower(h)
+		if strings.Contains(lower, "resource_metadata") ||
+			strings.Contains(lower, "oauth") ||
+			strings.Contains(lower, "authorization_uri") ||
+			strings.Contains(lower, "as_uri") ||
+			strings.HasPrefix(strings.TrimSpace(lower), "bearer") {
+			return true
+		}
+	}
+	lowerBody := strings.ToLower(body)
+	return strings.Contains(lowerBody, "resource_metadata") || strings.Contains(lowerBody, "oauth")
+}
+
+func (t *HTTPTransport) readJSONResponse(r io.Reader, id int64, method string) (json.RawMessage, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(t.maxBytes)+1))
+	if err != nil {
+		return nil, &TransportError{Msg: t.redactor.Redact(fmt.Sprintf("read HTTP response for %s: %v", method, err))}
+	}
+	if len(data) > t.maxBytes {
+		return nil, &TransportError{Msg: fmt.Sprintf("HTTP server sent oversized response (>%d bytes)", t.maxBytes)}
+	}
+	var msg rpcMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
+		snippet := t.redactor.Redact(truncateSnippet(strings.TrimSpace(string(data)), 200))
+		return nil, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC response from HTTP server: %v (body: %q)", err, snippet)}
+	}
+	if msg.Error != nil {
+		return nil, &ToolError{Msg: t.redactor.Redact(msg.Error.Error())}
+	}
+	if !idMatches(msg.ID, id) {
+		return nil, &TransportError{Msg: fmt.Sprintf("JSON-RPC response id mismatch for %s (got %s, want %d)", method, string(msg.ID), id)}
+	}
+	if len(msg.Result) == 0 {
+		return nil, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC response for %s: missing result and error", method)}
+	}
+	t.debugf("http <- id=%d json ok (%d bytes)", id, len(msg.Result))
+	return msg.Result, nil
+}
+
+func (t *HTTPTransport) readSSEResponse(ctx context.Context, r io.Reader, id int64, method string) (json.RawMessage, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	totalRead := 0
+	var dataLines []string
+
+	flushEvent := func() (json.RawMessage, bool, error) {
+		if len(dataLines) == 0 {
+			return nil, false, nil
+		}
+		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if payload == "" || payload == "[DONE]" {
+			return nil, false, nil
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+			snippet := t.redactor.Redact(truncateSnippet(payload, 200))
+			return nil, false, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC SSE event from HTTP server: %v (data: %q)", err, snippet)}
+		}
+		// Ignore server notifications or unrelated messages.
+		if msg.Method != "" && (len(msg.ID) == 0 || bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null"))) {
+			t.debugf("http <- sse notification method=%s", msg.Method)
+			return nil, false, nil
+		}
+		if !idMatches(msg.ID, id) {
+			return nil, false, nil
+		}
+		if msg.Error != nil {
+			return nil, true, &ToolError{Msg: t.redactor.Redact(msg.Error.Error())}
+		}
+		if len(msg.Result) == 0 {
+			return nil, true, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC SSE response for %s: missing result and error", method)}
+		}
+		t.debugf("http <- id=%d sse ok (%d bytes)", id, len(msg.Result))
+		return msg.Result, true, nil
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, &TransportError{Msg: fmt.Sprintf("SSE stream canceled during %s: %v", method, err)}
+		}
+		remaining := t.maxBytes - totalRead
+		if remaining <= 0 {
+			return nil, &TransportError{Msg: fmt.Sprintf("HTTP SSE response exceeded %d bytes", t.maxBytes)}
+		}
+		lineBytes, err := readBoundedLine(br, remaining+1)
+		totalRead += len(lineBytes)
+		if err != nil {
+			var oversize *oversizedError
+			if errors.As(err, &oversize) || totalRead > t.maxBytes {
+				return nil, &TransportError{Msg: fmt.Sprintf("HTTP SSE response exceeded %d bytes", t.maxBytes)}
+			}
+			if errors.Is(err, io.EOF) {
+				if res, done, ferr := flushEvent(); done || ferr != nil {
+					return res, ferr
+				}
+				return nil, &TransportError{Msg: fmt.Sprintf("SSE stream ended without a response for %s (id=%d)", method, id)}
+			}
+			return nil, &TransportError{Msg: t.redactor.Redact(fmt.Sprintf("read SSE stream during %s: %v", method, err))}
+		}
+
+		line := strings.TrimRight(string(lineBytes), "\r\n")
+		if line == "" {
+			if res, done, ferr := flushEvent(); done || ferr != nil {
+				return res, ferr
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			val = strings.TrimPrefix(val, " ")
+			dataLines = append(dataLines, val)
+		}
+	}
+}
+
+func parseMediaType(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(strings.SplitN(raw, ";", 2)[0]))
+	}
+	return strings.ToLower(mt)
+}

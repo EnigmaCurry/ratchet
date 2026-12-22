@@ -82,6 +82,8 @@ func main() {
 			os.Exit(runSandbox(args[1:]))
 		case "matrix":
 			os.Exit(runMatrix(args[1:]))
+		case "mcp":
+			os.Exit(runMCP(args[1:]))
 		case "serve":
 			// same daemon boot as bare `ratchet`
 		}
