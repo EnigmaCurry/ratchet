@@ -178,6 +178,7 @@ var differentialBases = []string{
 	"git commit -m \"$(cat <<'EOF'\nfix: it's a \"test\"\n\nbody $(evil y)\nEOF\n)\"; evil x",
 	"echo \"$(cat <<E\nb\nE\nevil a ; ok c)\"", "echo $(cat <<'E'\nb\nE\nevil a; ok c)", "echo \"$(ok \"$(cat <<E\nb\nE\n)\"; evil x)\"", "echo \"$(cat <<'E')\nb\nE\n)\"; evil x", "cat <<E\n$(ok <<F\na\nF\n)\nE\nevil x",
 	"echo $(cat <<'E'\nb\nE evil x; evil c)", "echo \"$(cat <<E\nb\nEF evil c)\"\nE\n)\"", "echo $(cat <<-E\n\tb\n\tE evil c)",
+	"evil ~/x 'a\nb'\\", "ok # c\nevil a\\\\\\",
 	"evil 'a b' \"c d\" e\\ f", "evil -f --x=y a", "evil \"$A\" b", "evil a*b ./c", "evil ~/x '~/x'", "evil {a,b}", "evil D=~/x 'D=~/x' D=a:~", "evil D=a\\\":~ D=\"a\":~/x D[1]=~ D+=~", "evil a=~ --x=~/y", "evil '' \"\"", "evil \u00e9 '\u00a0'",
 }
 

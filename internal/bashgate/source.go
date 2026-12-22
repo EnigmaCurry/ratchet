@@ -17,7 +17,8 @@ import (
 
 // checkSourceBytes refuses characters that end up as something else in bash, or
 // that a person cannot see: control characters (carriage return included) other
-// than tab and newline, and text that is not UTF-8.
+// than tab and newline, and text that is not UTF-8. It also refuses a lone
+// backslash at the very end.
 func checkSourceBytes(s string) string {
 	for i := 0; i < len(s); {
 		r, n := utf8.DecodeRuneInString(s[i:])
@@ -32,6 +33,9 @@ func checkSourceBytes(s string) string {
 			return fmt.Sprintf("contains a non-printable control character (0x%02x)", r)
 		}
 		i += n
+	}
+	if (len(s)-len(strings.TrimRight(s, `\`)))%2 == 1 {
+		return "ends with a single backslash, which bash sometimes drops and sometimes keeps"
 	}
 	return ""
 }

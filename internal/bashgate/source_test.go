@@ -30,6 +30,10 @@ func TestSourceLayout(t *testing.T) {
 		{"cat <<E a \\\n b\nx\nE", ActionAsk},
 		{"cat <\\\n<E\nx\nE", ActionAsk},
 		{"cat a \\\n b <<E\nx\nE", ActionAllow},
+		// a lone backslash at the very end
+		{"echo a 'b\nc'\\", ActionAsk},
+		{"echo # c\necho a\\\\\\", ActionAsk},
+		{"echo a\\\\", ActionAllow},
 		// here-documents
 		{"cat <<EOF\nx\nEOF", ActionAllow},
 		{"cat <<'EOF'\nx $(id) \\\n y\nEOF", ActionAllow},
