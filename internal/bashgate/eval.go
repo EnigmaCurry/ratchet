@@ -598,7 +598,17 @@ func (p *astExtractor) checkRedirect(stmt *syntax.Stmt, rd *syntax.Redirect) {
 	if rd == nil || p.opaque {
 		return
 	}
+	if rd.N != nil && strings.HasPrefix(rd.N.Value, "{") {
+		p.failOpaque("uses a named file descriptor redirection")
+		return
+	}
 	if rd.Op == syntax.Hdoc || rd.Op == syntax.DashHdoc {
+		if rd.Word != nil {
+			p.extractWord(rd.Word, wordPosOutRedir)
+			if p.opaque {
+				return
+			}
+		}
 		if rd.Hdoc != nil {
 			hw := p.extractWord(rd.Hdoc, wordPosHdoc)
 			if p.opaque {
@@ -721,6 +731,24 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 		if isExecEnvVar(varName) {
 			p.failOpaque(fmt.Sprintf("%s modifies execution-affecting environment variable %s", variant, varName))
 			return
+		}
+		if a.Index != nil {
+			p.failOpaque(fmt.Sprintf("%s uses an array subscript (evaluated as shell arithmetic)", variant))
+			return
+		}
+		if a.Array != nil {
+			for _, elem := range a.Array.Elems {
+				if elem.Index != nil {
+					p.failOpaque(fmt.Sprintf("%s uses an indexed array element (evaluated as shell arithmetic)", variant))
+					return
+				}
+				if elem.Value != nil {
+					p.extractWord(elem.Value, wordPosArg)
+					if p.opaque {
+						return
+					}
+				}
+			}
 		}
 		if a.Value != nil {
 			w := p.extractWord(a.Value, wordPosArg)

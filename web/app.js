@@ -21315,9 +21315,6 @@ function handlePodUpdated(ev) {
     if (updated.display_name !== undefined) cur.display_name = updated.display_name;
     if (updated.pending_approval_count !== undefined) {
       cur.pending_approval_count = Math.max(0, Number(updated.pending_approval_count) || 0);
-      if (cur.pending_approval_count === 0 && cur._seenPendingApprovalIds) {
-        cur._seenPendingApprovalIds.clear();
-      }
     }
     renderSidebar();
   }
@@ -40241,17 +40238,6 @@ function handleMessageCreated(ev) {
       if (!Array.isArray(thread.pendingApprovals)) thread.pendingApprovals = [];
       const alreadyInThread = thread.pendingApprovals.some((x) => x && x.id === p.id);
       if (!alreadyInThread) thread.pendingApprovals.push(p);
-      const podObj = state.pods.find((x) => x.id === ev.pod_id) || findPodForBot(botId);
-      if (podObj) {
-        if (!podObj._seenPendingApprovalIds) podObj._seenPendingApprovalIds = new Set();
-        const alreadyCounted = alreadyInThread || podObj._seenPendingApprovalIds.has(p.id);
-        podObj._seenPendingApprovalIds.add(p.id);
-        if (podObj._seenResolvedApprovalIds) podObj._seenResolvedApprovalIds.delete(p.id);
-        if (!alreadyCounted) {
-          podObj.pending_approval_count = (Number(podObj.pending_approval_count) || 0) + 1;
-          renderSidebar();
-        }
-      }
     }
   }
   if (msg.event_type === "bash_approval_decision") {
@@ -40262,17 +40248,6 @@ function handleMessageCreated(ev) {
         thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
       }
       if (thread.sseApprovalIds) thread.sseApprovalIds.delete(d.approval_id);
-      const podObj = state.pods.find((x) => x.id === ev.pod_id) || findPodForBot(botId);
-      if (podObj) {
-        if (!podObj._seenResolvedApprovalIds) podObj._seenResolvedApprovalIds = new Set();
-        const alreadyResolved = podObj._seenResolvedApprovalIds.has(d.approval_id);
-        podObj._seenResolvedApprovalIds.add(d.approval_id);
-        if (podObj._seenPendingApprovalIds) podObj._seenPendingApprovalIds.delete(d.approval_id);
-        if (!alreadyResolved && (Number(podObj.pending_approval_count) || 0) > 0) {
-          podObj.pending_approval_count = Math.max(0, Number(podObj.pending_approval_count) - 1);
-          renderSidebar();
-        }
-      }
       resumeBotFromWaitingInput(botId);
     }
   }

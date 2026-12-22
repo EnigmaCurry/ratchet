@@ -117,6 +117,9 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		"echo ok\x1b[31mhi",
 		"ls ~root/secret",
 		"if then fi ((",
+		"<<!(0)",
+		"declare a[$(echo 1)]=2",
+		"exec {PATH}>/tmp/x",
 	}
 	for _, s := range seeds {
 		f.Add(s)

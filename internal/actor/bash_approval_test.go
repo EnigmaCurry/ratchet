@@ -670,8 +670,11 @@ func TestBashApproval_ExpiryLockedEncryptedSecondWakePolicyChangeAndRace(t *test
 	_, _ = h.engine.SendUserMessage(ctx, bot.ID, "alice", "run secret")
 	waitFor(t, func() bool {
 		b, _ := h.st.GetBot(ctx, bot.ID)
-		return b.State == model.BotStateWaitingInput
-	}, "encrypted pod waiting_input")
+		h.engine.mu.Lock()
+		running := h.engine.running[bot.ID]
+		h.engine.mu.Unlock()
+		return b.State == model.BotStateWaitingInput && !running
+	}, "encrypted pod waiting_input and turn idle")
 
 	pending, _ := h.st.ListPendingBashApprovalsByBot(ctx, bot.ID)
 	if len(pending) != 1 {
