@@ -2853,6 +2853,7 @@ button.turn-live-status:hover {
   text-align: left;
 }
 .composer-menu-toggle:hover { background: var(--bg-3); }
+.composer-menu-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--bg-3); }
 .composer-menu-toggle .mi-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .composer-menu-toggle .mi-main > span:first-child { font-size: 13px; font-weight: 600; }
 .composer-menu-toggle .mi-sub { font-size: 11px; color: var(--text-dim); line-height: 1.35; }
@@ -3808,6 +3809,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .field-row.triple { grid-template-columns: 1fr 1fr 1fr; }
 
 .toggle {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -3825,11 +3827,29 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   user-select: none;
 }
 .field > .toggle { width: 100%; }
-.toggle input { display: none; }
-.toggle .track { display: inline-block; width: 36px; height: 20px; border-radius: 999px; background: var(--bg-3); border: 1px solid var(--border-strong); position: relative; flex: 0 0 auto; transition: background 0.15s; }
+.toggle input {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+  box-shadow: none;
+  outline: none;
+}
+.toggle .track { display: inline-block; width: 36px; height: 20px; border-radius: 999px; background: var(--bg-3); border: 1px solid var(--border-strong); position: relative; flex: 0 0 auto; transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
 .toggle .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--text-dim); transition: transform 0.15s, background 0.15s; }
 .toggle input:checked + .track { background: var(--accent-soft); border-color: var(--accent); }
 .toggle input:checked + .track::after { transform: translateX(16px); background: #fff; }
+.toggle input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px rgba(79, 156, 249, 0.25); }
+.toggle:has(> input:focus-visible) { border-color: var(--accent-soft); }
+.toggle:has(> input:disabled) { opacity: 0.55; cursor: not-allowed; }
 .toggle .label { font-size: 13px; font-weight: 600; min-width: 0; }
 .toggle .sub { font-size: 11px; color: var(--text-dim); font-weight: 400; }
 
