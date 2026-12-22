@@ -1862,6 +1862,13 @@ func (e *Engine) toolSendBotMessage(tc toolCtx, args map[string]any) (string, er
 	if crossPod {
 		allowed, priv := e.crossPodAllowed(tc, targetPod, targetBot)
 		if !allowed {
+			if tc.userOwned && tc.clearedPeerChain != "" {
+				prevTC := tc
+				prevTC.chainID = tc.clearedPeerChain
+				if e.replyAllowed(prevTC, targetPod, targetBot) {
+					return "", fmt.Errorf("cross-pod messaging denied: bot %q in pod %q cannot reply to %q in this turn because a user-owned event entered the turn and cleared the prior peer reply chain (user work takes precedence in mixed turns); finish handling the user's event in this chat rather than replying cross-pod during this turn", tc.bot.Name, tc.pod.Slug, toBot)
+				}
+			}
 			return "", fmt.Errorf("cross-pod messaging denied: bot %q in pod %q cannot message %q", tc.bot.Name, tc.pod.Slug, toBot)
 		}
 		privileged = priv

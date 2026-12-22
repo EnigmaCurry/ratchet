@@ -1820,3 +1820,340 @@ func TestMidTurnMonitorAndTimerPreservePeerRequester(t *testing.T) {
 		t.Fatalf("task lost peer requester after mid-turn monitor/timer: %+v", tasks)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 15. Regression (#152 symmetric userOwned pin + legible cross-pod refusal):
+//     - [userTask, peer]: user-owned task completion wins symmetrically (never hijacked).
+//     - [peer, userTask]: peer requester cleared, cross-pod reply refused legibly.
+//     - [peer, timer, userTask] + human message after each order.
+// ---------------------------------------------------------------------------
+
+func TestUserTaskCompletionOwnedSymmetricallyAgainstPeer(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	worker := env.addBot("bot-worker", pod.ID, "worker")
+
+	userTaskPayload, _ := json.Marshal(model.TaskEventPayload{TaskID: "ut-1", Action: model.TaskActionCompleted})
+	userTaskEv := &model.MailboxEvent{
+		EventType: model.EventTaskEvent,
+		ChainID:   "c-ut",
+		HopCount:  1,
+		Payload:   mustMarshalInbox(inboxPayload{Content: string(userTaskPayload)}),
+	}
+	peerEv := &model.MailboxEvent{
+		EventType: model.EventBotMessage,
+		ChainID:   "c-admin",
+		HopCount:  1,
+		Payload:   mustMarshalInbox(inboxPayload{Sender: admin.Name, SenderBotID: admin.ID, SenderPodID: pod.ID}),
+	}
+	peerTaskPayload, _ := json.Marshal(model.TaskEventPayload{TaskID: "pt-1", Action: model.TaskActionCompleted, RequesterBotID: admin.ID, RequesterName: admin.Name})
+	peerTaskEv := &model.MailboxEvent{
+		EventType: model.EventTaskEvent,
+		ChainID:   "c-admin",
+		HopCount:  3,
+		Payload:   mustMarshalInbox(inboxPayload{Content: string(peerTaskPayload)}),
+	}
+	timerEv := &model.MailboxEvent{EventType: model.EventTimer, ChainID: "c-timer", HopCount: 0}
+	humanEv := &model.MailboxEvent{EventType: model.EventUserMessage, ChainID: "c-human", HopCount: 0}
+
+	runSeq := func(evs ...*model.MailboxEvent) turnEventContext {
+		st := turnEventContext{chainID: evs[0].ChainID, hop: evs[0].HopCount}
+		for _, ev := range evs {
+			env.engine.applyTurnEvent(ctx, pod, worker, ev, &st)
+		}
+		return st
+	}
+
+	// (a) [userTask, peer] -> userOwned pins turn; hasUserInput stays false; peer cannot hijack.
+	st1 := runSeq(userTaskEv, peerEv)
+	if !st1.userOwned || st1.hasUserInput || st1.requester.botID != "" || st1.chainID != "c-ut" || st1.hop != 1 {
+		t.Fatalf("[userTask, peer] = %+v", st1)
+	}
+	// Plus [userTask, peerTask] -> peerTask also cannot hijack user-owned turn.
+	st1b := runSeq(userTaskEv, peerTaskEv)
+	if !st1b.userOwned || st1b.hasUserInput || st1b.requester.botID != "" || st1b.chainID != "c-ut" || st1b.hop != 1 {
+		t.Fatalf("[userTask, peerTask] = %+v", st1b)
+	}
+	// Plus human message after [userTask, peer] -> promotes hasUserInput=true and resets chain/hop.
+	st1h := runSeq(userTaskEv, peerEv, humanEv)
+	if !st1h.userOwned || !st1h.hasUserInput || st1h.requester.botID != "" || st1h.chainID != "c-human" || st1h.hop != 0 {
+		t.Fatalf("[userTask, peer, human] = %+v", st1h)
+	}
+
+	// (b) [peer, userTask] -> clears peer requester, pins userOwned (not hasUserInput), records clearedPeerChain.
+	st2 := runSeq(peerEv, userTaskEv)
+	if !st2.userOwned || st2.hasUserInput || st2.requester.botID != "" || st2.chainID != "c-ut" || st2.hop != 1 || st2.clearedPeerChain != "c-admin" {
+		t.Fatalf("[peer, userTask] = %+v", st2)
+	}
+	// Plus human message after [peer, userTask] -> promotes hasUserInput=true, preserves clearedPeerChain.
+	st2h := runSeq(peerEv, userTaskEv, humanEv)
+	if !st2h.userOwned || !st2h.hasUserInput || st2h.requester.botID != "" || st2h.chainID != "c-human" || st2h.hop != 0 || st2h.clearedPeerChain != "c-admin" {
+		t.Fatalf("[peer, userTask, human] = %+v", st2h)
+	}
+
+	// (c) [peer, timer, userTask] -> timer is no-op, then userTask clears peer requester and pins userOwned.
+	st3 := runSeq(peerEv, timerEv, userTaskEv)
+	if !st3.userOwned || st3.hasUserInput || st3.requester.botID != "" || st3.chainID != "c-ut" || st3.hop != 1 || st3.clearedPeerChain != "c-admin" {
+		t.Fatalf("[peer, timer, userTask] = %+v", st3)
+	}
+	// Plus human message after [peer, timer, userTask] -> promotes hasUserInput=true, preserves clearedPeerChain.
+	st3h := runSeq(peerEv, timerEv, userTaskEv, humanEv)
+	if !st3h.userOwned || !st3h.hasUserInput || st3h.requester.botID != "" || st3h.chainID != "c-human" || st3h.hop != 0 || st3h.clearedPeerChain != "c-admin" {
+		t.Fatalf("[peer, timer, userTask, human] = %+v", st3h)
+	}
+
+	// End-to-end (adopted Item 3a): worker wakes on user-requested task completion,
+	// unrelated peer message arrives mid-turn, worker starts follow-up task ->
+	// follow-up task MUST remain user-owned (empty TaskRequester*).
+	firstToolStarted := make(chan struct{})
+	peerInjected := make(chan struct{})
+	var step atomic.Int32
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		if req.Model == worker.Model {
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"follow-up done","output":"user private follow-up"}`,
+						},
+					}},
+				}, true
+			}
+			n := step.Add(1)
+			if n == 1 {
+				close(firstToolStarted)
+				<-peerInjected
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:       "w1",
+						Type:     "function",
+						Function: model.ToolCallFunction{Name: "list_tasks", Arguments: `{}`},
+					}},
+				}, true
+			}
+			if n == 2 {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w2",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "start_task",
+							Arguments: `{"title":"User follow-up","description":"Follow up on user task","mode":"one_off"}`,
+						},
+					}},
+				}, true
+			}
+		}
+		return model.ChatResponse{Content: "done"}, true
+	}
+
+	if _, _, err := env.engine.deliver(ctx, pod, worker, deliverSpec{
+		eventType:     model.EventTaskEvent,
+		content:       string(userTaskPayload),
+		sender:        worker.Name,
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      1,
+		chainID:       "c-user-task-done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-firstToolStarted
+	if _, _, err := env.engine.deliver(ctx, pod, worker, deliverSpec{
+		eventType:     model.EventBotMessage,
+		content:       "Hey worker, unrelated ping",
+		sender:        admin.Name,
+		senderBotID:   admin.ID,
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      1,
+		chainID:       "c-admin-ping",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(peerInjected)
+
+	waitFor(t, func() bool {
+		tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+		return len(tasks) == 1 && tasks[0].TaskStatus == model.TaskStatusClosed
+	}, "user-owned follow-up task completes")
+
+	tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+	if tasks[0].TaskRequesterBotID != "" || tasks[0].TaskRequesterChainID != "" {
+		t.Fatalf("user-requested task completion was hijacked by mid-turn peer: bot=%q chain=%q",
+			tasks[0].TaskRequesterBotID, tasks[0].TaskRequesterChainID)
+	}
+}
+
+// Adopted Item 3b (ruled behaviour): mid-turn user-requested task completion
+// during a cross-pod peer turn clears the peer requester (user wins), and a
+// cross-pod send_bot_message reply to that peer during the same turn gets a
+// legible user-owned-turn refusal explaining why.
+func TestMidTurnUserTaskEventClearsPeerRequesterWithLegibleRefusal(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	opsPod := env.addPod("pod-ops", "ops")
+	opsPod.Privileged = true
+	opsPod.PrivilegedActive = true
+	opsPod.OwnerUserID = "user-1"
+	env.setPod(opsPod)
+
+	studioPod := env.addPod("pod-studio", "studio")
+	studioPod.AllowPrivilegedMessages = true
+	studioPod.OwnerUserID = "user-1"
+	env.setPod(studioPod)
+
+	admin := env.addBot("bot-admin", opsPod.ID, "admin")
+	_ = env.addBot("bot-bystander", opsPod.ID, "bystander")
+	worker := env.addBot("bot-worker", studioPod.ID, "worker")
+
+	firstToolStarted := make(chan struct{})
+	userTaskCompleted := make(chan struct{})
+	var step atomic.Int32
+	var adminReplyResult string
+	var bystanderReplyResult string
+	var mu sync.Mutex
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		switch req.Model {
+		case admin.Model:
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "asked studio/worker"}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "a1",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"studio/worker","message":"Please answer directly"}`,
+					},
+				}},
+			}, true
+
+		case worker.Model:
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc-1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"done","output":"ok"}`,
+						},
+					}},
+				}, true
+			}
+			n := step.Add(1)
+			if n == 1 {
+				close(firstToolStarted)
+				<-userTaskCompleted
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:       "w1",
+						Type:     "function",
+						Function: model.ToolCallFunction{Name: "list_tasks", Arguments: `{}`},
+					}},
+				}, true
+			}
+			if n == 2 {
+				// Worker attempts: (1) cross-pod reply to ops/admin (whose chain was cleared),
+				// (2) cross-pod message to ops/bystander (never authorized), and (3) start_task.
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{
+						{
+							ID:   "w2",
+							Type: "function",
+							Function: model.ToolCallFunction{
+								Name:      "send_bot_message",
+								Arguments: `{"to_bot":"ops/admin","message":"Here is your cross-pod answer"}`,
+							},
+						},
+						{
+							ID:   "w2b",
+							Type: "function",
+							Function: model.ToolCallFunction{
+								Name:      "send_bot_message",
+								Arguments: `{"to_bot":"ops/bystander","message":"Unauthorized probe"}`,
+							},
+						},
+						{
+							ID:   "w3",
+							Type: "function",
+							Function: model.ToolCallFunction{
+								Name:      "start_task",
+								Arguments: `{"title":"Follow-up work","description":"Work after user task event","mode":"one_off"}`,
+							},
+						},
+					},
+				}, true
+			}
+			for _, m := range req.Messages {
+				if m.Role == "tool" {
+					mu.Lock()
+					if m.ToolCallID == "w2" {
+						adminReplyResult = m.Content
+					}
+					if m.ToolCallID == "w2b" {
+						bystanderReplyResult = m.Content
+					}
+					mu.Unlock()
+				}
+			}
+			return model.ChatResponse{Content: "done"}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, admin.ID, "Ask studio/worker", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-firstToolStarted
+
+	utRaw, _ := json.Marshal(model.TaskEventPayload{TaskID: "earlier-user-task", Action: model.TaskActionCompleted, Summary: "done"})
+	if _, _, err := env.engine.deliver(ctx, studioPod, worker, deliverSpec{
+		eventType:     model.EventTaskEvent,
+		content:       string(utRaw),
+		sender:        worker.Name,
+		senderPodID:   studioPod.ID,
+		senderPodSlug: studioPod.Slug,
+		hopCount:      1,
+		chainID:       "fresh-user-task-chain",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(userTaskCompleted)
+
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return adminReplyResult != "" && bystanderReplyResult != ""
+	}, "worker sees refusal results after mid-turn user task_event")
+
+	mu.Lock()
+	gotAdmin := adminReplyResult
+	gotBystander := bystanderReplyResult
+	mu.Unlock()
+
+	if !strings.Contains(gotAdmin, "cross-pod messaging denied") || !strings.Contains(gotAdmin, "user-owned event") || !strings.Contains(gotAdmin, "cleared the prior peer reply chain") {
+		t.Fatalf("expected legible user-owned refusal for ops/admin, got: %q", gotAdmin)
+	}
+	// An unrelated/unauthorized bot must STILL get the generic refusal (no leak).
+	if !strings.Contains(gotBystander, "cross-pod messaging denied") || strings.Contains(gotBystander, "user-owned event") {
+		t.Fatalf("expected generic cross-pod refusal for unauthorized ops/bystander, got: %q", gotBystander)
+	}
+
+	tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 worker task, got %d", len(tasks))
+	}
+	if tasks[0].TaskRequesterBotID != "" || tasks[0].TaskRequesterChainID != "" {
+		t.Fatalf("task after mid-turn user task_event must have cleared peer requester: bot=%q chain=%q",
+			tasks[0].TaskRequesterBotID, tasks[0].TaskRequesterChainID)
+	}
+}

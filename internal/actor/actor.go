@@ -288,11 +288,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 
 	// Track the active chain, hop count, and peer requester for tools run in
-	// this turn. Requester correlation belongs to the triggering event: real
-	// human user input clears any peer requester and wins over peer inputs in
-	// a mixed turn (so user work is never misdirected to a peer bot), while
-	// machine-originated events (background process exits, monitors, timers,
-	// webhooks, restart notices) leave the active requester intact.
+	// this turn. Requester correlation belongs to the triggering event: user-owned
+	// events (direct human input or a user-requested task completion) clear any
+	// peer requester and win over peer inputs in a mixed turn in either order
+	// (so user work is never misdirected to a peer bot), while machine-originated
+	// events (background process exits, monitors, timers, webhooks, restart
+	// notices) leave the active requester intact.
 	turnEv := turnEventContext{
 		chainID: ev.ChainID,
 		hop:     ev.HopCount,
@@ -828,16 +829,18 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 		// Execute every tool call, then inject any mid-turn mailbox arrivals.
 		tc := toolCtx{
-			engine:        e,
-			ctx:           turnCtx,
-			pod:           pod,
-			bot:           bot,
-			chainID:       turnEv.chainID,
-			hop:           turnEv.hop,
-			requester:     turnEv.requester,
-			assistantText: resp.Content,
-			pendingMedia:  turnMedia,
-			mediaSynced:   &mediaSynced,
+			engine:           e,
+			ctx:              turnCtx,
+			pod:              pod,
+			bot:              bot,
+			chainID:          turnEv.chainID,
+			hop:              turnEv.hop,
+			requester:        turnEv.requester,
+			userOwned:        turnEv.userOwned,
+			clearedPeerChain: turnEv.clearedPeerChain,
+			assistantText:    resp.Content,
+			pendingMedia:     turnMedia,
+			mediaSynced:      &mediaSynced,
 		}
 		for _, call := range resp.ToolCalls {
 			// Check immediately before publishing running_tool so a cancelled turn
@@ -1698,11 +1701,27 @@ type taskRequester struct {
 
 // turnEventContext tracks the triggering event's chain, hop count, and peer
 // requester across coalesced and mid-turn mailbox arrivals on a main bot turn.
+//
+// Two distinct booleans keep "human-started" separate from "user-owned":
+//   - hasUserInput: true ONLY when direct human input (isHumanUserEvent)
+//     entered this turn. Approval gates (#161) rely on this strict boundary.
+//   - userOwned: true when any user-owned event entered this turn — direct
+//     human input (isHumanUserEvent) OR a user-requested task completion
+//     (EventTaskEvent with empty RequesterBotID). Once userOwned is true, the
+//     user wins symmetrically in mixed turns and peer events cannot take over
+//     requester/chain/hop for the remainder of the turn.
+//
+// Accepted trade-off: if a user-owned event arrives mid-turn during a peer
+// turn, the peer's requester and reply chain are dropped for that turn (recorded
+// in clearedPeerChain so send_bot_message returns a legible user-owned-turn
+// refusal rather than a generic permission error).
 type turnEventContext struct {
-	chainID      string
-	hop          int
-	requester    taskRequester
-	hasUserInput bool
+	chainID          string
+	hop              int
+	requester        taskRequester
+	hasUserInput     bool // direct human input (isHumanUserEvent) only
+	userOwned        bool // human input OR user-requested task completion
+	clearedPeerChain string
 }
 
 // isHumanUserEvent reports whether eventType represents direct human user input
@@ -1719,21 +1738,27 @@ func isHumanUserEvent(eventType string) bool {
 }
 
 // applyTurnEvent updates state for an inbound event entering a main-bot turn.
-// Direct human user input (isHumanUserEvent) clears any active peer requester,
-// resets chainID/hop, and sets hasUserInput so the user always wins in mixed
-// turns. User-requested task_event completions also clear an active peer
-// requester (without marking hasUserInput, since task_event is not direct human
-// input). Machine-originated events (process_event, monitor_event, timer_event,
-// webhook_event, system_notice, tool_result, etc.) never count as human user
-// input and never clear an active peer requester, chain, or hop count. Peer
-// events update state only when hasUserInput is false, advancing hop
-// monotonically along an unbroken chain for the same peer.
+// Direct human user input (isHumanUserEvent) sets both hasUserInput and
+// userOwned, clears any active peer requester, and resets chainID/hop.
+// User-requested task_event completions (empty RequesterBotID) set userOwned
+// (NOT hasUserInput, because a task_event is child-task output rather than
+// direct human input) and clear any active peer requester so user work wins
+// symmetrically in both [userTask, peer] and [peer, userTask] orders.
+// Machine-originated events (process_event, monitor_event, timer_event,
+// webhook_event, system_notice, tool_result, etc.) never count as human input,
+// never mark a turn userOwned, and never clear an active peer requester, chain,
+// or hop count. Peer events update state only when userOwned is false,
+// advancing hop monotonically along an unbroken chain for the same peer.
 func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, state *turnEventContext) {
 	if ev == nil {
 		return
 	}
 	if isHumanUserEvent(ev.EventType) {
+		if state.requester.botID != "" && state.chainID != "" {
+			state.clearedPeerChain = state.chainID
+		}
 		state.hasUserInput = true
+		state.userOwned = true
 		state.requester = taskRequester{}
 		state.chainID = ev.ChainID
 		state.hop = ev.HopCount
@@ -1741,7 +1766,7 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 	}
 	switch ev.EventType {
 	case model.EventBotMessage:
-		if state.hasUserInput {
+		if state.userOwned {
 			return
 		}
 		req := e.requesterFromEvent(ctx, pod, bot, ev)
@@ -1756,14 +1781,20 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 		state.chainID = ev.ChainID
 		state.hop = nextHop
 	case model.EventTaskEvent:
-		if state.hasUserInput {
-			return
-		}
 		req := e.requesterFromEvent(ctx, pod, bot, ev)
 		if req.botID == "" {
+			if state.requester.botID != "" && state.chainID != "" {
+				state.clearedPeerChain = state.chainID
+			}
+			state.userOwned = true
 			state.requester = taskRequester{}
-			state.chainID = ev.ChainID
-			state.hop = ev.HopCount
+			if !state.hasUserInput {
+				state.chainID = ev.ChainID
+				state.hop = ev.HopCount
+			}
+			return
+		}
+		if state.userOwned {
 			return
 		}
 		nextHop := ev.HopCount
@@ -1776,20 +1807,22 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 	default:
 		// Machine-originated events (EventProcessExit, EventMonitor,
 		// EventTimer, EventWebhook, EventSystemNotice, EventToolResult, etc.)
-		// never count as human user input and never clear an active peer
-		// requester, chain, or hop count.
+		// never count as human user input, never mark a turn userOwned, and
+		// never clear an active peer requester, chain, or hop count.
 	}
 }
 
 // toolCtx is the per-turn context handed to tool implementations.
 type toolCtx struct {
-	engine    *Engine
-	ctx       context.Context
-	pod       model.Pod
-	bot       model.Bot
-	chainID   string
-	hop       int
-	requester taskRequester
+	engine           *Engine
+	ctx              context.Context
+	pod              model.Pod
+	bot              model.Bot
+	chainID          string
+	hop              int
+	requester        taskRequester
+	userOwned        bool
+	clearedPeerChain string
 
 	// assistantText is the current step's visible assistant content (resp.Content),
 	// handed to complete_task for automatic deliverable capture when output is

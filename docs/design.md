@@ -618,8 +618,35 @@ sequenceDiagram
   still-running background jobs to the parent, closes the task with
   `summary` (+ optional `facts`), persists a `completed` `task_event` on the
   task's own thread, and — when the hop budget allows — delivers that same
-  `task_event` to the parent on a **fresh `chain_id`** carrying `hop+1`
-  (`authority="delegated_user"`), waking the parent exactly once.
+  `task_event` to the parent carrying `hop+1` (`authority="delegated_user"`),
+  waking the parent exactly once (on a **fresh `chain_id`** for user-requested
+  tasks, or on the requester's preserved `chain_id` for peer-requested tasks so
+  cross-pod `replyAllowed` and `task_chains` routing hold).
+- **Cross-bot task relay & mixed-turn ownership (`turnEventContext`):** When a
+  bot starts a child task while handling a peer bot's `bot_message` (or an
+  unbroken peer-requested `task_event`), it records the peer requester
+  (`task_requester_bot_id`, `task_requester_pod_id`, `task_requester_chain_id`,
+  `task_requester_hop`, `task_requester_task_id`) so completion wakes the parent
+  on the original chain and instructs it to relay the deliverable back via
+  `send_bot_message`. Turn ownership distinguishes two concepts:
+  - **Direct human input (`isHumanUserEvent` / `hasUserInput`):** strictly
+    `user_message`, `interview_response`, and `secret_response`.
+  - **User-owned turn (`userOwned`):** direct human input **or** a
+    user-requested `task_event` completion (empty requester). Once a turn is
+    `userOwned`, user work wins symmetrically in both arrival orders
+    (`[userTask, peer]` and `[peer, userTask]`): peer events cannot take over
+    requester/chain/hop for that turn so user work never leaks to a peer bot.
+  - **Machine-originated events** (`process_event`, `monitor_event`,
+    `timer_event`, `webhook_event`, `system_notice`) are neither human input nor
+    user-owned; arriving mid-turn or coalesced into a peer turn they are no-ops
+    on `turnEventContext`, preserving the active peer requester, chain, and hop
+    count.
+  - **Accepted mixed-turn trade-off:** if a user-owned event (a human message or
+    an unrelated user-requested task completion) enters a peer-started turn
+    mid-turn, the peer requester and reply chain are dropped for that turn
+    rather than deferring or re-queueing the peer event. Any cross-pod
+    `send_bot_message` reply attempt to that peer during the same turn is
+    refused with an explicit user-owned-turn error explaining why.
 
 ### 8.3 Config Inheritance & Shared Workspace
 
