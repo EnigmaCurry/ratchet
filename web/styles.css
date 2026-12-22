@@ -7897,5 +7897,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   .llm-share-add-row { flex-direction: column; align-items: stretch; }
   .llm-share-add-row .btn { width: 100%; }
   .llm-not-ready-banner { padding: 8px 10px; }
-  .modal.llm-onboarding-modal .field-row { grid-template-columns: 1fr; }
+  .modal.llm-onboarding-modal .field-row,
+  .llm-invite-model-row { grid-template-columns: 1fr; }
 }

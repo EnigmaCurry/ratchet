@@ -26152,6 +26152,14 @@ async function handleAccountLLMChangedRemote() {
       if (!prevReady) toast("AI model configured", "ok");
     } else if (root && root.querySelector("#account-llm-default-select")) {
       await reloadAccountLLMModalBody();
+    } else if (root && root.querySelector("[data-llm-share-model-id]")) {
+      const shareEl = root.querySelector("[data-llm-share-model-id]");
+      const shareModelId = shareEl ? String(shareEl.dataset.llmShareModelId || "") : "";
+      if (shareModelId && me.role === "admin") {
+        await reloadLLMModelSharingModalBody(shareModelId);
+      } else if (shareModelId) {
+        closeModal();
+      }
     }
   } catch {
     /* ignore transient refresh failure */
@@ -27270,14 +27278,16 @@ async function openLLMDeleteConfirmModal(kind, id) {
   });
 }
 
-async function openLLMModelSharingModal(modelRowId) {
+function openLLMModelSharingModal(modelRowId) {
   const models = (accountLLMCache && accountLLMCache.models) || [];
   const m = models.find((x) => x.id === modelRowId) || null;
   const label = m ? (m.display_name || m.model_id) : modelRowId;
-  const modal = openModal(`Share Model · ${label}`, `<div class="muted small"><span class="spinner"></span> Loading sharing settings…</div>`, {
+  openModal(`Share Model · ${label}`, `<div class="muted small" data-llm-share-model-id="${escAttr(modelRowId)}"><span class="spinner"></span> Loading sharing settings…</div>`, {
     footerHTML: `<button type="button" class="btn ghost" data-action="open-account-llm">Back</button>`,
+    onMount(_root, modal) {
+      void reloadLLMModelSharingModalBody(modelRowId, modal);
+    },
   });
-  await reloadLLMModelSharingModalBody(modelRowId, modal);
 }
 
 async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) {
@@ -27317,22 +27327,24 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
       : `<div class="muted small">This model is not currently shared with any users.</div>`;
 
     mb.innerHTML = `
-      <div class="small muted" style="margin-bottom:12px">
-        Shared users can run bots on this model without seeing your endpoint URL, custom headers, or API key. Revoking access takes effect immediately.
-      </div>
-      <div class="llm-share-controls">
-        <div class="llm-share-add-row">
-          ${userSelectHtml}
-          ${availableUsers.length ? `<button type="button" class="btn small" id="llm-share-all-btn">Share with All Current Users</button>` : ""}
+      <div class="llm-share-modal-body" data-llm-share-model-id="${escAttr(modelRowId)}">
+        <div class="small muted" style="margin-bottom:12px">
+          Shared users can run bots on this model without seeing your endpoint URL, custom headers, or API key. Revoking access takes effect immediately.
         </div>
-        <label class="toggle">
-          <input type="checkbox" id="llm-share-set-default" checked>
-          <span class="track"></span>
-          <span class="label">Set as their Account Default if they have none configured</span>
-        </label>
-      </div>
-      <div class="admin-section-title" style="margin-bottom:8px">Shared With (${grants.length})</div>
-      ${grantsHtml}`;
+        <div class="llm-share-controls">
+          <div class="llm-share-add-row">
+            ${userSelectHtml}
+            ${availableUsers.length ? `<button type="button" class="btn small" id="llm-share-all-btn">Share with All Current Users</button>` : ""}
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="llm-share-set-default" checked>
+            <span class="track"></span>
+            <span class="label">Set as their Account Default if they have none configured</span>
+          </label>
+        </div>
+        <div class="admin-section-title" style="margin-bottom:8px">Shared With (${grants.length})</div>
+        ${grantsHtml}
+      </div>`;
 
     const setDefCb = mb.querySelector("#llm-share-set-default");
     const addBtn = mb.querySelector("#llm-share-add-btn");
@@ -27601,6 +27613,12 @@ async function reloadAdminUsersModalBody() {
       }),
     ].join("");
 
+    const linkModelSummary = adminLastLink && (adminLastLink.granted_llm_model_name || adminLastLink.granted_vision_llm_model_name)
+      ? `<div class="small" style="margin:6px 0 4px">
+          ${adminLastLink.granted_llm_model_name ? `<span class="badge">Model: ${esc(adminLastLink.granted_llm_model_name)}</span>` : ""}
+          ${adminLastLink.granted_vision_llm_model_name ? ` <span class="badge">Vision: ${esc(adminLastLink.granted_vision_llm_model_name)}</span>` : ""}
+        </div>`
+      : "";
     const linkBanner = adminLastLink
       ? `<div class="admin-link-box">
           <div class="admin-link-head">
@@ -27611,6 +27629,7 @@ async function reloadAdminUsersModalBody() {
             <input type="text" readonly class="mono small" id="admin-generated-url" value="${escAttr(adminLastLink.url)}">
             <button type="button" class="btn primary small" data-action="copy-admin-link">Copy Link</button>
           </div>
+          ${linkModelSummary}
           <div class="small muted">Single-use link. Send it directly to the recipient — they will register their FIDO2 passkey first.</div>
         </div>`
       : "";
@@ -27693,7 +27712,7 @@ async function reloadAdminUsersModalBody() {
             ${field("Role", `<select name="role"><option value="user" selected>User (isolated tenant)</option><option value="admin">Admin</option></select>`)}
             ${field("Expires (hours)", `<input type="number" name="ttl_hours" min="1" max="720" value="24">`)}
           </div>
-          <div class="field-row">
+          <div class="field-row llm-invite-model-row">
             ${field("Starter default model (optional)", `<select name="granted_llm_model_id">${inviteModelOptions}</select>`, "Grants access by reference (key stays private); invitee skips onboarding.")}
             ${field("Starter vision model (optional)", `<select name="granted_vision_llm_model_id">${inviteVisionOptions}</select>`, "Optional default vision model granted by reference.")}
           </div>
@@ -27748,6 +27767,8 @@ async function createAdminInvite(form) {
       url: res.url || "",
       label: `Invite Link Created${res.username ? ` (@${res.username})` : ""}`,
       expires_at: res.expires_at,
+      granted_llm_model_name: res.granted_llm_model_name || "",
+      granted_vision_llm_model_name: res.granted_vision_llm_model_name || "",
     };
     toast("Invite link created", "ok");
     await reloadAdminUsersModalBody();
@@ -27852,6 +27873,7 @@ function openAdminEditUserModal(userId) {
           </label>
         </div>
       </div>
+      <div id="admin-edit-user-share-warn" class="llm-delete-warn" style="display:none; margin:0 0 10px"></div>
       <div class="field" style="margin-bottom:10px">
         <label class="toggle">
           <input type="checkbox" name="allow_private_llm_endpoints" ${u.allow_private_llm_endpoints ? "checked" : ""}>
@@ -27867,12 +27889,95 @@ function openAdminEditUserModal(userId) {
         ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="0.5" value="${Number(u.max_total_cpus) || 0}">`)}
         ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="256" value="${Number(u.max_total_memory_mb) || 0}">`)}
       </div>
-    </form>`;
+    </form>
+    <div id="admin-edit-user-grants" class="admin-section" style="display:none; margin-top:14px"></div>`;
   openModal(`Edit User · @${u.username}`, body, {
     footerHTML: `
       <button type="button" class="btn ghost" data-action="open-admin-users">Back</button>
       <button type="submit" form="admin-edit-user-form" class="btn primary">Save User</button>`,
   });
+  const form = $("#admin-edit-user-form");
+  if (form) {
+    const updateWarn = () => updateAdminEditUserShareWarn(form, u);
+    form.querySelector('[name="role"]')?.addEventListener("change", updateWarn);
+    form.querySelector('[name="disabled"]')?.addEventListener("change", updateWarn);
+    updateWarn();
+  }
+  void loadAdminEditUserGrants(u);
+}
+
+function updateAdminEditUserShareWarn(form, u) {
+  const warnEl = form ? form.querySelector("#admin-edit-user-share-warn") : null;
+  if (!warnEl || !u) return;
+  const wasActiveAdmin = u.role === "admin" && !u.disabled;
+  const granteeCount = Number(u.shared_llm_grantee_count) || 0;
+  const nextRole = String(form.querySelector('[name="role"]')?.value || "user").trim();
+  const nextDisabled = Boolean(form.querySelector('[name="disabled"]')?.checked);
+  const demoting = wasActiveAdmin && nextRole !== "admin";
+  const disabling = wasActiveAdmin && nextDisabled;
+  if (!wasActiveAdmin || granteeCount <= 0 || (!demoting && !disabling)) {
+    warnEl.style.display = "none";
+    warnEl.innerHTML = "";
+    return;
+  }
+  const verb = demoting && disabling ? "Demoting and disabling" : demoting ? "Demoting" : "Disabling";
+  const usersLabel = granteeCount === 1 ? "1 user" : `${granteeCount} users`;
+  warnEl.innerHTML = `<strong>Shared model warning:</strong> ${verb} this admin will immediately suspend shared model access for <strong>${esc(usersLabel)}</strong>. Their bots using those models will fail closed until they pick another model or this user is an active admin again.`;
+  warnEl.style.display = "";
+}
+
+async function loadAdminEditUserGrants(u) {
+  const host = $("#admin-edit-user-grants");
+  if (!host || !u) return;
+  try {
+    const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}/llm-grants`);
+    const curHost = $("#admin-edit-user-grants");
+    const curForm = $("#admin-edit-user-form");
+    if (!curHost || !curForm || curForm.dataset.userId !== u.id) return;
+    const grants = Array.isArray(res && res.grants) ? res.grants : [];
+    const activeGrantees = new Set(grants.filter((g) => !g.grantee_disabled).map((g) => g.grantee_user_id));
+    u.shared_llm_grantee_count = activeGrantees.size;
+    updateAdminEditUserShareWarn(curForm, u);
+    if (!grants.length) {
+      curHost.style.display = "none";
+      curHost.innerHTML = "";
+      return;
+    }
+    const grantorDormant = !(res && res.is_active_admin);
+    curHost.innerHTML = `
+      <div class="admin-section-title">Shared Models Granted by @${esc(u.username)} (${grants.length})${grantorDormant ? ` <span class="badge role-disabled">Dormant</span>` : ""}</div>
+      <div class="muted small" style="margin-bottom:8px">${grantorDormant
+        ? "These grants are currently dormant because this account is not an active admin. Revoking removes them permanently."
+        : "Active and dormant model grants issued by this account."}</div>
+      <div class="list">${grants.map((g) => {
+        const badges = [
+          g.dormant ? `<span class="badge role-disabled">Dormant</span>` : `<span class="badge">Live</span>`,
+          g.grantee_disabled ? `<span class="badge role-disabled">Grantee disabled</span>` : "",
+        ].filter(Boolean).join(" ");
+        return `<div class="list-item">
+          <div class="grow">
+            <div class="title">${esc(g.model_display_name || g.wire_model_id)} → <span class="mono">@${esc(g.grantee_username)}</span> ${badges}</div>
+            <div class="sub">${esc(g.grantee_display_name || g.grantee_username)} · ${esc(g.wire_model_id || "")}</div>
+          </div>
+          <button type="button" class="btn small danger" data-action="admin-revoke-user-llm-grant" data-user-id="${escAttr(u.id)}" data-grant-id="${escAttr(g.id)}">Revoke</button>
+        </div>`;
+      }).join("")}</div>`;
+    curHost.style.display = "";
+  } catch {
+    // Non-fatal: keep the edit user form usable even if grants fail to load.
+  }
+}
+
+async function revokeAdminUserLLMGrant(userId, grantId) {
+  if (!userId || !grantId) return;
+  try {
+    await api(`/api/admin/users/${encodeURIComponent(userId)}/llm-grants/${encodeURIComponent(grantId)}`, { method: "DELETE" });
+    toast("Model grant revoked", "ok");
+    const u = adminUsersCache.find((x) => x.id === userId);
+    if (u) await loadAdminEditUserGrants(u);
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
 }
 
 async function saveAdminEditUser(form) {
@@ -39544,6 +39649,9 @@ document.addEventListener("click", (e) => {
       break;
     case "admin-revoke-user-sessions":
       if (el.dataset.userId) void revokeAdminUserSessions(el.dataset.userId);
+      break;
+    case "admin-revoke-user-llm-grant":
+      if (el.dataset.userId && el.dataset.grantId) void revokeAdminUserLLMGrant(el.dataset.userId, el.dataset.grantId);
       break;
     case "sign-out":
       closeUserMenu();
