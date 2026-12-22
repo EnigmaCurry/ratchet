@@ -113,6 +113,16 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   );
   assert.doesNotMatch(opaqueHTML, /bash-approval-always-allow/);
   assert.match(opaqueHTML, /opaque shell constructs/i);
+
+  // Destructive preset match enforces exact-match-only readonly pattern input.
+  const exactOnlyHTML = renderBashApprovalCardHTML(
+    { ...basePrompt, suggested_allow_pattern: "rm -rf /workspace/build", allow_pattern_exact_only: true },
+    { botId: "b1", active: true, isOwner: true, nowMs: now }
+  );
+  assert.match(exactOnlyHTML, /readonly/);
+  assert.match(exactOnlyHTML, /exact-match pattern only/i);
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -*r*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "find * -delete*"));
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {

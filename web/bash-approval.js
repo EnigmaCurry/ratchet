@@ -7,15 +7,18 @@ export const MAX_BASH_APPROVAL_RULES = 128;
 
 // Mirror of internal/bashgate.StarterPresetRules() for instant client-side load.
 export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
-  { action: "ask", pattern: "rm *..*", comment: "Ask on recursive/path-traversal deletes" },
+  { action: "ask", pattern: "rm *..*", comment: "Ask on path-traversal deletes" },
   { action: "ask", pattern: "rm -rf /tmp/* *", comment: "Ask on multi-target rm -rf outside /tmp" },
   { action: "allow", pattern: "rm -rf /tmp/?*", comment: "Allow single-target cleanup inside /tmp" },
   { action: "ask", pattern: "rm -rf /var/tmp/* *", comment: "Ask on multi-target rm -rf outside /var/tmp" },
   { action: "allow", pattern: "rm -rf /var/tmp/?*", comment: "Allow single-target cleanup inside /var/tmp" },
-  { action: "ask", pattern: "rm -rf *", comment: "Ask before recursive force delete" },
-  { action: "ask", pattern: "rm -fr *", comment: "Ask before recursive force delete" },
-  { action: "ask", pattern: "rm -r *", comment: "Ask before recursive delete" },
-  { action: "ask", pattern: "rm --recursive *", comment: "Ask before recursive delete" },
+  { action: "ask", pattern: "rm -*r*", comment: "Ask before recursive delete (any short flag order)" },
+  { action: "ask", pattern: "rm -*R*", comment: "Ask before recursive delete (-R / -Rf)" },
+  { action: "ask", pattern: "rm * -*r*", comment: "Ask before recursive delete (trailing/split flags)" },
+  { action: "ask", pattern: "rm * -*R*", comment: "Ask before recursive delete (trailing/split -R)" },
+  { action: "ask", pattern: "rm *--recursive*", comment: "Ask before recursive delete (--recursive)" },
+  { action: "ask", pattern: "rm *--force*", comment: "Ask before force delete (--force)" },
+  { action: "ask", pattern: "find * -delete*", comment: "Ask before find -delete" },
   { action: "ask", pattern: "git push *--force*", comment: "Ask before git force push" },
   { action: "ask", pattern: "git push -f*", comment: "Ask before git force push (-f)" },
   { action: "ask", pattern: "git push * -f", comment: "Ask before git force push (-f)" },
@@ -130,13 +133,13 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated per parsed simple command. Opaque shell constructs always ask. Human-started turns allow unmatched commands; timer, webhook, and bot turns ask unless matched by an Allow rule.",
+        note: "Ordered glob rules (first match wins) evaluated per static simple command. Commands with dynamic expansions, inline interpreter code, or unparseable syntax always ask. In rules mode, human-started turns still allow unlisted commands (including interpreters given a script written earlier); timer, webhook, and bot turns ask unless matched by an Allow rule.",
       };
     case "all":
       return {
         status: "All commands",
         pillClass: "pill danger",
-        note: "Every bash and monitor command suspends for Pod-owner approval before running. Allow rules are ignored in this mode.",
+        note: "Strongest setting: every bash, monitor, and pod_services (start/reload/restart) call suspends for Pod-owner approval before running. Allow rules are ignored in this mode.",
       };
     default:
       return {
@@ -324,7 +327,10 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
     } else {
       const busy = Boolean(draft.submitting);
       const denyReason = draft.denyReason || "";
-      const allowPattern = draft.allowPattern !== undefined ? draft.allowPattern : (prompt.suggested_allow_pattern || "");
+      const exactOnly = Boolean(prompt.allow_pattern_exact_only);
+      const allowPattern = exactOnly
+        ? (prompt.suggested_allow_pattern || "")
+        : (draft.allowPattern !== undefined ? draft.allowPattern : (prompt.suggested_allow_pattern || ""));
       const showAlwaysAllow = Boolean(prompt.can_always_allow && !prompt.opaque && prompt.mode === "rules");
       const alwaysAllowDisabledNote =
         !showAlwaysAllow
@@ -347,10 +353,11 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
           ${
             showAlwaysAllow
               ? `<div class="bash-approval-always-row">
-                  <label class="small muted" for="ba-pat-${escAttr(prompt.id)}">Allow pattern:</label>
-                  <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${busy ? "disabled" : ""}>
+                  <label class="small muted" for="ba-pat-${escAttr(prompt.id)}">${exactOnly ? "Exact allow pattern:" : "Allow pattern:"}</label>
+                  <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${exactOnly ? "readonly" : ""} ${busy ? "disabled" : ""}>
                   <button type="button" class="btn ghost small" data-action="bash-approval-always-allow" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>Approve &amp; always allow</button>
-                </div>`
+                </div>
+                ${exactOnly ? `<div class="bash-approval-hint muted small">Matched a destructive rule: exact-match pattern only.</div>` : ""}`
               : alwaysAllowDisabledNote
           }
           ${draft.error ? `<div class="bash-approval-error small">${esc(draft.error)}</div>` : ""}
@@ -468,7 +475,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted">Guardrail only, not a security sandbox: a bot can still hide commands inside scripts it writes with <code>write_file</code>. Container isolation and the egress firewall above are the real security boundary.</div>
+      <div class="hint small muted">Guardrail only, not a security sandbox: catches the listed command shapes and anything it cannot parse with certainty. Across separate tool calls, a bot in <code>Rules</code> mode can still run unlisted commands (including interpreters given a script written earlier, or <code>write_file(/workspace/etc/services.toml)</code> + <code>pod_services</code>). <code>All commands</code> is the strong setting (also gates <code>pod_services</code> start/reload/restart). Container isolation and the egress firewall above remain the real security boundary.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">
