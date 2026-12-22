@@ -23,9 +23,14 @@ type MeResponse struct {
 	STTModel               string  `json:"stt_model,omitempty"`
 	TTSEnabled             bool    `json:"tts_enabled"`
 	TTSDefaultVoice        string  `json:"tts_default_voice,omitempty"`
-	DefaultModel           string  `json:"default_model"`
-	VisionModel            string  `json:"vision_model,omitempty"`
-	LLMBaseURL             string  `json:"llm_base_url"`
+	DefaultModel             string  `json:"default_model"`
+	VisionModel              string  `json:"vision_model,omitempty"`
+	LLMBaseURL               string  `json:"llm_base_url"`
+	DefaultLLMModelID        string  `json:"default_llm_model_id,omitempty"`
+	DefaultLLMModelName      string  `json:"default_llm_model_name,omitempty"`
+	LLMModelCount            int     `json:"llm_model_count"`
+	LLMReady                 bool    `json:"llm_ready"`
+	AllowPrivateLLMEndpoints bool    `json:"allow_private_llm_endpoints,omitempty"`
 	MaxBotHops             int     `json:"max_bot_hops"`
 	DefaultPodCPUs         float64 `json:"default_pod_cpus,omitempty"`
 	DefaultPodMemoryMB     int64   `json:"default_pod_memory_mb,omitempty"`
@@ -87,8 +92,9 @@ type AdminUserSummary struct {
 type AdminUpdateUserRequest struct {
 	Username         *string  `json:"username,omitempty"`
 	Role             *string  `json:"role,omitempty"`
-	Disabled         *bool    `json:"disabled,omitempty"`
-	MaxPods          *int     `json:"max_pods,omitempty"`
+	Disabled                 *bool    `json:"disabled,omitempty"`
+	AllowPrivateLLMEndpoints *bool    `json:"allow_private_llm_endpoints,omitempty"`
+	MaxPods                  *int     `json:"max_pods,omitempty"`
 	MaxRunningPods   *int     `json:"max_running_pods,omitempty"`
 	MaxTotalCPUs     *float64 `json:"max_total_cpus,omitempty"`
 	MaxTotalMemoryMB *int64   `json:"max_total_memory_mb,omitempty"`

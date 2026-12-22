@@ -323,6 +323,7 @@ func newFakeStore() *fakeStore {
 }
 
 type fakeStore struct {
+	model.Store
 	pods            map[string]model.Pod
 	sources         map[string]model.SkillSource
 	cachedPodSkills map[string][]model.SkillMeta

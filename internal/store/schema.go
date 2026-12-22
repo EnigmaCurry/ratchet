@@ -8,9 +8,10 @@ var schemaStatements = []string{
 		username            TEXT NOT NULL UNIQUE,
 		display_name        TEXT NOT NULL DEFAULT '',
 		email               TEXT NOT NULL DEFAULT '',
-		role                TEXT NOT NULL DEFAULT 'user',
-		disabled            INTEGER NOT NULL DEFAULT 0,
-		max_pods            INTEGER NOT NULL DEFAULT 0,
+		role                        TEXT NOT NULL DEFAULT 'user',
+		disabled                    INTEGER NOT NULL DEFAULT 0,
+		allow_private_llm_endpoints INTEGER NOT NULL DEFAULT 0,
+		max_pods                    INTEGER NOT NULL DEFAULT 0,
 		max_running_pods    INTEGER NOT NULL DEFAULT 0,
 		max_total_cpus      REAL NOT NULL DEFAULT 0,
 		max_total_memory_mb INTEGER NOT NULL DEFAULT 0,
@@ -69,6 +70,8 @@ var schemaStatements = []string{
 		system_prompt        TEXT NOT NULL DEFAULT '',
 		model                TEXT NOT NULL DEFAULT '',
 		vision_model         TEXT NOT NULL DEFAULT '',
+		llm_model_id         TEXT NOT NULL DEFAULT '',
+		vision_llm_model_id  TEXT NOT NULL DEFAULT '',
 		reasoning_effort     TEXT NOT NULL DEFAULT '',
 		temperature          REAL NOT NULL DEFAULT 0,
 		tts_enabled          INTEGER NOT NULL DEFAULT 0,
@@ -333,6 +336,7 @@ var schemaStatements = []string{
 		image_model    TEXT NOT NULL DEFAULT '',
 		tts_pronunciations_json TEXT NOT NULL DEFAULT '',
 		push_prefs_json TEXT NOT NULL DEFAULT '{}',
+		default_llm_model_id TEXT NOT NULL DEFAULT '',
 		updated_at     INTEGER NOT NULL DEFAULT 0
 	);`,
 
@@ -399,4 +403,59 @@ var schemaStatements = []string{
 		name       TEXT PRIMARY KEY,
 		applied_at INTEGER NOT NULL
 	);`,
+
+	// User-owned LLM provider endpoints (secrets encrypted at rest via internal/secrets).
+	`CREATE TABLE IF NOT EXISTS llm_endpoints (
+		id                TEXT PRIMARY KEY,
+		owner_user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name              TEXT NOT NULL,
+		api_type          TEXT NOT NULL DEFAULT 'openai_chat',
+		base_url          TEXT NOT NULL,
+		api_key_enc       TEXT NOT NULL DEFAULT '',
+		api_key_hint      TEXT NOT NULL DEFAULT '',
+		headers_enc       TEXT NOT NULL DEFAULT '',
+		header_names_json TEXT NOT NULL DEFAULT '[]',
+		max_concurrent    INTEGER NOT NULL DEFAULT 0,
+		enabled           INTEGER NOT NULL DEFAULT 1,
+		last_test_status  TEXT NOT NULL DEFAULT '',
+		last_test_error   TEXT NOT NULL DEFAULT '',
+		last_test_at      INTEGER NOT NULL DEFAULT 0,
+		created_at        INTEGER NOT NULL DEFAULT 0,
+		updated_at        INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_endpoints_owner ON llm_endpoints(owner_user_id);`,
+
+	// Named models served under a user-owned LLM endpoint.
+	`CREATE TABLE IF NOT EXISTS llm_models (
+		id                       TEXT PRIMARY KEY,
+		endpoint_id              TEXT NOT NULL REFERENCES llm_endpoints(id) ON DELETE CASCADE,
+		owner_user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		model_id                 TEXT NOT NULL,
+		display_name             TEXT NOT NULL DEFAULT '',
+		context_window           INTEGER NOT NULL DEFAULT 0,
+		max_tokens               INTEGER NOT NULL DEFAULT 0,
+		supports_tools           INTEGER NOT NULL DEFAULT 1,
+		supports_vision          INTEGER NOT NULL DEFAULT 0,
+		default_reasoning_effort TEXT NOT NULL DEFAULT '',
+		enabled                  INTEGER NOT NULL DEFAULT 1,
+		last_test_status         TEXT NOT NULL DEFAULT '',
+		last_test_json           TEXT NOT NULL DEFAULT '',
+		last_test_at             INTEGER NOT NULL DEFAULT 0,
+		created_at               INTEGER NOT NULL DEFAULT 0,
+		updated_at               INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(endpoint_id, model_id)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_models_owner ON llm_models(owner_user_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_models_endpoint ON llm_models(endpoint_id);`,
+
+	// Admin-granted access to a model owned by an admin (populated in Stage 3).
+	`CREATE TABLE IF NOT EXISTS user_llm_grants (
+		id              TEXT PRIMARY KEY,
+		grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		grantor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		llm_model_id    TEXT NOT NULL REFERENCES llm_models(id) ON DELETE CASCADE,
+		created_at      INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(grantee_user_id, llm_model_id)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_user_llm_grants_grantee ON user_llm_grants(grantee_user_id);`,
 }

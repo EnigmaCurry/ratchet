@@ -118,8 +118,9 @@ type User struct {
 	DisplayName      string    `json:"display_name"`
 	Email            string    `json:"email,omitempty"`
 	Role             string    `json:"role"` // "admin" | "user"
-	Disabled         bool      `json:"disabled"`
-	MaxPods          int       `json:"max_pods"`            // 0 = unlimited / default
+	Disabled                 bool      `json:"disabled"`
+	AllowPrivateLLMEndpoints bool      `json:"allow_private_llm_endpoints,omitempty"`
+	MaxPods                  int       `json:"max_pods"`            // 0 = unlimited / default
 	MaxRunningPods   int       `json:"max_running_pods"`    // 0 = unlimited / default
 	MaxTotalCPUs     float64   `json:"max_total_cpus"`      // 0 = unlimited / default
 	MaxTotalMemoryMB int64     `json:"max_total_memory_mb"` // 0 = unlimited / default
@@ -439,6 +440,8 @@ type Bot struct {
 	SystemPrompt        string            `json:"system_prompt"`
 	Model               string            `json:"model"`
 	VisionModel         string            `json:"vision_model,omitempty"`
+	LLMModelID          string            `json:"llm_model_id,omitempty"`
+	VisionLLMModelID    string            `json:"vision_llm_model_id,omitempty"`
 	ReasoningEffort     string            `json:"reasoning_effort"`
 	Temperature         float64           `json:"temperature"`
 	TTSEnabled          bool              `json:"tts_enabled"`
@@ -577,6 +580,7 @@ type UserSettings struct {
 	ImageModel            string    `json:"image_model"`
 	TTSPronunciationsJSON string    `json:"tts_pronunciations_json,omitempty"`
 	PushPrefsJSON         string    `json:"push_prefs_json,omitempty"`
+	DefaultLLMModelID     string    `json:"default_llm_model_id,omitempty"`
 	UpdatedAt             time.Time `json:"updated_at"`
 }
 
@@ -1339,6 +1343,7 @@ type ChatRequest struct {
 	Priority        Priority
 	UserID          string // tenant user ID for fair per-user LLM slot scheduling
 	Model           string
+	Target          *LLMTarget `json:"-"` // resolved endpoint+model target (nil = env fallback)
 	Messages        []ChatMessage
 	Tools           []ToolDefinition
 	Temperature     *float64
@@ -1440,6 +1445,7 @@ type Store interface {
 	UpdateUserAdmin(ctx context.Context, u User) (User, error)
 	CountUsers(ctx context.Context) (int, error)
 	CountActiveAdmins(ctx context.Context) (int, error)
+	GetFirstActiveAdmin(ctx context.Context) (User, error)
 
 	// Pod membership (future-proof multi-user Pod ACL seam)
 	SetPodMember(ctx context.Context, podID, userID string, role PodRole) error
@@ -1574,10 +1580,32 @@ type Store interface {
 	SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []SkillMeta) error
 	GetCachedPodSkills(ctx context.Context, podID, botName string) ([]SkillMeta, error)
 
-	// User Settings (account-level optional image generation)
+	// User Settings (account-level optional image generation & default LLM)
 	GetUserSettings(ctx context.Context, user string) (*UserSettings, error)
 	UpsertUserSettings(ctx context.Context, settings UserSettings) error
+	SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error
 	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)
+
+	// Per-User LLM Endpoints & Models
+	CreateLLMEndpoint(ctx context.Context, ep LLMEndpoint) (LLMEndpoint, error)
+	GetLLMEndpoint(ctx context.Context, id string) (LLMEndpoint, error)
+	GetLLMEndpointForOwner(ctx context.Context, ownerUserID, id string) (LLMEndpoint, error)
+	ListLLMEndpointsByOwner(ctx context.Context, ownerUserID string) ([]LLMEndpoint, error)
+	UpdateLLMEndpoint(ctx context.Context, ep LLMEndpoint) (LLMEndpoint, error)
+	UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error
+	DeleteLLMEndpoint(ctx context.Context, ownerUserID, id string, resetBots bool) error
+	CreateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
+	GetLLMModel(ctx context.Context, id string) (LLMModel, error)
+	GetLLMModelForOwner(ctx context.Context, ownerUserID, id string) (LLMModel, error)
+	ListLLMModelsByOwner(ctx context.Context, ownerUserID string) ([]LLMModel, error)
+	ListLLMModelsByEndpoint(ctx context.Context, endpointID string) ([]LLMModel, error)
+	UpdateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
+	UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error
+	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
+	ListAccessibleLLMModels(ctx context.Context, userID string) ([]AccessibleLLMModel, error)
+	GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*AccessibleLLMModel, error)
+	ListBotsUsingLLMModel(ctx context.Context, ownerUserID, modelRowID string) ([]LLMBotReference, error)
+	ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]LLMBotReference, error)
 
 	// Push Notifications (Android UnifiedPush devices & single-use pairing codes)
 	CreatePushPairCode(ctx context.Context, code PushPairCode) (PushPairCode, error)

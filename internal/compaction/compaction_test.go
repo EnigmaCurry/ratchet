@@ -539,6 +539,7 @@ func newFakeStore() *fakeStore {
 }
 
 type fakeStore struct {
+	model.Store
 	messages           []model.Message
 	checkpoints        map[string]model.Checkpoint
 	activeCheckpointID string

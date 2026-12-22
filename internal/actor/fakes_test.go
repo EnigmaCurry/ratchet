@@ -52,6 +52,9 @@ type fakeStore struct {
 	skillSources map[string]model.SkillSource
 
 	userSettings map[string]model.UserSettings
+	users        map[string]model.User
+	llmEndpoints map[string]model.LLMEndpoint
+	llmModels    map[string]model.LLMModel
 
 	pushDevices   map[string]model.PushDevice
 	pushPairCodes map[string]model.PushPairCode
@@ -82,6 +85,9 @@ func newFakeStore() *fakeStore {
 		cachedSkills:     map[string][]model.SkillMeta{},
 		skillSources:     map[string]model.SkillSource{},
 		userSettings:     map[string]model.UserSettings{},
+		users:            map[string]model.User{},
+		llmEndpoints:     map[string]model.LLMEndpoint{},
+		llmModels:        map[string]model.LLMModel{},
 		pushDevices:      map[string]model.PushDevice{},
 		pushPairCodes:    map[string]model.PushPairCode{},
 		previewBookmarks: map[string][]model.PreviewBookmark{},
@@ -1449,6 +1455,270 @@ func (s *fakeStore) ListSSHAuthorizedKeys(ctx context.Context, userID string) ([
 
 func (s *fakeStore) DeleteSSHAuthorizedKey(ctx context.Context, id string) error {
 	return nil
+}
+
+func (s *fakeStore) GetFirstActiveAdmin(ctx context.Context) (model.User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.users {
+		if u.IsAdmin() {
+			return u, nil
+		}
+	}
+	return model.User{}, errFakeNotFound
+}
+
+func (s *fakeStore) SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	us := s.userSettings[user]
+	us.User = user
+	us.DefaultLLMModelID = modelRowID
+	s.userSettings[user] = us
+	return nil
+}
+
+func (s *fakeStore) CreateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ep.ID == "" {
+		ep.ID = fmt.Sprintf("ep-%d", len(s.llmEndpoints)+1)
+	}
+	ep.HasAPIKey = ep.APIKeyEnc != ""
+	s.llmEndpoints[ep.ID] = ep
+	return ep, nil
+}
+
+func (s *fakeStore) GetLLMEndpoint(ctx context.Context, id string) (model.LLMEndpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ep, ok := s.llmEndpoints[id]
+	if !ok {
+		return model.LLMEndpoint{}, errFakeNotFound
+	}
+	return ep, nil
+}
+
+func (s *fakeStore) GetLLMEndpointForOwner(ctx context.Context, ownerUserID, id string) (model.LLMEndpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ep, ok := s.llmEndpoints[id]
+	if !ok || ep.OwnerUserID != ownerUserID {
+		return model.LLMEndpoint{}, errFakeNotFound
+	}
+	return ep, nil
+}
+
+func (s *fakeStore) ListLLMEndpointsByOwner(ctx context.Context, ownerUserID string) ([]model.LLMEndpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.LLMEndpoint
+	for _, ep := range s.llmEndpoints {
+		if ep.OwnerUserID == ownerUserID {
+			out = append(out, ep)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.llmEndpoints[ep.ID]
+	if !ok || cur.OwnerUserID != ep.OwnerUserID {
+		return model.LLMEndpoint{}, errFakeNotFound
+	}
+	ep.HasAPIKey = ep.APIKeyEnc != ""
+	s.llmEndpoints[ep.ID] = ep
+	return ep, nil
+}
+
+func (s *fakeStore) UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ep, ok := s.llmEndpoints[id]
+	if !ok {
+		return errFakeNotFound
+	}
+	ep.LastTestStatus = status
+	ep.LastTestError = errMsg
+	ep.LastTestAt = at
+	s.llmEndpoints[id] = ep
+	return nil
+}
+
+func (s *fakeStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id string, resetBots bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ep, ok := s.llmEndpoints[id]
+	if !ok || ep.OwnerUserID != ownerUserID {
+		return errFakeNotFound
+	}
+	delete(s.llmEndpoints, id)
+	for mid, m := range s.llmModels {
+		if m.EndpointID == id {
+			delete(s.llmModels, mid)
+			if resetBots {
+				for bid, b := range s.bots {
+					if b.LLMModelID == mid {
+						b.LLMModelID = ""
+					}
+					if b.VisionLLMModelID == mid {
+						b.VisionLLMModelID = ""
+					}
+					s.bots[bid] = b
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *fakeStore) CreateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m.ID == "" {
+		m.ID = fmt.Sprintf("mod-%d", len(s.llmModels)+1)
+	}
+	if m.DisplayName == "" {
+		m.DisplayName = m.ModelID
+	}
+	s.llmModels[m.ID] = m
+	return m, nil
+}
+
+func (s *fakeStore) GetLLMModel(ctx context.Context, id string) (model.LLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.llmModels[id]
+	if !ok {
+		return model.LLMModel{}, errFakeNotFound
+	}
+	return m, nil
+}
+
+func (s *fakeStore) GetLLMModelForOwner(ctx context.Context, ownerUserID, id string) (model.LLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.llmModels[id]
+	if !ok || m.OwnerUserID != ownerUserID {
+		return model.LLMModel{}, errFakeNotFound
+	}
+	return m, nil
+}
+
+func (s *fakeStore) ListLLMModelsByOwner(ctx context.Context, ownerUserID string) ([]model.LLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.LLMModel
+	for _, m := range s.llmModels {
+		if m.OwnerUserID == ownerUserID {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) ListLLMModelsByEndpoint(ctx context.Context, endpointID string) ([]model.LLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.LLMModel
+	for _, m := range s.llmModels {
+		if m.EndpointID == endpointID {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.llmModels[m.ID]
+	if !ok || cur.OwnerUserID != m.OwnerUserID {
+		return model.LLMModel{}, errFakeNotFound
+	}
+	s.llmModels[m.ID] = m
+	return m, nil
+}
+
+func (s *fakeStore) UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.llmModels[id]
+	if !ok {
+		return errFakeNotFound
+	}
+	m.LastTestStatus = status
+	m.LastTestJSON = testJSON
+	m.LastTestAt = at
+	if supportsTools != nil {
+		m.SupportsTools = *supportsTools
+	}
+	if supportsVision != nil {
+		m.SupportsVision = *supportsVision
+	}
+	s.llmModels[id] = m
+	return nil
+}
+
+func (s *fakeStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.llmModels[id]
+	if !ok || m.OwnerUserID != ownerUserID {
+		return errFakeNotFound
+	}
+	delete(s.llmModels, id)
+	if resetBots {
+		for bid, b := range s.bots {
+			if b.LLMModelID == id {
+				b.LLMModelID = ""
+			}
+			if b.VisionLLMModelID == id {
+				b.VisionLLMModelID = ""
+			}
+			s.bots[bid] = b
+		}
+	}
+	return nil
+}
+
+func (s *fakeStore) ListAccessibleLLMModels(ctx context.Context, userID string) ([]model.AccessibleLLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.AccessibleLLMModel
+	for _, m := range s.llmModels {
+		if m.OwnerUserID != userID {
+			continue
+		}
+		if ep, ok := s.llmEndpoints[m.EndpointID]; ok {
+			out = append(out, model.AccessibleLLMModel{Model: m, Endpoint: ep})
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*model.AccessibleLLMModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.llmModels[modelRowID]
+	if !ok || m.OwnerUserID != userID {
+		return nil, errFakeNotFound
+	}
+	ep, ok := s.llmEndpoints[m.EndpointID]
+	if !ok {
+		return nil, errFakeNotFound
+	}
+	return &model.AccessibleLLMModel{Model: m, Endpoint: ep}, nil
+}
+
+func (s *fakeStore) ListBotsUsingLLMModel(ctx context.Context, ownerUserID, modelRowID string) ([]model.LLMBotReference, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]model.LLMBotReference, error) {
+	return nil, nil
 }
 
 // ---------------------------------------------------------------------------

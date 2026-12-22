@@ -9,19 +9,20 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const userColumns = `id, username, display_name, email, role, disabled, max_pods, max_running_pods, max_total_cpus, max_total_memory_mb, created_at, updated_at`
+const userColumns = `id, username, display_name, email, role, disabled, allow_private_llm_endpoints, max_pods, max_running_pods, max_total_cpus, max_total_memory_mb, created_at, updated_at`
 
 func scanUser(sc rowScanner, u *model.User) error {
-	var disabled int
+	var disabled, allowPrivateLLM int
 	var createdAt, updatedAt int64
 	if err := sc.Scan(
-		&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &disabled,
+		&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &disabled, &allowPrivateLLM,
 		&u.MaxPods, &u.MaxRunningPods, &u.MaxTotalCPUs, &u.MaxTotalMemoryMB,
 		&createdAt, &updatedAt,
 	); err != nil {
 		return err
 	}
 	u.Disabled = disabled != 0
+	u.AllowPrivateLLMEndpoints = allowPrivateLLM != 0
 	u.CreatedAt = fromNanos(createdAt)
 	u.UpdatedAt = fromNanos(updatedAt)
 	return nil
@@ -65,8 +66,8 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, u model.User) (model.User,
 		u.UpdatedAt = u.CreatedAt
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (`+userColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		u.ID, u.Username, u.DisplayName, u.Email, u.Role, boolInt(u.Disabled),
+		`INSERT INTO users (`+userColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		u.ID, u.Username, u.DisplayName, u.Email, u.Role, boolInt(u.Disabled), boolInt(u.AllowPrivateLLMEndpoints),
 		u.MaxPods, u.MaxRunningPods, u.MaxTotalCPUs, u.MaxTotalMemoryMB,
 		toNanos(u.CreatedAt), toNanos(u.UpdatedAt),
 	)
@@ -208,8 +209,8 @@ func (s *SQLiteStore) UpdateUserAdmin(ctx context.Context, u model.User) (model.
 	}
 	u.Role = normalizeUserRole(u.Role)
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE users SET role = ?, disabled = ?, max_pods = ?, max_running_pods = ?, max_total_cpus = ?, max_total_memory_mb = ?, updated_at = ? WHERE id = ?`,
-		u.Role, boolInt(u.Disabled), u.MaxPods, u.MaxRunningPods, u.MaxTotalCPUs, u.MaxTotalMemoryMB, toNanos(nowUTC()), u.ID,
+		`UPDATE users SET role = ?, disabled = ?, allow_private_llm_endpoints = ?, max_pods = ?, max_running_pods = ?, max_total_cpus = ?, max_total_memory_mb = ?, updated_at = ? WHERE id = ?`,
+		u.Role, boolInt(u.Disabled), boolInt(u.AllowPrivateLLMEndpoints), u.MaxPods, u.MaxRunningPods, u.MaxTotalCPUs, u.MaxTotalMemoryMB, toNanos(nowUTC()), u.ID,
 	)
 	if err != nil {
 		return model.User{}, err
@@ -236,6 +237,19 @@ func (s *SQLiteStore) CountActiveAdmins(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return n, nil
+}
+
+// GetFirstActiveAdmin returns the earliest-created enabled admin account.
+func (s *SQLiteStore) GetFirstActiveAdmin(ctx context.Context) (model.User, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE role = 'admin' AND disabled = 0 ORDER BY created_at ASC, id ASC LIMIT 1`)
+	var u model.User
+	if err := scanUser(row, &u); err != nil {
+		if err == sql.ErrNoRows {
+			return model.User{}, ErrNotFound
+		}
+		return model.User{}, err
+	}
+	return u, nil
 }
 
 // --- Pod Membership & Tenant-Scoped Pod Queries ----------------------------

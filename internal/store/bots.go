@@ -12,7 +12,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, task_mode, disable_auto_tasks`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, llm_model_id, vision_llm_model_id, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, task_mode, disable_auto_tasks`
 
 // maxTaskNameLen keeps task internal names within the restorable bot slug
 // length (63 chars, matching the server's archivedBotName limit).
@@ -103,7 +103,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var taskReportedToParentInt, disableAutoTasksInt int
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
-		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.TTSStyle, &b.TTSStylePrompt, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
+		&b.Model, &b.VisionModel, &b.LLMModelID, &b.VisionLLMModelID, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.TTSStyle, &b.TTSStylePrompt, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &archivedInt, &createdAt,
 		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw, &taskOrigin, &taskReportedToParentInt, &taskDescManualInt, &taskMode, &disableAutoTasksInt,
 		&b.LatestReplySeq,
@@ -208,9 +208,9 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 	bot.Kind = model.BotKindBot
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
+		bot.Model, bot.VisionModel, bot.LLMModelID, bot.VisionLLMModelID, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.SortOrder, boolInt(bot.Archived), toNanos(bot.CreatedAt),
 		bot.Kind, "", "", 0, "", "", 0, 0, "", "", "", 0, 0, "", boolInt(bot.DisableAutoTasks),
@@ -344,9 +344,9 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		return model.Bot{}, err
 	}
 	res, err := tx.ExecContext(ctx,
-		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, tts_style=?, tts_style_prompt=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=?, archived=?, sort_order=?, disable_auto_tasks=? WHERE id=?`,
+		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, llm_model_id=?, vision_llm_model_id=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, tts_style=?, tts_style_prompt=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=?, archived=?, sort_order=?, disable_auto_tasks=? WHERE id=?`,
 		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
+		bot.Model, bot.VisionModel, bot.LLMModelID, bot.VisionLLMModelID, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, boolInt(bot.Archived), bot.SortOrder, boolInt(bot.DisableAutoTasks), bot.ID,
 	)

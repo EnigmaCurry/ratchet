@@ -282,6 +282,10 @@ func (s *SQLiteStore) migrate() error {
 		{"push_devices.last_payload_json", `ALTER TABLE push_devices ADD COLUMN last_payload_json TEXT NOT NULL DEFAULT ''`},
 		{"mailbox_events.request_id", `ALTER TABLE mailbox_events ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`},
 		{"speech_events.tone", `ALTER TABLE speech_events ADD COLUMN tone TEXT NOT NULL DEFAULT ''`},
+		{"users.allow_private_llm_endpoints", `ALTER TABLE users ADD COLUMN allow_private_llm_endpoints INTEGER NOT NULL DEFAULT 0`},
+		{"bots.llm_model_id", `ALTER TABLE bots ADD COLUMN llm_model_id TEXT NOT NULL DEFAULT ''`},
+		{"bots.vision_llm_model_id", `ALTER TABLE bots ADD COLUMN vision_llm_model_id TEXT NOT NULL DEFAULT ''`},
+		{"user_settings.default_llm_model_id", `ALTER TABLE user_settings ADD COLUMN default_llm_model_id TEXT NOT NULL DEFAULT ''`},
 	} {
 		if _, err := s.db.Exec(alter.sql); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {

@@ -1,0 +1,635 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const llmEndpointColumns = `id, owner_user_id, name, api_type, base_url, api_key_enc, api_key_hint, headers_enc, header_names_json, max_concurrent, enabled, last_test_status, last_test_error, last_test_at, created_at, updated_at`
+
+const llmModelColumns = `id, endpoint_id, owner_user_id, model_id, display_name, context_window, max_tokens, supports_tools, supports_vision, default_reasoning_effort, enabled, last_test_status, last_test_json, last_test_at, created_at, updated_at`
+
+func scanLLMEndpoint(sc rowScanner, ep *model.LLMEndpoint) error {
+	var headerNamesJSON string
+	var enabledInt int
+	var lastTestAt, createdAt, updatedAt int64
+	if err := sc.Scan(
+		&ep.ID, &ep.OwnerUserID, &ep.Name, &ep.APIType, &ep.BaseURL,
+		&ep.APIKeyEnc, &ep.APIKeyHint, &ep.HeadersEnc, &headerNamesJSON,
+		&ep.MaxConcurrent, &enabledInt,
+		&ep.LastTestStatus, &ep.LastTestError, &lastTestAt,
+		&createdAt, &updatedAt,
+	); err != nil {
+		return err
+	}
+	ep.HasAPIKey = ep.APIKeyEnc != ""
+	ep.HeaderNames = unmarshalStringSlice(headerNamesJSON)
+	ep.Enabled = enabledInt != 0
+	if lastTestAt != 0 {
+		ep.LastTestAt = fromNanos(lastTestAt)
+	}
+	ep.CreatedAt = fromNanos(createdAt)
+	ep.UpdatedAt = fromNanos(updatedAt)
+	return nil
+}
+
+func scanLLMModel(sc rowScanner, m *model.LLMModel) error {
+	var supportsTools, supportsVision, enabledInt int
+	var lastTestAt, createdAt, updatedAt int64
+	if err := sc.Scan(
+		&m.ID, &m.EndpointID, &m.OwnerUserID, &m.ModelID, &m.DisplayName,
+		&m.ContextWindow, &m.MaxTokens, &supportsTools, &supportsVision,
+		&m.DefaultReasoningEffort, &enabledInt,
+		&m.LastTestStatus, &m.LastTestJSON, &lastTestAt,
+		&createdAt, &updatedAt,
+	); err != nil {
+		return err
+	}
+	m.SupportsTools = supportsTools != 0
+	m.SupportsVision = supportsVision != 0
+	m.Enabled = enabledInt != 0
+	if lastTestAt != 0 {
+		m.LastTestAt = fromNanos(lastTestAt)
+	}
+	m.CreatedAt = fromNanos(createdAt)
+	m.UpdatedAt = fromNanos(updatedAt)
+	return nil
+}
+
+// CreateLLMEndpoint inserts a new user-owned LLM endpoint.
+func (s *SQLiteStore) CreateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	ep.OwnerUserID = strings.TrimSpace(ep.OwnerUserID)
+	ep.Name = strings.TrimSpace(ep.Name)
+	ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
+	if ep.OwnerUserID == "" {
+		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint owner_user_id must not be empty")
+	}
+	if ep.Name == "" {
+		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint name must not be empty")
+	}
+	if ep.BaseURL == "" {
+		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint base_url must not be empty")
+	}
+	if strings.TrimSpace(ep.APIType) == "" {
+		ep.APIType = model.LLMAPITypeOpenAIChat
+	}
+	if ep.ID == "" {
+		ep.ID = newUUID()
+	}
+	now := nowUTC()
+	if ep.CreatedAt.IsZero() {
+		ep.CreatedAt = now
+	}
+	if ep.UpdatedAt.IsZero() {
+		ep.UpdatedAt = ep.CreatedAt
+	}
+	var lastTestAt int64
+	if !ep.LastTestAt.IsZero() {
+		lastTestAt = toNanos(ep.LastTestAt)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO llm_endpoints (`+llmEndpointColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		ep.ID, ep.OwnerUserID, ep.Name, ep.APIType, ep.BaseURL,
+		ep.APIKeyEnc, ep.APIKeyHint, ep.HeadersEnc, marshalStringSlice(ep.HeaderNames),
+		ep.MaxConcurrent, boolInt(ep.Enabled),
+		ep.LastTestStatus, ep.LastTestError, lastTestAt,
+		toNanos(ep.CreatedAt), toNanos(ep.UpdatedAt),
+	)
+	if err != nil {
+		return model.LLMEndpoint{}, err
+	}
+	ep.HasAPIKey = ep.APIKeyEnc != ""
+	return ep, nil
+}
+
+// GetLLMEndpoint looks up an endpoint by ID.
+func (s *SQLiteStore) GetLLMEndpoint(ctx context.Context, id string) (model.LLMEndpoint, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+llmEndpointColumns+` FROM llm_endpoints WHERE id = ?`, strings.TrimSpace(id))
+	var ep model.LLMEndpoint
+	if err := scanLLMEndpoint(row, &ep); err != nil {
+		if err == sql.ErrNoRows {
+			return model.LLMEndpoint{}, ErrNotFound
+		}
+		return model.LLMEndpoint{}, err
+	}
+	return ep, nil
+}
+
+// GetLLMEndpointForOwner looks up an endpoint strictly scoped to ownerUserID.
+func (s *SQLiteStore) GetLLMEndpointForOwner(ctx context.Context, ownerUserID, id string) (model.LLMEndpoint, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+llmEndpointColumns+` FROM llm_endpoints WHERE id = ? AND owner_user_id = ?`,
+		strings.TrimSpace(id), strings.TrimSpace(ownerUserID),
+	)
+	var ep model.LLMEndpoint
+	if err := scanLLMEndpoint(row, &ep); err != nil {
+		if err == sql.ErrNoRows {
+			return model.LLMEndpoint{}, ErrNotFound
+		}
+		return model.LLMEndpoint{}, err
+	}
+	return ep, nil
+}
+
+// ListLLMEndpointsByOwner returns all LLM endpoints owned by ownerUserID.
+func (s *SQLiteStore) ListLLMEndpointsByOwner(ctx context.Context, ownerUserID string) ([]model.LLMEndpoint, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+llmEndpointColumns+` FROM llm_endpoints WHERE owner_user_id = ? ORDER BY created_at ASC, name ASC`,
+		strings.TrimSpace(ownerUserID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.LLMEndpoint{}
+	for rows.Next() {
+		var ep model.LLMEndpoint
+		if err := scanLLMEndpoint(rows, &ep); err != nil {
+			return nil, err
+		}
+		out = append(out, ep)
+	}
+	return out, rows.Err()
+}
+
+// UpdateLLMEndpoint updates mutable fields of an endpoint owned by ep.OwnerUserID.
+func (s *SQLiteStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	ep.ID = strings.TrimSpace(ep.ID)
+	ep.OwnerUserID = strings.TrimSpace(ep.OwnerUserID)
+	ep.Name = strings.TrimSpace(ep.Name)
+	ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
+	if ep.ID == "" || ep.OwnerUserID == "" {
+		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint id and owner_user_id must not be empty")
+	}
+	if ep.Name == "" {
+		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint name must not be empty")
+	}
+	if ep.BaseURL == "" {
+		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint base_url must not be empty")
+	}
+	if strings.TrimSpace(ep.APIType) == "" {
+		ep.APIType = model.LLMAPITypeOpenAIChat
+	}
+	ep.UpdatedAt = nowUTC()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE llm_endpoints SET name=?, api_type=?, base_url=?, api_key_enc=?, api_key_hint=?, headers_enc=?, header_names_json=?, max_concurrent=?, enabled=?, updated_at=? WHERE id=? AND owner_user_id=?`,
+		ep.Name, ep.APIType, ep.BaseURL, ep.APIKeyEnc, ep.APIKeyHint,
+		ep.HeadersEnc, marshalStringSlice(ep.HeaderNames),
+		ep.MaxConcurrent, boolInt(ep.Enabled), toNanos(ep.UpdatedAt),
+		ep.ID, ep.OwnerUserID,
+	)
+	if err != nil {
+		return model.LLMEndpoint{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.LLMEndpoint{}, ErrNotFound
+	}
+	return s.GetLLMEndpointForOwner(ctx, ep.OwnerUserID, ep.ID)
+}
+
+// UpdateLLMEndpointTestResult records the outcome of the latest endpoint test.
+func (s *SQLiteStore) UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error {
+	if at.IsZero() {
+		at = nowUTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE llm_endpoints SET last_test_status=?, last_test_error=?, last_test_at=?, updated_at=? WHERE id=?`,
+		status, errMsg, toNanos(at), toNanos(nowUTC()), strings.TrimSpace(id),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteLLMEndpoint deletes an endpoint (cascading its child models) scoped to
+// ownerUserID. Any user_settings.default_llm_model_id pointing at a model on
+// this endpoint is cleared. When resetBots is true, ownerUserID's bots
+// referencing those models are reset to "" (Account Default); otherwise they
+// retain the deleted ID so turns fail closed.
+func (s *SQLiteStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id string, resetBots bool) error {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	id = strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	var exists string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM llm_endpoints WHERE id = ? AND owner_user_id = ?`, id, ownerUserID).Scan(&exists); err != nil {
+		tx.Rollback()
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_settings SET default_llm_model_id = '' WHERE default_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?)`,
+		id,
+	); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if resetBots {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
+			id, ownerUserID, ownerUserID,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
+			id, ownerUserID, ownerUserID,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_endpoints WHERE id = ? AND owner_user_id = ?`, id, ownerUserID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateLLMModel inserts a named model under an endpoint owned by m.OwnerUserID.
+func (s *SQLiteStore) CreateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	m.EndpointID = strings.TrimSpace(m.EndpointID)
+	m.OwnerUserID = strings.TrimSpace(m.OwnerUserID)
+	m.ModelID = strings.TrimSpace(m.ModelID)
+	m.DisplayName = strings.TrimSpace(m.DisplayName)
+	if m.EndpointID == "" || m.OwnerUserID == "" {
+		return model.LLMModel{}, fmt.Errorf("store: endpoint_id and owner_user_id must not be empty")
+	}
+	if m.ModelID == "" {
+		return model.LLMModel{}, fmt.Errorf("store: model_id must not be empty")
+	}
+	if m.DisplayName == "" {
+		m.DisplayName = m.ModelID
+	}
+	// Verify the parent endpoint exists and belongs to OwnerUserID.
+	if _, err := s.GetLLMEndpointForOwner(ctx, m.OwnerUserID, m.EndpointID); err != nil {
+		return model.LLMModel{}, err
+	}
+	if m.ID == "" {
+		m.ID = newUUID()
+	}
+	now := nowUTC()
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = now
+	}
+	if m.UpdatedAt.IsZero() {
+		m.UpdatedAt = m.CreatedAt
+	}
+	var lastTestAt int64
+	if !m.LastTestAt.IsZero() {
+		lastTestAt = toNanos(m.LastTestAt)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO llm_models (`+llmModelColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.ID, m.EndpointID, m.OwnerUserID, m.ModelID, m.DisplayName,
+		m.ContextWindow, m.MaxTokens, boolInt(m.SupportsTools), boolInt(m.SupportsVision),
+		strings.TrimSpace(m.DefaultReasoningEffort), boolInt(m.Enabled),
+		m.LastTestStatus, m.LastTestJSON, lastTestAt,
+		toNanos(m.CreatedAt), toNanos(m.UpdatedAt),
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return model.LLMModel{}, fmt.Errorf("store: model %q already exists on this endpoint", m.ModelID)
+		}
+		return model.LLMModel{}, err
+	}
+	return m, nil
+}
+
+// GetLLMModel looks up a model row by ID.
+func (s *SQLiteStore) GetLLMModel(ctx context.Context, id string) (model.LLMModel, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+llmModelColumns+` FROM llm_models WHERE id = ?`, strings.TrimSpace(id))
+	var m model.LLMModel
+	if err := scanLLMModel(row, &m); err != nil {
+		if err == sql.ErrNoRows {
+			return model.LLMModel{}, ErrNotFound
+		}
+		return model.LLMModel{}, err
+	}
+	return m, nil
+}
+
+// GetLLMModelForOwner looks up a model strictly scoped to ownerUserID.
+func (s *SQLiteStore) GetLLMModelForOwner(ctx context.Context, ownerUserID, id string) (model.LLMModel, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+llmModelColumns+` FROM llm_models WHERE id = ? AND owner_user_id = ?`,
+		strings.TrimSpace(id), strings.TrimSpace(ownerUserID),
+	)
+	var m model.LLMModel
+	if err := scanLLMModel(row, &m); err != nil {
+		if err == sql.ErrNoRows {
+			return model.LLMModel{}, ErrNotFound
+		}
+		return model.LLMModel{}, err
+	}
+	return m, nil
+}
+
+// ListLLMModelsByOwner returns all models owned by ownerUserID.
+func (s *SQLiteStore) ListLLMModelsByOwner(ctx context.Context, ownerUserID string) ([]model.LLMModel, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+llmModelColumns+` FROM llm_models WHERE owner_user_id = ? ORDER BY created_at ASC, display_name ASC, model_id ASC`,
+		strings.TrimSpace(ownerUserID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.LLMModel{}
+	for rows.Next() {
+		var m model.LLMModel
+		if err := scanLLMModel(rows, &m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListLLMModelsByEndpoint returns all models under endpointID.
+func (s *SQLiteStore) ListLLMModelsByEndpoint(ctx context.Context, endpointID string) ([]model.LLMModel, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+llmModelColumns+` FROM llm_models WHERE endpoint_id = ? ORDER BY created_at ASC, display_name ASC, model_id ASC`,
+		strings.TrimSpace(endpointID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.LLMModel{}
+	for rows.Next() {
+		var m model.LLMModel
+		if err := scanLLMModel(rows, &m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// UpdateLLMModel updates mutable fields of a model owned by m.OwnerUserID.
+func (s *SQLiteStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	m.ID = strings.TrimSpace(m.ID)
+	m.OwnerUserID = strings.TrimSpace(m.OwnerUserID)
+	m.ModelID = strings.TrimSpace(m.ModelID)
+	m.DisplayName = strings.TrimSpace(m.DisplayName)
+	if m.ID == "" || m.OwnerUserID == "" {
+		return model.LLMModel{}, fmt.Errorf("store: model id and owner_user_id must not be empty")
+	}
+	if m.ModelID == "" {
+		return model.LLMModel{}, fmt.Errorf("store: model_id must not be empty")
+	}
+	if m.DisplayName == "" {
+		m.DisplayName = m.ModelID
+	}
+	m.UpdatedAt = nowUTC()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE llm_models SET model_id=?, display_name=?, context_window=?, max_tokens=?, supports_tools=?, supports_vision=?, default_reasoning_effort=?, enabled=?, updated_at=? WHERE id=? AND owner_user_id=?`,
+		m.ModelID, m.DisplayName, m.ContextWindow, m.MaxTokens,
+		boolInt(m.SupportsTools), boolInt(m.SupportsVision),
+		strings.TrimSpace(m.DefaultReasoningEffort), boolInt(m.Enabled),
+		toNanos(m.UpdatedAt), m.ID, m.OwnerUserID,
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return model.LLMModel{}, fmt.Errorf("store: model %q already exists on this endpoint", m.ModelID)
+		}
+		return model.LLMModel{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.LLMModel{}, ErrNotFound
+	}
+	return s.GetLLMModelForOwner(ctx, m.OwnerUserID, m.ID)
+}
+
+// UpdateLLMModelTestResult persists the latest test status/details and, when
+// non-nil, updates supports_tools / supports_vision from the probe result.
+func (s *SQLiteStore) UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error {
+	if at.IsZero() {
+		at = nowUTC()
+	}
+	id = strings.TrimSpace(id)
+	cur, err := s.GetLLMModel(ctx, id)
+	if err != nil {
+		return err
+	}
+	tools := cur.SupportsTools
+	if supportsTools != nil {
+		tools = *supportsTools
+	}
+	vision := cur.SupportsVision
+	if supportsVision != nil {
+		vision = *supportsVision
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE llm_models SET last_test_status=?, last_test_json=?, last_test_at=?, supports_tools=?, supports_vision=?, updated_at=? WHERE id=?`,
+		status, testJSON, toNanos(at), boolInt(tools), boolInt(vision), toNanos(nowUTC()), id,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteLLMModel deletes a model row scoped to ownerUserID. Clears
+// user_settings.default_llm_model_id if it pointed at id. When resetBots is
+// true, resets ownerUserID's bots pointing at id back to "" (Account Default);
+// otherwise leaves bots pointing at id so turns fail closed.
+func (s *SQLiteStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	id = strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	var exists string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM llm_models WHERE id = ? AND owner_user_id = ?`, id, ownerUserID).Scan(&exists); err != nil {
+		tx.Rollback()
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_settings SET default_llm_model_id = '' WHERE default_llm_model_id = ?`,
+		id,
+	); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if resetBots {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET llm_model_id = '' WHERE llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
+			id, ownerUserID, ownerUserID,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET vision_llm_model_id = '' WHERE vision_llm_model_id = ? AND pod_id IN (SELECT id FROM pods WHERE owner_user_id = ? OR (owner_user_id = '' AND created_by = ?))`,
+			id, ownerUserID, ownerUserID,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_models WHERE id = ? AND owner_user_id = ?`, id, ownerUserID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListAccessibleLLMModels is the single authorization seam returning every LLM
+// model (with its parent endpoint) that userID may use.
+// Stage 3 extends this function to include models granted via user_llm_grants.
+func (s *SQLiteStore) ListAccessibleLLMModels(ctx context.Context, userID string) ([]model.AccessibleLLMModel, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return []model.AccessibleLLMModel{}, nil
+	}
+	endpoints, err := s.ListLLMEndpointsByOwner(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	epByID := make(map[string]model.LLMEndpoint, len(endpoints))
+	for _, ep := range endpoints {
+		epByID[ep.ID] = ep
+	}
+	models, err := s.ListLLMModelsByOwner(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.AccessibleLLMModel, 0, len(models))
+	for _, m := range models {
+		ep, ok := epByID[m.EndpointID]
+		if !ok {
+			continue
+		}
+		out = append(out, model.AccessibleLLMModel{
+			Model:    m,
+			Endpoint: ep,
+			Granted:  false,
+		})
+	}
+	// Stage 3: append user_llm_grants rows where grantee_user_id = userID.
+	return out, nil
+}
+
+// GetAccessibleLLMModel is the single lookup+authorization seam checking
+// whether userID may use modelRowID. Returns ErrNotFound when the model does
+// not exist or userID has no access to it.
+// Stage 3 extends this function to also check user_llm_grants.
+func (s *SQLiteStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*model.AccessibleLLMModel, error) {
+	userID = strings.TrimSpace(userID)
+	modelRowID = strings.TrimSpace(modelRowID)
+	if userID == "" || modelRowID == "" {
+		return nil, ErrNotFound
+	}
+	m, err := s.GetLLMModelForOwner(ctx, userID, modelRowID)
+	if err != nil {
+		// Stage 3: fall back to checking user_llm_grants(grantee_user_id=userID, llm_model_id=modelRowID).
+		return nil, err
+	}
+	ep, err := s.GetLLMEndpoint(ctx, m.EndpointID)
+	if err != nil {
+		return nil, err
+	}
+	return &model.AccessibleLLMModel{
+		Model:    m,
+		Endpoint: ep,
+		Granted:  false,
+	}, nil
+}
+
+// ListBotsUsingLLMModel returns all real bots in pods owned by ownerUserID
+// that explicitly reference modelRowID as their chat or vision model.
+func (s *SQLiteStore) ListBotsUsingLLMModel(ctx context.Context, ownerUserID, modelRowID string) ([]model.LLMBotReference, error) {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	modelRowID = strings.TrimSpace(modelRowID)
+	if ownerUserID == "" || modelRowID == "" {
+		return []model.LLMBotReference{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT b.id, b.name, b.display_name, b.pod_id, p.slug, p.display_name, b.llm_model_id, b.vision_llm_model_id
+		 FROM bots b
+		 JOIN pods p ON p.id = b.pod_id
+		 WHERE b.kind = ?
+		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?))
+		   AND (b.llm_model_id = ? OR b.vision_llm_model_id = ?)
+		 ORDER BY p.slug ASC, b.name ASC`,
+		model.BotKindBot, ownerUserID, ownerUserID, modelRowID, modelRowID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.LLMBotReference{}
+	for rows.Next() {
+		var r model.LLMBotReference
+		var chatID, visionID string
+		if err := rows.Scan(&r.BotID, &r.BotName, &r.BotDisplayName, &r.PodID, &r.PodSlug, &r.PodDisplayName, &chatID, &visionID); err != nil {
+			return nil, err
+		}
+		r.UsesChat = chatID == modelRowID
+		r.UsesVision = visionID == modelRowID
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListBotsUsingLLMEndpoint returns all real bots in pods owned by ownerUserID
+// that explicitly reference any model belonging to endpointID.
+func (s *SQLiteStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]model.LLMBotReference, error) {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	endpointID = strings.TrimSpace(endpointID)
+	if ownerUserID == "" || endpointID == "" {
+		return []model.LLMBotReference{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT b.id, b.name, b.display_name, b.pod_id, p.slug, p.display_name,
+		        CASE WHEN b.llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) THEN 1 ELSE 0 END,
+		        CASE WHEN b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?) THEN 1 ELSE 0 END
+		 FROM bots b
+		 JOIN pods p ON p.id = b.pod_id
+		 WHERE b.kind = ?
+		   AND (p.owner_user_id = ? OR (p.owner_user_id = '' AND p.created_by = ?))
+		   AND (b.llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?)
+		     OR b.vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?))
+		 ORDER BY p.slug ASC, b.name ASC`,
+		endpointID, endpointID, model.BotKindBot, ownerUserID, ownerUserID, endpointID, endpointID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.LLMBotReference{}
+	for rows.Next() {
+		var r model.LLMBotReference
+		var usesChat, usesVision int
+		if err := rows.Scan(&r.BotID, &r.BotName, &r.BotDisplayName, &r.PodID, &r.PodSlug, &r.PodDisplayName, &usesChat, &usesVision); err != nil {
+			return nil, err
+		}
+		r.UsesChat = usesChat != 0
+		r.UsesVision = usesVision != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
