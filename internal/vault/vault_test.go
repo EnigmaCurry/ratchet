@@ -10,7 +10,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -680,5 +682,189 @@ func TestLazyExpiryStillSweptAndClearedByLockOrUnlock(t *testing.T) {
 	}
 	if locked, _ := v.PodLockState(pod); locked {
 		t.Fatal("expected Pod still unlocked after VaultKey unlock + SweepExpired")
+	}
+}
+
+func TestVaultChallengePruneCapAndFairness(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+
+	// Single-user abandoned flood (e.g. SSH unlock/begin) stays capped at
+	// maxChallengesPerUser even without StartAutoLocker, evicting oldest first.
+	ids := make([]string, 0, 50)
+	for i := 0; i < 50; i++ {
+		id, err := v.IssueWebAuthnChallenge("alice", "authenticate", "chal", "salt", "rp")
+		if err != nil {
+			t.Fatalf("IssueWebAuthnChallenge %d: %v", i, err)
+		}
+		ids = append(ids, id)
+		if got := len(v.challenges); got > maxChallengesPerUser {
+			t.Fatalf("after %d inserts: len(challenges)=%d, want <= %d", i+1, got, maxChallengesPerUser)
+		}
+	}
+	if len(v.challenges) != maxChallengesPerUser {
+		t.Fatalf("len(challenges)=%d, want %d", len(v.challenges), maxChallengesPerUser)
+	}
+	// Oldest evicted challenge cannot be consumed; newest survives.
+	if _, err := v.ConsumeWebAuthnChallenge(ids[0], "alice", "authenticate"); err == nil {
+		t.Fatal("expected oldest evicted challenge to fail consume")
+	}
+	if _, err := v.ConsumeWebAuthnChallenge(ids[len(ids)-1], "alice", "authenticate"); err != nil {
+		t.Fatalf("expected newest challenge to succeed: %v", err)
+	}
+
+	// Advancing past TTL prunes all expired entries on the next insert.
+	cur = cur.Add(challengeTTL + time.Second)
+	freshID, err := v.IssueWebAuthnChallenge("bob", "authenticate", "chal", "salt", "rp")
+	if err != nil {
+		t.Fatalf("post-expiry IssueWebAuthnChallenge: %v", err)
+	}
+	if len(v.challenges) != 1 {
+		t.Fatalf("len(challenges) after expiry sweep = %d, want 1", len(v.challenges))
+	}
+
+	// Single-use under concurrent ConsumeWebAuthnChallenge.
+	const workers = 16
+	var okCount int
+	var mu sync.Mutex
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, cerr := v.ConsumeWebAuthnChallenge(freshID, "bob", "authenticate"); cerr == nil {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCount != 1 {
+		t.Fatalf("concurrent consume succeeded %d times, want 1", okCount)
+	}
+
+	// Global cap fairness: heavy flooding users absorb global eviction so an
+	// honest single-challenge user is preserved and new users are not locked out.
+	v.chalPerUserCap = 4
+	v.chalGlobalCap = 10
+	honest1, err := v.IssueWebAuthnChallenge("honest-1", "authenticate", "c1", "s", "rp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur = cur.Add(time.Second)
+	for round := 0; round < 4; round++ {
+		for u := 1; u <= 3; u++ {
+			if _, err := v.IssueWebAuthnChallenge(fmt.Sprintf("flood-%d", u), "authenticate", "cf", "s", "rp"); err != nil {
+				t.Fatal(err)
+			}
+			cur = cur.Add(time.Second)
+		}
+	}
+	if len(v.challenges) != 10 {
+		t.Fatalf("saturated len(challenges) = %d, want 10", len(v.challenges))
+	}
+	honest2, err := v.IssueWebAuthnChallenge("honest-2", "authenticate", "c2", "s", "rp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.challenges) != 10 {
+		t.Fatalf("len(challenges) after honest-2 = %d, want 10", len(v.challenges))
+	}
+	if _, err := v.ConsumeWebAuthnChallenge(honest1, "honest-1", "authenticate"); err != nil {
+		t.Fatalf("honest-1 challenge was evicted by flooders: %v", err)
+	}
+	if _, err := v.ConsumeWebAuthnChallenge(honest2, "honest-2", "authenticate"); err != nil {
+		t.Fatalf("honest-2 challenge failed: %v", err)
+	}
+}
+
+func TestVaultEphemeralPendingStepUpAndFailedAttemptBounds(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+
+	// Pending registrations capped per user and swept on expiry.
+	for i := 0; i < maxPendingRegsPerUser+8; i++ {
+		if _, err := v.IssuePendingRegistration("alice", "salt", model.WebAuthnCredential{ID: fmt.Sprintf("c-%d", i)}); err != nil {
+			t.Fatalf("IssuePendingRegistration %d: %v", i, err)
+		}
+	}
+	if len(v.pendingRegs) != maxPendingRegsPerUser {
+		t.Fatalf("len(pendingRegs) = %d, want %d", len(v.pendingRegs), maxPendingRegsPerUser)
+	}
+
+	// Slot migrations capped per user and swept on expiry.
+	validPRF := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	for i := 0; i < maxSlotMigrationsPerUser+8; i++ {
+		if _, err := v.IssuePendingSlotMigration("alice", "dbid", "credid", validPRF); err != nil {
+			t.Fatalf("IssuePendingSlotMigration %d: %v", i, err)
+		}
+	}
+	if len(v.slotMigrations) != maxSlotMigrationsPerUser {
+		t.Fatalf("len(slotMigrations) = %d, want %d", len(v.slotMigrations), maxSlotMigrationsPerUser)
+	}
+
+	// Step-up tokens capped per user, and evicted grant zeroes its VaultPriv in RAM.
+	firstTok, _, err := v.IssueStepUpToken("alice", bytes.Repeat([]byte{0xAB}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstGrant := v.stepUpTokens[firstTok]
+	for i := 0; i < maxStepUpTokensPerUser; i++ {
+		if _, _, err := v.IssueStepUpToken("alice", bytes.Repeat([]byte{0xCD}, 32)); err != nil {
+			t.Fatalf("IssueStepUpToken %d: %v", i, err)
+		}
+	}
+	if len(v.stepUpTokens) != maxStepUpTokensPerUser {
+		t.Fatalf("len(stepUpTokens) = %d, want %d", len(v.stepUpTokens), maxStepUpTokensPerUser)
+	}
+	if v.ValidStepUpToken("alice", firstTok) {
+		t.Fatal("expected oldest evicted step-up token to be rejected")
+	}
+	for i, b := range firstGrant.VaultPriv {
+		if b != 0 {
+			t.Fatalf("evicted step-up VaultPriv[%d] = 0x%x, want 0 (must be zeroed)", i, b)
+		}
+	}
+
+	// Expiry sweep on insert drains expired pendingRegs, slotMigrations, stepUpTokens.
+	cur = cur.Add(stepUpTTL + time.Second)
+	if _, err := v.IssuePendingRegistration("bob", "salt", model.WebAuthnCredential{ID: "fresh"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.pendingRegs) != 1 {
+		t.Fatalf("len(pendingRegs) after expiry = %d, want 1", len(v.pendingRegs))
+	}
+	if _, err := v.IssuePendingSlotMigration("bob", "dbid", "credid", validPRF); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.slotMigrations) != 1 {
+		t.Fatalf("len(slotMigrations) after expiry = %d, want 1", len(v.slotMigrations))
+	}
+	if _, _, err := v.IssueStepUpToken("bob", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.stepUpTokens) != 1 {
+		t.Fatalf("len(stepUpTokens) after expiry = %d, want 1", len(v.stepUpTokens))
+	}
+
+	// failedAttempts deletes stale/empty user entries in CheckRateLimit and SweepExpired.
+	v.RecordFailure("charlie")
+	v.RecordFailure("dana")
+	cur = cur.Add(rateWindow + time.Second)
+	if err := v.CheckRateLimit("charlie"); err != nil {
+		t.Fatalf("CheckRateLimit after window: %v", err)
+	}
+	if _, exists := v.failedAttempts["charlie"]; exists {
+		t.Fatal("expected empty failedAttempts key deleted by CheckRateLimit")
+	}
+	v.SweepExpired()
+	if _, exists := v.failedAttempts["dana"]; exists {
+		t.Fatal("expected stale failedAttempts key deleted by SweepExpired")
 	}
 }

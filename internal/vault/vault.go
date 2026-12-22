@@ -17,6 +17,15 @@ const (
 	pendingRegTTL = 3 * time.Minute
 	stepUpTTL     = 5 * time.Minute
 
+	maxChallengesPerUser     = 32
+	maxChallengesGlobal      = 2048
+	maxPendingRegsPerUser    = 16
+	maxPendingRegsGlobal     = 1024
+	maxSlotMigrationsPerUser = 16
+	maxSlotMigrationsGlobal  = 1024
+	maxStepUpTokensPerUser   = 16
+	maxStepUpTokensGlobal    = 1024
+
 	rateWindow     = time.Minute
 	maxFailuresMin = 8
 )
@@ -34,6 +43,7 @@ type WebAuthnChallenge struct {
 	RPID             string
 	UserVerification string // "discouraged" | "preferred" | "required"
 	ExpiresAt        time.Time
+	seq              uint64
 }
 
 // PendingRegistration holds a verified WebAuthn credential awaiting a 2nd-touch
@@ -45,6 +55,7 @@ type PendingRegistration struct {
 	Credential model.WebAuthnCredential
 	PRFSaltB64 string
 	ExpiresAt  time.Time
+	seq        uint64
 }
 
 // PendingSlotMigration holds a cryptographically verified touch-only (`uv=0`)
@@ -57,12 +68,14 @@ type PendingSlotMigration struct {
 	CredentialIDB64   string
 	TouchPRFOutputB64 string
 	ExpiresAt         time.Time
+	seq               uint64
 }
 
 type stepUpGrant struct {
 	User      string
 	VaultPriv []byte // 32-byte P-256 Vault private key held transiently in RAM for backup-key enrollment
 	ExpiresAt time.Time
+	seq       uint64
 }
 
 type unlockedPodEntry struct {
@@ -87,6 +100,10 @@ type Vault struct {
 	slotMigrations map[string]PendingSlotMigration
 	stepUpTokens   map[string]*stepUpGrant
 	failedAttempts map[string][]time.Time
+
+	nextSeq        uint64
+	chalPerUserCap int // 0 uses maxChallengesPerUser (overridable in tests)
+	chalGlobalCap  int // 0 uses maxChallengesGlobal (overridable in tests)
 
 	nowFn func() time.Time
 }
@@ -390,6 +407,20 @@ func (v *Vault) SweepExpired() []string {
 			delete(v.stepUpTokens, tok)
 		}
 	}
+	cutoff := now.Add(-rateWindow)
+	for user, attempts := range v.failedAttempts {
+		kept := attempts[:0]
+		for _, t := range attempts {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(v.failedAttempts, user)
+		} else {
+			v.failedAttempts[user] = kept
+		}
+	}
 	v.mu.Unlock()
 	return lockedIDs
 }
@@ -437,6 +468,96 @@ func (v *Vault) IssueWebAuthnChallenge(user, purpose, challengeB64, prfSaltB64, 
 	return v.IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSaltB64, rpID, "preferred")
 }
 
+// enforceEphemeralCap prunes expired entries, enforces a per-user cap by
+// evicting the oldest entry of that user, and enforces a global cap by evicting
+// the oldest entry of the heaviest user so one user cannot lock out others.
+func enforceEphemeralCap[T any](
+	m map[string]T,
+	user string,
+	now time.Time,
+	maxPerUser, maxGlobal int,
+	meta func(T) (owner string, exp time.Time, seq uint64),
+	onDelete func(T),
+) {
+	if maxPerUser > maxGlobal {
+		maxPerUser = maxGlobal
+	}
+	for k, val := range m {
+		_, exp, _ := meta(val)
+		if now.After(exp) {
+			if onDelete != nil {
+				onDelete(val)
+			}
+			delete(m, k)
+		}
+	}
+	for {
+		count := 0
+		var victimKey string
+		var victimExp time.Time
+		var victimSeq uint64
+		for k, val := range m {
+			owner, exp, seq := meta(val)
+			if owner != user {
+				continue
+			}
+			count++
+			if victimKey == "" || exp.Before(victimExp) || (exp.Equal(victimExp) && seq < victimSeq) {
+				victimKey = k
+				victimExp = exp
+				victimSeq = seq
+			}
+		}
+		if count < maxPerUser || victimKey == "" {
+			break
+		}
+		if onDelete != nil {
+			onDelete(m[victimKey])
+		}
+		delete(m, victimKey)
+	}
+	for len(m) >= maxGlobal {
+		counts := make(map[string]int)
+		for _, val := range m {
+			owner, _, _ := meta(val)
+			counts[owner]++
+		}
+		var victimKey string
+		var victimCount int
+		var victimExp time.Time
+		var victimSeq uint64
+		for k, val := range m {
+			owner, exp, seq := meta(val)
+			c := counts[owner]
+			if victimKey == "" || c > victimCount || (c == victimCount && (exp.Before(victimExp) || (exp.Equal(victimExp) && seq < victimSeq))) {
+				victimKey = k
+				victimCount = c
+				victimExp = exp
+				victimSeq = seq
+			}
+		}
+		if victimKey == "" {
+			break
+		}
+		if onDelete != nil {
+			onDelete(m[victimKey])
+		}
+		delete(m, victimKey)
+	}
+}
+
+func (v *Vault) challengeCapsLocked() (int, int) {
+	perUser := v.chalPerUserCap
+	if perUser <= 0 {
+		perUser = maxChallengesPerUser
+	}
+	global := v.chalGlobalCap
+	if global <= 0 {
+		global = maxChallengesGlobal
+	}
+	return perUser, global
+}
+
 // IssueWebAuthnChallengeWithUV stores a single-use 3-minute WebAuthn challenge
 // recording the requested userVerification policy.
 func (v *Vault) IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSaltB64, rpID, userVerification string) (string, error) {
@@ -446,6 +567,11 @@ func (v *Vault) IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSal
 	}
 	now := v.now().UTC()
 	v.mu.Lock()
+	perUser, global := v.challengeCapsLocked()
+	enforceEphemeralCap(v.challenges, user, now, perUser, global, func(ch WebAuthnChallenge) (string, time.Time, uint64) {
+		return ch.User, ch.ExpiresAt, ch.seq
+	}, nil)
+	v.nextSeq++
 	v.challenges[id] = WebAuthnChallenge{
 		ID:               id,
 		User:             user,
@@ -455,6 +581,7 @@ func (v *Vault) IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSal
 		RPID:             rpID,
 		UserVerification: NormalizeUserVerification(userVerification),
 		ExpiresAt:        now.Add(challengeTTL),
+		seq:              v.nextSeq,
 	}
 	v.mu.Unlock()
 	return id, nil
@@ -488,12 +615,17 @@ func (v *Vault) IssuePendingRegistration(user, prfSaltB64 string, cred model.Web
 	}
 	now := v.now().UTC()
 	v.mu.Lock()
+	enforceEphemeralCap(v.pendingRegs, user, now, maxPendingRegsPerUser, maxPendingRegsGlobal, func(pr PendingRegistration) (string, time.Time, uint64) {
+		return pr.User, pr.ExpiresAt, pr.seq
+	}, nil)
+	v.nextSeq++
 	v.pendingRegs[id] = PendingRegistration{
 		ID:         id,
 		User:       user,
 		Credential: cred,
 		PRFSaltB64: prfSaltB64,
 		ExpiresAt:  now.Add(pendingRegTTL),
+		seq:        v.nextSeq,
 	}
 	v.mu.Unlock()
 	return id, nil
@@ -530,6 +662,10 @@ func (v *Vault) IssuePendingSlotMigration(user, credDBID, credIDB64, touchPRFOut
 	}
 	now := v.now().UTC()
 	v.mu.Lock()
+	enforceEphemeralCap(v.slotMigrations, user, now, maxSlotMigrationsPerUser, maxSlotMigrationsGlobal, func(sm PendingSlotMigration) (string, time.Time, uint64) {
+		return sm.User, sm.ExpiresAt, sm.seq
+	}, nil)
+	v.nextSeq++
 	v.slotMigrations[id] = PendingSlotMigration{
 		ID:                id,
 		User:              user,
@@ -537,6 +673,7 @@ func (v *Vault) IssuePendingSlotMigration(user, credDBID, credIDB64, touchPRFOut
 		CredentialIDB64:   credIDB64,
 		TouchPRFOutputB64: strings.TrimSpace(touchPRFOutputB64),
 		ExpiresAt:         now.Add(pendingRegTTL),
+		seq:               v.nextSeq,
 	}
 	v.mu.Unlock()
 	return id, nil
@@ -570,9 +707,16 @@ func (v *Vault) IssueStepUpToken(user string, vaultPriv []byte) (string, time.Ti
 		cp = make([]byte, len(vaultPriv))
 		copy(cp, vaultPriv)
 	}
-	exp := v.now().UTC().Add(stepUpTTL)
+	now := v.now().UTC()
+	exp := now.Add(stepUpTTL)
 	v.mu.Lock()
-	v.stepUpTokens[tok] = &stepUpGrant{User: user, VaultPriv: cp, ExpiresAt: exp}
+	enforceEphemeralCap(v.stepUpTokens, user, now, maxStepUpTokensPerUser, maxStepUpTokensGlobal, func(gr *stepUpGrant) (string, time.Time, uint64) {
+		return gr.User, gr.ExpiresAt, gr.seq
+	}, func(gr *stepUpGrant) {
+		ZeroBytes(gr.VaultPriv)
+	})
+	v.nextSeq++
+	v.stepUpTokens[tok] = &stepUpGrant{User: user, VaultPriv: cp, ExpiresAt: exp, seq: v.nextSeq}
 	v.mu.Unlock()
 	return tok, exp, nil
 }
@@ -626,6 +770,10 @@ func (v *Vault) CheckRateLimit(user string) error {
 			kept = append(kept, t)
 		}
 	}
+	if len(kept) == 0 {
+		delete(v.failedAttempts, user)
+		return nil
+	}
 	v.failedAttempts[user] = kept
 	if len(kept) >= maxFailuresMin {
 		return ErrRateLimited
@@ -636,7 +784,14 @@ func (v *Vault) CheckRateLimit(user string) error {
 // RecordFailure logs a failed unlock or factor verification attempt for rate limiting.
 func (v *Vault) RecordFailure(user string) {
 	now := v.now().UTC()
+	cutoff := now.Add(-rateWindow)
 	v.mu.Lock()
-	v.failedAttempts[user] = append(v.failedAttempts[user], now)
+	kept := v.failedAttempts[user][:0]
+	for _, t := range v.failedAttempts[user] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	v.failedAttempts[user] = append(kept, now)
 	v.mu.Unlock()
 }
