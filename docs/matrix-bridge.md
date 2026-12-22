@@ -1,9 +1,9 @@
 # Matrix Bridge
 
-**Status: in progress.** Phase 1 (§13) is implemented: configuration, the
-registration file and connection checks. No messages are bridged yet.
+**Status: implemented, not yet proven.** All phases in §13 are written and
+tested against a simulated homeserver. It has not been run against a real one.
 
-This document specifies an optional bridge between Ratchet and a self-hosted
+This document describes an optional bridge between Ratchet and a self-hosted
 Matrix homeserver. Each bot in an opted-in Pod gets its own Matrix user and a
 private room with the Pod's owner. Messages sent in that room land in the bot's
 main chat, and the bot's replies are posted back to the room.
@@ -51,7 +51,9 @@ The bridge is off by default at two levels:
 - `<prefix>` is `RATCHET_MATRIX_PREFIX`, default `ratchet`.
 - Identifiers use database IDs, not names. Pod slugs can change, and archiving a
   bot renames it, but a Matrix user ID is permanent. People see display names,
-  which follow the bot's and Pod's names.
+  which follow the bot's and Pod's names. For the same reason, don't change
+  `<prefix>` or the server name once the bridge has been used: Ratchet would
+  lose track of the rooms it made.
 - The deterministic aliases make provisioning idempotent. If Ratchet stops
   between creating a room and saving its ID, the retry gets `M_ROOM_IN_USE` and
   resolves the alias instead of creating a second room.
@@ -169,13 +171,18 @@ dependencies, including a second SQLite driver, to a deliberately short
 | :--- | :--- |
 | `actor.Engine` | New `SendUserMessageFrom` taking an origin and a request ID; `deliver` already deduplicates on `(bot_id, request_id)` |
 | `messages` table | New `origin` column, `''` or `matrix` |
-| `store` | Bounded "messages after seq" query; `ListMessagesAfterSeq` has no limit |
-| `server` | Routes, `matrix_enabled` in `/api/me`, and lifecycle hooks for Pods and bots |
+| `store` | Tables for links, opt-ins, rooms and cleanup (§9) |
+| `server` | Routes, and `matrix_enabled` in `/api/me` |
 | `web/app.js` | Account linking, Pod toggle, "via Matrix" label |
 
 `origin` is written in the same insert as the message. That is what prevents
 echoes: a separate event-to-message table could be missing its row after a
 crash, and the owner's own message would be posted back to them.
+
+**Provisioning.** One reconciler compares the opted-in Pods with the rooms that
+exist and fixes the difference: creating, renaming, inviting, leaving. It runs
+when something changes and once a minute, so a missed event or a homeserver
+outage only delays it. API requests change the database and return at once.
 
 ---
 
@@ -200,7 +207,7 @@ Unlinking stops bridging for all of that user's Pods immediately.
 
 ## 6. Pod opt-in
 
-**Pod Settings → Bridge to Matrix.** Only the Pod's owner can change it.
+**Pod Settings → Access → Matrix bridge.** Only the Pod's owner can change it.
 
 | State | What the UI shows |
 | :--- | :--- |
@@ -219,7 +226,8 @@ messages sent in the meantime are skipped rather than replayed later.
 
 **Remove from Matrix** is separate: the ghosts post a notice, remove the owner,
 drop their aliases and leave. This does not erase history. Only the homeserver's
-administrator can purge that, and the UI says so.
+administrator can purge that, and the UI says so. Turning the bridge on again
+creates new rooms.
 
 | Event | Effect |
 | :--- | :--- |
@@ -268,7 +276,8 @@ read receipt once the message is stored.
 failures, so one permanently failing event would block every room. Ratchet
 returns `200` once each event is stored or deliberately rejected, and an error
 only for temporary faults such as a failed database write. A retried batch is
-safe because each event is deduplicated on its own ID.
+safe because each event is deduplicated on its own ID. An event that fails five
+times is dropped, with a notice asking the owner to send it again.
 
 ### 7.2 Ratchet to Matrix
 
@@ -310,8 +319,8 @@ up in both directions. After being **switched off**, it must not replay anything
   bot with shell access.
 - Turning a Pod on sets `bridge_from` to now and the cursor to the newest message.
 - When Ratchet starts with the server setting **off**, it marks all rooms as
-  suspended. The next start with it **on** treats suspended rooms as newly
-  enabled. An ordinary restart never sets that mark.
+  idle. The next start with it **on** treats idle rooms as newly enabled. An
+  ordinary restart never sets that mark.
 
 ---
 
@@ -367,6 +376,7 @@ CREATE TABLE matrix_links (
 CREATE TABLE matrix_link_codes (
     user_id    TEXT PRIMARY KEY,
     mxid       TEXT NOT NULL,
+    dm_room_id TEXT NOT NULL DEFAULT '',
     code_hash  TEXT NOT NULL,
     attempts   INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL
@@ -376,32 +386,48 @@ CREATE TABLE matrix_pods (
     pod_id        TEXT PRIMARY KEY REFERENCES pods(id) ON DELETE CASCADE,
     enabled       INTEGER NOT NULL DEFAULT 0,
     space_room_id TEXT NOT NULL DEFAULT '',
+    mxid          TEXT NOT NULL DEFAULT '',     -- who was invited
+    synced_name   TEXT NOT NULL DEFAULT '',     -- last name sent
     last_error    TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE matrix_rooms (
     bot_id           TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
     room_id          TEXT NOT NULL UNIQUE,
-    state            TEXT NOT NULL,              -- active | paused | suspended
+    mxid             TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL DEFAULT 'idle',
     bridge_from      INTEGER NOT NULL DEFAULT 0,
     last_bridged_seq INTEGER NOT NULL DEFAULT 0,
+    synced_name      TEXT NOT NULL DEFAULT '',
+    synced_avatar    TEXT NOT NULL DEFAULT '',
     last_error       TEXT NOT NULL DEFAULT ''
 );
 
 -- No foreign keys: rows must outlive the Pod or bot being deleted.
 CREATE TABLE matrix_cleanup (
-    room_id    TEXT PRIMARY KEY,
-    owner_mxid TEXT NOT NULL,
-    acting_as  TEXT NOT NULL,
-    alias      TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    room_id TEXT PRIMARY KEY,
+    kind    TEXT NOT NULL,                       -- bot | pod | dm
+    ref_id  TEXT NOT NULL,                       -- bot, Pod or user ID
+    mxid    TEXT NOT NULL DEFAULT ''
 );
 
 ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT '';
 ```
 
-`matrix_cleanup` rows are written before the Pod or bot is deleted, so deletion
-never waits for the homeserver. A room is inserted only once its ID is known.
+Room states:
+
+| State | Meaning |
+| :--- | :--- |
+| `active` | Messages flow both ways |
+| `idle` | Deliberately stopped, or not started yet. Resuming skips what was missed |
+| `left` | The owner left. Waits for a new invitation |
+| `unusable` | The homeserver encrypted the room |
+
+Delete triggers on `matrix_rooms` and `matrix_pods` fill `matrix_cleanup`. They
+also fire on foreign key cascades and while the bridge is off, so deleting a Pod
+never waits for the homeserver and never forgets a room. A room that is still
+waiting for cleanup can't be saved as a live one again.
+
 Resetting a Pod's history is safe for the cursor because `messages.seq` is
 `AUTOINCREMENT` and never reused.
 
@@ -442,7 +468,7 @@ update can't change it by accident.
 | Wrong token or missing registration | Bridging stops, status shows the error, and retries are slow |
 | Homeserver forces encryption on new rooms | Detected after creation; provisioning fails with instructions and the room stays unused |
 | Message permanently rejected | Replaced by a short notice linking to Ratchet; the cursor advances |
-| Pod ownership changes | The room pauses, because the old owner no longer matches |
+| Pod ownership changes | The old owner loses access at once. Rooms move to the new owner's linked account, or go idle if there is none |
 
 ---
 
@@ -469,7 +495,7 @@ update can't change it by accident.
 4. **Polish:** typing, alerts, question and secret links, ghost avatars.
 
 Bot avatars are drawn in the browser, so the server has no image to upload.
-Phase 4 uses one static picture per avatar style.
+Ghosts use the Ratchet icon on a color that depends on the avatar style.
 
 Possible later work, each needing its own design: media, answering questions
 from Matrix, a stop command, tasks as Matrix threads, posting web UI messages as
