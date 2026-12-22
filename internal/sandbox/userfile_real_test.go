@@ -83,13 +83,9 @@ ls -l /workspace /workspace/bots/b`))
 		execUnit = 250 * time.Millisecond
 	}
 	singleOpLimit := min(max(15*execUnit, 5*time.Second), 25*time.Second)
-	// ListPodSkillFilesIfActive runs ~userFileSkillCount+4 sequential podman
-	// execs; give 3x execUnit per file headroom for host scheduling jitter while
-	// still catching a hung FIFO/zero read (which would stall 30-35s per file).
-	skillsOpLimit := max(time.Duration(3*userFileSkillCount)*execUnit, 45*time.Second)
 	longLogLimit := max(30*execUnit, 15*time.Second)
-	t.Logf("calibrated execUnit=%s (singleOpLimit=%s, skillsOpLimit=%s, longLogLimit=%s)",
-		execUnit.Round(time.Millisecond), singleOpLimit.Round(time.Millisecond), skillsOpLimit.Round(time.Millisecond), longLogLimit.Round(time.Millisecond))
+	t.Logf("calibrated execUnit=%s (singleOpLimit=%s, longLogLimit=%s)",
+		execUnit.Round(time.Millisecond), singleOpLimit.Round(time.Millisecond), longLogLimit.Round(time.Millisecond))
 
 	// bounded runs op and checks it ended within limit, allocated at most
 	// 64 MiB and left the Pod's lock free.
@@ -207,12 +203,31 @@ ls -l /workspace /workspace/bots/b`))
 	})
 
 	t.Run("skills", func(t *testing.T) {
+		// Calibrate the 64-skill healthy batch latency first on this container
+		// and load level, then plant huge/fifo/zero and require the hostile
+		// run to finish within baseline + [10s..20s] (strictly < userFileKillAfter
+		// 30s, so even a single hung FIFO or /dev/zero skill read fails).
+		bash(`set -e
+cd /workspace && for i in $(seq 1 100); do mkdir -p skills/many/s$i && echo "s$i" > skills/many/s$i/SKILL.md; done`)
+		baseStart := time.Now()
+		baseEntries, _, berr := m.ListPodSkillFilesIfActive(ctx, pod, "b")
+		if berr != nil || len(baseEntries) != userFileSkillCount {
+			t.Fatalf("baseline healthy skills = %d entries, err=%v; want %d", len(baseEntries), berr, userFileSkillCount)
+		}
+		healthySkillsDur := time.Since(baseStart)
+		extra := max(healthySkillsDur/2, 10*time.Second)
+		if extra > 20*time.Second {
+			extra = 20 * time.Second
+		}
+		skillsOpLimit := healthySkillsDur + extra
+		t.Logf("healthy %d-skill baseline=%s -> skillsOpLimit=%s (headroom=%s < %ds kill)",
+			userFileSkillCount, healthySkillsDur.Round(time.Millisecond), skillsOpLimit.Round(time.Millisecond), extra.Round(time.Millisecond), userFileKillAfter)
+
 		bash(`set -e
 cd /workspace && mkdir -p skills/good && printf -- '---\nname: good\n---\nhello\n' > skills/good/SKILL.md
 mkdir -p skills/huge && truncate -s 1G skills/huge/SKILL.md
 mkdir -p skills/fifo && mkfifo skills/fifo/SKILL.md
-mkdir -p skills/zero && ln -s /dev/zero skills/zero/SKILL.md
-for i in $(seq 1 100); do mkdir -p skills/many/s$i && echo "s$i" > skills/many/s$i/SKILL.md; done`)
+mkdir -p skills/zero && ln -s /dev/zero skills/zero/SKILL.md`)
 		var entries []model.SkillFileEntry
 		err := bounded(t, "ListPodSkillFilesIfActive", skillsOpLimit, func(opCtx context.Context) error {
 			var err error
