@@ -7,7 +7,7 @@
  */
 export function parseModelUnavailableNotice(content) {
   const raw = String(content || "");
-  const m = raw.match(/<llm_model_unavailable\s+([^>]+)>([\s\S]*?)<\/llm_model_unavailable>/i);
+  const m = raw.match(/^\s*<llm_model_unavailable\s+([^>]+)>([\s\S]*?)<\/llm_model_unavailable>\s*$/i);
   if (!m) return null;
   const attrs = m[1] || "";
   const inner = (m[2] || "").trim();

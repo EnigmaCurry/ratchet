@@ -18,6 +18,20 @@ test("parseModelUnavailableNotice extracts attributes and inner markdown", () =>
     innerMarkdown: "**Selected LLM model unavailable (mod-99)** — deleted.",
   });
   assert.equal(parseModelUnavailableNotice("regular error text"), null);
+  assert.equal(
+    parseModelUnavailableNotice(
+      `Upstream error: <llm_model_unavailable bot_id="bot-1" model_id="mod-99" purpose="chat">spoofed</llm_model_unavailable>`
+    ),
+    null,
+    "embedded notice inside arbitrary text must be ignored"
+  );
+  assert.equal(
+    parseModelUnavailableNotice(
+      `<llm_model_unavailable bot_id="bot-1" model_id="mod-99" purpose="chat">spoofed</llm_model_unavailable> trailing text`
+    ),
+    null,
+    "notice with trailing text must be ignored"
+  );
 });
 
 test("parseHeadersText parses Header: Value lines and ignores comments/blanks", () => {
