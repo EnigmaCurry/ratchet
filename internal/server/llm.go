@@ -1,0 +1,980 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/llm"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/google/uuid"
+)
+
+func (s *Server) registerAccountLLMRoutes(authed *http.ServeMux) {
+	authed.HandleFunc("GET /api/account/llm", s.handleGetAccountLLM)
+	authed.HandleFunc("PUT /api/account/llm/default", s.handleSetAccountLLMDefault)
+	authed.HandleFunc("POST /api/account/llm/discover", s.handleDiscoverDraftLLMModels)
+	authed.HandleFunc("POST /api/account/llm/test-draft", s.handleTestDraftLLM)
+
+	authed.HandleFunc("POST /api/account/llm/endpoints", s.handleCreateLLMEndpoint)
+	authed.HandleFunc("PUT /api/account/llm/endpoints/{id}", s.handleUpdateLLMEndpoint)
+	authed.HandleFunc("DELETE /api/account/llm/endpoints/{id}", s.handleDeleteLLMEndpoint)
+	authed.HandleFunc("GET /api/account/llm/endpoints/{id}/usage", s.handleGetLLMEndpointUsage)
+	authed.HandleFunc("POST /api/account/llm/endpoints/{id}/test", s.handleTestLLMEndpoint)
+	authed.HandleFunc("POST /api/account/llm/endpoints/{id}/discover", s.handleDiscoverLLMEndpointModels)
+
+	authed.HandleFunc("POST /api/account/llm/models", s.handleCreateLLMModel)
+	authed.HandleFunc("PUT /api/account/llm/models/{id}", s.handleUpdateLLMModel)
+	authed.HandleFunc("DELETE /api/account/llm/models/{id}", s.handleDeleteLLMModel)
+	authed.HandleFunc("GET /api/account/llm/models/{id}/usage", s.handleGetLLMModelUsage)
+	authed.HandleFunc("POST /api/account/llm/models/{id}/test", s.handleTestLLMModel)
+}
+
+func (s *Server) secretsSealer() *secrets.Sealer {
+	if s.deps.Secrets != nil {
+		return s.deps.Secrets
+	}
+	s.fallbackSealerOnce.Do(func() {
+		path := secrets.ResolveKeyPath(s.deps.Cfg.SecretsKeyFile, s.deps.Cfg.DataDir)
+		if path != "" {
+			s.fallbackSealer = secrets.NewFileSealer(path)
+		}
+	})
+	return s.fallbackSealer
+}
+
+func (s *Server) urlPolicyForUser(u model.User) llm.URLPolicy {
+	return llm.URLPolicy{
+		AllowPrivate: u.IsAdmin() || u.AllowPrivateLLMEndpoints,
+	}
+}
+
+func (s *Server) requireLLMProbeQuota(w http.ResponseWriter, userID string) bool {
+	if s.llmProbeRateLimit == nil {
+		return true
+	}
+	if !s.llmProbeRateLimit.allowed(userID) {
+		writeError(w, http.StatusTooManyRequests, "too many LLM test/discovery requests — please wait a minute")
+		return false
+	}
+	s.llmProbeRateLimit.record(userID)
+	return true
+}
+
+func writeAccountLLMJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, status, payload)
+}
+
+func writeSecretsOrStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, secrets.ErrKeyUnavailable) || errors.Is(err, secrets.ErrDecryptFailed) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if errors.Is(err, llm.ErrSSRFBlocked) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, model.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeError(w, http.StatusInternalServerError, err.Error())
+}
+
+// accountLLMSummary computes the /api/me LLM fields for userID.
+func (s *Server) accountLLMSummary(ctx context.Context, userID string) (defaultID, defaultName string, modelCount int, ready bool) {
+	if s.deps.Store == nil || strings.TrimSpace(userID) == "" {
+		return "", "", 0, strings.TrimSpace(s.deps.Cfg.LLMBaseURL) != ""
+	}
+	accessible, err := s.deps.Store.ListAccessibleLLMModels(ctx, userID)
+	if err == nil {
+		for _, a := range accessible {
+			if a.Model.Enabled && a.Endpoint.Enabled {
+				modelCount++
+			}
+		}
+	}
+	if us, uerr := s.deps.Store.GetUserSettings(ctx, userID); uerr == nil && us != nil && strings.TrimSpace(us.DefaultLLMModelID) != "" {
+		if acc, aerr := s.deps.Store.GetAccessibleLLMModel(ctx, userID, us.DefaultLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
+			defaultID = acc.Model.ID
+			defaultName = acc.Model.DisplayName
+			if defaultName == "" {
+				defaultName = acc.Model.ModelID
+			}
+			return defaultID, defaultName, modelCount, true
+		}
+	}
+	// Stage 1: env fallback keeps existing installs ready until Stage 2 onboarding.
+	ready = strings.TrimSpace(s.deps.Cfg.LLMBaseURL) != ""
+	return defaultID, defaultName, modelCount, ready
+}
+
+type accountLLMResponse struct {
+	DefaultLLMModelID     string              `json:"default_llm_model_id"`
+	DefaultLLMModelName   string              `json:"default_llm_model_name"`
+	LLMReady              bool                `json:"llm_ready"`
+	AllowPrivateEndpoints bool                `json:"allow_private_endpoints"`
+	Endpoints             []model.LLMEndpoint `json:"endpoints"`
+	Models                []model.LLMModel    `json:"models"`
+	GrantedModels         []model.LLMModel    `json:"granted_models"`
+}
+
+func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	endpoints, err := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), u.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	models, err := s.deps.Store.ListLLMModelsByOwner(r.Context(), u.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	defID, defName, _, ready := s.accountLLMSummary(r.Context(), u.ID)
+	writeAccountLLMJSON(w, http.StatusOK, accountLLMResponse{
+		DefaultLLMModelID:     defID,
+		DefaultLLMModelName:   defName,
+		LLMReady:              ready,
+		AllowPrivateEndpoints: u.IsAdmin() || u.AllowPrivateLLMEndpoints,
+		Endpoints:             endpoints,
+		Models:                models,
+		GrantedModels:         []model.LLMModel{},
+	})
+}
+
+func (s *Server) handleSetAccountLLMDefault(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		LLMModelID string `json:"llm_model_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	modelID := strings.TrimSpace(req.LLMModelID)
+	if modelID != "" {
+		acc, err := s.deps.Store.GetAccessibleLLMModel(r.Context(), u.ID, modelID)
+		if err != nil {
+			if errors.Is(err, model.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "model not found")
+				return
+			}
+			s.writeStoreError(w, err)
+			return
+		}
+		if !acc.Model.Enabled || !acc.Endpoint.Enabled {
+			writeError(w, http.StatusBadRequest, "cannot set a disabled model or endpoint as account default")
+			return
+		}
+	}
+	if err := s.deps.Store.SetUserDefaultLLMModel(r.Context(), u.ID, modelID); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	defID, defName, _, ready := s.accountLLMSummary(r.Context(), u.ID)
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
+		"default_llm_model_id":   defID,
+		"default_llm_model_name": defName,
+		"llm_ready":              ready,
+	})
+}
+
+type llmEndpointMutationRequest struct {
+	Name          string            `json:"name"`
+	APIType       string            `json:"api_type"`
+	BaseURL       string            `json:"base_url"`
+	APIKey        *string           `json:"api_key,omitempty"`
+	ClearAPIKey   bool              `json:"clear_api_key,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	ClearHeaders  bool              `json:"clear_headers,omitempty"`
+	MaxConcurrent *int              `json:"max_concurrent,omitempty"`
+	Enabled       *bool             `json:"enabled,omitempty"`
+}
+
+func cleanHeadersMap(in map[string]string) (map[string]string, []string) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(in))
+	names := make([]string, 0, len(in))
+	for k, v := range in {
+		name := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if name == "" || val == "" {
+			continue
+		}
+		if strings.EqualFold(name, "Host") || strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Authorization") {
+			continue
+		}
+		out[name] = val
+		names = append(names, name)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	sort.Strings(names)
+	return out, names
+}
+
+func (s *Server) sealEndpointAPIKey(ownerUserID, endpointID, rawKey string) (enc, hint string, err error) {
+	key := strings.TrimSpace(rawKey)
+	if len(key) >= 7 && strings.EqualFold(key[:7], "bearer ") {
+		key = strings.TrimSpace(key[7:])
+	}
+	if key == "" {
+		return "", "", nil
+	}
+	sealer := s.secretsSealer()
+	if sealer == nil {
+		return "", "", fmt.Errorf("%w: secrets sealer not configured", secrets.ErrKeyUnavailable)
+	}
+	enc, err = sealer.Seal(key, secrets.EndpointAAD(ownerUserID, endpointID, "api_key"))
+	if err != nil {
+		return "", "", err
+	}
+	return enc, secrets.MaskAPIKey(key), nil
+}
+
+func (s *Server) sealEndpointHeaders(ownerUserID, endpointID string, headers map[string]string) (enc string, names []string, err error) {
+	cleaned, names := cleanHeadersMap(headers)
+	if len(cleaned) == 0 {
+		return "", nil, nil
+	}
+	sealer := s.secretsSealer()
+	if sealer == nil {
+		return "", nil, fmt.Errorf("%w: secrets sealer not configured", secrets.ErrKeyUnavailable)
+	}
+	raw, err := json.Marshal(cleaned)
+	if err != nil {
+		return "", nil, err
+	}
+	enc, err = sealer.Seal(string(raw), secrets.EndpointAAD(ownerUserID, endpointID, "headers"))
+	if err != nil {
+		return "", nil, err
+	}
+	return enc, names, nil
+}
+
+func (s *Server) openEndpointSecrets(ep model.LLMEndpoint) (apiKey string, headers map[string]string, err error) {
+	if ep.APIKeyEnc == "" && ep.HeadersEnc == "" {
+		return "", nil, nil
+	}
+	sealer := s.secretsSealer()
+	if sealer == nil {
+		return "", nil, fmt.Errorf("%w: secrets sealer not configured", secrets.ErrKeyUnavailable)
+	}
+	if ep.APIKeyEnc != "" {
+		apiKey, err = sealer.Open(ep.APIKeyEnc, secrets.EndpointAAD(ep.OwnerUserID, ep.ID, "api_key"))
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if ep.HeadersEnc != "" {
+		raw, oerr := sealer.Open(ep.HeadersEnc, secrets.EndpointAAD(ep.OwnerUserID, ep.ID, "headers"))
+		if oerr != nil {
+			return "", nil, oerr
+		}
+		if strings.TrimSpace(raw) != "" {
+			if jerr := json.Unmarshal([]byte(raw), &headers); jerr != nil {
+				return "", nil, jerr
+			}
+		}
+	}
+	return apiKey, headers, nil
+}
+
+func (s *Server) handleCreateLLMEndpoint(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	var req llmEndpointMutationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "endpoint name is required")
+		return
+	}
+	apiType := strings.TrimSpace(req.APIType)
+	if apiType == "" {
+		apiType = model.LLMAPITypeOpenAIChat
+	}
+	if apiType != model.LLMAPITypeOpenAIChat {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported api_type %q (only %q is supported)", apiType, model.LLMAPITypeOpenAIChat))
+		return
+	}
+	normURL, err := llm.ValidateEndpointURL(r.Context(), req.BaseURL, s.urlPolicyForUser(u))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	maxConc := 0
+	if req.MaxConcurrent != nil {
+		if *req.MaxConcurrent < 0 || *req.MaxConcurrent > 64 {
+			writeError(w, http.StatusBadRequest, "max_concurrent must be between 0 and 64")
+			return
+		}
+		maxConc = *req.MaxConcurrent
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	epID := uuid.NewString()
+	var keyEnc, keyHint string
+	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
+		keyEnc, keyHint, err = s.sealEndpointAPIKey(u.ID, epID, *req.APIKey)
+		if err != nil {
+			writeSecretsOrStoreError(w, err)
+			return
+		}
+	}
+	var hdrEnc string
+	var hdrNames []string
+	if len(req.Headers) > 0 {
+		hdrEnc, hdrNames, err = s.sealEndpointHeaders(u.ID, epID, req.Headers)
+		if err != nil {
+			writeSecretsOrStoreError(w, err)
+			return
+		}
+	}
+
+	created, err := s.deps.Store.CreateLLMEndpoint(r.Context(), model.LLMEndpoint{
+		ID:            epID,
+		OwnerUserID:   u.ID,
+		Name:          name,
+		APIType:       apiType,
+		BaseURL:       normURL,
+		APIKeyEnc:     keyEnc,
+		APIKeyHint:    keyHint,
+		HeadersEnc:    hdrEnc,
+		HeaderNames:   hdrNames,
+		MaxConcurrent: maxConc,
+		Enabled:       enabled,
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	existing, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+
+	var req llmEndpointMutationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ep := existing
+	if strings.TrimSpace(req.Name) != "" {
+		ep.Name = strings.TrimSpace(req.Name)
+	}
+	if strings.TrimSpace(req.APIType) != "" {
+		if strings.TrimSpace(req.APIType) != model.LLMAPITypeOpenAIChat {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported api_type %q", req.APIType))
+			return
+		}
+		ep.APIType = strings.TrimSpace(req.APIType)
+	}
+	if strings.TrimSpace(req.BaseURL) != "" {
+		normURL, verr := llm.ValidateEndpointURL(r.Context(), req.BaseURL, s.urlPolicyForUser(u))
+		if verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+		ep.BaseURL = normURL
+	}
+	if req.ClearAPIKey {
+		ep.APIKeyEnc = ""
+		ep.APIKeyHint = ""
+	} else if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
+		keyEnc, keyHint, serr := s.sealEndpointAPIKey(u.ID, ep.ID, *req.APIKey)
+		if serr != nil {
+			writeSecretsOrStoreError(w, serr)
+			return
+		}
+		ep.APIKeyEnc = keyEnc
+		ep.APIKeyHint = keyHint
+	}
+	if req.ClearHeaders {
+		ep.HeadersEnc = ""
+		ep.HeaderNames = nil
+	} else if req.Headers != nil {
+		hdrEnc, hdrNames, serr := s.sealEndpointHeaders(u.ID, ep.ID, req.Headers)
+		if serr != nil {
+			writeSecretsOrStoreError(w, serr)
+			return
+		}
+		ep.HeadersEnc = hdrEnc
+		ep.HeaderNames = hdrNames
+	}
+	if req.MaxConcurrent != nil {
+		if *req.MaxConcurrent < 0 || *req.MaxConcurrent > 64 {
+			writeError(w, http.StatusBadRequest, "max_concurrent must be between 0 and 64")
+			return
+		}
+		ep.MaxConcurrent = *req.MaxConcurrent
+	}
+	if req.Enabled != nil {
+		ep.Enabled = *req.Enabled
+	}
+
+	updated, err := s.deps.Store.UpdateLLMEndpoint(r.Context(), ep)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.LLMRouter != nil {
+		s.deps.LLMRouter.InvalidateEndpoint(updated.ID)
+	}
+	writeAccountLLMJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteLLMEndpoint(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	resetBots := r.URL.Query().Get("reset_bots") == "1" || strings.EqualFold(r.URL.Query().Get("reset_bots"), "true")
+	if err := s.deps.Store.DeleteLLMEndpoint(r.Context(), u.ID, id, resetBots); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.LLMRouter != nil {
+		s.deps.LLMRouter.InvalidateEndpoint(id)
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleGetLLMEndpointUsage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, id); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	bots, err := s.deps.Store.ListBotsUsingLLMEndpoint(r.Context(), u.ID, id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots})
+}
+
+func (s *Server) handleTestLLMEndpoint(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireLLMProbeQuota(w, u.ID) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	apiKey, headers, err := s.openEndpointSecrets(ep)
+	if err != nil {
+		writeSecretsOrStoreError(w, err)
+		return
+	}
+	res := llm.TestEndpoint(r.Context(), llm.ProbeEndpointConfig{
+		APIType: ep.APIType,
+		BaseURL: ep.BaseURL,
+		APIKey:  apiKey,
+		Headers: headers,
+		Policy:  s.urlPolicyForUser(u),
+	})
+	status := model.LLMTestStatusError
+	if res.OK {
+		status = model.LLMTestStatusOK
+	}
+	_ = s.deps.Store.UpdateLLMEndpointTestResult(r.Context(), ep.ID, status, res.Error, time.Now().UTC())
+	writeAccountLLMJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDiscoverLLMEndpointModels(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireLLMProbeQuota(w, u.ID) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	apiKey, headers, err := s.openEndpointSecrets(ep)
+	if err != nil {
+		writeSecretsOrStoreError(w, err)
+		return
+	}
+	res, derr := llm.DiscoverModels(r.Context(), llm.ProbeEndpointConfig{
+		APIType: ep.APIType,
+		BaseURL: ep.BaseURL,
+		APIKey:  apiKey,
+		Headers: headers,
+		Policy:  s.urlPolicyForUser(u),
+	})
+	if derr != nil {
+		status := http.StatusBadGateway
+		if errors.Is(derr, llm.ErrSSRFBlocked) {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, derr.Error())
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, res)
+}
+
+type llmDraftProbeRequest struct {
+	EndpointID    string            `json:"endpoint_id,omitempty"`
+	APIType       string            `json:"api_type,omitempty"`
+	BaseURL       string            `json:"base_url,omitempty"`
+	APIKey        string            `json:"api_key,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	ModelID       string            `json:"model_id,omitempty"`
+	IncludeVision bool              `json:"include_vision,omitempty"`
+}
+
+func (s *Server) resolveDraftProbeConfig(ctx context.Context, u model.User, req llmDraftProbeRequest) (llm.ProbeEndpointConfig, error) {
+	cfg := llm.ProbeEndpointConfig{
+		APIType: strings.TrimSpace(req.APIType),
+		BaseURL: strings.TrimSpace(req.BaseURL),
+		APIKey:  strings.TrimSpace(req.APIKey),
+		Headers: req.Headers,
+		Policy:  s.urlPolicyForUser(u),
+	}
+	if req.EndpointID != "" {
+		ep, err := s.deps.Store.GetLLMEndpointForOwner(ctx, u.ID, req.EndpointID)
+		if err != nil {
+			return llm.ProbeEndpointConfig{}, err
+		}
+		storedKey, storedHeaders, err := s.openEndpointSecrets(ep)
+		if err != nil {
+			return llm.ProbeEndpointConfig{}, err
+		}
+		if cfg.APIType == "" {
+			cfg.APIType = ep.APIType
+		}
+		if cfg.BaseURL == "" {
+			cfg.BaseURL = ep.BaseURL
+		}
+		if cfg.APIKey == "" {
+			cfg.APIKey = storedKey
+		}
+		if len(cfg.Headers) == 0 {
+			cfg.Headers = storedHeaders
+		}
+	}
+	if cfg.APIType == "" {
+		cfg.APIType = model.LLMAPITypeOpenAIChat
+	}
+	if cfg.APIType != model.LLMAPITypeOpenAIChat {
+		return llm.ProbeEndpointConfig{}, fmt.Errorf("unsupported api_type %q", cfg.APIType)
+	}
+	return cfg, nil
+}
+
+func (s *Server) handleDiscoverDraftLLMModels(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireLLMProbeQuota(w, u.ID) {
+		return
+	}
+	var req llmDraftProbeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg, err := s.resolveDraftProbeConfig(r.Context(), u, req)
+	if err != nil {
+		writeSecretsOrStoreError(w, err)
+		return
+	}
+	res, derr := llm.DiscoverModels(r.Context(), cfg)
+	if derr != nil {
+		status := http.StatusBadGateway
+		if errors.Is(derr, llm.ErrSSRFBlocked) {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, derr.Error())
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTestDraftLLM(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireLLMProbeQuota(w, u.ID) {
+		return
+	}
+	var req llmDraftProbeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg, err := s.resolveDraftProbeConfig(r.Context(), u, req)
+	if err != nil {
+		writeSecretsOrStoreError(w, err)
+		return
+	}
+	if strings.TrimSpace(req.ModelID) == "" {
+		res := llm.TestEndpoint(r.Context(), cfg)
+		writeAccountLLMJSON(w, http.StatusOK, res)
+		return
+	}
+	res := llm.TestModel(r.Context(), cfg, req.ModelID, req.IncludeVision)
+	writeAccountLLMJSON(w, http.StatusOK, res)
+}
+
+type llmModelMutationRequest struct {
+	EndpointID             string  `json:"endpoint_id,omitempty"`
+	ModelID                string  `json:"model_id,omitempty"`
+	DisplayName            *string `json:"display_name,omitempty"`
+	ContextWindow          *int    `json:"context_window,omitempty"`
+	MaxTokens              *int    `json:"max_tokens,omitempty"`
+	SupportsTools          *bool   `json:"supports_tools,omitempty"`
+	SupportsVision         *bool   `json:"supports_vision,omitempty"`
+	DefaultReasoningEffort *string `json:"default_reasoning_effort,omitempty"`
+	Enabled                *bool   `json:"enabled,omitempty"`
+}
+
+func normalizeReasoningEffort(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "low", "medium", "high":
+		return v, nil
+	default:
+		return "", fmt.Errorf("default_reasoning_effort must be empty, low, medium, or high")
+	}
+}
+
+func (s *Server) handleCreateLLMModel(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	var req llmModelMutationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	endpointID := strings.TrimSpace(req.EndpointID)
+	modelID := strings.TrimSpace(req.ModelID)
+	if endpointID == "" || modelID == "" {
+		writeError(w, http.StatusBadRequest, "endpoint_id and model_id are required")
+		return
+	}
+	// Strictly verify endpoint ownership.
+	if _, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, endpointID); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	displayName := modelID
+	if req.DisplayName != nil && strings.TrimSpace(*req.DisplayName) != "" {
+		displayName = strings.TrimSpace(*req.DisplayName)
+	}
+	ctxWin := 0
+	if req.ContextWindow != nil {
+		if *req.ContextWindow < 0 {
+			writeError(w, http.StatusBadRequest, "context_window must be >= 0")
+			return
+		}
+		ctxWin = *req.ContextWindow
+	}
+	maxTok := 0
+	if req.MaxTokens != nil {
+		if *req.MaxTokens < 0 {
+			writeError(w, http.StatusBadRequest, "max_tokens must be >= 0")
+			return
+		}
+		maxTok = *req.MaxTokens
+	}
+	supportsTools := true
+	if req.SupportsTools != nil {
+		supportsTools = *req.SupportsTools
+	}
+	supportsVision := false
+	if req.SupportsVision != nil {
+		supportsVision = *req.SupportsVision
+	}
+	effort := ""
+	if req.DefaultReasoningEffort != nil {
+		var err error
+		effort, err = normalizeReasoningEffort(*req.DefaultReasoningEffort)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	created, err := s.deps.Store.CreateLLMModel(r.Context(), model.LLMModel{
+		EndpointID:             endpointID,
+		OwnerUserID:            u.ID,
+		ModelID:                modelID,
+		DisplayName:            displayName,
+		ContextWindow:          ctxWin,
+		MaxTokens:              maxTok,
+		SupportsTools:          supportsTools,
+		SupportsVision:         supportsVision,
+		DefaultReasoningEffort: effort,
+		Enabled:                enabled,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	existing, err := s.deps.Store.GetLLMModelForOwner(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	var req llmModelMutationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	m := existing
+	if strings.TrimSpace(req.ModelID) != "" {
+		m.ModelID = strings.TrimSpace(req.ModelID)
+	}
+	if req.DisplayName != nil {
+		m.DisplayName = strings.TrimSpace(*req.DisplayName)
+		if m.DisplayName == "" {
+			m.DisplayName = m.ModelID
+		}
+	}
+	if req.ContextWindow != nil {
+		if *req.ContextWindow < 0 {
+			writeError(w, http.StatusBadRequest, "context_window must be >= 0")
+			return
+		}
+		m.ContextWindow = *req.ContextWindow
+	}
+	if req.MaxTokens != nil {
+		if *req.MaxTokens < 0 {
+			writeError(w, http.StatusBadRequest, "max_tokens must be >= 0")
+			return
+		}
+		m.MaxTokens = *req.MaxTokens
+	}
+	if req.SupportsTools != nil {
+		m.SupportsTools = *req.SupportsTools
+	}
+	if req.SupportsVision != nil {
+		m.SupportsVision = *req.SupportsVision
+	}
+	if req.DefaultReasoningEffort != nil {
+		effort, err := normalizeReasoningEffort(*req.DefaultReasoningEffort)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		m.DefaultReasoningEffort = effort
+	}
+	if req.Enabled != nil {
+		m.Enabled = *req.Enabled
+	}
+
+	updated, err := s.deps.Store.UpdateLLMModel(r.Context(), m)
+	if err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteLLMModel(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	resetBots := r.URL.Query().Get("reset_bots") == "1" || strings.EqualFold(r.URL.Query().Get("reset_bots"), "true")
+	if err := s.deps.Store.DeleteLLMModel(r.Context(), u.ID, id, resetBots); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleGetLLMModelUsage(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.deps.Store.GetLLMModelForOwner(r.Context(), u.ID, id); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	bots, err := s.deps.Store.ListBotsUsingLLMModel(r.Context(), u.ID, id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots})
+}
+
+func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireLLMProbeQuota(w, u.ID) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	acc, err := s.deps.Store.GetAccessibleLLMModel(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	var req struct {
+		IncludeVision bool `json:"include_vision"`
+	}
+	if r.ContentLength != 0 {
+		if derr := decodeJSON(r, &req); derr != nil {
+			writeError(w, http.StatusBadRequest, derr.Error())
+			return
+		}
+	}
+	apiKey, headers, err := s.openEndpointSecrets(acc.Endpoint)
+	if err != nil {
+		writeSecretsOrStoreError(w, err)
+		return
+	}
+	// Resolve SSRF policy against the endpoint's owner (ready for Stage 3 grants).
+	policy := s.urlPolicyForUser(u)
+	if acc.Endpoint.OwnerUserID != u.ID {
+		if owner, oerr := s.deps.Store.GetUser(r.Context(), acc.Endpoint.OwnerUserID); oerr == nil {
+			policy = s.urlPolicyForUser(owner)
+		}
+	}
+	res := llm.TestModel(r.Context(), llm.ProbeEndpointConfig{
+		APIType: acc.Endpoint.APIType,
+		BaseURL: acc.Endpoint.BaseURL,
+		APIKey:  apiKey,
+		Headers: headers,
+		Policy:  policy,
+	}, acc.Model.ModelID, req.IncludeVision)
+
+	rawJSON, _ := json.Marshal(res)
+	var supportsTools *bool
+	if !res.Checks.Tools.Skipped {
+		v := res.Checks.Tools.OK
+		supportsTools = &v
+	}
+	var supportsVision *bool
+	if !res.Checks.Vision.Skipped {
+		v := res.Checks.Vision.OK
+		supportsVision = &v
+	}
+	_ = s.deps.Store.UpdateLLMModelTestResult(r.Context(), acc.Model.ID, res.Status, string(rawJSON), supportsTools, supportsVision, res.TestedAt)
+	writeAccountLLMJSON(w, http.StatusOK, res)
+}

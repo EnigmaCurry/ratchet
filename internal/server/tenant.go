@@ -320,6 +320,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Disabled != nil {
 		target.Disabled = *req.Disabled
 	}
+	if req.AllowPrivateLLMEndpoints != nil {
+		target.AllowPrivateLLMEndpoints = *req.AllowPrivateLLMEndpoints
+	}
 	if req.MaxPods != nil {
 		if *req.MaxPods < 0 {
 			writeError(w, http.StatusBadRequest, "max_pods must be >= 0")
@@ -381,6 +384,13 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if s.deps.LLMRouter != nil && (req.AllowPrivateLLMEndpoints != nil || req.Role != nil) {
+		if eps, eerr := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), updated.ID); eerr == nil {
+			for _, ep := range eps {
+				s.deps.LLMRouter.InvalidateEndpoint(ep.ID)
+			}
+		}
 	}
 	if updated.Disabled {
 		_ = s.deps.Store.DeleteAllAuthSessions(r.Context(), updated.ID)

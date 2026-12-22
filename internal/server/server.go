@@ -111,7 +111,10 @@ type Server struct {
 	authRateLimit    *ipRateLimiter
 	loginDecoyOnce   sync.Once
 	loginDecoyKey    []byte
-	webhookRateLimit *ipRateLimiter
+	webhookRateLimit   *ipRateLimiter
+	llmProbeRateLimit  *ipRateLimiter
+	fallbackSealerOnce sync.Once
+	fallbackSealer     *secrets.Sealer
 	podSSH           *podSSHManager
 	preview          *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
 	previewCDP       *previewCDPManager // Pod-local headless Chromium CDP preview manager
@@ -139,7 +142,8 @@ func New(deps Deps) *Server {
 		pushRateLimit:    newIPRateLimiter(5, 15*time.Minute),
 		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
 		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
-		webhookRateLimit: newIPRateLimiter(120, time.Minute),
+		webhookRateLimit:  newIPRateLimiter(120, time.Minute),
+		llmProbeRateLimit: newIPRateLimiter(20, time.Minute),
 		podSSH:           newPodSSHManager(),
 		fidoChals:        map[string]*fidoChallenge{},
 	}
@@ -235,6 +239,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/admin/invites", s.withAdmin(s.handleAdminCreateInvite))
 	authed.HandleFunc("DELETE /api/admin/invites/{id}", s.withAdmin(s.handleAdminDeleteInvite))
 
+	s.registerAccountLLMRoutes(authed)
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
 	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)
 	authed.HandleFunc("POST /api/account/image-settings/models", s.handleListAccountImageModels)
@@ -435,23 +440,29 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_, _, imageModel, imageGenEnabled := s.resolveUserImageSettings(r.Context(), user)
+	defLLMModelID, defLLMModelName, llmModelCount, llmReady := s.accountLLMSummary(r.Context(), u.ID)
 	resp := model.MeResponse{
-		User:                   user,
-		Username:               u.Username,
-		DisplayName:            u.DisplayName,
-		Email:                  u.Email,
-		Role:                   u.Role,
-		MaxPods:                s.effectiveUserMaxPods(u),
-		MaxRunningPods:         firstPosInt(u.MaxRunningPods, s.deps.Cfg.DefaultUserMaxRunningPods),
-		MaxTotalCPUs:           firstPosFloat(u.MaxTotalCPUs, s.deps.Cfg.DefaultUserMaxCPUs),
-		MaxTotalMemoryMB:       firstPosInt64(u.MaxTotalMemoryMB, s.deps.Cfg.DefaultUserMaxMemoryMB),
-		AuthMode:               s.deps.Cfg.EffectiveAuthMode(),
-		SearXNGEnabled:         s.deps.SearXNGEnabled,
-		STTEnabled:             sttEnabled,
-		TTSEnabled:             ttsEnabled,
-		DefaultModel:           s.deps.Cfg.LLMDefaultModel,
-		VisionModel:            s.deps.Cfg.LLMVisionModel,
-		LLMBaseURL:             s.deps.Cfg.LLMBaseURL,
+		User:                     user,
+		Username:                 u.Username,
+		DisplayName:              u.DisplayName,
+		Email:                    u.Email,
+		Role:                     u.Role,
+		MaxPods:                  s.effectiveUserMaxPods(u),
+		MaxRunningPods:           firstPosInt(u.MaxRunningPods, s.deps.Cfg.DefaultUserMaxRunningPods),
+		MaxTotalCPUs:             firstPosFloat(u.MaxTotalCPUs, s.deps.Cfg.DefaultUserMaxCPUs),
+		MaxTotalMemoryMB:         firstPosInt64(u.MaxTotalMemoryMB, s.deps.Cfg.DefaultUserMaxMemoryMB),
+		AuthMode:                 s.deps.Cfg.EffectiveAuthMode(),
+		SearXNGEnabled:           s.deps.SearXNGEnabled,
+		STTEnabled:               sttEnabled,
+		TTSEnabled:               ttsEnabled,
+		DefaultModel:             s.deps.Cfg.LLMDefaultModel,
+		VisionModel:              s.deps.Cfg.LLMVisionModel,
+		LLMBaseURL:               s.deps.Cfg.LLMBaseURL,
+		DefaultLLMModelID:        defLLMModelID,
+		DefaultLLMModelName:      defLLMModelName,
+		LLMModelCount:            llmModelCount,
+		LLMReady:                 llmReady,
+		AllowPrivateLLMEndpoints: u.IsAdmin() || u.AllowPrivateLLMEndpoints,
 		MaxBotHops:             s.deps.Cfg.MaxBotHops,
 		DefaultPodCPUs:         s.deps.Cfg.DefaultPodCPUs,
 		DefaultPodMemoryMB:     s.deps.Cfg.DefaultPodMemoryMB,
@@ -2281,10 +2292,28 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.DisplayName) == "" {
 		req.DisplayName = req.Name
 	}
+	req.LLMModelID = strings.TrimSpace(req.LLMModelID)
+	req.VisionLLMModelID = strings.TrimSpace(req.VisionLLMModelID)
+	botOwnerID := strings.TrimSpace(pod.OwnerUserID)
+	if botOwnerID == "" {
+		botOwnerID = strings.TrimSpace(pod.CreatedBy)
+	}
+	if req.LLMModelID != "" && s.deps.Store != nil {
+		if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, req.LLMModelID); merr != nil {
+			writeError(w, http.StatusBadRequest, "selected llm_model_id is not accessible to this account")
+			return
+		}
+	}
+	if req.VisionLLMModelID != "" && s.deps.Store != nil {
+		if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, req.VisionLLMModelID); merr != nil {
+			writeError(w, http.StatusBadRequest, "selected vision_llm_model_id is not accessible to this account")
+			return
+		}
+	}
 	if strings.TrimSpace(req.Model) == "" {
 		req.Model = s.deps.Cfg.LLMDefaultModel
 	}
-	if req.ContextWindow <= 0 {
+	if req.ContextWindow <= 0 && req.LLMModelID == "" {
 		req.ContextWindow = s.deps.Cfg.DefaultContextTokens
 	}
 	if strings.TrimSpace(req.DefaultCwd) == "" {
@@ -2337,13 +2366,16 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 // field can be distinguished from an explicit zero value.
 type botMutationRequest struct {
 	model.Bot
-	EnvPtr            *map[string]string `json:"env"`
-	TTSEnabledPtr     *bool              `json:"tts_enabled"`
-	TTSVoicePtr       *string            `json:"tts_voice"`
-	TTSStylePtr       *string            `json:"tts_style"`
-	TTSStylePromptPtr *string            `json:"tts_style_prompt"`
-	AvatarHeadPtr     *string            `json:"avatar_head"`
-	AvatarConfigPtr   *string            `json:"avatar_config"`
+	EnvPtr              *map[string]string `json:"env"`
+	LLMModelIDPtr       *string            `json:"llm_model_id"`
+	VisionLLMModelIDPtr *string            `json:"vision_llm_model_id"`
+	ContextWindowPtr    *int               `json:"context_window"`
+	TTSEnabledPtr       *bool              `json:"tts_enabled"`
+	TTSVoicePtr         *string            `json:"tts_voice"`
+	TTSStylePtr         *string            `json:"tts_style"`
+	TTSStylePromptPtr   *string            `json:"tts_style_prompt"`
+	AvatarHeadPtr       *string            `json:"avatar_head"`
+	AvatarConfigPtr     *string            `json:"avatar_config"`
 	TemperaturePtr      *float64           `json:"temperature"`
 	ArchivedPtr         *bool              `json:"archived"`
 	DisableAutoTasksPtr *bool              `json:"disable_auto_tasks"`
@@ -2377,7 +2409,42 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		req.Model = existing.Model
 	}
 	req.VisionModel = strings.TrimSpace(req.VisionModel)
-	if req.ContextWindow <= 0 {
+	req.LLMModelID = existing.LLMModelID
+	req.VisionLLMModelID = existing.VisionLLMModelID
+	var botOwnerID string
+	if pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID); perr == nil {
+		botOwnerID = strings.TrimSpace(pod.OwnerUserID)
+		if botOwnerID == "" {
+			botOwnerID = strings.TrimSpace(pod.CreatedBy)
+		}
+	}
+	if body.LLMModelIDPtr != nil {
+		nextID := strings.TrimSpace(*body.LLMModelIDPtr)
+		if nextID != "" && nextID != existing.LLMModelID {
+			if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, nextID); merr != nil {
+				writeError(w, http.StatusBadRequest, "selected llm_model_id is not accessible to this account")
+				return
+			}
+		}
+		req.LLMModelID = nextID
+	}
+	if body.VisionLLMModelIDPtr != nil {
+		nextID := strings.TrimSpace(*body.VisionLLMModelIDPtr)
+		if nextID != "" && nextID != existing.VisionLLMModelID {
+			if _, merr := s.deps.Store.GetAccessibleLLMModel(r.Context(), botOwnerID, nextID); merr != nil {
+				writeError(w, http.StatusBadRequest, "selected vision_llm_model_id is not accessible to this account")
+				return
+			}
+		}
+		req.VisionLLMModelID = nextID
+	}
+	if body.ContextWindowPtr != nil {
+		if *body.ContextWindowPtr < 0 {
+			writeError(w, http.StatusBadRequest, "context_window must be >= 0")
+			return
+		}
+		req.ContextWindow = *body.ContextWindowPtr
+	} else if req.ContextWindow <= 0 {
 		req.ContextWindow = existing.ContextWindow
 	}
 	if strings.TrimSpace(req.DefaultCwd) == "" {
