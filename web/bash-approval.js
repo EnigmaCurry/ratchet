@@ -20,12 +20,12 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "rm *--force*", comment: "Ask before force delete (--force)" },
   { action: "ask", pattern: "find * -delete*", comment: "Ask before find -delete" },
   { action: "ask", pattern: "git push *--force*", comment: "Ask before git force push" },
-  { action: "ask", pattern: "git push -f*", comment: "Ask before git force push (-f)" },
-  { action: "ask", pattern: "git push * -f", comment: "Ask before git force push (-f)" },
-  { action: "ask", pattern: "git push * -f *", comment: "Ask before git force push (-f)" },
+  { action: "ask", pattern: "git push -*f*", comment: "Ask before git force push (-f / -uf / -vf)" },
+  { action: "ask", pattern: "git push * -*f*", comment: "Ask before git force push (trailing -f / -uf)" },
   { action: "ask", pattern: "git push * +*", comment: "Ask before git force-push (+refspec)" },
   { action: "ask", pattern: "git -c*", comment: "Ask before git -c inline config override" },
   { action: "ask", pattern: "git --config-env*", comment: "Ask before git --config-env override" },
+  { action: "ask", pattern: "git --exec-path*", comment: "Ask before git --exec-path override" },
   { action: "ask", pattern: "tar *--checkpoint-action*", comment: "Ask before tar --checkpoint-action" },
   { action: "ask", pattern: "tar *--to-command*", comment: "Ask before tar --to-command" },
   { action: "ask", pattern: "ssh *-o*ProxyCommand*", comment: "Ask before ssh ProxyCommand" },
@@ -254,13 +254,13 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated per simple command. Shell variables, brace expansions, and command substitutions in arguments act as wildcards: an Allow rule never matches a dynamic command, while an Ask rule matches if any expansion could match it. On human-started turns unmatched commands run; on timer, webhook, and bot turns unmatched commands ask.",
+        note: "Ordered glob rules (first match wins) evaluated using a small positive whitelist for shells, sed, wrappers, and CLI global flags — anything outside that whitelist (including awk, sed -i, env with options, arithmetic sinks, and write-then-run scripts) asks. Shell variables, brace expansions, and command substitutions in arguments act as wildcards: an Allow rule never matches a dynamic command, while an Ask rule matches if any expansion could match it. On human-started turns unmatched commands run; on timer, webhook, and bot turns unmatched commands ask.",
       };
     case "all":
       return {
         status: "All commands",
         pillClass: "pill danger",
-        note: "Strongest boundary: every bash, monitor, and pod_services (start/reload/restart) call suspends for Pod-owner approval before running, with pod_services cards showing and hash-binding /workspace/etc/services.toml. Allow rules are ignored in this mode.",
+        note: "Strongest boundary: every bash, monitor, and pod_services (start/reload/restart) call suspends for Pod-owner approval, showing the service command and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode.",
       };
     default:
       return {
@@ -599,7 +599,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode is a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it. Across separate tool calls, a bot in <code>Rules</code> mode can still run unlisted programs (such as build tools or an interpreter given a script written earlier) or edit <code>/workspace/etc/services.toml</code> and call <code>pod_services</code>. <code>All commands</code> is the boundary (also gates <code>pod_services</code> start/reload/restart against the hashed <code>services.toml</code>). Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode uses a small positive whitelist as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it. Across separate tool calls, a bot in <code>Rules</code> mode can still run unlisted programs (such as build tools or an interpreter given a script written earlier) or edit <code>/workspace/etc/services.toml</code> and call <code>pod_services</code>. <code>All commands</code> is the boundary (also gates <code>pod_services</code> start/reload/restart using the verified config directly, showing command and <code>env</code>). Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

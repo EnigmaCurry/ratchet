@@ -189,9 +189,12 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   assert.match(exactOnlyHTML, /exact-match pattern only/i);
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -*r*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "find * -delete*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push -*f*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * -*f*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * +*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git -c*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git --config-env*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git --exec-path*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--checkpoint-action*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--to-command*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "ssh *-o*ProxyCommand*"));
@@ -209,6 +212,7 @@ test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter pr
   );
   assert.match(openHTML, /pod-ba-load-preset/);
   assert.match(openHTML, /pod-ba-test/);
+  assert.match(openHTML, /positive whitelist/i);
   assert.match(openHTML, /guardrail against mistakes and known shapes/i);
   assert.match(openHTML, /Allow rule never matches a dynamic command/i);
   assert.equal(formatApprovalExpiry("", 0), "Never expires");
