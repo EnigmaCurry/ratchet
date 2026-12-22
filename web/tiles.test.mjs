@@ -1808,3 +1808,36 @@ test("arrangeTileTree grid stays wide for mixed chat+tool workspaces whenever an
     }
   }
 });
+
+test("chatTileAutoPlacement prefers beside when wide and falls back to below to avoid squeezing chats", () => {
+  // 1. Wide 1280x900 with single chat (shell=992px): right gives 493px >= 380px.
+  const oneChat = leaf("c1", "b1", { podId: "p1" });
+  const p1 = T.chatTileAutoPlacement(oneChat, "c1", "t1", "p1", 1280, true, 900);
+  assert.deepEqual(p1, { anchorId: "c1", zone: "right" });
+
+  // 2. Wide 1280x900 with 2 side-by-side chats (493px each): right on c1 would
+  // squeeze to 243px (<380), whereas bottom gives 493x421 (>=380x200).
+  const twoChats = split("s1", "horizontal", 0.5, leaf("c1", "b1", { podId: "p1" }), leaf("c2", "t1", { podId: "p1" }));
+  const p2 = T.chatTileAutoPlacement(twoChats, "c1", "t2", "p1", 1280, true, 900);
+  assert.deepEqual(p2, { anchorId: "c1", zone: "bottom" });
+
+  // 3. 1020x800 (shell=732px) with chat (60% = 436px) + terminal (40% = 290px):
+  // right on c1 would tuck the terminal, while bottom keeps wide (436x371 chats + 290px terminal).
+  const chatAndTerm = split("s1", "horizontal", 0.6, leaf("c1", "b1", { podId: "p1" }), term("tm1", "p1"));
+  const p3 = T.chatTileAutoPlacement(chatAndTerm, "c1", "t1", "p1", 1020, true, 800);
+  assert.deepEqual(p3, { anchorId: "c1", zone: "bottom" });
+  const res3 = T.applyTileDrop(chatAndTerm, "c1", p3.anchorId, p3.zone, "t1", "p1");
+  assert.equal(T.tileLayoutMode(res3.root, 1020, true, 800), "wide");
+
+  // 4. 1020x800 (shell=732px) already tucked with 2 side-by-side chats (363px each) + terminal:
+  // right on c1 would squeeze to 179px; bottom keeps 363x371 instead of squeezing!
+  const tuckedTwo = split(
+    "s0",
+    "horizontal",
+    0.6,
+    split("s1", "horizontal", 0.5, leaf("c1", "b1", { podId: "p1" }), leaf("c2", "t1", { podId: "p1" })),
+    term("tm1", "p1")
+  );
+  const p4 = T.chatTileAutoPlacement(tuckedTwo, "c1", "t2", "p1", 1020, true, 800);
+  assert.deepEqual(p4, { anchorId: "c1", zone: "bottom" });
+});

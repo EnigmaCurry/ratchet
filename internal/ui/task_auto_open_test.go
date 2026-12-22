@@ -64,6 +64,8 @@ const mountedTiles = new Map();
 
 let activeTileWorkspaceId = "ws1";
 let otherWorkspaces = [];
+let maximizedLeaf = null;
+let shownToolLeaf = null;
 
 const sb = {
   console,
@@ -81,6 +83,8 @@ const sb = {
     mountedBotId: "b1",
   },
   get activeTileWorkspaceId() { return activeTileWorkspaceId; },
+  maximizedTileLeaf: () => maximizedLeaf,
+  isAnyTileMaximized: () => Boolean(maximizedLeaf),
   currentTileWorkspaces: () => ({
     v: 1,
     workspaces: [
@@ -117,7 +121,7 @@ const sb = {
   renderHeader: () => calls.push(["renderHeader"]),
   refreshOpenPodBotsPane: () => {},
   sendPresence: () => calls.push(["sendPresence"]),
-  narrowShownToolLeaf: () => null,
+  narrowShownToolLeaf: () => shownToolLeaf,
   getTileElById: (id) => mountedTiles.get(id) || null,
   findTileElForBot: (botId) => {
     const l = sb.findTileLeafByBotId(sb.state.tileRoot, botId);
@@ -311,6 +315,90 @@ assert.deepEqual(chatIds(), ["b1", "t-open-1"], "narrow single-tile layout must 
 assert.equal(sb.state.focusedTileId, "leaf-b1");
 assert.equal(sb.state.selectedBotId, "b1");
 
+// 7b. Maximized tile: do NOT auto-open (no home layout mutation, no render),
+// even when the parent tile itself is the maximized tile.
+sb.state.tileCollapsed = false;
+sb.state.tileMode = "wide";
+maximizedLeaf = sb.findTileLeafByBotId(sb.state.tileRoot, "b1");
+const rootBeforeMax = JSON.stringify(sb.state.tileRoot);
+calls.length = 0;
+sb.handleBotCreated({
+  type: "bot_created",
+  pod_id: "p1",
+  bot_id: "t-while-max",
+  payload: {
+    id: "t-while-max",
+    pod_id: "p1",
+    kind: "task",
+    parent_bot_id: "b1",
+    task_seq: 6,
+    task_title: "While maximized",
+    task_origin: "bot",
+    task_mode: "open_ended",
+    task_status: "open",
+  },
+});
+assert.equal(JSON.stringify(sb.state.tileRoot), rootBeforeMax, "maximized state must not mutate home layout");
+assert.ok(!calls.some((c) => c[0] === "renderMain"), "maximized state must not trigger renderMain");
+assert.ok(sb.findBot("t-while-max"), "task still upserted for sidebar");
+maximizedLeaf = null;
+
+// 7c. Tucked mode while user is viewing a picked tool tile (parent hidden):
+// must NOT auto-open behind the tool tile.
+sb.state.tileCollapsed = true;
+sb.state.tileMode = "tucked";
+shownToolLeaf = { type: "leaf", id: "leaf-term", kind: "terminal", podId: "p1" };
+const rootBeforeToolCover = JSON.stringify(sb.state.tileRoot);
+calls.length = 0;
+sb.handleBotCreated({
+  type: "bot_created",
+  pod_id: "p1",
+  bot_id: "t-tool-cover",
+  payload: {
+    id: "t-tool-cover",
+    pod_id: "p1",
+    kind: "task",
+    parent_bot_id: "b1",
+    task_seq: 7,
+    task_title: "Under tool cover",
+    task_origin: "bot",
+    task_mode: "open_ended",
+    task_status: "open",
+  },
+});
+assert.equal(JSON.stringify(sb.state.tileRoot), rootBeforeToolCover, "hidden parent behind picked tool tile must not auto-open");
+shownToolLeaf = null;
+
+// 7d. Width floor: in a 1020x800 viewport with 2 chats already side by side
+// (363px each), auto-opening a 3rd chat under b1 splits vertically ("bottom")
+// rather than squeezing b1 to 179px.
+sb.state.tileCollapsed = false;
+sb.state.tileMode = "wide";
+sb.window = { innerWidth: 1020, innerHeight: 800 };
+sb.sidebarCollapsed = () => false;
+calls.length = 0;
+sb.handleBotCreated({
+  type: "bot_created",
+  pod_id: "p1",
+  bot_id: "t-floor-check",
+  payload: {
+    id: "t-floor-check",
+    pod_id: "p1",
+    kind: "task",
+    parent_bot_id: "b1",
+    task_seq: 8,
+    task_title: "Floor check",
+    task_origin: "bot",
+    task_mode: "open_ended",
+    task_status: "open",
+  },
+});
+assert.equal(sb.state.tileRoot.a.type, "split", "parent side should split");
+assert.equal(sb.state.tileRoot.a.dir, "vertical", "must split vertically (bottom) to avoid 179px horizontal squeeze");
+assert.equal(sb.state.tileRoot.a.a.botId, "b1");
+assert.equal(sb.state.tileRoot.a.b.botId, "t-floor-check");
+delete sb.window;
+
 // 8. Tile header mode pill & bot_updated leaving a manually opened one-off tile open.
 sb.state.tileCollapsed = false;
 sb.state.tileMode = "wide";
@@ -381,6 +469,7 @@ func TestBotDisableAutoTasksToggleVM(t *testing.T) {
 
 	code := strings.Join([]string{
 		slice("function collectBot(form)", "// Streams a raw"),
+		slice("function collectBotBody(form)", "// Called before the modal's contents"),
 		slice("function handleBotUpdated(ev)", "function handleBotDeleted(ev)"),
 	}, "\n")
 
@@ -393,8 +482,14 @@ class FakeFormData {
   constructor(form) { this.form = form; }
   get(k) { return this.form._vals[k] ?? ""; }
 }
+const promptFetches = [];
+const builtinEl = { value: "initial", isConnected: true };
 const sb = {
   console,
+  setTimeout,
+  clearTimeout,
+  document: { querySelector: () => null },
+  $$: () => [],
   FormData: FakeFormData,
   state: { userMenuOpen: false },
   normalizeAvatarHead: (h) => h || "ratchet",
@@ -415,25 +510,66 @@ const sb = {
   deselectArchivedOrRemovedBot: () => {},
   deselectChildTaskIfParentArchived: () => {},
   refreshOpenPodBotsPane: () => {},
+  toast: () => {},
+  api: async (url, opts) => {
+    if (url.includes("/builtin-system-prompt")) {
+      promptFetches.push(url);
+      return { builtin_prompt: bot1.disable_auto_tasks ? "core only" : "core + ## Working Through Tasks" };
+    }
+    if (opts && opts.method === "PUT") {
+      // Simulate real Go server: bot_updated SSE lands BEFORE the HTTP 200 resolves!
+      sb.handleBotUpdated({ type: "bot_updated", bot_id: "b1", payload: { id: "b1", disable_auto_tasks: opts.body.disable_auto_tasks } });
+      return { id: "b1", disable_auto_tasks: opts.body.disable_auto_tasks };
+    }
+    return {};
+  },
 };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 
-const makeForm = (checked) => ({
+let cbState = true;
+const form = {
   dataset: { podId: "p1", botId: "b1" },
   _vals: { name: "coder", display_name: "Coder", avatar_head: "ratchet", temperature: "0.7", context_window: "262144" },
-  querySelector: (sel) => (sel === 'input[name="auto_tasks"]' ? { checked } : null),
-});
+  addEventListener: () => {},
+  querySelector: (sel) => {
+    if (sel === 'input[name="auto_tasks"]') return { checked: cbState };
+    if (sel === "#bot-builtin-system-prompt") return builtinEl;
+    return null;
+  },
+};
 
-assert.equal(sb.collectBot(makeForm(true)).disable_auto_tasks, false, "checked toggle means disable_auto_tasks=false");
-assert.equal(sb.collectBot(makeForm(false)).disable_auto_tasks, true, "unchecked toggle means disable_auto_tasks=true");
+assert.equal(sb.collectBot(form).disable_auto_tasks, false, "checked toggle means disable_auto_tasks=false");
+cbState = false;
+assert.equal(sb.collectBot(form).disable_auto_tasks, true, "unchecked toggle means disable_auto_tasks=true");
 
 sb.handleBotUpdated({ type: "bot_updated", bot_id: "b1", payload: { id: "b1", disable_auto_tasks: true } });
 assert.equal(bot1.disable_auto_tasks, true, "handleBotUpdated propagates disable_auto_tasks=true");
 sb.handleBotUpdated({ type: "bot_updated", bot_id: "b1", payload: { id: "b1", disable_auto_tasks: false } });
 assert.equal(bot1.disable_auto_tasks, false, "handleBotUpdated propagates disable_auto_tasks=false");
 
-console.log("ok");
+// Defect 2: runBotAutosave must still refresh #bot-builtin-system-prompt when
+// bot_updated SSE arrives BEFORE PUT resolves.
+(async () => {
+  cbState = true;
+  sb.wireBotAutosave(form);
+  const st = vm.runInContext("botAutosave", sb);
+  promptFetches.length = 0;
+  cbState = false;
+  await sb.runBotAutosave(st);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(promptFetches.length, 1, "must refetch builtin prompt despite SSE-before-HTTP race");
+  assert.equal(builtinEl.value, "core only");
+
+  // Re-enabling also refreshes builtin prompt.
+  cbState = true;
+  await sb.runBotAutosave(st);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(promptFetches.length, 2, "must refetch builtin prompt when re-enabling");
+  assert.equal(builtinEl.value, "core + ## Working Through Tasks");
+
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(os.Environ(), "SEC_CODE="+code)

@@ -557,6 +557,78 @@ export function toolTilePlacement(root, anchorId, item, viewportWidth, leftSideb
   }
 }
 
+// Where an auto-opened chat tile (a bot-started open-ended task) lands relative
+// to its parent `anchorId`: prefers beside (`"right"`) when that keeps a usable
+// wide layout with every chat above the app's width/height floors
+// (`MIN_CHAT_TILE_BESIDE_TOOLS_PX`, `MIN_CHAT_TILE_HEIGHT_PX`), else below
+// (`"bottom"`) or the best available zone so chats are never squeezed narrower
+// than the floor when an alternative zone exists. Never mutates `root` or
+// `tileNodeSeq`.
+export function chatTileAutoPlacement(root, anchorId, botId, podId, viewportWidth, leftSidebarOpen, viewportHeight) {
+  const anchor = root ? findTileLeafById(root, anchorId) : null;
+  if (!anchor) return { anchorId: anchorId || "", zone: "right" };
+  const vw = Number(viewportWidth) || 0;
+  if (vw <= 0) return { anchorId: anchor.id, zone: "right" };
+  const vh = Number(viewportHeight);
+  const hasHeight = Number.isFinite(vh) && vh > 0;
+  const shell = workspaceShellPx(vw, leftSidebarOpen);
+  const gridH = hasHeight ? workspaceGridHeightPx(vh) : 0;
+  const startMode = tileLayoutMode(root, vw, leftSidebarOpen, hasHeight ? vh : 0);
+  const startWide = startMode === "wide";
+  const first = { anchorId: anchor.id, zone: "right" };
+  const candidates = [first, { anchorId: anchor.id, zone: "bottom" }];
+  const startTree = startMode === "tucked" ? chatOnlyTileTree(root) : root;
+  const others = collectChatTileLeaves(root)
+    .filter((l) => l.id !== anchor.id)
+    .map((l) => ({ id: l.id, box: tileLeafBoxPx(startTree, l.id, shell, gridH) }))
+    .filter((x) => x.box)
+    .sort((x, y) => y.box.width * y.box.height - x.box.width * x.box.height);
+  for (const o of others) {
+    candidates.push({ anchorId: o.id, zone: "right" }, { anchorId: o.id, zone: "bottom" });
+  }
+  const savedSeq = tileNodeSeq;
+  try {
+    const evaluated = [];
+    for (const p of candidates) {
+      const res = applyTileDrop(root, "", p.anchorId, p.zone, botId, podId);
+      if (!res.changed) continue;
+      const mode = tileLayoutMode(res.root, vw, leftSidebarOpen, hasHeight ? vh : 0);
+      if (mode === "narrow") continue;
+      const displayTree = mode === "tucked" ? chatOnlyTileTree(res.root) : res.root;
+      const chats = collectChatTileLeaves(displayTree);
+      let minW = Infinity;
+      let minH = Infinity;
+      for (const c of chats) {
+        const box = tileLeafBoxPx(displayTree, c.id, shell, gridH);
+        if (!box) continue;
+        if (box.width < minW) minW = box.width;
+        if (box.height < minH) minH = box.height;
+      }
+      const fitsW = minW >= MIN_CHAT_TILE_BESIDE_TOOLS_PX - 0.5;
+      const fitsH = !hasHeight || minH >= MIN_CHAT_TILE_HEIGHT_PX - 0.5;
+      const fitsFloors = fitsW && fitsH;
+      const score = hasHeight
+        ? Math.min(minW / MIN_CHAT_TILE_BESIDE_TOOLS_PX, minH / MIN_CHAT_TILE_HEIGHT_PX)
+        : minW / MIN_CHAT_TILE_BESIDE_TOOLS_PX;
+      evaluated.push({ p, mode, fitsFloors, score });
+    }
+    if (!evaluated.length) return first;
+    if (startWide) {
+      const wideFit = evaluated.find((e) => e.mode === "wide" && e.fitsFloors);
+      if (wideFit) return wideFit.p;
+    }
+    const floorFit = evaluated.find((e) => e.fitsFloors);
+    if (floorFit) return floorFit.p;
+    let best = evaluated[0];
+    for (let i = 1; i < evaluated.length; i++) {
+      if (evaluated[i].score > best.score + 1e-6) best = evaluated[i];
+    }
+    return best.p;
+  } finally {
+    tileNodeSeq = savedSeq;
+  }
+}
+
 // A terminal tile's tmux view id: the tile id itself when it is a valid view id
 // ([A-Za-z0-9_-], 1 to 40), otherwise a cleaned, shortened copy. The terminal
 // migrated from the old right sidebar has the id "sidebar", so it keeps the

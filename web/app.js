@@ -41,6 +41,7 @@ import {
   restoreViewTiles,
   restoreViewsPlacement,
   toolTilePlacement,
+  chatTileAutoPlacement,
   TILE_GRID_CHROME_PX,
   filesTilePreviewPath,
   nextFilesTilePreview,
@@ -19133,18 +19134,30 @@ function openBotModal(existing, podId, opts = {}) {
     onMount: async (root) => {
       const builtinEl = root.querySelector("#bot-builtin-system-prompt");
       if (builtinEl && podId) {
-        const qs = b.id ? `?bot_id=${encodeURIComponent(b.id)}` : "";
-        api(`/api/pods/${encodeURIComponent(podId)}/builtin-system-prompt${qs}`)
-          .then((res) => {
-            if (builtinEl.isConnected && res && typeof res.builtin_prompt === "string") {
-              builtinEl.value = res.builtin_prompt;
-            }
-          })
-          .catch((err) => {
-            if (builtinEl.isConnected) {
-              builtinEl.value = `(Could not load built-in system prompt: ${err.message || err})`;
-            }
-          });
+        const loadBuiltinPrompt = () => {
+          const cb = root.querySelector("#bot-auto-tasks-check");
+          const qs = b.id
+            ? `?bot_id=${encodeURIComponent(b.id)}`
+            : cb
+              ? `?disable_auto_tasks=${cb.checked ? "0" : "1"}`
+              : "";
+          api(`/api/pods/${encodeURIComponent(podId)}/builtin-system-prompt${qs}`)
+            .then((res) => {
+              if (builtinEl.isConnected && res && typeof res.builtin_prompt === "string") {
+                builtinEl.value = res.builtin_prompt;
+              }
+            })
+            .catch((err) => {
+              if (builtinEl.isConnected) {
+                builtinEl.value = `(Could not load built-in system prompt: ${err.message || err})`;
+              }
+            });
+        };
+        loadBuiltinPrompt();
+        if (isNew) {
+          const cb = root.querySelector("#bot-auto-tasks-check");
+          if (cb) cb.addEventListener("change", loadBuiltinPrompt);
+        }
       }
       const form = root.querySelector("form");
       if (form) {
@@ -23447,7 +23460,17 @@ function setBotAutosaveStatus(text, isError) {
 
 function wireBotAutosave(form) {
   if (!form || !form.dataset.botId) return;
-  const st = { form, botId: form.dataset.botId, lastJSON: JSON.stringify(collectBotBody(form)), timer: 0, saving: false, again: false, savedAny: false };
+  const initBody = collectBotBody(form);
+  const st = {
+    form,
+    botId: form.dataset.botId,
+    lastJSON: JSON.stringify(initBody),
+    lastDisableAutoTasks: Boolean(initBody.disable_auto_tasks),
+    timer: 0,
+    saving: false,
+    again: false,
+    savedAny: false,
+  };
   botAutosave = st;
   const schedule = (ms) => {
     clearTimeout(st.timer);
@@ -23483,20 +23506,22 @@ async function runBotAutosave(st) {
   }
   const json = JSON.stringify(body);
   if (json === st.lastJSON) return;
+  const nextDisableAutoTasks = Boolean(body.disable_auto_tasks);
+  const autoTasksChanged = nextDisableAutoTasks !== Boolean(st.lastDisableAutoTasks);
   st.saving = true;
   if (botAutosave === st) setBotAutosaveStatus("Saving…");
   try {
     const updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
     st.lastJSON = json;
+    st.lastDisableAutoTasks = nextDisableAutoTasks;
     st.savedAny = true;
     // The bot_updated event refreshes the visible UI; keep the rest of the
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
-    const prevDisableAutoTasks = bot ? Boolean(bot.disable_auto_tasks) : false;
     if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
     const builtinEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-builtin-system-prompt") : null;
     const podId = (st.form && st.form.dataset && st.form.dataset.podId) || (bot && bot.pod_id) || "";
-    if (builtinEl && builtinEl.isConnected && podId && prevDisableAutoTasks !== Boolean(body.disable_auto_tasks)) {
+    if (builtinEl && builtinEl.isConnected && podId && autoTasksChanged) {
       api(`/api/pods/${encodeURIComponent(podId)}/builtin-system-prompt?bot_id=${encodeURIComponent(st.botId)}`)
         .then((res) => {
           if (builtinEl.isConnected && res && typeof res.builtin_prompt === "string") {
@@ -34619,13 +34644,29 @@ function handleBotState(ev) {
 }
 
 // Opens a chat tile beside its parent when a bot starts an open-ended task and
-// the parent's chat tile is in the current workspace. Never switches
-// workspaces, steals keyboard focus, or navigates away in the narrow single-tile
-// layout. Idempotent across SSE replays and multi-tab localStorage hydration.
+// the parent's chat tile is currently displayed in the active workspace. Never
+// switches workspaces, steals keyboard focus, mutates a maximized tile view, or
+// navigates away in the narrow single-tile layout. Uses chatTileAutoPlacement
+// so new tiles go beside the parent when that fits the width/height floors and
+// below (or the best available zone) when beside would squeeze chats.
+function currentChatTileAutoPlacement(root, anchor, botId, podId) {
+  if (!anchor) return { anchorId: "", zone: "right" };
+  if (typeof chatTileAutoPlacement !== "function" || typeof window === "undefined") {
+    return { anchorId: anchor.id, zone: "right" };
+  }
+  const vw = window.innerWidth || (typeof document !== "undefined" && document.documentElement && document.documentElement.clientWidth) || 0;
+  if (!vw) return { anchorId: anchor.id, zone: "right" };
+  const sidebarOpen = typeof sidebarCollapsed === "function" ? !sidebarCollapsed() : true;
+  const vh = typeof tileLayoutViewportHeight === "function" ? tileLayoutViewportHeight(vw) : (window.innerHeight || 0);
+  return chatTileAutoPlacement(root, anchor.id, botId, podId, vw, sidebarOpen, vh);
+}
+
 function autoOpenTaskTileBesideParent(record, botId, podId) {
   if (!record || !isTaskBot(record)) return false;
   if (record.task_origin !== "bot" || record.task_mode !== "open_ended") return false;
   if (record.task_status === "closed") return false;
+  if (typeof isAnyTileMaximized === "function" && isAnyTileMaximized()) return false;
+  if (state.tileCollapsed && state.tileMode !== "tucked") return false;
   if (findTileLeafByBotId(state.tileRoot, botId)) return false;
   if (
     typeof currentTileWorkspaces === "function" &&
@@ -34636,9 +34677,9 @@ function autoOpenTaskTileBesideParent(record, botId, podId) {
   }
   const parentId = record.parent_bot_id || "";
   const parentLeaf = parentId ? findTileLeafByBotId(state.tileRoot, parentId) : null;
-  if (!parentLeaf) return false;
-  if (state.tileCollapsed && state.tileMode !== "tucked") return false;
-  const res = applyTileDrop(state.tileRoot, state.focusedTileId, parentLeaf.id, "right", botId, podId);
+  if (!parentLeaf || !isBotVisibleInTiles(parentId)) return false;
+  const at = currentChatTileAutoPlacement(state.tileRoot, parentLeaf, botId, podId);
+  const res = applyTileDrop(state.tileRoot, state.focusedTileId, at.anchorId, at.zone, botId, podId);
   if (!res.changed) return false;
   state.tileRoot = res.root;
   persistTileLayout();
