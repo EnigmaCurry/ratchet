@@ -4520,7 +4520,12 @@ function closeContextMenu() {
   window.removeEventListener("resize", contextMenuScroll);
   if (trigger && trigger.classList) trigger.classList.remove("is-open");
   if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "false");
-  if (returnFocus && returnFocus.isConnected !== false && typeof returnFocus.focus === "function") {
+  if (
+    returnFocus &&
+    !(typeof isModalOpen === "function" && isModalOpen()) &&
+    returnFocus.isConnected !== false &&
+    typeof returnFocus.focus === "function"
+  ) {
     try {
       returnFocus.focus({ preventScroll: true });
     } catch {
@@ -4915,9 +4920,20 @@ function openReopenTaskConfirmModal(taskId, reason, opts = {}) {
       <p class="small muted" style="margin:10px 0 0">${esc(bodyNote)}</p>
       <div id="task-reopen-confirm-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
     </form>`, {
+    returnFocusTo: opts.returnFocusTo || null,
     footerHTML: `
       <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
       <button type="submit" form="task-reopen-confirm-form" class="btn primary">${esc(confirmLabel)}</button>`,
+    onMount: (root) => {
+      // Focus Cancel by default (the safe choice) synchronously so focus never stays
+      // on a background composer textarea (Escape closes once; Enter cannot double-submit).
+      const cancelBtn = root.querySelector('.modal-foot [data-action="close-modal"]');
+      const fallbackBtn = root.querySelector('button[form="task-reopen-confirm-form"]');
+      const target = cancelBtn || fallbackBtn;
+      if (target && typeof target.focus === "function") {
+        target.focus({ preventScroll: true });
+      }
+    },
   });
   pendingReopenConfirmAction = typeof opts.onConfirm === "function" ? opts.onConfirm : null;
 }
@@ -5074,7 +5090,7 @@ function openTaskOptionsModal(botId) {
         });
       }
       const inp = root.querySelector('textarea[name="prompt"]');
-      if (inp) setTimeout(() => inp.focus(), 0);
+      if (inp && typeof inp.focus === "function") inp.focus({ preventScroll: true });
     },
   });
 }
@@ -15502,6 +15518,7 @@ function wireComposer(bot, tileElArg = null) {
   const sendBtn = composer.querySelector(".composer-send-btn");
   if (ta) {
     ta.addEventListener("keydown", (e) => {
+      if (typeof isModalOpen === "function" && isModalOpen()) return;
       if (handleSlashAutocompleteKeydown(e, ta, bot.id, tileEl)) return;
       if (e.key === "Escape" && voice.state !== "recording") {
         e.preventDefault();
@@ -16069,120 +16086,129 @@ async function postMessage(botId, content, opts = {}) {
   }
 }
 
+const composerSubmitInFlight = new Set();
+
 async function submitComposer(tileElArg = null, opts = {}) {
   const tileEl = resolveTileEl(tileElArg);
   const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
   const pod = (bot && findPodForBot(bot.id)) || (tileEl && podForTileEl(tileEl)) || selectedPod();
   if (!bot) return;
-  const ta = (tileEl && tileEl.querySelector(".composer-input")) || findComposerInputForBot(bot.id);
-  if (!ta) return;
-  const wasFocused = document.activeElement === ta;
-  const rawText = ta.value;
-  const atts = getAttachments(bot.id);
-
-  if (!rawText.trim() && !atts.length) return;
-  if (atts.some((a) => a && a.uploading)) {
-    toast("Please wait for file upload to finish…");
-    return;
-  }
-  if (state.me && state.me.llm_ready === false) {
-    toast("Set up a default AI model before chatting with bots", "warn");
-    void openLLMOnboardingModal();
-    return;
-  }
-  if (pod && isPodLocked(pod)) {
-    openUnlockPodModal(pod.id, () => submitComposer(tileEl));
-    return;
-  }
-
-  let text = rawText;
-  const slash = parseSlashCommand(rawText);
-  if (slash && typeof slash.cmd.run === "function") {
-    const res = await slash.cmd.run(slash.args, { bot, pod, ta, rawText, tileEl });
-    if (!res || res.handled) return;
-    if (res.text != null) text = res.text;
-  }
-
-  const imageAtts = atts.filter((a) => !a || a.kind !== "file");
-  const fileAtts = atts.filter((a) => a && a.kind === "file");
-
-  let caption = text.trim();
-  if (!caption && imageAtts.length && !fileAtts.length) caption = "Attached sketch";
-  if (!caption && !atts.length) return;
-
-  const blocks = [];
-  if (caption) blocks.push(caption);
-  if (fileAtts.length) {
-    blocks.push(
-      fileAtts
-        .map((f) => `Attached file: [${f.name}](${f.path}) (\`${f.path}\`, ${fmtBytes(f.size || 0)})`)
-        .join("\n")
-    );
-  }
-  for (const a of imageAtts) blocks.push(`![sketch](${a.url})`);
-  const content = blocks.join("\n\n");
-
-  ta.value = "";
-  hideSlashAutocomplete(tileEl);
-  autosize(ta);
-  state.composerDrafts.delete(bot.id);
-  persistComposerDrafts();
-  state.pendingAttachments.set(bot.id, []);
-  updateComposerAttachments(bot);
-  markBotRead(bot.id);
-  unlockTtsAudioContext();
-
-  const prevBotState = state.botStates.get(bot.id);
-  state.botStates.set(bot.id, {
-    state: "thinking",
-    current_activity: "",
-    seq: prevBotState ? prevBotState.seq || 0 : 0,
-    optimistic: true,
-  });
-  renderSidebar();
-  clearTurnJumpPending(tileEl);
-  cancelOpenBottomPin(tileEl);
-  updateThreadHead(bot);
-  updateThreadBanner(bot, pod, tileEl);
-  updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
-
+  if (composerSubmitInFlight.has(bot.id)) return;
+  composerSubmitInFlight.add(bot.id);
   try {
-    const confirmCross = Boolean(opts && opts.confirmCrossEndpoint);
-    await postMessage(bot.id, content, {
-      confirm_cross_endpoint: confirmCross,
-      suppressConfirmToast: !confirmCross,
-      suppressErrorToast: Boolean(opts && opts.throwOnError),
+    const ta = (tileEl && tileEl.querySelector(".composer-input")) || findComposerInputForBot(bot.id);
+    if (!ta) return;
+    const wasFocused = document.activeElement === ta;
+    const rawText = ta.value;
+    const atts = getAttachments(bot.id);
+
+    if (!rawText.trim() && !atts.length) return;
+    if (atts.some((a) => a && a.uploading)) {
+      toast("Please wait for file upload to finish…");
+      return;
+    }
+    if (state.me && state.me.llm_ready === false) {
+      toast("Set up a default AI model before chatting with bots", "warn");
+      void openLLMOnboardingModal();
+      return;
+    }
+    if (pod && isPodLocked(pod)) {
+      openUnlockPodModal(pod.id, () => submitComposer(tileEl));
+      return;
+    }
+
+    let text = rawText;
+    const slash = parseSlashCommand(rawText);
+    if (slash && typeof slash.cmd.run === "function") {
+      const res = await slash.cmd.run(slash.args, { bot, pod, ta, rawText, tileEl });
+      if (!res || res.handled) return;
+      if (res.text != null) text = res.text;
+    }
+
+    const imageAtts = atts.filter((a) => !a || a.kind !== "file");
+    const fileAtts = atts.filter((a) => a && a.kind === "file");
+
+    let caption = text.trim();
+    if (!caption && imageAtts.length && !fileAtts.length) caption = "Attached sketch";
+    if (!caption && !atts.length) return;
+
+    const blocks = [];
+    if (caption) blocks.push(caption);
+    if (fileAtts.length) {
+      blocks.push(
+        fileAtts
+          .map((f) => `Attached file: [${f.name}](${f.path}) (\`${f.path}\`, ${fmtBytes(f.size || 0)})`)
+          .join("\n")
+      );
+    }
+    for (const a of imageAtts) blocks.push(`![sketch](${a.url})`);
+    const content = blocks.join("\n\n");
+
+    ta.value = "";
+    hideSlashAutocomplete(tileEl);
+    autosize(ta);
+    state.composerDrafts.delete(bot.id);
+    persistComposerDrafts();
+    state.pendingAttachments.set(bot.id, []);
+    updateComposerAttachments(bot);
+    markBotRead(bot.id);
+    unlockTtsAudioContext();
+
+    const prevBotState = state.botStates.get(bot.id);
+    state.botStates.set(bot.id, {
+      state: "thinking",
+      current_activity: "",
+      seq: prevBotState ? prevBotState.seq || 0 : 0,
+      optimistic: true,
     });
-    if (ta && wasFocused) ta.focus();
-  } catch (err) {
-    if (prevBotState) state.botStates.set(bot.id, prevBotState);
-    else state.botStates.delete(bot.id);
     renderSidebar();
+    clearTurnJumpPending(tileEl);
+    cancelOpenBottomPin(tileEl);
     updateThreadHead(bot);
     updateThreadBanner(bot, pod, tileEl);
     updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
-    ta.value = rawText;
-    state.composerDrafts.set(bot.id, rawText);
-    persistComposerDrafts();
-    state.pendingAttachments.set(bot.id, atts);
-    updateComposerAttachments(bot);
-    if (!(opts && opts.confirmCrossEndpoint) && err && err.status === 409 && err.code === "cross_endpoint_confirmation_required") {
-      openReopenTaskConfirmModal(bot.id, err.message, {
-        bodyNote: "Reopening this task will send your message and allow the task to send its prompt and MEMORY.md to its pinned model endpoint.",
-        onConfirm: () => submitComposer(tileEl, { confirmCrossEndpoint: true, throwOnError: true }),
+
+    try {
+      const confirmCross = Boolean(opts && opts.confirmCrossEndpoint);
+      await postMessage(bot.id, content, {
+        confirm_cross_endpoint: confirmCross,
+        suppressConfirmToast: !confirmCross,
+        suppressErrorToast: Boolean(opts && opts.throwOnError),
       });
-      return;
-    }
-    if (opts && opts.throwOnError) {
-      throw err;
-    }
-    if (pod && /locked/i.test(String((err && err.message) || ""))) {
-      pod.locked = true;
-      if (pod.vm_status) pod.vm_status.locked = true;
+      if (ta && wasFocused) ta.focus();
+    } catch (err) {
+      if (prevBotState) state.botStates.set(bot.id, prevBotState);
+      else state.botStates.delete(bot.id);
       renderSidebar();
+      updateThreadHead(bot);
       updateThreadBanner(bot, pod, tileEl);
-      openUnlockPodModal(pod.id, () => submitComposer(tileEl));
+      updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
+      ta.value = rawText;
+      state.composerDrafts.set(bot.id, rawText);
+      persistComposerDrafts();
+      state.pendingAttachments.set(bot.id, atts);
+      updateComposerAttachments(bot);
+      if (!(opts && opts.confirmCrossEndpoint) && err && err.status === 409 && err.code === "cross_endpoint_confirmation_required") {
+        openReopenTaskConfirmModal(bot.id, err.message, {
+          returnFocusTo: wasFocused ? ta : null,
+          bodyNote: "Reopening this task will send your message and allow the task to send its prompt and MEMORY.md to its pinned model endpoint.",
+          onConfirm: () => submitComposer(tileEl, { confirmCrossEndpoint: true, throwOnError: true }),
+        });
+        return;
+      }
+      if (opts && opts.throwOnError) {
+        throw err;
+      }
+      if (pod && /locked/i.test(String((err && err.message) || ""))) {
+        pod.locked = true;
+        if (pod.vm_status) pod.vm_status.locked = true;
+        renderSidebar();
+        updateThreadBanner(bot, pod, tileEl);
+        openUnlockPodModal(pod.id, () => submitComposer(tileEl));
+      }
     }
+  } finally {
+    composerSubmitInFlight.delete(bot.id);
   }
 }
 
@@ -18071,7 +18097,14 @@ async function submitInterview(id, opts = {}) {
     d.submitting = false;
     updateInterviewCard(id);
     if (!opts.confirmCrossEndpoint && e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
+      const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(id)) : String(id);
+      const returnFocusTo =
+        typeof document !== "undefined" && typeof document.querySelector === "function"
+          ? (opts.skipped && document.querySelector(`button[data-action="interview-skip"][data-interview-id="${escId}"]`)) ||
+            document.querySelector(`button[data-action="interview-submit"][data-interview-id="${escId}"]`)
+          : null;
       openReopenTaskConfirmModal(bot.id, e.message, {
+        returnFocusTo,
         bodyNote: "Reopening this task will submit your interview answer and allow the task to send its prompt and MEMORY.md to its pinned model endpoint.",
         onConfirm: () => submitInterview(id, { ...opts, confirmCrossEndpoint: true, throwOnError: true }),
       });
@@ -18599,6 +18632,56 @@ function setModalFooter(rootOrModal, footerHTML, opts = {}) {
   return foot;
 }
 
+function getModalFocusableElements(modal) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return [];
+  const selector = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(modal.querySelectorAll(selector)).filter((el) => {
+    if (!el || el.hidden) return false;
+    if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") return false;
+      } catch {
+        /* ignore */
+      }
+    }
+    return true;
+  });
+}
+
+function trapModalTabKeydown(e) {
+  if (!e || e.key !== "Tab" || !isModalOpen()) return false;
+  const root = $("#modal-root");
+  const modal = root && root.querySelector(".modal");
+  if (!modal) return false;
+  const focusables = getModalFocusableElements(modal);
+  if (!focusables.length) {
+    e.preventDefault();
+    return true;
+  }
+  const active = document.activeElement;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const activeInModal = typeof modal.contains === "function" ? modal.contains(active) : true;
+  if (!activeInModal) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus({ preventScroll: true });
+    return true;
+  }
+  if (e.shiftKey && active === first) {
+    e.preventDefault();
+    last.focus({ preventScroll: true });
+    return true;
+  }
+  if (!e.shiftKey && active === last) {
+    e.preventDefault();
+    first.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
+}
+
 function openModal(title, bodyHTML, opts = {}) {
   const rootBefore = $("#modal-root");
   if (!rootBefore || rootBefore.childElementCount === 0) {
@@ -18609,6 +18692,7 @@ function openModal(title, bodyHTML, opts = {}) {
       (activeValid && !active.closest?.(".context-menu") ? active : null) ||
       (state.lastContextMenuTrigger && state.lastContextMenuTrigger.isConnected ? state.lastContextMenuTrigger : null);
   }
+  if (typeof closeContextMenu === "function") closeContextMenu();
   if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
@@ -18633,7 +18717,24 @@ function openModal(title, bodyHTML, opts = {}) {
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) closeModal();
   });
-  if (opts.onMount) opts.onMount(root, root.querySelector(".modal"));
+  const modalEl = root.querySelector(".modal");
+  if (opts.onMount) opts.onMount(root, modalEl);
+  // Ensure focus never stays behind the modal backdrop if onMount did not place it.
+  if (
+    modalEl &&
+    typeof document !== "undefined" &&
+    typeof modalEl.contains === "function" &&
+    typeof getModalFocusableElements === "function" &&
+    !modalEl.contains(document.activeElement)
+  ) {
+    const focusables = getModalFocusableElements(modalEl);
+    const preferred =
+      focusables.find((el) => typeof el.closest === "function" && el.closest(".modal-body, .modal-foot")) ||
+      focusables[0];
+    if (preferred && typeof preferred.focus === "function") {
+      preferred.focus({ preventScroll: true });
+    }
+  }
 }
 
 function closeModal(opts = {}) {
@@ -23609,6 +23710,7 @@ function purgeLockedPodFiles(podId) {
   if (lockedCache._dirReqSeq) lockedCache._dirReqSeq.clear();
   lockedCache._pendingForceHydrate = false;
   if (lockedCache._pendingForceDirs) lockedCache._pendingForceDirs.clear();
+  if (typeof closeContextMenu === "function") closeContextMenu();
   if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
   lockedCache.rootError = "";
   lockedCache.locked = true;
@@ -41890,6 +41992,7 @@ function closePreviewBookmarksForEscape(pv) {
 document.addEventListener("keydown", tileShortcutKeydown);
 
 document.addEventListener("keydown", (e) => {
+  if (trapModalTabKeydown(e)) return;
   if (
     e.key === "ArrowDown" &&
     !e.altKey &&
@@ -41996,6 +42099,7 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     if (isModalOpen()) {
+      e.preventDefault();
       closeModal();
       return;
     }

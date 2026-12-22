@@ -449,11 +449,130 @@ const makeConfirmForm = () => {
   assert.equal(toasts[toasts.length - 1].kind, "error");
   assert.ok(toasts[toasts.length - 1].msg.includes("Only the Pod owner"));
   assert.equal(toasts[toasts.length - 1].msg.startsWith("403"), false);
+
+  // 4. B4-D1: openReopenTaskConfirmModal focuses Cancel on mount and submitInterview passes returnFocusTo.
+  let focusedCancel = 0;
+  const fakeCancelBtn = { focus() { focusedCancel++; } };
+  const reopenModal = openedModals[0];
+  assert.equal(typeof reopenModal.opts.onMount, "function", "openReopenTaskConfirmModal must define onMount focus placement");
+  reopenModal.opts.onMount({
+    querySelector: (sel) => (sel === '.modal-foot [data-action="close-modal"]' ? fakeCancelBtn : null),
+  });
+  assert.equal(focusedCancel, 1, "onMount must focus Cancel button synchronously");
+
+  const fakeSubmitBtn = { id: "iv-submit-btn", isConnected: true };
+  sandbox.document.querySelector = (sel) =>
+    sel.includes('interview-submit') && sel.includes('iv-1') ? fakeSubmitBtn : null;
+  ivDraft.submitting = false;
+  apiImpl = async () => {
+    const e = new Error("Explicit confirmation is required.");
+    e.status = 409;
+    e.code = "cross_endpoint_confirmation_required";
+    throw e;
+  };
+  await sandbox.submitInterview("iv-1");
+  assert.equal(openedModals[openedModals.length - 1].opts.returnFocusTo, fakeSubmitBtn);
+  sandbox.closeModal();
+
+  // 5. B4-D2: rapid double-Enter on an async slash command (/interview ...) fires ONLY 1 POST,
+  //    and the guard releases cleanly in finally so a subsequent send succeeds.
+  const callsBeforeSlash = apiCalls.length;
+  let releaseSlash;
+  sandbox.parseSlashCommand = (raw) =>
+    raw.startsWith("/interview ")
+      ? {
+          args: raw.slice("/interview ".length),
+          cmd: {
+            run: async (args) => {
+              await new Promise((r) => { releaseSlash = r; });
+              return { handled: false, text: "Interview kickoff: " + args };
+            },
+          },
+        }
+      : null;
+  apiImpl = async () => ({ id: "msg-slash-1" });
+  ta.value = "/interview rapid double enter";
+  const p1 = sandbox.submitComposer();
+  const p2 = sandbox.submitComposer(); // second rapid Enter while slash.cmd.run is awaiting!
+  releaseSlash();
+  await Promise.all([p1, p2]);
+  assert.equal(apiCalls.length - callsBeforeSlash, 1, "double-Enter during async slash command must send exactly 1 POST");
+  assert.equal(apiCalls[apiCalls.length - 1].opts.body.content, "Interview kickoff: rapid double enter");
+
+  // Guard released in finally -> subsequent send on the same bot succeeds!
+  sandbox.parseSlashCommand = () => null;
+  ta.value = "follow-up after guard release";
+  await sandbox.submitComposer();
+  assert.equal(apiCalls.length - callsBeforeSlash, 2);
 })().catch((err) => { console.error(err); process.exit(1); });
 `
 
 	cmd := exec.Command("node", "-e", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node implicit reopen test failed: %v\n%s", err, string(out))
+	}
+}
+
+// TestModalFocusTrap verifies B4-D1's modal Tab/Shift+Tab focus trap directly
+// against the bundled dist/app.js.
+func TestModalFocusTrap(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	_, sliceSection := appJSForVM(t)
+	trapSection := sliceSection("function getModalFocusableElements(modal)", "function openModal(title, bodyHTML, opts = {})")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+let activeEl = null;
+const makeBtn = (name) => ({
+  name,
+  hidden: false,
+  closest: () => null,
+  focus() { activeEl = this; },
+});
+const closeBtn = makeBtn("close");
+const cancelBtn = makeBtn("cancel");
+const confirmBtn = makeBtn("confirm");
+const outsideTa = makeBtn("outside-ta");
+const modal = {
+  querySelectorAll: () => [closeBtn, cancelBtn, confirmBtn],
+  contains: (el) => el === closeBtn || el === cancelBtn || el === confirmBtn,
+};
+const sandbox = {
+  isModalOpen: () => true,
+  $: () => ({ querySelector: () => modal }),
+  document: { get activeElement() { return activeEl; } },
+};
+vm.createContext(sandbox);
+vm.runInContext(` + strconv.Quote(trapSection) + `, sandbox);
+
+// 1. Focus outside modal + Tab pulls focus to first element inside modal.
+activeEl = outsideTa;
+let prevented = 0;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() { prevented++; } }), true);
+assert.equal(activeEl, closeBtn);
+assert.equal(prevented, 1);
+
+// 2. Focus on last element + Tab wraps to first element.
+activeEl = confirmBtn;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() { prevented++; } }), true);
+assert.equal(activeEl, closeBtn);
+
+// 3. Focus on first element + Shift+Tab wraps to last element.
+activeEl = closeBtn;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: true, preventDefault() { prevented++; } }), true);
+assert.equal(activeEl, confirmBtn);
+
+// 4. Focus on middle element + Tab lets browser advance normally.
+activeEl = cancelBtn;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() { prevented++; } }), false);
+`
+
+	cmd := exec.Command("node", "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node modal focus trap test failed: %v\n%s", err, string(out))
 	}
 }
