@@ -163,6 +163,12 @@ func main() {
 	}()
 
 	sealer := secrets.NewFileSealer(cfg.SecretsKeyFile)
+	sealer.SetHasSealedDataCheck(func() (bool, error) {
+		return st.HasSealedLLMEndpoints(context.Background())
+	})
+	if serr := sealer.VerifyKeyIfSealed(); serr != nil {
+		log.Fatalf("ratchet: %v", serr)
+	}
 	llmRouter := llm.NewRouter(st, sealer, cfg)
 	defer llmRouter.Close()
 

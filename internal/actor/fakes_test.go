@@ -1721,6 +1721,17 @@ func (s *fakeStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, e
 	return nil, nil
 }
 
+func (s *fakeStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ep := range s.llmEndpoints {
+		if ep.APIKeyEnc != "" || ep.HeadersEnc != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ---------------------------------------------------------------------------
 // fakeSandbox: in-memory implementation of model.SandboxManager.
 // ---------------------------------------------------------------------------

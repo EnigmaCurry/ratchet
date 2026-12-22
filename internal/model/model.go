@@ -1606,6 +1606,7 @@ type Store interface {
 	GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*AccessibleLLMModel, error)
 	ListBotsUsingLLMModel(ctx context.Context, ownerUserID, modelRowID string) ([]LLMBotReference, error)
 	ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]LLMBotReference, error)
+	HasSealedLLMEndpoints(ctx context.Context) (bool, error)
 
 	// Push Notifications (Android UnifiedPush devices & single-use pairing codes)
 	CreatePushPairCode(ctx context.Context, code PushPairCode) (PushPairCode, error)

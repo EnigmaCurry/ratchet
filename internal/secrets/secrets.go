@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,8 +28,8 @@ const keySize = 32
 
 var (
 	// ErrKeyUnavailable is returned when opening sealed data (or loading a
-	// corrupt/unreadable key file) and the server secrets key file is missing,
-	// unreadable, or invalid.
+	// corrupt/unreadable/insecure key file, or refusing to re-key when sealed
+	// data already exists) and the server secrets key file cannot be used.
 	ErrKeyUnavailable = errors.New("secrets: encryption key file unavailable")
 
 	// ErrDecryptFailed is returned when AES-256-GCM authentication fails
@@ -36,11 +37,17 @@ var (
 	ErrDecryptFailed = errors.New("secrets: failed to decrypt sealed secret")
 )
 
-// EndpointAAD builds the authenticated additional data binding a ciphertext to
-// a specific owner, endpoint, and field so rows cannot be swapped across users
-// or endpoints.
+// EndpointAAD builds an unambiguous, length-prefixed authenticated additional
+// data string binding a ciphertext to a specific owner, endpoint, and field so
+// rows cannot be swapped across users or endpoints even if identifiers contain
+// delimiter characters.
 func EndpointAAD(ownerUserID, endpointID, field string) []byte {
-	return []byte("llm-secret-v1:" + ownerUserID + ":" + endpointID + ":" + field)
+	return []byte(fmt.Sprintf(
+		"llm-secret-v1:%d:%s:%d:%s:%d:%s",
+		len(ownerUserID), ownerUserID,
+		len(endpointID), endpointID,
+		len(field), field,
+	))
 }
 
 // IsSealed reports whether s carries the sealed ciphertext prefix.
@@ -64,13 +71,16 @@ func ResolveKeyPath(explicitPath, dataDir string) string {
 
 // Sealer encrypts and decrypts secrets using a 32-byte AES-256-GCM key.
 // When created with NewFileSealer, the key file is lazily loaded on first use
-// and created (0700 parent dir, 0600 file) on first Seal if it does not yet
-// exist. Open never creates a key file: if sealed data exists while the key
-// file is missing or unreadable, Open fails closed with ErrKeyUnavailable.
+// and atomically created (0700 parent dir, 0600 file via temp+Sync+Link) on
+// first Seal if it does not yet exist AND no sealed rows already exist.
+// Open never creates a key file: if sealed data exists while the key file is
+// missing, unreadable, or has group/other permissions, Open fails closed with
+// ErrKeyUnavailable.
 type Sealer struct {
-	mu   sync.RWMutex
-	path string
-	key  []byte
+	mu            sync.RWMutex
+	path          string
+	key           []byte
+	hasSealedData func() (bool, error)
 }
 
 // NewFileSealer constructs a Sealer backed by keyPath.
@@ -89,12 +99,48 @@ func NewFromKey(key []byte) (*Sealer, error) {
 	return &Sealer{key: cp}, nil
 }
 
+// SetHasSealedDataCheck registers a callback checked before auto-creating a
+// brand-new key file on Seal. When the callback reports that sealed data
+// already exists (or returns an error), loadOrCreateKey refuses to silently
+// re-key and returns ErrKeyUnavailable instead.
+func (s *Sealer) SetHasSealedDataCheck(fn func() (bool, error)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hasSealedData = fn
+	s.mu.Unlock()
+}
+
 // KeyPath returns the configured key file path (empty for in-memory sealers).
 func (s *Sealer) KeyPath() string {
 	if s == nil {
 		return ""
 	}
 	return s.path
+}
+
+// VerifyKeyIfSealed checks on startup that, if sealed data already exists, the
+// key file is present, readable, properly permissioned, and valid.
+func (s *Sealer) VerifyKeyIfSealed() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	check := s.hasSealedData
+	s.mu.RUnlock()
+	if check == nil {
+		return nil
+	}
+	has, err := check()
+	if err != nil {
+		return fmt.Errorf("%w: check existing sealed data: %v", ErrKeyUnavailable, err)
+	}
+	if !has {
+		return nil
+	}
+	_, err = s.loadExistingKey()
+	return err
 }
 
 // Seal encrypts plaintext with AES-256-GCM bound to aad and returns a prefixed
@@ -195,7 +241,8 @@ func (s *Sealer) loadExistingKey() ([]byte, error) {
 }
 
 // loadOrCreateKey returns the cached key, loads it from disk if present, or
-// atomically generates and writes a new 0600 key file on first use.
+// atomically generates and writes a new 0600 key file on first use (refusing
+// to auto-create if sealed data already exists).
 func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 	s.mu.RLock()
 	if len(s.key) == keySize {
@@ -223,7 +270,20 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 		return nil, err
 	}
 
-	if dir := filepath.Dir(s.path); dir != "" && dir != "." {
+	// Refuse to silently generate a fresh key when sealed ciphertexts already
+	// exist (e.g. missing keyfile / unmounted secret volume after restart).
+	if s.hasSealedData != nil {
+		has, herr := s.hasSealedData()
+		if herr != nil {
+			return nil, fmt.Errorf("%w: verify existing sealed rows before creating key file: %v", ErrKeyUnavailable, herr)
+		}
+		if has {
+			return nil, fmt.Errorf("%w: key file %q is missing while sealed secrets already exist; refusing to generate a replacement key", ErrKeyUnavailable, s.path)
+		}
+	}
+
+	dir := filepath.Dir(s.path)
+	if dir != "" && dir != "." {
 		if merr := os.MkdirAll(dir, 0o700); merr != nil {
 			return nil, fmt.Errorf("%w: create key directory %q: %v", ErrKeyUnavailable, dir, merr)
 		}
@@ -234,10 +294,40 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 		return nil, fmt.Errorf("secrets: generate master key: %w", rerr)
 	}
 
-	f, oerr := os.OpenFile(s.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if oerr != nil {
-		if errors.Is(oerr, os.ErrExist) {
-			// Another process created the key file concurrently; load it.
+	// Atomic create-exclusive: write + Sync + Close a 0600 temp file in the
+	// same directory, then publish with os.Link (fails with os.ErrExist without
+	// overwriting if a concurrent creator won the race, and never exposes a
+	// 0-byte/partial key file).
+	tmp, cerr := os.CreateTemp(dir, ".secrets.key.tmp-*")
+	if cerr != nil {
+		return nil, fmt.Errorf("%w: create temp key file in %q: %v", ErrKeyUnavailable, dir, cerr)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if cerr := tmp.Chmod(0o600); cerr != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("%w: chmod temp key file: %v", ErrKeyUnavailable, cerr)
+	}
+	if _, werr := tmp.Write(fresh); werr != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("%w: write temp key file: %v", ErrKeyUnavailable, werr)
+	}
+	if serr := tmp.Sync(); serr != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("%w: sync temp key file: %v", ErrKeyUnavailable, serr)
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		return nil, fmt.Errorf("%w: close temp key file: %v", ErrKeyUnavailable, cerr)
+	}
+
+	if lerr := os.Link(tmpPath, s.path); lerr != nil {
+		if errors.Is(lerr, os.ErrExist) {
+			// Another process atomically published the complete key file first.
 			k, rerr := readKeyFile(s.path)
 			if rerr != nil {
 				return nil, rerr
@@ -245,27 +335,31 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 			s.key = k
 			return s.key, nil
 		}
-		return nil, fmt.Errorf("%w: create key file %q: %v", ErrKeyUnavailable, s.path, oerr)
+		return nil, fmt.Errorf("%w: publish key file %q: %v", ErrKeyUnavailable, s.path, lerr)
 	}
-	if _, werr := f.Write(fresh); werr != nil {
-		_ = f.Close()
-		_ = os.Remove(s.path)
-		return nil, fmt.Errorf("%w: write key file %q: %v", ErrKeyUnavailable, s.path, werr)
-	}
-	if cerr := f.Close(); cerr != nil {
-		return nil, fmt.Errorf("%w: close key file %q: %v", ErrKeyUnavailable, s.path, cerr)
-	}
-	_ = os.Chmod(s.path, 0o600)
+	_ = os.Remove(tmpPath)
+	cleanupTmp = false
+
 	s.key = fresh
 	return s.key, nil
 }
 
 func readKeyFile(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	info, serr := os.Stat(path)
+	if serr != nil {
+		if errors.Is(serr, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: key file %q does not exist (%w)", ErrKeyUnavailable, path, os.ErrNotExist)
 		}
+		return nil, fmt.Errorf("%w: stat key file %q: %v", ErrKeyUnavailable, path, serr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: key file %q is not a regular file", ErrKeyUnavailable, path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("%w: key file %q has insecure permissions %04o (must not be group- or world-accessible; chmod 0600)", ErrKeyUnavailable, path, perm)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
 		return nil, fmt.Errorf("%w: read key file %q: %v", ErrKeyUnavailable, path, err)
 	}
 	if len(b) == keySize {
@@ -282,44 +376,61 @@ func readKeyFile(path string) ([]byte, error) {
 }
 
 // MaskAPIKey returns a safe display hint for a stored API key (never the full
-// secret), matching the existing image-settings masking convention.
+// secret). Short keys (< 12 chars) return "configured" so hints never reveal
+// most of a short secret; keys >= 16 chars reveal prefix+suffix; 12-15 chars
+// reveal only the last 4 characters.
 func MaskAPIKey(key string) string {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return ""
 	}
-	if len(key) >= 8 {
+	if len(key) >= 16 {
 		return key[:3] + "…" + key[len(key)-4:]
+	}
+	if len(key) >= 12 {
+		return "…" + key[len(key)-4:]
 	}
 	return "configured"
 }
 
 // ScrubSecrets replaces any occurrence of secret values (length >= 6 after
-// trimming) in text with "[redacted]". Longer secrets are replaced first so
-// shared substrings never leave fragments behind.
+// trimming) — including raw, bare-Bearer, URL-query-escaped, URL-path-escaped,
+// and Base64-encoded variants — in text with "[redacted]". Longer candidates
+// are replaced first so shared substrings never leave fragments behind.
 func ScrubSecrets(text string, secretValues ...string) string {
 	if text == "" || len(secretValues) == 0 {
 		return text
 	}
-	seen := make(map[string]struct{}, len(secretValues))
+	seen := make(map[string]struct{}, len(secretValues)*4)
 	var candidates []string
+	add := func(s string) {
+		if len(s) < 6 {
+			return
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			candidates = append(candidates, s)
+		}
+	}
+	addWithEncodings := func(s string) {
+		if len(s) < 6 {
+			return
+		}
+		add(s)
+		add(url.QueryEscape(s))
+		add(url.PathEscape(s))
+		add(base64.StdEncoding.EncodeToString([]byte(s)))
+		add(base64.RawStdEncoding.EncodeToString([]byte(s)))
+	}
 	for _, raw := range secretValues {
 		v := strings.TrimSpace(raw)
 		if len(v) < 6 {
 			continue
 		}
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			candidates = append(candidates, v)
-		}
+		addWithEncodings(v)
 		if len(v) >= 7 && strings.EqualFold(v[:7], "bearer ") {
 			bare := strings.TrimSpace(v[7:])
-			if len(bare) >= 6 {
-				if _, ok := seen[bare]; !ok {
-					seen[bare] = struct{}{}
-					candidates = append(candidates, bare)
-				}
-			}
+			addWithEncodings(bare)
 		}
 	}
 	if len(candidates) == 0 {
