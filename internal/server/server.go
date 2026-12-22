@@ -3528,6 +3528,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "content cannot be empty")
 		return
 	}
+	if !s.enforceReopenTaskCrossEndpointPolicy(w, r, pod, bot, req.ConfirmCrossEndpoint) {
+		return
+	}
 	if !s.requireBotLLMReady(w, r, pod, bot, false) {
 		return
 	}
@@ -3550,6 +3553,9 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 	}
 	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
+		return
+	}
+	if !s.enforceReopenTaskCrossEndpointPolicy(w, r, pod, bot, false) {
 		return
 	}
 	if !s.requireBotLLMReady(w, r, pod, bot, true) {

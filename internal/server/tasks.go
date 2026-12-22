@@ -168,10 +168,50 @@ func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// enforceReopenTaskCrossEndpointPolicy enforces evaluateCrossEndpointPolicy
+// whenever a closed task with a pinned model is about to become open again
+// (explicit reopen or auto-reopen via message/interview delivery).
+func (s *Server) enforceReopenTaskCrossEndpointPolicy(w http.ResponseWriter, r *http.Request, pod model.Pod, bot model.Bot, confirmCrossEndpoint bool) bool {
+	if !bot.IsTask() || bot.TaskStatus != model.TaskStatusClosed || strings.TrimSpace(bot.LLMModelID) == "" {
+		return true
+	}
+	parent, perr := s.deps.Store.GetBot(r.Context(), bot.ParentBotID)
+	if perr != nil {
+		s.writeStoreError(w, perr)
+		return false
+	}
+	botOwnerID := s.botOwnerUserIDForLLM(r.Context(), pod)
+	actorUserID := s.actingUserID(r.Context())
+	dec := evaluateCrossEndpointPolicy(r.Context(), s.deps.Store, crossEndpointPolicyInput{
+		OwnerUserID:          botOwnerID,
+		PodEncrypted:         pod.Encrypted,
+		ActorIsOwner:         s.isStrictPodOwner(r.Context(), pod, actorUserID),
+		ConfirmCrossEndpoint: confirmCrossEndpoint,
+		Before: crossEndpointState{
+			ParentChatModelID: parent.LLMModelID,
+			BotTaskModelID:    parent.TaskLLMModelID,
+			Share:             parent.TaskShareParentContext,
+		},
+		After: crossEndpointState{
+			ParentChatModelID: parent.LLMModelID,
+			BotTaskModelID:    parent.TaskLLMModelID,
+			Share:             parent.TaskShareParentContext,
+			OpenPinnedTasks:   []pinnedTaskModel{{TaskID: bot.ID, ModelID: strings.TrimSpace(bot.LLMModelID)}},
+		},
+	})
+	if !dec.Allowed {
+		writeCrossEndpointPolicyError(w, dec)
+		return false
+	}
+	return true
+}
+
 // handleReopenTask reopens a closed task and returns the updated task. A task
 // whose parent is archived cannot be reopened (tasks follow parent archive).
+// Reopening a closed task with a pinned model is subject to the same
+// cross-endpoint pairing policy as creating or editing a bot/task model.
 func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
-	bot, _, ok := s.requireUnlockedBot(w, r)
+	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
 		return
 	}
@@ -179,8 +219,16 @@ func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bot is not a task")
 		return
 	}
+	var req model.TaskReopenRequest
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if parent, err := s.deps.Store.GetBot(r.Context(), bot.ParentBotID); err == nil && parent.Archived {
 		writeError(w, http.StatusConflict, "parent bot is archived — restore it in Pod Settings -> Bots first")
+		return
+	}
+	if !s.enforceReopenTaskCrossEndpointPolicy(w, r, pod, bot, req.ConfirmCrossEndpoint) {
 		return
 	}
 	if s.deps.Actor == nil {

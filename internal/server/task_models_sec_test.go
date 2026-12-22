@@ -705,3 +705,198 @@ func TestSec165R2CrossEndpointPolicyMatrix(t *testing.T) {
 		})
 	}
 }
+
+// TestSec165R3ReopenTaskBypassesCrossEndpointPolicy verifies R3-D2 (BLOCKING):
+// Reopening a closed pinned cross-endpoint task via POST /api/bots/{taskID}/reopen
+// (or auto-reopening via POST /api/bots/{taskID}/messages) MUST enforce
+// evaluateCrossEndpointPolicy:
+//   - Locked encrypted Pod returns 423 Locked before 403/409.
+//   - Unlocked encrypted Pod: non-owner editor -> 403; owner without confirm -> 409
+//     (cross_endpoint_confirmation_required); owner with confirm_cross_endpoint:true -> 200.
+//   - Unencrypted Pod with share=true: non-owner editor -> 403; owner (empty body) -> 200.
+//   - Unencrypted Pod with share=false: editor (empty body) -> 200.
+//   - Messaging a closed cross-endpoint pinned task also enforces the same policy.
+func TestSec165R3ReopenTaskBypassesCrossEndpointPolicy(t *testing.T) {
+	ctx := context.Background()
+	_, st, _, v, admin, editor, doReq := setupTaskModelsServerFixture(t)
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:19801/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:19802/v1", Enabled: true})
+	mA1, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a1", DisplayName: "A1", SupportsTools: true, Enabled: true})
+	mA2, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a2", DisplayName: "A2", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "B", SupportsTools: true, Enabled: true})
+	for _, mid := range []string{mA1.ID, mA2.ID, mB.ID} {
+		_, _ = st.GrantLLMModel(ctx, editor.ID, admin.ID, mid)
+	}
+
+	// 1. Encrypted Pod case.
+	encPod, _ := st.CreatePod(ctx, model.Pod{ID: "pod-enc-reopen", Slug: "enc-reopen", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: true})
+	v.UnlockPodWithDEK(encPod, bytes.Repeat([]byte{0x77}, 32))
+	_ = st.SetPodMember(ctx, encPod.ID, editor.ID, model.PodRoleEditor)
+	encBot, _ := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "vault", LLMModelID: mA1.ID})
+	encTask, err := st.CreateTask(ctx, model.Bot{
+		ParentBotID: encBot.ID,
+		TaskTitle:   "closed-same-ep",
+		LLMModelID:  mA2.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CloseTask(ctx, encTask.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	// Parent switches EP-A -> EP-B; allowed without confirmation because encTask is closed.
+	rrSwitch := doReq(admin.Username, http.MethodPut, "/api/bots/"+encBot.ID, map[string]any{"llm_model_id": mB.ID})
+	if rrSwitch.Code != http.StatusOK {
+		t.Fatalf("expected parent switch with closed task to succeed, got %d: %s", rrSwitch.Code, rrSwitch.Body.String())
+	}
+	// Locked Pod check: must return 423 BEFORE 403/409.
+	v.LockPod(encPod.ID)
+	rrLocked := doReq(editor.Username, http.MethodPost, "/api/bots/"+encTask.ID+"/reopen", nil)
+	if rrLocked.Code != http.StatusLocked {
+		t.Fatalf("locked Pod reopen = %d, want 423: %s", rrLocked.Code, rrLocked.Body.String())
+	}
+	v.UnlockPodWithDEK(encPod, bytes.Repeat([]byte{0x77}, 32))
+
+	// Non-owner editor reopen -> 403 Forbidden (task stays closed).
+	rrReopenEnc := doReq(editor.Username, http.MethodPost, "/api/bots/"+encTask.ID+"/reopen", nil)
+	if rrReopenEnc.Code != http.StatusForbidden {
+		t.Fatalf("R3-D2 (encrypted): non-owner editor reopen = %d, want 403: %s", rrReopenEnc.Code, rrReopenEnc.Body.String())
+	}
+	// Non-owner editor auto-reopen via POST /messages -> 403 Forbidden.
+	rrMsgEnc := doReq(editor.Username, http.MethodPost, "/api/bots/"+encTask.ID+"/messages", map[string]any{"content": "auto-reopen"})
+	if rrMsgEnc.Code != http.StatusForbidden {
+		t.Fatalf("R3-D2 (encrypted): non-owner editor message to closed cross task = %d, want 403: %s", rrMsgEnc.Code, rrMsgEnc.Body.String())
+	}
+	// Owner without confirm -> 409 cross_endpoint_confirmation_required.
+	rrOwnerNoConfirm := doReq(admin.Username, http.MethodPost, "/api/bots/"+encTask.ID+"/reopen", nil)
+	if rrOwnerNoConfirm.Code != http.StatusConflict || !strings.Contains(rrOwnerNoConfirm.Body.String(), "cross_endpoint_confirmation_required") {
+		t.Fatalf("R3-D2 (encrypted): owner reopen without confirm = %d (%s), want 409 cross_endpoint_confirmation_required", rrOwnerNoConfirm.Code, rrOwnerNoConfirm.Body.String())
+	}
+	// Owner message to closed cross task without confirm -> 409 cross_endpoint_confirmation_required.
+	rrOwnerMsgNoConfirm := doReq(admin.Username, http.MethodPost, "/api/bots/"+encTask.ID+"/messages", map[string]any{"content": "hello"})
+	if rrOwnerMsgNoConfirm.Code != http.StatusConflict || !strings.Contains(rrOwnerMsgNoConfirm.Body.String(), "cross_endpoint_confirmation_required") {
+		t.Fatalf("R3-D2 (encrypted): owner message to closed cross task without confirm = %d (%s), want 409", rrOwnerMsgNoConfirm.Code, rrOwnerMsgNoConfirm.Body.String())
+	}
+	if got, _ := st.GetBot(ctx, encTask.ID); got.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("expected encTask to remain closed after refusals, got %q", got.TaskStatus)
+	}
+	// Owner with confirm_cross_endpoint: true -> 200 OK and task is open!
+	rrOwnerConfirm := doReq(admin.Username, http.MethodPost, "/api/bots/"+encTask.ID+"/reopen", map[string]any{"confirm_cross_endpoint": true})
+	if rrOwnerConfirm.Code != http.StatusOK {
+		t.Fatalf("R3-D2 (encrypted): owner reopen with confirm = %d, want 200: %s", rrOwnerConfirm.Code, rrOwnerConfirm.Body.String())
+	}
+	if got, _ := st.GetBot(ctx, encTask.ID); got.TaskStatus != model.TaskStatusOpen {
+		t.Fatalf("expected encTask to be open after confirmed reopen, got %q", got.TaskStatus)
+	}
+
+	// 2. Unencrypted Pod with share=true case.
+	plainPod, _ := st.CreatePod(ctx, model.Pod{ID: "pod-plain-reopen", Slug: "plain-reopen", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: false})
+	_ = st.SetPodMember(ctx, plainPod.ID, editor.ID, model.PodRoleEditor)
+	plainBot, _ := st.CreateBot(ctx, model.Bot{PodID: plainPod.ID, Name: "plain", LLMModelID: mA1.ID, TaskShareParentContext: true})
+	plainTask, err := st.CreateTask(ctx, model.Bot{
+		ParentBotID: plainBot.ID,
+		TaskTitle:   "closed-share-task",
+		LLMModelID:  mA2.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CloseTask(ctx, plainTask.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	rrSwitchPlain := doReq(admin.Username, http.MethodPut, "/api/bots/"+plainBot.ID, map[string]any{"llm_model_id": mB.ID})
+	if rrSwitchPlain.Code != http.StatusOK {
+		t.Fatalf("expected plain parent switch with closed task to succeed, got %d: %s", rrSwitchPlain.Code, rrSwitchPlain.Body.String())
+	}
+	// Non-owner editor reopen -> 403 Forbidden.
+	rrReopenPlain := doReq(editor.Username, http.MethodPost, "/api/bots/"+plainTask.ID+"/reopen", nil)
+	if rrReopenPlain.Code != http.StatusForbidden {
+		t.Fatalf("R3-D2 (share=true): non-owner editor reopen = %d, want 403: %s", rrReopenPlain.Code, rrReopenPlain.Body.String())
+	}
+	// Non-owner editor message to closed cross task -> 403 Forbidden.
+	rrMsgPlain := doReq(editor.Username, http.MethodPost, "/api/bots/"+plainTask.ID+"/messages", map[string]any{"content": "auto-reopen"})
+	if rrMsgPlain.Code != http.StatusForbidden {
+		t.Fatalf("R3-D2 (share=true): non-owner editor message to closed cross task = %d, want 403: %s", rrMsgPlain.Code, rrMsgPlain.Body.String())
+	}
+	// Owner reopen with empty body -> 200 OK.
+	rrOwnerPlain := doReq(admin.Username, http.MethodPost, "/api/bots/"+plainTask.ID+"/reopen", nil)
+	if rrOwnerPlain.Code != http.StatusOK {
+		t.Fatalf("R3-D2 (share=true): owner reopen = %d, want 200: %s", rrOwnerPlain.Code, rrOwnerPlain.Body.String())
+	}
+
+	// 3. Unencrypted Pod with share=false: editor reopen allowed (200 OK).
+	noShareBot, _ := st.CreateBot(ctx, model.Bot{PodID: plainPod.ID, Name: "plain-noshare", LLMModelID: mB.ID, TaskShareParentContext: false})
+	noShareTask, err := st.CreateTask(ctx, model.Bot{ParentBotID: noShareBot.ID, TaskTitle: "closed-noshare", LLMModelID: mA2.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.CloseTask(ctx, noShareTask.ID, "done")
+	rrEditorNoShare := doReq(editor.Username, http.MethodPost, "/api/bots/"+noShareTask.ID+"/reopen", nil)
+	if rrEditorNoShare.Code != http.StatusOK {
+		t.Fatalf("R3-D2 (share=false): editor reopen = %d, want 200: %s", rrEditorNoShare.Code, rrEditorNoShare.Body.String())
+	}
+}
+
+// TestSec165R3ArchiveRestorePre165SetsHoldsParentContext verifies R3-R3:
+// Restoring a pre-#165 Pod archive where HoldsParentContext was omitted/false
+// sets HoldsParentContext=true when both TaskContextSnapshot and Messages are
+// present, while leaving it false when either is absent.
+func TestSec165R3ArchiveRestorePre165SetsHoldsParentContext(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, _, admin, _, _ := setupTaskModelsServerFixture(t)
+
+	pod, err := st.CreatePod(ctx, model.Pod{ID: "pod-pre165-restore", Slug: "pre165-restore", OwnerUserID: admin.ID, CreatedBy: admin.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := podArchiveManifest{
+		Version:     1,
+		SourcePodID: "pod-src-pre165",
+		Bots: []podArchiveBotBundle{
+			{Bot: model.Bot{ID: "old-parent", Name: "coder", DisplayName: "Coder"}},
+		},
+		Tasks: []podArchiveBotBundle{
+			{
+				Bot:                 model.Bot{ID: "old-t-ran", ParentBotID: "old-parent", TaskTitle: "Ran With Snapshot", TaskStatus: model.TaskStatusOpen, TaskSeq: 1, HoldsParentContext: false},
+				TaskContextSnapshot: "Parent secret context snapshot",
+				Messages: []model.Message{
+					{Role: "user", EventType: model.EventUserMessage, Sender: "admin", Content: "do work"},
+				},
+			},
+			{
+				Bot:                 model.Bot{ID: "old-t-unrun", ParentBotID: "old-parent", TaskTitle: "Unrun With Snapshot", TaskStatus: model.TaskStatusOpen, TaskSeq: 2, HoldsParentContext: false},
+				TaskContextSnapshot: "Snapshot never sent",
+			},
+			{
+				Bot:      model.Bot{ID: "old-t-nosnap", ParentBotID: "old-parent", TaskTitle: "Ran Without Snapshot", TaskStatus: model.TaskStatusOpen, TaskSeq: 3, HoldsParentContext: false},
+				Messages: []model.Message{{Role: "user", EventType: model.EventUserMessage, Sender: "admin", Content: "no snap"}},
+			},
+		},
+	}
+
+	if _, _, err := srv.restorePodArchive(ctx, pod, manifest); err != nil {
+		t.Fatalf("restorePodArchive: %v", err)
+	}
+	parent, err := st.GetBotByPodAndName(ctx, pod.ID, "coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := st.ListTasksByParent(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byTitle := map[string]model.Bot{}
+	for _, tk := range tasks {
+		byTitle[tk.TaskTitle] = tk
+	}
+	if !byTitle["Ran With Snapshot"].HoldsParentContext {
+		t.Fatalf("R3-R3: expected pre-#165 task with snapshot + messages to restore HoldsParentContext=true")
+	}
+	if byTitle["Unrun With Snapshot"].HoldsParentContext {
+		t.Fatalf("R3-R3: expected unrun task with no messages to keep HoldsParentContext=false")
+	}
+	if byTitle["Ran Without Snapshot"].HoldsParentContext {
+		t.Fatalf("R3-R3: expected task with empty snapshot to keep HoldsParentContext=false")
+	}
+}

@@ -283,7 +283,13 @@ type ThreadResponse struct {
 
 // SendMessageRequest is posted to POST /api/bots/{botID}/messages.
 type SendMessageRequest struct {
-	Content string `json:"content"`
+	Content              string `json:"content"`
+	ConfirmCrossEndpoint bool   `json:"confirm_cross_endpoint,omitempty"`
+}
+
+// TaskReopenRequest is optionally posted to POST /api/bots/{taskID}/reopen.
+type TaskReopenRequest struct {
+	ConfirmCrossEndpoint bool `json:"confirm_cross_endpoint,omitempty"`
 }
 
 // TaskCreateRequest is posted to POST /api/bots/{botID}/tasks to create a task
