@@ -13,6 +13,16 @@ import (
 
 const maxValidationLines = 8
 
+// rejectURLLoader blocks every external schema $ref (file://, http://,
+// https://, etc.) so a hostile MCP server's inputSchema can never read local
+// files or trigger network requests; only the in-memory schema resource added
+// via AddResource resolves.
+type rejectURLLoader struct{}
+
+func (rejectURLLoader) Load(uri string) (any, error) {
+	return nil, fmt.Errorf("external schema $ref %q is not allowed", uri)
+}
+
 // ValidateArguments parses rawArgs as a JSON object and validates it locally
 // against tool.InputSchema using a full JSON Schema validator (Draft 4–2020-12).
 // Any syntax or schema failure returns a ValidationError naming the failing
@@ -50,6 +60,7 @@ func ValidateArguments(tool Tool, rawArgs []byte) (map[string]any, error) {
 	}
 
 	compiler := jsonschema.NewCompiler()
+	compiler.UseLoader(rejectURLLoader{})
 	const schemaURL = "ratchet://tool/input-schema.json"
 	if err := compiler.AddResource(schemaURL, schemaDoc); err != nil {
 		return nil, &TransportError{
