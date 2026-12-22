@@ -359,10 +359,19 @@ func (b *Bridge) HandleEvents(ctx context.Context, events []Event) error {
 	return b.HandleTransaction(ctx, "", events)
 }
 
+func (b *Bridge) isStopping() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stopping || b.ctx.Err() != nil
+}
+
 // HandleTransaction implements EventSink. A non-empty txnID that has already
 // been acknowledged is accepted immediately without reprocessing, including
 // across restarts.
 func (b *Bridge) HandleTransaction(ctx context.Context, txnID string, events []Event) error {
+	if b.isStopping() {
+		return context.Canceled
+	}
 	if txnID != "" {
 		seen, err := b.store.HasMatrixTransaction(ctx, txnID)
 		if err != nil {
@@ -373,12 +382,15 @@ func (b *Bridge) HandleTransaction(ctx context.Context, txnID string, events []E
 		}
 	}
 	for _, ev := range events {
+		if b.isStopping() {
+			return context.Canceled
+		}
 		err := b.handleEvent(ctx, ev)
 		if err == nil {
 			b.forgetAttempts(ev.ID)
 			continue
 		}
-		if ctx.Err() != nil || b.countAttempt(ev.ID) < maxAdmitAttempts {
+		if ctx.Err() != nil || b.isStopping() || b.countAttempt(ev.ID) < maxAdmitAttempts {
 			return fmt.Errorf("event %s: %w", ev.ID, err)
 		}
 		b.forgetAttempts(ev.ID)
@@ -478,16 +490,25 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		}
 	}
 	if room.State != model.MatrixRoomActive {
+		if b.isStopping() {
+			return context.Canceled
+		}
 		b.noticeLaterForEvent(room, ev.ID, "Not delivered: this bot isn't connected to Matrix right now.")
 		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		return nil
 	}
 	if ev.Type == "m.room.encrypted" {
+		if b.isStopping() {
+			return context.Canceled
+		}
 		b.noticeLaterForEvent(room, ev.ID, "Not delivered: Ratchet can't read encrypted messages.")
 		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		return nil
 	}
 	if problem != "" {
+		if b.isStopping() {
+			return context.Canceled
+		}
 		b.noticeLaterForEvent(room, ev.ID, problem)
 		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		return nil
@@ -497,16 +518,16 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		return nil // deleted meanwhile
 	}
 	if err != nil {
-		if isTransientDeliveryError(ctx, err) {
-			return err
+		if !b.isStopping() && isPermanentDeliveryError(err) {
+			// Known domain refusal that will never succeed on retry: acknowledge
+			// the transaction and tell the owner rather than stalling the
+			// homeserver queue with 503 retries.
+			log.Printf("ratchet [WARN] matrix: engine refused event %s for bot %s: %v", ev.ID, room.BotID, err)
+			b.noticeLaterForEvent(room, ev.ID, "Not delivered: Ratchet could not accept this message right now. Check the bot in Ratchet: "+b.deepLink(room.BotID))
+			_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
+			return nil
 		}
-		// Non-transient refusal (e.g. locked Pod, disabled account, or
-		// unconfigured LLM model): acknowledge the transaction and tell the
-		// owner rather than stalling the homeserver queue with 503 retries.
-		log.Printf("ratchet [WARN] matrix: engine refused event %s for bot %s: %v", ev.ID, room.BotID, err)
-		b.noticeLaterForEvent(room, ev.ID, "Not delivered: Ratchet could not accept this message right now. Check the bot in Ratchet: "+b.deepLink(room.BotID))
-		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
-		return nil
+		return err
 	}
 	_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 	b.spawn(noticeTimeout, func(ctx context.Context) {
@@ -515,38 +536,28 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 	return nil
 }
 
-// isTransientDeliveryError reports whether an error from Engine.SendUserMessageFrom
-// should be retried by returning HTTP 503 to the homeserver. Unknown errors
-// are treated as non-transient refusals so permanent rejections (such as an
-// unconfigured model) are surfaced in the room rather than stalling delivery.
-func isTransientDeliveryError(ctx context.Context, err error) bool {
+// permanentDeliveryErrors lists Engine.SendUserMessageFrom refusals that will
+// never succeed on retry and should be acknowledged (HTTP 200) with a visible
+// room notice rather than 503-retried. Everything not on this allowlist
+// (unknown errors, DB/closed-connection faults, context cancellation, shutdown)
+// is treated as transient and retried by the homeserver up to maxAdmitAttempts.
+//
+// Forward compatibility with master: add model.ErrNoLLMConfigured and
+// model.ErrBotModelUnavailable here when merging master's LLM-ready gate.
+var permanentDeliveryErrors = []error{
+	model.ErrPodLocked,
+	model.ErrUserDisabled,
+	model.ErrUserQuotaExceeded,
+	model.ErrPodImageNotApproved,
+	model.ErrEncryptedPodsUnavailable,
+}
+
+func isPermanentDeliveryError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	var temp interface{ Temporary() bool }
-	if errors.As(err, &temp) && temp.Temporary() {
-		return true
-	}
-	var timeout interface{ Timeout() bool }
-	if errors.As(err, &timeout) && timeout.Timeout() {
-		return true
-	}
-	low := strings.ToLower(err.Error())
-	for _, s := range []string{
-		"database is locked",
-		"database table is locked",
-		"sqlite_busy",
-		"sqlite_locked",
-		"disk i/o",
-		"i/o error",
-		"temporarily unavailable",
-		"try again",
-		"deadlock",
-	} {
-		if strings.Contains(low, s) {
+	for _, target := range permanentDeliveryErrors {
+		if errors.Is(err, target) {
 			return true
 		}
 	}

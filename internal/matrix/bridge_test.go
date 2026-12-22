@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1448,17 +1449,20 @@ func TestNonTransientEngineRefusalHandledWithNotice(t *testing.T) {
 	e.enable()
 	ctx := context.Background()
 
+	// Allowlisted permanent refusals are acknowledged immediately (200) with a
+	// visible sanitized notice and recorded as seen.
 	refusals := []error{
 		model.ErrPodLocked,
 		model.ErrUserDisabled,
-		errors.New("no LLM model configured for this bot (409)"),
+		model.ErrUserQuotaExceeded,
+		model.ErrPodImageNotApproved,
 	}
 	for i, refusal := range refusals {
 		before := len(e.hs.bodies(e.room().RoomID))
 		e.eng.err = refusal
 		ev := e.event(me, fmt.Sprintf("prompt %d", i))
 		if err := e.b.HandleTransaction(ctx, fmt.Sprintf("txn-refuse-%d", i), []Event{ev}); err != nil {
-			t.Fatalf("refusal %v returned error (must not 503-retry): %v", refusal, err)
+			t.Fatalf("allowlisted refusal %v returned error (must not 503-retry): %v", refusal, err)
 		}
 		e.eventually("refusal notice posted", func() bool {
 			return len(e.hs.bodies(e.room().RoomID)) == before+1
@@ -1468,12 +1472,57 @@ func TestNonTransientEngineRefusalHandledWithNotice(t *testing.T) {
 		if !strings.Contains(last, "could not accept this message") || !strings.Contains(last, e.b.deepLink(e.bot.ID)) {
 			t.Fatalf("refusal notice = %q, want link to Ratchet", last)
 		}
-		if strings.Contains(last, "409") {
-			t.Fatalf("refusal notice leaked raw internal error: %q", last)
+		if seen, err := e.st.HasMatrixSeenEvent(ctx, ev.ID); err != nil || !seen {
+			t.Fatalf("allowlisted refusal event %s seen=(%v,%v), want (true,nil)", ev.ID, seen, err)
 		}
 	}
 	if got := e.prompts(); len(got) != 0 {
 		t.Fatalf("refused prompts unexpectedly delivered: %q", got)
+	}
+
+	// Non-allowlisted errors (closed DB on shutdown, unknown errors) MUST be
+	// treated as transient: not acknowledged, not recorded as seen, and
+	// delivered once the homeserver retries after recovery.
+	for _, errCase := range []error{
+		sql.ErrConnDone,
+		errors.New("sql: database is closed"),
+		errors.New("unexpected transient store failure"),
+	} {
+		e.eng.err = errCase
+		ev := e.event(me, "prompt during "+errCase.Error())
+		txnID := "txn-" + ev.ID
+		if err := e.b.HandleTransaction(ctx, txnID, []Event{ev}); err == nil {
+			t.Fatalf("expected %v to be treated as transient (503 retry), got nil", errCase)
+		}
+		if seen, err := e.st.HasMatrixSeenEvent(ctx, ev.ID); err != nil || seen {
+			t.Fatalf("transient error %v must not mark event %s seen (seen=%v, err=%v)", errCase, ev.ID, seen, err)
+		}
+		if seenTxn, err := e.st.HasMatrixTransaction(ctx, txnID); err != nil || seenTxn {
+			t.Fatalf("transient error %v must not mark txn %s seen (seen=%v, err=%v)", errCase, txnID, seenTxn, err)
+		}
+		// Homeserver retries after recovery -> prompt is delivered cleanly.
+		e.eng.err = nil
+		if err := e.b.HandleTransaction(ctx, txnID, []Event{ev}); err != nil {
+			t.Fatalf("retry after %v failed: %v", errCase, err)
+		}
+	}
+	if got := e.prompts(); len(got) != 3 {
+		t.Fatalf("expected all 3 retried prompts to be delivered, got %q", got)
+	}
+
+	// While the bridge is stopping, never acknowledge or record undelivered
+	// events as seen (even if retried > maxAdmitAttempts or allowlisted).
+	e.eng.err = model.ErrPodLocked
+	evStop := e.event(me, "arrived during shutdown")
+	e.stop()
+	if err := e.b.HandleTransaction(ctx, "txn-stopping", []Event{evStop}); err == nil {
+		t.Fatal("expected HandleTransaction while stopping to return error")
+	}
+	if seen, err := e.st.HasMatrixSeenEvent(ctx, evStop.ID); err != nil || seen {
+		t.Fatalf("event handled while stopping must not be recorded as seen: (%v, %v)", seen, err)
+	}
+	if seenTxn, err := e.st.HasMatrixTransaction(ctx, "txn-stopping"); err != nil || seenTxn {
+		t.Fatalf("txn handled while stopping must not be recorded as seen: (%v, %v)", seenTxn, err)
 	}
 }
 
