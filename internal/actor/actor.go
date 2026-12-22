@@ -396,12 +396,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		if bot.IsTask() {
 			e.reconcileTaskFallbackNotice(ctx, pod, &bot, target)
 		}
-		// Pre-turn overflow check: a live switch to a model with a smaller
-		// context window can leave the existing thread over budget before the
-		// first LLM call. Compact first; if still over budget, surface a
-		// legible error instead of looping on provider 400s.
-		if iter == 0 || (lastCheckedWindow > 0 && target != nil && target.ContextWindow > 0 && target.ContextWindow < lastCheckedWindow) {
-			if target != nil && target.ContextWindow > 0 {
+		// Pre-turn overflow check for tasks: a live switch to a model with a
+		// smaller context window can leave an in-flight task over budget before
+		// the LLM call. Compact first; if still over budget, surface a legible
+		// error instead of looping on provider 400s.
+		if bot.IsTask() && target != nil && !target.IsEnvFallback &&
+			(iter == 0 || (lastCheckedWindow > 0 && target.ContextWindow > 0 && target.ContextWindow < lastCheckedWindow)) {
+			if target.ContextWindow > 0 {
 				lastCheckedWindow = target.ContextWindow
 			}
 			if ok, overflowNotice := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
@@ -1333,10 +1334,46 @@ func promptBudgetForWindow(window, replyReserve int) int {
 	return 0
 }
 
+// estimatePromptTokensLocal computes a fast, side-effect-free token estimate
+// matching compaction.Compactor's heuristic (~4 chars/token) so the pre-turn
+// overflow gate avoids redundant Compactor.ContextUsage calls on normal turns.
+func estimatePromptTokensLocal(systemPrefix string, checkpoint *model.Checkpoint, recent []model.Message, tools []model.ToolDefinition) int {
+	est := func(s string) int {
+		if s == "" {
+			return 0
+		}
+		return (len(s) + 3) / 4
+	}
+	total := est(systemPrefix)
+	if len(tools) > 0 {
+		if raw, err := json.Marshal(tools); err == nil {
+			total += (len(raw) + 3) / 4
+		}
+	}
+	if checkpoint != nil {
+		total += est(checkpoint.SummaryMarkdown) + 20
+	}
+	for _, m := range recent {
+		if m.EventType == model.EventErrorNotice || m.Role == "system" {
+			continue
+		}
+		total += est(m.Content)
+		if m.Role != "assistant" {
+			total += est(m.ReasoningContent)
+		}
+		for _, tc := range m.ToolCalls {
+			total += est(tc.Function.Name) + est(tc.Function.Arguments) + 20
+		}
+	}
+	return total
+}
+
 // ensureFitsContextWindow checks whether the assembled prompt exceeds the
 // resolved model's prompt budget (e.g. after a live switch to a smaller-window
-// task model). If over budget, it runs automatic compaction first and rebuilds
-// the prompt; if still over budget, it returns ok=false with a legible notice.
+// task model). Uses a side-effect-free local estimate first so normal turns
+// make zero extra Compactor.ContextUsage calls. When over budget, it runs
+// automatic compaction first and rebuilds the prompt; if still over budget, it
+// returns ok=false with a legible notice.
 func (e *Engine) ensureFitsContextWindow(
 	ctx, turnCtx context.Context,
 	pod model.Pod,
@@ -1353,9 +1390,25 @@ func (e *Engine) ensureFitsContextWindow(
 		return true, ""
 	}
 	ctxBot := e.applyResolvedTargetContext(bot, target)
+	window := ctxBot.ContextWindow
+	if window <= 0 {
+		window = e.deps.Cfg.DefaultContextTokens
+	}
+	if window <= 0 {
+		return true, ""
+	}
 	overhead := e.promptOverheadFor(pod, ctxBot, target)
+	budget := promptBudgetForWindow(window, overhead.MaxTokens)
+	if budget <= 0 {
+		return true, ""
+	}
+	if estimatePromptTokensLocal(systemPrefix, *checkpoint, *promptRecent, overhead.Tools) <= budget {
+		return true, ""
+	}
 	usage := e.deps.Compactor.ContextUsage(ctxBot, *checkpoint, *promptRecent, systemPrefix, overhead)
-	budget := promptBudgetForWindow(usage.Window, overhead.MaxTokens)
+	if usage.Window > 0 {
+		budget = promptBudgetForWindow(usage.Window, overhead.MaxTokens)
+	}
 	if usage.Window <= 0 || budget <= 0 || usage.Tokens <= budget {
 		return true, ""
 	}

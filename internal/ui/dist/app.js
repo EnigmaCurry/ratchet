@@ -4258,6 +4258,7 @@ function renderBotRow(bot) {
 }
 
 function taskModelBadgeHTML(task, parent) {
+  if (typeof resolveTaskModelBadge !== "function") return "";
   const info = resolveTaskModelBadge(task, parent, typeof accountLLMCache !== "undefined" ? accountLLMCache : null, state.me);
   if (!info) return "";
   return `<span class="task-model-badge${info.unavailable ? " unavailable" : ""}" title="${escAttr(info.title)}">${esc(info.label)}</span>`;
@@ -4281,7 +4282,7 @@ function renderTaskRow(task) {
   const podIdAttr = task.pod_id || (pod && pod.id) || "";
   const desc = String(task.task_description || "").trim();
   const parent = findParentBot(task.id);
-  const modelBadge = locked ? "" : taskModelBadgeHTML(task, parent);
+  const modelBadge = locked || typeof taskModelBadgeHTML !== "function" ? "" : taskModelBadgeHTML(task, parent);
   return `
     <div class="task-row ${selected ? "selected" : ""} ${tiled ? "is-tiled" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" ${desc ? `title="${escAttr(desc)}"` : ""} data-action="select-bot" data-bot-id="${escAttr(task.id)}" draggable="true" data-task-drag-id="${escAttr(task.id)}" data-task-pod-id="${escAttr(podIdAttr)}">
       <span class="task-status-dot ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}></span>
@@ -4941,7 +4942,7 @@ function updateTaskCreateCrossEndpointUI(root, bot, pod, llmData) {
   if (!needsExplicitConfirm && confirmCb) confirmCb.checked = false;
 }
 
-function openNewTaskOptionsModal(botId) {
+function openTaskOptionsModal(botId) {
   const bot = findBot(botId);
   if (!bot || isTaskBot(bot) || bot.archived) return;
   const pod = findPodForBot(bot.id);
@@ -4985,7 +4986,7 @@ function openNewTaskOptionsModal(botId) {
   });
 }
 
-async function saveNewTaskOptions(form) {
+async function submitTaskOptionsCreate(form) {
   const botId = form.dataset.botId;
   const bot = findBot(botId);
   const pod = findPodForBot(botId);
@@ -12507,7 +12508,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
         : bot.task_mode === "open_ended"
           ? `<span class="task-status-pill open" title="Open-ended task — stays open until you close it">Open-ended</span>`
           : "";
-  const taskModelBadge = isTask ? taskModelBadgeHTML(bot, parent) : "";
+  const taskModelBadge = isTask && typeof taskModelBadgeHTML === "function" ? taskModelBadgeHTML(bot, parent) : "";
   const titleInner = isTask
     ? `<button type="button" class="tile-parent-name" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr(`Open parent bot (${parent ? botLabel(parent) : "Parent"})`)}">${esc(parent ? botLabel(parent) : "Task")}</button><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${taskPill}${taskModelBadge}`
     : `<span class="tile-bot-name">${esc(botLabel(bot))}</span>${pod ? `<span class="tile-pod-sub">${esc(pod.display_name || pod.slug)}</span>` : ""}`;
@@ -22305,7 +22306,9 @@ function openBotModal(existing, podId, opts = {}) {
         const warn = root.querySelector("#bot-task-cross-endpoint-warn");
         const shareCb = root.querySelector("#bot-task-share-parent-context");
         if (!chatSel || !taskSel || !warn) return;
-        const cross = isCrossEndpointTaskModels(llmData || accountLLMCache, chatSel.value, taskSel.value, state.me);
+        const cross =
+          typeof isCrossEndpointTaskModels === "function" &&
+          isCrossEndpointTaskModels(llmData || (typeof accountLLMCache !== "undefined" ? accountLLMCache : null), chatSel.value, taskSel.value, state.me);
         if (!cross) {
           warn.hidden = true;
           warn.innerHTML = "";
@@ -30229,7 +30232,7 @@ async function handleFormSubmit(form) {
   if (kind === "pod") return savePod(form);
   if (kind === "bot") return saveBot(form);
   if (kind === "task-edit") return saveEditTask(form);
-  if (kind === "task-create-options") return saveNewTaskOptions(form);
+  if (kind === "task-create-options") return submitTaskOptionsCreate(form);
   if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);
@@ -41005,7 +41008,7 @@ document.addEventListener("click", (e) => {
       void newTaskMenuAction(el.dataset.botId);
       break;
     case "new-task-options":
-      openNewTaskOptionsModal(el.dataset.botId);
+      openTaskOptionsModal(el.dataset.botId);
       break;
     case "bot-menu-archive": {
       const b = findBot(el.dataset.botId);
