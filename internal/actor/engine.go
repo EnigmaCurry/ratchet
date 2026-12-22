@@ -1158,7 +1158,8 @@ func (e *Engine) measureContextUsage(ctx context.Context, pod model.Pod, bot mod
 	if err != nil {
 		return
 	}
-	e.recordContextUsage(pod, bot.ID, e.deps.Compactor.ContextUsage(bot, checkpoint, recent, systemPrefix, e.promptOverhead(pod, bot)))
+	promptRecent := e.preparePromptMessages(ctx, pod, bot, checkpoint, recent)
+	e.recordContextUsage(pod, bot.ID, e.deps.Compactor.ContextUsage(bot, checkpoint, promptRecent, systemPrefix, e.promptOverhead(pod, bot)))
 }
 
 // recordContextUsage keeps u as the bot's live context usage and publishes a

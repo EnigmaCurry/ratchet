@@ -329,6 +329,25 @@ func FormatBotMessagePrompt(sender, senderPodSlug string, crossPod bool, rawCont
 	)
 }
 
+// FormatOpenEndedTaskBriefPrompt frames the opening handoff message of a
+// bot-started open-ended task as the user's brief passed on by its parent bot,
+// rather than a peer-bot message expecting a send_bot_message reply. The
+// persisted SQLite event stays untouched for provenance.
+func FormatOpenEndedTaskBriefPrompt(parentName, rawContent string) string {
+	who := strings.TrimSpace(parentName)
+	if who == "" {
+		who = "parent bot"
+	}
+	body := rawContent
+	if strings.HasPrefix(body, `<event type="bot_message"`) {
+		body = `<event type="task_brief"` + strings.TrimPrefix(body, `<event type="bot_message"`)
+	}
+	return fmt.Sprintf(
+		"[Task Brief handed off by %q on behalf of the human user — this open-ended task has its own chat with the user. Address the human user directly here and work interactively with them; do NOT call send_bot_message back to %q unless explicitly asked.]\n%s",
+		who, who, body,
+	)
+}
+
 // Mailbox event statuses.
 const (
 	MailboxAdmitting      = "admitting"
@@ -439,7 +458,7 @@ type Bot struct {
 	StateSeq            uint64            `json:"state_seq,omitempty"`
 	SortOrder           int               `json:"sort_order"`
 	Archived            bool              `json:"archived"`
-	DisableAutoTasks    bool              `json:"disable_auto_tasks,omitempty"`
+	DisableAutoTasks    bool              `json:"disable_auto_tasks"`
 	ActiveScheduleCount int               `json:"active_schedule_count"`
 	CreatedAt           time.Time         `json:"created_at"`
 

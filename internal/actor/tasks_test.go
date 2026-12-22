@@ -412,6 +412,103 @@ func TestDisableAutoTasksGatingAndNextTurnEffect(t *testing.T) {
 	}
 }
 
+func TestOpenEndedTaskOpeningBriefFraming(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "coder")
+
+	// Queue one assistant reply for the open-ended task's turn 1 and one for a one-off task's turn 1.
+	env.llm.byModel[parent.Model] = []model.ChatResponse{
+		{Content: "Let's design the todo app together!"},
+		{Content: "Installed ripgrep."},
+	}
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: parent, chainID: "c-parent", hop: 0}
+	if _, err := env.engine.toolStartTask(tc, map[string]any{
+		"title":       "Build todo app",
+		"description": "Build a small todo web app interactively",
+		"mode":        model.TaskModeOpenEnded,
+		"prompt":      "Build a todo web app with the user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() >= 1 }, "open-ended task turn 1")
+
+	tasks, _ := env.store.ListTasksByParent(ctx, parent.ID)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	openTask := tasks[0]
+
+	// Stored DB message preserves full bot_message provenance for later stages.
+	storedMsgs, _ := env.store.ListMessages(ctx, openTask.ID, 0, 0)
+	var storedOpening *model.Message
+	for i := range storedMsgs {
+		if storedMsgs[i].Role == "user" {
+			storedOpening = &storedMsgs[i]
+			break
+		}
+	}
+	if storedOpening == nil {
+		t.Fatal("missing stored opening message")
+	}
+	if storedOpening.EventType != model.EventBotMessage || storedOpening.Sender != "coder" || storedOpening.SenderPodID != pod.ID || storedOpening.HopCount != 1 || storedOpening.ChainID == "" {
+		t.Errorf("stored opening provenance altered: %+v", *storedOpening)
+	}
+
+	// What the model ACTUALLY sees on turn 1 must read as a user brief handed
+	// off by coder, with NO instruction to reply to coder via send_bot_message.
+	req := env.llm.requests[0]
+	if len(req.Messages) < 2 {
+		t.Fatalf("expected system + opening message, got %d", len(req.Messages))
+	}
+	sysMsg := req.Messages[0].Content
+	turn1User := req.Messages[1].Content
+	if !strings.Contains(sysMsg, "Mode: open_ended") || !strings.Contains(sysMsg, "You cannot call complete_task") {
+		t.Errorf("open-ended system prompt missing mode/rules: %s", sysMsg)
+	}
+	if !strings.Contains(turn1User, "Task Brief") || !strings.Contains(turn1User, "Build a todo web app with the user") {
+		t.Errorf("open-ended turn 1 missing task brief framing: %q", turn1User)
+	}
+	for _, forbidden := range []string{
+		"NOT the human user",
+		"Peer Bot Message",
+		`to reply to this bot, call send_bot_message`,
+		`<event type="bot_message"`,
+	} {
+		if strings.Contains(turn1User, forbidden) {
+			t.Errorf("open-ended turn 1 must NOT contain %q, got:\n%s", forbidden, turn1User)
+		}
+	}
+
+	// Contrast: a one-off bot-started task keeps today's Peer Bot Message framing.
+	if _, err := env.engine.toolStartTask(tc, map[string]any{
+		"title":       "Install ripgrep",
+		"description": "Install ripgrep via mise",
+		"mode":        model.TaskModeOneOff,
+		"prompt":      "Install ripgrep",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() >= 2 }, "one-off task turn 1")
+	oneOffTurn1 := env.llm.requests[1].Messages[1].Content
+	if !strings.Contains(oneOffTurn1, "Peer Bot Message") {
+		t.Errorf("one-off task turn 1 should keep Peer Bot Message framing, got:\n%s", oneOffTurn1)
+	}
+
+	// toolSendToTask return text is mode-aware for open-ended tasks.
+	sendOut, err := env.engine.toolSendToTask(tc, map[string]any{
+		"task_id": openTask.ID,
+		"message": "Also support dark mode",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(sendOut, "woken automatically when the task reports back") {
+		t.Errorf("toolSendToTask for open-ended task must not promise automatic report-back wakeup: %q", sendOut)
+	}
+}
+
 func TestStartTaskCreatesTaskAndEnqueuesInitialWork(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-1", "pod1")

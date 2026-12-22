@@ -2004,7 +2004,11 @@ func (s *Server) handleGetBuiltinSystemPrompt(w http.ResponseWriter, r *http.Req
 			bot = b
 		}
 	} else {
-		bot = model.Bot{PodID: pod.ID}
+		disableAuto := r.URL.Query().Get("disable_auto_tasks")
+		bot = model.Bot{
+			PodID:            pod.ID,
+			DisableAutoTasks: disableAuto == "1" || strings.EqualFold(disableAuto, "true"),
+		}
 	}
 	if s.deps.Actor == nil {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")

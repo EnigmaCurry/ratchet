@@ -264,9 +264,34 @@ func TestDisableAutoTasksSettingsAPIAndManualTaskCreation(t *testing.T) {
 	}
 
 	// PUT disable_auto_tasks=false re-enables automatic tasks.
+	// Raw JSON response AND bot_updated SSE payload must explicitly include
+	// "disable_auto_tasks":false (no omitempty) so live tabs clear stale true.
+	sseBefore := len(e.hub.events())
 	rec = e.do(t, http.MethodPut, "/api/bots/"+bot.ID, `{"name":"builder","disable_auto_tasks":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("put disable_auto_tasks=false = %d: %s", rec.Code, rec.Body.String())
+	}
+	var rawResp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := rawResp["disable_auto_tasks"]; !ok || v != false {
+		t.Fatalf("PUT response must explicitly serialize disable_auto_tasks=false, got ok=%v val=%v body=%s", ok, v, rec.Body.String())
+	}
+	var sawFalseSSE bool
+	for _, ev := range e.hub.events()[sseBefore:] {
+		if ev.Type != "bot_updated" || ev.BotID != bot.ID {
+			continue
+		}
+		bJSON, _ := json.Marshal(ev.Payload)
+		var rawEv map[string]any
+		_ = json.Unmarshal(bJSON, &rawEv)
+		if v, ok := rawEv["disable_auto_tasks"]; ok && v == false {
+			sawFalseSSE = true
+		}
+	}
+	if !sawFalseSSE {
+		t.Fatalf("bot_updated SSE payload must explicitly serialize disable_auto_tasks=false")
 	}
 	var reenabled model.Bot
 	_ = json.Unmarshal(rec.Body.Bytes(), &reenabled)

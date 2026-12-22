@@ -178,7 +178,7 @@ func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
 		b.WriteString("Mode: open_ended (stays open until the user closes it)\n")
 		b.WriteString("Task rules:\n")
 		if bot.IsBotStartedTask() {
-			b.WriteString("- You are the worker thread for this open-ended task under " + parentName + ": perform the requested work directly here and work interactively with the user without trying to auto-close or notify the parent.\n")
+			b.WriteString("- You are the worker thread for this open-ended task under " + parentName + ": " + parentName + " passed on the user's request as your opening brief. Address the human user directly in this chat, perform the work here, and work interactively with them — do not try to auto-close or call send_bot_message back to " + parentName + ".\n")
 		} else {
 			b.WriteString("- You are the worker thread for this user-started task under " + parentName + ": perform the requested work directly here and work interactively with the user without trying to auto-close or notify the parent.\n")
 		}
@@ -186,6 +186,34 @@ func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
 		b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update.\n")
 	}
 	return b.String()
+}
+
+// preparePromptMessages returns a shallow copy of recent adjusted for prompt
+// building without mutating stored messages. For a bot-started open-ended task,
+// its opening handoff from the parent bot is reframed as the user's brief so
+// BuildPromptMessages does not wrap it with peer-bot reply instructions.
+func (e *Engine) preparePromptMessages(ctx context.Context, pod model.Pod, bot model.Bot, cp *model.Checkpoint, recent []model.Message) []model.Message {
+	if !bot.IsOpenEndedTask() || !bot.IsBotStartedTask() || len(recent) == 0 {
+		return recent
+	}
+	if cp != nil && cp.CoveredThroughSeq > 0 {
+		return recent
+	}
+	parentName := e.WorkspaceBotName(ctx, bot)
+	for i, m := range recent {
+		if m.EventType == model.EventErrorNotice || m.Role == "system" {
+			continue
+		}
+		if m.EventType == model.EventBotMessage && m.Sender == parentName && (m.SenderPodID == "" || m.SenderPodID == pod.ID) {
+			out := make([]model.Message, len(recent))
+			copy(out, recent)
+			out[i].EventType = model.EventUserMessage
+			out[i].Content = model.FormatOpenEndedTaskBriefPrompt(parentName, m.Content)
+			return out
+		}
+		break
+	}
+	return recent
 }
 
 // appendTaskEvent persists a structured task_event message on bot's thread and
@@ -711,6 +739,9 @@ func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error
 		chainID:       newChainID(),
 	}); err != nil {
 		return "", err
+	}
+	if task.IsOpenEndedTask() {
+		return fmt.Sprintf("Sent message to open-ended task %q. Open-ended tasks continue in their own chat and do not auto-close or report back on their own — end your turn now without polling.", taskID), nil
 	}
 	return fmt.Sprintf("Sent revision notes back to task %q.\nDo NOT poll list_tasks or read_task in a loop — end your turn now (or do independent work) and you will be woken automatically when the task reports back.", taskID), nil
 }

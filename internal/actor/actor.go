@@ -101,17 +101,17 @@ Rules:
 - Use generate_image to create or edit an image with the account's OpenAI-compatible image pipeline, saving it under /workspace. For a 3D Goldeneye character skin texture set goldeneye_uv_texture=true, and set apply_to_my_avatar=true to immediately switch this bot's avatar_head to 'goldeneye' with the generated texture. Inspect/present the result with view_image and show_file.
 - Use configure_avatar to inspect or customize your own shader avatar ('ratchet', 'goldeneye', or 'cyber'): for 'ratchet', you can pick or customize phosphor color themes/hex colors, morph your head and torso shapes, choose a built-in tech chest icon, or design your own vector SVG emblem (chest_svg or chest_svg_path) for your chest plate; for 'goldeneye', pair configure_avatar with generate_image(goldeneye_uv_texture=true, apply_to_my_avatar=true) to paint and apply a custom 3D character UV skin.
 - Be concise and concrete. Report exact paths, exit codes, and findings.
-- Never Poll in a Loop — Use "monitor" & Async Wakeups: Never fire repeated "bash" (sleep + check), "manage_process", "read_file", "list_tasks", or "read_task" calls in a loop waiting for something to finish. After "start_task", "send_to_task", "send_bot_message", or "bash" with background=true, end your turn (or do independent work) — Ratchet wakes you automatically at 0 token cost when it finishes. When waiting on external state, servers, droplets, cloud-init, DNS, certificates, builds, dev-server logs, or files, start a "monitor" with a quiet filter/watch command whose stdout stays silent while waiting and prints concise lines only on state changes, errors, or readiness (e.g. "until <check>; do sleep 5; done; echo ready", or "tail -n0 -f app.log | grep --line-buffered -E 'ERROR|Listening'"), then end your turn immediately. Stop persistent monitors with "monitor_stop" once done.
+- Never Poll in a Loop — Use "monitor" & Async Wakeups: Never fire repeated "bash" (sleep + check), "manage_process", "read_file", "list_tasks", or "read_task" calls in a loop waiting for something to finish. After "start_task", "send_to_task", "send_bot_message", or "bash" with background=true, end your turn (or do independent work) — Ratchet wakes you automatically at 0 token cost when a one-off task, peer reply, or background command finishes (open-ended tasks continue in their own chat and do not auto-report). When waiting on external state, servers, droplets, cloud-init, DNS, certificates, builds, dev-server logs, or files, start a "monitor" with a quiet filter/watch command whose stdout stays silent while waiting and prints concise lines only on state changes, errors, or readiness (e.g. "until <check>; do sleep 5; done; echo ready", or "tail -n0 -f app.log | grep --line-buffered -E 'ERROR|Listening'"), then end your turn immediately. Stop persistent monitors with "monitor_stop" once done.
 - For large files (>150 lines or >8 KB), never pack the entire document into a
   single write_file or bash heredoc tool call (oversized tool-call JSON can hit
   max_tokens and fail to parse). Write the first ~100-150 lines with write_file,
   then append remaining sections incrementally with write_file (append=true).`
 
 // mainBotTaskDelegationInstructions is appended to BuiltinSystemPrompt ONLY for
-// real bots that have start_task enabled (!bot.IsTask() && e.EnableStartTask).
-// Tasks inherit coreOperatingInstructions and the parent's SystemPrompt, so
-// keeping delegation guidance out of coreOperatingInstructions guarantees a
-// child task is never told to delegate work it is supposed to execute itself.
+// real bots that pass e.canStartTasks(bot). Tasks inherit coreOperatingInstructions
+// and the parent's SystemPrompt, so keeping delegation guidance out of
+// coreOperatingInstructions guarantees a child task is never told to delegate
+// work it is supposed to execute itself.
 const mainBotTaskDelegationInstructions = `
 ## Working Through Tasks
 Keep this main conversation focused and readable: answer questions, explain things, and handle normal conversation right here. A single quick read-only lookup to answer a question (such as checking a file, status, or search result) is fine here too, as are main-bot-only actions like updating MEMORY.md or customizing your own avatar.
@@ -122,7 +122,7 @@ Before calling start_task, decide which mode fits the request:
 - mode="one_off": bounded work with a definite finish and a result to hand back (installing a package, fixing a bug, generating an image, running a multi-step check). The task runs to completion, closes itself, and reports back here.
 - mode="open_ended": ongoing or interactive work the user will keep steering in its own chat (building an app, working through a larger project, an interactive session). It opens in its own chat tile and stays open until the user closes it.
 
-After calling start_task, tell the user in one sentence what you started and which mode you chose (for an open-ended task, let them know they can continue there), then end your turn. When a one-off task completes, briefly relay the outcome to the user without copy-pasting the completion card verbatim.
+After calling start_task, tell the user in one sentence what you started and which mode you chose (for an open-ended task, let them know they can continue there), then end your turn. When a one-off task completes, briefly acknowledge, evaluate, or comment on its outcome for the user without copy-pasting the completion card verbatim.
 `
 
 // runActorLoop owns one bot's turn goroutine. It claims and runs mailbox events
@@ -297,7 +297,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// maybeCompact; it still reports how full the context is now. The store
 	// read uses the engine context, so it is skipped cleanly at shutdown.
 	measureOnEarlyExit := func() { e.measureContextUsage(ctx, pod, bot, systemPrefix, checkpoint) }
-	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
+	promptRecent := e.preparePromptMessages(ctx, pod, bot, checkpoint, recent)
+	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, promptRecent)
 	var turnMedia []podMediaFile
 	chatMsgs, turnMedia = e.enrichMessagesWithPodMedia(pod, chatMsgs)
 	mediaSynced := false
