@@ -64,6 +64,7 @@ const sandbox = {
   parseInterviewPrompt: () => null,
   parseSecretPrompt: () => null,
   parseUserAlert: () => null,
+  parseModelUnavailableNotice: () => null,
   getSecretDraft: () => ({}),
   fmtShortWhen: () => "10:00 AM",
   fmtDate: () => "Dec 21, 10:00 AM",

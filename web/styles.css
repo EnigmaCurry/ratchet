@@ -1815,6 +1815,31 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
 .msg-copy-btn.push-right { margin-left: auto; }
 .msg-copy-btn.step-copy-btn { margin-left: auto; }
 .activity-step-head .step-status + .msg-copy-btn.step-copy-btn { margin-left: 0; }
+:where(
+  .msg.assistant:hover > .turn-bar,
+  .msg.assistant:focus-within > .turn-bar,
+  .turn-drawer.thought:hover,
+  .turn-drawer.thought:focus-within,
+  .turn-live-row:hover,
+  .turn-live-row:focus-within,
+  .turn-live-thought-wrap:hover,
+  .turn-live-thought-wrap:focus-within,
+  .activity-step:hover,
+  .activity-step:focus-within,
+  .bot-inbound-card:hover,
+  .bot-inbound-card:focus-within,
+  .event-card:hover,
+  .event-card:focus-within,
+  .alert-card:hover,
+  .alert-card:focus-within,
+  .task-event-card:hover,
+  .task-event-card:focus-within,
+  .task-completion-card:hover,
+  .task-completion-card:focus-within
+) .msg-copy-btn,
+:where(.turn-interim-note:hover, .turn-interim-note:focus-within) > .msg-copy-btn {
+  opacity: 0.85;
+}
 .msg-copy-btn:hover {
   opacity: 1;
   color: var(--text);
@@ -1835,30 +1860,6 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   border-color: rgba(126, 231, 135, 0.4);
   background: rgba(126, 231, 135, 0.08);
 }
-.msg.assistant:hover > .turn-bar .msg-copy-btn,
-.msg.assistant:focus-within > .turn-bar .msg-copy-btn,
-.turn-drawer.thought:hover .msg-copy-btn,
-.turn-drawer.thought:focus-within .msg-copy-btn,
-.turn-live-row:hover .msg-copy-btn,
-.turn-live-row:focus-within .msg-copy-btn,
-.turn-live-thought-wrap:hover .msg-copy-btn,
-.turn-live-thought-wrap:focus-within .msg-copy-btn,
-.turn-interim-note:hover > .msg-copy-btn,
-.turn-interim-note:focus-within > .msg-copy-btn,
-.activity-step:hover .msg-copy-btn,
-.activity-step:focus-within .msg-copy-btn,
-.bot-inbound-card:hover .msg-copy-btn,
-.bot-inbound-card:focus-within .msg-copy-btn,
-.event-card:hover .msg-copy-btn,
-.event-card:focus-within .msg-copy-btn,
-.alert-card:hover .msg-copy-btn,
-.alert-card:focus-within .msg-copy-btn,
-.task-event-card:hover .msg-copy-btn,
-.task-event-card:focus-within .msg-copy-btn,
-.task-completion-card:hover .msg-copy-btn,
-.task-completion-card:focus-within .msg-copy-btn {
-  opacity: 0.85;
-}
 .msg-copy-btn.floating {
   background: rgba(11, 14, 20, 0.78);
   border-color: var(--border);
@@ -1873,28 +1874,33 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   border-color: rgba(126, 231, 135, 0.4);
 }
 @media (hover: none), (pointer: coarse) {
-  /* Show one copy button per bot message / turn-level output at reduced prominence */
+  /* Show turn-level copy buttons (including the single live-row button) at reduced prominence */
   .msg-copy-btn {
     opacity: 0.45;
+    visibility: visible;
+    pointer-events: auto;
     width: 24px;
     height: 22px;
   }
+  /* Hide per-step and collapsed-details copy buttons on touch and remove them from Tab order */
+  :where(.activity-step:not(.step-actions-open):not(:focus-within)) .msg-copy-btn,
+  :where(.task-event-output:not([open]) > summary, .task-completion-output:not([open]) > summary) > .msg-copy-btn {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  /* Reveal per-step copy buttons when the step is tapped open or contains focus */
+  :where(.activity-step.step-actions-open, .activity-step:focus-within) .msg-copy-btn {
+    opacity: 0.72;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  /* Active, keyboard focus, and copied states always win over hidden/dimmed rules */
   .msg-copy-btn:active,
   .msg-copy-btn:focus-visible,
   .msg-copy-btn.copied {
     opacity: 1;
-    pointer-events: auto;
-  }
-  /* Hide per-step and live-row copy buttons by default on touch; reveal per-step ones when a step is expanded */
-  .turn-live-row .live-cmd-copy-btn,
-  .activity-step .msg-copy-btn,
-  .task-event-output:not([open]) > summary > .msg-copy-btn,
-  .task-completion-output:not([open]) > summary > .msg-copy-btn {
-    opacity: 0;
-    pointer-events: none;
-  }
-  .activity-step.step-actions-open .msg-copy-btn {
-    opacity: 0.72;
+    visibility: visible;
     pointer-events: auto;
   }
 }

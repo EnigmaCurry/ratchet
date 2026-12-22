@@ -9866,7 +9866,7 @@ function isUserSelectingIn(containerEl) {
 
 const SELECTION_BLOCK_TAGS = new Set([
   "P", "DIV", "LI", "H1", "H2", "H3", "H4", "H5", "H6",
-  "BLOCKQUOTE", "PRE", "TR", "BR", "HR", "SECTION", "ARTICLE",
+  "BLOCKQUOTE", "PRE", "TR", "TD", "TH", "BR", "HR", "SECTION", "ARTICLE",
   "DT", "DD", "FIGCAPTION", "SUMMARY",
 ]);
 
@@ -9881,6 +9881,7 @@ function isSelectionSkippedElement(el) {
       el.classList.contains("code-block-head") ||
       el.classList.contains("visual-toolbar") ||
       el.classList.contains("thought-drawer-actions") ||
+      el.classList.contains("md-heading-anchor") ||
       el.classList.contains("stream-cursor"))
   ) {
     return true;
@@ -9949,13 +9950,510 @@ function normalizeForSelectionMatch(s) {
   return String(s ?? "").replace(/\s+/g, " ").trim();
 }
 
-function stripMarkdownForSelectionMatch(s) {
-  return String(s ?? "")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, "")
-    .replace(/[`*_~]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+function extractStreamRawContext(scopeEl, points = []) {
+  if (!scopeEl) return null;
+  const streamContent =
+    scopeEl.classList && scopeEl.classList.contains("stream-content")
+      ? scopeEl
+      : typeof scopeEl.querySelector === "function"
+        ? scopeEl.querySelector(".stream-content")
+        : null;
+  if (!streamContent) return null;
+
+  for (const pt of points) {
+    pt.rawOffset = -1;
+    pt.inRawSeg = false;
+  }
+
+  const parts = [];
+  let len = 0;
+  let needBlockSep = false;
+
+  const pushStr = (str) => {
+    if (!str) return;
+    parts.push(str);
+    len += str.length;
+  };
+
+  const walkNode = (node, inRawSeg, renderedTable) => {
+    const kids = node.childNodes || [];
+    for (let ci = 0; ci < kids.length; ci++) {
+      for (const pt of points) {
+        if (pt.node === node && pt.offset === ci && pt.rawOffset < 0) {
+          pt.rawOffset = len;
+          pt.inRawSeg = inRawSeg;
+        }
+      }
+      const c = kids[ci];
+      if (c.nodeType === 3) {
+        const data = c.data || "";
+        for (const pt of points) {
+          if (pt.node === c && pt.rawOffset < 0) {
+            pt.rawOffset = len + Math.max(0, Math.min(pt.offset, data.length));
+            pt.inRawSeg = inRawSeg;
+          }
+        }
+        pushStr(data);
+      } else if (c.nodeType === 1) {
+        if (isSelectionSkippedElement(c)) continue;
+        if (renderedTable && (c.tagName === "TR" || c.tagName === "TD" || c.tagName === "TH")) {
+          if (len > 0 && parts.length) {
+            const last = parts[parts.length - 1];
+            const sep = c.tagName === "TR" ? "\n" : " ";
+            if (last && !last.endsWith("\n") && !last.endsWith(" ")) pushStr(sep);
+          }
+        }
+        walkNode(c, inRawSeg, renderedTable);
+      }
+    }
+    for (const pt of points) {
+      if (pt.node === node && pt.rawOffset < 0) {
+        pt.rawOffset = len;
+        pt.inRawSeg = inRawSeg;
+      }
+    }
+  };
+
+  for (const pt of points) {
+    if (pt.node === scopeEl && pt.offset === 0 && pt.rawOffset < 0) {
+      pt.rawOffset = 0;
+      const firstSeg = streamContent.children && streamContent.children[0];
+      pt.inRawSeg = Boolean(firstSeg && firstSeg.dataset && firstSeg.dataset.segKind === "text");
+    }
+  }
+
+  const segNodes = streamContent.childNodes || [];
+  for (let si = 0; si < segNodes.length; si++) {
+    for (const pt of points) {
+      if (pt.node === streamContent && pt.offset === si && pt.rawOffset < 0) {
+        pt.rawOffset = len;
+        const nextSeg = segNodes[si];
+        pt.inRawSeg = Boolean(nextSeg && nextSeg.dataset && nextSeg.dataset.segKind === "text");
+      }
+    }
+    const seg = segNodes[si];
+    if (!seg || seg.nodeType !== 1) continue;
+    const kind = seg.dataset && seg.dataset.segKind;
+    if (kind === "text") {
+      const segKids = seg.childNodes || [];
+      for (let pi = 0; pi < segKids.length; pi++) {
+        for (const pt of points) {
+          if (pt.node === seg && pt.offset === pi && pt.rawOffset < 0) {
+            pt.rawOffset = len;
+            pt.inRawSeg = true;
+          }
+        }
+        const p = segKids[pi];
+        if (!p || p.nodeType !== 1 || isSelectionSkippedElement(p)) continue;
+        if (needBlockSep && len > 0) pushStr("\n\n");
+        needBlockSep = false;
+        walkNode(p, true, false);
+        needBlockSep = true;
+      }
+      for (const pt of points) {
+        if (pt.node === seg && pt.rawOffset < 0) {
+          pt.rawOffset = len;
+          pt.inRawSeg = true;
+        }
+      }
+    } else if (kind === "table-done") {
+      if (needBlockSep && len > 0) pushStr("\n\n");
+      needBlockSep = false;
+      walkNode(seg, false, true);
+      needBlockSep = true;
+    } else {
+      walkNode(seg, false, false);
+    }
+  }
+
+  for (const pt of points) {
+    if ((pt.node === streamContent || pt.node === scopeEl) && pt.rawOffset < 0) {
+      pt.rawOffset = len;
+    }
+  }
+
+  if (points.some((pt) => pt.rawOffset < 0)) return null;
+  return { rawDoc: parts.join(""), points };
+}
+
+function findFencedCodeBlocks(doc) {
+  const blocks = [];
+  const s = String(doc || "");
+  let pos = 0;
+  let open = null;
+  while (pos <= s.length) {
+    const nl = s.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? s.length : nl;
+    const nextPos = nl < 0 ? s.length + 1 : nl + 1;
+    const line = s.slice(pos, lineEnd);
+    if (!open) {
+      const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (m && !(m[1][0] === "`" && m[2].includes("`"))) {
+        open = {
+          openLineStart: pos,
+          openLineEnd: lineEnd,
+          openLine: line,
+          bodyStart: Math.min(nextPos, s.length),
+          fenceChar: m[1][0],
+          fenceLen: m[1].length,
+        };
+      }
+    } else {
+      const cm = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (cm && cm[1][0] === open.fenceChar && cm[1].length >= open.fenceLen) {
+        blocks.push({
+          ...open,
+          bodyEnd: pos,
+          closeLineStart: pos,
+          closeLineEnd: lineEnd,
+          closed: true,
+        });
+        open = null;
+      }
+    }
+    if (nl < 0) break;
+    pos = nextPos;
+  }
+  if (open) {
+    blocks.push({
+      ...open,
+      bodyEnd: s.length,
+      closeLineStart: s.length,
+      closeLineEnd: s.length,
+      closed: false,
+    });
+  }
+  return blocks;
+}
+
+function dedentNestedListSnippet(rawDoc, startOff, snippet) {
+  let baseIndent = 0;
+  if (typeof rawDoc === "string" && typeof startOff === "number") {
+    const lineStart = rawDoc.lastIndexOf("\n", Math.max(0, startOff - 1)) + 1;
+    const nl = rawDoc.indexOf("\n", lineStart);
+    const fullLine = rawDoc.slice(lineStart, nl < 0 ? rawDoc.length : nl);
+    const m = fullLine.match(/^( {2,})(?:[-*+]|\d+[.)])\s+/);
+    if (m) baseIndent = m[1].length;
+  }
+  if (!baseIndent) {
+    const firstNonEmpty = String(snippet || "").split("\n").find((l) => l.trim() !== "") || "";
+    const m = firstNonEmpty.match(/^( {2,})(?:[-*+]|\d+[.)])\s+/);
+    if (m) baseIndent = m[1].length;
+  }
+  if (!baseIndent) return snippet;
+
+  const lines = String(snippet || "").split("\n");
+  const out = [];
+  let inFence = null;
+  for (const line of lines) {
+    if (!inFence) {
+      const fm = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (fm && !(fm[1][0] === "`" && fm[2].includes("`"))) {
+        inFence = { ch: fm[1][0], len: fm[1].length };
+        out.push(line);
+        continue;
+      }
+      const sp = line.match(/^ */)[0].length;
+      const strip = Math.min(sp, baseIndent);
+      out.push(line.slice(strip));
+    } else {
+      out.push(line);
+      const cm = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (cm && cm[1][0] === inFence.ch && cm[1].length >= inFence.len) inFence = null;
+    }
+  }
+  return out.join("\n");
+}
+
+function findEnclosingRawTableContext(rawDoc, startOff, endOff) {
+  if (typeof isTableDelimiterRow !== "function" || !rawDoc) return { prefix: "", suffix: "" };
+  const sLineStart = rawDoc.lastIndexOf("\n", Math.max(0, startOff - 1)) + 1;
+  const sNl = rawDoc.indexOf("\n", sLineStart);
+  const sLine = rawDoc.slice(sLineStart, sNl < 0 ? rawDoc.length : sNl);
+
+  let prefix = "";
+  if (sLine.includes("|") && !isTableDelimiterRow(sLine)) {
+    let cur = sLineStart;
+    while (cur > 0) {
+      const prevEnd = cur - 1;
+      const prevStart = rawDoc.lastIndexOf("\n", Math.max(0, prevEnd - 1)) + 1;
+      const prevLine = rawDoc.slice(prevStart, prevEnd);
+      if (!prevLine.trim() || !prevLine.includes("|")) break;
+      if (isTableDelimiterRow(prevLine) && prevStart > 0) {
+        const hdrEnd = prevStart - 1;
+        const hdrStart = rawDoc.lastIndexOf("\n", Math.max(0, hdrEnd - 1)) + 1;
+        const hdrLine = rawDoc.slice(hdrStart, hdrEnd);
+        if (hdrLine.trim() && hdrLine.includes("|")) {
+          prefix = hdrLine + "\n" + prevLine + "\n";
+        }
+        break;
+      }
+      cur = prevStart;
+    }
+  }
+
+  let suffix = "";
+  const eLineStart = rawDoc.lastIndexOf("\n", Math.max(0, endOff - 1)) + 1;
+  const eNl = rawDoc.indexOf("\n", eLineStart);
+  if (!prefix && eNl >= 0) {
+    const eLine = rawDoc.slice(eLineStart, eNl);
+    const nextEnd = rawDoc.indexOf("\n", eNl + 1);
+    const nextLine = rawDoc.slice(eNl + 1, nextEnd < 0 ? rawDoc.length : nextEnd);
+    if (eLine.includes("|") && !isTableDelimiterRow(eLine) && isTableDelimiterRow(nextLine)) {
+      suffix = "\n" + nextLine;
+    }
+  }
+  return { prefix, suffix };
+}
+
+function enclosingParagraphBounds(doc, pos) {
+  const p = Math.max(0, Math.min(pos, doc.length));
+  const prevBreak = doc.lastIndexOf("\n\n", Math.max(0, p - 1));
+  const start = prevBreak >= 0 ? prevBreak + 2 : 0;
+  const nextBreak = doc.indexOf("\n\n", p);
+  const end = nextBreak >= 0 ? nextBreak : doc.length;
+  return { start, end };
+}
+
+function findLineBlockPrefix(rawDoc, startOff) {
+  if (typeof rawDoc !== "string" || typeof startOff !== "number") return "";
+  const lineStart = rawDoc.lastIndexOf("\n", Math.max(0, startOff - 1)) + 1;
+  const nl = rawDoc.indexOf("\n", lineStart);
+  const fullLine = rawDoc.slice(lineStart, nl < 0 ? rawDoc.length : nl);
+  const m = fullLine.match(/^( *(?:[-*+]|\d+[.)]|(?:>\s*)+)\s+)/);
+  if (!m) return "";
+  if (startOff < lineStart + m[1].length) return "";
+  // Avoid triggering GitHub alert transformation on partial blockquote selections.
+  if (m[1].includes(">") && /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(fullLine.slice(m[1].length))) {
+    return "";
+  }
+  return m[1];
+}
+
+function repairInlineSelectionBoundaries(rawDoc, rawStart, rawEnd, repairStart = true, repairEnd = true) {
+  let snippet = rawDoc.slice(rawStart, rawEnd);
+  if (!snippet || (!repairStart && !repairEnd)) return snippet;
+
+  const startPara = enclosingParagraphBounds(rawDoc, rawStart);
+  const endPara = enclosingParagraphBounds(rawDoc, Math.max(rawStart, rawEnd - 1));
+  const scanStart = startPara.start;
+  const scanEnd = endPara.end;
+  const region = rawDoc.slice(scanStart, scanEnd);
+
+  // 1. Repair partial markdown links [text](url) straddling rawStart or rawEnd.
+  const linkRe = /\[([^\]\n]+)\]\(([^)\n]+)\)/g;
+  const links = [];
+  let lm;
+  while ((lm = linkRe.exec(region)) !== null) {
+    const linkStart = scanStart + lm.index;
+    const linkEnd = linkStart + lm[0].length;
+    const textStart = linkStart + 1;
+    const textEnd = textStart + lm[1].length;
+    links.push({ linkStart, linkEnd, textStart, textEnd });
+  }
+
+  let effStart = rawStart;
+  let effEnd = rawEnd;
+  let leadPrefix = "";
+  let trailSuffix = "";
+
+  const startLink = repairStart ? links.find((l) => l.linkStart <= rawStart && rawStart < l.linkEnd) : null;
+  const endLink = repairEnd ? links.find((l) => l.linkStart < rawEnd && rawEnd <= l.linkEnd) : null;
+
+  if (startLink && endLink && startLink === endLink) {
+    if (rawStart < startLink.textEnd) {
+      const s = Math.max(rawStart, startLink.textStart);
+      const e = Math.min(rawEnd, startLink.textEnd);
+      return rawDoc.slice(s, Math.max(s, e));
+    }
+    return "";
+  }
+  if (startLink && rawStart > startLink.linkStart) {
+    if (rawStart < startLink.textEnd) {
+      leadPrefix = rawDoc.slice(Math.max(rawStart, startLink.textStart), startLink.textEnd);
+    }
+    effStart = startLink.linkEnd;
+  }
+  if (endLink && rawEnd < endLink.linkEnd) {
+    if (rawEnd > endLink.textStart) {
+      trailSuffix = rawDoc.slice(endLink.textStart, Math.min(rawEnd, endLink.textEnd));
+    }
+    effEnd = endLink.linkStart;
+  }
+
+  snippet = leadPrefix + (effEnd > effStart ? rawDoc.slice(effStart, effEnd) : "") + trailSuffix;
+
+  // 2. Repair paired inline delimiters (`code`, **bold**, __bold__, ~~strike~~, *em*, _em_)
+  //    strictly straddling rawStart or rawEnd without touching literal * or _ outside real spans.
+  const spans = [];
+  const codeRanges = [];
+  const codeRe = /(`+)(?!`)([\s\S]+?)(?<!`)\1/g;
+  let cm;
+  while ((cm = codeRe.exec(region)) !== null) {
+    const dLen = cm[1].length;
+    const openStart = scanStart + cm.index;
+    const closeEnd = openStart + cm[0].length;
+    const span = {
+      delim: cm[1],
+      openStart,
+      openEnd: openStart + dLen,
+      closeStart: closeEnd - dLen,
+      closeEnd,
+    };
+    spans.push(span);
+    codeRanges.push([openStart, closeEnd]);
+  }
+  const inCodeSpan = (a, b) => codeRanges.some(([cs, ce]) => a >= cs && b <= ce);
+
+  const inlinePatterns = [
+    { delim: "**", re: /\*\*(?!\s)(?:[^*\n]|\*(?!\*))+?(?<!\s)\*\*/g },
+    { delim: "__", re: /(?<![\w])__(?!\s)(?:[^_\n]|_(?!_))+?(?<!\s)__(?![\w])/g },
+    { delim: "~~", re: /~~(?!\s)[^~\n]+?(?<!\s)~~/g },
+    { delim: "*", re: /(?<!\*)\*(?!\s|\*)[^*\n]+?(?<!\s)\*(?!\*)/g },
+    { delim: "_", re: /(?<![\w_])_(?!\s|_)[^_\n]+?(?<!\s)_(?![\w_])/g },
+  ];
+  for (const pat of inlinePatterns) {
+    let im;
+    while ((im = pat.re.exec(region)) !== null) {
+      const openStart = scanStart + im.index;
+      const closeEnd = openStart + im[0].length;
+      if (inCodeSpan(openStart, closeEnd)) continue;
+      const dLen = pat.delim.length;
+      spans.push({
+        delim: pat.delim,
+        openStart,
+        openEnd: openStart + dLen,
+        closeStart: closeEnd - dLen,
+        closeEnd,
+      });
+    }
+  }
+
+  let preDelims = "";
+  let postDelims = "";
+  for (const sp of spans) {
+    if (repairStart) {
+      if (sp.openStart < rawStart && rawStart < sp.openEnd && rawEnd >= sp.closeEnd) {
+        preDelims = rawDoc.slice(sp.openStart, rawStart) + preDelims;
+      } else if (sp.openEnd <= rawStart && rawStart < sp.closeStart && rawEnd >= sp.closeEnd) {
+        preDelims = sp.delim + preDelims;
+      }
+    }
+    if (repairEnd) {
+      if (sp.closeStart < rawEnd && rawEnd < sp.closeEnd && rawStart <= sp.openStart) {
+        postDelims += rawDoc.slice(rawEnd, sp.closeEnd);
+      } else if (sp.openStart <= rawStart && sp.openEnd < rawEnd && rawEnd <= sp.closeStart) {
+        postDelims += sp.delim;
+      }
+    }
+  }
+
+  return preDelims + snippet + postDelims;
+}
+
+function renderHTMLToNormalizedText(html) {
+  if (!html) return "";
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    if (typeof processAlerts === "function") {
+      try {
+        processAlerts(tmp);
+      } catch {
+        /* ignore */
+      }
+    }
+    return buildNormalizedTextMap(tmp).norm.trim();
+  }
+  return "";
+}
+
+function renderMarkdownNeedle(rawDoc, rawStart, rawEnd, rawFallbackText, withInlineRepair = false) {
+  if (typeof renderMarkdown !== "function") {
+    const src =
+      typeof rawDoc === "string" && typeof rawStart === "number" && typeof rawEnd === "number" && rawEnd > rawStart
+        ? rawDoc.slice(rawStart, rawEnd)
+        : rawFallbackText;
+    return normalizeForSelectionMatch(src);
+  }
+
+  if (typeof rawDoc === "string" && typeof rawStart === "number" && typeof rawEnd === "number" && rawEnd > rawStart) {
+    const fences = findFencedCodeBlocks(rawDoc);
+    let s = rawStart;
+    let e = rawEnd;
+    let fencePrefix = "";
+    let fenceSuffix = "";
+
+    const startFence = fences.find((b) => s >= b.openLineStart && s <= b.closeLineEnd);
+    const endFence = fences.find((b) => e >= b.openLineStart && e <= b.closeLineEnd);
+
+    if (startFence && endFence && startFence === endFence) {
+      if (s >= startFence.bodyStart && e <= startFence.bodyEnd) {
+        // Strictly inside a fenced code block's body: verbatim text, never parsed as markdown.
+        return normalizeForSelectionMatch(rawDoc.slice(s, e));
+      }
+      if (s >= startFence.openLineStart && e <= startFence.bodyStart) {
+        // Selected only the opening fence/info-string line itself (no body text).
+        return "";
+      }
+      if (s >= startFence.closeLineStart && e <= startFence.closeLineEnd) {
+        return "";
+      }
+    }
+
+    if (startFence) {
+      if (s < startFence.bodyStart) {
+        s = startFence.openLineStart;
+      } else if (s < startFence.bodyEnd) {
+        fencePrefix = startFence.openLine + "\n";
+      } else if (s >= startFence.closeLineStart && s <= startFence.closeLineEnd) {
+        s = Math.min(rawDoc.length, startFence.closeLineEnd + 1);
+      }
+    }
+
+    if (endFence) {
+      if (e > endFence.openLineStart && e <= endFence.bodyStart) {
+        e = endFence.openLineStart;
+      } else if (e > endFence.bodyStart && e <= endFence.bodyEnd) {
+        fenceSuffix = "\n" + endFence.fenceChar.repeat(endFence.fenceLen);
+      } else if (e > endFence.closeLineStart && e < endFence.closeLineEnd) {
+        e = endFence.closeLineEnd;
+      }
+    }
+
+    if (e <= s) return "";
+
+    const tableCtx = !fencePrefix ? findEnclosingRawTableContext(rawDoc, s, e) : { prefix: "", suffix: "" };
+    let snippet = withInlineRepair
+      ? repairInlineSelectionBoundaries(rawDoc, s, e, !startFence, !endFence)
+      : rawDoc.slice(s, e);
+
+    if (!fencePrefix && !tableCtx.prefix) {
+      const lineBlockPrefix = !startFence ? findLineBlockPrefix(rawDoc, s) : "";
+      if (lineBlockPrefix) snippet = lineBlockPrefix + snippet;
+      snippet = dedentNestedListSnippet(rawDoc, s, snippet);
+    }
+
+    const toRender = (tableCtx.prefix || "") + fencePrefix + snippet + fenceSuffix + (tableCtx.suffix || "");
+    let norm = renderHTMLToNormalizedText(renderMarkdown(toRender));
+    if (tableCtx.prefix && norm) {
+      const headNorm = renderHTMLToNormalizedText(renderMarkdown(tableCtx.prefix));
+      if (headNorm && norm.startsWith(headNorm)) {
+        norm = norm.slice(headNorm.length).trim();
+      }
+    }
+    return norm;
+  }
+
+  let standalone = String(rawFallbackText ?? "");
+  if (!standalone.trim()) return "";
+  const standaloneFences = findFencedCodeBlocks(standalone);
+  const lastFence = standaloneFences[standaloneFences.length - 1];
+  if (lastFence && !lastFence.closed) {
+    standalone += "\n" + lastFence.fenceChar.repeat(lastFence.fenceLen);
+  }
+  standalone = dedentNestedListSnippet(null, null, standalone);
+  return renderHTMLToNormalizedText(renderMarkdown(standalone));
 }
 
 function findClosestSubstringMatch(haystack, needle, nearOffset, matchEndPos = false) {
@@ -9977,18 +10475,39 @@ function findClosestSubstringMatch(haystack, needle, nearOffset, matchEndPos = f
   return bestIdx >= 0 ? { idx: bestIdx, len: needle.length } : null;
 }
 
-function findNormalizedTextMatch(norm, rawNeedle, nearOffset, matchEndPos = false) {
-  const exact = normalizeForSelectionMatch(rawNeedle);
-  if (exact) {
-    const m = findClosestSubstringMatch(norm, exact, nearOffset, matchEndPos);
-    if (m) return m;
+function findNearestBlockSpan(scopeEl, map, expectedStart, expectedEnd) {
+  const cm = map && map.charMap;
+  if (!cm || !cm.length) return null;
+  const targetIdx = Math.max(0, Math.min(expectedStart, cm.length - 1));
+  const b = boundaryAtNormStart(map, targetIdx);
+  if (b && b.node && scopeEl) {
+    let cur = b.node.nodeType === 1 ? b.node : b.node.parentNode;
+    let blockEl = null;
+    while (cur && cur !== scopeEl) {
+      if (cur.nodeType === 1 && SELECTION_BLOCK_TAGS.has(cur.tagName)) {
+        blockEl = cur;
+        break;
+      }
+      cur = cur.parentNode;
+    }
+    if (blockEl) {
+      let bStart = -1;
+      let bEnd = -1;
+      for (let i = 0; i < cm.length; i++) {
+        if (cm[i].synthetic) continue;
+        if (nodeInsideContainer(cm[i].node, blockEl)) {
+          if (bStart < 0) bStart = i;
+          bEnd = i + 1;
+        }
+      }
+      if (bStart >= 0 && bEnd > bStart) {
+        return { idx: bStart, len: bEnd - bStart };
+      }
+    }
   }
-  const stripped = stripMarkdownForSelectionMatch(rawNeedle);
-  if (stripped && stripped.length >= 2 && stripped !== exact) {
-    const m = findClosestSubstringMatch(norm, stripped, nearOffset, matchEndPos);
-    if (m) return m;
-  }
-  return null;
+  const s = Math.max(0, Math.min(expectedStart, map.norm.length - 1));
+  const e = Math.max(s + 1, Math.min(expectedEnd, map.norm.length));
+  return e > s ? { idx: s, len: e - s } : null;
 }
 
 function boundaryAtNormStart(map, normIdx) {
@@ -10040,8 +10559,40 @@ function captureSelectionSnapshot(rootEl) {
       const startOffset = Math.min(aOff, fOff);
       const endOffset = Math.max(aOff, fOff);
       const backwards = aPt.normOffset >= 0 && fPt.normOffset >= 0 ? aOff > fOff : false;
+      const totalLen = Math.max(1, map.norm.length);
+      const relStart = startOffset / totalLen;
+      const relEnd = endOffset / totalLen;
       const selectedText = map.norm.slice(startOffset, endOffset).trim() || normalizeForSelectionMatch(rawSelectedText);
-      return { mode: "inside", selectedText, rawSelectedText, startOffset, endOffset, backwards, inContent };
+
+      let rawDoc = null;
+      let rawStart = null;
+      let rawEnd = null;
+      let inRawMarkdown = false;
+      const rawA = { node: sel.anchorNode, offset: sel.anchorOffset, rawOffset: -1, inRawSeg: false };
+      const rawF = { node: sel.focusNode, offset: sel.focusOffset, rawOffset: -1, inRawSeg: false };
+      const rawCtx = extractStreamRawContext(scopeEl, [rawA, rawF]);
+      if (rawCtx) {
+        rawDoc = rawCtx.rawDoc;
+        rawStart = Math.min(rawA.rawOffset, rawF.rawOffset);
+        rawEnd = Math.max(rawA.rawOffset, rawF.rawOffset);
+        inRawMarkdown = Boolean(rawA.inRawSeg || rawF.inRawSeg);
+      }
+
+      return {
+        mode: "inside",
+        selectedText,
+        rawSelectedText,
+        startOffset,
+        endOffset,
+        relStart,
+        relEnd,
+        rawDoc,
+        rawStart,
+        rawEnd,
+        inRawMarkdown,
+        backwards,
+        inContent,
+      };
     }
 
     // Cross-message selection: one endpoint is inside rootEl, the other is in an untouched sibling.
@@ -10063,7 +10614,22 @@ function captureSelectionSnapshot(rootEl) {
     const inPt = { node: insideNode, offset: insideOffset, normOffset: -1 };
     const map = buildNormalizedTextMap(scopeEl, [inPt]);
     const inOff = inPt.normOffset >= 0 ? inPt.normOffset : insideIsEnd ? map.norm.length : 0;
+    const targetRel = map.norm.length > 0 ? inOff / map.norm.length : insideIsEnd ? 1 : 0;
     const piece = insideIsEnd ? map.norm.slice(0, inOff).trimEnd() : map.norm.slice(inOff).trimStart();
+
+    let rawDoc = null;
+    let rawStart = null;
+    let rawEnd = null;
+    let inRawMarkdown = false;
+    const rawIn = { node: insideNode, offset: insideOffset, rawOffset: -1, inRawSeg: false };
+    const rawCtx = extractStreamRawContext(scopeEl, [rawIn]);
+    if (rawCtx) {
+      rawDoc = rawCtx.rawDoc;
+      rawStart = insideIsEnd ? 0 : rawIn.rawOffset;
+      rawEnd = insideIsEnd ? rawIn.rawOffset : rawDoc.length;
+      inRawMarkdown = Boolean(rawIn.inRawSeg);
+    }
+
     const anchorText =
       piece.length > 64
         ? insideIsEnd
@@ -10078,8 +10644,13 @@ function captureSelectionSnapshot(rootEl) {
       outsideOffset,
       inContent,
       targetOffset: inOff,
+      targetRel,
       anchorText,
       fullPiece: piece,
+      rawDoc,
+      rawStart,
+      rawEnd,
+      inRawMarkdown,
     };
   } catch {
     return null;
@@ -10104,32 +10675,66 @@ function restoreSelectionSnapshot(newRootEl, snap) {
       const outNode = snap.outsideNode;
       if (!outNode || outNode.isConnected === false) return false;
       if (outNode.nodeType === 3 && (!outNode.parentNode || outNode.parentNode.isConnected === false)) return false;
+
+      const expectedPos =
+        typeof snap.targetRel === "number"
+          ? Math.round(snap.targetRel * map.norm.length)
+          : Math.min(map.norm.length, snap.targetOffset || 0);
+
+      const crossCandidates = [];
+      if (snap.inRawMarkdown && snap.rawDoc != null && snap.rawEnd > snap.rawStart) {
+        const rendered = renderMarkdownNeedle(snap.rawDoc, snap.rawStart, snap.rawEnd, snap.fullPiece, false);
+        if (rendered) crossCandidates.push(rendered);
+        const repaired = renderMarkdownNeedle(snap.rawDoc, snap.rawStart, snap.rawEnd, snap.fullPiece, true);
+        if (repaired && repaired !== rendered) crossCandidates.push(repaired);
+      }
+      if (snap.fullPiece) crossCandidates.push(normalizeForSelectionMatch(snap.fullPiece));
+      else if (snap.anchorText) crossCandidates.push(normalizeForSelectionMatch(snap.anchorText));
+
       let newInside = null;
       if (snap.insideIsEnd) {
-        if (!snap.anchorText) {
+        if (!crossCandidates.length) {
           newInside = boundaryAtNormStart(map, 0);
         } else {
-          let m = findNormalizedTextMatch(map.norm, snap.anchorText, snap.targetOffset, true);
-          if (!m && snap.anchorText.length > 20) {
-            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(-24), snap.targetOffset, true);
+          for (const cand of crossCandidates) {
+            const slices = [cand.length > 64 ? cand.slice(-64).trimStart() : cand];
+            if (cand.length > 24) slices.push(cand.slice(-24).trimStart());
+            if (cand.length > 12) slices.push(cand.slice(-12).trimStart());
+            for (const s of slices) {
+              if (!s) continue;
+              const m = findClosestSubstringMatch(map.norm, s, expectedPos, true);
+              if (m) {
+                newInside = boundaryAtNormEnd(map, m.idx + m.len);
+                break;
+              }
+            }
+            if (newInside) break;
           }
-          if (!m && snap.anchorText.length > 8) {
-            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(-12), snap.targetOffset, true);
+          if (!newInside) {
+            newInside = boundaryAtNormEnd(map, Math.max(1, expectedPos));
           }
-          if (m) newInside = boundaryAtNormEnd(map, m.idx + m.len);
         }
       } else {
-        if (!snap.anchorText) {
+        if (!crossCandidates.length) {
           newInside = boundaryAtNormEnd(map, map.norm.length);
         } else {
-          let m = findNormalizedTextMatch(map.norm, snap.anchorText, snap.targetOffset, false);
-          if (!m && snap.anchorText.length > 20) {
-            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(0, 24), snap.targetOffset, false);
+          for (const cand of crossCandidates) {
+            const slices = [cand.length > 64 ? cand.slice(0, 64).trimEnd() : cand];
+            if (cand.length > 24) slices.push(cand.slice(0, 24).trimEnd());
+            if (cand.length > 12) slices.push(cand.slice(0, 12).trimEnd());
+            for (const s of slices) {
+              if (!s) continue;
+              const m = findClosestSubstringMatch(map.norm, s, expectedPos, false);
+              if (m) {
+                newInside = boundaryAtNormStart(map, m.idx);
+                break;
+              }
+            }
+            if (newInside) break;
           }
-          if (!m && snap.anchorText.length > 8) {
-            m = findNormalizedTextMatch(map.norm, snap.anchorText.slice(0, 12), snap.targetOffset, false);
+          if (!newInside) {
+            newInside = boundaryAtNormStart(map, Math.min(map.norm.length - 1, expectedPos));
           }
-          if (m) newInside = boundaryAtNormStart(map, m.idx);
         }
       }
       if (!newInside) return false;
@@ -10151,37 +10756,103 @@ function restoreSelectionSnapshot(newRootEl, snap) {
       return true;
     }
 
-    const needleSrc = snap.selectedText || snap.rawSelectedText;
-    if (!needleSrc) return false;
+    const expectedStart =
+      typeof snap.relStart === "number"
+        ? Math.round(snap.relStart * map.norm.length)
+        : Math.max(0, Math.min(snap.startOffset || 0, map.norm.length));
+    const expectedEnd =
+      typeof snap.relEnd === "number"
+        ? Math.round(snap.relEnd * map.norm.length)
+        : Math.max(expectedStart, Math.min(snap.endOffset || map.norm.length, map.norm.length));
+
+    const exactNorm = normalizeForSelectionMatch(snap.selectedText || snap.rawSelectedText);
+    const renderedPrimary = renderMarkdownNeedle(
+      snap.rawDoc,
+      snap.rawStart,
+      snap.rawEnd,
+      snap.rawSelectedText || snap.selectedText,
+      false
+    );
+
+    const candidates = [];
+    const pushCand = (c) => {
+      if (c && !candidates.includes(c)) candidates.push(c);
+    };
+    if (snap.inRawMarkdown) {
+      pushCand(renderedPrimary);
+      pushCand(exactNorm);
+    } else {
+      pushCand(exactNorm);
+      pushCand(renderedPrimary);
+    }
+
     let matchStart = -1;
     let matchEnd = -1;
-    const direct = findNormalizedTextMatch(map.norm, needleSrc, snap.startOffset, false);
-    if (direct) {
-      matchStart = direct.idx;
-      matchEnd = direct.idx + direct.len;
-    } else {
-      // Anchor-pair fallback when multi-paragraph selection spans complex markdown transformations.
-      const stripped = stripMarkdownForSelectionMatch(needleSrc);
-      if (stripped.length >= 12) {
-        const headLen = Math.min(28, Math.floor(stripped.length / 2));
-        const tailLen = Math.min(28, Math.floor(stripped.length / 2));
-        const headM = findClosestSubstringMatch(map.norm, stripped.slice(0, headLen).trim(), snap.startOffset, false);
-        if (headM) {
-          const tailNeedle = stripped.slice(stripped.length - tailLen).trim();
+    for (const cand of candidates) {
+      const m = findClosestSubstringMatch(map.norm, cand, expectedStart, false);
+      if (m) {
+        matchStart = m.idx;
+        matchEnd = m.idx + m.len;
+        break;
+      }
+    }
+
+    // Tier 2: repair partial inline constructs (links, bold/strike/code spans) and re-render.
+    let renderedRepaired = "";
+    if (matchStart < 0 && snap.rawDoc != null && snap.rawEnd > snap.rawStart) {
+      renderedRepaired = renderMarkdownNeedle(
+        snap.rawDoc,
+        snap.rawStart,
+        snap.rawEnd,
+        snap.rawSelectedText || snap.selectedText,
+        true
+      );
+      if (renderedRepaired && !candidates.includes(renderedRepaired)) {
+        const m = findClosestSubstringMatch(map.norm, renderedRepaired, expectedStart, false);
+        if (m) {
+          matchStart = m.idx;
+          matchEnd = m.idx + m.len;
+        }
+      }
+    }
+
+    // Tier 3: anchor-pair fallback on the best rendered needle (e.g. selection crossing a diagram/visual block).
+    if (matchStart < 0) {
+      const anchorBase = renderedRepaired || renderedPrimary || exactNorm;
+      if (anchorBase && anchorBase.length >= 8) {
+        const half = Math.floor(anchorBase.length / 2);
+        const tryLengths = [Math.min(32, half), Math.min(18, half), Math.min(10, half)].filter((n) => n >= 4);
+        for (const aLen of tryLengths) {
+          const headNeedle = anchorBase.slice(0, aLen).trim();
+          const tailNeedle = anchorBase.slice(anchorBase.length - aLen).trim();
+          if (headNeedle.length < 3 || tailNeedle.length < 3) continue;
+          const headM = findClosestSubstringMatch(map.norm, headNeedle, expectedStart, false);
+          if (!headM) continue;
           const tailSearch = map.norm.slice(headM.idx);
           const tailRel = findClosestSubstringMatch(
             tailSearch,
             tailNeedle,
-            Math.max(0, (snap.endOffset || snap.startOffset + stripped.length) - headM.idx),
+            Math.max(0, expectedEnd - headM.idx),
             true
           );
-          if (tailRel) {
+          if (tailRel && headM.idx + tailRel.idx + tailRel.len > headM.idx) {
             matchStart = headM.idx;
             matchEnd = headM.idx + tailRel.idx + tailRel.len;
+            break;
           }
         }
       }
     }
+
+    // Tier 4: nearest whole block / offset-ratio fallback (better than collapsing).
+    if (matchStart < 0 || matchEnd <= matchStart) {
+      const blockSpan = findNearestBlockSpan(scopeEl, map, expectedStart, expectedEnd);
+      if (blockSpan) {
+        matchStart = blockSpan.idx;
+        matchEnd = blockSpan.idx + blockSpan.len;
+      }
+    }
+
     if (matchStart < 0 || matchEnd <= matchStart) return false;
     const startB = boundaryAtNormStart(map, matchStart);
     const endB = boundaryAtNormEnd(map, matchEnd);
