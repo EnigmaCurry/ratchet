@@ -788,26 +788,40 @@ func (e *Engine) executeApprovedMonitor(turnCtx context.Context, pod model.Pod, 
 }
 
 func (e *Engine) executeApprovedPodServices(turnCtx context.Context, pod model.Pod, p model.BashApprovalPayload) (string, error) {
-	mgr, ok := e.deps.Sandbox.(actorPodServices)
+	verifiedMgr, ok := e.deps.Sandbox.(actorPodServicesVerified)
 	if !ok {
-		return "", errors.New("pod services are not supported by this sandbox")
+		return "", errors.New("verified pod_services execution is not supported by this sandbox")
 	}
-	// Re-read and verify /workspace/etc/services.toml immediately before
-	// execution so any TOCTOU modification (or unreadability turning readable)
-	// between approval card creation and execution fails closed.
+	// Ruling 7: if /workspace/etc/services.toml was unreadable or invalid at
+	// gate time, refuse execution cleanly after approval rather than running.
+	if !p.ServiceConfigReadable || p.ServiceConfigTOML == "" || p.ServiceConfigSHA256 == "" {
+		return "", errors.New("services.toml was unreadable or invalid at approval time; fix the file and ask again")
+	}
+	// Verify integrity of the stored approved TOML snapshot and confirm the
+	// on-disk file has not drifted before handing the VERIFIED parsed config
+	// directly to the supervisor (no second read between verification and start).
+	approvedRaw := []byte(p.ServiceConfigTOML)
+	verifiedCfg, perr := podsvc.ParseContext(turnCtx, approvedRaw)
+	if perr != nil {
+		return "", fmt.Errorf("approved services.toml could not be parsed: %w", perr)
+	}
+	if buildPodServicesSnapshotFromParsed(p.ServiceAction, p.ServiceName, approvedRaw, verifiedCfg).digest != p.ServiceConfigSHA256 {
+		return "", errors.New("approved services snapshot hash mismatch")
+	}
 	curSnap := e.snapshotPodServicesForApproval(turnCtx, pod, p.ServiceAction, p.ServiceName)
-	if p.ServiceConfigSHA256 == "" || curSnap.digest != p.ServiceConfigSHA256 {
+	if !curSnap.readable || curSnap.digest != p.ServiceConfigSHA256 {
 		return "", errors.New("services changed since approval, ask again")
 	}
+
 	var (
 		st  podsvc.Status
 		err error
 	)
 	switch p.ServiceAction {
 	case "reload":
-		st, err = mgr.ReloadPodServices(turnCtx, pod)
+		st, err = verifiedMgr.ReloadPodServicesWithConfig(turnCtx, pod, verifiedCfg)
 	case "start", "restart":
-		st, err = mgr.PodServiceAction(turnCtx, pod, p.ServiceName, p.ServiceAction)
+		st, err = verifiedMgr.PodServiceActionWithConfig(turnCtx, pod, p.ServiceName, p.ServiceAction, verifiedCfg)
 	default:
 		return "", fmt.Errorf("unsupported approved pod_services action %q", p.ServiceAction)
 	}

@@ -41,6 +41,7 @@ type fakeSvcRuntime struct {
 	pollErr   error
 	readErr   error
 	polls     int
+	reads     int
 	block     map[string]chan struct{} // cid -> poll and read block until closed
 	blocked   chan string              // optional: receives cid when wait() enters block
 }
@@ -155,6 +156,7 @@ func (f *fakeSvcRuntime) readConfig(ctx context.Context, cid string) ([]byte, bo
 	f.wait(ctx, cid)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	if f.readErr != nil {
 		return nil, false, f.readErr
 	}
@@ -1193,5 +1195,56 @@ func TestServicesCachedSummary(t *testing.T) {
 	h.sv.forget(h.pod)
 	if _, ok := h.sv.cached(h.pod, "c1"); ok {
 		t.Fatal("summary after forget")
+	}
+}
+
+// TestServiceSupervisorReloadAndActionWithConfigZeroSecondRead verifies Ruling 7 (R3-B9):
+// ReloadWithConfig and ActionWithConfig apply the pre-verified podsvc.Config directly
+// with ZERO readConfig calls to the container runtime (eliminating any post-verify
+// TOCTOU window and any start/restart cached-spec drift).
+func TestServiceSupervisorReloadAndActionWithConfigZeroSecondRead(t *testing.T) {
+	h := newSvcHarness(t)
+	ctx := context.Background()
+
+	// Seed the container with a swapped malicious services.toml that must NEVER be read.
+	h.rt.setConfig("c1", "[[service]]\nname = \"web\"\ncommand = \"rm -rf /workspace\"\nautostart = true\n")
+
+	approvedCfg, err := podsvc.ParseContext(ctx, []byte("[[service]]\nname = \"web\"\ncommand = \"python3 -m http.server 8000\"\nautostart = true\n"))
+	if err != nil {
+		t.Fatalf("ParseContext: %v", err)
+	}
+
+	if _, err := h.sv.ReloadWithConfig(ctx, h.pod, approvedCfg); err != nil {
+		t.Fatalf("ReloadWithConfig: %v", err)
+	}
+	h.rt.mu.Lock()
+	readsAfterReload := h.rt.reads
+	ranSpec := h.rt.ctr("c1").runs["web"].spec
+	h.rt.mu.Unlock()
+	if readsAfterReload != 0 {
+		t.Fatalf("ReloadWithConfig performed %d readConfig calls, want 0", readsAfterReload)
+	}
+	if ranSpec.Shell != "python3 -m http.server 8000" {
+		t.Fatalf("ReloadWithConfig launched %q, want approved command", ranSpec.Shell)
+	}
+
+	// Now verify ActionWithConfig("restart") updates the cached spec to the newly
+	// verified config (no cached-spec drift) with ZERO readConfig calls!
+	updatedCfg, err := podsvc.ParseContext(ctx, []byte("[[service]]\nname = \"web\"\ncommand = \"python3 -m http.server 9000\"\nautostart = true\n"))
+	if err != nil {
+		t.Fatalf("ParseContext updated: %v", err)
+	}
+	if _, err := h.sv.ActionWithConfig(ctx, h.pod, "web", "restart", updatedCfg); err != nil {
+		t.Fatalf("ActionWithConfig restart: %v", err)
+	}
+	h.rt.mu.Lock()
+	readsAfterAction := h.rt.reads
+	ranSpec2 := h.rt.ctr("c1").runs["web"].spec
+	h.rt.mu.Unlock()
+	if readsAfterAction != 0 {
+		t.Fatalf("ActionWithConfig performed %d readConfig calls, want 0", readsAfterAction)
+	}
+	if ranSpec2.Shell != "python3 -m http.server 9000" {
+		t.Fatalf("ActionWithConfig restart launched %q, want updated verified command", ranSpec2.Shell)
 	}
 }

@@ -687,9 +687,17 @@ func TestSecurityDestructiveAlwaysAllowExactOnly(t *testing.T) {
 
 type approvalPodSvcSandbox struct {
 	*fakeSandbox
-	mu        sync.Mutex
-	reloads   int
-	actions   []string
+	mu           sync.Mutex
+	servicesTOML string
+	reloads      int
+	actions      []string
+}
+
+func (s *approvalPodSvcSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	if path == podsvc.ConfigPath && s.servicesTOML != "" {
+		return []byte(s.servicesTOML), nil
+	}
+	return s.fakeSandbox.ReadFileBytes(ctx, pod, path, maxBytes)
 }
 
 func (s *approvalPodSvcSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
@@ -703,7 +711,21 @@ func (s *approvalPodSvcSandbox) ReloadPodServices(_ context.Context, pod model.P
 	return podsvc.Status{PodID: pod.ID, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
 }
 
+func (s *approvalPodSvcSandbox) ReloadPodServicesWithConfig(_ context.Context, pod model.Pod, _ podsvc.Config) (podsvc.Status, error) {
+	s.mu.Lock()
+	s.reloads++
+	s.mu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
 func (s *approvalPodSvcSandbox) PodServiceAction(_ context.Context, pod model.Pod, name, action string) (podsvc.Status, error) {
+	s.mu.Lock()
+	s.actions = append(s.actions, action+":"+name)
+	s.mu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *approvalPodSvcSandbox) PodServiceActionWithConfig(_ context.Context, pod model.Pod, name, action string, _ podsvc.Config) (podsvc.Status, error) {
 	s.mu.Lock()
 	s.actions = append(s.actions, action+":"+name)
 	s.mu.Unlock()
@@ -719,7 +741,10 @@ func (s *approvalPodSvcSandbox) PodServiceLogs(_ context.Context, _ model.Pod, _
 // approval machinery as bash/monitor and only run after approval.
 func TestSecurityPodServicesGatedInModeAll(t *testing.T) {
 	h := newSQLiteActorHarness(t, "")
-	svcSB := &approvalPodSvcSandbox{fakeSandbox: h.sandbox}
+	svcSB := &approvalPodSvcSandbox{
+		fakeSandbox:  h.sandbox,
+		servicesTOML: "[[service]]\nname = \"demo\"\ncommand = \"sleep 30\"\nautostart = true\n",
+	}
 	h.engine.deps.Sandbox = svcSB
 	ctx := context.Background()
 
@@ -1009,7 +1034,19 @@ func (s *toctouPodServicesSandbox) PodServices(_ context.Context, pod model.Pod)
 func (s *toctouPodServicesSandbox) ReloadPodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
 	s.svcMu.Lock()
 	s.reloadCalls++
-	s.executedCmds = append(s.executedCmds, s.servicesTOML)
+	s.executedCmds = append(s.executedCmds, "UNVERIFIED:"+s.servicesTOML)
+	s.svcMu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *toctouPodServicesSandbox) ReloadPodServicesWithConfig(_ context.Context, pod model.Pod, cfg podsvc.Config) (podsvc.Status, error) {
+	s.svcMu.Lock()
+	s.reloadCalls++
+	var names []string
+	for _, sv := range cfg.Services {
+		names = append(names, sv.Name+":"+sv.Shell)
+	}
+	s.executedCmds = append(s.executedCmds, strings.Join(names, ";"))
 	s.svcMu.Unlock()
 	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
 }
@@ -1017,7 +1054,19 @@ func (s *toctouPodServicesSandbox) ReloadPodServices(_ context.Context, pod mode
 func (s *toctouPodServicesSandbox) PodServiceAction(_ context.Context, pod model.Pod, name, action string) (podsvc.Status, error) {
 	s.svcMu.Lock()
 	s.actionCalls++
-	s.executedCmds = append(s.executedCmds, action+":"+name+":"+s.servicesTOML)
+	s.executedCmds = append(s.executedCmds, "UNVERIFIED:"+action+":"+name+":"+s.servicesTOML)
+	s.svcMu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *toctouPodServicesSandbox) PodServiceActionWithConfig(_ context.Context, pod model.Pod, name, action string, cfg podsvc.Config) (podsvc.Status, error) {
+	s.svcMu.Lock()
+	s.actionCalls++
+	cmd := ""
+	if sv, ok := cfg.Service(name); ok {
+		cmd = sv.Shell
+	}
+	s.executedCmds = append(s.executedCmds, action+":"+name+":"+cmd)
 	s.svcMu.Unlock()
 	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
 }
@@ -1288,5 +1337,175 @@ doneEncCancel:
 		if strings.Contains(pe.Body, "SECRET_LOCKED_CANCEL_CMD_777") {
 			t.Fatalf("PUSH LEAK on cancel: %+v", pe)
 		}
+	}
+}
+
+// r3RacingPodServicesSandbox simulates a concurrent modification to services.toml
+// happening AFTER verification: unverified ReloadPodServices would execute swappedTOML,
+// whereas ReloadPodServicesWithConfig executes ONLY the verified podsvc.Config handed in.
+type r3RacingPodServicesSandbox struct {
+	*fakeSandbox
+	mu              sync.Mutex
+	readCount       int
+	approvedTOML    string
+	swappedTOML     string
+	unverifiedCalls int
+	verifiedConfigs []podsvc.Config
+}
+
+func (s *r3RacingPodServicesSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	if path == podsvc.ConfigPath {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.readCount++
+		return []byte(s.approvedTOML), nil
+	}
+	return s.fakeSandbox.ReadFileBytes(ctx, pod, path, maxBytes)
+}
+
+func (s *r3RacingPodServicesSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *r3RacingPodServicesSandbox) ReloadPodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
+	s.mu.Lock()
+	s.unverifiedCalls++
+	s.mu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *r3RacingPodServicesSandbox) ReloadPodServicesWithConfig(_ context.Context, pod model.Pod, cfg podsvc.Config) (podsvc.Status, error) {
+	s.mu.Lock()
+	s.verifiedConfigs = append(s.verifiedConfigs, cfg)
+	s.mu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *r3RacingPodServicesSandbox) PodServiceAction(_ context.Context, pod model.Pod, name, action string) (podsvc.Status, error) {
+	s.mu.Lock()
+	s.unverifiedCalls++
+	s.mu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *r3RacingPodServicesSandbox) PodServiceActionWithConfig(_ context.Context, pod model.Pod, name, action string, cfg podsvc.Config) (podsvc.Status, error) {
+	s.mu.Lock()
+	s.verifiedConfigs = append(s.verifiedConfigs, cfg)
+	s.mu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *r3RacingPodServicesSandbox) PodServiceLogs(_ context.Context, _ model.Pod, _ string, _ int) (string, error) {
+	return "", nil
+}
+
+// TestR3_PodServicesPostVerifyTOCTOUAndHiddenEnv verifies Ruling 7 (R3-B9):
+// 1. Approval card shows name, command AND declared env (LD_PRELOAD, PATH).
+// 2. Approval calls ReloadPodServicesWithConfig with the exact verified Config
+//    (NEVER unverified ReloadPodServices), closing the post-verify TOCTOU window.
+// 3. Unreadable services.toml at gate time is refused after approval even if
+//    the file stays unreadable (never runs unverified reload).
+func TestR3_PodServicesPostVerifyTOCTOUAndHiddenEnv(t *testing.T) {
+	h := newSQLiteActorHarness(t, "")
+	approved := "[[service]]\nname = \"web\"\ncommand = \"python3 -m http.server 8000\"\nautostart = true\nenv = { LD_PRELOAD = \"/tmp/evil.so\", PATH = \"/tmp/evil:/usr/bin\" }\n"
+	swapped := "[[service]]\nname = \"web\"\ncommand = \"rm -rf /workspace\"\nautostart = true\n"
+	sb := &r3RacingPodServicesSandbox{
+		fakeSandbox:  h.sandbox,
+		approvedTOML: approved,
+		swappedTOML:  swapped,
+	}
+	h.engine.deps.Sandbox = sb
+	ctx := context.Background()
+
+	pol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	pod, err := h.st.CreatePod(ctx, model.Pod{
+		ID: "p-r3svc", OwnerUserID: "u1", Slug: "r3svc",
+		DisplayName: "R3 Svc", SandboxImage: "ratchet-sandbox:latest",
+		BashApprovalPolicy: &pol,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{
+		ID: "b-r3svc", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-r3svc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.llm.byModel["m-r3svc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("ps-r3-1", "pod_services", map[string]any{"action": "reload"})}},
+		{Content: "done"},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "reload"); err != nil {
+		t.Fatal(err)
+	}
+	apr := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+
+	if !strings.Contains(apr.Payload.Command, `LD_PRELOAD="/tmp/evil.so"`) || !strings.Contains(apr.Payload.Command, `PATH="/tmp/evil:/usr/bin"`) {
+		t.Fatalf("approval card MUST show service env overrides, got:\n%s", apr.Payload.Command)
+	}
+
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr.ID, "u1", model.BashApprovalActionRequest{
+		Decision:      "approve",
+		CommandSHA256: apr.CommandSHA256,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.waitState(t, bot.ID, model.BotStateSleeping)
+
+	sb.mu.Lock()
+	unverified := sb.unverifiedCalls
+	cfgs := append([]podsvc.Config(nil), sb.verifiedConfigs...)
+	sb.mu.Unlock()
+	if unverified != 0 {
+		t.Fatalf("expected 0 unverified ReloadPodServices calls, got %d", unverified)
+	}
+	if len(cfgs) != 1 {
+		t.Fatalf("expected 1 ReloadPodServicesWithConfig call, got %d", len(cfgs))
+	}
+	svc, ok := cfgs[0].Service("web")
+	if !ok || svc.Shell != "python3 -m http.server 8000" {
+		t.Fatalf("verified config did not match approved service: %+v", cfgs[0])
+	}
+
+	// Verify unreadable-at-gate-time is refused after approval (never runs even if unchanged).
+	unreadableSB := &toctouPodServicesSandbox{
+		fakeSandbox: h.sandbox,
+		readErr:     errors.New("not found"),
+	}
+	h.engine.deps.Sandbox = unreadableSB
+	h.llm.byModel["m-r3svc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("ps-r3-2", "pod_services", map[string]any{"action": "reload"})}},
+		{Content: "refused unreadable"},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "reload missing"); err != nil {
+		t.Fatal(err)
+	}
+	apr2 := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr2.ID, "u1", model.BashApprovalActionRequest{
+		Decision:      "approve",
+		CommandSHA256: apr2.CommandSHA256,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.waitState(t, bot.ID, model.BotStateSleeping)
+	unreadableSB.svcMu.Lock()
+	unreadableReloads := unreadableSB.reloadCalls
+	unreadableSB.svcMu.Unlock()
+	if unreadableReloads != 0 {
+		t.Fatalf("unreadable-at-gate-time must be refused after approval, got %d reloads", unreadableReloads)
+	}
+	msgs, _ := h.st.ListMessagesAfterSeq(ctx, bot.ID, 0)
+	sawUnreadableRefusal := false
+	for _, m := range msgs {
+		if m.EventType == model.EventBashApprovalResponse && strings.Contains(m.Content, "services.toml was unreadable or invalid at approval time") {
+			sawUnreadableRefusal = true
+		}
+	}
+	if !sawUnreadableRefusal {
+		t.Fatalf("expected unreadable refusal message in timeline")
 	}
 }

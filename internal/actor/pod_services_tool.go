@@ -23,6 +23,13 @@ type actorPodServices interface {
 	PodServiceLogs(ctx context.Context, pod model.Pod, name string, lines int) (string, error)
 }
 
+// actorPodServicesVerified is implemented by SandboxManager to apply a
+// pre-verified podsvc.Config directly with zero second read from the Pod.
+type actorPodServicesVerified interface {
+	ReloadPodServicesWithConfig(ctx context.Context, pod model.Pod, cfg podsvc.Config) (podsvc.Status, error)
+	PodServiceActionWithConfig(ctx context.Context, pod model.Pod, name, action string, cfg podsvc.Config) (podsvc.Status, error)
+}
+
 func podServicesToolDef() model.ToolDefinition {
 	return toolDef("pod_services", "Inspect and control this Pod's services: long-running commands declared in /workspace/etc/services.toml that Ratchet starts when the Pod's container boots and restarts by policy. Edit the file with write_file/edit_file, then call action=reload.", objSchema(map[string]any{
 		"action":     strEnumProp("status (never boots the Pod), reload (re-read the file and apply it), start, stop, restart, or logs.", []string{"status", "reload", "start", "stop", "restart", "logs"}),
@@ -75,12 +82,14 @@ func (e *Engine) toolPodServices(tc *toolCtx, args map[string]any) (string, erro
 		if pod.BashApprovalPolicy != nil && pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeAll {
 			snap := e.snapshotPodServicesForApproval(tc.ctx, pod, action, name)
 			promptJSON, gated, gerr := e.checkBashApprovalGate(tc, model.BashApprovalPayload{
-				Tool:                model.BashApprovalToolPodServices,
-				Command:             snap.cardCommand,
-				Cwd:                 "/workspace",
-				ServiceAction:       action,
-				ServiceName:         name,
-				ServiceConfigSHA256: snap.digest,
+				Tool:                  model.BashApprovalToolPodServices,
+				Command:               snap.cardCommand,
+				Cwd:                   "/workspace",
+				ServiceAction:         action,
+				ServiceName:           name,
+				ServiceConfigSHA256:   snap.digest,
+				ServiceConfigTOML:     snap.rawTOML,
+				ServiceConfigReadable: snap.readable,
 			})
 			if gerr != nil {
 				return "", gerr
@@ -193,6 +202,8 @@ const maxPodServicesShownOnApprovalCard = 6
 type podServicesApprovalSnapshot struct {
 	cardCommand string
 	digest      string
+	rawTOML     string
+	readable    bool
 }
 
 func sha256HexBytes(b []byte) string {
@@ -218,45 +229,25 @@ func formatPodServiceCommand(s podsvc.Service) string {
 	return strings.Join(parts, " ")
 }
 
-// snapshotPodServicesForApproval reads and parses /workspace/etc/services.toml
-// to produce (a) a human-readable card command listing the actual service
-// command(s) that action will start/restart/reload, and (b) a canonical SHA-256
-// digest binding the approval to that exact resolved services.toml content so
-// any post-approval edit fails closed before execution.
-func (e *Engine) snapshotPodServicesForApproval(ctx context.Context, pod model.Pod, action, name string) podServicesApprovalSnapshot {
+func formatPodServiceEnv(s podsvc.Service) string {
+	names := s.EnvNames()
+	if len(names) == 0 {
+		return ""
+	}
+	parts := make([]string, len(names))
+	for i, k := range names {
+		parts[i] = k + "=" + strconv.Quote(s.Env[k])
+	}
+	return strings.Join(parts, ", ")
+}
+
+// buildPodServicesSnapshotFromParsed builds the canonical approval preview
+// (name, command, cwd, and env for every target service) and canonical SHA-256
+// digest from already-parsed raw services.toml bytes.
+func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg podsvc.Config) podServicesApprovalSnapshot {
 	header := "pod_services " + action
 	if name != "" {
 		header += " " + name
-	}
-
-	unreadableDigest := func() string {
-		b, _ := json.Marshal(struct {
-			State  string `json:"state"`
-			Action string `json:"action"`
-			Name   string `json:"name"`
-		}{State: "unreadable", Action: action, Name: name})
-		return sha256HexBytes(b)
-	}
-
-	if e.deps.Sandbox == nil {
-		return podServicesApprovalSnapshot{
-			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be read at approval time)",
-			digest:      unreadableDigest(),
-		}
-	}
-	raw, err := e.deps.Sandbox.ReadFileBytes(ctx, pod, podsvc.ConfigPath, podsvc.MaxFileBytes)
-	if err != nil {
-		return podServicesApprovalSnapshot{
-			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be read at approval time)",
-			digest:      unreadableDigest(),
-		}
-	}
-	cfg, perr := podsvc.ParseContext(ctx, raw)
-	if perr != nil {
-		return podServicesApprovalSnapshot{
-			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be parsed at approval time)",
-			digest:      unreadableDigest(),
-		}
 	}
 
 	var targets []podsvc.Service
@@ -337,6 +328,9 @@ func (e *Engine) snapshotPodServicesForApproval(ctx context.Context, pod model.P
 			if action == "reload" && !s.Autostart {
 				b.WriteString(" (autostart off)")
 			}
+			if envStr := formatPodServiceEnv(s); envStr != "" {
+				fmt.Fprintf(&b, "\n    env: %s", envStr)
+			}
 		}
 		if len(targets) > shown {
 			fmt.Fprintf(&b, "\n  ... and %d more", len(targets)-shown)
@@ -346,5 +340,53 @@ func (e *Engine) snapshotPodServicesForApproval(ctx context.Context, pod model.P
 	return podServicesApprovalSnapshot{
 		cardCommand: b.String(),
 		digest:      sha256HexBytes(digestInput),
+		rawTOML:     string(raw),
+		readable:    true,
 	}
+}
+
+// snapshotPodServicesForApproval reads and parses /workspace/etc/services.toml
+// once to produce (a) a human-readable card command listing every target
+// service's name, command, cwd, and env, and (b) a canonical SHA-256 digest
+// and verified TOML snapshot so approval hands the verified config directly to
+// the supervisor without a second file read.
+func (e *Engine) snapshotPodServicesForApproval(ctx context.Context, pod model.Pod, action, name string) podServicesApprovalSnapshot {
+	header := "pod_services " + action
+	if name != "" {
+		header += " " + name
+	}
+
+	unreadableDigest := func() string {
+		b, _ := json.Marshal(struct {
+			State  string `json:"state"`
+			Action string `json:"action"`
+			Name   string `json:"name"`
+		}{State: "unreadable", Action: action, Name: name})
+		return sha256HexBytes(b)
+	}
+
+	if e.deps.Sandbox == nil {
+		return podServicesApprovalSnapshot{
+			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be read at approval time — approving will refuse execution)",
+			digest:      unreadableDigest(),
+			readable:    false,
+		}
+	}
+	raw, err := e.deps.Sandbox.ReadFileBytes(ctx, pod, podsvc.ConfigPath, podsvc.MaxFileBytes)
+	if err != nil {
+		return podServicesApprovalSnapshot{
+			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be read at approval time — approving will refuse execution)",
+			digest:      unreadableDigest(),
+			readable:    false,
+		}
+	}
+	cfg, perr := podsvc.ParseContext(ctx, raw)
+	if perr != nil {
+		return podServicesApprovalSnapshot{
+			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be parsed at approval time — approving will refuse execution)",
+			digest:      unreadableDigest(),
+			readable:    false,
+		}
+	}
+	return buildPodServicesSnapshotFromParsed(action, name, raw, cfg)
 }

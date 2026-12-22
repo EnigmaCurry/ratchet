@@ -258,10 +258,12 @@ type BashApprovalPayload struct {
 	Description           string                 `json:"description,omitempty"`     // monitor tool
 	TimeoutSeconds        int                    `json:"timeout_seconds,omitempty"` // monitor tool
 	Persistent            bool                   `json:"persistent,omitempty"`      // monitor tool
-	ServiceAction         string                 `json:"service_action,omitempty"`        // pod_services tool ("reload" | "start" | "restart")
-	ServiceName           string                 `json:"service_name,omitempty"`          // pod_services tool
-	ServiceConfigSHA256   string                 `json:"service_config_sha256,omitempty"` // canonical SHA-256 of resolved /workspace/etc/services.toml target(s)
-	Mode                  string                 `json:"mode"`                            // "rules" | "all"
+	ServiceAction         string                 `json:"service_action,omitempty"`          // pod_services tool ("reload" | "start" | "restart")
+	ServiceName           string                 `json:"service_name,omitempty"`            // pod_services tool
+	ServiceConfigSHA256   string                 `json:"service_config_sha256,omitempty"`   // canonical SHA-256 of resolved /workspace/etc/services.toml target(s)
+	ServiceConfigTOML     string                 `json:"service_config_toml,omitempty"`     // verified raw /workspace/etc/services.toml bytes (sealed under Pod DEK)
+	ServiceConfigReadable bool                   `json:"service_config_readable,omitempty"` // true iff services.toml was readable & valid at gate time
+	Mode                  string                 `json:"mode"`                              // "rules" | "all"
 	Reason                string                 `json:"reason,omitempty"`
 	MatchedRuleIndex      int                    `json:"matched_rule_index"` // -1 if none matched
 	MatchedRulePattern    string                 `json:"matched_rule_pattern,omitempty"`
@@ -433,24 +435,26 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 		Description    string `json:"description"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
 		Persistent     bool   `json:"persistent"`
-		ServiceAction       string `json:"service_action"`
-		ServiceName         string `json:"service_name"`
-		ServiceConfigSHA256 string `json:"service_config_sha256,omitempty"`
+		ServiceAction         string `json:"service_action"`
+		ServiceName           string `json:"service_name"`
+		ServiceConfigSHA256   string `json:"service_config_sha256,omitempty"`
+		ServiceConfigReadable bool   `json:"service_config_readable,omitempty"`
 	}{
-		PodID:               podID,
-		BotID:               botID,
-		Tool:                tool,
-		Command:             p.Command,
-		Cwd:                 p.Cwd,
-		WaitSeconds:         p.WaitSeconds,
-		Background:          p.Background,
-		NotifyOnExit:        p.NotifyOnExit,
-		Description:         p.Description,
-		TimeoutSeconds:      p.TimeoutSeconds,
-		Persistent:          p.Persistent,
-		ServiceAction:       p.ServiceAction,
-		ServiceName:         p.ServiceName,
-		ServiceConfigSHA256: p.ServiceConfigSHA256,
+		PodID:                 podID,
+		BotID:                 botID,
+		Tool:                  tool,
+		Command:               p.Command,
+		Cwd:                   p.Cwd,
+		WaitSeconds:           p.WaitSeconds,
+		Background:            p.Background,
+		NotifyOnExit:          p.NotifyOnExit,
+		Description:           p.Description,
+		TimeoutSeconds:        p.TimeoutSeconds,
+		Persistent:            p.Persistent,
+		ServiceAction:         p.ServiceAction,
+		ServiceName:           p.ServiceName,
+		ServiceConfigSHA256:   p.ServiceConfigSHA256,
+		ServiceConfigReadable: p.ServiceConfigReadable,
 	}
 	b, _ := json.Marshal(canon)
 	sum := sha256.Sum256(b)

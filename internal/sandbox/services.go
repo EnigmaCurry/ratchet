@@ -829,13 +829,117 @@ func (sv *serviceSupervisor) Reload(ctx context.Context, pod model.Pod) (podsvc.
 	return st, rerr
 }
 
-func (sv *serviceSupervisor) reloadLocked(ctx context.Context, p *podServices) error {
-	old := map[string]podsvc.Service{}
-	for n, s := range p.svcs {
-		if !s.orphan {
-			old[n] = s.spec
+// ReloadWithConfig applies a pre-verified podsvc.Config (parsed and approved
+// by the control plane) directly without re-reading /workspace/etc/services.toml
+// inside the Pod container, closing the post-verify TOCTOU window in mode "all".
+func (sv *serviceSupervisor) ReloadWithConfig(ctx context.Context, pod model.Pod, cfg podsvc.Config) (podsvc.Status, error) {
+	if sv.locked(pod) {
+		return podsvc.Status{}, model.ErrPodLocked
+	}
+	cid, err := sv.ensure(ctx, pod)
+	if err != nil {
+		return podsvc.Status{}, err
+	}
+	p := sv.get(pod)
+	if err := p.mu.LockCtx(ctx); err != nil {
+		return podsvc.Status{}, err
+	}
+	p.pod = pod
+	sv.syncWithVerifiedConfigLocked(ctx, p, cid, cfg)
+	rerr := sv.applyConfigLocked(ctx, p, cfg, true)
+	st := sv.statusLocked(p)
+	ev := sv.eventLocked(p)
+	p.mu.Unlock()
+	sv.send(ev)
+	return st, rerr
+}
+
+// syncWithVerifiedConfigLocked synchronizes container state and adopts live
+// processes using the already-verified cfg WITHOUT calling sv.rt.readConfig.
+func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p *podServices, cid string, cfg podsvc.Config) {
+	if p.cid != cid {
+		for _, s := range p.svcs {
+			if s.live() {
+				s.state = podsvc.StateStopped
+				s.msg = "pod container stopped"
+			}
+			s.pid, s.start = 0, 0
+			s.run = ""
+			s.stopping = false
+			s.restarts, s.quick = 0, 0
+			s.next = time.Time{}
+		}
+		for n, s := range p.svcs {
+			if s.orphan {
+				delete(p.svcs, n)
+			}
+		}
+		p.cid = cid
+		p.reconciled = false
+		p.lastPoll = time.Time{}
+		p.pollFails = 0
+		p.bootFails = 0
+		p.bootNext = time.Time{}
+	}
+	if cid == "" {
+		return
+	}
+	if sv.pendingFor(p.pod, cid) {
+		sv.takeBoot(p.pod, cid)
+		p.reconciled = true
+	}
+	if !p.reconciled {
+		// Scan live processes using the verified cfg's service names WITHOUT
+		// reading /workspace/etc/services.toml and WITHOUT pre-populating p.svcs
+		// (so applyConfigLocked still recognizes newly declared autostart services).
+		seen := map[string]bool{}
+		var names []string
+		for _, n := range sortedSvcNames(p) {
+			if !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
+		}
+		for _, s := range cfg.Services {
+			if !seen[s.Name] {
+				seen[s.Name] = true
+				names = append(names, s.Name)
+			}
+		}
+		obs, err := sv.rt.poll(ctx, p.cid, svcPollQuery{names: names, scan: true})
+		if err == nil {
+			now := sv.now()
+			p.reconciled = true
+			p.lastPoll = now
+			p.pollFails = 0
+			adopted := map[string]bool{}
+			for _, o := range obs {
+				if !podsvc.ValidName(o.name) || !o.alive || adopted[o.name] {
+					continue
+				}
+				adopted[o.name] = true
+				s := p.svcs[o.name]
+				if s == nil {
+					spec := podsvc.Service{Name: o.name, Restart: podsvc.RestartNo}
+					orphan := true
+					if declared, ok := cfg.Service(o.name); ok {
+						spec = declared
+						orphan = false
+					}
+					s = &svcState{spec: spec, orphan: orphan, state: podsvc.StateStopped}
+					p.svcs[o.name] = s
+				}
+				s.state = podsvc.StateRunning
+				s.run, s.pid, s.start = o.run, o.pid, o.start
+				t := now
+				s.startedAt = &t
+				s.msg = "adopted after a Ratchet restart"
+			}
 		}
 	}
+}
+
+func (sv *serviceSupervisor) reloadLocked(ctx context.Context, p *podServices) error {
 	data, found, err := sv.rt.readConfig(ctx, p.cid)
 	if err != nil {
 		p.cfgErr = "could not read " + podsvc.ConfigPath + ": " + err.Error()
@@ -850,6 +954,16 @@ func (sv *serviceSupervisor) reloadLocked(ctx context.Context, p *podServices) e
 			return perr
 		}
 		cfg = c
+	}
+	return sv.applyConfigLocked(ctx, p, cfg, found)
+}
+
+func (sv *serviceSupervisor) applyConfigLocked(ctx context.Context, p *podServices, cfg podsvc.Config, found bool) error {
+	old := map[string]podsvc.Service{}
+	for n, s := range p.svcs {
+		if !s.orphan {
+			old[n] = s.spec
+		}
 	}
 	now := sv.now()
 	p.cfgKnown, p.cfgFound, p.cfgErr, p.cfgLoadedAt = true, found, "", &now
@@ -955,6 +1069,65 @@ func (sv *serviceSupervisor) Action(ctx context.Context, pod model.Pod, name, ac
 			aerr = sv.stopLocked(ctx, p, name)
 		case "restart":
 			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
+				aerr = sv.startLocked(ctx, p, name, true)
+			}
+		}
+	}
+	st := sv.statusLocked(p)
+	ev := sv.eventLocked(p)
+	p.mu.Unlock()
+	sv.send(ev)
+	return st, aerr
+}
+
+// ActionWithConfig starts or restarts one service using the pre-verified
+// podsvc.Config (never re-reading /workspace/etc/services.toml and never
+// reusing a stale cached spec that drifted from the approved configuration).
+func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod, name, action string, cfg podsvc.Config) (podsvc.Status, error) {
+	if !podsvc.ValidName(name) {
+		return podsvc.Status{}, fmt.Errorf("%w: invalid service name", ErrServiceNotFound)
+	}
+	if action != "start" && action != "restart" {
+		return podsvc.Status{}, fmt.Errorf("unsupported verified service action %q", action)
+	}
+	if sv.locked(pod) {
+		return podsvc.Status{}, model.ErrPodLocked
+	}
+	cid, err := sv.ensure(ctx, pod)
+	if err != nil {
+		return podsvc.Status{}, err
+	}
+	p := sv.get(pod)
+	if err := p.mu.LockCtx(ctx); err != nil {
+		return podsvc.Status{}, err
+	}
+	p.pod = pod
+	sv.syncWithVerifiedConfigLocked(ctx, p, cid, cfg)
+	now := sv.now()
+	p.cfgKnown, p.cfgFound, p.cfgErr, p.cfgLoadedAt = true, true, "", &now
+	p.cfg = cfg
+
+	var aerr error
+	ns, declared := cfg.Service(name)
+	if !declared {
+		aerr = fmt.Errorf("%w: %q is not declared in approved %s", ErrServiceNotFound, name, podsvc.ConfigPath)
+	} else {
+		s := p.svcs[name]
+		if s == nil {
+			s = &svcState{spec: ns, state: podsvc.StateStopped}
+			p.svcs[name] = s
+		}
+		switch action {
+		case "start":
+			if !s.live() {
+				s.spec = ns
+				s.orphan = false
+			}
+			aerr = sv.startLocked(ctx, p, name, true)
+		case "restart":
+			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
+				s.spec = ns
+				s.orphan = false
 				aerr = sv.startLocked(ctx, p, name, true)
 			}
 		}
@@ -1529,10 +1702,23 @@ func (m *SandboxManager) ReloadPodServices(ctx context.Context, pod model.Pod) (
 	return m.services().Reload(ctx, pod)
 }
 
+// ReloadPodServicesWithConfig applies an already-verified podsvc.Config
+// without re-reading /workspace/etc/services.toml from the Pod container.
+func (m *SandboxManager) ReloadPodServicesWithConfig(ctx context.Context, pod model.Pod, cfg podsvc.Config) (podsvc.Status, error) {
+	return m.services().ReloadWithConfig(ctx, pod, cfg)
+}
+
 // PodServiceAction starts, stops or restarts one service. start and restart
 // boot the Pod; stop never does.
 func (m *SandboxManager) PodServiceAction(ctx context.Context, pod model.Pod, name, action string) (podsvc.Status, error) {
 	return m.services().Action(ctx, pod, name, action)
+}
+
+// PodServiceActionWithConfig starts or restarts one service using an
+// already-verified podsvc.Config without re-reading services.toml or reusing a
+// stale cached service definition.
+func (m *SandboxManager) PodServiceActionWithConfig(ctx context.Context, pod model.Pod, name, action string, cfg podsvc.Config) (podsvc.Status, error) {
+	return m.services().ActionWithConfig(ctx, pod, name, action, cfg)
 }
 
 // PodServiceLogs returns the last lines of a service's log. It never boots
