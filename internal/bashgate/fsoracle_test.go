@@ -478,6 +478,17 @@ func fsRemove(dir string) {
 	os.RemoveAll(dir)
 }
 
+// hiddenName reports the documented limit that a file whose name is only known at
+// run time (`e/con"$NONE"fig`) can be copied to a folder other than the home
+// folder under a name that git reads (docs/design.md, rule (k)).
+func hiddenName(hit, script string) bool {
+	switch path.Base(hit) {
+	case "HEAD", "config", "commondir", "gitdir":
+		return strings.Contains(script, `"$NONE"`) && !strings.HasPrefix(hit, "home/") && !strings.Contains("/"+hit, "/.git/")
+	}
+	return false
+}
+
 func TestWrittenFilesAreAskedAbout(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs many scripts")
@@ -508,6 +519,9 @@ func TestWrittenFilesAreAskedAbout(t *testing.T) {
 					if hit, err = o.run(root, s, cwd, env); err != nil {
 						t.Errorf("harness: %v\n%q", err, s)
 						return
+					}
+					if hiddenName(hit, s) {
+						hit = ""
 					}
 				}
 				mu.Lock()

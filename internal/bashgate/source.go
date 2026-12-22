@@ -160,6 +160,11 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 					fail("uses a here-document whose end marker is not a plain word like EOF or 'EOF'")
 					return false
 				}
+				marker := strings.Trim(word, `'"`)
+				if !endsAlone(raw, x, marker) {
+					fail("uses a here-document whose end marker does not stand alone on a line")
+					return false
+				}
 				if x.Hdoc == nil {
 					heredocLines = append(heredocLines, byteRange{at, len(raw)})
 					return true
@@ -173,11 +178,14 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 						return false
 					}
 				}
-				marker := strings.Trim(word, `'"`)
 				lines := strings.Split(text(body), "\n")
-				for _, line := range lines {
+				for i, line := range lines {
 					if x.Op == syntax.DashHdoc {
 						line = strings.TrimLeft(line, "\t")
+					}
+					if line == marker && i+1 < len(lines) {
+						fail("uses a here-document that can end at more than one line")
+						return false
 					}
 					// Inside `$(...)` bash ends the text at such a line and
 					// runs the rest of it.
@@ -221,6 +229,25 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 		}
 	}
 	return ""
+}
+
+// endsAlone reports whether the here-document rd ends at a line that has only the
+// marker. The parser also takes `$(x)EOF` for the end; bash does not and reads
+// the next lines as text, where quotes do not stop a substitution.
+func endsAlone(raw string, rd *syntax.Redirect, marker string) bool {
+	at := int(rd.ClosePos.Offset())
+	if !rd.ClosePos.IsValid() || at > len(raw) {
+		return false
+	}
+	before := raw[strings.LastIndexByte(raw[:at], '\n')+1 : at]
+	if rd.Op == syntax.DashHdoc {
+		before = strings.TrimLeft(before, "\t")
+	}
+	line, _, _ := strings.Cut(raw[at:], "\n")
+	if rd.Op == syntax.DashHdoc {
+		line = strings.TrimLeft(line, "\t")
+	}
+	return before == "" && line == marker
 }
 
 // bash ends a backquote substitution at the first backquote without a

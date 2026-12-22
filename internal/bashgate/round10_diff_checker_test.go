@@ -79,7 +79,7 @@ func (g g9gen) heredoc(d int) string {
 	dash := g.pick("", "-")
 	b := ""
 	for i := g.r.Intn(4); i > 0; i-- {
-		b += g.pick("", "\t", " ") + g.pick("a", "evil h", "$(evil h)", "`evil h`", "\\$(evil h)", "\\\\$(evil h)", "it's", "\"", "$A", m+" ", m+"x", " "+m, "\\"+m, "a\\", "a\\\\", ")", "#", "'"+m+"'", "$(evil 'a\nb')", "\\`evil\\`", "{ evil; }", "}") + "\n"
+		b += g.pick("", "\t", " ") + g.pick("a", "evil h", "$(evil h)", "`evil h`", "\\$(evil h)", "\\\\$(evil h)", "it's", "\"", "$A", m+" ", m+"x", " "+m, "\\"+m, "a\\", "a\\\\", ")", "#", "'"+m+"'", "$(evil 'a\nb')", "\\`evil\\`", "{ evil; }", "}", "$(evil h)"+m, "$A"+m, "${A}\t"+m, "$((1))"+m, "echo '$(evil q)'", "'$(evil q)'") + "\n"
 	}
 	return g.pick("cat", "ok a", "evil") + " <<" + dash + q + g.pick("", "", " b", " | evil p", "; evil s", " && evil s", " # c", " >f", " &", " 2>&1") + "\n" + b + g.pick("", "", "\t") + m + "\n" + g.simple(d)
 }

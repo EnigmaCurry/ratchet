@@ -11,6 +11,9 @@ func TestRound12(t *testing.T) {
 		// numbers in front of a redirection that are, or could be, arguments
 		"git checkout HEAD 1766400000000>f", "git restore 2147483648<f", "ls 2147483647>f", "ls 10>f", "ls 01>f", "ls 00>&1",
 		"ls 99999999999<<<x", "ls 99999999999<<E\nE", "ls 2>&10", "ls 2>&01", "ls 1>&2-", "ls {v}>f", "ls {1}>f && git push -f",
+		// a here-document that the parser ends in the middle of a line
+		"cat <<E\na $(ls)E\necho '$(evil)'\nE", "cat <<E\n${A}E\necho '$(evil)'\nE", "cat <<-E\n\t$A\tE\necho '$(evil)'\nE", "cat <<E\n$((1))E\necho '$(evil)'",
+		"x=$(cat <<E\n${A}E\necho '$(evil)'\nE\n)", "cat <<A <<B\n${X}A\nB\necho '$(evil)'\nA\nB", "cat <<E\ntext",
 		// an option value that becomes several words, in tools with a writer table
 		"cp evil -S {x," + bin + "}", "mv evil -S {x," + bin + "}", "ln evil -S {x," + bin + "}", "install evil -m {755," + bin + "}",
 		"install -m {755,-t/workspace/home/go/bin} evil", "cp evil -S {x,~/.gitconfig}", "cp evil -t{x,~/go/bin}", "patch -p {1," + bin + "} b",
@@ -42,6 +45,7 @@ func TestRound12(t *testing.T) {
 		}
 	}
 	for _, cmd := range []string{
+		"cat <<E\na $(ls)\nE", "cat <<E\n${A}E b\nE\nls", "cat <<-E\n\ta $A\n\tE\nls", "cat <<E\nE", "cat <<A <<B\n$X\nA\nb\nB\nls", "x=$(cat <<'E'\n${A}E\nE\n)",
 		"ls 1&>f", "ls 1&>>f", "make 2>&1 | tail -5", "make 2>/dev/null", "ls 3<f", "ls 1 >f", "ls 2147483648 >f", "ls >&2", "ls 2>&-",
 		"for f in *.txt; do cp \"$f\" out/; done && git status", "D=a; cp \"$D\" b", "D=-x; cp -- \"$D\" b", "D=-5; cp a b", "D=-5; cp a \"b$D\"",
 		"cp a.{js,css} dist/ && git status", "mv x.{old,new} && git status", "install -d ~/.local/{bin,share}", "install -d $HOME/.local/bin", "cp *.md docs/", "cp $F out/",
