@@ -77,6 +77,9 @@ type Deps struct {
 	VerifyWebhook   func(wh model.Webhook, headers http.Header, body []byte) error
 	UIHandler       http.Handler
 
+	// Matrix is the Matrix bridge; nil while RATCHET_MATRIX_ENABLED is off.
+	Matrix *matrix.Bridge
+
 	// Presence tracks per-SSE-connection focused-view state (optional).
 	Presence model.PresenceTracker
 	// Push is the shared RFC 8291 notification dispatcher (optional).
@@ -109,6 +112,7 @@ type Server struct {
 	loginDecoyOnce   sync.Once
 	loginDecoyKey    []byte
 	webhookRateLimit *ipRateLimiter
+	matrixRateLimit  *ipRateLimiter
 	podSSH           *podSSHManager
 	preview          *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
 	previewCDP       *previewCDPManager // Pod-local headless Chromium CDP preview manager
@@ -137,6 +141,7 @@ func New(deps Deps) *Server {
 		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
 		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
 		webhookRateLimit: newIPRateLimiter(120, time.Minute),
+		matrixRateLimit:  newIPRateLimiter(5, 15*time.Minute),
 		podSSH:           newPodSSHManager(),
 		fidoChals:        map[string]*fidoChallenge{},
 	}
@@ -210,7 +215,11 @@ func (s *Server) registerRoutes() {
 	// Matrix application service endpoints (self-authenticated by the
 	// homeserver's token). Not registered at all while the bridge is off.
 	if s.deps.Cfg.MatrixEnabled {
-		s.mux.Handle("/_matrix/app/", matrix.NewAppserviceHandler(s.deps.Cfg.MatrixHSToken, nil))
+		var sink matrix.EventSink
+		if s.deps.Matrix != nil {
+			sink = s.deps.Matrix
+		}
+		s.mux.Handle("/_matrix/app/", matrix.NewAppserviceHandler(s.deps.Cfg.MatrixHSToken, sink))
 	}
 
 	// Authenticated routes (FIDO2 session cookie / dev / proxy middleware + CSRF guard).
@@ -223,6 +232,9 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/auth/sessions", s.handleAuthSessions)
 	authed.HandleFunc("DELETE /api/auth/sessions/{id}", s.handleAuthDeleteSession)
 	authed.HandleFunc("POST /api/auth/vault/activate", s.handleAuthVaultActivate)
+	if s.deps.Cfg.MatrixEnabled && s.deps.Matrix != nil {
+		s.registerMatrixRoutes(authed)
+	}
 	authed.HandleFunc("GET /api/account/profile", s.handleGetAccountProfile)
 	authed.HandleFunc("PUT /api/account/profile", s.handleUpdateAccountProfile)
 
@@ -471,7 +483,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		PreviewEnabled:         s.preview != nil,
 		PodPreviewEnabled:      s.preview != nil,
 		PodPreviewCDPEnabled:   s.previewCDPEnabled(),
-		MatrixEnabled:          s.deps.Cfg.MatrixEnabled,
+		MatrixEnabled:          s.deps.Cfg.MatrixEnabled && s.deps.Matrix != nil,
 	}
 	if sb, ok := s.deps.Sandbox.(encryptedPodsSandbox); ok && sb != nil {
 		if err := sb.EncryptedPodsStatus(r.Context()); err != nil {

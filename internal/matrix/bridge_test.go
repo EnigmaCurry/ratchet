@@ -1,0 +1,875 @@
+package matrix
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/actor"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+)
+
+const me = "@me:example.com"
+
+// fakeHS is a small in-memory homeserver.
+type fakeHS struct {
+	*httptest.Server
+	mu        sync.Mutex
+	users     map[string]bool
+	rooms     map[string]*fakeRoom
+	aliases   map[string]string
+	txns      map[string]bool
+	names     map[string]string
+	requests  int
+	encrypts  bool             // encrypt new rooms by default
+	fail      func(string) int // path -> status to answer with
+	readCount int
+	typing    map[string]bool
+}
+
+type fakeRoom struct {
+	owner, name, kind string
+	members           map[string]string
+	messages          []fakeMessage
+	encrypted         bool
+	children          map[string]bool
+	create            map[string]any
+}
+
+type fakeMessage struct {
+	sender string
+	messageContent
+}
+
+func newFakeHS(t *testing.T) *fakeHS {
+	h := &fakeHS{users: map[string]bool{}, rooms: map[string]*fakeRoom{}, aliases: map[string]string{},
+		txns: map[string]bool{}, names: map[string]string{}, typing: map[string]bool{}}
+	h.Server = httptest.NewServer(http.HandlerFunc(h.serve))
+	t.Cleanup(h.Close)
+	return h
+}
+
+func (h *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.requests++
+	reply := func(status int, v any) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	fail := func(status int, code string) { reply(status, map[string]string{"errcode": code, "error": code}) }
+	if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("a", 64) {
+		fail(401, "M_UNKNOWN_TOKEN")
+		return
+	}
+	var seg []string
+	for _, s := range strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/_matrix/"), "/") {
+		u, _ := url.PathUnescape(s)
+		seg = append(seg, u)
+	}
+	path := strings.Join(seg, "/")
+	if h.fail != nil {
+		if s := h.fail(path); s != 0 {
+			fail(s, "M_TEST")
+			return
+		}
+	}
+	as := r.URL.Query().Get("user_id")
+	if as == "" {
+		as = "@ratchet:example.com"
+	}
+	var body map[string]any
+	if seg[0] != "media" {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	str := func(k string) string { s, _ := body[k].(string); return s }
+	if path != "client/v3/register" && !h.users[as] {
+		fail(403, "M_FORBIDDEN")
+		return
+	}
+	switch {
+	case path == "client/v3/register":
+		id := "@" + str("username") + ":example.com"
+		if body["inhibit_login"] != true {
+			fail(400, "M_APPSERVICE_LOGIN_UNSUPPORTED")
+			return
+		}
+		if h.users[id] {
+			fail(400, "M_USER_IN_USE")
+			return
+		}
+		h.users[id] = true
+		reply(200, map[string]string{"user_id": id})
+	case path == "client/v3/createRoom":
+		if pl, _ := body["power_level_content_override"].(map[string]any); pl["users"] != nil {
+			fail(400, "M_BAD_JSON")
+			return
+		}
+		alias := ""
+		if a := str("room_alias_name"); a != "" {
+			alias = "#" + a + ":example.com"
+			if h.aliases[alias] != "" {
+				fail(400, "M_ROOM_IN_USE")
+				return
+			}
+		}
+		id := fmt.Sprintf("!room%d:example.com", len(h.rooms))
+		room := &fakeRoom{owner: as, name: str("name"), members: map[string]string{as: "join"}, encrypted: h.encrypts, children: map[string]bool{}, create: body}
+		cc, _ := body["creation_content"].(map[string]any)
+		room.kind, _ = cc["type"].(string)
+		for _, inv := range body["invite"].([]any) {
+			room.members[inv.(string)] = "invite"
+		}
+		h.rooms[id] = room
+		if alias != "" {
+			h.aliases[alias] = id
+		}
+		reply(200, map[string]string{"room_id": id})
+	case strings.HasPrefix(path, "client/v3/directory/room/"):
+		alias := seg[4]
+		if h.aliases[alias] == "" {
+			fail(404, "M_NOT_FOUND")
+			return
+		}
+		if r.Method == "DELETE" {
+			delete(h.aliases, alias)
+			reply(200, struct{}{})
+			return
+		}
+		reply(200, map[string]string{"room_id": h.aliases[alias]})
+	case strings.HasPrefix(path, "client/v3/profile/"):
+		if as != seg[3] {
+			fail(403, "M_FORBIDDEN")
+			return
+		}
+		if seg[4] == "displayname" {
+			h.names[as] = str("displayname")
+		}
+		reply(200, struct{}{})
+	case path == "media/v3/upload":
+		reply(200, map[string]string{"content_uri": "mxc://example.com/icon"})
+	case strings.HasPrefix(path, "client/v3/rooms/"):
+		room := h.rooms[seg[3]]
+		if room == nil || room.members[as] != "join" {
+			fail(403, "M_FORBIDDEN")
+			return
+		}
+		switch seg[4] {
+		case "state":
+			switch {
+			case seg[5] == "m.room.encryption" && !room.encrypted:
+				fail(404, "M_NOT_FOUND")
+			case seg[5] == "m.room.member":
+				if room.members[seg[6]] == "" {
+					fail(404, "M_NOT_FOUND")
+					return
+				}
+				reply(200, map[string]string{"membership": room.members[seg[6]]})
+			case seg[5] == "m.space.child":
+				room.children[seg[6]] = true
+				reply(200, struct{}{})
+			case seg[5] == "m.room.name":
+				room.name = str("name")
+				reply(200, struct{}{})
+			default:
+				reply(200, struct{}{})
+			}
+		case "invite":
+			room.members[str("user_id")] = "invite"
+			reply(200, struct{}{})
+		case "kick":
+			room.members[str("user_id")] = "leave"
+			reply(200, struct{}{})
+		case "leave":
+			room.members[as] = "leave"
+			reply(200, struct{}{})
+		case "receipt":
+			h.readCount++
+			reply(200, struct{}{})
+		case "typing":
+			h.typing[seg[3]] = body["typing"] == true
+			reply(200, struct{}{})
+		case "send":
+			if key := as + seg[6]; !h.txns[key] {
+				h.txns[key] = true
+				raw, _ := json.Marshal(body)
+				m := fakeMessage{sender: as}
+				_ = json.Unmarshal(raw, &m.messageContent)
+				room.messages = append(room.messages, m)
+			}
+			reply(200, map[string]string{"event_id": "$x"})
+		default:
+			fail(404, "M_UNRECOGNIZED")
+		}
+	default:
+		fail(404, "M_UNRECOGNIZED")
+	}
+}
+
+func (h *fakeHS) bodies(roomID string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	if room := h.rooms[roomID]; room != nil {
+		for _, m := range room.messages {
+			out = append(out, m.Body)
+		}
+	}
+	return out
+}
+
+func (h *fakeHS) member(roomID, user string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.rooms[roomID].members[user]
+}
+
+// fakeEngine stores messages the way the actor engine does.
+type fakeEngine struct {
+	st   *store.SQLiteStore
+	hub  *actor.EventHub
+	mu   sync.Mutex
+	seen map[string]bool
+	err  error
+}
+
+func (e *fakeEngine) SendUserMessageFrom(ctx context.Context, botID, sender, content, origin, requestID string) (model.Message, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err != nil {
+		return model.Message{}, e.err
+	}
+	if requestID != "" && e.seen[botID+requestID] {
+		return model.Message{}, nil
+	}
+	e.seen[botID+requestID] = true
+	m, err := e.st.AppendMessage(ctx, model.Message{BotID: botID, Role: "user", EventType: model.EventUserMessage, Sender: sender, Origin: origin,
+		Content: `<event type="user_message" from="me">` + strings.ReplaceAll(content, "<", "&lt;") + `</event>`})
+	if err == nil {
+		e.hub.Publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: botID, Payload: m})
+	}
+	return m, err
+}
+
+type env struct {
+	t      *testing.T
+	hs     *fakeHS
+	st     *store.SQLiteStore
+	hub    *actor.EventHub
+	eng    *fakeEngine
+	b      *Bridge
+	stop   func()
+	user   model.User
+	pod    model.Pod
+	bot    model.Bot
+	events int
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	e := &env{t: t, hs: newFakeHS(t), st: st, hub: actor.NewEventHub()}
+	e.eng = &fakeEngine{st: st, hub: e.hub, seen: map[string]bool{}}
+	ctx := context.Background()
+	if e.user, err = st.EnsureUser(ctx, "user-1", "me", model.UserRoleUser); err != nil {
+		t.Fatal(err)
+	}
+	if e.pod, err = st.CreatePod(ctx, model.Pod{Slug: "web", DisplayName: "Web", OwnerUserID: e.user.ID}); err != nil {
+		t.Fatal(err)
+	}
+	e.bot = e.addBot("coder", "Coder")
+	e.start()
+	t.Cleanup(func() { e.stop() })
+	return e
+}
+
+func (e *env) addBot(name, display string) model.Bot {
+	e.t.Helper()
+	bot, err := e.st.CreateBot(context.Background(), model.Bot{PodID: e.pod.ID, Name: name, DisplayName: display, Model: "m"})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return bot
+}
+
+func (e *env) start() {
+	cfg := testConfig()
+	cfg.MatrixHomeserverURL = e.hs.URL
+	ctx, cancel := context.WithCancel(context.Background())
+	e.b = New(cfg, e.st, e.eng, e.hub)
+	e.b.Start(ctx)
+	b := e.b
+	e.stop = func() { cancel(); b.Wait() }
+}
+
+func (e *env) eventually(what string, ok func() bool) {
+	e.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	e.t.Fatalf("timed out waiting for: %s", what)
+}
+
+var codeRe = regexp.MustCompile(`[A-Z2-7]{4}-[A-Z2-7]{4}`)
+
+func (e *env) link() {
+	e.t.Helper()
+	ctx := context.Background()
+	if err := e.b.StartLink(ctx, e.user.ID, me); err != nil {
+		e.t.Fatal(err)
+	}
+	pending, err := e.st.GetMatrixLinkCode(ctx, e.user.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	msgs := e.hs.bodies(pending.DMRoomID)
+	if err := e.b.VerifyLink(ctx, e.user.ID, strings.ToLower(codeRe.FindString(msgs[len(msgs)-1]))); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) room() model.MatrixRoom {
+	r, _ := e.st.GetMatrixRoom(context.Background(), e.bot.ID)
+	return r
+}
+
+func (e *env) enable() model.MatrixRoom {
+	e.t.Helper()
+	if err := e.b.SetPodEnabled(context.Background(), e.pod, true); err != nil {
+		e.t.Fatal(err)
+	}
+	e.eventually("room active", func() bool { return e.room().State == model.MatrixRoomActive })
+	return e.room()
+}
+
+func (e *env) say(m model.Message) model.Message {
+	e.t.Helper()
+	m.BotID = e.bot.ID
+	saved, err := e.st.AppendMessage(context.Background(), m)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.hub.Publish(model.SSEEvent{Type: "message_created", PodID: e.pod.ID, BotID: e.bot.ID, Payload: saved})
+	return saved
+}
+
+func (e *env) reply(text string) {
+	e.t.Helper()
+	e.say(model.Message{Role: "assistant", EventType: model.EventAssistant, Content: text})
+}
+
+func (e *env) event(sender, text string) Event {
+	e.events++
+	raw, _ := json.Marshal(map[string]string{"msgtype": "m.text", "body": text})
+	return Event{ID: fmt.Sprintf("$ev%d", e.events), Type: "m.room.message", RoomID: e.room().RoomID, Sender: sender, Timestamp: time.Now().UnixMilli(), Content: raw}
+}
+
+func (e *env) handle(evs ...Event) {
+	e.t.Helper()
+	if err := e.b.HandleEvents(context.Background(), evs); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) prompts() []string {
+	msgs, _ := e.st.ListMessages(context.Background(), e.bot.ID, 0, 1000)
+	var out []string
+	for _, m := range msgs {
+		if m.Origin == model.MessageOriginMatrix {
+			out = append(out, unwrapEnvelope(m.Content))
+		}
+	}
+	return out
+}
+
+func (e *env) posted() string { return strings.Join(e.hs.bodies(e.room().RoomID), "|") }
+
+func TestBridgeConversation(t *testing.T) {
+	e := newEnv(t)
+	e.reply("from before the bridge")
+	e.link()
+	room := e.enable()
+
+	// Provisioning: a Space from the bridge bot, a room from the ghost.
+	mp, _ := e.st.GetMatrixPod(context.Background(), e.pod.ID)
+	e.hs.mu.Lock()
+	space, chat := e.hs.rooms[mp.SpaceRoomID], e.hs.rooms[room.RoomID]
+	ghost := "@ratchet_" + e.bot.ID + ":example.com"
+	if space.kind != "m.space" || space.name != "Web" || !space.children[room.RoomID] || space.members[me] != "invite" {
+		t.Errorf("space = %+v", space)
+	}
+	if chat.owner != ghost || chat.name != "Coder" || chat.members[me] != "invite" || e.hs.names[ghost] != "Coder" {
+		t.Errorf("room = %+v", chat)
+	}
+	if cc := chat.create["creation_content"].(map[string]any); cc["m.federate"] != false {
+		t.Error("rooms must not be federated")
+	}
+	e.hs.mu.Unlock()
+
+	// Matrix -> Ratchet, exactly once, and not echoed.
+	ev := e.event(me, "build <it>")
+	e.handle(ev)
+	e.handle(ev, ev)
+	if got := e.prompts(); len(got) != 1 || got[0] != "build <it>" {
+		t.Fatalf("prompts = %q", got)
+	}
+	e.eventually("read receipt", func() bool { e.hs.mu.Lock(); defer e.hs.mu.Unlock(); return e.hs.readCount > 0 })
+
+	// Ratchet -> Matrix.
+	e.say(model.Message{Role: "assistant", EventType: model.EventAssistant, Content: "calling", ToolCalls: []model.ToolCall{{ID: "1"}}})
+	e.say(model.Message{Role: "tool", EventType: model.EventToolResult, Content: "secret tool output"})
+	e.reply("<voice tone=\"happy\">Hi!</voice>It is **built**")
+	e.say(model.Message{Role: "user", EventType: model.EventUserMessage, Content: `<event type="user_message">typed &amp; sent</event>`})
+	e.eventually("messages posted", func() bool { return strings.Contains(e.posted(), "typed & sent") })
+	if got, want := e.posted(), "It is **built**|You, in Ratchet:\n\ntyped & sent"; got != want {
+		t.Fatalf("posted = %q, want %q", got, want)
+	}
+	e.hs.mu.Lock()
+	first := chat.messages[0]
+	e.hs.mu.Unlock()
+	if first.sender != ghost || first.MsgType != "m.text" || !strings.Contains(first.FormattedBody, "<strong>built</strong>") {
+		t.Fatalf("message = %+v", first)
+	}
+}
+
+func TestBridgeRejectsEveryoneButTheOwner(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	other := e.event("@stranger:example.com", "rm -rf /")
+	lookalike := e.event("@me:evil.example", "rm -rf /")
+	elsewhere := e.event(me, "wrong room")
+	elsewhere.RoomID = "!unknown:example.com"
+	stale := e.event(me, "too old")
+	stale.Timestamp = time.Now().Add(-time.Hour).UnixMilli()
+	edit := e.event(me, "edited")
+	edit.Content = json.RawMessage(`{"msgtype":"m.text","body":"* edited","m.relates_to":{"rel_type":"m.replace","event_id":"$1"}}`)
+	image := e.event(me, "")
+	image.Content = json.RawMessage(`{"msgtype":"m.image","body":"cat.png"}`)
+	encrypted := e.event(me, "")
+	encrypted.Type = "m.room.encrypted"
+	redacted := e.event(me, "")
+	redacted.Content = json.RawMessage(`{}`)
+	e.handle(other, lookalike, elsewhere, stale, edit, image, encrypted, redacted)
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("delivered %q", got)
+	}
+	e.eventually("explanations", func() bool { return len(e.hs.bodies(e.room().RoomID)) == 3 })
+
+	reply := e.event(me, "")
+	reply.Content = json.RawMessage(`{"msgtype":"m.text","body":"> <@ratchet:example.com> quoted\n\nmy answer","m.relates_to":{"m.in_reply_to":{"event_id":"$1"}}}`)
+	e.handle(reply)
+	if got := e.prompts(); len(got) != 1 || got[0] != "my answer" {
+		t.Fatalf("reply delivered as %q", got)
+	}
+
+	// A disabled account loses access at once.
+	u, _ := e.st.GetUser(ctx, e.user.ID)
+	u.Disabled = true
+	if _, err := e.st.UpdateUserAdmin(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	e.handle(e.event(me, "still me"))
+	if got := e.prompts(); len(got) != 1 {
+		t.Fatalf("disabled user delivered %q", got)
+	}
+}
+
+func TestSwitchingOffDoesNotReplayButRestartCatchesUp(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	// Restart: both directions catch up.
+	e.stop()
+	queued := e.event(me, "sent while Ratchet was down")
+	e.reply("written while the bridge was down")
+	e.start()
+	e.handle(queued)
+	e.eventually("catch-up", func() bool { return strings.Contains(e.posted(), "written while the bridge was down") })
+	if got := e.prompts(); len(got) != 1 {
+		t.Fatalf("prompts = %q", got)
+	}
+
+	// Pod switched off and on: nothing is replayed.
+	if err := e.b.SetPodEnabled(ctx, e.pod, false); err != nil {
+		t.Fatal(err)
+	}
+	if e.room().State != model.MatrixRoomIdle {
+		t.Fatal("switching off must take effect immediately")
+	}
+	e.reply("private one")
+	e.handle(e.event(me, "ignored"))
+	e.enable()
+	e.reply("public one")
+	e.eventually("resumed", func() bool { return strings.Contains(e.posted(), "public one") })
+
+	// Server setting off and on: the homeserver's queue is not replayed.
+	e.stop()
+	if err := e.st.SuspendMatrixRooms(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := e.event(me, "stale prompt")
+	old.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	e.reply("private two")
+	e.start()
+	e.eventually("active again", func() bool { return e.room().State == model.MatrixRoomActive })
+	e.handle(old)
+	e.reply("public two")
+	e.eventually("resumed again", func() bool { return strings.Contains(e.posted(), "public two") })
+	if strings.Contains(e.posted(), "private") {
+		t.Fatalf("replayed: %q", e.posted())
+	}
+	if got := e.prompts(); len(got) != 1 {
+		t.Fatalf("prompts = %q", got)
+	}
+}
+
+func TestHomeserverOutageKeepsOrderAndLosesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	e.hs.mu.Lock()
+	e.hs.fail = func(p string) int {
+		if strings.Contains(p, "/send/") {
+			return 502
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+	e.reply("one")
+	e.reply("two")
+	e.eventually("error recorded", func() bool { return e.room().LastError != "" })
+	e.hs.mu.Lock()
+	e.hs.fail = nil
+	e.hs.mu.Unlock()
+	e.b.wakeNow(e.bot.ID)
+	e.eventually("both posted", func() bool { return e.posted() == "one|two" })
+	e.eventually("error cleared", func() bool { return e.room().LastError == "" })
+
+	// A message the homeserver will never accept does not block the next.
+	n := 0
+	e.hs.mu.Lock()
+	e.hs.fail = func(p string) int {
+		if strings.Contains(p, "/send/") {
+			if n++; n == 1 {
+				return 413
+			}
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+	e.reply("huge")
+	e.reply("three")
+	e.eventually("moved on", func() bool { return strings.HasSuffix(e.posted(), "|three") })
+	if !strings.Contains(e.posted(), "could not be shown") {
+		t.Fatalf("posted = %q", e.posted())
+	}
+}
+
+func TestTemporaryInboundFailureIsRetriedThenDropped(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+	ev := e.event(me, "hello")
+	e.eng.err = errors.New("database is locked")
+	if err := e.b.HandleEvents(ctx, []Event{ev}); err == nil {
+		t.Fatal("a temporary failure must make the homeserver retry")
+	}
+	e.eng.err = nil
+	e.handle(ev)
+	if got := e.prompts(); len(got) != 1 {
+		t.Fatalf("prompts = %q", got)
+	}
+	// One event that always fails must not block the queue forever.
+	e.eng.err = errors.New("always")
+	bad := e.event(me, "poison")
+	tries := 0
+	for e.b.HandleEvents(ctx, []Event{bad}) != nil {
+		if tries++; tries > 20 {
+			t.Fatal("event is retried forever")
+		}
+	}
+	e.eventually("notice", func() bool { return strings.Contains(e.posted(), "send it again") })
+}
+
+func TestLifecycle(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+	ctx := context.Background()
+	ghost := "@ratchet_" + e.bot.ID + ":example.com"
+
+	// Rename.
+	bot := e.bot
+	bot.DisplayName = "Builder"
+	if _, err := e.st.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	e.hub.Publish(model.SSEEvent{Type: "bot_updated", BotID: bot.ID, PodID: e.pod.ID})
+	e.eventually("renamed", func() bool { e.hs.mu.Lock(); defer e.hs.mu.Unlock(); return e.hs.names[ghost] == "Builder" })
+
+	// A bot added later gets a room.
+	second := e.addBot("tester", "Tester")
+	e.hub.Publish(model.SSEEvent{Type: "bot_created", BotID: second.ID, PodID: e.pod.ID})
+	e.eventually("second room", func() bool {
+		r, err := e.st.GetMatrixRoom(ctx, second.ID)
+		return err == nil && r.State == model.MatrixRoomActive
+	})
+
+	// The owner leaves, then asks to be invited back.
+	left := e.event(me, "")
+	left.Type, left.StateKey, left.Content = "m.room.member", new(string), json.RawMessage(`{"membership":"leave"}`)
+	*left.StateKey = me
+	e.hs.mu.Lock()
+	e.hs.rooms[room.RoomID].members[me] = "leave"
+	e.hs.mu.Unlock()
+	e.handle(left)
+	if e.room().State != model.MatrixRoomLeft {
+		t.Fatalf("state = %s", e.room().State)
+	}
+	if st, _ := e.b.PodStatus(ctx, e.pod); st.Left != 1 || st.Active != 1 || st.Bots != 2 {
+		t.Fatalf("status = %+v", st)
+	}
+	e.b.Reinvite(e.pod.ID)
+	e.eventually("active after re-invite", func() bool { return e.room().State == model.MatrixRoomActive })
+	if e.hs.member(room.RoomID, me) != "invite" {
+		t.Fatal("not invited again")
+	}
+
+	// Archive and restore.
+	bot.Archived = true
+	_, _ = e.st.UpdateBot(ctx, bot)
+	e.b.Kick()
+	e.eventually("idle", func() bool { return e.room().State == model.MatrixRoomIdle })
+	bot.Archived = false
+	_, _ = e.st.UpdateBot(ctx, bot)
+	e.b.Kick()
+	e.eventually("restored", func() bool { return e.room().State == model.MatrixRoomActive })
+
+	// Deleting a bot leaves its room; so does removing the Pod.
+	r2, _ := e.st.GetMatrixRoom(ctx, second.ID)
+	if err := e.st.DeleteBot(ctx, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.b.Kick()
+	e.eventually("left deleted bot's room", func() bool { return e.hs.member(r2.RoomID, "@ratchet_"+second.ID+":example.com") == "leave" })
+	if err := e.b.RemovePod(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("left everything", func() bool {
+		rows, _ := e.st.ListMatrixCleanup(ctx)
+		return len(rows) == 0 && e.hs.member(room.RoomID, ghost) == "leave" && e.hs.member(room.RoomID, me) == "leave"
+	})
+	e.hs.mu.Lock()
+	if len(e.hs.aliases) != 0 {
+		t.Errorf("aliases left behind: %v", e.hs.aliases)
+	}
+	e.hs.mu.Unlock()
+	// Enabling again makes new rooms.
+	if again := e.enable(); again.RoomID == room.RoomID {
+		t.Fatal("reused a removed room")
+	}
+}
+
+func TestDeletingAPodQueuesCleanupEvenWithTheBridgeOff(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	e.stop()
+	ctx := context.Background()
+	if err := e.st.DeletePod(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := e.st.ListMatrixCleanup(ctx)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("cleanup = %+v, %v; want the room and the Space", rows, err)
+	}
+}
+
+func TestInterruptedProvisioningReusesTheRoom(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+	e.stop()
+	// As if Ratchet stopped after creating the room but before saving it.
+	ctx := context.Background()
+	if err := e.st.RemoveMatrixPod(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := e.st.ListMatrixCleanup(ctx)
+	for _, r := range rows {
+		_ = e.st.DeleteMatrixCleanup(ctx, r.RoomID)
+	}
+	e.start()
+	if again := e.enable(); again.RoomID != room.RoomID {
+		t.Fatalf("created %s, want %s again", again.RoomID, room.RoomID)
+	}
+}
+
+func TestEncryptedPodsAreNeverBridged(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	ctx := context.Background()
+	enc := e.pod
+	enc.Encrypted = true
+	var ue *UserError
+	if err := e.b.SetPodEnabled(ctx, enc, true); !errors.As(err, &ue) || ue.Status != http.StatusConflict {
+		t.Fatalf("err = %v", err)
+	}
+	if st, _ := e.b.PodStatus(ctx, enc); st.Unavailable == "" {
+		t.Fatal("status must say why")
+	}
+	vaulted, err := e.st.CreatePod(ctx, model.Pod{Slug: "vault", OwnerUserID: e.user.ID, Encrypted: true, EncryptedDEK: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetMatrixPodEnabled(ctx, vaulted.ID, true); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("the store enabled an encrypted Pod: %v", err)
+	}
+}
+
+func TestHomeserverThatForcesEncryption(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.hs.mu.Lock()
+	e.hs.encrypts = true
+	e.hs.mu.Unlock()
+	if err := e.b.SetPodEnabled(context.Background(), e.pod, true); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("explained", func() bool {
+		st, _ := e.b.PodStatus(context.Background(), e.pod)
+		return strings.Contains(st.Error, "encryption")
+	})
+	if e.room().State != model.MatrixRoomUnusable {
+		t.Fatalf("state = %s", e.room().State)
+	}
+}
+
+func TestLinking(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	for _, bad := range []string{"", "me", "me:example.com", "@me:other.example", "@ratchet:example.com", "@ratchet_x:example.com", "@a b:example.com"} {
+		if _, err := e.b.ParseMXID(bad); err == nil {
+			t.Errorf("ParseMXID(%q) accepted", bad)
+		}
+	}
+	if id, err := e.b.ParseMXID(" @me:Example.com "); err != nil || id != me {
+		t.Fatalf("ParseMXID = %q, %v", id, err)
+	}
+	if err := e.b.SetPodEnabled(ctx, e.pod, true); err == nil {
+		t.Fatal("a Pod needs a linked account")
+	}
+
+	status := func(err error) int {
+		var ue *UserError
+		if errors.As(err, &ue) {
+			return ue.Status
+		}
+		return 0
+	}
+	if err := e.b.StartLink(ctx, e.user.ID, me); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := e.st.GetMatrixLinkCode(ctx, e.user.ID)
+	code := codeRe.FindString(e.hs.bodies(pending.DMRoomID)[0])
+	if strings.Contains(pending.CodeHash, code) {
+		t.Fatal("code stored in the clear")
+	}
+	for i := 0; i < maxLinkAttempts; i++ {
+		if got := status(e.b.VerifyLink(ctx, e.user.ID, "AAAA-AAAA")); got != http.StatusForbidden {
+			t.Fatalf("wrong code: %d", got)
+		}
+	}
+	if got := status(e.b.VerifyLink(ctx, e.user.ID, code)); got != http.StatusTooManyRequests {
+		t.Fatalf("after too many guesses the right code must fail too: %d", got)
+	}
+	e.link() // a new code reuses the same direct room
+	if l, _ := e.st.GetMatrixLink(ctx, e.user.ID); l.MXID != me || l.DMRoomID != pending.DMRoomID {
+		t.Fatalf("link = %+v", l)
+	}
+
+	other, _ := e.st.EnsureUser(ctx, "user-2", "other", model.UserRoleUser)
+	if got := status(e.b.StartLink(ctx, other.ID, me)); got != http.StatusConflict {
+		t.Fatalf("linking someone else's account: %d", got)
+	}
+
+	// Unlinking stops everything, and linking again does not resume it.
+	e.enable()
+	if err := e.b.Unlink(ctx, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if e.room().State != model.MatrixRoomIdle {
+		t.Fatal("unlinking must stop bridging immediately")
+	}
+	e.handle(e.event(me, "after unlinking"))
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("prompts = %q", got)
+	}
+	e.eventually("direct room left", func() bool { return e.hs.member(pending.DMRoomID, "@ratchet:example.com") == "leave" })
+	e.link()
+	if mp, _ := e.st.GetMatrixPod(ctx, e.pod.ID); mp.Enabled {
+		t.Fatal("a new link must not re-enable Pods")
+	}
+}
+
+func TestTypingIndicator(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+	typing := func() bool { e.hs.mu.Lock(); defer e.hs.mu.Unlock(); return e.hs.typing[room.RoomID] }
+	state := func(s string) {
+		e.hub.Publish(model.SSEEvent{Type: "bot_state", BotID: e.bot.ID, PodID: e.pod.ID, Payload: map[string]string{"state": s}})
+	}
+	state(model.BotStateThinking)
+	state(model.BotStateRunningTool)
+	e.eventually("typing", typing)
+	state(model.BotStateSleeping)
+	e.eventually("stopped typing", func() bool { return !typing() })
+}
+
+func TestRoomsCreatedDuringRemovalAreNotAdopted(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+	e.stop()
+	ctx := context.Background()
+	if err := e.st.RemoveMatrixPod(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	// A pass that began before the removal tries to save what it found.
+	if err := e.st.CreateMatrixRoom(ctx, model.MatrixRoom{BotID: e.bot.ID, RoomID: "!new:example.com", MXID: me, State: model.MatrixRoomIdle}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("saved a room for a removed Pod: %v", err)
+	}
+	if err := e.st.SetMatrixPodEnabled(ctx, e.pod.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.CreateMatrixRoom(ctx, model.MatrixRoom{BotID: e.bot.ID, RoomID: room.RoomID, MXID: me, State: model.MatrixRoomIdle}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("adopted a room that is being left: %v", err)
+	}
+	if rows, _ := e.st.ListMatrixCleanup(ctx); len(rows) != 3 {
+		t.Fatalf("cleanup = %+v; want the Space and both rooms", rows)
+	}
+}

@@ -1,0 +1,188 @@
+package matrix
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+func isStatus(err error, statuses ...int) bool {
+	var ae *APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	for _, s := range statuses {
+		if ae.Status == s {
+			return true
+		}
+	}
+	return false
+}
+
+func roomPath(roomID string, rest string) string {
+	return "/_matrix/client/v3/rooms/" + url.PathEscape(roomID) + rest
+}
+
+// Register creates one of the appservice's users. It succeeds when the user
+// already exists.
+func (c *Client) Register(ctx context.Context, localpart string) error {
+	err := c.do(ctx, http.MethodPost, "/_matrix/client/v3/register", "", nil, map[string]any{
+		"type":          "m.login.application_service",
+		"username":      localpart,
+		"inhibit_login": true,
+	}, nil)
+	if ErrCode(err) == "M_USER_IN_USE" {
+		return nil
+	}
+	return err
+}
+
+// SetDisplayName sets a user's own display name.
+func (c *Client) SetDisplayName(ctx context.Context, userID, name string) error {
+	return c.do(ctx, http.MethodPut, "/_matrix/client/v3/profile/"+url.PathEscape(userID)+"/displayname", userID, nil,
+		map[string]string{"displayname": name}, nil)
+}
+
+// SetAvatar sets a user's own avatar to an mxc:// URI.
+func (c *Client) SetAvatar(ctx context.Context, userID, mxc string) error {
+	return c.do(ctx, http.MethodPut, "/_matrix/client/v3/profile/"+url.PathEscape(userID)+"/avatar_url", userID, nil,
+		map[string]string{"avatar_url": mxc}, nil)
+}
+
+// Upload stores a media file and returns its mxc:// URI.
+func (c *Client) Upload(ctx context.Context, asUser, filename, contentType string, data []byte) (string, error) {
+	var out struct {
+		URI string `json:"content_uri"`
+	}
+	err := c.send(ctx, http.MethodPost, "/_matrix/media/v3/upload", asUser, url.Values{"filename": {filename}}, contentType, bytes.NewReader(data), &out)
+	return out.URI, err
+}
+
+type stateEvent struct {
+	Type     string `json:"type"`
+	StateKey string `json:"state_key"`
+	Content  any    `json:"content"`
+}
+
+type createRoomOptions struct {
+	Name, Topic string
+	Alias       string // localpart; may be empty
+	Invite      string // user ID
+	Space       bool
+	Direct      bool
+	State       []stateEvent
+}
+
+// CreateRoom creates a private, unfederated room owned by asUser. If the alias
+// is taken (an earlier attempt was interrupted), it returns that room.
+func (c *Client) CreateRoom(ctx context.Context, asUser, serverName string, o createRoomOptions) (string, error) {
+	creation := map[string]any{"m.federate": false}
+	eventsDefault := 0
+	if o.Space {
+		creation["type"] = "m.space"
+		eventsDefault = 100
+	}
+	req := map[string]any{
+		"preset":           "private_chat",
+		"visibility":       "private",
+		"name":             o.Name,
+		"topic":            o.Topic,
+		"invite":           []string{o.Invite},
+		"is_direct":        o.Direct,
+		"creation_content": creation,
+		"initial_state": append([]stateEvent{
+			{Type: "m.room.history_visibility", Content: map[string]string{"history_visibility": "invited"}},
+			{Type: "m.room.guest_access", Content: map[string]string{"guest_access": "forbidden"}},
+		}, o.State...),
+		// "users" is left to the homeserver: from room version 12 on, naming
+		// the creator there is an error.
+		"power_level_content_override": map[string]any{
+			"users_default": 0, "events_default": eventsDefault, "state_default": 100,
+			"invite": 100, "kick": 100, "ban": 100, "redact": 100,
+		},
+	}
+	if o.Alias != "" {
+		req["room_alias_name"] = o.Alias
+	}
+	var out struct {
+		RoomID string `json:"room_id"`
+	}
+	err := c.do(ctx, http.MethodPost, "/_matrix/client/v3/createRoom", asUser, nil, req, &out)
+	if o.Alias != "" && ErrCode(err) == "M_ROOM_IN_USE" {
+		alias := "#" + o.Alias + ":" + serverName
+		if err := c.do(ctx, http.MethodGet, "/_matrix/client/v3/directory/room/"+url.PathEscape(alias), asUser, nil, nil, &out); err != nil {
+			return "", err
+		}
+		return out.RoomID, c.EnsureInvited(ctx, out.RoomID, asUser, o.Invite)
+	}
+	if err == nil && out.RoomID == "" {
+		err = errors.New("homeserver returned no room ID")
+	}
+	return out.RoomID, err
+}
+
+// IsEncrypted reports whether a room has end-to-end encryption switched on.
+func (c *Client) IsEncrypted(ctx context.Context, roomID, asUser string) (bool, error) {
+	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state/m.room.encryption/"), asUser, nil, nil, nil)
+	if isStatus(err, http.StatusNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// SetState sends a state event.
+func (c *Client) SetState(ctx context.Context, roomID, asUser, evType, stateKey string, content any) error {
+	return c.do(ctx, http.MethodPut, roomPath(roomID, "/state/"+url.PathEscape(evType)+"/"+url.PathEscape(stateKey)), asUser, nil, content, nil)
+}
+
+// EnsureInvited invites mxid unless they are already invited or joined.
+func (c *Client) EnsureInvited(ctx context.Context, roomID, asUser, mxid string) error {
+	var member struct {
+		Membership string `json:"membership"`
+	}
+	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state/m.room.member/"+url.PathEscape(mxid)), asUser, nil, nil, &member)
+	if err != nil && !isStatus(err, http.StatusNotFound) {
+		return err
+	}
+	if member.Membership == "join" || member.Membership == "invite" {
+		return nil
+	}
+	return c.do(ctx, http.MethodPost, roomPath(roomID, "/invite"), asUser, nil, map[string]string{"user_id": mxid}, nil)
+}
+
+// Kick removes mxid from a room.
+func (c *Client) Kick(ctx context.Context, roomID, asUser, mxid, reason string) error {
+	return c.do(ctx, http.MethodPost, roomPath(roomID, "/kick"), asUser, nil, map[string]string{"user_id": mxid, "reason": reason}, nil)
+}
+
+// Leave makes asUser leave a room.
+func (c *Client) Leave(ctx context.Context, roomID, asUser string) error {
+	return c.do(ctx, http.MethodPost, roomPath(roomID, "/leave"), asUser, nil, struct{}{}, nil)
+}
+
+// DeleteAlias removes a room alias.
+func (c *Client) DeleteAlias(ctx context.Context, asUser, alias string) error {
+	return c.do(ctx, http.MethodDelete, "/_matrix/client/v3/directory/room/"+url.PathEscape(alias), asUser, nil, nil, nil)
+}
+
+// SendMessage posts an m.room.message. Repeating a txnID does not post twice.
+func (c *Client) SendMessage(ctx context.Context, roomID, asUser, txnID string, content messageContent) error {
+	return c.do(ctx, http.MethodPut, roomPath(roomID, "/send/m.room.message/"+url.PathEscape(txnID)), asUser, nil, content, nil)
+}
+
+// MarkRead sends a read receipt.
+func (c *Client) MarkRead(ctx context.Context, roomID, asUser, eventID string) error {
+	return c.do(ctx, http.MethodPost, roomPath(roomID, "/receipt/m.read/"+url.PathEscape(eventID)), asUser, nil, struct{}{}, nil)
+}
+
+// SetTyping shows or clears a user's typing indicator.
+func (c *Client) SetTyping(ctx context.Context, roomID, asUser string, typing bool, timeout time.Duration) error {
+	body := map[string]any{"typing": typing}
+	if typing {
+		body["timeout"] = timeout.Milliseconds()
+	}
+	return c.do(ctx, http.MethodPut, roomPath(roomID, "/typing/"+url.PathEscape(asUser)), asUser, nil, body, nil)
+}

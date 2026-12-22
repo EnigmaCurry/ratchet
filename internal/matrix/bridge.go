@@ -1,0 +1,447 @@
+package matrix
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/google/uuid"
+)
+
+const (
+	reconcileInterval = time.Minute
+	minBackoff        = 2 * time.Second
+	maxBackoff        = 5 * time.Minute
+	noticeTimeout     = 30 * time.Second
+	messageBatch      = 50
+	// clockSkew tolerates a homeserver clock slightly behind Ratchet's when
+	// deciding whether an event predates the moment bridging was switched on.
+	clockSkew = 10 * time.Second
+	// maxAdmitAttempts stops one event that can never be stored from holding
+	// up every later one.
+	maxAdmitAttempts = 5
+	typingTimeout    = 30 * time.Second
+	typingRefresh    = 20 * time.Second
+)
+
+// Store is what the bridge needs from Ratchet's database.
+type Store interface {
+	GetUser(ctx context.Context, id string) (model.User, error)
+	GetPod(ctx context.Context, id string) (model.Pod, error)
+	GetBot(ctx context.Context, id string) (model.Bot, error)
+	ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error)
+	CheckPodAccess(ctx context.Context, userID, podID string, minRole model.PodRole) (bool, error)
+	ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]model.Message, error)
+
+	GetMatrixLink(ctx context.Context, userID string) (model.MatrixLink, error)
+	MatrixIDLinkedTo(ctx context.Context, mxid string) (string, error)
+	GetMatrixLinkCode(ctx context.Context, userID string) (model.MatrixLinkCode, error)
+	PutMatrixLinkCode(ctx context.Context, c model.MatrixLinkCode) error
+	CountMatrixLinkAttempt(ctx context.Context, userID string, maxAttempts int) (bool, error)
+	DeleteMatrixLinkCode(ctx context.Context, userID string, leaveRoom bool) error
+	CompleteMatrixLink(ctx context.Context, l model.MatrixLink) error
+	DeleteMatrixLink(ctx context.Context, userID string) error
+
+	GetMatrixPod(ctx context.Context, podID string) (model.MatrixPod, error)
+	ListEnabledMatrixPods(ctx context.Context) ([]model.MatrixPod, error)
+	SetMatrixPodEnabled(ctx context.Context, podID string, enabled bool) error
+	SetMatrixPodSpace(ctx context.Context, podID, roomID, mxid string) error
+	SetMatrixPodSynced(ctx context.Context, podID, name string) error
+	SetMatrixPodError(ctx context.Context, podID, msg string) error
+	RemoveMatrixPod(ctx context.Context, podID string) error
+
+	GetMatrixRoom(ctx context.Context, botID string) (model.MatrixRoom, error)
+	GetMatrixRoomByID(ctx context.Context, roomID string) (model.MatrixRoom, error)
+	ListMatrixRooms(ctx context.Context, podID string) ([]model.MatrixRoom, error)
+	CreateMatrixRoom(ctx context.Context, r model.MatrixRoom) error
+	ResumeMatrixRoom(ctx context.Context, botID string, from time.Time) (bool, error)
+	SetMatrixRoomState(ctx context.Context, botID, from, state string) (bool, error)
+	SetMatrixRoomMXID(ctx context.Context, botID, mxid string) error
+	SetMatrixRoomSynced(ctx context.Context, botID, name, avatar string) error
+	SetMatrixRoomError(ctx context.Context, botID, msg string) error
+	AdvanceMatrixCursor(ctx context.Context, botID string, seq int64) error
+
+	ListMatrixCleanup(ctx context.Context) ([]model.MatrixCleanup, error)
+	AddMatrixCleanup(ctx context.Context, c model.MatrixCleanup) error
+	DeleteMatrixCleanup(ctx context.Context, roomID string) error
+}
+
+// Engine delivers a message to a bot's main thread. Repeating a requestID must
+// do nothing.
+type Engine interface {
+	SendUserMessageFrom(ctx context.Context, botID, sender, content, origin, requestID string) (model.Message, error)
+}
+
+// Bridge connects opted-in Pods to the homeserver.
+type Bridge struct {
+	cfg    config.Config
+	store  Store
+	engine Engine
+	hub    model.EventBroadcaster
+	client *Client
+
+	kick chan struct{} // wakes the reconciler
+	wg   sync.WaitGroup
+
+	mu         sync.Mutex
+	ctx        context.Context // set by Start; its end stops everything
+	registered map[string]bool // localparts known to exist
+	reinvite   map[string]bool // Pods whose owner asked for new invitations
+	senders    map[string]*sender
+	typing     map[string]context.CancelFunc
+	attempts   map[string]int // failed admissions by event ID
+	avatars    map[string]string
+
+	linkMu sync.Mutex // serializes link requests
+}
+
+// New builds a Bridge. Call Start to run it.
+func New(cfg config.Config, store Store, engine Engine, hub model.EventBroadcaster) *Bridge {
+	return &Bridge{
+		cfg: cfg, store: store, engine: engine, hub: hub,
+		client:     NewClient(cfg, nil),
+		kick:       make(chan struct{}, 1),
+		ctx:        context.Background(),
+		registered: map[string]bool{},
+		reinvite:   map[string]bool{},
+		senders:    map[string]*sender{},
+		typing:     map[string]context.CancelFunc{},
+		attempts:   map[string]int{},
+		avatars:    map[string]string{},
+	}
+}
+
+// Start runs the bridge until ctx ends. Homeserver problems never stop it.
+func (b *Bridge) Start(ctx context.Context) {
+	b.mu.Lock()
+	b.ctx = ctx
+	b.mu.Unlock()
+	b.wg.Add(2)
+	go b.reconcileLoop(ctx)
+	go b.watch(ctx)
+}
+
+// Wait blocks until every goroutine has stopped, after Start's context ends.
+func (b *Bridge) Wait() { b.wg.Wait() }
+
+func (b *Bridge) background() context.Context {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ctx
+}
+
+// spawn runs fn in the background with a time limit.
+func (b *Bridge) spawn(limit time.Duration, fn func(ctx context.Context)) {
+	parent := b.background()
+	if parent.Err() != nil {
+		return
+	}
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		ctx, cancel := context.WithTimeout(parent, limit)
+		defer cancel()
+		fn(ctx)
+	}()
+}
+
+// Kick makes the bridge compare the homeserver with Ratchet's state now.
+func (b *Bridge) Kick() {
+	select {
+	case b.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (b *Bridge) ghostID(botID string) string {
+	return "@" + b.cfg.MatrixPrefix + "_" + botID + ":" + b.cfg.MatrixServerName
+}
+
+func (b *Bridge) botID() string { return BridgeBotID(b.cfg) }
+
+func (b *Bridge) aliasLocalpart(kind, id string) string {
+	return b.cfg.MatrixPrefix + "_" + kind + "_" + id
+}
+
+func (b *Bridge) deepLink(botID string) string {
+	return strings.TrimRight(b.cfg.EffectiveOrigin(), "/") + "/#/bot/" + botID
+}
+
+// watch turns Ratchet's events into work. The hub drops subscribers that fall
+// behind, so an event is only ever a hint: the database says what to do.
+func (b *Bridge) watch(ctx context.Context) {
+	defer b.wg.Done()
+	for ctx.Err() == nil {
+		events, unsubscribe := b.hub.Subscribe()
+		b.wakeAll(ctx)
+		b.Kick()
+		open := true
+		for open {
+			var ev model.SSEEvent
+			select {
+			case <-ctx.Done():
+				unsubscribe()
+				return
+			case ev, open = <-events:
+			}
+			if !open {
+				break
+			}
+			switch ev.Type {
+			case "message_created":
+				b.wake(ev.BotID)
+			case "bot_state":
+				b.onBotState(ev)
+			case "bot_created", "bot_updated", "bot_deleted":
+				b.Kick()
+			case "pod_history_reset":
+				b.onHistoryReset(ev.PodID)
+			}
+		}
+		unsubscribe()
+	}
+}
+
+func (b *Bridge) wakeAll(ctx context.Context) {
+	rooms, err := b.store.ListMatrixRooms(ctx, "")
+	if err != nil {
+		log.Printf("ratchet [WARN] matrix: list rooms: %v", err)
+		return
+	}
+	for _, r := range rooms {
+		if r.State == model.MatrixRoomActive {
+			b.wake(r.BotID)
+		}
+	}
+}
+
+func (b *Bridge) onHistoryReset(podID string) {
+	b.spawn(noticeTimeout, func(ctx context.Context) {
+		rooms, _ := b.store.ListMatrixRooms(ctx, podID)
+		for _, r := range rooms {
+			if r.State == model.MatrixRoomActive {
+				b.sendNotice(ctx, r, "This bot's history was reset in Ratchet. The messages above stay in Matrix, but the bot no longer remembers them.")
+			}
+		}
+	})
+}
+
+// sendNotice posts a best-effort notice from a room's ghost.
+func (b *Bridge) sendNotice(ctx context.Context, r model.MatrixRoom, text string) {
+	if err := b.client.SendMessage(ctx, r.RoomID, b.ghostID(r.BotID), "ratchet-notice-"+uuid.NewString(), notice(text)); err != nil {
+		log.Printf("ratchet [WARN] matrix: notice in %s: %v", r.RoomID, err)
+	}
+}
+
+func (b *Bridge) noticeLater(r model.MatrixRoom, text string) {
+	b.spawn(noticeTimeout, func(ctx context.Context) { b.sendNotice(ctx, r, text) })
+}
+
+// ---------------------------------------------------------------------------
+// Matrix -> Ratchet
+// ---------------------------------------------------------------------------
+
+// HandleEvents implements EventSink.
+func (b *Bridge) HandleEvents(ctx context.Context, events []Event) error {
+	for _, ev := range events {
+		err := b.handleEvent(ctx, ev)
+		if err == nil {
+			b.forgetAttempts(ev.ID)
+			continue
+		}
+		if ctx.Err() != nil || b.countAttempt(ev.ID) < maxAdmitAttempts {
+			return fmt.Errorf("event %s: %w", ev.ID, err)
+		}
+		b.forgetAttempts(ev.ID)
+		log.Printf("ratchet [ERROR] matrix: giving up on event %s in %s: %v", ev.ID, ev.RoomID, err)
+		if room, rerr := b.store.GetMatrixRoomByID(ctx, ev.RoomID); rerr == nil {
+			b.noticeLater(room, "Ratchet could not accept that message. Please send it again.")
+		}
+	}
+	return nil
+}
+
+func (b *Bridge) countAttempt(id string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.attempts[id]++
+	return b.attempts[id]
+}
+
+func (b *Bridge) forgetAttempts(id string) {
+	b.mu.Lock()
+	delete(b.attempts, id)
+	b.mu.Unlock()
+}
+
+// handleEvent delivers or rejects one event. An error means "try again".
+func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
+	switch ev.Type {
+	case "m.room.message", "m.room.encrypted", "m.room.member":
+	default:
+		return nil
+	}
+	room, err := b.store.GetMatrixRoomByID(ctx, ev.RoomID)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	sent := time.UnixMilli(ev.Timestamp)
+	stale := sent.Before(room.BridgeFrom.Add(-clockSkew))
+
+	if ev.Type == "m.room.member" {
+		var c struct {
+			Membership string `json:"membership"`
+		}
+		_ = json.Unmarshal(ev.Content, &c)
+		if !stale && ev.StateKey != nil && *ev.StateKey == room.MXID && (c.Membership == "leave" || c.Membership == "ban") {
+			_, err := b.store.SetMatrixRoomState(ctx, room.BotID, model.MatrixRoomActive, model.MatrixRoomLeft)
+			return err
+		}
+		return nil
+	}
+
+	owner, ok, err := b.authorize(ctx, room, ev.Sender)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if ev.Sender != b.ghostID(room.BotID) {
+			log.Printf("ratchet [WARN] matrix: ignored event %s from %s in %s", ev.ID, ev.Sender, ev.RoomID)
+		}
+		return nil
+	}
+	if room.State != model.MatrixRoomActive {
+		b.noticeLater(room, "Not delivered: this bot isn't connected to Matrix right now.")
+		return nil
+	}
+	if stale {
+		return nil
+	}
+	if ev.Type == "m.room.encrypted" {
+		b.noticeLater(room, "Not delivered: Ratchet can't read encrypted messages.")
+		return nil
+	}
+	text, problem := messageText(ev.Content)
+	if problem != "" {
+		b.noticeLater(room, problem)
+		return nil
+	}
+	if text == "" {
+		return nil
+	}
+	_, err = b.engine.SendUserMessageFrom(ctx, room.BotID, owner, text, model.MessageOriginMatrix, "matrix:"+ev.ID)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil // deleted meanwhile
+	}
+	if err != nil {
+		return err
+	}
+	b.spawn(noticeTimeout, func(ctx context.Context) {
+		_ = b.client.MarkRead(ctx, room.RoomID, b.ghostID(room.BotID), ev.ID)
+	})
+	return nil
+}
+
+// authorize reports whether sender may talk to a room's bot, and returns the
+// Ratchet user they act as: the Pod's owner, through their linked account.
+func (b *Bridge) authorize(ctx context.Context, room model.MatrixRoom, sender string) (owner string, ok bool, err error) {
+	if sender == "" || sender != room.MXID {
+		return "", false, nil
+	}
+	missing := func(err error) (string, bool, error) {
+		if errors.Is(err, model.ErrNotFound) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	bot, err := b.store.GetBot(ctx, room.BotID)
+	if err != nil {
+		return missing(err)
+	}
+	pod, err := b.store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return missing(err)
+	}
+	if pod.Encrypted || pod.OwnerUserID == "" || bot.IsTask() || bot.Archived {
+		return "", false, nil
+	}
+	link, err := b.store.GetMatrixLink(ctx, pod.OwnerUserID)
+	if err != nil {
+		return missing(err)
+	}
+	if link.MXID != sender {
+		return "", false, nil
+	}
+	if active, err := b.ownerActive(ctx, pod); err != nil || !active {
+		return "", false, err
+	}
+	return pod.OwnerUserID, true, nil
+}
+
+// ownerActive reports whether a Pod's owner still has a working account with
+// access to it.
+func (b *Bridge) ownerActive(ctx context.Context, pod model.Pod) (bool, error) {
+	user, err := b.store.GetUser(ctx, pod.OwnerUserID)
+	if errors.Is(err, model.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil || user.Disabled {
+		return false, err
+	}
+	return b.store.CheckPodAccess(ctx, user.ID, pod.ID, model.PodRoleOwner)
+}
+
+// messageText extracts what to deliver from an m.room.message, or explains why
+// it cannot be delivered.
+func messageText(raw json.RawMessage) (text, problem string) {
+	var c struct {
+		MsgType string `json:"msgtype"`
+		Body    string `json:"body"`
+		Rel     struct {
+			Type    string          `json:"rel_type"`
+			ReplyTo json.RawMessage `json:"m.in_reply_to"`
+		} `json:"m.relates_to"`
+	}
+	if json.Unmarshal(raw, &c) != nil || c.MsgType == "" {
+		return "", "" // malformed or redacted
+	}
+	if c.Rel.Type == "m.replace" {
+		return "", "Edits aren't sent to the bot: it may already have acted on the original. Send a new message instead."
+	}
+	switch c.MsgType {
+	case "m.text":
+	case "m.notice":
+		return "", ""
+	default:
+		return "", "Not delivered: only text messages can be sent to the bot from Matrix."
+	}
+	text = c.Body
+	if len(c.Rel.ReplyTo) > 0 {
+		text = stripReplyFallback(text)
+	}
+	return strings.TrimSpace(text), ""
+}
+
+// stripReplyFallback removes the quoted copy of the original message that
+// older clients put at the start of a reply.
+func stripReplyFallback(s string) string {
+	if !strings.HasPrefix(s, "> <") && !strings.HasPrefix(s, "> * <") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	i := 0
+	for i < len(lines) && strings.HasPrefix(lines[i], ">") {
+		i++
+	}
+	return strings.Join(lines[i:], "\n")
+}
