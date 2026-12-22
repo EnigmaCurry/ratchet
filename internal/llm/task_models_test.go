@@ -354,3 +354,105 @@ func TestRouterGrantBudgetExhaustedDoesNotTriggerTaskFallback(t *testing.T) {
 		t.Fatalf("verifyTargetBeforeDispatch no_tools = %v, want BotModelUnavailableError(no_tools)", err)
 	}
 }
+
+func TestRouterHoldsParentContextStaysOnParentModel(t *testing.T) {
+	ctx, st, r, admin, bob, pod, epA, epB := setupTaskRouterFixture(t)
+
+	mA1, err := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a1", DisplayName: "Model A1",
+		SupportsTools: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mA2, err := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a2", DisplayName: "Model A2",
+		SupportsTools: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mB, err := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "Model B",
+		SupportsTools: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent, err := st.CreateBot(ctx, model.Bot{
+		PodID:                  pod.ID,
+		Name:                   "coder",
+		LLMModelID:             mA1.ID,
+		TaskLLMModelID:         mB.ID,
+		TaskShareParentContext: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.CreateTask(ctx, model.Bot{PodID: pod.ID, ParentBotID: parent.ID, TaskTitle: "Sticky"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskHoldsParentContext(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	task, _ = st.GetBot(ctx, task.ID)
+
+	// 1. HoldsParentContext=true + cross-endpoint + share=false -> stays on parent's chat model (mA1).
+	got, err := r.ResolveBotModel(ctx, pod, task, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel holds_parent_context: %v", err)
+	}
+	if got.ModelRowID != mA1.ID || got.TaskFallback == nil {
+		t.Fatalf("expected parent model mA1 with TaskFallback, got %+v", got)
+	}
+	if got.TaskFallback.Cause != model.TaskFallbackCauseHoldsParentContext || got.TaskFallback.ModelLabel != "Model B" {
+		t.Fatalf("TaskFallback = %+v, want cause=%q label=%q", got.TaskFallback, model.TaskFallbackCauseHoldsParentContext, "Model B")
+	}
+
+	// 2. Same-endpoint task model (mA2 on epA) runs on mA2 even with HoldsParentContext=true and share=false.
+	parentSame := parent
+	parentSame.TaskLLMModelID = mA2.ID
+	if _, err := st.UpdateBot(ctx, parentSame); err != nil {
+		t.Fatal(err)
+	}
+	gotSame, err := r.ResolveBotModel(ctx, pod, task, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel same endpoint: %v", err)
+	}
+	if gotSame.ModelRowID != mA2.ID || gotSame.TaskFallback != nil {
+		t.Fatalf("expected same-endpoint mA2 without fallback, got %+v", gotSame)
+	}
+
+	// 3. Turning TaskShareParentContext=true lets the task run on cross-endpoint mB.
+	parentShare := parent
+	parentShare.TaskLLMModelID = mB.ID
+	parentShare.TaskShareParentContext = true
+	if _, err := st.UpdateBot(ctx, parentShare); err != nil {
+		t.Fatal(err)
+	}
+	gotShare, err := r.ResolveBotModel(ctx, pod, task, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel share=true: %v", err)
+	}
+	if gotShare.ModelRowID != mB.ID || gotShare.TaskFallback != nil {
+		t.Fatalf("expected mB when share=true, got %+v", gotShare)
+	}
+
+	// 4. Inaccessible cross-endpoint model on bob's pod does NOT leak ModelLabel.
+	epBob, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: bob.ID, Name: "BobEP", BaseURL: "http://127.0.0.1:18099/v1", Enabled: true})
+	mBob, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epBob.ID, OwnerUserID: bob.ID, ModelID: "bob-m", DisplayName: "BobModel", SupportsTools: true, Enabled: true})
+	bobPod, _ := st.CreatePod(ctx, model.Pod{Slug: "bob-sticky", OwnerUserID: bob.ID, CreatedBy: bob.ID})
+	bobParent, _ := st.CreateBot(ctx, model.Bot{PodID: bobPod.ID, Name: "bobbot", LLMModelID: mBob.ID})
+	bobTask, _ := st.CreateTask(ctx, model.Bot{PodID: bobPod.ID, ParentBotID: bobParent.ID, LLMModelID: mB.ID, TaskTitle: "NoLeak"})
+	_ = st.SetTaskHoldsParentContext(ctx, bobTask.ID)
+	bobTask, _ = st.GetBot(ctx, bobTask.ID)
+	gotBob, err := r.ResolveBotModel(ctx, bobPod, bobTask, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel bob inaccessible: %v", err)
+	}
+	if gotBob.ModelRowID != mBob.ID || gotBob.TaskFallback == nil || gotBob.TaskFallback.ModelLabel != "" {
+		t.Fatalf("expected mBob with empty ModelLabel (no leak), got %+v", gotBob)
+	}
+}

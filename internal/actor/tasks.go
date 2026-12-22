@@ -40,13 +40,12 @@ func (e *Engine) effectiveBot(ctx context.Context, bot model.Bot) model.Bot {
 	return model.ResolveEffectiveBot(ctx, e.deps.Store, bot)
 }
 
-// isTaskCrossEndpoint reports whether a task's effective chat model resolves to
-// a different endpoint from its parent bot's chat model. Cross-endpoint-ness is
-// always computed from the resolved chat targets only (never vision, compaction,
-// TTS, or title targets). Returns false when the task inherits the parent's
-// model, fell back to the parent's model, or runs in a plain unit-test fake
-// without router endpoints. Fails closed (true) when the task has an override
-// and either the task or parent chat endpoint cannot be resolved.
+// isTaskCrossEndpoint reports whether a task's configured chat model override
+// (task's own pin, else parent's task_llm_model_id) is on a different endpoint
+// from its parent bot's configured chat model (parent's llm_model_id, else
+// owner's Account Default), resolved directly from the store. Runtime model
+// availability, fallback, or env-fallback state never opens withholding.
+// Unknown or missing endpoints fail closed (true).
 func (e *Engine) isTaskCrossEndpoint(ctx context.Context, pod model.Pod, bot model.Bot) bool {
 	if !bot.IsTask() || bot.ParentBotID == "" {
 		return false
@@ -57,30 +56,17 @@ func (e *Engine) isTaskCrossEndpoint(ctx context.Context, pod model.Pod, bot mod
 		// carries an explicit model pin.
 		return strings.TrimSpace(bot.LLMModelID) != ""
 	}
-	if strings.TrimSpace(eff.TaskOverlay.OverrideID) == "" {
+	overrideID := strings.TrimSpace(eff.TaskOverlay.OverrideID)
+	if overrideID == "" {
 		return false
 	}
-	taskTarget, err := e.resolveBotModel(ctx, pod, eff, "chat")
-	if err != nil || taskTarget == nil {
-		// Fail closed when the task has an override and its chat target cannot
-		// be resolved (e.g. grant budget exhausted or resolution error).
-		return true
-	}
-	if taskTarget.IsEnvFallback || taskTarget.TaskFallback != nil {
-		return false
-	}
-	parentTarget, perr := e.resolveBotModel(ctx, pod, eff.TaskOverlay.Parent, "chat")
-	if perr != nil || parentTarget == nil || parentTarget.IsEnvFallback {
-		// Fail closed when parent endpoint cannot be confirmed identical.
-		return true
-	}
-	return strings.TrimSpace(taskTarget.EndpointID) != strings.TrimSpace(parentTarget.EndpointID)
+	return model.AreConfiguredModelsCrossEndpoint(ctx, e.deps.Store, podOwnerID(pod), eff.TaskOverlay.Parent.LLMModelID, overrideID)
 }
 
 // isTaskParentContextWithheld reports whether parent conversation context
 // (frozen snapshot, read_parent_history, list_tasks, sibling read_task) must be
-// withheld from bot because its chat model runs on a different endpoint from
-// its parent without the per-bot TaskShareParentContext opt-in.
+// withheld from bot because its configured chat model runs on a different
+// endpoint from its parent without the per-bot TaskShareParentContext opt-in.
 func (e *Engine) isTaskParentContextWithheld(ctx context.Context, pod model.Pod, bot model.Bot) bool {
 	if !bot.IsTask() {
 		return false
@@ -90,6 +76,24 @@ func (e *Engine) isTaskParentContextWithheld(ctx context.Context, pod model.Pod,
 		return false
 	}
 	return e.isTaskCrossEndpoint(ctx, pod, eff)
+}
+
+// markTaskHoldsParentContext permanently flags a task as holding parent
+// conversation context (from a sent frozen snapshot or a parent/sibling
+// history tool result) so it will stay on the parent's model if later pointed
+// at a different endpoint while TaskShareParentContext is off.
+func (e *Engine) markTaskHoldsParentContext(ctx context.Context, pod model.Pod, bot *model.Bot) {
+	if bot == nil || !bot.IsTask() || bot.HoldsParentContext {
+		return
+	}
+	bot.HoldsParentContext = true
+	if e.deps.Store != nil {
+		if err := e.deps.Store.SetTaskHoldsParentContext(ctx, bot.ID); err == nil {
+			if fresh, gerr := e.deps.Store.GetBot(ctx, bot.ID); gerr == nil {
+				e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: bot.ID, Payload: fresh})
+			}
+		}
+	}
 }
 
 // WorkspaceBotName returns the name used for filesystem-scoped resources
@@ -795,6 +799,9 @@ func (e *Engine) toolListTasks(tc *toolCtx, _ map[string]any) (string, error) {
 	if len(tasks) == 0 {
 		return "No tasks.", nil
 	}
+	if tc.bot.IsTask() {
+		e.markTaskHoldsParentContext(tc.ctx, tc.pod, &tc.bot)
+	}
 	var b strings.Builder
 	for _, t := range tasks {
 		title := displayTaskTitle(t)
@@ -837,7 +844,14 @@ func (e *Engine) toolReadTask(tc *toolCtx, args map[string]any) (string, error) 
 	if tc.bot.IsTask() && taskID != tc.bot.ID && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot) {
 		return "Refused: sibling task transcripts are withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow reading sibling tasks.", nil
 	}
-	return e.searchHistory(tc, taskID, args)
+	out, count, err := e.searchHistoryWithCount(tc, taskID, args)
+	if err != nil {
+		return "", err
+	}
+	if tc.bot.IsTask() && taskID != tc.bot.ID && count > 0 {
+		e.markTaskHoldsParentContext(tc.ctx, tc.pod, &tc.bot)
+	}
+	return out, nil
 }
 
 func (e *Engine) toolReadParentHistory(tc *toolCtx, args map[string]any) (string, error) {
@@ -847,10 +861,17 @@ func (e *Engine) toolReadParentHistory(tc *toolCtx, args map[string]any) (string
 	if e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot) {
 		return "Refused: parent conversation history is withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow read_parent_history.", nil
 	}
-	return e.searchHistory(tc, tc.bot.ParentBotID, args)
+	out, count, err := e.searchHistoryWithCount(tc, tc.bot.ParentBotID, args)
+	if err != nil {
+		return "", err
+	}
+	if count > 0 {
+		e.markTaskHoldsParentContext(tc.ctx, tc.pod, &tc.bot)
+	}
+	return out, nil
 }
 
-func (e *Engine) searchHistory(tc *toolCtx, botID string, args map[string]any) (string, error) {
+func (e *Engine) searchHistoryWithCount(tc *toolCtx, botID string, args map[string]any) (string, int, error) {
 	opts := transcriptOptionsFromArgs(args)
 	startSeq := int64(intArg(args, "start_seq", 0))
 	endSeq := int64(intArg(args, "end_seq", 0))
@@ -861,9 +882,9 @@ func (e *Engine) searchHistory(tc *toolCtx, botID string, args map[string]any) (
 	}
 	msgs, err := e.deps.Store.SearchBotHistory(tc.ctx, botID, startSeq, endSeq, limit, strArg(args, "query"))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return formatTranscript(msgs, opts), nil
+	return formatTranscript(msgs, opts), len(msgs), nil
 }
 
 // canStartTasks is the single gate controlling whether bot may create child

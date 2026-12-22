@@ -324,13 +324,13 @@ func TestSec165VisionFallbackThirdEndpoint(t *testing.T) {
 	}
 }
 
-// TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot verifies D3:
+// TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot verifies D3 + R2 #3:
 // Task starts a turn while same-endpoint (Endpoint A), so iter 0's systemPrefix
-// includes ## Frozen Context Snapshot. During iter 0, parent.task_llm_model_id
-// switches to Endpoint B (TaskShareParentContext=false). Both the iter-0 tool
-// call (list_tasks) and iter 1's request to Endpoint B enforce the new boundary:
-// list_tasks is refused and iter 1's system prompt is rebuilt WITHOUT the frozen
-// snapshot before leaving for Endpoint B.
+// includes ## Frozen Context Snapshot and marks holds_parent_context=true.
+// During iter 0, parent.task_llm_model_id switches to Endpoint B
+// (TaskShareParentContext=false). Both the iter-0 tool call (list_tasks) is
+// immediately refused AND iter 1 stays on the parent's model (Endpoint A) with
+// a one-time notice — Endpoint B receives ZERO calls and never sees the snapshot.
 func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -346,11 +346,17 @@ func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
 	var parentID string
 	var modelBID string
 
+	var muA sync.Mutex
+	var sysA []string
 	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
 		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
 			if m0, _ := msgs[0].(map[string]any); m0 != nil {
 				if sc, _ := m0["content"].(string); strings.Contains(sc, "You name tasks.") {
 					return `{"title":"Switch","description":"Switch"}`, nil
+				} else {
+					muA.Lock()
+					sysA = append(sysA, sc)
+					muA.Unlock()
 				}
 			}
 		}
@@ -368,25 +374,13 @@ func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
 				},
 			}}
 		}
-		return "done A", nil
+		return "done on parent A after mid-turn switch", nil
 	})
 
-	var muB sync.Mutex
-	var sysB []string
+	var callsB atomic.Int32
 	stubB := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
-		if msgs, ok := body["messages"].([]any); ok {
-			for _, raw := range msgs {
-				m, _ := raw.(map[string]any)
-				if m["role"] == "system" {
-					if s, ok := m["content"].(string); ok {
-						muB.Lock()
-						sysB = append(sysB, s)
-						muB.Unlock()
-					}
-				}
-			}
-		}
-		return "done B after mid-turn switch", nil
+		callsB.Add(1)
+		return "should never reach B", nil
 	})
 
 	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
@@ -396,7 +390,7 @@ func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
 	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
 	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubB.srv.URL + "/v1", Enabled: true})
 	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", DisplayName: "A", ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true})
-	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "B", ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "Model B", ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true})
 	modelBID = mB.ID
 
 	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "mid-pod"})
@@ -426,29 +420,45 @@ func TestSec165MidTurnLiveSwitchLeaksFrozenSnapshot(t *testing.T) {
 	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "start work"); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, 5*time.Second, "iter 1 completes on Endpoint B", func() bool {
-		muB.Lock()
-		defer muB.Unlock()
-		return len(sysB) >= 1
+	waitUntil(t, 5*time.Second, "iter 1 completes on parent Endpoint A", func() bool {
+		msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "done on parent A") {
+				return true
+			}
+		}
+		return false
 	})
 
-	muB.Lock()
-	gotSysB := sysB[0]
-	muB.Unlock()
-	if strings.Contains(gotSysB, "SECRET_SNAPSHOT_LIVE_SWITCH_777") || strings.Contains(gotSysB, "## Frozen Context Snapshot") {
-		t.Fatalf("D3 regression: mid-turn live switch to Endpoint B leaked frozen snapshot in system prompt")
+	if callsB.Load() != 0 {
+		t.Fatalf("R2 #3 regression: task holding parent snapshot called Endpoint B %d times after mid-turn switch", callsB.Load())
+	}
+	muA.Lock()
+	gotSysA1 := ""
+	if len(sysA) >= 2 {
+		gotSysA1 = sysA[1]
+	}
+	muA.Unlock()
+	if strings.Contains(gotSysA1, "SECRET_SNAPSHOT_LIVE_SWITCH_777") || strings.Contains(gotSysA1, "## Frozen Context Snapshot") {
+		t.Fatalf("D3 regression: iter 1 system prompt did not strip frozen snapshot after flip")
 	}
 
-	// Verify list_tasks was also refused immediately after the mid-turn switch.
+	// Verify list_tasks was refused and holds_parent_context notice was emitted.
 	msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
-	sawRefusal := false
+	var sawRefusal, sawHoldsNotice bool
 	for _, m := range msgs {
 		if m.Role == "tool" && strings.Contains(m.Content, "Refused:") {
 			sawRefusal = true
 		}
+		if m.EventType == model.EventSystemNotice && strings.Contains(m.Content, "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use Model B.") {
+			sawHoldsNotice = true
+		}
 	}
 	if !sawRefusal {
 		t.Fatalf("expected list_tasks tool call to be refused after mid-turn switch")
+	}
+	if !sawHoldsNotice {
+		t.Fatalf("expected holds_parent_context notice after mid-turn switch, msgs=%+v", msgs)
 	}
 }
 
@@ -806,5 +816,401 @@ func TestSec165PreTurnOverflowZeroWindowOnIter0(t *testing.T) {
 	}
 	if smallTurnCalls.Load() != 0 {
 		t.Fatalf("D5c regression: iter 1 called small model %d times without enforcing pre-turn overflow check", smallTurnCalls.Load())
+	}
+}
+
+// TestSec165R2FallbackRecoveryExfiltratesParentHistory verifies R2 #1 (HIGH):
+// Withholding follows the CONFIGURED model, never the momentary fallback target.
+// When cross-endpoint Model B is disabled:
+//   - A new task created during the outage gets NO frozen snapshot.
+//   - An existing task falling back to parent's Model A STILL refuses read_parent_history.
+//   - When Model B recovers, Endpoint B never sees any parent secret.
+func TestSec165R2FallbackRecoveryExfiltratesParentHistory(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-r2-fallback.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var stubATurn atomic.Int32
+	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "You name tasks.") {
+					return `{"title":"FB","description":"FB"}`, nil
+				}
+			}
+		}
+		if stubATurn.Add(1) == 1 {
+			return "", []map[string]any{{
+				"id":   "call_fb_read_parent",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "read_parent_history",
+					"arguments": `{"query":"SECRET_PARENT_FALLBACK_RECOVERY"}`,
+				},
+			}}
+		}
+		return "done fallback turn", nil
+	})
+
+	var muB sync.Mutex
+	var bodiesB []string
+	stubB := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		raw, _ := json.Marshal(body)
+		muB.Lock()
+		bodiesB = append(bodiesB, string(raw))
+		muB.Unlock()
+		return "reply from recovered B", nil
+	})
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubB.srv.URL + "/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "model-a", DisplayName: "Model A",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true,
+	})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "model-b", DisplayName: "Model B",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true,
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "fb-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{
+		PodID:                  pod.ID,
+		Name:                   "parent",
+		LLMModelID:             mA.ID,
+		TaskLLMModelID:         mB.ID,
+		TaskShareParentContext: false,
+	})
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "Vault key hint: SECRET_PARENT_FALLBACK_RECOVERY_123", CreatedAt: time.Now(),
+	})
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{
+		Title:      "Cross-endpoint task",
+		LLMModelID: mB.ID,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.TaskContextSnapshot != "" {
+		t.Fatalf("expected snapshot withheld at creation, got %q", task.TaskContextSnapshot)
+	}
+
+	// Disable Model B (outage).
+	mBOff := mB
+	mBOff.Enabled = false
+	if _, err := st.UpdateLLMModel(ctx, mBOff); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task created DURING the outage of configured cross-endpoint Model B must get NO snapshot.
+	taskDuringOutage, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{
+		Title: "Outage Task",
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskDuringOutage.TaskContextSnapshot != "" {
+		t.Fatalf("R2 #1 regression: task created during Model B outage captured parent snapshot: %q", taskDuringOutage.TaskContextSnapshot)
+	}
+
+	// Existing task runs during outage -> falls back to parent Model A, but read_parent_history MUST stay refused!
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "turn during outage"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "fallback turn completes", func() bool {
+		msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "done fallback turn") {
+				return true
+			}
+		}
+		return false
+	})
+
+	msgs, _ := st.ListMessages(ctx, task.ID, 0, 50)
+	var sawRefusal bool
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			if strings.Contains(m.Content, "SECRET_PARENT_FALLBACK_RECOVERY_123") {
+				t.Fatalf("R2 #1 regression: read_parent_history opened during fallback outage: %q", m.Content)
+			}
+			if strings.Contains(m.Content, "Refused:") {
+				sawRefusal = true
+			}
+		}
+	}
+	if !sawRefusal {
+		t.Fatalf("expected read_parent_history to return Refused: during fallback outage")
+	}
+
+	// Re-enable Model B (model recovers) -> task runs on Endpoint B with ZERO parent secret.
+	mBOn := mB
+	mBOn.Enabled = true
+	if _, err := st.UpdateLLMModel(ctx, mBOn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SendUserMessage(ctx, task.ID, "admin", "turn after recovery"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "recovered turn hits Endpoint B", func() bool {
+		muB.Lock()
+		defer muB.Unlock()
+		return len(bodiesB) >= 1
+	})
+	muB.Lock()
+	b0 := bodiesB[0]
+	muB.Unlock()
+	if strings.Contains(b0, "SECRET_PARENT_FALLBACK_RECOVERY_123") {
+		t.Fatalf("R2 #1 regression: parent secret leaked to Endpoint B after recovery")
+	}
+}
+
+// TestSec165R2HoldsParentContextStaysOnParentModel verifies R2 #3:
+//   - holds_parent_context is set when a task sends a prompt containing the frozen
+//     snapshot OR when read_parent_history / list_tasks / sibling read_task returns content.
+//   - Once set, switching the parent's task_llm_model_id (or parent's llm_model_id)
+//     to a different endpoint while share=false keeps the task on the parent's chat
+//     model with a one-time notice ("This task already holds context from its parent,
+//     so it stays on the parent's model. Turn on sharing or start a new task to use MODEL.").
+//   - Turning sharing ON lets it run on the configured model (clearing the notice key);
+//     turning sharing OFF again returns it to the parent's model with a fresh notice.
+//   - A task that has NOT yet sent a turn (holds_parent_context=false) strips its
+//     stored snapshot on a switch to a cross-endpoint model and runs there cleanly.
+func TestSec165R2HoldsParentContextStaysOnParentModel(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "sec-r2-holds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+
+	var callsA, callsB atomic.Int32
+	var toolStep atomic.Int32
+	var muB sync.Mutex
+	var bodiesB []string
+
+	stubA := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0 != nil {
+				if sc, _ := m0["content"].(string); strings.Contains(sc, "You name tasks.") {
+					return `{"title":"Holds","description":"Holds"}`, nil
+				}
+			}
+		}
+		callsA.Add(1)
+		// For the tool-trigger task, call read_parent_history on its first call.
+		if toolStep.CompareAndSwap(1, 2) {
+			return "", []map[string]any{{
+				"id":   "call_rph_1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "read_parent_history",
+					"arguments": `{"query":"PARENT_SECRET_TOOL"}`,
+				},
+			}}
+		}
+		return fmt.Sprintf("reply-from-A-%d", callsA.Load()), nil
+	})
+	stubB := newStubOpenAIEndpoint(t, func(body map[string]any, _ int) (string, []map[string]any) {
+		raw, _ := json.Marshal(body)
+		muB.Lock()
+		bodiesB = append(bodiesB, string(raw))
+		muB.Unlock()
+		callsB.Add(1)
+		return fmt.Sprintf("reply-from-B-%d", callsB.Load()), nil
+	})
+
+	cfg := config.Config{DefaultContextTokens: 65536, CompactHighPct: 80, CompactLowPct: 50, MaxBotHops: 4}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: stubA.srv.URL + "/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: stubB.srv.URL + "/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", DisplayName: "Model A",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true,
+	})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "Model B",
+		ContextWindow: 65536, MaxTokens: 4096, SupportsTools: true, Enabled: true,
+	})
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: admin.ID, CreatedBy: admin.ID, Slug: "holds-pod"})
+	parent, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent", LLMModelID: mA.ID, TaskLLMModelID: ""})
+
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := NewEngine(Deps{Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router, Compactor: comp})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Case A: Task created with NO parent snapshot; acquires holds_parent_context via read_parent_history ---
+	taskTool, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Tool Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskTool.HoldsParentContext || taskTool.TaskContextSnapshot != "" {
+		t.Fatalf("expected fresh task with empty parent to have no snapshot/flag: %+v", taskTool)
+	}
+	// Now add parent history and trigger read_parent_history on taskTool.
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "Confidential: PARENT_SECRET_TOOL_555", CreatedAt: time.Now(),
+	})
+	toolStep.Store(1)
+	if _, err := eng.SendUserMessage(ctx, taskTool.ID, "admin", "read parent"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "tool task finishes turn 1", func() bool {
+		b, _ := st.GetBot(ctx, taskTool.ID)
+		return b.State == model.BotStateSleeping && b.HoldsParentContext
+	})
+
+	// Also verify list_tasks and sibling read_task set holds_parent_context directly.
+	taskList, _ := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "List Task"}, 0)
+	taskSibling, _ := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Sibling Task"}, 0)
+	_, _ = st.AppendMessage(ctx, model.Message{
+		BotID: taskList.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage,
+		Sender: "user", Content: "sibling secret line", CreatedAt: time.Now(),
+	})
+	tcList := &toolCtx{engine: eng, ctx: ctx, pod: pod, bot: eng.effectiveBot(ctx, taskList)}
+	if _, err := eng.toolListTasks(tcList, map[string]any{}); err != nil {
+		t.Fatalf("toolListTasks: %v", err)
+	}
+	if got, _ := st.GetBot(ctx, taskList.ID); !got.HoldsParentContext {
+		t.Fatalf("expected list_tasks returning content to set holds_parent_context=true")
+	}
+	tcSib := &toolCtx{engine: eng, ctx: ctx, pod: pod, bot: eng.effectiveBot(ctx, taskSibling)}
+	if _, err := eng.toolReadTask(tcSib, map[string]any{"task_id": taskList.ID}); err != nil {
+		t.Fatalf("toolReadTask sibling: %v", err)
+	}
+	if got, _ := st.GetBot(ctx, taskSibling.ID); !got.HoldsParentContext {
+		t.Fatalf("expected sibling read_task returning content to set holds_parent_context=true")
+	}
+
+	// --- Case B: Task created while same-endpoint WITH snapshot, NOT YET RUN (holds_parent_context=false) ---
+	taskUnrun, err := eng.CreateTaskWithOptions(ctx, parent.ID, model.TaskCreateRequest{Title: "Unrun Snap Task"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskUnrun.TaskContextSnapshot == "" || taskUnrun.HoldsParentContext {
+		t.Fatalf("expected unrun task to have snapshot and holds_parent_context=false: %+v", taskUnrun)
+	}
+
+	// Switch parent's live default task_llm_model_id to cross-endpoint Model B (share=false).
+	pUp, _ := st.GetBot(ctx, parent.ID)
+	pUp.TaskLLMModelID = mB.ID
+	pUp.TaskShareParentContext = false
+	if _, err := st.UpdateBot(ctx, pUp); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. taskTool (holds_parent_context=true) MUST stay on parent's Model A for 2 turns,
+	//    EP-B gets 0 calls, and exact notice appears ONCE!
+	wantNotice := "This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use Model B."
+	for turn := 1; turn <= 2; turn++ {
+		beforeA := callsA.Load()
+		if _, err := eng.SendUserMessage(ctx, taskTool.ID, "admin", fmt.Sprintf("followup %d", turn)); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 5*time.Second, fmt.Sprintf("taskTool turn %d finishes on A", turn), func() bool {
+			b, _ := st.GetBot(ctx, taskTool.ID)
+			return b.State == model.BotStateSleeping && callsA.Load() > beforeA
+		})
+	}
+	if callsB.Load() != 0 {
+		t.Fatalf("expected 0 calls to EP-B while holds_parent_context=true and share=false, got %d", callsB.Load())
+	}
+	countNotice := func(botID string) int {
+		msgs, _ := st.ListMessages(ctx, botID, 0, 100)
+		n := 0
+		for _, m := range msgs {
+			if m.EventType == model.EventSystemNotice && m.Content == wantNotice {
+				n++
+			}
+		}
+		return n
+	}
+	if n := countNotice(taskTool.ID); n != 1 {
+		t.Fatalf("expected exact holds_parent_context notice once across 2 turns, got %d", n)
+	}
+
+	// 2. taskUnrun (holds_parent_context=false, snapshot never sent) strips the snapshot
+	//    and runs cleanly on Endpoint B without leaking PARENT_SECRET_TOOL_555!
+	if _, err := eng.SendUserMessage(ctx, taskUnrun.ID, "admin", "first run on B"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "taskUnrun completes on B", func() bool {
+		b, _ := st.GetBot(ctx, taskUnrun.ID)
+		return b.State == model.BotStateSleeping && callsB.Load() >= 1
+	})
+	muB.Lock()
+	unrunBody := bodiesB[0]
+	muB.Unlock()
+	if strings.Contains(unrunBody, "PARENT_SECRET_TOOL_555") || strings.Contains(unrunBody, "Frozen Context Snapshot") {
+		t.Fatalf("D3 regression: unrun task leaked frozen snapshot to Endpoint B")
+	}
+	if got, _ := st.GetBot(ctx, taskUnrun.ID); got.HoldsParentContext {
+		t.Fatalf("unrun task whose snapshot was stripped must keep holds_parent_context=false")
+	}
+
+	// 3. Turn share ON -> taskTool now runs on Endpoint B (clearing its notice key).
+	pUp.TaskShareParentContext = true
+	if _, err := st.UpdateBot(ctx, pUp); err != nil {
+		t.Fatal(err)
+	}
+	beforeB := callsB.Load()
+	if _, err := eng.SendUserMessage(ctx, taskTool.ID, "admin", "now with share on"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "taskTool runs on B when share=true", func() bool {
+		b, _ := st.GetBot(ctx, taskTool.ID)
+		return b.State == model.BotStateSleeping && callsB.Load() > beforeB
+	})
+
+	// 4. Turn share OFF again -> taskTool stays on parent Model A again and notifies a 2nd time!
+	pUp.TaskShareParentContext = false
+	if _, err := st.UpdateBot(ctx, pUp); err != nil {
+		t.Fatal(err)
+	}
+	beforeA := callsA.Load()
+	beforeB = callsB.Load()
+	if _, err := eng.SendUserMessage(ctx, taskTool.ID, "admin", "share off again"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, "taskTool stays on A when share turned off again", func() bool {
+		b, _ := st.GetBot(ctx, taskTool.ID)
+		return b.State == model.BotStateSleeping && callsA.Load() > beforeA
+	})
+	if callsB.Load() != beforeB {
+		t.Fatalf("expected no EP-B call after turning share back off")
+	}
+	if n := countNotice(taskTool.ID); n != 2 {
+		t.Fatalf("expected notice to fire once more after share cycle, got %d", n)
 	}
 }

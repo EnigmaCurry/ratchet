@@ -353,14 +353,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 		// Refresh bot TTS state so a mid-turn toggle of spoken summaries or a
 		// tts_voice change is picked up cleanly. A task re-overlays its parent's
-		// live config after the refresh.
+		// live config after the refresh. Freeze the task overlay for this
+		// iteration so withholding, prefix assembly, and model resolution all
+		// act on one consistent snapshot (no micro-TOCTOU window).
 		bot = e.effectiveBot(ctx, e.refreshBotTTSState(ctx, bot.ID, bot))
+		iterBot := model.FreezeTaskOverlay(bot)
 		// Re-evaluate the cross-endpoint withhold decision on every iteration so
 		// a mid-turn live switch to a cross-endpoint model immediately strips
 		// the parent's frozen context snapshot before the next request leaves.
-		if bot.IsTask() {
-			if nowWithheld := e.isTaskParentContextWithheld(turnCtx, pod, bot); nowWithheld != withheldSystem {
-				rebuiltPrefix, berr := e.buildSystemPrefixWithWithhold(turnCtx, pod, bot, nowWithheld)
+		if iterBot.IsTask() {
+			if nowWithheld := e.isTaskParentContextWithheld(turnCtx, pod, iterBot); nowWithheld != withheldSystem {
+				rebuiltPrefix, berr := e.buildSystemPrefixWithWithhold(turnCtx, pod, iterBot, nowWithheld)
 				if berr != nil {
 					e.clearLiveStream(pod.ID, bot.ID)
 					e.recordLog("error", "actor", pod, bot, "Failed to rebuild system prompt", berr.Error())
@@ -376,21 +379,21 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				}
 			}
 		}
-		ttsActive := e.isBotTTSActive(pod, bot)
-		style := voiceStyleFor(bot)
+		ttsActive := e.isBotTTSActive(pod, iterBot)
+		style := voiceStyleFor(iterBot)
 		maxCues := style.EffectiveMaxCuesPerTurn()
 		interimMaxCues := maxCues
 		if interimMaxCues > 1 {
 			interimMaxCues = maxCues - 1
 		}
 		iterSpoken := []string(nil)
-		currentVoice := e.ttsVoiceFor(bot)
+		currentVoice := e.ttsVoiceFor(iterBot)
 
 		purpose := "chat"
 		if visionInChat(chatMsgs) {
 			purpose = "vision"
 		}
-		target, rerr := e.resolveBotModel(turnCtx, pod, bot, purpose)
+		target, rerr := e.resolveBotModel(turnCtx, pod, iterBot, purpose)
 		if rerr != nil {
 			e.clearLiveStream(pod.ID, bot.ID)
 			var unavail *model.BotModelUnavailableError
@@ -629,6 +632,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 					pendingVoiceTone = cueTone
 				}
 			})
+		}
+		// Mark holds_parent_context when a prompt including the parent's frozen
+		// context snapshot is about to be sent to a model.
+		if bot.IsTask() && !bot.HoldsParentContext && !withheldSystem && strings.TrimSpace(bot.TaskContextSnapshot) != "" {
+			e.markTaskHoldsParentContext(ctx, pod, &bot)
 		}
 		resp, lerr := e.deps.LLM.CompleteStream(turnCtx, req, func(d model.StreamDelta) {
 			if d.ContentDelta != "" {
@@ -1325,7 +1333,16 @@ func (e *Engine) reconcileTaskFallbackNotice(ctx context.Context, pod model.Pod,
 		if key == "" || bot.TaskFallbackNoticedKey == key {
 			return
 		}
-		notice := fmt.Sprintf("Task model unavailable (%s); falling back to parent bot's model.", target.TaskFallback.Reason)
+		var notice string
+		if target.TaskFallback.Cause == model.TaskFallbackCauseHoldsParentContext {
+			modelLabel := strings.TrimSpace(target.TaskFallback.ModelLabel)
+			if modelLabel == "" {
+				modelLabel = "that model"
+			}
+			notice = fmt.Sprintf("This task already holds context from its parent, so it stays on the parent's model. Turn on sharing or start a new task to use %s.", modelLabel)
+		} else {
+			notice = fmt.Sprintf("Task model unavailable (%s); falling back to parent bot's model.", target.TaskFallback.Reason)
+		}
 		saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
 			BotID:     bot.ID,
 			PodID:     pod.ID,

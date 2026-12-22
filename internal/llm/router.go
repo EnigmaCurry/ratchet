@@ -550,6 +550,31 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 
 	if eff.TaskOverlay != nil && strings.TrimSpace(eff.TaskOverlay.OverrideID) != "" {
 		overrideID := strings.TrimSpace(eff.TaskOverlay.OverrideID)
+		// Sticky parent-context containment: a task that already holds parent
+		// context must not start sending its transcript to a different endpoint
+		// while TaskShareParentContext is off. Keep it on the parent's model
+		// instead, using the same one-time fallback notice machinery.
+		if eff.HoldsParentContext && !eff.TaskShareParentContext &&
+			model.AreConfiguredModelsCrossEndpoint(ctx, r.store, ownerUserID, eff.TaskOverlay.Parent.LLMModelID, overrideID) {
+			parentTarget, perr := r.resolveStandardBotModel(ctx, ownerUserID, eff.TaskOverlay.Parent, purpose)
+			if perr != nil {
+				return nil, perr
+			}
+			var blockedLabel string
+			if r.store != nil {
+				if acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, overrideID); aerr == nil && acc != nil {
+					blockedLabel = modelDisplayLabel(acc.Model)
+				}
+			}
+			parentTarget.TaskFallback = &model.TaskModelFallback{
+				ModelRowID: overrideID,
+				ModelLabel: blockedLabel,
+				Cause:      model.TaskFallbackCauseHoldsParentContext,
+				Reason:     "task already holds parent context",
+				Source:     eff.TaskOverlay.OverrideSource,
+			}
+			return parentTarget, nil
+		}
 		taskTarget, terr := r.resolveExplicitModel(ctx, ownerUserID, eff.ID, overrideID, "chat", true, true)
 		if terr == nil {
 			if purpose == "vision" {
