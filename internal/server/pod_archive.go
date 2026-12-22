@@ -569,7 +569,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			return nil, nil, err
 		}
 		parentID[bundle.Bot.ID] = created.ID
-		if err := s.restoreBundleData(ctx, pod, created, bundle, newTaskID, newChainID); err != nil {
+		if err := s.restoreBundleData(ctx, pod, created, bundle, parentID, newTaskID, newChainID); err != nil {
 			return nil, nil, err
 		}
 		restoredBots = append(restoredBots, name)
@@ -585,6 +585,20 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		parent := parentID[tb.Bot.ParentBotID]
 		if parent == "" {
 			continue
+		}
+		reqBotID := tb.Bot.TaskRequesterBotID
+		reqPodID := tb.Bot.TaskRequesterPodID
+		if remapped := parentID[reqBotID]; remapped != "" {
+			reqBotID = remapped
+			reqPodID = pod.ID
+		}
+		reqTaskID := tb.Bot.TaskRequesterTaskID
+		if remapped := newTaskID[reqTaskID]; remapped != "" {
+			reqTaskID = remapped
+		}
+		reqChainID := tb.Bot.TaskRequesterChainID
+		if remapped := newChainID[reqChainID]; remapped != "" {
+			reqChainID = remapped
 		}
 		task := model.Bot{
 			ID:                    newTaskID[tb.Bot.ID],
@@ -602,13 +616,18 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			TaskOrigin:            tb.Bot.TaskOrigin,
 			TaskMode:              tb.Bot.TaskMode,
 			TaskReportedToParent:  tb.Bot.TaskReportedToParent,
+			TaskRequesterBotID:    reqBotID,
+			TaskRequesterPodID:    reqPodID,
+			TaskRequesterChainID:  reqChainID,
+			TaskRequesterHop:      tb.Bot.TaskRequesterHop,
+			TaskRequesterTaskID:   reqTaskID,
 			CreatedAt:             tb.Bot.CreatedAt,
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := s.restoreBundleData(ctx, pod, created, tb, newTaskID, newChainID); err != nil {
+		if err := s.restoreBundleData(ctx, pod, created, tb, parentID, newTaskID, newChainID); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -652,7 +671,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 // restoreBundleData replays a bot/task bundle's messages (remapping persisted
 // task_event TaskIDs and task-owned chain IDs), checkpoints, schedules and
 // cached memory against a newly restored bot record.
-func (s *Server) restoreBundleData(ctx context.Context, pod model.Pod, created model.Bot, bundle podArchiveBotBundle, newTaskID, newChainID map[string]string) error {
+func (s *Server) restoreBundleData(ctx context.Context, pod model.Pod, created model.Bot, bundle podArchiveBotBundle, parentID, newTaskID, newChainID map[string]string) error {
 	seqMap := map[int64]int64{}
 	for _, msg := range bundle.Messages {
 		m := msg
@@ -663,7 +682,7 @@ func (s *Server) restoreBundleData(ctx context.Context, pod model.Pod, created m
 			m.ChainID = n
 		}
 		if m.EventType == model.EventTaskEvent {
-			m.Content = remapTaskEventContent(m.Content, newTaskID)
+			m.Content = remapTaskEventContent(m.Content, parentID, newTaskID)
 		}
 		appended, err := s.deps.Store.AppendMessage(ctx, m)
 		if err != nil {
@@ -711,15 +730,31 @@ func (s *Server) restoreBundleData(ctx context.Context, pod model.Pod, created m
 	return nil
 }
 
-// remapTaskEventContent rewrites a persisted task_event message's TaskID from
-// the old task ID to its restored ID.
-func remapTaskEventContent(content string, newTaskID map[string]string) string {
+// remapTaskEventContent rewrites a persisted task_event message's TaskID (and
+// any same-pod requester IDs) from the old IDs to their restored IDs.
+func remapTaskEventContent(content string, parentID, newTaskID map[string]string) string {
 	var p model.TaskEventPayload
 	if err := json.Unmarshal([]byte(content), &p); err != nil || p.TaskID == "" {
 		return content
 	}
+	changed := false
 	if newID := newTaskID[p.TaskID]; newID != "" {
 		p.TaskID = newID
+		changed = true
+	}
+	if p.RequesterBotID != "" {
+		if remapped := parentID[p.RequesterBotID]; remapped != "" {
+			p.RequesterBotID = remapped
+			changed = true
+		}
+	}
+	if p.RequesterTaskID != "" {
+		if remapped := newTaskID[p.RequesterTaskID]; remapped != "" {
+			p.RequesterTaskID = remapped
+			changed = true
+		}
+	}
+	if changed {
 		if out, err := json.Marshal(p); err == nil {
 			return string(out)
 		}

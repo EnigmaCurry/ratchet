@@ -489,6 +489,11 @@ type Bot struct {
 	TaskOrigin            string     `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
 	TaskMode              string     `json:"task_mode,omitempty"`               // "one_off" | "open_ended"
 	TaskReportedToParent  bool       `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
+	TaskRequesterBotID    string     `json:"task_requester_bot_id,omitempty"`   // peer bot that triggered this task (empty when user-requested)
+	TaskRequesterPodID    string     `json:"task_requester_pod_id,omitempty"`   // pod of the peer bot that triggered this task
+	TaskRequesterChainID  string     `json:"task_requester_chain_id,omitempty"` // original chain_id of the peer request (preserved for replyAllowed/task_chains)
+	TaskRequesterHop      int        `json:"task_requester_hop,omitempty"`      // hop count of the peer request that triggered this task
+	TaskRequesterTaskID   string     `json:"task_requester_task_id,omitempty"`  // optional task id if the peer request originated from a task
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.
@@ -810,6 +815,9 @@ type TaskEventPayload struct {
 	Summary         string   `json:"summary,omitempty"`
 	Output          string   `json:"output,omitempty"`
 	Facts           string   `json:"facts,omitempty"`
+	RequesterBotID  string   `json:"requester_bot_id,omitempty"`
+	RequesterName   string   `json:"requester_name,omitempty"`
+	RequesterTaskID string   `json:"requester_task_id,omitempty"`
 	CancelledTimers []string `json:"cancelled_timers,omitempty"`
 	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
 }
@@ -854,7 +862,15 @@ func (p TaskEventPayload) FormatForPrompt() string {
 		fmt.Fprintf(&b, "\nFacts: %s", f)
 	}
 	if action == TaskActionCompleted {
-		fmt.Fprintf(&b, "\n[This task just completed. The user already sees this task's completion card (summary, output, and facts) directly above in this thread, so do NOT repeat, quote, or copy-paste the task's deliverable verbatim. Instead, briefly acknowledge, evaluate, or comment on it, consolidate any durable facts into MEMORY.md if warranted, or call send_to_task(task_id=%q) if revisions are needed. Never invent or replace the task's work, and if the output above looks truncated or you need the full transcript, call read_task(task_id=%q).]", p.TaskID, p.TaskID)
+		if req := strings.TrimSpace(p.RequesterName); req != "" {
+			if rt := strings.TrimSpace(p.RequesterTaskID); rt != "" {
+				fmt.Fprintf(&b, "\n[This task just completed. It was requested by peer bot %q (task=%s), which cannot see this thread or the completion card. You MUST now reply to %q by calling send_bot_message(to_bot=%q, reply_to_task=%q, ...) with the complete outcome/deliverable (including any key details, file paths, or findings) so %q can finish its request. If the output above looks truncated or you need the full transcript, call read_task(task_id=%q); if revisions are needed before replying, call send_to_task(task_id=%q). Never invent or replace the task's work.]", req, rt, req, req, rt, req, p.TaskID, p.TaskID)
+			} else {
+				fmt.Fprintf(&b, "\n[This task just completed. It was requested by peer bot %q, which cannot see this thread or the completion card. You MUST now reply to %q by calling send_bot_message(to_bot=%q, ...) with the complete outcome/deliverable (including any key details, file paths, or findings) so %q can finish its request. If the output above looks truncated or you need the full transcript, call read_task(task_id=%q); if revisions are needed before replying, call send_to_task(task_id=%q). Never invent or replace the task's work.]", req, req, req, req, p.TaskID, p.TaskID)
+			}
+		} else {
+			fmt.Fprintf(&b, "\n[This task just completed. The user already sees this task's completion card (summary, output, and facts) directly above in this thread, so do NOT repeat, quote, or copy-paste the task's deliverable verbatim. Instead, briefly acknowledge, evaluate, or comment on it, consolidate any durable facts into MEMORY.md if warranted, or call send_to_task(task_id=%q) if revisions are needed. Never invent or replace the task's work, and if the output above looks truncated or you need the full transcript, call read_task(task_id=%q).]", p.TaskID, p.TaskID)
+		}
 	}
 	return b.String()
 }

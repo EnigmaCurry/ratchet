@@ -296,3 +296,169 @@ func TestPatchTaskMetadataEncryptedPod(t *testing.T) {
 		t.Fatalf("locked patch must not write: %+v", got)
 	}
 }
+
+func TestTaskRequesterPersistenceAndMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "work", DisplayName: "Work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := mustCreateBot(t, s, pod.ID, "graphics")
+	requester := mustCreateBot(t, s, pod.ID, "admin")
+
+	created, err := s.CreateTask(ctx, model.Bot{
+		ParentBotID:          parent.ID,
+		TaskTitle:            "Draw banner",
+		TaskTitleManual:      true,
+		TaskOrigin:           model.TaskOriginBot,
+		TaskMode:             model.TaskModeOneOff,
+		TaskRequesterBotID:   requester.ID,
+		TaskRequesterPodID:   pod.ID,
+		TaskRequesterChainID: "chain-origin-1",
+		TaskRequesterHop:     1,
+		TaskRequesterTaskID:  "req-task-7",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	got, err := s.GetBot(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.TaskRequesterBotID != requester.ID || got.TaskRequesterPodID != pod.ID ||
+		got.TaskRequesterChainID != "chain-origin-1" || got.TaskRequesterHop != 1 ||
+		got.TaskRequesterTaskID != "req-task-7" {
+		t.Fatalf("requester fields did not round-trip: %+v", got)
+	}
+
+	restored, err := s.RestoreTask(ctx, model.Bot{
+		ParentBotID:          parent.ID,
+		TaskTitle:            "Restored task",
+		TaskTitleManual:      true,
+		TaskSeq:              9,
+		TaskStatus:           model.TaskStatusOpen,
+		TaskOrigin:           model.TaskOriginBot,
+		TaskMode:             model.TaskModeOneOff,
+		TaskRequesterBotID:   requester.ID,
+		TaskRequesterPodID:   pod.ID,
+		TaskRequesterChainID: "chain-restored",
+		TaskRequesterHop:     2,
+		TaskRequesterTaskID:  "req-task-9",
+	})
+	if err != nil {
+		t.Fatalf("RestoreTask: %v", err)
+	}
+	gotRestored, err := s.GetBot(ctx, restored.ID)
+	if err != nil {
+		t.Fatalf("GetBot restored: %v", err)
+	}
+	if gotRestored.TaskRequesterBotID != requester.ID || gotRestored.TaskRequesterPodID != pod.ID ||
+		gotRestored.TaskRequesterChainID != "chain-restored" || gotRestored.TaskRequesterHop != 2 ||
+		gotRestored.TaskRequesterTaskID != "req-task-9" {
+		t.Fatalf("restored requester fields did not round-trip: %+v", gotRestored)
+	}
+	_ = s.Close()
+
+	// Re-open idempotency check (migrations must succeed cleanly on already-migrated DB).
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer s2.Close()
+	gotAgain, err := s2.GetBot(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetBot after reopen: %v", err)
+	}
+	if gotAgain.TaskRequesterChainID != "chain-origin-1" || gotAgain.TaskRequesterHop != 1 {
+		t.Fatalf("requester fields lost after reopen: %+v", gotAgain)
+	}
+}
+
+func TestTaskRequesterLegacySchemaUpgrade(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-requester.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create minimal pre-stage-2 pods + bots tables without task_requester_* columns.
+	if _, err := raw.Exec(`
+		CREATE TABLE pods (
+			id TEXT PRIMARY KEY,
+			slug TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			sandbox_image TEXT NOT NULL DEFAULT '',
+			env_json TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			privileged INTEGER NOT NULL DEFAULT 0,
+			allow_privileged_messages INTEGER NOT NULL DEFAULT 0,
+			allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]',
+			idle_reap_seconds INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE TABLE bots (
+			id TEXT PRIMARY KEY,
+			pod_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			system_prompt TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			reasoning_effort TEXT NOT NULL DEFAULT '',
+			temperature REAL NOT NULL DEFAULT 0,
+			context_window INTEGER NOT NULL DEFAULT 0,
+			default_cwd TEXT NOT NULL DEFAULT '',
+			env_json TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			active_checkpoint_id TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL DEFAULT 'sleeping',
+			created_at INTEGER NOT NULL DEFAULT 0
+		);
+		INSERT INTO pods (id, slug, display_name) VALUES ('p1', 'work', 'Work');
+		INSERT INTO bots (id, pod_id, name) VALUES ('b1', 'p1', 'worker');
+	`); err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = raw.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	got, err := s.GetBot(ctx, "b1")
+	if err != nil {
+		t.Fatalf("GetBot after migration: %v", err)
+	}
+	if got.TaskRequesterBotID != "" || got.TaskRequesterPodID != "" || got.TaskRequesterChainID != "" || got.TaskRequesterHop != 0 || got.TaskRequesterTaskID != "" {
+		t.Fatalf("unexpected non-empty requester defaults on migrated bot: %+v", got)
+	}
+	// Newly migrated requester columns must be writable on new tasks.
+	created, err := s.CreateTask(ctx, model.Bot{
+		ParentBotID:          "b1",
+		TaskTitle:            "Post-upgrade peer task",
+		TaskOrigin:           model.TaskOriginBot,
+		TaskMode:             model.TaskModeOneOff,
+		TaskRequesterBotID:   "req-1",
+		TaskRequesterPodID:   "p1",
+		TaskRequesterChainID: "c-upg",
+		TaskRequesterHop:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask after migration: %v", err)
+	}
+	reloaded, err := s.GetBot(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetBot created task: %v", err)
+	}
+	if reloaded.TaskRequesterBotID != "req-1" || reloaded.TaskRequesterChainID != "c-upg" || reloaded.TaskRequesterHop != 1 {
+		t.Fatalf("requester fields after migration = %+v", reloaded)
+	}
+}

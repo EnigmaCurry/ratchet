@@ -103,6 +103,11 @@ var schemaStatements = []string{
 		task_origin          TEXT NOT NULL DEFAULT '',
 		task_mode            TEXT NOT NULL DEFAULT '',
 		task_reported_to_parent INTEGER NOT NULL DEFAULT 0,
+		task_requester_bot_id   TEXT NOT NULL DEFAULT '',
+		task_requester_pod_id   TEXT NOT NULL DEFAULT '',
+		task_requester_chain_id TEXT NOT NULL DEFAULT '',
+		task_requester_hop      INTEGER NOT NULL DEFAULT 0,
+		task_requester_task_id  TEXT NOT NULL DEFAULT '',
 		next_task_seq        INTEGER NOT NULL DEFAULT 0,
 		created_at           INTEGER NOT NULL DEFAULT 0,
 		UNIQUE(pod_id, name)
