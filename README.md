@@ -71,6 +71,10 @@ treats an agent as a standing member of staff.
 - **Learn skills.** Install standard `SKILL.md` skill packages from a Git
   repository, for every Pod, one Pod, or one bot. Only a skill's name and
   description sit in the prompt until it is used.
+- **Call MCP servers.** Use the built-in `ratchet-mcp` CLI (and `ratchet mcp`)
+  to query and invoke stdio or Streamable HTTP Model Context Protocol servers
+  configured in `/workspace/mcp.json` (with per-bot overrides and `${VAR}`
+  tokens from `.env`).
 
 ## The interface
 
