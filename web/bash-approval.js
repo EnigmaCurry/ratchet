@@ -18,10 +18,11 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "rm * -*R*", comment: "Ask before recursive delete (trailing/split -R)" },
   { action: "ask", pattern: "rm *--recursive*", comment: "Ask before recursive delete (--recursive)" },
   { action: "ask", pattern: "rm *--force*", comment: "Ask before force delete (--force)" },
-  { action: "ask", pattern: "find * -delete*", comment: "Ask before find -delete" },
+  { action: "ask", pattern: "find *-delete*", comment: "Ask before find -delete" },
   { action: "ask", pattern: "git push *--force*", comment: "Ask before git force push" },
   { action: "ask", pattern: "git push -*f*", comment: "Ask before git force push (-f / -uf / -vf)" },
   { action: "ask", pattern: "git push * -*f*", comment: "Ask before git force push (trailing -f / -uf)" },
+  { action: "ask", pattern: "git push +*", comment: "Ask before git force-push (+refspec)" },
   { action: "ask", pattern: "git push * +*", comment: "Ask before git force-push (+refspec)" },
   { action: "ask", pattern: "git -c*", comment: "Ask before git -c inline config override" },
   { action: "ask", pattern: "git --config-env*", comment: "Ask before git --config-env override" },
@@ -254,13 +255,13 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated using a small positive whitelist for shells, sed, wrappers, and CLI global flags — anything outside that whitelist (including awk, sed -i, env with options, arithmetic sinks, and write-then-run scripts) asks. Shell variables, brace expansions, and command substitutions in arguments act as wildcards: an Allow rule never matches a dynamic command, while an Ask rule matches if any expansion could match it. On human-started turns unmatched commands run; on timer, webhook, and bot turns unmatched commands ask.",
+        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively), 12 safe builtins, static sed/find/transport checks, and explicit pre-subcommand tables for git/kubectl/terraform/doctl. Everything outside the subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, multi-command scripts running a path or interpreter) asks as opaque. Human-started turns allow unmatched safe-subset commands; timer, webhook, and bot turns ask.",
       };
     case "all":
       return {
         status: "All commands",
         pillClass: "pill danger",
-        note: "Strongest boundary: every bash, monitor, and pod_services (start/reload/restart) call suspends for Pod-owner approval, showing the service command and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode.",
+        note: "Strongest bot-tool boundary: every bash, monitor, pod_services (start/reload/restart), and shader_view service reload/start call suspends for Pod-owner approval, showing every target service's command, cwd, and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode.",
       };
     default:
       return {
@@ -599,7 +600,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode uses a small positive whitelist as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it. Across separate tool calls, a bot in <code>Rules</code> mode can still run unlisted programs (such as build tools or an interpreter given a script written earlier) or edit <code>/workspace/etc/services.toml</code> and call <code>pod_services</code>. <code>All commands</code> is the boundary (also gates <code>pod_services</code> start/reload/restart using the verified config directly, showing command and <code>env</code>). Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode checks only a small Safe Subset of Bash as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it. Across separate tool calls in <code>Rules</code> mode, a bot can still run unlisted programs (such as build tools or a single interpreter call on a script written earlier) or edit <code>/workspace/etc/services.toml</code> and call <code>pod_services</code>. <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; note that Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">
