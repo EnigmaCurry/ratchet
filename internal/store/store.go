@@ -64,6 +64,14 @@ func Open(dbPath string) (*SQLiteStore, error) {
 
 	s := &SQLiteStore{db: db, activePrivileged: map[string]bool{}}
 
+	// Configure busy_timeout BEFORE journal_mode=WAL so a transient lock held
+	// by an overlapping process (e.g. a restarting daemon checkpointing WAL on
+	// close, or a concurrent CLI command) waits up to 5s instead of failing
+	// immediately with SQLITE_BUSY.
+	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: pragma busy_timeout: %w", err)
+	}
 	var jm string
 	if err := db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&jm); err != nil {
 		db.Close()
@@ -72,7 +80,6 @@ func Open(dbPath string) (*SQLiteStore, error) {
 	for _, stmt := range []string{
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
