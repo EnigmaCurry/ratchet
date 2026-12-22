@@ -137,11 +137,11 @@ func (t *HTTPTransport) Notify(ctx context.Context, method string, params any) e
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	if err := t.checkHTTPStatus(resp); err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	t.captureSessionID(resp)
 	return nil
 }
@@ -302,11 +302,11 @@ func (t *HTTPTransport) readJSONResponse(r io.Reader, id int64, method string) (
 		snippet := t.redactor.Redact(truncateSnippet(strings.TrimSpace(string(data)), 200))
 		return nil, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC response from HTTP server: %v (body: %q)", err, snippet)}
 	}
-	if msg.Error != nil {
-		return nil, &ToolError{Msg: t.redactor.Redact(msg.Error.Error())}
-	}
 	if !idMatches(msg.ID, id) {
 		return nil, &TransportError{Msg: fmt.Sprintf("JSON-RPC response id mismatch for %s (got %s, want %d)", method, string(msg.ID), id)}
+	}
+	if msg.Error != nil {
+		return nil, &ToolError{Msg: t.redactor.Redact(msg.Error.Error())}
 	}
 	if len(msg.Result) == 0 {
 		return nil, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC response for %s: missing result and error", method)}
@@ -334,9 +334,15 @@ func (t *HTTPTransport) readSSEResponse(ctx context.Context, r io.Reader, id int
 			snippet := t.redactor.Redact(truncateSnippet(payload, 200))
 			return nil, false, &TransportError{Msg: fmt.Sprintf("malformed JSON-RPC SSE event from HTTP server: %v (data: %q)", err, snippet)}
 		}
-		// Ignore server notifications or unrelated messages.
-		if msg.Method != "" && (len(msg.ID) == 0 || bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null"))) {
-			t.debugf("http <- sse notification method=%s", msg.Method)
+		// Handle server-initiated messages (requests and notifications) before
+		// response ID matching, since client and server ID spaces are independent.
+		if msg.Method != "" {
+			if len(msg.ID) > 0 && !bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null")) {
+				t.debugf("http <- sse server request method=%s (returning -32601)", msg.Method)
+				t.refuseServerRequest(ctx, msg.ID)
+			} else {
+				t.debugf("http <- sse notification method=%s", msg.Method)
+			}
 			return nil, false, nil
 		}
 		if !idMatches(msg.ID, id) {
@@ -429,4 +435,29 @@ func redirectOrigin(baseURL, location string) string {
 		return ""
 	}
 	return strings.ToLower(target.Scheme) + "://" + target.Host
+}
+
+// refuseServerRequest sends a best-effort JSON-RPC -32601 refusal for a
+// server-initiated request received over an SSE stream without blocking the
+// active response stream.
+func (t *HTTPTransport) refuseServerRequest(ctx context.Context, reqID json.RawMessage) {
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"error": map[string]any{
+			"code":    -32601,
+			"message": "method not supported by ratchet-mcp client",
+		},
+	})
+	if err != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := t.doPost(rctx, payload)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
 }

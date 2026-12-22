@@ -558,3 +558,86 @@ func TestStdioChildDiesOnParentSIGKILL(t *testing.T) {
 	_ = syscall.Kill(childPID, syscall.SIGKILL)
 	t.Fatalf("child PID %d survived SIGKILL of ratchet-mcp", childPID)
 }
+
+func TestHTTPProtocolEdgeCasesIDCheckSSEServerReqAndNotifyStatus(t *testing.T) {
+	// 1. R2-3: HTTP JSON error response with mismatched ID must be TransportError (exit 5), not ToolError (exit 4).
+	srvID := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":999,"error":{"code":-32000,"message":"wrong id"}}`))
+	}))
+	defer srvID.Close()
+	trID, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "id", Transport: TransportHTTP, URL: srvID.URL},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(trID, NewRedactor()).Initialize(context.Background())
+	if err == nil || ExitCodeForError(err) != ExitTransport || !strings.Contains(err.Error(), "id mismatch") {
+		t.Fatalf("expected exit 5 TransportError on mismatched error id, got exit=%d err=%v", ExitCodeForError(err), err)
+	}
+
+	// 2. R2-4: HTTP SSE stream sending a server-initiated request with colliding id=1
+	//    must be refused with -32601 and continue waiting for the real id=1 response.
+	var refusalCode atomic.Int32
+	srvSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Error  *rpcError       `json:"error"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&msg)
+		if msg.Error != nil && msg.Method == "" {
+			refusalCode.Store(int32(msg.Error.Code))
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n"))
+		_, _ = w.Write([]byte("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"serverInfo\":{\"name\":\"sse\",\"version\":\"1\"}}}\n\n"))
+	}))
+	defer srvSSE.Close()
+	trSSE, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "sse", Transport: TransportHTTP, URL: srvSSE.URL},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := trSSE.Call(context.Background(), 1, "initialize", map[string]any{})
+	if err != nil {
+		t.Fatalf("SSE call failed after server-initiated request with colliding id=1: %v", err)
+	}
+	if !strings.Contains(string(raw), `"name":"sse"`) {
+		t.Fatalf("unexpected SSE initialize result: %s", string(raw))
+	}
+	if refusalCode.Load() != -32601 {
+		t.Fatalf("expected -32601 refusal POST for SSE server request, got %d", refusalCode.Load())
+	}
+
+	// 3. R2-5: Notify must check HTTP status BEFORE draining resp.Body so OAuth/error bodies are preserved.
+	srvNotify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "initialize" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"n","version":"1"}}}`, req.ID)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"oauth_protected_resource","detail":"notify rejected"}`))
+	}))
+	defer srvNotify.Close()
+	trN, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "n", Transport: TransportHTTP, URL: srvNotify.URL},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(trN, NewRedactor()).Initialize(context.Background())
+	if err == nil || !strings.Contains(err.Error(), OAuthUnsupportedMsg) {
+		t.Fatalf("Notify 401 with oauth_protected_resource body should report OAuth-only, got: %v", err)
+	}
+}
