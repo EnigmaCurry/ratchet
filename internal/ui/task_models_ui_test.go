@@ -175,7 +175,7 @@ func TestTaskReopenConfirmAndRefusal(t *testing.T) {
 	}
 	_, sliceSection := appJSForVM(t)
 	reopenByIdSection := sliceSection("async function reopenTaskById(taskId, opts = {})", "// PUT only the changed task metadata fields")
-	reopenActionSection := sliceSection("function openReopenTaskConfirmModal(taskId, reason)", "async function taskDeleteAction(taskId)")
+	reopenActionSection := sliceSection("let pendingReopenConfirmAction = null;", "async function taskDeleteAction(taskId)")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -266,5 +266,194 @@ vm.runInContext(` + strconv.Quote(reopenByIdSection+"\n"+reopenActionSection) + 
 	cmd := exec.Command("node", "-e", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node task reopen test failed: %v\n%s", err, string(out))
+	}
+}
+
+// TestImplicitComposerAndInterviewReopenConfirm verifies B3-D1 and B3-D2 directly
+// against the bundled dist/app.js:
+//   - submitComposer on 409 cross_endpoint_confirmation_required restores draft +
+//     attachments, suppresses redundant error toast, and opens Confirm Reopen modal.
+//   - Cancel clears the pending action while preserving composer draft + attachments.
+//   - Confirm retries POST /api/bots/{id}/messages with confirm_cross_endpoint: true.
+//   - submitInterview on 409 opens Confirm Reopen modal, preserves selection on Cancel,
+//     retries POST /api/bots/{id}/interview-reply with confirm_cross_endpoint: true
+//     on Confirm, and shows plain refusal reason on bare 403.
+func TestImplicitComposerAndInterviewReopenConfirm(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	_, sliceSection := appJSForVM(t)
+	reopenActionSection := sliceSection("let pendingReopenConfirmAction = null;", "async function taskDeleteAction(taskId)")
+	composerSection := sliceSection("async function postMessage(botId, content, opts = {})", "// ---------------------------------------------------------------------------\n// 6b. Voice input")
+	interviewSection := sliceSection("async function submitInterview(id, opts = {})", "// ---------------------------------------------------------------------------\n// 8b. Zero-exposure secret input")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const bot = { id: "task-1", pod_id: "pod-1", kind: "task", task_title: "Closed Cross", task_status: "closed" };
+const pod = { id: "pod-1", encrypted: true, locked: false };
+const ta = { value: "DO NOT LOSE THIS TYPED MESSAGE", focused: false, focus() { this.focused = true; } };
+const apiCalls = [];
+let apiImpl = async () => ({ id: "msg-1" });
+const toasts = [];
+const openedModals = [];
+let modalClosed = 0;
+
+const ivPrompt = {
+  id: "iv-1",
+  title: "Deploy target",
+  questions: [{ id: "q1", header: "Env", question: "Where?", options: ["Staging", "Prod"] }],
+};
+const ivDraft = {
+  submitting: false,
+  notes: "keep this note",
+  byQ: new Map([["q1", { selected: new Set(["Staging"]), useOther: false, other: "", skipped: false }]]),
+};
+
+const sandbox = {
+  console,
+  document: { activeElement: null },
+  state: {
+    me: { llm_ready: true },
+    composerDrafts: new Map(),
+    pendingAttachments: new Map([["task-1", [{ kind: "file", name: "spec.txt", path: "/workspace/spec.txt", size: 12 }]]]),
+    botStates: new Map(),
+  },
+  api: async (url, opts) => {
+    apiCalls.push({ url, opts: JSON.parse(JSON.stringify(opts || {})) });
+    return apiImpl(url, opts);
+  },
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  findBot: (id) => (id === "task-1" ? bot : null),
+  findPodForBot: () => pod,
+  selectedBot: () => bot,
+  selectedPod: () => pod,
+  resolveTileEl: () => null,
+  botForTileEl: () => bot,
+  podForTileEl: () => pod,
+  findComposerInputForBot: () => ta,
+  getAttachments: (id) => [...(sandbox.state.pendingAttachments.get(id) || [])],
+  isPodLocked: () => false,
+  parseSlashCommand: () => null,
+  fmtBytes: (n) => n + " B",
+  hideSlashAutocomplete: () => {},
+  autosize: () => {},
+  persistComposerDrafts: () => {},
+  updateComposerAttachments: () => {},
+  markBotRead: () => {},
+  unlockTtsAudioContext: () => {},
+  renderSidebar: () => {},
+  clearTurnJumpPending: () => {},
+  cancelOpenBottomPin: () => {},
+  updateThreadHead: () => {},
+  updateThreadBanner: () => {},
+  updateThreadTimeline: () => {},
+  taskTitle: (b) => b.task_title || "Task",
+  esc: (s) => String(s),
+  escAttr: (s) => String(s),
+  openModal: (title, body, opts) => { openedModals.push({ title, body, opts }); },
+  closeModal: () => { sandbox.clearPendingReopenConfirmAction(); modalClosed++; },
+  findFormSubmitButton: () => ({ disabled: false }),
+  findPromptAndBot: () => ({ prompt: ivPrompt, bot, pod }),
+  findPrompt: () => ivPrompt,
+  getInterviewDraft: () => ivDraft,
+  updateInterviewCard: () => {},
+  reopenTaskById: async () => ({}),
+  formatCrossEndpointRefusalError: (err, fallback) => {
+    const raw = String((err && err.message) || err || "").trim();
+    if (!raw || /^(403|409|423)\b/i.test(raw)) {
+      return err && err.status === 423 ? "This encrypted Pod is locked. Unlock it before changing model settings." : fallback;
+    }
+    return raw;
+  },
+};
+vm.createContext(sandbox);
+vm.runInContext(` + strconv.Quote(reopenActionSection+"\n"+composerSection+"\n"+interviewSection) + `, sandbox);
+
+const makeConfirmForm = () => {
+  const errEl = { hidden: true, textContent: "" };
+  return { dataset: { taskId: "task-1" }, querySelector: (s) => (s === "#task-reopen-confirm-error" ? errEl : null) };
+};
+
+(async () => {
+  // 1. Composer submit -> 409 opens Confirm Reopen modal, preserves draft + attachment, no redundant toast.
+  apiImpl = async () => {
+    const e = new Error("Explicit confirmation is required before sending task context to a different model endpoint on an encrypted Pod.");
+    e.status = 409;
+    e.code = "cross_endpoint_confirmation_required";
+    throw e;
+  };
+  await sandbox.submitComposer();
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/bots/task-1/messages");
+  assert.equal(apiCalls[0].opts.body.confirm_cross_endpoint, undefined);
+  assert.equal(openedModals.length, 1);
+  assert.equal(toasts.length, 0, "no redundant 409 toast when Confirm Reopen modal opens");
+  assert.equal(ta.value, "DO NOT LOSE THIS TYPED MESSAGE");
+  assert.equal(sandbox.state.pendingAttachments.get("task-1").length, 1);
+
+  // Cancel leaves draft + attachment intact.
+  sandbox.closeModal();
+  assert.equal(ta.value, "DO NOT LOSE THIS TYPED MESSAGE");
+  assert.equal(sandbox.state.pendingAttachments.get("task-1").length, 1);
+
+  // Re-trigger 409 then Confirm -> retries with confirm_cross_endpoint: true and clears draft + attachments!
+  await sandbox.submitComposer();
+  assert.equal(openedModals.length, 2);
+  apiImpl = async () => ({ id: "msg-confirmed" });
+  await sandbox.submitReopenTaskConfirm(makeConfirmForm());
+  assert.equal(apiCalls.length, 3);
+  assert.equal(apiCalls[2].url, "/api/bots/task-1/messages");
+  assert.equal(apiCalls[2].opts.body.confirm_cross_endpoint, true);
+  assert.ok(apiCalls[2].opts.body.content.includes("DO NOT LOSE THIS TYPED MESSAGE"));
+  assert.ok(apiCalls[2].opts.body.content.includes("spec.txt"));
+  assert.equal(ta.value, "");
+  assert.equal(sandbox.state.pendingAttachments.get("task-1").length, 0);
+
+  // 2. Interview submit -> 409 opens Confirm Reopen modal, preserves selection on Cancel, retries with confirm=true on Confirm!
+  apiImpl = async () => {
+    const e = new Error("Explicit confirmation is required before sending task context to a different model endpoint on an encrypted Pod.");
+    e.status = 409;
+    e.code = "cross_endpoint_confirmation_required";
+    throw e;
+  };
+  await sandbox.submitInterview("iv-1");
+  assert.equal(openedModals.length, 3);
+  assert.equal(ivDraft.submitting, false);
+  assert.equal(ivDraft.byQ.get("q1").selected.has("Staging"), true);
+  assert.equal(ivDraft.notes, "keep this note");
+
+  // Cancel preserves interview selection.
+  sandbox.closeModal();
+  assert.equal(ivDraft.byQ.get("q1").selected.has("Staging"), true);
+
+  // Re-trigger 409 then Confirm -> posts confirm_cross_endpoint: true!
+  await sandbox.submitInterview("iv-1");
+  apiImpl = async () => ({ id: "iv-msg-1" });
+  await sandbox.submitReopenTaskConfirm(makeConfirmForm());
+  const lastIvCall = apiCalls[apiCalls.length - 1];
+  assert.equal(lastIvCall.url, "/api/bots/task-1/interview-reply");
+  assert.equal(lastIvCall.opts.body.confirm_cross_endpoint, true);
+  assert.equal(lastIvCall.opts.body.answers[0].selected[0], "Staging");
+  assert.equal(toasts[toasts.length - 1].kind, "ok");
+
+  // 3. Non-owner bare 403 on interview reply gives plain refusal reason (never "403 Forbidden").
+  ivDraft.submitting = false;
+  apiImpl = async () => {
+    const e = new Error("403 Forbidden");
+    e.status = 403;
+    throw e;
+  };
+  await sandbox.submitInterview("iv-1");
+  assert.equal(toasts[toasts.length - 1].kind, "error");
+  assert.ok(toasts[toasts.length - 1].msg.includes("Only the Pod owner"));
+  assert.equal(toasts[toasts.length - 1].msg.startsWith("403"), false);
+})().catch((err) => { console.error(err); process.exit(1); });
+`
+
+	cmd := exec.Command("node", "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node implicit reopen test failed: %v\n%s", err, string(out))
 	}
 }

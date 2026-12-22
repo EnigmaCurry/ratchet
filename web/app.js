@@ -17,6 +17,8 @@ import {
   isOwnedEndpointEnabled,
   buildCreateTaskPayload,
   buildReopenTaskPayload,
+  buildSendMessagePayload,
+  buildInterviewReplyPayload,
   describeAffectedBotsDeleteWarning,
 } from "/llm-models.js";
 import {
@@ -4895,20 +4897,29 @@ async function saveCloseTask(form) {
   }
 }
 
-function openReopenTaskConfirmModal(taskId, reason) {
+let pendingReopenConfirmAction = null;
+
+function clearPendingReopenConfirmAction() {
+  pendingReopenConfirmAction = null;
+}
+
+function openReopenTaskConfirmModal(taskId, reason, opts = {}) {
   const task = findBot(taskId);
   const title = task ? taskTitle(task) : "this task";
   const msg = String(reason || "Explicit confirmation is required before reopening this task onto a different model endpoint on an encrypted Pod.");
+  const bodyNote = String(opts.bodyNote || "Reopening this task will allow it to send its prompt and MEMORY.md to its pinned model endpoint.");
+  const confirmLabel = String(opts.confirmLabel || "Confirm & Reopen");
   openModal(`Confirm Reopen — ${title}`, `
     <form data-form="task-reopen-confirm" id="task-reopen-confirm-form" data-task-id="${escAttr(taskId)}">
       <div class="task-cross-endpoint-warn">${esc(msg)}</div>
-      <p class="small muted" style="margin:10px 0 0">Reopening this task will allow it to send its prompt and MEMORY.md to its pinned model endpoint.</p>
+      <p class="small muted" style="margin:10px 0 0">${esc(bodyNote)}</p>
       <div id="task-reopen-confirm-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
     </form>`, {
     footerHTML: `
       <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
-      <button type="submit" form="task-reopen-confirm-form" class="btn primary">Confirm &amp; Reopen</button>`,
+      <button type="submit" form="task-reopen-confirm-form" class="btn primary">${esc(confirmLabel)}</button>`,
   });
+  pendingReopenConfirmAction = typeof opts.onConfirm === "function" ? opts.onConfirm : null;
 }
 
 async function submitReopenTaskConfirm(form) {
@@ -4917,10 +4928,17 @@ async function submitReopenTaskConfirm(form) {
   const errEl = form.querySelector("#task-reopen-confirm-error");
   if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
   if (btn) btn.disabled = true;
+  const action = pendingReopenConfirmAction;
   try {
-    await reopenTaskById(taskId, { confirm_cross_endpoint: true });
-    closeModal();
-    toast("Task reopened", "ok");
+    if (typeof action === "function") {
+      await action();
+      pendingReopenConfirmAction = null;
+      closeModal();
+    } else {
+      await reopenTaskById(taskId, { confirm_cross_endpoint: true });
+      closeModal();
+      toast("Task reopened", "ok");
+    }
   } catch (e) {
     const msg = e && (e.status === 403 || e.status === 409 || e.status === 423)
       ? formatCrossEndpointRefusalError(e, "Only the Pod owner may reopen this cross-endpoint task.")
@@ -15994,11 +16012,34 @@ function startInterview(triggerEl = null) {
   if (!ta) return;
   const text = (ta.value || "").trim();
   if (text) {
-    ta.value = "";
-    state.composerDrafts.delete(bot.id);
-    persistComposerDrafts();
-    autosize(ta);
-    postMessage(bot.id, interviewKickoff(text));
+    const rawDraft = ta.value;
+    const sendKickoff = async (confirm = false) => {
+      ta.value = "";
+      state.composerDrafts.delete(bot.id);
+      persistComposerDrafts();
+      autosize(ta);
+      try {
+        await postMessage(bot.id, interviewKickoff(text), {
+          confirm_cross_endpoint: confirm,
+          suppressConfirmToast: !confirm,
+          suppressErrorToast: confirm,
+        });
+      } catch (err) {
+        ta.value = rawDraft;
+        state.composerDrafts.set(bot.id, rawDraft);
+        persistComposerDrafts();
+        autosize(ta);
+        if (!confirm && err && err.status === 409 && err.code === "cross_endpoint_confirmation_required") {
+          openReopenTaskConfirmModal(bot.id, err.message, {
+            bodyNote: "Reopening this task will send your message and allow the task to send its prompt and MEMORY.md to its pinned model endpoint.",
+            onConfirm: () => sendKickoff(true),
+          });
+          return;
+        }
+        if (confirm) throw err;
+      }
+    };
+    void sendKickoff(false);
   } else {
     ta.value = "/interview ";
     state.composerDrafts.set(bot.id, ta.value);
@@ -16010,16 +16051,25 @@ function startInterview(triggerEl = null) {
   }
 }
 
-async function postMessage(botId, content) {
+async function postMessage(botId, content, opts = {}) {
+  const body = typeof buildSendMessagePayload === "function"
+    ? buildSendMessagePayload(content, opts)
+    : (opts && opts.confirm_cross_endpoint === true ? { content, confirm_cross_endpoint: true } : { content });
   try {
-    await api(`/api/bots/${botId}/messages`, { method: "POST", body: { content } });
+    await api(`/api/bots/${botId}/messages`, { method: "POST", body });
   } catch (e) {
-    toast(e.message, "error");
+    const isCrossConfirm = Boolean(e && e.status === 409 && e.code === "cross_endpoint_confirmation_required");
+    if (!(opts && opts.suppressConfirmToast && isCrossConfirm) && !(opts && opts.suppressErrorToast)) {
+      const msg = e && (e.status === 403 || e.status === 409 || e.status === 423)
+        ? formatCrossEndpointRefusalError(e, "Only the Pod owner may reopen this cross-endpoint task.")
+        : (e.message || String(e));
+      toast(msg, "error");
+    }
     throw e;
   }
 }
 
-async function submitComposer(tileElArg = null) {
+async function submitComposer(tileElArg = null, opts = {}) {
   const tileEl = resolveTileEl(tileElArg);
   const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
   const pod = (bot && findPodForBot(bot.id)) || (tileEl && podForTileEl(tileEl)) || selectedPod();
@@ -16097,7 +16147,12 @@ async function submitComposer(tileElArg = null) {
   updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
 
   try {
-    await postMessage(bot.id, content);
+    const confirmCross = Boolean(opts && opts.confirmCrossEndpoint);
+    await postMessage(bot.id, content, {
+      confirm_cross_endpoint: confirmCross,
+      suppressConfirmToast: !confirmCross,
+      suppressErrorToast: Boolean(opts && opts.throwOnError),
+    });
     if (ta && wasFocused) ta.focus();
   } catch (err) {
     if (prevBotState) state.botStates.set(bot.id, prevBotState);
@@ -16111,6 +16166,16 @@ async function submitComposer(tileElArg = null) {
     persistComposerDrafts();
     state.pendingAttachments.set(bot.id, atts);
     updateComposerAttachments(bot);
+    if (!(opts && opts.confirmCrossEndpoint) && err && err.status === 409 && err.code === "cross_endpoint_confirmation_required") {
+      openReopenTaskConfirmModal(bot.id, err.message, {
+        bodyNote: "Reopening this task will send your message and allow the task to send its prompt and MEMORY.md to its pinned model endpoint.",
+        onConfirm: () => submitComposer(tileEl, { confirmCrossEndpoint: true, throwOnError: true }),
+      });
+      return;
+    }
+    if (opts && opts.throwOnError) {
+      throw err;
+    }
     if (pod && /locked/i.test(String((err && err.message) || ""))) {
       pod.locked = true;
       if (pod.vm_status) pod.vm_status.locked = true;
@@ -17986,22 +18051,39 @@ async function submitInterview(id, opts = {}) {
   const allSkippedNoNotes = !opts.skipped && p.questions.length > 0 && answers.every((a) => a.skipped) && !d.notes.trim();
   d.submitting = true;
   updateInterviewCard(id);
+  const bodyPayload = {
+    interview_id: id,
+    title: p.title || "",
+    answers,
+    notes: d.notes.trim(),
+    skipped: Boolean(opts.skipped || allSkippedNoNotes),
+  };
+  const reqBody = typeof buildInterviewReplyPayload === "function"
+    ? buildInterviewReplyPayload(bodyPayload, { confirm_cross_endpoint: Boolean(opts.confirmCrossEndpoint) })
+    : (opts.confirmCrossEndpoint ? { ...bodyPayload, confirm_cross_endpoint: true } : bodyPayload);
   try {
     await api(`/api/bots/${bot.id}/interview-reply`, {
       method: "POST",
-      body: {
-        interview_id: id,
-        title: p.title || "",
-        answers,
-        notes: d.notes.trim(),
-        skipped: Boolean(opts.skipped || allSkippedNoNotes),
-      },
+      body: reqBody,
     });
     toast(opts.skipped ? "Interview skipped" : "Answer submitted", "ok");
   } catch (e) {
     d.submitting = false;
     updateInterviewCard(id);
-    toast(e.message, "error");
+    if (!opts.confirmCrossEndpoint && e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
+      openReopenTaskConfirmModal(bot.id, e.message, {
+        bodyNote: "Reopening this task will submit your interview answer and allow the task to send its prompt and MEMORY.md to its pinned model endpoint.",
+        onConfirm: () => submitInterview(id, { ...opts, confirmCrossEndpoint: true, throwOnError: true }),
+      });
+      return;
+    }
+    if (opts.throwOnError) {
+      throw e;
+    }
+    const msg = e && (e.status === 403 || e.status === 409 || e.status === 423)
+      ? formatCrossEndpointRefusalError(e, "Only the Pod owner may answer an interview on this cross-endpoint task.")
+      : (e.message || String(e));
+    toast(msg, "error");
   }
 }
 
@@ -18556,6 +18638,7 @@ function openModal(title, bodyHTML, opts = {}) {
 
 function closeModal(opts = {}) {
   if (typeof clearPendingWorkspaceModalOp === "function") clearPendingWorkspaceModalOp();
+  if (typeof clearPendingReopenConfirmAction === "function") clearPendingReopenConfirmAction();
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   stopPairCountdown();

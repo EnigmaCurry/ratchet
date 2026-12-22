@@ -467,6 +467,30 @@ export function buildReopenTaskPayload(opts = {}) {
 }
 
 /**
+ * Builds the POST /api/bots/{id}/messages request body, including
+ * confirm_cross_endpoint only when explicitly confirmed.
+ */
+export function buildSendMessagePayload(content, opts = {}) {
+  const body = { content };
+  if (opts && opts.confirm_cross_endpoint === true) {
+    body.confirm_cross_endpoint = true;
+  }
+  return body;
+}
+
+/**
+ * Builds the POST /api/bots/{id}/interview-reply request body, including
+ * confirm_cross_endpoint only when explicitly confirmed.
+ */
+export function buildInterviewReplyPayload(payload = {}, opts = {}) {
+  const body = { ...(payload || {}) };
+  if (opts && opts.confirm_cross_endpoint === true) {
+    body.confirm_cross_endpoint = true;
+  }
+  return body;
+}
+
+/**
  * Returns truthful explanation and reset-checkbox copy for the Delete Model /
  * Delete Endpoint dialog based on whether affected bots use the model for
  * chat/vision, tasks only, or both.

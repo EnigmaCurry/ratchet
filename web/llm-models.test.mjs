@@ -16,6 +16,8 @@ import {
   isOwnedEndpointEnabled,
   buildCreateTaskPayload,
   buildReopenTaskPayload,
+  buildSendMessagePayload,
+  buildInterviewReplyPayload,
   describeAffectedBotsDeleteWarning,
 } from "./llm-models.js";
 
@@ -382,10 +384,18 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
   assert.equal(bPrivNoAccess.unavailable, true);
   assert.ok(!bPrivNoAccess.title.includes("m-owner-private"));
 
-  // R3-D2: buildReopenTaskPayload omits body unless confirm_cross_endpoint is explicitly true.
+  // R3-D2 / B3-D1 / B3-D2: reopen, message, and interview-reply payload builders.
   assert.equal(buildReopenTaskPayload(), undefined);
   assert.equal(buildReopenTaskPayload({ confirm_cross_endpoint: false }), undefined);
   assert.deepEqual(buildReopenTaskPayload({ confirm_cross_endpoint: true }), { confirm_cross_endpoint: true });
+  assert.deepEqual(buildSendMessagePayload("hello"), { content: "hello" });
+  assert.deepEqual(buildSendMessagePayload("hello", { confirm_cross_endpoint: false }), { content: "hello" });
+  assert.deepEqual(buildSendMessagePayload("hello", { confirm_cross_endpoint: true }), { content: "hello", confirm_cross_endpoint: true });
+  assert.deepEqual(buildInterviewReplyPayload({ interview_id: "iv-1", answers: [] }), { interview_id: "iv-1", answers: [] });
+  assert.deepEqual(
+    buildInterviewReplyPayload({ interview_id: "iv-1", answers: [] }, { confirm_cross_endpoint: true }),
+    { interview_id: "iv-1", answers: [], confirm_cross_endpoint: true },
+  );
 
   // Behaviour R2 nit: truthful Delete Model dialog wording for tasks-only, mixed, and chat/vision-only bots.
   const tasksOnlyCopy = describeAffectedBotsDeleteWarning([{ uses_chat: false, uses_vision: false, uses_tasks: true }]);
