@@ -24,7 +24,8 @@ type SimpleCommand struct {
 	Program        string       `json:"program"`                    // filepath.Base(argv[0])
 	HasDynamicArgs bool         `json:"has_dynamic_args,omitempty"` // true if any arg[1:] had parameter/brace/command-subst expansion
 	CanonicalForms []string     `json:"-"`                          // extra static forms (e.g. global-flag-stripped git/kubectl/terraform/doctl)
-	Templates      [][]TmplAtom `json:"-"`                          // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
+	shape          commandShape // assignments and redirections around the words, for allow rules
+	Templates      [][]TmplAtom `json:"-"` // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
 }
 
 // ParsedCommand is the structured result of parsing a bash command string with

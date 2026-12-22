@@ -151,6 +151,10 @@ var whitelistedInterpreters = map[string]bool{
 	"luajit":  true,
 }
 
+// subcommandInterpreters have commands of their own in the place of the script
+// (`node inspect -e CODE`, `bun exec CODE`), so a script needs a path or extension.
+var subcommandInterpreters = map[string]bool{"node": true, "nodejs": true, "bun": true}
+
 func isWhitelistedInterpreter(prog string) bool {
 	if whitelistedInterpreters[prog] {
 		return true
@@ -281,6 +285,10 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 			p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", prog, words[1].text))
 			return
 		}
+		if subcommandInterpreters[prog] && !strings.ContainsAny(words[1].text, "./") {
+			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./%s", prog, words[1].text, words[1].text))
+			return
+		}
 		p.recordExecutedCommand(words, hasSlash, true)
 		p.emitCommand(words, hasDynamicHdoc)
 		return
@@ -358,7 +366,9 @@ func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInt
 }
 
 func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
-	p.commands = append(p.commands, buildSimpleCommand(words, hasDynamicHdoc))
+	sc := buildSimpleCommand(words, hasDynamicHdoc)
+	sc.shape = p.shape
+	p.commands = append(p.commands, sc)
 }
 
 func isPureInfoInvocation(prog string, words []parsedWord) bool {

@@ -28,7 +28,8 @@ func liveBash(t testing.TB, script string, stubs ...string) []string {
 	os.Mkdir(home, 0o755)
 	log := filepath.Join(root, "log")
 	for _, s := range stubs {
-		body := "#!/bin/bash\nprintf '%s' \"${0##*/}\" >>'" + log + "'; for a in \"$@\"; do printf ' %s' \"$a\" >>'" + log + "'; done; printf '\\0' >>'" + log + "'\n"
+		// one write per command, so that commands running at the same time stay apart
+		body := "#!/bin/bash\nr=${0##*/}; for a in \"$@\"; do r+=\" $a\"; done; printf '%s\\0' \"$r\" >>'" + log + "'\n"
 		if err := os.WriteFile(filepath.Join(bin, s), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -100,6 +101,9 @@ func TestG8SB_AllowRuleDropsContext(t *testing.T) {
 	} {
 		d := judge(t, c.cmd, false, []model.BashApprovalRule{allow(c.rule)})
 		t.Logf("%-5s rule allow %-12q  %s", d.Action, c.rule, strconv.Quote(c.cmd))
+		if d.Action != ActionAsk {
+			t.Errorf("rule allow %q covers less than what %q runs", c.rule, c.cmd)
+		}
 	}
 }
 

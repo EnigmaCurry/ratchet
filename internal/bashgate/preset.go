@@ -132,18 +132,3 @@ func InsertAllowRule(policy model.PodBashApprovalPolicy, pattern string, insertB
 
 	return model.NormalizeAndValidateBashApprovalPolicy(&cleanPolicy)
 }
-
-// ProposeAllowPattern returns the exact literal glob pattern for cmd (never
-// broader than the approved command text), escaping any glob metacharacters so
-// an operator cannot accidentally allow arbitrary future arguments by clicking
-// "Approve & always allow".
-func ProposeAllowPattern(cmd SimpleCommand) string {
-	if cmd.HasDynamicArgs {
-		return ""
-	}
-	raw := strings.TrimSpace(cmd.Raw)
-	if raw == "" {
-		return ""
-	}
-	return EscapeGlobLiteral(raw)
-}

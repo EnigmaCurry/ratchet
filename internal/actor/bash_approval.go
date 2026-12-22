@@ -882,7 +882,7 @@ func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodB
 	if liveDec.Action == bashgate.ActionAllow {
 		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: Pod policy changed while pending and already allows this command; approve without adding a rule", ErrBashApprovalPolicyInvalid)
 	}
-	nextPol, ierr := bashgate.InsertAllowRule(policy, alwaysPattern, liveDec.MatchedRuleIndex, "Added via Approve and always allow")
+	nextPol, ierr := bashgate.InsertAllowRule(policy, alwaysPattern, liveDec.MatchedRuleIndex, bashgate.AlwaysAllowComment)
 	if ierr != nil {
 		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: %v", ErrBashApprovalPolicyInvalid, ierr)
 	}

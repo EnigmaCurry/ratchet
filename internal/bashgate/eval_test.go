@@ -320,7 +320,7 @@ func TestProposeAllowPatternAndInsertAllowRule(t *testing.T) {
 		{"ls -la", "ls -la"},
 		{"ls -la /workspace", "ls -la /workspace"},
 		{"rm -rf /workspace/build", "rm -rf /workspace/build"},
-		{"ls '*.txt'", `ls \*.txt`},
+		{"ls '*.txt'", "ls '*.txt'"},
 		{"git status", "git status"},
 		{"git status -s", "git status -s"},
 		{"git push --force origin main", "git push --force origin main"},

@@ -38,50 +38,12 @@ func parseGlobAtoms(pattern string) []globAtom {
 		case '?':
 			atoms = append(atoms, globAtom{kind: atomAny})
 		case '[':
-			// Parse character class up to matching ']'.
-			j := i + 1
-			neg := false
-			if j < len(p) && (p[j] == '!' || p[j] == '^') {
-				neg = true
-				j++
-			}
-			var ranges [][2]rune
-			closed := false
-			first := true
-			for j < len(p) {
-				if p[j] == ']' && !first {
-					closed = true
-					break
-				}
-				first = false
-				lo := p[j]
-				if lo == '\\' && j+1 < len(p) {
-					j++
-					lo = p[j]
-				}
-				if j+2 < len(p) && p[j+1] == '-' && p[j+2] != ']' {
-					hi := p[j+2]
-					j += 2
-					if hi == '\\' && j+1 < len(p) {
-						j++
-						hi = p[j]
-					}
-					if lo <= hi {
-						ranges = append(ranges, [2]rune{lo, hi})
-					} else {
-						ranges = append(ranges, [2]rune{hi, lo})
-					}
-				} else {
-					ranges = append(ranges, [2]rune{lo, lo})
-				}
-				j++
-			}
-			if !closed {
+			if a, end, closed := parseGlobClass(p, i); closed {
+				atoms = append(atoms, a)
+				i = end
+			} else {
 				// Unclosed '[': treat as literal '['.
 				atoms = append(atoms, globAtom{kind: atomLiteral, ch: '['})
-			} else {
-				atoms = append(atoms, globAtom{kind: atomClass, negated: neg, ranges: ranges})
-				i = j
 			}
 		default:
 			atoms = append(atoms, globAtom{kind: atomLiteral, ch: p[i]})
@@ -90,7 +52,57 @@ func parseGlobAtoms(pattern string) []globAtom {
 	return atoms
 }
 
+// parseGlobClass parses the character class at p[i] == '['. end is the index of
+// the closing ']'.
+func parseGlobClass(p []rune, i int) (atom globAtom, end int, ok bool) {
+	// Parse character class up to matching ']'.
+	j := i + 1
+	neg := false
+	if j < len(p) && (p[j] == '!' || p[j] == '^') {
+		neg = true
+		j++
+	}
+	var ranges [][2]rune
+	closed := false
+	first := true
+	for j < len(p) {
+		if p[j] == ']' && !first {
+			closed = true
+			break
+		}
+		first = false
+		lo := p[j]
+		if lo == '\\' && j+1 < len(p) {
+			j++
+			lo = p[j]
+		}
+		if j+2 < len(p) && p[j+1] == '-' && p[j+2] != ']' {
+			hi := p[j+2]
+			j += 2
+			if hi == '\\' && j+1 < len(p) {
+				j++
+				hi = p[j]
+			}
+			if lo <= hi {
+				ranges = append(ranges, [2]rune{lo, hi})
+			} else {
+				ranges = append(ranges, [2]rune{hi, lo})
+			}
+		} else {
+			ranges = append(ranges, [2]rune{lo, lo})
+		}
+		j++
+	}
+	if !closed {
+		return globAtom{}, 0, false
+	}
+	return globAtom{kind: atomClass, negated: neg, ranges: ranges}, j, true
+}
+
 func matchGlobAtom(a globAtom, r rune) bool {
+	if r < 0 { // sepRune, tildeRune: not a character
+		return a.kind == atomLiteral && a.ch == r
+	}
 	switch a.kind {
 	case atomAny:
 		return true
@@ -136,9 +148,10 @@ func globAtomNonEmpty(a globAtom) bool {
 //   - Matching is case-sensitive and runs in guaranteed O(|pattern| * |text|) time
 //     with zero exponential backtracking.
 func MatchGlob(pattern, text string) bool {
-	atoms := parseGlobAtoms(pattern)
-	t := []rune(text)
+	return matchGlobAtoms(parseGlobAtoms(pattern), []rune(text))
+}
 
+func matchGlobAtoms(atoms []globAtom, t []rune) bool {
 	// Standard greedy-star backtracking with remembered last star position:
 	// guaranteed O(|atoms| * |t|) worst-case, O(|atoms| + |t|) typical.
 	ai, ti := 0, 0

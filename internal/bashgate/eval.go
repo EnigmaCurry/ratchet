@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -135,6 +136,11 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			canAlwaysAllow := false
 			if !anyDynamicCmd {
 				suggested = ProposeAllowPattern(triggerCmds[0])
+				for _, c := range triggerCmds[1:] {
+					if ProposeAllowPattern(c) != suggested {
+						suggested = "" // one rule would not be enough
+					}
+				}
 				canAlwaysAllow = suggested != ""
 			}
 			return Decision{
@@ -233,7 +239,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	// rules additionally match GNU long-option prefix abbreviations (Ruling C).
 	for idx, rule := range rules {
 		if rule.Action == model.BashApprovalActionAllow {
-			if staticCommandMatchesAllowRule(cmd, rule.Pattern) {
+			if !IsLegacyAlwaysAllowRule(rule) && allowRuleMatches(cmd, rule.Pattern) {
 				return CommandEvaluation{
 					Command:            cmd,
 					Action:             ActionAllow,
@@ -268,21 +274,6 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 		MatchedRuleIndex: -1,
 		Reason:           "No allow rule matched on non-human wake.",
 	}
-}
-
-func staticCommandMatchesAllowRule(cmd SimpleCommand, pattern string) bool {
-	if MatchGlob(pattern, cmd.Raw) {
-		return true
-	}
-	if cmd.Basename != "" && cmd.Basename != cmd.Raw && MatchGlob(pattern, cmd.Basename) {
-		return true
-	}
-	for _, form := range cmd.CanonicalForms {
-		if form != "" && MatchGlob(pattern, form) {
-			return true
-		}
-	}
-	return false
 }
 
 func staticCommandMatchesAskRule(cmd SimpleCommand, pattern string) bool {
@@ -414,6 +405,14 @@ type astExtractor struct {
 	// redirection. Command substitutions there read the same input, as in
 	// `{ X=$(python3 /dev/stdin); } <<< CODE`.
 	stdinFed bool
+
+	shape         commandShape // of the statement being read
+	openCtx       int          // > 0 inside a redirected compound command or a loop over unknown words
+	redir         redirForm    // set by checkRedirect
+	redirOpen     bool
+	loopItemsOpen bool // set by checkWordIter
+
+	bareVars bool // the script sets variables in statements of their own
 }
 
 func (p *astExtractor) noteLeadingGlob(reason string) {
@@ -464,6 +463,12 @@ func (p *astExtractor) extract(file *syntax.File) {
 	p.walkNode(file, false)
 	if p.opaque {
 		return
+	}
+	if p.bareVars {
+		// `X=1; cmd` changes the environment of cmd when X is already exported.
+		for i := range p.commands {
+			p.commands[i].shape.open = true
+		}
 	}
 	// An operand glob that starts with a wildcard is readable only when every
 	// other command is a static `cd` and nothing is redirected to or from a file.
@@ -523,11 +528,16 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 		outerFed := p.stdinFed
 		defer func() { p.stdinFed = outerFed }()
 		p.stdinFed = p.stdinFed || hasPipeOrStdin
+		outerShape, outerCtx := p.shape, p.openCtx
+		defer func() { p.shape, p.openCtx = outerShape, outerCtx }()
+		var redirs commandShape
 		for _, rd := range n.Redirs {
 			isStdin, dynHdoc := p.checkRedirect(rd)
 			if p.opaque {
 				return
 			}
+			redirs.redirs = append(redirs.redirs, p.redir)
+			redirs.open = redirs.open || p.redirOpen
 			if isStdin {
 				stmtPipeOrStdin = true
 				p.stdinFed = true // later redirections expand after this one applies
@@ -549,6 +559,10 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 			p.totalCmds++
 			p.nonStaticCdCmds++
 		}
+		if _, simple := n.Cmd.(*syntax.CallExpr); !simple && len(n.Redirs) > 0 {
+			p.openCtx++
+		}
+		p.shape = redirs
 		p.walkCommand(n.Cmd, stmtPipeOrStdin, stmtDynHdoc)
 
 	case *syntax.BinaryCmd, *syntax.CallExpr, *syntax.DeclClause,
@@ -693,7 +707,12 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 			return
 		}
 		p.loopDepth++
+		outerCtx := p.openCtx
+		if p.loopItemsOpen {
+			p.openCtx++
+		}
 		p.walkStmts(n.Do, hasPipeOrStdin)
+		p.openCtx = outerCtx
 		p.loopDepth--
 
 	case *syntax.CaseClause:
@@ -702,9 +721,13 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 			return
 		}
 		if n.Word != nil {
-			p.extractWord(n.Word, wordPosArg)
+			subject := p.extractWord(n.Word, wordPosArg)
 			if p.opaque {
 				return
+			}
+			if subject.dynamic {
+				p.openCtx++
+				defer func() { p.openCtx-- }()
 			}
 		}
 		for _, item := range n.Items {
@@ -753,12 +776,15 @@ func (p *astExtractor) checkWordIter(loop *syntax.WordIter) {
 		p.failOpaque(fmt.Sprintf("loop variable %s modifies an execution-affecting environment variable", loop.Name.Value))
 		return
 	}
+	open := false
 	for _, item := range loop.Items {
-		p.extractWord(item, wordPosArg)
+		w := p.extractWord(item, wordPosArg)
 		if p.opaque {
 			return
 		}
+		open = open || w.dynamic
 	}
+	p.loopItemsOpen = open || len(loop.Items) == 0
 }
 
 func (p *astExtractor) checkCaseItem(item *syntax.CaseItem, hasPipeOrStdin bool) {
@@ -798,6 +824,15 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 	case syntax.RdrOut, syntax.AppOut, syntax.RdrAll, syntax.AppAll, syntax.RdrIn:
 		p.hasFileRedirect = true
 	}
+	fd := ""
+	if rd.N != nil {
+		fd = rd.N.Value
+	}
+	p.redir, p.redirOpen = redirForm{}, true // here-documents and here-strings cannot be written in a rule
+	record := func(w parsedWord) {
+		p.redir = redirForm{redirOpText(fd, rd.Op.String()), quoteRuleWord(w.text, w.tilde)}
+		p.redirOpen = w.dynamic || w.hasUnquotedGlob
+	}
 
 	switch rd.Op {
 	case syntax.RdrOut, syntax.AppOut, syntax.RdrAll, syntax.AppAll:
@@ -814,6 +849,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 			p.failOpaque(fmt.Sprintf("redirects output to sensitive control file %q", w.text))
 			return false, false
 		}
+		record(w)
 		return false, false
 
 	case syntax.RdrIn:
@@ -821,7 +857,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 			p.failOpaque("input redirection is missing its source path")
 			return true, false
 		}
-		p.extractWord(rd.Word, wordPosArg)
+		record(p.extractWord(rd.Word, wordPosArg))
 		return true, false
 
 	case syntax.DplOut, syntax.DplIn:
@@ -837,6 +873,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 			p.failOpaque(fmt.Sprintf("file descriptor redirection target %q must be a digit or '-'", w.text))
 			return rd.Op == syntax.DplIn, false
 		}
+		record(w)
 		return rd.Op == syntax.DplIn, false
 
 	case syntax.Hdoc, syntax.DashHdoc:
@@ -1002,7 +1039,9 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 	}
 	p.totalCmds++
 	p.nonStaticCdCmds++
-	p.commands = append(p.commands, buildSimpleCommand(words, false))
+	sc := buildSimpleCommand(words, false)
+	sc.shape = commandShape{redirs: p.shape.redirs, open: p.shape.open || p.openCtx > 0 || len(p.shape.redirs) > 0}
+	p.commands = append(p.commands, sc)
 }
 
 func concatAssignWord(varName string, val parsedWord) parsedWord {
@@ -1021,13 +1060,20 @@ func concatAssignWord(varName string, val parsedWord) parsedWord {
 }
 
 func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr, hasPipeOrStdin, hasDynHdoc bool) {
+	shape := p.shape
+	shape.open = shape.open || p.openCtx > 0
 	for _, a := range ce.Assigns {
-		p.checkAssign(a, false)
+		w, _ := p.checkAssign(a, false)
 		if p.opaque {
 			return
 		}
+		name, value, _ := strings.Cut(w.text, "=")
+		shape.assigns = append(shape.assigns, name+"="+quoteRuleWord(value, false))
+		// bash also replaces ~ inside the value of an assignment.
+		shape.open = shape.open || w.dynamic || strings.Contains(value, "~")
 	}
 	if len(ce.Args) == 0 {
+		p.bareVars = p.bareVars || len(ce.Assigns) > 0
 		return
 	}
 
@@ -1052,8 +1098,11 @@ func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr, hasPipeOrStdin, hasDyn
 		words = append(words, w)
 	}
 
+	p.shape = shape
 	p.inspectCommand(words, hasPipeOrStdin, hasDynHdoc)
 }
+
+var assignLikeTilde = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=(?:[^~]*:)?~`)
 
 // extractWord converts a *syntax.Word into a parsedWord under Safe Subset (c)
 // and recursively evaluates nested $(...) command substitutions.
@@ -1140,6 +1189,17 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			if pos == wordPosCmd && len(w.Parts) == 1 && raw == "[" {
 				appendLit("[")
 				continue
+			}
+			if idx == 0 && pos == wordPosArg {
+				if m := assignLikeTilde.FindString(raw); m != "" {
+					m = m[:len(m)-1]
+					// bash replaces the ~ in `cmd DIR=~/x`, but not in `cmd 'DIR=~/x'`.
+					appendLit(m)
+					dynamic = true
+					textB.WriteString(raw[len(m):])
+					atoms = append(atoms, TmplAtom{Kind: TmplStar})
+					continue
+				}
 			}
 			sawGlob := p.appendUnquotedLit(raw, pos, &textB, &atoms)
 			if p.opaque {
