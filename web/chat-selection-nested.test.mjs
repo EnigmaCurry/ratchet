@@ -642,10 +642,11 @@ test("HTML entities (named, decimal, hex, astral surrogate pair, invalid, delimi
   h.expectRestore(decHex, "See *italic **a &#8212; b &#X2013; c", "See italic a \u2014 b \u2013 c");
   h.expectRestore(decHex, "&#X2013; c &nbsp; d** more* end.", "\u2013 c d more end.");
 
-  // Invalid / unknown entities stay literal; zero / out-of-range decode to U+FFFD like browser DOM
-  const invalid = "See *italic **keep &bogusentity; and &#; and &#x110000; and &#0;** more* end.";
-  h.expectRestore(invalid, "See *italic **keep &bogusentity; and &#;", "See italic keep &bogusentity; and &#;");
-  h.expectRestore(invalid, "&#x110000; and &#0;** more* end.", "\uFFFD and \uFFFD more end.");
+  // Invalid / unknown entities stay literal; zero / out-of-range within CommonMark digit limits decode to U+FFFD;
+  // CommonMark leaves >7 decimal digits and >6 hex digits literal.
+  const invalid = "See *italic **keep &bogusentity; and &#; and &#99999999999; and &#x1234567; and &#1114112; and &#x110000; and &#0;** more* end.";
+  h.expectRestore(invalid, "See *italic **keep &bogusentity; and &#; and &#99999999999; and &#x1234567;", "See italic keep &bogusentity; and &#; and &#99999999999; and &#x1234567;");
+  h.expectRestore(invalid, "&#1114112; and &#x110000; and &#0;** more* end.", "\uFFFD and \uFFFD and \uFFFD more end.");
 
   // Entities immediately adjacent to opening and closing delimiters
   const adj = "See *italic **&mdash;bold&copy;** more* end.";

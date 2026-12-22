@@ -10272,7 +10272,7 @@ function decodeSingleSelectionEntity(token) {
   }
   if (!usedDomDecoder) {
     // Non-DOM / mock fallback: handle numeric references and the basic 5 entities.
-    const numMatch = token.match(/^&#(?:(\d+)|[xX]([0-9a-fA-F]+));$/);
+    const numMatch = token.match(/^&#(?:(\d{1,7})|[xX]([0-9a-fA-F]{1,6}));$/);
     if (numMatch) {
       const cp = numMatch[1] ? parseInt(numMatch[1], 10) : parseInt(numMatch[2], 16);
       if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
@@ -10293,7 +10293,7 @@ function decodeSingleSelectionEntity(token) {
 function decodeSelectionEntities(str) {
   const s = String(str ?? "");
   if (!s.includes("&")) return s;
-  return s.replace(/&(?:#\d+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, decodeSingleSelectionEntity);
+  return s.replace(/&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]*);/g, decodeSingleSelectionEntity);
 }
 
 function extractInlineSliceFromTokens(tokens, baseOff, src, selStart, selEnd, out) {
