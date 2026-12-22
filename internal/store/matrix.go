@@ -27,7 +27,7 @@ func (s *SQLiteStore) GetMatrixLink(ctx context.Context, userID string) (model.M
 // MatrixIDLinkedTo returns the user a Matrix account is linked to, or "".
 func (s *SQLiteStore) MatrixIDLinkedTo(ctx context.Context, mxid string) (string, error) {
 	var user string
-	err := s.db.QueryRowContext(ctx, `SELECT user_id FROM matrix_links WHERE mxid = ?`, mxid).Scan(&user)
+	err := s.db.QueryRowContext(ctx, `SELECT user_id FROM matrix_links WHERE LOWER(mxid) = LOWER(?)`, mxid).Scan(&user)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}

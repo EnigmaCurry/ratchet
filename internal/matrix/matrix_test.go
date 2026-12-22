@@ -44,18 +44,65 @@ func TestRegistrationYAML(t *testing.T) {
 	if !strings.Contains(string(raw), "rate_limited: false") || !strings.Contains(string(raw), "rooms: []") {
 		t.Fatalf("missing explicit fields:\n%s", raw)
 	}
-	users := regexp.MustCompile("^" + reg.Namespaces.Users[0].Regex + "$")
+	userRaw := reg.Namespaces.Users[0].Regex
+	aliasRaw := reg.Namespaces.Aliases[0].Regex
+	if !strings.HasPrefix(userRaw, "^") || !strings.HasSuffix(userRaw, "$") {
+		t.Fatalf("users regex must be anchored with ^ and $: %q", userRaw)
+	}
+	if !strings.HasPrefix(aliasRaw, "^") || !strings.HasSuffix(aliasRaw, "$") {
+		t.Fatalf("aliases regex must be anchored with ^ and $: %q", aliasRaw)
+	}
+	// Compile emitted regexes directly (without adding anchors in the test).
+	users := regexp.MustCompile(userRaw)
 	for id, want := range map[string]bool{
-		"@ratchet_" + testBotID + ":example.com":   true,
-		"@ratchet_" + testBotID + ":exampleXcom":   false,
-		"@ratchet:example.com":                     false,
-		"@ratchet_a:example.com":                   false, // another instance's bridge bot
-		"@ratchet_a_" + testBotID + ":example.com": false, // another instance's ghost
-		"@ryan:example.com":                        false,
+		"@ratchet_" + testBotID + ":example.com":                     true,
+		"@ratchet_" + testBotID + ":exampleXcom":                     false,
+		"@ratchet_" + testBotID + ":example.com.evil.org":            false,
+		"@ratchet_" + testBotID + ":example.com:8448":                false,
+		"@alice_@ratchet_" + testBotID + ":example.com":              false,
+		"@ratchet_" + strings.Repeat("-", 36) + ":example.com":       false,
+		"@ratchet:example.com":                                       false,
+		"@ratchet_a:example.com":                                     false, // another instance's bridge bot
+		"@ratchet_a_" + testBotID + ":example.com":                   false, // another instance's ghost
+		"@ryan:example.com":                                          false,
 	} {
 		if got := users.MatchString(id); got != want {
-			t.Errorf("users namespace matches %q = %v, want %v", id, got, want)
+			t.Errorf("users namespace matches %q = %v, want %v (regex=%q)", id, got, want, userRaw)
 		}
+	}
+	aliases := regexp.MustCompile(aliasRaw)
+	for id, want := range map[string]bool{
+		"#ratchet_bot_" + testBotID + ":example.com":                 true,
+		"#ratchet_pod_" + testBotID + ":example.com":                 true,
+		"#ratchet_bot_" + testBotID + ":example.com.evil.org":        false,
+		"#x_#ratchet_bot_" + testBotID + ":example.com":              false,
+		"#ratchet_bot_" + testBotID + ":exampleXcom":                 false,
+		"#ratchet_other_" + testBotID + ":example.com":               false,
+	} {
+		if got := aliases.MatchString(id); got != want {
+			t.Errorf("aliases namespace matches %q = %v, want %v (regex=%q)", id, got, want, aliasRaw)
+		}
+	}
+
+	// Verify prefix and server name with regex metacharacters are properly escaped.
+	cfg2 := testConfig()
+	cfg2.MatrixPrefix = "my.bot-1"
+	cfg2.MatrixServerName = "chat.example.com:8448"
+	raw2, err := RegistrationYAML(cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg2 registration
+	if err := yaml.Unmarshal(raw2, &reg2); err != nil {
+		t.Fatal(err)
+	}
+	users2 := regexp.MustCompile(reg2.Namespaces.Users[0].Regex)
+	if !users2.MatchString("@my.bot-1_" + testBotID + ":chat.example.com:8448") {
+		t.Errorf("escaped regex did not match valid ghost: %q", reg2.Namespaces.Users[0].Regex)
+	}
+	if users2.MatchString("@myXbot-1_" + testBotID + ":chat.example.com:8448") ||
+		users2.MatchString("@my.bot-1_" + testBotID + ":chatXexample.com:8448") {
+		t.Errorf("escaped regex failed to escape dots: %q", reg2.Namespaces.Users[0].Regex)
 	}
 }
 

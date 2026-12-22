@@ -127,13 +127,18 @@ func TestMatrixManagementAPI(t *testing.T) {
 				t.Errorf("%s %s = %d %s; want %d with %q", c.method, c.path, code, body, c.code, c.want)
 			}
 		}
-		// Every request counts, so nobody can be flooded with codes.
+		// Every request counts, including case variants of the same MXID, so
+		// nobody can be flooded with codes or bypass limits via capitalization.
 		last := 0
-		for i := 0; i < 6; i++ {
-			last, _ = call("POST", "/api/account/matrix/link", `{"mxid":"@victim:example.com"}`)
+		variants := []string{
+			`@victim:example.com`, `@Victim:example.com`, `@VICTIM:example.com`,
+			`@viCTim:example.com`, `@victim:Example.com`, `@VICTIM:EXAMPLE.COM`,
+		}
+		for _, v := range variants {
+			last, _ = call("POST", "/api/account/matrix/link", `{"mxid":"`+v+`"}`)
 		}
 		if last != http.StatusTooManyRequests {
-			t.Errorf("sixth link request = %d", last)
+			t.Errorf("sixth link request across case variants = %d, want 429", last)
 		}
 	}
 }

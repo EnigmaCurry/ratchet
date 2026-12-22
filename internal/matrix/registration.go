@@ -7,9 +7,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// idPattern matches a bot or Pod ID (a lowercase UUID). Its fixed length keeps
+// idPattern matches a bot or Pod ID (a lowercase UUID). Its fixed format keeps
 // one instance's namespace from matching another's bridge bot or ghosts.
-const idPattern = `[0-9a-f-]{36}`
+const idPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
 
 type registration struct {
 	ID              string     `yaml:"id"`
@@ -44,8 +44,8 @@ func RegistrationYAML(cfg config.Config) ([]byte, error) {
 		HSToken:         cfg.MatrixHSToken,
 		SenderLocalpart: cfg.MatrixPrefix,
 		Namespaces: namespaces{
-			Users:   []namespace{{Exclusive: true, Regex: "@" + p + "_" + idPattern + ":" + server}},
-			Aliases: []namespace{{Exclusive: true, Regex: "#" + p + "_(pod|bot)_" + idPattern + ":" + server}},
+			Users:   []namespace{{Exclusive: true, Regex: "^@" + p + "_" + idPattern + ":" + server + "$"}},
+			Aliases: []namespace{{Exclusive: true, Regex: "^#" + p + "_(pod|bot)_" + idPattern + ":" + server + "$"}},
 			Rooms:   []namespace{},
 		},
 	})

@@ -102,15 +102,12 @@ func (s *Server) handleStartMatrixLink(w http.ResponseWriter, r *http.Request) {
 		s.writeMatrixError(w, err)
 		return
 	}
-	// Limited per user and per target, so nobody can be flooded with codes.
-	for _, key := range []string{"user:" + u.ID, "mxid:" + mxid} {
-		if !s.matrixRateLimit.allowed(key) {
-			writeError(w, http.StatusTooManyRequests, "too many link requests; try again later")
-			return
-		}
+	// Limited per user and per canonical target MXID, so nobody can be flooded
+	// with codes or bypass the limit with case variants.
+	if !s.matrixRateLimit.allowAndRecord("user:"+u.ID, "mxid:"+mxid) {
+		writeError(w, http.StatusTooManyRequests, "too many link requests; try again later")
+		return
 	}
-	s.matrixRateLimit.record("user:" + u.ID)
-	s.matrixRateLimit.record("mxid:" + mxid)
 	if err := s.deps.Matrix.StartLink(r.Context(), u.ID, mxid); err != nil {
 		s.writeMatrixError(w, err)
 		return

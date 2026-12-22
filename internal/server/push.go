@@ -54,6 +54,38 @@ func (l *ipRateLimiter) record(key string) {
 	l.mu.Unlock()
 }
 
+// allowAndRecord atomically checks all keys against the limit, prunes expired
+// timestamps (dropping empty entries to bound map growth), and records the
+// attempt against every key if all are under the limit.
+func (l *ipRateLimiter) allowAndRecord(keys ...string) bool {
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keptByKey := make(map[string][]time.Time, len(keys))
+	for _, key := range keys {
+		var kept []time.Time
+		for _, t := range l.windows[key] {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.windows, key)
+		} else {
+			l.windows[key] = kept
+		}
+		if len(kept) >= l.limit {
+			return false
+		}
+		keptByKey[key] = kept
+	}
+	for _, key := range keys {
+		l.windows[key] = append(keptByKey[key], now)
+	}
+	return true
+}
+
 // clientIP derives the remote client IP from reverse-proxy headers, falling
 // back to the connection's remote address. Moved to hardening.go as a method
 // that only trusts forwarding headers in proxy mode; see (*Server).clientIP.

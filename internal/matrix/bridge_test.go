@@ -771,13 +771,31 @@ func TestHomeserverThatForcesEncryption(t *testing.T) {
 func TestLinking(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	for _, bad := range []string{"", "me", "me:example.com", "@me:other.example", "@ratchet:example.com", "@ratchet_x:example.com", "@a b:example.com"} {
-		if _, err := e.b.ParseMXID(bad); err == nil {
-			t.Errorf("ParseMXID(%q) accepted", bad)
+	for _, bad := range []string{
+		"", "me", "me:example.com", "@me:other.example",
+		"@ratchet:example.com", "@ratchet_x:example.com",
+		"@Ratchet:example.com", "@RATCHET_bot:example.com", "@rAtChEt_123:example.com",
+		"@a b:example.com", "@a!b:example.com", "@a$b:example.com", "@a*b:example.com",
+		"@" + strings.Repeat("a", 250) + ":example.com",
+	} {
+		if got, err := e.b.ParseMXID(bad); err == nil {
+			t.Errorf("ParseMXID(%q) accepted as %q", bad, got)
 		}
 	}
 	if id, err := e.b.ParseMXID(" @me:Example.com "); err != nil || id != me {
 		t.Fatalf("ParseMXID = %q, %v", id, err)
+	}
+	// Localpart case variants must canonicalize to the same lowercase MXID.
+	a, err := e.b.ParseMXID("@Alice:example.com")
+	if err != nil {
+		t.Fatalf("ParseMXID(@Alice): %v", err)
+	}
+	b, err := e.b.ParseMXID("@alice:example.com")
+	if err != nil {
+		t.Fatalf("ParseMXID(@alice): %v", err)
+	}
+	if a != "@alice:example.com" || a != b {
+		t.Fatalf("case variants did not canonicalize identically: %q vs %q", a, b)
 	}
 	if err := e.b.SetPodEnabled(ctx, e.pod, true); err == nil {
 		t.Fatal("a Pod needs a linked account")

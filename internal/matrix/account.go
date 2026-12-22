@@ -77,22 +77,40 @@ func (b *Bridge) AccountStatus(ctx context.Context, userID string) (AccountStatu
 	return st, nil
 }
 
-var mxidLocalpartRe = regexp.MustCompile(`^[\x21-\x39\x3b-\x7e]{1,200}$`)
+// mxidLocalpartRe enforces the modern Matrix user-ID localpart character set
+// (a-z, 0-9, ., _, =, -, /, +). Total MXID length is capped at 255 bytes per
+// the Matrix specification.
+var mxidLocalpartRe = regexp.MustCompile(`^[a-z0-9._=/+-]+$`)
 
-// ParseMXID validates a Matrix account that may be linked: a person's, on the
-// configured homeserver.
+const maxMXIDLen = 255
+
+// ParseMXID validates and canonicalizes a Matrix account that may be linked: a
+// person's, on the configured homeserver. Localparts are canonicalized to
+// lowercase so uniqueness, rate limits, and bridge-namespace reservation are
+// consistent across case variants.
 func (b *Bridge) ParseMXID(raw string) (string, error) {
-	local, server, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(raw), "@"), ":")
-	if !ok || !strings.HasPrefix(strings.TrimSpace(raw), "@") || !mxidLocalpartRe.MatchString(local) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "@") {
 		return "", refuse(http.StatusBadRequest, "Enter a full Matrix ID, such as @you:"+b.cfg.MatrixServerName)
 	}
-	if !strings.EqualFold(server, b.cfg.MatrixServerName) {
+	localRaw, server, ok := strings.Cut(trimmed[1:], ":")
+	local := strings.ToLower(localRaw)
+	if !ok || !mxidLocalpartRe.MatchString(local) {
+		return "", refuse(http.StatusBadRequest, "Enter a full Matrix ID, such as @you:"+b.cfg.MatrixServerName)
+	}
+	serverName := strings.ToLower(b.cfg.MatrixServerName)
+	if !strings.EqualFold(server, serverName) {
 		return "", refuse(http.StatusBadRequest, "Only accounts on "+b.cfg.MatrixServerName+" can be linked")
 	}
-	if local == b.cfg.MatrixPrefix || strings.HasPrefix(local, b.cfg.MatrixPrefix+"_") {
+	canonical := "@" + local + ":" + serverName
+	if len(canonical) > maxMXIDLen {
+		return "", refuse(http.StatusBadRequest, "Matrix ID is too long")
+	}
+	prefix := strings.ToLower(b.cfg.MatrixPrefix)
+	if local == prefix || strings.HasPrefix(local, prefix+"_") {
 		return "", refuse(http.StatusBadRequest, "That account belongs to the bridge")
 	}
-	return "@" + local + ":" + b.cfg.MatrixServerName, nil
+	return canonical, nil
 }
 
 // StartLink sends a one-time code to a Matrix account that userID says is
