@@ -14,12 +14,37 @@ import (
 )
 
 // removeRealPod removes what a real-Podman test's Pod left: its container,
-// firewall sidecar, network and volume.
+// firewall sidecar, network and volume. Each podman call is time-bounded so
+// cleanup cannot hang indefinitely.
 func removeRealPod(pod model.Pod) {
-	_ = exec.Command("podman", "rm", "-f", "-t", "0", PodContainerName(pod)).Run()
-	_ = exec.Command("podman", "rm", "-f", "-t", "0", PodFirewallContainerName(pod)).Run()
-	_ = exec.Command("podman", "network", "rm", "-f", PodNetworkName(pod)).Run()
-	_ = exec.Command("podman", "volume", "rm", "-f", PodVolumeName(pod)).Run()
+	run := func(args ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "podman", args...).Run()
+	}
+	run("rm", "-f", "-t", "0", PodContainerName(pod))
+	run("rm", "-f", "-t", "0", PodFirewallContainerName(pod))
+	run("network", "rm", "-f", PodNetworkName(pod))
+	run("volume", "rm", "-f", PodVolumeName(pod))
+}
+
+// testDeadlineContext returns a context bounded by maxDur and, when go test
+// set a -timeout deadline, at least cleanupMargin before that deadline so
+// t.Cleanup (container removal and podman service teardown) always executes
+// before go test aborts the test binary.
+func testDeadlineContext(t *testing.T, maxDur, cleanupMargin time.Duration) (context.Context, context.CancelFunc) {
+	t.Helper()
+	dur := maxDur
+	if dl, ok := t.Deadline(); ok {
+		rem := time.Until(dl) - cleanupMargin
+		if rem <= 0 {
+			t.Fatalf("insufficient time remaining before test deadline (%s) for %s cleanup margin", time.Until(dl).Round(time.Millisecond), cleanupMargin)
+		}
+		if rem < dur {
+			dur = rem
+		}
+	}
+	return context.WithTimeout(context.Background(), dur)
 }
 
 // TestProcFilesTamperedOnPodmanReal (backlog #111): a bot swaps a running

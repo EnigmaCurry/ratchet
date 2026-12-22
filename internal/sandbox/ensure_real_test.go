@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,11 +81,18 @@ func startTestPodmanServiceConf(t *testing.T, extraConf string) string {
 		t.Skipf("podman system service: %v", err)
 	}
 	t.Cleanup(func() { stopCmdGracefully(svc, 5*time.Second) })
-	for i := 0; i < 100; i++ {
-		if _, err := os.Stat(sock); err == nil {
+	readyDeadline := time.Now().Add(30 * time.Second)
+	ready := false
+	for time.Now().Before(readyDeadline) {
+		if c, derr := net.DialTimeout("unix", sock, time.Second); derr == nil {
+			_ = c.Close()
+			ready = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("podman system service socket %s not ready after 30s", sock)
 	}
 	return sock
 }

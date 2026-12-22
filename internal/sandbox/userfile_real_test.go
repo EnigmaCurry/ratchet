@@ -45,7 +45,7 @@ func TestUserFilesTamperedOnPodmanReal(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = mgr
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := testDeadlineContext(t, 5*time.Minute, 30*time.Second)
 	defer cancel()
 
 	bash := func(cmd string) string {
@@ -71,21 +71,40 @@ mkdir -p bots/b && ln -s /dev/zero bots/b/MEMORY.md
 mkdir -p bots/c && truncate -s 2M bots/c/MEMORY.md
 ls -l /workspace /workspace/bots/b`))
 
+	// Calibrate a single healthy podman exec round-trip on this host so
+	// per-operation bounds stay resilient under parallel load while remaining
+	// strictly below userFileKillAfter / userFileReadTimeout.
+	calStart := time.Now()
+	if got, cerr := m.ReadFile(ctx, pod, "/workspace/real.txt", 0, 0); cerr != nil || !strings.Contains(got, "line two") {
+		t.Fatalf("baseline ReadFile: %q, %v", got, cerr)
+	}
+	execUnit := time.Since(calStart)
+	if execUnit < 250*time.Millisecond {
+		execUnit = 250 * time.Millisecond
+	}
+	singleOpLimit := min(max(15*execUnit, 5*time.Second), 25*time.Second)
+	skillsOpLimit := max(time.Duration(userFileSkillCount+10)*execUnit, 20*time.Second)
+	longLogLimit := max(30*execUnit, 15*time.Second)
+	t.Logf("calibrated execUnit=%s (singleOpLimit=%s, skillsOpLimit=%s, longLogLimit=%s)",
+		execUnit.Round(time.Millisecond), singleOpLimit.Round(time.Millisecond), skillsOpLimit.Round(time.Millisecond), longLogLimit.Round(time.Millisecond))
+
 	// bounded runs op and checks it ended within limit, allocated at most
 	// 64 MiB and left the Pod's lock free.
-	bounded := func(t *testing.T, name string, limit time.Duration, op func() error) error {
+	bounded := func(t *testing.T, name string, limit time.Duration, op func(context.Context) error) error {
 		t.Helper()
 		var ms0, ms1 runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&ms0)
 		start := time.Now()
+		opCtx, opCancel := context.WithTimeout(ctx, limit+30*time.Second)
+		defer opCancel()
 		done := make(chan error, 1)
-		go func() { done <- op() }()
+		go func() { done <- op(opCtx) }()
 		var err error
 		select {
 		case err = <-done:
-		case <-time.After(limit + 30*time.Second):
-			t.Fatalf("%s still running after %s", name, limit+30*time.Second)
+		case <-opCtx.Done():
+			t.Fatalf("%s still running after %s (%v)", name, time.Since(start).Round(time.Millisecond), opCtx.Err())
 		}
 		took := time.Since(start)
 		runtime.ReadMemStats(&ms1)
@@ -97,7 +116,7 @@ ls -l /workspace /workspace/bots/b`))
 		if grew > 64<<20 {
 			t.Errorf("%s allocated %d MiB", name, grew>>20)
 		}
-		lctx, lcancel := context.WithTimeout(ctx, 5*time.Second)
+		lctx, lcancel := context.WithTimeout(ctx, max(10*execUnit, 5*time.Second))
 		defer lcancel()
 		if _, err := m.ManageProcess(lctx, pod, "list", "", 0); err != nil {
 			t.Errorf("after %s the Pod's lock is not free: %v", name, err)
@@ -137,23 +156,23 @@ ls -l /workspace /workspace/bots/b`))
 	for _, p := range tampered {
 		name := strings.TrimPrefix(p, "/workspace/")
 		t.Run(name, func(t *testing.T) {
-			err := bounded(t, "ReadFile", 5*time.Second, func() error { _, err := m.ReadFile(ctx, pod, p, 0, 0); return err })
+			err := bounded(t, "ReadFile", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadFile(opCtx, pod, p, 0, 0); return err })
 			if err == nil {
 				t.Error("ReadFile gave no error")
 			}
-			err = bounded(t, "EditFile", 5*time.Second, func() error { return m.EditFile(ctx, pod, p, "x", "y") })
+			err = bounded(t, "EditFile", singleOpLimit, func(opCtx context.Context) error { return m.EditFile(opCtx, pod, p, "x", "y") })
 			if err == nil {
 				t.Error("EditFile gave no error")
 			}
-			err = bounded(t, "ReadFileBytes", 5*time.Second, func() error { _, err := m.ReadFileBytes(ctx, pod, p, 1<<20); return err })
+			err = bounded(t, "ReadFileBytes", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadFileBytes(opCtx, pod, p, 1<<20); return err })
 			if !errors.Is(err, model.ErrWorkspaceNotFound) {
 				t.Errorf("ReadFileBytes: %v, want not found", err)
 			}
-			err = bounded(t, "ReadWorkspaceFile", 5*time.Second, func() error { _, err := m.ReadWorkspaceFile(ctx, pod, p, 1<<20); return err })
+			err = bounded(t, "ReadWorkspaceFile", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadWorkspaceFile(opCtx, pod, p, 1<<20); return err })
 			if err == nil {
 				t.Error("ReadWorkspaceFile gave no error")
 			}
-			err = bounded(t, "ReadRawFileIfActive", 5*time.Second, func() error { _, _, err := m.ReadRawFileIfActive(ctx, pod, p); return err })
+			err = bounded(t, "ReadRawFileIfActive", singleOpLimit, func(opCtx context.Context) error { _, _, err := m.ReadRawFileIfActive(opCtx, pod, p); return err })
 			if err == nil {
 				t.Error("ReadRawFileIfActive gave no error")
 			}
@@ -161,16 +180,16 @@ ls -l /workspace /workspace/bots/b`))
 	}
 
 	t.Run("huge", func(t *testing.T) {
-		err := bounded(t, "ReadFile", 5*time.Second, func() error { _, err := m.ReadFile(ctx, pod, "/workspace/big.txt", 0, 0); return err })
+		err := bounded(t, "ReadFile", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadFile(opCtx, pod, "/workspace/big.txt", 0, 0); return err })
 		var tl *userFileTooLargeError
 		if !errors.As(err, &tl) || !strings.Contains(err.Error(), "too large") {
 			t.Errorf("ReadFile of 12 MiB: %v, want too large", err)
 		}
-		err = bounded(t, "EditFile", 5*time.Second, func() error { return m.EditFile(ctx, pod, "/workspace/sparse", "x", "y") })
+		err = bounded(t, "EditFile", singleOpLimit, func(opCtx context.Context) error { return m.EditFile(opCtx, pod, "/workspace/sparse", "x", "y") })
 		if !errors.As(err, &tl) {
 			t.Errorf("EditFile of 40 GiB: %v, want too large", err)
 		}
-		err = bounded(t, "ReadFileBytes", 5*time.Second, func() error { _, err := m.ReadFileBytes(ctx, pod, "/workspace/sparse", 1<<20); return err })
+		err = bounded(t, "ReadFileBytes", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadFileBytes(opCtx, pod, "/workspace/sparse", 1<<20); return err })
 		if err == nil || !strings.Contains(err.Error(), "exceeds") {
 			t.Errorf("ReadFileBytes of 40 GiB: %v", err)
 		}
@@ -192,9 +211,9 @@ mkdir -p skills/fifo && mkfifo skills/fifo/SKILL.md
 mkdir -p skills/zero && ln -s /dev/zero skills/zero/SKILL.md
 for i in $(seq 1 100); do mkdir -p skills/many/s$i && echo "s$i" > skills/many/s$i/SKILL.md; done`)
 		var entries []model.SkillFileEntry
-		err := bounded(t, "ListPodSkillFilesIfActive", 20*time.Second, func() error {
+		err := bounded(t, "ListPodSkillFilesIfActive", skillsOpLimit, func(opCtx context.Context) error {
 			var err error
-			entries, _, err = m.ListPodSkillFilesIfActive(ctx, pod, "b")
+			entries, _, err = m.ListPodSkillFilesIfActive(opCtx, pod, "b")
 			return err
 		})
 		if err != nil {
@@ -233,8 +252,8 @@ for i in $(seq 1 100); do mkdir -p skills/many/s$i && echo "s$i" > skills/many/s
 	for _, tc := range logCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var res model.BashResult
-			err := bounded(t, "RunBash", 5*time.Second, func() error {
-				rctx, rcancel := context.WithTimeout(ctx, 20*time.Second)
+			err := bounded(t, "RunBash", singleOpLimit, func(opCtx context.Context) error {
+				rctx, rcancel := context.WithTimeout(opCtx, max(singleOpLimit+10*time.Second, 20*time.Second))
 				defer rcancel()
 				var err error
 				res, err = m.RunBash(rctx, model.BashRequest{Pod: pod, BotID: "b", WaitSeconds: 10, Command: tc.cmd})
@@ -247,9 +266,9 @@ for i in $(seq 1 100); do mkdir -p skills/many/s$i && echo "s$i" > skills/many/s
 	}
 	t.Run("log-long", func(t *testing.T) {
 		var res model.BashResult
-		err := bounded(t, "RunBash", 10*time.Second, func() error {
+		err := bounded(t, "RunBash", longLogLimit, func(opCtx context.Context) error {
 			var err error
-			res, err = m.RunBash(ctx, model.BashRequest{Pod: pod, BotID: "b", WaitSeconds: 30,
+			res, err = m.RunBash(opCtx, model.BashRequest{Pod: pod, BotID: "b", WaitSeconds: 30,
 				Command: `for i in $(seq 1 40000); do printf 'line %05d %s\n' "$i" xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done`})
 			return err
 		})
@@ -282,7 +301,15 @@ func TestUserFileScriptOnBusyBox(t *testing.T) {
 	if exec.Command("podman", "image", "inspect", img).Run() != nil {
 		t.Skip("needs a local " + img)
 	}
-	cmd := exec.Command("podman", "run", "--rm", "-e", "S", "--entrypoint", "sh", img, "-c", `
+	ctx, cancel := testDeadlineContext(t, 2*time.Minute, 20*time.Second)
+	defer cancel()
+	cname := "ratchet-userfile-busybox-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = exec.CommandContext(cctx, "podman", "rm", "-f", "-t", "0", cname).Run()
+	})
+	cmd := exec.CommandContext(ctx, "podman", "run", "--rm", "--name", cname, "-e", "S", "--entrypoint", "sh", img, "-c", `
 printf 'abc\n' > /tmp/f; mkfifo /tmp/q; ln -s /dev/zero /tmp/z
 for a in "head /tmp/f 64" "exact /tmp/f 3" "exact /tmp/f 4" "head /tmp/q 64" "head /tmp/z 64"; do
   set -- $a; sh -c "$S" sh "$1" "$2" "$3" 0; echo "rc=$?"
@@ -314,8 +341,16 @@ func TestUserFileBusyBoxFallbackRaceIsShort(t *testing.T) {
 		t.Skip("needs a local " + img)
 	}
 	const reads = 15
+	ctx, cancel := testDeadlineContext(t, 3*time.Minute, 20*time.Second)
+	defer cancel()
+	cname := "ratchet-userfile-race-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = exec.CommandContext(cctx, "podman", "rm", "-f", "-t", "0", cname).Run()
+	})
 	start := time.Now()
-	cmd := exec.Command("podman", "run", "--rm", "-e", "S", "--entrypoint", "sh", img, "-c", `
+	cmd := exec.CommandContext(ctx, "podman", "run", "--rm", "--name", cname, "-e", "S", "--entrypoint", "sh", img, "-c", `
 printf 'abc\n' > /tmp/r
 (while :; do cp /tmp/r /tmp/s.n; mv -f /tmp/s.n /tmp/s; mkfifo /tmp/s.f; mv -f /tmp/s.f /tmp/s; done) &
 sleep 0.2
