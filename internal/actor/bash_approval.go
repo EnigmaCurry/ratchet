@@ -458,7 +458,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 			return model.BashApprovalActionResponse{}, model.ErrNotFound
 		}
 		if existing.Payload.Opaque || !existing.Payload.CanAlwaysAllow {
-			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: opaque commands cannot be auto-allowed by rule", ErrBashApprovalPolicyInvalid)
+			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: commands this mode cannot read safely cannot be auto-allowed by rule", ErrBashApprovalPolicyInvalid)
 		}
 		if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() != model.BashApprovalModeRules {
 			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: always-allow is only available in rules mode", ErrBashApprovalPolicyInvalid)
@@ -868,7 +868,7 @@ func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodB
 		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: failed to evaluate current policy: %v", ErrBashApprovalPolicyInvalid, err)
 	}
 	if liveDec.Opaque {
-		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: opaque commands cannot be auto-allowed by rule", ErrBashApprovalPolicyInvalid)
+		return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: commands this mode cannot read safely cannot be auto-allowed by rule", ErrBashApprovalPolicyInvalid)
 	}
 	if payload.AllowPatternExactOnly || liveDec.AllowPatternExactOnly {
 		exact := strings.TrimSpace(payload.SuggestedAllowPattern)

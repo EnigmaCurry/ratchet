@@ -9,21 +9,37 @@ export const MAX_BASH_APPROVAL_RULES = 128;
 export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "rm *..*", comment: "Ask on path-traversal deletes" },
   { action: "ask", pattern: "rm -rf /tmp/* *", comment: "Ask on multi-target rm -rf outside /tmp" },
-  { action: "allow", pattern: "rm -rf /tmp/?*", comment: "Allow single-target cleanup inside /tmp" },
+  { action: "ask", pattern: "rm -rf /tmp/*/*", comment: "Ask on nested path or symlink subpath under /tmp" },
+  { action: "ask", pattern: "rm -rf /tmp/*/", comment: "Ask on trailing-slash symlink traversal under /tmp" },
+  { action: "allow", pattern: "rm -rf /tmp/?*", comment: "Allow single-segment cleanup directly inside /tmp" },
   { action: "ask", pattern: "rm -rf /var/tmp/* *", comment: "Ask on multi-target rm -rf outside /var/tmp" },
-  { action: "allow", pattern: "rm -rf /var/tmp/?*", comment: "Allow single-target cleanup inside /var/tmp" },
-  { action: "ask", pattern: "rm -*r*", comment: "Ask before recursive delete (any short flag order)" },
-  { action: "ask", pattern: "rm -*R*", comment: "Ask before recursive delete (-R / -Rf)" },
-  { action: "ask", pattern: "rm * -*r*", comment: "Ask before recursive delete (trailing/split flags)" },
-  { action: "ask", pattern: "rm * -*R*", comment: "Ask before recursive delete (trailing/split -R)" },
+  { action: "ask", pattern: "rm -rf /var/tmp/*/*", comment: "Ask on nested path or symlink subpath under /var/tmp" },
+  { action: "ask", pattern: "rm -rf /var/tmp/*/", comment: "Ask on trailing-slash symlink traversal under /var/tmp" },
+  { action: "allow", pattern: "rm -rf /var/tmp/?*", comment: "Allow single-segment cleanup directly inside /var/tmp" },
+  { action: "ask", pattern: "rm -r *", comment: "Ask before recursive delete (-r / -rf)" },
+  { action: "ask", pattern: "rm * -r *", comment: "Ask before recursive delete (bundled/split -r)" },
+  { action: "ask", pattern: "rm * -r", comment: "Ask before recursive delete (trailing -r)" },
+  { action: "ask", pattern: "rm -R *", comment: "Ask before recursive delete (-R / -Rf)" },
+  { action: "ask", pattern: "rm * -R *", comment: "Ask before recursive delete (bundled/split -R)" },
+  { action: "ask", pattern: "rm * -R", comment: "Ask before recursive delete (trailing -R)" },
   { action: "ask", pattern: "rm *--recursive*", comment: "Ask before recursive delete (--recursive)" },
   { action: "ask", pattern: "rm *--force*", comment: "Ask before force delete (--force)" },
   { action: "ask", pattern: "find *-delete*", comment: "Ask before find -delete" },
   { action: "ask", pattern: "git push *--force*", comment: "Ask before git force push" },
-  { action: "ask", pattern: "git push -*f*", comment: "Ask before git force push (-f / -uf / -vf)" },
-  { action: "ask", pattern: "git push * -*f*", comment: "Ask before git force push (trailing -f / -uf)" },
+  { action: "ask", pattern: "git push -f", comment: "Ask before git force push (-f)" },
+  { action: "ask", pattern: "git push -f *", comment: "Ask before git force push (-f / -fu)" },
+  { action: "ask", pattern: "git push * -f", comment: "Ask before git force push (trailing -f)" },
+  { action: "ask", pattern: "git push * -f *", comment: "Ask before git force push (bundled/split -f)" },
   { action: "ask", pattern: "git push +*", comment: "Ask before git force-push (+refspec)" },
   { action: "ask", pattern: "git push * +*", comment: "Ask before git force-push (+refspec)" },
+  { action: "ask", pattern: "git push *--mirror*", comment: "Ask before git push --mirror" },
+  { action: "ask", pattern: "git push *--delete*", comment: "Ask before git push --delete" },
+  { action: "ask", pattern: "git push -d *", comment: "Ask before git push -d" },
+  { action: "ask", pattern: "git push * -d *", comment: "Ask before git push (bundled/split -d)" },
+  { action: "ask", pattern: "git push * -d", comment: "Ask before git push (trailing -d)" },
+  { action: "ask", pattern: "git push *--prune*", comment: "Ask before git push --prune" },
+  { action: "ask", pattern: "git push :*", comment: "Ask before git push ref deletion (:ref)" },
+  { action: "ask", pattern: "git push * :*", comment: "Ask before git push ref deletion (remote :ref)" },
   { action: "ask", pattern: "git -c*", comment: "Ask before git -c inline config override" },
   { action: "ask", pattern: "git --config-env*", comment: "Ask before git --config-env override" },
   { action: "ask", pattern: "git --exec-path*", comment: "Ask before git --exec-path override" },
@@ -31,7 +47,8 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "tar *--to-command*", comment: "Ask before tar --to-command" },
   { action: "ask", pattern: "ssh *-o*ProxyCommand*", comment: "Ask before ssh ProxyCommand" },
   { action: "ask", pattern: "ssh *ProxyCommand=*", comment: "Ask before ssh ProxyCommand" },
-  { action: "ask", pattern: "rsync *-e*", comment: "Ask before rsync custom remote shell (-e)" },
+  { action: "ask", pattern: "rsync -e *", comment: "Ask before rsync custom remote shell (-e)" },
+  { action: "ask", pattern: "rsync * -e *", comment: "Ask before rsync custom remote shell (bundled/split -e)" },
   { action: "ask", pattern: "rsync *--rsh*", comment: "Ask before rsync custom remote shell (--rsh)" },
   { action: "ask", pattern: "doctl * delete*", comment: "Ask before deleting DigitalOcean resources" },
   { action: "ask", pattern: "terraform destroy*", comment: "Ask before terraform destroy" },
@@ -255,7 +272,7 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively), 12 safe builtins, static sed/find/transport checks, and explicit pre-subcommand tables for git/kubectl/terraform/doctl. Everything outside the subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, multi-command scripts running a path or interpreter) asks as opaque. Human-started turns allow unmatched safe-subset commands; timer, webhook, and bot turns ask.",
+        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively, including abbreviated GNU long options), 12 safe builtins, positive option allow-lists for sed, find, git, tar, rsync, ssh, scp, sftp, curl, and wget, and explicit pre-subcommand tables for kubectl, terraform, and doctl. Everything outside that subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, unlisted options on checked programs, multi-command scripts running a path or interpreter) asks for approval. Human-started turns allow unmatched safe-subset commands; timer, webhook, and bot turns ask.",
       };
     case "all":
       return {
@@ -600,7 +617,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode checks only a small Safe Subset of Bash as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it. Across separate tool calls in <code>Rules</code> mode, a bot can still run unlisted programs (such as build tools or a single interpreter call on a script written earlier) or edit <code>/workspace/etc/services.toml</code> and call <code>pod_services</code>. <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; note that Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>npm</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

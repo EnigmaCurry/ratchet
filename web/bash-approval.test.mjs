@@ -187,19 +187,30 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   );
   assert.match(exactOnlyHTML, /readonly/);
   assert.match(exactOnlyHTML, /exact-match pattern only/i);
-  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -*r*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /tmp/*/*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /tmp/*/"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /var/tmp/*/*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -rf /var/tmp/*/"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -r *"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm * -r *"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "find *-delete*"));
-  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push -*f*"));
-  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * -*f*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push -f *"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * -f *"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push +*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * +*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push *--mirror*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push *--delete*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * -d *"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push *--prune*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * :*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git -c*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git --config-env*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git --exec-path*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--checkpoint-action*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--to-command*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "ssh *-o*ProxyCommand*"));
-  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rsync *-e*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rsync -e *"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rsync * -e *"));
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {
