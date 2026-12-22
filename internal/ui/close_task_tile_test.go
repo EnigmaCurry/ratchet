@@ -164,7 +164,7 @@ const sb = {
   $$: () => [],
   toast: (msg, kind) => toasts.push({ msg, kind }),
   field: (_label, body) => body,
-  findFormSubmitButton: (form) => form.submitBtn,
+  findFormSubmitButton: (form) => (form ? form.submitBtn : null),
   openModal: (_title, bodyHTML) => { modalOpen = true; modalHTML = bodyHTML; },
   closeModal: () => { modalOpen = false; modalHTML = ""; },
   closeTaskById: async (taskId, payload) => {
@@ -300,6 +300,319 @@ const shape = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + shape(n.a)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("close-task tile VM test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// Regression test for narrow-viewport (isNarrowWorkspace() === true) sole-tile
+// close: openModal pushes a mobile-back history layer; saveCloseTask calls
+// closeModal() (queuing flushPendingUnwind) then closeTile() (clearing the
+// hash). When history.go(-1) fires popstate -> hashchange, the unwind must
+// clear the popped entry's stale #/bot/<task> hash so hashchange does not
+// immediately re-open the closed task tile, and a subsequent Browser Back must
+// not resurrect the tile or open a stale modal.
+func TestCloseSoleTaskTileNarrowUnwindVM(t *testing.T) {
+	_, slice := appJSForVM(t)
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for narrow close-task unwind VM test")
+	}
+
+	popListener := slice(`window.addEventListener("popstate", () => {`, "\n\n  if (!sidebar) return;")
+	hashListener := slice(`window.addEventListener("hashchange", () => {`, "\n  setInterval(() => {")
+
+	code := strings.Join([]string{
+		tilesScriptForVM(t),
+		slice("const ESC_MAP =", "function num("),
+		slice("const CHAT_TILE_LAYOUT_KEY = ", "const CHAT_TILE_RESIZER_PX"),
+		`const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";`,
+		`const SIDEBAR_MIGRATED_KEY = "ratchet.sidebarMigrated";`,
+		`var sidebarMigrationFlagPending = false;`,
+		slice("function persistSelectedBot()", "function filesTreeModeInitial()"),
+		slice("// The workspaces this tab knows", "// ---------------------------------------------------------------------------\n// 1c."),
+		slice("function getVisibleTileLeaves()", "// Responsive layout mode sync."),
+		slice("// 1d. Tile workspaces", "// ---------------------------------------------------------------------------\n// 2. Markdown"),
+		slice("function activePodBots(pod)", "function archivedPodBots("),
+		slice("function isTaskBot(b)", "function openTasksOf("),
+		slice("function taskTitle(t)", "function selectedBot()"),
+		slice("function selectedBot()", "function getThread("),
+		slice("function isPodLocked(pod)", "// Fully scrub a locked encrypted Pod"),
+		slice("const mobileBackStack = [];", "function sidebarCollapsed()"),
+		slice("function taskCloseAction(", "async function taskReopenAction("),
+		slice("function renderWorkspaceDesktopHTML()", "// ---- Mounted Chat Tile Registry"),
+		slice("function openModal(title, bodyHTML, opts = {})", "function openImageLightbox("),
+		slice("function syncBotHash(botId)", "async function refreshPods()"),
+		slice("function deepLinkBotIdFromHash()", "// ---- Focused-tab presence heartbeat"),
+		slice("// Highlights the tile holding keyboard focus", "async function stopBot("),
+		popListener,
+		hashListener,
+	}, "\n")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const store = new Map([["ratchet.sidebarMigrated", "1"]]);
+const sess = new Map();
+const task1 = { id: "task-1", kind: "task", parent_bot_id: "bot-a", pod_id: "pod-1", task_title: "Fix login", task_status: "open" };
+const botA = { id: "bot-a", pod_id: "pod-1", display_name: "Ada", tasks: [task1] };
+const pods = [{ id: "pod-1", slug: "alpha", display_name: "Alpha Pod", bots: [botA] }];
+const allBots = [botA, task1];
+
+const mainEl = { innerHTML: "" };
+const listeners = { popstate: [], hashchange: [] };
+
+// Faithful browser-like history + location model:
+// - URL resolution uses WHATWG new URL(url, cur) so replaceState(null, "", "")
+//   does NOT strip a hash, while replaceState(null, "", pathname + search) DOES.
+// - history.go(delta) asynchronously moves the index, updates location, fires
+//   popstate, and if the traversed entry's fragment differed from the previous
+//   entry's fragment, fires hashchange right after popstate (matching Firefox).
+const entries = [{ url: "http://example.test/", state: null }];
+let idx = 0;
+let pendingNavs = [];
+
+const currentURL = () => new URL(entries[idx].url);
+const locationObj = {
+  get href() { return entries[idx].url; },
+  get pathname() { return currentURL().pathname; },
+  get search() { return currentURL().search; },
+  get hash() { return currentURL().hash; },
+};
+
+const flushNavs = async () => {
+  // Drain microtasks (queueMicrotask(flushPendingUnwind)) and queued navigations.
+  for (let round = 0; round < 20; round++) {
+    await new Promise((r) => setImmediate(r));
+    if (!pendingNavs.length) continue;
+    const nav = pendingNavs.shift();
+    const nextIdx = idx + nav.delta;
+    if (nextIdx < 0 || nextIdx >= entries.length) continue;
+    const oldHash = locationObj.hash;
+    idx = nextIdx;
+    const newHash = locationObj.hash;
+    for (const fn of listeners.popstate) fn({ state: entries[idx].state });
+    if (oldHash !== newHash) {
+      for (const fn of listeners.hashchange) fn({ oldURL: nav.oldURL, newURL: entries[idx].url });
+    }
+  }
+};
+
+const historyObj = {
+  get length() { return entries.length; },
+  pushState(st, _title, url) {
+    const resolved = url === undefined ? entries[idx].url : new URL(String(url), entries[idx].url).href;
+    entries.splice(idx + 1);
+    entries.push({ url: resolved, state: st });
+    idx = entries.length - 1;
+  },
+  replaceState(st, _title, url) {
+    const resolved = url === undefined ? entries[idx].url : new URL(String(url), entries[idx].url).href;
+    entries[idx] = { url: resolved, state: st };
+  },
+  go(delta) {
+    pendingNavs.push({ delta, oldURL: entries[idx].url });
+  },
+  back() {
+    this.go(-1);
+  },
+};
+
+const modalRoot = {
+  _html: "",
+  get innerHTML() { return this._html; },
+  set innerHTML(v) { this._html = String(v || ""); },
+  get childElementCount() { return this._html.trim() ? 1 : 0; },
+  querySelector(sel) {
+    if (sel === ".modal-backdrop") return { addEventListener() {} };
+    if (sel === ".modal") return {};
+    return null;
+  },
+};
+
+const makeForm = (html) => {
+  const taskMatch = html.match(/data-task-id="([^"]*)"/);
+  const tileMatch = html.match(/data-tile-id="([^"]*)"/);
+  const submitBtn = { disabled: false, textContent: "Close Task" };
+  const notifyCb = { checked: false };
+  return {
+    dataset: {
+      taskId: taskMatch ? taskMatch[1] : "",
+      ...(tileMatch ? { tileId: tileMatch[1] } : {}),
+    },
+    submitBtn,
+    notifyCb,
+    querySelector: (sel) => (sel === 'input[name="notify_parent"]' ? notifyCb : null),
+  };
+};
+
+class MiniFormData {
+  constructor() {}
+  get() { return ""; }
+}
+
+const sb = {
+  FormData: MiniFormData,
+  window: {
+    innerWidth: 390,
+    addEventListener: (type, fn) => { if (listeners[type]) listeners[type].push(fn); },
+  },
+  location: locationObj,
+  history: historyObj,
+  document: { hidden: false, activeElement: null, querySelector: () => null },
+  queueMicrotask: (fn) => queueMicrotask(fn),
+  $: (sel) => (sel === "#modal-root" ? modalRoot : null),
+  $$: () => [],
+  state: {
+    pods,
+    tileRoot: null,
+    focusedTileId: "",
+    focusedToolTileId: "",
+    narrowTileId: "",
+    selectedBotId: null,
+    selectedLockedPodId: null,
+    mountedBotId: null,
+    tileMode: "wide",
+    tileCollapsed: true,
+    paneMenuOpen: false,
+    userMenuOpen: false,
+    unreadCountByBot: new Map(),
+    botToolDots: new Map(),
+    terminalsByTile: new Map(),
+  },
+  voice: { state: "idle", target: null },
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => store.set(k, String(v)),
+  storageRemove: (k) => store.delete(k),
+  sessionStorageGet: (k) => (sess.has(k) ? sess.get(k) : null),
+  sessionStorageSet: (k, v) => sess.set(k, String(v)),
+  isNarrowWorkspace: () => true,
+  isModalOpen: () => modalRoot.childElementCount > 0,
+  formatModalFooterAttrs: () => "",
+  flushBotAutosaveOnTeardown: () => {},
+  stopPodTopPolling: () => {},
+  stopPairCountdown: () => {},
+  stopSSHPairCountdown: () => {},
+  syncAvatarTVMeta: () => {},
+  closeUserMenu: () => {},
+  closePaneMenu: () => {},
+  closeComposerMenus: () => {},
+  sidebarCollapsed: () => true,
+  setSidebarCollapsed: () => {},
+  showNarrowChat: () => {},
+  scrollToLatest: () => {},
+  findTileElForBot: () => null,
+  syncOnResume: () => {},
+  findBot: (id) => allBots.find((b) => b.id === id) || null,
+  findPodForBot: (id) => (allBots.some((b) => b.id === id) ? pods[0] : null),
+  findParentBot: (id) => {
+    const b = allBots.find((x) => x.id === id);
+    return b && b.parent_bot_id ? allBots.find((x) => x.id === b.parent_bot_id) || null : null;
+  },
+  isPodEditorOrOwner: () => true,
+  getTerminalTileCtrl: () => null,
+  captureComposerDraft: () => {},
+  finishVoice: () => { sb.voice.state = "idle"; },
+  pruneUnfocusedAutoTts: () => {},
+  renderSidebar: () => {},
+  renderHeader: () => {},
+  renderMain: () => {
+    const vis = vm.runInContext("getVisibleTileLeaves()", sb);
+    mainEl.innerHTML = vis.length ? vis.map((l) => l.botId || l.kind).join(",") : vm.runInContext("emptyState()", sb);
+  },
+  syncWorkspacePane: () => {},
+  ensureVisibleTileThreadsLoaded: async () => {},
+  syncTwaPttArm: () => {},
+  sendPresence: () => {},
+  markBotRead: (id) => sb.state.unreadCountByBot.delete(id),
+  ensureSpeechHistoryLoaded: () => {},
+  getThread: () => ({ loaded: true }),
+  loadThread: async () => {},
+  disposeMountedTileEl: () => {},
+  getTileElById: () => ({ isConnected: true, querySelector: () => null }),
+  toast: () => {},
+  field: (_label, body) => body,
+  findFormSubmitButton: (form) => (form ? form.submitBtn : null),
+  closeTaskById: async () => ({ id: "task-1", task_status: "closed" }),
+  api: () => Promise.resolve({}),
+  scheduleAdoptStoredTileLayout: () => {},
+};
+
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+const run = (src) => vm.runInContext(src, sb);
+
+(async () => {
+  // 1. Sole chat tile on narrow viewport: modal open -> submit -> unwind -> popstate -> hashchange.
+  // Start with a prior clean entry "/" so we can also test Browser Back afterwards.
+  historyObj.pushState(null, "", "http://example.test/?demo=1");
+  run('selectBot("task-1")');
+  const soleLeaf = run('findTileLeafByBotId(state.tileRoot, "task-1")');
+  assert.ok(soleLeaf);
+  assert.equal(locationObj.hash, "#/bot/task-1");
+  assert.equal(locationObj.search, "?demo=1");
+
+  run("taskCloseAction")("task-1", { tileId: soleLeaf.id });
+  assert.equal(sb.isModalOpen(), true, "close-task modal opened");
+  assert.deepEqual([...run("mobileBackStack")], ["modal"], "modal pushed onto mobileBackStack");
+  const form = makeForm(modalRoot.innerHTML);
+  await run("saveCloseTask")(form);
+  await flushNavs();
+
+  assert.equal(sb.isModalOpen(), false, "modal closed");
+  assert.equal(sb.state.tileRoot, null, "sole task tile must stay closed after unwind/popstate/hashchange");
+  assert.equal(sb.state.selectedBotId, null, "selectedBotId must remain null");
+  assert.equal(locationObj.hash, "", "location.hash must stay cleared on popped entry");
+  assert.equal(locationObj.search, "?demo=1", "query string must be preserved when clearing hash");
+  assert.match(mainEl.innerHTML, /workspace-desktop-title">Workspace 1</);
+  const persisted = JSON.parse(store.get("ratchet.tileWorkspaces.v1"));
+  assert.equal(persisted.workspaces[0].tileRoot, null, "persisted workspace layout stays empty");
+
+  // Browser Back after closing must not resurrect the tile or open a stale modal.
+  historyObj.back();
+  await flushNavs();
+  assert.equal(sb.state.tileRoot, null, "Back after closing must not resurrect task tile");
+  assert.equal(sb.isModalOpen(), false, "Back after closing must not open a stale modal");
+  assert.equal(locationObj.hash, "", "Back entry has no stale bot hash");
+
+  // 2. Multi-tile on narrow viewport: closing focused task-1 switches to bot-a and keeps #/bot/bot-a.
+  run('selectBot("bot-a")');
+  run('selectBot("task-1")');
+  const t1Leaf = run('findTileLeafByBotId(state.tileRoot, "task-1")');
+  assert.equal(locationObj.hash, "#/bot/task-1");
+  run("taskCloseAction")("task-1", { tileId: t1Leaf.id });
+  await run("saveCloseTask")(makeForm(modalRoot.innerHTML));
+  await flushNavs();
+  assert.equal(run('findTileLeafByBotId(state.tileRoot, "task-1")'), null, "task-1 tile closed");
+  assert.ok(run('findTileLeafByBotId(state.tileRoot, "bot-a")'), "bot-a tile remains open");
+  assert.equal(sb.state.selectedBotId, "bot-a");
+  assert.equal(locationObj.hash, "#/bot/bot-a", "unwind restores bot-a hash");
+
+  // 3. Mobile back gesture while Close Task modal is open closes modal and keeps tile open.
+  run('selectBot("task-1")');
+  const t1Again = run('findTileLeafByBotId(state.tileRoot, "task-1")');
+  run("taskCloseAction")("task-1", { tileId: t1Again.id });
+  assert.equal(sb.isModalOpen(), true);
+  historyObj.back();
+  await flushNavs();
+  assert.equal(sb.isModalOpen(), false, "Back gesture closes modal");
+  assert.ok(run('findTileLeafByBotId(state.tileRoot, "task-1")'), "Back gesture leaves task tile open");
+  assert.equal(locationObj.hash, "#/bot/task-1");
+
+  console.log("ok");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("narrow close-task unwind VM test failed: %v\n%s", err, out)
 	}
 	if !strings.Contains(string(out), "ok") {
 		t.Fatalf("unexpected output: %s", out)

@@ -3338,7 +3338,7 @@ function fitHeaderToWidth() {
 
 const mobileBackStack = []; // LIFO of "tile" | "ws" | "drawer" | "user-menu" | "pane-menu" | "composer-menu" | "modal"
 let ignoringBackPops = 0;
-let pendingBackRestoreHash = "";
+let pendingBackRestoreHash = null;
 let pendingUnwindSteps = 0;
 let pendingUnwindScheduled = false;
 
@@ -3353,13 +3353,13 @@ function flushPendingUnwind() {
   if (count <= 0) return;
   pendingBackRestoreHash = state.selectedBotId
     ? "#/bot/" + encodeURIComponent(state.selectedBotId)
-    : location.hash;
+    : location.hash || "";
   ignoringBackPops += 1;
   try {
     history.go(-count);
   } catch {
     ignoringBackPops = Math.max(0, ignoringBackPops - 1);
-    if (ignoringBackPops === 0) pendingBackRestoreHash = "";
+    if (ignoringBackPops === 0) pendingBackRestoreHash = null;
   }
 }
 
@@ -36074,12 +36074,13 @@ function setupMobileSidebarGestures() {
   window.addEventListener("popstate", () => {
     if (ignoringBackPops > 0) {
       ignoringBackPops -= 1;
-      if (ignoringBackPops === 0 && pendingBackRestoreHash) {
+      if (ignoringBackPops === 0 && pendingBackRestoreHash !== null) {
         const targetHash = pendingBackRestoreHash;
-        pendingBackRestoreHash = "";
+        pendingBackRestoreHash = null;
         if (location.hash !== targetHash) {
           try {
-            history.replaceState(null, "", targetHash);
+            const targetUrl = targetHash || (location.pathname || "/") + (location.search || "");
+            history.replaceState(null, "", targetUrl);
           } catch {
             /* ignore */
           }
