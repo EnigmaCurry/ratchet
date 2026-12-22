@@ -33,34 +33,57 @@ type jobReassigner interface {
 }
 
 // effectiveBot overlays a parent bot's live configuration onto a task row while
-// preserving the task's own identity fields (ID, Name, Kind, ParentBotID, task
-// text/metadata, State, ActiveCheckpointID). A real bot is returned unchanged.
+// preserving the task's own identity fields and task-model resolution order.
+// Uses the shared model.ResolveEffectiveBot helper so actor, router, and server
+// never disagree.
 func (e *Engine) effectiveBot(ctx context.Context, bot model.Bot) model.Bot {
-	if !bot.IsTask() || bot.ParentBotID == "" || e.deps.Store == nil {
-		return bot
+	return model.ResolveEffectiveBot(ctx, e.deps.Store, bot)
+}
+
+// isTaskCrossEndpoint reports whether a task's effective chat model resolves to
+// a different endpoint from its parent bot's chat model. Returns false when the
+// task inherits the parent's model, fell back to the parent's model, or runs in
+// a plain unit-test fake without router endpoints.
+func (e *Engine) isTaskCrossEndpoint(ctx context.Context, pod model.Pod, bot model.Bot, resolvedTaskTarget *model.LLMTarget) bool {
+	if !bot.IsTask() || bot.ParentBotID == "" {
+		return false
 	}
-	parent, err := e.deps.Store.GetBot(ctx, bot.ParentBotID)
-	if err != nil {
-		return bot
+	eff := e.effectiveBot(ctx, bot)
+	if eff.TaskOverlay == nil || strings.TrimSpace(eff.TaskOverlay.OverrideID) == "" {
+		return false
 	}
-	bot.Model = parent.Model
-	bot.VisionModel = parent.VisionModel
-	bot.LLMModelID = parent.LLMModelID
-	bot.VisionLLMModelID = parent.VisionLLMModelID
-	bot.ReasoningEffort = parent.ReasoningEffort
-	bot.Temperature = parent.Temperature
-	bot.ContextWindow = parent.ContextWindow
-	bot.SystemPrompt = parent.SystemPrompt
-	bot.Env = parent.Env
-	bot.DisabledSkills = parent.DisabledSkills
-	bot.TTSEnabled = parent.TTSEnabled
-	bot.TTSVoice = parent.TTSVoice
-	bot.TTSStyle = parent.TTSStyle
-	bot.TTSStylePrompt = parent.TTSStylePrompt
-	bot.AvatarHead = parent.AvatarHead
-	bot.AvatarConfig = parent.AvatarConfig
-	bot.DefaultCwd = parent.DefaultCwd
-	return bot
+	taskTarget := resolvedTaskTarget
+	if taskTarget == nil {
+		var err error
+		taskTarget, err = e.resolveBotModel(ctx, pod, eff, "chat")
+		if err != nil || taskTarget == nil {
+			return false
+		}
+	}
+	if taskTarget.IsEnvFallback || taskTarget.TaskFallback != nil {
+		return false
+	}
+	parentTarget, perr := e.resolveBotModel(ctx, pod, eff.TaskOverlay.Parent, "chat")
+	if perr != nil || parentTarget == nil || parentTarget.IsEnvFallback {
+		// Fail closed when parent endpoint cannot be confirmed identical.
+		return true
+	}
+	return strings.TrimSpace(taskTarget.EndpointID) != strings.TrimSpace(parentTarget.EndpointID)
+}
+
+// isTaskParentContextWithheld reports whether parent conversation context
+// (frozen snapshot, read_parent_history, list_tasks, sibling read_task) must be
+// withheld from bot because it runs on a different model endpoint from its
+// parent without the per-bot TaskShareParentContext opt-in.
+func (e *Engine) isTaskParentContextWithheld(ctx context.Context, pod model.Pod, bot model.Bot, resolvedTaskTarget *model.LLMTarget) bool {
+	if !bot.IsTask() {
+		return false
+	}
+	eff := e.effectiveBot(ctx, bot)
+	if eff.TaskShareParentContext {
+		return false
+	}
+	return e.isTaskCrossEndpoint(ctx, pod, eff, resolvedTaskTarget)
 }
 
 // WorkspaceBotName returns the name used for filesystem-scoped resources
@@ -147,14 +170,17 @@ func (e *Engine) captureTaskSnapshot(ctx context.Context, parent model.Bot) stri
 }
 
 // taskSystemSection renders the task-specific trailing part of a task's static
-// system prefix: the frozen snapshot and a Current Task section carrying the
-// task identity and its read-only MEMORY.md / complete_task policies.
-func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
+// system prefix: the frozen snapshot (when not withheld across endpoints) and a
+// Current Task section carrying the task identity and its read-only MEMORY.md /
+// complete_task policies.
+func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot, withholdParentContext bool) string {
 	var b strings.Builder
-	if snap := strings.TrimSpace(bot.TaskContextSnapshot); snap != "" {
-		b.WriteString("\n## Frozen Context Snapshot\n")
-		b.WriteString(snap)
-		b.WriteString("\n")
+	if !withholdParentContext {
+		if snap := strings.TrimSpace(bot.TaskContextSnapshot); snap != "" {
+			b.WriteString("\n## Frozen Context Snapshot\n")
+			b.WriteString(snap)
+			b.WriteString("\n")
+		}
 	}
 	parentName := e.WorkspaceBotName(ctx, bot)
 	if parentName == "" {
@@ -186,6 +212,9 @@ func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
 		}
 		b.WriteString("- You cannot call complete_task. The user verifies and closes this task themselves, so continue the conversation and let the user decide when it is finished.\n")
 		b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update.\n")
+	}
+	if withholdParentContext {
+		b.WriteString("- This task runs on a different model endpoint from " + parentName + ", so parent conversation context and sibling task transcripts are withheld (read_parent_history, list_tasks, and sibling read_task calls are refused). Your prompt, MEMORY.md, and workspace files remain available.\n")
 	}
 	return b.String()
 }
@@ -417,10 +446,20 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 // CreateTaskWithMode creates a task child of parentBotID with an explicit
 // lifecycle mode ("one_off" or "open_ended").
 func (e *Engine) CreateTaskWithMode(ctx context.Context, parentBotID, title, description, prompt, mode string, hop int) (model.Bot, error) {
-	return e.createTaskWithRequester(ctx, parentBotID, title, description, prompt, mode, hop, taskRequester{})
+	return e.createTaskWithRequester(ctx, parentBotID, title, description, prompt, mode, "", hop, taskRequester{})
 }
 
-func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title, description, prompt, mode string, hop int, req taskRequester) (model.Bot, error) {
+// CreateTaskWithOptions creates a task child of parentBotID using the full
+// TaskCreateRequest (including an optional per-task llm_model_id override).
+func (e *Engine) CreateTaskWithOptions(ctx context.Context, parentBotID string, req model.TaskCreateRequest, hop int) (model.Bot, error) {
+	mode := model.TaskModeOpenEnded
+	if hop > 0 {
+		mode = model.TaskModeOneOff
+	}
+	return e.createTaskWithRequester(ctx, parentBotID, req.Title, req.Description, req.Prompt, mode, req.LLMModelID, hop, taskRequester{})
+}
+
+func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title, description, prompt, mode, llmModelID string, hop int, req taskRequester) (model.Bot, error) {
 	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
 	if err != nil {
 		return model.Bot{}, err
@@ -460,6 +499,7 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 
 	task, err := e.deps.Store.CreateTask(ctx, model.Bot{
 		ParentBotID:           parent.ID,
+		LLMModelID:            strings.TrimSpace(llmModelID),
 		TaskTitle:             title,
 		TaskTitleManual:       title != "",
 		TaskDescription:       description,
@@ -475,9 +515,11 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 	if err != nil {
 		return model.Bot{}, err
 	}
-	if snapshot := e.captureTaskSnapshot(ctx, parent); snapshot != "" {
-		if updated, serr := e.deps.Store.SetTaskContextSnapshot(ctx, task.ID, snapshot); serr == nil {
-			task = updated
+	if !e.isTaskParentContextWithheld(ctx, pod, task, nil) {
+		if snapshot := e.captureTaskSnapshot(ctx, parent); snapshot != "" {
+			if updated, serr := e.deps.Store.SetTaskContextSnapshot(ctx, task.ID, snapshot); serr == nil {
+				task = updated
+			}
 		}
 	}
 
@@ -733,6 +775,9 @@ func (e *Engine) routeTaskTarget(ctx context.Context, targetBot model.Bot, sende
 // --- Task tools -------------------------------------------------------------
 
 func (e *Engine) toolListTasks(tc *toolCtx, _ map[string]any) (string, error) {
+	if tc.bot.IsTask() && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot, tc.taskTarget) {
+		return "Refused: sibling task list is withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow list_tasks.", nil
+	}
 	parentID := tc.bot.ID
 	if tc.bot.IsTask() {
 		parentID = tc.bot.ParentBotID
@@ -783,12 +828,18 @@ func (e *Engine) toolReadTask(tc *toolCtx, args map[string]any) (string, error) 
 	if !task.IsTask() || task.ParentBotID != parentID {
 		return "", fmt.Errorf("task %q is not under this bot's parent", taskID)
 	}
+	if tc.bot.IsTask() && taskID != tc.bot.ID && e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot, tc.taskTarget) {
+		return "Refused: sibling task transcripts are withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow reading sibling tasks.", nil
+	}
 	return e.searchHistory(tc, taskID, args)
 }
 
 func (e *Engine) toolReadParentHistory(tc *toolCtx, args map[string]any) (string, error) {
 	if !tc.bot.IsTask() {
 		return "", fmt.Errorf("read_parent_history is only available to tasks")
+	}
+	if e.isTaskParentContextWithheld(tc.ctx, tc.pod, tc.bot, tc.taskTarget) {
+		return "Refused: parent conversation history is withheld because this task runs on a different model endpoint from its parent bot. Enable \"Share parent conversation history across endpoints\" in the parent bot's settings to allow read_parent_history.", nil
 	}
 	return e.searchHistory(tc, tc.bot.ParentBotID, args)
 }
@@ -843,7 +894,7 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 	if nextHop > e.maxHops() {
 		return "", fmt.Errorf("MAX_BOT_HOPS (%d) reached; cannot start child task", e.maxHops())
 	}
-	task, err := e.createTaskWithRequester(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), mode, nextHop, tc.requester)
+	task, err := e.createTaskWithRequester(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), mode, "", nextHop, tc.requester)
 	if err != nil {
 		return "", err
 	}

@@ -2671,27 +2671,9 @@ func mergeAvatarConfigJSON(raw string, updates map[string]any) (string, error) {
 }
 
 // effectiveBotForRequest overlays a parent bot's live model and voice
-// settings onto a task row, mirroring actor.Engine.effectiveBot.
+// settings onto a task row using the shared model.ResolveEffectiveBot helper.
 func (s *Server) effectiveBotForRequest(ctx context.Context, bot model.Bot) model.Bot {
-	if !bot.IsTask() || bot.ParentBotID == "" || s.deps.Store == nil {
-		return bot
-	}
-	parent, err := s.deps.Store.GetBot(ctx, bot.ParentBotID)
-	if err != nil {
-		return bot
-	}
-	bot.Model = parent.Model
-	bot.VisionModel = parent.VisionModel
-	bot.LLMModelID = parent.LLMModelID
-	bot.VisionLLMModelID = parent.VisionLLMModelID
-	bot.ReasoningEffort = parent.ReasoningEffort
-	bot.Temperature = parent.Temperature
-	bot.ContextWindow = parent.ContextWindow
-	bot.TTSEnabled = parent.TTSEnabled
-	bot.TTSVoice = parent.TTSVoice
-	bot.TTSStyle = parent.TTSStyle
-	bot.TTSStylePrompt = parent.TTSStylePrompt
-	return bot
+	return model.ResolveEffectiveBot(ctx, s.deps.Store, bot)
 }
 
 // resolveBotModel delegates to LLMRouter (or any LLMResolver implemented by

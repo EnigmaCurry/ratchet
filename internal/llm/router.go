@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -37,13 +38,40 @@ type Router struct {
 	cfg    config.Config
 	usage  *usageWriter
 
-	mu           sync.Mutex
-	closed       bool
-	pools        map[string]*endpointPool
-	idleTTL      time.Duration
-	drainTimeout time.Duration
-	stopCh       chan struct{}
-	active       activeCallTracker
+	mu            sync.Mutex
+	closed        bool
+	pools         map[string]*endpointPool
+	idleTTL       time.Duration
+	drainTimeout  time.Duration
+	stopCh        chan struct{}
+	active        activeCallTracker
+	budgetChecker func(ctx context.Context, ownerUserID string, target *model.LLMTarget) error
+}
+
+// SetBudgetChecker installs an optional budget-enforcement hook (used by grant
+// budgets and tests). When it returns an error wrapping
+// model.ErrGrantBudgetExceeded, task model resolution and dispatch fail closed
+// immediately without falling back to the parent bot's model.
+func (r *Router) SetBudgetChecker(fn func(ctx context.Context, ownerUserID string, target *model.LLMTarget) error) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.budgetChecker = fn
+	r.mu.Unlock()
+}
+
+func (r *Router) checkBudget(ctx context.Context, ownerUserID string, target *model.LLMTarget) error {
+	if r == nil || target == nil {
+		return nil
+	}
+	r.mu.Lock()
+	fn := r.budgetChecker
+	r.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, ownerUserID, target)
 }
 
 type endpointPool struct {
@@ -309,7 +337,7 @@ func (r *Router) verifyTargetBeforeDispatch(ctx context.Context, target *model.L
 		if callerID == "" {
 			return &model.BotModelUnavailableError{
 				ModelRowID: modelID,
-				ModelLabel: target.DisplayName,
+				Cause:      model.TaskFallbackCauseUnavailable,
 				Reason:     "the shared model is no longer available",
 			}
 		}
@@ -317,19 +345,43 @@ func (r *Router) verifyTargetBeforeDispatch(ctx context.Context, target *model.L
 		if err != nil || caller.Disabled {
 			return &model.BotModelUnavailableError{
 				ModelRowID: modelID,
-				ModelLabel: target.DisplayName,
+				Cause:      model.TaskFallbackCauseUnavailable,
 				Reason:     "the shared model is no longer available",
 			}
 		}
 		acc, err := r.store.GetAccessibleLLMModel(ctx, callerID, modelID)
-		if err != nil || acc == nil || !acc.Model.Enabled || !acc.Endpoint.Enabled || acc.Endpoint.BaseURL != target.BaseURL {
+		if err != nil || acc == nil {
 			return &model.BotModelUnavailableError{
 				ModelRowID: modelID,
-				ModelLabel: target.DisplayName,
+				Cause:      model.TaskFallbackCauseUnavailable,
 				Reason:     "the shared model is no longer available",
 			}
 		}
-		return nil
+		if !acc.Model.Enabled {
+			return &model.BotModelUnavailableError{
+				ModelRowID: modelID,
+				ModelLabel: modelDisplayLabel(acc.Model),
+				Cause:      model.TaskFallbackCauseDisabled,
+				Reason:     "the shared model is disabled",
+			}
+		}
+		if !acc.Endpoint.Enabled || acc.Endpoint.BaseURL != target.BaseURL {
+			return &model.BotModelUnavailableError{
+				ModelRowID: modelID,
+				ModelLabel: modelDisplayLabel(acc.Model),
+				Cause:      model.TaskFallbackCauseEndpointDisabled,
+				Reason:     "the shared model is no longer available",
+			}
+		}
+		if target.RequireTools && !acc.Model.SupportsTools {
+			return &model.BotModelUnavailableError{
+				ModelRowID: modelID,
+				ModelLabel: modelDisplayLabel(acc.Model),
+				Cause:      model.TaskFallbackCauseNoTools,
+				Reason:     "the model does not support tool calling",
+			}
+		}
+		return r.checkBudget(ctx, callerID, target)
 	}
 
 	ownerID := strings.TrimSpace(target.OwnerUserID)
@@ -343,24 +395,41 @@ func (r *Router) verifyTargetBeforeDispatch(ctx context.Context, target *model.L
 	if err != nil || owner.Disabled {
 		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
-			ModelLabel: target.DisplayName,
+			Cause:      model.TaskFallbackCauseUnavailable,
 			Reason:     "the model is no longer available",
 		}
 	}
 	m, err := r.store.GetLLMModelForOwner(ctx, ownerID, modelID)
-	if err != nil || !m.Enabled {
+	if err != nil {
 		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
-			ModelLabel: target.DisplayName,
-			Reason:     "the model was deleted or disabled",
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the model was deleted or is no longer accessible",
+		}
+	}
+	if !m.Enabled {
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: modelDisplayLabel(m),
+			Cause:      model.TaskFallbackCauseDisabled,
+			Reason:     "the model is disabled",
 		}
 	}
 	ep, err := r.store.GetLLMEndpointForOwner(ctx, ownerID, m.EndpointID)
 	if err != nil || !ep.Enabled || ep.BaseURL != target.BaseURL {
 		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
-			ModelLabel: target.DisplayName,
+			ModelLabel: modelDisplayLabel(m),
+			Cause:      model.TaskFallbackCauseEndpointDisabled,
 			Reason:     "its endpoint was deleted, disabled, or changed",
+		}
+	}
+	if target.RequireTools && !m.SupportsTools {
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: modelDisplayLabel(m),
+			Cause:      model.TaskFallbackCauseNoTools,
+			Reason:     "the model does not support tool calling",
 		}
 	}
 	allowPrivate := !owner.Disabled && (owner.IsAdmin() || owner.AllowPrivateLLMEndpoints)
@@ -369,7 +438,7 @@ func (r *Router) verifyTargetBeforeDispatch(ctx context.Context, target *model.L
 			return err
 		}
 	}
-	return nil
+	return r.checkBudget(ctx, ownerID, target)
 }
 
 func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), error) {
@@ -451,37 +520,163 @@ func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc i
 // ResolveBotModel resolves the runtime LLMTarget for pod + bot + purpose
 // ("chat" or "vision").
 //
-// Resolution order (Stage 2, no env fallback):
-//  1. Bot's explicit selection (vision_llm_model_id for "vision", else llm_model_id).
-//     FAILS CLOSED with *model.BotModelUnavailableError if missing, disabled,
-//     endpoint-disabled, or not accessible to the owning user.
-//  2. For "vision" with empty vision_llm_model_id: owning user's Account Default
-//     Vision Model (user_settings.default_vision_llm_model_id), failing closed
-//     if configured but deleted/disabled/inaccessible; if unset, falls through to
-//     the bot's chat model (llm_model_id -> default_llm_model_id).
-//  3. Owning user's Account Default model (user_settings.default_llm_model_id),
-//     failing closed with ErrNoLLMConfigured + ErrBotModelUnavailable if missing,
-//     deleted, disabled, endpoint-disabled, or inaccessible.
+// Resolution order (no env fallback):
+//  1. Shared task overlay (model.ResolveEffectiveBot):
+//     - If the task has a task-specific model (task.llm_model_id or
+//       parent.task_llm_model_id):
+//       * For "chat": resolves that model with SupportsTools required. If it
+//         is deleted/revoked, disabled, endpoint-disabled, or lacks tools,
+//         falls back directly to the parent bot's model (never a third model)
+//         with target.TaskFallback set. Budget exhaustion
+//         (model.ErrGrantBudgetExceeded) is NOT a fallback trigger and fails
+//         closed immediately.
+//       * For "vision": uses the task's model if it is available and supports
+//         vision; otherwise resolves the parent bot's vision model (never
+//         bypassing budget exhaustion).
+//  2. Non-task bots (and tasks inheriting parent's model):
+//     - Explicit bot model selection (vision_llm_model_id for "vision", else
+//       llm_model_id). FAILS CLOSED with *model.BotModelUnavailableError.
+//     - For "vision" with empty vision_llm_model_id: owning user's Account
+//       Default Vision Model, else bot's chat model.
+//     - Owning user's Account Default model (user_settings.default_llm_model_id),
+//       failing closed if missing/disabled/inaccessible.
 func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
 	if purpose != "vision" {
 		purpose = "chat"
 	}
 
-	// Overlay parent bot config for child tasks so every caller gets live inheritance.
-	if bot.IsTask() && bot.ParentBotID != "" && r.store != nil {
-		if parent, err := r.store.GetBot(ctx, bot.ParentBotID); err == nil {
-			bot.LLMModelID = parent.LLMModelID
-			bot.VisionLLMModelID = parent.VisionLLMModelID
-			bot.Model = parent.Model
-			bot.VisionModel = parent.VisionModel
-			bot.ReasoningEffort = parent.ReasoningEffort
-			bot.Temperature = parent.Temperature
-			bot.ContextWindow = parent.ContextWindow
-		}
-	}
-
+	eff := model.ResolveEffectiveBot(ctx, r.store, bot)
 	ownerUserID := r.resolvePodOwner(ctx, pod)
 
+	if eff.TaskOverlay != nil && strings.TrimSpace(eff.TaskOverlay.OverrideID) != "" {
+		overrideID := strings.TrimSpace(eff.TaskOverlay.OverrideID)
+		taskTarget, terr := r.resolveExplicitModel(ctx, ownerUserID, eff.ID, overrideID, "chat", true, true)
+		if terr == nil {
+			if purpose == "vision" {
+				if taskTarget.SupportsVision {
+					return taskTarget, nil
+				}
+				return r.resolveStandardBotModel(ctx, ownerUserID, eff.TaskOverlay.Parent, "vision")
+			}
+			return taskTarget, nil
+		}
+		// Grant budget exhaustion pauses the task as designed and must NEVER
+		// trigger fallback to the parent's model.
+		if errors.Is(terr, model.ErrGrantBudgetExceeded) {
+			return nil, terr
+		}
+		var unavail *model.BotModelUnavailableError
+		if !errors.As(terr, &unavail) {
+			return nil, terr
+		}
+		// Fallback directly to the parent bot's model (never a third model).
+		parentTarget, perr := r.resolveStandardBotModel(ctx, ownerUserID, eff.TaskOverlay.Parent, purpose)
+		if perr != nil {
+			return nil, perr
+		}
+		cause := fallbackCauseFromErr(unavail)
+		parentTarget.TaskFallback = &model.TaskModelFallback{
+			ModelRowID: overrideID,
+			Cause:      cause,
+			Reason:     safeTaskFallbackReason(cause),
+			Source:     eff.TaskOverlay.OverrideSource,
+		}
+		return parentTarget, nil
+	}
+
+	return r.resolveStandardBotModel(ctx, ownerUserID, eff, purpose)
+}
+
+func fallbackCauseFromErr(err *model.BotModelUnavailableError) string {
+	if err != nil && strings.TrimSpace(err.Cause) != "" {
+		return strings.TrimSpace(err.Cause)
+	}
+	return model.TaskFallbackCauseUnavailable
+}
+
+// safeTaskFallbackReason returns a generic, non-leaking human description for a
+// fallback cause so inaccessible model names, wire IDs, or grantors are never
+// disclosed to Pod members.
+func safeTaskFallbackReason(cause string) string {
+	switch cause {
+	case model.TaskFallbackCauseDisabled:
+		return "the task's configured model is disabled"
+	case model.TaskFallbackCauseEndpointDisabled:
+		return "the task's configured model endpoint is disabled"
+	case model.TaskFallbackCauseNoTools:
+		return "the task's configured model does not support tool calling"
+	default:
+		return "the task's configured model was deleted or is no longer accessible"
+	}
+}
+
+func (r *Router) resolveExplicitModel(ctx context.Context, ownerUserID, botID, chosenID, chosenPurpose string, requireTools, isTaskOverride bool) (*model.LLMTarget, error) {
+	if r.store == nil {
+		return nil, &model.BotModelUnavailableError{
+			BotID:      botID,
+			ModelRowID: chosenID,
+			Purpose:    chosenPurpose,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "model store is unavailable",
+		}
+	}
+	acc, err := r.store.GetAccessibleLLMModel(ctx, ownerUserID, chosenID)
+	if err != nil {
+		return nil, &model.BotModelUnavailableError{
+			BotID:      botID,
+			ModelRowID: chosenID,
+			Purpose:    chosenPurpose,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the model was deleted or is no longer accessible to this account",
+		}
+	}
+	if !acc.Model.Enabled {
+		return nil, &model.BotModelUnavailableError{
+			BotID:      botID,
+			ModelRowID: chosenID,
+			ModelLabel: modelDisplayLabel(acc.Model),
+			Purpose:    chosenPurpose,
+			Cause:      model.TaskFallbackCauseDisabled,
+			Reason:     "the model is disabled",
+		}
+	}
+	if !acc.Endpoint.Enabled {
+		reason := fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name)
+		if acc.Granted {
+			reason = "its shared endpoint is disabled"
+		}
+		return nil, &model.BotModelUnavailableError{
+			BotID:      botID,
+			ModelRowID: chosenID,
+			ModelLabel: modelDisplayLabel(acc.Model),
+			Purpose:    chosenPurpose,
+			Cause:      model.TaskFallbackCauseEndpointDisabled,
+			Reason:     reason,
+		}
+	}
+	if requireTools && !acc.Model.SupportsTools {
+		return nil, &model.BotModelUnavailableError{
+			BotID:      botID,
+			ModelRowID: chosenID,
+			ModelLabel: modelDisplayLabel(acc.Model),
+			Purpose:    chosenPurpose,
+			Cause:      model.TaskFallbackCauseNoTools,
+			Reason:     "the model does not support tool calling",
+		}
+	}
+	target, err := r.buildTarget(ctx, acc, ownerUserID)
+	if err != nil {
+		return nil, err
+	}
+	target.IsTaskOverride = isTaskOverride
+	target.RequireTools = requireTools
+	if err := r.checkBudget(ctx, ownerUserID, target); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+func (r *Router) resolveStandardBotModel(ctx context.Context, ownerUserID string, bot model.Bot, purpose string) (*model.LLMTarget, error) {
 	var us *model.UserSettings
 	if r.store != nil && ownerUserID != "" {
 		us, _ = r.store.GetUserSettings(ctx, ownerUserID)
@@ -502,6 +697,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 					BotID:            bot.ID,
 					ModelRowID:       visDefID,
 					Purpose:          "vision",
+					Cause:            model.TaskFallbackCauseUnavailable,
 					Reason:           "your Account Default vision model was deleted or is no longer accessible",
 					IsAccountDefault: true,
 				}
@@ -512,6 +708,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 					ModelRowID:       visDefID,
 					ModelLabel:       modelDisplayLabel(acc.Model),
 					Purpose:          "vision",
+					Cause:            model.TaskFallbackCauseDisabled,
 					Reason:           "your Account Default vision model is disabled",
 					IsAccountDefault: true,
 				}
@@ -526,11 +723,19 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 					ModelRowID:       visDefID,
 					ModelLabel:       modelDisplayLabel(acc.Model),
 					Purpose:          "vision",
+					Cause:            model.TaskFallbackCauseEndpointDisabled,
 					Reason:           reason,
 					IsAccountDefault: true,
 				}
 			}
-			return r.buildTarget(ctx, acc, ownerUserID)
+			target, err := r.buildTarget(ctx, acc, ownerUserID)
+			if err != nil {
+				return nil, err
+			}
+			if err := r.checkBudget(ctx, ownerUserID, target); err != nil {
+				return nil, err
+			}
+			return target, nil
 		} else if strings.TrimSpace(bot.LLMModelID) != "" {
 			chosenID = strings.TrimSpace(bot.LLMModelID)
 			chosenPurpose = "chat"
@@ -540,46 +745,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 		chosenPurpose = "chat"
 	}
 	if chosenID != "" {
-		if r.store == nil {
-			return nil, &model.BotModelUnavailableError{
-				BotID:      bot.ID,
-				ModelRowID: chosenID,
-				Purpose:    chosenPurpose,
-				Reason:     "model store is unavailable",
-			}
-		}
-		acc, err := r.store.GetAccessibleLLMModel(ctx, ownerUserID, chosenID)
-		if err != nil {
-			return nil, &model.BotModelUnavailableError{
-				BotID:      bot.ID,
-				ModelRowID: chosenID,
-				Purpose:    chosenPurpose,
-				Reason:     "the model was deleted or is no longer accessible to this account",
-			}
-		}
-		if !acc.Model.Enabled {
-			return nil, &model.BotModelUnavailableError{
-				BotID:      bot.ID,
-				ModelRowID: chosenID,
-				ModelLabel: modelDisplayLabel(acc.Model),
-				Purpose:    chosenPurpose,
-				Reason:     "the model is disabled",
-			}
-		}
-		if !acc.Endpoint.Enabled {
-			reason := fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name)
-			if acc.Granted {
-				reason = "its shared endpoint is disabled"
-			}
-			return nil, &model.BotModelUnavailableError{
-				BotID:      bot.ID,
-				ModelRowID: chosenID,
-				ModelLabel: modelDisplayLabel(acc.Model),
-				Purpose:    chosenPurpose,
-				Reason:     reason,
-			}
-		}
-		return r.buildTarget(ctx, acc, ownerUserID)
+		return r.resolveExplicitModel(ctx, ownerUserID, bot.ID, chosenID, chosenPurpose, false, false)
 	}
 
 	// 3. Account default model (user_settings.default_llm_model_id).
@@ -588,6 +754,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 		return nil, &model.BotModelUnavailableError{
 			BotID:            bot.ID,
 			Purpose:          purpose,
+			Cause:            model.TaskFallbackCauseUnavailable,
 			Reason:           "no default LLM model is configured for this account",
 			IsAccountDefault: true,
 		}
@@ -599,6 +766,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 			BotID:            bot.ID,
 			ModelRowID:       defID,
 			Purpose:          purpose,
+			Cause:            model.TaskFallbackCauseUnavailable,
 			Reason:           "your Account Default model was deleted or is no longer accessible",
 			IsAccountDefault: true,
 		}
@@ -609,6 +777,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 			ModelRowID:       defID,
 			ModelLabel:       modelDisplayLabel(acc.Model),
 			Purpose:          purpose,
+			Cause:            model.TaskFallbackCauseDisabled,
 			Reason:           "your Account Default model is disabled",
 			IsAccountDefault: true,
 		}
@@ -623,11 +792,19 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 			ModelRowID:       defID,
 			ModelLabel:       modelDisplayLabel(acc.Model),
 			Purpose:          purpose,
+			Cause:            model.TaskFallbackCauseEndpointDisabled,
 			Reason:           reason,
 			IsAccountDefault: true,
 		}
 	}
-	return r.buildTarget(ctx, acc, ownerUserID)
+	target, err := r.buildTarget(ctx, acc, ownerUserID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.checkBudget(ctx, ownerUserID, target); err != nil {
+		return nil, err
+	}
+	return target, nil
 }
 
 func (r *Router) resolvePodOwner(ctx context.Context, pod model.Pod) string {
@@ -684,7 +861,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel,
 			if acc.Granted {
 				return nil, &model.BotModelUnavailableError{
 					ModelRowID: m.ID,
-					ModelLabel: modelDisplayLabel(m),
+					Cause:      model.TaskFallbackCauseUnavailable,
 					Reason:     "the shared model is no longer available",
 				}
 			}
@@ -692,7 +869,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel,
 			if acc.Granted && !owner.IsAdmin() {
 				return nil, &model.BotModelUnavailableError{
 					ModelRowID: m.ID,
-					ModelLabel: modelDisplayLabel(m),
+					Cause:      model.TaskFallbackCauseUnavailable,
 					Reason:     "the shared model is no longer available",
 				}
 			}

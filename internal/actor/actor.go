@@ -329,6 +329,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	suspendedForInterview := false
 	visionWarned := false
 	truncationRetries := 0
+	fallbackRetried := false
+	lastCheckedWindow := 0
 	turnMaxTokens := 0
 
 	// Live voice state across the whole turn (and per LLM iteration).
@@ -369,7 +371,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		if rerr != nil {
 			e.clearLiveStream(pod.ID, bot.ID)
 			var unavail *model.BotModelUnavailableError
-			if errors.As(rerr, &unavail) {
+			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
+				e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", rerr.Error())
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**Model budget exhausted**\n\n%s", rerr.Error()))
+			} else if errors.As(rerr, &unavail) {
 				targetBotID := bot.ID
 				if bot.IsTask() && bot.ParentBotID != "" {
 					targetBotID = bot.ParentBotID
@@ -388,6 +393,25 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			measureOnEarlyExit()
 			return
 		}
+		if bot.IsTask() {
+			e.reconcileTaskFallbackNotice(ctx, pod, &bot, target)
+		}
+		// Pre-turn overflow check: a live switch to a model with a smaller
+		// context window can leave the existing thread over budget before the
+		// first LLM call. Compact first; if still over budget, surface a
+		// legible error instead of looping on provider 400s.
+		if iter == 0 || (lastCheckedWindow > 0 && target != nil && target.ContextWindow > 0 && target.ContextWindow < lastCheckedWindow) {
+			if target != nil && target.ContextWindow > 0 {
+				lastCheckedWindow = target.ContextWindow
+			}
+			if ok, overflowNotice := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
+				e.clearLiveStream(pod.ID, bot.ID)
+				e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, overflowNotice)
+				finishTurnEvents(model.MailboxFailed)
+				return
+			}
+		}
 		modelName := target.ModelID
 		baseMaxTokens := e.maxTokens()
 		if target.MaxTokens > 0 {
@@ -401,6 +425,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		reqMaxTokens := turnMaxTokens
 		reasoningEffort := bot.ReasoningEffort
+		if target.TaskFallback != nil && bot.TaskOverlay != nil && strings.TrimSpace(bot.TaskOverlay.Parent.ReasoningEffort) != "" {
+			reasoningEffort = strings.TrimSpace(bot.TaskOverlay.Parent.ReasoningEffort)
+		}
 		if reasoningEffort == "" && target.DefaultReasoningEffort != "" {
 			reasoningEffort = target.DefaultReasoningEffort
 		}
@@ -602,6 +629,22 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if turnCtx.Err() != nil {
 				// User clicked Stop (or daemon shutting down): mark event done cleanly.
 				finishTurnEvents(model.MailboxDone)
+				measureOnEarlyExit()
+				return
+			}
+			// Mid-turn revocation / disablement / tool-support loss caught by
+			// beforeDispatch on a task override falls back to the parent's model
+			// on re-resolution with a once-only notice rather than failing the
+			// turn. Grant budget exhaustion never triggers fallback.
+			if bot.IsTask() && target != nil && target.IsTaskOverride && !fallbackRetried &&
+				!errors.Is(lerr, model.ErrGrantBudgetExceeded) && errors.Is(lerr, model.ErrBotModelUnavailable) {
+				fallbackRetried = true
+				continue
+			}
+			if errors.Is(lerr, model.ErrGrantBudgetExceeded) {
+				e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", lerr.Error())
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**Model budget exhausted**\n\n%s", lerr.Error()))
+				finishTurnEvents(model.MailboxFailed)
 				measureOnEarlyExit()
 				return
 			}
@@ -837,6 +880,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			ctx:              turnCtx,
 			pod:              pod,
 			bot:              bot,
+			taskTarget:       target,
 			chainID:          turnEv.chainID,
 			hop:              turnEv.hop,
 			requester:        turnEv.requester,
@@ -1201,6 +1245,26 @@ func (e *Engine) resolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 	}, nil
 }
 
+// applyResolvedTargetContext overlays the resolved model's context window onto
+// bot, restoring the parent's explicit ContextWindow when a task fell back to
+// its parent's model.
+func (e *Engine) applyResolvedTargetContext(bot model.Bot, target *model.LLMTarget) model.Bot {
+	if target == nil {
+		return bot
+	}
+	if target.TaskFallback != nil && bot.TaskOverlay != nil && bot.TaskOverlay.Parent.ContextWindow > 0 {
+		bot.ContextWindow = bot.TaskOverlay.Parent.ContextWindow
+	}
+	if target.ContextWindow > 0 {
+		if bot.ContextWindow <= 0 {
+			bot.ContextWindow = target.ContextWindow
+		} else if !target.IsEnvFallback && e.deps.Cfg.DefaultContextTokens > 0 && bot.ContextWindow == e.deps.Cfg.DefaultContextTokens && target.ContextWindow < bot.ContextWindow {
+			bot.ContextWindow = target.ContextWindow
+		}
+	}
+	return bot
+}
+
 // botWithResolvedContext overlays the resolved model's context window onto bot
 // when the bot does not specify an explicit ContextWindow override (0 = inherit),
 // or when an existing pre-Stage-1 bot row still carries the stamped server
@@ -1210,14 +1274,115 @@ func (e *Engine) botWithResolvedContext(ctx context.Context, pod model.Pod, bot 
 	if err != nil || target == nil {
 		return bot, nil
 	}
-	if target.ContextWindow > 0 {
-		if bot.ContextWindow <= 0 {
-			bot.ContextWindow = target.ContextWindow
-		} else if !target.IsEnvFallback && e.deps.Cfg.DefaultContextTokens > 0 && bot.ContextWindow == e.deps.Cfg.DefaultContextTokens && target.ContextWindow < bot.ContextWindow {
-			bot.ContextWindow = target.ContextWindow
+	return e.applyResolvedTargetContext(bot, target), target
+}
+
+// reconcileTaskFallbackNotice emits a UI-only system notice at most once per
+// (failed model, cause) when a task falls back to its parent's model, and
+// clears the stored notice key when the task's model becomes available again.
+func (e *Engine) reconcileTaskFallbackNotice(ctx context.Context, pod model.Pod, bot *model.Bot, target *model.LLMTarget) {
+	if bot == nil || !bot.IsTask() || e.deps.Store == nil || target == nil {
+		return
+	}
+	if target.TaskFallback != nil {
+		key := target.TaskFallback.NoticedKey()
+		if key == "" || bot.TaskFallbackNoticedKey == key {
+			return
+		}
+		notice := fmt.Sprintf("Task model unavailable (%s); falling back to parent bot's model.", target.TaskFallback.Reason)
+		saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+			BotID:     bot.ID,
+			PodID:     pod.ID,
+			Role:      "system",
+			EventType: model.EventSystemNotice,
+			Sender:    "ratchet",
+			Content:   notice,
+			CreatedAt: time.Now().UTC(),
+		})
+		if err == nil {
+			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+		}
+		if serr := e.deps.Store.SetTaskFallbackNoticedKey(ctx, bot.ID, key); serr == nil {
+			bot.TaskFallbackNoticedKey = key
+		}
+		e.recordLog("warn", "llm", pod, *bot, "Task model fallback", notice)
+		return
+	}
+	if bot.TaskFallbackNoticedKey != "" {
+		if serr := e.deps.Store.SetTaskFallbackNoticedKey(ctx, bot.ID, ""); serr == nil {
+			bot.TaskFallbackNoticedKey = ""
 		}
 	}
-	return bot, target
+}
+
+// promptBudgetForWindow mirrors compaction.Compactor.promptBudget so pre-turn
+// overflow checks enforce the exact same usable prompt token ceiling.
+func promptBudgetForWindow(window, replyReserve int) int {
+	if window <= 0 {
+		return 0
+	}
+	if replyReserve <= 0 {
+		replyReserve = 16384
+	}
+	if replyReserve > window/2 {
+		replyReserve = window / 2
+	}
+	if budget := window - replyReserve; budget > 0 {
+		return budget
+	}
+	return 0
+}
+
+// ensureFitsContextWindow checks whether the assembled prompt exceeds the
+// resolved model's prompt budget (e.g. after a live switch to a smaller-window
+// task model). If over budget, it runs automatic compaction first and rebuilds
+// the prompt; if still over budget, it returns ok=false with a legible notice.
+func (e *Engine) ensureFitsContextWindow(
+	ctx, turnCtx context.Context,
+	pod model.Pod,
+	bot model.Bot,
+	target *model.LLMTarget,
+	systemPrefix string,
+	checkpoint **model.Checkpoint,
+	recent *[]model.Message,
+	promptRecent *[]model.Message,
+	chatMsgs *[]model.ChatMessage,
+	turnMedia *[]podMediaFile,
+) (bool, string) {
+	if e.deps.Compactor == nil || target == nil {
+		return true, ""
+	}
+	ctxBot := e.applyResolvedTargetContext(bot, target)
+	overhead := e.promptOverheadFor(pod, ctxBot, target)
+	usage := e.deps.Compactor.ContextUsage(ctxBot, *checkpoint, *promptRecent, systemPrefix, overhead)
+	budget := promptBudgetForWindow(usage.Window, overhead.MaxTokens)
+	if usage.Window <= 0 || budget <= 0 || usage.Tokens <= budget {
+		return true, ""
+	}
+	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
+	ctxBot.Model = target.ModelID
+	cp, cerr := e.deps.Compactor.Compact(turnCtx, pod, ctxBot, systemPrefix, overhead)
+	e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
+	if cerr == nil && cp != nil {
+		_ = e.deps.Store.SetBotActiveCheckpoint(ctx, bot.ID, cp.ID)
+		e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
+		*checkpoint = cp
+		newRecent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, cp.CoveredThroughSeq)
+		*recent = newRecent
+		*promptRecent = e.preparePromptMessages(ctx, pod, bot, cp, newRecent)
+		rebuilt := e.deps.Compactor.BuildPromptMessages(systemPrefix, cp, *promptRecent)
+		rebuilt, media := e.enrichMessagesWithPodMedia(pod, rebuilt)
+		*chatMsgs = rebuilt
+		*turnMedia = media
+		usage = e.deps.Compactor.ContextUsage(ctxBot, *checkpoint, *promptRecent, systemPrefix, overhead)
+		e.recordContextUsage(pod, bot.ID, usage)
+		if usage.Tokens <= budget {
+			return true, ""
+		}
+	} else {
+		e.recordContextUsage(pod, bot.ID, usage)
+	}
+	return false, fmt.Sprintf("**Context exceeds model window (%d / %d tokens)**\n\nThis conversation exceeds the selected model's prompt budget (%d tokens within a %d-token window) even after attempting compaction. Switch to a model with a larger context window or start a new task.", usage.Tokens, usage.Window, budget, usage.Window)
 }
 
 func sanitizeResolveError(err error) string {
@@ -1562,7 +1727,8 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 	var b strings.Builder
 	b.WriteString(builtin)
 	if bot.IsTask() {
-		b.WriteString(e.taskSystemSection(ctx, bot))
+		withhold := e.isTaskParentContextWithheld(ctx, pod, bot, nil)
+		b.WriteString(e.taskSystemSection(ctx, bot, withhold))
 	}
 	if custom := strings.TrimSpace(bot.SystemPrompt); custom != "" {
 		b.WriteString("\n## Bot Custom Instructions\n")
@@ -1822,6 +1988,7 @@ type toolCtx struct {
 	ctx              context.Context
 	pod              model.Pod
 	bot              model.Bot
+	taskTarget       *model.LLMTarget
 	chainID          string
 	hop              int
 	requester        taskRequester

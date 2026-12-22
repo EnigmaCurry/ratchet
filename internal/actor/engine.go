@@ -1125,9 +1125,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		e.recordLog("error", "compaction", pod, bot, "Manual context compaction failed", rerr.Error())
 		return nil, rerr
 	}
-	if bot.ContextWindow <= 0 && target.ContextWindow > 0 {
-		bot.ContextWindow = target.ContextWindow
-	}
+	bot = e.applyResolvedTargetContext(bot, target)
 	bot.Model = target.ModelID
 	cp, err := e.deps.Compactor.CompactNow(compactCtx, pod, bot, prefix)
 	if err != nil {

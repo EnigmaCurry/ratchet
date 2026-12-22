@@ -953,6 +953,10 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 			reqModel = resolved.ModelID
 		}
 	}
+	maxTok := summaryMaxTokens + summaryReasoningHeadroom
+	if target != nil && target.MaxTokensCeiling > 0 && maxTok > target.MaxTokensCeiling {
+		maxTok = target.MaxTokensCeiling
+	}
 	usageBotID, usageTaskID := model.BotUsageIDs(bot)
 	req := model.ChatRequest{
 		Priority: priority,
@@ -965,7 +969,7 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},
 		// The summary is asked to stay under summaryMaxTokens; the headroom
 		// is for a reasoning model's thinking, which shares max_tokens.
-		MaxTokens: summaryMaxTokens + summaryReasoningHeadroom,
+		MaxTokens: maxTok,
 	}
 	var out strings.Builder
 	resp, err := c.llm.CompleteStream(ctx, req, func(d model.StreamDelta) {

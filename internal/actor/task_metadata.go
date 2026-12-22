@@ -127,7 +127,21 @@ func (e *Engine) inferTaskMetadata(ctx context.Context, pod model.Pod, task mode
 	if r := []rune(firstPrompt); len(r) > taskMetadataMaxPrompt {
 		firstPrompt = string(r[:taskMetadataMaxPrompt]) + "..."
 	}
-	target, rerr := e.resolveBotModel(ctx, pod, task, "chat")
+	// Task title & description generation always stays on the parent bot's model
+	// while still attributing the usage row to (parent.ID, task.ID).
+	metaBot := task
+	if task.IsTask() && task.ParentBotID != "" {
+		if e.deps.Store != nil {
+			if parent, perr := e.deps.Store.GetBot(ctx, task.ParentBotID); perr == nil {
+				metaBot = parent
+			} else if task.TaskOverlay != nil {
+				metaBot = task.TaskOverlay.Parent
+			}
+		} else if task.TaskOverlay != nil {
+			metaBot = task.TaskOverlay.Parent
+		}
+	}
+	target, rerr := e.resolveBotModel(ctx, pod, metaBot, "chat")
 	if rerr != nil {
 		return
 	}
