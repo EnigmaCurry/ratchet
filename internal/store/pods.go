@@ -420,6 +420,9 @@ func (s *SQLiteStore) ResetPodHistory(ctx context.Context, podID string) error {
 		{`DELETE FROM speech_events WHERE pod_id = ?`, []any{podID}},
 		{`DELETE FROM checkpoints WHERE bot_id IN (` + podBots + `)`, []any{podID}},
 		{`DELETE FROM mailbox_events WHERE pod_id = ?`, []any{podID}},
+		// Advance Matrix bridge_from inside the same transaction so wiping
+		// mailbox_events never reopens replay of pre-reset Matrix events.
+		{`UPDATE matrix_rooms SET bridge_from = ? WHERE bot_id IN (` + podBots + `)`, []any{toNanos(nowUTC()), podID}},
 		{`DELETE FROM task_chains WHERE pod_id = ?`, []any{podID}},
 		{`DELETE FROM cached_bot_memory WHERE bot_id IN (` + podBots + `)`, []any{podID}},
 		{`DELETE FROM cached_pod_skills WHERE pod_id = ?`, []any{podID}},

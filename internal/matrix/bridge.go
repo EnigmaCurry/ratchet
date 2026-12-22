@@ -21,9 +21,6 @@ const (
 	maxBackoff        = 5 * time.Minute
 	noticeTimeout     = 30 * time.Second
 	messageBatch      = 50
-	// clockSkew tolerates a homeserver clock slightly behind Ratchet's when
-	// deciding whether an event predates the moment bridging was switched on.
-	clockSkew = 10 * time.Second
 	// maxAdmitAttempts stops one event that can never be stored from holding
 	// up every later one.
 	maxAdmitAttempts = 5
@@ -71,6 +68,9 @@ type Store interface {
 	ListMatrixCleanup(ctx context.Context) ([]model.MatrixCleanup, error)
 	AddMatrixCleanup(ctx context.Context, c model.MatrixCleanup) error
 	DeleteMatrixCleanup(ctx context.Context, roomID string) error
+
+	HasMatrixSeenEvent(ctx context.Context, eventID string) (bool, error)
+	RecordMatrixSeenEvent(ctx context.Context, eventID string, at time.Time) error
 }
 
 // Engine delivers a message to a bot's main thread. Repeating a requestID must
@@ -233,15 +233,33 @@ func (b *Bridge) onHistoryReset(podID string) {
 	})
 }
 
-// sendNotice posts a best-effort notice from a room's ghost.
-func (b *Bridge) sendNotice(ctx context.Context, r model.MatrixRoom, text string) {
-	if err := b.client.SendMessage(ctx, r.RoomID, b.ghostID(r.BotID), "ratchet-notice-"+uuid.NewString(), notice(text)); err != nil {
+// sendNotice posts a best-effort notice from a room's ghost. If txnID is empty,
+// a random one is generated.
+func (b *Bridge) sendNoticeWithTxn(ctx context.Context, r model.MatrixRoom, txnID, text string) {
+	if txnID == "" {
+		txnID = "ratchet-notice-" + uuid.NewString()
+	}
+	if err := b.client.SendMessage(ctx, r.RoomID, b.ghostID(r.BotID), txnID, notice(text)); err != nil {
 		log.Printf("ratchet [WARN] matrix: notice in %s: %v", r.RoomID, err)
 	}
 }
 
+func (b *Bridge) sendNotice(ctx context.Context, r model.MatrixRoom, text string) {
+	b.sendNoticeWithTxn(ctx, r, "", text)
+}
+
 func (b *Bridge) noticeLater(r model.MatrixRoom, text string) {
 	b.spawn(noticeTimeout, func(ctx context.Context) { b.sendNotice(ctx, r, text) })
+}
+
+// noticeLaterForEvent posts a notice keyed to an inbound event ID so retried
+// batches are deduplicated by the homeserver.
+func (b *Bridge) noticeLaterForEvent(r model.MatrixRoom, eventID, text string) {
+	txnID := ""
+	if eventID != "" {
+		txnID = "ratchet-notice-" + eventID
+	}
+	b.spawn(noticeTimeout, func(ctx context.Context) { b.sendNoticeWithTxn(ctx, r, txnID, text) })
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +301,9 @@ func (b *Bridge) forgetAttempts(id string) {
 
 // handleEvent delivers or rejects one event. An error means "try again".
 func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
+	if ev.ID == "" {
+		return nil
+	}
 	switch ev.Type {
 	case "m.room.message", "m.room.encrypted", "m.room.member":
 	default:
@@ -295,8 +316,17 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
-	sent := time.UnixMilli(ev.Timestamp)
-	stale := sent.Before(room.BridgeFrom.Add(-clockSkew))
+	seen, err := b.store.HasMatrixSeenEvent(ctx, ev.ID)
+	if err != nil {
+		return err
+	}
+	if seen {
+		return nil
+	}
+	// Events predating bridge_from (when bridging was last enabled, re-invited,
+	// or reset) are never delivered, with no backward grace window. Compare at
+	// millisecond precision to match Matrix's origin_server_ts.
+	stale := ev.Timestamp < room.BridgeFrom.UnixMilli()
 
 	if ev.Type == "m.room.member" {
 		var c struct {
@@ -304,8 +334,10 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		}
 		_ = json.Unmarshal(ev.Content, &c)
 		if !stale && ev.StateKey != nil && *ev.StateKey == room.MXID && (c.Membership == "leave" || c.Membership == "ban") {
-			_, err := b.store.SetMatrixRoomState(ctx, room.BotID, model.MatrixRoomActive, model.MatrixRoomLeft)
-			return err
+			if _, err := b.store.SetMatrixRoomState(ctx, room.BotID, model.MatrixRoomActive, model.MatrixRoomLeft); err != nil {
+				return err
+			}
+			_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		}
 		return nil
 	}
@@ -320,23 +352,32 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		}
 		return nil
 	}
-	if room.State != model.MatrixRoomActive {
-		b.noticeLater(room, "Not delivered: this bot isn't connected to Matrix right now.")
-		return nil
-	}
+	// Check staleness before replying to an idle/left room so old replayed
+	// events never spam stopped rooms or trigger prompts.
 	if stale {
 		return nil
 	}
+	var text, problem string
+	if ev.Type == "m.room.message" {
+		text, problem = messageText(ev.Content)
+		// Ignore m.notice, redacted, and empty events silently even in idle rooms.
+		if text == "" && problem == "" {
+			return nil
+		}
+	}
+	if room.State != model.MatrixRoomActive {
+		b.noticeLaterForEvent(room, ev.ID, "Not delivered: this bot isn't connected to Matrix right now.")
+		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
+		return nil
+	}
 	if ev.Type == "m.room.encrypted" {
-		b.noticeLater(room, "Not delivered: Ratchet can't read encrypted messages.")
+		b.noticeLaterForEvent(room, ev.ID, "Not delivered: Ratchet can't read encrypted messages.")
+		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		return nil
 	}
-	text, problem := messageText(ev.Content)
 	if problem != "" {
-		b.noticeLater(room, problem)
-		return nil
-	}
-	if text == "" {
+		b.noticeLaterForEvent(room, ev.ID, problem)
+		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		return nil
 	}
 	_, err = b.engine.SendUserMessageFrom(ctx, room.BotID, owner, text, model.MessageOriginMatrix, "matrix:"+ev.ID)
@@ -346,6 +387,7 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
+	_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 	b.spawn(noticeTimeout, func(ctx context.Context) {
 		_ = b.client.MarkRead(ctx, room.RoomID, b.ghostID(room.BotID), ev.ID)
 	})

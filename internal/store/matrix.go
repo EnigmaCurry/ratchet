@@ -274,11 +274,15 @@ func (s *SQLiteStore) ListMatrixRooms(ctx context.Context, podID string) ([]mode
 
 // CreateMatrixRoom records a bot's new room.
 func (s *SQLiteStore) CreateMatrixRoom(ctx context.Context, r model.MatrixRoom) error {
+	from := r.BridgeFrom
+	if from.IsZero() {
+		from = nowUTC()
+	}
 	return s.saveMatrixRoomID(ctx, model.MatrixCleanup{RoomID: r.RoomID, Kind: model.MatrixCleanupBot, RefID: r.BotID, MXID: r.MXID},
-		`INSERT INTO matrix_rooms (bot_id, room_id, mxid, state, last_error)
-		 SELECT b.id, ?2, ?3, ?4, ?5 FROM bots b JOIN matrix_pods mp ON mp.pod_id = b.pod_id
+		`INSERT INTO matrix_rooms (bot_id, room_id, mxid, state, bridge_from, last_error)
+		 SELECT b.id, ?2, ?3, ?4, ?5, ?6 FROM bots b JOIN matrix_pods mp ON mp.pod_id = b.pod_id
 		 WHERE b.id = ?1 AND NOT EXISTS (SELECT 1 FROM matrix_cleanup WHERE room_id = ?2)`,
-		r.BotID, r.RoomID, r.MXID, r.State, r.LastError)
+		r.BotID, r.RoomID, r.MXID, r.State, toNanos(from), r.LastError)
 }
 
 // ResumeMatrixRoom starts bridging a room from now on: Matrix events before
@@ -379,6 +383,42 @@ func (s *SQLiteStore) AddMatrixCleanup(ctx context.Context, c model.MatrixCleanu
 func (s *SQLiteStore) DeleteMatrixCleanup(ctx context.Context, roomID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM matrix_cleanup WHERE room_id = ?`, roomID)
 	return err
+}
+
+const matrixDedupRetention = 7 * 24 * time.Hour
+
+// HasMatrixSeenEvent reports whether an inbound Matrix event ID has already
+// been handled.
+func (s *SQLiteStore) HasMatrixSeenEvent(ctx context.Context, eventID string) (bool, error) {
+	if eventID == "" {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM matrix_seen_events WHERE event_id = ?`, eventID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// RecordMatrixSeenEvent persists an inbound Matrix event ID so retried batches
+// or history resets never reprocess it, pruning rows older than the retention
+// window.
+func (s *SQLiteStore) RecordMatrixSeenEvent(ctx context.Context, eventID string, at time.Time) error {
+	if eventID == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = nowUTC()
+	}
+	cutoff := toNanos(at.Add(-matrixDedupRetention))
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO matrix_seen_events (event_id, seen_at) VALUES (?, ?)`, eventID, toNanos(at)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM matrix_seen_events WHERE seen_at < ?`, cutoff)
+		return err
+	})
 }
 
 func (s *SQLiteStore) inTx(ctx context.Context, fn func(*sql.Tx) error) error {

@@ -386,6 +386,13 @@ var schemaStatements = []string{
 	`CREATE TRIGGER IF NOT EXISTS matrix_pods_ad AFTER DELETE ON matrix_pods WHEN old.space_room_id != '' BEGIN
 		INSERT OR REPLACE INTO matrix_cleanup (room_id, kind, ref_id, mxid) VALUES (old.space_room_id, 'pod', old.pod_id, old.mxid);
 	END;`,
+	// Processed inbound Matrix event IDs; survives ResetPodHistory so wiping
+	// mailbox_events never reopens the deduplication window.
+	`CREATE TABLE IF NOT EXISTS matrix_seen_events (
+		event_id TEXT PRIMARY KEY,
+		seen_at  INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_matrix_seen_events_seen ON matrix_seen_events(seen_at);`,
 
 	`CREATE TABLE IF NOT EXISTS push_devices (
 		id                 TEXT PRIMARY KEY,

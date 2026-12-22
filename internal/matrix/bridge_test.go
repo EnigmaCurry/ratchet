@@ -1156,3 +1156,102 @@ func TestKickOldMXIDBeforeInviteAndRetryOnFailure(t *testing.T) {
 		return r.State == model.MatrixRoomActive && r.MXID == thirdMe
 	})
 }
+
+func TestInboundTemporalReplayAndResetHistory(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+
+	// 1. Stale event (1 hour old) and m.notice in an idle room must NOT post
+	// "isn't connected to Matrix right now".
+	if err := e.b.SetPodEnabled(ctx, e.pod, false); err != nil {
+		t.Fatal(err)
+	}
+	oldEv := e.event(me, "ancient message")
+	oldEv.Timestamp = time.Now().Add(-time.Hour).UnixMilli()
+	noticeEv := e.event(me, "bot notice")
+	noticeEv.Content = json.RawMessage(`{"msgtype":"m.notice","body":"bot notice"}`)
+	e.handle(oldEv, noticeEv)
+	// Also verify empty event ID is silently ignored.
+	emptyID := e.event(me, "no id")
+	emptyID.ID = ""
+	e.handle(emptyID)
+	// Drain background spawns by restarting or checking after a short pause;
+	// verify no notice was sent.
+	e.stop()
+	if got := e.posted(); strings.Contains(got, "isn't connected to Matrix right now") {
+		t.Fatalf("stale or notice event triggered idle-room reply: %q", got)
+	}
+	e.start()
+
+	// 2. Message sent 2 seconds BEFORE turning Pod back ON must NOT be
+	// delivered (no backward clockSkew allowance).
+	sentWhileOff := e.event(me, "typed while bridge was off")
+	sentWhileOff.Timestamp = time.Now().Add(-2 * time.Second).UnixMilli()
+	e.enable()
+	e.handle(sentWhileOff)
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("message predating bridge_from was delivered: %q", got)
+	}
+
+	// 3. Delayed leave event older than the latest invite/enable must NOT flip
+	// the room back to left.
+	leaveEv := e.event(me, "")
+	leaveEv.Type = "m.room.member"
+	sk := me
+	leaveEv.StateKey = &sk
+	leaveEv.Content = json.RawMessage(`{"membership":"leave"}`)
+	leaveEv.Timestamp = time.Now().Add(-2 * time.Second).UnixMilli()
+	e.handle(leaveEv)
+	if st := e.room().State; st != model.MatrixRoomActive {
+		t.Fatalf("delayed pre-reinvite leave event changed room state to %s, want active", st)
+	}
+
+	// 4. Retrying a batch [imageEv, textEv] after textEv fails transiently must
+	// not post duplicate notices for imageEv.
+	beforeNotices := len(e.hs.bodies(e.room().RoomID))
+	imgEv := e.event(me, "")
+	imgEv.Content = json.RawMessage(`{"msgtype":"m.image","body":"pic.png"}`)
+	txtEv := e.event(me, "retry me")
+	e.eng.err = errors.New("database is locked")
+	if err := e.b.HandleEvents(ctx, []Event{imgEv, txtEv}); err == nil {
+		t.Fatal("expected error for transient textEv failure")
+	}
+	e.eng.err = nil
+	e.handle(imgEv, txtEv)
+	e.eventually("single notice posted", func() bool {
+		return len(e.hs.bodies(e.room().RoomID)) == beforeNotices+1
+	})
+	e.stop()
+	if got := len(e.hs.bodies(e.room().RoomID)); got != beforeNotices+1 {
+		t.Fatalf("expected exactly 1 notice for retried batch, got %d", got-beforeNotices)
+	}
+	e.start()
+
+	// 5. ResetPodHistory must not reopen the dedup window: neither replaying
+	// a previously delivered event (even from the same millisecond) nor
+	// delivering an unseen pre-reset event may execute, while a new post-reset
+	// event is delivered normally.
+	preResetDelivered := e.event(me, "before reset")
+	e.handle(preResetDelivered)
+	preResetUnseen := e.event(me, "unseen before reset")
+	preResetUnseen.Timestamp = time.Now().Add(-50 * time.Millisecond).UnixMilli()
+	if err := e.st.ResetPodHistory(ctx, e.pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate mailbox_events being wiped (fakeEngine.seen is cleared to match).
+	e.eng.mu.Lock()
+	e.eng.seen = map[string]bool{}
+	e.eng.mu.Unlock()
+
+	e.handle(preResetDelivered, preResetUnseen)
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("ResetPodHistory reopened replay window: %q", got)
+	}
+	postReset := e.event(me, "after reset")
+	e.handle(postReset)
+	if got := e.prompts(); len(got) != 1 || got[0] != "after reset" {
+		t.Fatalf("post-reset prompt = %q, want [after reset]", got)
+	}
+}
