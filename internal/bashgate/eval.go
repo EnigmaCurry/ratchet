@@ -415,6 +415,11 @@ type astExtractor struct {
 	leadingGlobReason string
 	loopDepth         int
 	hasFileRedirect   bool
+
+	// stdinFed is true inside a statement whose standard input is a pipe or a
+	// redirection. Command substitutions there read the same input, as in
+	// `{ X=$(python3 /dev/stdin); } <<< CODE`.
+	stdinFed bool
 }
 
 func (p *astExtractor) noteLeadingGlob(reason string) {
@@ -521,6 +526,9 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 		}
 		stmtPipeOrStdin := hasPipeOrStdin
 		stmtDynHdoc := false
+		outerFed := p.stdinFed
+		defer func() { p.stdinFed = outerFed }()
+		p.stdinFed = p.stdinFed || hasPipeOrStdin
 		for _, rd := range n.Redirs {
 			isStdin, dynHdoc := p.checkRedirect(rd)
 			if p.opaque {
@@ -528,6 +536,7 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 			}
 			if isStdin {
 				stmtPipeOrStdin = true
+				p.stdinFed = true // later redirections expand after this one applies
 			}
 			if dynHdoc {
 				stmtDynHdoc = true
@@ -1357,7 +1366,7 @@ func (p *astExtractor) evalCmdSubst(cs *syntax.CmdSubst) {
 		return
 	}
 	p.substDepth++
-	p.walkStmts(cs.Stmts, false)
+	p.walkStmts(cs.Stmts, p.stdinFed)
 	p.substDepth--
 }
 
@@ -1646,7 +1655,11 @@ func isExecEnvVar(name string) bool {
 		"LUA_INIT", "LUA_PATH", "LUA_CPATH",
 		"PHP_INI_SCAN_DIR", "PHPRC",
 		"AWKPATH", "AWKLIBPATH",
-		"AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE":
+		"AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+		"SYSTEM_WGETRC", // wget: system-wide settings file
+		"TAPE",          // tar: default archive, HOST:FILE starts a remote shell
+		"GZIP",          // gzip (tar -z): extra options
+		"QLOGDIR":       // curl: writes log files there
 		return true
 	}
 	for _, pfx := range []string{
@@ -1654,6 +1667,13 @@ func isExecEnvVar(name string) bool {
 		"DOCKER_", "HELM_", "AWS_", "PYTHON", "PERL", "RUBY", "NODE_", "NPM_",
 		"GO", "CARGO_", "RUST", "JAVA_", "LD_", "DYLD_", "BASH_", "XDG_",
 		"LUA_INIT_", "OPENSSL_",
+		"SSL",           // curl, wget: SSLKEYLOGFILE writes a file, SSL_CERT_* replace the trusted roots
+		"GNUTLS_",       // wget: settings and key log files
+		"KRB5", "SASL_", // curl, ssh: settings and plugin folders
+		"LDAP",          // curl: settings files
+		"LESS",          // git's pager: options and key files can run commands
+		"TERRAFORM_",    // terraform: old name of TF_CLI_CONFIG_FILE
+		"DIGITALOCEAN_", // doctl: server, token and context
 	} {
 		if strings.HasPrefix(n, pfx) {
 			return true
