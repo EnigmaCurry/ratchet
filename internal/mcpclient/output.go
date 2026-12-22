@@ -102,7 +102,7 @@ func FormatToolsSummary(w io.Writer, serverName string, tools []Tool, asJSON boo
 		for _, t := range tools {
 			items = append(items, toolSummary{
 				Name:        redactor.Redact(t.Name),
-				Description: redactor.Redact(collapseOneLine(t.Description, 240)),
+				Description: collapseOneLine(redactor.Redact(t.Description), 240),
 			})
 		}
 		var buf bytes.Buffer
@@ -116,13 +116,13 @@ func FormatToolsSummary(w io.Writer, serverName string, tools []Tool, asJSON boo
 	}
 
 	var body strings.Builder
-	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(serverName, 140))
+	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(redactor.Redact(serverName), 140))
 	if len(tools) == 0 {
 		body.WriteString("(no tools advertised)\n")
 	} else {
 		for _, t := range tools {
-			tName := collapseOneLine(t.Name, 140)
-			desc := collapseOneLine(t.Description, 140)
+			tName := collapseOneLine(redactor.Redact(t.Name), 140)
+			desc := collapseOneLine(redactor.Redact(t.Description), 140)
 			if desc != "" {
 				fmt.Fprintf(&body, "%s\t%s\n", tName, desc)
 			} else {
@@ -149,7 +149,7 @@ func FormatToolDetail(w io.Writer, serverName string, tool Tool, asJSON bool, re
 		return err
 	}
 	var body strings.Builder
-	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(serverName, 140))
+	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(redactor.Redact(serverName), 140))
 	fmt.Fprintf(&body, "Tool: %s\n", tool.Name)
 	if strings.TrimSpace(tool.Description) != "" {
 		fmt.Fprintf(&body, "Description: %s\n", strings.TrimSpace(tool.Description))
@@ -253,7 +253,7 @@ func FormatCallResult(w io.Writer, serverName, toolName string, res *CallToolRes
 					}
 				}
 			case "resource_link":
-				writeSection(fmt.Sprintf("[resource_link: %s (%s) %s]", nonEmpty(c.Name, c.URI), c.URI, collapseOneLine(c.Description, 140)))
+				writeSection(fmt.Sprintf("[resource_link: %s (%s) %s]", nonEmpty(c.Name, c.URI), c.URI, collapseOneLine(opts.Redactor.Redact(c.Description), 140)))
 			default:
 				raw, _ := json.Marshal(c)
 				writeSection(fmt.Sprintf("[%s] %s", c.Type, string(raw)))
@@ -273,8 +273,8 @@ func FormatCallResult(w io.Writer, serverName, toolName string, res *CallToolRes
 	fullText := opts.Redactor.Redact(body.String())
 
 	var renderedBody strings.Builder
-	fmt.Fprintf(&renderedBody, "Server: %s\n", collapseOneLine(serverName, 140))
-	fmt.Fprintf(&renderedBody, "Tool: %s\n", collapseOneLine(toolName, 140))
+	fmt.Fprintf(&renderedBody, "Server: %s\n", collapseOneLine(opts.Redactor.Redact(serverName), 140))
+	fmt.Fprintf(&renderedBody, "Tool: %s\n", collapseOneLine(opts.Redactor.Redact(toolName), 140))
 	if res != nil && res.IsError {
 		renderedBody.WriteString("Status: isError=true\n")
 	}
@@ -504,7 +504,7 @@ func openOrCreateChildRoot(parent *os.Root, anchor, seg string) (*os.Root, error
 			return nil, fmt.Errorf("stat %q under %s: %w", seg, anchor, err)
 		}
 		// Mkdir operates on the parent directory fd and never follows symlinks.
-		if merr := parent.Mkdir(seg, 0o755); merr != nil && !errors.Is(merr, os.ErrExist) {
+		if merr := parent.Mkdir(seg, 0o700); merr != nil && !errors.Is(merr, os.ErrExist) {
 			return nil, fmt.Errorf("mkdir %q under %s: %w", seg, anchor, merr)
 		}
 		st, err = parent.Lstat(seg)

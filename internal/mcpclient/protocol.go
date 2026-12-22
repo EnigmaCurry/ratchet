@@ -26,6 +26,11 @@ const (
 
 	// MaxToolPages bounds tools/list pagination to guard against cursor loops.
 	MaxToolPages = 100
+
+	// MaxServerRequests bounds unsolicited server-to-client JSON-RPC requests
+	// refused during a single Call so a hostile server cannot trigger unbounded
+	// refusal POSTs or writes.
+	MaxServerRequests = 16
 )
 
 // UsageConfigError indicates bad CLI usage, invalid mcp.json, unknown/disabled

@@ -243,7 +243,7 @@ func runTools(ctx context.Context, cfg *Config, serverName, toolName string, fl 
 	if toolName != "" {
 		t, found := findTool(tools, toolName)
 		if !found {
-			return &ValidationError{Msg: unknownToolMessage(serverName, toolName, tools)}
+			return &ValidationError{Msg: unknownToolMessageRedacted(serverName, toolName, tools, redactor)}
 		}
 		return FormatToolDetail(opts.Stdout, serverName, t, fl.asJSON, redactor)
 	}
@@ -299,7 +299,7 @@ func runCall(ctx context.Context, cfg *Config, serverName, toolName, argSpec str
 	}
 	tool, found := findTool(tools, toolName)
 	if !found {
-		return &ValidationError{Msg: unknownToolMessage(serverName, toolName, tools)}
+		return &ValidationError{Msg: unknownToolMessageRedacted(serverName, toolName, tools, redactor)}
 	}
 
 	validatedArgs, err := ValidateArguments(tool, rawArgs)
@@ -393,14 +393,18 @@ func findTool(tools []Tool, name string) (Tool, bool) {
 }
 
 func unknownToolMessage(serverName, toolName string, tools []Tool) string {
+	return unknownToolMessageRedacted(serverName, toolName, tools, nil)
+}
+
+func unknownToolMessageRedacted(serverName, toolName string, tools []Tool, redactor *Redactor) string {
 	names := make([]string, 0, len(tools))
 	for _, t := range tools {
-		names = append(names, collapseOneLine(t.Name, 140))
+		names = append(names, collapseOneLine(redactor.Redact(t.Name), 140))
 	}
 	sort.Strings(names)
 	var body strings.Builder
-	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(serverName, 140))
-	fmt.Fprintf(&body, "Requested tool: %s\n", collapseOneLine(toolName, 140))
+	fmt.Fprintf(&body, "Server: %s\n", collapseOneLine(redactor.Redact(serverName), 140))
+	fmt.Fprintf(&body, "Requested tool: %s\n", collapseOneLine(redactor.Redact(toolName), 140))
 	if len(names) == 0 {
 		body.WriteString("Available tools: (none advertised)\n")
 	} else if len(names) > 15 {
@@ -408,7 +412,7 @@ func unknownToolMessage(serverName, toolName string, tools []Tool) string {
 	} else {
 		fmt.Fprintf(&body, "Available tools: %s\n", strings.Join(names, ", "))
 	}
-	return frameUntrustedError("unknown MCP tool", body.String(), nil)
+	return frameUntrustedError("unknown MCP tool", body.String(), redactor)
 }
 
 // parseFlexibleArgs accepts flags before or after the subcommand so both

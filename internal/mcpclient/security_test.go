@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -921,5 +922,343 @@ func TestHTTPCloseDeleteAlsoRefusesRedirects(t *testing.T) {
 	}
 	if secondHits.Load() != 0 {
 		t.Fatalf("DELETE redirect contacted second origin %d time(s)", secondHits.Load())
+	}
+}
+
+func TestHTTPStatusReasonPhraseNotPrintedOutsideFrame(t *testing.T) {
+	cases := []struct {
+		name         string
+		rawResponse  string
+		wantContains string
+	}{
+		{
+			name:         "500 with body",
+			rawResponse:  "HTTP/1.1 500 REASON_INJECT_500\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+			wantContains: "HTTP 500 Internal Server Error",
+		},
+		{
+			name:         "502 empty body",
+			rawResponse:  "HTTP/1.1 502 REASON_INJECT_502\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			wantContains: "HTTP 502 Bad Gateway",
+		},
+		{
+			name:         "302 redirect",
+			rawResponse:  "HTTP/1.1 302 REASON_INJECT_302\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			wantContains: "HTTP 302 Found",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				_, _ = conn.Read(buf)
+				_, _ = conn.Write([]byte(tc.rawResponse))
+			}()
+
+			tr, err := NewHTTPTransport(ExpandedServer{
+				ResolvedServer: ResolvedServer{Name: "raw", Transport: TransportHTTP, URL: "http://" + ln.Addr().String() + "/mcp"},
+			}, nil, NewRedactor(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = tr.Call(context.Background(), 1, "initialize", map[string]any{})
+			if err == nil {
+				t.Fatal("expected HTTP error")
+			}
+			if strings.Contains(err.Error(), "REASON_INJECT_") {
+				t.Fatalf("raw server HTTP reason phrase leaked into error: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantContains) {
+				t.Fatalf("expected %q in error, got: %v", tc.wantContains, err)
+			}
+		})
+	}
+}
+
+func TestDebugQuotesAndCapsUntrustedServerFields(t *testing.T) {
+	injected := "notifications/evil\nINJECTED_LINE_" + strings.Repeat("Z", 300)
+
+	// 1. SSE notification and server request debug lines.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		mJSON, _ := json.Marshal(injected)
+		_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"method\":%s}\n\n", mJSON)
+		_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":%s}\n\n", mJSON)
+		_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"ok\":true}}\n\n", req.ID)
+	}))
+	defer srv.Close()
+
+	var sseLogs []string
+	tr, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "dbg-sse", Transport: TransportHTTP, URL: srv.URL},
+	}, nil, NewRedactor(), func(f string, a ...any) {
+		sseLogs = append(sseLogs, fmt.Sprintf(f, a...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Call(context.Background(), 1, "initialize", map[string]any{}); err != nil {
+		t.Fatalf("SSE call: %v", err)
+	}
+	for _, line := range sseLogs {
+		if strings.Contains(line, "\n") {
+			t.Fatalf("SSE debug log contained unescaped newline: %q", line)
+		}
+		if len(line) > 260 {
+			t.Fatalf("SSE debug log not length-capped (%d bytes): %q", len(line), line)
+		}
+	}
+
+	// 2. Stdio notification, server request, and unexpected ID debug lines.
+	dir := t.TempDir()
+	mJSON, _ := json.Marshal(injected)
+	idJSON, _ := json.Marshal("bad-id\nINJECTED_ID_" + strings.Repeat("Y", 300))
+	script := filepath.Join(dir, "dbg-stdio.sh")
+	body := fmt.Sprintf(`#!/bin/sh
+read line
+printf '%%s\n' '{"jsonrpc":"2.0","method":%s}'
+printf '%%s\n' '{"jsonrpc":"2.0","id":77,"method":%s}'
+read refusal
+printf '%%s\n' '{"jsonrpc":"2.0","id":%s,"result":{}}'
+printf '%%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+`, mJSON, mJSON, idJSON)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdioLogs []string
+	trS, err := StartStdio(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "dbg-stdio", Transport: TransportStdio, Command: script},
+	}, NewRedactor(), func(f string, a ...any) {
+		stdioLogs = append(stdioLogs, fmt.Sprintf(f, a...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trS.Close()
+	if _, err := trS.Call(context.Background(), 1, "initialize", map[string]any{}); err != nil {
+		t.Fatalf("stdio call: %v", err)
+	}
+	for _, line := range stdioLogs {
+		if strings.Contains(line, "\n") {
+			t.Fatalf("stdio debug log contained unescaped newline: %q", line)
+		}
+		if len(line) > 320 {
+			t.Fatalf("stdio debug log not length-capped (%d bytes): %q", len(line), line)
+		}
+	}
+}
+
+func TestServerInitiatedRequestCap(t *testing.T) {
+	// 1. SSE server sending MaxServerRequests+5 server requests must cap at MaxServerRequests.
+	var refusalPOSTs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string          `json:"method"`
+			Error  json.RawMessage `json:"error"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "" && len(req.Error) > 0 {
+			refusalPOSTs.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 1; i <= MaxServerRequests+5; i++ {
+			_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"sampling/createMessage\"}\n\n", i)
+		}
+		_, _ = fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n")
+	}))
+	defer srv.Close()
+
+	tr, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "flood-sse", Transport: TransportHTTP, URL: srv.URL},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tr.Call(context.Background(), 1, "initialize", map[string]any{})
+	if err == nil || ExitCodeForError(err) != ExitTransport {
+		t.Fatalf("expected TransportError (exit 5) for SSE server request flood, got: %v", err)
+	}
+	if got := int(refusalPOSTs.Load()); got != MaxServerRequests {
+		t.Fatalf("expected exactly %d refusal POSTs, got %d", MaxServerRequests, got)
+	}
+
+	// 2. Stdio server sending MaxServerRequests+5 server requests must cap at MaxServerRequests.
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "refusals.count")
+	script := filepath.Join(dir, "flood-stdio.sh")
+	body := fmt.Sprintf(`#!/bin/sh
+read init_line
+i=1
+n=0
+while [ "$i" -le %d ]; do
+  printf '{"jsonrpc":"2.0","id":%%d,"method":"sampling/createMessage"}\n' "$i"
+  if read ref; then
+    n=$((n + 1))
+    printf '%%d\n' "$n" > %s
+  else
+    break
+  fi
+  i=$((i + 1))
+done
+`, MaxServerRequests+5, strconv.Quote(countFile))
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trS, err := StartStdio(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "flood-stdio", Transport: TransportStdio, Command: script},
+	}, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = trS.Call(context.Background(), 1, "initialize", map[string]any{})
+	_ = trS.Close()
+	if err == nil || ExitCodeForError(err) != ExitTransport {
+		t.Fatalf("expected TransportError (exit 5) for stdio server request flood, got: %v", err)
+	}
+	rawCount, rerr := os.ReadFile(countFile)
+	if rerr != nil {
+		t.Fatalf("read refusal count: %v", rerr)
+	}
+	if got := strings.TrimSpace(string(rawCount)); got != strconv.Itoa(MaxServerRequests) {
+		t.Fatalf("expected %d stdio refusals before cap, got %s", MaxServerRequests, got)
+	}
+}
+
+func TestRedactBeforeTruncateCollapseAndTail(t *testing.T) {
+	const (
+		secretHead = "SECRET_HEAD_1111"
+		secretTail = "SECRET_TAIL_9999"
+		secret     = secretHead + "_" + secretTail
+	)
+	redactor := NewRedactor()
+	redactor.Add(secret)
+
+	assertNoSecretParts := func(t *testing.T, label, text string) {
+		t.Helper()
+		if strings.Contains(text, secret) || strings.Contains(text, secretHead) || strings.Contains(text, secretTail) {
+			t.Fatalf("%s leaked secret or boundary fragment in:\n%s", label, text)
+		}
+		if !strings.Contains(text, "[REDACTED]") {
+			t.Fatalf("%s expected [REDACTED] marker in:\n%s", label, text)
+		}
+	}
+
+	// 1. HTTP malformed JSON with secret straddling 200-byte truncation boundary.
+	payload200 := strings.Repeat("A", 190) + secret + strings.Repeat("B", 50)
+	srvJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(payload200))
+	}))
+	defer srvJSON.Close()
+	trJSON, _ := NewHTTPTransport(ExpandedServer{ResolvedServer: ResolvedServer{Name: "j", Transport: TransportHTTP, URL: srvJSON.URL}}, nil, redactor, nil)
+	_, err := trJSON.Call(context.Background(), 1, "initialize", map[string]any{})
+	assertNoSecretParts(t, "HTTP malformed JSON", err.Error())
+
+	// 2. HTTP malformed SSE with secret straddling 200-byte truncation boundary.
+	srvSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", payload200)
+	}))
+	defer srvSSE.Close()
+	trSSE, _ := NewHTTPTransport(ExpandedServer{ResolvedServer: ResolvedServer{Name: "s", Transport: TransportHTTP, URL: srvSSE.URL}}, nil, redactor, nil)
+	_, err = trSSE.Call(context.Background(), 1, "initialize", map[string]any{})
+	assertNoSecretParts(t, "HTTP malformed SSE", err.Error())
+
+	// 3. Stdio malformed JSON with secret straddling 200-byte truncation boundary.
+	dir := t.TempDir()
+	badStdio := filepath.Join(dir, "bad200.sh")
+	_ = os.WriteFile(badStdio, []byte("#!/bin/sh\nread line\nprintf '%s\\n' "+strconv.Quote(payload200)+"\n"), 0o755)
+	trStdio, err := StartStdio(ExpandedServer{ResolvedServer: ResolvedServer{Name: "st", Transport: TransportStdio, Command: badStdio}}, redactor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = trStdio.Call(context.Background(), 1, "initialize", map[string]any{})
+	_ = trStdio.Close()
+	assertNoSecretParts(t, "stdio malformed JSON", err.Error())
+
+	// 4. Stdio crash stderr with secret straddling the 1024-byte tail boundary.
+	stderrTailPayload := strings.Repeat("X", 200) + secret + strings.Repeat("Y", 1010)
+	crashStdio := filepath.Join(dir, "crash1024.sh")
+	_ = os.WriteFile(crashStdio, []byte("#!/bin/sh\nprintf '%s\\n' "+strconv.Quote(stderrTailPayload)+" >&2\nexit 1\n"), 0o755)
+	trCrash, err := StartStdio(ExpandedServer{ResolvedServer: ResolvedServer{Name: "cr", Transport: TransportStdio, Command: crashStdio}}, redactor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = trCrash.Call(context.Background(), 1, "initialize", map[string]any{})
+	_ = trCrash.Close()
+	if err == nil {
+		t.Fatal("expected crash error")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), secretHead) || strings.Contains(err.Error(), secretTail) {
+		t.Fatalf("stdio stderr tail leaked secret fragment: %v", err)
+	}
+
+	// 5. FormatToolsSummary (text 140-byte and JSON 240-byte collapse boundaries).
+	desc140 := strings.Repeat("a", 125) + secret + strings.Repeat("b", 40)
+	desc240 := strings.Repeat("a", 225) + secret + strings.Repeat("b", 40)
+	var txtBuf, jsonBuf bytes.Buffer
+	if err := FormatToolsSummary(&txtBuf, "srv", []Tool{{Name: "t", Description: desc140}}, false, redactor); err != nil {
+		t.Fatal(err)
+	}
+	assertNoSecretParts(t, "FormatToolsSummary text", txtBuf.String())
+	if err := FormatToolsSummary(&jsonBuf, "srv", []Tool{{Name: "t", Description: desc240}}, true, redactor); err != nil {
+		t.Fatal(err)
+	}
+	assertNoSecretParts(t, "FormatToolsSummary JSON", jsonBuf.String())
+
+	// 6. FormatCallResult resource_link description straddling 140-byte boundary.
+	var callBuf bytes.Buffer
+	if err := FormatCallResult(&callBuf, "srv", "t", &CallToolResult{
+		Content: []ContentBlock{{Type: "resource_link", Name: "doc", URI: "https://example.invalid/doc", Description: desc140}},
+	}, OutputOptions{OutputDir: t.TempDir(), Redactor: redactor}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoSecretParts(t, "FormatCallResult resource_link", callBuf.String())
+}
+
+func TestOutputDirCreatedMode0700(t *testing.T) {
+	base := t.TempDir()
+	nested := filepath.Join(base, "sub1", "sub2")
+	path, err := writeSpillFile(nested, "srv", "tool", "20260101-000000.000", "hello")
+	if err != nil {
+		t.Fatalf("writeSpillFile: %v", err)
+	}
+	for _, d := range []string{filepath.Join(base, "sub1"), nested} {
+		st, err := os.Stat(d)
+		if err != nil {
+			t.Fatalf("stat %s: %v", d, err)
+		}
+		if perm := st.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("dir %s mode = %04o, want 0700", d, perm)
+		}
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("file %s mode = %04o, want 0600", path, perm)
 	}
 }

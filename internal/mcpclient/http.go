@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -222,13 +223,14 @@ func (t *HTTPTransport) checkHTTPStatus(resp *http.Response) error {
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		statusLabel := formatHTTPStatus(resp.StatusCode)
 		if origin := redirectOrigin(t.endpoint, resp.Header.Get("Location")); origin != "" {
 			return &TransportError{
-				Msg: fmt.Sprintf("HTTP %s redirect to %s refused (MCP HTTP endpoints do not follow redirects)", resp.Status, origin),
+				Msg: fmt.Sprintf("HTTP %s redirect to %s refused (MCP HTTP endpoints do not follow redirects)", statusLabel, origin),
 			}
 		}
 		return &TransportError{
-			Msg: fmt.Sprintf("HTTP %s redirect refused (MCP HTTP endpoints do not follow redirects)", resp.Status),
+			Msg: fmt.Sprintf("HTTP %s redirect refused (MCP HTTP endpoints do not follow redirects)", statusLabel),
 		}
 	}
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -251,16 +253,17 @@ func (t *HTTPTransport) checkHTTPStatus(resp *http.Response) error {
 		return &TransportError{Msg: "HTTP 401 Unauthorized: credential rejected by server (check your configured static token)"}
 	}
 
+	statusLabel := formatHTTPStatus(resp.StatusCode)
 	if bodyText != "" {
 		return &TransportError{
 			Msg: frameUntrustedError(
-				fmt.Sprintf("HTTP %s", resp.Status),
+				fmt.Sprintf("HTTP %s", statusLabel),
 				truncateSnippet(bodyText, 300),
 				t.redactor,
 			),
 		}
 	}
-	return &TransportError{Msg: fmt.Sprintf("HTTP %s", resp.Status)}
+	return &TransportError{Msg: fmt.Sprintf("HTTP %s", statusLabel)}
 }
 
 func (t *HTTPTransport) hasAuthHeader() bool {
@@ -304,7 +307,7 @@ func (t *HTTPTransport) readJSONResponse(r io.Reader, id int64, method string) (
 	}
 	var msg rpcMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
-		snippet := truncateSnippet(strings.TrimSpace(string(data)), 200)
+		snippet := truncateSnippet(t.redactor.Redact(strings.TrimSpace(string(data))), 200)
 		return nil, &TransportError{
 			Msg: frameUntrustedError(
 				fmt.Sprintf("malformed JSON-RPC response from HTTP server: %v", err),
@@ -337,6 +340,7 @@ func (t *HTTPTransport) readJSONResponse(r io.Reader, id int64, method string) (
 func (t *HTTPTransport) readSSEResponse(ctx context.Context, r io.Reader, id int64, method string) (json.RawMessage, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	totalRead := 0
+	serverRequests := 0
 	var dataLines []string
 
 	flushEvent := func() (json.RawMessage, bool, error) {
@@ -350,7 +354,7 @@ func (t *HTTPTransport) readSSEResponse(ctx context.Context, r io.Reader, id int
 		}
 		var msg rpcMessage
 		if err := json.Unmarshal([]byte(payload), &msg); err != nil {
-			snippet := truncateSnippet(payload, 200)
+			snippet := truncateSnippet(t.redactor.Redact(payload), 200)
 			return nil, false, &TransportError{
 				Msg: frameUntrustedError(
 					fmt.Sprintf("malformed JSON-RPC SSE event from HTTP server: %v", err),
@@ -363,10 +367,16 @@ func (t *HTTPTransport) readSSEResponse(ctx context.Context, r io.Reader, id int
 		// response ID matching, since client and server ID spaces are independent.
 		if msg.Method != "" {
 			if len(msg.ID) > 0 && !bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null")) {
-				t.debugf("http <- sse server request method=%s (returning -32601)", msg.Method)
+				serverRequests++
+				if serverRequests > MaxServerRequests {
+					return nil, true, &TransportError{
+						Msg: fmt.Sprintf("MCP server exceeded maximum unsolicited server requests (%d)", MaxServerRequests),
+					}
+				}
+				t.debugf("http <- sse server request method=%q (returning -32601)", debugToken(msg.Method, t.redactor))
 				t.refuseServerRequest(ctx, msg.ID)
 			} else {
-				t.debugf("http <- sse notification method=%s", msg.Method)
+				t.debugf("http <- sse notification method=%q", debugToken(msg.Method, t.redactor))
 			}
 			return nil, false, nil
 		}
@@ -425,6 +435,13 @@ func (t *HTTPTransport) readSSEResponse(ctx context.Context, r io.Reader, id int
 			dataLines = append(dataLines, val)
 		}
 	}
+}
+
+func formatHTTPStatus(code int) string {
+	if text := http.StatusText(code); text != "" {
+		return fmt.Sprintf("%d %s", code, text)
+	}
+	return strconv.Itoa(code)
 }
 
 func parseMediaType(raw string) string {

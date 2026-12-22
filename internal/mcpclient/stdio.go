@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	stdioMaxStderrBytes = 16 * 1024
-	stdioEOFGrace       = 200 * time.Millisecond
-	stdioTermGrace      = 500 * time.Millisecond
+	stdioMaxStderrBytes   = 16 * 1024
+	stdioEOFGrace         = 200 * time.Millisecond
+	stdioStderrDrainGrace = 500 * time.Millisecond
+	stdioTermGrace        = 500 * time.Millisecond
 )
 
 // StdioTransport runs an MCP server as a child process in its own process group
@@ -33,6 +34,7 @@ type StdioTransport struct {
 	stdout   *bufio.Reader
 	stderr   *boundedBuffer
 	waitCh   chan error
+	waitDone chan struct{}
 	redactor *Redactor
 	debugf   func(string, ...any)
 	maxBytes int
@@ -74,22 +76,26 @@ func StartStdio(srv ExpandedServer, redactor *Redactor, debugf func(string, ...a
 		envKeyList = append(envKeyList, k)
 	}
 	sort.Strings(envKeyList)
-	debugf("stdio start server=%s cmd=%q args=%q env_keys=%v", srv.Name, srv.Command, srv.Args, envKeyList)
+	debugf("stdio start server=%q cmd=%q args=%q env_keys=%v", debugToken(srv.Name, redactor), srv.Command, srv.Args, envKeyList)
 
 	// Start and Wait on one OS-thread-locked goroutine so Linux Pdeathsig
 	// stays tied to a live OS thread for the entire lifetime of the child and
 	// delivers SIGKILL if ratchet-mcp itself is SIGKILLed.
 	waitCh := make(chan error, 1)
+	waitDone := make(chan struct{})
 	started := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		if err := cmd.Start(); err != nil {
 			started <- err
+			close(waitDone)
 			return
 		}
 		started <- nil
-		waitCh <- cmd.Wait()
+		waitErr := cmd.Wait()
+		close(waitDone)
+		waitCh <- waitErr
 	}()
 	if err := <-started; err != nil {
 		_ = stdin.Close()
@@ -104,6 +110,7 @@ func StartStdio(srv ExpandedServer, redactor *Redactor, debugf func(string, ...a
 		stdout:   bufio.NewReaderSize(stdout, 64*1024),
 		stderr:   stderrBuf,
 		waitCh:   waitCh,
+		waitDone: waitDone,
 		redactor: redactor,
 		debugf:   debugf,
 		maxBytes: MaxMessageBytes,
@@ -136,6 +143,7 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 	}()
 	defer close(done)
 
+	serverRequests := 0
 	for {
 		line, err := readBoundedLine(t.stdout, t.maxBytes)
 		if err != nil {
@@ -147,6 +155,7 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 				_ = t.Close()
 				return nil, &TransportError{Msg: fmt.Sprintf("stdio server sent oversized response (>%d bytes)", t.maxBytes)}
 			}
+			t.waitForStderr()
 			tail := t.redactedStderr()
 			if tail != "" {
 				return nil, &TransportError{
@@ -166,7 +175,7 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 
 		var msg rpcMessage
 		if err := json.Unmarshal(trimmed, &msg); err != nil {
-			snippet := truncateSnippet(string(trimmed), 200)
+			snippet := truncateSnippet(t.redactor.Redact(string(trimmed)), 200)
 			return nil, &TransportError{
 				Msg: frameUntrustedError(
 					fmt.Sprintf("malformed JSON-RPC response from stdio server: %v", err),
@@ -178,7 +187,14 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 
 		// Server-to-client request: reply with Method not found so server does not hang.
 		if msg.Method != "" && len(msg.ID) > 0 && !bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null")) {
-			t.debugf("stdio <- server request method=%s (returning -32601)", msg.Method)
+			serverRequests++
+			if serverRequests > MaxServerRequests {
+				_ = t.Close()
+				return nil, &TransportError{
+					Msg: fmt.Sprintf("stdio server exceeded maximum unsolicited server requests (%d)", MaxServerRequests),
+				}
+			}
+			t.debugf("stdio <- server request method=%q (returning -32601)", debugToken(msg.Method, t.redactor))
 			_ = t.sendJSON(ctx, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -192,12 +208,12 @@ func (t *StdioTransport) Call(ctx context.Context, id int64, method string, para
 
 		// Notification from server: ignore.
 		if msg.Method != "" && (len(msg.ID) == 0 || bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null"))) {
-			t.debugf("stdio <- notification method=%s", msg.Method)
+			t.debugf("stdio <- notification method=%q", debugToken(msg.Method, t.redactor))
 			continue
 		}
 
 		if !idMatches(msg.ID, id) {
-			t.debugf("stdio <- ignoring response for unexpected id=%s", string(msg.ID))
+			t.debugf("stdio <- ignoring response for unexpected id=%q", debugToken(string(msg.ID), t.redactor))
 			continue
 		}
 		if msg.Error != nil {
@@ -235,6 +251,7 @@ func (t *StdioTransport) sendJSON(ctx context.Context, v any) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	if _, err := t.stdin.Write(payload); err != nil {
+		t.waitForStderr()
 		tail := t.redactedStderr()
 		if tail != "" {
 			return &TransportError{
@@ -286,15 +303,26 @@ func (t *StdioTransport) Close() error {
 	return nil
 }
 
+func (t *StdioTransport) waitForStderr() {
+	if t.waitDone == nil {
+		return
+	}
+	select {
+	case <-t.waitDone:
+	case <-time.After(stdioStderrDrainGrace):
+	}
+}
+
 func (t *StdioTransport) redactedStderr() string {
 	s := strings.TrimSpace(t.stderr.String())
 	if s == "" {
 		return ""
 	}
+	s = t.redactor.Redact(s)
 	if len(s) > 1024 {
 		s = "..." + s[len(s)-1024:]
 	}
-	return t.redactor.Redact(s)
+	return s
 }
 
 func mergeProcessEnv(base []string, overrides map[string]string) []string {
@@ -383,6 +411,10 @@ func (b *boundedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return string(b.buf)
+}
+
+func debugToken(s string, redactor *Redactor) string {
+	return truncateSnippet(redactor.Redact(s), 120)
 }
 
 func truncateSnippet(s string, max int) string {
