@@ -729,7 +729,7 @@ func (e *Engine) executeApprovedBash(turnCtx context.Context, pod model.Pod, bot
 	res, err := e.deps.Sandbox.RunBash(turnCtx, model.BashRequest{
 		Pod:          pod,
 		BotID:        bot.ID,
-		BotName:      bot.Name,
+		BotName:      e.WorkspaceBotName(turnCtx, bot),
 		BotEnv:       bot.Env,
 		Command:      p.Command,
 		Cwd:          p.Cwd,
@@ -820,6 +820,19 @@ func (e *Engine) executeApprovedPodServices(turnCtx context.Context, pod model.P
 	switch p.ServiceAction {
 	case "reload":
 		st, err = verifiedMgr.ReloadPodServicesWithConfig(turnCtx, pod, verifiedCfg)
+	case "reload_and_start":
+		st, err = verifiedMgr.ReloadPodServicesWithConfig(turnCtx, pod, verifiedCfg)
+		if err == nil && p.ServiceName != "" {
+			svcState := ""
+			for _, s := range st.Services {
+				if s.Name == p.ServiceName {
+					svcState = s.State
+				}
+			}
+			if svcState != podsvc.StateRunning && svcState != podsvc.StateStarting {
+				st, err = verifiedMgr.PodServiceActionWithConfig(turnCtx, pod, p.ServiceName, "start", verifiedCfg)
+			}
+		}
 	case "start", "restart":
 		st, err = verifiedMgr.PodServiceActionWithConfig(turnCtx, pod, p.ServiceName, p.ServiceAction, verifiedCfg)
 	default:

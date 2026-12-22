@@ -445,6 +445,42 @@ func (e *Engine) toolShaderView(tc *toolCtx, args map[string]any) (string, error
 	if err != nil {
 		return "", err
 	}
+
+	// In mode "all", gate shader_view's ReloadPodServices / PodServiceAction
+	// through the same verified-config approval machinery as pod_services so no
+	// bot tool call can launch or reload services without Pod-owner approval (F1).
+	pod := tc.pod
+	if e.deps.Store != nil {
+		if fresh, ferr := e.deps.Store.GetPod(tc.ctx, tc.pod.ID); ferr == nil {
+			pod = fresh
+		}
+	}
+	if pod.BashApprovalPolicy != nil && pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeAll {
+		svcAction := "reload_and_start"
+		svcName := shaderViewService
+		if remove {
+			svcAction = "reload"
+			svcName = ""
+		}
+		snap := e.snapshotPodServicesForApproval(tc.ctx, pod, svcAction, svcName)
+		promptJSON, gated, gerr := e.checkBashApprovalGate(tc, model.BashApprovalPayload{
+			Tool:                  model.BashApprovalToolPodServices,
+			Command:               snap.cardCommand,
+			Cwd:                   "/workspace",
+			ServiceAction:         svcAction,
+			ServiceName:           svcName,
+			ServiceConfigSHA256:   snap.digest,
+			ServiceConfigTOML:     snap.rawTOML,
+			ServiceConfigReadable: snap.readable,
+		})
+		if gerr != nil {
+			return "", gerr
+		}
+		if gated {
+			return promptJSON, nil
+		}
+	}
+
 	st, err := mgr.ReloadPodServices(tc.ctx, tc.pod)
 	if err != nil {
 		return "", fmt.Errorf("%s was updated, but reloading the services failed: %v\n\n%s", podsvc.ConfigPath, err, formatPodServices(st))

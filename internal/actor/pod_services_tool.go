@@ -250,7 +250,7 @@ func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg pod
 
 	var targets []podsvc.Service
 	missingNamed := false
-	if action == "reload" {
+	if action == "reload" || action == "reload_and_start" {
 		targets = append(targets, cfg.Services...)
 		sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
 	} else {
@@ -318,7 +318,9 @@ func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg pod
 			if s.Cwd != "" {
 				fmt.Fprintf(&b, " (cwd: %s)", s.Cwd)
 			}
-			if action == "reload" && !s.Autostart {
+			if action == "reload_and_start" && s.Name == name && !s.Autostart {
+				b.WriteString(" (will be started)")
+			} else if (action == "reload" || action == "reload_and_start") && !s.Autostart {
 				b.WriteString(" (autostart off)")
 			}
 			if envStr := formatPodServiceEnv(s); envStr != "" {
