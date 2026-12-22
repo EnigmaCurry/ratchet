@@ -454,3 +454,42 @@ export function formatCrossEndpointRefusalError(err, fallback = "Only the Pod ow
   }
   return raw;
 }
+
+/**
+ * Builds the optional POST /api/bots/{id}/reopen request body. Returns
+ * undefined (empty body) unless confirm_cross_endpoint is explicitly true.
+ */
+export function buildReopenTaskPayload(opts = {}) {
+  if (opts && opts.confirm_cross_endpoint === true) {
+    return { confirm_cross_endpoint: true };
+  }
+  return undefined;
+}
+
+/**
+ * Returns truthful explanation and reset-checkbox copy for the Delete Model /
+ * Delete Endpoint dialog based on whether affected bots use the model for
+ * chat/vision, tasks only, or both.
+ */
+export function describeAffectedBotsDeleteWarning(bots) {
+  const list = Array.isArray(bots) ? bots : [];
+  const hasChatOrVision = list.some((b) => Boolean(b && (b.uses_chat || b.uses_vision)));
+  const hasTasks = list.some((b) => Boolean(b && b.uses_tasks));
+  const plural = list.length !== 1;
+  if (hasTasks && !hasChatOrVision) {
+    return {
+      explanation: "Tasks whose default or pinned model is deleted fall back to their parent bot's model with a notice.",
+      resetLabel: `Reset affected bot${plural ? "s'" : "'s"} task model to inherit parent model`,
+    };
+  }
+  if (hasTasks && hasChatOrVision) {
+    return {
+      explanation: "Bots using this model for chat or vision fail closed until switched to another model; tasks using it as a task model fall back to their parent bot's model with a notice.",
+      resetLabel: `Reset affected bot${plural ? "s" : ""} (Account Default for chat/vision; inherit parent for tasks)`,
+    };
+  }
+  return {
+    explanation: "Bots whose selected model is deleted fail closed until switched to another model.",
+    resetLabel: `Reset affected bot${plural ? "s" : ""} to Account Default`,
+  };
+}

@@ -16,6 +16,8 @@ import {
   formatCrossEndpointRefusalError,
   isOwnedEndpointEnabled,
   buildCreateTaskPayload,
+  buildReopenTaskPayload,
+  describeAffectedBotsDeleteWarning,
 } from "/llm-models.js";
 import {
   createUsageRequestGuard,
@@ -4741,8 +4743,11 @@ async function closeTaskById(taskId, opts = {}) {
   return await api(`/api/bots/${encodeURIComponent(taskId)}/close`, { method: "POST", body: opts });
 }
 
-async function reopenTaskById(taskId) {
-  return await api(`/api/bots/${encodeURIComponent(taskId)}/reopen`, { method: "POST" });
+async function reopenTaskById(taskId, opts = {}) {
+  const body = typeof buildReopenTaskPayload === "function"
+    ? buildReopenTaskPayload(opts)
+    : (opts && opts.confirm_cross_endpoint === true ? { confirm_cross_endpoint: true } : undefined);
+  return await api(`/api/bots/${encodeURIComponent(taskId)}/reopen`, body ? { method: "POST", body } : { method: "POST" });
 }
 
 // PUT only the changed task metadata fields ({ task_title?, task_description? }).
@@ -4890,12 +4895,56 @@ async function saveCloseTask(form) {
   }
 }
 
+function openReopenTaskConfirmModal(taskId, reason) {
+  const task = findBot(taskId);
+  const title = task ? taskTitle(task) : "this task";
+  const msg = String(reason || "Explicit confirmation is required before reopening this task onto a different model endpoint on an encrypted Pod.");
+  openModal(`Confirm Reopen — ${title}`, `
+    <form data-form="task-reopen-confirm" id="task-reopen-confirm-form" data-task-id="${escAttr(taskId)}">
+      <div class="task-cross-endpoint-warn">${esc(msg)}</div>
+      <p class="small muted" style="margin:10px 0 0">Reopening this task will allow it to send its prompt and MEMORY.md to its pinned model endpoint.</p>
+      <div id="task-reopen-confirm-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
+    </form>`, {
+    footerHTML: `
+      <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+      <button type="submit" form="task-reopen-confirm-form" class="btn primary">Confirm &amp; Reopen</button>`,
+  });
+}
+
+async function submitReopenTaskConfirm(form) {
+  const taskId = form.dataset.taskId;
+  const btn = findFormSubmitButton(form);
+  const errEl = form.querySelector("#task-reopen-confirm-error");
+  if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+  if (btn) btn.disabled = true;
+  try {
+    await reopenTaskById(taskId, { confirm_cross_endpoint: true });
+    closeModal();
+    toast("Task reopened", "ok");
+  } catch (e) {
+    const msg = e && (e.status === 403 || e.status === 409 || e.status === 423)
+      ? formatCrossEndpointRefusalError(e, "Only the Pod owner may reopen this cross-endpoint task.")
+      : (e.message || String(e));
+    if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+    toast(msg, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function taskReopenAction(taskId) {
   try {
     await reopenTaskById(taskId);
     toast("Task reopened", "ok");
   } catch (e) {
-    toast(e.message, "error");
+    if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
+      openReopenTaskConfirmModal(taskId, e.message);
+      return;
+    }
+    const msg = e && (e.status === 403 || e.status === 409 || e.status === 423)
+      ? formatCrossEndpointRefusalError(e, "Only the Pod owner may reopen this cross-endpoint task.")
+      : (e.message || String(e));
+    toast(msg, "error");
   }
 }
 
@@ -28097,17 +28146,18 @@ async function openLLMDeleteConfirmModal(kind, id) {
       </div>`
     : "";
 
+  const affectedCopy = describeAffectedBotsDeleteWarning(bots);
   const affectedHtml = bots.length
     ? `<div class="llm-delete-warn">
         <strong>${bots.length} bot${bots.length === 1 ? "" : "s"} explicitly use${bots.length === 1 ? "s" : ""} this ${isEp ? "endpoint" : "model"}:</strong>
         <ul class="llm-affected-bots">
           ${bots.map((b) => `<li><strong>${esc(b.bot_display_name || b.bot_name)}</strong> <span class="muted small">in ${esc(b.pod_display_name || b.pod_slug)} (${[b.uses_chat ? "chat" : "", b.uses_vision ? "vision" : "", b.uses_tasks ? "tasks" : ""].filter(Boolean).join(", ")})</span></li>`).join("")}
         </ul>
-        <p class="small muted" style="margin:6px 0 8px">Bots whose selected model is deleted fail closed until switched to another model.</p>
+        <p class="small muted" style="margin:6px 0 8px">${esc(affectedCopy.explanation)}</p>
         <label class="toggle">
           <input type="checkbox" name="reset_bots" checked>
           <span class="track"></span>
-          <span class="label">Reset affected bot${bots.length === 1 ? "" : "s"} to Account Default</span>
+          <span class="label">${esc(affectedCopy.resetLabel)}</span>
         </label>
       </div>`
     : `<div class="muted small" style="margin-bottom:10px">No bots explicitly pin this ${isEp ? "endpoint" : "model"}.</div>`;
@@ -30320,6 +30370,7 @@ async function handleFormSubmit(form) {
   if (kind === "bot") return saveBot(form);
   if (kind === "task-edit") return saveEditTask(form);
   if (kind === "task-create-options") return submitTaskOptionsCreate(form);
+  if (kind === "task-reopen-confirm") return submitReopenTaskConfirm(form);
   if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);

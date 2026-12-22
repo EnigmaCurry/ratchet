@@ -15,6 +15,8 @@ import {
   formatCrossEndpointRefusalError,
   isOwnedEndpointEnabled,
   buildCreateTaskPayload,
+  buildReopenTaskPayload,
+  describeAffectedBotsDeleteWarning,
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
@@ -367,4 +369,39 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
     formatCrossEndpointRefusalError({ status: 423, message: "423 Locked" }),
     "This encrypted Pod is locked. Unlock it before changing model settings.",
   );
+
+  // R3-D1: Viewer without access to an owner's private model (even with holds_parent_context=true)
+  // sees generic "unavailable model" badge, never any model name or wire ID.
+  const bPrivNoAccess = resolveTaskModelBadge(
+    { id: "t-priv", kind: "task", llm_model_id: "m-owner-private", holds_parent_context: true },
+    parent,
+    llmData,
+    null,
+  );
+  assert.equal(bPrivNoAccess.label, "unavailable model");
+  assert.equal(bPrivNoAccess.unavailable, true);
+  assert.ok(!bPrivNoAccess.title.includes("m-owner-private"));
+
+  // R3-D2: buildReopenTaskPayload omits body unless confirm_cross_endpoint is explicitly true.
+  assert.equal(buildReopenTaskPayload(), undefined);
+  assert.equal(buildReopenTaskPayload({ confirm_cross_endpoint: false }), undefined);
+  assert.deepEqual(buildReopenTaskPayload({ confirm_cross_endpoint: true }), { confirm_cross_endpoint: true });
+
+  // Behaviour R2 nit: truthful Delete Model dialog wording for tasks-only, mixed, and chat/vision-only bots.
+  const tasksOnlyCopy = describeAffectedBotsDeleteWarning([{ uses_chat: false, uses_vision: false, uses_tasks: true }]);
+  assert.ok(tasksOnlyCopy.explanation.includes("fall back to their parent bot's model"));
+  assert.ok(!tasksOnlyCopy.explanation.includes("fail closed"));
+  assert.ok(tasksOnlyCopy.resetLabel.includes("inherit parent model"));
+  assert.ok(!tasksOnlyCopy.resetLabel.includes("Account Default"));
+
+  const mixedCopy = describeAffectedBotsDeleteWarning([
+    { uses_chat: true, uses_vision: false, uses_tasks: false },
+    { uses_chat: false, uses_vision: false, uses_tasks: true },
+  ]);
+  assert.ok(mixedCopy.explanation.includes("fail closed") && mixedCopy.explanation.includes("fall back"));
+  assert.ok(mixedCopy.resetLabel.includes("Account Default") && mixedCopy.resetLabel.includes("inherit parent"));
+
+  const chatOnlyCopy = describeAffectedBotsDeleteWarning([{ uses_chat: true, uses_vision: false, uses_tasks: false }]);
+  assert.ok(chatOnlyCopy.explanation.includes("fail closed"));
+  assert.equal(chatOnlyCopy.resetLabel, "Reset affected bot to Account Default");
 });

@@ -163,3 +163,108 @@ function makeForm(values, opts = {}) {
 		t.Fatalf("node task options test failed: %v\n%s", err, string(out))
 	}
 }
+
+// TestTaskReopenConfirmAndRefusal verifies R3-D2 UI behavior directly against
+// the bundled dist/app.js:
+//   - 409 cross_endpoint_confirmation_required opens the confirmation modal.
+//   - Submitting the confirmation modal posts { confirm_cross_endpoint: true }.
+//   - 403 / 423 refusals display a plain reason instead of bare status codes.
+func TestTaskReopenConfirmAndRefusal(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	_, sliceSection := appJSForVM(t)
+	reopenByIdSection := sliceSection("async function reopenTaskById(taskId, opts = {})", "// PUT only the changed task metadata fields")
+	reopenActionSection := sliceSection("function openReopenTaskConfirmModal(taskId, reason)", "async function taskDeleteAction(taskId)")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const apiCalls = [];
+let apiImpl = async () => ({ id: "task-1", task_status: "open" });
+const toasts = [];
+const openedModals = [];
+let modalClosed = 0;
+
+const sandbox = {
+  console,
+  api: async (url, opts) => {
+    apiCalls.push({ url, opts: JSON.parse(JSON.stringify(opts || {})) });
+    return apiImpl(url, opts);
+  },
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  findBot: (id) => ({ id, kind: "task", task_title: "Pinned Task" }),
+  taskTitle: (b) => b.task_title || "Task",
+  esc: (s) => String(s),
+  escAttr: (s) => String(s),
+  openModal: (title, body, opts) => { openedModals.push({ title, body, opts }); },
+  closeModal: () => { modalClosed++; },
+  findFormSubmitButton: () => ({ disabled: false }),
+  formatCrossEndpointRefusalError: (err, fallback) => {
+    const raw = String((err && err.message) || err || "").trim();
+    if (!raw || /^(403|409|423)\b/i.test(raw)) {
+      return err && err.status === 423 ? "This encrypted Pod is locked. Unlock it before changing model settings." : fallback;
+    }
+    return raw;
+  },
+};
+vm.createContext(sandbox);
+vm.runInContext(` + strconv.Quote(reopenByIdSection+"\n"+reopenActionSection) + `, sandbox);
+
+(async () => {
+  // 1. 409 cross_endpoint_confirmation_required opens confirm modal instead of error toast.
+  apiImpl = async () => {
+    const e = new Error("Explicit confirmation is required before sending task context to a different model endpoint on an encrypted Pod.");
+    e.status = 409;
+    e.code = "cross_endpoint_confirmation_required";
+    throw e;
+  };
+  await sandbox.taskReopenAction("task-1");
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/bots/task-1/reopen");
+  assert.equal(apiCalls[0].opts.body, undefined);
+  assert.equal(openedModals.length, 1);
+  assert.ok(openedModals[0].title.includes("Confirm Reopen"));
+  assert.ok(openedModals[0].body.includes("Explicit confirmation is required"));
+
+  // 2. Submitting confirm modal posts confirm_cross_endpoint: true and closes modal.
+  apiImpl = async () => ({ id: "task-1", task_status: "open" });
+  const errEl = { hidden: true, textContent: "" };
+  await sandbox.submitReopenTaskConfirm({
+    dataset: { taskId: "task-1" },
+    querySelector: (s) => (s === "#task-reopen-confirm-error" ? errEl : null),
+  });
+  assert.equal(apiCalls.length, 2);
+  assert.deepEqual(apiCalls[1].opts.body, { confirm_cross_endpoint: true });
+  assert.equal(modalClosed, 1);
+  assert.equal(toasts[toasts.length - 1].kind, "ok");
+
+  // 3. 403 non-owner refusal shows plain reason in toast (no confirm modal).
+  apiImpl = async () => {
+    const e = new Error("Only the Pod owner may configure or change a cross-endpoint task model pairing on an encrypted Pod.");
+    e.status = 403;
+    throw e;
+  };
+  await sandbox.taskReopenAction("task-1");
+  assert.equal(openedModals.length, 1);
+  assert.equal(toasts[toasts.length - 1].kind, "error");
+  assert.ok(toasts[toasts.length - 1].msg.includes("Only the Pod owner"));
+
+  // 4. Bare 403 falls back to plain human reason (never "403 Forbidden").
+  apiImpl = async () => {
+    const e = new Error("403 Forbidden");
+    e.status = 403;
+    throw e;
+  };
+  await sandbox.taskReopenAction("task-1");
+  assert.ok(toasts[toasts.length - 1].msg.includes("Only the Pod owner"));
+  assert.equal(toasts[toasts.length - 1].msg.startsWith("403"), false);
+})().catch((err) => { console.error(err); process.exit(1); });
+`
+
+	cmd := exec.Command("node", "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node task reopen test failed: %v\n%s", err, string(out))
+	}
+}

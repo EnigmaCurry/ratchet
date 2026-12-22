@@ -745,18 +745,28 @@ sequenceDiagram
   vision model is hosted (while keeping parent history withheld if the task's
   configured chat model is cross-endpoint). One shared pairing policy governs
   every write that creates or changes a bot's chat model, a bot's task model,
-  or a new task's pinned model (evaluated on resulting pairings for the bot
-  default and all open pinned tasks): turning `task_share_parent_context` on is
-  strictly Pod-owner-only on any Pod (no editor or admin fallback), any
-  new/changed cross-endpoint pairing is Pod-owner-only (`403`) on encrypted
-  Pods (plus `confirm_cross_endpoint: true` / `409`; locked Pods return `423`
-  first) and Pod-owner-only (`403`) on unencrypted Pods whenever
-  `task_share_parent_context` is enabled, and archive restore onto an encrypted
-  Pod clears `task_share_parent_context` and cross-endpoint bot/task model pins
-  with restore warnings. `GET /api/account/llm` exposes response-scoped opaque
+  a new task's pinned model, or reopens a closed pinned task
+  (`POST /api/bots/{taskID}/reopen`, plus auto-reopen via closed-task
+  message/interview delivery and `send_to_task`, evaluated on resulting pairings
+  for the bot default and all open pinned tasks): turning
+  `task_share_parent_context` on is strictly Pod-owner-only on any Pod (no editor
+  or admin fallback), any new/changed cross-endpoint pairing is Pod-owner-only
+  (`403`) on encrypted Pods (plus `confirm_cross_endpoint: true` / `409`; locked
+  Pods return `423` first) and Pod-owner-only (`403`) on unencrypted Pods
+  whenever `task_share_parent_context` is enabled, and archive restore onto an
+  encrypted Pod clears `task_share_parent_context` and cross-endpoint bot/task
+  model pins with restore warnings (while pre-`#165` archive imports set
+  `holds_parent_context=true` whenever a task has both a non-empty snapshot and
+  messages). `GET /api/account/llm` exposes response-scoped opaque
   `endpoint_group` tokens across own and granted models so the UI detects
   cross-endpoint combinations without exposing `endpoint_id` or `base_url` on
-  granted views.
+  granted views. Accepted owner-only residuals: changing the account default
+  model (`PUT /api/account/llm/default`) can make a bot with no explicit
+  `llm_model_id` cross-endpoint relative to an explicit task model (existing
+  tasks holding parent context remain contained by `holds_parent_context` and
+  configured-model withholding), and editing an endpoint
+  (`PUT /api/account/llm/endpoints/{id}`) moves all models on that endpoint
+  together.
 - **`WorkspaceBotName`:** filesystem-scoped resources — `/workspace/bots/<name>/`
   (MEMORY.md), per-bot skills, and avatars — resolve to the **parent's live
   name** for a task, never the internal `<parent>--t<N>` slug, so a task and its
