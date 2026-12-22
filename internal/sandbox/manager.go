@@ -1177,20 +1177,20 @@ func globalSkillsBind(hostPath string, selinux bool) string {
 
 func containerEnv(pod model.Pod) []string {
 	env := []string{
-		"HOME=/workspace/home",
+		"HOME=" + model.PodPathVars["HOME"],
 		"USER=ratchet",
 		"LOGNAME=ratchet",
 		sshAgentEnv,
-		"MISE_DATA_DIR=/workspace/home/.local/share/mise",
-		"MISE_CONFIG_DIR=/workspace/home/.config/mise",
+		"MISE_DATA_DIR=" + model.PodPathVars["MISE_DATA_DIR"],
+		"MISE_CONFIG_DIR=" + model.PodPathVars["MISE_CONFIG_DIR"],
 		"MISE_CACHE_DIR=/workspace/home/.cache/mise",
 		"MISE_TRUSTED_CONFIG_PATHS=/workspace",
 		"MISE_YES=1",
-		"NPM_CONFIG_PREFIX=/workspace/home/.local",
-		"GOPATH=/workspace/home/go",
-		"CARGO_HOME=/workspace/home/.cargo",
+		"NPM_CONFIG_PREFIX=" + model.PodPathVars["NPM_CONFIG_PREFIX"],
+		"GOPATH=" + model.PodPathVars["GOPATH"],
+		"CARGO_HOME=" + model.PodPathVars["CARGO_HOME"],
 		"DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env",
-		"PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PATH=" + model.PodPath(),
 	}
 	return append(env, podEnv(pod)...)
 }
