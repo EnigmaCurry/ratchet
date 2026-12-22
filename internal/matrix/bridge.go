@@ -549,6 +549,22 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
 		return nil
 	}
+	if checker, ok := b.engine.(interface {
+		CheckBotLLMReady(ctx context.Context, botID string) error
+	}); ok {
+		if err := checker.CheckBotLLMReady(ctx, room.BotID); err != nil {
+			if errors.Is(err, model.ErrNotFound) {
+				return nil // deleted meanwhile
+			}
+			if !b.isStopping() && isPermanentDeliveryError(err) {
+				log.Printf("ratchet [WARN] matrix: bot %s not LLM-ready for event %s: %v", room.BotID, ev.ID, err)
+				b.noticeLaterForEvent(room, ev.ID, refusalNotice(err, b.deepLink(room.BotID)))
+				_ = b.store.RecordMatrixSeenEvent(ctx, ev.ID, time.Now())
+				return nil
+			}
+			return err
+		}
+	}
 	_, err = b.engine.SendUserMessageFrom(ctx, room.BotID, owner, text, model.MessageOriginMatrix, "matrix:"+ev.ID)
 	if errors.Is(err, model.ErrNotFound) {
 		return nil // deleted meanwhile

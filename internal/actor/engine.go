@@ -738,6 +738,31 @@ func (e *Engine) SendUserMessage(ctx context.Context, botID, sender, content str
 	return e.SendUserMessageFrom(ctx, botID, sender, content, "", "")
 }
 
+// CheckBotLLMReady verifies that botID resolves to a usable chat LLM target
+// when an LLMResolver (such as *llm.Router) is configured. Returns nil when no
+// LLMResolver is attached or the resolved target is usable; otherwise returns
+// the resolver error (such as model.ErrNoLLMConfigured,
+// model.ErrBotModelUnavailable, or a transient secrets/store error).
+func (e *Engine) CheckBotLLMReady(ctx context.Context, botID string) error {
+	resolver, ok := e.deps.LLM.(model.LLMResolver)
+	if !ok || resolver == nil {
+		return nil
+	}
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return err
+	}
+	if e.isPodLocked(pod) {
+		return model.ErrPodLocked
+	}
+	_, err = resolver.ResolveBotModel(ctx, pod, bot, "chat")
+	return err
+}
+
 // SendUserMessageFrom is SendUserMessage for a message typed somewhere other
 // than Ratchet's own UI. A non-empty requestID makes it idempotent: repeating
 // a request already admitted for the bot does nothing and returns a zero
