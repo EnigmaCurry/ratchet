@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -352,5 +353,178 @@ func TestLLMUsageRollupIdempotencyAndMidRollupCrashSafety(t *testing.T) {
 	}
 	if ownerGranteeTotal != before.Totals.TotalTokens {
 		t.Fatalf("stage 2 owner total=%d, want %d", ownerGranteeTotal, before.Totals.TotalTokens)
+	}
+}
+
+// TestDBUpgradeFromMasterAndIntegrationReachIdenticalSchema verifies that
+// upgrading a DB from master (21b2703: no Matrix tables/triggers/origin and no
+// LLM usage ledger tables) and upgrading a DB from integration (1650da2: Matrix
+// present, no LLM usage ledger tables) both converge to the exact same SQLite
+// schema as a fresh database while preserving existing data.
+func TestDBUpgradeFromMasterAndIntegrationReachIdenticalSchema(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	fresh, err := Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSnap := snapshotSQLiteSchema(t, fresh.db)
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Simulate master (21b2703): strip Matrix tables/triggers/origin AND
+	//    llm_usage_* tables/indexes.
+	masterPath := filepath.Join(dir, "master-21b2703.db")
+	masterDB, err := Open(masterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := masterDB.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := masterDB.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP", BaseURL: "http://127.0.0.1:8000/v1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := masterDB.CreateLLMModel(ctx, model.LLMModel{EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "m1", DisplayName: "M1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	podM, err := masterDB.CreatePod(ctx, model.Pod{Slug: "mpod", OwnerUserID: admin.ID, CreatedBy: admin.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botM, err := masterDB.CreateBot(ctx, model.Bot{PodID: podM.ID, Name: "mbot", LLMModelID: lm.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := masterDB.AppendMessage(ctx, model.Message{BotID: botM.ID, Role: "user", EventType: model.EventUserMessage, Content: "hello master"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA foreign_keys = OFF`,
+		`DROP TRIGGER IF EXISTS matrix_rooms_ad`,
+		`DROP TRIGGER IF EXISTS matrix_pods_ad`,
+		`DROP TRIGGER IF EXISTS users_disabled_matrix_au`,
+		`DROP TRIGGER IF EXISTS pods_owner_matrix_au`,
+		`DROP TRIGGER IF EXISTS bots_archived_matrix_au`,
+		`DROP TRIGGER IF EXISTS messages_ai`,
+		`DROP TRIGGER IF EXISTS messages_ad`,
+		`DROP TRIGGER IF EXISTS messages_au`,
+		`DROP INDEX IF EXISTS idx_matrix_links_mxid_lower`,
+		`DROP INDEX IF EXISTS idx_matrix_seen_events_seen`,
+		`DROP INDEX IF EXISTS idx_matrix_transactions_seen`,
+		`DROP TABLE IF EXISTS matrix_links`,
+		`DROP TABLE IF EXISTS matrix_link_codes`,
+		`DROP TABLE IF EXISTS matrix_pods`,
+		`DROP TABLE IF EXISTS matrix_rooms`,
+		`DROP TABLE IF EXISTS matrix_cleanup`,
+		`DROP TABLE IF EXISTS matrix_seen_events`,
+		`DROP TABLE IF EXISTS matrix_transactions`,
+		`ALTER TABLE messages DROP COLUMN origin`,
+		`DROP INDEX IF EXISTS idx_llm_usage_events_spender`,
+		`DROP INDEX IF EXISTS idx_llm_usage_events_owner`,
+		`DROP INDEX IF EXISTS idx_llm_usage_events_day`,
+		`DROP INDEX IF EXISTS idx_llm_usage_daily_spender`,
+		`DROP INDEX IF EXISTS idx_llm_usage_daily_owner`,
+		`DROP TABLE IF EXISTS llm_usage_events`,
+		`DROP TABLE IF EXISTS llm_usage_daily`,
+	} {
+		if _, err := masterDB.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("downgrade master (%s): %v", stmt, err)
+		}
+	}
+	if err := masterDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Simulate integration (1650da2): Matrix present, strip ONLY llm_usage_*.
+	integPath := filepath.Join(dir, "integration-1650da2.db")
+	integDB, err := Open(integPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uInt, err := integDB.CreateUser(ctx, model.User{ID: "u-int", Username: "integ", Role: model.UserRoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	podI, err := integDB.CreatePod(ctx, model.Pod{Slug: "ipod", OwnerUserID: uInt.ID, CreatedBy: uInt.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botI, err := integDB.CreateBot(ctx, model.Bot{PodID: podI.ID, Name: "ibot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := integDB.CompleteMatrixLink(ctx, model.MatrixLink{UserID: uInt.ID, MXID: "@integ:example.com", VerifiedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := integDB.AppendMessage(ctx, model.Message{BotID: botI.ID, Role: "user", EventType: model.EventUserMessage, Origin: model.MessageOriginMatrix, Content: "hello integration"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS idx_llm_usage_events_spender`,
+		`DROP INDEX IF EXISTS idx_llm_usage_events_owner`,
+		`DROP INDEX IF EXISTS idx_llm_usage_events_day`,
+		`DROP INDEX IF EXISTS idx_llm_usage_daily_spender`,
+		`DROP INDEX IF EXISTS idx_llm_usage_daily_owner`,
+		`DROP TABLE IF EXISTS llm_usage_events`,
+		`DROP TABLE IF EXISTS llm_usage_daily`,
+	} {
+		if _, err := integDB.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("downgrade integration (%s): %v", stmt, err)
+		}
+	}
+	if err := integDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Upgrade both twice (idempotency) and verify exact convergence + data +
+	//    working ledger inserts.
+	now := time.Now().UTC()
+	for attempt := 1; attempt <= 2; attempt++ {
+		upM, err := Open(masterPath)
+		if err != nil {
+			t.Fatalf("upgrade master attempt %d: %v", attempt, err)
+		}
+		assertSchemaEqual(t, fmt.Sprintf("master->ledger attempt %d", attempt), snapshotSQLiteSchema(t, upM.db), wantSnap)
+		if got, err := upM.GetLLMModelForOwner(ctx, admin.ID, lm.ID); err != nil || got.ModelID != "m1" {
+			t.Fatalf("upgraded master lost model: %+v err=%v", got, err)
+		}
+		if attempt == 1 {
+			if err := upM.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+				SpenderUserID: admin.ID, EndpointOwnerUserID: admin.ID, EndpointID: ep.ID,
+				LLMModelID: lm.ID, BotID: botM.ID, Purpose: model.UsagePurposeTurn,
+				PromptTokens: 10, CompletionTokens: 5, Day: now.Format("2006-01-02"), CreatedAt: now,
+			}}); err != nil {
+				t.Fatalf("insert usage on upgraded master: %v", err)
+			}
+		}
+		if err := upM.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		upI, err := Open(integPath)
+		if err != nil {
+			t.Fatalf("upgrade integration attempt %d: %v", attempt, err)
+		}
+		assertSchemaEqual(t, fmt.Sprintf("integration->ledger attempt %d", attempt), snapshotSQLiteSchema(t, upI.db), wantSnap)
+		if link, err := upI.GetMatrixLink(ctx, uInt.ID); err != nil || link.MXID != "@integ:example.com" {
+			t.Fatalf("upgraded integration lost matrix link: %+v err=%v", link, err)
+		}
+		if attempt == 1 {
+			if err := upI.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+				SpenderUserID: uInt.ID, LLMModelID: "m-x", BotID: botI.ID, Purpose: model.UsagePurposeTurn,
+				PromptTokens: 20, CompletionTokens: 8, Day: now.Format("2006-01-02"), CreatedAt: now,
+			}}); err != nil {
+				t.Fatalf("insert usage on upgraded integration: %v", err)
+			}
+		}
+		if err := upI.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

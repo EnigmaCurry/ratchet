@@ -331,3 +331,214 @@ func TestMatrixInboundLLMReadinessGateAndDormantGrant(t *testing.T) {
 		t.Fatalf("transient secrets error event %s must not be marked seen", ev5.ID)
 	}
 }
+
+func TestMatrixInboundTurnRecordsLLMUsage(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "matrix-usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sealer := secrets.NewFileSealer(filepath.Join(dir, "secrets.key"))
+
+	hs := newFakeHS(t)
+	var llmCalls atomic.Int32
+	fakeLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"choices\":[{\"delta\":{\"content\":\"matrix usage reply\"},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":111,\"completion_tokens\":29,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n" +
+				"data: [DONE]\n\n",
+		))
+	}))
+	t.Cleanup(fakeLLM.Close)
+
+	admin, err := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := st.CreateUser(ctx, model.User{ID: "u-bob", Username: "bob", Role: model.UserRoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "bobpod", DisplayName: "Bob Pod", OwnerUserID: bob.ID, CreatedBy: bob.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "helper", DisplayName: "Helper"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: admin.ID,
+		Name:        "Shared Endpoint",
+		BaseURL:     fakeLLM.URL + "/v1",
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mShared, err := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID:    ep.ID,
+		OwnerUserID:   admin.ID,
+		ModelID:       "shared-model",
+		DisplayName:   "Shared Model",
+		SupportsTools: true,
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GrantLLMModel(ctx, bob.ID, admin.ID, mShared.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetUserDefaultLLMModel(ctx, bob.ID, mShared.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		PublicURL:            "https://ratchet.test",
+		MatrixHomeserverURL:  hs.URL,
+		MatrixServerName:     "example.com",
+		MatrixASToken:        strings.Repeat("a", 64),
+		MatrixHSToken:        strings.Repeat("b", 64),
+		MatrixPrefix:         "ratchet",
+		DefaultContextTokens: 65536,
+		CompactHighPct:       80,
+		CompactLowPct:        50,
+		MaxBotHops:           4,
+	}
+	router := llm.NewRouter(st, sealer, cfg)
+	t.Cleanup(router.Close)
+
+	hub := actor.NewEventHub()
+	logs := actor.NewLogBuffer(50, hub)
+	comp := compaction.NewCompactor(st, router, 80, 50, 65536)
+	eng := actor.NewEngine(actor.Deps{
+		Cfg:       cfg,
+		Store:     st,
+		Sandbox:   &noopSandbox{},
+		LLM:       router,
+		Compactor: comp,
+		Hub:       hub,
+		Logs:      logs,
+	})
+	engCtx, engCancel := context.WithCancel(ctx)
+	t.Cleanup(engCancel)
+	if err := eng.Start(engCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	b := New(cfg, st, eng, hub)
+	bCtx, bCancel := context.WithCancel(ctx)
+	b.Start(bCtx)
+	t.Cleanup(func() {
+		bCancel()
+		b.Wait()
+	})
+
+	if err := st.CompleteMatrixLink(ctx, model.MatrixLink{UserID: bob.ID, MXID: me, VerifiedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetPodEnabled(ctx, pod, true); err != nil {
+		t.Fatal(err)
+	}
+	var room model.MatrixRoom
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, err := st.GetMatrixRoom(ctx, bot.ID); err == nil && r.State == model.MatrixRoomActive {
+			room = r
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if room.RoomID == "" {
+		t.Fatal("timed out waiting for active Matrix room")
+	}
+
+	raw1, _ := json.Marshal(map[string]string{"msgtype": "m.text", "body": "hello from matrix"})
+	ev1 := Event{
+		ID:        "$usage-ev-1",
+		RoomID:    room.RoomID,
+		Sender:    me,
+		Type:      "m.room.message",
+		Timestamp: time.Now().UnixMilli() + 1000,
+		Content:   raw1,
+	}
+	if err := b.HandleTransaction(ctx, "txn-usage-1", []Event{ev1}); err != nil {
+		t.Fatalf("HandleTransaction: %v", err)
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		if got := hs.bodies(room.RoomID); len(got) >= 1 && strings.Contains(got[0], "matrix usage reply") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hs.bodies(room.RoomID); len(got) == 0 || !strings.Contains(got[0], "matrix usage reply") {
+		t.Fatalf("expected bridged reply, got %q", got)
+	}
+
+	// Revoke grant -> next Matrix message is refused before dispatch and must
+	// record zero additional usage rows.
+	if err := st.RevokeLLMModelGrant(ctx, admin.ID, mShared.ID, bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	raw2, _ := json.Marshal(map[string]string{"msgtype": "m.text", "body": "after revoke"})
+	ev2 := Event{
+		ID:        "$usage-ev-2",
+		RoomID:    room.RoomID,
+		Sender:    me,
+		Type:      "m.room.message",
+		Timestamp: time.Now().UnixMilli() + 2000,
+		Content:   raw2,
+	}
+	if err := b.HandleTransaction(ctx, "txn-usage-2", []Event{ev2}); err != nil {
+		t.Fatalf("HandleTransaction after revoke: %v", err)
+	}
+	dl = time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		if len(hs.bodies(room.RoomID)) >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if llmCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 upstream LLM call, got %d", llmCalls.Load())
+	}
+
+	// Flush async usage writer synchronously before asserting ledger state.
+	engCancel()
+	router.Close()
+
+	bobReport, err := st.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: bob.ID})
+	if err != nil {
+		t.Fatalf("QueryUserLLMUsage(bob): %v", err)
+	}
+	if bobReport.Totals.Calls != 1 || bobReport.Totals.PromptTokens != 111 || bobReport.Totals.CompletionTokens != 29 || bobReport.Totals.EstimatedCalls != 0 {
+		t.Fatalf("unexpected bob totals: %+v", bobReport.Totals)
+	}
+	if bobReport.Totals.CachedPromptTokens == nil || *bobReport.Totals.CachedPromptTokens != 40 {
+		t.Fatalf("expected cached_prompt_tokens=40, got %v", bobReport.Totals.CachedPromptTokens)
+	}
+	if len(bobReport.ByModel) != 1 || bobReport.ByModel[0].LLMModelID != mShared.ID || bobReport.ByModel[0].EndpointOwnerUserID != admin.ID {
+		t.Fatalf("unexpected by_model: %+v", bobReport.ByModel)
+	}
+	if len(bobReport.ByBot) != 1 || bobReport.ByBot[0].BotID != bot.ID {
+		t.Fatalf("unexpected by_bot: %+v", bobReport.ByBot)
+	}
+	if len(bobReport.ByPurpose) != 1 || bobReport.ByPurpose[0].Purpose != model.UsagePurposeTurn {
+		t.Fatalf("unexpected by_purpose: %+v", bobReport.ByPurpose)
+	}
+
+	// Spend must be attributed to Bob (spender), not Admin (endpoint owner).
+	adminReport, err := st.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: admin.ID})
+	if err != nil {
+		t.Fatalf("QueryUserLLMUsage(admin): %v", err)
+	}
+	if adminReport.Totals.Calls != 0 {
+		t.Fatalf("expected 0 spend calls for admin, got %+v", adminReport.Totals)
+	}
+}
