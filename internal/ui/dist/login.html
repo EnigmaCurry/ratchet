@@ -435,8 +435,19 @@
 
         if (activeTokenPurpose === "invite") {
           var roleText = meta.role === "admin" ? " (Administrator)" : "";
+          var escHtml = function (s) {
+            return String(s || "").replace(/[&<>"']/g, function (c) {
+              return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+            });
+          };
+          var modelNote = "";
+          if (meta.has_default_model && meta.default_model_name) {
+            modelNote = "<br>Includes starter AI model: <strong>" + escHtml(meta.default_model_name) + "</strong>" +
+              (meta.default_vision_model_name ? " (vision: <strong>" + escHtml(meta.default_vision_model_name) + "</strong>)" : "") +
+              ".";
+          }
           $("#subtitle").textContent = "Step 1: Register a FIDO2 security key or passkey to activate your account.";
-          setBanner("<strong>You've been invited to Ratchet" + roleText + ".</strong> Register your passkey first, then you can customize your account profile.");
+          setBanner("<strong>You've been invited to Ratchet" + roleText + ".</strong> Register your passkey first, then you can customize your account profile." + modelNote);
           tokenField.hidden = Boolean(urlToken);
           helpEl.hidden = true;
           $("#user-label").textContent = "Choose a username";

@@ -26657,11 +26657,14 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
               ? `<div class="llm-inline-err small">${esc(ep.last_test_error)}</div>`
               : "";
 
+            const canShareModels = Boolean(data.can_share_models);
+            const grantCounts = (data.model_grant_counts && typeof data.model_grant_counts === "object") ? data.model_grant_counts : {};
             const modelsHtml = epModels.length
               ? `<div class="llm-model-list">${epModels
                   .map((m) => {
                     const isDef = m.id === defId;
                     const isVisDef = m.id === defVisId;
+                    const shareCount = Number(grantCounts[m.id]) || 0;
                     const testBadge = m.last_test_status === "ok"
                       ? `<span class="badge llm-status-ok">Tested OK</span>`
                       : m.last_test_status === "partial"
@@ -26683,6 +26686,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
                             ${esc(m.display_name || m.model_id)}
                             ${isDef ? `<span class="badge cred-current">Default</span>` : ""}
                             ${isVisDef ? `<span class="badge">Vision Default</span>` : ""}
+                            ${canShareModels && shareCount > 0 ? `<span class="badge">Shared (${shareCount})</span>` : ""}
                             ${testBadge}
                           </div>
                           <div class="sub mono">${esc(m.model_id)} ${caps}</div>
@@ -26690,6 +26694,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
                         <div class="llm-row-actions">
                           <button type="button" class="btn small" data-action="llm-test-model" data-model-id="${escAttr(m.id)}" data-vision="0">Test</button>
                           <button type="button" class="btn small ghost" data-action="llm-test-model" data-model-id="${escAttr(m.id)}" data-vision="1" title="Run completion, tool-calling, and vision probes">+ Vision</button>
+                          ${canShareModels ? `<button type="button" class="btn small" data-action="llm-open-share-model" data-model-id="${escAttr(m.id)}">Share</button>` : ""}
                           ${!isDef && m.enabled && ep.enabled ? `<button type="button" class="btn small" data-action="llm-set-default-model" data-model-id="${escAttr(m.id)}">Set Default</button>` : ""}
                           <button type="button" class="btn small ghost" data-action="llm-open-edit-model" data-endpoint-id="${escAttr(ep.id)}" data-model-id="${escAttr(m.id)}">Edit</button>
                           <button type="button" class="btn small danger" data-action="llm-confirm-delete-model" data-model-id="${escAttr(m.id)}">Delete</button>
@@ -26739,10 +26744,11 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
                 m.supports_vision ? `<span class="badge">Vision</span>` : "",
                 m.context_window > 0 ? `<span class="badge mono">${esc(formatContextWindow(m.context_window))}</span>` : "",
               ].filter(Boolean).join(" ");
+              const sharedLabel = m.shared_by ? `Shared by ${m.shared_by}` : "Shared";
               return `<div class="llm-model-row" data-llm-granted-row="${escAttr(m.id)}">
                 <div class="llm-model-top">
                   <div class="grow">
-                    <div class="title">${esc(m.display_name || m.model_id)} ${isDef ? `<span class="badge cred-current">Default</span>` : ""} ${isVisDef ? `<span class="badge">Vision Default</span>` : ""} <span class="badge">Shared</span></div>
+                    <div class="title">${esc(m.display_name || m.model_id)} ${isDef ? `<span class="badge cred-current">Default</span>` : ""} ${isVisDef ? `<span class="badge">Vision Default</span>` : ""} <span class="badge">${esc(sharedLabel)}</span></div>
                     <div class="sub mono">${esc(m.model_id)} ${caps}</div>
                   </div>
                   <div class="llm-row-actions">
@@ -27208,13 +27214,24 @@ async function openLLMDeleteConfirmModal(kind, id) {
     : Boolean((defId && defId === id) || (defVisId && defVisId === id));
 
   let bots = [];
+  let grants = [];
   try {
     const url = isEp
       ? `/api/account/llm/endpoints/${encodeURIComponent(id)}/usage`
       : `/api/account/llm/models/${encodeURIComponent(id)}/usage`;
     const res = await api(url);
     bots = Array.isArray(res && res.bots) ? res.bots : [];
+    grants = Array.isArray(res && res.grants) ? res.grants : [];
   } catch { /* show confirmation anyway */ }
+
+  const uniqueGrantees = Array.from(new Map(grants.map((g) => [g.grantee_user_id, g])).values());
+  const sharedWarnHtml = uniqueGrantees.length
+    ? `<div class="llm-delete-warn" style="margin-bottom:10px">
+        <strong>Shared with ${uniqueGrantees.length} user${uniqueGrantees.length === 1 ? "" : "s"}:</strong>
+        <span class="small">${uniqueGrantees.map((g) => `@${esc(g.grantee_username || g.grantee_user_id)}`).join(", ")}</span>
+        <p class="small muted" style="margin:6px 0 0">Deleting this ${isEp ? "endpoint" : "model"} revokes their access immediately and clears it from their Account Default.</p>
+      </div>`
+    : "";
 
   const defaultWarnHtml = isAccountDefault
     ? `<div class="llm-delete-warn" style="margin-bottom:10px">
@@ -27242,6 +27259,7 @@ async function openLLMDeleteConfirmModal(kind, id) {
     <form data-form="llm-delete-confirm" id="llm-delete-confirm-form" data-kind="${escAttr(kind)}" data-target-id="${escAttr(id)}">
       <p style="margin-top:0">Delete ${isEp ? "endpoint" : "model"} <strong>${esc(label)}</strong>?${isEp && childCount > 0 ? ` This also deletes its ${childCount} configured model${childCount === 1 ? "" : "s"}.` : ""}</p>
       ${defaultWarnHtml}
+      ${sharedWarnHtml}
       ${affectedHtml}
     </form>`;
 
@@ -27250,6 +27268,134 @@ async function openLLMDeleteConfirmModal(kind, id) {
       <button type="button" class="btn ghost" data-action="open-account-llm">Cancel</button>
       <button type="submit" form="llm-delete-confirm-form" class="btn danger">Delete ${isEp ? "Endpoint" : "Model"}</button>`,
   });
+}
+
+async function openLLMModelSharingModal(modelRowId) {
+  const models = (accountLLMCache && accountLLMCache.models) || [];
+  const m = models.find((x) => x.id === modelRowId) || null;
+  const label = m ? (m.display_name || m.model_id) : modelRowId;
+  const modal = openModal(`Share Model · ${label}`, `<div class="muted small"><span class="spinner"></span> Loading sharing settings…</div>`, {
+    footerHTML: `<button type="button" class="btn ghost" data-action="open-account-llm">Back</button>`,
+  });
+  await reloadLLMModelSharingModalBody(modelRowId, modal);
+}
+
+async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) {
+  const modal = expectedModal || resolveModalElement($("#modal-root"));
+  if (!modal || !isActiveModalElement(modal)) return;
+  const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
+  try {
+    const data = await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`);
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+    const grants = Array.isArray(data && data.grants) ? data.grants : [];
+    const users = Array.isArray(data && data.users) ? data.users : [];
+    const grantedIds = new Set(grants.map((g) => g.grantee_user_id));
+    const availableUsers = users.filter((u) => !grantedIds.has(u.id));
+
+    const userSelectHtml = availableUsers.length
+      ? `<select id="llm-share-user-select">
+           ${availableUsers.map((u) => `<option value="${escAttr(u.id)}">${esc(u.display_name || u.username)} (@${esc(u.username)})</option>`).join("")}
+         </select>
+         <button type="button" class="btn small primary" id="llm-share-add-btn">Share with User</button>`
+      : `<span class="muted small">All active users already have access to this model.</span>`;
+
+    const grantsHtml = grants.length
+      ? `<div class="llm-share-grant-list">${grants
+          .map((g) => {
+            const botsLabel = `${g.bot_count || 0} bot${(g.bot_count || 0) === 1 ? "" : "s"}`;
+            const disBadge = g.grantee_disabled ? ` <span class="badge role-disabled">Disabled</span>` : "";
+            return `<div class="llm-share-grant-row" data-grant-user-id="${escAttr(g.grantee_user_id)}">
+              <div class="grow">
+                <div class="title"><strong>${esc(g.grantee_display_name || g.grantee_username)}</strong> <span class="muted small">@${esc(g.grantee_username)}</span>${disBadge}</div>
+                <div class="sub small muted">${esc(botsLabel)} · Shared ${esc(fmtDate(g.created_at))}</div>
+              </div>
+              <button type="button" class="btn small danger" data-llm-revoke-user="${escAttr(g.grantee_user_id)}">Revoke</button>
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="muted small">This model is not currently shared with any users.</div>`;
+
+    mb.innerHTML = `
+      <div class="small muted" style="margin-bottom:12px">
+        Shared users can run bots on this model without seeing your endpoint URL, custom headers, or API key. Revoking access takes effect immediately.
+      </div>
+      <div class="llm-share-controls">
+        <div class="llm-share-add-row">
+          ${userSelectHtml}
+          ${availableUsers.length ? `<button type="button" class="btn small" id="llm-share-all-btn">Share with All Current Users</button>` : ""}
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="llm-share-set-default" checked>
+          <span class="track"></span>
+          <span class="label">Set as their Account Default if they have none configured</span>
+        </label>
+      </div>
+      <div class="admin-section-title" style="margin-bottom:8px">Shared With (${grants.length})</div>
+      ${grantsHtml}`;
+
+    const setDefCb = mb.querySelector("#llm-share-set-default");
+    const addBtn = mb.querySelector("#llm-share-add-btn");
+    const userSel = mb.querySelector("#llm-share-user-select");
+    if (addBtn && userSel) {
+      addBtn.addEventListener("click", async () => {
+        const uid = userSel.value;
+        if (!uid) return;
+        addBtn.disabled = true;
+        try {
+          await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`, {
+            method: "POST",
+            body: { user_id: uid, set_default_if_unset: Boolean(setDefCb && setDefCb.checked) },
+          });
+          toast("Model shared", "ok");
+          await refreshAccountLLMCache();
+          await reloadLLMModelSharingModalBody(modelRowId, modal);
+        } catch (e) {
+          toast(e.message || String(e), "error");
+          addBtn.disabled = false;
+        }
+      });
+    }
+    const allBtn = mb.querySelector("#llm-share-all-btn");
+    if (allBtn) {
+      allBtn.addEventListener("click", async () => {
+        allBtn.disabled = true;
+        try {
+          const res = await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`, {
+            method: "POST",
+            body: { all_current_users: true, set_default_if_unset: Boolean(setDefCb && setDefCb.checked) },
+          });
+          toast(`Shared with ${res && typeof res.granted_count === "number" ? res.granted_count : "all"} user(s)`, "ok");
+          await refreshAccountLLMCache();
+          await reloadLLMModelSharingModalBody(modelRowId, modal);
+        } catch (e) {
+          toast(e.message || String(e), "error");
+          allBtn.disabled = false;
+        }
+      });
+    }
+    mb.querySelectorAll("[data-llm-revoke-user]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = btn.dataset.llmRevokeUser || "";
+        if (!uid) return;
+        btn.disabled = true;
+        try {
+          await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants/${encodeURIComponent(uid)}`, {
+            method: "DELETE",
+          });
+          toast("Model access revoked", "ok");
+          await refreshAccountLLMCache();
+          await reloadLLMModelSharingModalBody(modelRowId, modal);
+        } catch (e) {
+          toast(e.message || String(e), "error");
+          btn.disabled = false;
+        }
+      });
+    });
+  } catch (e) {
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+    mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
 }
 
 async function confirmAccountLLMDelete(form) {
@@ -27420,14 +27566,40 @@ async function reloadAdminUsersModalBody() {
   const mb = $("#modal-root .modal-body");
   if (!mb) return;
   try {
-    const [uRes, iRes, sRes] = await Promise.all([
+    const [uRes, iRes, sRes, llmRes] = await Promise.all([
       api("/api/admin/users"),
       api("/api/admin/invites"),
       api("/api/admin/sandbox-images").catch(() => null),
+      api("/api/account/llm").catch(() => null),
     ]);
     const users = Array.isArray(uRes && uRes.users) ? uRes.users : [];
     const invites = Array.isArray(iRes && iRes.invites) ? iRes.invites : [];
     adminUsersCache = users;
+
+    const myEndpoints = Array.isArray(llmRes && llmRes.endpoints) ? llmRes.endpoints : [];
+    const myModels = Array.isArray(llmRes && llmRes.models) ? llmRes.models : [];
+    const epById = new Map(myEndpoints.map((ep) => [ep.id, ep]));
+    const shareableModels = myModels.filter((m) => {
+      const ep = epById.get(m.endpoint_id);
+      return m.enabled && ep && ep.enabled;
+    });
+    const inviteModelOptions = [
+      `<option value="">None (invitee sets up own model)</option>`,
+      ...shareableModels.map((m) => {
+        const ep = epById.get(m.endpoint_id);
+        const label = `${m.display_name || m.model_id}${ep ? " · " + ep.name : ""}`;
+        return `<option value="${escAttr(m.id)}">${esc(label)}</option>`;
+      }),
+    ].join("");
+    const inviteVisionOptions = [
+      `<option value="">None (same as default)</option>`,
+      ...shareableModels.map((m) => {
+        const ep = epById.get(m.endpoint_id);
+        const tag = m.supports_vision ? " [vision]" : "";
+        const label = `${m.display_name || m.model_id}${ep ? " · " + ep.name : ""}${tag}`;
+        return `<option value="${escAttr(m.id)}">${esc(label)}</option>`;
+      }),
+    ].join("");
 
     const linkBanner = adminLastLink
       ? `<div class="admin-link-box">
@@ -27458,9 +27630,15 @@ async function reloadAdminUsersModalBody() {
               inv.max_total_cpus > 0 ? `cpu≤${inv.max_total_cpus}` : "",
               inv.max_total_memory_mb > 0 ? `ram≤${inv.max_total_memory_mb}MiB` : "",
             ].filter(Boolean).join(" · ");
+            const modelBadge = inv.granted_llm_model_name
+              ? ` <span class="badge">Model: ${esc(inv.granted_llm_model_name)}</span>`
+              : "";
+            const visBadge = inv.granted_vision_llm_model_name
+              ? ` <span class="badge">Vision: ${esc(inv.granted_vision_llm_model_name)}</span>`
+              : "";
             return `<div class="list-item">
               <div class="grow">
-                <div class="title">${esc(label)} ${purposeBadge}</div>
+                <div class="title">${esc(label)} ${purposeBadge}${modelBadge}${visBadge}</div>
                 <div class="sub">Expires ${esc(fmtDate(inv.expires_at))}${quotaBits ? ` · ${esc(quotaBits)}` : ""}</div>
               </div>
               <button type="button" class="btn small danger" data-action="admin-delete-invite" data-invite-id="${escAttr(inv.id)}">Revoke</button>
@@ -27516,6 +27694,10 @@ async function reloadAdminUsersModalBody() {
             ${field("Expires (hours)", `<input type="number" name="ttl_hours" min="1" max="720" value="24">`)}
           </div>
           <div class="field-row">
+            ${field("Starter default model (optional)", `<select name="granted_llm_model_id">${inviteModelOptions}</select>`, "Grants access by reference (key stays private); invitee skips onboarding.")}
+            ${field("Starter vision model (optional)", `<select name="granted_vision_llm_model_id">${inviteVisionOptions}</select>`, "Optional default vision model granted by reference.")}
+          </div>
+          <div class="field-row">
             ${field("Max Pods (0 = default)", `<input type="number" name="max_pods" min="0" value="0">`)}
             ${field("Max Running Pods", `<input type="number" name="max_running_pods" min="0" value="0">`)}
             ${field("Max CPUs", `<input type="number" name="max_total_cpus" min="0" step="0.5" value="0">`)}
@@ -27544,6 +27726,8 @@ async function reloadAdminUsersModalBody() {
 async function createAdminInvite(form) {
   const fd = new FormData(form);
   const ttlHours = Math.max(1, parseInt(String(fd.get("ttl_hours") || "24"), 10) || 24);
+  const grantedModelId = String(fd.get("granted_llm_model_id") || "").trim();
+  const grantedVisionId = String(fd.get("granted_vision_llm_model_id") || "").trim();
   const body = {
     username: String(fd.get("username") || "").trim(),
     role: String(fd.get("role") || "user").trim(),
@@ -27553,6 +27737,8 @@ async function createAdminInvite(form) {
     max_total_cpus: Math.max(0, parseFloat(String(fd.get("max_total_cpus") || "0")) || 0),
     max_total_memory_mb: Math.max(0, parseInt(String(fd.get("max_total_memory_mb") || "0"), 10) || 0),
   };
+  if (grantedModelId) body.granted_llm_model_id = grantedModelId;
+  if (grantedVisionId) body.granted_vision_llm_model_id = grantedVisionId;
   const btn = form.querySelector('button[type="submit"]');
   if (btn) btn.disabled = true;
   try {
@@ -39399,6 +39585,9 @@ document.addEventListener("click", (e) => {
       break;
     case "llm-test-model":
       if (el.dataset.modelId) void testSavedLLMModel(el.dataset.modelId, el.dataset.vision === "1", el);
+      break;
+    case "llm-open-share-model":
+      if (el.dataset.modelId) void openLLMModelSharingModal(el.dataset.modelId);
       break;
     case "llm-set-default-model":
       if (el.dataset.modelId) void setAccountLLMDefault(el.dataset.modelId);

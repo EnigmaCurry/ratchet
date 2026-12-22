@@ -114,7 +114,7 @@ test("buildBotModelOptions handles default, groups, vision tag, and unavailable 
       default_llm_model_id: "g1",
       endpoints: [],
       models: [],
-      granted_models: [{ id: "g1", model_id: "shared-qwen", display_name: "Shared Qwen", enabled: true }],
+      granted_models: [{ id: "g1", model_id: "shared-qwen", display_name: "Shared Qwen", shared_by: "@admin", enabled: true }],
     },
     "g1",
     {},
@@ -124,6 +124,7 @@ test("buildBotModelOptions handles default, groups, vision tag, and unavailable 
   assert.equal(grantedOpts.unavailableOption, null);
   assert.equal(grantedOpts.groups.length, 1);
   assert.equal(grantedOpts.groups[0].label, "Shared with you");
+  assert.match(grantedOpts.groups[0].items[0].label, /\(shared by @admin\)/);
 });
 
 test("onboardingTestPassed requires both completion and tools checks to succeed", () => {

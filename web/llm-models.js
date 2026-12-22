@@ -220,7 +220,13 @@ export function buildBotModelOptions(llmData, currentId, me, opts = {}) {
   if (enabledGranted.length) {
     groups.push({
       label: "Shared with you",
-      items: enabledGranted.map(formatItem),
+      items: enabledGranted.map((m) => {
+        const item = formatItem(m);
+        if (m.shared_by) {
+          item.label += ` (shared by ${m.shared_by})`;
+        }
+        return item;
+      }),
     });
   }
 
