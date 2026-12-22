@@ -164,7 +164,10 @@ func (h *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
 		reply(200, map[string]string{"content_uri": "mxc://example.com/icon"})
 	case strings.HasPrefix(path, "client/v3/rooms/"):
 		room := h.rooms[seg[3]]
-		if room == nil || room.members[as] != "join" {
+		// Per Matrix spec, GET /state returns historical room state to a user
+		// who has left the room; all other endpoints require current "join".
+		isLeftStateRead := len(seg) == 5 && seg[4] == "state" && r.Method == http.MethodGet && room != nil && room.members[as] == "leave"
+		if room == nil || (room.members[as] != "join" && !isLeftStateRead) {
 			fail(403, "M_FORBIDDEN")
 			return
 		}
@@ -1715,6 +1718,89 @@ func TestStaleAliasRecoveryAfterFailedDeleteAlias(t *testing.T) {
 	newRoom := e.enable()
 	if newRoom.RoomID == "" || newRoom.RoomID == oldRoom.RoomID {
 		t.Fatalf("expected fresh room after stale alias recovery, got %q (old %q)", newRoom.RoomID, oldRoom.RoomID)
+	}
+}
+
+func TestVerifyAdoptedRoomLeftSnapshotAndForeignRoomAliasProtection(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.link()
+	ghost := e.b.ghostID(e.bot.ID)
+	if err := e.b.ensureUser(ctx, e.b.cfg.MatrixPrefix+"_"+e.bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	alias := "#" + e.b.aliasLocalpart(model.MatrixCleanupBot, e.bot.ID) + ":" + e.b.cfg.MatrixServerName
+
+	// 1. Historical Synapse GET /state snapshot for a room the ghost created
+	// and later left, where another member (@former) still appears as joined:
+	// verifyAdoptedRoom must return (false, nil) so stale-alias recovery works.
+	e.hs.mu.Lock()
+	e.hs.rooms["!abandoned:example.com"] = &fakeRoom{
+		owner:    ghost,
+		name:     "Old",
+		joinRule: "invite",
+		members:  map[string]string{ghost: "leave", "@former:example.com": "join"},
+		create:   map[string]any{"creation_content": map[string]any{"m.federate": false}},
+	}
+	e.hs.aliases[alias] = "!abandoned:example.com"
+	e.hs.mu.Unlock()
+
+	joined, err := e.b.client.verifyAdoptedRoom(ctx, "!abandoned:example.com", ghost, createRoomOptions{Invite: me})
+	if err != nil || joined {
+		t.Fatalf("left-member historical state of own room = (joined=%v, err=%v), want (false, nil)", joined, err)
+	}
+	// End-to-end: CreateRoom clears the stale alias and creates a fresh room.
+	createdID, err := e.b.client.CreateRoom(ctx, ghost, e.b.cfg.MatrixServerName, createRoomOptions{
+		Name: "Fresh", Alias: e.b.aliasLocalpart(model.MatrixCleanupBot, e.bot.ID), Invite: me, Direct: true,
+	})
+	if err != nil || createdID == "" || createdID == "!abandoned:example.com" {
+		t.Fatalf("CreateRoom after left snapshot = (%q, %v), want fresh room", createdID, err)
+	}
+
+	// 2. Room NOT created by the bridge where ghost left (historical state) or
+	// was never a member (403): MUST refuse and MUST NOT delete the alias.
+	for _, tc := range []struct {
+		name    string
+		roomID  string
+		members map[string]string
+	}{
+		{
+			name:    "foreign room ghost left",
+			roomID:  "!foreign-left:example.com",
+			members: map[string]string{ghost: "leave", "@attacker:example.com": "join"},
+		},
+		{
+			name:    "foreign room ghost never joined",
+			roomID:  "!foreign-403:example.com",
+			members: map[string]string{"@attacker:example.com": "join"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			foreignAliasLocal := e.b.cfg.MatrixPrefix + "_bot_foreign-" + tc.roomID[1:8]
+			foreignAlias := "#" + foreignAliasLocal + ":" + e.b.cfg.MatrixServerName
+			e.hs.mu.Lock()
+			e.hs.rooms[tc.roomID] = &fakeRoom{
+				owner:    "@attacker:example.com",
+				joinRule: "invite",
+				members:  tc.members,
+				create:   map[string]any{"creation_content": map[string]any{"m.federate": false}},
+			}
+			e.hs.aliases[foreignAlias] = tc.roomID
+			e.hs.mu.Unlock()
+
+			_, err := e.b.client.CreateRoom(ctx, ghost, e.b.cfg.MatrixServerName, createRoomOptions{
+				Name: "Mine", Alias: foreignAliasLocal, Invite: me, Direct: true,
+			})
+			if !errors.Is(err, errRoomNotOwned) {
+				t.Fatalf("expected errRoomNotOwned, got %v", err)
+			}
+			e.hs.mu.Lock()
+			kept := e.hs.aliases[foreignAlias]
+			e.hs.mu.Unlock()
+			if kept != tc.roomID {
+				t.Fatalf("foreign room alias was deleted or modified: got %q, want %q", kept, tc.roomID)
+			}
+		})
 	}
 }
 

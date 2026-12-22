@@ -155,17 +155,26 @@ type roomStateEvent struct {
 // verifyAdoptedRoom confirms an existing room resolved from a colliding alias
 // was created by asUser with the bridge's expected security invariants
 // (unfederated, invite-only, matching Space/room type, and no unexpected
-// members). Returns (false, nil) when asUser is not joined to the room.
+// members).
+//
+// Return values:
+//   - (true, nil):  asUser created the room, is still joined, and all invariants
+//                   hold — safe to adopt.
+//   - (false, nil): asUser created the room (unfederated, matching type) and
+//                   has already left it — safe to clear the stale alias and
+//                   create a fresh room.
+//   - (_, err):     refuse to adopt and refuse to delete the alias (e.g. room
+//                   not created by asUser, inaccessible/403, or unsafe state).
 func (c *Client) verifyAdoptedRoom(ctx context.Context, roomID, asUser string, o createRoomOptions) (bool, error) {
 	var state []roomStateEvent
 	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state"), asUser, nil, nil, &state)
 	if isStatus(err, http.StatusForbidden, http.StatusNotFound) {
-		return false, nil
+		return false, errRoomNotOwned
 	}
 	if err != nil {
 		return false, err
 	}
-	var sawCreate, sawJoinRules, asUserJoined bool
+	var sawCreate, createdByUs, sawJoinRules, inviteOnly, asUserJoined, unexpectedMember bool
 	for _, ev := range state {
 		switch ev.Type {
 		case "m.room.create":
@@ -175,28 +184,21 @@ func (c *Client) verifyAdoptedRoom(ctx context.Context, roomID, asUser string, o
 				Creator  string `json:"creator"`
 				Type     string `json:"type"`
 			}
-			if json.Unmarshal(ev.Content, &cc) != nil {
-				return true, errRoomNotOwned
-			}
-			if ev.Sender == "" && cc.Creator == "" {
-				return true, errRoomNotOwned
-			}
-			if (ev.Sender != "" && ev.Sender != asUser) || (cc.Creator != "" && cc.Creator != asUser) {
-				return true, errRoomNotOwned
-			}
-			if cc.Federate == nil || *cc.Federate {
-				return true, errRoomNotOwned
-			}
-			if o.Space != (cc.Type == "m.space") {
-				return true, errRoomNotOwned
+			if json.Unmarshal(ev.Content, &cc) == nil &&
+				(ev.Sender != "" || cc.Creator != "") &&
+				(ev.Sender == "" || ev.Sender == asUser) &&
+				(cc.Creator == "" || cc.Creator == asUser) &&
+				cc.Federate != nil && !*cc.Federate &&
+				o.Space == (cc.Type == "m.space") {
+				createdByUs = true
 			}
 		case "m.room.join_rules":
 			sawJoinRules = true
 			var jr struct {
 				JoinRule string `json:"join_rule"`
 			}
-			if json.Unmarshal(ev.Content, &jr) != nil || jr.JoinRule != "invite" {
-				return true, errRoomNotOwned
+			if json.Unmarshal(ev.Content, &jr) == nil && jr.JoinRule == "invite" {
+				inviteOnly = true
 			}
 		case "m.room.member":
 			var m struct {
@@ -209,14 +211,21 @@ func (c *Client) verifyAdoptedRoom(ctx context.Context, roomID, asUser string, o
 				asUserJoined = true
 			}
 			if (m.Membership == "join" || m.Membership == "invite") && ev.StateKey != asUser && ev.StateKey != o.Invite {
-				return true, errRoomNotOwned
+				unexpectedMember = true
 			}
 		}
 	}
+	// Never adopt or delete the alias of a room the bridge did not create.
+	if !sawCreate || !createdByUs {
+		return false, errRoomNotOwned
+	}
+	// When asUser already left our own room (e.g. historical Synapse state
+	// snapshot), allow stale-alias recovery even if another member still
+	// appears in the snapshot.
 	if !asUserJoined {
 		return false, nil
 	}
-	if !sawCreate || !sawJoinRules {
+	if !sawJoinRules || !inviteOnly || unexpectedMember {
 		return true, errRoomNotOwned
 	}
 	return true, nil
