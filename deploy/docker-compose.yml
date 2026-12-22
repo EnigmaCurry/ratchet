@@ -59,7 +59,7 @@ services:
     networks:
       default: {}
     labels:
-      - "traefik.enable=true"
+      - "traefik.enable=${RATCHET_TRAEFIK_ENABLE:-true}"
       - "traefik.docker.network=${RATCHET_PROJECT_NAME:-ratchet}_default"
       - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=HostSNI(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
       - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
@@ -80,7 +80,7 @@ services:
   # ratchet: the control plane (UI, REST API, SSE, actor runner, scheduler).
   # -------------------------------------------------------------------------
   ratchet:
-    image: ratchet:latest
+    image: "${RATCHET_IMAGE:-ratchet:latest}"
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -198,7 +198,7 @@ services:
   # Set RATCHET_ENABLE_TRANSCRIBE=cpu to deploy `transcribe-cpu` without a GPU.
   # -------------------------------------------------------------------------
   transcribe:
-    image: ratchet-cohere-transcribe:latest
+    image: "${RATCHET_TRANSCRIBE_IMAGE:-ratchet-cohere-transcribe:latest}"
     build:
       context: ./transcribe
     profiles: ["transcribe", "transcribe-cuda"]
@@ -224,7 +224,7 @@ services:
       - ratchet-hf-cache:/root/.cache/huggingface
 
   transcribe-cpu:
-    image: ratchet-cohere-transcribe:latest
+    image: "${RATCHET_TRANSCRIBE_IMAGE:-ratchet-cohere-transcribe:latest}"
     build:
       context: ./transcribe
     profiles: ["transcribe-cpu"]
