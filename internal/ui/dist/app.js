@@ -12,8 +12,12 @@ import {
   formatShareAllToast,
 } from "/llm-models.js";
 import {
+  createUsageRequestGuard,
+  formatUsageWindowLabel,
   normalizeUsageRange,
-  renderAccountLLMUsageHTML,
+  renderAccountLLMUsageContentHTML,
+  renderAccountLLMUsageErrorHTML,
+  renderAccountLLMUsageToolbarHTML,
 } from "/llm-usage.js";
 import {
   clampTileRatio,
@@ -26984,15 +26988,12 @@ function renderEndpointDiscoveredHTML(ep, existingModels) {
   </div>`;
 }
 
-let accountLLMModalTab = "models";
+const accountLLMUsageGuard = createUsageRequestGuard();
 let accountLLMUsageRange = "30d";
 
 async function openAccountLLMModal(initialTab = null) {
-  if (initialTab === "models" || initialTab === "usage") {
-    accountLLMModalTab = initialTab;
-  } else {
-    accountLLMModalTab = "models";
-  }
+  const startTab = initialTab === "usage" ? "usage" : "models";
+  accountLLMUsageGuard.setTab(startTab);
   let mountedModal = null;
   openModal(
     "Account · Models & Endpoints",
@@ -27003,7 +27004,7 @@ async function openAccountLLMModal(initialTab = null) {
       },
     }
   );
-  if (accountLLMModalTab === "usage") {
+  if (startTab === "usage") {
     await reloadAccountLLMUsageTab(mountedModal);
     return;
   }
@@ -27017,19 +27018,57 @@ function renderAccountLLMModalTabsHTML(activeTab) {
   </div>`;
 }
 
-function wireAccountLLMModalTabs(mb, modal) {
-  mb.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = btn.dataset.llmModalTab === "usage" ? "usage" : "models";
-      if (next === accountLLMModalTab) return;
-      accountLLMModalTab = next;
-      if (next === "usage") {
-        void reloadAccountLLMUsageTab(modal);
-      } else {
-        void reloadAccountLLMModalBody(modal);
-      }
+// ensureAccountLLMModalShell keeps the tab bar mounted across tab switches and
+// data reloads so keyboard focus on a tab button never drops to document.body.
+function ensureAccountLLMModalShell(mb, modal, activeTab) {
+  let shell = mb.querySelector('[data-llm-modal-shell="1"]');
+  if (!shell) {
+    mb.innerHTML = `<div data-llm-modal-shell="1">${renderAccountLLMModalTabsHTML(activeTab)}<div data-llm-modal-panel="1"></div></div>`;
+    shell = mb.querySelector('[data-llm-modal-shell="1"]');
+    shell.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.llmModalTab === "usage" ? "usage" : "models";
+        if (next === accountLLMUsageGuard.getTab()) return;
+        accountLLMUsageGuard.setTab(next);
+        if (next === "usage") {
+          void reloadAccountLLMUsageTab(modal);
+        } else {
+          void reloadAccountLLMModalBody(modal);
+        }
+      });
     });
-  });
+  } else {
+    shell.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
+      const isAct = btn.dataset.llmModalTab === activeTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+  }
+  return shell.querySelector('[data-llm-modal-panel="1"]');
+}
+
+function ensureAccountLLMUsagePanel(panel, modal, range) {
+  let usageShell = panel.querySelector('[data-llm-usage-shell="1"]');
+  if (!usageShell) {
+    panel.innerHTML = `<div data-llm-usage-shell="1">${renderAccountLLMUsageToolbarHTML(range, "")}<div id="account-llm-usage-content"></div></div>`;
+    usageShell = panel.querySelector('[data-llm-usage-shell="1"]');
+    const rangeSel = usageShell.querySelector("#account-llm-usage-range");
+    if (rangeSel) {
+      rangeSel.addEventListener("change", () => {
+        accountLLMUsageRange = normalizeUsageRange(rangeSel.value);
+        void reloadAccountLLMUsageTab(modal);
+      });
+    }
+  } else {
+    const rangeSel = usageShell.querySelector("#account-llm-usage-range");
+    if (rangeSel && rangeSel.value !== range) {
+      rangeSel.value = range;
+    }
+  }
+  return {
+    contentEl: usageShell.querySelector("#account-llm-usage-content"),
+    windowEl: usageShell.querySelector("#account-llm-usage-window"),
+  };
 }
 
 async function reloadAccountLLMUsageTab(expectedModal = null) {
@@ -27037,27 +27076,35 @@ async function reloadAccountLLMUsageTab(expectedModal = null) {
   if (!modal || !isActiveModalElement(modal)) return;
   const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
   if (!mb || !isActiveModalElement(mb)) return;
+  if (accountLLMUsageGuard.getTab() !== "usage") {
+    accountLLMUsageGuard.setTab("usage");
+  }
+  const reqSeq = accountLLMUsageGuard.nextRequest();
   const range = normalizeUsageRange(accountLLMUsageRange);
   accountLLMUsageRange = range;
-  mb.innerHTML = `${renderAccountLLMModalTabsHTML("usage")}<div class="muted small"><span class="spinner"></span> Loading token usage…</div>`;
-  wireAccountLLMModalTabs(mb, modal);
+  const panel = ensureAccountLLMModalShell(mb, modal, "usage");
+  const { contentEl, windowEl } = ensureAccountLLMUsagePanel(panel, modal, range);
+  if (contentEl) {
+    contentEl.innerHTML = `<div class="muted small"><span class="spinner"></span> Loading token usage…</div>`;
+  }
+  setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
   try {
     const data = await api(`/api/account/llm/usage?range=${encodeURIComponent(range)}`);
-    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || accountLLMModalTab !== "usage") return;
-    mb.innerHTML = `${renderAccountLLMModalTabsHTML("usage")}${renderAccountLLMUsageHTML(data, { range })}`;
-    wireAccountLLMModalTabs(mb, modal);
-    const rangeSel = mb.querySelector("#account-llm-usage-range");
-    if (rangeSel) {
-      rangeSel.addEventListener("change", () => {
-        accountLLMUsageRange = normalizeUsageRange(rangeSel.value);
-        void reloadAccountLLMUsageTab(modal);
-      });
-    }
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "usage")) return;
+    if (windowEl) windowEl.textContent = formatUsageWindowLabel(data);
+    if (contentEl) contentEl.innerHTML = renderAccountLLMUsageContentHTML(data);
     setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
   } catch (e) {
-    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
-    mb.innerHTML = `${renderAccountLLMModalTabsHTML("usage")}<div class="ws-error">${esc(e.message || String(e))}</div>`;
-    wireAccountLLMModalTabs(mb, modal);
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "usage")) return;
+    if (contentEl) {
+      contentEl.innerHTML = renderAccountLLMUsageErrorHTML(e);
+      const retryBtn = contentEl.querySelector("#account-llm-usage-retry");
+      if (retryBtn) {
+        retryBtn.addEventListener("click", () => {
+          void reloadAccountLLMUsageTab(modal);
+        });
+      }
+    }
     setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
   }
 }
@@ -27067,10 +27114,18 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
   if (!modal || !isActiveModalElement(modal)) return;
   const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
   if (!mb || !isActiveModalElement(mb)) return;
+  if (accountLLMUsageGuard.getTab() !== "models") {
+    accountLLMUsageGuard.setTab("models");
+  }
+  const reqSeq = accountLLMUsageGuard.nextRequest();
+  const panel = ensureAccountLLMModalShell(mb, modal, "models");
+  if (!panel.querySelector(".llm-default-bar")) {
+    panel.innerHTML = `<div class="muted small"><span class="spinner"></span> Loading LLM endpoints and models…</div>`;
+  }
   try {
     const data = await api("/api/account/llm");
     accountLLMCache = data;
-    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "models")) return;
 
     const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
     const models = Array.isArray(data.models) ? data.models : [];
@@ -27235,8 +27290,7 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
         </div>`
       : "";
 
-    mb.innerHTML = `
-      ${renderAccountLLMModalTabsHTML("models")}
+    panel.innerHTML = `
       <div class="llm-default-bar">
         <div class="llm-default-field">
           <label for="account-llm-default-select" class="small muted" style="display:block; margin-bottom:4px">Account Default Model</label>
@@ -27255,14 +27309,13 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
       <div class="llm-endpoints-list">${endpointsHtml}</div>
       ${grantedHtml}`;
 
-    wireAccountLLMModalTabs(mb, modal);
-    const defSel = mb.querySelector("#account-llm-default-select");
+    const defSel = panel.querySelector("#account-llm-default-select");
     if (defSel) {
       defSel.addEventListener("change", () => {
         void setAccountLLMDefault(defSel.value);
       });
     }
-    const defVisSel = mb.querySelector("#account-llm-default-vision-select");
+    const defVisSel = panel.querySelector("#account-llm-default-vision-select");
     if (defVisSel) {
       defVisSel.addEventListener("change", () => {
         void setAccountLLMVisionDefault(defVisSel.value);
@@ -27270,8 +27323,8 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
     }
     setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
   } catch (e) {
-    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
-    mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "models")) return;
+    panel.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
     setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
   }
 }

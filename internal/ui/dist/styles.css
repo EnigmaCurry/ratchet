@@ -7943,5 +7943,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .llm-usage-table tbody tr:last-child td { border-bottom: none; }
 .llm-usage-table th { color: var(--muted); font-weight: 600; background: var(--bg-0); }
 .llm-usage-table th.num, .llm-usage-table td.num { text-align: right; }
-.llm-usage-label { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.llm-usage-label { max-width: 280px; }
+.llm-usage-label-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.llm-usage-label-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
+.llm-usage-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .llm-usage-est-badge { font-size: 10px; }
+.llm-usage-error-box { display: flex; flex-direction: column; gap: 10px; }
+.llm-usage-error-actions { display: flex; align-items: center; gap: 8px; }

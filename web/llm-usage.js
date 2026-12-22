@@ -26,6 +26,33 @@ function escHTML(s) {
     .replace(/'/g, "&#39;");
 }
 
+/**
+ * Tracks active Account LLM modal tab and a monotonic request sequence counter
+ * so late responses or errors from an earlier tab or range selection can never
+ * overwrite newer UI state.
+ */
+export function createUsageRequestGuard() {
+  let seq = 0;
+  let activeTab = "models";
+  return {
+    getTab() {
+      return activeTab;
+    },
+    setTab(tab) {
+      activeTab = tab === "usage" ? "usage" : "models";
+      seq += 1;
+      return seq;
+    },
+    nextRequest() {
+      seq += 1;
+      return seq;
+    },
+    isCurrent(reqSeq, expectedTab = "usage") {
+      return reqSeq === seq && activeTab === expectedTab;
+    },
+  };
+}
+
 export function normalizeUsageRange(raw) {
   const v = String(raw || "").trim().toLowerCase();
   return USAGE_RANGES.some((r) => r.id === v) ? v : "30d";
@@ -34,6 +61,15 @@ export function normalizeUsageRange(raw) {
 export function formatUsagePurpose(purpose) {
   const key = String(purpose || "").trim();
   return USAGE_PURPOSE_LABELS[key] || key || "other";
+}
+
+export function formatUsageWindowLabel(data) {
+  const from = (data && data.from) || "";
+  const to = (data && data.to) || "";
+  if (from && to) return `${from} to ${to} UTC`;
+  if (from) return `From ${from} UTC`;
+  if (to) return `Through ${to} UTC`;
+  return "All recorded UTC days";
 }
 
 export function formatTokenCount(n, estimated = false) {
@@ -59,20 +95,65 @@ export function formatDurationMS(ms) {
   return `${mins}m ${secs}s`;
 }
 
+export function formatAccountLLMUsageError(err) {
+  const status = err && typeof err === "object" ? Number(err.status) : 0;
+  if (status === 429) {
+    return "Too many usage requests. Please wait a moment and try again.";
+  }
+  if (status === 503) {
+    return "Usage query timed out. Try a narrower date range or retry.";
+  }
+  const msg = err && typeof err === "object" && err.message ? String(err.message).trim() : String(err || "").trim();
+  return msg || "Failed to load token usage.";
+}
+
+export function renderAccountLLMUsageErrorHTML(err) {
+  return `<div class="llm-usage-error-box">
+    <div class="ws-error">${escHTML(formatAccountLLMUsageError(err))}</div>
+    <div class="llm-usage-error-actions">
+      <button type="button" class="btn small" id="account-llm-usage-retry">Retry</button>
+    </div>
+  </div>`;
+}
+
+export function renderAccountLLMUsageToolbarHTML(range, windowLabel = "") {
+  const selectedRange = normalizeUsageRange(range);
+  const rangeOptions = USAGE_RANGES.map(
+    (r) => `<option value="${escHTML(r.id)}" ${r.id === selectedRange ? "selected" : ""}>${escHTML(r.label)}</option>`
+  ).join("");
+  return `<div class="llm-usage-toolbar">
+    <div class="llm-usage-range-wrap">
+      <label for="account-llm-usage-range" class="small muted">Range</label>
+      <select id="account-llm-usage-range">${rangeOptions}</select>
+    </div>
+    <span id="account-llm-usage-window" class="small muted">${escHTML(windowLabel)}</span>
+  </div>`;
+}
+
 function renderEstimatedBadge(estimatedCalls) {
   const n = Number(estimatedCalls) || 0;
   if (n <= 0) return "";
-  return ` <span class="badge llm-usage-est-badge" title="Includes ${escHTML(n)} call(s) with estimated token counts">est.</span>`;
+  return `<span class="badge llm-usage-est-badge" title="Includes ${escHTML(n)} call(s) with estimated token counts">est.</span>`;
 }
 
-function renderUsageTable(title, colHeader, rows, renderLabel) {
+function renderUsageTable(title, colHeader, rows, describeLabel) {
   if (!Array.isArray(rows) || rows.length === 0) return "";
   const body = rows
     .map((r) => {
       const est = (Number(r.estimated_calls) || 0) > 0;
       const callsText = formatTokenCount(r.calls, false);
+      const desc = describeLabel(r);
+      const badges = Array.isArray(desc.badges) ? desc.badges.filter(Boolean) : [];
+      const estBadge = renderEstimatedBadge(r.estimated_calls);
+      if (estBadge) badges.push(estBadge);
+      const badgesHTML = badges.length ? `<span class="llm-usage-badges">${badges.join("")}</span>` : "";
+      const titleAttr = desc.title ? ` title="${escHTML(desc.title)}"` : "";
       return `<tr>
-        <td class="llm-usage-label">${renderLabel(r)}${renderEstimatedBadge(r.estimated_calls)}</td>
+        <td class="llm-usage-label">
+          <div class="llm-usage-label-cell">
+            <span class="llm-usage-label-text"${titleAttr}>${desc.html}</span>${badgesHTML}
+          </div>
+        </td>
         <td class="mono num">${escHTML(callsText)}</td>
         <td class="mono num">${escHTML(formatTokenCount(r.prompt_tokens, false))}</td>
         <td class="mono num">${escHTML(formatTokenCount(r.completion_tokens, false))}</td>
@@ -104,35 +185,19 @@ function renderUsageTable(title, colHeader, rows, renderLabel) {
 }
 
 /**
- * Renders the Account -> Models & Endpoints -> Usage panel HTML from a
- * GET /api/account/llm/usage payload. Simple tables, no charts.
+ * Renders the usage summary and breakdown tables (without the range toolbar),
+ * so callers can keep the range <select> mounted across reloads and preserve
+ * keyboard focus.
  */
-export function renderAccountLLMUsageHTML(data, opts = {}) {
-  const selectedRange = normalizeUsageRange(opts.range || (data && data.range));
+export function renderAccountLLMUsageContentHTML(data) {
   const totals = (data && data.totals) || {};
   const calls = Number(totals.calls) || 0;
   const estCalls = Number(totals.estimated_calls) || 0;
-  const from = (data && data.from) || "";
-  const to = (data && data.to) || "";
-  const windowLabel = from && to ? `${from} to ${to} UTC` : "All recorded UTC days";
-
-  const rangeOptions = USAGE_RANGES.map(
-    (r) => `<option value="${escHTML(r.id)}" ${r.id === selectedRange ? "selected" : ""}>${escHTML(r.label)}</option>`
-  ).join("");
-
-  const toolbar = `<div class="llm-usage-toolbar">
-    <div class="llm-usage-range-wrap">
-      <label for="account-llm-usage-range" class="small muted">Range</label>
-      <select id="account-llm-usage-range">${rangeOptions}</select>
-    </div>
-    <span class="small muted">${escHTML(windowLabel)}</span>
-  </div>`;
 
   if (calls === 0) {
-    return `${toolbar}
-      <div class="llm-empty-box muted small">
-        No recorded model calls in this range yet. Completed calls through the router are logged here (raw rows are kept 30 days, then rolled into daily UTC totals).
-      </div>`;
+    return `<div class="llm-empty-box muted small">
+      No recorded model calls in this range yet. Completed calls through the router are logged here (raw rows are kept 30 days, then rolled into daily UTC totals).
+    </div>`;
   }
 
   const estNote = estCalls > 0
@@ -150,35 +215,53 @@ export function renderAccountLLMUsageHTML(data, opts = {}) {
 
   const byModelHTML = renderUsageTable("By Model", "Model", data.by_model, (r) => {
     const fallback = r.unavailable ? "unavailable model" : "deleted model";
-    const label = escHTML(r.model_label || fallback);
+    const plain = r.model_label || fallback;
     const badges = [];
-    if (r.shared && r.shared_by) badges.push(`<span class="badge">${escHTML(r.shared_by)}</span>`);
-    else if (r.shared) badges.push(`<span class="badge">Shared</span>`);
+    if (!r.unavailable) {
+      if (r.shared && r.shared_by) badges.push(`<span class="badge">${escHTML(r.shared_by)}</span>`);
+      else if (r.shared) badges.push(`<span class="badge">Shared</span>`);
+    }
     if (r.deleted) badges.push(`<span class="badge role-disabled">Deleted</span>`);
     else if (r.unavailable) badges.push(`<span class="badge role-disabled">Unavailable</span>`);
-    return `${label}${badges.length ? " " + badges.join(" ") : ""}`;
+    return { html: escHTML(plain), title: plain, badges };
   });
 
   const byBotHTML = renderUsageTable("By Bot", "Bot", data.by_bot, (r) => {
     if (r.encrypted_locked) {
-      return `<span class="muted">🔒 ${escHTML(r.bot_name || "encrypted bot (locked)")}</span>`;
+      const plain = r.bot_name || "encrypted bot (locked)";
+      return { html: `<span class="muted">🔒 ${escHTML(plain)}</span>`, title: plain, badges: [] };
     }
     if (r.deleted) {
-      return `${escHTML(r.bot_name || "deleted bot")} <span class="badge role-disabled">Deleted</span>`;
+      const plain = r.bot_name || "deleted bot";
+      return { html: escHTML(plain), title: plain, badges: [`<span class="badge role-disabled">Deleted</span>`] };
     }
     if (r.pod_slug) {
-      return `<span class="muted mono">${escHTML(r.pod_slug)}/</span>${escHTML(r.bot_name)}`;
+      const plain = `${r.pod_slug}/${r.bot_name}`;
+      return { html: `<span class="muted mono">${escHTML(r.pod_slug)}/</span>${escHTML(r.bot_name)}`, title: plain, badges: [] };
     }
-    return escHTML(r.bot_name || "unattributed");
+    const plain = r.bot_name || "unattributed";
+    return { html: escHTML(plain), title: plain, badges: [] };
   });
 
   const byPurposeHTML = renderUsageTable("By Purpose", "Purpose", data.by_purpose, (r) => {
-    return escHTML(formatUsagePurpose(r.purpose));
+    const plain = formatUsagePurpose(r.purpose);
+    return { html: escHTML(plain), title: plain, badges: [] };
   });
 
   const byDayHTML = renderUsageTable("By Day (UTC)", "Day", data.by_day, (r) => {
-    return `<span class="mono">${escHTML(r.day)}</span>`;
+    const plain = String(r.day || "");
+    return { html: `<span class="mono">${escHTML(plain)}</span>`, title: plain, badges: [] };
   });
 
-  return `${toolbar}${summary}${estNote}${byModelHTML}${byBotHTML}${byPurposeHTML}${byDayHTML}`;
+  return `${summary}${estNote}${byModelHTML}${byBotHTML}${byPurposeHTML}${byDayHTML}`;
+}
+
+/**
+ * Renders the complete Account -> Models & Endpoints -> Usage panel HTML
+ * (toolbar + content) from a GET /api/account/llm/usage payload.
+ */
+export function renderAccountLLMUsageHTML(data, opts = {}) {
+  const selectedRange = normalizeUsageRange(opts.range || (data && data.range));
+  const toolbar = renderAccountLLMUsageToolbarHTML(selectedRange, formatUsageWindowLabel(data));
+  return `${toolbar}${renderAccountLLMUsageContentHTML(data)}`;
 }
