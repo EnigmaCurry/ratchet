@@ -364,16 +364,7 @@ func TestPodCDPScriptsLive(t *testing.T) {
 	envRecordFile := filepath.Join(tmpDir, "chrome-env.txt")
 	preSpawnDiscoveryRecordFile := filepath.Join(tmpDir, "chrome-prespawn-discovery.txt")
 	fakeChrome := filepath.Join(tmpDir, "chrome")
-	fakeChromeScript := "#!" + pyPath + "\n" + `import http.server, json, os, sys
-
-with open(` + strconv.Quote(binRecordFile) + `, "a") as f:
-    f.write(sys.argv[0] + "\n")
-with open(` + strconv.Quote(argsRecordFile) + `, "a") as f:
-    f.write(" ".join(sys.argv[1:]) + "\n")
-with open(` + strconv.Quote(envRecordFile) + `, "a") as f:
-    f.write(f"HOME={os.environ.get('HOME','')} XDG_CONFIG_HOME={os.environ.get('XDG_CONFIG_HOME','')} XDG_CACHE_HOME={os.environ.get('XDG_CACHE_HOME','')}\n")
-with open(` + strconv.Quote(preSpawnDiscoveryRecordFile) + `, "a") as f:
-    f.write(("True" if os.path.exists(` + strconv.Quote(discoveryFile) + `) else "False") + "\n")
+	fakeChromeScript := "#!" + pyPath + "\n" + `import http.server, json, os, socket, sys
 
 addr = "127.0.0.1"
 port = 9222
@@ -411,7 +402,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-srv = http.server.HTTPServer((addr, port), Handler)
+listen_fd = os.environ.get("FAKE_LISTEN_FD", "")
+if listen_fd:
+    fd = int(listen_fd)
+    sock = socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+    os.close(fd)
+    bound_port = sock.getsockname()[1]
+    if bound_port != port:
+        sock.close()
+        raise RuntimeError(f"FAKE_LISTEN_FD port {bound_port} != requested {port}")
+    srv = http.server.HTTPServer((addr, port), Handler, bind_and_activate=False)
+    srv.socket = sock
+    srv.server_address = sock.getsockname()
+else:
+    srv = http.server.HTTPServer((addr, port), Handler)
+
+with open(` + strconv.Quote(binRecordFile) + `, "a") as f:
+    f.write(sys.argv[0] + "\n")
+with open(` + strconv.Quote(argsRecordFile) + `, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+with open(` + strconv.Quote(envRecordFile) + `, "a") as f:
+    f.write(f"HOME={os.environ.get('HOME','')} XDG_CONFIG_HOME={os.environ.get('XDG_CONFIG_HOME','')} XDG_CACHE_HOME={os.environ.get('XDG_CACHE_HOME','')}\n")
+with open(` + strconv.Quote(preSpawnDiscoveryRecordFile) + `, "a") as f:
+    f.write(("True" if os.path.exists(` + strconv.Quote(discoveryFile) + `) else "False") + "\n")
+
 if max_reqs > 0:
     while req_count < max_reqs:
         srv.handle_request()
@@ -637,12 +651,15 @@ else:
 		t.Fatal(err)
 	}
 	deadPID := exitedCmd.Process.Pid
-	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// Keep stalePortLn bound until after runEnsureWithEnv so the kernel cannot
+	// reassign stalePort to the fresh Chrome instance (deadPID already fails
+	// kill -0, so ensurePodCDPScript never probes stalePort).
+	stalePortLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	closedPort := closedLn.Addr().(*net.TCPAddr).Port
-	_ = closedLn.Close()
+	defer stalePortLn.Close()
+	closedPort := stalePortLn.Addr().(*net.TCPAddr).Port
 
 	if err := os.WriteFile(filepath.Join(stateDir, "ratchet-cdp.pid"), []byte(strconv.Itoa(deadPID)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -712,6 +729,7 @@ else:
 		if leftovers, _ := filepath.Glob(discoveryFile + ".tmp.*"); len(leftovers) != 0 {
 			t.Fatalf("malformed /json/version (%s) left temp files behind: %v", tc.name, leftovers)
 		}
+		runStop()
 	}
 
 	// 3d. curl-only fallback (python3 absent from PATH): rejects non-CDP HTTP 200
@@ -752,38 +770,57 @@ else:
 			}{name: "curl-jq", includeJQ: true})
 		}
 
-		for _, variant := range curlVariants {
-			curlBinDir := buildCurlOnlyBinDir("bin-"+variant.name, variant.includeJQ)
-			freeLn, lerr := net.Listen("tcp", "127.0.0.1:0")
+		// bindPreboundSocket binds 127.0.0.1:0 and returns the port plus the
+		// duplicated socket *os.File to pass via ExtraFiles (FD 3) into
+		// fakeChrome, eliminating any port pick-then-bind TOCTOU race.
+		bindPreboundSocket := func() (int, *os.File) {
+			t.Helper()
+			ln, lerr := net.Listen("tcp", "127.0.0.1:0")
 			if lerr != nil {
 				t.Fatal(lerr)
 			}
-			freePort := freeLn.Addr().(*net.TCPAddr).Port
-			_ = freeLn.Close()
+			port := ln.Addr().(*net.TCPAddr).Port
+			f, ferr := ln.(*net.TCPListener).File()
+			_ = ln.Close()
+			if ferr != nil {
+				t.Fatal(ferr)
+			}
+			return port, f
+		}
 
-			baseCurlEnv := []string{
-				"PATH=" + curlBinDir,
-				"CHROME_BIN=" + fakeChrome,
-				"RATCHET_CDP_STATE_DIR=" + stateDir,
-				"RATCHET_CDP_PORT=" + strconv.Itoa(freePort),
-				"HTTP_PROXY=http://127.0.0.1:1",
-				"http_proxy=http://127.0.0.1:1",
-				"HTTPS_PROXY=http://127.0.0.1:1",
-				"ALL_PROXY=http://127.0.0.1:1",
-				"NO_PROXY=",
-				"no_proxy=",
+		for _, variant := range curlVariants {
+			curlBinDir := buildCurlOnlyBinDir("bin-"+variant.name, variant.includeJQ)
+
+			makeCurlEnv := func(port int) []string {
+				return []string{
+					"PATH=" + curlBinDir,
+					"CHROME_BIN=" + fakeChrome,
+					"RATCHET_CDP_STATE_DIR=" + stateDir,
+					"RATCHET_CDP_PORT=" + strconv.Itoa(port),
+					"HTTP_PROXY=http://127.0.0.1:1",
+					"http_proxy=http://127.0.0.1:1",
+					"HTTPS_PROXY=http://127.0.0.1:1",
+					"ALL_PROXY=http://127.0.0.1:1",
+					"NO_PROXY=",
+					"no_proxy=",
+				}
 			}
 
 			// Non-CDP HTTP 200 HTML must be rejected and leave no discovery file.
+			htmlPort, htmlSock := bindPreboundSocket()
 			cmdHTML := exec.Command(shPath, "-c", ensurePodCDPScript)
-			cmdHTML.Env = append(append([]string(nil), baseCurlEnv...),
+			cmdHTML.ExtraFiles = []*os.File{htmlSock}
+			cmdHTML.Env = append(makeCurlEnv(htmlPort),
+				"FAKE_LISTEN_FD=3",
 				"FAKE_VERSION_BODY=<html><body>not cdp</body></html>",
 				"FAKE_EXIT_AFTER_REQUESTS=1",
 			)
 			var htmlOut, htmlErr bytes.Buffer
 			cmdHTML.Stdout = &htmlOut
 			cmdHTML.Stderr = &htmlErr
-			if herr := cmdHTML.Run(); herr == nil {
+			herr := cmdHTML.Run()
+			_ = htmlSock.Close()
+			if herr == nil {
 				t.Fatalf("%s fallback unexpectedly accepted HTTP 200 HTML: stdout=%q stderr=%q", variant.name, htmlOut.String(), htmlErr.String())
 			}
 			if _, serr := os.Lstat(discoveryFile); !os.IsNotExist(serr) {
@@ -792,14 +829,20 @@ else:
 			if leftovers, _ := filepath.Glob(discoveryFile + ".tmp.*"); len(leftovers) != 0 {
 				t.Fatalf("%s HTML rejection left temp files behind: %v", variant.name, leftovers)
 			}
+			runStop()
 
 			// Valid CDP JSON must succeed, print strictly "<port>\n", and publish 0600 JSON.
+			freePort, okSock := bindPreboundSocket()
+			baseCurlEnv := makeCurlEnv(freePort)
 			cmdOK := exec.Command(shPath, "-c", ensurePodCDPScript)
-			cmdOK.Env = baseCurlEnv
+			cmdOK.ExtraFiles = []*os.File{okSock}
+			cmdOK.Env = append(append([]string(nil), baseCurlEnv...), "FAKE_LISTEN_FD=3")
 			var okOut, okErr bytes.Buffer
 			cmdOK.Stdout = &okOut
 			cmdOK.Stderr = &okErr
-			if oerr := cmdOK.Run(); oerr != nil {
+			oerr := cmdOK.Run()
+			_ = okSock.Close()
+			if oerr != nil {
 				t.Fatalf("%s valid CDP ensure failed: %v\nstdout: %q\nstderr: %q", variant.name, oerr, okOut.String(), okErr.String())
 			}
 			if okOut.String() != fmt.Sprintf("%d\n", freePort) {

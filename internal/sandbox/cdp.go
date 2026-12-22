@@ -246,8 +246,9 @@ if [ -z "$CHROME" ]; then
 fi
 
 pick_port() {
+  _pref="${1:-$PREF_PORT}"
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$PREF_PORT" <<'PYEOF'
+    python3 - "$_pref" <<'PYEOF'
 import socket, sys
 pref = int(sys.argv[1]) if sys.argv[1] else 0
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -267,17 +268,12 @@ print(port)
 PYEOF
     return 0
   fi
-  if [ "$PREF_PORT" -gt 0 ] 2>/dev/null; then
-    printf '%s\n' "$PREF_PORT"
+  if [ "$_pref" -gt 0 ] 2>/dev/null; then
+    printf '%s\n' "$_pref"
   else
     printf '9222\n'
   fi
 }
-
-PORT="$(pick_port | tr -d '[:space:]')"
-if [ -z "$PORT" ] || [ "$PORT" = "0" ]; then
-  PORT="9222"
-fi
 
 rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonCookie" "$PROFILE_DIR/SingletonSocket" 2>/dev/null || true
 mkdir -p "$PROFILE_DIR" "$HOME_DIR/.config" "$HOME_DIR/.cache"
@@ -292,66 +288,88 @@ case "$(basename "$REAL_CHROME")" in
   *headless*) HEADLESS_FLAG="--headless" ;;
 esac
 
-HOME="$HOME_DIR" \
-XDG_CONFIG_HOME="$HOME_DIR/.config" \
-XDG_CACHE_HOME="$HOME_DIR/.cache" \
-nohup "$CHROME" \
-  "$HEADLESS_FLAG" \
-  --no-sandbox \
-  --use-gl=angle \
-  --use-angle=swiftshader \
-  --enable-webgl \
-  --ignore-gpu-blocklist \
-  --enable-unsafe-swiftshader \
-  --disable-dev-shm-usage \
-  --dbus-stub \
-  --no-first-run \
-  --no-default-browser-check \
-  --no-service-autorun \
-  --password-store=basic \
-  --use-mock-keychain \
-  --disable-background-networking \
-  --disable-background-timer-throttling \
-  --disable-backgrounding-occluded-windows \
-  --disable-renderer-backgrounding \
-  --disable-breakpad \
-  --disable-client-side-phishing-detection \
-  --disable-component-extensions-with-background-pages \
-  --disable-component-update \
-  --disable-default-apps \
-  --disable-extensions \
-  --disable-field-trial-config \
-  --disable-sync \
-  --metrics-recording-only \
-  --mute-audio \
-  --hide-scrollbars \
-  "--remote-debugging-address=127.0.0.1" \
-  "--remote-debugging-port=${PORT}" \
-  "--user-data-dir=${PROFILE_DIR}" \
-  about:blank >"$LOG_FILE" 2>&1 </dev/null &
-PID=$!
-printf '%s\n' "$PID" > "$PID_FILE"
-printf '%s\n' "$PORT" > "$PORT_FILE"
-
-i=0
-while [ "$i" -lt 100 ]; do
-  if cdp_alive_and_publish "$PORT" "$PID"; then
-    printf '%s\n' "$PORT"
-    exit 0
+_max_attempts=1
+if command -v python3 >/dev/null 2>&1; then
+  _max_attempts=5
+fi
+_attempt=0
+while [ "$_attempt" -lt "$_max_attempts" ]; do
+  _want_port="$PREF_PORT"
+  if [ "$_attempt" -gt 0 ]; then
+    _want_port="0"
   fi
-  if ! kill -0 "$PID" 2>/dev/null; then
-    cat "$LOG_FILE" >&2 2>/dev/null || true
+  PORT="$(pick_port "$_want_port" | tr -d '[:space:]')"
+  if [ -z "$PORT" ] || [ "$PORT" = "0" ]; then
+    PORT="9222"
+  fi
+
+  HOME="$HOME_DIR" \
+  XDG_CONFIG_HOME="$HOME_DIR/.config" \
+  XDG_CACHE_HOME="$HOME_DIR/.cache" \
+  nohup "$CHROME" \
+    "$HEADLESS_FLAG" \
+    --no-sandbox \
+    --use-gl=angle \
+    --use-angle=swiftshader \
+    --enable-webgl \
+    --ignore-gpu-blocklist \
+    --enable-unsafe-swiftshader \
+    --disable-dev-shm-usage \
+    --dbus-stub \
+    --no-first-run \
+    --no-default-browser-check \
+    --no-service-autorun \
+    --password-store=basic \
+    --use-mock-keychain \
+    --disable-background-networking \
+    --disable-background-timer-throttling \
+    --disable-backgrounding-occluded-windows \
+    --disable-renderer-backgrounding \
+    --disable-breakpad \
+    --disable-client-side-phishing-detection \
+    --disable-component-extensions-with-background-pages \
+    --disable-component-update \
+    --disable-default-apps \
+    --disable-extensions \
+    --disable-field-trial-config \
+    --disable-sync \
+    --metrics-recording-only \
+    --mute-audio \
+    --hide-scrollbars \
+    "--remote-debugging-address=127.0.0.1" \
+    "--remote-debugging-port=${PORT}" \
+    "--user-data-dir=${PROFILE_DIR}" \
+    about:blank >"$LOG_FILE" 2>&1 </dev/null &
+  PID=$!
+  printf '%s\n' "$PID" > "$PID_FILE"
+  printf '%s\n' "$PORT" > "$PORT_FILE"
+
+  _exited=0
+  i=0
+  while [ "$i" -lt 100 ]; do
+    if cdp_alive_and_publish "$PORT" "$PID"; then
+      printf '%s\n' "$PORT"
+      exit 0
+    fi
+    if ! kill -0 "$PID" 2>/dev/null; then
+      _exited=1
+      break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+
+  if [ "$_exited" -eq 1 ] && [ $((_attempt + 1)) -lt "$_max_attempts" ] && grep -Eqi 'address already in use|eaddrinuse|failed to bind' "$LOG_FILE" 2>/dev/null; then
     rm -f "$PID_FILE" "$PORT_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* 2>/dev/null || true
-    exit 1
+    _attempt=$((_attempt + 1))
+    continue
   fi
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
 
-cat "$LOG_FILE" >&2 2>/dev/null || true
-kill -KILL "$PID" 2>/dev/null || true
-rm -f "$PID_FILE" "$PORT_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* 2>/dev/null || true
-exit 1
+  cat "$LOG_FILE" >&2 2>/dev/null || true
+  kill -KILL "$PID" 2>/dev/null || true
+  rm -f "$PID_FILE" "$PORT_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* 2>/dev/null || true
+  exit 1
+done
 `
 
 // stopPodCDPScript terminates the Pod-local headless Chromium process tree and
