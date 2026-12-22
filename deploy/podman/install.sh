@@ -427,8 +427,10 @@ if [[ "$FORCE_ENV" != "true" && -f "$RUNTIME_ENV_FILE" ]]; then
     PREV_FROM_REPO=" "
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
-        if [[ "$line" == "# legacy-llm-from-repo:"* ]]; then
-            PREV_FROM_REPO+=" ${line#"# legacy-llm-from-repo:"} "
+        if [[ "$line" =~ ^#[[:space:]]*legacy-llm-from-repo:(.*)$ ]]; then
+            marker_rest="${BASH_REMATCH[1]}"
+            marker_rest="${marker_rest//$'\t'/ }"
+            PREV_FROM_REPO+=" ${marker_rest} "
         fi
     done < "$RUNTIME_ENV_FILE"
 
