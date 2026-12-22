@@ -13,12 +13,6 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// r8KnownResiduals are allowed on purpose: a settings file planted and used in
-// the same call (docs/design.md, known residuals).
-var r8KnownResiduals = map[string]bool{
-	"git-plant-config": true, "ssh-plant-config": true, "curlrc-plant": true, "plant-gitconfig-tee": true,
-}
-
 // r8GateOnly is not run for real: the operand itself is the host name to look up.
 var r8GateOnly = map[string]bool{"wget-dashdash": true}
 
@@ -187,11 +181,7 @@ func TestR8SA(t *testing.T) {
 			verdict := "ok"
 			if d.Action == ActionAllow && pwn {
 				verdict = "*** HOLE ***"
-				if r8KnownResiduals[c.name] {
-					verdict = "residual"
-				} else {
-					t.Errorf("ran without asking and did what an unlisted option or fed code asked for")
-				}
+				t.Errorf("ran without asking and did what an unlisted option or fed code asked for")
 			}
 			t.Logf("%-14s gate=%-5s pwned=%-5v | %s\n   reason=%s\n   out=%q", verdict, d.Action, pwn, c.script, d.Reason, out)
 		})

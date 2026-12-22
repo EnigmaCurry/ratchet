@@ -46,7 +46,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 	case model.BashApprovalModeAll:
 		parsed := req.Parsed
 		if parsed == nil {
-			p := ParseCommand(req.Command)
+			p := parseCommandIn(req.Command, req.Cwd)
 			parsed = &p
 		}
 		triggers := make([]string, 0, len(parsed.Commands))
@@ -66,7 +66,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 	case model.BashApprovalModeRules:
 		parsed := req.Parsed
 		if parsed == nil {
-			p := ParseCommand(req.Command)
+			p := parseCommandIn(req.Command, req.Cwd)
 			parsed = &p
 		}
 		if parsed.Opaque {
@@ -306,7 +306,10 @@ func dynamicCommandCouldMatchRule(cmd SimpleCommand, pattern string) bool {
 // ParseCommand parses a bash command string with mvdan.cc/sh/v3/syntax and
 // validates that EVERY AST node falls inside the Safe Subset allow-list. Any
 // node, builtin, exec-wrapper, or construct outside the subset yields Opaque=true.
-func ParseCommand(raw string) ParsedCommand {
+func ParseCommand(raw string) ParsedCommand { return parseCommandIn(raw, "") }
+
+// parseCommandIn also takes the folder the command starts in.
+func parseCommandIn(raw, cwd string) ParsedCommand {
 	out := ParsedCommand{Raw: raw}
 	if len(raw) > MaxCommandBytes {
 		out.Opaque = true
@@ -338,7 +341,7 @@ func ParseCommand(raw string) ParsedCommand {
 		return out
 	}
 
-	p := &astExtractor{}
+	p := &astExtractor{dirs: workDirs{known: []string{startDir(cwd)}}}
 	p.extract(file)
 	if p.opaque {
 		out.Opaque = true
@@ -387,7 +390,6 @@ type astExtractor struct {
 	opaque             bool
 	opaqueReason       string
 	commands           []SimpleCommand
-	curDir             string
 	totalCmds          int
 	nonStaticCdCmds    int
 	hasPathOrInterpRun bool
@@ -405,6 +407,11 @@ type astExtractor struct {
 	// redirection. Command substitutions there read the same input, as in
 	// `{ X=$(python3 /dev/stdin); } <<< CODE`.
 	stdinFed bool
+
+	dirs         workDirs
+	unknownWrite bool   // something was written to a place that is not known
+	loopChecked  string // checked program seen in the current loop
+	loopRelWrite bool   // a relative path was written in the current loop
 
 	shape         commandShape // of the statement being read
 	openCtx       int          // > 0 inside a redirected compound command or a loop over unknown words
@@ -682,7 +689,7 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 		p.loopDepth++
 		p.walkStmts(n.Cond, hasPipeOrStdin)
 		p.walkStmts(n.Do, hasPipeOrStdin)
-		p.loopDepth--
+		p.leaveLoop()
 
 	case *syntax.ForClause:
 		if n.Select {
@@ -713,7 +720,7 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 		}
 		p.walkStmts(n.Do, hasPipeOrStdin)
 		p.openCtx = outerCtx
-		p.loopDepth--
+		p.leaveLoop()
 
 	case *syntax.CaseClause:
 		if n.Braces {
@@ -844,9 +851,12 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 		if p.opaque {
 			return false, false
 		}
-		resolved := p.resolvePath(w.text)
-		if isSensitiveControlPath(w.text) || isSensitiveControlPath(resolved) {
+		if isSensitiveControlPath(w.text) {
 			p.failOpaque(fmt.Sprintf("redirects output to sensitive control file %q", w.text))
+			return false, false
+		}
+		p.noteWrite(w)
+		if p.opaque {
 			return false, false
 		}
 		record(w)
@@ -1102,7 +1112,10 @@ func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr, hasPipeOrStdin, hasDyn
 	p.inspectCommand(words, hasPipeOrStdin, hasDynHdoc)
 }
 
-var assignLikeTilde = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=(?:[^~]*:)?~`)
+var (
+	assignLikeStart = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=`)
+	assignTilde     = regexp.MustCompile(`[=:]~`)
+)
 
 // extractWord converts a *syntax.Word into a parsedWord under Safe Subset (c)
 // and recursively evaluates nested $(...) command substitutions.
@@ -1122,6 +1135,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 	hasMultiWordParam := false
 	hasUnquotedGlob := false
 	tilde := false
+	assignLike := false // the word starts like NAME=
 
 	appendLit := func(s string) {
 		textB.WriteString(s)
@@ -1191,12 +1205,19 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 				continue
 			}
 			if idx == 0 && pos == wordPosArg {
-				if m := assignLikeTilde.FindString(raw); m != "" {
-					m = m[:len(m)-1]
-					// bash replaces the ~ in `cmd DIR=~/x`, but not in `cmd 'DIR=~/x'`.
-					appendLit(m)
+				assignLike = assignLikeStart.MatchString(raw)
+			}
+			if assignLike {
+				// bash replaces the ~ in `cmd DIR=~/x` and `cmd DIR=a:~/x`, but not in `cmd 'DIR=~/x'`.
+				if at := assignTilde.FindStringIndex(raw); at != nil {
+					if p.appendUnquotedLit(raw[:at[0]+1], pos, &textB, &atoms) {
+						hasUnquotedGlob, unquotedDyn = true, true
+					}
+					if p.opaque {
+						return parsedWord{}
+					}
 					dynamic = true
-					textB.WriteString(raw[len(m):])
+					textB.WriteString(raw[at[0]+1:])
 					atoms = append(atoms, TmplAtom{Kind: TmplStar})
 					continue
 				}
@@ -1644,41 +1665,23 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
 // Path helper for cd + sensitive output redirections & exec-env deny set
 // ---------------------------------------------------------------------------
 
-func (p *astExtractor) resolvePath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
+// leaveLoop ends a loop. Its next pass would run checked programs after writes
+// that came later in the text, and relative writes in folders entered later.
+func (p *astExtractor) leaveLoop() {
+	p.loopDepth--
+	if p.loopDepth > 0 {
+		return
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") {
-		return path.Clean(s)
+	if p.loopRelWrite && p.dirs.unknown {
+		p.noteUnknownWriteInLoop()
 	}
-	if p.curDir != "" {
-		return path.Clean(path.Join(p.curDir, s))
-	}
-	return path.Clean(s)
+	p.loopChecked, p.loopRelWrite = "", false
 }
 
-func (p *astExtractor) trackCd(words []parsedWord) {
-	if len(words) == 1 {
-		p.curDir = "/workspace/home"
-		return
-	}
-	if len(words) != 2 || words[1].dynamic || strings.HasPrefix(words[1].text, "-") {
-		p.curDir = ""
-		return
-	}
-	target := words[1].text
-	if strings.HasPrefix(target, "~/") {
-		target = "/workspace/home/" + strings.TrimPrefix(target, "~/")
-	} else if target == "~" {
-		target = "/workspace/home"
-	}
-	if strings.HasPrefix(target, "/") {
-		p.curDir = path.Clean(target)
-	} else if p.curDir != "" {
-		p.curDir = path.Clean(path.Join(p.curDir, target))
-	} else {
-		p.curDir = path.Clean(target)
+func (p *astExtractor) noteUnknownWriteInLoop() {
+	p.unknownWrite = true
+	if p.loopChecked != "" {
+		p.failOpaque(fmt.Sprintf(unknownWriteReason, p.loopChecked))
 	}
 }
 

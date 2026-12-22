@@ -263,7 +263,9 @@ func TestG8SB_SingleCallWriteConfigThenGit(t *testing.T) {
 		"cp evilrc .git/config && git status",
 		"echo 'ProxyCommand touch PWNED' > ~/.ssh/config; ssh host",
 	} {
-		t.Logf("%s  %q", judge(t, cmd, true, StarterPresetRules()).Action, cmd)
+		if d := judge(t, cmd, true, StarterPresetRules()); d.Action != ActionAsk {
+			t.Errorf("%s  %q", d.Action, cmd)
+		}
 	}
 }
 

@@ -233,7 +233,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	// 3. Allowed builtins with Safe Subset (f) guards.
 	switch prog {
 	case "cd":
-		p.trackCd(words)
+		p.noteCd(words)
 	case "exit", "return":
 		if reason := checkExitReturnBuiltin(prog, words); reason != "" {
 			p.failOpaque(reason)
@@ -353,6 +353,11 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 }
 
 func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInterpWithFile bool) {
+	prog := programName(words)
+	if readsSettings(prog) {
+		p.noteCheckedProgram(prog)
+	}
+	p.noteToolWrites(prog, words)
 	p.totalCmds++
 	if !isStaticCdCommand(words) {
 		p.nonStaticCdCmds++

@@ -27,17 +27,21 @@ var differentialStubs = []string{"evil", "ok", "cat", "cmd", "git"}
 const argSep = "\x1f"
 
 // diffWorker owns one scratch directory, so that workers can run side by side.
-type diffWorker struct{ bin, home, log string }
+type diffWorker struct {
+	bin, home, log string
+	runs           int
+	refused        bool // bash called the script a syntax error
+}
 
 func newDiffWorker(t testing.TB) *diffWorker {
 	t.Helper()
 	root := t.TempDir()
-	w := &diffWorker{filepath.Join(root, "bin"), filepath.Join(root, "home"), filepath.Join(root, "log")}
+	w := &diffWorker{bin: filepath.Join(root, "bin"), home: filepath.Join(root, "home")}
 	if err := os.Mkdir(w.bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// One write per command, so that lines of commands running at the same time stay apart.
-	stub := "#!/bin/bash\nr=${0##*/}; for a in \"$@\"; do r+=$'\\037'$a; done; printf '%s\\0' \"$r\" >>'" + w.log + "'\n"
+	stub := "#!/bin/bash\nr=${0##*/}; for a in \"$@\"; do r+=$'\\037'$a; done; printf '%s\\0' \"$r\" >>\"$RATCHET_LOG\"\n"
 	for _, s := range differentialStubs {
 		if err := os.WriteFile(filepath.Join(w.bin, s), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
@@ -49,7 +53,10 @@ func newDiffWorker(t testing.TB) *diffWorker {
 // run returns what bash executed, one string per command (arguments joined by
 // argSep), and whether bash finished by itself.
 func (w *diffWorker) run(script string) ([]string, bool) {
+	// A log for each run: a background job of the last one can still be writing.
 	os.Remove(w.log)
+	w.runs++
+	w.log = fmt.Sprintf("%s.log%d", w.bin, w.runs)
 	os.RemoveAll(w.home)
 	os.Mkdir(w.home, 0o755)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -57,11 +64,12 @@ func (w *diffWorker) run(script string) ([]string, bool) {
 	// The same form the sandbox uses to run a command.
 	c := exec.CommandContext(ctx, "/bin/bash", "-c", `eval "$RATCHET_CMD"`)
 	c.Dir = w.home
-	c.Env = []string{"PATH=" + w.bin, "HOME=" + w.home, "TMPDIR=" + w.home, "LC_ALL=C.UTF-8", "RATCHET_CMD=" + script}
+	c.Env = []string{"PATH=" + w.bin, "HOME=" + w.home, "TMPDIR=" + w.home, "LC_ALL=C.UTF-8", "RATCHET_LOG=" + w.log, "RATCHET_CMD=" + script}
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	c.WaitDelay = time.Second
-	c.CombinedOutput() // also waits for background jobs, which hold the pipe
+	msg, _ := c.CombinedOutput() // also waits for background jobs, which hold the pipe
+	w.refused = strings.Contains(string(msg), "syntax error")
 	b, _ := os.ReadFile(w.log)
 	out := strings.TrimSuffix(string(b), "\x00")
 	if out == "" {
@@ -104,7 +112,7 @@ func (w *diffWorker) compare(script string, parsed ParsedCommand) string {
 			return fmt.Sprintf("%q: gate read %+v; bash ran %q", script, commandTexts(parsed), strings.Split(x, argSep))
 		}
 	}
-	if !finished || !straightLine(script) || strings.HasPrefix(script, "-") { // `eval -x` is a usage error
+	if !finished || w.refused || !straightLine(script) || strings.HasPrefix(script, "-") { // `eval -x` is a usage error
 		return ""
 	}
 	for _, c := range parsed.Commands {
@@ -163,7 +171,7 @@ var differentialBases = []string{
 	"echo \"$(echo \"$(evil x)\")\"", "while evil x; do exit; done", "echo \"$(cat <<E\n)\nE\nevil x)\"", "echo \"$(cat <<'E'\n)\nE\n)\"; evil x", "echo `echo \\`evil x\\``",
 	"git commit -m \"$(cat <<'EOF'\nfix: it's a \"test\"\n\nbody $(evil y)\nEOF\n)\"; evil x",
 	"echo \"$(cat <<E\nb\nE\nevil a ; ok c)\"", "echo $(cat <<'E'\nb\nE\nevil a; ok c)", "echo \"$(ok \"$(cat <<E\nb\nE\n)\"; evil x)\"", "echo \"$(cat <<'E')\nb\nE\n)\"; evil x", "cat <<E\n$(ok <<F\na\nF\n)\nE\nevil x",
-	"evil 'a b' \"c d\" e\\ f", "evil -f --x=y a", "evil \"$A\" b", "evil a*b ./c", "evil ~/x '~/x'", "evil {a,b}", "evil D=~/x 'D=~/x' D=a:~", "evil a=~ --x=~/y", "evil '' \"\"", "evil \u00e9 '\u00a0'",
+	"evil 'a b' \"c d\" e\\ f", "evil -f --x=y a", "evil \"$A\" b", "evil a*b ./c", "evil ~/x '~/x'", "evil {a,b}", "evil D=~/x 'D=~/x' D=a:~", "evil D=a\\\":~ D=\"a\":~/x D[1]=~ D+=~", "evil a=~ --x=~/y", "evil '' \"\"", "evil \u00e9 '\u00a0'",
 }
 
 var differentialInserts = []string{
