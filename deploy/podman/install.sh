@@ -29,13 +29,15 @@ QUADLET_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet"
 RUNTIME_ENV_FILE="$ENV_DIR/ratchet.env"
 
-# shellcheck source=deploy/lib/dotenv.sh
-source "$REPO_ROOT/deploy/lib/dotenv.sh"
-
 # Unified deploy config: the repo-root .env (or explicit ENV_FILE) written by
 # `just config`. Loaded with the same safe parser scripts/deploy.sh uses (never
 # `source`). Flags below still override whatever .env sets.
 REPO_ENV="${ENV_FILE:-$REPO_ROOT/.env}"
+readonly REPO_ROOT QUADLET_SRC QUADLET_DIR ENV_DIR RUNTIME_ENV_FILE REPO_ENV
+
+# shellcheck source=deploy/lib/dotenv.sh
+source "$REPO_ROOT/deploy/lib/dotenv.sh"
+
 if [[ -n "${ENV_FILE:-}" && ! -f "$REPO_ENV" ]]; then
     echo "error: ENV_FILE=${REPO_ENV} not found" >&2
     exit 1

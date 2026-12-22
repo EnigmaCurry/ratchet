@@ -21,6 +21,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly ACTION ENV_FILE COMPOSE_FILE OVERRIDE_FILE REPO_ROOT
 # shellcheck source=deploy/lib/dotenv.sh
 source "$REPO_ROOT/deploy/lib/dotenv.sh"
 dotenv_load "$ENV_FILE"
@@ -263,7 +264,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
 fi
 
 PROJECT="${RATCHET_PROJECT_NAME:-ratchet}"
-RATCHET_IMG="${RATCHET_IMAGE:-ratchet:latest}"
+CONTROL_IMG="${RATCHET_IMAGE:-ratchet:latest}"
 SANDBOX_IMG="${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
 TRAEFIK_HOST="${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}"
 USER_OVERRIDE_FILE="${RATCHET_COMPOSE_OVERRIDE_FILE:-deploy/docker-compose.override.yml}"
@@ -480,7 +481,7 @@ select_pod_resources() {
         pr_select "" ""
         return 0
     fi
-    runner=(docker "${DOCKER_ARGS[@]}" run --rm --pull never --network none -v "${vol}:/data:ro" --entrypoint sh "$RATCHET_IMG" -c)
+    runner=(docker "${DOCKER_ARGS[@]}" run --rm --pull never --network none -v "${vol}:/data:ro" --entrypoint sh "$CONTROL_IMG" -c)
     tmp="$(mktemp -d)"
     if ! id="$("${runner[@]}" 'if [ -f /data/instance-id ]; then cat /data/instance-id; fi' 2>/dev/null)"; then
         read_ok="false"
@@ -501,7 +502,7 @@ select_pod_resources() {
     if [[ "$read_ok" != "true" ]]; then
         if [[ "$FORCE" != "true" ]]; then
             rm -rf "$tmp"
-            echo "Error: cannot read the instance id and database from the ${vol} volume (docker run of ${RATCHET_IMG} failed; is the image present?)." >&2
+            echo "Error: cannot read the instance id and database from the ${vol} volume (docker run of ${CONTROL_IMG} failed; is the image present?)." >&2
             echo "Refusing to ${ACTION}: that would delete them and leave this instance's Pod containers, networks and workspaces orphaned. Fix the cause, or pass --force to go ahead without removing any Pod resources." >&2
             exit 1
         fi
