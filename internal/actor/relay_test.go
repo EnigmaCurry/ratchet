@@ -334,15 +334,12 @@ func TestCrossBotTaskRelayRoutesBackToRequesterTask(t *testing.T) {
 	admin := env.addBot("bot-admin", pod.ID, "admin")
 	graphics := env.addBot("bot-graphics", pod.ID, "graphics")
 
-	// Start an open task under admin that delegates to graphics.
-	adminTask, err := env.engine.CreateTaskWithMode(ctx, admin.ID, "Prepare deck", "Build slide deck with graphics", "", model.TaskModeOneOff, 1)
-	if err != nil {
-		t.Fatalf("CreateTaskWithMode: %v", err)
-	}
-
 	var mu sync.Mutex
 	var graphicsCompletionPrompt string
 
+	// Install the fake LLM responder BEFORE CreateTaskWithMode, because creating
+	// a task with a non-empty description immediately enqueues its opening
+	// prompt and wakes the task actor goroutine.
 	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
 		last := lastMessageContent(req)
 		switch req.Model {
@@ -411,6 +408,12 @@ func TestCrossBotTaskRelayRoutesBackToRequesterTask(t *testing.T) {
 			}, true
 		}
 		return model.ChatResponse{}, false
+	}
+
+	// Start an open task under admin that delegates to graphics.
+	adminTask, err := env.engine.CreateTaskWithMode(ctx, admin.ID, "Prepare deck", "Build slide deck with graphics", "", model.TaskModeOneOff, 1)
+	if err != nil {
+		t.Fatalf("CreateTaskWithMode: %v", err)
 	}
 
 	if _, err := env.engine.SendUserMessage(ctx, adminTask.ID, "Please ask graphics for chart.svg", ""); err != nil {
