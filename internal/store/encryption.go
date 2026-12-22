@@ -15,6 +15,8 @@ const (
 	taskResultScope                 = "bots.task_result"
 	taskContextScope                = "bots.task_context_snapshot"
 	messageToolErrorResolutionScope = "messages.tool_error_resolution"
+	bashApprovalPolicyScope         = "pods.bash_approval_policy"
+	bashApprovalPayloadScope        = "bash_approvals.payload"
 )
 
 // decodeTaskTextField decodes a stored task TEXT field, decrypting it for
@@ -305,6 +307,12 @@ func (s *SQLiteStore) MigrateEncryptedPod(ctx context.Context, podID string) err
 		return err
 	}
 	if err := s.migratePreviewBookmarks(ctx, podID, dek); err != nil {
+		return err
+	}
+	if err := s.migrateBashApprovalPolicy(ctx, podID, dek); err != nil {
+		return err
+	}
+	if err := s.migrateBashApprovals(ctx, podID, dek); err != nil {
 		return err
 	}
 	return nil

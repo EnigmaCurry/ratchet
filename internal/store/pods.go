@@ -10,7 +10,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, egress_policy, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, speech_enabled, auto_lock_seconds, sort_order, created_at, sandbox_image_set_by`
+const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, egress_policy, bash_approval_policy, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, speech_enabled, auto_lock_seconds, sort_order, created_at, sandbox_image_set_by`
 
 func marshalEgressPolicy(p *model.PodEgressPolicy) (string, *model.PodEgressPolicy, error) {
 	if p == nil {
@@ -47,7 +47,7 @@ func decodeEgressPolicyColumn(raw sql.NullString) (*model.PodEgressPolicy, error
 }
 
 func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
-	var extraPackagesJSON, egressPolicyJSON sql.NullString
+	var extraPackagesJSON, egressPolicyJSON, bashApprovalPolicyJSON sql.NullString
 	var envJSON, disabledJSON, allowedJSON string
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
@@ -58,7 +58,7 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.OwnerUserID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
-		&extraPackagesJSON, &egressPolicyJSON, &envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
+		&extraPackagesJSON, &egressPolicyJSON, &bashApprovalPolicyJSON, &envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
 		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &speechEnabled, &autoLockS, &sortOrder, &createdAt, &p.SandboxImageSetBy,
 	); err != nil {
 		return err
@@ -80,6 +80,11 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	p.EncryptedDEK = encryptedDEK
 	p.SSHEnabled = sshEnabled != 0
 	p.SpeechEnabled = speechEnabled != 0
+	bashPol, err := s.decodeBashApprovalPolicyColumn(p.ID, p.Encrypted, bashApprovalPolicyJSON)
+	if err != nil {
+		return err
+	}
+	p.BashApprovalPolicy = bashPol
 	env, err := s.decodeEnvColumn(p.ID, p.Encrypted, "pods.env", envJSON)
 	if err != nil {
 		return err
@@ -142,15 +147,20 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if err != nil {
 		return model.Pod{}, err
 	}
+	bashApprovalPolicyJSON, cleanBashPol, err := s.encodeBashApprovalPolicyForCreate(pod.ID, pod.Encrypted, pod.BashApprovalPolicy)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	pod.BashApprovalPolicy = cleanBashPol
 	if pod.SortOrder == 0 {
 		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) + 1 FROM pods WHERE owner_user_id = ?`, pod.OwnerUserID).Scan(&pod.SortOrder); err != nil {
 			return model.Pod{}, err
 		}
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.OwnerUserID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON,
+		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, bashApprovalPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -265,8 +275,9 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	var existingOwner string
 	var encInt int
 	var existingEnvRaw string
+	var existingBashPolRaw string
 	var existingSortOrder int
-	err = s.db.QueryRowContext(ctx, `SELECT owner_user_id, encrypted, env_json, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingOwner, &encInt, &existingEnvRaw, &existingSortOrder)
+	err = s.db.QueryRowContext(ctx, `SELECT owner_user_id, encrypted, env_json, bash_approval_policy, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingOwner, &encInt, &existingEnvRaw, &existingBashPolRaw, &existingSortOrder)
 	if err == sql.ErrNoRows {
 		return model.Pod{}, ErrNotFound
 	}
@@ -292,11 +303,16 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if err != nil {
 		return model.Pod{}, err
 	}
+	bashApprovalPolicyJSON, cleanBashPol, err := s.encodeBashApprovalPolicyForUpdate(pod.ID, encInt != 0, pod.BashApprovalPolicy, existingBashPolRaw)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	pod.BashApprovalPolicy = cleanBashPol
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON,
+		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, bashApprovalPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -420,6 +436,7 @@ func (s *SQLiteStore) ResetPodHistory(ctx context.Context, podID string) error {
 		{`DELETE FROM speech_events WHERE pod_id = ?`, []any{podID}},
 		{`DELETE FROM checkpoints WHERE bot_id IN (` + podBots + `)`, []any{podID}},
 		{`DELETE FROM mailbox_events WHERE pod_id = ?`, []any{podID}},
+		{`DELETE FROM bash_approvals WHERE pod_id = ?`, []any{podID}},
 		// Advance Matrix bridge_from inside the same transaction so wiping
 		// mailbox_events never reopens replay of pre-reset Matrix events.
 		{`UPDATE matrix_rooms SET bridge_from = ? WHERE bot_id IN (` + podBots + `)`, []any{toNanos(nowUTC()), podID}},

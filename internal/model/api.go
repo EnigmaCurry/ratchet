@@ -245,6 +245,10 @@ type PodWithDetails struct {
 	// GET /api/pods/{id}/services per Pod. Omitted for a locked or stopped
 	// Pod, or when nothing is cached yet; clients then use that GET.
 	ServicesSummary *podsvc.Event `json:"services_summary,omitempty"`
+	// PendingApprovalCount is the lock-safe count of non-expired pending bash
+	// command approvals across this Pod's bots and tasks. Safe to expose even
+	// when an encrypted Pod is locked (reveals no bot name or command text).
+	PendingApprovalCount int `json:"pending_approval_count,omitempty"`
 }
 
 // BuildPodPackagesRequest is posted to POST /api/pods/{podID}/packages/build.
@@ -275,10 +279,11 @@ type ReorderPodBotsRequest struct {
 
 // ThreadResponse is returned by GET /api/bots/{botID}/messages.
 type ThreadResponse struct {
-	Messages     []Message      `json:"messages"`
-	Checkpoints  []Checkpoint   `json:"checkpoints"`
-	PausedEvents []MailboxEvent `json:"paused_events"`
-	Live         *BotLiveState  `json:"live,omitempty"`
+	Messages         []Message            `json:"messages"`
+	Checkpoints      []Checkpoint         `json:"checkpoints"`
+	PausedEvents     []MailboxEvent       `json:"paused_events"`
+	PendingApprovals []BashApprovalPrompt `json:"pending_approvals,omitempty"`
+	Live             *BotLiveState        `json:"live,omitempty"`
 }
 
 // SendMessageRequest is posted to POST /api/bots/{botID}/messages.

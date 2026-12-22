@@ -289,9 +289,12 @@ const (
 	EventToolResult        = "tool_result"
 	EventInterviewPrompt   = "interview_prompt"
 	EventInterviewResponse = "interview_response"
-	EventSecretPrompt      = "secret_prompt"
-	EventSecretResponse    = "secret_response"
-	EventUserAlert         = "user_alert"
+	EventSecretPrompt         = "secret_prompt"
+	EventSecretResponse       = "secret_response"
+	EventBashApprovalPrompt   = "bash_approval_prompt"
+	EventBashApprovalDecision = "bash_approval_decision"
+	EventBashApprovalResponse = "bash_approval_response"
+	EventUserAlert            = "user_alert"
 	EventAlertDismissed    = "alert_dismissed"
 	EventSystemNotice      = "system_notice"
 	EventErrorNotice       = "error_notice"
@@ -369,9 +372,10 @@ type Pod struct {
 	SandboxImage            string            `json:"sandbox_image"`                  // "" = the server default (RATCHET_SANDBOX_IMAGE)
 	SandboxImageSetBy       string            `json:"-"`                              // admin user id that set or approved a custom SandboxImage; "" = not approved
 	SandboxImageStatus      string            `json:"sandbox_image_status,omitempty"` // runtime derived: SandboxImageStatus* for the API/UI
-	ExtraPackages           []string          `json:"extra_packages,omitempty"`
-	EgressPolicy            *PodEgressPolicy  `json:"egress_policy,omitempty"`
-	Env                     map[string]string `json:"env"`
+	ExtraPackages           []string               `json:"extra_packages,omitempty"`
+	EgressPolicy            *PodEgressPolicy       `json:"egress_policy,omitempty"`
+	BashApprovalPolicy      *PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
+	Env                     map[string]string      `json:"env"`
 	DisabledSkills          []string          `json:"disabled_skills"`
 	Privileged              bool              `json:"privileged"`
 	PrivilegedActive        bool              `json:"privileged_active"`

@@ -29,6 +29,7 @@ var schemaStatements = []string{
 		sandbox_image_set_by        TEXT NOT NULL DEFAULT '',
 		extra_packages              TEXT NOT NULL DEFAULT '[]',
 		egress_policy               TEXT NOT NULL DEFAULT '',
+		bash_approval_policy        TEXT NOT NULL DEFAULT '',
 		env_json                    TEXT NOT NULL DEFAULT '{}',
 		disabled_skills_json        TEXT NOT NULL DEFAULT '[]',
 		privileged                  INTEGER NOT NULL DEFAULT 0,
@@ -586,4 +587,26 @@ var schemaStatements = []string{
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_spender ON llm_usage_daily(spender_user_id, day, llm_model_id);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_owner ON llm_usage_daily(endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose);`,
+
+	// Durable single-use bash/monitor command approval records.
+	// payload_json is sealed under the Pod DEK on encrypted Pods; status,
+	// command_sha256, created_at, expires_at, decided_at remain plaintext for
+	// lock-safe expiry sweeps, Pod-level pending counts, and atomic claims.
+	`CREATE TABLE IF NOT EXISTS bash_approvals (
+		id             TEXT PRIMARY KEY,
+		pod_id         TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		bot_id         TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		tool_call_id   TEXT NOT NULL DEFAULT '',
+		status         TEXT NOT NULL DEFAULT 'pending',
+		command_sha256 TEXT NOT NULL DEFAULT '',
+		payload_json   TEXT NOT NULL DEFAULT '{}',
+		decided_by     TEXT NOT NULL DEFAULT '',
+		decided_at     INTEGER NOT NULL DEFAULT 0,
+		expires_at     INTEGER NOT NULL DEFAULT 0,
+		created_at     INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_bash_approvals_bot_status ON bash_approvals(bot_id, status, created_at);`,
+	`CREATE INDEX IF NOT EXISTS idx_bash_approvals_pod_status ON bash_approvals(pod_id, status);`,
+	`CREATE INDEX IF NOT EXISTS idx_bash_approvals_pending_exp ON bash_approvals(status, expires_at) WHERE status = 'pending';`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_bash_approvals_one_pending_per_bot ON bash_approvals(bot_id) WHERE status = 'pending';`,
 }

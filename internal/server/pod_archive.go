@@ -45,14 +45,15 @@ type podArchiveManifest struct {
 
 // podArchivePodMeta carries the subset of Pod settings preserved by a backup.
 type podArchivePodMeta struct {
-	Name            string                 `json:"name"`
-	ExtraPackages   []string               `json:"extra_packages,omitempty"`
-	EgressPolicy    *model.PodEgressPolicy `json:"egress_policy,omitempty"`
-	Env             map[string]string      `json:"env,omitempty"`
-	DisabledSkills  []string               `json:"disabled_skills,omitempty"`
-	CPULimit        float64                `json:"cpu_percent"`
-	MemoryLimitMB   int64                  `json:"memory_mb"`
-	AutoLockSeconds int                    `json:"auto_lock_seconds"`
+	Name               string                       `json:"name"`
+	ExtraPackages      []string                     `json:"extra_packages,omitempty"`
+	EgressPolicy       *model.PodEgressPolicy       `json:"egress_policy,omitempty"`
+	BashApprovalPolicy *model.PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
+	Env                map[string]string            `json:"env,omitempty"`
+	DisabledSkills     []string                     `json:"disabled_skills,omitempty"`
+	CPULimit           float64                      `json:"cpu_percent"`
+	MemoryLimitMB      int64                        `json:"memory_mb"`
+	AutoLockSeconds    int                          `json:"auto_lock_seconds"`
 }
 
 // podArchiveBotBundle is the full config + chat history of one bot or task.
@@ -100,14 +101,15 @@ func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]
 		ExportedAt:  time.Now().UTC(),
 		SourcePodID: pod.ID,
 		Pod: podArchivePodMeta{
-			Name:            pod.Slug,
-			ExtraPackages:   pod.ExtraPackages,
-			EgressPolicy:    pod.EgressPolicy,
-			Env:             exportablePodEnv(pod.Env),
-			DisabledSkills:  pod.DisabledSkills,
-			CPULimit:        pod.CPULimit,
-			MemoryLimitMB:   pod.MemoryLimitMB,
-			AutoLockSeconds: pod.AutoLockSeconds,
+			Name:               pod.Slug,
+			ExtraPackages:      pod.ExtraPackages,
+			EgressPolicy:       pod.EgressPolicy,
+			BashApprovalPolicy: pod.BashApprovalPolicy,
+			Env:                exportablePodEnv(pod.Env),
+			DisabledSkills:     pod.DisabledSkills,
+			CPULimit:           pod.CPULimit,
+			MemoryLimitMB:      pod.MemoryLimitMB,
+			AutoLockSeconds:    pod.AutoLockSeconds,
 		},
 		Blobs: map[string]string{},
 		Media: map[string][]byte{},
@@ -428,6 +430,15 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 		if pod.EgressPolicy == nil {
 			pod.EgressPolicy = &cleanPol
+		}
+	}
+	if m.Pod.BashApprovalPolicy != nil {
+		cleanPol, perr := model.NormalizeAndValidateBashApprovalPolicy(m.Pod.BashApprovalPolicy)
+		if perr != nil {
+			return nil, nil, fmt.Errorf("invalid pod archive bash_approval_policy: %w", perr)
+		}
+		if pod.BashApprovalPolicy == nil {
+			pod.BashApprovalPolicy = &cleanPol
 		}
 	}
 	if err := model.ValidatePodEnv(m.Pod.Env); err != nil {

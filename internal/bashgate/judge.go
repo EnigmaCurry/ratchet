@@ -1,0 +1,79 @@
+package bashgate
+
+import (
+	"context"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// Action is the outcome of evaluating a bash or monitor command against a
+// Pod's approval gate.
+type Action string
+
+const (
+	ActionAllow Action = "allow"
+	ActionAsk   Action = "ask"
+)
+
+// SimpleCommand is one extracted simple command from a parsed bash script.
+type SimpleCommand struct {
+	Argv           []string `json:"argv"`
+	Raw            string   `json:"raw"`                        // space-joined normalized command using argv[0]
+	Basename       string   `json:"basename,omitempty"`         // space-joined normalized command using filepath.Base(argv[0]) when different
+	Program        string   `json:"program"`                    // filepath.Base(argv[0])
+	HasDynamicArgs bool     `json:"has_dynamic_args,omitempty"` // true if any arg[1:] had parameter/glob/brace expansion
+}
+
+// ParsedCommand is the structured result of parsing a bash command string with
+// mvdan.cc/sh/v3/syntax.
+type ParsedCommand struct {
+	Raw          string          `json:"raw"`
+	Commands     []SimpleCommand `json:"commands,omitempty"`
+	Opaque       bool            `json:"opaque,omitempty"`
+	OpaqueReason string          `json:"opaque_reason,omitempty"`
+}
+
+// EvalRequest is passed to a Judge to decide whether a command may execute
+// immediately or must suspend for operator approval.
+type EvalRequest struct {
+	Command      string
+	Cwd          string
+	Tool         string // "bash" | "monitor"
+	Background   bool
+	HumanStarted bool
+	Policy       model.PodBashApprovalPolicy
+	Parsed       *ParsedCommand // optional pre-parsed command; ParseCommand is called if nil
+}
+
+// CommandEvaluation records the rule evaluation outcome for one extracted
+// simple command.
+type CommandEvaluation struct {
+	Command            SimpleCommand `json:"command"`
+	Action             Action        `json:"action"`
+	MatchedRuleIndex   int           `json:"matched_rule_index"` // -1 when no rule matched
+	MatchedRulePattern string        `json:"matched_rule_pattern,omitempty"`
+	Reason             string        `json:"reason"`
+}
+
+// Decision is the aggregate verdict returned by a Judge.
+type Decision struct {
+	Action                Action              `json:"action"`
+	Mode                  string              `json:"mode"`
+	Opaque                bool                `json:"opaque,omitempty"`
+	OpaqueReason          string              `json:"opaque_reason,omitempty"`
+	Reason                string              `json:"reason"`
+	MatchedRuleIndex      int                 `json:"matched_rule_index"` // earliest matching ask-rule index, or -1
+	MatchedRulePattern    string              `json:"matched_rule_pattern,omitempty"`
+	TriggerCommands       []string            `json:"trigger_commands,omitempty"`
+	Evaluations           []CommandEvaluation `json:"evaluations,omitempty"`
+	SuggestedAllowPattern string              `json:"suggested_allow_pattern,omitempty"`
+	CanAlwaysAllow        bool                `json:"can_always_allow,omitempty"`
+}
+
+// Judge is the clean extension seam for deciding allow vs. ask for a parsed
+// bash command. RuleEngine implements Judge; a future external classifier or
+// webhook judge can implement or wrap Judge without touching actor or
+// suspension plumbing.
+type Judge interface {
+	Evaluate(ctx context.Context, req EvalRequest) (Decision, error)
+}
