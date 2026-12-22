@@ -2,7 +2,12 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -282,6 +287,282 @@ func TestMatrixMXIDMigrationAndLowerUniqueIndex(t *testing.T) {
 		}
 
 		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type schemaSnapshot struct {
+	tables   map[string]map[string]string // table -> colName -> "type|notnull|dflt|pk"
+	indexes  map[string]string            // index name -> normalized SQL
+	triggers map[string]string            // trigger name -> normalized SQL
+}
+
+func snapshotSQLiteSchema(t *testing.T, db *sql.DB) schemaSnapshot {
+	t.Helper()
+	snap := schemaSnapshot{
+		tables:   map[string]map[string]string{},
+		indexes:  map[string]string{},
+		triggers: map[string]string{},
+	}
+	rows, err := db.Query(`SELECT type, name, COALESCE(sql, '') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`)
+	if err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	defer rows.Close()
+	var tableNames []string
+	for rows.Next() {
+		var typ, name, def string
+		if err := rows.Scan(&typ, &name, &def); err != nil {
+			t.Fatal(err)
+		}
+		norm := strings.Join(strings.Fields(def), " ")
+		switch typ {
+		case "table":
+			tableNames = append(tableNames, name)
+		case "index":
+			if def != "" { // skip autoindexes; explicit indexes only
+				snap.indexes[name] = norm
+			}
+		case "trigger":
+			snap.triggers[name] = norm
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tbl := range tableNames {
+		cols := map[string]string{}
+		crows, err := db.Query(fmt.Sprintf(`PRAGMA table_info("%s")`, tbl))
+		if err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", tbl, err)
+		}
+		for crows.Next() {
+			var cid, notnull, pk int
+			var name, ctype string
+			var dflt sql.NullString
+			if err := crows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				crows.Close()
+				t.Fatal(err)
+			}
+			cols[name] = fmt.Sprintf("%s|%d|%s|%d", strings.ToUpper(ctype), notnull, dflt.String, pk)
+		}
+		crows.Close()
+		snap.tables[tbl] = cols
+	}
+	return snap
+}
+
+func assertSchemaEqual(t *testing.T, label string, got, want schemaSnapshot) {
+	t.Helper()
+	keysOf := func(m map[string]map[string]string) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	if !reflect.DeepEqual(keysOf(got.tables), keysOf(want.tables)) {
+		t.Fatalf("%s: tables mismatch\n got: %v\nwant: %v", label, keysOf(got.tables), keysOf(want.tables))
+	}
+	for tbl, wantCols := range want.tables {
+		if !reflect.DeepEqual(got.tables[tbl], wantCols) {
+			t.Fatalf("%s: table %q columns mismatch\n got: %#v\nwant: %#v", label, tbl, got.tables[tbl], wantCols)
+		}
+	}
+	if !reflect.DeepEqual(got.indexes, want.indexes) {
+		t.Fatalf("%s: indexes mismatch\n got: %#v\nwant: %#v", label, got.indexes, want.indexes)
+	}
+	if !reflect.DeepEqual(got.triggers, want.triggers) {
+		t.Fatalf("%s: triggers mismatch\n got: %#v\nwant: %#v", label, got.triggers, want.triggers)
+	}
+}
+
+// TestDBUpgradeFromMasterAndMatrixReachIdenticalSchema verifies that upgrading
+// a database from master (e415504, no matrix tables/triggers/messages.origin)
+// and upgrading a database from matrix (0441679, no LLM tables/columns or
+// task_requester_* columns) both converge to the exact same schema as a fresh
+// database while preserving existing data.
+func TestDBUpgradeFromMasterAndMatrixReachIdenticalSchema(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// 1. Fresh reference schema.
+	freshPath := filepath.Join(dir, "fresh.db")
+	fresh, err := Open(freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSnap := snapshotSQLiteSchema(t, fresh.db)
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Build a master (e415504) DB: strip all Matrix tables, triggers,
+	//    indexes, and messages.origin; seed master LLM + task_requester data.
+	masterPath := filepath.Join(dir, "master-e415504.db")
+	masterDB, err := Open(masterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := masterDB.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin, AllowPrivateLLMEndpoints: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := masterDB.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "Local", BaseURL: "http://127.0.0.1:8000/v1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := masterDB.CreateLLMModel(ctx, model.LLMModel{EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "m1", DisplayName: "M1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := masterDB.SetUserDefaultLLMModel(ctx, admin.ID, lm.ID); err != nil {
+		t.Fatal(err)
+	}
+	podM, err := masterDB.CreatePod(ctx, model.Pod{Slug: "mpod", OwnerUserID: admin.ID, CreatedBy: admin.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botM, err := masterDB.CreateBot(ctx, model.Bot{PodID: podM.ID, Name: "mbot", LLMModelID: lm.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := masterDB.AppendMessage(ctx, model.Message{BotID: botM.ID, Role: "user", EventType: model.EventUserMessage, Content: "master msg"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA foreign_keys = OFF`,
+		`DROP TRIGGER IF EXISTS matrix_rooms_ad`,
+		`DROP TRIGGER IF EXISTS matrix_pods_ad`,
+		`DROP TRIGGER IF EXISTS users_disabled_matrix_au`,
+		`DROP TRIGGER IF EXISTS pods_owner_matrix_au`,
+		`DROP TRIGGER IF EXISTS bots_archived_matrix_au`,
+		`DROP TRIGGER IF EXISTS messages_ai`,
+		`DROP TRIGGER IF EXISTS messages_ad`,
+		`DROP TRIGGER IF EXISTS messages_au`,
+		`DROP INDEX IF EXISTS idx_matrix_links_mxid_lower`,
+		`DROP INDEX IF EXISTS idx_matrix_seen_events_seen`,
+		`DROP INDEX IF EXISTS idx_matrix_transactions_seen`,
+		`DROP TABLE IF EXISTS matrix_links`,
+		`DROP TABLE IF EXISTS matrix_link_codes`,
+		`DROP TABLE IF EXISTS matrix_pods`,
+		`DROP TABLE IF EXISTS matrix_rooms`,
+		`DROP TABLE IF EXISTS matrix_cleanup`,
+		`DROP TABLE IF EXISTS matrix_seen_events`,
+		`DROP TABLE IF EXISTS matrix_transactions`,
+		`ALTER TABLE messages DROP COLUMN origin`,
+	} {
+		if _, err := masterDB.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("downgrade master DB (%s): %v", stmt, err)
+		}
+	}
+	if err := masterDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Build a matrix (0441679) DB: strip all LLM tables/indexes and the
+	//    columns added on master since 20a4bf6; seed Matrix data.
+	matrixPath := filepath.Join(dir, "matrix-0441679.db")
+	matrixDB, err := Open(matrixPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uMat, err := matrixDB.CreateUser(ctx, model.User{ID: "u-mat", Username: "mat", Role: model.UserRoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	podX, err := matrixDB.CreatePod(ctx, model.Pod{Slug: "xpod", OwnerUserID: uMat.ID, CreatedBy: uMat.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botX, err := matrixDB.CreateBot(ctx, model.Bot{PodID: podX.ID, Name: "xbot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := matrixDB.CompleteMatrixLink(ctx, model.MatrixLink{UserID: uMat.ID, MXID: "@mat:example.com", VerifiedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := matrixDB.SetMatrixPodEnabled(ctx, podX.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := matrixDB.CreateMatrixRoom(ctx, model.MatrixRoom{BotID: botX.ID, RoomID: "!xroom:example.com", MXID: "@mat:example.com", State: model.MatrixRoomActive}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := matrixDB.AppendMessage(ctx, model.Message{BotID: botX.ID, Role: "user", EventType: model.EventUserMessage, Origin: model.MessageOriginMatrix, Content: "matrix msg"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA foreign_keys = OFF`,
+		`DROP INDEX IF EXISTS idx_user_llm_grants_grantee`,
+		`DROP INDEX IF EXISTS idx_llm_models_endpoint`,
+		`DROP INDEX IF EXISTS idx_llm_models_owner`,
+		`DROP INDEX IF EXISTS idx_llm_endpoints_owner`,
+		`DROP TABLE IF EXISTS user_llm_grants`,
+		`DROP TABLE IF EXISTS llm_models`,
+		`DROP TABLE IF EXISTS llm_endpoints`,
+		`ALTER TABLE users DROP COLUMN allow_private_llm_endpoints`,
+		`ALTER TABLE bots DROP COLUMN llm_model_id`,
+		`ALTER TABLE bots DROP COLUMN vision_llm_model_id`,
+		`ALTER TABLE bots DROP COLUMN task_requester_bot_id`,
+		`ALTER TABLE bots DROP COLUMN task_requester_pod_id`,
+		`ALTER TABLE bots DROP COLUMN task_requester_chain_id`,
+		`ALTER TABLE bots DROP COLUMN task_requester_hop`,
+		`ALTER TABLE bots DROP COLUMN task_requester_task_id`,
+		`ALTER TABLE auth_bootstrap_tokens DROP COLUMN granted_llm_model_id`,
+		`ALTER TABLE auth_bootstrap_tokens DROP COLUMN granted_vision_llm_model_id`,
+		`ALTER TABLE user_settings DROP COLUMN default_llm_model_id`,
+		`ALTER TABLE user_settings DROP COLUMN default_vision_llm_model_id`,
+	} {
+		if _, err := matrixDB.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("downgrade matrix DB (%s): %v", stmt, err)
+		}
+	}
+	if err := matrixDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Upgrade BOTH databases (twice each for idempotency) and verify exact
+	//    schema convergence with fresh.db plus preserved data & new features.
+	for attempt := 1; attempt <= 2; attempt++ {
+		upM, err := Open(masterPath)
+		if err != nil {
+			t.Fatalf("upgrade master attempt %d: %v", attempt, err)
+		}
+		assertSchemaEqual(t, fmt.Sprintf("master->merged attempt %d", attempt), snapshotSQLiteSchema(t, upM.db), wantSnap)
+		gotModel, err := upM.GetLLMModelForOwner(ctx, admin.ID, lm.ID)
+		if err != nil || gotModel.ModelID != "m1" {
+			t.Fatalf("upgraded master lost LLM model: %+v, err=%v", gotModel, err)
+		}
+		if attempt == 1 {
+			if err := upM.CompleteMatrixLink(ctx, model.MatrixLink{UserID: admin.ID, MXID: "@admin:example.com", VerifiedAt: time.Now()}); err != nil {
+				t.Fatalf("upgraded master Matrix link failed: %v", err)
+			}
+		}
+		if err := upM.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		upX, err := Open(matrixPath)
+		if err != nil {
+			t.Fatalf("upgrade matrix attempt %d: %v", attempt, err)
+		}
+		assertSchemaEqual(t, fmt.Sprintf("matrix->merged attempt %d", attempt), snapshotSQLiteSchema(t, upX.db), wantSnap)
+		gotLink, err := upX.GetMatrixLink(ctx, uMat.ID)
+		if err != nil || gotLink.MXID != "@mat:example.com" {
+			t.Fatalf("upgraded matrix lost Matrix link: %+v, err=%v", gotLink, err)
+		}
+		msgs, err := upX.ListMessages(ctx, botX.ID, 0, 10)
+		if err != nil || len(msgs) != 1 || msgs[0].Origin != model.MessageOriginMatrix {
+			t.Fatalf("upgraded matrix lost message origin: %+v, err=%v", msgs, err)
+		}
+		if attempt == 1 {
+			if _, err := upX.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: uMat.ID, Name: "NewEP", BaseURL: "https://api.example.com/v1", Enabled: true}); err != nil {
+				t.Fatalf("upgraded matrix LLM endpoint creation failed: %v", err)
+			}
+		}
+		if err := upX.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
