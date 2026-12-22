@@ -145,8 +145,8 @@ func TestLedgerSec_HostileEndpointOverflowAndNegativeUsage(t *testing.T) {
 		if rep1.Totals.EstimatedCalls != 1 {
 			t.Fatalf("expected hostile call to fall back to estimator (estimated=1), got %+v", rep1.Totals)
 		}
-		if rep1.Totals.CachedPromptTokens == nil || *rep1.Totals.CachedPromptTokens != 0 {
-			t.Fatalf("expected untrusted usage to set cached=0, got %v", rep1.Totals.CachedPromptTokens)
+		if rep1.Totals.CachedPromptTokens != nil || rep1.Totals.CachedReportedCalls != 0 {
+			t.Fatalf("expected untrusted usage to keep cached nil (unknown), got ptr=%v calls=%d", rep1.Totals.CachedPromptTokens, rep1.Totals.CachedReportedCalls)
 		}
 
 		if _, err := r.CompleteStream(ctx, req, func(model.StreamDelta) {}); err != nil {
@@ -213,7 +213,7 @@ func TestLedgerSec_HostileEndpointOverflowAndNegativeUsage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rep1.Totals.EstimatedCalls != 1 || rep1.Totals.CachedPromptTokens == nil || *rep1.Totals.CachedPromptTokens != 0 || *rep1.Totals.CachedPromptTokens > rep1.Totals.PromptTokens {
+		if rep1.Totals.EstimatedCalls != 1 || rep1.Totals.CachedPromptTokens != nil || rep1.Totals.CachedReportedCalls != 0 {
 			t.Fatalf("mode 1 failed: %+v", rep1.Totals)
 		}
 
@@ -243,11 +243,11 @@ func TestLedgerSec_HostileEndpointOverflowAndNegativeUsage(t *testing.T) {
 		}
 		_ = r3.FlushUsage(ctx)
 		rep3, _ := st3.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: u3.ID})
-		if rep3.Totals.CompletionTokens <= 0 || rep3.Totals.EstimatedCalls != 1 || rep3.Totals.CachedPromptTokens == nil || *rep3.Totals.CachedPromptTokens != 0 {
+		if rep3.Totals.CompletionTokens <= 0 || rep3.Totals.EstimatedCalls != 1 || rep3.Totals.CachedPromptTokens != nil || rep3.Totals.CachedReportedCalls != 0 {
 			t.Fatalf("mode 3 negative completion failed: %+v", rep3.Totals)
 		}
 
-		// Mode 4 (streaming negative cached_tokens -> untrusted -> estimator + cached=0)
+		// Mode 4 (streaming negative cached_tokens -> untrusted -> estimator + cached=nil)
 		st4, r4, u4, _, tgt4 := setupLedgerSecRouter(t, srv.URL, "", nil)
 		mode.Store(4)
 		req4 := baseReq
@@ -258,7 +258,7 @@ func TestLedgerSec_HostileEndpointOverflowAndNegativeUsage(t *testing.T) {
 		}
 		_ = r4.FlushUsage(ctx)
 		rep4, _ := st4.QueryUserLLMUsage(ctx, model.LLMUsageQuery{SpenderUserID: u4.ID})
-		if rep4.Totals.EstimatedCalls != 1 || rep4.Totals.CachedPromptTokens == nil || *rep4.Totals.CachedPromptTokens != 0 {
+		if rep4.Totals.EstimatedCalls != 1 || rep4.Totals.CachedPromptTokens != nil || rep4.Totals.CachedReportedCalls != 0 {
 			t.Fatalf("mode 4 negative cached failed: %+v", rep4.Totals)
 		}
 	})

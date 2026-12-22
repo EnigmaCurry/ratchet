@@ -2,11 +2,14 @@ package llm
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -141,6 +144,115 @@ func clampCachedPromptTokens(resp *model.ChatResponse) {
 	}
 }
 
+func isEmptyJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// parseLenientTokenCount parses one JSON token-count field leniently so a
+// hostile or quirky endpoint sending floats, strings, or >int64 numbers inside
+// usage/timings can never abort a completion or drop SSE content.
+//   - Absent or null -> (0, present=false, ok=true).
+//   - Exact non-negative integer or exact integral float (e.g. 12.0) in
+//     [0, model.MaxReasonableTokensPerCall] -> (val, present=true, ok=true).
+//   - Non-integral float (12.5), quoted string ("100"), negative, >cap (1e30,
+//     bigints), or non-number JSON value -> (0, present=true, ok=false).
+func parseLenientTokenCount(raw json.RawMessage) (val int64, present bool, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false, true
+	}
+	s := string(trimmed)
+	if s[0] == '"' || s[0] == '-' || s[0] == '+' || s[0] == '{' || s[0] == '[' || s[0] == 't' || s[0] == 'f' {
+		return 0, true, false
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if isUntrustedTokenCount(n) {
+			return 0, true, false
+		}
+		return n, true, true
+	}
+	// Every integer in [0, 100_000_000] is exactly representable in float64
+	// (exact up to 2^53), and ParseFloat runs in O(len) with zero allocation
+	// even on huge exponents like 1e99999999.
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(model.MaxReasonableTokensPerCall) || math.Trunc(f) != f {
+		return 0, true, false
+	}
+	return int64(f), true, true
+}
+
+// parseRawUsageAndTimings decodes raw usage and timings JSON payloads
+// separately from choices/content. Any malformed object or out-of-range /
+// non-integral field returns bad=true so the caller marks the call's usage
+// untrusted while preserving the response content.
+func parseRawUsageAndTimings(rawUsage, rawTimings json.RawMessage) (u *wireUsage, t *wireTimings, bad bool) {
+	if !isEmptyJSON(rawUsage) {
+		var ru struct {
+			PromptTokens         json.RawMessage `json:"prompt_tokens"`
+			CompletionTokens     json.RawMessage `json:"completion_tokens"`
+			PromptTokensDetails  json.RawMessage `json:"prompt_tokens_details"`
+			PromptCacheHitTokens json.RawMessage `json:"prompt_cache_hit_tokens"`
+			CacheReadInputTokens json.RawMessage `json:"cache_read_input_tokens"`
+		}
+		if err := json.Unmarshal(rawUsage, &ru); err != nil {
+			return nil, nil, true
+		}
+		pVal, _, pOK := parseLenientTokenCount(ru.PromptTokens)
+		cVal, _, cOK := parseLenientTokenCount(ru.CompletionTokens)
+		if !pOK || !cOK {
+			return nil, nil, true
+		}
+		wu := &wireUsage{
+			PromptTokens:     pVal,
+			CompletionTokens: cVal,
+		}
+		if !isEmptyJSON(ru.PromptTokensDetails) {
+			var det struct {
+				CachedTokens json.RawMessage `json:"cached_tokens"`
+			}
+			if err := json.Unmarshal(ru.PromptTokensDetails, &det); err != nil {
+				return nil, nil, true
+			}
+			v, pres, ok := parseLenientTokenCount(det.CachedTokens)
+			if !ok {
+				return nil, nil, true
+			}
+			if pres {
+				wu.PromptTokensDetails = &wireUsagePromptDetails{CachedTokens: &v}
+			}
+		}
+		if v, pres, ok := parseLenientTokenCount(ru.PromptCacheHitTokens); !ok {
+			return nil, nil, true
+		} else if pres {
+			wu.PromptCacheHitTokens = &v
+		}
+		if v, pres, ok := parseLenientTokenCount(ru.CacheReadInputTokens); !ok {
+			return nil, nil, true
+		} else if pres {
+			wu.CacheReadInputTokens = &v
+		}
+		u = wu
+	}
+	if !isEmptyJSON(rawTimings) {
+		var rt struct {
+			CacheN json.RawMessage `json:"cache_n"`
+		}
+		if err := json.Unmarshal(rawTimings, &rt); err != nil {
+			return nil, nil, true
+		}
+		if v, pres, ok := parseLenientTokenCount(rt.CacheN); !ok {
+			return nil, nil, true
+		} else if pres {
+			t = &wireTimings{CacheN: &v}
+		}
+	}
+	if hasUntrustedWireUsage(u, t) {
+		return nil, nil, true
+	}
+	return u, t, false
+}
+
 type sseChunk struct {
 	Error   *sseErrorPayload `json:"error"`
 	Choices []struct {
@@ -160,8 +272,8 @@ type sseChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage   *wireUsage   `json:"usage"`
-	Timings *wireTimings `json:"timings"`
+	Usage   json.RawMessage `json:"usage"`
+	Timings json.RawMessage `json:"timings"`
 }
 
 func truncateErrorText(s string, maxChars int) string {
@@ -344,22 +456,24 @@ func parseSSEWithLimits(ctx context.Context, body io.Reader, onDelta func(model.
 		}
 		// Some servers send a zero usage object on every chunk and the real one
 		// last; never let a later empty object wipe a reported count. Any
-		// negative or out-of-range count marks usage untrusted for the whole
-		// call so the router falls back to estimation.
-		if !resp.UsageUntrusted {
-			if hasUntrustedWireUsage(chunk.Usage, chunk.Timings) {
+		// negative, malformed, or out-of-range count marks usage untrusted for
+		// the whole call (invalidating earlier trusted chunks too) without
+		// dropping choices/content.
+		if !resp.UsageUntrusted && (!isEmptyJSON(chunk.Usage) || !isEmptyJSON(chunk.Timings)) {
+			u, tm, bad := parseRawUsageAndTimings(chunk.Usage, chunk.Timings)
+			if bad {
 				markUsageUntrusted(&resp)
 			} else {
-				hasRealUsage := chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0)
-				if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
-					resp.PromptTokens = int(chunk.Usage.PromptTokens)
+				hasRealUsage := u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0)
+				if u != nil && u.PromptTokens > 0 {
+					resp.PromptTokens = int(u.PromptTokens)
 					resp.UsageReported = true
 				}
-				if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-					resp.CompletionTokens = int(chunk.Usage.CompletionTokens)
+				if u != nil && u.CompletionTokens > 0 {
+					resp.CompletionTokens = int(u.CompletionTokens)
 					resp.UsageReported = true
 				}
-				if cached := extractCachedPromptTokens(chunk.Usage, chunk.Timings); cached != nil {
+				if cached := extractCachedPromptTokens(u, tm); cached != nil {
 					if hasRealUsage || resp.CachedPromptTokens == nil || *cached > *resp.CachedPromptTokens {
 						resp.CachedPromptTokens = cached
 					}
@@ -452,8 +566,8 @@ func parseNonStreamingWithLimits(body io.Reader, maxBodyBytes int64) (model.Chat
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage   *wireUsage   `json:"usage"`
-		Timings *wireTimings `json:"timings"`
+		Usage   json.RawMessage `json:"usage"`
+		Timings json.RawMessage `json:"timings"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		return model.ChatResponse{}, err
@@ -477,18 +591,21 @@ func parseNonStreamingWithLimits(body io.Reader, maxBodyBytes int64) (model.Chat
 		resp.ToolCalls = m.ToolCalls
 		resp.FinishReason = r.Choices[0].FinishReason
 	}
-	if hasUntrustedWireUsage(r.Usage, r.Timings) {
-		markUsageUntrusted(&resp)
-	} else {
-		if r.Usage != nil {
-			resp.PromptTokens = int(r.Usage.PromptTokens)
-			resp.CompletionTokens = int(r.Usage.CompletionTokens)
-			if r.Usage.PromptTokens > 0 || r.Usage.CompletionTokens > 0 {
-				resp.UsageReported = true
+	if !isEmptyJSON(r.Usage) || !isEmptyJSON(r.Timings) {
+		u, tm, bad := parseRawUsageAndTimings(r.Usage, r.Timings)
+		if bad {
+			markUsageUntrusted(&resp)
+		} else {
+			if u != nil {
+				resp.PromptTokens = int(u.PromptTokens)
+				resp.CompletionTokens = int(u.CompletionTokens)
+				if u.PromptTokens > 0 || u.CompletionTokens > 0 {
+					resp.UsageReported = true
+				}
 			}
-		}
-		if cached := extractCachedPromptTokens(r.Usage, r.Timings); cached != nil {
-			resp.CachedPromptTokens = cached
+			if cached := extractCachedPromptTokens(u, tm); cached != nil {
+				resp.CachedPromptTokens = cached
+			}
 		}
 	}
 	clampCachedPromptTokens(&resp)

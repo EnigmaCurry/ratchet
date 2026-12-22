@@ -267,10 +267,8 @@ func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.Cha
 		promptTok = clampReasonableTokens(int64(EstimateRequestPromptTokens(req)))
 		compTok = clampReasonableTokens(int64(EstimateResponseCompletionTokens(resp)))
 		estimated = true
-		if untrusted {
-			zero := int64(0)
-			cachedPtr = &zero
-		}
+		// Leave cachedPtr nil (unknown) for both missing and untrusted usage so
+		// cached_reported_calls is not incremented for discarded counts.
 	}
 
 	now := time.Now().UTC()
