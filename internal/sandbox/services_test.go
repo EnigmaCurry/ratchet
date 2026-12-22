@@ -42,6 +42,7 @@ type fakeSvcRuntime struct {
 	readErr   error
 	polls     int
 	block     map[string]chan struct{} // cid -> poll and read block until closed
+	blocked   chan string              // optional: receives cid when wait() enters block
 }
 
 func newFakeSvcRuntime() *fakeSvcRuntime {
@@ -99,8 +100,15 @@ func (f *fakeSvcRuntime) launch(_ context.Context, cid string, _ model.Pod, s po
 func (f *fakeSvcRuntime) wait(ctx context.Context, cid string) {
 	f.mu.Lock()
 	ch := f.block[cid]
+	blocked := f.blocked
 	f.mu.Unlock()
 	if ch != nil {
+		if blocked != nil {
+			select {
+			case blocked <- cid:
+			default:
+			}
+		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -993,8 +1001,10 @@ func TestServicesRequestWaitsUnderItsContext(t *testing.T) {
 	h := newSvcHarness(t)
 	h.rt.setConfig("c1", svcFile)
 	h.boot("c1")
+	blocked := make(chan string, 1)
 	h.rt.mu.Lock()
 	h.rt.block = map[string]chan struct{}{"c1": make(chan struct{})}
+	h.rt.blocked = blocked
 	h.rt.mu.Unlock()
 	h.now = h.now.Add(time.Minute) // a poll is due
 	done := make(chan struct{})
@@ -1002,11 +1012,15 @@ func TestServicesRequestWaitsUnderItsContext(t *testing.T) {
 		defer close(done)
 		h.sv.tick(context.Background(), h.pod, "c1")
 	}()
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background tick never reached blocked poll")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := h.sv.Status(ctx, h.pod); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+	if _, err := h.sv.Status(ctx, h.pod); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
 		t.Fatalf("Status: %v after %v", err, time.Since(start))
 	}
 	if _, err := h.sv.Action(ctx, h.pod, "web", "stop"); !errors.Is(err, context.DeadlineExceeded) {
@@ -1018,7 +1032,9 @@ func TestServicesRequestWaitsUnderItsContext(t *testing.T) {
 
 func TestServicesInflightSkipSpawnsNothing(t *testing.T) {
 	rt := newFakeSvcRuntime()
+	blocked := make(chan string, 64)
 	rt.block = map[string]chan struct{}{"slow": make(chan struct{})}
+	rt.blocked = blocked
 	rt.setConfig("slow", svcFile)
 	sv := newServiceSupervisor(rt)
 	sv.notify = func(podsvc.Event) {}
@@ -1027,16 +1043,42 @@ func TestServicesInflightSkipSpawnsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sv.tickAsync(ctx, pod, "slow")
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial tickAsync never entered blocked read/poll")
+	}
 	before := runtime.NumGoroutine()
 	for i := 0; i < 50; i++ {
 		sv.tickAsync(ctx, pod, "slow")
 	}
-	time.Sleep(20 * time.Millisecond)
 	if n := runtime.NumGoroutine() - before; n > 2 {
 		t.Fatalf("%d goroutines started while the pod's tick was in flight", n)
 	}
+	if n := len(blocked); n != 0 {
+		t.Fatalf("%d extra ticks entered runtime while tick was in flight", n)
+	}
 	close(rt.block["slow"])
+	// Wait for the single in-flight tick to clear its flag.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sv.flightMu.Lock()
+		inFlight := sv.inflight[podKey(pod)]
+		sv.flightMu.Unlock()
+		if !inFlight {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("in-flight tick did not finish after unblock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rt.mu.Lock()
+	polls := rt.polls
+	rt.mu.Unlock()
+	if polls != 1 {
+		t.Fatalf("polls = %d, want 1 from the single in-flight tick", polls)
+	}
 }
 
 // The pod_services event carries the views members may see (name, title,

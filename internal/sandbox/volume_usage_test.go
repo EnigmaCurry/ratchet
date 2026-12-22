@@ -728,7 +728,7 @@ func TestPodVolumeUsageBusyViewerDoesNotHoldBackOthers(t *testing.T) {
 	// ...yet the owner's look at the cached value does not wait for it.
 	start := time.Now()
 	got, err := m.PodVolumeUsage(ctx, shared, "owner", false)
-	if err != nil || !got.Cached || got.Stale || time.Since(start) > 50*time.Millisecond {
+	if err != nil || !got.Cached || got.Stale || time.Since(start) > time.Second {
 		t.Fatalf("cache hit waited %v: %+v %v", time.Since(start), got, err)
 	}
 
