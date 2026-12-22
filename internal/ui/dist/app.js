@@ -10248,6 +10248,54 @@ function findLineBlockPrefix(rawDoc, startOff) {
   return m[1];
 }
 
+let selectionEntityDecoderEl = null;
+const selectionEntityCache = new Map();
+
+function decodeSingleSelectionEntity(token) {
+  const cached = selectionEntityCache.get(token);
+  if (cached !== undefined) return cached;
+
+  let decoded = token;
+  let usedDomDecoder = false;
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    if (!selectionEntityDecoderEl) {
+      selectionEntityDecoderEl = document.createElement("textarea");
+    }
+    if (selectionEntityDecoderEl && typeof selectionEntityDecoderEl.value === "string") {
+      // <textarea> is a detached HTML5 RCDATA element (inert: never parses tags or runs scripts)
+      // and `token` is strictly a single regex-validated &...; character reference.
+      selectionEntityDecoderEl.innerHTML = token;
+      decoded = selectionEntityDecoderEl.value;
+      selectionEntityDecoderEl.innerHTML = "";
+      usedDomDecoder = true;
+    }
+  }
+  if (!usedDomDecoder) {
+    // Non-DOM / mock fallback: handle numeric references and the basic 5 entities.
+    const numMatch = token.match(/^&#(?:(\d+)|[xX]([0-9a-fA-F]+));$/);
+    if (numMatch) {
+      const cp = numMatch[1] ? parseInt(numMatch[1], 10) : parseInt(numMatch[2], 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        decoded = "\uFFFD";
+      } else {
+        decoded = String.fromCodePoint(cp);
+      }
+    } else if (typeof decodeBasicEntities === "function") {
+      decoded = decodeBasicEntities(token);
+    }
+  }
+
+  if (selectionEntityCache.size >= 512) selectionEntityCache.clear();
+  selectionEntityCache.set(token, decoded);
+  return decoded;
+}
+
+function decodeSelectionEntities(str) {
+  const s = String(str ?? "");
+  if (!s.includes("&")) return s;
+  return s.replace(/&(?:#\d+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, decodeSingleSelectionEntity);
+}
+
 function extractInlineSliceFromTokens(tokens, baseOff, src, selStart, selEnd, out) {
   let cursor = baseOff;
   for (const tok of tokens || []) {
@@ -10276,8 +10324,7 @@ function extractInlineSliceFromTokens(tokens, baseOff, src, selStart, selEnd, ou
           if (Array.isArray(tok.tokens) && tok.tokens.length) {
             extractInlineSliceFromTokens(tok.tokens, innerStart, src, clampedStart, clampedEnd, out);
           } else {
-            const chunk = src.slice(clampedStart, clampedEnd);
-            out.push(typeof decodeBasicEntities === "function" ? decodeBasicEntities(chunk) : chunk);
+            out.push(decodeSelectionEntities(src.slice(clampedStart, clampedEnd)));
           }
         }
         break;
@@ -10293,8 +10340,7 @@ function extractInlineSliceFromTokens(tokens, baseOff, src, selStart, selEnd, ou
             if (Array.isArray(tok.tokens) && tok.tokens.length) {
               extractInlineSliceFromTokens(tok.tokens, labelStart, src, clampedStart, clampedEnd, out);
             } else {
-              const chunk = src.slice(clampedStart, clampedEnd);
-              out.push(typeof decodeBasicEntities === "function" ? decodeBasicEntities(chunk) : chunk);
+              out.push(decodeSelectionEntities(src.slice(clampedStart, clampedEnd)));
             }
           }
         } else if (raw.startsWith("<") && raw.endsWith(">")) {
@@ -10364,8 +10410,7 @@ function extractInlineSliceFromTokens(tokens, baseOff, src, selStart, selEnd, ou
           const s = Math.max(tokStart, selStart);
           const e = Math.min(tokEnd, selEnd);
           if (e > s) {
-            const chunk = src.slice(s, e);
-            out.push(typeof decodeBasicEntities === "function" ? decodeBasicEntities(chunk) : chunk);
+            out.push(decodeSelectionEntities(src.slice(s, e)));
           }
         }
       }
@@ -10543,39 +10588,43 @@ function extractMarkedInlineNeedle(rawDoc, rawStart, rawEnd, fences) {
   ) {
     return null;
   }
-  const chunks = [];
-  let pos = rawStart;
-  let prevFenceEnd = 0;
+  try {
+    const chunks = [];
+    let pos = rawStart;
+    let prevFenceEnd = 0;
 
-  for (const b of fences || []) {
-    if (b.closeLineEnd < pos) {
-      prevFenceEnd = Math.min(rawDoc.length, b.closeLineEnd + 1);
-      continue;
-    }
-    if (b.openLineStart >= rawEnd) {
-      if (pos < rawEnd) {
-        extractNonFenceInlineRange(rawDoc, prevFenceEnd, b.openLineStart, pos, rawEnd, chunks);
+    for (const b of fences || []) {
+      if (b.closeLineEnd < pos) {
+        prevFenceEnd = Math.min(rawDoc.length, b.closeLineEnd + 1);
+        continue;
       }
-      pos = rawEnd;
-      break;
+      if (b.openLineStart >= rawEnd) {
+        if (pos < rawEnd) {
+          extractNonFenceInlineRange(rawDoc, prevFenceEnd, b.openLineStart, pos, rawEnd, chunks);
+        }
+        pos = rawEnd;
+        break;
+      }
+      if (pos < b.openLineStart) {
+        extractNonFenceInlineRange(rawDoc, prevFenceEnd, b.openLineStart, pos, b.openLineStart, chunks);
+      }
+      const bs = Math.max(rawStart, b.bodyStart);
+      const be = Math.min(rawEnd, b.bodyEnd);
+      if (be > bs) {
+        const codeChunk = normalizeForSelectionMatch(rawDoc.slice(bs, be));
+        if (codeChunk) chunks.push(codeChunk);
+      }
+      prevFenceEnd = Math.min(rawDoc.length, b.closeLineEnd + 1);
+      pos = Math.max(pos, Math.min(rawEnd, prevFenceEnd));
     }
-    if (pos < b.openLineStart) {
-      extractNonFenceInlineRange(rawDoc, prevFenceEnd, b.openLineStart, pos, b.openLineStart, chunks);
-    }
-    const bs = Math.max(rawStart, b.bodyStart);
-    const be = Math.min(rawEnd, b.bodyEnd);
-    if (be > bs) {
-      const codeChunk = normalizeForSelectionMatch(rawDoc.slice(bs, be));
-      if (codeChunk) chunks.push(codeChunk);
-    }
-    prevFenceEnd = Math.min(rawDoc.length, b.closeLineEnd + 1);
-    pos = Math.max(pos, Math.min(rawEnd, prevFenceEnd));
-  }
 
-  if (pos < rawEnd) {
-    extractNonFenceInlineRange(rawDoc, prevFenceEnd, rawDoc.length, pos, rawEnd, chunks);
+    if (pos < rawEnd) {
+      extractNonFenceInlineRange(rawDoc, prevFenceEnd, rawDoc.length, pos, rawEnd, chunks);
+    }
+    return normalizeForSelectionMatch(chunks.join(" "));
+  } catch {
+    return null;
   }
-  return normalizeForSelectionMatch(chunks.join(" "));
 }
 
 function repairInlineSelectionBoundaries(rawDoc, rawStart, rawEnd, repairStart = true, repairEnd = true) {

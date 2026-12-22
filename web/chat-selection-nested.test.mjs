@@ -25,13 +25,28 @@ const code = [
   slice("function nodeInsideContainer(", "function hydrateTimelineNode("),
 ].join("\n");
 
+const NAMED_TEST_ENTITIES = {
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&apos;": "'",
+  "&amp;": "&",
+  "&mdash;": "\u2014",
+  "&ndash;": "\u2013",
+  "&copy;": "\u00A9",
+  "&nbsp;": "\u00A0",
+  "&hellip;": "\u2026",
+};
+
 function decodeEntities(s) {
-  return String(s || "")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&amp;/g, "&");
+  return String(s || "").replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|[a-zA-Z][a-zA-Z0-9]*);/g, (m, dec, hex) => {
+    if (dec || hex) {
+      const cp = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\uFFFD";
+      return String.fromCodePoint(cp);
+    }
+    return Object.prototype.hasOwnProperty.call(NAMED_TEST_ENTITIES, m) ? NAMED_TEST_ENTITIES[m] : m;
+  });
 }
 
 function camelKey(attr) {
@@ -332,7 +347,16 @@ function makeHarness() {
   };
 
   const documentMock = {
-    createElement: (tag) => makeElement(tag),
+    createElement: (tag) => {
+      const el = makeElement(tag);
+      if (String(tag).toLowerCase() === "textarea") {
+        Object.defineProperty(el, "value", {
+          get() { return this.textContent; },
+          enumerable: true,
+        });
+      }
+      return el;
+    },
     createTextNode: (t) => makeTextNode(t),
     createRange: () => ({
       startContainer: null, startOffset: 0, endContainer: null, endOffset: 0,
@@ -490,7 +514,7 @@ function makeHarness() {
     assert.equal(selection.isCollapsed, true, `expected collapsed selection for ${JSON.stringify(rawNeedle)}`);
   }
 
-  return { expectRestore, expectCollapse };
+  return { expectRestore, expectCollapse, sandbox };
 }
 
 const h = makeHarness();
@@ -585,6 +609,63 @@ test("nested inline inside list items, table cells, multi-paragraph, and across 
 
   const multiPara = "See *italic **bold text** more*.\n\n```js\nconst val = 42;\n```\n\nAnd ~~old **new active**~~ end.";
   h.expectRestore(multiPara, "bold text** more*.\n\n```js\nconst val = 42;\n```\n\nAnd ~~old **new", "bold text more. const val = 42; And old new");
+});
+
+test("throwing marked.Lexer.lexInline is caught and falls back cleanly", () => {
+  const local = makeHarness();
+  const orig = local.sandbox.window.marked.Lexer.lexInline;
+  local.sandbox.window.marked.Lexer.lexInline = () => {
+    throw new Error("lexInline boom");
+  };
+  try {
+    local.expectRestore("See *italic **bold text** more* end.", "See *italic **bold", "See italic bold");
+    local.expectRestore("See *italic **bold text** more* end.", "text** more* end.", "text more end.");
+    local.expectCollapse(
+      "Original *italic **bold** text* here.",
+      "Completely unrelated server replacement with zero overlap.",
+      "italic **bold"
+    );
+  } finally {
+    local.sandbox.window.marked.Lexer.lexInline = orig;
+  }
+});
+
+test("HTML entities (named, decimal, hex, astral surrogate pair, invalid, delimiter-adjacent, and codespan literal) restore cleanly", () => {
+  // Named + astral (checker repro 10b)
+  const namedAstral = "See *italic **foo &mdash; bar &copy; &#x1F600;** more* end.";
+  h.expectRestore(namedAstral, "See *italic **foo &mdash; bar &copy;", "See italic foo \u2014 bar \u00A9");
+  h.expectRestore(namedAstral, "See *italic **foo &mdash; bar &copy; &#x1F600;", "See italic foo \u2014 bar \u00A9 \u{1F600}");
+  h.expectRestore(namedAstral, "&#x1F600;** more* end.", "\u{1F600} more end.");
+
+  // Decimal, uppercase hex, &nbsp;
+  const decHex = "See *italic **a &#8212; b &#X2013; c &nbsp; d** more* end.";
+  h.expectRestore(decHex, "See *italic **a &#8212; b &#X2013; c", "See italic a \u2014 b \u2013 c");
+  h.expectRestore(decHex, "&#X2013; c &nbsp; d** more* end.", "\u2013 c d more end.");
+
+  // Invalid / unknown entities stay literal; zero / out-of-range decode to U+FFFD like browser DOM
+  const invalid = "See *italic **keep &bogusentity; and &#; and &#x110000; and &#0;** more* end.";
+  h.expectRestore(invalid, "See *italic **keep &bogusentity; and &#;", "See italic keep &bogusentity; and &#;");
+  h.expectRestore(invalid, "&#x110000; and &#0;** more* end.", "\uFFFD and \uFFFD more end.");
+
+  // Entities immediately adjacent to opening and closing delimiters
+  const adj = "See *italic **&mdash;bold&copy;** more* end.";
+  h.expectRestore(adj, "See *italic **&mdash;bold", "See italic \u2014bold");
+  h.expectRestore(adj, "bold&copy;** more* end.", "bold\u00A9 more end.");
+  const adjOutside = "See *italic **bold**&hellip;more* end.";
+  h.expectRestore(adjOutside, "bold**&hellip;more* end.", "bold\u2026more end.");
+
+  // Entities inside inline code stay literal (not decoded)
+  const inCode = "See *italic `a &mdash; b` more* end.";
+  h.expectRestore(inCode, "See *italic `a &mdash;", "See italic a &mdash;");
+
+  // Non-DOM fallback (textarea without string .value) still decodes numeric & basic entities safely
+  const nonDom = makeHarness();
+  nonDom.sandbox.document.createElement = (tag) => makeElement(tag);
+  nonDom.expectRestore(
+    "See *italic **a &#8212; &#x1F600; &amp; &notarealentity;** more* end.",
+    "See *italic **a &#8212; &#x1F600; &amp; &notarealentity;",
+    "See italic a \u2014 \u{1F600} & &notarealentity;"
+  );
 });
 
 test("no-match and syntax-only selections collapse cleanly without selecting unrelated text", () => {
