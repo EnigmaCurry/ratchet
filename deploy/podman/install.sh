@@ -54,9 +54,6 @@ ACTION="install"
 # RATCHET_TRAEFIK_HOST (the public hostname, Traefik or not).
 DOMAIN="${RATCHET_DOMAIN:-${RATCHET_TRAEFIK_HOST:-}}"
 TLS_MODE="${RATCHET_TLS_MODE:-acme-alpn}"
-LLM_URL="${RATCHET_LLM_BASE_URL:-}"
-LLM_KEY="${RATCHET_LLM_API_KEY:-}"
-LLM_MODEL="${RATCHET_LLM_DEFAULT_MODEL:-}"
 ACME_EMAIL="${RATCHET_ACME_EMAIL:-}"
 # Whether the auth mode was chosen explicitly (--auth-mode or RATCHET_AUTH_MODE);
 # when not, a selfsigned install with no domain falls back to dev auth below.
@@ -72,9 +69,6 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --domain)      DOMAIN="$2"; shift 2 ;;
         --tls-mode)    TLS_MODE="$2"; shift 2 ;;
-        --llm-url)     LLM_URL="$2"; shift 2 ;;
-        --llm-key)     LLM_KEY="$2"; shift 2 ;;
-        --llm-model)   LLM_MODEL="$2"; shift 2 ;;
         --acme-email)  ACME_EMAIL="$2"; shift 2 ;;
         --auth-mode)   AUTH_MODE="$2"; AUTH_MODE_EXPLICIT="true"; shift 2 ;;
         --port)        PORT="$2"; shift 2 ;;
@@ -93,9 +87,6 @@ and optionally ratchet-transcribe (STT).
 Flags (also settable via the matching environment variables):
   --domain HOST        Public hostname (required unless --tls-mode selfsigned)  RATCHET_DOMAIN
   --tls-mode MODE      acme-alpn | acme-dns | files | selfsigned  RATCHET_TLS_MODE
-  --llm-url URL        OpenAI-compatible LLM base URL             RATCHET_LLM_BASE_URL
-  --llm-key KEY        LLM API key                                RATCHET_LLM_API_KEY
-  --llm-model MODEL    Default LLM model                          RATCHET_LLM_DEFAULT_MODEL
   --acme-email EMAIL   Let's Encrypt contact                      RATCHET_ACME_EMAIL
   --auth-mode MODE     fido (default)                             RATCHET_AUTH_MODE
   --port N             Host HTTPS port (default 443)              RATCHET_PODMAN_PORT
@@ -309,6 +300,38 @@ if [[ "$AUTH_MODE" == "fido" && -z "$DOMAIN" && -z "${RATCHET_PUBLIC_URL:-}" ]];
 fi
 
 mkdir -p "$ENV_DIR"
+
+# Preserve any existing legacy RATCHET_LLM_* / RATCHET_BIFROST_* entries from
+# $ENV_FILE when upgrading an older Podman install so one-time DB import and
+# legacy STT/TTS key inheritance still see them. Fresh installs never emit them.
+LEGACY_LLM_KEYS=(
+    RATCHET_LLM_BASE_URL
+    RATCHET_LLM_API_KEY
+    RATCHET_LLM_API_KEY_FILE
+    RATCHET_LLM_DEFAULT_MODEL
+    RATCHET_LLM_VISION_MODEL
+    RATCHET_LLM_MAX_CONCURRENT
+    RATCHET_LLM_MAX_TOKENS
+    RATCHET_BIFROST_URL
+    RATCHET_BIFROST_API_KEY
+    RATCHET_BIFROST_API_KEY_FILE
+    RATCHET_BIFROST_MODEL
+    RATCHET_BIFROST_VISION_MODEL
+    BIFROST_API_KEY
+    LLM_MAX_CONCURRENT
+)
+if [[ -f "$ENV_FILE" ]]; then
+    while IFS='=' read -r k v; do
+        [[ -n "$k" && "$k" != \#* ]] || continue
+        for lk in "${LEGACY_LLM_KEYS[@]}"; do
+            if [[ "$k" == "$lk" && -z "${!lk:-}" && -n "$v" ]]; then
+                printf -v "$lk" '%s' "$v"
+                break
+            fi
+        done
+    done < "$ENV_FILE"
+fi
+
 log "Writing $ENV_FILE ..."
 {
     echo "# Ratchet production configuration (rootless Podman Quadlet)."
@@ -337,13 +360,17 @@ log "Writing $ENV_FILE ..."
     emit_env RATCHET_WEBAUTHN_ORIGIN
     # Pod lifecycle
     emit_env RATCHET_IDLE_REAP_SECONDS
-    # LLM (--llm-url/--llm-key/--llm-model override .env)
-    [[ -n "$LLM_URL" ]]   && emit_kv RATCHET_LLM_BASE_URL "$LLM_URL"
-    [[ -n "$LLM_KEY" ]]   && emit_kv RATCHET_LLM_API_KEY "$LLM_KEY"
-    [[ -n "$LLM_MODEL" ]] && emit_kv RATCHET_LLM_DEFAULT_MODEL "$LLM_MODEL"
-    emit_env RATCHET_LLM_VISION_MODEL
-    emit_env RATCHET_LLM_MAX_CONCURRENT
-    emit_env RATCHET_LLM_MAX_TOKENS
+    # LLM endpoints and models are configured per account in the Web UI or via `ratchet llm`.
+    has_legacy_llm=false
+    for lk in "${LEGACY_LLM_KEYS[@]}"; do
+        if [[ -n "${!lk:-}" ]]; then
+            if [[ "$has_legacy_llm" == "false" ]]; then
+                echo "# Deprecated legacy LLM pass-through (upgrade compatibility only; safe to remove after one-time import and explicit STT/TTS keys)"
+                has_legacy_llm=true
+            fi
+            emit_kv "$lk" "${!lk}"
+        fi
+    done
     # Context window & compaction
     emit_env RATCHET_DEFAULT_CONTEXT_WINDOW
     emit_env RATCHET_COMPACT_HIGH_PCT

@@ -351,27 +351,11 @@ if [[ -n "$PREVIEW_DOMAIN_VAL" ]]; then
     fi
 fi
 
-if [[ "$RUNTIME" == "podman" ]]; then
-    LLM_URL_PROMPT="Bifrost / OpenAI-compatible LLM base URL — rootless Podman Quadlet cannot auto-join Docker's bifrost_default network, so use a host-reachable URL (http://host.containers.internal:8080/v1 or https://...)"
-    LLM_URL_DEFAULT="http://host.containers.internal:8080/v1"
-else
-    LLM_URL_PROMPT="Bifrost / OpenAI-compatible LLM base URL"
-    LLM_URL_DEFAULT="http://bifrost:8080/v1"
+if [[ "$RUNTIME" != "podman" && "$SERVER_HAS_BIFROST" -eq 1 ]]; then
+    ask_var "RATCHET_LLM_NETWORK" \
+        "External Docker network to join so admins can reach Bifrost (e.g. http://bifrost:8080/v1 in Models & Endpoints)" \
+        "${SERVER_BIFROST_NET:-bifrost_default}"
 fi
-ask_var "RATCHET_LLM_BASE_URL" \
-    "$LLM_URL_PROMPT" \
-    "$LLM_URL_DEFAULT"
-
-ask_secret "RATCHET_LLM_API_KEY" \
-    "Bifrost / LLM bearer token"
-
-ask_var "RATCHET_LLM_DEFAULT_MODEL" \
-    "Default LLM model identifier" \
-    "Qwen4-35B-A3B"
-
-ask_var "RATCHET_LLM_VISION_MODEL" \
-    "Optional multimodal vision model identifier (leave empty to use RATCHET_LLM_DEFAULT_MODEL)" \
-    ""
 
 ask_var "RATCHET_DEFAULT_CONTEXT_WINDOW" \
     "Default per-bot context window in tokens (compaction triggers at RATCHET_COMPACT_HIGH_PCT of it, less the reply's max_tokens)" \
@@ -463,6 +447,8 @@ fi
 printf '%s\n\n' '------------------------------------------------------------'
 printf "Remember to run the 'install' command to deploy your changes:\n\n"
 printf '   just install\n\n'
+printf 'Note: LLM endpoints and models are configured per user account in the Web UI\n'
+printf 'on first sign-in (or headlessly with `ratchet llm`).\n\n'
 if [[ "${FINAL_TLS:-}" == "acme-dns" ]]; then
     printf 'TLS mode is acme-dns: `just install` registers with %s\n' "$(cur_or_default "RATCHET_ACME_DNS_SERVER" "https://auth.acme-dns.io")"
     printf '(an existing registration is kept) and prints a CNAME record:\n\n'

@@ -351,7 +351,7 @@ LLM_NET=""
 SEARXNG_NET=""
 case "$ACTION" in
     install|reinstall|start|config-render)
-        LLM_NET="$(detect_url_network "${RATCHET_LLM_BASE_URL:-}" "${RATCHET_LLM_NETWORK:-}")"
+        LLM_NET="$(detect_url_network "${RATCHET_LLM_BASE_URL:-${RATCHET_BIFROST_URL:-}}" "${RATCHET_LLM_NETWORK:-}")"
         SEARXNG_NET="$(detect_url_network "${RATCHET_SEARXNG_URL:-}" "${RATCHET_SEARXNG_NETWORK:-}")"
         if [[ -n "$SEARXNG_NET" && "$SEARXNG_NET" == "$LLM_NET" ]]; then
             SEARXNG_NET=""
@@ -510,7 +510,10 @@ deploy_stack() {
     shift
     echo "==> Deploying ${PROJECT} to $(active_target_label) (host=${TRAEFIK_HOST}, tls=passthrough/${RATCHET_TLS_MODE:-acme-alpn}, auth=${RATCHET_AUTH_MODE:-fido})..."
     if [[ -n "$LLM_NET" ]]; then
-        echo "==> Attaching ratchet control plane to external LLM Docker network '${LLM_NET}' (for ${RATCHET_LLM_BASE_URL})"
+        echo "==> Attaching ratchet control plane to external LLM Docker network '${LLM_NET}'"
+        if [[ -z "${RATCHET_LLM_NETWORK:-}" ]]; then
+            echo "    note: detected from legacy RATCHET_LLM_BASE_URL; set RATCHET_LLM_NETWORK=${LLM_NET} in .env before removing legacy RATCHET_LLM_* variables so Ratchet stays attached to '${LLM_NET}'."
+        fi
     fi
     echo "==> Building Pod sandbox image (${SANDBOX_IMG})..."
     docker "${DOCKER_ARGS[@]}" build -f deploy/sandbox/Dockerfile -t "$SANDBOX_IMG" deploy/sandbox/

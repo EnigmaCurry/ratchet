@@ -168,8 +168,10 @@ with its own revocable credential.
   passkey without PRF enrolled from a setup or recovery link can still sign in,
   and can then authorize adding a PRF-capable key or passkey under **Security**
   to set up the Vault.
-- An OpenAI-compatible LLM endpoint with tool calling. It is developed
-  against a local Qwen model served by `llama.cpp`, and its scheduling,
+- An OpenAI-compatible LLM endpoint with tool calling, configured per user
+  account on first sign-in (**Models & Endpoints**, or headlessly via
+  `ratchet llm`) with API keys encrypted at rest. It is developed against a
+  local Qwen model served by `llama.cpp`, and its per-endpoint scheduling,
   tool schemas and context compaction are tuned for that: one GPU shared
   fairly between many bots, with your interactive turns first in the queue.
 - Optional: a GPU for speech-to-text, a SearXNG instance for web search, an

@@ -27,7 +27,7 @@ Network=ratchet-control.network
 # install.sh appends :Z on SELinux hosts so podman relabels the bind mount.
 Volume=%h/.local/share/ratchet-podman/data:/data
 UserNS=keep-id
-# User-facing config (domain, TLS mode, LLM, auth, TTS backend, ...). Generated
+# User-facing config (domain, TLS mode, auth, TTS/STT backends, ...). Generated
 # by deploy/podman/install.sh; the Environment= wiring below overrides it.
 EnvironmentFile=%h/.config/ratchet/ratchet.env
 # Container wiring: these win over the env file (podman --env beats --env-file).

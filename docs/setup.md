@@ -15,8 +15,10 @@ deploys to the runtime you picked.
 
 - A Docker host for Pod sandboxes (rootless Podman is also available as an
   **experimental** backend; Docker is the primary supported backend).
-- An OpenAI-compatible LLM endpoint and its API key (`RATCHET_LLM_BASE_URL`,
-  `RATCHET_LLM_API_KEY` or `RATCHET_LLM_API_KEY_FILE`).
+- An OpenAI-compatible LLM endpoint (local `llama.cpp`/Bifrost, Ollama, OpenAI,
+  OpenRouter, etc.) with tool calling, configured per user account on first
+  sign-in (**Account Menu → Models & Endpoints**) or headlessly via
+  `ratchet llm` (API keys are encrypted at rest in `<DataDir>/auth/secrets.key`).
 - A FIDO2 security key or passkey that supports WebAuthn PRF (`hmac-secret`),
   such as a YubiKey 5 or a PRF-capable platform/synced passkey. Login and Vault
   keys are bundled: each key both signs you in and unlocks encrypted Pods (see
@@ -98,6 +100,55 @@ error, never a fallback to another account, and the output names the target
 account so you can check it before sharing the link. Bootstrap tokens (including
 the ones the server logs at startup) stop working once the first passkey exists.
 
+### Configuring LLM endpoints & models (Web UI or headless CLI)
+
+LLM endpoints and models are owned per user account rather than set in daemon
+environment variables. On first sign-in, any account without a usable default
+model sees an onboarding modal to add an OpenAI-compatible endpoint, test
+streaming completion and tool calling, and set an Account Default model before
+chatting with bots. Administrators may use private/LAN/loopback endpoints (e.g.
+`http://bifrost:8080/v1` or `http://127.0.0.1:8080/v1`); non-admin users may
+use only public `https://` endpoints unless an administrator enables **Allow
+private LLM endpoints** on their account.
+
+For headless or automated installs, seed endpoints and models via `ratchet llm`
+(API keys are accepted only via `--api-key-file` or `--api-key-stdin`, never as
+command-line arguments):
+
+```bash
+# Add an endpoint (reading the API key from stdin or --api-key-file)
+ratchet --env-file /etc/ratchet/ratchet.env llm add-endpoint \
+  --name "Local Bifrost" --base-url http://127.0.0.1:8080/v1 --api-key-stdin < /path/to/key
+
+# Add a model and make it the account default
+ratchet --env-file /etc/ratchet/ratchet.env llm add-model \
+  --endpoint "Local Bifrost" --model-id Qwen4-35B-A3B --set-default
+
+# Verify streaming completion + tool calling against the saved model
+ratchet --env-file /etc/ratchet/ratchet.env llm test
+
+# Inspect configured endpoints, models, and default
+ratchet --env-file /etc/ratchet/ratchet.env llm list
+```
+
+**Upgrading from earlier versions:** If legacy `RATCHET_LLM_*` environment
+variables are still set on first startup after upgrade, Ratchet imports them
+once into the first active admin's account (sealing the API key at rest),
+grants the imported model to existing users so their bots keep working, maps
+matching legacy per-bot model overrides, and logs a deprecation warning naming
+the legacy variables to remove. Subsequent startups never use `RATCHET_LLM_*`
+as an LLM runtime fallback. For voice upgrades, if `RATCHET_STT_BASE_URL` or
+`RATCHET_TTS_BASE_URL` matches the legacy LLM URL and no explicit STT/TTS key
+is set, Ratchet keeps inheriting `RATCHET_LLM_API_KEY` /
+`RATCHET_LLM_API_KEY_FILE` as deprecated compatibility while logging a startup
+warning; set `RATCHET_STT_API_KEY` / `RATCHET_STT_API_KEY_FILE` and
+`RATCHET_TTS_API_KEY` / `RATCHET_TTS_API_KEY_FILE` explicitly before removing
+the legacy `RATCHET_LLM_*` variables. On Docker Compose installs reaching a
+co-hosted LLM container on another Docker network (e.g. `bifrost_default`),
+`scripts/deploy.sh` continues auto-attaching from legacy `RATCHET_LLM_BASE_URL`
+while it is set; set `RATCHET_LLM_NETWORK=bifrost_default` in `.env` before
+removing `RATCHET_LLM_BASE_URL` so Ratchet stays attached to that network.
+
 Opening the invite URL (`/login#invite=<token>`) asks the new user to choose a
 username and register a FIDO2 passkey, then lets them set a display name and
 email. The username is fixed after sign-up; an admin can rename an account from
@@ -176,8 +227,9 @@ just install
 
 # Or skip the wizard and pass flags directly — rebuilds the images, writes
 # ~/.config/ratchet/ratchet.env, installs the units, starts the stack:
-just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
-    --llm-url https://bifrost.example.com/v1 --llm-key <key> --llm-model <model>
+just podman-install --domain ratchet.example.com --tls-mode acme-alpn
+# Configure your LLM endpoint & default model on first sign-in (Web UI) or via
+# `podman exec -i ratchet /usr/local/bin/ratchet llm ...`.
 ```
 
 - **TLS & auth**: `--tls-mode selfsigned` is a valid production mode for
@@ -201,8 +253,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn \
   On SELinux hosts the installer relabels the `/data` bind mount with `:Z`
   (never the socket); encrypted Pods (gocryptfs over `/dev/fuse`) are not
   supported under SELinux.
-- **Config** lives in `~/.config/ratchet/ratchet.env` (domain, TLS mode, LLM,
-  auth, TTS/STT backends). Container wiring — data dir, socket proxy, sandbox
+- **Config** lives in `~/.config/ratchet/ratchet.env` (domain, TLS mode,
+  auth, TTS/STT backends; LLM endpoints and models are stored per user account
+  in SQLite with keys sealed via `/data/auth/secrets.key`, and any pre-existing
+  legacy `RATCHET_LLM_*` entries are preserved on upgrade for one-time import).
+  Container wiring — data dir, socket proxy, sandbox
   image, listen port — is fixed in the units and overrides the env file. Edit
   the env file, then `systemctl --user restart ratchet.service`.
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
@@ -288,10 +343,15 @@ containers only when Quadlet manages them.
 
 - **Speech-to-text:** set `RATCHET_ENABLE_TRANSCRIBE=true` to deploy the GPU
   `transcribe` sidecar, or point `RATCHET_STT_BASE_URL` at an existing one
-  (`http(s)://` or `ssh://`).
+  (`http(s)://` or `ssh://`), with `RATCHET_STT_API_KEY` or
+  `RATCHET_STT_API_KEY_FILE` if it requires bearer authentication. (Inheriting
+  legacy `RATCHET_LLM_API_KEY` on matching URLs is deprecated compatibility
+  only.)
 - **Text-to-speech:** the lightweight CPU `phonon` sidecar is deployed by
   default (`RATCHET_ENABLE_TTS=true`); `RATCHET_TTS_BASE_URL` points at one
-  elsewhere.
+  elsewhere, with `RATCHET_TTS_API_KEY` or `RATCHET_TTS_API_KEY_FILE` if it
+  requires bearer authentication. (Inheriting legacy `RATCHET_LLM_API_KEY` on
+  matching URLs is deprecated compatibility only.)
 - **Web search:** set `RATCHET_SEARXNG_URL` (and
   `RATCHET_SEARXNG_AUTH_HEADER` if it is protected). Without it bots have
   `web_fetch` only.

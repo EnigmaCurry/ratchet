@@ -108,13 +108,28 @@ services:
       RATCHET_WEBAUTHN_RP_ID: "${RATCHET_WEBAUTHN_RP_ID:-}"
       RATCHET_WEBAUTHN_ORIGIN: "${RATCHET_WEBAUTHN_ORIGIN:-}"
 
-      # LLM: Token-authenticated OpenAI-compatible bifrost endpoint
-      RATCHET_LLM_BASE_URL: "${RATCHET_LLM_BASE_URL:-http://bifrost:8080/v1}"
+      # LLM endpoints, API keys, and models are managed per user account in the
+      # Web UI (onboarding / Models & Endpoints) or via `ratchet llm` and sealed
+      # at rest inside /data/auth/secrets.key.
+      #
+      # Deprecated legacy LLM pass-through (upgrade compatibility only): if an
+      # existing .env still defines these, pass them through so Ratchet can run
+      # its one-time account import and preserve legacy STT/TTS key inheritance.
+      # Fresh installs leave these unset.
+      RATCHET_LLM_BASE_URL: "${RATCHET_LLM_BASE_URL:-}"
       RATCHET_LLM_API_KEY: "${RATCHET_LLM_API_KEY:-}"
-      RATCHET_LLM_DEFAULT_MODEL: "${RATCHET_LLM_DEFAULT_MODEL:-Qwen4-35B-A3B}"
+      RATCHET_LLM_API_KEY_FILE: "${RATCHET_LLM_API_KEY_FILE:-}"
+      RATCHET_LLM_DEFAULT_MODEL: "${RATCHET_LLM_DEFAULT_MODEL:-}"
       RATCHET_LLM_VISION_MODEL: "${RATCHET_LLM_VISION_MODEL:-}"
-      RATCHET_LLM_MAX_CONCURRENT: "${RATCHET_LLM_MAX_CONCURRENT:-1}"
-      RATCHET_LLM_MAX_TOKENS: "${RATCHET_LLM_MAX_TOKENS:-16384}"
+      RATCHET_LLM_MAX_CONCURRENT: "${RATCHET_LLM_MAX_CONCURRENT:-}"
+      RATCHET_LLM_MAX_TOKENS: "${RATCHET_LLM_MAX_TOKENS:-}"
+      RATCHET_BIFROST_URL: "${RATCHET_BIFROST_URL:-}"
+      RATCHET_BIFROST_API_KEY: "${RATCHET_BIFROST_API_KEY:-}"
+      RATCHET_BIFROST_API_KEY_FILE: "${RATCHET_BIFROST_API_KEY_FILE:-}"
+      RATCHET_BIFROST_MODEL: "${RATCHET_BIFROST_MODEL:-}"
+      RATCHET_BIFROST_VISION_MODEL: "${RATCHET_BIFROST_VISION_MODEL:-}"
+      BIFROST_API_KEY: "${BIFROST_API_KEY:-}"
+      LLM_MAX_CONCURRENT: "${LLM_MAX_CONCURRENT:-}"
 
       # Context window & compaction
       RATCHET_DEFAULT_CONTEXT_WINDOW: "${RATCHET_DEFAULT_CONTEXT_WINDOW:-262144}"

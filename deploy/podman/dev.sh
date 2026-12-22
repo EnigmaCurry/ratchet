@@ -73,11 +73,15 @@ selinux_enabled() {
     [[ -e /sys/fs/selinux/enforce ]]
 }
 
-# LLM endpoint: same bifrost instance as the OpenCode config.
-LLM_BASE_URL="${RATCHET_LLM_BASE_URL:-https://bifrost.mrfusion-nvidia.rymcg.tech/v1}"
-LLM_MODEL="${RATCHET_LLM_DEFAULT_MODEL:-mrfusion-llama-qwen4/qwen4-35b-a3b-abliterated-q8_0}"
-if [ -z "${RATCHET_LLM_API_KEY:-}" ] && [ -r "$HOME/.config/opencode/bifrost-key" ]; then
-  RATCHET_LLM_API_KEY="$(cat "$HOME/.config/opencode/bifrost-key")"
+# Optional headless dev LLM seeding (passed into the DB via `ratchet llm`, never
+# as container environment variables or argv). Leave unset to use the Web UI
+# onboarding flow on first open.
+DEV_LLM_URL="${RATCHET_DEV_LLM_URL:-}"
+DEV_LLM_MODEL="${RATCHET_DEV_LLM_MODEL:-mrfusion-llama-qwen4/qwen4-35b-a3b-abliterated-q8_0}"
+DEV_LLM_KEY_FILE="${RATCHET_DEV_LLM_KEY_FILE:-}"
+if [ -z "$DEV_LLM_URL" ] && [ -r "$HOME/.config/opencode/bifrost-key" ]; then
+  DEV_LLM_URL="https://bifrost.mrfusion-nvidia.rymcg.tech/v1"
+  DEV_LLM_KEY_FILE="$HOME/.config/opencode/bifrost-key"
 fi
 
 mkdir -p "$DATA_DIR"
@@ -168,11 +172,60 @@ podman run -d --name ratchet \
   -e RATCHET_SANDBOX_IMAGE="$SANDBOX_IMAGE" \
   -e RATCHET_AUTH_MODE=dev \
   -e RATCHET_DEV_USER=dev@localhost \
-  -e RATCHET_LLM_BASE_URL="$LLM_BASE_URL" \
-  -e RATCHET_LLM_API_KEY="${RATCHET_LLM_API_KEY:-}" \
-  -e RATCHET_LLM_DEFAULT_MODEL="$LLM_MODEL" \
   "${TTS_ARGS[@]}" \
   "$IMAGE"
+
+# Seed the dev@localhost account's default LLM via `ratchet llm` if a dev
+# endpoint was provided (idempotent; recovers cleanly from partial seeds).
+if [ -n "$DEV_LLM_URL" ]; then
+  DEV_LLM_EP_NAME="Dev LLM"
+  DEV_LLM_KEY_OK=false
+  if [ -n "$DEV_LLM_KEY_FILE" ]; then
+    if [ -r "$DEV_LLM_KEY_FILE" ]; then
+      DEV_LLM_KEY_OK=true
+    else
+      echo "warning: DEV_LLM_KEY_FILE (${DEV_LLM_KEY_FILE}) is not readable; seeding endpoint without an API key" >&2
+    fi
+  fi
+
+  # Wait (bounded) for the ratchet container to initialize /data/ratchet.db.
+  SEED_READY=false
+  for _ in $(seq 1 30); do
+    if ! podman ps -q --filter name='^ratchet$' | grep -q .; then
+      echo "error: ratchet container exited before dev LLM seeding could run (check: podman logs ratchet)" >&2
+      exit 1
+    fi
+    if podman exec ratchet test -f /data/ratchet.db 2>/dev/null; then
+      SEED_READY=true
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$SEED_READY" != "true" ]; then
+    echo "error: timed out waiting for ratchet to initialize /data/ratchet.db before seeding dev LLM" >&2
+    exit 1
+  fi
+
+  LLM_LIST_JSON="$(podman exec ratchet /usr/local/bin/ratchet llm list --user dev@localhost --json 2>/dev/null || true)"
+  if ! printf '%s\n' "$LLM_LIST_JSON" | grep -Fq "\"name\": \"${DEV_LLM_EP_NAME}\""; then
+    if [ "$DEV_LLM_KEY_OK" = "true" ]; then
+      podman exec -i ratchet /usr/local/bin/ratchet llm add-endpoint \
+        --user dev@localhost --ensure-admin \
+        --name "$DEV_LLM_EP_NAME" --base-url "$DEV_LLM_URL" --api-key-stdin < "$DEV_LLM_KEY_FILE" >/dev/null
+    else
+      podman exec ratchet /usr/local/bin/ratchet llm add-endpoint \
+        --user dev@localhost --ensure-admin \
+        --name "$DEV_LLM_EP_NAME" --base-url "$DEV_LLM_URL" >/dev/null
+    fi
+    LLM_LIST_JSON="$(podman exec ratchet /usr/local/bin/ratchet llm list --user dev@localhost --json 2>/dev/null || true)"
+  fi
+  if ! printf '%s\n' "$LLM_LIST_JSON" | grep -Fq "\"model_id\": \"${DEV_LLM_MODEL}\""; then
+    podman exec ratchet /usr/local/bin/ratchet llm add-model \
+      --user dev@localhost --endpoint "$DEV_LLM_EP_NAME" \
+      --model-id "$DEV_LLM_MODEL" --set-default >/dev/null
+    echo "Seeded dev@localhost LLM model: ${DEV_LLM_MODEL} (${DEV_LLM_URL})"
+  fi
+fi
 
 echo "Ratchet running: https://localhost:${PORT} (dev auth as dev@localhost)"
 if [ -n "$TTS_URL" ]; then
