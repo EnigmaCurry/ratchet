@@ -32,7 +32,7 @@ Commands:
   service systemd               Print a hardened systemd service unit (--user for rootless)
   auth bootstrap|invite|users|sessions|revoke-all
                                 Manage FIDO2 setup tokens, invites, users, and login sessions
-  llm list|add-endpoint|add-model|set-default|test
+  llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke
                                 Manage per-user LLM endpoints, models, and account defaults
   matrix registration           Print the Matrix appservice registration file (contains secrets)
   ssh-login|ssh-config|ssh-proxy
@@ -474,9 +474,10 @@ type doctorCheck struct {
 }
 
 type doctorDeps struct {
-	Resolver   tlsutil.CNAMEResolver
-	HTTPClient *http.Client
-	FusePath   string
+	Resolver    tlsutil.CNAMEResolver
+	HTTPClient  *http.Client
+	FusePath    string
+	InContainer *bool
 }
 
 func runDoctor(args []string) int {
@@ -656,7 +657,11 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		fusePath = "/dev/fuse"
 	}
 	if _, err := os.Stat(fusePath); err != nil {
-		add("fuse", "WARN", fmt.Sprintf("%s unavailable (encrypted Pods require FUSE)", fusePath))
+		if doctorInContainerOrRemoteRuntime(cfg, deps.InContainer) {
+			add("fuse", "WARN", fmt.Sprintf("%s unavailable in this environment (expected inside a control-plane container or against a remote container host; encrypted Pods attach /dev/fuse on the container host via ratchet-crypt-* helpers)", fusePath))
+		} else {
+			add("fuse", "WARN", fmt.Sprintf("%s unavailable (encrypted Pods require FUSE on the container host)", fusePath))
+		}
 	} else {
 		add("fuse", "PASS", fmt.Sprintf("%s present", fusePath))
 	}
@@ -686,6 +691,20 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 
 	// 8. Matrix bridge (only when enabled)
 	return append(checks, matrixDoctorChecks(ctx, cfg, deps.HTTPClient)...)
+}
+
+func doctorInContainerOrRemoteRuntime(cfg config.Config, override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	h := strings.ToLower(strings.TrimSpace(cfg.DockerHost))
+	return strings.HasPrefix(h, "tcp://") || strings.HasPrefix(h, "ssh://") ||
+		strings.HasPrefix(h, "http://") || strings.HasPrefix(h, "https://")
 }
 
 func pingContainerRuntime(ctx context.Context, host string) error {

@@ -294,3 +294,50 @@ func TestFormatBootstrapSetupURL(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorFuseCheckMessage(t *testing.T) {
+	dir := t.TempDir()
+	noFuse := filepath.Join(dir, "no-fuse")
+	findFuse := func(checks []doctorCheck) doctorCheck {
+		for _, c := range checks {
+			if c.Name == "fuse" {
+				return c
+			}
+		}
+		t.Fatalf("missing fuse check in %+v", checks)
+		return doctorCheck{}
+	}
+
+	falseVal := false
+	standalone := config.Config{
+		DataDir:    dir,
+		DBPath:     filepath.Join(dir, "ratchet.db"),
+		AuthMode:   "dev",
+		DevUser:    "dev@localhost",
+		TLSMode:    "selfsigned",
+		DockerHost: "unix:///var/run/docker.sock",
+	}
+	gotLocal := findFuse(runDoctorChecks(context.Background(), standalone, doctorDeps{
+		FusePath:    noFuse,
+		InContainer: &falseVal,
+	}))
+	if gotLocal.Status != "WARN" || !strings.Contains(gotLocal.Detail, "require FUSE on the container host") {
+		t.Fatalf("unexpected standalone fuse check: %+v", gotLocal)
+	}
+
+	// Control-plane container talking to socket proxy: still WARN, with accurate container note.
+	containerized := standalone
+	containerized.DockerHost = "tcp://docker-socket-proxy:2375"
+	gotContainer := findFuse(runDoctorChecks(context.Background(), containerized, doctorDeps{
+		FusePath: noFuse,
+	}))
+	if gotContainer.Status != "WARN" || !strings.Contains(gotContainer.Detail, "expected inside a control-plane container") || !strings.Contains(gotContainer.Detail, "ratchet-crypt-*") {
+		t.Fatalf("unexpected container fuse check: %+v", gotContainer)
+	}
+
+	var usage bytes.Buffer
+	printUsage(&usage)
+	if !strings.Contains(usage.String(), "grant|grants|revoke") {
+		t.Fatalf("printUsage missing llm grant subcommands:\n%s", usage.String())
+	}
+}
