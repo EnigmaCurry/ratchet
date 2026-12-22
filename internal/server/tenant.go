@@ -393,8 +393,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Disabled != nil {
-		// Disabling/re-enabling a grantor can affect grantees' llm_ready state too.
-		s.publishAccountLLMUpdated("")
+		// Disabling/re-enabling a grantor affects the user and their live grantees.
+		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForGrantor(r.Context(), updated.ID)
+		s.publishAccountLLMUpdated(append([]string{updated.ID}, grantees...)...)
 	} else if req.AllowPrivateLLMEndpoints != nil || req.Role != nil {
 		s.publishAccountLLMUpdated(updated.ID)
 	}

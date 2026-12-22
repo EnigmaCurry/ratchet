@@ -1748,6 +1748,18 @@ func (s *fakeStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID s
 	return nil, nil
 }
 
+func (s *fakeStore) ListLLMGranteeUserIDsForModel(ctx context.Context, modelRowID string) ([]string, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListLLMGranteeUserIDsForEndpoint(ctx context.Context, endpointID string) ([]string, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListLLMGranteeUserIDsForGrantor(ctx context.Context, grantorUserID string) ([]string, error) {
+	return nil, nil
+}
+
 func (s *fakeStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

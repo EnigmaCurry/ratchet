@@ -100,19 +100,29 @@ func (s *Server) consumeDraftModelTest(userID, baseURL, modelID string) (llm.Mod
 	return entry.result, true
 }
 
-// publishAccountLLMUpdated notifies connected tabs/devices via SSE to refresh
-// their /api/me and Account LLM state. Pass userID for user-local mutations, or
-// "" when a change may affect grantees across accounts (empty payload leaks no
-// details — clients merely re-fetch their own /api/me).
-func (s *Server) publishAccountLLMUpdated(userID string) {
-	if s.deps.Hub == nil {
+// publishAccountLLMUpdated notifies the given user's connected tabs/devices via
+// SSE to refresh their /api/me and Account LLM state. Empty userIDs are ignored
+// so events are never broadcast globally across unrelated accounts.
+func (s *Server) publishAccountLLMUpdated(userIDs ...string) {
+	if s.deps.Hub == nil || len(userIDs) == 0 {
 		return
 	}
-	s.deps.Hub.Publish(model.SSEEvent{
-		Type:    "account_llm_updated",
-		UserID:  strings.TrimSpace(userID),
-		Payload: map[string]any{},
-	})
+	seen := make(map[string]struct{}, len(userIDs))
+	for _, raw := range userIDs {
+		uid := strings.TrimSpace(raw)
+		if uid == "" {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		s.deps.Hub.Publish(model.SSEEvent{
+			Type:    "account_llm_updated",
+			UserID:  uid,
+			Payload: map[string]any{},
+		})
+	}
 }
 
 var errLLMRequestInvalid = errors.New("invalid LLM request")
@@ -767,9 +777,10 @@ func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 	if s.deps.LLMRouter != nil {
 		s.deps.LLMRouter.InvalidateEndpoint(updated.ID)
 	}
-	// Endpoint enable/disable can affect grantees as well as the owner.
+	// Endpoint enable/disable affects the owner and any live grantees of its models.
 	if updated.Enabled != existing.Enabled {
-		s.publishAccountLLMUpdated("")
+		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForEndpoint(r.Context(), updated.ID)
+		s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	} else {
 		s.publishAccountLLMUpdated(u.ID)
 	}
@@ -783,6 +794,8 @@ func (s *Server) handleDeleteLLMEndpoint(w http.ResponseWriter, r *http.Request)
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	resetBots := r.URL.Query().Get("reset_bots") == "1" || strings.EqualFold(r.URL.Query().Get("reset_bots"), "true")
+	// Snapshot live grantees before deletion cascades user_llm_grants.
+	grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForEndpoint(r.Context(), id)
 	if err := s.deps.Store.DeleteLLMEndpoint(r.Context(), u.ID, id, resetBots); err != nil {
 		if errors.Is(err, model.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
@@ -794,7 +807,7 @@ func (s *Server) handleDeleteLLMEndpoint(w http.ResponseWriter, r *http.Request)
 	if s.deps.LLMRouter != nil {
 		s.deps.LLMRouter.InvalidateEndpoint(id)
 	}
-	s.publishAccountLLMUpdated("")
+	s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1241,7 +1254,8 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if updated.Enabled != existing.Enabled {
-		s.publishAccountLLMUpdated("")
+		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), updated.ID)
+		s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	} else {
 		s.publishAccountLLMUpdated(u.ID)
 	}
@@ -1255,6 +1269,8 @@ func (s *Server) handleDeleteLLMModel(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	resetBots := r.URL.Query().Get("reset_bots") == "1" || strings.EqualFold(r.URL.Query().Get("reset_bots"), "true")
+	// Snapshot live grantees before deletion cascades user_llm_grants.
+	grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), id)
 	if err := s.deps.Store.DeleteLLMModel(r.Context(), u.ID, id, resetBots); err != nil {
 		if errors.Is(err, model.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
@@ -1263,7 +1279,7 @@ func (s *Server) handleDeleteLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.publishAccountLLMUpdated("")
+	s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

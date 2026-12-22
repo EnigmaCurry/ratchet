@@ -148,9 +148,20 @@ func TestLLMEndpointsModelsCRUDCascadeAndIsolation(t *testing.T) {
 	if err := st.SetUserDefaultLLMModel(ctx, alice.ID, m1.ID); err != nil {
 		t.Fatalf("SetUserDefaultLLMModel: %v", err)
 	}
+	if err := st.SetUserDefaultVisionLLMModel(ctx, alice.ID, m2.ID); err != nil {
+		t.Fatalf("SetUserDefaultVisionLLMModel: %v", err)
+	}
+	// UpsertUserSettings (without LLM default fields) must never wipe LLM defaults.
+	if err := st.UpsertUserSettings(ctx, model.UserSettings{
+		User:          alice.ID,
+		ImageModel:    "gpt-image-1",
+		PushPrefsJSON: `{"enabled":true}`,
+	}); err != nil {
+		t.Fatalf("UpsertUserSettings after setting LLM defaults: %v", err)
+	}
 	us, err := st.GetUserSettings(ctx, alice.ID)
-	if err != nil || us == nil || us.DefaultLLMModelID != m1.ID || us.ImageModel != "gpt-image-1" {
-		t.Fatalf("unexpected user_settings after SetUserDefaultLLMModel: %+v, err=%v", us, err)
+	if err != nil || us == nil || us.DefaultLLMModelID != m1.ID || us.DefaultVisionLLMModelID != m2.ID || us.ImageModel != "gpt-image-1" || us.PushPrefsJSON != `{"enabled":true}` {
+		t.Fatalf("unexpected user_settings after SetUserDefaultLLMModel + UpsertUserSettings: %+v, err=%v", us, err)
 	}
 
 	// Create a pod and bots referencing m1 & m2.

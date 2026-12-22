@@ -640,6 +640,76 @@ func (s *SQLiteStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) scanDistinctUserIDs(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		if uid = strings.TrimSpace(uid); uid != "" {
+			out = append(out, uid)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListLLMGranteeUserIDsForModel returns active (non-disabled) users holding a
+// live grant on modelRowID from its current owner.
+func (s *SQLiteStore) ListLLMGranteeUserIDsForModel(ctx context.Context, modelRowID string) ([]string, error) {
+	modelRowID = strings.TrimSpace(modelRowID)
+	if modelRowID == "" {
+		return nil, nil
+	}
+	return s.scanDistinctUserIDs(ctx,
+		`SELECT DISTINCT g.grantee_user_id
+		 FROM user_llm_grants g
+		 JOIN llm_models m ON m.id = g.llm_model_id
+		 JOIN users u ON u.id = g.grantee_user_id
+		 WHERE g.llm_model_id = ? AND m.owner_user_id = g.grantor_user_id AND u.disabled = 0`,
+		modelRowID,
+	)
+}
+
+// ListLLMGranteeUserIDsForEndpoint returns active (non-disabled) users holding
+// a live grant on any model belonging to endpointID from its current owner.
+func (s *SQLiteStore) ListLLMGranteeUserIDsForEndpoint(ctx context.Context, endpointID string) ([]string, error) {
+	endpointID = strings.TrimSpace(endpointID)
+	if endpointID == "" {
+		return nil, nil
+	}
+	return s.scanDistinctUserIDs(ctx,
+		`SELECT DISTINCT g.grantee_user_id
+		 FROM user_llm_grants g
+		 JOIN llm_models m ON m.id = g.llm_model_id
+		 JOIN users u ON u.id = g.grantee_user_id
+		 WHERE m.endpoint_id = ? AND m.owner_user_id = g.grantor_user_id AND u.disabled = 0`,
+		endpointID,
+	)
+}
+
+// ListLLMGranteeUserIDsForGrantor returns active (non-disabled) users holding
+// a live grant on any model owned by grantorUserID.
+func (s *SQLiteStore) ListLLMGranteeUserIDsForGrantor(ctx context.Context, grantorUserID string) ([]string, error) {
+	grantorUserID = strings.TrimSpace(grantorUserID)
+	if grantorUserID == "" {
+		return nil, nil
+	}
+	return s.scanDistinctUserIDs(ctx,
+		`SELECT DISTINCT g.grantee_user_id
+		 FROM user_llm_grants g
+		 JOIN llm_models m ON m.id = g.llm_model_id
+		 JOIN users u ON u.id = g.grantee_user_id
+		 WHERE g.grantor_user_id = ? AND m.owner_user_id = g.grantor_user_id AND u.disabled = 0`,
+		grantorUserID,
+	)
+}
+
 // ListAccessibleLLMModels is the single authorization seam returning every LLM
 // model (with its parent endpoint) that userID may use: both user-owned models
 // and models granted via user_llm_grants (where the grantor owns the model).

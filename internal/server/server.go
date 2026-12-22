@@ -615,6 +615,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	if existing != nil {
 		settings.ImageAPIKey = existing.ImageAPIKey
 		settings.TTSPronunciationsJSON = existing.TTSPronunciationsJSON
+		settings.PushPrefsJSON = existing.PushPrefsJSON
 	}
 	switch {
 	case req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == ""):

@@ -34,7 +34,12 @@ func (s *SQLiteStore) GetUserSettings(ctx context.Context, user string) (*model.
 	return &us, nil
 }
 
-// UpsertUserSettings inserts or replaces a user's image-generation settings row.
+// UpsertUserSettings inserts or updates a user's general account settings
+// (image generation, TTS pronunciations, and push notification preferences).
+// It intentionally never writes default_llm_model_id or
+// default_vision_llm_model_id — those columns are owned exclusively by
+// SetUserDefaultLLMModel and SetUserDefaultVisionLLMModel so saving general
+// preferences can never wipe LLM defaults.
 func (s *SQLiteStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
 	if settings.User == "" {
 		return fmt.Errorf("store: user must not be empty")
@@ -43,18 +48,16 @@ func (s *SQLiteStore) UpsertUserSettings(ctx context.Context, settings model.Use
 		settings.UpdatedAt = nowUTC()
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO user_settings (`+userSettingsColumns+`)
-		 VALUES (?,?,?,?,?,?,?,?,?)
+		`INSERT INTO user_settings (user, image_base_url, image_api_key, image_model, tts_pronunciations_json, push_prefs_json, updated_at)
+		 VALUES (?,?,?,?,?,?,?)
 		 ON CONFLICT(user) DO UPDATE SET
 		   image_base_url = excluded.image_base_url,
 		   image_api_key = excluded.image_api_key,
 		   image_model   = excluded.image_model,
 		   tts_pronunciations_json = excluded.tts_pronunciations_json,
 		   push_prefs_json = excluded.push_prefs_json,
-		   default_llm_model_id = excluded.default_llm_model_id,
-		   default_vision_llm_model_id = excluded.default_vision_llm_model_id,
 		   updated_at    = excluded.updated_at`,
-		settings.User, settings.ImageBaseURL, settings.ImageAPIKey, settings.ImageModel, settings.TTSPronunciationsJSON, settings.PushPrefsJSON, settings.DefaultLLMModelID, settings.DefaultVisionLLMModelID, toNanos(settings.UpdatedAt),
+		settings.User, settings.ImageBaseURL, settings.ImageAPIKey, settings.ImageModel, settings.TTSPronunciationsJSON, settings.PushPrefsJSON, toNanos(settings.UpdatedAt),
 	)
 	return err
 }

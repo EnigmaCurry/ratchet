@@ -280,6 +280,7 @@ func (s *Server) handleUpdateAccountTTSPronunciations(w http.ResponseWriter, r *
 		settings.ImageBaseURL = existing.ImageBaseURL
 		settings.ImageAPIKey = existing.ImageAPIKey
 		settings.ImageModel = existing.ImageModel
+		settings.PushPrefsJSON = existing.PushPrefsJSON
 	}
 	if req.ResetDefaults {
 		settings.TTSPronunciationsJSON = ""

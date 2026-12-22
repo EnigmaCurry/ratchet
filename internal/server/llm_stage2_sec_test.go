@@ -482,3 +482,246 @@ func TestStage2SecRegression_AtomicModelCapViaHTTP(t *testing.T) {
 		t.Fatalf("atomic model cap failed: len=%d okCount=%d", len(models), okCount.Load())
 	}
 }
+
+// TestStage2R2Regression_UserSettingsPreserveLLMDefaultsAndViceVersa verifies:
+//   - Saving notifications, image settings, or TTS pronunciations never wipes
+//     default_llm_model_id or default_vision_llm_model_id (llm_ready stays true),
+//     nor wipes each other's settings (e.g. push_prefs_json).
+//   - Saving/clearing LLM defaults never wipes notification, image, or TTS settings.
+func TestStage2R2Regression_UserSettingsPreserveLLMDefaultsAndViceVersa(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _ := newLLMTestServer(t, nil)
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-settings", Username: "usettings", Role: model.UserRoleAdmin})
+
+	ep, err := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: admin.ID, Name: "Local", BaseURL: "http://127.0.0.1:8080/v1", Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateLLMEndpoint: %v", err)
+	}
+	chatM, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "chat-m", DisplayName: "Chat M", Enabled: true,
+	})
+	visM, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "vis-m", DisplayName: "Vis M", SupportsVision: true, Enabled: true,
+	})
+
+	// 1. Set both LLM chat and vision defaults.
+	if rec := doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/llm/default", map[string]any{
+		"llm_model_id":        chatM.ID,
+		"vision_llm_model_id": visM.ID,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("set LLM defaults: %d %s", rec.Code, rec.Body.String())
+	}
+
+	assertLLMDefaultsIntact := func(step string) {
+		t.Helper()
+		rec := doAsUser(t, srv, admin.ID, http.MethodGet, "/api/me", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: GET /api/me %d %s", step, rec.Code, rec.Body.String())
+		}
+		var me model.MeResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &me)
+		if !me.LLMReady || me.DefaultLLMModelID != chatM.ID || me.DefaultVisionLLMModelID != visM.ID {
+			t.Fatalf("%s wiped LLM defaults: ready=%v chat=%q vision=%q (want true, %q, %q)",
+				step, me.LLMReady, me.DefaultLLMModelID, me.DefaultVisionLLMModelID, chatM.ID, visM.ID)
+		}
+	}
+	assertLLMDefaultsIntact("initial")
+
+	// 2. Save notification preferences -> LLM defaults survive.
+	if rec := doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/notifications", map[string]any{
+		"enabled":               true,
+		"replies_mode":          model.PushRepliesAsyncOnly,
+		"always_push_alerts":    true,
+		"redact_encrypted_pods": false,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/account/notifications: %d %s", rec.Code, rec.Body.String())
+	}
+	assertLLMDefaultsIntact("after notifications update")
+
+	// 3. Save image settings -> LLM defaults AND push prefs survive.
+	if rec := doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/image-settings", map[string]any{
+		"image_base_url": "https://images.example.com/v1",
+		"image_model":    "gpt-image-1",
+		"image_api_key":  "sk-img-keep-me",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/account/image-settings: %d %s", rec.Code, rec.Body.String())
+	}
+	assertLLMDefaultsIntact("after image-settings update")
+
+	// 4. Save TTS pronunciations -> LLM defaults, image settings, AND push prefs survive.
+	if rec := doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/tts-pronunciations", map[string]any{
+		"rules": []map[string]string{{"term": "kubectl", "spoken": "kube control"}},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/account/tts-pronunciations: %d %s", rec.Code, rec.Body.String())
+	}
+	assertLLMDefaultsIntact("after tts-pronunciations update")
+
+	usBefore, err := st.GetUserSettings(ctx, admin.ID)
+	if err != nil || usBefore == nil {
+		t.Fatalf("GetUserSettings: %v %+v", err, usBefore)
+	}
+	if usBefore.ImageBaseURL != "https://images.example.com/v1" || usBefore.ImageAPIKey != "sk-img-keep-me" || usBefore.ImageModel != "gpt-image-1" {
+		t.Fatalf("image settings lost after TTS update: %+v", usBefore)
+	}
+	if !strings.Contains(usBefore.TTSPronunciationsJSON, "kube control") {
+		t.Fatalf("TTS pronunciations not saved: %+v", usBefore)
+	}
+	if !strings.Contains(usBefore.PushPrefsJSON, `"replies_mode":"async_only"`) || !strings.Contains(usBefore.PushPrefsJSON, `"redact_encrypted_pods":false`) {
+		t.Fatalf("push_prefs_json wiped by image/TTS update: %q", usBefore.PushPrefsJSON)
+	}
+
+	// 5. Reverse direction: update LLM defaults (clear vision, re-set both) ->
+	//    notification, image, and TTS settings all survive untouched.
+	if rec := doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/llm/default", map[string]any{
+		"vision_llm_model_id": "",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("clear vision default: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/llm/default", map[string]any{
+		"llm_model_id":        chatM.ID,
+		"vision_llm_model_id": visM.ID,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("re-set LLM defaults: %d %s", rec.Code, rec.Body.String())
+	}
+	usAfter, err := st.GetUserSettings(ctx, admin.ID)
+	if err != nil || usAfter == nil {
+		t.Fatalf("GetUserSettings after reverse: %v", err)
+	}
+	if usAfter.ImageBaseURL != usBefore.ImageBaseURL ||
+		usAfter.ImageAPIKey != usBefore.ImageAPIKey ||
+		usAfter.ImageModel != usBefore.ImageModel ||
+		usAfter.TTSPronunciationsJSON != usBefore.TTSPronunciationsJSON ||
+		usAfter.PushPrefsJSON != usBefore.PushPrefsJSON ||
+		usAfter.DefaultLLMModelID != chatM.ID ||
+		usAfter.DefaultVisionLLMModelID != visM.ID {
+		t.Fatalf("LLM default update clobbered other user_settings columns:\nbefore=%+v\nafter =%+v", usBefore, usAfter)
+	}
+}
+
+// TestStage2R2Regression_AccountLLMUpdatedSSEScopedToOwnerAndLiveGrantees verifies
+// that account_llm_updated SSE events are strictly scoped to the owner and users
+// holding a live grant on the affected model/endpoint (and the affected user + their
+// grantees on admin disable/enable) — never broadcast to unrelated users.
+func TestStage2R2Regression_AccountLLMUpdatedSSEScopedToOwnerAndLiveGrantees(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(dir, "auth", "secrets.key"))
+	hub := actor.NewEventHub()
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Test-User", DataDir: dir, SecretsKeyFile: filepath.Join(dir, "auth", "secrets.key")}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Hub:             hub,
+		Secrets:         sealer,
+		LLM:             router,
+		LLMRouter:       router,
+		AuthMiddleware:  auth.Middleware("X-Test-User", ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	superAdmin, _ := st.CreateUser(ctx, model.User{ID: "u-super", Username: "super", Role: model.UserRoleAdmin})
+	owner, _ := st.CreateUser(ctx, model.User{ID: "u-owner", Username: "owner", Role: model.UserRoleAdmin})
+	grantee, _ := st.CreateUser(ctx, model.User{ID: "u-grantee", Username: "grantee", Role: model.UserRoleUser})
+	bystander, _ := st.CreateUser(ctx, model.User{ID: "u-bystander", Username: "bystander", Role: model.UserRoleUser})
+
+	_, ownerCh, unsubOwner := hub.SubscribeClientWithRole(owner.ID, true)
+	defer unsubOwner()
+	_, granteeCh, unsubGrantee := hub.SubscribeClientWithRole(grantee.ID, false)
+	defer unsubGrantee()
+	_, bystanderCh, unsubBystander := hub.SubscribeClientWithRole(bystander.ID, false)
+	defer unsubBystander()
+
+	drainCount := func(ch <-chan model.SSEEvent) int {
+		n := 0
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Type == "account_llm_updated" {
+					n++
+				}
+			default:
+				return n
+			}
+		}
+	}
+
+	// Case A: Private endpoint/model with ZERO grants -> disable & delete notify ONLY owner.
+	epPriv, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: owner.ID, Name: "Private EP", BaseURL: "http://127.0.0.1:8080/v1", Enabled: true,
+	})
+	mPriv, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epPriv.ID, OwnerUserID: owner.ID, ModelID: "priv-m", Enabled: true,
+	})
+	if rec := doAsUser(t, srv, owner.ID, http.MethodPut, "/api/account/llm/models/"+mPriv.ID, map[string]any{"enabled": false}); rec.Code != http.StatusOK {
+		t.Fatalf("disable mPriv: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, owner.ID, http.MethodDelete, "/api/account/llm/models/"+mPriv.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete mPriv: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, owner.ID, http.MethodPut, "/api/account/llm/endpoints/"+epPriv.ID, map[string]any{"enabled": false}); rec.Code != http.StatusOK {
+		t.Fatalf("disable epPriv: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, owner.ID, http.MethodDelete, "/api/account/llm/endpoints/"+epPriv.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete epPriv: %d %s", rec.Code, rec.Body.String())
+	}
+	if o, g, b := drainCount(ownerCh), drainCount(granteeCh), drainCount(bystanderCh); o != 4 || g != 0 || b != 0 {
+		t.Fatalf("Case A (ungranted mutations): got owner=%d grantee=%d bystander=%d, want 4/0/0", o, g, b)
+	}
+
+	// Case B: Granted endpoint/model -> toggle & delete notify owner + grantee ONLY, never bystander.
+	epShared, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: owner.ID, Name: "Shared EP", BaseURL: "http://127.0.0.1:8081/v1", Enabled: true,
+	})
+	mShared1, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epShared.ID, OwnerUserID: owner.ID, ModelID: "shared-1", Enabled: true,
+	})
+	mShared2, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: epShared.ID, OwnerUserID: owner.ID, ModelID: "shared-2", Enabled: true,
+	})
+	_, _ = st.GrantLLMModel(ctx, grantee.ID, owner.ID, mShared1.ID)
+	_, _ = st.GrantLLMModel(ctx, grantee.ID, owner.ID, mShared2.ID)
+
+	if rec := doAsUser(t, srv, owner.ID, http.MethodPut, "/api/account/llm/models/"+mShared1.ID, map[string]any{"enabled": false}); rec.Code != http.StatusOK {
+		t.Fatalf("disable mShared1: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, owner.ID, http.MethodDelete, "/api/account/llm/models/"+mShared1.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete mShared1: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, owner.ID, http.MethodPut, "/api/account/llm/endpoints/"+epShared.ID, map[string]any{"enabled": false}); rec.Code != http.StatusOK {
+		t.Fatalf("disable epShared: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, owner.ID, http.MethodPut, "/api/account/llm/endpoints/"+epShared.ID, map[string]any{"enabled": true}); rec.Code != http.StatusOK {
+		t.Fatalf("re-enable epShared: %d %s", rec.Code, rec.Body.String())
+	}
+	if o, g, b := drainCount(ownerCh), drainCount(granteeCh), drainCount(bystanderCh); o != 4 || g != 4 || b != 0 {
+		t.Fatalf("Case B (granted mutations): got owner=%d grantee=%d bystander=%d, want 4/4/0", o, g, b)
+	}
+
+	// Case C: Disabling/re-enabling grantor notifies grantor + live grantees ONLY, never bystander.
+	if rec := doAsUser(t, srv, superAdmin.ID, http.MethodPut, "/api/admin/users/"+owner.ID, map[string]any{"disabled": true}); rec.Code != http.StatusOK {
+		t.Fatalf("disable owner: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAsUser(t, srv, superAdmin.ID, http.MethodPut, "/api/admin/users/"+owner.ID, map[string]any{"disabled": false}); rec.Code != http.StatusOK {
+		t.Fatalf("re-enable owner: %d %s", rec.Code, rec.Body.String())
+	}
+	if o, g, b := drainCount(ownerCh), drainCount(granteeCh), drainCount(bystanderCh); o != 2 || g != 2 || b != 0 {
+		t.Fatalf("Case C (grantor disable/enable): got owner=%d grantee=%d bystander=%d, want 2/2/0", o, g, b)
+	}
+
+	// Deleting the shared endpoint notifies owner + live grantee ONLY, never bystander.
+	if rec := doAsUser(t, srv, owner.ID, http.MethodDelete, "/api/account/llm/endpoints/"+epShared.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete epShared: %d %s", rec.Code, rec.Body.String())
+	}
+	if o, g, b := drainCount(ownerCh), drainCount(granteeCh), drainCount(bystanderCh); o != 1 || g != 1 || b != 0 {
+		t.Fatalf("Case D (delete shared endpoint): got owner=%d grantee=%d bystander=%d, want 1/1/0", o, g, b)
+	}
+}
