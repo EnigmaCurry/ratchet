@@ -26,6 +26,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/push"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -161,13 +162,9 @@ func main() {
 		_ = sb.RuntimeInfo(probeCtx)
 	}()
 
-	llmClient := llm.NewClient(
-		cfg.LLMBaseURL,
-		cfg.LLMAPIKey,
-		cfg.LLMDefaultModel,
-		cfg.LLMMaxConcurrent,
-		cfg.LLMMaxTokens,
-	)
+	sealer := secrets.NewFileSealer(cfg.SecretsKeyFile)
+	llmRouter := llm.NewRouter(st, sealer, cfg)
+	defer llmRouter.Close()
 
 	searcher := web.NewSearcher(cfg.SearXNGURL, cfg.SearXNGAuthHeader, nil)
 	fetcher := web.NewFetcher(cfg.AllowPrivateFetch)
@@ -177,7 +174,7 @@ func main() {
 		p, err := st.GetPod(ctx, podID)
 		return p.Encrypted, err
 	}, vt)
-	compactor := compaction.NewCompactor(st, llmClient, cfg.CompactHighPct, cfg.CompactLowPct, cfg.DefaultContextTokens)
+	compactor := compaction.NewCompactor(st, llmRouter, cfg.CompactHighPct, cfg.CompactLowPct, cfg.DefaultContextTokens)
 	hub := actor.NewEventHub()
 	hub.SetPodAccessChecker(func(userID, podID string) bool {
 		ok, cerr := st.CheckPodAccess(context.Background(), userID, podID, model.PodRoleViewer)
@@ -275,7 +272,7 @@ func main() {
 		Cfg:       cfg,
 		Store:     st,
 		Sandbox:   sb,
-		LLM:       llmClient,
+		LLM:       llmRouter,
 		Searcher:  searcher,
 		Fetcher:   fetcher,
 		Skills:    skillMgr,
@@ -322,7 +319,9 @@ func main() {
 		Logs:            logBuf,
 		Actor:           engine,
 		Vault:           vt,
-		LLM:             llmClient,
+		Secrets:         sealer,
+		LLM:             llmRouter,
+		LLMRouter:       llmRouter,
 		Transcriber:     transcriber,
 		TTS:             synthesizer,
 		ImageGen:        imageGen,

@@ -221,10 +221,15 @@ func (e *Engine) summarizeForFallbackSpeech(ctx context.Context, pod model.Pod, 
 	if runes := []rune(excerpt); len(runes) > 4000 {
 		excerpt = string(runes[:2800]) + "\n…\n" + string(runes[len(runes)-1000:])
 	}
+	target, rerr := e.resolveBotModel(ctx, pod, bot, "chat")
+	if rerr != nil {
+		return cleanVoiceTextFor(style, content)
+	}
 	req := model.ChatRequest{
 		Priority:        model.PriorityUI,
 		UserID:          podOwnerID(pod),
-		Model:           e.modelFor(bot),
+		Model:           target.ModelID,
+		Target:          target,
 		MaxTokens:       1024,
 		ReasoningEffort: "low",
 		Messages: []model.ChatMessage{

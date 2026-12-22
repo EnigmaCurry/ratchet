@@ -482,7 +482,8 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	style := voicestyle.Resolve(bot.TTSStyle, bot.TTSStylePrompt)
+	effBot := s.effectiveBotForRequest(r.Context(), bot)
+	style := voicestyle.Resolve(effBot.TTSStyle, effBot.TTSStylePrompt)
 	if style.Renderer == voicestyle.RendererTTS && (s.deps.TTS == nil || !s.deps.TTS.Enabled()) {
 		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL or RATCHET_CARAMEL_BASE_URL)")
 		return
@@ -519,7 +520,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	if style.ReadAloud {
 		chunks = voicestyle.ReadAloudChunks(thinkBlockRe.ReplaceAllString(msg.Content, " "))
 	} else {
-		summary, err := s.summarizeMessageForSpeech(r.Context(), pod, bot, style, msg)
+		summary, err := s.summarizeMessageForSpeech(r.Context(), pod, effBot, style, msg)
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
@@ -539,7 +540,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 
 	voice := strings.TrimSpace(req.Voice)
 	if voice == "" || tone.IsToneVoice(voice) {
-		voice = strings.TrimSpace(bot.TTSVoice)
+		voice = strings.TrimSpace(effBot.TTSVoice)
 	}
 	if voice == "" || strings.EqualFold(voice, "default") {
 		voice = s.deps.TTS.DefaultVoice()
@@ -615,21 +616,38 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 	if s.deps.LLM != nil {
 		condensed := condenseForSpeechPrompt(msg.Content)
 		llmCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		resp, lerr := s.deps.LLM.CompleteStream(llmCtx, model.ChatRequest{
-			Priority:        model.PriorityUI,
-			Model:           bot.Model,
-			ReasoningEffort: "low",
-			MaxTokens:       1024,
-			Tools:           nil,
-			Messages: []model.ChatMessage{
-				{Role: "system", Content: style.SummarizerSystemPrompt()},
-				{Role: "user", Content: "Assistant reply to summarize aloud:\n\n" + condensed},
-			},
-		}, func(model.StreamDelta) {})
-		cancel()
-		if lerr == nil {
-			summary = cleanSpokenSummaryLimits(resp.Content, style.MaxSentences, style.MaxRunes)
+		effBot := s.effectiveBotForRequest(llmCtx, bot)
+		target, rerr := s.resolveBotModel(llmCtx, pod, effBot, "chat")
+		if rerr == nil {
+			ownerID := strings.TrimSpace(pod.OwnerUserID)
+			if ownerID == "" {
+				ownerID = strings.TrimSpace(pod.CreatedBy)
+			}
+			if ownerID == "" && s.deps.UserFromContext != nil {
+				ownerID = strings.TrimSpace(s.deps.UserFromContext(ctx))
+			}
+			reqModel := effBot.Model
+			if target != nil && target.ModelID != "" {
+				reqModel = target.ModelID
+			}
+			resp, lerr := s.deps.LLM.CompleteStream(llmCtx, model.ChatRequest{
+				Priority:        model.PriorityUI,
+				UserID:          ownerID,
+				Model:           reqModel,
+				Target:          target,
+				ReasoningEffort: "low",
+				MaxTokens:       1024,
+				Tools:           nil,
+				Messages: []model.ChatMessage{
+					{Role: "system", Content: style.SummarizerSystemPrompt()},
+					{Role: "user", Content: "Assistant reply to summarize aloud:\n\n" + condensed},
+				},
+			}, func(model.StreamDelta) {})
+			if lerr == nil {
+				summary = cleanSpokenSummaryLimits(resp.Content, style.MaxSentences, style.MaxRunes)
+			}
 		}
+		cancel()
 	}
 
 	if summary == "" {

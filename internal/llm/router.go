@@ -1,0 +1,423 @@
+package llm
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
+)
+
+// Router resolves per-user / per-bot LLM endpoints and models and dispatches
+// completions through per-endpoint Priority + SFQ scheduler pools.
+// In Stage 1, accounts without a configured default model fall through to the
+// legacy environment-configured fallback client.
+type Router struct {
+	store    model.Store
+	sealer   *secrets.Sealer
+	cfg      config.Config
+	fallback *Client
+
+	mu     sync.Mutex
+	closed bool
+	pools  map[string]*endpointPool
+}
+
+type endpointPool struct {
+	client     *Client
+	configHash string
+}
+
+// NewRouter constructs an llm.Router backed by st and sealer, with a Stage 1
+// env-configured fallback pool built from cfg.
+func NewRouter(st model.Store, sealer *secrets.Sealer, cfg config.Config) *Router {
+	defaultMaxTokens := cfg.LLMMaxTokens
+	if defaultMaxTokens <= 0 {
+		defaultMaxTokens = 16384
+	}
+	fallback := NewClient(
+		cfg.LLMBaseURL,
+		cfg.LLMAPIKey,
+		cfg.LLMDefaultModel,
+		cfg.LLMMaxConcurrent,
+		defaultMaxTokens,
+	)
+	return &Router{
+		store:    st,
+		sealer:   sealer,
+		cfg:      cfg,
+		fallback: fallback,
+		pools:    map[string]*endpointPool{},
+	}
+}
+
+var (
+	_ model.LLMClient   = (*Router)(nil)
+	_ model.LLMResolver = (*Router)(nil)
+)
+
+// Close shuts down the fallback pool and every per-endpoint scheduler pool.
+func (r *Router) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	pools := make([]*endpointPool, 0, len(r.pools))
+	for _, p := range r.pools {
+		pools = append(pools, p)
+	}
+	r.pools = map[string]*endpointPool{}
+	r.mu.Unlock()
+
+	if r.fallback != nil {
+		r.fallback.Close()
+	}
+	for _, p := range pools {
+		p.client.Close()
+	}
+}
+
+// InvalidateEndpoint closes and evicts the cached scheduler pool for
+// endpointID (called after an endpoint is updated, disabled, or deleted).
+func (r *Router) InvalidateEndpoint(endpointID string) {
+	if r == nil || strings.TrimSpace(endpointID) == "" {
+		return
+	}
+	r.mu.Lock()
+	p, ok := r.pools[endpointID]
+	if ok {
+		delete(r.pools, endpointID)
+	}
+	r.mu.Unlock()
+	if ok && p != nil {
+		p.client.Close()
+	}
+}
+
+// CompleteStream dispatches req to the per-endpoint SFQ scheduler pool for
+// req.Target, or to the Stage 1 env fallback pool when req.Target is nil or
+// marked IsEnvFallback.
+func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	if req.Target == nil || req.Target.IsEnvFallback {
+		return r.fallback.CompleteStream(ctx, req, onDelta)
+	}
+	target := req.Target
+	if target.APIType != "" && target.APIType != model.LLMAPITypeOpenAIChat {
+		return model.ChatResponse{}, fmt.Errorf("llm: unsupported endpoint api_type %q", target.APIType)
+	}
+	policy := URLPolicy{AllowPrivate: target.AllowPrivateURLs}
+	if _, err := ValidateEndpointURL(ctx, target.BaseURL, policy); err != nil {
+		return model.ChatResponse{}, err
+	}
+	pool, err := r.poolForTarget(target)
+	if err != nil {
+		return model.ChatResponse{}, err
+	}
+	if req.Model == "" {
+		req.Model = target.ModelID
+	}
+	if req.MaxTokens <= 0 && target.MaxTokens > 0 {
+		req.MaxTokens = target.MaxTokens
+	}
+	if req.ReasoningEffort == "" && target.DefaultReasoningEffort != "" {
+		req.ReasoningEffort = target.DefaultReasoningEffort
+	}
+	return pool.CompleteStream(ctx, req, onDelta)
+}
+
+func (r *Router) poolForTarget(t *model.LLMTarget) (*Client, error) {
+	maxConc := effectiveMaxConcurrent(t.MaxConcurrent, t.BaseURL)
+	defaultMaxTokens := t.MaxTokens
+	if defaultMaxTokens <= 0 {
+		defaultMaxTokens = r.cfg.LLMMaxTokens
+	}
+	if defaultMaxTokens <= 0 {
+		defaultMaxTokens = 16384
+	}
+	hash := targetPoolHash(t.BaseURL, t.APIKey, t.Headers, maxConc, defaultMaxTokens, t.AllowPrivateURLs)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, context.Canceled
+	}
+	var stale *Client
+	if existing, ok := r.pools[t.EndpointID]; ok {
+		if existing.configHash == hash {
+			c := existing.client
+			r.mu.Unlock()
+			return c, nil
+		}
+		stale = existing.client
+	}
+	httpc := NewHTTPClient(URLPolicy{AllowPrivate: t.AllowPrivateURLs}, 0)
+	client := newClientWithOptions(t.BaseURL, t.APIKey, t.Headers, t.ModelID, maxConc, defaultMaxTokens, httpc)
+	r.pools[t.EndpointID] = &endpointPool{
+		client:     client,
+		configHash: hash,
+	}
+	r.mu.Unlock()
+
+	if stale != nil {
+		stale.Close()
+	}
+	return client, nil
+}
+
+func effectiveMaxConcurrent(configured int, baseURL string) int {
+	if configured > 0 {
+		return configured
+	}
+	if IsPrivateEndpointURL(baseURL) {
+		return 1
+	}
+	return 4
+}
+
+func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc, maxTokens int, allowPrivate bool) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%d\x00%d\x00%t\x00", baseURL, apiKey, maxConc, maxTokens, allowPrivate)
+	if len(headers) > 0 {
+		keys := make([]string, 0, len(headers))
+		for k := range headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(h, "%s=%s\x00", k, headers[k])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ResolveBotModel resolves the runtime LLMTarget for pod + bot + purpose
+// ("chat" or "vision").
+//
+// Resolution order (Stage 1):
+//  1. Bot's explicit selection (vision_llm_model_id for "vision", else llm_model_id).
+//     FAILS CLOSED with *model.BotModelUnavailableError if missing, disabled,
+//     endpoint-disabled, or not accessible to the owning user.
+//  2. Owning user's account default (user_settings.default_llm_model_id).
+//  3. Stage 1 environment-configured fallback model (not editable in UI).
+func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
+	if purpose != "vision" {
+		purpose = "chat"
+	}
+
+	// Overlay parent bot config for child tasks so every caller gets live inheritance.
+	if bot.IsTask() && bot.ParentBotID != "" && r.store != nil {
+		if parent, err := r.store.GetBot(ctx, bot.ParentBotID); err == nil {
+			bot.LLMModelID = parent.LLMModelID
+			bot.VisionLLMModelID = parent.VisionLLMModelID
+			bot.Model = parent.Model
+			bot.VisionModel = parent.VisionModel
+			bot.ReasoningEffort = parent.ReasoningEffort
+			bot.Temperature = parent.Temperature
+			bot.ContextWindow = parent.ContextWindow
+		}
+	}
+
+	ownerUserID := r.resolvePodOwner(ctx, pod)
+
+	// 1. Explicit bot model selection (FAIL CLOSED if unavailable).
+	var chosenID, chosenPurpose string
+	if purpose == "vision" && strings.TrimSpace(bot.VisionLLMModelID) != "" {
+		chosenID = strings.TrimSpace(bot.VisionLLMModelID)
+		chosenPurpose = "vision"
+	} else if strings.TrimSpace(bot.LLMModelID) != "" {
+		chosenID = strings.TrimSpace(bot.LLMModelID)
+		chosenPurpose = "chat"
+	}
+	if chosenID != "" {
+		if r.store == nil {
+			return nil, &model.BotModelUnavailableError{
+				BotID:      bot.ID,
+				ModelRowID: chosenID,
+				Purpose:    chosenPurpose,
+				Reason:     "model store is unavailable",
+			}
+		}
+		acc, err := r.store.GetAccessibleLLMModel(ctx, ownerUserID, chosenID)
+		if err != nil {
+			return nil, &model.BotModelUnavailableError{
+				BotID:      bot.ID,
+				ModelRowID: chosenID,
+				Purpose:    chosenPurpose,
+				Reason:     "the model was deleted or is no longer accessible to this account",
+			}
+		}
+		if !acc.Model.Enabled {
+			return nil, &model.BotModelUnavailableError{
+				BotID:      bot.ID,
+				ModelRowID: chosenID,
+				ModelLabel: modelDisplayLabel(acc.Model),
+				Purpose:    chosenPurpose,
+				Reason:     "the model is disabled",
+			}
+		}
+		if !acc.Endpoint.Enabled {
+			return nil, &model.BotModelUnavailableError{
+				BotID:      bot.ID,
+				ModelRowID: chosenID,
+				ModelLabel: modelDisplayLabel(acc.Model),
+				Purpose:    chosenPurpose,
+				Reason:     fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name),
+			}
+		}
+		return r.buildTarget(ctx, acc)
+	}
+
+	// 2. Account default model (user_settings.default_llm_model_id).
+	if r.store != nil && ownerUserID != "" {
+		if us, err := r.store.GetUserSettings(ctx, ownerUserID); err == nil && us != nil && strings.TrimSpace(us.DefaultLLMModelID) != "" {
+			if acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, us.DefaultLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
+				return r.buildTarget(ctx, acc)
+			}
+			// Stage 1: missing/disabled account default falls through to env fallback.
+		}
+	}
+
+	// 3. Stage 1 env-configured fallback.
+	return r.envFallbackTarget(bot, purpose), nil
+}
+
+func (r *Router) resolvePodOwner(ctx context.Context, pod model.Pod) string {
+	if id := strings.TrimSpace(pod.OwnerUserID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(pod.CreatedBy); id != "" {
+		return id
+	}
+	if r.store != nil {
+		if adm, err := r.store.GetFirstActiveAdmin(ctx); err == nil && adm.ID != "" {
+			return adm.ID
+		}
+	}
+	return ""
+}
+
+func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel) (*model.LLMTarget, error) {
+	ep := acc.Endpoint
+	m := acc.Model
+
+	var apiKey string
+	if ep.APIKeyEnc != "" {
+		if r.sealer == nil {
+			return nil, fmt.Errorf("%w: cannot decrypt endpoint %q API key without secrets sealer", secrets.ErrKeyUnavailable, ep.Name)
+		}
+		pt, err := r.sealer.Open(ep.APIKeyEnc, secrets.EndpointAAD(ep.OwnerUserID, ep.ID, "api_key"))
+		if err != nil {
+			return nil, fmt.Errorf("llm: decrypt API key for endpoint %q: %w", ep.Name, err)
+		}
+		apiKey = pt
+	}
+
+	var headers map[string]string
+	if ep.HeadersEnc != "" {
+		if r.sealer == nil {
+			return nil, fmt.Errorf("%w: cannot decrypt endpoint %q headers without secrets sealer", secrets.ErrKeyUnavailable, ep.Name)
+		}
+		pt, err := r.sealer.Open(ep.HeadersEnc, secrets.EndpointAAD(ep.OwnerUserID, ep.ID, "headers"))
+		if err != nil {
+			return nil, fmt.Errorf("llm: decrypt headers for endpoint %q: %w", ep.Name, err)
+		}
+		if strings.TrimSpace(pt) != "" {
+			if jerr := json.Unmarshal([]byte(pt), &headers); jerr != nil {
+				return nil, fmt.Errorf("llm: decode headers for endpoint %q: %w", ep.Name, jerr)
+			}
+		}
+	}
+
+	allowPrivate := false
+	if r.store != nil {
+		if owner, err := r.store.GetUser(ctx, ep.OwnerUserID); err == nil {
+			allowPrivate = owner.IsAdmin() || owner.AllowPrivateLLMEndpoints
+		}
+	}
+
+	ctxWin := m.ContextWindow
+	if ctxWin <= 0 {
+		ctxWin = r.cfg.DefaultContextTokens
+	}
+	maxTok := m.MaxTokens
+	if maxTok <= 0 {
+		maxTok = r.cfg.LLMMaxTokens
+	}
+	if maxTok <= 0 {
+		maxTok = 16384
+	}
+	return &model.LLMTarget{
+		EndpointID:             ep.ID,
+		EndpointName:           ep.Name,
+		APIType:                ep.APIType,
+		BaseURL:                ep.BaseURL,
+		APIKey:                 apiKey,
+		Headers:                headers,
+		MaxConcurrent:          ep.MaxConcurrent,
+		AllowPrivateURLs:       allowPrivate,
+		ModelRowID:             m.ID,
+		ModelID:                m.ModelID,
+		DisplayName:            modelDisplayLabel(m),
+		ContextWindow:          ctxWin,
+		MaxTokens:              maxTok,
+		SupportsTools:          m.SupportsTools,
+		SupportsVision:         m.SupportsVision,
+		DefaultReasoningEffort: m.DefaultReasoningEffort,
+		IsEnvFallback:          false,
+	}, nil
+}
+
+func (r *Router) envFallbackTarget(bot model.Bot, purpose string) *model.LLMTarget {
+	textModel := strings.TrimSpace(bot.Model)
+	if textModel == "" {
+		textModel = strings.TrimSpace(r.cfg.LLMDefaultModel)
+	}
+	if textModel == "" {
+		textModel = "Qwen4-35B-A3B"
+	}
+	chosen := textModel
+	hasEnvVision := strings.TrimSpace(bot.VisionModel) != "" || strings.TrimSpace(r.cfg.LLMVisionModel) != ""
+	if purpose == "vision" {
+		if v := strings.TrimSpace(bot.VisionModel); v != "" {
+			chosen = v
+		} else if v := strings.TrimSpace(r.cfg.LLMVisionModel); v != "" {
+			chosen = v
+		}
+	}
+	maxTok := r.cfg.LLMMaxTokens
+	if maxTok <= 0 {
+		maxTok = 16384
+	}
+	return &model.LLMTarget{
+		EndpointID:     "_env_default",
+		EndpointName:   "Server default",
+		APIType:        model.LLMAPITypeOpenAIChat,
+		BaseURL:        r.cfg.LLMBaseURL,
+		ModelID:        chosen,
+		DisplayName:    chosen,
+		ContextWindow:  r.cfg.DefaultContextTokens,
+		MaxTokens:      maxTok,
+		SupportsTools:  true,
+		SupportsVision: hasEnvVision,
+		IsEnvFallback:  true,
+	}
+}
+
+func modelDisplayLabel(m model.LLMModel) string {
+	if s := strings.TrimSpace(m.DisplayName); s != "" {
+		return s
+	}
+	return m.ModelID
+}

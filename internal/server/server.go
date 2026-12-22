@@ -28,9 +28,11 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
+	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
@@ -66,7 +68,9 @@ type Deps struct {
 	Logs            model.LogStore
 	Actor           ActorService
 	Vault           *vault.Vault
+	Secrets         *secrets.Sealer
 	LLM             model.LLMClient
+	LLMRouter       *llm.Router
 	Transcriber     model.Transcriber
 	TTS             model.Synthesizer
 	ImageGen        model.ImageGenerator
@@ -2566,33 +2570,101 @@ func mergeAvatarConfigJSON(raw string, updates map[string]any) (string, error) {
 	return string(b), nil
 }
 
+// effectiveBotForRequest overlays a parent bot's live model and voice
+// settings onto a task row, mirroring actor.Engine.effectiveBot.
+func (s *Server) effectiveBotForRequest(ctx context.Context, bot model.Bot) model.Bot {
+	if !bot.IsTask() || bot.ParentBotID == "" || s.deps.Store == nil {
+		return bot
+	}
+	parent, err := s.deps.Store.GetBot(ctx, bot.ParentBotID)
+	if err != nil {
+		return bot
+	}
+	bot.Model = parent.Model
+	bot.VisionModel = parent.VisionModel
+	bot.LLMModelID = parent.LLMModelID
+	bot.VisionLLMModelID = parent.VisionLLMModelID
+	bot.ReasoningEffort = parent.ReasoningEffort
+	bot.Temperature = parent.Temperature
+	bot.ContextWindow = parent.ContextWindow
+	bot.TTSEnabled = parent.TTSEnabled
+	bot.TTSVoice = parent.TTSVoice
+	bot.TTSStyle = parent.TTSStyle
+	bot.TTSStylePrompt = parent.TTSStylePrompt
+	return bot
+}
+
+// resolveBotModel delegates to LLMRouter (or any LLMResolver implemented by
+// deps.LLM) to resolve the runtime endpoint+model target for a bot.
+func (s *Server) resolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
+	if s.deps.LLMRouter != nil {
+		return s.deps.LLMRouter.ResolveBotModel(ctx, pod, bot, purpose)
+	}
+	if resolver, ok := s.deps.LLM.(model.LLMResolver); ok && resolver != nil {
+		return resolver.ResolveBotModel(ctx, pod, bot, purpose)
+	}
+	modelName := strings.TrimSpace(bot.Model)
+	if modelName == "" {
+		modelName = strings.TrimSpace(s.deps.Cfg.LLMDefaultModel)
+	}
+	hasVision := strings.TrimSpace(bot.VisionModel) != "" || strings.TrimSpace(s.deps.Cfg.LLMVisionModel) != ""
+	if purpose == "vision" {
+		if v := strings.TrimSpace(bot.VisionModel); v != "" {
+			modelName = v
+		} else if v := strings.TrimSpace(s.deps.Cfg.LLMVisionModel); v != "" {
+			modelName = v
+		}
+	}
+	return &model.LLMTarget{
+		EndpointID:     "_env_default",
+		BaseURL:        s.deps.Cfg.LLMBaseURL,
+		ModelID:        modelName,
+		DisplayName:    modelName,
+		ContextWindow:  s.deps.Cfg.DefaultContextTokens,
+		MaxTokens:      s.deps.Cfg.LLMMaxTokens,
+		SupportsTools:  true,
+		SupportsVision: hasVision,
+		IsEnvFallback:  true,
+	}, nil
+}
+
 // buildGoldeneyeAlignOptions builds the Goldeneye texture-alignment options,
 // wiring the account's image base URL/API key for the OpenAI vision pass and —
-// when an LLM vision model is configured — a FallbackVision that routes through
-// the control-plane LLM client with the numbered ruler inspection PNG.
-func (s *Server) buildGoldeneyeAlignOptions(baseURL, apiKey string) imagegen.GoldeneyeAlignOptions {
+// when a vision-capable LLM model is configured — a FallbackVision that routes
+// through the control-plane LLM router with the numbered ruler inspection PNG.
+func (s *Server) buildGoldeneyeAlignOptions(ctx context.Context, pod model.Pod, bot model.Bot, baseURL, apiKey string) imagegen.GoldeneyeAlignOptions {
 	opts := imagegen.GoldeneyeAlignOptions{
 		OpenAIBaseURL: baseURL,
 		OpenAIAPIKey:  apiKey,
 		OutSize:       1024,
 	}
-	if s.deps.LLM != nil && strings.TrimSpace(s.deps.Cfg.LLMVisionModel) != "" {
-		visionModel := s.deps.Cfg.LLMVisionModel
-		opts.FallbackVision = func(ctx context.Context, rulerPNG []byte, prompt string) (string, error) {
-			zero := 0.0
-			resp, err := s.deps.LLM.CompleteStream(ctx, model.ChatRequest{
-				Model:       visionModel,
-				Temperature: &zero,
-				Messages: []model.ChatMessage{{
-					Role:      "user",
-					Content:   prompt,
-					ImageURLs: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG)},
-				}},
-			}, func(model.StreamDelta) {})
-			if err != nil {
-				return "", err
+	if s.deps.LLM != nil {
+		effBot := s.effectiveBotForRequest(ctx, bot)
+		target, rerr := s.resolveBotModel(ctx, pod, effBot, "vision")
+		if rerr == nil && target != nil && target.SupportsVision {
+			ownerID := strings.TrimSpace(pod.OwnerUserID)
+			if ownerID == "" {
+				ownerID = strings.TrimSpace(pod.CreatedBy)
 			}
-			return resp.Content, nil
+			opts.FallbackVision = func(vctx context.Context, rulerPNG []byte, prompt string) (string, error) {
+				zero := 0.0
+				resp, err := s.deps.LLM.CompleteStream(vctx, model.ChatRequest{
+					Priority:    model.PriorityUI,
+					UserID:      ownerID,
+					Model:       target.ModelID,
+					Target:      target,
+					Temperature: &zero,
+					Messages: []model.ChatMessage{{
+						Role:      "user",
+						Content:   prompt,
+						ImageURLs: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG)},
+					}},
+				}, func(model.StreamDelta) {})
+				if err != nil {
+					return "", err
+				}
+				return resp.Content, nil
+			}
 		}
 	}
 	return opts
@@ -2711,7 +2783,7 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 	// Automatically align the generated texture onto GOLDENEYE_UV_V1; fall back
 	// to the raw generated bytes when the result is not a decodable image (e.g.
 	// synthetic test fakes returning non-PNG dummy bytes).
-	aligned, aerr := imagegen.AlignGoldeneyeUVTexture(r.Context(), res.Data, s.buildGoldeneyeAlignOptions(baseURL, apiKey))
+	aligned, aerr := imagegen.AlignGoldeneyeUVTexture(r.Context(), res.Data, s.buildGoldeneyeAlignOptions(r.Context(), pod, bot, baseURL, apiKey))
 	writeData := res.Data
 	if aerr == nil && len(aligned.PNG) > 0 {
 		writeData = aligned.PNG
@@ -3005,7 +3077,7 @@ func (s *Server) handleAlignBotAvatarTexture(w http.ResponseWriter, r *http.Requ
 	// Do NOT require enabled == true here: AlignGoldeneyeUVTexture works even
 	// without an OpenAI key via the LLM vision fallback or pure-Go heuristic.
 	baseURL, apiKey, _, _ := s.resolveUserImageSettings(r.Context(), s.deps.UserFromContext(r.Context()))
-	aligned, err := imagegen.AlignGoldeneyeUVTexture(r.Context(), raw, s.buildGoldeneyeAlignOptions(baseURL, apiKey))
+	aligned, err := imagegen.AlignGoldeneyeUVTexture(r.Context(), raw, s.buildGoldeneyeAlignOptions(r.Context(), pod, bot, baseURL, apiKey))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "failed to align texture: "+err.Error())
 		return

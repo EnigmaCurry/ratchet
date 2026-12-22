@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 )
 
 // Client is an OpenAI-compatible streaming completion client bounded by a
@@ -21,6 +22,7 @@ import (
 type Client struct {
 	baseURL          string
 	apiKey           string
+	headers          map[string]string
 	defaultModel     string
 	maxConcurrent    int
 	defaultMaxTokens int
@@ -31,6 +33,7 @@ type Client struct {
 
 	mu         sync.Mutex
 	cond       *sync.Cond
+	closed     bool
 	seq        uint64
 	heap       jobHeap
 	act        int
@@ -58,29 +61,63 @@ type jobResult struct {
 // NewClient constructs a Client. maxConcurrent defaults to 1; defaultMaxTokens
 // defaults to 16384.
 func NewClient(baseURL, apiKey, defaultModel string, maxConcurrent, defaultMaxTokens int) *Client {
+	return newClientWithOptions(baseURL, apiKey, nil, defaultModel, maxConcurrent, defaultMaxTokens, &http.Client{})
+}
+
+func newClientWithOptions(baseURL, apiKey string, headers map[string]string, defaultModel string, maxConcurrent, defaultMaxTokens int, httpc *http.Client) *Client {
 	if maxConcurrent < 1 {
 		maxConcurrent = 1
 	}
 	if defaultMaxTokens <= 0 {
 		defaultMaxTokens = 16384
 	}
-	token := strings.TrimSpace(apiKey)
-	if len(token) >= 7 && strings.EqualFold(token[:7], "bearer ") {
-		token = strings.TrimSpace(token[7:])
+	if httpc == nil {
+		httpc = &http.Client{}
+	}
+	token := normalizeAPIKeyToken(apiKey)
+	var hdrCopy map[string]string
+	if len(headers) > 0 {
+		hdrCopy = make(map[string]string, len(headers))
+		for k, v := range headers {
+			hdrCopy[k] = v
+		}
 	}
 	c := &Client{
 		baseURL:          strings.TrimRight(baseURL, "/"),
 		apiKey:           token,
+		headers:          hdrCopy,
 		defaultModel:     defaultModel,
 		maxConcurrent:    maxConcurrent,
 		defaultMaxTokens: defaultMaxTokens,
-		httpc:            &http.Client{},
+		httpc:            httpc,
 		vclock:           map[model.Priority]uint64{},
 		userFinish:       map[model.Priority]map[string]uint64{},
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.schedulerLoop()
 	return c
+}
+
+// Close stops the scheduler loop once in-flight requests finish and cancels any
+// queued waiters.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	for c.heap.Len() > 0 {
+		j := heapPop(&c.heap)
+		if !j.canceled {
+			j.resultCh <- jobResult{err: context.Canceled}
+		}
+	}
+	c.mu.Unlock()
+	c.cond.Broadcast()
 }
 
 var _ model.LLMClient = (*Client)(nil)
@@ -102,6 +139,10 @@ func (c *Client) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return model.ChatResponse{}, context.Canceled
+	}
 	c.seq++
 	j.arrival = c.seq
 	byUser := c.userFinish[j.priority]
@@ -135,6 +176,9 @@ func (c *Client) schedulerLoop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for {
+		if c.closed {
+			return
+		}
 		for c.act < c.maxConcurrent {
 			j := c.popPendingLocked()
 			if j == nil {
@@ -144,6 +188,9 @@ func (c *Client) schedulerLoop() {
 			c.mu.Unlock()
 			go c.runAndRelease(j)
 			c.mu.Lock()
+		}
+		if c.closed {
+			return
 		}
 		c.cond.Wait()
 	}
@@ -369,25 +416,41 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		return model.ChatResponse{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
+	applyEndpointHeaders(httpReq, c.apiKey, c.headers)
 
 	resp, err := c.httpc.Do(httpReq)
 	if err != nil {
-		return model.ChatResponse{}, err
+		return model.ChatResponse{}, c.scrubErr(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return model.ChatResponse{}, formatUpstreamHTTPError(resp.Status, resp.Body)
+		return model.ChatResponse{}, c.scrubErr(formatUpstreamHTTPError(resp.Status, resp.Body))
 	}
 
 	ct := resp.Header.Get("Content-Type")
 	if strings.Contains(ct, "application/json") {
-		return parseNonStreaming(resp.Body)
+		cr, perr := parseNonStreaming(resp.Body)
+		return cr, c.scrubErr(perr)
 	}
-	return parseSSE(ctx, resp.Body, onDelta)
+	cr, perr := parseSSE(ctx, resp.Body, onDelta)
+	return cr, c.scrubErr(perr)
+}
+
+func (c *Client) scrubErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	vals := collectSecretValues(c.apiKey, c.headers)
+	if len(vals) == 0 {
+		return err
+	}
+	orig := err.Error()
+	clean := secrets.ScrubSecrets(orig, vals...)
+	if clean == orig {
+		return err
+	}
+	return fmt.Errorf("%s", clean)
 }
 
 const (

@@ -45,6 +45,8 @@ func (e *Engine) effectiveBot(ctx context.Context, bot model.Bot) model.Bot {
 	}
 	bot.Model = parent.Model
 	bot.VisionModel = parent.VisionModel
+	bot.LLMModelID = parent.LLMModelID
+	bot.VisionLLMModelID = parent.VisionLLMModelID
 	bot.ReasoningEffort = parent.ReasoningEffort
 	bot.Temperature = parent.Temperature
 	bot.ContextWindow = parent.ContextWindow

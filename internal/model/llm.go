@@ -1,10 +1,18 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 )
+
+// LLMResolver resolves the runtime LLM endpoint and model target for a bot and
+// purpose ("chat" or "vision"). *llm.Router implements both LLMClient and
+// LLMResolver.
+type LLMResolver interface {
+	ResolveBotModel(ctx context.Context, pod Pod, bot Bot, purpose string) (*LLMTarget, error)
+}
 
 // Supported LLM endpoint wire protocol types.
 const (

@@ -119,11 +119,16 @@ func (e *Engine) inferTaskMetadata(ctx context.Context, pod model.Pod, task mode
 	if r := []rune(firstPrompt); len(r) > taskMetadataMaxPrompt {
 		firstPrompt = string(r[:taskMetadataMaxPrompt]) + "..."
 	}
+	target, rerr := e.resolveBotModel(ctx, pod, task, "chat")
+	if rerr != nil {
+		return
+	}
 	var streamed strings.Builder
 	resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
 		Priority:        model.PriorityCompaction,
 		UserID:          podOwnerID(pod),
-		Model:           e.modelFor(task),
+		Model:           target.ModelID,
+		Target:          target,
 		ReasoningEffort: "low",
 		MaxTokens:       taskMetadataMaxTokens,
 		Messages: []model.ChatMessage{

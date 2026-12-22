@@ -929,9 +929,11 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 		}
 	}
 
+	var pod model.Pod
 	var userID string
 	if c.store != nil {
 		if p, err := c.store.GetPod(ctx, bot.PodID); err == nil {
+			pod = p
 			if p.OwnerUserID != "" {
 				userID = p.OwnerUserID
 			} else {
@@ -939,10 +941,23 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 			}
 		}
 	}
+	reqModel := bot.Model
+	var target *model.LLMTarget
+	if resolver, ok := c.llm.(model.LLMResolver); ok && resolver != nil {
+		resolved, rerr := resolver.ResolveBotModel(ctx, pod, bot, "chat")
+		if rerr != nil {
+			return "", fmt.Errorf("compaction: resolve LLM model: %w", rerr)
+		}
+		target = resolved
+		if resolved != nil && resolved.ModelID != "" {
+			reqModel = resolved.ModelID
+		}
+	}
 	req := model.ChatRequest{
 		Priority: priority,
 		UserID:   userID,
-		Model:    bot.Model,
+		Model:    reqModel,
+		Target:   target,
 		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},
 		// The summary is asked to stay under summaryMaxTokens; the headroom
 		// is for a reasoning model's thinking, which shares max_tokens.

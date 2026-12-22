@@ -1009,7 +1009,15 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		e.recordLog("error", "compaction", pod, bot, "Failed to prepare compaction prompt", err.Error())
 		return nil, err
 	}
-	bot.Model = e.modelFor(bot)
+	target, rerr := e.resolveBotModel(compactCtx, pod, bot, "chat")
+	if rerr != nil {
+		e.recordLog("error", "compaction", pod, bot, "Manual context compaction failed", rerr.Error())
+		return nil, rerr
+	}
+	if bot.ContextWindow <= 0 && target.ContextWindow > 0 {
+		bot.ContextWindow = target.ContextWindow
+	}
+	bot.Model = target.ModelID
 	cp, err := e.deps.Compactor.CompactNow(compactCtx, pod, bot, prefix)
 	if err != nil {
 		if compactCtx.Err() != nil {
@@ -1159,7 +1167,8 @@ func (e *Engine) measureContextUsage(ctx context.Context, pod model.Pod, bot mod
 		return
 	}
 	promptRecent := e.preparePromptMessages(ctx, pod, bot, checkpoint, recent)
-	e.recordContextUsage(pod, bot.ID, e.deps.Compactor.ContextUsage(bot, checkpoint, promptRecent, systemPrefix, e.promptOverhead(pod, bot)))
+	ctxBot, target := e.botWithResolvedContext(ctx, pod, bot)
+	e.recordContextUsage(pod, bot.ID, e.deps.Compactor.ContextUsage(ctxBot, checkpoint, promptRecent, systemPrefix, e.promptOverheadFor(pod, ctxBot, target)))
 }
 
 // recordContextUsage keeps u as the bot's live context usage and publishes a

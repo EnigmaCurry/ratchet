@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -338,9 +339,39 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		iterSpoken := []string(nil)
 		currentVoice := e.ttsVoiceFor(bot)
 
-		modelName := e.modelFor(bot)
+		purpose := "chat"
 		if visionInChat(chatMsgs) {
-			modelName = e.visionModelFor(bot)
+			purpose = "vision"
+		}
+		target, rerr := e.resolveBotModel(turnCtx, pod, bot, purpose)
+		if rerr != nil {
+			e.clearLiveStream(pod.ID, bot.ID)
+			var unavail *model.BotModelUnavailableError
+			if errors.As(rerr, &unavail) {
+				targetBotID := bot.ID
+				if bot.IsTask() && bot.ParentBotID != "" {
+					targetBotID = bot.ParentBotID
+				}
+				e.recordLog("error", "llm", pod, bot, "Bot's selected LLM model is unavailable", unavail.Error())
+				notice := formatModelUnavailableNotice(targetBotID, unavail)
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
+			} else {
+				summary := "LLM model could not be resolved"
+				e.recordLog("error", "llm", pod, bot, summary, rerr.Error())
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, rerr.Error()))
+			}
+			finishTurnEvents(model.MailboxFailed)
+			measureOnEarlyExit()
+			return
+		}
+		modelName := target.ModelID
+		reqMaxTokens := turnMaxTokens
+		if truncationRetries == 0 && target.MaxTokens > 0 {
+			reqMaxTokens = target.MaxTokens
+		}
+		reasoningEffort := bot.ReasoningEffort
+		if reasoningEffort == "" && target.DefaultReasoningEffort != "" {
+			reasoningEffort = target.DefaultReasoningEffort
 		}
 		msgs := chatMsgs
 		if ttsActive {
@@ -350,10 +381,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			Priority:        priority,
 			UserID:          podOwnerID(pod),
 			Model:           modelName,
+			Target:          target,
 			Messages:        msgs,
 			Tools:           e.toolDefinitions(pod, bot),
-			MaxTokens:       turnMaxTokens,
-			ReasoningEffort: bot.ReasoningEffort,
+			MaxTokens:       reqMaxTokens,
+			ReasoningEffort: reasoningEffort,
 		}
 		if bot.Temperature > 0 {
 			t := bot.Temperature
@@ -551,7 +583,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				continue
 			}
 			modelName := req.Model
-			summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, e.deps.Cfg.LLMBaseURL)
+			endpointLabel := e.deps.Cfg.LLMBaseURL
+			if target != nil && target.BaseURL != "" {
+				endpointLabel = target.BaseURL
+			}
+			summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, endpointLabel)
 			e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
 			finishTurnEvents(model.MailboxFailed)
@@ -637,8 +673,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
 			e.clearLiveStream(pod.ID, bot.ID)
+			endpointLabel := e.deps.Cfg.LLMBaseURL
+			if target != nil && target.BaseURL != "" {
+				endpointLabel = target.BaseURL
+			}
 			summary := fmt.Sprintf("LLM returned an empty response (model=%s, finish_reason=%q)", req.Model, resp.FinishReason)
-			e.recordLog("warn", "llm", pod, bot, summary, "0 content tokens and 0 tool calls received from upstream endpoint "+e.deps.Cfg.LLMBaseURL)
+			e.recordLog("warn", "llm", pod, bot, summary, "0 content tokens and 0 tool calls received from upstream endpoint "+endpointLabel)
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, summary)
 			break
 		}
@@ -1037,17 +1077,22 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 		afterSeq = checkpoint.CoveredThroughSeq
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
-	overhead := e.promptOverhead(pod, bot)
+	ctxBot, target := e.botWithResolvedContext(ctx, pod, bot)
+	overhead := e.promptOverheadFor(pod, ctxBot, target)
 	// One measurement decides compaction and feeds the UI's context gauge, so
 	// the gauge shows exactly what the decision saw.
-	usage, due := e.deps.Compactor.CompactionCheck(bot, checkpoint, recent, systemPrefix, overhead)
+	usage, due := e.deps.Compactor.CompactionCheck(ctxBot, checkpoint, recent, systemPrefix, overhead)
 	e.recordContextUsage(pod, bot.ID, usage)
 	if !due {
 		return
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
-	bot.Model = e.modelFor(bot)
-	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, systemPrefix, overhead)
+	if target != nil {
+		ctxBot.Model = target.ModelID
+	} else {
+		ctxBot.Model = e.modelFor(ctxBot)
+	}
+	cp, err := e.deps.Compactor.Compact(ctx, pod, ctxBot, systemPrefix, overhead)
 	if err != nil {
 		e.recordLog("error", "compaction", pod, bot, "Context compaction failed", err.Error())
 		return
@@ -1064,6 +1109,63 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 // tool schemas and the reply reserve), as the compactor must count it.
 func (e *Engine) promptOverhead(pod model.Pod, bot model.Bot) model.PromptOverhead {
 	return model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.replyReserveTokens()}
+}
+
+func (e *Engine) promptOverheadFor(pod model.Pod, bot model.Bot, target *model.LLMTarget) model.PromptOverhead {
+	return model.PromptOverhead{Tools: e.toolDefinitions(pod, bot), MaxTokens: e.replyReserveTokensFor(target)}
+}
+
+// resolveBotModel resolves the runtime LLMTarget via the router when present,
+// or builds a fallback target from legacy bot/config fields (for unit tests
+// using a plain fake model.LLMClient).
+func (e *Engine) resolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
+	if resolver, ok := e.deps.LLM.(model.LLMResolver); ok && resolver != nil {
+		return resolver.ResolveBotModel(ctx, pod, bot, purpose)
+	}
+	modelName := e.modelFor(bot)
+	hasVision := strings.TrimSpace(bot.VisionModel) != "" || strings.TrimSpace(e.deps.Cfg.LLMVisionModel) != ""
+	if purpose == "vision" {
+		modelName = e.visionModelFor(bot)
+	}
+	return &model.LLMTarget{
+		EndpointID:     "_env_default",
+		BaseURL:        e.deps.Cfg.LLMBaseURL,
+		ModelID:        modelName,
+		DisplayName:    modelName,
+		ContextWindow:  e.deps.Cfg.DefaultContextTokens,
+		MaxTokens:      e.maxTokens(),
+		SupportsTools:  true,
+		SupportsVision: hasVision,
+		IsEnvFallback:  true,
+	}, nil
+}
+
+// botWithResolvedContext overlays the resolved model's context window onto bot
+// when the bot does not specify an explicit ContextWindow override.
+func (e *Engine) botWithResolvedContext(ctx context.Context, pod model.Pod, bot model.Bot) (model.Bot, *model.LLMTarget) {
+	target, err := e.resolveBotModel(ctx, pod, bot, "chat")
+	if err != nil || target == nil {
+		return bot, nil
+	}
+	if bot.ContextWindow <= 0 && target.ContextWindow > 0 {
+		bot.ContextWindow = target.ContextWindow
+	}
+	return bot, target
+}
+
+func formatModelUnavailableNotice(targetBotID string, err *model.BotModelUnavailableError) string {
+	purpose := err.Purpose
+	if purpose == "" {
+		purpose = "chat"
+	}
+	label := err.ModelLabel
+	if label == "" {
+		label = err.ModelRowID
+	}
+	return fmt.Sprintf(
+		`<llm_model_unavailable bot_id=%q model_id=%q purpose=%q>**Selected LLM model unavailable (%s)** — %s. This bot will not fall back to another model automatically. Choose another model in Bot Settings → Model or switch it to your Account Default.</llm_model_unavailable>`,
+		targetBotID, err.ModelRowID, purpose, label, err.Reason,
+	)
 }
 
 // materializeEvent appends a user-role Message for a not-yet-appended mailbox
@@ -1148,7 +1250,14 @@ const maxTruncationRetries = 2
 // configured budget raised by every truncation retry. The compactor keeps this
 // much of the window free so a retry near the top of the budget still fits.
 func (e *Engine) replyReserveTokens() int {
+	return e.replyReserveTokensFor(nil)
+}
+
+func (e *Engine) replyReserveTokensFor(target *model.LLMTarget) int {
 	n := e.maxTokens()
+	if target != nil && !target.IsEnvFallback && target.MaxTokens > 0 {
+		n = target.MaxTokens
+	}
 	for i := 0; i < maxTruncationRetries; i++ {
 		n = boostMaxTokens(n)
 	}

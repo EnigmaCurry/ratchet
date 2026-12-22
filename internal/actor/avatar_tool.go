@@ -456,7 +456,7 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 			return "", err
 		}
 		baseURL, apiKey, _, _ := e.resolveAccountImageGen(tc.ctx, tc.pod)
-		aligned, err := imagegen.AlignGoldeneyeUVTexture(tc.ctx, raw, e.goldeneyeAlignOptions(baseURL, apiKey))
+		aligned, err := imagegen.AlignGoldeneyeUVTexture(tc.ctx, raw, e.goldeneyeAlignOptions(tc.ctx, tc.pod, tc.bot, baseURL, apiKey))
 		if err != nil {
 			return "", fmt.Errorf("auto-align texture: %w", err)
 		}

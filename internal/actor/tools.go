@@ -585,29 +585,35 @@ func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (bas
 // LLM vision model is configured — a FallbackVision that routes through the
 // control-plane LLM client with the numbered ruler inspection PNG (mirroring
 // Server.buildGoldeneyeAlignOptions).
-func (e *Engine) goldeneyeAlignOptions(baseURL, apiKey string) imagegen.GoldeneyeAlignOptions {
+func (e *Engine) goldeneyeAlignOptions(ctx context.Context, pod model.Pod, bot model.Bot, baseURL, apiKey string) imagegen.GoldeneyeAlignOptions {
 	opts := imagegen.GoldeneyeAlignOptions{
 		OpenAIBaseURL: baseURL,
 		OpenAIAPIKey:  apiKey,
 		OutSize:       1024,
 	}
-	if e.deps.LLM != nil && strings.TrimSpace(e.deps.Cfg.LLMVisionModel) != "" {
-		visionModel := e.deps.Cfg.LLMVisionModel
-		opts.FallbackVision = func(ctx context.Context, rulerPNG []byte, prompt string) (string, error) {
-			zero := 0.0
-			resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
-				Model:       visionModel,
-				Temperature: &zero,
-				Messages: []model.ChatMessage{{
-					Role:      "user",
-					Content:   prompt,
-					ImageURLs: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG)},
-				}},
-			}, func(model.StreamDelta) {})
-			if err != nil {
-				return "", err
+	if e.deps.LLM != nil {
+		target, rerr := e.resolveBotModel(ctx, pod, bot, "vision")
+		if rerr == nil && target != nil && target.SupportsVision {
+			ownerID := podOwnerID(pod)
+			opts.FallbackVision = func(vctx context.Context, rulerPNG []byte, prompt string) (string, error) {
+				zero := 0.0
+				resp, err := e.deps.LLM.CompleteStream(vctx, model.ChatRequest{
+					Priority:    model.PriorityUI,
+					UserID:      ownerID,
+					Model:       target.ModelID,
+					Target:      target,
+					Temperature: &zero,
+					Messages: []model.ChatMessage{{
+						Role:      "user",
+						Content:   prompt,
+						ImageURLs: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG)},
+					}},
+				}, func(model.StreamDelta) {})
+				if err != nil {
+					return "", err
+				}
+				return resp.Content, nil
 			}
-			return resp.Content, nil
 		}
 	}
 	return opts
@@ -761,7 +767,7 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	// decodable image (e.g. a unit-test fake returning non-image dummy bytes).
 	var aligned imagegen.GoldeneyeAlignResult
 	if goldeneye {
-		aligned, _ = imagegen.AlignGoldeneyeUVTexture(tc.ctx, res.Data, e.goldeneyeAlignOptions(baseURL, apiKey))
+		aligned, _ = imagegen.AlignGoldeneyeUVTexture(tc.ctx, res.Data, e.goldeneyeAlignOptions(tc.ctx, tc.pod, tc.bot, baseURL, apiKey))
 	}
 	writeData := res.Data
 	if goldeneye && len(aligned.PNG) > 0 {
