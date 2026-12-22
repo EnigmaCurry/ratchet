@@ -174,6 +174,8 @@ func gitDiscardForms(words []parsedWord) [][]parsedWord {
 			return [][]parsedWord{append(append(start, staticWord("--")), operands...)}
 		case len(operands) > 1:
 			return [][]parsedWord{append(append(start, staticWord("--")), operands[1:]...)}
+		case len(operands) == 1 && neverABranch(operands[0]):
+			return [][]parsedWord{append(append(start, staticWord("--")), operands...)}
 		case options:
 			return [][]parsedWord{append(start, operands...)}
 		}
@@ -258,4 +260,12 @@ func withDotSlash(words []parsedWord) (fixed []parsedWord, glob string) {
 		fixed[i].parts = append(append([]TmplAtom(nil), staticWord("./").parts...), w.parts...)
 	}
 	return fixed, glob
+}
+
+// neverABranch is for `git checkout WORD`: names that git allows for no branch,
+// tag or commit, so that WORD can only be a path whose changes are thrown away.
+func neverABranch(w parsedWord) bool {
+	t := w.text
+	return w.tilde || w.hasUnquotedGlob || strings.HasPrefix(t, "/") || strings.HasPrefix(t, ".") || strings.HasPrefix(t, ":(") || strings.HasPrefix(t, ":!") || strings.HasPrefix(t, ":/") ||
+		strings.HasSuffix(t, "/") || strings.HasSuffix(t, ".") || strings.HasSuffix(t, ".lock") || strings.Contains(t, "/.") || strings.Contains(t, "//") || !w.dynamic && strings.ContainsAny(t, "*?[\\ ")
 }
