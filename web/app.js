@@ -2355,6 +2355,10 @@ function flashTargetElement(el) {
 
 function scrollAndFlashHeading(headingEl) {
   if (!headingEl) return;
+  if (typeof cancelOpenBottomPin === "function" && typeof headingEl.closest === "function") {
+    const tileEl = headingEl.closest(".chat-tile");
+    if (tileEl) cancelOpenBottomPin(tileEl);
+  }
   if (typeof headingEl.scrollIntoView === "function") {
     headingEl.scrollIntoView({ block: "start" });
   }
@@ -3075,6 +3079,10 @@ async function renderMermaidCard(card) {
   if (svg) paintMermaid(card, svg);
   else paintMermaidError(card);
   card.dataset.mermaidDone = "1";
+  const tileEl = typeof card.closest === "function" ? card.closest(".chat-tile") : null;
+  if (tileEl && typeof scrollOpenTileToBottom === "function") {
+    scrollOpenTileToBottom(tileEl);
+  }
 }
 
 async function hydrateMermaid(root) {
@@ -9151,6 +9159,16 @@ function getTileRuntime(tileEl) {
       turnNavRAF: 0,
       turnNavHudTimer: 0,
       turnNavScrollHideTimer: 0,
+      openBottomPin: false,
+      openBottomRAF: 0,
+      openBottomTimer: 0,
+      openBottomObserver: null,
+      openBottomObservedEl: null,
+      openBottomPinnedTop: -1,
+      openBottomHardDeadline: 0,
+      openBottomAnchorSaved: false,
+      openBottomPrevOverflowAnchor: "",
+      detachedScrollSnap: null,
     };
     tileRuntimeState.set(tileEl, rt);
   }
@@ -9187,6 +9205,27 @@ function disposeMountedTileEl(tileId) {
     if (rt.turnNavRAF) cancelAnimationFrame(rt.turnNavRAF);
     if (rt.turnNavHudTimer) clearTimeout(rt.turnNavHudTimer);
     if (rt.turnNavScrollHideTimer) clearTimeout(rt.turnNavScrollHideTimer);
+    if (rt.openBottomObserver) {
+      try {
+        rt.openBottomObserver.disconnect();
+      } catch {
+        /* ignore */
+      }
+      rt.openBottomObserver = null;
+    }
+    if (rt.openBottomAnchorSaved) {
+      const sc = typeof el.querySelector === "function" ? el.querySelector(".thread-scroll") : null;
+      if (sc && sc.style) sc.style.overflowAnchor = rt.openBottomPrevOverflowAnchor || "";
+      rt.openBottomAnchorSaved = false;
+      rt.openBottomPrevOverflowAnchor = "";
+    }
+    rt.openBottomObservedEl = null;
+    rt.openBottomPin = false;
+    rt.openBottomPinnedTop = -1;
+    rt.openBottomHardDeadline = 0;
+    rt.detachedScrollSnap = null;
+    if (rt.openBottomRAF) cancelAnimationFrame(rt.openBottomRAF);
+    if (rt.openBottomTimer) clearTimeout(rt.openBottomTimer);
   }
   mountedTileEls.delete(tileId);
 }
@@ -9388,6 +9427,7 @@ function createTileShellEl(leafId) {
     let lastScrollTop = scrollEl.scrollTop;
     let userScrolled = false;
     scrollEl.addEventListener("scroll", () => {
+      if (hasOpenBottomPinDrifted(rt, scrollEl)) cancelOpenBottomPin(sec);
       syncLatestPill(scrollEl, sec);
       scheduleUpdateTurnNav(sec);
       if (userScrolled && Math.abs(scrollEl.scrollTop - lastScrollTop) > 1) {
@@ -9397,9 +9437,12 @@ function createTileShellEl(leafId) {
     });
     scrollEl.addEventListener(
       "wheel",
-      () => {
+      (e) => {
         userScrolled = true;
         clearTurnJumpPending(sec);
+        if (!e || typeof e.deltaY !== "number" || e.deltaY < 0) {
+          cancelOpenBottomPin(sec);
+        }
       },
       { passive: true }
     );
@@ -9411,12 +9454,32 @@ function createTileShellEl(leafId) {
       },
       { passive: true }
     );
+    scrollEl.addEventListener(
+      "touchmove",
+      () => {
+        userScrolled = true;
+        cancelOpenBottomPin(sec);
+      },
+      { passive: true }
+    );
     scrollEl.addEventListener("keydown", () => {
       userScrolled = true;
       clearTurnJumpPending(sec);
     });
+    scrollEl.addEventListener(
+      "load",
+      (e) => {
+        if (!rt.openBottomPin) return;
+        const target = e && e.target;
+        if (target && target.tagName === "IMG") {
+          scrollOpenTileToBottom(sec, scrollEl);
+        }
+      },
+      true
+    );
     if (typeof ResizeObserver !== "undefined") {
       rt.turnNavObserver = new ResizeObserver(() => {
+        if (rt.openBottomPin) scrollOpenTileToBottom(sec, scrollEl);
         syncLatestPill(scrollEl, sec);
         scheduleUpdateTurnNav(sec);
       });
@@ -9585,6 +9648,208 @@ function scrollToLatest(tileElArg = null) {
   if (el) {
     el.scrollTop = el.scrollHeight;
     showLatestPill(false, tileEl);
+  }
+}
+
+// ---- Open-tile scroll-to-bottom pin -----------------------------------------
+// Keeps a newly opened (or bot-switched) conversation tile pinned to the newest
+// messages while its history loads and late-loading content (images, Mermaid
+// diagrams, composer/banner layout) settles. Conservative by construction: the
+// pin disables browser scroll anchoring while armed and only holds a scrollTop
+// it wrote itself, so any upward scroll (wheel, touch, scrollbar, keyboard from
+// any focus, scrollIntoView, find-in-page) disarms it immediately.
+const OPEN_BOTTOM_QUIET_MS = 900;
+const OPEN_BOTTOM_RECHECK_MS = 350;
+const OPEN_BOTTOM_MAX_MS = 4000;
+
+function isOpenBottomPinActive(tileEl) {
+  if (!tileEl) return false;
+  const rt = tileRuntimeState.get(tileEl);
+  return Boolean(rt && rt.openBottomPin);
+}
+
+function hasOpenBottomPinDrifted(rt, scrollEl) {
+  if (!rt || !rt.openBottomPin || rt.openBottomPinnedTop < 0 || !scrollEl) return false;
+  const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+  // Track content shrinkage without ever ratcheting down on upward user scrolls.
+  if (maxScroll < rt.openBottomPinnedTop) rt.openBottomPinnedTop = maxScroll;
+  return scrollEl.scrollTop < rt.openBottomPinnedTop - 2 && maxScroll - scrollEl.scrollTop > 2;
+}
+
+function cancelOpenBottomPin(tileElArg = null) {
+  const tileEl = tileElArg ? resolveTileEl(tileElArg) : null;
+  if (!tileEl) return;
+  const rt = tileRuntimeState.get(tileEl);
+  if (!rt) return;
+  rt.openBottomPin = false;
+  rt.openBottomPinnedTop = -1;
+  rt.openBottomHardDeadline = 0;
+  if (rt.openBottomAnchorSaved) {
+    const scrollEl = typeof tileEl.querySelector === "function" ? tileEl.querySelector(".thread-scroll") : null;
+    if (scrollEl && scrollEl.style) {
+      scrollEl.style.overflowAnchor = rt.openBottomPrevOverflowAnchor || "";
+    }
+    rt.openBottomAnchorSaved = false;
+    rt.openBottomPrevOverflowAnchor = "";
+  }
+  if (rt.openBottomRAF) {
+    cancelAnimationFrame(rt.openBottomRAF);
+    rt.openBottomRAF = 0;
+  }
+  if (rt.openBottomTimer) {
+    clearTimeout(rt.openBottomTimer);
+    rt.openBottomTimer = 0;
+  }
+  if (rt.openBottomObserver) {
+    try {
+      rt.openBottomObserver.disconnect();
+    } catch {
+      /* ignore */
+    }
+    rt.openBottomObserver = null;
+  }
+  rt.openBottomObservedEl = null;
+}
+
+function isTileThreadLoading(tileEl) {
+  const botId = tileEl && tileEl.dataset ? tileEl.dataset.botId : "";
+  if (!botId) return false;
+  const thread = state && state.threads ? state.threads.get(botId) : null;
+  return Boolean(thread && thread.loading && !thread.loadingOlder);
+}
+
+function hasPendingVisibleOpenContent(tileEl) {
+  const scrollEl = tileEl ? tileEl.querySelector(".thread-scroll") : null;
+  if (!scrollEl || typeof scrollEl.querySelectorAll !== "function") return false;
+  if (typeof scrollEl.querySelector === "function" && scrollEl.querySelector('.mermaid-card:not([data-mermaid-done="1"])')) {
+    return true;
+  }
+  const imgs = scrollEl.querySelectorAll("img");
+  if (!imgs || !imgs.length) return false;
+  const scrollRect = typeof scrollEl.getBoundingClientRect === "function" ? scrollEl.getBoundingClientRect() : null;
+  for (const img of imgs) {
+    if (img.complete) continue;
+    if (!scrollRect || typeof img.getBoundingClientRect !== "function") return true;
+    const r = img.getBoundingClientRect();
+    if (r.bottom >= scrollRect.top - 200 && r.top <= scrollRect.bottom + 200) return true;
+  }
+  return false;
+}
+
+function observeOpenBottomTimeline(tileEl, scrollEl) {
+  if (!tileEl || !scrollEl || typeof ResizeObserver === "undefined") return;
+  const rt = tileRuntimeState.get(tileEl);
+  if (!rt || !rt.openBottomPin) return;
+  const timeline = typeof scrollEl.querySelector === "function" ? scrollEl.querySelector(".timeline") : null;
+  if (!timeline) return;
+  if (rt.openBottomObservedEl === timeline && rt.openBottomObserver) return;
+  if (rt.openBottomObserver) {
+    try {
+      rt.openBottomObserver.disconnect();
+    } catch {
+      /* ignore */
+    }
+    rt.openBottomObserver = null;
+  }
+  rt.openBottomObservedEl = timeline;
+  rt.openBottomObserver = new ResizeObserver(() => {
+    scrollOpenTileToBottom(tileEl);
+  });
+  rt.openBottomObserver.observe(timeline);
+}
+
+function scheduleOpenBottomRAF(tileEl) {
+  const rt = tileRuntimeState.get(tileEl);
+  if (!rt || !rt.openBottomPin || rt.openBottomRAF) return;
+  if (typeof requestAnimationFrame !== "function") return;
+  rt.openBottomRAF = requestAnimationFrame(() => {
+    rt.openBottomRAF = 0;
+    if (!rt.openBottomPin || tileEl.isConnected === false) return;
+    const scrollEl = tileEl.querySelector(".thread-scroll");
+    if (!scrollEl) return;
+    if (hasOpenBottomPinDrifted(rt, scrollEl)) {
+      cancelOpenBottomPin(tileEl);
+      return;
+    }
+    scrollEl.scrollTop = scrollEl.scrollHeight;
+    rt.openBottomPinnedTop = scrollEl.scrollTop;
+    syncLatestPill(scrollEl, tileEl);
+    scheduleUpdateTurnNav(tileEl);
+  });
+}
+
+function scheduleOpenBottomSettle(tileEl) {
+  const rt = tileRuntimeState.get(tileEl);
+  if (!rt || !rt.openBottomPin) return;
+  if (rt.openBottomTimer) {
+    clearTimeout(rt.openBottomTimer);
+    rt.openBottomTimer = 0;
+  }
+  if (isTileThreadLoading(tileEl)) {
+    rt.openBottomHardDeadline = 0;
+    return;
+  }
+  const now = Date.now();
+  if (!rt.openBottomHardDeadline) {
+    rt.openBottomHardDeadline = now + OPEN_BOTTOM_MAX_MS;
+  }
+  const remaining = rt.openBottomHardDeadline - now;
+  if (remaining <= 0) {
+    cancelOpenBottomPin(tileEl);
+    return;
+  }
+  const delay = Math.min(OPEN_BOTTOM_QUIET_MS, remaining);
+  const onCheck = () => {
+    rt.openBottomTimer = 0;
+    if (!rt.openBottomPin) return;
+    if (isTileThreadLoading(tileEl)) {
+      rt.openBottomHardDeadline = 0;
+      return;
+    }
+    if (Date.now() < rt.openBottomHardDeadline && hasPendingVisibleOpenContent(tileEl)) {
+      const nextDelay = Math.min(OPEN_BOTTOM_RECHECK_MS, Math.max(16, rt.openBottomHardDeadline - Date.now()));
+      rt.openBottomTimer = setTimeout(onCheck, nextDelay);
+      return;
+    }
+    cancelOpenBottomPin(tileEl);
+  };
+  rt.openBottomTimer = setTimeout(onCheck, delay);
+}
+
+function scrollOpenTileToBottom(tileEl, scrollElArg = null, opts = {}) {
+  if (!tileEl) return;
+  const rt = tileRuntimeState.get(tileEl);
+  if (!rt || !rt.openBottomPin || tileEl.isConnected === false) return;
+  const scrollEl = scrollElArg || tileEl.querySelector(".thread-scroll");
+  if (!scrollEl) return;
+  if (!opts.forceWrite && hasOpenBottomPinDrifted(rt, scrollEl)) {
+    cancelOpenBottomPin(tileEl);
+    return;
+  }
+  scrollEl.scrollTop = scrollEl.scrollHeight;
+  rt.openBottomPinnedTop = scrollEl.scrollTop;
+  observeOpenBottomTimeline(tileEl, scrollEl);
+  syncLatestPill(scrollEl, tileEl);
+  scheduleUpdateTurnNav(tileEl);
+  scheduleOpenBottomRAF(tileEl);
+  scheduleOpenBottomSettle(tileEl);
+}
+
+function armOpenBottomPin(tileEl) {
+  if (!tileEl || (tileEl.dataset && tileEl.dataset.toolKind)) return;
+  clearTurnJumpPending(tileEl);
+  const rt = getTileRuntime(tileEl);
+  rt.openBottomPin = true;
+  rt.openBottomPinnedTop = -1;
+  rt.openBottomHardDeadline = 0;
+  const scrollEl = tileEl.querySelector(".thread-scroll");
+  if (scrollEl && scrollEl.style && !rt.openBottomAnchorSaved) {
+    rt.openBottomAnchorSaved = true;
+    rt.openBottomPrevOverflowAnchor = scrollEl.style.overflowAnchor || "";
+    scrollEl.style.overflowAnchor = "none";
+  }
+  if (scrollEl && tileEl.isConnected !== false) {
+    scrollOpenTileToBottom(tileEl, scrollEl, { forceWrite: true });
   }
 }
 
@@ -9804,6 +10069,7 @@ function jumpUserTurn(dir, tileElArg = null) {
   if (!tileEl) return;
   const scrollEl = tileEl.querySelector(".thread-scroll");
   if (!scrollEl) return;
+  cancelOpenBottomPin(tileEl);
   const rt = getTileRuntime(tileEl);
   bumpTurnNavScrollActive(tileEl);
   const targets = computeTurnTargets(scrollEl);
@@ -9928,16 +10194,21 @@ function updateTileTimeline(tileEl, bot, pod, opts = {}) {
   const scrollEl = tileEl.querySelector(".thread-scroll");
   if (!scrollEl) return;
   if (!bot && (!pod || !isPodLocked(pod))) {
+    cancelOpenBottomPin(tileEl);
     scrollEl.innerHTML = emptyState();
     showLatestPill(false, tileEl);
     return;
   }
   if (pod && isPodLocked(pod)) {
+    cancelOpenBottomPin(tileEl);
     scrollEl.innerHTML = renderLockedThreadScreen(pod, bot);
     showLatestPill(false, tileEl);
     updateTurnNav(tileEl);
     syncSinglePaneLegacyIds();
     return;
+  }
+  if (hasOpenBottomPinDrifted(tileRuntimeState.get(tileEl), scrollEl)) {
+    cancelOpenBottomPin(tileEl);
   }
   const nearBottom = isNearBottom(scrollEl);
   const prevScroll = scrollEl.scrollTop;
@@ -9950,6 +10221,8 @@ function updateTileTimeline(tileEl, bot, pod, opts = {}) {
   syncSinglePaneLegacyIds();
   if (isTurnJumpActive(tileEl)) {
     scrollEl.scrollTop = prevScroll;
+  } else if (isOpenBottomPinActive(tileEl)) {
+    scrollOpenTileToBottom(tileEl, scrollEl, { forceWrite: true });
   } else if (opts.scroll === "stream") {
     const streamEl = scrollEl.querySelector(".msg-stream");
     if (streamEl) scrollForStreamingTurn(scrollEl, streamEl, tileEl);
@@ -10084,6 +10357,13 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
 
   if (prevMountKey !== nextMountKey) {
     tileEl.dataset.mountedKey = nextMountKey;
+    const rt = typeof tileRuntimeState !== "undefined" ? tileRuntimeState.get(tileEl) : null;
+    if (rt) rt.detachedScrollSnap = null;
+    if (bot && !locked) {
+      if (typeof armOpenBottomPin === "function") armOpenBottomPin(tileEl);
+    } else if (typeof cancelOpenBottomPin === "function") {
+      cancelOpenBottomPin(tileEl);
+    }
     updateTileBanner(tileEl, bot, pod);
     updateTileTimeline(tileEl, bot, pod, { scroll: opts.scroll ?? "bottom" });
     if (composerSlot) {
@@ -10093,6 +10373,9 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
       } else {
         mountComposer(bot, tileEl);
       }
+    }
+    if (bot && !locked && tileEl.isConnected !== false && typeof scrollOpenTileToBottom === "function") {
+      scrollOpenTileToBottom(tileEl);
     }
     return;
   }
@@ -11447,6 +11730,7 @@ function renderMainTiles(opts = {}) {
       scrollSnapshots.set(id, {
         scrollTop: sc.scrollTop,
         nearBottom: isNearBottom(sc),
+        mountedKey: el.dataset ? el.dataset.mountedKey || "" : "",
         activitySnap: snapshotActivityScroll(sc),
       });
     }
@@ -11469,6 +11753,17 @@ function renderMainTiles(opts = {}) {
   replaceMainTree(mainEl, treeDOM, multiTile, liveTiles);
   mainEl.dataset.topologyKey = topoKey;
 
+  // Preserve scroll positions of tiles that just left the DOM (e.g. hidden in
+  // narrow mode or behind a narrow tool tile) so they return where the user left them.
+  for (const [id, snap] of scrollSnapshots) {
+    const el = mountedTileEls.get(id);
+    if (el && !el.isConnected) {
+      const rt = getTileRuntime(el);
+      rt.detachedScrollSnap = snap;
+      rt.openBottomPinnedTop = -1;
+    }
+  }
+
   // Restore scroll positions and banner slots (since single <-> multi moves
   // global auto-lock warnings between per-tile banner and global banner).
   for (const leaf of visibleLeaves) {
@@ -11476,12 +11771,35 @@ function renderMainTiles(opts = {}) {
     if (!tileEl) continue;
     const { bot, pod } = resolveLeafBotAndPod(leaf);
     updateTileBanner(tileEl, bot, pod);
-    const snap = scrollSnapshots.get(leaf.id);
     const sc = tileEl.querySelector(".thread-scroll");
-    if (snap && sc) {
-      if (snap.nearBottom) sc.scrollTop = sc.scrollHeight;
-      else sc.scrollTop = snap.scrollTop;
+    if (!sc) continue;
+    const rt = getTileRuntime(tileEl);
+    const curKey = tileEl.dataset.mountedKey || "";
+    const liveSnap = scrollSnapshots.get(leaf.id);
+    const detachedSnap = rt.detachedScrollSnap;
+    rt.detachedScrollSnap = null;
+    const snap = liveSnap || detachedSnap;
+    const sameMounted = Boolean(snap && snap.mountedKey === curKey);
+    if (sameMounted) {
+      if (isOpenBottomPinActive(tileEl)) {
+        scrollOpenTileToBottom(tileEl, sc, { forceWrite: true });
+      } else if (snap.nearBottom) {
+        if (!liveSnap && bot && !(pod && isPodLocked(pod))) {
+          armOpenBottomPin(tileEl);
+        } else {
+          sc.scrollTop = sc.scrollHeight;
+          syncLatestPill(sc, tileEl);
+          scheduleUpdateTurnNav(tileEl);
+        }
+      } else {
+        sc.scrollTop = snap.scrollTop;
+        syncLatestPill(sc, tileEl);
+        scheduleUpdateTurnNav(tileEl);
+      }
       restoreActivityScroll(sc, snap.activitySnap);
+    } else if (bot && !(pod && isPodLocked(pod))) {
+      armOpenBottomPin(tileEl);
+    } else {
       syncLatestPill(sc, tileEl);
       scheduleUpdateTurnNav(tileEl);
     }
@@ -12476,6 +12794,7 @@ async function submitComposer(tileElArg = null) {
   });
   renderSidebar();
   clearTurnJumpPending(tileEl);
+  cancelOpenBottomPin(tileEl);
   updateThreadHead(bot);
   updateThreadBanner(bot, pod, tileEl);
   updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
@@ -14729,6 +15048,7 @@ function jumpToAlertMsg(seq, triggerEl = null) {
   const tileEl = resolveTileEl(triggerEl);
   const scrollEl = tileEl ? tileEl.querySelector(".thread-scroll") : $("#main .thread-scroll");
   if (!scrollEl) return;
+  cancelOpenBottomPin(tileEl);
   const escSeq = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(seq)) : String(seq);
   const el = scrollEl.querySelector(`[data-msg-seq="${escSeq}"]`);
   if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -21384,6 +21704,7 @@ async function loadThread(botId, opts = {}) {
   thread.loadingOlder = Boolean(opts.older);
   const tileElBefore = findTileElForBot(botId);
   if (tileElBefore) {
+    if (opts.older) cancelOpenBottomPin(tileElBefore);
     if (opts.older || !thread.loaded) {
       updateTileTimeline(tileElBefore, findBot(botId), pod, { scroll: opts.older ? "keep" : "bottom" });
     } else {
@@ -21471,6 +21792,7 @@ async function loadThread(botId, opts = {}) {
   const leafForBot = findTileLeafByBotId(state.tileRoot, botId);
   const tileElAfter = (leafForBot && getTileElById(leafForBot.id)) || findTileElForBot(botId);
   if (tileElAfter) {
+    if (opts.older) cancelOpenBottomPin(tileElAfter);
     const botNow = findBot(botId);
     const podNow = findPodForBot(botId);
     const leafNow =
@@ -33779,6 +34101,10 @@ function smartScroll(tileElArg = null) {
   if (isTurnJumpActive(tileEl)) return;
   const el = tileEl ? tileEl.querySelector(".thread-scroll") : null;
   if (!el) return;
+  if (isOpenBottomPinActive(tileEl)) {
+    scrollOpenTileToBottom(tileEl, el);
+    return;
+  }
   const streamEl = el.querySelector(".msg-stream");
   if (streamEl) scrollForStreamingTurn(el, streamEl, tileEl);
   else if (isNearBottom(el)) el.scrollTop = el.scrollHeight;
