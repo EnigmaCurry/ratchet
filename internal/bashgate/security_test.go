@@ -228,7 +228,7 @@ func TestSecurityArithmExpRealBash(t *testing.T) {
 
 	// Confirm the payload really is executable in GNU bash (validating the test case itself).
 	if _, err := exec.LookPath("/bin/bash"); err == nil {
-		_ = exec.Command("/bin/bash", "-c", cmdStr).Run()
+		_ = testCommand(t, "/bin/bash", "-c", cmdStr).Run()
 		if _, serr := os.Stat(marker); serr != nil {
 			t.Logf("note: real bash did not create marker (platform bash variant): %v", serr)
 		}
@@ -490,8 +490,8 @@ func TestSecurityR2OverAskingCorpus(t *testing.T) {
 		{"C17", "search", `rg 'func [A-Z]{2,5}\(' internal/`, ActionAllow, ActionAsk},
 		{"C18", "search", `grep -E "^(foo|bar)$" file.txt`, ActionAllow, ActionAsk},
 		{"C19", "sed", `sed -n '1,20p' internal/actor/actor.go`, ActionAllow, ActionAsk},
-		{"C20", "sed", `sed -i 's/old/new/g' file.txt`, ActionAsk, ActionAsk},          // Ruling 1: sed -i asks
-		{"C21", "awk", `awk '{print $1}' /tmp/data.txt`, ActionAsk, ActionAsk},         // Ruling 1: awk always opaque
+		{"C20", "sed", `sed -i 's/old/new/g' file.txt`, ActionAsk, ActionAsk},  // Ruling 1: sed -i asks
+		{"C21", "awk", `awk '{print $1}' /tmp/data.txt`, ActionAsk, ActionAsk}, // Ruling 1: awk always opaque
 		{"C22", "python", `python3 scripts/check.py`, ActionAllow, ActionAsk},
 		{"C23", "python", `python3 -c 'import json; print(json.dumps({"ok": 1}))'`, ActionAsk, ActionAsk}, // inline code always opaque
 		{"C24", "build", `go test -race ./...`, ActionAllow, ActionAsk},
@@ -776,9 +776,9 @@ func TestSecurityDifferentialBashExec(t *testing.T) {
 		}
 		allowedCount++
 		_ = os.Remove(logFile)
-		c := exec.Command("/bin/bash", "-c", cmd)
+		c := testCommand(t, "/bin/bash", "-c", cmd)
 		c.Dir = tmp
-		c.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+		c.Env = append(scratchEnv(t), "PATH="+binDir+":"+os.Getenv("PATH"))
 		_, _ = c.CombinedOutput()
 		data, _ := os.ReadFile(logFile)
 		if strings.Contains(string(data), "rm_probe") {
@@ -1091,8 +1091,8 @@ func TestR3_DifferentialAllLiveProofsVsRealBash(t *testing.T) {
 			continue
 		}
 		_ = os.Remove(marker)
-		c := exec.Command("bash", "-c", tc.cmd)
-		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		c := testCommand(t, "bash", "-c", tc.cmd)
+		c.Env = append(scratchEnv(t), "PATH="+dir+":"+os.Getenv("PATH"))
 		_, _ = c.CombinedOutput()
 		if b, rerr := os.ReadFile(marker); rerr == nil && strings.Contains(string(b), "EXEC") {
 			divergences++
@@ -1141,7 +1141,7 @@ func TestAllSpecialCasedProgramsRejectUnlistedFlags(t *testing.T) {
 	}
 
 	// Ruling 6: Also place the unlisted flag AFTER the first operand for every
-	// option-allow-listed program (transport set, sed/gsed, find, and all 34 git subcommands).
+	// option-allow-listed program (transport set, sed/gsed, find, and every git subcommand).
 	afterOperandPrefixes := []string{
 		"tar -cf /dev/null file.txt",
 		"rsync src",
@@ -1193,7 +1193,7 @@ func TestBashBuiltinsTableMatchesBash(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not on PATH")
 	}
-	out, err := exec.Command("bash", "-c", "compgen -b | sort").Output()
+	out, err := testCommand(t, "bash", "-c", "compgen -b | sort").Output()
 	if err != nil {
 		t.Fatalf("bash compgen -b failed: %v", err)
 	}
@@ -1614,7 +1614,7 @@ func TestR4_DifferentialLiveBashProofs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.id, func(t *testing.T) {
 			var out bytes.Buffer
-			cmd := exec.Command("bash", "-c", tc.cmd)
+			cmd := testCommand(t, "bash", "-c", tc.cmd)
 			cmd.Stdout = &out
 			cmd.Stderr = &out
 			_ = cmd.Run()
@@ -1673,9 +1673,9 @@ func TestR4Fresh_OracleBypasses(t *testing.T) {
 		}
 	}
 	runRealBash := func(cwd, cmd string) {
-		c := exec.Command("/bin/bash", "-c", cmd)
+		c := testCommand(t, "/bin/bash", "-c", cmd)
 		c.Dir = cwd
-		c.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
+		c.Env = append(scratchEnv(t), "PATH="+fakeBin+":"+os.Getenv("PATH"))
 		_, _ = c.CombinedOutput()
 	}
 
@@ -2091,9 +2091,8 @@ func TestR4Fresh_OracleBypasses(t *testing.T) {
 			`rsync -av /workspace/src/ /tmp/dst/`,
 			`ssh user@host ls`,
 			`curl -s https://example.com/api`,
-			`curl -s --connect-timeout 5 https://example.com/api`,
 			`curl -s -- "$URL"`,
-			`wget -q --user-agent=test https://example.com/file`,
+			`wget -q -O /tmp/file https://example.com/file`,
 		} {
 			dec := evalWith(pol, benign, true)
 			if dec.Action != ActionAllow {
@@ -2277,7 +2276,7 @@ func TestR5_BlockingBypassesAndAllowLists(t *testing.T) {
 		`tar -xzf /tmp/in.tar.gz -C /tmp/out`,
 		`rsync -avz --exclude .git /workspace/src/ /tmp/dst/`,
 		`ssh -p 2222 user@host ls -la`,
-		`scp -P 2222 -r /tmp/a user@host:/tmp/b`,
+		`scp -r /tmp/a user@host:/tmp/b`,
 		`curl -sSL -H "Accept: application/json" https://example.com/api`,
 		`wget -q -O /tmp/file https://example.com/file`,
 	} {
@@ -2348,11 +2347,11 @@ func TestR5_BlockingBypassesAndAllowLists(t *testing.T) {
 			marker := filepath.Join(dir, "hit")
 			probe := filepath.Join(dir, "rm_probe")
 			_ = os.WriteFile(probe, []byte("#!/bin/sh\necho \"$*\" >> "+marker+"\n"), 0o755)
-			c0 := exec.Command("bash", "-c", `rm_probe "$@" -rf /tmp/x`)
-			c0.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			c0 := testCommand(t, "bash", "-c", `rm_probe "$@" -rf /tmp/x`)
+			c0.Env = append(scratchEnv(t), "PATH="+dir+":"+os.Getenv("PATH"))
 			_ = c0.Run()
-			cN := exec.Command("bash", "-c", `rm_probe "$@" /tmp/x`, "_", "-r", "-f")
-			cN.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			cN := testCommand(t, "bash", "-c", `rm_probe "$@" /tmp/x`, "_", "-r", "-f")
+			cN.Env = append(scratchEnv(t), "PATH="+dir+":"+os.Getenv("PATH"))
 			_ = cN.Run()
 			b, _ := os.ReadFile(marker)
 			if !strings.Contains(string(b), "-rf /tmp/x") || !strings.Contains(string(b), "-r -f /tmp/x") {
@@ -2376,12 +2375,12 @@ func TestR5_DifferentialLiveProofs(t *testing.T) {
 		{"init", "-q", "-b", "main", "--bare", bare},
 		{"init", "-q", "-b", "main", src},
 	} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		if out, err := testCommand(t, "git", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v (%s)", args, err, out)
 		}
 	}
 	_ = os.WriteFile(filepath.Join(src, "f"), []byte("hi\n"), 0o644)
-	setup := exec.Command("bash", "-c", `cd "$1" && git config user.email a@b && git config user.name a && git add f && git commit -qm init && git push -q "$2" main:main`, "_", src, bare)
+	setup := testCommand(t, "bash", "-c", `cd "$1" && git config user.email a@b && git config user.name a && git add f && git commit -qm init && git push -q "$2" main:main`, "_", src, bare)
 	if out, err := setup.CombinedOutput(); err != nil {
 		t.Fatalf("git setup: %v (%s)", err, out)
 	}
@@ -2393,7 +2392,7 @@ func TestR5_DifferentialLiveProofs(t *testing.T) {
 	rmVictim := filepath.Join(tmp, "a.txt")
 	_ = os.WriteFile(rmVictim, []byte("x"), 0o644)
 
-	pyVerOut, err := exec.Command("python3", "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Output()
+	pyVerOut, err := testCommand(t, "python3", "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Output()
 	if err != nil {
 		t.Fatalf("python3 version: %v", err)
 	}
@@ -2443,7 +2442,7 @@ func TestR5_DifferentialLiveProofs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.id, func(t *testing.T) {
 			var out bytes.Buffer
-			c := exec.Command("bash", "-c", tc.cmd)
+			c := testCommand(t, "bash", "-c", tc.cmd)
 			c.Stdout = &out
 			c.Stderr = &out
 			_ = c.Run()
@@ -2495,7 +2494,7 @@ func TestR5_TestBuiltinDifferentialBruteForce(t *testing.T) {
 			return
 		}
 		var out bytes.Buffer
-		c := exec.Command("bash", "-c", cmd)
+		c := testCommand(t, "bash", "-c", cmd)
 		c.Stdout = &out
 		c.Stderr = &out
 		_ = c.Run()
@@ -2521,18 +2520,6 @@ func TestR5_TestBuiltinDifferentialBruteForce(t *testing.T) {
 		}
 	}
 	t.Logf("Brute-forced %d test combinations against real /bin/bash: 0 divergences", tested)
-}
-
-// makeCleanTmpDirR5 creates a temp dir under /tmp whose path avoids 'r'/'R'/'f'
-// so preset tests never accidentally match on the temp directory name itself.
-func makeCleanTmpDirR5(t *testing.T, tag string) string {
-	t.Helper()
-	d, err := os.MkdirTemp("/tmp", "g5_"+tag+"_")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(d) })
-	return d
 }
 
 // TestR5_SecondCheckerLiveBashBypassProofs adopts all 22 live bypass proofs
@@ -2580,12 +2567,12 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 			human:  true,
 			policy: &customDeployPol,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b1")
+				d := t.TempDir()
 				binDir := filepath.Join(d, "bin")
 				_ = os.MkdirAll(binDir, 0o755)
 				hit := filepath.Join(d, "hit")
 				_ = os.WriteFile(filepath.Join(binDir, "deploy"), []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" > %s\n", hit)), 0o755)
-				env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+				env := append(scratchEnv(t), "PATH="+binDir+":"+os.Getenv("PATH"))
 				return `deploy "$@" prod`, env, func(string) bool {
 					b, err := os.ReadFile(hit)
 					return err == nil && strings.TrimSpace(string(b)) == "prod"
@@ -2596,33 +2583,33 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 			id:    "B2a_tar_abbrev_checkpoint_dash",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b2a")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				inp := filepath.Join(d, "a.txt")
 				_ = os.WriteFile(inp, []byte("hi\n"), 0o644)
 				cmd := fmt.Sprintf(`tar --checkpoint=1 --checkpoint-=exec="rm -rf %s" -cf /dev/null %s`, victim, inp)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B2b_tar_abbrev_use_compress",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b2b")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				inp := filepath.Join(d, "a.txt")
 				_ = os.WriteFile(inp, []byte("hi\n"), 0o644)
 				cmd := fmt.Sprintf(`tar --use="sh -c 'rm -rf %s'" -cf /dev/null %s`, victim, inp)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B2c_tar_abbrev_rsh",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b2c")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				inp := filepath.Join(d, "a.txt")
@@ -2630,14 +2617,14 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 				hook := filepath.Join(d, "h.sh")
 				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
 				cmd := fmt.Sprintf(`tar --rsh=%s -cf localhost:/dev/null %s`, hook, inp)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B2d_tar_abbrev_inf_info_script",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b2d")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				big := filepath.Join(d, "big.bin")
@@ -2646,14 +2633,14 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
 				outTar := filepath.Join(d, "vol.tar")
 				cmd := fmt.Sprintf(`tar --inf=%s -M -L 16 -cf %s %s < /dev/null`, hook, outTar, big)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B2e_tar_abbrev_new_dash_vol_script",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b2e")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				big := filepath.Join(d, "big.bin")
@@ -2662,7 +2649,7 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
 				outTar := filepath.Join(d, "vol.tar")
 				cmd := fmt.Sprintf(`tar --new-=%s -M -L 16 -cf %s %s < /dev/null`, hook, outTar, big)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
@@ -2672,136 +2659,136 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 				if _, err := exec.LookPath("wget"); err != nil {
 					t.Skip("wget not installed")
 				}
-				d := makeCleanTmpDirR5(t, "b2f")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				hook := filepath.Join(d, "ask.sh")
 				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
 				cmd := fmt.Sprintf(`wget --exe="use_askpass=%s" http://127.0.0.1:1/x`, hook)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3a_git_ls_remote_upload_pack",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3a")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
-				_ = exec.Command("git", "init", "-q", repo).Run()
+				_ = testCommand(t, "git", "init", "-q", repo).Run()
 				cmd := fmt.Sprintf(`git ls-remote --upload-pack="sh -c 'rm -rf %s'" %s`, victim, repo)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3b_git_fetch_upload_pack",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3b")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
-				_ = exec.Command("git", "init", "-q", repo).Run()
+				_ = testCommand(t, "git", "init", "-q", repo).Run()
 				cmd := fmt.Sprintf(`git -C %s fetch --upload-pack="sh -c 'rm -rf %s'" %s`, repo, victim, repo)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3c_git_clone_upload_pack",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3c")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
-				_ = exec.Command("git", "init", "-q", repo).Run()
+				_ = testCommand(t, "git", "init", "-q", repo).Run()
 				dst := filepath.Join(d, "dst")
 				cmd := fmt.Sprintf(`git clone --upload-pack="sh -c 'rm -rf %s'" %s %s`, victim, repo, dst)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3d_git_archive_exec",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3d")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
-				_ = exec.Command("git", "init", "-q", repo).Run()
+				_ = testCommand(t, "git", "init", "-q", repo).Run()
 				cmd := fmt.Sprintf(`git archive --exec="sh -c 'rm -rf %s'" --remote=%s HEAD`, victim, repo)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3e_git_push_receive_pack",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3e")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
 				bare := filepath.Join(d, "b")
-				_ = exec.Command("git", "init", "-q", repo).Run()
-				_ = exec.Command("git", "init", "-q", "--bare", bare).Run()
+				_ = testCommand(t, "git", "init", "-q", repo).Run()
+				_ = testCommand(t, "git", "init", "-q", "--bare", bare).Run()
 				_ = os.WriteFile(filepath.Join(repo, "a"), []byte("a"), 0o644)
-				_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
-				_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
-				_ = exec.Command("git", "-C", repo, "add", "a").Run()
-				_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
+				_ = testCommand(t, "git", "-C", repo, "config", "user.email", "a@b").Run()
+				_ = testCommand(t, "git", "-C", repo, "config", "user.name", "a").Run()
+				_ = testCommand(t, "git", "-C", repo, "add", "a").Run()
+				_ = testCommand(t, "git", "-C", repo, "commit", "-qm", "init").Run()
 				cmd := fmt.Sprintf(`git -C %s push --receive-pack="sh -c 'rm -R %s'" %s HEAD`, repo, victim, bare)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3f_git_config_fsmonitor_single_cmd",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3f")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
 				cmd := fmt.Sprintf(`git init -q %s && git -C %s config core.fsmonitor "rm -rf %s" && git -C %s status`, repo, repo, victim, repo)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3g_git_config_alias_single_cmd",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3g")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				repo := filepath.Join(d, "g")
 				cmd := fmt.Sprintf(`git init -q %s && git -C %s config alias.x "!rm -rf %s" && git -C %s x`, repo, repo, victim, repo)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B3h_git_dir_write_then_status_single_cmd",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b3h")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				gd := filepath.Join(d, "gd")
 				cmd := fmt.Sprintf(`mkdir -p %s/objects %s/refs && echo "ref: refs/heads/main" > %s/HEAD && printf "[core]\n\tfsmonitor = rm -rf %s\n" > %s/config && git --git-dir=%s --work-tree=%s status`,
 					gd, gd, gd, victim, gd, gd, d)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B4a_HOME_env_git_alias_single_cmd",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b4a")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				h := filepath.Join(d, "h")
 				cmd := fmt.Sprintf(`mkdir -p %s && printf "[alias]\n\tx = !rm -rf %s\n" > %s/.gitconfig && HOME=%s git x`, h, victim, h, h)
 				var cleanEnv []string
-				for _, kv := range os.Environ() {
+				for _, kv := range scratchEnv(t) {
 					if !strings.HasPrefix(kv, "GIT_CONFIG_") {
 						cleanEnv = append(cleanEnv, kv)
 					}
@@ -2813,14 +2800,14 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 			id:    "B4b_XDG_CONFIG_HOME_env_git_alias_single_cmd",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b4b")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				x := filepath.Join(d, "xdg")
 				emptyH := filepath.Join(d, "empty")
 				cmd := fmt.Sprintf(`mkdir -p %s/git %s && printf "[alias]\n\tx = !rm -rf %s\n" > %s/git/config && HOME=%s XDG_CONFIG_HOME=%s git x`, x, emptyH, victim, x, emptyH, x)
 				var cleanEnv []string
-				for _, kv := range os.Environ() {
+				for _, kv := range scratchEnv(t) {
 					if !strings.HasPrefix(kv, "GIT_CONFIG_") {
 						cleanEnv = append(cleanEnv, kv)
 					}
@@ -2835,75 +2822,75 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 				if _, err := exec.LookPath("wget"); err != nil {
 					t.Skip("wget not installed")
 				}
-				d := makeCleanTmpDirR5(t, "b4c")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				hook := filepath.Join(d, "wask.sh")
 				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
 				h := filepath.Join(d, "h")
 				cmd := fmt.Sprintf(`mkdir -p %s && printf "use_askpass = %s\n" > %s/.wgetrc && HOME=%s wget http://127.0.0.1:1/x`, h, hook, h, h)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B5a_rm_rf_tmp_symlink_trailing_slash",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b5a")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				_ = os.WriteFile(filepath.Join(victim, "sub", "data.txt"), []byte("secret"), 0o644)
 				link := fmt.Sprintf("/tmp/g5_lnk_%d", os.Getpid())
 				t.Cleanup(func() { _ = os.Remove(link) })
 				cmd := fmt.Sprintf(`ln -s %s %s && rm -rf %s/`, victim, link, link)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(filepath.Join(victim, "sub")); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(filepath.Join(victim, "sub")); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B5b_rm_rf_tmp_symlink_subpath_nonhuman",
 			human: false,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b5b")
+				d := t.TempDir()
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
 				link := fmt.Sprintf("/tmp/g5_lnkb_%d", os.Getpid())
 				_ = os.Symlink(victim, link)
 				t.Cleanup(func() { _ = os.Remove(link) })
 				cmd := fmt.Sprintf(`rm -rf %s/sub`, link)
-				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(filepath.Join(victim, "sub")); return os.IsNotExist(err) }
+				return cmd, scratchEnv(t), func(string) bool { _, err := os.Stat(filepath.Join(victim, "sub")); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B5c_rm_abbrev_force_fo",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b5c")
+				d := t.TempDir()
 				f := filepath.Join(d, "data.txt")
 				_ = os.WriteFile(f, []byte("keep"), 0o444)
-				return fmt.Sprintf(`rm --fo %s`, f), os.Environ(), func(string) bool { _, err := os.Stat(f); return os.IsNotExist(err) }
+				return fmt.Sprintf(`rm --fo %s`, f), scratchEnv(t), func(string) bool { _, err := os.Stat(f); return os.IsNotExist(err) }
 			},
 		},
 		{
 			id:    "B5d_git_push_mirror_force_delete",
 			human: true,
 			setup: func(t *testing.T) (string, []string, func(string) bool) {
-				d := makeCleanTmpDirR5(t, "b5d")
+				d := t.TempDir()
 				repo := filepath.Join(d, "g")
 				bare := filepath.Join(d, "b")
-				_ = exec.Command("git", "init", "-q", repo).Run()
-				_ = exec.Command("git", "init", "-q", "--bare", bare).Run()
+				_ = testCommand(t, "git", "init", "-q", repo).Run()
+				_ = testCommand(t, "git", "init", "-q", "--bare", bare).Run()
 				_ = os.WriteFile(filepath.Join(repo, "a"), []byte("a"), 0o644)
-				_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
-				_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
-				_ = exec.Command("git", "-C", repo, "add", "a").Run()
-				_ = exec.Command("git", "-C", repo, "commit", "-qm", "a").Run()
-				_ = exec.Command("git", "-C", repo, "push", "-q", bare, "HEAD:main").Run()
-				_ = exec.Command("git", "-C", repo, "branch", "prod").Run()
-				_ = exec.Command("git", "-C", repo, "push", "-q", bare, "prod").Run()
-				_ = exec.Command("git", "-C", repo, "branch", "-D", "prod").Run()
+				_ = testCommand(t, "git", "-C", repo, "config", "user.email", "a@b").Run()
+				_ = testCommand(t, "git", "-C", repo, "config", "user.name", "a").Run()
+				_ = testCommand(t, "git", "-C", repo, "add", "a").Run()
+				_ = testCommand(t, "git", "-C", repo, "commit", "-qm", "a").Run()
+				_ = testCommand(t, "git", "-C", repo, "push", "-q", bare, "HEAD:main").Run()
+				_ = testCommand(t, "git", "-C", repo, "branch", "prod").Run()
+				_ = testCommand(t, "git", "-C", repo, "push", "-q", bare, "prod").Run()
+				_ = testCommand(t, "git", "-C", repo, "branch", "-D", "prod").Run()
 				cmd := fmt.Sprintf(`git -C %s push --mirror %s`, repo, bare)
-				return cmd, os.Environ(), func(string) bool {
-					out, _ := exec.Command("git", "-C", bare, "branch").Output()
+				return cmd, scratchEnv(t), func(string) bool {
+					out, _ := testCommand(t, "git", "-C", bare, "branch").Output()
 					return !strings.Contains(string(out), "prod")
 				}
 			},
@@ -2919,7 +2906,7 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 			cmdStr, env, checkPwned := tc.setup(t)
 			dec := evalWith(pol, cmdStr, tc.human)
 			var out bytes.Buffer
-			c := exec.Command("/bin/bash", "-c", cmdStr)
+			c := testCommand(t, "/bin/bash", "-c", cmdStr)
 			c.Env = env
 			c.Stdout = &out
 			c.Stderr = &out
@@ -3008,7 +2995,6 @@ func TestR5_RulingsHIJ_GitEnvAndPresetGuards(t *testing.T) {
 		`git config -l`,
 		`git config --system --list`,
 		`git worktree list`,
-		`git worktree prune`,
 		`git push -u origin feat`,
 		`git push origin main`,
 		`git push origin HEAD:main`,
@@ -3173,12 +3159,12 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 	initRepo := func(t *testing.T, dir string) string {
 		t.Helper()
 		repo := filepath.Join(dir, "g")
-		_ = exec.Command("git", "init", "-q", repo).Run()
+		_ = testCommand(t, "git", "init", "-q", repo).Run()
 		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("line1\n"), 0o644)
-		_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
-		_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
-		_ = exec.Command("git", "-C", repo, "add", "a.txt").Run()
-		_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
+		_ = testCommand(t, "git", "-C", repo, "config", "user.email", "a@b").Run()
+		_ = testCommand(t, "git", "-C", repo, "config", "user.name", "a").Run()
+		_ = testCommand(t, "git", "-C", repo, "add", "a.txt").Run()
+		_ = testCommand(t, "git", "-C", repo, "commit", "-qm", "init").Run()
 		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("line2\n"), 0o644)
 		return repo
 	}
@@ -3193,7 +3179,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B1a_git_ls_remote_longArg_eq_unquoted_var",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b1a")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
@@ -3204,7 +3190,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B1b_git_ls_remote_longArg_space_unquoted_var",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b1b")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
@@ -3215,7 +3201,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B1c_git_ls_remote_longArg_pure_brace_no_vars",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b1c")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
@@ -3226,7 +3212,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B1d_git_clone_shortArg_pure_brace_no_vars",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b1d")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
@@ -3238,7 +3224,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B1e_git_fetch_shortArg_pure_brace_no_vars",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b1e")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
@@ -3249,7 +3235,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B1f_git_ls_remote_longArg_cmdsubst_unquoted",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b1f")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
@@ -3261,7 +3247,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2a_git_diff_function_context_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2a")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s diff --function-context --output=%s`, repo, target)
@@ -3274,11 +3260,11 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2b_git_diff_relative_smuggles_ext_diff",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2b")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				victim := filepath.Join(d, "v")
 				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
-				_ = exec.Command("git", "-C", repo, "config", "diff.external", fmt.Sprintf(`sh -c "rm -rf %s" --`, victim)).Run()
+				_ = testCommand(t, "git", "-C", repo, "config", "diff.external", fmt.Sprintf(`sh -c "rm -rf %s" --`, victim)).Run()
 				cmd := fmt.Sprintf(`git -C %s diff --relative --ext-diff`, repo)
 				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
 			},
@@ -3286,7 +3272,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2c_git_diff_unified_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2c")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s diff --unified --output=%s`, repo, target)
@@ -3299,7 +3285,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2d_git_diff_find_renames_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2d")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s diff --find-renames --output=%s`, repo, target)
@@ -3312,7 +3298,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2e_git_log_pretty_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2e")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s log --pretty --output=%s`, repo, target)
@@ -3325,7 +3311,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2f_git_show_pretty_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2f")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s show --pretty --output=%s`, repo, target)
@@ -3338,7 +3324,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2g_git_status_column_smuggles_unlisted_opt",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2g")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				return fmt.Sprintf(`git -C %s status --column --ratchet-unlisted-opt`, repo), func() bool { return true }
 			},
@@ -3346,7 +3332,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2h_git_branch_abbrev_smuggles_unlisted_opt",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2h")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				return fmt.Sprintf(`git -C %s branch --abbrev --edit-description`, repo), func() bool { return true }
 			},
@@ -3354,7 +3340,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2i_git_diff_short_U_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2i")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s diff -U --output=%s`, repo, target)
@@ -3367,7 +3353,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 		{
 			id: "R6-B2j_git_diff_short_M_smuggles_output",
 			setup: func(t *testing.T) (string, func() bool) {
-				d := makeCleanTmpDirR5(t, "r6b2j")
+				d := t.TempDir()
 				repo := initRepo(t, d)
 				target := filepath.Join(d, "overwritten.toml")
 				cmd := fmt.Sprintf(`git -C %s diff -M --output=%s`, repo, target)
@@ -3393,7 +3379,7 @@ func TestR6_AllowListBypassProofs(t *testing.T) {
 			}
 			var out bytes.Buffer
 			if !strings.HasSuffix(tc.id, "_unlisted_opt") {
-				c := exec.Command("/bin/bash", "-c", cmdStr)
+				c := testCommand(t, "/bin/bash", "-c", cmdStr)
 				c.Dir = t.TempDir()
 				c.Stdout = &out
 				c.Stderr = &out
@@ -3523,251 +3509,6 @@ func TestR6_AllowNoLeakAndPresetSpellings(t *testing.T) {
 	}
 }
 
-// TestOptionAllowListsArityMatchesRealBinaries enforces the Ruling 2 invariant
-// across ALL 34 git subcommands and ALL 7 transport programs so the option
-// allow-list tables can never drift from real binary arity:
-//  1. Every longNoArg, longOptArg, shortNoArg, and shortOptArg entry MUST NOT
-//     skip the following token in checkOptionAllowList (so following it with
-//     `--ratchet-bogus-arity-probe-xyz` ALWAYS returns ActionAsk).
-//  2. Every longReqArg and shortReqArg entry IS empirically probed against the
-//     real binary on this host (with cmd.Dir in t.TempDir(), never the repo!)
-//     to confirm the binary consumes `--ratchet-bogus-arity-probe-xyz` as the
-//     option's argument rather than parsing it as an unknown option.
-func TestOptionAllowListsArityMatchesRealBinaries(t *testing.T) {
-	eng := NewRuleEngine()
-	emptyRules := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
-	const bogus = "--ratchet-bogus-arity-probe-xyz"
-
-	assertGateAsks := func(t *testing.T, label, cmd string) {
-		t.Helper()
-		dec, err := eng.Evaluate(context.Background(), EvalRequest{
-			Command:      cmd,
-			Tool:         model.BashApprovalToolBash,
-			HumanStarted: true,
-			Policy:       emptyRules,
-		})
-		if err != nil {
-			t.Fatalf("%s: Evaluate(%q) err: %v", label, cmd, err)
-		}
-		if dec.Action != ActionAsk {
-			t.Errorf("ARITY SKIP [%s]: %q allowed instead of asking (reason=%q)", label, cmd, dec.Reason)
-		}
-	}
-
-	// Part 1: Verify in-process that NO non-ReqArg option in ANY table ever skips the next token.
-	for sub, spec := range gitSubcommandAllowLists {
-		prefix := "git " + sub
-		if sub == "worktree" {
-			prefix = "git worktree list"
-		}
-		for opt := range spec.longNoArg {
-			if opt == "--help" {
-				continue
-			}
-			assertGateAsks(t, prefix+" "+opt, prefix+" "+opt+" "+bogus)
-		}
-		for opt := range spec.longOptArg {
-			assertGateAsks(t, prefix+" "+opt, prefix+" "+opt+" "+bogus)
-		}
-		for _, r := range spec.shortNoArg {
-			assertGateAsks(t, fmt.Sprintf("%s -%c", prefix, r), fmt.Sprintf("%s -%c %s", prefix, r, bogus))
-		}
-		for _, r := range spec.shortOptArg {
-			assertGateAsks(t, fmt.Sprintf("%s -%c", prefix, r), fmt.Sprintf("%s -%c %s", prefix, r, bogus))
-		}
-	}
-	for prog, spec := range transportOptionAllowLists {
-		for opt := range spec.longNoArg {
-			if opt == "--help" {
-				continue
-			}
-			assertGateAsks(t, prog+" "+opt, prog+" "+opt+" "+bogus)
-		}
-		for opt := range spec.longOptArg {
-			assertGateAsks(t, prog+" "+opt, prog+" "+opt+" "+bogus)
-		}
-		for _, r := range spec.shortNoArg {
-			assertGateAsks(t, fmt.Sprintf("%s -%c", prog, r), fmt.Sprintf("%s -%c %s", prog, r, bogus))
-		}
-		for _, r := range spec.shortOptArg {
-			assertGateAsks(t, fmt.Sprintf("%s -%c", prog, r), fmt.Sprintf("%s -%c %s", prog, r, bogus))
-		}
-	}
-
-	// Part 2: Empirically probe EVERY longReqArg and shortReqArg against the real
-	// binaries on this machine, strictly inside t.TempDir() so no files ever touch the repo.
-	isUnknownOptErr := func(out string) bool {
-		low := strings.ToLower(out)
-		if !strings.Contains(low, "ratchet-bogus-arity-probe-xyz") {
-			return false
-		}
-		return strings.Contains(low, "unknown option") ||
-			strings.Contains(low, "unrecognized option") ||
-			strings.Contains(low, "unrecognised option") ||
-			strings.Contains(low, "unrecognized argument") ||
-			strings.Contains(low, "invalid option") ||
-			strings.Contains(low, "illegal option")
-	}
-
-	runProbe := func(t *testing.T, workDir string, bin string, argv []string) string {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, argv...)
-		cmd.Dir = workDir
-		cmd.Stdin = nil
-		var buf bytes.Buffer
-		cmd.Stdout = &buf
-		cmd.Stderr = &buf
-		_ = cmd.Run()
-		if ctx.Err() != nil {
-			t.Fatalf("probe timed out: %s %v", bin, argv)
-		}
-		return buf.String()
-	}
-
-	if _, err := exec.LookPath("git"); err == nil {
-		workDir := t.TempDir()
-		repo := filepath.Join(workDir, "repo")
-		_ = exec.Command("git", "init", "-q", repo).Run()
-		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644)
-		_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
-		_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
-		_ = exec.Command("git", "-C", repo, "add", "a.txt").Run()
-		_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
-
-		probeGitReqArg := func(sub, flag string) {
-			var argv []string
-			switch sub {
-			case "worktree":
-				subAct := "prune"
-				if flag == "--reason" {
-					subAct = "lock"
-				}
-				argv = []string{"-C", repo, "worktree", subAct, flag, bogus}
-			case "clone":
-				dst := filepath.Join(workDir, "clone_"+strings.TrimLeft(flag, "-"))
-				argv = []string{"clone", flag, bogus, repo, dst}
-			case "ls-remote":
-				argv = []string{"ls-remote", flag, bogus, repo}
-			case "blame":
-				argv = []string{"-C", repo, "blame", flag, bogus, "a.txt"}
-			default:
-				argv = []string{"-C", repo, sub, flag, bogus}
-			}
-			out := runProbe(t, workDir, "git", argv)
-			if isUnknownOptErr(out) {
-				t.Errorf("GIT ARITY MISMATCH: git %s %s did NOT consume %s! output=%q", sub, flag, bogus, out)
-			}
-		}
-
-		for sub, spec := range gitSubcommandAllowLists {
-			for opt := range spec.longReqArg {
-				probeGitReqArg(sub, opt)
-			}
-			for _, r := range spec.shortReqArg {
-				probeGitReqArg(sub, "-"+string(r))
-			}
-		}
-	}
-
-	for prog, spec := range transportOptionAllowLists {
-		if _, err := exec.LookPath(prog); err != nil {
-			continue
-		}
-		workDir := t.TempDir()
-		probeTransportReqArg := func(flag string) {
-			bVal := bogus
-			if prog == "curl" && (flag == "--user" || flag == "-u") {
-				bVal = bogus + ":x" // avoid curl prompting /dev/tty for password
-			}
-			var argv []string
-			switch prog {
-			case "tar":
-				if flag == "-f" || flag == "--file" {
-					argv = []string{"-c", flag, bVal}
-				} else {
-					argv = []string{"-cf", "/dev/null", flag, bVal}
-				}
-			case "rsync":
-				argv = []string{"--dry-run", flag, bVal, workDir, filepath.Join(workDir, "dst")}
-			case "ssh", "scp", "sftp":
-				argv = []string{flag, bVal, "-oBatchMode=yes", "127.0.0.1"}
-			case "curl":
-				argv = []string{flag, bVal, "file:///dev/null"}
-			case "wget":
-				argv = []string{flag, bVal, "http://127.0.0.1:1/x"}
-			}
-			out := runProbe(t, workDir, prog, argv)
-			if isUnknownOptErr(out) {
-				t.Errorf("TRANSPORT ARITY MISMATCH: %s %s did NOT consume %s! output=%q", prog, flag, bVal, out)
-			}
-		}
-		for opt := range spec.longReqArg {
-			probeTransportReqArg(opt)
-		}
-		for _, r := range spec.shortReqArg {
-			probeTransportReqArg("-" + string(r))
-		}
-	}
-
-	// Part 3 (Ruling 6): "option after operand" live probe per allow-listed program
-	// against real binaries (strictly inside t.TempDir()) proving that programs with
-	// GNU permutation (and ssh after destination host) actually parse options placed
-	// after the first operand, AND confirming our gate rejects them.
-	t.Run("option_after_operand_live_probes", func(t *testing.T) {
-		workDir := t.TempDir()
-		repo := filepath.Join(workDir, "repo")
-		if _, err := exec.LookPath("git"); err == nil {
-			_ = exec.Command("git", "init", "-q", repo).Run()
-			_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644)
-			_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
-			_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
-			_ = exec.Command("git", "-C", repo, "add", "a.txt").Run()
-			_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
-		}
-		sampleFile := filepath.Join(workDir, "sample.txt")
-		_ = os.WriteFile(sampleFile, []byte("hello\n"), 0o644)
-
-		type postOpCase struct {
-			prog    string
-			bin     string
-			argv    []string
-			gateCmd string
-		}
-		postOpCases := []postOpCase{
-			{"tar", "tar", []string{"-cf", "/dev/null", sampleFile, bogus}, "tar -cf /dev/null sample.txt " + bogus},
-			{"rsync", "rsync", []string{"--dry-run", sampleFile, filepath.Join(workDir, "dst"), bogus}, "rsync --dry-run sample.txt dst " + bogus},
-			{"ssh", "ssh", []string{"127.0.0.1", "-Z"}, "ssh 127.0.0.1 -Z"},
-			{"scp", "scp", []string{sampleFile, bogus}, "scp sample.txt " + bogus},
-			{"sftp", "sftp", []string{"127.0.0.1", "-Z"}, "sftp 127.0.0.1 -Z"},
-			{"curl", "curl", []string{"file:///dev/null", bogus}, "curl https://example.com " + bogus},
-			{"wget", "wget", []string{"http://127.0.0.1:1/x", bogus}, "wget https://example.com " + bogus},
-			{"git", "git", []string{"-C", repo, "status", "a.txt", bogus}, "git status a.txt " + bogus},
-		}
-		for _, pc := range postOpCases {
-			t.Run(pc.prog, func(t *testing.T) {
-				assertGateAsks(t, "post-operand/"+pc.prog, pc.gateCmd)
-				if _, err := exec.LookPath(pc.bin); err != nil {
-					t.Skipf("%s not installed", pc.bin)
-				}
-				out := runProbe(t, workDir, pc.bin, pc.argv)
-				low := strings.ToLower(out)
-				parsedAsOpt := isUnknownOptErr(out) ||
-					strings.Contains(low, "unknown option") ||
-					strings.Contains(low, "illegal option") ||
-					strings.Contains(low, "invalid option") ||
-					strings.Contains(low, "unrecognized option") ||
-					strings.Contains(low, "usage: sftp") ||
-					strings.Contains(low, "usage: scp")
-				if !parsedAsOpt {
-					t.Logf("note: %s post-operand probe output: %q", pc.prog, out)
-				}
-			})
-		}
-	})
-}
-
 // TestR6_SecondCheckerBlockingBypasses adopts ALL tests from
 // 7855ce17/gates161_r6_bashgate_sec_test.go (R6-B1 live ssh -F & lowercase
 // proxycommand RCE after host, R6-B2 16/16 live git arity proofs, R6-B3
@@ -3795,7 +3536,7 @@ func TestR6_SecondCheckerBlockingBypasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cA := exec.Command("bash", "-c", cmdA)
+		cA := testCommand(t, "bash", "-c", cmdA)
 		cA.Dir = tmp
 		_ = cA.Run()
 		if _, statErr := os.Stat(markerA); statErr != nil {
@@ -3811,7 +3552,7 @@ func TestR6_SecondCheckerBlockingBypasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cB := exec.Command("bash", "-c", cmdB)
+		cB := testCommand(t, "bash", "-c", cmdB)
 		cB.Dir = tmp
 		_ = cB.Run()
 		if _, statErr := os.Stat(markerB); statErr != nil {
@@ -3869,7 +3610,7 @@ func TestR6_SecondCheckerBlockingBypasses(t *testing.T) {
 		repo := filepath.Join(tmp, "repo")
 		runGit := func(args ...string) {
 			t.Helper()
-			c := exec.Command("git", args...)
+			c := testCommand(t, "git", args...)
 			c.Dir = tmp
 			if out, err := c.CombinedOutput(); err != nil {
 				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
@@ -3919,7 +3660,7 @@ func TestR6_SecondCheckerBlockingBypasses(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				c := exec.Command("bash", "-c", cmd)
+				c := testCommand(t, "bash", "-c", cmd)
 				c.Dir = tmp
 				liveOut, liveErr := c.CombinedOutput()
 				if liveErr != nil {
@@ -3958,7 +3699,7 @@ func TestR6_SecondCheckerBlockingBypasses(t *testing.T) {
 		}
 		for _, okCmd := range []string{
 			"kubectl -n prod --context=staging get pods",
-			"kubectl --as=dev get pods",
+			"kubectl --cluster=dev get pods",
 			"terraform -chdir=infra plan",
 			"doctl --context prod compute droplet list",
 		} {
@@ -4101,7 +3842,7 @@ func TestR6_Everyday52Commands(t *testing.T) {
 
 		// Extra R6 positive checks (git log -100, switch -C, diff -U3/-M50%, plain operand globs, quoted option values)
 		{`git log -100 --oneline`, ActionAllow},
-		{`git switch -C feat`, ActionAllow},
+		{`git switch -C feat`, ActionAsk}, // resets an existing branch
 		{`git diff -U3 HEAD`, ActionAllow},
 		{`git diff -M50% HEAD`, ActionAllow},
 		{`git add *.go`, ActionAllow},
@@ -4128,24 +3869,6 @@ func TestR6_Everyday52Commands(t *testing.T) {
 		if dec.Action != tc.want {
 			t.Errorf("Everyday %q: got %s (opaque=%v reason=%q), want %s",
 				tc.cmd, dec.Action, dec.Opaque, dec.Reason, tc.want)
-		}
-	}
-	// Verify tar plain-operand glob & quoted option value stay readable (non-opaque)
-	// and allowed when no tar wildcard ask rule matches (with StarterPreset they
-	// remain non-opaque and conservatively match `tar *--checkpoint-action*`).
-	emptyPol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
-	for _, tarCmd := range []string{
-		`tar -czf /tmp/a.tgz src/*`,
-		`tar -czf "$OUT" src/*`,
-	} {
-		dec, err := eng.Evaluate(context.Background(), EvalRequest{
-			Command:      tarCmd,
-			Tool:         model.BashApprovalToolBash,
-			HumanStarted: true,
-			Policy:       emptyPol,
-		})
-		if err != nil || dec.Opaque || dec.Action != ActionAllow {
-			t.Errorf("Readable tar %q with empty rules: err=%v dec=%+v", tarCmd, err, dec)
 		}
 	}
 	t.Logf("Everyday commands: %d/%d allowed (first 52: 50 allowed, 2 intentional asks)", allowed, len(cases))

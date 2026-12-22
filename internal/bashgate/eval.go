@@ -407,6 +407,28 @@ type astExtractor struct {
 	nonStaticCdCmds    int
 	hasPathOrInterpRun bool
 	pathOrInterpName   string
+
+	// leadingGlobReason is set when an operand such as `*` or `*.go` stands
+	// before `--` on an option-checked program. A file named like an option
+	// would then be read as one, so the script stays readable only when nothing
+	// else in it could have created such a file (see extract).
+	leadingGlobReason string
+	loopDepth         int
+	hasFileRedirect   bool
+}
+
+func (p *astExtractor) noteLeadingGlob(reason string) {
+	if reason == "" {
+		return
+	}
+	if p.loopDepth > 0 {
+		// A second pass of the loop would see files written by the first one.
+		p.failOpaque(reason)
+		return
+	}
+	if p.leadingGlobReason == "" {
+		p.leadingGlobReason = reason
+	}
 }
 
 func (p *astExtractor) failOpaque(reason string) {
@@ -442,6 +464,12 @@ func (p *astExtractor) leaveNode() {
 func (p *astExtractor) extract(file *syntax.File) {
 	p.walkNode(file, false)
 	if p.opaque {
+		return
+	}
+	// An operand glob that starts with a wildcard is readable only when every
+	// other command is a static `cd` and nothing is redirected to or from a file.
+	if p.leadingGlobReason != "" && (p.nonStaticCdCmds > 1 || p.hasFileRedirect) {
+		p.failOpaque(p.leadingGlobReason)
 		return
 	}
 	// Safe Subset (j): Run-after-anything rule.
@@ -634,8 +662,10 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 			p.failOpaque("uses non-standard while/until syntax")
 			return
 		}
+		p.loopDepth++
 		p.walkStmts(n.Cond, hasPipeOrStdin)
 		p.walkStmts(n.Do, hasPipeOrStdin)
+		p.loopDepth--
 
 	case *syntax.ForClause:
 		if n.Select {
@@ -659,7 +689,9 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 		if p.opaque {
 			return
 		}
+		p.loopDepth++
 		p.walkStmts(n.Do, hasPipeOrStdin)
+		p.loopDepth--
 
 	case *syntax.CaseClause:
 		if n.Braces {
@@ -757,6 +789,11 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 	if rd.N != nil && !isPlainUnsignedDecimal(rd.N.Value) {
 		p.failOpaque("uses a named file descriptor redirection")
 		return false, false
+	}
+
+	switch rd.Op {
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrAll, syntax.AppAll, syntax.RdrIn:
+		p.hasFileRedirect = true
 	}
 
 	switch rd.Op {
