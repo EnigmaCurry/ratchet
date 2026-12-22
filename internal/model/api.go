@@ -358,11 +358,12 @@ type InterviewAnswer struct {
 
 // InterviewReplyRequest is posted to POST /api/bots/{botID}/interview-reply.
 type InterviewReplyRequest struct {
-	InterviewID string            `json:"interview_id"`
-	Title       string            `json:"title,omitempty"`
-	Answers     []InterviewAnswer `json:"answers"`
-	Notes       string            `json:"notes,omitempty"`
-	Skipped     bool              `json:"skipped,omitempty"`
+	InterviewID          string            `json:"interview_id"`
+	Title                string            `json:"title,omitempty"`
+	Answers              []InterviewAnswer `json:"answers"`
+	Notes                string            `json:"notes,omitempty"`
+	Skipped              bool              `json:"skipped,omitempty"`
+	ConfirmCrossEndpoint bool              `json:"confirm_cross_endpoint,omitempty"`
 }
 
 // SecretPrompt is stored as JSON in a role="tool", event_type="secret_prompt"

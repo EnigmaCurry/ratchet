@@ -970,14 +970,20 @@ func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error
 	}
 	// Reopen a closed task before delivering back to it, refusing to silently
 	// activate a cross-endpoint pinned task on an encrypted or share-enabled Pod.
+	// Re-fetch the live parent bot from the store rather than trusting tc.bot so
+	// mid-turn parent model or share-flag changes are enforced immediately.
 	if task.TaskStatus == model.TaskStatusClosed {
 		if strings.TrimSpace(task.LLMModelID) != "" {
+			liveParent, perr := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
+			if perr != nil {
+				return "", fmt.Errorf("cannot verify parent model state before reopening task %q: %w", taskID, perr)
+			}
 			ownerID := strings.TrimSpace(tc.pod.OwnerUserID)
 			if ownerID == "" {
 				ownerID = strings.TrimSpace(tc.pod.CreatedBy)
 			}
-			if (tc.pod.Encrypted || tc.bot.TaskShareParentContext) &&
-				model.AreConfiguredModelsCrossEndpoint(tc.ctx, e.deps.Store, ownerID, tc.bot.LLMModelID, task.LLMModelID) {
+			if (tc.pod.Encrypted || liveParent.TaskShareParentContext) &&
+				model.AreConfiguredModelsCrossEndpoint(tc.ctx, e.deps.Store, ownerID, liveParent.LLMModelID, task.LLMModelID) {
 				return "", fmt.Errorf("cannot automatically reopen closed task %q because its pinned model is on a different endpoint from this bot; ask the Pod owner to reopen it explicitly", taskID)
 			}
 		}

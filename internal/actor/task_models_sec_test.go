@@ -1417,3 +1417,111 @@ func TestSec165R3SendToTaskRefusesClosedCrossEndpointReopen(t *testing.T) {
 		t.Fatalf("expected plainTask to remain closed, got %q", gotPlain.TaskStatus)
 	}
 }
+
+// TestSec165R4Fresh_SendToTaskMidTurnStaleParentBypass verifies R4-R1:
+// toolSendToTask re-fetches the live parent bot from the store rather than
+// checking stale tc.bot.LLMModelID / tc.bot.TaskShareParentContext, so mid-turn
+// parent model switches or share=true changes still refuse auto-reopening a
+// closed cross-endpoint pinned task.
+func TestSec165R4Fresh_SendToTaskMidTurnStaleParentBypass(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "r4-stale-stt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	v := vault.New()
+	st.SetKeyring(v)
+
+	owner, _ := st.CreateUser(ctx, model.User{ID: "u-owner", Username: "owner", Role: model.UserRoleAdmin})
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: owner.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:18101/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: owner.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:18102/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: owner.ID, ModelID: "m-a", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: owner.ID, ModelID: "m-b", SupportsTools: true, Enabled: true})
+
+	// Case 1: Encrypted Pod, parent switches EP-A -> EP-B mid-turn.
+	encPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-enc-stale", Slug: "enc-stale", OwnerUserID: owner.ID, CreatedBy: owner.ID, Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.UnlockPodWithDEK(encPod, make([]byte, 32))
+	parentEnc, err := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "coder", LLMModelID: mA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskEnc, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentEnc.ID, TaskTitle: "Closed EP-A", LLMModelID: mA.ID, TaskOrigin: model.TaskOriginUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.MarkTaskReportedToParent(ctx, taskEnc.ID)
+	_, _ = st.CloseTask(ctx, taskEnc.ID, "done")
+
+	staleParentEnc := parentEnc
+	parentEnc.LLMModelID = mB.ID
+	if _, err := st.UpdateBot(ctx, parentEnc); err != nil {
+		t.Fatal(err)
+	}
+
+	fl := newFakeLLM()
+	fl.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		return model.ChatResponse{Content: "ok"}, true
+	}
+	engCtx, engCancel := context.WithCancel(ctx)
+	eng := NewEngine(Deps{
+		Cfg:       config.Config{MaxBotHops: 4},
+		Store:     st,
+		Sandbox:   newFakeSandbox(),
+		LLM:       fl,
+		Searcher:  &fakeSearcher{},
+		Fetcher:   &fakeFetcher{},
+		Skills:    &fakeSkills{},
+		Blobs:     newFakeBlobs(),
+		Compactor: &fakeCompactor{},
+		Hub:       NewEventHub(),
+	})
+	_ = eng.Start(engCtx)
+	t.Cleanup(func() {
+		engCancel()
+		eng.Wait()
+	})
+	_, err1 := eng.toolSendToTask(&toolCtx{engine: eng, ctx: ctx, pod: encPod, bot: staleParentEnc}, map[string]any{
+		"task_id": taskEnc.ID,
+		"message": "revise after parent moved to EP-B",
+	})
+	gotEnc, _ := st.GetBot(ctx, taskEnc.ID)
+	if err1 == nil || gotEnc.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("R4-R1 (encrypted mid-turn parent EP-A->EP-B): expected refusal & closed task, got err=%v status=%s", err1, gotEnc.TaskStatus)
+	}
+
+	// Case 2: Unencrypted Pod, parent starts share=false (EP-B, closed task EP-A), owner turns share=true mid-turn.
+	plainPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-plain-stale", Slug: "plain-stale", OwnerUserID: owner.ID, CreatedBy: owner.ID, Encrypted: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentPlain, err := st.CreateBot(ctx, model.Bot{PodID: plainPod.ID, Name: "coder2", LLMModelID: mB.ID, TaskShareParentContext: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskPlain, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentPlain.ID, TaskTitle: "Closed EP-A Plain", LLMModelID: mA.ID, TaskOrigin: model.TaskOriginUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.MarkTaskReportedToParent(ctx, taskPlain.ID)
+	_, _ = st.CloseTask(ctx, taskPlain.ID, "done")
+
+	staleParentPlain := parentPlain
+	parentPlain.TaskShareParentContext = true
+	if _, err := st.UpdateBot(ctx, parentPlain); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err2 := eng.toolSendToTask(&toolCtx{engine: eng, ctx: ctx, pod: plainPod, bot: staleParentPlain}, map[string]any{
+		"task_id": taskPlain.ID,
+		"message": "revise after owner enabled share=true",
+	})
+	gotPlain, _ := st.GetBot(ctx, taskPlain.ID)
+	if err2 == nil || gotPlain.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("R4-R1 (unencrypted mid-turn share false->true): expected refusal & closed task, got err=%v status=%s", err2, gotPlain.TaskStatus)
+	}
+}

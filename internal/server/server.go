@@ -3555,15 +3555,15 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if !s.enforceReopenTaskCrossEndpointPolicy(w, r, pod, bot, false) {
-		return
-	}
-	if !s.requireBotLLMReady(w, r, pod, bot, true) {
-		return
-	}
 	var req model.InterviewReplyRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.enforceReopenTaskCrossEndpointPolicy(w, r, pod, bot, req.ConfirmCrossEndpoint) {
+		return
+	}
+	if !s.requireBotLLMReady(w, r, pod, bot, true) {
 		return
 	}
 	msg, err := s.deps.Actor.SubmitInterviewReply(r.Context(), r.PathValue("botID"), s.deps.UserFromContext(r.Context()), req)

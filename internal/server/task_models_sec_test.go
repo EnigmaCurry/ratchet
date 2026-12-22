@@ -900,3 +900,244 @@ func TestSec165R3ArchiveRestorePre165SetsHoldsParentContext(t *testing.T) {
 		t.Fatalf("R3-R3: expected task with empty snapshot to keep HoldsParentContext=false")
 	}
 }
+
+// TestSec165R4Fresh_CraftedCheckpointOnlyArchiveEscapesHoldsParentContext verifies R4-R2:
+// Restoring a pre-#165 or crafted archive with HoldsParentContext=false, non-empty
+// TaskContextSnapshot, empty Messages, and a non-empty Checkpoints slice MUST infer
+// HoldsParentContext=true so compacted parent context cannot escape to another endpoint.
+func TestSec165R4Fresh_CraftedCheckpointOnlyArchiveEscapesHoldsParentContext(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, _, admin, _, _ := setupTaskModelsServerFixture(t)
+
+	pod, err := st.CreatePod(ctx, model.Pod{ID: "pod-cp-only", Slug: "cp-only", OwnerUserID: admin.ID, CreatedBy: admin.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := podArchiveManifest{
+		Version:     1,
+		SourcePodID: "pod-src-cp",
+		Bots: []podArchiveBotBundle{
+			{Bot: model.Bot{ID: "old-parent", Name: "coder", DisplayName: "Coder"}},
+		},
+		Tasks: []podArchiveBotBundle{
+			{
+				Bot:                 model.Bot{ID: "old-t-cp", ParentBotID: "old-parent", TaskTitle: "Checkpoint Only", TaskStatus: model.TaskStatusOpen, TaskSeq: 1, HoldsParentContext: false},
+				TaskContextSnapshot: "Parent secret context snapshot",
+				ActiveCheckpointID:  "cp-1",
+				Checkpoints: []model.Checkpoint{
+					{ID: "cp-1", SummaryMarkdown: "Compacted summary containing PARENT_SECRET_42"},
+				},
+			},
+		},
+	}
+
+	if _, _, err := srv.restorePodArchive(ctx, pod, manifest); err != nil {
+		t.Fatalf("restorePodArchive: %v", err)
+	}
+	parent, _ := st.GetBotByPodAndName(ctx, pod.ID, "coder")
+	tasks, _ := st.ListTasksByParent(ctx, parent.ID)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	if !tasks[0].HoldsParentContext {
+		t.Fatalf("R4-R2: checkpoint-only archive with snapshot restored HoldsParentContext=false")
+	}
+}
+
+// TestSec165R4Fresh_ReopenAuthzNonMemberAndConfirmReplay verifies non-member 404/locked,
+// non-owner confirm replay 403, owner no-confirm 409 with zero persisted messages, and
+// encrypted archive restore clearing closed cross-endpoint pinned tasks and share=true.
+func TestSec165R4Fresh_ReopenAuthzNonMemberAndConfirmReplay(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, v, admin, editor, doReq := setupTaskModelsServerFixture(t)
+
+	outsider, err := st.CreateUser(ctx, model.User{ID: "u-outsider", Username: "outsider", Role: model.UserRoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:18201/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:18202/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", SupportsTools: true, Enabled: true})
+
+	encPod, _ := st.CreatePod(ctx, model.Pod{ID: "pod-enc-r4", Slug: "enc-r4", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: true})
+	_ = st.SetPodMember(ctx, encPod.ID, editor.ID, model.PodRoleEditor)
+	v.UnlockPodWithDEK(encPod, make([]byte, 32))
+
+	bot, _ := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "coder", LLMModelID: mB.ID})
+	task, _ := st.CreateTask(ctx, model.Bot{ParentBotID: bot.ID, TaskTitle: "Closed Cross", LLMModelID: mA.ID})
+	_, _ = st.CloseTask(ctx, task.ID, "done")
+
+	v.LockPod(encPod.ID)
+	rrOutLocked := doReq(outsider.Username, http.MethodPost, "/api/bots/"+task.ID+"/reopen", map[string]any{"confirm_cross_endpoint": true})
+	if rrOutLocked.Code == http.StatusOK || rrOutLocked.Code == http.StatusConflict {
+		t.Fatalf("non-member on locked encrypted pod leaked policy or succeeded: %d %s", rrOutLocked.Code, rrOutLocked.Body.String())
+	}
+	v.UnlockPodWithDEK(encPod, make([]byte, 32))
+	rrOutUnlocked := doReq(outsider.Username, http.MethodPost, "/api/bots/"+task.ID+"/reopen", map[string]any{"confirm_cross_endpoint": true})
+	if rrOutUnlocked.Code != http.StatusForbidden && rrOutUnlocked.Code != http.StatusNotFound {
+		t.Fatalf("non-member on unlocked encrypted pod reopen = %d, want 403/404: %s", rrOutUnlocked.Code, rrOutUnlocked.Body.String())
+	}
+
+	rrEdReopen := doReq(editor.Username, http.MethodPost, "/api/bots/"+task.ID+"/reopen", map[string]any{"confirm_cross_endpoint": true})
+	if rrEdReopen.Code != http.StatusForbidden {
+		t.Fatalf("editor reopen with confirm_cross_endpoint=true = %d, want 403: %s", rrEdReopen.Code, rrEdReopen.Body.String())
+	}
+	rrEdMsg := doReq(editor.Username, http.MethodPost, "/api/bots/"+task.ID+"/messages", map[string]any{"content": "sneaky", "confirm_cross_endpoint": true})
+	if rrEdMsg.Code != http.StatusForbidden {
+		t.Fatalf("editor message with confirm_cross_endpoint=true = %d, want 403: %s", rrEdMsg.Code, rrEdMsg.Body.String())
+	}
+
+	rrOwnMsg := doReq(admin.Username, http.MethodPost, "/api/bots/"+task.ID+"/messages", map[string]any{"content": "hello"})
+	if rrOwnMsg.Code != http.StatusConflict {
+		t.Fatalf("owner message without confirm = %d, want 409: %s", rrOwnMsg.Code, rrOwnMsg.Body.String())
+	}
+	gotTask, _ := st.GetBot(ctx, task.ID)
+	if gotTask.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("task status mutated after refused reopen/message: %q", gotTask.TaskStatus)
+	}
+	msgs, _ := st.ListMessages(ctx, task.ID, 0, 0)
+	if len(msgs) != 0 {
+		t.Fatalf("expected 0 messages persisted after refused requests, got %d", len(msgs))
+	}
+
+	encDst, _ := st.CreatePod(ctx, model.Pod{ID: "pod-enc-dst", Slug: "enc-dst", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: true})
+	v.UnlockPodWithDEK(encDst, make([]byte, 32))
+	manifest := podArchiveManifest{
+		Version:     1,
+		SourcePodID: "pod-src-enc",
+		Bots: []podArchiveBotBundle{
+			{Bot: model.Bot{ID: "b1", Name: "coder", LLMModelID: mB.ID, TaskLLMModelID: mA.ID, TaskShareParentContext: true}},
+		},
+		Tasks: []podArchiveBotBundle{
+			{Bot: model.Bot{ID: "t1", ParentBotID: "b1", TaskTitle: "Closed Pin", LLMModelID: mA.ID, TaskStatus: model.TaskStatusClosed, TaskSeq: 1}},
+		},
+	}
+	if _, _, err := srv.restorePodArchive(ctx, encDst, manifest); err != nil {
+		t.Fatalf("restorePodArchive encDst: %v", err)
+	}
+	restoredParent, _ := st.GetBotByPodAndName(ctx, encDst.ID, "coder")
+	if restoredParent.TaskShareParentContext || restoredParent.TaskLLMModelID != "" {
+		t.Fatalf("encrypted restore kept share=%v or task_llm_model_id=%q", restoredParent.TaskShareParentContext, restoredParent.TaskLLMModelID)
+	}
+	restoredTasks, _ := st.ListTasksByParent(ctx, restoredParent.ID)
+	if len(restoredTasks) != 1 || restoredTasks[0].LLMModelID != "" {
+		t.Fatalf("encrypted restore kept closed cross-endpoint pinned task model: %+v", restoredTasks)
+	}
+}
+
+// TestSec165D2InterviewReplyCrossEndpointConfirm verifies D2 on POST /api/bots/{id}/interview-reply:
+//   - Ordering preserved: non-member 404, locked Pod 423, owner-only 403 before confirm 409.
+//   - Non-owner editor with confirm_cross_endpoint=true still gets 403 and 0 messages persisted.
+//   - Owner without confirm gets 409 cross_endpoint_confirmation_required and 0 messages persisted.
+//   - Owner with confirm_cross_endpoint=true succeeds (201 Created).
+//   - Passing confirm_cross_endpoint=true when not required (same-endpoint or open task) is harmless (201 Created).
+type stubInterviewActor struct {
+	ActorService
+	st model.Store
+}
+
+func (a *stubInterviewActor) SubmitInterviewReply(ctx context.Context, botID, sender string, req model.InterviewReplyRequest) (model.Message, error) {
+	b, err := a.st.GetBot(ctx, botID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	if b.IsTask() && b.TaskStatus == model.TaskStatusClosed {
+		if _, rerr := a.st.ReopenTask(ctx, b.ID); rerr != nil {
+			return model.Message{}, rerr
+		}
+	}
+	return a.st.AppendMessage(ctx, model.Message{
+		BotID:     b.ID,
+		PodID:     b.PodID,
+		Role:      "user",
+		EventType: model.EventInterviewResponse,
+		Sender:    sender,
+		Content:   req.InterviewID,
+	})
+}
+
+func TestSec165D2InterviewReplyCrossEndpointConfirm(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, v, admin, editor, doReq := setupTaskModelsServerFixture(t)
+	srv.deps.Actor = &stubInterviewActor{ActorService: srv.deps.Actor, st: st}
+
+	outsider, err := st.CreateUser(ctx, model.User{ID: "u-outsider-iv", Username: "outsider-iv", Role: model.UserRoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:18301/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:18302/v1", Enabled: true})
+	mA, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", SupportsTools: true, Enabled: true})
+
+	encPod, _ := st.CreatePod(ctx, model.Pod{ID: "pod-enc-iv", Slug: "enc-iv", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: true})
+	_ = st.SetPodMember(ctx, encPod.ID, editor.ID, model.PodRoleEditor)
+	v.UnlockPodWithDEK(encPod, make([]byte, 32))
+
+	bot, _ := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "coder", LLMModelID: mB.ID})
+	closedCross, _ := st.CreateTask(ctx, model.Bot{ParentBotID: bot.ID, TaskTitle: "Closed Cross IV", LLMModelID: mA.ID})
+	_, _ = st.CloseTask(ctx, closedCross.ID, "done")
+	sameTask, _ := st.CreateTask(ctx, model.Bot{ParentBotID: bot.ID, TaskTitle: "Same EP IV", LLMModelID: mB.ID})
+
+	ivPayload := func(confirm bool) map[string]any {
+		body := map[string]any{
+			"interview_id": "iv-12345678",
+			"title":        "Deploy target",
+			"answers":      []map[string]any{{"question_id": "q1", "selected": []string{"Staging"}}},
+		}
+		if confirm {
+			body["confirm_cross_endpoint"] = true
+		}
+		return body
+	}
+
+	// 1. Non-member -> 404 (unlocked).
+	rrOut := doReq(outsider.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(true))
+	if rrOut.Code != http.StatusNotFound {
+		t.Fatalf("non-member interview-reply = %d, want 404: %s", rrOut.Code, rrOut.Body.String())
+	}
+
+	// 2. Locked Pod -> 423 BEFORE 403/409 (for both editor and owner).
+	v.LockPod(encPod.ID)
+	rrLockedEd := doReq(editor.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(true))
+	if rrLockedEd.Code != http.StatusLocked {
+		t.Fatalf("locked Pod editor interview-reply = %d, want 423: %s", rrLockedEd.Code, rrLockedEd.Body.String())
+	}
+	rrLockedOwn := doReq(admin.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(false))
+	if rrLockedOwn.Code != http.StatusLocked {
+		t.Fatalf("locked Pod owner interview-reply = %d, want 423: %s", rrLockedOwn.Code, rrLockedOwn.Body.String())
+	}
+	v.UnlockPodWithDEK(encPod, make([]byte, 32))
+
+	// 3. Non-owner editor (with or without confirm) -> 403 Forbidden before 409.
+	rrEdNoConfirm := doReq(editor.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(false))
+	if rrEdNoConfirm.Code != http.StatusForbidden {
+		t.Fatalf("editor interview-reply without confirm = %d, want 403: %s", rrEdNoConfirm.Code, rrEdNoConfirm.Body.String())
+	}
+	rrEdConfirm := doReq(editor.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(true))
+	if rrEdConfirm.Code != http.StatusForbidden {
+		t.Fatalf("editor interview-reply with confirm = %d, want 403: %s", rrEdConfirm.Code, rrEdConfirm.Body.String())
+	}
+
+	// 4. Owner without confirm -> 409 cross_endpoint_confirmation_required, 0 messages persisted.
+	rrOwnNoConfirm := doReq(admin.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(false))
+	if rrOwnNoConfirm.Code != http.StatusConflict || !strings.Contains(rrOwnNoConfirm.Body.String(), "cross_endpoint_confirmation_required") {
+		t.Fatalf("owner interview-reply without confirm = %d (%s), want 409 cross_endpoint_confirmation_required", rrOwnNoConfirm.Code, rrOwnNoConfirm.Body.String())
+	}
+	if msgs, _ := st.ListMessages(ctx, closedCross.ID, 0, 0); len(msgs) != 0 {
+		t.Fatalf("expected 0 messages persisted after refused interview-reply, got %d", len(msgs))
+	}
+
+	// 5. Owner with confirm_cross_endpoint=true -> 201 Created!
+	rrOwnConfirm := doReq(admin.Username, http.MethodPost, "/api/bots/"+closedCross.ID+"/interview-reply", ivPayload(true))
+	if rrOwnConfirm.Code != http.StatusCreated {
+		t.Fatalf("owner interview-reply with confirm = %d, want 201: %s", rrOwnConfirm.Code, rrOwnConfirm.Body.String())
+	}
+
+	// 6. confirm_cross_endpoint=true when not needed (same-endpoint open task) -> harmless 201 Created!
+	rrHarmless := doReq(editor.Username, http.MethodPost, "/api/bots/"+sameTask.ID+"/interview-reply", ivPayload(true))
+	if rrHarmless.Code != http.StatusCreated {
+		t.Fatalf("interview-reply with unneeded confirm = %d, want 201: %s", rrHarmless.Code, rrHarmless.Body.String())
+	}
+}

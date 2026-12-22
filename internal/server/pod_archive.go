@@ -697,7 +697,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			TaskRequesterChainID:  reqChainID,
 			TaskRequesterHop:      reqHop,
 			TaskRequesterTaskID:   reqTaskID,
-			HoldsParentContext:    tb.Bot.HoldsParentContext || (strings.TrimSpace(tb.TaskContextSnapshot) != "" && len(tb.Messages) > 0),
+			HoldsParentContext:    tb.Bot.HoldsParentContext || (strings.TrimSpace(tb.TaskContextSnapshot) != "" && (len(tb.Messages) > 0 || len(tb.Checkpoints) > 0)),
 			CreatedAt:             tb.Bot.CreatedAt,
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)
