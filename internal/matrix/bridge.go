@@ -31,6 +31,11 @@ const (
 	maxBackgroundConcurrency = 16
 	// maxBackgroundPending caps total queued + running background tasks.
 	maxBackgroundPending = 256
+	// staleNoticeWindow limits rate-limited stale-message notices to recent
+	// pre-bridge_from drops (such as NTP clock skew or messages sent moments
+	// before enabling), avoiding noise on ancient historical replays.
+	staleNoticeWindow   = 15 * time.Minute
+	staleNoticeCooldown = 30 * time.Second
 )
 
 // typingMaxLifetime caps how long a typing indicator goroutine may stay alive
@@ -110,10 +115,11 @@ type Bridge struct {
 	lastDropLog time.Time          // rate-limits background queue full log lines
 	registered map[string]bool    // localparts known to exist
 	reinvite   map[string]bool    // Pods whose owner asked for new invitations
-	senders    map[string]*sender
-	typing     map[string]*typingSession
-	attempts   map[string]int // failed admissions by event ID
-	avatars    map[string]string
+	senders     map[string]*sender
+	typing      map[string]*typingSession
+	attempts    map[string]int // failed admissions by event ID
+	avatars     map[string]string
+	staleNotice map[string]time.Time // room ID -> last stale-message notice time
 
 	linkMu sync.Mutex // serializes link requests
 }
@@ -129,10 +135,11 @@ func New(cfg config.Config, store Store, engine Engine, hub model.EventBroadcast
 		ctx:        context.Background(),
 		registered: map[string]bool{},
 		reinvite:   map[string]bool{},
-		senders:    map[string]*sender{},
-		typing:     map[string]*typingSession{},
-		attempts:   map[string]int{},
-		avatars:    map[string]string{},
+		senders:     map[string]*sender{},
+		typing:      map[string]*typingSession{},
+		attempts:    map[string]int{},
+		avatars:     map[string]string{},
+		staleNotice: map[string]time.Time{},
 	}
 }
 
@@ -423,6 +430,17 @@ func (b *Bridge) forgetAttempts(id string) {
 	b.mu.Unlock()
 }
 
+func (b *Bridge) allowStaleNotice(roomID string) bool {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if last, ok := b.staleNotice[roomID]; ok && now.Sub(last) < staleNoticeCooldown {
+		return false
+	}
+	b.staleNotice[roomID] = now
+	return true
+}
+
 // handleEvent delivers or rejects one event. An error means "try again".
 func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 	if ev.ID == "" {
@@ -477,8 +495,24 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) error {
 		return nil
 	}
 	// Check staleness before replying to an idle/left room so old replayed
-	// events never spam stopped rooms or trigger prompts.
+	// events never spam stopped rooms or trigger prompts. Keep bridge_from
+	// strict (no skew allowance), but log every dropped stale owner message
+	// (IDs and timestamps only, no content) and post a rate-limited notice in
+	// active rooms for recent pre-bridge_from drops (e.g. slight clock skew).
 	if stale {
+		if ev.Type == "m.room.message" {
+			text, problem := messageText(ev.Content)
+			if text == "" && problem == "" {
+				return nil
+			}
+		}
+		log.Printf("ratchet [INFO] matrix: dropped stale event %s in %s (origin_server_ts=%d, bridge_from_ms=%d, state=%s)",
+			ev.ID, ev.RoomID, ev.Timestamp, room.BridgeFrom.UnixMilli(), room.State)
+		if room.State == model.MatrixRoomActive && !b.isStopping() &&
+			ev.Timestamp > 0 && room.BridgeFrom.UnixMilli()-ev.Timestamp <= staleNoticeWindow.Milliseconds() &&
+			b.allowStaleNotice(room.RoomID) {
+			b.noticeLaterForEvent(room, ev.ID, "Not delivered: a message sent before the bridge was ready was ignored. Please send it again.")
+		}
 		return nil
 	}
 	var text, problem string

@@ -59,8 +59,9 @@ func matrixDoctorChecks(ctx context.Context, cfg config.Config, httpc *http.Clie
 	}
 	client := matrix.NewClient(cfg, httpc)
 
+	const maxDoctorClockSkew = 5 * time.Second
 	var apiErr *matrix.APIError
-	who, err := client.WhoAmI(ctx)
+	who, hsDate, err := client.WhoAmIWithDate(ctx)
 	switch {
 	case errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden):
 		return []doctorCheck{{"matrix-homeserver", "FAIL", fmt.Sprintf("%v — install the output of `ratchet matrix registration` on the homeserver and restart it", err)}}
@@ -70,6 +71,16 @@ func matrixDoctorChecks(ctx context.Context, cfg config.Config, httpc *http.Clie
 		return []doctorCheck{{"matrix-homeserver", "FAIL", fmt.Sprintf("the homeserver knows the bridge as %q, expected %q; check RATCHET_MATRIX_SERVER_NAME and RATCHET_MATRIX_PREFIX", who, matrix.BridgeBotID(cfg))}}
 	}
 	checks := []doctorCheck{{"matrix-homeserver", "PASS", fmt.Sprintf("%s accepts the token (%s)", cfg.MatrixHomeserverURL, who)}}
+	if !hsDate.IsZero() {
+		if skew := time.Since(hsDate); skew > maxDoctorClockSkew || skew < -maxDoctorClockSkew {
+			checks = append(checks, doctorCheck{
+				"matrix-clock",
+				"WARN",
+				fmt.Sprintf("homeserver clock differs from Ratchet by %s (Date: %s); sync both hosts with NTP or messages right after enabling may be dropped as stale",
+					skew.Round(time.Second), hsDate.UTC().Format(time.RFC3339)),
+			})
+		}
+	}
 
 	rtt, err := client.Ping(ctx, uuid.NewString())
 	switch code := matrix.ErrCode(err); {

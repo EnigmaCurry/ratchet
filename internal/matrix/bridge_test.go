@@ -1,11 +1,13 @@
 package matrix
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1219,7 +1221,8 @@ func TestInboundTemporalReplayAndResetHistory(t *testing.T) {
 	e.start()
 
 	// 2. Message sent 2 seconds BEFORE turning Pod back ON must NOT be
-	// delivered (no backward clockSkew allowance).
+	// delivered (no backward clockSkew allowance), and posts one rate-limited
+	// notice in the active room asking the owner to resend.
 	sentWhileOff := e.event(me, "typed while bridge was off")
 	sentWhileOff.Timestamp = time.Now().Add(-2 * time.Second).UnixMilli()
 	e.enable()
@@ -1227,6 +1230,9 @@ func TestInboundTemporalReplayAndResetHistory(t *testing.T) {
 	if got := e.prompts(); len(got) != 0 {
 		t.Fatalf("message predating bridge_from was delivered: %q", got)
 	}
+	e.eventually("stale notice posted", func() bool {
+		return strings.Contains(e.posted(), "before the bridge was ready")
+	})
 
 	// 3. Delayed leave event older than the latest invite/enable must NOT flip
 	// the room back to left.
@@ -1771,4 +1777,45 @@ func TestPodRenameAndDeleteKickReconciler(t *testing.T) {
 		rows, _ := e.st.ListMatrixCleanup(ctx)
 		return len(rows) == 0
 	})
+}
+
+func TestStaleOwnerMessageLogsAndPostsRateLimitedNotice(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	// Homeserver clock trails Ratchet's by 50ms: message must still be dropped
+	// (strict bridge_from), logged with IDs/timestamps (no content), and
+	// trigger one rate-limited notice asking the user to resend.
+	const secretBody = "super-secret-prompt-text-never-logged"
+	ev1 := e.event(me, secretBody)
+	ev1.Timestamp = room.BridgeFrom.UnixMilli() - 50
+	ev2 := e.event(me, "second-secret-prompt")
+	ev2.Timestamp = room.BridgeFrom.UnixMilli() - 25
+	e.handle(ev1, ev2)
+
+	if got := e.prompts(); len(got) != 0 {
+		t.Fatalf("stale messages must not be delivered: %q", got)
+	}
+	e.eventually("rate-limited stale notice posted", func() bool {
+		return strings.Contains(e.posted(), "before the bridge was ready")
+	})
+	e.stop()
+	if got := len(e.hs.bodies(room.RoomID)); got != 1 {
+		t.Fatalf("expected exactly 1 rate-limited stale notice for 2 stale messages, got %d: %q", got, e.posted())
+	}
+	logged := logBuf.String()
+	for _, want := range []string{ev1.ID, ev2.ID, room.RoomID, "origin_server_ts=", "bridge_from_ms="} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log missing %q:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, secretBody) || strings.Contains(logged, "second-secret-prompt") {
+		t.Fatalf("log leaked message content:\n%s", logged)
+	}
 }

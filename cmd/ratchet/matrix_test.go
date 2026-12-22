@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 )
@@ -42,11 +43,15 @@ func TestMatrixRegistrationCommand(t *testing.T) {
 
 func TestMatrixDoctorChecks(t *testing.T) {
 	who, whoStatus := `{"user_id":"@ratchet:example.com"}`, 200
+	whoDate := ""
 	ping, pingStatus := `{"duration_ms":12}`, 200
 	requests := 0
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if strings.HasSuffix(r.URL.Path, "/whoami") {
+			if whoDate != "" {
+				w.Header().Set("Date", whoDate)
+			}
 			w.WriteHeader(whoStatus)
 			_, _ = w.Write([]byte(who))
 			return
@@ -70,6 +75,9 @@ func TestMatrixDoctorChecks(t *testing.T) {
 		}
 	}
 	expect("healthy", "matrix-homeserver=PASS matrix-callback=PASS")
+	whoDate = time.Now().Add(-30 * time.Second).UTC().Format(http.TimeFormat)
+	expect("clock skew", "matrix-homeserver=PASS matrix-clock=WARN matrix-callback=PASS")
+	whoDate = ""
 	ping, pingStatus = `{"errcode":"M_CONNECTION_FAILED","error":"certificate verify failed"}`, 502
 	expect("callback broken", "matrix-homeserver=PASS matrix-callback=FAIL")
 	ping, pingStatus = `{"errcode":"M_UNRECOGNIZED"}`, 404

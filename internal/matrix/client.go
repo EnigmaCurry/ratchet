@@ -92,6 +92,10 @@ func (c *Client) do(ctx context.Context, method, path, asUser string, query url.
 }
 
 func (c *Client) send(ctx context.Context, method, path, asUser string, query url.Values, contentType string, body io.Reader, out any) error {
+	return c.sendWithHeader(ctx, method, path, asUser, query, contentType, body, out, nil)
+}
+
+func (c *Client) sendWithHeader(ctx context.Context, method, path, asUser string, query url.Values, contentType string, body io.Reader, out any, respHeader *http.Header) error {
 	q := url.Values{}
 	for k, v := range query {
 		q[k] = v
@@ -116,6 +120,9 @@ func (c *Client) send(ctx context.Context, method, path, asUser string, query ur
 		return err
 	}
 	defer resp.Body.Close()
+	if respHeader != nil {
+		*respHeader = resp.Header.Clone()
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return err
@@ -145,11 +152,25 @@ func (c *Client) send(ctx context.Context, method, path, asUser string, query ur
 
 // WhoAmI returns the user ID the homeserver associates with the appservice token.
 func (c *Client) WhoAmI(ctx context.Context) (string, error) {
+	id, _, err := c.WhoAmIWithDate(ctx)
+	return id, err
+}
+
+// WhoAmIWithDate returns the user ID associated with the appservice token and
+// the homeserver's HTTP Date header timestamp (zero if absent or unparseable).
+func (c *Client) WhoAmIWithDate(ctx context.Context) (string, time.Time, error) {
 	var out struct {
 		UserID string `json:"user_id"`
 	}
-	err := c.do(ctx, http.MethodGet, "/_matrix/client/v3/account/whoami", "", nil, nil, &out)
-	return out.UserID, err
+	var hdr http.Header
+	err := c.sendWithHeader(ctx, http.MethodGet, "/_matrix/client/v3/account/whoami", "", nil, "", nil, &out, &hdr)
+	var hsDate time.Time
+	if err == nil && hdr != nil {
+		if parsed, perr := http.ParseTime(hdr.Get("Date")); perr == nil {
+			hsDate = parsed
+		}
+	}
+	return out.UserID, hsDate, err
 }
 
 // Ping asks the homeserver to call Ratchet back and returns the round-trip time
