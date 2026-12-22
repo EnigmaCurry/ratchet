@@ -86,9 +86,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
-		if pod.Encrypted && !req.ConfirmCrossEndpoint && s.areModelsCrossEndpoint(r.Context(), botOwnerID, bot.LLMModelID, req.LLMModelID) {
-			writeCrossEndpointConfirmationRequired(w)
-			return
+		if pod.Encrypted && s.areModelsCrossEndpoint(r.Context(), botOwnerID, bot.LLMModelID, req.LLMModelID) {
+			if !s.isStrictPodOwner(r.Context(), pod, actorUserID) {
+				writeError(w, http.StatusForbidden, "only the Pod owner may start a task on a cross-endpoint model in an encrypted Pod")
+				return
+			}
+			if !req.ConfirmCrossEndpoint {
+				writeCrossEndpointConfirmationRequired(w)
+				return
+			}
 		}
 	}
 	if strings.TrimSpace(req.Prompt) != "" || strings.TrimSpace(req.Description) != "" {

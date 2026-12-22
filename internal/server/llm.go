@@ -549,6 +549,25 @@ func (s *Server) actingUserID(ctx context.Context) string {
 	return strings.TrimSpace(u.ID)
 }
 
+// isStrictPodOwner reports whether actorUserID is strictly an owner of pod
+// (matching pod.OwnerUserID or holding PodRoleOwner in pod_members), with no
+// admin fallback and no editor fallback.
+func (s *Server) isStrictPodOwner(ctx context.Context, pod model.Pod, actorUserID string) bool {
+	actorUserID = strings.TrimSpace(actorUserID)
+	if actorUserID == "" {
+		return false
+	}
+	if ownerID := strings.TrimSpace(pod.OwnerUserID); ownerID != "" && ownerID == actorUserID {
+		return true
+	}
+	if s.deps.Store != nil && strings.TrimSpace(pod.ID) != "" {
+		if ok, err := s.deps.Store.CheckPodAccess(ctx, actorUserID, pod.ID, model.PodRoleOwner); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleSetAccountLLMDefault(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.currentUser(w, r)
 	if !ok {
