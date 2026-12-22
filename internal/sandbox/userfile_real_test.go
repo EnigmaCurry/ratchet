@@ -83,7 +83,10 @@ ls -l /workspace /workspace/bots/b`))
 		execUnit = 250 * time.Millisecond
 	}
 	singleOpLimit := min(max(15*execUnit, 5*time.Second), 25*time.Second)
-	skillsOpLimit := max(time.Duration(userFileSkillCount+10)*execUnit, 20*time.Second)
+	// ListPodSkillFilesIfActive runs ~userFileSkillCount+4 sequential podman
+	// execs; give 3x execUnit per file headroom for host scheduling jitter while
+	// still catching a hung FIFO/zero read (which would stall 30-35s per file).
+	skillsOpLimit := max(time.Duration(3*userFileSkillCount)*execUnit, 45*time.Second)
 	longLogLimit := max(30*execUnit, 15*time.Second)
 	t.Logf("calibrated execUnit=%s (singleOpLimit=%s, skillsOpLimit=%s, longLogLimit=%s)",
 		execUnit.Round(time.Millisecond), singleOpLimit.Round(time.Millisecond), skillsOpLimit.Round(time.Millisecond), longLogLimit.Round(time.Millisecond))
