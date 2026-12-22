@@ -129,7 +129,17 @@ ratchet --env-file /etc/ratchet/ratchet.env llm test
 
 # Inspect configured endpoints, models, and default
 ratchet --env-file /etc/ratchet/ratchet.env llm list
+
+# Share an admin-owned model with an existing user (or --all-users), inspect grants, or revoke
+ratchet --env-file /etc/ratchet/ratchet.env llm grant --model Qwen4-35B-A3B --to alice --set-default
+ratchet --env-file /etc/ratchet/ratchet.env llm grants
+ratchet --env-file /etc/ratchet/ratchet.env llm revoke --model Qwen4-35B-A3B --from alice
+
+# Mint a single-use invite link with an optional shared starter model (reference grant; key stays private)
+ratchet --env-file /etc/ratchet/ratchet.env auth invite --username alice --default-model Qwen4-35B-A3B
 ```
+
+**Sharing models & inviting users with a starter model:** Administrators can attach one of their own enabled models (and optionally a vision model) when creating an invite in **Users & Invites** or via `ratchet auth invite --default-model`, and can share or revoke any of their models with existing users from **Account → Models & Endpoints → Share** (or `ratchet llm grant` / `revoke`). Sharing works strictly by reference (`user_llm_grants`): the invitee/grantee can run bots on the shared model (including an admin's private/LAN endpoint) without ever seeing the endpoint URL, custom headers, or API key, and cannot edit, probe, or re-share it. If a referenced invite model/endpoint or the inviting admin is disabled or deleted before acceptance, registration still succeeds and the new user lands in normal onboarding. Revoking a grant takes effect immediately (including mid-turn before the next LLM request) and notifies affected tabs live via SSE.
 
 **Upgrading from earlier versions:** If legacy `RATCHET_LLM_*` environment
 variables are still set on first startup after upgrade, Ratchet imports them

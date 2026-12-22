@@ -121,6 +121,35 @@ quote_env_value() {
     fi
 }
 
+# unquote_env_value — inverse of quote_env_value for reading existing lines
+# back from $ENV_FILE without eval/source (handles double-quoted \" and \\
+# escapes as well as single-quoted and plain values).
+unquote_env_value() {
+    local raw="$1"
+    if [[ ${#raw} -ge 2 && "${raw:0:1}" == '"' && "${raw: -1}" == '"' ]]; then
+        local inner="${raw:1:${#raw}-2}"
+        local out="" i=0 n=${#inner} ch next
+        while (( i < n )); do
+            ch="${inner:i:1}"
+            if [[ "$ch" == '\' && $((i + 1)) -lt n ]]; then
+                next="${inner:i+1:1}"
+                if [[ "$next" == '"' || "$next" == '\' ]]; then
+                    out+="$next"
+                    i=$((i + 2))
+                    continue
+                fi
+            fi
+            out+="$ch"
+            i=$((i + 1))
+        done
+        printf '%s' "$out"
+    elif [[ ${#raw} -ge 2 && "${raw:0:1}" == "'" && "${raw: -1}" == "'" ]]; then
+        printf '%s' "${raw:1:${#raw}-2}"
+    else
+        printf '%s' "$raw"
+    fi
+}
+
 # emit_env KEY — append KEY=<value> when the variable (from the sourced .env) is
 # set and non-empty. Always returns 0.
 emit_env() {
@@ -313,16 +342,17 @@ LEGACY_LLM_KEYS=(
     RATCHET_LLM_MAX_CONCURRENT
     RATCHET_LLM_MAX_TOKENS
     RATCHET_BIFROST_URL
-    RATCHET_BIFROST_API_KEY
-    RATCHET_BIFROST_API_KEY_FILE
-    RATCHET_BIFROST_MODEL
-    RATCHET_BIFROST_VISION_MODEL
+    RATCHET_BIFROST_TOKEN
+    RATCHET_BIFROST_TOKEN_FILE
     BIFROST_API_KEY
     LLM_MAX_CONCURRENT
 )
 if [[ -f "$ENV_FILE" ]]; then
-    while IFS='=' read -r k v; do
-        [[ -n "$k" && "$k" != \#* ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -n "$line" && "$line" != \#* && "$line" == *=* ]] || continue
+        k="${line%%=*}"
+        v="$(unquote_env_value "${line#*=}")"
         for lk in "${LEGACY_LLM_KEYS[@]}"; do
             if [[ "$k" == "$lk" && -z "${!lk:-}" && -n "$v" ]]; then
                 printf -v "$lk" '%s' "$v"

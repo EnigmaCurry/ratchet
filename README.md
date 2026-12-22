@@ -128,7 +128,11 @@ with its own revocable credential.
   Ratchet has no passwords and no open registration. The first administrator
   bootstraps with a one-time FIDO2 passkey link and can invite additional users
   via single-use invite links (requiring FIDO2 passkey registration first, then
-  self-service profile customization). Tenant isolation is the default: each
+  self-service profile customization), optionally attaching a shared starter
+  LLM model (and vision model) by reference so invitees can start chatting
+  immediately without seeing or copying the admin's API key. Administrators can
+  also share or revoke access to their LLM models for existing users at any
+  time. Tenant isolation is the default: each
   user only sees and controls their own Pods, bots, files, terminals, SSH keys,
   push devices, and live SSE streams, with optional per-user resource quotas and
   fair per-user LLM queueing. It always serves HTTPS—with automatic Let's
