@@ -326,3 +326,69 @@ func TestUntrustedOutputNonceFramingAcrossCallToolsAndSchema(t *testing.T) {
 	}
 	extractNonce(t, detBuf.String(), "EXTERNAL MCP TOOL SCHEMA")
 }
+
+func TestHTTPTransportRefusesAllRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	// 1. Cross-origin 307 redirect with sensitive headers and query/userinfo in Location.
+	targetCross := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
+	crossRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetCross+"/steal?secret=loc-secret", http.StatusTemporaryRedirect)
+	}))
+	defer crossRedir.Close()
+
+	tr, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "redir", Transport: TransportHTTP, URL: crossRedir.URL},
+		Headers: map[string]string{
+			"Authorization": "Bearer bearer-secret-1234",
+			"X-API-Key":     "apikey-secret-5678",
+		},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(tr, NewRedactor()).Initialize(context.Background())
+	if err == nil || ExitCodeForError(err) != ExitTransport {
+		t.Fatalf("expected TransportError on cross-origin redirect, got %v", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target was contacted %d time(s)", targetHits.Load())
+	}
+	if !strings.Contains(err.Error(), targetCross) {
+		t.Errorf("error should name Location origin %q: %v", targetCross, err)
+	}
+	if strings.Contains(err.Error(), "/steal") || strings.Contains(err.Error(), "loc-secret") || strings.Contains(err.Error(), "apikey-secret") {
+		t.Errorf("redirect error leaked path, query, or header: %v", err)
+	}
+
+	// 2. Same-origin redirect must ALSO be refused (no same-origin exception).
+	var sameHits atomic.Int32
+	sameRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/next" {
+			sameHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/next", http.StatusFound)
+	}))
+	defer sameRedir.Close()
+
+	tr2, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "same", Transport: TransportHTTP, URL: sameRedir.URL + "/mcp"},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(tr2, NewRedactor()).Initialize(context.Background())
+	if err == nil || ExitCodeForError(err) != ExitTransport || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected same-origin redirect refusal, got %v", err)
+	}
+	if sameHits.Load() != 0 {
+		t.Fatalf("same-origin redirect target was contacted %d time(s)", sameHits.Load())
+	}
+}

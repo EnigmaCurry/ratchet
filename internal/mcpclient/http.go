@@ -44,20 +44,33 @@ func NewHTTPTransport(srv ExpandedServer, httpClient *http.Client, redactor *Red
 			Msg: fmt.Sprintf("server %q: invalid HTTP URL %q (must be http:// or https://)", srv.Name, srv.URL),
 		}
 	}
-	if httpClient == nil {
-		httpClient = &http.Client{}
+	var clientCopy http.Client
+	if httpClient != nil {
+		clientCopy = *httpClient
+	}
+	// Refuse ALL HTTP redirects (both cross-origin and same-origin) so custom
+	// auth headers, Mcp-Session-Id, and JSON-RPC POST bodies are never replayed
+	// to another endpoint.
+	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	if debugf == nil {
 		debugf = func(string, ...any) {}
 	}
+	if redactor != nil {
+		registerURLSecrets(srv.URL, redactor)
+	}
 	hdrs := make(map[string]string, len(srv.Headers))
 	for k, v := range srv.Headers {
 		hdrs[k] = v
+		if redactor != nil && isSensitiveHeader(k) {
+			registerSensitiveHeaderValue(v, redactor)
+		}
 	}
 	return &HTTPTransport{
 		endpoint:   srv.URL,
 		headers:    hdrs,
-		httpClient: httpClient,
+		httpClient: &clientCopy,
 		redactor:   redactor,
 		debugf:     debugf,
 		maxBytes:   MaxMessageBytes,
@@ -200,6 +213,17 @@ func (t *HTTPTransport) captureSessionID(resp *http.Response) {
 func (t *HTTPTransport) checkHTTPStatus(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if origin := redirectOrigin(t.endpoint, resp.Header.Get("Location")); origin != "" {
+			return &TransportError{
+				Msg: fmt.Sprintf("HTTP %s redirect to %s refused (MCP HTTP endpoints do not follow redirects)", resp.Status, origin),
+			}
+		}
+		return &TransportError{
+			Msg: fmt.Sprintf("HTTP %s redirect refused (MCP HTTP endpoints do not follow redirects)", resp.Status),
+		}
 	}
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	bodyText := t.redactor.Redact(strings.TrimSpace(string(bodyBytes)))
@@ -350,4 +374,29 @@ func parseMediaType(raw string) string {
 		return strings.ToLower(strings.TrimSpace(strings.SplitN(raw, ";", 2)[0]))
 	}
 	return strings.ToLower(mt)
+}
+
+// redirectOrigin parses a Location header (resolving relative locations against
+// baseURL) and returns ONLY scheme://host with userinfo, path, query, and
+// fragment stripped so error messages never leak sensitive URL parts.
+func redirectOrigin(baseURL, location string) string {
+	location = strings.TrimSpace(location)
+	if location == "" {
+		return ""
+	}
+	target, err := url.Parse(location)
+	if err != nil {
+		return ""
+	}
+	if !target.IsAbs() {
+		base, berr := url.Parse(baseURL)
+		if berr != nil {
+			return ""
+		}
+		target = base.ResolveReference(target)
+	}
+	if target.Scheme == "" || target.Host == "" {
+		return ""
+	}
+	return strings.ToLower(target.Scheme) + "://" + target.Host
 }
