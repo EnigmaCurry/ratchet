@@ -24,9 +24,13 @@ const (
 	// maxAdmitAttempts stops one event that can never be stored from holding
 	// up every later one.
 	maxAdmitAttempts = 5
-	typingTimeout    = 30 * time.Second
-	typingRefresh    = 20 * time.Second
+	typingTimeout = 30 * time.Second
+	typingRefresh = 20 * time.Second
 )
+
+// typingMaxLifetime caps how long a typing indicator goroutine may stay alive
+// without an explicit non-busy bot_state event (var so tests can shorten it).
+var typingMaxLifetime = 10 * time.Minute
 
 // Store is what the bridge needs from Ratchet's database.
 type Store interface {
@@ -95,7 +99,7 @@ type Bridge struct {
 	registered map[string]bool // localparts known to exist
 	reinvite   map[string]bool // Pods whose owner asked for new invitations
 	senders    map[string]*sender
-	typing     map[string]context.CancelFunc
+	typing     map[string]*typingSession
 	attempts   map[string]int // failed admissions by event ID
 	avatars    map[string]string
 
@@ -112,7 +116,7 @@ func New(cfg config.Config, store Store, engine Engine, hub model.EventBroadcast
 		registered: map[string]bool{},
 		reinvite:   map[string]bool{},
 		senders:    map[string]*sender{},
-		typing:     map[string]context.CancelFunc{},
+		typing:     map[string]*typingSession{},
 		attempts:   map[string]int{},
 		avatars:    map[string]string{},
 	}
@@ -188,10 +192,14 @@ func (b *Bridge) watch(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				unsubscribe()
+				b.stopAllTyping()
 				return
 			case ev, open = <-events:
 			}
 			if !open {
+				// Hub evicted us for falling behind; clear any typing
+				// indicators whose end-of-turn bot_state may have been dropped.
+				b.stopAllTyping()
 				break
 			}
 			switch ev.Type {
@@ -199,7 +207,18 @@ func (b *Bridge) watch(ctx context.Context) {
 				b.wake(ev.BotID)
 			case "bot_state":
 				b.onBotState(ev)
-			case "bot_created", "bot_updated", "bot_deleted":
+			case "bot_created":
+				b.Kick()
+			case "bot_updated":
+				if isArchivedBotPayload(ev.Payload) {
+					b.stopTyping(ev.BotID)
+				}
+				b.Kick()
+			case "bot_deleted":
+				b.stopTyping(ev.BotID)
+				b.Kick()
+			case "pod_deleted":
+				b.stopTypingForPod(ev.PodID)
 				b.Kick()
 			case "pod_history_reset":
 				b.onHistoryReset(ev.PodID)

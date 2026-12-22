@@ -252,8 +252,103 @@ func (b *Bridge) post(ctx context.Context, room model.MatrixRoom, seq int64, par
 	return nil
 }
 
+// typingSession tracks one bot's active typing indicator goroutine.
+type typingSession struct {
+	podID  string
+	cancel context.CancelFunc
+}
+
+func isArchivedBotPayload(payload any) bool {
+	if b, ok := payload.(model.Bot); ok {
+		return b.Archived
+	}
+	if b, ok := payload.(*model.Bot); ok && b != nil {
+		return b.Archived
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	var p struct {
+		Archived bool `json:"archived"`
+	}
+	return json.Unmarshal(raw, &p) == nil && p.Archived
+}
+
+func (b *Bridge) stopTyping(botID string) {
+	if botID == "" {
+		return
+	}
+	b.mu.Lock()
+	sess, ok := b.typing[botID]
+	if ok {
+		delete(b.typing, botID)
+	}
+	b.mu.Unlock()
+	if ok {
+		sess.cancel()
+	}
+}
+
+func (b *Bridge) stopTypingForPod(podID string) {
+	if podID == "" {
+		return
+	}
+	var cancels []context.CancelFunc
+	b.mu.Lock()
+	for botID, sess := range b.typing {
+		if sess.podID == podID {
+			cancels = append(cancels, sess.cancel)
+			delete(b.typing, botID)
+		}
+	}
+	b.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
+func (b *Bridge) stopTypingForUser(ctx context.Context, userID string) {
+	if userID == "" {
+		return
+	}
+	b.mu.Lock()
+	botIDs := make([]string, 0, len(b.typing))
+	for botID := range b.typing {
+		botIDs = append(botIDs, botID)
+	}
+	b.mu.Unlock()
+	for _, botID := range botIDs {
+		bot, err := b.store.GetBot(ctx, botID)
+		if err != nil {
+			b.stopTyping(botID)
+			continue
+		}
+		pod, err := b.store.GetPod(ctx, bot.PodID)
+		if err != nil || pod.OwnerUserID == userID {
+			b.stopTyping(botID)
+		}
+	}
+}
+
+func (b *Bridge) stopAllTyping() {
+	var cancels []context.CancelFunc
+	b.mu.Lock()
+	for botID, sess := range b.typing {
+		cancels = append(cancels, sess.cancel)
+		delete(b.typing, botID)
+	}
+	b.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
 // onBotState shows a typing indicator while a bot is working.
 func (b *Bridge) onBotState(ev model.SSEEvent) {
+	if ev.BotID == "" {
+		return
+	}
 	raw, err := json.Marshal(ev.Payload)
 	if err != nil {
 		return
@@ -265,43 +360,65 @@ func (b *Bridge) onBotState(ev model.SSEEvent) {
 	busy := p.State == model.BotStateThinking || p.State == model.BotStateRunningTool || p.State == model.BotStateCompacting
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	cancel, on := b.typing[ev.BotID]
+	sess, on := b.typing[ev.BotID]
 	if busy == on || b.ctx.Err() != nil {
+		b.mu.Unlock()
 		return
 	}
 	if !busy {
-		cancel()
 		delete(b.typing, ev.BotID)
+		b.mu.Unlock()
+		sess.cancel()
 		return
 	}
-	ctx, cancel := context.WithCancel(b.ctx)
-	b.typing[ev.BotID] = cancel
+	ctx, cancel := context.WithTimeout(b.ctx, typingMaxLifetime)
+	sess = &typingSession{podID: ev.PodID, cancel: cancel}
+	b.typing[ev.BotID] = sess
 	b.wg.Add(1)
+	b.mu.Unlock()
 	go func() {
 		defer b.wg.Done()
-		b.showTyping(ctx, ev.BotID)
+		b.showTyping(ctx, ev.BotID, sess)
 	}()
 }
 
-func (b *Bridge) showTyping(ctx context.Context, botID string) {
+func (b *Bridge) showTyping(ctx context.Context, botID string, sess *typingSession) {
+	defer func() {
+		sess.cancel()
+		b.mu.Lock()
+		if b.typing[botID] == sess {
+			delete(b.typing, botID)
+		}
+		b.mu.Unlock()
+	}()
 	ghost := b.ghostID(botID)
 	shownIn := ""
-	for {
-		room, err := b.store.GetMatrixRoom(ctx, botID)
-		if err == nil && room.State == model.MatrixRoomActive {
-			if b.client.SetTyping(ctx, room.RoomID, ghost, true, typingTimeout) == nil {
-				shownIn = room.RoomID
-			}
+	clearTyping := func() {
+		if shownIn != "" {
+			roomID := shownIn
+			b.spawn(noticeTimeout, func(ctx context.Context) { _ = b.client.SetTyping(ctx, roomID, ghost, false, 0) })
 		}
+	}
+	for {
+		room, ok, err := b.canSend(ctx, botID)
+		if err == nil && !ok {
+			clearTyping()
+			return
+		}
+		if err == nil && ok {
+			// Record shownIn before the request so cancelling mid-request
+			// still sends typing=false and never leaves the ghost stuck typing.
+			shownIn = room.RoomID
+			_ = b.client.SetTyping(ctx, room.RoomID, ghost, true, typingTimeout)
+		}
+		timer := time.NewTimer(typingRefresh)
 		select {
-		case <-time.After(typingRefresh):
+		case <-timer.C:
 			continue
 		case <-ctx.Done():
+			timer.Stop()
+			clearTyping()
+			return
 		}
-		if shownIn != "" {
-			b.spawn(noticeTimeout, func(ctx context.Context) { _ = b.client.SetTyping(ctx, shownIn, ghost, false, 0) })
-		}
-		return
 	}
 }

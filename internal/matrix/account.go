@@ -226,6 +226,7 @@ func (b *Bridge) Unlink(ctx context.Context, userID string) error {
 	if err := b.store.DeleteMatrixLink(ctx, userID); err != nil {
 		return err
 	}
+	b.stopTypingForUser(ctx, userID)
 	b.Kick()
 	return nil
 }
@@ -311,6 +312,9 @@ func (b *Bridge) SetPodEnabled(ctx context.Context, pod model.Pod, enabled bool)
 	if err := b.store.SetMatrixPodEnabled(ctx, pod.ID, enabled); err != nil {
 		return err
 	}
+	if !enabled {
+		b.stopTypingForPod(pod.ID)
+	}
 	b.Kick()
 	return nil
 }
@@ -328,19 +332,22 @@ func (b *Bridge) RemovePod(ctx context.Context, podID string) error {
 	if err := b.store.RemoveMatrixPod(ctx, podID); err != nil {
 		return err
 	}
+	b.stopTypingForPod(podID)
 	b.Kick()
 	return nil
 }
 
 // OnUserDisabled stops bridging for a newly disabled user immediately and
 // wakes the reconciler.
-func (b *Bridge) OnUserDisabled(_ context.Context, _ string) {
+func (b *Bridge) OnUserDisabled(ctx context.Context, userID string) {
+	b.stopTypingForUser(ctx, userID)
 	b.Kick()
 }
 
 // OnBotArchived notifies a newly archived bot's Matrix room if the Pod bridge
 // is enabled and the owner is active and still linked to that room.
 func (b *Bridge) OnBotArchived(ctx context.Context, botID string) {
+	b.stopTyping(botID)
 	room, err := b.store.GetMatrixRoom(ctx, botID)
 	if err != nil || room.RoomID == "" || room.MXID == "" {
 		b.Kick()

@@ -1317,3 +1317,72 @@ func TestHomeserverTransportErrorsDoNotLeakInternalURL(t *testing.T) {
 	e.eventually("room error recorded", func() bool { return e.room().LastError != "" })
 	checkNoLeak("room.LastError", e.room().LastError)
 }
+
+func TestTypingIndicatorCleanupOnDeleteDisableTimeoutAndShutdown(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+	ctx := context.Background()
+
+	typingEntry := func(botID string) bool {
+		e.b.mu.Lock()
+		defer e.b.mu.Unlock()
+		return e.b.typing[botID] != nil
+	}
+	hsTyping := func(roomID string) bool {
+		e.hs.mu.Lock()
+		defer e.hs.mu.Unlock()
+		return e.hs.typing[roomID]
+	}
+	startThinking := func(botID string) {
+		e.hub.Publish(model.SSEEvent{
+			Type:    "bot_state",
+			BotID:   botID,
+			PodID:   e.pod.ID,
+			Payload: map[string]string{"state": model.BotStateThinking},
+		})
+		e.eventually("typing started", func() bool { return typingEntry(botID) })
+	}
+
+	// 1. Disabling the Pod bridge clears active typing immediately.
+	startThinking(e.bot.ID)
+	e.eventually("hs typing on", func() bool { return hsTyping(room.RoomID) })
+	if err := e.b.SetPodEnabled(ctx, e.pod, false); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("typing map cleared on disable", func() bool { return !typingEntry(e.bot.ID) })
+	e.eventually("hs typing cleared on disable", func() bool { return !hsTyping(room.RoomID) })
+
+	// 2. Bounded lifetime: typing expires automatically if sleeping SSE is missed.
+	e.enable()
+	origLifetime := typingMaxLifetime
+	typingMaxLifetime = 80 * time.Millisecond
+	t.Cleanup(func() { typingMaxLifetime = origLifetime })
+
+	startThinking(e.bot.ID)
+	e.eventually("hs typing on before timeout", func() bool { return hsTyping(room.RoomID) })
+	e.eventually("typing map cleared on timeout", func() bool { return !typingEntry(e.bot.ID) })
+	e.eventually("hs typing cleared on timeout", func() bool { return !hsTyping(room.RoomID) })
+	typingMaxLifetime = origLifetime
+
+	// 3. Deleting a bot while thinking cleans up its typing goroutine and map entry.
+	second := e.addBot("temp", "Temp")
+	e.hub.Publish(model.SSEEvent{Type: "bot_created", BotID: second.ID, PodID: e.pod.ID})
+	e.eventually("second room active", func() bool {
+		r, err := e.st.GetMatrixRoom(ctx, second.ID)
+		return err == nil && r.State == model.MatrixRoomActive
+	})
+	startThinking(second.ID)
+	if err := e.st.DeleteBot(ctx, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.hub.Publish(model.SSEEvent{Type: "bot_deleted", BotID: second.ID, PodID: e.pod.ID})
+	e.eventually("typing cleared on bot delete", func() bool { return !typingEntry(second.ID) })
+
+	// 4. Bridge shutdown while thinking clears b.typing and Wait() returns cleanly.
+	startThinking(e.bot.ID)
+	e.stop()
+	if typingEntry(e.bot.ID) {
+		t.Fatal("b.typing entry survived bridge shutdown")
+	}
+}
