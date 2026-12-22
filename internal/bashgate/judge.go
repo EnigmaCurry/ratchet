@@ -18,6 +18,7 @@ const (
 // SimpleCommand is one extracted simple command from a parsed bash script.
 type SimpleCommand struct {
 	Argv           []string     `json:"argv"`
+	Tilde          []bool       `json:"-"`                          // argv[i] starts with an unquoted ~, which bash replaces with HOME
 	Raw            string       `json:"raw"`                        // space-joined normalized command using argv[0]
 	Basename       string       `json:"basename,omitempty"`         // space-joined normalized command using filepath.Base(argv[0]) when different
 	Program        string       `json:"program"`                    // filepath.Base(argv[0])

@@ -327,7 +327,7 @@ func ParseCommand(raw string) ParsedCommand {
 		out.OpaqueReason = "command is empty"
 		return out
 	}
-	if reason := checkControlBytes(raw); reason != "" {
+	if reason := checkSourceBytes(raw); reason != "" {
 		out.Opaque = true
 		out.OpaqueReason = reason
 		return out
@@ -338,6 +338,12 @@ func ParseCommand(raw string) ParsedCommand {
 	if err != nil {
 		out.Opaque = true
 		out.OpaqueReason = fmt.Sprintf("could not be parsed as valid shell syntax (%v)", err)
+		return out
+	}
+
+	if reason := checkSourceLayout(raw, file); reason != "" {
+		out.Opaque = true
+		out.OpaqueReason = reason
 		return out
 	}
 
@@ -352,19 +358,6 @@ func ParseCommand(raw string) ParsedCommand {
 	return out
 }
 
-func checkControlBytes(s string) string {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b == 0 {
-			return "contains a NUL byte"
-		}
-		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
-			return fmt.Sprintf("contains a non-printable control byte (0x%02x)", b)
-		}
-	}
-	return ""
-}
-
 // parsedWord represents one shell word extracted from a *syntax.Word.
 type parsedWord struct {
 	text              string
@@ -374,6 +367,7 @@ type parsedWord struct {
 	hasBrace          bool       // true if an unquoted brace expansion appeared anywhere in the word
 	hasMultiWordParam bool       // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
 	hasUnquotedGlob   bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
+	tilde             bool       // true if the word starts with an unquoted ~ that bash replaces with HOME
 	parts             []TmplAtom // exact literal+wildcard atom sequence for template matching
 }
 
@@ -1078,6 +1072,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 	hasUnquotedExp := false
 	hasMultiWordParam := false
 	hasUnquotedGlob := false
+	tilde := false
 
 	appendLit := func(s string) {
 		textB.WriteString(s)
@@ -1131,6 +1126,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 					p.failOpaque("uses a user-targeted tilde expansion (~user)")
 					return parsedWord{}
 				}
+				tilde = strings.HasPrefix(pt.Value, "~/") || len(w.Parts) == 1
 			}
 			if pos == wordPosHdoc {
 				appendLit(pt.Value)
@@ -1275,6 +1271,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		hasBrace:          false,
 		hasMultiWordParam: hasMultiWordParam,
 		hasUnquotedGlob:   hasUnquotedGlob,
+		tilde:             tilde && pos != wordPosHdoc,
 		parts:             coalesceTmplAtoms(atoms),
 	}
 }
@@ -1525,9 +1522,11 @@ func buildWordTemplate(words []parsedWord) []TmplAtom {
 
 func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
 	argv := make([]string, len(words))
+	tilde := make([]bool, len(words))
 	hasDyn := hasDynamicHdoc
 	for i, w := range words {
 		argv[i] = w.text
+		tilde[i] = w.tilde
 		if i > 0 && w.dynamic {
 			hasDyn = true
 		}
@@ -1547,6 +1546,7 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
 
 	sc := SimpleCommand{
 		Argv:           argv,
+		Tilde:          tilde,
 		Raw:            raw,
 		Basename:       base,
 		Program:        prog,

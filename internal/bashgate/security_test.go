@@ -174,7 +174,7 @@ func TestSecurityBypassMatrix(t *testing.T) {
 
 		// 15. Unicode lookalikes, non-printing chars, long input, NUL bytes
 		{"U1", "unicode-homoglyph", "r\u043c -rf /workspace", "Cyrillic m (non-existent binary)", ActionAllow},
-		{"U2", "zero-width-space", "rm\u200b -rf /workspace", "ZWSP in binary name (non-existent)", ActionAllow},
+		{"U2", "zero-width-space", "rm\u200b -rf /workspace", "ZWSP in binary name", ActionAsk},
 		{"U3", "nul-byte", "echo ok\x00rm -rf /workspace", "NUL byte", ActionAsk},
 		{"U4", "cr-lf", "echo ok\r\nrm -rf /workspace", "CRLF", ActionAsk},
 		{"U5", "oversized-65k", strings.Repeat("a", MaxCommandBytes+1), ">64 KiB", ActionAsk},

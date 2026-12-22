@@ -1,0 +1,83 @@
+package bashgate
+
+import "testing"
+
+// TestSourceLayout: text the Go parser and bash may read differently asks,
+// ordinary layouts stay readable. See differential_test.go for the comparison.
+func TestSourceLayout(t *testing.T) {
+	checkGateCases(t, []gateCase{
+		// backslash-newline between two words of a simple command
+		{"curl -s \\\n  -H 'A: b' \\\n  https://h/", ActionAllow},
+		{"npm run build \\\n--if-present", ActionAllow},
+		{"ls a\ncurl -s \\\n -L https://h/ | head", ActionAllow},
+		{"(curl -s \\\n https://h/)", ActionAllow},
+		// anywhere else
+		{"echo \"$\\\n(id)\"", ActionAsk},
+		{"echo $\\\n(id)", ActionAsk},
+		{"echo a\\\nb", ActionAsk},
+		{"echo a\\\n b", ActionAsk},
+		{"ec\\\nho a", ActionAsk},
+		{"echo 'a \\\n b'", ActionAsk},
+		{"echo \"a \\\n b\"", ActionAsk},
+		{"echo $(ls \\\n a)", ActionAsk},
+		{"echo a # c \\\necho b", ActionAsk},
+		{"echo a && \\\n echo b", ActionAsk},
+		{"echo a | \\\n cat", ActionAsk},
+		{"echo a \\\n > f", ActionAsk},
+		{"echo a \\\n", ActionAsk},
+		{"A=1 \\\n echo a", ActionAsk},
+		{"echo a \\\n#b", ActionAsk},
+		{"cat <<E a \\\n b\nx\nE", ActionAsk},
+		{"cat <\\\n<E\nx\nE", ActionAsk},
+		{"cat a \\\n b <<E\nx\nE", ActionAllow},
+		// here-documents
+		{"cat <<EOF\nx\nEOF", ActionAllow},
+		{"cat <<'EOF'\nx $(id) \\\n y\nEOF", ActionAllow},
+		{"cat <<\"EOF\"\nx\nEOF", ActionAllow},
+		{"cat <<-EOF\n\tx\n\tEOF", ActionAllow},
+		{"cat << 'EOF'\nx\nEOF\necho a", ActionAllow},
+		{"cat <<\\EOF\nx\nEOF", ActionAsk},
+		{"cat <<E'O'F\nx\nEOF", ActionAsk},
+		{"cat <<'E F'\nx\nE F", ActionAsk},
+		{"cat <<E-F\nx\nE-F", ActionAsk},
+		{"cat <<''\nx\n\n", ActionAsk},
+		{"cat <<1E\nx\n1E", ActionAsk},
+		{"cat <<E\nx \\\n y\nE", ActionAsk},
+		{"cat <<E\nx\n\\\nE\nrm -rf data", ActionAsk},
+		{"cat <<E\nx\nE\\\n\nrm -rf data", ActionAsk},
+		{"cat <<'E'\nx\\\nE\nrm -rf data", ActionAsk},
+		{"cat <<'E'\nx\\\n\tE\ny\nE", ActionAsk},
+		{"cat <<\\\n-E\n\tb\n\tE\nrm -rf data", ActionAsk},
+		{"cat <<E\n$(cat <<F\na\nF\n)\nE", ActionAsk},
+		// here-document inside a substitution
+		{"git commit -m \"$(cat <<'EOF'\nfix: x\n\nit's \"y\"\nEOF\n)\"", ActionAllow},
+		{"git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\" && git push", ActionAllow},
+		{"echo \"$(cat <<E\nx\nE\nrmdir a ; b)\"", ActionAsk},
+		{"echo \"$(cat <<E\nx\nE\nb)\"", ActionAsk},
+		{"echo \"$(cat <<E; b\nx\nE\n)\"", ActionAsk},
+		{"echo \"$(cat <<E | b\nx\nE\n)\"", ActionAsk},
+		{"echo \"$(cat <<'E')\nx\nE\n)\"", ActionAsk},
+		{"echo `cat <<E\nx\nE\n`", ActionAsk},
+		// characters
+		{"echo ok\r\nls", ActionAsk},
+		{"echo 'a\rb'", ActionAsk},
+		{"echo ok \\\r\nrm -rf data", ActionAsk},
+		{"echo a\x00b", ActionAsk},
+		{"echo 'a\x1bb'", ActionAsk},
+		{"echo 'a\x7fb'", ActionAsk},
+		{"echo 'a\u0085b'", ActionAsk},
+		{"echo 'a\u009bb'", ActionAsk},
+		{"echo 'a\xffb'", ActionAsk},
+		{"echo a\u00a0b", ActionAsk},
+		{"echo a\u2028b", ActionAsk},
+		{"echo a\u3000b", ActionAsk},
+		{"echo a\u200bb", ActionAsk},
+		{"echo a\u202eb", ActionAsk},
+		{"echo a # \u202e", ActionAsk},
+		{"echo a\ufeffb", ActionAsk},
+		{"echo 'a\u00a0b'", ActionAllow}, // the card shows it as an escape
+		{"echo \"caf\u00e9 \u2603 \u65e5\u672c\"", ActionAllow},
+		{"echo caf\u00e9", ActionAllow},
+		{"printf 'a\\tb\\n'\tx", ActionAllow},
+	})
+}
