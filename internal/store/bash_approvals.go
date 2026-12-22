@@ -30,41 +30,43 @@ func marshalBashApprovalPolicy(p *model.PodBashApprovalPolicy) (string, *model.P
 	return string(b), &clean, nil
 }
 
-func (s *SQLiteStore) decodeBashApprovalPolicyColumn(podID string, encrypted bool, raw sql.NullString) (*model.PodBashApprovalPolicy, error) {
+// decodeBashApprovalPolicyColumn reads a stored policy. hidden is true when
+// there is one that cannot be read because the Pod is locked.
+func (s *SQLiteStore) decodeBashApprovalPolicyColumn(podID string, encrypted bool, raw sql.NullString) (policy *model.PodBashApprovalPolicy, hidden bool, err error) {
 	if !raw.Valid {
-		return nil, nil
+		return nil, false, nil
 	}
 	str := strings.TrimSpace(raw.String)
 	if str == "" || str == "null" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if encrypted {
 		_, dek, err := s.resolveDEK(podID, true)
 		if err != nil {
-			// Locked encrypted Pod: fail closed on policy field only so Pod
-			// metadata reads (e.g. GET /api/pods) still succeed without leaking
-			// rules or legacy plaintext.
-			return nil, nil
+			// Locked encrypted Pod: reading the Pod still works (GET /api/pods),
+			// without the rules. hidden tells the approval gate that there may be
+			// a policy, so that it does not take the missing one for "off".
+			return nil, true, nil
 		}
 		defer vault.ZeroBytes(dek)
 		plain, err := vault.OpenPodText(dek, podID, bashApprovalPolicyScope, str)
 		if err != nil {
-			return nil, fmt.Errorf("store: open pods.bash_approval_policy: %w", err)
+			return nil, false, fmt.Errorf("store: open pods.bash_approval_policy: %w", err)
 		}
 		str = strings.TrimSpace(plain)
 		if str == "" || str == "null" {
-			return nil, nil
+			return nil, false, nil
 		}
 	}
 	var parsed model.PodBashApprovalPolicy
 	if err := json.Unmarshal([]byte(str), &parsed); err != nil {
-		return nil, fmt.Errorf("store: decode pods.bash_approval_policy: %w", err)
+		return nil, false, fmt.Errorf("store: decode pods.bash_approval_policy: %w", err)
 	}
 	clean, err := model.NormalizeAndValidateBashApprovalPolicy(&parsed)
 	if err != nil {
-		return nil, fmt.Errorf("store: invalid pods.bash_approval_policy: %w", err)
+		return nil, false, fmt.Errorf("store: invalid pods.bash_approval_policy: %w", err)
 	}
-	return &clean, nil
+	return &clean, false, nil
 }
 
 func (s *SQLiteStore) encodeBashApprovalPolicyForCreate(podID string, encrypted bool, p *model.PodBashApprovalPolicy) (string, *model.PodBashApprovalPolicy, error) {
@@ -149,6 +151,65 @@ func (s *SQLiteStore) UpdatePodBashApprovalPolicy(ctx context.Context, podID str
 		return model.Pod{}, ErrNotFound
 	}
 	return s.GetPod(ctx, podID)
+}
+
+// maxPolicyEditAttempts bounds the retries of EditPodBashApprovalPolicy.
+const maxPolicyEditAttempts = 8
+
+// EditPodBashApprovalPolicy implements model.BashApprovalStore. The write only
+// succeeds on the exact policy that edit was given.
+func (s *SQLiteStore) EditPodBashApprovalPolicy(ctx context.Context, podID string, edit func(current *model.PodBashApprovalPolicy) (model.PodBashApprovalPolicy, error)) (model.Pod, error) {
+	for i := 0; i < maxPolicyEditAttempts; i++ {
+		done, err := s.tryEditPodBashApprovalPolicy(ctx, podID, edit)
+		if err != nil {
+			return model.Pod{}, err
+		}
+		if done {
+			return s.GetPod(ctx, podID)
+		}
+	}
+	return model.Pod{}, fmt.Errorf("store: the approval policy of pod %s keeps changing", podID)
+}
+
+func (s *SQLiteStore) tryEditPodBashApprovalPolicy(ctx context.Context, podID string, edit func(current *model.PodBashApprovalPolicy) (model.PodBashApprovalPolicy, error)) (bool, error) {
+	encrypted, dek, err := s.podWriteDEK(ctx, podID)
+	if err != nil {
+		return false, err
+	}
+	defer vault.ZeroBytes(dek)
+	var before sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT bash_approval_policy FROM pods WHERE id = ?`, podID).Scan(&before); err != nil {
+		if err == sql.ErrNoRows {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	current, hidden, err := s.decodeBashApprovalPolicyColumn(podID, encrypted, before)
+	if err != nil {
+		return false, err
+	}
+	if hidden {
+		return false, model.ErrPodLocked
+	}
+	next, err := edit(current)
+	if err != nil {
+		return false, err
+	}
+	stored, _, err := marshalBashApprovalPolicy(&next)
+	if err != nil {
+		return false, fmt.Errorf("store: %w", err)
+	}
+	if encrypted {
+		if stored, err = vault.SealPodText(dek, podID, bashApprovalPolicyScope, stored); err != nil {
+			return false, err
+		}
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE pods SET bash_approval_policy = ? WHERE id = ? AND bash_approval_policy IS ?`, stored, podID, before)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *SQLiteStore) migrateBashApprovalPolicy(ctx context.Context, podID string, dek []byte) error {

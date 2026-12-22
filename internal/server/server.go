@@ -1638,7 +1638,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		req.BashApprovalPolicy = &cleanPol
 	} else {
-		req.BashApprovalPolicy = existing.BashApprovalPolicy
+		req.BashApprovalPolicy, req.BashApprovalPolicyUnread = nil, true // keep what is stored
 	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

@@ -465,6 +465,9 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 // for Pod bash approval policy updates and durable bash_approvals persistence.
 type BashApprovalStore interface {
 	UpdatePodBashApprovalPolicy(ctx context.Context, podID string, policy *PodBashApprovalPolicy) (Pod, error)
+	// EditPodBashApprovalPolicy changes the stored policy with edit. When the
+	// policy changes in between, edit runs again on the new one.
+	EditPodBashApprovalPolicy(ctx context.Context, podID string, edit func(current *PodBashApprovalPolicy) (PodBashApprovalPolicy, error)) (Pod, error)
 	CreateBashApproval(ctx context.Context, apr BashApproval) (BashApproval, error)
 	GetBashApproval(ctx context.Context, id string) (BashApproval, error)
 	ListPendingBashApprovalsByBot(ctx context.Context, botID string) ([]BashApproval, error)

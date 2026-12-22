@@ -449,11 +449,9 @@ func (e *Engine) toolShaderView(tc *toolCtx, args map[string]any) (string, error
 	// In mode "all", gate shader_view's ReloadPodServices / PodServiceAction
 	// through the same verified-config approval machinery as pod_services so no
 	// bot tool call can launch or reload services without Pod-owner approval (F1).
-	pod := tc.pod
-	if e.deps.Store != nil {
-		if fresh, ferr := e.deps.Store.GetPod(tc.ctx, tc.pod.ID); ferr == nil {
-			pod = fresh
-		}
+	pod, perr := e.podForGate(tc)
+	if perr != nil {
+		return "", perr
 	}
 	if pod.BashApprovalPolicy != nil && pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeAll {
 		svcAction := "reload_and_start"

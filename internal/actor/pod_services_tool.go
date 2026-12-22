@@ -73,11 +73,9 @@ func (e *Engine) toolPodServices(tc *toolCtx, args map[string]any) (string, erro
 		if (action == "start" || action == "restart") && name == "" {
 			return "", fmt.Errorf("name is required for %s", action)
 		}
-		pod := tc.pod
-		if e.deps.Store != nil {
-			if fresh, ferr := e.deps.Store.GetPod(tc.ctx, tc.pod.ID); ferr == nil {
-				pod = fresh
-			}
+		pod, perr := e.podForGate(tc)
+		if perr != nil {
+			return "", perr
 		}
 		if pod.BashApprovalPolicy != nil && pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeAll {
 			snap := e.snapshotPodServicesForApproval(tc.ctx, pod, action, name)

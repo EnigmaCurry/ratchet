@@ -296,17 +296,31 @@ func resolveToolCwd(argCwd, botDefaultCwd string) string {
 	return "/workspace"
 }
 
+// podForGate reads the Pod again, so that a changed policy applies to the next
+// command. It refuses when the policy cannot be read: a Pod that was locked in
+// the middle of a turn hides it, and that must not look like "off".
+func (e *Engine) podForGate(tc *toolCtx) (model.Pod, error) {
+	if e.deps.Store == nil {
+		return tc.pod, nil
+	}
+	pod, err := e.deps.Store.GetPod(tc.ctx, tc.pod.ID)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("the Pod's approval policy could not be read, so nothing was run: %w", err)
+	}
+	if pod.BashApprovalPolicyUnread {
+		return model.Pod{}, fmt.Errorf("the Pod's approval policy could not be read, so nothing was run: %w", model.ErrPodLocked)
+	}
+	return pod, nil
+}
+
 // checkBashApprovalGate evaluates a bash or monitor command against the Pod's
 // current approval policy. If the command must ask, it persists a durable
 // bash_approvals row, sets tc.approvalOut, and returns the serialized
 // BashApprovalPrompt JSON with gated=true.
 func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPayload) (string, bool, error) {
-	// Re-fetch Pod fresh so live policy changes take effect before the next command.
-	pod := tc.pod
-	if e.deps.Store != nil {
-		if fresh, err := e.deps.Store.GetPod(tc.ctx, tc.pod.ID); err == nil {
-			pod = fresh
-		}
+	pod, err := e.podForGate(tc)
+	if err != nil {
+		return "", false, err
 	}
 	if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeOff {
 		return "", false, nil
@@ -482,17 +496,19 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 
 	var updatedPolicy *model.PodBashApprovalPolicy
 	if req.AlwaysAllow && alwaysPattern != "" {
-		// Re-fetch fresh policy and re-evaluate against the current rules so a
-		// concurrent edit/reorder while the approval was pending inserts at the
-		// live matching rule index rather than a stale one.
-		freshPod, ferr := e.deps.Store.GetPod(ctx, pod.ID)
-		if ferr == nil && freshPod.BashApprovalPolicy != nil && freshPod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeRules {
-			if nextPol, ierr := e.planAlwaysAllowInsertion(ctx, *freshPod.BashApprovalPolicy, approved.Payload, alwaysPattern); ierr == nil {
-				if savedPod, uerr := aprStore.UpdatePodBashApprovalPolicy(ctx, pod.ID, &nextPol); uerr == nil {
-					updatedPolicy = savedPod.BashApprovalPolicy
-					e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: savedPod})
-				}
+		// Evaluate again on the policy that is replaced, so that an edit made in
+		// the meantime is neither lost nor given a rule at the wrong place.
+		savedPod, uerr := aprStore.EditPodBashApprovalPolicy(ctx, pod.ID, func(current *model.PodBashApprovalPolicy) (model.PodBashApprovalPolicy, error) {
+			if current == nil {
+				return model.PodBashApprovalPolicy{}, ErrBashApprovalPolicyInvalid
 			}
+			return e.planAlwaysAllowInsertion(ctx, *current, approved.Payload, alwaysPattern)
+		})
+		if uerr == nil {
+			updatedPolicy = savedPod.BashApprovalPolicy
+			e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: savedPod})
+		} else {
+			alwaysPattern = "" // approved, but no rule was added: do not record one
 		}
 	}
 

@@ -375,6 +375,10 @@ type Pod struct {
 	ExtraPackages           []string               `json:"extra_packages,omitempty"`
 	EgressPolicy            *PodEgressPolicy       `json:"egress_policy,omitempty"`
 	BashApprovalPolicy      *PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
+	// BashApprovalPolicyUnread means that BashApprovalPolicy says nothing about
+	// the stored policy: a locked encrypted Pod hides it. UpdatePod then leaves
+	// the stored policy as it is.
+	BashApprovalPolicyUnread bool `json:"-"`
 	Env                     map[string]string      `json:"env"`
 	DisabledSkills          []string          `json:"disabled_skills"`
 	Privileged              bool              `json:"privileged"`

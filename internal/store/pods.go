@@ -80,11 +80,12 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	p.EncryptedDEK = encryptedDEK
 	p.SSHEnabled = sshEnabled != 0
 	p.SpeechEnabled = speechEnabled != 0
-	bashPol, err := s.decodeBashApprovalPolicyColumn(p.ID, p.Encrypted, bashApprovalPolicyJSON)
+	bashPol, hidden, err := s.decodeBashApprovalPolicyColumn(p.ID, p.Encrypted, bashApprovalPolicyJSON)
 	if err != nil {
 		return err
 	}
 	p.BashApprovalPolicy = bashPol
+	p.BashApprovalPolicyUnread = hidden
 	env, err := s.decodeEnvColumn(p.ID, p.Encrypted, "pods.env", envJSON)
 	if err != nil {
 		return err
@@ -303,16 +304,18 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if err != nil {
 		return model.Pod{}, err
 	}
-	bashApprovalPolicyJSON, cleanBashPol, err := s.encodeBashApprovalPolicyForUpdate(pod.ID, encInt != 0, pod.BashApprovalPolicy, existingBashPolRaw)
-	if err != nil {
-		return model.Pod{}, err
+	bashApprovalPolicyJSON := existingBashPolRaw
+	if !pod.BashApprovalPolicyUnread {
+		bashApprovalPolicyJSON, _, err = s.encodeBashApprovalPolicyForUpdate(pod.ID, encInt != 0, pod.BashApprovalPolicy, existingBashPolRaw)
+		if err != nil {
+			return model.Pod{}, err
+		}
 	}
-	pod.BashApprovalPolicy = cleanBashPol
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, bashApprovalPolicyJSON,
+		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, boolInt(pod.BashApprovalPolicyUnread), bashApprovalPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
