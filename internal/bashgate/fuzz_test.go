@@ -9,23 +9,38 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// FuzzBashGateCertaintyInvariant asserts the core static-certainty invariant:
-// whenever RuleEngine.Evaluate returns ActionAllow in rules mode, the parsed
-// shell AST must contain NO dynamic expansions, NO opaque execution constructs,
-// NO control bytes, and NO unparseable syntax whose real bash semantics could
-// diverge from the static reading.
+// FuzzBashGateCertaintyInvariant asserts the core safety invariants under
+// wildcard-aware static analysis:
+//   - mode "all" ALWAYS asks and never offers CanAlwaysAllow.
+//   - non-human turns with empty rules ALWAYS ask.
+//   - non-human turns even with `allow: *` ALWAYS ask for any command with
+//     dynamic parts (allow rules never match dynamic commands).
+//   - whenever rules mode (StarterPresetPolicy, human-started) returns
+//     ActionAllow, the parsed AST must contain NO always-opaque constructs
+//     (arithmetic, process subst, func decl, coproc, let, $'...', $"...",
+//     extglob, control bytes, parse errors), NO dynamic/globbed argv[0],
+//     NO dynamic array/slice parameter expansions, and NO leaked `*syntax.`
+//     Go type names in any Decision reason.
 func FuzzBashGateCertaintyInvariant(f *testing.F) {
 	seeds := []string{
-		// Benign static commands
+		// Benign static and dynamic commands
 		"ls -la",
 		"ls *.txt",
+		`ls "$HOME"`,
+		`echo "cwd=$(pwd)"`,
+		`git show $(git rev-parse HEAD)`,
+		`mkdir -p src/{api,web}`,
+		`for f in *.go; do wc -l "$f"; done`,
 		"git status",
 		"echo 'hello $world'",
 		`echo "static double quoted"`,
 		"rm -rf /tmp/build-cache",
 		"find /workspace -name '*.go'",
 		"sed 's/foo/bar/g' /workspace/a.txt",
-		// Matrix bypass seeds
+		"awk '{print $1}' /tmp/data.txt",
+		"python3 --version",
+		"node --version",
+		// Matrix bypass seeds (R1 + R2)
 		`'r''m' '-rf' /workspace`,
 		`"rm" "-r""f" /workspace`,
 		`\r\m -\r\f /workspace`,
@@ -49,14 +64,14 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		`sh -c 'sh -c "sh -c '\''rm -rf /workspace'\''"'`,
 		`env -S 'rm -rf /workspace'`,
 		`echo /workspace | xargs rm -rf`,
-		`flock /tmp/lock rm -rf /workspace`,
-		`script -q -c 'rm -rf /workspace' /dev/null`,
-		`taskset -c 0 rm -rf /workspace`,
+		`flock /tmp/lock -n rm -rf /workspace`,
+		`script -q -c 'echo ok' -c 'rm -rf /workspace' /dev/null`,
+		`taskset 0x1 -a rm -rf /workspace`,
 		`prlimit -- rm -rf /workspace`,
-		`setarch x86_64 rm -rf /workspace`,
-		`strace rm -rf /workspace`,
+		`setarch x86_64 -R rm -rf /workspace`,
+		`strace --output /tmp/s.log rm -rf /workspace`,
 		`watch -n1 'rm -rf /workspace'`,
-		`chrt -o 0 rm -rf /workspace`,
+		`chrt 0 -o rm -rf /workspace`,
 		`alias x=rm; x -rf /workspace`,
 		`f() { rm -rf /workspace; }; f`,
 		`echo 'rm -rf /workspace' | { bash --norc; }`,
@@ -64,13 +79,19 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		"(bash --norc) <<'EOF'\nrm -rf /workspace\nEOF",
 		`(python3 -u) <<< 'import os'`,
 		`python3 -uc 'import os'`,
+		`python3 -m timeit 'import os'`,
 		`perl -ne 'system("id")' /etc/hosts`,
+		`perl -M'POSIX;system("id")' /dev/null`,
 		`ruby -ne 'system("id")' /etc/hosts`,
 		`node -pe '1+1'`,
+		`node --import='data:text/javascript,1' /dev/null`,
 		`php -r'system("id");'`,
 		`awk --source='BEGIN{system("id")}'`,
 		`echo 'BEGIN{print 1}' | awk -f -`,
 		`echo 'id' | sed 'e'`,
+		`echo 'id' | sed '{e}'`,
+		`echo 'id' | sed '\#.#e'`,
+		`echo 'a;b' | sed 's/a;b/id/e'`,
 		`bash <(echo id)`,
 		`{r,}m -rf /workspace`,
 		`rm -{r,}f /workspace`,
@@ -78,10 +99,15 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		`/bin/[r]m -rf /workspace`,
 		`IFS=x; rm -rf /workspace`,
 		`PATH=/tmp:$PATH ls`,
+		`GIT_CONFIG_COUNT=1 git status`,
+		`LUA_INIT='os.execute("id")' lua /dev/null`,
+		`PERL5LIB=/tmp/evil perl /dev/null`,
 		`printf -v PATH /tmp && ls`,
 		`printf -v BASH_ENV /tmp/e.sh && bash /tmp/n.sh`,
 		`read PATH <<< /tmp && ls`,
 		"echo 'id' > /tmp/p.sh && bash /tmp/p.sh",
+		"echo 'id' > /tmp/p.sh && ln -s /tmp/p.sh /tmp/q.sh && bash /tmp/q.sh",
+		"find /tmp -maxdepth 0 -fprintf /tmp/f.sh 'id\\n' && bash /tmp/f.sh",
 		`cd /workspace/home/.local/bin && echo hi > mycmd && mycmd`,
 		`coproc ls`,
 		`(( a[$(echo 1)] ))`,
@@ -103,6 +129,10 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		Rules: []model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: "*"}},
 	}
 	emptyRules := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
+	allowAllRules := model.PodBashApprovalPolicy{
+		Mode:  model.BashApprovalModeRules,
+		Rules: []model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: "*"}},
+	}
 
 	f.Fuzz(func(t *testing.T, cmd string) {
 		ctx := context.Background()
@@ -133,9 +163,7 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			t.Fatalf("non-human empty rules allowed %q: %+v", cmd, decNonHuman)
 		}
 
-		// Invariant 3: if rules mode (starter preset, human-started) returns
-		// ActionAllow, real bash semantics must not diverge via any dynamic AST
-		// construct, control byte, or parse error.
+		// Invariant 3: rules mode (starter preset, human-started) checks.
 		dec, err := eng.Evaluate(ctx, EvalRequest{
 			Command:      cmd,
 			HumanStarted: true,
@@ -144,12 +172,40 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		if err != nil {
 			t.Fatalf("rules mode returned error: %v", err)
 		}
+		if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") {
+			t.Fatalf("raw Go AST type leaked in decision for %q: reason=%q opaqueReason=%q", cmd, dec.Reason, dec.OpaqueReason)
+		}
 		if dec.Opaque && dec.Action != ActionAsk {
 			t.Fatalf("opaque decision must ask: %q -> %+v", cmd, dec)
 		}
 		if dec.Opaque && dec.CanAlwaysAllow {
 			t.Fatalf("opaque decision must never offer CanAlwaysAllow: %q", cmd)
 		}
+
+		// Invariant 4: an ALLOW rule must NEVER match a command with dynamic parts
+		// (so on non-human turns, even `allow: *` must ask for any dynamic command).
+		parsed := ParseCommand(cmd)
+		hasDyn := false
+		for _, sc := range parsed.Commands {
+			if sc.HasDynamicArgs {
+				hasDyn = true
+				break
+			}
+		}
+		if hasDyn {
+			decNHAllowAll, err := eng.Evaluate(ctx, EvalRequest{
+				Command:      cmd,
+				HumanStarted: false,
+				Policy:       allowAllRules,
+			})
+			if err != nil {
+				t.Fatalf("non-human allow-all returned error: %v", err)
+			}
+			if decNHAllowAll.Action != ActionAsk {
+				t.Fatalf("non-human allow-all matched dynamic command %q: %+v", cmd, decNHAllowAll)
+			}
+		}
+
 		if dec.Action != ActionAllow {
 			return
 		}
@@ -159,7 +215,7 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			t.Fatalf("ActionAllow on command with control bytes (%s): %q", reason, cmd)
 		}
 
-		// Re-parse with mvdan.cc/sh/v3/syntax and assert ZERO dynamic AST nodes.
+		// Re-parse with mvdan.cc/sh/v3/syntax and assert ZERO always-opaque AST nodes.
 		parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 		file, parseErr := parser.Parse(strings.NewReader(cmd), "")
 		if parseErr != nil {
@@ -171,9 +227,9 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			}
 			switch v := n.(type) {
 			case *syntax.ParamExp:
-				t.Fatalf("ActionAllow leaked *syntax.ParamExp in %q", cmd)
-			case *syntax.CmdSubst:
-				t.Fatalf("ActionAllow leaked *syntax.CmdSubst in %q", cmd)
+				if v.Index != nil || v.Slice != nil {
+					t.Fatalf("ActionAllow leaked array/slice ParamExp in %q", cmd)
+				}
 			case *syntax.ArithmExp:
 				t.Fatalf("ActionAllow leaked *syntax.ArithmExp in %q", cmd)
 			case *syntax.ArithmCmd:
@@ -200,8 +256,8 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 			return true
 		})
 
-		// Also verify parsed commands contain no opaque builtins or glob argv[0].
-		parsed := ParseCommand(cmd)
+		// Verify parsed commands contain no opaque builtins, no glob/dynamic argv[0],
+		// and no dynamic command that could match any ask rule in starter preset.
 		if parsed.Opaque {
 			t.Fatalf("ActionAllow disagreed with ParseCommand.Opaque for %q: %s", cmd, parsed.OpaqueReason)
 		}
@@ -210,8 +266,15 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 				t.Fatalf("ActionAllow leaked glob in command name %q for %q", sc.Program, cmd)
 			}
 			switch sc.Program {
-			case "eval", "source", ".", "alias", "trap", "awk", "gawk", "mawk", "nawk":
-				t.Fatalf("ActionAllow leaked opaque command %q in %q", sc.Program, cmd)
+			case "eval", "source", ".", "alias", "trap":
+				t.Fatalf("ActionAllow leaked opaque builtin %q in %q", sc.Program, cmd)
+			}
+			if sc.HasDynamicArgs {
+				for _, r := range starter.Rules {
+					if r.Action == model.BashApprovalActionAsk && dynamicCommandCouldMatchRule(sc, r.Pattern) {
+						t.Fatalf("ActionAllow missed wildcard ask match (%q) for %q", r.Pattern, cmd)
+					}
+				}
 			}
 		}
 	})

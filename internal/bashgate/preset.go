@@ -8,11 +8,10 @@ import (
 )
 
 // StarterPresetRules returns the short, one-click example rule set offered in
-// Pod Settings when switching the approval gate on. These rules are examples to
-// catch common destructive commands—NOT a security sandbox or protection boundary
-// (a human-started turn in rules mode can still run unlisted commands, including
-// interpreters on scripts written earlier; mode "all" is the strong setting,
-// and container isolation + egress firewall remain the real boundary).
+// Pod Settings when switching the approval gate on. Rules mode is a guardrail
+// against mistakes and known destructive/exec shapes—NOT a security boundary
+// against a bot determined to evade it (mode "all" is the boundary, and
+// container isolation + egress firewall remain the real sandbox).
 func StarterPresetRules() []model.BashApprovalRule {
 	return []model.BashApprovalRule{
 		{Action: model.BashApprovalActionAsk, Pattern: "rm *..*", Comment: "Ask on path-traversal deletes"},
@@ -31,6 +30,15 @@ func StarterPresetRules() []model.BashApprovalRule {
 		{Action: model.BashApprovalActionAsk, Pattern: "git push -f*", Comment: "Ask before git force push (-f)"},
 		{Action: model.BashApprovalActionAsk, Pattern: "git push * -f", Comment: "Ask before git force push (-f)"},
 		{Action: model.BashApprovalActionAsk, Pattern: "git push * -f *", Comment: "Ask before git force push (-f)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "git push * +*", Comment: "Ask before git force-push (+refspec)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "git -c*", Comment: "Ask before git -c inline config override"},
+		{Action: model.BashApprovalActionAsk, Pattern: "git --config-env*", Comment: "Ask before git --config-env override"},
+		{Action: model.BashApprovalActionAsk, Pattern: "tar *--checkpoint-action*", Comment: "Ask before tar --checkpoint-action"},
+		{Action: model.BashApprovalActionAsk, Pattern: "tar *--to-command*", Comment: "Ask before tar --to-command"},
+		{Action: model.BashApprovalActionAsk, Pattern: "ssh *-o*ProxyCommand*", Comment: "Ask before ssh ProxyCommand"},
+		{Action: model.BashApprovalActionAsk, Pattern: "ssh *ProxyCommand=*", Comment: "Ask before ssh ProxyCommand"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rsync *-e*", Comment: "Ask before rsync custom remote shell (-e)"},
+		{Action: model.BashApprovalActionAsk, Pattern: "rsync *--rsh*", Comment: "Ask before rsync custom remote shell (--rsh)"},
 		{Action: model.BashApprovalActionAsk, Pattern: "doctl * delete*", Comment: "Ask before deleting DigitalOcean resources"},
 		{Action: model.BashApprovalActionAsk, Pattern: "terraform destroy*", Comment: "Ask before terraform destroy"},
 		{Action: model.BashApprovalActionAsk, Pattern: "kubectl delete*", Comment: "Ask before deleting Kubernetes resources"},
@@ -119,6 +127,9 @@ func InsertAllowRule(policy model.PodBashApprovalPolicy, pattern string, insertB
 // an operator cannot accidentally allow arbitrary future arguments by clicking
 // "Approve & always allow".
 func ProposeAllowPattern(cmd SimpleCommand) string {
+	if cmd.HasDynamicArgs {
+		return ""
+	}
 	raw := strings.TrimSpace(cmd.Raw)
 	if raw == "" {
 		return ""

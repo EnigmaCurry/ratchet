@@ -78,7 +78,7 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"absolute path basename", "/bin/rm -rf /workspace", true, ActionAsk, false},
 		{"usr bin path basename", "/usr/bin/rm -rf /workspace", true, ActionAsk, false},
 		{"if clause body", "if true; then rm -rf /workspace; fi", true, ActionAsk, false},
-		{"for loop body", "for x in a b; do rm -rf $x; done", true, ActionAsk, true},
+		{"for loop body", "for x in a b; do rm -rf $x; done", true, ActionAsk, false},
 		{"for loop static body", "for x in a b; do rm -rf /workspace; done", true, ActionAsk, false},
 		{"while loop body", "while false; do rm -rf /workspace; done", true, ActionAsk, false},
 		{"case clause body", "case x in x) rm -rf /workspace;; esac", true, ActionAsk, false},
@@ -104,8 +104,10 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 
 		// Opaque constructs (must ask & report opaque=true, even on human turn):
 		{"cmd subst dollar", `$(echo cm0= | base64 -d) -rf /`, true, ActionAsk, true},
-		{"cmd subst in arg", `echo $(whoami)`, true, ActionAsk, true},
-		{"cmd subst backtick", "echo `whoami`", true, ActionAsk, true},
+		{"cmd subst in arg benign", `echo $(whoami)`, true, ActionAllow, false},
+		{"cmd subst in arg dangerous inner", `echo $(rm -rf /workspace)`, true, ActionAsk, false},
+		{"cmd subst backtick benign", "echo `whoami`", true, ActionAllow, false},
+		{"cmd subst backtick dangerous inner", "echo `rm -rf /workspace`", true, ActionAsk, false},
 		{"proc subst in", "cat <(echo hi)", true, ActionAsk, true},
 		{"proc subst out", "tee >(cat)", true, ActionAsk, true},
 		{"eval builtin", `eval "$CMD"`, true, ActionAsk, true},
@@ -157,7 +159,7 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"python3 script file normal", "python3 /workspace/script.py", true, ActionAllow, false},
 		{"awk system opaque", `awk 'BEGIN { system("rm -rf /") }'`, true, ActionAsk, true},
 		{"awk getline opaque", `awk 'BEGIN { "id" | getline }'`, true, ActionAsk, true},
-		{"awk benign print opaque", `awk '{print $1}' /workspace/file.txt`, true, ActionAsk, true},
+		{"awk benign print allowed", `awk '{print $1}' /workspace/file.txt`, true, ActionAllow, false},
 		{"sed benign substitution", `sed 's/foo/bar/g' /workspace/file.txt`, true, ActionAllow, false},
 		{"sed e exec opaque", `echo 'rm -rf /workspace' | sed 'e'`, true, ActionAsk, true},
 		{"sed w redir opaque", `sed 'w /tmp/out' /workspace/file.txt`, true, ActionAsk, true},
@@ -172,9 +174,15 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 		{"oversized opaque", "echo " + strings.Repeat("a", MaxCommandBytes+1), true, ActionAsk, true},
 		{"ast limit opaque", strings.Repeat("echo a; ", 1500), true, ActionAsk, true},
 
-		// Static certainty rule: dynamic args are opaque; globs in args stay matchable:
-		{"echo with var opaque", `echo "$HOME"`, true, ActionAsk, true},
-		{"rm with var opaque", `rm -rf "$DIR"`, true, ActionAsk, true},
+		// Wildcard semantics: dynamic args in non-matching commands allow on human turns,
+		// ask on non-human turns (allow never matches dynamic), and ask when an ask rule could match:
+		{"echo with var human allowed", `echo "$HOME"`, true, ActionAllow, false},
+		{"echo with var non-human asks despite allow rule", `echo "$HOME"`, false, ActionAsk, false},
+		{"rm with var asks via wildcard", `rm -rf "$DIR"`, true, ActionAsk, false},
+		{"rm dynamic flag asks via wildcard", `rm $F /workspace`, true, ActionAsk, false},
+		{"git dynamic subcmd asks via wildcard if git ask rule", `git status`, true, ActionAllow, false},
+		{"python3 version pure info allowed", `python3 --version`, true, ActionAllow, false},
+		{"node version pure info allowed", `node --version`, true, ActionAllow, false},
 		{"glob in argument stays matchable", "ls *.txt", true, ActionAllow, false},
 		{"tilde bare allowed", "ls ~/docs", true, ActionAllow, false},
 		{"tilde with user opaque", "ls ~root/docs", true, ActionAsk, true},
@@ -205,6 +213,9 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 			}
 			if dec.Opaque && dec.CanAlwaysAllow {
 				t.Errorf("Evaluate(%q): opaque command must never offer CanAlwaysAllow", tc.cmd)
+			}
+			if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") {
+				t.Errorf("Evaluate(%q): leaked raw Go AST type in reason=%q opaqueReason=%q", tc.cmd, dec.Reason, dec.OpaqueReason)
 			}
 		})
 	}

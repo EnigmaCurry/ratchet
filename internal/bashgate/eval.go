@@ -18,14 +18,16 @@ const (
 	MaxASTNodes = 4096
 	// MaxASTDepth bounds AST nesting depth (e.g. deeply nested { ... } groups).
 	MaxASTDepth = 64
-	// MaxRecursiveShellDepth bounds recursive parsing of static `sh -c '...'`.
+	// MaxRecursiveShellDepth bounds recursive parsing of static `sh -c '...'`
+	// and nested command substitutions `$(...)`.
 	MaxRecursiveShellDepth = 2
 	// MaxWrapperUnwrapDepth bounds transparent wrapper unwrapping (`env`, `nohup`, ...).
 	MaxWrapperUnwrapDepth = 8
 )
 
-// RuleEngine implements Judge using mvdan.cc/sh/v3/syntax parsing, strict
-// static-certainty opacity detection, and ordered glob rule matching.
+// RuleEngine implements Judge using mvdan.cc/sh/v3/syntax parsing, fail-closed
+// grammars for special-cased wrappers/interpreters, wildcard intersection for
+// dynamic arguments, and ordered glob rule matching.
 type RuleEngine struct{}
 
 // NewRuleEngine returns the default control-plane bash approval Judge.
@@ -40,7 +42,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			Action:           ActionAllow,
 			Mode:             model.BashApprovalModeOff,
 			MatchedRuleIndex: -1,
-			Reason:           "approval gate is off",
+			Reason:           "Approval gate is off.",
 		}, nil
 	case model.BashApprovalModeAll:
 		parsed := req.Parsed
@@ -57,7 +59,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			Mode:             model.BashApprovalModeAll,
 			Opaque:           parsed.Opaque,
 			OpaqueReason:     parsed.OpaqueReason,
-			Reason:           "Pod policy requires approval for all commands",
+			Reason:           "Pod policy requires approval for all commands.",
 			MatchedRuleIndex: -1,
 			TriggerCommands:  triggers,
 			CanAlwaysAllow:   false,
@@ -74,7 +76,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 				Mode:             model.BashApprovalModeRules,
 				Opaque:           true,
 				OpaqueReason:     parsed.OpaqueReason,
-				Reason:           "opaque command: " + parsed.OpaqueReason,
+				Reason:           capitalizeSentence(parsed.OpaqueReason),
 				MatchedRuleIndex: -1,
 				CanAlwaysAllow:   false,
 			}, nil
@@ -84,7 +86,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 				return Decision{
 					Action:           ActionAsk,
 					Mode:             model.BashApprovalModeRules,
-					Reason:           "no executable simple command extracted on non-human wake",
+					Reason:           "Non-human wake requires approval for shell-only statements.",
 					MatchedRuleIndex: -1,
 					CanAlwaysAllow:   false,
 				}, nil
@@ -92,7 +94,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			return Decision{
 				Action:           ActionAllow,
 				Mode:             model.BashApprovalModeRules,
-				Reason:           "no executable command to gate",
+				Reason:           "No executable command to gate.",
 				MatchedRuleIndex: -1,
 			}, nil
 		}
@@ -104,8 +106,12 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 		earliestAskPattern := ""
 		var firstAskReason string
 		exactOnly := false
+		anyDynamicCmd := false
 
 		for _, cmd := range parsed.Commands {
+			if cmd.HasDynamicArgs {
+				anyDynamicCmd = true
+			}
 			ev := evaluateSimpleCommand(cmd, req.Policy.Rules, req.HumanStarted)
 			evals = append(evals, ev)
 			if ev.Action == ActionAsk {
@@ -127,30 +133,36 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 		}
 
 		if len(triggerCmds) > 0 {
-			suggested := ProposeAllowPattern(triggerCmds[0])
-			canAlways := suggested != "" && len(triggerCmds) == 1
-			reason := firstAskReason
-			if earliestAskIdx >= 0 {
-				reason = fmt.Sprintf("matched rule #%d (ask %q)", earliestAskIdx+1, earliestAskPattern)
+			suggested := ""
+			canAlwaysAllow := false
+			if !anyDynamicCmd {
+				suggested = ProposeAllowPattern(triggerCmds[0])
+				canAlwaysAllow = suggested != ""
 			}
 			return Decision{
 				Action:                ActionAsk,
 				Mode:                  model.BashApprovalModeRules,
-				Reason:                reason,
+				Reason:                firstAskReason,
 				MatchedRuleIndex:      earliestAskIdx,
 				MatchedRulePattern:    earliestAskPattern,
 				TriggerCommands:       triggerRaw,
 				Evaluations:           evals,
 				SuggestedAllowPattern: suggested,
 				AllowPatternExactOnly: exactOnly,
-				CanAlwaysAllow:        canAlways,
+				CanAlwaysAllow:        canAlwaysAllow,
 			}, nil
 		}
 
+		reason := "Allowed (no ask rule matched on human-started turn)."
+		if !req.HumanStarted {
+			reason = "Allowed by explicit rule."
+		} else if len(evals) == 1 && evals[0].MatchedRuleIndex >= 0 {
+			reason = evals[0].Reason
+		}
 		return Decision{
 			Action:           ActionAllow,
 			Mode:             model.BashApprovalModeRules,
-			Reason:           "all simple commands allowed",
+			Reason:           reason,
 			MatchedRuleIndex: -1,
 			Evaluations:      evals,
 		}, nil
@@ -159,51 +171,85 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			Action:           ActionAsk,
 			Mode:             mode,
 			Opaque:           true,
-			OpaqueReason:     fmt.Sprintf("unknown bash approval mode %q", mode),
-			Reason:           fmt.Sprintf("unknown bash approval mode %q", mode),
+			OpaqueReason:     fmt.Sprintf("unknown approval gate mode %q", mode),
+			Reason:           fmt.Sprintf("Unknown approval gate mode %q.", mode),
 			MatchedRuleIndex: -1,
 			CanAlwaysAllow:   false,
 		}, nil
 	}
 }
 
+func capitalizeSentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "Command requires approval."
+	}
+	r := []rune(s)
+	if r[0] >= 'a' && r[0] <= 'z' {
+		r[0] = r[0] - 'a' + 'A'
+	}
+	out := string(r)
+	if !strings.HasSuffix(out, ".") {
+		out += "."
+	}
+	return out
+}
+
 func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, humanStarted bool) CommandEvaluation {
-	// Certainty guard: a command marked HasDynamicArgs must NEVER match an allow
-	// rule (conservatively ask).
-	for i, rule := range rules {
-		if matchesSimpleCommand(rule.Pattern, cmd) {
-			if rule.Action == model.BashApprovalActionAllow {
-				if cmd.HasDynamicArgs {
-					return CommandEvaluation{
-						Command:          cmd,
-						Action:           ActionAsk,
-						MatchedRuleIndex: -1,
-						Reason:           "command has dynamic parts; cannot match allow rule",
-					}
+	// Dynamic-word wildcard semantics (Item C):
+	//  - An ALLOW rule NEVER matches a command containing a dynamic word.
+	//  - An ASK rule matches if ANY expansion of its wildcards could match the rule.
+	if cmd.HasDynamicArgs {
+		for idx, rule := range rules {
+			if rule.Action != model.BashApprovalActionAsk {
+				continue
+			}
+			if dynamicCommandCouldMatchRule(cmd, rule.Pattern) {
+				return CommandEvaluation{
+					Command:            cmd,
+					Action:             ActionAsk,
+					MatchedRuleIndex:   idx,
+					MatchedRulePattern: rule.Pattern,
+					Reason:             fmt.Sprintf("Command with shell variable or substitution could match rule #%d (ask %q).", idx+1, rule.Pattern),
 				}
+			}
+		}
+		if humanStarted {
+			return CommandEvaluation{
+				Command:          cmd,
+				Action:           ActionAllow,
+				MatchedRuleIndex: -1,
+				Reason:           "Allowed (no ask rule could match on human-started turn).",
+			}
+		}
+		return CommandEvaluation{
+			Command:          cmd,
+			Action:           ActionAsk,
+			MatchedRuleIndex: -1,
+			Reason:           "Non-human wake requires approval for commands with shell variables or substitutions.",
+		}
+	}
+
+	// Static command: ordered first-match-wins against raw, basename, and
+	// global-flag-normalized forms.
+	for idx, rule := range rules {
+		if staticCommandMatchesRule(cmd, rule.Pattern) {
+			if rule.Action == model.BashApprovalActionAllow {
 				return CommandEvaluation{
 					Command:            cmd,
 					Action:             ActionAllow,
-					MatchedRuleIndex:   i,
+					MatchedRuleIndex:   idx,
 					MatchedRulePattern: rule.Pattern,
-					Reason:             fmt.Sprintf("matched rule #%d (allow %q)", i+1, rule.Pattern),
+					Reason:             fmt.Sprintf("Matched rule #%d (allow %q).", idx+1, rule.Pattern),
 				}
 			}
 			return CommandEvaluation{
 				Command:            cmd,
 				Action:             ActionAsk,
-				MatchedRuleIndex:   i,
+				MatchedRuleIndex:   idx,
 				MatchedRulePattern: rule.Pattern,
-				Reason:             fmt.Sprintf("matched rule #%d (ask %q)", i+1, rule.Pattern),
+				Reason:             fmt.Sprintf("Matched rule #%d (ask %q).", idx+1, rule.Pattern),
 			}
-		}
-	}
-	if cmd.HasDynamicArgs {
-		return CommandEvaluation{
-			Command:          cmd,
-			Action:           ActionAsk,
-			MatchedRuleIndex: -1,
-			Reason:           "command has dynamic parts",
 		}
 	}
 	if humanStarted {
@@ -211,30 +257,48 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 			Command:          cmd,
 			Action:           ActionAllow,
 			MatchedRuleIndex: -1,
-			Reason:           "no rule matched (human-started turn)",
+			Reason:           "No rule matched (allowed on human-started turn).",
 		}
 	}
 	return CommandEvaluation{
 		Command:          cmd,
 		Action:           ActionAsk,
 		MatchedRuleIndex: -1,
-		Reason:           "no rule matched (non-human wake requires explicit allow rule)",
+		Reason:           "No allow rule matched on non-human wake.",
 	}
 }
 
-func matchesSimpleCommand(pattern string, cmd SimpleCommand) bool {
+func staticCommandMatchesRule(cmd SimpleCommand, pattern string) bool {
 	if MatchGlob(pattern, cmd.Raw) {
 		return true
 	}
 	if cmd.Basename != "" && cmd.Basename != cmd.Raw && MatchGlob(pattern, cmd.Basename) {
 		return true
 	}
+	for _, form := range cmd.CanonicalForms {
+		if form != "" && MatchGlob(pattern, form) {
+			return true
+		}
+	}
+	return false
+}
+
+func dynamicCommandCouldMatchRule(cmd SimpleCommand, pattern string) bool {
+	if len(cmd.Templates) == 0 {
+		// Conservative fallback if a caller constructed SimpleCommand manually.
+		return true
+	}
+	for _, tmpl := range cmd.Templates {
+		if GlobIntersectsTemplate(pattern, tmpl) {
+			return true
+		}
+	}
 	return false
 }
 
 // ParseCommand parses a bash command string with mvdan.cc/sh/v3/syntax into
-// simple commands under the strict static-certainty rule: anything whose real
-// bash semantics could differ from the static literal reading fails opaque.
+// simple commands using fail-closed grammars for special-cased programs and
+// wildcard templates for dynamic argument expansions.
 func ParseCommand(raw string) ParsedCommand {
 	return parseCommandDepth(raw, 0)
 }
@@ -243,12 +307,12 @@ func parseCommandDepth(raw string, depth int) ParsedCommand {
 	out := ParsedCommand{Raw: raw}
 	if len(raw) > MaxCommandBytes {
 		out.Opaque = true
-		out.OpaqueReason = fmt.Sprintf("command exceeds %d byte parser limit", MaxCommandBytes)
+		out.OpaqueReason = fmt.Sprintf("command exceeds the %d-byte parser limit", MaxCommandBytes)
 		return out
 	}
 	if strings.TrimSpace(raw) == "" {
 		out.Opaque = true
-		out.OpaqueReason = "empty command"
+		out.OpaqueReason = "command is empty"
 		return out
 	}
 	if reason := checkControlBytes(raw); reason != "" {
@@ -261,16 +325,18 @@ func parseCommandDepth(raw string, depth int) ParsedCommand {
 	file, err := parser.Parse(strings.NewReader(raw), "")
 	if err != nil {
 		out.Opaque = true
-		out.OpaqueReason = fmt.Sprintf("shell parse error: %v", err)
+		out.OpaqueReason = fmt.Sprintf("could not be parsed as valid shell syntax (%v)", err)
 		return out
 	}
 
 	p := &astExtractor{
-		depth:          depth,
-		pipedStmts:     map[*syntax.Stmt]bool{},
-		stdinRedirStmt: map[*syntax.Stmt]bool{},
-		stmtForCmd:     map[syntax.Command]*syntax.Stmt{},
-		writtenFiles:   map[string]bool{},
+		depth:           depth,
+		pipedStmts:      map[*syntax.Stmt]bool{},
+		stdinRedirStmt:  map[*syntax.Stmt]bool{},
+		stmtForCmd:      map[syntax.Command]*syntax.Stmt{},
+		stmtDynamicHdoc: map[*syntax.Stmt]bool{},
+		writtenFiles:    map[string]bool{},
+		writtenBases:    map[string]bool{},
 	}
 	p.extract(file)
 	if p.opaque {
@@ -286,27 +352,55 @@ func checkControlBytes(s string) string {
 	for i := 0; i < len(s); i++ {
 		b := s[i]
 		if b == 0 {
-			return "NUL byte in command"
+			return "contains a NUL byte"
 		}
 		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
-			return fmt.Sprintf("control byte 0x%02x in command", b)
+			return fmt.Sprintf("contains a non-printable control byte (0x%02x)", b)
 		}
 	}
 	return ""
 }
 
+// parsedWord represents one shell word extracted from a *syntax.Word.
+type parsedWord struct {
+	text            string
+	dynamic         bool       // true if it contains $VAR, $(...), or unquoted brace expansion
+	unquoted        bool       // true if the word has an unquoted dynamic part (can expand to 0 or multiple words)
+	hasUnquotedGlob bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
+	parts           []TmplAtom // exact literal+wildcard atom sequence for template matching
+}
+
+func staticWord(s string) parsedWord {
+	atoms := make([]TmplAtom, 0, len(s))
+	for _, r := range s {
+		atoms = append(atoms, TmplAtom{Kind: TmplLit, Ch: r})
+	}
+	return parsedWord{text: s, parts: atoms}
+}
+
+type wordPosition uint8
+
+const (
+	wordPosCmd      wordPosition = iota // argv[0]
+	wordPosArg                          // argv[1:], input redir, loop items, assignment values
+	wordPosOutRedir                     // output redirect target
+	wordPosHdoc                         // heredoc body
+)
+
 type astExtractor struct {
-	depth          int
-	nodes          int
-	astDepth       int
-	opaque         bool
-	opaqueReason   string
-	commands       []SimpleCommand
-	pipedStmts     map[*syntax.Stmt]bool
-	stdinRedirStmt map[*syntax.Stmt]bool
-	stmtForCmd     map[syntax.Command]*syntax.Stmt
-	curDir         string
-	writtenFiles   map[string]bool
+	depth           int
+	nodes           int
+	astDepth        int
+	opaque          bool
+	opaqueReason    string
+	commands        []SimpleCommand
+	pipedStmts      map[*syntax.Stmt]bool
+	stdinRedirStmt  map[*syntax.Stmt]bool
+	stmtForCmd      map[syntax.Command]*syntax.Stmt
+	stmtDynamicHdoc map[*syntax.Stmt]bool
+	curDir          string
+	writtenFiles    map[string]bool
+	writtenBases    map[string]bool
 }
 
 func (p *astExtractor) failOpaque(reason string) {
@@ -329,7 +423,20 @@ func markStmtTree(root syntax.Node, target map[*syntax.Stmt]bool) {
 }
 
 func (p *astExtractor) extract(file *syntax.File) {
-	syntax.Walk(file, func(node syntax.Node) bool {
+	p.walkNode(file)
+}
+
+func (p *astExtractor) walkStmts(stmts []*syntax.Stmt) {
+	for _, st := range stmts {
+		if p.opaque {
+			return
+		}
+		p.walkNode(st)
+	}
+}
+
+func (p *astExtractor) walkNode(root syntax.Node) {
+	syntax.Walk(root, func(node syntax.Node) bool {
 		if node == nil {
 			if p.astDepth > 0 {
 				p.astDepth--
@@ -341,79 +448,137 @@ func (p *astExtractor) extract(file *syntax.File) {
 		}
 		p.nodes++
 		if p.nodes > MaxASTNodes {
-			p.failOpaque(fmt.Sprintf("command exceeds %d AST node complexity limit", MaxASTNodes))
+			p.failOpaque(fmt.Sprintf("command exceeds the %d AST node complexity limit", MaxASTNodes))
 			return false
 		}
 		p.astDepth++
 		if p.astDepth > MaxASTDepth {
-			p.failOpaque(fmt.Sprintf("command exceeds %d AST nesting depth limit", MaxASTDepth))
+			p.failOpaque(fmt.Sprintf("command exceeds the %d AST nesting depth limit", MaxASTDepth))
 			return false
 		}
 
 		switch n := node.(type) {
 		case *syntax.BinaryCmd:
 			if n.Op == syntax.Pipe || n.Op == syntax.PipeAll {
-				// Propagate piped stdin into compound groups/subshells/clauses on Y.
-				markStmtTree(n.Y, p.pipedStmts)
+				if n.Y != nil {
+					markStmtTree(n.Y, p.pipedStmts)
+				}
 			}
+
 		case *syntax.Stmt:
 			if n.Cmd != nil {
 				p.stmtForCmd[n.Cmd] = n
 			}
 			for _, rd := range n.Redirs {
 				if isStdinRedirectOp(rd.Op) {
-					// Propagate heredoc/herestring/stdin redirection into nested
-					// compound statements (e.g. `{ bash --norc; } <<< '...'`, `(python3) <<EOF`).
 					markStmtTree(n, p.stdinRedirStmt)
 				}
+				p.checkRedirect(n, rd)
+				if p.opaque {
+					return false
+				}
 			}
-		case *syntax.CmdSubst:
-			p.failOpaque("command substitution $(...)")
+
+		case *syntax.Redirect:
+			// Already checked in *syntax.Stmt; do not double-walk redir subnodes.
 			return false
-		case *syntax.ProcSubst:
-			p.failOpaque("process substitution <(...)/ >(...)")
-			return false
-		case *syntax.ArithmExp:
-			p.failOpaque("arithmetic expansion $((...))")
-			return false
-		case *syntax.ParamExp:
-			p.failOpaque("parameter expansion $VAR/${...}")
-			return false
+
 		case *syntax.FuncDecl:
-			p.failOpaque("shell function definition")
+			p.failOpaque("defines a shell function")
 			return false
 		case *syntax.CoprocClause:
-			p.failOpaque("coproc clause")
+			p.failOpaque("uses a shell coprocess (coproc)")
 			return false
 		case *syntax.ArithmCmd:
-			p.failOpaque("arithmetic command ((...))")
+			p.failOpaque("uses a shell arithmetic command (((...)))")
 			return false
 		case *syntax.LetClause:
-			p.failOpaque("let clause")
+			p.failOpaque("uses the shell arithmetic builtin (let)")
 			return false
-		case *syntax.Redirect:
-			p.checkRedirect(n)
-			if p.opaque {
+		case *syntax.ArithmExp:
+			p.failOpaque("uses shell arithmetic expansion ($((...)))")
+			return false
+		case *syntax.ProcSubst:
+			p.failOpaque("uses process substitution (<(...) or >(...))")
+			return false
+
+		case *syntax.ForClause:
+			switch loop := n.Loop.(type) {
+			case *syntax.WordIter:
+				if loop.Name != nil && isExecEnvVar(loop.Name.Value) {
+					p.failOpaque(fmt.Sprintf("loop variable %s modifies an execution-affecting environment variable", loop.Name.Value))
+					return false
+				}
+				for _, item := range loop.Items {
+					p.extractWord(item, wordPosArg)
+					if p.opaque {
+						return false
+					}
+				}
+			case *syntax.CStyleLoop:
+				p.failOpaque("uses a C-style arithmetic for-loop")
 				return false
 			}
+			p.walkStmts(n.Do)
+			return false
+
+		case *syntax.CaseClause:
+			if n.Word != nil {
+				p.extractWord(n.Word, wordPosArg)
+				if p.opaque {
+					return false
+				}
+			}
+			for _, item := range n.Items {
+				for _, pat := range item.Patterns {
+					p.extractWord(pat, wordPosArg)
+					if p.opaque {
+						return false
+					}
+				}
+				p.walkStmts(item.Stmts)
+				if p.opaque {
+					return false
+				}
+			}
+			return false
+
+		case *syntax.TestClause:
+			p.checkTestExpr(n.X)
+			return false
+
 		case *syntax.DeclClause:
 			p.checkDeclClause(n)
-			if p.opaque {
-				return false
-			}
+			return false
+
 		case *syntax.CallExpr:
 			p.checkCallExpr(n)
-			if p.opaque {
-				return false
-			}
+			return false
 		}
 		return true
 	})
 }
 
+func (p *astExtractor) checkTestExpr(expr syntax.TestExpr) {
+	if expr == nil || p.opaque {
+		return
+	}
+	switch x := expr.(type) {
+	case *syntax.BinaryTest:
+		p.checkTestExpr(x.X)
+		p.checkTestExpr(x.Y)
+	case *syntax.UnaryTest:
+		p.checkTestExpr(x.X)
+	case *syntax.ParenTest:
+		p.checkTestExpr(x.X)
+	case *syntax.Word:
+		p.extractWord(x, wordPosArg)
+	}
+}
+
 func isStdinRedirectOp(op syntax.RedirOperator) bool {
 	switch op {
-	case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.RdrInOut:
+	case syntax.RdrIn, syntax.RdrInOut, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
 		return true
 	default:
 		return false
@@ -422,89 +587,62 @@ func isStdinRedirectOp(op syntax.RedirOperator) bool {
 
 func isOutputRedirectOp(op syntax.RedirOperator) bool {
 	switch op {
-	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrInOut, syntax.RdrAll, syntax.AppAll:
+	case syntax.RdrOut, syntax.AppOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll, syntax.RdrInOut:
 		return true
 	default:
 		return false
 	}
 }
 
-func (p *astExtractor) resolveWithCurDir(target string) string {
-	s := strings.TrimSpace(target)
-	if s == "" {
-		return ""
-	}
-	if strings.HasPrefix(s, "~/") {
-		return path.Clean("/workspace/home/" + strings.TrimPrefix(s, "~/"))
-	}
-	if strings.HasPrefix(s, "/") {
-		return path.Clean(s)
-	}
-	if p.curDir != "" {
-		return path.Clean(path.Join(p.curDir, s))
-	}
-	return path.Clean(s)
-}
-
-func (p *astExtractor) recordWrittenPath(target string) {
-	if target == "" || target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" {
+func (p *astExtractor) checkRedirect(stmt *syntax.Stmt, rd *syntax.Redirect) {
+	if rd == nil || p.opaque {
 		return
 	}
-	cleaned := path.Clean(target)
-	p.writtenFiles[cleaned] = true
-	if resolved := p.resolveWithCurDir(target); resolved != "" {
-		p.writtenFiles[resolved] = true
+	if rd.Op == syntax.Hdoc || rd.Op == syntax.DashHdoc {
+		if rd.Hdoc != nil {
+			hw := p.extractWord(rd.Hdoc, wordPosHdoc)
+			if p.opaque {
+				return
+			}
+			if hw.dynamic && stmt != nil {
+				p.stmtDynamicHdoc[stmt] = true
+			}
+		}
+		return
 	}
-	if !strings.Contains(cleaned, "/") {
-		p.writtenFiles["./"+cleaned] = true
+	if rd.Op == syntax.WordHdoc {
+		if rd.Word != nil {
+			hw := p.extractWord(rd.Word, wordPosHdoc)
+			if p.opaque {
+				return
+			}
+			if hw.dynamic && stmt != nil {
+				p.stmtDynamicHdoc[stmt] = true
+			}
+		}
+		return
 	}
-}
-
-func (p *astExtractor) isWrittenPath(candidate string) bool {
-	if len(p.writtenFiles) == 0 || candidate == "" {
-		return false
-	}
-	cleaned := path.Clean(candidate)
-	if p.writtenFiles[cleaned] {
-		return true
-	}
-	if resolved := p.resolveWithCurDir(candidate); resolved != "" && p.writtenFiles[resolved] {
-		return true
-	}
-	if strings.HasPrefix(candidate, "./") && p.writtenFiles[strings.TrimPrefix(candidate, "./")] {
-		return true
-	}
-	return false
-}
-
-func (p *astExtractor) checkRedirect(rd *syntax.Redirect) {
 	if rd.Word != nil {
-		// Enforce static certainty on ALL redirection targets (input and output),
-		// catching $'...', $"...", unquoted braces, tilde-with-user, etc.
-		target, info := extractCertainWord(rd.Word)
-		if info.reason != "" {
-			p.failOpaque("redirection target: " + info.reason)
+		pos := wordPosArg
+		if isOutputRedirectOp(rd.Op) {
+			pos = wordPosOutRedir
+		}
+		w := p.extractWord(rd.Word, pos)
+		if p.opaque {
 			return
 		}
 		if isOutputRedirectOp(rd.Op) {
-			if info.hasUnquotedGlob {
-				p.failOpaque("output redirection to glob target")
+			resolved := p.resolvePath(w.text)
+			if isSensitiveControlPath(w.text) || isSensitiveControlPath(resolved) {
+				p.failOpaque(fmt.Sprintf("redirects output to sensitive control file %q", w.text))
 				return
 			}
-			if target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" {
-				return
-			}
-			resolved := p.resolveWithCurDir(target)
-			if isSensitiveControlPath(target) || isSensitiveControlPath(resolved) {
-				p.failOpaque(fmt.Sprintf("output redirection to shell or workspace control file %q", target))
-				return
-			}
-			p.recordWrittenPath(target)
+			p.recordWrittenPath(w.text)
 		}
 		return
 	}
 	if isOutputRedirectOp(rd.Op) {
-		p.failOpaque("output redirection with missing target")
+		p.failOpaque("output redirection is missing its target path")
 	}
 }
 
@@ -555,56 +693,91 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 	if dc.Variant != nil {
 		variant = dc.Variant.Value
 	}
-	argv := []string{variant}
+	words := []parsedWord{staticWord(variant)}
 	for _, a := range dc.Args {
 		if a.Name == nil {
 			if a.Value != nil {
-				val, info := extractCertainWord(a.Value)
-				if info.reason != "" {
-					p.failOpaque(fmt.Sprintf("%s: %s", variant, info.reason))
+				w := p.extractWord(a.Value, wordPosArg)
+				if p.opaque {
 					return
 				}
-				if strings.HasPrefix(val, "-") && strings.ContainsAny(val, "fFn") {
-					p.failOpaque(fmt.Sprintf("%s with function/nameref flag %q", variant, val))
+				if w.dynamic {
+					p.failOpaque(fmt.Sprintf("%s uses a dynamic flag or variable name", variant))
 					return
 				}
-				if isExecEnvVar(val) {
-					p.failOpaque(fmt.Sprintf("%s modifies execution variable %q", variant, val))
+				if strings.HasPrefix(w.text, "-") && strings.ContainsAny(w.text, "fFn") {
+					p.failOpaque(fmt.Sprintf("%s uses function or nameref option %q", variant, w.text))
 					return
 				}
-				argv = append(argv, val)
+				if isExecEnvVar(w.text) {
+					p.failOpaque(fmt.Sprintf("%s modifies execution-affecting variable %s", variant, w.text))
+					return
+				}
+				words = append(words, w)
 			}
 			continue
 		}
 		varName := a.Name.Value
 		if isExecEnvVar(varName) {
-			p.failOpaque(fmt.Sprintf("%s modifies execution environment variable %s", variant, varName))
+			p.failOpaque(fmt.Sprintf("%s modifies execution-affecting environment variable %s", variant, varName))
 			return
 		}
 		if a.Value != nil {
-			val, info := extractCertainWord(a.Value)
-			if info.reason != "" {
-				p.failOpaque(fmt.Sprintf("%s %s: %s", variant, varName, info.reason))
+			w := p.extractWord(a.Value, wordPosArg)
+			if p.opaque {
 				return
 			}
-			argv = append(argv, varName+"="+val)
+			words = append(words, concatAssignWord(varName, w))
 		} else {
-			argv = append(argv, varName)
+			words = append(words, staticWord(varName))
 		}
 	}
-	p.commands = append(p.commands, buildSimpleCommand(argv))
+	p.commands = append(p.commands, buildSimpleCommand(words))
+}
+
+func concatAssignWord(varName string, val parsedWord) parsedWord {
+	prefix := varName + "="
+	atoms := make([]TmplAtom, 0, len(prefix)+len(val.parts))
+	for _, r := range prefix {
+		atoms = append(atoms, TmplAtom{Kind: TmplLit, Ch: r})
+	}
+	atoms = append(atoms, val.parts...)
+	return parsedWord{
+		text:     prefix + val.text,
+		dynamic:  val.dynamic,
+		unquoted: val.unquoted,
+		parts:    coalesceTmplAtoms(atoms),
+	}
 }
 
 func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr) {
 	for _, a := range ce.Assigns {
 		if a.Name != nil && isExecEnvVar(a.Name.Value) {
-			p.failOpaque(fmt.Sprintf("sets execution environment variable %s", a.Name.Value))
+			p.failOpaque(fmt.Sprintf("sets execution-affecting environment variable %s", a.Name.Value))
+			return
+		}
+		if a.Index != nil {
+			p.failOpaque("uses an array subscript assignment (evaluated as shell arithmetic)")
 			return
 		}
 		if a.Value != nil {
-			if _, info := extractCertainWord(a.Value); info.reason != "" {
-				p.failOpaque("assignment value: " + info.reason)
+			p.extractWord(a.Value, wordPosArg)
+			if p.opaque {
 				return
+			}
+		}
+		if a.Array != nil {
+			for _, elem := range a.Array.Elems {
+				if elem.Index != nil {
+					p.failOpaque("uses an indexed array assignment (evaluated as shell arithmetic)")
+					return
+				}
+				if elem.Value != nil {
+					p.extractWord(elem.Value, wordPosArg)
+					if p.opaque {
+						return
+					}
+				}
 			}
 		}
 	}
@@ -613,1567 +786,390 @@ func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr) {
 		return
 	}
 
-	// Certainty rule: argv[0] AND every argument must be static literals after
-	// quote removal; unquoted glob is disallowed in argv[0] (allowed in args).
-	cmd0, info0 := extractCertainWord(ce.Args[0])
-	if info0.reason != "" {
-		p.failOpaque("command name: " + info0.reason)
+	// Command name (argv[0]) must always be a static literal (no variables,
+	// substitutions, globs, braces, or ANSI-C quoting).
+	w0 := p.extractWord(ce.Args[0], wordPosCmd)
+	if p.opaque {
 		return
 	}
-	if info0.hasUnquotedGlob {
-		p.failOpaque("glob metacharacter in command name")
-		return
-	}
-	if strings.TrimSpace(cmd0) == "" {
-		p.failOpaque("empty command name")
+	if strings.TrimSpace(w0.text) == "" {
+		p.failOpaque("has an empty command name")
 		return
 	}
 
-	argv := make([]string, 0, len(ce.Args))
-	argv = append(argv, cmd0)
-	for _, w := range ce.Args[1:] {
-		val, info := extractCertainWord(w)
-		if info.reason != "" {
-			p.failOpaque("argument: " + info.reason)
+	words := make([]parsedWord, 0, len(ce.Args))
+	words = append(words, w0)
+	for _, arg := range ce.Args[1:] {
+		w := p.extractWord(arg, wordPosArg)
+		if p.opaque {
 			return
 		}
-		argv = append(argv, val)
+		words = append(words, w)
 	}
 
 	stmt := p.stmtForCmd[ce]
 	hasPipeOrStdin := stmt != nil && (p.pipedStmts[stmt] || p.stdinRedirStmt[stmt])
+	hasDynamicHdoc := stmt != nil && p.stmtDynamicHdoc[stmt]
 
-	p.inspectCommand(argv, hasPipeOrStdin, 0)
+	p.inspectCommand(words, hasPipeOrStdin, hasDynamicHdoc, 0)
 }
 
-func (p *astExtractor) inspectCommand(argv []string, hasPipeOrStdin bool, unwrapDepth int) {
-	if p.opaque || len(argv) == 0 {
-		return
+// extractWord converts a *syntax.Word into a parsedWord under position-specific
+// rules and recursively evaluates any nested $(...) command substitutions.
+func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord {
+	if w == nil {
+		return parsedWord{}
 	}
-	if unwrapDepth > MaxWrapperUnwrapDepth {
-		p.failOpaque("command wrapper nesting exceeds limit")
-		return
-	}
-	if strings.TrimSpace(argv[0]) == "" {
-		p.failOpaque("empty command name")
-		return
-	}
-	if strings.ContainsAny(argv[0], "*?[]") {
-		p.failOpaque("glob metacharacter in command name")
-		return
-	}
+	var textB strings.Builder
+	var atoms []TmplAtom
+	dynamic := false
+	unquotedDyn := false
+	hasUnquotedGlob := false
 
-	// Write-then-execute check: if argv[0] was written earlier in this script.
-	if p.isWrittenPath(argv[0]) {
-		p.failOpaque(fmt.Sprintf("executes file %q written earlier in the same script", argv[0]))
-		return
-	}
-
-	prog := filepath.Base(argv[0])
-
-	// Track `cd <dir>` so relative writes later in the script resolve accurately
-	// (e.g., `cd /workspace/home/.local/bin && echo ... > mycmd`).
-	if prog == "cd" {
-		p.trackCd(argv)
-	}
-
-	// Track files written by tee/cp/mv/install/dd/curl/wget inside this script.
-	p.trackFileWritingCommand(prog, argv)
-
-	// 1. Opaque shell meta-builtins & variable-mutation builtins (ruling 2).
-	switch prog {
-	case "eval", "source", ".", "trap", "alias", "enable", "bind", "shopt", "builtin", "fc", "hash", "compgen", "complete":
-		p.failOpaque(fmt.Sprintf("opaque shell builtin %q", prog))
-		return
-	case "printf":
-		if reason := checkPrintfBuiltin(argv); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
-	case "read":
-		if reason := checkReadBuiltin(argv); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
-	case "mapfile", "readarray":
-		if reason := checkMapfileBuiltin(argv); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
-	case "exec":
-		restIdx := 1
-		if restIdx < len(argv) && argv[restIdx] == "--" {
-			restIdx++
-		}
-		if restIdx >= len(argv) || strings.HasPrefix(argv[restIdx], "-") {
-			p.failOpaque("opaque exec builtin")
-			return
-		}
-		p.inspectCommand(argv[restIdx:], hasPipeOrStdin, unwrapDepth+1)
-		return
-	}
-
-	// 2. Busybox / Toybox multi-call binary unwrapping.
-	if (prog == "busybox" || prog == "toybox") && len(argv) >= 2 {
-		p.inspectCommand(argv[1:], hasPipeOrStdin, unwrapDepth+1)
-		return
-	}
-
-	// 3. Inline-script wrappers (`script -c`, `su -c`, `flock -c`, `watch`).
-	if handled := p.inspectScriptStringWrapper(prog, argv, hasPipeOrStdin, unwrapDepth); handled {
-		return
-	}
-
-	// 4. Transparent wrappers that run an argv slice (ruling 4).
-	if unwrappedIdx, keepOuter, ok, opaqueReason := unwrapWrapper(prog, argv); opaqueReason != "" {
-		p.failOpaque(opaqueReason)
-		return
-	} else if ok {
-		if keepOuter {
-			p.commands = append(p.commands, buildSimpleCommand(argv))
-		}
-		if unwrappedIdx < len(argv) {
-			p.inspectCommand(argv[unwrappedIdx:], hasPipeOrStdin, unwrapDepth+1)
-		}
-		return
-	}
-
-	// 5. Shell interpreters (sh, bash, dash, zsh, ksh, ash, fish, csh, tcsh, rbash, rksh).
-	if isShellInterpreter(prog) {
-		if hasPipeOrStdin {
-			p.failOpaque(fmt.Sprintf("piped or redirected stdin to shell interpreter %q", prog))
-			return
-		}
-		p.inspectShellInterpreter(prog, argv)
-		return
-	}
-
-	// 6. Exec-capable tools (`xargs`, `parallel`, `find -exec/-execdir/-ok/-okdir/-delete`).
-	if prog == "xargs" || prog == "parallel" {
-		p.failOpaque(fmt.Sprintf("exec-capable tool %q", prog))
-		return
-	}
-	if prog == "find" {
-		for _, a := range argv[1:] {
-			switch a {
-			case "-exec", "-execdir", "-ok", "-okdir", "-delete":
-				p.failOpaque(fmt.Sprintf("find with %s performs direct execution or deletion", a))
-				return
-			}
+	appendLit := func(s string) {
+		textB.WriteString(s)
+		for _, r := range s {
+			atoms = append(atoms, TmplAtom{Kind: TmplLit, Ch: r})
 		}
 	}
-
-	// 7. awk/gawk/mawk/nawk: always opaque (ruling 3).
-	if prog == "awk" || prog == "gawk" || prog == "mawk" || prog == "nawk" {
-		p.failOpaque(fmt.Sprintf("awk interpreter %q is opaque", prog))
-		return
+	appendWildcard := func(placeholder string, isUnquoted bool) {
+		dynamic = true
+		if isUnquoted {
+			unquotedDyn = true
+		}
+		textB.WriteString(placeholder)
+		atoms = append(atoms, TmplAtom{Kind: TmplStar})
 	}
 
-	// 8. sed/gsed: opaque on `e` command/flag, `-f`/`--file`, or `w`/`W`/`r`/`R` file I/O (ruling 3).
-	if prog == "sed" || prog == "gsed" {
-		if reason := checkSedCommand(argv); reason != "" {
-			p.failOpaque(reason)
-			return
+	for idx, part := range w.Parts {
+		if p.opaque {
+			return parsedWord{}
 		}
-	}
-
-	// 9. Code interpreters (python/perl/ruby/node/php/lua): opaque on stdin,
-	// inline-code flags (any combined spelling), or write-then-run script file.
-	if isCodeInterpreter(prog) {
-		if hasPipeOrStdin {
-			p.failOpaque(fmt.Sprintf("piped or redirected stdin to interpreter %q", prog))
-			return
-		}
-		if reason := checkInlineInterpreterEval(prog, argv); reason != "" {
-			p.failOpaque(reason)
-			return
-		}
-		for _, a := range argv[1:] {
-			if p.isWrittenPath(a) {
-				p.failOpaque(fmt.Sprintf("%s executes script %q written earlier in the same script", prog, a))
-				return
-			}
-		}
-	}
-
-	p.commands = append(p.commands, buildSimpleCommand(argv))
-}
-
-func (p *astExtractor) trackCd(argv []string) {
-	target := ""
-	for i := 1; i < len(argv); i++ {
-		if argv[i] == "--" {
-			if i+1 < len(argv) {
-				target = argv[i+1]
-			}
-			break
-		}
-		if strings.HasPrefix(argv[i], "-") && argv[i] != "-" {
-			continue
-		}
-		target = argv[i]
-		break
-	}
-	if target == "" || target == "~" {
-		p.curDir = "/workspace/home"
-		return
-	}
-	if target == "-" {
-		return
-	}
-	p.curDir = p.resolveWithCurDir(target)
-}
-
-func (p *astExtractor) trackFileWritingCommand(prog string, argv []string) {
-	switch prog {
-	case "tee":
-		for i := 1; i < len(argv); i++ {
-			if argv[i] == "--" {
-				for _, a := range argv[i+1:] {
-					p.recordWrittenPath(a)
-				}
-				break
-			}
-			if strings.HasPrefix(argv[i], "-") {
-				continue
-			}
-			if resolved := p.resolveWithCurDir(argv[i]); isSensitiveControlPath(argv[i]) || isSensitiveControlPath(resolved) {
-				p.failOpaque(fmt.Sprintf("tee writes to control file %q", argv[i]))
-				return
-			}
-			p.recordWrittenPath(argv[i])
-		}
-	case "cp", "mv", "install":
-		var pos []string
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "-t" || a == "--target-directory" {
-				if i+1 < len(argv) {
-					i++
-					p.recordWrittenPath(argv[i])
-				}
-				continue
-			}
-			if strings.HasPrefix(a, "--target-directory=") {
-				p.recordWrittenPath(strings.TrimPrefix(a, "--target-directory="))
-				continue
-			}
-			if a == "--" {
-				pos = append(pos, argv[i+1:]...)
-				break
-			}
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			pos = append(pos, a)
-		}
-		if len(pos) >= 2 {
-			dst := pos[len(pos)-1]
-			if resolved := p.resolveWithCurDir(dst); isSensitiveControlPath(dst) || isSensitiveControlPath(resolved) {
-				p.failOpaque(fmt.Sprintf("%s writes to control path %q", prog, dst))
-				return
-			}
-			p.recordWrittenPath(dst)
-		}
-	case "dd":
-		for _, a := range argv[1:] {
-			if strings.HasPrefix(a, "of=") {
-				dst := strings.TrimPrefix(a, "of=")
-				p.recordWrittenPath(dst)
-			}
-		}
-	case "curl":
-		for i := 1; i < len(argv); i++ {
-			if (argv[i] == "-o" || argv[i] == "--output") && i+1 < len(argv) {
-				p.recordWrittenPath(argv[i+1])
-				i++
-			}
-		}
-	case "wget":
-		for i := 1; i < len(argv); i++ {
-			if (argv[i] == "-O" || argv[i] == "--output-document") && i+1 < len(argv) {
-				p.recordWrittenPath(argv[i+1])
-				i++
-			}
-		}
-	}
-}
-
-func checkPrintfBuiltin(argv []string) string {
-	for i := 1; i < len(argv); i++ {
-		a := argv[i]
-		if a == "--" {
-			break
-		}
-		if a == "-v" {
-			if i+1 >= len(argv) {
-				return "printf -v missing variable name"
-			}
-			varName := argv[i+1]
-			if idx := strings.IndexByte(varName, '['); idx >= 0 {
-				varName = varName[:idx]
-			}
-			if isExecEnvVar(varName) {
-				return fmt.Sprintf("printf -v modifies execution variable %s", varName)
-			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "-v") {
-			varName := strings.TrimPrefix(a, "-v")
-			if idx := strings.IndexByte(varName, '['); idx >= 0 {
-				varName = varName[:idx]
-			}
-			if isExecEnvVar(varName) {
-				return fmt.Sprintf("printf -v modifies execution variable %s", varName)
-			}
-		}
-	}
-	return ""
-}
-
-func checkReadBuiltin(argv []string) string {
-	for i := 1; i < len(argv); i++ {
-		a := argv[i]
-		if a == "--" {
-			for _, name := range argv[i+1:] {
-				if isExecEnvVar(name) {
-					return fmt.Sprintf("read modifies execution variable %s", name)
-				}
-			}
-			return ""
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			flags := a[1:]
-			// Options taking an argument: -a, -d, -i, -n, -N, -p, -t, -u
-			if flags == "a" && i+1 < len(argv) {
-				if isExecEnvVar(argv[i+1]) {
-					return fmt.Sprintf("read -a modifies execution variable %s", argv[i+1])
-				}
-				i++
-				continue
-			}
-			if strings.ContainsAny(flags, "adinNptu") {
-				last := flags[len(flags)-1]
-				if strings.ContainsRune("adinNptu", rune(last)) && i+1 < len(argv) {
-					if last == 'a' && isExecEnvVar(argv[i+1]) {
-						return fmt.Sprintf("read -a modifies execution variable %s", argv[i+1])
-					}
-					i++
-				}
-			}
-			continue
-		}
-		if isExecEnvVar(a) {
-			return fmt.Sprintf("read modifies execution variable %s", a)
-		}
-	}
-	return ""
-}
-
-func checkMapfileBuiltin(argv []string) string {
-	for i := 1; i < len(argv); i++ {
-		a := argv[i]
-		if a == "--" {
-			if i+1 < len(argv) && isExecEnvVar(argv[i+1]) {
-				return fmt.Sprintf("%s modifies execution variable %s", argv[0], argv[i+1])
-			}
-			return ""
-		}
-		if strings.HasPrefix(a, "-") {
-			if a == "-d" || a == "-n" || a == "-O" || a == "-s" || a == "-u" || a == "-C" || a == "-c" {
-				i++
-			}
-			continue
-		}
-		if isExecEnvVar(a) {
-			return fmt.Sprintf("%s modifies execution variable %s", argv[0], a)
-		}
-	}
-	return ""
-}
-
-func (p *astExtractor) parseSubscript(wrapperName, script string) {
-	if p.depth >= MaxRecursiveShellDepth {
-		p.failOpaque(fmt.Sprintf("%s nested script exceeds recursion depth limit", wrapperName))
-		return
-	}
-	sub := parseCommandDepth(script, p.depth+1)
-	if sub.Opaque {
-		p.failOpaque(fmt.Sprintf("%s: %s", wrapperName, sub.OpaqueReason))
-		return
-	}
-	p.commands = append(p.commands, sub.Commands...)
-}
-
-// inspectScriptStringWrapper handles wrappers that execute a shell command
-// string (`script -c`, `su -c`, `runuser -c`, `flock -c`, `watch`).
-func (p *astExtractor) inspectScriptStringWrapper(prog string, argv []string, hasPipeOrStdin bool, unwrapDepth int) bool {
-	switch prog {
-	case "script":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "-c" || a == "--command" {
-				if i+1 >= len(argv) {
-					p.failOpaque("script -c missing command")
-					return true
-				}
-				p.parseSubscript("script -c", argv[i+1])
-				return true
-			}
-			if strings.HasPrefix(a, "--command=") {
-				p.parseSubscript("script --command", strings.TrimPrefix(a, "--command="))
-				return true
-			}
-		}
-		p.failOpaque("interactive script wrapper is opaque")
-		return true
-
-	case "su":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "-c" || a == "--command" {
-				if i+1 >= len(argv) {
-					p.failOpaque("su -c missing command")
-					return true
-				}
-				p.commands = append(p.commands, buildSimpleCommand(argv))
-				p.parseSubscript("su -c", argv[i+1])
-				return true
-			}
-			if strings.HasPrefix(a, "--command=") {
-				p.commands = append(p.commands, buildSimpleCommand(argv))
-				p.parseSubscript("su --command", strings.TrimPrefix(a, "--command="))
-				return true
-			}
-		}
-		p.failOpaque("su without static -c command is opaque")
-		return true
-
-	case "runuser":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "-c" || a == "--command" {
-				if i+1 >= len(argv) {
-					p.failOpaque("runuser -c missing command")
-					return true
-				}
-				p.commands = append(p.commands, buildSimpleCommand(argv))
-				p.parseSubscript("runuser -c", argv[i+1])
-				return true
-			}
-			if strings.HasPrefix(a, "--command=") {
-				p.commands = append(p.commands, buildSimpleCommand(argv))
-				p.parseSubscript("runuser --command", strings.TrimPrefix(a, "--command="))
-				return true
-			}
-			if a == "--" && i+1 < len(argv) {
-				p.commands = append(p.commands, buildSimpleCommand(argv))
-				p.inspectCommand(argv[i+1:], hasPipeOrStdin, unwrapDepth+1)
-				return true
-			}
-		}
-		p.failOpaque("runuser wrapper is opaque")
-		return true
-
-	case "watch":
-		execMode := false
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-x" || a == "--exec" {
-				execMode = true
-				i++
-				continue
-			}
-			if a == "-n" || a == "--interval" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "-n") || strings.HasPrefix(a, "--interval=") {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				i++
-				continue
-			}
-			break
-		}
-		if i >= len(argv) {
-			p.failOpaque("watch with no inner command")
-			return true
-		}
-		if execMode {
-			p.inspectCommand(argv[i:], hasPipeOrStdin, unwrapDepth+1)
-		} else {
-			// Default watch passes the joined args to `sh -c`.
-			p.parseSubscript("watch", strings.Join(argv[i:], " "))
-		}
-		return true
-
-	case "flock":
-		hasC := false
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-c" || a == "--command" {
-				hasC = true
-				i++
-				continue
-			}
-			if a == "-E" || a == "-w" || a == "--conflict-exit-code" || a == "--wait" || a == "--timeout" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				if !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c') {
-					hasC = true
-				}
-				i++
-				continue
-			}
-			break
-		}
-		// Skip lockfile/fd positional arg.
-		if i >= len(argv) {
-			p.failOpaque("flock missing lockfile")
-			return true
-		}
-		i++
-		if i < len(argv) && (argv[i] == "-c" || argv[i] == "--command") {
-			hasC = true
-			i++
-		}
-		if i >= len(argv) {
-			// fd-only flock without command (`flock 9`).
-			return false
-		}
-		if hasC {
-			p.parseSubscript("flock -c", argv[i])
-		} else {
-			p.inspectCommand(argv[i:], hasPipeOrStdin, unwrapDepth+1)
-		}
-		return true
-	}
-	return false
-}
-
-func unwrapWrapper(prog string, argv []string) (nextIdx int, keepOuter bool, unwrapped bool, opaqueReason string) {
-	switch prog {
-	case "command":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-p" {
-				i++
-				continue
-			}
-			if a == "-v" || a == "-V" {
-				return 0, false, false, ""
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("command wrapper with unsupported flag %q", a)
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, "command wrapper with no inner command"
-		}
-		return i, false, true, ""
-
-	case "nohup", "setsid":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if prog == "setsid" && (a == "-c" || a == "-f" || a == "-w" || a == "--ctty" || a == "--fork" || a == "--wait") {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("%s with unsupported flag %q", prog, a)
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, fmt.Sprintf("%s with no inner command", prog)
-		}
-		return i, false, true, ""
-
-	case "time":
-		i := 1
-		for i < len(argv) {
-			if argv[i] == "--" {
-				i++
-				break
-			}
-			if argv[i] == "-p" || argv[i] == "-v" || argv[i] == "--verbose" {
-				i++
-				continue
-			}
-			if argv[i] == "-f" || argv[i] == "-o" || argv[i] == "--format" || argv[i] == "--output" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(argv[i], "-") {
-				return 0, false, false, fmt.Sprintf("time with unsupported flag %q", argv[i])
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, ""
-		}
-		return i, false, true, ""
-
-	case "nice":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-n" || a == "--adjustment" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "--adjustment=") || (len(a) >= 2 && a[0] == '-' && (a[1] >= '0' && a[1] <= '9')) {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("nice with unsupported flag %q", a)
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, ""
-		}
-		return i, false, true, ""
-
-	case "ionice":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-c" || a == "-n" || a == "--class" || a == "--classdata" {
-				i += 2
-				continue
-			}
-			if a == "-t" || a == "--ignore" || strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "-n") {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("ionice with unsupported flag %q", a)
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, ""
-		}
-		return i, false, true, ""
-
-	case "stdbuf":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-i" || a == "-o" || a == "-e" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "-i") || strings.HasPrefix(a, "-o") || strings.HasPrefix(a, "-e") ||
-				strings.HasPrefix(a, "--input=") || strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "--error=") {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("stdbuf with unsupported flag %q", a)
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, "stdbuf with no inner command"
-		}
-		return i, false, true, ""
-
-	case "timeout":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-k" || a == "-s" || a == "--kill-after" || a == "--signal" {
-				i += 2
-				continue
-			}
-			if a == "--preserve-status" || a == "--foreground" || a == "-v" || a == "--verbose" ||
-				strings.HasPrefix(a, "--kill-after=") || strings.HasPrefix(a, "--signal=") {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("timeout with unsupported flag %q", a)
-			}
-			break
-		}
-		if i+1 >= len(argv) {
-			return 0, false, false, "timeout with missing duration or inner command"
-		}
-		return i + 1, false, true, ""
-
-	case "env":
-		if len(argv) == 1 {
-			return 0, false, false, ""
-		}
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-i" || a == "--ignore-environment" || a == "-0" || a == "--null" {
-				i++
-				continue
-			}
-			if a == "-u" || a == "--unset" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "--unset=") {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("env with unsupported flag %q", a)
-			}
-			if eq := strings.IndexByte(a, '='); eq > 0 {
-				varName := a[:eq]
-				if isExecEnvVar(varName) {
-					return 0, false, false, fmt.Sprintf("env modifies execution variable %s", varName)
-				}
-				i++
-				continue
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, ""
-		}
-		return i, false, true, ""
-
-	case "sudo", "doas":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-u" || a == "-g" {
-				i += 2
-				continue
-			}
-			if a == "-n" || a == "-H" {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("%s with unsupported flag %q", prog, a)
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, fmt.Sprintf("%s with no inner command", prog)
-		}
-		return i, true, true, ""
-
-	case "taskset":
-		hasCPUList := false
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-p" || a == "--pid" {
-				return 0, false, false, ""
-			}
-			if a == "-c" || a == "--cpu-list" {
-				hasCPUList = true
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "--cpu-list=") {
-				hasCPUList = true
-				i++
-				continue
-			}
-			if a == "-a" || a == "--all-tasks" {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				return 0, false, false, fmt.Sprintf("taskset with unsupported flag %q", a)
-			}
-			break
-		}
-		if !hasCPUList {
-			// Skip <mask> positional argument.
-			i++
-		}
-		if i >= len(argv) {
-			return 0, false, false, "taskset with no inner command"
-		}
-		return i, false, true, ""
-
-	case "prlimit":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-p" || a == "--pid" {
-				return 0, false, false, ""
-			}
-			if strings.HasPrefix(a, "--") {
-				if !strings.Contains(a, "=") && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
-					// e.g. `--nofile 1024`: ambiguous without `=`; fail opaque if unclear.
-					return 0, false, false, fmt.Sprintf("prlimit flag %q without '=' is ambiguous", a)
-				}
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				if len(a) == 2 {
-					i += 2
-				} else {
-					i++
-				}
-				continue
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, "prlimit with no inner command"
-		}
-		return i, false, true, ""
-
-	case "setarch", "linux32", "linux64":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if strings.HasPrefix(a, "-") {
-				i++
-				continue
-			}
-			break
-		}
-		if prog == "setarch" {
-			// Skip <arch> positional argument.
-			i++
-		}
-		if i >= len(argv) {
-			return 0, false, false, fmt.Sprintf("%s with no inner command", prog)
-		}
-		return i, false, true, ""
-
-	case "strace", "ltrace":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-p" || a == "--attach" {
-				return 0, false, false, ""
-			}
-			if a == "-E" || a == "--env" {
-				if i+1 < len(argv) {
-					ev := argv[i+1]
-					if eq := strings.IndexByte(ev, '='); eq > 0 && isExecEnvVar(ev[:eq]) {
-						return 0, false, false, fmt.Sprintf("%s -E modifies execution variable %s", prog, ev[:eq])
-					}
-				}
-				i += 2
-				continue
-			}
-			if a == "-e" || a == "-o" || a == "-s" || a == "-u" || a == "-P" || a == "-S" || a == "-I" {
-				i += 2
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				i++
-				continue
-			}
-			break
-		}
-		if i >= len(argv) {
-			return 0, false, false, fmt.Sprintf("%s with no inner command", prog)
-		}
-		return i, false, true, ""
-
-	case "chrt":
-		i := 1
-		for i < len(argv) {
-			a := argv[i]
-			if a == "--" {
-				i++
-				break
-			}
-			if a == "-p" || a == "--pid" {
-				return 0, false, false, ""
-			}
-			if strings.HasPrefix(a, "-") {
-				i++
-				continue
-			}
-			break
-		}
-		// Skip <priority> positional arg.
-		i++
-		if i >= len(argv) {
-			return 0, false, false, "chrt with no inner command"
-		}
-		return i, false, true, ""
-
-	case "unshare", "nsenter", "chroot":
-		// Namespace/root-altering wrappers: only unwrap if `-- <cmd>` is explicit,
-		// otherwise fail opaque so flags can't be confused with command tokens.
-		for i := 1; i < len(argv); i++ {
-			if argv[i] == "--" {
-				next := i + 1
-				if prog == "chroot" {
-					next++ // skip NEWROOT
-				}
-				if next < len(argv) {
-					return next, true, true, ""
-				}
-				return 0, false, false, fmt.Sprintf("%s with no inner command", prog)
-			}
-		}
-		return 0, false, false, fmt.Sprintf("%s wrapper is opaque without explicit '--'", prog)
-	}
-	return 0, false, false, ""
-}
-
-func (p *astExtractor) inspectShellInterpreter(prog string, argv []string) {
-	if len(argv) == 1 {
-		p.failOpaque(fmt.Sprintf("interactive/stdin shell invocation %q", prog))
-		return
-	}
-
-	hasCFlag := false
-	i := 1
-	for i < len(argv) {
-		a := argv[i]
-		if a == "--" {
-			i++
-			break
-		}
-		if a == "-" {
-			i++
-			break
-		}
-		if strings.HasPrefix(a, "--") {
-			switch a {
-			case "--command":
-				hasCFlag = true
-				i++
-				continue
-			case "--stdin":
-				p.failOpaque(fmt.Sprintf("%s --stdin reads commands from stdin", prog))
-				return
-			case "--rcfile", "--init-file":
-				p.failOpaque(fmt.Sprintf("%s %s loads external init script", prog, a))
-				return
-			case "--norc", "--noprofile", "--login", "--posix", "--restricted", "--verbose", "--debug", "--debugger", "--noediting", "--no-rc":
-				i++
-				continue
-			default:
-				p.failOpaque(fmt.Sprintf("%s with unsupported long option %q", prog, a))
-				return
-			}
-		}
-		if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && len(a) > 1 {
-			isMinus := a[0] == '-'
-			flags := a[1:]
-			consumesNext := false
-			for _, ch := range flags {
-				switch ch {
-				case 's':
-					if isMinus {
-						p.failOpaque(fmt.Sprintf("%s -s reads commands from stdin", prog))
-						return
-					}
-				case 'c':
-					if isMinus {
-						hasCFlag = true
-					}
-				case 'o', 'O':
-					consumesNext = true
-				case 'a', 'b', 'e', 'f', 'h', 'i', 'k', 'l', 'm', 'n', 'p', 'r', 't', 'u', 'v', 'x', 'B', 'C', 'E', 'H', 'P', 'T':
-					// Known POSIX/Bash short flags.
-				default:
-					p.failOpaque(fmt.Sprintf("%s with unsupported option %q", prog, a))
-					return
-				}
-			}
-			i++
-			if consumesNext {
-				if i >= len(argv) {
-					p.failOpaque(fmt.Sprintf("%s %s missing option argument", prog, a))
-					return
-				}
-				i++
-			}
-			continue
-		}
-		break
-	}
-
-	if hasCFlag {
-		if i >= len(argv) {
-			p.failOpaque(fmt.Sprintf("%s -c missing command argument", prog))
-			return
-		}
-		p.parseSubscript(prog+" -c", argv[i])
-		return
-	}
-
-	if i >= len(argv) {
-		p.failOpaque(fmt.Sprintf("%s with no script argument reads from stdin", prog))
-		return
-	}
-	if p.isWrittenPath(argv[i]) {
-		p.failOpaque(fmt.Sprintf("%s runs script %q written earlier in the same script", prog, argv[i]))
-		return
-	}
-	p.commands = append(p.commands, buildSimpleCommand(argv))
-}
-
-func isShellInterpreter(prog string) bool {
-	switch prog {
-	case "sh", "bash", "dash", "zsh", "ksh", "ash", "fish", "csh", "tcsh", "rbash", "rksh":
-		return true
-	default:
-		return false
-	}
-}
-
-func isCodeInterpreter(prog string) bool {
-	switch prog {
-	case "python", "python3", "python2", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "luajit":
-		return true
-	}
-	if strings.HasPrefix(prog, "python3.") || strings.HasPrefix(prog, "python2.") {
-		return true
-	}
-	return false
-}
-
-func checkInlineInterpreterEval(prog string, argv []string) string {
-	hasOperand := false
-	switch {
-	case prog == "python" || prog == "python3" || prog == "python2" || strings.HasPrefix(prog, "python3.") || strings.HasPrefix(prog, "python2."):
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "--" {
-				if i+1 < len(argv) {
-					hasOperand = true
-				}
-				break
-			}
-			if a == "-" {
-				return fmt.Sprintf("stdin code execution (%s -)", prog)
-			}
-			if strings.HasPrefix(a, "--") {
-				continue
-			}
-			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				// Inspect every flag letter in combined short options (e.g. -uc, -Bc, -Ic).
-				flags := a[1:]
-				for j, ch := range flags {
-					if ch == 'c' {
-						return fmt.Sprintf("inline code execution (%s %s)", prog, a)
-					}
-					if ch == 'm' {
-						hasOperand = true
-						if j == len(flags)-1 {
-							i++
-						}
-						break
-					}
-					if ch == 'W' || ch == 'X' {
-						if j == len(flags)-1 {
-							i++
-						}
-						break
-					}
-				}
-				continue
-			}
-			hasOperand = true
-			break
-		}
-		if !hasOperand {
-			return fmt.Sprintf("interactive/stdin %s invocation", prog)
-		}
-
-	case prog == "node" || prog == "nodejs" || prog == "bun" || prog == "deno":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "--" {
-				if i+1 < len(argv) {
-					hasOperand = true
-				}
-				break
-			}
-			if a == "-" {
-				return fmt.Sprintf("stdin code execution (%s -)", prog)
-			}
-			if a == "--eval" || a == "--print" || strings.HasPrefix(a, "--eval=") || strings.HasPrefix(a, "--print=") {
-				return fmt.Sprintf("inline code execution (%s %s)", prog, a)
-			}
-			if prog == "deno" && a == "eval" {
-				return "inline code execution (deno eval)"
-			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-				for _, ch := range a[1:] {
-					if ch == 'e' || ch == 'p' {
-						return fmt.Sprintf("inline code execution (%s %s)", prog, a)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(a, "--") {
-				continue
-			}
-			hasOperand = true
-			break
-		}
-		if !hasOperand {
-			return fmt.Sprintf("interactive/stdin %s invocation", prog)
-		}
-
-	case prog == "perl":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "--" {
-				if i+1 < len(argv) {
-					hasOperand = true
-				}
-				break
-			}
-			if a == "-" {
-				return "stdin code execution (perl -)"
-			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-				for _, ch := range a[1:] {
-					if ch == 'e' || ch == 'E' {
-						return fmt.Sprintf("inline code execution (perl %s)", a)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(a, "--") {
-				continue
-			}
-			hasOperand = true
-			break
-		}
-		if !hasOperand {
-			return "interactive/stdin perl invocation"
-		}
-
-	case prog == "ruby":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "--" {
-				if i+1 < len(argv) {
-					hasOperand = true
-				}
-				break
-			}
-			if a == "-" {
-				return "stdin code execution (ruby -)"
-			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-				for _, ch := range a[1:] {
-					if ch == 'e' {
-						return fmt.Sprintf("inline code execution (ruby %s)", a)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(a, "--") {
-				continue
-			}
-			hasOperand = true
-			break
-		}
-		if !hasOperand {
-			return "interactive/stdin ruby invocation"
-		}
-
-	case prog == "php":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "--" {
-				if i+1 < len(argv) {
-					hasOperand = true
-				}
-				break
-			}
-			if a == "-" || a == "-a" || a == "--interactive" {
-				return fmt.Sprintf("interactive/stdin php execution (%s)", a)
-			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-				for _, ch := range a[1:] {
-					if ch == 'r' || ch == 'R' || ch == 'B' || ch == 'E' || ch == 'F' {
-						return fmt.Sprintf("inline code execution (php %s)", a)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(a, "--") {
-				continue
-			}
-			hasOperand = true
-			break
-		}
-		if !hasOperand {
-			return "interactive/stdin php invocation"
-		}
-
-	case prog == "lua" || prog == "luajit":
-		for i := 1; i < len(argv); i++ {
-			a := argv[i]
-			if a == "--" {
-				if i+1 < len(argv) {
-					hasOperand = true
-				}
-				break
-			}
-			if a == "-" {
-				return fmt.Sprintf("stdin code execution (%s -)", prog)
-			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-				for _, ch := range a[1:] {
-					if ch == 'e' {
-						return fmt.Sprintf("inline code execution (%s %s)", prog, a)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(a, "--") {
-				continue
-			}
-			hasOperand = true
-			break
-		}
-		if !hasOperand {
-			return fmt.Sprintf("interactive/stdin %s invocation", prog)
-		}
-	}
-	return ""
-}
-
-// checkSedCommand flags GNU sed `e` command/flag, `-f`/`--file`, and `w`/`W`/`r`/`R`
-// file-write/read commands as opaque.
-func checkSedCommand(argv []string) string {
-	var scripts []string
-	explicitExpr := false
-	for i := 1; i < len(argv); i++ {
-		a := argv[i]
-		if a == "--" {
-			if !explicitExpr && i+1 < len(argv) {
-				scripts = append(scripts, argv[i+1])
-			}
-			break
-		}
-		if a == "-f" || a == "--file" || strings.HasPrefix(a, "--file=") {
-			return "sed -f/--file reads external or stdin script"
-		}
-		if a == "-e" || a == "--expression" {
-			explicitExpr = true
-			if i+1 >= len(argv) {
-				return "sed -e missing expression"
-			}
-			scripts = append(scripts, argv[i+1])
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "--expression=") {
-			explicitExpr = true
-			scripts = append(scripts, strings.TrimPrefix(a, "--expression="))
-			continue
-		}
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-			if strings.ContainsRune(a[1:], 'f') {
-				return "sed -f reads external or stdin script"
-			}
-			if idx := strings.IndexByte(a[1:], 'e'); idx >= 0 {
-				explicitExpr = true
-				rest := a[1+idx+1:]
-				if rest != "" {
-					scripts = append(scripts, rest)
-				} else if i+1 < len(argv) {
-					scripts = append(scripts, argv[i+1])
-					i++
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "--") {
-			continue
-		}
-		if !explicitExpr {
-			scripts = append(scripts, a)
-			explicitExpr = true
-		}
-	}
-	for _, sc := range scripts {
-		if reason := inspectSedScript(sc); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
-
-func inspectSedScript(sc string) string {
-	// Split into commands on newlines and semicolons (conservatively, ignoring
-	// quotes so any embedded `e`/`w`/`W`/`r`/`R` is checked safely).
-	for _, part := range strings.FieldsFunc(sc, func(r rune) bool { return r == '\n' || r == ';' }) {
-		s := strings.TrimSpace(part)
-		if s == "" || strings.HasPrefix(s, "#") {
-			continue
-		}
-		// Strip optional address prefix (numbers, $, /regex/, ranges).
-		body := stripSedAddress(s)
-		if body == "" {
-			continue
-		}
-		cmd := body[0]
-		switch cmd {
-		case 'e':
-			return "sed 'e' executes shell commands"
-		case 'w', 'W', 'r', 'R':
-			return fmt.Sprintf("sed '%c' reads/writes files", cmd)
-		case 's':
-			// Check substitution flags after the 3rd delimiter (e.g. `s/a/b/e` or `s/a/b/w file`).
-			if len(body) >= 4 {
-				delim := body[1]
-				delims := 0
-				escaped := false
-				for j := 2; j < len(body); j++ {
-					if escaped {
-						escaped = false
-						continue
-					}
-					if body[j] == '\\' {
-						escaped = true
-						continue
-					}
-					if body[j] == delim {
-						delims++
-						if delims == 2 {
-							flags := body[j+1:]
-							if strings.ContainsAny(flags, "eEwW") {
-								return "sed substitution uses 'e' or 'w' flag"
-							}
-							break
-						}
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func stripSedAddress(s string) string {
-	i := 0
-	for i < len(s) {
-		switch {
-		case s[i] == ' ' || s[i] == '\t' || s[i] == ',' || s[i] == '!' || s[i] == '$' || (s[i] >= '0' && s[i] <= '9'):
-			i++
-		case s[i] == '/':
-			i++
-			esc := false
-			for i < len(s) {
-				if esc {
-					esc = false
-					i++
-					continue
-				}
-				if s[i] == '\\' {
-					esc = true
-					i++
-					continue
-				}
-				if s[i] == '/' {
-					i++
-					break
-				}
-				i++
-			}
-		default:
-			return s[i:]
-		}
-	}
-	return ""
-}
-
-func isExecEnvVar(name string) bool {
-	u := strings.ToUpper(strings.TrimSpace(name))
-	switch u {
-	case "PATH", "BASH_ENV", "ENV", "IFS", "PROMPT_COMMAND", "CDPATH",
-		"SHELLOPTS", "BASHOPTS", "FPATH", "GLOBIGNORE", "ZDOTDIR",
-		"PYTHONSTARTUP", "PYTHONPATH", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT",
-		"GIT_SSH_COMMAND", "GIT_EXEC_PATH", "EDITOR", "VISUAL", "PAGER", "PS4":
-		return true
-	}
-	return strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "DYLD_") || strings.HasPrefix(u, "BASH_FUNC_")
-}
-
-func buildSimpleCommand(argv []string) SimpleCommand {
-	raw := strings.Join(argv, " ")
-	prog := filepath.Base(argv[0])
-	base := raw
-	if strings.Contains(argv[0], "/") && prog != "" && prog != "." && prog != "/" {
-		copyArgv := append([]string(nil), argv...)
-		copyArgv[0] = prog
-		base = strings.Join(copyArgv, " ")
-	}
-	return SimpleCommand{
-		Argv:     argv,
-		Raw:      raw,
-		Basename: base,
-		Program:  prog,
-	}
-}
-
-type wordCertainty struct {
-	reason          string // non-empty => OPAQUE
-	hasUnquotedGlob bool
-}
-
-// extractCertainWord enforces the static-certainty rule on a *syntax.Word:
-// only static literals after quote removal are accepted. Any parameter/command/
-// arithmetic/process substitution, $'...' ANSI-C quoting, $"..." locale quoting,
-// unquoted brace expansion ({ or }), tilde with user (~user), or control byte
-// fails opaque immediately.
-func extractCertainWord(w *syntax.Word) (string, wordCertainty) {
-	if w == nil || len(w.Parts) == 0 {
-		return "", wordCertainty{reason: "empty word"}
-	}
-	var b strings.Builder
-	var info wordCertainty
-	for partIdx, part := range w.Parts {
 		switch pt := part.(type) {
 		case *syntax.Lit:
-			if partIdx == 0 && hasTildeWithUser(pt.Value) {
-				return "", wordCertainty{reason: "tilde expansion with username (~user)"}
+			if idx == 0 && strings.HasPrefix(pt.Value, "~") {
+				if isUserTargetedTilde(pt.Value) {
+					p.failOpaque("uses a user-targeted tilde expansion (~user)")
+					return parsedWord{}
+				}
 			}
-			s, hasGlob, hasBrace := unescapeUnquotedLit(pt.Value)
-			if hasBrace {
-				return "", wordCertainty{reason: "unquoted brace expansion {..}"}
+			// Heredoc bodies are raw text (no quote/brace/glob expansion).
+			if pos == wordPosHdoc {
+				appendLit(pt.Value)
+				continue
 			}
-			if hasGlob {
-				info.hasUnquotedGlob = true
+			// Check for unquoted globs and unquoted brace expansion.
+			raw := pt.Value
+			if hasUnquotedBrace(raw) {
+				if pos == wordPosCmd {
+					p.failOpaque("uses brace expansion in the command name")
+					return parsedWord{}
+				}
+				if pos == wordPosOutRedir {
+					p.failOpaque("uses brace expansion in an output redirection target")
+					return parsedWord{}
+				}
+				// Split literal prefix/suffix around brace expressions so
+				// e.g. `rm -{r,}f` becomes `"-" * "f"` and `src/{a,b}` becomes `"src/" *`.
+				p.appendBraceSegments(raw, &textB, &atoms)
+				dynamic = true
+				unquotedDyn = true
+				continue
 			}
-			b.WriteString(s)
+			val, sawGlob := unescapeUnquotedLit(raw)
+			if sawGlob {
+				hasUnquotedGlob = true
+				if pos == wordPosCmd {
+					p.failOpaque("uses a wildcard pattern in the command name")
+					return parsedWord{}
+				}
+				if pos == wordPosOutRedir {
+					p.failOpaque("uses a wildcard pattern in an output redirection target")
+					return parsedWord{}
+				}
+			}
+			appendLit(val)
+
 		case *syntax.SglQuoted:
 			if pt.Dollar {
-				return "", wordCertainty{reason: "ANSI-C $'...' quoting"}
+				p.failOpaque("uses ANSI-C quoting ($'...')")
+				return parsedWord{}
 			}
-			b.WriteString(pt.Value)
+			appendLit(pt.Value)
+
 		case *syntax.DblQuoted:
 			if pt.Dollar {
-				return "", wordCertainty{reason: "locale $\"...\" quoting"}
+				p.failOpaque("uses locale quoting ($\"...\")")
+				return parsedWord{}
 			}
-			for _, dp := range pt.Parts {
-				lit, ok := dp.(*syntax.Lit)
-				if !ok {
-					return "", wordCertainty{reason: fmt.Sprintf("dynamic expansion %T inside double quotes", dp)}
+			for _, sub := range pt.Parts {
+				if p.opaque {
+					return parsedWord{}
 				}
-				b.WriteString(unescapeDblQuotedLit(lit.Value))
+				switch s := sub.(type) {
+				case *syntax.Lit:
+					appendLit(unescapeDblQuotedLit(s.Value))
+				case *syntax.ParamExp:
+					if pos == wordPosCmd {
+						p.failOpaque("uses a variable in the command name")
+						return parsedWord{}
+					}
+					if pos == wordPosOutRedir {
+						p.failOpaque("uses a variable in an output redirection target")
+						return parsedWord{}
+					}
+					p.inspectParamExp(s)
+					if p.opaque {
+						return parsedWord{}
+					}
+					appendWildcard(formatParamExpPlaceholder(s), false)
+				case *syntax.CmdSubst:
+					if pos == wordPosCmd {
+						p.failOpaque("uses command substitution in the command name")
+						return parsedWord{}
+					}
+					if pos == wordPosOutRedir {
+						p.failOpaque("uses command substitution in an output redirection target")
+						return parsedWord{}
+					}
+					p.evalCmdSubst(s)
+					if p.opaque {
+						return parsedWord{}
+					}
+					appendWildcard("$(...)", false)
+				case *syntax.ArithmExp:
+					p.failOpaque("uses shell arithmetic expansion ($((...)))")
+					return parsedWord{}
+				case *syntax.ProcSubst:
+					p.failOpaque("uses process substitution (<(...) or >(...))")
+					return parsedWord{}
+				default:
+					p.failOpaque("uses an unsupported shell expansion inside double quotes")
+					return parsedWord{}
+				}
 			}
+
+		case *syntax.ParamExp:
+			if pos == wordPosCmd {
+				p.failOpaque("uses a variable in the command name")
+				return parsedWord{}
+			}
+			if pos == wordPosOutRedir {
+				p.failOpaque("uses a variable in an output redirection target")
+				return parsedWord{}
+			}
+			p.inspectParamExp(pt)
+			if p.opaque {
+				return parsedWord{}
+			}
+			appendWildcard(formatParamExpPlaceholder(pt), pos != wordPosHdoc)
+
+		case *syntax.CmdSubst:
+			if pos == wordPosCmd {
+				p.failOpaque("uses command substitution in the command name")
+				return parsedWord{}
+			}
+			if pos == wordPosOutRedir {
+				p.failOpaque("uses command substitution in an output redirection target")
+				return parsedWord{}
+			}
+			p.evalCmdSubst(pt)
+			if p.opaque {
+				return parsedWord{}
+			}
+			appendWildcard("$(...)", pos != wordPosHdoc)
+
+		case *syntax.ArithmExp:
+			p.failOpaque("uses shell arithmetic expansion ($((...)))")
+			return parsedWord{}
+
+		case *syntax.ProcSubst:
+			p.failOpaque("uses process substitution (<(...) or >(...))")
+			return parsedWord{}
+
+		case *syntax.ExtGlob:
+			p.failOpaque("uses extended glob syntax")
+			return parsedWord{}
+
 		default:
-			return "", wordCertainty{reason: fmt.Sprintf("dynamic word part %T", part)}
+			p.failOpaque("uses an unsupported shell syntax construct")
+			return parsedWord{}
 		}
 	}
-	return b.String(), info
+
+	return parsedWord{
+		text:            textB.String(),
+		dynamic:         dynamic,
+		unquoted:        unquotedDyn,
+		hasUnquotedGlob: hasUnquotedGlob,
+		parts:           coalesceTmplAtoms(atoms),
+	}
 }
 
-func hasTildeWithUser(rawLit string) bool {
-	if !strings.HasPrefix(rawLit, "~") || len(rawLit) == 1 {
+func (p *astExtractor) inspectParamExp(pe *syntax.ParamExp) {
+	if pe == nil || p.opaque {
+		return
+	}
+	// Array subscripts like ${a[$(cmd)]} or ${a[idx]} are evaluated in Bash
+	// arithmetic context and can trigger indirect command execution.
+	if pe.Index != nil {
+		p.failOpaque("uses an array subscript expansion (evaluated as shell arithmetic)")
+		return
+	}
+	// Slice offsets/lengths ${var:off:len} are evaluated in arithmetic context.
+	if pe.Slice != nil {
+		p.failOpaque("uses a substring slice expansion (evaluated as shell arithmetic)")
+		return
+	}
+	// Parameter transformation/assignment operators like ${VAR:=val} or ${VAR@P}
+	// can mutate variables or trigger prompt expansion.
+	if pe.Exp != nil {
+		switch pe.Exp.Op {
+		case syntax.AssignUnset, syntax.AssignUnsetOrNull:
+			if pe.Param != nil && isExecEnvVar(pe.Param.Value) {
+				p.failOpaque(fmt.Sprintf("assigns execution-affecting variable %s inside parameter expansion", pe.Param.Value))
+				return
+			}
+		case syntax.UpperFirst, syntax.UpperAll, syntax.LowerFirst, syntax.LowerAll,
+			syntax.OtherParamOps:
+			// ${VAR@P} evaluates prompt expansions ($(...) inside PS1-style values).
+			if pe.Exp.Op == syntax.OtherParamOps {
+				p.failOpaque("uses parameter transformation operator (${var@...})")
+				return
+			}
+		}
+		if pe.Exp.Word != nil {
+			p.extractWord(pe.Exp.Word, wordPosArg)
+			if p.opaque {
+				return
+			}
+		}
+	}
+	if pe.Repl != nil {
+		if pe.Repl.Orig != nil {
+			p.extractWord(pe.Repl.Orig, wordPosArg)
+			if p.opaque {
+				return
+			}
+		}
+		if pe.Repl.With != nil {
+			p.extractWord(pe.Repl.With, wordPosArg)
+			if p.opaque {
+				return
+			}
+		}
+	}
+}
+
+func formatParamExpPlaceholder(pe *syntax.ParamExp) string {
+	if pe != nil && pe.Param != nil && pe.Param.Value != "" {
+		return "$" + pe.Param.Value
+	}
+	return "$VAR"
+}
+
+func (p *astExtractor) evalCmdSubst(cs *syntax.CmdSubst) {
+	if cs == nil || p.opaque {
+		return
+	}
+	if p.depth >= MaxRecursiveShellDepth {
+		p.failOpaque(fmt.Sprintf("command substitution nesting exceeds depth %d", MaxRecursiveShellDepth))
+		return
+	}
+	p.depth++
+	p.walkStmts(cs.Stmts)
+	p.depth--
+}
+
+func isUserTargetedTilde(s string) bool {
+	if !strings.HasPrefix(s, "~") || len(s) == 1 {
 		return false
 	}
-	// Bare `~/` or `~` is current user's home; `~root`, `~alice/foo`, `~+`, `~-` are opaque.
-	return rawLit[1] != '/'
+	next := s[1]
+	return next != '/' && next != ':'
 }
 
-func unescapeUnquotedLit(s string) (val string, hasGlob bool, hasBrace bool) {
+func hasUnquotedBrace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '{' || s[i] == '}' {
+			return true
+		}
+	}
+	return false
+}
+
+// appendBraceSegments replaces unquoted {..} spans with TmplStar while keeping
+// literal characters outside braces intact so `rm -{r,}f` -> `"-" * "f"` and
+// `mkdir -p src/{api,web}` -> `"src/" *`.
+func (p *astExtractor) appendBraceSegments(raw string, textB *strings.Builder, atoms *[]TmplAtom) {
+	depth := 0
+	inBrace := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i++
+			if !inBrace {
+				textB.WriteByte(raw[i])
+				*atoms = append(*atoms, TmplAtom{Kind: TmplLit, Ch: rune(raw[i])})
+			}
+			continue
+		}
+		if raw[i] == '{' {
+			if depth == 0 {
+				inBrace = true
+				textB.WriteString("{...}")
+				*atoms = append(*atoms, TmplAtom{Kind: TmplStar})
+			}
+			depth++
+			continue
+		}
+		if raw[i] == '}' {
+			if depth > 0 {
+				depth--
+				if depth == 0 {
+					inBrace = false
+				}
+			} else {
+				// Unmatched closing brace: treat conservatively as wildcard.
+				textB.WriteByte('}')
+				*atoms = append(*atoms, TmplAtom{Kind: TmplStar})
+			}
+			continue
+		}
+		if !inBrace {
+			textB.WriteByte(raw[i])
+			*atoms = append(*atoms, TmplAtom{Kind: TmplLit, Ch: rune(raw[i])})
+		}
+	}
+}
+
+func unescapeUnquotedLit(s string) (val string, hasGlob bool) {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' {
 			if i+1 < len(s) {
-				i++
-				if s[i] == '\n' {
+				if s[i+1] == '\n' {
+					i++
 					continue
 				}
+				i++
 				b.WriteByte(s[i])
-			} else {
-				b.WriteByte('\\')
+				continue
 			}
+			b.WriteByte('\\')
 			continue
 		}
-		if s[i] == '{' || s[i] == '}' {
-			hasBrace = true
-		}
-		if s[i] == '*' || s[i] == '?' || s[i] == '[' || s[i] == ']' {
+		switch s[i] {
+		case '*', '?', '[', ']':
 			hasGlob = true
 		}
 		b.WriteByte(s[i])
 	}
-	return b.String(), hasGlob, hasBrace
+	return b.String(), hasGlob
 }
 
 func unescapeDblQuotedLit(s string) string {
@@ -2181,11 +1177,10 @@ func unescapeDblQuotedLit(s string) string {
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' && i+1 < len(s) {
-			next := s[i+1]
-			switch next {
+			switch s[i+1] {
 			case '$', '`', '"', '\\':
-				b.WriteByte(next)
 				i++
+				b.WriteByte(s[i])
 				continue
 			case '\n':
 				i++
@@ -2195,4 +1190,453 @@ func unescapeDblQuotedLit(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+func coalesceTmplAtoms(in []TmplAtom) []TmplAtom {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]TmplAtom, 0, len(in))
+	for _, a := range in {
+		if a.Kind == TmplStar && len(out) > 0 && out[len(out)-1].Kind == TmplStar {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func buildWordTemplate(words []parsedWord) []TmplAtom {
+	var out []TmplAtom
+	for i, w := range words {
+		if i > 0 {
+			if (w.dynamic && w.unquoted) || (words[i-1].dynamic && words[i-1].unquoted) {
+				out = append(out, TmplAtom{Kind: TmplOptSpace})
+			} else {
+				out = append(out, TmplAtom{Kind: TmplLit, Ch: ' '})
+			}
+		}
+		out = append(out, w.parts...)
+	}
+	return coalesceTmplAtoms(out)
+}
+
+func buildSimpleCommand(words []parsedWord) SimpleCommand {
+	argv := make([]string, len(words))
+	hasDyn := false
+	for i, w := range words {
+		argv[i] = w.text
+		if i > 0 && w.dynamic {
+			hasDyn = true
+		}
+	}
+	raw := strings.Join(argv, " ")
+	prog := ""
+	base := ""
+	if len(argv) > 0 {
+		prog = filepath.Base(argv[0])
+		if prog != argv[0] {
+			baseArgv := make([]string, len(argv))
+			baseArgv[0] = prog
+			copy(baseArgv[1:], argv[1:])
+			base = strings.Join(baseArgv, " ")
+		}
+	}
+
+	sc := SimpleCommand{
+		Argv:           argv,
+		Raw:            raw,
+		Basename:       base,
+		Program:        prog,
+		HasDynamicArgs: hasDyn,
+	}
+
+	// Derive global-flag-normalized forms (for git, kubectl, terraform, doctl).
+	extraWordForms := normalizeGlobalFlagForms(prog, words)
+	if hasDyn {
+		tmpls := make([][]TmplAtom, 0, 2+len(extraWordForms))
+		tmpls = append(tmpls, buildWordTemplate(words))
+		if base != "" {
+			baseWords := append([]parsedWord(nil), words...)
+			baseWords[0] = staticWord(prog)
+			tmpls = append(tmpls, buildWordTemplate(baseWords))
+		}
+		for _, ew := range extraWordForms {
+			tmpls = append(tmpls, buildWordTemplate(ew))
+		}
+		sc.Templates = tmpls
+	} else if len(extraWordForms) > 0 {
+		forms := make([]string, 0, len(extraWordForms))
+		for _, ew := range extraWordForms {
+			parts := make([]string, len(ew))
+			for i, w := range ew {
+				parts[i] = w.text
+			}
+			forms = append(forms, strings.Join(parts, " "))
+		}
+		sc.CanonicalForms = forms
+	}
+	return sc
+}
+
+// ---------------------------------------------------------------------------
+// Path tracking & execution-affecting environment variable deny set
+// ---------------------------------------------------------------------------
+
+func (p *astExtractor) resolvePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") {
+		return path.Clean(s)
+	}
+	if p.curDir != "" {
+		return path.Clean(path.Join(p.curDir, s))
+	}
+	return path.Clean(s)
+}
+
+func (p *astExtractor) recordWrittenPath(raw string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/dev/null" || s == "-" {
+		return
+	}
+	cleaned := path.Clean(s)
+	p.writtenFiles[cleaned] = true
+	resolved := p.resolvePath(s)
+	if resolved != "" {
+		p.writtenFiles[resolved] = true
+		p.writtenBases[path.Base(resolved)] = true
+	}
+	p.writtenBases[path.Base(cleaned)] = true
+}
+
+func (p *astExtractor) isWrittenPath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	cleaned := path.Clean(s)
+	if p.writtenFiles[cleaned] {
+		return true
+	}
+	resolved := p.resolvePath(s)
+	if resolved != "" && p.writtenFiles[resolved] {
+		return true
+	}
+	if !strings.Contains(s, "/") && p.writtenBases[s] {
+		return true
+	}
+	return false
+}
+
+func (p *astExtractor) trackCd(words []parsedWord) {
+	idx := 1
+	for idx < len(words) && !words[idx].dynamic && strings.HasPrefix(words[idx].text, "-") && words[idx].text != "-" {
+		if words[idx].text == "--" {
+			idx++
+			break
+		}
+		idx++
+	}
+	if idx >= len(words) {
+		p.curDir = "/workspace/home"
+		return
+	}
+	if words[idx].dynamic {
+		// Dynamic cd target: do not pretend we know curDir.
+		p.curDir = ""
+		return
+	}
+	target := words[idx].text
+	if target == "-" {
+		return
+	}
+	if strings.HasPrefix(target, "~/") {
+		target = "/workspace/home/" + strings.TrimPrefix(target, "~/")
+	} else if target == "~" {
+		target = "/workspace/home"
+	}
+	if strings.HasPrefix(target, "/") {
+		p.curDir = path.Clean(target)
+	} else if p.curDir != "" {
+		p.curDir = path.Clean(path.Join(p.curDir, target))
+	} else {
+		p.curDir = path.Clean(target)
+	}
+}
+
+func (p *astExtractor) checkSensitiveDest(dest string) bool {
+	resolved := p.resolvePath(dest)
+	if isSensitiveControlPath(dest) || isSensitiveControlPath(resolved) {
+		p.failOpaque(fmt.Sprintf("writes or links to sensitive control file %q", dest))
+		return true
+	}
+	p.recordWrittenPath(dest)
+	return false
+}
+
+func (p *astExtractor) trackFileWritingCommand(prog string, words []parsedWord) {
+	switch prog {
+	case "tee":
+		afterOpts := false
+		for i := 1; i < len(words); i++ {
+			a := words[i]
+			if !afterOpts && !a.dynamic && a.text == "--" {
+				afterOpts = true
+				continue
+			}
+			if !afterOpts && !a.dynamic && strings.HasPrefix(a.text, "-") && a.text != "-" {
+				continue
+			}
+			if a.dynamic {
+				continue
+			}
+			if p.checkSensitiveDest(a.text) {
+				return
+			}
+		}
+
+	case "cp", "mv", "install", "ln":
+		var pos []parsedWord
+		var targetDir string
+		afterOpts := false
+		for i := 1; i < len(words); i++ {
+			a := words[i]
+			if !afterOpts && !a.dynamic && a.text == "--" {
+				afterOpts = true
+				continue
+			}
+			if !afterOpts && !a.dynamic && strings.HasPrefix(a.text, "-") {
+				if a.text == "-t" || a.text == "--target-directory" {
+					if i+1 < len(words) && !words[i+1].dynamic {
+						targetDir = words[i+1].text
+						i++
+					}
+					continue
+				}
+				if strings.HasPrefix(a.text, "--target-directory=") {
+					targetDir = strings.TrimPrefix(a.text, "--target-directory=")
+					continue
+				}
+				if strings.HasPrefix(a.text, "-t") && len(a.text) > 2 {
+					targetDir = a.text[2:]
+					continue
+				}
+				if (prog == "install") && (a.text == "-m" || a.text == "-o" || a.text == "-g" || a.text == "-S") {
+					i++
+					continue
+				}
+				if (prog == "cp" || prog == "mv" || prog == "ln") && (a.text == "-S" || a.text == "--suffix") {
+					i++
+					continue
+				}
+				continue
+			}
+			pos = append(pos, a)
+		}
+		if targetDir != "" {
+			for _, src := range pos {
+				if src.dynamic {
+					continue
+				}
+				dst := path.Join(targetDir, path.Base(src.text))
+				if p.checkSensitiveDest(dst) {
+					return
+				}
+			}
+			return
+		}
+		if len(pos) >= 2 {
+			dst := pos[len(pos)-1]
+			if !dst.dynamic {
+				if p.checkSensitiveDest(dst.text) {
+					return
+				}
+			}
+		} else if prog == "ln" && len(pos) == 1 && !pos[0].dynamic {
+			// `ln -s /tmp/foo.sh` creates ./foo.sh in current directory.
+			dst := path.Base(pos[0].text)
+			if p.checkSensitiveDest(dst) {
+				return
+			}
+		}
+
+	case "dd":
+		for _, a := range words[1:] {
+			if a.dynamic {
+				continue
+			}
+			if strings.HasPrefix(a.text, "of=") {
+				dst := strings.TrimPrefix(a.text, "of=")
+				if p.checkSensitiveDest(dst) {
+					return
+				}
+			}
+		}
+
+	case "curl":
+		remoteName := false
+		var urls []string
+		for i := 1; i < len(words); i++ {
+			a := words[i]
+			if a.dynamic {
+				continue
+			}
+			switch {
+			case a.text == "-o" || a.text == "--output":
+				if i+1 < len(words) && !words[i+1].dynamic {
+					if p.checkSensitiveDest(words[i+1].text) {
+						return
+					}
+					i++
+				}
+			case strings.HasPrefix(a.text, "--output="):
+				if p.checkSensitiveDest(strings.TrimPrefix(a.text, "--output=")) {
+					return
+				}
+			case strings.HasPrefix(a.text, "-o") && len(a.text) > 2:
+				if p.checkSensitiveDest(a.text[2:]) {
+					return
+				}
+			case a.text == "-O" || a.text == "--remote-name" || a.text == "--remote-name-all":
+				remoteName = true
+			case strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && len(a.text) > 2:
+				// Combined short flags like `curl -so /tmp/x.sh`, `curl -so/tmp/x.sh`, `curl -sLO`.
+				flags := a.text[1:]
+				for k := 0; k < len(flags); k++ {
+					if flags[k] == 'o' {
+						if k+1 < len(flags) {
+							if p.checkSensitiveDest(flags[k+1:]) {
+								return
+							}
+						} else if i+1 < len(words) && !words[i+1].dynamic {
+							if p.checkSensitiveDest(words[i+1].text) {
+								return
+							}
+							i++
+						}
+						break
+					}
+					if flags[k] == 'O' {
+						remoteName = true
+					}
+				}
+			case !strings.HasPrefix(a.text, "-"):
+				urls = append(urls, a.text)
+			}
+		}
+		if remoteName {
+			for _, u := range urls {
+				base := path.Base(strings.SplitN(u, "?", 2)[0])
+				if base != "" && base != "." && base != "/" {
+					if p.checkSensitiveDest(base) {
+						return
+					}
+				}
+			}
+		}
+
+	case "wget":
+		explicitOut := false
+		var urls []string
+		for i := 1; i < len(words); i++ {
+			a := words[i]
+			if a.dynamic {
+				continue
+			}
+			switch {
+			case a.text == "-O" || a.text == "--output-document":
+				explicitOut = true
+				if i+1 < len(words) && !words[i+1].dynamic {
+					if words[i+1].text != "-" && p.checkSensitiveDest(words[i+1].text) {
+						return
+					}
+					i++
+				}
+			case strings.HasPrefix(a.text, "--output-document="):
+				explicitOut = true
+				dst := strings.TrimPrefix(a.text, "--output-document=")
+				if dst != "-" && p.checkSensitiveDest(dst) {
+					return
+				}
+			case strings.HasPrefix(a.text, "-O") && len(a.text) > 2:
+				explicitOut = true
+				dst := a.text[2:]
+				if dst != "-" && p.checkSensitiveDest(dst) {
+					return
+				}
+			case strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && len(a.text) > 2:
+				// Combined short flags like `wget -qO /tmp/x.sh` or `wget -qO/tmp/x.sh`.
+				flags := a.text[1:]
+				for k := 0; k < len(flags); k++ {
+					if flags[k] == 'O' {
+						explicitOut = true
+						if k+1 < len(flags) {
+							dst := flags[k+1:]
+							if dst != "-" && p.checkSensitiveDest(dst) {
+								return
+							}
+						} else if i+1 < len(words) && !words[i+1].dynamic {
+							if words[i+1].text != "-" && p.checkSensitiveDest(words[i+1].text) {
+								return
+							}
+							i++
+						}
+						break
+					}
+				}
+			case !strings.HasPrefix(a.text, "-"):
+				urls = append(urls, a.text)
+			}
+		}
+		if !explicitOut {
+			for _, u := range urls {
+				base := path.Base(strings.SplitN(u, "?", 2)[0])
+				if base != "" && base != "." && base != "/" {
+					if p.checkSensitiveDest(base) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// isExecEnvVar reports whether name affects program resolution, dynamic
+// linking, shell startup, VCS/interpreter hooks, or pager/editor execution
+// (Item B expanded deny set).
+func isExecEnvVar(name string) bool {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return false
+	}
+	switch n {
+	case "PATH", "BASH_ENV", "ENV", "IFS", "PROMPT_COMMAND", "CDPATH", "GLOBIGNORE",
+		"SHELLOPTS", "BASHOPTS", "PS4", "FPATH", "ZDOTDIR",
+		"GCONV_PATH", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "TMPDIR",
+		"GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "GIT_PAGER", "GIT_EDITOR",
+		"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+		"EDITOR", "VISUAL", "PAGER", "MANPAGER",
+		"PERL5LIB", "PERLLIB", "PERL5OPT",
+		"RUBYLIB", "RUBYOPT",
+		"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+		"NODE_OPTIONS", "NODE_PATH",
+		"LESSOPEN", "LESSCLOSE",
+		"LUA_INIT", "LUA_PATH", "LUA_CPATH",
+		"PHP_INI_SCAN_DIR", "PHPRC",
+		"AWKPATH", "AWKLIBPATH":
+		return true
+	}
+	if strings.HasPrefix(n, "LD_") ||
+		strings.HasPrefix(n, "DYLD_") ||
+		strings.HasPrefix(n, "BASH_FUNC_") ||
+		strings.HasPrefix(n, "GIT_CONFIG_") ||
+		strings.HasPrefix(n, "GIT_SSH") ||
+		strings.HasPrefix(n, "LUA_INIT_") ||
+		strings.HasSuffix(n, "_ASKPASS") {
+		return true
+	}
+	return false
 }
