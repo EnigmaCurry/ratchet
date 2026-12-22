@@ -138,16 +138,29 @@ func (c *Client) SetState(ctx context.Context, roomID, asUser, evType, stateKey 
 	return c.do(ctx, http.MethodPut, roomPath(roomID, "/state/"+url.PathEscape(evType)+"/"+url.PathEscape(stateKey)), asUser, nil, content, nil)
 }
 
-// EnsureInvited invites mxid unless they are already invited or joined.
-func (c *Client) EnsureInvited(ctx context.Context, roomID, asUser, mxid string) error {
+// Membership returns userID's membership state in roomID ("join", "invite",
+// "leave", "ban"), or "" when the user has never had a membership event there.
+func (c *Client) Membership(ctx context.Context, roomID, asUser, userID string) (string, error) {
 	var member struct {
 		Membership string `json:"membership"`
 	}
-	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state/m.room.member/"+url.PathEscape(mxid)), asUser, nil, nil, &member)
-	if err != nil && !isStatus(err, http.StatusNotFound) {
+	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state/m.room.member/"+url.PathEscape(userID)), asUser, nil, nil, &member)
+	if isStatus(err, http.StatusNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return member.Membership, nil
+}
+
+// EnsureInvited invites mxid unless they are already invited or joined.
+func (c *Client) EnsureInvited(ctx context.Context, roomID, asUser, mxid string) error {
+	membership, err := c.Membership(ctx, roomID, asUser, mxid)
+	if err != nil {
 		return err
 	}
-	if member.Membership == "join" || member.Membership == "invite" {
+	if membership == "join" || membership == "invite" {
 		return nil
 	}
 	return c.do(ctx, http.MethodPost, roomPath(roomID, "/invite"), asUser, nil, map[string]string{"user_id": mxid}, nil)

@@ -240,6 +240,27 @@ func (b *Bridge) idleRooms(ctx context.Context, podID string) error {
 	return nil
 }
 
+// kickOldMember removes oldMXID from roomID before a new account is invited or
+// trusted with the room. A 400/403/404 response is treated as done only after
+// confirming via room membership state that oldMXID is no longer joined or
+// invited.
+func (b *Bridge) kickOldMember(ctx context.Context, roomID, asUser, oldMXID string) error {
+	if oldMXID == "" {
+		return nil
+	}
+	err := b.client.Kick(ctx, roomID, asUser, oldMXID, "Another account was linked")
+	if err == nil {
+		return nil
+	}
+	if isStatus(err, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound) {
+		membership, merr := b.client.Membership(ctx, roomID, asUser, oldMXID)
+		if merr == nil && (membership == "" || membership == "leave" || membership == "ban") {
+			return nil
+		}
+	}
+	return fmt.Errorf("remove previous account from room: %w", err)
+}
+
 func (b *Bridge) reconcileSpace(ctx context.Context, mp model.MatrixPod, pod model.Pod, mxid string, reinvite bool) (string, error) {
 	name := displayName(pod.DisplayName, pod.Slug)
 	if mp.SpaceRoomID == "" {
@@ -256,14 +277,21 @@ func (b *Bridge) reconcileSpace(ctx context.Context, mp model.MatrixPod, pod mod
 	}
 	id := mp.SpaceRoomID
 	if mp.MXID != mxid {
+		if mp.MXID != "" {
+			if err := b.kickOldMember(ctx, id, b.botID(), mp.MXID); err != nil {
+				return "", err
+			}
+			// Mark the old account removed before inviting the new one, without
+			// recording the new account as settled yet.
+			if err := b.store.SetMatrixPodSpace(ctx, pod.ID, id, ""); err != nil {
+				return "", err
+			}
+		}
 		if err := b.client.EnsureInvited(ctx, id, b.botID(), mxid); err != nil {
 			return "", err
 		}
 		if err := b.store.SetMatrixPodSpace(ctx, pod.ID, id, mxid); err != nil {
 			return "", err
-		}
-		if mp.MXID != "" {
-			_ = b.client.Kick(ctx, id, b.botID(), mp.MXID, "Another account was linked")
 		}
 	} else if reinvite {
 		if err := b.client.EnsureInvited(ctx, id, b.botID(), mxid); err != nil {
@@ -305,14 +333,35 @@ func (b *Bridge) reconcileBot(ctx context.Context, pod model.Pod, bot model.Bot,
 	}
 
 	if room.MXID != mxid {
+		if room.State == model.MatrixRoomActive {
+			if _, err := b.store.SetMatrixRoomState(ctx, bot.ID, model.MatrixRoomActive, model.MatrixRoomIdle); err != nil {
+				return err
+			}
+			room.State = model.MatrixRoomIdle
+		}
+		if room.MXID != "" {
+			if err := b.kickOldMember(ctx, room.RoomID, ghost, room.MXID); err != nil {
+				_ = b.store.SetMatrixRoomError(ctx, bot.ID, err.Error())
+				return err
+			}
+			if err := b.store.SetMatrixRoomMXID(ctx, bot.ID, ""); err != nil {
+				return err
+			}
+			room.MXID = ""
+		}
 		if err := b.client.EnsureInvited(ctx, room.RoomID, ghost, mxid); err != nil {
+			_ = b.store.SetMatrixRoomError(ctx, bot.ID, err.Error())
 			return err
 		}
 		if err := b.store.SetMatrixRoomMXID(ctx, bot.ID, mxid); err != nil {
 			return err
 		}
-		if room.MXID != "" {
-			_ = b.client.Kick(ctx, room.RoomID, ghost, room.MXID, "Another account was linked")
+		room.MXID = mxid
+		if room.State == model.MatrixRoomLeft {
+			if _, err := b.store.SetMatrixRoomState(ctx, bot.ID, model.MatrixRoomLeft, model.MatrixRoomIdle); err != nil {
+				return err
+			}
+			room.State = model.MatrixRoomIdle
 		}
 	} else if reinvite {
 		if _, err := b.store.SetMatrixRoomState(ctx, bot.ID, model.MatrixRoomLeft, model.MatrixRoomIdle); err != nil {

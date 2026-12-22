@@ -968,3 +968,173 @@ func TestOutboundDrainChecksAuthzAndImmediateIdle(t *testing.T) {
 		t.Fatalf("ResumeMatrixRoom with mismatched MXID = (%v, %v), want (false, nil)", resumed, err)
 	}
 }
+
+func TestKickOldMXIDBeforeInviteAndRetryOnFailure(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	room := e.enable()
+	ctx := context.Background()
+	mp, err := e.st.GetMatrixPod(ctx, e.pod.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate @me:example.com joining both the Space and the bot room.
+	e.hs.mu.Lock()
+	e.hs.rooms[mp.SpaceRoomID].members[me] = "join"
+	e.hs.rooms[room.RoomID].members[me] = "join"
+	e.hs.mu.Unlock()
+
+	// Unlink @me and link @newme:example.com.
+	if err := e.b.Unlink(ctx, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	const newMe = "@newme:example.com"
+	if err := e.b.StartLink(ctx, e.user.ID, newMe); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := e.st.GetMatrixLinkCode(ctx, e.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := e.hs.bodies(pending.DMRoomID)
+	if err := e.b.VerifyLink(ctx, e.user.ID, codeRe.FindString(msgs[len(msgs)-1])); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 1: transient 502 on Space /kick blocks Space AND bot room transition.
+	e.hs.mu.Lock()
+	e.hs.fail = func(p string) int {
+		if strings.HasSuffix(p, "/kick") {
+			return 502
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+
+	if err := e.b.SetPodEnabled(ctx, e.pod, true); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("space kick error surfaced", func() bool {
+		st, _ := e.b.PodStatus(ctx, e.pod)
+		return st.Error != ""
+	})
+	// Neither Space nor bot room may have saved newMe or invited newMe.
+	mpNow, _ := e.st.GetMatrixPod(ctx, e.pod.ID)
+	if mpNow.MXID != me {
+		t.Fatalf("space MXID = %q, want %q while kick failing", mpNow.MXID, me)
+	}
+	if got := e.hs.member(mp.SpaceRoomID, newMe); got != "" {
+		t.Fatalf("new MXID invited to Space before old was kicked: %q", got)
+	}
+	if r := e.room(); r.State != model.MatrixRoomIdle || r.MXID != me {
+		t.Fatalf("bot room = (%s, %q), want (idle, %q)", r.State, r.MXID, me)
+	}
+	if got := e.hs.member(room.RoomID, newMe); got != "" {
+		t.Fatalf("new MXID invited to bot room before old was kicked: %q", got)
+	}
+	e.reply("secret while space kick failing")
+	if err := e.b.drain(ctx, e.bot.ID); err != nil {
+		t.Fatalf("drain while kick failing: %v", err)
+	}
+	if strings.Contains(e.posted(), "secret while space kick failing") {
+		t.Fatalf("outbound leaked while Space kick failing: %q", e.posted())
+	}
+
+	// Phase 2: Space /kick succeeds, but bot room /kick returns persistent 403
+	// while @me is still joined — must NOT swallow 403 or invite newMe.
+	e.hs.mu.Lock()
+	e.hs.fail = func(p string) int {
+		if strings.Contains(p, room.RoomID) && strings.HasSuffix(p, "/kick") {
+			return 403
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+
+	if err := e.b.reconcile(ctx); err == nil {
+		t.Fatal("reconcile must fail when bot room /kick returns 403 while old MXID is still joined")
+	}
+	if got := e.hs.member(mp.SpaceRoomID, me); got != "leave" {
+		t.Fatalf("Space old MXID = %q, want leave", got)
+	}
+	if got := e.hs.member(mp.SpaceRoomID, newMe); got != "invite" {
+		t.Fatalf("Space new MXID = %q, want invite", got)
+	}
+	if r := e.room(); r.State != model.MatrixRoomIdle || r.MXID != me {
+		t.Fatalf("bot room after 403 kick = (%s, %q), want (idle, %q)", r.State, r.MXID, me)
+	}
+	if got := e.hs.member(room.RoomID, newMe); got != "" {
+		t.Fatalf("new MXID invited to bot room despite 403 kick while old joined: %q", got)
+	}
+	if st, _ := e.b.PodStatus(ctx, e.pod); st.Error == "" {
+		t.Fatal("expected PodStatus.Error to surface persistent kick failure")
+	}
+	e.reply("secret while bot kick failing")
+	if err := e.b.drain(ctx, e.bot.ID); err != nil {
+		t.Fatalf("drain while bot kick failing: %v", err)
+	}
+	if strings.Contains(e.posted(), "secret while bot kick failing") {
+		t.Fatalf("outbound leaked while bot kick failing: %q", e.posted())
+	}
+
+	// Phase 3: homeserver recovers -> reconcile kicks @me, invites @newme,
+	// activates room, and only then posts new replies.
+	e.hs.mu.Lock()
+	e.hs.fail = nil
+	e.hs.mu.Unlock()
+	if err := e.b.reconcile(ctx); err != nil {
+		t.Fatalf("reconcile after recovery: %v", err)
+	}
+	if got := e.hs.member(room.RoomID, me); got != "leave" {
+		t.Fatalf("old MXID membership after recovery = %q, want leave", got)
+	}
+	if got := e.hs.member(room.RoomID, newMe); got != "invite" {
+		t.Fatalf("new MXID membership after recovery = %q, want invite", got)
+	}
+	if r := e.room(); r.State != model.MatrixRoomActive || r.MXID != newMe {
+		t.Fatalf("bot room after recovery = (%s, %q), want (active, %q)", r.State, r.MXID, newMe)
+	}
+	if st, _ := e.b.PodStatus(ctx, e.pod); st.Error != "" {
+		t.Fatalf("PodStatus.Error after recovery = %q, want empty", st.Error)
+	}
+	e.reply("for new owner only")
+	e.eventually("new owner reply delivered", func() bool {
+		return strings.Contains(e.posted(), "for new owner only")
+	})
+	if strings.Contains(e.posted(), "secret while") {
+		t.Fatalf("replies from before kick completed were replayed: %q", e.posted())
+	}
+
+	// Phase 4: if old MXID already left and /kick returns 403, Membership
+	// confirms they are gone and transition succeeds.
+	if err := e.b.Unlink(ctx, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	const thirdMe = "@thirdme:example.com"
+	if err := e.b.StartLink(ctx, e.user.ID, thirdMe); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ = e.st.GetMatrixLinkCode(ctx, e.user.ID)
+	msgs = e.hs.bodies(pending.DMRoomID)
+	if err := e.b.VerifyLink(ctx, e.user.ID, codeRe.FindString(msgs[len(msgs)-1])); err != nil {
+		t.Fatal(err)
+	}
+	e.hs.mu.Lock()
+	e.hs.rooms[mp.SpaceRoomID].members[newMe] = "leave"
+	e.hs.rooms[room.RoomID].members[newMe] = "leave"
+	e.hs.fail = func(p string) int {
+		if strings.HasSuffix(p, "/kick") {
+			return 403
+		}
+		return 0
+	}
+	e.hs.mu.Unlock()
+	if err := e.b.SetPodEnabled(ctx, e.pod, true); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("transitioned when old account already left", func() bool {
+		r := e.room()
+		return r.State == model.MatrixRoomActive && r.MXID == thirdMe
+	})
+}
