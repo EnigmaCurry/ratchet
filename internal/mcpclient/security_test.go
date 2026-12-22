@@ -105,6 +105,16 @@ func TestOutputRedactionAcrossStdoutSpillToolsAndBasicURLCreds(t *testing.T) {
 		}
 	}
 
+	// Verify percent-encoded URL userinfo and query secrets are redacted both raw and decoded.
+	encRedactor := NewRedactor()
+	encURL := "https://alice:p%40ssword999@mcp.example.com/mcp?api_key=tok%2Bsecret777"
+	registerURLSecrets(encURL, encRedactor)
+	for _, secret := range []string{"p%40ssword999", "p@ssword999", "tok%2Bsecret777", "tok+secret777"} {
+		if got := encRedactor.Redact("echo " + encURL + " decoded=" + secret); strings.Contains(got, secret) {
+			t.Errorf("percent-encoded/decoded secret %q survived redaction: %q", secret, got)
+		}
+	}
+
 	// End-to-end Run() test: server echoes Bearer secret in tools/list description AND
 	// in a large tools/call output that spills to a file.
 	bearerSecret := "ECHOED_BEARER_SECRET_123456"

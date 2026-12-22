@@ -478,12 +478,32 @@ func decodeBasicCredentials(b64 string) (string, error) {
 	return string(b), nil
 }
 
-// registerURLSecrets registers URL userinfo (username:password / password) and
-// sensitive query parameter values from rawURL with redactor.
+// registerURLSecrets registers URL userinfo (raw percent-encoded and decoded
+// username:password / password) and sensitive query parameter values (both raw
+// percent-encoded and decoded) from rawURL with redactor.
 func registerURLSecrets(rawURL string, redactor *Redactor) {
 	if redactor == nil || rawURL == "" {
 		return
 	}
+	// Register raw percent-encoded userinfo and password before URL decoding.
+	if idx := strings.Index(rawURL, "://"); idx >= 0 {
+		rest := rawURL[idx+3:]
+		authEnd := strings.IndexAny(rest, "/?#")
+		authority := rest
+		if authEnd >= 0 {
+			authority = rest[:authEnd]
+		}
+		if at := strings.LastIndexByte(authority, '@'); at > 0 {
+			rawUserInfo := authority[:at]
+			if rawUserInfo != "" {
+				redactor.Add(rawUserInfo)
+			}
+			if _, rawPass, ok := strings.Cut(rawUserInfo, ":"); ok && rawPass != "" {
+				redactor.Add(rawPass)
+			}
+		}
+	}
+
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return
@@ -494,6 +514,9 @@ func registerURLSecrets(rawURL string, redactor *Redactor) {
 		}
 		if pass, ok := u.User.Password(); ok && pass != "" {
 			redactor.Add(pass)
+			if esc := url.QueryEscape(pass); esc != "" {
+				redactor.Add(esc)
+			}
 			if user := u.User.Username(); user != "" {
 				redactor.Add(user + ":" + pass)
 			}
@@ -506,6 +529,19 @@ func registerURLSecrets(rawURL string, redactor *Redactor) {
 		for _, v := range vals {
 			if v != "" {
 				redactor.Add(v)
+			}
+		}
+	}
+	// Also scan RawQuery so percent-encoded query secrets are redacted verbatim.
+	if u.RawQuery != "" {
+		for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+			rawKey, rawVal, ok := strings.Cut(pair, "=")
+			if !ok || rawVal == "" {
+				continue
+			}
+			decKey, _ := url.QueryUnescape(rawKey)
+			if isSensitiveName(rawKey) || isSensitiveName(decKey) {
+				redactor.Add(rawVal)
 			}
 		}
 	}
