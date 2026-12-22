@@ -19,6 +19,65 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 )
 
+// activeCallTracker guards a sync.WaitGroup with a mutex and closed flag so
+// TryAdd is strictly mutually exclusive with CloseAndWait: once CloseAndWait
+// sets closed=true under mu, no future TryAdd can ever call wg.Add(1).
+// Lock order: Router.mu -> Client.mu -> activeCallTracker.mu (leaf lock).
+type activeCallTracker struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (t *activeCallTracker) TryAdd() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.wg.Add(1)
+	return true
+}
+
+func (t *activeCallTracker) Done() {
+	if t == nil {
+		return
+	}
+	t.wg.Done()
+}
+
+// CloseAndWait prevents any further TryAdd calls and waits up to timeout for
+// already-admitted calls to finish.
+func (t *activeCallTracker) CloseAndWait(timeout time.Duration) bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 // Client is an OpenAI-compatible streaming completion client bounded by a
 // priority slot scheduler.
 type Client struct {
@@ -39,8 +98,8 @@ type Client struct {
 	seq        uint64
 	heap       jobHeap
 	act        int
-	wg         sync.WaitGroup
-	activeWG   *sync.WaitGroup
+	ownTracker activeCallTracker
+	tracker    *activeCallTracker
 	vclock     map[model.Priority]uint64
 	userFinish map[model.Priority]map[string]uint64
 }
@@ -71,10 +130,10 @@ func NewClient(baseURL, apiKey, defaultModel string, maxConcurrent, defaultMaxTo
 }
 
 func newClientWithOptions(baseURL, apiKey string, headers map[string]string, defaultModel string, maxConcurrent, defaultMaxTokens int, httpc *http.Client) *Client {
-	return newClientWithWG(baseURL, apiKey, headers, defaultModel, maxConcurrent, defaultMaxTokens, httpc, nil)
+	return newClientWithTracker(baseURL, apiKey, headers, defaultModel, maxConcurrent, defaultMaxTokens, httpc, nil)
 }
 
-func newClientWithWG(baseURL, apiKey string, headers map[string]string, defaultModel string, maxConcurrent, defaultMaxTokens int, httpc *http.Client, activeWG *sync.WaitGroup) *Client {
+func newClientWithTracker(baseURL, apiKey string, headers map[string]string, defaultModel string, maxConcurrent, defaultMaxTokens int, httpc *http.Client, tracker *activeCallTracker) *Client {
 	if maxConcurrent < 1 {
 		maxConcurrent = 1
 	}
@@ -100,21 +159,23 @@ func newClientWithWG(baseURL, apiKey string, headers map[string]string, defaultM
 		maxConcurrent:    maxConcurrent,
 		defaultMaxTokens: defaultMaxTokens,
 		httpc:            httpc,
-		activeWG:         activeWG,
+		tracker:          tracker,
 		vclock:           map[model.Priority]uint64{},
 		userFinish:       map[model.Priority]map[string]uint64{},
 	}
-	if c.activeWG == nil {
-		c.activeWG = &c.wg
+	if c.tracker == nil {
+		c.tracker = &c.ownTracker
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.schedulerLoop()
 	return c
 }
 
-// Close stops the scheduler loop once in-flight requests finish and cancels any
-// queued waiters.
-func (c *Client) Close() {
+// closeScheduler stops the scheduler loop and cancels any queued waiters
+// without blocking on HTTP transport teardown. Callers holding Router.mu may
+// call closeScheduler directly (strict lock order: Router.mu -> Client.mu ->
+// activeCallTracker.mu; Client never acquires Router.mu).
+func (c *Client) closeScheduler() {
 	if c == nil {
 		return
 	}
@@ -132,6 +193,15 @@ func (c *Client) Close() {
 	}
 	c.mu.Unlock()
 	c.cond.Broadcast()
+}
+
+// Close stops the scheduler loop once in-flight requests finish, cancels any
+// queued waiters, and closes idle HTTP connections.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	c.closeScheduler()
 	if c.httpc != nil {
 		c.httpc.CloseIdleConnections()
 	}
@@ -214,8 +284,13 @@ func (c *Client) schedulerLoop() {
 			if j == nil {
 				break
 			}
+			if !c.tracker.TryAdd() {
+				if !j.canceled {
+					j.resultCh <- jobResult{err: context.Canceled}
+				}
+				continue
+			}
 			c.act++
-			c.activeWG.Add(1)
 			c.mu.Unlock()
 			go c.runAndRelease(j)
 			c.mu.Lock()
@@ -241,7 +316,7 @@ func (c *Client) popPendingLocked() *job {
 }
 
 func (c *Client) runAndRelease(j *job) {
-	defer c.activeWG.Done()
+	defer c.tracker.Done()
 	var resp model.ChatResponse
 	var err error
 	if j.beforeDispatch != nil {

@@ -29,6 +29,8 @@ const (
 // Router resolves per-user / per-bot LLM endpoints and models and dispatches
 // completions through per-endpoint Priority + SFQ scheduler pools.
 // Accounts without a working default model fail closed (no env fallback).
+//
+// Lock order: Router.mu -> Client.mu -> activeCallTracker.mu.
 type Router struct {
 	store  model.Store
 	sealer *secrets.Sealer
@@ -41,7 +43,7 @@ type Router struct {
 	idleTTL      time.Duration
 	drainTimeout time.Duration
 	stopCh       chan struct{}
-	activeWG     sync.WaitGroup
+	active       activeCallTracker
 }
 
 type endpointPool struct {
@@ -98,6 +100,9 @@ func (r *Router) evictIdlePools(now time.Time) int {
 	var evicted []*Client
 	for id, p := range r.pools {
 		if p.inFlight == 0 && now.Sub(p.lastUsed) >= ttl {
+			// Stop scheduler under r.mu so Router.Close() cannot miss an
+			// unlinked pool; close idle HTTP connections outside r.mu below.
+			p.client.closeScheduler()
 			evicted = append(evicted, p.client)
 			delete(r.pools, id)
 		}
@@ -128,6 +133,7 @@ func (r *Router) Close() {
 	close(r.stopCh)
 	pools := make([]*endpointPool, 0, len(r.pools))
 	for _, p := range r.pools {
+		p.client.closeScheduler()
 		pools = append(pools, p)
 	}
 	r.pools = map[string]*endpointPool{}
@@ -141,21 +147,10 @@ func (r *Router) Close() {
 		p.client.Close()
 	}
 
-	// Wait with a bounded timeout for active runAndRelease goroutines to finish
-	// unwinding and invoke afterDispatch before closing the async usage writer.
-	// Because every pool has been closed above and r.closed is true, no new
-	// activeWG.Add(1) calls can happen after this point.
-	drained := make(chan struct{})
-	go func() {
-		r.activeWG.Wait()
-		close(drained)
-	}()
-	timer := time.NewTimer(drainTimeout)
-	select {
-	case <-drained:
-	case <-timer.C:
-	}
-	timer.Stop()
+	// Atomically close admission on r.active and wait with a bounded timeout
+	// for already-dispatched runAndRelease goroutines to finish unwinding and
+	// invoke afterDispatch before closing the async usage writer.
+	r.active.CloseAndWait(drainTimeout)
 
 	if r.usage != nil {
 		r.usage.Close()
@@ -171,6 +166,9 @@ func (r *Router) InvalidateEndpoint(endpointID string) {
 	r.mu.Lock()
 	p, ok := r.pools[endpointID]
 	if ok {
+		if p != nil {
+			p.client.closeScheduler()
+		}
 		delete(r.pools, endpointID)
 	}
 	r.mu.Unlock()
@@ -397,11 +395,12 @@ func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), erro
 			entry = existing
 		} else {
 			stale = existing.client
+			stale.closeScheduler()
 		}
 	}
 	if entry == nil {
 		httpc := NewHTTPClient(URLPolicy{AllowPrivate: t.AllowPrivateURLs}, 0)
-		client := newClientWithWG(t.BaseURL, t.APIKey, t.Headers, "", maxConc, fallbackMaxTokens, httpc, &r.activeWG)
+		client := newClientWithTracker(t.BaseURL, t.APIKey, t.Headers, "", maxConc, fallbackMaxTokens, httpc, &r.active)
 		entry = &endpointPool{
 			client:     client,
 			configHash: hash,
