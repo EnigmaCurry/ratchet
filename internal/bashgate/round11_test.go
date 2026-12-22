@@ -47,6 +47,12 @@ func TestSubstitutionConstructs(t *testing.T) {
 		{"echo $\"a\"", ActionAsk},
 		{"ls @(a|b)", ActionAsk},
 		{"ls !(a)", ActionAsk},
+		// `<&-` ends at the dash, so the rest is an argument
+		{"ls <&-''", ActionAsk},
+		{"ls 2>&-\"\"", ActionAsk},
+		{"ls 2>&'1'", ActionAsk},
+		{"ls <&-", ActionAllow},
+		{"ls 2>&1", ActionAllow},
 		// plain text for a shell that is not interactive
 		{"echo \"$'a'\"", ActionAllow},
 		{"echo !! !ls \"!$\"", ActionAllow},

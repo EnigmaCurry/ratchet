@@ -924,6 +924,10 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 		if p.opaque {
 			return rd.Op == syntax.DplIn, false
 		}
+		if rd.Word.Lit() != w.text { // bash ends `<&-` at the dash: in `<&-''` the quotes are an argument
+			p.failOpaque("quotes the target of a file descriptor redirection")
+			return rd.Op == syntax.DplIn, false
+		}
 		if w.text != "-" && !isPlainUnsignedDecimal(w.text) {
 			p.failOpaque(fmt.Sprintf("file descriptor redirection target %q must be a digit or '-'", w.text))
 			return rd.Op == syntax.DplIn, false
