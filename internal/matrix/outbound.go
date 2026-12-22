@@ -81,7 +81,7 @@ func (b *Bridge) runSender(ctx context.Context, botID string, s *sender) {
 			if first {
 				log.Printf("ratchet [WARN] matrix: send for bot %s: %v (will retry)", botID, err)
 			}
-			_ = b.store.SetMatrixRoomError(ctx, botID, err.Error())
+			_ = b.store.SetMatrixRoomError(ctx, botID, sanitizeError(err))
 			return
 		}
 		s.failures = 0

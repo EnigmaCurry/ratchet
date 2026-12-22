@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -168,4 +169,43 @@ func truncateRunes(s string, n int) string {
 		return string(r)
 	}
 	return string(r[:n]) + "…"
+}
+
+// sanitizeError converts an internal bridge or homeserver error into text safe
+// to return to non-admin users or store in user-visible status fields. Raw
+// transport / *url.Error details (which expose RATCHET_MATRIX_HOMESERVER_URL
+// and internal addresses) are replaced with a generic message; full errors
+// remain in server logs.
+func sanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *UserError
+	if errors.As(err, &ue) {
+		return ue.Message
+	}
+	for _, safe := range []error{errNoLink, errEncrypted, errLinkEncrypted, errLeavingPod, errLeavingBot, errRoomNotOwned} {
+		if errors.Is(err, safe) {
+			return safe.Error()
+		}
+	}
+	var ae *APIError
+	if errors.As(err, &ae) {
+		if errors.Is(err, errKickOldAccount) {
+			return errKickOldAccount.Error() + " (" + ae.Error() + ")"
+		}
+		return ae.Error()
+	}
+	if errors.Is(err, errKickOldAccount) {
+		return errKickOldAccount.Error() + ": could not reach the Matrix homeserver"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "the Matrix homeserver timed out"
+	}
+	var urlErr *url.Error
+	var netErr net.Error
+	if errors.As(err, &urlErr) || errors.As(err, &netErr) {
+		return "could not reach the Matrix homeserver"
+	}
+	return "could not reach the Matrix homeserver"
 }

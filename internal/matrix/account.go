@@ -141,7 +141,7 @@ func (b *Bridge) StartLink(ctx context.Context, userID, mxid string) error {
 
 	fail := func(err error) error {
 		log.Printf("ratchet [WARN] matrix: link request: %v", err)
-		return refuse(http.StatusBadGateway, "The Matrix homeserver could not send the code: "+err.Error())
+		return refuse(http.StatusBadGateway, "The Matrix homeserver could not send the code: "+sanitizeError(err))
 	}
 	if err := b.ensureUser(ctx, b.cfg.MatrixPrefix); err != nil {
 		return fail(err)
@@ -160,7 +160,7 @@ func (b *Bridge) StartLink(ctx context.Context, userID, mxid string) error {
 		roomID = id
 		encrypted, err := b.client.IsEncrypted(ctx, id, b.botID())
 		if err == nil && encrypted {
-			err = errors.New("it encrypts private rooms by default, which Ratchet can't use; turn that off on the homeserver")
+			err = errLinkEncrypted
 		}
 		if err != nil {
 			_ = b.store.AddMatrixCleanup(ctx, model.MatrixCleanup{RoomID: id, Kind: model.MatrixCleanupDM, RefID: userID, MXID: mxid})

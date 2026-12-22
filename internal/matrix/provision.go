@@ -13,8 +13,13 @@ import (
 )
 
 var (
-	errNoLink    = errors.New("the Pod's owner has no active account with a linked Matrix ID")
-	errEncrypted = errors.New("the homeserver switched on encryption in a new room, and Ratchet can't use encrypted rooms: turn off encryption by default for private rooms on the homeserver, then use Remove from Matrix and enable the bridge again")
+	errNoLink         = errors.New("the Pod's owner has no active account with a linked Matrix ID")
+	errEncrypted      = errors.New("the homeserver switched on encryption in a new room, and Ratchet can't use encrypted rooms: turn off encryption by default for private rooms on the homeserver, then use Remove from Matrix and enable the bridge again")
+	errLinkEncrypted  = errors.New("it encrypts private rooms by default, which Ratchet can't use; turn that off on the homeserver")
+	errLeavingPod     = errors.New("still leaving this Pod's old rooms")
+	errLeavingBot     = errors.New("still leaving its old room")
+	errKickOldAccount = errors.New("could not remove the previous Matrix account from the room")
+	errRoomNotOwned   = errors.New("an existing room with this alias could not be verified as belonging to Ratchet")
 )
 
 func (b *Bridge) reconcileLoop(ctx context.Context) {
@@ -65,7 +70,7 @@ func (b *Bridge) reconcile(ctx context.Context) error {
 		}
 		msg := ""
 		if err := b.reconcilePod(ctx, mp, leaving); err != nil {
-			msg = err.Error()
+			msg = sanitizeError(err)
 			if !errors.Is(err, errNoLink) && !errors.Is(err, errEncrypted) {
 				note(fmt.Errorf("pod %s: %w", mp.PodID, err))
 			}
@@ -181,7 +186,7 @@ func (b *Bridge) reconcilePod(ctx context.Context, mp model.MatrixPod, leaving m
 		return errNoLink
 	}
 	if leaving[pod.ID] {
-		return errors.New("still leaving this Pod's old rooms")
+		return errLeavingPod
 	}
 	b.mu.Lock()
 	reinvite := b.reinvite[pod.ID]
@@ -205,7 +210,7 @@ func (b *Bridge) reconcilePod(ctx context.Context, mp model.MatrixPod, leaving m
 			continue
 		}
 		if leaving[bot.ID] {
-			err = errors.New("still leaving its old room")
+			err = errLeavingBot
 		} else {
 			err = b.reconcileBot(ctx, pod, bot, space, link.MXID, reinvite)
 		}
@@ -258,7 +263,7 @@ func (b *Bridge) kickOldMember(ctx context.Context, roomID, asUser, oldMXID stri
 			return nil
 		}
 	}
-	return fmt.Errorf("remove previous account from room: %w", err)
+	return fmt.Errorf("%w: %w", errKickOldAccount, err)
 }
 
 func (b *Bridge) reconcileSpace(ctx context.Context, mp model.MatrixPod, pod model.Pod, mxid string, reinvite bool) (string, error) {
@@ -341,7 +346,7 @@ func (b *Bridge) reconcileBot(ctx context.Context, pod model.Pod, bot model.Bot,
 		}
 		if room.MXID != "" {
 			if err := b.kickOldMember(ctx, room.RoomID, ghost, room.MXID); err != nil {
-				_ = b.store.SetMatrixRoomError(ctx, bot.ID, err.Error())
+				_ = b.store.SetMatrixRoomError(ctx, bot.ID, sanitizeError(err))
 				return err
 			}
 			if err := b.store.SetMatrixRoomMXID(ctx, bot.ID, ""); err != nil {
@@ -350,7 +355,7 @@ func (b *Bridge) reconcileBot(ctx context.Context, pod model.Pod, bot model.Bot,
 			room.MXID = ""
 		}
 		if err := b.client.EnsureInvited(ctx, room.RoomID, ghost, mxid); err != nil {
-			_ = b.store.SetMatrixRoomError(ctx, bot.ID, err.Error())
+			_ = b.store.SetMatrixRoomError(ctx, bot.ID, sanitizeError(err))
 			return err
 		}
 		if err := b.store.SetMatrixRoomMXID(ctx, bot.ID, mxid); err != nil {

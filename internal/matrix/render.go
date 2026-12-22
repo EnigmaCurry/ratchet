@@ -73,7 +73,7 @@ func renderMessage(m model.Message, link string) []messageContent {
 		}
 		return renderMarkdown("m.notice", "You, in Ratchet:\n\n"+text, link)
 	case model.EventErrorNotice:
-		return renderMarkdown("m.notice", strings.TrimSpace(m.Content), link)
+		return renderErrorNotice(m.Content, link)
 	case model.EventUserAlert:
 		var a model.UserAlert
 		if json.Unmarshal([]byte(m.Content), &a) != nil || (a.Title == "" && a.Message == "") {
@@ -94,6 +94,20 @@ func renderMessage(m model.Message, link string) []messageContent {
 		return renderMarkdown("m.text", fmt.Sprintf("**Secret needed:** %s\n\n%s\n\nEnter it in Ratchet, never in this room: %s", p.Name, p.Description, link), link)
 	}
 	return nil
+}
+
+// renderErrorNotice replaces internal error notices (which may contain private
+// LLM base URLs, upstream error bodies, or internal control tags such as
+// <llm_model_unavailable ...>) with a generic notice linking back to Ratchet.
+func renderErrorNotice(content, link string) []messageContent {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	text := "The bot hit an error. View details in Ratchet."
+	if link != "" {
+		text = "The bot hit an error. View details in Ratchet: " + link
+	}
+	return renderMarkdown("m.notice", text, link)
 }
 
 func interviewText(p model.InterviewPrompt, link string) string {

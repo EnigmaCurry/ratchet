@@ -1255,3 +1255,65 @@ func TestInboundTemporalReplayAndResetHistory(t *testing.T) {
 		t.Fatalf("post-reset prompt = %q, want [after reset]", got)
 	}
 }
+
+func TestHomeserverTransportErrorsDoNotLeakInternalURL(t *testing.T) {
+	e := newEnv(t)
+	e.link()
+	e.enable()
+	ctx := context.Background()
+	e.stop()
+
+	// Point bridge at an unreachable internal URL and verify StartLink,
+	// reconcile (PodStatus.Error), and outbound runSender (room.LastError)
+	// never expose the internal URL, IP/port, or raw *url.Error text.
+	const internalURL = "http://127.0.0.1:1"
+	cfg := testConfig()
+	cfg.MatrixHomeserverURL = internalURL
+	runCtx, cancel := context.WithCancel(ctx)
+	e.b = New(cfg, e.st, e.eng, e.hub)
+	e.b.Start(runCtx)
+	e.stop = func() { cancel(); e.b.Wait() }
+
+	checkNoLeak := func(where, msg string) {
+		t.Helper()
+		if msg == "" {
+			t.Fatalf("%s: expected non-empty sanitized error", where)
+		}
+		for _, bad := range []string{internalURL, "127.0.0.1", "dial tcp", "connection refused", "_matrix/client"} {
+			if strings.Contains(msg, bad) {
+				t.Fatalf("%s leaked %q in %q", where, bad, msg)
+			}
+		}
+	}
+
+	// 1. StartLink UserError (non-admin tenant).
+	other, err := e.st.EnsureUser(ctx, "user-2", "other", model.UserRoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.b.StartLink(ctx, other.ID, "@other:example.com")
+	var ue *UserError
+	if !errors.As(err, &ue) {
+		t.Fatalf("StartLink expected UserError, got %v", err)
+	}
+	checkNoLeak("StartLink", ue.Message)
+
+	// 2. PodStatus.Error from reconcile when homeserver is unreachable.
+	// Trigger a rename so reconcile tries to reach the homeserver.
+	bot := e.bot
+	bot.DisplayName = "Renamed"
+	if _, err := e.st.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.b.reconcile(ctx)
+	st, err := e.b.PodStatus(ctx, e.pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkNoLeak("PodStatus.Error", st.Error)
+
+	// 3. room.LastError from outbound runSender when homeserver is unreachable.
+	e.reply("outbound during outage")
+	e.eventually("room error recorded", func() bool { return e.room().LastError != "" })
+	checkNoLeak("room.LastError", e.room().LastError)
+}

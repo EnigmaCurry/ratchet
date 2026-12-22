@@ -105,6 +105,57 @@ func TestRenderPrompts(t *testing.T) {
 	}
 }
 
+func TestRenderErrorNoticeSanitized(t *testing.T) {
+	const link = "https://ratchet.example.com/#/bot/b1"
+	cases := []struct {
+		name      string
+		content   string
+		forbidden []string
+	}{
+		{
+			name:      "llm endpoint and upstream body",
+			content:   "**LLM request failed (model=qwen, endpoint=http://10.42.0.5:8080/v1)**\n\n```\nHTTP 500: internal upstream stacktrace\n```",
+			forbidden: []string{"10.42.0.5", "8080", "upstream stacktrace", "endpoint="},
+		},
+		{
+			name:      "llm_model_unavailable tag from master",
+			content:   `<llm_model_unavailable bot_id="b1" model_id="m1" purpose="chat">**Selected LLM model unavailable** at http://192.168.1.50:11434</llm_model_unavailable>`,
+			forbidden: []string{"llm_model_unavailable", "192.168.1.50", "bot_id=", "model_id=", "<"},
+		},
+		{
+			name:      "unknown angle-bracket control tag",
+			content:   `<internal_notice secret="xyz">raw internal detail</internal_notice>`,
+			forbidden: []string{"internal_notice", "secret", "raw internal detail", "<"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := renderMessage(model.Message{EventType: model.EventErrorNotice, Content: tc.content}, link)
+			if len(parts) != 1 {
+				t.Fatalf("got %d parts, want 1", len(parts))
+			}
+			p := parts[0]
+			if p.MsgType != "m.notice" {
+				t.Errorf("msgtype = %q, want m.notice", p.MsgType)
+			}
+			if !strings.Contains(p.Body, "hit an error") || !strings.Contains(p.Body, link) {
+				t.Errorf("body = %q, want generic notice with link %q", p.Body, link)
+			}
+			for _, bad := range tc.forbidden {
+				if strings.Contains(p.Body, bad) {
+					t.Errorf("body leaked %q: %q", bad, p.Body)
+				}
+				if bad != "<" && strings.Contains(p.FormattedBody, bad) {
+					t.Errorf("formatted_body leaked %q: %q", bad, p.FormattedBody)
+				}
+			}
+		})
+	}
+	if got := renderMessage(model.Message{EventType: model.EventErrorNotice, Content: "   "}, link); got != nil {
+		t.Fatalf("empty error notice rendered as %+v, want nil", got)
+	}
+}
+
 func TestAvatarPictures(t *testing.T) {
 	for style := range avatarColors {
 		if data, err := avatarPNG(style); err != nil || len(data) == 0 {
