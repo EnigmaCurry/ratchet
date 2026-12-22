@@ -434,6 +434,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 			return model.BashApprovalActionResponse{}, derr
 		}
 		e.appendApprovalDecisionMessage(ctx, pod, bot, denied, model.BashApprovalStatusDenied, who, now, reason, "")
+		e.publishPodApprovalCountUpdate(ctx, pod.ID)
 		e.enqueueApprovalRefusalWake(ctx, pod, bot, denied, formatDenyNotice(denied, who, reason), now)
 		return model.BashApprovalActionResponse{
 			ApprovalID: denied.ID,
@@ -494,6 +495,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 	}
 
 	e.appendApprovalDecisionMessage(ctx, pod, bot, approved, model.BashApprovalStatusApproved, who, now, "", alwaysPattern)
+	e.publishPodApprovalCountUpdate(ctx, pod.ID)
 	if err := e.enqueueApprovedExecutionWake(ctx, pod, bot, approved, now); err != nil {
 		return model.BashApprovalActionResponse{}, err
 	}
@@ -918,6 +920,7 @@ func (e *Engine) sweepExpiredApprovalsFiltered(ctx context.Context, podID, botID
 	}
 
 	expiredCount := 0
+	affectedPods := map[string]bool{}
 	for _, ref := range refs {
 		if botID != "" && ref.BotID != botID {
 			continue
@@ -938,6 +941,7 @@ func (e *Engine) sweepExpiredApprovalsFiltered(ctx context.Context, podID, botID
 			continue
 		}
 		expiredCount++
+		affectedPods[pod.ID] = true
 
 		bot, berr := e.deps.Store.GetBot(ctx, ref.BotID)
 		if berr != nil {
@@ -951,6 +955,9 @@ func (e *Engine) sweepExpiredApprovalsFiltered(ctx context.Context, podID, botID
 			continue
 		}
 		e.enqueueApprovalRefusalWake(ctx, pod, bot, apr, formatExpiryNotice(apr), now)
+	}
+	for pid := range affectedPods {
+		e.publishPodApprovalCountUpdate(ctx, pid)
 	}
 	return expiredCount
 }
@@ -992,21 +999,166 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 	}
 }
 
+type podApprovalCountPayload struct {
+	ID                   string `json:"id"`
+	PendingApprovalCount int    `json:"pending_approval_count"`
+}
+
+// publishPodApprovalCountUpdate broadcasts an authoritative, lock-safe
+// pod_updated SSE carrying only the Pod ID and current pending_approval_count
+// so all open browser tabs stay in sync across cancel, archive, task close,
+// lock, and expiry without leaking any Pod policy/content.
+func (e *Engine) publishPodApprovalCountUpdate(ctx context.Context, podID string) {
+	if e.deps.Hub == nil || strings.TrimSpace(podID) == "" {
+		return
+	}
+	cnt := 0
+	if aprStore := e.bashApprovalStore(); aprStore != nil {
+		if c, cerr := aprStore.CountPendingBashApprovalsByPod(ctx, podID, e.now()); cerr == nil {
+			cnt = c
+		}
+	}
+	e.publish(model.SSEEvent{
+		Type:    "pod_updated",
+		PodID:   podID,
+		Payload: podApprovalCountPayload{ID: podID, PendingApprovalCount: cnt},
+	})
+}
+
+func (e *Engine) emitCancelledApprovalDecisions(ctx context.Context, pod model.Pod, candidates []model.BashApproval, who, reason string, now time.Time) {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil || len(candidates) == 0 {
+		return
+	}
+	if strings.TrimSpace(who) == "" {
+		who = "system"
+	}
+	for _, cand := range candidates {
+		// Verify the row actually transitioned to cancelled so we never emit a
+		// false cancelled decision if a concurrent approve/deny won.
+		got, gerr := aprStore.GetBashApproval(ctx, cand.ID)
+		if gerr != nil || got.Status != model.BashApprovalStatusCancelled {
+			continue
+		}
+		bot, berr := e.deps.Store.GetBot(ctx, got.BotID)
+		if berr != nil {
+			continue
+		}
+		e.appendApprovalDecisionMessage(ctx, pod, bot, got, model.BashApprovalStatusCancelled, who, now, reason, "")
+		if bot.State == model.BotStateWaitingInput {
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateSleeping, "")
+		}
+	}
+}
+
 // CancelBotBashApprovals cancels any pending or approved-not-yet-run approvals
-// for botID and its child tasks (called when archiving a bot) and clears
-// waiting_input if no other approval remains.
+// for botID and its child tasks (called when archiving/deleting a bot), records
+// durable cancelled decision rows in each bot's timeline, publishes SSE, and
+// syncs the Pod's pending approval badge.
 func (e *Engine) CancelBotBashApprovals(ctx context.Context, botID, cancelledBy string) int {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
 		return 0
 	}
-	n, err := aprStore.CancelPendingBashApprovalsByBot(ctx, botID, cancelledBy, e.now())
+	now := e.now()
+	bot, berr := e.deps.Store.GetBot(ctx, botID)
+	var pod model.Pod
+	var podOK bool
+	var candidates []model.BashApproval
+	if berr == nil {
+		if p, perr := e.deps.Store.GetPod(ctx, bot.PodID); perr == nil {
+			pod = p
+			podOK = true
+			if !e.isPodLocked(pod) {
+				targetIDs := []string{botID}
+				if tasks, terr := e.deps.Store.ListTasksByParent(ctx, botID); terr == nil {
+					for _, tk := range tasks {
+						targetIDs = append(targetIDs, tk.ID)
+					}
+				}
+				for _, tid := range targetIDs {
+					if list, lerr := aprStore.ListPendingBashApprovalsByBot(ctx, tid); lerr == nil {
+						candidates = append(candidates, list...)
+					}
+				}
+				if appList, aerr := aprStore.ListApprovedBashApprovalsByPod(ctx, pod.ID); aerr == nil {
+					idSet := map[string]bool{}
+					for _, tid := range targetIDs {
+						idSet[tid] = true
+					}
+					for _, a := range appList {
+						if idSet[a.BotID] {
+							candidates = append(candidates, a)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	n, err := aprStore.CancelPendingBashApprovalsByBot(ctx, botID, cancelledBy, now)
 	if err != nil {
 		return 0
 	}
 	if n > 0 {
-		if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil && b.State == model.BotStateWaitingInput {
-			e.setState(ctx, b.PodID, b.ID, model.BotStateSleeping, "")
+		if podOK && !e.isPodLocked(pod) {
+			e.emitCancelledApprovalDecisions(ctx, pod, candidates, cancelledBy, "bot archived", now)
+		}
+		if berr == nil && bot.State == model.BotStateWaitingInput {
+			e.setState(ctx, bot.PodID, bot.ID, model.BotStateSleeping, "")
+		}
+		if podOK {
+			e.publishPodApprovalCountUpdate(ctx, pod.ID)
+		}
+	}
+	return n
+}
+
+// CancelTaskBashApprovals cancels any pending or approved-not-yet-run approvals
+// for a single task (called when closing a task), records durable cancelled
+// decision rows in the task's timeline, publishes SSE, and syncs the Pod badge.
+func (e *Engine) CancelTaskBashApprovals(ctx context.Context, taskID, cancelledBy string) int {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return 0
+	}
+	now := e.now()
+	task, terr := e.deps.Store.GetBot(ctx, taskID)
+	var pod model.Pod
+	var podOK bool
+	var candidates []model.BashApproval
+	if terr == nil {
+		if p, perr := e.deps.Store.GetPod(ctx, task.PodID); perr == nil {
+			pod = p
+			podOK = true
+			if !e.isPodLocked(pod) {
+				if list, lerr := aprStore.ListPendingBashApprovalsByBot(ctx, taskID); lerr == nil {
+					candidates = append(candidates, list...)
+				}
+				if appList, aerr := aprStore.ListApprovedBashApprovalsByPod(ctx, pod.ID); aerr == nil {
+					for _, a := range appList {
+						if a.BotID == taskID {
+							candidates = append(candidates, a)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	n, err := aprStore.CancelPendingBashApprovalsForExactBot(ctx, taskID, cancelledBy, now)
+	if err != nil {
+		return 0
+	}
+	if n > 0 {
+		if podOK && !e.isPodLocked(pod) {
+			e.emitCancelledApprovalDecisions(ctx, pod, candidates, cancelledBy, "task closed", now)
+		}
+		if terr == nil && task.State == model.BotStateWaitingInput {
+			e.setState(ctx, task.PodID, task.ID, model.BotStateSleeping, "")
+		}
+		if podOK {
+			e.publishPodApprovalCountUpdate(ctx, pod.ID)
 		}
 	}
 	return n
@@ -1015,15 +1167,31 @@ func (e *Engine) CancelBotBashApprovals(ctx context.Context, botID, cancelledBy 
 // CancelApprovedBashApprovalsForPod cancels approvals in status='approved'
 // (approved-not-yet-run) for podID when an encrypted Pod is locked or
 // auto-locked so stale approvals are never executed on a future unlock.
+// When the Pod is still unlocked (e.g. manual lock before DEK eviction), it
+// also appends durable cancelled decision rows and publishes SSE.
 // Pending approvals stay pending (sealed).
 func (e *Engine) CancelApprovedBashApprovalsForPod(ctx context.Context, podID, cancelledBy string) int {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil || strings.TrimSpace(podID) == "" {
 		return 0
 	}
-	n, err := aprStore.CancelApprovedBashApprovalsByPod(ctx, podID, cancelledBy, e.now())
+	now := e.now()
+	pod, perr := e.deps.Store.GetPod(ctx, podID)
+	var candidates []model.BashApproval
+	if perr == nil && !e.isPodLocked(pod) {
+		if list, lerr := aprStore.ListApprovedBashApprovalsByPod(ctx, podID); lerr == nil {
+			candidates = list
+		}
+	}
+	n, err := aprStore.CancelApprovedBashApprovalsByPod(ctx, podID, cancelledBy, now)
 	if err != nil {
 		return 0
+	}
+	if n > 0 {
+		if perr == nil && !e.isPodLocked(pod) {
+			e.emitCancelledApprovalDecisions(ctx, pod, candidates, cancelledBy, "pod locked", now)
+		}
+		e.publishPodApprovalCountUpdate(ctx, podID)
 	}
 	return n
 }

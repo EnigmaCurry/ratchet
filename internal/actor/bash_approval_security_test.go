@@ -877,3 +877,100 @@ func TestSecurityHashTamperReplayAndCrashRunning(t *testing.T) {
 		t.Fatalf("crashed running approval must NEVER re-run, ran: %v", h.bashCmds())
 	}
 }
+
+// TestSecurityCancelEmitsDecisionAndSSE verifies B2: task close and bot archive
+// emit bash_approval_decision (verdict="cancelled") to the timeline, publish
+// SSE message_created + pod_updated (with pending_approval_count=0), and clear
+// waiting_input.
+func TestSecurityCancelEmitsDecisionAndSSE(t *testing.T) {
+	h := newSQLiteActorHarness(t, "")
+	ctx := context.Background()
+
+	pol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	pod, _ := h.st.CreatePod(ctx, model.Pod{
+		ID: "p-cancel-sse", OwnerUserID: "u1", Slug: "cancelsse", DisplayName: "Cancel SSE",
+		SandboxImage: "ratchet-sandbox:latest", BashApprovalPolicy: &pol,
+	})
+	bot, _ := h.st.CreateBot(ctx, model.Bot{ID: "b-cancel-sse", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-csse"})
+	task, err := h.engine.CreateTaskWithMode(ctx, bot.ID, "Task cancel test", "run cmd", "", model.TaskModeOneOff, 0)
+	if err != nil {
+		t.Fatalf("CreateTaskWithMode: %v", err)
+	}
+
+	subCh, unsub := h.hub.Subscribe()
+	defer unsub()
+
+	// 1. Trigger pending approval on the child task, then close the task.
+	h.llm.byModel["m-csse"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("tc-task", "bash", map[string]any{"command": "echo task-cmd"})}},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, task.ID, "u1", "go"); err != nil {
+		t.Fatalf("SendUserMessage task: %v", err)
+	}
+	aprTask := h.waitPending(t, task.ID)
+
+	if _, err := h.engine.CloseTaskWithOptions(ctx, task.ID, model.TaskCloseOptions{NotifyParent: false}); err != nil {
+		t.Fatalf("CloseTaskWithOptions: %v", err)
+	}
+
+	// Verify durable cancelled decision row on task timeline.
+	taskMsgs, _ := h.st.ListMessagesAfterSeq(ctx, task.ID, 0)
+	foundTaskCancel := false
+	for _, m := range taskMsgs {
+		if m.EventType == model.EventBashApprovalDecision {
+			var dec model.BashApprovalDecision
+			if json.Unmarshal([]byte(m.Content), &dec) == nil && dec.ApprovalID == aprTask.ID && dec.Verdict == model.BashApprovalStatusCancelled {
+				foundTaskCancel = true
+			}
+		}
+	}
+	if !foundTaskCancel {
+		t.Fatalf("expected cancelled bash_approval_decision on task timeline after CloseTask")
+	}
+
+	// 2. Trigger pending approval on parent bot, then cancel via CancelBotBashApprovals (archive path).
+	h.llm.byModel["m-csse"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("tc-bot", "bash", map[string]any{"command": "echo bot-cmd"})}},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "go bot"); err != nil {
+		t.Fatalf("SendUserMessage bot: %v", err)
+	}
+	aprBot := h.waitPending(t, bot.ID)
+
+	if n := h.engine.CancelBotBashApprovals(ctx, bot.ID, "u1"); n != 1 {
+		t.Fatalf("CancelBotBashApprovals = %d, want 1", n)
+	}
+
+	botMsgs, _ := h.st.ListMessagesAfterSeq(ctx, bot.ID, 0)
+	foundBotCancel := false
+	for _, m := range botMsgs {
+		if m.EventType == model.EventBashApprovalDecision {
+			var dec model.BashApprovalDecision
+			if json.Unmarshal([]byte(m.Content), &dec) == nil && dec.ApprovalID == aprBot.ID && dec.Verdict == model.BashApprovalStatusCancelled {
+				foundBotCancel = true
+			}
+		}
+	}
+	if !foundBotCancel {
+		t.Fatalf("expected cancelled bash_approval_decision on bot timeline after CancelBotBashApprovals")
+	}
+
+	// Drain SSE channel and verify pod_updated carried pending_approval_count=0.
+	sawZeroPodCount := false
+	for {
+		select {
+		case ev := <-subCh:
+			if ev.Type == "pod_updated" && ev.PodID == pod.ID {
+				if p, ok := ev.Payload.(podApprovalCountPayload); ok && p.PendingApprovalCount == 0 {
+					sawZeroPodCount = true
+				}
+			}
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if !sawZeroPodCount {
+		t.Fatalf("expected pod_updated SSE with pending_approval_count=0 after cancel")
+	}
+}

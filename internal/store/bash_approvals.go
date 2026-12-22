@@ -436,6 +436,47 @@ func (s *SQLiteStore) ListPendingBashApprovalsByBot(ctx context.Context, botID s
 	return out, nil
 }
 
+// ListApprovedBashApprovalsByPod returns all approved-not-yet-run approval rows
+// for podID. Fails closed with model.ErrPodLocked when the Pod is locked.
+func (s *SQLiteStore) ListApprovedBashApprovalsByPod(ctx context.Context, podID string) ([]model.BashApproval, error) {
+	encFlag, dek, err := s.podReadDEK(ctx, podID)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+bashApprovalColumns+` FROM bash_approvals WHERE pod_id = ? AND status = ? ORDER BY created_at ASC`,
+		podID, model.BashApprovalStatusApproved,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var rawRows []rawBashApprovalRow
+	for rows.Next() {
+		r, err := scanRawBashApproval(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rawRows = append(rawRows, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]model.BashApproval, 0, len(rawRows))
+	for _, r := range rawRows {
+		payload, err := openApprovalPayload(encFlag, dek, r.podID, r.payloadRaw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r.toModel(payload))
+	}
+	return out, nil
+}
+
 // HasPendingBashApproval reports whether botID currently has a non-expired
 // pending approval. Works without unlocking an encrypted Pod.
 func (s *SQLiteStore) HasPendingBashApproval(ctx context.Context, botID string, now time.Time) (bool, error) {

@@ -3430,6 +3430,9 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Actor != nil {
 		s.deps.Actor.StopBot(botID)
+		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
+			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
+		}
 	}
 	if aborter, ok := s.deps.Sandbox.(podMonitorAborter); ok && s.deps.Sandbox != nil {
 		if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {

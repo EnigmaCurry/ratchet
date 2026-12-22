@@ -1148,15 +1148,16 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.deps.Vault.LockPod(pod.ID)
-	// Cancel any approved-not-yet-run bash approvals on lock so stale
-	// approvals cannot execute automatically on a future unlock (pending rows
-	// remain sealed).
+	// Cancel any approved-not-yet-run bash approvals right before evicting the
+	// Pod DEK so stale approvals never auto-run on a future unlock and their
+	// cancelled decision rows can still be written sealed to the timeline
+	// (pending rows remain sealed intact).
 	if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 		aprActor.CancelApprovedBashApprovalsForPod(r.Context(), pod.ID, "system:pod_locked")
 	} else if aprStore := s.bashApprovalStore(); aprStore != nil {
 		_, _ = aprStore.CancelApprovedBashApprovalsByPod(r.Context(), pod.ID, "system:pod_locked", time.Now().UTC())
 	}
+	s.deps.Vault.LockPod(pod.ID)
 	// Unmount the plaintext workspace at once, before anything that may
 	// wait (ResetPodVM waits for the Pod's lock).
 	if d, ok := s.deps.Sandbox.(encryptedWorkspaceDetacher); ok {

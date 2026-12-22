@@ -461,6 +461,7 @@ type BashApprovalStore interface {
 	CreateBashApproval(ctx context.Context, apr BashApproval) (BashApproval, error)
 	GetBashApproval(ctx context.Context, id string) (BashApproval, error)
 	ListPendingBashApprovalsByBot(ctx context.Context, botID string) ([]BashApproval, error)
+	ListApprovedBashApprovalsByPod(ctx context.Context, podID string) ([]BashApproval, error)
 	HasPendingBashApproval(ctx context.Context, botID string, now time.Time) (bool, error)
 	CountPendingBashApprovalsByPod(ctx context.Context, podID string, now time.Time) (int, error)
 	CountPendingBashApprovalsByPodMap(ctx context.Context, now time.Time) (map[string]int, error)
