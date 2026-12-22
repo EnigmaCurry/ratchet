@@ -185,7 +185,7 @@ deployments with invite-only tenant isolation; expect it to change.
 - [Development](docs/development.md): building, running and testing locally
 - [Design](docs/design.md): the architecture in full
 - [SSH access](docs/ssh-access.md): pairing a workstation, editor setup
-- [Matrix bridge](docs/matrix-bridge.md): proposed design, not yet implemented
+- [Matrix bridge](docs/matrix-bridge.md): chatting with bots from Matrix (in progress)
 - [Speech from inside a Pod](docs/pod-speech.md): opt-in text-to-speech for a Pod's programs
 - [Android app](docs/android-twa.md) and [android/README.md](android/README.md)
 - [Workspace export](docs/workspace-export.md): archives and offline decryption

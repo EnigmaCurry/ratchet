@@ -32,6 +32,7 @@ Commands:
   service systemd               Print a hardened systemd service unit (--user for rootless)
   auth bootstrap|invite|users|sessions|revoke-all
                                 Manage FIDO2 setup tokens, invites, users, and login sessions
+  matrix registration           Print the Matrix appservice registration file (contains secrets)
   ssh-login|ssh-config|ssh-proxy
                                 Pair workstation and tunnel SSH-over-WebSocket into Pods
   vault-reset                   Reset zero-knowledge Vault configuration
@@ -698,7 +699,8 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		}
 	}
 
-	return checks
+	// 8. Matrix bridge (only when enabled)
+	return append(checks, matrixDoctorChecks(ctx, cfg, deps.HTTPClient)...)
 }
 
 func pingContainerRuntime(ctx context.Context, host string) error {

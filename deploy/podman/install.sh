@@ -418,6 +418,14 @@ log "Writing $ENV_FILE ..."
     emit_env RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS
     emit_env RATCHET_PUSH_ALLOW_PRIVATE_URLS
     emit_env RATCHET_AVATAR_SHADERS
+    # Matrix bridge
+    emit_env RATCHET_MATRIX_ENABLED
+    emit_env RATCHET_MATRIX_HOMESERVER_URL
+    emit_env RATCHET_MATRIX_SERVER_NAME
+    emit_env RATCHET_MATRIX_AS_TOKEN
+    emit_env RATCHET_MATRIX_HS_TOKEN
+    emit_env RATCHET_MATRIX_PREFIX
+    emit_env RATCHET_MATRIX_APPSERVICE_URL
     # Hugging Face token (transcribe weight downloads)
     emit_env HF_TOKEN
 } > "$ENV_FILE"

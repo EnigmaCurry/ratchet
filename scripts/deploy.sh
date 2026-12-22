@@ -183,6 +183,8 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             esac ;;
         auth)
             exec podman exec ratchet /usr/local/bin/ratchet auth "$@" ;;
+        matrix)
+            exec podman exec ratchet /usr/local/bin/ratchet matrix "$@" ;;
         vault-reset)
             check_protection
             podman exec ratchet /usr/local/bin/ratchet vault-reset "$@"
@@ -274,7 +276,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             exit 0 ;;
         *)
             echo "RATCHET_RUNTIME=podman: action '$ACTION' has no Podman mapping." >&2
-            echo "Supported: install, uninstall, start, stop, restart, status, logs, acme-dns, auth, bootstrap, vault-reset, open, config-render, reset, destroy." >&2
+            echo "Supported: install, uninstall, start, stop, restart, status, logs, acme-dns, auth, bootstrap, matrix, vault-reset, open, config-render, reset, destroy." >&2
             exit 2 ;;
     esac
 fi
@@ -666,6 +668,11 @@ case "$ACTION" in
         # Built-in FIDO2 auth admin inside the running control plane:
         # `just auth bootstrap [--ttl 15m]`, `just auth sessions`, `just auth revoke-all`.
         dc exec ratchet /usr/local/bin/ratchet auth "$@"
+        ;;
+    matrix)
+        # `just matrix registration`: print the appservice registration file.
+        # -T keeps terminal line endings out of the redirected file.
+        dc exec -T ratchet /usr/local/bin/ratchet matrix "$@"
         ;;
     vault-reset)
         check_protection

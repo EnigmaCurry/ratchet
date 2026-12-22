@@ -76,6 +76,8 @@ func main() {
 			os.Exit(runDoctor(args[1:]))
 		case "sandbox":
 			os.Exit(runSandbox(args[1:]))
+		case "matrix":
+			os.Exit(runMatrix(args[1:]))
 		case "serve":
 			// same daemon boot as bare `ratchet`
 		}
@@ -436,6 +438,9 @@ func main() {
 		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
 	if cfg.PreviewEnabled() {
 		log.Printf("ratchet: Pod Preview enabled on %s (needs wildcard DNS and a certificate for that name)", cfg.PreviewWildcard())
+	}
+	if cfg.MatrixEnabled {
+		log.Printf("ratchet: Matrix bridge enabled (homeserver=%s, server_name=%s)", cfg.MatrixHomeserverURL, cfg.MatrixServerName)
 	}
 	if err := tlsMgr.Serve(ctx, srv); err != nil {
 		log.Fatalf("ratchet: server error: %v", err)

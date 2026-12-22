@@ -28,6 +28,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
+	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
@@ -205,6 +206,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/ssh/pods/{podRef}/unlock/begin", s.handleSSHUnlockBegin)
 	s.mux.HandleFunc("POST /api/ssh/pods/{podRef}/unlock/finish", s.handleSSHUnlockFinish)
 	s.mux.HandleFunc("GET /api/ssh/pods/{podRef}/connect", s.handleSSHPodConnect)
+
+	// Matrix application service endpoints (self-authenticated by the
+	// homeserver's token). Not registered at all while the bridge is off.
+	if s.deps.Cfg.MatrixEnabled {
+		s.mux.Handle("/_matrix/app/", matrix.NewAppserviceHandler(s.deps.Cfg.MatrixHSToken, nil))
+	}
 
 	// Authenticated routes (FIDO2 session cookie / dev / proxy middleware + CSRF guard).
 	authed := http.NewServeMux()
@@ -464,6 +471,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		PreviewEnabled:         s.preview != nil,
 		PodPreviewEnabled:      s.preview != nil,
 		PodPreviewCDPEnabled:   s.previewCDPEnabled(),
+		MatrixEnabled:          s.deps.Cfg.MatrixEnabled,
 	}
 	if sb, ok := s.deps.Sandbox.(encryptedPodsSandbox); ok && sb != nil {
 		if err := sb.EncryptedPodsStatus(r.Context()); err != nil {

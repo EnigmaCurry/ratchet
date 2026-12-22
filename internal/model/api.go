@@ -42,6 +42,7 @@ type MeResponse struct {
 	PreviewEnabled         bool    `json:"preview_enabled"`         // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
 	PodPreviewEnabled      bool    `json:"pod_preview_enabled"`     // Native <iframe> & standalone tab preview enabled (RATCHET_PREVIEW_DOMAIN)
 	PodPreviewCDPEnabled   bool    `json:"pod_preview_cdp_enabled"` // Live Headless Chrome CDP preview enabled
+	MatrixEnabled          bool    `json:"matrix_enabled"`          // Matrix bridge is on (RATCHET_MATRIX_ENABLED); when false the UI shows nothing about Matrix
 	// EncryptedPodsUnavailable, when set, is why new encrypted Pods cannot be
 	// created on this container host (SELinux); empty when they can.
 	EncryptedPodsUnavailable string `json:"encrypted_pods_unavailable,omitempty"`

@@ -1,6 +1,7 @@
 # Matrix Bridge
 
-**Status: proposed. Nothing in this document is implemented yet.**
+**Status: in progress.** Phase 1 (§13) is implemented: configuration, the
+registration file and connection checks. No messages are bridged yet.
 
 This document specifies an optional bridge between Ratchet and a self-hosted
 Matrix homeserver. Each bot in an opted-in Pod gets its own Matrix user and a
@@ -83,13 +84,15 @@ whether to enable the bridge, asks the remaining questions only on "yes", and
 generates blank tokens.
 
 **Validation.** When enabled, `Config.Validate` rejects a missing URL, server
-name or token, equal tokens, and an invalid prefix. When disabled, the other
+name or token, tokens that are equal or shorter than 32 characters, and an
+invalid prefix. When disabled, the other
 variables are ignored. An unreachable homeserver never prevents startup.
 
 ### Installation
 
 1. Set the variables above.
-2. Run `ratchet matrix registration > ratchet-registration.yaml`.
+2. Run `ratchet matrix registration > ratchet-registration.yaml` (on a Compose
+   or Podman install, `just matrix registration > ratchet-registration.yaml`).
 3. Add that file to the homeserver's appservice configuration and restart the
    homeserver.
 4. Restart Ratchet and run `ratchet doctor`.
@@ -106,10 +109,10 @@ rate_limited: false
 namespaces:
   users:
     - exclusive: true
-      regex: '@ratchet_[0-9a-f-]+:example\.com'
+      regex: '@ratchet_[0-9a-f-]{36}:example\.com'
   aliases:
     - exclusive: true
-      regex: '#ratchet_(pod|bot)_[0-9a-f-]+:example\.com'
+      regex: '#ratchet_(pod|bot)_[0-9a-f-]{36}:example\.com'
   rooms: []
 ```
 
