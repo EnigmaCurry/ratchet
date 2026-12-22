@@ -1216,7 +1216,7 @@ checkedPromptSSE:
 		t.Fatalf("expected 0 reloads when unreadable became readable, got %d", reloadsAfterUnreadable)
 	}
 
-	// Case 3: Many services (>6) capped with "... and N more", and unchanged file executes cleanly.
+	// Case 3: Many services (>6) are ALL shown with zero truncation, and unchanged file executes cleanly.
 	var manyTOML strings.Builder
 	for i := 1; i <= 8; i++ {
 		fmt.Fprintf(&manyTOML, "[[service]]\nname = \"svc%d\"\ncommand = \"sleep %d\"\nautostart = true\n\n", i, i*10)
@@ -1235,8 +1235,14 @@ checkedPromptSSE:
 	}
 	apr3 := h.waitPending(t, bot.ID)
 	h.waitState(t, bot.ID, model.BotStateWaitingInput)
-	if !strings.Contains(apr3.Payload.Command, "[svc1] sleep 10") || !strings.Contains(apr3.Payload.Command, "... and 2 more") {
-		t.Fatalf("expected capped service list with '... and 2 more', got:\n%s", apr3.Payload.Command)
+	if strings.Contains(apr3.Payload.Command, "... and") {
+		t.Fatalf("approval card must never truncate services, got:\n%s", apr3.Payload.Command)
+	}
+	for i := 1; i <= 8; i++ {
+		want := fmt.Sprintf("[svc%d] sleep %d", i, i*10)
+		if !strings.Contains(apr3.Payload.Command, want) {
+			t.Fatalf("expected %q in full service list, got:\n%s", want, apr3.Payload.Command)
+		}
 	}
 	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr3.ID, "u1", model.BashApprovalActionRequest{
 		Decision:      "approve",
@@ -1507,5 +1513,110 @@ func TestR3_PodServicesPostVerifyTOCTOUAndHiddenEnv(t *testing.T) {
 	}
 	if !sawUnreadableRefusal {
 		t.Fatalf("expected unreadable refusal message in timeline")
+	}
+}
+
+// TestBashApprovalNoTruncation16ServicesAndLongBash verifies that neither
+// pod_services (at podsvc.MaxServices = 16, including long env values) nor
+// very long bash commands are ever truncated or elided in the approval prompt
+// payload shown to the owner.
+func TestBashApprovalNoTruncation16ServicesAndLongBash(t *testing.T) {
+	h := newSQLiteActorHarness(t, "")
+	var tomlB strings.Builder
+	longVal := strings.Repeat("v", 1024)
+	for i := 1; i <= podsvc.MaxServices; i++ {
+		fmt.Fprintf(&tomlB,
+			"[[service]]\nname = \"svc-%02d\"\ncommand = \"python3 -m app.worker --id=%02d\"\ncwd = \"/workspace/svc%02d\"\nautostart = true\nenv = { SVC_%02d_KEY = %q }\n\n",
+			i, i, i, i, fmt.Sprintf("val-%02d-%s", i, longVal),
+		)
+	}
+	svcSB := &toctouPodServicesSandbox{
+		fakeSandbox:  h.sandbox,
+		servicesTOML: tomlB.String(),
+	}
+	h.engine.deps.Sandbox = svcSB
+	ctx := context.Background()
+
+	pol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	pod, err := h.st.CreatePod(ctx, model.Pod{
+		ID: "p-notrunc", OwnerUserID: "u1", Slug: "notrunc",
+		DisplayName: "No Trunc", SandboxImage: "ratchet-sandbox:latest",
+		BashApprovalPolicy: &pol,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{
+		ID: "b-notrunc", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-notrunc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 16-service pod_services reload: every name, command, cwd, env key & full value present.
+	h.llm.byModel["m-notrunc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("ps-16", "pod_services", map[string]any{"action": "reload"})}},
+		{Content: "denied16"},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "reload all 16"); err != nil {
+		t.Fatal(err)
+	}
+	apr := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+
+	promptCmd := apr.ToPrompt().Command
+	if strings.Contains(promptCmd, "... and") {
+		t.Fatalf("16-service approval prompt must not truncate:\n%s", promptCmd)
+	}
+	for i := 1; i <= podsvc.MaxServices; i++ {
+		wantName := fmt.Sprintf("[svc-%02d]", i)
+		wantCmd := fmt.Sprintf("python3 -m app.worker --id=%02d", i)
+		wantCwd := fmt.Sprintf("(cwd: /workspace/svc%02d)", i)
+		wantEnv := fmt.Sprintf(`SVC_%02d_KEY="val-%02d-%s"`, i, i, longVal)
+		for _, want := range []string{wantName, wantCmd, wantCwd, wantEnv} {
+			if !strings.Contains(promptCmd, want) {
+				t.Fatalf("16-service prompt missing %q", want)
+			}
+		}
+	}
+
+	// Verify persisted bash_approval_prompt timeline JSON carries the exact untruncated Command.
+	msgs, _ := h.st.ListMessagesAfterSeq(ctx, bot.ID, 0)
+	var savedPrompt model.BashApprovalPrompt
+	for _, m := range msgs {
+		if m.EventType == model.EventBashApprovalPrompt {
+			if err := json.Unmarshal([]byte(m.Content), &savedPrompt); err != nil {
+				t.Fatalf("unmarshal prompt: %v", err)
+			}
+		}
+	}
+	if savedPrompt.Command != promptCmd {
+		t.Fatalf("persisted prompt Command length=%d != ToPrompt().Command length=%d", len(savedPrompt.Command), len(promptCmd))
+	}
+
+	// Deny cleanly so bot can test a very long bash command next.
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr.ID, "u1", model.BashApprovalActionRequest{
+		Decision: "deny",
+		Reason:   "test done",
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.waitState(t, bot.ID, model.BotStateSleeping)
+
+	// 2. Very long bash command (70 KiB, exceeding MaxCommandBytes) must be fully present without truncation.
+	longBashCmd := "echo START && " + strings.Repeat("echo payload_segment_1234567890 && ", 2100) + "echo END_MARKER_9999"
+	h.llm.byModel["m-notrunc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("bash-long", "bash", map[string]any{"command": longBashCmd})}},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "run long bash"); err != nil {
+		t.Fatal(err)
+	}
+	aprLong := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+	if aprLong.Payload.Command != longBashCmd || aprLong.ToPrompt().Command != longBashCmd {
+		t.Fatalf("long bash command was truncated: got len=%d, want len=%d", len(aprLong.ToPrompt().Command), len(longBashCmd))
+	}
+	if !strings.HasSuffix(aprLong.ToPrompt().Command, "echo END_MARKER_9999") {
+		t.Fatalf("long bash command missing tail marker")
 	}
 }

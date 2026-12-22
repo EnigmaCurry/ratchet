@@ -197,8 +197,6 @@ func formatPodServices(st podsvc.Status) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-const maxPodServicesShownOnApprovalCard = 6
-
 type podServicesApprovalSnapshot struct {
 	cardCommand string
 	digest      string
@@ -314,15 +312,10 @@ func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg pod
 	case len(targets) == 0:
 		fmt.Fprintf(&b, "\n(no services declared in %s)", podsvc.ConfigPath)
 	default:
-		shown := len(targets)
-		if shown > maxPodServicesShownOnApprovalCard {
-			shown = maxPodServicesShownOnApprovalCard
-		}
-		for i := 0; i < shown; i++ {
-			s := targets[i]
+		for _, s := range targets {
 			cmd := formatPodServiceCommand(s)
 			fmt.Fprintf(&b, "\n  [%s] %s", s.Name, cmd)
-			if s.Cwd != "" && s.Cwd != "/workspace" {
+			if s.Cwd != "" {
 				fmt.Fprintf(&b, " (cwd: %s)", s.Cwd)
 			}
 			if action == "reload" && !s.Autostart {
@@ -331,9 +324,6 @@ func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg pod
 			if envStr := formatPodServiceEnv(s); envStr != "" {
 				fmt.Fprintf(&b, "\n    env: %s", envStr)
 			}
-		}
-		if len(targets) > shown {
-			fmt.Fprintf(&b, "\n  ... and %d more", len(targets)-shown)
 		}
 	}
 

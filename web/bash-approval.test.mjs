@@ -334,3 +334,22 @@ test("patternSubsumesAskRule detects allow patterns that disable the triggering 
   assert.match(warnHTML, /bash-approval-subsume-warn/);
   assert.match(warnHTML, /Confirm &amp; always allow/);
 });
+
+test("renderBashApprovalCardHTML never elides or truncates long bash or 16-service commands", () => {
+  const longCmd = "echo START && " + "echo seg_1234567890 && ".repeat(3000) + "echo TAIL_END_MARKER";
+  const html = renderBashApprovalCardHTML(
+    {
+      id: "apr-long",
+      tool: "bash",
+      command: longCmd,
+      cwd: "/workspace",
+      mode: "all",
+      can_always_allow: false,
+      wake_source: { human_started: true, sender: "alice" },
+    },
+    { botId: "b1", active: true, isOwner: true }
+  );
+  assert.ok(html.includes("echo START"));
+  assert.ok(html.includes("echo TAIL_END_MARKER"));
+  assert.ok(html.includes('<pre class="bash-approval-cmd"><code>'));
+});
