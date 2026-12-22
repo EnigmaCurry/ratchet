@@ -135,6 +135,7 @@ body.sidebar-collapsed .header {
 .header-tight-1 .header-schedules-label,
 .header-tight-1 .pane-label,
 .header-tight-1 .add-tile-label,
+.header-tight-1 .arrange-label,
 .header-tight-1 .user-email-btn .badge.role-admin { display: none; }
 .header-tight-2 .header-error-btn,
 .header-tight-2 .header-schedules-btn { display: none; }
@@ -4693,6 +4694,64 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 }
 .add-tile-btn:hover,
 .add-tile-btn.is-open { color: var(--text); background: var(--bg-3); }
+
+/* "Arrange" split button (top bar): re-layouts open tiles using the
+   workspace's selected algorithm, with a dropdown to pick one. */
+.arrange-split {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  min-height: 26px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-0);
+  overflow: hidden;
+}
+.arrange-btn,
+.arrange-caret-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.arrange-btn {
+  gap: 3px;
+  padding: 0 8px;
+}
+.arrange-caret-btn {
+  padding: 0 7px;
+  border-left: 1px solid var(--border-strong);
+}
+.arrange-btn:hover,
+.arrange-btn:focus-visible,
+.arrange-caret-btn:hover,
+.arrange-caret-btn:focus-visible,
+.arrange-caret-btn.is-open {
+  color: var(--text);
+  background: var(--bg-3);
+  outline: none;
+}
+.arrange-split:focus-within {
+  border-color: var(--accent);
+}
+.arrange-menu-item.is-selected {
+  color: var(--text);
+  font-weight: 600;
+}
+.arrange-menu-item.is-selected .arrange-menu-check {
+  color: var(--accent);
+}
+@media (pointer: coarse) {
+  .arrange-split { min-height: 30px; }
+  .arrange-caret-btn { padding: 0 10px; }
+}
 
 .ws-header {
   flex: 0 0 auto;

@@ -1523,3 +1523,288 @@ test("toolTilePlacement takes a no-op drop only as its first choice", () => {
     }
   }
 });
+
+// ---- One-shot tile arrangement algorithms -----------------------------------
+
+function checkTreeInvariants(node, expectedLeaves) {
+  const splitIds = new Set();
+  const seen = [];
+  const walk = (n) => {
+    assert.ok(n && typeof n === "object");
+    if (n.type === "leaf") {
+      seen.push(n);
+      return;
+    }
+    assert.equal(n.type, "split");
+    assert.ok(n.dir === "horizontal" || n.dir === "vertical", `bad dir: ${n.dir}`);
+    assert.ok(n.ratio >= T.CHAT_TILE_RATIO_MIN && n.ratio <= T.CHAT_TILE_RATIO_MAX, `ratio out of clamp: ${n.ratio}`);
+    assert.ok(typeof n.id === "string" && n.id.length > 0 && !splitIds.has(n.id), `duplicate/empty split id: ${n.id}`);
+    splitIds.add(n.id);
+    assert.ok(n.a && n.b, "no single-child split");
+    walk(n.a);
+    walk(n.b);
+  };
+  walk(node);
+  assert.equal(seen.length, expectedLeaves.length, "same leaf count");
+  assert.deepEqual(new Set(seen.map((l) => l.id)), new Set(expectedLeaves.map((l) => l.id)), "same leaf ids, each once");
+  for (const exp of expectedLeaves) {
+    const got = seen.find((l) => l.id === exp.id);
+    assert.equal(got, exp, `leaf ${exp.id} preserved with identity and all fields`);
+  }
+}
+
+function unitRects(node, x = 0, y = 0, w = 1, h = 1, out = new Map()) {
+  if (!node) return out;
+  if (node.type === "leaf") {
+    out.set(node.id, { x, y, w, h });
+    return out;
+  }
+  const r = node.ratio;
+  if (node.dir === "vertical") {
+    unitRects(node.a, x, y, w, h * r, out);
+    unitRects(node.b, x, y + h * r, w, h * (1 - r), out);
+  } else {
+    unitRects(node.a, x, y, w * r, h, out);
+    unitRects(node.b, x + w * r, y, w * (1 - r), h, out);
+  }
+  return out;
+}
+
+test("TILE_ARRANGE_ALGORITHMS registry order and normalization", () => {
+  assert.deepEqual(
+    T.TILE_ARRANGE_ALGORITHMS.map((a) => [a.id, a.label]),
+    [
+      ["grid", "Grid"],
+      ["columns", "Columns"],
+      ["rows", "Rows"],
+      ["main-stack", "Main + stack"],
+    ]
+  );
+  assert.equal(T.DEFAULT_TILE_ARRANGE_ALGO, "grid");
+  for (const algo of T.TILE_ARRANGE_ALGORITHMS) {
+    assert.equal(T.normalizeTileArrangeAlgo(algo.id), algo.id);
+    assert.deepEqual(T.tileArrangeAlgoInfo(algo.id), algo);
+  }
+  for (const bad of [undefined, null, "", "spiral", "GRID", 42, {}]) {
+    assert.equal(T.normalizeTileArrangeAlgo(bad), "grid");
+    assert.equal(T.tileArrangeAlgoInfo(bad).id, "grid");
+  }
+});
+
+test("arrangeTileTree handles 0 and 1 tile trees", () => {
+  assert.equal(T.arrangeTileTree(null, "grid"), null);
+  assert.equal(T.arrangeTileTree(undefined, "columns"), null);
+  const single = leaf("c1", "bot-a", { podId: "pod-1" });
+  for (const id of ["grid", "columns", "rows", "main-stack", "unknown"]) {
+    assert.equal(T.arrangeTileTree(single, id, { width: 1200, height: 800, focusedTileId: "c1" }), single);
+  }
+});
+
+test("arrangeTileTree columns and rows produce equal shares and preserve visual order", () => {
+  // Visual 2x2 built column-first: left col (a, c), right col (b, d).
+  // Visual order (top-to-bottom, left-to-right) is [a, b, c, d].
+  const a = leaf("a", "bot-a", { podId: "p1" });
+  const b = { type: "leaf", id: "b", kind: "files", podId: "p1", file: { podId: "p1", path: "/workspace/README.md" } };
+  const c = { type: "leaf", id: "c", kind: "terminal", podId: "p1" };
+  const d = { type: "leaf", id: "d", kind: "webview", podId: "p1", view: "site" };
+  const root = split("s1", "horizontal", 0.5, split("s2", "vertical", 0.5, a, c), split("s3", "vertical", 0.5, b, d));
+
+  for (const algo of ["columns", "rows"]) {
+    const out = T.arrangeTileTree(root, algo);
+    checkTreeInvariants(out, [a, b, c, d]);
+    assert.deepEqual(T.collectTileLeaves(out).map((l) => l.id), ["a", "b", "c", "d"]);
+    const rects = unitRects(out);
+    for (const id of ["a", "b", "c", "d"]) {
+      const r = rects.get(id);
+      if (algo === "columns") {
+        near(r.w, 0.25, "equal column share");
+        near(r.h, 1, "full height");
+      } else {
+        near(r.w, 1, "full width");
+        near(r.h, 0.25, "equal row share");
+      }
+    }
+  }
+
+  // 3, 5, and 9 tiles: exact 1/n shares and all ratios within [0.15, 0.85].
+  for (const count of [2, 3, 5, 9]) {
+    const leaves = Array.from({ length: count }, (_, i) => leaf(`l${i}`, `bot-${i}`));
+    let t = leaves[0];
+    for (let i = 1; i < leaves.length; i++) t = split(`s${i}`, "horizontal", 0.5, t, leaves[i]);
+    for (const algo of ["columns", "rows"]) {
+      const out = T.arrangeTileTree(t, algo);
+      checkTreeInvariants(out, leaves);
+      const rects = unitRects(out);
+      for (let i = 0; i < count; i++) {
+        const r = rects.get(`l${i}`);
+        near(algo === "columns" ? r.w : r.h, 1 / count, `${algo} n=${count} tile ${i}`);
+      }
+    }
+  }
+});
+
+test("arrangeTileTree grid sizes rows and columns to the grid box and falls back cleanly", () => {
+  const mkTree = (n) => {
+    const leaves = Array.from({ length: n }, (_, i) => (i === n - 1 ? term(`t${i}`, "p1") : leaf(`c${i}`, `bot-${i}`, { podId: "p1" })));
+    let r = leaves[0];
+    for (let i = 1; i < leaves.length; i++) r = split(`s${i}`, "horizontal", 0.5, r, leaves[i]);
+    return { root: r, leaves };
+  };
+
+  // 2 tiles: landscape -> 2 columns; portrait -> 2 rows.
+  const two = mkTree(2);
+  const twoWide = T.arrangeTileTree(two.root, "grid", { width: 1200, height: 800 });
+  checkTreeInvariants(twoWide, two.leaves);
+  assert.equal(twoWide.dir, "horizontal");
+  const twoTall = T.arrangeTileTree(two.root, "grid", { width: 600, height: 1200 });
+  checkTreeInvariants(twoTall, two.leaves);
+  assert.equal(twoTall.dir, "vertical");
+
+  // 3 tiles at 1200x800 -> 2x2 (top row 2, bottom row 1).
+  const three = mkTree(3);
+  const threeGrid = T.arrangeTileTree(three.root, "grid", { width: 1200, height: 800 });
+  checkTreeInvariants(threeGrid, three.leaves);
+  assert.equal(threeGrid.dir, "vertical");
+  assert.equal(threeGrid.a.dir, "horizontal");
+  assert.equal(threeGrid.b.type, "leaf");
+  // Ultra-wide 3 tiles -> 3 columns in 1 row.
+  const threeUltra = T.arrangeTileTree(three.root, "grid", { width: 1920, height: 500 });
+  checkTreeInvariants(threeUltra, three.leaves);
+  assert.equal(threeUltra.dir, "horizontal");
+
+  // 5 tiles at 1312x848 -> 2 rows of 3 and 2.
+  const five = mkTree(5);
+  const fiveGrid = T.arrangeTileTree(five.root, "grid", { width: 1312, height: 848 });
+  checkTreeInvariants(fiveGrid, five.leaves);
+  assert.equal(fiveGrid.dir, "vertical");
+  assert.equal(T.collectTileLeaves(fiveGrid.a).length, 3);
+  assert.equal(T.collectTileLeaves(fiveGrid.b).length, 2);
+
+  // 7 tiles with no box dimensions -> fallback ceil(sqrt(7)) = 3 cols -> balanced 3 rows [3, 2, 2].
+  const seven = mkTree(7);
+  const sevenGrid = T.arrangeTileTree(seven.root, "unknown-algo");
+  checkTreeInvariants(sevenGrid, seven.leaves);
+  assert.equal(sevenGrid.dir, "vertical");
+  const rects7 = unitRects(sevenGrid);
+  for (const l of seven.leaves) near(rects7.get(l.id).h, 1 / 3, "each row is 1/3 height");
+});
+
+test("arrangeTileTree main-stack puts focused chat on the left half and stacks the rest on the right", () => {
+  const c1 = leaf("c1", "bot-a", { podId: "p1" });
+  const c2 = leaf("c2", "bot-b", { podId: "p1" });
+  const t1 = term("t1", "p1");
+  const f1 = { type: "leaf", id: "f1", kind: "files", podId: "p1", file: { podId: "p1", path: "/workspace/x.txt" } };
+  const root = split("s1", "horizontal", 0.5, split("s2", "vertical", 0.5, c1, t1), split("s3", "vertical", 0.5, c2, f1));
+
+  // Focused chat c2 -> c2 on left half, [c1, t1, f1] stacked equally on right.
+  const out = T.arrangeTileTree(root, "main-stack", { focusedTileId: "c2" });
+  checkTreeInvariants(out, [c1, c2, t1, f1]);
+  assert.equal(out.dir, "horizontal");
+  near(out.ratio, 0.5);
+  assert.equal(out.a, c2);
+  assert.deepEqual(T.collectTileLeaves(out.b).map((l) => l.id), ["c1", "t1", "f1"]);
+  const rects = unitRects(out);
+  near(rects.get("c2").w, 0.5);
+  near(rects.get("c2").h, 1);
+  for (const id of ["c1", "t1", "f1"]) {
+    near(rects.get(id).x, 0.5);
+    near(rects.get(id).w, 0.5);
+    near(rects.get(id).h, 1 / 3);
+  }
+
+  // Tool tile id as focusedTileId is not a chat leaf -> falls back to first tile in visual order (c1).
+  const toolFocus = T.arrangeTileTree(root, "main-stack", { focusedTileId: "t1" });
+  checkTreeInvariants(toolFocus, [c1, c2, t1, f1]);
+  assert.equal(toolFocus.a, c1);
+  assert.deepEqual(T.collectTileLeaves(toolFocus.b).map((l) => l.id), ["c2", "t1", "f1"]);
+
+  // No focused chat tile (tool-only workspace) -> first tile in visual order is main.
+  const toolsOnly = split("st", "horizontal", 0.5, t1, f1);
+  const outTools = T.arrangeTileTree(toolsOnly, "main-stack", { focusedTileId: "" });
+  checkTreeInvariants(outTools, [t1, f1]);
+  assert.equal(outTools.dir, "horizontal");
+  assert.equal(outTools.a, t1);
+  assert.equal(outTools.b, f1);
+});
+
+test("arrangeTileTree grid stays wide for mixed chat+tool workspaces whenever any column count fits wide", () => {
+  const files = (id) => ({ type: "leaf", id, kind: "files", podId: "p1" });
+  const buildFrom = (leaves) => {
+    let r = leaves[0];
+    for (let i = 1; i < leaves.length; i++) r = split(`s${i}`, "horizontal", 0.5, r, leaves[i]);
+    return r;
+  };
+  // Repro 1: 1440x900 with sidebar open -> #main = 1152x762 (vh=814); 5 tiles (2 chats + 3 tools).
+  // 3x2 would give ~377px columns (< 380 chat floor) and tuck; Grid must pick 2x3 and stay wide.
+  const fiveMixed = [leaf("c1", "bot-1", { podId: "p1" }), leaf("c2", "bot-2", { podId: "p1" }), files("f1"), term("t1", "p1"), files("f2")];
+  const grid5 = T.arrangeTileTree(buildFrom(fiveMixed), "grid", { width: 1152, height: 762 });
+  checkTreeInvariants(grid5, fiveMixed);
+  assert.equal(T.tileLayoutMode(grid5, 1440, true, 762 + T.TILE_GRID_CHROME_PX), "wide", "5 mixed tiles at 1152x762 stay wide");
+
+  // Repro 2: 6 tiles (2 chats + 4 tools) at 1152x762 and 1152x848 -> 2x3 stays wide.
+  const sixMixed = [...fiveMixed, term("t2", "p1")];
+  for (const gh of [762, 848]) {
+    const grid6 = T.arrangeTileTree(buildFrom(sixMixed), "grid", { width: 1152, height: gh });
+    checkTreeInvariants(grid6, sixMixed);
+    assert.equal(T.tileLayoutMode(grid6, 1440, true, gh + T.TILE_GRID_CHROME_PX), "wide", `6 mixed tiles at 1152x${gh} stay wide`);
+  }
+
+  // Sweep across desktop viewports and 2..8 mixed chat+tool counts: whenever ANY
+  // balanced grid column count stays wide, arrangeTileTree("grid") must stay wide.
+  const balanced = (nodes, dir) => {
+    if (nodes.length === 1) return nodes[0];
+    const half = Math.ceil(nodes.length / 2);
+    return split(`b-${nodes.length}-${dir}`, dir, T.clampTileRatio(half / nodes.length), balanced(nodes.slice(0, half), dir), balanced(nodes.slice(half), dir));
+  };
+  const manualGrid = (leaves, cols) => {
+    const rowCount = Math.ceil(leaves.length / cols);
+    const base = Math.floor(leaves.length / rowCount);
+    const extra = leaves.length % rowCount;
+    const rows = [];
+    let off = 0;
+    for (let r = 0; r < rowCount; r++) {
+      const cnt = base + (r < extra ? 1 : 0);
+      rows.push(balanced(leaves.slice(off, off + cnt), "horizontal"));
+      off += cnt;
+    }
+    return balanced(rows, "vertical");
+  };
+  const viewports = [
+    [960, 700, true],
+    [1024, 768, true],
+    [1280, 720, true],
+    [1366, 768, true],
+    [1440, 900, true],
+    [1440, 900, false],
+    [1600, 900, true],
+    [1920, 1080, true],
+  ];
+  for (const [vw, vh, sidebarOpen] of viewports) {
+    const shell = T.workspaceShellPx(vw, sidebarOpen);
+    const gridH = T.workspaceGridHeightPx(vh);
+    for (let total = 2; total <= 8; total++) {
+      for (const chats of [1, 2, Math.min(3, total - 1)]) {
+        if (chats >= total) continue;
+        const leaves = [];
+        for (let i = 0; i < total; i++) {
+          leaves.push(i < chats ? leaf(`c${i}`, `bot-${i}`, { podId: "p1" }) : i % 2 === 0 ? files(`f${i}`) : term(`t${i}`, "p1"));
+        }
+        let anyWide = false;
+        for (let cols = 1; cols <= total; cols++) {
+          if (T.tileLayoutMode(manualGrid(leaves, cols), vw, sidebarOpen, vh) === "wide") {
+            anyWide = true;
+            break;
+          }
+        }
+        if (!anyWide) continue;
+        const out = T.arrangeTileTree(buildFrom(leaves), "grid", { width: shell, height: gridH });
+        checkTreeInvariants(out, leaves);
+        assert.equal(
+          T.tileLayoutMode(out, vw, sidebarOpen, vh),
+          "wide",
+          `Grid tucked ${chats} chats + ${total - chats} tools at ${vw}x${vh} sidebar=${sidebarOpen} despite a wide grid existing`
+        );
+      }
+    }
+  }
+});

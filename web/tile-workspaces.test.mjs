@@ -344,3 +344,49 @@ test("findTileWorkspaceForBot and removeBotFromOtherTileWorkspaces keep conversa
   assert.equal(W.findTileWorkspaceForBot(moved, "bot-b").workspace.id, "w2");
   assert.equal(W.removeBotFromOtherTileWorkspaces(moved, "bot-b", "w2"), moved, "already unique: unchanged");
 });
+
+test("per-workspace arrangeAlgo persists, defaults to grid, and follows rename/move/close", () => {
+  // Legacy workspaces without arrangeAlgo load unchanged and default to grid.
+  const legacy = { v: 1, workspaces: [{ id: "ws1", name: "Main", tileRoot: leaf("a", "bot-a"), focusedTileId: "a" }], closed: [] };
+  const cleaned = W.sanitizeTileWorkspaces(legacy);
+  assert.equal(W.workspaceArrangeAlgo(cleaned.workspaces[0]), "grid");
+  assert.equal("arrangeAlgo" in cleaned.workspaces[0], false);
+
+  // Each workspace stores its own algorithm; invalid/default values normalize cleanly.
+  let doc = W.addTileWorkspace(cleaned, "w2", "Second");
+  doc = W.putTileWorkspaceTree(doc, { id: "ws1", tileRoot: leaf("a", "bot-a"), focusedTileId: "a", arrangeAlgo: "columns" });
+  doc = W.putTileWorkspaceTree(doc, { id: "w2", tileRoot: leaf("b", "bot-b"), focusedTileId: "b", arrangeAlgo: "main-stack" });
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(doc, "ws1")), "columns");
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(doc, "w2")), "main-stack");
+  // Document stays at version 1 (no Webviews) and survives JSON round-trip.
+  assert.equal(W.tileWorkspacesVersionFor(doc), W.TILE_WORKSPACES_VERSION);
+  const reloaded = W.sanitizeTileWorkspaces(JSON.parse(JSON.stringify(W.tileWorkspacesForStorage(doc))));
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(reloaded, "ws1")), "columns");
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(reloaded, "w2")), "main-stack");
+
+  // Rename, move, and tree updates without arrangeAlgo keep the stored preference.
+  let next = W.renameTileWorkspace(reloaded, "ws1", "Renamed");
+  next = W.moveTileWorkspace(next, "w2", 0);
+  next = W.putTileWorkspaceTree(next, { id: "ws1", tileRoot: split("s", "horizontal", 0.5, leaf("a", "bot-a"), leaf("c", "bot-c")), focusedTileId: "a" });
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(next, "ws1")), "columns");
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(next, "w2")), "main-stack");
+
+  // Setting back to default "grid" clears the stored field.
+  next = W.putTileWorkspaceTree(next, { id: "ws1", tileRoot: leaf("a", "bot-a"), focusedTileId: "a", arrangeAlgo: "grid" });
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(next, "ws1")), "grid");
+  assert.equal("arrangeAlgo" in W.findTileWorkspace(next, "ws1"), false);
+
+  // Closing a workspace drops its preference; a new workspace defaults to grid.
+  const closed = W.closeTileWorkspace(next, "w2");
+  assert.equal(W.findTileWorkspace(closed.doc, "w2"), null);
+  const withW3 = W.addTileWorkspace(closed.doc, "w3", "Third");
+  assert.equal(W.workspaceArrangeAlgo(W.findTileWorkspace(withW3, "w3")), "grid");
+
+  // Corrupt stored arrangeAlgo falls back to grid.
+  const corrupt = W.sanitizeTileWorkspaces({
+    v: 1,
+    workspaces: [{ id: "ws1", name: "A", tileRoot: null, arrangeAlgo: "bogus" }],
+  });
+  assert.equal(W.workspaceArrangeAlgo(corrupt.workspaces[0]), "grid");
+  assert.equal("arrangeAlgo" in corrupt.workspaces[0], false);
+});

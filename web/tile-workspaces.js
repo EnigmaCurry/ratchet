@@ -9,7 +9,7 @@
 //
 // Stored document (app.js keeps it in localStorage under its own key):
 //   { v: 1 | 2,
-//     workspaces: [{ id, name, tileRoot, focusedTileId }],   // in tab order
+//     workspaces: [{ id, name, tileRoot, focusedTileId, arrangeAlgo? }], // in tab order
 //     closed: [id, ...] }                                      // newest last
 // `closed` lists the ids of recently closed workspaces (bounded), for a tab
 // whose own close has not stuck yet. What keeps a closed workspace closed is
@@ -18,7 +18,7 @@
 // app.js): a workspace that was stored once and is gone was closed, however
 // long ago, and no tab brings it back.
 
-import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves, findTileLeafByBotId, removeTileLeafById } from "./tiles.js";
+import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves, findTileLeafByBotId, removeTileLeafById, DEFAULT_TILE_ARRANGE_ALGO, normalizeTileArrangeAlgo } from "./tiles.js";
 
 export const TILE_WORKSPACES_VERSION = 1;
 // The version a document is stored as while any of its trees has a Webview
@@ -90,6 +90,21 @@ export function seedTileWorkspaces(tileRoot, focusedTileId = "") {
   };
 }
 
+export function workspaceArrangeAlgo(ws) {
+  return normalizeTileArrangeAlgo(ws && ws.arrangeAlgo);
+}
+
+function withArrangeAlgo(ws, algo) {
+  const clean = normalizeTileArrangeAlgo(algo);
+  if (clean === DEFAULT_TILE_ARRANGE_ALGO) {
+    if (!("arrangeAlgo" in ws)) return ws;
+    const copy = { ...ws };
+    delete copy.arrangeAlgo;
+    return copy;
+  }
+  return { ...ws, arrangeAlgo: clean };
+}
+
 // The stored document cleaned (version 1 or 2; the result says version 1, as
 // every document in memory does), or null when it is not one (another version, no
 // usable workspace). Each tree is cleaned as /tiles.js cleans a stored tree:
@@ -108,7 +123,7 @@ export function sanitizeTileWorkspaces(raw) {
     const tileRoot = sanitizeTileTreeFromJSON(w.tileRoot, seenNodeIds, new Set());
     const name = cleanTileWorkspaceName(w.name) || `Workspace ${workspaces.length + 1}`;
     const want = typeof w.focusedTileId === "string" ? w.focusedTileId : "";
-    workspaces.push({ id: w.id, name, tileRoot, focusedTileId: focusedChatIdIn(tileRoot, want) });
+    workspaces.push(withArrangeAlgo({ id: w.id, name, tileRoot, focusedTileId: focusedChatIdIn(tileRoot, want) }, w.arrangeAlgo));
   }
   if (!workspaces.length) return null;
   const closed = [];
@@ -138,12 +153,13 @@ export function putTileWorkspaceTree(doc, ws, mayAdd = true) {
   const at = doc.workspaces.findIndex((w) => w.id === ws.id);
   if (at >= 0) {
     const next = doc.workspaces.slice();
-    next[at] = { ...next[at], tileRoot, focusedTileId };
+    const updated = { ...next[at], tileRoot, focusedTileId };
+    next[at] = "arrangeAlgo" in ws ? withArrangeAlgo(updated, ws.arrangeAlgo) : updated;
     return withWorkspaces(doc, next);
   }
   if (!mayAdd || doc.closed.includes(ws.id) || doc.workspaces.length >= MAX_TILE_WORKSPACES) return doc;
   const name = cleanTileWorkspaceName(ws.name) || nextTileWorkspaceName(doc);
-  return withWorkspaces(doc, [...doc.workspaces, { id: ws.id, name, tileRoot, focusedTileId }]);
+  return withWorkspaces(doc, [...doc.workspaces, withArrangeAlgo({ id: ws.id, name, tileRoot, focusedTileId }, ws.arrangeAlgo)]);
 }
 
 // The stored document with what only this tab knows: the workspaces it added

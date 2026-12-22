@@ -281,6 +281,148 @@ function webviewLeafGrid(podId, names, cols) {
   return balancedSplit(rows, "vertical");
 }
 
+// ---- One-shot tile arrangement algorithms -----------------------------------
+
+export const DEFAULT_TILE_ARRANGE_ALGO = "grid";
+
+export const TILE_ARRANGE_ALGORITHMS = Object.freeze([
+  Object.freeze({ id: "grid", label: "Grid" }),
+  Object.freeze({ id: "columns", label: "Columns" }),
+  Object.freeze({ id: "rows", label: "Rows" }),
+  Object.freeze({ id: "main-stack", label: "Main + stack" }),
+]);
+
+export function normalizeTileArrangeAlgo(algoId) {
+  if (typeof algoId !== "string") return DEFAULT_TILE_ARRANGE_ALGO;
+  const hit = TILE_ARRANGE_ALGORITHMS.find((a) => a.id === algoId);
+  return hit ? hit.id : DEFAULT_TILE_ARRANGE_ALGO;
+}
+
+export function tileArrangeAlgoInfo(algoId) {
+  const id = normalizeTileArrangeAlgo(algoId);
+  return TILE_ARRANGE_ALGORITHMS.find((a) => a.id === id) || TILE_ARRANGE_ALGORITHMS[0];
+}
+
+// Leaves of `root` in visual reading order (top-to-bottom, then left-to-right,
+// using unit-square split boxes; tree order breaks ties).
+function visualOrderTileLeaves(root) {
+  const items = [];
+  const walk = (n, x, y, w, h) => {
+    if (!n || typeof n !== "object") return;
+    if (n.type === "leaf") {
+      items.push({ leaf: n, y: Math.round(y * 1e6), x: Math.round(x * 1e6), idx: items.length });
+      return;
+    }
+    if (n.type !== "split") return;
+    const r = clampTileRatio(n.ratio);
+    if (n.dir === "vertical") {
+      walk(n.a, x, y, w, h * r);
+      walk(n.b, x, y + h * r, w, h * (1 - r));
+    } else {
+      walk(n.a, x, y, w * r, h);
+      walk(n.b, x + w * r, y, w * (1 - r), h);
+    }
+  };
+  walk(root, 0, 0, 1, 1);
+  items.sort((a, b) => a.y - b.y || a.x - b.x || a.idx - b.idx);
+  return items.map((it) => it.leaf);
+}
+
+function buildArrangeGrid(leaves, cols) {
+  const n = leaves.length;
+  const c = Math.max(1, Math.min(cols, n));
+  const rowCount = Math.ceil(n / c);
+  const base = Math.floor(n / rowCount);
+  const extra = n % rowCount;
+  const rows = [];
+  let offset = 0;
+  for (let r = 0; r < rowCount; r++) {
+    const count = base + (r < extra ? 1 : 0);
+    rows.push(balancedSplit(leaves.slice(offset, offset + count), "horizontal"));
+    offset += count;
+  }
+  return balancedSplit(rows, "vertical");
+}
+
+// Column count for Grid arrangement in a box `w` x `h` px: prefers column
+// counts whose resulting grid stays in `wide` layout mode
+// (tileTreeFitsWideInBox, the same predicate tileLayoutMode uses), choosing
+// the best 4:3 aspect score among those and falling back to the best aspect
+// score overall only when no column count fits `wide`.
+function chooseArrangeGridColumns(leaves, w, h) {
+  const n = leaves.length;
+  if (!(n > 1)) return 1;
+  if (!(w > 0 && h > 0)) return Math.ceil(Math.sqrt(n));
+  const savedSeq = tileNodeSeq;
+  try {
+    let bestCols = 1;
+    let bestScore = -Infinity;
+    let wideCols = 0;
+    let wideScore = -Infinity;
+    const seenRows = new Set();
+    for (let cols = 1; cols <= n; cols++) {
+      const rowCount = Math.ceil(n / cols);
+      if (seenRows.has(rowCount)) continue;
+      seenRows.add(rowCount);
+      const maxCols = Math.ceil(n / rowCount);
+      const tw = (w - (maxCols - 1) * TILE_RESIZER_PX) / maxCols;
+      const th = (h - (rowCount - 1) * TILE_RESIZER_PX) / rowCount;
+      const score = Math.min(tw / 320, th / 240);
+      if (score > bestScore + 1e-9) {
+        bestScore = score;
+        bestCols = maxCols;
+      }
+      const cand = buildArrangeGrid(leaves, maxCols);
+      if (tileTreeFitsWideInBox(cand, w, h, true) && score > wideScore + 1e-9) {
+        wideScore = score;
+        wideCols = maxCols;
+      }
+    }
+    return wideCols || bestCols;
+  } finally {
+    tileNodeSeq = savedSeq;
+  }
+}
+
+// Rebuilds `root` with every existing leaf kept exactly once (same objects,
+// ids and fields intact) according to `algoId`:
+//   - "grid": even rows and columns sized to `opts.width` x `opts.height`
+//     (preferring layouts that stay in `wide` mode by tileLayoutMode's floors,
+//     else ceil(sqrt(n)) without a box).
+//   - "columns": all tiles side by side in equal shares.
+//   - "rows": all tiles stacked in equal shares.
+//   - "main-stack": the focused chat tile (`opts.focusedTileId`) takes the
+//     left half (0.5); all other tiles stack equally in a column on the right.
+//     With no focused chat tile, the first tile in visual order is main.
+// Unknown `algoId` falls back to "grid". Trees with 0 or 1 tile return null /
+// that leaf unchanged.
+export function arrangeTileTree(root, algoId, opts = {}) {
+  if (!root || typeof root !== "object") return null;
+  const leaves = visualOrderTileLeaves(root);
+  if (leaves.length === 0) return null;
+  if (leaves.length === 1) return leaves[0];
+  const algo = normalizeTileArrangeAlgo(algoId);
+  if (algo === "columns") return balancedSplit(leaves, "horizontal");
+  if (algo === "rows") return balancedSplit(leaves, "vertical");
+  if (algo === "main-stack") {
+    const fid = opts && typeof opts.focusedTileId === "string" ? opts.focusedTileId : "";
+    const main = (fid && leaves.find((l) => l.id === fid && isChatTileLeaf(l))) || leaves[0];
+    const rest = leaves.filter((l) => l !== main);
+    return {
+      type: "split",
+      id: nextTileNodeId("split"),
+      dir: "horizontal",
+      ratio: clampTileRatio(0.5),
+      a: main,
+      b: balancedSplit(rest, "vertical"),
+    };
+  }
+  const w = opts && Number(opts.width) > 0 ? Number(opts.width) : 0;
+  const h = opts && Number(opts.height) > 0 ? Number(opts.height) : 0;
+  const cols = chooseArrangeGridColumns(leaves, w, h);
+  return buildArrangeGrid(leaves, cols);
+}
+
 // "Restore views": adds a Webview tile for every name of `viewNames` that has
 // none for `podId` (missingViewNames), as one group beside `anchorTileId` (on
 // `zone` "right" or "bottom"). `box` ({ width, height } px), the anchor's size
@@ -944,18 +1086,24 @@ export function toolTilesSqueezeChats(root, width) {
 // the bounds could give every tool its floor without taking a chat under its
 // limit) tucks them.
 // Without a height (an older caller), only widths decide.
+// True when `root` fits wide inside a grid box `width` x `height` (no tool
+// tile squeezed under MIN_TOOL_TILE_PX x MIN_TOOL_TILE_HEIGHT_PX and no chat
+// squeezed under MIN_CHAT_TILE_BESIDE_TOOLS_PX by tools).
+function tileTreeFitsWideInBox(root, width, height, checkHeight = true) {
+  const leaves = collectTileLeaves(root);
+  if (!leaves.some(isToolTileLeaf)) return true;
+  const tooShort = checkHeight && minTileTreeHeightPx(root, height) > height + TILE_FIT_EPS_PX;
+  if (!leaves.some(isChatTileLeaf)) return !tooShort && !toolTilesTooNarrow(root, width);
+  return !toolTilesSqueezeChats(root, width) && !toolTilesTooNarrow(root, width) && !tooShort;
+}
+
 export function tileLayoutMode(root, viewportWidth, leftSidebarOpen, viewportHeight) {
   const vw = Math.max(0, Number(viewportWidth) || 0);
   const shell = workspaceShellPx(vw, leftSidebarOpen);
   if (vw <= MIN_CHAT_TILING_VIEWPORT_PX || shell < MIN_CHAT_TILING_SHELL_PX) return "narrow";
-  const leaves = collectTileLeaves(root);
-  if (!leaves.some(isToolTileLeaf)) return "wide";
   const vh = Number(viewportHeight);
-  const gridH = workspaceGridHeightPx(vh);
-  const tooShort = Number.isFinite(vh) && vh > 0 && minTileTreeHeightPx(root, gridH) > gridH + TILE_FIT_EPS_PX;
-  if (!leaves.some(isChatTileLeaf)) return tooShort || toolTilesTooNarrow(root, shell) ? "tucked" : "wide";
-  if (toolTilesSqueezeChats(root, shell) || toolTilesTooNarrow(root, shell) || tooShort) return "tucked";
-  return "wide";
+  const hasHeight = Number.isFinite(vh) && vh > 0;
+  return tileTreeFitsWideInBox(root, shell, hasHeight ? workspaceGridHeightPx(vh) : 0, hasHeight) ? "wide" : "tucked";
 }
 
 export function findTileLeafById(node, tileId) {

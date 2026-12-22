@@ -44,6 +44,11 @@ import {
   TILE_GRID_CHROME_PX,
   filesTilePreviewPath,
   nextFilesTilePreview,
+  DEFAULT_TILE_ARRANGE_ALGO,
+  TILE_ARRANGE_ALGORITHMS,
+  normalizeTileArrangeAlgo,
+  tileArrangeAlgoInfo,
+  arrangeTileTree,
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
@@ -69,6 +74,7 @@ import {
   removeBotFromOtherTileWorkspaces,
   neighborTileId,
   tileShortcutOf,
+  workspaceArrangeAlgo,
 } from "/tile-workspaces.js";
 import { normalizePodServices, configuredViewNames, applyPodServicesEvent, webviewPage, viewTitle, describeService, planPodServicesFromList, ownerNeedsFullServices, shaderViewStepView } from "/podservices.js";
 import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
@@ -268,6 +274,7 @@ const state = {
   tileRoot: null, // recursive binary split tree (contract in /tiles.js): chat Leaf {type:"leaf",id,botId,podId?} | tool Leaf {type:"leaf",id,kind,podId,follow?} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
   focusedTileId: "", // chat leaf id inside tileRoot currently holding focus (drives selectedBotId, Avatar TV, Workspace, hash)
   focusedToolTileId: "", // tool leaf (e.g. a terminal tile) holding keyboard focus; never changes the selected bot
+  arrangeAlgo: DEFAULT_TILE_ARRANGE_ALGO, // active workspace's selected Arrange algorithm (persisted per workspace)
   tileMode: "wide", // the grid's layout mode (tileLayoutMode in /tiles.js): "wide" | "tucked" | "narrow"
   tileCollapsed: false, // tileMode !== "wide": the header's tile switcher shows; tiles out of sight keep their state in tileRoot
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
@@ -590,6 +597,7 @@ function liveTileWorkspace() {
     name: known ? known.name : "",
     tileRoot: state.tileRoot || null,
     focusedTileId: state.focusedTileId || "",
+    arrangeAlgo: normalizeTileArrangeAlgo(state.arrangeAlgo),
   };
 }
 
@@ -665,6 +673,7 @@ function loadTileWorkspaceTree(ws) {
   const focusLeaf = leaves.find((l) => l.id === (ws && ws.focusedTileId)) || leaves[0] || null;
   state.tileRoot = root;
   state.focusedTileId = focusLeaf ? focusLeaf.id : "";
+  state.arrangeAlgo = workspaceArrangeAlgo(ws);
   if (focusLeaf && focusLeaf.botId) {
     state.selectedBotId = focusLeaf.botId;
     state.selectedLockedPodId = null;
@@ -1663,6 +1672,7 @@ function switchTileWorkspace(id) {
   for (const leaf of collectChatTileLeaves(state.tileRoot)) if (leaf.botId) captureComposerDraft(leaf.botId);
   if (state.narrowTileId) showNarrowChat({ skipRender: true });
   closePaneMenu();
+  if (typeof closeContextMenu === "function") closeContextMenu();
   persistTileLayout();
   // The tree as saved, perhaps by another tab since this one last read it.
   const doc = baseTileWorkspaces();
@@ -1675,6 +1685,7 @@ function switchTileWorkspace(id) {
   state.narrowTileId = "";
   state.tileRoot = null;
   state.focusedTileId = "";
+  state.arrangeAlgo = DEFAULT_TILE_ARRANGE_ALGO;
   state.selectedBotId = null;
   state.selectedLockedPodId = null;
   loadTileWorkspaceTree(findTileWorkspace(doc, id));
@@ -2096,6 +2107,85 @@ function runTileShortcut(action) {
   }
   const id = neighborTileId(tiledRootNode(), focusedTool || state.focusedTileId, dir);
   if (id) focusTile(id);
+}
+
+// ---- "Arrange": split button to re-layout open tiles ------------------------
+function currentArrangeAlgo() {
+  return normalizeTileArrangeAlgo(state.arrangeAlgo);
+}
+
+function currentTileGridBox() {
+  const mainEl = typeof $ === "function" ? $("#main") : null;
+  const rect = mainEl && typeof mainEl.getBoundingClientRect === "function" ? mainEl.getBoundingClientRect() : null;
+  if (rect && rect.width > 0 && rect.height > 0) {
+    return { width: rect.width, height: rect.height };
+  }
+  const vw =
+    typeof window !== "undefined"
+      ? window.innerWidth || (typeof document !== "undefined" && document.documentElement && document.documentElement.clientWidth) || 0
+      : 0;
+  const width = typeof workspaceShellPx === "function" && typeof sidebarCollapsed === "function" ? workspaceShellPx(vw, !sidebarCollapsed()) : 0;
+  const height = typeof tileGridHeightPx === "function" ? tileGridHeightPx() : 0;
+  return { width, height };
+}
+
+function isArrangeControlVisible() {
+  const isNarrow = state.tileMode ? state.tileMode === "narrow" : Boolean(state.tileCollapsed);
+  if (isNarrow) return false;
+  return collectTileLeaves(state.tileRoot).length >= 2;
+}
+
+function renderArrangeControl() {
+  if (!isArrangeControlVisible()) return "";
+  const info = tileArrangeAlgoInfo(currentArrangeAlgo());
+  const mainTip = `Arrange tiles (${info.label})`;
+  const menuTip = `Choose tile arrangement (current: ${info.label})`;
+  return `<div class="arrange-split" role="group" aria-label="Arrange tiles"><button type="button" class="arrange-btn" data-action="arrange-tiles" data-algo="${escAttr(info.id)}" title="${escAttr(mainTip)}" aria-label="${escAttr(mainTip)}"><span class="arrange-icon" aria-hidden="true">⊞</span><span class="arrange-label"> Arrange</span></button><button type="button" class="arrange-caret-btn" data-action="open-arrange-menu" aria-haspopup="menu" aria-expanded="false" title="${escAttr(menuTip)}" aria-label="${escAttr(menuTip)}"><span aria-hidden="true">▾</span></button></div>`;
+}
+
+function arrangeMenuItemsHTML(selectedId = currentArrangeAlgo()) {
+  const current = normalizeTileArrangeAlgo(selectedId);
+  return TILE_ARRANGE_ALGORITHMS.map((algo) => {
+    const active = algo.id === current;
+    return `<button type="button" class="context-menu-item arrange-menu-item${active ? " is-selected" : ""}" role="menuitemradio" aria-checked="${active ? "true" : "false"}" data-action="select-arrange-algo" data-algo="${escAttr(algo.id)}"><span class="mi-icon arrange-menu-check" aria-hidden="true">${active ? "✓" : ""}</span><span>${esc(algo.label)}</span></button>`;
+  }).join("");
+}
+
+function openArrangeMenu(trigger) {
+  if (!trigger || !isArrangeControlVisible()) return;
+  if (typeof closePaneMenu === "function") closePaneMenu();
+  if (typeof closeUserMenu === "function") closeUserMenu();
+  openContextMenu(trigger, arrangeMenuItemsHTML(currentArrangeAlgo()));
+  if (contextMenu && contextMenu.el && typeof contextMenu.el.querySelector === "function") {
+    const checked = contextMenu.el.querySelector(".arrange-menu-item.is-selected");
+    if (checked && typeof checked.focus === "function") checked.focus({ preventScroll: true });
+  }
+}
+
+function applyArrangeAlgo(algoId, opts = {}) {
+  const algo = normalizeTileArrangeAlgo(algoId);
+  state.arrangeAlgo = algo;
+  if (collectTileLeaves(state.tileRoot).length < 2) {
+    persistTileLayout();
+    renderHeader();
+    return false;
+  }
+  if (typeof captureAllVisibleComposerDrafts === "function") captureAllVisibleComposerDrafts();
+  const box = currentTileGridBox();
+  const nextRoot = arrangeTileTree(state.tileRoot, algo, {
+    width: box.width,
+    height: box.height,
+    focusedTileId: state.focusedTileId || "",
+  });
+  if (nextRoot) state.tileRoot = nextRoot;
+  if (state.narrowTileId && typeof showNarrowChat === "function") showNarrowChat({ skipRender: true });
+  persistTileLayout();
+  renderMain({ scroll: "keep" });
+  if (opts.restoreFocusSelector && typeof $ === "function") {
+    const btn = $(opts.restoreFocusSelector);
+    if (btn && typeof btn.focus === "function") btn.focus({ preventScroll: true });
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3113,7 +3203,11 @@ function renderHeader() {
     : pod
       ? renderAddTileButton(pod)
       : "";
-  const threadActionsHtml = tileControl ? `<div class="header-thread-actions">${tileControl}</div>` : "";
+  const arrangeControl = typeof renderArrangeControl === "function" ? renderArrangeControl() : "";
+  if (!arrangeControl && typeof contextMenu !== "undefined" && contextMenu && contextMenu.triggerKey === "header:open-arrange-menu" && typeof closeContextMenu === "function") {
+    closeContextMenu();
+  }
+  const threadActionsHtml = arrangeControl || tileControl ? `<div class="header-thread-actions">${arrangeControl}${tileControl}</div>` : "";
   const errorBadgeHtml =
     errCount > 0
       ? `
@@ -4103,7 +4197,8 @@ function contextMenuTriggerKey(el) {
   if (!el || !el.dataset) return "";
   const action = el.dataset.action || "";
   const id = el.dataset.botId || el.dataset.taskId || "";
-  if (!action || !id) return "";
+  if (!action) return "";
+  if (!id && action !== "open-arrange-menu") return "";
   const zone =
     typeof el.closest === "function"
       ? (el.closest("#sidebar, .sidebar") && "sidebar") ||
@@ -4111,7 +4206,7 @@ function contextMenuTriggerKey(el) {
         (el.closest("#header, .header") && "header") ||
         ""
       : "";
-  return `${zone}:${action}:${id}`;
+  return id ? `${zone}:${action}:${id}` : `${zone}:${action}`;
 }
 
 function closeContextMenu() {
@@ -34079,7 +34174,7 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
   if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
   if (!e.target.closest(".pane-dropdown-wrap")) closePaneMenu();
-  if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu']")) closeContextMenu();
+  if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu'], [data-action='open-arrange-menu']")) closeContextMenu();
   // Markdown heading permalinks, in-document `#section` TOC links, and
   // `/workspace/...` links all stay inside the app without clobbering `#/bot/<id>`.
   const anchor = e.target.closest("a[href]");
@@ -34363,6 +34458,16 @@ document.addEventListener("click", (e) => {
     case "add-tool-tile":
       closePaneMenu();
       addToolTileForPod(el.dataset.kind, el.dataset.podId);
+      break;
+    case "arrange-tiles":
+      applyArrangeAlgo(currentArrangeAlgo(), { restoreFocusSelector: e.detail === 0 ? ".arrange-btn" : "" });
+      break;
+    case "open-arrange-menu":
+      openArrangeMenu(el);
+      break;
+    case "select-arrange-algo":
+      closeContextMenu();
+      applyArrangeAlgo(el.dataset.algo, { restoreFocusSelector: e.detail === 0 ? ".arrange-caret-btn" : "" });
       break;
     case "webview-reload":
       reloadWebviewTile(el.dataset.tileId);
@@ -35716,6 +35821,23 @@ function closePreviewBookmarksForEscape(pv) {
 document.addEventListener("keydown", tileShortcutKeydown);
 
 document.addEventListener("keydown", (e) => {
+  if (
+    e.key === "ArrowDown" &&
+    !e.altKey &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.shiftKey &&
+    !contextMenu &&
+    e.target &&
+    typeof e.target.closest === "function"
+  ) {
+    const arrangeCaret = e.target.closest('[data-action="open-arrange-menu"]');
+    if (arrangeCaret) {
+      e.preventDefault();
+      openArrangeMenu(arrangeCaret);
+      return;
+    }
+  }
   const mod = e.ctrlKey || e.metaKey;
   if (mod && !e.shiftKey && (e.key === "b" || e.key === "B")) {
     e.preventDefault();
