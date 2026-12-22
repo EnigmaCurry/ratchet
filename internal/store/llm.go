@@ -872,7 +872,8 @@ func (s *SQLiteStore) ListLLMGrantsByGrantor(ctx context.Context, grantorUserID 
 			item.ModelDisplayName = item.WireModelID
 		}
 		item.GranteeDisabled = disabledInt != 0
-		item.Dormant = grantorDormant || mEnabled == 0 || eEnabled == 0
+		item.Enabled = mEnabled != 0 && eEnabled != 0
+		item.Dormant = grantorDormant || !item.Enabled
 		item.CreatedAt = fromNanos(createdAt)
 		out = append(out, item)
 	}

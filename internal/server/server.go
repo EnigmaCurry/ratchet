@@ -109,6 +109,7 @@ type Server struct {
 	pushRateLimit    *ipRateLimiter
 	sshRateLimit     *ipRateLimiter
 	authRateLimit    *ipRateLimiter
+	authBurstLimit   *ipRateLimiter
 	loginDecoyOnce   sync.Once
 	loginDecoyKey    []byte
 	webhookRateLimit       *ipRateLimiter
@@ -147,6 +148,7 @@ func New(deps Deps) *Server {
 		pushRateLimit:    newIPRateLimiter(5, 15*time.Minute),
 		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
 		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
+		authBurstLimit:   newIPRateLimiter(300, 5*time.Minute),
 		webhookRateLimit:       newIPRateLimiter(120, time.Minute),
 		llmProbeRateLimit:      newIPRateLimiter(20, time.Minute),
 		llmProbeInFlightByUser: map[string]int{},

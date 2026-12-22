@@ -174,6 +174,7 @@ type AdminGrantorGrantInfo struct {
 	GranteeUsername    string    `json:"grantee_username"`
 	GranteeDisplayName string    `json:"grantee_display_name"`
 	GranteeDisabled    bool      `json:"grantee_disabled"`
+	Enabled            bool      `json:"enabled"`
 	Dormant            bool      `json:"dormant"`
 	CreatedAt          time.Time `json:"created_at"`
 }

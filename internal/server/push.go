@@ -21,36 +21,48 @@ import (
 )
 
 // ipRateLimiter is a simple sliding-window per-key rate limiter (used to bound
-// unauthenticated pairing attempts per client IP).
+// unauthenticated pairing and auth attempts per client IP).
+type rateLimitEntry struct {
+	at time.Time
+	id uint64
+}
+
 type ipRateLimiter struct {
 	mu      sync.Mutex
-	windows map[string][]time.Time
+	nextID  uint64
+	windows map[string][]rateLimitEntry
 	limit   int
 	window  time.Duration
 }
 
 func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
-	return &ipRateLimiter{windows: map[string][]time.Time{}, limit: limit, window: window}
+	return &ipRateLimiter{windows: map[string][]rateLimitEntry{}, limit: limit, window: window}
+}
+
+func (l *ipRateLimiter) pruneLocked(key string, now time.Time) []rateLimitEntry {
+	cutoff := now.Add(-l.window)
+	var kept []rateLimitEntry
+	for _, e := range l.windows[key] {
+		if e.at.After(cutoff) {
+			kept = append(kept, e)
+		}
+	}
+	return kept
 }
 
 func (l *ipRateLimiter) allowed(key string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cutoff := now.Add(-l.window)
-	var kept []time.Time
-	for _, t := range l.windows[key] {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
+	kept := l.pruneLocked(key, now)
 	l.windows[key] = kept
 	return len(kept) < l.limit
 }
 
 func (l *ipRateLimiter) record(key string) {
 	l.mu.Lock()
-	l.windows[key] = append(l.windows[key], time.Now())
+	l.nextID++
+	l.windows[key] = append(l.windows[key], rateLimitEntry{at: time.Now(), id: l.nextID})
 	l.mu.Unlock()
 }
 
@@ -58,22 +70,42 @@ func (l *ipRateLimiter) record(key string) {
 // if so, records the current request under the same lock to prevent TOCTOU
 // concurrency races.
 func (l *ipRateLimiter) allowAndRecord(key string) bool {
+	ok, _ := l.acquire(key)
+	return ok
+}
+
+// acquire atomically checks whether key is below the window limit and reserves
+// one slot under the same lock, returning (allowed, refund). Calling refund()
+// releases that exact reserved slot (idempotent) so successful auth steps do
+// not consume the failure budget while failed/abandoned attempts stay counted
+// and concurrent bursts cannot race past the limit.
+func (l *ipRateLimiter) acquire(key string) (bool, func()) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cutoff := now.Add(-l.window)
-	var kept []time.Time
-	for _, t := range l.windows[key] {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
+	kept := l.pruneLocked(key, now)
 	if len(kept) >= l.limit {
 		l.windows[key] = kept
-		return false
+		return false, nil
 	}
-	l.windows[key] = append(kept, now)
-	return true
+	l.nextID++
+	entryID := l.nextID
+	l.windows[key] = append(kept, rateLimitEntry{at: now, id: entryID})
+	var once sync.Once
+	refund := func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			entries := l.windows[key]
+			for i := len(entries) - 1; i >= 0; i-- {
+				if entries[i].id == entryID {
+					l.windows[key] = append(entries[:i], entries[i+1:]...)
+					return
+				}
+			}
+		})
+	}
+	return true, refund
 }
 
 // clientIP derives the remote client IP from reverse-proxy headers, falling

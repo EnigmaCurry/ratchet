@@ -27913,17 +27913,40 @@ function updateAdminEditUserShareWarn(form, u) {
   const granteeCount = Number(u.shared_llm_grantee_count) || 0;
   const nextRole = String(form.querySelector('[name="role"]')?.value || "user").trim();
   const nextDisabled = Boolean(form.querySelector('[name="disabled"]')?.checked);
+  const nextActiveAdmin = nextRole === "admin" && !nextDisabled;
   const demoting = wasActiveAdmin && nextRole !== "admin";
   const disabling = wasActiveAdmin && nextDisabled;
-  if (!wasActiveAdmin || granteeCount <= 0 || (!demoting && !disabling)) {
-    warnEl.style.display = "none";
-    warnEl.innerHTML = "";
+  if (wasActiveAdmin && granteeCount > 0 && (demoting || disabling)) {
+    const verb = demoting && disabling ? "Demoting and disabling" : demoting ? "Demoting" : "Disabling";
+    const usersLabel = granteeCount === 1 ? "1 user" : `${granteeCount} users`;
+    warnEl.innerHTML = `<strong>Shared model warning:</strong> ${verb} this admin will immediately suspend shared model access for <strong>${esc(usersLabel)}</strong>. Their bots using those models will fail closed until they pick another model or this user is an active admin again.`;
+    warnEl.style.display = "";
     return;
   }
-  const verb = demoting && disabling ? "Demoting and disabling" : demoting ? "Demoting" : "Disabling";
-  const usersLabel = granteeCount === 1 ? "1 user" : `${granteeCount} users`;
-  warnEl.innerHTML = `<strong>Shared model warning:</strong> ${verb} this admin will immediately suspend shared model access for <strong>${esc(usersLabel)}</strong>. Their bots using those models will fail closed until they pick another model or this user is an active admin again.`;
-  warnEl.style.display = "";
+  if (!wasActiveAdmin && nextActiveAdmin) {
+    const promoting = u.role !== "admin" && nextRole === "admin";
+    const reenabling = Boolean(u.disabled) && !nextDisabled;
+    const verb = promoting && reenabling ? "Promoting and re-enabling" : promoting ? "Promoting" : "Re-enabling";
+    if (Array.isArray(u._adminGrants)) {
+      const reviving = u._adminGrants.filter((g) => g.enabled !== false && !g.grantee_disabled);
+      const modelCount = new Set(reviving.map((g) => g.llm_model_id)).size;
+      const userCount = new Set(reviving.map((g) => g.grantee_user_id)).size;
+      if (modelCount > 0 && userCount > 0) {
+        const modelsLabel = modelCount === 1 ? "1 shared model" : `${modelCount} shared models`;
+        const usersLabel = userCount === 1 ? "1 user" : `${userCount} users`;
+        warnEl.innerHTML = `<strong>Dormant grants warning:</strong> ${verb} this user means <strong>${esc(modelsLabel)} will become active again for ${esc(usersLabel)}</strong>. Revoke any unwanted dormant grants below before saving.`;
+        warnEl.style.display = "";
+        return;
+      }
+    } else if (granteeCount > 0) {
+      const usersLabel = granteeCount === 1 ? "1 user" : `${granteeCount} users`;
+      warnEl.innerHTML = `<strong>Dormant grants warning:</strong> ${verb} this user will reactivate dormant shared models for <strong>${esc(usersLabel)}</strong>. Revoke any unwanted grants below before saving.`;
+      warnEl.style.display = "";
+      return;
+    }
+  }
+  warnEl.style.display = "none";
+  warnEl.innerHTML = "";
 }
 
 async function loadAdminEditUserGrants(u) {
@@ -27935,6 +27958,7 @@ async function loadAdminEditUserGrants(u) {
     const curForm = $("#admin-edit-user-form");
     if (!curHost || !curForm || curForm.dataset.userId !== u.id) return;
     const grants = Array.isArray(res && res.grants) ? res.grants : [];
+    u._adminGrants = grants;
     const activeGrantees = new Set(grants.filter((g) => !g.grantee_disabled).map((g) => g.grantee_user_id));
     u.shared_llm_grantee_count = activeGrantees.size;
     updateAdminEditUserShareWarn(curForm, u);

@@ -159,12 +159,30 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	ui.LoginHandler().ServeHTTP(w, r)
 }
 
+// acquireAuthRateLimit atomically enforces both a generous total-request burst
+// ceiling (300/5m, allowing shared-NAT logins while bounding unauthenticated
+// flood traffic) and a strict failed-attempt budget (20/5m). Callers invoke the
+// returned markSuccess() before writing HTTP 200 so successful steps refund
+// their failure-budget slot and legitimate users are never locked out.
+func (s *Server) acquireAuthRateLimit(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	ip := s.clientIP(r)
+	if !s.authBurstLimit.allowAndRecord(ip) {
+		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+		return nil, false
+	}
+	ok, refund := s.authRateLimit.acquire(ip)
+	if !ok {
+		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+		return nil, false
+	}
+	return refund, true
+}
+
 // handleAuthInviteInspect validates an unconsumed invite/bootstrap/enroll token
 // without consuming it so /login can render the appropriate onboarding view.
 func (s *Server) handleAuthInviteInspect(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.authRateLimit.allowAndRecord(ip) {
-		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+	markSuccess, ok := s.acquireAuthRateLimit(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
@@ -230,6 +248,7 @@ func (s *Server) handleAuthInviteInspect(w http.ResponseWriter, r *http.Request)
 			resp["default_vision_model_name"] = vname
 		}
 	}
+	markSuccess()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -243,9 +262,8 @@ type authBootstrapBeginRequest struct {
 }
 
 func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.authRateLimit.allowAndRecord(ip) {
-		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+	markSuccess, ok := s.acquireAuthRateLimit(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -389,6 +407,7 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		expiresAt:        time.Now().UTC().Add(3 * time.Minute),
 	}
 	s.fidoMu.Unlock()
+	markSuccess()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": chalID,
 		"user":         username,
@@ -412,9 +431,8 @@ type authBootstrapFinishRequest struct {
 }
 
 func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.authRateLimit.allowAndRecord(ip) {
-		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+	markSuccess, ok := s.acquireAuthRateLimit(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -612,6 +630,7 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
+	markSuccess()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -699,9 +718,8 @@ type authLoginBeginRequest struct {
 }
 
 func (s *Server) handleAuthLoginBegin(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.authRateLimit.allowAndRecord(ip) {
-		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+	markSuccess, ok := s.acquireAuthRateLimit(w, r)
+	if !ok {
 		return
 	}
 	var req authLoginBeginRequest
@@ -741,6 +759,7 @@ func (s *Server) handleAuthLoginBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chalID := s.issueFidoChallenge("login", "", chalB64, rpID, "required", "")
+	markSuccess()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": chalID,
 		"public_key":   opts,
@@ -757,9 +776,8 @@ type authLoginFinishRequest struct {
 }
 
 func (s *Server) handleAuthLoginFinish(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.authRateLimit.allowAndRecord(ip) {
-		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+	markSuccess, ok := s.acquireAuthRateLimit(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -813,6 +831,7 @@ func (s *Server) handleAuthLoginFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	markSuccess()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": stored.User})
 }
 

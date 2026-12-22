@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -456,22 +457,92 @@ func TestStage3Sec_S2_QueuedSFQRequestsFailClosed(t *testing.T) {
 }
 
 // TestStage3Sec_H1_AuthRateLimitEnforcesLimit verifies Hardening H1:
-// s.authRateLimit records attempts via allowAndRecord so the 21st request from
-// the same IP within the 5-minute window is rejected with 429 Too Many Requests.
+//  1. 30 successful FIDO2 logins from one IP within 5 minutes all succeed
+//     (successful auth steps refund their failure-budget slot).
+//  2. 21 failed attempts from one IP are throttled (21st returns 429).
+//  3. Interleaving successful logins with failed attempts never consumes the
+//     failure budget or locks out the IP sooner than failures alone would.
 func TestStage3Sec_H1_AuthRateLimitEnforcesLimit(t *testing.T) {
-	srv, _, _, _ := newStage3FidoLLMServer(t)
 	csrfHdrs := map[string]string{"Origin": fidoOrigin}
 
-	for i := 1; i <= 20; i++ {
-		rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "nonexistent"}, csrfHdrs, nil)
-		if rr.Code != http.StatusUnauthorized {
-			t.Fatalf("attempt %d = %d, want 401", i, rr.Code)
+	doSuccessLogin := func(t *testing.T, srv *server.Server, key *fidoKey, signCount uint32) {
+		t.Helper()
+		bRec := doFidoJSON(t, srv, http.MethodPost, "/api/auth/login/begin", nil, csrfHdrs, nil)
+		if bRec.Code != http.StatusOK {
+			t.Fatalf("login/begin (n=%d) = %d %s, want 200", signCount, bRec.Code, bRec.Body.String())
+		}
+		var loginBegin struct {
+			ChallengeID string         `json:"challenge_id"`
+			PublicKey   map[string]any `json:"public_key"`
+		}
+		decodeJSONBody(t, bRec, &loginBegin)
+		loginChal, _ := loginBegin.PublicKey["challenge"].(string)
+		cdGet, authData, sig := key.buildAssertion(t, loginChal, signCount)
+		fRec := doFidoJSON(t, srv, http.MethodPost, "/api/auth/login/finish", map[string]any{
+			"challenge_id":       loginBegin.ChallengeID,
+			"credential_id":      base64.RawURLEncoding.EncodeToString(key.credID),
+			"client_data_json":   cdGet,
+			"authenticator_data": authData,
+			"signature":          sig,
+		}, csrfHdrs, nil)
+		if fRec.Code != http.StatusOK {
+			t.Fatalf("login/finish (n=%d) = %d %s, want 200", signCount, fRec.Code, fRec.Body.String())
 		}
 	}
-	rr21 := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "nonexistent"}, csrfHdrs, nil)
-	if rr21.Code != http.StatusTooManyRequests {
-		t.Fatalf("attempt 21 = %d %s, want 429 Too Many Requests", rr21.Code, rr21.Body.String())
-	}
+
+	// Subtest 1: 30 successful logins from one IP all succeed.
+	t.Run("30_successful_logins_succeed", func(t *testing.T) {
+		srv, st, _, _ := newStage3FidoLLMServer(t)
+		key := newFidoKey(t)
+		bootstrapAdmin(t, srv, st, "h1ok", key)
+		for i := uint32(1); i <= 30; i++ {
+			doSuccessLogin(t, srv, key, i)
+		}
+	})
+
+	// Subtest 2: 21 failed attempts from one IP -> 21st returns 429.
+	t.Run("21_failed_attempts_limited", func(t *testing.T) {
+		srv, _, _, _ := newStage3FidoLLMServer(t)
+		for i := 1; i <= 20; i++ {
+			rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "nonexistent"}, csrfHdrs, nil)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("failed attempt %d = %d, want 401", i, rr.Code)
+			}
+		}
+		rr21 := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "nonexistent"}, csrfHdrs, nil)
+		if rr21.Code != http.StatusTooManyRequests {
+			t.Fatalf("failed attempt 21 = %d %s, want 429 Too Many Requests", rr21.Code, rr21.Body.String())
+		}
+	})
+
+	// Subtest 3: Mixed traffic — 15 failures + 30 successful logins + 5 failures
+	// all execute cleanly (successes do not eat the 20-failure budget), then the
+	// 21st failure returns 429.
+	t.Run("mixed_successes_do_not_shorten_failure_budget", func(t *testing.T) {
+		srv, st, _, _ := newStage3FidoLLMServer(t)
+		key := newFidoKey(t)
+		bootstrapAdmin(t, srv, st, "h1mix", key)
+
+		for i := 1; i <= 15; i++ {
+			rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "bad"}, csrfHdrs, nil)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("initial failure %d = %d, want 401", i, rr.Code)
+			}
+		}
+		for i := uint32(1); i <= 30; i++ {
+			doSuccessLogin(t, srv, key, i)
+		}
+		for i := 16; i <= 20; i++ {
+			rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "bad"}, csrfHdrs, nil)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("post-success failure %d = %d, want 401 (successes must not consume failure budget)", i, rr.Code)
+			}
+		}
+		rr21 := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": "bad"}, csrfHdrs, nil)
+		if rr21.Code != http.StatusTooManyRequests {
+			t.Fatalf("failure 21 = %d %s, want 429", rr21.Code, rr21.Body.String())
+		}
+	})
 }
 
 // TestStage3Sec_H2_FidoChallengeBindsTokenHash verifies Hardening H2:
