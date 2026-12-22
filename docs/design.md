@@ -1538,13 +1538,13 @@ Run Ratchet directly on any Linux host with Docker (or experimental rootless Pod
 - `ratchet --env-file ... doctor` (verifies config, data dir, TLS readiness, FIDO2 keys, container runtime, FUSE, and configured LLM endpoints/models)
 - `ratchet service systemd [--user] --env-file ...` (prints a hardened systemd unit)
 - `ratchet --env-file ... auth bootstrap|sessions|revoke-all`
-- `ratchet --env-file ... llm list|add-endpoint|add-model|set-default|test` (headless LLM endpoint/model management; API keys read only from `--api-key-file` or `--api-key-stdin`)
+- `ratchet --env-file ... llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke` (headless LLM endpoint/model management; API keys read only from `--api-key-file` or `--api-key-stdin`)
 
 ### `d.rymcg.tech`-Style `Justfile` Compose Workflow
 Ratchet also ships a `Justfile` Compose workflow (automatically loading `.env` via `set dotenv-load := true`):
 - **`just config`** (`scripts/config.sh`): Interactive `.env` wizard (defaulting to the active `docker context`, probing the target Docker daemon for `traefik`, `bifrost`, `TRAEFIK_ROOT_DOMAIN`, and `searxng`, and preserving prior values/secrets on re-run) configuring `RATCHET_DOCKER_CONTEXT`, `RATCHET_TRAEFIK_HOST`, `RATCHET_TLS_MODE` (`acme-alpn` default), `RATCHET_ACME_EMAIL`, optional `RATCHET_LLM_NETWORK`, optional GPU `RATCHET_ENABLE_TRANSCRIBE` (`CohereLabs/cohere-transcribe-2.0`), `RATCHET_SEARXNG_URL`, and `RATCHET_INSTANCE_PROTECTION` (plus `just config-dist`, `just config-edit`, and `just config-render`).
-- **`just install`** (`scripts/deploy.sh`): Builds `ratchet-sandbox:latest`, the Control Plane image, and (when `RATCHET_ENABLE_TRANSCRIBE=true`) the GPU `transcribe` profile directly on the configured Docker context and brings up the stack behind host-network Traefik TCP TLS passthrough (`proxyProtocol.version=2`).
-- **Lifecycle Targets:** `just start`, `just stop`, `just restart`, `just status` / `just ps`, `just logs`, `just open`, `just uninstall` (removes containers while keeping `ratchet-data`, `ratchet-hf-cache`, and `ratchet-ws-*` volumes intact), `just reinstall`, and `just destroy` (confirmation-gated volume teardown, guarded by `RATCHET_INSTANCE_PROTECTION`).
+- **`just install`** (`scripts/deploy.sh`): Builds `ratchet-sandbox:latest`, the Control Plane image (`RATCHET_IMAGE`, default `ratchet:latest`), and (when `RATCHET_ENABLE_TRANSCRIBE=true`) the GPU `transcribe` profile directly on the configured Docker context and brings up the stack behind host-network Traefik TCP TLS passthrough (`proxyProtocol.version=2`; toggleable via `RATCHET_TRAEFIK_ENABLE`, with optional user-owned `deploy/docker-compose.override.yml` / `RATCHET_COMPOSE_OVERRIDE_FILE` layering).
+- **Lifecycle Targets:** `just start`, `just stop`, `just restart`, `just status` / `just ps`, `just logs`, `just open`, `just auth`, `just llm` (stdin-safe wrapper for `ratchet llm`), `just uninstall` (removes containers while keeping `ratchet-data`, `ratchet-hf-cache`, and `ratchet-ws-*` volumes intact), `just reinstall` (builds in place before recreating containers so live traffic stays up), and `just destroy` (confirmation-gated volume teardown, guarded by `RATCHET_INSTANCE_PROTECTION`).
 
 ### Rootless Podman Quadlet Workflow
 Ratchet also ships a rootless-Podman deployment (`RATCHET_RUNTIME=podman` in

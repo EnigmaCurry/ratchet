@@ -139,6 +139,20 @@ ratchet --env-file /etc/ratchet/ratchet.env llm revoke --model Qwen4-35B-A3B --f
 ratchet --env-file /etc/ratchet/ratchet.env auth invite --username alice --default-model Qwen4-35B-A3B
 ```
 
+In a **Docker Compose** deployment, run the same commands inside the running control-plane container via `just llm` (or `docker compose exec -T`, passing API keys only via stdin or a file readable inside the container — never as a CLI flag):
+
+```bash
+# Using the Just wrapper (pipes stdin cleanly into the container)
+just llm add-endpoint --name "Local Bifrost" --base-url http://bifrost:8080/v1 --api-key-stdin < /path/to/key
+just llm add-model --endpoint "Local Bifrost" --model-id Qwen4-35B-A3B --set-default
+just llm test
+just llm list
+
+# Or directly with Docker Compose (-T disables TTY allocation so stdin piping works)
+docker compose -f deploy/docker-compose.yml exec -T ratchet /usr/local/bin/ratchet llm \
+  add-endpoint --name "Local Bifrost" --base-url http://bifrost:8080/v1 --api-key-stdin < /path/to/key
+```
+
 **Sharing models & inviting users with a starter model:** Administrators can attach one of their own enabled models (and optionally a vision model) when creating an invite in **Users & Invites** or via `ratchet auth invite --default-model`, and can share or revoke any of their models with existing users from **Account → Models & Endpoints → Share** (or `ratchet llm grant` / `revoke`). Sharing works strictly by reference (`user_llm_grants`): the invitee/grantee can run bots on the shared model (including an admin's private/LAN endpoint) without ever seeing the endpoint URL, custom headers, or API key, and cannot edit, probe, or re-share it. If a referenced invite model/endpoint or the inviting admin is disabled or deleted before acceptance, registration still succeeds and the new user lands in normal onboarding. Revoking a grant takes effect immediately (including mid-turn before the next LLM request) and notifies affected tabs live via SSE.
 
 **Upgrading from earlier versions:** If legacy `RATCHET_LLM_*` environment
@@ -213,6 +227,15 @@ After first install, run `just bootstrap` to print a one-time enrollment URL
 (valid for 15 minutes) and open it to register your first login passkey. The
 URL is also in `just logs` from first boot.
 
+For parallel or non-Traefik Compose deployments on a shared host, `.env`
+supports `RATCHET_PROJECT_NAME`, `RATCHET_IMAGE`, `RATCHET_SANDBOX_IMAGE`,
+`RATCHET_TRANSCRIBE_IMAGE`, `RATCHET_TRAEFIK_ENABLE=false`, and a user-owned
+Compose override file at `deploy/docker-compose.override.yml` (or
+`RATCHET_COMPOSE_OVERRIDE_FILE`), which `scripts/deploy.sh` layers in
+automatically and never overwrites or deletes. `RATCHET_AUTH_MODE=dev` is
+refused for Docker Compose deployments (use `just run` or `just podman-dev` for
+local dev).
+
 ## Option C: Rootless Podman (Quadlet)
 
 On hosts that run Podman instead of Docker, picking **podman** as the runtime in
@@ -265,8 +288,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   supported under SELinux.
 - **Config** lives in `~/.config/ratchet/ratchet.env` (domain, TLS mode,
   auth, TTS/STT backends; LLM endpoints and models are stored per user account
-  in SQLite with keys sealed via `/data/auth/secrets.key`, and any pre-existing
-  legacy `RATCHET_LLM_*` entries are preserved on upgrade for one-time import).
+  in SQLite with keys sealed via `/data/auth/secrets.key`). Legacy
+  `RATCHET_LLM_*` entries removed from the repo `.env` are dropped from
+  `ratchet.env` on the next install, while pre-existing legacy entries that
+  exist *only* in `ratchet.env` are preserved across upgrades for one-time
+  import until edited out or cleared with `deploy/podman/install.sh install --force-env`.
   Container wiring — data dir, socket proxy, sandbox
   image, listen port — is fixed in the units and overrides the env file. Edit
   the env file, then `systemctl --user restart ratchet.service`.
@@ -286,7 +312,10 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   `ratchet-sandbox` (and the transcribe image when enabled) on every run, so
   `just sync-reinstall` picks up new code automatically; `just podman-build`
   rebuilds the two main images on their own, and `--no-build` skips rebuilds
-  when the images already exist.
+  when the images already exist. Custom `RATCHET_IMAGE`, `RATCHET_SANDBOX_IMAGE`,
+  `RATCHET_PHONON_IMAGE`, `RATCHET_SOCKET_PROXY_IMAGE`, and
+  `RATCHET_TRANSCRIBE_IMAGE` values in `.env` are written into the installed
+  Quadlet `.container` units.
 - **Optional sidecars**: `RATCHET_ENABLE_TTS=false` skips `ratchet-phonon`
   (removing a stale unit); `RATCHET_ENABLE_TRANSCRIBE=true` (or `cuda`/`gpu`)
   installs `ratchet-transcribe` with NVIDIA CDI (`nvidia.com/gpu=all`), and
@@ -295,7 +324,7 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   would be a broken URL).
 - **Lifecycle**: the generic `just start` / `stop` / `restart` / `status` /
   `logs` / `uninstall` / `reinstall` / `reset` / `destroy` / `open` /
-  `bootstrap` / `auth` / `acme-dns` / `vault-reset` recipes follow the runtime
+  `bootstrap` / `auth` / `llm` / `acme-dns` / `vault-reset` recipes follow the runtime
   chosen in `config` (dispatching to Podman here). `just podman-status` /
   `podman-logs` / `podman-stop` / `podman-uninstall` are Podman-only
   equivalents; `podman-uninstall` keeps the data and volumes.
@@ -322,12 +351,13 @@ self-signed TLS on `:8443`) is described in
 | `just status`, `just ps` | Show the stack's containers |
 | `just logs` | Follow the logs |
 | `just open` | Open the web UI |
-| `just reinstall` | Uninstall and install again, keeping all volumes |
+| `just reinstall` | Build updated images and recreate containers in place (keeping live traffic up during build and keeping all volumes) |
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
 | `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
 | `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
 | `just bootstrap` | Print a one-time passkey enrollment URL |
+| `just llm` | Run `ratchet llm` inside the control-plane container (stdin-safe for `--api-key-stdin`) |
 | `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
 
 `just reset` and `just destroy` remove only this instance's pod resources: those
@@ -354,14 +384,17 @@ containers only when Quadlet manages them.
 - **Speech-to-text:** set `RATCHET_ENABLE_TRANSCRIBE=true` to deploy the GPU
   `transcribe` sidecar, or point `RATCHET_STT_BASE_URL` at an existing one
   (`http(s)://` or `ssh://`), with `RATCHET_STT_API_KEY` or
-  `RATCHET_STT_API_KEY_FILE` if it requires bearer authentication. (Inheriting
-  legacy `RATCHET_LLM_API_KEY` on matching URLs is deprecated compatibility
-  only.)
+  `RATCHET_STT_API_KEY_FILE` (in Compose/Podman, a path readable inside the
+  container such as `/data/...` or bind-mounted via
+  `deploy/docker-compose.override.yml`) if it requires bearer authentication.
+  (Inheriting legacy `RATCHET_LLM_API_KEY` on matching URLs is deprecated
+  compatibility only.)
 - **Text-to-speech:** the lightweight CPU `phonon` sidecar is deployed by
   default (`RATCHET_ENABLE_TTS=true`); `RATCHET_TTS_BASE_URL` points at one
-  elsewhere, with `RATCHET_TTS_API_KEY` or `RATCHET_TTS_API_KEY_FILE` if it
-  requires bearer authentication. (Inheriting legacy `RATCHET_LLM_API_KEY` on
-  matching URLs is deprecated compatibility only.)
+  elsewhere, with `RATCHET_TTS_API_KEY` or `RATCHET_TTS_API_KEY_FILE` (a path
+  readable inside the container when containerized) if it requires bearer
+  authentication. (Inheriting legacy `RATCHET_LLM_API_KEY` on matching URLs is
+  deprecated compatibility only.)
 - **Web search:** set `RATCHET_SEARXNG_URL` (and
   `RATCHET_SEARXNG_AUTH_HEADER` if it is protected). Without it bots have
   `web_fetch` only.

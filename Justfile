@@ -40,7 +40,7 @@ install *args:
 uninstall *args:
     bash ./scripts/deploy.sh uninstall {{args}}
 
-# Remove and re-deploy containers on the Docker context (volumes left intact)
+# Build updated images and recreate containers in place on the Docker context (live traffic stays up during build; volumes left intact)
 reinstall *args:
     bash ./scripts/deploy.sh reinstall {{args}}
 
