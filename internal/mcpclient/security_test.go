@@ -392,3 +392,78 @@ func TestHTTPTransportRefusesAllRedirects(t *testing.T) {
 		t.Fatalf("same-origin redirect target was contacted %d time(s)", sameHits.Load())
 	}
 }
+
+func TestHTTP401StaticCredentialVsOAuthOnly(t *testing.T) {
+	// 1. Sent static Bearer token rejected with RFC 6750 invalid_token:
+	//    must NOT say OAuth-only; must report credential rejected and show redacted, nonce-framed body.
+	badTok := "expired-static-token-8888"
+	staticSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="api", error="invalid_token", error_description="expired static token"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprintf(w, `{"error":"invalid static API token","got":%q}`, r.Header.Get("Authorization"))
+	}))
+	defer staticSrv.Close()
+
+	redactor := NewRedactor()
+	tr, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "static", Transport: TransportHTTP, URL: staticSrv.URL},
+		Headers:        map[string]string{"Authorization": "Bearer " + badTok},
+	}, nil, redactor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(tr, redactor).Initialize(context.Background())
+	if err == nil || ExitCodeForError(err) != ExitTransport {
+		t.Fatalf("expected TransportError, got %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, OAuthUnsupportedMsg) {
+		t.Fatalf("static Bearer 401 misclassified as OAuth-only: %s", msg)
+	}
+	if !strings.Contains(msg, "credential rejected") || !strings.Contains(msg, "invalid static API token") {
+		t.Fatalf("expected credential rejected + body, got: %s", msg)
+	}
+	if strings.Contains(msg, badTok) {
+		t.Fatalf("token leaked in 401 error body: %s", msg)
+	}
+	if !strings.Contains(msg, "--- BEGIN EXTERNAL MCP ERROR (nonce: ") || !strings.Contains(msg, "--- END EXTERNAL MCP ERROR (nonce: ") {
+		t.Fatalf("401 server body should be nonce-framed: %s", msg)
+	}
+
+	// 2. Bearer challenge when NO Authorization was sent -> OAuth-only message.
+	noAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer noAuthSrv.Close()
+
+	tr2, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "noauth", Transport: TransportHTTP, URL: noAuthSrv.URL},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(tr2, NewRedactor()).Initialize(context.Background())
+	if err == nil || !strings.Contains(err.Error(), OAuthUnsupportedMsg) {
+		t.Fatalf("expected OAuth-only when Bearer challenged without Authorization, got: %v", err)
+	}
+
+	// 3. Explicit resource_metadata OAuth challenge even when Authorization was sent -> OAuth-only message.
+	oauthMetaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer oauthMetaSrv.Close()
+
+	tr3, err := NewHTTPTransport(ExpandedServer{
+		ResolvedServer: ResolvedServer{Name: "oauth", Transport: TransportHTTP, URL: oauthMetaSrv.URL},
+		Headers:        map[string]string{"Authorization": "Bearer some-token"},
+	}, nil, NewRedactor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(tr3, NewRedactor()).Initialize(context.Background())
+	if err == nil || !strings.Contains(err.Error(), OAuthUnsupportedMsg) {
+		t.Fatalf("expected OAuth-only when resource_metadata advertised, got: %v", err)
+	}
+}
