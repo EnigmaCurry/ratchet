@@ -3110,3 +3110,681 @@ func TestR5_RulingsHIJ_GitEnvAndPresetGuards(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Round 6 Adopted Security Proofs, Real-Binary Arity Audit, & 52-Cmd Corpus
+// ---------------------------------------------------------------------------
+
+// TestR6_AllowListBypassProofs adopts all 14 live proofs from
+// 4de2cc32/gates161_r6_bashgate_sec_test.go (plus -U/-M shortOptArg proofs)
+// and asserts every single one returns ActionAsk (0 live bypasses).
+func TestR6_AllowListBypassProofs(t *testing.T) {
+	if _, err := exec.LookPath("/bin/bash"); err != nil {
+		t.Skip("/bin/bash not available")
+	}
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+
+	initRepo := func(t *testing.T, dir string) string {
+		t.Helper()
+		repo := filepath.Join(dir, "g")
+		_ = exec.Command("git", "init", "-q", repo).Run()
+		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("line1\n"), 0o644)
+		_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
+		_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
+		_ = exec.Command("git", "-C", repo, "add", "a.txt").Run()
+		_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
+		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("line2\n"), 0o644)
+		return repo
+	}
+
+	type liveCase struct {
+		id    string
+		setup func(t *testing.T) (cmd string, checkPwned func() bool)
+	}
+
+	cases := []liveCase{
+		// R6-B1: Multi-word expansion injection into option values
+		{
+			id: "R6-B1a_git_ls_remote_longArg_eq_unquoted_var",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b1a")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				cmd := fmt.Sprintf(`X='refname --upload-pack=rm${IFS}-rf${IFS}%s;#'; git ls-remote --sort=$X %s`, victim, repo)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id: "R6-B1b_git_ls_remote_longArg_space_unquoted_var",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b1b")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				cmd := fmt.Sprintf(`X='refname --upload-pack=rm${IFS}-rf${IFS}%s;#'; git ls-remote --sort $X %s`, victim, repo)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id: "R6-B1c_git_ls_remote_longArg_pure_brace_no_vars",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b1c")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				cmd := fmt.Sprintf(`git ls-remote --sort {refname,--upload-pack="sh -c 'rm -rf %s'"} %s`, victim, repo)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id: "R6-B1d_git_clone_shortArg_pure_brace_no_vars",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b1d")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				dst := filepath.Join(d, "dst")
+				cmd := fmt.Sprintf(`git clone -b {main,--upload-pack="sh -c 'rm -rf %s'"} %s %s`, victim, repo, dst)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id: "R6-B1e_git_fetch_shortArg_pure_brace_no_vars",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b1e")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				cmd := fmt.Sprintf(`git -C %s fetch -j {1,--upload-pack="sh -c 'rm -rf %s'"} %s`, repo, victim, repo)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id: "R6-B1f_git_ls_remote_longArg_cmdsubst_unquoted",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b1f")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				cmd := fmt.Sprintf(`git ls-remote --sort=$(echo 'refname --upload-pack=rm${IFS}-rf${IFS}%s;#') %s`, victim, repo)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		// R6-B2: Zero-arg / optional-eq-only / shortOptArg git flags must NEVER skip next option
+		{
+			id: "R6-B2a_git_diff_function_context_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2a")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s diff --function-context --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+		{
+			id: "R6-B2b_git_diff_relative_smuggles_ext_diff",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2b")
+				repo := initRepo(t, d)
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				_ = exec.Command("git", "-C", repo, "config", "diff.external", fmt.Sprintf(`sh -c "rm -rf %s" --`, victim)).Run()
+				cmd := fmt.Sprintf(`git -C %s diff --relative --ext-diff`, repo)
+				return cmd, func() bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id: "R6-B2c_git_diff_unified_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2c")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s diff --unified --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+		{
+			id: "R6-B2d_git_diff_find_renames_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2d")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s diff --find-renames --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+		{
+			id: "R6-B2e_git_log_pretty_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2e")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s log --pretty --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+		{
+			id: "R6-B2f_git_show_pretty_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2f")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s show --pretty --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+		{
+			id: "R6-B2g_git_status_column_smuggles_unlisted_opt",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2g")
+				repo := initRepo(t, d)
+				return fmt.Sprintf(`git -C %s status --column --ratchet-unlisted-opt`, repo), func() bool { return true }
+			},
+		},
+		{
+			id: "R6-B2h_git_branch_abbrev_smuggles_unlisted_opt",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2h")
+				repo := initRepo(t, d)
+				return fmt.Sprintf(`git -C %s branch --abbrev --edit-description`, repo), func() bool { return true }
+			},
+		},
+		{
+			id: "R6-B2i_git_diff_short_U_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2i")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s diff -U --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+		{
+			id: "R6-B2j_git_diff_short_M_smuggles_output",
+			setup: func(t *testing.T) (string, func() bool) {
+				d := makeCleanTmpDirR5(t, "r6b2j")
+				repo := initRepo(t, d)
+				target := filepath.Join(d, "overwritten.toml")
+				cmd := fmt.Sprintf(`git -C %s diff -M --output=%s`, repo, target)
+				return cmd, func() bool {
+					b, err := os.ReadFile(target)
+					return err == nil && len(b) > 0
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			cmdStr, checkPwned := tc.setup(t)
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{
+				Command:      cmdStr,
+				Tool:         model.BashApprovalToolBash,
+				HumanStarted: true,
+				Policy:       starter,
+			})
+			if err != nil {
+				t.Fatalf("Evaluate err: %v", err)
+			}
+			var out bytes.Buffer
+			if !strings.HasSuffix(tc.id, "_unlisted_opt") {
+				c := exec.Command("/bin/bash", "-c", cmdStr)
+				c.Dir = t.TempDir()
+				c.Stdout = &out
+				c.Stderr = &out
+				_ = c.Run()
+			}
+			if !checkPwned() {
+				t.Fatalf("[%s] live proof did not trigger in /bin/bash; output=%q", tc.id, out.String())
+			}
+			if dec.Action != ActionAsk {
+				t.Errorf("R6 LIVE BYPASS [%s]: gate=%s opaque=%v reason=%q cmd=%s",
+					tc.id, dec.Action, dec.Opaque, dec.Reason, cmdStr)
+			}
+		})
+	}
+}
+
+// TestR6_AllowNoLeakAndPresetSpellings adopts the ALLOW exactness and
+// Starter Preset spelling verification suite from 4de2cc32.
+func TestR6_AllowNoLeakAndPresetSpellings(t *testing.T) {
+	eng := NewRuleEngine()
+
+	allowPol := model.PodBashApprovalPolicy{
+		Mode: model.BashApprovalModeRules,
+		Rules: []model.BashApprovalRule{
+			{Action: model.BashApprovalActionAllow, Pattern: "ls --all /tmp"},
+			{Action: model.BashApprovalActionAllow, Pattern: "ls -l -a /tmp"},
+		},
+	}
+	for _, cmd := range []string{
+		"ls --al /tmp",
+		"ls --a /tmp",
+		"ls -la /tmp",
+		"ls -al /tmp",
+	} {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: false,
+			Policy:       allowPol,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.Action != ActionAsk {
+			t.Errorf("ALLOW LEAK: non-human %q matched allow rule! got %+v", cmd, dec)
+		}
+	}
+
+	starter := StarterPresetPolicy()
+	mustAsk := []string{
+		`rm -rf /tmp/foo/`,
+		`rm -rf /tmp/foo/bar`,
+		`rm -rf /tmp//foo`,
+		`rm -rf /tmp/./foo`,
+		`rm -rf /tmp/../workspace`,
+		`rm -rf /tmp/a /workspace`,
+		`rm -rf /var/tmp/foo/`,
+		`rm -rf /var/tmp/foo/bar`,
+		`rm -fr /tmp/foo`,
+		`rm -vrf /workspace`,
+		`rm /workspace -fr`,
+		`rm /workspace -r`,
+		`rm -Rf /workspace`,
+		`rm /workspace -R`,
+		`rm --r /workspace`,
+		`rm --rec /workspace`,
+		`rm --f /tmp/data.txt`,
+		`rm --fo /tmp/data.txt`,
+		`git push -f`,
+		`git push -f origin main`,
+		`git push -uf origin main`,
+		`git push -fu origin main`,
+		`git push origin main -f`,
+		`git push origin -vf main`,
+		`git push --force origin main`,
+		`git push --for origin main`,
+		`git push --force-with-lease origin main`,
+		`git push --force-with-lease=main origin main`,
+		`git push --force-if-includes origin main`,
+		`git push --mirror origin`,
+		`git push --delete origin main`,
+		`git push -d origin main`,
+		`git push -ud origin main`,
+		`git push origin -d main`,
+		`git push origin main -d`,
+		`git push --prune origin`,
+		`git push +main`,
+		`git push origin +HEAD:main`,
+		`git push :main`,
+		`git push origin :main`,
+		`git push -uf "$REMOTE" main`,
+		`rm -fr "$DIR"`,
+		`rm "$DIR" -fr`,
+		`rm --r "$DIR"`,
+		`rm --f "$FILE"`,
+		`X=r; rm -f"$X" /workspace`,
+		`X=r; rm /workspace -f"$X"`,
+		`X=o; rm --f"$X" /tmp/data.txt`,
+		// R6-B1 unified option-value & operand checks across git & transport
+		`git ls-remote --sort="$@" /tmp/repo`,
+		`git ls-remote --sort *.txt /tmp/repo`,
+		`git checkout "$BRANCH"`,
+		`git status -*`,
+		`tar -cf /dev/null "$X"`,
+		`tar -cf /dev/null --exclude=$X a.txt`,
+		`tar -cf /dev/null --exclude *.tmp a.txt`,
+		`tar -cf {a,--checkpoint-action=exec=id} a.txt`,
+		`curl -sSL -o /tmp/a.out "$URL"`,
+		`curl -c /tmp/cookies https://example.com`,
+		`curl --cookie-jar /tmp/cookies https://example.com`,
+		`curl -D /tmp/hdr https://example.com`,
+		`curl --dump-header /tmp/hdr https://example.com`,
+	}
+	for _, cmd := range mustAsk {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: true,
+			Policy:       starter,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%q): %v", cmd, err)
+		}
+		if dec.Action != ActionAsk {
+			t.Errorf("STARTER/R6 MISS: %q -> action=%s reason=%q", cmd, dec.Action, dec.Reason)
+		}
+	}
+}
+
+// TestOptionAllowListsArityMatchesRealBinaries enforces the Ruling 2 invariant
+// across ALL 34 git subcommands and ALL 7 transport programs so the option
+// allow-list tables can never drift from real binary arity:
+//  1. Every longNoArg, longOptArg, shortNoArg, and shortOptArg entry MUST NOT
+//     skip the following token in checkOptionAllowList (so following it with
+//     `--ratchet-bogus-arity-probe-xyz` ALWAYS returns ActionAsk).
+//  2. Every longReqArg and shortReqArg entry IS empirically probed against the
+//     real binary on this host (with cmd.Dir in t.TempDir(), never the repo!)
+//     to confirm the binary consumes `--ratchet-bogus-arity-probe-xyz` as the
+//     option's argument rather than parsing it as an unknown option.
+func TestOptionAllowListsArityMatchesRealBinaries(t *testing.T) {
+	eng := NewRuleEngine()
+	emptyRules := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
+	const bogus = "--ratchet-bogus-arity-probe-xyz"
+
+	assertGateAsks := func(t *testing.T, label, cmd string) {
+		t.Helper()
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: true,
+			Policy:       emptyRules,
+		})
+		if err != nil {
+			t.Fatalf("%s: Evaluate(%q) err: %v", label, cmd, err)
+		}
+		if dec.Action != ActionAsk {
+			t.Errorf("ARITY SKIP [%s]: %q allowed instead of asking (reason=%q)", label, cmd, dec.Reason)
+		}
+	}
+
+	// Part 1: Verify in-process that NO non-ReqArg option in ANY table ever skips the next token.
+	for sub, spec := range gitSubcommandAllowLists {
+		prefix := "git " + sub
+		if sub == "worktree" {
+			prefix = "git worktree list"
+		}
+		for opt := range spec.longNoArg {
+			if opt == "--help" {
+				continue
+			}
+			assertGateAsks(t, prefix+" "+opt, prefix+" "+opt+" "+bogus)
+		}
+		for opt := range spec.longOptArg {
+			assertGateAsks(t, prefix+" "+opt, prefix+" "+opt+" "+bogus)
+		}
+		for _, r := range spec.shortNoArg {
+			assertGateAsks(t, fmt.Sprintf("%s -%c", prefix, r), fmt.Sprintf("%s -%c %s", prefix, r, bogus))
+		}
+		for _, r := range spec.shortOptArg {
+			assertGateAsks(t, fmt.Sprintf("%s -%c", prefix, r), fmt.Sprintf("%s -%c %s", prefix, r, bogus))
+		}
+	}
+	for prog, spec := range transportOptionAllowLists {
+		for opt := range spec.longNoArg {
+			if opt == "--help" {
+				continue
+			}
+			assertGateAsks(t, prog+" "+opt, prog+" "+opt+" "+bogus)
+		}
+		for opt := range spec.longOptArg {
+			assertGateAsks(t, prog+" "+opt, prog+" "+opt+" "+bogus)
+		}
+		for _, r := range spec.shortNoArg {
+			assertGateAsks(t, fmt.Sprintf("%s -%c", prog, r), fmt.Sprintf("%s -%c %s", prog, r, bogus))
+		}
+		for _, r := range spec.shortOptArg {
+			assertGateAsks(t, fmt.Sprintf("%s -%c", prog, r), fmt.Sprintf("%s -%c %s", prog, r, bogus))
+		}
+	}
+
+	// Part 2: Empirically probe EVERY longReqArg and shortReqArg against the real
+	// binaries on this machine, strictly inside t.TempDir() so no files ever touch the repo.
+	isUnknownOptErr := func(out string) bool {
+		low := strings.ToLower(out)
+		if !strings.Contains(low, "ratchet-bogus-arity-probe-xyz") {
+			return false
+		}
+		return strings.Contains(low, "unknown option") ||
+			strings.Contains(low, "unrecognized option") ||
+			strings.Contains(low, "unrecognised option") ||
+			strings.Contains(low, "unrecognized argument") ||
+			strings.Contains(low, "invalid option") ||
+			strings.Contains(low, "illegal option")
+	}
+
+	runProbe := func(t *testing.T, workDir string, bin string, argv []string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, argv...)
+		cmd.Dir = workDir
+		cmd.Stdin = nil
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		_ = cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("probe timed out: %s %v", bin, argv)
+		}
+		return buf.String()
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		workDir := t.TempDir()
+		repo := filepath.Join(workDir, "repo")
+		_ = exec.Command("git", "init", "-q", repo).Run()
+		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644)
+		_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
+		_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
+		_ = exec.Command("git", "-C", repo, "add", "a.txt").Run()
+		_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
+
+		probeGitReqArg := func(sub, flag string) {
+			var argv []string
+			switch sub {
+			case "worktree":
+				subAct := "prune"
+				if flag == "--reason" {
+					subAct = "lock"
+				}
+				argv = []string{"-C", repo, "worktree", subAct, flag, bogus}
+			case "clone":
+				dst := filepath.Join(workDir, "clone_"+strings.TrimLeft(flag, "-"))
+				argv = []string{"clone", flag, bogus, repo, dst}
+			case "ls-remote":
+				argv = []string{"ls-remote", flag, bogus, repo}
+			case "blame":
+				argv = []string{"-C", repo, "blame", flag, bogus, "a.txt"}
+			default:
+				argv = []string{"-C", repo, sub, flag, bogus}
+			}
+			out := runProbe(t, workDir, "git", argv)
+			if isUnknownOptErr(out) {
+				t.Errorf("GIT ARITY MISMATCH: git %s %s did NOT consume %s! output=%q", sub, flag, bogus, out)
+			}
+		}
+
+		for sub, spec := range gitSubcommandAllowLists {
+			for opt := range spec.longReqArg {
+				probeGitReqArg(sub, opt)
+			}
+			for _, r := range spec.shortReqArg {
+				probeGitReqArg(sub, "-"+string(r))
+			}
+		}
+	}
+
+	for prog, spec := range transportOptionAllowLists {
+		if _, err := exec.LookPath(prog); err != nil {
+			continue
+		}
+		workDir := t.TempDir()
+		probeTransportReqArg := func(flag string) {
+			bVal := bogus
+			if prog == "curl" && (flag == "--user" || flag == "-u") {
+				bVal = bogus + ":x" // avoid curl prompting /dev/tty for password
+			}
+			var argv []string
+			switch prog {
+			case "tar":
+				if flag == "-f" || flag == "--file" {
+					argv = []string{"-c", flag, bVal}
+				} else {
+					argv = []string{"-cf", "/dev/null", flag, bVal}
+				}
+			case "rsync":
+				argv = []string{"--dry-run", flag, bVal, workDir, filepath.Join(workDir, "dst")}
+			case "ssh", "scp", "sftp":
+				argv = []string{flag, bVal, "-oBatchMode=yes", "127.0.0.1"}
+			case "curl":
+				argv = []string{flag, bVal, "file:///dev/null"}
+			case "wget":
+				argv = []string{flag, bVal, "http://127.0.0.1:1/x"}
+			}
+			out := runProbe(t, workDir, prog, argv)
+			if isUnknownOptErr(out) {
+				t.Errorf("TRANSPORT ARITY MISMATCH: %s %s did NOT consume %s! output=%q", prog, flag, bVal, out)
+			}
+		}
+		for opt := range spec.longReqArg {
+			probeTransportReqArg(opt)
+		}
+		for _, r := range spec.shortReqArg {
+			probeTransportReqArg("-" + string(r))
+		}
+	}
+}
+
+// TestR6_Everyday52Commands tests all 52 everyday commands from the Round-6
+// behaviour report plus additional R6 positive/negative forms.
+func TestR6_Everyday52Commands(t *testing.T) {
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+
+	cases := []struct {
+		cmd  string
+		want Action
+	}{
+		// git (28 everyday forms, including fixed git log -10 and git switch -c/-C)
+		{`git status`, ActionAllow},
+		{`git status -sb`, ActionAllow},
+		{`git diff`, ActionAllow},
+		{`git diff --staged`, ActionAllow},
+		{`git diff --stat`, ActionAllow},
+		{`git log --oneline`, ActionAllow},
+		{`git log -n 10 --oneline`, ActionAllow},
+		{`git log -5 --oneline`, ActionAllow},
+		{`git log -10 --oneline`, ActionAllow},
+		{`git add .`, ActionAllow},
+		{`git add -A`, ActionAllow},
+		{`git commit -m "fix bug"`, ActionAllow},
+		{`git commit -am "fix bug"`, ActionAllow},
+		{`git push -u origin branch`, ActionAllow},
+		{`git push -u origin feat`, ActionAllow},
+		{`git push --set-upstream origin feat`, ActionAllow},
+		{`git pull --rebase`, ActionAllow},
+		{`git checkout -b feat`, ActionAllow},
+		{`git switch --create feat`, ActionAllow},
+		{`git switch -c feat`, ActionAllow},
+		{`git stash`, ActionAllow},
+		{`git stash pop`, ActionAllow},
+		{`git stash list`, ActionAllow},
+		{`git fetch --all`, ActionAllow},
+		{`git clone https://example.com/repo.git`, ActionAllow},
+		{`git show HEAD`, ActionAllow},
+		{`git branch -a`, ActionAllow},
+		{`git rev-parse --short HEAD`, ActionAllow},
+		// curl (5 allowed + 1 intentional ask -F)
+		{`curl -sSL -o /tmp/file https://example.com`, ActionAllow},
+		{`curl -X POST -H 'Content-Type: application/json' -d '{"a":1}' https://example.com`, ActionAllow},
+		{`curl -fsS https://example.com`, ActionAllow},
+		{`curl -I https://example.com`, ActionAllow},
+		{`curl -sSLo /tmp/file https://example.com`, ActionAllow},
+		{`curl -F 'file=@/tmp/a.txt' https://example.com`, ActionAsk},
+		// tar (6 allowed)
+		{`tar -xzf /tmp/a.tar.gz`, ActionAllow},
+		{`tar -czf /tmp/a.tar.gz /workspace/src`, ActionAllow},
+		{`tar -tf /tmp/a.tar.gz`, ActionAllow},
+		{`tar -xzvf /tmp/a.tar.gz -C /tmp/out`, ActionAllow},
+		{`tar czf /tmp/a.tar.gz /workspace/src`, ActionAllow},
+		{`tar -xf /tmp/a.tar.gz --strip-components=1`, ActionAllow},
+		// rsync (2 allowed + 1 intentional ask --delete)
+		{`rsync -avz --exclude node_modules /workspace/src/ /tmp/dst/`, ActionAllow},
+		{`rsync -avz --exclude=.git /workspace/src/ /tmp/dst/`, ActionAllow},
+		{`rsync -avz --delete /workspace/sub/ /tmp/dst/`, ActionAsk},
+		// ssh / scp / sftp (5 allowed)
+		{`ssh host uname`, ActionAllow},
+		{`ssh -p 2222 user@host 'ls -la /tmp'`, ActionAllow},
+		{`scp /workspace/note.txt host:/tmp/`, ActionAllow},
+		{`scp -r /workspace/sub host:/tmp/`, ActionAllow},
+		{`sftp host`, ActionAllow},
+		// wget (3 allowed)
+		{`wget -q -O /tmp/out https://example.com/file`, ActionAllow},
+		{`wget -qO- https://example.com/file`, ActionAllow},
+		{`wget -c -P /tmp https://example.com/file`, ActionAllow},
+		// rm (1 allowed)
+		{`rm -v /workspace/note.txt`, ActionAllow},
+
+		// Extra R6 positive checks (git log -100, switch -C, diff -U3/-M50%, plain operand globs, quoted option values)
+		{`git log -100 --oneline`, ActionAllow},
+		{`git switch -C feat`, ActionAllow},
+		{`git diff -U3 HEAD`, ActionAllow},
+		{`git diff -M50% HEAD`, ActionAllow},
+		{`git add *.go`, ActionAllow},
+		{`git commit -m "$MSG"`, ActionAllow},
+		{`git log --grep="$TERM" -n 5 --oneline`, ActionAllow},
+		{`git checkout -- "$BRANCH"`, ActionAllow},
+		{`git show "HEAD~$N"`, ActionAllow},
+	}
+
+	allowed := 0
+	for _, tc := range cases {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      tc.cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: true,
+			Policy:       starter,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%q) err: %v", tc.cmd, err)
+		}
+		if dec.Action == ActionAllow {
+			allowed++
+		}
+		if dec.Action != tc.want {
+			t.Errorf("Everyday %q: got %s (opaque=%v reason=%q), want %s",
+				tc.cmd, dec.Action, dec.Opaque, dec.Reason, tc.want)
+		}
+	}
+	// Verify tar plain-operand glob & quoted option value stay readable (non-opaque)
+	// and allowed when no tar wildcard ask rule matches (with StarterPreset they
+	// remain non-opaque and conservatively match `tar *--checkpoint-action*`).
+	emptyPol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
+	for _, tarCmd := range []string{
+		`tar -czf /tmp/a.tgz src/*`,
+		`tar -czf "$OUT" src/*`,
+	} {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      tarCmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: true,
+			Policy:       emptyPol,
+		})
+		if err != nil || dec.Opaque || dec.Action != ActionAllow {
+			t.Errorf("Readable tar %q with empty rules: err=%v dec=%+v", tarCmd, err, dec)
+		}
+	}
+	t.Logf("Everyday commands: %d/%d allowed (first 52: 50 allowed, 2 intentional asks)", allowed, len(cases))
+}

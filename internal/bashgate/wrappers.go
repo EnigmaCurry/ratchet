@@ -405,7 +405,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	// 8. Positive option allow-lists for archive & transport programs (Ruling A):
 	// tar, rsync, ssh, scp, sftp, curl, wget. Any unlisted or abbreviated option asks.
 	if spec, isTransport := transportOptionAllowLists[prog]; isTransport {
-		if reason := checkOptionAllowList(prog, words[1:], spec, false); reason != "" {
+		if reason := checkOptionAllowList(prog, words[1:], spec); reason != "" {
 			p.failOpaque(reason)
 			return
 		}
@@ -857,16 +857,24 @@ func checkFindWhitelist(words []parsedWord) string {
 
 // ---------------------------------------------------------------------------
 // Positive option allow-lists for transport/archive programs (Ruling A) and
-// git subcommands (Ruling B)
+// git subcommands (Rulings B, H, R6-B1, R6-B2)
 // ---------------------------------------------------------------------------
 
+// optionAllowSpec models three distinct option arity classes (R6-B2) so
+// zero-arg and optional-`=`-only options can NEVER skip the following token:
+//   - NoArg:  `--opt` / `-x` only (never `=value`, never consumes next word)
+//   - ReqArg: `--opt VAL` / `--opt=VAL` / `-x VAL` / `-xVAL` (consumes next word when bare)
+//   - OptArg: `--opt` / `--opt=VAL` / `-x` / `-xVAL` ONLY (never consumes next word)
 type optionAllowSpec struct {
-	shortNoArg  string          // allowed single-letter flags taking no argument
-	shortArg    string          // allowed single-letter flags taking an argument (next arg or attached)
-	longNoArg   map[string]bool // exact full long options taking no argument
-	longArg     map[string]bool // exact full long options taking next arg or "=value"
-	legacyFirst bool            // tar: allow argv[1] without leading '-' if all letters allowed
-	stopAtPos   bool            // ssh: stop scanning options at first static positional (destination host)
+	shortNoArg     string          // allowed single-letter flags taking no argument
+	shortReqArg    string          // allowed single-letter flags requiring an argument (next word or attached)
+	shortOptArg    string          // allowed single-letter flags taking an optional ATTACHED argument only (never next word)
+	longNoArg      map[string]bool // exact full long options taking no argument
+	longReqArg     map[string]bool // exact full long options requiring an argument (next word or "=value")
+	longOptArg     map[string]bool // exact full long options taking optional "=value" ONLY (never next word)
+	legacyFirst    bool            // tar: allow argv[1] without leading '-' if all letters in shortNoArg/shortReqArg
+	stopAtPos      bool            // ssh: stop scanning options at first non-option destination host
+	allowCountDash bool            // git log: allow standalone -<digits> count shorthand (e.g. -10, -100)
 }
 
 func wordSet(items ...string) map[string]bool {
@@ -877,53 +885,148 @@ func wordSet(items ...string) map[string]bool {
 	return m
 }
 
-// wordCouldInjectOption reports whether a dynamic or globbed word in option
-// position could begin with '-' or word-split into an option token.
-func wordCouldInjectOption(w parsedWord) bool {
-	if !w.dynamic && !w.hasUnquotedGlob {
+// isSafeSingleWordValue reports whether w is guaranteed by bash to expand to
+// at most one word without word-splitting, brace expansion, or globbing (R6-B1).
+// Static literals and fully double-quoted expansions (e.g. "$MSG", "--grep=$TERM")
+// pass; unquoted expansions, braces, $@/$*, and unquoted globs fail.
+func isSafeSingleWordValue(w parsedWord) bool {
+	return !w.hasUnquotedExp && !w.hasBrace && !w.hasMultiWordParam && !w.hasUnquotedGlob
+}
+
+// isPlainOperandGlob reports whether w is a plain unquoted glob operand (e.g.
+// `*.go`, `src/*`) with no unquoted expansion, brace, or $@/$*, and not
+// starting with a literal '-'.
+func isPlainOperandGlob(w parsedWord) bool {
+	if !w.hasUnquotedGlob || w.hasUnquotedExp || w.hasBrace || w.hasMultiWordParam {
 		return false
 	}
-	if w.unquoted || w.hasMultiWordParam || w.hasUnquotedGlob {
-		return true
+	if len(w.parts) > 0 && w.parts[0].Kind == TmplLit && w.parts[0].Ch == '-' {
+		return false
 	}
-	if len(w.parts) == 0 || w.parts[0].Kind != TmplLit || w.parts[0].Ch == '-' {
-		return true
+	return true
+}
+
+// hasSafeStaticNonDashPrefix reports whether a single-word dynamic token begins
+// with a static literal character other than '-' (e.g. "HEAD~$N", "https://$HOST/api"),
+// so it can never expand to a word starting with '-'.
+func hasSafeStaticNonDashPrefix(w parsedWord) bool {
+	if !isSafeSingleWordValue(w) {
+		return false
+	}
+	return len(w.parts) > 0 && w.parts[0].Kind == TmplLit && w.parts[0].Ch != '-'
+}
+
+// matchesStaticShortAttachedPrefix reports whether a single-word dynamic token
+// starts with static '-' + zero or more shortNoArg letters + one shortReqArg or
+// shortOptArg letter (e.g. `git commit -m"$MSG"`, `curl -H"$HDR"`).
+func matchesStaticShortAttachedPrefix(w parsedWord, spec optionAllowSpec) bool {
+	if len(w.parts) < 2 || w.parts[0].Kind != TmplLit || w.parts[0].Ch != '-' {
+		return false
+	}
+	if w.parts[1].Kind != TmplLit || w.parts[1].Ch == '-' {
+		return false
+	}
+	for i := 1; i < len(w.parts); i++ {
+		if w.parts[i].Kind != TmplLit {
+			return false
+		}
+		r := w.parts[i].Ch
+		if strings.ContainsRune(spec.shortNoArg, r) {
+			continue
+		}
+		if strings.ContainsRune(spec.shortReqArg, r) || strings.ContainsRune(spec.shortOptArg, r) {
+			return true
+		}
+		return false
 	}
 	return false
 }
 
-// checkOptionAllowList validates args against an exact positive option allow
-// list (Rulings A & B). Long options must match a full exact name (GNU
-// abbreviations fail); bundled short options must have every letter in the
-// allow list with argument-taking letters handled. When allowDynValues is
-// true (used for git subcommands), flag values (e.g. `git commit -m "$MSG"`,
-// `git log --grep="$TERM"`) and quoted non-option-starting positionals stay
-// readable; when false (transport/archive programs), every token before `--`
-// must be static.
-func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec, allowDynValues bool) string {
+func isDashDigits(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func rejectUnsafeOptionValue(prog string, w parsedWord) string {
+	if w.hasBrace {
+		return fmt.Sprintf("%s uses brace expansion in an option value", prog)
+	}
+	if w.hasUnquotedExp || w.hasMultiWordParam {
+		return fmt.Sprintf("%s uses an unquoted or multi-word expansion in an option value", prog)
+	}
+	if w.hasUnquotedGlob {
+		return fmt.Sprintf("%s uses a wildcard in an option value", prog)
+	}
+	return fmt.Sprintf("%s uses an unsafe dynamic option value", prog)
+}
+
+// checkOptionAllowList validates args against an exact three-class positive
+// option allow list (Rulings A, B, H, R6-B1, R6-B2) in ONE unified place for
+// both git and all transport/archive programs.
+//
+// Before a literal `--`:
+//   - Any word that may expand to multiple words (unquoted expansion, brace
+//     expansion, $@/$*) asks everywhere (option position, option value, or operand).
+//   - Fully double-quoted single-word expansions are allowed as the value of an
+//     allowed arg-taking option (`-m "$MSG"`, `--grep="$TERM"`, `-m"$MSG"`),
+//     or as a free operand ONLY when prefixed by a static non-'-' literal
+//     (`"HEAD~$N"`, `"https://$HOST/api"`). A standalone `"$VAR"` operand asks
+//     unless it appears after `--`.
+//   - Plain unquoted globs (`*.go`, `src/*`) are allowed as free operands (not
+//     starting with `-`, not as option values, not as `tar` legacy first arg,
+//     not as `ssh` host).
+//   - Long options must match an exact full name (GNU abbreviations ask).
+//   - Only longReqArg/shortReqArg consume the next word; longNoArg/longOptArg/
+//     shortNoArg/shortOptArg NEVER skip the next token.
+func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) string {
 	for i := 0; i < len(args); i++ {
 		w := args[i]
 		if !w.dynamic && !w.hasUnquotedGlob && w.text == "--" {
 			break
 		}
-		if allowDynValues {
-			if w.dynamic || w.hasUnquotedGlob {
-				// Allow `--exact-long-arg=<dynamic>` when the static prefix before '='
-				// is an exact allowed longArg option (e.g. `git log --grep="$TERM"`).
-				if eq := strings.IndexByte(w.text, '='); eq > 2 && hasStaticPrefixBeforeEq(w, eq) && spec.longArg[w.text[:eq]] {
+		if w.dynamic || w.hasUnquotedGlob {
+			if isSafeSingleWordValue(w) {
+				// 1. `--exact-arg-opt=<single-word-value>`
+				if eq := strings.IndexByte(w.text, '='); eq > 2 && hasStaticPrefixBeforeEq(w, eq) {
+					opt := w.text[:eq]
+					if spec.longReqArg[opt] || spec.longOptArg[opt] {
+						continue
+					}
+					return fmt.Sprintf("unrecognised option %q for %s", opt, prog)
+				}
+				// 2. `-<shortNoArg*><shortArg><single-word-value>`
+				if matchesStaticShortAttachedPrefix(w, spec) {
 					continue
 				}
-				if wordCouldInjectOption(w) {
-					return fmt.Sprintf("%s uses a variable or wildcard in option position", prog)
+				// 3. Free operand with static non-'-' prefix (e.g. "HEAD~$N", "https://$HOST/api").
+				if !(spec.legacyFirst && i == 0) && hasSafeStaticNonDashPrefix(w) {
+					if spec.stopAtPos {
+						break
+					}
+					continue
 				}
-				// Quoted dynamic positional starting with a non-'-' literal (e.g. `git show "HEAD~$N"`).
-				if spec.stopAtPos {
-					break
-				}
+			}
+			// 4. Plain operand glob (e.g. `git add *.go`, `tar -czf a.tgz src/*`).
+			if !(spec.legacyFirst && i == 0) && !spec.stopAtPos && isPlainOperandGlob(w) {
 				continue
 			}
-		} else if w.dynamic || w.hasUnquotedGlob {
-			return fmt.Sprintf("%s uses a variable or wildcard before '--'", prog)
+			if w.hasBrace {
+				return fmt.Sprintf("%s uses brace expansion before '--'", prog)
+			}
+			if w.hasUnquotedExp || w.hasMultiWordParam {
+				return fmt.Sprintf("%s uses an unquoted or multi-word expansion before '--'", prog)
+			}
+			if w.hasUnquotedGlob {
+				return fmt.Sprintf("%s uses a wildcard in option position", prog)
+			}
+			return fmt.Sprintf("%s uses a variable or substitution that could begin with '-'", prog)
 		}
 
 		a := w.text
@@ -934,7 +1037,7 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec, 
 				if strings.ContainsRune(spec.shortNoArg, r) {
 					continue
 				}
-				if strings.ContainsRune(spec.shortArg, r) {
+				if strings.ContainsRune(spec.shortReqArg, r) {
 					argCount++
 					continue
 				}
@@ -945,8 +1048,8 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec, 
 					return fmt.Sprintf("%s option %q is missing its argument", prog, a)
 				}
 				i++
-				if !allowDynValues && (args[i].dynamic || args[i].hasUnquotedGlob) {
-					return fmt.Sprintf("%s uses a variable or wildcard before '--'", prog)
+				if !isSafeSingleWordValue(args[i]) {
+					return rejectUnsafeOptionValue(prog, args[i])
 				}
 				if !args[i].dynamic && strings.HasPrefix(args[i].text, "-") && args[i].text != "-" {
 					return fmt.Sprintf("unexpected option %q as argument for %s", args[i].text, prog)
@@ -962,25 +1065,30 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec, 
 			continue
 		}
 
+		// Standalone numeric count shorthand (e.g. `git log -10 --oneline`).
+		if spec.allowCountDash && isDashDigits(a) {
+			continue
+		}
+
 		// Long option: `--full-name` or `--full-name=value` (exact full name ONLY).
 		if strings.HasPrefix(a, "--") {
 			if eq := strings.IndexByte(a, '='); eq >= 0 {
 				opt := a[:eq]
-				if spec.longArg[opt] {
+				if spec.longReqArg[opt] || spec.longOptArg[opt] {
 					continue
 				}
 				return fmt.Sprintf("unrecognised option %q for %s", opt, prog)
 			}
-			if spec.longNoArg[a] {
+			if spec.longNoArg[a] || spec.longOptArg[a] {
 				continue
 			}
-			if spec.longArg[a] {
+			if spec.longReqArg[a] {
 				if i+1 >= len(args) {
 					return fmt.Sprintf("%s option %q is missing its argument", prog, a)
 				}
 				i++
-				if !allowDynValues && (args[i].dynamic || args[i].hasUnquotedGlob) {
-					return fmt.Sprintf("%s uses a variable or wildcard before '--'", prog)
+				if !isSafeSingleWordValue(args[i]) {
+					return rejectUnsafeOptionValue(prog, args[i])
 				}
 				continue
 			}
@@ -993,7 +1101,11 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec, 
 			if strings.ContainsRune(spec.shortNoArg, r) {
 				continue
 			}
-			if strings.ContainsRune(spec.shortArg, r) {
+			if strings.ContainsRune(spec.shortOptArg, r) {
+				// Optional attached argument only (e.g. `-U`, `-U3`, `-M50%`); NEVER consumes next word.
+				break
+			}
+			if strings.ContainsRune(spec.shortReqArg, r) {
 				if ri+1 < len(runes) {
 					// Remaining characters in this token are the attached value.
 					break
@@ -1002,8 +1114,8 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec, 
 					return fmt.Sprintf("%s option -%c is missing its argument", prog, r)
 				}
 				i++
-				if !allowDynValues && (args[i].dynamic || args[i].hasUnquotedGlob) {
-					return fmt.Sprintf("%s uses a variable or wildcard before '--'", prog)
+				if !isSafeSingleWordValue(args[i]) {
+					return rejectUnsafeOptionValue(prog, args[i])
 				}
 				break
 			}
@@ -1030,8 +1142,8 @@ func hasStaticPrefixBeforeEq(w parsedWord, eq int) bool {
 // (including GNU long-option abbreviations) asks for approval.
 var transportOptionAllowLists = map[string]optionAllowSpec{
 	"tar": {
-		shortNoArg: "cxtvzjJpmkO",
-		shortArg:   "fC",
+		shortNoArg:  "cxtvzjJpmkO",
+		shortReqArg: "fC",
 		longNoArg: wordSet(
 			"--create", "--extract", "--get", "--list", "--verbose",
 			"--gzip", "--gunzip", "--bzip2", "--xz", "--zstd",
@@ -1040,7 +1152,7 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 			"--numeric-owner", "--one-file-system", "--dereference",
 			"--ignore-zeros", "--version", "--help",
 		),
-		longArg:     wordSet("--file", "--directory", "--strip-components", "--exclude"),
+		longReqArg:  wordSet("--file", "--directory", "--strip-components", "--exclude"),
 		legacyFirst: true,
 	},
 	"rsync": {
@@ -1052,45 +1164,45 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 			"--owner", "--links", "--one-file-system", "--sparse", "--whole-file",
 			"--itemize-changes", "--mkpath", "--stats", "--version", "--help",
 		),
-		longArg: wordSet(
+		longReqArg: wordSet(
 			"--exclude", "--include", "--bwlimit", "--port",
 			"--timeout", "--contimeout", "--info", "--out-format",
 		),
 	},
 	"ssh": {
-		shortNoArg: "46CNnqtTvV",
-		shortArg:   "ilp",
-		longNoArg:  wordSet("--version", "--help"),
-		stopAtPos:  true,
+		shortNoArg:  "46CNnqtTvV",
+		shortReqArg: "ilp",
+		longNoArg:   wordSet("--version", "--help"),
+		stopAtPos:   true,
 	},
 	"scp": {
-		shortNoArg: "46BCpqrv",
-		shortArg:   "iPl",
+		shortNoArg:  "46BCpqrv",
+		shortReqArg: "iPl",
 	},
 	"sftp": {
-		shortNoArg: "46aCpqrv",
-		shortArg:   "iPl",
+		shortNoArg:  "46aCpqrv",
+		shortReqArg: "iPl",
 	},
 	"curl": {
-		shortNoArg: "sSLfIiGvk46ONq",
-		shortArg:   "XHduomAwbcD",
+		// -c/--cookie-jar and -D/--dump-header intentionally excluded (write secondary files).
+		shortNoArg:  "sSLfIiGvk46ONq",
+		shortReqArg: "XHduomAwb",
 		longNoArg: wordSet(
 			"--silent", "--show-error", "--location", "--fail", "--fail-with-body",
 			"--head", "--include", "--get", "--verbose", "--insecure",
 			"--ipv4", "--ipv6", "--remote-name", "--no-buffer", "--compressed",
 			"--http1.1", "--http2", "--disable", "--version", "--help",
 		),
-		longArg: wordSet(
+		longReqArg: wordSet(
 			"--request", "--header", "--data", "--data-raw", "--data-binary",
 			"--data-urlencode", "--json", "--user", "--output", "--max-time",
 			"--connect-timeout", "--retry", "--retry-delay", "--user-agent",
-			"--write-out", "--cookie", "--cookie-jar", "--dump-header",
-			"--referer", "--resolve",
+			"--write-out", "--cookie", "--referer", "--resolve",
 		),
 	},
 	"wget": {
-		shortNoArg: "qcvNSV46",
-		shortArg:   "OPtTU",
+		shortNoArg:  "qcvNSV46",
+		shortReqArg: "OPtTU",
 		longNoArg: wordSet(
 			"--quiet", "--continue", "--verbose", "--timestamping",
 			"--server-response", "--spider", "--no-check-certificate",
@@ -1098,7 +1210,7 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 			"--inet4-only", "--inet6-only", "--content-disposition",
 			"--version", "--help",
 		),
-		longArg: wordSet(
+		longReqArg: wordSet(
 			"--output-document", "--directory-prefix", "--tries", "--timeout",
 			"--read-timeout", "--connect-timeout", "--user-agent", "--header",
 			"--method", "--body-data", "--post-data", "--limit-rate", "--wait",
@@ -1106,65 +1218,68 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 	},
 }
 
-// gitSubcommandAllowLists defines the positive option allow lists for the 35
-// everyday git subcommands (Ruling B). Never includes --upload-pack,
-// --receive-pack, --exec, --config, -c, -u on clone/fetch/ls-remote/pull,
-// --ext-diff, --textconv, --open-files-in-pager, -O on grep, or editor flags.
+// gitSubcommandAllowLists defines the positive three-class option allow lists
+// for the 34 everyday git subcommands (Rulings B, H, R6-B2). Every longReqArg /
+// shortReqArg entry is empirically verified against real git by
+// TestOptionAllowListsArityMatchesRealBinaries.
 var gitSubcommandAllowLists = map[string]optionAllowSpec{
 	"status": {
 		shortNoArg: "sbuvz",
 		longNoArg: wordSet(
-			"--short", "--branch", "--porcelain", "--long", "--verbose",
-			"--untracked-files", "--ignored", "--ahead-behind", "--no-ahead-behind",
+			"--short", "--branch", "--long", "--verbose",
+			"--ahead-behind", "--no-ahead-behind",
 			"--renames", "--no-renames", "--show-stash", "--null", "--help",
 		),
-		longArg: wordSet("--porcelain", "--untracked-files", "--ignored", "--ignore-submodules", "--column"),
+		longOptArg: wordSet("--porcelain", "--untracked-files", "--ignored", "--ignore-submodules", "--column"),
 	},
 	"diff": {
-		shortNoArg: "pqswWbRM0123",
-		shortArg:   "U",
+		shortNoArg:  "pqswWbR0123",
+		shortOptArg: "UM",
 		longNoArg: wordSet(
-			"--cached", "--staged", "--stat", "--numstat", "--shortstat", "--summary",
+			"--cached", "--staged", "--numstat", "--shortstat", "--summary",
 			"--name-only", "--name-status", "--patch", "--no-patch", "--raw", "--check",
-			"--color", "--no-color", "--word-diff", "--ignore-space-change",
+			"--no-color", "--ignore-space-change",
 			"--ignore-all-space", "--ignore-blank-lines", "--no-ext-diff", "--no-textconv",
 			"--no-index", "--quiet", "--exit-code", "--full-index", "--binary",
 			"--histogram", "--patience", "--minimal", "--compact-summary", "--dirstat",
-			"--submodule", "--help",
+			"--submodule", "--function-context", "--help",
 		),
-		longArg: wordSet(
-			"--unified", "--stat", "--color", "--word-diff", "--diff-filter",
-			"--find-renames", "--find-copies", "--relative", "--src-prefix", "--dst-prefix",
-			"--ignore-submodules", "--inter-hunk-context", "--function-context",
+		longReqArg: wordSet("--diff-filter", "--src-prefix", "--dst-prefix", "--inter-hunk-context"),
+		longOptArg: wordSet(
+			"--unified", "--stat", "--color", "--word-diff",
+			"--find-renames", "--find-copies", "--relative", "--ignore-submodules",
 		),
 	},
 	"log": {
-		shortNoArg: "pqms123456789",
-		shortArg:   "nSG",
+		shortNoArg:     "pqms",
+		shortReqArg:    "nSG",
+		allowCountDash: true,
 		longNoArg: wordSet(
 			"--oneline", "--stat", "--numstat", "--shortstat", "--name-only", "--name-status",
-			"--patch", "--no-patch", "--graph", "--decorate", "--no-decorate",
+			"--patch", "--no-patch", "--graph", "--no-decorate",
 			"--all", "--branches", "--tags", "--remotes", "--first-parent",
 			"--merges", "--no-merges", "--reverse", "--follow",
 			"--abbrev-commit", "--no-abbrev-commit", "--topo-order", "--date-order",
-			"--author-date-order", "--color", "--no-color", "--parents", "--boundary",
+			"--author-date-order", "--no-color", "--parents", "--boundary",
 			"--left-right", "--cherry-pick", "--cherry-mark", "--no-ext-diff", "--no-textconv",
 			"--help",
 		),
-		longArg: wordSet(
+		longReqArg: wordSet(
 			"--max-count", "--skip", "--since", "--after", "--until", "--before",
-			"--author", "--committer", "--grep", "--format", "--pretty", "--date",
-			"--decorate", "--diff-filter", "--color",
+			"--author", "--committer", "--grep", "--date", "--diff-filter",
 		),
+		longOptArg: wordSet("--format", "--pretty", "--decorate", "--color"),
 	},
 	"show": {
-		shortNoArg: "pqms",
+		shortNoArg:  "pqms",
+		shortOptArg: "UM",
 		longNoArg: wordSet(
 			"--stat", "--numstat", "--shortstat", "--name-only", "--name-status",
-			"--patch", "--no-patch", "--oneline", "--quiet", "--color", "--no-color",
+			"--patch", "--no-patch", "--oneline", "--quiet", "--no-color",
 			"--abbrev-commit", "--no-ext-diff", "--no-textconv", "--help",
 		),
-		longArg: wordSet("--format", "--pretty", "--date", "--unified", "--color", "--diff-filter"),
+		longReqArg: wordSet("--date", "--diff-filter"),
+		longOptArg: wordSet("--format", "--pretty", "--unified", "--color"),
 	},
 	"add": {
 		shortNoArg: "AvnfuN",
@@ -1173,67 +1288,68 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 			"--intent-to-add", "--refresh", "--ignore-errors", "--ignore-missing",
 			"--renormalize", "--sparse", "--help",
 		),
-		longArg: wordSet("--chmod"),
+		longReqArg: wordSet("--chmod"),
 	},
 	"commit": {
-		shortNoArg: "avqnsS",
-		shortArg:   "mF",
+		shortNoArg:  "avqns",
+		shortReqArg: "mF",
+		shortOptArg: "S",
 		longNoArg: wordSet(
 			"--all", "--amend", "--no-edit", "--verbose", "--quiet", "--dry-run",
 			"--allow-empty", "--allow-empty-message", "--no-verify", "--signoff",
-			"--gpg-sign", "--no-gpg-sign", "--short", "--branch", "--porcelain",
+			"--no-gpg-sign", "--short", "--branch", "--porcelain",
 			"--long", "--status", "--no-status", "--only", "--include", "--help",
 		),
-		longArg: wordSet("--message", "--file", "--author", "--date", "--fixup", "--squash", "--reuse-message"),
+		longReqArg: wordSet("--message", "--file", "--author", "--date", "--fixup", "--squash", "--reuse-message"),
+		longOptArg: wordSet("--gpg-sign"),
 	},
 	"branch": {
-		shortNoArg: "avrlfmdDMq",
-		shortArg:   "u",
+		shortNoArg:  "avrlfmdDMq",
+		shortReqArg: "u",
 		longNoArg: wordSet(
 			"--all", "--verbose", "--remotes", "--list", "--show-current",
-			"--delete", "--force", "--move", "--copy", "--merged", "--no-merged",
-			"--contains", "--no-contains", "--track", "--no-track", "--unset-upstream",
-			"--quiet", "--color", "--no-color", "--help",
+			"--delete", "--force", "--move", "--copy",
+			"--track", "--no-track", "--unset-upstream",
+			"--quiet", "--no-color", "--help",
 		),
-		longArg: wordSet(
-			"--set-upstream-to", "--sort", "--format", "--merged", "--no-merged",
-			"--contains", "--no-contains", "--points-at", "--abbrev",
-		),
+		longReqArg: wordSet("--set-upstream-to", "--sort", "--format"),
+		longOptArg: wordSet("--merged", "--no-merged", "--contains", "--no-contains", "--points-at", "--abbrev", "--color"),
 	},
 	"checkout": {
-		shortNoArg: "fqm",
-		shortArg:   "bB",
+		shortNoArg:  "fqm",
+		shortReqArg: "bB",
 		longNoArg: wordSet(
 			"--force", "--quiet", "--detach", "--merge", "--ours", "--theirs",
 			"--track", "--no-track", "--guess", "--no-guess",
 			"--recurse-submodules", "--no-recurse-submodules", "--help",
 		),
-		longArg: wordSet("--orphan", "--conflict"),
+		longReqArg: wordSet("--orphan", "--conflict"),
 	},
 	"switch": {
-		shortNoArg: "dfqm",
+		shortNoArg:  "dfqm",
+		shortReqArg: "cC",
 		longNoArg: wordSet(
 			"--detach", "--force", "--quiet", "--merge", "--track", "--no-track",
 			"--guess", "--no-guess", "--discard-changes", "--help",
 		),
-		longArg: wordSet("--create", "--force-create", "--orphan", "--conflict"),
+		longReqArg: wordSet("--create", "--force-create", "--orphan", "--conflict"),
 	},
 	"restore": {
-		shortNoArg: "SWq",
-		shortArg:   "s",
-		longNoArg:  wordSet("--staged", "--worktree", "--quiet", "--ours", "--theirs", "--merge", "--help"),
-		longArg:    wordSet("--source", "--conflict"),
+		shortNoArg:  "SWq",
+		shortReqArg: "s",
+		longNoArg:   wordSet("--staged", "--worktree", "--quiet", "--ours", "--theirs", "--merge", "--help"),
+		longReqArg:  wordSet("--source", "--conflict"),
 	},
 	"merge": {
-		shortNoArg: "qvn",
-		shortArg:   "msX",
+		shortNoArg:  "qvn",
+		shortReqArg: "msX",
 		longNoArg: wordSet(
 			"--no-ff", "--ff-only", "--ff", "--squash", "--no-commit", "--commit",
 			"--no-edit", "--abort", "--continue", "--quit", "--stat", "--no-stat",
 			"--quiet", "--verbose", "--allow-unrelated-histories", "--no-verify",
 			"--signoff", "--help",
 		),
-		longArg: wordSet("--message", "--strategy", "--strategy-option"),
+		longReqArg: wordSet("--message", "--strategy", "--strategy-option"),
 	},
 	"rebase": {
 		shortNoArg: "qv",
@@ -1243,29 +1359,30 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 			"--quiet", "--verbose", "--autosquash", "--no-autosquash",
 			"--update-refs", "--root", "--help",
 		),
-		longArg: wordSet("--onto", "--strategy", "--strategy-option"),
+		longReqArg: wordSet("--onto", "--strategy", "--strategy-option"),
 	},
 	"fetch": {
-		shortNoArg: "afpqtvn",
-		shortArg:   "j",
+		shortNoArg:  "afpqtvn",
+		shortReqArg: "j",
 		longNoArg: wordSet(
 			"--all", "--append", "--atomic", "--dry-run", "--force", "--multiple",
 			"--prune", "--prune-tags", "--tags", "--no-tags", "--quiet", "--verbose",
 			"--progress", "--no-progress", "--unshallow", "--update-shallow",
 			"--no-recurse-submodules", "--help",
 		),
-		longArg: wordSet("--depth", "--shallow-since", "--shallow-exclude", "--jobs", "--refmap"),
+		longReqArg: wordSet("--depth", "--shallow-since", "--shallow-exclude", "--jobs", "--refmap"),
 	},
 	"pull": {
-		shortNoArg: "fqvr",
-		shortArg:   "sX",
+		shortNoArg:  "fqvr",
+		shortReqArg: "sX",
 		longNoArg: wordSet(
-			"--rebase", "--no-rebase", "--ff", "--no-ff", "--ff-only", "--squash",
+			"--no-rebase", "--ff", "--no-ff", "--ff-only", "--squash",
 			"--no-commit", "--commit", "--no-edit", "--autostash", "--no-autostash",
 			"--all", "--force", "--prune", "--tags", "--no-tags", "--quiet", "--verbose",
 			"--stat", "--no-stat", "--allow-unrelated-histories", "--help",
 		),
-		longArg: wordSet("--rebase", "--depth", "--strategy", "--strategy-option"),
+		longReqArg: wordSet("--depth", "--strategy", "--strategy-option"),
+		longOptArg: wordSet("--rebase"),
 	},
 	"push": {
 		// -f / -d / --force / --force-with-lease / --mirror / --delete / --prune remain
@@ -1273,44 +1390,42 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 		shortNoArg: "dfquvn",
 		longNoArg: wordSet(
 			"--all", "--mirror", "--tags", "--dry-run", "--force",
-			"--force-with-lease", "--force-if-includes", "--delete", "--prune",
+			"--force-if-includes", "--delete", "--prune",
 			"--set-upstream", "--quiet", "--verbose", "--progress", "--no-progress",
 			"--atomic", "--no-verify", "--follow-tags", "--help",
 		),
-		longArg: wordSet("--force-with-lease", "--push-option", "--repo"),
+		longReqArg: wordSet("--push-option", "--repo"),
+		longOptArg: wordSet("--force-with-lease"),
 	},
 	"clone": {
-		shortNoArg: "qvnls",
-		shortArg:   "ob",
+		shortNoArg:  "qvnls",
+		shortReqArg: "ob",
 		longNoArg: wordSet(
 			"--quiet", "--verbose", "--progress", "--no-progress", "--no-checkout",
 			"--bare", "--mirror", "--local", "--no-hardlinks", "--shared",
 			"--single-branch", "--no-single-branch", "--no-tags",
 			"--shallow-submodules", "--recurse-submodules", "--sparse", "--help",
 		),
-		longArg: wordSet("--origin", "--branch", "--depth", "--shallow-since", "--shallow-exclude", "--jobs", "--filter", "--reference"),
+		longReqArg: wordSet("--origin", "--branch", "--depth", "--shallow-since", "--shallow-exclude", "--jobs", "--filter", "--reference"),
 	},
 	"stash": {
-		shortNoArg: "quka",
-		shortArg:   "m",
+		shortNoArg:  "quka",
+		shortReqArg: "m",
 		longNoArg: wordSet(
 			"--include-untracked", "--all", "--keep-index", "--no-keep-index",
 			"--quiet", "--index", "--staged", "--stat", "--help",
 		),
-		longArg: wordSet("--message"),
+		longReqArg: wordSet("--message"),
 	},
 	"tag": {
-		shortNoArg: "alfdvns",
-		shortArg:   "mF",
+		shortNoArg:  "alfdvns",
+		shortReqArg: "mF",
 		longNoArg: wordSet(
 			"--annotate", "--list", "--force", "--delete", "--verify",
-			"--sign", "--no-sign", "--merged", "--no-merged",
-			"--contains", "--no-contains", "--help",
+			"--sign", "--no-sign", "--help",
 		),
-		longArg: wordSet(
-			"--message", "--file", "--sort", "--format", "--points-at",
-			"--merged", "--no-merged", "--contains", "--no-contains", "--cleanup",
-		),
+		longReqArg: wordSet("--message", "--file", "--sort", "--format", "--cleanup"),
+		longOptArg: wordSet("--merged", "--no-merged", "--contains", "--no-contains", "--points-at"),
 	},
 	"remote": {
 		shortNoArg: "v",
@@ -1323,13 +1438,12 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 	"rev-parse": {
 		shortNoArg: "q",
 		longNoArg: wordSet(
-			"--short", "--verify", "--quiet", "--abbrev-ref", "--symbolic",
+			"--verify", "--quiet", "--symbolic",
 			"--symbolic-full-name", "--show-toplevel", "--show-prefix", "--show-cdup",
 			"--git-dir", "--git-common-dir", "--is-inside-work-tree",
-			"--is-inside-git-dir", "--is-bare-repository", "--branches",
-			"--tags", "--remotes", "--all", "--help",
+			"--is-inside-git-dir", "--is-bare-repository", "--all", "--help",
 		),
-		longArg: wordSet("--short", "--abbrev-ref", "--branches", "--tags", "--remotes"),
+		longOptArg: wordSet("--short", "--abbrev-ref", "--branches", "--tags", "--remotes"),
 	},
 	"ls-files": {
 		shortNoArg: "cdmoktuvz",
@@ -1339,49 +1453,53 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 			"--no-empty-directory", "--exclude-standard", "--full-name",
 			"--error-unmatch", "--help",
 		),
-		longArg: wordSet("--exclude"),
+		longReqArg: wordSet("--exclude"),
 	},
 	"ls-remote": {
 		shortNoArg: "htq",
 		longNoArg:  wordSet("--heads", "--tags", "--refs", "--quiet", "--exit-code", "--get-url", "--symref", "--help"),
-		longArg:    wordSet("--sort"),
+		longReqArg: wordSet("--sort"),
 	},
 	"describe": {
 		shortNoArg: "f",
 		longNoArg: wordSet(
 			"--all", "--tags", "--contains", "--exact-match", "--always",
-			"--long", "--first-parent", "--dirty", "--broken", "--help",
+			"--long", "--first-parent", "--help",
 		),
-		longArg: wordSet("--abbrev", "--candidates", "--match", "--exclude", "--dirty", "--broken"),
+		longReqArg: wordSet("--candidates", "--match", "--exclude"),
+		longOptArg: wordSet("--abbrev", "--dirty", "--broken"),
 	},
 	"blame": {
-		shortNoArg: "bflnsweM",
-		shortArg:   "L",
+		shortNoArg:  "bflnswe",
+		shortReqArg: "L",
+		shortOptArg: "M",
 		longNoArg: wordSet(
 			"--root", "--show-stats", "--show-email", "--show-name", "--show-number",
 			"--porcelain", "--line-porcelain", "--incremental",
 			"--color-lines", "--color-by-age", "--help",
 		),
-		longArg: wordSet("--since", "--abbrev"),
+		longReqArg: wordSet("--since"),
+		longOptArg: wordSet("--abbrev"),
 	},
 	"grep": {
-		shortNoArg: "inlvqhHFEGPzw",
-		shortArg:   "eABCm",
+		shortNoArg:  "inlvqhHFEGPzw",
+		shortReqArg: "eABCm",
 		longNoArg: wordSet(
 			"--cached", "--untracked", "--no-index", "--ignore-case", "--invert-match",
 			"--line-number", "--files-with-matches", "--files-without-match",
 			"--count", "--quiet", "--heading", "--break", "--full-name",
 			"--word-regexp", "--fixed-strings", "--extended-regexp",
 			"--basic-regexp", "--perl-regexp", "--only-matching",
-			"--color", "--no-color", "--and", "--or", "--not", "--all-match", "--help",
+			"--no-color", "--and", "--or", "--not", "--all-match", "--help",
 		),
-		longArg: wordSet("--max-count", "--max-depth", "--before-context", "--after-context", "--context", "--color", "--threads"),
+		longReqArg: wordSet("--max-count", "--max-depth", "--before-context", "--after-context", "--context", "--threads"),
+		longOptArg: wordSet("--color"),
 	},
 	"init": {
-		shortNoArg: "q",
-		shortArg:   "b",
-		longNoArg:  wordSet("--quiet", "--bare", "--help"),
-		longArg:    wordSet("--initial-branch", "--object-format"),
+		shortNoArg:  "q",
+		shortReqArg: "b",
+		longNoArg:   wordSet("--quiet", "--bare", "--help"),
+		longReqArg:  wordSet("--initial-branch", "--object-format"),
 	},
 	"config": {
 		// Strict Ruling H: ONLY read-only --get NAME, --get-all NAME, or --list/-l
@@ -1402,13 +1520,13 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 		longNoArg:  wordSet("--force", "--dry-run", "--quiet", "--help"),
 	},
 	"cherry-pick": {
-		shortNoArg: "nxs",
-		shortArg:   "m",
+		shortNoArg:  "nxs",
+		shortReqArg: "m",
 		longNoArg: wordSet(
 			"--continue", "--abort", "--skip", "--quit", "--no-commit",
 			"--signoff", "--ff", "--allow-empty", "--keep-redundant-commits", "--help",
 		),
-		longArg: wordSet("--mainline", "--strategy", "--strategy-option"),
+		longReqArg: wordSet("--mainline", "--strategy", "--strategy-option"),
 	},
 	"revert": {
 		shortNoArg: "ns",
@@ -1416,12 +1534,12 @@ var gitSubcommandAllowLists = map[string]optionAllowSpec{
 			"--no-edit", "--no-commit", "--continue", "--abort", "--skip",
 			"--quit", "--signoff", "--help",
 		),
-		longArg: wordSet("--mainline", "--strategy", "--strategy-option"),
+		longReqArg: wordSet("--mainline", "--strategy", "--strategy-option"),
 	},
 	"worktree": {
 		shortNoArg: "fqv",
 		longNoArg:  wordSet("--force", "--porcelain", "--quiet", "--verbose", "--dry-run", "--help"),
-		longArg:    wordSet("--reason", "--expire"),
+		longReqArg: wordSet("--reason", "--expire"),
 	},
 }
 
@@ -1447,7 +1565,7 @@ func checkGitPostSubcommand(words []parsedWord) string {
 	if !ok {
 		return fmt.Sprintf("git subcommand %q is not in the safe allow list", subcmd)
 	}
-	if reason := checkOptionAllowList("git "+subcmd, rest, spec, true); reason != "" {
+	if reason := checkOptionAllowList("git "+subcmd, rest, spec); reason != "" {
 		return reason
 	}
 	// Ruling H: git config is readable ONLY as --get NAME, --get-all NAME, or

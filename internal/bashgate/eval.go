@@ -368,9 +368,11 @@ func checkControlBytes(s string) string {
 // parsedWord represents one shell word extracted from a *syntax.Word.
 type parsedWord struct {
 	text              string
-	dynamic           bool       // true if it contains $VAR, $(...), or unquoted brace expansion
+	dynamic           bool       // true if it contains $VAR, $(...), unquoted glob, or unquoted brace expansion
 	unquoted          bool       // true if the word has an unquoted dynamic part (can expand to 0 or multiple words)
-	hasMultiWordParam bool       // true if the word contains $@ (can expand to 0 or multiple words even when quoted)
+	hasUnquotedExp    bool       // true if an unquoted $VAR or $(...) appeared (word-splitting risk)
+	hasBrace          bool       // true if an unquoted brace expansion appeared anywhere in the word
+	hasMultiWordParam bool       // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
 	hasUnquotedGlob   bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
 	parts             []TmplAtom // exact literal+wildcard atom sequence for template matching
 }
@@ -1027,6 +1029,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 	var atoms []TmplAtom
 	dynamic := false
 	unquotedDyn := false
+	hasUnquotedExp := false
 	hasMultiWordParam := false
 	hasUnquotedGlob := false
 
@@ -1040,6 +1043,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		dynamic = true
 		if isUnquoted {
 			unquotedDyn = true
+			hasUnquotedExp = true
 		}
 		textB.WriteString(placeholder)
 		atoms = append(atoms, TmplAtom{Kind: TmplStar})
@@ -1209,6 +1213,8 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			text:              textB.String(),
 			dynamic:           true,
 			unquoted:          true,
+			hasUnquotedExp:    hasUnquotedExp,
+			hasBrace:          true,
 			hasMultiWordParam: hasMultiWordParam,
 			hasUnquotedGlob:   hasUnquotedGlob,
 			parts:             []TmplAtom{{Kind: TmplStar}},
@@ -1219,6 +1225,8 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		text:              textB.String(),
 		dynamic:           dynamic,
 		unquoted:          unquotedDyn,
+		hasUnquotedExp:    hasUnquotedExp,
+		hasBrace:          false,
 		hasMultiWordParam: hasMultiWordParam,
 		hasUnquotedGlob:   hasUnquotedGlob,
 		parts:             coalesceTmplAtoms(atoms),

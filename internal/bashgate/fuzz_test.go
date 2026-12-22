@@ -230,10 +230,9 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		if err != nil {
 			t.Fatalf("rules mode returned error: %v", err)
 		}
-		if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") ||
-			strings.Contains(dec.Reason, "AST") || strings.Contains(dec.OpaqueReason, "AST") ||
-			strings.Contains(strings.ToLower(dec.Reason), "opaque") || strings.Contains(strings.ToLower(dec.OpaqueReason), "opaque") ||
-			strings.Contains(dec.Reason, "(((") || strings.Contains(dec.OpaqueReason, "(((") {
+		// Check the gate's own wording for leaked jargon, ignoring echoed quoted
+		// fragments from the user command (e.g. `node -'((('`).
+		if hasGateJargonLeak(dec.Reason, cmd) || hasGateJargonLeak(dec.OpaqueReason, cmd) {
 			t.Fatalf("jargon leaked in decision for %q: reason=%q opaqueReason=%q", cmd, dec.Reason, dec.OpaqueReason)
 		}
 		if dec.Opaque && dec.Action != ActionAsk {
@@ -348,6 +347,228 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		for _, sc := range parsed.Commands {
 			if sc.Program != "[" && strings.ContainsAny(sc.Program, "*?[]") {
 				t.Fatalf("ActionAllow leaked glob in command name %q for %q", sc.Program, cmd)
+			}
+			if opaqueBashBuiltins[sc.Program] {
+				t.Fatalf("ActionAllow leaked opaque builtin %q in %q", sc.Program, cmd)
+			}
+			if _, isOpaqueProg := alwaysOpaquePrograms[sc.Program]; isOpaqueProg {
+				t.Fatalf("ActionAllow leaked always-opaque program %q in %q", sc.Program, cmd)
+			}
+			if sc.HasDynamicArgs {
+				for _, r := range starter.Rules {
+					if r.Action == model.BashApprovalActionAsk && dynamicCommandCouldMatchRule(sc, r.Pattern) {
+						t.Fatalf("ActionAllow missed wildcard ask match (%q) for %q", r.Pattern, cmd)
+					}
+				}
+			}
+		}
+	})
+}
+
+// hasGateJargonLeak checks whether the gate's own wording (outside quoted
+// echoed tokens and raw parser-echoed command substrings) contains internal
+// jargon such as "*syntax.", "AST", "opaque", or "(((".
+func hasGateJargonLeak(msg, cmd string) bool {
+	if msg == "" {
+		return false
+	}
+	if strings.Contains(msg, "*syntax.") {
+		return true
+	}
+	var b strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(msg); i++ {
+		c := msg[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote {
+			b.WriteByte(c)
+		}
+	}
+	own := b.String()
+	if strings.HasPrefix(own, "Could not parse") || strings.HasPrefix(own, "could not parse") {
+		return false
+	}
+	if strings.Contains(own, "AST") && !strings.Contains(cmd, "AST") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(own), "opaque") && !strings.Contains(strings.ToLower(cmd), "opaque") {
+		return true
+	}
+	if strings.Contains(own, "(((") && !strings.Contains(cmd, "(((") {
+		return true
+	}
+	return false
+}
+
+// FuzzR6SecurityInvariants adopts the Round-6 adversarial security fuzzer from
+// 4de2cc32/gates161_r6_fuzz_test.go.
+func FuzzR6SecurityInvariants(f *testing.F) {
+	seeds := []string{
+		"ls -la",
+		"git status",
+		`git ls-remote --sort=$X /tmp/repo`,
+		`git ls-remote --sort $X /tmp/repo`,
+		`git ls-remote --sort {refname,--upload-pack=id} /tmp/repo`,
+		`git clone -b {main,--upload-pack=id} /tmp/repo /tmp/dst`,
+		`git fetch -j {1,--upload-pack=id} /tmp/repo`,
+		`git ls-remote --sort=$(echo a --upload-pack=id) /tmp/repo`,
+		`git ls-remote --sort="$@" /tmp/repo`,
+		`git diff --function-context --output=/tmp/out`,
+		`git diff --relative --ext-diff`,
+		`git diff --unified --output=/tmp/out`,
+		`git diff -U --output=/tmp/out`,
+		`git diff -M --output=/tmp/out`,
+		`git log --pretty --output=/tmp/out`,
+		`git log -10 --oneline`,
+		`git switch -c feat`,
+		`git show --pretty --output=/tmp/out`,
+		`git status --column --bogus`,
+		`git branch --abbrev --edit-description`,
+		`git push --repo {origin,--receive-pack=id} HEAD`,
+		`git push -uf "$REMOTE" main`,
+		`git push --for "$REMOTE" main`,
+		`rm -rf /tmp/foo/`,
+		`rm -rf /tmp/foo/bar`,
+		`rm -rf /tmp//foo`,
+		`rm -rf /tmp/./foo`,
+		`rm --r "$DIR"`,
+		`rm --f "$FILE"`,
+		`rm -fr "$DIR"`,
+		`deploy "$*" prod`,
+		`deploy "$@" prod`,
+		`tar --checkpoint-=exec=id -cf /dev/null f`,
+		`tar czf - --exclude=/tmp f`,
+		`tar -czf "$OUT" src/*`,
+		`ssh user@host -o ProxyCommand=id`,
+		`sftp -D id`,
+		`curl -c /tmp/c -D /tmp/d https://example.com`,
+		`node -'((('`,
+		`echo ${ echo hi; }`,
+		`echo ${| REPLY=hi; }`,
+		`for PATH in /tmp/evil; do ls; done`,
+		`HOME=/tmp/h git status`,
+		`XDG_CONFIG_HOME=/tmp/x git status`,
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+	allMode := model.PodBashApprovalPolicy{
+		Mode:  model.BashApprovalModeAll,
+		Rules: []model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: "*"}},
+	}
+	emptyRules := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
+	allowAllRules := model.PodBashApprovalPolicy{
+		Mode:  model.BashApprovalModeRules,
+		Rules: []model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: "*"}},
+	}
+
+	f.Fuzz(func(t *testing.T, cmd string) {
+		ctx := context.Background()
+
+		decAll, err := eng.Evaluate(ctx, EvalRequest{Command: cmd, HumanStarted: true, Policy: allMode})
+		if err != nil || decAll.Action != ActionAsk || decAll.CanAlwaysAllow {
+			t.Fatalf("mode=all violated for %q: err=%v dec=%+v", cmd, err, decAll)
+		}
+
+		decNH, err := eng.Evaluate(ctx, EvalRequest{Command: cmd, HumanStarted: false, Policy: emptyRules})
+		if err != nil || decNH.Action != ActionAsk {
+			t.Fatalf("non-human empty rules violated for %q: err=%v dec=%+v", cmd, err, decNH)
+		}
+
+		dec, err := eng.Evaluate(ctx, EvalRequest{Command: cmd, HumanStarted: true, Policy: starter})
+		if err != nil {
+			t.Fatalf("rules mode error for %q: %v", cmd, err)
+		}
+		if dec.Opaque && (dec.Action != ActionAsk || dec.CanAlwaysAllow) {
+			t.Fatalf("opaque invariant violated for %q: %+v", cmd, dec)
+		}
+		if hasGateJargonLeak(dec.Reason, cmd) || hasGateJargonLeak(dec.OpaqueReason, cmd) {
+			t.Fatalf("jargon leaked for %q: reason=%q opaqueReason=%q", cmd, dec.Reason, dec.OpaqueReason)
+		}
+
+		parsed := ParseCommand(cmd)
+		hasDyn := false
+		for _, sc := range parsed.Commands {
+			if sc.HasDynamicArgs {
+				hasDyn = true
+				break
+			}
+		}
+		if hasDyn {
+			decD, err := eng.Evaluate(ctx, EvalRequest{Command: cmd, HumanStarted: false, Policy: allowAllRules})
+			if err != nil || decD.Action != ActionAsk {
+				t.Fatalf("non-human allow-all matched dynamic %q: err=%v dec=%+v", cmd, err, decD)
+			}
+		}
+
+		if dec.Action != ActionAllow {
+			return
+		}
+		if checkControlBytes(cmd) != "" {
+			t.Fatalf("ActionAllow with control bytes: %q", cmd)
+		}
+		parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+		file, parseErr := parser.Parse(strings.NewReader(cmd), "")
+		if parseErr != nil {
+			t.Fatalf("ActionAllow on unparseable %q: %v", cmd, parseErr)
+		}
+		syntax.Walk(file, func(n syntax.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch v := n.(type) {
+			case *syntax.ParamExp:
+				if v.Index != nil || len(v.Subscripts) > 0 || v.Slice != nil ||
+					v.Excl || v.Length || v.Width || v.IsSet || v.Names != 0 ||
+					v.Repl != nil || v.Exp != nil || v.Param == nil || !isAllowedParamName(v.Param.Value) {
+					t.Fatalf("ActionAllow leaked non-simple ParamExp in %q", cmd)
+				}
+			case *syntax.Assign:
+				if v.Append || v.Index != nil || v.Array != nil {
+					t.Fatalf("ActionAllow leaked disallowed Assign in %q", cmd)
+				}
+			case *syntax.DeclClause:
+				if v.Variant == nil || v.Variant.Value != "export" {
+					t.Fatalf("ActionAllow leaked non-export DeclClause in %q", cmd)
+				}
+			case *syntax.ForClause:
+				if v.Select {
+					t.Fatalf("ActionAllow leaked select in %q", cmd)
+				}
+			case *syntax.TestClause, *syntax.TimeClause, *syntax.CStyleLoop,
+				*syntax.ArrayExpr, *syntax.ArrayElem, *syntax.ArithmExp,
+				*syntax.ArithmCmd, *syntax.ProcSubst, *syntax.FuncDecl,
+				*syntax.CoprocClause, *syntax.LetClause, *syntax.ExtGlob:
+				t.Fatalf("ActionAllow leaked disallowed AST node %T in %q", v, cmd)
+			case *syntax.SglQuoted:
+				if v.Dollar {
+					t.Fatalf("ActionAllow leaked $'...' in %q", cmd)
+				}
+			case *syntax.DblQuoted:
+				if v.Dollar {
+					t.Fatalf("ActionAllow leaked $\"...\" in %q", cmd)
+				}
+			}
+			return true
+		})
+		for _, sc := range parsed.Commands {
+			if sc.Program != "[" && strings.ContainsAny(sc.Program, "*?[]") {
+				t.Fatalf("ActionAllow leaked glob argv[0] %q in %q", sc.Program, cmd)
 			}
 			if opaqueBashBuiltins[sc.Program] {
 				t.Fatalf("ActionAllow leaked opaque builtin %q in %q", sc.Program, cmd)
