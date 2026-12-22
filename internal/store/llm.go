@@ -3,12 +3,17 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
+
+// ErrLLMLimitReached is returned by CreateLLMEndpointWithLimit and
+// CreateLLMModelWithLimit when an account or endpoint has reached its cap.
+var ErrLLMLimitReached = errors.New("store: LLM resource limit reached")
 
 const llmEndpointColumns = `id, owner_user_id, name, api_type, base_url, api_key_enc, api_key_hint, headers_enc, header_names_json, max_concurrent, enabled, last_test_status, last_test_error, last_test_at, created_at, updated_at`
 
@@ -64,8 +69,14 @@ func scanLLMModel(sc rowScanner, m *model.LLMModel) error {
 	return nil
 }
 
-// CreateLLMEndpoint inserts a new user-owned LLM endpoint.
+// CreateLLMEndpoint inserts a new user-owned LLM endpoint without enforcing a count cap.
 func (s *SQLiteStore) CreateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	return s.CreateLLMEndpointWithLimit(ctx, ep, 0)
+}
+
+// CreateLLMEndpointWithLimit atomically checks the per-user endpoint cap (when
+// maxPerUser > 0) and inserts the endpoint inside a single SQLite transaction.
+func (s *SQLiteStore) CreateLLMEndpointWithLimit(ctx context.Context, ep model.LLMEndpoint, maxPerUser int) (model.LLMEndpoint, error) {
 	ep.OwnerUserID = strings.TrimSpace(ep.OwnerUserID)
 	ep.Name = strings.TrimSpace(ep.Name)
 	ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
@@ -91,11 +102,31 @@ func (s *SQLiteStore) CreateLLMEndpoint(ctx context.Context, ep model.LLMEndpoin
 	if ep.UpdatedAt.IsZero() {
 		ep.UpdatedAt = ep.CreatedAt
 	}
+	if ep.HeaderNames == nil {
+		ep.HeaderNames = []string{}
+	}
 	var lastTestAt int64
 	if !ep.LastTestAt.IsZero() {
 		lastTestAt = toNanos(ep.LastTestAt)
 	}
-	_, err := s.db.ExecContext(ctx,
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.LLMEndpoint{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if maxPerUser > 0 {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM llm_endpoints WHERE owner_user_id = ?`, ep.OwnerUserID).Scan(&count); err != nil {
+			return model.LLMEndpoint{}, err
+		}
+		if count >= maxPerUser {
+			return model.LLMEndpoint{}, fmt.Errorf("%w: endpoint limit reached (maximum %d endpoints per account)", ErrLLMLimitReached, maxPerUser)
+		}
+	}
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO llm_endpoints (`+llmEndpointColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ep.ID, ep.OwnerUserID, ep.Name, ep.APIType, ep.BaseURL,
 		ep.APIKeyEnc, ep.APIKeyHint, ep.HeadersEnc, marshalStringSlice(ep.HeaderNames),
@@ -104,6 +135,9 @@ func (s *SQLiteStore) CreateLLMEndpoint(ctx context.Context, ep model.LLMEndpoin
 		toNanos(ep.CreatedAt), toNanos(ep.UpdatedAt),
 	)
 	if err != nil {
+		return model.LLMEndpoint{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return model.LLMEndpoint{}, err
 	}
 	ep.HasAPIKey = ep.APIKeyEnc != ""
@@ -240,6 +274,13 @@ func (s *SQLiteStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id str
 		tx.Rollback()
 		return err
 	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_settings SET default_vision_llm_model_id = '' WHERE default_vision_llm_model_id IN (SELECT id FROM llm_models WHERE endpoint_id = ?)`,
+		id,
+	); err != nil {
+		tx.Rollback()
+		return err
+	}
 	if resetBots {
 		const podOwnerClause = `(owner_user_id = ? OR (owner_user_id = '' AND created_by = ?) OR (owner_user_id = '' AND created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))`
 		if _, err := tx.ExecContext(ctx,
@@ -266,6 +307,12 @@ func (s *SQLiteStore) DeleteLLMEndpoint(ctx context.Context, ownerUserID, id str
 
 // CreateLLMModel inserts a named model under an endpoint owned by m.OwnerUserID.
 func (s *SQLiteStore) CreateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	return s.CreateLLMModelWithLimit(ctx, m, 0)
+}
+
+// CreateLLMModelWithLimit atomically verifies endpoint ownership, enforces
+// maxPerEndpoint (when > 0), and inserts the model in one SQLite transaction.
+func (s *SQLiteStore) CreateLLMModelWithLimit(ctx context.Context, m model.LLMModel, maxPerEndpoint int) (model.LLMModel, error) {
 	m.EndpointID = strings.TrimSpace(m.EndpointID)
 	m.OwnerUserID = strings.TrimSpace(m.OwnerUserID)
 	m.ModelID = strings.TrimSpace(m.ModelID)
@@ -278,10 +325,6 @@ func (s *SQLiteStore) CreateLLMModel(ctx context.Context, m model.LLMModel) (mod
 	}
 	if m.DisplayName == "" {
 		m.DisplayName = m.ModelID
-	}
-	// Verify the parent endpoint exists and belongs to OwnerUserID.
-	if _, err := s.GetLLMEndpointForOwner(ctx, m.OwnerUserID, m.EndpointID); err != nil {
-		return model.LLMModel{}, err
 	}
 	if m.ID == "" {
 		m.ID = newUUID()
@@ -297,7 +340,33 @@ func (s *SQLiteStore) CreateLLMModel(ctx context.Context, m model.LLMModel) (mod
 	if !m.LastTestAt.IsZero() {
 		lastTestAt = toNanos(m.LastTestAt)
 	}
-	_, err := s.db.ExecContext(ctx,
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.LLMModel{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Verify the parent endpoint exists and belongs to OwnerUserID.
+	var epID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM llm_endpoints WHERE id = ? AND owner_user_id = ?`, m.EndpointID, m.OwnerUserID).Scan(&epID); err != nil {
+		if err == sql.ErrNoRows {
+			return model.LLMModel{}, ErrNotFound
+		}
+		return model.LLMModel{}, err
+	}
+
+	if maxPerEndpoint > 0 {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM llm_models WHERE endpoint_id = ?`, m.EndpointID).Scan(&count); err != nil {
+			return model.LLMModel{}, err
+		}
+		if count >= maxPerEndpoint {
+			return model.LLMModel{}, fmt.Errorf("%w: model limit reached (maximum %d models per endpoint)", ErrLLMLimitReached, maxPerEndpoint)
+		}
+	}
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO llm_models (`+llmModelColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		m.ID, m.EndpointID, m.OwnerUserID, m.ModelID, m.DisplayName,
 		m.ContextWindow, m.MaxTokens, boolInt(m.SupportsTools), boolInt(m.SupportsVision),
@@ -309,6 +378,9 @@ func (s *SQLiteStore) CreateLLMModel(ctx context.Context, m model.LLMModel) (mod
 		if isUniqueViolation(err) {
 			return model.LLMModel{}, fmt.Errorf("store: model %q already exists on this endpoint", m.ModelID)
 		}
+		return model.LLMModel{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return model.LLMModel{}, err
 	}
 	return m, nil
@@ -478,6 +550,13 @@ func (s *SQLiteStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string
 		tx.Rollback()
 		return err
 	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_settings SET default_vision_llm_model_id = '' WHERE default_vision_llm_model_id = ?`,
+		id,
+	); err != nil {
+		tx.Rollback()
+		return err
+	}
 	if resetBots {
 		const podOwnerClause = `(owner_user_id = ? OR (owner_user_id = '' AND created_by = ?) OR (owner_user_id = '' AND created_by = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0)))`
 		if _, err := tx.ExecContext(ctx,
@@ -502,9 +581,68 @@ func (s *SQLiteStore) DeleteLLMModel(ctx context.Context, ownerUserID, id string
 	return tx.Commit()
 }
 
+// GrantLLMModel creates (or returns an existing) user_llm_grants row granting
+// granteeUserID access to llmModelID owned by grantorUserID.
+func (s *SQLiteStore) GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (model.UserLLMGrant, error) {
+	granteeUserID = strings.TrimSpace(granteeUserID)
+	grantorUserID = strings.TrimSpace(grantorUserID)
+	llmModelID = strings.TrimSpace(llmModelID)
+	if granteeUserID == "" || grantorUserID == "" || llmModelID == "" {
+		return model.UserLLMGrant{}, fmt.Errorf("store: grantee, grantor, and llm_model_id must not be empty")
+	}
+	if _, err := s.GetLLMModelForOwner(ctx, grantorUserID, llmModelID); err != nil {
+		return model.UserLLMGrant{}, err
+	}
+	now := nowUTC()
+	id := newUUID()
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO user_llm_grants (id, grantee_user_id, grantor_user_id, llm_model_id, created_at) VALUES (?,?,?,?,?)`,
+		id, granteeUserID, grantorUserID, llmModelID, toNanos(now),
+	); err != nil {
+		return model.UserLLMGrant{}, err
+	}
+	var g model.UserLLMGrant
+	var createdAt int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, created_at FROM user_llm_grants WHERE grantee_user_id = ? AND llm_model_id = ?`,
+		granteeUserID, llmModelID,
+	).Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &createdAt); err != nil {
+		return model.UserLLMGrant{}, err
+	}
+	g.CreatedAt = fromNanos(createdAt)
+	return g, nil
+}
+
+// ListLLMGrantsForGrantee returns all user_llm_grants rows granted to granteeUserID.
+func (s *SQLiteStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]model.UserLLMGrant, error) {
+	granteeUserID = strings.TrimSpace(granteeUserID)
+	if granteeUserID == "" {
+		return []model.UserLLMGrant{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, created_at FROM user_llm_grants WHERE grantee_user_id = ? ORDER BY created_at ASC`,
+		granteeUserID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.UserLLMGrant{}
+	for rows.Next() {
+		var g model.UserLLMGrant
+		var createdAt int64
+		if err := rows.Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &createdAt); err != nil {
+			return nil, err
+		}
+		g.CreatedAt = fromNanos(createdAt)
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 // ListAccessibleLLMModels is the single authorization seam returning every LLM
-// model (with its parent endpoint) that userID may use.
-// Stage 3 extends this function to include models granted via user_llm_grants.
+// model (with its parent endpoint) that userID may use: both user-owned models
+// and models granted via user_llm_grants (where the grantor owns the model).
 func (s *SQLiteStore) ListAccessibleLLMModels(ctx context.Context, userID string) ([]model.AccessibleLLMModel, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -522,26 +660,60 @@ func (s *SQLiteStore) ListAccessibleLLMModels(ctx context.Context, userID string
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]bool, len(models))
 	out := make([]model.AccessibleLLMModel, 0, len(models))
 	for _, m := range models {
 		ep, ok := epByID[m.EndpointID]
 		if !ok {
 			continue
 		}
+		seen[m.ID] = true
 		out = append(out, model.AccessibleLLMModel{
 			Model:    m,
 			Endpoint: ep,
 			Granted:  false,
 		})
 	}
-	// Stage 3: append user_llm_grants rows where grantee_user_id = userID.
+	grants, err := s.ListLLMGrantsForGrantee(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	grantorActive := map[string]bool{}
+	for _, g := range grants {
+		if seen[g.LLMModelID] {
+			continue
+		}
+		active, ok := grantorActive[g.GrantorUserID]
+		if !ok {
+			gu, uerr := s.GetUser(ctx, g.GrantorUserID)
+			active = uerr == nil && !gu.Disabled
+			grantorActive[g.GrantorUserID] = active
+		}
+		if !active {
+			continue
+		}
+		m, merr := s.GetLLMModel(ctx, g.LLMModelID)
+		if merr != nil || m.OwnerUserID != g.GrantorUserID {
+			continue
+		}
+		ep, eerr := s.GetLLMEndpoint(ctx, m.EndpointID)
+		if eerr != nil || ep.OwnerUserID != g.GrantorUserID {
+			continue
+		}
+		seen[m.ID] = true
+		out = append(out, model.AccessibleLLMModel{
+			Model:         m,
+			Endpoint:      ep,
+			Granted:       true,
+			GrantorUserID: g.GrantorUserID,
+		})
+	}
 	return out, nil
 }
 
 // GetAccessibleLLMModel is the single lookup+authorization seam checking
-// whether userID may use modelRowID. Returns ErrNotFound when the model does
-// not exist or userID has no access to it.
-// Stage 3 extends this function to also check user_llm_grants.
+// whether userID may use modelRowID (either owned by userID or granted via
+// user_llm_grants by the model's owner). Returns ErrNotFound otherwise.
 func (s *SQLiteStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*model.AccessibleLLMModel, error) {
 	userID = strings.TrimSpace(userID)
 	modelRowID = strings.TrimSpace(modelRowID)
@@ -549,18 +721,48 @@ func (s *SQLiteStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRo
 		return nil, ErrNotFound
 	}
 	m, err := s.GetLLMModelForOwner(ctx, userID, modelRowID)
-	if err != nil {
-		// Stage 3: fall back to checking user_llm_grants(grantee_user_id=userID, llm_model_id=modelRowID).
+	if err == nil {
+		ep, eerr := s.GetLLMEndpoint(ctx, m.EndpointID)
+		if eerr != nil {
+			return nil, eerr
+		}
+		return &model.AccessibleLLMModel{
+			Model:    m,
+			Endpoint: ep,
+			Granted:  false,
+		}, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	ep, err := s.GetLLMEndpoint(ctx, m.EndpointID)
-	if err != nil {
-		return nil, err
+	var grantorID string
+	gerr := s.db.QueryRowContext(ctx,
+		`SELECT grantor_user_id FROM user_llm_grants WHERE grantee_user_id = ? AND llm_model_id = ?`,
+		userID, modelRowID,
+	).Scan(&grantorID)
+	if gerr != nil {
+		if gerr == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, gerr
+	}
+	grantor, uerr := s.GetUser(ctx, grantorID)
+	if uerr != nil || grantor.Disabled {
+		return nil, ErrNotFound
+	}
+	gm, merr := s.GetLLMModel(ctx, modelRowID)
+	if merr != nil || gm.OwnerUserID != grantorID {
+		return nil, ErrNotFound
+	}
+	ep, eerr := s.GetLLMEndpoint(ctx, gm.EndpointID)
+	if eerr != nil || ep.OwnerUserID != grantorID {
+		return nil, ErrNotFound
 	}
 	return &model.AccessibleLLMModel{
-		Model:    m,
-		Endpoint: ep,
-		Granted:  false,
+		Model:         gm,
+		Endpoint:      ep,
+		Granted:       true,
+		GrantorUserID: grantorID,
 	}, nil
 }
 
@@ -651,4 +853,17 @@ func (s *SQLiteStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return count > 0, nil
+}
+
+// CountLLMEndpointsAndModels returns the total number of configured LLM
+// endpoints and models across the database (used by `ratchet doctor`).
+func (s *SQLiteStore) CountLLMEndpointsAndModels(ctx context.Context) (int, int, error) {
+	var epCount, modelCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM llm_endpoints`).Scan(&epCount); err != nil {
+		return 0, 0, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM llm_models`).Scan(&modelCount); err != nil {
+		return 0, 0, err
+	}
+	return epCount, modelCount, nil
 }

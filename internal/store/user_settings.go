@@ -8,11 +8,11 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const userSettingsColumns = `user, image_base_url, image_api_key, image_model, tts_pronunciations_json, push_prefs_json, default_llm_model_id, updated_at`
+const userSettingsColumns = `user, image_base_url, image_api_key, image_model, tts_pronunciations_json, push_prefs_json, default_llm_model_id, default_vision_llm_model_id, updated_at`
 
 func scanUserSettings(sc rowScanner, us *model.UserSettings) error {
 	var updatedAt int64
-	if err := sc.Scan(&us.User, &us.ImageBaseURL, &us.ImageAPIKey, &us.ImageModel, &us.TTSPronunciationsJSON, &us.PushPrefsJSON, &us.DefaultLLMModelID, &updatedAt); err != nil {
+	if err := sc.Scan(&us.User, &us.ImageBaseURL, &us.ImageAPIKey, &us.ImageModel, &us.TTSPronunciationsJSON, &us.PushPrefsJSON, &us.DefaultLLMModelID, &us.DefaultVisionLLMModelID, &updatedAt); err != nil {
 		return err
 	}
 	us.UpdatedAt = fromNanos(updatedAt)
@@ -44,7 +44,7 @@ func (s *SQLiteStore) UpsertUserSettings(ctx context.Context, settings model.Use
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO user_settings (`+userSettingsColumns+`)
-		 VALUES (?,?,?,?,?,?,?,?)
+		 VALUES (?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(user) DO UPDATE SET
 		   image_base_url = excluded.image_base_url,
 		   image_api_key = excluded.image_api_key,
@@ -52,14 +52,15 @@ func (s *SQLiteStore) UpsertUserSettings(ctx context.Context, settings model.Use
 		   tts_pronunciations_json = excluded.tts_pronunciations_json,
 		   push_prefs_json = excluded.push_prefs_json,
 		   default_llm_model_id = excluded.default_llm_model_id,
+		   default_vision_llm_model_id = excluded.default_vision_llm_model_id,
 		   updated_at    = excluded.updated_at`,
-		settings.User, settings.ImageBaseURL, settings.ImageAPIKey, settings.ImageModel, settings.TTSPronunciationsJSON, settings.PushPrefsJSON, settings.DefaultLLMModelID, toNanos(settings.UpdatedAt),
+		settings.User, settings.ImageBaseURL, settings.ImageAPIKey, settings.ImageModel, settings.TTSPronunciationsJSON, settings.PushPrefsJSON, settings.DefaultLLMModelID, settings.DefaultVisionLLMModelID, toNanos(settings.UpdatedAt),
 	)
 	return err
 }
 
 // SetUserDefaultLLMModel updates only user_settings.default_llm_model_id
-// without clobbering image/TTS/push preferences on the same row.
+// without clobbering image/TTS/push/vision preferences on the same row.
 func (s *SQLiteStore) SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error {
 	if user == "" {
 		return fmt.Errorf("store: user must not be empty")
@@ -70,6 +71,24 @@ func (s *SQLiteStore) SetUserDefaultLLMModel(ctx context.Context, user, modelRow
 		 VALUES (?, ?, ?)
 		 ON CONFLICT(user) DO UPDATE SET
 		   default_llm_model_id = excluded.default_llm_model_id,
+		   updated_at = excluded.updated_at`,
+		user, modelRowID, now,
+	)
+	return err
+}
+
+// SetUserDefaultVisionLLMModel updates only user_settings.default_vision_llm_model_id
+// without clobbering chat default or image/TTS/push preferences on the same row.
+func (s *SQLiteStore) SetUserDefaultVisionLLMModel(ctx context.Context, user, modelRowID string) error {
+	if user == "" {
+		return fmt.Errorf("store: user must not be empty")
+	}
+	now := toNanos(nowUTC())
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO user_settings (user, default_vision_llm_model_id, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(user) DO UPDATE SET
+		   default_vision_llm_model_id = excluded.default_vision_llm_model_id,
 		   updated_at = excluded.updated_at`,
 		user, modelRowID, now,
 	)

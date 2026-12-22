@@ -585,8 +585,9 @@ type UserSettings struct {
 	ImageModel            string    `json:"image_model"`
 	TTSPronunciationsJSON string    `json:"tts_pronunciations_json,omitempty"`
 	PushPrefsJSON         string    `json:"push_prefs_json,omitempty"`
-	DefaultLLMModelID     string    `json:"default_llm_model_id,omitempty"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	DefaultLLMModelID       string    `json:"default_llm_model_id,omitempty"`
+	DefaultVisionLLMModelID string    `json:"default_vision_llm_model_id,omitempty"`
+	UpdatedAt               time.Time `json:"updated_at"`
 }
 
 // ToolCall matches the OpenAI tool_calls schema.
@@ -1363,7 +1364,7 @@ type ChatRequest struct {
 	Priority        Priority
 	UserID          string // tenant user ID for fair per-user LLM slot scheduling
 	Model           string
-	Target          *LLMTarget `json:"-"` // resolved endpoint+model target (nil = env fallback)
+	Target          *LLMTarget `json:"-"` // resolved endpoint+model target (required by llm.Router)
 	Messages        []ChatMessage
 	Tools           []ToolDefinition
 	Temperature     *float64
@@ -1604,10 +1605,12 @@ type Store interface {
 	GetUserSettings(ctx context.Context, user string) (*UserSettings, error)
 	UpsertUserSettings(ctx context.Context, settings UserSettings) error
 	SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error
+	SetUserDefaultVisionLLMModel(ctx context.Context, user, modelRowID string) error
 	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)
 
 	// Per-User LLM Endpoints & Models
 	CreateLLMEndpoint(ctx context.Context, ep LLMEndpoint) (LLMEndpoint, error)
+	CreateLLMEndpointWithLimit(ctx context.Context, ep LLMEndpoint, maxPerUser int) (LLMEndpoint, error)
 	GetLLMEndpoint(ctx context.Context, id string) (LLMEndpoint, error)
 	GetLLMEndpointForOwner(ctx context.Context, ownerUserID, id string) (LLMEndpoint, error)
 	ListLLMEndpointsByOwner(ctx context.Context, ownerUserID string) ([]LLMEndpoint, error)
@@ -1615,6 +1618,7 @@ type Store interface {
 	UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error
 	DeleteLLMEndpoint(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	CreateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
+	CreateLLMModelWithLimit(ctx context.Context, m LLMModel, maxPerEndpoint int) (LLMModel, error)
 	GetLLMModel(ctx context.Context, id string) (LLMModel, error)
 	GetLLMModelForOwner(ctx context.Context, ownerUserID, id string) (LLMModel, error)
 	ListLLMModelsByOwner(ctx context.Context, ownerUserID string) ([]LLMModel, error)
@@ -1622,11 +1626,14 @@ type Store interface {
 	UpdateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
 	UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error
 	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
+	GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (UserLLMGrant, error)
+	ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]UserLLMGrant, error)
 	ListAccessibleLLMModels(ctx context.Context, userID string) ([]AccessibleLLMModel, error)
 	GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*AccessibleLLMModel, error)
 	ListBotsUsingLLMModel(ctx context.Context, ownerUserID, modelRowID string) ([]LLMBotReference, error)
 	ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]LLMBotReference, error)
 	HasSealedLLMEndpoints(ctx context.Context) (bool, error)
+	CountLLMEndpointsAndModels(ctx context.Context) (endpoints int, models int, err error)
 
 	// Push Notifications (Android UnifiedPush devices & single-use pairing codes)
 	CreatePushPairCode(ctx context.Context, code PushPairCode) (PushPairCode, error)

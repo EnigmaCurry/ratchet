@@ -245,8 +245,6 @@ func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
 		AuthUserHeader:       "X-Forwarded-User",
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
-		LLMDefaultModel:      "Qwen4-35B-A3B",
-		LLMBaseURL:           "http://bifrost:8080/v1",
 		MaxBotHops:           12,
 		DefaultContextTokens: 32768,
 		DataDir:              filepath.Join(tmp, "data"),
@@ -1717,7 +1715,7 @@ func TestTranscribeDisabled(t *testing.T) {
 }
 
 func TestMeVisionModel(t *testing.T) {
-	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", LLMVisionModel: "llava-v1.6-vicuna", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
@@ -1735,8 +1733,8 @@ func TestMeVisionModel(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
 		t.Fatalf("decode me: %v", err)
 	}
-	if me.VisionModel != "llava-v1.6-vicuna" {
-		t.Fatalf("VisionModel = %q", me.VisionModel)
+	if me.VisionModel != "" || me.LLMBaseURL != "" {
+		t.Fatalf("Stage 2 /api/me must not expose legacy env VisionModel/LLMBaseURL, got VisionModel=%q LLMBaseURL=%q", me.VisionModel, me.LLMBaseURL)
 	}
 }
 
@@ -2765,7 +2763,6 @@ func TestCreatePodAutoCreatesDefaultBot(t *testing.T) {
 	cfg := config.Config{
 		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
-		LLMDefaultModel:      "Qwen4-35B-A3B",
 		DefaultContextTokens: 32768,
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
@@ -2815,7 +2812,7 @@ func TestCreatePodAutoCreatesDefaultBot(t *testing.T) {
 	if b.Name != pod.Slug || b.DisplayName != pod.DisplayName {
 		t.Fatalf("default bot name/display mismatch: %+v", b)
 	}
-	if b.Model != cfg.LLMDefaultModel || b.ContextWindow != 0 ||
+	if b.Model != "" || b.LLMModelID != "" || b.ContextWindow != 0 ||
 		b.DefaultCwd != "/workspace" || b.State != model.BotStateSleeping {
 		t.Fatalf("default bot fields mismatch: %+v", b)
 	}
@@ -2851,7 +2848,6 @@ func TestCreatePodAutoCreatesDefaultBotEncrypted(t *testing.T) {
 	cfg := config.Config{
 		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
-		LLMDefaultModel:      "Qwen4-35B-A3B",
 		DefaultContextTokens: 32768,
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
@@ -3397,7 +3393,6 @@ func TestWorkspaceImportEndpoint(t *testing.T) {
 		WebAuthnRPID:         "ratchet.d.rymcg.tech",
 		DefaultAutoLockS:     43200,
 		MaxBotHops:           12,
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 	}
 	sb := newFakeSandbox()
@@ -4498,7 +4493,6 @@ func newTTSStoreServer(t *testing.T, synth model.Synthesizer, llm model.LLMClien
 		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		MaxBotHops:           12,
-		LLMDefaultModel:      "Qwen4-35B-A3B",
 		DefaultContextTokens: 32768,
 		DataDir:              filepath.Join(tmp, "data"),
 	}
@@ -5140,7 +5134,6 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
 		DefaultAutoLockS:     43200,
-		LLMDefaultModel:      "Qwen4-35B-A3B",
 		DefaultContextTokens: 32768,
 		DataDir:              filepath.Join(tmp, "data"),
 	}
@@ -6503,7 +6496,7 @@ func TestReorderPodsAndBotsEndpoints(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, DefaultContextTokens: 32768}
 	fa := &fakeActor{st: st}
 	sb := newFakeSandbox()
 	hub := &fakeHub{}
@@ -6642,7 +6635,7 @@ func TestCreateBotAvatarThemeAndLargeConfig(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, DefaultContextTokens: 32768}
 	fa := &fakeActor{st: st}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
@@ -6906,7 +6899,6 @@ func TestPodArchiveFullExportAndImportRoundTrip(t *testing.T) {
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
 		MaxBotHops:           12,
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 	}
 	sb := newFakeSandbox()
@@ -7676,8 +7668,6 @@ func TestWebhookIngressIdempotencyHeadersAndConcurrency(t *testing.T) {
 	cfg := config.Config{
 		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
-		LLMDefaultModel:      "qwen-test",
-		LLMMaxTokens:         4096,
 		MaxBotHops:           12,
 		DefaultContextTokens: 32768,
 		DataDir:              tmp,

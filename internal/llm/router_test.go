@@ -69,15 +69,7 @@ func TestRouterResolutionOrderFailClosedAndPerEndpointConcurrency(t *testing.T) 
 	defer srvA.Close()
 	srvB := newFakeOpenAIServer(t, "from-B", 120*time.Millisecond, nil)
 	defer srvB.Close()
-	srvEnv := newFakeOpenAIServer(t, "from-env", 0, nil)
-	defer srvEnv.Close()
-
 	cfg := config.Config{
-		LLMBaseURL:           srvEnv.URL + "/v1",
-		LLMDefaultModel:      "env-model",
-		LLMVisionModel:       "env-vision",
-		LLMMaxConcurrent:     1,
-		LLMMaxTokens:         16384,
 		DefaultContextTokens: 262144,
 	}
 	router := llm.NewRouter(st, sealer, cfg)
@@ -155,14 +147,12 @@ func TestRouterResolutionOrderFailClosedAndPerEndpointConcurrency(t *testing.T) 
 		t.Fatalf("CreateBot default: %v", err)
 	}
 
-	// 1. No account default yet -> Stage 1 falls back to env model.
-	tEnv, err := router.ResolveBotModel(ctx, pod, botDefault, "chat")
-	if err != nil || !tEnv.IsEnvFallback || tEnv.ModelID != "env-model" {
-		t.Fatalf("expected env fallback, got %+v, err=%v", tEnv, err)
+	// 1. No account default yet -> Stage 2 fails closed with ErrNoLLMConfigured + ErrBotModelUnavailable (never env fallback).
+	if _, err := router.ResolveBotModel(ctx, pod, botDefault, "chat"); !errors.Is(err, model.ErrNoLLMConfigured) || !errors.Is(err, model.ErrBotModelUnavailable) {
+		t.Fatalf("expected fail-closed ErrNoLLMConfigured+ErrBotModelUnavailable when no default set, got err=%v", err)
 	}
-	resp, err := router.CompleteStream(ctx, model.ChatRequest{Target: tEnv, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil)
-	if err != nil || resp.Content != "from-env" {
-		t.Fatalf("env dispatch failed: resp=%+v, err=%v", resp, err)
+	if _, err := router.CompleteStream(ctx, model.ChatRequest{Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil); !errors.Is(err, model.ErrNoLLMConfigured) {
+		t.Fatalf("expected CompleteStream without target to return ErrNoLLMConfigured, got err=%v", err)
 	}
 
 	// 2. Set account default to mA -> bot with "" now routes to mA with decrypted key + headers.
@@ -173,7 +163,7 @@ func TestRouterResolutionOrderFailClosedAndPerEndpointConcurrency(t *testing.T) 
 	if err != nil || tDef.IsEnvFallback || tDef.ModelID != "model-a" || tDef.ContextWindow != 65536 || tDef.MaxTokens != 4096 {
 		t.Fatalf("expected account default mA, got %+v, err=%v", tDef, err)
 	}
-	resp, err = router.CompleteStream(ctx, model.ChatRequest{Target: tDef, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil)
+	resp, err := router.CompleteStream(ctx, model.ChatRequest{Target: tDef, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil)
 	if err != nil || resp.Content != "from-A" {
 		t.Fatalf("mA dispatch failed: resp=%+v, err=%v", resp, err)
 	}
@@ -245,6 +235,41 @@ func TestRouterResolutionOrderFailClosedAndPerEndpointConcurrency(t *testing.T) 
 	}
 	if _, err := router.ResolveBotModel(ctx, pod, botB, "chat"); !errors.Is(err, model.ErrBotModelUnavailable) {
 		t.Fatalf("deleted explicit model must fail closed, got %v", err)
+	}
+
+	// 7b. Granting mA to non-admin 'other' lets other set default to mA and use it (preserving admin's endpoint privacy/SSRF).
+	if _, err := st.GrantLLMModel(ctx, other.ID, admin.ID, mA.ID); err != nil {
+		t.Fatalf("GrantLLMModel: %v", err)
+	}
+	if err := st.SetUserDefaultLLMModel(ctx, other.ID, mA.ID); err != nil {
+		t.Fatalf("SetUserDefaultLLMModel for grantee: %v", err)
+	}
+	otherDefaultBot, _ := st.CreateBot(ctx, model.Bot{PodID: otherPod.ID, Name: "other-default"})
+	tOther, err := router.ResolveBotModel(ctx, otherPod, otherDefaultBot, "chat")
+	if err != nil || tOther.ModelID != "model-a" {
+		t.Fatalf("grantee should resolve granted default model-a, got %+v, err=%v", tOther, err)
+	}
+	// Note: admin owns epA (loopback), grantee 'other' is non-admin, so AllowPrivateURLs must be derived from endpoint owner (admin -> true).
+	if !tOther.AllowPrivateURLs {
+		t.Fatalf("granted model owned by admin should honor endpoint owner's AllowPrivateURLs")
+	}
+	if resp, err := router.CompleteStream(ctx, model.ChatRequest{Target: tOther, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil); err != nil || resp.Content != "from-A" {
+		t.Fatalf("grantee CompleteStream via granted model failed: resp=%+v, err=%v", resp, err)
+	}
+
+	// 7c. Disabling or deleting account default mA makes botDefault FAIL CLOSED (never falls back to env).
+	mA.Enabled = false
+	if _, err := st.UpdateLLMModel(ctx, mA); err != nil {
+		t.Fatalf("disable mA: %v", err)
+	}
+	if _, err := router.ResolveBotModel(ctx, pod, botDefault, "chat"); !errors.Is(err, model.ErrBotModelUnavailable) || !errors.Is(err, model.ErrNoLLMConfigured) {
+		t.Fatalf("disabled account default must fail closed with ErrBotModelUnavailable+ErrNoLLMConfigured, got %v", err)
+	}
+	if err := st.DeleteLLMModel(ctx, admin.ID, mA.ID, false); err != nil {
+		t.Fatalf("DeleteLLMModel mA: %v", err)
+	}
+	if _, err := router.ResolveBotModel(ctx, pod, botDefault, "chat"); !errors.Is(err, model.ErrBotModelUnavailable) || !errors.Is(err, model.ErrNoLLMConfigured) {
+		t.Fatalf("deleted account default must fail closed with ErrBotModelUnavailable+ErrNoLLMConfigured, got %v", err)
 	}
 
 	// 8. Disabled user with AllowPrivateLLMEndpoints=true must NOT get AllowPrivate on runtime resolution.
@@ -336,7 +361,7 @@ func TestRouterTwoModelsOneEndpointNoPoolThrash(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := config.Config{DataDir: tmp, LLMMaxTokens: 16384, DefaultContextTokens: 262144}
+	cfg := config.Config{DataDir: tmp, DefaultContextTokens: 262144}
 	router := llm.NewRouter(st, sealer, cfg)
 	defer router.Close()
 
@@ -404,5 +429,71 @@ func TestRouterTwoModelsOneEndpointNoPoolThrash(t *testing.T) {
 	defer reqMu.Unlock()
 	if seenMaxTok["model-a"] != 4096 || seenMaxTok["model-b"] != 16384 {
 		t.Fatalf("per-model max_tokens did not travel with request: %+v", seenMaxTok)
+	}
+}
+
+// TestRouterDefaultVisionModelResolutionAndFailClosed verifies B-D3:
+// bots with empty VisionLLMModelID resolve user_settings.default_vision_llm_model_id
+// for purpose="vision" (both owned and granted), fail closed if that default
+// vision model is disabled/revoked, and fall through to chat model when unset.
+func TestRouterDefaultVisionModelResolutionAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(tmp, "auth", "secrets.key"))
+	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
+	bob, _ := st.CreateUser(ctx, model.User{ID: "u-bob", Username: "bob", Role: model.UserRoleUser})
+
+	ep, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: admin.ID, Name: "Local", BaseURL: "http://127.0.0.1:8080/v1", Enabled: true,
+	})
+	chatM, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "chat-m", DisplayName: "Chat", Enabled: true,
+	})
+	visM, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "vis-m", DisplayName: "Vision", SupportsVision: true, Enabled: true,
+	})
+	_ = st.SetUserDefaultLLMModel(ctx, admin.ID, chatM.ID)
+	_ = st.SetUserDefaultVisionLLMModel(ctx, admin.ID, visM.ID)
+	_, _ = st.GrantLLMModel(ctx, bob.ID, admin.ID, chatM.ID)
+	_, _ = st.GrantLLMModel(ctx, bob.ID, admin.ID, visM.ID)
+	_ = st.SetUserDefaultLLMModel(ctx, bob.ID, chatM.ID)
+	_ = st.SetUserDefaultVisionLLMModel(ctx, bob.ID, visM.ID)
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: bob.ID, CreatedBy: bob.ID, Slug: "bob-pod"})
+	bot, _ := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "b"})
+
+	router := llm.NewRouter(st, sealer, config.Config{DataDir: tmp, DefaultContextTokens: 262144})
+	defer router.Close()
+
+	// Empty VisionLLMModelID resolves bob's account default vision model (granted vis-m).
+	tVis, err := router.ResolveBotModel(ctx, pod, bot, "vision")
+	if err != nil {
+		t.Fatalf("ResolveBotModel vision: %v", err)
+	}
+	if tVis.ModelID != "vis-m" || tVis.ModelRowID != visM.ID {
+		t.Fatalf("expected default vision model vis-m, got %+v", tVis)
+	}
+
+	// Disabling vis-m causes purpose="vision" to fail closed (not silently fall back to chat-m).
+	visM.Enabled = false
+	if _, err := st.UpdateLLMModel(ctx, visM); err != nil {
+		t.Fatalf("disable visM: %v", err)
+	}
+	if _, err := router.ResolveBotModel(ctx, pod, bot, "vision"); !errors.Is(err, model.ErrBotModelUnavailable) {
+		t.Fatalf("disabled account default vision model must fail closed with ErrBotModelUnavailable, got %v", err)
+	}
+
+	// Clearing bob's default vision model falls back to chat model as before.
+	if err := st.SetUserDefaultVisionLLMModel(ctx, bob.ID, ""); err != nil {
+		t.Fatalf("clear default vision: %v", err)
+	}
+	tVisFallback, err := router.ResolveBotModel(ctx, pod, bot, "vision")
+	if err != nil || tVisFallback.ModelID != "chat-m" {
+		t.Fatalf("cleared default vision should fall back to chat-m, got %+v err=%v", tVisFallback, err)
 	}
 }

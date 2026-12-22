@@ -32,19 +32,12 @@ func newLLMTestServer(t *testing.T, fakeLLM *httptest.Server) (*server.Server, *
 	t.Cleanup(func() { _ = st.Close() })
 
 	sealer := secrets.NewFileSealer(filepath.Join(dir, "auth", "secrets.key"))
-	baseURL := "http://127.0.0.1:1/v1"
-	if fakeLLM != nil {
-		baseURL = fakeLLM.URL + "/v1"
-	}
+	_ = fakeLLM
 	cfg := config.Config{
 		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Test-User",
 		DataDir:              dir,
 		SecretsKeyFile:       filepath.Join(dir, "auth", "secrets.key"),
-		LLMBaseURL:           baseURL,
-		LLMDefaultModel:      "env-default",
-		LLMMaxConcurrent:     1,
-		LLMMaxTokens:         16384,
 		DefaultContextTokens: 262144,
 	}
 	router := llm.NewRouter(st, sealer, cfg)

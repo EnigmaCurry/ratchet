@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -60,7 +61,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 // handleCreateTask creates a task child of a real, unarchived bot and returns
 // the created task JSON. User-initiated tasks start at hop 0.
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
-	bot, _, ok := s.requireUnlockedBot(w, r)
+	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
 		return
 	}
@@ -72,13 +73,18 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
 		return
 	}
-	if s.deps.Actor == nil {
-		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
-		return
-	}
 	var req model.TaskCreateRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Prompt) != "" || strings.TrimSpace(req.Description) != "" {
+		if !s.requireBotLLMReady(w, r, pod, bot, false) {
+			return
+		}
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
 	task, err := s.deps.Actor.CreateTask(r.Context(), bot.ID, req.Title, req.Description, req.Prompt, 0)
@@ -94,7 +100,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 // The optional JSON body carries model.TaskCloseOptions; an empty body / io.EOF
 // succeeds with NotifyParent=false for backward compatibility.
 func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
-	bot, _, ok := s.requireUnlockedBot(w, r)
+	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
 		return
 	}
@@ -102,13 +108,21 @@ func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bot is not a task")
 		return
 	}
-	if s.deps.Actor == nil {
-		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
-		return
-	}
 	var opts model.TaskCloseOptions
 	if err := decodeJSON(r, &opts); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if opts.NotifyParent {
+		parent, perr := s.deps.Store.GetBot(r.Context(), bot.ParentBotID)
+		if perr == nil {
+			if !s.requireBotLLMReady(w, r, pod, parent, false) {
+				return
+			}
+		}
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
 	updated, err := s.deps.Actor.CloseTaskWithOptions(r.Context(), bot.ID, opts)

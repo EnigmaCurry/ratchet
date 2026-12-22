@@ -77,8 +77,6 @@ func TestExecuteInitNonInteractiveACMEDNS(t *testing.T) {
 		ACMEDNSServer: srv.URL,
 		AuthMode:      "fido",
 		OwnerUser:     "ryan@example.com",
-		LLMURL:        "https://api.openai.com/v1",
-		LLMModel:      "gpt-4o",
 		NonInteract:   true,
 		HTTPClient:    srv.Client(),
 	}, strings.NewReader(""), &out)
@@ -130,6 +128,27 @@ func TestRunDoctorChecks(t *testing.T) {
 	}
 	if !foundConfig || !foundFido {
 		t.Fatalf("unexpected doctor checks: %+v", checks)
+	}
+
+	// Verify doctor surfaces voice-legacy-key WARN checks when STT/TTS inherit legacy LLM key.
+	cfg.STTBaseURL = "http://bifrost:8080/v1"
+	cfg.STTAPIKey = "legacy-secret-999"
+	cfg.STTAPIKeyInheritedLegacy = true
+	cfg.TTSBaseURL = "http://bifrost:8080/v1"
+	cfg.TTSAPIKey = "legacy-secret-999"
+	cfg.TTSAPIKeyInheritedLegacy = true
+	checks2 := runDoctorChecks(context.Background(), cfg, doctorDeps{FusePath: filepath.Join(dir, "no-fuse")})
+	voiceWarns := 0
+	for _, c := range checks2 {
+		if c.Name == "voice-legacy-key" && c.Status == "WARN" {
+			if strings.Contains(c.Detail, "legacy-secret-999") {
+				t.Fatalf("doctor warning leaked secret key: %s", c.Detail)
+			}
+			voiceWarns++
+		}
+	}
+	if voiceWarns != 2 {
+		t.Fatalf("expected 2 voice-legacy-key WARN checks, got %d (%+v)", voiceWarns, checks2)
 	}
 }
 

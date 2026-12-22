@@ -443,10 +443,6 @@ func TestEndToEndFullStack(t *testing.T) {
 		AuthUserHeader:       "X-Forwarded-User",
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
-		LLMBaseURL:           llmSrv.URL,
-		LLMDefaultModel:      "Qwen4-35B-A3B",
-		LLMMaxConcurrent:     1,
-		LLMMaxTokens:         4096,
 		SearXNGURL:           searxSrv.URL,
 		AllowPrivateFetch:    true,
 		MaxBotHops:           12,
@@ -462,7 +458,7 @@ func TestEndToEndFullStack(t *testing.T) {
 			t.Fatalf("store.Open: %v", err)
 		}
 		sb := newMemSandbox()
-		lc := llm.NewClient(cfg.LLMBaseURL, "", cfg.LLMDefaultModel, 1, 4096)
+		lc := llm.NewClient(llmSrv.URL, "", "Qwen4-35B-A3B", 1, 4096)
 		sr := web.NewSearcher(cfg.SearXNGURL, "", nil)
 		ft := web.NewFetcher(true)
 		sm := skills.NewManager(cfg.GlobalSkillsDir, st, sb)

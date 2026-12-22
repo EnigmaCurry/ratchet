@@ -41,7 +41,6 @@ func TestPodFirewallEndpointAndUpdatePod(t *testing.T) {
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
 		SandboxImage:         "ratchet-sandbox:latest",
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 	}
 	srv := server.New(server.Deps{
@@ -362,7 +361,6 @@ func TestPodArchiveEgressPolicyRoundTripAndValidation(t *testing.T) {
 		AuthUserHeader:       "X-Forwarded-User",
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 	}
 	sb := newFakeSandbox()

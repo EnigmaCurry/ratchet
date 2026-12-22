@@ -116,6 +116,8 @@ type Server struct {
 	llmProbeSemMu          sync.Mutex
 	llmProbeInFlightGlobal int
 	llmProbeInFlightByUser map[string]int
+	llmDraftTestsMu        sync.Mutex
+	llmDraftTests          map[string]cachedDraftModelTest
 	fallbackSealerOnce     sync.Once
 	fallbackSealer         *secrets.Sealer
 	podSSH           *podSSHManager
@@ -444,29 +446,31 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_, _, imageModel, imageGenEnabled := s.resolveUserImageSettings(r.Context(), user)
-	defLLMModelID, defLLMModelName, llmModelCount, llmReady := s.accountLLMSummary(r.Context(), u.ID)
+	llmSummary := s.accountLLMSummary(r.Context(), u.ID)
 	resp := model.MeResponse{
-		User:                     user,
-		Username:                 u.Username,
-		DisplayName:              u.DisplayName,
-		Email:                    u.Email,
-		Role:                     u.Role,
-		MaxPods:                  s.effectiveUserMaxPods(u),
-		MaxRunningPods:           firstPosInt(u.MaxRunningPods, s.deps.Cfg.DefaultUserMaxRunningPods),
-		MaxTotalCPUs:             firstPosFloat(u.MaxTotalCPUs, s.deps.Cfg.DefaultUserMaxCPUs),
-		MaxTotalMemoryMB:         firstPosInt64(u.MaxTotalMemoryMB, s.deps.Cfg.DefaultUserMaxMemoryMB),
-		AuthMode:                 s.deps.Cfg.EffectiveAuthMode(),
-		SearXNGEnabled:           s.deps.SearXNGEnabled,
-		STTEnabled:               sttEnabled,
-		TTSEnabled:               ttsEnabled,
-		DefaultModel:             s.deps.Cfg.LLMDefaultModel,
-		VisionModel:              s.deps.Cfg.LLMVisionModel,
-		LLMBaseURL:               s.deps.Cfg.LLMBaseURL,
-		DefaultLLMModelID:        defLLMModelID,
-		DefaultLLMModelName:      defLLMModelName,
-		LLMModelCount:            llmModelCount,
-		LLMReady:                 llmReady,
-		AllowPrivateLLMEndpoints: u.IsAdmin() || u.AllowPrivateLLMEndpoints,
+		User:                      user,
+		Username:                  u.Username,
+		DisplayName:               u.DisplayName,
+		Email:                     u.Email,
+		Role:                      u.Role,
+		MaxPods:                   s.effectiveUserMaxPods(u),
+		MaxRunningPods:            firstPosInt(u.MaxRunningPods, s.deps.Cfg.DefaultUserMaxRunningPods),
+		MaxTotalCPUs:              firstPosFloat(u.MaxTotalCPUs, s.deps.Cfg.DefaultUserMaxCPUs),
+		MaxTotalMemoryMB:          firstPosInt64(u.MaxTotalMemoryMB, s.deps.Cfg.DefaultUserMaxMemoryMB),
+		AuthMode:                  s.deps.Cfg.EffectiveAuthMode(),
+		SearXNGEnabled:            s.deps.SearXNGEnabled,
+		STTEnabled:                sttEnabled,
+		TTSEnabled:                ttsEnabled,
+		DefaultModel:              llmSummary.DefaultName,
+		VisionModel:               llmSummary.DefaultVisionName,
+		LLMBaseURL:                "",
+		DefaultLLMModelID:         llmSummary.DefaultID,
+		DefaultLLMModelName:       llmSummary.DefaultName,
+		DefaultVisionLLMModelID:   llmSummary.DefaultVisionID,
+		DefaultVisionLLMModelName: llmSummary.DefaultVisionName,
+		LLMModelCount:             llmSummary.ModelCount,
+		LLMReady:                  llmSummary.Ready,
+		AllowPrivateLLMEndpoints:  !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
 		MaxBotHops:             s.deps.Cfg.MaxBotHops,
 		DefaultPodCPUs:         s.deps.Cfg.DefaultPodCPUs,
 		DefaultPodMemoryMB:     s.deps.Cfg.DefaultPodMemoryMB,
@@ -1460,7 +1464,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		PodID:         created.ID,
 		Name:          created.Slug,
 		DisplayName:   defaultBotDisplayName,
-		Model:         s.deps.Cfg.LLMDefaultModel,
+		Model:         "",
 		ContextWindow: 0, // inherit from resolved model / server default
 		DefaultCwd:    "/workspace",
 		State:         model.BotStateSleeping,
@@ -2311,9 +2315,6 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if strings.TrimSpace(req.Model) == "" {
-		req.Model = s.deps.Cfg.LLMDefaultModel
-	}
 	if req.ContextWindow < 0 {
 		writeError(w, http.StatusBadRequest, "context_window must be >= 0")
 		return
@@ -2670,24 +2671,19 @@ func (s *Server) resolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 		return resolver.ResolveBotModel(ctx, pod, bot, purpose)
 	}
 	modelName := strings.TrimSpace(bot.Model)
-	if modelName == "" {
-		modelName = strings.TrimSpace(s.deps.Cfg.LLMDefaultModel)
-	}
-	hasVision := strings.TrimSpace(bot.VisionModel) != "" || strings.TrimSpace(s.deps.Cfg.LLMVisionModel) != ""
+	hasVision := strings.TrimSpace(bot.VisionModel) != ""
 	if purpose == "vision" {
 		if v := strings.TrimSpace(bot.VisionModel); v != "" {
-			modelName = v
-		} else if v := strings.TrimSpace(s.deps.Cfg.LLMVisionModel); v != "" {
 			modelName = v
 		}
 	}
 	return &model.LLMTarget{
-		EndpointID:     "_env_default",
-		BaseURL:        s.deps.Cfg.LLMBaseURL,
+		EndpointID:     "_test_client",
+		BaseURL:        "",
 		ModelID:        modelName,
 		DisplayName:    modelName,
 		ContextWindow:  s.deps.Cfg.DefaultContextTokens,
-		MaxTokens:      s.deps.Cfg.LLMMaxTokens,
+		MaxTokens:      config.DefaultLLMMaxTokens,
 		SupportsTools:  true,
 		SupportsVision: hasVision,
 		IsEnvFallback:  true,
@@ -3421,7 +3417,7 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
-	bot, _, ok := s.requireUnlockedBot(w, r)
+	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
 		return
 	}
@@ -3436,6 +3432,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Content) == "" {
 		writeError(w, http.StatusBadRequest, "content cannot be empty")
+		return
+	}
+	if !s.requireBotLLMReady(w, r, pod, bot, false) {
 		return
 	}
 	if s.deps.Actor == nil {
@@ -3455,7 +3454,11 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
-	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireBotLLMReady(w, r, pod, bot, true) {
 		return
 	}
 	var req model.InterviewReplyRequest
@@ -3475,12 +3478,15 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 // cancellation) for a pending secret_prompt. It never logs req.Value.
 func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	if s.deps.Actor == nil {
-		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
-		return
-	}
 	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
+		return
+	}
+	if !s.requireBotLLMReady(w, r, pod, bot, false) {
+		return
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
 	if pod.Encrypted && s.deps.Vault != nil {
@@ -4150,7 +4156,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 				PodID:         pod.ID,
 				Name:          ent.Name,
 				DisplayName:   ent.Name,
-				Model:         s.deps.Cfg.LLMDefaultModel,
+				Model:         "",
 				ContextWindow: 0, // inherit from resolved model / server default
 				DefaultCwd:    "/workspace",
 				State:         model.BotStateSleeping,
@@ -4571,7 +4577,11 @@ func (s *Server) handleResumeHops(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
-	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireBotLLMReady(w, r, pod, bot, true) {
 		return
 	}
 	n, err := s.deps.Actor.ResumeBotHops(r.Context(), r.PathValue("botID"))
@@ -4583,20 +4593,36 @@ func (s *Server) handleResumeHops(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireBotLLMReady(w, r, pod, bot, true) {
+		return
+	}
 	if s.deps.Actor == nil {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
-	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
-		return
-	}
 	cp, err := s.deps.Actor.CompactBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
-		if errors.Is(err, model.ErrPodLocked) {
+		log.Printf("ratchet [ERROR] compact (%s/%s): %v", pod.Slug, bot.Name, err)
+		switch {
+		case errors.Is(err, model.ErrPodLocked):
 			s.writeStoreError(w, err)
-			return
+		case errors.Is(err, model.ErrNoLLMConfigured):
+			writeError(w, http.StatusConflict, "no working LLM model configured — set one up in Account → Models")
+		case errors.Is(err, model.ErrBotModelUnavailable):
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, secrets.ErrKeyUnavailable) || errors.Is(err, secrets.ErrDecryptFailed):
+			writeError(w, http.StatusInternalServerError, "server secrets key unavailable — contact administrator")
+		case errors.Is(err, llm.ErrSSRFBlocked):
+			writeError(w, http.StatusBadRequest, "LLM endpoint blocked by server policy")
+		case strings.Contains(err.Error(), "compaction: LLM summary:") || strings.Contains(err.Error(), "compaction: resolve LLM model:") || strings.Contains(err.Error(), "http://") || strings.Contains(err.Error(), "https://"):
+			writeError(w, http.StatusBadGateway, "compaction failed: LLM provider request failed (check server logs for details)")
+		default:
+			writeError(w, http.StatusBadRequest, err.Error())
 		}
-		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, cp)
@@ -4797,6 +4823,11 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, err.Error())
 			return
 		}
+	}
+	// Gate strictly AFTER VerifyWebhook so unauthenticated callers cannot probe
+	// whether the pod owner has configured an LLM model.
+	if !s.requireBotLLMReady(w, r, pod, target, false) {
+		return
 	}
 	if s.deps.Actor == nil {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")

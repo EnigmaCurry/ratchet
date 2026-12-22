@@ -31,7 +31,6 @@ func TestResolveToolErrorEndpointRemoved(t *testing.T) {
 		OwnerUser:            "owner@example.com",
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 		MaxBotHops:           12,
 	}

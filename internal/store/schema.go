@@ -342,6 +342,7 @@ var schemaStatements = []string{
 		tts_pronunciations_json TEXT NOT NULL DEFAULT '',
 		push_prefs_json TEXT NOT NULL DEFAULT '{}',
 		default_llm_model_id TEXT NOT NULL DEFAULT '',
+		default_vision_llm_model_id TEXT NOT NULL DEFAULT '',
 		updated_at     INTEGER NOT NULL DEFAULT 0
 	);`,
 

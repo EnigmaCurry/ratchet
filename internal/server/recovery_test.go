@@ -88,8 +88,6 @@ func TestUnlockEncryptedPodTriggersDeferredRestartRecovery(t *testing.T) {
 		WebAuthnOrigin:   "https://ratchet.d.rymcg.tech",
 		DataDir:          filepath.Join(tmp, "data"),
 		BlobsDir:         filepath.Join(tmp, "blobs"),
-		LLMDefaultModel:  "Qwen4-35B-A3B",
-		LLMMaxTokens:     8192,
 		MaxBotHops:       12,
 	}
 

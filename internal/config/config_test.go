@@ -5,42 +5,52 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 )
 
-func TestBifrostDefaultsAndTokenLoading(t *testing.T) {
+func TestLegacyLLMEnvReaderAndTokenLoading(t *testing.T) {
 	for _, k := range []string{
 		"RATCHET_LLM_BASE_URL", "RATCHET_BIFROST_URL",
 		"RATCHET_LLM_API_KEY", "RATCHET_BIFROST_TOKEN", "BIFROST_API_KEY",
 		"RATCHET_LLM_API_KEY_FILE", "RATCHET_BIFROST_TOKEN_FILE",
+		"RATCHET_LLM_DEFAULT_MODEL", "RATCHET_LLM_VISION_MODEL",
+		"RATCHET_LLM_MAX_CONCURRENT", "LLM_MAX_CONCURRENT", "RATCHET_LLM_MAX_TOKENS",
 	} {
 		t.Setenv(k, "")
 	}
 
-	cfg := config.FromEnv()
-	if cfg.LLMBaseURL != "http://bifrost:8080/v1" {
-		t.Fatalf("expected default bifrost URL, got %q", cfg.LLMBaseURL)
-	}
-	if cfg.LLMAPIKey != "" {
-		t.Fatalf("expected empty token by default, got %q", cfg.LLMAPIKey)
+	// When unset, ReadLegacyLLMEnv returns empty (no synthesized default URL).
+	leg := config.ReadLegacyLLMEnv()
+	if leg.BaseURL != "" || leg.APIKey != "" || len(leg.SetVars) != 0 {
+		t.Fatalf("expected empty LegacyLLMEnv when unset, got %+v", leg)
 	}
 
-	// Token file with leading "Bearer " prefix is normalized cleanly
+	// Token file with leading "Bearer " prefix is normalized cleanly.
 	secretFile := filepath.Join(t.TempDir(), "bifrost.token")
 	if err := os.WriteFile(secretFile, []byte("Bearer bf-secret-123\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("RATCHET_BIFROST_URL", "https://bifrost.d.rymcg.tech/v1/")
 	t.Setenv("RATCHET_BIFROST_TOKEN_FILE", secretFile)
+	t.Setenv("RATCHET_LLM_VISION_MODEL", "Qwen2.5-VL-7B-Instruct")
+	t.Setenv("RATCHET_LLM_MAX_CONCURRENT", "3")
+	t.Setenv("RATCHET_LLM_MAX_TOKENS", "12000")
 
-	cfg = config.FromEnv()
-	if cfg.LLMBaseURL != "https://bifrost.d.rymcg.tech/v1" {
-		t.Fatalf("unexpected bifrost URL: %q", cfg.LLMBaseURL)
+	leg = config.ReadLegacyLLMEnv()
+	if leg.BaseURL != "https://bifrost.d.rymcg.tech/v1" {
+		t.Fatalf("unexpected legacy URL: %q", leg.BaseURL)
 	}
-	if cfg.LLMAPIKey != "bf-secret-123" {
-		t.Fatalf("expected normalized token bf-secret-123, got %q", cfg.LLMAPIKey)
+	if leg.APIKey != "bf-secret-123" {
+		t.Fatalf("expected normalized token bf-secret-123, got %q", leg.APIKey)
+	}
+	if leg.VisionModel != "Qwen2.5-VL-7B-Instruct" || leg.MaxConcurrent != 3 || leg.MaxTokens != 12000 {
+		t.Fatalf("unexpected legacy model/limits: %+v", leg)
+	}
+	if len(leg.SetVars) != 5 {
+		t.Fatalf("expected 5 set legacy vars, got %v", leg.SetVars)
 	}
 }
 
@@ -72,20 +82,7 @@ func TestDockerContextResolution(t *testing.T) {
 	}
 }
 
-func TestLLMVisionModelConfig(t *testing.T) {
-	t.Setenv("RATCHET_LLM_VISION_MODEL", "Qwen2.5-VL-7B-Instruct")
-	cfg := config.FromEnv()
-	if cfg.LLMVisionModel != "Qwen2.5-VL-7B-Instruct" {
-		t.Fatalf("LLMVisionModel = %q", cfg.LLMVisionModel)
-	}
-	t.Setenv("RATCHET_LLM_VISION_MODEL", "")
-	cfg = config.FromEnv()
-	if cfg.LLMVisionModel != "" {
-		t.Fatalf("expected empty LLMVisionModel by default, got %q", cfg.LLMVisionModel)
-	}
-}
-
-func TestSTTConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
+func TestSTTConfigDefaultsAndLegacyKeyCompatibility(t *testing.T) {
 	t.Setenv("RATCHET_STT_BASE_URL", "")
 	t.Setenv("RATCHET_TRANSCRIBE_URL", "")
 	t.Setenv("RATCHET_STT_API_KEY", "")
@@ -103,7 +100,9 @@ func TestSTTConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 		t.Fatalf("expected clean transcript mode, got %q", cfg.STTTranscriptMode)
 	}
 
-	// Sharing the Bifrost URL automatically reuses LLMAPIKey when STTAPIKey is unset.
+	// Legacy compatibility: when RATCHET_LLM_API_KEY is present and STT URL
+	// matches the legacy LLM URL without an explicit STT key, STT keeps
+	// inheriting the key and produces a deprecation warning naming explicit vars.
 	t.Setenv("RATCHET_LLM_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1")
 	t.Setenv("RATCHET_LLM_API_KEY", "bf-tok")
 	t.Setenv("RATCHET_STT_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1/")
@@ -113,21 +112,54 @@ func TestSTTConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 	if cfg.STTBaseURL != "https://llm.mrfusion-nvidia.rymcg.tech/v1" {
 		t.Fatalf("unexpected STTBaseURL: %q", cfg.STTBaseURL)
 	}
-	if cfg.STTAPIKey != "bf-tok" {
-		t.Fatalf("expected STTAPIKey fallback to LLMAPIKey, got %q", cfg.STTAPIKey)
+	if cfg.STTAPIKey != "bf-tok" || !cfg.STTAPIKeyInheritedLegacy {
+		t.Fatalf("expected STTAPIKey to inherit legacy RATCHET_LLM_API_KEY for upgrade compat, got key=%q inherited=%v", cfg.STTAPIKey, cfg.STTAPIKeyInheritedLegacy)
+	}
+	warns := cfg.DeprecatedVoiceKeyWarnings()
+	if len(warns) != 1 || !strings.Contains(warns[0], "RATCHET_STT_API_KEY") || strings.Contains(warns[0], "bf-tok") {
+		t.Fatalf("expected 1 STT deprecation warning naming RATCHET_STT_API_KEY (without secret value), got %v", warns)
+	}
+
+	// Explicit RATCHET_STT_API_KEY wins and emits zero deprecation warning.
+	t.Setenv("RATCHET_STT_API_KEY", "stt-explicit")
+	cfg = config.FromEnv()
+	if cfg.STTAPIKey != "stt-explicit" || cfg.STTAPIKeyInheritedLegacy {
+		t.Fatalf("expected explicit STTAPIKey without legacy flag, got key=%q inherited=%v", cfg.STTAPIKey, cfg.STTAPIKeyInheritedLegacy)
+	}
+	if len(cfg.DeprecatedVoiceKeyWarnings()) != 0 {
+		t.Fatalf("expected 0 warnings when explicit STT key is set, got %v", cfg.DeprecatedVoiceKeyWarnings())
 	}
 	if cfg.STTTranscriptMode != "verbatim" {
 		t.Fatalf("expected verbatim transcript mode, got %q", cfg.STTTranscriptMode)
 	}
+
+	// No legacy env -> no inheritance and no warning.
+	t.Setenv("RATCHET_STT_API_KEY", "")
+	t.Setenv("RATCHET_LLM_API_KEY", "")
+	t.Setenv("RATCHET_LLM_BASE_URL", "")
+	cfg = config.FromEnv()
+	if cfg.STTAPIKey != "" || cfg.STTAPIKeyInheritedLegacy || len(cfg.DeprecatedVoiceKeyWarnings()) != 0 {
+		t.Fatalf("expected no STT inheritance when legacy env is unset, got key=%q inherited=%v warns=%v", cfg.STTAPIKey, cfg.STTAPIKeyInheritedLegacy, cfg.DeprecatedVoiceKeyWarnings())
+	}
+
+	// Default legacy bifrost URL match (RATCHET_LLM_BASE_URL unset, RATCHET_LLM_API_KEY set) still inherits cleanly.
+	t.Setenv("RATCHET_LLM_API_KEY", "bf-default-tok")
+	t.Setenv("RATCHET_STT_BASE_URL", "http://bifrost:8080/v1")
+	cfg = config.FromEnv()
+	if cfg.STTAPIKey != "bf-default-tok" || !cfg.STTAPIKeyInheritedLegacy || len(cfg.DeprecatedVoiceKeyWarnings()) != 1 {
+		t.Fatalf("expected default bifrost URL inheritance + warning, got key=%q inherited=%v warns=%v", cfg.STTAPIKey, cfg.STTAPIKeyInheritedLegacy, cfg.DeprecatedVoiceKeyWarnings())
+	}
 }
 
-func TestTTSConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
+func TestTTSConfigDefaultsAndLegacyKeyCompatibility(t *testing.T) {
 	for _, k := range []string{
 		"RATCHET_TTS_BASE_URL", "RATCHET_PHONON_BASE_URL",
 		"RATCHET_TTS_API_KEY", "RATCHET_PHONON_API_KEY",
 		"RATCHET_TTS_API_KEY_FILE", "RATCHET_PHONON_API_KEY_FILE",
 		"RATCHET_TTS_DEFAULT_VOICE",
-		"RATCHET_LLM_BASE_URL", "RATCHET_LLM_API_KEY",
+		"RATCHET_LLM_BASE_URL", "RATCHET_BIFROST_URL",
+		"RATCHET_LLM_API_KEY", "RATCHET_LLM_API_KEY_FILE",
+		"RATCHET_BIFROST_TOKEN", "RATCHET_BIFROST_TOKEN_FILE", "BIFROST_API_KEY",
 	} {
 		t.Setenv(k, "")
 	}
@@ -151,20 +183,45 @@ func TestTTSConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 		t.Fatalf("unexpected TTSDefaultVoice: %q", cfg.TTSDefaultVoice)
 	}
 
-	// Sharing the Bifrost URL automatically reuses LLMAPIKey when TTSAPIKey is unset.
+	// Legacy compatibility via RATCHET_LLM_API_KEY_FILE (matching URL): TTS inherits key + emits deprecation warning.
+	keyFile := filepath.Join(t.TempDir(), "legacy-llm.key")
+	if err := os.WriteFile(keyFile, []byte("Bearer bf-file-tok\n"), 0o600); err != nil {
+		t.Fatalf("write keyFile: %v", err)
+	}
 	t.Setenv("RATCHET_TTS_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1/")
 	t.Setenv("RATCHET_LLM_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1")
-	t.Setenv("RATCHET_LLM_API_KEY", "bf-tok")
+	t.Setenv("RATCHET_LLM_API_KEY_FILE", keyFile)
 	cfg = config.FromEnv()
-	if cfg.TTSAPIKey != "bf-tok" {
-		t.Fatalf("expected TTSAPIKey fallback to LLMAPIKey, got %q", cfg.TTSAPIKey)
+	if cfg.TTSAPIKey != "bf-file-tok" || !cfg.TTSAPIKeyInheritedLegacy {
+		t.Fatalf("expected TTSAPIKey to inherit legacy RATCHET_LLM_API_KEY_FILE, got key=%q inherited=%v", cfg.TTSAPIKey, cfg.TTSAPIKeyInheritedLegacy)
+	}
+	warns := cfg.DeprecatedVoiceKeyWarnings()
+	if len(warns) != 1 || !strings.Contains(warns[0], "RATCHET_TTS_API_KEY") || strings.Contains(warns[0], "bf-file-tok") {
+		t.Fatalf("expected 1 TTS deprecation warning naming RATCHET_TTS_API_KEY (without secret value), got %v", warns)
 	}
 
-	// An explicit TTS key wins over the LLM fallback.
+	// Non-matching URL does NOT inherit legacy LLM key.
+	t.Setenv("RATCHET_TTS_BASE_URL", "https://other-tts.example.com/v1")
+	cfg = config.FromEnv()
+	if cfg.TTSAPIKey != "" || cfg.TTSAPIKeyInheritedLegacy || len(cfg.DeprecatedVoiceKeyWarnings()) != 0 {
+		t.Fatalf("non-matching TTS URL must not inherit legacy key, got key=%q inherited=%v warns=%v", cfg.TTSAPIKey, cfg.TTSAPIKeyInheritedLegacy, cfg.DeprecatedVoiceKeyWarnings())
+	}
+
+	// Explicit RATCHET_TTS_API_KEY wins over legacy LLM key with zero warnings.
+	t.Setenv("RATCHET_TTS_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1/")
 	t.Setenv("RATCHET_TTS_API_KEY", "tts-tok")
 	cfg = config.FromEnv()
-	if cfg.TTSAPIKey != "tts-tok" {
-		t.Fatalf("expected explicit TTSAPIKey, got %q", cfg.TTSAPIKey)
+	if cfg.TTSAPIKey != "tts-tok" || cfg.TTSAPIKeyInheritedLegacy || len(cfg.DeprecatedVoiceKeyWarnings()) != 0 {
+		t.Fatalf("expected explicit TTSAPIKey without legacy flag/warnings, got key=%q inherited=%v warns=%v", cfg.TTSAPIKey, cfg.TTSAPIKeyInheritedLegacy, cfg.DeprecatedVoiceKeyWarnings())
+	}
+
+	// No legacy env -> no inheritance.
+	t.Setenv("RATCHET_TTS_API_KEY", "")
+	t.Setenv("RATCHET_LLM_API_KEY_FILE", "")
+	t.Setenv("RATCHET_LLM_BASE_URL", "")
+	cfg = config.FromEnv()
+	if cfg.TTSAPIKey != "" || cfg.TTSAPIKeyInheritedLegacy || len(cfg.DeprecatedVoiceKeyWarnings()) != 0 {
+		t.Fatalf("expected no TTS inheritance when legacy env is unset, got key=%q inherited=%v warns=%v", cfg.TTSAPIKey, cfg.TTSAPIKeyInheritedLegacy, cfg.DeprecatedVoiceKeyWarnings())
 	}
 }
 

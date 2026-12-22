@@ -385,12 +385,18 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.LLMRouter != nil && (req.AllowPrivateLLMEndpoints != nil || req.Role != nil) {
+	if s.deps.LLMRouter != nil && (req.AllowPrivateLLMEndpoints != nil || req.Role != nil || req.Disabled != nil) {
 		if eps, eerr := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), updated.ID); eerr == nil {
 			for _, ep := range eps {
 				s.deps.LLMRouter.InvalidateEndpoint(ep.ID)
 			}
 		}
+	}
+	if req.Disabled != nil {
+		// Disabling/re-enabling a grantor can affect grantees' llm_ready state too.
+		s.publishAccountLLMUpdated("")
+	} else if req.AllowPrivateLLMEndpoints != nil || req.Role != nil {
+		s.publishAccountLLMUpdated(updated.ID)
 	}
 	if updated.Disabled {
 		_ = s.deps.Store.DeleteAllAuthSessions(r.Context(), updated.ID)

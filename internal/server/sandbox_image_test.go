@@ -49,7 +49,6 @@ func newSandboxImageFixture(t *testing.T) *sandboxImageFixture {
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
 		SandboxImage:         testOperatorImage,
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 	}
 	srv := server.New(server.Deps{

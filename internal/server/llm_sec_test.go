@@ -500,19 +500,7 @@ func TestSecRegression_TenantAuthzCSRFAndFlagRevocation(t *testing.T) {
 //    internal secrets key file path.
 func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 	ctx := context.Background()
-	const envKey = "sk-server-env-secret-key-999999"
 	const userKey = "sk-user-owned-secret-key-111111"
-
-	var envSawAuth []string
-	var envMu sync.Mutex
-	envSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		envMu.Lock()
-		envSawAuth = append(envSawAuth, r.Header.Get("Authorization"))
-		envMu.Unlock()
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"env\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
-	}))
-	defer envSrv.Close()
 
 	var userSawAuth []string
 	var userMu sync.Mutex
@@ -541,11 +529,6 @@ func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 		AuthUserHeader:       "X-Test-User",
 		DataDir:              dir,
 		SecretsKeyFile:       keyPath,
-		LLMBaseURL:           envSrv.URL + "/v1",
-		LLMAPIKey:            envKey,
-		LLMDefaultModel:      "env-default",
-		LLMMaxConcurrent:     1,
-		LLMMaxTokens:         16384,
 		DefaultContextTokens: 262144,
 	}
 	router := llm.NewRouter(st, sealer, cfg)
@@ -597,7 +580,7 @@ func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 	botNoKey, _ := st.CreateBot(ctx, model.Bot{PodID: alicePod.ID, Name: "bnokey", LLMModelID: mNoKey.ID})
 	botEnv, _ := st.CreateBot(ctx, model.Bot{PodID: alicePod.ID, Name: "benv"})
 
-	// 1. User endpoint with empty API key must NOT get server envKey!
+	// 1. User endpoint with empty API key must NOT send any Authorization header.
 	t1, err := router.ResolveBotModel(ctx, alicePod, botNoKey, "chat")
 	if err != nil {
 		t.Fatalf("resolve botNoKey: %v", err)
@@ -607,27 +590,17 @@ func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 	}
 	userMu.Lock()
 	for _, a := range userSawAuth {
-		if strings.Contains(a, envKey) {
+		if a != "" {
 			userMu.Unlock()
-			t.Fatalf("CRITICAL: Server envKey was sent to user-supplied endpoint!")
+			t.Fatalf("unexpected Authorization header sent to keyless endpoint: %q", a)
 		}
 	}
 	userMu.Unlock()
 
-	// 2. Unconfigured bot falls back to envSrv with envKey.
-	tEnv, err := router.ResolveBotModel(ctx, alicePod, botEnv, "chat")
-	if err != nil || !tEnv.IsEnvFallback {
-		t.Fatalf("expected env fallback, got %+v err=%v", tEnv, err)
+	// 2. Unconfigured bot with no account default fails closed with ErrNoLLMConfigured (Stage 2: no env fallback).
+	if _, err := router.ResolveBotModel(ctx, alicePod, botEnv, "chat"); !errors.Is(err, model.ErrNoLLMConfigured) || !errors.Is(err, model.ErrBotModelUnavailable) {
+		t.Fatalf("expected fail-closed ErrNoLLMConfigured+ErrBotModelUnavailable, got err=%v", err)
 	}
-	if _, err := router.CompleteStream(ctx, model.ChatRequest{Target: tEnv, Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil); err != nil {
-		t.Fatalf("complete botEnv: %v", err)
-	}
-	envMu.Lock()
-	if len(envSawAuth) != 1 || envSawAuth[0] != "Bearer "+envKey {
-		envMu.Unlock()
-		t.Fatalf("expected envSrv to receive Bearer envKey, got %v", envSawAuth)
-	}
-	envMu.Unlock()
 
 	// 3. Foreign model on Bob's bot fails closed and does NOT leak Alice's display_name!
 	bobPod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: bob.ID, CreatedBy: bob.ID, Slug: "bpod"})

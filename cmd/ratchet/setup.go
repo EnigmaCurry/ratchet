@@ -32,6 +32,8 @@ Commands:
   service systemd               Print a hardened systemd service unit (--user for rootless)
   auth bootstrap|invite|users|sessions|revoke-all
                                 Manage FIDO2 setup tokens, invites, users, and login sessions
+  llm list|add-endpoint|add-model|set-default|test
+                                Manage per-user LLM endpoints, models, and account defaults
   ssh-login|ssh-config|ssh-proxy
                                 Pair workstation and tunnel SSH-over-WebSocket into Pods
   vault-reset                   Reset zero-knowledge Vault configuration
@@ -77,9 +79,6 @@ type initOptions struct {
 	AuthMode      string
 	OwnerUser     string
 	ListenAddr    string
-	LLMURL        string
-	LLMKey        string
-	LLMModel      string
 	DockerHost    string
 	SkipRegister  bool
 	NonInteract   bool
@@ -99,9 +98,6 @@ func runInit(args []string) int {
 	fs.StringVar(&opt.AuthMode, "auth-mode", "fido", "Auth mode: fido or proxy")
 	fs.StringVar(&opt.OwnerUser, "owner-user", "owner", "Default owner username/email for FIDO bootstrap")
 	fs.StringVar(&opt.ListenAddr, "listen-addr", "", "HTTPS listen address (default :443 for ACME/files, 127.0.0.1:8443 for selfsigned)")
-	fs.StringVar(&opt.LLMURL, "llm-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL")
-	fs.StringVar(&opt.LLMKey, "llm-key", "", "LLM API key / bearer token")
-	fs.StringVar(&opt.LLMModel, "llm-model", "gpt-4o", "Default LLM model name")
 	fs.StringVar(&opt.DockerHost, "docker-host", "", "Container runtime socket/host (auto-detected if empty)")
 	fs.BoolVar(&opt.SkipRegister, "skip-register", false, "Skip automatic acme-dns registration")
 	fs.BoolVar(&opt.NonInteract, "non-interactive", false, "Use flags/defaults without interactive prompts")
@@ -166,9 +162,6 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 		if opt.TLSMode == "acme-alpn" || opt.TLSMode == "acme-dns" {
 			opt.ACMEEmail = ask("Let's Encrypt contact email (optional)", opt.ACMEEmail)
 		}
-		opt.LLMURL = ask("LLM API base URL", opt.LLMURL)
-		opt.LLMKey = ask("LLM API key (optional)", opt.LLMKey)
-		opt.LLMModel = ask("Default LLM model", opt.LLMModel)
 	}
 
 	if opt.EnvFile == "" {
@@ -227,15 +220,7 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 	if opt.DockerHost != "" {
 		fmt.Fprintf(&b, "RATCHET_DOCKER_HOST=%s\n", envQuote(opt.DockerHost))
 	}
-	if opt.LLMURL != "" {
-		fmt.Fprintf(&b, "RATCHET_LLM_BASE_URL=%s\n", envQuote(opt.LLMURL))
-	}
-	if opt.LLMKey != "" {
-		fmt.Fprintf(&b, "RATCHET_LLM_API_KEY=%s\n", envQuote(opt.LLMKey))
-	}
-	if opt.LLMModel != "" {
-		fmt.Fprintf(&b, "RATCHET_LLM_DEFAULT_MODEL=%s\n", envQuote(opt.LLMModel))
-	}
+	fmt.Fprintln(&b, "# LLM endpoints and models are configured per user during web onboarding or via `ratchet llm`.")
 
 	tmp := opt.EnvFile + ".tmp"
 	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
@@ -675,27 +660,27 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		add("fuse", "PASS", fmt.Sprintf("%s present", fusePath))
 	}
 
-	// 7. LLM endpoint reachability (best-effort)
-	if strings.TrimSpace(cfg.LLMBaseURL) == "" {
-		add("llm", "WARN", "RATCHET_LLM_BASE_URL not configured")
+	// 7. Per-user LLM configuration in SQLite (no daemon-level LLM env vars)
+	if _, serr := os.Stat(cfg.DBPath); serr != nil {
+		add("llm", "PASS", "no database yet (configure LLM endpoints/models on first sign-in or via `ratchet llm`)")
+	} else if st, oerr := store.Open(cfg.DBPath); oerr != nil {
+		add("llm", "WARN", fmt.Sprintf("cannot inspect LLM config in %s: %v", cfg.DBPath, oerr))
 	} else {
-		httpc := deps.HTTPClient
-		if httpc == nil {
-			httpc = &http.Client{Timeout: 3 * time.Second}
+		epCount, modelCount, cerr := st.CountLLMEndpointsAndModels(ctx)
+		_ = st.Close()
+		if cerr != nil {
+			add("llm", "WARN", fmt.Sprintf("cannot query LLM tables: %v", cerr))
+		} else if epCount == 0 {
+			add("llm", "PASS", "0 LLM endpoints configured yet (configure on first sign-in or via `ratchet llm`)")
+		} else {
+			add("llm", "PASS", fmt.Sprintf("%d LLM endpoint(s), %d model(s) configured in database", epCount, modelCount))
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.LLMBaseURL, "/")+"/models", nil)
-		if err == nil {
-			if cfg.LLMAPIKey != "" {
-				req.Header.Set("Authorization", "Bearer "+cfg.LLMAPIKey)
-			}
-			resp, derr := httpc.Do(req)
-			if derr != nil {
-				add("llm", "WARN", fmt.Sprintf("%s unreachable: %v", cfg.LLMBaseURL, derr))
-			} else {
-				_ = resp.Body.Close()
-				add("llm", "PASS", fmt.Sprintf("%s responded HTTP %d", cfg.LLMBaseURL, resp.StatusCode))
-			}
-		}
+	}
+	if leg := config.ReadLegacyLLMEnv(); len(leg.SetVars) > 0 {
+		add("llm-legacy-env", "WARN", fmt.Sprintf("deprecated daemon LLM env vars still set (%s); remove after one-time upgrade import", strings.Join(leg.SetVars, ", ")))
+	}
+	for _, w := range cfg.DeprecatedVoiceKeyWarnings() {
+		add("voice-legacy-key", "WARN", w)
 	}
 
 	return checks

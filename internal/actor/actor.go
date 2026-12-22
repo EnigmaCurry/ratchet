@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/tone"
 	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/EnigmaCurry/ratchet/internal/voicestyle"
@@ -372,9 +376,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				notice := formatModelUnavailableNotice(targetBotID, unavail)
 				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
 			} else {
+				log.Printf("ratchet [ERROR] llm resolve (%s/%s): %v", pod.Slug, bot.Name, rerr)
 				summary := "LLM model could not be resolved"
-				e.recordLog("error", "llm", pod, bot, summary, rerr.Error())
-				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, rerr.Error()))
+				safeDetail := sanitizeResolveError(rerr)
+				e.recordLog("error", "llm", pod, bot, summary, safeDetail)
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n%s", summary, safeDetail))
 			}
 			finishTurnEvents(model.MailboxFailed)
 			measureOnEarlyExit()
@@ -606,24 +612,41 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				continue
 			}
 			modelName := req.Model
-			endpointLabel := e.deps.Cfg.LLMBaseURL
-			if target != nil && target.BaseURL != "" {
-				endpointLabel = target.BaseURL
+			if target != nil && target.Granted {
+				log.Printf("ratchet [ERROR] llm granted (%s/%s): model=%s endpoint=%s: %v", pod.Slug, bot.Name, modelName, target.BaseURL, lerr)
+				summary := fmt.Sprintf("LLM request failed (model=%s, shared endpoint)", modelName)
+				clientDetail := "The shared LLM provider returned an error or is currently unreachable. Contact your administrator or select a different model."
+				e.recordLog("error", "llm", pod, bot, summary, clientDetail)
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n%s", summary, clientDetail))
+			} else {
+				endpointLabel := "configured endpoint"
+				if target != nil && target.BaseURL != "" {
+					endpointLabel = target.BaseURL
+				}
+				summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, endpointLabel)
+				e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
 			}
-			summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, endpointLabel)
-			e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
-			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
 			finishTurnEvents(model.MailboxFailed)
 			measureOnEarlyExit()
 			return
 		}
 		if resp.VisionFallbackError != "" && !visionWarned {
 			visionWarned = true
-			e.recordLog("warn", "llm-vision", pod, bot,
-				fmt.Sprintf("Multimodal vision rejected by %s", req.Model), resp.VisionFallbackError)
-			notice := fmt.Sprintf("**Vision input rejected by %s.**\n\nUpstream error:\n```\n%s\n```\n\nEnable `mmproj` for this model in the llama.cpp `models.ini`, or set a Vision Model in Bot Settings / `RATCHET_LLM_VISION_MODEL`.",
-				req.Model, resp.VisionFallbackError)
-			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
+			if target != nil && target.Granted {
+				log.Printf("ratchet [WARN] llm-vision granted (%s/%s): model=%s endpoint=%s: %s", pod.Slug, bot.Name, req.Model, target.BaseURL, resp.VisionFallbackError)
+				e.recordLog("warn", "llm-vision", pod, bot,
+					fmt.Sprintf("Multimodal vision rejected by %s (shared endpoint)", req.Model),
+					"Shared model rejected image input")
+				notice := fmt.Sprintf("**Vision input rejected by %s.**\n\nThis shared model rejected image input. Choose a vision-capable model in Bot Settings or contact your administrator.", req.Model)
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
+			} else {
+				e.recordLog("warn", "llm-vision", pod, bot,
+					fmt.Sprintf("Multimodal vision rejected by %s", req.Model), resp.VisionFallbackError)
+				notice := fmt.Sprintf("**Vision input rejected by %s.**\n\nUpstream error:\n```\n%s\n```\n\nEnable `mmproj` for this model or set a Vision Model in Bot Settings.",
+					req.Model, resp.VisionFallbackError)
+				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
+			}
 		}
 		if voiceFilter != nil {
 			voiceFilter.Flush()
@@ -696,8 +719,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
 			e.clearLiveStream(pod.ID, bot.ID)
-			endpointLabel := e.deps.Cfg.LLMBaseURL
-			if target != nil && target.BaseURL != "" {
+			endpointLabel := "configured endpoint"
+			if target != nil && target.Granted {
+				endpointLabel = "shared endpoint"
+			} else if target != nil && target.BaseURL != "" {
 				endpointLabel = target.BaseURL
 			}
 			summary := fmt.Sprintf("LLM returned an empty response (model=%s, finish_reason=%q)", req.Model, resp.FinishReason)
@@ -1144,20 +1169,20 @@ func (e *Engine) promptOverheadFor(pod model.Pod, bot model.Bot, target *model.L
 }
 
 // resolveBotModel resolves the runtime LLMTarget via the router when present,
-// or builds a fallback target from legacy bot/config fields (for unit tests
-// using a plain fake model.LLMClient).
+// or builds a fallback target from bot fields (for unit tests using a plain
+// fake model.LLMClient without an llm.Router).
 func (e *Engine) resolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
 	if resolver, ok := e.deps.LLM.(model.LLMResolver); ok && resolver != nil {
 		return resolver.ResolveBotModel(ctx, pod, bot, purpose)
 	}
 	modelName := e.modelFor(bot)
-	hasVision := strings.TrimSpace(bot.VisionModel) != "" || strings.TrimSpace(e.deps.Cfg.LLMVisionModel) != ""
+	hasVision := strings.TrimSpace(bot.VisionModel) != ""
 	if purpose == "vision" {
 		modelName = e.visionModelFor(bot)
 	}
 	return &model.LLMTarget{
-		EndpointID:     "_env_default",
-		BaseURL:        e.deps.Cfg.LLMBaseURL,
+		EndpointID:     "_test_client",
+		BaseURL:        "",
 		ModelID:        modelName,
 		DisplayName:    modelName,
 		ContextWindow:  e.deps.Cfg.DefaultContextTokens,
@@ -1187,17 +1212,40 @@ func (e *Engine) botWithResolvedContext(ctx context.Context, pod model.Pod, bot 
 	return bot, target
 }
 
+func sanitizeResolveError(err error) string {
+	switch {
+	case errors.Is(err, secrets.ErrKeyUnavailable), errors.Is(err, secrets.ErrDecryptFailed):
+		return "The server secrets key is unavailable or could not decrypt endpoint credentials. Contact your administrator."
+	case errors.Is(err, llm.ErrSSRFBlocked):
+		return "The configured endpoint URL is blocked by server SSRF policy."
+	case errors.Is(err, model.ErrNoLLMConfigured):
+		return "No working LLM model is configured for this account. Set one up in Account → Models & Endpoints."
+	default:
+		return "Could not resolve an LLM model for this bot. Check Account → Models & Endpoints or contact an administrator."
+	}
+}
+
 func formatModelUnavailableNotice(targetBotID string, err *model.BotModelUnavailableError) string {
 	purpose := err.Purpose
 	if purpose == "" {
 		purpose = "chat"
+	}
+	if err.IsAccountDefault {
+		label := err.ModelLabel
+		if label == "" {
+			label = "Account Default"
+		}
+		return fmt.Sprintf(
+			`<llm_model_unavailable bot_id=%q model_id=%q purpose=%q account_default="1">**Account Default LLM model unavailable (%s)** — %s. This bot will not fall back automatically. Configure or select a working default model in Account → Models &amp; Endpoints.</llm_model_unavailable>`,
+			targetBotID, err.ModelRowID, purpose, label, err.Reason,
+		)
 	}
 	label := err.ModelLabel
 	if label == "" {
 		label = err.ModelRowID
 	}
 	return fmt.Sprintf(
-		`<llm_model_unavailable bot_id=%q model_id=%q purpose=%q>**Selected LLM model unavailable (%s)** — %s. This bot will not fall back to another model automatically. Choose another model in Bot Settings → Model or switch it to your Account Default.</llm_model_unavailable>`,
+		`<llm_model_unavailable bot_id=%q model_id=%q purpose=%q account_default="0">**Selected LLM model unavailable (%s)** — %s. This bot will not fall back to another model automatically. Choose another model in Bot Settings → Model or switch it to your Account Default.</llm_model_unavailable>`,
 		targetBotID, err.ModelRowID, purpose, label, err.Reason,
 	)
 }
@@ -1242,19 +1290,13 @@ func (e *Engine) modelFor(bot model.Bot) string {
 	if bot.Model != "" {
 		return bot.Model
 	}
-	if e.deps.Cfg.LLMDefaultModel != "" {
-		return e.deps.Cfg.LLMDefaultModel
-	}
 	return "Qwen4-35B-A3B"
 }
 
-// visionModelFor returns the model to use when the prompt contains images:
-// the bot's VisionModel, else the daemon-wide LLMVisionModel, else the text model.
+// visionModelFor returns the model to use when the prompt contains images
+// (unit-test non-router fallback).
 func (e *Engine) visionModelFor(bot model.Bot) string {
 	if v := strings.TrimSpace(bot.VisionModel); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(e.deps.Cfg.LLMVisionModel); v != "" {
 		return v
 	}
 	return e.modelFor(bot)
@@ -1270,10 +1312,7 @@ func visionInChat(msgs []model.ChatMessage) bool {
 }
 
 func (e *Engine) maxTokens() int {
-	if e.deps.Cfg.LLMMaxTokens > 0 {
-		return e.deps.Cfg.LLMMaxTokens
-	}
-	return 16384
+	return config.DefaultLLMMaxTokens
 }
 
 // maxTruncationRetries caps automatic self-healing retries after a truncated

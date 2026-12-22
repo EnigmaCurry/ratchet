@@ -52,7 +52,6 @@ func newTaskTestEnvWithStore(t *testing.T, wrap func(*store.SQLiteStore) model.S
 		AuthUserHeader:       "X-Forwarded-User",
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 		MaxBotHops:           12,
 	}
@@ -617,7 +616,6 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 		AuthUserHeader:       "X-Forwarded-User",
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 		MaxBotHops:           12,
 	}
@@ -833,7 +831,6 @@ func TestPodArchivePreservesResolvedToolErrors(t *testing.T) {
 		AuthUserHeader:       "X-Forwarded-User",
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 		MaxBotHops:           12,
 	}

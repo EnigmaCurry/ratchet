@@ -1479,6 +1479,16 @@ func (s *fakeStore) SetUserDefaultLLMModel(ctx context.Context, user, modelRowID
 	return nil
 }
 
+func (s *fakeStore) SetUserDefaultVisionLLMModel(ctx context.Context, user, modelRowID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	us := s.userSettings[user]
+	us.User = user
+	us.DefaultVisionLLMModelID = modelRowID
+	s.userSettings[user] = us
+	return nil
+}
+
 func (s *fakeStore) CreateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1722,6 +1732,22 @@ func (s *fakeStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, e
 	return nil, nil
 }
 
+func (s *fakeStore) CreateLLMEndpointWithLimit(ctx context.Context, ep model.LLMEndpoint, maxPerUser int) (model.LLMEndpoint, error) {
+	return s.CreateLLMEndpoint(ctx, ep)
+}
+
+func (s *fakeStore) CreateLLMModelWithLimit(ctx context.Context, m model.LLMModel, maxPerEndpoint int) (model.LLMModel, error) {
+	return s.CreateLLMModel(ctx, m)
+}
+
+func (s *fakeStore) GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (model.UserLLMGrant, error) {
+	return model.UserLLMGrant{GranteeUserID: granteeUserID, GrantorUserID: grantorUserID, LLMModelID: llmModelID}, nil
+}
+
+func (s *fakeStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]model.UserLLMGrant, error) {
+	return nil, nil
+}
+
 func (s *fakeStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1731,6 +1757,12 @@ func (s *fakeStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func (s *fakeStore) CountLLMEndpointsAndModels(ctx context.Context) (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.llmEndpoints), len(s.llmModels), nil
 }
 
 // ---------------------------------------------------------------------------

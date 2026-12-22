@@ -67,6 +67,8 @@ func main() {
 			os.Exit(runSSHProxy(args[1:]))
 		case "auth":
 			os.Exit(runAuth(args[1:]))
+		case "llm":
+			os.Exit(runLLM(args[1:]))
 		case "init":
 			os.Exit(runInit(args[1:]))
 		case "tls":
@@ -169,6 +171,33 @@ func main() {
 	if serr := sealer.VerifyKeyIfSealed(); serr != nil {
 		log.Fatalf("ratchet: %v", serr)
 	}
+
+	// Stage 2: one-time import of legacy RATCHET_LLM_* env vars into the first
+	// active admin's account (with grants to existing users), plus deprecation
+	// warnings when any legacy LLM env vars are still set.
+	legacyLLM := config.ReadLegacyLLMEnv()
+	if len(legacyLLM.SetVars) > 0 {
+		log.Printf("ratchet [WARN] deprecated daemon-level LLM env vars set (%s): LLM endpoints and models are now configured per user in the web UI or via `ratchet llm`; remove these variables from your environment after upgrade", strings.Join(legacyLLM.SetVars, ", "))
+	}
+	for _, w := range cfg.DeprecatedVoiceKeyWarnings() {
+		log.Printf("ratchet [WARN] %s", w)
+	}
+	if impRes, ierr := st.ImportLegacyLLMEnv(context.Background(), sealer, legacyLLM); ierr != nil {
+		log.Fatalf("ratchet: import legacy LLM environment: %v", ierr)
+	} else if !impRes.Skipped {
+		log.Printf("ratchet: imported legacy LLM env into admin %s (endpoint=%s, default_model=%s, vision_model=%s, granted_users=%d, mapped_bots=%d, unmatched_bots=%d)",
+			impRes.AdminUserID, impRes.EndpointID, impRes.DefaultModelID, impRes.VisionModelID, impRes.GrantedUsers, impRes.MappedBots, len(impRes.UnmatchedBots))
+		for _, ub := range impRes.UnmatchedBots {
+			log.Printf("ratchet [WARN] pod %s bot %s: unmatched legacy model=%q vision=%q switched to Account Default (notice_written=%v)",
+				ub.PodSlug, ub.BotName, ub.LegacyModel, ub.LegacyVision, ub.NoticeWritten)
+		}
+	} else if len(impRes.UnmatchedBots) > 0 {
+		for _, ub := range impRes.UnmatchedBots {
+			log.Printf("ratchet [WARN] pod %s bot %s: legacy model=%q vision=%q switched to Account Default (no legacy LLM env configured; notice_written=%v)",
+				ub.PodSlug, ub.BotName, ub.LegacyModel, ub.LegacyVision, ub.NoticeWritten)
+		}
+	}
+
 	llmRouter := llm.NewRouter(st, sealer, cfg)
 	defer llmRouter.Close()
 
@@ -437,8 +466,9 @@ func main() {
 
 	tlsMgr := tlsutil.NewManager(cfg)
 	listenAddr := cfg.EffectiveListenAddr()
-	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
-		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
+	epCount, modelCount, _ := st.CountLLMEndpointsAndModels(context.Background())
+	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, docker=%s, llm_endpoints=%d, llm_models=%d, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
+		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, epCount, modelCount, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
 	if cfg.PreviewEnabled() {
 		log.Printf("ratchet: Pod Preview enabled on %s (needs wildcard DNS and a certificate for that name)", cfg.PreviewWildcard())
 	}

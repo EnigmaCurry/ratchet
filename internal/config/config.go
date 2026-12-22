@@ -70,25 +70,19 @@ type Config struct {
 	DefaultUserMaxCPUs        float64
 	DefaultUserMaxMemoryMB    int64
 
-	// LLM (token-authenticated OpenAI-compatible bifrost / llama.cpp)
-	LLMBaseURL       string
-	LLMAPIKey        string
-	LLMDefaultModel  string
-	LLMVisionModel   string
-	LLMMaxConcurrent int
-	LLMMaxTokens     int
-
 	// Speech-to-Text (optional server-side Cohere Transcribe 2.0 / OpenAI-compatible /v1/audio/transcriptions)
-	STTBaseURL        string
-	STTAPIKey         string
-	STTModel          string
-	STTLanguage       string
-	STTTranscriptMode string
+	STTBaseURL               string
+	STTAPIKey                string
+	STTAPIKeyInheritedLegacy bool
+	STTModel                 string
+	STTLanguage              string
+	STTTranscriptMode        string
 
 	// Text-to-Speech (optional server-side Gradium Phonon / ptts-openai-server)
-	TTSBaseURL      string
-	TTSAPIKey       string
-	TTSDefaultVoice string
+	TTSBaseURL               string
+	TTSAPIKey                string
+	TTSAPIKeyInheritedLegacy bool
+	TTSDefaultVoice          string
 
 	// Caramel-2 Text-to-Speech (optional server-side 48 kHz streaming TTS)
 	CaramelBaseURL string
@@ -134,18 +128,17 @@ func FromEnv() Config {
 	containerRuntime := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_CONTAINER_RUNTIME")))
 	dockerHost := resolveContainerHost(containerRuntime)
 
-	maxConc := envInt("RATCHET_LLM_MAX_CONCURRENT", envInt("LLM_MAX_CONCURRENT", 1))
-	if maxConc < 1 {
-		maxConc = 1
-	}
-
 	maxHops := envInt("RATCHET_MAX_BOT_HOPS", envInt("MAX_BOT_HOPS", 12))
 	if maxHops < 1 {
 		maxHops = 12
 	}
 
-	llmBaseURL := envStr("RATCHET_LLM_BASE_URL", envStr("RATCHET_BIFROST_URL", "http://bifrost:8080/v1"))
-	llmAPIKey := loadTokenEnv(
+	// Deprecated STT/TTS compatibility only: while legacy RATCHET_LLM_API_KEY /
+	// _FILE remain in the environment, STT and TTS keep inheriting that key when
+	// their base URL matches the legacy LLM URL so upgrades never break voice.
+	// These values are NEVER stored on Config or used as an LLM runtime fallback.
+	legacyLLMBaseURL := strings.TrimRight(envStr("RATCHET_LLM_BASE_URL", envStr("RATCHET_BIFROST_URL", "http://bifrost:8080/v1")), "/")
+	legacyLLMAPIKey := loadTokenEnv(
 		[]string{"RATCHET_LLM_API_KEY", "RATCHET_BIFROST_TOKEN", "BIFROST_API_KEY"},
 		[]string{"RATCHET_LLM_API_KEY_FILE", "RATCHET_BIFROST_TOKEN_FILE"},
 	)
@@ -155,8 +148,10 @@ func FromEnv() Config {
 		[]string{"RATCHET_STT_API_KEY", "RATCHET_TRANSCRIBE_API_KEY"},
 		[]string{"RATCHET_STT_API_KEY_FILE", "RATCHET_TRANSCRIBE_API_KEY_FILE"},
 	)
-	if sttAPIKey == "" && sttBaseURL != "" && sttBaseURL == strings.TrimRight(llmBaseURL, "/") {
-		sttAPIKey = llmAPIKey
+	sttKeyInheritedLegacy := false
+	if sttAPIKey == "" && legacyLLMAPIKey != "" && sttBaseURL != "" && strings.EqualFold(sttBaseURL, legacyLLMBaseURL) {
+		sttAPIKey = legacyLLMAPIKey
+		sttKeyInheritedLegacy = true
 	}
 	sttMode := strings.ToLower(envStr("RATCHET_STT_TRANSCRIPT_MODE", "clean"))
 	if sttMode != "verbatim" {
@@ -168,8 +163,10 @@ func FromEnv() Config {
 		[]string{"RATCHET_TTS_API_KEY", "RATCHET_PHONON_API_KEY"},
 		[]string{"RATCHET_TTS_API_KEY_FILE", "RATCHET_PHONON_API_KEY_FILE"},
 	)
-	if ttsAPIKey == "" && ttsBaseURL != "" && strings.EqualFold(ttsBaseURL, strings.TrimRight(llmBaseURL, "/")) {
-		ttsAPIKey = llmAPIKey
+	ttsKeyInheritedLegacy := false
+	if ttsAPIKey == "" && legacyLLMAPIKey != "" && ttsBaseURL != "" && strings.EqualFold(ttsBaseURL, legacyLLMBaseURL) {
+		ttsAPIKey = legacyLLMAPIKey
+		ttsKeyInheritedLegacy = true
 	}
 	ttsDefaultVoice := strings.TrimSpace(envStr("RATCHET_TTS_DEFAULT_VOICE", "default"))
 
@@ -242,22 +239,17 @@ func FromEnv() Config {
 		DefaultUserMaxCPUs:        envFloat("RATCHET_DEFAULT_USER_MAX_CPUS", 0),
 		DefaultUserMaxMemoryMB:    envInt64("RATCHET_DEFAULT_USER_MAX_MEMORY_MB", 0),
 
-		LLMBaseURL:       strings.TrimRight(llmBaseURL, "/"),
-		LLMAPIKey:        llmAPIKey,
-		LLMDefaultModel:  envStr("RATCHET_LLM_DEFAULT_MODEL", "Qwen4-35B-A3B"),
-		LLMVisionModel:   strings.TrimSpace(os.Getenv("RATCHET_LLM_VISION_MODEL")),
-		LLMMaxConcurrent: maxConc,
-		LLMMaxTokens:     envInt("RATCHET_LLM_MAX_TOKENS", 16384),
+		STTBaseURL:               sttBaseURL,
+		STTAPIKey:                sttAPIKey,
+		STTAPIKeyInheritedLegacy: sttKeyInheritedLegacy,
+		STTModel:                 envStr("RATCHET_STT_MODEL", "CohereLabs/cohere-transcribe-2.0"),
+		STTLanguage:              strings.TrimSpace(os.Getenv("RATCHET_STT_LANGUAGE")),
+		STTTranscriptMode:        sttMode,
 
-		STTBaseURL:        sttBaseURL,
-		STTAPIKey:         sttAPIKey,
-		STTModel:          envStr("RATCHET_STT_MODEL", "CohereLabs/cohere-transcribe-2.0"),
-		STTLanguage:       strings.TrimSpace(os.Getenv("RATCHET_STT_LANGUAGE")),
-		STTTranscriptMode: sttMode,
-
-		TTSBaseURL:      ttsBaseURL,
-		TTSAPIKey:       ttsAPIKey,
-		TTSDefaultVoice: ttsDefaultVoice,
+		TTSBaseURL:               ttsBaseURL,
+		TTSAPIKey:                ttsAPIKey,
+		TTSAPIKeyInheritedLegacy: ttsKeyInheritedLegacy,
+		TTSDefaultVoice:          ttsDefaultVoice,
 
 		CaramelBaseURL: caramelBaseURL,
 		CaramelAPIKey:  caramelAPIKey,

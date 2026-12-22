@@ -50,7 +50,7 @@ func newTestEnv(t *testing.T) (*testEnv, context.Context) {
 		hub:       NewEventHub(),
 	}
 	env.engine = NewEngine(Deps{
-		Cfg:       config.Config{MaxBotHops: 12, LLMMaxTokens: 8192, LLMDefaultModel: "Qwen4-35B-A3B"},
+		Cfg:       config.Config{MaxBotHops: 12},
 		Store:     env.store,
 		Sandbox:   env.sandbox,
 		LLM:       env.llm,
@@ -1090,26 +1090,19 @@ func TestPodMediaVisionEnrichmentAndLazySandboxSync(t *testing.T) {
 
 func TestVisionModelFor(t *testing.T) {
 	env, _ := newTestEnv(t)
-	env.engine.deps.Cfg.LLMVisionModel = "cfg-vision"
-	env.engine.deps.Cfg.LLMDefaultModel = "cfg-text"
 
 	cases := []struct {
 		bot  model.Bot
 		want string
 	}{
 		{model.Bot{VisionModel: "bot-vision", Model: "bot-text"}, "bot-vision"},
-		{model.Bot{Model: "bot-text"}, "cfg-vision"},
-		{model.Bot{Model: ""}, "cfg-vision"},
+		{model.Bot{Model: "bot-text"}, "bot-text"},
+		{model.Bot{Model: ""}, "Qwen4-35B-A3B"},
 	}
 	for i, tc := range cases {
 		if got := env.engine.visionModelFor(tc.bot); got != tc.want {
 			t.Errorf("case %d: visionModelFor = %q, want %q", i, got, tc.want)
 		}
-	}
-	// With no per-bot or daemon vision model, fall back to the text model.
-	env.engine.deps.Cfg.LLMVisionModel = ""
-	if got := env.engine.visionModelFor(model.Bot{Model: "bot-text"}); got != "bot-text" {
-		t.Errorf("fallback = %q, want bot-text", got)
 	}
 }
 
@@ -1212,8 +1205,8 @@ func TestTruncatedToolCallErrorRecovery(t *testing.T) {
 	if len(reqs) != 3 {
 		t.Fatalf("expected 3 requests, got %d", len(reqs))
 	}
-	if reqs[0].MaxTokens != 8192 || reqs[1].MaxTokens != 16384 {
-		t.Errorf("max_tokens = (%d, %d), want (8192, 16384)", reqs[0].MaxTokens, reqs[1].MaxTokens)
+	if reqs[0].MaxTokens != 16384 || reqs[1].MaxTokens != 32768 {
+		t.Errorf("max_tokens = (%d, %d), want (16384, 32768)", reqs[0].MaxTokens, reqs[1].MaxTokens)
 	}
 
 	// The retried turn chunked the write and the chunk landed in the sandbox.
@@ -1268,8 +1261,8 @@ func TestTruncatedLengthStopRecovery(t *testing.T) {
 	if len(reqs) != 2 {
 		t.Fatalf("expected 2 requests, got %d", len(reqs))
 	}
-	if reqs[0].MaxTokens != 8192 || reqs[1].MaxTokens != 16384 {
-		t.Errorf("max_tokens = (%d, %d), want (8192, 16384)", reqs[0].MaxTokens, reqs[1].MaxTokens)
+	if reqs[0].MaxTokens != 16384 || reqs[1].MaxTokens != 32768 {
+		t.Errorf("max_tokens = (%d, %d), want (16384, 32768)", reqs[0].MaxTokens, reqs[1].MaxTokens)
 	}
 
 	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)

@@ -15,6 +15,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -32,7 +33,87 @@ const (
 	// Persistence caps bound how much probe diagnostic text is stored in SQLite.
 	maxPersistedTestErrorChars = 1200
 	maxPersistedTestJSONBytes  = 8192
+
+	// Draft test cache bounds (persists passing onboarding test-draft results onto
+	// the newly created model without trusting client-supplied test verdicts).
+	draftModelTestCacheTTL        = 5 * time.Minute
+	draftModelTestCacheMaxEntries = 256
 )
+
+type cachedDraftModelTest struct {
+	result    llm.ModelTestResult
+	expiresAt time.Time
+}
+
+func draftModelTestKey(userID, baseURL, modelID string) string {
+	return strings.TrimSpace(userID) + "\x00" + strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/") + "\x00" + strings.TrimSpace(modelID)
+}
+
+func (s *Server) recordDraftModelTest(userID, baseURL, modelID string, res llm.ModelTestResult) {
+	key := draftModelTestKey(userID, baseURL, modelID)
+	now := time.Now()
+	s.llmDraftTestsMu.Lock()
+	defer s.llmDraftTestsMu.Unlock()
+	if res.Status != model.LLMTestStatusOK && res.Status != model.LLMTestStatusPartial {
+		delete(s.llmDraftTests, key)
+		return
+	}
+	if s.llmDraftTests == nil {
+		s.llmDraftTests = make(map[string]cachedDraftModelTest)
+	}
+	for k, v := range s.llmDraftTests {
+		if now.After(v.expiresAt) {
+			delete(s.llmDraftTests, k)
+		}
+	}
+	if len(s.llmDraftTests) >= draftModelTestCacheMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.llmDraftTests {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.llmDraftTests, oldestKey)
+		}
+	}
+	s.llmDraftTests[key] = cachedDraftModelTest{
+		result:    res,
+		expiresAt: now.Add(draftModelTestCacheTTL),
+	}
+}
+
+func (s *Server) consumeDraftModelTest(userID, baseURL, modelID string) (llm.ModelTestResult, bool) {
+	key := draftModelTestKey(userID, baseURL, modelID)
+	s.llmDraftTestsMu.Lock()
+	defer s.llmDraftTestsMu.Unlock()
+	entry, ok := s.llmDraftTests[key]
+	if !ok {
+		return llm.ModelTestResult{}, false
+	}
+	delete(s.llmDraftTests, key)
+	if time.Now().After(entry.expiresAt) {
+		return llm.ModelTestResult{}, false
+	}
+	return entry.result, true
+}
+
+// publishAccountLLMUpdated notifies connected tabs/devices via SSE to refresh
+// their /api/me and Account LLM state. Pass userID for user-local mutations, or
+// "" when a change may affect grantees across accounts (empty payload leaks no
+// details — clients merely re-fetch their own /api/me).
+func (s *Server) publishAccountLLMUpdated(userID string) {
+	if s.deps.Hub == nil {
+		return
+	}
+	s.deps.Hub.Publish(model.SSEEvent{
+		Type:    "account_llm_updated",
+		UserID:  strings.TrimSpace(userID),
+		Payload: map[string]any{},
+	})
+}
 
 var errLLMRequestInvalid = errors.New("invalid LLM request")
 
@@ -195,42 +276,94 @@ func marshalBoundedModelTestJSON(res llm.ModelTestResult) string {
 	return string(b)
 }
 
+type accountLLMSummaryData struct {
+	DefaultID         string
+	DefaultName       string
+	DefaultVisionID   string
+	DefaultVisionName string
+	ModelCount        int
+	Ready             bool
+}
+
 // accountLLMSummary computes the /api/me LLM fields for userID.
-func (s *Server) accountLLMSummary(ctx context.Context, userID string) (defaultID, defaultName string, modelCount int, ready bool) {
+// Ready is true strictly when the user has a valid, enabled, accessible
+// default LLM model whose parent endpoint is also enabled (no env fallback).
+func (s *Server) accountLLMSummary(ctx context.Context, userID string) accountLLMSummaryData {
+	var out accountLLMSummaryData
 	if s.deps.Store == nil || strings.TrimSpace(userID) == "" {
-		return "", "", 0, strings.TrimSpace(s.deps.Cfg.LLMBaseURL) != ""
+		return out
 	}
 	accessible, err := s.deps.Store.ListAccessibleLLMModels(ctx, userID)
 	if err == nil {
 		for _, a := range accessible {
 			if a.Model.Enabled && a.Endpoint.Enabled {
-				modelCount++
+				out.ModelCount++
 			}
 		}
 	}
-	if us, uerr := s.deps.Store.GetUserSettings(ctx, userID); uerr == nil && us != nil && strings.TrimSpace(us.DefaultLLMModelID) != "" {
-		if acc, aerr := s.deps.Store.GetAccessibleLLMModel(ctx, userID, us.DefaultLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
-			defaultID = acc.Model.ID
-			defaultName = acc.Model.DisplayName
-			if defaultName == "" {
-				defaultName = acc.Model.ModelID
+	if us, uerr := s.deps.Store.GetUserSettings(ctx, userID); uerr == nil && us != nil {
+		if strings.TrimSpace(us.DefaultLLMModelID) != "" {
+			if acc, aerr := s.deps.Store.GetAccessibleLLMModel(ctx, userID, us.DefaultLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
+				out.DefaultID = acc.Model.ID
+				out.DefaultName = acc.Model.DisplayName
+				if out.DefaultName == "" {
+					out.DefaultName = acc.Model.ModelID
+				}
+				out.Ready = true
 			}
-			return defaultID, defaultName, modelCount, true
+		}
+		if strings.TrimSpace(us.DefaultVisionLLMModelID) != "" {
+			if acc, aerr := s.deps.Store.GetAccessibleLLMModel(ctx, userID, us.DefaultVisionLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
+				out.DefaultVisionID = acc.Model.ID
+				out.DefaultVisionName = acc.Model.DisplayName
+				if out.DefaultVisionName == "" {
+					out.DefaultVisionName = acc.Model.ModelID
+				}
+			}
 		}
 	}
-	// Stage 1: env fallback keeps existing installs ready until Stage 2 onboarding.
-	ready = strings.TrimSpace(s.deps.Cfg.LLMBaseURL) != ""
-	return defaultID, defaultName, modelCount, ready
+	return out
+}
+
+// requireBotLLMReady enforces the Stage 2 onboarding/readiness API gate:
+// when an llm.Router is active, requests to chat/compact/start tasks are
+// rejected with 409 Conflict if no working LLM model is configured for the
+// account (ErrNoLLMConfigured). When rejectPinnedUnavailable is true (e.g.
+// manual compaction), explicitly pinned unavailable models also return 409.
+func (s *Server) requireBotLLMReady(w http.ResponseWriter, r *http.Request, pod model.Pod, bot model.Bot, rejectPinnedUnavailable bool) bool {
+	if s.deps.LLMRouter == nil {
+		return true
+	}
+	_, err := s.deps.LLMRouter.ResolveBotModel(r.Context(), pod, bot, "chat")
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, model.ErrNoLLMConfigured) {
+		writeError(w, http.StatusConflict, "no working LLM model configured — set one up in Account → Models")
+		return false
+	}
+	if rejectPinnedUnavailable && errors.Is(err, model.ErrBotModelUnavailable) {
+		writeError(w, http.StatusConflict, err.Error())
+		return false
+	}
+	if errors.Is(err, secrets.ErrKeyUnavailable) || errors.Is(err, secrets.ErrDecryptFailed) {
+		log.Printf("ratchet [ERROR] llm secrets error during readiness check (%s/%s): %v", pod.Slug, bot.Name, err)
+		writeError(w, http.StatusInternalServerError, "server secrets key unavailable — contact administrator")
+		return false
+	}
+	return true
 }
 
 type accountLLMResponse struct {
-	DefaultLLMModelID     string              `json:"default_llm_model_id"`
-	DefaultLLMModelName   string              `json:"default_llm_model_name"`
-	LLMReady              bool                `json:"llm_ready"`
-	AllowPrivateEndpoints bool                `json:"allow_private_endpoints"`
-	Endpoints             []model.LLMEndpoint `json:"endpoints"`
-	Models                []model.LLMModel    `json:"models"`
-	GrantedModels         []model.LLMModel    `json:"granted_models"`
+	DefaultLLMModelID         string                      `json:"default_llm_model_id"`
+	DefaultLLMModelName       string                      `json:"default_llm_model_name"`
+	DefaultVisionLLMModelID   string                      `json:"default_vision_llm_model_id"`
+	DefaultVisionLLMModelName string                      `json:"default_vision_llm_model_name"`
+	LLMReady                  bool                        `json:"llm_ready"`
+	AllowPrivateEndpoints     bool                        `json:"allow_private_endpoints"`
+	Endpoints                 []model.LLMEndpoint         `json:"endpoints"`
+	Models                    []model.LLMModel            `json:"models"`
+	GrantedModels             []model.GrantedLLMModelView `json:"granted_models"`
 }
 
 func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
@@ -248,15 +381,38 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	defID, defName, _, ready := s.accountLLMSummary(r.Context(), u.ID)
+	accessible, err := s.deps.Store.ListAccessibleLLMModels(r.Context(), u.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	granted := []model.GrantedLLMModelView{}
+	for _, a := range accessible {
+		if a.Granted && a.Model.Enabled && a.Endpoint.Enabled {
+			granted = append(granted, model.GrantedLLMModelView{
+				ID:                     a.Model.ID,
+				ModelID:                a.Model.ModelID,
+				DisplayName:            a.Model.DisplayName,
+				ContextWindow:          a.Model.ContextWindow,
+				MaxTokens:              a.Model.MaxTokens,
+				SupportsTools:          a.Model.SupportsTools,
+				SupportsVision:         a.Model.SupportsVision,
+				DefaultReasoningEffort: a.Model.DefaultReasoningEffort,
+				Enabled:                a.Model.Enabled,
+			})
+		}
+	}
+	sum := s.accountLLMSummary(r.Context(), u.ID)
 	writeAccountLLMJSON(w, http.StatusOK, accountLLMResponse{
-		DefaultLLMModelID:     defID,
-		DefaultLLMModelName:   defName,
-		LLMReady:              ready,
-		AllowPrivateEndpoints: !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
-		Endpoints:             endpoints,
-		Models:                models,
-		GrantedModels:         []model.LLMModel{},
+		DefaultLLMModelID:         sum.DefaultID,
+		DefaultLLMModelName:       sum.DefaultName,
+		DefaultVisionLLMModelID:   sum.DefaultVisionID,
+		DefaultVisionLLMModelName: sum.DefaultVisionName,
+		LLMReady:                  sum.Ready,
+		AllowPrivateEndpoints:     !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
+		Endpoints:                 endpoints,
+		Models:                    models,
+		GrantedModels:             granted,
 	})
 }
 
@@ -266,37 +422,66 @@ func (s *Server) handleSetAccountLLMDefault(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req struct {
-		LLMModelID string `json:"llm_model_id"`
+		LLMModelID       *string `json:"llm_model_id"`
+		VisionLLMModelID *string `json:"vision_llm_model_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	modelID := strings.TrimSpace(req.LLMModelID)
-	if modelID != "" {
+	validateAccessible := func(modelID string, label string) bool {
+		if modelID == "" {
+			return true
+		}
 		acc, err := s.deps.Store.GetAccessibleLLMModel(r.Context(), u.ID, modelID)
 		if err != nil {
 			if errors.Is(err, model.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "model not found")
-				return
+				return false
 			}
+			s.writeStoreError(w, err)
+			return false
+		}
+		if !acc.Model.Enabled || !acc.Endpoint.Enabled {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot set a disabled model or endpoint as account %s", label))
+			return false
+		}
+		return true
+	}
+
+	// Preserve legacy `{}` clearing llm_model_id when neither field is present.
+	setDefault := req.LLMModelID != nil || req.VisionLLMModelID == nil
+	if setDefault {
+		modelID := ""
+		if req.LLMModelID != nil {
+			modelID = strings.TrimSpace(*req.LLMModelID)
+		}
+		if !validateAccessible(modelID, "default") {
+			return
+		}
+		if err := s.deps.Store.SetUserDefaultLLMModel(r.Context(), u.ID, modelID); err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
-		if !acc.Model.Enabled || !acc.Endpoint.Enabled {
-			writeError(w, http.StatusBadRequest, "cannot set a disabled model or endpoint as account default")
+	}
+	if req.VisionLLMModelID != nil {
+		visionID := strings.TrimSpace(*req.VisionLLMModelID)
+		if !validateAccessible(visionID, "default vision model") {
+			return
+		}
+		if err := s.deps.Store.SetUserDefaultVisionLLMModel(r.Context(), u.ID, visionID); err != nil {
+			s.writeStoreError(w, err)
 			return
 		}
 	}
-	if err := s.deps.Store.SetUserDefaultLLMModel(r.Context(), u.ID, modelID); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	defID, defName, _, ready := s.accountLLMSummary(r.Context(), u.ID)
+	s.publishAccountLLMUpdated(u.ID)
+	sum := s.accountLLMSummary(r.Context(), u.ID)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
-		"default_llm_model_id":   defID,
-		"default_llm_model_name": defName,
-		"llm_ready":              ready,
+		"default_llm_model_id":          sum.DefaultID,
+		"default_llm_model_name":        sum.DefaultName,
+		"default_vision_llm_model_id":   sum.DefaultVisionID,
+		"default_vision_llm_model_name": sum.DefaultVisionName,
+		"llm_ready":                     sum.Ready,
 	})
 }
 
@@ -445,16 +630,6 @@ func (s *Server) handleCreateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		enabled = *req.Enabled
 	}
 
-	existingEps, err := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), u.ID)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	if len(existingEps) >= MaxLLMEndpointsPerUser {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("endpoint limit reached (maximum %d endpoints per account)", MaxLLMEndpointsPerUser))
-		return
-	}
-
 	epID := uuid.NewString()
 	var keyEnc, keyHint string
 	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
@@ -474,7 +649,7 @@ func (s *Server) handleCreateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	created, err := s.deps.Store.CreateLLMEndpoint(r.Context(), model.LLMEndpoint{
+	created, err := s.deps.Store.CreateLLMEndpointWithLimit(r.Context(), model.LLMEndpoint{
 		ID:            epID,
 		OwnerUserID:   u.ID,
 		Name:          name,
@@ -486,11 +661,16 @@ func (s *Server) handleCreateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		HeaderNames:   hdrNames,
 		MaxConcurrent: maxConc,
 		Enabled:       enabled,
-	})
+	}, MaxLLMEndpointsPerUser)
 	if err != nil {
+		if errors.Is(err, store.ErrLLMLimitReached) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("endpoint limit reached (maximum %d endpoints per account)", MaxLLMEndpointsPerUser))
+			return
+		}
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishAccountLLMUpdated(u.ID)
 	writeAccountLLMJSON(w, http.StatusCreated, created)
 }
 
@@ -587,6 +767,12 @@ func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 	if s.deps.LLMRouter != nil {
 		s.deps.LLMRouter.InvalidateEndpoint(updated.ID)
 	}
+	// Endpoint enable/disable can affect grantees as well as the owner.
+	if updated.Enabled != existing.Enabled {
+		s.publishAccountLLMUpdated("")
+	} else {
+		s.publishAccountLLMUpdated(u.ID)
+	}
 	writeAccountLLMJSON(w, http.StatusOK, updated)
 }
 
@@ -608,6 +794,7 @@ func (s *Server) handleDeleteLLMEndpoint(w http.ResponseWriter, r *http.Request)
 	if s.deps.LLMRouter != nil {
 		s.deps.LLMRouter.InvalidateEndpoint(id)
 	}
+	s.publishAccountLLMUpdated("")
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -840,6 +1027,7 @@ func (s *Server) handleTestDraftLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := llm.TestModel(r.Context(), cfg, req.ModelID, req.IncludeVision)
+	s.recordDraftModelTest(u.ID, cfg.BaseURL, req.ModelID, res)
 	writeAccountLLMJSON(w, http.StatusOK, res)
 }
 
@@ -879,24 +1067,6 @@ func (s *Server) handleCreateLLMModel(w http.ResponseWriter, r *http.Request) {
 	modelID := strings.TrimSpace(req.ModelID)
 	if endpointID == "" || modelID == "" {
 		writeError(w, http.StatusBadRequest, "endpoint_id and model_id are required")
-		return
-	}
-	// Strictly verify endpoint ownership.
-	if _, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, endpointID); err != nil {
-		if errors.Is(err, model.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "endpoint not found")
-			return
-		}
-		s.writeStoreError(w, err)
-		return
-	}
-	existingModels, err := s.deps.Store.ListLLMModelsByEndpoint(r.Context(), endpointID)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	if len(existingModels) >= MaxLLMModelsPerEndpoint {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("model limit reached (maximum %d models per endpoint)", MaxLLMModelsPerEndpoint))
 		return
 	}
 	displayName := modelID
@@ -941,7 +1111,7 @@ func (s *Server) handleCreateLLMModel(w http.ResponseWriter, r *http.Request) {
 		enabled = *req.Enabled
 	}
 
-	created, err := s.deps.Store.CreateLLMModel(r.Context(), model.LLMModel{
+	created, err := s.deps.Store.CreateLLMModelWithLimit(r.Context(), model.LLMModel{
 		EndpointID:             endpointID,
 		OwnerUserID:            u.ID,
 		ModelID:                modelID,
@@ -952,8 +1122,16 @@ func (s *Server) handleCreateLLMModel(w http.ResponseWriter, r *http.Request) {
 		SupportsVision:         supportsVision,
 		DefaultReasoningEffort: effort,
 		Enabled:                enabled,
-	})
+	}, MaxLLMModelsPerEndpoint)
 	if err != nil {
+		if errors.Is(err, store.ErrLLMLimitReached) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("model limit reached (maximum %d models per endpoint)", MaxLLMModelsPerEndpoint))
+			return
+		}
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
 		if strings.Contains(err.Error(), "already exists") {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -961,6 +1139,33 @@ func (s *Server) handleCreateLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if ep, eerr := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, created.EndpointID); eerr == nil {
+		if cached, ok := s.consumeDraftModelTest(u.ID, ep.BaseURL, created.ModelID); ok {
+			rawJSON := marshalBoundedModelTestJSON(cached)
+			var testedTools *bool
+			if !cached.Checks.Tools.Skipped {
+				v := cached.Checks.Tools.OK
+				testedTools = &v
+			}
+			var testedVision *bool
+			if !cached.Checks.Vision.Skipped {
+				v := cached.Checks.Vision.OK
+				testedVision = &v
+			}
+			if uerr := s.deps.Store.UpdateLLMModelTestResult(r.Context(), created.ID, cached.Status, rawJSON, testedTools, testedVision, cached.TestedAt); uerr == nil {
+				created.LastTestStatus = cached.Status
+				created.LastTestJSON = rawJSON
+				created.LastTestAt = cached.TestedAt
+				if testedTools != nil {
+					created.SupportsTools = *testedTools
+				}
+				if testedVision != nil {
+					created.SupportsVision = *testedVision
+				}
+			}
+		}
+	}
+	s.publishAccountLLMUpdated(u.ID)
 	writeAccountLLMJSON(w, http.StatusCreated, created)
 }
 
@@ -1035,6 +1240,11 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if updated.Enabled != existing.Enabled {
+		s.publishAccountLLMUpdated("")
+	} else {
+		s.publishAccountLLMUpdated(u.ID)
+	}
 	writeAccountLLMJSON(w, http.StatusOK, updated)
 }
 
@@ -1053,6 +1263,7 @@ func (s *Server) handleDeleteLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishAccountLLMUpdated("")
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1089,7 +1300,18 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	id := strings.TrimSpace(r.PathValue("id"))
-	acc, err := s.deps.Store.GetAccessibleLLMModel(r.Context(), u.ID, id)
+	// Owner-only: grantees may never probe, inspect errors from, or mutate the
+	// grantor's model/endpoint rows.
+	m, err := s.deps.Store.GetLLMModelForOwner(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, m.EndpointID)
 	if err != nil {
 		if errors.Is(err, model.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
@@ -1107,26 +1329,19 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	apiKey, headers, err := s.openEndpointSecrets(acc.Endpoint)
+	apiKey, headers, err := s.openEndpointSecrets(ep)
 	if err != nil {
 		writeSecretsOrStoreError(w, err)
 		return
 	}
-	// Resolve SSRF policy against the endpoint's owner (ready for Stage 3 grants).
-	policy := s.urlPolicyForUser(u)
-	if acc.Endpoint.OwnerUserID != u.ID {
-		if owner, oerr := s.deps.Store.GetUser(r.Context(), acc.Endpoint.OwnerUserID); oerr == nil {
-			policy = s.urlPolicyForUser(owner)
-		}
-	}
 	res := llm.TestModel(r.Context(), llm.ProbeEndpointConfig{
-		APIType:         acc.Endpoint.APIType,
-		BaseURL:         acc.Endpoint.BaseURL,
+		APIType:         ep.APIType,
+		BaseURL:         ep.BaseURL,
 		APIKey:          apiKey,
 		Headers:         headers,
-		Policy:          policy,
-		ReasoningEffort: acc.Model.DefaultReasoningEffort,
-	}, acc.Model.ModelID, req.IncludeVision)
+		Policy:          s.urlPolicyForUser(u),
+		ReasoningEffort: m.DefaultReasoningEffort,
+	}, m.ModelID, req.IncludeVision)
 
 	rawJSON := marshalBoundedModelTestJSON(res)
 	var supportsTools *bool
@@ -1139,6 +1354,7 @@ func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {
 		v := res.Checks.Vision.OK
 		supportsVision = &v
 	}
-	_ = s.deps.Store.UpdateLLMModelTestResult(r.Context(), acc.Model.ID, res.Status, rawJSON, supportsTools, supportsVision, res.TestedAt)
+	_ = s.deps.Store.UpdateLLMModelTestResult(r.Context(), m.ID, res.Status, rawJSON, supportsTools, supportsVision, res.TestedAt)
+	s.publishAccountLLMUpdated(u.ID)
 	writeAccountLLMJSON(w, http.StatusOK, res)
 }

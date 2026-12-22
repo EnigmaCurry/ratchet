@@ -23,13 +23,11 @@ const (
 
 // Router resolves per-user / per-bot LLM endpoints and models and dispatches
 // completions through per-endpoint Priority + SFQ scheduler pools.
-// In Stage 1, accounts without a configured default model fall through to the
-// legacy environment-configured fallback client.
+// Accounts without a working default model fail closed (no env fallback).
 type Router struct {
-	store    model.Store
-	sealer   *secrets.Sealer
-	cfg      config.Config
-	fallback *Client
+	store  model.Store
+	sealer *secrets.Sealer
+	cfg    config.Config
 
 	mu      sync.Mutex
 	closed  bool
@@ -45,28 +43,15 @@ type endpointPool struct {
 	inFlight   int
 }
 
-// NewRouter constructs an llm.Router backed by st and sealer, with a Stage 1
-// env-configured fallback pool built from cfg.
+// NewRouter constructs an llm.Router backed by st and sealer.
 func NewRouter(st model.Store, sealer *secrets.Sealer, cfg config.Config) *Router {
-	defaultMaxTokens := cfg.LLMMaxTokens
-	if defaultMaxTokens <= 0 {
-		defaultMaxTokens = 16384
-	}
-	fallback := NewClient(
-		cfg.LLMBaseURL,
-		cfg.LLMAPIKey,
-		cfg.LLMDefaultModel,
-		cfg.LLMMaxConcurrent,
-		defaultMaxTokens,
-	)
 	r := &Router{
-		store:    st,
-		sealer:   sealer,
-		cfg:      cfg,
-		fallback: fallback,
-		pools:    map[string]*endpointPool{},
-		idleTTL:  defaultRouterPoolIdleTTL,
-		stopCh:   make(chan struct{}),
+		store:   st,
+		sealer:  sealer,
+		cfg:     cfg,
+		pools:   map[string]*endpointPool{},
+		idleTTL: defaultRouterPoolIdleTTL,
+		stopCh:  make(chan struct{}),
 	}
 	go r.reapIdlePoolsLoop(defaultRouterPoolReapInterval)
 	return r
@@ -129,9 +114,6 @@ func (r *Router) Close() {
 	r.pools = map[string]*endpointPool{}
 	r.mu.Unlock()
 
-	if r.fallback != nil {
-		r.fallback.Close()
-	}
 	for _, p := range pools {
 		p.client.Close()
 	}
@@ -155,11 +137,10 @@ func (r *Router) InvalidateEndpoint(endpointID string) {
 }
 
 // CompleteStream dispatches req to the per-endpoint SFQ scheduler pool for
-// req.Target, or to the Stage 1 env fallback pool when req.Target is nil or
-// marked IsEnvFallback.
+// req.Target. Fails closed with model.ErrNoLLMConfigured if no target is resolved.
 func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	if req.Target == nil || req.Target.IsEnvFallback {
-		return r.fallback.CompleteStream(ctx, req, onDelta)
+		return model.ChatResponse{}, model.ErrNoLLMConfigured
 	}
 	target := req.Target
 	if target.APIType != "" && target.APIType != model.LLMAPITypeOpenAIChat {
@@ -192,10 +173,7 @@ func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), erro
 	// max_tokens and model ID travel on each ChatRequest so multiple models on
 	// the same endpoint share one scheduler pool without thrashing or violating
 	// max_concurrent.
-	fallbackMaxTokens := r.cfg.LLMMaxTokens
-	if fallbackMaxTokens <= 0 {
-		fallbackMaxTokens = 16384
-	}
+	fallbackMaxTokens := config.DefaultLLMMaxTokens
 	hash := targetPoolHash(t.BaseURL, t.APIKey, t.Headers, maxConc, t.AllowPrivateURLs)
 
 	r.mu.Lock()
@@ -267,12 +245,17 @@ func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc i
 // ResolveBotModel resolves the runtime LLMTarget for pod + bot + purpose
 // ("chat" or "vision").
 //
-// Resolution order (Stage 1):
+// Resolution order (Stage 2, no env fallback):
 //  1. Bot's explicit selection (vision_llm_model_id for "vision", else llm_model_id).
 //     FAILS CLOSED with *model.BotModelUnavailableError if missing, disabled,
 //     endpoint-disabled, or not accessible to the owning user.
-//  2. Owning user's account default (user_settings.default_llm_model_id).
-//  3. Stage 1 environment-configured fallback model (not editable in UI).
+//  2. For "vision" with empty vision_llm_model_id: owning user's Account Default
+//     Vision Model (user_settings.default_vision_llm_model_id), failing closed
+//     if configured but deleted/disabled/inaccessible; if unset, falls through to
+//     the bot's chat model (llm_model_id -> default_llm_model_id).
+//  3. Owning user's Account Default model (user_settings.default_llm_model_id),
+//     failing closed with ErrNoLLMConfigured + ErrBotModelUnavailable if missing,
+//     deleted, disabled, endpoint-disabled, or inaccessible.
 func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
 	if purpose != "vision" {
 		purpose = "chat"
@@ -293,11 +276,59 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 
 	ownerUserID := r.resolvePodOwner(ctx, pod)
 
+	var us *model.UserSettings
+	if r.store != nil && ownerUserID != "" {
+		us, _ = r.store.GetUserSettings(ctx, ownerUserID)
+	}
+
 	// 1. Explicit bot model selection (FAIL CLOSED if unavailable).
 	var chosenID, chosenPurpose string
-	if purpose == "vision" && strings.TrimSpace(bot.VisionLLMModelID) != "" {
-		chosenID = strings.TrimSpace(bot.VisionLLMModelID)
-		chosenPurpose = "vision"
+	if purpose == "vision" {
+		if vid := strings.TrimSpace(bot.VisionLLMModelID); vid != "" {
+			chosenID = vid
+			chosenPurpose = "vision"
+		} else if us != nil && strings.TrimSpace(us.DefaultVisionLLMModelID) != "" {
+			// 2. Account Default Vision Model when bot has no explicit vision model.
+			visDefID := strings.TrimSpace(us.DefaultVisionLLMModelID)
+			acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, visDefID)
+			if aerr != nil {
+				return nil, &model.BotModelUnavailableError{
+					BotID:            bot.ID,
+					ModelRowID:       visDefID,
+					Purpose:          "vision",
+					Reason:           "your Account Default vision model was deleted or is no longer accessible",
+					IsAccountDefault: true,
+				}
+			}
+			if !acc.Model.Enabled {
+				return nil, &model.BotModelUnavailableError{
+					BotID:            bot.ID,
+					ModelRowID:       visDefID,
+					ModelLabel:       modelDisplayLabel(acc.Model),
+					Purpose:          "vision",
+					Reason:           "your Account Default vision model is disabled",
+					IsAccountDefault: true,
+				}
+			}
+			if !acc.Endpoint.Enabled {
+				reason := fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name)
+				if acc.Granted {
+					reason = "its shared endpoint is disabled"
+				}
+				return nil, &model.BotModelUnavailableError{
+					BotID:            bot.ID,
+					ModelRowID:       visDefID,
+					ModelLabel:       modelDisplayLabel(acc.Model),
+					Purpose:          "vision",
+					Reason:           reason,
+					IsAccountDefault: true,
+				}
+			}
+			return r.buildTarget(ctx, acc)
+		} else if strings.TrimSpace(bot.LLMModelID) != "" {
+			chosenID = strings.TrimSpace(bot.LLMModelID)
+			chosenPurpose = "chat"
+		}
 	} else if strings.TrimSpace(bot.LLMModelID) != "" {
 		chosenID = strings.TrimSpace(bot.LLMModelID)
 		chosenPurpose = "chat"
@@ -330,29 +361,67 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 			}
 		}
 		if !acc.Endpoint.Enabled {
+			reason := fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name)
+			if acc.Granted {
+				reason = "its shared endpoint is disabled"
+			}
 			return nil, &model.BotModelUnavailableError{
 				BotID:      bot.ID,
 				ModelRowID: chosenID,
 				ModelLabel: modelDisplayLabel(acc.Model),
 				Purpose:    chosenPurpose,
-				Reason:     fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name),
+				Reason:     reason,
 			}
 		}
 		return r.buildTarget(ctx, acc)
 	}
 
-	// 2. Account default model (user_settings.default_llm_model_id).
-	if r.store != nil && ownerUserID != "" {
-		if us, err := r.store.GetUserSettings(ctx, ownerUserID); err == nil && us != nil && strings.TrimSpace(us.DefaultLLMModelID) != "" {
-			if acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, us.DefaultLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
-				return r.buildTarget(ctx, acc)
-			}
-			// Stage 1: missing/disabled account default falls through to env fallback.
+	// 3. Account default model (user_settings.default_llm_model_id).
+	// Always fails closed when missing, deleted, disabled, or inaccessible.
+	if r.store == nil || ownerUserID == "" || us == nil || strings.TrimSpace(us.DefaultLLMModelID) == "" {
+		return nil, &model.BotModelUnavailableError{
+			BotID:            bot.ID,
+			Purpose:          purpose,
+			Reason:           "no default LLM model is configured for this account",
+			IsAccountDefault: true,
 		}
 	}
-
-	// 3. Stage 1 env-configured fallback.
-	return r.envFallbackTarget(bot, purpose), nil
+	defID := strings.TrimSpace(us.DefaultLLMModelID)
+	acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, defID)
+	if aerr != nil {
+		return nil, &model.BotModelUnavailableError{
+			BotID:            bot.ID,
+			ModelRowID:       defID,
+			Purpose:          purpose,
+			Reason:           "your Account Default model was deleted or is no longer accessible",
+			IsAccountDefault: true,
+		}
+	}
+	if !acc.Model.Enabled {
+		return nil, &model.BotModelUnavailableError{
+			BotID:            bot.ID,
+			ModelRowID:       defID,
+			ModelLabel:       modelDisplayLabel(acc.Model),
+			Purpose:          purpose,
+			Reason:           "your Account Default model is disabled",
+			IsAccountDefault: true,
+		}
+	}
+	if !acc.Endpoint.Enabled {
+		reason := fmt.Sprintf("its endpoint %q is disabled", acc.Endpoint.Name)
+		if acc.Granted {
+			reason = "its shared endpoint is disabled"
+		}
+		return nil, &model.BotModelUnavailableError{
+			BotID:            bot.ID,
+			ModelRowID:       defID,
+			ModelLabel:       modelDisplayLabel(acc.Model),
+			Purpose:          purpose,
+			Reason:           reason,
+			IsAccountDefault: true,
+		}
+	}
+	return r.buildTarget(ctx, acc)
 }
 
 func (r *Router) resolvePodOwner(ctx context.Context, pod model.Pod) string {
@@ -404,7 +473,23 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 
 	allowPrivate := false
 	if r.store != nil {
-		if owner, err := r.store.GetUser(ctx, ep.OwnerUserID); err == nil {
+		owner, err := r.store.GetUser(ctx, ep.OwnerUserID)
+		if err != nil {
+			if acc.Granted {
+				return nil, &model.BotModelUnavailableError{
+					ModelRowID: m.ID,
+					ModelLabel: modelDisplayLabel(m),
+					Reason:     "the shared model is no longer available",
+				}
+			}
+		} else {
+			if acc.Granted && owner.Disabled {
+				return nil, &model.BotModelUnavailableError{
+					ModelRowID: m.ID,
+					ModelLabel: modelDisplayLabel(m),
+					Reason:     "the shared model is no longer available",
+				}
+			}
 			allowPrivate = !owner.Disabled && (owner.IsAdmin() || owner.AllowPrivateLLMEndpoints)
 		}
 	}
@@ -416,10 +501,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 	maxTok := m.MaxTokens
 	ceiling := m.MaxTokens
 	if maxTok <= 0 {
-		maxTok = r.cfg.LLMMaxTokens
-	}
-	if maxTok <= 0 {
-		maxTok = 16384
+		maxTok = config.DefaultLLMMaxTokens
 	}
 	return &model.LLMTarget{
 		EndpointID:             ep.ID,
@@ -439,44 +521,9 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 		SupportsTools:          m.SupportsTools,
 		SupportsVision:         m.SupportsVision,
 		DefaultReasoningEffort: m.DefaultReasoningEffort,
+		Granted:                acc.Granted,
 		IsEnvFallback:          false,
 	}, nil
-}
-
-func (r *Router) envFallbackTarget(bot model.Bot, purpose string) *model.LLMTarget {
-	textModel := strings.TrimSpace(bot.Model)
-	if textModel == "" {
-		textModel = strings.TrimSpace(r.cfg.LLMDefaultModel)
-	}
-	if textModel == "" {
-		textModel = "Qwen4-35B-A3B"
-	}
-	chosen := textModel
-	hasEnvVision := strings.TrimSpace(bot.VisionModel) != "" || strings.TrimSpace(r.cfg.LLMVisionModel) != ""
-	if purpose == "vision" {
-		if v := strings.TrimSpace(bot.VisionModel); v != "" {
-			chosen = v
-		} else if v := strings.TrimSpace(r.cfg.LLMVisionModel); v != "" {
-			chosen = v
-		}
-	}
-	maxTok := r.cfg.LLMMaxTokens
-	if maxTok <= 0 {
-		maxTok = 16384
-	}
-	return &model.LLMTarget{
-		EndpointID:     "_env_default",
-		EndpointName:   "Server default",
-		APIType:        model.LLMAPITypeOpenAIChat,
-		BaseURL:        r.cfg.LLMBaseURL,
-		ModelID:        chosen,
-		DisplayName:    chosen,
-		ContextWindow:  r.cfg.DefaultContextTokens,
-		MaxTokens:      maxTok,
-		SupportsTools:  true,
-		SupportsVision: hasEnvVision,
-		IsEnvFallback:  true,
-	}
 }
 
 func modelDisplayLabel(m model.LLMModel) string {

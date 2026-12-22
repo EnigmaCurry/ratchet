@@ -41,7 +41,6 @@ func TestWorkspaceDeleteRenameAndMoveEndpoints(t *testing.T) {
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),
 		SandboxImage:         "ratchet-sandbox:latest",
-		LLMDefaultModel:      "llm-default",
 		DefaultContextTokens: 4096,
 	}
 	srv := server.New(server.Deps{

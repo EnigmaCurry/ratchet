@@ -56,7 +56,7 @@ func newRealRecoveryHarness(t *testing.T) *realRecoveryHarness {
 
 func (h *realRecoveryHarness) newEngine() *Engine {
 	return NewEngine(Deps{
-		Cfg:       config.Config{MaxBotHops: 12, LLMMaxTokens: 8192, LLMDefaultModel: "Qwen4-35B-A3B"},
+		Cfg:       config.Config{MaxBotHops: 12},
 		Store:     h.st,
 		Sandbox:   h.sandbox,
 		LLM:       h.llm,

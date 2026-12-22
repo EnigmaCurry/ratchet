@@ -40,15 +40,27 @@ var (
 
 // BotModelUnavailableError wraps ErrBotModelUnavailable with human-readable
 // context naming the unavailable model and why it could not be used.
+// When IsAccountDefault is true, it also matches ErrNoLLMConfigured.
 type BotModelUnavailableError struct {
-	BotID      string
-	ModelRowID string
-	ModelLabel string
-	Purpose    string // "chat" | "vision"
-	Reason     string
+	BotID            string
+	ModelRowID       string
+	ModelLabel       string
+	Purpose          string // "chat" | "vision"
+	Reason           string
+	IsAccountDefault bool
 }
 
 func (e *BotModelUnavailableError) Error() string {
+	if e.IsAccountDefault {
+		label := e.ModelLabel
+		if label == "" {
+			label = "Account Default"
+		}
+		if e.Reason != "" {
+			return fmt.Sprintf("account default LLM model (%s) is unavailable: %s", label, e.Reason)
+		}
+		return fmt.Sprintf("account default LLM model (%s) is unavailable", label)
+	}
 	label := e.ModelLabel
 	if label == "" {
 		label = e.ModelRowID
@@ -67,7 +79,13 @@ func (e *BotModelUnavailableError) Error() string {
 }
 
 func (e *BotModelUnavailableError) Is(target error) bool {
-	return target == ErrBotModelUnavailable
+	if target == ErrBotModelUnavailable {
+		return true
+	}
+	if e.IsAccountDefault && target == ErrNoLLMConfigured {
+		return true
+	}
+	return false
 }
 
 // LLMEndpoint is a user-owned LLM provider endpoint. APIKeyEnc and HeadersEnc
@@ -110,6 +128,21 @@ type LLMModel struct {
 	LastTestAt             time.Time `json:"last_test_at,omitempty"`
 	CreatedAt              time.Time `json:"created_at"`
 	UpdatedAt              time.Time `json:"updated_at"`
+}
+
+// GrantedLLMModelView is the minimal read-only projection of a model shared
+// with a grantee via user_llm_grants. It intentionally omits grantor identity,
+// endpoint_id, base URL, API key metadata, and probe/test diagnostics.
+type GrantedLLMModelView struct {
+	ID                     string `json:"id"`
+	ModelID                string `json:"model_id"`
+	DisplayName            string `json:"display_name"`
+	ContextWindow          int    `json:"context_window"`
+	MaxTokens              int    `json:"max_tokens"`
+	SupportsTools          bool   `json:"supports_tools"`
+	SupportsVision         bool   `json:"supports_vision"`
+	DefaultReasoningEffort string `json:"default_reasoning_effort"`
+	Enabled                bool   `json:"enabled"`
 }
 
 // AccessibleLLMModel pairs an LLMModel with its parent LLMEndpoint and
@@ -165,6 +198,7 @@ type LLMTarget struct {
 	SupportsTools          bool              `json:"-"`
 	SupportsVision         bool              `json:"-"`
 	DefaultReasoningEffort string            `json:"-"`
+	Granted                bool              `json:"-"`
 	IsEnvFallback          bool              `json:"-"`
 }
 
