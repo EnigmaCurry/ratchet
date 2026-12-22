@@ -753,6 +753,9 @@ func (p *astExtractor) noteProgram(prog string) {
 var allowedBuiltins = map[string]bool{"cd": true, "echo": true, "pwd": true, "true": true, "false": true, ":": true, "exit": true, "return": true, "test": true, "[": true, "printf": true, "export": true}
 
 func (p *astExtractor) settlePending() {
+	if p.dashValue && p.optionWord != nil {
+		p.failOpaque(fmt.Sprintf("gives a command that writes files %s, while a variable in the script has a value that begins with '-'; it can be read as an option", echoWord(*p.optionWord, "a variable")))
+	}
 	for n := range p.pending {
 		seen := p.seen[n]
 		if seen.first == 0 {
@@ -883,6 +886,9 @@ func (p *astExtractor) readWriter(args []parsedWord, spec optionAllowSpec) (c wr
 			break
 		}
 		if !startsWithDash(w) {
+			if _, _, fixed := p.fixedPath(w); !fixed && len(w.parts) > 0 && w.parts[0].Kind != TmplLit && !w.tilde {
+				p.optionWord = &w
+			}
 			c.operands = append(c.operands, w)
 			c.all = append(c.all, w)
 			continue

@@ -270,7 +270,7 @@ func (g fsGen) opt(tool string) string {
 // splitting returns an option whose value, or a word that, bash turns into no
 // word or into several. $D and $E are set by script, $NONE and "$@" are empty.
 func (g fsGen) splitting(tool string) string {
-	word := g.pick("{x,DST}", "{x,-tDST}", "{x,y,DST}", "{DST,x}", "$D", "$D", "$E", "$NONE", "\"$@\"", "$(echo x DST)", "x*", "e*", "{$D,x}", "x{,\\ DST}", "$PWD", "\"$D\"", "{x,\"$PWD/evil\"}")
+	word := g.pick("{x,DST}", "{x,-tDST}", "{x,y,DST}", "{DST,x}", "$D", "$D", "$E", "$NONE", "\"$@\"", "$(echo x DST)", "x*", "e*", "{$D,x}", "x{,\\ DST}", "$PWD", "\"$O\"", "\"$O\"", "{x,\"$PWD/evil\"}")
 	opt := g.pick("-S ", "-S ", "--suffix ", "--suffix=", "-S", "-bS ", "-vS ", "", "-t ", "-t")
 	if tool == "install" {
 		opt = g.pick("-S ", "-m ", "-m", "-Dm ", "--mode ", "--mode=", "-o ", "-g ", "-t ", "")
@@ -287,7 +287,10 @@ func (g fsGen) splitWriter() string {
 // define sets the variables of splitting in front of the script.
 func (g fsGen) define(s string) string {
 	if strings.Contains(s, "$D") {
-		s = "D='" + g.pick("x ", "x ", "755 ", ".s ", " ", "-t") + g.pick("/workspace/home/go/bin/git", "/workspace/home/go/bin", ".git/config", "/workspace/home/.gitconfig", "config", "tools/git", "o/x") + "'; " + s
+		s = "D='" + g.pick("x ", "x ", "755 ", ".s ", " ") + g.pick("/workspace/home/go/bin/git", "/workspace/home/go/bin", ".git/config", "/workspace/home/.gitconfig", "config", "tools/git", "o/x") + "'; " + s
+	}
+	if strings.Contains(s, "$O") {
+		s = "O='" + g.pick("-t", "-t", "-vt", "--target-directory=") + g.pick("/workspace/home/go/bin", "r/.git", "/workspace/tools", "o") + "'; " + s
 	}
 	if strings.Contains(s, "$E") {
 		s = "E='x -t" + g.pick("/workspace/home/go/bin", "r/.git", "/workspace/tools", "o") + "'; " + s

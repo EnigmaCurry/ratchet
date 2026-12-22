@@ -432,6 +432,8 @@ type astExtractor struct {
 	stdinFed bool
 
 	dirs          workDirs
+	dashValue     bool                       // a variable gets a value that begins with "-"
+	optionWord    *parsedWord                // a writer's word that begins with a variable
 	guesses       int                        // see guess
 	podPaths      *gatePaths                 // nil: the defaults
 	commandNumber int                        // commands seen so far
@@ -828,6 +830,9 @@ func (p *astExtractor) checkWordIter(loop *syntax.WordIter) {
 			return
 		}
 		open = open || w.dynamic
+		for _, b := range expandBraceWords([]parsedWord{w}) {
+			p.dashValue = p.dashValue || strings.HasPrefix(b.text, "-")
+		}
 	}
 	p.loopItemsOpen = open || len(loop.Items) == 0
 	// A lower-case loop variable is taken for the script's own: programs read
@@ -1063,6 +1068,7 @@ func (p *astExtractor) checkAssign(a *syntax.Assign, allowNaked bool) (parsedWor
 		if p.opaque {
 			return parsedWord{}, false
 		}
+		p.dashValue = p.dashValue || strings.HasPrefix(w.text, "-")
 		return concatAssignWord(varName, w), true
 	}
 	return staticWord(varName + "="), true

@@ -17,6 +17,9 @@ func TestRound12(t *testing.T) {
 		"tee {a,~/.gitconfig} < x", "dd {if=a,of=" + bin + "}",
 		"D='x " + bin + "'; cp evil -S $D; git status", "D='x " + bin + "'; cp evil --suffix=$D; git status", "install evil -m $(cat m); git status",
 		"cp evil -S \"$@\"; git status", "cp evil -S x*; git status", "cp -S $X -- a -t.git/hooks; git status", "cp $X evil; git status",
+		// a variable that is an option by its value
+		"D=-t/workspace/home/go/bin; cp \"$D\" evil", "D=-t/workspace/home/go/bin; cp $D evil", "cp \"$D\" evil; D=-t.git/hooks", "D=-; E=${D}tb; cp \"$E\" evil",
+		"D=--output=.git/config; patch \"$D\" a p", "for f in -t.git/hooks; do cp \"$f\" pre-commit; done", "for f in {-t,x}b; do install \"${f}\" evil; done",
 		// the same in the other tables
 		"curl -s -o {x," + bin + "} https://h/x", "curl -s -o $X https://h/x", "curl -s -o \"$@\" https://h/x", "curl -s -o x* https://h/x",
 		"wget -q -O {x,y} https://h/x", "wget -q -P $X https://h/x", "wget -q -P \"$@\" https://h/x", "wget -q -P x* https://h/x",
@@ -40,6 +43,7 @@ func TestRound12(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"ls 1&>f", "ls 1&>>f", "make 2>&1 | tail -5", "make 2>/dev/null", "ls 3<f", "ls 1 >f", "ls 2147483648 >f", "ls >&2", "ls 2>&-",
+		"for f in *.txt; do cp \"$f\" out/; done && git status", "D=a; cp \"$D\" b", "D=-x; cp -- \"$D\" b", "D=-5; cp a b", "D=-5; cp a \"b$D\"",
 		"cp a.{js,css} dist/ && git status", "mv x.{old,new} && git status", "install -d ~/.local/{bin,share}", "install -d $HOME/.local/bin", "cp *.md docs/", "cp $F out/",
 		"rsync -a --exclude .git ./ /tmp/b/ && git status", "rsync -av --exclude=.git --exclude config ./ h:/srv/ && git log -1",
 		"tar czf b.tgz .git && git status", "tar czf b.tgz config src && git status", "tar -c -z -f b.tgz -C ~ .gitconfig && git status",
