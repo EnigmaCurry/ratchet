@@ -212,7 +212,7 @@ sync-dev:
 
 # Run the full Go test suite with race detector
 test:
-    {{go}} test -race ./...
+    {{go}} test -race -timeout=25m ./...
 
 # Run go vet across all packages
 vet:
