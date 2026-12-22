@@ -662,7 +662,9 @@ func TestStdioLifecyclePaginationCallAndOutputs(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("call inline exit=%d stderr=%s", code, errOut)
 	}
-	if !strings.Contains(out, "BEGIN EXTERNAL MCP OUTPUT (server: stub, tool: echo)") ||
+	if !strings.Contains(out, "BEGIN EXTERNAL MCP OUTPUT (nonce: ") ||
+		!strings.Contains(out, "server: stub, tool: echo)") ||
+		!strings.Contains(out, "END EXTERNAL MCP OUTPUT (nonce: ") ||
 		!strings.Contains(out, "UNTRUSTED EXTERNAL DATA") ||
 		!strings.Contains(out, "echo: hello") ||
 		!strings.Contains(out, `"echoed": "hello"`) {
