@@ -3212,6 +3212,7 @@ function buildSVGCard(source) {
 
 function processCodeBlocks(root) {
   for (const pre of [...root.querySelectorAll("pre")]) {
+    if (pre.closest(".code-block, .visual-card")) continue;
     const code = pre.querySelector("code");
     if (!code) continue;
     const lang = getCodeLang(code);
@@ -3245,7 +3246,7 @@ function shouldSuppressCaption(alt) {
 
 function processImages(root, pod) {
   for (const img of [...root.querySelectorAll("img")]) {
-    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head")) continue;
+    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head") || img.closest(".md-figure")) continue;
     const orig = img.getAttribute("src") || "";
     const resolved = resolveImageSrc(orig, pod);
     if (resolved !== orig) img.setAttribute("src", resolved);
@@ -7398,7 +7399,7 @@ function renderLiveCmdRowHTML(entry, actKey, legacyActKey) {
 // non-jittering live progress box while the bot is working).
 // CRITICAL: Chip slot order is strictly invariant — Thought/Thinking is ALWAYS
 // before Steps so chips never swap positions across thinking <-> running_tool.
-function renderTurnHeaderAndDrawers(cfg) {
+function computeTurnHeaderParts(cfg) {
   const steps = cfg.steps || [];
   const hasSteps = steps.length > 0;
   const firstStepSeq = hasSteps ? steps[0].msg.seq : "";
@@ -7427,53 +7428,69 @@ function renderTurnHeaderAndDrawers(cfg) {
   const whenTitle = cfg.createdAt ? fmtDate(cfg.createdAt) : "";
   const subtleOnly = Boolean(whenText) && !hasThought && !hasSteps && !cfg.inFlight;
 
-  const chips = [];
+  const barSlots = [];
   if (whenText) {
-    chips.push(`<span class="turn-time" title="${escAttr(whenTitle)}">${esc(whenText)}</span>`);
+    barSlots.push({
+      slot: "time",
+      html: `<span class="turn-time" data-slot="time" title="${escAttr(whenTitle)}">${esc(whenText)}</span>`,
+    });
   }
   // Slot 1: ALWAYS Thought / Thinking (never placed after Steps).
   if (hasThought) {
-    chips.push(
-      `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${thoughtActiveNow ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}" ${legacyThoughtKey ? `data-legacy-key="${escAttr(legacyThoughtKey)}"` : ""}><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span class="thought-chip-label">${thoughtActiveNow ? "Thinking…" : "Thought"}</span></button>`
-    );
+    barSlots.push({
+      slot: "thought",
+      html: `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${thoughtActiveNow ? "streaming" : ""}" data-slot="thought" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}" ${legacyThoughtKey ? `data-legacy-key="${escAttr(legacyThoughtKey)}"` : ""}><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span class="thought-chip-label">${thoughtActiveNow ? "Thinking…" : "Thought"}</span></button>`,
+    });
   } else if (cfg.inFlight && !cfg.hasContent) {
     const compacting = cfg.botState === "compacting";
-    chips.push(
-      `<span class="turn-chip thought streaming stream-thought-chip${compacting ? " compacting" : ""}" aria-live="polite"><span>${compacting ? "Compacting…" : "Thinking…"}</span></span>`
-    );
+    barSlots.push({
+      slot: "thought",
+      html: `<span class="turn-chip thought streaming stream-thought-chip${compacting ? " compacting" : ""}" data-slot="thought" aria-live="polite"><span>${compacting ? "Compacting…" : "Thinking…"}</span></span>`,
+    });
   }
   // Slot 2: ALWAYS Steps (never jumps left of Thought).
   if (hasSteps) {
-    chips.push(
-      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
-    );
+    barSlots.push({
+      slot: "steps",
+      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
+    });
   }
   if (thoughtOpen || stepsOpen) {
-    chips.push(
-      `<button type="button" class="turn-tall-btn ${drawersTall ? "active" : ""}" data-action="toggle-activity-tall" aria-pressed="${drawersTall ? "true" : "false"}" title="${drawersTall ? "Normal height (applies to all turns)" : "Full height (applies to all turns)"}">${drawersTall ? "⊟" : "⊞"}</button>`
-    );
+    barSlots.push({
+      slot: "tall",
+      html: `<button type="button" class="turn-tall-btn ${drawersTall ? "active" : ""}" data-slot="tall" data-action="toggle-activity-tall" aria-pressed="${drawersTall ? "true" : "false"}" title="${drawersTall ? "Normal height (applies to all turns)" : "Full height (applies to all turns)"}">${drawersTall ? "⊟" : "⊞"}</button>`,
+    });
   }
-  if (!chips.length && cfg.streaming) {
-    chips.push(`<span class="turn-time streaming-label">Responding…</span>`);
-  }
-
-  const bar = chips.length ? `<div class="turn-bar ${subtleOnly ? "time-only" : ""}">${chips.join("")}</div>` : "";
-  let drawers = "";
-  if (thoughtOpen) {
-    const streamCls = cfg.streamThought ? " stream-reasoning" : "";
-    drawers += `<div class="turn-drawer thought${streamCls} ${drawersTall ? "tall" : ""}" data-thought-key="${escAttr(thoughtKey)}" data-prior-thoughts="${escAttr(priorThoughtText)}">${esc(thoughtText)}</div>`;
-  }
-  if (stepsOpen) {
-    drawers += `<div class="turn-drawer steps activity-strip ${stepsRunningNow ? "in-flight" : ""} ${drawersTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
+  if (!barSlots.length && cfg.streaming) {
+    barSlots.push({
+      slot: "streaming-label",
+      html: `<span class="turn-time streaming-label" data-slot="streaming-label">Responding…</span>`,
+    });
   }
 
-  const interimNotes = renderTurnInterimNotes(steps);
+  const barClass = subtleOnly ? "turn-bar time-only" : "turn-bar";
+  const thoughtDrawer = thoughtOpen
+    ? {
+        thoughtKey,
+        priorThoughtText,
+        thoughtText,
+        streamThought: Boolean(cfg.streamThought),
+        tall: drawersTall,
+      }
+    : null;
+  const stepsDrawer = stepsOpen
+    ? {
+        actKey,
+        inFlight: Boolean(cfg.inFlight),
+        stepsRunningNow,
+        tall: drawersTall,
+        steps,
+        entries,
+      }
+    : null;
+  const interimNotes = collectTurnInterimNotes(steps);
 
-  // Calm live progress window shown while the bot is thinking or executing tools
-  // before streaming final prose, so the user sees live thoughts and active tool
-  // commands without having to expand a drawer first. Rapid tool calls stack up
-  // in .turn-live-cmds and dismiss together 2.5s after the last one finishes.
-  let liveBox = "";
+  let liveBox = null;
   const liveStack = resolveLiveCmdStack(cfg, toolEntries);
   if (cfg.inFlight && !cfg.hasContent && !thoughtOpen) {
     let statusRows = "";
@@ -7485,14 +7502,44 @@ function renderTurnHeaderAndDrawers(cfg) {
       statusRows = `<div class="turn-live-cmds"><div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(liveStack.fallbackActivity) + " " + liveStack.fallbackActivity)}</span></div></div>`;
     }
     if (statusRows || hasThought) {
-      liveBox = `
-      <div class="turn-live-box${cfg.botState === "compacting" ? " compacting" : ""}">
-        ${statusRows}
-        <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
-      </div>`;
+      liveBox = {
+        compacting: cfg.botState === "compacting",
+        statusRows,
+        priorThoughtText,
+        thoughtText,
+        hasThought,
+      };
     }
   }
 
+  return { barSlots, barClass, thoughtDrawer, stepsDrawer, interimNotes, liveBox };
+}
+
+function renderTurnHeaderAndDrawers(cfg) {
+  const parts = computeTurnHeaderParts(cfg);
+  const bar = parts.barSlots.length
+    ? `<div class="${parts.barClass}">${parts.barSlots.map((s) => s.html).join("")}</div>`
+    : "";
+  let drawers = "";
+  if (parts.thoughtDrawer) {
+    const td = parts.thoughtDrawer;
+    const streamCls = td.streamThought ? " stream-reasoning" : "";
+    drawers += `<div class="turn-drawer thought${streamCls} ${td.tall ? "tall" : ""}" data-thought-key="${escAttr(td.thoughtKey)}" data-prior-thoughts="${escAttr(td.priorThoughtText)}">${esc(td.thoughtText)}</div>`;
+  }
+  if (parts.stepsDrawer) {
+    const sd = parts.stepsDrawer;
+    drawers += `<div class="turn-drawer steps activity-strip ${sd.stepsRunningNow ? "in-flight" : ""} ${sd.tall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(sd.actKey)}" data-in-flight="${sd.inFlight ? "1" : "0"}">${renderActivityStepDetails(sd.steps, sd.entries)}</div></div>`;
+  }
+  const interimNotes = renderTurnInterimNotes(cfg.steps || []);
+  let liveBox = "";
+  if (parts.liveBox) {
+    const lb = parts.liveBox;
+    liveBox = `
+      <div class="turn-live-box${lb.compacting ? " compacting" : ""}">
+        ${lb.statusRows}
+        <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
+      </div>`;
+  }
   return `${bar}${drawers}${interimNotes}${liveBox}`;
 }
 
@@ -8590,17 +8637,24 @@ function renderPairedStepBody(e) {
   return html;
 }
 
-function renderActivityStepDetails(steps, prebuiltEntries) {
-  const entries = prebuiltEntries || buildPairedSteps(steps);
-  return entries
-    .map(
-      (e) => `
-    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}">
+function activityStepKey(e) {
+  if (e.kind === "tool") return `tool:${e.toolCallId || e.id || e.index}`;
+  if (e.kind === "commentary") return `commentary:${e.seq != null ? e.seq : e.index}`;
+  if (e.kind === "orphan") return `orphan:${e.toolCallId || e.id || e.index}`;
+  return `${e.kind}:${e.index}`;
+}
+
+function renderSingleActivityStep(e) {
+  return `
+    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}" data-step-key="${escAttr(activityStepKey(e))}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
-    </div>`
-    )
-    .join("");
+    </div>`;
+}
+
+function renderActivityStepDetails(steps, prebuiltEntries) {
+  const entries = prebuiltEntries || buildPairedSteps(steps);
+  return entries.map(renderSingleActivityStep).join("");
 }
 
 function eventBadge(m, pod) {
@@ -8879,12 +8933,16 @@ function renderMessage(m, pod, ctx = {}) {
   return renderEventMessage(m, pod);
 }
 
+function renderCheckpointBar(cp) {
+  return `<div class="checkpoint"><button class="btn small ghost" data-action="toggle-checkpoint" data-checkpoint-id="${escAttr(cp.id)}">▸ Compaction checkpoint</button></div>`;
+}
+
+function renderCheckpointSummary(cp) {
+  return `<div class="checkpoint-summary" id="cp-${escAttr(cp.id)}" hidden>${renderMarkdown(cp.summary_markdown)}</div>`;
+}
+
 function renderCheckpoint(cp) {
-  return `
-    <div class="checkpoint">
-      <button class="btn small ghost" data-action="toggle-checkpoint" data-checkpoint-id="${escAttr(cp.id)}">▸ Compaction checkpoint</button>
-    </div>
-    <div class="checkpoint-summary" id="cp-${escAttr(cp.id)}" hidden>${renderMarkdown(cp.summary_markdown)}</div>`;
+  return `${renderCheckpointBar(cp)}${renderCheckpointSummary(cp)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -9107,6 +9165,140 @@ function streamBlocksHTML(content) {
   return segs.map((seg, i) => streamSegmentHTML(seg, i === segs.length - 1)).join("");
 }
 
+function parseSingleElementHTML(html) {
+  const tmp = document.createElement("div");
+  tmp.innerHTML = String(html || "").trim();
+  return tmp.firstElementChild || tmp.firstChild;
+}
+
+function findDirectTextNode(el, beforeNode = null) {
+  if (!el) return null;
+  for (let n = el.firstChild; n && n !== beforeNode; n = n.nextSibling) {
+    if (n.nodeType === 3) return n;
+  }
+  return null;
+}
+
+function patchTextNode(el, nextText, beforeNode = null) {
+  if (!el) return false;
+  const next = String(nextText ?? "");
+  const textNode = findDirectTextNode(el, beforeNode);
+  if (!textNode) {
+    if (!next) return false;
+    const tn = document.createTextNode(next);
+    if (beforeNode && beforeNode.parentNode === el) el.insertBefore(tn, beforeNode);
+    else el.appendChild(tn);
+    return true;
+  }
+  // Remove any extra stray text nodes before beforeNode only if text differs.
+  let extraTextNodes = null;
+  for (let n = textNode.nextSibling; n && n !== beforeNode; n = n.nextSibling) {
+    if (n.nodeType === 3) {
+      if (!extraTextNodes) extraTextNodes = [];
+      extraTextNodes.push(n);
+    }
+  }
+  const prev = textNode.data || "";
+  if (prev === next && !extraTextNodes) return false;
+  if (extraTextNodes) {
+    for (const extra of extraTextNodes) extra.remove();
+  }
+  if (next.startsWith(prev) && typeof textNode.appendData === "function") {
+    if (next.length > prev.length) textNode.appendData(next.slice(prev.length));
+    return true;
+  }
+  if (prev.startsWith(next) && typeof textNode.deleteData === "function") {
+    textNode.deleteData(next.length, prev.length - next.length);
+    return true;
+  }
+  let p = 0;
+  const minLen = Math.min(prev.length, next.length);
+  while (p < minLen && prev.charCodeAt(p) === next.charCodeAt(p)) p++;
+  let s = 0;
+  while (
+    s < minLen - p &&
+    prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)
+  ) {
+    s++;
+  }
+  if (typeof textNode.replaceData === "function") {
+    textNode.replaceData(p, prev.length - p - s, next.slice(p, next.length - s));
+  } else {
+    textNode.data = next;
+  }
+  return true;
+}
+
+function syncTrailingStreamCursor(el, wantCursor) {
+  if (!el) return;
+  let cursorEl = null;
+  for (let n = el.lastChild; n; n = n.previousSibling) {
+    if (n.nodeType === 1 && n.classList && n.classList.contains("stream-cursor")) {
+      cursorEl = n;
+      break;
+    }
+  }
+  if (wantCursor) {
+    if (!cursorEl) {
+      cursorEl = document.createElement("span");
+      cursorEl.className = "stream-cursor";
+      el.appendChild(cursorEl);
+    } else if (cursorEl !== el.lastChild) {
+      el.appendChild(cursorEl);
+    }
+  } else if (cursorEl) {
+    cursorEl.remove();
+  }
+}
+
+function reconcileTextSegment(segEl, text, isLast) {
+  const raw = String(text ?? "");
+  const paras = raw
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter((p) => p !== "");
+  const isLastStr = String(Boolean(isLast));
+  if (!paras.length) {
+    const kids = [...segEl.children];
+    for (const k of kids) {
+      if (!k.classList || !k.classList.contains("stream-cursor")) k.remove();
+    }
+    syncTrailingStreamCursor(segEl, Boolean(isLast));
+    segEl.dataset.raw = raw;
+    segEl.dataset.isLast = isLastStr;
+    return;
+  }
+  // Remove any non-paragraph direct children (e.g. an empty-state stream-cursor).
+  for (const k of [...segEl.children]) {
+    if (k.tagName !== "P" || !k.classList || !k.classList.contains("stream-para")) {
+      k.remove();
+    }
+  }
+  for (let j = 0; j < paras.length; j++) {
+    const wantCursor = Boolean(isLast) && j === paras.length - 1;
+    let pEl = segEl.children[j];
+    if (!pEl) {
+      pEl = document.createElement("p");
+      pEl.className = "stream-para";
+      segEl.appendChild(pEl);
+    }
+    let cursorEl = null;
+    for (let n = pEl.lastChild; n; n = n.previousSibling) {
+      if (n.nodeType === 1 && n.classList && n.classList.contains("stream-cursor")) {
+        cursorEl = n;
+        break;
+      }
+    }
+    patchTextNode(pEl, paras[j], cursorEl);
+    syncTrailingStreamCursor(pEl, wantCursor);
+  }
+  while (segEl.children.length > paras.length) {
+    segEl.removeChild(segEl.lastChild);
+  }
+  segEl.dataset.raw = raw;
+  segEl.dataset.isLast = isLastStr;
+}
+
 function reconcileStreamContent(host, content) {
   const segs = splitStreamingSegments(content);
   if (!segs.length) {
@@ -9121,16 +9313,30 @@ function reconcileStreamContent(host, content) {
     const isLastStr = String(isLast);
     const child = host.children[i];
     if (child && child.dataset && child.dataset.segKind === seg.kind) {
+      if (seg.kind === "text") {
+        if (child.dataset.raw === seg.text && child.dataset.isLast === isLastStr) continue;
+        reconcileTextSegment(child, seg.text, isLast);
+        continue;
+      }
       if (seg.kind === "table-loading") {
-        if (child.dataset.cols === String(seg.cols) && child.dataset.isLast === isLastStr) continue;
-      } else {
-        const raw = seg.kind === "table-done" ? seg.markdown : seg.text;
-        if (child.dataset.raw === raw && child.dataset.isLast === isLastStr) continue;
+        if (child.dataset.cols === String(seg.cols)) {
+          if (child.dataset.isLast !== isLastStr) {
+            syncTrailingStreamCursor(child, isLast);
+            child.dataset.isLast = isLastStr;
+          }
+          continue;
+        }
+      } else if (seg.kind === "table-done") {
+        if (child.dataset.raw === seg.markdown) {
+          if (child.dataset.isLast !== isLastStr) {
+            syncTrailingStreamCursor(child, isLast);
+            child.dataset.isLast = isLastStr;
+          }
+          continue;
+        }
       }
     }
-    const tmp = document.createElement("div");
-    tmp.innerHTML = streamSegmentHTML(seg, isLast);
-    const fresh = tmp.firstChild;
+    const fresh = parseSingleElementHTML(streamSegmentHTML(seg, isLast));
     if (child) host.replaceChild(fresh, child);
     else host.appendChild(fresh);
   }
@@ -9304,6 +9510,934 @@ function renderTimeline(bot, thread, pod) {
     : "";
   const bottomCard = renderTaskBottomSummaryCard(bot, thread);
   return `${loadBtn}${loading}<div class="timeline">${body}${stream}${bottomCard}</div>`;
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Selection-preserving incremental timeline & streaming reconciler
+// ---------------------------------------------------------------------------
+
+const timelineNodeState = new WeakMap();
+let activeTimelinePointerScrollEl = null;
+let activeTimelinePointerEl = null;
+const deferredTimelineFinalizes = new Map();
+
+function clearTimelineNodeState(scrollEl) {
+  if (!scrollEl) return;
+  timelineNodeState.delete(scrollEl);
+  if (scrollEl.dataset) delete scrollEl.dataset.timelineBotId;
+}
+
+function nodeInsideContainer(node, containerEl) {
+  if (!node || !containerEl) return false;
+  if (node === containerEl) return true;
+  const target = node.nodeType === 3 ? node.parentNode : node;
+  if (!target) return false;
+  if (typeof containerEl.contains === "function") return containerEl.contains(target);
+  let cur = target;
+  while (cur) {
+    if (cur === containerEl) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function hasTextSelectionIn(containerEl) {
+  if (!containerEl || typeof window === "undefined" || typeof window.getSelection !== "function") return false;
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    if (!sel.toString()) return false;
+    return nodeInsideContainer(sel.anchorNode, containerEl) || nodeInsideContainer(sel.focusNode, containerEl);
+  } catch {
+    return false;
+  }
+}
+
+function isUserSelectingIn(containerEl) {
+  if (!containerEl) return false;
+  if (
+    activeTimelinePointerScrollEl &&
+    (activeTimelinePointerScrollEl === containerEl ||
+      nodeInsideContainer(activeTimelinePointerScrollEl, containerEl) ||
+      nodeInsideContainer(containerEl, activeTimelinePointerScrollEl))
+  ) {
+    return true;
+  }
+  return hasTextSelectionIn(containerEl);
+}
+
+function collectSelectableTextNodes(root) {
+  const nodes = [];
+  if (!root) return nodes;
+  const walk = (n) => {
+    for (let c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if (c.data) nodes.push(c);
+      } else if (c.nodeType === 1) {
+        if (c.hidden) continue;
+        const tag = c.tagName;
+        if (tag === "BUTTON" || tag === "STYLE" || tag === "SCRIPT") continue;
+        if (
+          c.classList &&
+          (c.classList.contains("turn-bar") ||
+            c.classList.contains("code-block-head") ||
+            c.classList.contains("stream-cursor"))
+        ) {
+          continue;
+        }
+        walk(c);
+      }
+    }
+  };
+  walk(root);
+  return nodes;
+}
+
+function linearOffsetInRoot(root, node, offset) {
+  if (!root || !node) return -1;
+  const textNodes = collectSelectableTextNodes(root);
+  let acc = 0;
+  for (const tn of textNodes) {
+    if (tn === node) return acc + Math.max(0, Math.min(offset, tn.data.length));
+    acc += tn.data.length;
+  }
+  // Endpoint is an Element node: approximate by first text node at or after childNodes[offset].
+  if (node.nodeType === 1 && node.childNodes) {
+    const ref = node.childNodes[offset] || null;
+    acc = 0;
+    for (const tn of textNodes) {
+      if (ref && typeof ref.contains === "function" && ref.contains(tn)) return acc;
+      acc += tn.data.length;
+    }
+    return acc;
+  }
+  return -1;
+}
+
+function captureSelectionSnapshot(rootEl) {
+  if (!rootEl || typeof window === "undefined" || typeof window.getSelection !== "function") return null;
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const selectedText = sel.toString();
+    if (!selectedText) return null;
+    if (!nodeInsideContainer(sel.anchorNode, rootEl) || !nodeInsideContainer(sel.focusNode, rootEl)) {
+      return null;
+    }
+    const contentEl = typeof rootEl.querySelector === "function" ? rootEl.querySelector(".msg-content") : null;
+    const inContent = Boolean(
+      contentEl &&
+        nodeInsideContainer(sel.anchorNode, contentEl) &&
+        nodeInsideContainer(sel.focusNode, contentEl)
+    );
+    const scopeEl = inContent ? contentEl : rootEl;
+    const aOff = linearOffsetInRoot(scopeEl, sel.anchorNode, sel.anchorOffset);
+    const fOff = linearOffsetInRoot(scopeEl, sel.focusNode, sel.focusOffset);
+    const startOffset = aOff >= 0 && fOff >= 0 ? Math.min(aOff, fOff) : 0;
+    const backwards = aOff >= 0 && fOff >= 0 ? aOff > fOff : false;
+    return { selectedText, startOffset, backwards, inContent };
+  } catch {
+    return null;
+  }
+}
+
+function locateTextBoundary(spans, linearPos) {
+  if (!spans.length) return null;
+  for (const sp of spans) {
+    if (linearPos <= sp.end) {
+      return { node: sp.node, offset: Math.max(0, Math.min(sp.node.data.length, linearPos - sp.start)) };
+    }
+  }
+  const last = spans[spans.length - 1];
+  return { node: last.node, offset: last.node.data.length };
+}
+
+function restoreSelectionSnapshot(newRootEl, snap) {
+  if (!newRootEl || !snap || !snap.selectedText) return false;
+  if (typeof window === "undefined" || typeof window.getSelection !== "function" || typeof document === "undefined") {
+    return false;
+  }
+  try {
+    const scopeEl =
+      (snap.inContent && typeof newRootEl.querySelector === "function" && newRootEl.querySelector(".msg-content")) ||
+      newRootEl;
+    const textNodes = collectSelectableTextNodes(scopeEl);
+    if (!textNodes.length) return false;
+    let fullText = "";
+    const spans = [];
+    for (const tn of textNodes) {
+      const start = fullText.length;
+      fullText += tn.data;
+      spans.push({ node: tn, start, end: fullText.length });
+    }
+    let needle = snap.selectedText;
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    let from = 0;
+    while (from <= fullText.length) {
+      const idx = fullText.indexOf(needle, from);
+      if (idx < 0) break;
+      const dist = Math.abs(idx - snap.startOffset);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+      from = idx + 1;
+    }
+    if (bestIdx < 0) {
+      // Fallback: strip basic inline markdown markers when transitioning stream -> rendered markdown.
+      const stripped = needle.replace(/[`*_~]/g, "").trim();
+      if (stripped && stripped.length >= 2) {
+        needle = stripped;
+        from = 0;
+        while (from <= fullText.length) {
+          const idx = fullText.indexOf(needle, from);
+          if (idx < 0) break;
+          const dist = Math.abs(idx - snap.startOffset);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+          from = idx + 1;
+        }
+      }
+    }
+    if (bestIdx < 0) return false;
+    const startB = locateTextBoundary(spans, bestIdx);
+    const endB = locateTextBoundary(spans, bestIdx + needle.length);
+    if (!startB || !endB) return false;
+    const sel = window.getSelection();
+    if (!sel) return false;
+    if (snap.backwards && typeof sel.setBaseAndExtent === "function") {
+      sel.setBaseAndExtent(endB.node, endB.offset, startB.node, startB.offset);
+      return true;
+    }
+    if (typeof document.createRange !== "function") return false;
+    const range = document.createRange();
+    range.setStart(startB.node, startB.offset);
+    range.setEnd(endB.node, endB.offset);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function flushDeferredTimelineUpdates() {
+  if (!deferredTimelineFinalizes.size) return;
+  const batch = [...deferredTimelineFinalizes.entries()];
+  deferredTimelineFinalizes.clear();
+  for (const [tileEl, info] of batch) {
+    if (!tileEl || tileEl.isConnected === false) continue;
+    const bot = typeof findBot === "function" ? findBot(info.botId) : null;
+    const pod = bot && typeof findPodForBot === "function" ? findPodForBot(bot.id) : null;
+    if (bot && typeof updateTileTimeline === "function") {
+      updateTileTimeline(tileEl, bot, pod, info.opts || {});
+    }
+  }
+}
+
+let timelineSelectionTrackingInitialized = false;
+function initTimelineSelectionPointerTracking() {
+  if (timelineSelectionTrackingInitialized) return;
+  if (typeof document === "undefined" || typeof window === "undefined") return;
+  if (typeof document.addEventListener !== "function" || typeof window.addEventListener !== "function") return;
+  timelineSelectionTrackingInitialized = true;
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (e && e.pointerType === "mouse" && e.button !== 0) return;
+      const target = e && e.target;
+      if (!target || typeof target.closest !== "function") return;
+      const scrollEl = target.closest(".thread-scroll");
+      if (!scrollEl) return;
+      if (target.closest('button, a, input, textarea, select, summary, [role="button"]')) return;
+      activeTimelinePointerScrollEl = scrollEl;
+      activeTimelinePointerEl = target;
+    },
+    true
+  );
+  const releasePointer = () => {
+    if (!activeTimelinePointerScrollEl && !activeTimelinePointerEl) return;
+    activeTimelinePointerScrollEl = null;
+    activeTimelinePointerEl = null;
+    flushDeferredTimelineUpdates();
+  };
+  window.addEventListener("pointerup", releasePointer, true);
+  window.addEventListener("pointercancel", releasePointer, true);
+  window.addEventListener("blur", releasePointer);
+}
+initTimelineSelectionPointerTracking();
+
+function hydrateTimelineNode(node, pod) {
+  if (!node || node.nodeType !== 1) return;
+  if (typeof hydrateVisuals === "function") hydrateVisuals(node, pod);
+  if (typeof wireInterviews === "function") wireInterviews(node);
+  if (typeof wireSecrets === "function") wireSecrets(node);
+}
+
+function placeChildrenInOrder(parent, desiredNodes) {
+  const keepSet = new Set(desiredNodes);
+  for (const child of [...parent.children]) {
+    if (!keepSet.has(child)) child.remove();
+  }
+  let cursor = parent.firstElementChild || parent.firstChild;
+  for (const node of desiredNodes) {
+    if (node === cursor) {
+      cursor = cursor.nextElementSibling || cursor.nextSibling;
+    } else {
+      parent.insertBefore(node, cursor);
+    }
+  }
+}
+
+function reconcileTurnBarInPlace(barEl, parts) {
+  let changed = false;
+  if (barEl.className !== parts.barClass) {
+    barEl.className = parts.barClass;
+    changed = true;
+  }
+  const existingBySlot = new Map();
+  for (const child of [...barEl.children]) {
+    const slot = child.dataset && child.dataset.slot;
+    if (slot) existingBySlot.set(slot, child);
+  }
+  const desiredNodes = [];
+  for (const spec of parts.barSlots) {
+    const cur = existingBySlot.get(spec.slot);
+    if (cur && cur.dataset && cur.dataset.slotHtml === spec.html) {
+      desiredNodes.push(cur);
+      continue;
+    }
+    const hadFocus = Boolean(
+      cur && typeof document !== "undefined" && document.activeElement && (document.activeElement === cur || (typeof cur.contains === "function" && cur.contains(document.activeElement)))
+    );
+    const fresh = parseSingleElementHTML(spec.html);
+    if (fresh && fresh.dataset) fresh.dataset.slotHtml = spec.html;
+    if (cur && fresh) {
+      barEl.replaceChild(fresh, cur);
+      if (hadFocus && typeof fresh.focus === "function") {
+        try {
+          fresh.focus({ preventScroll: true });
+        } catch {
+          /* ignore */
+        }
+      }
+      desiredNodes.push(fresh);
+    } else if (fresh) {
+      desiredNodes.push(fresh);
+    }
+    changed = true;
+  }
+  if (desiredNodes.length !== barEl.children.length || desiredNodes.some((n, i) => barEl.children[i] !== n)) {
+    placeChildrenInOrder(barEl, desiredNodes);
+    changed = true;
+  }
+  return changed;
+}
+
+function activityStepSignature(e) {
+  return [
+    e.index,
+    e.kind,
+    e.id || "",
+    e.toolCallId || "",
+    e.toolName || "",
+    e.summary || "",
+    e.status || "",
+    e.pending ? 1 : 0,
+    e.failure ? e.failure.badge || "1" : "",
+    e.argsText || "",
+    e.resultText || "",
+    e.text || "",
+    e.path || "",
+    e.previewPort || 0,
+    e.shaderView || "",
+  ].join("\x1e");
+}
+
+function reconcileActivityStepsInPlace(bodyEl, entries, pod) {
+  let changed = false;
+  const existingByKey = new Map();
+  for (const child of [...bodyEl.children]) {
+    const k = child.dataset && child.dataset.stepKey;
+    if (k) existingByKey.set(k, child);
+  }
+  const desiredNodes = [];
+  for (const e of entries) {
+    const key = activityStepKey(e);
+    const sig = activityStepSignature(e);
+    const cur = existingByKey.get(key);
+    if (cur && cur.dataset && cur.dataset.stepSig === sig) {
+      desiredNodes.push(cur);
+      continue;
+    }
+    const selSnap = cur ? captureSelectionSnapshot(cur) : null;
+    const fresh = parseSingleElementHTML(renderSingleActivityStep(e));
+    if (fresh) {
+      if (fresh.dataset) fresh.dataset.stepSig = sig;
+      if (cur) bodyEl.replaceChild(fresh, cur);
+      hydrateTimelineNode(fresh, pod);
+      if (selSnap) restoreSelectionSnapshot(fresh, selSnap);
+      desiredNodes.push(fresh);
+      changed = true;
+    }
+  }
+  if (desiredNodes.length !== bodyEl.children.length || desiredNodes.some((n, i) => bodyEl.children[i] !== n)) {
+    placeChildrenInOrder(bodyEl, desiredNodes);
+    changed = true;
+  }
+  return changed;
+}
+
+function reconcileInterimNotesInPlace(notesEl, notes, pod) {
+  let changed = false;
+  const existingByKey = new Map();
+  let idx = 0;
+  for (const child of [...notesEl.children]) {
+    const k = (child.dataset && child.dataset.stepSeq) || `i:${idx}`;
+    existingByKey.set(k, child);
+    idx++;
+  }
+  const desiredNodes = [];
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i];
+    const key = n.seq != null && n.seq !== "" ? String(n.seq) : `i:${i}`;
+    const cur = existingByKey.get(key);
+    if (cur && cur.dataset && cur.dataset.noteText === n.text) {
+      desiredNodes.push(cur);
+      continue;
+    }
+    const fresh = parseSingleElementHTML(
+      `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderInterimMarkdown(n.text)}</div>`
+    );
+    if (fresh) {
+      if (fresh.dataset) fresh.dataset.noteText = n.text;
+      if (cur) notesEl.replaceChild(fresh, cur);
+      hydrateTimelineNode(fresh, pod);
+      desiredNodes.push(fresh);
+      changed = true;
+    }
+  }
+  if (desiredNodes.length !== notesEl.children.length || desiredNodes.some((n, i) => notesEl.children[i] !== n)) {
+    placeChildrenInOrder(notesEl, desiredNodes);
+    changed = true;
+  }
+  return changed;
+}
+
+function findDirectChildByClass(parent, cls) {
+  if (!parent) return null;
+  for (const c of parent.children) {
+    if (c.classList && c.classList.contains(cls)) return c;
+  }
+  return null;
+}
+
+function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod) {
+  let changed = false;
+  const hasContent = Boolean(s && s.content);
+  const bid = botId || (s && s.botId) || "";
+  const parts = computeTurnHeaderParts({
+    steps: trailingSteps,
+    botId: bid,
+    turnKey: trailingSteps.length ? "act-" + trailingSteps[0].msg.seq : "stream-" + bid,
+    inFlight: true,
+    botState: opts.botState || "",
+    currentActivity: opts.currentActivity || "",
+    thoughtText: (s && s.reasoning) || "",
+    thoughtKey: "th-stream-" + bid,
+    thoughtStreaming: Boolean(s && s.reasoning) && !hasContent,
+    streamThought: true,
+    streaming: true,
+    hasContent,
+    interviewByCallId: opts.interviewByCallId,
+  });
+
+  const desiredSlots = [];
+
+  // 1. .turn-bar
+  let barEl = findDirectChildByClass(streamEl, "turn-bar");
+  if (parts.barSlots.length) {
+    if (!barEl) {
+      barEl = document.createElement("div");
+      barEl.className = parts.barClass;
+      changed = true;
+    }
+    if (reconcileTurnBarInPlace(barEl, parts)) changed = true;
+    desiredSlots.push(barEl);
+  } else if (barEl) {
+    barEl.remove();
+    changed = true;
+  }
+
+  // 2. .turn-drawer.thought
+  let thoughtEl = null;
+  for (const c of streamEl.children) {
+    if (c.classList && c.classList.contains("turn-drawer") && c.classList.contains("thought")) {
+      thoughtEl = c;
+      break;
+    }
+  }
+  if (parts.thoughtDrawer) {
+    const td = parts.thoughtDrawer;
+    const cls = `turn-drawer thought${td.streamThought ? " stream-reasoning" : ""}${td.tall ? " tall" : ""}`;
+    if (!thoughtEl) {
+      thoughtEl = document.createElement("div");
+      thoughtEl.className = cls;
+      changed = true;
+    } else if (thoughtEl.className !== cls) {
+      thoughtEl.className = cls;
+      changed = true;
+    }
+    if (thoughtEl.dataset.thoughtKey !== td.thoughtKey) thoughtEl.dataset.thoughtKey = td.thoughtKey;
+    if (thoughtEl.dataset.priorThoughts !== td.priorThoughtText) thoughtEl.dataset.priorThoughts = td.priorThoughtText;
+    if (patchTextNode(thoughtEl, td.thoughtText)) changed = true;
+    desiredSlots.push(thoughtEl);
+  } else if (thoughtEl) {
+    thoughtEl.remove();
+    changed = true;
+  }
+
+  // 3. .turn-drawer.steps
+  let stepsEl = null;
+  for (const c of streamEl.children) {
+    if (c.classList && c.classList.contains("turn-drawer") && c.classList.contains("steps")) {
+      stepsEl = c;
+      break;
+    }
+  }
+  if (parts.stepsDrawer) {
+    const sd = parts.stepsDrawer;
+    const cls = `turn-drawer steps activity-strip${sd.stepsRunningNow ? " in-flight" : ""}${sd.tall ? " tall" : ""}`;
+    if (!stepsEl) {
+      stepsEl = document.createElement("div");
+      stepsEl.className = cls;
+      const body = document.createElement("div");
+      body.className = "activity-strip-body";
+      stepsEl.appendChild(body);
+      changed = true;
+    } else if (stepsEl.className !== cls) {
+      stepsEl.className = cls;
+      changed = true;
+    }
+    const bodyEl = stepsEl.querySelector(".activity-strip-body");
+    if (bodyEl) {
+      bodyEl.dataset.stripKey = sd.actKey;
+      bodyEl.dataset.inFlight = sd.inFlight ? "1" : "0";
+      if (reconcileActivityStepsInPlace(bodyEl, sd.entries, pod)) changed = true;
+    }
+    desiredSlots.push(stepsEl);
+  } else if (stepsEl) {
+    stepsEl.remove();
+    changed = true;
+  }
+
+  // 4. .turn-interim-notes
+  let notesEl = findDirectChildByClass(streamEl, "turn-interim-notes");
+  if (parts.interimNotes.length) {
+    if (!notesEl) {
+      notesEl = document.createElement("div");
+      notesEl.className = "turn-interim-notes";
+      changed = true;
+    }
+    if (reconcileInterimNotesInPlace(notesEl, parts.interimNotes, pod)) changed = true;
+    desiredSlots.push(notesEl);
+  } else if (notesEl) {
+    notesEl.remove();
+    changed = true;
+  }
+
+  // 5. .turn-live-box
+  let liveBoxEl = findDirectChildByClass(streamEl, "turn-live-box");
+  if (parts.liveBox) {
+    const lb = parts.liveBox;
+    const cls = `turn-live-box${lb.compacting ? " compacting" : ""}`;
+    if (!liveBoxEl) {
+      liveBoxEl = parseSingleElementHTML(`
+        <div class="${cls}">
+          ${lb.statusRows}
+          <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
+        </div>`);
+      if (liveBoxEl && liveBoxEl.dataset) liveBoxEl.dataset.statusHtml = lb.statusRows;
+      changed = true;
+    } else {
+      if (liveBoxEl.className !== cls) {
+        liveBoxEl.className = cls;
+        changed = true;
+      }
+      let liveThoughtEl = liveBoxEl.querySelector(".stream-thought-live");
+      if (liveBoxEl.dataset.statusHtml !== lb.statusRows) {
+        for (const c of [...liveBoxEl.children]) {
+          if (c !== liveThoughtEl) c.remove();
+        }
+        if (lb.statusRows) {
+          const statusNode = parseSingleElementHTML(lb.statusRows);
+          if (statusNode) liveBoxEl.insertBefore(statusNode, liveThoughtEl || null);
+        }
+        liveBoxEl.dataset.statusHtml = lb.statusRows;
+        changed = true;
+      }
+      if (!liveThoughtEl) {
+        liveThoughtEl = document.createElement("div");
+        liveThoughtEl.className = "turn-live-thought stream-thought-live mono";
+        liveBoxEl.appendChild(liveThoughtEl);
+        changed = true;
+      }
+      if (liveThoughtEl.dataset.priorThoughts !== lb.priorThoughtText) {
+        liveThoughtEl.dataset.priorThoughts = lb.priorThoughtText;
+      }
+      const wantHidden = !lb.hasThought;
+      if (Boolean(liveThoughtEl.hidden) !== wantHidden) {
+        liveThoughtEl.hidden = wantHidden;
+        changed = true;
+      }
+      if (patchTextNode(liveThoughtEl, lb.thoughtText)) changed = true;
+    }
+    if (liveBoxEl) desiredSlots.push(liveBoxEl);
+  } else if (liveBoxEl) {
+    liveBoxEl.remove();
+    changed = true;
+  }
+
+  // 6. .msg-content > .stream-content
+  let contentWrapEl = findDirectChildByClass(streamEl, "msg-content");
+  if (hasContent) {
+    if (!contentWrapEl) {
+      contentWrapEl = document.createElement("div");
+      contentWrapEl.className = "msg-content";
+      const sc = document.createElement("div");
+      sc.className = "stream-content stream-blocks";
+      contentWrapEl.appendChild(sc);
+      changed = true;
+    }
+    let sc = contentWrapEl.querySelector(".stream-content");
+    if (!sc) {
+      sc = document.createElement("div");
+      sc.className = "stream-content stream-blocks";
+      contentWrapEl.appendChild(sc);
+      changed = true;
+    }
+    reconcileStreamContent(sc, s.content);
+    desiredSlots.push(contentWrapEl);
+  } else if (contentWrapEl) {
+    contentWrapEl.remove();
+    changed = true;
+  }
+
+  if (desiredSlots.length !== streamEl.children.length || desiredSlots.some((n, i) => streamEl.children[i] !== n)) {
+    placeChildrenInOrder(streamEl, desiredSlots);
+    changed = true;
+  }
+  return changed;
+}
+
+function stepsFingerprint(steps, interviewByCallId) {
+  if (!steps || !steps.length) return "";
+  let out = "";
+  for (let i = 0; i < steps.length; i++) {
+    const m = steps[i] && steps[i].msg;
+    if (!m) continue;
+    out += `${m.seq}|${m.role || ""}|${m.event_type || ""}|${m.tool_call_id || ""}|${m.created_at || ""}|${m.content ?? ""}|${m.reasoning_content ?? ""}`;
+    if (m.tool_calls && m.tool_calls.length) {
+      for (const tc of m.tool_calls) {
+        const id = tc.id || tc.tool_call_id || "";
+        const iv = id && interviewByCallId ? interviewByCallId.get(id) : null;
+        out += `\x1f${id}:${(tc.function && tc.function.name) || tc.type || ""}:${(tc.function && tc.function.arguments) || ""}:${iv ? `${iv.status}:${iv.resultText}` : ""}`;
+      }
+    }
+    out += "\x1e";
+  }
+  return out;
+}
+
+function reconcileTileTimeline(scrollEl, bot, thread, pod, opts = {}) {
+  if (!scrollEl || !bot) return { changed: false, replacedAny: false };
+  const botSt = botStateOf(bot);
+  const liveStream = getStream(bot.id);
+  const botWorking =
+    botSt.state === "thinking" || botSt.state === "running_tool" || botSt.state === "compacting";
+  const turnInFlight = botWorking || Boolean(liveStream);
+  if (!turnInFlight) clearLiveCmdGroup(bot.id);
+
+  let st = timelineNodeState.get(scrollEl);
+  let freshMount = false;
+  if (!st || st.botId !== bot.id || !st.timelineEl || st.timelineEl.parentNode !== scrollEl) {
+    scrollEl.innerHTML = "";
+    const timelineEl = document.createElement("div");
+    timelineEl.className = "timeline";
+    scrollEl.appendChild(timelineEl);
+    st = { botId: bot.id, timelineEl, entries: new Map(), loadMoreBtn: null, loadingEl: null };
+    timelineNodeState.set(scrollEl, st);
+    if (scrollEl.dataset) scrollEl.dataset.timelineBotId = bot.id;
+    freshMount = true;
+  }
+
+  let changed = freshMount;
+  let replacedAny = freshMount;
+
+  // Reconcile optional load-older button before .timeline
+  if (thread.hasMore) {
+    if (!st.loadMoreBtn || st.loadMoreBtn.parentNode !== scrollEl) {
+      st.loadMoreBtn = parseSingleElementHTML(
+        `<button class="btn small load-older" data-action="load-older" data-bot-id="${escAttr(bot.id)}">↑ Load older messages</button>`
+      );
+      scrollEl.insertBefore(st.loadMoreBtn, st.loadingEl && st.loadingEl.parentNode === scrollEl ? st.loadingEl : st.timelineEl);
+      changed = true;
+    } else if (st.loadMoreBtn.dataset.botId !== bot.id) {
+      st.loadMoreBtn.dataset.botId = bot.id;
+      changed = true;
+    }
+  } else if (st.loadMoreBtn) {
+    st.loadMoreBtn.remove();
+    st.loadMoreBtn = null;
+    changed = true;
+  }
+
+  // Reconcile optional loading indicator before .timeline
+  if (thread.loading) {
+    if (!st.loadingEl || st.loadingEl.parentNode !== scrollEl) {
+      st.loadingEl = parseSingleElementHTML(
+        `<div class="muted small" style="text-align:center; padding:8px"><span class="spinner"></span> Loading…</div>`
+      );
+      scrollEl.insertBefore(st.loadingEl, st.timelineEl);
+      changed = true;
+    }
+  } else if (st.loadingEl) {
+    st.loadingEl.remove();
+    st.loadingEl = null;
+    changed = true;
+  }
+
+  const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: turnInFlight });
+  const activeIds = computeActiveInterviewIds(thread);
+  const activeSecretIds = computeActiveSecretIds(thread);
+  const activeAlerts = computeActiveAlerts(thread);
+  const interviewByCallId = computeInterviewStepMap(thread, activeIds, activeSecretIds);
+  const activeStream = turnInFlight ? liveStream || { botId: bot.id, content: "", reasoning: "" } : null;
+
+  // If the user is actively mouse-dragging inside .msg-stream at the exact moment
+  // the turn finishes, defer swapping .msg-stream until pointerup so we never
+  // interrupt an active drag selection.
+  const streamKey = `stream:${bot.id}`;
+  const existingStreamRec = st.entries.get(streamKey);
+  if (
+    !activeStream &&
+    existingStreamRec &&
+    existingStreamRec.el &&
+    activeTimelinePointerEl &&
+    nodeInsideContainer(activeTimelinePointerEl, existingStreamRec.el)
+  ) {
+    if (opts.tileEl) {
+      deferredTimelineFinalizes.set(opts.tileEl, { botId: bot.id, opts: opts.scrollOpts || {} });
+    }
+    return { changed: false, replacedAny: false, deferred: true };
+  }
+
+  const nowD = new Date();
+  const todayKey = `${nowD.getFullYear()}-${nowD.getMonth()}-${nowD.getDate()}`;
+  const drawersTall = Boolean(state.tallDrawers);
+  const previewCap = `${typeof isAnyPodPreviewEnabled === "function" && isAnyPodPreviewEnabled() ? 1 : 0}:${typeof podPreviewIframeAllowed === "function" && podPreviewIframeAllowed() ? 1 : 0}`;
+  const podSlug = (pod && pod.slug) || "";
+
+  const desired = [];
+  for (const it of items) {
+    if (it.kind === "checkpoint") {
+      const cp = it.cp;
+      desired.push({
+        key: `cp-bar:${cp.id}`,
+        kind: "checkpoint-bar",
+        sig: `cpb|${cp.id}|${cp.covered_through_seq}`,
+        renderHTML: () => renderCheckpointBar(cp),
+      });
+      desired.push({
+        key: `cp-sum:${cp.id}`,
+        kind: "checkpoint-summary",
+        sig: `cps|${cp.id}|${cp.summary_markdown || ""}`,
+        renderHTML: () => renderCheckpointSummary(cp),
+      });
+    } else if (it.kind === "activity") {
+      const firstSeq = it.steps[0] && it.steps[0].msg ? it.steps[0].msg.seq : "";
+      const actKey = `act:${bot.id}:${firstSeq}`;
+      const legacyActKey = `act-${firstSeq}`;
+      const thKey = `th-act:${bot.id}:${firstSeq}`;
+      const legacyThKey = `th-act-${firstSeq}`;
+      const stepsOpen = state.openGroups.has(actKey) || state.openGroups.has(legacyActKey);
+      const thoughtOpen = state.openThoughts.has(thKey) || state.openThoughts.has(legacyThKey);
+      desired.push({
+        key: `act:${it.key}`,
+        kind: "activity",
+        sig: `act|${todayKey}|${bot.id}|${thoughtOpen ? 1 : 0}|${stepsOpen ? 1 : 0}|${drawersTall ? 1 : 0}|${previewCap}|${stepsFingerprint(it.steps, interviewByCallId)}`,
+        renderHTML: () => renderActivityStrip(it.steps, { inFlight: false, botId: bot.id, interviewByCallId }),
+      });
+    } else if (it.kind === "assistant_turn") {
+      const m = it.msg;
+      const hasSteps = it.steps && it.steps.length > 0;
+      const firstSeq = hasSteps ? it.steps[0].msg.seq : "";
+      const actKey = hasSteps ? `act:${bot.id}:${firstSeq}` : "";
+      const legacyActKey = hasSteps ? `act-${firstSeq}` : "";
+      const thKey = `th:${bot.id}:${m.seq}`;
+      const legacyThKey = `th-${m.seq}`;
+      const stepsOpen = hasSteps && (state.openGroups.has(actKey) || state.openGroups.has(legacyActKey));
+      const thoughtOpen = state.openThoughts.has(thKey) || state.openThoughts.has(legacyThKey);
+      desired.push({
+        key: `msg:${m.seq}`,
+        kind: "assistant_turn",
+        sig: `at|${todayKey}|${bot.id}|${m.seq}|${m.created_at || ""}|${m.content ?? ""}|${m.reasoning_content ?? ""}|${thoughtOpen ? 1 : 0}|${stepsOpen ? 1 : 0}|${drawersTall ? 1 : 0}|${previewCap}|${stepsFingerprint(it.steps, interviewByCallId)}`,
+        renderHTML: () => renderAssistantTurn(m, it.steps, bot.id, { interviewByCallId }),
+      });
+    } else {
+      const m = it.msg;
+      if (m.event_type === "alert_dismissed") continue;
+      let extraSig = podSlug;
+      if (m.event_type === "interview_prompt") {
+        const p = parseInterviewPrompt(m);
+        const active = Boolean(p && activeIds.has(p.id));
+        extraSig = `iv:${p ? p.id : ""}:${active ? 1 : 0}`;
+      } else if (m.event_type === "secret_prompt") {
+        const p = parseSecretPrompt(m);
+        const active = Boolean(p && activeSecretIds.has(p.id));
+        const d = active && p ? getSecretDraft(p) : null;
+        extraSig = `sec:${p ? p.id : ""}:${active ? 1 : 0}:${d ? `${d.reveal ? 1 : 0}:${d.multiline ? 1 : 0}:${d.submitting ? 1 : 0}` : ""}`;
+      } else if (m.event_type === "user_alert") {
+        const a = parseUserAlert(m);
+        const active = Boolean(a && activeAlerts.activeIds.has(a.id));
+        const dis = Boolean(a && state.dismissingAlerts.has(a.id));
+        extraSig = `al:${a ? a.id : ""}:${active ? 1 : 0}:${dis ? 1 : 0}`;
+      } else if (m.event_type === "task_event") {
+        const p = parseTaskEventPayload(m);
+        const t = p.task_id ? findBot(p.task_id) : null;
+        extraSig = `te:${p.task_id || ""}:${t ? taskTitle(t) : "__deleted__"}`;
+      } else if (m.event_type === "bot_message") {
+        const info = resolveSenderBotForMessage(m, pod);
+        extraSig = `bm:${info.displayName}|${info.showSlug}|${info.headId}|${info.avatarConfig}|${info.podLabel}|${info.senderBot ? info.senderBot.id : ""}|${info.isCrossPod ? 1 : 0}|${info.privileged ? 1 : 0}`;
+      }
+      desired.push({
+        key: `msg:${m.seq}`,
+        kind: "message",
+        sig: `msg|${todayKey}|${m.seq}|${m.role || ""}|${m.event_type || ""}|${m.created_at || ""}|${m.sender || ""}|${m.content ?? ""}|${extraSig}`,
+        renderHTML: () =>
+          renderMessage(m, pod, {
+            activeInterviewIds: activeIds,
+            activeSecretIds,
+            activeAlertIds: activeAlerts.activeIds,
+          }),
+      });
+    }
+  }
+
+  if (activeStream) {
+    desired.push({
+      key: streamKey,
+      kind: "stream",
+      sig: "",
+      stream: activeStream,
+      trailingSteps,
+      streamOpts: {
+        interviewByCallId,
+        botState: botSt.state,
+        currentActivity: botSt.current_activity || "",
+      },
+    });
+  }
+
+  if (bot && isTaskBot(bot) && bot.task_status === "closed") {
+    let payload = null;
+    const evMsgs = (thread.messages || []).filter((m) => m.event_type === "task_event");
+    for (let i = evMsgs.length - 1; i >= 0; i--) {
+      const p = parseTaskEventPayload(evMsgs[i]);
+      if (p.action === "completed" || p.action === "closed") {
+        payload = p;
+        break;
+      }
+    }
+    const result = String(bot.task_result || "").trim();
+    if (payload || result) {
+      desired.push({
+        key: `task-bottom:${bot.id}`,
+        kind: "task-bottom",
+        sig: `tb|${bot.id}|${taskTitle(bot)}|${result}|${payload ? JSON.stringify(payload) : ""}`,
+        renderHTML: () => renderTaskBottomSummaryCard(bot, thread),
+      });
+    }
+  }
+
+  const desiredKeys = new Set(desired.map((d) => d.key));
+  let streamSelectionSnap = null;
+  for (const [k, rec] of [...st.entries.entries()]) {
+    if (!desiredKeys.has(k)) {
+      if (k === streamKey && rec.el) {
+        streamSelectionSnap = captureSelectionSnapshot(rec.el);
+      }
+      if (rec.el && rec.el.parentNode) rec.el.remove();
+      st.entries.delete(k);
+      changed = true;
+    }
+  }
+
+  const timelineEl = st.timelineEl;
+  let cursor = timelineEl.firstElementChild || timelineEl.firstChild;
+  let lastNewAssistantEl = null;
+
+  for (const entry of desired) {
+    const existing = st.entries.get(entry.key);
+    if (existing && existing.el && existing.el.parentNode === timelineEl) {
+      if (existing.el !== cursor) {
+        timelineEl.insertBefore(existing.el, cursor);
+        changed = true;
+      } else {
+        cursor = cursor.nextElementSibling || cursor.nextSibling;
+      }
+      if (entry.kind === "stream") {
+        if (reconcileStreamingElement(existing.el, entry.stream, entry.trailingSteps, bot.id, entry.streamOpts, pod)) {
+          changed = true;
+        }
+      } else if (existing.sig !== entry.sig) {
+        const html = entry.renderHTML();
+        if (!html) {
+          existing.el.remove();
+          st.entries.delete(entry.key);
+          changed = true;
+          replacedAny = true;
+          continue;
+        }
+        const selSnap = captureSelectionSnapshot(existing.el);
+        const fresh = parseSingleElementHTML(html);
+        if (fresh) {
+          timelineEl.replaceChild(fresh, existing.el);
+          hydrateTimelineNode(fresh, pod);
+          if (selSnap) restoreSelectionSnapshot(fresh, selSnap);
+          st.entries.set(entry.key, { el: fresh, sig: entry.sig });
+          changed = true;
+          replacedAny = true;
+        }
+      }
+    } else {
+      let fresh = null;
+      if (entry.kind === "stream") {
+        fresh = document.createElement("div");
+        fresh.className = "msg assistant final msg-stream";
+        reconcileStreamingElement(fresh, entry.stream, entry.trailingSteps, bot.id, entry.streamOpts, pod);
+      } else {
+        const html = entry.renderHTML();
+        if (!html) continue;
+        fresh = parseSingleElementHTML(html);
+      }
+      if (!fresh) continue;
+      timelineEl.insertBefore(fresh, cursor);
+      if (entry.kind !== "stream") hydrateTimelineNode(fresh, pod);
+      st.entries.set(entry.key, { el: fresh, sig: entry.sig });
+      if (entry.kind === "assistant_turn") lastNewAssistantEl = fresh;
+      changed = true;
+    }
+  }
+
+  if (streamSelectionSnap && lastNewAssistantEl) {
+    restoreSelectionSnapshot(lastNewAssistantEl, streamSelectionSnap);
+  }
+
+  return { changed, replacedAny };
 }
 
 // ---------------------------------------------------------------------------
@@ -10061,6 +11195,7 @@ function scheduleOpenBottomRAF(tileEl) {
       cancelOpenBottomPin(tileEl);
       return;
     }
+    if (typeof isUserSelectingIn === "function" && isUserSelectingIn(scrollEl)) return;
     scrollEl.scrollTop = scrollEl.scrollHeight;
     rt.openBottomPinnedTop = scrollEl.scrollTop;
     syncLatestPill(scrollEl, tileEl);
@@ -10114,6 +11249,9 @@ function scrollOpenTileToBottom(tileEl, scrollElArg = null, opts = {}) {
   if (!scrollEl) return;
   if (!opts.forceWrite && hasOpenBottomPinDrifted(rt, scrollEl)) {
     cancelOpenBottomPin(tileEl);
+    return;
+  }
+  if (!opts.forceWrite && typeof isUserSelectingIn === "function" && isUserSelectingIn(scrollEl)) {
     return;
   }
   scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -10416,6 +11554,10 @@ function jumpUserTurn(dir, tileElArg = null) {
 // grows taller than the viewport, so the user can read from line 1.
 function scrollForStreamingTurn(scrollEl, anchorEl, tileElArg = null) {
   if (!scrollEl || !anchorEl) return;
+  if (typeof isUserSelectingIn === "function" && isUserSelectingIn(scrollEl)) {
+    showLatestPill(!isNearBottom(scrollEl), tileElArg || resolveTileEl(scrollEl));
+    return;
+  }
   const TOP_PAD = 12;
   const scrollRect = scrollEl.getBoundingClientRect();
   const anchorRect = anchorEl.getBoundingClientRect();
@@ -10431,7 +11573,7 @@ function scrollForStreamingTurn(scrollEl, anchorEl, tileElArg = null) {
 }
 
 function snapshotActivityScroll(root) {
-  const snap = { strips: {}, thoughts: {} };
+  const snap = { strips: {}, thoughts: {}, liveThought: null };
   root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
     snap.strips[el.dataset.stripKey] = {
       scrollTop: el.scrollTop,
@@ -10444,21 +11586,32 @@ function snapshotActivityScroll(root) {
       atBottom: el.scrollHeight - el.scrollTop - el.clientHeight < 36,
     };
   });
+  const liveThought = root.querySelector(".stream-thought-live");
+  if (liveThought && !liveThought.hidden) {
+    snap.liveThought = {
+      scrollTop: liveThought.scrollTop,
+      atBottom: liveThought.scrollHeight - liveThought.scrollTop - liveThought.clientHeight < 36,
+    };
+  }
   return snap;
 }
 
-function restoreActivityScroll(root, snap) {
+function restoreActivityScroll(root, snap, opts = {}) {
   const strips = (snap && snap.strips) || {};
   const thoughts = (snap && snap.thoughts) || {};
+  const onlyAutoFollow = Boolean(opts && opts.onlyAutoFollow);
+  const selectingIn = (el) => typeof isUserSelectingIn === "function" && isUserSelectingIn(el);
   root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
+    if (selectingIn(el)) return;
     const s = strips[el.dataset.stripKey];
     if (!s) return;
     const strip = el.closest(".activity-strip");
     const inFlight = el.dataset.inFlight === "1" || Boolean(strip && strip.classList.contains("in-flight"));
     if (s.atBottom && inFlight) el.scrollTop = el.scrollHeight;
-    else el.scrollTop = s.scrollTop;
+    else if (!onlyAutoFollow) el.scrollTop = s.scrollTop;
   });
   root.querySelectorAll(".turn-drawer.thought[data-thought-key]").forEach((el) => {
+    if (selectingIn(el)) return;
     const s = thoughts[el.dataset.thoughtKey];
     const isStreamReasoning = el.classList.contains("stream-reasoning");
     if (!s) {
@@ -10466,15 +11619,17 @@ function restoreActivityScroll(root, snap) {
       return;
     }
     if (s.atBottom && isStreamReasoning) el.scrollTop = el.scrollHeight;
-    else el.scrollTop = s.scrollTop;
+    else if (!onlyAutoFollow) el.scrollTop = s.scrollTop;
   });
   const liveCmds = root.querySelector(".turn-live-cmds");
-  if (liveCmds) {
+  if (liveCmds && !selectingIn(liveCmds)) {
     liveCmds.scrollTop = liveCmds.scrollHeight;
   }
   const liveThought = root.querySelector(".stream-thought-live");
-  if (liveThought && !liveThought.hidden) {
-    liveThought.scrollTop = liveThought.scrollHeight;
+  if (liveThought && !liveThought.hidden && !selectingIn(liveThought)) {
+    const s = snap && snap.liveThought;
+    if (!s || s.atBottom) liveThought.scrollTop = liveThought.scrollHeight;
+    else if (!onlyAutoFollow) liveThought.scrollTop = s.scrollTop;
   }
 }
 
@@ -10485,12 +11640,14 @@ function updateTileTimeline(tileEl, bot, pod, opts = {}) {
   if (!scrollEl) return;
   if (!bot && (!pod || !isPodLocked(pod))) {
     cancelOpenBottomPin(tileEl);
+    if (typeof clearTimelineNodeState === "function") clearTimelineNodeState(scrollEl);
     scrollEl.innerHTML = emptyState();
     showLatestPill(false, tileEl);
     return;
   }
   if (pod && isPodLocked(pod)) {
     cancelOpenBottomPin(tileEl);
+    if (typeof clearTimelineNodeState === "function") clearTimelineNodeState(scrollEl);
     scrollEl.innerHTML = renderLockedThreadScreen(pod, bot);
     showLatestPill(false, tileEl);
     updateTurnNav(tileEl);
@@ -10503,14 +11660,30 @@ function updateTileTimeline(tileEl, bot, pod, opts = {}) {
   const nearBottom = isNearBottom(scrollEl);
   const prevScroll = scrollEl.scrollTop;
   const activitySnap = snapshotActivityScroll(scrollEl);
-  scrollEl.innerHTML = renderTimeline(bot, getThread(bot.id), pod);
-  hydrateVisuals(scrollEl, pod);
-  wireInterviews(scrollEl);
-  wireSecrets(scrollEl);
-  restoreActivityScroll(scrollEl, activitySnap);
-  syncSinglePaneLegacyIds();
+  let timelineResult = null;
+  if (typeof reconcileTileTimeline === "function") {
+    timelineResult = reconcileTileTimeline(scrollEl, bot, getThread(bot.id), pod, { tileEl, scrollOpts: opts });
+    if (timelineResult.deferred) return;
+    if (!timelineResult.changed && (!opts.scroll || opts.scroll === "keep") && !isOpenBottomPinActive(tileEl)) {
+      return;
+    }
+    if (timelineResult.changed) {
+      restoreActivityScroll(scrollEl, activitySnap, { onlyAutoFollow: !timelineResult.replacedAny });
+      syncSinglePaneLegacyIds();
+    }
+  } else {
+    scrollEl.innerHTML = renderTimeline(bot, getThread(bot.id), pod);
+    hydrateVisuals(scrollEl, pod);
+    wireInterviews(scrollEl);
+    wireSecrets(scrollEl);
+    restoreActivityScroll(scrollEl, activitySnap);
+    syncSinglePaneLegacyIds();
+  }
+  const userSelecting = typeof isUserSelectingIn === "function" && isUserSelectingIn(scrollEl);
   if (isTurnJumpActive(tileEl)) {
-    scrollEl.scrollTop = prevScroll;
+    if (!timelineResult || timelineResult.replacedAny) scrollEl.scrollTop = prevScroll;
+  } else if (userSelecting) {
+    // Keep the viewport still while the user has an active selection or pointer drag.
   } else if (isOpenBottomPinActive(tileEl)) {
     scrollOpenTileToBottom(tileEl, scrollEl, { forceWrite: true });
   } else if (opts.scroll === "stream") {
@@ -10530,7 +11703,7 @@ function updateTileTimeline(tileEl, bot, pod, opts = {}) {
     } else {
       showLatestPill(true, tileEl);
     }
-  } else {
+  } else if (!timelineResult || timelineResult.replacedAny) {
     scrollEl.scrollTop = prevScroll;
   }
   syncLatestPill(scrollEl, tileEl);
@@ -35314,6 +36487,10 @@ function smartScroll(tileElArg = null) {
   if (isTurnJumpActive(tileEl)) return;
   const el = tileEl ? tileEl.querySelector(".thread-scroll") : null;
   if (!el) return;
+  if (typeof isUserSelectingIn === "function" && isUserSelectingIn(el)) {
+    showLatestPill(!isNearBottom(el), tileEl);
+    return;
+  }
   if (isOpenBottomPinActive(tileEl)) {
     scrollOpenTileToBottom(tileEl, el);
     return;
@@ -35400,14 +36577,15 @@ function handleReasoningDelta(ev) {
     const el = tileEl.querySelector(".stream-reasoning");
     if (el) {
       const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-      el.textContent = combinePriorAndLiveThoughts(el.dataset.priorThoughts, stream.reasoning);
-      if (nearEnd) el.scrollTop = el.scrollHeight;
+      patchTextNode(el, combinePriorAndLiveThoughts(el.dataset.priorThoughts, stream.reasoning));
+      if (nearEnd && !isUserSelectingIn(el)) el.scrollTop = el.scrollHeight;
     }
     const liveEl = tileEl.querySelector(".stream-thought-live");
     if (liveEl) {
+      const nearEnd = liveEl.scrollHeight - liveEl.scrollTop - liveEl.clientHeight < 36;
       liveEl.hidden = false;
-      liveEl.textContent = combinePriorAndLiveThoughts(liveEl.dataset.priorThoughts, stream.reasoning);
-      liveEl.scrollTop = liveEl.scrollHeight;
+      patchTextNode(liveEl, combinePriorAndLiveThoughts(liveEl.dataset.priorThoughts, stream.reasoning));
+      if (nearEnd && !isUserSelectingIn(liveEl)) liveEl.scrollTop = liveEl.scrollHeight;
     }
     smartScroll(tileEl);
   }
