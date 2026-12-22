@@ -371,7 +371,7 @@ func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInt
 }
 
 func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
-	sc := buildSimpleCommand(words, hasDynamicHdoc)
+	sc := buildSimpleCommand(words, hasDynamicHdoc, p.redirWords)
 	sc.shape = p.shape
 	p.commands = append(p.commands, sc)
 }
@@ -778,7 +778,7 @@ func checkFindWhitelist(words []parsedWord) string {
 			continue
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
-			return fmt.Sprintf("unrecognised option or action %q for find", a)
+			return fmt.Sprintf("%s is not on the gate's list for find", a)
 		}
 	}
 	return ""
@@ -837,7 +837,7 @@ func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, s
 				i++
 				continue
 			}
-			return nil, fmt.Sprintf("unrecognised global option %q for %s", a[:eq], prog)
+			return nil, fmt.Sprintf("%s is not on the gate's list for %s before the command", a[:eq], prog)
 		}
 		if spec.longReqArg[a] {
 			if i+1 >= len(words) {
@@ -853,7 +853,7 @@ func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, s
 			i += 2
 			continue
 		}
-		return nil, fmt.Sprintf("unrecognised global option %q for %s", a, prog)
+		return nil, fmt.Sprintf("%s is not on the gate's list for %s before the command", a, prog)
 	}
 	if i > 1 && i < len(words) {
 		stripped := make([]parsedWord, 0, 1+len(words)-i)

@@ -1,0 +1,261 @@
+package bashgate
+
+import (
+	"path"
+	"strings"
+)
+
+// ---------------------------------------------------------------------------
+// Other spellings of a command, for ask rules only
+//
+// An ask rule is one line of text, but the same action can be written in many
+// ways. For every command the gate builds templates that accept the usual other
+// spellings, and one match is enough to ask. Allow rules never see them.
+// ---------------------------------------------------------------------------
+
+// multiLevelCLIs take nested subcommands and accept options between them
+// (`gh repo --yes delete x`). Whether an option uses the next word is not known
+// here, so both readings are tried.
+var multiLevelCLIs = map[string]bool{
+	"gh": true, "glab": true, "doctl": true, "kubectl": true, "oc": true, "terraform": true, "tofu": true, "terragrunt": true, "helm": true,
+	"aws": true, "gcloud": true, "gsutil": true, "az": true, "hcloud": true, "flyctl": true, "fly": true, "heroku": true, "vercel": true,
+	"netlify": true, "wrangler": true, "supabase": true, "firebase": true, "vault": true, "pulumi": true, "stripe": true, "op": true,
+	"docker": true, "podman": true, "docker-compose": true, "podman-compose": true, "nerdctl": true, "systemctl": true,
+	"npm": true, "pnpm": true, "yarn": true, "bun": true, "cargo": true, "rustup": true, "pip": true, "pip3": true, "uv": true, "conda": true, "brew": true,
+	"apt": true, "apt-get": true, "dnf": true, "yum": true, "pacman": true, "snap": true, "flatpak": true, "zfs": true, "zpool": true, "btrfs": true, "rclone": true, "restic": true,
+}
+
+func buildAskTemplates(prog string, words []parsedWord, extra [][]parsedWord, redirs []parsedWord) [][]TmplAtom {
+	var out [][]TmplAtom
+	add := func(ws []parsedWord) { out = append(out, buildWordTemplate(ws)) }
+	base := append([]parsedWord{staticWord(prog)}, words[1:]...)
+	sets := append([][]parsedWord{base}, extra...)
+	if prog == "git" {
+		for _, ws := range sets {
+			sets = append(sets, gitDiscardForms(ws)...)
+		}
+		for _, ws := range sets {
+			add(ws)
+		}
+	}
+	if multiLevelCLIs[prog] {
+		out = append(out, subcommandTemplate(base))
+	}
+	if len(redirs) > 0 { // `dd > /dev/sda` has no words after the name
+		add(append(append([]parsedWord(nil), base...), redirs...))
+	}
+	for _, ws := range sets {
+		clean, homes := pathForms(ws)
+		if clean != nil {
+			add(clean)
+		}
+		if homes != nil {
+			add(homes)
+		}
+	}
+	return out
+}
+
+// subcommandTemplate accepts words with any of its options left out, each with
+// and without the word that follows it, and with all options at the end.
+func subcommandTemplate(words []parsedWord) []TmplAtom {
+	out := append([]TmplAtom(nil), words[0].parts...)
+	var options []parsedWord
+	word := func(w parsedWord, optional bool) {
+		if optional {
+			out = append(out, TmplAtom{Kind: TmplSkipStart})
+		}
+		if canBeNoWord(w) {
+			out = append(out, TmplAtom{Kind: TmplOptSpace})
+		} else {
+			out = append(out, TmplAtom{Kind: TmplLit, Ch: ' '})
+		}
+		out = append(out, wordTemplate(w)...)
+		if optional {
+			out = append(out, TmplAtom{Kind: TmplSkipEnd})
+		}
+	}
+	valueNext, plain := false, false
+	for _, w := range words[1:] {
+		option := !plain && len(w.parts) > 0 && (w.parts[0].Kind == TmplStar || w.parts[0].Ch == '-')
+		word(w, option || valueNext)
+		valueNext = option && !strings.Contains(w.text, "=")
+		if option {
+			options = append(options, w)
+		}
+		if !w.dynamic && w.text == "--" {
+			plain, valueNext = true, false
+		}
+	}
+	for _, w := range options {
+		word(w, true)
+	}
+	return out
+}
+
+// pathForms returns the words with paths cleaned up (`//`, `/./`, `x/../`) and ~
+// written out, and the same with the home folder written as ~. nil means that
+// nothing changes.
+func pathForms(words []parsedWord) (clean, homes []parsedWord) {
+	for i, w := range words {
+		if i == 0 {
+			continue
+		}
+		c := w
+		switch text := w.text; {
+		case w.tilde:
+			c = replaceWordStart(w, "~", podHome)
+		case strings.HasPrefix(text, "$HOME/") && len(w.parts) > 1 && w.parts[0].Kind == TmplStar && w.parts[1].Kind == TmplLit && w.parts[1].Ch == '/':
+			c.parts = append(append([]TmplAtom(nil), staticWord(podHome).parts...), w.parts[1:]...)
+			c.text = podHome + text[len("$HOME"):]
+		}
+		if !c.dynamic && strings.Contains(c.text, "/") && !strings.Contains(c.text, "://") && !strings.HasPrefix(c.text, "-") {
+			if p := path.Clean(c.text); p != c.text {
+				c = staticWord(p)
+			}
+		}
+		if c.text != w.text {
+			if clean == nil {
+				clean = append([]parsedWord(nil), words...)
+			}
+			clean[i] = c
+		}
+		if c.text == podHome || strings.HasPrefix(c.text, podHome+"/") {
+			if homes == nil {
+				homes = append([]parsedWord(nil), words...)
+			}
+			homes[i] = replaceWordStart(c, podHome, "~")
+		}
+	}
+	return clean, homes
+}
+
+// replaceWordStart changes a fixed ASCII start of w.
+func replaceWordStart(w parsedWord, from, to string) parsedWord {
+	if !strings.HasPrefix(w.text, from) || len(w.parts) < len(from) {
+		return w
+	}
+	w.text = to + w.text[len(from):]
+	w.parts = append(append([]TmplAtom(nil), staticWord(to).parts...), w.parts[len(from):]...)
+	return w
+}
+
+// gitDiscardForms spells out what throws away changes in the working tree:
+// `git checkout TREE PATH` as `git checkout -- PATH`, and `git restore PATH`
+// as `git restore --worktree PATH`.
+func gitDiscardForms(words []parsedWord) [][]parsedWord {
+	if len(words) < 3 || words[1].dynamic {
+		return nil
+	}
+	insert := func(at int, s string) [][]parsedWord {
+		ws := append([]parsedWord(nil), words[:at]...)
+		return [][]parsedWord{append(append(ws, staticWord(s)), words[at:]...)}
+	}
+	switch words[1].text {
+	case "checkout":
+		var operands []parsedWord
+		dashes, options := false, false
+		for _, w := range words[2:] {
+			switch {
+			case dashes || !startsWithDash(w):
+				operands = append(operands, w)
+			case !w.dynamic && w.text == "--":
+				dashes = true
+				operands = nil // the tree, not a path
+			case strings.HasPrefix(w.text, "-b"):
+				return nil
+			default:
+				options = true
+			}
+		}
+		start := []parsedWord{words[0], words[1]}
+		switch {
+		case dashes:
+			return [][]parsedWord{append(append(start, staticWord("--")), operands...)}
+		case len(operands) > 1:
+			return [][]parsedWord{append(append(start, staticWord("--")), operands[1:]...)}
+		case options:
+			return [][]parsedWord{append(start, operands...)}
+		}
+	case "restore":
+		staged := false
+		for _, w := range words[2:] {
+			if !w.dynamic && w.text == "--" {
+				break
+			}
+			if !startsWithDash(w) {
+				continue
+			}
+			short := !strings.HasPrefix(w.text, "--")
+			if w.text == "--worktree" || short && strings.Contains(w.text, "W") {
+				return insert(2, "--worktree")
+			}
+			staged = staged || w.text == "--staged" || short && strings.Contains(w.text, "S")
+		}
+		if !staged {
+			return insert(2, "--worktree")
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Templates of single words
+// ---------------------------------------------------------------------------
+
+// isAnchoredGlob is true for a word like `./*.log`: it becomes one or more file
+// names that all start the same way, so none of them can be an option.
+func isAnchoredGlob(w parsedWord) bool {
+	return isPureGlob(w) && len(w.parts) > 0 && w.parts[0].Kind == TmplLit && w.parts[0].Ch != '-'
+}
+
+// canBeNoWord is true for a word that can disappear or run into its neighbours.
+func canBeNoWord(w parsedWord) bool {
+	return w.dynamic && (w.unquoted || w.hasMultiWordParam) && !isAnchoredGlob(w)
+}
+
+func wordTemplate(w parsedWord) []TmplAtom {
+	if isAnchoredGlob(w) {
+		out := append([]TmplAtom{{Kind: TmplLoopStart}}, w.parts...)
+		return append(out, TmplAtom{Kind: TmplLoopEnd})
+	}
+	out := append([]TmplAtom(nil), w.parts...)
+	for i := range out {
+		out[i].InName = false
+	}
+	return out
+}
+
+func buildWordTemplate(words []parsedWord) []TmplAtom {
+	var out []TmplAtom
+	for i, w := range words {
+		if i > 0 {
+			if canBeNoWord(w) || canBeNoWord(words[i-1]) {
+				out = append(out, TmplAtom{Kind: TmplOptSpace})
+			} else {
+				out = append(out, TmplAtom{Kind: TmplLit, Ch: ' '})
+			}
+		}
+		out = append(out, wordTemplate(w)...)
+	}
+	return coalesceTmplAtoms(out)
+}
+
+// withDotSlash returns words with ./ before every leading wildcard, or nil when
+// there is none or something else in the words is not fixed either.
+func withDotSlash(words []parsedWord) (fixed []parsedWord, glob string) {
+	for i, w := range words {
+		if i == 0 || !w.dynamic || isAnchoredGlob(w) {
+			continue
+		}
+		if !isPureGlob(w) || !w.parts[0].InName {
+			return nil, ""
+		}
+		if fixed == nil {
+			fixed, glob = append([]parsedWord(nil), words...), echoWord(w, "*")
+		}
+		fixed[i].text = "./" + w.text
+		fixed[i].parts = append(append([]TmplAtom(nil), staticWord("./").parts...), w.parts...)
+	}
+	return fixed, glob
+}

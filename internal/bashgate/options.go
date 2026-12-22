@@ -288,6 +288,11 @@ var gitSubcommandAllowLists = map[string]gitSubSpec{
 		optionRule{"-b", argRequired, "everyday: start a new branch, fails if it exists"},
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
 	).with(func(s *optionAllowSpec) { s.fixedStart = "feature/$NAME" })),
+	"restore": plainGit(newOptionSpec( // a starter ask rule decides on the forms that write files
+		optionRule{"-S --staged", argNone, "everyday: take files out of the next commit"},
+		optionRule{"-W --worktree", argNone, "named by a starter ask rule, so the owner's rules decide"},
+		optionRule{"--source", argRequired, "everyday: names the commit to take the files from"},
+	).with(dashDashSafe)),
 	"switch": plainGit(newOptionSpec(
 		optionRule{"-c --create", argRequired, "everyday: start a new branch, fails if it exists"},
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
@@ -890,7 +895,7 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 // ---------------------------------------------------------------------------
 
 func unlistedOptionReason(prog, opt string) string {
-	return fmt.Sprintf("unrecognised option %q for %s", opt, prog)
+	return fmt.Sprintf("%s is not on the gate's list for %s", opt, prog)
 }
 
 // echoWord returns w's text for a card reason, or fallback when the text is
@@ -909,6 +914,9 @@ func echoWord(w parsedWord, fallback string) string {
 
 func leadingGlobReason(prog string, w parsedWord, spec optionAllowSpec) string {
 	text := echoWord(w, "*")
+	if prog == "git checkout" {
+		return fmt.Sprintf("git checkout uses the wildcard %s, which could match a file named like an option, and it throws away changes in the files it matches", text)
+	}
 	r := fmt.Sprintf("%s uses the wildcard %s, which could match a file named like an option; write ./%s", prog, text, text)
 	if spec.dashDashSafe {
 		r += " or put it after --"
@@ -993,7 +1001,7 @@ func checkGitPostSubcommand(words []parsedWord) (reason, leadingGlob string) {
 	rest := words[subIdx+1:]
 	sub, ok := gitSubcommandAllowLists[words[subIdx].text]
 	if !ok {
-		return fmt.Sprintf("git subcommand %q is not in the safe allow list", words[subIdx].text), ""
+		return fmt.Sprintf("git %s is not on the gate's list of git commands", words[subIdx].text), ""
 	}
 	if sub.actions != nil && len(rest) > 0 {
 		first := rest[0]
@@ -1003,13 +1011,13 @@ func checkGitPostSubcommand(words []parsedWord) (reason, leadingGlob string) {
 		if !strings.HasPrefix(first.text, "-") {
 			spec, known := sub.actions[first.text]
 			if !known {
-				return fmt.Sprintf("%s action %q is not in the safe allow list", name, first.text), ""
+				return fmt.Sprintf("%s %s is not on the gate's list of git commands", name, first.text), ""
 			}
 			return checkOptionAllowList(name+" "+first.text, rest[1:], spec)
 		}
 	}
 	if sub.bare == nil {
-		return fmt.Sprintf("%s needs an action from the safe allow list right after it", name), ""
+		return fmt.Sprintf("%s is only readable with one of its listed actions right after it", name), ""
 	}
 	reason, leadingGlob = checkOptionAllowList(name, rest, *sub.bare)
 	if reason == "" && words[subIdx].text == "config" {

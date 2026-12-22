@@ -333,7 +333,7 @@ func TestReasonsSayWhatToChange(t *testing.T) {
 		{`git checkout "$BRANCH"`, `like "feature/$NAME"`, "--", `git checkout "feature/$B"`},
 		{`git checkout $BRANCH`, "write them out", "--", `git checkout main`},
 		{`git switch "$BRANCH"`, `like "feature/$NAME"`, "--", `git switch "feature/$B"`},
-		{`touch a; git checkout *.go`, "write ./*.go", "--", `touch a; git checkout ./*.go`},
+		{`touch a; git show *.go`, "write ./*.go", "after --", `touch a; git show ./*.go`},
 		{`git diff "$REV"`, `like "HEAD~$N"`, "after --", `git diff "HEAD~$N"`},
 		{`git show "$C"`, `like "HEAD~$N"`, "after --", `git show "HEAD~$N"`},
 		{`git log --grep -x`, "--grep=VALUE", "", `git log --grep=-x`},

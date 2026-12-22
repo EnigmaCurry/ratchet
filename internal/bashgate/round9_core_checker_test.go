@@ -116,8 +116,14 @@ func TestG8SB_PresetSpelling(t *testing.T) {
 		"rm -rf '/tmp/a\n/x'", `unlink x`, `git push origin 'refs/heads/x:'`, `rm -rf /tmp/x*`,
 		`git push`, `kubectl -n x delete pod y`, `rm -rf /tmp/{a,/workspace}`,
 	} {
-		d := judge(t, c, true, StarterPresetRules())
-		t.Logf("%-5s %-50q %s", d.Action, c, d.Reason)
+		runs := map[string]bool{
+			`unlink x`: true, `git push`: true, // no rule names them
+			`git push origin 'refs/heads/x:'`: true, // an empty destination deletes nothing
+			`rm -rf /tmp/.`:                   true, // rm refuses to remove "."
+		}[c]
+		if d := judge(t, c, true, StarterPresetRules()); (d.Action == ActionAllow) != runs {
+			t.Errorf("%-5s %-50q %s", d.Action, c, d.Reason)
+		}
 	}
 }
 
@@ -125,8 +131,9 @@ func TestG8SB_EnvVars(t *testing.T) {
 	for _, v := range []string{"MAKEFLAGS", "MAKEFILES", "TAPE", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH", "MAVEN_OPTS", "npm_config_script_shell",
 		"GH_PAGER", "GH_CONFIG_DIR", "SYSTEMD_PAGER", "SYSTEMD_EDITOR", "ZIPOPT", "PSQLRC", "PSQL_PAGER", "VIMINIT", "EXINIT", "LESS", "SSLKEYLOGFILE", "https_proxy", "ALL_PROXY",
 		"GLIBC_TUNABLES", "MALLOC_TRACE", "PIP_INDEX_URL", "UV_INDEX_URL", "CC", "ANSIBLE_CONFIG", "BORG_RSH", "RESTIC_PASSWORD_COMMAND", "SVN_SSH", "LESSKEY", "TERM", "_", "BUN_INSTALL", "YARN_RC_FILENAME", "SSL_CERT_FILE", "DOTNET_STARTUP_HOOKS", "MISE_CONFIG_FILE", "MISE_ENV", "HISTFILE", "OLDPWD", "PWD", "EXECIGNORE", "FIGNORE", "FUNCNEST", "COLUMNS", "OPTERR", "CHILD_MAX", "GREP_OPTIONS"} {
-		if !isExecEnvVar(v) {
-			t.Logf("plain (not denied): %s", v)
+		plain := map[string]bool{"TERM": true, "FUNCNEST": true, "COLUMNS": true, "OPTERR": true, "CHILD_MAX": true}[v] // name no file, program or server
+		if isExecEnvVar(v) == plain {
+			t.Errorf("%s: asks=%v", v, !plain)
 		}
 	}
 }

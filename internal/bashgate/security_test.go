@@ -3848,7 +3848,7 @@ func TestR6_Everyday52Commands(t *testing.T) {
 		{`git add *.go`, ActionAllow},
 		{`git commit -m "$MSG"`, ActionAllow},
 		{`git log --grep="$TERM" -n 5 --oneline`, ActionAllow},
-		{`git checkout -- "$BRANCH"`, ActionAllow},
+		{`git checkout -- "$BRANCH"`, ActionAsk}, // throws away changes
 		{`git show "HEAD~$N"`, ActionAllow},
 	}
 

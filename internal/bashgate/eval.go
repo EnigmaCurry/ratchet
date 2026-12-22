@@ -75,7 +75,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 				Mode:             model.BashApprovalModeRules,
 				Opaque:           true,
 				OpaqueReason:     parsed.OpaqueReason,
-				Reason:           capitalizeSentence(parsed.OpaqueReason),
+				Reason:           capitalizeSentence(parsed.OpaqueReason) + " " + OpaqueAdvice,
 				MatchedRuleIndex: -1,
 				CanAlwaysAllow:   false,
 			}, nil
@@ -183,6 +183,9 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 	}
 }
 
+// OpaqueAdvice follows the reason of every command the gate cannot read.
+const OpaqueAdvice = "No rule can allow this; approve it once or have it written differently."
+
 func capitalizeSentence(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -214,7 +217,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 					Action:             ActionAsk,
 					MatchedRuleIndex:   idx,
 					MatchedRulePattern: rule.Pattern,
-					Reason:             fmt.Sprintf("Command with shell variable or substitution could match rule #%d (ask %q).", idx+1, rule.Pattern),
+					Reason:             dynamicMatchReason(cmd, rules, idx),
 				}
 			}
 		}
@@ -276,6 +279,20 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	}
 }
 
+// dynamicMatchReason says why the ask rule at idx could match cmd.
+func dynamicMatchReason(cmd SimpleCommand, rules []model.BashApprovalRule, idx int) string {
+	if cmd.leadingGlob == "" {
+		return fmt.Sprintf("Command with shell variable or substitution could match rule #%d (ask %q).", idx+1, rules[idx].Pattern)
+	}
+	reason := fmt.Sprintf("The word %s starts with a wildcard, so it could match a file named like an option, and then rule #%d (ask %q) could apply", cmd.leadingGlob, idx+1, rules[idx].Pattern)
+	for _, r := range rules {
+		if r.Action == model.BashApprovalActionAsk && dynamicCommandCouldMatchRule(*cmd.dotSlash, r.Pattern) {
+			return reason + "."
+		}
+	}
+	return reason + fmt.Sprintf("; write ./%s instead.", cmd.leadingGlob)
+}
+
 func staticCommandMatchesAskRule(cmd SimpleCommand, pattern string) bool {
 	if MatchGlobForAsk(pattern, cmd.Raw) {
 		return true
@@ -288,14 +305,18 @@ func staticCommandMatchesAskRule(cmd SimpleCommand, pattern string) bool {
 			return true
 		}
 	}
-	return false
+	return anyTemplateCouldMatch(cmd.askTemplates, pattern)
 }
 
 func dynamicCommandCouldMatchRule(cmd SimpleCommand, pattern string) bool {
 	if len(cmd.Templates) == 0 {
 		return true
 	}
-	for _, tmpl := range cmd.Templates {
+	return anyTemplateCouldMatch(cmd.Templates, pattern) || anyTemplateCouldMatch(cmd.askTemplates, pattern)
+}
+
+func anyTemplateCouldMatch(tmpls [][]TmplAtom, pattern string) bool {
+	for _, tmpl := range tmpls {
 		if GlobIntersectsTemplateForAsk(pattern, tmpl) {
 			return true
 		}
@@ -416,6 +437,8 @@ type astExtractor struct {
 	shape         commandShape // of the statement being read
 	openCtx       int          // > 0 inside a redirected compound command or a loop over unknown words
 	redir         redirForm    // set by checkRedirect
+	redirTo       parsedWord   // the file, set by checkRedirect
+	redirWords    []parsedWord // operators and files of the statements around, for ask rules
 	redirOpen     bool
 	loopItemsOpen bool // set by checkWordIter
 
@@ -535,8 +558,9 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 		outerFed := p.stdinFed
 		defer func() { p.stdinFed = outerFed }()
 		p.stdinFed = p.stdinFed || hasPipeOrStdin
-		outerShape, outerCtx := p.shape, p.openCtx
-		defer func() { p.shape, p.openCtx = outerShape, outerCtx }()
+		outerShape, outerCtx, outerRedirs := p.shape, p.openCtx, p.redirWords
+		defer func() { p.shape, p.openCtx, p.redirWords = outerShape, outerCtx, outerRedirs }()
+		redirWords := append([]parsedWord(nil), outerRedirs...)
 		var redirs commandShape
 		for _, rd := range n.Redirs {
 			isStdin, dynHdoc := p.checkRedirect(rd)
@@ -544,6 +568,9 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 				return
 			}
 			redirs.redirs = append(redirs.redirs, p.redir)
+			if p.redirTo.text != "" {
+				redirWords = append(redirWords, staticWord(p.redir.op), p.redirTo)
+			}
 			redirs.open = redirs.open || p.redirOpen
 			if isStdin {
 				stmtPipeOrStdin = true
@@ -569,7 +596,7 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 		if _, simple := n.Cmd.(*syntax.CallExpr); !simple && len(n.Redirs) > 0 {
 			p.openCtx++
 		}
-		p.shape = redirs
+		p.shape, p.redirWords = redirs, redirWords
 		p.walkCommand(n.Cmd, stmtPipeOrStdin, stmtDynHdoc)
 
 	case *syntax.BinaryCmd, *syntax.CallExpr, *syntax.DeclClause,
@@ -835,10 +862,14 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 	if rd.N != nil {
 		fd = rd.N.Value
 	}
+	p.redirTo = parsedWord{}
 	p.redir, p.redirOpen = redirForm{}, true // here-documents and here-strings cannot be written in a rule
 	record := func(w parsedWord) {
 		p.redir = redirForm{redirOpText(fd, rd.Op.String()), quoteRuleWord(w.text, w.tilde)}
 		p.redirOpen = w.dynamic || w.hasUnquotedGlob
+		if rd.Op != syntax.DplOut && rd.Op != syntax.DplIn && w.text != "/dev/null" {
+			p.redirTo = w
+		}
 	}
 
 	switch rd.Op {
@@ -1049,7 +1080,7 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 	}
 	p.totalCmds++
 	p.nonStaticCdCmds++
-	sc := buildSimpleCommand(words, false)
+	sc := buildSimpleCommand(words, false, p.redirWords)
 	sc.shape = commandShape{redirs: p.shape.redirs, open: p.shape.open || p.openCtx > 0 || len(p.shape.redirs) > 0}
 	p.commands = append(p.commands, sc)
 }
@@ -1533,16 +1564,17 @@ func (p *astExtractor) appendUnquotedLit(raw string, pos wordPosition, textB *st
 					j++
 				}
 				if closed {
+					inName := !strings.Contains(string(runes[i:j]), "/") // `[a/b]` is no class
 					for k := i; k <= j; k++ {
 						textB.WriteRune(runes[k])
 					}
-					*atoms = append(*atoms, TmplAtom{Kind: TmplStar})
+					*atoms = append(*atoms, TmplAtom{Kind: TmplStar, InName: inName})
 					i = j
 					continue
 				}
 			}
 			textB.WriteRune(r)
-			*atoms = append(*atoms, TmplAtom{Kind: TmplStar})
+			*atoms = append(*atoms, TmplAtom{Kind: TmplStar, InName: r != '['})
 			continue
 		}
 		textB.WriteRune(r)
@@ -1578,6 +1610,7 @@ func coalesceTmplAtoms(in []TmplAtom) []TmplAtom {
 	out := make([]TmplAtom, 0, len(in))
 	for _, a := range in {
 		if a.Kind == TmplStar && len(out) > 0 && out[len(out)-1].Kind == TmplStar {
+			out[len(out)-1].InName = out[len(out)-1].InName && a.InName
 			continue
 		}
 		out = append(out, a)
@@ -1585,23 +1618,7 @@ func coalesceTmplAtoms(in []TmplAtom) []TmplAtom {
 	return out
 }
 
-func buildWordTemplate(words []parsedWord) []TmplAtom {
-	var out []TmplAtom
-	for i, w := range words {
-		if i > 0 {
-			if (w.dynamic && (w.unquoted || w.hasMultiWordParam)) ||
-				(words[i-1].dynamic && (words[i-1].unquoted || words[i-1].hasMultiWordParam)) {
-				out = append(out, TmplAtom{Kind: TmplOptSpace})
-			} else {
-				out = append(out, TmplAtom{Kind: TmplLit, Ch: ' '})
-			}
-		}
-		out = append(out, w.parts...)
-	}
-	return coalesceTmplAtoms(out)
-}
-
-func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
+func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsedWord) SimpleCommand {
 	argv := make([]string, len(words))
 	tilde := make([]bool, len(words))
 	hasDyn := hasDynamicHdoc
@@ -1635,6 +1652,11 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
 	}
 
 	extraWordForms, _ := normalizeCLIGlobalFlags(prog, words)
+	sc.askTemplates = buildAskTemplates(prog, words, extraWordForms, redirs)
+	if fixed, glob := withDotSlash(words); fixed != nil {
+		alt := buildSimpleCommand(fixed, hasDynamicHdoc, redirs)
+		sc.leadingGlob, sc.dotSlash = glob, &alt
+	}
 	if hasDyn {
 		tmpls := make([][]TmplAtom, 0, 2+len(extraWordForms))
 		tmpls = append(tmpls, buildWordTemplate(words))
@@ -1662,7 +1684,7 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool) SimpleCommand {
 }
 
 // ---------------------------------------------------------------------------
-// Path helper for cd + sensitive output redirections & exec-env deny set
+// Loops and cd
 // ---------------------------------------------------------------------------
 
 // leaveLoop ends a loop. Its next pass would run checked programs after writes

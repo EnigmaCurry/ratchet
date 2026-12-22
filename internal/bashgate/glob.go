@@ -189,12 +189,73 @@ const (
 	TmplOptSpace
 	// TmplStar matches zero or more arbitrary runes (a dynamic expansion or brace).
 	TmplStar
+	// TmplLoopStart and TmplLoopEnd enclose a word that can become several file
+	// names of the same form: the end may go back to the start after a space.
+	TmplLoopStart
+	TmplLoopEnd
+	// TmplSkipStart and TmplSkipEnd enclose atoms that may be left out. Neither
+	// pair is ever nested in another.
+	TmplSkipStart
+	TmplSkipEnd
 )
 
 // TmplAtom is one element in a parsed command's wildcard template.
 type TmplAtom struct {
 	Kind TmplKind
 	Ch   rune
+	// InName marks the TmplStar of a file name wildcard. It matches no '/', and
+	// a space it matches is part of the name: it does not separate words.
+	InName bool
+}
+
+// isTmplBreak is true for atoms at which a word begins or ends.
+func isTmplBreak(a TmplAtom) bool {
+	switch a.Kind {
+	case TmplLit:
+		return a.Ch == ' '
+	case TmplStar:
+		return false
+	}
+	return true
+}
+
+// jumpTargets returns, for each TmplLoopEnd, the index of its start and, for
+// each TmplSkipStart, the index after its end.
+func jumpTargets(tmpl []TmplAtom) (targets []int, loops bool) {
+	open := -1
+	for j, a := range tmpl {
+		switch a.Kind {
+		case TmplLoopStart, TmplSkipStart, TmplLoopEnd, TmplSkipEnd:
+			if targets == nil {
+				targets = make([]int, len(tmpl))
+			}
+		}
+		switch a.Kind {
+		case TmplLoopStart:
+			targets[j] = j
+		case TmplSkipStart:
+			targets[j], open = len(tmpl), j
+		case TmplSkipEnd:
+			if open >= 0 {
+				targets[open] = j + 1
+			}
+		case TmplLoopEnd:
+			loops = true
+			for k := j; k >= 0; k-- {
+				if tmpl[k].Kind == TmplLoopStart {
+					targets[j] = k
+					break
+				}
+			}
+		}
+	}
+	return targets, loops
+}
+
+// nameHasSpace reports whether the space at pattern[i] can be one inside a file
+// name. Next to a wildcard or before an option it stands between two words.
+func nameHasSpace(pattern []globAtom, i int) bool {
+	return i+1 < len(pattern) && pattern[i+1].kind == atomLiteral && pattern[i+1].ch != '-'
 }
 
 // maxIntersectCells bounds DP work for GlobIntersectsTemplate (DoS guard).
@@ -218,16 +279,21 @@ func GlobIntersectsTemplate(pattern string, tmpl []TmplAtom) bool {
 	next := make([]bool, m+1)
 	cur[0] = true
 
+	targets, loops := jumpTargets(tmpl)
 	closeRow := func(row []bool, pi int) {
-		for j := 0; j < m; j++ {
-			if !row[j] {
-				continue
-			}
-			if tmpl[j].Kind == TmplStar || tmpl[j].Kind == TmplOptSpace {
-				row[j+1] = true
-			}
-			if pi < n && pAtoms[pi].kind == atomStar {
-				row[j+1] = true
+		star := pi < n && pAtoms[pi].kind == atomStar
+		// Going back once is enough: a second pass then reaches all the rest.
+		for pass := 0; pass == 0 || pass == 1 && star && loops; pass++ {
+			for j := 0; j < m; j++ {
+				if !row[j] {
+					continue
+				}
+				if star || tmpl[j].Kind != TmplLit {
+					row[j+1] = true
+				}
+				if tmpl[j].Kind == TmplSkipStart || star && tmpl[j].Kind == TmplLoopEnd {
+					row[targets[j]] = true
+				}
 			}
 		}
 	}
@@ -259,8 +325,15 @@ func GlobIntersectsTemplate(pattern string, tmpl []TmplAtom) bool {
 					next[j+1] = true
 				}
 			case TmplStar:
+				if tmpl[j].InName && pa.kind == atomLiteral && (pa.ch == '/' || pa.ch == ' ' && !nameHasSpace(pAtoms, i)) {
+					continue
+				}
 				if globAtomNonEmpty(pa) {
 					next[j] = true
+				}
+			case TmplLoopEnd:
+				if matchGlobAtom(pa, ' ') {
+					next[targets[j]] = true
 				}
 			}
 		}
@@ -375,13 +448,13 @@ func unbundleShortOptsTemplate(tmpl []TmplAtom) ([]TmplAtom, bool) {
 	changed := false
 	i := 0
 	for i < n {
-		atBoundary := i == 0 || tmpl[i-1].Kind == TmplOptSpace || (tmpl[i-1].Kind == TmplLit && tmpl[i-1].Ch == ' ')
+		atBoundary := i == 0 || isTmplBreak(tmpl[i-1])
 		if atBoundary && tmpl[i].Kind == TmplLit {
 			j := i
 			for j < n && tmpl[j].Kind == TmplLit && tmpl[j].Ch != ' ' {
 				j++
 			}
-			atEnd := j == n || tmpl[j].Kind == TmplOptSpace || (tmpl[j].Kind == TmplLit && tmpl[j].Ch == ' ')
+			atEnd := j == n || isTmplBreak(tmpl[j])
 			if atEnd {
 				var b strings.Builder
 				for k := i; k < j; k++ {
@@ -542,7 +615,7 @@ func expandTemplateLongOpts(tmpl []TmplAtom, ruleOpts []string) (withVal, bare [
 	i := 0
 	for i < n {
 		// Detect token boundary: start of template or right after space/optspace.
-		atBoundary := i == 0 || tmpl[i-1].Kind == TmplOptSpace || (tmpl[i-1].Kind == TmplLit && tmpl[i-1].Ch == ' ')
+		atBoundary := i == 0 || isTmplBreak(tmpl[i-1])
 		if atBoundary && i+2 < n &&
 			tmpl[i].Kind == TmplLit && tmpl[i].Ch == '-' &&
 			tmpl[i+1].Kind == TmplLit && tmpl[i+1].Ch == '-' &&
@@ -557,7 +630,7 @@ func expandTemplateLongOpts(tmpl []TmplAtom, ruleOpts []string) (withVal, bare [
 				b.WriteRune(tmpl[k].Ch)
 			}
 			cmdOpt := b.String()
-			atEnd := j == n || tmpl[j].Kind == TmplOptSpace || (tmpl[j].Kind == TmplLit && (tmpl[j].Ch == ' ' || tmpl[j].Ch == '='))
+			atEnd := j == n || isTmplBreak(tmpl[j]) || tmpl[j].Kind == TmplLit && tmpl[j].Ch == '='
 			hasEq := j < n && tmpl[j].Kind == TmplLit && tmpl[j].Ch == '='
 			if atEnd {
 				matchedFull := ""
@@ -577,7 +650,7 @@ func expandTemplateLongOpts(tmpl []TmplAtom, ruleOpts []string) (withVal, bare [
 					if hasEq {
 						// Consume `=value` up to next space/optspace for bare form.
 						k := j
-						for k < n && tmpl[k].Kind != TmplOptSpace && !(tmpl[k].Kind == TmplLit && tmpl[k].Ch == ' ') {
+						for k < n && !isTmplBreak(tmpl[k]) {
 							withVal = append(withVal, tmpl[k])
 							k++
 						}

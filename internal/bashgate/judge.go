@@ -17,15 +17,18 @@ const (
 
 // SimpleCommand is one extracted simple command from a parsed bash script.
 type SimpleCommand struct {
-	Argv           []string     `json:"argv"`
-	Tilde          []bool       `json:"-"`                          // argv[i] starts with an unquoted ~, which bash replaces with HOME
-	Raw            string       `json:"raw"`                        // space-joined normalized command using argv[0]
-	Basename       string       `json:"basename,omitempty"`         // space-joined normalized command using filepath.Base(argv[0]) when different
-	Program        string       `json:"program"`                    // filepath.Base(argv[0])
-	HasDynamicArgs bool         `json:"has_dynamic_args,omitempty"` // true if any arg[1:] had parameter/brace/command-subst expansion
-	CanonicalForms []string     `json:"-"`                          // extra static forms (e.g. global-flag-stripped git/kubectl/terraform/doctl)
-	shape          commandShape // assignments and redirections around the words, for allow rules
-	Templates      [][]TmplAtom `json:"-"` // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
+	Argv           []string       `json:"argv"`
+	Tilde          []bool         `json:"-"`                          // argv[i] starts with an unquoted ~, which bash replaces with HOME
+	Raw            string         `json:"raw"`                        // space-joined normalized command using argv[0]
+	Basename       string         `json:"basename,omitempty"`         // space-joined normalized command using filepath.Base(argv[0]) when different
+	Program        string         `json:"program"`                    // filepath.Base(argv[0])
+	HasDynamicArgs bool           `json:"has_dynamic_args,omitempty"` // true if any arg[1:] had parameter/brace/command-subst expansion
+	CanonicalForms []string       `json:"-"`                          // extra static forms (e.g. global-flag-stripped git/kubectl/terraform/doctl)
+	shape          commandShape   // assignments and redirections around the words, for allow rules
+	askTemplates   [][]TmplAtom   // other spellings, for ask rules only
+	leadingGlob    string         // the first word that starts with a wildcard, when nothing else is dynamic
+	dotSlash       *SimpleCommand // the command with ./ before such words
+	Templates      [][]TmplAtom   `json:"-"` // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
 }
 
 // ParsedCommand is the structured result of parsing a bash command string with
