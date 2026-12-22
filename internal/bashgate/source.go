@@ -66,7 +66,7 @@ func inRanges(rs []byteRange, at int) bool {
 
 // checkSourceLayout compares the parsed file with its text. It accepts a
 // backslash-newline only in the blank space between two words of a top-level
-// simple command, in the blank space after a top-level `&&`, `||`, `|` or `;`, or as fixed text inside a here-document with a quoted
+// simple command, in the blank space around a top-level `&&`, `||` or `|` or after `;`, or as fixed text inside a here-document with a quoted
 // delimiter; and a here-document only with a plain delimiter.
 func checkSourceLayout(raw string, file *syntax.File) string {
 	var gaps, quoted, fixedBodies, heredocLines []byteRange
@@ -88,6 +88,13 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 	// afterOperator accepts the space between an operator and the next command.
 	afterOperator := func(from int, next syntax.Node) {
 		gap := byteRange{from, int(next.Pos().Offset())}
+		if gap.from < gap.to && gap.to <= len(raw) && continuationInGap.MatchString(text(gap)) {
+			gaps = append(gaps, gap)
+		}
+	}
+	// beforeOperator accepts the space between a command and the operator behind it.
+	beforeOperator := func(prev syntax.Node, to int) {
+		gap := byteRange{int(prev.End().Offset()), to}
 		if gap.from < gap.to && gap.to <= len(raw) && continuationInGap.MatchString(text(gap)) {
 			gaps = append(gaps, gap)
 		}
@@ -122,6 +129,7 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 				afterSemicolons(x.Stmts)
 			case *syntax.BinaryCmd:
 				if !nested && (x.Op == syntax.AndStmt || x.Op == syntax.OrStmt || x.Op == syntax.Pipe) {
+					beforeOperator(x.X, int(x.OpPos.Offset()))
 					afterOperator(int(x.OpPos.Offset())+len(x.Op.String()), x.Y)
 				}
 			case *syntax.CallExpr:
@@ -195,7 +203,7 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 	}
 	for at := strings.Index(raw, "\\\n"); at >= 0; {
 		if !inRanges(fixedBodies, at) && (inRanges(heredocLines, at) || !inRanges(gaps, at)) {
-			return "uses a backslash at the end of a line inside a word, a quote, a here-document or before an operator; bash joins such lines before reading them, so write it on one line"
+			return "uses a backslash at the end of a line inside a word, a quote, a here-document or next to a redirection; bash joins such lines before reading them, so write it on one line"
 		}
 		next := strings.Index(raw[at+2:], "\\\n")
 		if next < 0 {

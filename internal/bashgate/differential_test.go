@@ -178,7 +178,7 @@ var differentialBases = []string{
 	"git commit -m \"$(cat <<'EOF'\nfix: it's a \"test\"\n\nbody $(evil y)\nEOF\n)\"; evil x",
 	"echo \"$(cat <<E\nb\nE\nevil a ; ok c)\"", "echo $(cat <<'E'\nb\nE\nevil a; ok c)", "echo \"$(ok \"$(cat <<E\nb\nE\n)\"; evil x)\"", "echo \"$(cat <<'E')\nb\nE\n)\"; evil x", "cat <<E\n$(ok <<F\na\nF\n)\nE\nevil x",
 	"echo $(cat <<'E'\nb\nE evil x; evil c)", "echo \"$(cat <<E\nb\nEF evil c)\"\nE\n)\"", "echo $(cat <<-E\n\tb\n\tE evil c)",
-	"ok a; \\\n  evil x", "ok a && \\\nevil x | \\\n ok b; \\\nevil y", "ok a || \\\nok b && \\\n \\\n evil x # c", "( ok a; \\\n evil x )", "{ ok a && \\\n evil x; }", "ok a; \\\n#b\nevil x", "if ok; then ok a; \\\n evil x; fi",
+	"ok a \\\n  && evil x", "ok a \\\n| evil x", "ok 'a b' \\\n  || ok b \\\n && evil x", "ok a >f \\\n && evil x", "( ok a ) \\\n && evil x", "ok a \\\n && \\\n evil x", "! ok a \\\n || evil x", "ok a; \\\n  evil x", "ok a && \\\nevil x | \\\n ok b; \\\nevil y", "ok a || \\\nok b && \\\n \\\n evil x # c", "( ok a; \\\n evil x )", "{ ok a && \\\n evil x; }", "ok a; \\\n#b\nevil x", "if ok; then ok a; \\\n evil x; fi",
 	"evil ~/x 'a\nb'\\", "ok # c\nevil a\\\\\\",
 	"evil 'a b' \"c d\" e\\ f", "evil -f --x=y a", "evil \"$A\" b", "evil a*b ./c", "evil ~/x '~/x'", "evil {a,b}", "evil D=~/x 'D=~/x' D=a:~", "evil D=a\\\":~ D=\"a\":~/x D[1]=~ D+=~", "evil a=~ --x=~/y", "evil '' \"\"", "evil \u00e9 '\u00a0'",
 }
@@ -186,7 +186,7 @@ var differentialBases = []string{
 var differentialInserts = []string{
 	"\\\n", "\\\n", "\\\n", " \\\n", " \\\n ", "\\\r\n", "\r", "\r\n", "\\", "\\\\", "\n", "'", "\"", "`", "$", "#", " #", " ", "\t", "{", "}", "(", ")", "''", "\"\"",
 	"\\\n\\\n", "!", "-", "<", "<<E\n", "<<'E'\n", "<<-E\n", "\nE\n", "\n\tE\n", "E", "&", ";", "=", "\u00a0", "\u0085", "\u2028", "\v", "\f", "\x01", "\u200b", "$(", "${", "\\$", "\\\"", "\\'", "\nE evil z)", "\nEF; evil z)\nE\n",
-	" && \\\n", " || \\\n", " | \\\n", "; \\\n", "; \\\n \\\n ", " |\\\n", " & \\\n", ";; \\\n",
+	" \\\n && ", " \\\n| ", " \\\n  || ", " \\\n \\\n| ", " \\\n&&", " \\\n;", " \\\n& ", "\\\n&& ", " && \\\n", " || \\\n", " | \\\n", "; \\\n", "; \\\n \\\n ", " |\\\n", " & \\\n", ";; \\\n",
 }
 
 var differentialPieces = []string{
