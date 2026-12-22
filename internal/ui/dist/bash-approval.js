@@ -23,6 +23,15 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "git push -f*", comment: "Ask before git force push (-f)" },
   { action: "ask", pattern: "git push * -f", comment: "Ask before git force push (-f)" },
   { action: "ask", pattern: "git push * -f *", comment: "Ask before git force push (-f)" },
+  { action: "ask", pattern: "git push * +*", comment: "Ask before git force-push (+refspec)" },
+  { action: "ask", pattern: "git -c*", comment: "Ask before git -c inline config override" },
+  { action: "ask", pattern: "git --config-env*", comment: "Ask before git --config-env override" },
+  { action: "ask", pattern: "tar *--checkpoint-action*", comment: "Ask before tar --checkpoint-action" },
+  { action: "ask", pattern: "tar *--to-command*", comment: "Ask before tar --to-command" },
+  { action: "ask", pattern: "ssh *-o*ProxyCommand*", comment: "Ask before ssh ProxyCommand" },
+  { action: "ask", pattern: "ssh *ProxyCommand=*", comment: "Ask before ssh ProxyCommand" },
+  { action: "ask", pattern: "rsync *-e*", comment: "Ask before rsync custom remote shell (-e)" },
+  { action: "ask", pattern: "rsync *--rsh*", comment: "Ask before rsync custom remote shell (--rsh)" },
   { action: "ask", pattern: "doctl * delete*", comment: "Ask before deleting DigitalOcean resources" },
   { action: "ask", pattern: "terraform destroy*", comment: "Ask before terraform destroy" },
   { action: "ask", pattern: "kubectl delete*", comment: "Ask before deleting Kubernetes resources" },
@@ -245,13 +254,13 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated per static simple command. Commands with dynamic expansions, inline interpreter code, or unparseable syntax always ask. In rules mode, human-started turns still allow unlisted commands (including interpreters given a script written earlier); timer, webhook, and bot turns ask unless matched by an Allow rule.",
+        note: "Ordered glob rules (first match wins) evaluated per simple command. Shell variables, brace expansions, and command substitutions in arguments act as wildcards: an Allow rule never matches a dynamic command, while an Ask rule matches if any expansion could match it. On human-started turns unmatched commands run; on timer, webhook, and bot turns unmatched commands ask.",
       };
     case "all":
       return {
         status: "All commands",
         pillClass: "pill danger",
-        note: "Strongest setting: every bash, monitor, and pod_services (start/reload/restart) call suspends for Pod-owner approval before running. Allow rules are ignored in this mode.",
+        note: "Strongest boundary: every bash, monitor, and pod_services (start/reload/restart) call suspends for Pod-owner approval before running, with pod_services cards showing and hash-binding /workspace/etc/services.toml. Allow rules are ignored in this mode.",
       };
     default:
       return {
@@ -428,9 +437,11 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
   const wakeBadge = `<span class="pill ${wakeClass}" title="Turn wake source">${esc(wakeLabel)}</span>`;
   const expBadge = active && expiryText ? `<span class="bash-approval-expiry muted small">${esc(expiryText)}</span>` : "";
 
-  const reasonText = prompt.opaque
-    ? `Opaque shell construct: ${prompt.opaque_reason || prompt.reason || "cannot be statically verified"}`
-    : prompt.reason || "";
+  const reasonText = prompt.reason
+    ? prompt.reason
+    : prompt.opaque
+      ? `Cannot be checked statically: ${prompt.opaque_reason || "unreadable shell construct"}.`
+      : "";
 
   let actionsHTML = "";
   if (active) {
@@ -450,8 +461,8 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
               prompt.mode === "all"
                 ? "Always-allow is unavailable while Pod approval mode is set to All commands."
                 : prompt.opaque
-                  ? "Always-allow is unavailable for opaque shell constructs."
-                  : ""
+                  ? "Always-allow is unavailable because this command cannot be checked statically."
+                  : "Always-allow is unavailable for commands containing shell variables, brace expansions, or command substitutions."
             }</div>`
           : "";
 
@@ -588,7 +599,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted">Guardrail only, not a security sandbox: catches the listed command shapes and anything it cannot parse with certainty. Across separate tool calls, a bot in <code>Rules</code> mode can still run unlisted commands (including interpreters given a script written earlier, or <code>write_file(/workspace/etc/services.toml)</code> + <code>pod_services</code>). <code>All commands</code> is the strong setting (also gates <code>pod_services</code> start/reload/restart). Container isolation and the egress firewall above remain the real security boundary.</div>
+      <div class="hint small muted"><code>Rules</code> mode is a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it. Across separate tool calls, a bot in <code>Rules</code> mode can still run unlisted programs (such as build tools or an interpreter given a script written earlier) or edit <code>/workspace/etc/services.toml</code> and call <code>pod_services</code>. <code>All commands</code> is the boundary (also gates <code>pod_services</code> start/reload/restart against the hashed <code>services.toml</code>). Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

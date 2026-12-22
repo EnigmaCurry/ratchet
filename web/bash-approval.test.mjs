@@ -151,13 +151,34 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   assert.doesNotMatch(viewerHTML, /bash-approval-approve/);
   assert.match(viewerHTML, /Only the Pod owner/);
 
-  // Opaque command hides always-allow.
+  // Opaque command hides always-allow and renders a plain-English reason.
   const opaqueHTML = renderBashApprovalCardHTML(
-    { ...basePrompt, opaque: true, opaque_reason: "eval builtin", can_always_allow: false },
+    {
+      ...basePrompt,
+      opaque: true,
+      opaque_reason: "uses opaque shell builtin \"eval\"",
+      reason: "Requires approval because the command uses opaque shell builtin \"eval\".",
+      can_always_allow: false,
+    },
     { botId: "b1", active: true, isOwner: true, nowMs: now }
   );
   assert.doesNotMatch(opaqueHTML, /bash-approval-always-allow/);
-  assert.match(opaqueHTML, /opaque shell constructs/i);
+  assert.match(opaqueHTML, /cannot be checked statically/i);
+  assert.doesNotMatch(opaqueHTML, /\*syntax\./);
+
+  // Dynamic-arg command (non-opaque, can_always_allow=false) explains why always-allow is unavailable.
+  const dynHTML = renderBashApprovalCardHTML(
+    {
+      ...basePrompt,
+      command: "rm $F /workspace",
+      opaque: false,
+      reason: 'Command with shell variable or substitution could match rule #6 (ask "rm -*r*").',
+      can_always_allow: false,
+    },
+    { botId: "b1", active: true, isOwner: true, nowMs: now }
+  );
+  assert.doesNotMatch(dynHTML, /bash-approval-always-allow/);
+  assert.match(dynHTML, /shell variables, brace expansions, or command substitutions/i);
 
   // Destructive preset match enforces exact-match-only readonly pattern input.
   const exactOnlyHTML = renderBashApprovalCardHTML(
@@ -168,6 +189,13 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   assert.match(exactOnlyHTML, /exact-match pattern only/i);
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rm -*r*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "find * -delete*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git push * +*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git -c*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git --config-env*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--checkpoint-action*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--to-command*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "ssh *-o*ProxyCommand*"));
+  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rsync *-e*"));
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {
@@ -181,7 +209,8 @@ test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter pr
   );
   assert.match(openHTML, /pod-ba-load-preset/);
   assert.match(openHTML, /pod-ba-test/);
-  assert.match(openHTML, /Guardrail only, not a security sandbox/);
+  assert.match(openHTML, /guardrail against mistakes and known shapes/i);
+  assert.match(openHTML, /Allow rule never matches a dynamic command/i);
   assert.equal(formatApprovalExpiry("", 0), "Never expires");
   assert.equal(formatWakeSourceBadge({ human_started: true, sender: "alice", origin: "matrix" }), "user (alice via Matrix)");
 });
