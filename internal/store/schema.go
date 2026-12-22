@@ -149,6 +149,7 @@ var schemaStatements = []string{
 		tool_error_resolved   INTEGER NOT NULL DEFAULT 0,
 		tool_error_resolution TEXT NOT NULL DEFAULT '',
 		blob_id               TEXT NOT NULL DEFAULT '',
+		origin                TEXT NOT NULL DEFAULT '',
 		token_estimate        INTEGER NOT NULL DEFAULT 0,
 		created_at            INTEGER NOT NULL DEFAULT 0
 	);`,
@@ -347,6 +348,70 @@ var schemaStatements = []string{
 		default_vision_llm_model_id TEXT NOT NULL DEFAULT '',
 		updated_at     INTEGER NOT NULL DEFAULT 0
 	);`,
+
+	// Matrix bridge (docs/matrix-bridge.md). Created whether or not it is on.
+	`CREATE TABLE IF NOT EXISTS matrix_links (
+		user_id     TEXT PRIMARY KEY,
+		mxid        TEXT NOT NULL UNIQUE,
+		dm_room_id  TEXT NOT NULL DEFAULT '',
+		verified_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE TABLE IF NOT EXISTS matrix_link_codes (
+		user_id    TEXT PRIMARY KEY,
+		mxid       TEXT NOT NULL,
+		dm_room_id TEXT NOT NULL DEFAULT '',
+		code_hash  TEXT NOT NULL,
+		attempts   INTEGER NOT NULL DEFAULT 0,
+		expires_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE TABLE IF NOT EXISTS matrix_pods (
+		pod_id        TEXT PRIMARY KEY REFERENCES pods(id) ON DELETE CASCADE,
+		enabled       INTEGER NOT NULL DEFAULT 0,
+		space_room_id TEXT NOT NULL DEFAULT '',
+		mxid          TEXT NOT NULL DEFAULT '',
+		synced_name   TEXT NOT NULL DEFAULT '',
+		last_error    TEXT NOT NULL DEFAULT ''
+	);`,
+	`CREATE TABLE IF NOT EXISTS matrix_rooms (
+		bot_id           TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+		room_id          TEXT NOT NULL UNIQUE,
+		mxid             TEXT NOT NULL DEFAULT '',
+		state            TEXT NOT NULL DEFAULT 'idle',
+		bridge_from      INTEGER NOT NULL DEFAULT 0,
+		last_bridged_seq INTEGER NOT NULL DEFAULT 0,
+		synced_name      TEXT NOT NULL DEFAULT '',
+		synced_avatar    TEXT NOT NULL DEFAULT '',
+		last_error       TEXT NOT NULL DEFAULT ''
+	);`,
+	// Rooms the bridge still has to leave. No foreign keys: a row outlives the
+	// Pod or bot it was for. The triggers fill it on every kind of deletion,
+	// including foreign key cascades and with the bridge switched off.
+	`CREATE TABLE IF NOT EXISTS matrix_cleanup (
+		room_id TEXT PRIMARY KEY,
+		kind    TEXT NOT NULL,
+		ref_id  TEXT NOT NULL,
+		mxid    TEXT NOT NULL DEFAULT ''
+	);`,
+	`CREATE TRIGGER IF NOT EXISTS matrix_rooms_ad AFTER DELETE ON matrix_rooms BEGIN
+		INSERT OR REPLACE INTO matrix_cleanup (room_id, kind, ref_id, mxid) VALUES (old.room_id, 'bot', old.bot_id, old.mxid);
+	END;`,
+	`CREATE TRIGGER IF NOT EXISTS matrix_pods_ad AFTER DELETE ON matrix_pods WHEN old.space_room_id != '' BEGIN
+		INSERT OR REPLACE INTO matrix_cleanup (room_id, kind, ref_id, mxid) VALUES (old.space_room_id, 'pod', old.pod_id, old.mxid);
+	END;`,
+	// Processed inbound Matrix event IDs; survives ResetPodHistory so wiping
+	// mailbox_events never reopens the deduplication window.
+	`CREATE TABLE IF NOT EXISTS matrix_seen_events (
+		event_id TEXT PRIMARY KEY,
+		seen_at  INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_matrix_seen_events_seen ON matrix_seen_events(seen_at);`,
+	// Acknowledged appservice transaction IDs, persisted across restarts so
+	// retried transactions are acknowledged without reprocessing.
+	`CREATE TABLE IF NOT EXISTS matrix_transactions (
+		txn_id  TEXT PRIMARY KEY,
+		seen_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_matrix_transactions_seen ON matrix_transactions(seen_at);`,
 
 	`CREATE TABLE IF NOT EXISTS push_devices (
 		id                 TEXT PRIMARY KEY,

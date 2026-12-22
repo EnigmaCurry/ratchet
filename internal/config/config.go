@@ -117,6 +117,16 @@ type Config struct {
 	AndroidPackage                string
 	AndroidSHA256CertFingerprints []string
 	PushAllowPrivateURLs          bool
+
+	// Matrix bridge (docs/matrix-bridge.md). The Matrix* settings are only
+	// used, and only validated, when MatrixEnabled is true.
+	MatrixEnabled       bool
+	MatrixHomeserverURL string // client-server API base URL, as reached from Ratchet
+	MatrixServerName    string // the part after ":" in the homeserver's user IDs
+	MatrixASToken       string // secret Ratchet presents to the homeserver
+	MatrixHSToken       string // secret the homeserver presents to Ratchet
+	MatrixPrefix        string // appservice ID and user/alias namespace
+	MatrixAppserviceURL string // Ratchet's base URL as reached from the homeserver; "" = EffectiveOrigin
 }
 
 // FromEnv loads configuration from environment variables with sensible defaults.
@@ -277,6 +287,14 @@ func FromEnv() Config {
 		AndroidPackage:                envStr("RATCHET_ANDROID_PACKAGE", "tech.rymcg.ratchet"),
 		AndroidSHA256CertFingerprints: parseSHA256Fingerprints(os.Getenv("RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS")),
 		PushAllowPrivateURLs:          envBool("RATCHET_PUSH_ALLOW_PRIVATE_URLS", false),
+
+		MatrixEnabled:       envBool("RATCHET_MATRIX_ENABLED", false),
+		MatrixHomeserverURL: strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_MATRIX_HOMESERVER_URL")), "/"),
+		MatrixServerName:    strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_MATRIX_SERVER_NAME"))),
+		MatrixASToken:       strings.TrimSpace(os.Getenv("RATCHET_MATRIX_AS_TOKEN")),
+		MatrixHSToken:       strings.TrimSpace(os.Getenv("RATCHET_MATRIX_HS_TOKEN")),
+		MatrixPrefix:        envStr("RATCHET_MATRIX_PREFIX", DefaultMatrixPrefix),
+		MatrixAppserviceURL: strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_MATRIX_APPSERVICE_URL")), "/"),
 	}
 }
 
@@ -630,6 +648,12 @@ func (c Config) Validate() error {
 
 	if err := c.validatePreview(); err != nil {
 		return err
+	}
+
+	if c.MatrixEnabled {
+		if err := c.ValidateMatrix(); err != nil {
+			return err
+		}
 	}
 
 	for _, raw := range c.ProxyProtocolTrustedCIDRs {

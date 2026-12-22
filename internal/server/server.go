@@ -29,6 +29,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
+	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
@@ -80,6 +81,9 @@ type Deps struct {
 	VerifyWebhook   func(wh model.Webhook, headers http.Header, body []byte) error
 	UIHandler       http.Handler
 
+	// Matrix is the Matrix bridge; nil while RATCHET_MATRIX_ENABLED is off.
+	Matrix *matrix.Bridge
+
 	// Presence tracks per-SSE-connection focused-view state (optional).
 	Presence model.PresenceTracker
 	// Push is the shared RFC 8291 notification dispatcher (optional).
@@ -113,6 +117,7 @@ type Server struct {
 	loginDecoyOnce   sync.Once
 	loginDecoyKey    []byte
 	webhookRateLimit       *ipRateLimiter
+	matrixRateLimit        *ipRateLimiter
 	llmProbeRateLimit      *ipRateLimiter
 	llmProbeSemMu          sync.Mutex
 	llmProbeInFlightGlobal int
@@ -148,8 +153,9 @@ func New(deps Deps) *Server {
 		pushRateLimit:    newIPRateLimiter(5, 15*time.Minute),
 		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
 		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
-		authBurstLimit:   newIPRateLimiter(300, 5*time.Minute),
+		authBurstLimit:         newIPRateLimiter(300, 5*time.Minute),
 		webhookRateLimit:       newIPRateLimiter(120, time.Minute),
+		matrixRateLimit:        newIPRateLimiter(5, 15*time.Minute),
 		llmProbeRateLimit:      newIPRateLimiter(20, time.Minute),
 		llmProbeInFlightByUser: map[string]int{},
 		podSSH:                 newPodSSHManager(),
@@ -222,6 +228,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/ssh/pods/{podRef}/unlock/finish", s.handleSSHUnlockFinish)
 	s.mux.HandleFunc("GET /api/ssh/pods/{podRef}/connect", s.handleSSHPodConnect)
 
+	// Matrix application service endpoints (self-authenticated by the
+	// homeserver's token). Not registered at all while the bridge is off.
+	if s.deps.Cfg.MatrixEnabled {
+		var sink matrix.EventSink
+		if s.deps.Matrix != nil {
+			sink = s.deps.Matrix
+		}
+		s.mux.Handle("/_matrix/app/", matrix.NewAppserviceHandler(s.deps.Cfg.MatrixHSToken, sink))
+	}
+
 	// Authenticated routes (FIDO2 session cookie / dev / proxy middleware + CSRF guard).
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
@@ -232,6 +248,9 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/auth/sessions", s.handleAuthSessions)
 	authed.HandleFunc("DELETE /api/auth/sessions/{id}", s.handleAuthDeleteSession)
 	authed.HandleFunc("POST /api/auth/vault/activate", s.handleAuthVaultActivate)
+	if s.deps.Cfg.MatrixEnabled && s.deps.Matrix != nil {
+		s.registerMatrixRoutes(authed)
+	}
 	authed.HandleFunc("GET /api/account/profile", s.handleGetAccountProfile)
 	authed.HandleFunc("PUT /api/account/profile", s.handleUpdateAccountProfile)
 
@@ -491,6 +510,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		PreviewEnabled:         s.preview != nil,
 		PodPreviewEnabled:      s.preview != nil,
 		PodPreviewCDPEnabled:   s.previewCDPEnabled(),
+		MatrixEnabled:          s.deps.Cfg.MatrixEnabled && s.deps.Matrix != nil,
 	}
 	if sb, ok := s.deps.Sandbox.(encryptedPodsSandbox); ok && sb != nil {
 		if err := sb.EncryptedPodsStatus(r.Context()); err != nil {
@@ -1689,6 +1709,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Slug != existing.Slug || updated.Encrypted != existing.Encrypted) {
+		s.deps.Matrix.Kick()
+	}
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{
 			Type:    "pod_vm_status",
@@ -1993,6 +2016,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	s.closePodSpeech(pod.ID)
 	if err != nil {
 		return err
+	}
+	if s.deps.Matrix != nil {
+		s.deps.Matrix.OnPodDeleted(pod.ID)
 	}
 	s.removePodDiskDirs(pod.ID)
 	return nil
@@ -3266,10 +3292,14 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	wasArchived := bot.Archived
 	bot.Archived = req.Archived
 	if _, err := s.deps.Store.UpdateBot(r.Context(), bot); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if !wasArchived && bot.Archived && s.deps.Matrix != nil {
+		s.deps.Matrix.OnBotArchived(r.Context(), bot.ID)
 	}
 	updated, err := s.deps.Store.GetBot(r.Context(), bot.ID)
 	if err != nil {

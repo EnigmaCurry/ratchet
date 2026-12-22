@@ -2118,6 +2118,7 @@ button.turn-live-status:hover {
 .user-bubble p { margin: 0 0 8px; }
 .user-bubble p:last-child { margin-bottom: 0; }
 .user-bubble a { color: #9ecbff; }
+.user-origin { font-size: 10.5px; line-height: 1.1; }
 .user-meta { font-size: 10.5px; line-height: 1.1; opacity: 0; transition: opacity 0.15s; }
 .msg.user:hover .user-meta { opacity: 0.85; }
 

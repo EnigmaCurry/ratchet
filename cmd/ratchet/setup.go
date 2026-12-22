@@ -34,6 +34,7 @@ Commands:
                                 Manage FIDO2 setup tokens, invites, users, and login sessions
   llm list|add-endpoint|add-model|set-default|test
                                 Manage per-user LLM endpoints, models, and account defaults
+  matrix registration           Print the Matrix appservice registration file (contains secrets)
   ssh-login|ssh-config|ssh-proxy
                                 Pair workstation and tunnel SSH-over-WebSocket into Pods
   vault-reset                   Reset zero-knowledge Vault configuration
@@ -683,7 +684,8 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		add("voice-legacy-key", "WARN", w)
 	}
 
-	return checks
+	// 8. Matrix bridge (only when enabled)
+	return append(checks, matrixDoctorChecks(ctx, cfg, deps.HTTPClient)...)
 }
 
 func pingContainerRuntime(ctx context.Context, host string) error {

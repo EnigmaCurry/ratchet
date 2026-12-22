@@ -3537,6 +3537,14 @@ function renderHeader() {
             <span class="mi-sub">${esc((me && me.default_llm_model_name) ? me.default_llm_model_name : (me && me.llm_ready === false ? "Setup required — configure a model" : "Manage LLM endpoints & models"))}</span>
           </span>
         </button>
+        ${me && me.matrix_enabled ? `
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-matrix">
+          <span class="mi-icon" aria-hidden="true">💬</span>
+          <span class="mi-text">
+            <span class="mi-title">Matrix</span>
+            <span class="mi-sub">Chat with your bots from a Matrix client</span>
+          </span>
+        </button>` : ""}
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-image-settings">
           <span class="mi-icon" aria-hidden="true">🎨</span>
           <span class="mi-text">
@@ -8971,6 +8979,7 @@ function renderUserMessage(m) {
   return `
     <div class="msg user" data-msg-seq="${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
       <div class="user-bubble">${body}</div>
+      ${m.origin === "matrix" ? `<div class="msg-meta user-origin">via Matrix</div>` : ""}
       ${when ? `<div class="msg-meta user-meta" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</div>` : ""}
     </div>`;
 }
@@ -18269,6 +18278,7 @@ function openPodModal(existing, opts = {}) {
           </label>
           <div class="small muted" style="margin:2px 0 0 2px">Opt-in: programs running in this Pod may use this server's text-to-speech voices. While the Pod runs, Ratchet keeps a relay on the Pod's loopback and writes its address to <code>/workspace/.ratchet/speech.json</code>. Anything that can run in the Pod can then speak; nothing outside it can. Off by default.</div>
         </div>
+        ${canBridgePodToMatrix(p) ? `<div class="matrix-access-block" id="pod-matrix-block" data-pod-id="${escAttr(p.id)}" style="margin-bottom:16px"><span class="muted small">Loading Matrix status…</span></div>` : ""}
         ${isAdmin() ? `
         <label class="toggle" style="margin-bottom:8px">
           <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
@@ -18365,6 +18375,7 @@ function openPodModal(existing, opts = {}) {
       syncSSHHint();
       wirePodExtraPackagesControls(root, p, { isNew });
       wirePodFirewallControls(root, p, { isNew });
+      void refreshPodMatrixBlock(p.id);
       const form = root.querySelector("form");
       if (form) {
         form.addEventListener(
@@ -27562,6 +27573,153 @@ async function saveAccountProfile(form) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Matrix bridge. Everything here is reachable only while the server reports
+// matrix_enabled; otherwise the UI does not mention Matrix.
+// ---------------------------------------------------------------------------
+
+function canBridgePodToMatrix(p) {
+  const me = state.me;
+  return Boolean(me && me.matrix_enabled && p && p.id && p.owner_user_id && p.owner_user_id === me.user);
+}
+
+function renderMatrixAccount(st) {
+  if (st.linked) {
+    return `
+      <p>Linked to <code>${esc(st.mxid)}</code>.</p>
+      <p class="small muted">To chat with a Pod's bots, open its settings, go to <b>Access</b> and turn on the Matrix bridge.</p>
+      <p class="small muted">Unlinking stops bridging all your Pods.</p>
+      <button type="button" class="btn danger" data-action="matrix-unlink">Unlink</button>`;
+  }
+  if (st.pending_mxid) {
+    return `
+      <p><code>${esc(st.bridge_bot)}</code> invited <code>${esc(st.pending_mxid)}</code> to a room and sent a code there. Accept the invitation and enter the code here within 10 minutes.</p>
+      <form data-form="matrix-verify">
+        ${field("Code", `<input type="text" name="code" class="mono" required autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX">`)}
+        <button type="submit" class="btn primary">Link account</button>
+        <button type="button" class="btn ghost" data-action="matrix-unlink" data-pending="1">Cancel</button>
+      </form>`;
+  }
+  return `
+    <p class="small muted">Link your Matrix account to chat with your bots from any Matrix client. Only accounts on <code>${esc(st.server_name)}</code> can be linked.</p>
+    <form data-form="matrix-link">
+      ${field("Matrix ID", `<input type="text" name="mxid" required autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="${escAttr(`@you:${st.server_name}`)}">`)}
+      <button type="submit" class="btn primary">Send code</button>
+    </form>`;
+}
+
+async function openMatrixModal() {
+  openModal("Matrix", `<div id="matrix-account"><span class="muted small"><span class="spinner"></span> Loading…</span></div>`);
+  const box = $("#matrix-account");
+  try {
+    const st = await api("/api/account/matrix");
+    if (box) box.innerHTML = renderMatrixAccount(st);
+  } catch (e) {
+    if (box) box.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+// matrixAccountRequest runs one change and redraws the open dialog.
+async function matrixAccountRequest(btn, path, opts, done) {
+  if (btn) btn.disabled = true;
+  try {
+    const st = await api(path, opts);
+    const box = $("#matrix-account");
+    if (box) box.innerHTML = renderMatrixAccount(st);
+    if (done) toast(done, "ok");
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function submitMatrixLink(form) {
+  const mxid = String(new FormData(form).get("mxid") || "").trim();
+  return matrixAccountRequest(findFormSubmitButton(form), "/api/account/matrix/link", { method: "POST", body: { mxid } });
+}
+
+function submitMatrixVerify(form) {
+  const code = String(new FormData(form).get("code") || "").trim();
+  return matrixAccountRequest(findFormSubmitButton(form), "/api/account/matrix/verify", { method: "POST", body: { code } }, "Matrix account linked");
+}
+
+function unlinkMatrix(btn) {
+  const pending = btn.dataset.pending === "1";
+  if (!pending && !confirm("Unlink your Matrix account? All your Pods stop bridging.")) return;
+  return matrixAccountRequest(btn, "/api/account/matrix", { method: "DELETE" }, pending ? "" : "Matrix account unlinked");
+}
+
+function renderPodMatrix(p, st) {
+  const head = `<div style="font-weight:600; margin-bottom:6px">Matrix bridge${st.enabled ? ` <span class="badge">On</span>` : ""}</div>`;
+  if (st.unavailable) return `${head}<div class="small muted">${esc(st.unavailable)}</div>`;
+  const button = (act, label, cls = "ghost") =>
+    `<button type="button" class="btn small ${cls}" data-action="matrix-pod-${act}" data-pod-id="${escAttr(p.id)}">${label}</button>`;
+  const remove = st.provisioned ? button("remove", "Remove from Matrix", "danger") : "";
+  const error = st.error ? `<div class="ws-error small" style="margin:6px 0">${esc(st.error)}</div>` : "";
+  let body;
+  let buttons;
+  if (st.enabled) {
+    const rooms = `${st.active} of ${st.bots} bot${st.bots === 1 ? "" : "s"} connected`;
+    body = `<div class="small muted">${st.mxid ? `Bridged to <code>${esc(st.mxid)}</code> · ` : ""}${rooms}${st.left ? ` · you left ${st.left} room${st.left === 1 ? "" : "s"}` : ""}. Accept the invitations in your Matrix client.</div>`;
+    buttons = button("disable", "Turn off") + button("invite", "Invite me again") + remove;
+  } else if (!st.linked) {
+    body = `<div class="small muted">Link your Matrix account first to chat with this Pod's bots from a Matrix client.</div>`;
+    buttons = `<button type="button" class="btn small" data-action="open-matrix">Link Matrix account</button>${remove}`;
+  } else {
+    body = `
+      <div class="small muted">Gives every bot in this Pod a private room with <code>${esc(st.mxid)}</code>. New messages are copied both ways and <b>stored unencrypted on the homeserver</b>, where its administrators can read them.</div>
+      <div class="small muted" style="margin-top:4px">Anyone who controls that Matrix account can instruct these bots, without your passkey.</div>
+      ${p.privileged ? `<div class="small" style="margin-top:4px; color:var(--amber)"><b>This Pod is privileged.</b> Its bots can control Ratchet and other Pods, so the Matrix account can too.</div>` : ""}`;
+    buttons = button("enable", "Turn on", "primary") + remove;
+  }
+  return `${head}${body}${error}<div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px">${buttons}</div>`;
+}
+
+// drawPodMatrix redraws a Pod's block, and keeps checking for a while as rooms
+// are being created.
+function drawPodMatrix(box, st, checks) {
+  const p = (state.pods || []).find((x) => x.id === box.dataset.podId) || { id: box.dataset.podId };
+  box.innerHTML = renderPodMatrix(p, st);
+  clearTimeout(box._matrixTimer);
+  if (checks > 0 && st.enabled && st.active + st.left < st.bots) {
+    box._matrixTimer = setTimeout(() => void refreshPodMatrixBlock(box.dataset.podId, checks - 1), 1500);
+  }
+}
+
+async function refreshPodMatrixBlock(podId, checks = 20) {
+  const box = $("#pod-matrix-block");
+  if (!box || box.dataset.podId !== podId) return;
+  try {
+    const st = await api(`/api/pods/${encodeURIComponent(podId)}/matrix`);
+    if (box.isConnected) drawPodMatrix(box, st, checks);
+  } catch (e) {
+    box.innerHTML = `<div class="ws-error small">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+async function changePodMatrix(btn, change) {
+  const box = btn.closest("#pod-matrix-block");
+  if (!box) return;
+  if (change === "remove" && !confirm("Remove this Pod from Matrix? Its bots leave their rooms and you are removed from them. Messages already on the homeserver stay there. Turning the bridge on again creates new rooms.")) return;
+  const path = `/api/pods/${encodeURIComponent(box.dataset.podId)}/matrix`;
+  const request = {
+    enable: [path, { method: "PUT", body: { enabled: true } }],
+    disable: [path, { method: "PUT", body: { enabled: false } }],
+    invite: [`${path}/invite`, { method: "POST" }],
+    remove: [path, { method: "DELETE" }],
+  }[change];
+  btn.disabled = true;
+  try {
+    const st = await api(...request);
+    if (box.isConnected) drawPodMatrix(box, st, 20);
+    if (change === "invite") toast("Invitations are on their way", "ok");
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message || String(e), "error");
+  }
+}
+
 let adminUsersCache = [];
 let adminLastLink = null; // { kind: "invite"|"recovery", url, label, expires_at }
 
@@ -29338,6 +29496,8 @@ async function handleFormSubmit(form) {
   if (kind === "notification-prefs") return saveNotificationPrefs(form);
   if (kind === "ssh-add-key") return addSSHKey(form);
   if (kind === "account-profile") return saveAccountProfile(form);
+  if (kind === "matrix-link") return submitMatrixLink(form);
+  if (kind === "matrix-verify") return submitMatrixVerify(form);
   if (kind === "admin-create-invite") return createAdminInvite(form);
   if (kind === "admin-edit-user") return saveAdminEditUser(form);
   if (kind === "ws-rename") return submitWorkspaceRename(form);
@@ -39746,6 +39906,19 @@ document.addEventListener("click", (e) => {
     case "open-notifications":
       closeUserMenu();
       void openNotificationsModal();
+      break;
+    case "open-matrix":
+      closeUserMenu();
+      void openMatrixModal();
+      break;
+    case "matrix-unlink":
+      void unlinkMatrix(el);
+      break;
+    case "matrix-pod-enable":
+    case "matrix-pod-disable":
+    case "matrix-pod-invite":
+    case "matrix-pod-remove":
+      void changePodMatrix(el, action.slice("matrix-pod-".length));
       break;
     case "open-ssh-access":
       closeUserMenu();

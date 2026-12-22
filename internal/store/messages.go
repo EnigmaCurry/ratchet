@@ -10,7 +10,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const messageSelectCols = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.tool_error_resolved, m.tool_error_resolution, m.blob_id, m.token_estimate, m.created_at, p.slug, COALESCE((SELECT ep.encrypted FROM pods ep WHERE ep.id = m.pod_id), 0)`
+const messageSelectCols = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.tool_error_resolved, m.tool_error_resolution, m.blob_id, m.origin, m.token_estimate, m.created_at, p.slug, COALESCE((SELECT ep.encrypted FROM pods ep WHERE ep.id = m.pod_id), 0)`
 
 // messageSelect joins pods for SenderPodSlug. SenderPodID/SenderPodSlug are
 // NULL when empty.
@@ -35,7 +35,7 @@ func scanMessageWithDEK(sc rowScanner, m *model.Message, dek []byte, podID strin
 	if err := sc.Scan(
 		&m.Seq, &m.BotID, &m.PodID, &m.Role, &m.EventType, &m.Sender, &senderPodID,
 		&m.ChainID, &m.HopCount, &m.Content, &m.ReasoningContent, &toolCallsJSON,
-		&m.ToolCallID, &toolErrorResolvedInt, &rawResolution, &m.BlobID, &m.TokenEstimate, &createdAt, &senderPodSlug,
+		&m.ToolCallID, &toolErrorResolvedInt, &rawResolution, &m.BlobID, &m.Origin, &m.TokenEstimate, &createdAt, &senderPodSlug,
 		&podEncryptedInt,
 	); err != nil {
 		return err
@@ -159,11 +159,11 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, tool_error_resolved, tool_error_resolution, blob_id, token_estimate, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, tool_error_resolved, tool_error_resolution, blob_id, origin, token_estimate, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.BotID, msg.PodID, msg.Role, msg.EventType, msg.Sender, nullableString(msg.SenderPodID),
 		msg.ChainID, msg.HopCount, content, reasoning, toolCallsJSON,
-		msg.ToolCallID, resolvedInt, resolution, msg.BlobID, msg.TokenEstimate, toNanos(msg.CreatedAt),
+		msg.ToolCallID, resolvedInt, resolution, msg.BlobID, msg.Origin, msg.TokenEstimate, toNanos(msg.CreatedAt),
 	)
 	if err != nil {
 		return model.Message{}, err

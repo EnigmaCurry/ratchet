@@ -416,6 +416,33 @@ ask_var "RATCHET_SEARXNG_URL" \
     "Optional SearXNG base URL for web_search (leave empty to omit web_search tool)" \
     "$DEFAULT_SEARXNG_URL"
 
+ask_var "RATCHET_MATRIX_ENABLED" \
+    "Enable the Matrix bridge, to chat with bots through your own Matrix homeserver? (true/false)" \
+    "false"
+MATRIX_ON="$(dotenv_get "$ENV_FILE" "RATCHET_MATRIX_ENABLED")"
+case "${MATRIX_ON,,}" in
+    true|1|yes|on)
+        ask_var "RATCHET_MATRIX_HOMESERVER_URL" \
+            "Matrix homeserver URL, as reached from Ratchet, e.g. https://matrix.example.com" \
+            ""
+        ask_var "RATCHET_MATRIX_SERVER_NAME" \
+            "Matrix server name (the part after ':' in your Matrix user ID)" \
+            ""
+        ask_var "RATCHET_MATRIX_PREFIX" \
+            "Name prefix for the bridge's Matrix users (must be unique per Ratchet instance on that homeserver)" \
+            "ratchet"
+        ask_var "RATCHET_MATRIX_APPSERVICE_URL" \
+            "Ratchet's URL as reached from the homeserver (blank for Ratchet's public URL)" \
+            ""
+        for key in RATCHET_MATRIX_AS_TOKEN RATCHET_MATRIX_HS_TOKEN; do
+            if [[ -z "$(dotenv_get "$ENV_FILE" "$key")" ]]; then
+                dotenv_set "$ENV_FILE" "$key" "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+                printf '\nGenerated %s.\n' "$key"
+            fi
+        done
+        ;;
+esac
+
 ask_var "RATCHET_INSTANCE_PROTECTION" \
     "Enable instance protection against accidental uninstall/destroy? (false/true)" \
     "false"
@@ -474,3 +501,10 @@ if [[ -n "${FINAL_PREVIEW:-}" ]]; then
         printf 'again and choose acme-dns (or files), or clear RATCHET_PREVIEW_DOMAIN.\n\n'
     fi
 fi
+case "${MATRIX_ON,,}" in
+    true|1|yes|on)
+        printf 'The Matrix bridge is on. After `just install`, register it with your homeserver:\n\n'
+        printf '   just matrix registration > ratchet-registration.yaml\n\n'
+        printf 'That file contains secrets. See docs/matrix-bridge.md.\n\n'
+        ;;
+esac
