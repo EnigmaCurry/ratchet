@@ -186,6 +186,21 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 		t.Fatalf("unexpected test decision: %+v", testDec)
 	}
 
+	// The test uses the Pod's own PATH.
+	envPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-env", OwnerUserID: owner.ID, Slug: "pod-env", Env: map[string]string{"PATH": "/workspace/bin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bashgate.Action{envPod.ID: bashgate.ActionAsk, pod.ID: bashgate.ActionAllow} {
+		rec := doReq(owner.ID, http.MethodPost, "/api/pods/"+id+"/bash-approval-policy/test",
+			`{"command":"cp x /workspace/bin/git && git status","human_started":true,"policy":{"mode":"rules","timeout_hours":12,"rules":[]}}`)
+		var d bashgate.Decision
+		_ = json.Unmarshal(rec.Body.Bytes(), &d)
+		if d.Action != want {
+			t.Errorf("Pod %s: %d %s, want %s", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+
 	// 4. Create a pending approval and test GET /api/bots/{id}/messages + POST /api/bots/{id}/approvals/{aid} authz.
 	exp := time.Now().UTC().Add(time.Hour)
 	apr, err := st.CreateBashApproval(ctx, model.BashApproval{

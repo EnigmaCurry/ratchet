@@ -46,7 +46,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 	case model.BashApprovalModeAll:
 		parsed := req.Parsed
 		if parsed == nil {
-			p := parseCommandIn(req.Command, req.Cwd)
+			p := parseCommandIn(req.Command, req.Cwd, podEnvs{req.PodEnv, req.BotEnv})
 			parsed = &p
 		}
 		triggers := make([]string, 0, len(parsed.Commands))
@@ -66,7 +66,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 	case model.BashApprovalModeRules:
 		parsed := req.Parsed
 		if parsed == nil {
-			p := parseCommandIn(req.Command, req.Cwd)
+			p := parseCommandIn(req.Command, req.Cwd, podEnvs{req.PodEnv, req.BotEnv})
 			parsed = &p
 		}
 		if parsed.Opaque {
@@ -327,10 +327,10 @@ func anyTemplateCouldMatch(tmpls [][]TmplAtom, pattern string) bool {
 // ParseCommand parses a bash command string with mvdan.cc/sh/v3/syntax and
 // validates that EVERY AST node falls inside the Safe Subset allow-list. Any
 // node, builtin, exec-wrapper, or construct outside the subset yields Opaque=true.
-func ParseCommand(raw string) ParsedCommand { return parseCommandIn(raw, "") }
+func ParseCommand(raw string) ParsedCommand { return parseCommandIn(raw, "", podEnvs{}) }
 
-// parseCommandIn also takes the folder the command starts in.
-func parseCommandIn(raw, cwd string) ParsedCommand {
+// parseCommandIn also takes the folder the command starts in and the owner's variables.
+func parseCommandIn(raw, cwd string, env podEnvs) ParsedCommand {
 	out := ParsedCommand{Raw: raw}
 	if len(raw) > MaxCommandBytes {
 		out.Opaque = true
@@ -362,7 +362,8 @@ func parseCommandIn(raw, cwd string) ParsedCommand {
 		return out
 	}
 
-	p := &astExtractor{dirs: workDirs{known: []string{startDir(cwd)}}}
+	paths := gatePathsFor(env)
+	p := &astExtractor{dirs: paths.startDir(cwd), podPaths: paths}
 	p.extract(file)
 	if p.opaque {
 		out.Opaque = true
@@ -431,6 +432,7 @@ type astExtractor struct {
 	stdinFed bool
 
 	dirs          workDirs
+	podPaths      *gatePaths                 // nil: the defaults
 	commandNumber int                        // commands seen so far
 	current       int                        // number of the command whose writes are recorded, 0 for a redirection
 	seen          [neighbours]seenPrograms   // see controlpath.go
@@ -1092,7 +1094,7 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 	}
 	p.totalCmds++
 	p.nonStaticCdCmds++
-	sc := buildSimpleCommand(words, false, p.redirWords)
+	sc := buildSimpleCommand(words, false, p.redirWords, p.paths().home)
 	sc.shape = commandShape{redirs: p.shape.redirs, open: p.shape.open || p.openCtx > 0 || len(p.shape.redirs) > 0}
 	p.commands = append(p.commands, sc)
 }
@@ -1635,7 +1637,7 @@ func coalesceTmplAtoms(in []TmplAtom) []TmplAtom {
 	return out
 }
 
-func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsedWord) SimpleCommand {
+func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsedWord, home string) SimpleCommand {
 	argv := make([]string, len(words))
 	tilde := make([]bool, len(words))
 	hasDyn := hasDynamicHdoc
@@ -1669,9 +1671,9 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsed
 	}
 
 	extraWordForms, _ := normalizeCLIGlobalFlags(prog, words)
-	sc.askTemplates = buildAskTemplates(prog, words, extraWordForms, redirs)
+	sc.askTemplates = buildAskTemplates(prog, words, extraWordForms, redirs, home)
 	if fixed, glob := withDotSlash(words); fixed != nil {
-		alt := buildSimpleCommand(fixed, hasDynamicHdoc, redirs)
+		alt := buildSimpleCommand(fixed, hasDynamicHdoc, redirs, home)
 		sc.leadingGlob, sc.dotSlash = glob, &alt
 	}
 	if hasDyn {

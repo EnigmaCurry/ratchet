@@ -100,7 +100,7 @@ func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 		{"echo x > \"$D/.git/config\"", ""},
 		{"echo x > \"$D/.ssh/config\"", ""},
 		{"cp a \"$D\"/hooks/pre-commit", ""},
-		{"cp -r x/.git r", ""},
+		{"cp -r x/.git r && git status", ""},
 		{"cp a .g*/config", ""},
 		{"cp a .[g]it/config", ""},
 	} {

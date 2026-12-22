@@ -331,6 +331,11 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 		p.noteLeadingGlob(globReason)
 	}
 
+	if strings.HasPrefix(prog, "git-") || prog == "scalar" {
+		p.failOpaque(fmt.Sprintf("%s is a part of git that has no list of known options; write it as `git SUBCOMMAND`", prog))
+		return
+	}
+
 	// 9. Static-only pre-subcommand global-flag table for git/kubectl/terraform/doctl (Safe Subset (i)),
 	// plus per-subcommand positive option allow-lists for git (Ruling B).
 	if _, hasGlobalTable := cliGlobalFlagTables[prog]; hasGlobalTable {
@@ -370,7 +375,7 @@ func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInt
 }
 
 func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
-	sc := buildSimpleCommand(words, hasDynamicHdoc, p.redirWords)
+	sc := buildSimpleCommand(words, hasDynamicHdoc, p.redirWords, p.paths().home)
 	sc.shape = p.shape
 	p.commands = append(p.commands, sc)
 }

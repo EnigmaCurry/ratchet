@@ -25,7 +25,7 @@ var multiLevelCLIs = map[string]bool{
 	"apt": true, "apt-get": true, "dnf": true, "yum": true, "pacman": true, "snap": true, "flatpak": true, "zfs": true, "zpool": true, "btrfs": true, "rclone": true, "restic": true,
 }
 
-func buildAskTemplates(prog string, words []parsedWord, extra [][]parsedWord, redirs []parsedWord) [][]TmplAtom {
+func buildAskTemplates(prog string, words []parsedWord, extra [][]parsedWord, redirs []parsedWord, home string) [][]TmplAtom {
 	var out [][]TmplAtom
 	add := func(ws []parsedWord) { out = append(out, buildWordTemplate(ws)) }
 	base := append([]parsedWord{staticWord(prog)}, words[1:]...)
@@ -45,7 +45,7 @@ func buildAskTemplates(prog string, words []parsedWord, extra [][]parsedWord, re
 		add(append(append([]parsedWord(nil), base...), redirs...))
 	}
 	for _, ws := range sets {
-		clean, homes := pathForms(ws)
+		clean, homes := pathForms(ws, home)
 		if clean != nil {
 			add(clean)
 		}
@@ -96,7 +96,7 @@ func subcommandTemplate(words []parsedWord) []TmplAtom {
 // pathForms returns the words with paths cleaned up (`//`, `/./`, `x/../`) and ~
 // written out, and the same with the home folder written as ~. nil means that
 // nothing changes.
-func pathForms(words []parsedWord) (clean, homes []parsedWord) {
+func pathForms(words []parsedWord, home string) (clean, homes []parsedWord) {
 	for i, w := range words {
 		if i == 0 {
 			continue
@@ -104,10 +104,10 @@ func pathForms(words []parsedWord) (clean, homes []parsedWord) {
 		c := w
 		switch text := w.text; {
 		case w.tilde:
-			c = replaceWordStart(w, "~", podHome)
+			c = replaceWordStart(w, "~", home)
 		case strings.HasPrefix(text, "$HOME/") && len(w.parts) > 1 && w.parts[0].Kind == TmplStar && w.parts[1].Kind == TmplLit && w.parts[1].Ch == '/':
-			c.parts = append(append([]TmplAtom(nil), staticWord(podHome).parts...), w.parts[1:]...)
-			c.text = podHome + text[len("$HOME"):]
+			c.parts = append(append([]TmplAtom(nil), staticWord(home).parts...), w.parts[1:]...)
+			c.text = home + text[len("$HOME"):]
 		}
 		if !c.dynamic && strings.Contains(c.text, "/") && !strings.Contains(c.text, "://") && !strings.HasPrefix(c.text, "-") {
 			if p := path.Clean(c.text); p != c.text {
@@ -120,11 +120,11 @@ func pathForms(words []parsedWord) (clean, homes []parsedWord) {
 			}
 			clean[i] = c
 		}
-		if c.text == podHome || strings.HasPrefix(c.text, podHome+"/") {
+		if c.text == home || strings.HasPrefix(c.text, home+"/") {
 			if homes == nil {
 				homes = append([]parsedWord(nil), words...)
 			}
-			homes[i] = replaceWordStart(c, podHome, "~")
+			homes[i] = replaceWordStart(c, home, "~")
 		}
 	}
 	return clean, homes

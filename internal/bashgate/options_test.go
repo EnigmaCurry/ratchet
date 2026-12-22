@@ -192,12 +192,23 @@ func allOptionTables() []optionTable {
 	return out
 }
 
+// writerTables are the tables of writerOptions. A missing option does not ask
+// there by itself; it makes every word a possible destination.
+func writerTables() []optionTable {
+	var out []optionTable
+	for prog, spec := range writerOptions {
+		out = append(out, optionTable{prog, nil, spec})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].prog < out[j].prog })
+	return out
+}
+
 // TestEveryAllowedOptionIsJustified enforces the scope rule: each entry states
 // in one line why it may run unasked, in one of the accepted categories.
 func TestEveryAllowedOptionIsJustified(t *testing.T) {
 	ok := regexp.MustCompile(`^(everyday|read-only|output-only|read-only here): \S|^named by a starter ask rule`)
 	counts := map[string]int{}
-	for _, tab := range allOptionTables() {
+	for _, tab := range append(allOptionTables(), writerTables()...) {
 		seen := map[string]bool{}
 		for _, r := range tab.spec.rules {
 			counts[tab.prog]++
@@ -262,10 +273,18 @@ var arityProbes = func() map[string]arityProbe {
 		"sed":   {"sed", probeWord, longOpt, plain(probeWord)},
 		// OpenSSH has short options only and names just the letter; "@" is no
 		// option in any release.
-		"ssh":  {"ssh", "-@", sshOpt, plain("-@")},
-		"scp":  {"scp", "-@", sshOpt, plain("-@")},
-		"sftp": {"sftp", "-@", sshOpt, plain("-@")},
-		"find": {"find", "-ratchet-bogus", regexp.MustCompile(`unknown predicate .-ratchet-bogus`), plain("-ratchet-bogus")},
+		"ssh":     {"ssh", "-@", sshOpt, plain("-@")},
+		"scp":     {"scp", "-@", sshOpt, plain("-@")},
+		"sftp":    {"sftp", "-@", sshOpt, plain("-@")},
+		"cp":      {"cp", probeWord, longOpt, plain(probeWord)},
+		"mv":      {"mv", probeWord, longOpt, plain(probeWord)},
+		"ln":      {"ln", probeWord, longOpt, plain(probeWord)},
+		"install": {"install", probeWord, longOpt, plain(probeWord)},
+		"tee":     {"tee", probeWord, longOpt, plain(probeWord)},
+		"patch":   {"patch", probeWord, longOpt, plain(probeWord)},
+		// unzip takes a word it does not use as a value for the archive.
+		"unzip": {"unzip", "none.zip", regexp.MustCompile(`cannot find or open none\.zip`), plain("none.zip")},
+		"find":  {"find", "-ratchet-bogus", regexp.MustCompile(`unknown predicate .-ratchet-bogus`), plain("-ratchet-bogus")},
 	}
 }()
 
@@ -279,6 +298,9 @@ func (p arityProbe) consumesNextWord(t *testing.T, root, dir string, prefix []st
 		return p.rejected.MatchString(out), out
 	}
 	out := runIsolated(t, root, dir, p.prog, p.argv(prefix, opt)...)
+	if opt != "" && strings.Contains(out, "invalid argument '"+p.word+"' for '"+opt+"'") {
+		return true, out // cp --no-preserve took it and has a list of values
+	}
 	// Some options (`git log --format`) are refused outright without `=value`.
 	refusedItself := opt != "" && strings.Contains(out, "unrecognized argument: "+opt+"\n")
 	return !p.rejected.MatchString(out) && !refusedItself, out
@@ -305,7 +327,7 @@ func TestOptionArityMatchesRealBinaries(t *testing.T) {
 	root := t.TempDir()
 	repo := newProbeRepo(t, root)
 	probed := map[string]int{}
-	for _, tab := range allOptionTables() {
+	for _, tab := range append(allOptionTables(), writerTables()...) {
 		probe, ok := arityProbes[tab.prog]
 		if !ok || (len(tab.prefix) == 1 && strings.HasPrefix(tab.prefix[0], "(")) {
 			continue // pre-subcommand tables: see TestGlobalFlagArityMatchesRealGit
@@ -371,6 +393,12 @@ func TestArityProbeDetectsWrongTables(t *testing.T) {
 		{"sftp", nil, "-q", "-P"},
 		{"sed", nil, "-n", "-e"},
 		{"find", nil, "-print", "-name"},
+		{"cp", nil, "-r", "--no-preserve"},
+		{"mv", nil, "-n", "-S"},
+		{"ln", nil, "-s", "-t"},
+		{"install", nil, "-D", "-m"},
+		{"patch", nil, "-R", "-o"},
+		{"unzip", nil, "-q", "-d"},
 	} {
 		t.Run(strings.Join(append([]string{tc.prog}, tc.prefix...), " "), func(t *testing.T) {
 			if _, err := exec.LookPath(tc.prog); err != nil {

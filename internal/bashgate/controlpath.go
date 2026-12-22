@@ -2,9 +2,9 @@ package bashgate
 
 import (
 	"fmt"
-	"net/url"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -51,33 +51,98 @@ var gitHookNames = map[string]bool{
 	"p4-changelist": true, "p4-prepare-changelist": true, "p4-post-changelist": true, "p4-pre-submit": true,
 }
 
-// inPathDir reports whether p is or lies in a folder the shell looks for
-// programs in. p is absolute and clean.
-func inPathDir(p string) bool {
-	for _, d := range model.PodPathDirs {
-		if p == d || strings.HasPrefix(p, d+"/") {
+// gatePaths are the folders of the Pod whose command is judged.
+type gatePaths struct {
+	home     string
+	dirs     []string // on PATH, absolute and clean
+	relative []string // PATH entries that count from the current folder, "." included
+	below    []string // PATH folders below a home folder, without it
+	settings []string // folders whose files decide what programs run
+	vars     map[string]string
+	shared   bool // /workspace holds PATH folders outside of the home folder
+}
+
+var defaultPaths = newGatePaths(model.PodPathsFor(nil, nil))
+
+// podEnvs are the variables the owner gave the Pod and the bot.
+type podEnvs struct{ pod, bot map[string]string }
+
+func gatePathsFor(env podEnvs) *gatePaths {
+	if len(env.pod) == 0 && len(env.bot) == 0 {
+		return defaultPaths
+	}
+	return newGatePaths(model.PodPathsFor(env.pod, env.bot))
+}
+
+func newGatePaths(m model.PodPaths) *gatePaths {
+	g := &gatePaths{home: m.Home, vars: m.Vars}
+	for _, d := range m.Dirs {
+		if d == "~" || strings.HasPrefix(d, "~/") {
+			d = m.Home + d[1:] // bash looks there too
+		}
+		d = path.Clean(d) // an empty entry is the current folder
+		if !strings.HasPrefix(d, "/") {
+			g.relative = append(g.relative, d)
+			continue
+		}
+		g.dirs = append(g.dirs, d)
+		inHome := false
+		for _, h := range []string{m.Home, podHome} {
+			if rest, ok := strings.CutPrefix(d, h+"/"); ok && rest != "" {
+				g.below = append(g.below, rest)
+				inHome = true
+			}
+		}
+		g.shared = g.shared || !inHome && strings.HasPrefix(d, "/workspace/")
+	}
+	for _, name := range []string{"MISE_DATA_DIR", "MISE_CONFIG_DIR"} {
+		if d := path.Clean(m.Vars[name]); strings.HasPrefix(d, "/") && d != "/" {
+			g.settings = append(g.settings, d)
+		}
+	}
+	return g
+}
+
+func (p *astExtractor) paths() *gatePaths {
+	if p.podPaths == nil {
+		return defaultPaths
+	}
+	return p.podPaths
+}
+
+// isHome also accepts the default: programs that ask the system for the home
+// folder, such as ssh, do not look at HOME.
+func (g *gatePaths) isHome(p string) bool { return p == g.home || p == podHome }
+
+func within(p, dir string) bool {
+	return p == dir || dir == "/" || strings.HasPrefix(p, dir+"/")
+}
+
+// inPathDir reports whether full is or lies in a folder the shell looks for
+// programs in. full is absolute and clean.
+func (p *astExtractor) inPathDir(full string) bool {
+	g := p.paths()
+	for _, d := range g.dirs {
+		if within(full, d) {
 			return true
+		}
+	}
+	for _, rel := range g.relative {
+		for _, d := range p.dirs.known {
+			if d = path.Join(d, rel); path.Dir(full) == d || full == d && rel != "." {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// homePathDirs are the PATH folders below the home folder, without it.
-var homePathDirs = func() (out []string) {
-	for _, d := range model.PodPathDirs {
-		if rest, ok := strings.CutPrefix(d, podHome+"/"); ok {
-			out = append(out, rest)
-		}
-	}
-	return out
-}()
-
 // namesHomePathDir is for paths whose start is not known: it looks for
-// `go/bin` and the like anywhere in p.
-func namesHomePathDir(p string) bool {
-	p = "/" + path.Clean(p) + "/"
-	for _, d := range homePathDirs {
-		if strings.Contains(p, "/"+d+"/") {
+// `go/bin` and the like anywhere in s.
+func (g *gatePaths) namesHomePathDir(s string) bool {
+	s = "/" + path.Clean(s) + "/"
+	for _, d := range g.below {
+		if strings.Contains(s, "/"+d+"/") {
 			return true
 		}
 	}
@@ -87,29 +152,51 @@ func namesHomePathDir(p string) bool {
 // unknownStart begins the path of a folder that is known only in part.
 const unknownStart = "/unknown/"
 
-// decidesPrograms is the question asked of every written path.
-func decidesPrograms(p string) bool {
-	return isToolControlPath(p) || isSensitiveControlPath(p) || inPathDir(p) || strings.HasPrefix(p, unknownStart) && namesHomePathDir(p)
+// isProgramPlace is for a file that replaces a program.
+func (p *astExtractor) isProgramPlace(full string) bool {
+	return p.inPathDir(full) || strings.HasPrefix(full, unknownStart) && p.paths().namesHomePathDir(full)
 }
 
-// decidesProgramsText is the same for a word that is not fixed text.
-func decidesProgramsText(s string) bool {
-	return isToolControlPath(s) || isSensitiveControlPath(s) || inPathDir(path.Clean(s)) || namesHomePathDir(s)
-}
-
-// holdsPathDir reports whether an unknown tree of files put at p could fill a
-// PATH folder. /workspace itself is left out: unpacking there is everyday work,
-// and that the archive can hold a home folder is a documented residual.
-func holdsPathDir(p string) bool {
-	if p == "/workspace" {
-		return false
+func (p *astExtractor) isSettingsPath(full string) bool {
+	if isToolControlPath(full) || isSensitiveControlPath(full) {
+		return true
 	}
-	for _, d := range model.PodPathDirs {
-		if p == "/" || strings.HasPrefix(d, p+"/") {
+	g := p.paths()
+	if rest, ok := strings.CutPrefix(full, g.home+"/"); ok && g.home != podHome && isSensitiveControlPath("~/"+rest) {
+		return true
+	}
+	for _, d := range g.settings {
+		if within(full, d) {
 			return true
 		}
 	}
-	return p == "/etc"
+	return false
+}
+
+// decidesPrograms is the question asked of every written path.
+func (p *astExtractor) decidesPrograms(full string) bool {
+	return p.isSettingsPath(full) || p.isProgramPlace(full)
+}
+
+// decidesProgramsText is the same for a word that is not fixed text.
+func (p *astExtractor) decidesProgramsText(s string) bool {
+	return isToolControlPath(s) || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
+}
+
+// holdsPathDir reports whether an unknown tree of files put at full could fill
+// a PATH folder. /workspace itself is left out unless the Pod's PATH has a
+// folder of its own there: unpacking there is everyday work, and that the
+// archive can hold a home folder is a documented residual.
+func (g *gatePaths) holdsPathDir(full string) bool {
+	if full == "/workspace" {
+		return g.shared
+	}
+	for _, d := range g.dirs {
+		if full == "/" || strings.HasPrefix(d, full+"/") {
+			return true
+		}
+	}
+	return full == "/etc"
 }
 
 // isGitRepoFile matches the files that make any folder a git repository: git
@@ -188,50 +275,68 @@ func (d *workDirs) add(p string) {
 	d.known = append(d.known, p)
 }
 
-func startDir(cwd string) string {
+func (g *gatePaths) startDir(cwd string) workDirs {
 	cwd = strings.TrimSpace(cwd)
 	switch {
 	case cwd == "":
-		return "/workspace"
-	case cwd == "~":
-		return podHome
-	case strings.HasPrefix(cwd, "~/"):
-		return path.Clean(podHome + cwd[1:])
+		return workDirs{known: []string{"/workspace"}}
+	case strings.HasPrefix(cwd, "/"):
+		return workDirs{known: []string{path.Clean("/" + strings.TrimLeft(cwd, "/"))}}
+	case cwd == "~" || strings.HasPrefix(cwd, "~/"):
+		return workDirs{known: []string{path.Clean(g.home + cwd[1:])}, unknown: true}
 	}
-	return path.Join("/workspace", "/"+strings.TrimPrefix(cwd, "/workspace"))
+	return workDirs{known: []string{path.Join("/workspace", cwd)}, unknown: true}
 }
 
 // fixedPath returns the path of a word whose only unknown part is a leading
-// $HOME or $PWD. base is "" for $PWD and for relative paths.
-func fixedPath(w parsedWord) (p string, relative, ok bool) {
-	text := w.text
-	if w.tilde {
-		return podHome + strings.TrimPrefix(text, "~"), false, true
-	}
-	if strings.HasPrefix(text, "~/") && len(w.parts) > 1 && w.parts[0].Kind == TmplStar && fixedText(w.parts[1:]) {
-		return podHome + text[1:], false, true // dd of=~/x
-	}
-	if !w.dynamic && !w.hasUnquotedGlob {
-		return text, !strings.HasPrefix(text, "/"), true
-	}
-	stars := 0
-	for _, a := range w.parts {
-		if a.Kind == TmplStar {
-			stars++
-		}
-	}
-	if stars != 1 || w.parts[0].Kind != TmplStar || w.hasUnquotedGlob || w.hasBrace {
+// ~, $PWD or a variable such as $HOME that has the same value in the whole Pod.
+func (p *astExtractor) fixedPath(w parsedWord) (full string, relative, ok bool) {
+	base, rest, relative, ok := p.pathStart(w)
+	if !ok || !fixedText(rest) {
 		return "", false, false
 	}
-	for name, value := range model.PodPathVars {
-		if rest := strings.TrimPrefix(text, "$"+name); rest != text && (rest == "" || rest[0] == '/') {
-			return value + rest, false, true
+	return base + atomText(rest), relative, true
+}
+
+// pathStart splits a word into a known start and the rest.
+func (p *astExtractor) pathStart(w parsedWord) (base string, rest []TmplAtom, relative, ok bool) {
+	if w.hasBrace {
+		return "", nil, false, false
+	}
+	g := p.paths()
+	if w.tilde {
+		return g.home, w.parts[1:], false, true
+	}
+	if len(w.parts) == 0 {
+		return "", nil, true, true
+	}
+	if w.parts[0].Kind == TmplLit {
+		return "", w.parts, w.parts[0].Ch != '/', true
+	}
+	slash := len(w.parts) == 1 || w.parts[1].Kind == TmplLit && w.parts[1].Ch == '/'
+	if !slash {
+		return "", nil, false, false
+	}
+	if w.text == "~" || strings.HasPrefix(w.text, "~/") {
+		return g.home, w.parts[1:], false, true // dd of=~/x
+	}
+	for name, value := range g.vars {
+		if r := strings.TrimPrefix(w.text, "$"+name); r != w.text && (r == "" || r[0] == '/') {
+			return value, w.parts[1:], !strings.HasPrefix(value, "/"), true
 		}
 	}
-	if rest := strings.TrimPrefix(text, "$PWD"); rest != text && (rest == "" || rest[0] == '/') {
-		return "." + rest, true, true
+	if r := strings.TrimPrefix(w.text, "$PWD"); r != w.text && (r == "" || r[0] == '/') {
+		return ".", w.parts[1:], true, true
 	}
-	return "", false, false
+	return "", nil, false, false
+}
+
+func atomText(parts []TmplAtom) string {
+	var b strings.Builder
+	for _, a := range parts {
+		b.WriteRune(a.Ch)
+	}
+	return b.String()
 }
 
 func fixedText(parts []TmplAtom) bool {
@@ -246,7 +351,7 @@ func fixedText(parts []TmplAtom) bool {
 // noteCd records a change of folder.
 func (p *astExtractor) noteCd(words []parsedWord) {
 	if len(words) == 1 {
-		p.dirs.add(podHome)
+		p.dirs.add(p.paths().home)
 		return
 	}
 	if len(words) == 2 && !words[1].dynamic && words[1].text == "-" {
@@ -254,11 +359,11 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	}
 	target, relative, ok := "", false, false
 	if len(words) == 2 {
-		target, relative, ok = fixedPath(words[1])
+		target, relative, ok = p.fixedPath(words[1])
 	}
 	if !ok || strings.HasPrefix(target, "-") {
 		for _, w := range words[1:] {
-			if decidesProgramsText(w.text) {
+			if p.decidesProgramsText(w.text) {
 				p.dirs.add(path.Clean(unknownStart + w.text))
 			}
 		}
@@ -272,7 +377,7 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	for _, d := range append([]string(nil), p.dirs.known...) {
 		p.dirs.add(path.Join(d, target))
 	}
-	if p.dirs.unknown && decidesProgramsText(target) {
+	if p.dirs.unknown && p.decidesProgramsText(target) {
 		p.dirs.add(path.Clean(unknownStart + target))
 	}
 	if p.loopDepth > 0 {
@@ -301,18 +406,96 @@ func (p *astExtractor) noteWrite(w parsedWord, kind writeKind) {
 		}
 		return
 	}
-	target, relative, ok := fixedPath(w)
+	target, relative, ok := p.fixedPath(w)
 	if ok {
 		p.notePath(target, relative, kind, w)
 		return
 	}
-	if decidesProgramsText(w.text) || w.hasBrace && mentionsControlName(w.text) {
+	if p.decidesProgramsText(w.text) || w.hasBrace && p.mentionsControlName(w.text) {
 		p.failOpaque(controlWriteReason(w))
 		return
 	}
-	if kind == writesContent {
-		p.noteUnknownWrite()
+	if kind != writesContent {
+		return
 	}
+	if p.canReachPrograms(w) {
+		p.failOpaque(fmt.Sprintf("writes to %s, which could name a settings file or a program once it is expanded; write the path out", echoWord(w, "a place that is only known when it runs")))
+		return
+	}
+	p.noteUnknownWrite()
+}
+
+// canReachPrograms is for a word with a wildcard or variable: it reports whether
+// the fixed text in front leads into the home folder, a PATH folder or a
+// settings folder, or a wildcard can match one of these.
+func (p *astExtractor) canReachPrograms(w parsedWord) bool {
+	g := p.paths()
+	if w.hasBrace {
+		for name := range g.vars {
+			if strings.Contains(w.text, "$"+name) {
+				return true
+			}
+		}
+		return strings.Contains(w.text, "~") || strings.Contains(w.text, g.home) || strings.Contains(w.text, podHome)
+	}
+	base, rest, relative, ok := p.pathStart(w)
+	if !ok {
+		return false
+	}
+	at := 0
+	for at < len(rest) && rest[at].Kind == TmplLit {
+		at++
+	}
+	dir := base + atomText(rest[:at])
+	dir = dir[:strings.LastIndexByte(dir, '/')+1]
+	reaches := func(full string, named bool) bool {
+		return p.decidesPrograms(full) || named && (within(full, g.home) || within(full, podHome) || full != "/" && g.holdsPathDir(full))
+	}
+	if !relative {
+		if reaches(path.Clean(dir), true) {
+			return true
+		}
+		return w.hasUnquotedGlob && p.globReaches(base, rest)
+	}
+	for _, d := range p.dirs.known {
+		if reaches(path.Join(d, dir), dir != "" && path.Clean(dir) != ".") {
+			return true
+		}
+		if w.hasUnquotedGlob && p.globReaches(path.Join(d, base)+"/", rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// globReaches matches a wildcard path with the home and PATH folders, one
+// component at a time.
+func (p *astExtractor) globReaches(base string, rest []TmplAtom) bool {
+	var b strings.Builder
+	b.WriteString(EscapeGlobLiteral(base))
+	for _, a := range rest {
+		if a.Kind == TmplLit {
+			b.WriteString(EscapeGlobLiteral(string(a.Ch)))
+		} else {
+			b.WriteByte('*')
+		}
+	}
+	pattern := strings.Split(strings.Trim(b.String(), "/"), "/")
+	g := p.paths()
+	for _, d := range append([]string{g.home, podHome}, g.dirs...) {
+		comps := strings.Split(strings.Trim(d, "/"), "/")
+		if len(pattern) < len(comps) {
+			continue
+		}
+		all := true
+		for i, c := range comps {
+			all = all && MatchGlob(pattern[i], c)
+		}
+		if all {
+			return true
+		}
+	}
+	return false
 }
 
 // inLoop runs check now and, when inside a loop, once more at the end of the
@@ -336,7 +519,7 @@ func (p *astExtractor) notePath(target string, relative bool, kind writeKind, w 
 			if target == "" {
 				full = ""
 			}
-			if decidesPrograms(full) {
+			if p.decidesPrograms(full) {
 				p.failOpaque(controlWriteReason(w))
 				return
 			}
@@ -345,7 +528,7 @@ func (p *astExtractor) notePath(target string, relative bool, kind writeKind, w 
 			}
 		}
 		if relative && p.dirs.unknown {
-			if namesHomePathDir(target) {
+			if p.paths().namesHomePathDir(target) {
 				p.failOpaque(controlWriteReason(w))
 			} else if kind == writesContent {
 				p.noteUnknownWrite()
@@ -361,14 +544,17 @@ type copied struct {
 	word parsedWord
 	name string // "" when it is not known
 	tree bool   // can be a folder, whose contents are not known
+	// anyName: the unknown name is chosen by the command's text or by a server,
+	// so it can also be a settings file of a bare repository.
+	anyName bool
 }
 
 // noteInto records a destination that can be a folder, and the files that
-// appear in it.
-func (p *astExtractor) noteInto(dest parsedWord, things []copied) {
+// appear in it. isFolder says that it is one, not perhaps a new file name.
+func (p *astExtractor) noteInto(dest parsedWord, things []copied, isFolder bool) {
 	if dest.hasBrace && dest.braces != nil {
 		for _, b := range dest.braces {
-			p.noteInto(b, things)
+			p.noteInto(b, things, isFolder)
 		}
 		return
 	}
@@ -376,12 +562,12 @@ func (p *astExtractor) noteInto(dest parsedWord, things []copied) {
 	if p.opaque {
 		return
 	}
-	target, relative, ok := fixedPath(dest)
+	isFolder = isFolder || strings.HasSuffix(dest.text, "/")
+	target, relative, ok := p.fixedPath(dest)
 	if !ok {
 		for _, c := range things {
-			if c.name != "" && decidesPrograms(path.Join(unknownStart, c.name)) {
-				p.failOpaque(controlWriteReason(c.word))
-				return
+			if c.name != "" || c.anyName {
+				p.noteCopied(unknownStart, c, true)
 			}
 		}
 		return
@@ -396,7 +582,7 @@ func (p *astExtractor) noteInto(dest parsedWord, things []copied) {
 		}
 		for _, d := range dirs {
 			for _, c := range things {
-				p.noteCopied(d, c)
+				p.noteCopied(d, c, isFolder)
 				if p.opaque {
 					return
 				}
@@ -405,42 +591,87 @@ func (p *astExtractor) noteInto(dest parsedWord, things []copied) {
 	})
 }
 
-// alwaysThere are folders that exist, so that `cp -r x ~` makes ~/x.
-var alwaysThere = map[string]bool{podHome: true, "/workspace": true, "/": true, "/usr": true, "/usr/local": true, "/etc": true}
+// alwaysThere is for folders that exist, so that `cp -r x ~` makes ~/x.
+func (g *gatePaths) alwaysThere(dir string) bool {
+	switch dir {
+	case "/workspace", "/", "/usr", "/usr/local", "/etc":
+		return true
+	}
+	return g.isHome(dir)
+}
 
-func (p *astExtractor) noteCopied(dir string, c copied) {
+func (p *astExtractor) noteCopied(dir string, c copied, isFolder bool) {
+	g := p.paths()
 	full := ""
 	if c.name != "" {
 		full = path.Join(dir, c.name)
-		if decidesPrograms(full) {
-			p.failOpaque(controlWriteReason(c.word))
-			return
+		if p.decidesPrograms(full) {
+			if isFolder || g.alwaysThere(dir) {
+				p.failOpaque(controlWriteReason(c.word))
+				return
+			}
+			n := nextToChecked
+			if p.isProgramPlace(full) {
+				n = nextToAny
+			}
+			p.waitFor(n, namedReason(c.word))
+		} else if isGitRepoFile(full) {
+			p.waitFor(nextToGit, namedReason(c.word))
 		}
-		if isGitRepoFile(full) {
-			p.waitFor(nextToGit, fmt.Sprintf("puts %s where git can take it for its settings, next to %%s", escapePercent(echoWord(c.word, "a file"))))
-		}
-	} else if dir == podHome {
+	} else if c.anyName {
+		p.waitFor(nextToGit, "writes a file whose name is not known, which could be a settings file, next to %s")
+	}
+	if c.name == "" && g.isHome(dir) {
 		p.waitFor(nextToChecked, "puts files whose names are not known into the home folder, next to %s, which reads settings from there")
 	}
-	if c.tree && (full != "" && holdsPathDir(full) || holdsPathDir(dir) && !(full != "" && alwaysThere[dir])) {
-		p.waitFor(nextToAny, fmt.Sprintf("puts a folder with unknown contents at %s, which holds folders the shell looks for programs in, next to %%s", dir))
+	if c.tree && (full != "" && g.holdsPathDir(full) || g.holdsPathDir(dir) && !(full != "" && g.alwaysThere(dir))) {
+		p.waitFor(nextToAny, fmt.Sprintf("puts a folder with unknown contents at %s, which holds folders the shell looks for programs in, next to %%s", escapePercent(dir)))
 	}
 }
 
-func mentionsControlName(s string) bool {
+// namedReason is for a word that is a settings file or program by its name, in a
+// command that perhaps only reads it.
+func namedReason(w parsedWord) string {
+	return fmt.Sprintf("names %s, a settings file or program by its name, next to %%s; the gate cannot tell which word of the command is written", escapePercent(echoWord(w, "a file")))
+}
+
+// noteNamed is for a word that a writing command should only read.
+func (p *astExtractor) noteNamed(w parsedWord) {
+	for _, b := range expandBraceWords([]parsedWord{w}) {
+		target, relative, ok := p.fixedPath(b)
+		if !ok || target == "" {
+			continue
+		}
+		p.inLoop(relative, func() {
+			dirs := []string{""}
+			if relative {
+				dirs = p.dirs.known
+			}
+			for _, d := range dirs {
+				switch full := path.Join(d, target); {
+				case p.isProgramPlace(full):
+					p.waitFor(nextToAny, namedReason(b))
+				case p.isSettingsPath(full):
+					p.waitFor(nextToChecked, namedReason(b))
+				case isGitRepoFile(full):
+					p.waitFor(nextToGit, namedReason(b))
+				}
+			}
+		})
+	}
+}
+
+func (p *astExtractor) mentionsControlName(s string) bool {
 	for name := range controlNames {
 		if strings.Contains(s, name) {
 			return true
 		}
 	}
-	for _, d := range model.PodPathDirs {
-		if strings.Contains(s, d) {
-			return true
-		}
-	}
-	for _, d := range homePathDirs {
-		if strings.Contains(s, d) {
-			return true
+	for _, list := range [][]string{p.paths().dirs, p.paths().below, p.paths().settings} {
+		for _, d := range list {
+			if strings.Contains(s, d) {
+				return true
+			}
 		}
 	}
 	return strings.Contains(s, ".config")
@@ -543,40 +774,144 @@ func readsSettings(prog string) bool {
 	return ok
 }
 
-// fileTools change the files they are given: every operand counts.
-var fileTools = map[string]writeKind{
-	"tee": writesContent, "patch": writesContent,
-	"touch": writesNothing, "mkdir": writesNothing, "truncate": writesNothing, "chmod": writesNothing, "chown": writesNothing, "chgrp": writesNothing,
-	"rm": writesNothing, "rmdir": writesNothing, "unlink": writesNothing, "shred": writesNothing,
+// emptyingTools put no content anywhere: they make empty things, remove, or
+// change modes. Only an empty program matters, see noteEmptyProgram.
+var emptyingTools = map[string]bool{
+	"touch": true, "mkdir": true, "truncate": true, "chmod": true, "chown": true, "chgrp": true, "rm": true, "rmdir": true, "unlink": true, "shred": true,
 }
-
-// copyTools put their sources into the last operand or a folder named by option.
-var copyTools = map[string]bool{"cp": true, "mv": true, "ln": true, "install": true, "rsync": true, "scp": true, "sftp": true}
 
 // here is the current folder as a destination.
 func here() parsedWord { return staticWord(".") }
+
+// maxGuessedWords limits the work for a command with an unknown option.
+const maxGuessedWords = 40
+
+// writerCommand is a command of a writing program, read by its option table.
+type writerCommand struct {
+	operands []parsedWord
+	values   map[string][]parsedWord
+	seen     map[string]bool
+	all      []parsedWord // every word that is or can hold a path: operands and values
+	sure     bool         // every option is in the table
+}
+
+// readWriter reads args by spec. A word with an option that is not in the table
+// makes the reading unsure: then nobody knows which word is the destination.
+func readWriter(args []parsedWord, spec optionAllowSpec) writerCommand {
+	c := writerCommand{values: map[string][]parsedWord{}, seen: map[string]bool{}, sure: true}
+	value := func(opt string, w parsedWord) {
+		c.values[opt] = append(c.values[opt], w)
+		c.all = append(c.all, w)
+	}
+	// bash leaves the ~ of `-d~/go` alone; the home folder is meant all the same.
+	attached := func(w parsedWord, n int) []parsedWord {
+		w = wordTail(w, n)
+		if len(w.parts) == 0 || w.parts[0].Kind != TmplLit || w.text != "~" && !strings.HasPrefix(w.text, "~/") {
+			return []parsedWord{w}
+		}
+		home := w
+		home.tilde = true
+		return []parsedWord{home, w}
+	}
+	next := func(opt string, i *int) {
+		if *i++; *i < len(args) {
+			value(opt, args[*i])
+			c.sure = c.sure && !startsWithDash(args[*i])
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if !w.dynamic && w.text == "--" {
+			c.operands = append(c.operands, args[i+1:]...)
+			c.all = append(c.all, args[i+1:]...)
+			break
+		}
+		if !startsWithDash(w) {
+			c.operands = append(c.operands, w)
+			c.all = append(c.all, w)
+			continue
+		}
+		name, _, eq := strings.Cut(w.text, "=")
+		if strings.HasPrefix(name, "--") {
+			c.seen[name] = true
+			switch {
+			case spec.longNoArg[name] && !eq, spec.longOptArg[name] && !eq:
+			case (spec.longReqArg[name] || spec.longOptArg[name]) && eq:
+				for _, v := range attached(w, len(name)+1) {
+					value(name, v)
+				}
+			case spec.longReqArg[name]:
+				next(name, &i)
+			default:
+				c.sure = false
+				if eq {
+					c.all = append(c.all, attached(w, len(name)+1)...)
+				}
+			}
+			continue
+		}
+		for j := 1; j < len(w.parts); j++ {
+			a := w.parts[j]
+			opt := "-" + string(a.Ch)
+			if a.Kind == TmplLit && a.Ch < 0x80 && strings.ContainsRune(spec.shortNoArg, a.Ch) {
+				c.seen[opt] = true
+				continue
+			}
+			if a.Kind == TmplLit && a.Ch < 0x80 && strings.ContainsRune(spec.shortReqArg+spec.shortOptArg, a.Ch) {
+				c.seen[opt] = true
+				if j+1 < len(w.parts) {
+					for _, v := range attached(w, j+1) {
+						value(opt, v)
+					}
+				} else if strings.ContainsRune(spec.shortReqArg, a.Ch) {
+					next(opt, &i)
+				}
+				break
+			}
+			// Not in the table: a value can start at any letter from here on.
+			c.sure = false
+			for k := j; k < len(w.parts) && k < j+8; k++ {
+				if w.parts[k].Kind != TmplLit || w.parts[k].Ch >= 0x80 {
+					break
+				}
+				c.all = append(c.all, attached(w, k)...)
+			}
+			break
+		}
+	}
+	return c
+}
+
+// get returns the values of an option by any of its names.
+func (c writerCommand) get(names ...string) (out []parsedWord) {
+	for _, n := range names {
+		out = append(out, c.values[n]...)
+	}
+	return out
+}
+
+func (c writerCommand) has(names ...string) bool {
+	for _, n := range names {
+		if c.seen[n] {
+			return true
+		}
+	}
+	return false
+}
 
 // noteToolWrites records what a command writes through its arguments. curl's
 // and wget's options that let the server choose the name are in no table, so
 // they ask before this is reached.
 func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 	args := words[1:]
-	if kind, ok := fileTools[prog]; ok {
-		plain := false
-		for _, w := range args {
-			if !plain && !w.dynamic && w.text == "--" {
-				plain = true
-			} else if plain || !startsWithDash(w) {
-				p.noteWrite(w, kind)
-				if prog == "touch" || prog == "truncate" {
+	if emptyingTools[prog] {
+		if prog == "touch" || prog == "truncate" {
+			for _, w := range args {
+				if !startsWithDash(w) {
 					p.noteEmptyProgram(prog, w)
 				}
 			}
 		}
-		return
-	}
-	if copyTools[prog] {
-		p.noteCopy(prog, args)
 		return
 	}
 	switch prog {
@@ -584,65 +919,140 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 		for _, w := range args {
 			if strings.HasPrefix(w.text, "of=") {
 				p.noteWrite(wordTail(w, 3), writesContent)
+			} else if strings.HasPrefix(w.text, "if=") {
+				p.noteNamed(wordTail(w, 3))
 			} else if w.unquoted || w.hasMultiWordParam || w.dynamic && len(w.parts) > 0 && w.parts[0].Kind == TmplStar {
 				p.noteUnknownWrite()
 			}
 		}
-	case "curl":
-		values, _, _ := optionValues(args, transportOptionAllowLists[prog])
-		for _, v := range append(values["-o"], values["--output"]...) {
-			p.noteWrite(v, writesContent)
-			if strings.Contains(v.text, "#") {
-				p.noteUnknownWrite() // `#1` stands for a part of the URL
+		return
+	case "git":
+		p.noteGitClone(args)
+		return
+	case "go", "cargo":
+		p.noteInstall(prog, args)
+		return
+	}
+	spec, ok := writerOptions[prog]
+	if !ok {
+		if spec, ok = transportOptionAllowLists[prog]; !ok || prog == "ssh" {
+			return
+		}
+	}
+	if spec.legacyFirst && len(args) > 0 && !startsWithDash(args[0]) {
+		args = tarLetters(args, spec)
+	}
+	c := readWriter(args, spec)
+	if !c.sure {
+		// Every word can be the destination, and the names in it are not known.
+		if len(c.all) > maxGuessedWords {
+			p.failOpaque(fmt.Sprintf("gives %s an option that is not known here, and many files; the gate cannot tell where it writes", prog))
+			return
+		}
+		things := []copied{{word: staticWord("files"), tree: true, anyName: true}}
+		for _, w := range c.all {
+			if name := sourceName(prog, w); name != "" {
+				things = append(things, copied{word: w, name: name})
+			}
+			if target, relative, ok := p.fixedPath(w); ok && relative && target != "" {
+				things = append(things, copied{word: w, name: path.Clean(target)}) // cp --parents
 			}
 		}
+		for _, w := range c.all {
+			p.noteInto(w, things, false)
+		}
+		p.noteInto(here(), things[:1], false)
+		return
+	}
+	switch prog {
+	case "tee":
+		for _, w := range c.operands {
+			p.noteWrite(w, writesContent)
+		}
+	case "patch":
+		for _, w := range append(c.get("-o", "--output", "-r", "--reject-file"), c.operands...) {
+			p.noteWrite(w, writesContent)
+		}
+		for _, w := range c.get("-i", "--input") {
+			p.noteNamed(w)
+		}
+		p.noteUnpack(c.get("-d", "--directory"))
+		p.waitFor(nextToChecked, "applies a patch, whose text can name any file, next to %s, which reads settings from files")
+	case "curl":
+		for _, v := range c.get("-o", "--output") {
+			p.noteWrite(curlOutput(v), writesContent)
+		}
 	case "wget":
-		values, seen, urls := optionValues(args, transportOptionAllowLists[prog])
-		named := append(values["-O"], values["--output-document"]...)
-		dirs := append(values["-P"], values["--directory-prefix"]...)
+		named, dirs := c.get("-O", "--output-document"), c.get("-P", "--directory-prefix")
 		for _, v := range named {
 			p.noteWrite(v, writesContent)
 		}
-		if len(named) > 0 || seen["--spider"] {
+		if len(named) > 0 || c.has("--spider") {
 			return
 		}
 		var things []copied
-		for _, u := range urls {
-			things = append(things, copied{word: u, name: urlFileName(u)})
+		for _, u := range c.operands {
+			name := urlFileName(u)
+			things = append(things, copied{word: u, name: name, anyName: name == ""})
 		}
 		if len(dirs) == 0 {
 			dirs = append(dirs, here())
 		}
 		for _, d := range dirs {
-			p.noteInto(d, things)
+			p.noteInto(d, things, true)
 		}
 	case "tar":
-		values, seen, _ := optionValues(args, transportOptionAllowLists[prog])
-		if seen["-c"] || seen["--create"] {
-			for _, v := range append(values["-f"], values["--file"]...) {
+		creates, unpacks := c.has("-c", "--create"), c.has("-x", "--extract")
+		if creates {
+			for _, v := range c.get("-f", "--file") {
 				p.noteWrite(v, writesContent)
 			}
 		}
-		if seen["-x"] || seen["--extract"] {
-			p.noteUnpack(append(values["-C"], values["--directory"]...))
-		}
-	case "unzip":
-		var dirs []parsedWord
-		for i, w := range args {
-			if at := strings.IndexByte(w.text, 'd'); startsWithDash(w) && at > 0 {
-				if at+1 < len(w.text) {
-					dirs = append(dirs, wordTail(w, at+1))
-				} else if i+1 < len(args) {
-					dirs = append(dirs, args[i+1])
-				}
+		if creates || unpacks {
+			for _, w := range c.all {
+				p.noteNamed(w)
 			}
 		}
-		p.noteUnpack(dirs)
-	case "git":
-		p.noteGitClone(args)
-	case "go", "cargo":
-		p.noteInstall(prog, args)
+		if unpacks {
+			p.noteUnpack(c.get("-C", "--directory"))
+		}
+	case "unzip":
+		if !c.has("-l", "-t", "-v") {
+			for _, w := range c.operands {
+				p.noteNamed(w)
+			}
+			p.noteUnpack(c.get("-d"))
+		}
+	default:
+		p.noteCopy(prog, c)
 	}
+}
+
+// tarLetters writes `tar xfC a dir` as `tar -x -f a -C dir`.
+func tarLetters(args []parsedWord, spec optionAllowSpec) []parsedWord {
+	var out []parsedWord
+	next := 1
+	for _, r := range args[0].text {
+		out = append(out, staticWord("-"+string(r)))
+		if strings.ContainsRune(spec.shortReqArg, r) && next < len(args) {
+			out = append(out, args[next])
+			next++
+		}
+	}
+	return append(out, args[next:]...)
+}
+
+// curlOutput reads `#1` in the name of an output file as a part of the URL.
+func curlOutput(w parsedWord) parsedWord {
+	for i := 0; i+1 < len(w.parts); i++ {
+		a, b := w.parts[i], w.parts[i+1]
+		if a.Kind == TmplLit && a.Ch == '#' && b.Kind == TmplLit && (b.Ch >= '0' && b.Ch <= '9' || b.Ch == '{') {
+			w.parts = append(append([]TmplAtom(nil), w.parts[:i]...), TmplAtom{Kind: TmplStar})
+			w.dynamic = true
+			return w
+		}
+	}
+	return w
 }
 
 // noteEmptyProgram is for an empty file in a PATH folder: once executable, it
@@ -654,7 +1064,7 @@ func (p *astExtractor) noteEmptyProgram(prog string, w parsedWord) {
 		with = nextToAny
 	}
 	for _, b := range expandBraceWords([]parsedWord{w}) {
-		target, relative, ok := fixedPath(b)
+		target, relative, ok := p.fixedPath(b)
 		if !ok {
 			continue
 		}
@@ -664,7 +1074,7 @@ func (p *astExtractor) noteEmptyProgram(prog string, w parsedWord) {
 				dirs = p.dirs.known
 			}
 			for _, d := range dirs {
-				if full := path.Join(d, target); inPathDir(full) || strings.HasPrefix(full, unknownStart) && namesHomePathDir(full) {
+				if full := path.Join(d, target); p.isProgramPlace(full) {
 					p.waitFor(with, fmt.Sprintf("empties %s in a folder the shell looks for programs in, next to %%s; an empty program does nothing and reports success", escapePercent(echoWord(b, "a file"))))
 				}
 			}
@@ -672,8 +1082,8 @@ func (p *astExtractor) noteEmptyProgram(prog string, w parsedWord) {
 	}
 }
 
-// noteUnpack records an archive unpacked into dirs, or into the current folder.
-// tar reads a second -C from the folder of the first.
+// noteUnpack records files with names from an archive or patch, put into dirs or
+// into the current folder. tar reads a second -C from the folder of the first.
 func (p *astExtractor) noteUnpack(dirs []parsedWord) {
 	contents := []copied{{word: staticWord("an archive"), tree: true}}
 	if len(dirs) == 0 {
@@ -681,111 +1091,105 @@ func (p *astExtractor) noteUnpack(dirs []parsedWord) {
 	}
 	joined := ""
 	for _, d := range dirs {
-		p.noteInto(d, contents)
-		if target, relative, ok := fixedPath(d); ok {
+		p.noteInto(d, contents, true)
+		if target, relative, ok := p.fixedPath(d); ok {
 			if !relative {
 				joined = ""
 			}
 			if joined = path.Join(joined, target); joined != path.Clean(target) {
-				p.noteInto(staticWord(joined), contents)
+				p.noteInto(staticWord(joined), contents, true)
 			}
 		}
 	}
 }
 
-// noteCopy reads the arguments of a copying tool.
-func (p *astExtractor) noteCopy(prog string, args []parsedWord) {
-	var operands, folders []parsedWord
-	recursive := prog == "mv" || prog == "ln" // a folder as a whole
-	onlyFolders, wholePath := false, false
-	if spec, ok := transportOptionAllowLists[prog]; ok {
-		var seen map[string]bool
-		_, seen, operands = optionValues(args, spec)
-		recursive = seen["-a"] || seen["--archive"] || seen["-r"]
-	} else {
-		plain := false
-		for i := 0; i < len(args); i++ {
-			w := args[i]
-			long := strings.HasPrefix(w.text, "--")
-			switch {
-			case plain || !startsWithDash(w):
-				operands = append(operands, w)
-			case !w.dynamic && w.text == "--":
-				plain = true
-			case long:
-				name, _, eq := strings.Cut(w.text, "=")
-				switch {
-				case strings.HasPrefix(name, "--t") && eq:
-					folders = append(folders, wordTail(w, len(name)+1))
-				case strings.HasPrefix(name, "--t") && i+1 < len(args):
-					i++
-					folders = append(folders, args[i])
-				case strings.HasPrefix(name, "--d") && prog == "install":
-					onlyFolders = true
-				case strings.HasPrefix(name, "--r"), strings.HasPrefix(name, "--a"):
-					recursive = true
-				case strings.HasPrefix(name, "--p"):
-					wholePath = true // cp --parents
-				}
-			default:
-				recursive = recursive || prog == "cp" && strings.ContainsAny(w.text, "rRa")
-				onlyFolders = onlyFolders || prog == "install" && strings.Contains(w.text, "d")
-				// The value may belong to a letter before the t (-St): both readings count.
-				if at := strings.IndexByte(w.text, 't'); at > 0 {
-					if at+1 < len(w.text) {
-						folders = append(folders, wordTail(w, at+1))
-					} else if i+1 < len(args) {
-						folders = append(folders, args[i+1])
-					}
-				}
-			}
-		}
+// noteCopy is for the tools that put their sources into the last operand or
+// into a folder named by an option.
+func (p *astExtractor) noteCopy(prog string, c writerCommand) {
+	if prog == "install" && c.has("-d", "--directory") {
+		return // makes empty folders
 	}
-	operands = expandBraceWords(operands)
-	if onlyFolders {
-		return // install -d
-	}
-	sources := operands
-	if len(folders) == 0 {
-		switch {
-		case len(operands) == 0:
+	remote := prog == "rsync" || prog == "scp" || prog == "sftp"
+	recursive := prog == "mv" || prog == "ln" || c.has("-r", "-R", "--recursive", "-a", "--archive")
+	folders := c.get("-t", "--target-directory")
+	isFolder := len(folders) > 0
+	sources := expandBraceWords(c.operands)
+	if !isFolder {
+		switch n := len(sources); {
+		case n == 0:
 			return
-		case len(operands) == 1:
+		case n == 1:
 			if prog != "ln" && prog != "sftp" {
+				p.noteNamed(sources[0])
 				return
 			}
-			folders = []parsedWord{here()} // `ln -s DIR/NAME` makes ./NAME
+			folders, isFolder = []parsedWord{here()}, true // `ln -s DIR/NAME` makes ./NAME
 		default:
-			dest := operands[len(operands)-1]
-			sources = operands[:len(operands)-1]
-			if (prog == "rsync" || prog == "scp") && isRemotePath(dest) {
-				return
-			}
-			folders = []parsedWord{dest}
+			folders, sources = sources[n-1:], sources[:n-1]
+			isFolder = n > 2
 		}
+	}
+	for opt, values := range c.values {
+		if opt != "-t" && opt != "--target-directory" {
+			for _, v := range values {
+				p.noteNamed(v)
+			}
+		}
+	}
+	exact := c.has("-T", "--no-target-directory")
+	suffixes := []string{""}
+	for _, s := range c.get("-S", "--suffix") { // the old file moves to NAME+suffix
+		if s.dynamic {
+			p.noteUnknownWrite()
+		}
+		suffixes = append(suffixes, s.text)
 	}
 	var things []copied
-	unsure := false
+	if c.has("-b", "--backup", "-S", "--suffix") {
+		// The ending can also come from a variable of the Pod.
+		things = append(things, copied{word: staticWord("a backup"), anyName: true})
+	}
+	split := false
 	for _, src := range sources {
-		if prog == "mv" || prog == "ln" {
-			p.noteWrite(src, reaches) // moved away, or reachable by another name
+		if remote && isRemotePath(src) {
+			// Another machine's file: only its name counts.
+		} else {
+			if prog == "mv" || prog == "ln" {
+				p.noteWrite(src, reaches) // moved away, or reachable by another name
+			}
+			p.noteNamed(src)
 		}
-		unsure = unsure || src.unquoted || src.hasMultiWordParam
-		c := copied{word: src, name: sourceName(prog, src), tree: recursive}
-		if prog == "rsync" && strings.HasSuffix(src.text, "/") {
-			c.name = "" // the contents, not the folder
+		split = split || src.unquoted || src.hasMultiWordParam
+		thing := copied{word: src, name: sourceName(prog, src), tree: recursive}
+		thing.anyName = thing.name == "" && remote && strings.Contains(src.text, "://")
+		if exact || prog == "rsync" && strings.HasSuffix(src.text, "/") {
+			thing.name = "" // the contents, not the folder
 		}
-		things = append(things, c)
-		if target, _, ok := fixedPath(src); wholePath && ok {
+		for _, s := range suffixes {
+			named := thing
+			if named.name != "" {
+				named.name += s
+			}
+			things = append(things, named)
+		}
+		if target, _, ok := p.fixedPath(src); ok && c.has("--parents") {
 			things = append(things, copied{word: src, name: strings.TrimPrefix(path.Clean("/"+target), "/"), tree: recursive})
 		}
 	}
-	if unsure && !p.opaque {
+	if split && !p.opaque {
 		// An unquoted $X can be several words or none, so the last word may not be the destination.
 		p.noteUnknownWrite()
 	}
 	for _, f := range folders {
-		p.noteInto(f, things)
+		if remote && prog != "sftp" && isRemotePath(f) {
+			return
+		}
+		p.noteInto(f, things, isFolder)
+		for _, s := range suffixes[1:] {
+			if target, relative, ok := p.fixedPath(f); ok && s != "" {
+				p.notePath(target+s, relative, writesContent, f)
+			}
+		}
 	}
 }
 
@@ -804,6 +1208,9 @@ func sourceName(prog string, w parsedWord) string {
 		if strings.ContainsAny(name, "*?[{\\") {
 			return "" // the other side expands it
 		}
+		if strings.Contains(w.text, "://") && !plainFileName.MatchString(name) {
+			return "" // scp decodes %2e
+		}
 	}
 	if name == "." || name == ".." || name == "~" {
 		return ""
@@ -811,16 +1218,23 @@ func sourceName(prog string, w parsedWord) string {
 	return name
 }
 
-// urlFileName returns the file name wget makes from a URL, or "".
+var plainFileName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// urlFileName returns the file name wget makes from a URL, or "" when that is
+// not certain: wget decodes %, cuts ;type=, expands wildcards in ftp addresses
+// and keeps a query in the name.
 func urlFileName(w parsedWord) string {
+	if w.dynamic && lastFixedPart(w) == "" {
+		return ""
+	}
+	if rest := w.text[strings.Index(w.text, "://")+1:]; strings.HasSuffix(w.text, "/") || strings.HasPrefix(rest, "//") && !strings.Contains(rest[2:], "/") {
+		if strings.HasPrefix(w.text, "http") && !strings.ContainsAny(w.text, "?#;%") {
+			return "index.html"
+		}
+		return ""
+	}
 	name := lastFixedPart(w)
-	if at := strings.IndexAny(name, "?#"); at >= 0 {
-		name = name[:at]
-	}
-	if plain, err := url.PathUnescape(name); err == nil {
-		name = path.Base(plain)
-	}
-	if name == "." || name == "/" {
+	if !plainFileName.MatchString(name) || name == "." || name == ".." {
 		return ""
 	}
 	return name
@@ -854,7 +1268,7 @@ func (p *astExtractor) noteGitClone(args []parsedWord) {
 		switch {
 		case args[i].text == "-C" && i+1 < len(args):
 			i++
-			joined, ok := joinWords(base, args[i])
+			joined, ok := p.joinWords(base, args[i])
 			base, baseOK = joined, baseOK && ok
 		case !startsWithDash(args[i]):
 			sub = i
@@ -871,26 +1285,66 @@ func (p *astExtractor) noteGitClone(args []parsedWord) {
 	if len(operands) > 1 {
 		dest = operands[1]
 	} else {
-		name := lastFixedPart(operands[0])
-		name = strings.TrimSuffix(name[strings.LastIndexByte(name, ':')+1:], ".git")
-		if name == "" {
+		name := cloneName(operands[0])
+		if bundle := strings.TrimSuffix(name, ".bundle"); bundle != name && bundle != "" {
+			p.noteCloned(base, baseOK, staticWord(bundle))
+		}
+		if name == "" || name == ".bundle" {
 			if baseOK {
-				p.noteInto(base, []copied{{word: operands[0]}})
+				p.noteInto(base, []copied{{word: operands[0], tree: true}}, true)
+			} else {
+				p.noteUnknownWrite()
 			}
 			return
 		}
 		dest = staticWord(name)
 	}
-	if decidesProgramsText(dest.text) {
+	p.noteCloned(base, baseOK, dest)
+}
+
+// cloneName returns the folder name git derives from the address of a
+// repository (git_url_basename), or "" when it is not certain. A trailing
+// .bundle stays: git cuts it only when the address is a file.
+func cloneName(w parsedWord) string {
+	s := w.text
+	if w.dynamic {
+		if s = lastFixedPart(w); s == ".git" {
+			return "" // named by the part in front
+		}
+	}
+	if _, rest, ok := strings.Cut(s, "://"); ok {
+		s = rest
+	}
+	host, _, _ := strings.Cut(s, "/")
+	s = s[strings.LastIndexByte(host, '@')+1:]
+	s = strings.TrimRight(s, "/ \t\n\v\f\r")
+	if len(s) > 5 && strings.HasSuffix(s, "/.git") {
+		s = strings.TrimRight(s[:len(s)-5], "/")
+	}
+	if at := strings.LastIndexByte(s, ':'); at > 0 && !strings.Contains(s, "/") && strings.Trim(s[at+1:], "0123456789") == "" {
+		s = s[:at]
+	}
+	s = s[strings.LastIndexAny(s, "/:")+1:]
+	s = strings.TrimSuffix(s, ".git")
+	if !plainFileName.MatchString(s) || s == "." || s == ".." {
+		return ""
+	}
+	return s
+}
+
+func (p *astExtractor) noteCloned(base parsedWord, baseOK bool, dest parsedWord) {
+	if p.decidesProgramsText(dest.text) {
 		p.failOpaque(controlWriteReason(dest))
 		return
 	}
-	dest, ok := joinWords(base, dest)
+	dest, ok := p.joinWords(base, dest)
 	if !ok || !baseOK {
-		p.noteUnknownWrite()
+		if p.noteWrite(dest, writesContent); !baseOK {
+			p.noteUnknownWrite()
+		}
 		return
 	}
-	target, relative, _ := fixedPath(dest)
+	target, relative, _ := p.fixedPath(dest)
 	p.notePath(target, relative, reaches, dest)
 	if relative && p.dirs.unknown {
 		p.noteUnknownWrite()
@@ -902,19 +1356,19 @@ func (p *astExtractor) noteGitClone(args []parsedWord) {
 		}
 		for _, d := range dirs {
 			full := path.Join(d, target)
-			if full == podHome {
+			if p.paths().isHome(full) {
 				p.failOpaque(controlWriteReason(dest))
 				return
 			}
-			p.noteCopied(full, copied{word: dest, name: "", tree: true})
+			p.noteCopied(full, copied{word: dest, name: "", tree: true}, false)
 		}
 	})
 }
 
 // joinWords returns dir/w as one fixed path.
-func joinWords(dir, w parsedWord) (parsedWord, bool) {
-	d, _, ok1 := fixedPath(dir)
-	t, relative, ok2 := fixedPath(w)
+func (p *astExtractor) joinWords(dir, w parsedWord) (parsedWord, bool) {
+	d, _, ok1 := p.fixedPath(dir)
+	t, relative, ok2 := p.fixedPath(w)
 	if !ok1 || !ok2 {
 		return w, false
 	}
@@ -953,7 +1407,7 @@ func (p *astExtractor) noteInstall(prog string, args []parsedWord) {
 		default:
 			continue
 		}
-		root, relative, ok := fixedPath(w)
+		root, relative, ok := p.fixedPath(w)
 		if !ok {
 			p.noteWrite(w, writesContent)
 			continue
