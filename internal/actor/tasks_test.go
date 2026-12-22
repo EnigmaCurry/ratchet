@@ -264,10 +264,14 @@ func TestStartTaskCreatesTaskAndEnqueuesInitialWork(t *testing.T) {
 	// Give the parent some context so the frozen snapshot is non-empty.
 	env.store.AppendMessage(ctx, model.Message{BotID: parent.ID, PodID: pod.ID, Role: "user", Content: "recent parent context"})
 
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
 	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: parent, chainID: "chain-1", hop: 2}
 	out, err := env.engine.toolStartTask(tc, map[string]any{
 		"description": "deploy the app",
 		"title":       "Deploy app",
+		"mode":        model.TaskModeOneOff,
 		"prompt":      "run the deploy",
 	})
 	if err != nil {
@@ -282,8 +286,27 @@ func TestStartTaskCreatesTaskAndEnqueuesInitialWork(t *testing.T) {
 		t.Fatalf("expected 1 task, got %d (err=%v)", len(tasks), err)
 	}
 	task := tasks[0]
-	if task.TaskTitle != "Deploy app" || !task.TaskTitleManual {
-		t.Errorf("task title/manual wrong: %+v", task)
+	if task.TaskTitle != "Deploy app" || !task.TaskTitleManual || task.TaskMode != model.TaskModeOneOff {
+		t.Errorf("task title/manual/mode wrong: %+v", task)
+	}
+	// bot_created SSE carries task_mode.
+	var sawBotCreated bool
+	for drain := true; drain; {
+		select {
+		case ev := <-ch:
+			if ev.Type == "bot_created" && ev.BotID == task.ID {
+				b, ok := ev.Payload.(model.Bot)
+				if !ok || b.TaskMode != model.TaskModeOneOff || b.TaskOrigin != model.TaskOriginBot {
+					t.Errorf("bot_created payload missing mode/origin: %#v", ev.Payload)
+				}
+				sawBotCreated = true
+			}
+		default:
+			drain = false
+		}
+	}
+	if !sawBotCreated {
+		t.Errorf("expected bot_created SSE event for created task")
 	}
 	if task.TaskContextSnapshot == "" {
 		t.Errorf("task snapshot should be captured")
@@ -1236,6 +1259,46 @@ func TestTaskOriginToolGatingAndRejection(t *testing.T) {
 	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: userEff, chainID: "c", hop: 0}
 	if _, err := env.engine.dispatchTool(tc, "complete_task", map[string]any{"summary": "x"}); err == nil || !strings.Contains(err.Error(), "user-started") {
 		t.Errorf("expected user-started complete_task rejection, got %v", err)
+	}
+
+	// Bot-started open-ended task: IsBotStartedTask is true, IsOneOffTask is
+	// false, complete_task is omitted and refused on dispatch.
+	botOpenTask, err := env.store.CreateTask(ctx, model.Bot{
+		ID:              "task-bot-open",
+		ParentBotID:     parent.ID,
+		TaskTitle:       "Build app",
+		TaskDescription: "ongoing app work",
+		TaskOrigin:      model.TaskOriginBot,
+		TaskMode:        model.TaskModeOpenEnded,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botOpenEff := env.engine.effectiveBot(ctx, botOpenTask)
+	if !botOpenEff.IsBotStartedTask() || botOpenEff.IsOneOffTask() || !botOpenEff.IsOpenEndedTask() {
+		t.Errorf("bot-started open_ended flags wrong: %+v", botOpenEff)
+	}
+	botOpenDefs := env.engine.toolDefinitions(pod, botOpenEff)
+	if hasTool(botOpenDefs, "complete_task") {
+		t.Errorf("bot-started open_ended task must omit complete_task")
+	}
+	tcOpen := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: botOpenEff, chainID: "c", hop: 1}
+	if _, err := env.engine.dispatchTool(tcOpen, "complete_task", map[string]any{"summary": "x"}); err == nil || !strings.Contains(err.Error(), "open-ended") {
+		t.Errorf("expected open-ended complete_task rejection, got %v", err)
+	}
+	openPrompt, err := env.engine.buildSystemPrefix(ctx, pod, botOpenEff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(openPrompt, "Mode: open_ended") || !strings.Contains(openPrompt, "You cannot call complete_task") {
+		t.Errorf("open_ended task system section missing mode/rule: %s", openPrompt)
+	}
+	oneOffPrompt, err := env.engine.buildSystemPrefix(ctx, pod, botEff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(oneOffPrompt, "Mode: one_off") || !strings.Contains(oneOffPrompt, "call complete_task") {
+		t.Errorf("one_off task system section missing mode/rule: %s", oneOffPrompt)
 	}
 
 	// Parent (real bot) has send_to_task registered when EnableStartTask.

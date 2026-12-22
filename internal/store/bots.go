@@ -12,7 +12,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, task_mode`
 
 // maxTaskNameLen keeps task internal names within the restorable bot slug
 // length (63 chars, matching the server's archivedBotName limit).
@@ -42,6 +42,20 @@ func taskInternalName(parentName string, seq int) string {
 func shortNameHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:3])
+}
+
+func normalizeTaskMode(mode, origin string) (string, error) {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		if origin == model.TaskOriginBot {
+			return model.TaskModeOneOff, nil
+		}
+		return model.TaskModeOpenEnded, nil
+	}
+	if mode != model.TaskModeOneOff && mode != model.TaskModeOpenEnded {
+		return "", fmt.Errorf("store: invalid task mode %q", mode)
+	}
+	return mode, nil
 }
 
 // latestReplySeqExpr derives a bot's highest "reply" message seq without
@@ -85,13 +99,13 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var taskTitleManualInt, taskDescManualInt int
 	var taskSeq int
 	var taskClosedAt int64
-	var taskOrigin string
+	var taskOrigin, taskMode string
 	var taskReportedToParentInt int
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
 		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.TTSStyle, &b.TTSStylePrompt, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &archivedInt, &createdAt,
-		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw, &taskOrigin, &taskReportedToParentInt, &taskDescManualInt,
+		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw, &taskOrigin, &taskReportedToParentInt, &taskDescManualInt, &taskMode,
 		&b.LatestReplySeq,
 		&b.ActiveScheduleCount,
 		&podEncrypted,
@@ -125,6 +139,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	b.TaskDescriptionManual = taskDescManualInt != 0
 	b.TaskSeq = taskSeq
 	b.TaskOrigin = taskOrigin
+	b.TaskMode = taskMode
 	b.TaskReportedToParent = taskReportedToParentInt != 0
 	if taskClosedAt != 0 {
 		t := fromNanos(taskClosedAt)
@@ -192,12 +207,12 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 	bot.Kind = model.BotKindBot
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.SortOrder, boolInt(bot.Archived), toNanos(bot.CreatedAt),
-		bot.Kind, "", "", 0, "", "", 0, 0, "", "", "", 0, 0,
+		bot.Kind, "", "", 0, "", "", 0, 0, "", "", "", 0, 0, "",
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -587,6 +602,11 @@ func (s *SQLiteStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = nowUTC()
 	}
+	mode, err := normalizeTaskMode(task.TaskMode, task.TaskOrigin)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	task.TaskMode = mode
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -603,10 +623,10 @@ func (s *SQLiteStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot
 	}
 	name := taskInternalName(parent.Name, seq)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_mode, task_reported_to_parent, task_description_manual, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		task.ID, parent.PodID, name, model.BotKindTask, task.ParentBotID,
-		titleRaw, boolInt(task.TaskTitleManual), descRaw, model.TaskStatusOpen, seq, 0, resultRaw, snapshotRaw, task.TaskOrigin, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual), toNanos(task.CreatedAt),
+		titleRaw, boolInt(task.TaskTitleManual), descRaw, model.TaskStatusOpen, seq, 0, resultRaw, snapshotRaw, task.TaskOrigin, task.TaskMode, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual), toNanos(task.CreatedAt),
 	); err != nil {
 		return model.Bot{}, err
 	}
@@ -675,6 +695,16 @@ func (s *SQLiteStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bo
 	if task.TaskStatus != model.TaskStatusOpen && task.TaskStatus != model.TaskStatusClosed {
 		task.TaskStatus = model.TaskStatusOpen
 	}
+	mode, err := normalizeTaskMode(task.TaskMode, task.TaskOrigin)
+	if err != nil {
+		// Legacy/corrupt archive mode falls back safely to origin default.
+		if task.TaskOrigin == model.TaskOriginBot {
+			mode = model.TaskModeOneOff
+		} else {
+			mode = model.TaskModeOpenEnded
+		}
+	}
+	task.TaskMode = mode
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -687,10 +717,10 @@ func (s *SQLiteStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bo
 		closedAt = toNanos(*task.TaskClosedAt)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, archived, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_mode, task_reported_to_parent, task_description_manual, archived, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		task.ID, parent.PodID, name, model.BotKindTask, task.ParentBotID,
-		titleRaw, boolInt(task.TaskTitleManual), descRaw, task.TaskStatus, task.TaskSeq, closedAt, resultRaw, snapshotRaw, task.TaskOrigin, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual), boolInt(parent.Archived), toNanos(task.CreatedAt),
+		titleRaw, boolInt(task.TaskTitleManual), descRaw, task.TaskStatus, task.TaskSeq, closedAt, resultRaw, snapshotRaw, task.TaskOrigin, task.TaskMode, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual), boolInt(parent.Archived), toNanos(task.CreatedAt),
 	); err != nil {
 		return model.Bot{}, err
 	}

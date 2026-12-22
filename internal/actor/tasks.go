@@ -168,12 +168,20 @@ func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
 		b.WriteString("Description: " + d + "\n")
 	}
 	b.WriteString("Parent: " + parentName + "\n")
-	b.WriteString("Task rules:\n")
-	if bot.IsBotStartedTask() {
+	if bot.IsOneOffTask() {
+		b.WriteString("Mode: one_off (auto-closes on completion and reports back to " + parentName + ")\n")
+		b.WriteString("Task rules:\n")
+		b.WriteString("- You are the worker thread for this task: perform the requested work directly here using your tools.\n")
 		b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update. Record durable facts for the parent by passing them in complete_task's facts field.\n")
 		b.WriteString("- When the task is done, call complete_task with the complete deliverable in the output field (plus a concise summary and optional facts). The parent bot only sees what you pass in output — never rely on it re-reading your transcript. complete_task ends this turn and stops any further tool calls.\n")
 	} else {
-		b.WriteString("- This is a user-started task thread under " + parentName + ". Some user-started tasks are ongoing and open-ended with no completion criteria: work interactively with the user and do not try to auto-close or notify the parent.\n")
+		b.WriteString("Mode: open_ended (stays open until the user closes it)\n")
+		b.WriteString("Task rules:\n")
+		if bot.IsBotStartedTask() {
+			b.WriteString("- You are the worker thread for this open-ended task under " + parentName + ": perform the requested work directly here and work interactively with the user without trying to auto-close or notify the parent.\n")
+		} else {
+			b.WriteString("- You are the worker thread for this user-started task under " + parentName + ": perform the requested work directly here and work interactively with the user without trying to auto-close or notify the parent.\n")
+		}
 		b.WriteString("- You cannot call complete_task. The user verifies and closes this task themselves, so continue the conversation and let the user decide when it is finished.\n")
 		b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update.\n")
 	}
@@ -235,6 +243,16 @@ func (e *Engine) reopenTask(ctx context.Context, task model.Bot) (model.Bot, err
 // open and sleeping with no messages and never wakes the LLM until the user
 // sends its first prompt.
 func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error) {
+	mode := model.TaskModeOpenEnded
+	if hop > 0 {
+		mode = model.TaskModeOneOff
+	}
+	return e.CreateTaskWithMode(ctx, parentBotID, title, description, prompt, mode, hop)
+}
+
+// CreateTaskWithMode creates a task child of parentBotID with an explicit
+// lifecycle mode ("one_off" or "open_ended").
+func (e *Engine) CreateTaskWithMode(ctx context.Context, parentBotID, title, description, prompt, mode string, hop int) (model.Bot, error) {
 	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
 	if err != nil {
 		return model.Bot{}, err
@@ -260,6 +278,17 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 	if hop > 0 {
 		origin = model.TaskOriginBot
 	}
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		if origin == model.TaskOriginBot {
+			mode = model.TaskModeOneOff
+		} else {
+			mode = model.TaskModeOpenEnded
+		}
+	}
+	if mode != model.TaskModeOneOff && mode != model.TaskModeOpenEnded {
+		return model.Bot{}, fmt.Errorf("invalid task mode %q (must be %q or %q)", mode, model.TaskModeOneOff, model.TaskModeOpenEnded)
+	}
 
 	task, err := e.deps.Store.CreateTask(ctx, model.Bot{
 		ParentBotID:           parent.ID,
@@ -268,6 +297,7 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 		TaskDescription:       description,
 		TaskDescriptionManual: description != "",
 		TaskOrigin:            origin,
+		TaskMode:              mode,
 	})
 	if err != nil {
 		return model.Bot{}, err
@@ -282,6 +312,7 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 		Action:    model.TaskActionStarted,
 		TaskID:    task.ID,
 		TaskTitle: displayTaskTitle(task),
+		TaskMode:  task.EffectiveTaskMode(),
 		Summary:   description,
 	})
 	e.publish(model.SSEEvent{Type: "bot_created", PodID: pod.ID, BotID: task.ID, Payload: task})
@@ -527,7 +558,7 @@ func (e *Engine) toolListTasks(tc *toolCtx, _ map[string]any) (string, error) {
 	var b strings.Builder
 	for _, t := range tasks {
 		title := displayTaskTitle(t)
-		fmt.Fprintf(&b, "- id=%s title=%q status=%s", t.ID, title, t.TaskStatus)
+		fmt.Fprintf(&b, "- id=%s title=%q status=%s mode=%s", t.ID, title, t.TaskStatus, t.EffectiveTaskMode())
 		if d := strings.TrimSpace(t.TaskDescription); d != "" {
 			fmt.Fprintf(&b, " description=%q", d)
 		}
@@ -601,11 +632,21 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 	if description == "" {
 		return "", fmt.Errorf("description is required")
 	}
-	task, err := e.CreateTask(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), tc.hop+1)
+	mode := strings.TrimSpace(strArg(args, "mode"))
+	if mode == "" {
+		return "", fmt.Errorf("mode is required (must be %q or %q)", model.TaskModeOneOff, model.TaskModeOpenEnded)
+	}
+	if mode != model.TaskModeOneOff && mode != model.TaskModeOpenEnded {
+		return "", fmt.Errorf("invalid mode %q (must be %q or %q)", mode, model.TaskModeOneOff, model.TaskModeOpenEnded)
+	}
+	task, err := e.CreateTaskWithMode(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), mode, tc.hop+1)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Task created: id=%s title=%q\nDo NOT poll list_tasks or read_task in a loop — end your turn now (or do independent work) and you will be woken automatically when the task reports back.", task.ID, displayTaskTitle(task)), nil
+	if mode == model.TaskModeOpenEnded {
+		return fmt.Sprintf("Task created: id=%s title=%q mode=%s\nThis is an open-ended task: it opens as its own chat tile and stays open until the user closes it (it will not auto-close or report back on its own). Tell the user in one sentence what you started as an open-ended task and that they can continue there, then end your turn.", task.ID, displayTaskTitle(task), mode), nil
+	}
+	return fmt.Sprintf("Task created: id=%s title=%q mode=%s\nTell the user in one sentence what you started as a one-off task and end your turn — do NOT poll list_tasks or read_task in a loop; you will be woken automatically when the task finishes and reports back.", task.ID, displayTaskTitle(task), mode), nil
 }
 
 func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error) {
@@ -667,8 +708,11 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	if !tc.bot.IsTask() {
 		return "", fmt.Errorf("complete_task is only available to tasks")
 	}
-	if !tc.bot.IsBotStartedTask() {
-		return "", fmt.Errorf("complete_task is not available to user-started tasks: these tasks are verified and closed by the user, so they never auto-close or auto-notify the parent")
+	if !tc.bot.IsOneOffTask() {
+		if tc.bot.IsBotStartedTask() {
+			return "", fmt.Errorf("complete_task is only available to one-off tasks: open-ended tasks stay open until the user closes them")
+		}
+		return "", fmt.Errorf("complete_task is not available to user-started or open-ended tasks: these tasks are verified and closed by the user, so they never auto-close or auto-notify the parent")
 	}
 	summary := strings.TrimSpace(strArg(args, "summary"))
 	if summary == "" {

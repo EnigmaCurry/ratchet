@@ -794,6 +794,13 @@ func (s *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, 
 	}
 	task.Kind = model.BotKindTask
 	task.TaskStatus = model.TaskStatusOpen
+	if task.TaskMode == "" {
+		if task.TaskOrigin == model.TaskOriginBot {
+			task.TaskMode = model.TaskModeOneOff
+		} else {
+			task.TaskMode = model.TaskModeOpenEnded
+		}
+	}
 	task.TaskSeq = s.nextTaskSeq(task.ParentBotID)
 	task.State = model.BotStateSleeping
 	if task.CreatedAt.IsZero() {

@@ -268,6 +268,7 @@ func (s *SQLiteStore) migrate() error {
 		{"bots.task_result", `ALTER TABLE bots ADD COLUMN task_result TEXT NOT NULL DEFAULT ''`},
 		{"bots.task_context_snapshot", `ALTER TABLE bots ADD COLUMN task_context_snapshot TEXT NOT NULL DEFAULT ''`},
 		{"bots.task_origin", `ALTER TABLE bots ADD COLUMN task_origin TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_mode", `ALTER TABLE bots ADD COLUMN task_mode TEXT NOT NULL DEFAULT ''`},
 		{"bots.task_reported_to_parent", `ALTER TABLE bots ADD COLUMN task_reported_to_parent INTEGER NOT NULL DEFAULT 0`},
 		{"bots.task_description_manual", `ALTER TABLE bots ADD COLUMN task_description_manual INTEGER NOT NULL DEFAULT 0`},
 		{"bots.next_task_seq", `ALTER TABLE bots ADD COLUMN next_task_seq INTEGER NOT NULL DEFAULT 0`},
@@ -320,6 +321,16 @@ func (s *SQLiteStore) migrate() error {
 	}
 	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
 	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
+
+	// Backfill task_mode for legacy task rows created before task_mode existed:
+	// bot-origin tasks keep auto-close ("one_off") behaviour and user-origin
+	// tasks stay "open_ended". Real bots keep task_mode = ''.
+	if _, err := s.db.Exec(`UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin = ?`, model.TaskModeOneOff, model.BotKindTask, model.TaskOriginBot); err != nil {
+		return fmt.Errorf("store: migrate backfill task_mode one_off: %w", err)
+	}
+	if _, err := s.db.Exec(`UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin != ?`, model.TaskModeOpenEnded, model.BotKindTask, model.TaskOriginBot); err != nil {
+		return fmt.Errorf("store: migrate backfill task_mode open_ended: %w", err)
+	}
 
 	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
 	// encrypted Pods (recreating the triggers above does not rewrite the index).

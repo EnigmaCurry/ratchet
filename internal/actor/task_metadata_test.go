@@ -30,8 +30,8 @@ func TestStartTaskSchemaRequiresTitleAndDescription(t *testing.T) {
 			continue
 		}
 		req, _ := d.Function.Parameters["required"].([]string)
-		if !reflect.DeepEqual(req, []string{"title", "description"}) {
-			t.Fatalf("start_task required = %v, want [title description]", req)
+		if !reflect.DeepEqual(req, []string{"title", "description", "mode"}) {
+			t.Fatalf("start_task required = %v, want [title description mode]", req)
 		}
 		props := d.Function.Parameters["properties"].(map[string]any)
 		for name, p := range props {
@@ -41,6 +41,14 @@ func TestStartTaskSchemaRequiresTitleAndDescription(t *testing.T) {
 		}
 		if desc := props["title"].(map[string]any)["description"].(string); !strings.Contains(desc, "Required") {
 			t.Errorf("title prop should say it is required: %q", desc)
+		}
+		modeProp := props["mode"].(map[string]any)
+		enumVals, _ := modeProp["enum"].([]string)
+		if !reflect.DeepEqual(enumVals, []string{model.TaskModeOneOff, model.TaskModeOpenEnded}) {
+			t.Errorf("mode prop enum = %v, want [%s %s]", enumVals, model.TaskModeOneOff, model.TaskModeOpenEnded)
+		}
+		if desc := modeProp["description"].(string); !strings.Contains(desc, "one_off") || !strings.Contains(desc, "open_ended") {
+			t.Errorf("mode prop description should explain one_off and open_ended: %q", desc)
 		}
 		return
 	}
@@ -53,26 +61,47 @@ func TestStartTaskRejectsMissingTitleOrDescription(t *testing.T) {
 	parent := env.addBot("bot-parent", pod.ID, "parent")
 	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: parent, chainID: "c", hop: 0}
 
-	if _, err := env.engine.toolStartTask(tc, map[string]any{"title": "   ", "description": "do it"}); err == nil || err.Error() != "title is required" {
+	if _, err := env.engine.toolStartTask(tc, map[string]any{"title": "   ", "description": "do it", "mode": model.TaskModeOneOff}); err == nil || err.Error() != "title is required" {
 		t.Errorf("blank title err = %v, want title is required", err)
 	}
-	if _, err := env.engine.toolStartTask(tc, map[string]any{"title": "Do it", "description": "  "}); err == nil || err.Error() != "description is required" {
+	if _, err := env.engine.toolStartTask(tc, map[string]any{"title": "Do it", "description": "  ", "mode": model.TaskModeOneOff}); err == nil || err.Error() != "description is required" {
 		t.Errorf("blank description err = %v, want description is required", err)
+	}
+	if _, err := env.engine.toolStartTask(tc, map[string]any{"title": "Do it", "description": "do it"}); err == nil || !strings.Contains(err.Error(), "mode is required") {
+		t.Errorf("missing mode err = %v, want mode is required", err)
+	}
+	if _, err := env.engine.toolStartTask(tc, map[string]any{"title": "Do it", "description": "do it", "mode": "forever"}); err == nil || !strings.Contains(err.Error(), "invalid mode") {
+		t.Errorf("invalid mode err = %v, want invalid mode", err)
 	}
 	if tasks, _ := env.store.ListTasksByParent(ctx, parent.ID); len(tasks) != 0 {
 		t.Errorf("no task should be created on validation failure, got %d", len(tasks))
 	}
 
-	out, err := env.engine.toolStartTask(tc, map[string]any{"title": " Do it ", "description": " Do the thing. "})
+	out, err := env.engine.toolStartTask(tc, map[string]any{"title": " Do it ", "description": " Do the thing. ", "mode": model.TaskModeOneOff})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `title="Do it"`) {
-		t.Errorf("unexpected result %q", out)
+	if !strings.Contains(out, `title="Do it"`) || !strings.Contains(out, "mode=one_off") {
+		t.Errorf("unexpected one_off result %q", out)
 	}
+
+	outOpen, err := env.engine.toolStartTask(tc, map[string]any{"title": " Build app ", "description": " Build a web app. ", "mode": model.TaskModeOpenEnded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outOpen, `title="Build app"`) || !strings.Contains(outOpen, "mode=open_ended") || !strings.Contains(outOpen, "open-ended") {
+		t.Errorf("unexpected open_ended result %q", outOpen)
+	}
+
 	tasks, _ := env.store.ListTasksByParent(ctx, parent.ID)
-	if len(tasks) != 1 || !tasks[0].TaskTitleManual || !tasks[0].TaskDescriptionManual || tasks[0].TaskDescription != "Do the thing." {
-		t.Fatalf("bot-created task metadata wrong: %+v", tasks)
+	if len(tasks) != 2 {
+		t.Fatalf("expected 2 tasks, got %d", len(tasks))
+	}
+	if !tasks[0].TaskTitleManual || !tasks[0].TaskDescriptionManual || tasks[0].TaskDescription != "Do the thing." || tasks[0].TaskMode != model.TaskModeOneOff {
+		t.Fatalf("bot-created one_off task metadata wrong: %+v", tasks[0])
+	}
+	if tasks[1].TaskTitle != "Build app" || tasks[1].TaskMode != model.TaskModeOpenEnded || tasks[1].TaskOrigin != model.TaskOriginBot {
+		t.Fatalf("bot-created open_ended task metadata wrong: %+v", tasks[1])
 	}
 }
 

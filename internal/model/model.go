@@ -171,13 +171,20 @@ const (
 )
 
 // Task origins. A bot-initiated task (created via start_task) carries
-// TaskOriginBot and auto-notifies its parent on completion; a user-initiated
-// task (created via the HTTP API) carries TaskOriginUser and is verified and
-// closed by the user. An empty/legacy TaskOrigin is treated as user-origin so
-// ongoing tasks never unexpectedly auto-wake their parent.
+// TaskOriginBot; a user-initiated task (created via the HTTP API) carries
+// TaskOriginUser. An empty/legacy TaskOrigin is treated as user-origin.
 const (
 	TaskOriginUser = "user"
 	TaskOriginBot  = "bot"
+)
+
+// Task modes. A one-off task has a definite end: it receives complete_task,
+// auto-closes when finished, and wakes its parent with the result. An
+// open-ended task stays open for ongoing interactive work until the user
+// closes it.
+const (
+	TaskModeOneOff    = "one_off"
+	TaskModeOpenEnded = "open_ended"
 )
 
 // Task lifecycle statuses.
@@ -457,6 +464,7 @@ type Bot struct {
 	TaskResult            string     `json:"task_result,omitempty"`
 	TaskContextSnapshot   string     `json:"-"`
 	TaskOrigin            string     `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
+	TaskMode              string     `json:"task_mode,omitempty"`               // "one_off" | "open_ended"
 	TaskReportedToParent  bool       `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
 }
 
@@ -465,10 +473,39 @@ func (b Bot) IsTask() bool { return b.Kind == BotKindTask }
 
 // IsBotStartedTask reports whether this is a task initiated by a bot (via
 // start_task) rather than by the user (HTTP API). Empty/legacy TaskOrigin is
-// treated as user-origin so ongoing tasks never unexpectedly auto-wake their
-// parent.
+// treated as user-origin.
 func (b Bot) IsBotStartedTask() bool {
 	return b.IsTask() && b.TaskOrigin == TaskOriginBot
+}
+
+// EffectiveTaskMode returns the task's lifecycle mode ("one_off" or
+// "open_ended"), falling back from TaskOrigin for legacy/in-memory records that
+// have not had TaskMode populated yet. Non-task bots return "".
+func (b Bot) EffectiveTaskMode() string {
+	if !b.IsTask() {
+		return ""
+	}
+	switch b.TaskMode {
+	case TaskModeOneOff, TaskModeOpenEnded:
+		return b.TaskMode
+	default:
+		if b.TaskOrigin == TaskOriginBot {
+			return TaskModeOneOff
+		}
+		return TaskModeOpenEnded
+	}
+}
+
+// IsOneOffTask reports whether this task runs to completion and auto-closes via
+// complete_task, waking its parent with the result.
+func (b Bot) IsOneOffTask() bool {
+	return b.IsTask() && b.EffectiveTaskMode() == TaskModeOneOff
+}
+
+// IsOpenEndedTask reports whether this task stays open for interactive work
+// until the user closes it.
+func (b Bot) IsOpenEndedTask() bool {
+	return b.IsTask() && b.EffectiveTaskMode() == TaskModeOpenEnded
 }
 
 // BotLiveState is the ephemeral, in-memory snapshot of a bot's in-flight turn:
@@ -744,6 +781,7 @@ type TaskChain struct {
 type TaskEventPayload struct {
 	TaskID          string   `json:"task_id"`
 	TaskTitle       string   `json:"task_title,omitempty"`
+	TaskMode        string   `json:"task_mode,omitempty"`
 	Action          string   `json:"action"` // started | completed | closed | reopened | titled
 	Summary         string   `json:"summary,omitempty"`
 	Output          string   `json:"output,omitempty"`

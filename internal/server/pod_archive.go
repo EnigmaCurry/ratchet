@@ -573,6 +573,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			TaskResult:            tb.Bot.TaskResult,
 			TaskContextSnapshot:   tb.TaskContextSnapshot,
 			TaskOrigin:            tb.Bot.TaskOrigin,
+			TaskMode:              tb.Bot.TaskMode,
 			TaskReportedToParent:  tb.Bot.TaskReportedToParent,
 			CreatedAt:             tb.Bot.CreatedAt,
 		}

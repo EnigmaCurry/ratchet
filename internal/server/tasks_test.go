@@ -152,6 +152,9 @@ func TestTaskHTTPEndpointsLifecycle(t *testing.T) {
 	if task.Kind != model.BotKindTask || task.ParentBotID != parent.ID || task.TaskTitle != "Ship it" || !task.TaskTitleManual {
 		t.Fatalf("unexpected task: %+v", task)
 	}
+	if task.TaskMode != model.TaskModeOpenEnded {
+		t.Fatalf("user-created task_mode = %q, want %q", task.TaskMode, model.TaskModeOpenEnded)
+	}
 	if task.TaskSeq != 1 {
 		t.Fatalf("task_seq = %d, want 1", task.TaskSeq)
 	}
@@ -569,7 +572,7 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBot A: %v", err)
 	}
-	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskTitleManual: true, TaskDescription: "d1", TaskDescriptionManual: true, TaskOrigin: model.TaskOriginBot})
+	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskTitleManual: true, TaskDescription: "d1", TaskDescriptionManual: true, TaskOrigin: model.TaskOriginBot, TaskMode: model.TaskModeOneOff})
 	if err != nil {
 		t.Fatalf("CreateTask1: %v", err)
 	}
@@ -579,7 +582,7 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	if err := st.MarkTaskReportedToParent(ctx, task1.ID); err != nil {
 		t.Fatalf("MarkTaskReportedToParent: %v", err)
 	}
-	task2, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Open task", TaskDescription: "d2"})
+	task2, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Open task", TaskDescription: "d2", TaskOrigin: model.TaskOriginBot, TaskMode: model.TaskModeOpenEnded})
 	if err != nil {
 		t.Fatalf("CreateTask2: %v", err)
 	}
@@ -664,11 +667,11 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	if !bySeq[1].TaskTitleManual || !bySeq[1].TaskDescriptionManual || bySeq[2].TaskTitleManual || bySeq[2].TaskDescriptionManual {
 		t.Fatalf("task manual flags not preserved across archive: %+v", tasks)
 	}
-	if !bySeq[1].IsBotStartedTask() || !bySeq[1].TaskReportedToParent {
-		t.Fatalf("task origin/reported not preserved across archive: %+v", bySeq[1])
+	if !bySeq[1].IsBotStartedTask() || !bySeq[1].TaskReportedToParent || bySeq[1].TaskMode != model.TaskModeOneOff {
+		t.Fatalf("task origin/mode/reported not preserved across archive: %+v", bySeq[1])
 	}
-	if bySeq[2].TaskStatus != model.TaskStatusOpen || bySeq[2].TaskContextSnapshot != "frozen context" {
-		t.Fatalf("open task snapshot not preserved: %+v", bySeq[2])
+	if bySeq[2].TaskStatus != model.TaskStatusOpen || bySeq[2].TaskContextSnapshot != "frozen context" || bySeq[2].TaskMode != model.TaskModeOpenEnded || !bySeq[2].IsBotStartedTask() {
+		t.Fatalf("open task snapshot/mode not preserved: %+v", bySeq[2])
 	}
 	if bySeq[1].ParentBotID != restoredParent.ID || bySeq[2].ParentBotID != restoredParent.ID {
 		t.Fatalf("parent_bot_id not remapped: %+v", tasks)

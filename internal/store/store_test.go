@@ -2676,10 +2676,10 @@ func TestTaskOriginReportedToParentPersistence(t *testing.T) {
 		t.Fatalf("MarkTaskReportedToParent did not persist: %+v, %v", gotUser, err)
 	}
 
-	// RestoreTask round-trips both fields.
+	// RestoreTask round-trips both fields plus task_mode (including bot-origin open_ended).
 	restored, err := s.RestoreTask(ctx, model.Bot{
 		ParentBotID: parent.ID, TaskTitle: "restored", TaskSeq: 99,
-		TaskOrigin: model.TaskOriginBot, TaskReportedToParent: true,
+		TaskOrigin: model.TaskOriginBot, TaskMode: model.TaskModeOpenEnded, TaskReportedToParent: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2688,8 +2688,105 @@ func TestTaskOriginReportedToParentPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !gotRestored.IsBotStartedTask() || !gotRestored.TaskReportedToParent {
-		t.Fatalf("restored task origin/reported not preserved: %+v", gotRestored)
+	if !gotRestored.IsBotStartedTask() || !gotRestored.TaskReportedToParent || gotRestored.TaskMode != model.TaskModeOpenEnded {
+		t.Fatalf("restored task origin/mode/reported not preserved: %+v", gotRestored)
+	}
+}
+
+func TestTaskModeMigrationFromLegacyRows(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-modes.db")
+
+	// Build a DB with pre-task_mode bots schema containing a real bot and three
+	// legacy tasks (bot-origin, user-origin, empty-origin).
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	stmts := []string{
+		`CREATE TABLE pods (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', sandbox_image TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', privileged INTEGER NOT NULL DEFAULT 0, allow_privileged_messages INTEGER NOT NULL DEFAULT 0, allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]', idle_reap_seconds INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE bots (
+			id                   TEXT PRIMARY KEY,
+			pod_id               TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+			name                 TEXT NOT NULL,
+			display_name         TEXT NOT NULL DEFAULT '',
+			description          TEXT NOT NULL DEFAULT '',
+			system_prompt        TEXT NOT NULL DEFAULT '',
+			model                TEXT NOT NULL DEFAULT '',
+			reasoning_effort     TEXT NOT NULL DEFAULT '',
+			temperature          REAL NOT NULL DEFAULT 0,
+			context_window       INTEGER NOT NULL DEFAULT 0,
+			default_cwd          TEXT NOT NULL DEFAULT '',
+			env_json             TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			active_checkpoint_id TEXT NOT NULL DEFAULT '',
+			state                TEXT NOT NULL DEFAULT 'sleeping',
+			kind                 TEXT NOT NULL DEFAULT 'bot',
+			parent_bot_id        TEXT NOT NULL DEFAULT '',
+			task_title           TEXT NOT NULL DEFAULT '',
+			task_status          TEXT NOT NULL DEFAULT '',
+			task_seq             INTEGER NOT NULL DEFAULT 0,
+			task_origin          TEXT NOT NULL DEFAULT '',
+			next_task_seq        INTEGER NOT NULL DEFAULT 0,
+			created_at           INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(pod_id, name)
+		)`,
+		`INSERT INTO pods (id, slug) VALUES ('pod-1', 'p1')`,
+		`INSERT INTO bots (id, pod_id, name, kind, next_task_seq) VALUES ('bot-1', 'pod-1', 'ops', 'bot', 3)`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_status, task_seq, task_origin) VALUES ('t-bot', 'pod-1', 'ops--t1', 'task', 'bot-1', 'open', 1, 'bot')`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_status, task_seq, task_origin) VALUES ('t-user', 'pod-1', 'ops--t2', 'task', 'bot-1', 'open', 2, 'user')`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_status, task_seq, task_origin) VALUES ('t-empty', 'pod-1', 'ops--t3', 'task', 'bot-1', 'open', 3, '')`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("legacy exec: %v", err)
+		}
+	}
+	_ = db.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open upgraded DB: %v", err)
+	}
+	ctx := context.Background()
+
+	parent, err := s.GetBot(ctx, "bot-1")
+	if err != nil || parent.TaskMode != "" {
+		t.Fatalf("real bot should have empty task_mode, got %+v (err=%v)", parent, err)
+	}
+	botTask, err := s.GetBot(ctx, "t-bot")
+	if err != nil || botTask.TaskMode != model.TaskModeOneOff || !botTask.IsOneOffTask() {
+		t.Fatalf("bot-origin task should migrate to one_off, got %+v (err=%v)", botTask, err)
+	}
+	userTask, err := s.GetBot(ctx, "t-user")
+	if err != nil || userTask.TaskMode != model.TaskModeOpenEnded || !userTask.IsOpenEndedTask() {
+		t.Fatalf("user-origin task should migrate to open_ended, got %+v (err=%v)", userTask, err)
+	}
+	emptyTask, err := s.GetBot(ctx, "t-empty")
+	if err != nil || emptyTask.TaskMode != model.TaskModeOpenEnded || !emptyTask.IsOpenEndedTask() {
+		t.Fatalf("empty-origin task should migrate to open_ended, got %+v (err=%v)", emptyTask, err)
+	}
+
+	// Create an explicit bot-origin open_ended task, then reopen DB to verify
+	// migration backfill is idempotent and does not overwrite explicit modes.
+	botOpen, err := s.CreateTask(ctx, model.Bot{
+		ParentBotID: parent.ID,
+		TaskTitle:   "Build app",
+		TaskOrigin:  model.TaskOriginBot,
+		TaskMode:    model.TaskModeOpenEnded,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask bot open_ended: %v", err)
+	}
+	_ = s.Close()
+
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen DB: %v", err)
+	}
+	defer s2.Close()
+	gotOpen, err := s2.GetBot(ctx, botOpen.ID)
+	if err != nil || gotOpen.TaskMode != model.TaskModeOpenEnded || !gotOpen.IsBotStartedTask() {
+		t.Fatalf("explicit bot open_ended task lost mode across reopen: %+v (err=%v)", gotOpen, err)
 	}
 }
 
