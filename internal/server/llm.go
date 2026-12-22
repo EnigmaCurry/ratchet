@@ -853,9 +853,11 @@ func (s *Server) handleGetLLMEndpointUsage(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, err)
 		return
 	}
-	grants, _ := s.deps.Store.ListLLMGrantsForEndpoint(r.Context(), u.ID, id)
-	if grants == nil {
-		grants = []model.LLMModelGrantInfo{}
+	grants := []model.LLMModelGrantInfo{}
+	if u.IsAdmin() {
+		if g, _ := s.deps.Store.ListLLMGrantsForEndpoint(r.Context(), u.ID, id); g != nil {
+			grants = g
+		}
 	}
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots, "grants": grants})
 }
@@ -1329,9 +1331,11 @@ func (s *Server) handleGetLLMModelUsage(w http.ResponseWriter, r *http.Request) 
 		s.writeStoreError(w, err)
 		return
 	}
-	grants, _ := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, id)
-	if grants == nil {
-		grants = []model.LLMModelGrantInfo{}
+	grants := []model.LLMModelGrantInfo{}
+	if u.IsAdmin() {
+		if g, _ := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, id); g != nil {
+			grants = g
+		}
 	}
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots, "grants": grants})
 }
@@ -1466,9 +1470,23 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		affected = append(affected, target.ID)
 	}
 	if req.SetDefault {
-		for _, uid := range affected {
+		defaultTargets := affected
+		if req.AllCurrentUsers {
+			if users, uerr := s.deps.Store.ListUsers(r.Context()); uerr == nil {
+				defaultTargets = make([]string, 0, len(users))
+				for _, cand := range users {
+					if cand.ID == u.ID || cand.Disabled {
+						continue
+					}
+					defaultTargets = append(defaultTargets, cand.ID)
+				}
+			}
+		}
+		for _, uid := range defaultTargets {
 			if sum := s.accountLLMSummary(r.Context(), uid); !sum.Ready {
-				_ = s.deps.Store.SetUserDefaultLLMModel(r.Context(), uid, m.ID)
+				if serr := s.deps.Store.SetUserDefaultLLMModel(r.Context(), uid, m.ID); serr == nil {
+					affected = append(affected, uid)
+				}
 			}
 		}
 	}
@@ -1503,6 +1521,52 @@ func (s *Server) handleDeleteLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.publishAccountLLMUpdated(u.ID, granteeID)
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminListUserLLMGrants(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("id"))
+	target, err := s.deps.Store.GetUser(r.Context(), targetID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	grants, err := s.deps.Store.ListLLMGrantsByGrantor(r.Context(), target.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
+		"user_id":         target.ID,
+		"username":        target.Username,
+		"is_active_admin": target.IsAdmin(),
+		"grants":          grants,
+	})
+}
+
+func (s *Server) handleAdminRevokeUserLLMGrant(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("id"))
+	grantID := strings.TrimSpace(r.PathValue("grantID"))
+	if targetID == "" || grantID == "" {
+		writeError(w, http.StatusBadRequest, "user id and grant id are required")
+		return
+	}
+	granteeID, err := s.deps.Store.RevokeLLMGrantByID(r.Context(), targetID, grantID)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "grant not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	s.publishAccountLLMUpdated(targetID, granteeID)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1566,21 +1630,19 @@ func (s *Server) applyInviteLLMGrants(ctx context.Context, tok model.AuthBootstr
 	}
 	grantedAny := false
 	if chatID != "" {
-		if m, _, ok := s.resolveLiveInviteModel(ctx, grantorID, chatID); ok {
-			if _, err := s.deps.Store.GrantLLMModel(ctx, userID, grantorID, m.ID); err == nil {
-				_ = s.deps.Store.SetUserDefaultLLMModel(ctx, userID, m.ID)
-				grantedAny = true
-			}
+		if applied, err := s.deps.Store.ApplyInviteLLMGrantIfLive(ctx, userID, grantorID, chatID, "chat"); err != nil {
+			log.Printf("ratchet [WARN] invite %s: failed applying default model %s for user %s: %v", tok.ID, chatID, userID, err)
+		} else if applied {
+			grantedAny = true
 		} else {
 			log.Printf("ratchet [INFO] invite %s: granted default model %s unavailable at acceptance; invitee %s will onboard normally", tok.ID, chatID, userID)
 		}
 	}
 	if visID != "" {
-		if vm, _, ok := s.resolveLiveInviteModel(ctx, grantorID, visID); ok {
-			if _, err := s.deps.Store.GrantLLMModel(ctx, userID, grantorID, vm.ID); err == nil {
-				_ = s.deps.Store.SetUserDefaultVisionLLMModel(ctx, userID, vm.ID)
-				grantedAny = true
-			}
+		if applied, err := s.deps.Store.ApplyInviteLLMGrantIfLive(ctx, userID, grantorID, visID, "vision"); err != nil {
+			log.Printf("ratchet [WARN] invite %s: failed applying vision model %s for user %s: %v", tok.ID, visID, userID, err)
+		} else if applied {
+			grantedAny = true
 		} else {
 			log.Printf("ratchet [INFO] invite %s: granted vision model %s unavailable at acceptance; skipped", tok.ID, visID)
 		}

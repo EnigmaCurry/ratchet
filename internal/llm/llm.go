@@ -42,15 +42,16 @@ type Client struct {
 }
 
 type job struct {
-	priority model.Priority
-	fairTag  uint64
-	userID   string
-	arrival  uint64
-	canceled bool
-	ctx      context.Context
-	req      model.ChatRequest
-	onDelta  func(model.StreamDelta)
-	resultCh chan jobResult
+	priority       model.Priority
+	fairTag        uint64
+	userID         string
+	arrival        uint64
+	canceled       bool
+	ctx            context.Context
+	req            model.ChatRequest
+	beforeDispatch func(context.Context) error
+	onDelta        func(model.StreamDelta)
+	resultCh       chan jobResult
 }
 
 type jobResult struct {
@@ -128,17 +129,22 @@ var _ model.LLMClient = (*Client)(nil)
 // CompleteStream schedules the request according to priority and streams the
 // completion, calling onDelta for each content/reasoning delta.
 func (c *Client) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	return c.completeStreamWithPreCheck(ctx, req, nil, onDelta)
+}
+
+func (c *Client) completeStreamWithPreCheck(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	userID := strings.TrimSpace(req.UserID)
 	if userID == "" {
 		userID = "_default"
 	}
 	j := &job{
-		priority: req.Priority,
-		userID:   userID,
-		req:      req,
-		ctx:      ctx,
-		onDelta:  onDelta,
-		resultCh: make(chan jobResult, 1),
+		priority:       req.Priority,
+		userID:         userID,
+		req:            req,
+		ctx:            ctx,
+		beforeDispatch: beforeDispatch,
+		onDelta:        onDelta,
+		resultCh:       make(chan jobResult, 1),
 	}
 
 	c.mu.Lock()
@@ -213,7 +219,14 @@ func (c *Client) popPendingLocked() *job {
 }
 
 func (c *Client) runAndRelease(j *job) {
-	resp, err := c.runStream(j.ctx, j.req, j.onDelta)
+	var resp model.ChatResponse
+	var err error
+	if j.beforeDispatch != nil {
+		err = j.beforeDispatch(j.ctx)
+	}
+	if err == nil {
+		resp, err = c.runStream(j.ctx, j.req, j.onDelta)
+	}
 	j.resultCh <- jobResult{resp: resp, err: err}
 
 	c.mu.Lock()

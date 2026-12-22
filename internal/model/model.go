@@ -1633,8 +1633,11 @@ type Store interface {
 	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (UserLLMGrant, error)
 	GrantLLMModelToAllActiveUsers(ctx context.Context, grantorUserID, llmModelID string) ([]string, error)
+	ApplyInviteLLMGrantIfLive(ctx context.Context, granteeUserID, grantorUserID, llmModelID, purpose string) (bool, error)
 	RevokeLLMModelGrant(ctx context.Context, grantorUserID, llmModelID, granteeUserID string) error
+	RevokeLLMGrantByID(ctx context.Context, grantorUserID, grantID string) (string, error)
 	ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]UserLLMGrant, error)
+	ListLLMGrantsByGrantor(ctx context.Context, grantorUserID string) ([]AdminGrantorGrantInfo, error)
 	ListLLMGrantsForModel(ctx context.Context, grantorUserID, llmModelID string) ([]LLMModelGrantInfo, error)
 	ListLLMGrantsForEndpoint(ctx context.Context, grantorUserID, endpointID string) ([]LLMModelGrantInfo, error)
 	ListLLMGranteeUserIDsForModel(ctx context.Context, modelRowID string) ([]string, error)

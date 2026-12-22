@@ -85,9 +85,10 @@ type AccountProfileUpdateRequest struct {
 // AdminUserSummary is returned by GET /api/admin/users.
 type AdminUserSummary struct {
 	User
-	PodCount        int `json:"pod_count"`
-	SessionCount    int `json:"session_count"`
-	CredentialCount int `json:"credential_count"`
+	PodCount              int `json:"pod_count"`
+	SessionCount          int `json:"session_count"`
+	CredentialCount       int `json:"credential_count"`
+	SharedLLMGranteeCount int `json:"shared_llm_grantee_count"`
 }
 
 // AdminUpdateUserRequest is sent to PUT /api/admin/users/{id}.

@@ -161,6 +161,23 @@ type LLMModelGrantInfo struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
+// AdminGrantorGrantInfo describes a grant created by a user (active or dormant
+// when the grantor was demoted/disabled or the model/endpoint was disabled),
+// returned to administrators so grants are never orphaned. It intentionally
+// omits endpoint URLs, headers, and API key metadata.
+type AdminGrantorGrantInfo struct {
+	ID                 string    `json:"id"`
+	LLMModelID         string    `json:"llm_model_id"`
+	ModelDisplayName   string    `json:"model_display_name"`
+	WireModelID        string    `json:"wire_model_id"`
+	GranteeUserID      string    `json:"grantee_user_id"`
+	GranteeUsername    string    `json:"grantee_username"`
+	GranteeDisplayName string    `json:"grantee_display_name"`
+	GranteeDisabled    bool      `json:"grantee_disabled"`
+	Dormant            bool      `json:"dormant"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
 // AccessibleLLMModel pairs an LLMModel with its parent LLMEndpoint and
 // ownership/sharing metadata for the single "models this user may use" seam.
 type AccessibleLLMModel struct {
@@ -201,6 +218,8 @@ type LLMBotReference struct {
 type LLMTarget struct {
 	EndpointID             string            `json:"-"`
 	EndpointName           string            `json:"-"`
+	OwnerUserID            string            `json:"-"`
+	CallerUserID           string            `json:"-"`
 	APIType                string            `json:"-"`
 	BaseURL                string            `json:"-"`
 	APIKey                 string            `json:"-"`

@@ -238,6 +238,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/admin/users/{id}", s.withAdmin(s.handleAdminUpdateUser))
 	authed.HandleFunc("DELETE /api/admin/users/{id}/sessions", s.withAdmin(s.handleAdminRevokeUserSessions))
 	authed.HandleFunc("POST /api/admin/users/{id}/recovery-link", s.withAdmin(s.handleAdminCreateRecoveryLink))
+	authed.HandleFunc("GET /api/admin/users/{id}/llm-grants", s.withAdmin(s.handleAdminListUserLLMGrants))
+	authed.HandleFunc("DELETE /api/admin/users/{id}/llm-grants/{grantID}", s.withAdmin(s.handleAdminRevokeUserLLMGrant))
 	authed.HandleFunc("GET /api/admin/sandbox-images", s.withAdmin(s.handleAdminListSandboxImages))
 	authed.HandleFunc("PUT /api/admin/pods/{podID}/sandbox-image", s.withAdmin(s.handleAdminSetPodSandboxImage))
 	authed.HandleFunc("POST /api/admin/pods/{podID}/sandbox-image/approve", s.withAdmin(s.handleAdminApprovePodSandboxImage))

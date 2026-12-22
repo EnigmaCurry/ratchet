@@ -274,11 +274,13 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 		podCount, _ := s.deps.Store.CountPodsByOwner(r.Context(), u.ID)
 		sessions, _ := s.deps.Store.ListAuthSessions(r.Context(), u.ID)
 		creds, _ := s.deps.Store.ListLoginCredentialsForUser(r.Context(), u.ID)
+		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForGrantor(r.Context(), u.ID)
 		out = append(out, model.AdminUserSummary{
-			User:            u,
-			PodCount:        podCount,
-			SessionCount:    len(sessions),
-			CredentialCount: len(creds),
+			User:                  u,
+			PodCount:              podCount,
+			SessionCount:          len(sessions),
+			CredentialCount:       len(creds),
+			SharedLLMGranteeCount: len(grantees),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
@@ -393,11 +395,12 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if req.Disabled != nil {
-		// Disabling/re-enabling a grantor affects the user and their live grantees.
+	if req.Disabled != nil || req.Role != nil {
+		// Disabling/re-enabling or demoting/promoting a grantor affects both
+		// the user and every grantee holding a grant on their models.
 		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForGrantor(r.Context(), updated.ID)
 		s.publishAccountLLMUpdated(append([]string{updated.ID}, grantees...)...)
-	} else if req.AllowPrivateLLMEndpoints != nil || req.Role != nil {
+	} else if req.AllowPrivateLLMEndpoints != nil {
 		s.publishAccountLLMUpdated(updated.ID)
 	}
 	if updated.Disabled {

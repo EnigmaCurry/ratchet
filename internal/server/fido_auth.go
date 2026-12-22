@@ -29,6 +29,7 @@ type fidoChallenge struct {
 	id               string
 	purpose          string // "bootstrap-register" | "login" | "keys-register"
 	tokenPurpose     string // "bootstrap" | "invite" | "enroll"
+	tokenHash        string // SHA-256 hash of the token that began this ceremony
 	user             string // immutable user ID (or target user ID for enroll)
 	username         string // chosen/suggested username for bootstrap/invite
 	role             string // "admin" | "user"
@@ -162,7 +163,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 // without consuming it so /login can render the appropriate onboarding view.
 func (s *Server) handleAuthInviteInspect(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.authRateLimit.allowed(ip) {
+	if !s.authRateLimit.allowAndRecord(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}
@@ -243,7 +244,7 @@ type authBootstrapBeginRequest struct {
 
 func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.authRateLimit.allowed(ip) {
+	if !s.authRateLimit.allowAndRecord(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}
@@ -373,6 +374,7 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		id:               chalID,
 		purpose:          "bootstrap-register",
 		tokenPurpose:     tok.Purpose,
+		tokenHash:        tok.TokenHash,
 		user:             targetUserID,
 		username:         username,
 		role:             role,
@@ -411,7 +413,7 @@ type authBootstrapFinishRequest struct {
 
 func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.authRateLimit.allowed(ip) {
+	if !s.authRateLimit.allowAndRecord(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}
@@ -468,8 +470,14 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// Strictly single-use: consume the token before persisting anything.
+	// Strictly single-use and bound to the exact token that began the ceremony:
+	// verify tokenHash before consuming so a swapped token cannot burn another
+	// pending invite/bootstrap token.
 	tokHash := auth.HashToken(req.Token)
+	if ch.tokenHash != "" && ch.tokenHash != tokHash {
+		writeError(w, http.StatusUnauthorized, "token does not match this registration")
+		return
+	}
 	consumedTok, err := s.deps.Store.ConsumeBootstrapToken(r.Context(), tokHash, time.Now().UTC())
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid or already-used invite or bootstrap token")
@@ -692,7 +700,7 @@ type authLoginBeginRequest struct {
 
 func (s *Server) handleAuthLoginBegin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.authRateLimit.allowed(ip) {
+	if !s.authRateLimit.allowAndRecord(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}
@@ -750,7 +758,7 @@ type authLoginFinishRequest struct {
 
 func (s *Server) handleAuthLoginFinish(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.authRateLimit.allowed(ip) {
+	if !s.authRateLimit.allowAndRecord(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}

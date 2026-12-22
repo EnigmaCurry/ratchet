@@ -1748,11 +1748,23 @@ func (s *fakeStore) GrantLLMModelToAllActiveUsers(ctx context.Context, grantorUs
 	return nil, nil
 }
 
+func (s *fakeStore) ApplyInviteLLMGrantIfLive(ctx context.Context, granteeUserID, grantorUserID, llmModelID, purpose string) (bool, error) {
+	return false, nil
+}
+
 func (s *fakeStore) RevokeLLMModelGrant(ctx context.Context, grantorUserID, llmModelID, granteeUserID string) error {
 	return nil
 }
 
+func (s *fakeStore) RevokeLLMGrantByID(ctx context.Context, grantorUserID, grantID string) (string, error) {
+	return "", nil
+}
+
 func (s *fakeStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]model.UserLLMGrant, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListLLMGrantsByGrantor(ctx context.Context, grantorUserID string) ([]model.AdminGrantorGrantInfo, error) {
 	return nil, nil
 }
 

@@ -808,7 +808,19 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 		affected = []string{target.ID}
 	}
 	if *setDefault {
-		for _, uid := range affected {
+		defaultTargets := affected
+		if *allUsers {
+			if users, uerr := st.ListUsers(ctx); uerr == nil {
+				defaultTargets = make([]string, 0, len(users))
+				for _, cand := range users {
+					if cand.ID == owner.ID || cand.Disabled {
+						continue
+					}
+					defaultTargets = append(defaultTargets, cand.ID)
+				}
+			}
+		}
+		for _, uid := range defaultTargets {
 			us, _ := st.GetUserSettings(ctx, uid)
 			hasUsable := false
 			if us != nil && strings.TrimSpace(us.DefaultLLMModelID) != "" {
@@ -863,10 +875,6 @@ func runLLMRevoke(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
 		return 1
 	}
-	if owner.Disabled || !owner.IsAdmin() {
-		fmt.Fprintf(errOut, "ratchet llm revoke: only active administrators can revoke LLM grants\n")
-		return 1
-	}
 	m, _, err := resolveOwnedModelByRef(ctx, st, owner.ID, *modelRef)
 	if err != nil {
 		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
@@ -908,10 +916,7 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "ratchet llm grants: %v\n", err)
 		return 1
 	}
-	if owner.Disabled || !owner.IsAdmin() {
-		fmt.Fprintf(errOut, "ratchet llm grants: only active administrators can inspect model grants\n")
-		return 1
-	}
+	grantorActiveAdmin := owner.IsAdmin()
 	var models []model.LLMModel
 	if strings.TrimSpace(*modelRef) != "" {
 		m, _, err := resolveOwnedModelByRef(ctx, st, owner.ID, *modelRef)
@@ -931,6 +936,7 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 		ModelID     string                    `json:"model_id"`
 		ModelName   string                    `json:"model_name"`
 		WireModelID string                    `json:"wire_model_id"`
+		Dormant     bool                      `json:"dormant"`
 		Grants      []model.LLMModelGrantInfo `json:"grants"`
 	}
 	entries := make([]modelGrantsEntry, 0, len(models))
@@ -940,17 +946,26 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "ratchet llm grants: %v\n", gerr)
 			return 1
 		}
+		epEnabled := true
+		if ep, eerr := st.GetLLMEndpointForOwner(ctx, owner.ID, m.EndpointID); eerr != nil || !ep.Enabled {
+			epEnabled = false
+		}
 		entries = append(entries, modelGrantsEntry{
 			ModelID:     m.ID,
 			ModelName:   m.DisplayName,
 			WireModelID: m.ModelID,
+			Dormant:     !grantorActiveAdmin || !m.Enabled || !epEnabled,
 			Grants:      g,
 		})
 	}
 	if *asJSON {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"owner": owner.Username, "models": entries})
+		_ = enc.Encode(map[string]any{
+			"owner":                owner.Username,
+			"grantor_active_admin": grantorActiveAdmin,
+			"models":               entries,
+		})
 		return 0
 	}
 	total := 0
@@ -958,7 +973,11 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 		if len(e.Grants) == 0 && strings.TrimSpace(*modelRef) == "" {
 			continue
 		}
-		fmt.Fprintf(out, "Model: %s (%s)\n", e.ModelName, e.ModelID)
+		dormantTag := ""
+		if e.Dormant {
+			dormantTag = " [dormant]"
+		}
+		fmt.Fprintf(out, "Model: %s (%s)%s\n", e.ModelName, e.ModelID, dormantTag)
 		if len(e.Grants) == 0 {
 			fmt.Fprintln(out, "  (no grants)")
 			continue
@@ -968,12 +987,14 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 			status := "active"
 			if g.GranteeDisabled {
 				status = "disabled"
+			} else if e.Dormant {
+				status = "dormant"
 			}
 			fmt.Fprintf(out, "  - @%s (%s, bots=%d)\n", g.GranteeUsername, status, g.BotCount)
 		}
 	}
 	if total == 0 && strings.TrimSpace(*modelRef) == "" {
-		fmt.Fprintln(out, "No active model grants.")
+		fmt.Fprintln(out, "No model grants.")
 	}
 	return 0
 }

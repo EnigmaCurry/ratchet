@@ -615,7 +615,8 @@ func (s *SQLiteStore) GrantLLMModel(ctx context.Context, granteeUserID, grantorU
 
 // GrantLLMModelToAllActiveUsers grants llmModelID (owned by grantorUserID) to
 // every active non-disabled user other than grantorUserID. Returns the user IDs
-// of all active grantees who now hold the grant (excluding grantor).
+// of newly granted active users (excluding grantor and users who already held
+// the grant).
 func (s *SQLiteStore) GrantLLMModelToAllActiveUsers(ctx context.Context, grantorUserID, llmModelID string) ([]string, error) {
 	grantorUserID = strings.TrimSpace(grantorUserID)
 	llmModelID = strings.TrimSpace(llmModelID)
@@ -699,6 +700,183 @@ func (s *SQLiteStore) RevokeLLMModelGrant(ctx context.Context, grantorUserID, ll
 		return err
 	}
 	return tx.Commit()
+}
+
+// ApplyInviteLLMGrantIfLive atomically verifies within a single transaction
+// that grantorUserID is an active admin owning an enabled llmModelID on an
+// enabled endpoint, inserts the user_llm_grants row for granteeUserID, and sets
+// granteeUserID's default chat or vision model (purpose = "chat" | "vision").
+// Returns (false, nil) without writing anything if the predicate does not hold.
+func (s *SQLiteStore) ApplyInviteLLMGrantIfLive(ctx context.Context, granteeUserID, grantorUserID, llmModelID, purpose string) (bool, error) {
+	granteeUserID = strings.TrimSpace(granteeUserID)
+	grantorUserID = strings.TrimSpace(grantorUserID)
+	llmModelID = strings.TrimSpace(llmModelID)
+	if granteeUserID == "" || grantorUserID == "" || llmModelID == "" || granteeUserID == grantorUserID {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var liveModelID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT m.id
+		   FROM llm_models m
+		   JOIN llm_endpoints e ON e.id = m.endpoint_id
+		   JOIN users u ON u.id = m.owner_user_id
+		  WHERE m.id = ?
+		    AND m.owner_user_id = ?
+		    AND m.enabled = 1
+		    AND e.owner_user_id = ?
+		    AND e.enabled = 1
+		    AND u.disabled = 0
+		    AND LOWER(TRIM(u.role)) = 'admin'`,
+		llmModelID, grantorUserID, grantorUserID,
+	).Scan(&liveModelID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	nowNs := toNanos(nowUTC())
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO user_llm_grants (id, grantee_user_id, grantor_user_id, llm_model_id, created_at) VALUES (?,?,?,?,?)`,
+		newUUID(), granteeUserID, grantorUserID, liveModelID, nowNs,
+	); err != nil {
+		return false, err
+	}
+	switch purpose {
+	case "vision":
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_settings (user, default_vision_llm_model_id, updated_at)
+			 VALUES (?, ?, ?)
+			 ON CONFLICT(user) DO UPDATE SET
+			   default_vision_llm_model_id = excluded.default_vision_llm_model_id,
+			   updated_at = excluded.updated_at`,
+			granteeUserID, liveModelID, nowNs,
+		); err != nil {
+			return false, err
+		}
+	default:
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_settings (user, default_llm_model_id, updated_at)
+			 VALUES (?, ?, ?)
+			 ON CONFLICT(user) DO UPDATE SET
+			   default_llm_model_id = excluded.default_llm_model_id,
+			   updated_at = excluded.updated_at`,
+			granteeUserID, liveModelID, nowNs,
+		); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RevokeLLMGrantByID removes a grant row by its primary key (scoped to
+// grantorUserID) and clears the grantee's Account Default / Default Vision
+// settings if they referenced that model. Returns the affected grantee user ID.
+func (s *SQLiteStore) RevokeLLMGrantByID(ctx context.Context, grantorUserID, grantID string) (string, error) {
+	grantorUserID = strings.TrimSpace(grantorUserID)
+	grantID = strings.TrimSpace(grantID)
+	if grantorUserID == "" || grantID == "" {
+		return "", ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var granteeUserID, llmModelID string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT grantee_user_id, llm_model_id FROM user_llm_grants WHERE id = ? AND grantor_user_id = ?`,
+		grantID, grantorUserID,
+	).Scan(&granteeUserID, &llmModelID); err != nil {
+		if err == sql.ErrNoRows {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM user_llm_grants WHERE id = ? AND grantor_user_id = ?`,
+		grantID, grantorUserID,
+	)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_settings SET default_llm_model_id = '' WHERE user = ? AND default_llm_model_id = ?`,
+		granteeUserID, llmModelID,
+	); err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_settings SET default_vision_llm_model_id = '' WHERE user = ? AND default_vision_llm_model_id = ?`,
+		granteeUserID, llmModelID,
+	); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return granteeUserID, nil
+}
+
+// ListLLMGrantsByGrantor returns all grants (active or dormant) created by
+// grantorUserID so any administrator can inspect and revoke grants even after a
+// grantor is demoted or disabled.
+func (s *SQLiteStore) ListLLMGrantsByGrantor(ctx context.Context, grantorUserID string) ([]model.AdminGrantorGrantInfo, error) {
+	grantorUserID = strings.TrimSpace(grantorUserID)
+	grantor, err := s.GetUser(ctx, grantorUserID)
+	if err != nil {
+		return nil, err
+	}
+	grantorDormant := !grantor.IsAdmin()
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT g.id, g.llm_model_id, m.display_name, m.model_id,
+		        g.grantee_user_id, u.username, u.display_name, u.disabled,
+		        m.enabled, e.enabled, g.created_at
+		   FROM user_llm_grants g
+		   JOIN llm_models m ON m.id = g.llm_model_id
+		   JOIN llm_endpoints e ON e.id = m.endpoint_id
+		   JOIN users u ON u.id = g.grantee_user_id
+		  WHERE g.grantor_user_id = ? AND m.owner_user_id = g.grantor_user_id
+		  ORDER BY m.display_name ASC, u.username ASC, g.created_at ASC`,
+		grantorUserID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.AdminGrantorGrantInfo{}
+	for rows.Next() {
+		var item model.AdminGrantorGrantInfo
+		var disabledInt, mEnabled, eEnabled int
+		var createdAt int64
+		if err := rows.Scan(
+			&item.ID, &item.LLMModelID, &item.ModelDisplayName, &item.WireModelID,
+			&item.GranteeUserID, &item.GranteeUsername, &item.GranteeDisplayName, &disabledInt,
+			&mEnabled, &eEnabled, &createdAt,
+		); err != nil {
+			return nil, err
+		}
+		if item.ModelDisplayName == "" {
+			item.ModelDisplayName = item.WireModelID
+		}
+		item.GranteeDisabled = disabledInt != 0
+		item.Dormant = grantorDormant || mEnabled == 0 || eEnabled == 0
+		item.CreatedAt = fromNanos(createdAt)
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // ListLLMGrantsForModel returns all grants on llmModelID (owned by grantorUserID)
@@ -933,7 +1111,7 @@ func (s *SQLiteStore) ListAccessibleLLMModels(ctx context.Context, userID string
 		}
 		gu, ok := grantors[g.GrantorUserID]
 		if !ok {
-			if fetched, uerr := s.GetUser(ctx, g.GrantorUserID); uerr == nil && !fetched.Disabled {
+			if fetched, uerr := s.GetUser(ctx, g.GrantorUserID); uerr == nil && fetched.IsAdmin() {
 				uCopy := fetched
 				gu = &uCopy
 			}
@@ -999,7 +1177,7 @@ func (s *SQLiteStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRo
 		return nil, gerr
 	}
 	grantor, uerr := s.GetUser(ctx, grantorID)
-	if uerr != nil || grantor.Disabled {
+	if uerr != nil || !grantor.IsAdmin() {
 		return nil, ErrNotFound
 	}
 	gm, merr := s.GetLLMModel(ctx, modelRowID)

@@ -352,4 +352,39 @@ func TestLLMCLIGrantRevokeAndGrants(t *testing.T) {
 	if _, err := st.GetAccessibleLLMModel(ctx, carol.ID, m.ID); err != nil {
 		t.Fatalf("carol grant should remain active: %v", err)
 	}
+
+	// Demote admin -> operator CLI can still inspect (dormant) and revoke grants,
+	// while creating new grants remains blocked for non-admins.
+	admin.Role = model.UserRoleUser
+	if _, err := st.UpdateUserAdmin(ctx, admin); err != nil {
+		t.Fatalf("demote admin: %v", err)
+	}
+	_ = st.Close()
+
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"grant", "--user", "admin", "--model", m.ID, "--to", "bob"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatalf("expected demoted admin grant to fail, got 0: %s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"grants", "--user", "admin", "--json"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("grants on demoted admin failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), `"grantor_active_admin": false`) || !strings.Contains(out.String(), `"dormant": true`) || !strings.Contains(out.String(), `"grantee_username": "carol"`) {
+		t.Fatalf("demoted admin grants JSON missing dormant/carol fields: %s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"revoke", "--user", "admin", "--model", m.ID, "--from", "carol"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("revoke carol on demoted admin failed (%d): %s", code, errOut.String())
+	}
+
+	st, _ = store.Open(filepath.Join(dir, "ratchet.db"))
+	defer st.Close()
+	if gs, _ := st.ListLLMGrantsForGrantee(ctx, carol.ID); len(gs) != 0 {
+		t.Fatalf("expected carol grant deleted after CLI revoke on demoted admin, got %d", len(gs))
+	}
 }

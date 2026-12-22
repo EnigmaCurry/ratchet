@@ -164,7 +164,95 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 	if req.ReasoningEffort == "" && target.DefaultReasoningEffort != "" {
 		req.ReasoningEffort = target.DefaultReasoningEffort
 	}
-	return pool.CompleteStream(ctx, req, onDelta)
+	var preCheck func(context.Context) error
+	if r.store != nil && strings.TrimSpace(target.ModelRowID) != "" {
+		reqUID := req.UserID
+		preCheck = func(pctx context.Context) error {
+			return r.verifyTargetBeforeDispatch(pctx, target, reqUID)
+		}
+	}
+	return pool.completeStreamWithPreCheck(ctx, req, preCheck, onDelta)
+}
+
+// verifyTargetBeforeDispatch re-validates model/grant access when the endpoint
+// SFQ worker dequeues a job, immediately before any upstream HTTP request is
+// sent. This closes the window where a grant is revoked, a grantor is demoted
+// or disabled, or an owner deletes/disables a model/endpoint while a request is
+// waiting for a concurrency slot.
+func (r *Router) verifyTargetBeforeDispatch(ctx context.Context, target *model.LLMTarget, reqUserID string) error {
+	if r.store == nil || target == nil || strings.TrimSpace(target.ModelRowID) == "" {
+		return nil
+	}
+	modelID := strings.TrimSpace(target.ModelRowID)
+	if target.Granted {
+		callerID := strings.TrimSpace(target.CallerUserID)
+		if callerID == "" {
+			callerID = strings.TrimSpace(reqUserID)
+		}
+		if callerID == "" {
+			return &model.BotModelUnavailableError{
+				ModelRowID: modelID,
+				ModelLabel: target.DisplayName,
+				Reason:     "the shared model is no longer available",
+			}
+		}
+		caller, err := r.store.GetUser(ctx, callerID)
+		if err != nil || caller.Disabled {
+			return &model.BotModelUnavailableError{
+				ModelRowID: modelID,
+				ModelLabel: target.DisplayName,
+				Reason:     "the shared model is no longer available",
+			}
+		}
+		acc, err := r.store.GetAccessibleLLMModel(ctx, callerID, modelID)
+		if err != nil || acc == nil || !acc.Model.Enabled || !acc.Endpoint.Enabled || acc.Endpoint.BaseURL != target.BaseURL {
+			return &model.BotModelUnavailableError{
+				ModelRowID: modelID,
+				ModelLabel: target.DisplayName,
+				Reason:     "the shared model is no longer available",
+			}
+		}
+		return nil
+	}
+
+	ownerID := strings.TrimSpace(target.OwnerUserID)
+	if ownerID == "" {
+		ownerID = strings.TrimSpace(target.CallerUserID)
+	}
+	if ownerID == "" {
+		return nil
+	}
+	owner, err := r.store.GetUser(ctx, ownerID)
+	if err != nil || owner.Disabled {
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: target.DisplayName,
+			Reason:     "the model is no longer available",
+		}
+	}
+	m, err := r.store.GetLLMModelForOwner(ctx, ownerID, modelID)
+	if err != nil || !m.Enabled {
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: target.DisplayName,
+			Reason:     "the model was deleted or disabled",
+		}
+	}
+	ep, err := r.store.GetLLMEndpointForOwner(ctx, ownerID, m.EndpointID)
+	if err != nil || !ep.Enabled || ep.BaseURL != target.BaseURL {
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: target.DisplayName,
+			Reason:     "its endpoint was deleted, disabled, or changed",
+		}
+	}
+	allowPrivate := !owner.Disabled && (owner.IsAdmin() || owner.AllowPrivateLLMEndpoints)
+	if !allowPrivate && target.AllowPrivateURLs {
+		if _, err := ValidateEndpointURL(ctx, target.BaseURL, URLPolicy{AllowPrivate: false}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), error) {
@@ -324,7 +412,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 					IsAccountDefault: true,
 				}
 			}
-			return r.buildTarget(ctx, acc)
+			return r.buildTarget(ctx, acc, ownerUserID)
 		} else if strings.TrimSpace(bot.LLMModelID) != "" {
 			chosenID = strings.TrimSpace(bot.LLMModelID)
 			chosenPurpose = "chat"
@@ -373,7 +461,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 				Reason:     reason,
 			}
 		}
-		return r.buildTarget(ctx, acc)
+		return r.buildTarget(ctx, acc, ownerUserID)
 	}
 
 	// 3. Account default model (user_settings.default_llm_model_id).
@@ -421,7 +509,7 @@ func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.B
 			IsAccountDefault: true,
 		}
 	}
-	return r.buildTarget(ctx, acc)
+	return r.buildTarget(ctx, acc, ownerUserID)
 }
 
 func (r *Router) resolvePodOwner(ctx context.Context, pod model.Pod) string {
@@ -439,7 +527,7 @@ func (r *Router) resolvePodOwner(ctx context.Context, pod model.Pod) string {
 	return ""
 }
 
-func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel) (*model.LLMTarget, error) {
+func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel, callerUserID string) (*model.LLMTarget, error) {
 	ep := acc.Endpoint
 	m := acc.Model
 
@@ -483,7 +571,7 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 				}
 			}
 		} else {
-			if acc.Granted && owner.Disabled {
+			if acc.Granted && !owner.IsAdmin() {
 				return nil, &model.BotModelUnavailableError{
 					ModelRowID: m.ID,
 					ModelLabel: modelDisplayLabel(m),
@@ -506,6 +594,8 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel)
 	return &model.LLMTarget{
 		EndpointID:             ep.ID,
 		EndpointName:           ep.Name,
+		OwnerUserID:            ep.OwnerUserID,
+		CallerUserID:           strings.TrimSpace(callerUserID),
 		APIType:                ep.APIType,
 		BaseURL:                ep.BaseURL,
 		APIKey:                 apiKey,
