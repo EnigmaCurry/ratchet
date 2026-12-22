@@ -112,6 +112,11 @@ log() { printf '==> %s\n' "$*"; }
 # for simple tokens.
 quote_env_value() {
     local val="$1"
+    val="${val//$'\r'/}"
+    if [[ "$val" == *$'\n'* ]]; then
+        printf 'WARNING: stripping literal newline from environment value\n' >&2
+        val="${val//$'\n'/}"
+    fi
     if [[ "$val" =~ ^[A-Za-z0-9_./:@+=-]+$ ]]; then
         printf '%s' "$val"
     else
