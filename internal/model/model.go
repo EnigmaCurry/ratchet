@@ -1009,13 +1009,18 @@ type AuthSession struct {
 // recovery FIDO2 passkey for an existing user ("enroll"). TokenHash is the
 // SHA-256 hex of the raw token and is never serialized.
 type AuthBootstrapToken struct {
-	ID               string     `json:"id"`
-	TokenHash        string     `json:"-"`
-	User             string     `json:"user"`    // suggested username for bootstrap/invite, or target user ID for enroll
-	Purpose          string     `json:"purpose"` // "bootstrap" | "invite" | "enroll"
-	Role             string     `json:"role"`    // "admin" | "user" (for bootstrap/invite)
-	InvitedBy        string     `json:"invited_by,omitempty"`
-	MaxPods          int        `json:"max_pods,omitempty"`
+	ID                      string     `json:"id"`
+	TokenHash               string     `json:"-"`
+	User                    string     `json:"user"`    // suggested username for bootstrap/invite, or target user ID for enroll
+	Purpose                 string     `json:"purpose"` // "bootstrap" | "invite" | "enroll"
+	Role                    string     `json:"role"`    // "admin" | "user" (for bootstrap/invite)
+	InvitedBy               string     `json:"invited_by,omitempty"`
+	GrantedLLMModelID       string     `json:"granted_llm_model_id,omitempty"`
+	GrantedVisionLLMModelID string     `json:"granted_vision_llm_model_id,omitempty"`
+	// Transient display names populated for GET /api/admin/invites (never stored).
+	GrantedLLMModelName       string     `json:"granted_llm_model_name,omitempty"`
+	GrantedVisionLLMModelName string     `json:"granted_vision_llm_model_name,omitempty"`
+	MaxPods                   int        `json:"max_pods,omitempty"`
 	MaxRunningPods   int        `json:"max_running_pods,omitempty"`
 	MaxTotalCPUs     float64    `json:"max_total_cpus,omitempty"`
 	MaxTotalMemoryMB int64      `json:"max_total_memory_mb,omitempty"`
@@ -1627,7 +1632,11 @@ type Store interface {
 	UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error
 	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (UserLLMGrant, error)
+	GrantLLMModelToAllActiveUsers(ctx context.Context, grantorUserID, llmModelID string) ([]string, error)
+	RevokeLLMModelGrant(ctx context.Context, grantorUserID, llmModelID, granteeUserID string) error
 	ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]UserLLMGrant, error)
+	ListLLMGrantsForModel(ctx context.Context, grantorUserID, llmModelID string) ([]LLMModelGrantInfo, error)
+	ListLLMGrantsForEndpoint(ctx context.Context, grantorUserID, endpointID string) ([]LLMModelGrantInfo, error)
 	ListLLMGranteeUserIDsForModel(ctx context.Context, modelRowID string) ([]string, error)
 	ListLLMGranteeUserIDsForEndpoint(ctx context.Context, endpointID string) ([]string, error)
 	ListLLMGranteeUserIDsForGrantor(ctx context.Context, grantorUserID string) ([]string, error)

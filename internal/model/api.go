@@ -104,28 +104,34 @@ type AdminUpdateUserRequest struct {
 
 // AdminCreateInviteRequest is sent to POST /api/admin/invites.
 type AdminCreateInviteRequest struct {
-	Username         string  `json:"username,omitempty"`
-	Role             string  `json:"role,omitempty"` // "user" (default) | "admin"
-	TTLSeconds       int     `json:"ttl_seconds,omitempty"`
-	MaxPods          int     `json:"max_pods,omitempty"`
-	MaxRunningPods   int     `json:"max_running_pods,omitempty"`
-	MaxTotalCPUs     float64 `json:"max_total_cpus,omitempty"`
-	MaxTotalMemoryMB int64   `json:"max_total_memory_mb,omitempty"`
+	Username                string  `json:"username,omitempty"`
+	Role                    string  `json:"role,omitempty"` // "user" (default) | "admin"
+	TTLSeconds              int     `json:"ttl_seconds,omitempty"`
+	GrantedLLMModelID       string  `json:"granted_llm_model_id,omitempty"`
+	GrantedVisionLLMModelID string  `json:"granted_vision_llm_model_id,omitempty"`
+	MaxPods                 int     `json:"max_pods,omitempty"`
+	MaxRunningPods          int     `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs            float64 `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB        int64   `json:"max_total_memory_mb,omitempty"`
 }
 
 // AdminInviteResponse is returned by POST /api/admin/invites and POST /api/admin/users/{id}/recovery-link.
 type AdminInviteResponse struct {
-	ID               string    `json:"id"`
-	Purpose          string    `json:"purpose"`
-	Username         string    `json:"username,omitempty"`
-	Role             string    `json:"role,omitempty"`
-	Token            string    `json:"token"`
-	URL              string    `json:"url"`
-	ExpiresAt        time.Time `json:"expires_at"`
-	MaxPods          int       `json:"max_pods,omitempty"`
-	MaxRunningPods   int       `json:"max_running_pods,omitempty"`
-	MaxTotalCPUs     float64   `json:"max_total_cpus,omitempty"`
-	MaxTotalMemoryMB int64     `json:"max_total_memory_mb,omitempty"`
+	ID                        string    `json:"id"`
+	Purpose                   string    `json:"purpose"`
+	Username                  string    `json:"username,omitempty"`
+	Role                      string    `json:"role,omitempty"`
+	Token                     string    `json:"token"`
+	URL                       string    `json:"url"`
+	ExpiresAt                 time.Time `json:"expires_at"`
+	GrantedLLMModelID         string    `json:"granted_llm_model_id,omitempty"`
+	GrantedLLMModelName       string    `json:"granted_llm_model_name,omitempty"`
+	GrantedVisionLLMModelID   string    `json:"granted_vision_llm_model_id,omitempty"`
+	GrantedVisionLLMModelName string    `json:"granted_vision_llm_model_name,omitempty"`
+	MaxPods                   int       `json:"max_pods,omitempty"`
+	MaxRunningPods            int       `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs              float64   `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB          int64     `json:"max_total_memory_mb,omitempty"`
 }
 
 // AccountImageSettingsResponse is returned by GET/PUT /api/account/image-settings.

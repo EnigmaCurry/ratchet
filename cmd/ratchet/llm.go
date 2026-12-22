@@ -53,6 +53,12 @@ func executeLLM(args []string, in io.Reader, out, errOut io.Writer) int {
 		return runLLMSetDefault(args[1:], out, errOut)
 	case "test":
 		return runLLMTest(args[1:], out, errOut)
+	case "grant":
+		return runLLMGrant(args[1:], out, errOut)
+	case "revoke":
+		return runLLMRevoke(args[1:], out, errOut)
+	case "grants":
+		return runLLMGrants(args[1:], out, errOut)
 	default:
 		fmt.Fprintf(errOut, "ratchet llm: unknown subcommand %q\n", args[0])
 		printLLMUsage(errOut)
@@ -68,7 +74,10 @@ Commands:
   add-endpoint   Add an OpenAI-compatible LLM endpoint (key via --api-key-file or --api-key-stdin, never argv)
   add-model      Add a model under an endpoint (optionally --set-default)
   set-default    Set a user's default LLM model
-  test           Run completion + tool-calling (+ optional --vision) probe on a saved model`)
+  test           Run completion + tool-calling (+ optional --vision) probe on a saved model
+  grant          Share an admin-owned model with a user or --all-users
+  revoke         Revoke a user's grant on an admin-owned model
+  grants         List active grants on an admin's shared model(s)`)
 }
 
 func openLLMCLIStoreAndSealer(cfg config.Config) (*store.SQLiteStore, *secrets.Sealer, error) {
@@ -711,4 +720,260 @@ func resolveAccessibleModelByRef(ctx context.Context, st *store.SQLiteStore, use
 		return nil, fmt.Errorf("multiple models match %q; specify model row ID instead", ref)
 	}
 	return nil, fmt.Errorf("model %q not found or not accessible", ref)
+}
+
+func resolveCLIExistingUser(ctx context.Context, st *store.SQLiteStore, ref string) (model.User, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return model.User{}, fmt.Errorf("user reference must not be empty")
+	}
+	if u, err := st.GetUser(ctx, ref); err == nil {
+		return u, nil
+	}
+	if u, err := st.GetUserByUsername(ctx, ref); err == nil {
+		return u, nil
+	}
+	return model.User{}, fmt.Errorf("user %q not found", ref)
+}
+
+func runLLMGrant(args []string, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("llm grant", flag.ContinueOnError)
+	userRef := fs.String("user", "", "Owning admin username or user ID (defaults to first active admin)")
+	modelRef := fs.String("model", "", "Model row ID, model_id, or display name owned by the admin (required)")
+	toRef := fs.String("to", "", "Target grantee username or user ID")
+	allUsers := fs.Bool("all-users", false, "Grant to all active non-owner users")
+	setDefault := fs.Bool("set-default", false, "Set as grantee's Account Default if they currently have no usable default")
+	asJSON := fs.Bool("json", false, "Emit JSON output")
+	fs.SetOutput(errOut)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*modelRef) == "" || (!*allUsers && strings.TrimSpace(*toRef) == "") || (*allUsers && strings.TrimSpace(*toRef) != "") {
+		fmt.Fprintln(errOut, "usage: ratchet llm grant --model REF [--user ADMIN] (--to USER | --all-users) [--set-default] [--json]")
+		return 2
+	}
+	cfg := config.FromEnv()
+	st, _, err := openLLMCLIStoreAndSealer(cfg)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	owner, err := resolveLLMCLIUser(ctx, st, cfg, *userRef, false)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
+		return 1
+	}
+	if owner.Disabled || !owner.IsAdmin() {
+		fmt.Fprintf(errOut, "ratchet llm grant: only active administrators can share LLM models (%q is role=%s disabled=%v)\n", owner.Username, owner.Role, owner.Disabled)
+		return 1
+	}
+	m, ep, err := resolveOwnedModelByRef(ctx, st, owner.ID, *modelRef)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
+		return 1
+	}
+	if !m.Enabled || !ep.Enabled {
+		fmt.Fprintf(errOut, "ratchet llm grant: cannot share a disabled model or endpoint\n")
+		return 1
+	}
+
+	var affected []string
+	if *allUsers {
+		affected, err = st.GrantLLMModelToAllActiveUsers(ctx, owner.ID, m.ID)
+		if err != nil {
+			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
+			return 1
+		}
+	} else {
+		target, uerr := resolveCLIExistingUser(ctx, st, *toRef)
+		if uerr != nil {
+			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", uerr)
+			return 1
+		}
+		if target.ID == owner.ID {
+			fmt.Fprintf(errOut, "ratchet llm grant: %q already owns this model\n", target.Username)
+			return 1
+		}
+		if target.Disabled {
+			fmt.Fprintf(errOut, "ratchet llm grant: cannot share a model with disabled user %q\n", target.Username)
+			return 1
+		}
+		if _, err := st.GrantLLMModel(ctx, target.ID, owner.ID, m.ID); err != nil {
+			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
+			return 1
+		}
+		affected = []string{target.ID}
+	}
+	if *setDefault {
+		for _, uid := range affected {
+			us, _ := st.GetUserSettings(ctx, uid)
+			hasUsable := false
+			if us != nil && strings.TrimSpace(us.DefaultLLMModelID) != "" {
+				if acc, aerr := st.GetAccessibleLLMModel(ctx, uid, us.DefaultLLMModelID); aerr == nil && acc != nil && acc.Model.Enabled && acc.Endpoint.Enabled {
+					hasUsable = true
+				}
+			}
+			if !hasUsable {
+				_ = st.SetUserDefaultLLMModel(ctx, uid, m.ID)
+			}
+		}
+	}
+	grants, _ := st.ListLLMGrantsForModel(ctx, owner.ID, m.ID)
+	if *asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"model_id":      m.ID,
+			"granted_count": len(affected),
+			"grants":        grants,
+		})
+		return 0
+	}
+	fmt.Fprintf(out, "Granted %s (%s) to %d user(s); total grants: %d\n", m.DisplayName, m.ID, len(affected), len(grants))
+	return 0
+}
+
+func runLLMRevoke(args []string, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("llm revoke", flag.ContinueOnError)
+	userRef := fs.String("user", "", "Owning admin username or user ID (defaults to first active admin)")
+	modelRef := fs.String("model", "", "Model row ID, model_id, or display name owned by the admin (required)")
+	fromRef := fs.String("from", "", "Grantee username or user ID to revoke (required)")
+	fs.SetOutput(errOut)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*modelRef) == "" || strings.TrimSpace(*fromRef) == "" {
+		fmt.Fprintln(errOut, "usage: ratchet llm revoke --model REF --from USER [--user ADMIN]")
+		return 2
+	}
+	cfg := config.FromEnv()
+	st, _, err := openLLMCLIStoreAndSealer(cfg)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	owner, err := resolveLLMCLIUser(ctx, st, cfg, *userRef, false)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
+		return 1
+	}
+	if owner.Disabled || !owner.IsAdmin() {
+		fmt.Fprintf(errOut, "ratchet llm revoke: only active administrators can revoke LLM grants\n")
+		return 1
+	}
+	m, _, err := resolveOwnedModelByRef(ctx, st, owner.ID, *modelRef)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
+		return 1
+	}
+	target, err := resolveCLIExistingUser(ctx, st, *fromRef)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
+		return 1
+	}
+	if err := st.RevokeLLMModelGrant(ctx, owner.ID, m.ID, target.ID); err != nil {
+		fmt.Fprintf(errOut, "ratchet llm revoke: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(out, "Revoked %s (%s) from %s\n", m.DisplayName, m.ID, target.Username)
+	return 0
+}
+
+func runLLMGrants(args []string, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("llm grants", flag.ContinueOnError)
+	userRef := fs.String("user", "", "Owning admin username or user ID (defaults to first active admin)")
+	modelRef := fs.String("model", "", "Optional model row ID, model_id, or display name (defaults to all owned models)")
+	asJSON := fs.Bool("json", false, "Emit JSON output")
+	fs.SetOutput(errOut)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg := config.FromEnv()
+	st, _, err := openLLMCLIStoreAndSealer(cfg)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm grants: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	owner, err := resolveLLMCLIUser(ctx, st, cfg, *userRef, false)
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm grants: %v\n", err)
+		return 1
+	}
+	if owner.Disabled || !owner.IsAdmin() {
+		fmt.Fprintf(errOut, "ratchet llm grants: only active administrators can inspect model grants\n")
+		return 1
+	}
+	var models []model.LLMModel
+	if strings.TrimSpace(*modelRef) != "" {
+		m, _, err := resolveOwnedModelByRef(ctx, st, owner.ID, *modelRef)
+		if err != nil {
+			fmt.Fprintf(errOut, "ratchet llm grants: %v\n", err)
+			return 1
+		}
+		models = []model.LLMModel{m}
+	} else {
+		models, err = st.ListLLMModelsByOwner(ctx, owner.ID)
+		if err != nil {
+			fmt.Fprintf(errOut, "ratchet llm grants: %v\n", err)
+			return 1
+		}
+	}
+	type modelGrantsEntry struct {
+		ModelID     string                    `json:"model_id"`
+		ModelName   string                    `json:"model_name"`
+		WireModelID string                    `json:"wire_model_id"`
+		Grants      []model.LLMModelGrantInfo `json:"grants"`
+	}
+	entries := make([]modelGrantsEntry, 0, len(models))
+	for _, m := range models {
+		g, gerr := st.ListLLMGrantsForModel(ctx, owner.ID, m.ID)
+		if gerr != nil {
+			fmt.Fprintf(errOut, "ratchet llm grants: %v\n", gerr)
+			return 1
+		}
+		entries = append(entries, modelGrantsEntry{
+			ModelID:     m.ID,
+			ModelName:   m.DisplayName,
+			WireModelID: m.ModelID,
+			Grants:      g,
+		})
+	}
+	if *asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"owner": owner.Username, "models": entries})
+		return 0
+	}
+	total := 0
+	for _, e := range entries {
+		if len(e.Grants) == 0 && strings.TrimSpace(*modelRef) == "" {
+			continue
+		}
+		fmt.Fprintf(out, "Model: %s (%s)\n", e.ModelName, e.ModelID)
+		if len(e.Grants) == 0 {
+			fmt.Fprintln(out, "  (no grants)")
+			continue
+		}
+		for _, g := range e.Grants {
+			total++
+			status := "active"
+			if g.GranteeDisabled {
+				status = "disabled"
+			}
+			fmt.Fprintf(out, "  - @%s (%s, bots=%d)\n", g.GranteeUsername, status, g.BotCount)
+		}
+	}
+	if total == 0 && strings.TrimSpace(*modelRef) == "" {
+		fmt.Fprintln(out, "No active model grants.")
+	}
+	return 0
 }

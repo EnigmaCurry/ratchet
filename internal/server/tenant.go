@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -459,6 +460,50 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	if ttl > 30*24*time.Hour {
 		ttl = 30 * 24 * time.Hour
 	}
+
+	validateOwnedGrantableModel := func(rawID, label string) (string, string, bool) {
+		mid := strings.TrimSpace(rawID)
+		if mid == "" {
+			return "", "", true
+		}
+		m, err := s.deps.Store.GetLLMModelForOwner(r.Context(), admin.ID, mid)
+		if err != nil {
+			if errors.Is(err, model.ErrNotFound) {
+				writeError(w, http.StatusNotFound, fmt.Sprintf("%s not found in your account", label))
+				return "", "", false
+			}
+			s.writeStoreError(w, err)
+			return "", "", false
+		}
+		ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), admin.ID, m.EndpointID)
+		if err != nil {
+			if errors.Is(err, model.ErrNotFound) {
+				writeError(w, http.StatusNotFound, fmt.Sprintf("%s endpoint not found", label))
+				return "", "", false
+			}
+			s.writeStoreError(w, err)
+			return "", "", false
+		}
+		if !m.Enabled || !ep.Enabled {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot attach a disabled %s or endpoint to an invite", label))
+			return "", "", false
+		}
+		name := m.DisplayName
+		if name == "" {
+			name = m.ModelID
+		}
+		return m.ID, name, true
+	}
+
+	grantedModelID, grantedModelName, ok := validateOwnedGrantableModel(req.GrantedLLMModelID, "default model")
+	if !ok {
+		return
+	}
+	grantedVisionID, grantedVisionName, ok := validateOwnedGrantableModel(req.GrantedVisionLLMModelID, "vision model")
+	if !ok {
+		return
+	}
+
 	raw, hash, err := auth.GenerateToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -466,17 +511,19 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	}
 	now := time.Now().UTC()
 	saved, err := s.deps.Store.CreateBootstrapToken(r.Context(), model.AuthBootstrapToken{
-		TokenHash:        hash,
-		User:             strings.ToLower(strings.TrimSpace(req.Username)),
-		Purpose:          "invite",
-		Role:             role,
-		InvitedBy:        admin.ID,
-		MaxPods:          req.MaxPods,
-		MaxRunningPods:   req.MaxRunningPods,
-		MaxTotalCPUs:     req.MaxTotalCPUs,
-		MaxTotalMemoryMB: req.MaxTotalMemoryMB,
-		CreatedAt:        now,
-		ExpiresAt:        now.Add(ttl),
+		TokenHash:               hash,
+		User:                    strings.ToLower(strings.TrimSpace(req.Username)),
+		Purpose:                 "invite",
+		Role:                    role,
+		InvitedBy:               admin.ID,
+		GrantedLLMModelID:       grantedModelID,
+		GrantedVisionLLMModelID: grantedVisionID,
+		MaxPods:                 req.MaxPods,
+		MaxRunningPods:          req.MaxRunningPods,
+		MaxTotalCPUs:            req.MaxTotalCPUs,
+		MaxTotalMemoryMB:        req.MaxTotalMemoryMB,
+		CreatedAt:               now,
+		ExpiresAt:               now.Add(ttl),
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -484,17 +531,21 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	}
 	inviteURL := strings.TrimRight(s.expectedOrigin(r), "/") + "/login#invite=" + raw
 	writeJSON(w, http.StatusCreated, model.AdminInviteResponse{
-		ID:               saved.ID,
-		Purpose:          saved.Purpose,
-		Username:         saved.User,
-		Role:             saved.Role,
-		Token:            raw,
-		URL:              inviteURL,
-		ExpiresAt:        saved.ExpiresAt,
-		MaxPods:          saved.MaxPods,
-		MaxRunningPods:   saved.MaxRunningPods,
-		MaxTotalCPUs:     saved.MaxTotalCPUs,
-		MaxTotalMemoryMB: saved.MaxTotalMemoryMB,
+		ID:                        saved.ID,
+		Purpose:                   saved.Purpose,
+		Username:                  saved.User,
+		Role:                      saved.Role,
+		Token:                     raw,
+		URL:                       inviteURL,
+		ExpiresAt:                 saved.ExpiresAt,
+		GrantedLLMModelID:         saved.GrantedLLMModelID,
+		GrantedLLMModelName:       grantedModelName,
+		GrantedVisionLLMModelID:   saved.GrantedVisionLLMModelID,
+		GrantedVisionLLMModelName: grantedVisionName,
+		MaxPods:                   saved.MaxPods,
+		MaxRunningPods:            saved.MaxRunningPods,
+		MaxTotalCPUs:              saved.MaxTotalCPUs,
+		MaxTotalMemoryMB:          saved.MaxTotalMemoryMB,
 	})
 }
 
@@ -558,6 +609,12 @@ func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) 
 	invites := make([]model.AuthBootstrapToken, 0, len(tokens))
 	for _, t := range tokens {
 		if t.Purpose != "bootstrap" {
+			if t.GrantedLLMModelID != "" {
+				t.GrantedLLMModelName = s.inviteModelDisplayName(r.Context(), t.InvitedBy, t.GrantedLLMModelID)
+			}
+			if t.GrantedVisionLLMModelID != "" {
+				t.GrantedVisionLLMModelName = s.inviteModelDisplayName(r.Context(), t.InvitedBy, t.GrantedVisionLLMModelID)
+			}
 			invites = append(invites, t)
 		}
 	}

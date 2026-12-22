@@ -131,12 +131,14 @@ type LLMModel struct {
 }
 
 // GrantedLLMModelView is the minimal read-only projection of a model shared
-// with a grantee via user_llm_grants. It intentionally omits grantor identity,
-// endpoint_id, base URL, API key metadata, and probe/test diagnostics.
+// with a grantee via user_llm_grants. It intentionally omits owner_user_id,
+// endpoint_id, base URL, API key metadata, and probe/test diagnostics, exposing
+// only display metadata and the sharing admin's display/username label.
 type GrantedLLMModelView struct {
 	ID                     string `json:"id"`
 	ModelID                string `json:"model_id"`
 	DisplayName            string `json:"display_name"`
+	SharedBy               string `json:"shared_by,omitempty"`
 	ContextWindow          int    `json:"context_window"`
 	MaxTokens              int    `json:"max_tokens"`
 	SupportsTools          bool   `json:"supports_tools"`
@@ -145,13 +147,29 @@ type GrantedLLMModelView struct {
 	Enabled                bool   `json:"enabled"`
 }
 
+// LLMModelGrantInfo is returned to a model's owning admin when listing who
+// holds grants on that model (including a lightweight count of bots under each
+// grantee currently referencing or defaulting to the shared model).
+type LLMModelGrantInfo struct {
+	ID                 string    `json:"id"`
+	LLMModelID         string    `json:"llm_model_id"`
+	GranteeUserID      string    `json:"grantee_user_id"`
+	GranteeUsername    string    `json:"grantee_username"`
+	GranteeDisplayName string    `json:"grantee_display_name"`
+	GranteeDisabled    bool      `json:"grantee_disabled"`
+	BotCount           int       `json:"bot_count"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
 // AccessibleLLMModel pairs an LLMModel with its parent LLMEndpoint and
 // ownership/sharing metadata for the single "models this user may use" seam.
 type AccessibleLLMModel struct {
-	Model         LLMModel
-	Endpoint      LLMEndpoint
-	Granted       bool
-	GrantorUserID string
+	Model              LLMModel
+	Endpoint           LLMEndpoint
+	Granted            bool
+	GrantorUserID      string
+	GrantorUsername    string
+	GrantorDisplayName string
 }
 
 // UserLLMGrant records an admin granting a user access to one of the admin's

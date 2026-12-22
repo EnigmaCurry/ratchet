@@ -245,6 +245,8 @@ func (s *SQLiteStore) migrate() error {
 		{"pods.sandbox_image_set_by", `ALTER TABLE pods ADD COLUMN sandbox_image_set_by TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.role", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.invited_by", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
+		{"auth_bootstrap_tokens.granted_llm_model_id", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN granted_llm_model_id TEXT NOT NULL DEFAULT ''`},
+		{"auth_bootstrap_tokens.granted_vision_llm_model_id", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN granted_vision_llm_model_id TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.max_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_pods INTEGER NOT NULL DEFAULT 0`},
 		{"auth_bootstrap_tokens.max_running_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_running_pods INTEGER NOT NULL DEFAULT 0`},
 		{"auth_bootstrap_tokens.max_total_cpus", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_total_cpus REAL NOT NULL DEFAULT 0`},

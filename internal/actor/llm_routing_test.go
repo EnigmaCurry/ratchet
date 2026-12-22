@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -483,5 +484,113 @@ func TestActorTruncationRetryRespectsModelMaxTokensAndCeiling(t *testing.T) {
 	}
 	if r := boostMaxTokensForTarget(4096, &model.LLMTarget{MaxTokens: 4096}); r != 16384 {
 		t.Fatalf("boostMaxTokensForTarget uncapped 4096 = %d, want 16384", r)
+	}
+}
+
+// TestStage3MidTurnGrantRevocationStopsNextIteration verifies that revoking a
+// grantee's model grant during tool execution immediately fails closed on the
+// very next LLM iteration with zero additional provider calls and zero grantor
+// endpoint leaks.
+func TestStage3MidTurnGrantRevocationStopsNextIteration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sealer := secrets.NewFileSealer(filepath.Join(dir, "auth", "secrets.key"))
+
+	admin, _ := st.CreateUser(ctx, model.User{ID: "adm-mt", Username: "adm-mt", Role: model.UserRoleAdmin})
+	bob, _ := st.CreateUser(ctx, model.User{ID: "bob-mt", Username: "bob-mt", Role: model.UserRoleUser})
+
+	var calls atomic.Int32
+	revoked := make(chan struct{})
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"SHOULD NOT RUN\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer provider.Close()
+
+	ep, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{
+		OwnerUserID: admin.ID, Name: "Admin-Secret-LAN-EP", BaseURL: provider.URL + "/v1", Enabled: true,
+	})
+	m, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "qwen-shared", DisplayName: "Qwen Shared", Enabled: true,
+	})
+	_, _ = st.GrantLLMModel(ctx, bob.ID, admin.ID, m.ID)
+	_ = st.SetUserDefaultLLMModel(ctx, bob.ID, m.ID)
+
+	bobPod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: bob.ID, CreatedBy: bob.ID, Slug: "bob-mt-pod"})
+	bobBot, _ := st.CreateBot(ctx, model.Bot{PodID: bobPod.ID, Name: "worker"})
+
+	sb := newFakeSandbox()
+	sb.onBash = func(req model.BashRequest) (model.BashResult, error) {
+		// Revoke Bob's grant mid-turn right while tool #1 executes!
+		if err := st.RevokeLLMModelGrant(context.Background(), admin.ID, m.ID, bob.ID); err != nil {
+			t.Errorf("RevokeLLMModelGrant: %v", err)
+		}
+		select {
+		case <-revoked:
+		default:
+			close(revoked)
+		}
+		return model.BashResult{Output: "hi\n", ExitCode: 0}, nil
+	}
+
+	cfg := config.Config{DataDir: dir, DefaultContextTokens: 131072, CompactHighPct: 80, CompactLowPct: 50}
+	router := llm.NewRouter(st, sealer, cfg)
+	defer router.Close()
+
+	hub := NewEventHub()
+	logs := NewLogBuffer(50, hub)
+	eng := NewEngine(Deps{
+		Cfg:       cfg,
+		Store:     st,
+		Sandbox:   sb,
+		LLM:       router,
+		Compactor: compaction.NewCompactor(st, router, 80, 50, 131072),
+		Hub:       hub,
+		Logs:      logs,
+	})
+	runCtx, cancel := context.WithCancel(context.Background())
+	if err := eng.Start(runCtx); err != nil {
+		t.Fatalf("eng.Start: %v", err)
+	}
+	defer cancel()
+
+	if _, err := eng.SendUserMessage(ctx, bobBot.ID, bob.ID, "run echo hi"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	var notice *model.Message
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ := st.ListMessages(ctx, bobBot.ID, 0, 50)
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].EventType == model.EventErrorNotice && strings.Contains(msgs[i].Content, "<llm_model_unavailable") {
+				cp := msgs[i]
+				notice = &cp
+				break
+			}
+		}
+		if notice != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if notice == nil {
+		t.Fatalf("expected <llm_model_unavailable> notice after mid-turn revocation")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 LLM call (iteration 2 blocked after revoke), got %d", calls.Load())
+	}
+	if strings.Contains(notice.Content, provider.URL) || strings.Contains(notice.Content, "Admin-Secret-LAN-EP") {
+		t.Fatalf("mid-turn revocation notice leaked grantor details: %q", notice.Content)
 	}
 }

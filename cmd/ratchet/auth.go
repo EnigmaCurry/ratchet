@@ -165,6 +165,9 @@ func runAuthInvite(args []string) int {
 	username := fs.String("username", "", "Optional suggested username for the invited user")
 	role := fs.String("role", "user", "Role for the invited user: user or admin")
 	ttl := fs.Duration("ttl", 24*time.Hour, "Invite lifetime (e.g. 24h, 72h)")
+	grantorRef := fs.String("grantor", "", "Admin username or user ID granting --default-model/--vision-model (defaults to first active admin)")
+	defaultModelRef := fs.String("default-model", "", "Optional admin-owned LLM model (ID, model_id, or display name) granted as invitee's default")
+	visionModelRef := fs.String("vision-model", "", "Optional admin-owned LLM model granted as invitee's default vision model")
 	maxPods := fs.Int("max-pods", 0, "Max Pods for the invited user (0 = global default / unlimited)")
 	maxRunningPods := fs.Int("max-running-pods", 0, "Max concurrently running Pods (0 = global default / unlimited)")
 	maxCPUs := fs.Float64("max-cpus", 0, "Max total CPUs across running Pods (0 = global default / unlimited)")
@@ -174,7 +177,7 @@ func runAuthInvite(args []string) int {
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: ratchet auth invite [--username NAME] [--role user|admin] [--ttl 24h] [--max-pods N] [--max-running-pods N] [--max-cpus F] [--max-memory-mb N]")
+		fmt.Fprintln(os.Stderr, "usage: ratchet auth invite [--username NAME] [--role user|admin] [--ttl 24h] [--default-model REF] [--vision-model REF] [--grantor ADMIN] [--max-pods N] [--max-running-pods N] [--max-cpus F] [--max-memory-mb N]")
 		return 2
 	}
 
@@ -197,6 +200,48 @@ func runAuthInvite(args []string) int {
 	}
 	defer st.Close()
 
+	invitedBy := "cli"
+	var grantedModelID, grantedModelName string
+	var grantedVisionID, grantedVisionName string
+	if strings.TrimSpace(*defaultModelRef) != "" || strings.TrimSpace(*visionModelRef) != "" {
+		grantor, gerr := resolveLLMCLIUser(ctx, st, cfg, *grantorRef, false)
+		if gerr != nil {
+			fmt.Fprintf(os.Stderr, "ratchet auth invite: resolve grantor admin: %v\n", gerr)
+			return 1
+		}
+		if grantor.Disabled || !grantor.IsAdmin() {
+			fmt.Fprintf(os.Stderr, "ratchet auth invite: grantor %q must be an active administrator\n", grantor.Username)
+			return 1
+		}
+		invitedBy = grantor.ID
+		if strings.TrimSpace(*defaultModelRef) != "" {
+			m, ep, merr := resolveOwnedModelByRef(ctx, st, grantor.ID, *defaultModelRef)
+			if merr != nil {
+				fmt.Fprintf(os.Stderr, "ratchet auth invite: --default-model: %v\n", merr)
+				return 1
+			}
+			if !m.Enabled || !ep.Enabled {
+				fmt.Fprintf(os.Stderr, "ratchet auth invite: --default-model %q (or its endpoint) is disabled\n", m.DisplayName)
+				return 1
+			}
+			grantedModelID = m.ID
+			grantedModelName = m.DisplayName
+		}
+		if strings.TrimSpace(*visionModelRef) != "" {
+			vm, vep, merr := resolveOwnedModelByRef(ctx, st, grantor.ID, *visionModelRef)
+			if merr != nil {
+				fmt.Fprintf(os.Stderr, "ratchet auth invite: --vision-model: %v\n", merr)
+				return 1
+			}
+			if !vm.Enabled || !vep.Enabled {
+				fmt.Fprintf(os.Stderr, "ratchet auth invite: --vision-model %q (or its endpoint) is disabled\n", vm.DisplayName)
+				return 1
+			}
+			grantedVisionID = vm.ID
+			grantedVisionName = vm.DisplayName
+		}
+	}
+
 	raw, hash, err := auth.GenerateToken()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet auth invite: %v\n", err)
@@ -204,17 +249,19 @@ func runAuthInvite(args []string) int {
 	}
 	now := time.Now().UTC()
 	tok := model.AuthBootstrapToken{
-		TokenHash:        hash,
-		User:             strings.TrimSpace(*username),
-		Purpose:          "invite",
-		Role:             inviteRole,
-		InvitedBy:        "cli",
-		MaxPods:          *maxPods,
-		MaxRunningPods:   *maxRunningPods,
-		MaxTotalCPUs:     *maxCPUs,
-		MaxTotalMemoryMB: *maxMemMB,
-		CreatedAt:        now,
-		ExpiresAt:        now.Add(*ttl),
+		TokenHash:               hash,
+		User:                    strings.TrimSpace(*username),
+		Purpose:                 "invite",
+		Role:                    inviteRole,
+		InvitedBy:               invitedBy,
+		GrantedLLMModelID:       grantedModelID,
+		GrantedVisionLLMModelID: grantedVisionID,
+		MaxPods:                 *maxPods,
+		MaxRunningPods:          *maxRunningPods,
+		MaxTotalCPUs:            *maxCPUs,
+		MaxTotalMemoryMB:        *maxMemMB,
+		CreatedAt:               now,
+		ExpiresAt:               now.Add(*ttl),
 	}
 	if _, err := st.CreateBootstrapToken(ctx, tok); err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet auth invite: %v\n", err)
@@ -225,6 +272,12 @@ func runAuthInvite(args []string) int {
 	fmt.Printf("Single-use invite link (role=%s, expires in %s):\n", inviteRole, ttl)
 	if tok.User != "" {
 		fmt.Printf("  suggested username: %s\n", tok.User)
+	}
+	if grantedModelName != "" {
+		fmt.Printf("  default model: %s\n", grantedModelName)
+	}
+	if grantedVisionName != "" {
+		fmt.Printf("  vision model: %s\n", grantedVisionName)
 	}
 	fmt.Printf("  raw: %s\n", raw)
 	fmt.Printf("  url: %s\n", inviteURL)

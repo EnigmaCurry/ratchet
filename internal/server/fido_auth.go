@@ -203,13 +203,33 @@ func (s *Server) handleAuthInviteInspect(w http.ResponseWriter, r *http.Request)
 		}
 		username = u.Username
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"valid":      true,
 		"purpose":    tok.Purpose,
 		"username":   username,
 		"role":       tok.Role,
 		"expires_at": tok.ExpiresAt,
-	})
+	}
+	if tok.Purpose == "invite" {
+		if m, _, ok := s.resolveLiveInviteModel(r.Context(), tok.InvitedBy, tok.GrantedLLMModelID); ok {
+			name := m.DisplayName
+			if name == "" {
+				name = m.ModelID
+			}
+			resp["has_default_model"] = true
+			resp["default_model_name"] = name
+		} else {
+			resp["has_default_model"] = false
+		}
+		if vm, _, ok := s.resolveLiveInviteModel(r.Context(), tok.InvitedBy, tok.GrantedVisionLLMModelID); ok {
+			vname := vm.DisplayName
+			if vname == "" {
+				vname = vm.ModelID
+			}
+			resp["default_vision_model_name"] = vname
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- Bootstrap / Invite / Recovery Enroll (FIDO registration first) ---------
@@ -559,6 +579,8 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		// The first admin exists: every other bootstrap token (one is minted
 		// and logged on each start until now) is dead, so remove them.
 		s.revokeBootstrapTokens(r.Context())
+	} else if consumedTok.Purpose == "invite" {
+		s.applyInviteLLMGrants(r.Context(), consumedTok, userID)
 	}
 	if _, err := s.issueSession(w, r, userID, saved.CredentialIDB64); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

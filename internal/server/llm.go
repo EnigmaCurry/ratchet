@@ -145,6 +145,9 @@ func (s *Server) registerAccountLLMRoutes(authed *http.ServeMux) {
 	authed.HandleFunc("DELETE /api/account/llm/models/{id}", s.handleDeleteLLMModel)
 	authed.HandleFunc("GET /api/account/llm/models/{id}/usage", s.handleGetLLMModelUsage)
 	authed.HandleFunc("POST /api/account/llm/models/{id}/test", s.handleTestLLMModel)
+	authed.HandleFunc("GET /api/account/llm/models/{id}/grants", s.handleListLLMModelGrants)
+	authed.HandleFunc("POST /api/account/llm/models/{id}/grants", s.handleCreateLLMModelGrant)
+	authed.HandleFunc("DELETE /api/account/llm/models/{id}/grants/{userID}", s.handleDeleteLLMModelGrant)
 }
 
 func (s *Server) secretsSealer() *secrets.Sealer {
@@ -371,6 +374,8 @@ type accountLLMResponse struct {
 	DefaultVisionLLMModelName string                      `json:"default_vision_llm_model_name"`
 	LLMReady                  bool                        `json:"llm_ready"`
 	AllowPrivateEndpoints     bool                        `json:"allow_private_endpoints"`
+	CanShareModels            bool                        `json:"can_share_models"`
+	ModelGrantCounts          map[string]int              `json:"model_grant_counts,omitempty"`
 	Endpoints                 []model.LLMEndpoint         `json:"endpoints"`
 	Models                    []model.LLMModel            `json:"models"`
 	GrantedModels             []model.GrantedLLMModelView `json:"granted_models"`
@@ -399,10 +404,17 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 	granted := []model.GrantedLLMModelView{}
 	for _, a := range accessible {
 		if a.Granted && a.Model.Enabled && a.Endpoint.Enabled {
+			sharedBy := ""
+			if a.GrantorUsername != "" {
+				sharedBy = "@" + a.GrantorUsername
+			} else if a.GrantorDisplayName != "" {
+				sharedBy = a.GrantorDisplayName
+			}
 			granted = append(granted, model.GrantedLLMModelView{
 				ID:                     a.Model.ID,
 				ModelID:                a.Model.ModelID,
 				DisplayName:            a.Model.DisplayName,
+				SharedBy:               sharedBy,
 				ContextWindow:          a.Model.ContextWindow,
 				MaxTokens:              a.Model.MaxTokens,
 				SupportsTools:          a.Model.SupportsTools,
@@ -410,6 +422,15 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 				DefaultReasoningEffort: a.Model.DefaultReasoningEffort,
 				Enabled:                a.Model.Enabled,
 			})
+		}
+	}
+	var grantCounts map[string]int
+	if u.IsAdmin() && len(models) > 0 {
+		grantCounts = make(map[string]int, len(models))
+		for _, m := range models {
+			if ids, gerr := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), m.ID); gerr == nil && len(ids) > 0 {
+				grantCounts[m.ID] = len(ids)
+			}
 		}
 	}
 	sum := s.accountLLMSummary(r.Context(), u.ID)
@@ -420,6 +441,8 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		DefaultVisionLLMModelName: sum.DefaultVisionName,
 		LLMReady:                  sum.Ready,
 		AllowPrivateEndpoints:     !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
+		CanShareModels:            !u.Disabled && u.IsAdmin(),
+		ModelGrantCounts:          grantCounts,
 		Endpoints:                 endpoints,
 		Models:                    models,
 		GrantedModels:             granted,
@@ -830,7 +853,11 @@ func (s *Server) handleGetLLMEndpointUsage(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, err)
 		return
 	}
-	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots})
+	grants, _ := s.deps.Store.ListLLMGrantsForEndpoint(r.Context(), u.ID, id)
+	if grants == nil {
+		grants = []model.LLMModelGrantInfo{}
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots, "grants": grants})
 }
 
 func (s *Server) handleTestLLMEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -1302,7 +1329,265 @@ func (s *Server) handleGetLLMModelUsage(w http.ResponseWriter, r *http.Request) 
 		s.writeStoreError(w, err)
 		return
 	}
-	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots})
+	grants, _ := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, id)
+	if grants == nil {
+		grants = []model.LLMModelGrantInfo{}
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"bots": bots, "grants": grants})
+}
+
+// --- Stage 3: Admin Model Sharing & Revocation ------------------------------
+
+type llmGrantableUserView struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+}
+
+func (s *Server) requireAdminModelOwner(w http.ResponseWriter, r *http.Request, modelID string) (model.User, model.LLMModel, model.LLMEndpoint, bool) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return model.User{}, model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	if !u.IsAdmin() {
+		writeError(w, http.StatusForbidden, "only administrators can share LLM models")
+		return model.User{}, model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	m, err := s.deps.Store.GetLLMModelForOwner(r.Context(), u.ID, strings.TrimSpace(modelID))
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return model.User{}, model.LLMModel{}, model.LLMEndpoint{}, false
+		}
+		s.writeStoreError(w, err)
+		return model.User{}, model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	ep, err := s.deps.Store.GetLLMEndpointForOwner(r.Context(), u.ID, m.EndpointID)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return model.User{}, model.LLMModel{}, model.LLMEndpoint{}, false
+		}
+		s.writeStoreError(w, err)
+		return model.User{}, model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	return u, m, ep, true
+}
+
+func (s *Server) handleListLLMModelGrants(w http.ResponseWriter, r *http.Request) {
+	u, m, _, ok := s.requireAdminModelOwner(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	grants, err := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, m.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	users, err := s.deps.Store.ListUsers(r.Context())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	grantable := make([]llmGrantableUserView, 0, len(users))
+	for _, cand := range users {
+		if cand.ID == u.ID || cand.Disabled {
+			continue
+		}
+		grantable = append(grantable, llmGrantableUserView{
+			ID:          cand.ID,
+			Username:    cand.Username,
+			DisplayName: cand.DisplayName,
+			Role:        cand.Role,
+		})
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
+		"model_id":   m.ID,
+		"model_name": m.DisplayName,
+		"grants":     grants,
+		"users":      grantable,
+	})
+}
+
+func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Request) {
+	u, m, ep, ok := s.requireAdminModelOwner(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if !m.Enabled || !ep.Enabled {
+		writeError(w, http.StatusBadRequest, "cannot share a disabled model or endpoint")
+		return
+	}
+	var req struct {
+		UserID          string `json:"user_id"`
+		AllCurrentUsers bool   `json:"all_current_users"`
+		SetDefault      bool   `json:"set_default_if_unset"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	affected := []string{}
+	if req.AllCurrentUsers {
+		ids, err := s.deps.Store.GrantLLMModelToAllActiveUsers(r.Context(), u.ID, m.ID)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		affected = append(affected, ids...)
+	} else {
+		targetID := strings.TrimSpace(req.UserID)
+		if targetID == "" {
+			writeError(w, http.StatusBadRequest, "user_id or all_current_users is required")
+			return
+		}
+		if targetID == u.ID {
+			writeError(w, http.StatusBadRequest, "you already own this model")
+			return
+		}
+		target, err := s.deps.Store.GetUser(r.Context(), targetID)
+		if err != nil {
+			if errors.Is(err, model.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "user not found")
+				return
+			}
+			s.writeStoreError(w, err)
+			return
+		}
+		if target.Disabled {
+			writeError(w, http.StatusBadRequest, "cannot share a model with a disabled user")
+			return
+		}
+		if _, err := s.deps.Store.GrantLLMModel(r.Context(), target.ID, u.ID, m.ID); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		affected = append(affected, target.ID)
+	}
+	if req.SetDefault {
+		for _, uid := range affected {
+			if sum := s.accountLLMSummary(r.Context(), uid); !sum.Ready {
+				_ = s.deps.Store.SetUserDefaultLLMModel(r.Context(), uid, m.ID)
+			}
+		}
+	}
+	s.publishAccountLLMUpdated(append([]string{u.ID}, affected...)...)
+	grants, err := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, m.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeAccountLLMJSON(w, http.StatusCreated, map[string]any{
+		"granted_count": len(affected),
+		"grants":        grants,
+	})
+}
+
+func (s *Server) handleDeleteLLMModelGrant(w http.ResponseWriter, r *http.Request) {
+	u, m, _, ok := s.requireAdminModelOwner(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	granteeID := strings.TrimSpace(r.PathValue("userID"))
+	if granteeID == "" {
+		writeError(w, http.StatusBadRequest, "user id is required")
+		return
+	}
+	if err := s.deps.Store.RevokeLLMModelGrant(r.Context(), u.ID, m.ID, granteeID); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "grant not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	s.publishAccountLLMUpdated(u.ID, granteeID)
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// resolveLiveInviteModel checks whether modelID is currently owned by an active
+// admin grantorID and both the model and its parent endpoint are enabled.
+func (s *Server) resolveLiveInviteModel(ctx context.Context, grantorID, modelID string) (model.LLMModel, model.LLMEndpoint, bool) {
+	grantorID = strings.TrimSpace(grantorID)
+	modelID = strings.TrimSpace(modelID)
+	if grantorID == "" || modelID == "" || s.deps.Store == nil {
+		return model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	grantor, err := s.deps.Store.GetUser(ctx, grantorID)
+	if err != nil || grantor.Disabled || !grantor.IsAdmin() {
+		return model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	m, err := s.deps.Store.GetLLMModelForOwner(ctx, grantor.ID, modelID)
+	if err != nil || !m.Enabled {
+		return model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	ep, err := s.deps.Store.GetLLMEndpointForOwner(ctx, grantor.ID, m.EndpointID)
+	if err != nil || !ep.Enabled {
+		return model.LLMModel{}, model.LLMEndpoint{}, false
+	}
+	return m, ep, true
+}
+
+func (s *Server) inviteModelDisplayName(ctx context.Context, grantorID, modelID string) string {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" || s.deps.Store == nil {
+		return ""
+	}
+	if m, _, ok := s.resolveLiveInviteModel(ctx, grantorID, modelID); ok {
+		if m.DisplayName != "" {
+			return m.DisplayName
+		}
+		return m.ModelID
+	}
+	if m, err := s.deps.Store.GetLLMModelForOwner(ctx, strings.TrimSpace(grantorID), modelID); err == nil {
+		name := m.DisplayName
+		if name == "" {
+			name = m.ModelID
+		}
+		return name + " (unavailable)"
+	}
+	return "(deleted model)"
+}
+
+// applyInviteLLMGrants grants any live invited default / vision model referenced
+// by tok to the newly registered userID. If the inviting admin is disabled or a
+// referenced model/endpoint is gone or disabled, it skips gracefully so
+// registration still succeeds and the invitee lands in normal onboarding.
+func (s *Server) applyInviteLLMGrants(ctx context.Context, tok model.AuthBootstrapToken, userID string) {
+	if tok.Purpose != "invite" || s.deps.Store == nil {
+		return
+	}
+	grantorID := strings.TrimSpace(tok.InvitedBy)
+	chatID := strings.TrimSpace(tok.GrantedLLMModelID)
+	visID := strings.TrimSpace(tok.GrantedVisionLLMModelID)
+	if chatID == "" && visID == "" {
+		return
+	}
+	grantedAny := false
+	if chatID != "" {
+		if m, _, ok := s.resolveLiveInviteModel(ctx, grantorID, chatID); ok {
+			if _, err := s.deps.Store.GrantLLMModel(ctx, userID, grantorID, m.ID); err == nil {
+				_ = s.deps.Store.SetUserDefaultLLMModel(ctx, userID, m.ID)
+				grantedAny = true
+			}
+		} else {
+			log.Printf("ratchet [INFO] invite %s: granted default model %s unavailable at acceptance; invitee %s will onboard normally", tok.ID, chatID, userID)
+		}
+	}
+	if visID != "" {
+		if vm, _, ok := s.resolveLiveInviteModel(ctx, grantorID, visID); ok {
+			if _, err := s.deps.Store.GrantLLMModel(ctx, userID, grantorID, vm.ID); err == nil {
+				_ = s.deps.Store.SetUserDefaultVisionLLMModel(ctx, userID, vm.ID)
+				grantedAny = true
+			}
+		} else {
+			log.Printf("ratchet [INFO] invite %s: granted vision model %s unavailable at acceptance; skipped", tok.ID, visID)
+		}
+	}
+	if grantedAny {
+		s.publishAccountLLMUpdated(grantorID, userID)
+	}
 }
 
 func (s *Server) handleTestLLMModel(w http.ResponseWriter, r *http.Request) {

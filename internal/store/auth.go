@@ -198,13 +198,14 @@ func (s *SQLiteStore) PruneExpiredAuthSessions(ctx context.Context) (int, error)
 	return total, nil
 }
 
-const bootstrapTokenColumns = `id, token_hash, user, purpose, role, invited_by, max_pods, max_running_pods, max_total_cpus, max_total_memory_mb, created_at, expires_at, consumed_at`
+const bootstrapTokenColumns = `id, token_hash, user, purpose, role, invited_by, granted_llm_model_id, granted_vision_llm_model_id, max_pods, max_running_pods, max_total_cpus, max_total_memory_mb, created_at, expires_at, consumed_at`
 
 func scanBootstrapToken(sc rowScanner, t *model.AuthBootstrapToken) error {
 	var createdAt, expiresAt int64
 	var consumedAt sql.NullInt64
 	if err := sc.Scan(
 		&t.ID, &t.TokenHash, &t.User, &t.Purpose, &t.Role, &t.InvitedBy,
+		&t.GrantedLLMModelID, &t.GrantedVisionLLMModelID,
 		&t.MaxPods, &t.MaxRunningPods, &t.MaxTotalCPUs, &t.MaxTotalMemoryMB,
 		&createdAt, &expiresAt, &consumedAt,
 	); err != nil {
@@ -248,8 +249,9 @@ func (s *SQLiteStore) CreateBootstrapToken(ctx context.Context, t model.AuthBoot
 		}
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO auth_bootstrap_tokens (`+bootstrapTokenColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO auth_bootstrap_tokens (`+bootstrapTokenColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		t.ID, t.TokenHash, t.User, t.Purpose, t.Role, strings.TrimSpace(t.InvitedBy),
+		strings.TrimSpace(t.GrantedLLMModelID), strings.TrimSpace(t.GrantedVisionLLMModelID),
 		t.MaxPods, t.MaxRunningPods, t.MaxTotalCPUs, t.MaxTotalMemoryMB,
 		toNanos(t.CreatedAt), toNanos(t.ExpiresAt), nil,
 	)

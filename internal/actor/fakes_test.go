@@ -1744,7 +1744,23 @@ func (s *fakeStore) GrantLLMModel(ctx context.Context, granteeUserID, grantorUse
 	return model.UserLLMGrant{GranteeUserID: granteeUserID, GrantorUserID: grantorUserID, LLMModelID: llmModelID}, nil
 }
 
+func (s *fakeStore) GrantLLMModelToAllActiveUsers(ctx context.Context, grantorUserID, llmModelID string) ([]string, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) RevokeLLMModelGrant(ctx context.Context, grantorUserID, llmModelID, granteeUserID string) error {
+	return nil
+}
+
 func (s *fakeStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID string) ([]model.UserLLMGrant, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListLLMGrantsForModel(ctx context.Context, grantorUserID, llmModelID string) ([]model.LLMModelGrantInfo, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListLLMGrantsForEndpoint(ctx context.Context, grantorUserID, endpointID string) ([]model.LLMModelGrantInfo, error) {
 	return nil, nil
 }
 

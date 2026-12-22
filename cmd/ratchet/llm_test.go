@@ -282,3 +282,74 @@ func TestRatchetLLMCLIHeadlessSeedingFlowAndSSRF(t *testing.T) {
 		t.Fatalf("H3: expected refusal for --set-default on disabled endpoint, code=%d stderr=%s", code, errOut.String())
 	}
 }
+
+func TestLLMCLIGrantRevokeAndGrants(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("RATCHET_DATA_DIR", dir)
+	t.Setenv("RATCHET_DB_PATH", filepath.Join(dir, "ratchet.db"))
+	t.Setenv("RATCHET_SECRETS_KEY_FILE", filepath.Join(dir, "auth", "secrets.key"))
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	admin, _ := st.CreateUser(ctx, model.User{ID: "adm1", Username: "admin", Role: model.UserRoleAdmin})
+	bob, _ := st.CreateUser(ctx, model.User{ID: "bob1", Username: "bob", Role: model.UserRoleUser})
+	carol, _ := st.CreateUser(ctx, model.User{ID: "carol1", Username: "carol", Role: model.UserRoleUser})
+	ep, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "Local", BaseURL: "http://127.0.0.1:8080/v1", Enabled: true})
+	m, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: ep.ID, OwnerUserID: admin.ID, ModelID: "qwen-35b", DisplayName: "Qwen 35B", Enabled: true})
+	bobEp, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: bob.ID, Name: "Bob Cloud", BaseURL: "https://api.example.com/v1", Enabled: true})
+	bobM, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: bobEp.ID, OwnerUserID: bob.ID, ModelID: "bob-m", Enabled: true})
+	_ = st.Close()
+
+	var out, errOut bytes.Buffer
+
+	// Non-admin cannot grant.
+	if code := executeLLM([]string{"grant", "--user", "bob", "--model", bobM.ID, "--to", "carol"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatalf("non-admin CLI grant must fail, got 0")
+	}
+
+	// Admin grants to bob with --set-default.
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"grant", "--user", "admin", "--model", "qwen-35b", "--to", "bob", "--set-default"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("grant to bob failed (%d): %s", code, errOut.String())
+	}
+
+	// Admin grants to --all-users (adds carol).
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"grant", "--user", "admin", "--model", m.ID, "--all-users", "--json"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("grant --all-users failed (%d): %s", code, errOut.String())
+	}
+
+	// List grants in JSON.
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"grants", "--user", "admin", "--json"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("grants --json failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), `"grantee_username": "bob"`) || !strings.Contains(out.String(), `"grantee_username": "carol"`) {
+		t.Fatalf("grants output missing bob/carol: %s", out.String())
+	}
+
+	// Revoke from bob clears both grant and bob's default.
+	out.Reset()
+	errOut.Reset()
+	if code := executeLLM([]string{"revoke", "--user", "admin", "--model", m.ID, "--from", "bob"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("revoke bob failed (%d): %s", code, errOut.String())
+	}
+
+	st, _ = store.Open(filepath.Join(dir, "ratchet.db"))
+	defer st.Close()
+	if _, err := st.GetAccessibleLLMModel(ctx, bob.ID, m.ID); err == nil {
+		t.Fatalf("bob should no longer have access after revoke")
+	}
+	if us, _ := st.GetUserSettings(ctx, bob.ID); us != nil && us.DefaultLLMModelID != "" {
+		t.Fatalf("bob default_llm_model_id should be cleared after revoke, got %q", us.DefaultLLMModelID)
+	}
+	if _, err := st.GetAccessibleLLMModel(ctx, carol.ID, m.ID); err != nil {
+		t.Fatalf("carol grant should remain active: %v", err)
+	}
+}
