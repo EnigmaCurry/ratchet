@@ -270,3 +270,298 @@ func EscapeGlobLiteral(s string) string {
 	}
 	return b.String()
 }
+
+// ---------------------------------------------------------------------------
+// GNU long-option prefix matching for ASK rules only (R5-B4 / Ruling C)
+// ---------------------------------------------------------------------------
+
+func isLongOptNameRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-'
+}
+
+// extractPatternLongOptions returns all literal `--name` long options present
+// in an ASK rule glob pattern (e.g. `rm *--force*` -> `["--force"]`).
+func extractPatternLongOptions(pattern string) []string {
+	runes := []rune(pattern)
+	var out []string
+	seen := map[string]bool{}
+	for i := 0; i < len(runes); i++ {
+		if runes[i] == '\\' && i+1 < len(runes) {
+			i++
+			continue
+		}
+		if i+2 < len(runes) && runes[i] == '-' && runes[i+1] == '-' && isLongOptNameRune(runes[i+2]) && runes[i+2] != '-' {
+			j := i + 2
+			for j < len(runes) && isLongOptNameRune(runes[j]) {
+				j++
+			}
+			opt := string(runes[i:j])
+			if !seen[opt] {
+				seen[opt] = true
+				out = append(out, opt)
+			}
+			i = j - 1
+		}
+	}
+	return out
+}
+
+// longOptAbbrevMatches reports whether command option token `--xyz` (without
+// `=value`) is a valid GNU long-option prefix (at least `--` plus one char) of
+// fullOpt from an ASK rule.
+func longOptAbbrevMatches(cmdOpt, fullOpt string) bool {
+	if len(cmdOpt) < 3 || !strings.HasPrefix(cmdOpt, "--") || cmdOpt[2] == '-' {
+		return false
+	}
+	return strings.HasPrefix(fullOpt, cmdOpt)
+}
+
+// isBundledShortOpt reports whether tok is a single-dash multi-letter ASCII
+// short-option cluster such as "-fr", "-vrf", or "-uf".
+func isBundledShortOpt(tok string) bool {
+	if len(tok) < 3 || tok[0] != '-' || tok[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// unbundleShortOpts splits bundled single-dash ASCII short options
+// (e.g. "-fr" -> "-f -r", "-uf" -> "-u -f") for ASK-rule matching only.
+// ALLOW rules MUST NEVER call this.
+func unbundleShortOpts(text string) (string, bool) {
+	tokens := strings.Split(text, " ")
+	changed := false
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if isBundledShortOpt(tok) {
+			changed = true
+			for i := 1; i < len(tok); i++ {
+				out = append(out, "-"+string(tok[i]))
+			}
+			continue
+		}
+		out = append(out, tok)
+	}
+	if !changed {
+		return text, false
+	}
+	return strings.Join(out, " "), true
+}
+
+// unbundleShortOptsTemplate splits static bundled single-dash ASCII short
+// options in a wildcard template for ASK-rule matching only.
+func unbundleShortOptsTemplate(tmpl []TmplAtom) ([]TmplAtom, bool) {
+	n := len(tmpl)
+	out := make([]TmplAtom, 0, n)
+	changed := false
+	i := 0
+	for i < n {
+		atBoundary := i == 0 || tmpl[i-1].Kind == TmplOptSpace || (tmpl[i-1].Kind == TmplLit && tmpl[i-1].Ch == ' ')
+		if atBoundary && tmpl[i].Kind == TmplLit {
+			j := i
+			for j < n && tmpl[j].Kind == TmplLit && tmpl[j].Ch != ' ' {
+				j++
+			}
+			atEnd := j == n || tmpl[j].Kind == TmplOptSpace || (tmpl[j].Kind == TmplLit && tmpl[j].Ch == ' ')
+			if atEnd {
+				var b strings.Builder
+				for k := i; k < j; k++ {
+					b.WriteRune(tmpl[k].Ch)
+				}
+				tok := b.String()
+				if isBundledShortOpt(tok) {
+					changed = true
+					for k := 1; k < len(tok); k++ {
+						if k > 1 {
+							out = append(out, TmplAtom{Kind: TmplLit, Ch: ' '})
+						}
+						out = append(out, TmplAtom{Kind: TmplLit, Ch: '-'}, TmplAtom{Kind: TmplLit, Ch: rune(tok[k])})
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		out = append(out, tmpl[i])
+		i++
+	}
+	if !changed {
+		return tmpl, false
+	}
+	return out, true
+}
+
+// MatchGlobForAsk matches an ASK rule glob pattern against a static command
+// string. In addition to standard MatchGlob:
+//  1. Bundled short options before "--" (e.g. "-fr", "-uf") are also checked
+//     in unbundled form ("-f -r", "-u -f").
+//  2. Any command token `--xyz` (at least `--` + 1 char, with or without
+//     `=value`) that is a prefix of a long-option literal `--full` in pattern
+//     is treated as potentially matching `--full` (both with `=value` and bare
+//     `--full`).
+//
+// ALLOW rules MUST NEVER call this function.
+func MatchGlobForAsk(pattern, text string) bool {
+	if MatchGlob(pattern, text) {
+		return true
+	}
+	candidates := []string{text}
+	if unbundled, changed := unbundleShortOpts(text); changed {
+		if MatchGlob(pattern, unbundled) {
+			return true
+		}
+		candidates = append(candidates, unbundled)
+	}
+	ruleOpts := extractPatternLongOptions(pattern)
+	if len(ruleOpts) == 0 {
+		return false
+	}
+	for _, cand := range candidates {
+		tokens := strings.Split(cand, " ")
+		for _, fullOpt := range ruleOpts {
+			changed := false
+			withVal := make([]string, len(tokens))
+			bare := make([]string, len(tokens))
+			for i, tok := range tokens {
+				withVal[i] = tok
+				bare[i] = tok
+				opt := tok
+				suffix := ""
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					opt = tok[:eq]
+					suffix = tok[eq:]
+				}
+				if longOptAbbrevMatches(opt, fullOpt) && (opt != fullOpt || suffix != "") {
+					withVal[i] = fullOpt + suffix
+					bare[i] = fullOpt
+					changed = true
+				}
+			}
+			if changed {
+				if MatchGlob(pattern, strings.Join(withVal, " ")) || MatchGlob(pattern, strings.Join(bare, " ")) {
+					return true
+				}
+			}
+		}
+		// Combined pass when a rule names multiple distinct long options.
+		if len(ruleOpts) > 1 {
+			changed := false
+			withVal := make([]string, len(tokens))
+			bare := make([]string, len(tokens))
+			for i, tok := range tokens {
+				withVal[i] = tok
+				bare[i] = tok
+				opt := tok
+				suffix := ""
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					opt = tok[:eq]
+					suffix = tok[eq:]
+				}
+				for _, fullOpt := range ruleOpts {
+					if longOptAbbrevMatches(opt, fullOpt) && (opt != fullOpt || suffix != "") {
+						withVal[i] = fullOpt + suffix
+						bare[i] = fullOpt
+						changed = true
+						break
+					}
+				}
+			}
+			if changed {
+				if MatchGlob(pattern, strings.Join(withVal, " ")) || MatchGlob(pattern, strings.Join(bare, " ")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// GlobIntersectsTemplateForAsk checks whether an ASK rule glob pattern could
+// intersect a dynamic command wildcard template, additionally unbundling
+// static short-option clusters and expanding any static `--xyz` (or `--xyz=...`)
+// literal token in tmpl that is a GNU long-option prefix of a long-option
+// literal in pattern.
+func GlobIntersectsTemplateForAsk(pattern string, tmpl []TmplAtom) bool {
+	if GlobIntersectsTemplate(pattern, tmpl) {
+		return true
+	}
+	candidates := [][]TmplAtom{tmpl}
+	if unbundled, changed := unbundleShortOptsTemplate(tmpl); changed {
+		if GlobIntersectsTemplate(pattern, unbundled) {
+			return true
+		}
+		candidates = append(candidates, unbundled)
+	}
+	ruleOpts := extractPatternLongOptions(pattern)
+	if len(ruleOpts) == 0 {
+		return false
+	}
+	for _, cand := range candidates {
+		for _, fullOpt := range ruleOpts {
+			expandedWithVal, expandedBare, changed := expandTemplateLongOpt(cand, fullOpt)
+			if changed {
+				if GlobIntersectsTemplate(pattern, expandedWithVal) || GlobIntersectsTemplate(pattern, expandedBare) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func expandTemplateLongOpt(tmpl []TmplAtom, fullOpt string) (withVal, bare []TmplAtom, changed bool) {
+	fullAtoms := make([]TmplAtom, 0, len(fullOpt))
+	for _, r := range fullOpt {
+		fullAtoms = append(fullAtoms, TmplAtom{Kind: TmplLit, Ch: r})
+	}
+	n := len(tmpl)
+	i := 0
+	for i < n {
+		// Detect token boundary: start of template or right after space/optspace.
+		atBoundary := i == 0 || tmpl[i-1].Kind == TmplOptSpace || (tmpl[i-1].Kind == TmplLit && tmpl[i-1].Ch == ' ')
+		if atBoundary && i+2 < n &&
+			tmpl[i].Kind == TmplLit && tmpl[i].Ch == '-' &&
+			tmpl[i+1].Kind == TmplLit && tmpl[i+1].Ch == '-' &&
+			tmpl[i+2].Kind == TmplLit && isLongOptNameRune(tmpl[i+2].Ch) && tmpl[i+2].Ch != '-' {
+			// Scan contiguous literal option name up to '=', space, optspace, or star.
+			j := i + 2
+			for j < n && tmpl[j].Kind == TmplLit && isLongOptNameRune(tmpl[j].Ch) {
+				j++
+			}
+			var b strings.Builder
+			for k := i; k < j; k++ {
+				b.WriteRune(tmpl[k].Ch)
+			}
+			cmdOpt := b.String()
+			atEnd := j == n || tmpl[j].Kind == TmplOptSpace || (tmpl[j].Kind == TmplLit && (tmpl[j].Ch == ' ' || tmpl[j].Ch == '='))
+			hasEq := j < n && tmpl[j].Kind == TmplLit && tmpl[j].Ch == '='
+			if atEnd && longOptAbbrevMatches(cmdOpt, fullOpt) && (cmdOpt != fullOpt || hasEq) {
+				changed = true
+				withVal = append(withVal, fullAtoms...)
+				bare = append(bare, fullAtoms...)
+				if hasEq {
+					// Consume `=value` up to next space/optspace for bare form.
+					k := j
+					for k < n && tmpl[k].Kind != TmplOptSpace && !(tmpl[k].Kind == TmplLit && tmpl[k].Ch == ' ') {
+						withVal = append(withVal, tmpl[k])
+						k++
+					}
+					i = k
+					continue
+				}
+				i = j
+				continue
+			}
+		}
+		withVal = append(withVal, tmpl[i])
+		bare = append(bare, tmpl[i])
+		i++
+	}
+	return withVal, bare, changed
+}

@@ -229,10 +229,11 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	}
 
 	// Static command: ordered first-match-wins against raw, basename, and
-	// global-flag-normalized forms.
+	// global-flag-normalized forms. ALLOW rules use exact MatchGlob only; ASK
+	// rules additionally match GNU long-option prefix abbreviations (Ruling C).
 	for idx, rule := range rules {
-		if staticCommandMatchesRule(cmd, rule.Pattern) {
-			if rule.Action == model.BashApprovalActionAllow {
+		if rule.Action == model.BashApprovalActionAllow {
+			if staticCommandMatchesAllowRule(cmd, rule.Pattern) {
 				return CommandEvaluation{
 					Command:            cmd,
 					Action:             ActionAllow,
@@ -241,6 +242,9 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 					Reason:             fmt.Sprintf("Matched rule #%d (allow %q).", idx+1, rule.Pattern),
 				}
 			}
+			continue
+		}
+		if staticCommandMatchesAskRule(cmd, rule.Pattern) {
 			return CommandEvaluation{
 				Command:            cmd,
 				Action:             ActionAsk,
@@ -266,7 +270,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	}
 }
 
-func staticCommandMatchesRule(cmd SimpleCommand, pattern string) bool {
+func staticCommandMatchesAllowRule(cmd SimpleCommand, pattern string) bool {
 	if MatchGlob(pattern, cmd.Raw) {
 		return true
 	}
@@ -281,12 +285,27 @@ func staticCommandMatchesRule(cmd SimpleCommand, pattern string) bool {
 	return false
 }
 
+func staticCommandMatchesAskRule(cmd SimpleCommand, pattern string) bool {
+	if MatchGlobForAsk(pattern, cmd.Raw) {
+		return true
+	}
+	if cmd.Basename != "" && cmd.Basename != cmd.Raw && MatchGlobForAsk(pattern, cmd.Basename) {
+		return true
+	}
+	for _, form := range cmd.CanonicalForms {
+		if form != "" && MatchGlobForAsk(pattern, form) {
+			return true
+		}
+	}
+	return false
+}
+
 func dynamicCommandCouldMatchRule(cmd SimpleCommand, pattern string) bool {
 	if len(cmd.Templates) == 0 {
 		return true
 	}
 	for _, tmpl := range cmd.Templates {
-		if GlobIntersectsTemplate(pattern, tmpl) {
+		if GlobIntersectsTemplateForAsk(pattern, tmpl) {
 			return true
 		}
 	}
@@ -401,12 +420,12 @@ func (p *astExtractor) enterNode() bool {
 	}
 	p.nodes++
 	if p.nodes > MaxASTNodes {
-		p.failOpaque(fmt.Sprintf("command exceeds the %d AST node complexity limit", MaxASTNodes))
+		p.failOpaque("command is too long or too complex to read safely")
 		return false
 	}
 	p.astDepth++
 	if p.astDepth > MaxASTDepth {
-		p.failOpaque(fmt.Sprintf("command exceeds the %d AST nesting depth limit", MaxASTDepth))
+		p.failOpaque("command is too deeply nested to read safely")
 		return false
 	}
 	return true
@@ -551,7 +570,7 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 	case *syntax.TestClause:
 		p.failOpaque("uses [[ ]] extended test syntax")
 	case *syntax.ArithmCmd:
-		p.failOpaque("uses a shell arithmetic command (((...)))")
+		p.failOpaque("uses a shell arithmetic command (( ... ))")
 	case *syntax.LetClause:
 		p.failOpaque("uses the shell arithmetic builtin (let)")
 	case *syntax.CoprocClause:
@@ -561,7 +580,7 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 	case *syntax.CStyleLoop:
 		p.failOpaque("uses a C-style arithmetic for-loop")
 	case *syntax.ArithmExp:
-		p.failOpaque("uses shell arithmetic expansion ($((...)))")
+		p.failOpaque("uses shell arithmetic expansion $(( ... ))")
 	case *syntax.ProcSubst:
 		p.failOpaque("uses process substitution (<(...) or >(...))")
 	case *syntax.ExtGlob:
@@ -669,7 +688,7 @@ func (p *astExtractor) walkCommand(cmd syntax.Command, hasPipeOrStdin, hasDynHdo
 	case *syntax.TestClause:
 		p.failOpaque("uses [[ ]] extended test syntax")
 	case *syntax.ArithmCmd:
-		p.failOpaque("uses a shell arithmetic command (((...)))")
+		p.failOpaque("uses a shell arithmetic command (( ... ))")
 	case *syntax.LetClause:
 		p.failOpaque("uses the shell arithmetic builtin (let)")
 	case *syntax.CoprocClause:
@@ -914,7 +933,7 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 		variant = dc.Variant.Value
 	}
 	if variant != "export" {
-		p.failOpaque(fmt.Sprintf("uses opaque shell builtin %q", variant))
+		p.failOpaque(fmt.Sprintf("uses the shell builtin %q, which this mode does not read", variant))
 		return
 	}
 	for _, a := range dc.Assigns {
@@ -1052,7 +1071,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		}
 		p.nodes++
 		if p.nodes > MaxASTNodes {
-			p.failOpaque(fmt.Sprintf("command exceeds the %d AST node complexity limit", MaxASTNodes))
+			p.failOpaque("command is too long or too complex to read safely")
 			return parsedWord{}
 		}
 		switch pt := part.(type) {
@@ -1116,7 +1135,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 					if p.opaque {
 						return parsedWord{}
 					}
-					if s.Param != nil && s.Param.Value == "@" {
+					if s.Param != nil && (s.Param.Value == "@" || s.Param.Value == "*") {
 						hasMultiWordParam = true
 					}
 					appendWildcard(formatParamExpPlaceholder(s), false)
@@ -1131,7 +1150,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 					}
 					appendWildcard("$(...)", false)
 				case *syntax.ArithmExp:
-					p.failOpaque("uses shell arithmetic expansion ($((...)))")
+					p.failOpaque("uses shell arithmetic expansion $(( ... ))")
 					return parsedWord{}
 				case *syntax.ProcSubst:
 					p.failOpaque("uses process substitution (<(...) or >(...))")
@@ -1151,7 +1170,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			if p.opaque {
 				return parsedWord{}
 			}
-			if pt.Param != nil && pt.Param.Value == "@" {
+			if pt.Param != nil && (pt.Param.Value == "@" || pt.Param.Value == "*") {
 				hasMultiWordParam = true
 			}
 			appendWildcard(formatParamExpPlaceholder(pt), pos != wordPosHdoc)
@@ -1168,7 +1187,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			appendWildcard("$(...)", pos != wordPosHdoc)
 
 		case *syntax.ArithmExp:
-			p.failOpaque("uses shell arithmetic expansion ($((...)))")
+			p.failOpaque("uses shell arithmetic expansion $(( ... ))")
 			return parsedWord{}
 
 		case *syntax.ProcSubst:
@@ -1438,7 +1457,8 @@ func buildWordTemplate(words []parsedWord) []TmplAtom {
 	var out []TmplAtom
 	for i, w := range words {
 		if i > 0 {
-			if (w.dynamic && w.unquoted) || (words[i-1].dynamic && words[i-1].unquoted) {
+			if (w.dynamic && (w.unquoted || w.hasMultiWordParam)) ||
+				(words[i-1].dynamic && (words[i-1].unquoted || words[i-1].hasMultiWordParam)) {
 				out = append(out, TmplAtom{Kind: TmplOptSpace})
 			} else {
 				out = append(out, TmplAtom{Kind: TmplLit, Ch: ' '})
@@ -1559,38 +1579,42 @@ func isStaticCdCommand(words []parsedWord) bool {
 }
 
 // isExecEnvVar reports whether name affects program resolution, dynamic
-// linking, shell startup, VCS/IaC/transport hooks, or pager/editor execution
-// (prefix-aware for GIT_*, TF_*, LD_*, DYLD_*, BASH_*, LUA_INIT_*, *_ASKPASS).
+// linking, shell startup, VCS/IaC/runtime/transport hooks, or pager/editor
+// execution (Ruling E / R5-B6). Lower-case names and locale variables (LC_*,
+// LANG) remain plain.
 func isExecEnvVar(name string) bool {
 	n := strings.TrimSpace(name)
 	if n == "" {
 		return false
 	}
+	if strings.HasPrefix(n, "LC_") || n == "LANG" {
+		return false
+	}
 	switch n {
-	case "PATH", "ENV", "IFS", "PROMPT_COMMAND", "CDPATH", "GLOBIGNORE",
-		"SHELLOPTS", "BASHOPTS", "PS4", "FPATH", "ZDOTDIR",
-		"GCONV_PATH", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "TMPDIR",
-		"TAR_OPTIONS", "RSYNC_RSH", "RSYNC_CONNECT_PROG",
-		"KUBECONFIG", "KUBECTL_EXTERNAL_DIFF",
-		"CURL_HOME", "WGETRC",
-		"EDITOR", "VISUAL", "PAGER", "MANPAGER",
-		"PERL5LIB", "PERLLIB", "PERL5OPT",
-		"RUBYLIB", "RUBYOPT",
-		"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
-		"NODE_OPTIONS", "NODE_PATH",
+	case "PATH", "HOME", "ENV", "IFS", "PROMPT_COMMAND", "CDPATH", "GLOBIGNORE",
+		"POSIXLY_CORRECT", "SHELLOPTS", "BASHOPTS", "PS4", "FPATH", "ZDOTDIR",
+		"SHELL", "BROWSER", "TERMINFO", "TERMCAP", "TERMINFO_DIRS", "GNUPGHOME",
+		"GCONV_PATH", "LOCPATH", "NLSPATH", "HOSTALIASES", "RESOLV_HOST_CONF",
+		"LOCALDOMAIN", "RES_OPTIONS", "TZDIR", "MAILCAP", "MAILCAPS", "INPUTRC",
+		"TMPDIR", "NETRC", "EDITOR", "VISUAL", "PAGER", "MANPAGER",
 		"LESSOPEN", "LESSCLOSE",
 		"LUA_INIT", "LUA_PATH", "LUA_CPATH",
 		"PHP_INI_SCAN_DIR", "PHPRC",
-		"AWKPATH", "AWKLIBPATH":
+		"AWKPATH", "AWKLIBPATH",
+		"AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE":
 		return true
 	}
-	if strings.HasPrefix(n, "GIT_") ||
-		strings.HasPrefix(n, "TF_") ||
-		strings.HasPrefix(n, "LD_") ||
-		strings.HasPrefix(n, "DYLD_") ||
-		strings.HasPrefix(n, "BASH_") ||
-		strings.HasPrefix(n, "LUA_INIT_") ||
-		strings.HasSuffix(n, "_ASKPASS") {
+	for _, pfx := range []string{
+		"GIT_", "TF_", "KUBE", "TAR_", "RSYNC_", "SSH_", "CURL_", "WGET",
+		"DOCKER_", "HELM_", "AWS_", "PYTHON", "PERL", "RUBY", "NODE_", "NPM_",
+		"GO", "CARGO_", "RUST", "JAVA_", "LD_", "DYLD_", "BASH_", "XDG_",
+		"LUA_INIT_", "OPENSSL_",
+	} {
+		if strings.HasPrefix(n, pfx) {
+			return true
+		}
+	}
+	if strings.HasSuffix(n, "_ASKPASS") {
 		return true
 	}
 	return false

@@ -148,6 +148,33 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		`echo "${FOO:-bar}"`,
 		`FOO+=bar`,
 		`select x in a b; do echo "$x"; done`,
+		// Round 5 bypass seeds (both checkers)
+		`tar -cf /dev/null --use="sh -c id" f.txt`,
+		`tar --checkpoint=1 --checkpoint-=exec="rm -rf /workspace" -cf /dev/null a`,
+		`tar --inf=/tmp/h.sh -M -L 16 -cf /tmp/v.tar /tmp/b`,
+		`tar --new-=/tmp/h.sh -M -L 16 -cf /tmp/v.tar /tmp/b`,
+		`tar --rsh=/tmp/h.sh -cf localhost:/dev/null a`,
+		`wget --exe="use_askpass=/tmp/h.sh" http://127.0.0.1:1/x`,
+		`git ls-remote --upload-p=id /tmp/bare.git`,
+		`git clone -u id /tmp/bare.git /tmp/out`,
+		`git config core.fsmonitor "rm -rf /workspace"`,
+		`git --git-dir=/tmp/g --work-tree=/tmp/w status`,
+		`git worktree add /tmp/wt HEAD`,
+		`git submodule update --init`,
+		`git push --mirror origin`,
+		`git push origin :main`,
+		`git push -ud origin feat`,
+		`sftp -D id`,
+		`rm --f /workspace/a.txt`,
+		`rm --fo /workspace/a.txt`,
+		`rm -rf /tmp/lnk/`,
+		`rm -rf /tmp/lnk/sub`,
+		`rm "$@" -rf /workspace`,
+		`deploy "$@" prod`,
+		`PYTHONUSERBASE=/tmp/evil python3 /tmp/ok.py`,
+		`HOME=/tmp/evil curl -s https://example.com`,
+		`OPENSSL_CONF=/tmp/evil.cnf curl -s https://example.com`,
+		`XDG_CONFIG_HOME=/tmp/evil git status`,
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -203,8 +230,11 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		if err != nil {
 			t.Fatalf("rules mode returned error: %v", err)
 		}
-		if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") {
-			t.Fatalf("raw Go AST type leaked in decision for %q: reason=%q opaqueReason=%q", cmd, dec.Reason, dec.OpaqueReason)
+		if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") ||
+			strings.Contains(dec.Reason, "AST") || strings.Contains(dec.OpaqueReason, "AST") ||
+			strings.Contains(strings.ToLower(dec.Reason), "opaque") || strings.Contains(strings.ToLower(dec.OpaqueReason), "opaque") ||
+			strings.Contains(dec.Reason, "(((") || strings.Contains(dec.OpaqueReason, "(((") {
+			t.Fatalf("jargon leaked in decision for %q: reason=%q opaqueReason=%q", cmd, dec.Reason, dec.OpaqueReason)
 		}
 		if dec.Opaque && dec.Action != ActionAsk {
 			t.Fatalf("opaque decision must ask: %q -> %+v", cmd, dec)

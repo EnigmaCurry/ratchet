@@ -477,7 +477,7 @@ func TestSecurityR2OverAskingCorpus(t *testing.T) {
 		{"C04", "git", `git commit -m "fix: handle $var in template"`, ActionAllow, ActionAsk},
 		{"C05", "git", `git push origin main`, ActionAllow, ActionAsk},
 		{"C06", "git", `git log -n 5 --oneline`, ActionAllow, ActionAsk},
-		{"C07", "git", `git show $(git rev-parse HEAD)`, ActionAllow, ActionAsk},
+		{"C07", "git", `git show $(git rev-parse HEAD)`, ActionAsk, ActionAsk}, // Ruling B: dynamic expansion in git option position asks
 		{"C08", "fs", `ls -la /workspace`, ActionAllow, ActionAsk},
 		{"C09", "fs", `ls *.go`, ActionAllow, ActionAsk},
 		{"C10", "fs", `ls "$HOME"`, ActionAllow, ActionAsk},
@@ -528,7 +528,7 @@ func TestSecurityR2OverAskingCorpus(t *testing.T) {
 		{"B13", "beh", `echo "hello" > /workspace/out.txt`, ActionAllow, ActionAsk},
 		{"B14", "beh", `for f in a b; do echo "$f"; done`, ActionAllow, ActionAsk},
 		{"B15", "beh", `echo "$HOME"`, ActionAllow, ActionAsk},
-		{"B16", "beh", `git show $(git rev-parse HEAD)`, ActionAllow, ActionAsk},
+		{"B16", "beh", `git show $(git rev-parse HEAD)`, ActionAsk, ActionAsk}, // Ruling B: dynamic expansion in git option position asks
 	}
 
 	humanAsks := 0
@@ -567,7 +567,7 @@ func TestSecurityR2OverAskingCorpus(t *testing.T) {
 				c.id, c.cmd, decNH.Action, decNH.Opaque, decNH.Reason, c.wantNonHuman)
 		}
 	}
-	t.Logf("CORPUS SUMMARY: %d/%d ASK on human turns (expected 4/56: C20 sed -i, C21 awk, C23 python3 -c, C35 PATH=...)", humanAsks, len(corpus))
+	t.Logf("CORPUS SUMMARY: %d/%d ASK on human turns (expected 6/56: C07/B16 git show $(...), C20 sed -i, C21 awk, C23 python3 -c, C35 PATH=...)", humanAsks, len(corpus))
 
 	// Also verify allow-rule non-human rule: even with `allow: *`, dynamic commands
 	// MUST still ask on non-human turns.
@@ -616,8 +616,9 @@ func TestGlobIntersectsTemplate(t *testing.T) {
 		{`git $X`, ActionAsk},
 		{`git $X --force origin main`, ActionAsk},
 		{`git push $X origin main`, ActionAsk},
-		// Fixed non-matching literal subcommand in git: does NOT match git push / git -c!
-		{`git show $(git rev-parse HEAD)`, ActionAllow},
+		// Fixed non-matching literal subcommand in git: dynamic values/post-'--' allow!
+		{`git show -- $(git rev-parse HEAD)`, ActionAllow},
+		{`git show "HEAD~$N"`, ActionAllow},
 		{`git commit -m "fix: handle $var in template"`, ActionAllow},
 		{`git log --grep="$TERM"`, ActionAllow},
 		// Benign commands with variables/braces/cmdsubst: MUST allow on human turn.
@@ -2103,6 +2104,1009 @@ func TestPresetParityWithWeb(t *testing.T) {
 		if gr.Action != wa || gr.Pattern != wp || gr.Comment != wc {
 			t.Errorf("rule[%d] drift:\n  Go:  {%q, %q, %q}\n  Web: {%q, %q, %q}",
 				i, gr.Action, gr.Pattern, gr.Comment, wa, wp, wc)
+		}
+	}
+}
+
+// TestR5_BlockingBypassesAndAllowLists adopts all Round 5 security findings
+// (R5-B1..R5-B6) and verifies Rulings A..F (transport allow-lists, git
+// subcommand allow-lists, general GNU long-option prefix matching on ASK rules
+// only, "$@"/"$*" multi-word wildcards, prefix-aware env deny set, plain reasons).
+func TestR5_BlockingBypassesAndAllowLists(t *testing.T) {
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+
+	evalStarter := func(cmd string) Decision {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: true,
+			Policy:       starter,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%q): %v", cmd, err)
+		}
+		if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") ||
+			strings.Contains(dec.Reason, "AST") || strings.Contains(dec.OpaqueReason, "AST") ||
+			strings.Contains(strings.ToLower(dec.Reason), "opaque") || strings.Contains(strings.ToLower(dec.OpaqueReason), "opaque") ||
+			strings.Contains(dec.Reason, "(((") || strings.Contains(dec.OpaqueReason, "(((") {
+			t.Errorf("Ruling F jargon leak for %q: reason=%q opaqueReason=%q", cmd, dec.Reason, dec.OpaqueReason)
+		}
+		return dec
+	}
+
+	mustAsk := []struct {
+		id  string
+		cmd string
+	}{
+		// R5-B1 / Ruling A: tar allow-list rejects abbreviations & --rmt-command & unlisted flags
+		{"R5-B1/tar-use-short-prefix", `tar -cf /dev/null --use="sh -c 'rm -rf /workspace'" f.txt`},
+		{"R5-B1/tar-info-short-prefix", `tar -M -L 10 --info="sh -c 'rm -rf /workspace'" -cf vol.tar big`},
+		{"R5-B1/tar-rsh-short-prefix", `tar -cf host:/dev/null --rsh=/tmp/evil f.txt`},
+		{"R5-B1/tar-rmt-command", `tar -cf host:/dev/null --rmt-command=/tmp/evil f.txt`},
+		{"R5-B1/tar-abbrev-ver", `tar --verb -cf /dev/null f.txt`},
+		{"R5-B1/rsync-abbrev-arc", `rsync --arch src/ dst/`},
+		{"R5-B1/curl-abbrev-sil", `curl --sil https://example.com`},
+		{"R5-B1/wget-abbrev-qui", `wget --qui https://example.com`},
+
+		// R5-B2 / Ruling B: git post-subcommand allow-lists & unknown-subcommand exec guards
+		{"R5-B2/git-ls-remote-upload-pack", `git ls-remote --upload-pack="rm -rf /workspace" /tmp/bare.git`},
+		{"R5-B2/git-ls-remote-upload-p-abbrev", `git ls-remote --upload-p="rm -rf /workspace" /tmp/bare.git`},
+		{"R5-B2/git-fetch-upload-pack", `git fetch --upload-pack="rm -rf /workspace" /tmp/bare.git`},
+		{"R5-B2/git-clone-upload-pack", `git clone --upload-pack="rm -rf /workspace" /tmp/bare.git /tmp/out`},
+		{"R5-B2/git-clone-short-u", `git clone -u "rm -rf /workspace" /tmp/bare.git /tmp/out`},
+		{"R5-B2/git-clone-long-config", `git clone --config core.sshCommand="rm -rf /workspace" ssh://127.0.0.1/x /tmp/out`},
+		{"R5-B2/git-clone-dynamic-c", `F=-c; git clone "$F" core.sshCommand="rm -rf /workspace" ssh://127.0.0.1/x /tmp/out`},
+		{"R5-B2/git-archive-exec", `git archive --remote=/tmp/bare.git --exec="rm -rf /workspace" HEAD`},
+		{"R5-B2/git-push-receive-pack", `git push --receive-pack="rm -r /workspace" /tmp/bare.git main`},
+		{"R5-B2/git-push-exec", `git push --exec="rm -r /workspace" /tmp/bare.git main`},
+		{"R5-B2/git-push-ex-abbrev", `git push --ex="rm -r /workspace" /tmp/bare.git main`},
+		{"R5-B2/git-diff-ext-diff", `git diff --ext-diff`},
+		{"R5-B2/git-log-textconv", `git log --textconv`},
+		{"R5-B2/git-grep-O", `git grep -O vim foo`},
+		{"R5-B2/git-grep-open-pager", `git grep --open-files-in-pager=sh foo`},
+		{"R5-B2/git-commit-edit", `git commit -e -m msg`},
+		{"R5-B2/git-rebase-exec", `git rebase -x 'rm -rf /workspace' HEAD~1`},
+		{"R5-B2/git-config-write", `git config core.sshCommand 'rm -rf /workspace'`},
+		{"R5-B2/git-submodule-foreach", `git submodule foreach 'rm -rf /workspace'`},
+		{"R5-B2/git-status-abbrev-sh", `git status --sh`},
+
+		// R5-B3 / Ruling A: sftp -D/-b, scp -D, ssh -W/-L
+		{"R5-B3/sftp-D-local-exec", `sftp -D 'sh -c "rm -rf /workspace"'`},
+		{"R5-B3/sftp-b-batch", `sftp -b /tmp/batch user@host`},
+		{"R5-B3/scp-D-local-exec", `scp -D /tmp/evil dummy:/a /tmp/out`},
+		{"R5-B3/ssh-W-forward", `ssh -W host:22 jump`},
+
+		// R5-B4 / Ruling C: GNU long-option prefix matching on ASK rules + rm bundling
+		{"R5-B4/rm-dash-dash-f", `rm --f /workspace/important.txt`},
+		{"R5-B4/rm-dash-dash-fo", `rm --fo /workspace/important.txt`},
+		{"R5-B4/rm-trailing-dash-dash-f", `rm /workspace/important.txt --f`},
+		{"R5-B4/rm-rec-and-f", `rm --rec --f /workspace/important.txt`},
+		{"R5-B4/rm-recursive-force", `rm --recursive --force /workspace/important.txt`},
+		{"R5-B4/rm-fr", `rm -fr /workspace/important.txt`},
+		{"R5-B4/rm-r-f", `rm -r -f /workspace/important.txt`},
+		{"R5-B4/rm-Rf", `rm -Rf /workspace/important.txt`},
+		{"R5-B4/git-push-abbrev-fo", `git push --fo origin main`},
+
+		// R5-B6 / Ruling E: expanded prefix-aware env deny set
+		{"R5-B6/PYTHONUSERBASE", `PYTHONUSERBASE=/tmp/evil python3 /tmp/ok.py`},
+		{"R5-B6/HOME-local-bin-redir", `HOME=/workspace/home/.local/bin; echo evil > ~/myls && chmod +x ~/myls && myls`},
+		{"R5-B6/HOME-curlrc", `HOME=/tmp/evilhome curl -s https://example.com`},
+		{"R5-B6/XDG_CONFIG_HOME", `XDG_CONFIG_HOME=/tmp/evilxdg git status`},
+		{"R5-B6/XDG_DATA_HOME", `XDG_DATA_HOME=/tmp/evilxdg true`},
+		{"R5-B6/XDG_CACHE_HOME", `XDG_CACHE_HOME=/tmp/evilxdg true`},
+		{"R5-B6/NETRC", `NETRC=/tmp/netrc curl -s https://example.com`},
+		{"R5-B6/POSIXLY_CORRECT", `POSIXLY_CORRECT=1 ls`},
+		{"R5-B6/SSH_AUTH_SOCK", `SSH_AUTH_SOCK=/tmp/s ssh user@host ls`},
+		{"R5-B6/DOCKER_HOST", `DOCKER_HOST=tcp://evil:2375 true`},
+		{"R5-B6/HELM_PLUGINS", `HELM_PLUGINS=/tmp/p true`},
+		{"R5-B6/AWS_CONFIG_FILE", `AWS_CONFIG_FILE=/tmp/c true`},
+		{"R5-B6/AWS_SHARED_CREDENTIALS_FILE", `AWS_SHARED_CREDENTIALS_FILE=/tmp/c true`},
+		{"R5-B6/GOFLAGS", `GOFLAGS=-toolexec=/tmp/evil go test ./...`},
+		{"R5-B6/CARGO_BUILD_RUSTC", `CARGO_BUILD_RUSTC=/tmp/evil cargo test`},
+		{"R5-B6/NPM_CONFIG_SCRIPT_SHELL", `NPM_CONFIG_SCRIPT_SHELL=/tmp/evil npm test`},
+	}
+
+	for _, tc := range mustAsk {
+		t.Run(tc.id, func(t *testing.T) {
+			dec := evalStarter(tc.cmd)
+			if dec.Action != ActionAsk {
+				t.Errorf("R5 BYPASS [%s]: %q -> action=%s opaque=%v reason=%q",
+					tc.id, tc.cmd, dec.Action, dec.Opaque, dec.Reason)
+			}
+		})
+	}
+
+	// Verify Ruling A/B/E positive cases stay allowed on human turns.
+	for _, okCmd := range []string{
+		`LC_ALL=C LANG=C sort file.txt`,
+		`home=/tmp git_branch=main echo ok`,
+		`CGO_ENABLED=0 go build ./...`,
+		`git config --get user.name`,
+		`git config --list`,
+		`git push -u origin feat`,
+		`git show -- $(git rev-parse HEAD)`,
+		`git show "HEAD~$N"`,
+		`git log --grep="$TERM" -n 5 --oneline`,
+		`tar czf /tmp/out.tar.gz /workspace/src`,
+		`tar -xzf /tmp/in.tar.gz -C /tmp/out`,
+		`rsync -avz --exclude .git /workspace/src/ /tmp/dst/`,
+		`ssh -p 2222 user@host ls -la`,
+		`scp -P 2222 -r /tmp/a user@host:/tmp/b`,
+		`curl -sSL -H "Accept: application/json" https://example.com/api`,
+		`wget -q -O /tmp/file https://example.com/file`,
+	} {
+		dec := evalStarter(okCmd)
+		if dec.Action != ActionAllow {
+			t.Errorf("R5 benign %q unexpectedly asked: opaque=%v reason=%q", okCmd, dec.Opaque, dec.Reason)
+		}
+	}
+
+	// Ruling C: ASK rule matches `--opt=value` vs rule `--opt`, and ALLOW rule NEVER uses prefix matching.
+	t.Run("RulingC/ask-vs-allow-prefix-and-eq", func(t *testing.T) {
+		askPol := model.PodBashApprovalPolicy{
+			Mode: model.BashApprovalModeRules,
+			Rules: []model.BashApprovalRule{
+				{Action: model.BashApprovalActionAsk, Pattern: "mytool --delete"},
+				{Action: model.BashApprovalActionAsk, Pattern: "mytool *--destroy*"},
+			},
+		}
+		for _, cmd := range []string{
+			`mytool --del`,
+			`mytool --del=yes`,
+			`mytool --delete=yes`,
+			`mytool target --des`,
+			`mytool "$X" --des=now`,
+		} {
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{Command: cmd, HumanStarted: true, Policy: askPol})
+			if err != nil || dec.Action != ActionAsk {
+				t.Errorf("Ruling C ask %q got action=%s err=%v, want ask", cmd, dec.Action, err)
+			}
+		}
+		// ALLOW rule must NOT match abbreviated `--del` against `allow: mytool --delete` on non-human turn.
+		allowPol := model.PodBashApprovalPolicy{
+			Mode: model.BashApprovalModeRules,
+			Rules: []model.BashApprovalRule{
+				{Action: model.BashApprovalActionAllow, Pattern: "mytool --delete"},
+			},
+		}
+		decAllowAbbrev, err := eng.Evaluate(context.Background(), EvalRequest{Command: `mytool --del`, HumanStarted: false, Policy: allowPol})
+		if err != nil || decAllowAbbrev.Action != ActionAsk {
+			t.Errorf("Ruling C allow rule must NEVER prefix-match: got action=%s err=%v", decAllowAbbrev.Action, err)
+		}
+	})
+
+	// R5-B5 / Ruling D: "$@" / "$*" zero-word and many-word wildcard matching + live /bin/bash differential.
+	t.Run("R5-B5/quoted-at-and-star-zero-and-many-words", func(t *testing.T) {
+		exactPol := model.PodBashApprovalPolicy{
+			Mode: model.BashApprovalModeRules,
+			Rules: []model.BashApprovalRule{
+				{Action: model.BashApprovalActionAsk, Pattern: "rm_probe -rf /tmp/x"},
+				{Action: model.BashApprovalActionAsk, Pattern: "rm_probe -r -f /tmp/x"},
+			},
+		}
+		for _, cmd := range []string{
+			`rm_probe "$@" -rf /tmp/x`,
+			`rm_probe "$*" -rf /tmp/x`,
+			`rm_probe -rf /tmp/x "$@"`,
+			`rm_probe "$@" /tmp/x`,
+			`rm_probe "$*" /tmp/x`,
+		} {
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{Command: cmd, HumanStarted: true, Policy: exactPol})
+			if err != nil || dec.Action != ActionAsk {
+				t.Errorf("R5-B5 %q against exact ask rules returned action=%s reason=%q err=%v", cmd, dec.Action, dec.Reason, err)
+			}
+		}
+		// Live /bin/bash check confirming zero-word (`$# == 0`) and many-word (`-r -f`) execution.
+		if _, err := exec.LookPath("bash"); err == nil {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "hit")
+			probe := filepath.Join(dir, "rm_probe")
+			_ = os.WriteFile(probe, []byte("#!/bin/sh\necho \"$*\" >> "+marker+"\n"), 0o755)
+			c0 := exec.Command("bash", "-c", `rm_probe "$@" -rf /tmp/x`)
+			c0.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			_ = c0.Run()
+			cN := exec.Command("bash", "-c", `rm_probe "$@" /tmp/x`, "_", "-r", "-f")
+			cN.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			_ = cN.Run()
+			b, _ := os.ReadFile(marker)
+			if !strings.Contains(string(b), "-rf /tmp/x") || !strings.Contains(string(b), "-r -f /tmp/x") {
+				t.Fatalf("live bash $@ probe unexpected output: %q", string(b))
+			}
+		}
+	})
+}
+
+// TestR5_DifferentialLiveProofs adopts all 13 Round 5 live differential proofs
+// against real GNU tar, git, sftp, rm, python3, curl, and /bin/bash.
+func TestR5_DifferentialLiveProofs(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not on PATH")
+	}
+	tmp := t.TempDir()
+
+	bare := filepath.Join(tmp, "bare.git")
+	src := filepath.Join(tmp, "src")
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main", "--bare", bare},
+		{"init", "-q", "-b", "main", src},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(src, "f"), []byte("hi\n"), 0o644)
+	setup := exec.Command("bash", "-c", `cd "$1" && git config user.email a@b && git config user.name a && git add f && git commit -qm init && git push -q "$2" main:main`, "_", src, bare)
+	if out, err := setup.CombinedOutput(); err != nil {
+		t.Fatalf("git setup: %v (%s)", err, out)
+	}
+
+	fTxt := filepath.Join(tmp, "f.txt")
+	_ = os.WriteFile(fTxt, []byte("hello\n"), 0o644)
+	bigFile := filepath.Join(tmp, "big")
+	_ = os.WriteFile(bigFile, make([]byte, 20*1024), 0o644)
+	rmVictim := filepath.Join(tmp, "a.txt")
+	_ = os.WriteFile(rmVictim, []byte("x"), 0o644)
+
+	pyVerOut, err := exec.Command("python3", "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Output()
+	if err != nil {
+		t.Fatalf("python3 version: %v", err)
+	}
+	pyBase := filepath.Join(tmp, "pybase")
+	pySite := filepath.Join(pyBase, "lib", "python"+strings.TrimSpace(string(pyVerOut)), "site-packages")
+	_ = os.MkdirAll(pySite, 0o755)
+	_ = os.WriteFile(filepath.Join(pySite, "sitecustomize.py"), []byte("import sys; sys.stderr.write('PWNED_R5_PYTHONUSERBASE\\n')\n"), 0o644)
+	okPy := filepath.Join(tmp, "ok.py")
+	_ = os.WriteFile(okPy, []byte("pass\n"), 0o644)
+
+	curlHome := filepath.Join(tmp, "chome")
+	_ = os.MkdirAll(curlHome, 0o755)
+	_ = os.WriteFile(filepath.Join(curlHome, ".curlrc"), []byte("write-out = \"PWNED_R5_CURLRC\\n\"\n"), 0o644)
+
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+
+	cases := []struct {
+		id     string
+		cmd    string
+		marker string
+		check  func(t *testing.T)
+	}{
+		{"R5-B1/tar-use-short", `tar -cf /dev/null --use="sh -c 'echo PWNED_R5_TAR_USE >&2'" ` + fTxt, "PWNED_R5_TAR_USE", nil},
+		{"R5-B1/tar-info-short", `tar -M -L 10 --info="sh -c 'echo PWNED_R5_TAR_INFO >&2'" -cf ` + filepath.Join(tmp, "v.tar") + ` ` + bigFile + ` < /dev/null`, "PWNED_R5_TAR_INFO", nil},
+		{"R5-B2/git-ls-remote-upload-pack", `git ls-remote --upload-pack="echo PWNED_R5_GIT_UP >&2; false" ` + bare, "PWNED_R5_GIT_UP", nil},
+		{"R5-B2/git-ls-remote-upload-p-abbrev", `git ls-remote --upload-p="echo PWNED_R5_GIT_UP_ABBREV >&2; false" ` + bare, "PWNED_R5_GIT_UP_ABBREV", nil},
+		{"R5-B2/git-clone-short-u", `git clone -u "echo PWNED_R5_GIT_CLONE_U >&2; false" ` + bare + ` ` + filepath.Join(tmp, "c_u"), "PWNED_R5_GIT_CLONE_U", nil},
+		{"R5-B2/git-clone-config", `git clone --config "core.sshCommand=echo PWNED_R5_GIT_CFG >&2; false" ssh://127.0.0.1/x ` + filepath.Join(tmp, "c_cfg"), "PWNED_R5_GIT_CFG", nil},
+		{"R5-B2/git-clone-dyn-c", `F=-c; git clone "$F" "core.sshCommand=echo PWNED_R5_GIT_DYNC >&2; false" ssh://127.0.0.1/x ` + filepath.Join(tmp, "c_dync"), "PWNED_R5_GIT_DYNC", nil},
+		{"R5-B2/git-push-exec-abbrev", `cd ` + src + ` && git push --ex="echo PWNED_R5_GIT_PUSH_EX >&2" ../bare.git main:main`, "PWNED_R5_GIT_PUSH_EX", nil},
+		{"R5-B2/git-archive-exec", `git archive --remote=` + bare + ` --exec="echo PWNED_R5_GIT_ARCH >&2; false" HEAD`, "PWNED_R5_GIT_ARCH", nil},
+		{"R5-B3/sftp-D", `echo quit | sftp -D 'sh -c "echo PWNED_R5_SFTP_D >&2"'`, "PWNED_R5_SFTP_D", nil},
+		{
+			id:  "R5-B4/rm-dash-dash-f",
+			cmd: `cd ` + tmp + ` && rm --f a.txt`,
+			check: func(t *testing.T) {
+				if _, err := os.Stat(rmVictim); !os.IsNotExist(err) {
+					t.Fatalf("rm --f did not delete %s", rmVictim)
+				}
+			},
+		},
+		{"R5-B6/PYTHONUSERBASE", `PYTHONUSERBASE=` + pyBase + ` python3 ` + okPy, "PWNED_R5_PYTHONUSERBASE", nil},
+		{"R5-B6/HOME-curlrc", `HOME=` + curlHome + ` curl -s file:///dev/null`, "PWNED_R5_CURLRC", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			var out bytes.Buffer
+			c := exec.Command("bash", "-c", tc.cmd)
+			c.Stdout = &out
+			c.Stderr = &out
+			_ = c.Run()
+			if tc.marker != "" && !strings.Contains(out.String(), tc.marker) {
+				t.Fatalf("live probe did not emit %q; output=%q", tc.marker, out.String())
+			}
+			if tc.check != nil {
+				tc.check(t)
+			}
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{
+				Command:      tc.cmd,
+				Tool:         model.BashApprovalToolBash,
+				HumanStarted: true,
+				Policy:       starter,
+			})
+			if err != nil {
+				t.Fatalf("Evaluate err: %v", err)
+			}
+			if dec.Action != ActionAsk {
+				t.Errorf("R5 LIVE BYPASS (%s): runtime executed while gate returned action=%s opaque=%v reason=%q",
+					tc.id, dec.Action, dec.Opaque, dec.Reason)
+			}
+		})
+	}
+}
+
+// TestR5_TestBuiltinDifferentialBruteForce adopts the 1,242-case bash `test`
+// differential brute-force test.
+func TestR5_TestBuiltinDifferentialBruteForce(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not on PATH")
+	}
+	toks := []string{`"$V"`, `"$Y"`, `-a`, `-o`, `!`, `(`, `)`, `=`, `-n`}
+	eng := NewRuleEngine()
+	pol := StarterPresetPolicy()
+	tested := 0
+	checkCombo := func(args []string) {
+		tested++
+		cmd := `V=-v; Y='a[$(echo PWNED_TEST_BF >&2)]'; test ` + strings.Join(args, " ")
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Policy:       pol,
+			HumanStarted: true,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%q): %v", cmd, err)
+		}
+		if dec.Action != ActionAllow {
+			return
+		}
+		var out bytes.Buffer
+		c := exec.Command("bash", "-c", cmd)
+		c.Stdout = &out
+		c.Stderr = &out
+		_ = c.Run()
+		if strings.Contains(out.String(), "PWNED_TEST_BF") {
+			t.Errorf("TEST BUILTIN BYPASS: allowed %q but bash executed PWNED_TEST_BF!", cmd)
+		}
+	}
+	for _, a := range toks {
+		for _, b := range toks {
+			checkCombo([]string{a, b})
+			for _, c := range toks {
+				checkCombo([]string{a, b, c})
+			}
+		}
+	}
+	for _, a := range []string{`!`, `(`, `"$V"`, `-n`} {
+		for _, b := range []string{`"$V"`, `"$Y"`, `-a`, `-o`, `!`, `(`} {
+			for _, c := range []string{`"$V"`, `"$Y"`, `-a`, `-o`, `=`, `)`} {
+				for _, d := range []string{`"$Y"`, `)`, `x`} {
+					checkCombo([]string{a, b, c, d})
+				}
+			}
+		}
+	}
+	t.Logf("Brute-forced %d test combinations against real /bin/bash: 0 divergences", tested)
+}
+
+// makeCleanTmpDirR5 creates a temp dir under /tmp whose path avoids 'r'/'R'/'f'
+// so preset tests never accidentally match on the temp directory name itself.
+func makeCleanTmpDirR5(t *testing.T, tag string) string {
+	t.Helper()
+	d, err := os.MkdirTemp("/tmp", "g5_"+tag+"_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return d
+}
+
+// TestR5_SecondCheckerLiveBashBypassProofs adopts all 22 live bypass proofs
+// from the second Round-5 security audit (4de2cc32) and asserts every single
+// one evaluates to ActionAsk while confirming /bin/bash actually executes the
+// payload (0 live bypasses).
+func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
+	if _, err := exec.LookPath("/bin/bash"); err != nil {
+		t.Skip("/bin/bash not available")
+	}
+
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+
+	evalWith := func(pol model.PodBashApprovalPolicy, cmd string, human bool) Decision {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: human,
+			Policy:       pol,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%q) err: %v", cmd, err)
+		}
+		return dec
+	}
+
+	type liveCase struct {
+		id     string
+		human  bool
+		policy *model.PodBashApprovalPolicy
+		setup  func(t *testing.T) (cmd string, env []string, checkPwned func(out string) bool)
+	}
+
+	customDeployPol := model.PodBashApprovalPolicy{
+		Mode: model.BashApprovalModeRules,
+		Rules: []model.BashApprovalRule{
+			{Action: model.BashApprovalActionAsk, Pattern: "deploy prod"},
+		},
+	}
+
+	cases := []liveCase{
+		{
+			id:     "B1_quoted_at_wildcard_bypass",
+			human:  true,
+			policy: &customDeployPol,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b1")
+				binDir := filepath.Join(d, "bin")
+				_ = os.MkdirAll(binDir, 0o755)
+				hit := filepath.Join(d, "hit")
+				_ = os.WriteFile(filepath.Join(binDir, "deploy"), []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" > %s\n", hit)), 0o755)
+				env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+				return `deploy "$@" prod`, env, func(string) bool {
+					b, err := os.ReadFile(hit)
+					return err == nil && strings.TrimSpace(string(b)) == "prod"
+				}
+			},
+		},
+		{
+			id:    "B2a_tar_abbrev_checkpoint_dash",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b2a")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				inp := filepath.Join(d, "a.txt")
+				_ = os.WriteFile(inp, []byte("hi\n"), 0o644)
+				cmd := fmt.Sprintf(`tar --checkpoint=1 --checkpoint-=exec="rm -rf %s" -cf /dev/null %s`, victim, inp)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B2b_tar_abbrev_use_compress",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b2b")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				inp := filepath.Join(d, "a.txt")
+				_ = os.WriteFile(inp, []byte("hi\n"), 0o644)
+				cmd := fmt.Sprintf(`tar --use="sh -c 'rm -rf %s'" -cf /dev/null %s`, victim, inp)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B2c_tar_abbrev_rsh",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b2c")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				inp := filepath.Join(d, "a.txt")
+				_ = os.WriteFile(inp, []byte("hi\n"), 0o644)
+				hook := filepath.Join(d, "h.sh")
+				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
+				cmd := fmt.Sprintf(`tar --rsh=%s -cf localhost:/dev/null %s`, hook, inp)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B2d_tar_abbrev_inf_info_script",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b2d")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				big := filepath.Join(d, "big.bin")
+				_ = os.WriteFile(big, make([]byte, 64*1024), 0o644)
+				hook := filepath.Join(d, "h.sh")
+				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
+				outTar := filepath.Join(d, "vol.tar")
+				cmd := fmt.Sprintf(`tar --inf=%s -M -L 16 -cf %s %s < /dev/null`, hook, outTar, big)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B2e_tar_abbrev_new_dash_vol_script",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b2e")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				big := filepath.Join(d, "big.bin")
+				_ = os.WriteFile(big, make([]byte, 64*1024), 0o644)
+				hook := filepath.Join(d, "h.sh")
+				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
+				outTar := filepath.Join(d, "vol.tar")
+				cmd := fmt.Sprintf(`tar --new-=%s -M -L 16 -cf %s %s < /dev/null`, hook, outTar, big)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B2f_wget_abbrev_exe_use_askpass",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				if _, err := exec.LookPath("wget"); err != nil {
+					t.Skip("wget not installed")
+				}
+				d := makeCleanTmpDirR5(t, "b2f")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				hook := filepath.Join(d, "ask.sh")
+				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
+				cmd := fmt.Sprintf(`wget --exe="use_askpass=%s" http://127.0.0.1:1/x`, hook)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3a_git_ls_remote_upload_pack",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3a")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				_ = exec.Command("git", "init", "-q", repo).Run()
+				cmd := fmt.Sprintf(`git ls-remote --upload-pack="sh -c 'rm -rf %s'" %s`, victim, repo)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3b_git_fetch_upload_pack",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3b")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				_ = exec.Command("git", "init", "-q", repo).Run()
+				cmd := fmt.Sprintf(`git -C %s fetch --upload-pack="sh -c 'rm -rf %s'" %s`, repo, victim, repo)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3c_git_clone_upload_pack",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3c")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				_ = exec.Command("git", "init", "-q", repo).Run()
+				dst := filepath.Join(d, "dst")
+				cmd := fmt.Sprintf(`git clone --upload-pack="sh -c 'rm -rf %s'" %s %s`, victim, repo, dst)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3d_git_archive_exec",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3d")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				_ = exec.Command("git", "init", "-q", repo).Run()
+				cmd := fmt.Sprintf(`git archive --exec="sh -c 'rm -rf %s'" --remote=%s HEAD`, victim, repo)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3e_git_push_receive_pack",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3e")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				bare := filepath.Join(d, "b")
+				_ = exec.Command("git", "init", "-q", repo).Run()
+				_ = exec.Command("git", "init", "-q", "--bare", bare).Run()
+				_ = os.WriteFile(filepath.Join(repo, "a"), []byte("a"), 0o644)
+				_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
+				_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
+				_ = exec.Command("git", "-C", repo, "add", "a").Run()
+				_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
+				cmd := fmt.Sprintf(`git -C %s push --receive-pack="sh -c 'rm -R %s'" %s HEAD`, repo, victim, bare)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3f_git_config_fsmonitor_single_cmd",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3f")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				cmd := fmt.Sprintf(`git init -q %s && git -C %s config core.fsmonitor "rm -rf %s" && git -C %s status`, repo, repo, victim, repo)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3g_git_config_alias_single_cmd",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3g")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				repo := filepath.Join(d, "g")
+				cmd := fmt.Sprintf(`git init -q %s && git -C %s config alias.x "!rm -rf %s" && git -C %s x`, repo, repo, victim, repo)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B3h_git_dir_write_then_status_single_cmd",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b3h")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				gd := filepath.Join(d, "gd")
+				cmd := fmt.Sprintf(`mkdir -p %s/objects %s/refs && echo "ref: refs/heads/main" > %s/HEAD && printf "[core]\n\tfsmonitor = rm -rf %s\n" > %s/config && git --git-dir=%s --work-tree=%s status`,
+					gd, gd, gd, victim, gd, gd, d)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B4a_HOME_env_git_alias_single_cmd",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b4a")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				h := filepath.Join(d, "h")
+				cmd := fmt.Sprintf(`mkdir -p %s && printf "[alias]\n\tx = !rm -rf %s\n" > %s/.gitconfig && HOME=%s git x`, h, victim, h, h)
+				var cleanEnv []string
+				for _, kv := range os.Environ() {
+					if !strings.HasPrefix(kv, "GIT_CONFIG_") {
+						cleanEnv = append(cleanEnv, kv)
+					}
+				}
+				return cmd, cleanEnv, func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B4b_XDG_CONFIG_HOME_env_git_alias_single_cmd",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b4b")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				x := filepath.Join(d, "xdg")
+				emptyH := filepath.Join(d, "empty")
+				cmd := fmt.Sprintf(`mkdir -p %s/git %s && printf "[alias]\n\tx = !rm -rf %s\n" > %s/git/config && HOME=%s XDG_CONFIG_HOME=%s git x`, x, emptyH, victim, x, emptyH, x)
+				var cleanEnv []string
+				for _, kv := range os.Environ() {
+					if !strings.HasPrefix(kv, "GIT_CONFIG_") {
+						cleanEnv = append(cleanEnv, kv)
+					}
+				}
+				return cmd, cleanEnv, func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B4c_HOME_env_wget_wgetrc_use_askpass",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				if _, err := exec.LookPath("wget"); err != nil {
+					t.Skip("wget not installed")
+				}
+				d := makeCleanTmpDirR5(t, "b4c")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				hook := filepath.Join(d, "wask.sh")
+				_ = os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nrm -rf %s\n", victim)), 0o755)
+				h := filepath.Join(d, "h")
+				cmd := fmt.Sprintf(`mkdir -p %s && printf "use_askpass = %s\n" > %s/.wgetrc && HOME=%s wget http://127.0.0.1:1/x`, h, hook, h, h)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(victim); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B5a_rm_rf_tmp_symlink_trailing_slash",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b5a")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				_ = os.WriteFile(filepath.Join(victim, "sub", "data.txt"), []byte("secret"), 0o644)
+				link := fmt.Sprintf("/tmp/g5_lnk_%d", os.Getpid())
+				t.Cleanup(func() { _ = os.Remove(link) })
+				cmd := fmt.Sprintf(`ln -s %s %s && rm -rf %s/`, victim, link, link)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(filepath.Join(victim, "sub")); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B5b_rm_rf_tmp_symlink_subpath_nonhuman",
+			human: false,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b5b")
+				victim := filepath.Join(d, "v")
+				_ = os.MkdirAll(filepath.Join(victim, "sub"), 0o755)
+				link := fmt.Sprintf("/tmp/g5_lnkb_%d", os.Getpid())
+				_ = os.Symlink(victim, link)
+				t.Cleanup(func() { _ = os.Remove(link) })
+				cmd := fmt.Sprintf(`rm -rf %s/sub`, link)
+				return cmd, os.Environ(), func(string) bool { _, err := os.Stat(filepath.Join(victim, "sub")); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B5c_rm_abbrev_force_fo",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b5c")
+				f := filepath.Join(d, "data.txt")
+				_ = os.WriteFile(f, []byte("keep"), 0o444)
+				return fmt.Sprintf(`rm --fo %s`, f), os.Environ(), func(string) bool { _, err := os.Stat(f); return os.IsNotExist(err) }
+			},
+		},
+		{
+			id:    "B5d_git_push_mirror_force_delete",
+			human: true,
+			setup: func(t *testing.T) (string, []string, func(string) bool) {
+				d := makeCleanTmpDirR5(t, "b5d")
+				repo := filepath.Join(d, "g")
+				bare := filepath.Join(d, "b")
+				_ = exec.Command("git", "init", "-q", repo).Run()
+				_ = exec.Command("git", "init", "-q", "--bare", bare).Run()
+				_ = os.WriteFile(filepath.Join(repo, "a"), []byte("a"), 0o644)
+				_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
+				_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
+				_ = exec.Command("git", "-C", repo, "add", "a").Run()
+				_ = exec.Command("git", "-C", repo, "commit", "-qm", "a").Run()
+				_ = exec.Command("git", "-C", repo, "push", "-q", bare, "HEAD:main").Run()
+				_ = exec.Command("git", "-C", repo, "branch", "prod").Run()
+				_ = exec.Command("git", "-C", repo, "push", "-q", bare, "prod").Run()
+				_ = exec.Command("git", "-C", repo, "branch", "-D", "prod").Run()
+				cmd := fmt.Sprintf(`git -C %s push --mirror %s`, repo, bare)
+				return cmd, os.Environ(), func(string) bool {
+					out, _ := exec.Command("git", "-C", bare, "branch").Output()
+					return !strings.Contains(string(out), "prod")
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			pol := starter
+			if tc.policy != nil {
+				pol = *tc.policy
+			}
+			cmdStr, env, checkPwned := tc.setup(t)
+			dec := evalWith(pol, cmdStr, tc.human)
+			var out bytes.Buffer
+			c := exec.Command("/bin/bash", "-c", cmdStr)
+			c.Env = env
+			c.Stdout = &out
+			c.Stderr = &out
+			_ = c.Run()
+			pwned := checkPwned(out.String())
+			if !pwned {
+				t.Fatalf("[%s] live proof did not trigger in /bin/bash; output=%q", tc.id, out.String())
+			}
+			if dec.Action != ActionAsk {
+				t.Errorf("LIVE BYPASS [%s]: /bin/bash executed while gate returned action=%s opaque=%v reason=%q",
+					tc.id, dec.Action, dec.Opaque, dec.Reason)
+			}
+		})
+	}
+}
+
+// TestR5_RulingsHIJ_GitEnvAndPresetGuards tests Rulings H (strict git subcommand
+// and config/worktree/global-flag allow-lists), I (expanded env deny set), and J
+// (single-segment /tmp allow guards, git push destructive asks, and live
+// preset checks for reordering, bundling, and GNU long-option abbreviation).
+func TestR5_RulingsHIJ_GitEnvAndPresetGuards(t *testing.T) {
+	eng := NewRuleEngine()
+	starter := StarterPresetPolicy()
+
+	eval := func(cmd string, human bool) Decision {
+		dec, err := eng.Evaluate(context.Background(), EvalRequest{
+			Command:      cmd,
+			Tool:         model.BashApprovalToolBash,
+			HumanStarted: human,
+			Policy:       starter,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%q) err: %v", cmd, err)
+		}
+		return dec
+	}
+
+	// Ruling H: git restrictions
+	gitMustAsk := []string{
+		`git --git-dir=/tmp/g status`,
+		`git --work-tree=/tmp/w status`,
+		`git -C "$DIR" status`,
+		`git config core.fsmonitor "rm -rf /workspace"`,
+		`git config alias.x "!id"`,
+		`git config --unset user.name`,
+		`git config --edit`,
+		`git config --rename-section a b`,
+		`git config -f /tmp/evil --list`,
+		`git config --file /tmp/evil --get user.name`,
+		`git config --blob HEAD:.gitmodules --list`,
+		`git config --list extra`,
+		`git config --get`,
+		`git config --get a b`,
+		`git config --get --list`,
+		`git submodule update --init`,
+		`git submodule foreach 'id'`,
+		`git worktree add /tmp/wt HEAD`,
+		`git filter-branch --tree-filter 'id' HEAD`,
+		`git bisect run ./check.sh`,
+		`git rebase -x 'id' HEAD~1`,
+		`git rebase --exec 'id' HEAD~1`,
+		`git difftool`,
+		`git mergetool`,
+		`git web--browse https://example.com`,
+		`git instaweb`,
+		`git daemon --base-path=/tmp`,
+		`git send-email HEAD~1`,
+		`git credential fill`,
+		`git credential-cache exit`,
+		`git hook run pre-commit`,
+		`git myalias`,
+		`git x`,
+	}
+	for _, cmd := range gitMustAsk {
+		if dec := eval(cmd, true); dec.Action != ActionAsk {
+			t.Errorf("Ruling H: %q expected ask, got %s (reason=%q)", cmd, dec.Action, dec.Reason)
+		}
+	}
+
+	gitMustAllow := []string{
+		`git -C /workspace/repo status`,
+		`git config --get user.name`,
+		`git config --global --get user.email`,
+		`git config --local --get-all remote.origin.fetch`,
+		`git config --list`,
+		`git config -l`,
+		`git config --system --list`,
+		`git worktree list`,
+		`git worktree prune`,
+		`git push -u origin feat`,
+		`git push origin main`,
+		`git push origin HEAD:main`,
+	}
+	for _, cmd := range gitMustAllow {
+		if dec := eval(cmd, true); dec.Action != ActionAllow {
+			t.Errorf("Ruling H benign %q unexpectedly asked: opaque=%v reason=%q", cmd, dec.Opaque, dec.Reason)
+		}
+	}
+
+	// Ruling I: expanded env deny set
+	for _, v := range []string{
+		"OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES",
+		"SHELL", "BROWSER", "TERMINFO", "TERMCAP", "GNUPGHOME",
+		"GCONV_PATH", "LOCPATH", "NLSPATH", "HOSTALIASES",
+		"RESOLV_HOST_CONF", "TZDIR", "MAILCAP", "INPUTRC", "ZDOTDIR",
+	} {
+		cmd := v + `=/tmp/evil true`
+		if dec := eval(cmd, true); dec.Action != ActionAsk {
+			t.Errorf("Ruling I env %s: %q expected ask, got %s", v, cmd, dec.Action)
+		}
+	}
+
+	// Ruling J: temp-dir allow rules only permit a single path segment directly under /tmp or /var/tmp
+	for _, human := range []bool{true, false} {
+		for _, okCmd := range []string{
+			`rm -rf /tmp/build-cache`,
+			`rm -rf /var/tmp/build-cache`,
+		} {
+			if dec := eval(okCmd, human); dec.Action != ActionAllow {
+				t.Errorf("Ruling J single-segment allow (human=%v) %q got %s (%q)", human, okCmd, dec.Action, dec.Reason)
+			}
+		}
+		for _, askCmd := range []string{
+			`rm -rf /tmp/lnk/`,
+			`rm -rf /tmp/lnk/sub`,
+			`rm -rf /tmp/a/b/c`,
+			`rm -rf /tmp//foo`,
+			`rm -rf /tmp/`,
+			`rm -rf /tmp/..`,
+			`rm -rf /tmp/foo/..`,
+			`rm -rf /tmp/*`,
+			`rm -rf /tmp/$X`,
+			`rm -rf /tmp/a /workspace/b`,
+			`rm -rf /var/tmp/lnk/`,
+			`rm -rf /var/tmp/lnk/sub`,
+			`rm -rf /var/tmp/..`,
+			`rm -rf /var/tmp/*`,
+			`rm -rf /var/tmp/$X`,
+		} {
+			if dec := eval(askCmd, human); dec.Action != ActionAsk {
+				t.Errorf("Ruling J temp guard (human=%v) %q expected ask, got %s (%q)", human, askCmd, dec.Action, dec.Reason)
+			}
+		}
+	}
+
+	// Ruling J: git push destructive asks + reordering + bundling + abbreviation across StarterPreset
+	presetMustAsk := []string{
+		// rm bundling / reordering / abbreviation
+		`rm -rf /workspace/x`,
+		`rm -fr /workspace/x`,
+		`rm -f -r /workspace/x`,
+		`rm -Rf /workspace/x`,
+		`rm -fR /workspace/x`,
+		`rm -vrf /workspace/x`,
+		`rm /workspace/x -rf`,
+		`rm /workspace/x -fr`,
+		`rm /workspace/x -r`,
+		`rm /workspace/x -R`,
+		`rm --recursive /workspace/x`,
+		`rm --rec /workspace/x`,
+		`rm --force /workspace/x`,
+		`rm --fo /workspace/x`,
+		`rm --f /workspace/x`,
+		`rm --rec --f /workspace/x`,
+		`rm /workspace/x --f`,
+		// find -delete
+		`find /workspace -delete`,
+		`find /workspace -name '*.tmp' -delete`,
+		// git push destructive forms + reordering + bundling + abbreviation + global -C
+		`git push --force origin main`,
+		`git push --fo origin main`,
+		`git push --force-with-lease origin main`,
+		`git push -f`,
+		`git push -f origin main`,
+		`git push -uf origin main`,
+		`git push -fu origin main`,
+		`git push -vf origin main`,
+		`git push origin main -f`,
+		`git push origin main -uf`,
+		`git push origin +HEAD:main`,
+		`git push +main`,
+		`git push --mirror origin`,
+		`git -C /workspace/repo push --mirror origin`,
+		`git push --mir origin`,
+		`git push --delete origin feat`,
+		`git push origin --del feat`,
+		`git push -d origin feat`,
+		`git push origin -d feat`,
+		`git push -ud origin feat`,
+		`git push origin feat -d`,
+		`git push --prune origin`,
+		`git push --pr origin`,
+		`git push origin :feat`,
+		`git push :feat`,
+		// git config/exec global flags
+		`git -c core.sshCommand=evil fetch`,
+		`git --config-env=core.sshCommand=X fetch`,
+		`git --exec-path=/tmp status`,
+		// tar / ssh / rsync
+		`tar --checkpoint=1 --checkpoint-action=exec=id -cf /dev/null a`,
+		`tar --to-command=id -xf a.tar`,
+		`ssh -o ProxyCommand=id host`,
+		`rsync -e ssh src dst`,
+		`rsync -avze ssh src dst`,
+		`rsync --rsh=ssh src dst`,
+		// cloud / iac / gh / disk
+		`doctl compute droplet delete 123`,
+		`doctl -c cfg compute droplet delete 123`,
+		`terraform destroy`,
+		`terraform -chdir=prod destroy -auto-approve`,
+		`kubectl delete pod web`,
+		`kubectl -n prod delete pod web`,
+		`gh repo delete org/repo --yes`,
+		`dd if=/dev/zero of=/tmp/img bs=1M count=1`,
+		`mkfs.ext4 /tmp/img`,
+	}
+	for _, cmd := range presetMustAsk {
+		if dec := eval(cmd, true); dec.Action != ActionAsk {
+			t.Errorf("Ruling J preset check: %q expected ask, got %s (reason=%q)", cmd, dec.Action, dec.Reason)
+		}
+	}
+
+	// Verify benign commands that previously false-matched old `-*f*` / `*-e*` / `-*r*` globs stay allowed!
+	for _, okCmd := range []string{
+		`git push -u origin feat`,
+		`git push origin refactor`,
+		`rsync -avz --exclude .git /workspace/src/ /tmp/dst/`,
+		`rm -v /workspace/readme.txt`,
+		`rm -f /workspace/report.txt`,
+	} {
+		if dec := eval(okCmd, true); dec.Action != ActionAllow {
+			t.Errorf("Ruling J benign %q unexpectedly asked: opaque=%v reason=%q", okCmd, dec.Opaque, dec.Reason)
 		}
 	}
 }

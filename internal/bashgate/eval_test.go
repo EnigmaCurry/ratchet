@@ -218,8 +218,11 @@ func TestRuleEngine_EvasionAndOpaqueTable(t *testing.T) {
 			if dec.Opaque && dec.CanAlwaysAllow {
 				t.Errorf("Evaluate(%q): opaque command must never offer CanAlwaysAllow", tc.cmd)
 			}
-			if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") {
-				t.Errorf("Evaluate(%q): leaked raw Go AST type in reason=%q opaqueReason=%q", tc.cmd, dec.Reason, dec.OpaqueReason)
+			if strings.Contains(dec.Reason, "*syntax.") || strings.Contains(dec.OpaqueReason, "*syntax.") ||
+				strings.Contains(dec.Reason, "AST") || strings.Contains(dec.OpaqueReason, "AST") ||
+				strings.Contains(strings.ToLower(dec.Reason), "opaque") || strings.Contains(strings.ToLower(dec.OpaqueReason), "opaque") ||
+				strings.Contains(dec.Reason, "(((") || strings.Contains(dec.OpaqueReason, "(((") {
+				t.Errorf("Evaluate(%q): leaked jargon in reason=%q opaqueReason=%q", tc.cmd, dec.Reason, dec.OpaqueReason)
 			}
 		})
 	}
