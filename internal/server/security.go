@@ -1111,6 +1111,9 @@ func (s *Server) onPodUnlocked(ctx context.Context, podID string) {
 	}
 	bg := context.WithoutCancel(ctx)
 	s.deps.Actor.RecoverPodInterruptedTurns(bg, podID)
+	if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
+		aprActor.SweepPodExpiredApprovals(bg, podID)
+	}
 	if waker, ok := s.deps.Actor.(interface {
 		WakePendingForPod(context.Context, string)
 	}); ok {
@@ -1137,6 +1140,11 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 		if bots, berr := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); berr == nil {
 			for _, b := range bots {
 				s.deps.Actor.StopBot(b.ID)
+			}
+		}
+		if tasks, terr := s.deps.Store.ListTasksByPod(r.Context(), pod.ID); terr == nil {
+			for _, tk := range tasks {
+				s.deps.Actor.StopBot(tk.ID)
 			}
 		}
 	}

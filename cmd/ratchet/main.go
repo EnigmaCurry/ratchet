@@ -409,6 +409,11 @@ func main() {
 				engine.StopBot(b.ID)
 			}
 		}
+		if tasks, terr := st.ListTasksByPod(ctx, pod.ID); terr == nil {
+			for _, tk := range tasks {
+				engine.StopBot(tk.ID)
+			}
+		}
 		_ = sb.ResetPodVM(ctx, pod)
 		if vmSt, serr := sb.PodStatus(ctx, pod); serr == nil {
 			hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: vmSt})

@@ -308,6 +308,9 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}", s.withPodAccess(model.PodRoleViewer, s.handleGetPod))
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
 	authed.HandleFunc("PUT /api/pods/{podID}/firewall", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodFirewall))
+	authed.HandleFunc("PUT /api/pods/{podID}/bash-approval-policy", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodBashApprovalPolicy))
+	authed.HandleFunc("POST /api/pods/{podID}/bash-approval-policy/test", s.withPodAccess(model.PodRoleViewer, s.handleTestPodBashApprovalPolicy))
+	authed.HandleFunc("GET /api/bash-approval/preset", s.handleGetBashApprovalPreset)
 	authed.HandleFunc("POST /api/pods/{podID}/sandbox-image/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodSandboxImage))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
@@ -371,6 +374,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/bots/{botID}/speech", s.withBotAccess(model.PodRoleViewer, s.handleListBotSpeech))
 	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.withBotAccess(model.PodRoleEditor, s.handleSubmitInterviewReply))
 	authed.HandleFunc("POST /api/bots/{botID}/secret", s.withBotAccess(model.PodRoleEditor, s.handleSubmitSecret))
+	authed.HandleFunc("POST /api/bots/{botID}/approvals/{approvalID}", s.withBotAccess(model.PodRoleOwner, s.handleResolveBashApproval))
 	authed.HandleFunc("POST /api/bots/{botID}/alerts/{alertID}/dismiss", s.withBotAccess(model.PodRoleEditor, s.handleDismissBotAlert))
 	authed.HandleFunc("POST /api/bots/{botID}/stop", s.withBotAccess(model.PodRoleEditor, s.handleStopBot))
 	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.withBotAccess(model.PodRoleEditor, s.handleResumeHops))
@@ -1100,6 +1104,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	approvalCounts := s.pendingApprovalCountMap(r.Context())
 	out := make([]model.PodWithDetails, 0, len(pods))
 	for _, p := range pods {
 		vm := s.podVMStatus(r.Context(), p)
@@ -1125,11 +1130,12 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out = append(out, model.PodWithDetails{
-			Pod:             p,
-			MemberRole:      s.resolvePodMemberRole(r.Context(), p, u),
-			VMStatus:        vm,
-			Bots:            bots,
-			ServicesSummary: s.podServicesSummary(p, vm, locked),
+			Pod:                  p,
+			MemberRole:           s.resolvePodMemberRole(r.Context(), p, u),
+			VMStatus:             vm,
+			Bots:                 bots,
+			ServicesSummary:      s.podServicesSummary(p, vm, locked),
+			PendingApprovalCount: approvalCounts[p.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1543,10 +1549,11 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	pod.Locked = vm.Locked
 	s.decoratePodSandboxImage(&pod)
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
-		Pod:        pod,
-		MemberRole: s.resolvePodMemberRole(r.Context(), pod, u),
-		VMStatus:   vm,
-		Bots:       bots,
+		Pod:                  pod,
+		MemberRole:           s.resolvePodMemberRole(r.Context(), pod, u),
+		VMStatus:             vm,
+		Bots:                 bots,
+		PendingApprovalCount: s.pendingApprovalCountForPod(r.Context(), pod.ID),
 	})
 }
 
@@ -1618,6 +1625,20 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.EgressPolicy = &cleanPol
 	} else {
 		req.EgressPolicy = existing.EgressPolicy
+	}
+	if body.BashApprovalPolicy != nil {
+		if s.isPodLocked(existing) {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		cleanPol, err := model.NormalizeAndValidateBashApprovalPolicy(body.BashApprovalPolicy)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.BashApprovalPolicy = &cleanPol
+	} else {
+		req.BashApprovalPolicy = existing.BashApprovalPolicy
 	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -3324,6 +3345,14 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Archived && s.deps.Actor != nil {
 		s.deps.Actor.StopBot(bot.ID)
+		if tasks, terr := s.deps.Store.ListTasksByParent(r.Context(), bot.ID); terr == nil {
+			for _, tk := range tasks {
+				s.deps.Actor.StopBot(tk.ID)
+			}
+		}
+		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
+			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
+		}
 		bot.State = model.BotStateSleeping
 		bot.CurrentActivity = ""
 	}
@@ -3502,10 +3531,11 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, model.ThreadResponse{
-		Messages:     msgs,
-		Checkpoints:  cps,
-		PausedEvents: paused,
-		Live:         live,
+		Messages:         msgs,
+		Checkpoints:      cps,
+		PausedEvents:     paused,
+		PendingApprovals: s.pendingApprovalPromptsForBot(r.Context(), botID),
+		Live:             live,
 	})
 }
 
