@@ -5,6 +5,7 @@
 dotenv_load() {
     local file="$1" line key val
     while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
         line="${line#"${line%%[![:space:]]*}"}"
         [[ -z "$line" || "$line" == \#* ]] && continue
         line="${line#export }"
