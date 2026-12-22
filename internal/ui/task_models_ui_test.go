@@ -513,33 +513,106 @@ const makeConfirmForm = () => {
 	}
 }
 
-// TestModalFocusTrap verifies B4-D1's modal Tab/Shift+Tab focus trap directly
-// against the bundled dist/app.js.
+// TestModalFocusTrap verifies B4-D1 and B5-D1 modal Tab/Shift+Tab focus trap
+// directly against the bundled dist/app.js, including:
+//   - hidden-ancestor (display:none / getClientRects() === 0) exclusion
+//   - closed <details> exclusion (while keeping <summary> and open <details> children)
+//   - visibility:hidden, disabled, inert, and tabindex=-1 exclusion
+//   - dynamic content appearing after modal open (recomputed on each Tab)
+//   - focus() rejection fallthrough and activeElement not in focusables
 func TestModalFocusTrap(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
 	}
 	_, sliceSection := appJSForVM(t)
-	trapSection := sliceSection("function getModalFocusableElements(modal)", "function openModal(title, bodyHTML, opts = {})")
+	trapSection := sliceSection("function isInsideClosedDetails(el, stopAt)", "function openModal(title, bodyHTML, opts = {})")
 
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 
 let activeEl = null;
-const makeBtn = (name) => ({
-  name,
-  hidden: false,
-  closest: () => null,
-  focus() { activeEl = this; },
-});
-const closeBtn = makeBtn("close");
-const cancelBtn = makeBtn("cancel");
-const confirmBtn = makeBtn("confirm");
-const outsideTa = makeBtn("outside-ta");
+const makeEl = (name, opts = {}) => {
+  const el = {
+    name,
+    tagName: opts.tagName || "BUTTON",
+    hidden: Boolean(opts.hidden),
+    disabled: Boolean(opts.disabled),
+    inert: Boolean(opts.inert),
+    tabIndex: opts.tabIndex ?? 0,
+    style: opts.style || {},
+    parentElement: opts.parent || null,
+    isConnected: opts.isConnected !== false,
+    _rects: opts.rects,
+    _unfocusable: Boolean(opts.unfocusable),
+    getAttribute(k) {
+      if (k === "tabindex" && opts.tabIndex !== undefined) return String(opts.tabIndex);
+      if (k === "inert" && this.inert) return "";
+      if (k === "hidden" && this.hidden) return "";
+      return null;
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel === "[hidden]" && cur.hidden) return cur;
+        if (sel === "[inert]" && cur.inert) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    getClientRects() {
+      if (typeof this._rects === "function") return this._rects();
+      if (Array.isArray(this._rects)) return this._rects;
+      // Mirror browser layout: empty rects when self or ancestor has display:none or closed details.
+      let cur = this;
+      while (cur) {
+        if (cur.style && cur.style.display === "none") return [];
+        if (cur.hidden) return [];
+        if (cur.parentElement && cur.parentElement.tagName === "DETAILS" && !cur.parentElement.open && cur.tagName !== "SUMMARY") return [];
+        cur = cur.parentElement;
+      }
+      return [{ width: 10, height: 10 }];
+    },
+    focus() {
+      if (this._unfocusable) return; // simulates silent browser focus() failure
+      activeEl = this;
+    },
+  };
+  return el;
+};
+
+const closeBtn = makeEl("close");
+const dropzone = makeEl("dropzone", { tagName: "DIV" });
+const hiddenWrap = { tagName: "DIV", style: { display: "none" }, parentElement: null };
+const hiddenActionBtn = makeEl("fido-decrypt", { parent: hiddenWrap });
+const hiddenToggleBtn = makeEl("fido-recovery", { parent: hiddenWrap });
+const detailsClosed = { tagName: "DETAILS", open: false, parentElement: null };
+const summaryEl = makeEl("details-summary", { tagName: "SUMMARY", parent: detailsClosed });
+const detailsChildBtn = makeEl("details-inner-btn", { parent: detailsClosed });
+const visHiddenBtn = makeEl("vis-hidden", { style: { visibility: "hidden" } });
+const disabledBtn = makeEl("disabled", { disabled: true });
+const inertWrap = { tagName: "DIV", inert: true, parentElement: null };
+const inertChildBtn = makeEl("inert-child", { parent: inertWrap });
+const negTabEl = makeEl("neg-tab", { tabIndex: -1 });
+const toggleInput1x1 = makeEl("toggle-1x1", { tagName: "INPUT", rects: [{ width: 1, height: 1 }] });
+
+let allModalEls = [
+  closeBtn,
+  dropzone,
+  summaryEl,
+  detailsChildBtn,
+  toggleInput1x1,
+  visHiddenBtn,
+  disabledBtn,
+  inertChildBtn,
+  negTabEl,
+  hiddenActionBtn,
+  hiddenToggleBtn,
+];
+const outsideTa = makeEl("outside-ta", { tagName: "TEXTAREA" });
 const modal = {
-  querySelectorAll: () => [closeBtn, cancelBtn, confirmBtn],
-  contains: (el) => el === closeBtn || el === cancelBtn || el === confirmBtn,
+  querySelectorAll: () => allModalEls,
+  contains: (el) => allModalEls.includes(el),
 };
 const sandbox = {
   isModalOpen: () => true,
@@ -549,26 +622,47 @@ const sandbox = {
 vm.createContext(sandbox);
 vm.runInContext(` + strconv.Quote(trapSection) + `, sandbox);
 
-// 1. Focus outside modal + Tab pulls focus to first element inside modal.
-activeEl = outsideTa;
+// 1. Hidden display:none ancestor, closed <details> child, visibility:hidden, disabled, inert, tabindex=-1 excluded;
+//    <summary> and 1x1 toggle input remain included!
+const initial = Array.from(sandbox.getModalFocusableElements(modal), (e) => e.name);
+assert.deepEqual(initial, ["close", "dropzone", "details-summary", "toggle-1x1"]);
+
+// 2. Tab from last visible element wraps to closeBtn (never escapes to BODY!).
+activeEl = toggleInput1x1;
 let prevented = 0;
 assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() { prevented++; } }), true);
 assert.equal(activeEl, closeBtn);
 assert.equal(prevented, 1);
 
-// 2. Focus on last element + Tab wraps to first element.
-activeEl = confirmBtn;
-assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() { prevented++; } }), true);
-assert.equal(activeEl, closeBtn);
-
-// 3. Focus on first element + Shift+Tab wraps to last element.
+// 3. Shift+Tab from closeBtn wraps to last visible element (toggleInput1x1, NOT hiddenToggleBtn!).
 activeEl = closeBtn;
 assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: true, preventDefault() { prevented++; } }), true);
-assert.equal(activeEl, confirmBtn);
+assert.equal(activeEl, toggleInput1x1);
 
-// 4. Focus on middle element + Tab lets browser advance normally.
-activeEl = cancelBtn;
-assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() { prevented++; } }), false);
+// 4. Dynamic content appears after open: hiddenWrap becomes visible AND details opens -> recomputed on Tab!
+hiddenWrap.style.display = "";
+detailsClosed.open = true;
+const expanded = Array.from(sandbox.getModalFocusableElements(modal), (e) => e.name);
+assert.deepEqual(expanded, ["close", "dropzone", "details-summary", "details-inner-btn", "toggle-1x1", "fido-decrypt", "fido-recovery"]);
+activeEl = closeBtn;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: true, preventDefault() {} }), true);
+assert.equal(activeEl, hiddenToggleBtn);
+
+// 5. focus() failure fallthrough: if last element silently refuses focus(), falls through to previous focusable!
+hiddenToggleBtn._unfocusable = true;
+activeEl = closeBtn;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: true, preventDefault() {} }), true);
+assert.equal(activeEl, hiddenActionBtn, "must fall through to next valid candidate when focus() fails");
+hiddenToggleBtn._unfocusable = false;
+
+// 6. Active element outside modal OR inside modal but no longer focusable (e.g. just disabled) gets pulled back safely!
+activeEl = outsideTa;
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() {} }), true);
+assert.equal(activeEl, closeBtn);
+
+activeEl = disabledBtn; // inside modal but not in focusables
+assert.equal(sandbox.trapModalTabKeydown({ key: "Tab", shiftKey: false, preventDefault() {} }), true);
+assert.equal(activeEl, closeBtn);
 `
 
 	cmd := exec.Command("node", "-e", script)

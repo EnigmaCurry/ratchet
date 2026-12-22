@@ -18632,22 +18632,96 @@ function setModalFooter(rootOrModal, footerHTML, opts = {}) {
   return foot;
 }
 
-function getModalFocusableElements(modal) {
-  if (!modal || typeof modal.querySelectorAll !== "function") return [];
-  const selector = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-  return Array.from(modal.querySelectorAll(selector)).filter((el) => {
-    if (!el || el.hidden) return false;
-    if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+function isInsideClosedDetails(el, stopAt) {
+  let cur = el;
+  while (cur && cur !== stopAt) {
+    const parent = cur.parentElement || cur.parentNode;
+    if (!parent || parent === stopAt) break;
+    if (String(parent.tagName || "").toUpperCase() === "DETAILS" && !parent.open) {
+      if (String(cur.tagName || "").toUpperCase() !== "SUMMARY") return true;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+function hasHiddenDisplayAncestor(el, stopAt) {
+  let cur = el;
+  while (cur && cur !== stopAt) {
+    if (cur.hidden) return true;
+    if (cur.inert) return true;
+    if (typeof cur.getAttribute === "function" && (cur.getAttribute("inert") !== null || cur.getAttribute("hidden") !== null)) {
+      return true;
+    }
+    if (cur.style && cur.style.display === "none") return true;
     if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
       try {
-        const cs = window.getComputedStyle(el);
-        if (cs.display === "none" || cs.visibility === "hidden") return false;
+        if (window.getComputedStyle(cur).display === "none") return true;
       } catch {
         /* ignore */
       }
     }
+    cur = cur.parentElement || cur.parentNode;
+  }
+  return false;
+}
+
+function getModalFocusableElements(modal) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return [];
+  const selector = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+  return Array.from(modal.querySelectorAll(selector)).filter((el) => {
+    if (!el || el.isConnected === false || el.hidden || el.disabled || el.inert) return false;
+    if (typeof el.matches === "function") {
+      try {
+        if (el.matches(":disabled")) return false;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof el.getAttribute === "function") {
+      const ti = el.getAttribute("tabindex");
+      if (ti !== null && Number(ti) < 0) return false;
+    } else if (typeof el.tabIndex === "number" && el.tabIndex < 0) {
+      return false;
+    }
+    if (typeof el.closest === "function" && (el.closest("[hidden]") || el.closest("[inert]"))) return false;
+    if (isInsideClosedDetails(el, modal)) return false;
+    if (typeof el.getClientRects === "function") {
+      if (el.getClientRects().length === 0) return false;
+    } else if (hasHiddenDisplayAncestor(el, modal)) {
+      return false;
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      } catch {
+        /* ignore */
+      }
+    } else if (el.style && (el.style.visibility === "hidden" || el.style.visibility === "collapse")) {
+      return false;
+    }
     return true;
   });
+}
+
+function focusModalCandidate(focusables, startIdx, step) {
+  const n = focusables.length;
+  if (!n) return false;
+  for (let i = 0; i < n; i++) {
+    const idx = ((startIdx + i * step) % n + n) % n;
+    const cand = focusables[idx];
+    if (!cand || typeof cand.focus !== "function") continue;
+    try {
+      cand.focus({ preventScroll: true });
+    } catch {
+      continue;
+    }
+    if (typeof document === "undefined" || document.activeElement === cand) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function trapModalTabKeydown(e) {
@@ -18655,28 +18729,40 @@ function trapModalTabKeydown(e) {
   const root = $("#modal-root");
   const modal = root && root.querySelector(".modal");
   if (!modal) return false;
+  // Recompute on every Tab so dynamically shown/hidden modal sections stay accurate.
   const focusables = getModalFocusableElements(modal);
   if (!focusables.length) {
     e.preventDefault();
     return true;
   }
   const active = document.activeElement;
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
   const activeInModal = typeof modal.contains === "function" ? modal.contains(active) : true;
-  if (!activeInModal) {
+  const idx = focusables.indexOf(active);
+  const step = e.shiftKey ? -1 : 1;
+  if (!activeInModal || idx === -1) {
     e.preventDefault();
-    (e.shiftKey ? last : first).focus({ preventScroll: true });
+    let startIdx = e.shiftKey ? focusables.length - 1 : 0;
+    if (activeInModal && active && typeof active.compareDocumentPosition === "function") {
+      // Find the nearest focusable in the Tab direction when activeElement is inside modal
+      // but no longer in focusables (e.g., disabled/hidden or a non-tabbable container).
+      const following = focusables.findIndex((el) => Boolean(active.compareDocumentPosition(el) & 4));
+      if (!e.shiftKey) {
+        startIdx = following >= 0 ? following : 0;
+      } else {
+        startIdx = following > 0 ? following - 1 : following === 0 ? focusables.length - 1 : focusables.length - 1;
+      }
+    }
+    focusModalCandidate(focusables, startIdx, step);
     return true;
   }
-  if (e.shiftKey && active === first) {
+  if (e.shiftKey && idx === 0) {
     e.preventDefault();
-    last.focus({ preventScroll: true });
+    focusModalCandidate(focusables, focusables.length - 1, -1);
     return true;
   }
-  if (!e.shiftKey && active === last) {
+  if (!e.shiftKey && idx === focusables.length - 1) {
     e.preventDefault();
-    first.focus({ preventScroll: true });
+    focusModalCandidate(focusables, 0, 1);
     return true;
   }
   return false;
@@ -18728,11 +18814,11 @@ function openModal(title, bodyHTML, opts = {}) {
     !modalEl.contains(document.activeElement)
   ) {
     const focusables = getModalFocusableElements(modalEl);
-    const preferred =
-      focusables.find((el) => typeof el.closest === "function" && el.closest(".modal-body, .modal-foot")) ||
-      focusables[0];
-    if (preferred && typeof preferred.focus === "function") {
-      preferred.focus({ preventScroll: true });
+    const preferredIdx = focusables.findIndex((el) => typeof el.closest === "function" && el.closest(".modal-body, .modal-foot"));
+    if (typeof focusModalCandidate === "function") {
+      focusModalCandidate(focusables, preferredIdx >= 0 ? preferredIdx : 0, 1);
+    } else if (focusables.length && typeof focusables[0].focus === "function") {
+      focusables[preferredIdx >= 0 ? preferredIdx : 0].focus({ preventScroll: true });
     }
   }
 }
