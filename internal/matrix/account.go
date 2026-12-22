@@ -116,6 +116,7 @@ func (b *Bridge) ParseMXID(raw string) (string, error) {
 // StartLink sends a one-time code to a Matrix account that userID says is
 // theirs. mxid must come from ParseMXID.
 func (b *Bridge) StartLink(ctx context.Context, userID, mxid string) error {
+	mxid = strings.ToLower(strings.TrimSpace(mxid))
 	b.linkMu.Lock()
 	defer b.linkMu.Unlock()
 	if _, err := b.store.GetMatrixLink(ctx, userID); err == nil {
@@ -205,8 +206,9 @@ func (b *Bridge) VerifyLink(ctx context.Context, userID, code string) error {
 	if subtle.ConstantTimeCompare([]byte(hashLinkCode(code)), []byte(pending.CodeHash)) != 1 {
 		return refuse(http.StatusForbidden, "That code is not correct")
 	}
-	if err := b.store.CompleteMatrixLink(ctx, model.MatrixLink{UserID: userID, MXID: pending.MXID, DMRoomID: pending.DMRoomID, VerifiedAt: time.Now()}); err != nil {
-		if owner, oerr := b.store.MatrixIDLinkedTo(ctx, pending.MXID); oerr == nil && owner != "" {
+	mxid := strings.ToLower(strings.TrimSpace(pending.MXID))
+	if err := b.store.CompleteMatrixLink(ctx, model.MatrixLink{UserID: userID, MXID: mxid, DMRoomID: pending.DMRoomID, VerifiedAt: time.Now()}); err != nil {
+		if owner, oerr := b.store.MatrixIDLinkedTo(ctx, mxid); oerr == nil && owner != "" {
 			return refuse(http.StatusConflict, "That Matrix account can't be linked")
 		}
 		return err

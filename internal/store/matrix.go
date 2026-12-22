@@ -3,10 +3,16 @@ package store
 import (
 	"context"
 	"database/sql"
+	"log"
+	"strings"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
+
+func canonicalMXID(mxid string) string {
+	return strings.ToLower(strings.TrimSpace(mxid))
+}
 
 func matrixNotFound(err error) error {
 	if err == sql.ErrNoRows {
@@ -48,7 +54,7 @@ func (s *SQLiteStore) GetMatrixLinkCode(ctx context.Context, userID string) (mod
 func (s *SQLiteStore) PutMatrixLinkCode(ctx context.Context, c model.MatrixLinkCode) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO matrix_link_codes (user_id, mxid, dm_room_id, code_hash, attempts, expires_at) VALUES (?,?,?,?,0,?)`,
-		c.UserID, c.MXID, c.DMRoomID, c.CodeHash, toNanos(c.ExpiresAt))
+		c.UserID, canonicalMXID(c.MXID), c.DMRoomID, c.CodeHash, toNanos(c.ExpiresAt))
 	return err
 }
 
@@ -83,9 +89,10 @@ func (s *SQLiteStore) DeleteMatrixLinkCode(ctx context.Context, userID string, l
 // CompleteMatrixLink turns a verified code into a link. It fails when the
 // Matrix account is already linked to someone else.
 func (s *SQLiteStore) CompleteMatrixLink(ctx context.Context, l model.MatrixLink) error {
+	mxid := canonicalMXID(l.MXID)
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO matrix_links (user_id, mxid, dm_room_id, verified_at) VALUES (?,?,?,?)`,
-			l.UserID, l.MXID, l.DMRoomID, toNanos(l.VerifiedAt)); err != nil {
+			l.UserID, mxid, l.DMRoomID, toNanos(l.VerifiedAt)); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM matrix_link_codes WHERE user_id = ?`, l.UserID)
@@ -180,6 +187,7 @@ func (s *SQLiteStore) SetMatrixPodEnabled(ctx context.Context, podID string, ena
 // bridge was removed from the Pod meanwhile, it queues the Space for cleanup
 // and returns ErrNotFound.
 func (s *SQLiteStore) SetMatrixPodSpace(ctx context.Context, podID, roomID, mxid string) error {
+	mxid = canonicalMXID(mxid)
 	return s.saveMatrixRoomID(ctx, model.MatrixCleanup{RoomID: roomID, Kind: model.MatrixCleanupPod, RefID: podID, MXID: mxid},
 		`UPDATE matrix_pods SET space_room_id = ?1, mxid = ?2 WHERE pod_id = ?3
 		   AND NOT EXISTS (SELECT 1 FROM matrix_cleanup WHERE room_id = ?1)`, roomID, mxid, podID)
@@ -278,11 +286,12 @@ func (s *SQLiteStore) CreateMatrixRoom(ctx context.Context, r model.MatrixRoom) 
 	if from.IsZero() {
 		from = nowUTC()
 	}
-	return s.saveMatrixRoomID(ctx, model.MatrixCleanup{RoomID: r.RoomID, Kind: model.MatrixCleanupBot, RefID: r.BotID, MXID: r.MXID},
+	mxid := canonicalMXID(r.MXID)
+	return s.saveMatrixRoomID(ctx, model.MatrixCleanup{RoomID: r.RoomID, Kind: model.MatrixCleanupBot, RefID: r.BotID, MXID: mxid},
 		`INSERT INTO matrix_rooms (bot_id, room_id, mxid, state, bridge_from, last_error)
 		 SELECT b.id, ?2, ?3, ?4, ?5, ?6 FROM bots b JOIN matrix_pods mp ON mp.pod_id = b.pod_id
 		 WHERE b.id = ?1 AND NOT EXISTS (SELECT 1 FROM matrix_cleanup WHERE room_id = ?2)`,
-		r.BotID, r.RoomID, r.MXID, r.State, toNanos(from), r.LastError)
+		r.BotID, r.RoomID, mxid, r.State, toNanos(from), r.LastError)
 }
 
 // ResumeMatrixRoom starts bridging a room from now on: Matrix events before
@@ -325,7 +334,7 @@ func (s *SQLiteStore) SetMatrixRoomState(ctx context.Context, botID, from, state
 
 // SetMatrixRoomMXID records the account invited to a room.
 func (s *SQLiteStore) SetMatrixRoomMXID(ctx context.Context, botID, mxid string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE matrix_rooms SET mxid = ? WHERE bot_id = ?`, mxid, botID)
+	_, err := s.db.ExecContext(ctx, `UPDATE matrix_rooms SET mxid = ? WHERE bot_id = ?`, canonicalMXID(mxid), botID)
 	return err
 }
 
@@ -375,7 +384,7 @@ func (s *SQLiteStore) ListMatrixCleanup(ctx context.Context) ([]model.MatrixClea
 
 // AddMatrixCleanup queues a room for the bridge to leave.
 func (s *SQLiteStore) AddMatrixCleanup(ctx context.Context, c model.MatrixCleanup) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO matrix_cleanup (room_id, kind, ref_id, mxid) VALUES (?,?,?,?)`, c.RoomID, c.Kind, c.RefID, c.MXID)
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO matrix_cleanup (room_id, kind, ref_id, mxid) VALUES (?,?,?,?)`, c.RoomID, c.Kind, c.RefID, canonicalMXID(c.MXID))
 	return err
 }
 
@@ -464,4 +473,101 @@ func (s *SQLiteStore) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// migrateMatrixMXIDs canonically lowercases existing MXIDs across all Matrix
+// tables, resolves any pre-existing case-variant collisions in matrix_links
+// deterministically (keeping the oldest verified link, removing losing links
+// and idling/disabling their Pods/rooms without transferring ownership), and
+// creates a case-insensitive UNIQUE index on matrix_links(LOWER(mxid)).
+// It is idempotent and safe to run on every Open.
+func (s *SQLiteStore) migrateMatrixMXIDs() error {
+	ctx := context.Background()
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		// 1. Find any LOWER(mxid) groups with more than one row in matrix_links.
+		dupRows, err := tx.QueryContext(ctx, `SELECT LOWER(mxid) FROM matrix_links GROUP BY LOWER(mxid) HAVING COUNT(*) > 1 ORDER BY LOWER(mxid)`)
+		if err != nil {
+			return err
+		}
+		var dupMXIDs []string
+		for dupRows.Next() {
+			var m string
+			if err := dupRows.Scan(&m); err != nil {
+				dupRows.Close()
+				return err
+			}
+			dupMXIDs = append(dupMXIDs, m)
+		}
+		dupRows.Close()
+		if err := dupRows.Err(); err != nil {
+			return err
+		}
+
+		for _, lowerMXID := range dupMXIDs {
+			type linkRow struct {
+				userID   string
+				dmRoomID string
+			}
+			rows, err := tx.QueryContext(ctx, `SELECT user_id, dm_room_id FROM matrix_links WHERE LOWER(mxid) = ? ORDER BY verified_at ASC, user_id ASC`, lowerMXID)
+			if err != nil {
+				return err
+			}
+			var group []linkRow
+			for rows.Next() {
+				var r linkRow
+				if err := rows.Scan(&r.userID, &r.dmRoomID); err != nil {
+					rows.Close()
+					return err
+				}
+				group = append(group, r)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			// Keep group[0] (oldest verified link); unlink and idle all later colliding rows.
+			for _, loser := range group[1:] {
+				log.Printf("ratchet [WARN] store: removing colliding Matrix link for user %s during lowercase MXID migration (oldest verified link kept)", loser.userID)
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE matrix_rooms SET state = 'idle' WHERE state IN ('active','left') AND bot_id IN
+					   (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.owner_user_id = ?)`, loser.userID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE matrix_pods SET enabled = 0, last_error = '' WHERE pod_id IN (SELECT id FROM pods WHERE owner_user_id = ?)`, loser.userID); err != nil {
+					return err
+				}
+				if loser.dmRoomID != "" {
+					if _, err := tx.ExecContext(ctx,
+						`INSERT OR IGNORE INTO matrix_cleanup (room_id, kind, ref_id, mxid) VALUES (?, 'dm', ?, ?)`,
+						loser.dmRoomID, loser.userID, lowerMXID); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM matrix_links WHERE user_id = ?`, loser.userID); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 2. Canonicalize MXIDs to lowercase across all tables holding MXIDs.
+		for _, q := range []string{
+			`UPDATE matrix_links SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
+			`UPDATE matrix_link_codes SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
+			`UPDATE matrix_pods SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
+			`UPDATE matrix_rooms SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
+			`UPDATE matrix_cleanup SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// 3. Enforce case-insensitive uniqueness at the schema level.
+	_, err = s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_matrix_links_mxid_lower ON matrix_links(LOWER(mxid))`)
+	return err
 }

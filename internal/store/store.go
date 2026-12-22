@@ -344,6 +344,9 @@ func (s *SQLiteStore) migrate() error {
 			return fmt.Errorf("store: migrate matrix idle trigger: %w", err)
 		}
 	}
+	if err := s.migrateMatrixMXIDs(); err != nil {
+		return fmt.Errorf("store: migrate matrix mxids: %w", err)
+	}
 
 	// Backfill task_mode for legacy task rows created before task_mode existed:
 	// bot-origin tasks keep auto-close ("one_off") behaviour and user-origin

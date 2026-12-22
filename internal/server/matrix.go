@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -104,7 +105,7 @@ func (s *Server) handleStartMatrixLink(w http.ResponseWriter, r *http.Request) {
 	}
 	// Limited per user and per canonical target MXID, so nobody can be flooded
 	// with codes or bypass the limit with case variants.
-	if !s.matrixRateLimit.allowAndRecord("user:"+u.ID, "mxid:"+mxid) {
+	if !s.matrixRateLimit.allowAndRecord("user:"+u.ID, "mxid:"+strings.ToLower(mxid)) {
 		writeError(w, http.StatusTooManyRequests, "too many link requests; try again later")
 		return
 	}

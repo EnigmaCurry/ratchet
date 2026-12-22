@@ -846,7 +846,18 @@ func TestLinking(t *testing.T) {
 	if got := status(e.b.VerifyLink(ctx, e.user.ID, code)); got != http.StatusTooManyRequests {
 		t.Fatalf("after too many guesses the right code must fail too: %d", got)
 	}
-	e.link() // a new code reuses the same direct room
+	// VerifyLink also lowercases any mixed-case pending MXID.
+	if err := e.b.StartLink(ctx, e.user.ID, "@Me:Example.COM"); err != nil {
+		t.Fatal(err)
+	}
+	pendingMixed, _ := e.st.GetMatrixLinkCode(ctx, e.user.ID)
+	if pendingMixed.MXID != me {
+		t.Fatalf("pending MXID = %q, want %q", pendingMixed.MXID, me)
+	}
+	msgsMixed := e.hs.bodies(pendingMixed.DMRoomID)
+	if err := e.b.VerifyLink(ctx, e.user.ID, codeRe.FindString(msgsMixed[len(msgsMixed)-1])); err != nil {
+		t.Fatal(err)
+	}
 	if l, _ := e.st.GetMatrixLink(ctx, e.user.ID); l.MXID != me || l.DMRoomID != pending.DMRoomID {
 		t.Fatalf("link = %+v", l)
 	}
