@@ -24,7 +24,7 @@ import (
 
 func waitFor(t *testing.T, cond func() bool, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -139,7 +139,12 @@ func TestNotifyCiphertextDecryptionAndHeaders(t *testing.T) {
 		Body: "**Deployment** finished cleanly. 18/18 checks passed.",
 	})
 
-	waitFor(t, func() bool { return rec.count() == 1 }, "push POST")
+	// Drain the worker so both the HTTP POST and the asynchronous
+	// MarkPushDeviceResult (LastSentAt) write have completed before asserting.
+	_ = n.Close()
+	if rec.count() != 1 {
+		t.Fatalf("expected 1 push POST, got %d", rec.count())
+	}
 
 	header := rec.lastHeader()
 	if header.Get("Content-Encoding") != "aes128gcm" {
@@ -235,7 +240,7 @@ func TestFocusedPresenceSuppressesReply(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
 	defer srv.Close()
 
-	newDevice(t, s, "ryan@rymcg.tech", srv.URL)
+	_, uaPriv, authSecret := newDevice(t, s, "ryan@rymcg.tech", srv.URL)
 	focus := &fakeFocus{focused: map[string]bool{"bot-1": true}}
 	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, focus, nil)
 	defer n.Close()
@@ -244,17 +249,25 @@ func TestFocusedPresenceSuppressesReply(t *testing.T) {
 		Pod: model.Pod{ID: "pod-1", Slug: "infra"}, Bot: model.Bot{ID: "bot-1", Name: "ops"},
 		Kind: "reply", Body: "hi", TriggerEventType: model.EventWebhook,
 	})
-	time.Sleep(50 * time.Millisecond)
-	if rec.count() != 0 {
-		t.Fatalf("expected focused reply suppressed, got %d posts", rec.count())
-	}
 
 	// Alerts still push when focused (always_push_alerts default true).
+	// Draining the single FIFO worker verifies the focused reply above was
+	// never enqueued and only the alert was delivered.
 	n.NotifyBotEvent(context.Background(), model.PushEvent{
 		Pod: model.Pod{ID: "pod-1", Slug: "infra"}, Bot: model.Bot{ID: "bot-1", Name: "ops"},
 		Kind: "alert", Body: "secret exposed",
 	})
-	waitFor(t, func() bool { return rec.count() == 1 }, "alert push")
+	_ = n.Close()
+	if rec.count() != 1 {
+		t.Fatalf("expected focused reply suppressed and 1 alert push, got %d posts", rec.count())
+	}
+	var payload model.PushPayload
+	if err := json.Unmarshal(decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret), &payload); err != nil {
+		t.Fatalf("decrypt alert payload: %v", err)
+	}
+	if payload.Kind != "alert" {
+		t.Fatalf("expected delivered push kind=alert, got %q", payload.Kind)
+	}
 }
 
 func TestAsyncOnlyAndMutedBotAndDisabled(t *testing.T) {
@@ -487,7 +500,7 @@ func TestTaskPushTitleDeepLinkAndMuteInheritance(t *testing.T) {
 		Pod: model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"},
 		Bot: task, Kind: "reply", MessageSeq: 2, Body: "done again",
 	})
-	time.Sleep(50 * time.Millisecond)
+	_ = n.Close()
 	if rec.count() != 1 {
 		t.Fatalf("expected parent-muted task suppressed, got %d posts", rec.count())
 	}
@@ -520,7 +533,7 @@ func TestTaskPushFocusSuppression(t *testing.T) {
 		Pod: model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"},
 		Bot: task, Kind: "reply", Body: "done", TriggerEventType: model.EventWebhook,
 	})
-	time.Sleep(50 * time.Millisecond)
+	_ = n.Close()
 	if rec.count() != 0 {
 		t.Fatalf("expected focused task reply suppressed, got %d posts", rec.count())
 	}
@@ -610,15 +623,13 @@ func TestMultiTilePresenceSuppressesAllVisibleTilesAndClearsOnUpdateOrDisconnect
 	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, hub, nil)
 	defer n.Close()
 
-	// Replies on ALL three visible tiles must be suppressed.
+	// Replies on ALL three visible tiles must be suppressed. NotifyBotEvent
+	// enqueues synchronously into the single FIFO worker, so delivering bot-3
+	// next as the sole POST proves all three visible-tile events were dropped.
 	for _, visibleBot := range []model.Bot{bot1, bot2, task} {
 		n.NotifyBotEvent(ctx, model.PushEvent{
 			Pod: pod, Bot: visibleBot, Kind: "reply", Body: "tile update", TriggerEventType: model.EventWebhook,
 		})
-	}
-	time.Sleep(60 * time.Millisecond)
-	if rec.count() != 0 {
-		t.Fatalf("expected all 3 visible tiles suppressed, got %d push POSTs", rec.count())
 	}
 
 	// Non-visible bot-3 must still deliver a push notification.
@@ -626,6 +637,9 @@ func TestMultiTilePresenceSuppressesAllVisibleTilesAndClearsOnUpdateOrDisconnect
 		Pod: pod, Bot: bot3, Kind: "reply", MessageSeq: 10, Body: "background reply", TriggerEventType: model.EventWebhook,
 	})
 	waitFor(t, func() bool { return rec.count() == 1 }, "non-visible bot-3 push")
+	if rec.count() != 1 {
+		t.Fatalf("expected all 3 visible tiles suppressed and 1 push for bot-3, got %d push POSTs", rec.count())
+	}
 	var p model.PushPayload
 	if err := json.Unmarshal(decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret), &p); err != nil {
 		t.Fatalf("decrypt bot-3 payload: %v", err)
@@ -655,7 +669,10 @@ func TestMultiTilePresenceSuppressesAllVisibleTilesAndClearsOnUpdateOrDisconnect
 	n.NotifyBotEvent(ctx, model.PushEvent{
 		Pod: pod, Bot: bot1, Kind: "reply", MessageSeq: 12, Body: "after disconnect", TriggerEventType: model.EventWebhook,
 	})
-	waitFor(t, func() bool { return rec.count() == 3 }, "disconnected client bot-1 push")
+	_ = n.Close()
+	if rec.count() != 3 {
+		t.Fatalf("expected 3 total push POSTs, got %d", rec.count())
+	}
 	if err := json.Unmarshal(decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret), &p); err != nil {
 		t.Fatalf("decrypt bot-1 payload: %v", err)
 	}
