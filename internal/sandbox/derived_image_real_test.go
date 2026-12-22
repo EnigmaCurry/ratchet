@@ -17,6 +17,10 @@ import (
 // after a control-plane restart). evil is a tenant image tag unique to the
 // test.
 func derivedPodman(t *testing.T) (mgr *SandboxManager, pod model.Pod, evil string, ctx context.Context, newMgr func() *SandboxManager) {
+	return derivedPodmanWithBase(t, tmuxTestImage)
+}
+
+func derivedPodmanWithBase(t *testing.T, baseImg string) (mgr *SandboxManager, pod model.Pod, evil string, ctx context.Context, newMgr func() *SandboxManager) {
 	tb := newTmuxBox(t)
 	if tb.rt != "podman" {
 		t.Skip("needs podman")
@@ -35,7 +39,7 @@ func derivedPodman(t *testing.T) (mgr *SandboxManager, pod model.Pod, evil strin
 			m.docker.transport.CloseIdleConnections()
 		}
 	})
-	cfg := config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(tmuxTestImage, "localhost/")}
+	cfg := config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(baseImg, "localhost/")}
 	newMgr = func() *SandboxManager {
 		mm, err := NewManager(cfg)
 		if err != nil {
@@ -133,7 +137,20 @@ func TestDerivedImageForgedInheritedLabelsPodmanReal(t *testing.T) {
 // removes it by ID, and stops the Pod's container; the next boot rebuilds.
 // It is narrowed to this test's tag: the engine's image store is shared.
 func TestPurgeDerivedPodImagesPodmanReal(t *testing.T) {
-	mgr, pod, _, ctx, _ := derivedPodman(t)
+	tb := newTmuxBox(t)
+	if tb.rt != "podman" {
+		t.Skip("needs podman")
+	}
+	// Derive from a per-test metadata-only base image so Podman's build cache
+	// never aliases this test's derived image ID with a pre-existing foreign
+	// container's derived tag on the shared engine.
+	uniqueBase := "localhost/ratchet-purgetest-" + strconv.FormatInt(time.Now().UnixNano(), 36) + ":1"
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rmi", "-f", uniqueBase).Run()
+	})
+	podmanBuild(t, uniqueBase, "FROM "+tmuxTestImage+"\nLABEL ratchet.test.purge=\""+uniqueBase+"\"\n")
+
+	mgr, pod, _, ctx, _ := derivedPodmanWithBase(t, uniqueBase)
 	if _, err := ensureDerived(ctx, mgr, pod); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
