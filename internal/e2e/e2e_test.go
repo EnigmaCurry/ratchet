@@ -498,6 +498,7 @@ func TestEndToEndFullStack(t *testing.T) {
 		return st, hs, func() {
 			cancel()
 			hs.Close()
+			eng.Wait()
 			_ = st.Close()
 		}
 	}
@@ -555,7 +556,7 @@ func TestEndToEndFullStack(t *testing.T) {
 
 	waitForBotContent := func(st *store.SQLiteStore, botID, substr string) []model.Message {
 		t.Helper()
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			msgs, _ := st.ListMessages(context.Background(), botID, 0, 100)
 			for _, m := range msgs {

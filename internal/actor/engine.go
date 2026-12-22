@@ -299,6 +299,13 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
+// Wait blocks until all goroutines launched by the engine (actor loops,
+// schedule ticker, recovery and metadata/TTS helpers) have exited. Call after
+// cancelling the context passed to Start.
+func (e *Engine) Wait() {
+	e.wg.Wait()
+}
+
 // healBotTransientState resets a bot (or task) stuck in a transient runtime
 // state from a previous daemon run back to an idle state, preserving
 // paused_hops when paused mailbox work exists. Durable states (sleeping,
