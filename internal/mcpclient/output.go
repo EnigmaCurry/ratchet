@@ -2,14 +2,18 @@ package mcpclient
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -23,10 +27,11 @@ const (
 	DefaultWorkspaceOutputDir = "/workspace/.ratchet/mcp-output"
 )
 
-// OutputOptions controls binary blob saving and stdout spilling.
+// OutputOptions controls binary blob saving, stdout spilling, and redaction.
 type OutputOptions struct {
 	OutputDir string
 	MaxOutput int
+	Redactor  *Redactor
 	Now       func() time.Time
 }
 
@@ -87,7 +92,7 @@ func FormatServers(w io.Writer, servers []ResolvedServer, asJSON bool) error {
 }
 
 // FormatToolsSummary renders a compact name + one-line description table for a server's tools.
-func FormatToolsSummary(w io.Writer, serverName string, tools []Tool, asJSON bool) error {
+func FormatToolsSummary(w io.Writer, serverName string, tools []Tool, asJSON bool, redactor *Redactor) error {
 	if asJSON {
 		type toolSummary struct {
 			Name        string `json:"name"`
@@ -96,43 +101,49 @@ func FormatToolsSummary(w io.Writer, serverName string, tools []Tool, asJSON boo
 		items := make([]toolSummary, 0, len(tools))
 		for _, t := range tools {
 			items = append(items, toolSummary{
-				Name:        t.Name,
-				Description: collapseOneLine(t.Description, 240),
+				Name:        redactor.Redact(t.Name),
+				Description: redactor.Redact(collapseOneLine(t.Description, 240)),
 			})
 		}
-		enc := json.NewEncoder(w)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
 		enc.SetIndent("", "  ")
-		return enc.Encode(items)
+		if err := enc.Encode(items); err != nil {
+			return err
+		}
+		_, err := io.WriteString(w, redactor.Redact(buf.String()))
+		return err
 	}
 
-	if _, err := fmt.Fprintf(w, "# External MCP tools from server %q (untrusted descriptions; run `tools %s <tool>` for inputSchema)\n", serverName, serverName); err != nil {
-		return err
-	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# External MCP tools from server %q (untrusted descriptions; run `tools %s <tool>` for inputSchema)\n", serverName, serverName)
 	if len(tools) == 0 {
-		_, err := fmt.Fprintln(w, "(no tools advertised)")
-		return err
-	}
-	for _, t := range tools {
-		desc := collapseOneLine(t.Description, 140)
-		if desc != "" {
-			if _, err := fmt.Fprintf(w, "%s\t%s\n", t.Name, desc); err != nil {
-				return err
-			}
-		} else {
-			if _, err := fmt.Fprintln(w, t.Name); err != nil {
-				return err
+		b.WriteString("(no tools advertised)\n")
+	} else {
+		for _, t := range tools {
+			desc := collapseOneLine(t.Description, 140)
+			if desc != "" {
+				fmt.Fprintf(&b, "%s\t%s\n", t.Name, desc)
+			} else {
+				fmt.Fprintf(&b, "%s\n", t.Name)
 			}
 		}
 	}
-	return nil
+	_, err := io.WriteString(w, redactor.Redact(b.String()))
+	return err
 }
 
 // FormatToolDetail renders one tool's description and formatted JSON inputSchema.
-func FormatToolDetail(w io.Writer, serverName string, tool Tool, asJSON bool) error {
+func FormatToolDetail(w io.Writer, serverName string, tool Tool, asJSON bool, redactor *Redactor) error {
 	if asJSON {
-		enc := json.NewEncoder(w)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
 		enc.SetIndent("", "  ")
-		return enc.Encode(tool)
+		if err := enc.Encode(tool); err != nil {
+			return err
+		}
+		_, err := io.WriteString(w, redactor.Redact(buf.String()))
+		return err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# External MCP tool %s / %s (untrusted description)\n", serverName, tool.Name)
@@ -163,7 +174,7 @@ func FormatToolDetail(w io.Writer, serverName string, tool Tool, asJSON bool) er
 			b.WriteByte('\n')
 		}
 	}
-	_, err := io.WriteString(w, b.String())
+	_, err := io.WriteString(w, redactor.Redact(b.String()))
 	return err
 }
 
@@ -253,7 +264,7 @@ func FormatCallResult(w io.Writer, serverName, toolName string, res *CallToolRes
 		}
 	}
 
-	fullText := body.String()
+	fullText := opts.Redactor.Redact(body.String())
 	statusTag := ""
 	if res != nil && res.IsError {
 		statusTag = ", isError: true"
@@ -271,7 +282,7 @@ func FormatCallResult(w io.Writer, serverName, toolName string, res *CallToolRes
 			out.WriteByte('\n')
 		}
 		if err != nil {
-			fmt.Fprintf(&out, "[output truncated: showing %d of %d bytes (spill failed: %v)]\n", len(shown), len(fullText), err)
+			fmt.Fprintf(&out, "[output truncated: showing %d of %d bytes (spill failed: %v)]\n", len(shown), len(fullText), opts.Redactor.Redact(err.Error()))
 		} else {
 			fmt.Fprintf(&out, "[output truncated: showing %d of %d bytes; full output written to %s — inspect with read_file]\n", len(shown), len(fullText), spillPath)
 		}
@@ -280,7 +291,7 @@ func FormatCallResult(w io.Writer, serverName, toolName string, res *CallToolRes
 	}
 
 	out.WriteString("--- END EXTERNAL MCP OUTPUT ---\n")
-	_, err := io.WriteString(w, out.String())
+	_, err := io.WriteString(w, opts.Redactor.Redact(out.String()))
 	return err
 }
 
@@ -289,28 +300,81 @@ func saveBase64Blob(dir, serverName, toolName, ts string, idx int, kind, mimeTyp
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid base64: %w", err)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", 0, fmt.Errorf("create output dir %s: %w", dir, err)
-	}
 	ext := extForMIME(mimeType, kind)
-	fname := fmt.Sprintf("%s-%s-%s-%d%s", sanitizeFilePart(serverName), sanitizeFilePart(toolName), ts, idx, ext)
-	fullPath := filepath.Join(dir, fname)
-	if err := os.WriteFile(fullPath, decoded, 0o600); err != nil {
-		return "", 0, fmt.Errorf("write %s: %w", fullPath, err)
+	suffix := randomHex(4)
+	fname := fmt.Sprintf("%s-%s-%s-%s-%d%s", sanitizeFilePart(serverName), sanitizeFilePart(toolName), ts, suffix, idx, ext)
+	fullPath, err := writeExclusiveOutputFile(dir, fname, decoded)
+	if err != nil {
+		return "", 0, err
 	}
 	return fullPath, len(decoded), nil
 }
 
 func writeSpillFile(dir, serverName, toolName, ts, content string) (string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("create output dir %s: %w", dir, err)
+	suffix := randomHex(4)
+	fname := fmt.Sprintf("%s-%s-%s-%s-output.txt", sanitizeFilePart(serverName), sanitizeFilePart(toolName), ts, suffix)
+	return writeExclusiveOutputFile(dir, fname, []byte(content))
+}
+
+// writeExclusiveOutputFile ensures dir is a real directory (refusing symlinks),
+// then creates dir/fname with O_CREATE|O_EXCL|O_NOFOLLOW and mode 0600 so
+// planted symlinks or concurrent calls can never clobber existing files.
+func writeExclusiveOutputFile(dir, fname string, data []byte) (string, error) {
+	if err := ensureSafeOutputDir(dir); err != nil {
+		return "", err
 	}
-	fname := fmt.Sprintf("%s-%s-%s-output.txt", sanitizeFilePart(serverName), sanitizeFilePart(toolName), ts)
 	fullPath := filepath.Join(dir, fname)
-	if err := os.WriteFile(fullPath, []byte(content), 0o600); err != nil {
+	f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("create %s: %w", fullPath, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(fullPath)
 		return "", fmt.Errorf("write %s: %w", fullPath, err)
 	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(fullPath)
+		return "", fmt.Errorf("close %s: %w", fullPath, err)
+	}
 	return fullPath, nil
+}
+
+func ensureSafeOutputDir(dir string) error {
+	clean := filepath.Clean(dir)
+	st, err := os.Lstat(clean)
+	if err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write to symlink output directory %s", clean)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("output path %s is not a directory", clean)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat output dir %s: %w", clean, err)
+	}
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		return fmt.Errorf("create output dir %s: %w", clean, err)
+	}
+	st, err = os.Lstat(clean)
+	if err != nil {
+		return fmt.Errorf("stat output dir %s: %w", clean, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("refusing to write to non-directory or symlink output path %s", clean)
+	}
+	return nil
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		// Fallback to monotonic timestamp nanos if crypto/rand ever fails.
+		return fmt.Sprintf("%08x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {

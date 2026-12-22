@@ -245,27 +245,32 @@ func runTools(ctx context.Context, cfg *Config, serverName, toolName string, fl 
 		if !found {
 			return &ValidationError{Msg: unknownToolMessage(serverName, toolName, tools)}
 		}
-		return FormatToolDetail(opts.Stdout, serverName, t, fl.asJSON)
+		return FormatToolDetail(opts.Stdout, serverName, t, fl.asJSON, redactor)
 	}
 
 	if fl.showSchema {
 		if fl.asJSON {
-			enc := json.NewEncoder(opts.Stdout)
+			var buf strings.Builder
+			enc := json.NewEncoder(&buf)
 			enc.SetIndent("", "  ")
-			return enc.Encode(tools)
+			if err := enc.Encode(tools); err != nil {
+				return err
+			}
+			_, err := io.WriteString(opts.Stdout, redactor.Redact(buf.String()))
+			return err
 		}
 		for i, t := range tools {
 			if i > 0 {
 				fmt.Fprintln(opts.Stdout)
 			}
-			if err := FormatToolDetail(opts.Stdout, serverName, t, false); err != nil {
+			if err := FormatToolDetail(opts.Stdout, serverName, t, false, redactor); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	return FormatToolsSummary(opts.Stdout, serverName, tools, fl.asJSON)
+	return FormatToolsSummary(opts.Stdout, serverName, tools, fl.asJSON, redactor)
 }
 
 func runCall(ctx context.Context, cfg *Config, serverName, toolName, argSpec string, hasArgSpec bool, fl parsedFlags, opts RunOptions, redactor *Redactor, debugf func(string, ...any)) error {
@@ -310,6 +315,7 @@ func runCall(ctx context.Context, cfg *Config, serverName, toolName, argSpec str
 	outOpts := OutputOptions{
 		OutputDir: fl.outputDir,
 		MaxOutput: fl.maxOutput,
+		Redactor:  redactor,
 		Now:       opts.Now,
 	}
 	if err := FormatCallResult(opts.Stdout, serverName, toolName, res, outOpts); err != nil {

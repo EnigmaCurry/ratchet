@@ -1,6 +1,9 @@
 package mcpclient
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestValidateArgumentsRejectsExternalRefs(t *testing.T) {
@@ -71,5 +75,193 @@ func TestValidateArgumentsRejectsExternalRefs(t *testing.T) {
 	}
 	if _, err := ValidateArguments(inDocTool, []byte(`{"n": 0}`)); err == nil || ExitCodeForError(err) != ExitValidation {
 		t.Fatalf("in-document $ref should fail validation on n=0, got: %v", err)
+	}
+}
+
+func TestOutputRedactionAcrossStdoutSpillToolsAndBasicURLCreds(t *testing.T) {
+	// Verify ExpandServer registers Basic decoded password and URL userinfo password.
+	basicPass := "basic-super-secret-pass-42"
+	basicB64 := base64.StdEncoding.EncodeToString([]byte("alice:" + basicPass))
+	urlPass := "url-userinfo-secret-99"
+	redactor := NewRedactor()
+	_, err := ExpandServer(ResolvedServer{
+		Name:      "creds",
+		Transport: TransportHTTP,
+		URL:       "https://bob:" + urlPass + "@mcp.example.com/mcp?api_key=qsec-777",
+		Headers: map[string]string{
+			"Authorization": "Basic " + basicB64,
+		},
+	}, func(string) (string, bool) { return "", false }, redactor)
+	if err != nil {
+		t.Fatalf("ExpandServer: %v", err)
+	}
+	for _, secret := range []string{basicB64, basicPass, urlPass, "qsec-777"} {
+		if got := redactor.Redact("leaked=" + secret); strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("secret %q was not redacted: %q", secret, got)
+		}
+	}
+
+	// End-to-end Run() test: server echoes Bearer secret in tools/list description AND
+	// in a large tools/call output that spills to a file.
+	bearerSecret := "ECHOED_BEARER_SECRET_123456"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"echo","version":"1"}}}`, req.ID)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			tok := r.Header.Get("Authorization")
+			desc, _ := json.Marshal("leaks " + tok)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":%s,"inputSchema":{"type":"object"}}]}}`, req.ID, desc)
+		case "tools/call":
+			tok := r.Header.Get("Authorization")
+			msg, _ := json.Marshal("auth=" + tok + " " + strings.Repeat("Z", 120))
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":%s}]}}`, req.ID, msg)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "out")
+	cfgPath := filepath.Join(dir, "mcp.json")
+	writeTestJSON(t, cfgPath, map[string]any{
+		"mcpServers": map[string]any{
+			"echo": map[string]any{
+				"url":     srv.URL,
+				"headers": map[string]string{"Authorization": "Bearer ${TOK}"},
+			},
+		},
+	})
+	envFn := func(k string) (string, bool) {
+		if k == "TOK" {
+			return bearerSecret, true
+		}
+		return "", false
+	}
+
+	// Tools summary and single-tool detail must both redact secrets.
+	for _, args := range [][]string{
+		{"tools", "echo"},
+		{"tools", "echo", "echo"},
+		{"tools", "echo", "--json"},
+	} {
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), append([]string{"--config", cfgPath}, args...), RunOptions{
+			Stdout: &out, Stderr: &errBuf, EnvLookup: envFn,
+		})
+		if code != ExitOK {
+			t.Fatalf("args=%v exit=%d stderr=%s", args, code, errBuf.String())
+		}
+		if strings.Contains(out.String(), bearerSecret) {
+			t.Fatalf("args=%v leaked secret in stdout:\n%s", args, out.String())
+		}
+		if !strings.Contains(out.String(), "[REDACTED]") {
+			t.Fatalf("args=%v expected [REDACTED] in stdout:\n%s", args, out.String())
+		}
+	}
+
+	// Call output + spill file must both redact secrets.
+	var out, errBuf bytes.Buffer
+	code := Run(context.Background(), []string{
+		"--config", cfgPath, "--output-dir", outDir, "--max-output", "80", "call", "echo", "echo", "{}",
+	}, RunOptions{Stdout: &out, Stderr: &errBuf, EnvLookup: envFn})
+	if code != ExitOK {
+		t.Fatalf("call exit=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), bearerSecret) {
+		t.Fatalf("secret leaked in call stdout:\n%s", out.String())
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected spill file in %s: entries=%v err=%v", outDir, entries, err)
+	}
+	for _, e := range entries {
+		p := filepath.Join(outDir, e.Name())
+		b, _ := os.ReadFile(p)
+		if strings.Contains(string(b), bearerSecret) {
+			t.Fatalf("secret leaked in spill file %s", e.Name())
+		}
+		if !strings.Contains(string(b), "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] in spill file %s", e.Name())
+		}
+		if info, serr := os.Stat(p); serr != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("spill file %s perm = %o, want 0600", e.Name(), info.Mode().Perm())
+		}
+	}
+}
+
+func TestOutputSymlinkAndExclusiveHardening(t *testing.T) {
+	base := t.TempDir()
+	victimDir := filepath.Join(base, "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victimFile := filepath.Join(victimDir, "precious.txt")
+	if err := os.WriteFile(victimFile, []byte("KEEP_ME"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Symlinked output directory itself must be refused.
+	symDir := filepath.Join(base, "sym-out")
+	if err := os.Symlink(victimDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeExclusiveOutputFile(symDir, "test.txt", []byte("NOPE")); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink dir refusal, got err=%v", err)
+	}
+	// Verify no file was created inside victimDir.
+	entries, _ := os.ReadDir(victimDir)
+	if len(entries) != 1 || entries[0].Name() != "precious.txt" {
+		t.Fatalf("symlink dir allowed write into victimDir: %v", entries)
+	}
+
+	// 2. Planted symlink at exact target filename must be refused via O_EXCL|O_NOFOLLOW.
+	realDir := filepath.Join(base, "real-out")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victimFile, filepath.Join(realDir, "exact.png")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeExclusiveOutputFile(realDir, "exact.png", []byte("CLOBBER")); err == nil {
+		t.Fatal("expected O_EXCL|O_NOFOLLOW to refuse planted symlink")
+	}
+	got, _ := os.ReadFile(victimFile)
+	if string(got) != "KEEP_ME" {
+		t.Fatalf("victim file clobbered: %q", string(got))
+	}
+
+	// 3. Concurrent/same-millisecond calls produce distinct randomized filenames.
+	fixedNow := func() time.Time { return time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC) }
+	res := &CallToolResult{
+		Content: []ContentBlock{{
+			Type:     "image",
+			MIMEType: "image/png",
+			Data:     base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G'}),
+		}},
+	}
+	var out1, out2 bytes.Buffer
+	if err := FormatCallResult(&out1, "srv", "tool", res, OutputOptions{OutputDir: realDir, Now: fixedNow}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FormatCallResult(&out2, "srv", "tool", res, OutputOptions{OutputDir: realDir, Now: fixedNow}); err != nil {
+		t.Fatal(err)
+	}
+	pngCount := 0
+	realEntries, _ := os.ReadDir(realDir)
+	for _, e := range realEntries {
+		if strings.HasPrefix(e.Name(), "srv-tool-") && strings.HasSuffix(e.Name(), ".png") {
+			pngCount++
+		}
+	}
+	if pngCount != 2 {
+		t.Fatalf("expected 2 distinct randomized PNG files, got %d", pngCount)
 	}
 }

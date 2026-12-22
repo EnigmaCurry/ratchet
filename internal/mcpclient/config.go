@@ -7,10 +7,12 @@ package mcpclient
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -429,15 +431,84 @@ func ExpandServer(srv ResolvedServer, lookup EnvLookup, redactor *Redactor) (Exp
 		}
 		out.Headers[k] = expanded
 		if sensitive && expanded != "" && redactor != nil {
-			redactor.Add(expanded)
-			// Also register the bearer token itself if formatted as "Bearer <tok>".
-			if parts := strings.Fields(expanded); len(parts) == 2 && strings.EqualFold(parts[0], "bearer") && parts[1] != "" {
-				redactor.Add(parts[1])
-			}
+			registerSensitiveHeaderValue(expanded, redactor)
 		}
 	}
 
+	if srv.URL != "" && redactor != nil {
+		registerURLSecrets(srv.URL, redactor)
+	}
+
 	return out, nil
+}
+
+// registerSensitiveHeaderValue registers a sensitive HTTP header value and any
+// embedded Bearer or Basic credential tokens with redactor.
+func registerSensitiveHeaderValue(val string, redactor *Redactor) {
+	if redactor == nil || val == "" {
+		return
+	}
+	redactor.Add(val)
+	parts := strings.Fields(val)
+	if len(parts) != 2 || parts[1] == "" {
+		return
+	}
+	switch strings.ToLower(parts[0]) {
+	case "bearer":
+		redactor.Add(parts[1])
+	case "basic":
+		redactor.Add(parts[1])
+		if decoded, err := decodeBasicCredentials(parts[1]); err == nil && decoded != "" {
+			redactor.Add(decoded)
+			if _, pass, ok := strings.Cut(decoded, ":"); ok && pass != "" {
+				redactor.Add(pass)
+			}
+		}
+	}
+}
+
+func decodeBasicCredentials(b64 string) (string, error) {
+	if b, err := base64.StdEncoding.DecodeString(b64); err == nil {
+		return string(b), nil
+	}
+	b, err := base64.RawStdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// registerURLSecrets registers URL userinfo (username:password / password) and
+// sensitive query parameter values from rawURL with redactor.
+func registerURLSecrets(rawURL string, redactor *Redactor) {
+	if redactor == nil || rawURL == "" {
+		return
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	if u.User != nil {
+		if ui := u.User.String(); ui != "" {
+			redactor.Add(ui)
+		}
+		if pass, ok := u.User.Password(); ok && pass != "" {
+			redactor.Add(pass)
+			if user := u.User.Username(); user != "" {
+				redactor.Add(user + ":" + pass)
+			}
+		}
+	}
+	for k, vals := range u.Query() {
+		if !isSensitiveName(k) {
+			continue
+		}
+		for _, v := range vals {
+			if v != "" {
+				redactor.Add(v)
+			}
+		}
+	}
 }
 
 func expandVars(serverName, field, raw string, lookup EnvLookup, redactor *Redactor, sensitiveField bool) (string, error) {
