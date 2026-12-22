@@ -13,6 +13,7 @@ import {
   findAccessibleModel,
   isCrossEndpointTaskModels,
   resolveTaskModelBadge,
+  formatCrossEndpointRefusalError,
 } from "/llm-models.js";
 import {
   createUsageRequestGuard,
@@ -4965,11 +4966,16 @@ function openTaskOptionsModal(botId) {
           <span>I confirm sending this encrypted Pod's task prompt and MEMORY.md to a different model endpoint</span>
         </label>
       </div>
+      <div id="task-create-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
     </form>`, {
     footerHTML: `<button type="submit" form="task-create-options-form" class="btn primary">Create Task</button>`,
     onMount: (root) => {
       const sel = root.querySelector("#task-create-model-select");
-      const refreshWarn = (data) => updateTaskCreateCrossEndpointUI(root, bot, pod, data || accountLLMCache);
+      const errEl = root.querySelector("#task-create-error");
+      const refreshWarn = (data) => {
+        if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+        updateTaskCreateCrossEndpointUI(root, bot, pod, data || accountLLMCache);
+      };
       refreshWarn(llmData);
       if (sel) sel.addEventListener("change", () => refreshWarn(accountLLMCache));
       if (typeof refreshAccountLLMCache === "function") {
@@ -5009,6 +5015,8 @@ async function submitTaskOptionsCreate(form) {
   if (llmModelId) payload.llm_model_id = llmModelId;
   if (confirmCb && confirmCb.checked) payload.confirm_cross_endpoint = true;
   const btn = findFormSubmitButton(form);
+  const errEl = form.querySelector("#task-create-error");
+  if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
   if (btn) btn.disabled = true;
   try {
     await startNewTaskForBot(bot.id, payload);
@@ -5016,10 +5024,18 @@ async function submitTaskOptionsCreate(form) {
   } catch (e) {
     if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required" && pod && pod.encrypted) {
       if (confirmWrap) confirmWrap.hidden = false;
-      toast("Encrypted Pod requires confirmation to use a model on a different endpoint.", "error");
+      const msg = "Encrypted Pod requires confirmation to use a model on a different endpoint.";
+      if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      toast(msg, "error");
       return;
     }
-    toast(e.message || String(e), "error");
+    const msg = e && e.status === 403
+      ? (typeof formatCrossEndpointRefusalError === "function"
+          ? formatCrossEndpointRefusalError(e, "Only the Pod owner may choose a cross-endpoint model here.")
+          : (e.message || "Only the Pod owner may choose a cross-endpoint model here."))
+      : (e.message || String(e));
+    if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+    toast(msg, "error");
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -22013,6 +22029,7 @@ function openBotModal(existing, podId, opts = {}) {
           "Default model for tasks started by this bot or by you. Leave empty to inherit the bot's model. Only enabled, tool-capable models are offered."
         )}
         <div id="bot-task-cross-endpoint-warn" class="task-cross-endpoint-warn" hidden></div>
+        <div id="bot-task-policy-error" class="task-cross-endpoint-warn" hidden role="alert"></div>
         <div class="field" id="bot-task-share-field">
           <label class="checkbox-row">
             <input type="checkbox" name="task_share_parent_context" id="bot-task-share-parent-context" ${b.task_share_parent_context ? "checked" : ""}>
@@ -26571,10 +26588,31 @@ async function runBotAutosave(st) {
         })
         .catch(() => {});
     }
+    // Clear any prior inline policy refusal banner once a save succeeds.
+    const policyErrEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-task-policy-error") : null;
+    if (policyErrEl) { policyErrEl.hidden = true; policyErrEl.textContent = ""; }
     if (botAutosave === st) setBotAutosaveStatus("Saved");
   } catch (e) {
-    if (botAutosave === st) setBotAutosaveStatus("Not saved: " + (e.message || e), true);
-    toast(e.message || String(e), "error");
+    let errText = e.message || String(e);
+    if (e && e.status === 403) {
+      errText = typeof formatCrossEndpointRefusalError === "function"
+        ? formatCrossEndpointRefusalError(e, "Only the Pod owner may change this cross-endpoint setting.")
+        : (e.message || "Only the Pod owner may change this cross-endpoint setting.");
+      const savedBot = findBot(st.botId);
+      if (savedBot && st.form) {
+        const taskSel = st.form.querySelector("#bot-task-llm-model-select");
+        const chatSel = st.form.querySelector("#bot-llm-model-select");
+        const shareCb = st.form.querySelector("#bot-task-share-parent-context");
+        if (taskSel) taskSel.value = savedBot.task_llm_model_id || "";
+        if (chatSel) chatSel.value = savedBot.llm_model_id || "";
+        if (shareCb) shareCb.checked = Boolean(savedBot.task_share_parent_context);
+        st.lastJSON = JSON.stringify(collectBotBody(st.form));
+        const policyErrEl = st.form.querySelector("#bot-task-policy-error");
+        if (policyErrEl) { policyErrEl.textContent = errText; policyErrEl.hidden = false; }
+      }
+    }
+    if (botAutosave === st) setBotAutosaveStatus("Not saved: " + errText, true);
+    toast(errText, "error");
   } finally {
     st.saving = false;
     if (st.again) {
@@ -39665,7 +39703,7 @@ function handleBotUpdated(ev) {
   if (isTaskBot(bot)) {
     // Task mutation: only task-identity/lifecycle/live fields change; never
     // overwrite the parent bot's nested roster or the task's frozen context.
-    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "holds_parent_context", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
     // task_title / task_description (+ *_manual) are omitted when empty, so a

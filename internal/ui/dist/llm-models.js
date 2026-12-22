@@ -207,6 +207,13 @@ export function resolveTaskModelBadge(task, parent, llmData, me) {
   if (!overrideId) return null;
   const parentEffId = resolveEffectiveModelId(parent && parent.llm_model_id, llmData, me);
   if (parentEffId && overrideId === parentEffId) return null;
+  // Sticky parent-context containment: a task that already holds parent context
+  // stays on the parent's model when its configured override is on a different
+  // endpoint and sharing is off, so the sidebar/header show the model actually used.
+  const shareOn = Boolean(parent && parent.task_share_parent_context);
+  if (task.holds_parent_context && !shareOn && isCrossEndpointTaskModels(llmData, parent && parent.llm_model_id, overrideId, me)) {
+    return null;
+  }
   const m = findAccessibleModel(llmData, overrideId);
   if (!m || !m.enabled || !m.supports_tools) {
     return {
@@ -394,4 +401,16 @@ export function formatShareAllToast(res) {
     return `${base} (default set for ${defaultsSet})`;
   }
   return base;
+}
+
+/**
+ * Extracts a clear human-readable refusal reason from an API error (never
+ * returning a bare "403 Forbidden" or empty string).
+ */
+export function formatCrossEndpointRefusalError(err, fallback = "Only the Pod owner may make this cross-endpoint change.") {
+  const raw = String((err && err.message) || err || "").trim();
+  if (!raw || /^403\b/i.test(raw) || /^forbidden$/i.test(raw)) {
+    return fallback;
+  }
+  return raw;
 }

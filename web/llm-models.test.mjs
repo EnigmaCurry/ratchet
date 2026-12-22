@@ -12,6 +12,7 @@ import {
   formatShareAllToast,
   isCrossEndpointTaskModels,
   resolveTaskModelBadge,
+  formatCrossEndpointRefusalError,
 } from "./llm-models.js";
 
 test("parseModelUnavailableNotice extracts attributes and inner markdown", () => {
@@ -298,4 +299,36 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
   assert.equal(b3.label, "unavailable model");
   assert.equal(b3.unavailable, true);
   assert.equal(b3.title.includes("foreign-secret-id"), false);
+
+  // Sticky holds_parent_context: cross-endpoint with share off stays on parent's model -> no badge.
+  assert.equal(
+    resolveTaskModelBadge({ id: "t4", kind: "task", llm_model_id: "m-b1", holds_parent_context: true }, parent, llmData, null),
+    null,
+  );
+  // Sticky holds_parent_context: same-endpoint override still runs on m-a2 -> shows badge.
+  const bSame = resolveTaskModelBadge(
+    { id: "t4", kind: "task", llm_model_id: "", holds_parent_context: true },
+    { ...parent, task_llm_model_id: "m-a2", task_share_parent_context: false },
+    llmData,
+    null,
+  );
+  assert.equal(bSame.label, "Model A2");
+  // Sticky holds_parent_context: cross-endpoint WITH share on runs on m-b1 -> shows badge.
+  const bShared = resolveTaskModelBadge(
+    { id: "t4", kind: "task", llm_model_id: "m-b1", holds_parent_context: true },
+    { ...parent, task_share_parent_context: true },
+    llmData,
+    null,
+  );
+  assert.equal(bShared.label, "Model B1");
+
+  // 403 refusal formatter always gives a clear human reason, never a bare 403.
+  assert.equal(
+    formatCrossEndpointRefusalError({ status: 403, message: "Only the Pod owner may enable cross-endpoint parent context sharing." }),
+    "Only the Pod owner may enable cross-endpoint parent context sharing.",
+  );
+  assert.equal(
+    formatCrossEndpointRefusalError({ status: 403, message: "403 Forbidden" }, "Only the Pod owner may choose a cross-endpoint model here."),
+    "Only the Pod owner may choose a cross-endpoint model here.",
+  );
 });
