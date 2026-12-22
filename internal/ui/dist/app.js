@@ -21121,8 +21121,14 @@ function addPodBashApprovalRuleRow(root = $("#modal-root")) {
 
 function removePodBashApprovalRuleRow(btnEl, root = $("#modal-root")) {
   const row = btnEl && btnEl.closest ? btnEl.closest(".pod-ba-rule-row") : null;
-  if (row) row.remove();
+  if (!row) return;
+  // Keep keyboard users in place: the removed button had the focus.
+  const neighbor = row.nextElementSibling || row.previousElementSibling;
+  row.remove();
   syncPodBashApprovalRuleButtons(root);
+  const target =
+    (neighbor && neighbor.querySelector(".pod-ba-remove")) || (root && root.querySelector('[data-action="pod-ba-add-rule"]'));
+  if (target && typeof target.focus === "function") target.focus();
 }
 
 function movePodBashApprovalRuleRow(btnEl, delta, root = $("#modal-root")) {
@@ -21217,9 +21223,11 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
   const patInp = card ? card.querySelector(`[data-approval-pattern-input="${CSS.escape(approvalId)}"]`) : null;
   const denyReason = denyInp ? denyInp.value.trim() : "";
   const allowPattern = patInp ? patInp.value.trim() : "";
+  const focusedControl = focusedBashApprovalControl(approvalId);
   if (alwaysAllow && !allowPattern) {
     state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: false, error: "Allow pattern cannot be empty." });
     renderBotTimelineEverywhere(botId);
+    restoreBashApprovalFocus(botId, approvalId, focusedControl && "[data-approval-pattern-input]");
     return;
   }
   const prevDraft = state.bashApprovalDrafts.get(approvalId) || {};
@@ -21241,6 +21249,8 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
       confirmedSubsumePattern: allowPattern,
     });
     renderBotTimelineEverywhere(botId);
+    // The pattern field, not the button, so a held Enter key cannot confirm.
+    restoreBashApprovalFocus(botId, approvalId, focusedControl && "[data-approval-pattern-input]");
     return;
   }
   state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: true, error: "" });
@@ -21265,20 +21275,18 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
       if (pod) pod.bash_approval_policy = resp.policy;
     }
     toast(decision === "approve" ? (alwaysAllow ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
+    dropPendingBashApproval(botId, approvalId);
+    renderBotTimelineEverywhere(botId);
+    restoreBashApprovalFocus(botId, approvalId, focusedControl);
   } catch (err) {
     const status = err && typeof err.status === "number" ? err.status : 0;
     if (status === 409 || status === 404) {
       // Stale card (already decided, expired, cancelled, or task/bot closed):
       // immediately disable the card and refresh authoritative thread + Pod counts.
       state.bashApprovalDrafts.delete(approvalId);
-      const thread = state.threads.get(botId);
-      if (thread) {
-        if (Array.isArray(thread.pendingApprovals)) {
-          thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== approvalId);
-        }
-        if (thread.sseApprovalIds) thread.sseApprovalIds.delete(approvalId);
-      }
+      dropPendingBashApproval(botId, approvalId);
       renderBotTimelineEverywhere(botId);
+      restoreBashApprovalFocus(botId, approvalId, focusedControl);
       toast(err.message || "Approval is no longer pending.", "error");
       if (typeof loadThread === "function") void loadThread(botId);
       if (typeof refreshPods === "function") void refreshPods();
@@ -21291,6 +21299,7 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
       error: err.message || String(err),
     });
     renderBotTimelineEverywhere(botId);
+    restoreBashApprovalFocus(botId, approvalId, focusedControl);
     toast(err.message || String(err), "error");
   }
 }
@@ -21302,6 +21311,45 @@ function renderBotTimelineEverywhere(botId) {
   if (tileEl && bot && pod) {
     updateTileTimeline(tileEl, bot, pod, { scroll: "keep" });
   }
+}
+
+// dropPendingBashApproval closes a card locally before the server's timeline
+// entry arrives.
+function dropPendingBashApproval(botId, approvalId) {
+  const thread = state.threads.get(botId);
+  if (!thread) return;
+  if (Array.isArray(thread.pendingApprovals)) {
+    thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== approvalId);
+  }
+  if (thread.sseApprovalIds) thread.sseApprovalIds.delete(approvalId);
+}
+
+const BASH_APPROVAL_CONTROLS = [
+  '[data-action="bash-approval-approve"]',
+  "[data-approval-deny-input]",
+  '[data-action="bash-approval-deny"]',
+  "[data-approval-pattern-input]",
+  '[data-action="bash-approval-always-allow"]',
+];
+
+// focusedBashApprovalControl returns the selector of the approval-card control
+// that has the focus ("" when the focus is elsewhere).
+function focusedBashApprovalControl(approvalId) {
+  const active = document.activeElement;
+  const card = active && typeof active.closest === "function" ? active.closest("[data-approval-card]") : null;
+  if (!card || card.dataset.approvalCard !== approvalId) return "";
+  return BASH_APPROVAL_CONTROLS.find((sel) => active.matches(sel)) || "";
+}
+
+// restoreBashApprovalFocus puts the focus back after the card was redrawn. Once
+// the card has no controls left it goes to the bot's message box. It never
+// takes the focus away from something else.
+function restoreBashApprovalFocus(botId, approvalId, selector) {
+  if (!selector || (document.activeElement && document.activeElement !== document.body)) return;
+  if (typeof isModalOpen === "function" && isModalOpen()) return;
+  const card = document.querySelector(`[data-approval-card="${CSS.escape(approvalId)}"]`);
+  const target = (card && card.querySelector(selector)) || findComposerInputForBot(botId);
+  if (target && !target.disabled && typeof target.focus === "function") target.focus({ preventScroll: true });
 }
 
 function handlePodUpdated(ev) {
