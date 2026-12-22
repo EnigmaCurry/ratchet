@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/google/uuid"
@@ -150,6 +151,13 @@ type Engine struct {
 	// taskMetaStarted (guarded by mu) records tasks whose one-shot first-prompt
 	// title/description inference has already been started in this process.
 	taskMetaStarted map[string]bool
+
+	// clock and gate are injectable seams for deterministic expiry tests and
+	// external bash approval judges (guarded by gateMu so calling e.now()
+	// while e.mu is held can never self-deadlock).
+	gateMu sync.RWMutex
+	clock  func() time.Time
+	gate   bashgate.Judge
 }
 
 // liveBotEntry holds the ephemeral in-flight state for a single bot.
@@ -339,9 +347,14 @@ func (e *Engine) Start(ctx context.Context) error {
 	// Synthesize interrupted tool results and re-wake any turns left in
 	// "processing" from a previous daemon run (deferring locked encrypted Pods).
 	e.RecoverInterruptedTurns(ctx)
+	// Expire any overdue pending bash approvals on unlocked Pods immediately at startup.
+	e.SweepExpiredApprovals(ctx)
 
 	if ctx.Err() == nil && e.wg.TryAdd() {
 		go e.scheduleLoop(ctx)
+	}
+	if ctx.Err() == nil && e.wg.TryAdd() {
+		go e.approvalExpiryLoop(ctx)
 	}
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
@@ -603,6 +616,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 			SenderPodID:     spec.senderPodID,
 			SenderPodSlug:   spec.senderPodSlug,
 			SenderTaskID:    spec.task,
+			Origin:          spec.origin,
 			Authority:       spec.authority,
 			Privileged:      spec.privileged,
 			AlreadyAppended: true,
@@ -689,6 +703,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		SenderPodID:     spec.senderPodID,
 		SenderPodSlug:   spec.senderPodSlug,
 		SenderTaskID:    spec.task,
+		Origin:          spec.origin,
 		Authority:       spec.authority,
 		Privileged:      spec.privileged,
 		AlreadyAppended: true,
@@ -1410,14 +1425,19 @@ type deliverSpec struct {
 
 // inboxPayload is the JSON body of a mailbox event's Payload.
 type inboxPayload struct {
-	Content         string `json:"content"`
-	Sender          string `json:"sender,omitempty"`
-	SenderBotID     string `json:"sender_bot_id,omitempty"`
-	SenderPodID     string `json:"sender_pod_id,omitempty"`
-	SenderPodSlug   string `json:"sender_pod_slug,omitempty"`
-	SenderTaskID    string `json:"sender_task_id,omitempty"`
-	Authority       string `json:"authority,omitempty"`
-	Privileged      bool   `json:"privileged,omitempty"`
-	AlreadyAppended bool   `json:"already_appended,omitempty"`
-	MessageSeq      int64  `json:"message_seq,omitempty"`
+	Content            string                        `json:"content"`
+	Sender             string                        `json:"sender,omitempty"`
+	SenderBotID        string                        `json:"sender_bot_id,omitempty"`
+	SenderPodID        string                        `json:"sender_pod_id,omitempty"`
+	SenderPodSlug      string                        `json:"sender_pod_slug,omitempty"`
+	SenderTaskID       string                        `json:"sender_task_id,omitempty"`
+	Origin             string                        `json:"origin,omitempty"`
+	Authority          string                        `json:"authority,omitempty"`
+	Privileged         bool                          `json:"privileged,omitempty"`
+	AlreadyAppended    bool                          `json:"already_appended,omitempty"`
+	MessageSeq         int64                         `json:"message_seq,omitempty"`
+	ApprovalID         string                        `json:"approval_id,omitempty"`
+	ApprovalDecision   string                        `json:"approval_decision,omitempty"`
+	ApprovalWakeSource *model.BashApprovalWakeSource `json:"approval_wake_source,omitempty"`
+	ApprovalRequester  *model.BashApprovalRequester  `json:"approval_requester,omitempty"`
 }

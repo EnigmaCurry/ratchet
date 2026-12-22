@@ -180,6 +180,26 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.recoverStrandedForClaimedBot(ctx, botID)
 		}
 
+		// Hold non-approval mailbox wakes queued while a bash approval is
+		// pending for this bot so a second wake never executes the pending
+		// command, bypasses the gate, creates a second pending approval, or
+		// loses the queued event. As soon as the approval is answered or
+		// expires, HasPendingBashApproval becomes false and wake() drains it.
+		if e.hasPendingBashApproval(ctx, botID) {
+			e.mu.Lock()
+			if e.hasPendingBashApproval(ctx, botID) {
+				delete(e.running, botID)
+				e.mu.Unlock()
+				podID := ""
+				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
+					podID = b.PodID
+				}
+				e.setState(ctx, podID, botID, model.BotStateWaitingInput, "Awaiting bash approval")
+				return
+			}
+			e.mu.Unlock()
+		}
+
 		ev, err := e.deps.Store.ClaimNextMailbox(ctx, botID)
 		if err != nil || ev == nil {
 			// Re-check under the engine mutex so an event enqueued just before
@@ -193,7 +213,7 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 				nextState := model.BotStateSleeping
 				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
 					podID = b.PodID
-					if b.State == model.BotStateWaitingInput {
+					if b.State == model.BotStateWaitingInput || e.hasPendingBashApproval(ctx, botID) {
 						// waiting_input is durable: never clobber it with sleeping.
 						nextState = model.BotStateWaitingInput
 					}
@@ -289,16 +309,29 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 	}
 
-	// Track the active chain, hop count, and peer requester for tools run in
-	// this turn. Requester correlation belongs to the triggering event: user-owned
-	// events (direct human input or a user-requested task completion) clear any
-	// peer requester and win over peer inputs in a mixed turn in either order
-	// (so user work is never misdirected to a peer bot), while machine-originated
-	// events (background process exits, monitors, timers, webhooks, restart
-	// notices) leave the active requester intact.
+	// Execute any approved bash/monitor command(s) claimed by this turn under
+	// BeginTurn/EndTurn and turnCtx BEFORE loading the transcript for the LLM.
+	if !e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained) {
+		finishTurnEvents(model.MailboxDone)
+		return
+	}
+
+	// Track the active chain, hop count, peer requester, and wake source for
+	// tools run in this turn. Requester correlation belongs to the triggering
+	// event: user-owned events (direct human input or a user-requested task
+	// completion) clear any peer requester and win over peer inputs in a mixed
+	// turn in either order (so user work is never misdirected to a peer bot),
+	// while machine-originated events (background process exits, monitors,
+	// timers, webhooks, restart notices) leave the active requester intact.
+	// WakeSource is tracked for both real bots and child tasks using
+	// isHumanUserEvent (never userOwned).
 	turnEv := turnEventContext{
 		chainID: ev.ChainID,
 		hop:     ev.HopCount,
+	}
+	e.updateWakeSource(&turnEv, pod, ev)
+	for i := range preDrained {
+		e.updateWakeSource(&turnEv, pod, &preDrained[i])
 	}
 	if !bot.IsTask() {
 		e.applyTurnEvent(ctx, pod, bot, ev, &turnEv)
@@ -329,6 +362,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	mediaSynced := false
 
 	suspendedForInterview := false
+	suspendedForApproval := false
 	visionWarned := false
 	truncationRetries := 0
 	fallbackRetried := false
@@ -930,11 +964,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			requester:        turnEv.requester,
 			userOwned:        turnEv.userOwned,
 			clearedPeerChain: turnEv.clearedPeerChain,
+			wakeSource:       turnEv.wakeSource,
 			assistantText:    resp.Content,
 			pendingMedia:     turnMedia,
 			mediaSynced:      &mediaSynced,
 		}
-		for _, call := range resp.ToolCalls {
+		for idx, call := range resp.ToolCalls {
 			// Check immediately before publishing running_tool so a cancelled turn
 			// never writes a stale running_tool state after StopBot restored sleeping.
 			if turnCtx.Err() != nil {
@@ -943,12 +978,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				return
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)
+			tc.toolCallID = call.ID
 			tc.interviewOut = nil
 			tc.secretOut = nil
 			tc.alertOut = nil
+			tc.approvalOut = nil
 			result := e.executeTool(&tc, call)
 			eventType := model.EventToolResult
-			if tc.interviewOut != nil {
+			if tc.approvalOut != nil {
+				eventType = model.EventBashApprovalPrompt
+				suspendedForApproval = true
+			} else if tc.interviewOut != nil {
 				eventType = model.EventInterviewPrompt
 				suspendedForInterview = true
 			} else if tc.secretOut != nil {
@@ -975,6 +1015,32 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				Content:    result,
 				ToolCallID: call.ID,
 			})
+			if tc.approvalOut != nil {
+				// Stop on the first gated call in this model step: never execute
+				// later tool calls before approval, and record a skipped tool
+				// result for each trailing call so tool-call framing stays valid.
+				skipMsg := fmt.Sprintf("skipped: awaiting approval of an earlier command (approval_id=%s); re-issue after approval if still needed.", tc.approvalOut.ID)
+				for _, trailing := range resp.ToolCalls[idx+1:] {
+					savedSkip, _ := e.deps.Store.AppendMessage(ctx, model.Message{
+						BotID:      bot.ID,
+						PodID:      pod.ID,
+						Role:       "tool",
+						EventType:  model.EventToolResult,
+						ChainID:    turnEv.chainID,
+						HopCount:   turnEv.hop,
+						Content:    skipMsg,
+						ToolCallID: trailing.ID,
+						CreatedAt:  time.Now().UTC(),
+					})
+					e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedSkip})
+					chatMsgs = append(chatMsgs, model.ChatMessage{
+						Role:       "tool",
+						Content:    skipMsg,
+						ToolCallID: trailing.ID,
+					})
+				}
+				break
+			}
 			if tc.completeTask {
 				break
 			}
@@ -1006,6 +1072,16 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				Content:   fmt.Sprintf("[Workspace image(s) loaded via view_image: %s — inspect visually to answer the user's request.]", strings.Join(paths, ", ")),
 				ImageURLs: urls,
 			})
+		}
+
+		// Bash approval suspension: durably suspend into waiting_input and
+		// release the Pod container hold immediately. Any concurrently arriving
+		// wakes remain safely queued in mailbox_events until decided or expired.
+		if suspendedForApproval {
+			finishTurnEvents(model.MailboxDone)
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting bash approval")
+			measureOnEarlyExit()
+			return
 		}
 
 		// Interview suspension: after a tool call raised an InterviewPrompt, do
@@ -1051,6 +1127,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				turnMedia = append(turnMedia, extraMedia...)
 				mediaSynced = false
 			}
+			e.updateWakeSource(&turnEv, pod, &mev)
 			if !bot.IsTask() {
 				e.applyTurnEvent(ctx, pod, bot, &mev, &turnEv)
 			}
@@ -1971,6 +2048,10 @@ type turnEventContext struct {
 	hasUserInput     bool // direct human input (isHumanUserEvent) only
 	userOwned        bool // human input OR user-requested task completion
 	clearedPeerChain string
+	wakeSource       model.BashApprovalWakeSource
+	wakeInitialized  bool
+	hasHumanWake     bool
+	nonHumanTainted  bool
 }
 
 // isHumanUserEvent reports whether eventType represents direct human user input
@@ -2053,6 +2134,30 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 		state.requester = req
 		state.chainID = ev.ChainID
 		state.hop = nextHop
+	case model.EventBashApprovalResponse:
+		// Resuming after a bash approval decision/expiry preserves the original
+		// turn's chain, hop count, and peer requester (unless direct human input
+		// or a user-owned event already claimed this turn). An approval response
+		// is never itself human input and never resets hop/chain/requester.
+		if state.userOwned {
+			return
+		}
+		p := parseInboxPayload(ev.Payload)
+		if p.ApprovalRequester != nil && p.ApprovalRequester.BotID != "" {
+			state.requester = taskRequester{
+				botID:   p.ApprovalRequester.BotID,
+				podID:   p.ApprovalRequester.PodID,
+				chainID: p.ApprovalRequester.ChainID,
+				hop:     p.ApprovalRequester.Hop,
+				taskID:  p.ApprovalRequester.TaskID,
+			}
+		}
+		if ev.ChainID != "" {
+			state.chainID = ev.ChainID
+		}
+		if ev.HopCount > state.hop {
+			state.hop = ev.HopCount
+		}
 	default:
 		// Machine-originated events (EventProcessExit, EventMonitor,
 		// EventTimer, EventWebhook, EventSystemNotice, EventToolResult, etc.)
@@ -2072,6 +2177,8 @@ type toolCtx struct {
 	requester        taskRequester
 	userOwned        bool
 	clearedPeerChain string
+	wakeSource       model.BashApprovalWakeSource
+	toolCallID       string
 
 	// assistantText is the current step's visible assistant content (resp.Content),
 	// handed to complete_task for automatic deliverable capture when output is
@@ -2090,6 +2197,10 @@ type toolCtx struct {
 	// alertOut, when non-nil, holds the UserAlert produced by a flag_alert call.
 	// Unlike interviewOut/secretOut it does NOT suspend the turn.
 	alertOut *model.UserAlert
+
+	// approvalOut, when non-nil, holds the BashApprovalPrompt produced when
+	// toolBash or toolMonitor is gated by the Pod's bash approval policy.
+	approvalOut *model.BashApprovalPrompt
 
 	// completeTask, set by complete_task, marks the turn terminal: no further
 	// tool calls execute and no further LLM iteration runs. The turn's own

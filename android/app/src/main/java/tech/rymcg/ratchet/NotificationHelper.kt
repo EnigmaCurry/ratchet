@@ -75,7 +75,7 @@ object NotificationHelper {
                 channelId = CHANNEL_ALERTS
                 groupKey = null
             }
-            "interview", "secret" -> {
+            "interview", "secret", "approval" -> {
                 channelId = CHANNEL_ACTION
                 groupKey = null
             }

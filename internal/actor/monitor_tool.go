@@ -41,9 +41,22 @@ func (e *Engine) toolMonitor(tc *toolCtx, args map[string]any) (string, error) {
 	if description == "" {
 		return "", fmt.Errorf("description is required")
 	}
-	cwd := strArg(args, "cwd")
-	if cwd == "" {
-		cwd = tc.bot.DefaultCwd
+	cwd := resolveToolCwd(strArg(args, "cwd"), tc.bot.DefaultCwd)
+	timeoutSeconds := intArg(args, "timeout_seconds", 600)
+	persistent := boolArg(args, "persistent", false)
+
+	if promptJSON, gated, err := e.checkBashApprovalGate(tc, model.BashApprovalPayload{
+		Tool:           model.BashApprovalToolMonitor,
+		Command:        command,
+		Cwd:            cwd,
+		Background:     true,
+		Description:    description,
+		TimeoutSeconds: timeoutSeconds,
+		Persistent:     persistent,
+	}); err != nil {
+		return "", err
+	} else if gated {
+		return promptJSON, nil
 	}
 
 	info, err := ms.StartMonitor(tc.ctx, model.MonitorRequest{
@@ -53,8 +66,8 @@ func (e *Engine) toolMonitor(tc *toolCtx, args map[string]any) (string, error) {
 		Command:        command,
 		Description:    description,
 		Cwd:            cwd,
-		TimeoutSeconds: intArg(args, "timeout_seconds", 600),
-		Persistent:     boolArg(args, "persistent", false),
+		TimeoutSeconds: timeoutSeconds,
+		Persistent:     persistent,
 	})
 	if err != nil {
 		return "", err

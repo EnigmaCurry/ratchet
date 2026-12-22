@@ -610,6 +610,9 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 	e.mu.Unlock()
 
 	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)
+	if aprStore := e.bashApprovalStore(); aprStore != nil {
+		_, _ = aprStore.CancelPendingBashApprovalsForExactBot(ctx, taskID, "system:task_closed", e.now())
+	}
 	var procIDs []string
 	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
 		procIDs = r.ReassignBotJobs(pod.ID, taskID, parent.ID)

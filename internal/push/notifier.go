@@ -487,7 +487,7 @@ func (n *Notifier) markResult(ctx context.Context, id, status, lastErr string, s
 
 func urgencyFor(kind string) string {
 	switch kind {
-	case "alert", "interview", "secret":
+	case "alert", "interview", "secret", "approval":
 		return "high"
 	default:
 		return "normal"

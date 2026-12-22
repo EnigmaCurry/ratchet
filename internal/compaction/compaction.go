@@ -638,6 +638,8 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 				bridge = "Turn interrupted; reading system recovery notice."
 			} else if m.EventType == model.EventTaskEvent {
 				bridge = "Tool execution complete; reading task event."
+			} else if m.EventType == model.EventBashApprovalResponse {
+				bridge = "Requested operator approval for command and awaiting decision."
 			}
 			out = append(out, model.ChatMessage{Role: "assistant", Content: bridge})
 		}

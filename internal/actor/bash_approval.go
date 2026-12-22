@@ -1,0 +1,873 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// ErrBashApprovalOwnerRequired is returned when a non-owner attempts to use
+// always_allow (which mutates the Pod's bash approval policy).
+var ErrBashApprovalOwnerRequired = errors.New("only the Pod owner can modify bash approval rules")
+
+// ErrBashApprovalPolicyInvalid is returned when always_allow is requested on an
+// opaque command, in mode "all", or with an invalid pattern.
+var ErrBashApprovalPolicyInvalid = errors.New("cannot add always-allow rule for this approval")
+
+// approvalExpiryInterval controls how often the background sweeper checks for
+// expired pending approvals.
+const approvalExpiryInterval = 15 * time.Second
+
+func (e *Engine) now() time.Time {
+	e.gateMu.RLock()
+	fn := e.clock
+	e.gateMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// SetClock injects a deterministic clock for tests (zero real sleeps).
+func (e *Engine) SetClock(fn func() time.Time) {
+	e.gateMu.Lock()
+	e.clock = fn
+	e.gateMu.Unlock()
+}
+
+// SetBashGate overrides the bash approval Judge (defaults to bashgate.NewRuleEngine()).
+func (e *Engine) SetBashGate(j bashgate.Judge) {
+	e.gateMu.Lock()
+	e.gate = j
+	e.gateMu.Unlock()
+}
+
+func (e *Engine) bashGate() bashgate.Judge {
+	e.gateMu.RLock()
+	j := e.gate
+	e.gateMu.RUnlock()
+	if j != nil {
+		return j
+	}
+	return bashgate.NewRuleEngine()
+}
+
+func (e *Engine) bashApprovalStore() model.BashApprovalStore {
+	if e.deps.Store == nil {
+		return nil
+	}
+	st, _ := e.deps.Store.(model.BashApprovalStore)
+	return st
+}
+
+func (e *Engine) hasPendingBashApproval(ctx context.Context, botID string) bool {
+	st := e.bashApprovalStore()
+	if st == nil {
+		return false
+	}
+	has, err := st.HasPendingBashApproval(ctx, botID, e.now())
+	return err == nil && has
+}
+
+// updateWakeSource updates turnEventContext's wake source for both real bots
+// and child tasks, reusing isHumanUserEvent as the single human-input
+// classifier.
+//
+// Conservative sticky-false rule (ruling d):
+//   - Human-started is true ONLY when direct human input (isHumanUserEvent:
+//     user_message including verified linked Matrix owner messages,
+//     interview_response, secret_response) entered the turn AND no non-human
+//     event (timer, webhook, peer bot, process exit, monitor, task_event,
+//     system_notice) has entered the same turn.
+//   - If a turn mixes human and non-human events (either coalesced in
+//     preDrained or injected mid-turn), untrusted non-human content is in the
+//     prompt context, so humanStarted remains false (conservative ask).
+//   - EventBashApprovalResponse is NEVER itself human input: it restores the
+//     suspended turn's original WakeSource so approving one command in a timer
+//     or bot turn does not un-gate the rest of that turn.
+func (e *Engine) updateWakeSource(state *turnEventContext, pod model.Pod, ev *model.MailboxEvent) {
+	if ev == nil {
+		return
+	}
+	p := parseInboxPayload(ev.Payload)
+
+	if ev.EventType == model.EventBashApprovalResponse {
+		if p.ApprovalWakeSource != nil {
+			saved := *p.ApprovalWakeSource
+			if !state.wakeInitialized {
+				state.wakeInitialized = true
+				state.wakeSource = saved
+				if saved.HumanStarted {
+					state.hasHumanWake = true
+				} else {
+					state.nonHumanTainted = true
+				}
+				return
+			}
+			// Coalesced with an earlier event in the same turn: apply sticky-false.
+			if !saved.HumanStarted {
+				state.nonHumanTainted = true
+				state.wakeSource.HumanStarted = false
+				if state.hasHumanWake {
+					state.wakeSource.Mixed = true
+					state.wakeSource.Label = mixedWakeLabel(state.wakeSource.Label, saved.Label)
+				}
+			}
+			return
+		}
+		// Approval response with no saved wake metadata: fail conservative (non-human).
+		state.wakeInitialized = true
+		state.nonHumanTainted = true
+		state.wakeSource.HumanStarted = false
+		return
+	}
+
+	if isHumanUserEvent(ev.EventType) {
+		humanLabel := formatHumanWakeLabel(p.Sender, p.Origin)
+		state.hasHumanWake = true
+		if !state.wakeInitialized {
+			state.wakeInitialized = true
+			state.wakeSource = model.BashApprovalWakeSource{
+				EventType:    ev.EventType,
+				Sender:       p.Sender,
+				Origin:       p.Origin,
+				Hop:          ev.HopCount,
+				MaxHops:      e.maxHops(),
+				HumanStarted: true,
+				Label:        humanLabel,
+			}
+			return
+		}
+		if state.nonHumanTainted {
+			// Mixed turn: non-human context already present; stay conservative (ask).
+			state.wakeSource.HumanStarted = false
+			state.wakeSource.Mixed = true
+			state.wakeSource.Label = mixedWakeLabel(state.wakeSource.Label, humanLabel)
+		}
+		return
+	}
+
+	// Non-human wake (timer, webhook, peer bot, process, monitor, task_event, system_notice, ...).
+	nonHuman := model.BashApprovalWakeSource{
+		EventType:     ev.EventType,
+		Sender:        p.Sender,
+		SenderPodSlug: p.SenderPodSlug,
+		Origin:        p.Origin,
+		Hop:           ev.HopCount,
+		MaxHops:       e.maxHops(),
+		HumanStarted:  false,
+		Label:         e.formatNonHumanWakeLabel(pod, ev, p),
+	}
+	state.nonHumanTainted = true
+	if !state.wakeInitialized {
+		state.wakeInitialized = true
+		state.wakeSource = nonHuman
+		return
+	}
+	if state.hasHumanWake {
+		nonHuman.Mixed = true
+		nonHuman.Label = mixedWakeLabel(state.wakeSource.Label, nonHuman.Label)
+	}
+	state.wakeSource = nonHuman
+}
+
+func formatHumanWakeLabel(sender, origin string) string {
+	who := strings.TrimSpace(sender)
+	via := ""
+	if origin == model.MessageOriginMatrix {
+		via = " via Matrix"
+	}
+	if who != "" {
+		return fmt.Sprintf("user (%s%s)", who, via)
+	}
+	if via != "" {
+		return "user (Matrix)"
+	}
+	return "user"
+}
+
+func (e *Engine) formatNonHumanWakeLabel(pod model.Pod, ev *model.MailboxEvent, p inboxPayload) string {
+	switch ev.EventType {
+	case model.EventTimer:
+		return "timer"
+	case model.EventWebhook:
+		if s := strings.TrimSpace(p.Sender); s != "" {
+			return fmt.Sprintf("webhook (%s)", s)
+		}
+		return "webhook"
+	case model.EventBotMessage:
+		who := strings.TrimSpace(p.Sender)
+		if who == "" {
+			who = "peer"
+		}
+		if slug := strings.TrimSpace(p.SenderPodSlug); slug != "" && slug != pod.Slug {
+			who = slug + "/" + who
+		}
+		return fmt.Sprintf("bot (%s, hop %d/%d)", who, ev.HopCount, e.maxHops())
+	case model.EventProcessExit:
+		return "process"
+	case model.EventMonitor:
+		return "monitor"
+	case model.EventTaskEvent:
+		if s := strings.TrimSpace(p.Sender); s != "" {
+			return fmt.Sprintf("task (%s)", s)
+		}
+		return "task"
+	case model.EventSystemNotice:
+		return "system"
+	default:
+		if ev.EventType != "" {
+			return ev.EventType
+		}
+		return "non-human"
+	}
+}
+
+func mixedWakeLabel(a, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" {
+		return b
+	}
+	if b == "" || a == b {
+		return a
+	}
+	if strings.HasPrefix(a, "mixed: ") {
+		if strings.Contains(a, b) {
+			return a
+		}
+		return a + " + " + b
+	}
+	return "mixed: " + a + " + " + b
+}
+
+// resolveToolCwd resolves the effective working directory for bash/monitor
+// tools: explicit args.cwd -> bot.DefaultCwd -> "/workspace".
+func resolveToolCwd(argCwd, botDefaultCwd string) string {
+	if c := strings.TrimSpace(argCwd); c != "" {
+		return c
+	}
+	if c := strings.TrimSpace(botDefaultCwd); c != "" {
+		return c
+	}
+	return "/workspace"
+}
+
+// checkBashApprovalGate evaluates a bash or monitor command against the Pod's
+// current approval policy. If the command must ask, it persists a durable
+// bash_approvals row, sets tc.approvalOut, and returns the serialized
+// BashApprovalPrompt JSON with gated=true.
+func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPayload) (string, bool, error) {
+	// Re-fetch Pod fresh so live policy changes take effect before the next command.
+	pod := tc.pod
+	if e.deps.Store != nil {
+		if fresh, err := e.deps.Store.GetPod(tc.ctx, tc.pod.ID); err == nil {
+			pod = fresh
+		}
+	}
+	if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeOff {
+		return "", false, nil
+	}
+
+	policy := *pod.BashApprovalPolicy
+	dec, err := e.bashGate().Evaluate(tc.ctx, bashgate.EvalRequest{
+		Command:      payload.Command,
+		Cwd:          payload.Cwd,
+		Tool:         payload.Tool,
+		Background:   payload.Background,
+		HumanStarted: tc.wakeSource.HumanStarted,
+		Policy:       policy,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("approval gate evaluation failed: %w", err)
+	}
+	if dec.Action == bashgate.ActionAllow {
+		return "", false, nil
+	}
+
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return "", false, fmt.Errorf("approval gate is enabled but store does not support bash approvals")
+	}
+
+	now := e.now()
+	var expiresAt *time.Time
+	if h := policy.EffectiveTimeoutHours(); h > 0 {
+		exp := now.Add(time.Duration(h) * time.Hour)
+		expiresAt = &exp
+	}
+
+	payload.Mode = dec.Mode
+	payload.Reason = dec.Reason
+	payload.MatchedRuleIndex = dec.MatchedRuleIndex
+	payload.MatchedRulePattern = dec.MatchedRulePattern
+	payload.Opaque = dec.Opaque
+	payload.OpaqueReason = dec.OpaqueReason
+	payload.TriggerCommands = dec.TriggerCommands
+	payload.SuggestedAllowPattern = dec.SuggestedAllowPattern
+	payload.CanAlwaysAllow = dec.CanAlwaysAllow
+	payload.WakeSource = tc.wakeSource
+	payload.ChainID = tc.chainID
+	payload.HopCount = tc.hop
+	if tc.requester.botID != "" {
+		payload.Requester = &model.BashApprovalRequester{
+			BotID:   tc.requester.botID,
+			PodID:   tc.requester.podID,
+			ChainID: tc.requester.chainID,
+			Hop:     tc.requester.hop,
+			TaskID:  tc.requester.taskID,
+		}
+	}
+
+	apr, err := aprStore.CreateBashApproval(tc.ctx, model.BashApproval{
+		PodID:         pod.ID,
+		BotID:         tc.bot.ID,
+		ToolCallID:    tc.toolCallID,
+		Status:        model.BashApprovalStatusPending,
+		CommandSHA256: model.ComputeBashApprovalHash(pod.ID, tc.bot.ID, payload),
+		Payload:       payload,
+		ExpiresAt:     expiresAt,
+		CreatedAt:     now,
+	})
+	if err != nil {
+		return "", false, err
+	}
+
+	prompt := apr.ToPrompt()
+	tc.approvalOut = &prompt
+	b, _ := json.Marshal(prompt)
+	return string(b), true, nil
+}
+
+// ResolveBashApproval processes an operator's Approve or Deny click for a
+// pending bash/monitor command approval.
+func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who string, req model.BashApprovalActionRequest, isPodOwner bool) (model.BashApprovalActionResponse, error) {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return model.BashApprovalActionResponse{}, fmt.Errorf("bash approvals not supported by store")
+	}
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return model.BashApprovalActionResponse{}, err
+	}
+	if bot.Archived {
+		return model.BashApprovalActionResponse{}, fmt.Errorf("bot is archived")
+	}
+	if bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed {
+		return model.BashApprovalActionResponse{}, fmt.Errorf("task is closed")
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return model.BashApprovalActionResponse{}, err
+	}
+	if e.isPodLocked(pod) {
+		return model.BashApprovalActionResponse{}, model.ErrPodLocked
+	}
+
+	decision := strings.ToLower(strings.TrimSpace(req.Decision))
+	if decision != "approve" && decision != "deny" {
+		return model.BashApprovalActionResponse{}, fmt.Errorf("invalid decision %q: must be \"approve\" or \"deny\"", req.Decision)
+	}
+
+	who = strings.TrimSpace(who)
+	if who == "" {
+		who = "user"
+	}
+	now := e.now()
+
+	if decision == "deny" {
+		reason, rerr := model.SanitizeBashApprovalReason(req.Reason)
+		if rerr != nil {
+			return model.BashApprovalActionResponse{}, rerr
+		}
+		denied, derr := aprStore.DenyBashApproval(ctx, approvalID, bot.ID, who, reason, now)
+		if derr != nil {
+			return model.BashApprovalActionResponse{}, derr
+		}
+		e.appendApprovalDecisionMessage(ctx, pod, bot, denied, model.BashApprovalStatusDenied, who, now, reason, "")
+		e.enqueueApprovalRefusalWake(ctx, pod, bot, denied, formatDenyNotice(denied, who, reason), now)
+		return model.BashApprovalActionResponse{
+			ApprovalID: denied.ID,
+			Status:     model.BashApprovalStatusDenied,
+		}, nil
+	}
+
+	// Decision == "approve".
+	var alwaysPattern string
+	if req.AlwaysAllow {
+		if !isPodOwner {
+			return model.BashApprovalActionResponse{}, ErrBashApprovalOwnerRequired
+		}
+		existing, gerr := aprStore.GetBashApproval(ctx, approvalID)
+		if gerr != nil {
+			return model.BashApprovalActionResponse{}, gerr
+		}
+		if existing.BotID != bot.ID {
+			return model.BashApprovalActionResponse{}, model.ErrNotFound
+		}
+		if existing.Payload.Opaque || !existing.Payload.CanAlwaysAllow {
+			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: opaque commands cannot be auto-allowed by rule", ErrBashApprovalPolicyInvalid)
+		}
+		if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() != model.BashApprovalModeRules {
+			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: always-allow is only available in rules mode", ErrBashApprovalPolicyInvalid)
+		}
+		alwaysPattern = strings.TrimSpace(req.AlwaysAllowPattern)
+		if alwaysPattern == "" {
+			alwaysPattern = strings.TrimSpace(existing.Payload.SuggestedAllowPattern)
+		}
+		if alwaysPattern == "" {
+			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: pattern is required", ErrBashApprovalPolicyInvalid)
+		}
+		if _, verr := bashgate.InsertAllowRule(*pod.BashApprovalPolicy, alwaysPattern, existing.Payload.MatchedRuleIndex, "Added via Approve and always allow"); verr != nil {
+			return model.BashApprovalActionResponse{}, fmt.Errorf("%w: %v", ErrBashApprovalPolicyInvalid, verr)
+		}
+	}
+
+	approved, aerr := aprStore.ApproveBashApproval(ctx, approvalID, bot.ID, who, strings.TrimSpace(req.CommandSHA256), alwaysPattern, now)
+	if aerr != nil {
+		return model.BashApprovalActionResponse{}, aerr
+	}
+
+	var updatedPolicy *model.PodBashApprovalPolicy
+	if req.AlwaysAllow && alwaysPattern != "" {
+		// Re-fetch fresh policy so concurrent unrelated policy edits are preserved.
+		freshPod, ferr := e.deps.Store.GetPod(ctx, pod.ID)
+		if ferr == nil && freshPod.BashApprovalPolicy != nil && freshPod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeRules {
+			if nextPol, ierr := bashgate.InsertAllowRule(*freshPod.BashApprovalPolicy, alwaysPattern, approved.Payload.MatchedRuleIndex, "Added via Approve and always allow"); ierr == nil {
+				if savedPod, uerr := aprStore.UpdatePodBashApprovalPolicy(ctx, pod.ID, &nextPol); uerr == nil {
+					updatedPolicy = savedPod.BashApprovalPolicy
+					e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: savedPod})
+				}
+			}
+		}
+	}
+
+	e.appendApprovalDecisionMessage(ctx, pod, bot, approved, model.BashApprovalStatusApproved, who, now, "", alwaysPattern)
+	if err := e.enqueueApprovedExecutionWake(ctx, pod, bot, approved, now); err != nil {
+		return model.BashApprovalActionResponse{}, err
+	}
+
+	return model.BashApprovalActionResponse{
+		ApprovalID:         approved.ID,
+		Status:             model.BashApprovalStatusApproved,
+		Policy:             updatedPolicy,
+		AlwaysAllowPattern: alwaysPattern,
+	}, nil
+}
+
+func (e *Engine) appendApprovalDecisionMessage(ctx context.Context, pod model.Pod, bot model.Bot, apr model.BashApproval, verdict, who string, when time.Time, reason, alwaysAllowPattern string) {
+	dec := model.BashApprovalDecision{
+		ApprovalID:         apr.ID,
+		Tool:               apr.Payload.Tool,
+		Command:            apr.Payload.Command,
+		Cwd:                apr.Payload.Cwd,
+		Background:         apr.Payload.Background,
+		Verdict:            verdict,
+		Who:                who,
+		When:               when.UTC(),
+		Reason:             reason,
+		AlwaysAllowPattern: alwaysAllowPattern,
+	}
+	raw, _ := json.Marshal(dec)
+	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		Role:      "system",
+		EventType: model.EventBashApprovalDecision,
+		Sender:    who,
+		ChainID:   apr.Payload.ChainID,
+		HopCount:  apr.Payload.HopCount,
+		Content:   string(raw),
+		CreatedAt: when.UTC(),
+	})
+	if err == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+}
+
+func (e *Engine) enqueueApprovedExecutionWake(ctx context.Context, pod model.Pod, bot model.Bot, apr model.BashApproval, now time.Time) error {
+	wake := apr.Payload.WakeSource
+	payload, _ := json.Marshal(inboxPayload{
+		Sender:             apr.DecidedBy,
+		AlreadyAppended:    true, // execution output message will be appended by runTurn after running
+		ApprovalID:         apr.ID,
+		ApprovalDecision:   model.BashApprovalStatusApproved,
+		ApprovalWakeSource: &wake,
+		ApprovalRequester:  apr.Payload.Requester,
+	})
+	_, err := e.deps.Store.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		EventType: model.EventBashApprovalResponse,
+		Payload:   payload,
+		ChainID:   apr.Payload.ChainID,
+		HopCount:  apr.Payload.HopCount,
+		Status:    model.MailboxPending,
+		CreatedAt: now,
+	})
+	if err != nil {
+		return err
+	}
+	e.wake(bot.ID)
+	return nil
+}
+
+func (e *Engine) enqueueApprovalRefusalWake(ctx context.Context, pod model.Pod, bot model.Bot, apr model.BashApproval, body string, now time.Time) {
+	envelope := formatEnvelope(model.EventBashApprovalResponse, pod.Slug, apr.DecidedBy, "", "", false, apr.Payload.HopCount, e.maxHops(), "", "", "", now, body)
+	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		Role:      "user",
+		EventType: model.EventBashApprovalResponse,
+		Sender:    apr.DecidedBy,
+		ChainID:   apr.Payload.ChainID,
+		HopCount:  apr.Payload.HopCount,
+		Content:   envelope,
+		CreatedAt: now,
+	})
+	if err != nil {
+		return
+	}
+	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+
+	wake := apr.Payload.WakeSource
+	payload, _ := json.Marshal(inboxPayload{
+		Content:            envelope,
+		Sender:             apr.DecidedBy,
+		AlreadyAppended:    true,
+		MessageSeq:         saved.Seq,
+		ApprovalID:         apr.ID,
+		ApprovalDecision:   apr.Status,
+		ApprovalWakeSource: &wake,
+		ApprovalRequester:  apr.Payload.Requester,
+	})
+	_, err = e.deps.Store.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		EventType: model.EventBashApprovalResponse,
+		Payload:   payload,
+		ChainID:   apr.Payload.ChainID,
+		HopCount:  apr.Payload.HopCount,
+		Status:    model.MailboxPending,
+		CreatedAt: now,
+	})
+	if err == nil {
+		e.wake(bot.ID)
+	}
+}
+
+func formatDenyNotice(apr model.BashApproval, who, reason string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Command approval (%s, tool=%s) was refused by %s and did NOT run.", apr.ID, apr.Payload.Tool, who)
+	if strings.TrimSpace(reason) != "" {
+		fmt.Fprintf(&b, " Reason: %s", strings.TrimSpace(reason))
+	}
+	fmt.Fprintf(&b, "\nRefused command (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
+	return b.String()
+}
+
+func formatExpiryNotice(apr model.BashApproval) string {
+	return fmt.Sprintf("Command approval (%s, tool=%s) timed out, not approved; the command did NOT run.\nExpired command (cwd=%s): %s",
+		apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command)
+}
+
+// executePendingApprovedEvents executes any approved EventBashApprovalResponse
+// events in ev / preDrained under the active turn's BeginTurn/EndTurn hold and
+// turnCtx before building the prompt for the next LLM step.
+// Returns (proceedWithLLM=false) only if the sole event in this turn was an
+// approved execution whose row was already consumed or cancelled.
+func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, preDrained []model.MailboxEvent) bool {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return true
+	}
+
+	all := make([]*model.MailboxEvent, 0, 1+len(preDrained))
+	all = append(all, ev)
+	for i := range preDrained {
+		all = append(all, &preDrained[i])
+	}
+
+	executedOrOther := false
+	for _, mev := range all {
+		if mev == nil {
+			continue
+		}
+		if mev.EventType != model.EventBashApprovalResponse {
+			executedOrOther = true
+			continue
+		}
+		p := parseInboxPayload(mev.Payload)
+		if p.ApprovalDecision != model.BashApprovalStatusApproved || strings.TrimSpace(p.ApprovalID) == "" {
+			executedOrOther = true
+			continue
+		}
+
+		// Re-check Pod unlock and bot lifecycle right before running.
+		freshPod, perr := e.deps.Store.GetPod(ctx, pod.ID)
+		if perr != nil || e.isPodLocked(freshPod) {
+			continue
+		}
+		freshBot, berr := e.deps.Store.GetBot(ctx, bot.ID)
+		if berr != nil || freshBot.Archived || (freshBot.IsTask() && freshBot.TaskStatus == model.TaskStatusClosed) {
+			continue
+		}
+
+		apr, cerr := aprStore.ClaimApprovedBashApprovalForRun(ctx, p.ApprovalID, bot.ID)
+		if cerr != nil {
+			// Already executed, cancelled, or hash mismatch: never re-run.
+			continue
+		}
+
+		executedOrOther = true
+		toolLabel := apr.Payload.Tool
+		if toolLabel == "" {
+			toolLabel = model.BashApprovalToolBash
+		}
+		e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, toolLabel)
+
+		var output string
+		var runErr error
+		if toolLabel == model.BashApprovalToolMonitor {
+			output, runErr = e.executeApprovedMonitor(turnCtx, freshPod, bot, apr.Payload)
+		} else {
+			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
+		}
+		_ = aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
+
+		var body strings.Builder
+		fmt.Fprintf(&body, "Approved command (%s, tool=%s, cwd=%s) approved by %s:\n", apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
+		if runErr != nil {
+			fmt.Fprintf(&body, "error: %v", runErr)
+		} else {
+			body.WriteString(output)
+		}
+
+		now := e.now()
+		envelope := formatEnvelope(model.EventBashApprovalResponse, pod.Slug, apr.DecidedBy, "", "", false, apr.Payload.HopCount, e.maxHops(), "", "", "", now, body.String())
+		saved, serr := e.deps.Store.AppendMessage(ctx, model.Message{
+			BotID:     bot.ID,
+			PodID:     pod.ID,
+			Role:      "user",
+			EventType: model.EventBashApprovalResponse,
+			Sender:    apr.DecidedBy,
+			ChainID:   apr.Payload.ChainID,
+			HopCount:  apr.Payload.HopCount,
+			Content:   envelope,
+			CreatedAt: now,
+		})
+		if serr == nil {
+			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+		}
+	}
+	return executedOrOther
+}
+
+func (e *Engine) executeApprovedBash(turnCtx context.Context, pod model.Pod, bot model.Bot, p model.BashApprovalPayload) (string, error) {
+	waitSecs := p.WaitSeconds
+	if waitSecs <= 0 {
+		waitSecs = 30
+	}
+	res, err := e.deps.Sandbox.RunBash(turnCtx, model.BashRequest{
+		Pod:          pod,
+		BotID:        bot.ID,
+		BotName:      bot.Name,
+		BotEnv:       bot.Env,
+		Command:      p.Command,
+		Cwd:          p.Cwd,
+		WaitSeconds:  waitSecs,
+		Background:   p.Background,
+		NotifyOnExit: p.NotifyOnExit,
+	})
+	if err != nil {
+		return "", err
+	}
+	if res.Backgrounded {
+		return fmt.Sprintf("Background process started: proc_id=%s log=%s\nDo NOT poll manage_process in a loop — end your turn now (or do independent work) and you will be woken automatically when it exits.", res.ProcID, res.LogPath), nil
+	}
+	e.publishWorkspaceChanged(pod, bot.ID, nil, "bash")
+	inline, blobID, _ := e.spill(pod.ID, res.Output)
+	var b strings.Builder
+	fmt.Fprintf(&b, "exit_code: %d\n", res.ExitCode)
+	b.WriteString(inline)
+	if blobID != "" {
+		fmt.Fprintf(&b, "\n(output spilled to blob /data/blobs/%s/%s)", pod.ID, blobID)
+	}
+	return b.String(), nil
+}
+
+func (e *Engine) executeApprovedMonitor(turnCtx context.Context, pod model.Pod, bot model.Bot, p model.BashApprovalPayload) (string, error) {
+	ms, ok := e.deps.Sandbox.(actorMonitorSandbox)
+	if !ok {
+		return "", fmt.Errorf("monitor is not available in this Pod")
+	}
+	timeoutSecs := p.TimeoutSeconds
+	if timeoutSecs <= 0 {
+		timeoutSecs = 600
+	}
+	info, err := ms.StartMonitor(turnCtx, model.MonitorRequest{
+		Pod:            pod,
+		BotID:          bot.ID,
+		BotEnv:         bot.Env,
+		Command:        p.Command,
+		Description:    p.Description,
+		Cwd:            p.Cwd,
+		TimeoutSeconds: timeoutSecs,
+		Persistent:     p.Persistent,
+	})
+	if err != nil {
+		return "", err
+	}
+	res, _ := json.Marshal(map[string]any{
+		"monitor_id":      info.MonitorID,
+		"status":          "running",
+		"description":     info.Description,
+		"persistent":      info.Persistent,
+		"timeout_seconds": info.TimeoutSeconds,
+		"note":            monitorRunningNote,
+	})
+	return string(res), nil
+}
+
+// approvalExpiryLoop periodically sweeps expired pending approvals.
+func (e *Engine) approvalExpiryLoop(ctx context.Context) {
+	defer e.wg.Done()
+	ticker := time.NewTicker(approvalExpiryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.SweepExpiredApprovals(ctx)
+		}
+	}
+}
+
+// SweepExpiredApprovals expires any pending approvals across all unlocked Pods
+// whose expires_at <= now. Locked encrypted Pods are skipped and swept on unlock.
+func (e *Engine) SweepExpiredApprovals(ctx context.Context) int {
+	return e.sweepExpiredApprovalsForPod(ctx, "")
+}
+
+// SweepPodExpiredApprovals expires any pending approvals in podID whose
+// expires_at <= now (called from onPodUnlocked right after unlocking an
+// encrypted Pod).
+func (e *Engine) SweepPodExpiredApprovals(ctx context.Context, podID string) int {
+	if strings.TrimSpace(podID) == "" {
+		return 0
+	}
+	return e.sweepExpiredApprovalsForPod(ctx, podID)
+}
+
+func (e *Engine) sweepExpiredApprovalsForPod(ctx context.Context, podID string) int {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := e.now()
+	refs, err := aprStore.ListExpiredPendingBashApprovalRefs(ctx, podID, now)
+	if err != nil || len(refs) == 0 {
+		return 0
+	}
+
+	expiredCount := 0
+	for _, ref := range refs {
+		pod, perr := e.deps.Store.GetPod(ctx, ref.PodID)
+		if perr != nil || e.isPodLocked(pod) {
+			// Locked encrypted Pod: defer decision timeline & wake until unlock.
+			continue
+		}
+		apr, didExpire, eerr := aprStore.ExpireBashApproval(ctx, ref.ID, now)
+		if eerr != nil {
+			if errors.Is(eerr, model.ErrPodLocked) {
+				continue
+			}
+			continue
+		}
+		if !didExpire {
+			continue
+		}
+		expiredCount++
+
+		bot, berr := e.deps.Store.GetBot(ctx, ref.BotID)
+		if berr != nil {
+			continue
+		}
+		e.appendApprovalDecisionMessage(ctx, pod, bot, apr, model.BashApprovalStatusExpired, "system:timeout", now, "approval timed out", "")
+		if e.shouldSkipRecoveryWake(ctx, bot) {
+			if bot.State == model.BotStateWaitingInput {
+				e.setState(ctx, pod.ID, bot.ID, model.BotStateSleeping, "")
+			}
+			continue
+		}
+		e.enqueueApprovalRefusalWake(ctx, pod, bot, apr, formatExpiryNotice(apr), now)
+	}
+	return expiredCount
+}
+
+// recoverRunningBashApprovals handles approvals left in status='running' after
+// a daemon crash mid-execution: transitions them to 'interrupted' (never
+// re-executing!) and wakes the bot with a clear recovery notice.
+func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return
+	}
+	refs, err := aprStore.ListRunningBashApprovalRefs(ctx, podID)
+	if err != nil || len(refs) == 0 {
+		return
+	}
+	now := e.now()
+	for _, ref := range refs {
+		pod, perr := e.deps.Store.GetPod(ctx, ref.PodID)
+		if perr != nil || e.isPodLocked(pod) {
+			continue
+		}
+		apr, gerr := aprStore.GetBashApproval(ctx, ref.ID)
+		if gerr != nil {
+			continue
+		}
+		if err := aprStore.MarkBashApprovalInterrupted(ctx, ref.ID); err != nil {
+			continue
+		}
+		bot, berr := e.deps.Store.GetBot(ctx, ref.BotID)
+		if berr != nil || e.shouldSkipRecoveryWake(ctx, bot) {
+			continue
+		}
+		notice := fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
+			apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command)
+		apr.Status = model.BashApprovalStatusInterrupted
+		apr.DecidedBy = "ratchet"
+		e.enqueueApprovalRefusalWake(ctx, pod, bot, apr, notice, now)
+	}
+}
+
+// CancelBotBashApprovals cancels any pending or approved-not-yet-run approvals
+// for botID and its child tasks (called when archiving a bot) and clears
+// waiting_input if no other approval remains.
+func (e *Engine) CancelBotBashApprovals(ctx context.Context, botID, cancelledBy string) int {
+	aprStore := e.bashApprovalStore()
+	if aprStore == nil {
+		return 0
+	}
+	n, err := aprStore.CancelPendingBashApprovalsByBot(ctx, botID, cancelledBy, e.now())
+	if err != nil {
+		return 0
+	}
+	if n > 0 {
+		if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil && b.State == model.BotStateWaitingInput {
+			e.setState(ctx, b.PodID, b.ID, model.BotStateSleeping, "")
+		}
+	}
+	return n
+}

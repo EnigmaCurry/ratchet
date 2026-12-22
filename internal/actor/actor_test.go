@@ -2789,7 +2789,7 @@ func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
 
 	// 5. bash: foreground completion emits wildcard (empty Paths); background start and RunBash error do not.
 	env.sandbox.bashResult = model.BashResult{Backgrounded: false, Output: "ok\n", ExitCode: 0}
-	if _, err := env.engine.toolBash(*tc, map[string]any{"command": "touch /workspace/out.txt"}); err != nil {
+	if _, err := env.engine.toolBash(tc, map[string]any{"command": "touch /workspace/out.txt"}); err != nil {
 		t.Fatalf("toolBash foreground: %v", err)
 	}
 	evts = drainWorkspaceEvents()
@@ -2798,7 +2798,7 @@ func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
 	}
 
 	env.sandbox.bashResult = model.BashResult{Backgrounded: true, ProcID: "p1", LogPath: "/tmp/p1.log"}
-	if _, err := env.engine.toolBash(*tc, map[string]any{"command": "sleep 60", "background": true}); err != nil {
+	if _, err := env.engine.toolBash(tc, map[string]any{"command": "sleep 60", "background": true}); err != nil {
 		t.Fatalf("toolBash background: %v", err)
 	}
 	if got := drainWorkspaceEvents(); len(got) != 0 {
@@ -2806,7 +2806,7 @@ func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
 	}
 
 	env.sandbox.bashErr = fmt.Errorf("sandbox unavailable")
-	if _, err := env.engine.toolBash(*tc, map[string]any{"command": "ls"}); err == nil {
+	if _, err := env.engine.toolBash(tc, map[string]any{"command": "ls"}); err == nil {
 		t.Fatal("expected toolBash error")
 	}
 	env.sandbox.bashErr = nil
@@ -2865,7 +2865,7 @@ func TestWorkspaceChangedSSESuppressedWhenPodLocked(t *testing.T) {
 	_, _ = env.engine.toolWriteFile(*lockedTC, map[string]any{"path": "/workspace/secret.txt", "content": "top-secret"})
 	_, _ = env.engine.toolEditFile(*lockedTC, map[string]any{"path": "/workspace/secret.txt", "target": "top", "replacement": "very"})
 	env.sandbox.bashResult = model.BashResult{Backgrounded: false, Output: "ok\n", ExitCode: 0}
-	_, _ = env.engine.toolBash(*lockedTC, map[string]any{"command": "echo hi"})
+	_, _ = env.engine.toolBash(lockedTC, map[string]any{"command": "echo hi"})
 	env.engine.handleProcessExit(model.ProcessExitNotice{
 		PodID:    lockedPod.ID,
 		PodSlug:  lockedPod.Slug,

@@ -38,10 +38,10 @@ func (e *Engine) RecoverInterruptedTurns(ctx context.Context) {
 	defer e.recoverMu.Unlock()
 
 	events, err := e.deps.Store.ListProcessingMailboxEvents(ctx)
-	if err != nil || len(events) == 0 {
-		return
+	if err == nil && len(events) > 0 {
+		e.recoverMailboxEventsLocked(ctx, events)
 	}
-	e.recoverMailboxEventsLocked(ctx, events)
+	e.recoverRunningBashApprovals(ctx, "")
 }
 
 // RecoverPodInterruptedTurns runs deferred restart recovery scoped to podID
@@ -61,10 +61,10 @@ func (e *Engine) RecoverPodInterruptedTurns(ctx context.Context, podID string) {
 		return
 	}
 	events, err := e.deps.Store.ListProcessingMailboxEventsByPod(ctx, podID)
-	if err != nil || len(events) == 0 {
-		return
+	if err == nil && len(events) > 0 {
+		e.recoverMailboxEventsLocked(ctx, events)
 	}
-	e.recoverMailboxEventsLocked(ctx, events)
+	e.recoverRunningBashApprovals(ctx, podID)
 }
 
 // recoverStrandedForClaimedBot runs on entry to a newly woken runActorLoop (which
@@ -287,14 +287,24 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 		hasPending = true
 	}
 
-	// If the turn had already persisted an interview/secret prompt and crashed
-	// right before marking the mailbox event done (with no new pending reply),
-	// preserve waiting_input instead of waking the bot before the user answers.
+	// If the turn had already persisted an interview/secret/approval prompt and
+	// crashed right before marking the mailbox event done (with no new pending
+	// reply), preserve waiting_input instead of waking the bot before the user
+	// answers.
 	if len(dangling) == 0 && materialized == 0 && !hasPending && len(recent) > 0 {
 		last := recent[len(recent)-1]
-		if last.Role == "tool" && (last.EventType == model.EventInterviewPrompt || last.EventType == model.EventSecretPrompt) {
+		if last.Role == "tool" && (last.EventType == model.EventInterviewPrompt || last.EventType == model.EventSecretPrompt || last.EventType == model.EventBashApprovalPrompt) {
 			e.markMailboxEventsDone(ctx, evs)
-			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting user answer")
+			activity := "Awaiting user answer"
+			if last.EventType == model.EventBashApprovalPrompt {
+				activity = "Awaiting bash approval"
+			}
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, activity)
+			return false, true
+		}
+		if e.hasPendingBashApproval(ctx, bot.ID) {
+			e.markMailboxEventsDone(ctx, evs)
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting bash approval")
 			return false, true
 		}
 	}

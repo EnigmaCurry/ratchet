@@ -335,7 +335,7 @@ func (e *Engine) executeTool(tc *toolCtx, call model.ToolCall) string {
 func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (string, error) {
 	switch name {
 	case "bash":
-		return e.toolBash(*tc, args)
+		return e.toolBash(tc, args)
 	case "read_file":
 		return e.toolReadFile(tc, args)
 	case "view_image":
@@ -421,22 +421,40 @@ func (e *Engine) ensureMediaSynced(tc toolCtx) {
 	}
 }
 
-func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
+func (e *Engine) toolBash(tc *toolCtx, args map[string]any) (string, error) {
 	command := strArg(args, "command")
 	if strings.TrimSpace(command) == "" {
 		return "", fmt.Errorf("command is required")
 	}
-	e.ensureMediaSynced(tc)
+	cwd := resolveToolCwd(strArg(args, "cwd"), tc.bot.DefaultCwd)
+	waitSeconds := intArg(args, "wait_seconds", 30)
+	background := boolArg(args, "background", false)
+	notifyOnExit := boolArg(args, "notify_on_exit", false)
+
+	if promptJSON, gated, err := e.checkBashApprovalGate(tc, model.BashApprovalPayload{
+		Tool:         model.BashApprovalToolBash,
+		Command:      command,
+		Cwd:          cwd,
+		WaitSeconds:  waitSeconds,
+		Background:   background,
+		NotifyOnExit: notifyOnExit,
+	}); err != nil {
+		return "", err
+	} else if gated {
+		return promptJSON, nil
+	}
+
+	e.ensureMediaSynced(*tc)
 	res, err := e.deps.Sandbox.RunBash(tc.ctx, model.BashRequest{
 		Pod:          tc.pod,
 		BotID:        tc.bot.ID,
 		BotName:      e.WorkspaceBotName(tc.ctx, tc.bot),
 		BotEnv:       tc.bot.Env,
 		Command:      command,
-		Cwd:          strArg(args, "cwd"),
-		WaitSeconds:  intArg(args, "wait_seconds", 30),
-		Background:   boolArg(args, "background", false),
-		NotifyOnExit: boolArg(args, "notify_on_exit", false),
+		Cwd:          cwd,
+		WaitSeconds:  waitSeconds,
+		Background:   background,
+		NotifyOnExit: notifyOnExit,
 	})
 	if err != nil {
 		return "", err
