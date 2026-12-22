@@ -92,6 +92,16 @@ func renderMessage(m model.Message, link string) []messageContent {
 			return nil
 		}
 		return renderMarkdown("m.text", fmt.Sprintf("**Secret needed:** %s\n\n%s\n\nEnter it in Ratchet, never in this room: %s", p.Name, p.Description, link), link)
+	case model.EventBashApprovalPrompt:
+		var p model.BashApprovalPrompt
+		if json.Unmarshal([]byte(m.Content), &p) != nil || p.ID == "" {
+			return nil
+		}
+		text := "Command approval is needed in Ratchet."
+		if link != "" {
+			text = "Command approval is needed in Ratchet: " + link
+		}
+		return []messageContent{notice(text)}
 	}
 	return nil
 }

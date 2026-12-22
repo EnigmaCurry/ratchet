@@ -1,3 +1,20 @@
+import {
+  STARTER_BASH_APPROVAL_RULES,
+  MAX_BASH_APPROVAL_RULES,
+  normalizeBashApprovalPolicy,
+  canonicalizeBashApprovalPolicyForDiff,
+  validateBashApprovalPolicyDraft,
+  reorderRule,
+  bashApprovalModeMeta,
+  parseBashApprovalPrompt,
+  parseBashApprovalDecision,
+  computeBashApprovalState,
+  formatDecisionBadge,
+  renderBashApprovalCardHTML,
+  renderBashApprovalDecisionRowHTML,
+  renderBashApprovalRuleRowHTML,
+  renderPodBashApprovalSectionHTML,
+} from "/bash-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 import {
@@ -334,6 +351,7 @@ const state = {
   openThoughts: new Set(), // thinking drawer keys kept expanded
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
+  bashApprovalDrafts: new Map(), // approvalId -> { denyReason, allowPattern, submitting, error }
   dismissingAlerts: new Set(), // alertId currently being dismissed
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
@@ -4072,6 +4090,10 @@ function purgeLockedPodClientState(podId) {
 }
 
 function renderLockedThreadScreen(pod, bot) {
+  const pendingCount = Number(pod && pod.pending_approval_count) || 0;
+  const pendingBanner = pendingCount > 0
+    ? `<div class="thread-locked-approval-notice">${POD_LOCKED_EMOJI} <strong>${pendingCount} command ${pendingCount === 1 ? "approval" : "approvals"} pending</strong> — details are redacted while this Pod is locked. Unlock to review.</div>`
+    : "";
   return `
     <div class="thread-locked-screen">
       <div class="thread-locked-icon">${POD_LOCKED_EMOJI}</div>
@@ -4079,6 +4101,7 @@ function renderLockedThreadScreen(pod, bot) {
       <div class="thread-locked-desc">
         Chat history, attachments, and <code>/workspace</code> files are encrypted at rest. Unlock this Pod with your FIDO2 hardware security key or offline recovery key to view messages and send prompts.
       </div>
+      ${pendingBanner}
       <div class="thread-locked-actions">
         <button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
       </div>
@@ -4352,12 +4375,16 @@ function renderPodSection(pod) {
   const autoLockWarnPill = expInfo
     ? `<button type="button" class="pill autolock-warn ${expInfo.critical ? "critical" : ""}" data-action="pod-extend-unlock" data-pod-id="${escAttr(pod.id)}" data-extend-pod-btn="${escAttr(pod.id)}" title="${escAttr(`Warning: ${expInfo.pctLabel} of FIDO auth time left (auto-locks in ${fmtCountdown(expInfo.untilIso)}) — click to extend timeout with security key`)}" aria-label="${escAttr(`Extend FIDO auth timeout for ${podTitle}`)}"><span class="autolock-glyph" aria-hidden="true">⏳</span><span data-autolock-countdown-pod="${escAttr(pod.id)}">${esc(fmtCountdown(expInfo.untilIso))}</span></button>`
     : "";
+  const pendingApprovalCount = Number(pod.pending_approval_count) || 0;
+  const approvalBadge = pendingApprovalCount > 0
+    ? `<span class="pill warn pod-approval-pill" title="${escAttr(locked ? `${pendingApprovalCount} command approval(s) pending — unlock Pod to review (details redacted)` : `${pendingApprovalCount} command approval(s) pending`)}">${locked ? `${POD_LOCKED_EMOJI} ` : "🛡 "}${pendingApprovalCount}</span>`
+    : "";
   return `
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>${locked || typeof podViewsDotHTML !== "function" ? "" : podViewsDotHTML(pod)}
-        <span class="pod-status">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}</span>
+        <span class="pod-status">${vmPill(vm, pod)}${approvalBadge}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}</span>
         <span class="pod-pills">${podTerminalButton(pod)}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn pod-settings-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings (right-click or long-press the row for its menu: tiles, new bot, settings)" aria-label="Pod settings">⚙</button>
@@ -5505,6 +5532,7 @@ function isUnreadEligibleMessage(msg) {
     msg.event_type === "interview_prompt" ||
     msg.event_type === "error_notice" ||
     msg.event_type === "secret_prompt" ||
+    msg.event_type === "bash_approval_prompt" ||
     msg.event_type === "user_alert"
   ) {
     return true;
@@ -7382,6 +7410,7 @@ function updateComposerSettingsMenu(botArg) {
 function isStepMessage(m) {
   if (m.event_type === "interview_prompt") return false;
   if (m.event_type === "secret_prompt" || m.event_type === "user_alert" || m.event_type === "alert_dismissed") return false;
+  if (m.event_type === "bash_approval_prompt" || m.event_type === "bash_approval_decision") return false;
   if (m.role === "tool" && m.event_type === "tool_result") return true;
   if (m.role === "assistant" && (m.tool_calls || []).length > 0) return true;
   return false;
@@ -9498,6 +9527,9 @@ function renderTaskBottomSummaryCard(bot, thread) {
 function renderMessage(m, pod, ctx = {}) {
   if (m.event_type === "secret_prompt") return renderSecretPrompt(m, pod, ctx);
   if (m.event_type === "secret_response") return renderEventMessage(m, pod);
+  if (m.event_type === "bash_approval_prompt") return renderBashApprovalPromptMessage(m, pod, ctx);
+  if (m.event_type === "bash_approval_decision") return renderBashApprovalDecisionMessage(m, pod, ctx);
+  if (m.event_type === "bash_approval_response") return renderEventMessage(m, pod);
   if (m.event_type === "user_alert") return renderUserAlert(m, pod, ctx);
   if (m.event_type === "alert_dismissed") return "";
   if (m.event_type === "task_event") return renderTaskEventCard(m, pod, ctx);
@@ -10033,6 +10065,16 @@ function computeInterviewStepMap(thread, activeIds, activeSecretIds) {
         resultText: awaiting ? "" : "Completed (zero-exposure)",
       };
       byCallId.set(m.tool_call_id, rec);
+    } else if (m.event_type === "bash_approval_prompt" && m.tool_call_id && typeof parseBashApprovalPrompt === "function") {
+      const p = parseBashApprovalPrompt(m);
+      const aprId = p ? p.id : "";
+      const ba = typeof computeBashApprovalState === "function" ? computeBashApprovalState(thread) : { activeIds: new Set(), decisionsById: new Map() };
+      const awaiting = Boolean(aprId && ba.activeIds.has(aprId));
+      const dec = aprId ? ba.decisionsById.get(aprId) : null;
+      byCallId.set(m.tool_call_id, {
+        status: awaiting ? "awaiting" : "answered",
+        resultText: awaiting ? "" : dec && typeof formatDecisionBadge === "function" ? formatDecisionBadge(dec).label : "Resolved",
+      });
       if (secretId) bySecretId.set(secretId, rec);
     } else if (m.event_type === "user_alert" && m.tool_call_id) {
       const alert = parseUserAlert(m);
@@ -10071,6 +10113,7 @@ function renderTimeline(bot, thread, pod) {
   const activeIds = computeActiveInterviewIds(thread);
   const activeSecretIds = computeActiveSecretIds(thread);
   const activeAlerts = computeActiveAlerts(thread);
+  const baState = typeof computeBashApprovalState === "function" ? computeBashApprovalState(thread) : { activeIds: new Set(), decisionsById: new Map() };
   const interviewByCallId = computeInterviewStepMap(thread, activeIds, activeSecretIds);
   const loadBtn = thread.hasMore
     ? `<button class="btn small load-older" data-action="load-older" data-bot-id="${escAttr(bot.id)}">↑ Load older messages</button>`
@@ -10083,7 +10126,14 @@ function renderTimeline(bot, thread, pod) {
       if (it.kind === "checkpoint") return renderCheckpoint(it.cp);
       if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: false, botId: bot.id, interviewByCallId });
       if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps, bot.id, { interviewByCallId });
-      return renderMessage(it.msg, pod, { activeInterviewIds: activeIds, activeSecretIds, activeAlertIds: activeAlerts.activeIds });
+      return renderMessage(it.msg, pod, {
+        botId: bot.id,
+        activeInterviewIds: activeIds,
+        activeSecretIds,
+        activeAlertIds: activeAlerts.activeIds,
+        activeApprovalIds: baState.activeIds,
+        approvalDecisions: baState.decisionsById,
+      });
     })
     .join("");
   const activeStream = turnInFlight ? liveStream || { botId: bot.id, content: "", reasoning: "" } : null;
@@ -12038,6 +12088,7 @@ function reconcileTileTimeline(scrollEl, bot, thread, pod, opts = {}) {
   const activeIds = computeActiveInterviewIds(thread);
   const activeSecretIds = computeActiveSecretIds(thread);
   const activeAlerts = computeActiveAlerts(thread);
+  const baState = typeof computeBashApprovalState === "function" ? computeBashApprovalState(thread) : { activeIds: new Set(), decisionsById: new Map() };
   const interviewByCallId = computeInterviewStepMap(thread, activeIds, activeSecretIds);
   const activeStream = turnInFlight ? liveStream || { botId: bot.id, content: "", reasoning: "" } : null;
 
@@ -12130,6 +12181,12 @@ function reconcileTileTimeline(scrollEl, bot, thread, pod, opts = {}) {
         const active = Boolean(a && activeAlerts.activeIds.has(a.id));
         const dis = Boolean(a && state.dismissingAlerts.has(a.id));
         extraSig = `al:${a ? a.id : ""}:${active ? 1 : 0}:${dis ? 1 : 0}`;
+      } else if (m.event_type === "bash_approval_prompt" && typeof parseBashApprovalPrompt === "function") {
+        const p = parseBashApprovalPrompt(m);
+        const active = Boolean(p && baState.activeIds.has(p.id));
+        const dec = p ? baState.decisionsById.get(p.id) : null;
+        const d = active && p && state.bashApprovalDrafts ? state.bashApprovalDrafts.get(p.id) : null;
+        extraSig = `ba:${p ? p.id : ""}:${active ? 1 : 0}:${dec ? dec.verdict : ""}:${d ? `${d.submitting ? 1 : 0}:${d.error || ""}` : ""}`;
       } else if (m.event_type === "task_event") {
         const p = parseTaskEventPayload(m);
         const t = p.task_id ? findBot(p.task_id) : null;
@@ -12144,9 +12201,12 @@ function reconcileTileTimeline(scrollEl, bot, thread, pod, opts = {}) {
         sig: `msg|${todayKey}|${m.seq}|${m.role || ""}|${m.event_type || ""}|${m.created_at || ""}|${m.sender || ""}|${m.content ?? ""}|${extraSig}`,
         renderHTML: () =>
           renderMessage(m, pod, {
+            botId: bot.id,
             activeInterviewIds: activeIds,
             activeSecretIds,
             activeAlertIds: activeAlerts.activeIds,
+            activeApprovalIds: baState.activeIds,
+            approvalDecisions: baState.decisionsById,
           }),
       });
     }
@@ -19158,6 +19218,7 @@ function openPodModal(existing, opts = {}) {
         </div>
         ${renderPodExtraPackagesSection(p, { isNew })}
         ${renderPodFirewallSection(p, { isNew })}
+        ${typeof renderPodBashApprovalSection === "function" ? renderPodBashApprovalSection(p, { isNew }) : ""}
         ${
           !isNew && lockedNow
             ? field(
@@ -19288,6 +19349,7 @@ function openPodModal(existing, opts = {}) {
       syncSSHHint();
       wirePodExtraPackagesControls(root, p, { isNew });
       wirePodFirewallControls(root, p, { isNew });
+      if (typeof wirePodBashApprovalControls === "function") wirePodBashApprovalControls(root, p, { isNew });
       void refreshPodMatrixBlock(p.id);
       const form = root.querySelector("form");
       if (form) {
@@ -20921,6 +20983,270 @@ function wirePodFirewallControls(root, pod, { isNew = false } = {}) {
   const rows = root.querySelectorAll ? root.querySelectorAll(".pod-fw-rule-row") : [];
   for (const r of rows) wirePodFirewallRuleRow(r);
   syncPodFirewallEmptyStates(root);
+}
+
+// ---------------------------------------------------------------------------
+// Bash command approval UI glue (delegating pure logic to /bash-approval.js)
+// ---------------------------------------------------------------------------
+
+function renderBashApprovalPromptMessage(m, pod, ctx = {}) {
+  const prompt = parseBashApprovalPrompt(m);
+  if (!prompt) return renderEventMessage(m, pod);
+  const botId = ctx.botId || m.bot_id || state.selectedBotId || "";
+  const active = Boolean(ctx.activeApprovalIds && ctx.activeApprovalIds.has(prompt.id));
+  const decision = ctx.approvalDecisions ? ctx.approvalDecisions.get(prompt.id) : null;
+  const draft = state.bashApprovalDrafts.get(prompt.id) || {};
+  return renderBashApprovalCardHTML(prompt, {
+    esc,
+    escAttr,
+    botId,
+    active,
+    isOwner: Boolean(pod && isPodOwner(pod)),
+    decision,
+    draft,
+  });
+}
+
+function renderBashApprovalDecisionMessage(m, pod) {
+  const dec = parseBashApprovalDecision(m);
+  if (!dec) return "";
+  return renderBashApprovalDecisionRowHTML(dec, { esc, escAttr });
+}
+
+function renderPodBashApprovalSection(pod, { isNew = false } = {}) {
+  return renderPodBashApprovalSectionHTML(pod, {
+    esc,
+    escAttr,
+    isNew,
+    locked: Boolean(pod && isPodLocked(pod)),
+    isOwner: Boolean(pod && isPodOwner(pod)),
+    lockEmoji: POD_LOCKED_EMOJI,
+  });
+}
+
+function syncPodBashApprovalModeUI(root) {
+  if (!root) return;
+  const modeSel = root.querySelector("#pod-ba-mode-select");
+  if (!modeSel) return;
+  const meta = bashApprovalModeMeta(modeSel.value);
+  const statusEl = root.querySelector("#pod-ba-status");
+  const noteEl = root.querySelector("#pod-ba-mode-note");
+  const rulesWrap = root.querySelector("#pod-ba-rules-wrap");
+  if (statusEl) {
+    statusEl.textContent = meta.status;
+    statusEl.className = meta.pillClass;
+  }
+  if (noteEl) noteEl.textContent = meta.note;
+  if (rulesWrap) rulesWrap.hidden = modeSel.value !== "rules";
+}
+
+function syncPodBashApprovalRuleButtons(root) {
+  if (!root) return;
+  const listEl = root.querySelector("#pod-ba-rules-list");
+  if (!listEl) return;
+  const rows = [...listEl.querySelectorAll(".pod-ba-rule-row")];
+  const emptyEl = root.querySelector("#pod-ba-rules-empty");
+  if (emptyEl) emptyEl.hidden = rows.length > 0;
+  rows.forEach((row, idx) => {
+    row.dataset.baRuleRow = String(idx);
+    const up = row.querySelector(".pod-ba-move-up");
+    const dn = row.querySelector(".pod-ba-move-down");
+    if (up) up.disabled = idx === 0;
+    if (dn) dn.disabled = idx >= rows.length - 1;
+  });
+}
+
+function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
+  if (!root || !pod || isNew) return;
+  const modeSel = root.querySelector("#pod-ba-mode-select");
+  if (!modeSel) return;
+  modeSel.addEventListener("change", () => syncPodBashApprovalModeUI(root));
+  syncPodBashApprovalModeUI(root);
+  syncPodBashApprovalRuleButtons(root);
+}
+
+function collectPodBashApprovalDraftFromDOM(root) {
+  const modeSel = root ? root.querySelector("#pod-ba-mode-select") : null;
+  const timeoutInp = root ? root.querySelector("#pod-ba-timeout-hours") : null;
+  const rows = root ? [...root.querySelectorAll("#pod-ba-rules-list .pod-ba-rule-row")] : [];
+  const rules = rows.map((row) => ({
+    action: (row.querySelector(".pod-ba-action") || {}).value || "ask",
+    pattern: (row.querySelector(".pod-ba-pattern") || {}).value || "",
+    comment: (row.querySelector(".pod-ba-comment") || {}).value || "",
+  }));
+  return {
+    mode: modeSel ? modeSel.value : "off",
+    timeout_hours: timeoutInp ? timeoutInp.value : "24",
+    rules,
+  };
+}
+
+function renderPodBashApprovalRulesIntoDOM(root, rules) {
+  const listEl = root ? root.querySelector("#pod-ba-rules-list") : null;
+  if (!listEl) return;
+  listEl.innerHTML = rules
+    .map((r, i) => renderBashApprovalRuleRowHTML(r, i, rules.length, { esc, escAttr }))
+    .join("");
+  syncPodBashApprovalRuleButtons(root);
+}
+
+function addPodBashApprovalRuleRow(root = $("#modal-root")) {
+  if (!root) return;
+  const draft = collectPodBashApprovalDraftFromDOM(root);
+  if (draft.rules.length >= MAX_BASH_APPROVAL_RULES) {
+    toast(`Maximum ${MAX_BASH_APPROVAL_RULES} rules reached.`, "error");
+    return;
+  }
+  draft.rules.push({ action: "ask", pattern: "", comment: "" });
+  renderPodBashApprovalRulesIntoDOM(root, draft.rules);
+  const rows = root.querySelectorAll("#pod-ba-rules-list .pod-ba-rule-row");
+  const last = rows[rows.length - 1];
+  const pat = last ? last.querySelector(".pod-ba-pattern") : null;
+  if (pat) pat.focus();
+}
+
+function removePodBashApprovalRuleRow(btnEl, root = $("#modal-root")) {
+  const row = btnEl && btnEl.closest ? btnEl.closest(".pod-ba-rule-row") : null;
+  if (row) row.remove();
+  syncPodBashApprovalRuleButtons(root);
+}
+
+function movePodBashApprovalRuleRow(btnEl, delta, root = $("#modal-root")) {
+  if (!root) return;
+  const row = btnEl && btnEl.closest ? btnEl.closest(".pod-ba-rule-row") : null;
+  if (!row) return;
+  const idx = parseInt(row.dataset.baRuleRow || "-1", 10);
+  const draft = collectPodBashApprovalDraftFromDOM(root);
+  const next = reorderRule(draft.rules, idx, delta);
+  renderPodBashApprovalRulesIntoDOM(root, next);
+}
+
+function loadPodBashApprovalPreset(root = $("#modal-root")) {
+  if (!root) return;
+  const modeSel = root.querySelector("#pod-ba-mode-select");
+  if (modeSel && modeSel.value !== "rules") {
+    modeSel.value = "rules";
+    syncPodBashApprovalModeUI(root);
+  }
+  renderPodBashApprovalRulesIntoDOM(root, STARTER_BASH_APPROVAL_RULES.map((r) => ({ ...r })));
+  toast("Loaded starter example rules (save Pod settings to apply)", "ok");
+}
+
+async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
+  if (!root || !podId) return;
+  const cmdEl = root.querySelector("#pod-ba-test-cmd");
+  const wakeEl = root.querySelector("#pod-ba-test-wake");
+  const resEl = root.querySelector("#pod-ba-test-result");
+  const cmd = cmdEl ? cmdEl.value.trim() : "";
+  if (!cmd) {
+    if (resEl) {
+      resEl.hidden = false;
+      resEl.innerHTML = `<span class="muted">Enter a command to test.</span>`;
+    }
+    return;
+  }
+  const draft = collectPodBashApprovalDraftFromDOM(root);
+  const check = validateBashApprovalPolicyDraft(draft);
+  if (!check.ok) {
+    if (resEl) {
+      resEl.hidden = false;
+      resEl.innerHTML = `<span class="bash-approval-error">${esc(check.error)}</span>`;
+    }
+    return;
+  }
+  const humanStarted = !wakeEl || wakeEl.value !== "nonhuman";
+  try {
+    const dec = await api(`/api/pods/${encodeURIComponent(podId)}/bash-approval-policy/test`, {
+      method: "POST",
+      body: { command: cmd, policy: check.policy, human_started: humanStarted },
+    });
+    const pillCls = dec.action === "allow" ? "ok" : "warn";
+    const evalRows = Array.isArray(dec.evaluations) && dec.evaluations.length
+      ? `<ul class="pod-ba-test-evals">${dec.evaluations
+          .map(
+            (ev) =>
+              `<li><code class="mono">${esc(ev.command && ev.command.raw ? ev.command.raw : "")}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${esc(ev.reason || "")})</span></li>`
+          )
+          .join("")}</ul>`
+      : "";
+    if (resEl) {
+      resEl.hidden = false;
+      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${esc(dec.reason || "")}</span></div>${evalRows}`;
+    }
+  } catch (err) {
+    if (resEl) {
+      resEl.hidden = false;
+      resEl.innerHTML = `<span class="bash-approval-error">${esc(err.message || String(err))}</span>`;
+    }
+  }
+}
+
+async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAllow, cmdHash) {
+  if (!botId || !approvalId) return;
+  const card = document.querySelector(`[data-approval-card="${CSS.escape(approvalId)}"]`);
+  const denyInp = card ? card.querySelector(`[data-approval-deny-input="${CSS.escape(approvalId)}"]`) : null;
+  const patInp = card ? card.querySelector(`[data-approval-pattern-input="${CSS.escape(approvalId)}"]`) : null;
+  const denyReason = denyInp ? denyInp.value.trim() : "";
+  const allowPattern = patInp ? patInp.value.trim() : "";
+  if (alwaysAllow && !allowPattern) {
+    state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: false, error: "Allow pattern cannot be empty." });
+    renderBotTimelineEverywhere(botId);
+    return;
+  }
+  state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: true, error: "" });
+  renderBotTimelineEverywhere(botId);
+  try {
+    const body = { decision };
+    if (decision === "deny" && denyReason) body.reason = denyReason;
+    if (decision === "approve") {
+      if (cmdHash) body.command_sha256 = cmdHash;
+      if (alwaysAllow) {
+        body.always_allow = true;
+        body.always_allow_pattern = allowPattern;
+      }
+    }
+    const resp = await api(`/api/bots/${encodeURIComponent(botId)}/approvals/${encodeURIComponent(approvalId)}`, {
+      method: "POST",
+      body,
+    });
+    state.bashApprovalDrafts.delete(approvalId);
+    if (resp && resp.policy) {
+      const pod = findPodForBot(botId);
+      if (pod) pod.bash_approval_policy = resp.policy;
+    }
+    toast(decision === "approve" ? (alwaysAllow ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
+  } catch (err) {
+    state.bashApprovalDrafts.set(approvalId, {
+      denyReason,
+      allowPattern,
+      submitting: false,
+      error: err.message || String(err),
+    });
+    renderBotTimelineEverywhere(botId);
+    toast(err.message || String(err), "error");
+  }
+}
+
+function renderBotTimelineEverywhere(botId) {
+  const tileEl = findTileElForBot(botId);
+  const bot = findBot(botId);
+  const pod = findPodForBot(botId);
+  if (tileEl && bot && pod) {
+    updateTileTimeline(tileEl, bot, pod, { scroll: "keep" });
+  }
+}
+
+function handlePodUpdated(ev) {
+  const updated = ev && ev.payload;
+  if (!updated || !updated.id) return;
+  const idx = state.pods.findIndex((p) => p.id === updated.id);
+  if (idx >= 0) {
+    const cur = state.pods[idx];
+    if (updated.bash_approval_policy !== undefined) cur.bash_approval_policy = updated.bash_approval_policy;
+    if (updated.egress_policy !== undefined) cur.egress_policy = updated.egress_policy;
+    if (updated.display_name !== undefined) cur.display_name = updated.display_name;
+    renderSidebar();
+  }
 }
 
 function addPodFirewallRuleRow(kind, root = $("#modal-root")) {
@@ -25417,6 +25743,10 @@ async function loadThread(botId, opts = {}) {
     const msgs = res.messages || [];
     const cps = res.checkpoints || [];
     thread.pausedEvents = res.paused_events || [];
+    if (!opts.older) {
+      thread.pendingApprovals = Array.isArray(res.pending_approvals) ? res.pending_approvals : [];
+      thread.sseApprovalIds = new Set();
+    }
     if (opts.older) {
       thread.messages = [...msgs, ...thread.messages];
     } else {
@@ -26645,6 +26975,32 @@ async function savePod(form) {
       firewallChanged = true;
     }
   }
+  const baModeSel = form && typeof form.querySelector === "function" ? form.querySelector("#pod-ba-mode-select") : null;
+  let bashApprovalChanged = false;
+  if (baModeSel && !(existing && (isPodLocked(existing) || !isPodOwner(existing)))) {
+    const baDraft = collectPodBashApprovalDraftFromDOM(form);
+    const baCheck = validateBashApprovalPolicyDraft(baDraft);
+    const baErrEl = (form && form.querySelector("#pod-ba-error")) || (modalEl && modalEl.querySelector("#pod-ba-error"));
+    if (!baCheck.ok) {
+      if (baErrEl) {
+        baErrEl.textContent = baCheck.error;
+        baErrEl.hidden = false;
+      }
+      focusRuntimeTab();
+      toast(baCheck.error, "error");
+      return;
+    }
+    if (baErrEl) {
+      baErrEl.textContent = "";
+      baErrEl.hidden = true;
+    }
+    const prevBA = canonicalizeBashApprovalPolicyForDiff(existing ? existing.bash_approval_policy : null);
+    const nextBA = canonicalizeBashApprovalPolicyForDiff(baCheck.policy);
+    if (JSON.stringify(nextBA) !== JSON.stringify(prevBA)) {
+      body.bash_approval_policy = baCheck.policy;
+      bashApprovalChanged = true;
+    }
+  }
 
   const useDirectSubmitGuard = Boolean(podId) || !newPodRestore.file;
   const directSubmitBtn = useDirectSubmitGuard ? findSubmitBtn() : null;
@@ -26672,6 +27028,11 @@ async function savePod(form) {
           existing.egress_policy = updated.egress_policy;
         } else if (firewallChanged) {
           existing.egress_policy = body.egress_policy;
+        }
+        if (updated && typeof updated === "object" && updated.bash_approval_policy !== undefined) {
+          existing.bash_approval_policy = updated.bash_approval_policy;
+        } else if (bashApprovalChanged) {
+          existing.bash_approval_policy = body.bash_approval_policy;
         }
       }
       toast(firewallChanged ? "Pod & firewall settings updated" : "Pod updated", "ok");
@@ -39619,7 +39980,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset", "account_llm_updated"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset", "account_llm_updated"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -39658,6 +40019,9 @@ function handleSSEEvent(data) {
       break;
     case "pod_vm_status":
       handlePodVMStatus(ev);
+      break;
+    case "pod_updated":
+      handlePodUpdated(ev);
       break;
     case "pod_services":
       handlePodServicesEvent(ev);
@@ -39789,8 +40153,37 @@ function handleMessageCreated(ev) {
   if (isFinalAssistant || isErrorNotice || (isTerminalTaskEvent && taskEventPayload.task_id === botId)) {
     settleBotToSleeping(botId);
   }
-  if ((msg.event_type === "interview_response" || msg.event_type === "secret_response") && msg.role === "user") {
+  if ((msg.event_type === "interview_response" || msg.event_type === "secret_response" || msg.event_type === "bash_approval_response") && msg.role === "user") {
     resumeBotFromWaitingInput(botId);
+  }
+  if (msg.event_type === "bash_approval_prompt") {
+    const p = parseBashApprovalPrompt(msg);
+    if (p) {
+      if (!thread.sseApprovalIds) thread.sseApprovalIds = new Set();
+      thread.sseApprovalIds.add(p.id);
+      if (!Array.isArray(thread.pendingApprovals)) thread.pendingApprovals = [];
+      if (!thread.pendingApprovals.some((x) => x && x.id === p.id)) thread.pendingApprovals.push(p);
+      const podObj = state.pods.find((x) => x.id === ev.pod_id) || findPodForBot(botId);
+      if (podObj) {
+        podObj.pending_approval_count = (Number(podObj.pending_approval_count) || 0) + 1;
+        renderSidebar();
+      }
+    }
+  }
+  if (msg.event_type === "bash_approval_decision") {
+    const d = parseBashApprovalDecision(msg);
+    if (d) {
+      state.bashApprovalDrafts.delete(d.approval_id);
+      if (Array.isArray(thread.pendingApprovals)) {
+        thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
+      }
+      const podObj = state.pods.find((x) => x.id === ev.pod_id) || findPodForBot(botId);
+      if (podObj && (Number(podObj.pending_approval_count) || 0) > 0) {
+        podObj.pending_approval_count = Math.max(0, Number(podObj.pending_approval_count) - 1);
+        renderSidebar();
+      }
+      resumeBotFromWaitingInput(botId);
+    }
   }
   if (msg.event_type === "interview_response") {
     const iid = extractEventAttr(msg.content, "interview_id");
@@ -41560,6 +41953,33 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-fw-remove-rule":
       removePodFirewallRuleRow(el, $("#modal-root"));
+      break;
+    case "pod-ba-add-rule":
+      addPodBashApprovalRuleRow($("#modal-root"));
+      break;
+    case "pod-ba-remove-rule":
+      removePodBashApprovalRuleRow(el, $("#modal-root"));
+      break;
+    case "pod-ba-move-up":
+      movePodBashApprovalRuleRow(el, -1, $("#modal-root"));
+      break;
+    case "pod-ba-move-down":
+      movePodBashApprovalRuleRow(el, 1, $("#modal-root"));
+      break;
+    case "pod-ba-load-preset":
+      loadPodBashApprovalPreset($("#modal-root"));
+      break;
+    case "pod-ba-test":
+      void testPodBashApprovalCommand(el.dataset.podId, $("#modal-root"));
+      break;
+    case "bash-approval-approve":
+      void submitBashApprovalDecision(el.dataset.botId, el.dataset.approvalId, "approve", false, el.dataset.cmdHash || "");
+      break;
+    case "bash-approval-deny":
+      void submitBashApprovalDecision(el.dataset.botId, el.dataset.approvalId, "deny", false, "");
+      break;
+    case "bash-approval-always-allow":
+      void submitBashApprovalDecision(el.dataset.botId, el.dataset.approvalId, "approve", true, el.dataset.cmdHash || "");
       break;
     case "open-pod-top":
       openPodTopModal(el.dataset.podId);

@@ -95,7 +95,10 @@ func TestRenderPrompts(t *testing.T) {
 	if got := render(model.EventSecretPrompt, model.SecretPrompt{ID: "sec-1", Name: "API key"}); !strings.Contains(got, "never in this room") || !strings.Contains(got, "API key") {
 		t.Errorf("secret = %q", got)
 	}
-	for _, ev := range []string{model.EventToolResult, model.EventSecretResponse, model.EventBotMessage, model.EventTaskEvent} {
+	if got := render(model.EventBashApprovalPrompt, model.BashApprovalPrompt{ID: "apr-1", Command: "rm -rf /super-secret", Cwd: "/workspace/private"}); !strings.Contains(got, "approval is needed in Ratchet") || !strings.Contains(got, "https://r/#/bot/1") || strings.Contains(got, "super-secret") || strings.Contains(got, "private") {
+		t.Errorf("bash approval notice = %q (must mention Ratchet link and omit command/cwd)", got)
+	}
+	for _, ev := range []string{model.EventToolResult, model.EventSecretResponse, model.EventBashApprovalDecision, model.EventBashApprovalResponse, model.EventBotMessage, model.EventTaskEvent} {
 		if got := renderMessage(model.Message{EventType: ev, Content: "x"}, ""); got != nil {
 			t.Errorf("%s was bridged", ev)
 		}

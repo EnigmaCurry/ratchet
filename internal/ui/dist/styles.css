@@ -7996,3 +7996,168 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .llm-usage-est-badge { font-size: 10px; }
 .llm-usage-error-box { display: flex; flex-direction: column; gap: 10px; }
 .llm-usage-error-actions { display: flex; align-items: center; gap: 8px; }
+
+/* Bash command approval gates (#161) */
+.bash-approval-card {
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: rgba(245, 158, 11, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bash-approval-card.resolved {
+  border-color: var(--border);
+  background: var(--bg-1, rgba(255, 255, 255, 0.02));
+}
+.bash-approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bash-approval-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.bash-approval-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bash-approval-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.bash-approval-cmd {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+}
+.bash-approval-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+.bash-approval-primary-row,
+.bash-approval-always-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bash-approval-deny-input,
+.bash-approval-pattern-input {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+.bash-approval-error {
+  color: var(--danger, #f87171);
+}
+.bash-approval-audit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 10px;
+  border-left: 2px solid var(--border);
+}
+.bash-approval-audit-cmd {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pod-ba-top-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pod-ba-timeout-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.pod-ba-timeout-wrap input {
+  width: 82px;
+}
+.pod-ba-rule-btns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pod-ba-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.pod-ba-rule-row {
+  display: grid;
+  grid-template-columns: 82px minmax(140px, 1.5fr) minmax(100px, 1fr) auto auto auto;
+  gap: 6px;
+  align-items: center;
+}
+.pod-ba-tester {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pod-ba-test-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.pod-ba-test-row input {
+  flex: 1 1 220px;
+  min-width: 160px;
+}
+.pod-ba-test-result {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+}
+.pod-ba-test-evals {
+  margin: 6px 0 0 18px;
+  padding: 0;
+}
+.thread-locked-approval-notice {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+  font-size: 13px;
+}
+.pod-approval-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+}
+@media (max-width: 600px) {
+  .pod-ba-rule-row {
+    grid-template-columns: 76px 1fr auto auto auto;
+  }
+  .pod-ba-rule-row .pod-ba-comment {
+    grid-column: 1 / -1;
+  }
+}
