@@ -3117,7 +3117,7 @@ function buildCodeBlock(lang, source) {
   el.innerHTML = `
     <div class="code-block-head">
       <span class="code-lang">${esc(lang || "code")}</span>
-      <button type="button" class="code-copy" data-action="copy-code" title="Copy code">Copy</button>
+      <button type="button" class="code-copy" data-action="copy-code" title="Copy code" aria-label="Copy code">Copy</button>
     </div>
     <pre><code${codeClass ? ` class="${codeClass}"` : ""}>${bodyHTML}</code></pre>`;
   return el;
@@ -3134,6 +3134,7 @@ function buildMermaidCard(source) {
         <button type="button" class="visual-tab" data-action="visual-tab" data-visual-tab="source">Source</button>
       </div>
       <div class="visual-toolbar-actions">
+        <button type="button" class="visual-btn" data-action="copy-visual-source" title="Copy source" aria-label="Copy source">Copy</button>
         <button type="button" class="visual-btn" data-action="expand-visual" title="Expand">⛶</button>
         <button type="button" class="visual-btn" data-action="annotate-visual" title="Annotate in Drawing Studio">✏️</button>
         <button type="button" class="visual-btn" data-action="download-svg" title="Download SVG">↓ SVG</button>
@@ -3200,6 +3201,7 @@ function buildSVGCard(source) {
         <button type="button" class="visual-tab" data-action="visual-tab" data-visual-tab="source">Source</button>
       </div>
       <div class="visual-toolbar-actions">
+        <button type="button" class="visual-btn" data-action="copy-visual-source" title="Copy source" aria-label="Copy source">Copy</button>
         <button type="button" class="visual-btn" data-action="expand-visual" title="Expand">⛶</button>
         <button type="button" class="visual-btn" data-action="annotate-visual" title="Annotate in Drawing Studio">✏️</button>
         <button type="button" class="visual-btn" data-action="download-svg" title="Download SVG">↓ SVG</button>
@@ -7191,13 +7193,189 @@ function renderInterimMarkdown(text) {
   return `<p>${esc(text)}</p>`;
 }
 
-function renderTurnInterimNotes(steps) {
+const COPY_ICON_SVG =
+  '<svg class="copy-ico copy-ico-idle" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2H3.5A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
+  '<svg class="copy-ico copy-ico-done" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.5L6.5 11.8L12.8 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function renderBotOutputCopyButton(opts = {}) {
+  const label = opts.label || "Copy";
+  const cls = ["msg-copy-btn", opts.extraClass || ""].filter(Boolean).join(" ");
+  let attrs = `type="button" class="${cls}" data-action="copy-bot-output" data-copy-kind="${escAttr(opts.kind || "")}"`;
+  if (opts.slot) attrs += ` data-slot="${escAttr(opts.slot)}"`;
+  if (opts.botId) attrs += ` data-bot-id="${escAttr(opts.botId)}"`;
+  if (opts.msgSeq !== undefined && opts.msgSeq !== null && opts.msgSeq !== "") attrs += ` data-msg-seq="${escAttr(opts.msgSeq)}"`;
+  if (opts.stepSeq !== undefined && opts.stepSeq !== null && opts.stepSeq !== "") attrs += ` data-step-seq="${escAttr(opts.stepSeq)}"`;
+  if (opts.firstStepSeq !== undefined && opts.firstStepSeq !== null && opts.firstStepSeq !== "") attrs += ` data-first-step-seq="${escAttr(opts.firstStepSeq)}"`;
+  if (opts.toolCallId) attrs += ` data-tool-call-id="${escAttr(opts.toolCallId)}"`;
+  if (opts.callIndex !== undefined && opts.callIndex !== null && opts.callIndex !== "") attrs += ` data-call-index="${escAttr(opts.callIndex)}"`;
+  if (opts.resultSeq !== undefined && opts.resultSeq !== null && opts.resultSeq !== "") attrs += ` data-result-seq="${escAttr(opts.resultSeq)}"`;
+  attrs += ` title="${escAttr(label)}" aria-label="${escAttr(label)}"`;
+  return `<button ${attrs}>${COPY_ICON_SVG}</button>`;
+}
+
+function extractToolCallCopyInput(toolName, rawArgsStr) {
+  const raw = String(rawArgsStr ?? "");
+  if (toolName === "bash" || toolName === "monitor") {
+    try {
+      const parsed = JSON.parse(raw || "{}");
+      if (parsed && typeof parsed.command === "string" && parsed.command.length > 0) {
+        return parsed.command;
+      }
+    } catch {
+      /* fall back to prettyArgs / raw */
+    }
+  }
+  return typeof prettyArgs === "function" ? prettyArgs(raw) : raw;
+}
+
+function formatTaskCardCopyText(p, fallbackSummary = "", fallbackTitle = "") {
+  const parts = [];
+  const summary = String((p && p.summary) || fallbackSummary || "").trim();
+  const output = String((p && p.output) || "").trim();
+  const facts = String((p && p.facts) || "").trim();
+  if (summary) parts.push(summary);
+  if (output && output !== summary) parts.push(output);
+  if (facts) parts.push(`Facts:\n${facts}`);
+  if (!parts.length && fallbackTitle) parts.push(String(fallbackTitle).trim());
+  return parts.join("\n\n");
+}
+
+function resolveBotOutputCopyText(spec = {}, ctx = {}) {
+  const kind = String(spec.copyKind || spec.kind || "");
+  const thread = ctx.thread || null;
+  const msgs = (thread && thread.messages) || [];
+  const stream = ctx.stream || null;
+  const bot = ctx.bot || null;
+  const findSeq = (seqVal) => {
+    if (seqVal === undefined || seqVal === null || seqVal === "") return null;
+    const n = Number(seqVal);
+    return msgs.find((m) => Number(m.seq) === n) || null;
+  };
+  switch (kind) {
+    case "assistant-message": {
+      const m = findSeq(spec.msgSeq);
+      return m ? String(m.content ?? "") : "";
+    }
+    case "stream-message":
+      return stream ? String(stream.content ?? "") : "";
+    case "turn-thought": {
+      const { items } = buildTimelineItems(thread || { messages: [] }, { attachTrailingToStream: false });
+      if (spec.msgSeq !== undefined && spec.msgSeq !== null && spec.msgSeq !== "") {
+        const seqNum = Number(spec.msgSeq);
+        const turn = items.find((it) => it.kind === "assistant_turn" && Number(it.msg.seq) === seqNum);
+        if (turn) return collectTurnThoughts(turn.steps, turn.msg.reasoning_content || "");
+        const m = findSeq(spec.msgSeq);
+        return m ? String(m.reasoning_content || "") : "";
+      }
+      if (spec.firstStepSeq !== undefined && spec.firstStepSeq !== null && spec.firstStepSeq !== "") {
+        const fsNum = Number(spec.firstStepSeq);
+        const act = items.find((it) => it.kind === "activity" && it.steps.length && Number(it.steps[0].msg.seq) === fsNum);
+        if (act) return collectTurnThoughts(act.steps, "");
+      }
+      return "";
+    }
+    case "stream-thought": {
+      const { trailingSteps } = buildTimelineItems(thread || { messages: [] }, { attachTrailingToStream: true });
+      return collectTurnThoughts(trailingSteps, (stream && stream.reasoning) || "");
+    }
+    case "step-thought": {
+      const m = findSeq(spec.stepSeq);
+      return m ? String(m.reasoning_content ?? "") : "";
+    }
+    case "interim-note": {
+      const m = findSeq(spec.stepSeq);
+      return m ? String(m.content ?? "") : "";
+    }
+    case "tool-input": {
+      const callId = String(spec.toolCallId || "").trim();
+      const stepMsg = findSeq(spec.stepSeq);
+      const searchMsgs = stepMsg ? [stepMsg] : msgs;
+      for (const m of searchMsgs) {
+        if (!m || m.role !== "assistant" || !Array.isArray(m.tool_calls)) continue;
+        if (callId) {
+          const tc = m.tool_calls.find((t) => String(t.id || t.tool_call_id || "").trim() === callId);
+          if (tc) return extractToolCallCopyInput((tc.function && tc.function.name) || tc.type || "", tc.function && tc.function.arguments);
+        }
+        if (spec.callIndex !== undefined && spec.callIndex !== null && spec.callIndex !== "") {
+          const tc = m.tool_calls[Number(spec.callIndex)];
+          if (tc) return extractToolCallCopyInput((tc.function && tc.function.name) || tc.type || "", tc.function && tc.function.arguments);
+        }
+      }
+      return "";
+    }
+    case "tool-output": {
+      const resMsg = findSeq(spec.resultSeq);
+      if (resMsg) return String(resMsg.content ?? "");
+      const callId = String(spec.toolCallId || "").trim();
+      if (callId) {
+        const byCall = msgs.find((m) => m.role === "tool" && String(m.tool_call_id || "").trim() === callId);
+        if (byCall) return String(byCall.content ?? "");
+      }
+      const stepMsg = findSeq(spec.stepSeq);
+      if (stepMsg && stepMsg.role === "tool") return String(stepMsg.content ?? "");
+      return "";
+    }
+    case "event-message": {
+      const m = findSeq(spec.msgSeq);
+      if (!m) return "";
+      if (m.event_type === "error_notice" && typeof parseModelUnavailableNotice === "function") {
+        const unavail = parseModelUnavailableNotice(m.content);
+        if (unavail && unavail.innerMarkdown) return unavail.innerMarkdown;
+      }
+      return typeof unwrapEventContent === "function" ? unwrapEventContent(m.content) : String(m.content ?? "");
+    }
+    case "bot-inbound": {
+      const m = findSeq(spec.msgSeq);
+      if (!m) return "";
+      return typeof unwrapEventContent === "function" ? unwrapEventContent(m.content) : String(m.content ?? "");
+    }
+    case "alert-card": {
+      const m = findSeq(spec.msgSeq);
+      if (!m) return "";
+      const alert = typeof parseUserAlert === "function" ? parseUserAlert(m) : null;
+      if (alert) return [alert.title, alert.message].filter((x) => String(x || "").trim()).join("\n\n");
+      return typeof unwrapEventContent === "function" ? unwrapEventContent(m.content) : String(m.content ?? "");
+    }
+    case "task-event": {
+      const m = findSeq(spec.msgSeq);
+      if (!m) return "";
+      const p = parseTaskEventPayload(m);
+      return formatTaskCardCopyText(p, "", p.task_title || p.task_id || "");
+    }
+    case "task-event-output": {
+      const m = findSeq(spec.msgSeq);
+      if (!m) return "";
+      const p = parseTaskEventPayload(m);
+      return String(p.output || "").trim();
+    }
+    case "task-bottom":
+    case "task-bottom-output": {
+      let payload = null;
+      const evMsgs = msgs.filter((m) => m.event_type === "task_event");
+      for (let i = evMsgs.length - 1; i >= 0; i--) {
+        const p = parseTaskEventPayload(evMsgs[i]);
+        if (p.action === "completed" || p.action === "closed") {
+          payload = p;
+          break;
+        }
+      }
+      if (kind === "task-bottom-output") return String((payload && payload.output) || "").trim();
+      const result = bot ? String(bot.task_result || "").trim() : "";
+      const title = bot && typeof taskTitle === "function" ? taskTitle(bot) : "";
+      return formatTaskCardCopyText(payload || {}, result, title);
+    }
+    default:
+      return "";
+  }
+}
+
+function renderTurnInterimNotes(steps, botId = "") {
   const notes = collectTurnInterimNotes(steps);
   if (!notes.length) return "";
   const items = notes
     .map(
       (n) =>
-        `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderInterimMarkdown(n.text)}</div>`
+        `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderBotOutputCopyButton({ kind: "interim-note", botId, stepSeq: n.seq, label: "Copy message", extraClass: "floating" })}<div class="turn-interim-note-body">${renderInterimMarkdown(n.text)}</div></div>`
     )
     .join("");
   return `<div class="turn-interim-notes">${items}</div>`;
@@ -7374,7 +7552,7 @@ function resolveLiveCmdStack(cfg, toolEntries) {
   return { entries: [], fallbackActivity: "" };
 }
 
-function renderLiveCmdRowHTML(entry, actKey, legacyActKey) {
+function renderLiveCmdRowHTML(entry, actKey, legacyActKey, botId = "") {
   const iconAndSummary = esc(toolIcon(entry.toolName) + " " + entry.summary);
   let stateCls = "done";
   let marker = `<span class="turn-live-check" aria-hidden="true">✓</span>`;
@@ -7388,10 +7566,21 @@ function renderLiveCmdRowHTML(entry, actKey, legacyActKey) {
     marker = `<span class="turn-live-check" aria-hidden="true">✕</span>`;
     verb = (entry.failure && entry.failure.badge) || "Failed";
   }
+  const copyBtn = entry.argsText
+    ? renderBotOutputCopyButton({
+        kind: "tool-input",
+        botId,
+        stepSeq: entry.seq,
+        toolCallId: entry.toolCallId,
+        callIndex: entry.callIndex,
+        label: entry.toolName === "bash" || entry.toolName === "monitor" ? "Copy command" : "Copy tool input",
+        extraClass: "live-cmd-copy-btn",
+      })
+    : "";
   if (actKey) {
-    return `<button type="button" class="turn-live-status ${stateCls}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""} title="Click to inspect tool steps">${marker}<span class="turn-live-verb">${esc(verb)}</span><span class="turn-live-cmd mono">${iconAndSummary}</span></button>`;
+    return `<div class="turn-live-row ${stateCls}"><button type="button" class="turn-live-status ${stateCls}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""} title="Click to inspect tool steps">${marker}<span class="turn-live-verb">${esc(verb)}</span><span class="turn-live-cmd mono">${iconAndSummary}</span></button>${copyBtn}</div>`;
   }
-  return `<div class="turn-live-status ${stateCls}">${marker}<span class="turn-live-verb">${esc(verb)}</span><span class="turn-live-cmd mono">${iconAndSummary}</span></div>`;
+  return `<div class="turn-live-row ${stateCls}"><div class="turn-live-status ${stateCls}">${marker}<span class="turn-live-verb">${esc(verb)}</span><span class="turn-live-cmd mono">${iconAndSummary}</span></div>${copyBtn}</div>`;
 }
 
 // Renders a single compact one-line turn header combining datetime, Thinking
@@ -7407,7 +7596,7 @@ function computeTurnHeaderParts(cfg) {
   const legacyActKey = hasSteps ? `act-${firstStepSeq}` : "";
   const stepsOpen = hasSteps && (state.openGroups.has(actKey) || (legacyActKey && state.openGroups.has(legacyActKey)));
   const drawersTall = Boolean(state.tallDrawers);
-  const pairOpts = { inFlight: Boolean(cfg.inFlight), interviewByCallId: cfg.interviewByCallId || null };
+  const pairOpts = { inFlight: Boolean(cfg.inFlight), interviewByCallId: cfg.interviewByCallId || null, botId: cfg.botId || "" };
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
@@ -7426,7 +7615,9 @@ function computeTurnHeaderParts(cfg) {
 
   const whenText = cfg.createdAt ? fmtShortWhen(cfg.createdAt) : "";
   const whenTitle = cfg.createdAt ? fmtDate(cfg.createdAt) : "";
-  const subtleOnly = Boolean(whenText) && !hasThought && !hasSteps && !cfg.inFlight;
+  const showAssistantCopy = !cfg.inFlight && cfg.copyMessageSeq != null && Boolean(cfg.hasCopyableContent);
+  const showStreamCopy = Boolean(cfg.inFlight && cfg.streaming && cfg.hasContent);
+  const subtleOnly = (Boolean(whenText) || showAssistantCopy) && !hasThought && !hasSteps && !cfg.inFlight;
 
   const barSlots = [];
   if (whenText) {
@@ -7467,10 +7658,37 @@ function computeTurnHeaderParts(cfg) {
       html: `<span class="turn-time streaming-label" data-slot="streaming-label">Responding…</span>`,
     });
   }
+  if (showAssistantCopy) {
+    barSlots.push({
+      slot: "copy",
+      html: renderBotOutputCopyButton({
+        kind: "assistant-message",
+        slot: "copy",
+        botId: cfg.botId || "",
+        msgSeq: cfg.copyMessageSeq,
+        label: "Copy message",
+        extraClass: "turn-copy-btn",
+      }),
+    });
+  } else if (showStreamCopy) {
+    barSlots.push({
+      slot: "copy",
+      html: renderBotOutputCopyButton({
+        kind: "stream-message",
+        slot: "copy",
+        botId: cfg.botId || "",
+        label: "Copy message",
+        extraClass: "turn-copy-btn",
+      }),
+    });
+  }
 
   const barClass = subtleOnly ? "turn-bar time-only" : "turn-bar";
   const thoughtDrawer = thoughtOpen
     ? {
+        botId: cfg.botId || "",
+        copyMessageSeq: cfg.copyMessageSeq,
+        firstStepSeq,
         thoughtKey,
         priorThoughtText,
         thoughtText,
@@ -7480,6 +7698,7 @@ function computeTurnHeaderParts(cfg) {
     : null;
   const stepsDrawer = stepsOpen
     ? {
+        botId: cfg.botId || "",
         actKey,
         inFlight: Boolean(cfg.inFlight),
         stepsRunningNow,
@@ -7497,12 +7716,13 @@ function computeTurnHeaderParts(cfg) {
     if (cfg.botState === "compacting") {
       statusRows = `<div class="turn-live-status compacting"><span class="turn-live-dot"></span><span class="turn-live-verb">Compacting</span><span class="turn-live-cmd mono">conversation…</span></div>`;
     } else if (liveStack.entries.length > 0) {
-      statusRows = `<div class="turn-live-cmds">${liveStack.entries.map((entry) => renderLiveCmdRowHTML(entry, actKey, legacyActKey)).join("")}</div>`;
+      statusRows = `<div class="turn-live-cmds">${liveStack.entries.map((entry) => renderLiveCmdRowHTML(entry, actKey, legacyActKey, cfg.botId || "")).join("")}</div>`;
     } else if (liveStack.fallbackActivity) {
       statusRows = `<div class="turn-live-cmds"><div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(liveStack.fallbackActivity) + " " + liveStack.fallbackActivity)}</span></div></div>`;
     }
     if (statusRows || hasThought) {
       liveBox = {
+        botId: cfg.botId || "",
         compacting: cfg.botState === "compacting",
         statusRows,
         priorThoughtText,
@@ -7515,6 +7735,18 @@ function computeTurnHeaderParts(cfg) {
   return { barSlots, barClass, thoughtDrawer, stepsDrawer, interimNotes, liveBox };
 }
 
+function renderThoughtDrawerInnerHTML(td) {
+  const copyBtn = renderBotOutputCopyButton({
+    kind: td.streamThought ? "stream-thought" : "turn-thought",
+    botId: td.botId || "",
+    msgSeq: td.copyMessageSeq,
+    firstStepSeq: td.firstStepSeq,
+    label: "Copy thinking",
+    extraClass: "floating",
+  });
+  return `<div class="thought-drawer-actions">${copyBtn}</div><span class="thought-drawer-text">${esc(td.thoughtText)}</span>`;
+}
+
 function renderTurnHeaderAndDrawers(cfg) {
   const parts = computeTurnHeaderParts(cfg);
   const bar = parts.barSlots.length
@@ -7524,20 +7756,29 @@ function renderTurnHeaderAndDrawers(cfg) {
   if (parts.thoughtDrawer) {
     const td = parts.thoughtDrawer;
     const streamCls = td.streamThought ? " stream-reasoning" : "";
-    drawers += `<div class="turn-drawer thought${streamCls} ${td.tall ? "tall" : ""}" data-thought-key="${escAttr(td.thoughtKey)}" data-prior-thoughts="${escAttr(td.priorThoughtText)}">${esc(td.thoughtText)}</div>`;
+    drawers += `<div class="turn-drawer thought${streamCls} ${td.tall ? "tall" : ""}" data-thought-key="${escAttr(td.thoughtKey)}" data-prior-thoughts="${escAttr(td.priorThoughtText)}">${renderThoughtDrawerInnerHTML(td)}</div>`;
   }
   if (parts.stepsDrawer) {
     const sd = parts.stepsDrawer;
-    drawers += `<div class="turn-drawer steps activity-strip ${sd.stepsRunningNow ? "in-flight" : ""} ${sd.tall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(sd.actKey)}" data-in-flight="${sd.inFlight ? "1" : "0"}">${renderActivityStepDetails(sd.steps, sd.entries)}</div></div>`;
+    drawers += `<div class="turn-drawer steps activity-strip ${sd.stepsRunningNow ? "in-flight" : ""} ${sd.tall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(sd.actKey)}" data-in-flight="${sd.inFlight ? "1" : "0"}">${renderActivityStepDetails(sd.steps, sd.entries, sd.botId)}</div></div>`;
   }
-  const interimNotes = renderTurnInterimNotes(cfg.steps || []);
+  const interimNotes = renderTurnInterimNotes(cfg.steps || [], cfg.botId || "");
   let liveBox = "";
   if (parts.liveBox) {
     const lb = parts.liveBox;
+    const liveCopyBtn = renderBotOutputCopyButton({
+      kind: "stream-thought",
+      botId: lb.botId || "",
+      label: "Copy thinking",
+      extraClass: "floating turn-live-thought-copy",
+    });
     liveBox = `
       <div class="turn-live-box${lb.compacting ? " compacting" : ""}">
         ${lb.statusRows}
-        <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
+        <div class="turn-live-thought-wrap" ${lb.hasThought ? "" : "hidden"}>
+          ${liveCopyBtn}
+          <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
+        </div>
       </div>`;
   }
   return `${bar}${drawers}${interimNotes}${liveBox}`;
@@ -8479,6 +8720,7 @@ function toolSummary(name, args) {
 function buildPairedSteps(steps, opts = {}) {
   const inFlight = Boolean(opts.inFlight);
   const interviewByCallId = opts.interviewByCallId || null;
+  const botId = opts.botId || "";
   const resultMap = new Map();
   for (const s of steps) {
     const m = s.msg;
@@ -8491,13 +8733,15 @@ function buildPairedSteps(steps, opts = {}) {
     const m = s.msg;
     if (m.role === "assistant") {
       if (String(m.reasoning_content || "").trim()) {
-        entries.push({ index: ++idx, kind: "thought", text: m.reasoning_content });
+        entries.push({ index: ++idx, kind: "thought", text: m.reasoning_content, seq: m.seq, botId });
       }
       const noteText = String(m.content ?? "").trim();
       if (noteText) {
-        entries.push({ index: ++idx, kind: "commentary", text: noteText, seq: m.seq });
+        entries.push({ index: ++idx, kind: "commentary", text: noteText, seq: m.seq, botId });
       }
-      for (const tc of m.tool_calls || []) {
+      const tcs = m.tool_calls || [];
+      for (let tcIdx = 0; tcIdx < tcs.length; tcIdx++) {
+        const tc = tcs[tcIdx];
         const id = tc.id || tc.tool_call_id;
         const name = (tc.function && tc.function.name) || tc.type || "tool";
         const argsText = prettyArgs(tc.function && tc.function.arguments);
@@ -8537,6 +8781,10 @@ function buildPairedSteps(steps, opts = {}) {
           index: ++idx,
           kind: "tool",
           id,
+          botId,
+          seq: m.seq,
+          callIndex: tcIdx,
+          resultSeq: hasResult ? resultMsg.seq : "",
           toolCallId: String((hasResult && resultMsg.tool_call_id) || id || "").trim(),
           toolName: name,
           argsText,
@@ -8578,6 +8826,8 @@ function buildPairedSteps(steps, opts = {}) {
         index: ++idx,
         kind: "orphan",
         id: m.tool_call_id || `seq-${m.seq}`,
+        botId,
+        seq: m.seq,
         text: m.content,
         resultText: m.content,
         toolCallId: String(m.tool_call_id || "").trim(),
@@ -8594,14 +8844,23 @@ function buildActivityEntries(steps, opts = {}) {
 }
 
 function renderPairedStepHeader(e) {
-  if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
-  if (e.kind === "commentary") return `<div class="activity-step-head commentary">💬 Commentary</div>`;
+  const botId = e.botId || "";
+  const copyBtnHtml = (opts) => (typeof renderBotOutputCopyButton === "function" ? renderBotOutputCopyButton(opts) : "");
+  if (e.kind === "thought") {
+    const copyBtn = copyBtnHtml({ kind: "step-thought", botId, stepSeq: e.seq, label: "Copy thinking", extraClass: "step-copy-btn" });
+    return `<div class="activity-step-head thought"><span>💭 Thought</span>${copyBtn}</div>`;
+  }
+  if (e.kind === "commentary") {
+    const copyBtn = copyBtnHtml({ kind: "interim-note", botId, stepSeq: e.seq, label: "Copy commentary", extraClass: "step-copy-btn" });
+    return `<div class="activity-step-head commentary"><span>💬 Commentary</span>${copyBtn}</div>`;
+  }
   if (e.kind === "orphan") {
     const st =
       e.status === "failed"
         ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`
         : "";
-    return `<div class="activity-step-head">↩ Tool result${st}</div>`;
+    const copyBtn = copyBtnHtml({ kind: "tool-output", botId, stepSeq: e.seq, toolCallId: e.toolCallId, label: "Copy tool output", extraClass: "step-copy-btn" });
+    return `<div class="activity-step-head"><span>↩ Tool result</span>${st}${copyBtn}</div>`;
   }
   let status;
   if (e.status === "running" || (e.status === undefined && e.pending)) {
@@ -8627,13 +8886,35 @@ function renderPairedStepHeader(e) {
 }
 
 function renderPairedStepBody(e) {
+  const botId = e.botId || "";
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
   if (e.kind === "commentary") return `<div class="activity-step-body commentary msg-content">${renderInterimMarkdown(e.text)}</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
   let html = "";
-  if (e.argsText) html += `<div class="activity-step-subhead">Args</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
+  if (e.argsText) {
+    const inputLabel = e.toolName === "bash" || e.toolName === "monitor" ? "Copy command" : "Copy tool input";
+    const copyInputBtn = renderBotOutputCopyButton({
+      kind: "tool-input",
+      botId,
+      stepSeq: e.seq,
+      toolCallId: e.toolCallId,
+      callIndex: e.callIndex,
+      label: inputLabel,
+    });
+    html += `<div class="activity-step-subhead"><span>Args</span>${copyInputBtn}</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
+  }
   if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
-  else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
+  else if (e.resultText) {
+    const copyResultBtn = renderBotOutputCopyButton({
+      kind: "tool-output",
+      botId,
+      stepSeq: e.seq,
+      resultSeq: e.resultSeq,
+      toolCallId: e.toolCallId,
+      label: "Copy tool output",
+    });
+    html += `<div class="activity-step-subhead"><span>Result</span>${copyResultBtn}</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
+  }
   return html;
 }
 
@@ -8652,9 +8933,9 @@ function renderSingleActivityStep(e) {
     </div>`;
 }
 
-function renderActivityStepDetails(steps, prebuiltEntries) {
-  const entries = prebuiltEntries || buildPairedSteps(steps);
-  return entries.map(renderSingleActivityStep).join("");
+function renderActivityStepDetails(steps, prebuiltEntries, botId = "") {
+  const entries = prebuiltEntries || buildPairedSteps(steps, { botId });
+  return entries.map((e) => renderSingleActivityStep(e)).join("");
 }
 
 function eventBadge(m, pod) {
@@ -8696,6 +8977,8 @@ function renderAssistantTurn(m, steps = [], botId = "", opts = {}) {
     steps,
     botId,
     turnKey: "msg-" + m.seq,
+    copyMessageSeq: m.seq,
+    hasCopyableContent: Boolean(String(m.content ?? "").length),
     thoughtText: m.reasoning_content || "",
     thoughtKey: botId ? `th:${botId}:${m.seq}` : "th-" + m.seq,
     legacyThoughtKey: "th-" + m.seq,
@@ -8777,6 +9060,7 @@ function renderBotToBotMessage(m, pod) {
           ${whoHtml}
           <span class="bot-inbound-tag ${info.isCrossPod ? "cross" : ""}">${esc(tagText)}</span>
           ${when ? `<span class="bot-inbound-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}
+          ${body ? renderBotOutputCopyButton({ kind: "bot-inbound", msgSeq: m.seq, label: "Copy message", extraClass: when ? "" : "push-right" }) : ""}
         </div>
         ${body ? `<div class="bot-inbound-body msg-content">${body}</div>` : ""}
       </div>
@@ -8789,6 +9073,10 @@ function renderEventMessage(m, pod) {
   const rawBody = unavail ? unavail.innerMarkdown : unwrapEventContent(m.content);
   const body = renderMarkdown(rawBody);
   const when = fmtShortWhen(m.created_at);
+  const copyLabel = cls === "error" ? "Copy error" : "Copy notice";
+  const copyBtn = String(rawBody || "").trim()
+    ? renderBotOutputCopyButton({ kind: "event-message", msgSeq: m.seq, label: copyLabel, extraClass: "push-right" })
+    : "";
   const actionsHtml = unavail && unavail.botId
     ? `<div class="event-card-actions">
         <button type="button" class="btn small primary" data-action="reset-bot-model" data-bot-id="${escAttr(unavail.botId)}" data-purpose="${escAttr(unavail.purpose || "chat")}">Use my default model</button>
@@ -8797,7 +9085,7 @@ function renderEventMessage(m, pod) {
     : "";
   return `
     <div class="msg event-card ${cls}" data-msg-seq="${m.seq}">
-      <div class="event-card-head">${badge}${when ? `<span title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}</div>
+      <div class="event-card-head">${badge}${when ? `<span title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}${copyBtn}</div>
       ${body ? `<div class="event-card-body">${body}</div>` : ""}
       ${actionsHtml}
     </div>`;
@@ -8859,21 +9147,26 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   const summaryTrim = String(p.summary || "").trim();
   const outputTrim = String(p.output || "").trim();
   if (outputTrim && outputTrim !== summaryTrim) {
-    details += `<details open class="task-event-output"><summary>Deliverable</summary><div class="task-event-output-body">${renderCompactText(outputTrim)}</div></details>`;
+    const outputCopyBtn = renderBotOutputCopyButton({ kind: "task-event-output", msgSeq: m.seq, label: "Copy deliverable" });
+    details += `<details open class="task-event-output"><summary><span>Deliverable</span>${outputCopyBtn}</summary><div class="task-event-output-body">${renderCompactText(outputTrim)}</div></details>`;
   }
   if (p.facts) details += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(p.facts)}</div>`;
   details += renderTaskEventMetaRows(p);
   const whenHtml = when ? `<span class="task-event-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : "";
+  const hasCopyBody = Boolean(summaryTrim || outputTrim || String(p.facts || "").trim());
+  const cardCopyBtn = hasCopyBody
+    ? renderBotOutputCopyButton({ kind: "task-event", msgSeq: m.seq, label: "Copy task update", extraClass: when ? "" : "push-right" })
+    : "";
   if (deleted) {
     return `
     <div class="msg task-event-card ${meta.cls} is-deleted" data-msg-seq="${m.seq}">
-      <div class="task-event-head">${badge}${titleHtml}${whenHtml}</div>
+      <div class="task-event-head">${badge}${titleHtml}${whenHtml}${cardCopyBtn}</div>
       ${details}
     </div>`;
   }
   return `
     <div class="msg task-event-card ${meta.cls}" data-msg-seq="${m.seq}">
-      <div class="task-event-head" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" aria-label="${escAttr("Open task")}" title="${escAttr("Open task")}">${badge}${titleHtml}${whenHtml}<span class="task-event-open" aria-hidden="true">Open task ›</span></div>
+      <div class="task-event-head" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" aria-label="${escAttr("Open task")}" title="${escAttr("Open task")}">${badge}${titleHtml}${whenHtml}${cardCopyBtn}<span class="task-event-open" aria-hidden="true">Open task ›</span></div>
       ${details}
     </div>`;
 }
@@ -8899,9 +9192,11 @@ function renderTaskBottomSummaryCard(bot, thread) {
   const badgeLabel = completed ? "✓ Completed" : "■ Closed";
   const summary = (payload && payload.summary) || result;
   let html = `<div class="task-completion-card">`;
-  html += `<div class="task-completion-head"><span class="task-event-badge ${badgeCls}">${badgeLabel}</span><span class="task-completion-title">${esc(taskTitle(bot))}</span></div>`;
+  html += `<div class="task-completion-head"><span class="task-event-badge ${badgeCls}">${badgeLabel}</span><span class="task-completion-title">${esc(taskTitle(bot))}</span>${renderBotOutputCopyButton({ kind: "task-bottom", botId: bot.id, label: "Copy task summary", extraClass: "push-right" })}</div>`;
   if (summary) html += `<div class="task-completion-summary">${renderCompactText(summary)}</div>`;
-  if (payload && payload.output) html += `<details class="task-completion-output"><summary>Task output</summary><div class="task-completion-output-body">${renderCompactText(payload.output)}</div></details>`;
+  if (payload && payload.output) {
+    html += `<details class="task-completion-output"><summary><span>Task output</span>${renderBotOutputCopyButton({ kind: "task-bottom-output", botId: bot.id, label: "Copy task output" })}</summary><div class="task-completion-output-body">${renderCompactText(payload.output)}</div></details>`;
+  }
   if (payload && payload.facts) html += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(payload.facts)}</div>`;
   html += renderTaskEventMetaRows(payload || {});
   html += `<div class="task-completion-actions"><button type="button" class="btn small" data-action="task-reopen" data-task-id="${escAttr(bot.id)}">↻ Reopen</button></div>`;
@@ -9857,7 +10152,7 @@ function activityStepSignature(e) {
   ].join("\x1e");
 }
 
-function reconcileActivityStepsInPlace(bodyEl, entries, pod) {
+function reconcileActivityStepsInPlace(bodyEl, entries, pod, botId = "") {
   let changed = false;
   const existingByKey = new Map();
   for (const child of [...bodyEl.children]) {
@@ -9874,7 +10169,7 @@ function reconcileActivityStepsInPlace(bodyEl, entries, pod) {
       continue;
     }
     const selSnap = cur ? captureSelectionSnapshot(cur) : null;
-    const fresh = parseSingleElementHTML(renderSingleActivityStep(e));
+    const fresh = parseSingleElementHTML(renderSingleActivityStep(e, botId));
     if (fresh) {
       if (fresh.dataset) fresh.dataset.stepSig = sig;
       if (cur) bodyEl.replaceChild(fresh, cur);
@@ -9891,7 +10186,7 @@ function reconcileActivityStepsInPlace(bodyEl, entries, pod) {
   return changed;
 }
 
-function reconcileInterimNotesInPlace(notesEl, notes, pod) {
+function reconcileInterimNotesInPlace(notesEl, notes, pod, botId = "") {
   let changed = false;
   const existingByKey = new Map();
   let idx = 0;
@@ -9910,7 +10205,7 @@ function reconcileInterimNotesInPlace(notesEl, notes, pod) {
       continue;
     }
     const fresh = parseSingleElementHTML(
-      `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderInterimMarkdown(n.text)}</div>`
+      `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderBotOutputCopyButton({ kind: "interim-note", botId, stepSeq: n.seq, label: "Copy message", extraClass: "floating" })}<div class="turn-interim-note-body">${renderInterimMarkdown(n.text)}</div></div>`
     );
     if (fresh) {
       if (fresh.dataset) fresh.dataset.noteText = n.text;
@@ -9984,17 +10279,21 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
     const td = parts.thoughtDrawer;
     const cls = `turn-drawer thought${td.streamThought ? " stream-reasoning" : ""}${td.tall ? " tall" : ""}`;
     if (!thoughtEl) {
-      thoughtEl = document.createElement("div");
-      thoughtEl.className = cls;
+      thoughtEl = parseSingleElementHTML(
+        `<div class="${cls}" data-thought-key="${escAttr(td.thoughtKey)}" data-prior-thoughts="${escAttr(td.priorThoughtText)}">${renderThoughtDrawerInnerHTML(td)}</div>`
+      );
       changed = true;
-    } else if (thoughtEl.className !== cls) {
-      thoughtEl.className = cls;
-      changed = true;
+    } else {
+      if (thoughtEl.className !== cls) {
+        thoughtEl.className = cls;
+        changed = true;
+      }
+      if (thoughtEl.dataset.thoughtKey !== td.thoughtKey) thoughtEl.dataset.thoughtKey = td.thoughtKey;
+      if (thoughtEl.dataset.priorThoughts !== td.priorThoughtText) thoughtEl.dataset.priorThoughts = td.priorThoughtText;
+      const textTarget = thoughtEl.querySelector(".thought-drawer-text") || thoughtEl;
+      if (patchTextNode(textTarget, td.thoughtText)) changed = true;
     }
-    if (thoughtEl.dataset.thoughtKey !== td.thoughtKey) thoughtEl.dataset.thoughtKey = td.thoughtKey;
-    if (thoughtEl.dataset.priorThoughts !== td.priorThoughtText) thoughtEl.dataset.priorThoughts = td.priorThoughtText;
-    if (patchTextNode(thoughtEl, td.thoughtText)) changed = true;
-    desiredSlots.push(thoughtEl);
+    if (thoughtEl) desiredSlots.push(thoughtEl);
   } else if (thoughtEl) {
     thoughtEl.remove();
     changed = true;
@@ -10026,7 +10325,7 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
     if (bodyEl) {
       bodyEl.dataset.stripKey = sd.actKey;
       bodyEl.dataset.inFlight = sd.inFlight ? "1" : "0";
-      if (reconcileActivityStepsInPlace(bodyEl, sd.entries, pod)) changed = true;
+      if (reconcileActivityStepsInPlace(bodyEl, sd.entries, pod, sd.botId)) changed = true;
     }
     desiredSlots.push(stepsEl);
   } else if (stepsEl) {
@@ -10042,7 +10341,7 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
       notesEl.className = "turn-interim-notes";
       changed = true;
     }
-    if (reconcileInterimNotesInPlace(notesEl, parts.interimNotes, pod)) changed = true;
+    if (reconcileInterimNotesInPlace(notesEl, parts.interimNotes, pod, bid)) changed = true;
     desiredSlots.push(notesEl);
   } else if (notesEl) {
     notesEl.remove();
@@ -10055,10 +10354,19 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
     const lb = parts.liveBox;
     const cls = `turn-live-box${lb.compacting ? " compacting" : ""}`;
     if (!liveBoxEl) {
+      const liveCopyBtn = renderBotOutputCopyButton({
+        kind: "stream-thought",
+        botId: lb.botId || "",
+        label: "Copy thinking",
+        extraClass: "floating turn-live-thought-copy",
+      });
       liveBoxEl = parseSingleElementHTML(`
         <div class="${cls}">
           ${lb.statusRows}
-          <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
+          <div class="turn-live-thought-wrap" ${lb.hasThought ? "" : "hidden"}>
+            ${liveCopyBtn}
+            <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(lb.priorThoughtText)}" ${lb.hasThought ? "" : "hidden"}>${esc(lb.thoughtText)}</div>
+          </div>
         </div>`);
       if (liveBoxEl && liveBoxEl.dataset) liveBoxEl.dataset.statusHtml = lb.statusRows;
       changed = true;
@@ -10067,33 +10375,51 @@ function reconcileStreamingElement(streamEl, s, trailingSteps, botId, opts, pod)
         liveBoxEl.className = cls;
         changed = true;
       }
+      let liveThoughtWrap = liveBoxEl.querySelector(".turn-live-thought-wrap");
       let liveThoughtEl = liveBoxEl.querySelector(".stream-thought-live");
+      const keepEl = liveThoughtWrap || liveThoughtEl;
       if (liveBoxEl.dataset.statusHtml !== lb.statusRows) {
         for (const c of [...liveBoxEl.children]) {
-          if (c !== liveThoughtEl) c.remove();
+          if (c !== keepEl) c.remove();
         }
         if (lb.statusRows) {
           const statusNode = parseSingleElementHTML(lb.statusRows);
-          if (statusNode) liveBoxEl.insertBefore(statusNode, liveThoughtEl || null);
+          if (statusNode) liveBoxEl.insertBefore(statusNode, keepEl || null);
         }
         liveBoxEl.dataset.statusHtml = lb.statusRows;
         changed = true;
       }
       if (!liveThoughtEl) {
-        liveThoughtEl = document.createElement("div");
-        liveThoughtEl.className = "turn-live-thought stream-thought-live mono";
-        liveBoxEl.appendChild(liveThoughtEl);
+        const liveCopyBtn = renderBotOutputCopyButton({
+          kind: "stream-thought",
+          botId: lb.botId || "",
+          label: "Copy thinking",
+          extraClass: "floating turn-live-thought-copy",
+        });
+        liveThoughtWrap = parseSingleElementHTML(
+          `<div class="turn-live-thought-wrap" ${lb.hasThought ? "" : "hidden"}>${liveCopyBtn}<div class="turn-live-thought stream-thought-live mono"></div></div>`
+        );
+        if (liveThoughtWrap) {
+          liveBoxEl.appendChild(liveThoughtWrap);
+          liveThoughtEl = liveThoughtWrap.querySelector(".stream-thought-live");
+        }
         changed = true;
       }
-      if (liveThoughtEl.dataset.priorThoughts !== lb.priorThoughtText) {
-        liveThoughtEl.dataset.priorThoughts = lb.priorThoughtText;
+      if (liveThoughtEl) {
+        if (liveThoughtEl.dataset.priorThoughts !== lb.priorThoughtText) {
+          liveThoughtEl.dataset.priorThoughts = lb.priorThoughtText;
+        }
+        const wantHidden = !lb.hasThought;
+        if (liveThoughtWrap && Boolean(liveThoughtWrap.hidden) !== wantHidden) {
+          liveThoughtWrap.hidden = wantHidden;
+          changed = true;
+        }
+        if (Boolean(liveThoughtEl.hidden) !== wantHidden) {
+          liveThoughtEl.hidden = wantHidden;
+          changed = true;
+        }
+        if (patchTextNode(liveThoughtEl, lb.thoughtText)) changed = true;
       }
-      const wantHidden = !lb.hasThought;
-      if (Boolean(liveThoughtEl.hidden) !== wantHidden) {
-        liveThoughtEl.hidden = wantHidden;
-        changed = true;
-      }
-      if (patchTextNode(liveThoughtEl, lb.thoughtText)) changed = true;
     }
     if (liveBoxEl) desiredSlots.push(liveBoxEl);
   } else if (liveBoxEl) {
@@ -16405,6 +16731,7 @@ function renderUserAlert(m, pod, ctx) {
         <span class="alert-severity-icon">${alertSeverityIcon(alert.severity)}</span>
         <span class="alert-cat-pill ${escAttr(alert.severity)}">${esc(alertCategoryLabel(alert.category))}</span>
         ${when ? `<span class="alert-card-when" title="${escAttr(fmtDate(m.created_at || alert.created_at))}">${esc(when)}</span>` : ""}
+        ${renderBotOutputCopyButton({ kind: "alert-card", botId, msgSeq: m.seq, label: "Copy alert", extraClass: when ? "" : "push-right" })}
       </div>
       <div class="alert-card-title">${esc(alert.title)}</div>
       <div class="alert-card-body">${renderMarkdown(alert.message || "")}</div>
@@ -36577,12 +36904,15 @@ function handleReasoningDelta(ev) {
     const el = tileEl.querySelector(".stream-reasoning");
     if (el) {
       const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-      patchTextNode(el, combinePriorAndLiveThoughts(el.dataset.priorThoughts, stream.reasoning));
+      const textTarget = el.querySelector(".thought-drawer-text") || el;
+      patchTextNode(textTarget, combinePriorAndLiveThoughts(el.dataset.priorThoughts, stream.reasoning));
       if (nearEnd && !isUserSelectingIn(el)) el.scrollTop = el.scrollHeight;
     }
     const liveEl = tileEl.querySelector(".stream-thought-live");
     if (liveEl) {
       const nearEnd = liveEl.scrollHeight - liveEl.scrollTop - liveEl.clientHeight < 36;
+      const liveWrap = liveEl.closest ? liveEl.closest(".turn-live-thought-wrap") : null;
+      if (liveWrap) liveWrap.hidden = false;
       liveEl.hidden = false;
       patchTextNode(liveEl, combinePriorAndLiveThoughts(liveEl.dataset.priorThoughts, stream.reasoning));
       if (nearEnd && !isUserSelectingIn(liveEl)) liveEl.scrollTop = liveEl.scrollHeight;
@@ -37042,7 +37372,7 @@ document.addEventListener("click", (e) => {
   }
   // Selecting/copying text or toggling <details> inside a task deliverable
   // output block must never trigger the card's select-bot navigation.
-  if (e.target.closest(".task-event-output")) return;
+  if (e.target.closest(".task-event-output") && !e.target.closest('[data-action="copy-bot-output"]')) return;
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const action = el.dataset.action;
@@ -38409,10 +38739,34 @@ document.addEventListener("click", (e) => {
       updateComposerAttachments(bot);
       break;
     }
+    case "copy-bot-output": {
+      e.preventDefault();
+      e.stopPropagation();
+      const tileEl = resolveTileEl(el);
+      const botId = el.dataset.botId || (tileEl && tileEl.dataset && tileEl.dataset.botId) || state.selectedBotId || "";
+      const thread = botId ? getThread(botId) : null;
+      const stream = botId ? getStream(botId) : null;
+      const bot = botId ? findBot(botId) : null;
+      let text = resolveBotOutputCopyText(el.dataset, { thread, stream, bot });
+      if (!text && el.dataset.copyKind === "tool-output") {
+        const stepEl = el.closest(".activity-step");
+        const resBody = stepEl && stepEl.querySelector(".activity-step-body.result");
+        if (resBody) text = resBody.textContent || "";
+      }
+      copyToClipboard(text, el);
+      break;
+    }
     case "copy-code": {
       const block = el.closest(".code-block");
       const code = block && block.querySelector("pre code");
-      if (code) copyToClipboard(code.textContent);
+      if (code) copyToClipboard(code.textContent, el);
+      break;
+    }
+    case "copy-visual-source": {
+      const card = el.closest(".visual-card");
+      const code = card && card.querySelector('.visual-body.source pre code');
+      const src = code ? code.textContent : "";
+      if (src) copyToClipboard(src, el);
       break;
     }
     case "visual-tab":
@@ -38856,15 +39210,106 @@ function toggleCollapse(el) {
   if (c) c.classList.toggle("open");
 }
 
-function copyToClipboard(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard
-      .writeText(text)
-      .then(() => toast("Copied", "ok"))
-      .catch(() => toast("Copy failed", "error"));
-  } else {
-    toast("Copy failed", "error");
+const copyBtnFeedbackTimers = new WeakMap();
+
+function flashCopyButton(btn) {
+  if (!btn || !btn.classList) return;
+  const prev = copyBtnFeedbackTimers.get(btn);
+  if (prev) clearTimeout(prev);
+  btn.classList.add("copied");
+  const timer = setTimeout(() => {
+    btn.classList.remove("copied");
+    copyBtnFeedbackTimers.delete(btn);
+  }, 1500);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  copyBtnFeedbackTimers.set(btn, timer);
+}
+
+function copyTextViaExecCommand(text) {
+  if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") {
+    return false;
   }
+  const activeBefore = document.activeElement;
+  const sel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+  const savedRanges = [];
+  if (sel && sel.rangeCount > 0) {
+    for (let i = 0; i < sel.rangeCount; i++) {
+      try {
+        savedRanges.push(sel.getRangeAt(i).cloneRange());
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = String(text ?? "");
+  ta.setAttribute("readonly", "");
+  ta.setAttribute("aria-hidden", "true");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
+  document.body.appendChild(ta);
+  let ok = false;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.select();
+    if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, ta.value.length);
+    ok = Boolean(document.execCommand("copy"));
+  } catch {
+    ok = false;
+  } finally {
+    ta.remove();
+    if (sel) {
+      try {
+        sel.removeAllRanges();
+        for (const r of savedRanges) sel.addRange(r);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (activeBefore && activeBefore !== document.body && typeof activeBefore.focus === "function" && activeBefore.isConnected) {
+      try {
+        activeBefore.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return ok;
+}
+
+function copyToClipboard(text, triggerEl = null) {
+  const str = String(text ?? "");
+  const onSuccess = () => {
+    flashCopyButton(triggerEl);
+    toast("Copied", "ok");
+  };
+  const tryFallback = () => {
+    if (copyTextViaExecCommand(str)) {
+      onSuccess();
+      return true;
+    }
+    toast("Copy failed", "error");
+    return false;
+  };
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      const p = navigator.clipboard.writeText(str);
+      if (p && typeof p.then === "function") {
+        return p.then(onSuccess, () => {
+          tryFallback();
+        });
+      }
+      onSuccess();
+      return;
+    } catch {
+      tryFallback();
+      return;
+    }
+  }
+  tryFallback();
 }
 
 // ---------------------------------------------------------------------------

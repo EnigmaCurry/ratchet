@@ -1788,6 +1788,96 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
 .msg-speak-btn:hover { color: var(--accent); border-color: var(--accent-soft); background: rgba(79, 156, 249, 0.1); }
 .msg-speak-btn.speaking { color: #f85149; border-color: rgba(248, 81, 73, 0.55); background: rgba(248, 81, 73, 0.12); }
 
+/* Unobtrusive per-output copy icon button */
+.msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s, background 0.12s, border-color 0.12s;
+}
+.msg-copy-btn .copy-ico { display: block; pointer-events: none; }
+.msg-copy-btn .copy-ico-done { display: none; }
+.msg-copy-btn.copied .copy-ico-idle { display: none; }
+.msg-copy-btn.copied .copy-ico-done { display: block; }
+.msg-copy-btn.turn-copy-btn,
+.msg-copy-btn.push-right { margin-left: auto; }
+.msg-copy-btn.step-copy-btn { margin-left: auto; }
+.activity-step-head .step-status + .msg-copy-btn.step-copy-btn { margin-left: 0; }
+.msg-copy-btn:hover {
+  opacity: 1;
+  color: var(--text);
+  background: var(--bg-2);
+  border-color: var(--border);
+}
+.msg-copy-btn:focus-visible {
+  opacity: 1;
+  color: var(--text);
+  background: var(--bg-2);
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.msg-copy-btn.copied {
+  opacity: 1;
+  color: var(--green);
+  border-color: rgba(126, 231, 135, 0.4);
+  background: rgba(126, 231, 135, 0.08);
+}
+.msg.assistant:hover > .turn-bar .msg-copy-btn,
+.msg.assistant:focus-within > .turn-bar .msg-copy-btn,
+.turn-drawer.thought:hover .msg-copy-btn,
+.turn-drawer.thought:focus-within .msg-copy-btn,
+.turn-live-row:hover .msg-copy-btn,
+.turn-live-row:focus-within .msg-copy-btn,
+.turn-live-thought-wrap:hover .msg-copy-btn,
+.turn-live-thought-wrap:focus-within .msg-copy-btn,
+.turn-interim-note:hover > .msg-copy-btn,
+.turn-interim-note:focus-within > .msg-copy-btn,
+.activity-step:hover .msg-copy-btn,
+.activity-step:focus-within .msg-copy-btn,
+.bot-inbound-card:hover .msg-copy-btn,
+.bot-inbound-card:focus-within .msg-copy-btn,
+.event-card:hover .msg-copy-btn,
+.event-card:focus-within .msg-copy-btn,
+.alert-card:hover .msg-copy-btn,
+.alert-card:focus-within .msg-copy-btn,
+.task-event-card:hover .msg-copy-btn,
+.task-event-card:focus-within .msg-copy-btn,
+.task-completion-card:hover .msg-copy-btn,
+.task-completion-card:focus-within .msg-copy-btn {
+  opacity: 0.85;
+}
+.msg-copy-btn.floating {
+  background: rgba(11, 14, 20, 0.78);
+  border-color: var(--border);
+}
+.msg-copy-btn.floating:hover {
+  background: var(--bg-2);
+  border-color: var(--border-strong);
+}
+.code-copy.copied,
+.visual-btn.copied {
+  color: var(--green);
+  border-color: rgba(126, 231, 135, 0.4);
+}
+@media (hover: none), (pointer: coarse) {
+  .msg-copy-btn {
+    opacity: 0.72;
+    width: 26px;
+    height: 24px;
+  }
+}
+
 .turn-drawer {
   margin: 2px 0 4px;
   border: 1px solid var(--border);
@@ -1807,6 +1897,17 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   max-height: 320px;
   overflow-y: auto;
 }
+.thought-drawer-actions {
+  position: sticky;
+  top: 0;
+  float: right;
+  margin: -2px -2px 2px 8px;
+  white-space: normal;
+  z-index: 1;
+}
+.thought-drawer-text {
+  white-space: pre-wrap;
+}
 .turn-drawer.thought.tall {
   max-height: none;
 }
@@ -1825,8 +1926,35 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   max-height: 164px;
   overflow-y: auto;
 }
-.turn-live-cmds .turn-live-status + .turn-live-status {
+.turn-live-cmds .turn-live-status + .turn-live-status,
+.turn-live-cmds .turn-live-row + .turn-live-row {
   border-top: 1px solid rgba(255, 255, 255, 0.04);
+}
+.turn-live-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.02);
+}
+.turn-live-row > .turn-live-status {
+  flex: 1 1 auto;
+  width: auto;
+  background: transparent;
+}
+.turn-live-row > .live-cmd-copy-btn {
+  margin-right: 6px;
+}
+.turn-live-thought-wrap {
+  position: relative;
+}
+.turn-live-thought-wrap[hidden] {
+  display: none;
+}
+.turn-live-thought-wrap > .turn-live-thought-copy {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  z-index: 1;
 }
 .turn-live-status {
   width: 100%;
@@ -1982,6 +2110,7 @@ button.turn-live-status:hover {
   margin: 4px 0 6px;
 }
 .msg.assistant .turn-interim-notes .turn-interim-note.msg-content {
+  position: relative;
   padding: 5px 11px;
   border-left: 2px solid rgba(79, 156, 249, 0.38);
   border-radius: 0 6px 6px 0;
@@ -1991,12 +2120,19 @@ button.turn-live-status:hover {
   color: #c6d2e1;
   overflow-wrap: anywhere;
 }
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content > .msg-copy-btn.floating {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  z-index: 1;
+}
 .msg.assistant .turn-interim-notes .turn-interim-note.msg-content p,
 .msg.assistant .turn-interim-notes .turn-interim-note.msg-content ul,
 .msg.assistant .turn-interim-notes .turn-interim-note.msg-content ol {
   margin: 0 0 6px;
 }
-.msg.assistant .turn-interim-notes .turn-interim-note.msg-content > *:last-child {
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content > *:last-child,
+.msg.assistant .turn-interim-notes .turn-interim-note-body > *:last-child {
   margin-bottom: 0;
 }
 
@@ -2412,7 +2548,7 @@ button.turn-live-status:hover {
 .activity-step-head { padding: 5px 12px; font-size: 11px; font-weight: 700; color: var(--text-dim); background: var(--bg-2); display: flex; align-items: center; gap: 8px; }
 .activity-step-head.thought { color: var(--purple); }
 .activity-step-head.commentary { color: var(--accent); }
-.activity-step-subhead { padding: 5px 12px 0; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-faint); }
+.activity-step-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 12px 0; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-faint); }
 .activity-step-body { padding: 8px 12px; font-size: calc(12px * var(--chat-text-scale)); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-dim); max-height: 260px; overflow-y: auto; }
 .msg.assistant .activity-step-body.commentary.msg-content {
   white-space: normal;
@@ -6841,12 +6977,20 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .task-event-summary { margin-top: 4px; font-size: 12.5px; color: var(--text-dim); line-height: 1.4; overflow-wrap: anywhere; }
 .task-event-output { margin-top: 6px; }
 .task-event-output summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   cursor: pointer;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.2px;
   color: var(--green);
 }
+.task-event-output summary::-webkit-details-marker { display: none; }
+.task-event-output summary::before { content: "▸"; font-size: 10px; }
+.task-event-output[open] > summary::before { content: "▾"; }
+.task-event-output summary > .msg-copy-btn { margin-left: auto; }
 .task-event-output-body {
   margin-top: 6px;
   padding: 8px 10px;
@@ -6896,12 +7040,20 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .task-completion-summary { margin-top: 6px; font-size: 13px; color: var(--text); line-height: 1.45; overflow-wrap: anywhere; }
 .task-completion-output { margin-top: 8px; }
 .task-completion-output summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   cursor: pointer;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.2px;
   color: var(--accent, #4f9cf9);
 }
+.task-completion-output summary::-webkit-details-marker { display: none; }
+.task-completion-output summary::before { content: "▸"; font-size: 10px; }
+.task-completion-output[open] > summary::before { content: "▾"; }
+.task-completion-output summary > .msg-copy-btn { margin-left: auto; }
 .task-completion-output-body {
   margin-top: 6px;
   padding: 8px 10px;
