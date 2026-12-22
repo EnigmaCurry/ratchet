@@ -1400,3 +1400,423 @@ func TestFakeStoreResumePausedMailboxResetsHopCount(t *testing.T) {
 		t.Fatalf("resumed HopCount = %d, want 0", ev.HopCount)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 14. Regression (#152): isHumanUserEvent classification & all event kinds in
+//     applyTurnEvent; mid-turn background process exit preserves peer requester.
+// ---------------------------------------------------------------------------
+
+func TestIsHumanUserEventClassification(t *testing.T) {
+	cases := []struct {
+		eventType string
+		want      bool
+	}{
+		{model.EventUserMessage, true},
+		{model.EventInterviewResponse, true},
+		{model.EventSecretResponse, true},
+
+		{model.EventBotMessage, false},
+		{model.EventTaskEvent, false},
+		{model.EventProcessExit, false},
+		{model.EventMonitor, false},
+		{model.EventTimer, false},
+		{model.EventWebhook, false},
+		{model.EventSystemNotice, false},
+		{model.EventAssistant, false},
+		{model.EventToolResult, false},
+		{model.EventInterviewPrompt, false},
+		{model.EventSecretPrompt, false},
+		{model.EventUserAlert, false},
+		{model.EventAlertDismissed, false},
+		{model.EventErrorNotice, false},
+		{"", false},
+		{"unknown_event", false},
+	}
+	for _, tc := range cases {
+		if got := isHumanUserEvent(tc.eventType); got != tc.want {
+			t.Errorf("isHumanUserEvent(%q) = %v, want %v", tc.eventType, got, tc.want)
+		}
+	}
+}
+
+func TestApplyTurnEventAllEventKinds(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	worker := env.addBot("bot-worker", pod.ID, "worker")
+
+	peerEv := &model.MailboxEvent{
+		EventType: model.EventBotMessage,
+		ChainID:   "c-admin",
+		HopCount:  1,
+		Payload:   mustMarshalInbox(inboxPayload{Sender: admin.Name, SenderBotID: admin.ID, SenderPodID: pod.ID}),
+	}
+
+	// 1. Machine-originated and non-mailbox events MUST NOT clear peer requester,
+	//    chainID, or hop, and MUST NOT set hasUserInput.
+	machineKinds := []string{
+		model.EventProcessExit,
+		model.EventMonitor,
+		model.EventTimer,
+		model.EventWebhook,
+		model.EventSystemNotice,
+		model.EventToolResult,
+		model.EventAssistant,
+		model.EventInterviewPrompt,
+		model.EventSecretPrompt,
+		model.EventUserAlert,
+		model.EventAlertDismissed,
+		model.EventErrorNotice,
+	}
+	for _, kind := range machineKinds {
+		t.Run("peer_then_"+kind, func(t *testing.T) {
+			st := turnEventContext{chainID: peerEv.ChainID, hop: peerEv.HopCount}
+			env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st)
+			env.engine.applyTurnEvent(ctx, pod, worker, &model.MailboxEvent{
+				EventType: kind,
+				ChainID:   "c-machine-" + kind,
+				HopCount:  0,
+			}, &st)
+			if st.hasUserInput {
+				t.Fatalf("%s wrongly set hasUserInput=true", kind)
+			}
+			if st.requester.botID != admin.ID || st.chainID != "c-admin" || st.hop != 1 {
+				t.Fatalf("%s clobbered peer context: %+v", kind, st)
+			}
+		})
+		t.Run(kind+"_then_peer", func(t *testing.T) {
+			first := &model.MailboxEvent{
+				EventType: kind,
+				ChainID:   "c-machine-" + kind,
+				HopCount:  0,
+			}
+			st := turnEventContext{chainID: first.ChainID, hop: first.HopCount}
+			env.engine.applyTurnEvent(ctx, pod, worker, first, &st)
+			if st.hasUserInput {
+				t.Fatalf("initial %s wrongly set hasUserInput=true", kind)
+			}
+			env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st)
+			if st.hasUserInput || st.requester.botID != admin.ID || st.chainID != "c-admin" || st.hop != 1 {
+				t.Fatalf("%s followed by peer failed to set peer requester: %+v", kind, st)
+			}
+		})
+	}
+
+	// 2. Real human user input events MUST clear peer requester, reset chain/hop,
+	//    set hasUserInput=true, and block subsequent peer events in the same turn.
+	humanKinds := []string{
+		model.EventUserMessage,
+		model.EventInterviewResponse,
+		model.EventSecretResponse,
+	}
+	for _, kind := range humanKinds {
+		t.Run("peer_then_"+kind+"_then_peer", func(t *testing.T) {
+			humanEv := &model.MailboxEvent{
+				EventType: kind,
+				ChainID:   "c-human-" + kind,
+				HopCount:  0,
+			}
+			st := turnEventContext{chainID: peerEv.ChainID, hop: peerEv.HopCount}
+			env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st)
+			env.engine.applyTurnEvent(ctx, pod, worker, humanEv, &st)
+			env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &st)
+			if !st.hasUserInput || st.requester.botID != "" || st.chainID != humanEv.ChainID || st.hop != 0 {
+				t.Fatalf("%s failed to clear requester and win mixed turn: %+v", kind, st)
+			}
+		})
+	}
+
+	// 3. User-requested task_event clears peer requester without marking hasUserInput,
+	//    and does not clobber an active human user turn's chain/hop.
+	userTaskPayload, _ := json.Marshal(model.TaskEventPayload{TaskID: "ut-1", Action: model.TaskActionCompleted})
+	userTaskEv := &model.MailboxEvent{
+		EventType: model.EventTaskEvent,
+		ChainID:   "c-ut",
+		HopCount:  1,
+		Payload:   mustMarshalInbox(inboxPayload{Content: string(userTaskPayload)}),
+	}
+	stPeerTask := turnEventContext{chainID: peerEv.ChainID, hop: peerEv.HopCount}
+	env.engine.applyTurnEvent(ctx, pod, worker, peerEv, &stPeerTask)
+	env.engine.applyTurnEvent(ctx, pod, worker, userTaskEv, &stPeerTask)
+	if stPeerTask.hasUserInput || stPeerTask.requester.botID != "" || stPeerTask.chainID != "c-ut" || stPeerTask.hop != 1 {
+		t.Fatalf("[peer, userTaskEv] = %+v, want cleared requester and hasUserInput=false", stPeerTask)
+	}
+	userEv := &model.MailboxEvent{EventType: model.EventUserMessage, ChainID: "c-u", HopCount: 0}
+	stUserTask := turnEventContext{chainID: userEv.ChainID, hop: userEv.HopCount}
+	env.engine.applyTurnEvent(ctx, pod, worker, userEv, &stUserTask)
+	env.engine.applyTurnEvent(ctx, pod, worker, userTaskEv, &stUserTask)
+	if !stUserTask.hasUserInput || stUserTask.requester.botID != "" || stUserTask.chainID != "c-u" || stUserTask.hop != 0 {
+		t.Fatalf("[user, userTaskEv] = %+v, want user chain/hop preserved", stUserTask)
+	}
+}
+
+func TestMidTurnBackgroundProcessExitPreservesPeerRequester(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	opsPod := env.addPod("pod-ops", "ops")
+	opsPod.Privileged = true
+	opsPod.PrivilegedActive = true
+	opsPod.OwnerUserID = "user-1"
+	env.setPod(opsPod)
+
+	studioPod := env.addPod("pod-studio", "studio")
+	studioPod.AllowPrivilegedMessages = true
+	studioPod.OwnerUserID = "user-1"
+	env.setPod(studioPod)
+
+	admin := env.addBot("bot-admin", opsPod.ID, "admin")
+	worker := env.addBot("bot-worker", studioPod.ID, "worker")
+
+	firstToolStarted := make(chan struct{})
+	bgExitInjected := make(chan struct{})
+	var workerStep atomic.Int32
+	var sawBgExitPrompt atomic.Bool
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		switch req.Model {
+		case admin.Model:
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Dispatched to studio/worker."}, true
+			}
+			if strings.Contains(last, "bg-exit-survived-deliverable") {
+				return model.ChatResponse{Content: "Relayed after bg exit: bg-exit-survived-deliverable"}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "a1",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"studio/worker","message":"Build the asset"}`,
+					},
+				}},
+			}, true
+
+		case worker.Model:
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "t1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"Asset built","output":"bg-exit-survived-deliverable"}`,
+						},
+					}},
+				}, true
+			}
+			if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w-reply",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "send_bot_message",
+							Arguments: `{"to_bot":"ops/admin","message":"bg-exit-survived-deliverable"}`,
+						},
+					}},
+				}, true
+			}
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Turn complete."}, true
+			}
+			n := workerStep.Add(1)
+			if n == 1 {
+				// Step 1: run a quick tool call while a background process exits mid-turn.
+				close(firstToolStarted)
+				<-bgExitInjected
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:       "w1",
+						Type:     "function",
+						Function: model.ToolCallFunction{Name: "list_tasks", Arguments: `{}`},
+					}},
+				}, true
+			}
+			if n == 2 {
+				// Step 2: DrainPendingMailbox injected the EventProcessExit; now start_task
+				// MUST still inherit ops/admin as requester and preserve the cross-pod chain.
+				if strings.Contains(last, "Background process proc-bg-1") {
+					sawBgExitPrompt.Store(true)
+				}
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w2",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "start_task",
+							Arguments: `{"title":"Build asset","description":"Build the requested asset","mode":"one_off"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{Content: "Started asset task."}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, admin.ID, "Have studio/worker build the asset", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	<-firstToolStarted
+	env.engine.handleProcessExit(model.ProcessExitNotice{
+		PodID:      studioPod.ID,
+		BotID:      worker.ID,
+		ProcID:     "proc-bg-1",
+		Command:    "sleep 1",
+		ExitCode:   0,
+		LogPath:    "/tmp/proc-bg-1.log",
+		TailOutput: "finished",
+	})
+	close(bgExitInjected)
+
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, admin.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "Relayed after bg exit: bg-exit-survived-deliverable") {
+				return true
+			}
+		}
+		return false
+	}, "ops/admin receives cross-pod relay despite mid-turn background process exit")
+
+	if !sawBgExitPrompt.Load() {
+		t.Fatalf("test did not observe mid-turn EventProcessExit injection before start_task")
+	}
+	tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 worker task, got %d", len(tasks))
+	}
+	if tasks[0].TaskRequesterBotID != admin.ID || tasks[0].TaskRequesterPodID != opsPod.ID || tasks[0].TaskRequesterChainID == "" {
+		t.Fatalf("task lost peer requester after mid-turn background exit: bot=%q pod=%q chain=%q",
+			tasks[0].TaskRequesterBotID, tasks[0].TaskRequesterPodID, tasks[0].TaskRequesterChainID)
+	}
+}
+
+func TestMidTurnMonitorAndTimerPreservePeerRequester(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-main", "main")
+	admin := env.addBot("bot-admin", pod.ID, "admin")
+	worker := env.addBot("bot-worker", pod.ID, "worker")
+
+	firstToolStarted := make(chan struct{})
+	machineEventsInjected := make(chan struct{})
+	var workerStep atomic.Int32
+
+	env.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		last := lastMessageContent(req)
+		switch req.Model {
+		case admin.Model:
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Asked worker."}, true
+			}
+			if strings.Contains(last, "monitor-timer-survived") {
+				return model.ChatResponse{Content: "Got monitor-timer-survived"}, true
+			}
+			return model.ChatResponse{
+				ToolCalls: []model.ToolCall{{
+					ID:   "a1",
+					Type: "function",
+					Function: model.ToolCallFunction{
+						Name:      "send_bot_message",
+						Arguments: `{"to_bot":"worker","message":"Run check"}`,
+					},
+				}},
+			}, true
+
+		case worker.Model:
+			if isTaskPrompt(req) {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "t1",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "complete_task",
+							Arguments: `{"summary":"Check done","output":"monitor-timer-survived"}`,
+						},
+					}},
+				}, true
+			}
+			if strings.Contains(last, "[Task event:") && strings.Contains(last, "completed") {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w-reply",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "send_bot_message",
+							Arguments: `{"to_bot":"admin","message":"monitor-timer-survived"}`,
+						},
+					}},
+				}, true
+			}
+			if hasToolResultInReq(req) {
+				return model.ChatResponse{Content: "Done."}, true
+			}
+			n := workerStep.Add(1)
+			if n == 1 {
+				close(firstToolStarted)
+				<-machineEventsInjected
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:       "w1",
+						Type:     "function",
+						Function: model.ToolCallFunction{Name: "list_tasks", Arguments: `{}`},
+					}},
+				}, true
+			}
+			if n == 2 {
+				return model.ChatResponse{
+					ToolCalls: []model.ToolCall{{
+						ID:   "w2",
+						Type: "function",
+						Function: model.ToolCallFunction{
+							Name:      "start_task",
+							Arguments: `{"title":"Run check","description":"Run requested check","mode":"one_off"}`,
+						},
+					}},
+				}, true
+			}
+			return model.ChatResponse{Content: "Started check."}, true
+		}
+		return model.ChatResponse{}, false
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, admin.ID, "Ask worker to run check", ""); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	<-firstToolStarted
+	env.engine.handleMonitorNotice(model.MonitorNotice{
+		PodID:       pod.ID,
+		BotID:       worker.ID,
+		MonitorID:   "mon-1",
+		Description: "watch logs",
+		Output:      "ready",
+	})
+	_, _, _ = env.engine.deliver(ctx, pod, worker, deliverSpec{
+		eventType:     model.EventTimer,
+		content:       "scheduled heartbeat",
+		sender:        "schedule:s1",
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      0,
+		chainID:       newChainID(),
+	})
+	close(machineEventsInjected)
+
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, admin.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" && strings.Contains(m.Content, "Got monitor-timer-survived") {
+				return true
+			}
+		}
+		return false
+	}, "admin receives relay despite mid-turn monitor and timer events")
+
+	tasks, _ := env.store.ListTasksByParent(ctx, worker.ID)
+	if len(tasks) != 1 || tasks[0].TaskRequesterBotID != admin.ID {
+		t.Fatalf("task lost peer requester after mid-turn monitor/timer: %+v", tasks)
+	}
+}

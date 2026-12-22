@@ -288,10 +288,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 
 	// Track the active chain, hop count, and peer requester for tools run in
-	// this turn. Requester correlation belongs to the triggering event: a
-	// human user message (or user-requested task event / non-peer event) clears
-	// any peer requester and wins over peer inputs in a mixed turn, so a user's
-	// work is never misdirected to a peer bot.
+	// this turn. Requester correlation belongs to the triggering event: real
+	// human user input clears any peer requester and wins over peer inputs in
+	// a mixed turn (so user work is never misdirected to a peer bot), while
+	// machine-originated events (background process exits, monitors, timers,
+	// webhooks, restart notices) leave the active requester intact.
 	turnEv := turnEventContext{
 		chainID: ev.ChainID,
 		hop:     ev.HopCount,
@@ -1704,33 +1705,80 @@ type turnEventContext struct {
 	hasUserInput bool
 }
 
+// isHumanUserEvent reports whether eventType represents direct human user input
+// (chat messages, interview answers, secret submissions), as opposed to
+// peer-bot, child-task, or machine-originated wakeups (background process
+// exits, monitors, timers, webhooks, restart notices, tool results).
+func isHumanUserEvent(eventType string) bool {
+	switch eventType {
+	case model.EventUserMessage, model.EventInterviewResponse, model.EventSecretResponse:
+		return true
+	default:
+		return false
+	}
+}
+
 // applyTurnEvent updates state for an inbound event entering a main-bot turn.
-// Any human/non-peer event clears the active peer requester and pins the turn
-// to user-owned so a mixed turn never misdirects user work to a peer bot.
-// Peer events update state only when no user/non-peer input is in the turn;
-// hop count advances monotonically along an unbroken chain for the same peer.
+// Direct human user input (isHumanUserEvent) clears any active peer requester,
+// resets chainID/hop, and sets hasUserInput so the user always wins in mixed
+// turns. User-requested task_event completions also clear an active peer
+// requester (without marking hasUserInput, since task_event is not direct human
+// input). Machine-originated events (process_event, monitor_event, timer_event,
+// webhook_event, system_notice, tool_result, etc.) never count as human user
+// input and never clear an active peer requester, chain, or hop count. Peer
+// events update state only when hasUserInput is false, advancing hop
+// monotonically along an unbroken chain for the same peer.
 func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, state *turnEventContext) {
 	if ev == nil {
 		return
 	}
-	req := e.requesterFromEvent(ctx, pod, bot, ev)
-	if req.botID == "" {
+	if isHumanUserEvent(ev.EventType) {
 		state.hasUserInput = true
 		state.requester = taskRequester{}
 		state.chainID = ev.ChainID
 		state.hop = ev.HopCount
 		return
 	}
-	if state.hasUserInput {
-		return
+	switch ev.EventType {
+	case model.EventBotMessage:
+		if state.hasUserInput {
+			return
+		}
+		req := e.requesterFromEvent(ctx, pod, bot, ev)
+		if req.botID == "" {
+			return
+		}
+		nextHop := ev.HopCount
+		if state.requester.botID == req.botID && state.chainID == ev.ChainID && state.hop > nextHop {
+			nextHop = state.hop
+		}
+		state.requester = req
+		state.chainID = ev.ChainID
+		state.hop = nextHop
+	case model.EventTaskEvent:
+		if state.hasUserInput {
+			return
+		}
+		req := e.requesterFromEvent(ctx, pod, bot, ev)
+		if req.botID == "" {
+			state.requester = taskRequester{}
+			state.chainID = ev.ChainID
+			state.hop = ev.HopCount
+			return
+		}
+		nextHop := ev.HopCount
+		if state.requester.botID == req.botID && state.chainID == ev.ChainID && state.hop > nextHop {
+			nextHop = state.hop
+		}
+		state.requester = req
+		state.chainID = ev.ChainID
+		state.hop = nextHop
+	default:
+		// Machine-originated events (EventProcessExit, EventMonitor,
+		// EventTimer, EventWebhook, EventSystemNotice, EventToolResult, etc.)
+		// never count as human user input and never clear an active peer
+		// requester, chain, or hop count.
 	}
-	nextHop := ev.HopCount
-	if state.requester.botID == req.botID && state.chainID == ev.ChainID && state.hop > nextHop {
-		nextHop = state.hop
-	}
-	state.requester = req
-	state.chainID = ev.ChainID
-	state.hop = nextHop
 }
 
 // toolCtx is the per-turn context handed to tool implementations.
