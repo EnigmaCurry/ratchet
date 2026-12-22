@@ -149,11 +149,13 @@ export function renderAccountLLMUsageHTML(data, opts = {}) {
   </div>`;
 
   const byModelHTML = renderUsageTable("By Model", "Model", data.by_model, (r) => {
-    const label = escHTML(r.model_label || "deleted model");
+    const fallback = r.unavailable ? "unavailable model" : "deleted model";
+    const label = escHTML(r.model_label || fallback);
     const badges = [];
     if (r.shared && r.shared_by) badges.push(`<span class="badge">${escHTML(r.shared_by)}</span>`);
     else if (r.shared) badges.push(`<span class="badge">Shared</span>`);
     if (r.deleted) badges.push(`<span class="badge role-disabled">Deleted</span>`);
+    else if (r.unavailable) badges.push(`<span class="badge role-disabled">Unavailable</span>`);
     return `${label}${badges.length ? " " + badges.join(" ") : ""}`;
   });
 

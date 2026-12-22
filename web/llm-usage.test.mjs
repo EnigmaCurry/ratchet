@@ -71,6 +71,19 @@ test("renderAccountLLMUsageHTML renders tables, estimated badges, deleted/locked
       },
       {
         llm_model_id: "m2",
+        model_label: "unavailable model",
+        shared: true,
+        unavailable: true,
+        calls: 1,
+        estimated_calls: 0,
+        prompt_tokens: 200,
+        completion_tokens: 50,
+        total_tokens: 250,
+        cached_prompt_tokens: null,
+        duration_ms: 250,
+      },
+      {
+        llm_model_id: "m3",
         model_label: "deleted model",
         deleted: true,
         calls: 1,
@@ -120,7 +133,10 @@ test("renderAccountLLMUsageHTML renders tables, estimated badges, deleted/locked
   assert.match(html, /Shared &lt;Qwen&gt;/);
   assert.doesNotMatch(html, /<Qwen>/);
   assert.match(html, /@admin/);
+  assert.match(html, /unavailable model/);
+  assert.match(html, /Unavailable/);
   assert.match(html, /deleted model/);
+  assert.match(html, /Deleted/);
   assert.match(html, /encrypted bot \(locked\)/);
   assert.match(html, /llm-usage-est-badge/);
   assert.match(html, /~600/);

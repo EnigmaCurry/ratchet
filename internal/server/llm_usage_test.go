@@ -69,6 +69,12 @@ func TestAccountLLMUsageAuthzPrivacyRedactionAndReadTimeResolution(t *testing.T)
 	if _, err := st.GrantLLMModel(ctx, bobUser.ID, adminID, sharedModel.ID); err != nil {
 		t.Fatalf("GrantLLMModel: %v", err)
 	}
+	if _, err := st.GrantLLMModel(ctx, bobUser.ID, adminID, revokedModel.ID); err != nil {
+		t.Fatalf("GrantLLMModel revoked: %v", err)
+	}
+	if err := st.RevokeLLMModelGrant(ctx, adminID, revokedModel.ID, bobUser.ID); err != nil {
+		t.Fatalf("RevokeLLMModelGrant: %v", err)
+	}
 
 	// Bob owns: one normal Pod+bot, one LOCKED encrypted Pod+bot, and one deleted bot ID.
 	plainPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-plain", OwnerUserID: bobUser.ID, CreatedBy: bobUser.ID, Slug: "dev-pod", DisplayName: "Dev Pod"})
@@ -192,18 +198,20 @@ func TestAccountLLMUsageAuthzPrivacyRedactionAndReadTimeResolution(t *testing.T)
 		t.Fatalf("unexpected bob cached tokens: %v", bobResp.Totals.CachedPromptTokens)
 	}
 
-	// Verify model resolution: sharedModel -> "Shared Qwen" (@admin); revoked & deleted -> "deleted model".
+	// Verify model resolution: sharedModel -> "Shared Qwen" (@admin);
+	// revokedModel (still exists, share revoked) -> "unavailable model" (no name leak);
+	// deleted model -> "deleted model".
 	modelByID := map[string]model.AccountLLMUsageModelView{}
 	for _, m := range bobResp.ByModel {
 		modelByID[m.LLMModelID] = m
 	}
-	if sm := modelByID[sharedModel.ID]; sm.ModelLabel != "Shared Qwen" || !sm.Shared || sm.SharedBy != "@admin" || sm.Deleted {
+	if sm := modelByID[sharedModel.ID]; sm.ModelLabel != "Shared Qwen" || !sm.Shared || sm.SharedBy != "@admin" || sm.Deleted || sm.Unavailable {
 		t.Fatalf("unexpected sharedModel view: %+v", sm)
 	}
-	if rm := modelByID[revokedModel.ID]; rm.ModelLabel != "deleted model" || !rm.Deleted {
-		t.Fatalf("revoked model should resolve as deleted model (no name leak), got %+v", rm)
+	if rm := modelByID[revokedModel.ID]; rm.ModelLabel != "unavailable model" || !rm.Unavailable || rm.Deleted || rm.ModelWireID != "" || rm.SharedBy != "" {
+		t.Fatalf("revoked model should resolve as unavailable model (no name leak), got %+v", rm)
 	}
-	if dm := modelByID["m-deleted-uuid"]; dm.ModelLabel != "deleted model" || !dm.Deleted {
+	if dm := modelByID["m-deleted-uuid"]; dm.ModelLabel != "deleted model" || !dm.Deleted || dm.Unavailable {
 		t.Fatalf("deleted model view mismatch: %+v", dm)
 	}
 

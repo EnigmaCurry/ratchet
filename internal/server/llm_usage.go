@@ -71,6 +71,13 @@ func (s *Server) handleGetAccountLLMUsage(w http.ResponseWriter, r *http.Request
 					view.SharedBy = acc.GrantorDisplayName
 				}
 			}
+		} else if _, merr := s.deps.Store.GetLLMModel(ctx, row.LLMModelID); merr == nil {
+			// Model row still exists but the caller can no longer access it
+			// (e.g. revoked share or dormant grant). Never reveal its name,
+			// wire model ID, or grantor.
+			view.Deleted = false
+			view.Unavailable = true
+			view.ModelLabel = "unavailable model"
 		}
 		byModel = append(byModel, view)
 	}

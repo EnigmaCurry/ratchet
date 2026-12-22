@@ -121,6 +121,7 @@ type AccountLLMUsageModelView struct {
 	ModelWireID string `json:"model_wire_id,omitempty"`
 	Shared      bool   `json:"shared,omitempty"`
 	SharedBy    string `json:"shared_by,omitempty"`
+	Unavailable bool   `json:"unavailable,omitempty"`
 	Deleted     bool   `json:"deleted,omitempty"`
 	LLMUsageTotals
 }

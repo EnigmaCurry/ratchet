@@ -92,6 +92,13 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 					view.SharedBy = acc.GrantorDisplayName
 				}
 			}
+		} else if _, merr := st.GetLLMModel(ctx, row.LLMModelID); merr == nil {
+			// Model row still exists but caller can no longer access it
+			// (e.g. revoked share or dormant grant). Never reveal its name,
+			// wire model ID, or grantor.
+			view.Deleted = false
+			view.Unavailable = true
+			view.ModelLabel = "unavailable model"
 		}
 		byModel = append(byModel, view)
 	}
