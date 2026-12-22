@@ -580,6 +580,9 @@ func (p *astExtractor) noteInto(dest parsedWord, things []copied, isFolder bool)
 				dirs = append(dirs, path.Join(d, target))
 			}
 		}
+		if !p.guess(len(dirs) * len(things)) {
+			return
+		}
 		for _, d := range dirs {
 			for _, c := range things {
 				p.noteCopied(d, c, isFolder)
@@ -783,8 +786,17 @@ var emptyingTools = map[string]bool{
 // here is the current folder as a destination.
 func here() parsedWord { return staticWord(".") }
 
-// maxGuessedWords limits the work for a command with an unknown option.
-const maxGuessedWords = 40
+// maxGuesses limits the combinations of file, name ending and folder that are
+// looked at for one script.
+const maxGuesses = 100000
+
+// guess counts n combinations and reports whether to go on.
+func (p *astExtractor) guess(n int) bool {
+	if p.guesses += n; p.guesses > maxGuesses {
+		p.failOpaque("command names too many files and folders to read safely")
+	}
+	return !p.opaque
+}
 
 // writerCommand is a command of a writing program, read by its option table.
 type writerCommand struct {
@@ -945,10 +957,6 @@ func (p *astExtractor) noteToolWrites(prog string, words []parsedWord) {
 	c := readWriter(args, spec)
 	if !c.sure {
 		// Every word can be the destination, and the names in it are not known.
-		if len(c.all) > maxGuessedWords {
-			p.failOpaque(fmt.Sprintf("gives %s an option that is not known here, and many files; the gate cannot tell where it writes", prog))
-			return
-		}
 		things := []copied{{word: staticWord("files"), tree: true, anyName: true}}
 		for _, w := range c.all {
 			if name := sourceName(prog, w); name != "" {
@@ -1150,6 +1158,9 @@ func (p *astExtractor) noteCopy(prog string, c writerCommand) {
 		things = append(things, copied{word: staticWord("a backup"), anyName: true})
 	}
 	split := false
+	if !p.guess(len(sources) * len(suffixes)) {
+		return
+	}
 	for _, src := range sources {
 		if remote && isRemotePath(src) {
 			// Another machine's file: only its name counts.

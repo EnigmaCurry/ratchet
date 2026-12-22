@@ -432,6 +432,7 @@ type astExtractor struct {
 	stdinFed bool
 
 	dirs          workDirs
+	guesses       int                        // see guess
 	podPaths      *gatePaths                 // nil: the defaults
 	commandNumber int                        // commands seen so far
 	current       int                        // number of the command whose writes are recorded, 0 for a redirection

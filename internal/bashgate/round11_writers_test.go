@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -205,9 +206,21 @@ func TestUnknownOptionsNeverHideAWord(t *testing.T) {
 	}
 }
 
-func TestManyWordsWithUnknownOptionAsk(t *testing.T) {
-	if d := judgeIn(t, "cp --weird "+strings.Repeat("a ", 5000)+"b", "", nil, nil); d.Action != ActionAsk {
-		t.Error("runs")
+// TestManyFoldersAreReadFast: all combinations of these would take half a minute.
+func TestManyFoldersAreReadFast(t *testing.T) {
+	cds := ""
+	for i := range 64 {
+		cds += fmt.Sprintf("cd /w%d; ", i)
+	}
+	for _, cmd := range []string{
+		cds + "cp " + strings.Repeat("a -t b -S c ", 95),
+		"for i in 1; do " + cds + strings.Repeat("cp "+strings.Repeat("a -t b -S c ", 45)+";", 2) + "done",
+		cds + strings.Repeat("cp --weird "+strings.Repeat("a/b ", 100)+"x; ", 3),
+	} {
+		at := time.Now()
+		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk || time.Since(at) > 2*time.Second {
+			t.Errorf("%s after %s: %.80q", d.Action, time.Since(at), cmd)
+		}
 	}
 }
 
