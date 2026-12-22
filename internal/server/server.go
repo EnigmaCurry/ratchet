@@ -2361,17 +2361,18 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	crossEndpoint := req.TaskLLMModelID != "" && s.areModelsCrossEndpoint(r.Context(), botOwnerID, req.LLMModelID, req.TaskLLMModelID)
-	if req.TaskShareParentContext && !s.isStrictPodOwner(r.Context(), pod, actorUserID) {
-		writeError(w, http.StatusForbidden, "only the Pod owner may enable cross-endpoint parent context sharing")
-		return
-	}
-	if pod.Encrypted && crossEndpoint && !s.isStrictPodOwner(r.Context(), pod, actorUserID) {
-		writeError(w, http.StatusForbidden, "only the Pod owner may configure a cross-endpoint task model on an encrypted Pod")
-		return
-	}
-	if pod.Encrypted && !body.ConfirmCrossEndpoint && (req.TaskShareParentContext || crossEndpoint) {
-		writeCrossEndpointConfirmationRequired(w)
+	if dec := evaluateCrossEndpointPolicy(r.Context(), s.deps.Store, crossEndpointPolicyInput{
+		OwnerUserID:          botOwnerID,
+		PodEncrypted:         pod.Encrypted,
+		ActorIsOwner:         s.isStrictPodOwner(r.Context(), pod, actorUserID),
+		ConfirmCrossEndpoint: body.ConfirmCrossEndpoint,
+		After: crossEndpointState{
+			ParentChatModelID: req.LLMModelID,
+			BotTaskModelID:    req.TaskLLMModelID,
+			Share:             req.TaskShareParentContext,
+		},
+	}); !dec.Allowed {
+		writeCrossEndpointPolicyError(w, dec)
 		return
 	}
 	if req.ContextWindow < 0 {
@@ -2524,20 +2525,26 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	if body.TaskShareParentContextPtr != nil {
 		req.TaskShareParentContext = *body.TaskShareParentContextPtr
 	}
-	enablingShare := !existing.TaskShareParentContext && req.TaskShareParentContext
-	wasCross := existing.TaskLLMModelID != "" && s.areModelsCrossEndpoint(r.Context(), botOwnerID, existing.LLMModelID, existing.TaskLLMModelID)
-	nowCross := req.TaskLLMModelID != "" && s.areModelsCrossEndpoint(r.Context(), botOwnerID, req.LLMModelID, req.TaskLLMModelID)
-	crossTransition := nowCross && (!wasCross || req.TaskLLMModelID != existing.TaskLLMModelID)
-	if enablingShare && (!hasPod || !s.isStrictPodOwner(r.Context(), pod, actorUserID)) {
-		writeError(w, http.StatusForbidden, "only the Pod owner may enable cross-endpoint parent context sharing")
-		return
-	}
-	if hasPod && pod.Encrypted && crossTransition && !s.isStrictPodOwner(r.Context(), pod, actorUserID) {
-		writeError(w, http.StatusForbidden, "only the Pod owner may configure a cross-endpoint task model on an encrypted Pod")
-		return
-	}
-	if hasPod && pod.Encrypted && !body.ConfirmCrossEndpoint && (enablingShare || crossTransition) {
-		writeCrossEndpointConfirmationRequired(w)
+	openPinned := s.openPinnedTasksForBot(r.Context(), existing.ID)
+	if dec := evaluateCrossEndpointPolicy(r.Context(), s.deps.Store, crossEndpointPolicyInput{
+		OwnerUserID:          botOwnerID,
+		PodEncrypted:         hasPod && pod.Encrypted,
+		ActorIsOwner:         hasPod && s.isStrictPodOwner(r.Context(), pod, actorUserID),
+		ConfirmCrossEndpoint: body.ConfirmCrossEndpoint,
+		Before: crossEndpointState{
+			ParentChatModelID: existing.LLMModelID,
+			BotTaskModelID:    existing.TaskLLMModelID,
+			Share:             existing.TaskShareParentContext,
+			OpenPinnedTasks:   openPinned,
+		},
+		After: crossEndpointState{
+			ParentChatModelID: req.LLMModelID,
+			BotTaskModelID:    req.TaskLLMModelID,
+			Share:             req.TaskShareParentContext,
+			OpenPinnedTasks:   openPinned,
+		},
+	}); !dec.Allowed {
+		writeCrossEndpointPolicyError(w, dec)
 		return
 	}
 	if body.ContextWindowPtr != nil {

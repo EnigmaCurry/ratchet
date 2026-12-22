@@ -378,3 +378,330 @@ func TestSec165AuthorizationIDORAndNoLeak(t *testing.T) {
 		}
 	}
 }
+
+// TestSec165R2EditorParentChatSwitchAndShareCarryover verifies R2 #2 end-to-end:
+//   - R2-D2a-pair: on an encrypted Pod, changing parent's llm_model_id from EP-A->EP-C
+//     while task=EP-B & share=true is owner-only (403 for editor) and requires
+//     confirm_cross_endpoint (409 for owner without confirm, 200 with confirm).
+//   - R2-D2a-pinned-task: on an encrypted Pod, changing parent's llm_model_id from
+//     EP-A->EP-B when an OPEN child task is pinned to EP-A is owner-only (403) +
+//     confirm (409), whereas once that pinned task is CLOSED it no longer blocks.
+//   - R2-share-off: editor turning task_share_parent_context OFF succeeds (200).
+//   - R2-D2b-PUT / POST-task: on an unencrypted Pod where share=true is already set,
+//     a non-owner editor CANNOT switch task_llm_model_id to EP-C (403) or create a
+//     task pinned to EP-C (403), nor switch parent llm_model_id to EP-C (403).
+func TestSec165R2EditorParentChatSwitchAndShareCarryover(t *testing.T) {
+	ctx := context.Background()
+	_, st, _, v, admin, editor, doReq := setupTaskModelsServerFixture(t)
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:19701/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:19702/v1", Enabled: true})
+	epC, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-C", BaseURL: "http://127.0.0.1:19703/v1", Enabled: true})
+	mA1, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a1", DisplayName: "A1", SupportsTools: true, Enabled: true})
+	mA2, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "m-a2", DisplayName: "A2", SupportsTools: true, Enabled: true})
+	mB, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "m-b", DisplayName: "B", SupportsTools: true, Enabled: true})
+	mC, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epC.ID, OwnerUserID: admin.ID, ModelID: "m-c", DisplayName: "C", SupportsTools: true, Enabled: true})
+
+	for _, mid := range []string{mA1.ID, mA2.ID, mB.ID, mC.ID} {
+		_, _ = st.GrantLLMModel(ctx, editor.ID, admin.ID, mid)
+	}
+
+	// --- Part 1: Encrypted Pod parent llm_model_id switches ---
+	encPod, _ := st.CreatePod(ctx, model.Pod{ID: "pod-enc-r2", Slug: "enc-r2", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: true})
+	v.UnlockPodWithDEK(encPod, bytes.Repeat([]byte{0x66}, 32))
+	_ = st.SetPodMember(ctx, encPod.ID, editor.ID, model.PodRoleEditor)
+
+	// Case 1a: Bot has EP-A chat + EP-B task + share=true.
+	// Changing parent llm_model_id EP-A -> EP-C creates a new cross pair (EP-C, EP-B).
+	bot1, _ := st.CreateBot(ctx, model.Bot{
+		PodID:                  encPod.ID,
+		Name:                   "encbot1",
+		LLMModelID:             mA1.ID,
+		TaskLLMModelID:         mB.ID,
+		TaskShareParentContext: true,
+	})
+	if rr := doReq(editor.Username, http.MethodPut, "/api/bots/"+bot1.ID, map[string]any{
+		"llm_model_id":           mC.ID,
+		"confirm_cross_endpoint": true,
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("R2-D2a-pair editor expected 403, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(admin.Username, http.MethodPut, "/api/bots/"+bot1.ID, map[string]any{
+		"llm_model_id": mC.ID,
+	}); rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "cross_endpoint_confirmation_required") {
+		t.Fatalf("R2-D2a-pair owner without confirm expected 409, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(admin.Username, http.MethodPut, "/api/bots/"+bot1.ID, map[string]any{
+		"llm_model_id":           mC.ID,
+		"confirm_cross_endpoint": true,
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("R2-D2a-pair owner with confirm expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Case 1b: Bot has EP-A chat, empty task_llm_model_id, and an OPEN task pinned to EP-A (mA2).
+	// Moving parent llm_model_id EP-A -> EP-B turns the open pinned task cross-endpoint.
+	bot2, _ := st.CreateBot(ctx, model.Bot{
+		PodID:      encPod.ID,
+		Name:       "encbot2",
+		LLMModelID: mA1.ID,
+	})
+	pinnedTask, err := st.CreateTask(ctx, model.Bot{ParentBotID: bot2.ID, TaskTitle: "pinned-same-ep", LLMModelID: mA2.ID, TaskStatus: model.TaskStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr := doReq(editor.Username, http.MethodPut, "/api/bots/"+bot2.ID, map[string]any{
+		"llm_model_id":           mB.ID,
+		"confirm_cross_endpoint": true,
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("R2-D2a-pinned-task editor expected 403, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(admin.Username, http.MethodPut, "/api/bots/"+bot2.ID, map[string]any{
+		"llm_model_id": mB.ID,
+	}); rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "cross_endpoint_confirmation_required") {
+		t.Fatalf("R2-D2a-pinned-task owner without confirm expected 409, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Closing that pinned task means no open task crosses endpoints anymore -> editor allowed (200).
+	if _, err := st.CloseTask(ctx, pinnedTask.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if rr := doReq(editor.Username, http.MethodPut, "/api/bots/"+bot2.ID, map[string]any{
+		"llm_model_id": mB.ID,
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("closed pinned task should not block parent model change, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Case 1c: Turning share OFF by editor (tightening security) -> allowed (200).
+	if rr := doReq(editor.Username, http.MethodPut, "/api/bots/"+bot1.ID, map[string]any{
+		"task_share_parent_context": false,
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("editor turning share OFF expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// --- Part 2: Unencrypted Pod where share=true already set by owner ---
+	plainPod, _ := st.CreatePod(ctx, model.Pod{ID: "pod-plain-r2", Slug: "plain-r2", OwnerUserID: admin.ID, CreatedBy: admin.ID, Encrypted: false})
+	_ = st.SetPodMember(ctx, plainPod.ID, editor.ID, model.PodRoleEditor)
+	plainBot, _ := st.CreateBot(ctx, model.Bot{
+		PodID:                  plainPod.ID,
+		Name:                   "plainbot",
+		LLMModelID:             mA1.ID,
+		TaskLLMModelID:         mB.ID,
+		TaskShareParentContext: true, // owner opted in for EP-B
+	})
+
+	// Editor switching task_llm_model_id EP-B -> EP-C while share=true -> 403!
+	if rr := doReq(editor.Username, http.MethodPut, "/api/bots/"+plainBot.ID, map[string]any{
+		"task_llm_model_id": mC.ID,
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("R2-D2b-PUT task switch expected 403, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Editor switching parent llm_model_id EP-A -> EP-C while share=true -> 403!
+	if rr := doReq(editor.Username, http.MethodPut, "/api/bots/"+plainBot.ID, map[string]any{
+		"llm_model_id": mC.ID,
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("R2-D2b-PUT parent switch expected 403, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Editor creating a task pinned to EP-C while share=true -> 403!
+	if rr := doReq(editor.Username, http.MethodPost, "/api/bots/"+plainBot.ID+"/tasks", map[string]any{
+		"title":        "exfil-to-c",
+		"llm_model_id": mC.ID,
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("R2-D2b-POST-task expected 403, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Owner CAN do both without confirm_cross_endpoint on an unencrypted Pod!
+	if rr := doReq(admin.Username, http.MethodPut, "/api/bots/"+plainBot.ID, map[string]any{
+		"task_llm_model_id": mC.ID,
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("owner switching task model on unencrypted Pod with share=true expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(admin.Username, http.MethodPost, "/api/bots/"+plainBot.ID+"/tasks", map[string]any{
+		"title":        "owner-to-c",
+		"llm_model_id": mC.ID,
+	}); rr.Code != http.StatusCreated {
+		t.Fatalf("owner creating task on unencrypted Pod with share=true expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// TestSec165R2CrossEndpointPolicyMatrix table-tests the single shared
+// evaluateCrossEndpointPolicy function across all R1 and R2 cases.
+func TestSec165R2CrossEndpointPolicyMatrix(t *testing.T) {
+	ctx := context.Background()
+	_, st, _, _, admin, _, _ := setupTaskModelsServerFixture(t)
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-A", BaseURL: "http://127.0.0.1:19801/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-B", BaseURL: "http://127.0.0.1:19802/v1", Enabled: true})
+	epC, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "EP-C", BaseURL: "http://127.0.0.1:19803/v1", Enabled: true})
+	mA1, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "a1", SupportsTools: true, Enabled: true})
+	mA2, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "a2", SupportsTools: true, Enabled: true})
+	mB1, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "b1", SupportsTools: true, Enabled: true})
+	mB2, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "b2", SupportsTools: true, Enabled: true})
+	mC, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epC.ID, OwnerUserID: admin.ID, ModelID: "c1", SupportsTools: true, Enabled: true})
+
+	cases := []struct {
+		name       string
+		in         crossEndpointPolicyInput
+		wantStatus int // 0 = Allowed
+	}{
+		{
+			name: "enc_editor_new_cross_task_model_refused",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false, ConfirmCrossEndpoint: true,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID},
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "enc_owner_new_cross_task_model_needs_confirm",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: true, ConfirmCrossEndpoint: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID},
+			},
+			wantStatus: http.StatusConflict,
+		},
+		{
+			name: "enc_owner_new_cross_task_model_confirmed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: true, ConfirmCrossEndpoint: true,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "enc_editor_same_endpoint_task_model_allowed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mA2.ID},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "enc_editor_parent_chat_switch_changes_cross_pair_refused",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false, ConfirmCrossEndpoint: true,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mC.ID, BotTaskModelID: mB1.ID, Share: true},
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "enc_owner_parent_chat_switch_changes_cross_pair_needs_confirm",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: true, ConfirmCrossEndpoint: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mC.ID, BotTaskModelID: mB1.ID, Share: true},
+			},
+			wantStatus: http.StatusConflict,
+		},
+		{
+			name: "enc_editor_parent_switch_makes_open_pinned_task_cross_refused",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false, ConfirmCrossEndpoint: true,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, OpenPinnedTasks: []pinnedTaskModel{{TaskID: "t1", ModelID: mA2.ID}}},
+				After:  crossEndpointState{ParentChatModelID: mB1.ID, OpenPinnedTasks: []pinnedTaskModel{{TaskID: "t1", ModelID: mA2.ID}}},
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "enc_unrelated_edit_same_cross_pair_allowed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "enc_same_cross_endpoint_different_model_on_epB_allowed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB2.ID},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "enc_editor_turning_share_off_allowed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: false},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "plain_editor_enabling_share_refused",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: false, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, Share: false},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, Share: true},
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "plain_editor_cross_task_model_share_off_allowed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: false, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, Share: false},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: false},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "plain_editor_cross_task_model_change_while_share_on_refused",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: false, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mC.ID, Share: true},
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "plain_editor_new_cross_pinned_task_while_share_on_refused",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: false, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true, OpenPinnedTasks: []pinnedTaskModel{{TaskID: "new", ModelID: mC.ID}}},
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "plain_editor_turning_share_off_and_switching_task_model_allowed",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: false, ActorIsOwner: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mB1.ID, Share: true},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: mC.ID, Share: false},
+			},
+			wantStatus: 0,
+		},
+		{
+			name: "unknown_endpoint_fails_closed_on_encrypted_pod",
+			in: crossEndpointPolicyInput{
+				OwnerUserID: admin.ID, PodEncrypted: true, ActorIsOwner: true, ConfirmCrossEndpoint: false,
+				Before: crossEndpointState{ParentChatModelID: mA1.ID},
+				After:  crossEndpointState{ParentChatModelID: mA1.ID, BotTaskModelID: "missing-model"},
+			},
+			wantStatus: http.StatusConflict,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := evaluateCrossEndpointPolicy(ctx, st, tc.in)
+			if tc.wantStatus == 0 {
+				if !dec.Allowed || dec.StatusCode != 0 {
+					t.Fatalf("got Allowed=%v Status=%d Reason=%q, want Allowed", dec.Allowed, dec.StatusCode, dec.Reason)
+				}
+			} else {
+				if dec.Allowed || dec.StatusCode != tc.wantStatus {
+					t.Fatalf("got Allowed=%v Status=%d Reason=%q, want Status=%d", dec.Allowed, dec.StatusCode, dec.Reason, tc.wantStatus)
+				}
+				if strings.TrimSpace(dec.Reason) == "" {
+					t.Fatalf("expected non-empty user-facing Reason for Status=%d", dec.StatusCode)
+				}
+			}
+		})
+	}
+}

@@ -549,14 +549,30 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				log.Printf("ratchet [WARN] pod archive import (pod=%s bot=%s): archived task_llm_model_id %q is unavailable or lacks tool support for owner %q; resetting to inherit", pod.Slug, name, taskLLMModelID, importOwnerID)
 				warnings = append(warnings, fmt.Sprintf("bot %q: archived task model is not available or lacks tool support for this account; reset to inherit bot model", name))
 				taskLLMModelID = ""
-			} else if pod.Encrypted && s.areModelsCrossEndpoint(ctx, importOwnerID, llmModelID, taskLLMModelID) {
+			} else if evaluateCrossEndpointPolicy(ctx, s.deps.Store, crossEndpointPolicyInput{
+				OwnerUserID:  importOwnerID,
+				PodEncrypted: pod.Encrypted,
+				ActorIsOwner: true,
+				After: crossEndpointState{
+					ParentChatModelID: llmModelID,
+					BotTaskModelID:    taskLLMModelID,
+				},
+			}).NeedsConfirm {
 				log.Printf("ratchet [WARN] pod archive import (pod=%s bot=%s): clearing cross-endpoint task_llm_model_id %q on encrypted Pod restore", pod.Slug, name, taskLLMModelID)
 				warnings = append(warnings, fmt.Sprintf("bot %q: cross-endpoint task model cleared on encrypted Pod restore; re-select in bot settings if intended", name))
 				taskLLMModelID = ""
 			}
 		}
 		taskShareParentContext := bundle.Bot.TaskShareParentContext
-		if pod.Encrypted && taskShareParentContext {
+		if evaluateCrossEndpointPolicy(ctx, s.deps.Store, crossEndpointPolicyInput{
+			OwnerUserID:  importOwnerID,
+			PodEncrypted: pod.Encrypted,
+			ActorIsOwner: true,
+			After: crossEndpointState{
+				ParentChatModelID: llmModelID,
+				Share:             taskShareParentContext,
+			},
+		}).NeedsConfirm {
 			taskShareParentContext = false
 			warnings = append(warnings, fmt.Sprintf("bot %q: cross-endpoint parent context sharing cleared on encrypted Pod restore; re-enable in bot settings if intended", name))
 		}
@@ -645,7 +661,15 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				log.Printf("ratchet [WARN] pod archive import (pod=%s task=%s): archived llm_model_id %q is unavailable or lacks tool support for owner %q; resetting to inherit", pod.Slug, tb.Bot.TaskTitle, taskModelID, importOwnerID)
 				warnings = append(warnings, fmt.Sprintf("task %q: archived LLM model is not available or lacks tool support for this account; reset to inherit parent model", tb.Bot.TaskTitle))
 				taskModelID = ""
-			} else if pod.Encrypted && s.areModelsCrossEndpoint(ctx, importOwnerID, parentChatModel[parent], taskModelID) {
+			} else if evaluateCrossEndpointPolicy(ctx, s.deps.Store, crossEndpointPolicyInput{
+				OwnerUserID:  importOwnerID,
+				PodEncrypted: pod.Encrypted,
+				ActorIsOwner: true,
+				After: crossEndpointState{
+					ParentChatModelID: parentChatModel[parent],
+					OpenPinnedTasks:   []pinnedTaskModel{{TaskID: tb.Bot.ID, ModelID: taskModelID}},
+				},
+			}).NeedsConfirm {
 				log.Printf("ratchet [WARN] pod archive import (pod=%s task=%s): clearing cross-endpoint task llm_model_id %q on encrypted Pod restore", pod.Slug, tb.Bot.TaskTitle, taskModelID)
 				warnings = append(warnings, fmt.Sprintf("task %q: cross-endpoint task model cleared on encrypted Pod restore; reset to inherit parent model", tb.Bot.TaskTitle))
 				taskModelID = ""
@@ -673,6 +697,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			TaskRequesterChainID:  reqChainID,
 			TaskRequesterHop:      reqHop,
 			TaskRequesterTaskID:   reqTaskID,
+			HoldsParentContext:    tb.Bot.HoldsParentContext,
 			CreatedAt:             tb.Bot.CreatedAt,
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)

@@ -504,41 +504,175 @@ func (s *Server) validateSelectableTaskModel(ctx context.Context, botOwnerID, ac
 	return acc, ""
 }
 
-// areModelsCrossEndpoint reports whether taskModelID resolves to a different
-// endpoint than parentModelID (falling back to ownerID's Account Default when
-// parentModelID is empty). Returns false when taskModelID is empty (inherits
-// parent's model), and fails closed (true) when endpoints cannot be confirmed
-// identical.
-func (s *Server) areModelsCrossEndpoint(ctx context.Context, ownerID, parentModelID, taskModelID string) bool {
-	taskModelID = strings.TrimSpace(taskModelID)
-	if taskModelID == "" || s.deps.Store == nil {
-		return false
-	}
-	taskAcc, err := s.deps.Store.GetAccessibleLLMModel(ctx, ownerID, taskModelID)
-	if err != nil || taskAcc == nil {
-		return true
-	}
-	parentID := strings.TrimSpace(parentModelID)
-	if parentID == "" {
-		if us, uerr := s.deps.Store.GetUserSettings(ctx, ownerID); uerr == nil && us != nil {
-			parentID = strings.TrimSpace(us.DefaultLLMModelID)
-		}
-	}
-	if parentID == "" {
-		return true
-	}
-	parentAcc, err := s.deps.Store.GetAccessibleLLMModel(ctx, ownerID, parentID)
-	if err != nil || parentAcc == nil {
-		return true
-	}
-	return strings.TrimSpace(taskAcc.Endpoint.ID) != strings.TrimSpace(parentAcc.Endpoint.ID)
+type pinnedTaskModel struct {
+	TaskID  string
+	ModelID string
 }
 
-func writeCrossEndpointConfirmationRequired(w http.ResponseWriter) {
-	writeJSON(w, http.StatusConflict, map[string]any{
-		"error": "Explicit confirmation is required before sending task context to a different model endpoint on an encrypted Pod.",
-		"code":  "cross_endpoint_confirmation_required",
-	})
+type crossEndpointState struct {
+	ParentChatModelID string
+	BotTaskModelID    string
+	Share             bool
+	OpenPinnedTasks   []pinnedTaskModel
+}
+
+type crossEndpointPolicyInput struct {
+	OwnerUserID          string
+	PodEncrypted         bool
+	ActorIsOwner         bool
+	ConfirmCrossEndpoint bool
+	Before               crossEndpointState
+	After                crossEndpointState
+}
+
+type crossEndpointPolicyDecision struct {
+	Allowed             bool
+	StatusCode          int
+	Code                string
+	Reason              string
+	EnablingShare       bool
+	HasChangedCrossPair bool
+	NeedsOwner          bool
+	NeedsConfirm        bool
+}
+
+type endpointPair struct {
+	ParentModelID string
+	TaskModelID   string
+	ParentEP      string
+	TaskEP        string
+	Cross         bool
+}
+
+func buildEndpointPairings(ctx context.Context, st model.ConfiguredModelStore, ownerID string, stState crossEndpointState) map[string]endpointPair {
+	out := make(map[string]endpointPair, 1+len(stState.OpenPinnedTasks))
+	parentModelID := strings.TrimSpace(stState.ParentChatModelID)
+	parentEP, parentOK := model.ResolveConfiguredModelEndpoint(ctx, st, ownerID, parentModelID)
+	addPair := func(key, taskModelID string) {
+		taskModelID = strings.TrimSpace(taskModelID)
+		if taskModelID == "" {
+			return
+		}
+		taskEP, taskOK := model.ResolveConfiguredModelEndpoint(ctx, st, ownerID, taskModelID)
+		cross := !parentOK || !taskOK || parentEP != taskEP
+		out[key] = endpointPair{
+			ParentModelID: parentModelID,
+			TaskModelID:   taskModelID,
+			ParentEP:      parentEP,
+			TaskEP:        taskEP,
+			Cross:         cross,
+		}
+	}
+	addPair("bot", stState.BotTaskModelID)
+	for _, pt := range stState.OpenPinnedTasks {
+		addPair("task:"+pt.TaskID, pt.ModelID)
+	}
+	return out
+}
+
+func crossPairChanged(before, after endpointPair, hadBefore bool) bool {
+	if !hadBefore || !before.Cross {
+		return true
+	}
+	if before.ParentEP == "" || before.TaskEP == "" || after.ParentEP == "" || after.TaskEP == "" {
+		return before.ParentModelID != after.ParentModelID || before.TaskModelID != after.TaskModelID
+	}
+	return before.ParentEP != after.ParentEP || before.TaskEP != after.TaskEP
+}
+
+// evaluateCrossEndpointPolicy is the single policy evaluator for every write
+// that creates or mutates a bot's chat model, a bot's task model, a bot's
+// task_share_parent_context flag, or a newly created task's pinned model, as
+// well as archive restore onto an encrypted Pod.
+//
+// It computes the resulting set of pairings:
+//   - (parent chat endpoint, bot default task endpoint)
+//   - (parent chat endpoint, each open pinned task's endpoint)
+//
+// If any resulting pairing is cross-endpoint AND differs from Before:
+//   - on an encrypted Pod: strictly Pod-owner-only (403) and requires
+//     confirm_cross_endpoint (409);
+//   - on an unencrypted Pod: strictly Pod-owner-only (403) whenever resulting
+//     Share is true, allowed to editors when resulting Share is false.
+//
+// Turning Share ON is strictly Pod-owner-only everywhere (plus confirmation on
+// encrypted Pods); turning Share OFF is allowed without elevating privilege.
+func evaluateCrossEndpointPolicy(ctx context.Context, st model.ConfiguredModelStore, in crossEndpointPolicyInput) crossEndpointPolicyDecision {
+	beforePairs := buildEndpointPairings(ctx, st, in.OwnerUserID, in.Before)
+	afterPairs := buildEndpointPairings(ctx, st, in.OwnerUserID, in.After)
+
+	enablingShare := !in.Before.Share && in.After.Share
+	hasChangedCross := false
+	for k, afterPair := range afterPairs {
+		if !afterPair.Cross {
+			continue
+		}
+		beforePair, hadBefore := beforePairs[k]
+		if crossPairChanged(beforePair, afterPair, hadBefore) {
+			hasChangedCross = true
+			break
+		}
+	}
+
+	needsOwner := enablingShare || (hasChangedCross && (in.PodEncrypted || in.After.Share))
+	needsConfirm := in.PodEncrypted && (enablingShare || hasChangedCross)
+
+	dec := crossEndpointPolicyDecision{
+		Allowed:             true,
+		EnablingShare:       enablingShare,
+		HasChangedCrossPair: hasChangedCross,
+		NeedsOwner:          needsOwner,
+		NeedsConfirm:        needsConfirm,
+	}
+	if needsOwner && !in.ActorIsOwner {
+		dec.Allowed = false
+		dec.StatusCode = http.StatusForbidden
+		switch {
+		case enablingShare:
+			dec.Reason = "Only the Pod owner may enable cross-endpoint parent context sharing."
+		case in.PodEncrypted:
+			dec.Reason = "Only the Pod owner may configure or change a cross-endpoint task model pairing on an encrypted Pod."
+		default:
+			dec.Reason = "Only the Pod owner may change a cross-endpoint task model while parent context sharing is enabled."
+		}
+		return dec
+	}
+	if needsConfirm && !in.ConfirmCrossEndpoint {
+		dec.Allowed = false
+		dec.StatusCode = http.StatusConflict
+		dec.Code = "cross_endpoint_confirmation_required"
+		dec.Reason = "Explicit confirmation is required before sending task context to a different model endpoint on an encrypted Pod."
+		return dec
+	}
+	return dec
+}
+
+func writeCrossEndpointPolicyError(w http.ResponseWriter, dec crossEndpointPolicyDecision) {
+	if dec.Code != "" {
+		writeJSON(w, dec.StatusCode, map[string]any{
+			"error": dec.Reason,
+			"code":  dec.Code,
+		})
+		return
+	}
+	writeError(w, dec.StatusCode, dec.Reason)
+}
+
+func (s *Server) openPinnedTasksForBot(ctx context.Context, botID string) []pinnedTaskModel {
+	if s.deps.Store == nil || strings.TrimSpace(botID) == "" {
+		return nil
+	}
+	tasks, err := s.deps.Store.ListTasksByParent(ctx, botID)
+	if err != nil || len(tasks) == 0 {
+		return nil
+	}
+	var out []pinnedTaskModel
+	for _, t := range tasks {
+		if t.TaskStatus == model.TaskStatusOpen && strings.TrimSpace(t.LLMModelID) != "" {
+			out = append(out, pinnedTaskModel{TaskID: t.ID, ModelID: strings.TrimSpace(t.LLMModelID)})
+		}
+	}
+	return out
 }
 
 func (s *Server) actingUserID(ctx context.Context) string {
