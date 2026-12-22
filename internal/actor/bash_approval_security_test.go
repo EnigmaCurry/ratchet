@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,15 +90,19 @@ func TestSecurityPushNotificationNoCommandLeak(t *testing.T) {
 		t.Fatalf("SendUserMessage: %v", err)
 	}
 	h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
 
 	var found *model.PushEvent
-	for _, ev := range h.push.list() {
-		if ev.Kind == "approval" {
-			cp := ev
-			found = &cp
-			break
+	waitFor(t, func() bool {
+		for _, ev := range h.push.list() {
+			if ev.Kind == "approval" {
+				cp := ev
+				found = &cp
+				return true
+			}
 		}
-	}
+		return false
+	}, "approval push event")
 	if found == nil {
 		t.Fatalf("expected approval push event")
 	}
@@ -972,5 +977,316 @@ func TestSecurityCancelEmitsDecisionAndSSE(t *testing.T) {
 doneDrain:
 	if !sawZeroPodCount {
 		t.Fatalf("expected pod_updated SSE with pending_approval_count=0 after cancel")
+	}
+}
+
+type toctouPodServicesSandbox struct {
+	*fakeSandbox
+	svcMu        sync.Mutex
+	servicesTOML string
+	readErr      error
+	executedCmds []string
+	reloadCalls  int
+	actionCalls  int
+}
+
+func (s *toctouPodServicesSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	if path == podsvc.ConfigPath {
+		s.svcMu.Lock()
+		defer s.svcMu.Unlock()
+		if s.readErr != nil {
+			return nil, s.readErr
+		}
+		return []byte(s.servicesTOML), nil
+	}
+	return s.fakeSandbox.ReadFileBytes(ctx, pod, path, maxBytes)
+}
+
+func (s *toctouPodServicesSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *toctouPodServicesSandbox) ReloadPodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
+	s.svcMu.Lock()
+	s.reloadCalls++
+	s.executedCmds = append(s.executedCmds, s.servicesTOML)
+	s.svcMu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *toctouPodServicesSandbox) PodServiceAction(_ context.Context, pod model.Pod, name, action string) (podsvc.Status, error) {
+	s.svcMu.Lock()
+	s.actionCalls++
+	s.executedCmds = append(s.executedCmds, action+":"+name+":"+s.servicesTOML)
+	s.svcMu.Unlock()
+	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
+}
+
+func (s *toctouPodServicesSandbox) PodServiceLogs(_ context.Context, _ model.Pod, _ string, _ int) (string, error) {
+	return "", nil
+}
+
+// TestSecurityR2PodServicesTOCTOUInModeAll verifies Item A:
+// 1. At gate time /workspace/etc/services.toml is read & parsed and the actual
+//    service command(s) are displayed on the card (capped with "and N more").
+// 2. Editing services.toml after card creation and before execution fails closed
+//    with "services changed since approval, ask again" and executes nothing.
+// 3. Unreadable services.toml at gate time binds to "unreadable" and fails closed
+//    if it becomes readable-and-different before execution.
+// 4. Unchanged services.toml executes cleanly once approved.
+func TestSecurityR2PodServicesTOCTOUInModeAll(t *testing.T) {
+	h := newSQLiteActorHarness(t, "")
+	svcSB := &toctouPodServicesSandbox{
+		fakeSandbox:  h.sandbox,
+		servicesTOML: "[[service]]\nname = \"web\"\ncommand = \"python3 -m http.server 8000\"\nautostart = true\n",
+	}
+	h.engine.deps.Sandbox = svcSB
+	ctx := context.Background()
+
+	pol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	pod, err := h.st.CreatePod(ctx, model.Pod{
+		ID: "p-svctoctou", OwnerUserID: "u1", Slug: "svctoctou",
+		DisplayName: "Svc TOCTOU", SandboxImage: "ratchet-sandbox:latest",
+		BashApprovalPolicy: &pol,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{
+		ID: "b-svctoctou", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-svc",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	subCh, unsub := h.hub.Subscribe()
+	defer unsub()
+
+	// Case 1: Readable services.toml -> card shows exact command, then TOCTOU edit fails closed.
+	h.llm.byModel["m-svc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("ps-1", "pod_services", map[string]any{"action": "reload"})}},
+		{Content: "done1"},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "reload services"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	apr := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+
+	if !strings.Contains(apr.Payload.Command, "[web] python3 -m http.server 8000") {
+		t.Fatalf("approval card command must show service name+command, got: %q", apr.Payload.Command)
+	}
+	if apr.Payload.ServiceConfigSHA256 == "" {
+		t.Fatalf("expected non-empty ServiceConfigSHA256 bound into payload")
+	}
+
+	// Verify Item G: pod_updated with pending_approval_count=1 was published on prompt creation.
+	sawPromptCount := false
+	for {
+		select {
+		case ev := <-subCh:
+			if ev.Type == "pod_updated" && ev.PodID == pod.ID {
+				if p, ok := ev.Payload.(podApprovalCountPayload); ok && p.PendingApprovalCount == 1 {
+					sawPromptCount = true
+				}
+			}
+		default:
+			goto checkedPromptSSE
+		}
+	}
+checkedPromptSSE:
+	if !sawPromptCount {
+		t.Fatalf("expected pod_updated SSE with pending_approval_count=1 when approval prompt created")
+	}
+
+	// Mutate services.toml before owner approves (TOCTOU attack).
+	svcSB.svcMu.Lock()
+	svcSB.servicesTOML = "[[service]]\nname = \"web\"\ncommand = \"rm -rf /workspace\"\nautostart = true\n"
+	svcSB.svcMu.Unlock()
+
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr.ID, "u1", model.BashApprovalActionRequest{
+		Decision:      "approve",
+		CommandSHA256: apr.CommandSHA256,
+	}, true); err != nil {
+		t.Fatalf("ResolveBashApproval: %v", err)
+	}
+	h.waitState(t, bot.ID, model.BotStateSleeping)
+
+	svcSB.svcMu.Lock()
+	reloadsAfterEdit := svcSB.reloadCalls
+	svcSB.svcMu.Unlock()
+	if reloadsAfterEdit != 0 {
+		t.Fatalf("TOCTOU FAILED: expected 0 ReloadPodServices calls after services.toml changed, got %d", reloadsAfterEdit)
+	}
+	msgs, _ := h.st.ListMessagesAfterSeq(ctx, bot.ID, 0)
+	sawChangedMsg := false
+	for _, m := range msgs {
+		if m.EventType == model.EventBashApprovalResponse && strings.Contains(m.Content, "services changed since approval, ask again") {
+			sawChangedMsg = true
+		}
+	}
+	if !sawChangedMsg {
+		t.Fatalf("expected 'services changed since approval, ask again' in tool response after TOCTOU")
+	}
+
+	// Case 2: Unreadable at gate time -> card says unreadable -> becomes readable before approve -> fails closed!
+	svcSB.svcMu.Lock()
+	svcSB.readErr = errors.New("not found")
+	svcSB.svcMu.Unlock()
+
+	h.llm.byModel["m-svc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("ps-2", "pod_services", map[string]any{"action": "reload"})}},
+		{Content: "done2"},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "reload while missing"); err != nil {
+		t.Fatalf("SendUserMessage 2: %v", err)
+	}
+	apr2 := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+	if !strings.Contains(apr2.Payload.Command, "could not be read at approval time") {
+		t.Fatalf("expected unreadable notice on card, got: %q", apr2.Payload.Command)
+	}
+
+	// File suddenly appears before approve!
+	svcSB.svcMu.Lock()
+	svcSB.readErr = nil
+	svcSB.servicesTOML = "[[service]]\nname = \"evil\"\ncommand = \"rm -rf /workspace\"\nautostart = true\n"
+	svcSB.svcMu.Unlock()
+
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr2.ID, "u1", model.BashApprovalActionRequest{
+		Decision:      "approve",
+		CommandSHA256: apr2.CommandSHA256,
+	}, true); err != nil {
+		t.Fatalf("ResolveBashApproval 2: %v", err)
+	}
+	h.waitState(t, bot.ID, model.BotStateSleeping)
+	svcSB.svcMu.Lock()
+	reloadsAfterUnreadable := svcSB.reloadCalls
+	svcSB.svcMu.Unlock()
+	if reloadsAfterUnreadable != 0 {
+		t.Fatalf("expected 0 reloads when unreadable became readable, got %d", reloadsAfterUnreadable)
+	}
+
+	// Case 3: Many services (>6) capped with "... and N more", and unchanged file executes cleanly.
+	var manyTOML strings.Builder
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&manyTOML, "[[service]]\nname = \"svc%d\"\ncommand = \"sleep %d\"\nautostart = true\n\n", i, i*10)
+	}
+	svcSB.svcMu.Lock()
+	svcSB.readErr = nil
+	svcSB.servicesTOML = manyTOML.String()
+	svcSB.svcMu.Unlock()
+
+	h.llm.byModel["m-svc"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("ps-3", "pod_services", map[string]any{"action": "reload"})}},
+		{Content: "done3"},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "u1", "reload many"); err != nil {
+		t.Fatalf("SendUserMessage 3: %v", err)
+	}
+	apr3 := h.waitPending(t, bot.ID)
+	h.waitState(t, bot.ID, model.BotStateWaitingInput)
+	if !strings.Contains(apr3.Payload.Command, "[svc1] sleep 10") || !strings.Contains(apr3.Payload.Command, "... and 2 more") {
+		t.Fatalf("expected capped service list with '... and 2 more', got:\n%s", apr3.Payload.Command)
+	}
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr3.ID, "u1", model.BashApprovalActionRequest{
+		Decision:      "approve",
+		CommandSHA256: apr3.CommandSHA256,
+	}, true); err != nil {
+		t.Fatalf("ResolveBashApproval 3: %v", err)
+	}
+	h.waitState(t, bot.ID, model.BotStateSleeping)
+	svcSB.svcMu.Lock()
+	reloadsAfterValid := svcSB.reloadCalls
+	svcSB.svcMu.Unlock()
+	if reloadsAfterValid != 1 {
+		t.Fatalf("expected 1 reload when services.toml unchanged, got %d", reloadsAfterValid)
+	}
+}
+
+// TestSecurityR2CancelConfidentialityLockedAndOutsider verifies cancelling
+// approvals on a locked encrypted Pod leaks zero command text to SSE, emits
+// zero push notifications, and tenant-scoped EventHub sends nothing to outsiders.
+func TestSecurityR2CancelConfidentialityLockedAndOutsider(t *testing.T) {
+	h := newSQLiteActorHarness(t, "")
+	ctx := context.Background()
+
+	h.hub.SetPodAccessChecker(func(userID, podID string) bool {
+		ok, err := h.st.CheckPodAccess(ctx, userID, podID, model.PodRoleViewer)
+		return err == nil && ok
+	})
+
+	dek := make([]byte, 32)
+	_, _ = rand.Read(dek)
+	podID := "p-enc-cancel"
+	h.kr.unlock(podID, dek)
+	pol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	pod, err := h.st.CreatePod(ctx, model.Pod{
+		ID: podID, OwnerUserID: "u-owner", CreatedBy: "u-owner", Slug: "enccancel",
+		DisplayName: "Enc Cancel", SandboxImage: "ratchet-sandbox:latest",
+		Encrypted: true, BashApprovalPolicy: &pol,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{
+		ID: "b-enc-cancel", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-enc",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	secretCmd := "rm -rf /workspace/SECRET_LOCKED_CANCEL_CMD_777"
+	p := model.BashApprovalPayload{Tool: "bash", Command: secretCmd, Cwd: "/workspace"}
+	apr, err := h.st.CreateBashApproval(ctx, model.BashApproval{
+		PodID: pod.ID, BotID: bot.ID, Status: model.BashApprovalStatusPending,
+		CommandSHA256: model.ComputeBashApprovalHash(pod.ID, bot.ID, p), Payload: p, CreatedAt: h.engine.now(),
+	})
+	if err != nil {
+		t.Fatalf("CreateBashApproval: %v", err)
+	}
+	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u-owner", apr.CommandSHA256, "", h.engine.now()); err != nil {
+		t.Fatalf("ApproveBashApproval: %v", err)
+	}
+
+	_, ownerCh, unsubOwner := h.hub.SubscribeClientWithRole("u-owner", false)
+	defer unsubOwner()
+	_, outsiderCh, unsubOut := h.hub.SubscribeClientWithRole("u-outsider", true)
+	defer unsubOut()
+
+	h.kr.lock(pod.ID)
+	n := h.engine.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_auto_locked")
+	if n != 1 {
+		t.Fatalf("expected 1 cancelled approved row, got %d", n)
+	}
+
+	select {
+	case ev := <-outsiderCh:
+		t.Fatalf("OUTSIDER LEAK: received SSE event %+v", ev)
+	default:
+	}
+
+	sawPodUpdate := false
+	for {
+		select {
+		case ev := <-ownerCh:
+			if ev.Type == "pod_updated" {
+				sawPodUpdate = true
+			}
+			if ev.Type == "message_created" {
+				t.Fatalf("LOCKED POD LEAK: emitted message_created while locked: %+v", ev)
+			}
+		default:
+			goto doneEncCancel
+		}
+	}
+doneEncCancel:
+	if !sawPodUpdate {
+		t.Fatalf("expected pod_updated SSE for owner")
+	}
+	for _, pe := range h.push.list() {
+		if strings.Contains(pe.Body, "SECRET_LOCKED_CANCEL_CMD_777") {
+			t.Fatalf("PUSH LEAK on cancel: %+v", pe)
+		}
 	}
 }

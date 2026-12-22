@@ -2,8 +2,13 @@ package actor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -68,16 +73,14 @@ func (e *Engine) toolPodServices(tc *toolCtx, args map[string]any) (string, erro
 			}
 		}
 		if pod.BashApprovalPolicy != nil && pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeAll {
-			cmdDesc := "pod_services " + action
-			if name != "" {
-				cmdDesc += " " + name
-			}
+			snap := e.snapshotPodServicesForApproval(tc.ctx, pod, action, name)
 			promptJSON, gated, gerr := e.checkBashApprovalGate(tc, model.BashApprovalPayload{
-				Tool:          model.BashApprovalToolPodServices,
-				Command:       cmdDesc,
-				Cwd:           "/workspace",
-				ServiceAction: action,
-				ServiceName:   name,
+				Tool:                model.BashApprovalToolPodServices,
+				Command:             snap.cardCommand,
+				Cwd:                 "/workspace",
+				ServiceAction:       action,
+				ServiceName:         name,
+				ServiceConfigSHA256: snap.digest,
 			})
 			if gerr != nil {
 				return "", gerr
@@ -183,4 +186,165 @@ func formatPodServices(st podsvc.Status) string {
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+const maxPodServicesShownOnApprovalCard = 6
+
+type podServicesApprovalSnapshot struct {
+	cardCommand string
+	digest      string
+}
+
+func sha256HexBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func formatPodServiceCommand(s podsvc.Service) string {
+	if s.Shell != "" {
+		return s.Shell
+	}
+	if len(s.Argv) == 0 {
+		return ""
+	}
+	parts := make([]string, len(s.Argv))
+	for i, a := range s.Argv {
+		if a == "" || strings.ContainsAny(a, " \t\n\"'\\") {
+			parts[i] = strconv.Quote(a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// snapshotPodServicesForApproval reads and parses /workspace/etc/services.toml
+// to produce (a) a human-readable card command listing the actual service
+// command(s) that action will start/restart/reload, and (b) a canonical SHA-256
+// digest binding the approval to that exact resolved services.toml content so
+// any post-approval edit fails closed before execution.
+func (e *Engine) snapshotPodServicesForApproval(ctx context.Context, pod model.Pod, action, name string) podServicesApprovalSnapshot {
+	header := "pod_services " + action
+	if name != "" {
+		header += " " + name
+	}
+
+	unreadableDigest := func() string {
+		b, _ := json.Marshal(struct {
+			State  string `json:"state"`
+			Action string `json:"action"`
+			Name   string `json:"name"`
+		}{State: "unreadable", Action: action, Name: name})
+		return sha256HexBytes(b)
+	}
+
+	if e.deps.Sandbox == nil {
+		return podServicesApprovalSnapshot{
+			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be read at approval time)",
+			digest:      unreadableDigest(),
+		}
+	}
+	raw, err := e.deps.Sandbox.ReadFileBytes(ctx, pod, podsvc.ConfigPath, podsvc.MaxFileBytes)
+	if err != nil {
+		return podServicesApprovalSnapshot{
+			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be read at approval time)",
+			digest:      unreadableDigest(),
+		}
+	}
+	cfg, perr := podsvc.ParseContext(ctx, raw)
+	if perr != nil {
+		return podServicesApprovalSnapshot{
+			cardCommand: header + "\n(" + podsvc.ConfigPath + " could not be parsed at approval time)",
+			digest:      unreadableDigest(),
+		}
+	}
+
+	var targets []podsvc.Service
+	missingNamed := false
+	if action == "reload" {
+		targets = append(targets, cfg.Services...)
+		sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
+	} else {
+		if svc, ok := cfg.Service(name); ok {
+			targets = append(targets, svc)
+		} else {
+			missingNamed = true
+		}
+	}
+
+	type canonEnv struct {
+		K string `json:"k"`
+		V string `json:"v"`
+	}
+	type canonSvc struct {
+		Name      string     `json:"name"`
+		Shell     string     `json:"shell,omitempty"`
+		Argv      []string   `json:"argv,omitempty"`
+		Cwd       string     `json:"cwd"`
+		Env       []canonEnv `json:"env,omitempty"`
+		Restart   string     `json:"restart"`
+		Autostart bool       `json:"autostart"`
+	}
+	canonList := make([]canonSvc, 0, len(targets))
+	for _, s := range targets {
+		envPairs := make([]canonEnv, 0, len(s.Env))
+		for _, k := range s.EnvNames() {
+			envPairs = append(envPairs, canonEnv{K: k, V: s.Env[k]})
+		}
+		canonList = append(canonList, canonSvc{
+			Name:      s.Name,
+			Shell:     s.Shell,
+			Argv:      s.Argv,
+			Cwd:       s.Cwd,
+			Env:       envPairs,
+			Restart:   s.Restart,
+			Autostart: s.Autostart,
+		})
+	}
+	digestInput, _ := json.Marshal(struct {
+		State     string     `json:"state"`
+		Action    string     `json:"action"`
+		Name      string     `json:"name"`
+		RawSHA256 string     `json:"raw_sha256"`
+		Services  []canonSvc `json:"services"`
+	}{
+		State:     "readable",
+		Action:    action,
+		Name:      name,
+		RawSHA256: sha256HexBytes(raw),
+		Services:  canonList,
+	})
+
+	var b strings.Builder
+	b.WriteString(header)
+	switch {
+	case missingNamed:
+		fmt.Fprintf(&b, "\n(service %q not found in %s)", name, podsvc.ConfigPath)
+	case len(targets) == 0:
+		fmt.Fprintf(&b, "\n(no services declared in %s)", podsvc.ConfigPath)
+	default:
+		shown := len(targets)
+		if shown > maxPodServicesShownOnApprovalCard {
+			shown = maxPodServicesShownOnApprovalCard
+		}
+		for i := 0; i < shown; i++ {
+			s := targets[i]
+			cmd := formatPodServiceCommand(s)
+			fmt.Fprintf(&b, "\n  [%s] %s", s.Name, cmd)
+			if s.Cwd != "" && s.Cwd != "/workspace" {
+				fmt.Fprintf(&b, " (cwd: %s)", s.Cwd)
+			}
+			if action == "reload" && !s.Autostart {
+				b.WriteString(" (autostart off)")
+			}
+		}
+		if len(targets) > shown {
+			fmt.Fprintf(&b, "\n  ... and %d more", len(targets)-shown)
+		}
+	}
+
+	return podServicesApprovalSnapshot{
+		cardCommand: b.String(),
+		digest:      sha256HexBytes(digestInput),
+	}
 }

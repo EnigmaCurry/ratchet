@@ -382,6 +382,8 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		return "", false, err
 	}
 
+	e.publishPodApprovalCountUpdate(tc.ctx, pod.ID)
+
 	prompt := apr.ToPrompt()
 	tc.approvalOut = &prompt
 	b, _ := json.Marshal(prompt)
@@ -789,6 +791,13 @@ func (e *Engine) executeApprovedPodServices(turnCtx context.Context, pod model.P
 	mgr, ok := e.deps.Sandbox.(actorPodServices)
 	if !ok {
 		return "", errors.New("pod services are not supported by this sandbox")
+	}
+	// Re-read and verify /workspace/etc/services.toml immediately before
+	// execution so any TOCTOU modification (or unreadability turning readable)
+	// between approval card creation and execution fails closed.
+	curSnap := e.snapshotPodServicesForApproval(turnCtx, pod, p.ServiceAction, p.ServiceName)
+	if p.ServiceConfigSHA256 == "" || curSnap.digest != p.ServiceConfigSHA256 {
+		return "", errors.New("services changed since approval, ask again")
 	}
 	var (
 		st  podsvc.Status
