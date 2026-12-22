@@ -10329,26 +10329,28 @@ function repairInlineSelectionBoundaries(rawDoc, rawStart, rawEnd, repairStart =
     }
   }
 
-  let preDelims = "";
-  let postDelims = "";
+  const startFixes = [];
+  const endFixes = [];
   for (const sp of spans) {
     if (repairStart) {
       if (sp.openStart < rawStart && rawStart < sp.openEnd && rawEnd >= sp.closeEnd) {
-        preDelims = rawDoc.slice(sp.openStart, rawStart) + preDelims;
+        startFixes.push({ pos: sp.openStart, text: rawDoc.slice(sp.openStart, rawStart) });
       } else if (sp.openEnd <= rawStart && rawStart < sp.closeStart && rawEnd >= sp.closeEnd) {
-        preDelims = sp.delim + preDelims;
+        startFixes.push({ pos: sp.openStart, text: sp.delim });
       }
     }
     if (repairEnd) {
       if (sp.closeStart < rawEnd && rawEnd < sp.closeEnd && rawStart <= sp.openStart) {
-        postDelims += rawDoc.slice(rawEnd, sp.closeEnd);
-      } else if (sp.openStart <= rawStart && sp.openEnd < rawEnd && rawEnd <= sp.closeStart) {
-        postDelims += sp.delim;
+        endFixes.push({ pos: sp.closeEnd, text: rawDoc.slice(rawEnd, sp.closeEnd) });
+      } else if (rawStart <= sp.openStart && sp.openEnd < rawEnd && rawEnd <= sp.closeStart) {
+        endFixes.push({ pos: sp.closeEnd, text: sp.delim });
       }
     }
   }
+  startFixes.sort((a, b) => a.pos - b.pos);
+  endFixes.sort((a, b) => a.pos - b.pos);
 
-  return preDelims + snippet + postDelims;
+  return startFixes.map((f) => f.text).join("") + snippet + endFixes.map((f) => f.text).join("");
 }
 
 function renderHTMLToNormalizedText(html) {
@@ -10473,41 +10475,6 @@ function findClosestSubstringMatch(haystack, needle, nearOffset, matchEndPos = f
     from = idx + 1;
   }
   return bestIdx >= 0 ? { idx: bestIdx, len: needle.length } : null;
-}
-
-function findNearestBlockSpan(scopeEl, map, expectedStart, expectedEnd) {
-  const cm = map && map.charMap;
-  if (!cm || !cm.length) return null;
-  const targetIdx = Math.max(0, Math.min(expectedStart, cm.length - 1));
-  const b = boundaryAtNormStart(map, targetIdx);
-  if (b && b.node && scopeEl) {
-    let cur = b.node.nodeType === 1 ? b.node : b.node.parentNode;
-    let blockEl = null;
-    while (cur && cur !== scopeEl) {
-      if (cur.nodeType === 1 && SELECTION_BLOCK_TAGS.has(cur.tagName)) {
-        blockEl = cur;
-        break;
-      }
-      cur = cur.parentNode;
-    }
-    if (blockEl) {
-      let bStart = -1;
-      let bEnd = -1;
-      for (let i = 0; i < cm.length; i++) {
-        if (cm[i].synthetic) continue;
-        if (nodeInsideContainer(cm[i].node, blockEl)) {
-          if (bStart < 0) bStart = i;
-          bEnd = i + 1;
-        }
-      }
-      if (bStart >= 0 && bEnd > bStart) {
-        return { idx: bStart, len: bEnd - bStart };
-      }
-    }
-  }
-  const s = Math.max(0, Math.min(expectedStart, map.norm.length - 1));
-  const e = Math.max(s + 1, Math.min(expectedEnd, map.norm.length));
-  return e > s ? { idx: s, len: e - s } : null;
 }
 
 function boundaryAtNormStart(map, normIdx) {
@@ -10710,9 +10677,6 @@ function restoreSelectionSnapshot(newRootEl, snap) {
             }
             if (newInside) break;
           }
-          if (!newInside) {
-            newInside = boundaryAtNormEnd(map, Math.max(1, expectedPos));
-          }
         }
       } else {
         if (!crossCandidates.length) {
@@ -10732,12 +10696,12 @@ function restoreSelectionSnapshot(newRootEl, snap) {
             }
             if (newInside) break;
           }
-          if (!newInside) {
-            newInside = boundaryAtNormStart(map, Math.min(map.norm.length - 1, expectedPos));
-          }
         }
       }
-      if (!newInside) return false;
+      if (!newInside) {
+        if (typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+        return false;
+      }
       const outside = { node: outNode, offset: snap.outsideOffset };
       const anchor = snap.anchorInside ? newInside : outside;
       const focus = snap.anchorInside ? outside : newInside;
@@ -10779,8 +10743,10 @@ function restoreSelectionSnapshot(newRootEl, snap) {
       if (c && !candidates.includes(c)) candidates.push(c);
     };
     if (snap.inRawMarkdown) {
-      pushCand(renderedPrimary);
-      pushCand(exactNorm);
+      if (renderedPrimary) {
+        pushCand(renderedPrimary);
+        pushCand(exactNorm);
+      }
     } else {
       pushCand(exactNorm);
       pushCand(renderedPrimary);
@@ -10818,7 +10784,9 @@ function restoreSelectionSnapshot(newRootEl, snap) {
 
     // Tier 3: anchor-pair fallback on the best rendered needle (e.g. selection crossing a diagram/visual block).
     if (matchStart < 0) {
-      const anchorBase = renderedRepaired || renderedPrimary || exactNorm;
+      const anchorBase = snap.inRawMarkdown
+        ? renderedRepaired || renderedPrimary
+        : renderedRepaired || renderedPrimary || exactNorm;
       if (anchorBase && anchorBase.length >= 8) {
         const half = Math.floor(anchorBase.length / 2);
         const tryLengths = [Math.min(32, half), Math.min(18, half), Math.min(10, half)].filter((n) => n >= 4);
@@ -10844,16 +10812,11 @@ function restoreSelectionSnapshot(newRootEl, snap) {
       }
     }
 
-    // Tier 4: nearest whole block / offset-ratio fallback (better than collapsing).
+    // Never fabricate a selection on unrelated text when Tiers 1-3 find no real match.
     if (matchStart < 0 || matchEnd <= matchStart) {
-      const blockSpan = findNearestBlockSpan(scopeEl, map, expectedStart, expectedEnd);
-      if (blockSpan) {
-        matchStart = blockSpan.idx;
-        matchEnd = blockSpan.idx + blockSpan.len;
-      }
+      if (typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+      return false;
     }
-
-    if (matchStart < 0 || matchEnd <= matchStart) return false;
     const startB = boundaryAtNormStart(map, matchStart);
     const endB = boundaryAtNormEnd(map, matchEnd);
     if (!startB || !endB) return false;

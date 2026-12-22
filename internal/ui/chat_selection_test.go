@@ -1419,19 +1419,36 @@ verifyFinalizeCase(
   "Docs now."
 );
 
-// Extra 10: strikethrough (full + partial delimiter)
-verifyFinalizeCase(
-  "strikethrough-full",
-  "Use ~~old_api~~ new_api here.",
-  "~~old_api~~ new_api",
-  "old_api new_api"
-);
-verifyFinalizeCase(
-  "strikethrough-partial",
-  "Use ~~old_api~~ new_api here.",
-  "old_api~~ new_api",
-  "old_api new_api"
-);
+// Extra 10: inline delimiter boundary combinations (**, *, ~~, backtick code):
+// starts-before/ends-inside, starts-inside/ends-after, both-inside, and spanning two spans.
+{
+  const boldMd = "See **bold text** here with more trailing words.";
+  verifyFinalizeCase("bold-before-to-inside", boldMd, "See **bold", "See bold");
+  verifyFinalizeCase("bold-inside-to-after", boldMd, "text** here", "text here");
+  verifyFinalizeCase("bold-both-inside", boldMd, "old te", "old te");
+
+  const italicMd = "See *italic words* here with trailing text.";
+  verifyFinalizeCase("italic-before-to-inside", italicMd, "See *ital", "See ital");
+  verifyFinalizeCase("italic-inside-to-after", italicMd, "words* here", "words here");
+  verifyFinalizeCase("italic-both-inside", italicMd, "talic wo", "talic wo");
+
+  const strikeMd = "Use ~~old_api deprecated~~ new_api here.";
+  verifyFinalizeCase("strike-full", strikeMd, "~~old_api deprecated~~ new_api", "old_api deprecated new_api");
+  verifyFinalizeCase("strike-before-to-inside", strikeMd, "Use ~~old_api", "Use old_api");
+  verifyFinalizeCase("strike-inside-to-after", strikeMd, "deprecated~~ new_api", "deprecated new_api");
+  verifyFinalizeCase("strike-both-inside", strikeMd, "api dep", "api dep");
+
+  const codeMd = "Call \x60inline_fn_name()\x60 right now.";
+  verifyFinalizeCase("code-before-to-inside", codeMd, "Call \x60inline_fn", "Call inline_fn");
+  verifyFinalizeCase("code-inside-to-after", codeMd, "name()\x60 right", "name() right");
+  verifyFinalizeCase("code-both-inside", codeMd, "line_fn_n", "line_fn_n");
+
+  const twoSpansMd = "This is ~~old deprecated~~ and **new active** text.";
+  verifyFinalizeCase("two-inline-spans-strike-to-bold", twoSpansMd, "deprecated~~ and **new", "deprecated and new");
+
+  const codeToItalicMd = "Compare \x60first_fn()\x60 with *second option* today.";
+  verifyFinalizeCase("two-inline-spans-code-to-italic", codeToItalicMd, "fn()\x60 with *second", "fn() with second");
+}
 
 // Extra 11: literal asterisks and underscores that are NOT markup
 verifyFinalizeCase(
@@ -1478,15 +1495,59 @@ verifyFinalizeCase(
   { occurrence: 1 }
 );
 
-// Extra 14: syntax-only fence line selection falls back to nearest whole block instead of collapsing
-verifyFinalizeCase(
-  "syntax-only-fence-line-block-fallback",
-  "Intro.\n\n" + FENCE + "js\nconst val = 42;\n" + FENCE + "\n\nOutro.",
-  FENCE + "js",
-  (got) => {
-    assert.ok(got.length > 0, "nearest-block fallback must not collapse selection");
-  }
+// Extra 14: unmatched / syntax-only selections MUST collapse cleanly (never select unrelated text!)
+function verifyCollapsesOnFinalize(name, streamMd, finalMd, rawNeedle) {
+  rootDoc.childNodes.length = 0;
+  const streamEl = streamMessageEl(streamMd);
+  rootDoc.appendChild(streamEl);
+  selectSubstringIn(streamEl.querySelector(".msg-content"), rawNeedle, 0);
+  const snap = sandbox.captureSelectionSnapshot(streamEl);
+  assert.ok(snap, name + ": captureSelectionSnapshot returned null");
+  const finalEl = finalizeMessageEl(finalMd);
+  rootDoc.replaceChild(finalEl, streamEl);
+  const ok = sandbox.restoreSelectionSnapshot(finalEl, snap);
+  assert.equal(ok, false, name + ": restoreSelectionSnapshot must return false when unmatched");
+  assert.equal(selection.isCollapsed, true, name + ": selection must collapse instead of selecting unrelated text");
+}
+verifyCollapsesOnFinalize(
+  "server-replaced-text-collapses",
+  "Original streamed paragraph alpha beta gamma.\n\nSecond streamed paragraph.",
+  "Completely unrelated server replacement text that shares zero words.",
+  "alpha beta gamma."
 );
+verifyCollapsesOnFinalize(
+  "opening-code-fence-only-collapses",
+  "Intro paragraph.\n\n" + FENCE + "js\nconst a = 1;\n" + FENCE + "\n\nOutro paragraph.",
+  "Intro paragraph.\n\n" + FENCE + "js\nconst a = 1;\n" + FENCE + "\n\nOutro paragraph.",
+  FENCE + "js"
+);
+verifyCollapsesOnFinalize(
+  "link-url-only-collapses",
+  "Visit [Docs](https://example.com/secret-path) today.\n\nSecond unrelated paragraph.",
+  "Visit [Docs](https://example.com/secret-path) today.\n\nSecond unrelated paragraph.",
+  "https://example.com/secret-path"
+);
+{
+  // Cross-message selection where finalized message is completely replaced must collapse cleanly.
+  rootDoc.childNodes.length = 0;
+  const prevMsg = finalizeMessageEl("Earlier message anchor text.");
+  const streamEl = streamMessageEl("Original streamed tail alpha beta.");
+  rootDoc.appendChild(prevMsg);
+  rootDoc.appendChild(streamEl);
+  const outText = prevMsg.querySelector("p").firstChild;
+  const inPara = streamEl.querySelector("p.stream-para").firstChild;
+  const r = documentMock.createRange();
+  r.setStart(outText, 8);
+  r.setEnd(inPara, inPara.data.length);
+  selection.removeAllRanges();
+  selection.addRange(r);
+  const snap = sandbox.captureSelectionSnapshot(streamEl);
+  assert.equal(snap.mode, "cross");
+  const finalEl = finalizeMessageEl("Totally different finalized replacement with zero overlap.");
+  rootDoc.replaceChild(finalEl, streamEl);
+  assert.equal(sandbox.restoreSelectionSnapshot(finalEl, snap), false, "unmatched cross-message must return false");
+  assert.equal(selection.isCollapsed, true, "unmatched cross-message must collapse rather than selecting unrelated text");
+}
 
 // Extra 15: cross-message selection starting in earlier msg and ending in markdown list + inline_fn()
 {
