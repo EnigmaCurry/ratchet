@@ -208,7 +208,6 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "git --exec-path*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--checkpoint-action*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "tar *--to-command*"));
-  assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "ssh *-o*ProxyCommand*"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rsync -e *"));
   assert.ok(STARTER_BASH_APPROVAL_RULES.some((r) => r.pattern === "rsync * -e *"));
 });

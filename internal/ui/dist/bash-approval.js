@@ -45,8 +45,6 @@ export const STARTER_BASH_APPROVAL_RULES = Object.freeze([
   { action: "ask", pattern: "git --exec-path*", comment: "Ask before git --exec-path override" },
   { action: "ask", pattern: "tar *--checkpoint-action*", comment: "Ask before tar --checkpoint-action" },
   { action: "ask", pattern: "tar *--to-command*", comment: "Ask before tar --to-command" },
-  { action: "ask", pattern: "ssh *-o*ProxyCommand*", comment: "Ask before ssh ProxyCommand" },
-  { action: "ask", pattern: "ssh *ProxyCommand=*", comment: "Ask before ssh ProxyCommand" },
   { action: "ask", pattern: "rsync -e *", comment: "Ask before rsync custom remote shell (-e)" },
   { action: "ask", pattern: "rsync * -e *", comment: "Ask before rsync custom remote shell (bundled/split -e)" },
   { action: "ask", pattern: "rsync *--rsh*", comment: "Ask before rsync custom remote shell (--rsh)" },

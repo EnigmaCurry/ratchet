@@ -52,8 +52,6 @@ func StarterPresetRules() []model.BashApprovalRule {
 		{Action: model.BashApprovalActionAsk, Pattern: "git --exec-path*", Comment: "Ask before git --exec-path override"},
 		{Action: model.BashApprovalActionAsk, Pattern: "tar *--checkpoint-action*", Comment: "Ask before tar --checkpoint-action"},
 		{Action: model.BashApprovalActionAsk, Pattern: "tar *--to-command*", Comment: "Ask before tar --to-command"},
-		{Action: model.BashApprovalActionAsk, Pattern: "ssh *-o*ProxyCommand*", Comment: "Ask before ssh ProxyCommand"},
-		{Action: model.BashApprovalActionAsk, Pattern: "ssh *ProxyCommand=*", Comment: "Ask before ssh ProxyCommand"},
 		{Action: model.BashApprovalActionAsk, Pattern: "rsync -e *", Comment: "Ask before rsync custom remote shell (-e)"},
 		{Action: model.BashApprovalActionAsk, Pattern: "rsync * -e *", Comment: "Ask before rsync custom remote shell (bundled/split -e)"},
 		{Action: model.BashApprovalActionAsk, Pattern: "rsync *--rsh*", Comment: "Ask before rsync custom remote shell (--rsh)"},

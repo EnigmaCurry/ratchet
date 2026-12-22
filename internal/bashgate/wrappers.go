@@ -211,7 +211,7 @@ var cliGlobalFlagTables = map[string]cliGlobalFlagSpec{
 			"--no-advice": true, "--no-lazy-fetch": true,
 		},
 		withArg: map[string]bool{
-			"-C": true, "--namespace": true, "--super-prefix": true, "--attr-source": true,
+			"-C": true, "--namespace": true, "--super-prefix": true,
 		},
 		shortAttach: map[string]bool{
 			"-C": true,
@@ -226,10 +226,10 @@ var cliGlobalFlagTables = map[string]cliGlobalFlagSpec{
 		},
 		withArg: map[string]bool{
 			"-n": true, "--namespace": true, "--context": true,
-			"--kubeconfig": true, "--cluster": true, "--user": true,
+			"--cluster": true, "--user": true,
 			"-s": true, "--server": true, "--token": true,
 			"--as": true, "--as-group": true, "--request-timeout": true,
-			"--cache-dir": true, "-v": true, "--v": true,
+			"-v": true, "--v": true,
 		},
 		shortAttach: map[string]bool{
 			"-n": true, "-v": true,
@@ -245,7 +245,7 @@ var cliGlobalFlagTables = map[string]cliGlobalFlagSpec{
 			"-v": true, "--verbose": true, "--trace": true,
 		},
 		withArg: map[string]bool{
-			"-c": true, "--config": true, "--context": true,
+			"--context": true,
 			"-t": true, "--access-token": true, "-o": true, "--output": true,
 			"--api-url": true,
 		},
@@ -873,7 +873,7 @@ type optionAllowSpec struct {
 	longReqArg     map[string]bool // exact full long options requiring an argument (next word or "=value")
 	longOptArg     map[string]bool // exact full long options taking optional "=value" ONLY (never next word)
 	legacyFirst    bool            // tar: allow argv[1] without leading '-' if all letters in shortNoArg/shortReqArg
-	stopAtPos      bool            // ssh: stop scanning options at first non-option destination host
+	stopAfterPos   int             // 0 = scan all words before '--'; 2 = ssh: scan past destination (pos 1) until remote command (pos 2)
 	allowCountDash bool            // git log: allow standalone -<digits> count shorthand (e.g. -10, -100)
 }
 
@@ -986,12 +986,25 @@ func rejectUnsafeOptionValue(prog string, w parsedWord) string {
 //   - Only longReqArg/shortReqArg consume the next word; longNoArg/longOptArg/
 //     shortNoArg/shortOptArg NEVER skip the next token.
 func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) string {
+	posCount := 0
 	for i := 0; i < len(args); i++ {
 		w := args[i]
 		if !w.dynamic && !w.hasUnquotedGlob && w.text == "--" {
 			break
 		}
 		if w.dynamic || w.hasUnquotedGlob {
+			// For programs with positional option termination (ssh: destination + remote
+			// command), every word before the remote command must be static (no expansion,
+			// glob, or brace).
+			if spec.stopAfterPos > 0 {
+				if w.hasBrace {
+					return fmt.Sprintf("%s uses brace expansion before the remote command", prog)
+				}
+				if w.hasUnquotedGlob {
+					return fmt.Sprintf("%s uses a wildcard before the remote command", prog)
+				}
+				return fmt.Sprintf("%s uses a variable or substitution before the remote command", prog)
+			}
 			if isSafeSingleWordValue(w) {
 				// 1. `--exact-arg-opt=<single-word-value>`
 				if eq := strings.IndexByte(w.text, '='); eq > 2 && hasStaticPrefixBeforeEq(w, eq) {
@@ -1007,14 +1020,11 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				}
 				// 3. Free operand with static non-'-' prefix (e.g. "HEAD~$N", "https://$HOST/api").
 				if !(spec.legacyFirst && i == 0) && hasSafeStaticNonDashPrefix(w) {
-					if spec.stopAtPos {
-						break
-					}
 					continue
 				}
 			}
 			// 4. Plain operand glob (e.g. `git add *.go`, `tar -czf a.tgz src/*`).
-			if !(spec.legacyFirst && i == 0) && !spec.stopAtPos && isPlainOperandGlob(w) {
+			if !(spec.legacyFirst && i == 0) && isPlainOperandGlob(w) {
 				continue
 			}
 			if w.hasBrace {
@@ -1059,8 +1069,11 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 		}
 
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			if spec.stopAtPos {
-				break
+			if spec.stopAfterPos > 0 {
+				posCount++
+				if posCount >= spec.stopAfterPos {
+					break
+				}
 			}
 			continue
 		}
@@ -1114,6 +1127,9 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 					return fmt.Sprintf("%s option -%c is missing its argument", prog, r)
 				}
 				i++
+				if spec.stopAfterPos > 0 && (args[i].dynamic || args[i].hasUnquotedGlob) {
+					return fmt.Sprintf("%s uses a variable, wildcard, or brace before the remote command", prog)
+				}
 				if !isSafeSingleWordValue(args[i]) {
 					return rejectUnsafeOptionValue(prog, args[i])
 				}
@@ -1170,10 +1186,12 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 		),
 	},
 	"ssh": {
-		shortNoArg:  "46CNnqtTvV",
-		shortReqArg: "ilp",
-		longNoArg:   wordSet("--version", "--help"),
-		stopAtPos:   true,
+		// OpenSSH parses options after destination (pos 1) until '--' or the remote
+		// command (pos 2); every word before pos 2 must be static.
+		shortNoArg:   "46CNnqtTvV",
+		shortReqArg:  "ilp",
+		longNoArg:    wordSet("--version", "--help"),
+		stopAfterPos: 2,
 	},
 	"scp": {
 		shortNoArg:  "46BCpqrv",

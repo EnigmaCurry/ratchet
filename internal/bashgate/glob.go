@@ -504,7 +504,16 @@ func GlobIntersectsTemplateForAsk(pattern string, tmpl []TmplAtom) bool {
 	}
 	for _, cand := range candidates {
 		for _, fullOpt := range ruleOpts {
-			expandedWithVal, expandedBare, changed := expandTemplateLongOpt(cand, fullOpt)
+			expandedWithVal, expandedBare, changed := expandTemplateLongOpts(cand, []string{fullOpt})
+			if changed {
+				if GlobIntersectsTemplate(pattern, expandedWithVal) || GlobIntersectsTemplate(pattern, expandedBare) {
+					return true
+				}
+			}
+		}
+		// Combined pass when a rule names multiple distinct long options, matching MatchGlobForAsk.
+		if len(ruleOpts) > 1 {
+			expandedWithVal, expandedBare, changed := expandTemplateLongOpts(cand, ruleOpts)
 			if changed {
 				if GlobIntersectsTemplate(pattern, expandedWithVal) || GlobIntersectsTemplate(pattern, expandedBare) {
 					return true
@@ -515,11 +524,7 @@ func GlobIntersectsTemplateForAsk(pattern string, tmpl []TmplAtom) bool {
 	return false
 }
 
-func expandTemplateLongOpt(tmpl []TmplAtom, fullOpt string) (withVal, bare []TmplAtom, changed bool) {
-	fullAtoms := make([]TmplAtom, 0, len(fullOpt))
-	for _, r := range fullOpt {
-		fullAtoms = append(fullAtoms, TmplAtom{Kind: TmplLit, Ch: r})
-	}
+func expandTemplateLongOpts(tmpl []TmplAtom, ruleOpts []string) (withVal, bare []TmplAtom, changed bool) {
 	n := len(tmpl)
 	i := 0
 	for i < n {
@@ -541,22 +546,34 @@ func expandTemplateLongOpt(tmpl []TmplAtom, fullOpt string) (withVal, bare []Tmp
 			cmdOpt := b.String()
 			atEnd := j == n || tmpl[j].Kind == TmplOptSpace || (tmpl[j].Kind == TmplLit && (tmpl[j].Ch == ' ' || tmpl[j].Ch == '='))
 			hasEq := j < n && tmpl[j].Kind == TmplLit && tmpl[j].Ch == '='
-			if atEnd && longOptAbbrevMatches(cmdOpt, fullOpt) && (cmdOpt != fullOpt || hasEq) {
-				changed = true
-				withVal = append(withVal, fullAtoms...)
-				bare = append(bare, fullAtoms...)
-				if hasEq {
-					// Consume `=value` up to next space/optspace for bare form.
-					k := j
-					for k < n && tmpl[k].Kind != TmplOptSpace && !(tmpl[k].Kind == TmplLit && tmpl[k].Ch == ' ') {
-						withVal = append(withVal, tmpl[k])
-						k++
+			if atEnd {
+				matchedFull := ""
+				for _, fullOpt := range ruleOpts {
+					if longOptAbbrevMatches(cmdOpt, fullOpt) && (cmdOpt != fullOpt || hasEq) {
+						matchedFull = fullOpt
+						break
 					}
-					i = k
+				}
+				if matchedFull != "" {
+					changed = true
+					for _, r := range matchedFull {
+						a := TmplAtom{Kind: TmplLit, Ch: r}
+						withVal = append(withVal, a)
+						bare = append(bare, a)
+					}
+					if hasEq {
+						// Consume `=value` up to next space/optspace for bare form.
+						k := j
+						for k < n && tmpl[k].Kind != TmplOptSpace && !(tmpl[k].Kind == TmplLit && tmpl[k].Ch == ' ') {
+							withVal = append(withVal, tmpl[k])
+							k++
+						}
+						i = k
+						continue
+					}
+					i = j
 					continue
 				}
-				i = j
-				continue
 			}
 		}
 		withVal = append(withVal, tmpl[i])

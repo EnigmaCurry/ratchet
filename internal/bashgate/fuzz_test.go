@@ -586,3 +586,144 @@ func FuzzR6SecurityInvariants(f *testing.F) {
 		}
 	})
 }
+
+// FuzzR6AskAllowAndOptionTables adopts the Round-6 ASK/ALLOW isolation and
+// wildcard soundness fuzzer from 7855ce17/gates161_r6_fuzz_test.go.
+func FuzzR6AskAllowAndOptionTables(f *testing.F) {
+	seeds := []struct {
+		pat, prog, arg1, arg2, val string
+	}{
+		{"rm *--force*", "rm", "--fo", "/workspace", "x"},
+		{"rm * -r *", "rm", "-fr", "/workspace", "-r"},
+		{"rm -rf /tmp/?*", "rm", "-rf", "/tmp/foo", "/etc"},
+		{"git push *--force*", "git", "push", "--for", "main"},
+		{"git push * -f *", "git", "push", "-uf", "origin"},
+		{"git push * :*", "git", "push", "origin", ":main"},
+		{"git push * +*", "git", "push", "origin", "+main"},
+		{"rsync -e *", "rsync", "-e", "sh", "src"},
+		{"ssh 127.0.0.1 *", "ssh", "127.0.0.1", "-o", "proxycommand=id"},
+		{"tar *--checkpoint-action*", "tar", "--check=1", "-cf", "/dev/null"},
+		{"curl *", "curl", "-sS", "https://example.com", "--config"},
+		{"wget *", "wget", "-q", "https://example.com", "--exe=x"},
+		{"kubectl delete*", "kubectl", "--namespace=prod", "delete", "pod"},
+		{"prog --alpha * --beta *", "prog", "--a", "--b", "val"},
+		{"deploy prod", "deploy", `"$@"`, "prod", ""},
+	}
+	for _, s := range seeds {
+		f.Add(s.pat, s.prog, s.arg1, s.arg2, s.val)
+	}
+
+	eng := NewRuleEngine()
+	starterPol := model.PodBashApprovalPolicy{
+		Mode:  model.BashApprovalModeRules,
+		Rules: StarterPresetRules(),
+	}
+
+	f.Fuzz(func(t *testing.T, pat, prog, arg1, arg2, val string) {
+		if len(pat) > 128 || len(prog) > 32 || len(arg1) > 64 || len(arg2) > 64 || len(val) > 64 {
+			return
+		}
+		text := strings.TrimSpace(prog + " " + arg1 + " " + arg2)
+		if MatchGlob(pat, text) && !MatchGlobForAsk(pat, text) {
+			t.Fatalf("MatchGlob(%q, %q)=true but MatchGlobForAsk=false", pat, text)
+		}
+
+		if isSimpleIdentOrCmd(prog) && isSafeQuotedVal(arg1) && isSafeQuotedVal(val) {
+			dynScript := prog + ` ` + arg1 + ` "$X"`
+			concScript := prog + ` ` + arg1 + ` "` + val + `"`
+			pDyn := ParseCommand(dynScript)
+			pConc := ParseCommand(concScript)
+			if !pDyn.Opaque && !pConc.Opaque && len(pDyn.Commands) == 1 && len(pConc.Commands) == 1 {
+				cDyn := pDyn.Commands[0]
+				cConc := pConc.Commands[0]
+				if cDyn.HasDynamicArgs && !cConc.HasDynamicArgs {
+					if MatchGlobForAsk(pat, cConc.Raw) {
+						matched := false
+						for _, tmpl := range cDyn.Templates {
+							if GlobIntersectsTemplateForAsk(pat, tmpl) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							t.Fatalf("WILDCARD SOUNDNESS VIOLATION (Ask): pat=%q dyn=%q conc=%q val=%q",
+								pat, dynScript, concScript, val)
+						}
+					}
+					allowPol := model.PodBashApprovalPolicy{
+						Mode:  model.BashApprovalModeRules,
+						Rules: []model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: "*"}},
+					}
+					dec, err := eng.Evaluate(context.Background(), EvalRequest{
+						Policy:       allowPol,
+						Command:      dynScript,
+						HumanStarted: false,
+					})
+					if err != nil {
+						t.Fatalf("Evaluate error: %v", err)
+					}
+					if dec.Action != ActionAsk {
+						t.Fatalf("ALLOW MATCHED DYNAMIC CMD: dyn=%q action=%s reason=%q", dynScript, dec.Action, dec.Reason)
+					}
+				}
+			}
+		}
+
+		emptyPol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
+		if strings.TrimSpace(text) != "" {
+			decNH, err := eng.Evaluate(context.Background(), EvalRequest{
+				Policy:       emptyPol,
+				Command:      text,
+				HumanStarted: false,
+			})
+			if err != nil {
+				t.Fatalf("Evaluate error: %v", err)
+			}
+			if decNH.Action != ActionAsk {
+				t.Fatalf("NON-HUMAN UNMATCHED ALLOWED: cmd=%q action=%s reason=%q", text, decNH.Action, decNH.Reason)
+			}
+		}
+
+		allPol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+		decAll, err := eng.Evaluate(context.Background(), EvalRequest{
+			Policy:       allPol,
+			Command:      text,
+			HumanStarted: true,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate mode=all error: %v", err)
+		}
+		if decAll.Action != ActionAsk {
+			t.Fatalf("MODE ALL ALLOWED: cmd=%q action=%s", text, decAll.Action)
+		}
+
+		_, _ = eng.Evaluate(context.Background(), EvalRequest{
+			Policy:       starterPol,
+			Command:      text,
+			HumanStarted: true,
+		})
+	})
+}
+
+func isSimpleIdentOrCmd(s string) bool {
+	if s == "" || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return s[0] != '-'
+}
+
+func isSafeQuotedVal(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f || c == '"' || c == '\\' || c == '$' || c == '`' || c == '\'' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' || c == ' ' || c == '\t' || c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '#' || c == '~' || c == '!' {
+			return false
+		}
+	}
+	return true
+}

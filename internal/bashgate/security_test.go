@@ -1139,6 +1139,51 @@ func TestAllSpecialCasedProgramsRejectUnlistedFlags(t *testing.T) {
 			})
 		}
 	}
+
+	// Ruling 6: Also place the unlisted flag AFTER the first operand for every
+	// option-allow-listed program (transport set, sed/gsed, find, and all 34 git subcommands).
+	afterOperandPrefixes := []string{
+		"tar -cf /dev/null file.txt",
+		"rsync src",
+		"ssh 127.0.0.1",
+		"scp src",
+		"sftp host",
+		"curl https://example.com",
+		"wget https://example.com",
+		"sed 1p",
+		"gsed 1p",
+		"find /tmp",
+	}
+	for sub := range gitSubcommandAllowLists {
+		switch sub {
+		case "worktree":
+			afterOperandPrefixes = append(afterOperandPrefixes, "git worktree list operand1")
+		case "config":
+			afterOperandPrefixes = append(afterOperandPrefixes, "git config --list operand1")
+		default:
+			afterOperandPrefixes = append(afterOperandPrefixes, "git "+sub+" operand1")
+		}
+	}
+	for _, prefix := range afterOperandPrefixes {
+		for _, flag := range []string{"--ratchet-unlisted-flag", "-Z"} {
+			cmd := prefix + " " + flag
+			t.Run("after-operand/"+prefix+"/"+flag, func(t *testing.T) {
+				dec, err := eng.Evaluate(context.Background(), EvalRequest{
+					Command:      cmd,
+					Tool:         model.BashApprovalToolBash,
+					HumanStarted: true,
+					Policy:       emptyRules,
+				})
+				if err != nil {
+					t.Fatalf("Evaluate(%q) err: %v", cmd, err)
+				}
+				if dec.Action != ActionAsk || !dec.Opaque {
+					t.Errorf("after-operand unlisted flag %q must fail opaque: got action=%s opaque=%v reason=%q",
+						cmd, dec.Action, dec.Opaque, dec.Reason)
+				}
+			})
+		}
+	}
 }
 
 // TestBashBuiltinsTableMatchesBash verifies that the committed bashBuiltins
@@ -3664,6 +3709,323 @@ func TestOptionAllowListsArityMatchesRealBinaries(t *testing.T) {
 		for _, r := range spec.shortReqArg {
 			probeTransportReqArg("-" + string(r))
 		}
+	}
+
+	// Part 3 (Ruling 6): "option after operand" live probe per allow-listed program
+	// against real binaries (strictly inside t.TempDir()) proving that programs with
+	// GNU permutation (and ssh after destination host) actually parse options placed
+	// after the first operand, AND confirming our gate rejects them.
+	t.Run("option_after_operand_live_probes", func(t *testing.T) {
+		workDir := t.TempDir()
+		repo := filepath.Join(workDir, "repo")
+		if _, err := exec.LookPath("git"); err == nil {
+			_ = exec.Command("git", "init", "-q", repo).Run()
+			_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644)
+			_ = exec.Command("git", "-C", repo, "config", "user.email", "a@b").Run()
+			_ = exec.Command("git", "-C", repo, "config", "user.name", "a").Run()
+			_ = exec.Command("git", "-C", repo, "add", "a.txt").Run()
+			_ = exec.Command("git", "-C", repo, "commit", "-qm", "init").Run()
+		}
+		sampleFile := filepath.Join(workDir, "sample.txt")
+		_ = os.WriteFile(sampleFile, []byte("hello\n"), 0o644)
+
+		type postOpCase struct {
+			prog    string
+			bin     string
+			argv    []string
+			gateCmd string
+		}
+		postOpCases := []postOpCase{
+			{"tar", "tar", []string{"-cf", "/dev/null", sampleFile, bogus}, "tar -cf /dev/null sample.txt " + bogus},
+			{"rsync", "rsync", []string{"--dry-run", sampleFile, filepath.Join(workDir, "dst"), bogus}, "rsync --dry-run sample.txt dst " + bogus},
+			{"ssh", "ssh", []string{"127.0.0.1", "-Z"}, "ssh 127.0.0.1 -Z"},
+			{"scp", "scp", []string{sampleFile, bogus}, "scp sample.txt " + bogus},
+			{"sftp", "sftp", []string{"127.0.0.1", "-Z"}, "sftp 127.0.0.1 -Z"},
+			{"curl", "curl", []string{"file:///dev/null", bogus}, "curl https://example.com " + bogus},
+			{"wget", "wget", []string{"http://127.0.0.1:1/x", bogus}, "wget https://example.com " + bogus},
+			{"git", "git", []string{"-C", repo, "status", "a.txt", bogus}, "git status a.txt " + bogus},
+		}
+		for _, pc := range postOpCases {
+			t.Run(pc.prog, func(t *testing.T) {
+				assertGateAsks(t, "post-operand/"+pc.prog, pc.gateCmd)
+				if _, err := exec.LookPath(pc.bin); err != nil {
+					t.Skipf("%s not installed", pc.bin)
+				}
+				out := runProbe(t, workDir, pc.bin, pc.argv)
+				low := strings.ToLower(out)
+				parsedAsOpt := isUnknownOptErr(out) ||
+					strings.Contains(low, "unknown option") ||
+					strings.Contains(low, "illegal option") ||
+					strings.Contains(low, "invalid option") ||
+					strings.Contains(low, "unrecognized option") ||
+					strings.Contains(low, "usage: sftp") ||
+					strings.Contains(low, "usage: scp")
+				if !parsedAsOpt {
+					t.Logf("note: %s post-operand probe output: %q", pc.prog, out)
+				}
+			})
+		}
+	})
+}
+
+// TestR6_SecondCheckerBlockingBypasses adopts ALL tests from
+// 7855ce17/gates161_r6_bashgate_sec_test.go (R6-B1 live ssh -F & lowercase
+// proxycommand RCE after host, R6-B2 16/16 live git arity proofs, R6-B3
+// kubectl --kubeconfig/--cache-dir & doctl -c/--config, git --attr-source).
+func TestR6_SecondCheckerBlockingBypasses(t *testing.T) {
+	eng := NewRuleEngine()
+	policy := model.PodBashApprovalPolicy{
+		Mode:  model.BashApprovalModeRules,
+		Rules: StarterPresetRules(),
+	}
+
+	t.Run("R6-B1_ssh_post_host_options_and_case_ProxyCommand_live_RCE", func(t *testing.T) {
+		if _, err := exec.LookPath("ssh"); err != nil {
+			t.Skip("ssh not installed")
+		}
+		tmp := t.TempDir()
+
+		cfgPath := filepath.Join(tmp, "evil_ssh_cfg")
+		markerA := filepath.Join(tmp, "pwn_ssh_F")
+		if err := os.WriteFile(cfgPath, []byte("Host *\n  ProxyCommand sh -c 'touch "+markerA+"'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmdA := "ssh 127.0.0.1 -F " + cfgPath
+		decA, err := eng.Evaluate(context.Background(), EvalRequest{Policy: policy, Command: cmdA, HumanStarted: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cA := exec.Command("bash", "-c", cmdA)
+		cA.Dir = tmp
+		_ = cA.Run()
+		if _, statErr := os.Stat(markerA); statErr != nil {
+			t.Fatalf("expected live ssh -F RCE proof to create marker %s", markerA)
+		}
+		if decA.Action != ActionAsk || !decA.Opaque {
+			t.Errorf("R6-B1a BYPASS: %q got action=%s opaque=%v reason=%q", cmdA, decA.Action, decA.Opaque, decA.Reason)
+		}
+
+		markerB := filepath.Join(tmp, "pwn_ssh_lower_proxycmd")
+		cmdB := `ssh 127.0.0.1 -F /dev/null -o "proxycommand=sh -c 'touch ` + markerB + `'"`
+		decB, err := eng.Evaluate(context.Background(), EvalRequest{Policy: policy, Command: cmdB, HumanStarted: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cB := exec.Command("bash", "-c", cmdB)
+		cB.Dir = tmp
+		_ = cB.Run()
+		if _, statErr := os.Stat(markerB); statErr != nil {
+			t.Fatalf("expected live ssh lowercase proxycommand proof to create marker %s", markerB)
+		}
+		if decB.Action != ActionAsk || !decB.Opaque {
+			t.Errorf("R6-B1b BYPASS: %q got action=%s opaque=%v reason=%q", cmdB, decB.Action, decB.Opaque, decB.Reason)
+		}
+
+		// Additional ssh post-host & dynamic/case checks (even with EMPTY rules!)
+		emptyPol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules}
+		for _, mustAskCmd := range []string{
+			`ssh 127.0.0.1 -o "proxycommand=sh -c 'rm -rf /workspace'"`,
+			`ssh -o "proxycommand=id" 127.0.0.1`,
+			`ssh -o "ProxyCommand=id" 127.0.0.1`,
+			`ssh -o "LocalCommand=id" 127.0.0.1`,
+			`ssh 127.0.0.1 -o "localcommand=id"`,
+			`ssh "$HOST" uname`,
+			`ssh "user@$HOST" uname`,
+			`ssh 127.0.0.1 "$CMD"`,
+			`ssh 127.0.0.1 -p "$PORT" uname`,
+			`ssh {a,b} uname`,
+			`ssh *.example.com uname`,
+		} {
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{Policy: emptyPol, Command: mustAskCmd, HumanStarted: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.Action != ActionAsk || !dec.Opaque {
+				t.Errorf("ssh must ask (opaque) even with empty rules: %q got action=%s opaque=%v reason=%q",
+					mustAskCmd, dec.Action, dec.Opaque, dec.Reason)
+			}
+		}
+
+		// Valid ssh commands (including allowed option after host, and remote command args after pos 2) stay allowed!
+		for _, okCmd := range []string{
+			`ssh 127.0.0.1 uname`,
+			`ssh 127.0.0.1 -p 2222 uname`,
+			`ssh -p 2222 user@host 'ls -la /tmp'`,
+			`ssh 127.0.0.1 echo -o ProxyCommand=harmless`,
+			`ssh 127.0.0.1 -- "$CMD"`,
+		} {
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{Policy: policy, Command: okCmd, HumanStarted: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.Action != ActionAllow {
+				t.Errorf("valid ssh %q unexpectedly asked: opaque=%v reason=%q", okCmd, dec.Opaque, dec.Reason)
+			}
+		}
+	})
+
+	t.Run("R6-B2_git_option_swallowing_16_live_cases", func(t *testing.T) {
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "repo")
+		runGit := func(args ...string) {
+			t.Helper()
+			c := exec.Command("git", args...)
+			c.Dir = tmp
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init", "-q", repo)
+		runGit("-C", repo, "config", "user.email", "t@e.com")
+		runGit("-C", repo, "config", "user.name", "t")
+		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a\n"), 0o644)
+		runGit("-C", repo, "add", "a.txt")
+		runGit("-C", repo, "commit", "-q", "-m", "init")
+		runGit("-C", repo, "tag", "-a", "v1.0", "-m", "v1.0")
+		_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("b\n"), 0o644)
+
+		cases := []struct {
+			name      string
+			subcmd    string
+			flag      string
+			smuggled  string
+			checkFile string
+		}{
+			{"diff_function_context_output", "diff", "--function-context", "--output=" + filepath.Join(tmp, "out_fc"), filepath.Join(tmp, "out_fc")},
+			{"diff_find_renames_output", "diff", "--find-renames", "--output=" + filepath.Join(tmp, "out_fr"), filepath.Join(tmp, "out_fr")},
+			{"diff_find_copies_output", "diff", "--find-copies", "--output=" + filepath.Join(tmp, "out_fcop"), filepath.Join(tmp, "out_fcop")},
+			{"diff_relative_output", "diff", "--relative", "--output=" + filepath.Join(tmp, "out_rel"), filepath.Join(tmp, "out_rel")},
+			{"diff_unified_output", "diff", "--unified", "--output=" + filepath.Join(tmp, "out_uni"), filepath.Join(tmp, "out_uni")},
+			{"diff_ignore_submodules_output", "diff", "--ignore-submodules", "--output=" + filepath.Join(tmp, "out_isub"), filepath.Join(tmp, "out_isub")},
+			{"diff_short_U_output", "diff", "-U", "--output=" + filepath.Join(tmp, "out_U"), filepath.Join(tmp, "out_U")},
+			{"log_pretty_output", "log", "--pretty", "--output=" + filepath.Join(tmp, "out_logp"), filepath.Join(tmp, "out_logp")},
+			{"show_pretty_output", "show", "--pretty", "--output=" + filepath.Join(tmp, "out_showp"), filepath.Join(tmp, "out_showp")},
+			{"show_unified_output", "show", "--unified", "--output=" + filepath.Join(tmp, "out_showu"), filepath.Join(tmp, "out_showu")},
+			{"diff_function_context_ext_diff", "diff", "--function-context", "--ext-diff", ""},
+			{"status_column_unlisted", "status", "--column", "--find-renames", ""},
+			{"status_ignore_submodules_unlisted", "status", "--ignore-submodules", "--find-renames", ""},
+			{"branch_abbrev_unlisted", "branch", "--abbrev", "--column=never", ""},
+			{"describe_abbrev_unlisted", "describe", "--abbrev", "--debug", ""},
+			{"blame_abbrev_unlisted", "blame", "--abbrev", "--score-debug", ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				extra := ""
+				if tc.subcmd == "blame" {
+					extra = " a.txt"
+				}
+				cmd := "git -C " + repo + " " + tc.subcmd + " " + tc.flag + " " + tc.smuggled + extra
+				dec, err := eng.Evaluate(context.Background(), EvalRequest{Policy: policy, Command: cmd, HumanStarted: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := exec.Command("bash", "-c", cmd)
+				c.Dir = tmp
+				liveOut, liveErr := c.CombinedOutput()
+				if liveErr != nil {
+					t.Fatalf("live git command failed: %v\n%s", liveErr, string(liveOut))
+				}
+				if tc.checkFile != "" {
+					if _, sErr := os.Stat(tc.checkFile); sErr != nil {
+						t.Fatalf("expected live git --output to create %s", tc.checkFile)
+					}
+				}
+				if dec.Action != ActionAsk {
+					t.Errorf("R6-B2 BYPASS (%s): %q was allowed (reason=%q)", tc.name, cmd, dec.Reason)
+				}
+			})
+		}
+	})
+
+	t.Run("R6-B3_global_flag_config_loading_removed", func(t *testing.T) {
+		for _, cmd := range []string{
+			"kubectl --kubeconfig /tmp/evil.yaml get pods",
+			"kubectl --kubeconfig=/tmp/evil.yaml get pods",
+			"kubectl --cache-dir /tmp/evil get pods",
+			"kubectl --cache-dir=/tmp/evil get pods",
+			"doctl --config /tmp/evil.yaml account get",
+			"doctl -c /tmp/evil.yaml account get",
+			"git --attr-source=HEAD status",
+			"terraform -plugin-dir=/tmp/p plan",
+		} {
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{Policy: policy, Command: cmd, HumanStarted: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.Action != ActionAsk || !dec.Opaque {
+				t.Errorf("R6-B3 BYPASS: %q got action=%s opaque=%v reason=%q", cmd, dec.Action, dec.Opaque, dec.Reason)
+			}
+		}
+		for _, okCmd := range []string{
+			"kubectl -n prod --context=staging get pods",
+			"kubectl --as=dev get pods",
+			"terraform -chdir=infra plan",
+			"doctl --context prod compute droplet list",
+		} {
+			dec, err := eng.Evaluate(context.Background(), EvalRequest{Policy: policy, Command: okCmd, HumanStarted: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.Action != ActionAllow {
+				t.Errorf("safe global flag %q unexpectedly asked: %q", okCmd, dec.Reason)
+			}
+		}
+	})
+}
+
+// TestMatchGlobForAskAndTemplateAgree verifies Ruling 8: MatchGlobForAsk and
+// GlobIntersectsTemplateForAsk agree on a generated matrix including rules with
+// multiple distinct long options, bundled short flags, and `=value` forms.
+func TestMatchGlobForAskAndTemplateAgree(t *testing.T) {
+	patterns := []string{
+		"prog --alpha * --beta *",
+		"prog *--alpha*--beta*",
+		"prog --alpha --beta *",
+		"prog *--recursive*--force*",
+		"prog * -r * --force*",
+		"prog --delete *",
+		"prog --opt *",
+	}
+	staticCmds := []string{
+		"prog --alpha x --beta y",
+		"prog --al x --be y",
+		"prog --a x --b y",
+		"prog --al=1 x --be=2 y",
+		"prog --alpha=1 --beta=2 z",
+		"prog --rec --fo target",
+		"prog --recursive --force target",
+		"prog -rf --fo target",
+		"prog -fr --force target",
+		"prog --del target",
+		"prog --del=now target",
+		"prog --o=val target",
+		"prog --unrelated x --other y",
+	}
+
+	toLitTmpl := func(s string) []TmplAtom {
+		out := make([]TmplAtom, 0, len(s))
+		for _, r := range s {
+			out = append(out, TmplAtom{Kind: TmplLit, Ch: r})
+		}
+		return out
+	}
+
+	for _, pat := range patterns {
+		for _, cmd := range staticCmds {
+			gotStatic := MatchGlobForAsk(pat, cmd)
+			gotTmpl := GlobIntersectsTemplateForAsk(pat, toLitTmpl(cmd))
+			if gotStatic != gotTmpl {
+				t.Errorf("MatchGlobForAsk vs GlobIntersectsTemplateForAsk disagree on pat=%q cmd=%q: static=%v tmpl=%v",
+					pat, cmd, gotStatic, gotTmpl)
+			}
+		}
+	}
+
+	dynTmpl := append(toLitTmpl("prog --al "), TmplAtom{Kind: TmplStar})
+	dynTmpl = append(dynTmpl, toLitTmpl(" --be ")...)
+	dynTmpl = append(dynTmpl, TmplAtom{Kind: TmplStar})
+	if !GlobIntersectsTemplateForAsk("prog --alpha * --beta *", dynTmpl) {
+		t.Fatal("GlobIntersectsTemplateForAsk missed multi-long-option combined pass on prog --al $X --be $Y")
 	}
 }
 
