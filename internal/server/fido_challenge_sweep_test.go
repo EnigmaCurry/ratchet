@@ -1036,3 +1036,49 @@ func TestSecVaultMidCeremonyEvictionNoPartialState(t *testing.T) {
 		t.Fatalf("expected 403 after step-up eviction, got code=%d body=%s", rrStepEvicted.Code, rrStepEvicted.Body.String())
 	}
 }
+
+// TestSecIPv6Slash64AuthRateLimitHTTP verifies end-to-end over HTTP that
+// rotating /128 addresses inside one IPv6 /64 shares both the 20/5m auth
+// failure budget and the 300/5m auth burst ceiling, while a different /64 is
+// unaffected.
+func TestSecIPv6Slash64AuthRateLimitHTTP(t *testing.T) {
+	_, srv, _, _ := newBootstrappedFidoLoginServer(t, true)
+
+	// 1. 20 failed login/finish attempts from 20 distinct /128s in one /64
+	//    exhaust authRateLimit (20/5m); the 21st /128 gets HTTP 429.
+	for i := 1; i <= 20; i++ {
+		addr := fmt.Sprintf("[2001:db8:f00d:1::%x]:40000", i)
+		rr := doFidoJSONFromIP(t, srv, addr, http.MethodPost, "/api/auth/login/finish", map[string]any{
+			"challenge_id": "nonexistent",
+		}, nil, nil)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("failure %d code=%d body=%s, want 400", i, rr.Code, rr.Body.String())
+		}
+	}
+	rrBlocked := doFidoJSONFromIP(t, srv, "[2001:db8:f00d:1::9999]:40000", http.MethodPost, "/api/auth/login/finish", map[string]any{
+		"challenge_id": "nonexistent",
+	}, nil, nil)
+	if rrBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("21st failure in same /64 code=%d body=%s, want 429", rrBlocked.Code, rrBlocked.Body.String())
+	}
+
+	// A different /64 is completely unaffected.
+	rrOther64 := doFidoJSONFromIP(t, srv, "[2001:db8:f00d:2::1]:40000", http.MethodPost, "/api/auth/login/begin", nil, nil, nil)
+	if rrOther64.Code != http.StatusOK {
+		t.Fatalf("other /64 login/begin code=%d body=%s, want 200", rrOther64.Code, rrOther64.Body.String())
+	}
+
+	// 2. 300 successful login/begins from 300 distinct /128s in one /64 exhaust
+	//    authBurstLimit (300/5m); the 301st /128 gets HTTP 429.
+	for i := 1; i <= 300; i++ {
+		addr := fmt.Sprintf("[2001:db8:f00d:3::%x]:40000", i)
+		rr := doFidoJSONFromIP(t, srv, addr, http.MethodPost, "/api/auth/login/begin", nil, nil, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("burst %d code=%d body=%s, want 200", i, rr.Code, rr.Body.String())
+		}
+	}
+	rrBurstBlocked := doFidoJSONFromIP(t, srv, "[2001:db8:f00d:3::ffff]:40000", http.MethodPost, "/api/auth/login/begin", nil, nil, nil)
+	if rrBurstBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("301st begin in same /64 code=%d body=%s, want 429", rrBurstBlocked.Code, rrBurstBlocked.Body.String())
+	}
+}

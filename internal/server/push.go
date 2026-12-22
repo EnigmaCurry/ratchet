@@ -20,99 +20,256 @@ import (
 	"github.com/google/uuid"
 )
 
-// ipRateLimiter is a simple sliding-window per-key rate limiter (used to bound
-// unauthenticated pairing and auth attempts per client IP).
+const (
+	// defaultRateLimitMaxKeys bounds distinct keys held in an ipRateLimiter so
+	// rotating-IP floods cannot grow memory unboundedly. When full of unexpired
+	// entries, new unknown keys fail closed rather than evicting or unblocking
+	// already-limited keys.
+	defaultRateLimitMaxKeys   = 16384
+	rateLimitMaxSweepInterval = time.Minute
+)
+
+// ipRateLimiter is a bounded sliding-window per-key rate limiter (used to bound
+// unauthenticated pairing, auth, webhook, and Matrix-link attempts). IP keys
+// are normalized via clientBucketKey (IPv4 as /32, IPv6 masked to /64); non-IP
+// keys (such as "user:<id>" or "mxid:@u:h") pass through unchanged.
 type rateLimitEntry struct {
 	at time.Time
 	id uint64
 }
 
 type ipRateLimiter struct {
-	mu      sync.Mutex
-	nextID  uint64
-	windows map[string][]rateLimitEntry
-	limit   int
-	window  time.Duration
+	mu             sync.Mutex
+	nextID         uint64
+	windows        map[string][]rateLimitEntry
+	limit          int
+	window         time.Duration
+	maxKeys        int
+	now            func() time.Time
+	lastSweep      time.Time
+	earliestExpiry time.Time
 }
 
 func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
-	return &ipRateLimiter{windows: map[string][]rateLimitEntry{}, limit: limit, window: window}
+	return &ipRateLimiter{
+		windows: map[string][]rateLimitEntry{},
+		limit:   limit,
+		window:  window,
+		maxKeys: defaultRateLimitMaxKeys,
+	}
+}
+
+func (l *ipRateLimiter) nowLocked() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+func (l *ipRateLimiter) maxKeysLocked() int {
+	if l.maxKeys <= 0 {
+		return defaultRateLimitMaxKeys
+	}
+	return l.maxKeys
+}
+
+func (l *ipRateLimiter) sweepIntervalLocked() time.Duration {
+	d := l.window / 2
+	if d > rateLimitMaxSweepInterval {
+		d = rateLimitMaxSweepInterval
+	}
+	if d <= 0 {
+		return time.Second
+	}
+	return d
+}
+
+func (l *ipRateLimiter) noteExpiryLocked(now time.Time) {
+	exp := now.Add(l.window)
+	if l.earliestExpiry.IsZero() || exp.Before(l.earliestExpiry) {
+		l.earliestExpiry = exp
+	}
+}
+
+func (l *ipRateLimiter) sweepExpiredLocked(now time.Time) {
+	cutoff := now.Add(-l.window)
+	prunedKeys := 0
+	var earliestAt time.Time
+	for key, entries := range l.windows {
+		kept := entries[:0]
+		for _, e := range entries {
+			if e.at.After(cutoff) {
+				kept = append(kept, e)
+				if earliestAt.IsZero() || e.at.Before(earliestAt) {
+					earliestAt = e.at
+				}
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.windows, key)
+			prunedKeys++
+			continue
+		}
+		if len(kept) < len(entries) {
+			cp := make([]rateLimitEntry, len(kept))
+			copy(cp, kept)
+			l.windows[key] = cp
+		}
+	}
+	if prunedKeys > 0 && len(l.windows) == 0 {
+		l.windows = map[string][]rateLimitEntry{}
+	}
+	if earliestAt.IsZero() {
+		l.earliestExpiry = time.Time{}
+	} else {
+		l.earliestExpiry = earliestAt.Add(l.window)
+	}
+	l.lastSweep = now
+}
+
+func (l *ipRateLimiter) maybeSweepLocked(now time.Time) {
+	if len(l.windows) == 0 {
+		return
+	}
+	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= l.sweepIntervalLocked() {
+		l.sweepExpiredLocked(now)
+	}
+}
+
+// hasCapacityForNewKeysLocked reports whether adding needed untracked keys
+// stays within maxKeys. When full, it sweeps only if the earliest tracked entry
+// has reached expiry, ensuring O(1) fail-closed rejection under sustained flood.
+func (l *ipRateLimiter) hasCapacityForNewKeysLocked(now time.Time, needed int) bool {
+	if needed <= 0 {
+		return true
+	}
+	maxKeys := l.maxKeysLocked()
+	if len(l.windows)+needed <= maxKeys {
+		return true
+	}
+	if l.earliestExpiry.IsZero() || !now.Before(l.earliestExpiry) {
+		l.sweepExpiredLocked(now)
+	}
+	return len(l.windows)+needed <= maxKeys
 }
 
 func (l *ipRateLimiter) pruneLocked(key string, now time.Time) []rateLimitEntry {
+	entries, ok := l.windows[key]
+	if !ok {
+		return nil
+	}
 	cutoff := now.Add(-l.window)
 	var kept []rateLimitEntry
-	for _, e := range l.windows[key] {
+	for _, e := range entries {
 		if e.at.After(cutoff) {
 			kept = append(kept, e)
 		}
 	}
+	if len(kept) == 0 {
+		delete(l.windows, key)
+		if len(l.windows) == 0 {
+			l.earliestExpiry = time.Time{}
+		}
+		return nil
+	}
+	l.windows[key] = kept
 	return kept
 }
 
 func (l *ipRateLimiter) allowed(key string) bool {
-	now := time.Now()
+	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.nowLocked()
+	l.maybeSweepLocked(now)
 	kept := l.pruneLocked(key, now)
-	l.windows[key] = kept
+	if len(kept) == 0 && !l.hasCapacityForNewKeysLocked(now, 1) {
+		return false
+	}
 	return len(kept) < l.limit
 }
 
 func (l *ipRateLimiter) record(key string) {
+	key = clientBucketKey(key)
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.nowLocked()
+	l.maybeSweepLocked(now)
+	kept := l.pruneLocked(key, now)
+	if len(kept) == 0 && !l.hasCapacityForNewKeysLocked(now, 1) {
+		return
+	}
 	l.nextID++
-	l.windows[key] = append(l.windows[key], rateLimitEntry{at: time.Now(), id: l.nextID})
-	l.mu.Unlock()
+	l.windows[key] = append(kept, rateLimitEntry{at: now, id: l.nextID})
+	l.noteExpiryLocked(now)
 }
 
 // allowAndRecord atomically checks all keys against the window limit, prunes
 // expired entries (dropping empty map keys to bound growth), and records one
-// entry against every key if all are below the limit.
+// entry against every key if all are below the limit and capacity allows.
 func (l *ipRateLimiter) allowAndRecord(keys ...string) bool {
 	if len(keys) == 0 {
 		return true
 	}
-	now := time.Now()
+	normKeys := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, raw := range keys {
+		k := clientBucketKey(raw)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		normKeys = append(normKeys, k)
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	keptByKey := make(map[string][]rateLimitEntry, len(keys))
-	for _, key := range keys {
+	now := l.nowLocked()
+	l.maybeSweepLocked(now)
+
+	newKeys := 0
+	for _, key := range normKeys {
 		kept := l.pruneLocked(key, now)
-		if len(kept) == 0 {
-			delete(l.windows, key)
-		} else {
-			l.windows[key] = kept
-		}
 		if len(kept) >= l.limit {
 			return false
 		}
-		keptByKey[key] = kept
+		if len(kept) == 0 {
+			newKeys++
+		}
 	}
-	for _, key := range keys {
+	if !l.hasCapacityForNewKeysLocked(now, newKeys) {
+		return false
+	}
+	for _, key := range normKeys {
 		l.nextID++
-		l.windows[key] = append(keptByKey[key], rateLimitEntry{at: now, id: l.nextID})
+		l.windows[key] = append(l.windows[key], rateLimitEntry{at: now, id: l.nextID})
 	}
+	l.noteExpiryLocked(now)
 	return true
 }
 
 // acquire atomically checks whether key is below the window limit and reserves
 // one slot under the same lock, returning (allowed, refund). Calling refund()
-// releases that exact reserved slot (idempotent) so successful auth steps do
-// not consume the failure budget while failed/abandoned attempts stay counted
-// and concurrent bursts cannot race past the limit.
+// releases that exact reserved slot (idempotent, deleting the key if empty) so
+// successful auth steps do not consume the failure budget while failed/abandoned
+// attempts stay counted and concurrent bursts cannot race past the limit.
 func (l *ipRateLimiter) acquire(key string) (bool, func()) {
-	now := time.Now()
+	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.nowLocked()
+	l.maybeSweepLocked(now)
 	kept := l.pruneLocked(key, now)
 	if len(kept) >= l.limit {
-		l.windows[key] = kept
+		return false, nil
+	}
+	if len(kept) == 0 && !l.hasCapacityForNewKeysLocked(now, 1) {
 		return false, nil
 	}
 	l.nextID++
 	entryID := l.nextID
 	l.windows[key] = append(kept, rateLimitEntry{at: now, id: entryID})
+	l.noteExpiryLocked(now)
 	var once sync.Once
 	refund := func() {
 		once.Do(func() {
@@ -121,7 +278,15 @@ func (l *ipRateLimiter) acquire(key string) (bool, func()) {
 			entries := l.windows[key]
 			for i := len(entries) - 1; i >= 0; i-- {
 				if entries[i].id == entryID {
-					l.windows[key] = append(entries[:i], entries[i+1:]...)
+					entries = append(entries[:i], entries[i+1:]...)
+					if len(entries) == 0 {
+						delete(l.windows, key)
+						if len(l.windows) == 0 {
+							l.earliestExpiry = time.Time{}
+						}
+					} else {
+						l.windows[key] = entries
+					}
 					return
 				}
 			}
