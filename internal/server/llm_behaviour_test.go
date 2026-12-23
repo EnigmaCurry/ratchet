@@ -178,9 +178,9 @@ func TestBehaviourRegression_OmitEmptySerializationAndBotUpdatedSSE(t *testing.T
 }
 
 // TestBehaviourRegression_PodArchiveImportModelIDsAndFallback verifies B4:
-// - Same-owner import restores accessible LLMModelID & VisionLLMModelID.
-// - Importing an archive referencing a foreign or deleted model succeeds without
-//   failing the import, resets to Account Default (""), and returns warnings.
+//   - Same-owner import restores accessible LLMModelID & VisionLLMModelID.
+//   - Importing an archive referencing a foreign or deleted model succeeds without
+//     failing the import, resets to Account Default (""), and returns warnings.
 func TestBehaviourRegression_PodArchiveImportModelIDsAndFallback(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -383,10 +383,10 @@ func TestBehaviourRegression_DraftProbeClearFlagsCleanHeadersAndReasoningEffort(
 	const savedHdr = "saved-hdr-val"
 
 	var (
-		mu          sync.Mutex
-		lastAuth    string
-		lastCustom  string
-		lastEffort  string
+		mu         sync.Mutex
+		lastAuth   string
+		lastCustom string
+		lastEffort string
 	)
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()

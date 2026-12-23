@@ -1342,4 +1342,3 @@ func TestTileMaximizeDetachedScrollReconcilesWithOpenBottomPinVM(t *testing.T) {
   assert.equal(scrollOf("L-a").scrollTop, 12000 - 700, "L-a remains at bottom");
 `)
 }
-

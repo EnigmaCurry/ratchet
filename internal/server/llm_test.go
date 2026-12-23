@@ -348,10 +348,10 @@ func (c *capturingSpeechLLM) CompleteStream(ctx context.Context, req model.ChatR
 
 type fakeTestTTS struct{}
 
-func (f *fakeTestTTS) Enabled() bool                                              { return true }
-func (f *fakeTestTTS) DefaultVoice() string                                       { return "default" }
-func (f *fakeTestTTS) SampleRateForVoice(string) int                              { return 24000 }
-func (f *fakeTestTTS) ListVoices(context.Context) ([]string, error)               { return nil, nil }
+func (f *fakeTestTTS) Enabled() bool                                { return true }
+func (f *fakeTestTTS) DefaultVoice() string                         { return "default" }
+func (f *fakeTestTTS) SampleRateForVoice(string) int                { return 24000 }
+func (f *fakeTestTTS) ListVoices(context.Context) ([]string, error) { return nil, nil }
 func (f *fakeTestTTS) StreamSpeech(_ context.Context, _ model.SpeechRequest, w io.Writer) error {
 	_, err := w.Write([]byte{0, 0, 1, 0})
 	return err

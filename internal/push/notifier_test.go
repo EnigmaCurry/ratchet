@@ -560,8 +560,8 @@ func TestBuildPayloadTaskTitleAndLockedRedaction(t *testing.T) {
 
 	// Locked encrypted task: redacted notice, never the (possibly sealed) title.
 	ev := model.PushEvent{
-		Pod: model.Pod{ID: "pod-secret", Slug: "secret", Encrypted: true},
-		Bot: model.Bot{ID: "task-1", Name: "ops--t1", Kind: model.BotKindTask, ParentBotID: "parent-1", TaskTitle: "SHOULD-NOT-LEAK"},
+		Pod:  model.Pod{ID: "pod-secret", Slug: "secret", Encrypted: true},
+		Bot:  model.Bot{ID: "task-1", Name: "ops--t1", Kind: model.BotKindTask, ParentBotID: "parent-1", TaskTitle: "SHOULD-NOT-LEAK"},
 		Kind: "reply", Body: "secret output",
 	}
 	redacted := buildPayload(ev, true, true, &taskNotificationCtx{parentName: "Ops", title: taskDisplayTitle(ev.Bot)})

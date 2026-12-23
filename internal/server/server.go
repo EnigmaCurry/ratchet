@@ -111,12 +111,12 @@ type Server struct {
 	ttsSummaries    map[string]string
 	ttsSummaryOrder []string
 
-	pushRateLimit    *ipRateLimiter
-	sshRateLimit     *ipRateLimiter
-	authRateLimit    *ipRateLimiter
-	authBurstLimit   *ipRateLimiter
-	loginDecoyOnce   sync.Once
-	loginDecoyKey    []byte
+	pushRateLimit          *ipRateLimiter
+	sshRateLimit           *ipRateLimiter
+	authRateLimit          *ipRateLimiter
+	authBurstLimit         *ipRateLimiter
+	loginDecoyOnce         sync.Once
+	loginDecoyKey          []byte
 	webhookRateLimit       *ipRateLimiter
 	matrixRateLimit        *ipRateLimiter
 	llmProbeRateLimit      *ipRateLimiter
@@ -129,9 +129,9 @@ type Server struct {
 	llmDraftTests          map[string]cachedDraftModelTest
 	fallbackSealerOnce     sync.Once
 	fallbackSealer         *secrets.Sealer
-	podSSH           *podSSHManager
-	preview          *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
-	previewCDP       *previewCDPManager // Pod-local headless Chromium CDP preview manager
+	podSSH                 *podSSHManager
+	preview                *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
+	previewCDP             *previewCDPManager // Pod-local headless Chromium CDP preview manager
 
 	fidoChals fidoChallengeStore
 }
@@ -150,11 +150,11 @@ func New(deps Deps) *Server {
 		}
 	}
 	s := &Server{
-		deps:             deps,
-		mux:              http.NewServeMux(),
-		pushRateLimit:    newIPRateLimiter(5, 15*time.Minute),
-		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
-		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
+		deps:                   deps,
+		mux:                    http.NewServeMux(),
+		pushRateLimit:          newIPRateLimiter(5, 15*time.Minute),
+		sshRateLimit:           newIPRateLimiter(5, 15*time.Minute),
+		authRateLimit:          newIPRateLimiter(20, 5*time.Minute),
 		authBurstLimit:         newIPRateLimiter(300, 5*time.Minute),
 		webhookRateLimit:       newIPRateLimiter(120, time.Minute),
 		matrixRateLimit:        newIPRateLimiter(5, 15*time.Minute),
@@ -501,23 +501,23 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		LLMModelCount:             llmSummary.ModelCount,
 		LLMReady:                  llmSummary.Ready,
 		AllowPrivateLLMEndpoints:  !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
-		MaxBotHops:             s.deps.Cfg.MaxBotHops,
-		DefaultPodCPUs:         s.deps.Cfg.DefaultPodCPUs,
-		DefaultPodMemoryMB:     s.deps.Cfg.DefaultPodMemoryMB,
-		MaxPodCPUs:             s.deps.Cfg.MaxPodCPUs,
-		MaxPodMemoryMB:         s.deps.Cfg.MaxPodMemoryMB,
-		DefaultAutoLockSeconds: autoLockS,
-		VaultInitialized:       vaultInit,
-		HasUnlockFactors:       vaultInit && wrappedCount > 0,
-		WebAuthnCount:          webauthnCount,
-		VaultKeyCount:          wrappedCount,
-		ImageGenEnabled:        imageGenEnabled,
-		ImageGenModel:          imageModel,
-		AvatarShadersEnabled:   s.deps.Cfg.AvatarShaders,
-		PreviewEnabled:         s.preview != nil,
-		PodPreviewEnabled:      s.preview != nil,
-		PodPreviewCDPEnabled:   s.previewCDPEnabled(),
-		MatrixEnabled:          s.deps.Cfg.MatrixEnabled && s.deps.Matrix != nil,
+		MaxBotHops:                s.deps.Cfg.MaxBotHops,
+		DefaultPodCPUs:            s.deps.Cfg.DefaultPodCPUs,
+		DefaultPodMemoryMB:        s.deps.Cfg.DefaultPodMemoryMB,
+		MaxPodCPUs:                s.deps.Cfg.MaxPodCPUs,
+		MaxPodMemoryMB:            s.deps.Cfg.MaxPodMemoryMB,
+		DefaultAutoLockSeconds:    autoLockS,
+		VaultInitialized:          vaultInit,
+		HasUnlockFactors:          vaultInit && wrappedCount > 0,
+		WebAuthnCount:             webauthnCount,
+		VaultKeyCount:             wrappedCount,
+		ImageGenEnabled:           imageGenEnabled,
+		ImageGenModel:             imageModel,
+		AvatarShadersEnabled:      s.deps.Cfg.AvatarShaders,
+		PreviewEnabled:            s.preview != nil,
+		PodPreviewEnabled:         s.preview != nil,
+		PodPreviewCDPEnabled:      s.previewCDPEnabled(),
+		MatrixEnabled:             s.deps.Cfg.MatrixEnabled && s.deps.Matrix != nil,
 	}
 	if sb, ok := s.deps.Sandbox.(encryptedPodsSandbox); ok && sb != nil {
 		if err := sb.EncryptedPodsStatus(r.Context()); err != nil {

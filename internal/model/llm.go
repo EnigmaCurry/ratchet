@@ -286,25 +286,25 @@ type LLMBotReference struct {
 // Secrets live only in memory for the duration of the call and are never
 // serialized to JSON.
 type LLMTarget struct {
-	EndpointID             string            `json:"-"`
-	EndpointName           string            `json:"-"`
-	OwnerUserID            string            `json:"-"`
-	CallerUserID           string            `json:"-"`
-	APIType                string            `json:"-"`
-	BaseURL                string            `json:"-"`
-	APIKey                 string            `json:"-"`
-	Headers                map[string]string `json:"-"`
-	MaxConcurrent          int               `json:"-"`
-	AllowPrivateURLs       bool              `json:"-"`
-	ModelRowID             string            `json:"-"`
-	ModelID                string            `json:"-"`
-	DisplayName            string            `json:"-"`
-	ContextWindow          int               `json:"-"`
-	MaxTokens              int               `json:"-"`
-	MaxTokensCeiling       int               `json:"-"` // non-zero when the model configured an explicit max_tokens ceiling
-	SupportsTools          bool              `json:"-"`
-	SupportsVision         bool              `json:"-"`
-	DefaultReasoningEffort string            `json:"-"`
+	EndpointID             string             `json:"-"`
+	EndpointName           string             `json:"-"`
+	OwnerUserID            string             `json:"-"`
+	CallerUserID           string             `json:"-"`
+	APIType                string             `json:"-"`
+	BaseURL                string             `json:"-"`
+	APIKey                 string             `json:"-"`
+	Headers                map[string]string  `json:"-"`
+	MaxConcurrent          int                `json:"-"`
+	AllowPrivateURLs       bool               `json:"-"`
+	ModelRowID             string             `json:"-"`
+	ModelID                string             `json:"-"`
+	DisplayName            string             `json:"-"`
+	ContextWindow          int                `json:"-"`
+	MaxTokens              int                `json:"-"`
+	MaxTokensCeiling       int                `json:"-"` // non-zero when the model configured an explicit max_tokens ceiling
+	SupportsTools          bool               `json:"-"`
+	SupportsVision         bool               `json:"-"`
+	DefaultReasoningEffort string             `json:"-"`
 	Granted                bool               `json:"-"`
 	IsEnvFallback          bool               `json:"-"`
 	IsTaskOverride         bool               `json:"-"`

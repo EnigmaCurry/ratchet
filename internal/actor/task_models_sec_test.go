@@ -163,6 +163,7 @@ func TestSec165VisionFallbackCrossEndpointLeak(t *testing.T) {
 //   - parent chat = Endpoint A
 //   - parent vision = Endpoint C
 //   - task chat = Endpoint B (non-vision, TaskShareParentContext=false)
+//
 // When the task receives an image, the image turn routes to Endpoint C (carrying
 // the task's prompt, MEMORY.md, and image), read_parent_history is STILL refused
 // (no parent secret enters the task thread or Endpoint C), and a subsequent

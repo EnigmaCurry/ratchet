@@ -1078,13 +1078,13 @@ func (s *toctouPodServicesSandbox) PodServiceLogs(_ context.Context, _ model.Pod
 }
 
 // TestSecurityR2PodServicesTOCTOUInModeAll verifies Item A:
-// 1. At gate time /workspace/etc/services.toml is read & parsed and the actual
-//    service command(s) are displayed on the card (capped with "and N more").
-// 2. Editing services.toml after card creation and before execution fails closed
-//    with "services changed since approval, ask again" and executes nothing.
-// 3. Unreadable services.toml at gate time binds to "unreadable" and fails closed
-//    if it becomes readable-and-different before execution.
-// 4. Unchanged services.toml executes cleanly once approved.
+//  1. At gate time /workspace/etc/services.toml is read & parsed and the actual
+//     service command(s) are displayed on the card (capped with "and N more").
+//  2. Editing services.toml after card creation and before execution fails closed
+//     with "services changed since approval, ask again" and executes nothing.
+//  3. Unreadable services.toml at gate time binds to "unreadable" and fails closed
+//     if it becomes readable-and-different before execution.
+//  4. Unchanged services.toml executes cleanly once approved.
 func TestSecurityR2PodServicesTOCTOUInModeAll(t *testing.T) {
 	h := newSQLiteActorHarness(t, "")
 	svcSB := &toctouPodServicesSandbox{
@@ -1408,11 +1408,11 @@ func (s *r3RacingPodServicesSandbox) PodServiceLogs(_ context.Context, _ model.P
 }
 
 // TestR3_PodServicesPostVerifyTOCTOUAndHiddenEnv verifies Ruling 7 (R3-B9):
-// 1. Approval card shows name, command AND declared env (LD_PRELOAD, PATH).
-// 2. Approval calls ReloadPodServicesWithConfig with the exact verified Config
-//    (NEVER unverified ReloadPodServices), closing the post-verify TOCTOU window.
-// 3. Unreadable services.toml at gate time is refused after approval even if
-//    the file stays unreadable (never runs unverified reload).
+//  1. Approval card shows name, command AND declared env (LD_PRELOAD, PATH).
+//  2. Approval calls ReloadPodServicesWithConfig with the exact verified Config
+//     (NEVER unverified ReloadPodServices), closing the post-verify TOCTOU window.
+//  3. Unreadable services.toml at gate time is refused after approval even if
+//     the file stays unreadable (never runs unverified reload).
 func TestR3_PodServicesPostVerifyTOCTOUAndHiddenEnv(t *testing.T) {
 	h := newSQLiteActorHarness(t, "")
 	approved := "[[service]]\nname = \"web\"\ncommand = \"python3 -m http.server 8000\"\nautostart = true\nenv = { LD_PRELOAD = \"/tmp/evil.so\", PATH = \"/tmp/evil:/usr/bin\" }\n"
