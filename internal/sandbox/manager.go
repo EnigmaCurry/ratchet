@@ -643,7 +643,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// reused: it is rebuilt first, and only then are the old image and any
 	// container from it removed. The engine moves the tag to the new image
 	// when a build succeeds, so a failed one (say the apt mirrors are down)
-	// leaves the old image, and a running container, in place but unused.
+	// leaves the old image, from which nothing is booted, and a container
+	// still running. That container is refused for new bash commands, new
+	// terminals and new SSH sessions (they come through here), but paths that
+	// only look up the running container still reach it: attaching to a web
+	// terminal already running, Pod Preview and browser connections, service
+	// supervision, uploads, and memory and skill reads. SSH sessions, monitors
+	// and jobs already open go on. This is accepted: the container predates
+	// the failure and gains no rights by staying, and the next successful
+	// build or a reset replaces it.
 	derivedID := ""
 	if hasExtraPkgs {
 		id, current, derr := m.derivedImageCurrent(ctx, pod, baseImage)
