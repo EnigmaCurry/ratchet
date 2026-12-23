@@ -124,6 +124,12 @@ func (s *svcState) live() bool {
 	return s.state == podsvc.StateRunning || s.state == podsvc.StateStarting || s.state == podsvc.StateBackoff
 }
 
+// hasProcess is live without the restart delay (backoff): no process of the old
+// definition is left there, and a start launches one at once.
+func (s *svcState) hasProcess() bool {
+	return s.state == podsvc.StateRunning || s.state == podsvc.StateStarting
+}
+
 // podLock is a mutex a request can wait for under its context.
 type podLock chan struct{}
 
@@ -436,13 +442,13 @@ func (sv *serviceSupervisor) reconcileLocked(ctx context.Context, p *podServices
 			s.msg = "exited before Ratchet restarted"
 		}
 	}
+	sv.noteHeldAgainLocked(ctx, p)
 }
 
 // loadConfigLocked reads and parses the services file. On a parse error the
 // previous good definitions are kept for services that are running, but the
 // error is reported and nothing new is started from the file.
 func (sv *serviceSupervisor) loadConfigLocked(ctx context.Context, p *podServices) error {
-	sv.noteHeldAgainLocked(ctx, p)
 	_, err := sv.loadBootFileLocked(ctx, p)
 	return err
 }
@@ -478,7 +484,7 @@ func (sv *serviceSupervisor) loadBootFileLocked(ctx context.Context, p *podServi
 }
 
 // applyDefsLocked makes p.svcs hold an entry for every declared service and
-// refreshes the definition of services that are not running (a running one
+// refreshes the definition of services without a process (one that runs
 // keeps the definition it was started with until reload or restart).
 func (sv *serviceSupervisor) applyDefsLocked(p *podServices) {
 	for _, s := range p.cfg.Services {
@@ -490,12 +496,12 @@ func (sv *serviceSupervisor) applyDefsLocked(p *podServices) {
 		if st.orphan {
 			continue // reload decides
 		}
-		if !st.live() {
+		if !st.hasProcess() {
 			st.spec = s
 		}
 	}
 	for n, st := range p.svcs {
-		if _, ok := p.cfg.Service(n); !ok && !st.live() && !st.orphan {
+		if _, ok := p.cfg.Service(n); !ok && !st.hasProcess() && !st.orphan {
 			delete(p.svcs, n)
 		}
 	}
@@ -517,7 +523,7 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	if s == nil || s.orphan {
 		return fmt.Errorf("%w: %q is not declared in %s", ErrServiceNotFound, name, podsvc.ConfigPath)
 	}
-	if s.state == podsvc.StateRunning || s.state == podsvc.StateStarting {
+	if s.hasProcess() {
 		return nil
 	}
 	if p.cid == "" {
@@ -555,6 +561,20 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	s.exitedAt = nil
 	s.next = time.Time{}
 	return nil
+}
+
+// startAsLocked is startLocked, by request, with a definition that was checked:
+// whatever state the service is in, only def can be launched.
+func (sv *serviceSupervisor) startAsLocked(ctx context.Context, p *podServices, def podsvc.Service) error {
+	s := p.svcs[def.Name]
+	if s == nil { // new, or an orphan that a stop has just removed
+		s = &svcState{state: podsvc.StateStopped}
+		p.svcs[def.Name] = s
+	}
+	if !s.hasProcess() {
+		s.spec, s.orphan = def, false
+	}
+	return sv.startLocked(ctx, p, def.Name, true)
 }
 
 // stopLocked ends a service (TERM to its session, KILL after a grace
@@ -1098,17 +1118,22 @@ func (sv *serviceSupervisor) Action(ctx context.Context, pod model.Pod, name, ac
 	}
 	p.pod = pod
 	sv.syncLocked(ctx, p, cid, false)
-	var gated bool
+	var def *podsvc.Service // the checked definition, in mode "all"
 	var aerr error
 	if cid != "" && action != "stop" {
 		var cfg podsvc.Config
-		var found bool
+		var gated, found bool
 		gated, cfg, found, aerr = sv.checkManualLocked(ctx, p, true)
 		if aerr == nil && gated {
 			now := sv.now()
 			p.cfgKnown, p.cfgFound, p.cfgErr, p.cfgLoadedAt = true, found, "", &now
 			p.cfg = cfg
 			sv.applyDefsLocked(p)
+			if d, ok := cfg.Service(name); ok {
+				def = &d
+			} else {
+				aerr = fmt.Errorf("%w: %q is not declared in %s", ErrServiceNotFound, name, podsvc.ConfigPath)
+			}
 		}
 		if aerr == nil && !gated && (!p.cfgKnown || p.svcs[name] == nil) {
 			_ = sv.loadConfigLocked(ctx, p)
@@ -1123,15 +1148,20 @@ func (sv *serviceSupervisor) Action(ctx context.Context, pod model.Pod, name, ac
 	} else {
 		switch action {
 		case "start":
-			aerr = sv.startLocked(ctx, p, name, true)
+			if def != nil {
+				aerr = sv.startAsLocked(ctx, p, *def)
+			} else {
+				aerr = sv.startLocked(ctx, p, name, true)
+			}
 		case "stop":
 			aerr = sv.stopLocked(ctx, p, name)
 		case "restart":
 			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
-				if def, ok := p.cfg.Service(name); gated && ok && p.svcs[name] != nil {
-					p.svcs[name].spec = def // the one that was checked
+				if def != nil {
+					aerr = sv.startAsLocked(ctx, p, *def)
+				} else {
+					aerr = sv.startLocked(ctx, p, name, true)
 				}
-				aerr = sv.startLocked(ctx, p, name, true)
 			}
 		}
 	}
@@ -1181,18 +1211,12 @@ func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod
 		}
 		switch action {
 		case "start":
-			if !s.live() {
-				s.spec = ns
-				s.orphan = false
-			}
 			s.approved = &ns
-			aerr = sv.startLocked(ctx, p, name, true)
+			aerr = sv.startAsLocked(ctx, p, ns)
 		case "restart":
 			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
-				s.spec = ns
-				s.orphan = false
-				s.approved = &ns
-				aerr = sv.startLocked(ctx, p, name, true)
+				aerr = sv.startAsLocked(ctx, p, ns)
+				p.svcs[name].approved = &ns
 			}
 		}
 	}

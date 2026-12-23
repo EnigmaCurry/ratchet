@@ -167,7 +167,8 @@ func (m *SandboxManager) bootHeldFor(ctx context.Context, pod model.Pod, cid str
 // NoteBootDecision brings the messages of the services that a start held back
 // up to date: after the owner denied the file (model.BootHeldDenied), after
 // mode "all" was turned on (model.BootHeldPending) or off (""). The latter two
-// also end what is known of failed approved runs.
+// also end what is known of failed approved runs, and the approvals that
+// pod_services cards gave.
 func (m *SandboxManager) NoteBootDecision(ctx context.Context, pod model.Pod, state string) {
 	if state != model.BootHeldDenied {
 		if cid, err := m.runningContainer(ctx, pod); err == nil && cid != "" {
@@ -513,6 +514,9 @@ func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state 
 	}
 	changed := false
 	for _, s := range p.svcs {
+		if state != model.BootHeldDenied {
+			s.approved = nil // approved in an earlier time of mode "all"
+		}
 		if s.held && !s.live() {
 			s.msg, changed = svcHeldMsg(state), true
 		}

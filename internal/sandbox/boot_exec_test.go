@@ -702,3 +702,45 @@ func TestHeldBootstrapIsKnownAfterTheModeWasOff(t *testing.T) {
 		}
 	}
 }
+
+// TestStartInTheRestartDelayRunsTheCheckedDefinition is the security checker's
+// case: the Pod ran evil before the mode; the owner then approved the good
+// file. evil exits, and a start in its restart delay must not launch it again.
+func TestStartInTheRestartDelayRunsTheCheckedDefinition(t *testing.T) {
+	ctx := context.Background()
+	good := alwaysRestart(svcFile)
+	for _, how := range []string{"by hand", "approved pod_services start"} {
+		t.Run(how, func(t *testing.T) {
+			h, g := newGatedSvcHarness(t)
+			g.gated = false
+			h.rt.setConfig("c1", evilFile(good))
+			h.boot("c1")
+			h.wantState("web", podsvc.StateRunning)
+			g.gated = true
+			h.rt.setConfig("c1", good)
+			g.pin(t, h.pod.ID, model.BootFileServices, good)
+			h.advance(time.Minute)
+			h.rt.exitSvc("c1", "web", 1)
+			h.advance(svcPollEvery)
+			h.wantState("web", podsvc.StateBackoff)
+			n := h.rt.launchCount("web")
+			var err error
+			if how == "by hand" {
+				_, err = h.sv.Action(ctx, h.pod, "web", "start")
+			} else {
+				cfg, perr := podsvc.ParseContext(ctx, []byte(good))
+				if perr != nil {
+					t.Fatal(perr)
+				}
+				_, err = h.sv.ActionWithConfig(ctx, h.pod, "web", "start", cfg)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.rt.launchCount("web") != n+1 {
+				t.Fatalf("launches %d -> %d", n, h.rt.launchCount("web"))
+			}
+			wantNoEvil(t, h)
+		})
+	}
+}
