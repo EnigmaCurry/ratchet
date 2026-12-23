@@ -25,12 +25,12 @@ type optionForms struct {
 	single bool         // -name and --name are the same, and there are no bundles
 	starts bool         // single, and every option that begins like one counts, instead of every beginning of one
 	exact  string       // names of which only the whole one counts
-	plus   bool         // a word that begins with + is a command, as if typed
+	plus   bool         // + begins a command, as if typed, also behind options in one word
 }
 
 // lessForms: less carries out what stands behind a +, and there ! starts a program
-// and s writes a file.
-var lessForms = optionForms{kind: classWriter, short: "oO", long: "--log-file --LOG-FILE", plus: true}
+// and s writes a file. Settings of lesskey (-k) can set LESSOPEN, which names a program.
+var lessForms = optionForms{kind: classWriter, short: "oOk", long: "--log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content", plus: true}
 
 // plusPlace only goes to a place in the file: +F, +G, +20, ++50%.
 var plusPlace = regexp.MustCompile(`^\+\+?([0-9]*[gG%]?|F)$`)
@@ -46,6 +46,8 @@ var optionFormTables = map[string]optionForms{
 	"bzless":       lessForms,
 	"xzless":       lessForms,
 	"lzless":       lessForms,
+	"lz4less":      lessForms,
+	"zstless":      lessForms,
 	"zstdless":     lessForms,
 	"file":         {kind: classWriter, short: "C", valued: "mFefP", long: "--compile"},
 	"inotifywait":  {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
@@ -76,7 +78,7 @@ func (f optionForms) has(name string) bool {
 // find returns the first of the options in words, or "".
 func (f optionForms) find(words []parsedWord) string {
 	for _, w := range words[1:] {
-		if f.plus && strings.HasPrefix(w.text, "+") && !(isFixedWord(w) && plusPlace.MatchString(w.text)) {
+		if f.plus && w.text != "" && strings.ContainsRune("+-", rune(w.text[0])) && strings.Contains(w.text, "+") && !(isFixedWord(w) && plusPlace.MatchString(w.text)) {
 			return w.text
 		}
 		if len(w.text) < 2 || w.text[0] != '-' || w.text == "--" {
@@ -299,6 +301,9 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 	if f, ok := optionFormTables[prog]; ok && f.kind == classWriter {
 		if option := f.find(words); option != "" {
+			if f.plus && !strings.HasPrefix("--log-file", strings.ToLower(option)) && !strings.EqualFold(option, "-o") {
+				return say("%s with %s, which gives it commands or settings that can start a program or write files", progText(prog), word(option))
+			}
 			return say("%s with %s, which can write files or load settings or code", progText(prog), word(option))
 		}
 	}

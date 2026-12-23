@@ -175,14 +175,15 @@ export const WRITER_COMMANDS = Object.freeze([
 // test).
 export const FORM_COMMANDS = Object.freeze([
   "ab", "apt", "apt-get", "bzless", "cargo", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip", "journalctl",
-  "kubectl", "less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless", "yarn", "zless", "zstdless",
+  "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless", "yarn", "zless", "zstdless",
+  "zstless",
 ]);
 
 // Options that make a form of these programs one of those (formOptions in Go,
 // compared by a test).
 export const FORM_OPTIONS = Object.freeze({
   "ab": "-e -g",
-  "bzless": "-o -O --log-file --LOG-FILE",
+  "bzless": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
   "cargo": "--config",
   "eslint": "-o --fix --output-file",
   "fd": "-x -X --exec --exec-batch",
@@ -192,17 +193,19 @@ export const FORM_OPTIONS = Object.freeze({
   "gprof": "-s --sum",
   "inotifywait": "-o --outfile",
   "journalctl": "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files",
-  "less": "-o -O --log-file --LOG-FILE",
-  "lzless": "-o -O --log-file --LOG-FILE",
+  "less": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
+  "lz4less": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
+  "lzless": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
   "openssl": "-out --out -reqout --reqout -respout --respout -keyout --keyout -sess_out --sess_out -keylogfile --keylogfile -writerand --writerand -CAcreateserial --CAcreateserial -CAserial --CAserial -certsout --certsout -certout --certout -cacertsout --cacertsout -extracertsout --extracertsout -chainout --chainout -srvcertout --srvcertout -new --new -x509 --x509 -precert --precert -secret --secret -config --config -engine --engine -msgfile --msgfile -provider-path --provider-path -CA --CA -provider --provider",
-  "pager": "-o -O --log-file --LOG-FILE",
+  "pager": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
   "rg": "--pre --pre-glob --hostname-bin",
   "setterm": "-dump --dump -append --append",
   "ss": "-D -K --diag --kill",
   "tree": "-o -R --output",
-  "xzless": "-o -O --log-file --LOG-FILE",
-  "zless": "-o -O --log-file --LOG-FILE",
-  "zstdless": "-o -O --log-file --LOG-FILE",
+  "xzless": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
+  "zless": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
+  "zstdless": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
+  "zstless": "-o -O -k --log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content",
 });
 
 // The other way around: a form of these programs is one of those unless its options
