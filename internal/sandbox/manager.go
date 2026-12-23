@@ -1285,21 +1285,38 @@ func sortedEnv(m map[string]string) []string {
 
 // ownershipScript is the hardened root one-time fixup for unencrypted Pods: it
 // relabels a legacy root-owned /workspace volume to the unprivileged 1000:1000
-// user and records a sentinel so every later boot short-circuits in two stat
-// syscalls. `chown -hR --from=0:0` never follows symlinks out of /workspace and
-// only touches root-owned inodes. It is never run for encrypted Pods: their
-// mount script gives the ciphertext directory to 1000:1000 instead.
+// user, and skips that when ownershipMarker says an earlier boot did it.
+//
+// Everything below /workspace is the bot's, which may have made any of it a
+// symlink, so root creates and writes nothing there (backlog #187): it
+// only changes owners, of what is there and not of what a symlink points to.
+// `chown -hR --from=0:0` never follows symlinks out of /workspace and only
+// touches root-owned inodes; `chown -h` changes a symlinked .ratchet itself.
+// The marker is only looked at: a bot that fakes it leaves its own volume
+// unrepaired. The sandbox user writes it (ownershipMarkerScript).
+//
+// It is never run for encrypted Pods: their mount script gives the ciphertext
+// directory to 1000:1000 instead.
 const ownershipScript = `set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-mkdir -p /workspace /workspace/.ratchet
-if [ "$(stat -c '%u:%g' /workspace 2>/dev/null || true)" != "1000:1000" ] || [ "$(stat -c '%u:%g' /workspace/.ratchet/uid 2>/dev/null || true)" != "1000:1000" ]; then
+mkdir -p /workspace
+if [ "$(stat -c '%u:%g' /workspace 2>/dev/null || true)" != "1000:1000" ] || [ "$(stat -c '%u:%g' ` + ownershipMarker + ` 2>/dev/null || true)" != "1000:1000" ]; then
   chown -hR --from=0:0 1000:1000 /workspace
-  chown -h 1000:1000 /workspace /workspace/.ratchet
-  printf '1000:1000\n' > /workspace/.ratchet/uid
-  chown -h 1000:1000 /workspace/.ratchet/uid
+  chown -h 1000:1000 /workspace
+  chown -h 1000:1000 /workspace/.ratchet 2>/dev/null || true
 fi
 `
+
+// ownershipMarker, owned by 1000:1000, records that ownershipScript is done.
+const ownershipMarker = "/workspace/.ratchet/uid"
+
+// ownershipMarkerScript leaves ownershipMarker at the end of an unencrypted
+// Pod's stage B, so after a successful ownershipScript. It runs as the sandbox
+// user, so a redirected .ratchet leads it nowhere the bot cannot write itself;
+// a failure only makes the next boot repeat the fixup.
+const ownershipMarkerScript = `if [ "$(stat -c '%u:%g' ` + ownershipMarker + ` 2>/dev/null)" != "1000:1000" ]; then ` +
+	`( rm -f ` + ownershipMarker + ` && printf '1000:1000\n' > ` + ownershipMarker + ` ) 2>/dev/null; fi; true`
 
 // loginProfileLines are what a seeded ~/.profile holds, in the manner of
 // Debian's skel: tmux starts login shells, which read the first of
@@ -1356,6 +1373,9 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	// mise... resolve through the fixed PATH, never the bot's ~/.local/bin
 	// (backlog #121).
 	setup := bootstrapSetup(gate != nil)
+	if !pod.Encrypted {
+		setup += " ; " + ownershipMarkerScript
+	}
 	if m.getPodState(podKey(pod)).staging.Load() == 0 {
 		setup = removeStagedScript + setup
 	}

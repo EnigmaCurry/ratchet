@@ -57,7 +57,7 @@ const podEncryptedHardeningVersion = "v2"
 // set: CHOWN and DAC_OVERRIDE. The container runs as 1000:1000, which holds
 // no capabilities; these exist only for Ratchet's own root setup exec, the
 // one-time ownership fixup of an unencrypted volume (ownershipScript: chown
-// -hR through 0700 directories owned by 1000 and writes into them).
+// -hR through 0700 directories owned by 1000).
 //
 // Encrypted Pods keep the same set: their gocryptfs workspace is mounted
 // from the crypt helper container (crypt_helper.go), so nothing in the Pod
