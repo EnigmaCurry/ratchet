@@ -296,6 +296,12 @@ func TestCPULimitsAreWholeSteps(t *testing.T) {
 			t.Errorf("%v CPUs become %v, want %v", cpus, got, want)
 		}
 	}
+	// A container made by another version, or changed outside, can have parts of a step.
+	c := &ContainerInspect{}
+	c.HostConfig.NanoCPUs = 166_666_667
+	if got, _ := m.containerLimits(pods[0], c); got != 0.16666 {
+		t.Errorf("a container with 166666667 nano CPUs counts with %v, want 0.16666", got)
+	}
 	// As numbers, three tenths add up to a little more than 0.3.
 	tenth, q := 0.1, UserQuota{MaxTotalCPUs: 0.3}
 	if err := q.checkCPUs(tenth+tenth, tenth); err != nil {
