@@ -482,7 +482,7 @@ export function writerRuleNote(rule) {
   }
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
   const strong = "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
-  const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards.";
+  const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards. No rule can allow a command that always asks (such as npx or git stash drop).";
   const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
   const begins = (name) => start.startsWith(`${name} `);
   if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args))) return strong;
@@ -896,7 +896,7 @@ export function alwaysAllowUnavailableNote(prompt) {
   if (prompt.allow_pattern_exact_only && !prompt.matched_rule_pattern) {
     return "Always-allow is not offered: a command that can write files or start another program is covered by an Allow rule only when it is the whole command, and all of it is fixed text. Approve runs it once.";
   }
-  return "Always-allow is not offered: part of it is only known when it runs (a variable, wildcard, substitution or here-document), and Allow rules only cover fixed text. Approve runs it once.";
+  return "Always-allow is not offered: part of it is not fixed text (a variable, wildcard, substitution, braces or here-document), and Allow rules only cover fixed text. Approve runs it once.";
 }
 
 // commandBlockHTML shows a whole command. It is a finished .code-block, because

@@ -189,7 +189,7 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
     { botId: "b1", active: true, isOwner: true, nowMs: now }
   );
   assert.doesNotMatch(dynHTML, /bash-approval-always-allow/);
-  assert.match(dynHTML, /only known when it runs/i);
+  assert.match(dynHTML, /not fixed text \(a variable, wildcard, substitution, braces or here-document\)/i);
 
   // Destructive preset match enforces exact-match-only readonly pattern input.
   const exactOnlyHTML = renderBashApprovalCardHTML(
@@ -424,9 +424,9 @@ test("the card says why always-allow is not offered", () => {
   assert.match(note({ opaque: true }), /no rule could allow it\. Approve runs it once/);
   assert.match(note({ mode: "all" }), /rules do not count then/);
   assert.match(note({ trigger_commands: ["a", "b"] }), /more than one command in it needs approval/);
-  assert.match(note({ trigger_commands: ["a $X"] }), /only known when it runs/);
+  assert.match(note({ trigger_commands: ["a $X"] }), /not fixed text \(a variable, wildcard, substitution, braces or here-document\)/);
   assert.match(note({ trigger_commands: ["cp a b"], allow_pattern_exact_only: true }), /only when it is the whole command/);
-  assert.match(note({ trigger_commands: ["rm $X"], allow_pattern_exact_only: true, matched_rule_pattern: "rm -r *" }), /only known when it runs/);
+  assert.match(note({ trigger_commands: ["rm $X"], allow_pattern_exact_only: true, matched_rule_pattern: "rm -r *" }), /not fixed text \(a variable, wildcard, substitution, braces or here-document\)/);
   const offered = note({ can_always_allow: true, suggested_allow_pattern: "x" });
   assert.match(offered, /in any folder, not the rest of a longer script/);
   assert.ok(!offered.includes("not offered"));
@@ -516,7 +516,7 @@ test("allow rules with wildcards are marked when they match a command that can w
   for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg foo *", "every form of rg:"], ["/usr/bin/rg --pre *", "commands that can"], ["apt-get install *", "commands that can"], ["apt-get *", "every form of apt-get:"], ["docker run *", "commands that can"], ["docker *", "every form of docker:"], ["docker container *", "every form of docker:"], ["openssl cms *", "commands that can"], ["npx*", "npx itself: it always asks"]]) {
     assert.ok(writerRuleNote({ action: "allow", pattern }).startsWith(`Does not apply to ${start}`), pattern);
   }
-  for (const pattern of ["*", "p*", "git s*", "git *", "gh *"]) assert.match(writerRuleNote({ action: "allow", pattern }), /^Covers every command that begins like this/, pattern);
+  for (const pattern of ["*", "p*", "git s*", "git *", "gh *"]) assert.match(writerRuleNote({ action: "allow", pattern }), /^Covers every command that begins like this.* No rule can allow a command that always asks \(such as npx or git stash drop\)\.$/, pattern);
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(writerRuleNote(r), null, r.pattern);
   assert.equal(writerRuleNote({ action: "allow", pattern: "cp *", comment: "Added via Approve and always allow" }), null);
   assert.equal(writerRuleNote(null), null);
