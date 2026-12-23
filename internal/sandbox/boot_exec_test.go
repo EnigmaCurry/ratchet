@@ -146,14 +146,16 @@ func TestServiceLaunchKeepsTheBotsEnvForTheService(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		logFile := "var/log/services/" + name + ".log"
-		want := "mytool " + h.root + "/benv\n"
+		want := []string{"mytool " + h.root + "/benv\n"}
 		if name == "shell" {
-			want += "foo=bar x=1 path=" + strings.ReplaceAll(model.PodPath(), "/workspace", h.root) + "\n"
+			want = append(want, "foo=bar x=1 path="+strings.ReplaceAll(model.PodPath(), "/workspace", h.root)+"\n")
 		}
 		// The output goes through a pipe of its own, so it can come after the
-		// note that the service ended.
+		// note that the service ended, or the note between two lines of it.
+		want = append(want, "exited with code 0")
+		missing := func(line string) bool { return !strings.Contains(h.read(logFile), line) }
 		deadline := time.Now().Add(20 * time.Second)
-		for !strings.Contains(h.read(logFile), want) || !strings.Contains(h.read(logFile), "exited with code 0") {
+		for slices.ContainsFunc(want, missing) {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: want %q in: %s", name, want, h.read(logFile))
 			}
