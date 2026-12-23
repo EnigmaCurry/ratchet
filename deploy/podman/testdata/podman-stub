@@ -14,7 +14,7 @@
 # $STUB_RUN_FAIL is set; volume ls fails when $STUB_VOLUME_LS_FAIL is), and
 # other compose commands are logged to
 # $STUB_STATE/compose.
-# $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
+# $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
 # `compose ... down -v` deletes it, and removing an image without it fails.
 set -euo pipefail
@@ -99,7 +99,8 @@ compose() { # args after "compose"
     fi
     case "$ep" in
         cat) cat "$STUB_DATA${rest[0]#/data}" ;;
-        sh) [[ "${rest[0]}" == -c ]]; (cd "$STUB_DATA" && sh -c "${rest[1]//\/data/$STUB_DATA}") ;;
+        sh) [[ -z "${STUB_WIPE_FAIL:-}" ]] || { echo "podman-stub: wipe failed" >&2; exit 1; }
+            [[ "${rest[0]}" == -c ]]; (cd "$STUB_DATA" && sh -c "${rest[1]//\/data/$STUB_DATA}") ;;
         *) echo "podman-stub: unexpected compose run: $*" >&2; exit 99 ;;
     esac
 }

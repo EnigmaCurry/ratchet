@@ -256,7 +256,9 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
             podman_remove_selected
-            find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + 2>/dev/null || true
+            if [[ -d "$DATA_DIR" ]]; then
+                find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_DIR")
+            fi
             if ! pr_report_left; then
                 echo "==> Reset done, except for the resources above." >&2
                 exit 1
@@ -303,7 +305,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_DIR} (including the TLS certificate)?"
             bash ./deploy/podman/install.sh uninstall
             podman_remove_selected
-            rm -rf "$DATA_DIR"
+            pr_wipe "$DATA_DIR"
             if ! pr_report_left; then
                 echo "==> Destroy done, except for the resources above." >&2
                 exit 1
@@ -733,7 +735,8 @@ case "$ACTION" in
         remove_pod_resources
         echo "==> Wiping ratchet-data volume (keeping /data/tls)..."
         dc run --rm --no-deps -T --entrypoint sh ratchet -c \
-            'find /data -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + && ls -A /data'
+            'find /data -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + && ls -A /data' ||
+            PR_LEFT+=("data the ratchet-data volume")
         dc down --remove-orphans >/dev/null 2>&1 || true
         if ! pr_report_left; then
             echo "==> Reset done, except for the resources above." >&2

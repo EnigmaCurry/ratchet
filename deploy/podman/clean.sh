@@ -139,7 +139,7 @@ if [[ -n "$INSTANCE_ID" && -r "$PROD_ENV_FILE" ]]; then
     done < "$PROD_ENV_FILE"
 fi
 
-# The full wipe ends in rm -rf "$DATA_DIR": refuse a target that is not
+# The full wipe ends in deleting $DATA_DIR: refuse a target that is not
 # plainly a Ratchet data dir (/, $HOME or one of its ancestors, or a non-empty
 # dir with neither an instance-id nor a ratchet.db), so a stray
 # RATCHET_DATA_DIR in the repo .env cannot delete something else.
@@ -237,13 +237,12 @@ else
     if [[ ${#PR_IMGS[@]} -gt 0 ]]; then echo "  removing images: ${PR_IMGS[*]}"; fi
     if [[ "$PROD_INSTALLED" == "true" ]]; then
         echo "  keeping the $PHONON_VOLUME volume: the production Quadlet stack uses it"
-        rm -rf "$DATA_DIR"
-        echo "  removed: $DATA_DIR"
     else
         podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
-        rm -rf "$DATA_DIR"
-        echo "  removed: $PHONON_VOLUME volume, $DATA_DIR"
+        echo "  removing: $PHONON_VOLUME volume"
     fi
+    echo "  removing: $DATA_DIR"
+    pr_wipe "$DATA_DIR"
 fi
 
 if ! pr_report_left; then

@@ -251,6 +251,67 @@ func TestDeployLeftovers(t *testing.T) {
 	}
 }
 
+// TestWipeFailureStillReports (#175): when the data itself cannot be deleted,
+// the summary still names the instance id and every leftover.
+func TestWipeFailureStillReports(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	// lock puts a file that cannot be deleted into the data dir.
+	lock := func(t *testing.T, data string) {
+		t.Helper()
+		dir := filepath.Join(data, "locked")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	}
+	check := func(t *testing.T, out string, err error, data string) {
+		t.Helper()
+		_, summary, _ := strings.Cut(out, "could not remove volume ratchet-ws-a-1; by hand: ")
+		if err == nil || !strings.Contains(out, "Instance id: inst-a\n") || !strings.Contains(summary, "could not delete all of "+data) {
+			t.Errorf("not reported: %v\n%s", err, out)
+		}
+	}
+	run := cleanRun{resources: twoInstances("inst-a", "inst-ab"), env: []string{"STUB_RM_FAIL=volume ratchet-ws-a-1"}}
+	for _, action := range []string{"destroy", "reset"} {
+		t.Run("podman "+action, func(t *testing.T) {
+			data := instance(t, "inst-a", nil)
+			lock(t, data)
+			_, _, out, err := deployRun(t, run, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+data+"\n", action)
+			check(t, out, err, data)
+		})
+	}
+	t.Run("compose reset", func(t *testing.T) {
+		o, envFile := destroyRun(t, "compose", "inst-a", run)
+		o.env = append(o.env, "STUB_WIPE_FAIL=1")
+		_, _, out, err := deployRun(t, o, envFile, "reset")
+		check(t, out, err, "the ratchet-data volume")
+	})
+	for _, prod := range []bool{false, true} {
+		name := "clean"
+		if prod {
+			name = "clean beside production"
+		}
+		t.Run(name, func(t *testing.T) {
+			o := run
+			o.tools, o.dataDir, o.args = baseTools, instance(t, "inst-a", nil), []string{"--yes"}
+			if prod {
+				o.home = installUnit(t, "Volume=/other:/data")
+			}
+			lock(t, o.dataDir)
+			_, _, out, err := runCleanWith(t, o)
+			check(t, out, err, o.dataDir)
+		})
+	}
+}
+
 // TestDeployDestroyImageInUse: an image another container still uses is
 // refused by the engine (removal is unforced) and named.
 func TestDeployDestroyImageInUse(t *testing.T) {

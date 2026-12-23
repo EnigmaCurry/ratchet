@@ -27,7 +27,7 @@ PR_LEGACY_VOLS=() # unlabelled volumes matched by name only (see pr_settle_legac
 PR_IMGS=()        # extra-packages images to remove (see pr_select_images)
 PR_ID=""          # the instance id pr_select was given
 PR_UNLISTED=()    # kinds of resource the engine failed to list (see pr_lists_ok)
-PR_LEFT=()        # "KIND NAME" of what could not be removed (see pr_rm)
+PR_LEFT=()        # "KIND NAME" of what could not be removed (see pr_report_left)
 # When true, an unlabelled workspace volume of an ownerless Pod (named after
 # the slug alone, which another stack can share) is not taken but listed in
 # PR_SKIPPED_OWNERLESS; owned Pods' names carry a hash of the Pod id and stay
@@ -386,14 +386,19 @@ pr_rm() {
     return 0
 }
 
-# pr_report_left — print the instance id and each resource pr_rm could not
-# remove, with the command to do it by hand; fails when there is one.
+# pr_wipe DIR — delete a data directory; what stays goes to PR_LEFT, so a
+# failure cannot end the script before the summary.
+pr_wipe() { rm -rf "$1" || PR_LEFT+=("data $1"); }
+
+# pr_report_left — print the instance id and each thing in PR_LEFT, with the
+# command to remove it by hand; fails when there is one.
 pr_report_left() {
     local l
     pr_print_id
     for l in "${PR_LEFT[@]}"; do
         case "$l" in
             "container "*) echo "  could not remove $l; by hand: ${ENGINE[*]} rm -f ${l#* }" ;;
+            "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
             "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
             *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
         esac
