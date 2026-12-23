@@ -4322,10 +4322,10 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		removed = s.deletePodAndResources(dctx, pod) == nil
 		cancel()
 		if removed {
-			archive.stored = nil
+			archive.stored, archive.bots = nil, nil
 		}
 	}
-	kept := archive.keptSettings()
+	kept := archive.kept()
 	if errors.Is(err, model.ErrPodDeleted) {
 		kept = ""
 	}
@@ -4407,7 +4407,7 @@ func (s *Server) importPodArchive(rctx context.Context, pod model.Pod, body io.R
 	if archive.manifest != nil {
 		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest)
 		if rerr != nil {
-			archive.invalid = rerr
+			archive.invalid, archive.bots = rerr, restored
 			return resp, rerr
 		}
 		manifestRestored = true

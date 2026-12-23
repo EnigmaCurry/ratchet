@@ -397,6 +397,7 @@ type podArchiveImport struct {
 	heldGen  int64               // podPolicyState.changes after that
 	invalid  error               // the manifest was refused, or could not be restored
 	stored   []string            // the settings this import has stored
+	bots     []string            // when it failed: the bots it had restored
 	deadline time.Time           // of all that follows the upload; zero: that is not complete
 }
 
@@ -443,13 +444,16 @@ func (im *podArchiveImport) tellOwner(rctx context.Context, pod model.Pod, end m
 	}
 }
 
-// keptSettings is what the error of an import that failed says of the settings
-// it has stored: they stay.
-func (im *podArchiveImport) keptSettings() string {
-	if len(im.stored) == 0 {
-		return ""
+// kept is what the error of an import that failed says of the settings and bots it
+// has stored: they stay.
+func (im *podArchiveImport) kept() (text string) {
+	if len(im.stored) > 0 {
+		text = " (These settings of the Pod were set by the import before that, and stay: " + strings.Join(im.stored, ", ") + ".)"
 	}
-	return " (These settings of the Pod were set by the import before that, and stay: " + strings.Join(im.stored, ", ") + ".)"
+	if len(im.bots) > 0 {
+		text += " (These bots of the backup are in the Pod already, the last one perhaps without all of its chat, and stay: " + strings.Join(im.bots, ", ") + ".)"
+	}
+	return text
 }
 
 // applySettings stores what beforeExtract applies and returns the Pod before and
@@ -857,16 +861,16 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 		created, err := s.deps.Store.CreateBot(ctx, newBot)
 		if err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
+		restoredBots = append(restoredBots, name)
 		if bundle.Bot.ID != "" {
 			parentID[bundle.Bot.ID] = created.ID
 		}
 		parentChatModel[created.ID] = created.LLMModelID
 		if err := s.restoreBundleData(ctx, pod, created, bundle, parentID, newTaskID, newChainID); err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
-		restoredBots = append(restoredBots, name)
 	}
 
 	// 6. Restore child tasks, remapping parent_bot_id and preserving task_seq,
@@ -945,10 +949,10 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)
 		if err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
 		if err := s.restoreBundleData(ctx, pod, created, tb, parentID, newTaskID, newChainID); err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
 	}
 
@@ -960,7 +964,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				chainID = n
 			}
 			if err := s.deps.Store.RecordTaskChain(ctx, chainID, newID, pod.ID); err != nil {
-				return nil, nil, err
+				return restoredBots, nil, err
 			}
 		}
 	}
@@ -980,7 +984,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				continue
 			}
 			if _, err := st.CreatePreviewBookmark(ctx, model.PreviewBookmark{PodID: pod.ID, Name: name, Port: b.Port, Path: b.Path, CreatedAt: b.CreatedAt}); err != nil {
-				return nil, nil, err
+				return restoredBots, nil, err
 			}
 		}
 	}

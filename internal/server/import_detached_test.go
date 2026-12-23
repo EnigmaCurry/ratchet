@@ -191,11 +191,17 @@ func TestImportIntoAPodDeletedAtAnyStep(t *testing.T) {
 type tailSandbox struct {
 	*bootFakeSandbox
 	deadlines map[string]time.Time
+	limit     time.Duration // of the import; 0: long
+	slowList  bool          // ListWorkspaceDir takes until the deadline
 }
 
 func (f *tailSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
 	return f.bootFakeSandbox.ImportWorkspace7z(ctx, pod, src, func(ctx context.Context, m model.ArchiveManifest) (model.PodReader, error) {
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+		limit := f.limit
+		if limit == 0 {
+			limit = 20 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		f.deadlines["import"], _ = ctx.Deadline()
 		return apply(ctx, m)
@@ -203,6 +209,10 @@ func (f *tailSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src 
 }
 func (f *tailSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, path string) ([]model.WorkspaceEntry, error) {
 	f.deadlines["list"], _ = ctx.Deadline()
+	if f.slowList {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return f.bootFakeSandbox.ListWorkspaceDir(ctx, pod, path)
 }
 func (f *tailSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error {
@@ -219,6 +229,42 @@ func TestImportHasOneDeadline(t *testing.T) {
 	want := sb.deadlines["import"]
 	if d := sb.deadlines; want.IsZero() || !d["list"].Equal(want) || !d["reset"].Equal(want) {
 		t.Errorf("deadlines %v", d)
+	}
+}
+
+// slowStore takes until the deadline to create the bot "second".
+type slowStore struct{ *failingClearStore }
+
+func (s slowStore) CreateBot(ctx context.Context, b model.Bot) (model.Bot, error) {
+	if b.Name == "second" {
+		<-ctx.Done()
+		return b, ctx.Err()
+	}
+	return s.failingClearStore.CreateBot(ctx, b)
+}
+
+// TestImportSaysWhatTheDeadlineCost: a warning when only the last steps are
+// missing, else an error that names the bots that are there, unless the Pod went.
+func TestImportSaysWhatTheDeadlineCost(t *testing.T) {
+	body := archive(`{"pod":{"env":{"A":"b"}},"bots":[{"bot":{"id":"b9","name":"first"}},{"bot":{"id":"b8","name":"second"}}]}`, map[string]string{"a.txt": "a"})
+	b := newBootAPI(t)
+	sb := &tailSandbox{bootFakeSandbox: b.sb, deadlines: map[string]time.Time{}, limit: 2 * time.Second, slowList: true}
+	b.serveWith(b.fst, sb)
+	if w := b.importTo("p1", body, 200); len(w) != 1 || !strings.Contains(w[0], "took too long and was stopped before its end") {
+		t.Errorf("warnings %q", w)
+	}
+	for _, query := range []string{"", "?rollback_on_error=1"} {
+		b := newBootAPI(t)
+		sb := &tailSandbox{bootFakeSandbox: b.sb, deadlines: map[string]time.Time{}, limit: 2 * time.Second}
+		b.serveWith(slowStore{b.fst}, sb)
+		rec := b.importAs(context.Background(), query, body)
+		ans := rec.Body.String()
+		if rec.Code != 400 || !strings.Contains(ans, "took too long and was stopped") {
+			t.Errorf("%s: %d %s", query, rec.Code, ans)
+		}
+		if strings.Contains(ans, "and stay: first.)") != (query == "") || strings.Contains(ans, "stay") != (query == "") {
+			t.Errorf("%s: %s", query, ans)
+		}
 	}
 }
 
