@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,21 +21,15 @@ import (
 func slowEngine(t *testing.T, m *SandboxManager, f *fakeDocker, what string, slow func(ctx context.Context)) (finished <-chan struct{}) {
 	t.Helper()
 	done := make(chan struct{})
-	var once sync.Once
+	var first atomic.Bool
+	first.Store(true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && strings.Contains(r.URL.String(), what) {
-			once.Do(func() {
-				defer close(done)
-				body, _ := io.ReadAll(r.Body) // to its end, or a lost client goes unnoticed
-				slow(r.Context())
-				r = r.WithContext(context.WithoutCancel(r.Context()))
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				f.ServeHTTP(w, r)
-				r = nil
-			})
-			if r == nil {
-				return
-			}
+		if r.Method == http.MethodPost && strings.Contains(r.URL.String(), what) && first.CompareAndSwap(true, false) {
+			defer close(done)
+			body, _ := io.ReadAll(r.Body) // to its end, or a lost client goes unnoticed
+			slow(r.Context())
+			r = r.WithContext(context.WithoutCancel(r.Context()))
+			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		f.ServeHTTP(w, r)
 	}))
