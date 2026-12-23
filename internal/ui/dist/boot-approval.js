@@ -142,7 +142,7 @@ export function renderBootApprovalCardHTML(card, opts = {}) {
   // What startApproved in the sandbox does.
   const runsNow =
     card.kind === "services" && card.runs === "now"
-      ? "Approving starts the services that start with the Pod and are stopped or changed by this file, also one that someone stopped by hand. A running service that the file changes is stopped first, and one that the file no longer has is stopped for good."
+      ? "Approving starts the services that start with the Pod, if they are new, changed or stopped (also by hand). One that has exited or failed is started only if it changed. A running service that changed is stopped first, and one that the file no longer has is stopped for good. Changed means its command, folder or env."
       : "";
   const approveText = `${denied ? "Approve after all" : "Approve"}${card.runs === "now" ? " and run" : " (runs at the next Pod start)"}`;
   const diff = old ? diffHTML(old.text, text, esc) : null;
