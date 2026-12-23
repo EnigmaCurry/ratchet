@@ -508,6 +508,15 @@ export function canonicalizeBashApprovalPolicyForDiff(raw) {
   return normalizeBashApprovalPolicy(raw);
 }
 
+// bashApprovalPolicyToSave is the policy that saving a Pod's settings sends, or
+// undefined to leave it as it is: for a policy that was not touched. A mode the
+// owner chose is always sent, also when it is the one this page knows of: the
+// server can be changing it at that moment for another window.
+export function bashApprovalPolicyToSave(policy, known, chosen) {
+  const same = JSON.stringify(canonicalizeBashApprovalPolicyForDiff(policy)) === JSON.stringify(canonicalizeBashApprovalPolicyForDiff(known));
+  return chosen || !same ? policy : undefined;
+}
+
 export function validateBashApprovalPolicyDraft(draft) {
   const modeRaw = String((draft && draft.mode) || "off").trim().toLowerCase();
   if (modeRaw !== "off" && modeRaw !== "rules" && modeRaw !== "all") {

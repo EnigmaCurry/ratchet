@@ -2,7 +2,7 @@ import {
   STARTER_BASH_APPROVAL_RULES,
   MAX_BASH_APPROVAL_RULES,
   normalizeBashApprovalPolicy,
-  canonicalizeBashApprovalPolicyForDiff,
+  bashApprovalPolicyToSave,
   validateBashApprovalPolicyDraft,
   reorderRule,
   patternSubsumesAskRule,
@@ -21117,7 +21117,10 @@ function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
   if (!root || !pod || isNew) return;
   const modeSel = root.querySelector("#pod-ba-mode-select");
   if (!modeSel) return;
-  modeSel.addEventListener("change", () => syncPodBashApprovalModeUI(root));
+  modeSel.addEventListener("change", () => {
+    modeSel.dataset.chosen = "1";
+    syncPodBashApprovalModeUI(root);
+  });
   const listEl = root.querySelector("#pod-ba-rules-list");
   if (listEl && listEl.addEventListener) {
     listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
@@ -21226,6 +21229,7 @@ function loadPodBashApprovalPreset(root = $("#modal-root"), choice = "") {
   const modeSel = root.querySelector("#pod-ba-mode-select");
   if (modeSel && modeSel.value !== "rules") {
     modeSel.value = "rules";
+    modeSel.dataset.chosen = "1";
     syncPodBashApprovalModeUI(root);
   }
   const plan = planStarterPreset(collectPodBashApprovalDraftFromDOM(root).rules);
@@ -27293,10 +27297,9 @@ async function savePod(form) {
       baErrEl.textContent = "";
       baErrEl.hidden = true;
     }
-    const prevBA = canonicalizeBashApprovalPolicyForDiff(existing ? existing.bash_approval_policy : null);
-    const nextBA = canonicalizeBashApprovalPolicyForDiff(baCheck.policy);
-    if (JSON.stringify(nextBA) !== JSON.stringify(prevBA)) {
-      body.bash_approval_policy = baCheck.policy;
+    const policy = bashApprovalPolicyToSave(baCheck.policy, existing ? existing.bash_approval_policy : null, baModeSel.dataset.chosen === "1");
+    if (policy) {
+      body.bash_approval_policy = policy;
       bashApprovalChanged = true;
     }
   }
