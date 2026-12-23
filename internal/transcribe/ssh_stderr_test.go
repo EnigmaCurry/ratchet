@@ -2,6 +2,8 @@ package transcribe
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,31 +21,42 @@ func fakeSSH(t *testing.T, body string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// An ssh that exits at once has its stderr read while os/exec may still be
-// copying it: run with -race.
-func TestSSHConnReadsStderrOfExitedChild(t *testing.T) {
-	fakeSSH(t, "echo 'no route to stand-in' >&2; exit 255")
-	conn, err := sshSTTDialer("host.invalid", "8091")(context.Background(), "tcp", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+// An ssh that fails at once has its message in the very first error, every time:
+// from the connection, and through the HTTP client, whose Write can fail first.
+func TestSSHFailureCarriesStderr(t *testing.T) {
+	fakeSSH(t, "echo 'Permission denied (stand-in)' >&2; exit 255")
+	const want = "transcribe ssh: Permission denied (stand-in)"
+	const runs = 200
 
-	// stdout can reach EOF before the text has been copied, so read again until
-	// it is there.
-	const want = "transcribe ssh: no route to stand-in"
-	buf := make([]byte, 64)
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
-		n, err := conn.Read(buf)
-		if err == nil || n != 0 {
-			t.Fatalf("Read = %d, %v; want an error", n, err)
+	lost := map[string]int{}
+	for range runs {
+		conn, err := sshSTTDialer("host.invalid", "8091")(context.Background(), "tcp", "")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if strings.Contains(err.Error(), want) {
-			return
+		if _, err = conn.Read(make([]byte, 64)); err == nil || !strings.Contains(err.Error(), want) {
+			lost[fmt.Sprint(err)]++
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Read error = %v, want it to contain %q", err, want)
+		_ = conn.Close()
+	}
+	if len(lost) > 0 {
+		t.Errorf("Read: of %d errors, these lack %q: %v", runs, want, lost)
+	}
+
+	httpc := &http.Client{Transport: newSSHTransport("host.invalid", "8091")}
+	lost = map[string]int{}
+	for range runs {
+		resp, err := httpc.Post("http://stand-in/x", "text/plain", strings.NewReader("body"))
+		if err == nil {
+			resp.Body.Close()
+			t.Fatal("request succeeded")
 		}
+		if !strings.Contains(err.Error(), want) {
+			lost[err.Error()]++
+		}
+	}
+	if len(lost) > 0 {
+		t.Errorf("HTTP: of %d errors, these lack %q: %v", runs, want, lost)
 	}
 }
 

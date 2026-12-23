@@ -13,13 +13,11 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"os/exec"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
-	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
 // defaultModel is the Cohere Transcribe 2.0 checkpoint used when no model is
@@ -240,83 +238,11 @@ func newSSHTransport(target, remotePort string) *http.Transport {
 }
 
 // sshSTTDialer returns a DialContext that opens `ssh -W 127.0.0.1:<port>` to
-// the remote host. exec.Command (not CommandContext) is used intentionally so
+// the remote host. ctx only covers starting ssh, intentionally, so
 // pooled keep-alive connections survive after request #1's context finishes.
 func sshSTTDialer(target, remotePort string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, target}
-		cmd := exec.Command("ssh", args...)
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
-		}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			_ = stdin.Close()
-			return nil, err
-		}
-		var stderrBuf syncbuf.Buffer // read by sshConn.Read while the child may still write
-		cmd.Stderr = &stderrBuf
-		if err := cmd.Start(); err != nil {
-			_ = stdin.Close()
-			_ = stdout.Close()
-			return nil, fmt.Errorf("transcribe: start ssh: %w", err)
-		}
-		conn := &sshConn{cmd: cmd, stdin: stdin, stdout: stdout, stderr: &stderrBuf}
-		if err := ctx.Err(); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		return conn, nil
+		return sshconn.Dial(ctx, "transcribe", "ssh-stt", args...)
 	}
 }
-
-// sshConn adapts an `ssh -W` child process's stdin/stdout pipes into a net.Conn.
-type sshConn struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderr    *syncbuf.Buffer
-	closeOnce sync.Once
-}
-
-func (c *sshConn) Read(p []byte) (int, error) {
-	n, err := c.stdout.Read(p)
-	if err != nil && n == 0 && c.stderr != nil {
-		if se := strings.TrimSpace(c.stderr.String()); se != "" {
-			return 0, fmt.Errorf("transcribe ssh: %s (%w)", se, err)
-		}
-	}
-	return n, err
-}
-
-func (c *sshConn) Write(p []byte) (int, error) { return c.stdin.Write(p) }
-
-func (c *sshConn) CloseWrite() error { return c.stdin.Close() }
-
-func (c *sshConn) Close() error {
-	c.closeOnce.Do(func() {
-		_ = c.stdin.Close()
-		_ = c.stdout.Close()
-		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-			_, _ = c.cmd.Process.Wait()
-		}
-	})
-	return nil
-}
-
-func (c *sshConn) LocalAddr() net.Addr  { return sshAddr("ssh") }
-func (c *sshConn) RemoteAddr() net.Addr { return sshAddr("ssh-stt") }
-
-func (c *sshConn) SetDeadline(time.Time) error      { return nil }
-func (c *sshConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *sshConn) SetWriteDeadline(time.Time) error { return nil }
-
-type sshAddr string
-
-func (a sshAddr) Network() string { return string(a) }
-func (a sshAddr) String() string  { return string(a) }
