@@ -975,6 +975,7 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 			"Hostname": c.hostname,
 			"User":     c.user,
 			"Labels":   c.labels,
+			"Env":      c.env,
 		},
 		"NetworkSettings": map[string]any{"Networks": networks},
 		"HostConfig": map[string]any{

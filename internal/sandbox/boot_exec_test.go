@@ -742,6 +742,71 @@ func TestHeldBootstrapIsKnownAfterTheModeWasOff(t *testing.T) {
 		if h.m.BootFileUnrun(ctx, h.pod, "other", model.BootFileBootstrap) {
 			t.Error("another container")
 		}
+		// Each off tells it anew: nothing is held any more.
+		if err := h.g.st.ClearPodBootFiles(ctx, h.pod.ID); err != nil {
+			t.Fatal(err)
+		}
+		h.m.KeepBootUnrun(ctx, h.pod)
+		if h.m.BootFileUnrun(ctx, h.pod, cid, model.BootFileBootstrap) {
+			t.Error("the mark of an earlier time is still there")
+		}
+		// A held services.toml does not count for bootstrap.sh.
+		if v, err := h.g.CheckBoot(ctx, h.pod, cid, model.BootFile{Kind: model.BootFileServices, Runs: true, Content: []byte("x")}); err != nil || v.Held == "" {
+			t.Fatalf("%+v, %v", v, err)
+		}
+		h.m.KeepBootUnrun(ctx, h.pod)
+		if h.m.BootFileUnrun(ctx, h.pod, cid, model.BootFileBootstrap) {
+			t.Error("a held services.toml marks bootstrap.sh")
+		}
+	}
+}
+
+// TestUnrunMarkEndsWithTheRun (the security checker's case): approved, it ran;
+// also when the engine does not answer the next time the mode goes off.
+func TestUnrunMarkEndsWithTheRun(t *testing.T) {
+	ctx := context.Background()
+	for _, run := range []bool{true, false} {
+		h := newBootHarness(t)
+		h.write("A")
+		cid := h.start()
+		h.m.KeepBootUnrun(ctx, h.pod)
+		if !h.m.BootFileUnrun(ctx, h.pod, cid, model.BootFileBootstrap) {
+			t.Fatal("no mark")
+		}
+		if run {
+			f := h.g.decide(t, h.g.ask(t, h.pod.ID, model.BootFileBootstrap), true)
+			if err := h.m.RunApprovedBoot(ctx, h.pod, cid, f); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			gone, cancel := context.WithCancel(ctx)
+			cancel()
+			h.m.KeepBootUnrun(gone, h.pod)
+		}
+		if h.m.BootFileUnrun(ctx, h.pod, cid, model.BootFileBootstrap) {
+			t.Errorf("run %v: still marked", run)
+		}
+	}
+}
+
+// TestSSHSessionTZOfTheImage: used when the Pod sets none.
+func TestSSHSessionTZOfTheImage(t *testing.T) {
+	for podTZ, want := range map[string]string{"": "TZ=Image/Zone", "Pod/Zone": "TZ=Pod/Zone"} {
+		m, f := newTestManager(t, "", nil)
+		pod := testPod("tzimg")
+		if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		c := f.containers["ratchet-pod-tzimg"]
+		c.env = append(c.env, "TZ=Image/Zone")
+		f.mu.Unlock()
+		if podTZ != "" {
+			pod.Env = map[string]string{"TZ": podTZ}
+		}
+		if got := "TZ=" + m.podTZ(context.Background(), pod, c.id); got != want {
+			t.Errorf("Pod's TZ %q: %s, want %s", podTZ, got, want)
+		}
 	}
 }
 
@@ -793,6 +858,101 @@ func TestBootInstallTmpfsIsRootsAlone(t *testing.T) {
 	for _, o := range []string{"mode=0755", "nosuid", "nodev", "size=1m"} {
 		if !slices.Contains(opts, o) {
 			t.Errorf("tmpfs options %q lack %s", bootInstallTmpfsOpts, o)
+		}
+	}
+}
+
+// TestHeldMessageEndsWithTheContainer: what a row says of an approval is about
+// one container's start. Once that is gone nothing keeps it up to date, so it
+// must not stay, whatever happens to the mode while the Pod sleeps.
+func TestHeldMessageEndsWithTheContainer(t *testing.T) {
+	ctx := context.Background()
+	for _, denied := range []bool{false, true} {
+		for _, verified := range []bool{false, true} {
+			h, g := newGatedSvcHarness(t)
+			h.rt.setConfig("c1", svcFile)
+			h.rt.setConfig("c2", svcFile)
+			h.boot("c1")
+			if denied {
+				g.decide(t, g.ask(t, h.pod.ID, model.BootFileServices), false)
+				h.sv.noteHeld(ctx, h.pod, model.BootHeldDenied)
+			}
+			if s := h.wantState("web", podsvc.StateStopped); !strings.Contains(s.Message, "not started") {
+				t.Fatalf("message %q", s.Message)
+			}
+			if verified { // the sync of an approved call sees the change first
+				cfg, err := podsvc.ParseContext(ctx, []byte(svcFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := h.sv.get(h.pod)
+				h.sv.syncWithVerifiedConfigLocked(ctx, p, "c2", cfg)
+			} else {
+				h.sv.syncLocked(ctx, h.sv.get(h.pod), "c2", false)
+			}
+			if h.sv.anyHeld(ctx, h.pod, "c2") {
+				t.Errorf("verified %v: held in a container that held nothing", verified)
+			}
+			h.cid = ""
+			h.tick()
+			g.gated = false
+			h.sv.noteHeld(ctx, h.pod, "")
+			if s := h.wantState("web", podsvc.StateStopped); s.Message != "pod container stopped" {
+				t.Errorf("denied %v, verified %v: asleep, mode off: message %q", denied, verified, s.Message)
+			}
+			if s := h.svc("manual"); s.Message != "" {
+				t.Errorf("a service that was not held says %q", s.Message)
+			}
+		}
+	}
+}
+
+// TestHeldMessageFollowsAChangedFile: denied, edited, reloaded: it waits again.
+func TestHeldMessageFollowsAChangedFile(t *testing.T) {
+	ctx := context.Background()
+	h, g := newGatedSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	g.decide(t, g.ask(t, h.pod.ID, model.BootFileServices), false)
+	h.sv.noteHeld(ctx, h.pod, model.BootHeldDenied)
+	for _, c := range [][2]string{{svcFile, "denied"}, {evilFile(svcFile), "not approved yet"}} {
+		want := c[1]
+		h.rt.setConfig("c1", c[0])
+		st, err := h.sv.Reload(ctx, h.pod)
+		if !errors.Is(err, ErrStartupNotApproved) {
+			t.Fatal(err)
+		}
+		for _, s := range st.Services {
+			if s.Name == "web" && !strings.Contains(s.Message, want) {
+				t.Errorf("message %q, want %q", s.Message, want)
+			}
+		}
+	}
+}
+
+// TestMissingBashIsReported: RunBash starts the launcher detached and waits for
+// the exit file; a monitor has none and reads stderr.
+func TestMissingBashIsReported(t *testing.T) {
+	dir := t.TempDir()
+	script := strings.Replace(botShellLauncher, serverPathSh, "PATH="+dir, 1)
+	for _, bg := range []bool{true, false} {
+		logFile, exitFile := filepath.Join(dir, "log"), filepath.Join(dir, "exit")
+		cmd := exec.Command("/bin/sh", "-c", script, "sh", "true")
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		if bg {
+			cmd.Env = append(cmd.Env, "RATCHET_LOG="+logFile, "RATCHET_EXIT="+exitFile)
+		}
+		out, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 127 || !strings.Contains(string(out), "bash not found in the image's system folders") {
+			t.Fatalf("%v: %s", err, out)
+		}
+		if bg {
+			l, _ := os.ReadFile(logFile)
+			e, _ := os.ReadFile(exitFile)
+			if string(l) != string(out) || string(e) != "127\n" {
+				t.Fatalf("log %q, exit %q", l, e)
+			}
 		}
 	}
 }

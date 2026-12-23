@@ -34,15 +34,24 @@ func (g *pinGate) ApprovedBootContent(context.Context, model.Pod, string) ([]byt
 }
 func (g *pinGate) HeldBoot(context.Context, model.Pod, string) []model.BootHeld { return nil }
 
-// launchLog records the commands with which web was launched.
+// launchLog records the commands with which web was launched, and in all those
+// of web and api.
 type launchLog struct {
 	svcRuntime
-	cmds []string
+	cmds, all []string
+	during    func() // called in the next launch of web
 }
 
 func (l *launchLog) launch(ctx context.Context, cid string, pod model.Pod, s podsvc.Service, run string) (int, uint64, error) {
+	if s.Name != "other" {
+		l.all = append(l.all, s.Shell)
+	}
 	if s.Name == "web" {
 		l.cmds = append(l.cmds, s.Shell)
+		if f := l.during; f != nil {
+			l.during = nil
+			f()
+		}
 	}
 	return l.svcRuntime.launch(ctx, cid, pod, s, run)
 }
@@ -53,8 +62,17 @@ type stateCase struct {
 	log *launchLog
 }
 
+func serviceToml(name, cmd, restart string) string {
+	return fmt.Sprintf("[[service]]\nname = %q\ncommand = %q\nrestart = %q\n", name, cmd, restart)
+}
+
+// twoFile declares a second service, api, that goes through the same as web.
+func twoFile(cmd, restart string) string {
+	return webFile(cmd, restart) + serviceToml("api", cmd, restart)
+}
+
 func webFile(cmd, restart string) string {
-	return fmt.Sprintf("[[service]]\nname = \"web\"\ncommand = %q\nrestart = %q\n", cmd, restart)
+	return serviceToml("web", cmd, restart)
 }
 
 const otherFile = "[[service]]\nname = \"other\"\ncommand = \"x\"\n"
@@ -69,8 +87,12 @@ func newStateCase(t *testing.T) *stateCase {
 
 func (c *stateCase) web() *svcState { return c.h.sv.get(c.h.pod).svcs["web"] }
 
-// exit ends web's process, if there is one, in container cid.
+// exit ends the processes of web and api in container cid, and tells whether
+// web had one.
 func (c *stateCase) exit(cid string) bool {
+	if r := c.h.rt.ctr(cid).runs["api"]; r != nil && r.alive {
+		c.h.rt.exitSvc(cid, "api", 1)
+	}
 	if r := c.h.rt.ctr(cid).runs["web"]; r == nil || !r.alive {
 		return false
 	}
@@ -198,9 +220,9 @@ func TestServiceStatesAndActionsLaunchOnlyWhatWasChecked(t *testing.T) {
 		name, body         string
 		approved, declares bool
 	}{
-		{"approved", webFile("good", "always"), true, true},
+		{"approved", twoFile("good", "always"), true, true},
 		{"approved without web", otherFile, true, false},
-		{"not approved", webFile("unasked", "always"), false, true},
+		{"not approved", twoFile("unasked", "always"), false, true},
 	}
 	for _, f := range files {
 		cfg, err := podsvc.ParseContext(ctx, []byte(f.body))
@@ -219,7 +241,7 @@ func TestServiceStatesAndActionsLaunchOnlyWhatWasChecked(t *testing.T) {
 				if st.name == podsvc.StateExited {
 					restart = "no"
 				}
-				c.h.rt.setConfig("c1", webFile("old", restart))
+				c.h.rt.setConfig("c1", twoFile("old", restart))
 				c.g.gated = st.name == "held"
 				c.h.boot("c1")
 				want := podsvc.StateStopped
@@ -242,10 +264,10 @@ func TestServiceStatesAndActionsLaunchOnlyWhatWasChecked(t *testing.T) {
 				if f.approved {
 					c.g.pin = f.body
 				} else {
-					c.g.pin = webFile("good", "always")
+					c.g.pin = twoFile("good", "always")
 				}
 				c.h.rt.setConfig("c1", f.body)
-				c.log.cmds = nil
+				c.log.cmds, c.log.all = nil, nil
 
 				err := a.do(c, cfg, f.body)
 				n := 0
@@ -266,7 +288,7 @@ func TestServiceStatesAndActionsLaunchOnlyWhatWasChecked(t *testing.T) {
 				c.h.advance(time.Minute)
 				c.exit(c.h.cid)
 				c.waitLong()
-				for _, cmd := range c.log.cmds {
+				for _, cmd := range c.log.all {
 					if cmd != "good" || !f.approved || !f.declares {
 						t.Errorf("%s: launched %q", name, cmd)
 					}
@@ -274,6 +296,137 @@ func TestServiceStatesAndActionsLaunchOnlyWhatWasChecked(t *testing.T) {
 			}
 			t.Logf("%-21s| %-8s| %s", f.name, st.name, strings.Join(row, ", "))
 		}
+	}
+}
+
+// modeOffAndOn changes the mode twice while something else has the services lock,
+// or is about to take it.
+func (c *stateCase) modeOffAndOn() {
+	p := c.h.sv.get(c.h.pod)
+	if p.mu.TryLock() {
+		defer p.mu.Unlock()
+	}
+	for _, state := range []string{"", model.BootHeldPending} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		c.h.sv.noteHeld(ctx, c.h.pod, state)
+		cancel()
+	}
+}
+
+// TestAModeChangeDuringAnApprovedCallEndsItsApproval: the call goes on, but
+// approves no restart.
+func TestAModeChangeDuringAnApprovedCallEndsItsApproval(t *testing.T) {
+	ctx := context.Background()
+	file := webFile("good", "always")
+	cfg, err := podsvc.ParseContext(ctx, []byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"start", "restart", "reload"} {
+		for _, when := range []string{"never", "Pod start", "launch"} {
+			c := newStateCase(t)
+			c.g.gated = true
+			c.h.rt.setConfig("c1", file)
+			ensure := c.h.sv.ensure
+			switch when {
+			case "launch":
+				c.log.during = c.modeOffAndOn
+			case "Pod start":
+				c.h.sv.ensure = func(ctx context.Context, pod model.Pod) (string, error) {
+					c.modeOffAndOn()
+					return ensure(ctx, pod)
+				}
+			}
+			if action == "reload" {
+				_, err = c.h.sv.ReloadWithConfig(ctx, c.h.pod, cfg)
+			} else {
+				_, err = c.h.sv.ActionWithConfig(ctx, c.h.pod, "web", action, cfg)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.h.advance(time.Minute)
+			c.exit("c1")
+			c.waitLong()
+			if want := map[string]int{"never": 2}[when]; len(c.log.cmds) != max(want, 1) {
+				t.Errorf("%s, mode changed at %s: launched %q", action, when, c.log.cmds)
+			}
+		}
+	}
+}
+
+// TestUndeclaredRunningServiceCanBeStopped: restart refuses and leaves it alone.
+func TestUndeclaredRunningServiceCanBeStopped(t *testing.T) {
+	ctx := context.Background()
+	for _, approved := range []bool{true, false} {
+		c := newStateCase(t)
+		c.h.rt.setConfig("c1", webFile("old", "always"))
+		c.h.boot("c1")
+		c.g.gated, c.g.pin = true, "x"
+		want := ErrStartupNotApproved
+		if approved {
+			c.g.pin, want = otherFile, ErrServiceNotFound
+		}
+		c.h.rt.setConfig("c1", otherFile)
+		if _, err := c.h.sv.Action(ctx, c.h.pod, "web", "restart"); !errors.Is(err, want) {
+			t.Fatalf("approved %v: %v", approved, err)
+		}
+		c.h.wantState("web", podsvc.StateRunning)
+		if _, err := c.h.sv.Action(ctx, c.h.pod, "web", "stop"); err != nil {
+			t.Fatal(err)
+		}
+		if c.exit("c1") {
+			t.Fatal("the process is still there")
+		}
+	}
+}
+
+// TestApprovingAfterAServiceWasStartedInModeOff: the start held web and other;
+// in mode off a changed web was started. In mode all other still waits while web
+// runs, so the card has to be true for both (its words: boot-approval.test.mjs).
+// Approving does what the card says.
+func TestApprovingAfterAServiceWasStartedInModeOff(t *testing.T) {
+	ctx := context.Background()
+	c := newStateCase(t)
+	c.g.gated = true
+	c.h.rt.setConfig("c1", webFile("first", "always")+otherFile)
+	c.h.boot("c1")
+	c.g.gated = false
+	c.h.sv.noteHeld(ctx, c.h.pod, "")
+	unasked := webFile("unasked", "always") + otherFile
+	c.h.rt.setConfig("c1", unasked)
+	if _, err := c.h.sv.Reload(ctx, c.h.pod); err != nil {
+		t.Fatal(err)
+	}
+	c.g.gated = true
+	c.h.sv.noteHeld(ctx, c.h.pod, model.BootHeldPending)
+	c.h.wantState("web", podsvc.StateRunning)
+	c.h.wantState("other", podsvc.StateStopped)
+	if !c.h.sv.anyHeld(ctx, c.h.pod, "c1") {
+		t.Fatal("other does not wait any more")
+	}
+	n := len(c.log.cmds)
+	if err := c.h.sv.startApproved(ctx, c.h.pod, "c1", []byte(unasked)); err != nil {
+		t.Fatal(err)
+	}
+	c.h.wantState("other", podsvc.StateRunning)
+	if len(c.log.cmds) != n {
+		t.Fatal("web, which the file does not change, was started again")
+	}
+	// One that was stopped by hand starts, a changed one is replaced, and one
+	// that is gone from the file ends.
+	if _, err := c.h.sv.Action(ctx, c.h.pod, "other", "stop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.h.sv.startApproved(ctx, c.h.pod, "c1", []byte(webFile("good", "always")+otherFile)); err != nil {
+		t.Fatal(err)
+	}
+	c.h.wantState("other", podsvc.StateRunning)
+	if got := c.log.cmds[n:]; !slices.Equal(got, []string{"good"}) {
+		t.Fatalf("web launched %q", got)
+	}
+	if err := c.h.sv.startApproved(ctx, c.h.pod, "c1", []byte(otherFile)); err != nil || c.exit("c1") {
+		t.Fatalf("web still runs (%v)", err)
 	}
 }
 
@@ -293,8 +446,7 @@ func TestAnApprovalDoesNotOutliveTheMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		if off {
-			c.h.sv.noteHeld(context.Background(), c.h.pod, "")
-			c.h.sv.noteHeld(context.Background(), c.h.pod, model.BootHeldPending)
+			c.modeOffAndOn()
 		}
 		c.log.cmds = nil
 		c.h.advance(time.Minute)
