@@ -738,6 +738,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
+	m.dropStaleIDLocked(ctx, ps, pod)
+
 	// 3. Reuse the running container (and sidecar firewall in standard/strict)
 	// if it is alive, runs as the unprivileged user, matches the target image
 	// and expected NetworkMode, and is FUSE-mounted when encrypted.
@@ -3496,6 +3498,7 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 	if ps.containerID == "" {
 		return false, nil
 	}
+	m.dropStaleIDLocked(ctx, ps, pod)
 	insp, err := m.docker.InspectContainer(ctx, ps.containerID)
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		var stale string
@@ -3762,9 +3765,55 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	ps.pod = pod
-	ps.containerID = insp.ID
+	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil || insp == nil {
+		return reaped, err
+	}
+	ps.seePod(pod)
 	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false), nil
+}
+
+// trackLocked records in ps the Pod's running container and returns it, or nil when
+// none runs. seen was inspected before the wait for ps.mu, whose holder can have
+// replaced it since: it is inspected again unless ps knows it, so that a dead id
+// never takes the place of the container's. Caller must hold ps.mu.
+func (m *SandboxManager) trackLocked(ctx context.Context, ps *podState, pod model.Pod, seen *ContainerInspect) (*ContainerInspect, error) {
+	if ps.containerID == seen.ID {
+		return seen, nil
+	}
+	insp, err := m.inspectPodContainer(ctx, pod)
+	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ps.containerID = insp.ID
+	return insp, nil
+}
+
+// dropStaleIDLocked makes ps.containerID the Pod's running container when the engine
+// no longer knows the one it named: that id being gone says nothing of the container
+// that has the Pod's name now, which must not be removed for it. Caller must hold
+// ps.mu.
+func (m *SandboxManager) dropStaleIDLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	if ps.containerID == "" {
+		return
+	}
+	if _, err := m.docker.InspectContainer(ctx, ps.containerID); !errors.Is(err, ErrNotFound) {
+		return
+	}
+	if insp, err := m.inspectPodContainer(ctx, pod); err == nil && insp.State.Running {
+		ps.containerID = insp.ID
+	}
+}
+
+// seePod is for a caller that only reads the Pod's state: its copy of the Pod can be
+// older than the one the container was started with, whose env the services get.
+// Caller must hold ps.mu.
+func (ps *podState) seePod(pod model.Pod) {
+	if podKey(ps.pod) == "" {
+		ps.pod = pod
+	}
 }
 
 // buildRunningStatusLocked assembles a full PodVMStatus for a running
@@ -4175,8 +4224,13 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	ps.pod = pod
-	ps.containerID = insp.ID
+	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil {
+		return model.PodVMStatus{}, err
+	}
+	if insp == nil {
+		return m.reapedStatus(pod), nil
+	}
+	ps.seePod(pod)
 
 	m.updateStatsLocked(ctx, ps, insp.ID)
 	now := time.Now()
@@ -5341,8 +5395,10 @@ func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod mode
 	}
 	ps := m.getPodState(podKey(pod))
 	ps.mu.Lock()
-	ps.containerID = insp.ID
-	ps.mu.Unlock()
+	defer ps.mu.Unlock()
+	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil || insp == nil {
+		return "", err
+	}
 	return insp.ID, nil
 }
 
@@ -5354,24 +5410,14 @@ func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (
 			return false, nil
 		}
 	}
-	insp, err := m.inspectPodContainer(ctx, pod)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
+	cid, err := m.resolveRunningContainerID(ctx, pod)
+	if err != nil || cid == "" {
 		return false, err
 	}
-	if !insp.State.Running {
-		return false, nil
-	}
-	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	ps.containerID = insp.ID
-	ps.mu.Unlock()
 
 	tctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
 	defer cancel()
-	_, _, code, err := m.execInContainer(tctx, insp.ID, cleanUserExec(ExecConfig{
+	_, _, code, err := m.execInContainer(tctx, cid, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 	}, nil, "sh", "-c", `tmux -S `+webTermTmuxSocket+` has-session -t main 2>/dev/null`), false)
@@ -5515,24 +5561,14 @@ func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (in
 			return 0, nil
 		}
 	}
-	insp, err := m.inspectPodContainer(ctx, pod)
-	if errors.Is(err, ErrNotFound) {
-		return 0, nil
-	}
-	if err != nil {
+	cid, err := m.resolveRunningContainerID(ctx, pod)
+	if err != nil || cid == "" {
 		return 0, err
 	}
-	if !insp.State.Running {
-		return 0, nil
-	}
-	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	ps.containerID = insp.ID
-	ps.mu.Unlock()
 
 	sctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
 	defer cancel()
-	stdout, _, _, err := m.execInContainer(sctx, insp.ID, cleanUserExec(ExecConfig{
+	stdout, _, _, err := m.execInContainer(sctx, cid, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 	}, nil, "sh", "-c", stopTmuxScript), false)
@@ -5948,6 +5984,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	}
 	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
 	defer pcancel()
+	m.dropStaleIDLocked(probe, ps, ps.pod)
 	cid := ps.containerID
 	top, err := m.docker.ContainerTop(probe, cid)
 	if err != nil {
