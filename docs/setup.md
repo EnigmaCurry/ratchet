@@ -55,9 +55,83 @@ Supported `RATCHET_TLS_MODE` values:
 | Mode | How it gets a certificate | Ports needed |
 | :--- | :--- | :--- |
 | `selfsigned` *(default)* | Auto-generated persistent self-signed ECDSA cert (local dev/LAN) | `127.0.0.1:8443` |
-| `acme-alpn` | Let's Encrypt TLS-ALPN-01 (works directly or through Traefik TCP TLS passthrough) | `:443` (or `:8443` behind passthrough) |
-| `acme-dns` | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 443 required) | `:443` (or any port) |
-| `files` | Existing PEM cert/key files (`RATCHET_TLS_CERT_FILE`, `RATCHET_TLS_KEY_FILE`, reloadable via `SIGHUP`) | `:443` (or any port) |
+| `acme-alpn` *(recommended)* | Let's Encrypt TLS-ALPN-01 (works directly or through Traefik TCP TLS passthrough) | `:443` (or `:8443` behind passthrough) |
+| `acme-dns` *(recommended)* | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 443 required) | `:443` (or any port) |
+| `files` | Your own PEM certificate and key files, when ACME is not possible (see [Using your own certificate](#using-your-own-certificate-tls-mode-files)) | `:443` (or any port) |
+
+### Using your own certificate (TLS mode `files`)
+
+Use `acme-alpn` or `acme-dns` if you can: Ratchet then gets a certificate for
+its own name and renews it by itself. `acme-dns` needs no inbound port. `files`
+is the fallback for a private CA, or for a host that cannot use ACME. Renewing
+the certificate is then up to you.
+
+**Do not copy a shared wildcard private key onto the Ratchet host.** Anyone who
+gets that key can impersonate every name the wildcard covers, not only Ratchet.
+Issue a certificate for Ratchet's hostname alone, with its own key. (Pod Preview
+does need a wildcard; issue one for the preview domain only, see
+[Pod Preview](#pod-preview).)
+
+`files` mode needs both paths, and Ratchet refuses to start if either is empty:
+
+```
+RATCHET_TLS_MODE=files
+RATCHET_TLS_CERT_FILE=/data/tls/fullchain.pem
+RATCHET_TLS_KEY_FILE=/data/tls/privkey.pem
+```
+
+`just config` asks for them. For the standalone binary, pass `--tls-cert-file`
+and `--tls-key-file` to `ratchet init --tls-mode files`. The certificate file
+holds the server certificate followed by any intermediates.
+
+- **Where to put the files.** With Docker Compose and Podman the paths are the
+  ones *inside the container*. Use `/data/tls`: it is in the persistent data
+  volume, and `just reset` keeps it. The standalone binary takes any path on the
+  host.
+- **They must exist before the first start in `files` mode.** Ratchet loads the
+  pair at startup and exits if a file is missing or unreadable, or if the key
+  does not match. The container (or systemd unit) then restarts in a loop until
+  you fix it.
+- **The key must be readable by the user Ratchet runs as**, which is not root.
+  In the Docker image that is `ratchet`; with Podman it is your own user on the
+  host; for the standalone system service it is the unit's `User=`. Make the key
+  mode `0600` and owned by that user. A key that `docker cp` left owned by root
+  with mode `0600` will not load.
+- **Renewal needs no restart.** Replace both files. Ratchet looks for changes
+  when a new TLS connection arrives, at most every 5 seconds, so the new
+  certificate is in use within about 5 seconds. `SIGHUP` reloads at once
+  (`systemctl reload ratchet` for the standalone unit). If the new pair does not
+  load, Ratchet keeps serving the old one until it restarts.
+
+**Docker Compose.** The files live in the `ratchet-data` volume, which the first
+install creates. So install once with `RATCHET_TLS_MODE=selfsigned`, then copy the
+files in as the container's own user, which gives them the right owner:
+
+```bash
+# On the Docker host or context you deploy to; the container name is
+# <RATCHET_PROJECT_NAME>-ratchet-1.
+docker exec -i ratchet-ratchet-1 sh -c 'cat > /data/tls/fullchain.pem' < fullchain.pem
+docker exec -i ratchet-ratchet-1 sh -c 'umask 077 && cat > /data/tls/privkey.pem' < privkey.pem
+```
+
+Then set `RATCHET_TLS_MODE=files` and the two paths (`just config`), and run
+`just install` again.
+
+**Podman.** `/data` is a directory on the host, so put the files there before you
+install:
+
+```bash
+mkdir -p ~/.local/share/ratchet-podman/data/tls   # or your --data-dir
+install -m 644 fullchain.pem ~/.local/share/ratchet-podman/data/tls/
+install -m 600 privkey.pem ~/.local/share/ratchet-podman/data/tls/
+```
+
+Then set the mode and the two `/data/tls/...` paths with `just config` and run
+`just install`. The installer refuses `files` mode if either path is empty.
+
+**Standalone.** `ratchet --env-file ... doctor` checks that the pair loads and
+when it expires. Run it as the service's user, so that it also proves the key is
+readable.
 
 ### First-boot passkey enrollment & inviting users
 
