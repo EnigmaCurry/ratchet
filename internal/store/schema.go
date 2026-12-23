@@ -609,4 +609,25 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_bash_approvals_pod_status ON bash_approvals(pod_id, status);`,
 	`CREATE INDEX IF NOT EXISTS idx_bash_approvals_pending_exp ON bash_approvals(status, expires_at) WHERE status = 'pending';`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_bash_approvals_one_pending_per_bot ON bash_approvals(bot_id) WHERE status = 'pending';`,
+
+	// A Pod's start-up files in bash approval mode "all": per file the content
+	// the owner last approved (pin_*) and at most one approval, open or denied
+	// (ask_*). pin_json and ask_json (hash and content) are sealed under the
+	// Pod DEK on encrypted Pods; the rest is plaintext so a locked Pod's
+	// pending approvals can be counted.
+	`CREATE TABLE IF NOT EXISTS pod_boot_files (
+		pod_id        TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		kind          TEXT NOT NULL,
+		pin_json      TEXT NOT NULL DEFAULT '',
+		pinned_by     TEXT NOT NULL DEFAULT '',
+		pinned_at     INTEGER NOT NULL DEFAULT 0,
+		ask_id        TEXT NOT NULL DEFAULT '',
+		ask_status    TEXT NOT NULL DEFAULT '',
+		ask_json      TEXT NOT NULL DEFAULT '',
+		ask_container TEXT NOT NULL DEFAULT '',
+		ask_at        INTEGER NOT NULL DEFAULT 0,
+		decided_by    TEXT NOT NULL DEFAULT '',
+		decided_at    INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (pod_id, kind)
+	);`,
 }
