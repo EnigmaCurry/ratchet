@@ -513,10 +513,15 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 		f.eng.budgetPauseMu.Lock()
 		f.eng.budgetReleaseAll = false
 		clear(f.eng.budgetReleasePending)
-		f.eng.budgetPauseMu.Unlock()
-		for i := 0; i < 260; i++ {
-			f.eng.enqueueBudgetReleaseSweep(fmt.Sprintf("u-other-%d", i), fmt.Sprintf("m-other-%d", i))
+		for i := 0; i < maxScopedBudgetReleaseKeys; i++ {
+			f.eng.budgetReleasePending[budgetReleaseKey{
+				spenderUserID: fmt.Sprintf("u-other-%d", i),
+				modelRowID:    fmt.Sprintf("m-other-%d", i),
+			}] = struct{}{}
 		}
+		f.eng.budgetPauseMu.Unlock()
+		// One more distinct key overflows maxScopedBudgetReleaseKeys -> budgetReleaseAll=true.
+		f.eng.enqueueBudgetReleaseSweep("u-other-overflow", "m-other-overflow")
 		waitUntil(t, 3*time.Second, ">256 key fallback resumes bot3", func() bool {
 			p, _ := f.st.GetBotBudgetPause(ctx, bot3.ID)
 			return p == nil
