@@ -73,6 +73,17 @@ func runInstall(t *testing.T, envFile string, args ...string) (ratchetEnv, stubL
 	return string(env), string(logged), string(b), err
 }
 
+// notForwarded are the RATCHET_TLS_* variables deliberately kept out of the
+// containers.
+var notForwarded = map[string]bool{
+	// Where ACME keeps its account and certificates. An .env that sets it (for
+	// `just run`, say, with a host path) would move that storage inside the
+	// container: a path outside the /data volume loses the certificates each
+	// time the container is recreated, and one the container user cannot create
+	// keeps it restarting. The default, /data/tls/certmagic, is right there.
+	"RATCHET_TLS_STORAGE_DIR": true,
+}
+
 // serverTLSKeys are the RATCHET_TLS_* variables the server's Go code names.
 func serverTLSKeys(t *testing.T) []string {
 	t.Helper()
@@ -107,9 +118,15 @@ func serverTLSKeys(t *testing.T) []string {
 }
 
 // TestTLSEnvForwarded (#171): every RATCHET_TLS_* variable the server reads
-// reaches it from .env, through the Compose file and the Podman installer.
+// is passed on by the Compose file and the Podman installer, except those in
+// notForwarded, which neither passes on.
 func TestTLSEnvForwarded(t *testing.T) {
 	keys := serverTLSKeys(t)
+	for k := range notForwarded {
+		if !set(keys)[k] {
+			t.Errorf("notForwarded lists %s, which the server does not read", k)
+		}
+	}
 
 	t.Run("compose", func(t *testing.T) {
 		raw, err := os.ReadFile("../docker-compose.yml")
@@ -126,6 +143,12 @@ func TestTLSEnvForwarded(t *testing.T) {
 		}
 		env := file.Services["ratchet"].Environment
 		for _, k := range keys {
+			if notForwarded[k] {
+				if v, ok := env[k]; ok {
+					t.Errorf("docker-compose.yml: the ratchet service sets %s=%q; see notForwarded", k, v)
+				}
+				continue
+			}
 			if !strings.HasPrefix(env[k], "${"+k+":-") {
 				t.Errorf("docker-compose.yml: the ratchet service does not forward %s (got %q)", k, env[k])
 			}
@@ -154,6 +177,12 @@ func TestTLSEnvForwarded(t *testing.T) {
 		}
 		lines := set(strings.Split(got, "\n"))
 		for _, k := range keys {
+			if notForwarded[k] {
+				if strings.Contains(got, k) {
+					t.Errorf("install.sh writes %s to ratchet.env; see notForwarded:\n%s", k, got)
+				}
+				continue
+			}
 			if !lines[k+"="+vals[k]] {
 				t.Errorf("install.sh does not write %s=%s to ratchet.env:\n%s", k, vals[k], got)
 			}

@@ -492,7 +492,6 @@ log "Writing $RUNTIME_ENV_FILE ..."
     emit_env RATCHET_ACME_STAGING
     emit_env RATCHET_TLS_CERT_FILE
     emit_env RATCHET_TLS_KEY_FILE
-    emit_env RATCHET_TLS_STORAGE_DIR
     # Ingress/auth hardening
     emit_env RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS
     emit_env RATCHET_MAX_BOT_HOPS
