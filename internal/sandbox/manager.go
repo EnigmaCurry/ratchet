@@ -310,6 +310,10 @@ type podState struct {
 	reaping    atomic.Bool
 	statting   atomic.Bool
 
+	// removals counts RemovePodResources calls that delete the Pod for good.
+	// While it is not 0, nothing is created for the Pod (checkNotDeleted).
+	removals atomic.Int32
+
 	// detachGen counts DetachEncryptedWorkspace calls, made without ps.mu:
 	// a boot that read the DEK before one undoes its own mount.
 	detachGen atomic.Uint64
@@ -522,6 +526,17 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	return ps
 }
 
+// checkNotDeleted refuses to create anything for a Pod that is being or has been
+// deleted: a late write or command would leave containers and a volume behind
+// that belong to no Pod. Call it holding ps.mu or ps.buildMu, which
+// RemovePodResources takes after it marked the Pod.
+func (ps *podState) checkNotDeleted() error {
+	if ps.removals.Load() > 0 {
+		return model.ErrPodDeleted
+	}
+	return nil
+}
+
 // EnsurePodResources boots the pod's volume, network and container on demand.
 func (m *SandboxManager) EnsurePodResources(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
@@ -534,6 +549,9 @@ func (m *SandboxManager) EnsurePodResources(ctx context.Context, pod model.Pod) 
 
 // ensureLocked performs the idempotent boot sequence. Caller must hold ps.mu.
 func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod model.Pod) (string, error) {
+	if err := ps.checkNotDeleted(); err != nil {
+		return "", err
+	}
 	policy, err := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy)
 	if err != nil {
 		return "", fmt.Errorf("invalid pod egress policy: %w", err)
@@ -4119,6 +4137,9 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	ps := m.getPodState(podKey(pod))
 	ps.buildMu.Lock()
 	defer ps.buildMu.Unlock()
+	if err := ps.checkNotDeleted(); err != nil {
+		return "", err
+	}
 
 	if len(cleanPkgs) == 0 {
 		baseImg := m.podBaseSandboxImage(pod)
@@ -4695,8 +4716,13 @@ func markJobsKilledLocked(ps *podState) {
 }
 
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
+// With removeVolume the Pod is being deleted: from the call on, nothing is
+// created for it again (ErrPodDeleted), unless UndoPodRemoval is called.
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	ps := m.getPodState(podKey(pod))
+	if removeVolume {
+		ps.removals.Add(1) // before waiting for ps.mu, so no waiter boots the Pod again
+	}
 	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
@@ -4739,6 +4765,12 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	return nil
 }
 
+// UndoPodRemoval lets pod be booted again after RemovePodResources: the Pod
+// itself could not be deleted.
+func (m *SandboxManager) UndoPodRemoval(pod model.Pod) {
+	m.getPodState(podKey(pod)).removals.Add(-1)
+}
+
 // RecreatePodWorkspace deletes a Pod's /workspace volume and immediately
 // recreates it fresh and empty, while keeping every other piece of Pod state
 // — the Pod row, bots, chat transcripts, schedules, webhooks, access members
@@ -4763,6 +4795,9 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 	ps.mu.Lock()
 	doneAborting()
 	defer ps.mu.Unlock()
+	if err := ps.checkNotDeleted(); err != nil {
+		return err
+	}
 	ps.pod = pod
 
 	// Foreign-instance pre-checks, matching ResetPodVM (backlog #135): a

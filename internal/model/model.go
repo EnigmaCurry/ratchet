@@ -34,6 +34,10 @@ var ErrEncryptedPodsUnavailable = errors.New("encrypted pods are unavailable on 
 // approves the image or the owner resets it to the server default.
 var ErrPodImageNotApproved = errors.New("custom sandbox image awaiting admin approval")
 
+// ErrPodDeleted is returned by the sandbox for a Pod that is being or has been
+// deleted: nothing is created for it again.
+var ErrPodDeleted = errors.New("pod is being deleted")
+
 // ErrBotArchived is returned when an archived bot is given something to do.
 var ErrBotArchived = errors.New("bot is archived")
 

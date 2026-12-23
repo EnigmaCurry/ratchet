@@ -2006,17 +2006,45 @@ func (s *Server) saveBotAvatarTextureFiles(ctx context.Context, pod model.Pod, b
 	return saved
 }
 
-// deletePodAndResources stops a Pod's bots, locks its Vault slot, closes active
+// endPodBots ends the work of every bot of a Pod, and of its tasks (see
+// Engine.EndBot), and records in held the function that releases each. Bots
+// already in held are left alone.
+func (s *Server) endPodBots(ctx context.Context, podID string, held map[string]func()) {
+	if s.deps.Actor == nil {
+		return
+	}
+	bots, err := s.deps.Store.ListBotsByPod(ctx, podID)
+	if err != nil {
+		return
+	}
+	for _, b := range bots {
+		if held[b.ID] == nil {
+			held[b.ID] = s.deps.Actor.EndBot(b.ID)
+		}
+	}
+}
+
+func releaseBots(held map[string]func()) {
+	for _, release := range held {
+		release()
+	}
+}
+
+// podRemovalUndoer is the slice of SandboxManager that lets a Pod run again
+// whose resources were removed but whose row could not be deleted.
+type podRemovalUndoer interface {
+	UndoPodRemoval(pod model.Pod)
+}
+
+// deletePodAndResources ends a Pod's bots, locks its Vault slot, closes active
 // tunnels and speech relays, removes sandbox resources, deletes the Pod row,
 // and clears cached per-Pod state and disk directories.
 func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error {
-	if s.deps.Actor != nil {
-		if bots, err := s.deps.Store.ListBotsByPod(ctx, pod.ID); err == nil {
-			for _, b := range bots {
-				s.deps.Actor.StopBot(b.ID)
-			}
-		}
-	}
+	// The bots and their tasks are held until the Pod is gone, so none works on
+	// in a Pod without resources; if the delete fails, their queue wakes them.
+	held := map[string]func(){}
+	defer releaseBots(held)
+	s.endPodBots(ctx, pod.ID, held)
 	if s.deps.Vault != nil {
 		s.deps.Vault.LockPod(pod.ID)
 	}
@@ -2030,12 +2058,18 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
 	}
 	s.purgePodTTSSummaries(ctx, pod.ID)
+	s.endPodBots(ctx, pod.ID, held) // one created meanwhile
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
 	s.closePodSpeech(pod.ID)
 	if err != nil {
+		if undoer, ok := s.deps.Sandbox.(podRemovalUndoer); ok {
+			if _, gerr := s.deps.Store.GetPod(context.WithoutCancel(ctx), pod.ID); gerr == nil {
+				undoer.UndoPodRemoval(pod)
+			}
+		}
 		return err
 	}
 	if s.deps.Matrix != nil {
@@ -5248,7 +5282,7 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
-	if errors.Is(err, model.ErrBotEnding) {
+	if errors.Is(err, model.ErrBotEnding) || errors.Is(err, model.ErrPodDeleted) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
