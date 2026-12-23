@@ -454,13 +454,13 @@ function mount(id, state = {}) {
 // It is on screen when no model is ready and at no other time: its own
 // display rule must not win over the hidden attribute.
 for (const ready of [true, false]) {
-  sandbox.isLLMReady = () => ready;
+  sandbox.isBotLLMBlocked = () => !ready;
   const tree = mount("bot-a");
   for (const env of [{ vw: 1400, vh: 900, slot: 600 }, { vw: 390, vh: 740, slot: 380, touch: true }]) {
     assert.equal(shown(one(tree, "composer-llm-gate"), env), !ready, "model notice with llm_ready=" + ready + " at slot " + env.slot);
   }
 }
-delete sandbox.isLLMReady;
+delete sandbox.isBotLLMBlocked;
 
 // ---- Fail closed: refuse what the evaluator does not model. -------------
 // A rule "could apply" when its selector matches an element of the composer

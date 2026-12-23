@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  isBotChatBlocked,
   parseModelUnavailableNotice,
   onboardingTestPassed,
   defaultEndpointNameFromURL,
@@ -414,4 +415,38 @@ test("isCrossEndpointTaskModels and resolveTaskModelBadge handle endpoint_group 
   const chatOnlyCopy = describeAffectedBotsDeleteWarning([{ uses_chat: true, uses_vision: false, uses_tasks: false }]);
   assert.ok(chatOnlyCopy.explanation.includes("fail closed"));
   assert.equal(chatOnlyCopy.resetLabel, "Reset affected bot to Account Default");
+});
+
+test("isBotChatBlocked follows the server's rule for starting a turn", () => {
+  const ready = { user: "u1", llm_ready: true };
+  const notReady = { user: "u1", llm_ready: false };
+  const pod = { owner_user_id: "u1" };
+  const plain = { id: "b", llm_model_id: "" };
+  const pinned = { id: "b", llm_model_id: "m1" };
+  const llmData = {
+    default_llm_model_id: "",
+    endpoints: [{ id: "e1", enabled: true }, { id: "e2", enabled: false }],
+    models: [
+      { id: "m1", endpoint_id: "e1", model_id: "one", enabled: true, supports_tools: true },
+      { id: "off", endpoint_id: "e2", model_id: "off", enabled: true, supports_tools: true },
+    ],
+    granted_models: [],
+  };
+  const blocked = (bot, ctx) => isBotChatBlocked(bot, { pod, llmData, me: notReady, ...ctx });
+
+  assert.equal(blocked(plain, { me: ready }), false, "a usable default (e.g. imported from env)");
+  assert.equal(blocked(plain, { me: null }), false, "/api/me not loaded yet");
+  assert.equal(blocked(plain), true, "no default and no model of its own");
+  assert.equal(blocked(pinned), false, "the bot's own model needs no default");
+  assert.equal(blocked(plain, { pod: { owner_user_id: "u2" } }), false, "another owner's default is not ours to judge");
+
+  const task = (id, extra) => ({ id: "t", kind: "task", llm_model_id: id, ...extra });
+  assert.equal(blocked(task(""), { parent: plain }), true, "task inherits a parent on the missing default");
+  assert.equal(blocked(task(""), { parent: pinned }), false, "task inherits the parent's own model");
+  assert.equal(blocked(task("m1"), { parent: plain }), false, "task with its own usable model");
+  assert.equal(blocked(task(""), { parent: { ...plain, task_llm_model_id: "m1" } }), false, "parent's task model");
+  assert.equal(blocked(task("off"), { parent: plain }), true, "unusable task model falls back to the parent's default");
+  assert.equal(blocked(task("off"), { parent: pinned }), false, "unusable task model falls back to the parent's own model");
+  assert.equal(blocked(task("m1", { holds_parent_context: true }), { parent: plain }), true, "task kept on the parent's model");
+  assert.equal(blocked(task("m1"), { parent: plain, llmData: null }), false, "models not loaded yet: the server decides");
 });
