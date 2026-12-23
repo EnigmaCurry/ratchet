@@ -473,7 +473,9 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
   assert.match(app, /reasonHTML\(dec\.reason_parts, dec\.reason, esc\)/);
   assert.match(app, /reasonHTML\(ev\.reason_parts, ev\.reason, esc\)/);
   // The command itself stands in the same box, so that it cannot pass for a verdict.
-  assert.match(app, /<li><code class="mono approval-text reason-word" dir="ltr">\$\{visibleHTML\(ev\.command/);
+  assert.match(app, /<li><code class="mono approval-text reason-word" dir="ltr">\$\{visibleHTML\(typed \|\| /);
+  // One command is shown as it was typed: its text in the answer has no quotes.
+  assert.match(app, /const typed = dec\.evaluations && dec\.evaluations\.length === 1 \? cmd : "";/);
 });
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
