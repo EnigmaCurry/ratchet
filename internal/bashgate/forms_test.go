@@ -25,6 +25,7 @@ var startingForms = []string{
 	"sqlite3 a.db .tables", "sqlite3 a.db ' .dump'", "sqlite3 .s.db .tables", "sqlite3 a.db ./x", "sqlite3 a.db \"select 1\n  .shell x\"", "sqlite3 a.db 'select \"\\174\"'", "sqlite3 -cmd .tables a.db 'select 1'", "sqlite3 -separator '\\t' a.db 'select 1'",
 	"sqlite3 a.db \"create virtual table t using zipfile('m')\"", "sqlite3 a.db \"select readfile('m')\"", "sqlite3 a.db \"select fts3_tokenizer('x')\"",
 	"fd --e touch m", "rg --pr=./x a", "rg --h ./x a", "cargo --c a=b build", "docker save -o f a", "docker image save a", "docker bake", "docker plugin install a", "docker container runlabel install a", "podman container runlabel install a", "gh config set pager ./x",
+	"docker start -ai c", "docker attach c", "docker plugin enable a", "docker context export x f", "docker load", "docker sbom a", "docker frob", "docker --frob ps", "docker --config d ps", "docker container start c", "docker '' ps", "docker context create x", "podman push a", "podman machine ssh ls", "podman generate systemd -f c", "podman --runtime ./x ps", "podman play kube f",
 	"sqlite3 s.sql", "sqlite3 s.TXT 'select 1'", "sqlite3 './a b.sql'", "sqlite3 a.db s.sql", "sqlite3 a.db ./s.txt", "sqlite3 a.db x.y", "sqlite3 a.db -", "sqlite3 - 'select 1'", "sqlite3 -- a.db 'select 1'", "sqlite3 a.db 'select 1' 'select 2'", "sqlite3 a.db 'select 1' -init f",
 	"sqlite3 -cmd 'select 1' a.db 'select 2'", "sqlite3 -separator , a.db 'select 1'", "sqlite3 -vfs unix a.db", "sqlite3 -nullvalue x a.db", "sqlite3 -newline x a.db", "sqlite3 --init f a.db", "sqlite3 -csv=1 a.db", "sqlite3 -interactive a.db", "sqlite3 -A a.db",
 	"npm test -- --watch=false", "npm run lint -- --fix", "pnpm test -- -x", "yarn build -- --out=x",
@@ -41,8 +42,8 @@ var unreadForms = []string{
 var readingForms = []string{
 	"fd", "fd -e go x", "fd -tf -d 2 . src", "fd -e x", "fd --extension go", "fd --exclude x", "rg a", "rg -n --pretty a .", "rg -x a", "rg \"$P\" .",
 	"tree -L 2", "tree -a src", "less a", "less -R a", "file a", "file -b --mime-type a", "file --mime a", "ss -tlnp", "ss -H -t", "journalctl -u x -n 5", "eslint src", "eslint --fix-dry-run src",
-	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a",
-	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls",
+	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a", "openssl sha256 a", "openssl enc -base64 -in a", "openssl list -providers", "openssl verify -CAfile a b", "openssl -version", "less +G a", "less +20 a", "less ++F a", "zless a", "pager -R a",
+	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls", "docker", "docker container", "docker --version", "docker --context=x ps", "docker --context x -D images", "docker pull a", "docker stop c", "docker restart c", "docker rmi a", "docker network create n", "docker volume ls", "docker logs $C", "podman pod ps", "podman image exists a",
 	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
 	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
 	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 ./a.db 'select 1'", "sqlite3 ../b/a.db 'select a.b from a'", "sqlite3 .a.db 'select 1'", "sqlite3 .data.db", "sqlite3 --readonly --safe -json a.db 'select 1'", "sqlite3 my.db 'select x from t where f = 1.5'", "sqlite3 a.sqlite 'select t.name from t'", "sqlite3 a.db 'pragma user_version;'", "sqlite3 -header -csv a.db 'select 1'",
@@ -91,6 +92,9 @@ func TestFormsThatStartOrWrite(t *testing.T) {
 func TestWordsThatBecomeMany(t *testing.T) {
 	var progs []string
 	for prog := range optionFormTables {
+		if prog == "openssl" {
+			prog = "openssl rand"
+		}
 		progs = append(progs, prog)
 	}
 	progs = append(progs, "cargo build", "cargo test", "kubectl get po", "kubectl logs", "kubectl kustomize", "kubectl cluster-info dump")

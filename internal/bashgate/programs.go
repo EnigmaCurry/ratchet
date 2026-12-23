@@ -207,10 +207,6 @@ var startingSubcommands = map[string]string{
 	"dpkg-architecture": "-c, --command",
 }
 
-// What runs in a container is as hidden as behind any other starter, and it can
-// have the folders of the host.
-const containerCommands = "run, create, exec, cp, build, compose, buildx, container run, container create, container exec, container cp, image build, builder build, service create, stack deploy, save, image save, export, container export, bake, plugin install, container runlabel"
-
 // commandTable lists the subcommands of a program that start nothing but what the
 // project's own files name, and its harmless options. The program takes options
 // anywhere, so its command is read to the end, and any other option asks: some
@@ -278,13 +274,14 @@ func programClassOf(prog string) programClass {
 	_, output := outputOptionTables[prog]
 	_, forms := optionFormTables[prog]
 	_, hidden := hiddenSubcommands[prog]
+	_, subs := subcommandTables[prog]
 	_, apt := aptTables[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, forms, hidden, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, hidden, subs, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
 	case fileWriters[prog]:
 		return classWriter

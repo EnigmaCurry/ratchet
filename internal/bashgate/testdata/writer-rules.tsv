@@ -98,4 +98,7 @@ mark	gh alias *	gh alias set a '!x'
 -	docker ps *
 -	docker --context x logs *
 -	docker container ls *
+mark	docker start *	docker start -ai c
+mark	openssl cms *	openssl cms -sign -signer s
+mark	zless *	zless -o m a
 -	podman images *

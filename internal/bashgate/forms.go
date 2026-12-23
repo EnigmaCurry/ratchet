@@ -24,14 +24,29 @@ type optionForms struct {
 	long   string       // names; every beginning of one counts too, down to one letter, whether the program takes it or not
 	single bool         // -name and --name are the same, and there are no bundles
 	starts bool         // single, and every option that begins like one counts, instead of every beginning of one
+	exact  string       // names of which only the whole one counts
+	plus   bool         // a word that begins with + is a command, as if typed
 }
+
+// lessForms: less carries out what stands behind a +, and there ! starts a program
+// and s writes a file.
+var lessForms = optionForms{kind: classWriter, short: "oO", long: "--log-file --LOG-FILE", plus: true}
+
+// plusPlace only goes to a place in the file: +F, +G, +20, ++50%.
+var plusPlace = regexp.MustCompile(`^\+\+?([0-9]*[gG%]?|F)$`)
 
 var optionFormTables = map[string]optionForms{
 	"fd":           {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"fdfind":       {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"rg":           {kind: classStarter, long: "--pre --pre-glob --hostname-bin"},
 	"tree":         {kind: classWriter, short: "oR", long: "--output"}, // -R writes 00Tree.html files
-	"less":         {kind: classWriter, short: "oO", long: "--log-file --LOG-FILE"},
+	"less":         lessForms,
+	"pager":        lessForms, // less under another name, and scripts that hand it their words
+	"zless":        lessForms,
+	"bzless":       lessForms,
+	"xzless":       lessForms,
+	"lzless":       lessForms,
+	"zstdless":     lessForms,
 	"file":         {kind: classWriter, short: "C", valued: "mFefP", long: "--compile"},
 	"inotifywait":  {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
 	"fsnotifywait": {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
@@ -42,10 +57,14 @@ var optionFormTables = map[string]optionForms{
 	"eslint":       {kind: classWriter, short: "o", valued: "cf", long: "--fix --output-file"},
 	"setterm":      {kind: classWriter, long: "dump append", single: true},
 	"openssl": {kind: classWriter, single: true, starts: true,
-		long: "out reqout respout keyout sess_out keylogfile writerand CAcreateserial CAserial certsout certout cacertsout extracertsout chainout srvcertout new secret config engine provider-path"},
+		long:  "out reqout respout keyout sess_out keylogfile writerand CAcreateserial CAserial certsout certout cacertsout extracertsout chainout srvcertout new x509 precert secret config engine msgfile provider-path",
+		exact: "CA provider"}, // -CA counts up a serial number in a file; -CAfile and -providers only read
 }
 
 func (f optionForms) has(name string) bool {
+	if hasField(f.exact, name) {
+		return true
+	}
 	for _, long := range strings.Fields(f.long) {
 		if f.starts && strings.HasPrefix(name, long) || !f.starts && strings.HasPrefix(long, name) {
 			return true
@@ -57,6 +76,9 @@ func (f optionForms) has(name string) bool {
 // find returns the first of the options in words, or "".
 func (f optionForms) find(words []parsedWord) string {
 	for _, w := range words[1:] {
+		if f.plus && strings.HasPrefix(w.text, "+") && !(isFixedWord(w) && plusPlace.MatchString(w.text)) {
+			return w.text
+		}
 		if len(w.text) < 2 || w.text[0] != '-' || w.text == "--" {
 			continue
 		}
@@ -124,8 +146,78 @@ func manyWords(prog string, words []parsedWord) cardtext.Text {
 
 // writingSubcommands of programs without another table.
 var writingSubcommands = map[string]string{
-	"gh":      "repo clone, release download, run download, gist clone",
-	"openssl": "rehash, ca",
+	"gh": "repo clone, release download, run download, gist clone",
+}
+
+// subcommandForms name the subcommands, one or two words each, that start no
+// program and write no file of the host. Any other one, and any option in front of
+// it that is not here, asks unless an exact rule covers the whole call.
+type subcommandForms struct {
+	flags, values string
+	subs          string
+}
+
+const containerReads = "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, " +
+	"container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, " +
+	"image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, " +
+	"network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, " +
+	"volume ls, volume list, volume inspect, volume create, volume rm, volume prune, " +
+	"system df, system info, system events, system prune, secret ls, secret inspect"
+
+// start is not here: with -i it hands its input to the program in the container.
+// Nor is podman push, which has an option for an output file.
+var subcommandTables = map[string]subcommandForms{
+	"docker": {flags: "-D --debug -v --version --help", values: "-c --context -l --log-level",
+		subs: containerReads + ", push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, " +
+			"service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect"},
+	"podman": {flags: "-v --version --help", values: "--log-level",
+		subs: containerReads + ", container exists, image exists, network exists, volume exists, " +
+			"pod ps, pod ls, pod list, pod inspect, pod exists, pod logs, pod top, pod stats, pod stop, pod kill, pod pause, pod unpause, pod rm, pod prune, machine ls, machine list, machine info, machine inspect"},
+	// The options are in optionFormTables.
+	"openssl": {flags: "-help --help -version --version -v",
+		subs: "help, version, list, info, errstr, ciphers, speed, prime, rand, passwd, asn1parse, x509, req, crl, crl2pkcs7, pkcs7, pkcs8, pkcs12, verify, ocsp, sess_id, s_client, s_time, storeutl, " +
+			"pkey, pkeyparam, pkeyutl, rsa, rsautl, dsa, dsaparam, dhparam, ec, ecparam, genpkey, genrsa, gendsa, " +
+			"dgst, mac, md5, sha1, sha224, sha256, sha384, sha512, sha3-256, sha3-512, enc, base64, aes-128-cbc, aes-256-cbc"},
+}
+
+// unlisted returns the words in the place of the subcommand when they are not on the
+// list, or the option in front of it. Nothing behind a program is ok here.
+func (t subcommandForms) unlisted(args []parsedWord) (what string, ok bool) {
+	for len(args) > 0 && isFixedWord(args[0]) && strings.HasPrefix(args[0].text, "-") {
+		name, _, joined := strings.Cut(args[0].text, "=")
+		switch {
+		case hasField(t.values, name) && joined:
+			args = args[1:]
+		case hasField(t.values, name) && len(args) > 1 && isFixedWord(args[1]):
+			args = args[2:]
+		case hasField(t.flags, args[0].text):
+			args = args[1:]
+		default:
+			return args[0].text, false
+		}
+	}
+	if len(args) == 0 {
+		return "", true
+	}
+	first := args[0].text
+	if !isFixedWord(args[0]) {
+		return first, false
+	}
+	group := false
+	for _, sub := range strings.Split(t.subs, ", ") {
+		if sub == first {
+			return "", true
+		}
+		if second, ok := strings.CutPrefix(sub, first+" "); ok && first != "" {
+			if group = true; len(args) == 1 || isFixedWord(args[1]) && args[1].text == second {
+				return "", true // a group alone prints its help
+			}
+		}
+	}
+	if group {
+		return first + " " + args[1].text, false
+	}
+	return first, false
 }
 
 // reachesSubcommand returns which of the subcommands, one or more words each, a
@@ -158,9 +250,7 @@ next:
 // hiddenSubcommands are subcommands whose effect the gate cannot see. They ask
 // unless an exact rule covers the whole call, like a command that writes files.
 var hiddenSubcommands = map[string]string{
-	"docker": containerCommands,
-	"podman": containerCommands + ", kube play, play kube",
-	"gh":     "extension, extensions, ext, alias, config set",
+	"gh": "extension, extensions, ext, alias, config set",
 }
 
 // startsInSomeForm says which form of these programs asks unless an exact rule
@@ -176,6 +266,11 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 			return say("%s, which can start another program or change files", progText(prog+" "+sub))
 		} else if hit {
 			return say("%s with a variable or wildcard in the place of its subcommand, which could be one that starts another program", progText(prog))
+		}
+	}
+	if t, ok := subcommandTables[prog]; ok && prog != "openssl" {
+		if sub, ok := t.unlisted(words[1:]); !ok {
+			return say("%s with %s, which is not on the gate's list of subcommands that start no program and write no files", progText(prog), word(sub))
 		}
 	}
 	if t, ok := commandTables[prog]; ok {
@@ -212,6 +307,14 @@ func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 			return none
 		}
 		return say("%s in a form that is not on the gate's list of those that only read, so it can change the files of the system", progText(prog))
+	}
+	if prog == "openssl" {
+		if len(words) == 1 {
+			return say("openssl without a subcommand, which can take commands that write files from its input")
+		}
+		if sub, ok := subcommandTables[prog].unlisted(words[1:]); !ok {
+			return say("openssl with %s, which is not on the gate's list of subcommands that only read, so it can write files", word(sub))
+		}
 	}
 	if subs, ok := writingSubcommands[prog]; ok {
 		if sub, hit := reachesSubcommand(words[1:], subs); sub != "" {

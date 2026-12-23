@@ -158,40 +158,31 @@ export function retiredRuleInfo(rule) {
 // so that only an exact rule covers them (writerCommandNames in Go, compared by a
 // test).
 export const WRITER_COMMANDS = Object.freeze([
-  "7z", "7za", "7zr", "7zz", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash",
-  "captoinfo", "cargo install", "cp", "cpio", "cpp", "csplit", "dd", "debconf-copydb", "docker bake", "docker build", "docker builder build", "docker buildx",
-  "docker compose", "docker container cp", "docker container create", "docker container exec", "docker container export", "docker container run",
-  "docker container runlabel", "docker cp", "docker create", "docker exec", "docker export", "docker image build", "docker image save",
-  "docker plugin install", "docker run", "docker save", "docker service create", "docker stack deploy", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert",
-  "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs", "dpkg-name", "dpkg-shlibdeps", "dpkg-source",
-  "dpkg-split", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit",
-  "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone",
-  "gh run download", "ginstall", "gio", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch",
-  "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip", "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm", "htdigest",
-  "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install", "json5", "kubectl cp", "ldconfig",
-  "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "openssl ca",
-  "openssl rehash", "p7zip", "pacote", "patch", "pax", "pigz", "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "podman bake",
-  "podman build", "podman builder build", "podman buildx", "podman compose", "podman container cp", "podman container create", "podman container exec",
-  "podman container export", "podman container run", "podman container runlabel", "podman cp", "podman create", "podman exec", "podman export",
-  "podman image build", "podman image save", "podman kube play", "podman play kube", "podman plugin install", "podman run", "podman save",
-  "podman service create", "podman stack deploy", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart",
-  "ranlib", "rclone", "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "split", "split-logfile", "ssh-keygen",
-  "streamzip", "strip", "systemd-creds", "tar", "tee", "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "unlz4", "unlzma", "unpigz",
-  "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget", "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz",
-  "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
+  "7z", "7za", "7zr", "7zz", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash", "captoinfo", "cargo install", "cp", "cpio", "cpp",
+  "csplit", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert", "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs",
+  "dpkg-name", "dpkg-shlibdeps", "dpkg-source", "dpkg-split", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit",
+  "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall", "gio", "git clone",
+  "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip", "h2ph", "h2xs",
+  "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install", "json5",
+  "kubectl cp", "ldconfig", "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "p7zip", "pacote", "patch", "pax", "pigz",
+  "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib", "rclone",
+  "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "split", "split-logfile", "ssh-keygen", "streamzip", "strip", "systemd-creds", "tar", "tee",
+  "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget",
+  "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
 ]);
 
 // Programs of which only some forms do that (formCommandNames in Go, compared by a
 // test).
 export const FORM_COMMANDS = Object.freeze([
-  "ab", "apt", "apt-get", "cargo", "curl", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip",
-  "journalctl", "kubectl", "less", "npm", "openssl", "pnpm", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "yarn",
+  "ab", "apt", "apt-get", "bzless", "cargo", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip", "journalctl",
+  "kubectl", "less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless", "yarn", "zless", "zstdless",
 ]);
 
 // Options that make a form of these programs one of those (formOptions in Go,
 // compared by a test).
 export const FORM_OPTIONS = Object.freeze({
   "ab": "-e -g",
+  "bzless": "-o -O --log-file --LOG-FILE",
   "cargo": "--config",
   "eslint": "-o --fix --output-file",
   "fd": "-x -X --exec --exec-batch",
@@ -202,11 +193,16 @@ export const FORM_OPTIONS = Object.freeze({
   "inotifywait": "-o --outfile",
   "journalctl": "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files",
   "less": "-o -O --log-file --LOG-FILE",
-  "openssl": "-out --out -reqout --reqout -respout --respout -keyout --keyout -sess_out --sess_out -keylogfile --keylogfile -writerand --writerand -CAcreateserial --CAcreateserial -CAserial --CAserial -certsout --certsout -certout --certout -cacertsout --cacertsout -extracertsout --extracertsout -chainout --chainout -srvcertout --srvcertout -new --new -secret --secret -config --config -engine --engine -provider-path --provider-path",
+  "lzless": "-o -O --log-file --LOG-FILE",
+  "openssl": "-out --out -reqout --reqout -respout --respout -keyout --keyout -sess_out --sess_out -keylogfile --keylogfile -writerand --writerand -CAcreateserial --CAcreateserial -CAserial --CAserial -certsout --certsout -certout --certout -cacertsout --cacertsout -extracertsout --extracertsout -chainout --chainout -srvcertout --srvcertout -new --new -x509 --x509 -precert --precert -secret --secret -config --config -engine --engine -msgfile --msgfile -provider-path --provider-path -CA --CA -provider --provider",
+  "pager": "-o -O --log-file --LOG-FILE",
   "rg": "--pre --pre-glob --hostname-bin",
   "setterm": "-dump --dump -append --append",
   "ss": "-D -K --diag --kill",
   "tree": "-o -R --output",
+  "xzless": "-o -O --log-file --LOG-FILE",
+  "zless": "-o -O --log-file --LOG-FILE",
+  "zstdless": "-o -O --log-file --LOG-FILE",
 });
 
 // The other way around: a form of these programs is one of those unless its options
@@ -214,7 +210,10 @@ export const FORM_OPTIONS = Object.freeze({
 export const FORM_READS = Object.freeze({
   "apt": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "list search show policy depends rdepends madison help", "values": "-t --target-release"},
   "apt-get": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "indextargets help", "values": "-t --target-release"},
+  "docker": {"flags": "-D --debug -v --version --help", "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect", "values": "-c --context -l --log-level"},
   "ip": {"actions": "show list lst sh ls help get", "flags": "-4 -6 -s -stats -statistics -d -details -j -json -p -pretty -o -oneline -br -brief -c -color -h -human -r -resolve -t -timestamp -V -Version --version -help", "subs": "a ad addr address l link r ro rou route ru rule n neigh neighbor neighbour maddr mroute tunnel tunnels netns help", "values": ""},
+  "openssl": {"flags": "-help --help -version --version -v", "paths": "help, version, list, info, errstr, ciphers, speed, prime, rand, passwd, asn1parse, x509, req, crl, crl2pkcs7, pkcs7, pkcs8, pkcs12, verify, ocsp, sess_id, s_client, s_time, storeutl, pkey, pkeyparam, pkeyutl, rsa, rsautl, dsa, dsaparam, dhparam, ec, ecparam, genpkey, genrsa, gendsa, dgst, mac, md5, sha1, sha224, sha256, sha384, sha512, sha3-256, sha3-512, enc, base64, aes-128-cbc, aes-256-cbc", "values": ""},
+  "podman": {"flags": "-v --version --help", "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, container exists, image exists, network exists, volume exists, pod ps, pod ls, pod list, pod inspect, pod exists, pod logs, pod top, pod stats, pod stop, pod kill, pod pause, pod unpause, pod rm, pod prune, machine ls, machine list, machine info, machine inspect", "values": "--log-level"},
   "sqlite3": {"flags": "-ascii --ascii -bail --bail -batch --batch -box --box -column --column -csv --csv -echo --echo -header --header -noheader --noheader -help --help -html --html -ifexists --ifexists -json --json -line --line -list --list -markdown --markdown -nofollow --nofollow -noinit --noinit -quote --quote -readonly --readonly -safe --safe -stats --stats -table --table -tabs --tabs -version --version", "subs": "", "values": ""},
 });
 
@@ -388,13 +387,34 @@ export function noEffectRuleNote(rule) {
   return what ? `Has no effect: ${visibleText(what)} always asks, and no rule can allow it.` : null;
 }
 
+// listedSubcommand says of the words behind docker, podman and openssl whether their
+// subcommand is on the list (true), is not (false), or is not complete (null). Like
+// subcommandForms.unlisted in Go.
+function listedSubcommand(read, args) {
+  const has = (list, word) => word !== "" && list.split(" ").includes(word);
+  let i = 0;
+  for (; i < args.length && args[i].startsWith("-"); i++) {
+    const option = args[i].split("=")[0];
+    if (has(read.values, option)) {
+      if (option === args[i]) i++;
+    } else if (!has(read.flags, args[i])) {
+      return false;
+    }
+  }
+  if (i >= args.length) return null;
+  const paths = read.paths.split(", ");
+  if (paths.includes(args[i])) return true;
+  if (args[i] === "" || !paths.some((p) => p.startsWith(`${args[i]} `))) return false;
+  return i + 1 < args.length ? paths.includes(`${args[i]} ${args[i + 1]}`) : null;
+}
+
 // needsExactRule reports whether every command that begins with these words is a form
 // that only an exact rule covers. When in doubt it returns false.
 function needsExactRule(prog, args) {
   if (Object.hasOwn(FORM_OPTIONS, prog)) {
     const options = FORM_OPTIONS[prog].split(" ");
     const end = prog === "cargo" ? args.indexOf("--") : -1;
-    return (end < 0 ? args : args.slice(0, end)).some((a) => options.includes(a.split("=")[0]));
+    if ((end < 0 ? args : args.slice(0, end)).some((a) => options.includes(a.split("=")[0]))) return true;
   }
   if (["npm", "pnpm", "yarn"].includes(prog)) {
     const end = args.indexOf("--");
@@ -402,6 +422,7 @@ function needsExactRule(prog, args) {
   }
   if (!Object.hasOwn(FORM_READS, prog)) return false;
   const read = FORM_READS[prog];
+  if (read.paths) return listedSubcommand(read, args) === false;
   const has = (list, word) => list.split(" ").includes(word);
   for (let i = 0; i < args.length; i++) {
     const option = args[i].split("=")[0];
@@ -442,6 +463,7 @@ export function writerRuleNote(rule) {
   const begins = (name) => start.startsWith(`${name} `);
   if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args))) return strong;
   if (/^cargo (?:[^ -][^ ]* )*-- /.test(start)) return null; // the rest is for the program that cargo runs
+  if (prog && FORM_READS[prog]?.paths && !Object.hasOwn(FORM_OPTIONS, prog) && listedSubcommand(FORM_READS[prog], args)) return null;
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
   if (WRITER_COMMANDS.some(reaches)) return strong;

@@ -69,6 +69,9 @@ var knownNames = func() map[string]bool {
 	for name := range hiddenSubcommands {
 		m[name] = true
 	}
+	for name := range subcommandTables {
+		m[name] = true
+	}
 	for _, table := range []map[string]string{writingSubcommands, hiddenSubcommands} {
 		for name, subs := range table {
 			for _, sub := range strings.Split(subs, ", ") {
