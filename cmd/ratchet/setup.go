@@ -440,23 +440,29 @@ func runTLSAcmeDNSCheck(args []string) int {
 // ratchet service systemd
 // ---------------------------------------------------------------------------
 
-func runService(args []string) int {
+// runService prints a systemd unit. loadedEnvFile is the global --env-file (""
+// when not given), which main has already taken out of args.
+func runService(args []string, loadedEnvFile string, out io.Writer) int {
 	if len(args) == 0 || args[0] != "systemd" {
 		fmt.Fprintln(os.Stderr, "usage: ratchet service systemd [--user] [--bin PATH] [--env-file PATH] [--data-dir PATH]")
 		return 2
 	}
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("service systemd", flag.ContinueOnError)
+	defaultEnvFile := loadedEnvFile
+	if defaultEnvFile == "" {
+		defaultEnvFile = filepath.Join(cfg.DataDir, "ratchet.env")
+	}
 	userUnit := fs.Bool("user", false, "Generate a rootless systemd --user unit (for experimental rootless Podman)")
 	binPath := fs.String("bin", "/usr/local/bin/ratchet", "Path to ratchet binary")
-	envFile := fs.String("env-file", filepath.Join(cfg.DataDir, "ratchet.env"), "Path to ratchet.env file")
+	envFile := fs.String("env-file", defaultEnvFile, "Path to ratchet.env file")
 	dataDir := fs.String("data-dir", cfg.DataDir, "Path to Ratchet data directory")
 	serviceUser := fs.String("service-user", "ratchet", "System user for system-wide systemd unit")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	fmt.Print(renderSystemdUnit(*userUnit, *binPath, *envFile, *dataDir, *serviceUser))
+	fmt.Fprint(out, renderSystemdUnit(*userUnit, *binPath, *envFile, *dataDir, *serviceUser))
 	return 0
 }
 

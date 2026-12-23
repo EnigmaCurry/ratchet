@@ -75,7 +75,7 @@ func main() {
 		case "tls":
 			os.Exit(runTLS(args[1:]))
 		case "service":
-			os.Exit(runService(args[1:]))
+			os.Exit(runService(args[1:], envFile, os.Stdout))
 		case "doctor":
 			os.Exit(runDoctor(args[1:]))
 		case "sandbox":
