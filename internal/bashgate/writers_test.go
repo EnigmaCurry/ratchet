@@ -60,7 +60,7 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 	for cmd, want := range map[string]string{
 		"cp a b && git status":                      "Runs cp, which can write files, in the same command as git; a file written first could change what that program runs.",
 		"curl -s https://h/x; curl -s https://h/y":  "Runs curl, which can write files, in the same command as another curl; ",
-		"until curl -s https://h/x; do true; done":  "Runs curl, which can write files, in the same command as another curl; ",
+		"until curl -s https://h/x; do true; done":  "Runs curl, which can write files, in a loop; a file written by one pass could change what curl runs in the next. ",
 		"git clone https://h/x && git -C x status":  "Runs git, which can write files, in the same command as another git; ",
 		"echo x > b/config && cp a b && git status": "Runs cp, ",
 	} {

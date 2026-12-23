@@ -535,11 +535,13 @@ func (p *astExtractor) settlePending() {
 		for _, w := range p.pending[n] {
 			other := seen.firstName
 			if seen.first == w.by {
-				if other = seen.otherName; other == "" && w.inLoop {
-					other = w.prog // the next pass runs it again
-				}
+				other = seen.otherName
 			}
 			if other == "" {
+				if w.inLoop {
+					p.failOpaque("runs " + w.prog + ", which can write files, in a loop; a file written by one pass could change what " + w.prog + " runs in the next")
+					return
+				}
 				continue
 			}
 			if other == w.prog {
