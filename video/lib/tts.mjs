@@ -63,13 +63,16 @@ export async function listVoices(env) {
   const base = env.PHONON_URL || env.RATCHET_TTS_BASE_URL;
   const root = base ? await resolveBase(base, "8892", "/v1") : await relayBase(env.RATCHET_SPEECH_INFO);
   if (!root) throw new Error("no speech server to ask: set PHONON_URL, or in a Ratchet Pod switch on 'Allow speech from this Pod'");
+  // Ratchet's relay lists them at /voices; a Phonon server at /audio/voices.
   let res;
+  let path = "/voices";
   try {
-    res = await fetch(root + "/voices");
+    res = await fetch(root + path);
+    if (res.status === 404) res = await fetch(root + (path = "/audio/voices"));
   } catch (err) {
     throw new Error(`cannot reach the speech server at ${root}: ${err.cause?.message || err.message}`);
   }
-  if (!res.ok) throw new Error(`${root}/voices returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok) throw new Error(`${root}${path} returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   return { voices: data.voices || [], defaultVoice: data.default_voice || "" };
 }

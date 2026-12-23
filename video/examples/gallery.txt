@@ -1,0 +1,32 @@
+# The peanut gallery: three hosts in cinema seats, talking over what is on the
+# screen and over each other (see "Presentations" in video/README.md).
+#
+# This one shows pictures, so it needs no video file. For a video:
+#   @play clips/movie.mp4 from=12 to=1:40
+#   @at 3.5          (the next line starts 3.5 seconds into the video)
+# The voices are Phonon's (`just avatar-video voices` lists them); it does not
+# act on the tones, which only the Caramel voices do.
+@title Slide night
+@scene gallery
+@set seed=11 gap=150
+@cast CYBER head=cyber voice=Freya name=Cyber
+@cast GOLDENEYE head=goldeneye voice=Hugh name=Goldeneye
+@cast RATCHET head=ratchet voice=Miles name=Ratchet
+
+@show slides/slide1.svg
+@at 1
+GOLDENEYE (serious): Quarterly synergy. / My three least favourite words.
+CYBER (happy): That's two words.
+GOLDENEYE: [overlap 250] The third one is "meeting".
+
+@show slides/slide2.svg
+RATCHET (excited): Oh, look, the line goes up! / Lines love going up.
+CYBER (thinking): It went up right where the data stops / and the hoping starts.
+GOLDENEYE (happy): I've seen that curve before. It's the one my rent makes.
+RATCHET: [overlap 400] [point] Projected by vibes. [rest] [pause 300] [serious] I project by vibes. [palm] It's called confidence.
+
+@show slides/slide3.svg
+CYBER (excited): Any questions? / Yes. Why.
+RATCHET (shout): Who approved the font!
+GOLDENEYE: [overlap 300] Hold them forever. [happy] [point] Finally, a slide I agree with.
+@wait 1

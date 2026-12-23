@@ -1591,6 +1591,9 @@ class WebGLRenderer {
     for (const mesh of entry.rig.meshes) {
       const bufs = entry.meshBuffers.get(mesh);
       if (!bufs) continue;
+      // Seated (video/): only the head. Whoever asked for this form draws the
+      // neck and collar, which the chin comes down over.
+      if (state.form === "seated" && /^(neck|collar)/.test(mesh.id)) continue;
       if (mesh.kind === "shaded") {
         this.drawShaded(mesh, bufs, false, state);
         if (mesh.outlineColor) this.drawShaded(mesh, bufs, true, state);
@@ -1856,6 +1859,10 @@ class Canvas2DRenderer {
 // ---------------------------------------------------------------------------
 
 const MAX_BEAMS = 4096;
+// What the picture takes in when ratchet is seated: the head and its neck,
+// in the head's own units. SEATED_RING: where the neck's rails end, one side.
+const SEATED_VIEW = { center: [640, 480], scale: 460 };
+const SEATED_RING = [[463, 690], [557, 725]];
 
 function resolveRatchetTitle(avatarConfig, label, fallback = "RATCHET") {
   let cfgObj = null;
@@ -2136,6 +2143,22 @@ class RatchetBeamRenderer {
     });
   }
 
+  // Seated in a row of seats (video/): only the head, on the rails of its neck.
+  // The rails run from the jaw down to fixed points, where a body drawn by
+  // whoever asked for this form has its mounting ring; they follow the head as
+  // it turns and bobs. The picture is the frame SEATED_VIEW gives.
+  seated() {
+    this.head = 0;
+    const j = this.openJaw;
+    const { primary, secondary } = this.palette;
+    for (const s of [-1, 1]) {
+      const M = ([x, y]) => [640 + s * (640 - x), y];
+      const A = ([x, y, z]) => this.anchor([640 + s * (640 - x), y, z]);
+      this.line(secondary, [M(SEATED_RING[0]), A([414, 585 + 5.28 * j, 40])]);
+      this.line(primary, [M(SEATED_RING[1]), A([475, 625 + 15 * j, 92])]);
+    }
+  }
+
   title(rawText) {
     emitRatchetTitle(this, rawText, { color: this.palette.accent });
   }
@@ -2158,7 +2181,7 @@ class RatchetBeamRenderer {
     this.gazeY = clamp(Number(state.gazeSmoothY != null ? state.gazeSmoothY : state.gazeY) || 0, -1, 1);
     this.bobZ = state.bobZ != null ? state.bobZ : 0;
     this.ratchetTeethAdvanced = state.ratchetTeethAdvanced != null ? state.ratchetTeethAdvanced : 0.14;
-    this.thickness = compact ? 1.22 : 1;
+    this.thickness = compact ? 1.22 : state.form === "seated" ? 1.5 : 1;
     this.vertCount = 0;
     const flatHead = normalizeAvatarHead(state.headId);
     if (flatHead === "paddle" || flatHead === "oscilloscope" || flatHead === "echo" || flatHead === "axiom") {
@@ -2173,6 +2196,10 @@ class RatchetBeamRenderer {
     }
     if (compact) {
       this.face();
+    } else if (state.form === "seated") {
+      this.seated();
+      this.face();
+      this.head = 0;
     } else {
       this.body();
       this.face();
@@ -2185,8 +2212,9 @@ class RatchetBeamRenderer {
     const gl = this.gl;
     const compact = !!state.compact;
     const sz = compact ? 128 : Math.min(720, Math.max(320, Math.round(280 * (window.devicePixelRatio || 1))));
-    const uCenter = compact ? [640, 365] : [640, 690];
-    const uScale = compact ? 425 : 700;
+    const seated = !compact && state.form === "seated";
+    const uCenter = compact ? [640, 365] : seated ? SEATED_VIEW.center : [640, 690];
+    const uScale = compact ? 425 : seated ? SEATED_VIEW.scale : 700;
     const uPixel = (uScale * 2) / sz;
 
     gl.viewport(0, 0, sz, sz);
@@ -2789,6 +2817,10 @@ function gaze(dt, talking) {
 // renderer (video/) steps its own clock and turns that off, so that every
 // frame it captures is a fresh one.
 let frameThrottle = true;
+// How the figure is posed. "" is the set's usual picture; "seated" is the
+// figure for a row of seats (video/): a narrow torso that runs out of the
+// bottom of the picture, and no nameplate.
+let figureForm = "";
 
 function frame(now) {
   rafId = null;
@@ -3006,6 +3038,7 @@ function frame(now) {
       headId: currentHeadId,
       avatarConfig: currentAvatarConfig,
       titleText: currentTitleText,
+      form: figureForm,
       compact,
       open: S.open,
       wide: S.wide,
@@ -3070,6 +3103,7 @@ function paintCurrentState() {
       headId: currentHeadId,
       avatarConfig: currentAvatarConfig,
       titleText: currentTitleText,
+      form: figureForm,
       compact,
       open: S.open,
       wide: S.wide,
@@ -3906,6 +3940,9 @@ const avatarTV = {
   setShadersAllowed,
   setFrameThrottle(on) {
     frameThrottle = !!on;
+  },
+  setForm(form) {
+    figureForm = form === "seated" ? form : "";
   },
   setShaderReportFn(fn) {
     shaderReportFn = typeof fn === "function" ? fn : null;

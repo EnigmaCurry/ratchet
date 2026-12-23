@@ -176,3 +176,100 @@ test("speech goes through Ratchet's relay when no server is set for the voice", 
     server.close();
   }
 });
+
+// ---- Presentations: the gallery, its screen, and lines that overlap.
+
+import { captionWords, parseSubtitles } from "./media.mjs";
+import { parseTime } from "./script.mjs";
+import { buildTimeline } from "./timeline.mjs";
+import { SAMPLE_RATE } from "./tts.mjs";
+
+const GALLERY = "@scene gallery\n@cast A head=cyber voice=va\n@cast B head=ratchet voice=vb\n";
+
+test("screen cues belong to the line that follows them", () => {
+  const s = parseScript(GALLERY + '@play "my clip.mp4" from=1:02 to=90 volume=80 fit=contain\n@at 3.5\nA: One / two.\nB: [overlap 200] Three.\n@show end.png for=4\n@wait\n');
+  assert.equal(s.scene, "gallery");
+  assert.deepEqual(s.lines[0].cues.map((c) => c.type), ["play", "at"]);
+  assert.deepEqual({ ...s.lines[0].cues[0], num: 0 }, { type: "play", num: 0, src: "my clip.mp4", fit: "contain", focus: 50, from: 62, to: 90, volume: 80, captions: "auto" });
+  assert.deepEqual(s.lines[0].items.map((i) => i.type), ["tone", "word", "next", "word"]);
+  assert.deepEqual(s.lines[1].items[1], { type: "overlap", ms: 200 });
+  assert.deepEqual(s.tailCues.map((c) => c.type), ["show", "wait"]);
+  assert.equal(parseTime("1:02.5"), 62.5);
+  assert.equal(parseTime("soon"), null);
+});
+
+test("the gallery checks its cast and its cues", () => {
+  assert.throws(() => parseScript("@cast A voice=v\n@play a.mp4\nA: Hi"), /line 2: @play needs a screen/);
+  assert.throws(() => parseScript("@scene gallery\n@cast A head=crt voice=v\nA: Hi"), /no body/);
+  assert.throws(() => parseScript(GALLERY + "@cast C head=cyber voice=v\n@cast D head=cyber voice=v\nA: Hi"), /3 seats/);
+  assert.throws(() => parseScript(GALLERY + "@play a.mp4 loud=1\nA: Hi"), /unknown @play option/);
+  assert.throws(() => parseScript(GALLERY + "@play\nA: Hi"), /file is missing/);
+  assert.throws(() => parseScript("@scene cinema\n@cast A voice=v\nA: Hi"), /unknown scene/);
+  assert.equal(parseScript("@cast A voice=v\n@set gap=-200\n@at 2\nA: Hi").settings.gap, -200); // @at alone needs no screen
+});
+
+test("an edited line keeps its overlap marks", () => {
+  const src = "@cast A voice=v\n@cast B voice=w\nA: One / two.\nB: [overlap 200] Three.\n";
+  const s = parseScript(src);
+  const out = editLine(src, 1, [2, 2], { text: "Four.", tone: "normal" });
+  assert.match(out, /^B: \[overlap 200\] Four\.$/m);
+  assert.equal(s.lines[0].items[2].type, "next");
+});
+
+// Speech that takes a tenth of a second a word, and timing that says so.
+const speech = { synth: async (text) => new Int16Array(text.split(/\s+/).length * SAMPLE_RATE * 0.1).fill(3000) };
+const aligner = { align: async (words) => words.map((text, i) => ({ text, start: i * 0.1, end: i * 0.1 + 0.1 })), hear: async () => null };
+const build = (source) => buildTimeline(parseScript(source), { speech, aligner, fps: 10 });
+const near = (a, b) => assert.ok(Math.abs(a - b) < 0.002, `${a} is not ${b}`);
+
+test("lines overlap at a mark, by an amount, and at a time", async () => {
+  const { timeline, pcm } = await build("@set lead=1000 gap=300 tail=0\n@cast A voice=va\n@cast B voice=vb\nA: one two / three four five six.\nB: seven eight.\nA: nine.\nB: [overlap 100] ten.\n@at 0:05\nA: eleven.\n");
+  const [a1, b1, a2, b2, a3] = timeline.utterances;
+  near(a1.start, 1);
+  near(b1.start, 1.2); // on "three", while A is still speaking
+  near(b1.end, 1.4);
+  near(a2.start, 1.9); // after everything so far, and the gap
+  near(b2.start, 2.0 + 0.3 - 0.1);
+  near(a3.start, 5);
+  assert.equal(pcm.length, Math.round(5.1 * SAMPLE_RATE));
+  assert.equal(pcm[Math.round(1.3 * SAMPLE_RATE)], 6000); // two voices at once
+  // Each mouth follows its own voice.
+  assert.ok(timeline.voices.A.rms[11] > 0 && timeline.voices.B.rms[11] === 0);
+  assert.ok(timeline.voices.A.rms[13] > 0 && timeline.voices.B.rms[13] > 0);
+});
+
+test("nobody talks over themselves, and a negative gap overlaps every line", async () => {
+  const { timeline } = await build("@set lead=0 gap=-100 tail=0\n@cast A voice=va\n@cast B voice=vb\nA: one two three.\nB: four five.\n@at 0.3\nB: six.\n");
+  near(timeline.utterances[1].start, 0.2);
+  near(timeline.utterances[2].start, 0.4); // B was still speaking at 0.3
+  assert.match(timeline.notes[0], /line 7: B is still speaking/);
+});
+
+test("a gesture happens as its word is said", async () => {
+  const { timeline } = await build(GALLERY + "@set lead=0\nA: one two [point] three four [rest] five.\nB: [palm] six.\n");
+  const [point, rest, palm] = timeline.gestures;
+  assert.deepEqual([point.speaker, point.kind, rest.kind, palm.speaker, palm.kind], ["A", "point", "rest", "B", "palm"]);
+  near(point.t, 0.2);
+  near(rest.t, 0.4);
+  near(palm.t, timeline.utterances[1].start);
+  assert.throws(() => parseScript("MAN: [wave] hi.\n"), /unknown tag '\[wave\]'/);
+});
+
+test("the gallery has one shot with everybody in it", async () => {
+  const { timeline } = await build(GALLERY + "@wait 2\nA: one.\nB: two.\n");
+  assert.deepEqual(timeline.shots, [{ t: 0, mode: "gallery", focus: "A", show: ["A", "B"] }]);
+  near(timeline.utterances[0].start, 2);
+  assert.deepEqual(timeline.media, []);
+  await assert.rejects(build(GALLERY + "@wait\nA: one.\n"), /line 4: @wait has nothing to wait for/);
+  await assert.rejects(build(GALLERY + "@show nowhere.png\nA: one.\n"), /line 4: there is no file/);
+});
+
+test("subtitles and heard words become captions", () => {
+  assert.deepEqual(parseSubtitles("1\n00:00:01,000 --> 00:00:02,500\n<i>Hello</i>\nthere\n\nWEBVTT\n\n00:03.000 --> 00:04.000\nBye"), [
+    { start: 1, end: 2.5, text: "Hello there" },
+    { start: 3, end: 4, text: "Bye" },
+  ]);
+  const cues = captionWords([{ text: "Run!", start: 0, end: 0.3 }, { text: "now", start: 0.4, end: 0.6 }, { text: "Later.", start: 3, end: 3.4 }]);
+  assert.deepEqual(cues.map((c) => c.text), ["Run! now", "Later."]);
+  assert.ok(cues[0].end <= 3);
+});
