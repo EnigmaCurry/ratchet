@@ -61,6 +61,18 @@ func ValidateGrantBudget(tokenLimit int64, budgetPeriod string) (int64, string, 
 	return tokenLimit, p, nil
 }
 
+func isASCIIUnsignedDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseBudgetSpec parses a CLI/human budget specification such as "500k/day",
 // "2m/month", "1.5m/month", "100000/day", or "0"/"unlimited"/"none" (to clear).
 func ParseBudgetSpec(raw string) (int64, string, error) {
@@ -113,7 +125,7 @@ func ParseBudgetSpec(raw string) (int64, string, error) {
 			return 0, "", fmt.Errorf("invalid budget %q: fractional tokens require a suffix (k/m/b)", raw)
 		}
 		dotParts := strings.Split(numStr, ".")
-		if len(dotParts) != 2 || dotParts[0] == "" || dotParts[1] == "" {
+		if len(dotParts) != 2 || !isASCIIUnsignedDigits(dotParts[0]) || !isASCIIUnsignedDigits(dotParts[1]) {
 			return 0, "", fmt.Errorf("invalid budget %q: malformed number", raw)
 		}
 		whole, err := strconv.ParseInt(dotParts[0], 10, 64)
@@ -141,6 +153,9 @@ func ParseBudgetSpec(raw string) (int64, string, error) {
 		fracTokens := fracVal * (mult / scale)
 		limit = whole*mult + fracTokens
 	} else {
+		if !isASCIIUnsignedDigits(numStr) {
+			return 0, "", fmt.Errorf("invalid budget %q: malformed number", raw)
+		}
 		whole, err := strconv.ParseInt(numStr, 10, 64)
 		if err != nil || whole < 0 {
 			return 0, "", fmt.Errorf("invalid budget %q: malformed number", raw)

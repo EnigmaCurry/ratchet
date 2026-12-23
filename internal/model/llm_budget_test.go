@@ -64,6 +64,8 @@ func TestParseBudgetSpec(t *testing.T) {
 		{"2.5k/d", 2_500, BudgetPeriodDay, false},
 		{"1b/month", 1_000_000_000, BudgetPeriodMonth, false},
 		{"-100/day", 0, "", true},
+		{"+100/day", 0, "", true},
+		{"1.+5k/day", 0, "", true},
 		{"0/day", 0, "", true},
 		{"100/week", 0, "", true},
 		{"100.5/day", 0, "", true},

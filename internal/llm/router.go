@@ -81,6 +81,34 @@ func (r *Router) SetClock(fn func() time.Time) {
 	r.budget.setClock(fn)
 }
 
+// SetBudgetWaitTimeout overrides the bounded reserve-wait timeout (intended for
+// deterministic tests; defaults to 30 s).
+func (r *Router) SetBudgetWaitTimeout(d time.Duration) {
+	if r == nil || r.budget == nil {
+		return
+	}
+	r.budget.setWaitTimeout(d)
+}
+
+// NotifyGrantChanged wakes any callers waiting on a budget reservation for
+// (spenderUserID, modelRowID) so raises, removals, or revocations take effect
+// immediately without waiting for in-flight calls to finish.
+func (r *Router) NotifyGrantChanged(spenderUserID, modelRowID string) {
+	if r == nil || r.budget == nil {
+		return
+	}
+	r.budget.notifyGrant(spenderUserID, modelRowID)
+}
+
+// NotifyModelGrantsChanged wakes all callers waiting on budget reservations
+// for modelRowID (or all models if modelRowID is empty).
+func (r *Router) NotifyModelGrantsChanged(modelRowID string) {
+	if r == nil || r.budget == nil {
+		return
+	}
+	r.budget.notifyModel(modelRowID)
+}
+
 func (r *Router) checkBudget(ctx context.Context, ownerUserID, botID string, target *model.LLMTarget) error {
 	if r == nil || target == nil {
 		return nil
@@ -235,6 +263,9 @@ func (r *Router) InvalidateEndpoint(endpointID string) {
 	if ok && p != nil {
 		p.client.Close()
 	}
+	if r.budget != nil {
+		r.budget.notifyModel("")
+	}
 }
 
 // CompleteStream dispatches req to the per-endpoint SFQ scheduler pool for
@@ -265,15 +296,34 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 	if req.ReasoningEffort == "" && target.DefaultReasoningEffort != "" {
 		req.ReasoningEffort = target.DefaultReasoningEffort
 	}
+
+	// Reserve any active grant token budget OUTSIDE the endpoint SFQ slot so a
+	// grantee waiting for in-flight reservation headroom can never starve the
+	// model owner or other grantees sharing the endpoint.
+	var res *budgetReservation
+	if r.store != nil && strings.TrimSpace(target.ModelRowID) != "" && target.Granted {
+		var rerr error
+		res, rerr = r.reserveGrantBudgetBeforeQueue(ctx, target, req)
+		if rerr != nil {
+			return model.ChatResponse{}, rerr
+		}
+	}
+
 	var preCheck func(context.Context) error
 	var afterDispatch func(model.ChatRequest, model.ChatResponse, time.Duration, error)
+	var onDrop func()
+	if res != nil && r.budget != nil {
+		onDrop = func() {
+			r.budget.Cancel(res)
+		}
+	}
 	if r.store != nil && strings.TrimSpace(target.ModelRowID) != "" {
-		reqSnap := req
-		var res *budgetReservation
+		reqUID := req.UserID
 		preCheck = func(pctx context.Context) error {
-			var verr error
-			res, verr = r.verifyAndReserveBeforeDispatch(pctx, target, reqSnap)
-			return verr
+			// Strictly non-blocking re-verification immediately before upstream
+			// dispatch (closes any grant revocation / disablement / custom
+			// budgetChecker window while queued in SFQ).
+			return r.verifyAccessBeforeDispatch(pctx, target, reqUID, res == nil)
 		}
 		if r.usage != nil || r.budget != nil {
 			afterDispatch = func(sentReq model.ChatRequest, resp model.ChatResponse, dur time.Duration, callErr error) {
@@ -281,7 +331,7 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 			}
 		}
 	}
-	return pool.completeStreamWithHooks(ctx, req, preCheck, afterDispatch, onDelta)
+	return pool.completeStreamWithLifecycle(ctx, req, preCheck, afterDispatch, onDrop, onDelta)
 }
 
 func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.ChatRequest, resp model.ChatResponse, dur time.Duration, callErr error, res *budgetReservation) {
@@ -327,12 +377,14 @@ func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.Cha
 			cachedPtr = &v
 		}
 		// Defensive fallback if an endpoint reported 0 prompt and 0 completion
-		// tokens for a non-empty prompt (prevents zero-reporting endpoints from
-		// bypassing grant budgets) or omitted completion tokens on a non-empty
-		// response.
-		if promptTok == 0 && compTok == 0 && len(req.Messages) > 0 {
+		// tokens for a non-empty prompt (or 0 prompt tokens on a budgeted
+		// granted call) so zero-reporting endpoints cannot bypass budgets.
+		if (promptTok == 0 && compTok == 0 && len(req.Messages) > 0) ||
+			(res != nil && promptTok == 0 && len(req.Messages) > 0) {
 			promptTok = clampReasonableTokens(int64(EstimateRequestPromptTokens(req)))
-			compTok = clampReasonableTokens(int64(EstimateResponseCompletionTokens(resp)))
+			if compTok == 0 && (resp.Content != "" || resp.ReasoningContent != "" || len(resp.ToolCalls) > 0) {
+				compTok = clampReasonableTokens(int64(EstimateResponseCompletionTokens(resp)))
+			}
 			cachedPtr = nil
 			estimated = true
 		} else if compTok == 0 && (resp.Content != "" || resp.ReasoningContent != "" || len(resp.ToolCalls) > 0) {
@@ -379,95 +431,132 @@ func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.Cha
 	}
 }
 
+func (r *Router) verifyGrantedAccess(ctx context.Context, target *model.LLMTarget, reqUserID string) (string, *model.AccessibleLLMModel, error) {
+	modelID := strings.TrimSpace(target.ModelRowID)
+	callerID := strings.TrimSpace(target.CallerUserID)
+	if callerID == "" {
+		callerID = strings.TrimSpace(reqUserID)
+	}
+	if callerID == "" {
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the shared model is no longer available",
+		}
+	}
+	caller, err := r.store.GetUser(ctx, callerID)
+	if err != nil || caller.Disabled {
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the shared model is no longer available",
+		}
+	}
+	acc, err := r.store.GetAccessibleLLMModel(ctx, callerID, modelID)
+	if err != nil || acc == nil {
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the shared model is no longer available",
+		}
+	}
+	if !acc.Model.Enabled {
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: modelDisplayLabel(acc.Model),
+			Cause:      model.TaskFallbackCauseDisabled,
+			Reason:     "the shared model is disabled",
+		}
+	}
+	if !acc.Endpoint.Enabled || acc.Endpoint.BaseURL != target.BaseURL {
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: modelDisplayLabel(acc.Model),
+			Cause:      model.TaskFallbackCauseEndpointDisabled,
+			Reason:     "the shared model is no longer available",
+		}
+	}
+	if target.RequireTools && !acc.Model.SupportsTools {
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: modelDisplayLabel(acc.Model),
+			Cause:      model.TaskFallbackCauseNoTools,
+			Reason:     "the model does not support tool calling",
+		}
+	}
+	return callerID, acc, nil
+}
+
+// reserveGrantBudgetBeforeQueue validates live grant access and reserves any
+// active grant budget BEFORE acquiring an endpoint SFQ slot.
+func (r *Router) reserveGrantBudgetBeforeQueue(ctx context.Context, target *model.LLMTarget, req model.ChatRequest) (*budgetReservation, error) {
+	callerID, acc, err := r.verifyGrantedAccess(ctx, target, req.UserID)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	customFn := r.budgetChecker
+	r.mu.Unlock()
+	if customFn != nil {
+		if err := customFn(ctx, callerID, target); err != nil {
+			return nil, err
+		}
+	}
+	if r.budget == nil || !acc.Granted || acc.TokenLimit <= 0 {
+		return nil, nil
+	}
+	revalidate := func(rctx context.Context) (int64, string, bool, error) {
+		_, freshAcc, verr := r.verifyGrantedAccess(rctx, target, req.UserID)
+		if verr != nil {
+			return 0, "", false, verr
+		}
+		r.mu.Lock()
+		fn := r.budgetChecker
+		r.mu.Unlock()
+		if fn != nil {
+			if berr := fn(rctx, callerID, target); berr != nil {
+				return 0, "", false, berr
+			}
+		}
+		if !freshAcc.Granted || freshAcc.TokenLimit <= 0 {
+			return 0, "", false, nil
+		}
+		return freshAcc.TokenLimit, freshAcc.BudgetPeriod, true, nil
+	}
+	return r.budget.Reserve(ctx, callerID, target, acc.TokenLimit, acc.BudgetPeriod, req, revalidate)
+}
+
 // verifyTargetBeforeDispatch re-validates model/grant access (and budget check
 // without reserving). Kept as a separate method for direct inspection tests.
 func (r *Router) verifyTargetBeforeDispatch(ctx context.Context, target *model.LLMTarget, reqUserID string) error {
-	_, err := r.verifyBeforeDispatch(ctx, target, model.ChatRequest{UserID: reqUserID}, false)
-	return err
+	return r.verifyAccessBeforeDispatch(ctx, target, reqUserID, true)
 }
 
-// verifyAndReserveBeforeDispatch re-validates model/grant access and atomically
-// reserves any active grant token budget immediately before dispatch.
-func (r *Router) verifyAndReserveBeforeDispatch(ctx context.Context, target *model.LLMTarget, req model.ChatRequest) (*budgetReservation, error) {
-	return r.verifyBeforeDispatch(ctx, target, req, true)
-}
-
-func (r *Router) verifyBeforeDispatch(ctx context.Context, target *model.LLMTarget, req model.ChatRequest, reserve bool) (*budgetReservation, error) {
+func (r *Router) verifyAccessBeforeDispatch(ctx context.Context, target *model.LLMTarget, reqUserID string, checkUnreservedBudget bool) error {
 	if r.store == nil || target == nil || strings.TrimSpace(target.ModelRowID) == "" {
-		return nil, nil
+		return nil
 	}
 	modelID := strings.TrimSpace(target.ModelRowID)
 	if target.Granted {
-		callerID := strings.TrimSpace(target.CallerUserID)
-		if callerID == "" {
-			callerID = strings.TrimSpace(req.UserID)
+		callerID, acc, err := r.verifyGrantedAccess(ctx, target, reqUserID)
+		if err != nil {
+			return err
 		}
-		if callerID == "" {
-			return nil, &model.BotModelUnavailableError{
-				ModelRowID: modelID,
-				Cause:      model.TaskFallbackCauseUnavailable,
-				Reason:     "the shared model is no longer available",
-			}
-		}
-		caller, err := r.store.GetUser(ctx, callerID)
-		if err != nil || caller.Disabled {
-			return nil, &model.BotModelUnavailableError{
-				ModelRowID: modelID,
-				Cause:      model.TaskFallbackCauseUnavailable,
-				Reason:     "the shared model is no longer available",
-			}
-		}
-		acc, err := r.store.GetAccessibleLLMModel(ctx, callerID, modelID)
-		if err != nil || acc == nil {
-			return nil, &model.BotModelUnavailableError{
-				ModelRowID: modelID,
-				Cause:      model.TaskFallbackCauseUnavailable,
-				Reason:     "the shared model is no longer available",
-			}
-		}
-		if !acc.Model.Enabled {
-			return nil, &model.BotModelUnavailableError{
-				ModelRowID: modelID,
-				ModelLabel: modelDisplayLabel(acc.Model),
-				Cause:      model.TaskFallbackCauseDisabled,
-				Reason:     "the shared model is disabled",
-			}
-		}
-		if !acc.Endpoint.Enabled || acc.Endpoint.BaseURL != target.BaseURL {
-			return nil, &model.BotModelUnavailableError{
-				ModelRowID: modelID,
-				ModelLabel: modelDisplayLabel(acc.Model),
-				Cause:      model.TaskFallbackCauseEndpointDisabled,
-				Reason:     "the shared model is no longer available",
-			}
-		}
-		if target.RequireTools && !acc.Model.SupportsTools {
-			return nil, &model.BotModelUnavailableError{
-				ModelRowID: modelID,
-				ModelLabel: modelDisplayLabel(acc.Model),
-				Cause:      model.TaskFallbackCauseNoTools,
-				Reason:     "the model does not support tool calling",
-			}
-		}
-		// Run any custom test budgetChecker hook before built-in reserve.
 		r.mu.Lock()
 		customFn := r.budgetChecker
 		r.mu.Unlock()
 		if customFn != nil {
 			if err := customFn(ctx, callerID, target); err != nil {
-				return nil, err
+				return err
 			}
 		}
-		if r.budget != nil && acc.Granted && acc.TokenLimit > 0 {
-			if reserve {
-				return r.budget.Reserve(ctx, callerID, target, acc.TokenLimit, acc.BudgetPeriod, req)
-			}
+		if checkUnreservedBudget && r.budget != nil && acc.Granted && acc.TokenLimit > 0 {
 			tCopy := *target
 			tCopy.GrantTokenLimit = acc.TokenLimit
 			tCopy.GrantBudgetPeriod = acc.BudgetPeriod
-			return nil, r.budget.Check(ctx, callerID, req.BotID, &tCopy)
+			return r.budget.Check(ctx, callerID, "", &tCopy)
 		}
-		return nil, nil
+		return nil
 	}
 
 	ownerID := strings.TrimSpace(target.OwnerUserID)
@@ -475,11 +564,11 @@ func (r *Router) verifyBeforeDispatch(ctx context.Context, target *model.LLMTarg
 		ownerID = strings.TrimSpace(target.CallerUserID)
 	}
 	if ownerID == "" {
-		return nil, nil
+		return nil
 	}
 	owner, err := r.store.GetUser(ctx, ownerID)
 	if err != nil || owner.Disabled {
-		return nil, &model.BotModelUnavailableError{
+		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			Cause:      model.TaskFallbackCauseUnavailable,
 			Reason:     "the model is no longer available",
@@ -487,14 +576,14 @@ func (r *Router) verifyBeforeDispatch(ctx context.Context, target *model.LLMTarg
 	}
 	m, err := r.store.GetLLMModelForOwner(ctx, ownerID, modelID)
 	if err != nil {
-		return nil, &model.BotModelUnavailableError{
+		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			Cause:      model.TaskFallbackCauseUnavailable,
 			Reason:     "the model was deleted or is no longer accessible",
 		}
 	}
 	if !m.Enabled {
-		return nil, &model.BotModelUnavailableError{
+		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			ModelLabel: modelDisplayLabel(m),
 			Cause:      model.TaskFallbackCauseDisabled,
@@ -503,7 +592,7 @@ func (r *Router) verifyBeforeDispatch(ctx context.Context, target *model.LLMTarg
 	}
 	ep, err := r.store.GetLLMEndpointForOwner(ctx, ownerID, m.EndpointID)
 	if err != nil || !ep.Enabled || ep.BaseURL != target.BaseURL {
-		return nil, &model.BotModelUnavailableError{
+		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			ModelLabel: modelDisplayLabel(m),
 			Cause:      model.TaskFallbackCauseEndpointDisabled,
@@ -511,7 +600,7 @@ func (r *Router) verifyBeforeDispatch(ctx context.Context, target *model.LLMTarg
 		}
 	}
 	if target.RequireTools && !m.SupportsTools {
-		return nil, &model.BotModelUnavailableError{
+		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			ModelLabel: modelDisplayLabel(m),
 			Cause:      model.TaskFallbackCauseNoTools,
@@ -521,10 +610,10 @@ func (r *Router) verifyBeforeDispatch(ctx context.Context, target *model.LLMTarg
 	allowPrivate := !owner.Disabled && (owner.IsAdmin() || owner.AllowPrivateLLMEndpoints)
 	if !allowPrivate && target.AllowPrivateURLs {
 		if _, err := ValidateEndpointURL(ctx, target.BaseURL, URLPolicy{AllowPrivate: false}); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return nil, r.checkBudget(ctx, ownerID, req.BotID, target)
+	return r.checkBudget(ctx, ownerID, "", target)
 }
 
 func (r *Router) acquirePoolForTarget(t *model.LLMTarget) (*Client, func(), error) {

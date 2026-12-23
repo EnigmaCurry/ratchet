@@ -110,10 +110,12 @@ type job struct {
 	userID         string
 	arrival        uint64
 	canceled       bool
+	popped         bool
 	ctx            context.Context
 	req            model.ChatRequest
 	beforeDispatch func(context.Context) error
 	afterDispatch  func(model.ChatRequest, model.ChatResponse, time.Duration, error)
+	onDrop         func()
 	onDelta        func(model.StreamDelta)
 	resultCh       chan jobResult
 }
@@ -185,14 +187,22 @@ func (c *Client) closeScheduler() {
 		return
 	}
 	c.closed = true
+	var drops []func()
 	for c.heap.Len() > 0 {
 		j := heapPop(&c.heap)
 		if !j.canceled {
+			j.canceled = true
+			if j.onDrop != nil {
+				drops = append(drops, j.onDrop)
+			}
 			j.resultCh <- jobResult{err: context.Canceled}
 		}
 	}
 	c.mu.Unlock()
 	c.cond.Broadcast()
+	for _, fn := range drops {
+		fn()
+	}
 }
 
 // Close stops the scheduler loop once in-flight requests finish, cancels any
@@ -220,6 +230,10 @@ func (c *Client) completeStreamWithPreCheck(ctx context.Context, req model.ChatR
 }
 
 func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, afterDispatch func(model.ChatRequest, model.ChatResponse, time.Duration, error), onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	return c.completeStreamWithLifecycle(ctx, req, beforeDispatch, afterDispatch, nil, onDelta)
+}
+
+func (c *Client) completeStreamWithLifecycle(ctx context.Context, req model.ChatRequest, beforeDispatch func(context.Context) error, afterDispatch func(model.ChatRequest, model.ChatResponse, time.Duration, error), onDrop func(), onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	userID := strings.TrimSpace(req.UserID)
 	if userID == "" {
 		userID = "_default"
@@ -231,6 +245,7 @@ func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequ
 		ctx:            ctx,
 		beforeDispatch: beforeDispatch,
 		afterDispatch:  afterDispatch,
+		onDrop:         onDrop,
 		onDelta:        onDelta,
 		resultCh:       make(chan jobResult, 1),
 	}
@@ -238,6 +253,9 @@ func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequ
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		if onDrop != nil {
+			onDrop()
+		}
 		return model.ChatResponse{}, context.Canceled
 	}
 	c.seq++
@@ -262,9 +280,18 @@ func (c *Client) completeStreamWithHooks(ctx context.Context, req model.ChatRequ
 		return r.resp, r.err
 	case <-ctx.Done():
 		c.mu.Lock()
+		wasCanceled := j.canceled
 		j.canceled = true
+		popped := j.popped
 		c.mu.Unlock()
 		c.cond.Broadcast()
+		// If the job was never popped into runAndRelease (and not already
+		// drained by closeScheduler), invoke onDrop now so any pre-acquired
+		// budget reservation is released immediately. If already popped,
+		// runAndRelease owns calling onDrop (on preCheck error) or afterDispatch.
+		if !popped && !wasCanceled && onDrop != nil {
+			onDrop()
+		}
 		return model.ChatResponse{}, ctx.Err()
 	}
 }
@@ -285,9 +312,17 @@ func (c *Client) schedulerLoop() {
 				break
 			}
 			if !c.tracker.TryAdd() {
-				if !j.canceled {
+				dropFn := j.onDrop
+				sendCancel := !j.canceled
+				j.canceled = true
+				c.mu.Unlock()
+				if dropFn != nil {
+					dropFn()
+				}
+				if sendCancel {
 					j.resultCh <- jobResult{err: context.Canceled}
 				}
+				c.mu.Lock()
 				continue
 			}
 			c.act++
@@ -306,6 +341,7 @@ func (c *Client) popPendingLocked() *job {
 	for c.heap.Len() > 0 {
 		j := heapPop(&c.heap)
 		if !j.canceled {
+			j.popped = true
 			if j.fairTag > c.vclock[j.priority] {
 				c.vclock[j.priority] = j.fairTag
 			}
@@ -322,7 +358,11 @@ func (c *Client) runAndRelease(j *job) {
 	if j.beforeDispatch != nil {
 		err = j.beforeDispatch(j.ctx)
 	}
-	if err == nil {
+	if err != nil {
+		if j.onDrop != nil {
+			j.onDrop()
+		}
+	} else {
 		start := time.Now()
 		var sentReq model.ChatRequest
 		resp, sentReq, err = c.runStream(j.ctx, j.req, j.onDelta)
