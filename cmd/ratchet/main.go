@@ -231,8 +231,9 @@ func main() {
 			Details: fmt.Sprintf("Image %q was set by a non-admin; the Pod will not start until an admin approves it or the owner resets it to the server default.", q.SandboxImage),
 		})
 	}
-	// Once, after custom images became admin-only: remove every derived
-	// per-Pod image built before then (and stop containers running one). Such
+	// Once, after custom images became admin-only: remove this instance's
+	// derived per-Pod images built before then (and stop containers running
+	// one); other instances' and unlabelled ones stay. Such
 	// an image may sit on a tenant base whose inherited labels name the
 	// operator's base; all are rebuilt on demand. Done before any Pod boots;
 	// on failure it is retried at the next start.
