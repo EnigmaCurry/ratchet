@@ -211,14 +211,26 @@ function ruleStart(pattern) {
   return null;
 }
 
-// usualProgramName leaves out a target and a version, like usualName in Go.
+// OTHER_SPELLINGS is otherSpellings in Go, compared by a test.
+export const OTHER_SPELLINGS = Object.freeze([
+  "^[a-z0-9_]+(?:-[a-z0-9_]+)*-(?:gnu|musl|elf|eabi|android|mingw|cygwin|darwin|uclibc)[a-z0-9_]*-(.+)$",
+  "^llvm-(.+)$",
+  "^(.+)(?:[.](?:distrib|real|orig|basic|nox|tiny|gtk[0-9]*|athena|dpkg-[a-z]+)|-(?:dbg|debug))$",
+  "^(.+)-[0-9][0-9.]*$",
+  "^(.*[^-.0-9])[-.]?[0-9][0-9.]*$",
+]);
+const otherSpellings = OTHER_SPELLINGS.map((s) => new RegExp(s));
+
+// usualProgramName leaves out a target, a variant and a version, like usualName in Go.
 function usualProgramName(name) {
-  const known = (n) => WRITER_COMMANDS.some((c) => c.split(" ")[0] === n);
-  if (known(name)) return name;
-  const plain = name.replace(/^[a-z0-9_]+(?:-[a-z0-9_]+)*-(?:gnu|musl|elf|eabi|android)[a-z0-9_]*-(?=.)/, "");
-  if (known(plain)) return plain;
-  const short = plain.replace(/^(.*[^-.0-9])[-.]?[0-9][0-9.]*$/, "$1");
-  if (known(short)) return short;
+  const names = [name];
+  for (let i = 0; i < names.length; i++) {
+    if (WRITER_COMMANDS.some((c) => c.split(" ")[0] === names[i])) return names[i];
+    for (const spelling of otherSpellings) {
+      const m = spelling.exec(names[i]);
+      if (m && !names.includes(m[1])) names.push(m[1]);
+    }
+  }
   return /^(.+-)?ar(-[0-9][0-9.]*)?$/.test(name) ? "ar" : name;
 }
 

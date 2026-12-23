@@ -115,7 +115,11 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string][]string{"WRITER_COMMANDS": writerCommandNames()} {
+	var spellings []string
+	for _, spelling := range otherSpellings {
+		spellings = append(spellings, spelling.String())
+	}
+	for name, want := range map[string][]string{"WRITER_COMMANDS": writerCommandNames(), "OTHER_SPELLINGS": spellings} {
 		m := regexp.MustCompile(`(?s)export const ` + name + ` = Object\.freeze\((\[.*?\])\);`).FindSubmatch(js)
 		if m == nil {
 			t.Fatalf("no %s", name)

@@ -1,9 +1,11 @@
 package bashgate
 
 import (
-	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 )
 
 // ---------------------------------------------------------------------------
@@ -42,8 +44,8 @@ var versionedInterpreter = regexp.MustCompile(`^(` + strings.ReplaceAll(whitelis
 // interpreterName returns the name without the version, or "" when prog is not
 // one of whitelistedInterpreters.
 func interpreterName(prog string) string {
-	if m := versionedInterpreter.FindStringSubmatch(prog); m != nil && !hasField(whitelistedInterpreters, prog) {
-		prog = m[1]
+	if m := versionedInterpreter.FindStringSubmatch(prog); m != nil && !hasField(whitelistedInterpreters, prog) && !strings.HasSuffix(prog, "-config") {
+		prog = m[1] // python3-config prints settings
 	}
 	if hasField(whitelistedInterpreters, prog) {
 		return prog
@@ -55,16 +57,46 @@ func isWhitelistedInterpreter(prog string) bool { return interpreterName(prog) !
 
 var (
 	dynamicLoader = regexp.MustCompile(`^(ld-linux|ld-musl-|ld64\.so|ld-[0-9.]+\.so|ld\.so\.)`)
-	targetPrefix  = regexp.MustCompile(`^[a-z0-9_]+(?:-[a-z0-9_]+)*-(?:gnu|musl|elf|eabi|android)[a-z0-9_]*-(.+)$`)
 	archiver      = regexp.MustCompile(`^(.+-)?ar(-[0-9][0-9.]*)?$`)
-	withVersion   = regexp.MustCompile(`^(.*[^-.0-9])[-.]?[0-9][0-9.]*$`)
 )
+
+// otherSpellings each leave out one part that distributions add to a program's
+// name: a target, llvm-, the variant a package calls its own, a version. The
+// web's usualProgramName has the same list, compared by a test.
+var otherSpellings = []*regexp.Regexp{
+	regexp.MustCompile(`^[a-z0-9_]+(?:-[a-z0-9_]+)*-(?:gnu|musl|elf|eabi|android|mingw|cygwin|darwin|uclibc)[a-z0-9_]*-(.+)$`),
+	regexp.MustCompile(`^llvm-(.+)$`),
+	regexp.MustCompile(`^(.+)(?:[.](?:distrib|real|orig|basic|nox|tiny|gtk[0-9]*|athena|dpkg-[a-z]+)|-(?:dbg|debug))$`),
+	regexp.MustCompile(`^(.+)-[0-9][0-9.]*$`),
+	regexp.MustCompile(`^(.*[^-.0-9])[-.]?[0-9][0-9.]*$`),
+}
+
+// listedAs returns the name on the gate's lists that prog is a spelling of, the
+// one with the fewest parts left out, or "".
+func listedAs(prog string) string {
+	names := []string{prog}
+	for i := 0; i < len(names); i++ {
+		if name := names[i]; isListed(name) && !(opaqueBashBuiltins[name] && name != prog) {
+			return name
+		}
+		for _, spelling := range otherSpellings {
+			if m := spelling.FindStringSubmatch(names[i]); m != nil && !slices.Contains(names, m[1]) {
+				names = append(names, m[1])
+			}
+		}
+		if m := versionedInterpreter.FindStringSubmatch(names[i]); m != nil && !strings.HasSuffix(prog, "-config") {
+			names = append(names, m[1])
+		}
+	}
+	return ""
+}
 
 // isListed reports whether the gate has something to say about a program.
 func isListed(prog string) bool {
 	_, alias := programAliases[prog]
 	_, rm := likeRm[prog]
-	return alias || rm || programClassOf(prog) != classPlain
+	return alias || rm || hasField("rm chmod chown chgrp touch mkdir rmdir kill pkill", prog) || // for the owner's rules
+		programClassOf(prog) != classPlain
 }
 
 // usualName returns the name a program is read as, for its other names in
@@ -75,19 +107,9 @@ func usualName(prog string) (name, option string) {
 		return "ld.so", ""
 	}
 	if !isListed(prog) {
-		plain := prog
-		if m := targetPrefix.FindStringSubmatch(plain); m != nil {
-			plain = m[1]
-		}
-		if m := withVersion.FindStringSubmatch(plain); m != nil && !isListed(plain) {
-			plain = m[1]
-		} else if m := versionedInterpreter.FindStringSubmatch(plain); m != nil {
-			plain = m[1]
-		}
-		switch {
-		case isListed(plain) && !opaqueBashBuiltins[plain]:
-			prog = plain
-		case archiver.MatchString(prog):
+		if name := listedAs(prog); name != "" {
+			prog = name
+		} else if archiver.MatchString(prog) {
 			prog = "ar"
 		}
 	}
