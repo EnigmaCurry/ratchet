@@ -285,13 +285,12 @@ func (m *SandboxManager) setRunningUsageLocked(key string, cpus float64, memMB i
 	}
 }
 
-// containerLimits returns the CPU and memory limits of pod's container. Of one that has
-// none it returns the Pod's, and also of CPUs that differ from them only by the engine's
-// rounding (see CPUUpdateFor).
+// containerLimits returns the CPU and memory limits of pod's container, the CPUs in
+// whole steps (cpuSteps). Of one that has none it returns the Pod's.
 func (m *SandboxManager) containerLimits(pod model.Pod, insp *ContainerInspect) (cpus float64, memMB int64) {
 	cpus, memMB = m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod)
-	if has := float64(insp.HostConfig.NanoCPUs) / 1e9; has > 0 && math.Abs(has-cpus) > 1e-4 {
-		cpus = has
+	if insp.HostConfig.NanoCPUs > 0 {
+		cpus = wholeCPUSteps(float64(insp.HostConfig.NanoCPUs) / 1e9)
 	}
 	if insp.HostConfig.Memory > 0 {
 		memMB = insp.HostConfig.Memory / (1024 * 1024)
@@ -434,7 +433,7 @@ func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) (pods int, cp
 }
 
 func (q UserQuota) checkCPUs(used, pod float64) error {
-	if q.MaxTotalCPUs > 0 && used+pod > q.MaxTotalCPUs {
+	if q.MaxTotalCPUs > 0 && cpuSteps(used+pod) > cpuSteps(q.MaxTotalCPUs) {
 		return fmt.Errorf("%w: aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
 			model.ErrUserQuotaExceeded, used, pod, q.MaxTotalCPUs)
 	}
@@ -524,4 +523,17 @@ func (m *SandboxManager) containerStopped(ctx context.Context, name string) bool
 		// Once more: a start answered since the inspection can have run it.
 	}
 	return true
+}
+
+// cpuSteps is the number of whole steps in cpus. A step is what Podman keeps CPU limits
+// to (see CPUUpdateFor). All CPU figures are made of whole ones, so a change is either
+// none or one that is checked, and what is counted is what the container gets.
+func cpuSteps(cpus float64) float64 {
+	return math.Floor(cpus*1e5 + 1e-6) // 0.29 * 1e5 is a little less than 29000
+}
+
+// wholeCPUSteps rounds cpus down to whole steps, but not below the least that an engine
+// accepts.
+func wholeCPUSteps(cpus float64) float64 {
+	return max(cpuSteps(cpus), 1000) / 1e5
 }

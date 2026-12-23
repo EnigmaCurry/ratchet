@@ -1203,10 +1203,10 @@ func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
 	if m.cfg.MaxPodCPUs > 0 && (cpu <= 0 || cpu > m.cfg.MaxPodCPUs) {
 		cpu = m.cfg.MaxPodCPUs
 	}
-	if cpu < 0 {
+	if cpu <= 0 {
 		return 0
 	}
-	return cpu
+	return wholeCPUSteps(cpu)
 }
 
 func (m *SandboxManager) effectiveMemoryLimitMB(pod model.Pod) int64 {

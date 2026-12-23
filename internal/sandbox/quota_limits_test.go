@@ -259,36 +259,55 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 	})
 }
 
-// TestEngineRoundingIsNoRaise: Podman keeps CPUs in steps of 1/100000. Six Pods with a
-// sixth of one CPU each fit into one, also when they are used or saved again.
-func TestEngineRoundingIsNoRaise(t *testing.T) {
+// TestCPULimitsAreWholeSteps: an engine keeps CPUs in steps (Podman: 1/100000), so the
+// limits are made of whole ones. Six Pods with a sixth of one CPU each fit into one, also
+// when they are used, saved or started again.
+func TestCPULimitsAreWholeSteps(t *testing.T) {
+	ctx := context.Background()
 	m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxCPUs = 1 })
 	var pods []model.Pod
 	for _, slug := range strings.Split("abcdef", "") {
-		pod := withLimits(testPod(slug), 0.166666, 0)
+		pod := withLimits(testPod(slug), 1.0/6, 0)
 		pod.OwnerUserID = "u"
 		pods = append(pods, pod)
 	}
 	for range 2 {
 		for _, pod := range pods {
-			if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
 				t.Fatal(err)
 			}
-			f.mu.Lock()
-			f.containers[PodContainerName(pod)].nanoCPUs = 166_670_000
-			f.mu.Unlock()
+			if err := m.ApplyPodLimits(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			if nano := f.containers[PodContainerName(pod)].nanoCPUs; nano != 166_660_000 {
+				t.Fatalf("the engine was sent %d nano CPUs", nano)
+			}
 		}
-	}
-	if err := m.ResetPodVM(context.Background(), pods[0]); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.EnsurePodResources(context.Background(), pods[0]); err != nil {
-		t.Errorf("the sixth, started again: %v", err)
-	}
-	for _, pod := range pods {
-		if err := m.ApplyPodLimits(context.Background(), pod); err != nil {
+		if err := m.ResetPodVM(ctx, pods[0]); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	for cpus, want := range map[float64]float64{0.29: 0.29, 1.1: 1.1, 0.000001: 0.01, 0: 0, 0.05: 0.05, 2.999999: 2.99999} {
+		if got := m.effectiveCPULimit(model.Pod{CPULimit: cpus}); got != want {
+			t.Errorf("%v CPUs become %v, want %v", cpus, got, want)
+		}
+	}
+}
+
+// TestSmallRaisesDoNotAddUp: no row of changes, each of a few steps or less than one, gets
+// a Pod past the quota.
+func TestSmallRaisesDoNotAddUp(t *testing.T) {
+	for _, step := range []float64{0.00009, 0.000009, 0.000004} {
+		b := newLimitsBench(t)
+		b.start(b.a, b.b)
+		cpus := 1.0
+		for range 30 {
+			cpus += step
+			_, _ = b.change(b.a, cpus, 512)
+			b.start(withLimits(b.a, cpus, 512))
+		}
+		b.has("after many small raises", b.a, 1, 512)
 	}
 }
 
