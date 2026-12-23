@@ -311,6 +311,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/pods/{podID}/bash-approval-policy", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodBashApprovalPolicy))
 	authed.HandleFunc("POST /api/pods/{podID}/bash-approval-policy/test", s.withPodAccess(model.PodRoleViewer, s.handleTestPodBashApprovalPolicy))
 	authed.HandleFunc("GET /api/bash-approval/preset", s.handleGetBashApprovalPreset)
+	authed.HandleFunc("GET /api/pods/{podID}/boot-approvals", s.withPodAccess(model.PodRoleOwner, s.handleListPodBootApprovals))
+	authed.HandleFunc("POST /api/pods/{podID}/boot-approvals/{askID}", s.withPodAccess(model.PodRoleOwner, s.handleDecidePodBootApproval))
 	authed.HandleFunc("POST /api/pods/{podID}/sandbox-image/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodSandboxImage))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
@@ -1105,6 +1107,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approvalCounts := s.pendingApprovalCountMap(r.Context())
+	bootCounts := s.pendingBootApprovalCounts(r.Context())
 	out := make([]model.PodWithDetails, 0, len(pods))
 	for _, p := range pods {
 		vm := s.podVMStatus(r.Context(), p)
@@ -1136,6 +1139,8 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 			Bots:                 bots,
 			ServicesSummary:      s.podServicesSummary(p, vm, locked),
 			PendingApprovalCount: approvalCounts[p.ID],
+
+			PendingBootApprovalCount: bootCounts[p.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1554,6 +1559,8 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		VMStatus:             vm,
 		Bots:                 bots,
 		PendingApprovalCount: s.pendingApprovalCountForPod(r.Context(), pod.ID),
+
+		PendingBootApprovalCount: s.pendingBootApprovalCounts(r.Context())[pod.ID],
 	})
 }
 
@@ -1698,10 +1705,19 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
+	if body.BashApprovalPolicy != nil {
+		if err := s.pinBootFilesOnEnable(r.Context(), existing, req.BashApprovalPolicy); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
 	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if body.BashApprovalPolicy != nil {
+		s.dropBootPinsOnDisable(r.Context(), existing, req.BashApprovalPolicy)
 	}
 	if updated.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)

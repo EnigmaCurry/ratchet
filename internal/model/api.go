@@ -249,6 +249,9 @@ type PodWithDetails struct {
 	// command approvals across this Pod's bots and tasks. Safe to expose even
 	// when an encrypted Pod is locked (reveals no bot name or command text).
 	PendingApprovalCount int `json:"pending_approval_count,omitempty"`
+	// PendingBootApprovalCount counts the Pod's start-up files waiting for
+	// the owner's approval (bash approval mode "all"). As lock-safe.
+	PendingBootApprovalCount int `json:"pending_boot_approval_count,omitempty"`
 }
 
 // BuildPodPackagesRequest is posted to POST /api/pods/{podID}/packages/build.
