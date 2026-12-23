@@ -343,3 +343,143 @@ func TestBudgetPauseHTTPThread429CollaboratorRedactionAndRaiseResume(t *testing.
 		t.Fatalf("expected bot to resume and complete parked turn 2 after budget raise, hits=%d", hits.Load())
 	}
 }
+
+func TestSec164S2_AuthzInputValidationRateLimitAndVisionModelResume(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, _, owner, alice, otherAdmin, m, hits := setupBudgetServer(t, nil)
+
+	coOwner, _ := st.CreateUser(ctx, model.User{ID: "u-coowner", Username: "coowner", Role: model.UserRoleUser})
+	viewer, _ := st.CreateUser(ctx, model.User{ID: "u-viewer", Username: "viewer", Role: model.UserRoleUser})
+	disabledAdmin, _ := st.CreateUser(ctx, model.User{ID: "u-disadm", Username: "disadm", Role: model.UserRoleAdmin, Disabled: true})
+
+	rec := doBudgetReq(t, srv, owner.ID, http.MethodPost, "/api/account/llm/models/"+m.ID+"/grants", map[string]any{
+		"user_id": alice.ID, "token_limit": 1000, "budget_period": "day",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("owner POST grant = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	pod, _ := st.CreatePod(ctx, model.Pod{OwnerUserID: alice.ID, CreatedBy: alice.ID, Slug: "alice-sec-pod", DisplayName: "Alice Sec Pod"})
+	_ = st.SetPodMember(ctx, pod.ID, coOwner.ID, model.PodRoleOwner)
+	_ = st.SetPodMember(ctx, pod.ID, viewer.ID, model.PodRoleViewer)
+
+	for _, attacker := range []model.User{alice, coOwner, viewer, otherAdmin, disabledAdmin} {
+		for _, tc := range []struct {
+			method, path string
+			body         any
+		}{
+			{http.MethodGet, "/api/account/llm/models/" + m.ID + "/grants", nil},
+			{http.MethodPost, "/api/account/llm/models/" + m.ID + "/grants", map[string]any{"user_id": viewer.ID, "token_limit": 500, "budget_period": "day"}},
+			{http.MethodPut, "/api/account/llm/models/" + m.ID + "/grants/" + alice.ID, map[string]any{"token_limit": 0, "budget_period": ""}},
+			{http.MethodDelete, "/api/account/llm/models/" + m.ID + "/grants/" + alice.ID, nil},
+		} {
+			r := doBudgetReq(t, srv, attacker.ID, tc.method, tc.path, tc.body)
+			if r.Code != http.StatusForbidden && r.Code != http.StatusNotFound && r.Code != http.StatusUnauthorized {
+				t.Fatalf("attacker %s %s %s = %d (want 401/403/404): %s", attacker.Username, tc.method, tc.path, r.Code, r.Body.String())
+			}
+		}
+	}
+
+	rawBadPayloads := []string{
+		`{"token_limit": 100.5, "budget_period": "day"}`,
+		`{"token_limit": "1000", "budget_period": "day"}`,
+		`{"token_limit": -1, "budget_period": "day"}`,
+		`{"token_limit": 9223372036854775807, "budget_period": "day"}`,
+		`{"token_limit": 1000000000000001, "budget_period": "month"}`,
+		`{"token_limit": 1000, "budget_period": "day' OR '1'='1"}`,
+		`{"token_limit": 1000, "budget_period": ""}`,
+		`{"token_limit": 0, "budget_period": "week"}`,
+	}
+	for _, raw := range rawBadPayloads {
+		req := httptest.NewRequest(http.MethodPut, "/api/account/llm/models/"+m.ID+"/grants/"+alice.ID, strings.NewReader(raw))
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(context.WithValue(req.Context(), testUserCtxKey{}, owner.ID))
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("bad raw payload %s = %d, want 400: %s", raw, rr.Code, rr.Body.String())
+		}
+	}
+
+	now := time.Now().UTC()
+	_ = st.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+		SpenderUserID: alice.ID, EndpointOwnerUserID: owner.ID, LLMModelID: m.ID,
+		BotID: "secret-bot-id", TaskID: "secret-task-id", Purpose: model.UsagePurposeTurn,
+		PromptTokens: 400, CompletionTokens: 100, Day: now.Format("2006-01-02"), CreatedAt: now,
+	}})
+	for _, q := range []string{
+		"?range=30d&grantee_user_id=%27%20OR%20%271%27%3D%271",
+		"?range=30d&model_id=%27%20UNION%20SELECT%20*%20FROM%20users%20--",
+		"?range=all&owner_user_id=" + owner.ID,
+	} {
+		rr := doBudgetReq(t, srv, otherAdmin.ID, http.MethodGet, "/api/account/llm/shared-usage"+q, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("otherAdmin shared-usage %s = %d", q, rr.Code)
+		}
+		var resp model.AccountSharedLLMUsageResponse
+		_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+		if resp.Totals.Calls != 0 || len(resp.ByModel) != 0 {
+			t.Fatalf("otherAdmin leaked rows via %s: %+v", q, resp)
+		}
+	}
+
+	for i := 0; i < 30; i++ {
+		rr := doBudgetReq(t, srv, owner.ID, http.MethodGet, "/api/account/llm/shared-usage?range=today", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("owner req %d = %d, want 200", i+1, rr.Code)
+		}
+	}
+	if rr := doBudgetReq(t, srv, owner.ID, http.MethodGet, "/api/account/llm/shared-usage?range=today", nil); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("owner 31st req = %d, want 429", rr.Code)
+	}
+	if rr := doBudgetReq(t, srv, otherAdmin.ID, http.MethodGet, "/api/account/llm/shared-usage?range=today", nil); rr.Code != http.StatusOK {
+		t.Fatalf("otherAdmin blocked by owner's rate limit! code=%d", rr.Code)
+	}
+
+	// Verify F3 server hook: switching a vision-paused bot's VisionLLMModelID via
+	// PUT /api/bots/{botID} immediately resumes the bot!
+	eps, _ := st.ListLLMEndpointsByOwner(ctx, owner.ID)
+	mUnlimited, _ := st.CreateLLMModel(ctx, model.LLMModel{
+		EndpointID: eps[0].ID, OwnerUserID: owner.ID, ModelID: "vision-unlimited", DisplayName: "Vision Unlimited",
+		MaxTokens: 256, SupportsTools: true, SupportsVision: true, Enabled: true,
+	})
+	_, _ = st.GrantLLMModel(ctx, alice.ID, owner.ID, mUnlimited.ID)
+	bot, _ := st.CreateBot(ctx, model.Bot{
+		PodID: pod.ID, Name: "vis-bot", DisplayName: "Vis Bot",
+		LLMModelID: mUnlimited.ID, VisionLLMModelID: m.ID, State: model.BotStatePausedBudget,
+	})
+	_ = st.UpsertBotBudgetPause(ctx, model.BotBudgetPause{
+		BotID: bot.ID, PodID: pod.ID, SpenderID: alice.ID, LLMModelID: m.ID, Purpose: "vision",
+		BudgetPeriod: model.BudgetPeriodDay, TokenLimit: 1000, TokensUsed: 1100,
+		ResetAt: now.Add(time.Hour), PausedAt: now,
+	})
+	_, _ = st.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID: bot.ID, PodID: pod.ID, EventType: model.EventUserMessage,
+		Payload: json.RawMessage(`{"content":"resumed vision","already_appended":true}`),
+		Status:  model.MailboxPausedBudget, CreatedAt: now,
+	})
+
+	putRec := doBudgetReq(t, srv, alice.ID, http.MethodPut, "/api/bots/"+bot.ID, map[string]any{
+		"name":                bot.Name,
+		"display_name":        bot.DisplayName,
+		"llm_model_id":        mUnlimited.ID,
+		"vision_llm_model_id": mUnlimited.ID,
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT update vision model = %d: %s", putRec.Code, putRec.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && hits.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if hits.Load() == 0 {
+		t.Fatalf("switching VisionLLMModelID via PUT /api/bots/{id} failed to resume vision-paused bot")
+	}
+
+	srv.SetLLMUsageQueryTimeout(1 * time.Nanosecond)
+	rr := doBudgetReq(t, srv, alice.ID, http.MethodGet, "/api/account/llm/shared-usage?range=all", nil)
+	if rr.Code == http.StatusServiceUnavailable && (strings.Contains(rr.Body.String(), "SELECT") || strings.Contains(rr.Body.String(), "sqlite")) {
+		t.Fatalf("503 response leaked internal details: %s", rr.Body.String())
+	}
+}

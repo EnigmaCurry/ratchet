@@ -2731,7 +2731,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if updated.LLMModelID != existing.LLMModelID || updated.TaskLLMModelID != existing.TaskLLMModelID || (existing.Archived && !updated.Archived) {
+	if updated.LLMModelID != existing.LLMModelID || updated.VisionLLMModelID != existing.VisionLLMModelID || updated.TaskLLMModelID != existing.TaskLLMModelID || (existing.Archived && !updated.Archived) {
 		s.resumeBudgetPausedForBot(r.Context(), updated.ID)
 	}
 

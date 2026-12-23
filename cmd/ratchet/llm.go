@@ -747,7 +747,7 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 	toRef := fs.String("to", "", "Target grantee username or user ID")
 	allUsers := fs.Bool("all-users", false, "Grant to all active non-owner users")
 	setDefault := fs.Bool("set-default", false, "Set as grantee's Account Default if they currently have no usable default")
-	budgetSpec := fs.String("budget", "", "Optional token budget per UTC period (e.g. 500k/day, 2m/month, or unlimited)")
+	budgetSpec := fs.String("budget", "", "Optional token budget per UTC period (e.g. 500k/day, 2m/month, or unlimited; with --all-users applies only to newly granted users)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	fs.SetOutput(errOut)
 	if err := fs.Parse(args); err != nil {
@@ -814,13 +814,16 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
 			return 1
 		}
-		if users, uerr := st.ListUsers(ctx); uerr == nil {
-			for _, cand := range users {
-				if cand.ID == owner.ID || cand.Disabled {
-					continue
-				}
-				budgetTargets = append(budgetTargets, cand.ID)
-				if *setDefault {
+		// Align with POST /api/account/llm/models/{id}/grants: with --all-users,
+		// apply --budget only to newly granted users so existing custom budgets
+		// are not silently overwritten. Use --to USER to update an existing grant.
+		budgetTargets = append(budgetTargets, newlyGranted...)
+		if *setDefault {
+			if users, uerr := st.ListUsers(ctx); uerr == nil {
+				for _, cand := range users {
+					if cand.ID == owner.ID || cand.Disabled {
+						continue
+					}
 					defaultTargets = append(defaultTargets, cand.ID)
 				}
 			}

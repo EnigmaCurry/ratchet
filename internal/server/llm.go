@@ -1644,6 +1644,9 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if s.deps.LLMRouter != nil && (updated.Enabled != existing.Enabled || updated.SupportsTools != existing.SupportsTools) {
+		s.deps.LLMRouter.NotifyModelGrantsChanged(updated.ID)
+	}
 	if updated.Enabled != existing.Enabled {
 		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), updated.ID)
 		s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
@@ -1669,6 +1672,9 @@ func (s *Server) handleDeleteLLMModel(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeStoreError(w, err)
 		return
+	}
+	if s.deps.LLMRouter != nil {
+		s.deps.LLMRouter.NotifyModelGrantsChanged(id)
 	}
 	s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1895,6 +1901,9 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 				s.writeStoreError(w, err)
 				return
 			}
+			if s.deps.LLMRouter != nil {
+				s.deps.LLMRouter.NotifyGrantChanged(uid, m.ID)
+			}
 			s.resumeBudgetPausedForGrant(r.Context(), uid, m.ID)
 		}
 	}
@@ -1966,6 +1975,9 @@ func (s *Server) handleUpdateLLMModelGrantBudget(w http.ResponseWriter, r *http.
 		s.writeStoreError(w, err)
 		return
 	}
+	if s.deps.LLMRouter != nil {
+		s.deps.LLMRouter.NotifyGrantChanged(granteeID, m.ID)
+	}
 	s.resumeBudgetPausedForGrant(r.Context(), granteeID, m.ID)
 	s.publishAccountLLMUpdated(u.ID, granteeID)
 	grants, err := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, m.ID)
@@ -2004,6 +2016,9 @@ func (s *Server) handleDeleteLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		}
 		s.writeStoreError(w, err)
 		return
+	}
+	if s.deps.LLMRouter != nil {
+		s.deps.LLMRouter.NotifyGrantChanged(granteeID, m.ID)
 	}
 	s.resumeBudgetPausedForGrant(r.Context(), granteeID, m.ID)
 	s.publishAccountLLMUpdated(u.ID, granteeID)
@@ -2051,6 +2066,9 @@ func (s *Server) handleAdminRevokeUserLLMGrant(w http.ResponseWriter, r *http.Re
 		}
 		s.writeStoreError(w, err)
 		return
+	}
+	if s.deps.LLMRouter != nil {
+		s.deps.LLMRouter.NotifyModelGrantsChanged("")
 	}
 	s.resumeBudgetPausedForUser(r.Context(), granteeID)
 	s.publishAccountLLMUpdated(targetID, granteeID)

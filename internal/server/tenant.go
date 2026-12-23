@@ -395,6 +395,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 				s.deps.LLMRouter.InvalidateEndpoint(ep.ID)
 			}
 		}
+		if req.Role != nil || req.Disabled != nil {
+			s.deps.LLMRouter.NotifyModelGrantsChanged("")
+		}
 	}
 	if req.Disabled != nil || req.Role != nil {
 		// Disabling/re-enabling or demoting/promoting a grantor affects both
