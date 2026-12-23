@@ -323,6 +323,7 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 		}
 	}
 	m.forgetBootExecs(seen)
+	m.forgetBootHeld(seen)
 	// By name only if it is not another instance's (backlog #135).
 	if err := m.removeOwnedContainer(ctx, kindPodContainer, PodContainerName(pod)); err != nil || foreign == nil {
 		return err

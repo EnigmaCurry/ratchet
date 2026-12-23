@@ -113,6 +113,11 @@ type fakeDocker struct {
 	// the exit code of the user's bootstrap.sh (stage C).
 	bootstrapRuns int
 	bootstrapExit int
+	// approvedRuns lists the contents of the approved bootstrap.sh copies that
+	// ran; bootReadHook, when set, runs (with f.mu) right after bootstrap.sh
+	// was read for the approval check.
+	approvedRuns []string
+	bootReadHook func()
 
 	sevenzOutput  []byte
 	sevenzMissing bool
@@ -1215,6 +1220,9 @@ func badServerExec(cmd []string, tty bool) string {
 	if len(cmd) == 4 && cmd[0] == "/bin/sh" && cmd[1] == "-c" && cmd[2] == bootstrapScriptLauncher {
 		return ""
 	}
+	if len(cmd) == 5 && cmd[0] == "/bin/sh" && cmd[1] == "-c" && cmd[2] == approvedBootstrapLauncher && strings.HasPrefix(cmd[4], bootInstallDir+"/") {
+		return ""
+	}
 	if strings.HasPrefix(cmd[0], "/fake/") {
 		return ""
 	}
@@ -1671,6 +1679,15 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	}
 	if strings.Contains(script, "# ratchet-bootstrap-fingerprint") {
 		return f.runBootstrapFingerprint()
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-read") && len(cmd) >= 5 {
+		return f.runBootstrapRead(cmd[4])
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-install") && len(cmd) >= 6 {
+		return f.runBootstrapInstall(cmd[4], cmd[5])
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-approved") && len(cmd) >= 5 {
+		return f.runBootstrapApproved(cmd[4])
 	}
 	if strings.Contains(script, "# ratchet-procfile") && len(cmd) >= 7 {
 		return f.runProcFile(cmd[4], cmd[5], cmd[6])

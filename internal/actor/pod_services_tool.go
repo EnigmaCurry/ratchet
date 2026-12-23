@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -207,36 +206,6 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func formatPodServiceCommand(s podsvc.Service) string {
-	if s.Shell != "" {
-		return s.Shell
-	}
-	if len(s.Argv) == 0 {
-		return ""
-	}
-	parts := make([]string, len(s.Argv))
-	for i, a := range s.Argv {
-		if a == "" || strings.ContainsAny(a, " \t\n\"'\\") {
-			parts[i] = strconv.Quote(a)
-		} else {
-			parts[i] = a
-		}
-	}
-	return strings.Join(parts, " ")
-}
-
-func formatPodServiceEnv(s podsvc.Service) string {
-	names := s.EnvNames()
-	if len(names) == 0 {
-		return ""
-	}
-	parts := make([]string, len(names))
-	for i, k := range names {
-		parts[i] = k + "=" + strconv.Quote(s.Env[k])
-	}
-	return strings.Join(parts, ", ")
-}
-
 // buildPodServicesSnapshotFromParsed builds the canonical approval preview
 // (name, command, cwd, and env for every target service) and canonical SHA-256
 // digest from already-parsed raw services.toml bytes.
@@ -311,7 +280,7 @@ func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg pod
 		fmt.Fprintf(&b, "\n(no services declared in %s)", podsvc.ConfigPath)
 	default:
 		for _, s := range targets {
-			cmd := formatPodServiceCommand(s)
+			cmd := s.CommandText()
 			fmt.Fprintf(&b, "\n  [%s] %s", s.Name, cmd)
 			if s.Cwd != "" {
 				fmt.Fprintf(&b, " (cwd: %s)", s.Cwd)
@@ -321,7 +290,7 @@ func buildPodServicesSnapshotFromParsed(action, name string, raw []byte, cfg pod
 			} else if (action == "reload" || action == "reload_and_start") && !s.Autostart {
 				b.WriteString(" (autostart off)")
 			}
-			if envStr := formatPodServiceEnv(s); envStr != "" {
+			if envStr := s.EnvText(); envStr != "" {
 				fmt.Fprintf(&b, "\n    env: %s", envStr)
 			}
 		}

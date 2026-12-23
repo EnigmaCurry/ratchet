@@ -959,6 +959,9 @@ type PodVMStatus struct {
 	// on Podman); the Pod's state and data are otherwise unchanged.
 	Error            string `json:"error,omitempty"`
 	ImageQuarantined bool   `json:"image_quarantined,omitempty"` // custom sandbox image awaiting admin approval: the Pod will not start
+	// BootHeld lists the start-up files this container did not run, because
+	// the owner has not approved them (bash approval mode "all").
+	BootHeld []BootHeld `json:"boot_held,omitempty"`
 }
 
 // PodVolumeUsage reports how much disk a Pod's persistent /workspace volume

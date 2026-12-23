@@ -79,6 +79,16 @@ type SandboxManager struct {
 	// a later bootstrap of that container may start beside it.
 	bootExecMu sync.Mutex
 	bootExecs  map[string]string
+	// bootApproved marks the containers in which runApprovedBootstrap is
+	// running a bootstrap.sh. Guarded by bootExecMu.
+	bootApproved map[string]bool
+
+	// Approval of start-up files (bootgate.go). bootHeld lists what each
+	// container did not run; its mutex is a leaf lock.
+	bootGateMu sync.RWMutex
+	bootGate   BootGate
+	bootHeldMu sync.Mutex
+	bootHeld   map[string]map[string]model.BootHeld
 
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
@@ -953,7 +963,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		MemoryLimitBytes: uint64(memBytes),
 	}
 	m.applyLockMeta(pod, &bootSt)
-	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
+	if err := m.bootstrap(ctx, pod, cid); err != nil {
 		m.failBootLocked(ctx, ps, cid, bootSt, nil, err)
 		return cid, err
 	}
@@ -1035,6 +1045,7 @@ func (m *SandboxManager) failBootLocked(ctx context.Context, ps *podState, cid s
 	}
 	ps.bootPending = pb
 	st.Error = pb.err
+	st.BootHeld = m.bootHeldFor(cid)
 	m.fireVMStatus(st)
 }
 
@@ -1052,6 +1063,7 @@ func (m *SandboxManager) finishBootLocked(ctx context.Context, ps *podState, pod
 		ps.pendingBotRenames = nil
 	}
 	st.ActiveTurns = ps.activeTurns
+	st.BootHeld = m.bootHeldFor(cid)
 	m.fireVMStatus(st)
 }
 
@@ -1085,7 +1097,7 @@ func (m *SandboxManager) resumePendingBootLocked(ctx context.Context, ps *podSta
 		m.finishBootLocked(ctx, ps, pod, cid, pb.status)
 		return nil
 	}
-	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
+	if err := m.bootstrap(ctx, pod, cid); err != nil {
 		m.failBootLocked(ctx, ps, cid, pb.status, pb, err)
 		return err
 	}
@@ -1265,11 +1277,11 @@ var loginProfileScript = `if ! { [ -e "$HOME/.bash_profile" ] || [ -L "$HOME/.ba
 	`( set -C; printf '%s\n' '` + strings.Join(loginProfileLines, `' '`) + `' > "$HOME/.profile" ) 2>/dev/null && ` +
 	`chmod 0644 "$HOME/.profile" 2>/dev/null ; true; fi`
 
-func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encrypted bool) error {
+func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, containerID string) error {
 	if err := m.checkPrevBootstrap(ctx, containerID); err != nil {
 		return err
 	}
-	if !encrypted {
+	if !pod.Encrypted {
 		// Stage A — hardened root volume ownership fixup.
 		ec := rootShellExec(ownershipScript)
 		ec.AttachStdout, ec.AttachStderr = true, true
@@ -1312,12 +1324,22 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	// wait (and frees ps.mu), but bootstrap.sh keeps running in the Pod.
 	// It may print without limit: only the end of its output is kept (for
 	// the error), never the whole of it, and it never meets
-	// StartExecAttached's cap (backlog #112).
+	// StartExecAttached's cap (backlog #112). In bash approval mode "all" it
+	// is the approved copy, or nothing (bootgate.go).
+	cmd, err := m.bootstrapStageC(ctx, pod, containerID)
+	if err != nil || cmd == nil {
+		return err
+	}
+	return m.runBootstrapScript(ctx, containerID, cmd)
+}
+
+// runBootstrapScript runs stage C's command and waits for it.
+func (m *SandboxManager) runBootstrapScript(ctx context.Context, containerID string, cmd []string) error {
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		User:         sandboxUserSpec,
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          bootstrapScriptCmd(bootstrapScriptTimeout),
+		Cmd:          cmd,
 	})
 	if err != nil {
 		return err
@@ -1325,7 +1347,7 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	bctx, bcancel := context.WithTimeout(ctx, bootstrapScriptTimeout+svcExecSlack)
 	defer bcancel()
 	so, se := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
-	code, err = m.docker.StartExecStream(bctx, execID, nil, so, se)
+	code, err := m.docker.StartExecStream(bctx, execID, nil, so, se)
 	if err != nil {
 		// bootstrap.sh may still be running: only timeout ends it.
 		m.bootExecMu.Lock()
@@ -1407,7 +1429,11 @@ var errBootstrapStillRunning = errors.New("a previous /workspace/etc/bootstrap.s
 func (m *SandboxManager) checkPrevBootstrap(ctx context.Context, containerID string) error {
 	m.bootExecMu.Lock()
 	execID := m.bootExecs[containerID]
+	approved := m.bootApproved[containerID]
 	m.bootExecMu.Unlock()
+	if approved {
+		return fmt.Errorf("bootstrap failed: %w", errBootstrapStillRunning)
+	}
 	if execID == "" {
 		return nil
 	}
@@ -2776,7 +2802,7 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if pb != nil && pb.cid != containerID {
 		pb = nil
 	}
-	if err := m.bootstrap(lctx, containerID, pod.Encrypted); err != nil {
+	if err := m.bootstrap(lctx, pod, containerID); err != nil {
 		if pb != nil {
 			m.failBootLocked(lctx, ps, containerID, pb.status, pb, err)
 		}
@@ -3540,6 +3566,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 	}
 	st.IdleSince = ps.idleSince
 	st.Error = ps.bootPendingError(st.ContainerID)
+	st.BootHeld = m.bootHeldFor(st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st
 }
@@ -3964,6 +3991,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	}
 	st.IdleSince = ps.idleSince
 	st.Error = ps.bootPendingError(st.ContainerID)
+	st.BootHeld = m.bootHeldFor(st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st, nil
 }
