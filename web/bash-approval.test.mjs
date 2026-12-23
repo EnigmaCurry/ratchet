@@ -24,6 +24,7 @@ import {
   renderPresetConfirmHTML,
   planStarterPreset,
   retiredRuleInfo,
+  writerRuleNote,
   hasHiddenChars,
   visibleText,
   MAX_BASH_APPROVAL_RULES,
@@ -454,4 +455,26 @@ test("rules of older presets and unused always-allow rules are marked", () => {
   assert.match(retiredRuleInfo({ action: "allow", pattern: "make", comment: "Added via Approve and always allow" }).note, /Not used any more/);
   assert.equal(retiredRuleInfo({ action: "allow", pattern: "rsync *-e*" }), null);
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(retiredRuleInfo(r), null, r.pattern);
+});
+
+// The gate's side of this file is TestWriterRulesParityWithWeb.
+test("allow rules with wildcards are marked when they match a command that can write files", () => {
+  const rows = fs.readFileSync(path.join(__dirname, "../internal/bashgate/testdata/writer-rules.tsv"), "utf8").trim().split("\n").filter((l) => !l.startsWith("#")).map((l) => l.split("\t"));
+  assert.ok(rows.length > 40);
+  for (const [mark, pattern] of rows) {
+    const rule = { action: "allow", pattern };
+    const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
+    if (mark === "mark") {
+      assert.match(html, /Does not apply to commands that can copy or write files \(such as cp\): only an exact rule for the whole command, without wildcards, does\./, pattern);
+      assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small" hidden/, pattern);
+    } else {
+      assert.equal(writerRuleNote(rule), null, pattern);
+      assert.match(html, /pod-ba-rule-note small" hidden/, pattern);
+    }
+    assert.equal(writerRuleNote({ action: "ask", pattern }), null, pattern);
+  }
+  for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(writerRuleNote(r), null, r.pattern);
+  assert.equal(writerRuleNote({ action: "allow", pattern: "cp *", comment: "Added via Approve and always allow" }), null);
+  assert.equal(writerRuleNote(null), null);
+  assert.equal(writerRuleNote({ action: "allow", pattern: "" }), null);
 });

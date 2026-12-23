@@ -145,6 +145,85 @@ export function retiredRuleInfo(rule) {
   };
 }
 
+// Beginnings of commands that can write files, as the gate knows them
+// (writerCommandNames in Go, compared by a test), and what may stand in front.
+export const WRITER_COMMANDS = Object.freeze([
+  "7z", "7za", "7zr", "7zz", "ar", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzip2", "cargo install", "cp", "cpio", "csplit", "curl", "dd", "dpkg", "dpkg-deb",
+  "file-rename", "gcp", "gcsplit", "gdd", "ginstall", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gpatch", "gshuf",
+  "gsort", "gsplit", "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzip", "hub clone", "hub init", "hub submodule", "hub worktree", "iconv", "install", "kubectl cp",
+  "link", "ln", "lz4", "lzma", "mv", "patch", "pax", "pigz", "prename", "rcp", "rename", "rsync", "rsync-ssl", "scp", "sftp", "shuf", "sort", "split", "tar", "tee",
+  "truncate", "uniq", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "wcurl", "wget", "wget2", "xz", "zip", "zstd",
+]);
+export const WRITER_STARTERS = Object.freeze([
+  "bunx", "mise exec --", "mise x --", "npx", "uv run", "uv tool run", "uvx",
+]);
+
+// ruleStart returns the text of an allow rule in front of its first wildcard, or
+// null when it has none. Variables and redirections in front are left out, quotes
+// are removed, and a space inside a word becomes "_".
+function ruleStart(pattern) {
+  let start = "";
+  let word = "";
+  let inWord = false;
+  let quoted = false;
+  let skip = false; // the word names the file of a redirection
+  const finish = () => {
+    if (inWord && !skip && (start || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word))) start += `${word} `;
+    if (inWord) skip = false;
+    word = "";
+    inWord = quoted = false;
+  };
+  const p = Array.from(pattern);
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (/\s/.test(c)) {
+      finish();
+    } else if (c === "<" || c === ">" || (c === "&" && p[i + 1] === ">")) {
+      if (!quoted && /^\d+$/.test(word)) inWord = false;
+      finish();
+      while (/[<>&|]/.test(p[i + 1] || "")) i++;
+      skip = true;
+    } else if (c === "*" || c === "?" || (c === "[" && p.indexOf("]", i + 2) > 0)) {
+      if (!skip) return start + word;
+      inWord = true;
+    } else {
+      inWord = true;
+      const close = c === "'" || c === '"' ? p.indexOf(c, i + 1) : -1;
+      if (close > 0) {
+        quoted = true;
+        word += p.slice(i + 1, close).join("").replace(/\s/g, "_");
+        i = close;
+      } else if (c === "\\" && i + 1 < p.length) {
+        quoted = true;
+        word += /\s/.test(p[++i]) ? "_" : p[i];
+      } else {
+        word += c;
+      }
+    }
+  }
+  return null;
+}
+
+// writerRuleNote explains an allow rule with a wildcard that matches commands
+// which can write files: for those the gate wants a rule without wildcards.
+export function writerRuleNote(rule) {
+  if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule)) return null;
+  let start = ruleStart(String((rule && rule.pattern) || ""));
+  if (start === null) return null;
+  // The gate goes by the name of the program, without its folder, and reads the
+  // command behind uv run and the like.
+  const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
+  for (let starter = true; starter; ) {
+    start = start.replace(/^[^ ]*\//, "");
+    starter = WRITER_STARTERS.find((s) => start.startsWith(`${s} `));
+    if (starter) start = start.slice(starter.length + 1);
+  }
+  // Options and empty words in front of the subcommand.
+  start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
+  if (!WRITER_COMMANDS.some(reaches) && !WRITER_STARTERS.some((s) => `${s} `.startsWith(start))) return null;
+  return "Does not apply to commands that can copy or write files (such as cp): only an exact rule for the whole command, without wildcards, does.";
+}
+
 const ruleKey = (r) => `${String(r.action || "ask").toLowerCase()} ${String(r.pattern || "").trim()}`;
 
 // planStarterPreset tells what loading the starter preset does to rules:
@@ -695,6 +774,8 @@ export function renderBashApprovalRuleNoteHTML(rule, opts = {}) {
     const label = old.replacement.length ? "Replace with the new rules" : "Remove this rule";
     parts.push(`<div class="pod-ba-retired"><span>${esc(old.note)}</span> <button type="button" class="btn small ghost" data-action="pod-ba-retire-rule">${label}</button></div>`);
   }
+  const writer = writerRuleNote(rule);
+  if (writer) parts.push(`<div class="pod-ba-writer-rule">${esc(writer)}</div>`);
   return parts.join("");
 }
 
@@ -773,7 +854,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>npm</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code> and others, and <code>curl</code> and <code>sort</code> when they write a file) always ask, whatever their arguments are; only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>npm</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code> and others, and <code>curl</code> and <code>sort</code> when they write a file) always ask, whatever their arguments are; only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

@@ -1,0 +1,69 @@
+# Allow rules and whether the rules editor marks them (writerRuleNote in web/bash-approval.js).
+# mark: the rule covers a command that can write files, for example the third column.
+mark	*	cp a b
+mark	cp *	cp a b
+mark	cp*	cp a b
+mark	c*	cp a b
+mark	c? *	cp a b
+mark	[cm][pv] a b	mv a b
+mark	* b	mv a b
+mark	cp 'a b' *	cp 'a b' c
+mark	'cp' "a" *	cp a b
+mark	/bin/cp *	/bin/cp a b
+mark	./*	./cp a b
+mark	gcp *	gcp a b
+mark	FOO=1 cp *	FOO=1 cp a b
+mark	FOO='a b' cp *	FOO='a b' cp a b
+mark	cp * > /tmp/log	cp a b > /tmp/log
+mark	2> /tmp/log cp *	cp a b 2> /tmp/log
+mark	tar tf *	tar tf a.tar
+mark	wget *	wget https://h/x
+mark	curl *	curl -o f https://h/x
+mark	curl -s https://h/*	curl -s https://h/x -o f
+mark	sort *	sort -o f a
+mark	uniq *	uniq a b
+mark	git *	git clone https://h/x
+mark	git clone *	git clone https://h/x
+mark	git -C d *	git -C d clone https://h/x
+mark	hub *	hub clone https://h/x
+mark	git worktree*	git worktree list
+mark	go *	go install ./a
+mark	go -C d *	go -C d install ./a
+mark	go in*	go install ./a
+mark	cargo +nightly *	cargo +nightly install a
+mark	kubectl *	kubectl cp p:/a b
+mark	kubectl '' cp *	kubectl '' cp p:/a b
+mark	kubectl -n x *	kubectl -n x cp p:/a b
+mark	uv *	uv run cp a b
+mark	uv run *	uv run cp a b
+mark	npx *	npx cp a b
+mark	mise exec -- c*	mise exec -- cp a b
+mark	uv run git *	uv run git clone https://h/x
+-	cp a b
+-	cp 'a*' b
+-	cp "a?" b
+-	cp a\* b
+-	make *
+-	make*
+-	cat *
+-	cpu*
+-	rm /tmp/?*
+-	ls * > /tmp/cp
+-	git log *
+-	git log*
+-	git -C d log *
+-	git status*
+-	git commit -m *
+-	go test *
+-	go -C d test *
+-	go build ./*
+-	cargo test *
+-	kubectl get *
+-	kubectl -n x logs *
+-	npm run *
+-	uv run pytest *
+-	echo cp *
+-	./build.sh *
+-	/usr/bin/make *
+-	FOO=1 make *
+-	X=cp make *
