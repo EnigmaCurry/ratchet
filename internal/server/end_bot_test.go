@@ -33,6 +33,16 @@ type stepStore struct {
 	step func(string)
 }
 
+func (a stepActor) SubmitSecret(context.Context, string, string, model.SecretSubmitRequest) (model.Message, error) {
+	a.step("secret")
+	return model.Message{}, model.ErrBotArchived
+}
+
+func (a stepActor) SubmitInterviewReply(context.Context, string, string, model.InterviewReplyRequest) (model.Message, error) {
+	a.step("answer")
+	return model.Message{}, model.ErrBotArchived
+}
+
 func (s stepStore) DeleteBot(ctx context.Context, botID string) error {
 	s.step("delete " + botID)
 	return s.SQLiteStore.DeleteBot(ctx, botID)
@@ -96,4 +106,59 @@ func TestArchiveAndDeleteHoldBot(t *testing.T) {
 	do(http.MethodPost, path+"/archive", `{"archived":false}`, http.StatusOK, "archived=false")
 	do(http.MethodPost, path+"/archive", `{"archived":true}`, http.StatusOK, "end", "archived=true", "release")
 	do(http.MethodDelete, path, "", http.StatusNoContent, "end", "delete", "release")
+}
+
+// TestArchivedBotRefusesSecretAndAnswer: 409 with a message that says what to
+// do, without reaching the engine; also when the bot is archived only after the
+// handler looked.
+func TestArchivedBotRefusesSecretAndAnswer(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "b", DisplayName: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	step := func(s string) { steps = append(steps, s) }
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         newFakeSandbox(),
+		Actor:           stepActor{&fakeActor{st: st}, step},
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	for _, archived := range []bool{false, true} {
+		bot.Archived = archived
+		if _, err := st.UpdateBot(ctx, bot); err != nil {
+			t.Fatal(err)
+		}
+		for path, body := range map[string]string{
+			"/secret":          `{"secret_id":"s","value":"v"}`,
+			"/interview-reply": `{"interview_id":"i"}`,
+		} {
+			steps = nil
+			req := httptest.NewRequest(http.MethodPost, "/api/bots/"+bot.ID+path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "bot is archived") {
+				t.Errorf("archived=%v %s = %d: %s", archived, path, rec.Code, rec.Body.String())
+			}
+			if archived == (len(steps) != 0) {
+				t.Errorf("archived=%v %s: engine calls %q", archived, path, steps)
+			}
+		}
+	}
 }

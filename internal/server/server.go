@@ -3580,6 +3580,10 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if bot.Archived {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
 	var req model.InterviewReplyRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -3607,6 +3611,10 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if bot.Archived {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
 	if !s.requireBotLLMReady(w, r, pod, bot, false) {
 		return
 	}
@@ -3628,6 +3636,8 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, model.ErrPodLocked):
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		case errors.Is(err, model.ErrBotArchived):
+			writeError(w, http.StatusConflict, msgBotArchived)
 		case isNotFoundError(err):
 			writeError(w, http.StatusNotFound, err.Error())
 		case strings.Contains(low, "already been completed"):

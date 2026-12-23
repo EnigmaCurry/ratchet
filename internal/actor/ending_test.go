@@ -502,3 +502,40 @@ func TestCreateTaskWhileParentEnds(t *testing.T) {
 		}
 	}
 }
+
+// A secret or an answer for an archived bot is refused before anything is
+// written: the bot could not be told of it.
+func TestArchivedBotTakesNoSecretOrAnswer(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	if _, err := env.store.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "tool", EventType: model.EventSecretPrompt,
+		Content: `{"id":"s1","name":"k","kind":"file","path":"/workspace/k"}`}); err != nil {
+		t.Fatal(err)
+	}
+	bot.Archived = true
+	if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	submit := func() error {
+		_, err := env.engine.SubmitSecret(ctx, bot.ID, "ryan", model.SecretSubmitRequest{SecretID: "s1", Value: "v"})
+		return err
+	}
+	if err := submit(); !errors.Is(err, model.ErrBotArchived) {
+		t.Fatalf("SubmitSecret = %v", err)
+	}
+	if n := len(env.sandbox.secretWrites); n != 0 {
+		t.Fatalf("%d secret files written, want 0", n)
+	}
+	if _, err := env.engine.SubmitInterviewReply(ctx, bot.ID, "ryan", model.InterviewReplyRequest{InterviewID: "i"}); !errors.Is(err, model.ErrBotArchived) {
+		t.Fatalf("SubmitInterviewReply = %v", err)
+	}
+
+	bot.Archived = false
+	if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit(); err != nil { // the request itself was fine
+		t.Fatalf("SubmitSecret for the unarchived bot = %v", err)
+	}
+}
