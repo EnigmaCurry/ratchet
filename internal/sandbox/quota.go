@@ -6,8 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
 	"math"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -27,6 +31,7 @@ type UserQuota struct {
 type runningPodUsage struct {
 	seq           uint64
 	booting       bool
+	pod           model.Pod
 	ownerUserID   string
 	containerName string
 	cpus          float64
@@ -182,6 +187,44 @@ func (m *SandboxManager) CountRunningPods(ctx context.Context) error {
 	return nil
 }
 
+// adoptRunningPods gives every Pod in runningPods a podState, so that the reaper's
+// passes come to it (adoptLocked) although this process has not used it: a Pod that a
+// previous one left running must not hold its place in the quota for ever. Until the
+// running Pods were counted, it also has them counted, without waiting for that.
+func (m *SandboxManager) adoptRunningPods(ctx context.Context, wg *sync.WaitGroup) {
+	if !m.counted.Load() && m.recounting.CompareAndSwap(false, true) {
+		wg.Go(func() {
+			defer m.recounting.Store(false)
+			if err := m.CountRunningPods(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("ratchet [WARN] count the running Pods: %v", err)
+			}
+		})
+	}
+	m.runningMu.Lock()
+	keys := slices.Collect(maps.Keys(m.runningPods))
+	m.runningMu.Unlock()
+	for _, key := range keys {
+		m.getPodState(key)
+	}
+}
+
+// adoptLocked makes ps know the container of a Pod that counts against the
+// quota but was not used, or looked at, since this process started. Caller must hold
+// ps.mu.
+func (m *SandboxManager) adoptLocked(ctx context.Context, ps *podState) {
+	m.runningMu.Lock()
+	u, ok := m.runningPods[ps.key]
+	m.runningMu.Unlock()
+	if !ok || ps.containerID != "" {
+		return
+	}
+	if insp, err := m.inspectPodContainer(ctx, u.pod); err == nil {
+		ps.seePod(u.pod)
+		ps.containerID = insp.ID
+		m.recordRunningContainer(ps.pod, insp)
+	}
+}
+
 func (m *SandboxManager) effectiveUserQuota(ctx context.Context, userID string) UserQuota {
 	q := UserQuota{
 		MaxRunningPods:   m.cfg.DefaultUserMaxRunningPods,
@@ -266,6 +309,7 @@ func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool) uint64
 	m.runningPods[podKey(pod)] = runningPodUsage{
 		seq:           m.runningSeq,
 		booting:       booting,
+		pod:           pod,
 		ownerUserID:   quotaOwner(pod),
 		containerName: PodContainerName(pod),
 		cpus:          m.effectiveCPULimit(pod),

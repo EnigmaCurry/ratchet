@@ -149,7 +149,8 @@ func main() {
 	sb.SetPodLister(st.ListPods)
 	st.SetKeyring(vt)
 	go func() {
-		// The first start of a Pod waits for this; if it fails, that tries again.
+		// The first start of a Pod waits for this; if it fails, that and the reaper
+		// try again. The reaper stops an idle Pod that is counted.
 		if cerr := sb.CountRunningPods(context.Background()); cerr != nil {
 			log.Printf("ratchet [WARN] count the running Pods for the user quotas: %v", cerr)
 		}

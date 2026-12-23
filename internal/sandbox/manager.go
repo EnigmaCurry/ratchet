@@ -152,6 +152,7 @@ type SandboxManager struct {
 	podLister       func(ctx context.Context) ([]model.Pod, error)
 	counting        chan struct{} // held by the one call that counts (countRunningPods)
 	counted         atomic.Bool
+	recounting      atomic.Bool // the reaper has them counted (adoptRunningPods)
 
 	// Volume usage measurement state (volume_usage.go), guarded by volUsageMu.
 	volUsageMu       sync.Mutex
@@ -282,7 +283,8 @@ func (m *SandboxManager) fireBootErrorLocked(pod model.Pod, uerr error) {
 }
 
 type podState struct {
-	mu sync.Mutex
+	key string // podKey, also before pod is known
+	mu  sync.Mutex
 	// buildMu serializes per-Pod derived image builds without holding ps.mu
 	// across long network apt builds. Lock hierarchy: ps.mu (optional) -> ps.buildMu;
 	// never acquire ps.mu while holding ps.buildMu.
@@ -539,7 +541,7 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	defer m.mu.Unlock()
 	ps, ok := m.pods[key]
 	if !ok {
-		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
+		ps = &podState{key: key, jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
 		m.pods[key] = ps
 	}
 	return ps
@@ -5855,7 +5857,7 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-reapT.C:
-			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
+			m.startReapPasses(ctx, &wg)
 		case <-statsT.C:
 			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.statting }, m.statsPod)
 		}
@@ -6072,7 +6074,14 @@ func (m *SandboxManager) monitorPod(ctx context.Context, ps *podState) {
 // reapPass evaluates each known pod and reaps idle containers: one reapPod
 // per Pod, concurrently; it waits for the passes it started.
 func (m *SandboxManager) reapPass(ctx context.Context) {
-	m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod).Wait()
+	var wg sync.WaitGroup
+	m.startReapPasses(ctx, &wg)
+	wg.Wait()
+}
+
+func (m *SandboxManager) startReapPasses(ctx context.Context, wg *sync.WaitGroup) {
+	m.adoptRunningPods(ctx, wg)
+	m.startPodPassesInto(ctx, wg, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
 }
 
 // reapPod reaps ps's container when it is dead or idle past its grace. It
@@ -6087,14 +6096,15 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	defer unlock()
 	rctx, rcancel := context.WithTimeout(ctx, reapRemoveTimeout)
 	defer rcancel()
+	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
+	defer pcancel()
+	m.adoptLocked(probe, ps)
 	if ps.containerID == "" {
 		if ps.fwContainerID != "" {
 			m.removePodFirewallLocked(rctx, ps, ps.pod)
 		}
 		return
 	}
-	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
-	defer pcancel()
 	m.dropStaleIDLocked(probe, ps, ps.pod)
 	cid := ps.containerID
 	top, err := m.docker.ContainerTop(probe, cid)
