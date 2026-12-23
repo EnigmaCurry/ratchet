@@ -89,17 +89,15 @@ func main() {
 		}
 	}
 
-	// The server never dies of SIGHUP (systemctl reload, a closed terminal), in
-	// any TLS mode or during start-up. Subcommands keep the default action.
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
+	// Subcommands keep the default action of these signals.
+	hup, terminalClosed := catchServeSignals()
 
 	cfg := config.FromEnv()
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("ratchet: invalid configuration: %v", err)
 	}
 	tlsMgr := tlsutil.NewManager(cfg)
-	go tlsMgr.HandleSIGHUP(hup)
+	go tlsMgr.HandleSIGHUP(hup, terminalClosed)
 
 	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {

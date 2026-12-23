@@ -15,11 +15,11 @@ import (
 	"time"
 )
 
-// TestServeProcess is not a test: TestServeSurvivesSIGHUP runs it in a child
-// process to get the real main().
+// TestServeProcess is not a test: startServe runs it in a child process to get
+// the real main().
 func TestServeProcess(t *testing.T) {
 	if os.Getenv("RATCHET_TEST_SERVE_PROCESS") != "1" {
-		t.Skip("helper process for TestServeSurvivesSIGHUP")
+		t.Skip("helper process for startServe")
 	}
 	os.Args = []string{"ratchet", "serve"}
 	main()
@@ -43,127 +43,162 @@ func (l *procLog) String() string {
 	return l.buf.String()
 }
 
-// The default (selfsigned) server survives SIGHUP during start-up and while
-// serving, and still shuts down cleanly on SIGTERM.
-func TestServeSurvivesSIGHUP(t *testing.T) {
+// serveProc is the real server in a child process, in the default selfsigned
+// mode, with a stand-in container engine that knows nothing.
+type serveProc struct {
+	t       *testing.T
+	cmd     *exec.Cmd
+	addr    string
+	logs    *procLog
+	exited  chan struct{}
+	waitErr error // valid once exited is closed
+	client  *http.Client
+
+	starting chan struct{} // closed when start-up asks the engine for images
+	unblock  func()        // lets that request, and so start-up, go on
+}
+
+// startServe starts the server. Its output goes to p.logs unless setup, which
+// may be nil, changes that. With hold, start-up blocks until p.unblock.
+func startServe(t *testing.T, hold bool, setup func(*exec.Cmd)) *serveProc {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "hup") // short: it holds a unix socket
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
-	// A stand-in container engine that knows nothing. Start-up blocks on its
-	// image list until release is closed.
 	sock := filepath.Join(dir, "e.sock")
 	engineLn, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	starting, release := make(chan struct{}), make(chan struct{})
-	var once, releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	p := &serveProc{
+		t: t, logs: &procLog{}, exited: make(chan struct{}), starting: make(chan struct{}),
+		unblock: func() { releaseOnce.Do(func() { close(release) }) },
+		client: &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		},
+	}
+	if !hold {
+		p.unblock()
+	}
 	engine := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/images/json") {
-			once.Do(func() { close(starting) })
+			startOnce.Do(func() { close(p.starting) })
 			<-release
 		}
 		http.Error(w, `{"message":"test engine"}`, http.StatusInternalServerError)
 	})}
 	go func() { _ = engine.Serve(engineLn) }()
 	t.Cleanup(func() { _ = engine.Close() })
-	t.Cleanup(unblock)
+	t.Cleanup(p.unblock)
 
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := probe.Addr().String()
+	p.addr = probe.Addr().String()
 	_ = probe.Close()
 
-	logs := &procLog{}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestServeProcess$")
-	cmd.Env = []string{
+	p.cmd = exec.Command(os.Args[0], "-test.run=^TestServeProcess$")
+	p.cmd.Env = []string{
 		"RATCHET_TEST_SERVE_PROCESS=1",
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + dir,
 		"TMPDIR=" + dir,
 		"RATCHET_DATA_DIR=" + filepath.Join(dir, "data"),
-		"RATCHET_LISTEN_ADDR=" + addr,
+		"RATCHET_LISTEN_ADDR=" + p.addr,
 		"RATCHET_DOCKER_HOST=unix://" + sock,
 	}
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
+	p.cmd.Stdout, p.cmd.Stderr = p.logs, p.logs
+	if setup != nil {
+		setup(p.cmd)
+	}
+	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan struct{})
-	var waitErr error
 	go func() {
-		waitErr = cmd.Wait()
-		close(exited)
+		p.waitErr = p.cmd.Wait()
+		close(p.exited)
 	}()
 	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-exited
+		_ = p.cmd.Process.Kill()
+		<-p.exited
 	})
+	return p
+}
 
-	waitFor := func(what string, ok func() bool) {
-		t.Helper()
-		for deadline := time.Now().Add(60 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
-			select {
-			case <-exited:
-				t.Fatalf("server exited (%v) while waiting for %s; log:\n%s", waitErr, what, logs)
-			default:
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s; log:\n%s", what, logs)
-			}
+// waitFor polls ok until it holds, failing if the server exits first.
+func (p *serveProc) waitFor(what string, ok func() bool) {
+	p.t.Helper()
+	for deadline := time.Now().Add(60 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		select {
+		case <-p.exited:
+			p.t.Fatalf("server exited (%v) while waiting for %s; log:\n%s", p.waitErr, what, p.logs)
+		default:
+		}
+		if time.Now().After(deadline) {
+			p.t.Fatalf("timed out waiting for %s; log:\n%s", what, p.logs)
 		}
 	}
-	client := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+}
+
+func (p *serveProc) serves() bool {
+	resp, err := p.client.Get("https://" + p.addr + "/login")
+	if err != nil {
+		return false
 	}
-	serves := func() bool {
-		resp, err := client.Get("https://" + addr + "/login")
-		if err != nil {
-			return false
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (p *serveProc) signal(sig syscall.Signal) {
+	p.t.Helper()
+	if err := p.cmd.Process.Signal(sig); err != nil {
+		p.t.Fatalf("send %v: %v; log:\n%s", sig, err, p.logs)
 	}
+}
+
+func (p *serveProc) wantCleanExit(after string) {
+	p.t.Helper()
+	select {
+	case <-p.exited:
+	case <-time.After(30 * time.Second):
+		p.t.Fatalf("server did not stop on %s; log:\n%s", after, p.logs)
+	}
+	if p.waitErr != nil {
+		p.t.Fatalf("exit after %s: %v; log:\n%s", after, p.waitErr, p.logs)
+	}
+}
+
+// Outside a terminal the server survives SIGHUP during start-up and while
+// serving, and still shuts down cleanly on SIGTERM.
+func TestServeSurvivesSIGHUP(t *testing.T) {
+	p := startServe(t, true, nil)
 	hangUp := func(n int) {
 		t.Helper()
-		if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
-			t.Fatalf("send SIGHUP %d: %v; log:\n%s", n, err, logs)
-		}
-		waitFor("the SIGHUP log line", func() bool {
-			return strings.Count(logs.String(), "SIGHUP ignored: nothing to reload in TLS mode selfsigned") == n
+		p.signal(syscall.SIGHUP)
+		p.waitFor("the SIGHUP log line", func() bool {
+			return strings.Count(p.logs.String(), "SIGHUP ignored: nothing to reload in TLS mode selfsigned") == n
 		})
 	}
-
-	waitFor("start-up to reach the engine", func() bool {
+	p.waitFor("start-up to reach the engine", func() bool {
 		select {
-		case <-starting:
+		case <-p.starting:
 			return true
 		default:
 			return false
 		}
 	})
 	hangUp(1)
-	unblock()
-	waitFor("the server to answer", serves)
+	p.unblock()
+	p.waitFor("the server to answer", p.serves)
 	hangUp(2)
-	waitFor("the server to answer after SIGHUP", serves)
-
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-exited:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("server did not stop on SIGTERM; log:\n%s", logs)
-	}
-	if waitErr != nil {
-		t.Fatalf("exit after SIGTERM: %v; log:\n%s", waitErr, logs)
-	}
+	p.waitFor("the server to answer after SIGHUP", p.serves)
+	p.signal(syscall.SIGTERM)
+	p.wantCleanExit("SIGTERM")
 }

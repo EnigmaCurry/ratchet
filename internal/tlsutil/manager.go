@@ -62,15 +62,22 @@ func NewManager(cfg config.Config) *Manager {
 	return &Manager{cfg: cfg}
 }
 
-// HandleSIGHUP acts on every signal received from hup until hup is closed: in
-// files mode it reloads the certificate files, in the other modes there is
-// nothing to reload and it only logs. The caller registers hup with
-// signal.Notify, which is what keeps SIGHUP from ending the process, and does
-// so before the slow parts of start-up, so this may run before Serve.
-func (m *Manager) HandleSIGHUP(hup <-chan os.Signal) {
+// HandleSIGHUP acts on every signal received from hup until hup is closed. In
+// files mode it always reloads the certificate files. The other modes have
+// nothing to reload: there it calls terminalClosed, which is set when the
+// server runs in a terminal and should stop with it, or only logs when
+// terminalClosed is nil (a service, a container, nohup). The caller registers
+// hup with signal.Notify, which is what keeps SIGHUP from ending the process,
+// and does so before the slow parts of start-up, so this may run before Serve.
+func (m *Manager) HandleSIGHUP(hup <-chan os.Signal, terminalClosed func()) {
 	mode := m.cfg.EffectiveTLSMode()
 	for range hup {
 		if mode != "files" {
+			if terminalClosed != nil {
+				log.Printf("ratchet: SIGHUP while running in a terminal: shutting down")
+				terminalClosed()
+				continue
+			}
 			log.Printf("ratchet: SIGHUP ignored: nothing to reload in TLS mode %s (restart to apply configuration changes)", mode)
 			continue
 		}

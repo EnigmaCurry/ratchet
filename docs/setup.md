@@ -106,10 +106,11 @@ holds the server certificate followed by any intermediates.
 - **Renewal needs no restart.** Replace both files. Ratchet looks for changes
   when a new TLS connection arrives, at most every 5 seconds, so the new
   certificate is in use within about 5 seconds. `SIGHUP` reloads at once
-  (`systemctl reload ratchet` for the standalone unit). If the new pair does not
-  load, Ratchet keeps serving the old one until it restarts. In the other TLS
-  modes `SIGHUP` has nothing to reload and is only logged. No mode re-reads the
-  environment file on `SIGHUP`; restart Ratchet for that.
+  (`systemctl reload ratchet` for the standalone unit). If the new pair does not load, Ratchet keeps serving
+  the old one until it restarts. In the other TLS modes a service only logs
+  `SIGHUP`, while a server started in a terminal shuts down when that terminal
+  is closed. No mode re-reads the environment file on `SIGHUP`; restart Ratchet
+  for that.
 
 **Docker Compose.** The files live in the `ratchet-data` volume, which the first
 install creates. So install once with `RATCHET_TLS_MODE=selfsigned`, then copy the

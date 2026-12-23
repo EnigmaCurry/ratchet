@@ -49,7 +49,7 @@ func waitForLog(t *testing.T, logs *syncBuffer, want string) {
 // startSIGHUPManager serves cfg on loopback with real SIGHUPs to this process
 // delivered to the manager, as main does. The signal is sent once before the
 // server starts and must be survived too.
-func startSIGHUPManager(t *testing.T, cfg config.Config, startupLog string) (addr string, logs *syncBuffer, served <-chan error) {
+func startSIGHUPManager(t *testing.T, cfg config.Config, terminalClosed func(), startupLog string) (addr string, logs *syncBuffer, served <-chan error) {
 	t.Helper()
 	logs = &syncBuffer{}
 	log.SetOutput(logs)
@@ -64,7 +64,7 @@ func startSIGHUPManager(t *testing.T, cfg config.Config, startupLog string) (add
 	handled := make(chan struct{})
 	go func() {
 		defer close(handled)
-		mgr.HandleSIGHUP(hup)
+		mgr.HandleSIGHUP(hup, terminalClosed)
 	}()
 	t.Cleanup(func() {
 		signal.Stop(hup)
@@ -130,7 +130,7 @@ func TestSIGHUPIsHarmlessOutsideFilesMode(t *testing.T) {
 				}
 			}
 			ignored := "SIGHUP ignored: nothing to reload in TLS mode " + mode
-			addr, logs, served := startSIGHUPManager(t, cfg, ignored)
+			addr, logs, served := startSIGHUPManager(t, cfg, nil, ignored)
 
 			// answers checks that the server still handles TLS. The ACME modes
 			// have no certificate here, so they answer with a TLS alert.
@@ -165,14 +165,37 @@ func TestSIGHUPIsHarmlessOutsideFilesMode(t *testing.T) {
 	}
 }
 
+// In a terminal, SIGHUP stops the server in the modes with nothing to reload.
+func TestSIGHUPInTerminalStopsOutsideFilesMode(t *testing.T) {
+	for _, mode := range []string{"selfsigned", "acme-alpn", "acme-dns"} {
+		t.Run(mode, func(t *testing.T) {
+			hup := make(chan os.Signal, 1)
+			hup <- syscall.SIGHUP
+			close(hup)
+			closed := 0
+			NewManager(config.Config{TLSMode: mode}).HandleSIGHUP(hup, func() { closed++ })
+			if closed != 1 {
+				t.Fatalf("terminalClosed called %d times, want 1", closed)
+			}
+		})
+	}
+}
+
 func TestSIGHUPReloadsCertificateFiles(t *testing.T) {
+	t.Run("service", func(t *testing.T) { testSIGHUPReload(t, nil) })
+	t.Run("terminal", func(t *testing.T) {
+		testSIGHUPReload(t, func() { t.Error("SIGHUP in files mode stopped the server") })
+	})
+}
+
+func testSIGHUPReload(t *testing.T, terminalClosed func()) {
 	dir := t.TempDir()
 	certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
 	exp := time.Now().Add(24 * time.Hour)
 	writeSelfSignedPair(t, certPath, keyPath, "v1.localhost", exp)
 
 	cfg := config.Config{TLSMode: "files", TLSCertFile: certPath, TLSKeyFile: keyPath}
-	addr, logs, _ := startSIGHUPManager(t, cfg, "SIGHUP during start-up")
+	addr, logs, _ := startSIGHUPManager(t, cfg, terminalClosed, "SIGHUP during start-up")
 	if cn := servedCN(t, addr); cn != "v1.localhost" {
 		t.Fatalf("initial CN = %q", cn)
 	}
