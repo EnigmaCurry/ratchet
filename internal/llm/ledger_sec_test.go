@@ -648,9 +648,11 @@ func TestLedgerSec_HTTP2CancelBeforeWriteIsReported(t *testing.T) {
 		}
 		return n, err
 	})
-	// The held write only finishes after the transport has given up the call.
+	// Keep the write open well past the return of RoundTrip, so that a client
+	// that does not wait for it always decides first. A client that does wait
+	// gets the answer long before requestWriteSettle.
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		defer close(release)
+		defer time.AfterFunc(requestWriteSettle/10, func() { close(release) })
 		return tr.RoundTrip(r)
 	})
 	client := newClientWithOptions(url, "", nil, "m-h2", 1, 1024, &http.Client{Transport: rt})
@@ -674,6 +676,58 @@ func TestLedgerSec_HTTP2CancelBeforeWriteIsReported(t *testing.T) {
 	}
 	if !resp.ReachedEndpoint {
 		t.Fatal("upstream read the whole request, but ReachedEndpoint=false")
+	}
+}
+
+// A cancelled call whose body write is stuck gives up on it after a bounded
+// wait, and is not recorded.
+func TestLedgerSec_HTTP2CancelDuringStuckWrite(t *testing.T) {
+	stuck := make(chan struct{})
+	release := make(chan struct{})
+	var armed atomic.Bool
+	var once sync.Once
+	url, tr, _ := newHTTP2HookServer(t, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}, func(p []byte, write func([]byte) (int, error)) (int, error) {
+		if armed.Load() && isRequestBody(p) {
+			once.Do(func() { close(stuck) })
+			<-release
+		}
+		return write(p)
+	})
+	client := newClientWithOptions(url, "", nil, "m-h2", 1, 1024, &http.Client{Transport: tr})
+	defer client.Close()
+	defer close(release)
+
+	ctx, cancel := context.WithCancel(httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		WroteHeaders: func() { armed.Store(true) },
+	}))
+	defer cancel()
+	type result struct {
+		resp model.ChatResponse
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := client.runStreamOnce(ctx, hookChatRequest(), func(model.StreamDelta) {})
+		done <- result{resp, err}
+	}()
+	select {
+	case <-stuck:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the body write")
+	}
+	cancel()
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", got.err)
+		}
+		if got.resp.ReachedEndpoint {
+			t.Fatal("the body never left, but ReachedEndpoint=true")
+		}
+	case <-time.After(requestWriteSettle + 4*time.Second):
+		t.Fatal("cancelled call still waits for its stuck write")
 	}
 }
 
