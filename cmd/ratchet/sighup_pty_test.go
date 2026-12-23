@@ -156,3 +156,84 @@ func TestServeUnderNohupReloadsCertificateFiles(t *testing.T) {
 		return strings.Contains(p.logs.String(), "reloaded TLS certificate files on SIGHUP")
 	})
 }
+
+// envFIFO returns a named pipe to use as an env file: a process blocks reading
+// it. The returned function waits for that and gives the end that releases it.
+func envFIFO(t *testing.T) (path string, reached func() *os.File) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "env")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, func() *os.File {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			// Opening fails with ENXIO until there is a reader.
+			f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+			if err == nil {
+				t.Cleanup(func() { _ = f.Close() })
+				return f
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the env file was never opened: %v", err)
+			}
+		}
+	}
+}
+
+// SIGHUP is already handled when the server reads its env file, the first
+// thing it does.
+func TestServeSurvivesSIGHUPWhileReadingEnvFile(t *testing.T) {
+	env, reached := envFIFO(t)
+	p := startServe(t, false, func(cmd *exec.Cmd) { cmd.Env = append(cmd.Env, "RATCHET_ENV_FILE="+env) })
+	release := reached()
+	p.signal(syscall.SIGHUP)
+	time.Sleep(100 * time.Millisecond)
+	_ = release.Close()
+	p.waitFor("the SIGHUP log line", func() bool {
+		return strings.Contains(p.logs.String(), "SIGHUP ignored: nothing to reload in TLS mode selfsigned")
+	})
+	p.waitFor("the server to answer", p.serves)
+}
+
+// Subcommands keep the default action of SIGHUP and SIGPIPE.
+func TestSubcommandsDieOfSIGHUPAndSIGPIPE(t *testing.T) {
+	start := func(t *testing.T, stdout *os.File, env string) *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestServeProcess$")
+		cmd.Env = []string{"RATCHET_TEST_SERVE_PROCESS=1", "RATCHET_TEST_ARGS=help", "RATCHET_ENV_FILE=" + env}
+		cmd.Stdout = stdout
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	wantKilledBy := func(t *testing.T, cmd *exec.Cmd, sig syscall.Signal) {
+		t.Helper()
+		_ = cmd.Wait()
+		if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() || ws.Signal() != sig {
+			t.Fatalf("subcommand ended with %v, want signal %v", cmd.ProcessState, sig)
+		}
+	}
+	t.Run("SIGHUP", func(t *testing.T) {
+		env, reached := envFIFO(t)
+		cmd := start(t, nil, env)
+		release := reached()
+		if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		_ = release.Close() // if it survived, let it finish
+		wantKilledBy(t, cmd, syscall.SIGHUP)
+	})
+	t.Run("SIGPIPE", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Close()
+		cmd := start(t, w, "")
+		_ = w.Close()
+		wantKilledBy(t, cmd, syscall.SIGPIPE)
+	})
+}

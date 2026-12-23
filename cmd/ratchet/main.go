@@ -40,10 +40,20 @@ import (
 )
 
 func main() {
-	// Pre-load optional --env-file (or RATCHET_ENV_FILE) before dispatching any
+	args, envFile := stripEnvFileFlag(os.Args[1:])
+	run := subcommand(args)
+
+	// First of all when serving, before anything that touches a file: until
+	// then SIGHUP still kills the process. Subcommands keep the default action.
+	var hup chan os.Signal
+	var terminalClosed func()
+	if run == nil {
+		hup, terminalClosed = catchServeSignals()
+	}
+
+	// Pre-load optional --env-file (or RATCHET_ENV_FILE) before running any
 	// subcommand so all commands (serve, auth, tls, doctor, vault-reset) share
 	// consistent environment resolution.
-	args, envFile := stripEnvFileFlag(os.Args[1:])
 	if envFile == "" {
 		envFile = strings.TrimSpace(os.Getenv("RATCHET_ENV_FILE"))
 	}
@@ -53,44 +63,9 @@ func main() {
 		}
 	}
 
-	if len(args) > 0 {
-		switch args[0] {
-		case "help", "-h", "--help":
-			printUsage(os.Stdout)
-			return
-		case "vault-reset":
-			os.Exit(runVaultReset(args[1:]))
-		case "ssh-login":
-			os.Exit(runSSHLogin(args[1:]))
-		case "ssh-config":
-			os.Exit(runSSHConfig(args[1:]))
-		case "ssh-proxy":
-			os.Exit(runSSHProxy(args[1:]))
-		case "auth":
-			os.Exit(runAuth(args[1:]))
-		case "llm":
-			os.Exit(runLLM(args[1:]))
-		case "init":
-			os.Exit(runInit(args[1:]))
-		case "tls":
-			os.Exit(runTLS(args[1:]))
-		case "service":
-			os.Exit(runService(args[1:]))
-		case "doctor":
-			os.Exit(runDoctor(args[1:]))
-		case "sandbox":
-			os.Exit(runSandbox(args[1:]))
-		case "matrix":
-			os.Exit(runMatrix(args[1:]))
-		case "mcp":
-			os.Exit(runMCP(args[1:]))
-		case "serve":
-			// same daemon boot as bare `ratchet`
-		}
+	if run != nil {
+		os.Exit(run(args[1:]))
 	}
-
-	// Subcommands keep the default action of these signals.
-	hup, terminalClosed := catchServeSignals()
 
 	cfg := config.FromEnv()
 	if err := cfg.Validate(); err != nil {
@@ -529,6 +504,48 @@ func main() {
 	if err := tlsMgr.Serve(ctx, srv); err != nil {
 		log.Fatalf("ratchet: server error: %v", err)
 	}
+}
+
+// subcommand returns the function that runs the subcommand args name, or nil to
+// serve (`ratchet serve`, bare `ratchet`).
+func subcommand(args []string) func(args []string) int {
+	if len(args) == 0 {
+		return nil
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		return func([]string) int {
+			printUsage(os.Stdout)
+			return 0
+		}
+	case "vault-reset":
+		return runVaultReset
+	case "ssh-login":
+		return runSSHLogin
+	case "ssh-config":
+		return runSSHConfig
+	case "ssh-proxy":
+		return runSSHProxy
+	case "auth":
+		return runAuth
+	case "llm":
+		return runLLM
+	case "init":
+		return runInit
+	case "tls":
+		return runTLS
+	case "service":
+		return runService
+	case "doctor":
+		return runDoctor
+	case "sandbox":
+		return runSandbox
+	case "matrix":
+		return runMatrix
+	case "mcp":
+		return runMCP
+	}
+	return nil
 }
 
 func runVaultReset(args []string) int {
