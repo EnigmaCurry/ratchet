@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -177,9 +178,21 @@ func (s *Server) publishBootStatus(ctx context.Context, pod model.Pod) {
 // long, so read what is written back only after it, and go on when the client
 // has gone away meanwhile. unlock may be called more than once.
 func (s *Server) lockPodPolicy(podID string) (unlock func()) {
-	mu, _ := s.podPolicyMu.LoadOrStore(podID, &sync.Mutex{})
-	mu.(*sync.Mutex).Lock()
-	return sync.OnceFunc(mu.(*sync.Mutex).Unlock)
+	p := s.podPolicy(podID)
+	p.Lock()
+	return sync.OnceFunc(p.Unlock)
+}
+
+// podPolicyState is the lock of lockPodPolicy, and how often the Pod's policy was
+// saved under it.
+type podPolicyState struct {
+	sync.Mutex
+	changes atomic.Int64
+}
+
+func (s *Server) podPolicy(podID string) *podPolicyState {
+	p, _ := s.podPolicies.LoadOrStore(podID, &podPolicyState{})
+	return p.(*podPolicyState)
 }
 
 // changePodPolicyLocked saves a Pod's new policy with save and then settles its
@@ -195,6 +208,7 @@ func (s *Server) changePodPolicyLocked(ctx context.Context, podID string, next *
 	if err != nil {
 		return updated, err
 	}
+	s.podPolicy(podID).changes.Add(1)
 	s.bootFilesOnPolicyChange(ctx, updated, before.BashApprovalPolicy, next)
 	return updated, nil
 }

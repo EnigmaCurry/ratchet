@@ -22,7 +22,7 @@ import (
 const podArchiveManifestVersion = 1
 
 // podArchiveManifestPath is the canonical workspace path of the manifest file.
-const podArchiveManifestPath = "/workspace/.ratchet-pod-archive.json"
+const podArchiveManifestPath = "/workspace/" + model.PodArchiveManifestName
 
 // podArchiveManifest is the versioned Pod metadata & chat-history manifest packed
 // into Pod backup archives so BOTH unencrypted .7z AND WebAuthn-encrypted .7z.fido
@@ -96,6 +96,9 @@ func exportablePodEnv(env map[string]string) map[string]string {
 // Blobs/media are best-effort (skipped when the DEK is unavailable or a file
 // cannot be read) so a locked/partial Pod still exports its workspace + config.
 func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]byte, error) {
+	if pod.BashApprovalPolicyUnread {
+		return nil, model.ErrPodLocked // no policy would say mode off
+	}
 	m := podArchiveManifest{
 		Version:     podArchiveManifestVersion,
 		ExportedAt:  time.Now().UTC(),
@@ -386,45 +389,162 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 	}
 }
 
-// restorePodArchiveFromWorkspace reads the manifest (if any) from a freshly
-// imported Pod workspace, immediately unlinks it, and restores the Pod. The
-// second return value reports whether a manifest file existed. A missing file is
-// treated as a legacy workspace-only archive (no error).
-func (s *Server) restorePodArchiveFromWorkspace(ctx context.Context, pod model.Pod) (restoredBots []string, warnings []string, manifestPresent bool, err error) {
-	raw, rerr := s.deps.Sandbox.ReadFileBytes(ctx, pod, podArchiveManifestPath, 256<<20)
-	if rerr != nil {
-		return nil, nil, false, nil
-	}
-	manifestPresent = true
-	// Unlink immediately so the manifest never lingers in live /workspace.
-	_, _ = s.deps.Sandbox.RunBash(ctx, model.BashRequest{Pod: pod, Command: "rm -f " + podArchiveManifestPath, Cwd: "/workspace"})
+// podArchiveImport is one import of a workspace archive. Its beforeExtract is
+// the apply function of SandboxManager.ImportWorkspace7z.
+type podArchiveImport struct {
+	s        *Server
+	podID    string
+	manifest *podArchiveManifest // nil: the archive has none that can be read
+	problem  string              // why
+	held     bool                // mode "all" was set because the settings are unknown
+	heldGen  int64               // podPolicyState.changes after that
+	invalid  error               // the manifest was refused
+}
 
-	var m podArchiveManifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, nil, true, fmt.Errorf("invalid pod archive manifest: %w", err)
+// beforeExtract puts the Pod in the archive's approval mode while nothing of the
+// archive is in its workspace: a start-up file of a Pod in mode "all" must not
+// run in a mode the archive did not have, however the import ends. A policy the
+// Pod has stays. When the archive does not say its mode, that is "all".
+func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) error {
+	policy := &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	if found.Data == nil {
+		im.problem = found.Problem
+	} else {
+		var m podArchiveManifest
+		if err := json.Unmarshal(found.Data, &m); err != nil {
+			im.invalid = fmt.Errorf("invalid pod archive manifest: %w", err)
+			return im.invalid
+		}
+		clean, err := checkPodArchive(m)
+		if err != nil {
+			im.invalid = err
+			return err
+		}
+		im.manifest, policy = &m, clean.bashPolicy
 	}
-	restored, warns, err := s.restorePodArchive(ctx, pod, m)
+	if policy == nil {
+		return nil // mode off
+	}
+	if im.manifest == nil {
+		clean, err := model.NormalizeAndValidateBashApprovalPolicy(policy)
+		if err != nil {
+			return err
+		}
+		policy = &clean
+	}
+	unlock := im.s.lockPodPolicy(im.podID)
+	defer unlock()
+	pod, err := im.s.deps.Store.GetPod(ctx, im.podID)
 	if err != nil {
-		return nil, nil, true, err
+		return err
 	}
-	return restored, warns, true, nil
+	if pod.BashApprovalPolicyUnread {
+		return model.ErrPodLocked
+	}
+	if pod.BashApprovalPolicy != nil {
+		return nil
+	}
+	if err := im.s.setPodPolicyLocked(ctx, im.podID, policy); err != nil {
+		return err
+	}
+	im.held, im.heldGen = im.manifest == nil, im.s.podPolicy(im.podID).changes.Load()
+	return nil
+}
+
+// afterExtract asks the owner about the archive's services.toml in mode "all",
+// as the bootstrap at the end of the import did about its bootstrap.sh. When the
+// mode was set only because the archive does not say its own, and there is no
+// start-up file to hold, the mode goes back. It returns warnings for the owner.
+func (im *podArchiveImport) afterExtract(ctx context.Context, pod model.Pod) (warnings []string) {
+	unlock := im.s.lockPodPolicy(im.podID)
+	defer unlock()
+	now, err := im.s.deps.Store.GetPod(ctx, im.podID)
+	if err != nil || !gatesBoot(now.BashApprovalPolicy) {
+		return nil
+	}
+	if im.held {
+		warnings = []string{fmt.Sprintf("The approval mode of this backup is not known (%s). So the Pod is now in approval mode \"all\": its startup files run once you approve them, and every bot command asks. You can change the mode in the Pod's settings.", im.problem)}
+	}
+	sb, ok := im.s.deps.Sandbox.(bootSandbox)
+	if !ok {
+		return warnings
+	}
+	rctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
+	defer cancel()
+	files, cid, err := sb.ReadBootFiles(rctx, pod)
+	if err != nil || cid == "" {
+		return warnings // the next start asks
+	}
+	runs := false
+	for _, f := range files {
+		runs = runs || f.Runs || f.Problem != ""
+	}
+	if im.held && !runs && im.s.podPolicy(im.podID).changes.Load() == im.heldGen {
+		if err := im.s.setPodPolicyLocked(ctx, im.podID, nil); err != nil {
+			log.Printf("ratchet [WARN] pod %s: approval mode after an import: %v", pod.Slug, err)
+			return warnings
+		}
+		return nil
+	}
+	for _, f := range files {
+		if f.Kind != model.BootFileServices || im.s.bootFileAsked(ctx, im.podID, f) {
+			continue
+		}
+		if _, err := im.s.CheckBoot(ctx, pod, cid, f); err != nil {
+			im.s.logBoot("warn", pod, model.BootFilePath(f.Kind)+" could not be put up for approval: the next start asks about it", err.Error())
+		}
+	}
+	return warnings
+}
+
+// bootFileAsked reports whether there is a card for this very content. Asking
+// again would say that the running container held it back.
+func (s *Server) bootFileAsked(ctx context.Context, podID string, f model.BootFile) bool {
+	st := s.bootStore()
+	if st == nil {
+		return false
+	}
+	asks, _, err := st.ListPodBootFiles(ctx, podID)
+	if err != nil {
+		return false
+	}
+	for _, a := range asks {
+		if a.Kind == f.Kind && a.SHA256 == f.SHA256() {
+			return true
+		}
+	}
+	return false
+}
+
+// setPodPolicyLocked stores only the policy. The caller holds
+// lockPodPolicy.
+func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *model.PodBashApprovalPolicy) error {
+	_, err := s.changePodPolicyLocked(ctx, podID, policy, func(ctx context.Context) (model.Pod, error) {
+		pod, err := s.deps.Store.GetPod(ctx, podID)
+		if err != nil {
+			return model.Pod{}, err
+		}
+		pod.BashApprovalPolicy = policy
+		return s.deps.Store.UpdatePod(ctx, pod)
+	})
+	return err
 }
 
 // mergePodArchiveSettings fills the empty settings of a Pod from an archive. It
 // reads the Pod afresh, since the upload can have taken long: what was set
-// meanwhile, the approval mode above all, stays.
-func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta, pkgs []string, egress *model.PodEgressPolicy, bashPolicy *model.PodBashApprovalPolicy) (model.Pod, error) {
+// meanwhile stays. The approval mode is podArchiveImport.beforeExtract's.
+func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta, clean podArchiveSettings) (model.Pod, error) {
 	unlock := s.lockPodPolicy(podID)
 	defer unlock()
 	pod, err := s.deps.Store.GetPod(ctx, podID)
 	if err != nil {
 		return model.Pod{}, err
 	}
-	if len(pod.ExtraPackages) == 0 && len(pkgs) > 0 {
-		pod.ExtraPackages = pkgs
+	if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
+		pod.ExtraPackages = clean.extraPackages
 	}
 	if pod.EgressPolicy == nil {
-		pod.EgressPolicy = egress
+		pod.EgressPolicy = clean.egress
 	}
 	if len(pod.Env) == 0 && len(from.Env) > 0 {
 		pod.Env = from.Env
@@ -438,45 +558,53 @@ func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from
 	if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
 		pod.MemoryLimitMB = from.MemoryLimitMB
 	}
-	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, pod) }
-	if pod.BashApprovalPolicy == nil && !pod.BashApprovalPolicyUnread && bashPolicy != nil {
-		pod.BashApprovalPolicy = bashPolicy
-		return s.changePodPolicyLocked(ctx, podID, bashPolicy, save)
-	}
 	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
-	return save(ctx)
+	return s.deps.Store.UpdatePod(ctx, pod)
+}
+
+// podArchiveSettings are the archive's settings that need a check, checked.
+type podArchiveSettings struct {
+	extraPackages []string
+	egress        *model.PodEgressPolicy
+	bashPolicy    *model.PodBashApprovalPolicy
+}
+
+// checkPodArchive refuses an archive with settings that are not valid, such as
+// tampered package names.
+func checkPodArchive(m podArchiveManifest) (out podArchiveSettings, err error) {
+	if out.extraPackages, err = model.ValidateAptPackages(m.Pod.ExtraPackages); err != nil {
+		return out, fmt.Errorf("invalid pod archive extra_packages: %w", err)
+	}
+	if m.Pod.EgressPolicy != nil {
+		clean, err := model.NormalizeAndValidateEgressPolicy(m.Pod.EgressPolicy)
+		if err != nil {
+			return out, fmt.Errorf("invalid pod archive egress_policy: %w", err)
+		}
+		out.egress = &clean
+	}
+	if m.Pod.BashApprovalPolicy != nil {
+		clean, err := model.NormalizeAndValidateBashApprovalPolicy(m.Pod.BashApprovalPolicy)
+		if err != nil {
+			return out, fmt.Errorf("invalid pod archive bash_approval_policy: %w", err)
+		}
+		out.bashPolicy = &clean
+	}
+	if err := model.ValidatePodEnv(m.Pod.Env); err != nil {
+		return out, fmt.Errorf("invalid pod archive env: %w", err)
+	}
+	return out, nil
 }
 
 // restorePodArchive restores Pod settings, blobs, media, and the full bot roster.
 func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, []string, error) {
 	s.rewritePodArchiveSource(&m, pod)
 
-	// 1. Validate any archived ExtraPackages up-front (rejecting tampered/invalid
-	// package names cleanly) and restore Pod settings (merge only into empty fields).
-	archivedExtraPkgs, err := model.ValidateAptPackages(m.Pod.ExtraPackages)
+	// 1. Validate the settings and restore them (merge only into empty fields).
+	clean, err := checkPodArchive(m)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid pod archive extra_packages: %w", err)
+		return nil, nil, err
 	}
-	var egress *model.PodEgressPolicy
-	if m.Pod.EgressPolicy != nil {
-		cleanPol, perr := model.NormalizeAndValidateEgressPolicy(m.Pod.EgressPolicy)
-		if perr != nil {
-			return nil, nil, fmt.Errorf("invalid pod archive egress_policy: %w", perr)
-		}
-		egress = &cleanPol
-	}
-	var bashPolicy *model.PodBashApprovalPolicy
-	if m.Pod.BashApprovalPolicy != nil {
-		cleanPol, perr := model.NormalizeAndValidateBashApprovalPolicy(m.Pod.BashApprovalPolicy)
-		if perr != nil {
-			return nil, nil, fmt.Errorf("invalid pod archive bash_approval_policy: %w", perr)
-		}
-		bashPolicy = &cleanPol
-	}
-	if err := model.ValidatePodEnv(m.Pod.Env); err != nil {
-		return nil, nil, fmt.Errorf("invalid pod archive env: %w", err)
-	}
-	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod, archivedExtraPkgs, egress, bashPolicy); err != nil {
+	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod, clean); err != nil {
 		return nil, nil, err
 	}
 

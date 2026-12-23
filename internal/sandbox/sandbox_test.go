@@ -125,6 +125,12 @@ type fakeDocker struct {
 
 	sevenzOutput  []byte
 	sevenzMissing bool
+	// staged is the archive of importStageScript, which prints importManifest
+	// ("": "none"). The extraction writes importBoot
+	// as bootstrap.sh.
+	staged         []byte
+	importManifest string
+	importBoot     string
 
 	podBinariesOutput string
 
@@ -1775,22 +1781,34 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		f.mu.Unlock()
 		return strconv.Itoa(killed), "", 0
 	}
-	if strings.Contains(script, "import-$$.7z") {
+	if strings.Contains(script, "# ratchet-import-stage") {
 		f.mu.Lock()
-		missing := f.sevenzMissing
-		f.mu.Unlock()
+		defer f.mu.Unlock()
 		if len(stdin) == 0 {
 			return "", "uploaded archive is empty\n", 47
 		}
 		if bytes.Equal(stdin, []byte("CORRUPT")) {
 			return "", "7z archive extraction failed (exit 2)\n", 46
 		}
-		if missing {
+		if f.sevenzMissing {
 			return "", "7zip not installed\n", 45
 		}
+		f.staged = append([]byte(nil), stdin...)
+		if f.importManifest == "" {
+			return "none\n", "", 0
+		}
+		return f.importManifest, "", 0
+	}
+	if strings.Contains(script, "# ratchet-import-extract") {
 		f.mu.Lock()
-		f.fs["/workspace/restored.txt"] = string(stdin)
-		f.mu.Unlock()
+		defer f.mu.Unlock()
+		f.fs["/workspace/restored.txt"] = string(f.staged)
+		if f.importBoot != "" {
+			f.fs["/workspace/etc/bootstrap.sh"], f.executable["/workspace/etc/bootstrap.sh"] = f.importBoot, true
+		}
+		if bytes.Equal(f.staged, []byte("CUT OFF")) {
+			return "", "7z archive extraction failed (exit 2)\n", 46
+		}
 		return "", "", 0
 	}
 	if strings.Contains(script, ".ratchet-tmp-$$") {
@@ -3755,7 +3773,7 @@ func TestImportWorkspace7z(t *testing.T) {
 	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
 	pod := testPod("secret")
 	pod.Encrypted = true
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("data")); !errors.Is(err, model.ErrPodLocked) {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("data"), nil); !errors.Is(err, model.ErrPodLocked) {
 		t.Fatalf("expected ErrPodLocked, got %v", err)
 	}
 	f.mu.Lock()
@@ -3771,12 +3789,12 @@ func TestImportWorkspace7z(t *testing.T) {
 	kr.mu.Unlock()
 
 	// 3. Empty stream -> ErrInvalidArchive (exit 47).
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("")); !errors.Is(err, model.ErrInvalidArchive) {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader(""), nil); !errors.Is(err, model.ErrInvalidArchive) {
 		t.Fatalf("expected ErrInvalidArchive for empty stream, got %v", err)
 	}
 
 	// 4. Corrupt archive -> ErrInvalidArchive (exit 46).
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("CORRUPT")); !errors.Is(err, model.ErrInvalidArchive) {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("CORRUPT"), nil); !errors.Is(err, model.ErrInvalidArchive) {
 		t.Fatalf("expected ErrInvalidArchive for corrupt archive, got %v", err)
 	}
 
@@ -3784,7 +3802,7 @@ func TestImportWorkspace7z(t *testing.T) {
 	f.mu.Lock()
 	f.sevenzMissing = true
 	f.mu.Unlock()
-	err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("valid"))
+	err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("valid"), nil)
 	if err == nil || !strings.Contains(err.Error(), "exit 45") {
 		t.Fatalf("expected exit 45 error, got %v", err)
 	}
@@ -3799,7 +3817,7 @@ func TestImportWorkspace7z(t *testing.T) {
 	f.sevenzMissing = false
 	f.executable["/workspace/etc/bootstrap.sh"] = true
 	f.mu.Unlock()
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive-bytes")); err != nil {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive-bytes"), nil); err != nil {
 		t.Fatalf("ImportWorkspace7z valid: %v", err)
 	}
 	if got := f.getFS("/workspace/restored.txt"); got != "archive-bytes" {
@@ -4359,7 +4377,7 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != nil {
 		t.Fatalf("ExportWorkspace7z: %v", err)
 	}
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive")); err != nil {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive"), nil); err != nil {
 		t.Fatalf("ImportWorkspace7z: %v", err)
 	}
 	if _, _, err := m.ServePodTerminal(ctx, pod, true, "", 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {

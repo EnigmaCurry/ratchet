@@ -922,7 +922,7 @@ func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, dst io.W
 	}
 	return nil
 }
-func (f *fakeSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io.Reader) error {
+func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.importErr != nil {
@@ -932,14 +932,26 @@ func (f *fakeSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io
 	if err != nil {
 		return err
 	}
+	found := model.ArchiveManifest{Problem: "it has no Pod settings"}
+	var archived map[string][]byte
+	if json.Unmarshal(data, &archived) == nil && archived["/workspace/"+model.PodArchiveManifestName] != nil {
+		found = model.ArchiveManifest{Data: archived["/workspace/"+model.PodArchiveManifestName]}
+	}
+	f.mu.Unlock()
+	err = apply(ctx, found)
+	f.mu.Lock()
+	if err != nil {
+		return err
+	}
 	if f.importedBytes == nil {
 		f.importedBytes = map[string][]byte{}
 	}
 	f.importedBytes[pod.ID] = data
 	// Round-trip: decode a serialized workspace-files map back into the fake's
-	// in-memory filesystem so ReadFileBytes can serve the restored manifest.
+	// in-memory filesystem; like the real one, without the manifest.
 	var m map[string][]byte
 	if err := json.Unmarshal(data, &m); err == nil {
+		delete(m, "/workspace/"+model.PodArchiveManifestName)
 		for p, b := range m {
 			f.workspaceFiles[p] = append([]byte(nil), b...)
 			f.bytes[p] = append([]byte(nil), b...)

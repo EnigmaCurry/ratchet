@@ -25,6 +25,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+	"github.com/google/uuid"
 )
 
 const (
@@ -2748,17 +2749,15 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 	return nil
 }
 
-// importWorkspace7zScript restores a `.7z` archive streamed over exec stdin into
-// the Pod's /workspace. Symmetric to exportWorkspace7zScript: the incoming
-// stream is staged inside /workspace/.ratchet/import-$$.7z so encrypted Pods
-// keep every staged byte inside the encrypted gocryptfs mount (never host
-// /tmp). Nothing is written to stdout while `cat > "$tmp"` is reading stdin, so
-// full-duplex socket backpressure cannot deadlock the upload; errors go to
-// stderr only.
+// The import of a `.7z` archive takes two scripts, so that the server can apply
+// the approval mode the archive was made with before any of its files is in the
+// workspace (ImportWorkspace7z). Both get the staged archive's path as $1. It is
+// inside /workspace/.ratchet, so encrypted Pods keep every staged byte inside
+// the encrypted gocryptfs mount (never host /tmp). Errors go to stderr only.
 //
 // Exit codes: 45 = no 7zz/7z binary, 47 = empty archive, 46 = extraction failed
 // (7-Zip exit 0 = OK, 1 = non-fatal warning, >1 = error).
-const importWorkspace7zScript = `set -eu
+const find7zSh = `set -eu
 if command -v 7zz >/dev/null 2>&1; then
   SEVENZ=7zz
 elif command -v 7z >/dev/null 2>&1; then
@@ -2767,31 +2766,101 @@ else
   echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
   exit 45
 fi
-mkdir -p /workspace/.ratchet
+tmp="$1"
+`
+
+// importStageScript stages the archive from stdin and prints what it says of the
+// Pod's settings: "none" (no manifest), "bad" (it is not a regular file), "big"
+// (more than $2 bytes), or "file SIZE" and the manifest. Nothing is written to
+// stdout while `cat > "$tmp"` is reading stdin, so full-duplex socket
+// backpressure cannot deadlock the upload. The staged archive stays only when
+// this succeeds.
+const importStageScript = `# ratchet-import-stage
+` + find7zSh + `mkdir -p /workspace/.ratchet
 find /workspace/.ratchet -maxdepth 1 \( -name 'import-*.7z' -o -name 'export-*.7z' \) -mmin +60 -delete 2>/dev/null || true
-tmp="/workspace/.ratchet/import-$$.7z"
-trap 'rm -f "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp" "$tmp.d"' EXIT INT TERM
 cat > "$tmp"
 if [ ! -s "$tmp" ]; then
   echo "uploaded archive is empty" >&2
   exit 47
 fi
+mkdir "$tmp.d"
 rc=0
-"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o/workspace -x'!.ratchet' -x'!.ratchet/*' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
-rm -f "$tmp"
+"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o"$tmp.d" ` + model.PodArchiveManifestName + ` </dev/null >/dev/null 2>&1 || rc=$?
+if [ "$rc" -gt 1 ]; then
+  echo "7z archive extraction failed (exit $rc)" >&2
+  exit 46
+fi
+f="$tmp.d/` + model.PodArchiveManifestName + `"
+if [ -L "$f" ]; then
+  echo bad
+elif [ ! -e "$f" ]; then
+  echo none
+elif [ ! -f "$f" ] || [ ! -r "$f" ]; then
+  echo bad
+else
+  size=$(stat -c %s "$f")
+  if [ "$size" -gt "$2" ]; then
+    echo big
+  else
+    echo "file $size"
+    cat "$f"
+  fi
+fi
+rm -rf "$tmp.d"
+trap - EXIT INT TERM
+`
+
+// importExtractScript extracts the staged archive into /workspace, without the
+// manifest, which the server already has.
+const importExtractScript = `# ratchet-import-extract
+` + find7zSh + `trap 'rm -f "$tmp"' EXIT INT TERM
+rc=0
+"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o/workspace -x'!.ratchet' -x'!.ratchet/*' -x'!` + model.PodArchiveManifestName + `' -xr'!*.ratchet-tmp-*' </dev/null >/dev/null 2>&1 || rc=$?
+rm -f "$tmp" "/workspace/` + model.PodArchiveManifestName + `"
 if [ "$rc" -gt 1 ]; then
   echo "7z archive extraction failed (exit $rc)" >&2
   exit 46
 fi
 `
 
+// maxArchiveManifestBytes bounds the manifest of an imported archive, which is
+// held in memory.
+const maxArchiveManifestBytes = 256 << 20
+
+// parseStagedManifest reads the output of importStageScript.
+func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
+	first, data, _ := bytes.Cut(out, []byte("\n"))
+	switch line := string(first); line {
+	case "none":
+		return model.ArchiveManifest{Problem: "it has no Pod settings"}, nil
+	case "bad":
+		return model.ArchiveManifest{Problem: "its Pod settings are not a readable file"}, nil
+	case "big":
+		return model.ArchiveManifest{Problem: fmt.Sprintf("its Pod settings are larger than %d MiB", maxArchiveManifestBytes>>20)}, nil
+	default:
+		size, ok := strings.CutPrefix(line, "file ")
+		if n, err := strconv.Atoi(size); !ok || err != nil || n != len(data) {
+			return model.ArchiveManifest{}, errors.New("sandbox: 7z import: the archive's Pod settings were cut off while they were read")
+		}
+		return model.ArchiveManifest{Data: data}, nil
+	}
+}
+
 // ImportWorkspace7z streams a `.7z` archive from src into the Pod's /workspace.
 // Locked encrypted Pods return ErrPodLocked without booting a container. The
 // container ID is resolved under the per-pod lock but the lock is released
-// before the long-running StartExecStream call. After a successful extraction
-// bootstrap is re-run so restored standard directories, `chmod 700 .ssh`,
-// `mise reshim`, and a restored `etc/bootstrap.sh` apply immediately.
-func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
+// before the long-running StartExecStream calls.
+//
+// apply gets the archive's Pod manifest while nothing of the archive is in the
+// workspace yet, and no lock is held. Its error ends the import there. So a Pod
+// is in the archive's approval mode before it has the archive's start-up files,
+// however the import ends and whatever starts the Pod meanwhile.
+//
+// After a successful extraction bootstrap is re-run so restored standard
+// directories, `chmod 700 .ssh`, `mise reshim`, and a restored
+// `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) error) error {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
@@ -2804,26 +2873,60 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return err
 	}
 
-	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-	}, nil, "sh", "-c", importWorkspace7zScript))
-	if err != nil {
-		return err
+	run := func(src io.Reader, dst io.Writer, args ...string) error {
+		execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
+			AttachStdin:  src != nil,
+			AttachStdout: true,
+			AttachStderr: true,
+		}, nil, append([]string{"sh", "-c"}, args...)...))
+		if err != nil {
+			return err
+		}
+		stderr := &cappedBuffer{cap: 8 << 10}
+		code, err := m.docker.StartExecStream(ctx, execID, src, dst, stderr)
+		if err != nil {
+			return err
+		}
+		if code == 46 || code == 47 {
+			return fmt.Errorf("%w: %s", model.ErrInvalidArchive, strings.TrimSpace(stderr.String()))
+		}
+		if code != 0 {
+			return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
+		}
+		return nil
 	}
 
-	stderr := &cappedBuffer{cap: 8 << 10}
-	code, err := m.docker.StartExecStream(ctx, execID, src, io.Discard, stderr)
+	staged := "/workspace/.ratchet/import-" + uuid.NewString() + ".7z"
+	extracted := false
+	defer func() {
+		if extracted {
+			return
+		}
+		// The scripts clean up after themselves, but not when the upload was cut
+		// off or apply failed.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverExecTimeout)
+		defer cancel()
+		ec := userShellExec(`rm -rf "$1" "$1.d"`, staged)
+		ec.AttachStdout, ec.AttachStderr = true, true
+		_, _, _, _ = m.execInContainer(cctx, containerID, ec, false)
+	}()
+	out := &limitedBuffer{max: maxArchiveManifestBytes + 64}
+	if err := run(src, out, importStageScript, "sh", staged, strconv.Itoa(maxArchiveManifestBytes)); err != nil {
+		return err
+	}
+	manifest, err := parseStagedManifest(out.buf)
 	if err != nil {
 		return err
 	}
-	if code == 46 || code == 47 {
-		return fmt.Errorf("%w: %s", model.ErrInvalidArchive, strings.TrimSpace(stderr.String()))
+	if apply != nil {
+		if err := apply(ctx, manifest); err != nil {
+			return err
+		}
 	}
-	if code != 0 {
-		return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
+	if err := run(nil, io.Discard, importExtractScript, "sh", staged); err != nil {
+		return err
 	}
+	extracted = true
 
 	// Re-bootstrap under ps.mu, so a boot still pending on this container
 	// (failBootLocked) is finished by a successful run, or keeps the new

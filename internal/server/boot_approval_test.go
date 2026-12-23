@@ -37,6 +37,11 @@ type bootFakeSandbox struct {
 	// unrun: BootFileUnrun, by kind; what KeepBootUnrun saw as held.
 	unrun map[string]bool
 	kept  func()
+	// The import (import_boot_test.go): the gate its bootstrap asks, what happens
+	// while it extracts, and whether it is cut off then.
+	gate       sandbox.BootGate
+	extracting func()
+	cutOff     bool
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {

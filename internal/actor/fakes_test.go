@@ -2136,7 +2136,7 @@ func (f *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, old
 func (f *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
-func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
+func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, _ func(context.Context, model.ArchiveManifest) error) error {
 	return nil
 }
 func (f *fakeSandbox) WriteWorkspaceFile(ctx context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {

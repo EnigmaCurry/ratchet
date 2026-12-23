@@ -48,7 +48,8 @@ A Pod workspace archive embeds a versioned manifest
 reads back to recreate the Pod's settings, bots, tasks, schedules, checkpoints,
 cached memory, Pod Preview bookmarks, and full chat history. The Pod's preview
 hostname key is not part of the archive: a restored Pod gets a new one. Restoring a Pod that contains nested bot
-tasks is order-sensitive:
+tasks is order-sensitive (the bash approval mode is restored first of all, before
+the workspace is extracted: design.md §4.3, *Start-Up Files in Mode `all`*):
 
 - **Task rows travel in their own roster.** The manifest carries `bots[]` (real
   bots) plus a separate `tasks[]` roster; each task bundle preserves its

@@ -7,11 +7,25 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 )
+
+// importManifest is what an import does with the manifest.
+func (s *Server) importManifest(ctx context.Context, pod model.Pod, m podArchiveManifest) (bots, warnings []string, err error) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, nil, err
+	}
+	im := &podArchiveImport{s: s, podID: pod.ID}
+	if err := im.beforeExtract(ctx, model.ArchiveManifest{Data: raw}); err != nil {
+		return nil, nil, err
+	}
+	return s.restorePodArchive(ctx, pod, *im.manifest)
+}
 
 func TestPodArchiveBashApprovalPolicyRoundTripAndValidation(t *testing.T) {
 	tmp := t.TempDir()
@@ -63,7 +77,7 @@ func TestPodArchiveBashApprovalPolicyRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreatePod dst: %v", err)
 	}
-	if _, _, err := s.restorePodArchive(ctx, dstPod, m); err != nil {
+	if _, _, err := s.importManifest(ctx, dstPod, m); err != nil {
 		t.Fatalf("restorePodArchive: %v", err)
 	}
 	got, err := st.GetPod(ctx, dstPod.ID)
@@ -80,7 +94,7 @@ func TestPodArchiveBashApprovalPolicyRoundTripAndValidation(t *testing.T) {
 			BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: "bogus"},
 		},
 	}
-	if _, _, err := s.restorePodArchive(ctx, dstPod, bad); err == nil || !strings.Contains(err.Error(), "invalid pod archive bash_approval_policy") {
+	if _, _, err := s.importManifest(ctx, dstPod, bad); err == nil || !strings.Contains(err.Error(), "invalid pod archive bash_approval_policy") {
 		t.Fatalf("restore with invalid policy: err = %v, want invalid pod archive bash_approval_policy", err)
 	}
 }
@@ -115,7 +129,7 @@ func TestPodArchiveKeepsWhatWasSetDuringTheUpload(t *testing.T) {
 		if _, err := st.UpdatePod(ctx, now); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := s.restorePodArchive(ctx, stale, archive); err != nil {
+		if _, _, err := s.importManifest(ctx, stale, archive); err != nil {
 			t.Fatal(err)
 		}
 		got, err := st.GetPod(ctx, stale.ID)
@@ -124,6 +138,120 @@ func TestPodArchiveKeepsWhatWasSetDuringTheUpload(t *testing.T) {
 		}
 		if !gatesBoot(got.BashApprovalPolicy) || got.DisplayName != "New" || got.Env["SET"] != "meanwhile" || got.Env["FROM"] != "" || got.CPULimit != 2 {
 			t.Errorf("%s: policy %+v, name %q, env %v, cpu %v", slug, got.BashApprovalPolicy, got.DisplayName, got.Env, got.CPULimit)
+		}
+	}
+}
+
+// archiveSandbox has start-up files in a running container.
+type archiveSandbox struct {
+	model.SandboxManager
+	files []model.BootFile
+}
+
+func (f *archiveSandbox) KeepBootUnrun(context.Context, model.Pod)                      {}
+func (f *archiveSandbox) BootFileUnrun(context.Context, model.Pod, string, string) bool { return false }
+func (f *archiveSandbox) BootContainerRunning(context.Context, model.Pod, string) bool  { return true }
+func (f *archiveSandbox) RunApprovedBoot(context.Context, model.Pod, string, model.BootFile) error {
+	panic("ran")
+}
+func (f *archiveSandbox) ReadBootFiles(context.Context, model.Pod) ([]model.BootFile, string, error) {
+	return f.files, "c1", nil
+}
+func (f *archiveSandbox) NoteBootDecision(context.Context, model.Pod, string) {}
+
+// TestPodArchivePolicies (the security checker's): every stored policy with every
+// archive policy. A stored one never changes, and an archive that sets "all" pins
+// nothing and asks about what runs.
+func TestPodArchivePolicies(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, stored := range []string{"", "off", "rules", "all"} {
+		for _, arch := range []string{"", "off", "rules", "all", "bogus"} {
+			sb := &archiveSandbox{files: []model.BootFile{{Kind: model.BootFileBootstrap, Content: []byte("echo hi\n"), Runs: true}}}
+			s := &Server{deps: Deps{Store: st, Sandbox: sb, Cfg: config.Config{DataDir: tmp, BlobsDir: tmp}}}
+			p := model.Pod{OwnerUserID: "u1", Slug: "s" + stored + "-" + arch + "x", DisplayName: "Name"}
+			if stored != "" {
+				p.BashApprovalPolicy = &model.PodBashApprovalPolicy{Mode: stored}
+			}
+			p, err := st.CreatePod(ctx, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := podArchiveManifest{}
+			if arch != "" {
+				m.Pod.BashApprovalPolicy = &model.PodBashApprovalPolicy{Mode: arch}
+			}
+			if _, _, err := s.importManifest(ctx, p, m); (err != nil) != (arch == "bogus") {
+				t.Errorf("%q<-%q: %v", stored, arch, err)
+			}
+			got, err := st.GetPod(ctx, p.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := ""
+			if got.BashApprovalPolicy != nil {
+				mode = got.BashApprovalPolicy.Mode
+			}
+			want := stored
+			if stored == "" && arch != "bogus" {
+				want = arch
+			}
+			asks, pins, err := st.ListPodBootFiles(ctx, p.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != want || got.DisplayName != "Name" || len(pins) != 0 || (len(asks) == 1) != (stored == "" && arch == "all") {
+				t.Errorf("stored %q, archive %q: mode %q, %d pins, %d asks", stored, arch, mode, len(pins), len(asks))
+			}
+			if !s.podPolicy(p.ID).TryLock() {
+				t.Errorf("stored %q, archive %q: the lock is still held", stored, arch)
+			}
+		}
+	}
+}
+
+// TestPodArchiveTakesThePolicyLock: both parts of an import that write the Pod
+// wait for a change of its policy.
+func TestPodArchiveTakesThePolicyLock(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := &Server{deps: Deps{Store: st, Cfg: config.Config{DataDir: tmp, BlobsDir: tmp}}}
+	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: "s", DisplayName: "Old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, write := range map[string]func() error{
+		"mode": func() error {
+			return (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)})
+		},
+		"other settings": func() error {
+			_, _, err := s.restorePodArchive(ctx, pod, podArchiveManifest{Pod: podArchivePodMeta{CPULimit: 2}})
+			return err
+		},
+	} {
+		unlock := s.lockPodPolicy(pod.ID)
+		done := make(chan error, 1)
+		go func() { done <- write() }()
+		select {
+		case err := <-done:
+			t.Errorf("%s: written while the policy was being changed (%v)", name, err)
+			unlock()
+			continue
+		case <-time.After(150 * time.Millisecond):
+		}
+		unlock()
+		if err := <-done; err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

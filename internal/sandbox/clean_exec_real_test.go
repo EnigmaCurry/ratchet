@@ -329,7 +329,7 @@ printf 'import sys; sys.path.insert(0, "/workspace")\n' > ` + site + `/aa-path.p
 	// longer run a planted program either (backlog #121).
 	podExec(`/bin/rm -f /workspace/d/w.txt`)
 	step("ImportWorkspace7z", func(ctx context.Context) error {
-		return m.ImportWorkspace7z(ctx, pod, bytes.NewReader(archive.Bytes()))
+		return m.ImportWorkspace7z(ctx, pod, bytes.NewReader(archive.Bytes()), nil)
 	})
 	if got := podExec(`/bin/cat /workspace/d/w.txt`); got != "written-118" {
 		t.Fatalf("after the import: %q", got)

@@ -96,7 +96,7 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 
-	podPolicyMu sync.Map // Pod ID -> *sync.Mutex (lockPodPolicy)
+	podPolicies sync.Map // Pod ID -> *podPolicyState
 
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
@@ -4251,7 +4251,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
-	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body)
+	archive := &podArchiveImport{s: s, podID: pod.ID}
+	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body, archive.beforeExtract)
 	if err != nil {
 		if rollbackOnErr {
 			_ = s.deletePodAndResources(context.Background(), pod)
@@ -4266,30 +4267,32 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit")
 			return
 		}
-		if errors.Is(err, model.ErrInvalidArchive) {
+		if errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	importWarnings := archive.afterExtract(r.Context(), pod)
 
-	// Restore any embedded Pod archive manifest (bots, config, chat history,
-	// blobs, media). A malformed manifest is a 400 (rolled back when requested).
+	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
+	// history, blobs, media). beforeExtract refused a malformed one.
 	preRestorePod := pod
 	manifestRestored := false
 	restoredBots := []string{}
-	var importWarnings []string
-	if restored, warns, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
-		if rollbackOnErr {
-			_ = s.deletePodAndResources(context.Background(), pod)
+	if archive.manifest != nil {
+		restored, warns, rerr := s.restorePodArchive(r.Context(), pod, *archive.manifest)
+		if rerr != nil {
+			if rollbackOnErr {
+				_ = s.deletePodAndResources(context.Background(), pod)
+			}
+			writeError(w, http.StatusBadRequest, rerr.Error())
+			return
 		}
-		writeError(w, http.StatusBadRequest, rerr.Error())
-		return
-	} else if present {
 		manifestRestored = true
 		restoredBots = restored
-		importWarnings = warns
+		importWarnings = append(importWarnings, warns...)
 		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
 			pod = refreshed
 		}

@@ -450,6 +450,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   `/workspace/etc/bootstrap.sh` and their autostart services after this upgrade,
   until the Pod owner approves them (the shield on the Pod, or **Startup files**
   in its Container tab). In mode `all` the Binaries tab lists no `mise` tools.
+  Restoring a backup of a Pod in mode `all` puts the new Pod in that mode before
+  anything is extracted, and its start-up files wait for approval there too, also
+  those you had approved in the old Pod. A backup that does not say its mode (a
+  `.7z` you packed yourself, or one with more than 256 MiB of chats and media) and has
+  such a file puts a Pod whose mode was never set in mode `all`, and says so.
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and

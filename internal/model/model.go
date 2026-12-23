@@ -42,6 +42,17 @@ var ErrTerminalNotRunning = errors.New("pod tmux terminal is not running")
 // ErrInvalidArchive indicates an uploaded workspace archive is empty or failed 7z extraction.
 var ErrInvalidArchive = errors.New("invalid or corrupted .7z archive")
 
+// PodArchiveManifestName is the file in a workspace archive that holds the Pod's
+// settings, bots and chats.
+const PodArchiveManifestName = ".ratchet-pod-archive.json"
+
+// ArchiveManifest is what a workspace archive says of the Pod it was made from.
+type ArchiveManifest struct {
+	Data []byte
+	// Problem is why there is no Data: "it has no Pod settings".
+	Problem string
+}
+
 // ErrPathIsDirectory indicates a write was targeted at an existing directory.
 var ErrPathIsDirectory = errors.New("path is an existing directory")
 
@@ -1332,7 +1343,9 @@ type SandboxManager interface {
 	// /workspace file without buffering it; Close (or ctx cancel) aborts the stream.
 	OpenWorkspaceFileRange(ctx context.Context, pod Pod, path string, offset, length int64) (io.ReadCloser, error)
 	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
-	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader) error
+	// ImportWorkspace7z extracts a .7z archive into /workspace. apply gets the
+	// archive's manifest before anything is extracted; its error ends the import.
+	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) error) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
 	DeleteWorkspacePaths(ctx context.Context, pod Pod, paths []string) ([]string, error)
 	RenameWorkspacePath(ctx context.Context, pod Pod, srcPath, newName string) (string, error)
