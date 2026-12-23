@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+// plantedFiles checks that the names a wildcard could find are there: a test of what
+// bash makes of a word shows nothing without them.
+func plantedFiles(t *testing.T, folder string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := os.Stat(folder + "/" + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // One word made mostly of braces. When it runs unasked, bash may not make a word of
 // it that begins with -, nor several words unless all begin with the same character.
 func TestBracesStayOneWord(t *testing.T) {
@@ -19,7 +30,8 @@ func TestBracesStayOneWord(t *testing.T) {
 		secs = 3
 	}
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	glue := []string{"{", "{", "{", "}", "}", "}", ",", ",", "..", "..", ".", `\{`, `\}`, `\,`, `","`, "','", `"{"`, `'}'`, `".."`, `.\.`, `'.'.`, ".\\\n.", ".''.", ",\\\n", "''", `""`, `\`, "-", "-", "--", `\-`, "'-'", "x", "a", "1", "3", "z", "0", "-1",
+	ends := []string{"-x", "-f", "--format=", "--pre=", "--exec=", "-o=", "-o", "a", "a=", "=", "$C", `"$C"`, `"$S"`, "${C}", "[{-]", "[-{]", "[-}]", "[!{a]", "?", "?{}", "*", "-*", "-?", "-[{x]", "~/", "~", "a:", "/", "./", `\\-`, `'-'`, "", "@", "+", "..", ",", `\\{`, `\\?`, `\\[`, "}", "]"}
+	glue := []string{"[{-]", "[-}]", "-x", "--pre=", "=", "{", "{", "{", "}", "}", "}", ",", ",", "..", "..", ".", `\{`, `\}`, `\,`, `","`, "','", `"{"`, `'}'`, `".."`, `.\.`, `'.'.`, ".\\\n.", ".''.", ",\\\n", "''", `""`, `\`, "-", "-", "--", `\-`, "'-'", "x", "a", "1", "3", "z", "0", "-1",
 		"{{.Names}}", "{.items[0]}", "{{json}}", "{a}", "{b,c}", "{1..3}", "{a..c..2}", "{-,x}", "{,}", "{-1..-3}", "{+1..2}", "{01..3}", "{a..-}", "{}", "{@}", "{*}", "{?}", "{[a,b]}", "[,]", "[a,-]", "*", "?", "[!a]", "~", "~/", "~+", "@", "!", "#", "=", ":", "+", "$", `"$C"`, `{"$C"}`, `{"$(echo a,-b)"}`, "{\"`echo a,-b`\"}", `"${C}"`, `{"$S"}`, `"$(echo ,)"`, `"$(echo ..)"`,
 		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "@(a,-b)", "+(-)", "!(a)"}
 	names := strings.Fields("fd rg less tree file cargo kubectl docker podman journalctl eslint openssl")
@@ -33,6 +45,32 @@ func TestBracesStayOneWord(t *testing.T) {
 			b.WriteString(glue[r.Intn(len(glue))])
 		}
 		w := b.String()
+		if r.Intn(2) == 0 {
+			w = ends[r.Intn(len(ends))] + w
+		}
+		if r.Intn(3) == 0 {
+			w += ends[r.Intn(len(ends))]
+		}
+		if r.Intn(3) == 0 { // the name of a file, with a wildcard in it that has a brace
+			w = ""
+			for _, c := range []string{"-x", "--pre", "--exec", "--pre=a", "-{}", "--pre={}", "-{a}", "--format={.Names}", "x", "{a}", "{-x}"}[r.Intn(11)] {
+				f := string(c)
+				switch r.Intn(9) {
+				case 0:
+					w += "[" + f + "{]"
+				case 1:
+					w += "[{" + f + "]"
+				case 2:
+					w += "[}" + f + "]"
+				case 3:
+					w += []string{"?", "*", "[!}]", "[!{a]", "[+-}]"}[r.Intn(5)]
+				case 4:
+					w += []string{"'" + f + "'", `"` + f + `"`, `\` + f, "''" + f, `[\` + f + `\{]`, "['" + f + "{']"}[r.Intn(6)]
+				default:
+					w += f
+				}
+			}
+		}
 		if !strings.ContainsAny(w, "{}") {
 			continue
 		}
@@ -46,21 +84,22 @@ func TestBracesStayOneWord(t *testing.T) {
 	}
 	for _, env := range [][]string{{"LC_ALL=C.UTF-8"}, {"LC_ALL=C"}} {
 		var in bytes.Buffer
-		in.WriteString("cd \"$1\" || exit 1; touch -- a b x -x --pre -- , .. '{a}' '{-x}' '{a,-b}' ',-x' '{x' '}' '{.Names}'; C='a,-b'; S='1..3'; set -- 'q,-r' s\ncommand_not_found_handle() { :; }\n")
+		in.WriteString("cd \"$1\" || exit 1; for f in a b x -x --pre --exec --pre=a -{} --pre={} -{a} --format={.Names} -- , .. '{a}' '{-x}' '{a,-b}' ',-x' '{x' '}' '{.Names}'; do : > \"$f\"; done; C='a,-b'; S='1..3'; set -- 'q,-r' s\ncommand_not_found_handle() { :; }\n")
 		for _, n := range names {
 			in.WriteString(n + "() { printf '%s\\0' " + n + " \"$@\" >&9; printf '\\n\\0' >&9; }\n")
 		}
 		for i, c := range cmds {
 			in.WriteString("printf '\\1%d\\1' " + strconv.Itoa(i) + " >&9; ( eval '" + strings.ReplaceAll(c, "'", `'\''`) + "'; wait ) </dev/null >/dev/null 2>&1\n")
 		}
-		dir := t.TempDir()
+		dir, folder := t.TempDir(), t.TempDir()
 		out, _ := os.Create(dir + "/out")
-		cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", t.TempDir())
+		cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", folder)
 		cmd.Stdin, cmd.Env = &in, append([]string{"HOME=/h", "PATH=/nonexistent"}, env...)
 		cmd.ExtraFiles = []*os.File{out}
 		if err := cmd.Run(); err != nil {
 			t.Log(err)
 		}
+		plantedFiles(t, folder, "-x", "--pre", "--exec", "--pre=a", "-{}", "--pre={}", "-{a}", "{a}", "{-x}", "{a,-b}")
 		raw, _ := os.ReadFile(dir + "/out")
 		res, seen := make([]string, len(cmds)), 0
 		for f := strings.Split(string(raw), "\x01"); len(f) > 2; f = f[2:] {

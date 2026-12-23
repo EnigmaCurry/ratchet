@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,27 +57,29 @@ func TestG18SB_ManyWords(t *testing.T) {
 		}
 	}
 	var in bytes.Buffer
-	in.WriteString("cd \"$1\" || exit 1; touch a b x; set -u; set -- q; X=--exec; Q=q; A=(q)\ncommand_not_found_handle() { :; }\n")
+	in.WriteString("cd \"$1\" || exit 1; for f in a b x -- -x -o -K -D -C --exec --pre=p --config --profile=cpu --fix --rotate --runtime .shell; do : > \"$f\"; done; set -u; set -- q; X=--exec; Q=q; A=(q)\ncommand_not_found_handle() { :; }\n")
 	for _, p := range progs {
 		in.WriteString(p.name + "() { printf '%s\\0' " + p.name + " \"$@\" >&9; printf '\\n\\0' >&9; }\n")
 	}
 	for _, c := range cmds {
 		in.WriteString("( eval '" + strings.ReplaceAll(c, "'", `'\''`) + "' ) </dev/null >/dev/null 2>&1; printf '\\n--\\n\\0' >&9\n")
 	}
-	dir := t.TempDir()
+	dir, folder := t.TempDir(), t.TempDir()
 	out, _ := os.Create(dir + "/out")
-	cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", t.TempDir())
+	cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", folder)
 	cmd.Stdin, cmd.Env = &in, []string{"HOME=/h", "PATH=/nonexistent"}
 	cmd.ExtraFiles = []*os.File{out}
 	if err := cmd.Run(); err != nil {
 		t.Log(err)
 	}
+	plantedFiles(t, folder, "-x", "-o", "--exec", "--pre=p", "--config", "--profile=cpu", "--rotate", "--runtime")
 	raw, _ := os.ReadFile(dir + "/out")
 	res := strings.Split(string(raw), "\n--\n\x00")
 	if len(res) < len(cmds) {
 		t.Fatalf("%d results for %d commands", len(res), len(cmds))
 	}
-	bad, live, limit := 0, 0, 0
+	bad, live, limit, star := 0, 0, 0, 0
+	leadingStar := regexp.MustCompile("[ \\t](''|\"\"|\\\\\n)*\\*")
 	for i, c := range cmds {
 		for _, call := range strings.Split(res[i], "\x00\n\x00") {
 			if call == "" {
@@ -93,11 +96,15 @@ func TestG18SB_ManyWords(t *testing.T) {
 					limit++ // may be the documented "$X"
 					continue
 				}
+				if leadingStar.MatchString(c) {
+					star++ // the other stated limit, a word that begins with *
+					continue
+				}
 				if bad++; bad <= 25 {
 					t.Errorf("runs unasked: %q\n   is %q: %s", c, plain, d.Reason)
 				}
 			}
 		}
 	}
-	t.Logf("%d made, %d allowed, %d calls run in bash, %d by a quoted variable, %d wrong", made, len(cmds), live, limit, bad)
+	t.Logf("%d made, %d allowed, %d calls run in bash, %d by a quoted variable, %d by a leading *, %d wrong", made, len(cmds), live, limit, star, bad)
 }
