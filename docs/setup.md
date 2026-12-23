@@ -33,22 +33,47 @@ The static Go binary embeds the entire Web UI and the `ratchet-sandbox`
 Dockerfile:
 
 ```bash
-# 1. Generate a standalone environment file (interactive or via flags)
+# Run these as root, with the binary installed as /usr/local/bin/ratchet.
+
+# 1. Create the service's user and its data directory. Membership of the docker
+#    group lets it manage Pods (and is equivalent to root on this host).
+useradd --system --user-group --home-dir /var/lib/ratchet --shell /usr/sbin/nologin ratchet
+usermod -aG docker ratchet
+install -d -o ratchet -g ratchet -m 750 /var/lib/ratchet
+
+# 2. Generate the environment file (interactive; add --non-interactive to use only flags)
 ratchet init --env-file /etc/ratchet/ratchet.env --domain ratchet.example.com --tls-mode acme-alpn
 
-# (If using --tls-mode acme-dns instead, register once and add the printed CNAME)
-ratchet --env-file /etc/ratchet/ratchet.env tls acme-dns register
+#    Only with --tls-mode acme-dns: init also registers with acme-dns and prints a
+#    CNAME record. Add it to your DNS, hand the credentials to the service, and check:
+chown -R ratchet:ratchet /var/lib/ratchet
+ratchet --env-file /etc/ratchet/ratchet.env tls acme-dns check
 
-# 2. Build the Pod sandbox image locally without cloning the repo
+# 3. Build the Pod sandbox image locally without cloning the repo
 ratchet sandbox build
 
-# 3. Verify configuration, TLS setup, and container runtime
-ratchet --env-file /etc/ratchet/ratchet.env doctor
+# 4. Verify configuration, TLS setup, and container runtime, as the service's user
+systemd-run --collect --pipe --wait --uid=ratchet \
+  -p EnvironmentFile=/etc/ratchet/ratchet.env /usr/local/bin/ratchet doctor
 
-# 4. Install a systemd unit (add --user for rootless systemd --user)
+# 5. Install and start the systemd unit
 ratchet service systemd --env-file /etc/ratchet/ratchet.env > /etc/systemd/system/ratchet.service
+systemctl daemon-reload
 systemctl enable --now ratchet
 ```
+
+Do not run a plain `ratchet doctor` as root before the first start. In `fido` mode
+it opens the database, and creates it if there is none; the file would belong to
+root and the service could not write to it. (If that happened, run the `chown`
+from step 2.) `systemd-run` reads the env file as root, which `sudo -u ratchet`
+could not: `ratchet init` makes it readable only by the user who ran it.
+
+For a rootless `systemd --user` service, skip step 1 and run the rest as yourself:
+leave out `--env-file` in step 2 (the file then goes to
+`~/.local/share/ratchet/ratchet.env`), run `ratchet --env-file
+~/.local/share/ratchet/ratchet.env doctor` for step 4, and for step 5 add `--user`
+to `ratchet service systemd` and to `systemctl`, and write the unit to
+`~/.config/systemd/user/ratchet.service`.
 
 Supported `RATCHET_TLS_MODE` values:
 
@@ -145,18 +170,10 @@ Then set the mode and the two `/data/tls/...` paths with `just config` and run
 `just install`. The installer refuses `files` mode if either path is empty.
 
 **Standalone.** `ratchet doctor` checks that the pair loads and when it expires.
-Only a run as the service's user also proves that this user can read the key. A
-`--user` service runs as you, so step 3 above already covers it. For the system
-service, plain `sudo -u ratchet` does not work, because `ratchet init` makes the
-env file readable only by the user who ran it. Let systemd read that file, as it
-does for the service itself, once the service's user and data directory exist:
-
-```bash
-sudo systemd-run --pipe --wait --uid=ratchet \
-  -p EnvironmentFile=/etc/ratchet/ratchet.env /usr/local/bin/ratchet doctor
-```
-
-Look for `[PASS] tls-files`. The files' directory must be open to that user too:
+Run it as the service's user, as in step 4 above, so that it also proves this user
+can read the key. The `tls-files` line shows `[PASS]`, or `[WARN]` when the pair
+loaded but the certificate has less than 14 days left. `[FAIL]` means it did not
+load or has expired. The files' directory must be open to that user too:
 do not put them under `/etc/ratchet` if `ratchet init` created it, because it
 makes that directory mode `0700`.
 
@@ -403,8 +420,9 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   exist *only* in `ratchet.env` are preserved across upgrades for one-time
   import until edited out or cleared with `deploy/podman/install.sh install --force-env`.
   Container wiring — data dir, socket proxy, sandbox
-  image, listen port — is fixed in the units and overrides the env file. Edit
-  the env file, then `systemctl --user restart ratchet.service`.
+  image, listen port — is fixed in the units and overrides the env file. Podman
+  takes values in this file literally, so do not quote them. Edit the env
+  file, then `systemctl --user restart ratchet.service`.
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
   DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
   volume and STT weights in `ratchet-hf-cache`. `--data-dir` moves the state
