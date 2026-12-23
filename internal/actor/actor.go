@@ -1378,7 +1378,9 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 		if errors.Is(err, model.ErrGrantBudgetExceeded) {
 			// Post-turn background compaction degrades quietly on budget
 			// exhaustion without pausing the bot (the turn already finished).
-			e.recordLog("warn", "compaction", pod, bot, "Background compaction skipped: shared model budget exhausted", err.Error())
+			// Log at info with empty Pod/Bot/Details so AdminOnly log_entry
+			// broadcasts never toast admins or leak grantee Pod/Bot names.
+			e.recordLog("info", "compaction", model.Pod{}, model.Bot{}, "Background compaction skipped: shared model budget exhausted", "")
 			return
 		}
 		e.recordLog("error", "compaction", pod, bot, "Context compaction failed", err.Error())

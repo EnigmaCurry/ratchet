@@ -1335,6 +1335,12 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	}
 	target, rerr := e.resolveBotModel(compactCtx, pod, bot, "chat")
 	if rerr != nil {
+		if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
+			// Log at info with empty Pod/Bot/Details so AdminOnly log_entry
+			// broadcasts never toast admins or leak grantee Pod/Bot names.
+			e.recordLog("info", "compaction", model.Pod{}, model.Bot{}, "Manual context compaction skipped: shared model budget exhausted", "")
+			return nil, rerr
+		}
 		e.recordLog("error", "compaction", pod, bot, "Manual context compaction failed", rerr.Error())
 		return nil, rerr
 	}
@@ -1344,6 +1350,12 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	if err != nil {
 		if compactCtx.Err() != nil {
 			return nil, fmt.Errorf("compaction canceled")
+		}
+		if errors.Is(err, model.ErrGrantBudgetExceeded) {
+			// Log at info with empty Pod/Bot/Details so AdminOnly log_entry
+			// broadcasts never toast admins or leak grantee Pod/Bot names.
+			e.recordLog("info", "compaction", model.Pod{}, model.Bot{}, "Manual context compaction skipped: shared model budget exhausted", "")
+			return nil, err
 		}
 		e.recordLog("error", "compaction", pod, bot, "Manual context compaction failed", err.Error())
 		return nil, err
