@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -1261,17 +1260,14 @@ type podMutationRequest struct {
 }
 
 func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
-	if math.IsNaN(cpu) || math.IsInf(cpu, 0) || cpu < 0 {
-		return errors.New("cpu_limit must be >= 0")
+	if err := model.CheckPodLimits(cpu, memMB); err != nil {
+		return err
 	}
 	if cpu > 0 && cpu < 0.05 {
 		return errors.New("cpu_limit must be 0 (unlimited) or at least 0.05 cores")
 	}
 	if s.deps.Cfg.MaxPodCPUs > 0 && cpu > s.deps.Cfg.MaxPodCPUs {
 		return fmt.Errorf("cpu_limit exceeds Control Plane maximum (%g cores)", s.deps.Cfg.MaxPodCPUs)
-	}
-	if memMB < 0 {
-		return errors.New("memory_limit_mb must be >= 0")
 	}
 	if memMB > 0 && memMB < 16 {
 		return errors.New("memory_limit_mb must be 0 (unlimited) or at least 16 MB")

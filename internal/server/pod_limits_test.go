@@ -43,3 +43,30 @@ func TestLimitsOverTheQuotaAreNotStored(t *testing.T) {
 		t.Errorf("stored %+v", pod)
 	}
 }
+
+// TestLimitsOutOfRangeAreNotStored: with no maximum set by the operator.
+func TestLimitsOutOfRangeAreNotStored(t *testing.T) {
+	b := newBootAPI(t)
+	for _, limit := range []string{
+		`"memory_limit_mb":9223372036854775807`, `"memory_limit_mb":8796093022208`, `"memory_limit_mb":67108865`, `"memory_limit_mb":-1`,
+		`"cpu_limit":1e300`, `"cpu_limit":8193`, `"cpu_limit":-1`,
+	} {
+		answer := b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One",`+limit+`}`, http.StatusBadRequest)
+		if !strings.Contains(string(answer), "unlimited") {
+			t.Errorf("%s: %s", limit, answer)
+		}
+		b.do("owner", http.MethodPost, "/api/pods", `{"slug":"new",`+limit+`}`, http.StatusBadRequest)
+	}
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":8192,"memory_limit_mb":67108864}`, http.StatusOK)
+
+	// A backup with such limits is restored without them, and says so.
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":0,"memory_limit_mb":0}`, http.StatusOK)
+	b.sb.gate = b.srv
+	rec := b.importAs(context.Background(), "", archive(`{"pod":{"cpu_percent":2,"memory_mb":9223372036854775807}}`, map[string]string{"a.txt": "a"}))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "limits of the backup are not valid") {
+		t.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	if pod, err := b.st.GetPod(context.Background(), "p1"); err != nil || pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
+		t.Errorf("stored %v CPUs, %d MiB (%v)", pod.CPULimit, pod.MemoryLimitMB, err)
+	}
+}

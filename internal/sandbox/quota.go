@@ -363,6 +363,9 @@ func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 // over: it gives the place back if that did not happen. runningMu is held only to
 // look at the entries, never while waiting for the engine or another lock.
 func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (release func(), err error) {
+	if err := m.checkLimits(pod); err != nil {
+		return nil, err
+	}
 	owner := quotaOwner(pod)
 	if owner == "" {
 		return func() {}, nil
@@ -390,6 +393,20 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (re
 	return func() { m.dropRunningPod(selfKey, seq) }, nil
 }
 
+// checkLimits refuses a Pod whose limits are out of range: as numbers for the engine or
+// the quota they could overflow and be none at all. The API and an import accept none
+// such, so they are from an older version, or the operator's.
+func (m *SandboxManager) checkLimits(pod model.Pod) error {
+	err := model.CheckPodLimits(min(pod.CPULimit, 0), min(pod.MemoryLimitMB, 0))
+	if err == nil {
+		err = model.CheckPodLimits(m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod))
+	}
+	if err != nil {
+		return fmt.Errorf("the limits of this Pod are not valid, set others in its settings: %w", err)
+	}
+	return nil
+}
+
 // quotaToCheck returns owner's quota. If it limits anything, runningPods is made to
 // say what runs: all of it, and of owner's Pods other than selfKey no stopped one.
 func (m *SandboxManager) quotaToCheck(ctx context.Context, owner, selfKey string) (UserQuota, error) {
@@ -410,7 +427,7 @@ func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) (pods int, cp
 		if k != selfKey && u.ownerUserID == owner {
 			pods++
 			cpus += u.cpus
-			memMB += u.memoryMB
+			memMB += min(u.memoryMB, math.MaxInt64-memMB)
 		}
 	}
 	return pods, cpus, memMB
@@ -425,7 +442,7 @@ func (q UserQuota) checkCPUs(used, pod float64) error {
 }
 
 func (q UserQuota) checkMemory(usedMB, podMB int64) error {
-	if q.MaxTotalMemoryMB > 0 && usedMB+podMB > q.MaxTotalMemoryMB {
+	if q.MaxTotalMemoryMB > 0 && podMB > q.MaxTotalMemoryMB-usedMB {
 		return fmt.Errorf("%w: aggregate memory quota exceeded (%d + %d > %d MiB)",
 			model.ErrUserQuotaExceeded, usedMB, podMB, q.MaxTotalMemoryMB)
 	}
@@ -439,6 +456,9 @@ func (q UserQuota) checkMemory(usedMB, podMB int64) error {
 // undo is for a change that is not made. A limit that is cleared takes nothing more: a
 // running container keeps it (ApplyPodLimits). Caller must hold the Pod's ps.mu.
 func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cpus float64, memMB int64) (undo func(), err error) {
+	if err := m.checkLimits(pod); err != nil {
+		return nil, err
+	}
 	owner, selfKey := quotaOwner(pod), podKey(pod)
 	newCPUs, newMemMB := max(cpus, m.effectiveCPULimit(pod)), max(memMB, m.effectiveMemoryLimitMB(pod))
 	raiseCPUs, raiseMem := newCPUs > cpus, newMemMB > memMB

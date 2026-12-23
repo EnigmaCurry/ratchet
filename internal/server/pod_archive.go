@@ -655,6 +655,9 @@ func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from
 		if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
 			pod.DisabledSkills = from.DisabledSkills
 		}
+		if model.CheckPodLimits(from.CPULimit, from.MemoryLimitMB) != nil {
+			return // restorePodArchive says so
+		}
 		if pod.CPULimit == 0 && from.CPULimit > 0 {
 			pod.CPULimit = from.CPULimit
 		}
@@ -729,6 +732,9 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 
 	restoredBots := []string{}
 	warnings := []string{}
+	if err := model.CheckPodLimits(m.Pod.CPULimit, m.Pod.MemoryLimitMB); err != nil {
+		warnings = append(warnings, "The CPU and memory limits of the backup are not valid and were not restored: "+err.Error()+".")
+	}
 	importOwnerID := s.botOwnerUserIDForLLM(ctx, pod)
 
 	// 3. Placeholder bot cleanup: on a fresh Pod restore, drop empty bots (e.g.

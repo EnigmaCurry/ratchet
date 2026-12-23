@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -57,7 +58,10 @@ func (b *limitsBench) change(pod model.Pod, cpus float64, memMB int64) (stored b
 func (b *limitsBench) has(what string, pod model.Pod, cpus float64, memMB int64) {
 	b.t.Helper()
 	b.f.mu.Lock()
-	c := *b.f.containers[PodContainerName(pod)]
+	var c fakeContainer
+	if p := b.f.containers[PodContainerName(pod)]; p != nil {
+		c = *p
+	}
 	b.f.mu.Unlock()
 	if c.nanoCPUs != podNanoCPUs(cpus) || c.memory != podMemoryBytes(memMB) {
 		b.t.Errorf("%s: the container has %d nano CPUs, %d bytes; want %v CPUs, %d MiB", what, c.nanoCPUs, c.memory, cpus, memMB)
@@ -285,5 +289,47 @@ func TestEngineRoundingIsNoRaise(t *testing.T) {
 		if err := m.ApplyPodLimits(context.Background(), pod); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestLimitsOutOfRangeAreRefused: one that overflows, as bytes or in the sum of the quota,
+// is no reason to start a Pod without a limit, beside others or alone.
+func TestLimitsOutOfRangeAreRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, l := range []struct {
+		cpus  float64
+		memMB int64
+	}{{1, math.MaxInt64}, {1, math.MaxInt64/(1024*1024) + 1}, {1, model.MaxMemoryLimitMB + 1}, {1, -1}, {1e300, 256}, {model.MaxCPULimit * 1.01, 256}, {-1, 256}} {
+		b := newLimitsBench(t)
+		b.start(b.b)
+		sent := false
+		b.f.requestHook = func(_, path string) int {
+			sent = sent || path == "/containers/create" || strings.HasSuffix(path, "/update")
+			return 0
+		}
+		if err := b.m.EnsurePodResources(ctx, withLimits(b.a, l.cpus, l.memMB)); err == nil || !strings.Contains(err.Error(), "not valid") {
+			t.Errorf("start with %v: %v", l, err)
+		}
+		if stored, err := b.change(b.b, l.cpus, l.memMB); err == nil || stored {
+			t.Errorf("change to %v: %v, stored %v", l, err, stored)
+		}
+		if err := b.m.ApplyPodLimits(ctx, withLimits(b.b, l.cpus, l.memMB)); err == nil {
+			t.Errorf("%v was applied", l)
+		}
+		if sent {
+			t.Errorf("%v: the engine was asked for a container", l)
+		}
+		b.has("out of range", b.b, 1, 512)
+	}
+
+	// Stored by an older version for a Pod that runs: it counts as all there is.
+	b := newLimitsBench(t)
+	x, y := withLimits(testPod("x"), 0, 1), withLimits(testPod("y"), 0, 1)
+	x.OwnerUserID, y.OwnerUserID = "u", "u"
+	b.start(x, y)
+	b.m.recordRunningPod(withLimits(x, 0, math.MaxInt64))
+	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64))
+	if err := b.m.EnsurePodResources(ctx, b.a); !errors.Is(err, model.ErrUserQuotaExceeded) {
+		t.Errorf("beside them: %v, want ErrUserQuotaExceeded", err)
 	}
 }
