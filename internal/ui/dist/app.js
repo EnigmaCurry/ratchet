@@ -360,6 +360,7 @@ const state = {
   unreadErrors: 0,
   readErrorLogKeys: new Set(), // persisted "time|id|source|msg" keys of acknowledged error logs
   userMenuOpen: false,
+  accountLLMBudgetAlertCount: 0,
   composerDrafts: new Map(), // botId -> draft text (persisted across re-renders)
   pendingAttachments: new Map(), // botId -> Array<UploadMediaResponse>
   openGroups: new Set(), // steps drawer keys kept expanded
@@ -3604,7 +3605,7 @@ function renderHeader() {
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-account-llm">
           <span class="mi-icon" aria-hidden="true">🧠</span>
           <span class="mi-text">
-            <span class="mi-title">Models &amp; Endpoints${accountLLMBudgetAlertCount > 0 ? ` <span class="badge llm-budget-alert-pill">${accountLLMBudgetAlertCount}</span>` : ""}</span>
+            <span class="mi-title">Models &amp; Endpoints${(state.accountLLMBudgetAlertCount || 0) > 0 ? ` <span class="badge llm-budget-alert-pill">${state.accountLLMBudgetAlertCount}</span>` : ""}</span>
             <span class="mi-sub">${esc((me && me.default_llm_model_name) ? me.default_llm_model_name : (me && me.llm_ready === false ? "Setup required — configure a model" : "Manage LLM endpoints & models"))}</span>
           </span>
         </button>
@@ -28266,8 +28267,8 @@ async function refreshAccountLLMCache() {
     const data = await api("/api/account/llm");
     accountLLMCache = data;
     const nextAlerts = Number(data && data.budget_alert_count) || 0;
-    if (nextAlerts !== accountLLMBudgetAlertCount) {
-      accountLLMBudgetAlertCount = nextAlerts;
+    if (nextAlerts !== (state.accountLLMBudgetAlertCount || 0)) {
+      state.accountLLMBudgetAlertCount = nextAlerts;
       renderHeader();
     }
     syncComposerLLMGate();
@@ -28340,12 +28341,11 @@ function renderEndpointDiscoveredHTML(ep, existingModels) {
 
 const accountLLMUsageGuard = createUsageRequestGuard();
 let accountLLMUsageRange = "30d";
-let accountLLMBudgetAlertCount = 0;
 
 function canShowSharedUsageTab() {
   if (accountLLMCache && accountLLMCache.can_share_models) return true;
   if (state.me && String(state.me.role || "").toLowerCase() === "admin") return true;
-  return accountLLMBudgetAlertCount > 0;
+  return (state.accountLLMBudgetAlertCount || 0) > 0;
 }
 
 async function openAccountLLMModal(initialTab = null) {
@@ -28374,8 +28374,8 @@ async function openAccountLLMModal(initialTab = null) {
 
 function renderAccountLLMModalTabsHTML(activeTab) {
   const showShared = canShowSharedUsageTab();
-  const alertPill = accountLLMBudgetAlertCount > 0
-    ? ` <span class="badge llm-budget-alert-pill">${accountLLMBudgetAlertCount}</span>`
+  const alertPill = (state.accountLLMBudgetAlertCount || 0) > 0
+    ? ` <span class="badge llm-budget-alert-pill">${state.accountLLMBudgetAlertCount}</span>`
     : "";
   return `<div class="tabs" role="tablist">
     <button type="button" class="tab ${activeTab === "models" ? "active" : ""}" role="tab" aria-selected="${activeTab === "models" ? "true" : "false"}" data-llm-modal-tab="models">Models &amp; Endpoints</button>
@@ -28563,9 +28563,9 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
   try {
     const data = await api("/api/account/llm");
     accountLLMCache = data;
-    const prevAlertCount = accountLLMBudgetAlertCount;
-    accountLLMBudgetAlertCount = Number(data && data.budget_alert_count) || 0;
-    if (prevAlertCount !== accountLLMBudgetAlertCount) renderHeader();
+    const prevAlertCount = state.accountLLMBudgetAlertCount || 0;
+    state.accountLLMBudgetAlertCount = Number(data && data.budget_alert_count) || 0;
+    if (prevAlertCount !== state.accountLLMBudgetAlertCount) renderHeader();
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "models")) return;
     ensureAccountLLMModalShell(mb, modal, "models");
 
@@ -40601,11 +40601,11 @@ function handleLLMBudgetNoticeEvent(ev) {
   const payload = (ev && ev.payload) || {};
   const { message, level } = formatBudgetNoticeToast(payload);
   toast(message, level);
-  accountLLMBudgetAlertCount = Math.max(1, accountLLMBudgetAlertCount + 1);
+  state.accountLLMBudgetAlertCount = Math.max(1, (state.accountLLMBudgetAlertCount || 0) + 1);
   renderHeader();
   void refreshAccountLLMCache().then((data) => {
     if (data && typeof data.budget_alert_count === "number") {
-      accountLLMBudgetAlertCount = data.budget_alert_count;
+      state.accountLLMBudgetAlertCount = data.budget_alert_count;
       renderHeader();
     }
   });
