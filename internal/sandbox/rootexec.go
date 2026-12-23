@@ -128,8 +128,14 @@ const serverPathSh = rootExecPath
 
 // botShellLauncher starts bash for a script ($1) that ends in a command of the
 // bot's: the environment stays as given (the bot's PATH), but bash itself is
-// found on the fixed PATH, not in a folder the bot can write.
-const botShellLauncher = `b=$(` + serverPathSh + `; command -v bash) || { echo "bash not found" >&2; exit 127; }
+// found on the fixed PATH, not in a folder the bot can write. RunBash starts it
+// detached and waits for the exit file, so a missing bash is reported there too.
+const botShellLauncher = `b=$(` + serverPathSh + `; command -v bash) || {
+  m="bash not found in the image's system folders"
+  echo "$m" >&2
+  if [ -n "${RATCHET_EXIT-}" ]; then echo "$m" > "$RATCHET_LOG"; echo 127 > "$RATCHET_EXIT"; fi
+  exit 127
+}
 exec "$b" --noprofile --norc -c "$1" bash`
 
 // botShellCmd is the exec command of a bash script that keeps the bot's env.
