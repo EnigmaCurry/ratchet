@@ -1587,7 +1587,7 @@ function toast(msg, kind = "", opts = null) {
     el.textContent = msg;
   }
   root.appendChild(el);
-  timer = setTimeout(() => el.remove(), hasAction ? 7000 : 5000);
+  timer = setTimeout(() => el.remove(), (opts && opts.ms) || (hasAction ? 7000 : 5000));
 }
 
 // ---------------------------------------------------------------------------
@@ -27317,6 +27317,7 @@ async function savePod(form) {
 
   let created = null;
   let restoredWorkspace = false;
+  let restoreWarnings = [];
   try {
     if (podId) {
       delete body.slug;
@@ -27411,7 +27412,7 @@ async function savePod(form) {
         // STEP 3 — stream the archive in and extract it.
         setStatus("Uploading backup… 0%");
         if (bar) bar.style.width = "0%";
-        await uploadWorkspaceArchive7z(created.id, archiveBlob, {
+        const restored = await uploadWorkspaceArchive7z(created.id, archiveBlob, {
           onUploadProgress: (loaded, total) => {
             const pct = total > 0 ? Math.round((loaded / total) * 100) : 100;
             if (bar) bar.style.width = pct + "%";
@@ -27426,6 +27427,7 @@ async function savePod(form) {
 
         newPodRestore.file = null;
         restoredWorkspace = true;
+        restoreWarnings = (restored && restored.warnings) || [];
       } catch (err) {
         setError(err.message || String(err));
         toast(err.message || String(err), "error");
@@ -27455,6 +27457,7 @@ async function savePod(form) {
       if (restoredWorkspace) {
         syncWorkspacePane();
         toast("Pod created and workspace restored from backup", "ok");
+        for (const w of restoreWarnings) toast(w, "warn", { ms: 30000 });
       }
     }
   } catch (e) {
