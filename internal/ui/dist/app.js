@@ -13,6 +13,7 @@ import {
   findAccessibleModel,
   isCrossEndpointTaskModels,
   resolveTaskModelBadge,
+  isBotChatBlocked,
   formatCrossEndpointRefusalError,
   isOwnedEndpointEnabled,
   buildCreateTaskPayload,
@@ -15312,7 +15313,7 @@ function setComposerPlaceholder(ta, text) {
 function renderComposer(bot) {
   const atts = getAttachments(bot.id);
   const bid = escAttr(bot.id);
-  const llmBlocked = typeof isLLMReady === "function" && !isLLMReady();
+  const llmBlocked = typeof isBotLLMBlocked === "function" && isBotLLMBlocked(bot);
   const placeholder = llmBlocked
     ? "Set up a default AI model to chat with this bot…"
     : composerPlaceholderText(bot);
@@ -16107,7 +16108,7 @@ async function submitComposer(tileElArg = null, opts = {}) {
       toast("Please wait for file upload to finish…");
       return;
     }
-    if (state.me && state.me.llm_ready === false) {
+    if (typeof isBotLLMBlocked === "function" && isBotLLMBlocked(bot)) {
       toast("Set up a default AI model before chatting with bots", "warn");
       void openLLMOnboardingModal();
       return;
@@ -27103,16 +27104,29 @@ function isLLMReady() {
   return state.me.llm_ready !== false;
 }
 
+// Whether chatting with this bot needs an Account Default model that is not
+// there: the server's rule for starting a turn, not just isLLMReady().
+function isBotLLMBlocked(bot) {
+  return isBotChatBlocked(bot, {
+    parent: bot && isTaskBot(bot) ? findParentBot(bot.id) : null,
+    pod: bot ? findPodForBot(bot.id) : null,
+    llmData: accountLLMCache,
+    me: state.me,
+  });
+}
+
 function syncComposerLLMGate() {
-  const blocked = !isLLMReady();
   $$("#main .composer").forEach((comp) => {
+    const botId = comp.dataset.botId || "";
+    const bot = botId ? findBot(botId) : null;
+    const blocked = isBotLLMBlocked(bot);
+    // Unchanged: leave the composer's own placeholder and disabled state be.
+    if (comp.classList.contains("llm-gated") === blocked) return;
     comp.classList.toggle("llm-gated", blocked);
     const gate = comp.querySelector(".composer-llm-gate");
     if (gate) gate.hidden = !blocked;
     const ta = comp.querySelector(".composer-input");
     const sendBtn = comp.querySelector(".composer-send-btn");
-    const botId = comp.dataset.botId || "";
-    const bot = botId ? findBot(botId) : null;
     if (ta) {
       ta.disabled = blocked;
       const ph = blocked
@@ -27565,6 +27579,7 @@ async function refreshAccountLLMCache() {
   try {
     const data = await api("/api/account/llm");
     accountLLMCache = data;
+    syncComposerLLMGate();
     return data;
   } catch {
     return accountLLMCache;
@@ -40099,6 +40114,7 @@ function handleBotUpdated(ev) {
     updateTileTimeline(tileEl, bot, pod, { scroll: "keep" });
   }
   if (!isTaskBot(bot)) refreshTaskTileHeadsOfParent(botId);
+  if (typeof syncComposerLLMGate === "function") syncComposerLLMGate(); // the bot (or a task's parent) may have gained or lost its own model
   const escSender = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(botId) : botId;
   for (const leaf of getVisibleTileLeaves()) {
     if (!leaf.botId || leaf.botId === botId) continue;

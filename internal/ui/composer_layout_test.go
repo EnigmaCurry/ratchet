@@ -40,6 +40,9 @@ import (
 //     element clicked, not on the selected bot: the real `case` bodies are
 //     run with a clicked element in tile A while bot B is selected.
 //
+//   - the default-model notice is displayed only while the account has no
+//     ready model;
+//
 //   - a bot rename and the interview prompt update the placeholder the
 //     narrow layouts show (the wrapper's data-placeholder) as well as the
 //     textarea's own.
@@ -446,6 +449,18 @@ function mount(id, state = {}) {
   if (state.menuOpen) delete one(tree, "composer-more-menu").attrs.hidden;
   return tree;
 }
+
+// ---- The "Configure a default AI model" notice (backlog #173). ----------
+// It is on screen when no model is ready and at no other time: its own
+// display rule must not win over the hidden attribute.
+for (const ready of [true, false]) {
+  sandbox.isBotLLMBlocked = () => !ready;
+  const tree = mount("bot-a");
+  for (const env of [{ vw: 1400, vh: 900, slot: 600 }, { vw: 390, vh: 740, slot: 380, touch: true }]) {
+    assert.equal(shown(one(tree, "composer-llm-gate"), env), !ready, "model notice with llm_ready=" + ready + " at slot " + env.slot);
+  }
+}
+delete sandbox.isBotLLMBlocked;
 
 // ---- Fail closed: refuse what the evaluator does not model. -------------
 // A rule "could apply" when its selector matches an element of the composer
