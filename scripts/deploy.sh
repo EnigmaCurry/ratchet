@@ -6,6 +6,7 @@
 # (PROXY protocol v2) and Ratchet's built-in FIDO2/WebAuthn authentication.
 
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 
 ACTION="${1:-status}"
 shift || true

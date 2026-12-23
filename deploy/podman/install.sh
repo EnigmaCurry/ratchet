@@ -22,6 +22,7 @@
 # Usage:
 #   deploy/podman/install.sh [install|uninstall] [flags]
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 QUADLET_SRC="$REPO_ROOT/deploy/podman/quadlet"

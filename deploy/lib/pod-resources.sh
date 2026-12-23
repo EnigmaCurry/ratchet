@@ -17,6 +17,9 @@
 # The caller sets ENGINE to the engine command (ENGINE=(podman), or
 # ENGINE=(docker --context NAME)); the templates used work on both.
 
+# An exported CDPATH could send a relative cd elsewhere, and makes it print.
+unset CDPATH
+
 POD_INSTANCE_LABEL="ratchet.instance"
 ENGINE=("${ENGINE[@]:-podman}")
 
@@ -90,7 +93,9 @@ pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
 pr_real() {
     local p
     [[ -d "$1" ]] || return 0
-    p="$(cd "$1" && pwd -P)" || return 1
+    p="$1"
+    [[ "$p" == /* ]] || p="./$p"
+    p="$(cd -P -- "$p" && pwd -P)" || return 1
     while [[ "$p" == //* ]]; do p="${p#/}"; done
     printf '%s' "$p"
 }

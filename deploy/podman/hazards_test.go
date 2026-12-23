@@ -435,6 +435,29 @@ func TestWipeSwapDuringDeletion(t *testing.T) {
 	}
 }
 
+// TestWipeIgnoresCDPATH (#178): with a relative data directory, an exported
+// CDPATH neither sends the wipe to a directory of that name elsewhere nor
+// makes it report completion with the data still there.
+func TestWipeIgnoresCDPATH(t *testing.T) {
+	mine, theirs := instance(t, "inst-a", nil), instance(t, "inst-b", nil)
+	decoy := t.TempDir()
+	if err := os.Rename(theirs, filepath.Join(decoy, filepath.Base(mine))); err != nil {
+		t.Fatal(err)
+	}
+	removed, out, err := wipeRun(t, "clean", filepath.Base(mine), cleanRun{
+		dir: filepath.Dir(mine), env: []string{"CDPATH=" + decoy}, resources: []res{{"container", "ratchet-pod-a-1", "inst-a"}, {"container", "ratchet-pod-b-1", "inst-b"}}})
+	if err != nil {
+		t.Errorf("%v\n%s", err, out)
+	}
+	expectSet(t, "removed", removed, "container ratchet-pod-a-1")
+	if _, err := os.Stat(mine); err == nil {
+		t.Errorf("data survived:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(decoy, filepath.Base(mine), "instance-id")); err != nil {
+		t.Errorf("the directory CDPATH leads to was wiped: %v\n%s", err, out)
+	}
+}
+
 // TestUnsafeWipeFollowsSymlink (#178): the check against wiping /, $HOME, a
 // parent of it or a directory that is not Ratchet's is made on the directory a
 // link leads to. The runs decline the prompt, so that a broken check fails

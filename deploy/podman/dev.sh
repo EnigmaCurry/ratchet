@@ -15,6 +15,7 @@
 # existing containers; data persists in .ratchet-data-podman/ (SQLite DB,
 # self-signed cert) and the ratchet-phonon volume (downloaded TTS model).
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENGINE=(podman)

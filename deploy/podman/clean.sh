@@ -40,6 +40,7 @@
 # could be running on the data to be deleted. This never
 # touches ~/.local/share/ratchet-podman.
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENGINE=(podman)
