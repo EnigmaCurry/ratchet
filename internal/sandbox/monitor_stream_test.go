@@ -301,6 +301,44 @@ func TestMonitorStreamSuppressesOnStopAndAbort(t *testing.T) {
 	}
 }
 
+// TestMonitorKeepsItsSettings: a running monitor keeps the tuning knobs it
+// started with. Its goroutines may outlive the test that shortened them, so
+// reading the package variables there would be a data race.
+func TestMonitorKeepsItsSettings(t *testing.T) {
+	shortMonitorBatch(t, 10*time.Millisecond)
+	shortMonitorEventsPerMin(t, 1)
+	m, f, pod, rec := bootMonitorPod(t, "monknobs")
+
+	changed := make(chan struct{})
+	finish := make(chan struct{})
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		<-changed
+		_, _ = stdout.Write([]byte("line\n"))
+		<-finish
+		return true
+	}
+	f.mu.Unlock()
+	defer close(finish)
+
+	if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+		Pod: pod, BotID: "b", Command: "echo line", Description: "knobs", Persistent: true,
+	}); err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+	monitorBatchWindow = time.Hour
+	maxMonitorEventsPerMin = 0
+	close(changed)
+
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 1 }, "batch notice")
+	if got := rec.snapshot()[0]; got.RateStopped || got.Output != "line\n" {
+		t.Fatalf("notice = %+v, want a plain batch", got)
+	}
+}
+
 // TestListMonitorsFiltersAndDoesNotBoot: ListMonitors filters by bot and never
 // boots a sleeping Pod.
 func TestListMonitorsFiltersAndDoesNotBoot(t *testing.T) {
