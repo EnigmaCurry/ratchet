@@ -604,6 +604,7 @@ type fakeSandbox struct {
 
 	importedBytes map[string][]byte // keyed by pod ID, captured by ImportWorkspace7z
 	importedAs    model.Pod         // the Pod the last import extracted into
+	importApplied func()            // called once the archive's settings are stored
 	importErr     error
 
 	uploadedFiles map[string][]byte // keyed by pod.ID + ":" + path, captured by WriteWorkspaceFile
@@ -950,6 +951,9 @@ func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src 
 	}
 	f.mu.Unlock()
 	read, err := apply(ctx, found)
+	if f.importApplied != nil {
+		f.importApplied()
+	}
 	if err == nil {
 		pod, err = read(ctx)
 	}

@@ -1044,10 +1044,19 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   start.
 - **The client may give up:** only the upload ends with the request. What follows
   (settings, image build, extraction, `bootstrap.sh`, bots and chats) goes on
-  without it, for at most an hour until the bootstrap is done, so a proxy that
-  times out during a long build costs neither the backup nor, with
-  `rollback_on_error`, the new Pod. A second import is refused with `409` until
-  then.
+  without it, so a proxy that times out during a long build costs neither the
+  backup nor, with `rollback_on_error`, the new Pod. All of it has one deadline,
+  an hour after the upload. A second import is refused with `409` until it has
+  ended, and at most 70 minutes after the client has left, should it hang.
+- **How it ended:** the SSE event `pod_import`, to the Pod's owner only (by user:
+  the Pod can be gone), says `{pod_id, name, client_left, restored, removed,
+  error, warnings}`. The web UI shows it, in a box that stays, when the client had
+  left, or in the page whose own request got no answer. The New Pod form does not
+  call a restore failed when the upload was complete but no answer of Ratchet
+  came (connection lost, or a gateway's `5xx`): it closes, and says that the
+  restore may still be running. An owner without an open page misses the event; a
+  failure is also in Logs.
+- **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping
   `parent_bot_id` through it.

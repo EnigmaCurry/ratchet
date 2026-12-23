@@ -63,3 +63,11 @@ func (s *Server) FidoAuthedChallengeCount() int {
 	defer s.fidoChals.mu.Unlock()
 	return len(s.fidoChals.authed.chals)
 }
+
+// SetImportTurnLimit shortens how long an import that hangs keeps its Pod, and
+// returns a function that restores it.
+func SetImportTurnLimit(d time.Duration) func() {
+	old := importTurnLimit
+	importTurnLimit = d
+	return func() { importTurnLimit = old }
+}

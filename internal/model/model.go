@@ -1493,12 +1493,28 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered
+	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`
 	UserID    string `json:"-"`
 	AdminOnly bool   `json:"-"`
+}
+
+// PodImportLimit bounds what an import into a Pod does once the upload is
+// complete.
+const PodImportLimit = time.Hour
+
+// PodImportPayload is the "pod_import" event: how an import ended whose upload was
+// complete. It goes to the Pod's owner.
+type PodImportPayload struct {
+	PodID      string   `json:"pod_id"`
+	Name       string   `json:"name"`
+	ClientLeft bool     `json:"client_left"` // nobody got the answer to the request
+	Restored   bool     `json:"restored"`
+	Removed    bool     `json:"removed"` // it failed, and the new Pod was removed
+	Error      string   `json:"error,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 // TTSSpeakPayload is broadcast as an SSE "tts_speak" event whenever an actor

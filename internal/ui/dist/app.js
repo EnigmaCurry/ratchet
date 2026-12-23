@@ -26,6 +26,7 @@ import {
   renderPodBashApprovalSectionHTML,
   renderRestoreWarningsHTML,
 } from "/bash-approval.js";
+import { createRestoreWatch, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
@@ -1594,11 +1595,15 @@ function toast(msg, kind = "", opts = null) {
 // showRestoreWarnings lists what the server says of a restored backup, in one box
 // that stays until it is closed. Names in it come from the archive.
 function showRestoreWarnings(warnings) {
+  if (warnings.length) showRestoreBox({ lines: warnings }, "warn");
+}
+
+function showRestoreBox({ title, lines }, kind) {
   const root = $("#toast-root");
-  if (!root || !warnings.length) return;
+  if (!root) return;
   const el = document.createElement("div");
-  el.className = "toast warn restore-warnings";
-  el.innerHTML = renderRestoreWarningsHTML(warnings, { esc });
+  el.className = `toast ${kind} restore-warnings`;
+  el.innerHTML = renderRestoreWarningsHTML(lines, { esc, title });
   el.querySelector("button").addEventListener("click", () => el.remove());
   root.appendChild(el);
 }
@@ -27189,7 +27194,8 @@ function collectBot(form) {
 
 // Streams a raw `.7z` archive into a freshly created Pod and extracts it.
 // Uses XMLHttpRequest so upload progress can be surfaced; the server rolls back
-// (deletes) the new Pod on error when ?rollback_on_error=1 is set.
+// (deletes) the new Pod on error when ?rollback_on_error=1 is set. Resolves to
+// {unanswered: true} when all was sent but Ratchet's answer did not come.
 function uploadWorkspaceArchive7z(podId, blob, opts = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -27200,25 +27206,27 @@ function uploadWorkspaceArchive7z(podId, blob, opts = {}) {
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && opts.onUploadProgress) opts.onUploadProgress(ev.loaded, ev.total);
     };
-    xhr.onload = () => {
-      let json = null;
-      const text = xhr.responseText || "";
-      if (text) {
-        try {
-          json = JSON.parse(text);
-        } catch {
-          /* not JSON */
-        }
-      }
-      if (xhr.status >= 200 && xhr.status <= 299) {
-        resolve(json);
-      } else {
-        const parsedError = json && (json.error || json.message);
-        reject(new Error(parsedError || xhr.statusText || `Upload failed (${xhr.status})`));
-      }
+    let sent = false;
+    xhr.upload.onload = () => {
+      sent = true;
     };
-    xhr.onerror = () => reject(new Error("Upload failed — network error."));
-    xhr.onabort = () => reject(new Error("Upload aborted."));
+    const ended = () => {
+      const a = readImportAnswer({ sent, status: xhr.status, statusText: xhr.statusText, text: xhr.responseText || "" });
+      if (a.unknown) {
+        resolve({ unanswered: true });
+        return;
+      }
+      restoreWatch.answered(podId);
+      if (a.ok) resolve(a.value);
+      else reject(new Error(a.error));
+    };
+    xhr.onload = ended;
+    xhr.onerror = ended;
+    xhr.onabort = () => {
+      restoreWatch.answered(podId);
+      reject(new Error("Upload aborted."));
+    };
+    restoreWatch.begin(podId);
     xhr.send(blob);
   });
 }
@@ -27332,6 +27340,7 @@ async function savePod(form) {
   let created = null;
   let restoredWorkspace = false;
   let restoreWarnings = [];
+  let restoreUnanswered = false;
   try {
     if (podId) {
       delete body.slug;
@@ -27442,6 +27451,7 @@ async function savePod(form) {
         newPodRestore.file = null;
         restoredWorkspace = true;
         restoreWarnings = (restored && restored.warnings) || [];
+        restoreUnanswered = !!(restored && restored.unanswered);
       } catch (err) {
         setError(err.message || String(err));
         toast(err.message || String(err), "error");
@@ -27470,8 +27480,12 @@ async function savePod(form) {
       }
       if (restoredWorkspace) {
         syncWorkspacePane();
-        toast("Pod created and workspace restored from backup", "ok");
-        showRestoreWarnings(restoreWarnings);
+        if (restoreUnanswered) {
+          if (restoreWatch.unanswered(created.id)) showRestoreBox(restoreRunsText(created.display_name || created.slug || ""), "warn");
+        } else {
+          toast("Pod created and workspace restored from backup", "ok");
+          showRestoreWarnings(restoreWarnings);
+        }
       }
     }
   } catch (e) {
@@ -40377,6 +40391,9 @@ function handleSSEEvent(data) {
     case "tts_speak":
       handleTtsSpeakEvent(ev);
       break;
+    case "pod_import":
+      restoreWatch.event(ev.payload);
+      break;
     case "pods_reordered":
       handlePodsReordered(ev);
       break;
@@ -40396,6 +40413,11 @@ function handleSSEConnected(ev) {
   state.sseClientId = (ev && ev.payload && ev.payload.client_id) || "";
   sendPresence();
 }
+
+const restoreWatch = createRestoreWatch((end) => {
+  showRestoreBox(restoreEndText(end), end.restored ? ((end.warnings || []).length ? "warn" : "ok") : "error");
+  void refreshPods();
+});
 
 function handlePodsReordered(ev) {
   const ids = ev && ev.payload && Array.isArray(ev.payload.pod_ids) ? ev.payload.pod_ids : null;

@@ -2912,7 +2912,9 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 // builds the image again, runs them.
 //
 // The upload ends with ctx, and the import with it; what follows does not: with
-// the build and the bootstrap it can take longer than a client or proxy waits.
+// the build and the bootstrap it can take longer than a client or proxy waits. It
+// gets model.PodImportLimit; apply's ctx has that deadline, for what its caller has
+// to do after the import.
 //
 // After a successful extraction bootstrap is re-run so restored standard
 // directories, `chmod 700 .ssh`, `mise reshim`, and a restored
@@ -2946,7 +2948,9 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 			return
 		}
 		// However it ended: this container is not one of the Pod's.
-		cctx, unlock := ps.lock(context.WithoutCancel(ctx))
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverExecTimeout)
+		defer cancel()
+		cctx, unlock := ps.lock(cctx)
 		defer unlock()
 		if ps.containerID != containerID {
 			return
@@ -3003,7 +3007,7 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importSettleTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.PodImportLimit)
 	defer cancel()
 	if apply != nil {
 		read, err := apply(ctx, manifest)
@@ -3067,9 +3071,6 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	}
 	return nil
 }
-
-// importSettleTimeout bounds what an import does once the upload is complete.
-const importSettleTimeout = time.Hour
 
 // writeWorkspaceFileScript streams one file over exec stdin into /workspace.
 // The destination is written to a sibling temp file first (so a partial stream

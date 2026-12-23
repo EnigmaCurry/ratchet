@@ -1,0 +1,272 @@
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/ui"
+)
+
+// serveWith replaces the server's store and sandbox, and returns the data dir.
+func (b *bootAPI) serveWith(st model.Store, sb model.SandboxManager) string {
+	b.t.Helper()
+	dir := b.t.TempDir()
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: dir, BlobsDir: filepath.Join(dir, "blobs"), SandboxImage: "ratchet-sandbox:latest"}
+	b.srv = server.New(server.Deps{Cfg: cfg, Store: st, Sandbox: sb, Vault: b.vt, Hub: b.hub,
+		AuthMiddleware: auth.Middleware(cfg.AuthUserHeader, ""), UserFromContext: auth.UserFromContext, UIHandler: ui.Handler()})
+	b.sb.gate = b.srv
+	return dir
+}
+
+func (b *bootAPI) importAs(ctx context.Context, query, archive string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/pods/p1/workspace/import"+query, strings.NewReader(archive)).WithContext(ctx)
+	req.Header.Set("X-Forwarded-User", "u-owner")
+	rec := httptest.NewRecorder()
+	b.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+// importEnds returns the pod_import events in ch.
+func importEnds(ch <-chan model.SSEEvent) (out []model.PodImportPayload) {
+	for {
+		select {
+		case ev := <-ch:
+			if p, ok := ev.Payload.(model.PodImportPayload); ok && ev.Type == "pod_import" {
+				out = append(out, p)
+			}
+		default:
+			return out
+		}
+	}
+}
+
+// TestOwnerHearsHowAnImportEnded: also when its client has left, and the Pod is
+// gone. Nobody else does.
+func TestOwnerHearsHowAnImportEnded(t *testing.T) {
+	const manifest = `{"pod":{"env":{"A":"b"},"bash_approval_policy":{"mode":"rules"}}}`
+	for _, c := range []struct {
+		what, query, body string
+		leaves            bool
+		err               error
+		want              model.PodImportPayload
+		says              string
+	}{
+		{what: "failed", query: "?rollback_on_error=1", leaves: true, err: errors.New("no space"),
+			want: model.PodImportPayload{ClientLeft: true, Removed: true}, says: "no space"},
+		{what: "failed, no rollback", leaves: true, err: errors.New("no space"),
+			want: model.PodImportPayload{ClientLeft: true}, says: `no space (These settings of the Pod were set by the import before that, and stay: approval mode "rules", environment variables.)`},
+		{what: "reset meanwhile", query: "?rollback_on_error=1", leaves: true, err: context.Canceled,
+			want: model.PodImportPayload{ClientLeft: true, Removed: true}, says: "The Pod was reset, or its settings were changed, while the backup was being restored."},
+		{what: "finished", leaves: true, want: model.PodImportPayload{ClientLeft: true, Restored: true}},
+		{what: "finished, with a warning", body: archive("", map[string]string{"etc/bootstrap.sh": importedBoot}), leaves: true,
+			want: model.PodImportPayload{ClientLeft: true, Restored: true}},
+		{what: "answered", want: model.PodImportPayload{Restored: true}},
+	} {
+		b := newBootAPI(t)
+		_, owner, stop := b.hub.SubscribeClient("u-owner")
+		defer stop()
+		_, editor, stop2 := b.hub.SubscribeClient("u-editor")
+		defer stop2()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b.sb.gate, b.sb.lateErr = b.srv, c.err
+		if c.leaves {
+			b.sb.extracting = cancel
+		}
+		if c.body == "" {
+			c.body = archive(manifest, map[string]string{"a.txt": "a"})
+		}
+		rec := b.importAs(ctx, c.query, c.body)
+		ends := importEnds(owner)
+		if len(ends) != 1 {
+			t.Fatalf("%s: %d events (answer %s)", c.what, len(ends), rec.Body)
+		}
+		got := ends[0]
+		if got.PodID != "p1" || got.Name != "p1" || got.ClientLeft != c.want.ClientLeft || got.Restored != c.want.Restored || got.Removed != c.want.Removed || got.Error != c.says {
+			t.Errorf("%s: %+v", c.what, got)
+		}
+		var ans struct{ Warnings []string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &ans)
+		if strings.Join(got.Warnings, "|") != strings.Join(ans.Warnings, "|") || strings.Contains(c.what, "warning") != (len(got.Warnings) > 0) {
+			t.Errorf("%s: warnings %q, in the answer %q", c.what, got.Warnings, ans.Warnings)
+		}
+		if _, err := b.st.GetPod(context.Background(), "p1"); (err != nil) != c.want.Removed {
+			t.Errorf("%s: Pod: %v", c.what, err)
+		}
+		if n := importEnds(editor); len(n) != 0 {
+			t.Errorf("%s: another member got %+v", c.what, n)
+		}
+	}
+
+	// An upload that was cut off is told by the form.
+	b := newBootAPI(t)
+	_, owner, stop := b.hub.SubscribeClient("u-owner")
+	defer stop()
+	b.sb.importErr = errors.New("cut off")
+	b.importAs(context.Background(), "", "x")
+	if ends := importEnds(owner); len(ends) != 0 {
+		t.Errorf("events %+v", ends)
+	}
+}
+
+// countStore calls hit before the nth store call an import makes.
+type countStore struct {
+	*failingClearStore
+	n, at atomic.Int32
+	hit   func()
+}
+
+func (s *countStore) step() {
+	if s.n.Add(1) == s.at.Load() {
+		s.hit()
+	}
+}
+func (s *countStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	s.step()
+	return s.failingClearStore.GetPod(ctx, id)
+}
+func (s *countStore) UpdatePod(ctx context.Context, p model.Pod) (model.Pod, error) {
+	s.step()
+	return s.failingClearStore.UpdatePod(ctx, p)
+}
+func (s *countStore) CreateBot(ctx context.Context, p model.Bot) (model.Bot, error) {
+	s.step()
+	return s.failingClearStore.CreateBot(ctx, p)
+}
+func (s *countStore) ListBotsByPod(ctx context.Context, id string) ([]model.Bot, error) {
+	s.step()
+	return s.failingClearStore.ListBotsByPod(ctx, id)
+}
+
+// TestImportIntoAPodDeletedAtAnyStep: it is a conflict, says nothing of settings
+// that stay, and leaves nothing.
+func TestImportIntoAPodDeletedAtAnyStep(t *testing.T) {
+	body := archive(`{"pod":{"env":{"A":"b"},"disabled_skills":["x"],"cpu_percent":2},"blobs":{"aa.txt":"secret"},"bots":[{"bot":{"id":"b9","name":"restored"}},{"bot":{"id":"b8","name":"second"}}]}`, map[string]string{"a.txt": "a"})
+	for _, query := range []string{"", "?rollback_on_error=1"} {
+		// The first two find the Pod for the request, or answer 404.
+		for at := int32(3); ; at++ {
+			b := newBootAPI(t)
+			st := &countStore{failingClearStore: b.fst}
+			dir := b.serveWith(st, b.sb)
+			st.at.Store(at)
+			hit := false
+			st.hit = func() {
+				hit = true
+				if err := b.st.DeletePod(context.Background(), "p1"); err != nil {
+					t.Error(err)
+				}
+			}
+			rec := b.importAs(context.Background(), query, body)
+			if !hit {
+				if at < 10 || rec.Code != 200 {
+					t.Errorf("only %d steps: %d %s", at, rec.Code, rec.Body)
+				}
+				break
+			}
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "being deleted") || strings.Contains(rec.Body.String(), "stay") {
+				t.Errorf("%s, before call %d: %d %s", query, at, rec.Code, rec.Body)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "blobs", "p1")); err == nil {
+				t.Errorf("%s, before call %d: blobs left", query, at)
+			}
+		}
+	}
+}
+
+// tailSandbox sees the calls that follow the import itself.
+type tailSandbox struct {
+	*bootFakeSandbox
+	deadlines map[string]time.Time
+}
+
+func (f *tailSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
+	return f.bootFakeSandbox.ImportWorkspace7z(ctx, pod, src, func(ctx context.Context, m model.ArchiveManifest) (model.PodReader, error) {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+		defer cancel()
+		f.deadlines["import"], _ = ctx.Deadline()
+		return apply(ctx, m)
+	})
+}
+func (f *tailSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, path string) ([]model.WorkspaceEntry, error) {
+	f.deadlines["list"], _ = ctx.Deadline()
+	return f.bootFakeSandbox.ListWorkspaceDir(ctx, pod, path)
+}
+func (f *tailSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error {
+	f.deadlines["reset"], _ = ctx.Deadline()
+	return f.bootFakeSandbox.ResetPodVM(ctx, pod)
+}
+
+// TestImportHasOneDeadline: what follows the bootstrap has that of the import.
+func TestImportHasOneDeadline(t *testing.T) {
+	b := newBootAPI(t)
+	sb := &tailSandbox{bootFakeSandbox: b.sb, deadlines: map[string]time.Time{}}
+	b.serveWith(b.fst, sb)
+	b.importTo("p1", archive(`{"pod":{"cpu_percent":2}}`, map[string]string{"a.txt": "a"}), 200)
+	want := sb.deadlines["import"]
+	if d := sb.deadlines; want.IsZero() || !d["list"].Equal(want) || !d["reset"].Equal(want) {
+		t.Errorf("deadlines %v", d)
+	}
+}
+
+// TestAHangingImportFreesThePod: one stuck where no deadline reaches does not keep
+// others out for good, and does not remove the Pod once another may use it.
+func TestAHangingImportFreesThePod(t *testing.T) {
+	defer server.SetImportTurnLimit(50 * time.Millisecond)()
+	b := newBootAPI(t)
+	b.sb.gate, b.sb.lateErr = b.srv, errors.New("no space")
+	hang := make(chan struct{})
+	body := archive(`{"pod":{}}`, map[string]string{"a.txt": "a"})
+	ctx, leave := context.WithCancel(context.Background())
+	b.sb.extracting = func() { leave(); <-hang }
+	done := make(chan int, 1)
+	go func() { done <- b.importAs(ctx, "?rollback_on_error=1", body).Code }()
+	<-ctx.Done()
+	b.sb.importErr = errors.New("let in")
+	free := false
+	for end := time.Now().Add(10 * time.Second); !free && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		free = b.importAs(context.Background(), "", body).Code != http.StatusConflict
+	}
+	if !free {
+		t.Error("the Pod stays busy")
+	}
+	close(hang)
+	<-done
+	if _, err := b.st.GetPod(context.Background(), "p1"); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestImportReadsThePodAgain: a setting saved after the archive's were stored is in
+// the Pod that the import goes on with.
+func TestImportReadsThePodAgain(t *testing.T) {
+	b := newBootAPI(t)
+	b.sb.gate = b.srv
+	b.sb.importApplied = func() {
+		p, err := b.st.GetPod(context.Background(), "p1")
+		if err == nil {
+			p.Env = map[string]string{"FROM": "owner"}
+			_, err = b.st.UpdatePod(context.Background(), p)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	b.importTo("p1", archive(`{"pod":{"env":{"FROM":"archive"}}}`, map[string]string{"a.txt": "a"}), 200)
+	if got := b.sb.importedAs.Env["FROM"]; got != "owner" {
+		t.Errorf("imported with the settings of the %s", got)
+	}
+}
