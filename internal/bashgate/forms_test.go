@@ -86,6 +86,40 @@ func TestFormsThatStartOrWrite(t *testing.T) {
 	}
 }
 
+// TestWordsThatBecomeMany: braces and unquoted variables ask in every program of
+// which only some forms are named, and in those that check their own words.
+func TestWordsThatBecomeMany(t *testing.T) {
+	var progs []string
+	for prog := range optionFormTables {
+		progs = append(progs, prog)
+	}
+	progs = append(progs, "cargo build", "cargo test", "kubectl get po", "kubectl logs", "kubectl kustomize", "kubectl cluster-info dump")
+	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X"}
+	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "\\{-o,f}", "'$X'"}
+	for _, prog := range progs {
+		for _, w := range many {
+			cmd := prog + " a " + w
+			for _, rules := range [][]model.BashApprovalRule{nil, {{Action: "allow", Pattern: "*"}}, {{Action: "allow", Pattern: cmd}}} {
+				if d := engineAsks(t, NewRuleEngine(), cmd, true, rules...); d.Action != ActionAsk {
+					t.Errorf("%q runs with %v", cmd, rules)
+				}
+			}
+		}
+		for _, w := range one {
+			if d := engineAsks(t, NewRuleEngine(), prog+" a "+w, true); d.Action != ActionAllow {
+				t.Errorf("%q asks: %s", prog+" a "+w, d.Reason)
+			}
+		}
+	}
+	for _, prog := range []string{"curl", "tar -t", "sort", "uniq", "shuf", "iconv", "git log", "git diff", "find .", "npm test", "yarn test", "apt list", "sqlite3 a.db", "ip addr", "docker", "podman", "gh", "wget", "rsync", "sed p"} {
+		for _, w := range []string{"{-o,f}", "$X"} {
+			if d := engineAsks(t, NewRuleEngine(), prog+" "+w, true); d.Action != ActionAsk {
+				t.Errorf("%q runs", prog+" "+w)
+			}
+		}
+	}
+}
+
 // TestVariablesThatChangePrograms: setting one asks, in front of a command and
 // with export.
 func TestVariablesThatChangePrograms(t *testing.T) {

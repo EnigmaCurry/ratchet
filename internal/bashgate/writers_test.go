@@ -118,8 +118,8 @@ func TestAWriterAloneAsks(t *testing.T) {
 		}
 	}
 	for _, cmd := range append([]string{
-		"curl -s https://h/x | jq .", "curl -s https://h/x > f", "git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./...", "go test -run \"$T\" ./... && git diff", "cargo test $T && git status", "cargo +nightly test $T",
-		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "kubectl logs $POD", "kubectl -n x logs -f \"$POD\"", "kubectl get cp", "for p in $L; do kubectl logs $p; done", "kubectl get pods; kubectl logs \"$POD\" | sort", "git status; kubectl describe pod/$P", "du -sh * | sort -h", "git log | sort", "curl -s https://h/x | sort -u", "kubectl get pods",
+		"curl -s https://h/x | jq .", "curl -s https://h/x > f", "git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./...", "go test -run \"$T\" ./... && git diff", "cargo test \"$T\" && git status", "cargo +nightly test \"$T\"",
+		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "kubectl logs \"$POD\"", "kubectl -n x logs -f \"$POD\"", "kubectl get cp", "for p in $L; do kubectl logs \"$p\"; done", "kubectl get pods; kubectl logs \"$POD\" | sort", "git status; kubectl describe pod/\"$P\"", "du -sh * | sort -h", "git log | sort", "curl -s https://h/x | sort -u", "kubectl get pods",
 	}, curlPrints...) {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
 			t.Errorf("asks %q: %s", cmd, d.Reason)

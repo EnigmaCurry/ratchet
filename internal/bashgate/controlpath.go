@@ -544,6 +544,9 @@ func asksAlone(prog string, words []parsedWord) cardtext.Text {
 	if how != none {
 		return say("%s; the gate does not check where they go", how)
 	}
+	if how = manyWords(prog, words); how != none {
+		return say("%s; the gate does not check what that does", how)
+	}
 	if how = startsInSomeForm(prog, words); how != none {
 		return say("%s; the gate does not check what that does", how)
 	}

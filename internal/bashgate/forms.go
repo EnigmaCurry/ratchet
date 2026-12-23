@@ -11,9 +11,9 @@ import (
 // Programs that only read in most of their forms
 //
 // These lists name the forms that start a program or write a file; every other
-// form runs. A word that is only known when it runs is not looked at, except
-// where a subcommand belongs: `rg "$PATTERN"` and `less "$FILE"` are everyday, and
-// that the variable could hold an option is a stated limit (docs/design.md).
+// form runs. A word that can become more than one asks (manyWords). One in double
+// quotes stays one word: `rg "$PATTERN"` and `less "$FILE"` are everyday, and that
+// the variable could hold an option is a stated limit (docs/design.md).
 // ---------------------------------------------------------------------------
 
 // optionForms are options that make a program write or start something.
@@ -82,6 +82,32 @@ func (f optionForms) find(words []parsedWord) string {
 		}
 	}
 	return ""
+}
+
+// readsForms says that only named forms of prog ask, in these tables or in
+// kubectlWrites. The other programs with a table ask for any word that is not fixed
+// text, or that could be an option, on their own.
+func readsForms(prog string) bool {
+	_, ok := optionFormTables[prog]
+	return ok || prog == "cargo" || prog == "kubectl"
+}
+
+// manyWords says that braces, or a variable or substitution outside of double quotes,
+// can put an option that is on a table and its value in the place of one word:
+// {--exec,touch}, $X. Braces behind a fixed start other than - only make names.
+func manyWords(prog string, words []parsedWord) cardtext.Text {
+	if !readsForms(prog) {
+		return none
+	}
+	for _, w := range words[1:] {
+		switch {
+		case w.hasUnquotedExp || w.hasMultiWordParam:
+			return say("%s with a variable or substitution (%s) that can become several words, also an option that starts a program or writes a file; in double quotes it stays one", progText(prog), word(w.text))
+		case w.hasBrace && (w.text == "" || strings.ContainsRune("-{$", rune(w.text[0]))):
+			return say("%s with braces (%s) that can become an option that starts a program or writes a file", progText(prog), word(w.text))
+		}
+	}
+	return none
 }
 
 // writingSubcommands of programs without another table.
