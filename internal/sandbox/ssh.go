@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -84,6 +85,23 @@ const sshdScript = `{
 exec /usr/sbin/sshd -i -e -f /dev/null -h /workspace/home/.ssh/ratchet_host_ed25519_key -o "AuthorizedKeysFile=/tmp/ratchet-ssh-authkeys /workspace/home/.ssh/authorized_keys" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PubkeyAuthentication=yes -o UsePAM=no -o StrictModes=no -o PidFile=none -o PrintMotd=no -o PrintLastLog=no -o AllowAgentForwarding=no -o AllowTcpForwarding=local -o X11Forwarding=no -o "Subsystem=sftp internal-sftp"
 `
 
+// podTZ is the TZ of the Pod's Env, else of its container (the image's ENV), or
+// "". sshd builds a session's environment afresh and hands on only this variable
+// of its own; TERM comes from the client, and LANG and LC_* from nowhere.
+func (m *SandboxManager) podTZ(ctx context.Context, pod model.Pod, containerID string) string {
+	env := podEnv(pod)
+	if insp, err := m.docker.InspectContainer(ctx, containerID); err == nil {
+		env = append(slices.Clone(insp.Config.Env), env...)
+	}
+	tz := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "TZ="); ok {
+			tz = v
+		}
+	}
+	return tz
+}
+
 // ServePodSSH boots the Pod (via EnsurePodRunning) and runs an unprivileged
 // inetd-mode sshd over a non-TTY docker exec, returning a live session bridging
 // the caller to sshd's stdin/stdout. sshd's stderr is logged and never mixed
@@ -94,13 +112,15 @@ func (m *SandboxManager) ServePodSSH(ctx context.Context, pod model.Pod, authori
 		return nil, err
 	}
 
-	// sshd builds each session's environment afresh, so nothing of the Pod's
-	// Env is lost by starting it with a clean one.
+	env := []string{"RATCHET_SSH_AUTHORIZED_KEYS=" + strings.Join(authorizedKeys, "\n")}
+	if tz := m.podTZ(ctx, pod, containerID); tz != "" {
+		env = append(env, "TZ="+tz)
+	}
 	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-	}, []string{"RATCHET_SSH_AUTHORIZED_KEYS=" + strings.Join(authorizedKeys, "\n")}, "sh", "-c", sshdScript))
+	}, env, "sh", "-c", sshdScript))
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: create sshd exec: %w", err)
 	}
