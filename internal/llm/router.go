@@ -72,6 +72,16 @@ func (r *Router) SetBudgetNoticeHandler(fn func(model.LLMBudgetNotice)) {
 	r.budget.setNoticeHandler(fn)
 }
 
+// SetBudgetReleasedHandler installs a non-blocking callback invoked whenever
+// an in-flight grant budget reservation is settled or cancelled so budget-
+// paused bots can be re-checked immediately without waiting for the 15 s sweep.
+func (r *Router) SetBudgetReleasedHandler(fn func(spenderUserID, modelRowID string)) {
+	if r == nil || r.budget == nil {
+		return
+	}
+	r.budget.setReleaseHandler(fn)
+}
+
 // SetClock overrides the UTC clock used by budget enforcement and usage ledger
 // timestamps (intended for deterministic tests).
 func (r *Router) SetClock(fn func() time.Time) {

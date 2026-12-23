@@ -121,19 +121,15 @@ func TestR2_WaitTimeoutCausesPauseResumeFlappingWithSweeper(t *testing.T) {
 		t.Fatalf("wait-timeout notice missing honest in-flight wording: %q", sample)
 	}
 
-	// Release Bot 1's stream (settles 150 / 300 tokens). Next sweep MUST resume
-	// Bot 2 cleanly and let it finish its turn.
+	// Release Bot 1's stream (settles 150 / 300 tokens). Settling automatically
+	// triggers budgetPauseSweepLoop to resume Bot 2 without waiting 15 s.
 	close(streamGate)
-	waitUntil(t, 3*time.Second, "bot1 finishes and settles", func() bool {
-		used, _ := f.st.QueryGrantPeriodSpend(ctx, f.grantee.ID, f.modelA.ID, "2026-06-10", "2026-06-10")
-		return used >= 150
-	})
-
-	if resumed := f.eng.SweepBudgetPauses(ctx); resumed != 1 {
-		t.Fatalf("SweepBudgetPauses after Bot 1 settled = %d, want 1", resumed)
-	}
-	waitUntil(t, 3*time.Second, "bot2 completes resumed turn", func() bool {
+	waitUntil(t, 3*time.Second, "bot2 resumes automatically and completes turn", func() bool {
 		return upstreamHits.Load() == 2
+	})
+	waitUntil(t, 3*time.Second, "bot2 pause row cleared", func() bool {
+		bp, _ := f.st.GetBotBudgetPause(ctx, bot2.ID)
+		return bp == nil
 	})
 }
 

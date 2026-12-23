@@ -106,6 +106,7 @@ type budgetTracker struct {
 	store       model.Store
 	clock       func() time.Time
 	onNotice    func(model.LLMBudgetNotice)
+	onReleased  func(spenderUserID, modelRowID string)
 	waitTimeout time.Duration
 	maxCallHold time.Duration
 
@@ -198,6 +199,22 @@ func (b *budgetTracker) setNoticeHandler(fn func(model.LLMBudgetNotice)) {
 	b.mu.Lock()
 	b.onNotice = fn
 	b.mu.Unlock()
+}
+
+func (b *budgetTracker) setReleaseHandler(fn func(spenderUserID, modelRowID string)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.onReleased = fn
+	b.mu.Unlock()
+}
+
+func (b *budgetTracker) releaseHandler() func(spenderUserID, modelRowID string) {
+	b.mu.Lock()
+	fn := b.onReleased
+	b.mu.Unlock()
+	return fn
 }
 
 func (b *budgetTracker) nowUTC() time.Time {
@@ -636,6 +653,9 @@ func (b *budgetTracker) Cancel(res *budgetReservation) {
 	}
 	gs.broadcastLocked()
 	gs.mu.Unlock()
+	if fn := b.releaseHandler(); fn != nil {
+		fn(res.key.spenderUserID, res.key.modelRowID)
+	}
 }
 
 // Settle synchronously persists the completed call's usage row BEFORE releasing
@@ -687,6 +707,10 @@ func (b *budgetTracker) Settle(res *budgetReservation, ev model.LLMUsageEvent) {
 	unpersisted := gs.unpersisted[noticePeriodKey]
 	gs.broadcastLocked()
 	gs.mu.Unlock()
+
+	if fn := b.releaseHandler(); fn != nil {
+		fn(res.key.spenderUserID, res.key.modelRowID)
+	}
 
 	// Evaluate owner threshold notices (80% and 100%) using settled spend.
 	dbUsed, err := b.store.QueryGrantPeriodSpend(writeCtx, res.key.spenderUserID, res.key.modelRowID, noticeFrom, noticeTo)

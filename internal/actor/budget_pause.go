@@ -36,6 +36,13 @@ type budgetHeadroomChecker interface {
 	CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error
 }
 
+// budgetReleaseHook is optionally implemented by *llm.Router so settling or
+// cancelling an in-flight reservation wakes budgetPauseSweepLoop immediately
+// without waiting for the 15 s periodic tick.
+type budgetReleaseHook interface {
+	SetBudgetReleasedHandler(fn func(spenderUserID, modelRowID string))
+}
+
 func normalizeBudgetPauseReason(raw string) string {
 	if strings.EqualFold(strings.TrimSpace(raw), model.BudgetPauseReasonInFlight) {
 		return model.BudgetPauseReasonInFlight
@@ -260,9 +267,22 @@ func (e *Engine) cancelPendingBashApprovalsForBudgetPause(ctx context.Context, p
 }
 
 // budgetPauseSweepLoop periodically checks paused bots/tasks so UTC period
-// rollovers (day/month) resume them automatically without a daemon restart.
+// rollovers (day/month) and settling in-flight reservations resume them
+// automatically without a daemon restart.
 func (e *Engine) budgetPauseSweepLoop(ctx context.Context) {
 	defer e.wg.Done()
+	if hook, ok := e.deps.LLM.(budgetReleaseHook); ok && hook != nil {
+		hook.SetBudgetReleasedHandler(func(_, _ string) {
+			if e.budgetReleaseCh == nil {
+				return
+			}
+			select {
+			case e.budgetReleaseCh <- struct{}{}:
+			default:
+			}
+		})
+		defer hook.SetBudgetReleasedHandler(nil)
+	}
 	ticker := time.NewTicker(budgetPauseSweepInterval)
 	defer ticker.Stop()
 	for {
@@ -270,6 +290,8 @@ func (e *Engine) budgetPauseSweepLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			e.SweepBudgetPauses(ctx)
+		case <-e.budgetReleaseCh:
 			e.SweepBudgetPauses(ctx)
 		}
 	}

@@ -158,12 +158,15 @@ type Engine struct {
 	// title/description inference has already been started in this process.
 	taskMetaStarted map[string]bool
 
-	// clock and gate are injectable seams for deterministic expiry tests and
-	// external bash approval judges (guarded by gateMu so calling e.now()
-	// while e.mu is held can never self-deadlock).
+	// gateMu guards clock and gate (injectable seams for deterministic expiry
+	// tests and external bash approval judges).
 	gateMu sync.RWMutex
 	clock  func() time.Time
 	gate   bashgate.Judge
+
+	// budgetReleaseCh wakes budgetPauseSweepLoop immediately when an in-flight
+	// grant budget reservation settles or cancels (buffered 1, non-blocking).
+	budgetReleaseCh chan struct{}
 }
 
 // liveBotEntry holds the ephemeral in-flight state for a single bot.
@@ -198,6 +201,7 @@ func NewEngine(deps Deps) *Engine {
 		taskMetaStarted:     make(map[string]bool),
 		EnableStartTask:     true,
 		preview:             deps.Preview,
+		budgetReleaseCh:     make(chan struct{}, 1),
 	}
 }
 
