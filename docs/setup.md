@@ -488,7 +488,11 @@ containers only when Quadlet manages them (else it also keeps the
 `ratchet-net` and `ratchet-control` networks and the Phonon model cache, which
 the other stack shares). Both also refuse when the installed Quadlet units use
 another data directory than the one being destroyed or reset, or when it
-cannot be told which one a Quadlet-managed stack uses.
+cannot be told which one a Quadlet-managed stack uses. The model caches have
+fixed names, so `just destroy` keeps them while the default data directory
+(`~/.local/share/ratchet-podman/data`) holds another instance, even an
+uninstalled one. If the data directory is a symlink, the directory it leads to
+is what gets wiped, and the confirmation names it.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor

@@ -300,6 +300,15 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
                 fi
             done
             pr_settle_legacy_vols
+            # The model caches have fixed names, so another instance shares them:
+            # one in the default data dir, even uninstalled (install.sh keeps the
+            # data and the caches).
+            keep_caches="false"
+            default_data="$HOME/.local/share/ratchet-podman/data"
+            if [[ -e "$default_data/instance-id" || -e "$default_data/ratchet.db" ]] && ! pr_same_dir "$default_data" "$DATA_DIR"; then
+                keep_caches="true"
+                echo "  keeping the model caches (ratchet-phonon-cache, ratchet-hf-cache): the instance in ${default_data} shares them; by hand: podman volume rm ratchet-phonon-cache ratchet-hf-cache"
+            fi
             # That stack shares these networks and the Phonon model cache too.
             if [[ "$other_stack" == "true" ]]; then
                 echo "  keeping networks ratchet-net and ratchet-control and volume ratchet-phonon-cache: that stack uses them too"
@@ -307,9 +316,9 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
                 for n in ratchet-net ratchet-control; do
                     if pr_exists network "$n"; then PR_NETS+=("$n"); fi
                 done
-                if pr_exists volume ratchet-phonon-cache; then PR_VOLS+=(ratchet-phonon-cache); fi
+                if [[ "$keep_caches" == "false" ]] && pr_exists volume ratchet-phonon-cache; then PR_VOLS+=(ratchet-phonon-cache); fi
             fi
-            if pr_exists volume ratchet-hf-cache; then PR_VOLS+=(ratchet-hf-cache); fi
+            if [[ "$keep_caches" == "false" ]] && pr_exists volume ratchet-hf-cache; then PR_VOLS+=(ratchet-hf-cache); fi
             if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Resources to delete:"
                 podman_list_pods

@@ -245,3 +245,43 @@ func TestWipeFollowsSymlink(t *testing.T) {
 		}
 	}
 }
+
+// TestDestroyKeepsCachesOfUninstalledStack (#178): the model caches have fixed
+// names. A destroy of a trial instance keeps them while the default data
+// directory holds another instance (uninstalled, data kept); destroying that
+// one, or an instance with none there, removes them.
+func TestDestroyKeepsCachesOfUninstalledStack(t *testing.T) {
+	caches := []string{"volume ratchet-phonon-cache", "volume ratchet-hf-cache"}
+	for _, tc := range []string{"trial", "default itself", "no default"} {
+		t.Run(tc, func(t *testing.T) {
+			home := t.TempDir()
+			data := instance(t, "inst-a", nil)
+			def := filepath.Join(home, ".local/share/ratchet-podman/data")
+			if tc != "no default" {
+				if err := os.MkdirAll(filepath.Dir(def), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(instance(t, "inst-real", nil), def); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "default itself" {
+				data = def
+			}
+			removed, _, out, err := deployRun(t, cleanRun{
+				home: home, resources: []res{{"volume", "ratchet-phonon-cache", ""}, {"volume", "ratchet-hf-cache", ""}, {"network", "ratchet-net", ""}},
+			}, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+data+"\n", "destroy")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			want := []string{"network ratchet-net"}
+			if tc != "trial" {
+				want = append(want, caches...)
+			}
+			expectSet(t, "removed", removed, want...)
+			if strings.Contains(out, "keeping the model caches") != (tc == "trial") {
+				t.Errorf("note:\n%s", out)
+			}
+		})
+	}
+}
