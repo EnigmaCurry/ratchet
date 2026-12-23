@@ -562,8 +562,10 @@ you changed the host), pass `--force`. They refuse as well when the engine fails
 to list or inspect those containers, or when one carries no label to tell by
 (though if none names a directory, the right host is enough). If the stack has no containers, for
 example after `just uninstall`, they only warn, or name it among the reasons
-when they refuse for another one. The confirmation names the volumes that will
-be deleted (`destroy`) or emptied (`reset`).
+when they refuse for another one. The confirmation of `destroy` lists every
+volume with the project's Compose label, plus the data volume if it has none;
+that of `reset` names only the data volume, which it empties. Pod workspace
+volumes are listed before it, with the other Pod resources to delete.
 
 On Compose, `--force` waives these reasons to refuse: a stack that is or could
 be another instance's, an unreadable or ambiguous `ratchet-data` volume,
