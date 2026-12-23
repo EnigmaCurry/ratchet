@@ -86,6 +86,9 @@ func (w *diffWorker) run(script string) ([]string, bool) {
 
 // gateCovers reports whether c is a reading of the executed command.
 func (w *diffWorker) gateCovers(c SimpleCommand, executed string) bool {
+	if c.real != nil && w.gateCovers(*c.real, executed) {
+		return true // a stub of `uv` runs its arguments
+	}
 	if !c.HasDynamicArgs {
 		argv := append([]string(nil), c.Argv...)
 		for i, a := range argv {

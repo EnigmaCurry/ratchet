@@ -305,14 +305,15 @@ func staticCommandMatchesAskRule(cmd SimpleCommand, pattern string) bool {
 			return true
 		}
 	}
-	return anyTemplateCouldMatch(cmd.askTemplates, pattern)
+	return anyTemplateCouldMatch(cmd.askTemplates, pattern) || cmd.real != nil && staticCommandMatchesAskRule(*cmd.real, pattern)
 }
 
 func dynamicCommandCouldMatchRule(cmd SimpleCommand, pattern string) bool {
 	if len(cmd.Templates) == 0 {
 		return true
 	}
-	return anyTemplateCouldMatch(cmd.Templates, pattern) || anyTemplateCouldMatch(cmd.askTemplates, pattern)
+	return anyTemplateCouldMatch(cmd.Templates, pattern) || anyTemplateCouldMatch(cmd.askTemplates, pattern) ||
+		cmd.real != nil && dynamicCommandCouldMatchRule(*cmd.real, pattern)
 }
 
 func anyTemplateCouldMatch(tmpls [][]TmplAtom, pattern string) bool {

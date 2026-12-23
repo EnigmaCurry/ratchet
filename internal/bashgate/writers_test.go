@@ -36,7 +36,7 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 	forms := []string{"%s; %s", "%s && %s", "%s || %s", "%s | %s", "%s & %s", "%s\n%s", "(%s); %s", "{ %s; }; %s", "if %s; then %s; fi", "for i in 1 2; do %s; %s; done", "while %s; do %s; done", "%s \"$(%s)\"", "x=$(%s); %s", "case x in x) %s;; esac; %s", "export X=$(%s); %s", "for i in $(%s); do %s; done", "cat <<E\n$(%s)\nE\n%s", "cat <<< \"$(%s)\"; %s", "! %s; %s", "until %s; do %s; done"}
 	n := 0
 	for _, w := range writerCommands {
-		for _, other := range []string{"git status", "git --version", "curl -s https://h/y", "wget -q https://h/y", "ssh h ls", "scp a h:b", "sftp h:a", "rsync a h:b", "tar tf b.tar", "kubectl get pods", "terraform plan", "doctl account get"} {
+		for _, other := range []string{"git status", "git --version", "curl -s https://h/y", "wget -q https://h/y", "ssh h ls", "scp a h:b", "sftp h:a", "rsync a h:b", "tar tf b.tar", "kubectl get pods", "terraform plan", "doctl account get", "hub status", "slogin h ls", "uv run git status", "mise x -- git status"} {
 			for _, form := range forms {
 				for _, cmd := range []string{fmt.Sprintf(form, w, other), fmt.Sprintf(form, other, w)} {
 					n++
@@ -229,4 +229,13 @@ func TestRound12Checkers(t *testing.T) {
 			t.Errorf("runs: %q", cmd)
 		}
 	}
+}
+
+func engineAsks(t *testing.T, e *RuleEngine, cmd string, human bool, rules ...model.BashApprovalRule) Decision {
+	t.Helper()
+	d, err := e.Evaluate(context.Background(), EvalRequest{Command: cmd, Tool: "bash", HumanStarted: human, Policy: model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules, Rules: rules}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

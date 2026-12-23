@@ -127,6 +127,46 @@ var alwaysOpaquePrograms = map[string]string{
 	"chroot":   "runs another command under chroot",
 	"busybox":  "runs multi-call applets through busybox",
 	"toybox":   "runs multi-call applets through toybox",
+	// More programs that only start another one. Their own options are not read,
+	// so every use asks.
+	"setpriv":           "runs another command through setpriv",
+	"runcon":            "runs another command through runcon",
+	"capsh":             "runs another command through capsh",
+	"sg":                "runs another command through sg",
+	"gosu":              "runs another command through gosu",
+	"su-exec":           "runs another command through su-exec",
+	"pkexec":            "runs another command through pkexec",
+	"run0":              "runs another command through run0",
+	"systemd-run":       "runs another command through systemd-run",
+	"start-stop-daemon": "runs another command through start-stop-daemon",
+	"choom":             "runs another command through choom",
+	"uclampset":         "runs another command through uclampset",
+	"coresched":         "runs another command through coresched",
+	"numactl":           "runs another command through numactl",
+	"pipesz":            "runs another command through pipesz",
+	"ssh-agent":         "can run another command (ssh-agent COMMAND)",
+	"tini":              "runs another command through tini",
+	"tini-static":       "runs another command through tini-static",
+	"dumb-init":         "runs another command through dumb-init",
+	"catatonit":         "runs another command through catatonit",
+	"fakeroot":          "runs another command through fakeroot",
+	"fakechroot":        "runs another command through fakechroot",
+	"proot":             "runs another command through proot",
+	"dbus-run-session":  "runs another command through dbus-run-session",
+	"dbus-launch":       "runs another command through dbus-launch",
+	"bwrap":             "runs another command through bwrap",
+	"coreutils":         "runs multi-call applets through coreutils",
+	// Other names of setarch
+	"uname26": "runs another command through uname26",
+	"i386":    "runs another command through i386",
+	"i486":    "runs another command through i486",
+	"i586":    "runs another command through i586",
+	"i686":    "runs another command through i686",
+	"x86_64":  "runs another command through x86_64",
+	"aarch64": "runs another command through aarch64",
+	"arm64":   "runs another command through arm64",
+	"armv7l":  "runs another command through armv7l",
+	"armv8l":  "runs another command through armv8l",
 	// Little languages & runtimes
 	"awk":  "awk programs are not inspected",
 	"gawk": "awk programs are not inspected",
@@ -142,6 +182,89 @@ var alwaysOpaquePrograms = map[string]string{
 var shellKeywords = map[string]bool{
 	"!": true, "time": true, "[[": true, "]]": true, "{": true, "}": true, "if": true, "then": true, "else": true, "elif": true, "fi": true,
 	"case": true, "esac": true, "for": true, "select": true, "while": true, "until": true, "do": true, "done": true, "in": true, "function": true, "coproc": true,
+}
+
+// programAliases are other names of programs that the gate treats specially.
+// Such a command is read as if it had the usual name.
+var programAliases = map[string]string{
+	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync",
+	// GNU programs under the names they have next to others
+	"gcp": "cp", "gmv": "mv", "gln": "ln", "grm": "rm", "ginstall": "install", "gtee": "tee", "gdd": "dd", "gtruncate": "truncate", "gpatch": "patch", "gtar": "tar", "glink": "link",
+	"gsort": "sort", "gshuf": "shuf", "gsplit": "split", "gcsplit": "csplit", "guniq": "uniq", "gfind": "find", "gtouch": "touch", "gchmod": "chmod",
+	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf", "gchroot": "chroot", "gxargs": "xargs", "gtime": "time",
+}
+
+// programStarter is a program of which some forms start another one.
+type programStarter struct {
+	plain [][]string // words in front of the command, when they are all there is: `uv run CMD`
+	subs  string     // the subcommands that start something; "" when the program does nothing else
+}
+
+var programStarters = map[string]programStarter{
+	"npx":    {plain: [][]string{{}}},
+	"uvx":    {plain: [][]string{{}}},
+	"bunx":   {plain: [][]string{{}}},
+	"uv":     {plain: [][]string{{"run"}, {"tool", "run"}}, subs: "run"},
+	"mise":   {plain: [][]string{{"exec", "--"}, {"x", "--"}}, subs: "exec x"},
+	"npm":    {subs: "exec exe x explore"}, // reads options behind the command too
+	"direnv": {subs: "exec"},
+}
+
+func isFixedWord(w parsedWord) bool { return !w.dynamic && !w.hasUnquotedGlob }
+
+// startedCommand returns the command that words start through a programStarter.
+// It is found only when no option stands in front of it; nobody reads those, so
+// they ask. Both results are empty when nothing is started.
+func startedCommand(prog string, words []parsedWord) (inner []parsedWord, reason string) {
+	st, ok := programStarters[prog]
+	if !ok {
+		return nil, ""
+	}
+	args := words[1:]
+	for _, front := range st.plain {
+		if len(args) <= len(front) {
+			continue
+		}
+		same := true
+		for i, f := range front {
+			same = same && isFixedWord(args[i]) && args[i].text == f
+		}
+		if next := args[len(front)]; same && isFixedWord(next) && !strings.HasPrefix(next.text, "-") {
+			return args[len(front):], ""
+		}
+	}
+	reason = fmt.Sprintf("can start another program through %s in a form that is not read; write the program directly behind `%s`", prog, strings.TrimSpace(prog+" "+strings.Join(firstOf(st.plain), " ")))
+	if len(st.plain) == 0 {
+		reason = "can start another program through " + prog
+	}
+	if st.subs == "" {
+		if len(args) == 1 && isFixedWord(args[0]) && (args[0].text == "--version" || args[0].text == "--help") {
+			return nil, ""
+		}
+		return nil, reason
+	}
+	starts := func(w parsedWord) bool {
+		return !isFixedWord(w) || strings.Contains(" "+st.subs+" ", " "+w.text+" ")
+	}
+	if prog == "uv" && len(args) > 0 && args[0].text == "tool" {
+		args = args[1:]
+	}
+	for i, w := range args {
+		if starts(w) {
+			return nil, reason
+		}
+		if i == 0 && !strings.HasPrefix(w.text, "-") {
+			break // the subcommand is another one
+		}
+	}
+	return nil, ""
+}
+
+func firstOf(s [][]string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	return s[0]
 }
 
 // whitelistedInterpreters accept ONLY `INTERP FILE [args...]` (static non-flag
@@ -229,6 +352,27 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 
 	if shellKeywords[prog] {
 		p.failOpaque(fmt.Sprintf("uses the shell keyword %q in the place of a program, which bash can read in two ways", prog))
+		return
+	}
+
+	// 0. A command under another name, or behind a program that starts it.
+	if name, ok := programAliases[prog]; ok {
+		usual := append([]parsedWord{staticWord(strings.TrimSuffix(w0.text, prog) + name)}, words[1:]...)
+		p.inspectAs(words, usual, hasPipeOrStdin, hasDynamicHdoc)
+		return
+	}
+	if inner, reason := startedCommand(prog, words); reason != "" {
+		p.failOpaque(reason)
+		return
+	} else if inner != nil {
+		if _, again := programStarters[programName(inner)]; again {
+			p.failOpaque("starts a program that starts another program")
+			return
+		}
+		p.inspectAs(words, inner, hasPipeOrStdin, hasDynamicHdoc)
+		if hasSlash && !p.hasPathOrInterpRun {
+			p.hasPathOrInterpRun, p.pathOrInterpName = true, w0.text
+		}
 		return
 	}
 
@@ -373,6 +517,20 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 
 	p.recordExecutedCommand(words, hasSlash, false)
 	p.emitCommand(words, hasDynamicHdoc)
+}
+
+// inspectAs reads words as what they come down to. Allow rules see the command
+// as it is written, ask rules see both.
+func (p *astExtractor) inspectAs(words, real []parsedWord, hasPipeOrStdin, hasDynamicHdoc bool) {
+	at := len(p.commands)
+	p.inspectCommand(real, hasPipeOrStdin, hasDynamicHdoc)
+	if p.opaque || len(p.commands) != at+1 {
+		return
+	}
+	inner := p.commands[at]
+	p.commands = p.commands[:at]
+	p.emitCommand(words, hasDynamicHdoc)
+	p.commands[at].real = &inner
 }
 
 func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInterpWithFile bool) {
