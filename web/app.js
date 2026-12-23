@@ -25,7 +25,7 @@ import {
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
 } from "/bash-approval.js";
-import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML } from "/boot-approval.js";
+import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 import {
@@ -21536,7 +21536,7 @@ function handlePodUpdated(ev) {
       const before = Number(cur.pending_boot_approval_count) || 0;
       cur.pending_boot_approval_count = Math.max(0, Number(updated.pending_boot_approval_count) || 0);
       if (cur.pending_boot_approval_count > before && isPodOwner(cur)) {
-        toast(`${cur.display_name || cur.slug}: a startup file needs your review`, "warn");
+        toast(`${cur.display_name || cur.slug}: ${bootReviewText(updated.boot_files_asked)}`, "warn");
       }
       markBootApprovalsStale(cur.id, before, cur.pending_boot_approval_count);
     }

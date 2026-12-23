@@ -241,6 +241,13 @@ export function bootHeldNoticeHTML(vm, opts = {}) {
     .join("");
 }
 
+// bootReviewText says which files (their paths) are new to the owner.
+export function bootReviewText(paths) {
+  const names = (Array.isArray(paths) ? paths : []).map((p) => String(p).split("/").pop());
+  if (!names.length) return "a startup file needs your review";
+  return names.length === 1 ? `the startup file ${names[0]} needs your review` : `the startup files ${names.join(" and ")} need your review`;
+}
+
 // bootApprovalPillHTML is the mark on the Pod's row in the sidebar: a button for
 // the owner of an unlocked Pod.
 export function bootApprovalPillHTML(pod, opts = {}) {

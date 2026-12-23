@@ -13,7 +13,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { diffLines, diffHunks, MAX_DIFF_ROWS, renderBootApprovalCardHTML, renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML } = await import("./boot-approval.js");
+const { diffLines, diffHunks, MAX_DIFF_ROWS, renderBootApprovalCardHTML, renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } = await import("./boot-approval.js");
 
 const card = (over = {}) => ({
   id: "boot-1",
@@ -188,6 +188,14 @@ test("dialog, notice and pill", () => {
   assert.match(bootApprovalPillHTML(pod, { isOwner: true }), /^<button[^>]*open-boot-approvals/);
   assert.match(bootApprovalPillHTML(pod, { isOwner: false }), /^<span/);
   assert.match(bootApprovalPillHTML(pod, { isOwner: true, locked: true }), /^<span[^>]*unlock/);
+});
+
+test("the toast names the files", () => {
+  const sh = "/workspace/etc/bootstrap.sh";
+  const toml = "/workspace/etc/services.toml";
+  assert.equal(bootReviewText([sh]), "the startup file bootstrap.sh needs your review");
+  assert.equal(bootReviewText([sh, toml]), "the startup files bootstrap.sh and services.toml need your review");
+  assert.equal(bootReviewText(undefined), "a startup file needs your review");
 });
 
 test("app.js handles every action of the dialog", () => {
