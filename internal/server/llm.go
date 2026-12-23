@@ -130,6 +130,7 @@ var errLLMRequestInvalid = errors.New("invalid LLM request")
 func (s *Server) registerAccountLLMRoutes(authed *http.ServeMux) {
 	authed.HandleFunc("GET /api/account/llm", s.handleGetAccountLLM)
 	authed.HandleFunc("GET /api/account/llm/usage", s.handleGetAccountLLMUsage)
+	authed.HandleFunc("GET /api/account/llm/shared-usage", s.handleGetAccountSharedLLMUsage)
 	authed.HandleFunc("PUT /api/account/llm/default", s.handleSetAccountLLMDefault)
 	authed.HandleFunc("POST /api/account/llm/discover", s.handleDiscoverDraftLLMModels)
 	authed.HandleFunc("POST /api/account/llm/test-draft", s.handleTestDraftLLM)
@@ -148,6 +149,7 @@ func (s *Server) registerAccountLLMRoutes(authed *http.ServeMux) {
 	authed.HandleFunc("POST /api/account/llm/models/{id}/test", s.handleTestLLMModel)
 	authed.HandleFunc("GET /api/account/llm/models/{id}/grants", s.handleListLLMModelGrants)
 	authed.HandleFunc("POST /api/account/llm/models/{id}/grants", s.handleCreateLLMModelGrant)
+	authed.HandleFunc("PUT /api/account/llm/models/{id}/grants/{userID}", s.handleUpdateLLMModelGrantBudget)
 	authed.HandleFunc("DELETE /api/account/llm/models/{id}/grants/{userID}", s.handleDeleteLLMModelGrant)
 }
 
@@ -380,9 +382,51 @@ type accountLLMResponse struct {
 	AllowPrivateEndpoints bool                        `json:"allow_private_endpoints"`
 	CanShareModels        bool                        `json:"can_share_models"`
 	ModelGrantCounts      map[string]int              `json:"model_grant_counts,omitempty"`
+	BudgetAlertCount      int                         `json:"budget_alert_count,omitempty"`
+	BudgetAlerts          []model.LLMBudgetNotice     `json:"budget_alerts,omitempty"`
 	Endpoints             []model.LLMEndpoint         `json:"endpoints"`
 	Models                []model.LLMModel            `json:"models"`
 	GrantedModels         []model.GrantedLLMModelView `json:"granted_models"`
+}
+
+type budgetPauseActor interface {
+	ResumeBudgetPausedForGrant(ctx context.Context, spenderUserID, llmModelID string) int
+	ResumeBudgetPausedForUser(ctx context.Context, spenderUserID string) int
+	ResumeBudgetPausedForBot(ctx context.Context, botID string) int
+	ResumeBudgetPausedForPod(ctx context.Context, podID string) int
+}
+
+func (s *Server) resumeBudgetPausedForGrant(ctx context.Context, spenderUserID, llmModelID string) {
+	if bpa, ok := s.deps.Actor.(budgetPauseActor); ok && bpa != nil {
+		bpa.ResumeBudgetPausedForGrant(ctx, spenderUserID, llmModelID)
+	}
+}
+
+func (s *Server) resumeBudgetPausedForUser(ctx context.Context, spenderUserID string) {
+	if bpa, ok := s.deps.Actor.(budgetPauseActor); ok && bpa != nil {
+		bpa.ResumeBudgetPausedForUser(ctx, spenderUserID)
+	}
+}
+
+func (s *Server) resumeBudgetPausedForBot(ctx context.Context, botID string) {
+	if bpa, ok := s.deps.Actor.(budgetPauseActor); ok && bpa != nil {
+		bpa.ResumeBudgetPausedForBot(ctx, botID)
+	}
+}
+
+func (s *Server) enrichGrantBudgetSpend(ctx context.Context, spenderUserID, modelRowID string, limit int64, period string, now time.Time) (int64, time.Time) {
+	if limit <= 0 || s.deps.Store == nil {
+		return 0, time.Time{}
+	}
+	_, fromDay, toDay, resetAt, ok := model.BudgetPeriodWindow(period, now)
+	if !ok {
+		return 0, time.Time{}
+	}
+	used, err := s.deps.Store.QueryGrantPeriodSpend(ctx, spenderUserID, modelRowID, fromDay, toDay)
+	if err != nil {
+		return 0, resetAt
+	}
+	return used, resetAt
 }
 
 func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
@@ -424,6 +468,7 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 	for i := range models {
 		models[i].EndpointGroup = epGroupFor(models[i].EndpointID)
 	}
+	now := time.Now().UTC()
 	granted := []model.GrantedLLMModelView{}
 	for _, a := range accessible {
 		if a.Granted && a.Model.Enabled && a.Endpoint.Enabled {
@@ -433,6 +478,7 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 			} else if a.GrantorDisplayName != "" {
 				sharedBy = a.GrantorDisplayName
 			}
+			used, resetAt := s.enrichGrantBudgetSpend(r.Context(), u.ID, a.Model.ID, a.TokenLimit, a.BudgetPeriod, now)
 			granted = append(granted, model.GrantedLLMModelView{
 				ID:                     a.Model.ID,
 				ModelID:                a.Model.ModelID,
@@ -445,15 +491,69 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 				SupportsVision:         a.Model.SupportsVision,
 				DefaultReasoningEffort: a.Model.DefaultReasoningEffort,
 				Enabled:                a.Model.Enabled,
+				TokenLimit:             a.TokenLimit,
+				BudgetPeriod:           a.BudgetPeriod,
+				PeriodUsedTokens:       used,
+				PeriodResetAt:          resetAt,
 			})
 		}
 	}
 	var grantCounts map[string]int
+	var budgetAlerts []model.LLMBudgetNotice
 	if u.IsAdmin() && len(models) > 0 {
 		grantCounts = make(map[string]int, len(models))
+		modelLabelByID := make(map[string]string, len(models))
 		for _, m := range models {
+			lbl := strings.TrimSpace(m.DisplayName)
+			if lbl == "" {
+				lbl = m.ModelID
+			}
+			modelLabelByID[m.ID] = lbl
 			if ids, gerr := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), m.ID); gerr == nil && len(ids) > 0 {
 				grantCounts[m.ID] = len(ids)
+			}
+		}
+		dayKey, _, _, dayReset, _ := model.BudgetPeriodWindow(model.BudgetPeriodDay, now)
+		monthKey, _, _, monthReset, _ := model.BudgetPeriodWindow(model.BudgetPeriodMonth, now)
+		if notices, nerr := s.deps.Store.ListActiveBudgetNoticesForOwner(r.Context(), u.ID, []string{dayKey, monthKey}); nerr == nil && len(notices) > 0 {
+			// Deduplicate per (grantee, model) keeping the highest severity
+			// (limit beats warn80) so the badge count reflects distinct affected grants.
+			bestByPair := map[string]model.LLMBudgetNotice{}
+			order := []string{}
+			for _, n := range notices {
+				pairKey := n.GranteeUserID + "\x00" + n.LLMModelID
+				prev, exists := bestByPair[pairKey]
+				if !exists {
+					order = append(order, pairKey)
+				}
+				if !exists || (prev.Threshold != model.BudgetNoticeThresholdLimit && n.Threshold == model.BudgetNoticeThresholdLimit) {
+					bestByPair[pairKey] = n
+				}
+			}
+			userCache := map[string]model.User{}
+			budgetAlerts = make([]model.LLMBudgetNotice, 0, len(order))
+			for _, pk := range order {
+				n := bestByPair[pk]
+				if lbl, ok := modelLabelByID[n.LLMModelID]; ok {
+					n.ModelLabel = lbl
+				} else {
+					n.ModelLabel = "deleted model"
+				}
+				gu, cached := userCache[n.GranteeUserID]
+				if !cached {
+					if fetched, uerr := s.deps.Store.GetUser(r.Context(), n.GranteeUserID); uerr == nil {
+						gu = fetched
+					}
+					userCache[n.GranteeUserID] = gu
+				}
+				n.GranteeUsername = gu.Username
+				n.GranteeDisplayName = gu.DisplayName
+				if n.BudgetPeriod == model.BudgetPeriodDay {
+					n.ResetAt = dayReset
+				} else if n.BudgetPeriod == model.BudgetPeriodMonth {
+					n.ResetAt = monthReset
+				}
+				budgetAlerts = append(budgetAlerts, n)
 			}
 		}
 	}
@@ -470,6 +570,8 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		AllowPrivateEndpoints:     !u.Disabled && (u.IsAdmin() || u.AllowPrivateLLMEndpoints),
 		CanShareModels:            !u.Disabled && u.IsAdmin(),
 		ModelGrantCounts:          grantCounts,
+		BudgetAlertCount:          len(budgetAlerts),
+		BudgetAlerts:              budgetAlerts,
 		Endpoints:                 endpoints,
 		Models:                    models,
 		GrantedModels:             granted,
@@ -767,6 +869,7 @@ func (s *Server) handleSetAccountLLMDefault(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	s.publishAccountLLMUpdated(u.ID)
+	s.resumeBudgetPausedForUser(r.Context(), u.ID)
 	sum := s.accountLLMSummary(r.Context(), u.ID)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
 		"default_llm_model_id":          sum.DefaultID,
@@ -1665,6 +1768,14 @@ func (s *Server) handleListLLMModelGrants(w http.ResponseWriter, r *http.Request
 			Role:        cand.Role,
 		})
 	}
+	now := time.Now().UTC()
+	for i := range grants {
+		if grants[i].TokenLimit > 0 {
+			grants[i].PeriodUsedTokens, grants[i].PeriodResetAt = s.enrichGrantBudgetSpend(
+				r.Context(), grants[i].GranteeUserID, grants[i].LLMModelID, grants[i].TokenLimit, grants[i].BudgetPeriod, now,
+			)
+		}
+	}
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
 		"model_id":   m.ID,
 		"model_name": m.DisplayName,
@@ -1683,15 +1794,37 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		UserID          string `json:"user_id"`
-		AllCurrentUsers bool   `json:"all_current_users"`
-		SetDefault      bool   `json:"set_default_if_unset"`
+		UserID          string  `json:"user_id"`
+		AllCurrentUsers bool    `json:"all_current_users"`
+		SetDefault      bool    `json:"set_default_if_unset"`
+		TokenLimit      *int64  `json:"token_limit,omitempty"`
+		BudgetPeriod    *string `json:"budget_period,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	hasBudget := req.TokenLimit != nil || req.BudgetPeriod != nil
+	var normLimit int64
+	var normPeriod string
+	if hasBudget {
+		var rawLimit int64
+		var rawPeriod string
+		if req.TokenLimit != nil {
+			rawLimit = *req.TokenLimit
+		}
+		if req.BudgetPeriod != nil {
+			rawPeriod = *req.BudgetPeriod
+		}
+		var verr error
+		normLimit, normPeriod, verr = model.ValidateGrantBudget(rawLimit, rawPeriod)
+		if verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+	}
 	newlyGranted := []string{}
+	budgetTargets := []string{}
 	defaultTargets := []string{}
 	if req.AllCurrentUsers {
 		ids, err := s.deps.Store.GrantLLMModelToAllActiveUsers(r.Context(), u.ID, m.ID)
@@ -1700,6 +1833,7 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		newlyGranted = append(newlyGranted, ids...)
+		budgetTargets = append(budgetTargets, ids...)
 		if req.SetDefault {
 			if users, uerr := s.deps.Store.ListUsers(r.Context()); uerr == nil {
 				defaultTargets = make([]string, 0, len(users))
@@ -1750,13 +1884,24 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		if !alreadyGranted {
 			newlyGranted = append(newlyGranted, target.ID)
 		}
+		budgetTargets = []string{target.ID}
 		if req.SetDefault {
 			defaultTargets = []string{target.ID}
 		}
 	}
-	notifyIDs := make([]string, 0, 1+len(newlyGranted)+len(defaultTargets))
+	if hasBudget {
+		for _, uid := range budgetTargets {
+			if _, err := s.deps.Store.UpdateLLMGrantBudget(r.Context(), u.ID, m.ID, uid, normLimit, normPeriod); err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+			s.resumeBudgetPausedForGrant(r.Context(), uid, m.ID)
+		}
+	}
+	notifyIDs := make([]string, 0, 1+len(newlyGranted)+len(budgetTargets)+len(defaultTargets))
 	notifyIDs = append(notifyIDs, u.ID)
 	notifyIDs = append(notifyIDs, newlyGranted...)
+	notifyIDs = append(notifyIDs, budgetTargets...)
 	defaultsSet := 0
 	if req.SetDefault {
 		for _, uid := range defaultTargets {
@@ -1774,10 +1919,71 @@ func (s *Server) handleCreateLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, err)
 		return
 	}
+	now := time.Now().UTC()
+	for i := range grants {
+		if grants[i].TokenLimit > 0 {
+			grants[i].PeriodUsedTokens, grants[i].PeriodResetAt = s.enrichGrantBudgetSpend(
+				r.Context(), grants[i].GranteeUserID, grants[i].LLMModelID, grants[i].TokenLimit, grants[i].BudgetPeriod, now,
+			)
+		}
+	}
 	writeAccountLLMJSON(w, http.StatusCreated, map[string]any{
 		"granted_count": len(newlyGranted),
 		"defaults_set":  defaultsSet,
 		"grants":        grants,
+	})
+}
+
+func (s *Server) handleUpdateLLMModelGrantBudget(w http.ResponseWriter, r *http.Request) {
+	u, m, _, ok := s.requireAdminModelOwner(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	granteeID := strings.TrimSpace(r.PathValue("userID"))
+	if granteeID == "" {
+		writeError(w, http.StatusBadRequest, "user id is required")
+		return
+	}
+	var req struct {
+		TokenLimit   int64  `json:"token_limit"`
+		BudgetPeriod string `json:"budget_period"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	normLimit, normPeriod, verr := model.ValidateGrantBudget(req.TokenLimit, req.BudgetPeriod)
+	if verr != nil {
+		writeError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
+	updated, err := s.deps.Store.UpdateLLMGrantBudget(r.Context(), u.ID, m.ID, granteeID, normLimit, normPeriod)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "grant not found")
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	s.resumeBudgetPausedForGrant(r.Context(), granteeID, m.ID)
+	s.publishAccountLLMUpdated(u.ID, granteeID)
+	grants, err := s.deps.Store.ListLLMGrantsForModel(r.Context(), u.ID, m.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	now := time.Now().UTC()
+	for i := range grants {
+		if grants[i].TokenLimit > 0 {
+			grants[i].PeriodUsedTokens, grants[i].PeriodResetAt = s.enrichGrantBudgetSpend(
+				r.Context(), grants[i].GranteeUserID, grants[i].LLMModelID, grants[i].TokenLimit, grants[i].BudgetPeriod, now,
+			)
+		}
+	}
+	writeAccountLLMJSON(w, http.StatusOK, map[string]any{
+		"grant":  updated,
+		"grants": grants,
 	})
 }
 
@@ -1799,6 +2005,7 @@ func (s *Server) handleDeleteLLMModelGrant(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, err)
 		return
 	}
+	s.resumeBudgetPausedForGrant(r.Context(), granteeID, m.ID)
 	s.publishAccountLLMUpdated(u.ID, granteeID)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1845,6 +2052,7 @@ func (s *Server) handleAdminRevokeUserLLMGrant(w http.ResponseWriter, r *http.Re
 		s.writeStoreError(w, err)
 		return
 	}
+	s.resumeBudgetPausedForUser(r.Context(), granteeID)
 	s.publishAccountLLMUpdated(targetID, granteeID)
 	writeAccountLLMJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
@@ -77,10 +78,10 @@ Commands:
   add-model      Add a model under an endpoint (optionally --set-default)
   set-default    Set a user's default LLM model
   test           Run completion + tool-calling (+ optional --vision) probe on a saved model
-  grant          Share an admin-owned model with a user or --all-users
+  grant          Share an admin-owned model with a user or --all-users (optional --budget)
   revoke         Revoke a user's grant on an admin-owned model
-  grants         List active grants on an admin's shared model(s)
-  usage          Show a user's token usage by model, bot, purpose, and day`)
+  grants         List active grants and budgets on an admin's shared model(s)
+  usage          Show token usage (own usage, or --shared for grantee usage on your models)`)
 }
 
 func openLLMCLIStoreAndSealer(cfg config.Config) (*store.SQLiteStore, *secrets.Sealer, error) {
@@ -746,14 +747,35 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 	toRef := fs.String("to", "", "Target grantee username or user ID")
 	allUsers := fs.Bool("all-users", false, "Grant to all active non-owner users")
 	setDefault := fs.Bool("set-default", false, "Set as grantee's Account Default if they currently have no usable default")
+	budgetSpec := fs.String("budget", "", "Optional token budget per UTC period (e.g. 500k/day, 2m/month, or unlimited)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	fs.SetOutput(errOut)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*modelRef) == "" || (!*allUsers && strings.TrimSpace(*toRef) == "") || (*allUsers && strings.TrimSpace(*toRef) != "") {
-		fmt.Fprintln(errOut, "usage: ratchet llm grant --model REF [--user ADMIN] (--to USER | --all-users) [--set-default] [--json]")
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "ratchet llm grant: unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
 		return 2
+	}
+	if strings.TrimSpace(*modelRef) == "" || (!*allUsers && strings.TrimSpace(*toRef) == "") || (*allUsers && strings.TrimSpace(*toRef) != "") {
+		fmt.Fprintln(errOut, "usage: ratchet llm grant --model REF [--user ADMIN] (--to USER | --all-users) [--budget SPEC] [--set-default] [--json]")
+		return 2
+	}
+	budgetProvided := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "budget" {
+			budgetProvided = true
+		}
+	})
+	var budgetLimit int64
+	var budgetPeriod string
+	if budgetProvided {
+		var perr error
+		budgetLimit, budgetPeriod, perr = model.ParseBudgetSpec(*budgetSpec)
+		if perr != nil {
+			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", perr)
+			return 2
+		}
 	}
 	cfg := config.FromEnv()
 	st, _, err := openLLMCLIStoreAndSealer(cfg)
@@ -784,6 +806,7 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 	}
 
 	var newlyGranted []string
+	var budgetTargets []string
 	var defaultTargets []string
 	if *allUsers {
 		newlyGranted, err = st.GrantLLMModelToAllActiveUsers(ctx, owner.ID, m.ID)
@@ -791,13 +814,13 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "ratchet llm grant: %v\n", err)
 			return 1
 		}
-		if *setDefault {
-			if users, uerr := st.ListUsers(ctx); uerr == nil {
-				defaultTargets = make([]string, 0, len(users))
-				for _, cand := range users {
-					if cand.ID == owner.ID || cand.Disabled {
-						continue
-					}
+		if users, uerr := st.ListUsers(ctx); uerr == nil {
+			for _, cand := range users {
+				if cand.ID == owner.ID || cand.Disabled {
+					continue
+				}
+				budgetTargets = append(budgetTargets, cand.ID)
+				if *setDefault {
 					defaultTargets = append(defaultTargets, cand.ID)
 				}
 			}
@@ -832,8 +855,17 @@ func runLLMGrant(args []string, out, errOut io.Writer) int {
 		if !alreadyGranted {
 			newlyGranted = []string{target.ID}
 		}
+		budgetTargets = []string{target.ID}
 		if *setDefault {
 			defaultTargets = []string{target.ID}
+		}
+	}
+	if budgetProvided {
+		for _, uid := range budgetTargets {
+			if _, err := st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, uid, budgetLimit, budgetPeriod); err != nil {
+				fmt.Fprintf(errOut, "ratchet llm grant: update budget: %v\n", err)
+				return 1
+			}
 		}
 	}
 	defaultsSet := 0
@@ -965,11 +997,22 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 		Grants      []model.LLMModelGrantInfo `json:"grants"`
 	}
 	entries := make([]modelGrantsEntry, 0, len(models))
+	now := time.Now().UTC()
 	for _, m := range models {
 		g, gerr := st.ListLLMGrantsForModel(ctx, owner.ID, m.ID)
 		if gerr != nil {
 			fmt.Fprintf(errOut, "ratchet llm grants: %v\n", gerr)
 			return 1
+		}
+		for i := range g {
+			if g[i].TokenLimit > 0 {
+				if _, fromDay, toDay, resetAt, ok := model.BudgetPeriodWindow(g[i].BudgetPeriod, now); ok {
+					g[i].PeriodResetAt = resetAt
+					if used, uerr := st.QueryGrantPeriodSpend(ctx, g[i].GranteeUserID, g[i].LLMModelID, fromDay, toDay); uerr == nil {
+						g[i].PeriodUsedTokens = used
+					}
+				}
+			}
 		}
 		epEnabled := true
 		if ep, eerr := st.GetLLMEndpointForOwner(ctx, owner.ID, m.EndpointID); eerr != nil || !ep.Enabled {
@@ -1015,7 +1058,11 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 			} else if e.Dormant {
 				status = "dormant"
 			}
-			fmt.Fprintf(out, "  - @%s (%s, bots=%d)\n", g.GranteeUsername, status, g.BotCount)
+			budgetInfo := "budget=unlimited"
+			if g.TokenLimit > 0 {
+				budgetInfo = fmt.Sprintf("budget=%d/%s used=%d", g.TokenLimit, g.BudgetPeriod, g.PeriodUsedTokens)
+			}
+			fmt.Fprintf(out, "  - @%s (%s, bots=%d, %s)\n", g.GranteeUsername, status, g.BotCount, budgetInfo)
 		}
 	}
 	if total == 0 && strings.TrimSpace(*modelRef) == "" {

@@ -2731,6 +2731,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if updated.LLMModelID != existing.LLMModelID || updated.TaskLLMModelID != existing.TaskLLMModelID || (existing.Archived && !updated.Archived) {
+		s.resumeBudgetPausedForBot(r.Context(), updated.ID)
+	}
+
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
@@ -3593,12 +3597,70 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var budgetPause *model.BotBudgetPause
+	if bp, berr := s.deps.Store.GetBotBudgetPause(r.Context(), botID); berr == nil && bp != nil {
+		budgetPause = s.resolveBudgetPauseForViewer(r.Context(), s.deps.UserFromContext(r.Context()), bp)
+	}
+
 	writeJSON(w, http.StatusOK, model.ThreadResponse{
 		Messages:         msgs,
 		Checkpoints:      cps,
 		PausedEvents:     paused,
 		PendingApprovals: s.pendingApprovalPromptsForBot(r.Context(), botID),
+		BudgetPause:      budgetPause,
 		Live:             live,
+	})
+}
+
+func (s *Server) resolveBudgetPauseForViewer(ctx context.Context, viewerUserID string, bp *model.BotBudgetPause) *model.BotBudgetPause {
+	if bp == nil {
+		return nil
+	}
+	out := *bp
+	out.ModelLabel = "shared model"
+	viewer := strings.TrimSpace(viewerUserID)
+	if viewer != "" && strings.TrimSpace(out.LLMModelID) != "" {
+		if acc, err := s.deps.Store.GetAccessibleLLMModel(ctx, viewer, out.LLMModelID); err == nil && acc != nil {
+			if !acc.Granted || (acc.Model.Enabled && acc.Endpoint.Enabled) {
+				if lbl := strings.TrimSpace(acc.Model.DisplayName); lbl != "" {
+					out.ModelLabel = lbl
+				} else if acc.Model.ModelID != "" {
+					out.ModelLabel = acc.Model.ModelID
+				}
+			} else if viewer == out.SpenderID {
+				out.ModelLabel = "unavailable model"
+			}
+		} else if viewer == out.SpenderID {
+			if _, merr := s.deps.Store.GetLLMModel(ctx, out.LLMModelID); merr == nil {
+				out.ModelLabel = "unavailable model"
+			} else {
+				out.ModelLabel = "deleted model"
+			}
+		}
+	}
+	return &out
+}
+
+func (s *Server) writeGrantBudgetExceededError(w http.ResponseWriter, r *http.Request, botID string, err error) {
+	viewer := s.deps.UserFromContext(r.Context())
+	var resolved *model.BotBudgetPause
+	if bp, berr := s.deps.Store.GetBotBudgetPause(r.Context(), botID); berr == nil && bp != nil {
+		resolved = s.resolveBudgetPauseForViewer(r.Context(), viewer, bp)
+	}
+	msg := "This bot is paused because its shared model token budget is exhausted."
+	if resolved != nil && !resolved.ResetAt.IsZero() {
+		msg = fmt.Sprintf("This bot is paused because %s reached its %s token budget (resets %s UTC).",
+			resolved.ModelLabel, resolved.BudgetPeriod, resolved.ResetAt.UTC().Format("2006-01-02 15:04"))
+	} else {
+		var gbe *model.GrantBudgetExceededError
+		if errors.As(err, &gbe) && !gbe.ResetAt.IsZero() {
+			msg = fmt.Sprintf("Shared model token budget exhausted (resets %s UTC).", gbe.ResetAt.UTC().Format("2006-01-02 15:04"))
+		}
+	}
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{
+		"error":        msg,
+		"code":         "grant_budget_exceeded",
+		"budget_pause": resolved,
 	})
 }
 
@@ -3636,6 +3698,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	msg, err := s.deps.Actor.SendUserMessage(r.Context(), botID, s.deps.UserFromContext(r.Context()), req.Content)
 	if err != nil {
+		if errors.Is(err, model.ErrGrantBudgetExceeded) {
+			s.writeGrantBudgetExceededError(w, r, botID, err)
+			return
+		}
 		s.writeStoreError(w, err)
 		return
 	}
@@ -3705,6 +3771,8 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		low := strings.ToLower(err.Error())
 		switch {
+		case errors.Is(err, model.ErrGrantBudgetExceeded):
+			s.writeGrantBudgetExceededError(w, r, r.PathValue("botID"), err)
 		case errors.Is(err, model.ErrPodLocked):
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		case errors.Is(err, model.ErrBotArchived):
@@ -4820,6 +4888,8 @@ func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("ratchet [ERROR] compact (%s/%s): %v", pod.Slug, bot.Name, err)
 		switch {
+		case errors.Is(err, model.ErrGrantBudgetExceeded):
+			s.writeGrantBudgetExceededError(w, r, r.PathValue("botID"), err)
 		case errors.Is(err, model.ErrPodLocked):
 			s.writeStoreError(w, err)
 		case errors.Is(err, model.ErrNoLLMConfigured):

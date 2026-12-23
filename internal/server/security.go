@@ -1114,6 +1114,9 @@ func (s *Server) onPodUnlocked(ctx context.Context, podID string) {
 	if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 		aprActor.SweepPodExpiredApprovals(bg, podID)
 	}
+	if bpa, ok := s.deps.Actor.(budgetPauseActor); ok {
+		bpa.ResumeBudgetPausedForPod(bg, podID)
+	}
 	if waker, ok := s.deps.Actor.(interface {
 		WakePendingForPod(context.Context, string)
 	}); ok {

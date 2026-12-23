@@ -293,6 +293,49 @@ func main() {
 	})
 	defer pushNotifier.Close()
 
+	llmRouter.SetBudgetNoticeHandler(func(n model.LLMBudgetNotice) {
+		if hub != nil {
+			hub.Publish(model.SSEEvent{
+				Type:    "llm_budget_notice",
+				UserID:  n.OwnerUserID,
+				Payload: n,
+			})
+			hub.Publish(model.SSEEvent{
+				Type:    "account_llm_updated",
+				UserID:  n.OwnerUserID,
+				Payload: map[string]any{"user_id": n.OwnerUserID},
+			})
+		}
+		if pushNotifier != nil {
+			who := strings.TrimSpace(n.GranteeUsername)
+			if who != "" {
+				who = "@" + who
+			} else if dn := strings.TrimSpace(n.GranteeDisplayName); dn != "" {
+				who = dn
+			} else {
+				who = "A grantee"
+			}
+			mdl := strings.TrimSpace(n.ModelLabel)
+			if mdl == "" {
+				mdl = "a shared model"
+			}
+			title := fmt.Sprintf("Shared model budget at 80%% (%s)", mdl)
+			body := fmt.Sprintf("%s has used %d / %d tokens this %s on %s.",
+				who, n.TokensUsed, n.TokenLimit, n.BudgetPeriod, mdl)
+			if n.Threshold == model.BudgetNoticeThresholdLimit {
+				title = fmt.Sprintf("Shared model budget reached (%s)", mdl)
+				body = fmt.Sprintf("%s reached the %d token %s limit on %s (resets %s UTC).",
+					who, n.TokenLimit, n.BudgetPeriod, mdl, n.ResetAt.UTC().Format("2006-01-02 15:04"))
+			}
+			pushNotifier.NotifyUserEvent(context.Background(), n.OwnerUserID, model.PushPayload{
+				Kind:     "alert",
+				Title:    title,
+				Body:     body,
+				DeepLink: "/#/account/llm",
+			})
+		}
+	})
+
 	engine := actor.NewEngine(actor.Deps{
 		Cfg:       cfg,
 		Store:     st,

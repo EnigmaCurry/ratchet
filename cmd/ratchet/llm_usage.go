@@ -6,12 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 func runLLMUsage(args []string, out, errOut io.Writer) int {
@@ -21,6 +23,8 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 	fromFlag := fs.String("from", "", "Inclusive UTC start date (YYYY-MM-DD)")
 	toFlag := fs.String("to", "", "Inclusive UTC end date (YYYY-MM-DD)")
 	modelFlag := fs.String("model", "", "Optional model row ID, model_id, or display name filter")
+	sharedFlag := fs.Bool("shared", false, "Show usage by grantees of models owned by this user (owner view; never shows bot names)")
+	granteeFlag := fs.String("grantee", "", "Optional grantee username or user ID filter (with --shared)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	fs.SetOutput(errOut)
 	if err := fs.Parse(args); err != nil {
@@ -31,7 +35,8 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 
-	normRange, fromDay, toDay, valid := model.ResolveUsageDateRange(*rangeFlag, *fromFlag, *toFlag, time.Now().UTC())
+	now := time.Now().UTC()
+	normRange, fromDay, toDay, valid := model.ResolveUsageDateRange(*rangeFlag, *fromFlag, *toFlag, now)
 	if !valid {
 		fmt.Fprintln(errOut, "ratchet llm usage: invalid --range or --from/--to (use today|7d|30d|month|all or YYYY-MM-DD)")
 		return 2
@@ -50,6 +55,10 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(errOut, "ratchet llm usage: %v\n", err)
 		return 1
+	}
+
+	if *sharedFlag {
+		return runLLMSharedUsage(ctx, st, u, normRange, fromDay, toDay, *modelFlag, *granteeFlag, *asJSON, now, out, errOut)
 	}
 
 	modelFilter := strings.TrimSpace(*modelFlag)
@@ -104,6 +113,16 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 						view.SharedBy = "@" + acc.GrantorUsername
 					} else if acc.GrantorDisplayName != "" {
 						view.SharedBy = acc.GrantorDisplayName
+					}
+					if acc.TokenLimit > 0 {
+						view.TokenLimit = acc.TokenLimit
+						view.BudgetPeriod = acc.BudgetPeriod
+						if _, bFrom, bTo, bReset, ok := model.BudgetPeriodWindow(acc.BudgetPeriod, now); ok {
+							view.PeriodResetAt = bReset
+							if used, uerr := st.QueryGrantPeriodSpend(ctx, u.ID, acc.Model.ID, bFrom, bTo); uerr == nil {
+								view.PeriodUsedTokens = used
+							}
+						}
 					}
 				}
 			}
@@ -210,17 +229,22 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 	if len(resp.ByModel) > 0 {
 		fmt.Fprintln(out, "\nBy Model:")
 		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "  MODEL\tCALLS\tPROMPT\tCOMPLETION\tCACHED\tTOTAL\tDURATION")
+		fmt.Fprintln(tw, "  MODEL\tCALLS\tPROMPT\tCOMPLETION\tCACHED\tTOTAL\tBUDGET\tDURATION")
 		for _, m := range resp.ByModel {
 			lbl := m.ModelLabel
 			if m.Shared && m.SharedBy != "" {
 				lbl += " (" + m.SharedBy + ")"
 			}
-			fmt.Fprintf(tw, "  %s\t%d%s\t%d\t%d\t%s\t%s\t%s\n",
+			budgetCol := "-"
+			if m.TokenLimit > 0 {
+				budgetCol = fmt.Sprintf("%d/%d (%s)", m.PeriodUsedTokens, m.TokenLimit, m.BudgetPeriod)
+			}
+			fmt.Fprintf(tw, "  %s\t%d%s\t%d\t%d\t%s\t%s\t%s\t%s\n",
 				lbl, m.Calls, formatCLIEstSuffix(m.EstimatedCalls),
 				m.PromptTokens, m.CompletionTokens,
 				formatCLICached(m.CachedPromptTokens),
 				formatCLITokens(m.TotalTokens, m.EstimatedCalls > 0),
+				budgetCol,
 				formatCLIDuration(m.DurationMS),
 			)
 		}
@@ -307,4 +331,226 @@ func formatCLIDuration(ms int64) string {
 		return fmt.Sprintf("%dms", ms)
 	}
 	return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+}
+
+func runLLMSharedUsage(
+	ctx context.Context,
+	st *store.SQLiteStore,
+	owner model.User,
+	normRange, fromDay, toDay, modelFlag, granteeFlag string,
+	asJSON bool,
+	now time.Time,
+	out, errOut io.Writer,
+) int {
+	modelFilter := strings.TrimSpace(modelFlag)
+	if modelFilter != "" {
+		if m, _, merr := resolveOwnedModelByRef(ctx, st, owner.ID, modelFilter); merr == nil {
+			modelFilter = m.ID
+		}
+	}
+	granteeFilter := strings.TrimSpace(granteeFlag)
+	if granteeFilter != "" {
+		if gu, uerr := resolveCLIExistingUser(ctx, st, granteeFilter); uerr == nil {
+			granteeFilter = gu.ID
+		}
+	}
+
+	raw, err := st.QueryOwnerSharedLLMUsage(ctx, model.OwnerSharedLLMUsageQuery{
+		OwnerUserID:   owner.ID,
+		FromDay:       fromDay,
+		ToDay:         toDay,
+		LLMModelID:    modelFilter,
+		GranteeUserID: granteeFilter,
+	})
+	if err != nil {
+		fmt.Fprintf(errOut, "ratchet llm usage --shared: %v\n", err)
+		return 1
+	}
+
+	activeGrants := map[string]map[string]model.AdminGrantorGrantInfo{}
+	if gList, gerr := st.ListLLMGrantsByGrantor(ctx, owner.ID); gerr == nil {
+		for _, g := range gList {
+			if activeGrants[g.LLMModelID] == nil {
+				activeGrants[g.LLMModelID] = map[string]model.AdminGrantorGrantInfo{}
+			}
+			activeGrants[g.LLMModelID][g.GranteeUserID] = g
+		}
+	}
+
+	type granteeBucket struct {
+		totals    model.LLMUsageTotals
+		byPurpose []model.LLMUsagePurposeRow
+	}
+	type modelBucket struct {
+		totals   model.LLMUsageTotals
+		grantees map[string]*granteeBucket
+	}
+	byModelMap := map[string]*modelBucket{}
+	addTotals := func(dst *model.LLMUsageTotals, src model.LLMUsageTotals) {
+		dst.Calls += src.Calls
+		dst.EstimatedCalls += src.EstimatedCalls
+		dst.PromptTokens += src.PromptTokens
+		dst.CompletionTokens += src.CompletionTokens
+		dst.TotalTokens += src.TotalTokens
+		dst.DurationMS += src.DurationMS
+		if src.CachedPromptTokens != nil && src.CachedReportedCalls > 0 {
+			prev := int64(0)
+			if dst.CachedPromptTokens != nil {
+				prev = *dst.CachedPromptTokens
+			}
+			v := prev + *src.CachedPromptTokens
+			dst.CachedPromptTokens = &v
+			dst.CachedReportedCalls += src.CachedReportedCalls
+		}
+	}
+	for _, row := range raw.Rows {
+		mb := byModelMap[row.LLMModelID]
+		if mb == nil {
+			mb = &modelBucket{grantees: map[string]*granteeBucket{}}
+			byModelMap[row.LLMModelID] = mb
+		}
+		addTotals(&mb.totals, row.LLMUsageTotals)
+		gb := mb.grantees[row.GranteeUserID]
+		if gb == nil {
+			gb = &granteeBucket{}
+			mb.grantees[row.GranteeUserID] = gb
+		}
+		addTotals(&gb.totals, row.LLMUsageTotals)
+		gb.byPurpose = append(gb.byPurpose, model.LLMUsagePurposeRow{
+			Purpose:        row.Purpose,
+			LLMUsageTotals: row.LLMUsageTotals,
+		})
+	}
+
+	byModel := make([]model.OwnerSharedLLMModelView, 0, len(byModelMap))
+	for mid, mb := range byModelMap {
+		mv := model.OwnerSharedLLMModelView{
+			LLMModelID: mid,
+			ModelLabel: "deleted model",
+			Deleted:    true,
+			Totals:     mb.totals,
+			Grantees:   make([]model.OwnerSharedLLMGranteeView, 0, len(mb.grantees)),
+		}
+		if m, merr := st.GetLLMModelForOwner(ctx, owner.ID, mid); merr == nil {
+			mv.Deleted = false
+			mv.ModelWireID = m.ModelID
+			if lbl := strings.TrimSpace(m.DisplayName); lbl != "" {
+				mv.ModelLabel = lbl
+			} else {
+				mv.ModelLabel = m.ModelID
+			}
+		}
+		for gid, gb := range mb.grantees {
+			sort.Slice(gb.byPurpose, func(i, j int) bool {
+				if gb.byPurpose[i].TotalTokens != gb.byPurpose[j].TotalTokens {
+					return gb.byPurpose[i].TotalTokens > gb.byPurpose[j].TotalTokens
+				}
+				return gb.byPurpose[i].Purpose < gb.byPurpose[j].Purpose
+			})
+			gv := model.OwnerSharedLLMGranteeView{
+				GranteeUserID:   gid,
+				GranteeUsername: "deleted user",
+				GranteeDeleted:  true,
+				Totals:          gb.totals,
+				ByPurpose:       gb.byPurpose,
+			}
+			if gu, uerr := st.GetUser(ctx, gid); uerr == nil {
+				gv.GranteeDeleted = false
+				gv.GranteeUsername = gu.Username
+				gv.GranteeDisplayName = gu.DisplayName
+			}
+			if gm, ok := activeGrants[mid]; ok {
+				if ginfo, gok := gm[gid]; gok {
+					gv.GrantActive = true
+					gv.TokenLimit = ginfo.TokenLimit
+					gv.BudgetPeriod = ginfo.BudgetPeriod
+					if ginfo.TokenLimit > 0 {
+						if _, bFrom, bTo, bReset, ok := model.BudgetPeriodWindow(ginfo.BudgetPeriod, now); ok {
+							gv.PeriodResetAt = bReset
+							if used, uerr := st.QueryGrantPeriodSpend(ctx, gid, mid, bFrom, bTo); uerr == nil {
+								gv.PeriodUsedTokens = used
+							}
+						}
+					}
+				}
+			}
+			mv.Grantees = append(mv.Grantees, gv)
+		}
+		sort.Slice(mv.Grantees, func(i, j int) bool {
+			if mv.Grantees[i].Totals.TotalTokens != mv.Grantees[j].Totals.TotalTokens {
+				return mv.Grantees[i].Totals.TotalTokens > mv.Grantees[j].Totals.TotalTokens
+			}
+			return mv.Grantees[i].GranteeUsername < mv.Grantees[j].GranteeUsername
+		})
+		byModel = append(byModel, mv)
+	}
+	sort.Slice(byModel, func(i, j int) bool {
+		if byModel[i].Totals.TotalTokens != byModel[j].Totals.TotalTokens {
+			return byModel[i].Totals.TotalTokens > byModel[j].Totals.TotalTokens
+		}
+		return byModel[i].LLMModelID < byModel[j].LLMModelID
+	})
+
+	resp := model.AccountSharedLLMUsageResponse{
+		Range:     normRange,
+		From:      fromDay,
+		To:        toDay,
+		Totals:    raw.Totals,
+		ByModel:   byModel,
+		ByPurpose: raw.ByPurpose,
+		ByDay:     raw.ByDay,
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(resp)
+		return 0
+	}
+
+	rangeDesc := normRange
+	if fromDay != "" && toDay != "" {
+		rangeDesc = fmt.Sprintf("%s (%s .. %s UTC)", normRange, fromDay, toDay)
+	} else if fromDay != "" {
+		rangeDesc = fmt.Sprintf("%s (from %s UTC)", normRange, fromDay)
+	} else if toDay != "" {
+		rangeDesc = fmt.Sprintf("%s (through %s UTC)", normRange, toDay)
+	}
+	fmt.Fprintf(out, "Shared model usage for owner %s (%s) — %s\n", owner.Username, owner.ID, rangeDesc)
+	fmt.Fprintf(out, "Total: %s tokens across %d call(s)%s, duration %s\n",
+		formatCLITokens(resp.Totals.TotalTokens, resp.Totals.EstimatedCalls > 0),
+		resp.Totals.Calls,
+		formatCLIEstSuffix(resp.Totals.EstimatedCalls),
+		formatCLIDuration(resp.Totals.DurationMS),
+	)
+	for _, m := range resp.ByModel {
+		fmt.Fprintf(out, "\nModel: %s (%s) — %s tokens (%d calls)\n",
+			m.ModelLabel, m.LLMModelID, formatCLITokens(m.Totals.TotalTokens, m.Totals.EstimatedCalls > 0), m.Totals.Calls)
+		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "  GRANTEE\tSTATUS\tBUDGET\tCALLS\tTOTAL\tBY PURPOSE")
+		for _, g := range m.Grantees {
+			status := "revoked"
+			if g.GrantActive {
+				status = "active"
+			}
+			budgetStr := "unlimited"
+			if g.TokenLimit > 0 {
+				budgetStr = fmt.Sprintf("%d/%d (%s)", g.PeriodUsedTokens, g.TokenLimit, g.BudgetPeriod)
+			}
+			pParts := make([]string, 0, len(g.ByPurpose))
+			for _, p := range g.ByPurpose {
+				pParts = append(pParts, fmt.Sprintf("%s=%d", p.Purpose, p.TotalTokens))
+			}
+			name := g.GranteeUsername
+			if !g.GranteeDeleted {
+				name = "@" + name
+			}
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%d%s\t%s\t%s\n",
+				name, status, budgetStr, g.Totals.Calls, formatCLIEstSuffix(g.Totals.EstimatedCalls),
+				formatCLITokens(g.Totals.TotalTokens, g.Totals.EstimatedCalls > 0),
+				strings.Join(pParts, ", "),
+			)
+		}
+		_ = tw.Flush()
+	}
+	return 0
 }
