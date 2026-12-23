@@ -495,7 +495,7 @@ func (sv *serviceSupervisor) mayAutostartLocked(ctx context.Context, p *podServi
 	}
 	if v.Held != "" {
 		for _, s := range p.cfg.Services {
-			if st := p.svcs[s.Name]; s.Autostart && st != nil && !st.live() {
+			if st := p.svcs[s.Name]; p.autostarts(s) && st != nil && !st.live() {
 				st.held, st.msg = true, svcHeldMsg(v.Held)
 			}
 		}
@@ -693,10 +693,11 @@ func (sv *serviceSupervisor) startApproved(ctx context.Context, pod model.Pod, c
 	for _, s := range cfg.Services {
 		// Those the held start left stopped; applyConfigLocked started only
 		// new and changed ones.
-		if st := p.svcs[s.Name]; s.Autostart && st != nil && st.state == podsvc.StateStopped {
+		if st := p.svcs[s.Name]; p.autostarts(s) && st != nil && st.state == podsvc.StateStopped {
 			errs = append(errs, sv.startLocked(ctx, p, s.Name, true))
 		}
 	}
+	p.importBoot = false
 	ev := sv.eventLocked(p)
 	p.mu.Unlock()
 	sv.send(ev)

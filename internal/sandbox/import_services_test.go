@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -18,9 +19,13 @@ type importServices struct {
 	volume, archived string
 	extracting       func()
 	lateTick         bool // no round of the loop falls before the file is out
+	failRead         bool // the services file cannot be read
 }
 
 func (h *importServices) readConfig(context.Context, string) ([]byte, bool, error) {
+	if h.failRead {
+		return nil, false, errors.New("exec hiccup")
+	}
 	return []byte(h.volume), h.volume != "", nil
 }
 
@@ -177,5 +182,118 @@ func TestNoServiceWithoutThePackages(t *testing.T) {
 		if n := h.launchCount("web"); n != 1 {
 			t.Errorf("%s: %d launches at the next start", body, n)
 		}
+	}
+}
+
+// TestImportLeavesServicesThatRan: in a container that goes on, an import starts
+// the services that never ran in it, and not one stopped by hand or that ended,
+// also when Ratchet was restarted since, the first try to read the file fails, or
+// the file waits for approval. In a new container all of them start.
+func TestImportLeavesServicesThatRan(t *testing.T) {
+	const web, other = "[[service]]\nname = \"web\"\ncommand = \"x\"\n", "[[service]]\nname = \"new\"\ncommand = \"x\"\n"
+	for _, c := range []struct {
+		what                          string
+		ended, restarted, retry, held bool
+		replaced, noFile              bool
+		web, new                      int // launches after the import
+	}{
+		{what: "stopped by hand", new: 1},
+		{what: "no services.toml in the archive", noFile: true},
+		{what: "ended", ended: true, new: 1},
+		{what: "Ratchet restarted", restarted: true, new: 1},
+		{what: "second try", retry: true, new: 1},
+		{what: "mode all", held: true, new: 1},
+		{what: "new container", replaced: true, web: 1, new: 1},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			ctx := context.Background()
+			h := newImportServices(t)
+			h.volume, h.archived = web, web+other
+			if c.noFile {
+				h.archived = web
+			}
+			h.start()
+			h.tick()
+			sv := h.m.services()
+			cid := h.m.getPodState(podKey(h.pod)).containerID
+			if c.ended {
+				h.exitSvc(cid, "web", 0)
+			} else {
+				if _, err := h.m.PodServiceAction(ctx, h.pod, "web", "stop"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.tick()
+			if c.restarted {
+				h.fakeSvcRuntime.mu.Lock()
+				code := 143
+				h.ctr(cid).runs["web"].exit = &code // as its wrapper leaves behind
+				h.fakeSvcRuntime.mu.Unlock()
+				sv.forget(h.pod)
+			}
+			if c.replaced {
+				h.after.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+			}
+			h.g.gated = c.held
+			err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(ctx context.Context, _ model.ArchiveManifest) (model.PodReader, error) {
+				if c.replaced {
+					return storedAs(h.after), h.m.ResetPodVM(ctx, h.after)
+				}
+				return storedAs(h.after), nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			sv.now = func() time.Time { return now }
+			h.failRead = c.retry
+			for range 3 {
+				h.tick()
+				h.failRead = false
+				now = now.Add(time.Minute)
+			}
+			if c.held {
+				if n := h.launchCount("new"); n != 0 {
+					t.Fatalf("%d launches before the approval", n)
+				}
+				st, err := h.m.PodServices(ctx, h.after)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, s := range st.Services {
+					if held := strings.Contains(s.Message, "not approved"); held != (s.Name == "new") {
+						t.Errorf("%s: %q", s.Name, s.Message)
+					}
+				}
+				if err := sv.startApproved(ctx, h.after, cid, []byte(h.volume)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if w, n := h.launchCount("web")-1, h.launchCount("new"); w != c.web || n != c.new {
+				t.Errorf("web launched %d times, new %d; want %d, %d", w, n, c.web, c.new)
+			}
+		})
+	}
+}
+
+// TestNoRestoredServiceAfterAFailedBootstrap: they wait for the next start, as
+// after a start whose bootstrap failed.
+func TestNoRestoredServiceAfterAFailedBootstrap(t *testing.T) {
+	h := newImportServices(t)
+	h.lateTick = true
+	h.extracting = func() {
+		h.write("exit 7")
+		h.f.mu.Lock()
+		h.f.bootstrapExit = 7
+		h.f.mu.Unlock()
+	}
+	if err := h.m.ImportWorkspace7z(context.Background(), h.pod, strings.NewReader("archive"), nil); err == nil || !strings.Contains(err.Error(), "exit 7") {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h.tick()
+	}
+	if n := h.launchCount("web"); n != 0 {
+		t.Errorf("launched %d times", n)
 	}
 }

@@ -146,6 +146,18 @@ type approvedDef struct {
 	gen int64
 }
 
+// autostarts reports whether the autostart now due starts s.
+func (p *podServices) autostarts(s podsvc.Service) bool {
+	return s.Autostart && !(p.importBoot && p.ran[s.Name])
+}
+
+func (p *podServices) noteRan(name string) {
+	if p.ran == nil {
+		p.ran = map[string]bool{}
+	}
+	p.ran[name] = true
+}
+
 // podLock is a mutex a request can wait for under its context.
 type podLock chan struct{}
 
@@ -201,6 +213,11 @@ type podServices struct {
 	bootFails int
 	bootNext  time.Time
 	lastSent  string
+	// ran has the services started in container cid. importBoot: the autostart
+	// now due follows an import into a container that has had its own, so it
+	// leaves those alone: one that is not running was stopped by hand or ended.
+	ran        map[string]bool
+	importBoot bool
 
 	// live is the live part last worked out for the Pod (every eventLocked
 	// call, sent or not) and the container it belongs to, read without the
@@ -312,8 +329,8 @@ func (sv *serviceSupervisor) bootHeld(pod model.Pod) bool {
 }
 
 // noteImported queues cid's autostart for the services file an import has just
-// restored, also when the container ran before and has autostarted already:
-// what runs then goes on, what does not is started.
+// restored, also when the container ran before and has autostarted already: then
+// only the services that never ran in it are started.
 func (sv *serviceSupervisor) noteImported(pod model.Pod, cid string) {
 	k := podKey(pod)
 	sv.bootMu.Lock()
@@ -391,6 +408,7 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 		p.pollFails = 0
 		p.bootFails = 0
 		p.bootNext = time.Time{}
+		p.ran, p.importBoot = nil, false
 		if cid == "" && p.pod.Encrypted {
 			// Nothing read from an encrypted workspace is kept once it is
 			// gone (locked, reaped or reset).
@@ -407,7 +425,7 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 			return // the supervision loop runs the boot
 		}
 		if sv.ranBefore(p.pod, cid) {
-			p.bootFails = 0
+			p.bootFails, p.importBoot = 0, true
 			if !p.reconciled {
 				// Ratchet restarted just before the import: find what runs, so as
 				// not to start it twice.
@@ -434,17 +452,19 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 				sv.noteBoot(p.pod, cid)
 			} else {
 				log.Printf("ratchet [WARN] pod %s: autostart services not started, gave up after %d attempts: %v", p.pod.Slug, p.bootFails, err)
+				p.importBoot = false
 			}
 			return
 		}
 		p.bootFails = 0
 		if p.cfgErr == "" && start {
 			for _, s := range p.cfg.Services {
-				if s.Autostart {
+				if p.autostarts(s) {
 					_ = sv.startLocked(ctx, p, s.Name, false)
 				}
 			}
 		}
+		p.importBoot = p.importBoot && !start // held: for startApproved
 		return
 	}
 	if !p.reconciled && sv.pollDue(p) {
@@ -504,7 +524,13 @@ func (sv *serviceSupervisor) reconcileLocked(ctx context.Context, p *podServices
 	now := sv.now()
 	adopted := map[string]bool{}
 	for _, o := range obs {
-		if !podsvc.ValidName(o.name) || !o.alive || adopted[o.name] {
+		if !podsvc.ValidName(o.name) {
+			continue
+		}
+		if o.alive || o.exit != nil {
+			p.noteRan(o.name)
+		}
+		if !o.alive || adopted[o.name] {
 			continue
 		}
 		adopted[o.name] = true
@@ -626,6 +652,7 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	s.stopping = false
 	s.held = false
 	s.msg = ""
+	p.noteRan(name)
 	pid, start, err := sv.rt.launch(ctx, p.cid, p.pod, s.spec, run)
 	if err != nil {
 		now := sv.now()
@@ -1030,6 +1057,7 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 		p.pollFails = 0
 		p.bootFails = 0
 		p.bootNext = time.Time{}
+		p.ran, p.importBoot = nil, false
 	}
 	if cid == "" {
 		return
@@ -1068,6 +1096,7 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 					continue
 				}
 				adopted[o.name] = true
+				p.noteRan(o.name)
 				// Never the definition an entry already has: it can come from
 				// a file read before this one.
 				spec, declared := cfg.Service(o.name)
