@@ -39,7 +39,8 @@ source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 #   --force   go ahead when the engine cannot list this instance's resources,
 #             or (Compose) when the instance id and database cannot be read
 #             from the ratchet-data volume, or the deployed stack came from
-#             another directory or serves another host than .env says
+#             another directory or serves another host than .env says, or the
+#             engine fails to tell
 LEGACY="false"
 FORCE="false"
 if [[ "$ACTION" == "reset" || "$ACTION" == "destroy" ]]; then
@@ -587,12 +588,13 @@ select_pod_resources() {
 }
 
 # compose_label SERVICE KEY — label KEY of the project's SERVICE container, or
-# "" when there is none or it cannot be read.
+# "" when it has none or there is no such container; fails when the engine
+# cannot list or inspect it.
 compose_label() {
     local c
-    c="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}' 2>/dev/null || true)"
+    c="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}')" || return 1
     c="${c%%$'\n'*}"
-    if [[ -n "$c" ]]; then pr_label_of container "$c" "$2" || true; fi
+    [[ -z "$c" ]] || pr_label_of container "$c" "$2"
 }
 
 # rule_serves RULE HOST — true when a HostSNI(...) call in a Traefik rule names
@@ -614,15 +616,16 @@ rule_serves() {
 # check_origin — Compose knows a stack only by its project name, so an .env
 # that leaves RATCHET_PROJECT_NAME at another instance's name (or the default)
 # selects that instance. Add a reason to refuse when the deployed stack came
-# from another directory or serves another host than this .env says. Older
-# engines may lack the directory label: then the host alone decides, and with
-# neither known there is only a warning.
+# from another directory or serves another host than this .env says, or when the
+# engine fails to say. Older engines may lack the directory label: then the host
+# alone decides, and with neither there (say, the stack is uninstalled) it only
+# sets ORIGIN_UNKNOWN, for select_compose to show.
 check_origin() {
-    local dir rule found=()
-    dir="$(compose_label ratchet com.docker.compose.project.working_dir)"
-    rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")"
-    if [[ -z "$dir" && -z "$rule" ]]; then
-        echo "  warning: cannot tell where the ${PROJECT} stack was deployed from or which host it serves (is it uninstalled?); make sure it is this instance's"
+    local dir="" rule="" found=() unread="false"
+    dir="$(compose_label ratchet com.docker.compose.project.working_dir)" || unread="true"
+    rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")" || unread="true"
+    if [[ "$unread" == "false" && -z "$dir" && -z "$rule" ]]; then
+        ORIGIN_UNKNOWN="cannot tell where the ${PROJECT} stack was deployed from or which host it serves (is it uninstalled?); make sure it is this instance's"
         return 0
     fi
     if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
@@ -630,6 +633,9 @@ check_origin() {
     fi
     if [[ -n "$rule" ]] && ! rule_serves "$rule" "$TRAEFIK_HOST"; then
         found+=("it serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
+    fi
+    if [[ "$unread" == "true" ]]; then
+        found+=("the engine failed to list or inspect its containers, so where it came from cannot be told")
     fi
     [[ ${#found[@]} -gt 0 ]] || return 0
     REASONS+=("THE ${PROJECT} STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: $(printf '%s; ' "${found[@]}")if it is another's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project")
@@ -653,6 +659,7 @@ by_hand() {
 select_compose() {
     ENGINE=(docker "${DOCKER_ARGS[@]}")
     REASONS=()
+    ORIGIN_UNKNOWN=""
     WAIVABLE="true"
     PODS_KEPT="false"
     check_origin
@@ -660,6 +667,13 @@ select_compose() {
     pr_select_images "$PR_ID"
     if [[ ${#PR_UNLISTED[@]} -gt 0 && -n "$PR_ID" ]]; then
         REASONS+=("cannot list this instance's ${PR_UNLISTED[*]}: they would be left, and the instance id (${PR_ID}) they are found by deleted")
+    fi
+    if [[ -n "$ORIGIN_UNKNOWN" ]]; then
+        if [[ ${#REASONS[@]} -gt 0 ]]; then
+            REASONS=("$ORIGIN_UNKNOWN" "${REASONS[@]}")
+        else # no reason to refuse by itself
+            echo "  warning: ${ORIGIN_UNKNOWN}"
+        fi
     fi
     if [[ ${#REASONS[@]} -gt 0 ]]; then
         if [[ "$FORCE" == "true" && "$WAIVABLE" == "true" ]]; then

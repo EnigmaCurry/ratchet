@@ -554,13 +554,15 @@ a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
 destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
 and `reset` refuse when that stack was deployed from another directory or serves
 another host than `.env` says; if it is this instance after all (say you moved
-the checkout or changed the host), pass `--force`. If neither can be told, for
-example after `just uninstall`, they only warn.
+the checkout or changed the host), pass `--force`. They refuse as
+well when the engine fails to list or inspect that stack's containers. If there
+is nothing to tell by, for example after `just uninstall`, they only warn, or
+name it among the reasons when they refuse for another one.
 
-On Compose, `--force` waives every reason these two refuse for: a stack that
-could be another instance's, an unreadable `ratchet-data` volume, resources
-that cannot be listed. So a refusal names all the reasons there are, the first
-of these at the top: read them all before passing `--force`, which goes on to
+On Compose, `--force` waives these reasons to refuse: a stack that is or could
+be another instance's, an unreadable or ambiguous `ratchet-data` volume,
+resources that cannot be listed. A refusal names all of them that apply, whose
+stack it is at the top: read them all before passing `--force`, which goes on to
 the confirmation with the same list as warnings. It does not get past
 `RATCHET_INSTANCE_PROTECTION` or a malformed instance id. On Podman it waives
 only resources that cannot be listed.

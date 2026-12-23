@@ -735,6 +735,65 @@ func TestComposeRefusalNamesEveryReason(t *testing.T) {
 	}
 }
 
+// TestComposeUnknownOriginIsNamed (#178): when the engine fails to list or
+// inspect the stack's containers, it could be another instance's: that is the
+// first reason of a refusal, also the only one. A stack that is not installed
+// is no reason by itself, but is named when there is another.
+func TestComposeUnknownOriginIsNamed(t *testing.T) {
+	const failed = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: "
+	const why = "the engine failed to list or inspect its containers"
+	const absent = "cannot tell where the ratchet stack was deployed from"
+	const nets = "cannot list this instance's networks"
+	stack, edge := res{"container", "ratchet-ratchet-1", ""}, res{"container", "ratchet-ratchet-edge-1", ""}
+	for name, tc := range map[string]struct {
+		env   []string
+		stack []res
+		first string // the first reason, "" for only a warning
+		also  string
+	}{
+		"containers unlisted":              {[]string{"STUB_LS_FAIL=container"}, []res{stack, edge}, failed + why, "cannot list this instance's containers"},
+		"label unreadable":                 {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1"}, []res{stack}, failed + why, ""},
+		"inspect down":                     {[]string{"STUB_INSPECT_DOWN=container ratchet-ratchet-1"}, []res{stack}, failed + why, ""},
+		"only the edge unreadable":         {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-edge-1"}, []res{stack, edge}, failed + why, ""},
+		"unreadable, networks unlisted":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "STUB_LS_FAIL=network"}, []res{stack}, failed + why, nets},
+		"unreadable, edge is another's":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "OTHER_HOST=1"}, []res{stack, edge}, failed + "it serves HostSNI(`real.example.com`)", why},
+		"not installed":                    {nil, nil, "", ""},
+		"not installed, networks unlisted": {[]string{"STUB_LS_FAIL=network"}, nil, absent, nets},
+	} {
+		for _, args := range [][]string{{"destroy"}, {"reset"}, {"destroy", "--force"}, {"reset", "--force"}} {
+			t.Run(strings.Join(args, " ")+" "+name, func(t *testing.T) {
+				o, envFile := destroyRun(t, "compose", "inst-real", cleanRun{
+					resources: append([]res{{"container", "ratchet-pod-real-1", "inst-real"}}, tc.stack...),
+				})
+				host := "trial"
+				if strings.Contains(strings.Join(tc.env, " "), "OTHER_HOST") {
+					host = "real"
+				}
+				svc := "com.docker.compose.project=ratchet\ncom.docker.compose.service="
+				o.labels["ratchet-ratchet-1"] = svc + "ratchet\ncom.docker.compose.project.working_dir=" + composeDirHere + "\n"
+				o.labels["ratchet-ratchet-edge-1"] = svc + "ratchet-edge\ntraefik.tcp.routers.ratchet.rule=HostSNI(`" + host + ".example.com`)\n"
+				o.env, o.args, o.stdin = append(o.env, tc.env...), args[1:], "n\n"
+				_, _, out, err := deployRun(t, o, envFile+"RATCHET_TRAEFIK_HOST=trial.example.com\n", args[0])
+				refused := tc.first != "" && len(args) == 1
+				if err == nil || strings.Contains(out, "[y/N]") == refused {
+					t.Errorf("refused want %v: %v\n%s", refused, err, out)
+				}
+				want, prefix := tc.first, "  * "
+				if !refused {
+					prefix = "  warning: "
+				}
+				if want == "" {
+					want = absent
+				}
+				_, list, _ := strings.Cut(out, prefix)
+				if !strings.HasPrefix(list, want) || !strings.Contains(list, tc.also) {
+					t.Errorf("want %q first, then %q:\n%s", want, tc.also, out)
+				}
+			})
+		}
+	}
+}
+
 // TestCleanSocketProxyAndControlNetwork (#178): the dev stack's socket proxy
 // and its network go with this checkout's own ratchet container, and stay when
 // that is another's, missing or unreadable, or when they are production's.
