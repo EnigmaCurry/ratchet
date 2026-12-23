@@ -2254,6 +2254,9 @@ func (f *fakeSandbox) ListPodBinaries(ctx context.Context, pod model.Pod, wake b
 	}, nil
 }
 func (f *fakeSandbox) ApplyPodLimits(ctx context.Context, pod model.Pod) error { return nil }
+func (f *fakeSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
+	return save(ctx)
+}
 func (f *fakeSandbox) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
 	return false, false, nil
 }

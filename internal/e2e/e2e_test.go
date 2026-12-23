@@ -181,6 +181,9 @@ func (m *memSandbox) ListPodBinaries(_ context.Context, pod model.Pod, wake bool
 	}, nil
 }
 func (m *memSandbox) ApplyPodLimits(context.Context, model.Pod) error { return nil }
+func (m *memSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
+	return save(ctx)
+}
 func (m *memSandbox) ApplyPodFirewall(context.Context, model.Pod) (bool, bool, error) {
 	return false, false, nil
 }

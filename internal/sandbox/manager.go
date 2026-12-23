@@ -152,6 +152,7 @@ type SandboxManager struct {
 	podLister       func(ctx context.Context) ([]model.Pod, error)
 	counting        chan struct{} // held by the one call that counts (countRunningPods)
 	counted         atomic.Bool
+	recounting      atomic.Bool // the reaper has them counted (adoptRunningPods)
 
 	// Volume usage measurement state (volume_usage.go), guarded by volUsageMu.
 	volUsageMu       sync.Mutex
@@ -282,7 +283,8 @@ func (m *SandboxManager) fireBootErrorLocked(pod model.Pod, uerr error) {
 }
 
 type podState struct {
-	mu sync.Mutex
+	key string // podKey, also before pod is known
+	mu  sync.Mutex
 	// buildMu serializes per-Pod derived image builds without holding ps.mu
 	// across long network apt builds. Lock hierarchy: ps.mu (optional) -> ps.buildMu;
 	// never acquire ps.mu while holding ps.buildMu.
@@ -539,7 +541,7 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	defer m.mu.Unlock()
 	ps, ok := m.pods[key]
 	if !ok {
-		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
+		ps = &podState{key: key, jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
 		m.pods[key] = ps
 	}
 	return ps
@@ -762,7 +764,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			}
 			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 				ps.containerID = insp.ID
-				m.recordRunningPod(pod)
+				m.recordRunningContainer(pod, insp)
 				return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
 			if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
@@ -812,7 +814,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 					ps.fwPolicyJSON = policyKey
 				}
 				ps.containerID = insp.ID
-				m.recordRunningPod(pod)
+				m.recordRunningContainer(pod, insp)
 				return insp.ID, true, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
 			if ps.containerID != "" {
@@ -1201,10 +1203,10 @@ func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
 	if m.cfg.MaxPodCPUs > 0 && (cpu <= 0 || cpu > m.cfg.MaxPodCPUs) {
 		cpu = m.cfg.MaxPodCPUs
 	}
-	if cpu < 0 {
+	if cpu <= 0 {
 		return 0
 	}
-	return cpu
+	return wholeCPUSteps(cpu)
 }
 
 func (m *SandboxManager) effectiveMemoryLimitMB(pod model.Pod) int64 {
@@ -4546,7 +4548,7 @@ func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *p
 	insp, err := m.inspectPodContainer(sctx, pod)
 	if err == nil && insp.State.Running {
 		ps.containerID = insp.ID
-		m.recordRunningPod(pod)
+		m.recordRunningContainer(pod, insp)
 		return
 	}
 	// Another instance's container is not tracked; the removals leave it.
@@ -4894,11 +4896,69 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 
 // ApplyPodLimits updates the cached Pod definition and applies CPU/memory
 // cgroup limits live to an active container when possible (or reaps an idle
-// container when a previously set limit is cleared back to unlimited).
+// container when a previously set limit is cleared back to unlimited). Limits that
+// would take the owner over their quota are not applied (model.ErrUserQuotaExceeded).
 func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
+	return m.applyPodLimitsLocked(ctx, ps, pod)
+}
+
+// ChangePodLimits stores new limits, or a new name, with save, which returns the Pod as
+// stored, and applies them. pod is the Pod as it is, with the new limits. If it runs,
+// and they would take its owner over their quota, save is not called and the error is a
+// model.ErrUserQuotaExceeded; those of a stopped Pod are checked when it starts. No
+// start of the Pod comes between the check and the change. Once they are stored, a
+// failure to apply them is only logged: the container then goes on with, and counts
+// with, those it has. The container of a Pod that got a new name is removed: it has the
+// old one, so nothing would find it any more.
+func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
+	ps := m.getPodState(podKey(pod))
+	lctx, unlock := ps.lock(ctx)
+	defer unlock()
+	undo, runs := func() {}, false
+	insp, err := m.inspectPodContainer(lctx, pod)
+	switch {
+	case errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running):
+	case err != nil:
+		// It can run, with the limits it was last seen with.
+		m.runningMu.Lock()
+		u := m.runningPods[podKey(pod)]
+		m.runningMu.Unlock()
+		undo, err = m.reserveLimits(lctx, pod, u.cpus, u.memoryMB)
+	default:
+		runs = true
+		cpus, memMB := m.containerLimits(pod, insp)
+		undo, err = m.reserveLimits(lctx, pod, cpus, memMB)
+	}
+	if undo == nil {
+		return model.Pod{}, err
+	}
+	updated, err := save(ctx)
+	if err != nil {
+		undo()
+		return updated, err
+	}
+	if PodContainerName(updated) != PodContainerName(pod) {
+		if runs {
+			ps.containerID = insp.ID // or, if it cannot be removed, it would be forgotten
+		}
+		if err := m.dropContainerLocked(lctx, ps, pod); err != nil && !errors.Is(err, ErrForeignInstance) {
+			log.Printf("ratchet [WARN] Pod %q: it has a new name, and its old container still runs: %v", podKey(pod), err)
+			return updated, nil // the reaper tries again
+		}
+		m.removePodFirewallLocked(lctx, ps, pod)
+		markJobsKilledLocked(ps)
+	}
+	if err := m.applyPodLimitsLocked(lctx, ps, updated); err != nil {
+		log.Printf("ratchet [WARN] Pod %q: its new limits are stored but not applied: %v", podKey(pod), err)
+	}
+	return updated, nil
+}
+
+// applyPodLimitsLocked is ApplyPodLimits. Caller must hold ps.mu.
+func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState, pod model.Pod) error {
 	ps.pod = pod
 
 	insp, err := m.inspectPodContainer(ctx, pod)
@@ -4923,6 +4983,11 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	wantNano := podNanoCPUs(m.effectiveCPULimit(pod))
 	curMem := insp.HostConfig.Memory
 	curNano := insp.HostConfig.NanoCPUs
+
+	cpus, memMB := m.containerLimits(pod, insp)
+	if _, err := m.reserveLimits(ctx, pod, cpus, memMB); err != nil {
+		return err
+	}
 
 	if wantMem == curMem && wantNano == curNano {
 		st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false)
@@ -4984,6 +5049,14 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 			_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), cpuUpd)
 		}
 	}
+	// It has the new limits now, except that a cleared one stays until it stops.
+	if wantNano > 0 {
+		cpus = m.effectiveCPULimit(pod)
+	}
+	if wantMem > 0 {
+		memMB = m.effectiveMemoryLimitMB(pod)
+	}
+	m.recordRunningUsage(pod, cpus, memMB)
 
 	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
 	m.fireVMStatus(st)
@@ -5797,7 +5870,7 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-reapT.C:
-			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
+			m.startReapPasses(ctx, &wg)
 		case <-statsT.C:
 			m.startPodPassesInto(ctx, &wg, func(ps *podState) *atomic.Bool { return &ps.statting }, m.statsPod)
 		}
@@ -6014,7 +6087,14 @@ func (m *SandboxManager) monitorPod(ctx context.Context, ps *podState) {
 // reapPass evaluates each known pod and reaps idle containers: one reapPod
 // per Pod, concurrently; it waits for the passes it started.
 func (m *SandboxManager) reapPass(ctx context.Context) {
-	m.startPodPasses(ctx, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod).Wait()
+	var wg sync.WaitGroup
+	m.startReapPasses(ctx, &wg)
+	wg.Wait()
+}
+
+func (m *SandboxManager) startReapPasses(ctx context.Context, wg *sync.WaitGroup) {
+	m.adoptRunningPods(ctx, wg)
+	m.startPodPassesInto(ctx, wg, func(ps *podState) *atomic.Bool { return &ps.reaping }, m.reapPod)
 }
 
 // reapPod reaps ps's container when it is dead or idle past its grace. It
@@ -6029,14 +6109,15 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	defer unlock()
 	rctx, rcancel := context.WithTimeout(ctx, reapRemoveTimeout)
 	defer rcancel()
+	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
+	defer pcancel()
+	m.adoptLocked(probe, ps)
 	if ps.containerID == "" {
 		if ps.fwContainerID != "" {
 			m.removePodFirewallLocked(rctx, ps, ps.pod)
 		}
 		return
 	}
-	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
-	defer pcancel()
 	m.dropStaleIDLocked(probe, ps, ps.pod)
 	cid := ps.containerID
 	top, err := m.docker.ContainerTop(probe, cid)

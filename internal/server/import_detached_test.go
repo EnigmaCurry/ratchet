@@ -362,3 +362,44 @@ func TestImportOverTheQuotaSaysSo(t *testing.T) {
 		}
 	}
 }
+
+// refusedReader waits until the time for the archive's settings is over, and then says
+// that the Pod may not run.
+type refusedReader struct {
+	*bootFakeSandbox
+	over error
+}
+
+func (f refusedReader) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
+	if err := (stuckReader{f.bootFakeSandbox}).ImportWorkspace7z(ctx, pod, src, apply); !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return f.over
+}
+
+// TestImportOverTheQuotaIsNotTakenForSlow: the quota is the reason also if the time for
+// the archive's settings ran out meanwhile.
+func TestImportOverTheQuotaIsNotTakenForSlow(t *testing.T) {
+	defer server.SetImportStageLimit(20 * time.Millisecond)()
+	b := newBootAPI(t)
+	b.serveWith(b.fst, refusedReader{b.sb, fmt.Errorf("%w: max running pods (1/1) reached", model.ErrUserQuotaExceeded)})
+	rec := b.importAs(context.Background(), "", "x")
+	if s := rec.Body.String(); rec.Code != http.StatusTooManyRequests || !strings.Contains(s, "max running pods (1/1)") || strings.Contains(s, "took too long") {
+		t.Errorf("%d %s", rec.Code, s)
+	}
+}
+
+// TestImportedLimitsNeedANewStart: limits of the archive are for a running container that
+// was made without them, so it goes, and the start of the next one checks the quota.
+func TestImportedLimitsNeedANewStart(t *testing.T) {
+	b := newBootAPI(t)
+	sb := &tailSandbox{bootFakeSandbox: b.sb, deadlines: map[string]time.Time{}}
+	b.serveWith(b.fst, sb)
+	b.importTo("p1", archive(`{"pod":{"cpu_percent":2,"memory_mb":1024}}`, map[string]string{"a.txt": "a"}), 200)
+	if _, reset := sb.deadlines["reset"]; !reset {
+		t.Error("the container without the limits was kept")
+	}
+	if n := len(b.sb.appliedPods); n != 0 {
+		t.Errorf("limits applied %d times to the running container", n)
+	}
+}
