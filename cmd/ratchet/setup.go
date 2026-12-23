@@ -462,7 +462,13 @@ func runService(args []string, loadedEnvFile string, out io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	fmt.Fprint(out, renderSystemdUnit(*userUnit, *binPath, *envFile, *dataDir, *serviceUser))
+	// systemd ignores an EnvironmentFile= that is not absolute.
+	absEnvFile, err := filepath.Abs(*envFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet service systemd: env file %q: %v\n", *envFile, err)
+		return 1
+	}
+	fmt.Fprint(out, renderSystemdUnit(*userUnit, *binPath, absEnvFile, *dataDir, *serviceUser))
 	return 0
 }
 

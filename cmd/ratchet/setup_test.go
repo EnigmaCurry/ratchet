@@ -235,6 +235,10 @@ func TestExecuteInitRefusesRelativeDataDir(t *testing.T) {
 // TestServiceSystemdKeepsEnvFile: main strips --env-file from every command
 // line but init's, and the unit must still name that file.
 func TestServiceSystemdKeepsEnvFile(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("RATCHET_DATA_DIR", "/var/lib/ratchet")
 	for _, tc := range []struct {
 		args []string
@@ -242,6 +246,7 @@ func TestServiceSystemdKeepsEnvFile(t *testing.T) {
 	}{
 		{[]string{"service", "systemd", "--env-file", "/etc/ratchet/ratchet.env"}, "/etc/ratchet/ratchet.env"},
 		{[]string{"--env-file=/etc/ratchet/ratchet.env", "service", "systemd", "--user"}, "/etc/ratchet/ratchet.env"},
+		{[]string{"service", "systemd", "--env-file", "conf/ratchet.env"}, filepath.Join(cwd, "conf/ratchet.env")},
 		{[]string{"service", "systemd"}, "/var/lib/ratchet/ratchet.env"},
 	} {
 		args, envFile := stripEnvFileFlag(tc.args)
