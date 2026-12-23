@@ -99,6 +99,49 @@ func (m *SandboxManager) forgetBootFailed(ids map[string]bool) {
 	}
 }
 
+func (m *SandboxManager) forgetBootUnrun(ids map[string]bool) {
+	m.bootFailedMu.Lock()
+	defer m.bootFailedMu.Unlock()
+	for id := range ids {
+		delete(m.bootUnrun, id)
+	}
+}
+
+// KeepBootUnrun remembers whether the running container started without its
+// bootstrap.sh. Call it when mode "all" is turned off, before the approvals are
+// dropped: should the mode come back while that container runs, BootFileUnrun
+// answers from it. A Ratchet restart in between forgets it.
+func (m *SandboxManager) KeepBootUnrun(ctx context.Context, pod model.Pod) {
+	g := m.getBootGate()
+	cid, err := m.runningContainer(ctx, pod)
+	if g == nil || err != nil || cid == "" {
+		return
+	}
+	unrun := false
+	for _, h := range g.HeldBoot(ctx, pod, cid) {
+		unrun = unrun || h.Kind == model.BootFileBootstrap
+	}
+	m.bootFailedMu.Lock()
+	defer m.bootFailedMu.Unlock()
+	if m.bootUnrun == nil {
+		m.bootUnrun = map[string]bool{}
+	}
+	if m.bootUnrun[cid] = unrun; !unrun {
+		delete(m.bootUnrun, cid)
+	}
+}
+
+// BootFileUnrun reports whether container cid started without a start-up file
+// that was held back, in an earlier time of mode "all", and has not run it since.
+func (m *SandboxManager) BootFileUnrun(ctx context.Context, pod model.Pod, cid, kind string) bool {
+	if kind == model.BootFileServices {
+		return m.services().anyHeld(ctx, pod, cid)
+	}
+	m.bootFailedMu.Lock()
+	defer m.bootFailedMu.Unlock()
+	return m.bootUnrun[cid]
+}
+
 // bootHeldFor lists the start-up files container cid did not run: those the
 // gate holds, which it remembers across a Ratchet restart, and the approved
 // ones that failed.
@@ -478,6 +521,44 @@ func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state 
 	p.mu.Unlock()
 	if changed {
 		sv.send(ev)
+	}
+}
+
+// anyHeld reports whether a service still waits that a start of container cid
+// held back.
+func (sv *serviceSupervisor) anyHeld(ctx context.Context, pod model.Pod, cid string) bool {
+	p := sv.get(pod)
+	if err := p.mu.LockCtx(ctx); err != nil {
+		return false
+	}
+	defer p.mu.Unlock()
+	if p.cid != cid {
+		return false
+	}
+	for _, s := range p.svcs {
+		if s.held && !s.live() {
+			return true
+		}
+	}
+	return false
+}
+
+// noteHeldAgainLocked marks, after a Ratchet restart, the services that the
+// container's start held back: the gate remembers the file.
+func (sv *serviceSupervisor) noteHeldAgainLocked(ctx context.Context, p *podServices) {
+	g, err := sv.gatedServices(ctx, p.pod)
+	if err != nil || g == nil {
+		return
+	}
+	for _, h := range g.HeldBoot(ctx, p.pod, p.cid) {
+		if h.Kind != model.BootFileServices {
+			continue
+		}
+		for _, s := range p.svcs {
+			if s.spec.Autostart && !s.orphan && s.state == podsvc.StateStopped {
+				s.held, s.msg = true, svcHeldMsg(h.State)
+			}
+		}
 	}
 }
 

@@ -33,6 +33,18 @@ type bootFakeSandbox struct {
 	cid     string   // the running container, "" while asleep
 	notes   []string // NoteBootDecision
 	ran     chan string
+	// unrun: BootFileUnrun, by kind; what KeepBootUnrun saw as held.
+	unrun map[string]bool
+	kept  func()
+}
+
+func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {
+	if f.kept != nil {
+		f.kept()
+	}
+}
+func (f *bootFakeSandbox) BootFileUnrun(_ context.Context, _ model.Pod, cid, kind string) bool {
+	return cid == "c1" && f.unrun[kind]
 }
 
 func (f *bootFakeSandbox) ReadBootFiles(context.Context, model.Pod) ([]model.BootFile, string, error) {
@@ -412,6 +424,54 @@ func TestBootHeldEndsWithTheMode(t *testing.T) {
 			if v := b.check("p1", "c2", f); v.Run {
 				t.Fatalf("%s, %s, all: the file runs", was, other)
 			}
+		}
+	}
+}
+
+// TestBootFileHeldBeforeTheModeWasOff: the container has still not run it, so
+// the status says so again and an approval runs it now.
+func TestBootFileHeldBeforeTheModeWasOff(t *testing.T) {
+	b := newBootAPI(t)
+	ctx := context.Background()
+	sh := shFile("A")
+	svc := model.BootFile{Kind: model.BootFileServices, Runs: true, Content: []byte("[[service]]\nname = \"web\"\ncommand = \"x\"\n")}
+	b.sb.set("", nil)
+	b.setMode("p1", "all")
+	b.sb.set("c1", nil, sh, svc)
+	b.check("p1", "c1", svc)
+	heldThen := -1
+	b.sb.kept = func() { heldThen = len(b.srv.HeldBoot(ctx, b.pod, "c1")) }
+	b.sb.unrun = map[string]bool{model.BootFileServices: true}
+	b.setMode("p1", "off")
+	if heldThen != 1 {
+		t.Fatalf("KeepBootUnrun saw %d held files, want 1: it has to come before the approvals are dropped", heldThen)
+	}
+	events, stop := b.hub.Subscribe()
+	defer stop()
+	b.setMode("p1", "all")
+	if held := b.srv.HeldBoot(ctx, b.pod, "c1"); len(held) != 1 || held[0].Kind != model.BootFileServices || held[0].State != model.BootHeldPending {
+		t.Fatalf("held %+v", held)
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		var ev model.SSEEvent
+		select {
+		case ev = <-events:
+		case <-deadline:
+			t.Fatal("no event names the two files")
+		}
+		if raw, _ := json.Marshal(ev.Payload); strings.Contains(string(raw), `"boot_files_asked":["/workspace/etc/bootstrap.sh","/workspace/etc/services.toml"]`) {
+			break
+		}
+	}
+	for _, a := range b.list("p1").Approvals {
+		isSvc := a.Kind == model.BootFileServices
+		if a.InUse == isSvc || (a.Runs == "now") != isSvc {
+			t.Fatalf("card %+v", a)
+		}
+		if isSvc {
+			b.do("owner", http.MethodPost, "/api/pods/p1/boot-approvals/"+a.ID, decision("approve", a.New.SHA256), 200)
+			b.wantRan("c1 services " + string(svc.Content))
 		}
 	}
 }

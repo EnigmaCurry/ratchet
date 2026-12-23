@@ -640,3 +640,65 @@ func TestStartByHandAsksAboutAFileThatStartsNothingItself(t *testing.T) {
 	}
 	h.wantState("m", podsvc.StateRunning)
 }
+
+// TestHeldServicesSaySoAfterARatchetRestart: the gate remembers the file, the
+// new supervisor marks the services it did not start.
+func TestHeldServicesSaySoAfterARatchetRestart(t *testing.T) {
+	h, g := newGatedSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	restart := func() {
+		sv := newServiceSupervisor(h.rt)
+		sv.now, sv.running, sv.ensure, sv.locked, sv.notify, sv.gate = h.sv.now, h.sv.running, h.sv.ensure, h.sv.locked, h.sv.notify, h.sv.gate
+		h.sv = sv
+		h.tick()
+	}
+	restart()
+	if s := h.wantState("web", podsvc.StateStopped); !strings.Contains(s.Message, "not approved yet") {
+		t.Fatalf("message %q", s.Message)
+	}
+	if s := h.svc("manual"); s.Message != "" {
+		t.Fatalf("a service that does not autostart says %q", s.Message)
+	}
+	file := g.decide(t, g.ask(t, h.pod.ID, model.BootFileServices), false)
+	restart()
+	if s := h.wantState("web", podsvc.StateStopped); !strings.Contains(s.Message, "denied") {
+		t.Fatalf("message %q", s.Message)
+	}
+	if !h.sv.anyHeld(context.Background(), h.pod, "c1") || h.sv.anyHeld(context.Background(), h.pod, "c2") {
+		t.Fatal("anyHeld")
+	}
+	if err := h.sv.startApproved(context.Background(), h.pod, "c1", file.Content); err != nil {
+		t.Fatal(err)
+	}
+	if h.sv.anyHeld(context.Background(), h.pod, "c1") {
+		t.Fatal("still held after the start")
+	}
+	g.pin(t, h.pod.ID, model.BootFileServices, svcFile)
+	restart()
+	if s := h.wantState("web", podsvc.StateRunning); strings.Contains(s.Message, "approved") {
+		t.Fatalf("message %q", s.Message)
+	}
+}
+
+// TestHeldBootstrapIsKnownAfterTheModeWasOff: the container has still not run it.
+func TestHeldBootstrapIsKnownAfterTheModeWasOff(t *testing.T) {
+	ctx := context.Background()
+	for _, held := range []bool{true, false} {
+		h := newBootHarness(t)
+		h.write("A")
+		if !held {
+			h.g.pin(t, h.pod.ID, model.BootFileBootstrap, "A")
+		}
+		cid := h.start()
+		h.m.KeepBootUnrun(ctx, h.pod)
+		h.m.NoteBootDecision(ctx, h.pod, "")
+		h.m.NoteBootDecision(ctx, h.pod, model.BootHeldPending)
+		if got := h.m.BootFileUnrun(ctx, h.pod, cid, model.BootFileBootstrap); got != held {
+			t.Errorf("held %v: BootFileUnrun = %v", held, got)
+		}
+		if h.m.BootFileUnrun(ctx, h.pod, "other", model.BootFileBootstrap) {
+			t.Error("another container")
+		}
+	}
+}

@@ -89,6 +89,9 @@ type SandboxManager struct {
 	bootGate     BootGate
 	bootFailedMu sync.Mutex
 	bootFailed   map[string]map[string]bool
+	// bootUnrun marks the containers that held bootstrap.sh back when mode
+	// "all" was turned off (KeepBootUnrun). Guarded by bootFailedMu.
+	bootUnrun map[string]bool
 
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)

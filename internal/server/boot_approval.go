@@ -35,6 +35,8 @@ type bootSandbox interface {
 	BootContainerRunning(ctx context.Context, pod model.Pod, containerID string) bool
 	RunApprovedBoot(ctx context.Context, pod model.Pod, containerID string, f model.BootFile) error
 	NoteBootDecision(ctx context.Context, pod model.Pod, state string)
+	KeepBootUnrun(ctx context.Context, pod model.Pod)
+	BootFileUnrun(ctx context.Context, pod model.Pod, containerID, kind string) bool
 }
 
 // bootAskReadTimeout bounds reading a running Pod's start-up files when mode
@@ -186,6 +188,9 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 	sb, ok := s.deps.Sandbox.(bootSandbox)
 	rctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
 	defer cancel()
+	if ok && !gatesBoot(next) {
+		sb.KeepBootUnrun(rctx, pod)
+	}
 	if err := st.ClearPodBootFiles(ctx, pod.ID); err != nil {
 		log.Printf("ratchet [WARN] pod %s: drop approved startup files: %v", pod.Slug, err)
 		return
@@ -210,14 +215,19 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 	}
 	for _, f := range files {
 		// No container: this one has run the file already, so approving it
-		// must not run it a second time.
-		v, err := st.CheckPodBootFile(ctx, pod.ID, "", f, time.Now().UTC())
+		// must not run it a second time. Unless its start held the file back,
+		// and the mode was off for a while since.
+		heldIn, when := "", "before the next Pod start"
+		if sb.BootFileUnrun(rctx, pod, cid, f.Kind) {
+			heldIn, when = cid, "before it runs"
+		}
+		v, err := st.CheckPodBootFile(ctx, pod.ID, heldIn, f, time.Now().UTC())
 		switch {
 		case err != nil:
 			s.logBoot("warn", pod, model.BootFilePath(f.Kind)+" could not be put up for approval: the next start asks about it", err.Error())
 		case v.Held != "":
 			asked = append(asked, model.BootFilePath(f.Kind))
-			s.logBoot("info", pod, model.BootFilePath(f.Kind)+" needs approval before the next Pod start (approval mode \"all\" was turned on)", "sha256 "+f.SHA256())
+			s.logBoot("info", pod, model.BootFilePath(f.Kind)+" needs approval "+when+" (approval mode \"all\" was turned on)", "sha256 "+f.SHA256())
 		}
 	}
 }

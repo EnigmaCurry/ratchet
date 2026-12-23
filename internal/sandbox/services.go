@@ -291,7 +291,7 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 			}
 			s.pid, s.start = 0, 0
 			s.run = ""
-			s.stopping = false
+			s.stopping, s.held = false, false
 			s.restarts, s.quick = 0, 0
 			s.next = time.Time{}
 		}
@@ -442,6 +442,7 @@ func (sv *serviceSupervisor) reconcileLocked(ctx context.Context, p *podServices
 // previous good definitions are kept for services that are running, but the
 // error is reported and nothing new is started from the file.
 func (sv *serviceSupervisor) loadConfigLocked(ctx context.Context, p *podServices) error {
+	sv.noteHeldAgainLocked(ctx, p)
 	_, err := sv.loadBootFileLocked(ctx, p)
 	return err
 }
@@ -903,7 +904,7 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 			}
 			s.pid, s.start = 0, 0
 			s.run = ""
-			s.stopping = false
+			s.stopping, s.held = false, false
 			s.restarts, s.quick = 0, 0
 			s.next = time.Time{}
 		}
