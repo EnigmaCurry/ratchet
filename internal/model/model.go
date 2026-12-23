@@ -181,6 +181,7 @@ const (
 	BotStateThinking     = "thinking"
 	BotStateRunningTool  = "running_tool"
 	BotStatePausedHops   = "paused_hops"
+	BotStatePausedBudget = "paused_budget"
 	BotStateCompacting   = "compacting"
 	BotStateWaitingInput = "waiting_input"
 )
@@ -380,6 +381,7 @@ const (
 	MailboxPending        = "pending"
 	MailboxProcessing     = "processing"
 	MailboxPausedHopLimit = "paused_hop_limit"
+	MailboxPausedBudget   = "paused_budget"
 	MailboxDone           = "done"
 	MailboxFailed         = "failed"
 )
@@ -1625,6 +1627,8 @@ type Store interface {
 	DeleteAdmittingMailboxEvent(ctx context.Context, id string) error
 	ListPausedMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
 	ResumePausedMailbox(ctx context.Context, botID string) (int, error)
+	ListBudgetPausedMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
+	ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error)
 	ListBotsWithPendingMailbox(ctx context.Context) ([]string, error)
 	ListProcessingMailboxEvents(ctx context.Context) ([]MailboxEvent, error)
 	ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]MailboxEvent, error)
@@ -1687,6 +1691,7 @@ type Store interface {
 	UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error
 	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (UserLLMGrant, error)
+	UpdateLLMGrantBudget(ctx context.Context, grantorUserID, llmModelID, granteeUserID string, tokenLimit int64, budgetPeriod string) (UserLLMGrant, error)
 	GrantLLMModelToAllActiveUsers(ctx context.Context, grantorUserID, llmModelID string) ([]string, error)
 	ApplyInviteLLMGrantIfLive(ctx context.Context, granteeUserID, grantorUserID, llmModelID, purpose string) (bool, error)
 	RevokeLLMModelGrant(ctx context.Context, grantorUserID, llmModelID, granteeUserID string) error
@@ -1705,10 +1710,21 @@ type Store interface {
 	HasSealedLLMEndpoints(ctx context.Context) (bool, error)
 	CountLLMEndpointsAndModels(ctx context.Context) (endpoints int, models int, err error)
 
-	// Token Usage Ledger (raw 30-day rows + permanent UTC daily rollups)
+	// Token Usage Ledger (raw 30-day rows + permanent UTC daily rollups) & Grant Budgets
 	InsertLLMUsageBatch(ctx context.Context, events []LLMUsageEvent) error
 	QueryUserLLMUsage(ctx context.Context, q LLMUsageQuery) (LLMUsageStoreReport, error)
+	QueryGrantPeriodSpend(ctx context.Context, spenderUserID, llmModelID, fromDay, toDay string) (int64, error)
+	QueryOwnerSharedLLMUsage(ctx context.Context, q OwnerSharedLLMUsageQuery) (OwnerSharedLLMUsageStoreReport, error)
 	RollupLLMUsage(ctx context.Context, now time.Time) (LLMUsageRollupResult, error)
+	RecordBudgetNoticeOnce(ctx context.Context, ownerUserID, granteeUserID, llmModelID, periodKey, threshold string, used, limit int64, sentAt time.Time) (bool, error)
+	ClearBudgetNoticesForGrantPeriod(ctx context.Context, granteeUserID, llmModelID, periodKey string) error
+	ListActiveBudgetNoticesForOwner(ctx context.Context, ownerUserID string, periodKeys []string) ([]LLMBudgetNotice, error)
+	UpsertBotBudgetPause(ctx context.Context, pause BotBudgetPause) error
+	GetBotBudgetPause(ctx context.Context, botID string) (*BotBudgetPause, error)
+	DeleteBotBudgetPause(ctx context.Context, botID string) error
+	ListBotBudgetPauses(ctx context.Context) ([]BotBudgetPause, error)
+	ListBotBudgetPausesByGrant(ctx context.Context, spenderUserID, llmModelID string) ([]BotBudgetPause, error)
+	ListBotBudgetPausesByPod(ctx context.Context, podID string) ([]BotBudgetPause, error)
 
 	// Push Notifications (Android UnifiedPush devices & single-use pairing codes)
 	CreatePushPairCode(ctx context.Context, code PushPairCode) (PushPairCode, error)

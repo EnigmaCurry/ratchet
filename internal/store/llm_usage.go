@@ -419,6 +419,9 @@ func (s *SQLiteStore) rollupLLMUsageWithHook(ctx context.Context, now time.Time,
 		if err != nil {
 			_ = tx.Rollback()
 			if err == sql.ErrNoRows {
+				// Prune notice dedup rows older than 60 days so the table stays bounded.
+				pruneBefore := toNanos(now.UTC().AddDate(0, 0, -60))
+				_, _ = s.db.ExecContext(ctx, `DELETE FROM llm_budget_notices WHERE sent_at > 0 AND sent_at < ?`, pruneBefore)
 				return res, nil
 			}
 			return res, err
@@ -503,4 +506,486 @@ func (s *SQLiteStore) rollupLLMUsageWithHook(ctx context.Context, now time.Time,
 			res.DaysProcessed++
 		}
 	}
+}
+
+// QueryGrantPeriodSpend returns the total tokens (prompt + completion; cached
+// prompt tokens are included in prompt_tokens at full weight) spent by
+// spenderUserID on llmModelID within the inclusive UTC day range [fromDay, toDay].
+// Reads both strictly disjoint tables (llm_usage_daily and llm_usage_events)
+// inside a single read-only transaction so concurrent RollupLLMUsage cannot
+// double-count or omit a batch. Because it keys on (spender_user_id, llm_model_id),
+// revoking and re-granting a model never resets the period spend.
+func (s *SQLiteStore) QueryGrantPeriodSpend(ctx context.Context, spenderUserID, llmModelID, fromDay, toDay string) (int64, error) {
+	spender := strings.TrimSpace(spenderUserID)
+	modelID := strings.TrimSpace(llmModelID)
+	if spender == "" || modelID == "" {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var dailyPrompt, dailyComp, rawPrompt, rawComp int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+		   FROM llm_usage_daily
+		  WHERE spender_user_id = ? AND llm_model_id = ? AND day >= ? AND day <= ?`,
+		spender, modelID, fromDay, toDay,
+	).Scan(&dailyPrompt, &dailyComp); err != nil {
+		return 0, err
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+		   FROM llm_usage_events
+		  WHERE spender_user_id = ? AND llm_model_id = ? AND day >= ? AND day <= ?`,
+		spender, modelID, fromDay, toDay,
+	).Scan(&rawPrompt, &rawComp); err != nil {
+		return 0, err
+	}
+	total := satAddInt64(dailyPrompt, dailyComp)
+	total = satAddInt64(total, rawPrompt)
+	total = satAddInt64(total, rawComp)
+	return total, nil
+}
+
+// QueryOwnerSharedLLMUsage aggregates usage by grantees (spender_user_id !=
+// endpoint_owner_user_id) against models owned by q.OwnerUserID across
+// llm_usage_daily and llm_usage_events inside a single read-only transaction.
+// It intentionally never selects bot_id or task_id so grantee bot/Pod details
+// cannot leak to the model owner.
+func (s *SQLiteStore) QueryOwnerSharedLLMUsage(ctx context.Context, q model.OwnerSharedLLMUsageQuery) (model.OwnerSharedLLMUsageStoreReport, error) {
+	owner := strings.TrimSpace(q.OwnerUserID)
+	if owner == "" {
+		return model.OwnerSharedLLMUsageStoreReport{
+			Rows:      []model.OwnerSharedLLMUsageRow{},
+			ByPurpose: []model.LLMUsagePurposeRow{},
+			ByDay:     []model.LLMUsageDayRow{},
+		}, nil
+	}
+
+	buildWhere := func(alias string) (string, []any) {
+		var clauses []string
+		var args []any
+		clauses = append(clauses, alias+".endpoint_owner_user_id = ?")
+		args = append(args, owner)
+		clauses = append(clauses, alias+".spender_user_id != ?")
+		args = append(args, owner)
+		if d := strings.TrimSpace(q.FromDay); d != "" {
+			clauses = append(clauses, alias+".day >= ?")
+			args = append(args, d)
+		}
+		if d := strings.TrimSpace(q.ToDay); d != "" {
+			clauses = append(clauses, alias+".day <= ?")
+			args = append(args, d)
+		}
+		if mid := strings.TrimSpace(q.LLMModelID); mid != "" {
+			clauses = append(clauses, alias+".llm_model_id = ?")
+			args = append(args, mid)
+		}
+		if gid := strings.TrimSpace(q.GranteeUserID); gid != "" {
+			clauses = append(clauses, alias+".spender_user_id = ?")
+			args = append(args, gid)
+		}
+		return strings.Join(clauses, " AND "), args
+	}
+
+	dailyWhere, dailyArgs := buildWhere("d")
+	rawWhere, rawArgs := buildWhere("e")
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return model.OwnerSharedLLMUsageStoreReport{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type rowKey struct {
+		modelID   string
+		granteeID string
+		purpose   string
+	}
+	var totalAcc usageAcc
+	byTriple := map[rowKey]*usageAcc{}
+	byPurpose := map[string]*usageAcc{}
+	byDay := map[string]*usageAcc{}
+
+	foldRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			var day, modelID, granteeID, purpose string
+			var calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS int64
+			if err := rows.Scan(
+				&day, &modelID, &granteeID, &purpose,
+				&calls, &estCalls, &promptTok, &compTok, &cachedTok, &cachedCalls, &durMS,
+			); err != nil {
+				return err
+			}
+			totalAcc.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+
+			k := rowKey{modelID: modelID, granteeID: granteeID, purpose: purpose}
+			ta := byTriple[k]
+			if ta == nil {
+				ta = &usageAcc{}
+				byTriple[k] = ta
+			}
+			ta.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+
+			pa := byPurpose[purpose]
+			if pa == nil {
+				pa = &usageAcc{}
+				byPurpose[purpose] = pa
+			}
+			pa.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+
+			da := byDay[day]
+			if da == nil {
+				da = &usageAcc{}
+				byDay[day] = da
+			}
+			da.add(calls, estCalls, promptTok, compTok, cachedTok, cachedCalls, durMS)
+		}
+		return rows.Err()
+	}
+
+	// Uses idx_llm_usage_daily_owner (endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose).
+	dailyQuery := `
+		SELECT d.day, d.llm_model_id, d.spender_user_id, d.purpose,
+		       SUM(d.call_count), SUM(d.estimated_calls),
+		       SUM(d.prompt_tokens), SUM(d.completion_tokens),
+		       SUM(d.cached_prompt_tokens), SUM(d.cached_reported_calls),
+		       SUM(d.duration_ms)
+		  FROM llm_usage_daily d
+		 WHERE ` + dailyWhere + `
+		 GROUP BY d.day, d.llm_model_id, d.spender_user_id, d.purpose`
+	dailyRows, err := tx.QueryContext(ctx, dailyQuery, dailyArgs...)
+	if err != nil {
+		return model.OwnerSharedLLMUsageStoreReport{}, err
+	}
+	if err := foldRows(dailyRows); err != nil {
+		return model.OwnerSharedLLMUsageStoreReport{}, err
+	}
+
+	// Uses idx_llm_usage_events_owner (endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose).
+	rawQuery := `
+		SELECT e.day, e.llm_model_id, e.spender_user_id, e.purpose,
+		       COUNT(*),
+		       SUM(e.estimated),
+		       SUM(e.prompt_tokens),
+		       SUM(e.completion_tokens),
+		       SUM(COALESCE(e.cached_prompt_tokens, 0)),
+		       SUM(CASE WHEN e.cached_prompt_tokens IS NOT NULL THEN 1 ELSE 0 END),
+		       SUM(e.duration_ms)
+		  FROM llm_usage_events e
+		 WHERE ` + rawWhere + `
+		 GROUP BY e.day, e.llm_model_id, e.spender_user_id, e.purpose`
+	rawRows, err := tx.QueryContext(ctx, rawQuery, rawArgs...)
+	if err != nil {
+		return model.OwnerSharedLLMUsageStoreReport{}, err
+	}
+	if err := foldRows(rawRows); err != nil {
+		return model.OwnerSharedLLMUsageStoreReport{}, err
+	}
+
+	report := model.OwnerSharedLLMUsageStoreReport{
+		Totals:    totalAcc.toTotals(),
+		Rows:      make([]model.OwnerSharedLLMUsageRow, 0, len(byTriple)),
+		ByPurpose: make([]model.LLMUsagePurposeRow, 0, len(byPurpose)),
+		ByDay:     make([]model.LLMUsageDayRow, 0, len(byDay)),
+	}
+	for k, ta := range byTriple {
+		report.Rows = append(report.Rows, model.OwnerSharedLLMUsageRow{
+			LLMModelID:     k.modelID,
+			GranteeUserID:  k.granteeID,
+			Purpose:        k.purpose,
+			LLMUsageTotals: ta.toTotals(),
+		})
+	}
+	sort.Slice(report.Rows, func(i, j int) bool {
+		if report.Rows[i].LLMModelID != report.Rows[j].LLMModelID {
+			return report.Rows[i].LLMModelID < report.Rows[j].LLMModelID
+		}
+		if report.Rows[i].GranteeUserID != report.Rows[j].GranteeUserID {
+			return report.Rows[i].GranteeUserID < report.Rows[j].GranteeUserID
+		}
+		if report.Rows[i].TotalTokens != report.Rows[j].TotalTokens {
+			return report.Rows[i].TotalTokens > report.Rows[j].TotalTokens
+		}
+		return report.Rows[i].Purpose < report.Rows[j].Purpose
+	})
+
+	for p, pa := range byPurpose {
+		report.ByPurpose = append(report.ByPurpose, model.LLMUsagePurposeRow{
+			Purpose:        p,
+			LLMUsageTotals: pa.toTotals(),
+		})
+	}
+	sort.Slice(report.ByPurpose, func(i, j int) bool {
+		if report.ByPurpose[i].TotalTokens != report.ByPurpose[j].TotalTokens {
+			return report.ByPurpose[i].TotalTokens > report.ByPurpose[j].TotalTokens
+		}
+		return report.ByPurpose[i].Purpose < report.ByPurpose[j].Purpose
+	})
+
+	for d, da := range byDay {
+		report.ByDay = append(report.ByDay, model.LLMUsageDayRow{
+			Day:            d,
+			LLMUsageTotals: da.toTotals(),
+		})
+	}
+	sort.Slice(report.ByDay, func(i, j int) bool {
+		return report.ByDay[i].Day < report.ByDay[j].Day
+	})
+
+	return report, nil
+}
+
+// RecordBudgetNoticeOnce atomically inserts a notice dedup row for
+// (grantee, model, periodKey, threshold). Returns (true, nil) if this call
+// inserted the row (so the caller should deliver the notice) or (false, nil)
+// if it was already recorded for this period.
+func (s *SQLiteStore) RecordBudgetNoticeOnce(ctx context.Context, ownerUserID, granteeUserID, llmModelID, periodKey, threshold string, used, limit int64, sentAt time.Time) (bool, error) {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	granteeUserID = strings.TrimSpace(granteeUserID)
+	llmModelID = strings.TrimSpace(llmModelID)
+	periodKey = strings.TrimSpace(periodKey)
+	threshold = strings.TrimSpace(threshold)
+	if ownerUserID == "" || granteeUserID == "" || llmModelID == "" || periodKey == "" || threshold == "" {
+		return false, nil
+	}
+	if sentAt.IsZero() {
+		sentAt = nowUTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO llm_budget_notices (
+			owner_user_id, grantee_user_id, llm_model_id, period_key, threshold,
+			tokens_used, token_limit, sent_at
+		) VALUES (?,?,?,?,?,?,?,?)`,
+		ownerUserID, granteeUserID, llmModelID, periodKey, threshold,
+		used, limit, toNanos(sentAt),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ClearBudgetNoticesForGrantPeriod removes notice dedup rows for a (grantee,
+// model) pair. When periodKey is non-empty, only that period is cleared; when
+// empty, all periods for the pair are cleared.
+func (s *SQLiteStore) ClearBudgetNoticesForGrantPeriod(ctx context.Context, granteeUserID, llmModelID, periodKey string) error {
+	granteeUserID = strings.TrimSpace(granteeUserID)
+	llmModelID = strings.TrimSpace(llmModelID)
+	periodKey = strings.TrimSpace(periodKey)
+	if granteeUserID == "" || llmModelID == "" {
+		return nil
+	}
+	if periodKey == "" {
+		_, err := s.db.ExecContext(ctx,
+			`DELETE FROM llm_budget_notices WHERE grantee_user_id = ? AND llm_model_id = ?`,
+			granteeUserID, llmModelID,
+		)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM llm_budget_notices WHERE grantee_user_id = ? AND llm_model_id = ? AND period_key = ?`,
+		granteeUserID, llmModelID, periodKey,
+	)
+	return err
+}
+
+// ListActiveBudgetNoticesForOwner returns notice rows for ownerUserID matching
+// any of periodKeys (e.g. current UTC day and month keys), ordered newest first.
+func (s *SQLiteStore) ListActiveBudgetNoticesForOwner(ctx context.Context, ownerUserID string, periodKeys []string) ([]model.LLMBudgetNotice, error) {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	if ownerUserID == "" || len(periodKeys) == 0 {
+		return []model.LLMBudgetNotice{}, nil
+	}
+	placeholders := make([]string, 0, len(periodKeys))
+	args := make([]any, 0, len(periodKeys)+1)
+	args = append(args, ownerUserID)
+	for _, pk := range periodKeys {
+		pk = strings.TrimSpace(pk)
+		if pk == "" {
+			continue
+		}
+		placeholders = append(placeholders, "?")
+		args = append(args, pk)
+	}
+	if len(placeholders) == 0 {
+		return []model.LLMBudgetNotice{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT owner_user_id, grantee_user_id, llm_model_id, period_key, threshold,
+		        tokens_used, token_limit, sent_at
+		   FROM llm_budget_notices
+		  WHERE owner_user_id = ? AND period_key IN (`+strings.Join(placeholders, ",")+`)
+		  ORDER BY sent_at DESC`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.LLMBudgetNotice{}
+	for rows.Next() {
+		var n model.LLMBudgetNotice
+		var sentAt int64
+		if err := rows.Scan(
+			&n.OwnerUserID, &n.GranteeUserID, &n.LLMModelID, &n.PeriodKey, &n.Threshold,
+			&n.TokensUsed, &n.TokenLimit, &sentAt,
+		); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(n.PeriodKey, "day:") {
+			n.BudgetPeriod = model.BudgetPeriodDay
+		} else if strings.HasPrefix(n.PeriodKey, "month:") {
+			n.BudgetPeriod = model.BudgetPeriodMonth
+		}
+		n.SentAt = fromNanos(sentAt)
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// UpsertBotBudgetPause persists or refreshes a bot's durable budget pause row.
+func (s *SQLiteStore) UpsertBotBudgetPause(ctx context.Context, pause model.BotBudgetPause) error {
+	pause.BotID = strings.TrimSpace(pause.BotID)
+	pause.PodID = strings.TrimSpace(pause.PodID)
+	pause.LLMModelID = strings.TrimSpace(pause.LLMModelID)
+	if pause.BotID == "" || pause.PodID == "" {
+		return fmt.Errorf("store: bot_id and pod_id must not be empty")
+	}
+	if pause.PausedAt.IsZero() {
+		pause.PausedAt = nowUTC()
+	}
+	var resetNs int64
+	if !pause.ResetAt.IsZero() {
+		resetNs = toNanos(pause.ResetAt)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO bot_budget_pauses (
+			bot_id, pod_id, spender_id, llm_model_id, budget_period,
+			token_limit, tokens_used, reset_at, paused_at
+		) VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(bot_id) DO UPDATE SET
+			pod_id        = excluded.pod_id,
+			spender_id    = excluded.spender_id,
+			llm_model_id  = excluded.llm_model_id,
+			budget_period = excluded.budget_period,
+			token_limit   = excluded.token_limit,
+			tokens_used   = excluded.tokens_used,
+			reset_at      = excluded.reset_at,
+			paused_at     = excluded.paused_at`,
+		pause.BotID, pause.PodID, strings.TrimSpace(pause.SpenderID), pause.LLMModelID,
+		strings.TrimSpace(pause.BudgetPeriod), pause.TokenLimit, pause.TokensUsed,
+		resetNs, toNanos(pause.PausedAt),
+	)
+	return err
+}
+
+func scanBotBudgetPause(sc rowScanner, p *model.BotBudgetPause) error {
+	var resetNs, pausedNs int64
+	if err := sc.Scan(
+		&p.BotID, &p.PodID, &p.SpenderID, &p.LLMModelID, &p.BudgetPeriod,
+		&p.TokenLimit, &p.TokensUsed, &resetNs, &pausedNs,
+	); err != nil {
+		return err
+	}
+	if resetNs > 0 {
+		p.ResetAt = fromNanos(resetNs)
+	}
+	if pausedNs > 0 {
+		p.PausedAt = fromNanos(pausedNs)
+	}
+	return nil
+}
+
+const botBudgetPauseCols = `bot_id, pod_id, spender_id, llm_model_id, budget_period, token_limit, tokens_used, reset_at, paused_at`
+
+// GetBotBudgetPause returns the durable budget pause row for botID, or (nil, nil) if none.
+func (s *SQLiteStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return nil, nil
+	}
+	var p model.BotBudgetPause
+	err := scanBotBudgetPause(s.db.QueryRowContext(ctx,
+		`SELECT `+botBudgetPauseCols+` FROM bot_budget_pauses WHERE bot_id = ?`,
+		botID,
+	), &p)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+// DeleteBotBudgetPause removes botID's durable budget pause row (idempotent).
+func (s *SQLiteStore) DeleteBotBudgetPause(ctx context.Context, botID string) error {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM bot_budget_pauses WHERE bot_id = ?`, botID)
+	return err
+}
+
+func (s *SQLiteStore) queryBotBudgetPauses(ctx context.Context, query string, args ...any) ([]model.BotBudgetPause, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.BotBudgetPause{}
+	for rows.Next() {
+		var p model.BotBudgetPause
+		if err := scanBotBudgetPause(rows, &p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListBotBudgetPauses returns every active bot_budget_pauses row ordered by reset_at.
+func (s *SQLiteStore) ListBotBudgetPauses(ctx context.Context) ([]model.BotBudgetPause, error) {
+	return s.queryBotBudgetPauses(ctx,
+		`SELECT `+botBudgetPauseCols+` FROM bot_budget_pauses ORDER BY reset_at ASC, paused_at ASC`,
+	)
+}
+
+// ListBotBudgetPausesByGrant returns active pause rows for a (spender, model)
+// pair. When llmModelID is empty, all pause rows for spenderUserID are returned.
+func (s *SQLiteStore) ListBotBudgetPausesByGrant(ctx context.Context, spenderUserID, llmModelID string) ([]model.BotBudgetPause, error) {
+	spenderUserID = strings.TrimSpace(spenderUserID)
+	llmModelID = strings.TrimSpace(llmModelID)
+	if spenderUserID == "" {
+		return []model.BotBudgetPause{}, nil
+	}
+	if llmModelID == "" {
+		return s.queryBotBudgetPauses(ctx,
+			`SELECT `+botBudgetPauseCols+` FROM bot_budget_pauses WHERE spender_id = ? ORDER BY paused_at ASC`,
+			spenderUserID,
+		)
+	}
+	return s.queryBotBudgetPauses(ctx,
+		`SELECT `+botBudgetPauseCols+` FROM bot_budget_pauses WHERE spender_id = ? AND llm_model_id = ? ORDER BY paused_at ASC`,
+		spenderUserID, llmModelID,
+	)
+}
+
+// ListBotBudgetPausesByPod returns all active pause rows belonging to podID.
+func (s *SQLiteStore) ListBotBudgetPausesByPod(ctx context.Context, podID string) ([]model.BotBudgetPause, error) {
+	podID = strings.TrimSpace(podID)
+	if podID == "" {
+		return []model.BotBudgetPause{}, nil
+	}
+	return s.queryBotBudgetPauses(ctx,
+		`SELECT `+botBudgetPauseCols+` FROM bot_budget_pauses WHERE pod_id = ? ORDER BY paused_at ASC`,
+		podID,
+	)
 }

@@ -57,6 +57,7 @@ type fakeStore struct {
 	users        map[string]model.User
 	llmEndpoints map[string]model.LLMEndpoint
 	llmModels    map[string]model.LLMModel
+	budgetPauses map[string]model.BotBudgetPause
 
 	pushDevices   map[string]model.PushDevice
 	pushPairCodes map[string]model.PushPairCode
@@ -1864,8 +1865,126 @@ func (s *fakeStore) QueryUserLLMUsage(ctx context.Context, q model.LLMUsageQuery
 	}, nil
 }
 
+func (s *fakeStore) QueryGrantPeriodSpend(ctx context.Context, spenderUserID, llmModelID, fromDay, toDay string) (int64, error) {
+	return 0, nil
+}
+
+func (s *fakeStore) QueryOwnerSharedLLMUsage(ctx context.Context, q model.OwnerSharedLLMUsageQuery) (model.OwnerSharedLLMUsageStoreReport, error) {
+	return model.OwnerSharedLLMUsageStoreReport{
+		Rows:      []model.OwnerSharedLLMUsageRow{},
+		ByPurpose: []model.LLMUsagePurposeRow{},
+		ByDay:     []model.LLMUsageDayRow{},
+	}, nil
+}
+
 func (s *fakeStore) RollupLLMUsage(ctx context.Context, now time.Time) (model.LLMUsageRollupResult, error) {
 	return model.LLMUsageRollupResult{}, nil
+}
+
+func (s *fakeStore) UpdateLLMGrantBudget(ctx context.Context, grantorUserID, llmModelID, granteeUserID string, tokenLimit int64, budgetPeriod string) (model.UserLLMGrant, error) {
+	return model.UserLLMGrant{}, model.ErrNotFound
+}
+
+func (s *fakeStore) RecordBudgetNoticeOnce(ctx context.Context, ownerUserID, granteeUserID, llmModelID, periodKey, threshold string, used, limit int64, sentAt time.Time) (bool, error) {
+	return false, nil
+}
+
+func (s *fakeStore) ClearBudgetNoticesForGrantPeriod(ctx context.Context, granteeUserID, llmModelID, periodKey string) error {
+	return nil
+}
+
+func (s *fakeStore) ListActiveBudgetNoticesForOwner(ctx context.Context, ownerUserID string, periodKeys []string) ([]model.LLMBudgetNotice, error) {
+	return []model.LLMBudgetNotice{}, nil
+}
+
+func (s *fakeStore) UpsertBotBudgetPause(ctx context.Context, pause model.BotBudgetPause) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.budgetPauses == nil {
+		s.budgetPauses = map[string]model.BotBudgetPause{}
+	}
+	s.budgetPauses[pause.BotID] = pause
+	return nil
+}
+
+func (s *fakeStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.budgetPauses == nil {
+		return nil, nil
+	}
+	p, ok := s.budgetPauses[botID]
+	if !ok {
+		return nil, nil
+	}
+	cp := p
+	return &cp, nil
+}
+
+func (s *fakeStore) DeleteBotBudgetPause(ctx context.Context, botID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.budgetPauses, botID)
+	return nil
+}
+
+func (s *fakeStore) ListBotBudgetPauses(ctx context.Context) ([]model.BotBudgetPause, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]model.BotBudgetPause, 0, len(s.budgetPauses))
+	for _, p := range s.budgetPauses {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (s *fakeStore) ListBotBudgetPausesByGrant(ctx context.Context, spenderUserID, llmModelID string) ([]model.BotBudgetPause, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []model.BotBudgetPause{}
+	for _, p := range s.budgetPauses {
+		if p.SpenderID == spenderUserID && (llmModelID == "" || p.LLMModelID == llmModelID) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) ListBotBudgetPausesByPod(ctx context.Context, podID string) ([]model.BotBudgetPause, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []model.BotBudgetPause{}
+	for _, p := range s.budgetPauses {
+		if p.PodID == podID {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) ListBudgetPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.MailboxEvent
+	for _, ev := range s.mailbox[botID] {
+		if ev.Status == model.MailboxPausedBudget {
+			out = append(out, *ev)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, ev := range s.mailbox[botID] {
+		if ev.Status == model.MailboxPausedBudget {
+			ev.Status = model.MailboxPending
+			n++
+		}
+	}
+	return n, nil
 }
 
 // ---------------------------------------------------------------------------

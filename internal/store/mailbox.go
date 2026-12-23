@@ -368,6 +368,63 @@ func (s *SQLiteStore) ResumePausedMailbox(ctx context.Context, botID string) (in
 	return int(n), nil
 }
 
+// ListBudgetPausedMailbox returns a bot's paused_budget events in FIFO order.
+func (s *SQLiteStore) ListBudgetPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC`,
+		botID, model.MailboxPausedBudget,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []model.MailboxEvent{}
+	for rows.Next() {
+		var ev model.MailboxEvent
+		if err := scanMailbox(rows, &ev); err != nil {
+			return nil, err
+		}
+		if encFlag {
+			if err := decryptMailboxPayload(&ev, dek, podID); err != nil {
+				return nil, err
+			}
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+// ResumeBudgetPausedMailbox moves a bot's paused_budget events back to pending
+// (preserving hop_count so budget pauses cannot bypass hop limits), returning
+// the number updated.
+func (s *SQLiteStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE mailbox_events SET status = ? WHERE bot_id = ? AND status = ?`,
+		model.MailboxPending, botID, model.MailboxPausedBudget,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
 // ListBotsWithPendingMailbox returns distinct bot IDs with pending events.
 func (s *SQLiteStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT bot_id FROM mailbox_events WHERE status = ?`, model.MailboxPending)

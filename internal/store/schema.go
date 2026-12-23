@@ -526,12 +526,15 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_llm_models_owner ON llm_models(owner_user_id);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_models_endpoint ON llm_models(endpoint_id);`,
 
-	// Admin-granted access to a model owned by an admin (populated in Stage 3).
+	// Admin-granted access to a model owned by an admin, with optional token
+	// budget per UTC calendar day or month (token_limit = 0 means unlimited).
 	`CREATE TABLE IF NOT EXISTS user_llm_grants (
 		id              TEXT PRIMARY KEY,
 		grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		grantor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		llm_model_id    TEXT NOT NULL REFERENCES llm_models(id) ON DELETE CASCADE,
+		token_limit     INTEGER NOT NULL DEFAULT 0,
+		budget_period   TEXT NOT NULL DEFAULT '',
 		created_at      INTEGER NOT NULL DEFAULT 0,
 		UNIQUE(grantee_user_id, llm_model_id)
 	);`,
@@ -587,6 +590,40 @@ var schemaStatements = []string{
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_spender ON llm_usage_daily(spender_user_id, day, llm_model_id);`,
 	`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_owner ON llm_usage_daily(endpoint_owner_user_id, day, llm_model_id, spender_user_id, purpose);`,
+
+	// Deduplication ledger for owner grant-budget notices (80% and limit),
+	// keyed by (grantee, model, period_key, threshold) so each threshold alerts
+	// the owner at most once per period. Stores IDs and counts only.
+	`CREATE TABLE IF NOT EXISTS llm_budget_notices (
+		owner_user_id   TEXT NOT NULL,
+		grantee_user_id TEXT NOT NULL,
+		llm_model_id    TEXT NOT NULL,
+		period_key      TEXT NOT NULL,
+		threshold       TEXT NOT NULL,
+		tokens_used     INTEGER NOT NULL DEFAULT 0,
+		token_limit     INTEGER NOT NULL DEFAULT 0,
+		sent_at         INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (grantee_user_id, llm_model_id, period_key, threshold)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_llm_budget_notices_owner ON llm_budget_notices(owner_user_id, period_key);`,
+
+	// Durable budget-exhaustion pause state per bot/task. Stores IDs, counts,
+	// and UTC timestamps only (model_label is resolved at read time for the
+	// viewer so private model names never leak into shared Pods or at rest).
+	`CREATE TABLE IF NOT EXISTS bot_budget_pauses (
+		bot_id        TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+		pod_id        TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		spender_id    TEXT NOT NULL DEFAULT '',
+		llm_model_id  TEXT NOT NULL,
+		budget_period TEXT NOT NULL DEFAULT '',
+		token_limit   INTEGER NOT NULL DEFAULT 0,
+		tokens_used   INTEGER NOT NULL DEFAULT 0,
+		reset_at      INTEGER NOT NULL DEFAULT 0,
+		paused_at     INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_bot_budget_pauses_grant ON bot_budget_pauses(spender_id, llm_model_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_bot_budget_pauses_pod ON bot_budget_pauses(pod_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_bot_budget_pauses_reset ON bot_budget_pauses(reset_at);`,
 
 	// Durable single-use bash/monitor command approval records.
 	// payload_json is sealed under the Pod DEK on encrypted Pods; status,

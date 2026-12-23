@@ -624,11 +624,82 @@ func (s *SQLiteStore) GrantLLMModel(ctx context.Context, granteeUserID, grantorU
 	var g model.UserLLMGrant
 	var createdAt int64
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, created_at FROM user_llm_grants WHERE grantee_user_id = ? AND llm_model_id = ?`,
+		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, token_limit, budget_period, created_at FROM user_llm_grants WHERE grantee_user_id = ? AND llm_model_id = ?`,
 		granteeUserID, llmModelID,
-	).Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &createdAt); err != nil {
+	).Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &g.TokenLimit, &g.BudgetPeriod, &createdAt); err != nil {
 		return model.UserLLMGrant{}, err
 	}
+	g.CreatedAt = fromNanos(createdAt)
+	return g, nil
+}
+
+// UpdateLLMGrantBudget sets or clears the per-period token budget on an
+// existing grant owned by grantorUserID. When the budget is raised, removed,
+// or switched to a different period, current-period notice dedup rows for this
+// (grantee, model) pair are cleared so threshold alerts re-evaluate cleanly.
+func (s *SQLiteStore) UpdateLLMGrantBudget(ctx context.Context, grantorUserID, llmModelID, granteeUserID string, tokenLimit int64, budgetPeriod string) (model.UserLLMGrant, error) {
+	grantorUserID = strings.TrimSpace(grantorUserID)
+	llmModelID = strings.TrimSpace(llmModelID)
+	granteeUserID = strings.TrimSpace(granteeUserID)
+	if grantorUserID == "" || llmModelID == "" || granteeUserID == "" {
+		return model.UserLLMGrant{}, ErrNotFound
+	}
+	normLimit, normPeriod, err := model.ValidateGrantBudget(tokenLimit, budgetPeriod)
+	if err != nil {
+		return model.UserLLMGrant{}, err
+	}
+	if _, err := s.GetLLMModelForOwner(ctx, grantorUserID, llmModelID); err != nil {
+		return model.UserLLMGrant{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.UserLLMGrant{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var g model.UserLLMGrant
+	var createdAt int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, token_limit, budget_period, created_at
+		   FROM user_llm_grants
+		  WHERE grantor_user_id = ? AND llm_model_id = ? AND grantee_user_id = ?`,
+		grantorUserID, llmModelID, granteeUserID,
+	).Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &g.TokenLimit, &g.BudgetPeriod, &createdAt); err != nil {
+		if err == sql.ErrNoRows {
+			return model.UserLLMGrant{}, ErrNotFound
+		}
+		return model.UserLLMGrant{}, err
+	}
+
+	oldLimit := g.TokenLimit
+	oldPeriod := g.BudgetPeriod
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_llm_grants SET token_limit = ?, budget_period = ? WHERE id = ?`,
+		normLimit, normPeriod, g.ID,
+	); err != nil {
+		return model.UserLLMGrant{}, err
+	}
+
+	// Clear notice dedup rows when the budget is relaxed (removed or raised)
+	// or changes period, so stale alerts clear immediately and fresh alerts can
+	// fire if spend later reaches the new threshold.
+	relaxed := normLimit == 0 || (oldLimit > 0 && normLimit > oldLimit) || normPeriod != oldPeriod
+	if relaxed {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM llm_budget_notices WHERE grantee_user_id = ? AND llm_model_id = ?`,
+			granteeUserID, llmModelID,
+		); err != nil {
+			return model.UserLLMGrant{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return model.UserLLMGrant{}, err
+	}
+	g.TokenLimit = normLimit
+	g.BudgetPeriod = normPeriod
 	g.CreatedAt = fromNanos(createdAt)
 	return g, nil
 }
@@ -863,7 +934,7 @@ func (s *SQLiteStore) ListLLMGrantsByGrantor(ctx context.Context, grantorUserID 
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT g.id, g.llm_model_id, m.display_name, m.model_id,
 		        g.grantee_user_id, u.username, u.display_name, u.disabled,
-		        m.enabled, e.enabled, g.created_at
+		        m.enabled, e.enabled, g.token_limit, g.budget_period, g.created_at
 		   FROM user_llm_grants g
 		   JOIN llm_models m ON m.id = g.llm_model_id
 		   JOIN llm_endpoints e ON e.id = m.endpoint_id
@@ -884,7 +955,7 @@ func (s *SQLiteStore) ListLLMGrantsByGrantor(ctx context.Context, grantorUserID 
 		if err := rows.Scan(
 			&item.ID, &item.LLMModelID, &item.ModelDisplayName, &item.WireModelID,
 			&item.GranteeUserID, &item.GranteeUsername, &item.GranteeDisplayName, &disabledInt,
-			&mEnabled, &eEnabled, &createdAt,
+			&mEnabled, &eEnabled, &item.TokenLimit, &item.BudgetPeriod, &createdAt,
 		); err != nil {
 			return nil, err
 		}
@@ -910,7 +981,8 @@ func (s *SQLiteStore) ListLLMGrantsForModel(ctx context.Context, grantorUserID, 
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT g.id, g.llm_model_id, g.grantee_user_id, u.username, u.display_name, u.disabled, g.created_at,
+		`SELECT g.id, g.llm_model_id, g.grantee_user_id, u.username, u.display_name, u.disabled,
+		        g.token_limit, g.budget_period, g.created_at,
 		        (SELECT COUNT(*)
 		           FROM bots b
 		           JOIN pods p ON p.id = b.pod_id
@@ -941,7 +1013,7 @@ func (s *SQLiteStore) ListLLMGrantsForModel(ctx context.Context, grantorUserID, 
 		if err := rows.Scan(
 			&item.ID, &item.LLMModelID, &item.GranteeUserID,
 			&item.GranteeUsername, &item.GranteeDisplayName, &disabledInt,
-			&createdAt, &item.BotCount,
+			&item.TokenLimit, &item.BudgetPeriod, &createdAt, &item.BotCount,
 		); err != nil {
 			return nil, err
 		}
@@ -961,7 +1033,7 @@ func (s *SQLiteStore) ListLLMGrantsForEndpoint(ctx context.Context, grantorUserI
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT g.id, g.llm_model_id, g.grantee_user_id, u.username, u.display_name, u.disabled, g.created_at
+		`SELECT g.id, g.llm_model_id, g.grantee_user_id, u.username, u.display_name, u.disabled, g.token_limit, g.budget_period, g.created_at
 		   FROM user_llm_grants g
 		   JOIN llm_models m ON m.id = g.llm_model_id
 		   JOIN users u ON u.id = g.grantee_user_id
@@ -980,7 +1052,8 @@ func (s *SQLiteStore) ListLLMGrantsForEndpoint(ctx context.Context, grantorUserI
 		var createdAt int64
 		if err := rows.Scan(
 			&item.ID, &item.LLMModelID, &item.GranteeUserID,
-			&item.GranteeUsername, &item.GranteeDisplayName, &disabledInt, &createdAt,
+			&item.GranteeUsername, &item.GranteeDisplayName, &disabledInt,
+			&item.TokenLimit, &item.BudgetPeriod, &createdAt,
 		); err != nil {
 			return nil, err
 		}
@@ -998,7 +1071,7 @@ func (s *SQLiteStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID
 		return []model.UserLLMGrant{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, created_at FROM user_llm_grants WHERE grantee_user_id = ? ORDER BY created_at ASC`,
+		`SELECT id, grantee_user_id, grantor_user_id, llm_model_id, token_limit, budget_period, created_at FROM user_llm_grants WHERE grantee_user_id = ? ORDER BY created_at ASC`,
 		granteeUserID,
 	)
 	if err != nil {
@@ -1009,7 +1082,7 @@ func (s *SQLiteStore) ListLLMGrantsForGrantee(ctx context.Context, granteeUserID
 	for rows.Next() {
 		var g model.UserLLMGrant
 		var createdAt int64
-		if err := rows.Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &createdAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.GranteeUserID, &g.GrantorUserID, &g.LLMModelID, &g.TokenLimit, &g.BudgetPeriod, &createdAt); err != nil {
 			return nil, err
 		}
 		g.CreatedAt = fromNanos(createdAt)
@@ -1158,6 +1231,8 @@ func (s *SQLiteStore) ListAccessibleLLMModels(ctx context.Context, userID string
 			GrantorUserID:      g.GrantorUserID,
 			GrantorUsername:    gu.Username,
 			GrantorDisplayName: gu.DisplayName,
+			TokenLimit:         g.TokenLimit,
+			BudgetPeriod:       g.BudgetPeriod,
 		})
 	}
 	return out, nil
@@ -1188,10 +1263,12 @@ func (s *SQLiteStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRo
 		return nil, err
 	}
 	var grantorID string
+	var tokenLimit int64
+	var budgetPeriod string
 	gerr := s.db.QueryRowContext(ctx,
-		`SELECT grantor_user_id FROM user_llm_grants WHERE grantee_user_id = ? AND llm_model_id = ?`,
+		`SELECT grantor_user_id, token_limit, budget_period FROM user_llm_grants WHERE grantee_user_id = ? AND llm_model_id = ?`,
 		userID, modelRowID,
-	).Scan(&grantorID)
+	).Scan(&grantorID, &tokenLimit, &budgetPeriod)
 	if gerr != nil {
 		if gerr == sql.ErrNoRows {
 			return nil, ErrNotFound
@@ -1217,6 +1294,8 @@ func (s *SQLiteStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRo
 		GrantorUserID:      grantorID,
 		GrantorUsername:    grantor.Username,
 		GrantorDisplayName: grantor.DisplayName,
+		TokenLimit:         tokenLimit,
+		BudgetPeriod:       budgetPeriod,
 	}, nil
 }
 

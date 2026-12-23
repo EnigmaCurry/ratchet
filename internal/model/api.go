@@ -286,6 +286,7 @@ type ThreadResponse struct {
 	Checkpoints      []Checkpoint         `json:"checkpoints"`
 	PausedEvents     []MailboxEvent       `json:"paused_events"`
 	PendingApprovals []BashApprovalPrompt `json:"pending_approvals,omitempty"`
+	BudgetPause      *BotBudgetPause      `json:"budget_pause,omitempty"`
 	Live             *BotLiveState        `json:"live,omitempty"`
 }
 

@@ -47,10 +47,14 @@ var (
 // It intentionally does NOT match ErrBotModelUnavailable or ErrNoLLMConfigured
 // so task fallback never silently switches models on budget exhaustion.
 type GrantBudgetExceededError struct {
-	BotID      string
-	ModelRowID string
-	ModelLabel string
-	Reason     string
+	BotID        string
+	ModelRowID   string
+	ModelLabel   string
+	BudgetPeriod string // "day" | "month"
+	TokenLimit   int64
+	TokensUsed   int64
+	ResetAt      time.Time
+	Reason       string
 }
 
 func (e *GrantBudgetExceededError) Error() string {
@@ -202,17 +206,21 @@ type LLMModel struct {
 // endpoint_id, base URL, API key metadata, and probe/test diagnostics, exposing
 // only display metadata and the sharing admin's display/username label.
 type GrantedLLMModelView struct {
-	ID                     string `json:"id"`
-	ModelID                string `json:"model_id"`
-	DisplayName            string `json:"display_name"`
-	SharedBy               string `json:"shared_by,omitempty"`
-	EndpointGroup          string `json:"endpoint_group,omitempty"`
-	ContextWindow          int    `json:"context_window"`
-	MaxTokens              int    `json:"max_tokens"`
-	SupportsTools          bool   `json:"supports_tools"`
-	SupportsVision         bool   `json:"supports_vision"`
-	DefaultReasoningEffort string `json:"default_reasoning_effort"`
-	Enabled                bool   `json:"enabled"`
+	ID                     string    `json:"id"`
+	ModelID                string    `json:"model_id"`
+	DisplayName            string    `json:"display_name"`
+	SharedBy               string    `json:"shared_by,omitempty"`
+	EndpointGroup          string    `json:"endpoint_group,omitempty"`
+	ContextWindow          int       `json:"context_window"`
+	MaxTokens              int       `json:"max_tokens"`
+	SupportsTools          bool      `json:"supports_tools"`
+	SupportsVision         bool      `json:"supports_vision"`
+	DefaultReasoningEffort string    `json:"default_reasoning_effort"`
+	Enabled                bool      `json:"enabled"`
+	TokenLimit             int64     `json:"token_limit,omitempty"`
+	BudgetPeriod           string    `json:"budget_period,omitempty"`
+	PeriodUsedTokens       int64     `json:"period_used_tokens,omitempty"`
+	PeriodResetAt          time.Time `json:"period_reset_at,omitempty"`
 }
 
 // LLMModelGrantInfo is returned to a model's owning admin when listing who
@@ -226,6 +234,10 @@ type LLMModelGrantInfo struct {
 	GranteeDisplayName string    `json:"grantee_display_name"`
 	GranteeDisabled    bool      `json:"grantee_disabled"`
 	BotCount           int       `json:"bot_count"`
+	TokenLimit         int64     `json:"token_limit,omitempty"`
+	BudgetPeriod       string    `json:"budget_period,omitempty"`
+	PeriodUsedTokens   int64     `json:"period_used_tokens,omitempty"`
+	PeriodResetAt      time.Time `json:"period_reset_at,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 
@@ -244,6 +256,8 @@ type AdminGrantorGrantInfo struct {
 	GranteeDisabled    bool      `json:"grantee_disabled"`
 	Enabled            bool      `json:"enabled"`
 	Dormant            bool      `json:"dormant"`
+	TokenLimit         int64     `json:"token_limit,omitempty"`
+	BudgetPeriod       string    `json:"budget_period,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 
@@ -256,15 +270,19 @@ type AccessibleLLMModel struct {
 	GrantorUserID      string
 	GrantorUsername    string
 	GrantorDisplayName string
+	TokenLimit         int64
+	BudgetPeriod       string
 }
 
 // UserLLMGrant records an admin granting a user access to one of the admin's
-// LLM models (populated in Stage 3; schema is created in Stage 1).
+// LLM models, with an optional per-period token budget.
 type UserLLMGrant struct {
 	ID            string    `json:"id"`
 	GranteeUserID string    `json:"grantee_user_id"`
 	GrantorUserID string    `json:"grantor_user_id"`
 	LLMModelID    string    `json:"llm_model_id"`
+	TokenLimit    int64     `json:"token_limit,omitempty"`
+	BudgetPeriod  string    `json:"budget_period,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
@@ -306,6 +324,8 @@ type LLMTarget struct {
 	SupportsVision         bool               `json:"-"`
 	DefaultReasoningEffort string             `json:"-"`
 	Granted                bool               `json:"-"`
+	GrantTokenLimit        int64              `json:"-"`
+	GrantBudgetPeriod      string             `json:"-"`
 	IsEnvFallback          bool               `json:"-"`
 	IsTaskOverride         bool               `json:"-"`
 	RequireTools           bool               `json:"-"`
