@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -18,7 +19,12 @@ type UserQuota struct {
 	MaxTotalMemoryMB int64
 }
 
+// runningPodUsage is a Pod's entry in runningPods: what it takes of its owner's
+// quota. booting is set from the quota check of its start (reservePodQuota) until
+// its container runs. seq tells one entry of a Pod from the next.
 type runningPodUsage struct {
+	seq           uint64
+	booting       bool
 	ownerUserID   string
 	containerName string
 	cpus          float64
@@ -136,23 +142,46 @@ func (m *SandboxManager) effectiveUserQuota(ctx context.Context, userID string) 
 	return q
 }
 
-func (m *SandboxManager) recordRunningPod(pod model.Pod) {
-	key := podKey(pod)
-	owner := strings.TrimSpace(pod.OwnerUserID)
-	if owner == "" {
-		owner = strings.TrimSpace(pod.CreatedBy)
+// quotaOwner is the user whose quota pod counts against, or "".
+func quotaOwner(pod model.Pod) string {
+	if owner := strings.TrimSpace(pod.OwnerUserID); owner != "" {
+		return owner
 	}
+	return strings.TrimSpace(pod.CreatedBy)
+}
+
+func (m *SandboxManager) recordRunningPod(pod model.Pod) {
 	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	m.setRunningPodLocked(pod, false)
+}
+
+// setRunningPodLocked replaces pod's entry and returns its seq. Caller must hold
+// m.runningMu.
+func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool) uint64 {
 	if m.runningPods == nil {
 		m.runningPods = map[string]runningPodUsage{}
 	}
-	m.runningPods[key] = runningPodUsage{
-		ownerUserID:   owner,
+	m.runningSeq++
+	m.runningPods[podKey(pod)] = runningPodUsage{
+		seq:           m.runningSeq,
+		booting:       booting,
+		ownerUserID:   quotaOwner(pod),
 		containerName: PodContainerName(pod),
 		cpus:          m.effectiveCPULimit(pod),
 		memoryMB:      m.effectiveMemoryLimitMB(pod),
 	}
-	m.runningMu.Unlock()
+	return m.runningSeq
+}
+
+// dropRunningPod removes the entry of the Pod with this key, unless it is no longer
+// the one with seq.
+func (m *SandboxManager) dropRunningPod(key string, seq uint64) {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	if m.runningPods[key].seq == seq {
+		delete(m.runningPods, key)
+	}
 }
 
 func (m *SandboxManager) clearRunningPod(pod model.Pod) {
@@ -161,66 +190,70 @@ func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 	m.runningMu.Unlock()
 }
 
-func (m *SandboxManager) checkUserQuotaForBoot(ctx context.Context, pod model.Pod) error {
-	owner := strings.TrimSpace(pod.OwnerUserID)
+// reservePodQuota checks that pod fits into its owner's quota next to their other
+// Pods, running or on the way to it, and takes its place there at once, so of
+// several started together no more pass than the quota allows. recordRunningPod
+// makes the place permanent once the container runs. Call release when the start is
+// over: it gives the place back if that did not happen. runningMu is held only to
+// look at the entries, never while waiting for the engine or another lock.
+func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (release func(), err error) {
+	owner := quotaOwner(pod)
 	if owner == "" {
-		owner = strings.TrimSpace(pod.CreatedBy)
+		return func() {}, nil
 	}
-	if owner == "" {
-		return nil
-	}
+	selfKey := podKey(pod)
 	q := m.effectiveUserQuota(ctx, owner)
-	if q.MaxRunningPods <= 0 && q.MaxTotalCPUs <= 0 && q.MaxTotalMemoryMB <= 0 {
-		return nil
+	if q.MaxRunningPods > 0 || q.MaxTotalCPUs > 0 || q.MaxTotalMemoryMB > 0 {
+		m.pruneStoppedPods(ctx, owner, selfKey)
 	}
 
-	selfKey := podKey(pod)
 	m.runningMu.Lock()
-	var others []struct {
-		key   string
-		usage runningPodUsage
-	}
+	defer m.runningMu.Unlock()
+	runningCount := 0
+	var usedCPUs float64
+	var usedMemMB int64
 	for k, u := range m.runningPods {
 		if k == selfKey || u.ownerUserID != owner {
 			continue
 		}
-		others = append(others, struct {
-			key   string
-			usage runningPodUsage
-		}{k, u})
-	}
-	m.runningMu.Unlock()
-
-	runningCount := 0
-	var usedCPUs float64
-	var usedMemMB int64
-	for _, o := range others {
-		// Verify container is still running; prune stale entries so a crashed
-		// container never permanently counts against a user's quota.
-		if insp, err := m.docker.InspectContainer(ctx, o.usage.containerName); err != nil || !insp.State.Running {
-			m.runningMu.Lock()
-			delete(m.runningPods, o.key)
-			m.runningMu.Unlock()
-			continue
-		}
 		runningCount++
-		usedCPUs += o.usage.cpus
-		usedMemMB += o.usage.memoryMB
+		usedCPUs += u.cpus
+		usedMemMB += u.memoryMB
 	}
-
 	if q.MaxRunningPods > 0 && runningCount >= q.MaxRunningPods {
-		return fmt.Errorf("%w: max running pods (%d/%d) reached; wait for an idle Pod to stop or increase user quota",
+		return nil, fmt.Errorf("%w: max running pods (%d/%d) reached; wait for an idle Pod to stop or increase user quota",
 			model.ErrUserQuotaExceeded, runningCount, q.MaxRunningPods)
 	}
 	podCPUs := m.effectiveCPULimit(pod)
 	if q.MaxTotalCPUs > 0 && usedCPUs+podCPUs > q.MaxTotalCPUs {
-		return fmt.Errorf("%w: aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
+		return nil, fmt.Errorf("%w: aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
 			model.ErrUserQuotaExceeded, usedCPUs, podCPUs, q.MaxTotalCPUs)
 	}
 	podMemMB := m.effectiveMemoryLimitMB(pod)
 	if q.MaxTotalMemoryMB > 0 && usedMemMB+podMemMB > q.MaxTotalMemoryMB {
-		return fmt.Errorf("%w: aggregate memory quota exceeded (%d + %d > %d MiB)",
+		return nil, fmt.Errorf("%w: aggregate memory quota exceeded (%d + %d > %d MiB)",
 			model.ErrUserQuotaExceeded, usedMemMB, podMemMB, q.MaxTotalMemoryMB)
 	}
-	return nil
+	seq := m.setRunningPodLocked(pod, true)
+	return func() { m.dropRunningPod(selfKey, seq) }, nil
+}
+
+// pruneStoppedPods drops the entries of owner's Pods, except selfKey, whose
+// container is gone or stopped, so a crashed one never counts against the quota for
+// good. One the engine says nothing about counts as running.
+func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey string) {
+	m.runningMu.Lock()
+	others := map[string]runningPodUsage{}
+	for k, u := range m.runningPods {
+		if k != selfKey && u.ownerUserID == owner && !u.booting {
+			others[k] = u
+		}
+	}
+	m.runningMu.Unlock()
+	for k, u := range others {
+		insp, err := m.docker.InspectContainer(ctx, u.containerName)
+		if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
+			m.dropRunningPod(k, u.seq)
+		}
+	}
 }

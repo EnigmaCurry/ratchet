@@ -3,8 +3,13 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
@@ -49,5 +54,127 @@ func TestTenantIsolatedResourceNamesAndUserQuotas(t *testing.T) {
 	}
 	if err := mgr.EnsurePodResources(ctx, pAlice2); err != nil {
 		t.Fatalf("EnsurePodResources alice #2 after reset: %v", err)
+	}
+}
+
+// TestRunningPodLimitUnderConcurrency starts three Pods of one user at once with
+// a limit of one. Each waits, at the create of its first container, until all have come
+// that far or been refused: only one may run, and the limit is free again
+// however its start or its run ends.
+func TestRunningPodLimitUnderConcurrency(t *testing.T) {
+	ctx := context.Background()
+	importPod := func(m *SandboxManager, pod model.Pod) error {
+		return m.ImportWorkspace7z(ctx, pod, strings.NewReader("a"), nil)
+	}
+	start := func(m *SandboxManager, pod model.Pod) error { return m.EnsurePodResources(ctx, pod) }
+	for name, call := range map[string]func(*SandboxManager, model.Pod) error{"starts": start, "imports": importPod} {
+		for _, by := range []string{"pods", "cpus", "memory"} {
+			t.Run(name+" by "+by, func(t *testing.T) {
+				m, f := newTestManager(t, "", func(c *config.Config) {
+					switch by {
+					case "pods":
+						c.DefaultUserMaxRunningPods = 1
+					case "cpus":
+						c.DefaultUserMaxCPUs = 1.5
+					case "memory":
+						c.DefaultUserMaxMemoryMB = 600
+					}
+				})
+				var pods []model.Pod
+				for _, s := range []string{"a", "b", "c"} {
+					pod := testPod(s)
+					pod.OwnerUserID, pod.CPULimit, pod.MemoryLimitMB = "u", 1, 512
+					pods = append(pods, pod)
+				}
+				var here atomic.Int32
+				all := make(chan struct{})
+				arrive := func() {
+					if here.Add(1) == int32(len(pods)) {
+						close(all)
+					}
+				}
+				f.requestHook = func(_, path string) int {
+					if path == "/containers/create" {
+						arrive()
+						<-all
+					}
+					return 0
+				}
+				errs := make([]error, len(pods))
+				var wg sync.WaitGroup
+				for i, pod := range pods {
+					wg.Go(func() {
+						if errs[i] = call(m, pod); errs[i] != nil {
+							arrive()
+						}
+					})
+				}
+				wg.Wait()
+				running := 0
+				for i, err := range errs {
+					if err == nil {
+						running++
+						if err := m.RemovePodResources(ctx, pods[i], true); err != nil {
+							t.Fatal(err)
+						}
+						pods[i].ID += "-new"
+					} else if !errors.Is(err, model.ErrUserQuotaExceeded) {
+						t.Errorf("Pod %s: %v", pods[i].Slug, err)
+					}
+				}
+				if running != 1 {
+					t.Fatalf("%d Pods ran at once, want 1", running)
+				}
+				// The delete, a stop and a start that fails give the place back.
+				for _, pod := range pods {
+					f.requestHook = func(_, path string) int {
+						if path == "/containers/create" {
+							return http.StatusInternalServerError
+						}
+						return 0
+					}
+					if err := m.EnsurePodResources(ctx, pod); err == nil || errors.Is(err, model.ErrUserQuotaExceeded) {
+						t.Fatalf("Pod %s: %v, want the engine's error", pod.Slug, err)
+					}
+					f.requestHook = nil
+				}
+				for _, pod := range pods {
+					if err := m.EnsurePodResources(ctx, pod); err != nil {
+						t.Fatalf("Pod %s: %v", pod.Slug, err)
+					}
+					if err := m.ResetPodVM(ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestRunningPodCountsWhileTheEngineIsSilent: a Pod is not taken for a stopped one
+// because the engine could not be asked, and one that did stop is.
+func TestRunningPodCountsWhileTheEngineIsSilent(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods = 1 })
+	a, b := testPod("a"), testPod("b")
+	a.OwnerUserID, b.OwnerUserID = "u", "u"
+	if err := m.EnsurePodResources(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	f.requestHook = func(_, path string) int {
+		if path == "/containers/"+PodContainerName(a)+"/json" {
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	if err := m.EnsurePodResources(ctx, b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+		t.Fatalf("second Pod: %v, want ErrUserQuotaExceeded", err)
+	}
+	f.requestHook = nil
+	f.mu.Lock()
+	f.containers[PodContainerName(a)].running = false
+	f.mu.Unlock()
+	if err := m.EnsurePodResources(ctx, b); err != nil {
+		t.Fatalf("second Pod once the first crashed: %v", err)
 	}
 }

@@ -148,6 +148,7 @@ type SandboxManager struct {
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
 	runningMu       sync.Mutex
 	runningPods     map[string]runningPodUsage
+	runningSeq      uint64
 
 	// Volume usage measurement state (volume_usage.go), guarded by volUsageMu.
 	volUsageMu       sync.Mutex
@@ -847,10 +848,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas
-	// before creating any new containers.
-	if err := m.checkUserQuotaForBoot(ctx, pod); err != nil {
+	// before creating any new containers. From here on this start holds its place.
+	releaseQuota, err := m.reservePodQuota(ctx, pod)
+	if err != nil {
 		return "", err
 	}
+	defer releaseQuota()
 
 	// 4. Create (building custom Pod image or pulling base image on 404) and
 	// start a fresh container (plus ratchet-fw sidecar in standard/strict).
