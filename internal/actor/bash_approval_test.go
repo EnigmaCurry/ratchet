@@ -29,8 +29,9 @@ func (c *capturePushNotifier) NotifyBotEvent(_ context.Context, ev model.PushEve
 	c.mu.Unlock()
 }
 
-func (c *capturePushNotifier) SendTest(_ context.Context, _, _ string) error { return nil }
-func (c *capturePushNotifier) Close() error                                  { return nil }
+func (c *capturePushNotifier) NotifyUserEvent(_ context.Context, _ string, _ model.PushPayload) {}
+func (c *capturePushNotifier) SendTest(_ context.Context, _, _ string) error                    { return nil }
+func (c *capturePushNotifier) Close() error                                                     { return nil }
 
 func (c *capturePushNotifier) list() []model.PushEvent {
 	c.mu.Lock()

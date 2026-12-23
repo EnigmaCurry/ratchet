@@ -170,6 +170,7 @@ type PushPayload struct {
 // program against this interface; cmd/ratchet wires the single shared instance.
 type PushNotifier interface {
 	NotifyBotEvent(ctx context.Context, ev PushEvent)
+	NotifyUserEvent(ctx context.Context, userID string, payload PushPayload)
 	SendTest(ctx context.Context, user, deviceID string) error
 	Close() error
 }

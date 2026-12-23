@@ -184,6 +184,59 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 	}
 }
 
+// NotifyUserEvent dispatches an account-scoped alert notification (such as a
+// shared-model budget threshold alert) to every active push device belonging
+// to userID, respecting the user's global push enabled setting. It intentionally
+// carries no bot or Pod identifiers.
+func (n *Notifier) NotifyUserEvent(ctx context.Context, userID string, payload model.PushPayload) {
+	userID = strings.TrimSpace(userID)
+	if n.store == nil || userID == "" {
+		return
+	}
+	prefs := model.DefaultPushPreferences()
+	if us, err := n.store.GetUserSettings(ctx, userID); err == nil && us != nil {
+		prefs = model.NormalizePushPreferences(us.PushPrefsJSON)
+	}
+	if !prefs.Enabled {
+		return
+	}
+	devices, err := n.store.ListPushDevicesByUser(ctx, userID)
+	if err != nil || len(devices) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	if payload.V == 0 {
+		payload.V = 1
+	}
+	if strings.TrimSpace(payload.ID) == "" {
+		payload.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(payload.Kind) == "" {
+		payload.Kind = "alert"
+	}
+	if strings.TrimSpace(payload.DeepLink) == "" {
+		payload.DeepLink = "/"
+	}
+	if strings.TrimSpace(payload.TS) == "" {
+		payload.TS = now.Format(time.RFC3339)
+	}
+	payload.Body = stripPlainText(payload.Body)
+	payloadJSON, _ := json.Marshal(payload)
+	eventAt, err := time.Parse(time.RFC3339, payload.TS)
+	if err != nil {
+		eventAt = now
+	}
+	for _, dev := range devices {
+		if dev.Status != model.PushDeviceStatusActive {
+			continue
+		}
+		if n.store.UpdatePushDeviceLatestEvent(ctx, dev.ID, payload.ID, eventAt, string(payloadJSON)) != nil {
+			continue
+		}
+		n.enqueue(pushJob{device: dev, payload: payload})
+	}
+}
+
 type userPresenceChecker interface {
 	IsBotFocusedByUser(userID, botID string) bool
 }

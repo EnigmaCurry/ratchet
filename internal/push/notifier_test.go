@@ -680,3 +680,54 @@ func TestMultiTilePresenceSuppressesAllVisibleTilesAndClearsOnUpdateOrDisconnect
 		t.Fatalf("expected push for bot-1 after disconnect, got %q", p.BotID)
 	}
 }
+
+func TestNotifyUserEventIsolationAndPreferences(t *testing.T) {
+	ctx := context.Background()
+	st := newDeviceStore(t)
+
+	ownerRec := &pushRecorder{statusCode: http.StatusCreated}
+	bobRec := &pushRecorder{statusCode: http.StatusCreated}
+	ownerSrv := httptest.NewServer(http.HandlerFunc(ownerRec.handler))
+	defer ownerSrv.Close()
+	bobSrv := httptest.NewServer(http.HandlerFunc(bobRec.handler))
+	defer bobSrv.Close()
+
+	_, ownerPriv, ownerAuth := newDevice(t, st, "owner", ownerSrv.URL)
+	_, _, _ = newDevice(t, st, "bob", bobSrv.URL)
+
+	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, st, nil, nil)
+	n.backoff = nil
+
+	n.NotifyUserEvent(ctx, "owner", model.PushPayload{
+		Kind:     "alert",
+		Title:    "Shared model budget at 80%",
+		Body:     "alice has used 800 / 1000 tokens on Shared Qwen",
+		DeepLink: "/#/account/llm",
+	})
+	waitFor(t, func() bool { return ownerRec.count() == 1 }, "owner user-event push")
+	if bobRec.count() != 0 {
+		t.Fatalf("expected 0 pushes for bob, got %d", bobRec.count())
+	}
+	var got model.PushPayload
+	if err := json.Unmarshal(decryptRFC8291(t, ownerRec.lastBody(), ownerPriv, ownerAuth), &got); err != nil {
+		t.Fatalf("decrypt owner payload: %v", err)
+	}
+	if got.Title != "Shared model budget at 80%" || got.BotID != "" || got.PodID != "" {
+		t.Fatalf("unexpected user event payload: %+v", got)
+	}
+
+	// Disabling push suppresses NotifyUserEvent too.
+	_ = st.UpsertUserSettings(ctx, model.UserSettings{
+		User:          "owner",
+		PushPrefsJSON: `{"enabled":false}`,
+	})
+	n.NotifyUserEvent(ctx, "owner", model.PushPayload{
+		Kind:  "alert",
+		Title: "Should not send",
+		Body:  "disabled",
+	})
+	_ = n.Close()
+	if ownerRec.count() != 1 {
+		t.Fatalf("expected push disabled to suppress NotifyUserEvent, got %d sends", ownerRec.count())
+	}
+}
