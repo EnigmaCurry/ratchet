@@ -4905,18 +4905,19 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	return m.applyPodLimitsLocked(ctx, ps, pod)
 }
 
-// ChangePodLimits stores new limits with save, which returns the Pod as stored, and
-// applies them. pod is the Pod as it is, with the new limits. If it runs, and they
-// would take its owner over their quota, save is not called and the error is a
+// ChangePodLimits stores new limits, or a new name, with save, which returns the Pod as
+// stored, and applies them. pod is the Pod as it is, with the new limits. If it runs,
+// and they would take its owner over their quota, save is not called and the error is a
 // model.ErrUserQuotaExceeded; those of a stopped Pod are checked when it starts. No
 // start of the Pod comes between the check and the change. Once they are stored, a
 // failure to apply them is only logged: the container then goes on with, and counts
-// with, those it has.
+// with, those it has. The container of a Pod that got a new name is removed: it has the
+// old one, so nothing would find it any more.
 func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
 	ps := m.getPodState(podKey(pod))
 	lctx, unlock := ps.lock(ctx)
 	defer unlock()
-	undo := func() {}
+	undo, runs := func() {}, false
 	insp, err := m.inspectPodContainer(lctx, pod)
 	switch {
 	case errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running):
@@ -4927,6 +4928,7 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 		m.runningMu.Unlock()
 		undo, err = m.reserveLimits(lctx, pod, u.cpus, u.memoryMB)
 	default:
+		runs = true
 		cpus, memMB := m.containerLimits(pod, insp)
 		undo, err = m.reserveLimits(lctx, pod, cpus, memMB)
 	}
@@ -4937,6 +4939,17 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 	if err != nil {
 		undo()
 		return updated, err
+	}
+	if PodContainerName(updated) != PodContainerName(pod) {
+		if runs {
+			ps.containerID = insp.ID // or, if it cannot be removed, it would be forgotten
+		}
+		if err := m.dropContainerLocked(lctx, ps, pod); err != nil && !errors.Is(err, ErrForeignInstance) {
+			log.Printf("ratchet [WARN] Pod %q: it has a new name, and its old container still runs: %v", podKey(pod), err)
+			return updated, nil // the reaper tries again
+		}
+		m.removePodFirewallLocked(lctx, ps, pod)
+		markJobsKilledLocked(ps)
 	}
 	if err := m.applyPodLimitsLocked(lctx, ps, updated); err != nil {
 		log.Printf("ratchet [WARN] Pod %q: its new limits are stored but not applied: %v", podKey(pod), err)

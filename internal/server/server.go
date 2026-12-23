@@ -1728,9 +1728,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 
 	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
-	newLimits := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB)
-	if newLimits {
+	limitsOrSlug := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB || req.Slug != existing.Slug)
+	if limitsOrSlug {
 		// Those of a running Pod must fit into its owner's quota, or nothing is saved.
+		// The slug is in the container's name: the one with the old name has to go.
 		store, next := save, existing
 		next.CPULimit, next.MemoryLimitMB = req.CPULimit, req.MemoryLimitMB
 		save = func(ctx context.Context) (model.Pod, error) {
@@ -1767,7 +1768,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.ClosePodCDPSessions(updated.ID)
 	}
 	if s.deps.Sandbox != nil {
-		if !newLimits {
+		if !limitsOrSlug {
 			if aerr := s.deps.Sandbox.ApplyPodLimits(r.Context(), updated); aerr != nil {
 				log.Printf("ratchet [WARN] pod %s: apply its CPU and memory limits: %v", updated.Slug, aerr)
 			}

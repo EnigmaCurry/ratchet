@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -350,5 +351,64 @@ func TestLimitsOutOfRangeAreRefused(t *testing.T) {
 	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64))
 	if err := b.m.EnsurePodResources(ctx, b.a); !errors.Is(err, model.ErrUserQuotaExceeded) {
 		t.Errorf("beside them: %v, want ErrUserQuotaExceeded", err)
+	}
+}
+
+// TestRenamedPodLeavesNoContainer: the container has the Pod's slug in its name. The old
+// one goes when that changes, also if this process has not looked at it since it started,
+// and if it cannot be removed it stays counted, and goes later.
+func TestRenamedPodLeavesNoContainer(t *testing.T) {
+	ctx := context.Background()
+	for _, tracked := range []bool{true, false} {
+		for _, fails := range []bool{false, true} {
+			b := newLimitsBench(t)
+			b.a = withLimits(b.a, 2, 512)
+			b.start(b.a)
+			if !tracked {
+				m, err := NewManager(b.m.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+				m.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{b.a, b.b}, nil })
+				if err := m.CountRunningPods(ctx); err != nil {
+					t.Fatal(err)
+				}
+				b.m = m
+			}
+			if fails {
+				b.f.requestHook = func(method, _ string) int {
+					if method == http.MethodDelete {
+						return http.StatusInternalServerError
+					}
+					return 0
+				}
+			}
+			renamed := b.a
+			renamed.Slug = "renamed"
+			if _, err := b.m.ChangePodLimits(ctx, b.a, func(context.Context) (model.Pod, error) { return renamed, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if b.f.runs(b.a) != fails {
+				t.Errorf("tracked %v, removal fails %v: the old container runs %v", tracked, fails, b.f.runs(b.a))
+			}
+			if err := b.m.EnsurePodResources(ctx, b.b); errors.Is(err, model.ErrUserQuotaExceeded) != fails {
+				t.Errorf("tracked %v, removal fails %v: another start: %v", tracked, fails, err)
+			}
+			if fails {
+				b.f.requestHook = nil
+				idleFor(b.m.getPodState(podKey(b.a)), 24*time.Hour)
+				b.m.reapPass(ctx)
+				if b.f.runs(b.a) {
+					t.Errorf("tracked %v: the reaper left the old container", tracked)
+				}
+				continue
+			}
+			for name := range b.f.containers {
+				if name == PodContainerName(b.a) || name == PodFirewallContainerName(b.a) {
+					t.Errorf("tracked %v: %s is left", tracked, name)
+				}
+			}
+		}
 	}
 }
