@@ -1085,8 +1085,19 @@ var errExecOutputTooLarge = errors.New("sandbox: exec output exceeds its limit")
 // It returns the process exit code from a follow-up exec inspect. From the
 // dial on, ctx ending closes the connection, so neither an engine that never
 // answers the request nor a demuxStream blocked on output outlives ctx
-// (cancelled HTTP requests abort in-flight exports cleanly).
+// (cancelled HTTP requests abort in-flight exports cleanly). The error is then
+// ctx's, with its cause, not that of the closed connection.
 func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin io.Reader, stdout, stderr io.Writer) (exitCode int, err error) {
+	defer func() {
+		var answered *DockerError
+		if err == nil || ctx.Err() == nil || errors.As(err, &answered) {
+			return
+		}
+		err = ctx.Err()
+		if cause := context.Cause(ctx); !errors.Is(cause, err) {
+			err = fmt.Errorf("%w: %w", err, cause)
+		}
+	}()
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -1128,9 +1139,6 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 	br := bufio.NewReader(conn)
 	status, header, err := readResponseHeader(br)
 	if err != nil {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
 		return 0, err
 	}
 	if status != http.StatusSwitchingProtocols && status != http.StatusOK {

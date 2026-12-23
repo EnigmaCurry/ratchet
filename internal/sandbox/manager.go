@@ -738,6 +738,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
+	m.dropStaleIDLocked(ctx, ps, pod)
+
 	// 3. Reuse the running container (and sidecar firewall in standard/strict)
 	// if it is alive, runs as the unprivileged user, matches the target image
 	// and expected NetworkMode, and is FUSE-mounted when encrypted.
@@ -2895,24 +2897,40 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 	}
 }
 
+// importLimit is model.PodImportLimit (a variable so tests can lower it).
+var importLimit = model.PodImportLimit
+
 // ImportWorkspace7z streams a `.7z` archive from src into the Pod's /workspace.
 // Locked encrypted Pods return ErrPodLocked without booting a container. The
 // container ID is resolved under the per-pod lock but the lock is released
 // before the long-running StartExecStream calls.
 //
 // apply gets the archive's Pod manifest while nothing of the archive is in the
-// workspace yet, and no lock is held. Its error ends the import there. So a Pod
-// is in the archive's approval mode before it has the archive's start-up files,
-// however the import ends and whatever starts the Pod meanwhile.
+// workspace yet, and no lock is held. Its error ends the import there. The Pod is
+// then read again under the per-pod lock, so that a setting its owner saved
+// meanwhile counts, and its container is brought in line with it before the
+// extraction. So a Pod has the archive's approval mode, firewall,
+// env and packages before it has the archive's start-up files, however the import
+// ends and whatever starts the Pod meanwhile. When the image with the packages
+// cannot be built the files are restored all the same, but no restored script or
+// service runs (the error is a *model.ImportPackagesError): the next start, which
+// builds the image again, runs them.
+//
+// The upload ends with ctx, and the import with it; what follows does not: with
+// the build and the bootstrap it can take longer than a client or proxy waits. It
+// gets model.PodImportLimit; apply's ctx has that deadline, for what its caller has
+// to do after the import.
 //
 // After a successful extraction bootstrap is re-run so restored standard
 // directories, `chmod 700 .ssh`, `mise reshim`, and a restored
-// `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
-func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) error) (err error) {
+// `etc/bootstrap.sh` (in mode "all": once approved) apply immediately. The
+// autostart services wait for that: none starts during the import.
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) (model.PodReader, error)) (err error) {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
 	ps := m.getPodState(podKey(pod))
+	defer m.services().holdBoot(pod)()
 	defer func() {
 		// The upload or the extraction ended with the container of a Pod that
 		// was deleted meanwhile: say that, not what the engine said.
@@ -2929,6 +2947,25 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
+	var noPackages *model.ImportPackagesError
+	defer func() {
+		if noPackages == nil {
+			return
+		}
+		// However it ended: this container is not one of the Pod's.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverExecTimeout)
+		defer cancel()
+		cctx, unlock := ps.lock(cctx)
+		defer unlock()
+		if ps.containerID != containerID {
+			return
+		}
+		m.removePodContainersLocked(cctx, ps, pod, containerID)
+		ps.containerID = ""
+		m.removePodFirewallLocked(cctx, ps, pod)
+		m.clearRunningPod(pod)
+		m.fireVMStatus(m.reapedStatus(pod))
+	}()
 
 	run := func(src io.Reader, dst io.Writer, args ...string) error {
 		execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
@@ -2975,8 +3012,33 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importLimit)
+	defer cancel()
 	if apply != nil {
-		if err := apply(ctx, manifest); err != nil {
+		read, err := apply(ctx, manifest)
+		if err != nil {
+			return err
+		}
+		lctx, unlock := ps.lock(ctx)
+		if pod, err = read(lctx); err != nil {
+			unlock()
+			return err
+		}
+		ps.pod = pod
+		cid, err := m.ensureLocked(lctx, ps, pod)
+		var berr *podImageBuildErr
+		if errors.As(err, &berr) {
+			log.Printf("ratchet [WARN] import into Pod %q: its startup files wait for the next start: %v", podKey(pod), err)
+			noPackages = &model.ImportPackagesError{Cause: berr.cause}
+			base := pod
+			base.ExtraPackages = nil
+			cid, err = m.ensureLocked(lctx, ps, base)
+		}
+		unlock()
+		if cid != "" {
+			containerID = cid
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -2984,6 +3046,9 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return err
 	}
 	extracted = true
+	if noPackages != nil {
+		return noPackages
+	}
 
 	// Re-bootstrap under ps.mu, so a boot still pending on this container
 	// (failBootLocked) is finished by a successful run, or keeps the new
@@ -3001,10 +3066,13 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		if pb != nil {
 			m.failBootLocked(lctx, ps, containerID, pb.status, pb, err)
 		}
+		m.services().takeBoot(pod, containerID) // as after a start that failed
 		return err
 	}
 	if pb != nil {
 		m.finishBootLocked(lctx, ps, pod, containerID, pb.status)
+	} else {
+		m.services().noteImported(pod, containerID)
 	}
 	return nil
 }
@@ -3433,6 +3501,7 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 	if ps.containerID == "" {
 		return false, nil
 	}
+	m.dropStaleIDLocked(ctx, ps, pod)
 	insp, err := m.docker.InspectContainer(ctx, ps.containerID)
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		var stale string
@@ -3699,9 +3768,61 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	ps.pod = pod
-	ps.containerID = insp.ID
+	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil || insp == nil {
+		return reaped, err
+	}
+	ps.seePod(pod)
 	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false), nil
+}
+
+// trackTimeout bounds the inspections of a call that only looks the container up.
+var trackTimeout = 10 * time.Second
+
+// trackLocked records in ps the Pod's running container and returns it, or nil when
+// none runs. seen was inspected before the wait for ps.mu, whose holder can have
+// replaced it since: it is inspected again unless ps knows it, so that a dead id
+// never takes the place of the container's. Caller must hold ps.mu, by ps.lock with
+// its ctx: a teardown ends the inspection, and the container goes.
+func (m *SandboxManager) trackLocked(ctx context.Context, ps *podState, pod model.Pod, seen *ContainerInspect) (*ContainerInspect, error) {
+	if ps.containerID == seen.ID {
+		return seen, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, trackTimeout)
+	defer cancel()
+	insp, err := m.inspectPodContainer(ctx, pod)
+	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) || (err != nil && ps.tearingDown()) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ps.containerID = insp.ID
+	return insp, nil
+}
+
+// dropStaleIDLocked makes ps.containerID the Pod's running container when the engine
+// no longer knows the one it named: that id being gone says nothing of the container
+// that has the Pod's name now, which must not be removed for it. Caller must hold
+// ps.mu.
+func (m *SandboxManager) dropStaleIDLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	if ps.containerID == "" {
+		return
+	}
+	if _, err := m.docker.InspectContainer(ctx, ps.containerID); !errors.Is(err, ErrNotFound) {
+		return
+	}
+	if insp, err := m.inspectPodContainer(ctx, pod); err == nil && insp.State.Running {
+		ps.containerID = insp.ID
+	}
+}
+
+// seePod is for a caller that only reads the Pod's state: its copy of the Pod can be
+// older than the one the container was started with, whose env the services get.
+// Caller must hold ps.mu.
+func (ps *podState) seePod(pod model.Pod) {
+	if podKey(ps.pod) == "" {
+		ps.pod = pod
+	}
 }
 
 // buildRunningStatusLocked assembles a full PodVMStatus for a running
@@ -4112,8 +4233,13 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	ps.pod = pod
-	ps.containerID = insp.ID
+	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil {
+		return model.PodVMStatus{}, err
+	}
+	if insp == nil {
+		return m.reapedStatus(pod), nil
+	}
+	ps.seePod(pod)
 
 	m.updateStatsLocked(ctx, ps, insp.ID)
 	now := time.Now()
@@ -4432,8 +4558,19 @@ func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *p
 // podImageBuildError is the error a boot returns when the derived image could
 // not be built.
 func podImageBuildError(image string, err error) error {
-	return fmt.Errorf("building the Pod's extra packages image %q failed, so the Pod cannot be used yet; the build is retried at its next use: %w", image, err)
+	return &podImageBuildErr{image: image, cause: err}
 }
+
+type podImageBuildErr struct {
+	image string
+	cause error
+}
+
+func (e *podImageBuildErr) Error() string {
+	return fmt.Sprintf("building the Pod's extra packages image %q failed, so the Pod cannot be used yet; the build is retried at its next use: %v", e.image, e.cause)
+}
+
+func (e *podImageBuildErr) Unwrap() error { return e.cause }
 
 // removeReplacedImage removes the image id after a rebuild took its tag. An
 // image that still has a tag (another Pod's or instance's, or the rebuild gave
@@ -4521,8 +4658,8 @@ func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod,
 	}
 	// Labels are inherited from the FROM image, so a derived image built FROM
 	// another image that carries forged labels could pass the check above.
-	// Ratchet's build adds exactly one layer (the apt RUN) on the base: the
-	// derived image's layers must be the base's plus one.
+	// Ratchet's build adds at most one layer (the apt RUN) on the base: the
+	// derived image's layers must be the base's, or those plus one.
 	if !derivedLayersOnBase(bi.RootFS.Layers, di.RootFS.Layers) {
 		return "", false, nil
 	}
@@ -4565,14 +4702,16 @@ func (m *SandboxManager) noteDerivedBuilt(ctx context.Context, tag string) {
 	m.derivedMu.Unlock()
 }
 
-// derivedLayersOnBase reports whether derived is base's layers plus exactly
-// one. An engine that reports no layers for either image cannot be checked;
+// derivedLayersOnBase reports whether derived is base's layers, in order, plus
+// at most one: Docker adds none for a RUN that changes no file, as when the base
+// has the packages already. Without one the image has the base's files and no
+// others. An engine that reports no layers for either image cannot be checked;
 // that passes (the label and ID checks still apply).
 func derivedLayersOnBase(base, derived []string) bool {
 	if len(base) == 0 && len(derived) == 0 {
 		return true
 	}
-	if len(base) == 0 || len(derived) != len(base)+1 {
+	if added := len(derived) - len(base); len(base) == 0 || added < 0 || added > 1 {
 		return false
 	}
 	for i := range base {
@@ -5253,7 +5392,9 @@ echo "$count"
 // resolveRunningContainerID returns the running container ID for pod (or "" if
 // reaped/stopped), recording it on ps so the reaper knows about it.
 func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod model.Pod) (string, error) {
-	insp, err := m.inspectPodContainer(ctx, pod)
+	ictx, cancel := context.WithTimeout(ctx, trackTimeout)
+	defer cancel()
+	insp, err := m.inspectPodContainer(ictx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -5264,9 +5405,11 @@ func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod mode
 		return "", nil
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	ps.containerID = insp.ID
-	ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
+	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil || insp == nil {
+		return "", err
+	}
 	return insp.ID, nil
 }
 
@@ -5278,24 +5421,14 @@ func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (
 			return false, nil
 		}
 	}
-	insp, err := m.inspectPodContainer(ctx, pod)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
+	cid, err := m.resolveRunningContainerID(ctx, pod)
+	if err != nil || cid == "" {
 		return false, err
 	}
-	if !insp.State.Running {
-		return false, nil
-	}
-	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	ps.containerID = insp.ID
-	ps.mu.Unlock()
 
 	tctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
 	defer cancel()
-	_, _, code, err := m.execInContainer(tctx, insp.ID, cleanUserExec(ExecConfig{
+	_, _, code, err := m.execInContainer(tctx, cid, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 	}, nil, "sh", "-c", `tmux -S `+webTermTmuxSocket+` has-session -t main 2>/dev/null`), false)
@@ -5439,29 +5572,22 @@ func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (in
 			return 0, nil
 		}
 	}
-	insp, err := m.inspectPodContainer(ctx, pod)
-	if errors.Is(err, ErrNotFound) {
-		return 0, nil
-	}
-	if err != nil {
+	cid, err := m.resolveRunningContainerID(ctx, pod)
+	if err != nil || cid == "" {
 		return 0, err
 	}
-	if !insp.State.Running {
-		return 0, nil
-	}
-	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	ps.containerID = insp.ID
-	ps.mu.Unlock()
 
 	sctx, cancel := context.WithTimeout(ctx, serverExecTimeout)
 	defer cancel()
-	stdout, _, _, err := m.execInContainer(sctx, insp.ID, cleanUserExec(ExecConfig{
+	stdout, _, _, err := m.execInContainer(sctx, cid, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 	}, nil, "sh", "-c", stopTmuxScript), false)
 	if err != nil {
 		_, _ = m.PublishPodStatus(context.Background(), pod)
+		if errors.Is(err, ErrNotFound) {
+			return 0, nil // the container is gone, and its terminal with it
+		}
 		return 0, err
 	}
 	killed := 0
@@ -5872,6 +5998,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	}
 	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
 	defer pcancel()
+	m.dropStaleIDLocked(probe, ps, ps.pod)
 	cid := ps.containerID
 	top, err := m.docker.ContainerTop(probe, cid)
 	if err != nil {

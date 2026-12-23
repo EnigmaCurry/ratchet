@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -395,59 +396,151 @@ type podArchiveImport struct {
 	problem  string              // why
 	held     bool                // this import set mode "all" because the settings are unknown
 	heldGen  int64               // podPolicyState.changes after that
-	invalid  error               // the manifest was refused
+	invalid  error               // the manifest was refused, or could not be restored
+	stored   []string            // the settings this import has stored
+	bots     []string            // when it failed: the bots it had restored
+	deadline time.Time           // of all that follows the reading of the manifest
+	run      *userRun            // nil: the request has no import id
 }
 
-// beforeExtract puts the Pod in the archive's approval mode while nothing of the
-// archive is in its workspace: a start-up file of a Pod in mode "all" must not
-// run in a mode the archive did not have, however the import ends. A policy the
-// Pod has stays. When the archive does not say its mode, that is "all".
-func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) error {
+// beforeExtract gives the Pod the archive's approval mode, firewall, env and
+// packages while nothing of the archive is in its workspace: no start-up file may
+// run in a mode the archive did not have, or without its firewall, however the
+// import ends. A container made without them goes. What the Pod has stays.
+func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) (model.PodReader, error) {
+	var ok bool
+	if im.deadline, ok = ctx.Deadline(); !ok {
+		im.deadline = time.Now().Add(model.PodImportLimit)
+	}
+	before, after, err := im.applySettings(ctx, found)
+	if err != nil {
+		return nil, err
+	}
+	if podContainerRuntimeChanged(before, after) && im.s.deps.Sandbox != nil {
+		if err := im.s.deps.Sandbox.ResetPodVM(ctx, after); err != nil {
+			return nil, fmt.Errorf("apply the settings of the backup: %w", err)
+		}
+	}
+	return func(ctx context.Context) (model.Pod, error) { return im.s.deps.Store.GetPod(ctx, im.podID) }, nil
+}
+
+// ended remembers how the import went, for a request that is repeated or a page that
+// asks, and tells the Pod's owner, and who began it: it can have gone on without its
+// client, or the client may not get the answer, because a proxy has given up while the
+// connection from it is still open. rctx is the request's. Who is not in readers gets no
+// texts.
+func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status int, end model.PodImportPayload, readers map[string]textAccess) {
+	end.State, end.PodID, end.Name, end.ClientLeft = "ended", pod.ID, pod.DisplayName, rctx.Err() != nil
+	if end.Name == "" {
+		end.Name = pod.Slug
+	}
+	to := []string{pod.OwnerUserID}
+	if im.run != nil {
+		end.ImportID = im.run.id
+		gone := end.Removed || status == http.StatusConflict
+		kept := readers[im.run.user]
+		if kept.unknown && !gone {
+			kept.may = true // the check is made again when it is asked for
+		}
+		im.s.importRuns.finish(im.run.importRun, status, kept.of(end), gone)
+		if im.run.user != pod.OwnerUserID {
+			to = append(to, im.run.user)
+		}
+	}
+	if !end.Restored {
+		// Not a warning: the pages of admins would show that beside the event.
+		im.s.logBoot("info", pod, "a backup could not be restored", "")
+	}
+	if im.s.deps.Hub == nil {
+		return
+	}
+	for _, user := range to {
+		// By user, not by Pod: that can be gone.
+		if user != "" {
+			im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: user, Payload: readers[user].of(end)})
+		}
+	}
+}
+
+// kept is what the error of an import that failed says of the settings and bots it
+// has stored: they stay.
+func (im *podArchiveImport) kept() (text string) {
+	if len(im.stored) > 0 {
+		text = " (These settings of the Pod were set by the import before that, and stay: " + strings.Join(im.stored, ", ") + ".)"
+	}
+	if len(im.bots) > 0 {
+		text += " (These bots of the backup are in the Pod already, the last one perhaps without all of its chat, and stay: " + strings.Join(im.bots, ", ") + ".)"
+	}
+	return text
+}
+
+// applySettings stores what beforeExtract applies and returns the Pod before and
+// after. When the archive does not say its approval mode, that is "all".
+func (im *podArchiveImport) applySettings(ctx context.Context, found model.ArchiveManifest) (before, after model.Pod, err error) {
 	policy := &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	var clean podArchiveSettings
 	if found.Data == nil {
 		im.problem = found.Problem
 	} else {
 		var m podArchiveManifest
 		if err := json.Unmarshal(found.Data, &m); err != nil {
 			im.invalid = fmt.Errorf("invalid pod archive manifest: %w", err)
-			return im.invalid
+			return before, after, im.invalid
 		}
-		clean, err := checkPodArchive(m)
-		if err != nil {
+		if clean, err = checkPodArchive(m); err != nil {
 			im.invalid = err
-			return err
+			return before, after, err
 		}
 		im.manifest, policy = &m, clean.bashPolicy
 	}
-	if policy == nil {
-		return nil // mode off
-	}
 	if im.manifest == nil {
-		clean, err := model.NormalizeAndValidateBashApprovalPolicy(policy)
+		p, err := model.NormalizeAndValidateBashApprovalPolicy(policy)
 		if err != nil {
-			return err
+			return before, after, err
 		}
-		policy = &clean
+		policy = &p
 	}
 	unlock := im.s.lockPodPolicy(im.podID)
 	defer unlock()
-	pod, err := im.s.deps.Store.GetPod(ctx, im.podID)
-	if err != nil {
-		return err
+	if before, err = im.s.deps.Store.GetPod(ctx, im.podID); err != nil {
+		return before, after, err
 	}
-	if pod.BashApprovalPolicyUnread {
-		return model.ErrPodLocked
-	}
-	if pod.BashApprovalPolicy != nil {
+	switch {
+	case policy == nil: // mode off
+	case before.BashApprovalPolicyUnread:
+		return before, after, model.ErrPodLocked
+	case before.BashApprovalPolicy != nil:
 		// This import relies on it: nobody takes it back (afterExtract).
 		im.s.podPolicy(im.podID).changes.Add(1)
-		return nil
+	default:
+		if err := im.s.setPodPolicyLocked(ctx, im.podID, policy); err != nil {
+			return before, after, err
+		}
+		im.held, im.heldGen = im.manifest == nil, im.s.podPolicy(im.podID).changes.Load()
+		im.stored = append(im.stored, fmt.Sprintf("approval mode %q", policy.EffectiveMode()))
 	}
-	if err := im.s.setPodPolicyLocked(ctx, im.podID, policy); err != nil {
-		return err
+	if im.manifest != nil {
+		var filled []string
+		if err := im.s.fillPodLocked(ctx, im.podID, func(pod *model.Pod) {
+			if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
+				pod.ExtraPackages = clean.extraPackages
+				filled = append(filled, "extra packages")
+			}
+			if pod.EgressPolicy == nil && clean.egress != nil {
+				pod.EgressPolicy = clean.egress
+				filled = append(filled, "firewall")
+			}
+			if len(pod.Env) == 0 && len(im.manifest.Pod.Env) > 0 {
+				pod.Env = im.manifest.Pod.Env
+				filled = append(filled, "environment variables")
+			}
+		}); err != nil {
+			return before, after, err
+		}
+		im.stored = append(im.stored, filled...)
 	}
-	im.held, im.heldGen = im.manifest == nil, im.s.podPolicy(im.podID).changes.Load()
-	return nil
+	after, err = im.s.deps.Store.GetPod(ctx, im.podID)
+	return before, after, err
 }
 
 // afterExtract asks the owner about the archive's services.toml in mode "all",
@@ -538,36 +631,40 @@ func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *m
 	return err
 }
 
-// mergePodArchiveSettings fills the empty settings of a Pod from an archive. It
-// reads the Pod afresh, since the upload can have taken long: what was set
-// meanwhile stays. The approval mode is podArchiveImport.beforeExtract's.
-func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta, clean podArchiveSettings) (model.Pod, error) {
-	unlock := s.lockPodPolicy(podID)
-	defer unlock()
+// fillPodLocked lets fill change the Pod as it is stored now: the upload can have
+// taken long, and what was set meanwhile stays. The approval mode is not changed.
+// The caller holds lockPodPolicy.
+func (s *Server) fillPodLocked(ctx context.Context, podID string, fill func(*model.Pod)) error {
 	pod, err := s.deps.Store.GetPod(ctx, podID)
 	if err != nil {
+		return err
+	}
+	fill(&pod)
+	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
+	_, err = s.deps.Store.UpdatePod(ctx, pod)
+	return err
+}
+
+// mergePodArchiveSettings fills the empty settings that beforeExtract does not.
+// The limits wait until the files are there: with them the Pod can be over its
+// owner's quota, and that must not keep a backup from being restored.
+func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta) (model.Pod, error) {
+	unlock := s.lockPodPolicy(podID)
+	defer unlock()
+	if err := s.fillPodLocked(ctx, podID, func(pod *model.Pod) {
+		if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
+			pod.DisabledSkills = from.DisabledSkills
+		}
+		if pod.CPULimit == 0 && from.CPULimit > 0 {
+			pod.CPULimit = from.CPULimit
+		}
+		if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
+			pod.MemoryLimitMB = from.MemoryLimitMB
+		}
+	}); err != nil {
 		return model.Pod{}, err
 	}
-	if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
-		pod.ExtraPackages = clean.extraPackages
-	}
-	if pod.EgressPolicy == nil {
-		pod.EgressPolicy = clean.egress
-	}
-	if len(pod.Env) == 0 && len(from.Env) > 0 {
-		pod.Env = from.Env
-	}
-	if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
-		pod.DisabledSkills = from.DisabledSkills
-	}
-	if pod.CPULimit == 0 && from.CPULimit > 0 {
-		pod.CPULimit = from.CPULimit
-	}
-	if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
-		pod.MemoryLimitMB = from.MemoryLimitMB
-	}
-	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
-	return s.deps.Store.UpdatePod(ctx, pod)
+	return s.deps.Store.GetPod(ctx, podID)
 }
 
 // podArchiveSettings are the archive's settings that need a check, checked.
@@ -607,12 +704,13 @@ func checkPodArchive(m podArchiveManifest) (out podArchiveSettings, err error) {
 func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, []string, error) {
 	s.rewritePodArchiveSource(&m, pod)
 
-	// 1. Validate the settings and restore them (merge only into empty fields).
-	clean, err := checkPodArchive(m)
+	// 1. Validate the settings and restore those that beforeExtract did not
+	// (merge only into empty fields).
+	_, err := checkPodArchive(m)
 	if err != nil {
 		return nil, nil, err
 	}
-	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod, clean); err != nil {
+	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod); err != nil {
 		return nil, nil, err
 	}
 
@@ -781,16 +879,16 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 		created, err := s.deps.Store.CreateBot(ctx, newBot)
 		if err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
+		restoredBots = append(restoredBots, name)
 		if bundle.Bot.ID != "" {
 			parentID[bundle.Bot.ID] = created.ID
 		}
 		parentChatModel[created.ID] = created.LLMModelID
 		if err := s.restoreBundleData(ctx, pod, created, bundle, parentID, newTaskID, newChainID); err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
-		restoredBots = append(restoredBots, name)
 	}
 
 	// 6. Restore child tasks, remapping parent_bot_id and preserving task_seq,
@@ -869,10 +967,10 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)
 		if err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
 		if err := s.restoreBundleData(ctx, pod, created, tb, parentID, newTaskID, newChainID); err != nil {
-			return nil, nil, err
+			return restoredBots, nil, err
 		}
 	}
 
@@ -884,7 +982,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				chainID = n
 			}
 			if err := s.deps.Store.RecordTaskChain(ctx, chainID, newID, pod.ID); err != nil {
-				return nil, nil, err
+				return restoredBots, nil, err
 			}
 		}
 	}
@@ -904,7 +1002,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				continue
 			}
 			if _, err := st.CreatePreviewBookmark(ctx, model.PreviewBookmark{PodID: pod.ID, Name: name, Port: b.Port, Path: b.Path, CreatedAt: b.CreatedAt}); err != nil {
-				return nil, nil, err
+				return restoredBots, nil, err
 			}
 		}
 	}

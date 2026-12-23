@@ -507,6 +507,7 @@ const sb = {
   findTileElForBot: () => null,
   syncOnResume: () => {},
   findBot: (id) => allBots.find((b) => b.id === id) || null,
+  initialDeepLinkHandled: true,
   findPodForBot: (id) => (allBots.some((b) => b.id === id) ? pods[0] : null),
   findParentBot: (id) => {
     const b = allBots.find((x) => x.id === id);

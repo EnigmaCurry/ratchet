@@ -63,3 +63,27 @@ func (s *Server) FidoAuthedChallengeCount() int {
 	defer s.fidoChals.mu.Unlock()
 	return len(s.fidoChals.authed.chals)
 }
+
+// SetImportTurnLimit shortens how long an import that hangs keeps its Pod, and
+// returns a function that restores it.
+func SetImportTurnLimit(d time.Duration) func() {
+	old := importTurnLimit
+	importTurnLimit = d
+	return func() { importTurnLimit = old }
+}
+
+// SetImportRepeatWait shortens how long a repeated upload waits for the first one, and
+// returns a function that restores it.
+func SetImportRepeatWait(d time.Duration) func() {
+	old := importRepeatWait
+	importRepeatWait = d
+	return func() { importRepeatWait = old }
+}
+
+// SetImportStageLimit shortens how long the manifest of a backup may be read, and
+// returns a function that restores it.
+func SetImportStageLimit(d time.Duration) func() {
+	old := importStageLimit
+	importStageLimit = d
+	return func() { importStageLimit = old }
+}

@@ -26,6 +26,7 @@ import {
   renderPodBashApprovalSectionHTML,
   renderRestoreWarningsHTML,
 } from "/bash-approval.js";
+import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
@@ -1599,13 +1600,25 @@ function toast(msg, kind = "", opts = null) {
 // showRestoreWarnings lists what the server says of a restored backup, in one box
 // that stays until it is closed. Names in it come from the archive.
 function showRestoreWarnings(warnings) {
+  if (warnings.length) showRestoreBox({ lines: warnings }, "warn");
+}
+
+// runId: the box is about a restore that may still run.
+function showRestoreBox({ title, lines }, kind, runId = "") {
   const root = $("#toast-root");
-  if (!root || !warnings.length) return;
+  if (!root) return;
   const el = document.createElement("div");
-  el.className = "toast warn restore-warnings";
-  el.innerHTML = renderRestoreWarningsHTML(warnings, { esc });
+  el.className = `toast ${kind} restore-warnings`;
+  if (runId) el.dataset.restoreRun = runId;
+  el.innerHTML = renderRestoreWarningsHTML(lines, { esc, title });
   el.querySelector("button").addEventListener("click", () => el.remove());
   root.appendChild(el);
+}
+
+function hideRestoreBox(runId) {
+  $$("#toast-root .restore-warnings").forEach((el) => {
+    if (el.dataset.restoreRun === runId) el.remove();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3778,6 +3791,15 @@ let pendingUnwindScheduled = false;
 
 function isMobileDrawerViewport() {
   return window.innerWidth <= 640;
+}
+
+// backRestoreHash is hash, or the open bot's when hash names one that went (its Pod was
+// removed) while the history unwound: restored, it would be opened as a link.
+function backRestoreHash(hash) {
+  const id = hash.startsWith("#/bot/") ? decodeURIComponent(hash.slice("#/bot/".length)) : "";
+  if (!id || !initialDeepLinkHandled || findPodForBot(id) || state.pods.some(isPodLocked)) return hash;
+  const open = state.selectedBotId;
+  return open && open !== id ? "#/bot/" + encodeURIComponent(open) : "";
 }
 
 function flushPendingUnwind() {
@@ -19110,6 +19132,7 @@ let newPodRestore = {
   keyring: null, // pre-fetched /api/security/archive-keyring
   useRecovery: false,
   submitting: false,
+  attempt: null, // { id, wanted }: the Pod's creation, until it is answered
 };
 
 // Update the New Pod modal submit button label to reflect the restore mode.
@@ -19140,6 +19163,7 @@ function openPodModal(existing, opts = {}) {
     keyring: null,
     useRecovery: false,
     submitting: false,
+    attempt: null,
   };
   const configTabs = [["general", "General"], ["runtime", "Runtime"], ["access", "Access"]];
   const tabs = isNew
@@ -23766,7 +23790,9 @@ function applyPodPreviewCapabilities(src, opts = {}) {
 }
 
 function updateMe(me) {
+  const first = !state.me;
   state.me = me;
+  if (first && me) void restoreWatch.connected();
   // Bots' own avatar shaders run only where the server allows them.
   avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
@@ -25886,8 +25912,11 @@ function clearBotHash() {
 }
 
 async function refreshPods() {
+  const nth = (state.podListsAsked = (state.podListsAsked || 0) + 1);
   try {
     const data = await api("/api/pods");
+    if (nth < state.podListShown) return; // an older list, with Pods that are gone
+    state.podListShown = nth;
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
@@ -25910,6 +25939,7 @@ async function refreshPods() {
       if (!(p.vm_status && p.vm_status.image_quarantined)) rearmParkedFilesTilePreviews("image", p.id);
     }
     fetchMissingPodServices();
+    void restoreWatch.podsListed(state.pods.map((p) => p.id));
   } catch (e) {
     toast(e.message, "error");
     return;
@@ -27200,36 +27230,39 @@ function collectBot(form) {
 
 // Streams a raw `.7z` archive into a freshly created Pod and extracts it.
 // Uses XMLHttpRequest so upload progress can be surfaced; the server rolls back
-// (deletes) the new Pod on error when ?rollback_on_error=1 is set.
-function uploadWorkspaceArchive7z(podId, blob, opts = {}) {
+// (deletes) the new Pod on error when ?rollback_on_error=1 is set. Resolves to
+// {unanswered: true} when all was sent but Ratchet's answer did not come.
+function uploadWorkspaceArchive7z(pod, blob, importId, opts = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    const url = `/api/pods/${encodeURIComponent(podId)}/workspace/import?rollback_on_error=1`;
+    const url = `/api/pods/${encodeURIComponent(pod.id)}/workspace/import?rollback_on_error=1&import_id=${importId}`;
     xhr.open("POST", url, true);
     xhr.withCredentials = true;
     xhr.setRequestHeader("Content-Type", "application/x-7z-compressed");
+    let sent = false;
     xhr.upload.onprogress = (ev) => {
+      // Not upload.onload: Firefox fires that when the answer begins, so never when
+      // the connection drops.
+      if (ev.lengthComputable && ev.loaded >= ev.total) sent = true;
       if (ev.lengthComputable && opts.onUploadProgress) opts.onUploadProgress(ev.loaded, ev.total);
     };
-    xhr.onload = () => {
-      let json = null;
-      const text = xhr.responseText || "";
-      if (text) {
-        try {
-          json = JSON.parse(text);
-        } catch {
-          /* not JSON */
-        }
+    const ended = () => {
+      const a = readImportAnswer({ sent, status: xhr.status, statusText: xhr.statusText, text: xhr.responseText || "" });
+      if (a.unknown) {
+        resolve({ unanswered: true });
+        return;
       }
-      if (xhr.status >= 200 && xhr.status <= 299) {
-        resolve(json);
-      } else {
-        const parsedError = json && (json.error || json.message);
-        reject(new Error(parsedError || xhr.statusText || `Upload failed (${xhr.status})`));
-      }
+      restoreWatch.answered(importId);
+      if (a.ok) resolve(a.value);
+      else reject(new Error(a.error));
     };
-    xhr.onerror = () => reject(new Error("Upload failed — network error."));
-    xhr.onabort = () => reject(new Error("Upload aborted."));
+    xhr.onload = ended;
+    xhr.onerror = ended;
+    xhr.onabort = () => {
+      restoreWatch.answered(importId);
+      reject(new Error("Upload aborted."));
+    };
+    restoreWatch.begin(importId, pod.id, pod.display_name || pod.slug || "");
     xhr.send(blob);
   });
 }
@@ -27343,6 +27376,7 @@ async function savePod(form) {
   let created = null;
   let restoredWorkspace = false;
   let restoreWarnings = [];
+  let restoreUnanswered = ""; // the import's id
   try {
     if (podId) {
       delete body.slug;
@@ -27432,12 +27466,20 @@ async function savePod(form) {
 
         // STEP 2 — create the Pod.
         setStatus("Creating Pod…");
-        created = await api("/api/pods", { method: "POST", body });
+        // The id of this attempt. One whose answer was lost is made again with the
+        // same id, which finds the Pod it may have created.
+        const wanted = JSON.stringify(body);
+        if (!newPodRestore.attempt || newPodRestore.attempt.wanted !== wanted) {
+          newPodRestore.attempt = { id: newImportId(), wanted };
+        }
+        const importId = newPodRestore.attempt.id;
+        created = await api(`/api/pods?import_id=${importId}`, { method: "POST", body });
+        newPodRestore.attempt = null;
 
         // STEP 3 — stream the archive in and extract it.
         setStatus("Uploading backup… 0%");
         if (bar) bar.style.width = "0%";
-        const restored = await uploadWorkspaceArchive7z(created.id, archiveBlob, {
+        const restored = await uploadWorkspaceArchive7z(created, archiveBlob, importId, {
           onUploadProgress: (loaded, total) => {
             const pct = total > 0 ? Math.round((loaded / total) * 100) : 100;
             if (bar) bar.style.width = pct + "%";
@@ -27453,6 +27495,7 @@ async function savePod(form) {
         newPodRestore.file = null;
         restoredWorkspace = true;
         restoreWarnings = (restored && restored.warnings) || [];
+        restoreUnanswered = restored && restored.unanswered ? importId : "";
       } catch (err) {
         setError(err.message || String(err));
         toast(err.message || String(err), "error");
@@ -27481,8 +27524,12 @@ async function savePod(form) {
       }
       if (restoredWorkspace) {
         syncWorkspacePane();
-        toast("Pod created and workspace restored from backup", "ok");
-        showRestoreWarnings(restoreWarnings);
+        if (restoreUnanswered) {
+          restoreWatch.unanswered(restoreUnanswered);
+        } else {
+          toast("Pod created and workspace restored from backup", "ok");
+          showRestoreWarnings(restoreWarnings);
+        }
       }
     }
   } catch (e) {
@@ -40477,7 +40524,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset", "account_llm_updated", "llm_budget_notice"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "llm_budget_notice"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -40547,6 +40594,10 @@ function handleSSEEvent(data) {
     case "tts_speak":
       handleTtsSpeakEvent(ev);
       break;
+    case "pod_import":
+      restoreWatch.event(ev.payload);
+      if (ev.payload && ev.payload.removed) void refreshPods();
+      break;
     case "pods_reordered":
       handlePodsReordered(ev);
       break;
@@ -40615,7 +40666,35 @@ function handleLLMBudgetNoticeEvent(ev) {
 function handleSSEConnected(ev) {
   state.sseClientId = (ev && ev.payload && ev.payload.client_id) || "";
   sendPresence();
+  void restoreWatch.connected();
 }
+
+const restoreWatch = createRestoreWatch({
+  showRunning: (run) => showRestoreBox(restoreRunsText(run.name), "warn", run.id),
+  hideRunning: hideRestoreBox,
+  showEnd: (end) => {
+    const kind = end.restored ? ((end.warnings || []).length ? "warn" : "ok") : end.unknown ? "warn" : "error";
+    showRestoreBox(restoreEndText(end), kind);
+    void refreshPods();
+  },
+  ask: async (id) => {
+    try {
+      return await api(`/api/imports/${encodeURIComponent(id)}`);
+    } catch (e) {
+      if (e.status === 404) return null;
+      throw e;
+    }
+  },
+  load: () => {
+    try {
+      return JSON.parse(sessionStorageGet("ratchet.restores") || "[]");
+    } catch {
+      return [];
+    }
+  },
+  save: (runs) => sessionStorageSet("ratchet.restores", JSON.stringify(runs)),
+  user: () => (state.me && state.me.user) || "",
+});
 
 function handlePodsReordered(ev) {
   const ids = ev && ev.payload && Array.isArray(ev.payload.pod_ids) ? ev.payload.pod_ids : null;
@@ -43559,7 +43638,7 @@ function setupMobileSidebarGestures() {
     if (ignoringBackPops > 0) {
       ignoringBackPops -= 1;
       if (ignoringBackPops === 0 && pendingBackRestoreHash !== null) {
-        const targetHash = pendingBackRestoreHash;
+        const targetHash = backRestoreHash(pendingBackRestoreHash);
         pendingBackRestoreHash = null;
         if (location.hash !== targetHash) {
           try {

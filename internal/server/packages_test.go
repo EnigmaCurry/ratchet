@@ -462,13 +462,13 @@ func TestPodArchiveExtraPackagesRoundTripAndValidation(t *testing.T) {
 	if !reflect.DeepEqual(restoredDst.ExtraPackages, []string{"emacs-nox", "ffmpeg"}) {
 		t.Fatalf("restored ExtraPackages = %#v, want [emacs-nox ffmpeg]", restoredDst.ExtraPackages)
 	}
-	// Verify handleImportWorkspace tore down the pre-manifest base extraction
-	// container via ResetPodVM so the next boot uses/auto-builds the derived image.
+	// Verify handleImportWorkspace tore down the container made without the packages
+	// via ResetPodVM, so the import goes on in one from the derived image.
 	sb.mu.Lock()
 	gotResets := append([]string(nil), sb.resetPods...)
 	sb.mu.Unlock()
 	if len(gotResets) != 1 || gotResets[0] != dstPod.ID {
-		t.Fatalf("expected handleImportWorkspace to ResetPodVM(%q) after restoring ExtraPackages, got %v", dstPod.ID, gotResets)
+		t.Fatalf("expected handleImportWorkspace to ResetPodVM(%q) once for the restored ExtraPackages, got %v", dstPod.ID, gotResets)
 	}
 
 	// 3. Tampered archive manifest with invalid apt package name is rejected with 400 (and rolled back).

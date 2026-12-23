@@ -100,7 +100,8 @@ type Server struct {
 	mux  *http.ServeMux
 
 	podPolicies sync.Map // Pod ID -> *podPolicyState
-	podImports  sync.Map // Pod ID -> true while an archive is imported into it
+	podImports  sync.Map // Pod ID -> *byte, one per import, while an archive is imported into it
+	importRuns  importRuns
 
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
@@ -404,7 +405,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/list", s.withPodAccess(model.PodRoleViewer, s.handleListWorkspace))
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.withPodAccess(model.PodRoleViewer, s.handleViewWorkspaceFile))
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.withPodAccess(model.PodRoleOwner, s.handleExportWorkspace))
-	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.withPodAccess(model.PodRoleOwner, s.handleImportWorkspace))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.importOnce(s.withPodAccess(model.PodRoleOwner, s.handleImportWorkspace)))
+	authed.HandleFunc("GET /api/imports/{importID}", s.handleGetImport)
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodWorkspace))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/upload", s.withPodAccess(model.PodRoleEditor, s.handleUploadWorkspaceFile))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/delete", s.withPodAccess(model.PodRoleEditor, s.handleDeleteWorkspacePaths))
@@ -1351,7 +1353,8 @@ func (s *Server) resolveNewPodSlugAndName(ctx context.Context, userID string, re
 	}
 }
 
-func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
+// createPod returns the new Pod's id, "" if there is none.
+func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string) {
 	u, ok := s.currentUser(w, r)
 	if !ok {
 		return
@@ -1532,6 +1535,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	s.decoratePodSandboxImage(&created)
 	writeJSON(w, http.StatusCreated, created)
+	return created.ID
 }
 
 func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
@@ -4368,37 +4372,131 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 
 	// One at a time: two would extract over each other, and settle one approval
 	// mode for both. The Pod stays, also with rollback_on_error: it is the other's.
-	if _, busy := s.podImports.LoadOrStore(pod.ID, true); busy {
+	turn := new(byte)
+	if _, busy := s.podImports.LoadOrStore(pod.ID, turn); busy {
 		writeError(w, http.StatusConflict, "another backup is being restored into this Pod: try again when that has finished")
 		return
 	}
-	defer s.podImports.Delete(pod.ID)
+	release := func() bool { return s.podImports.CompareAndDelete(pod.ID, turn) }
+	defer release()
+	// What follows the upload has a deadline, but can wait for a lock that has
+	// none: once the client is gone, the Pod is free again after importTurnLimit.
+	defer context.AfterFunc(r.Context(), func() { time.AfterFunc(importTurnLimit, func() { release() }) })()
 
-	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
 	archive := &podArchiveImport{s: s, podID: pod.ID}
-	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body, archive.beforeExtract)
-	if err != nil {
-		if rollbackOnErr {
-			_ = s.deletePodAndResources(context.Background(), pod)
+	archive.run, _ = r.Context().Value(importRunKey{}).(*userRun)
+	up, stop := newImportUpload(r.Context(), http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes), func() {
+		if archive.run != nil {
+			s.importRuns.set(archive.run.importRun, importRestoring)
 		}
-
-		if errors.Is(err, model.ErrPodLocked) || errors.Is(err, model.ErrPodDeleted) {
-			s.writeStoreError(w, err)
-			return
+	})
+	defer stop()
+	resp, err := s.importPodArchive(up.ctx, pod, up, archive)
+	// Before the Pod can go: access can have been lost since the import began.
+	user := strings.TrimSpace(s.deps.UserFromContext(r.Context()))
+	readers := s.importReaders(pod.ID, pod.OwnerUserID, user)
+	if s.podGone(pod.ID) {
+		// Whatever the import ran into because of that. Files it wrote since outside
+		// the workspace go too.
+		err = model.ErrPodDeleted
+		s.removePodDiskDirs(pod.ID)
+	}
+	if err == nil {
+		archive.ended(r.Context(), pod, http.StatusOK, model.PodImportPayload{Restored: true, Warnings: resp.Warnings}, readers)
+		if !readers[user].may {
+			resp = podImportResponse{PodID: pod.ID, Restored: true, RestoredBots: []string{}, DiscoveredBots: []string{}}
 		}
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeError(w, http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit")
-			return
-		}
-		if errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	importWarnings := archive.afterExtract(r.Context(), pod)
+	removed := false
+	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && held == turn {
+		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
+		removed = s.deletePodAndResources(dctx, pod) == nil
+		cancel()
+		if removed {
+			archive.stored, archive.bots = nil, nil
+		}
+	}
+	kept := archive.kept()
+	if errors.Is(err, model.ErrPodDeleted) {
+		kept = ""
+	}
+	status, msg := http.StatusInternalServerError, err.Error()+kept
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.Is(err, model.ErrPodDeleted):
+		status = http.StatusConflict
+	case errors.Is(err, model.ErrPodLocked):
+		status, msg = http.StatusLocked, "The Pod was locked while the backup was being restored."+kept
+	case errors.As(err, &mbe):
+		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"
+	case !up.complete() && r.Context().Err() != nil:
+		msg = "The connection was lost before all of the backup was uploaded."
+	case errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil:
+		status = http.StatusBadRequest
+	}
+	switch {
+	case status != http.StatusConflict && status != http.StatusLocked && archive.deadline.IsZero() && errors.Is(context.Cause(up.ctx), errImportStage):
+		status, msg = http.StatusInternalServerError, "The restore took too long and was stopped: "+errImportStage.Error()+"."+kept
+	case status != http.StatusInternalServerError && archive.invalid == nil, !up.complete():
+	case errors.Is(err, context.Canceled): // not the client
+		msg = "The Pod was reset, or its settings were changed, while the backup was being restored." + kept
+	case err == context.DeadlineExceeded:
+		msg = "The restore took too long and was stopped." + kept
+	case errors.Is(err, context.DeadlineExceeded):
+		msg = "The restore took too long and was stopped: " + msg
+	}
+	archive.ended(r.Context(), pod, status, model.PodImportPayload{Removed: removed, Error: msg}, readers)
+	if a := readers[user]; !a.may {
+		msg = a.hidden()
+	}
+	writeError(w, status, msg)
+}
+
+// importRollbackLimit bounds the removal of the Pod of an import that failed.
+const importRollbackLimit = 5 * time.Minute
+
+// importTurnLimit is how long an import whose client is gone keeps others out of
+// its Pod at most: longer than its own deadline and the rollback take.
+var importTurnLimit = 80 * time.Minute
+
+func (s *Server) podGone(podID string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := s.deps.Store.GetPod(ctx, podID)
+	return isNotFoundError(err)
+}
+
+// podImportResponse is the answer to an import that worked.
+type podImportResponse struct {
+	PodID          string   `json:"pod_id"`
+	Restored       bool     `json:"restored"`
+	RestoredBots   []string `json:"restored_bots"`
+	DiscoveredBots []string `json:"discovered_bots"`
+	Warnings       []string `json:"warnings,omitempty"`
+}
+
+// importPodArchive is the import itself. What follows the reading of the archive's
+// manifest has one deadline, archive.deadline, and does not end with uctx.
+func (s *Server) importPodArchive(uctx context.Context, pod model.Pod, body io.Reader, archive *podArchiveImport) (resp podImportResponse, err error) {
+	err = s.deps.Sandbox.ImportWorkspace7z(uctx, pod, body, archive.beforeExtract)
+	var noPackages *model.ImportPackagesError
+	if err != nil && !errors.As(err, &noPackages) {
+		return resp, err
+	}
+	// The files are there: a client that gave up waiting must not cost the rest.
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(uctx), archive.deadline)
+	defer cancel()
+	// From here on with the archive's firewall, env and packages: an older copy of
+	// the Pod would bring the container back to what it was.
+	if pod, err = s.deps.Store.GetPod(ctx, pod.ID); err != nil {
+		return resp, err
+	}
+	importWarnings := archive.afterExtract(ctx, pod)
+	if noPackages != nil {
+		importWarnings = append(importWarnings, fmt.Sprintf("The image with the Pod's extra packages (%s) could not be built, so the restored startup files did not run. The files are restored; the next start of the Pod tries again, and the Pod cannot be used until that works. The error was: %v", strings.Join(pod.ExtraPackages, ", "), noPackages.Cause))
+	}
 
 	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
 	// history, blobs, media). beforeExtract refused a malformed one.
@@ -4406,18 +4504,15 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	manifestRestored := false
 	restoredBots := []string{}
 	if archive.manifest != nil {
-		restored, warns, rerr := s.restorePodArchive(r.Context(), pod, *archive.manifest)
+		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest)
 		if rerr != nil {
-			if rollbackOnErr {
-				_ = s.deletePodAndResources(context.Background(), pod)
-			}
-			writeError(w, http.StatusBadRequest, rerr.Error())
-			return
+			archive.invalid, archive.bots = rerr, restored
+			return resp, rerr
 		}
 		manifestRestored = true
 		restoredBots = restored
 		importWarnings = append(importWarnings, warns...)
-		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
+		if refreshed, gerr := s.deps.Store.GetPod(ctx, pod.ID); gerr == nil {
 			pod = refreshed
 		}
 	}
@@ -4429,9 +4524,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 
 	// Re-discover restored /workspace/bots/<name> directories as bot records
 	// using the already-running extraction container before resetting it below.
+	// Without the packages there is none, and listing them would start the Pod.
 	discoveredBots := []string{}
-	if entries, lerr := s.deps.Sandbox.ListWorkspaceDir(r.Context(), preRestorePod, "/workspace/bots"); lerr == nil {
-		existingBots, berr := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
+	var entries []model.WorkspaceEntry
+	if noPackages == nil {
+		entries, err = s.deps.Sandbox.ListWorkspaceDir(ctx, preRestorePod, "/workspace/bots")
+	}
+	if err == nil && len(entries) > 0 {
+		existingBots, berr := s.deps.Store.ListBotsByPod(ctx, pod.ID)
 		existingNames := map[string]bool{}
 		if berr == nil {
 			for _, b := range existingBots {
@@ -4442,7 +4542,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			if !ent.IsDir || !isValidRestoredBotSlug(ent.Name) || existingNames[ent.Name] || restoredSet[ent.Name] {
 				continue
 			}
-			if _, cerr := s.deps.Store.CreateBot(r.Context(), model.Bot{
+			if _, cerr := s.deps.Store.CreateBot(ctx, model.Bot{
 				ID:            uuid.NewString(),
 				PodID:         pod.ID,
 				Name:          ent.Name,
@@ -4458,30 +4558,23 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// If the restored archive manifest populated extra_packages, altered the
-	// sandbox image, or updated container env/resource limits, reset the
-	// temporary base-image extraction container so the next boot uses/builds
-	// the Pod's configured image and runtime environment.
+	// The container has the archive's firewall, env and packages (beforeExtract).
+	// If the manifest set resource limits, the next boot makes one that has them.
 	if manifestRestored && podContainerRuntimeChanged(preRestorePod, pod) {
-		_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
+		_ = s.deps.Sandbox.ResetPodVM(ctx, pod)
+	}
+	if ctx.Err() != nil {
+		importWarnings = append(importWarnings, "The restore took too long and was stopped before its end: the files are restored, but some bots or chats of the backup may be missing.")
 	}
 
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
-	s.publishPodVMStatus(r.Context(), pod)
-	s.publishWorkspaceChanged(pod, nil, "import")
-
-	resp := map[string]any{
-		"pod_id":          pod.ID,
-		"restored":        true,
-		"restored_bots":   restoredBots,
-		"discovered_bots": discoveredBots,
+	if !s.podGone(pod.ID) {
+		s.publishPodVMStatus(ctx, pod)
+		s.publishWorkspaceChanged(pod, nil, "import")
 	}
-	if len(importWarnings) > 0 {
-		resp["warnings"] = importWarnings
-	}
-	writeJSON(w, http.StatusOK, resp)
+	return podImportResponse{PodID: pod.ID, Restored: true, RestoredBots: restoredBots, DiscoveredBots: discoveredBots, Warnings: importWarnings}, nil
 }
 
 // maxWorkspaceFileUploadBytes bounds a single streamed /workspace file upload

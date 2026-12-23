@@ -14,32 +14,37 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// storedAs reads the Pod as p.
+func storedAs(p model.Pod) model.PodReader {
+	return func(context.Context) (model.Pod, error) { return p, nil }
+}
+
 // TestImportAppliesTheManifestFirst: the archive's settings are applied before
 // anything of it is in the workspace, so its bootstrap.sh meets the archive's
 // mode; when they cannot be applied, nothing is extracted.
 func TestImportAppliesTheManifestFirst(t *testing.T) {
 	ctx := context.Background()
 	const manifest = `{"pod":{}}` + "\nx"
-	setup := func(archive string) (*bootHarness, func(apply func(context.Context, model.ArchiveManifest) error) error) {
+	setup := func(archive string) (*bootHarness, func(apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error) {
 		h := newBootHarness(t)
 		h.g.gated = false
 		h.start()
 		h.f.mu.Lock()
 		h.f.importManifest, h.f.importBoot = "file "+strconv.Itoa(len(manifest))+"\n"+manifest, "from the archive"
 		h.f.mu.Unlock()
-		return h, func(apply func(context.Context, model.ArchiveManifest) error) error {
+		return h, func(apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
 			return h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader(archive), apply)
 		}
 	}
 	extracted := func(h *bootHarness) bool { return h.f.getFS("/workspace/restored.txt") != "" }
 
 	h, imp := setup("archive")
-	if err := imp(func(_ context.Context, m model.ArchiveManifest) error {
+	if err := imp(func(_ context.Context, m model.ArchiveManifest) (model.PodReader, error) {
 		if string(m.Data) != manifest || m.Problem != "" || extracted(h) {
 			t.Errorf("manifest %q (%s), extracted %v", m.Data, m.Problem, extracted(h))
 		}
 		h.g.gated = true
-		return nil
+		return storedAs(h.pod), nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +55,7 @@ func TestImportAppliesTheManifestFirst(t *testing.T) {
 
 	// Mode off: as ever.
 	h, imp = setup("archive")
-	if err := imp(func(context.Context, model.ArchiveManifest) error { return nil }); err != nil {
+	if err := imp(func(context.Context, model.ArchiveManifest) (model.PodReader, error) { return storedAs(h.pod), nil }); err != nil {
 		t.Fatal(err)
 	}
 	h.f.mu.Lock()
@@ -63,7 +68,7 @@ func TestImportAppliesTheManifestFirst(t *testing.T) {
 	// Refused, or cut off while the settings are read: nothing is extracted.
 	h, imp = setup("archive")
 	refused := errors.New("refused")
-	if err := imp(func(context.Context, model.ArchiveManifest) error { return refused }); !errors.Is(err, refused) || extracted(h) {
+	if err := imp(func(context.Context, model.ArchiveManifest) (model.PodReader, error) { return storedAs(h.pod), refused }); !errors.Is(err, refused) || extracted(h) {
 		t.Fatalf("err %v, extracted %v", err, extracted(h))
 	}
 	h.f.mu.Lock()
@@ -73,7 +78,10 @@ func TestImportAppliesTheManifestFirst(t *testing.T) {
 	}
 	h.f.importManifest = "file 99\nshort"
 	h.f.mu.Unlock()
-	if err := imp(func(context.Context, model.ArchiveManifest) error { t.Error("applied"); return nil }); err == nil || extracted(h) {
+	if err := imp(func(context.Context, model.ArchiveManifest) (model.PodReader, error) {
+		t.Error("applied")
+		return storedAs(h.pod), nil
+	}); err == nil || extracted(h) {
 		t.Fatalf("err %v, extracted %v", err, extracted(h))
 	}
 	h.wantRuns()
@@ -81,12 +89,177 @@ func TestImportAppliesTheManifestFirst(t *testing.T) {
 	// Cut off half way through the extraction: the mode is there already, and
 	// the next start holds what was extracted.
 	h, imp = setup("CUT OFF")
-	if err := imp(func(context.Context, model.ArchiveManifest) error { h.g.gated = true; return nil }); !errors.Is(err, model.ErrInvalidArchive) {
+	if err := imp(func(context.Context, model.ArchiveManifest) (model.PodReader, error) {
+		h.g.gated = true
+		return storedAs(h.pod), nil
+	}); !errors.Is(err, model.ErrInvalidArchive) {
 		t.Fatal(err)
 	}
 	h.start()
 	h.wantRuns()
 	h.wantHeld(model.BootHeldPending)
+}
+
+// TestImportedScriptMeetsTheArchivesSettings: a restored bootstrap.sh first runs
+// in a container with the archive's firewall, env and packages, in a new Pod and
+// in one that runs already; without the packages it does not run.
+func TestImportedScriptMeetsTheArchivesSettings(t *testing.T) {
+	ctx := context.Background()
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict, AllowRules: []model.EgressRule{{CIDR: "10.13.17.11/32", Protocol: model.EgressProtoTCP, Port: 3000}}}
+	offline := &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	for _, running := range []bool{false, true} {
+		for _, c := range []struct {
+			what      string
+			egress    *model.PodEgressPolicy
+			env       map[string]string
+			packages  []string
+			buildFail bool
+		}{
+			{what: "strict", egress: strict},
+			{what: "offline", egress: offline},
+			{what: "env", env: map[string]string{"FROM": "archive"}},
+			{what: "packages", packages: []string{"jq"}},
+			{what: "all", egress: strict, env: map[string]string{"FROM": "archive"}, packages: []string{"jq"}},
+			{what: "all, but the packages cannot be installed", egress: strict, env: map[string]string{"FROM": "archive"}, packages: []string{"jq"}, buildFail: true},
+		} {
+			t.Run(c.what+", running "+strconv.FormatBool(running), func(t *testing.T) {
+				h := newBootHarness(t)
+				h.g.gated = false
+				if running {
+					h.start()
+				}
+				after := h.pod
+				after.EgressPolicy, after.Env, after.ExtraPackages = c.egress, c.env, c.packages
+				buildError := ""
+				if c.buildFail {
+					buildError = "no mirror"
+				}
+				h.f.mu.Lock()
+				h.f.importBoot, h.f.buildStreamErr = "from the archive", buildError
+				h.f.bootstrapHook = func() {
+					pc, fw := h.f.containers[PodContainerName(after)], h.f.containers[PodFirewallContainerName(after)]
+					switch c.egress {
+					case strict:
+						if fw == nil || pc.networkMode != "container:"+fw.id || len(fw.nftScripts) == 0 || !strings.Contains(fw.nftScripts[len(fw.nftScripts)-1], "10.13.17.11/32") {
+							t.Error("bootstrap.sh ran without the archive's firewall")
+						}
+					case offline:
+						if fw != nil || !h.f.networkInternal[PodNetworkName(after)] {
+							t.Error("bootstrap.sh ran with a network")
+						}
+					}
+					if c.env != nil && !strings.Contains(strings.Join(pc.env, "\n")+"\n", "FROM=archive\n") {
+						t.Errorf("bootstrap.sh ran without the archive's env: %q", pc.env)
+					}
+					if c.packages != nil && pc.image != PodCustomImageName(after) {
+						t.Errorf("bootstrap.sh ran without the archive's packages, in %s", pc.image)
+					}
+				}
+				h.f.mu.Unlock()
+				runs := func() int { h.f.mu.Lock(); defer h.f.mu.Unlock(); return h.f.bootstrapRuns }
+
+				err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(ctx context.Context, _ model.ArchiveManifest) (model.PodReader, error) {
+					if h.f.getFS("/workspace/restored.txt") != "" {
+						t.Error("extracted already")
+					}
+					return storedAs(after), h.m.ResetPodVM(ctx, after) // as the server does
+				})
+				var noPackages *model.ImportPackagesError
+				if errors.As(err, &noPackages) != c.buildFail || (c.buildFail && !strings.Contains(noPackages.Cause.Error(), "no mirror")) {
+					t.Fatalf("err %v", err)
+				}
+				if (err != nil && !c.buildFail) || h.f.getFS("/workspace/restored.txt") != "archive" {
+					t.Fatalf("err %v, restored %q", err, h.f.getFS("/workspace/restored.txt"))
+				}
+				if !c.buildFail {
+					if runs() != 1 {
+						t.Fatalf("bootstrap.sh ran %d times", runs())
+					}
+					return
+				}
+				if err := h.m.EnsurePodResources(ctx, after); err == nil || !strings.Contains(err.Error(), "no mirror") || runs() != 0 {
+					t.Fatalf("a start without the packages: %v, bootstrap.sh ran %d times", err, runs())
+				}
+				h.f.mu.Lock()
+				h.f.buildStreamErr = ""
+				h.f.mu.Unlock()
+				if err := h.m.EnsurePodResources(ctx, after); err != nil || runs() != 1 {
+					t.Fatalf("the next start: %v, bootstrap.sh ran %d times", err, runs())
+				}
+			})
+		}
+	}
+}
+
+// TestImportTakesTheOwnersFirewall: one the owner saves after the import stored
+// the archive's, and before it starts the Pod with it, counts (the behaviour
+// checker's order).
+func TestImportTakesTheOwnersFirewall(t *testing.T) {
+	ctx := context.Background()
+	h := newBootHarness(t)
+	h.g.gated = false
+	h.start()
+	archives, stored := h.pod, h.pod
+	archives.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	h.f.mu.Lock()
+	h.f.importBoot = "x"
+	h.f.bootstrapHook = func() {
+		if h.f.containers[PodFirewallContainerName(h.pod)] != nil || !h.f.networkInternal[PodNetworkName(h.pod)] {
+			t.Error("bootstrap.sh ran with the archive's firewall, though the owner's is offline")
+		}
+	}
+	h.f.mu.Unlock()
+	if err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(ctx context.Context, _ model.ArchiveManifest) (model.PodReader, error) {
+		stored = archives
+		if err := h.m.ResetPodVM(ctx, archives); err != nil {
+			return nil, err
+		}
+		stored.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+		return func(context.Context) (model.Pod, error) { return stored, nil }, h.m.ResetPodVM(ctx, stored)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	if h.f.bootstrapRuns != 1 {
+		t.Errorf("bootstrap.sh ran %d times", h.f.bootstrapRuns)
+	}
+}
+
+// TestImportOutlivesTheRequest: a client that gives up during the upload ends the
+// import; one that does so later, as in a long build, does not.
+func TestImportOutlivesTheRequest(t *testing.T) {
+	importIt := func(h *bootHarness, ctx context.Context, apply func()) error {
+		h.g.gated = false
+		return h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(ctx context.Context, _ model.ArchiveManifest) (model.PodReader, error) {
+			apply()
+			after := h.pod
+			after.ExtraPackages = []string{"jq"}
+			return storedAs(after), h.m.ResetPodVM(ctx, after)
+		})
+	}
+	h := newBootHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := importIt(h, ctx, cancel); err != nil {
+		t.Fatal(err)
+	}
+	if c := h.f.getContainer(PodContainerName(h.pod)); c == nil || c.image != PodCustomImageName(h.pod) || h.f.getFS("/workspace/restored.txt") == "" {
+		t.Errorf("container %+v", c)
+	}
+
+	h = newBootHarness(t)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	h.f.shHandler = func(c ExecConfig) (string, string, int, bool) {
+		if strings.Contains(strings.Join(c.Cmd, " "), "# ratchet-import-stage") {
+			cancel()
+		}
+		return "", "", 0, false
+	}
+	if err := importIt(h, ctx, func() { t.Error("applied") }); err == nil || h.f.getFS("/workspace/restored.txt") != "" {
+		t.Errorf("err %v", err)
+	}
 }
 
 // sevenZip is a stand-in for 7-Zip that takes the arguments Ratchet's scripts

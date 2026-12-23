@@ -112,12 +112,13 @@ export function visibleHTML(text, esc = defaultEsc) {
 }
 
 // renderRestoreWarningsHTML is the box with the warnings of a restored backup, in
-// the server's order: the one about the approval mode comes first.
-export function renderRestoreWarningsHTML(warnings, { esc = defaultEsc } = {}) {
+// the server's order: the one about the approval mode comes first. title is for a
+// box that says something else of a restore.
+export function renderRestoreWarningsHTML(warnings, { esc = defaultEsc, title } = {}) {
   const n = warnings.length;
-  return `<div class="restore-warnings-head"><strong>Backup restored, with ${n === 1 ? "a warning" : `${n} warnings`}</strong>
+  return `<div class="restore-warnings-head"><strong>${title ? visibleHTML(title, esc) : `Backup restored, with ${n === 1 ? "a warning" : `${n} warnings`}`}</strong>
     <button type="button" class="btn small ghost">Close</button></div>
-    <ul tabindex="0" aria-label="Warnings of the restored backup">${warnings.map((w) => `<li dir="ltr">${visibleHTML(w, esc)}</li>`).join("")}</ul>`;
+    <ul tabindex="0" aria-label="${title ? "About the restored backup" : "Warnings of the restored backup"}">${warnings.map((w) => `<li dir="ltr">${visibleHTML(w, esc)}</li>`).join("")}</ul>`;
 }
 
 // reasonHTML shows why the gate asks. parts tell the gate's own words from those of

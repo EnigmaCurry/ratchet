@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,16 +19,22 @@ const importedBoot, importedServices = "echo from the archive", "[[service]]\nna
 
 // ImportWorkspace7z ends as the real one does: the archive's start-up files are
 // in the workspace of the running container, and bootstrap.sh runs if it may.
-func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) error) error {
+func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
 	if f.importErr != nil {
 		return f.importErr
 	}
 	if err := f.fakeSandbox.ImportWorkspace7z(ctx, pod, src, apply); err != nil {
 		return err
 	}
+	ctx = context.WithoutCancel(ctx) // the upload is complete
 	f.mu.Lock()
+	pod = f.importedAs
 	boot, services := f.bytes["/workspace/etc/bootstrap.sh"], f.bytes["/workspace/etc/services.toml"]
 	f.mu.Unlock()
+	if f.noPackages != nil {
+		f.set("", nil) // no container is left
+		return &model.ImportPackagesError{Cause: f.noPackages}
+	}
 	if f.gate == nil {
 		return nil
 	}
@@ -36,6 +43,9 @@ func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, 
 	}
 	b := model.BootFile{Kind: model.BootFileBootstrap, Content: boot, Runs: boot != nil}
 	f.set("c1", nil, b, model.BootFile{Kind: model.BootFileServices, Content: services, Runs: services != nil})
+	if f.lateErr != nil {
+		return f.lateErr
+	}
 	if f.cutOff {
 		return errors.New("the connection was lost")
 	}
@@ -161,6 +171,161 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestImportAppliesTheSettingsFirst: before anything is extracted the Pod has the
+// archive's firewall, env and packages, and a container made without them is gone.
+// So also after an import that was cut off. What the Pod has stays.
+func TestImportAppliesTheSettingsFirst(t *testing.T) {
+	const settings = `"extra_packages":["jq"],"env":{"FROM":"archive"},"cpu_percent":2,"egress_policy":{"mode":"offline"}`
+	files := map[string]string{"etc/bootstrap.sh": importedBoot}
+	for _, mode := range []string{"", "off", "rules", "all"} {
+		for _, own := range []bool{false, true} {
+			for _, cutOff := range []bool{false, true} {
+				manifest := `{"pod":{` + settings + `}}`
+				if mode != "" {
+					manifest = `{"pod":{` + settings + `,"bash_approval_policy":{"mode":"` + mode + `"}}}`
+				}
+				b := newBootAPI(t)
+				b.sb.cutOff = cutOff
+				egress, env, resets := model.EgressModeOffline, "archive", 1
+				if own {
+					egress, env, resets = model.EgressModeStrict, "pod", 0
+					pod := b.pod
+					pod.ExtraPackages, pod.Env, pod.EgressPolicy = []string{"jq"}, map[string]string{"FROM": env}, &model.PodEgressPolicy{Mode: egress}
+					if _, err := b.st.UpdatePod(context.Background(), pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+				extracted := false
+				b.sb.extracting = func() {
+					extracted = true
+					stored, err := b.st.GetPod(context.Background(), "p1")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for what, pod := range map[string]model.Pod{"stored": stored, "the sandbox's": b.sb.importedAs} {
+						if pod.EgressPolicy == nil || pod.EgressPolicy.Mode != egress || pod.Env["FROM"] != env || len(pod.ExtraPackages) != 1 {
+							t.Errorf("mode %q, own %v: %s Pod has firewall %+v, env %v, packages %v", mode, own, what, pod.EgressPolicy, pod.Env, pod.ExtraPackages)
+						}
+					}
+					b.sb.mu.Lock()
+					defer b.sb.mu.Unlock()
+					if len(b.sb.resetPods) != resets {
+						t.Errorf("mode %q, own %v: %d resets before the extraction, want %d", mode, own, len(b.sb.resetPods), resets)
+					}
+				}
+				want := 200
+				if cutOff {
+					want = 500
+				}
+				b.importTo("p1", archive(manifest, files), want)
+				if !extracted {
+					t.Error("nothing extracted")
+				}
+				if got := b.mode("p1"); got != mode {
+					t.Errorf("mode %q, want %q", got, mode)
+				}
+				if ran := b.ranUnasked(); (ran != "") != (mode != "all" && !cutOff) {
+					t.Errorf("mode %q: ran %q", mode, ran)
+				}
+			}
+		}
+	}
+}
+
+// TestImportWithoutThePackagesSaysSo: the restore succeeds, also with
+// rollback_on_error, and the owner hears that no startup file ran and why. The
+// import does not start the Pod again.
+func TestImportWithoutThePackagesSaysSo(t *testing.T) {
+	for _, mode := range []string{"off", "all"} {
+		b := newBootAPI(t)
+		b.sb.noPackages = errors.New("no mirror")
+		b.sb.gate = b.srv
+		body := archive(`{"pod":{"extra_packages":["jq","ffmpeg"],"bash_approval_policy":{"mode":"`+mode+`"}},"bots":[{"bot":{"id":"b9","name":"restored"}}]}`, map[string]string{"etc/bootstrap.sh": importedBoot})
+		var out struct {
+			Warnings []string `json:"warnings"`
+			Bots     []string `json:"restored_bots"`
+		}
+		if err := json.Unmarshal(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", body, 200), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Warnings) != 1 || len(out.Bots) != 1 {
+			t.Fatalf("mode %s: answer %+v", mode, out)
+		}
+		for _, want := range []string{"(jq, ffmpeg) could not be built", "startup files did not run", "next start of the Pod tries again", "no mirror"} {
+			if !strings.Contains(out.Warnings[0], want) {
+				t.Errorf("mode %s: warning %q does not say %q", mode, out.Warnings[0], want)
+			}
+		}
+		if ran := b.ranUnasked(); ran != "" || b.mode("p1") != mode {
+			t.Errorf("ran %q, mode %q", ran, b.mode("p1"))
+		}
+		if b.sb.listed {
+			t.Errorf("mode %s: the import started the Pod again", mode)
+		}
+	}
+	b := newBootAPI(t)
+	if w := b.importTo("p1", archive(`{"pod":{"extra_packages":["jq"]}}`, nil), 200); len(w) != 0 || !b.sb.listed {
+		t.Errorf("with the packages: warnings %q, folders listed %v", w, b.sb.listed)
+	}
+}
+
+// TestFailedImportSaysWhichSettingsStay: those it stored, not those the Pod had,
+// and nothing when the Pod is deleted.
+func TestFailedImportSaysWhichSettingsStay(t *testing.T) {
+	const all = `{"pod":{"extra_packages":["jq"],"env":{"FROM":"archive"},"egress_policy":{"mode":"offline"},"bash_approval_policy":{"mode":"rules"}}}`
+	for _, c := range []struct{ what, manifest, stored, query, want string }{
+		{"all", all, "", "", `stay: approval mode "rules", extra packages, firewall, environment variables.`},
+		{"a stored mode", all, "off", "", `stay: extra packages, firewall, environment variables.`},
+		{"no settings", `{"pod":{}}`, "", "", ""},
+		{"unknown", "", "", "", `stay: approval mode "all".`},
+		{"rollback", all, "", "?rollback_on_error=1", ""},
+	} {
+		b := newBootAPI(t)
+		if c.stored != "" {
+			b.setMode("p1", c.stored)
+		}
+		b.sb.gate, b.sb.cutOff = b.srv, true
+		body := archive(c.manifest, map[string]string{"a.txt": "a"})
+		var out struct{ Error string }
+		if err := json.Unmarshal(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import"+c.query, body, 500), &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(out.Error, "the connection was lost") || strings.Contains(out.Error, "stay") != (c.want != "") || !strings.Contains(out.Error, c.want) {
+			t.Errorf("%s: error %q", c.what, out.Error)
+		}
+		if c.stored == "" && c.query == "" { // a second try finds them stored
+			if err := json.Unmarshal(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import", body, 500), &out); err != nil || strings.Contains(out.Error, "stay") {
+				t.Errorf("%s, again: error %q (%v)", c.what, out.Error, err)
+			}
+		}
+	}
+}
+
+// TestImportGoesOnWithoutTheClient: one that gives up once the backup is uploaded
+// costs neither the Pod nor its bots.
+func TestImportGoesOnWithoutTheClient(t *testing.T) {
+	b := newBootAPI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.sb.gate, b.sb.extracting = b.srv, cancel
+	req := httptest.NewRequest(http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", strings.NewReader(archive(`{"pod":{},"bots":[{"bot":{"id":"b9","name":"restored"}}]}`, map[string]string{"a.txt": "a"}))).WithContext(ctx)
+	req.Header.Set("X-Forwarded-User", "u-owner")
+	rec := httptest.NewRecorder()
+	b.srv.ServeHTTP(rec, req)
+	if ctx.Err() == nil || rec.Code != 200 {
+		t.Fatalf("answer %d: %s", rec.Code, rec.Body)
+	}
+	if _, err := b.st.GetBotByPodAndName(context.Background(), "p1", "restored"); err != nil {
+		t.Error(err)
+	}
+}
+
+// ListWorkspaceDir starts the Pod in the real one.
+func (f *bootFakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, path string) ([]model.WorkspaceEntry, error) {
+	f.listed = true
+	return f.fakeSandbox.ListWorkspaceDir(ctx, pod, path)
 }
 
 // TestImportOfDeniedStartupFiles is the behaviour checker's case: the owner

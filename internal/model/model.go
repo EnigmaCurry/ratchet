@@ -64,6 +64,20 @@ type ArchiveManifest struct {
 	Problem string
 }
 
+// PodReader reads a Pod from the store.
+type PodReader func(ctx context.Context) (Pod, error)
+
+// ImportPackagesError is what ImportWorkspace7z returns when the archive's files
+// are restored but the image with the Pod's extra packages could not be built: none of the
+// restored startup files has run, and the next start tries again.
+type ImportPackagesError struct{ Cause error }
+
+func (e *ImportPackagesError) Error() string {
+	return "the backup is restored without the Pod's extra packages: " + e.Cause.Error()
+}
+
+func (e *ImportPackagesError) Unwrap() error { return e.Cause }
+
 // ErrPathIsDirectory indicates a write was targeted at an existing directory.
 var ErrPathIsDirectory = errors.New("path is an existing directory")
 
@@ -1358,8 +1372,11 @@ type SandboxManager interface {
 	// ExportWorkspace7z packs /workspace; manifest is the Pod's own (nil: none).
 	ExportWorkspace7z(ctx context.Context, pod Pod, manifest []byte, dst io.Writer) error
 	// ImportWorkspace7z extracts a .7z archive into /workspace. apply gets the
-	// archive's manifest before anything is extracted; its error ends the import.
-	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) error) error
+	// archive's manifest once the upload is complete and before anything is
+	// extracted, stores its settings and returns a function that reads the Pod as
+	// it is stored now; its error ends the import. From there on the import does
+	// not end with ctx. An *ImportPackagesError means that the files are restored.
+	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) (PodReader, error)) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
 	DeleteWorkspacePaths(ctx context.Context, pod Pod, paths []string) ([]string, error)
 	RenameWorkspacePath(ctx context.Context, pod Pod, srcPath, newName string) (string, error)
@@ -1478,12 +1495,31 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered
+	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`
 	UserID    string `json:"-"`
 	AdminOnly bool   `json:"-"`
+}
+
+// PodImportLimit bounds what an import into a Pod does once the upload is
+// complete.
+const PodImportLimit = time.Hour
+
+// PodImportPayload is the "pod_import" event: how an import ended. It goes to the
+// Pod's owner and to who began it. Also the state of an import that can be asked for
+// by its id.
+type PodImportPayload struct {
+	ImportID   string   `json:"import_id,omitempty"`
+	State      string   `json:"state"` // running or ended
+	PodID      string   `json:"pod_id"`
+	Name       string   `json:"name"`
+	ClientLeft bool     `json:"client_left"` // nobody got the answer to the request
+	Restored   bool     `json:"restored"`
+	Removed    bool     `json:"removed"` // it failed, and the new Pod was removed
+	Error      string   `json:"error,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 // TTSSpeakPayload is broadcast as an SSE "tts_speak" event whenever an actor

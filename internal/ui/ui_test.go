@@ -4167,6 +4167,7 @@ const sandbox = {
   prompt: () => "",
   has7zMagic: () => true,
   uploadWorkspaceArchive7z: async () => {},
+  newImportId: () => "0123456789abcdef",
   createTaskForBot: async (botId, payload) => {
     return apiImpl("/api/tasks/create", { method: "POST", body: { botId, ...payload } });
   },

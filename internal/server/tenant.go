@@ -102,20 +102,26 @@ func (s *Server) requirePodAccess(w http.ResponseWriter, r *http.Request, podID 
 		s.writeAccessLookupError(w, err)
 		return model.Pod{}, model.User{}, false
 	}
-	allowed, err := s.deps.Store.CheckPodAccess(r.Context(), u.ID, pod.ID, minRole)
+	allowed, err := s.hasPodAccess(r.Context(), u, pod, minRole)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return model.Pod{}, model.User{}, false
 	}
 	if !allowed {
-		// A legacy Pod with no owner is reachable only by active admins, never
-		// by every tenant; everything else stays 404 to prevent probing.
-		if strings.TrimSpace(pod.OwnerUserID) != "" || !u.IsAdmin() {
-			writeError(w, http.StatusNotFound, "not found")
-			return model.Pod{}, model.User{}, false
-		}
+		writeError(w, http.StatusNotFound, "not found")
+		return model.Pod{}, model.User{}, false
 	}
 	return pod, u, true
+}
+
+// hasPodAccess is requirePodAccess's check. A legacy Pod with no owner is reachable
+// only by active admins, never by every tenant.
+func (s *Server) hasPodAccess(ctx context.Context, u model.User, pod model.Pod, minRole model.PodRole) (bool, error) {
+	allowed, err := s.deps.Store.CheckPodAccess(ctx, u.ID, pod.ID, minRole)
+	if err != nil {
+		return false, err
+	}
+	return allowed || (strings.TrimSpace(pod.OwnerUserID) == "" && u.IsAdmin()), nil
 }
 
 // requireBotAccess resolves botID and checks Pod membership on bot.PodID.

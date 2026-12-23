@@ -42,7 +42,10 @@ type bootFakeSandbox struct {
 	gate       sandbox.BootGate
 	extracting func()
 	cutOff     bool
+	noPackages error // the import could not install the packages
+	listed     bool  // ListWorkspaceDir was called
 	importErr  error // when set, the import fails with it at once
+	lateErr    error // when set, it does so after the extraction
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {
@@ -115,6 +118,8 @@ type bootAPI struct {
 	vt  *vault.Vault
 	hub *actor.EventHub
 	pod model.Pod
+
+	logs *actor.LogBuffer // set by serveWith
 }
 
 func newBootAPI(t *testing.T) *bootAPI {

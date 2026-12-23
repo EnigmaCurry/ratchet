@@ -125,9 +125,9 @@ func TestPodDeletedDuringImportAndApproval(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.importManifest, h.f.importBoot = "file 2\n{}", "from the archive"
 	h.f.mu.Unlock()
-	err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(context.Context, model.ArchiveManifest) error {
+	err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(context.Context, model.ArchiveManifest) (model.PodReader, error) {
 		remove(h)
-		return nil
+		return storedAs(h.pod), nil
 	})
 	gone(h, "import", err)
 	h.wantRuns()
@@ -151,4 +151,60 @@ func TestPodDeletedDuringImportAndApproval(t *testing.T) {
 		gone(h, "a later approval of "+f.Kind, h.m.RunApprovedBoot(ctx, h.pod, cid, f))
 	}
 	h.wantRuns("A")
+}
+
+// TestPodDeletedLaterInAnImport: once the archive's settings are stored, in every
+// step up to the last: the import ends with ErrPodDeleted, leaves nothing, and
+// starts no service.
+func TestPodDeletedLaterInAnImport(t *testing.T) {
+	ctx := context.Background()
+	for _, when := range []string{"read", "build", "extraction", "extraction without the packages", "bootstrap"} {
+		h := newImportServices(t)
+		h.start()
+		removed := make(chan error, 1)
+		remove := func() { // it waits for the import to let go of the Pod
+			go func() { removed <- h.m.RemovePodResources(ctx, h.pod, true) }()
+			waitFor(t, 5*time.Second, "the delete to begin", func() bool { return h.m.getPodState(podKey(h.pod)).removals.Load() > 0 })
+		}
+		h.after.ExtraPackages = []string{"jq"}
+		h.f.mu.Lock()
+		h.f.importBoot = "x"
+		switch when {
+		case "build":
+			h.f.requestHook = func(_, path string) int {
+				if strings.HasSuffix(path, "/build") {
+					remove()
+				}
+				return 0
+			}
+		case "extraction without the packages":
+			h.f.buildStreamErr = "no mirror"
+			fallthrough
+		case "extraction":
+			h.extracting = func() { remove(); removed <- <-removed }
+		case "bootstrap":
+			h.f.bootstrapHook = remove
+			h.f.bootstrapExit = 1
+		}
+		h.f.mu.Unlock()
+		err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(ctx context.Context, _ model.ArchiveManifest) (model.PodReader, error) {
+			return func(context.Context) (model.Pod, error) {
+				if when == "read" {
+					remove()
+					return model.Pod{}, errors.New("not found")
+				}
+				return h.after, nil
+			}, h.m.ResetPodVM(ctx, h.after)
+		})
+		if rerr := <-removed; rerr != nil {
+			t.Errorf("%s: the delete: %v", when, rerr)
+		}
+		h.tick()
+		h.f.mu.Lock()
+		left := len(h.f.containers) + len(h.f.volumes) + len(h.f.networks)
+		h.f.mu.Unlock()
+		if err != model.ErrPodDeleted || left != 0 || h.launchCount("web") != 0 {
+			t.Errorf("%s: %v (want ErrPodDeleted), %d resources left, %d services started", when, err, left, h.launchCount("web"))
+		}
+	}
 }

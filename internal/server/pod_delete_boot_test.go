@@ -105,6 +105,20 @@ func TestImportIntoADeletedPodSaysSo(t *testing.T) {
 	}
 }
 
+// TestImportCutOffByADelete: the same once its settings are stored, and nothing
+// is said of settings that stay.
+func TestImportCutOffByADelete(t *testing.T) {
+	for _, query := range []string{"", "?rollback_on_error=1"} {
+		b := newBootAPI(t)
+		b.sb.gate, b.sb.lateErr = b.srv, model.ErrPodDeleted
+		b.sb.extracting = b.deletePod
+		raw := b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import"+query, archive(`{"pod":{"env":{"A":"b"}}}`, nil), http.StatusConflict)
+		if !strings.Contains(string(raw), "being deleted") || strings.Contains(string(raw), "stay") {
+			t.Errorf("answer %s", raw)
+		}
+	}
+}
+
 // TestEndedBotAndStartupCards: archiving or deleting a bot cancels its own
 // pod_services approvals, open and granted, and leaves the start-up file cards,
 // which are the Pod's. Deleting the Pod ends those too.

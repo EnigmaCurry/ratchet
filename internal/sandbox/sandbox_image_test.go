@@ -385,6 +385,48 @@ func TestEnsureFailsWhenRebuiltDerivedImageDoesNotRecordBase(t *testing.T) {
 	}
 }
 
+// A Pod whose extra packages the base has already starts: the engine adds no
+// layer for an apt RUN that changes nothing. An image with as many layers that
+// are not all the base's is still refused, whatever its labels say.
+func TestEnsureWithPackagesTheBaseHas(t *testing.T) {
+	const base = "ratchet-sandbox:latest"
+	mgr, fd := newTestManager(t, base, nil)
+	fd.mu.Lock()
+	fd.imageLayers = map[string][]string{base: {"layer-os", "layer-tools"}}
+	fd.buildNoLayer = true
+	fd.mu.Unlock()
+	ctx := context.Background()
+	pod := testPod("has-it")
+	pod.ExtraPackages = []string{"jq"}
+	tag := PodCustomImageName(pod)
+	for range 2 {
+		if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c := fd.getContainer(PodContainerName(pod)); c == nil || c.imageID != fd.imageID(tag) || fd.builds() != 1 {
+		t.Fatalf("container %+v after %d builds", c, fd.builds())
+	}
+
+	// Its labels are those of a good image, and this process built it: only the
+	// layers tell.
+	for _, layers := range [][]string{{"layer-os", "layer-evil"}, {"layer-evil", "layer-tools"}, {"layer-os"}, {"layer-os", "layer-tools", "layer-evil", "layer-apt"}} {
+		fd.mu.Lock()
+		fd.imageLayers[tag] = layers
+		fd.mu.Unlock()
+		if _, ok, err := mgr.derivedImageCurrent(ctx, pod, base); ok || err != nil {
+			t.Errorf("layers %v: current %v (%v)", layers, ok, err)
+		}
+	}
+	builds := fd.builds()
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil || fd.builds() != builds+1 {
+		t.Fatalf("not rebuilt: %v, builds %d -> %d", err, builds, fd.builds())
+	}
+	if c := fd.getContainer(PodContainerName(pod)); c == nil || c.imageID != fd.imageID(tag) {
+		t.Fatalf("container %+v is not on the rebuilt image", c)
+	}
+}
+
 func TestDerivedLayersOnBase(t *testing.T) {
 	cases := []struct {
 		base, derived []string
@@ -393,7 +435,10 @@ func TestDerivedLayersOnBase(t *testing.T) {
 		{[]string{"a", "b"}, []string{"a", "b", "c"}, true},
 		{nil, nil, true},
 		{[]string{"a", "b"}, []string{"a", "b", "x", "c"}, false},
-		{[]string{"a", "b"}, []string{"a", "b"}, false},
+		{[]string{"a", "b"}, []string{"a", "b"}, true}, // the packages were there already
+		{[]string{"a", "b"}, []string{"a", "x"}, false},
+		{[]string{"a", "b"}, []string{"b", "a"}, false},
+		{[]string{"a", "b"}, []string{"a"}, false},
 		{[]string{"a", "b"}, []string{"a", "x", "c"}, false},
 		{nil, []string{"c"}, false},
 		{[]string{"a"}, nil, false},

@@ -80,6 +80,7 @@ function load(over = {}) {
     getVisibleTileLeaves: () => [],
     collectChatTileLeaves: () => [{}],
     taskMetadataFromRecord: () => ({}),
+    restoreWatch: { podsListed() {} },
     ...over,
   };
   const noop = () => undefined;
@@ -172,6 +173,7 @@ function mountedPage(botId, blocked, pods, over = {}) {
   const { env, fns } = load({
     api: async (path) => ({ "/api/pods": pods, "/api/account/llm": MODELS })[path],
     isToolTileLeaf: () => false,
+    restoreWatch: { podsListed() {} },
     ...over,
   });
   const comp = fakeComposer(botId, blocked);
