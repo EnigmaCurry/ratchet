@@ -21,11 +21,17 @@ var installTools = append(append([]string{}, baseTools...), "id", "mkdir", "mkte
 // ratchet.env it wrote ("" when none).
 func runInstall(t *testing.T, envFile string, args ...string) (ratchetEnv, stubLog, out string, err error) {
 	t.Helper()
+	return runInstallIn(t, t.TempDir(), envFile, args...)
+}
+
+// runInstallIn is runInstall with its scratch directory, which has $HOME at
+// dir/home.
+func runInstallIn(t *testing.T, dir, envFile string, args ...string) (ratchetEnv, stubLog, out string, err error) {
+	t.Helper()
 	bash, lerr := exec.LookPath("bash")
 	if lerr != nil {
 		t.Skip("needs bash")
 	}
-	dir := t.TempDir()
 	bin, home := filepath.Join(dir, "bin"), filepath.Join(dir, "home")
 	for _, d := range []string{bin, home} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
