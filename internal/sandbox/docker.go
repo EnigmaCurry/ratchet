@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
 
 // Sentinel errors returned by the Docker client for common HTTP statuses.
@@ -336,7 +338,7 @@ func sshDialer(target, port string) func(ctx context.Context, network, addr stri
 			stdin.Close()
 			return nil, err
 		}
-		var stderrBuf bytes.Buffer
+		var stderrBuf syncbuf.Buffer // read by sshConn.Read while the child may still write
 		cmd.Stderr = &stderrBuf
 		if err := cmd.Start(); err != nil {
 			stdin.Close()
@@ -358,7 +360,7 @@ type sshConn struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
-	stderr    *bytes.Buffer
+	stderr    *syncbuf.Buffer
 	closeOnce sync.Once
 }
 
