@@ -374,7 +374,7 @@ func TestDeployComposeRefusesUnreadableVolume(t *testing.T) {
 	forced := base
 	forced.args = []string{"--force"}
 	removed, kept, out, err := deployRun(t, forced, "RATCHET_PROJECT_NAME=ratchet\n", "destroy")
-	if err != nil || !strings.Contains(out, "--force: going ahead without removing any Pod resources") {
+	if err != nil || !strings.Contains(out, "without it no Pod containers, networks, workspaces or images would be removed") || !strings.Contains(out, "--force: going ahead") {
 		t.Fatalf("--force: %v\n%s", err, out)
 	}
 	if len(removed) != 0 || !set(kept)["container ratchet-pod-a-1"] {
@@ -412,7 +412,7 @@ func TestDeployComposeDataVolumeLookup(t *testing.T) {
 	}
 	two.args = []string{"--force"}
 	removed, _, out, err = deployRun(t, two, "RATCHET_PROJECT_NAME=ratchet\n", "destroy")
-	if err != nil || !strings.Contains(out, "--force: going ahead without removing any Pod resources") || len(removed) != 0 {
+	if err != nil || !strings.Contains(out, "without it no Pod containers, networks, workspaces or images would be removed") || !strings.Contains(out, "--force: going ahead") || len(removed) != 0 {
 		t.Errorf("two labelled volumes with --force: %v, removed %v\n%s", err, removed, out)
 	}
 

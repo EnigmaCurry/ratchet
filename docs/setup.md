@@ -516,6 +516,14 @@ another host than `.env` says; if it is this instance after all (say you moved
 the checkout or changed the host), pass `--force`. If neither can be told, for
 example after `just uninstall`, they only warn.
 
+On Compose, `--force` waives every reason these two refuse for: a stack that
+could be another instance's, an unreadable `ratchet-data` volume, resources
+that cannot be listed. So a refusal names all the reasons there are, the first
+of these at the top: read them all before passing `--force`, which goes on to
+the confirmation with the same list as warnings. It does not get past
+`RATCHET_INSTANCE_PROTECTION` or a malformed instance id. On Podman it waives
+only resources that cannot be listed.
+
 Both print the instance id. If the container engine cannot list some of the
 instance's resources, they stop before removing anything, since the id those
 are found by would be lost (`--force` goes ahead, printing the commands to find

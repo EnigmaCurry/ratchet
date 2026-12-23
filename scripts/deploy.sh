@@ -510,39 +510,35 @@ dc() {
         "$@"
 }
 
+# no_pod_resources WHY — without the instance id and database, which destroy
+# and reset delete, the Pod resources can only be left: a reason to refuse.
+no_pod_resources() {
+    REASONS+=("$1; without it no Pod containers, networks, workspaces or images would be removed, and they would be orphaned")
+    PODS_KEPT="true"
+}
+
 # Pod sandboxes are created by Ratchet through the Docker API (not Compose),
 # so `compose down` never removes them. select_pod_resources picks this
 # stack's own (pod-resources.sh) from its ratchet-data volume: the Pod
 # containers, networks and workspace volumes labelled with its instance id
-# (the callers add its images with pr_select_images),
+# (select_compose adds its images),
 # and unlabelled ones named after a Pod in its database (read with the local
 # sqlite3), never by name prefix, so other instances and test runs on the same
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
 select_pod_resources() {
     local vol id tmp read_ok="true"
     local runner
-    ENGINE=(docker "${DOCKER_ARGS[@]}")
     # The stack's ratchet-data volume, by compose's own labels. It is read with
     # a plain `docker run` of the already-present control-plane image (never
     # built or pulled for this), read-only and with no network.
     if ! vol="$(docker "${DOCKER_ARGS[@]}" volume ls -q --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.volume=ratchet-data")"; then
-        if [[ "$FORCE" != "true" ]]; then
-            echo "Error: cannot list the ${PROJECT} project's volumes on $(active_target_label); refusing to ${ACTION} (pass --force to go ahead without removing any Pod resources)." >&2
-            exit 1
-        fi
-        echo "  warning: cannot list volumes; --force: going ahead without removing any Pod resources"
-        pr_by_hand_hint
+        no_pod_resources "cannot list the ${PROJECT} project's volumes on $(active_target_label)"
         return 0
     fi
     local vols=()
     mapfile -t vols < <(printf '%s\n' "$vol" | pr_dedup)
     if [[ ${#vols[@]} -gt 1 ]]; then
-        if [[ "$FORCE" != "true" ]]; then
-            echo "Error: ${#vols[@]} volumes carry the ${PROJECT} project's ratchet-data labels (${vols[*]}); cannot tell which holds this instance's id, refusing to ${ACTION} (pass --force to go ahead without removing any Pod resources)." >&2
-            exit 1
-        fi
-        echo "  warning: ${#vols[@]} ratchet-data volumes for project ${PROJECT} (${vols[*]}); --force: going ahead without removing any Pod resources"
-        pr_by_hand_hint
+        no_pod_resources "${#vols[@]} volumes carry the ${PROJECT} project's ratchet-data labels (${vols[*]}): cannot tell which holds this instance's id"
         return 0
     fi
     vol="${vols[0]:-}"
@@ -564,9 +560,10 @@ select_pod_resources() {
     fi
     id="$(pr_trim "$id")"
     if [[ -n "$id" ]] && ! pr_valid_id "$id"; then
-        echo "Error: malformed instance id '${id}' in the ratchet-data volume; refusing to select by it." >&2
         rm -rf "$tmp"
-        exit 1
+        REASONS+=("malformed instance id '${id}' in the ratchet-data volume: refusing to select by it")
+        WAIVABLE="false"
+        return 0
     fi
     # The database (and its WAL, so recent Pods are seen) out of the volume.
     if [[ "$read_ok" == "true" ]] && ! "${runner[@]}" \
@@ -575,15 +572,8 @@ select_pod_resources() {
         read_ok="false"
     fi
     if [[ "$read_ok" != "true" ]]; then
-        if [[ "$FORCE" != "true" ]]; then
-            rm -rf "$tmp"
-            echo "Error: cannot read the instance id and database from the ${vol} volume (docker run of ${CONTROL_IMG} failed; is the image present?)." >&2
-            echo "Refusing to ${ACTION}: that would delete them and leave this instance's Pod containers, networks and workspaces orphaned. Fix the cause, or pass --force to go ahead without removing any Pod resources." >&2
-            exit 1
-        fi
-        echo "  warning: cannot read the ${vol} volume; --force: going ahead without removing any Pod resources"
-        pr_by_hand_hint
         rm -rf "$tmp"
+        no_pod_resources "cannot read the instance id and database from the ${vol} volume (docker run of ${CONTROL_IMG} failed; is the image present?)"
         return 0
     fi
     if [[ -s "$tmp/data.tar" ]]; then
@@ -604,14 +594,13 @@ compose_label() {
     if [[ -n "$c" ]]; then pr_label_of container "$c" "$2" || true; fi
 }
 
-# refuse_other_origin — Compose knows a stack only by its project name, so an
-# .env that leaves RATCHET_PROJECT_NAME at another instance's name (or the
-# default) selects that instance. Refuse when the deployed stack came from
-# another directory or serves another host than this .env says; --force goes
-# ahead (after moving the checkout, or changing the host). Older engines may
-# lack the directory label: then the host alone decides, and with neither
-# known there is only a warning.
-refuse_other_origin() {
+# check_origin — Compose knows a stack only by its project name, so an .env
+# that leaves RATCHET_PROJECT_NAME at another instance's name (or the default)
+# selects that instance. Add a reason to refuse when the deployed stack came
+# from another directory or serves another host than this .env says. Older
+# engines may lack the directory label: then the host alone decides, and with
+# neither known there is only a warning.
+check_origin() {
     local dir rule found=()
     dir="$(compose_label ratchet com.docker.compose.project.working_dir)"
     rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")"
@@ -627,13 +616,55 @@ refuse_other_origin() {
         found+=("it serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
     fi
     [[ ${#found[@]} -gt 0 ]] || return 0
-    if [[ "$FORCE" == "true" ]]; then
-        printf "  warning: the ${PROJECT} stack could be another instance's: %s; --force: going ahead\n" "${found[@]}"
-        return 0
+    REASONS+=("THE ${PROJECT} STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: $(printf '%s; ' "${found[@]}")if it is another's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project")
+}
+
+# by_hand — the commands to find what select_compose's reasons say would be left.
+by_hand() {
+    if [[ "$PODS_KEPT" == "true" ]]; then
+        pr_by_hand_hint
+    elif [[ ${#PR_UNLISTED[@]} -gt 0 && -n "$PR_ID" ]]; then
+        echo "  to find what cannot be listed by hand:"
+        pr_by_hand_cmds "$PR_ID"
     fi
-    printf "Error: the ${PROJECT} stack could be another instance's: %s\n" "${found[@]}" >&2
-    echo "Refusing to ${ACTION}; nothing was removed. If it is another instance's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project. If it is this one's, pass --force." >&2
-    exit 1
+}
+
+# select_compose — select what destroy and reset delete, after collecting every
+# reason not to in REASONS: another instance's stack first, then what could not
+# be read or listed. All of them go into one refusal, so that --force only ever
+# waives what the user was shown (it prints the same reasons as warnings, above
+# the prompt).
+select_compose() {
+    ENGINE=(docker "${DOCKER_ARGS[@]}")
+    REASONS=()
+    WAIVABLE="true"
+    PODS_KEPT="false"
+    check_origin
+    select_pod_resources
+    pr_select_images "$PR_ID"
+    if [[ ${#PR_UNLISTED[@]} -gt 0 && -n "$PR_ID" ]]; then
+        REASONS+=("cannot list this instance's ${PR_UNLISTED[*]}: they would be left, and the instance id (${PR_ID}) they are found by deleted")
+    fi
+    if [[ ${#REASONS[@]} -gt 0 ]]; then
+        if [[ "$FORCE" == "true" && "$WAIVABLE" == "true" ]]; then
+            printf '  warning: %s\n' "${REASONS[@]}"
+            by_hand
+            echo "  --force: going ahead in spite of the warnings above"
+        else
+            {
+                echo "Error: Refusing to ${ACTION}; nothing was removed. Reasons:"
+                printf '  * %s\n' "${REASONS[@]}"
+                by_hand
+                if [[ "$WAIVABLE" == "true" ]]; then
+                    echo "Fix them, or pass --force to go ahead in spite of every reason (*) above."
+                else
+                    echo "--force does not get past a malformed instance id."
+                fi
+            } >&2
+            exit 1
+        fi
+    fi
+    pr_print_id
 }
 
 list_pod_resources() {
@@ -750,11 +781,7 @@ case "$ACTION" in
         ;;
     destroy)
         check_protection
-        select_pod_resources
-        pr_select_images "$PR_ID"
-        pr_lists_ok "$ACTION" "$FORCE" || exit 1
-        refuse_other_origin
-        pr_print_id
+        select_compose
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
@@ -779,11 +806,7 @@ case "$ACTION" in
         check_protection
         echo "Reset ${PROJECT} on $(active_target_label): delete the database, all users/passkeys,"
         echo "bots, pods, their workspaces and images. Keeps /data/tls (certificate + acme-dns registration)."
-        select_pod_resources
-        pr_select_images "$PR_ID"
-        pr_lists_ok "$ACTION" "$FORCE" || exit 1
-        refuse_other_origin
-        pr_print_id
+        select_compose
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"

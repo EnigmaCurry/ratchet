@@ -499,6 +499,86 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 	}
 }
 
+// TestComposeRefusalNamesEveryReason (#178): --force waives every reason to
+// refuse, so a refusal names them all, a stack that could be another
+// instance's first, whatever else cannot be read or listed; --force prints the
+// same above the prompt. It does not waive a malformed instance id.
+func TestComposeRefusalNamesEveryReason(t *testing.T) {
+	const origin = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: it was deployed from /srv/real/deploy, not"
+	for name, tc := range map[string]struct {
+		env    string
+		id     string
+		copied bool // a second volume with the ratchet-data labels
+		why    []string
+		never  bool // --force does not help
+	}{
+		"networks unlisted": {env: "STUB_LS_FAIL=network", why: []string{"cannot list this instance's networks"}},
+		"images unlisted":   {env: "STUB_LS_FAIL=image", why: []string{"cannot list this instance's images"}},
+		"volume unreadable": {env: "STUB_RUN_FAIL=1", why: []string{"cannot read the instance id and database"}},
+		"volumes unlisted":  {env: "STUB_VOLUME_LS_FAIL=1", why: []string{"cannot list the ratchet project's volumes"}},
+		"two volumes":       {copied: true, why: []string{"2 volumes carry the ratchet project's ratchet-data labels"}},
+		"malformed id":      {id: "bad id", why: []string{"malformed instance id 'bad id'"}, never: true},
+		"origin alone":      {},
+	} {
+		for _, action := range []string{"destroy", "reset"} {
+			for _, force := range []bool{false, true} {
+				t.Run(action+" "+name+map[bool]string{true: " --force"}[force], func(t *testing.T) {
+					o, envFile := destroyRun(t, "compose", "inst-real", cleanRun{
+						resources: []res{{"container", "ratchet-ratchet-1", ""}, {"container", "ratchet-pod-real-1", "inst-real"}},
+						labels: map[string]string{"ratchet-ratchet-1": "com.docker.compose.project=ratchet\ncom.docker.compose.service=ratchet\n" +
+							"com.docker.compose.project.working_dir=/srv/real/deploy\n"},
+					})
+					if tc.id != "" {
+						if err := os.WriteFile(filepath.Join(o.stubData, "instance-id"), []byte(tc.id), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.copied {
+						o.resources = append(o.resources, res{"volume", "copy_ratchet-data", ""})
+						o.labels["copy_ratchet-data"] = o.labels["ratchet_ratchet-data"]
+					}
+					if tc.env != "" {
+						o.env = append(o.env, tc.env)
+					}
+					if force {
+						o.args = []string{"--force"}
+					}
+					o.stdin = "n\n"
+					removed, _, out, err := deployRun(t, o, envFile, action)
+					if err == nil || len(removed) != 0 {
+						t.Fatalf("err %v, removed %v\n%s", err, removed, out)
+					}
+					refused := !force || tc.never
+					list, prefix, end := out, "  warning: ", "--force: going ahead"
+					if refused {
+						_, list, _ = strings.Cut(out, "Refusing to "+action+"; nothing was removed. Reasons:\n")
+						prefix, end = "  * ", "pass --force to go ahead in spite of every reason"
+					}
+					if tc.never {
+						end = "--force does not get past a malformed instance id"
+					}
+					list, _, ended := strings.Cut(list, end)
+					first, rest, _ := strings.Cut(list, prefix+origin)
+					if refused && first != "" || strings.Contains(first, "warning: cannot") || !strings.Contains(list, prefix+origin) || !ended {
+						t.Errorf("the other origin is not named first:\n%s", out)
+					}
+					for _, w := range tc.why {
+						if !strings.Contains(rest, prefix+w) {
+							t.Errorf("not named: %q\n%s", w, out)
+						}
+					}
+					if n := strings.Count(list, prefix); n != 1+len(tc.why) {
+						t.Errorf("%d reasons, want %d:\n%s", n, 1+len(tc.why), out)
+					}
+					if strings.Contains(out, "[y/N]") == refused {
+						t.Errorf("prompted, want %v:\n%s", !refused, out)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestCleanSocketProxyAndControlNetwork (#178): the dev stack's socket proxy
 // and its network go with this checkout's own ratchet container, and stay when
 // that is another's, missing or unreadable, or when they are production's.
