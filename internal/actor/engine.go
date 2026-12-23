@@ -1087,9 +1087,13 @@ func (e *Engine) StopBot(botID string) bool {
 // state or token count behind. It is idempotent and safe for bot IDs that no
 // longer exist in the store.
 func (e *Engine) ResetBotHistoryState(botIDs []string) {
+	// Abort the monitors first, so none wakes a bot again after its stop, and
+	// once more after it, for one the stopped turn had just started.
+	e.abortBotMonitors(botIDs)
 	for _, id := range botIDs {
 		e.StopBot(id)
 	}
+	e.abortBotMonitors(botIDs)
 	e.mu.Lock()
 	for _, id := range botIDs {
 		delete(e.taskMetaStarted, id)
@@ -1105,6 +1109,10 @@ func (e *Engine) ResetBotHistoryState(botIDs []string) {
 			f.ForgetPromptUsage(id)
 		}
 	}
+}
+
+// abortBotMonitors aborts the active background monitors of every bot in botIDs.
+func (e *Engine) abortBotMonitors(botIDs []string) {
 	if aborter, ok := e.deps.Sandbox.(podMonitorAborter); ok {
 		for _, id := range botIDs {
 			if bot, err := e.deps.Store.GetBot(context.Background(), id); err == nil {

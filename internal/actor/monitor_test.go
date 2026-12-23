@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -146,5 +148,41 @@ func TestMonitorNoticeWakeupAndAbort(t *testing.T) {
 	}
 	if len(env.sandbox.monitors) != 0 {
 		t.Fatalf("monitors still active after ResetBotHistoryState: %d", len(env.sandbox.monitors))
+	}
+}
+
+// TestResetStopsBotWokenByLateMonitorNotice: a monitor delivers while its bot's
+// history is being reset, and the turn it wakes starts another monitor. Neither
+// the turn nor the monitor may outlive the reset.
+func TestResetStopsBotWokenByLateMonitorNotice(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-mon3", "mon3")
+	bot := env.addBot("bot-mon3", pod.ID, "monbot3")
+	env.llm.blocking = true
+	env.llm.started = make(chan struct{}, 1)
+
+	env.sandbox.mu.Lock()
+	cb := env.sandbox.monitorCB
+	var once sync.Once
+	env.sandbox.onAbort = func() {
+		once.Do(func() {
+			cb(model.MonitorNotice{MonitorID: "m1", PodID: pod.ID, PodSlug: pod.Slug, BotID: bot.ID, Output: "late\n"})
+			select {
+			case <-env.llm.started:
+			case <-time.After(5 * time.Second):
+				t.Error("the late notice did not wake the bot")
+			}
+			if _, err := env.sandbox.StartMonitor(ctx, model.MonitorRequest{Pod: pod, BotID: bot.ID, Command: "x", Description: "new"}); err != nil {
+				t.Errorf("StartMonitor: %v", err)
+			}
+		})
+	}
+	env.sandbox.mu.Unlock()
+
+	env.engine.ResetBotHistoryState([]string{bot.ID})
+
+	waitFor(t, func() bool { return env.sandbox.endTurnCount(pod.ID) == 1 }, "the woken turn to be stopped")
+	if left, _ := env.sandbox.ListMonitors(ctx, pod, bot.ID); len(left) != 0 {
+		t.Fatalf("monitors left after the reset: %+v", left)
 	}
 }

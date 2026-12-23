@@ -3428,17 +3428,23 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "bot must be archived before it can be permanently deleted")
 		return
 	}
+	abortMonitors := func() {
+		if aborter, ok := s.deps.Sandbox.(podMonitorAborter); ok && s.deps.Sandbox != nil {
+			if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
+				aborter.AbortPodMonitors(pod, bot.ID)
+			}
+		}
+	}
+	// Abort the monitors first, so none wakes the bot again after its stop, and
+	// once more after it, for one the stopped turn had just started.
+	abortMonitors()
 	if s.deps.Actor != nil {
 		s.deps.Actor.StopBot(botID)
 		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
 		}
 	}
-	if aborter, ok := s.deps.Sandbox.(podMonitorAborter); ok && s.deps.Sandbox != nil {
-		if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
-			aborter.AbortPodMonitors(pod, bot.ID)
-		}
-	}
+	abortMonitors()
 	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
 		s.writeStoreError(w, err)
 		return

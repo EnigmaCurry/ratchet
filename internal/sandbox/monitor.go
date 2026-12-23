@@ -15,7 +15,8 @@ import (
 )
 
 // Monitor tuning knobs. monitorBatchWindow and maxMonitorEventsPerMin are
-// package variables so unit tests can shorten them.
+// package variables so unit tests can shorten them; StartMonitor copies them into
+// the monitor, whose goroutines outlive StopMonitor and must not read them.
 var (
 	// monitorBatchWindow is how long the batcher waits for more stdout before
 	// flushing a batch of complete lines.
@@ -57,6 +58,9 @@ type podMonitor struct {
 	pidFile     string
 	cancel      context.CancelFunc
 
+	batchWindow     time.Duration // monitorBatchWindow at start
+	maxEventsPerMin int           // maxMonitorEventsPerMin at start
+
 	stopped     atomic.Bool
 	aborted     atomic.Bool
 	rateStopped atomic.Bool
@@ -87,7 +91,13 @@ func (m *SandboxManager) SetMonitorCallback(cb func(model.MonitorNotice)) {
 	m.monitorCbMu.Unlock()
 }
 
-func (m *SandboxManager) fireMonitorNotice(n model.MonitorNotice) {
+// fireMonitorNotice delivers n unless mon was stopped or aborted: the batcher
+// can be mid-batch, or killing a noisy monitor, when that happens. A delivery
+// already under way is not waited for.
+func (m *SandboxManager) fireMonitorNotice(mon *podMonitor, n model.MonitorNotice) {
+	if mon.stopped.Load() || mon.aborted.Load() {
+		return
+	}
 	m.monitorCbMu.RLock()
 	cb := m.monitorCb
 	m.monitorCbMu.RUnlock()
@@ -195,6 +205,9 @@ func (m *SandboxManager) StartMonitor(ctx context.Context, req model.MonitorRequ
 		containerID:    containerID,
 		pidFile:        pidFile,
 		cancel:         cancel,
+
+		batchWindow:     monitorBatchWindow,
+		maxEventsPerMin: maxMonitorEventsPerMin,
 	}
 
 	ps.monMu.Lock()
@@ -296,19 +309,22 @@ func (m *SandboxManager) AbortPodMonitors(pod model.Pod, botID string) {
 		if botID != "" && mon.BotID != botID {
 			continue
 		}
+		// Silence every match before the first kill below: each kill can take
+		// up to monitorKillTimeout, and the others would go on delivering.
+		mon.aborted.Store(true)
+		mon.cancel()
 		matches = append(matches, mon)
 		delete(ps.monitors, id)
 	}
 	ps.monMu.Unlock()
 
+	if botID == "" {
+		return
+	}
 	for _, mon := range matches {
-		mon.aborted.Store(true)
-		mon.cancel()
-		if botID != "" {
-			kctx, cancel := context.WithTimeout(context.Background(), monitorKillTimeout)
-			m.killMonitorProcessGroup(kctx, mon.containerID, mon.pidFile)
-			cancel()
-		}
+		kctx, cancel := context.WithTimeout(context.Background(), monitorKillTimeout)
+		m.killMonitorProcessGroup(kctx, mon.containerID, mon.pidFile)
+		cancel()
 	}
 }
 
@@ -391,7 +407,7 @@ func (m *SandboxManager) runMonitorStream(monCtx context.Context, mon *podMonito
 	if code != 0 || err != nil {
 		n.StderrTail = stderrTail.String()
 	}
-	m.fireMonitorNotice(n)
+	m.fireMonitorNotice(mon, n)
 
 	if timedOut {
 		kill()
@@ -399,7 +415,7 @@ func (m *SandboxManager) runMonitorStream(monCtx context.Context, mon *podMonito
 }
 
 // runMonitorBatcher reads demultiplexed stdout and emits non-exit MonitorNotice
-// batches, coalescing within monitorBatchWindow or at maxMonitorBatchBytes, and
+// batches, coalescing within mon.batchWindow or at maxMonitorBatchBytes, and
 // enforcing the flood guard. It returns the remaining buffered (unflushed)
 // stdout for the final exit notice, plus whether it rate-stopped the monitor.
 func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonitor, reader *io.PipeReader, onFlood func()) (remaining []byte, rateStopped bool) {
@@ -410,7 +426,7 @@ func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonit
 
 	resetTimer := func() {
 		if timer == nil {
-			timer = time.NewTimer(monitorBatchWindow)
+			timer = time.NewTimer(mon.batchWindow)
 		} else {
 			if !timer.Stop() {
 				select {
@@ -418,7 +434,7 @@ func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonit
 				default:
 				}
 			}
-			timer.Reset(monitorBatchWindow)
+			timer.Reset(mon.batchWindow)
 		}
 		timerC = timer.C
 	}
@@ -455,12 +471,12 @@ func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonit
 			copy(emitTimes, emitTimes[k:])
 			emitTimes = emitTimes[:len(emitTimes)-k]
 		}
-		if len(emitTimes) >= maxMonitorEventsPerMin {
+		if len(emitTimes) >= mon.maxEventsPerMin {
 			return false
 		}
 		emitTimes = append(emitTimes, now)
 		mon.eventsSent.Add(1)
-		m.fireMonitorNotice(model.MonitorNotice{
+		m.fireMonitorNotice(mon, model.MonitorNotice{
 			MonitorID:   mon.ID,
 			PodID:       mon.PodID,
 			PodSlug:     mon.PodSlug,
@@ -477,7 +493,7 @@ func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonit
 		mon.rateStopped.Store(true)
 		mon.cancel()
 		onFlood()
-		m.fireMonitorNotice(model.MonitorNotice{
+		m.fireMonitorNotice(mon, model.MonitorNotice{
 			MonitorID:   mon.ID,
 			PodID:       mon.PodID,
 			PodSlug:     mon.PodSlug,
