@@ -370,7 +370,6 @@ func (e *Engine) pauseBotForBudget(
 	}
 
 	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
-	_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
 	logMsg := "Model grant budget exhausted"
 	activityMsg := "Paused: model budget reached"
 	if pause.PauseReason == model.BudgetPauseReasonInFlight {
@@ -378,10 +377,14 @@ func (e *Engine) pauseBotForBudget(
 		activityMsg = "Paused: waiting for model budget headroom"
 	}
 	e.recordLog("warn", "llm", pod, bot, logMsg, budgetErr.Error())
+	// Append the pause notice and record budgetPauseNoticed BEFORE persisting
+	// bot_budget_pauses so any concurrent resume/revoke or reader observing the
+	// pause row sees both the timeline notice and notice-episode state already committed.
 	noticeContent := formatGrantBudgetExceededNotice(budgetErr)
 	if e.shouldAppendBudgetPauseNotice(ctx, pod, bot.ID, existingPause, pause, noticeContent) {
 		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, noticeContent)
 	}
+	_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
 	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, activityMsg)
 	e.publish(model.SSEEvent{
 		Type:  "bot_budget_pause",
