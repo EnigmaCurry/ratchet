@@ -117,7 +117,7 @@ func TestOrdinaryWritesStillRun(t *testing.T) {
 		"mkdir -p .github/workflows && cp ci.yml .github/workflows/", "cd repo; for i in 1 2; do echo $i > n; git status; done",
 		"mkdir -p ~/.config/myapp && echo x > ~/.config/myapp/a", "git diff 2>/dev/null", "git log 2>&1 | head", "cp a.git b", "touch hooks.md", "echo x > ./docs/git.md",
 	} {
-		if d := presetAction(cmd, ""); d.Action != ActionAllow {
+		if d := withoutLoneWriters(presetAction(cmd, ""), true); d.Action != ActionAllow {
 			t.Errorf("asks: %q: %s", cmd, d.Reason)
 		}
 	}

@@ -896,7 +896,7 @@ func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodB
 			exact = strings.TrimSpace(liveDec.SuggestedAllowPattern)
 		}
 		if exact == "" || alwaysPattern != exact {
-			return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: commands matched by a destructive rule only allow exact-match (%q)", ErrBashApprovalPolicyInvalid, exact)
+			return model.PodBashApprovalPolicy{}, fmt.Errorf("%w: this command only allows an exact-match rule (%q)", ErrBashApprovalPolicyInvalid, exact)
 		}
 	}
 	if liveDec.Action == bashgate.ActionAllow {

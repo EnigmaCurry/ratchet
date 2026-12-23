@@ -422,9 +422,12 @@ test("the card says why always-allow is not offered", () => {
   assert.match(note({ mode: "all" }), /rules do not count then/);
   assert.match(note({ trigger_commands: ["a", "b"] }), /more than one command in it needs approval/);
   assert.match(note({ trigger_commands: ["a $X"] }), /only known when it runs/);
+  assert.match(note({ trigger_commands: ["cp a b"], allow_pattern_exact_only: true }), /only when it is the whole command/);
+  assert.match(note({ trigger_commands: ["rm $X"], allow_pattern_exact_only: true, matched_rule_pattern: "rm -r *" }), /only known when it runs/);
   const offered = note({ can_always_allow: true, suggested_allow_pattern: "x" });
   assert.match(offered, /in any folder, not the rest of a longer script/);
   assert.ok(!offered.includes("not offered"));
+  assert.match(note({ can_always_allow: true, suggested_allow_pattern: "x", allow_pattern_exact_only: true }), /covers exactly this command and cannot be made broader, in any folder/);
 });
 
 test("loading the starter preset lists the rules it would remove, or keeps them", () => {

@@ -1644,7 +1644,7 @@ func TestR4Fresh_OracleBypasses(t *testing.T) {
 	if _, err := exec.LookPath("/bin/bash"); err != nil {
 		t.Skip("/bin/bash not available")
 	}
-	eng := NewRuleEngine()
+	eng := &tableJudge{}
 	pol := StarterPresetPolicy()
 
 	evalWith := func(p model.PodBashApprovalPolicy, cmd string, human bool) Decision {
@@ -2157,7 +2157,7 @@ func TestPresetParityWithWeb(t *testing.T) {
 // subcommand allow-lists, general GNU long-option prefix matching on ASK rules
 // only, "$@"/"$*" multi-word wildcards, prefix-aware env deny set, plain reasons).
 func TestR5_BlockingBypassesAndAllowLists(t *testing.T) {
-	eng := NewRuleEngine()
+	eng := &tableJudge{}
 	starter := StarterPresetPolicy()
 
 	evalStarter := func(cmd string) Decision {
@@ -2928,7 +2928,7 @@ func TestR5_SecondCheckerLiveBashBypassProofs(t *testing.T) {
 // (single-segment /tmp allow guards, git push destructive asks, and live
 // preset checks for reordering, bundling, and GNU long-option abbreviation).
 func TestR5_RulingsHIJ_GitEnvAndPresetGuards(t *testing.T) {
-	eng := NewRuleEngine()
+	eng := &tableJudge{}
 	starter := StarterPresetPolicy()
 
 	eval := func(cmd string, human bool) Decision {
@@ -3773,7 +3773,7 @@ func TestMatchGlobForAskAndTemplateAgree(t *testing.T) {
 // TestR6_Everyday52Commands tests all 52 everyday commands from the Round-6
 // behaviour report plus additional R6 positive/negative forms.
 func TestR6_Everyday52Commands(t *testing.T) {
-	eng := NewRuleEngine()
+	eng := &tableJudge{}
 	starter := StarterPresetPolicy()
 
 	cases := []struct {

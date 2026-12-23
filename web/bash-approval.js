@@ -379,7 +379,7 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively, including abbreviated GNU long options), 12 safe builtins, positive option allow-lists for sed, find, git, tar, rsync, ssh, scp, sftp, curl, and wget, and explicit pre-subcommand tables for kubectl, terraform, and doctl. Everything outside that subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, unlisted options on checked programs, multi-command scripts running a path or interpreter) asks for approval. Human-started turns allow unmatched safe-subset commands; timer, webhook, and bot turns ask.",
+        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively, including abbreviated GNU long options), 12 safe builtins, positive option allow-lists for sed, find, git, tar, rsync, ssh, scp, sftp, curl, and wget, and explicit pre-subcommand tables for kubectl, terraform, and doctl. Everything outside that subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, unlisted options on checked programs, multi-command scripts running a path or interpreter) asks for approval. Programs that can copy, move, download or unpack files (such as cp, mv, tar, wget, git clone, sort, and curl when it writes a file) always ask, unless an Allow rule without wildcards names exactly that command. Human-started turns allow other unmatched safe-subset commands; timer, webhook, and bot turns ask.",
       };
     case "all":
       return {
@@ -544,6 +544,9 @@ export function alwaysAllowUnavailableNote(prompt) {
   if (Array.isArray(prompt.trigger_commands) && new Set(prompt.trigger_commands).size > 1) {
     return "Always-allow is not offered: more than one command in it needs approval, and one rule covers only one of them. Approve runs it once.";
   }
+  if (prompt.allow_pattern_exact_only && !prompt.matched_rule_pattern) {
+    return "Always-allow is not offered: a program that can write files is covered by an Allow rule only when it is the whole command, and all of it is fixed text. Approve runs it once.";
+  }
   return "Always-allow is not offered: part of it is only known when it runs (a variable, wildcard, substitution or here-document), and Allow rules only cover fixed text. Approve runs it once.";
 }
 
@@ -615,7 +618,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
                   <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" dir="ltr" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${exactOnly ? "readonly" : ""} ${busy ? "disabled" : ""}>
                   <button type="button" class="btn ${draft.subsumeWarning ? "danger" : "ghost"} small" data-action="bash-approval-always-allow" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>${draft.subsumeWarning ? "Confirm &amp; always allow" : "Approve &amp; always allow"}</button>
                 </div>
-                <div class="bash-approval-hint muted small">${exactOnly ? "Matched a destructive rule, so the rule covers exactly this command" : "The rule covers this command"}, in any folder, not the rest of a longer script.</div>
+                <div class="bash-approval-hint muted small">${exactOnly ? "The rule covers exactly this command and cannot be made broader" : "The rule covers this command"}, in any folder, not the rest of a longer script.</div>
                 <div class="bash-approval-pattern-hidden small" data-approval-pattern-hidden ${hasHiddenChars(allowPattern) ? "" : "hidden"}>${hiddenPatternNoteHTML(allowPattern, esc)}</div>
                 ${draft.subsumeWarning ? `<div class="bash-approval-subsume-warn small">${esc(draft.subsumeWarning)}</div>` : ""}`
               : alwaysAllowDisabledNote
@@ -770,7 +773,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>npm</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>npm</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>sort</code> and others, and <code>curl</code> when it writes a file) always ask, whatever their arguments are; only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">
@@ -782,7 +785,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </div>
         <div id="pod-ba-preset-confirm" hidden></div>
         <div class="pod-ba-rules-list" id="pod-ba-rules-list">${rowsHTML}</div>
-        <div class="small muted pod-fw-empty" id="pod-ba-rules-empty" ${norm.rules.length > 0 ? "hidden" : ""}>No rules configured. Human-started turns allow unmatched commands; non-human wakes ask on unmatched commands.</div>
+        <div class="small muted pod-fw-empty" id="pod-ba-rules-empty" ${norm.rules.length > 0 ? "hidden" : ""}>No rules configured. Human-started turns allow unmatched commands, except programs that can write files; non-human wakes ask on unmatched commands.</div>
 
         <div class="pod-ba-tester" id="pod-ba-tester">
           <div class="pod-firewall-group-title">Test a Command</div>

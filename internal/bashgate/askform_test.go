@@ -66,7 +66,7 @@ func TestAskRulesSeeOptionsAnywhere(t *testing.T) {
 		{"cat ~/.ssh/*", "cat /workspace/homely/.ssh/id", false},
 		{"cat http:/x", "cat http://x", false},
 	} {
-		if d := judge(t, c.cmd, true, []model.BashApprovalRule{askRule(c.rule)}); (d.Action == ActionAsk) != c.ask {
+		if d := withoutLoneWriters(judge(t, c.cmd, true, []model.BashApprovalRule{askRule(c.rule)}), true); (d.Action == ActionAsk) != c.ask {
 			t.Errorf("ask %q: %q: %s (%s)", c.rule, c.cmd, d.Action, d.Reason)
 		}
 	}

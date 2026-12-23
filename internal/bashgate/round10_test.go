@@ -87,7 +87,7 @@ func TestMakingNothingRuns(t *testing.T) {
 			}
 			cmd := strings.ReplaceAll(w, "%s", p)
 			n++
-			if d := presetAction(cmd, ""); d.Action != ActionAllow {
+			if d := withoutLoneWriters(presetAction(cmd, ""), true); d.Action != ActionAllow {
 				t.Errorf("asks: %q: %s", cmd, d.Reason)
 			}
 		}

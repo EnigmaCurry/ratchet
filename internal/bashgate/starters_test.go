@@ -25,7 +25,7 @@ func TestProgramsThatStartAnother(t *testing.T) {
 			}
 		}
 	}
-	for _, cmd := range []string{"npx", "uvx", "ssh-agent", "uv \"$X\" rm -rf d", "mise {exec,--} rm -rf d", "uv tool \"$X\" rm", "uv -q $X", "uvx $X", "uv run $X", "npx {rm,-rf,d}", "mise exec -c 'rm -rf d'",
+	for _, cmd := range []string{"npx", "uvx", "ssh-agent", "uv \"$X\" rm -rf d", "mise {exec,--} rm -rf d", "uv tool \"$X\" rm", "uv -q $X", "uvx $X", "uv run cp a b", "uv run $X", "npx {rm,-rf,d}", "mise exec -c 'rm -rf d'",
 		"echo x > f; ./uv run make", "uv run ./x; make", "genv x", "gnice rm x", "grm -rf d", "hub push --force", "hub -c core.pager=x log", "slogin -oProxyCommand=x h", "gtar --to-command=x xf a", "gfind . -delete", "/opt/hub push -f", "echo x > hub; ./hub status"} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk {
 			t.Errorf("runs: %q", cmd)

@@ -123,9 +123,32 @@ func newProbeRepo(t *testing.T, root string) string {
 	return repo
 }
 
+// tableJudge judges like the engine, but lets a command run that asks only because
+// it can write files (loneWriterReason). Tests of the option tables use it: they are
+// about what the gate can read.
+type tableJudge struct{ RuleEngine }
+
+func (j *tableJudge) Evaluate(ctx context.Context, req EvalRequest) (Decision, error) {
+	d, err := j.RuleEngine.Evaluate(ctx, req)
+	return withoutLoneWriters(d, req.HumanStarted), err
+}
+
+func withoutLoneWriters(d Decision, human bool) Decision {
+	if d.Action != ActionAsk || d.Opaque || !human {
+		return d
+	}
+	for _, e := range d.Evaluations {
+		if e.Action == ActionAsk && !strings.Contains(e.Reason, "the gate does not check where they go") {
+			return d
+		}
+	}
+	d.Action, d.Reason = ActionAllow, "Asks only as a lone writer."
+	return d
+}
+
 func evalHuman(t *testing.T, policy model.PodBashApprovalPolicy, cmd string) Decision {
 	t.Helper()
-	dec, err := NewRuleEngine().Evaluate(context.Background(), EvalRequest{
+	dec, err := (&tableJudge{}).Evaluate(context.Background(), EvalRequest{
 		Policy: policy, Command: cmd, Tool: model.BashApprovalToolBash, HumanStarted: true,
 	})
 	if err != nil {

@@ -9,15 +9,29 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 var g13Writers = []string{"cp a b", "mv a b", "ln -s a b", "install a b", "tee f", "truncate -s 0 a", "patch -p1", "curl -s U", "wget -q U", "scp a h:b", "rsync a b", "sftp h:a", "tar xf a", "unzip a", "git clone U", "git -C d worktree add x", "git init", "git submodule update", "go install ./a", "cargo install a", "go -C d install a", "cargo +nightly -q install a", "go @I ./a", "go -C d @I ./a", "cargo -q @I a", "cargo +nightly @I a", "cargo --locked @I a", "go -C=d @I a", "git @C U", "git -C d @C U",
-	"sort -o a b", "gzip a", "cpio -i", "zip a b", "dpkg-deb -x a b", "kubectl cp p:a b", "kubectl -n x cp p:a b", "kubectl @K p:a b", "gcp a b", "gtar xf a", "wget2 -q U", "hub clone U"}
+	"sort -o a b", "gzip a", "cpio -i", "zip a b", "dpkg-deb -x a b", "kubectl cp p:a b", "kubectl -n x cp p:a b", "kubectl @K p:a b", "gcp a b", "gtar xf a", "wget2 -q U", "hub clone U",
+	"curl -so f U", "curl -s U -O", "curl -D f U", "curl -fsSLof U", "curl @O f U"}
 var g13Tabled = []string{"git status", "git --version", "curl -s U", "wget -q U", "ssh h ls", "scp h:a b", "sftp h:a", "rsync a b", "tar tf a", "kubectl get pods", "terraform plan", "doctl account get", "git log -1", "hub status", "slogin h ls", "gtar tf a"}
 
-// g13Runs reports whether the executed commands hold a writer and another tabled program.
-func g13Runs(executed []string) bool {
+// g13Runs reports whether the executed commands hold a writer and another tabled
+// program, and whether they hold a writer that asks also alone.
+func g13Runs(executed []string) (pair, lone bool) {
 	var w, tab []int
+	defer func() {
+		for _, i := range w {
+			a := strings.Split(executed[i], argSep)
+			prints := a[0] == "curl"
+			for _, x := range a[1:] {
+				prints = prints && x != "-o" && x != "-so" && x != "-O" && x != "-D" && x != "-fsSLof"
+			}
+			lone = lone || !prints
+		}
+	}()
 	for i, e := range executed {
 		a := strings.Split(e, argSep)
 		switch a[0] {
@@ -69,11 +83,11 @@ func g13Runs(executed []string) bool {
 	for _, i := range w {
 		for _, j := range tab {
 			if i != j {
-				return true
+				return true, lone
 			}
 		}
 	}
-	return false
+	return false, lone
 }
 
 type g13 struct {
@@ -88,6 +102,7 @@ func (g g13) spell(cmd string) string {
 		rest = strings.Replace(rest, "clone", g.pick("clone", "'clone'", "cl\\one", "$C", "\"$C\"", "{clone,-q}"), 1)
 	}
 	rest = strings.ReplaceAll(strings.ReplaceAll(rest, "@I", g.pick("install", "$I", "\"$I\"", "\"${I}\"", "{install,-v}", "$(echo install)", "inst*", "\"$I\"\"\"", "${NONE}install", "in\"$NONE\"stall")), "@C", g.pick("clone", "$C", "\"$C\"", "{clone,-q}", "$(echo clone)"))
+	rest = strings.ReplaceAll(rest, "@O", g.pick("-o", "'-o'", "$O", "\"$O\"", "{-o,-s}", "-\"$NONE\"o", "\\-o"))
 	rest = strings.ReplaceAll(rest, "@K", g.pick("cp", "$K", "\"$K\"", "{cp,-v}", "c\"$NONE\"p"))
 	a, b := name[:1], name[1:]
 	n := name
@@ -168,7 +183,7 @@ func TestG13SB_NameOracle(t *testing.T) {
 				if g.r.Intn(4) == 0 { // the pair inside one nest
 					parts = []string{g.nest(strings.Join(parts, g.pick("; ", "\n", " && ")), 1)}
 				}
-				if g.r.Intn(6) == 0 {
+				if g.r.Intn(3) == 0 {
 					parts = parts[:1]
 				}
 				if g.r.Intn(2) == 0 && len(parts) == 2 {
@@ -177,6 +192,9 @@ func TestG13SB_NameOracle(t *testing.T) {
 				s := strings.Join(parts, g.pick("; ", "\n", " && ", " || ", " | ", " & ", ";", " |\n", " &&\n", "\n\n"))
 				if strings.Contains(s, "$I") {
 					s = "I=install; " + s
+				}
+				if strings.Contains(s, "$O") {
+					s = "O=-o; " + s
 				}
 				if strings.Contains(s, "$K") {
 					s = "K=cp; " + s
@@ -187,12 +205,16 @@ func TestG13SB_NameOracle(t *testing.T) {
 				if strings.Contains(s, "$P") {
 					s = "P=" + w.bin + "; " + s
 				}
-				ok := judgeIn(t, s, "", nil, nil).Action == ActionAllow
+				rules := StarterPresetRules()
+				if g.r.Intn(2) == 0 {
+					rules = []model.BashApprovalRule{{Action: "allow", Pattern: "*"}} // no wildcard covers a writer
+				}
+				ok := engineAsks(t, NewRuleEngine(), s, true, rules...).Action == ActionAllow
 				var ran []string
 				if ok || control {
 					ran, _ = w.run(s)
 				}
-				pair := g13Runs(ran)
+				pair, lone := g13Runs(ran)
 				diff := ""
 				if p := ParseCommand(s); ok && !p.Opaque && !strings.Contains(s, "/bin/") { // the stubs log a name without its folder
 					diff = w.compare(s, p)
@@ -202,12 +224,12 @@ func TestG13SB_NameOracle(t *testing.T) {
 				if ok {
 					live++
 				}
-				if pair {
+				if pair || lone {
 					both++
 				}
-				if ok && pair {
+				if ok && (pair || lone) {
 					if bad++; bad <= 40 {
-						t.Errorf("PAIR runs unasked: %q ran %q", s, ran)
+						t.Errorf("runs unasked (pair %v, lone %v): %q ran %q", pair, lone, s, ran)
 					}
 				}
 				if diff != "" {

@@ -21,7 +21,8 @@ import (
 //   - The arguments of cp, tar, curl and the like are NOT read: these programs
 //     have too many ways to name a destination. Any command that can write files
 //     asks when a program with an option table runs anywhere else in the script
-//     (noteProgram). Alone it runs.
+//     (noteProgram). Alone it asks too, but an exact allow rule can cover it
+//     (evaluateSimpleCommand).
 //
 // The other command can stand before or behind, so these wait in pending until
 // the whole script is read (settlePending). docs/design.md lists what is not seen.
@@ -506,6 +507,56 @@ func writesFiles(prog string, words []parsedWord) bool {
 		}
 	}
 	return fileWriters[prog]
+}
+
+// asksAlone reports whether a command asks also without a neighbour: every
+// writer does, whatever its arguments are, except a curl that only prints.
+func asksAlone(prog string, words []parsedWord) bool {
+	if prog == "curl" {
+		return curlWritesFiles(words)
+	}
+	return writesFiles(prog, words)
+}
+
+// curlFileOptions write a file. All but -o are also missing in curl's option
+// table, so that they ask by themselves.
+var curlFileOptions = map[string]bool{
+	"-o": true, "--output": true, "-O": true, "--remote-name": true, "--remote-name-all": true, "--output-dir": true, "-J": true, "--remote-header-name": true,
+	"-D": true, "--dump-header": true, "-c": true, "--cookie-jar": true, "--trace": true, "--trace-ascii": true, "--stderr": true, "--libcurl": true,
+	"--etag-save": true, "--hsts": true, "--alt-svc": true, "--ssl-sessions": true, "-K": true, "--config": true, "-w": true, "--write-out": true,
+}
+
+// curlWritesFiles also says yes to every word that is not fixed text and to
+// every option that is not in curl's table.
+func curlWritesFiles(words []parsedWord) bool {
+	spec := transportOptionAllowLists["curl"]
+	for _, w := range words[1:] {
+		if !isFixedWord(w) {
+			return true
+		}
+		if !strings.HasPrefix(w.text, "-") || w.text == "-" || w.text == "--" {
+			continue
+		}
+		if strings.HasPrefix(w.text, "--") {
+			name, _, _ := strings.Cut(w.text, "=")
+			if curlFileOptions[name] || !spec.longNoArg[name] && !spec.longReqArg[name] && !spec.longOptArg[name] {
+				return true
+			}
+			continue
+		}
+		for _, c := range w.text[1:] {
+			if curlFileOptions["-"+string(c)] {
+				return true
+			}
+			if strings.ContainsRune(spec.shortReqArg, c) {
+				break // the rest is its value
+			}
+			if !strings.ContainsRune(spec.shortNoArg, c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // noteProgram numbers a command and records what it is next to.

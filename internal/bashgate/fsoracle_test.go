@@ -384,6 +384,9 @@ func TestWrittenFilesAreAskedAbout(t *testing.T) {
 			for time.Now().Before(end) {
 				s, cwd, env, writes := g.script()
 				allowed := fsJudge(s, cwd, env)
+				if alone := strings.ReplaceAll(s, "git status", "ls"); writes && !allowed {
+					allowed = fsJudge(alone, cwd, env)
+				}
 				var hits []string
 				if allowed && !writes {
 					var err error
@@ -399,7 +402,7 @@ func TestWrittenFilesAreAskedAbout(t *testing.T) {
 					live++
 				}
 				if allowed && writes {
-					hits = []string{"(a writing program next to git)"}
+					hits = []string{"(a writing program, next to git or alone)"}
 				}
 				if len(hits) > 0 {
 					if bad++; bad <= 60 {

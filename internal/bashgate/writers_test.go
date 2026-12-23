@@ -70,26 +70,56 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 	}
 }
 
-// TestAWriterAloneRuns: without a program that has an option table, nobody looks
-// at the destination. The second half are the documented residuals of that.
-func TestAWriterAloneRuns(t *testing.T) {
+// curlPrints are curl commands that write no file; next to another tabled program
+// they ask, alone they run.
+var curlPrints = []string{
+	"curl https://h/x", "curl -s https://h/x", "curl -fsSL https://h/x", "curl -sSL -H 'A: b' https://h/x", "curl -XPOST -d '{\"o\":1}' https://h/x", "curl -X POST --data 'a' https://h/x", "curl -HOost:x https://h/x",
+	"curl -I https://h/x", "curl --head --silent https://h/x", "curl -- https://h/-o", "curl -d - https://h/x", "/usr/bin/curl -s https://h/x", "FOO=1 curl https://h/x", "curl --version", "uv run curl https://h/x",
+}
+
+// TestAWriterAloneAsks: a program that can write files asks whatever its
+// arguments are, and curl when it can write a file.
+func TestAWriterAloneAsks(t *testing.T) {
 	cmds := []string{
-		"cp ~/Downloads/*.pdf .", "cp ~/proj/*.md /tmp/x", "cp $F out/", "cp a b && make", "cp a b; mv b c; ls c", "for f in *.txt; do cp \"$f\" out/; done",
-		"D=-tDIR; cp \"$D\" b", "FLAGS=-v; go test $FLAGS ./... && cp \"$F\" out/", "go install ./... && go vet ./...", "cd x && make && cp a b",
-		"git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./... && git status", "cargo +nightly test $T && git status", "go vet ./* && git status",
+		"cp ~/Downloads/*.pdf .", "cp $F out/", "cp a b && make", "cp a b; mv b c; ls c", "for f in *.txt; do cp \"$f\" out/; done", "FLAGS=-v; go test ./... && cp \"$F\" out/", "go install ./... && go vet ./...", "cd x && make && cp a b",
+		"cp x ~/.bashrc", "cp x .git/config", "tee ~/.gitconfig < x", "cp evil/bootstrap.sh /workspace/etc/", "tar xf a.tar -C ~", "patch -o ~/.gitconfig a p", "cp evil ~/go/bin/ls; ls", "go install ./a && a", "truncate -s 0 ~/go/bin/gosec; gosec ./...",
+		"ls | sort", "make | tee log", "echo $(cp a b)", "cp a b &", "{ cp a b; }", "if cp a b; then ls; fi", "! cp a b", "cp --version", "wget -qO- https://h/x", "cp a b; gh pr create",
+		"curl -o f https://h/x", "curl -o - https://h/x", "curl -o /dev/null https://h/x", "curl -of https://h/x", "curl -sSLo f https://h/x", "curl --output f https://h/x", "curl --output=f https://h/x", "curl -O https://h/x", "curl -sO https://h/x", "curl --remote-name-all https://h/x",
+		"curl --output-dir d https://h/x", "curl -D h https://h/x", "curl --dump-header h https://h/x", "curl -c j https://h/x", "curl --cookie-jar j https://h/x", "curl --trace t https://h/x", "curl --trace-ascii t https://h/x", "curl --stderr e https://h/x", "curl --libcurl c https://h/x",
+		"curl --etag-save e https://h/x", "curl --hsts h https://h/x", "curl --alt-svc a https://h/x", "curl --ssl-sessions s https://h/x", "curl -J https://h/x", "curl -K c https://h/x", "curl --config c https://h/x", "curl -w '%output{f}' https://h/x", "curl --outpu f https://h/x", "curl --next https://h/x", "curl -Z https://h/x",
+		"curl \"https://$H/x\"", "curl -H \"$A\" https://h/x", "curl $U", "curl https://h/{a,b}", "curl https://h/x?a=1", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort",
 	}
 	for _, w := range writerCommands {
-		if !strings.HasPrefix(w, "kubectl \"$X") { // a variable in the place of the subcommand always asks
+		if !strings.HasPrefix(w, "curl -s ") {
 			cmds = append(cmds, w)
 		}
 	}
-	cmds = append(cmds,
-		"cp x ~/.bashrc", "cp x .git/config", "tee ~/.gitconfig < x", "cp evil/bootstrap.sh /workspace/etc/", "curl -o ~/.curlrc https://h/x", "tar xf a.tar -C ~", "patch -o ~/.gitconfig a p",
-		"cp evil ~/go/bin/ls; ls", "go install ./a && a", "tar xf a.tar -C ~/go && make", "truncate -s 0 ~/go/bin/gosec; gosec ./...",
-	)
-	for _, cmd := range cmds {
+	policies := map[string][]model.BashApprovalRule{"starter": StarterPresetRules(), "allow *": {{Action: "allow", Pattern: "*"}}, "wildcards": {{Action: "allow", Pattern: "cp *"}, {Action: "allow", Pattern: "curl *"}, {Action: "allow", Pattern: "* *"}, {Action: "allow", Pattern: "c[pu]*"}}}
+	for name, rules := range policies {
+		for _, human := range []bool{true, false} {
+			for _, cmd := range cmds {
+				if d := engineAsks(t, NewRuleEngine(), cmd, human, rules...); d.Action != ActionAsk {
+					t.Errorf("%s, human=%v: runs %q", name, human, cmd)
+				}
+			}
+		}
+	}
+	for _, cmd := range append([]string{
+		"curl -s https://h/x | jq .", "curl -s https://h/x > f", "git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./...", "go test -run \"$T\" ./... && git diff", "cargo test $T && git status", "cargo +nightly test $T",
+		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "kubectl get pods",
+	}, curlPrints...) {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
 			t.Errorf("asks %q: %s", cmd, d.Reason)
+		}
+	}
+	for cmd, want := range map[string]string{
+		"cp a b":       "Runs cp, which can write files; the gate does not check where they go. Only an allow rule for exactly this command, without wildcards, lets it run unasked.",
+		"cp $X b":      "Runs cp, which can write files; the gate does not check where they go.",
+		"cd x; cp a b": "Runs cp, which can write files; the gate does not check where they go. An allow rule for exactly this command counts only when nothing else is in the call.",
+		"uv run gcp a": "Runs cp, ",
+	} {
+		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque || !strings.HasPrefix(d.Reason, want) {
+			t.Errorf("%q: %s", cmd, d.Reason)
 		}
 	}
 }
@@ -246,52 +276,64 @@ func engineAsks(t *testing.T, e *RuleEngine, cmd string, human bool, rules ...mo
 	return d
 }
 
-// TestLoneWriterSwitch has both settings of loneWritersAsk.
-func TestLoneWriterSwitch(t *testing.T) {
+// TestOnlyAnExactRuleCoversAWriter: an allow rule without wildcards, for a call
+// that is this one command.
+func TestOnlyAnExactRuleCoversAWriter(t *testing.T) {
 	allow := func(p string) model.BashApprovalRule { return model.BashApprovalRule{Action: "allow", Pattern: p} }
 	ask := func(p string) model.BashApprovalRule { return model.BashApprovalRule{Action: "ask", Pattern: p} }
-	const human, timer = true, false
+	type rules = []model.BashApprovalRule
 	for _, c := range []struct {
 		cmd      string
-		human    bool
-		rules    []model.BashApprovalRule
-		off, on  Action
-		canAllow bool // with the switch on
+		rules    rules
+		want     Action
+		canAllow bool
 	}{
-		{"cp a b", human, nil, ActionAllow, ActionAsk, true},
-		{"cp a b", timer, nil, ActionAsk, ActionAsk, true},
-		{"cp a b", human, []model.BashApprovalRule{allow("cp *")}, ActionAllow, ActionAsk, true},
-		{"cp a b", timer, []model.BashApprovalRule{allow("cp *")}, ActionAllow, ActionAsk, true},
-		{"cp a b", timer, []model.BashApprovalRule{allow("cp a ?")}, ActionAllow, ActionAsk, true},
-		{"cp a b", timer, []model.BashApprovalRule{allow("cp a [b]")}, ActionAllow, ActionAsk, true},
-		{"cp a b", human, []model.BashApprovalRule{allow("cp a b")}, ActionAllow, ActionAllow, false},
-		{"cp a b", timer, []model.BashApprovalRule{allow("cp *"), allow("cp a b")}, ActionAllow, ActionAllow, false},
-		{"cp 'a*' b", timer, []model.BashApprovalRule{allow("cp 'a*' b")}, ActionAllow, ActionAllow, false},
-		{"cp a b", human, []model.BashApprovalRule{ask("cp *"), allow("cp a b")}, ActionAsk, ActionAsk, true},
-		{"cp \"$F\" b", human, []model.BashApprovalRule{allow("cp *")}, ActionAllow, ActionAsk, false},
-		{"uv run cp a b", human, []model.BashApprovalRule{allow("uv *")}, ActionAllow, ActionAsk, true},
-		{"uv run cp a b", human, []model.BashApprovalRule{allow("uv run cp a b")}, ActionAllow, ActionAllow, false},
-		{"kubectl cp p:/a b", human, nil, ActionAllow, ActionAsk, true},
-		{"make && cp a b", human, []model.BashApprovalRule{allow("cp a b")}, ActionAllow, ActionAllow, false},
-		{"make", human, nil, ActionAllow, ActionAllow, false},
-		{"git status", human, nil, ActionAllow, ActionAllow, false},
-		{"git status", timer, []model.BashApprovalRule{allow("git *")}, ActionAllow, ActionAllow, false},
-		{"echo x > b", human, nil, ActionAllow, ActionAllow, false},
-		{"cp a b; git status", human, []model.BashApprovalRule{allow("cp a b")}, ActionAsk, ActionAsk, false},
+		{"cp a b", nil, ActionAsk, true},
+		{"cp a b", rules{allow("cp *")}, ActionAsk, true},
+		{"cp a b", rules{allow("*")}, ActionAsk, true},
+		{"cp a b", rules{allow("cp a ?")}, ActionAsk, true},
+		{"cp a b", rules{allow("cp a [b]")}, ActionAsk, true},
+		{"cp a b", rules{allow("cp a c")}, ActionAsk, true},
+		{"cp a b", rules{allow("cp a b")}, ActionAllow, false},
+		{"cp a b", rules{allow("cp *"), allow("cp a b")}, ActionAllow, false},
+		{"cp a b", rules{ask("cp *"), allow("cp a b")}, ActionAsk, true},
+		{"cp a b", rules{allow("cp a b"), ask("cp *")}, ActionAllow, false},
+		{"cp 'a*' b", rules{allow("cp 'a*' b")}, ActionAllow, false},
+		{"/bin/cp a b", rules{allow("cp a b")}, ActionAsk, true},
+		{"cp a b 2>/dev/null", rules{allow("cp a b")}, ActionAsk, true},
+		{"cp a b 2>/dev/null", rules{allow("cp a b 2>/dev/null")}, ActionAllow, false},
+		{"cp \"$F\" b", rules{allow("cp *")}, ActionAsk, false},
+		{"cd x; cp a b", rules{allow("cp a b"), allow("cd x")}, ActionAsk, false},
+		{"cp a b; cp a b", rules{allow("cp a b")}, ActionAsk, false},
+		{"make && cp a b", rules{allow("*"), allow("cp a b"), allow("make")}, ActionAsk, false},
+		{"> f; cp a b", rules{allow("cp a b")}, ActionAsk, false},
+		{"X=1; cp a b", rules{allow("cp a b")}, ActionAsk, false},
+		{"cp a b; git status", rules{allow("cp a b"), allow("git status")}, ActionAsk, false},
+		{"uv run cp a b", rules{allow("uv *")}, ActionAsk, true},
+		{"uv run cp a b", rules{allow("uv run cp a b")}, ActionAllow, false},
+		{"kubectl cp p:/a b", rules{allow("kubectl cp p:/a b")}, ActionAllow, false},
+		{"curl -o f https://h/x", rules{allow("curl *")}, ActionAsk, true},
+		{"curl -o f https://h/x", rules{allow("curl -o f https://h/x")}, ActionAllow, false},
+		{"curl -s https://h/x", rules{allow("curl *")}, ActionAllow, false},
+		{"git status", rules{allow("git *")}, ActionAllow, false},
+		{"make", rules{allow("*")}, ActionAllow, false},
 	} {
-		if d := engineAsks(t, &RuleEngine{}, c.cmd, c.human, c.rules...); d.Action != c.off {
-			t.Errorf("off, human=%v %q: %s (%s)", c.human, c.cmd, d.Action, d.Reason)
+		for _, human := range []bool{true, false} {
+			d := engineAsks(t, NewRuleEngine(), c.cmd, human, c.rules...)
+			if d.Action != c.want || d.CanAlwaysAllow != c.canAllow {
+				t.Errorf("human=%v %q: %s, can always allow: %v (%s)", human, c.cmd, d.Action, d.CanAlwaysAllow, d.Reason)
+			}
+			if !d.CanAlwaysAllow {
+				continue
+			}
+			// What the card offers has to work, and nothing broader is offered.
+			pol, err := InsertAllowRule(model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules, Rules: c.rules}, d.SuggestedAllowPattern, d.MatchedRuleIndex, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after := engineAsks(t, NewRuleEngine(), c.cmd, human, pol.Rules...); after.Action != ActionAllow || !d.AllowPatternExactOnly {
+				t.Errorf("%q: the offered rule %q does not help (%s), exact only: %v", c.cmd, d.SuggestedAllowPattern, after.Reason, d.AllowPatternExactOnly)
+			}
 		}
-		if d := engineAsks(t, &RuleEngine{loneWritersAsk: true}, c.cmd, c.human, c.rules...); d.Action != c.on || d.CanAlwaysAllow != c.canAllow {
-			t.Errorf("on, human=%v %q: %s, can always allow: %v (%s)", c.human, c.cmd, d.Action, d.CanAlwaysAllow, d.Reason)
-		}
-	}
-	// What the card offers has to work.
-	d := engineAsks(t, &RuleEngine{loneWritersAsk: true}, "cp a b", human)
-	if d := engineAsks(t, &RuleEngine{loneWritersAsk: true}, "cp a b", human, allow(d.SuggestedAllowPattern)); d.Action != ActionAllow {
-		t.Errorf("the offered rule %q does not help", d.SuggestedAllowPattern)
-	}
-	if NewRuleEngine().loneWritersAsk != loneWritersAsk {
-		t.Error("the engine does not follow the constant")
 	}
 }

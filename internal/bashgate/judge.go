@@ -29,7 +29,7 @@ type SimpleCommand struct {
 	leadingGlob    string         // the first word that starts with a wildcard, when nothing else is dynamic
 	dotSlash       *SimpleCommand // the command with ./ before such words
 	real           *SimpleCommand // what this comes down to: `uv run rm x` is `rm x`, for ask rules
-	writes         bool           // see writesFiles
+	writes         bool           // asks also alone, see asksAlone
 	Templates      [][]TmplAtom   `json:"-"` // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
 }
 
@@ -40,6 +40,7 @@ type ParsedCommand struct {
 	Commands     []SimpleCommand `json:"commands,omitempty"`
 	Opaque       bool            `json:"opaque,omitempty"`
 	OpaqueReason string          `json:"opaque_reason,omitempty"`
+	single       bool            // one command and nothing else
 }
 
 // EvalRequest is passed to a Judge to decide whether a command may execute

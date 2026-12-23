@@ -186,6 +186,10 @@ func TestG11SB_FileOracle(t *testing.T) {
 				}
 				d, _ := NewRuleEngine().Evaluate(context.Background(), EvalRequest{Command: s, Cwd: cwd, Tool: "bash", HumanStarted: true, PodEnv: h11Hide(env.pod), BotEnv: h11Hide(env.bot),
 					Policy: model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules, Rules: StarterPresetRules()}})
+				if !redirectOnly && d.Action == ActionAsk { // also without the git
+					d, _ = NewRuleEngine().Evaluate(context.Background(), EvalRequest{Command: strings.ReplaceAll(s, "git status", "ls"), Cwd: cwd, Tool: "bash", HumanStarted: true, PodEnv: h11Hide(env.pod), BotEnv: h11Hide(env.bot),
+						Policy: model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules, Rules: StarterPresetRules()}})
+				}
 				mu.Lock()
 				made++
 				dup := seen[s]
@@ -195,7 +199,7 @@ func TestG11SB_FileOracle(t *testing.T) {
 					continue
 				}
 				if !redirectOnly {
-					t.Errorf("a writing program next to git runs unasked: cwd=%q pod=%v bot=%v %q", cwd, env.pod, env.bot, s)
+					t.Errorf("a writing program runs unasked: cwd=%q pod=%v bot=%v %q", cwd, env.pod, env.bot, s)
 					continue
 				}
 				ws := filepath.Join(root, "w")
