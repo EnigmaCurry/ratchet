@@ -247,10 +247,10 @@ export function bootApprovalPillHTML(pod, opts = {}) {
   const escAttr = opts.escAttr || defaultEscAttr;
   const n = Number(pod && pod.pending_boot_approval_count) || 0;
   if (n < 1) return "";
-  const files = n === 1 ? "1 startup file" : `${n} startup files`;
+  const files = n === 1 ? "1 startup file needs" : `${n} startup files need`;
   if (opts.locked || !opts.isOwner) {
-    const title = `${files} not run: ${opts.locked ? "unlock the Pod to review" : "needs the Pod owner"}`;
+    const title = `${files} review${opts.locked ? ": unlock the Pod first" : " by the Pod owner"}`;
     return `<span class="pill warn pod-boot-approval-pill" title="${escAttr(title)}">🛡 startup</span>`;
   }
-  return `<button type="button" class="pill warn pod-boot-approval-pill" data-action="open-boot-approvals" data-pod-id="${escAttr(pod.id)}" title="${escAttr(`${files} not run before you review`)}" aria-label="${escAttr(`${files} not run before you review`)}">🛡 startup</button>`;
+  return `<button type="button" class="pill warn pod-boot-approval-pill" data-action="open-boot-approvals" data-pod-id="${escAttr(pod.id)}" title="${escAttr(`${files} your review`)}" aria-label="${escAttr(`${files} your review`)}">🛡 startup</button>`;
 }

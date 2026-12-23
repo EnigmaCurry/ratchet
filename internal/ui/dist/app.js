@@ -21536,7 +21536,7 @@ function handlePodUpdated(ev) {
       const before = Number(cur.pending_boot_approval_count) || 0;
       cur.pending_boot_approval_count = Math.max(0, Number(updated.pending_boot_approval_count) || 0);
       if (cur.pending_boot_approval_count > before && isPodOwner(cur)) {
-        toast(`${cur.display_name || cur.slug}: a startup file was held and needs you`, "warn");
+        toast(`${cur.display_name || cur.slug}: a startup file needs your review`, "warn");
       }
       markBootApprovalsStale(cur.id, before, cur.pending_boot_approval_count);
     }
