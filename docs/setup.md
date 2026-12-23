@@ -427,26 +427,33 @@ containers only when Quadlet manages them.
 - **Matrix bridge:** set `RATCHET_MATRIX_ENABLED=true` to chat with bots from
   a Matrix client through your own homeserver; see
   [matrix-bridge.md](matrix-bridge.md).
-- **Instance id:** every Pod container, workspace volume and network Ratchet
-  creates carries the label `ratchet.instance=<id>`, so tools can tell one
-  instance's resources from another's on a shared container host
-  (`deploy/podman/clean.sh` removes only its own). Each stack generates its
-  own id once and keeps it in its data directory, `$RATCHET_DATA_DIR/instance-id`;
-  nothing needs configuring. Advanced, per-stack override only:
-  `RATCHET_INSTANCE_ID` (1-64 characters of `A-Z a-z 0-9 . _ -`, starting
-  with a letter or digit) chooses it instead. Never set it in the shared repo
-  `.env`: the dev stack, `just run` and the production install all read that
-  file, so they would share one label, and cleaning one would remove the
-  others' Pods and workspaces.
-  A Pod container, network or volume found under a Pod's name but labelled
-  for another instance is never reused, removed or exec'd into: the action
-  fails with an error naming it and both ids. Unlabelled ones are still
-  used. That includes every workspace volume made before the label existed:
-  volumes are never relabelled, so such a volume stays unlabelled and either
-  instance sharing the host can use or remove it. Containers are recreated,
-  and the first instance to boot a Pod labels its new containers with its
-  own id; another instance with the same Pod then gets that error until the
-  first one stops the Pod.
+- **Instance id:** every Pod container, workspace volume, network and
+  extra-packages image (`ratchet-pod-img-*`) Ratchet creates carries the label
+  `ratchet.instance=<id>`, so tools can tell one instance's resources from
+  another's on a shared container host (`deploy/podman/clean.sh` removes only
+  its own). Each stack generates its own id once and keeps it in its data
+  directory, `$RATCHET_DATA_DIR/instance-id`; nothing needs configuring.
+  Advanced, per-stack override only: `RATCHET_INSTANCE_ID` (1-64 characters of
+  `A-Z a-z 0-9 . _ -`, starting with a letter or digit) chooses it instead.
+  Never set it in the shared repo `.env`: the dev stack, `just run` and the
+  production install all read that file, so they would share one label, and
+  cleaning one would remove the others' Pods and workspaces.
+  A Pod container, network, volume or extra-packages image found under a Pod's
+  name but labelled for another instance is never reused, removed or exec'd
+  into: the action fails with an error naming it and both ids. Unlabelled
+  containers, networks and volumes are still used; an unlabelled
+  extra-packages image is not, and is rebuilt. Workspace volumes made before
+  the label existed are among those still used: volumes are never relabelled,
+  so such a volume stays unlabelled and either instance sharing the host can
+  use or remove it. Containers are recreated, and the first instance to boot a
+  Pod labels its new containers with its own id; another instance with the
+  same Pod then gets that error until the first one stops the Pod.
+  After an upgrade from a version that did not label images, each Pod with
+  extra packages rebuilds its image once, at its first use; this needs the
+  package mirrors, and if it fails it is retried at the next use. Upgrade
+  every other Ratchet instance on the same container engine (trial installs)
+  too: an older version that has not yet recorded its one-time image purge
+  still removes every instance's extra-packages images at its next start.
 
 ## Pod Preview
 
