@@ -80,101 +80,6 @@ var opaqueBashBuiltins = func() map[string]bool {
 	return m
 }()
 
-// alwaysOpaquePrograms lists every shell, execution wrapper, and little
-// language that runs other commands or code (Safe Subset (g)): ZERO unwrapping;
-// every invocation is unconditionally opaque.
-var alwaysOpaquePrograms = map[string]string{
-	// Shells
-	"sh":    "runs commands through shell sh",
-	"bash":  "runs commands through shell bash",
-	"dash":  "runs commands through shell dash",
-	"zsh":   "runs commands through shell zsh",
-	"ksh":   "runs commands through shell ksh",
-	"ash":   "runs commands through shell ash",
-	"csh":   "runs commands through shell csh",
-	"tcsh":  "runs commands through shell tcsh",
-	"fish":  "runs commands through shell fish",
-	"mksh":  "runs commands through shell mksh",
-	"rbash": "runs commands through shell rbash",
-	// Execution wrappers
-	"env":      "runs another command through env",
-	"sudo":     "runs another command through sudo",
-	"doas":     "runs another command through doas",
-	"su":       "runs another command through su",
-	"runuser":  "runs another command through runuser",
-	"xargs":    "runs another command through xargs",
-	"parallel": "runs another command through parallel",
-	"nohup":    "runs another command through nohup",
-	"time":     "runs another command through time",
-	"nice":     "runs another command through nice",
-	"ionice":   "runs another command through ionice",
-	"timeout":  "runs another command through timeout",
-	"stdbuf":   "runs another command through stdbuf",
-	"setsid":   "runs another command through setsid",
-	"script":   "runs an inner shell session through script",
-	"strace":   "runs another command through strace",
-	"ltrace":   "runs another command through ltrace",
-	"flock":    "runs another command through flock",
-	"taskset":  "runs another command through taskset",
-	"prlimit":  "runs another command through prlimit",
-	"setarch":  "runs another command through setarch",
-	"linux32":  "runs another command through linux32",
-	"linux64":  "runs another command through linux64",
-	"watch":    "runs a command repeatedly through watch",
-	"chrt":     "runs another command through chrt",
-	"unshare":  "runs another command in altered namespaces through unshare",
-	"nsenter":  "runs another command in another namespace through nsenter",
-	"chroot":   "runs another command under chroot",
-	"busybox":  "runs multi-call applets through busybox",
-	"toybox":   "runs multi-call applets through toybox",
-	// More programs that only start another one. Their own options are not read,
-	// so every use asks.
-	"setpriv":           "runs another command through setpriv",
-	"runcon":            "runs another command through runcon",
-	"capsh":             "runs another command through capsh",
-	"sg":                "runs another command through sg",
-	"gosu":              "runs another command through gosu",
-	"su-exec":           "runs another command through su-exec",
-	"pkexec":            "runs another command through pkexec",
-	"run0":              "runs another command through run0",
-	"systemd-run":       "runs another command through systemd-run",
-	"start-stop-daemon": "runs another command through start-stop-daemon",
-	"choom":             "runs another command through choom",
-	"uclampset":         "runs another command through uclampset",
-	"coresched":         "runs another command through coresched",
-	"numactl":           "runs another command through numactl",
-	"pipesz":            "runs another command through pipesz",
-	"ssh-agent":         "can run another command (ssh-agent COMMAND)",
-	"tini":              "runs another command through tini",
-	"tini-static":       "runs another command through tini-static",
-	"dumb-init":         "runs another command through dumb-init",
-	"catatonit":         "runs another command through catatonit",
-	"fakeroot":          "runs another command through fakeroot",
-	"fakechroot":        "runs another command through fakechroot",
-	"proot":             "runs another command through proot",
-	"dbus-run-session":  "runs another command through dbus-run-session",
-	"dbus-launch":       "runs another command through dbus-launch",
-	"bwrap":             "runs another command through bwrap",
-	"coreutils":         "runs multi-call applets through coreutils",
-	// Other names of setarch
-	"uname26": "runs another command through uname26",
-	"i386":    "runs another command through i386",
-	"i486":    "runs another command through i486",
-	"i586":    "runs another command through i586",
-	"i686":    "runs another command through i686",
-	"x86_64":  "runs another command through x86_64",
-	"aarch64": "runs another command through aarch64",
-	"arm64":   "runs another command through arm64",
-	"armv7l":  "runs another command through armv7l",
-	"armv8l":  "runs another command through armv8l",
-	// Little languages & runtimes
-	"awk":  "awk programs are not inspected",
-	"gawk": "awk programs are not inspected",
-	"mawk": "awk programs are not inspected",
-	"nawk": "awk programs are not inspected",
-	"deno": "deno subcommands are not inspected",
-}
-
 // shellKeywords are never taken for a program, quoted or not. bash keeps the
 // body of $(...) as text that it prints from what it has parsed, with the
 // redirections last, and reads that text again when it runs. So in
@@ -194,78 +99,7 @@ var programAliases = map[string]string{
 	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf", "gchroot": "chroot", "gxargs": "xargs", "gtime": "time",
 }
 
-// programStarter is a program of which some forms start another one.
-type programStarter struct {
-	plain [][]string // words in front of the command, when they are all there is: `uv run CMD`
-	subs  string     // the subcommands that start something; "" when the program does nothing else
-}
-
-var programStarters = map[string]programStarter{
-	"npx":    {plain: [][]string{{}}},
-	"uvx":    {plain: [][]string{{}}},
-	"bunx":   {plain: [][]string{{}}},
-	"uv":     {plain: [][]string{{"run"}, {"tool", "run"}}, subs: "run"},
-	"mise":   {plain: [][]string{{"exec", "--"}, {"x", "--"}}, subs: "exec x"},
-	"npm":    {subs: "exec exe x explore"}, // reads options behind the command too
-	"direnv": {subs: "exec"},
-}
-
 func isFixedWord(w parsedWord) bool { return !w.dynamic && !w.hasUnquotedGlob }
-
-// startedCommand returns the command that words start through a programStarter.
-// It is found only when no option stands in front of it; nobody reads those, so
-// they ask. Both results are empty when nothing is started.
-func startedCommand(prog string, words []parsedWord) (inner []parsedWord, reason string) {
-	st, ok := programStarters[prog]
-	if !ok {
-		return nil, ""
-	}
-	args := words[1:]
-	for _, front := range st.plain {
-		if len(args) <= len(front) {
-			continue
-		}
-		same := true
-		for i, f := range front {
-			same = same && isFixedWord(args[i]) && args[i].text == f
-		}
-		if next := args[len(front)]; same && isFixedWord(next) && !strings.HasPrefix(next.text, "-") {
-			return args[len(front):], ""
-		}
-	}
-	reason = fmt.Sprintf("can start another program through %s in a form that is not read; write the program directly behind `%s`", prog, strings.TrimSpace(prog+" "+strings.Join(firstOf(st.plain), " ")))
-	if len(st.plain) == 0 {
-		reason = "can start another program through " + prog
-	}
-	if st.subs == "" {
-		if len(args) == 1 && isFixedWord(args[0]) && (args[0].text == "--version" || args[0].text == "--help") {
-			return nil, ""
-		}
-		return nil, reason
-	}
-	starts := func(w parsedWord) bool {
-		return !isFixedWord(w) || strings.Contains(" "+st.subs+" ", " "+w.text+" ")
-	}
-	if prog == "uv" && len(args) > 0 && args[0].text == "tool" {
-		args = args[1:]
-	}
-	for i, w := range args {
-		if starts(w) {
-			return nil, reason
-		}
-		if i == 0 && !strings.HasPrefix(w.text, "-") {
-			break // the subcommand is another one
-		}
-	}
-	return nil, ""
-}
-
-func firstOf(s [][]string) []string {
-	if len(s) == 0 {
-		return nil
-	}
-	return s[0]
-}
 
 // whitelistedInterpreters accept ONLY `INTERP FILE [args...]` (static non-flag
 // FILE, no piped/redirected stdin) or 2-word pure-info flags (--version/-V/--help).
@@ -355,24 +189,14 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 		return
 	}
 
-	// 0. A command under another name, or behind a program that starts it.
+	// 0. A command under another name, or one that starts a program.
 	if name, ok := programAliases[prog]; ok {
 		usual := append([]parsedWord{staticWord(strings.TrimSuffix(w0.text, prog) + name)}, words[1:]...)
 		p.inspectAs(words, usual, hasPipeOrStdin, hasDynamicHdoc)
 		return
 	}
-	if inner, reason := startedCommand(prog, words); reason != "" {
+	if reason := startsProgram(prog, words); reason != "" {
 		p.failOpaque(reason)
-		return
-	} else if inner != nil {
-		if _, again := programStarters[programName(inner)]; again {
-			p.failOpaque("starts a program that starts another program")
-			return
-		}
-		p.inspectAs(words, inner, hasPipeOrStdin, hasDynamicHdoc)
-		if hasSlash && !p.hasPathOrInterpRun {
-			p.hasPathOrInterpRun, p.pathOrInterpName = true, w0.text
-		}
 		return
 	}
 

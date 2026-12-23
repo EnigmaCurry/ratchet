@@ -34,11 +34,6 @@ mark	cargo +nightly *	cargo +nightly install a
 mark	kubectl *	kubectl cp p:/a b
 mark	kubectl '' cp *	kubectl '' cp p:/a b
 mark	kubectl -n x *	kubectl -n x cp p:/a b
-mark	uv *	uv run cp a b
-mark	uv run *	uv run cp a b
-mark	npx *	npx cp a b
-mark	mise exec -- c*	mise exec -- cp a b
-mark	uv run git *	uv run git clone https://h/x
 -	cp a b
 -	cp 'a*' b
 -	cp "a?" b
@@ -61,7 +56,9 @@ mark	uv run git *	uv run git clone https://h/x
 -	kubectl get *
 -	kubectl -n x logs *
 -	npm run *
--	uv run pytest *
+-	uv *
+-	uv run *
+-	npx *
 -	echo cp *
 -	./build.sh *
 -	/usr/bin/make *

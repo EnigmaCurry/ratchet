@@ -133,7 +133,7 @@ run	npm install
 run	npm install --save-dev eslint
 run	npm run build
 run	npm test -- --watch=false
-run	npx tsc --noEmit
+ask	npx tsc --noEmit
 ask	NODE_ENV=test npm test
 run	node --version
 run	node index.js
@@ -148,7 +148,7 @@ ask	python3 -m json.tool x.json
 run	pytest -q tests/
 run	pytest -k "foo and bar" -x
 run	pip install -r requirements.txt
-run	uv run pytest
+ask	uv run pytest
 ask	source .venv/bin/activate && pip install x
 ask	. .venv/bin/activate
 run	.venv/bin/python script.py

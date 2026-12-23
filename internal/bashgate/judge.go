@@ -28,7 +28,7 @@ type SimpleCommand struct {
 	askTemplates   [][]TmplAtom   // other spellings, for ask rules only
 	leadingGlob    string         // the first word that starts with a wildcard, when nothing else is dynamic
 	dotSlash       *SimpleCommand // the command with ./ before such words
-	real           *SimpleCommand // what this comes down to: `uv run rm x` is `rm x`, for ask rules
+	real           *SimpleCommand // what this comes down to: `grm x` is `rm x`, for ask rules
 	writes         bool           // asks also alone, see asksAlone
 	Templates      [][]TmplAtom   `json:"-"` // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
 }

@@ -25,34 +25,43 @@ func TestProgramsThatStartAnother(t *testing.T) {
 			}
 		}
 	}
-	for _, cmd := range []string{"npx", "uvx", "ssh-agent", "uv \"$X\" rm -rf d", "mise {exec,--} rm -rf d", "uv tool \"$X\" rm", "uv -q $X", "uvx $X", "uv run cp a b", "uv run $X", "npx {rm,-rf,d}", "mise exec -c 'rm -rf d'",
-		"echo x > f; ./uv run make", "uv run ./x; make", "genv x", "gnice rm x", "grm -rf d", "hub push --force", "hub -c core.pager=x log", "slogin -oProxyCommand=x h", "gtar --to-command=x xf a", "gfind . -delete", "/opt/hub push -f", "echo x > hub; ./hub status"} {
+	for _, cmd := range []string{
+		"npx", "uvx", "npx --version", "npx tsc --noEmit", "ssh-agent", "uv \"$X\" rm -rf d", "mise {exec,--} rm -rf d", "uv tool \"$X\" rm", "uv -q $X", "uvx $X", "uvx ruff check .", "uv run pytest -q", "uv run pytest $ARGS", "uv run $X", "npx {rm,-rf,d}", "mise exec -c 'rm -rf d'", "mise exec -- go test ./...", "/usr/bin/uv run pytest", "uv '' run x", "uv - run x",
+		"genv x", "gnice rm x", "grm -rf d", "hub push --force", "hub -c core.pager=x log", "slogin -oProxyCommand=x h", "gtar --to-command=x xf a", "gfind . -delete", "/opt/hub push -f", "echo x > hub; ./hub status",
+		"pipx run x", "poetry run x", "poetry -C d run x", "pdm run x", "bundle exec x", "bundle ex x", "rustup run nightly x", "podman unshare x", "dotnet exec x.dll", "dpkg-architecture -c x", "corepack npx x", "xvfb-run x", "systemd-cat x", "gdb --args x",
+		"npm exec x", "npm exe x", "npm x x", "npm explore p -- x", "npm explo p -- x", "npm explor p x", "npm --loglevel silent explo p -- x", "npm --loglevel=silent explo p", "npm -s x y", "npm --unknown test", "npm $X", "npm '' exec x", "npm init x", "npm create x", "npm edit p",
+		"npm run env -- rm -rf d", "npm run env touch x", "npm rum env", "npm urn env", "npm run-script env", "npm run -s env x", "npm run --silent $X", "npm run $X", "npm run \"$X\"", "npm --script-shell=./x test", "npm --script-shell ./x test",
+		"pnpm exec x", "pnpm dlx x", "pnpm cp a b", "pnpm -r exec x", "pnpm --filter w exec x", "pnpm recursive exec x", "yarn exec x", "yarn dlx x", "yarn node -e x", "yarn workspace w exec x", "yarn create x",
+	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk {
 			t.Errorf("runs: %q", cmd)
 		}
 	}
-	for _, cmd := range []string{"uv run pytest -q", "uv run pytest $ARGS", "uv sync", "uv --version", "uv pip install -r $F", "uv tool install ruff", "uvx ruff check .", "uvx --version", "npx tsc --noEmit", "npx --version", "npm test", "npm run build", "npm ci && npm test", "npm --prefix web run build", "mise install", "mise exec -- go test ./...", "mise run build", "/usr/bin/uv run pytest", "uv run git status", "hub status", "slogin h ls", "grm a"} {
+	for _, cmd := range []string{
+		"uv sync", "uv --version", "uv pip install -r $F", "uv tool install ruff", "mise install", "mise run build", "poetry install", "pipx install ruff", "bundle install", "rustup update", "podman ps", "dpkg-architecture -qDEB_HOST_MULTIARCH",
+		"npm", "npm -v", "npm test", "npm t", "npm run build", "npm run", "npm run -s build", "npm run build -- env", "npm run build -- $ARGS", "npm run test:env", "npm ci && npm test", "npm install --save-dev x", "npm install $PKG", "npm --prefix web run build", "npm --prefix=web run build", "npm --prefix \"$D\" test", "npm -C explore test", "npm ls --depth=0", "npm -s run build",
+		"pnpm install", "pnpm -r build", "pnpm --filter web build", "pnpm run x", "yarn", "yarn install --frozen-lockfile", "yarn build", "yarn --cwd web test", "yarn run x",
+		"hub status", "slogin h ls", "grm a",
+	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
 			t.Errorf("asks %q: %s", cmd, d.Reason)
 		}
 	}
 	for cmd, want := range map[string]string{
-		"uv run rm -rf d": "Matched rule #", "uv run git push --force": "Matched rule #", "uv -q run make": "write the program directly behind `uv run`", "npx -y x": "write the program directly behind `npx`",
-		"npm exec x": "Can start another program through npm. ", "setpriv make": "Runs another command through setpriv. ",
+		"uv run rm -rf d": "Can start another program through uv. ", "npx x": "Runs another command through npx. ", "npm exec x": "Runs npm exec, which is not on the gate's list of npm commands and could start another program. ", "setpriv make": "Runs another command through setpriv. ",
+		"npm $X": "Npm has a variable or wildcard in front of its command", "npm run env x": "Can start another program through npm run env. ",
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); !strings.Contains(d.Reason, want) {
 			t.Errorf("%q: %q, want %q", cmd, d.Reason, want)
 		}
 	}
-	// An allow rule is about the command as it is written.
-	for rule, want := range map[string]Action{"uv run pytest*": ActionAllow, "pytest*": ActionAsk} {
-		if d := engineAsks(t, NewRuleEngine(), "uv run pytest -q", false, model.BashApprovalRule{Action: "allow", Pattern: rule}); d.Action != want {
+	// An allow rule is about the command as it is written, and the card offers one that works.
+	for rule, want := range map[string]Action{"grm -r d": ActionAllow, "grm *": ActionAllow, "rm *": ActionAsk} {
+		if d := engineAsks(t, NewRuleEngine(), "grm -r d", false, model.BashApprovalRule{Action: "allow", Pattern: rule}); d.Action != want {
 			t.Errorf("allow %q: %s", rule, d.Action)
 		}
 	}
-	// and the card offers one that works.
-	d := engineAsks(t, NewRuleEngine(), "uv run rm -r d", true, model.BashApprovalRule{Action: "ask", Pattern: "rm *"})
-	if d.SuggestedAllowPattern != "uv run rm -r d" {
+	if d := engineAsks(t, NewRuleEngine(), "grm -r d", true, model.BashApprovalRule{Action: "ask", Pattern: "rm *"}); d.SuggestedAllowPattern != "grm -r d" {
 		t.Errorf("suggested %q", d.SuggestedAllowPattern)
 	}
 }

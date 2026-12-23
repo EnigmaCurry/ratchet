@@ -146,16 +146,13 @@ export function retiredRuleInfo(rule) {
 }
 
 // Beginnings of commands that can write files, as the gate knows them
-// (writerCommandNames in Go, compared by a test), and what may stand in front.
+// (writerCommandNames in Go, compared by a test).
 export const WRITER_COMMANDS = Object.freeze([
   "7z", "7za", "7zr", "7zz", "ar", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzip2", "cargo install", "cp", "cpio", "csplit", "curl", "dd", "dpkg", "dpkg-deb",
   "file-rename", "gcp", "gcsplit", "gdd", "ginstall", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gpatch", "gshuf",
   "gsort", "gsplit", "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzip", "hub clone", "hub init", "hub submodule", "hub worktree", "iconv", "install", "kubectl cp",
   "link", "ln", "lz4", "lzma", "mv", "patch", "pax", "pigz", "prename", "rcp", "rename", "rsync", "rsync-ssl", "scp", "sftp", "shuf", "sort", "split", "tar", "tee",
   "truncate", "uniq", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "wcurl", "wget", "wget2", "xz", "zip", "zstd",
-]);
-export const WRITER_STARTERS = Object.freeze([
-  "bunx", "mise exec --", "mise x --", "npx", "uv run", "uv tool run", "uvx",
 ]);
 
 // ruleStart returns the text of an allow rule in front of its first wildcard, or
@@ -210,17 +207,12 @@ export function writerRuleNote(rule) {
   if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
-  // The gate goes by the name of the program, without its folder, and reads the
-  // command behind uv run and the like.
+  // The gate goes by the name of the program, without its folder.
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
-  for (let starter = true; starter; ) {
-    start = start.replace(/^[^ ]*\//, "");
-    starter = WRITER_STARTERS.find((s) => start.startsWith(`${s} `));
-    if (starter) start = start.slice(starter.length + 1);
-  }
+  start = start.replace(/^[^ ]*\//, "");
   // Options and empty words in front of the subcommand.
   start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
-  if (!WRITER_COMMANDS.some(reaches) && !WRITER_STARTERS.some((s) => `${s} `.startsWith(start))) return null;
+  if (!WRITER_COMMANDS.some(reaches)) return null;
   return "Does not apply to commands that can copy or write files (such as cp): only an exact rule for the whole command, without wildcards, does.";
 }
 

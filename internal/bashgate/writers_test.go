@@ -79,7 +79,7 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 // they ask, alone they run.
 var curlPrints = []string{
 	"curl https://h/x", "curl -s https://h/x", "curl -fsSL https://h/x", "curl -sSL -H 'A: b' https://h/x", "curl -XPOST -d '{\"o\":1}' https://h/x", "curl -X POST --data 'a' https://h/x", "curl -HOost:x https://h/x",
-	"curl -I https://h/x", "curl --head --silent https://h/x", "curl -- https://h/-o", "curl -d - https://h/x", "/usr/bin/curl -s https://h/x", "FOO=1 curl https://h/x", "curl --version", "curl -o /dev/null https://h/x", "curl -s -o /dev/null https://h/x", "curl https://h/x -o -", "curl --output /dev/null https://h/x", "curl --output - https://h/x", "curl --output=/dev/null https://h/x", "curl -o/dev/null https://h/x", "curl -o- https://h/x", "curl '-o' \"/dev/null\" https://h/x", "curl -o /dev/null -o - https://h/x https://h/y", "uv run curl https://h/x",
+	"curl -I https://h/x", "curl --head --silent https://h/x", "curl -- https://h/-o", "curl -d - https://h/x", "/usr/bin/curl -s https://h/x", "FOO=1 curl https://h/x", "curl --version", "curl -o /dev/null https://h/x", "curl -s -o /dev/null https://h/x", "curl https://h/x -o -", "curl --output /dev/null https://h/x", "curl --output - https://h/x", "curl --output=/dev/null https://h/x", "curl -o/dev/null https://h/x", "curl -o- https://h/x", "curl '-o' \"/dev/null\" https://h/x", "curl -o /dev/null -o - https://h/x https://h/y",
 }
 
 // TestAWriterAloneAsks: a program that can write files asks whatever its
@@ -121,7 +121,7 @@ func TestAWriterAloneAsks(t *testing.T) {
 		"cp a b":       "Runs cp, which can write files; the gate does not check where they go. Only an allow rule for exactly this command, without wildcards, lets it run unasked.",
 		"cp $X b":      "Runs cp, which can write files; the gate does not check where they go.",
 		"cd x; cp a b": "Runs cp, which can write files; the gate does not check where they go. An allow rule for exactly this command counts only when nothing else is in the call.",
-		"uv run gcp a": "Runs cp, ",
+		"gcp a":        "Runs cp, ",
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque || !strings.HasPrefix(d.Reason, want) {
 			t.Errorf("%q: %s", cmd, d.Reason)
@@ -410,8 +410,7 @@ func TestOnlyAnExactRuleCoversAWriter(t *testing.T) {
 		{"> f; cp a b", rules{allow("cp a b")}, ActionAsk, false},
 		{"X=1; cp a b", rules{allow("cp a b")}, ActionAsk, false},
 		{"cp a b; git status", rules{allow("cp a b"), allow("git status")}, ActionAsk, false},
-		{"uv run cp a b", rules{allow("uv *")}, ActionAsk, true},
-		{"uv run cp a b", rules{allow("uv run cp a b")}, ActionAllow, false},
+		{"uv run cp a b", rules{allow("uv run cp a b")}, ActionAsk, false}, // nobody reads what is behind a starter
 		{"kubectl cp p:/a b", rules{allow("kubectl cp p:/a b")}, ActionAllow, false},
 		{"curl -o f https://h/x", rules{allow("curl *")}, ActionAsk, true},
 		{"curl -o f https://h/x", rules{allow("curl -o f https://h/x")}, ActionAllow, false},

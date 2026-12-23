@@ -52,17 +52,6 @@ func writerCommandNames() []string {
 	return slices.Compact(names)
 }
 
-func writerStarterNames() []string {
-	var names []string
-	for prog, st := range programStarters {
-		for _, front := range st.plain {
-			names = append(names, strings.Join(append([]string{prog}, front...), " "))
-		}
-	}
-	slices.Sort(names)
-	return names
-}
-
 // webNotes asks the rules editor's code which allow rules it marks.
 func webNotes(t *testing.T, patterns []string) []bool {
 	t.Helper()
@@ -110,7 +99,7 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string][]string{"WRITER_COMMANDS": writerCommandNames(), "WRITER_STARTERS": writerStarterNames()} {
+	for name, want := range map[string][]string{"WRITER_COMMANDS": writerCommandNames()} {
 		m := regexp.MustCompile(`(?s)export const ` + name + ` = Object\.freeze\((\[.*?\])\);`).FindSubmatch(js)
 		if m == nil {
 			t.Fatalf("no %s", name)
