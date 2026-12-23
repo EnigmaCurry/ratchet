@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -358,6 +359,32 @@ func TestInitNextSteps(t *testing.T) {
 	printNextSteps(&want, os.Geteuid() == 0, envPath, dir)
 	if !strings.HasSuffix(got.String(), want.String()) {
 		t.Errorf("init printed:\n%s\nwant it to end with:\n%s", got.String(), want.String())
+	}
+}
+
+// TestMainPassesEnvFileToService runs the real main(): the unit must name the
+// env file that main loaded, from the flag or from RATCHET_ENV_FILE.
+func TestMainPassesEnvFileToService(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "r.env")
+	if err := os.WriteFile(envFile, []byte("RATCHET_DATA_DIR=/srv/ratchet\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct{ args, env string }{
+		"flag after":  {"service systemd --env-file " + envFile, ""},
+		"flag before": {"--env-file=" + envFile + " service systemd --user", ""},
+		"environment": {"service systemd", envFile},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestServeProcess$")
+			cmd.Env = []string{"RATCHET_TEST_SERVE_PROCESS=1", "RATCHET_TEST_ARGS=" + tc.args, "RATCHET_ENV_FILE=" + tc.env}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "\nEnvironmentFile="+envFile+"\n") {
+				t.Errorf("want EnvironmentFile=%s in:\n%s", envFile, out)
+			}
+		})
 	}
 }
 
