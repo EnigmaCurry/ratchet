@@ -204,22 +204,23 @@ var startingSubcommands = map[string]string{
 	"dotnet":            "exec",
 	"docker":            containerCommands,
 	"podman":            containerCommands + ", unshare, kube play, play kube",
-	"gh":                "extension, extensions, ext, alias",
+	"gh":                "extension, extensions, ext, alias, config set",
 	"dpkg-architecture": "-c, --command",
 }
 
 // What runs in a container is as hidden as behind any other starter, and it can
 // have the folders of the host.
-const containerCommands = "run, create, exec, cp, build, compose, buildx, container run, container create, container exec, container cp, image build, builder build, service create, stack deploy"
+const containerCommands = "run, create, exec, cp, build, compose, buildx, container run, container create, container exec, container cp, image build, builder build, service create, stack deploy, save, image save, export, container export, bake, plugin install, container runlabel"
 
 // commandTable lists the subcommands of a program that start nothing but what the
 // project's own files name, and its harmless options. The program takes options
 // anywhere, so its command is read to the end, and any other option asks: some
-// name a program to run (npm --script-shell, --git, --node-options).
+// name a program to run (npm --script-shell, --git, --node-options). Behind --
+// every option asks, because npm can hand it to another npm (npm restart).
 type commandTable struct {
 	flags, values, subs string
 	scripts             string // what `run` may be followed by; "" for any name but env
-	dashDash            bool   // behind -- there are no options, and an option takes the next word whatever it is
+	takesNext           bool   // an option takes the next word as its value whatever it is
 	danger              cardtext.Text
 }
 
@@ -232,10 +233,7 @@ const harmlessScripts = "test start stop restart build dev lint"
 
 var startsOther = say("could start another program")
 
-const (
-	aptFlags  = "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help"
-	aptDanger = "could change the system or run a command from its options"
-)
+const aptFlags = "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help"
 
 // commandTables has programs that find a command by the beginning of its name,
 // or take an unknown one for a program to start, or do much more than read.
@@ -246,7 +244,7 @@ var commandTables = map[string]commandTable{
 		values: "-C --prefix -w --workspace --loglevel --registry --omit --include --depth --tag --access --audit-level -m --message",
 		subs: packageScripts + "rum urn i in ins inst insta instal install isnt isnta isntal isntall add ci ic clean-install install-clean isntall-clean it install-test cit un unlink remove rm r uninstall up upgrade update udpate link ln " +
 			"ls list la ll explain why query outdated view info show v search s se find audit fund prune dedupe ddp rebuild rb pack publish version verison diff doctor ping root prefix whoami sbom help get",
-		dashDash: true, danger: startsOther,
+		takesNext: true, danger: startsOther,
 	},
 	"pnpm": {
 		flags: "-r --recursive -s --silent -w --workspace-root --offline --prefer-offline --frozen-lockfile --no-frozen-lockfile -v --version -h --help " +
@@ -255,8 +253,6 @@ var commandTables = map[string]commandTable{
 		subs:    packageScripts + "build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help",
 		scripts: harmlessScripts, danger: startsOther,
 	},
-	"apt":     {flags: aptFlags, values: "-t --target-release", subs: "list search show policy depends rdepends madison help", dashDash: true, danger: say(aptDanger)},
-	"apt-get": {flags: aptFlags, values: "-t --target-release", subs: "indextargets help", dashDash: true, danger: say(aptDanger)},
 	"yarn": {
 		flags: "-s --silent --offline --prefer-offline --frozen-lockfile --immutable -v --version -h --help " +
 			"-D --dev -P --peer -O --optional -E --exact -T --tilde -C --caret --production --ignore-scripts --json --latest --check-files --non-interactive --no-progress --verbose -A --all",
@@ -264,6 +260,13 @@ var commandTables = map[string]commandTable{
 		subs:    packageScripts + "build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help",
 		scripts: harmlessScripts, danger: startsOther,
 	},
+}
+
+// aptTables have the forms of apt that only read. The others count as writing: an
+// exact rule can allow them.
+var aptTables = map[string]commandTable{
+	"apt":     {flags: aptFlags, values: "-t --target-release", subs: "list search show policy depends rdepends madison help", takesNext: true},
+	"apt-get": {flags: aptFlags, values: "-t --target-release", subs: "indextargets help", takesNext: true},
 }
 
 // programClassOf returns the class of a program that goes by its usual name.
@@ -275,12 +278,13 @@ func programClassOf(prog string) programClass {
 	_, listed := commandTables[prog]
 	_, output := outputOptionTables[prog]
 	_, forms := optionFormTables[prog]
+	_, apt := aptTables[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, forms, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
 	case fileWriters[prog]:
 		return classWriter
@@ -316,36 +320,37 @@ func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
 			dashes, behindOption = true, false
 			continue
 		}
-		if noOptions := dashes && t.dashDash; !noOptions {
-			option := ""
-			if long := staticLongOptionName(w); long != "" && !isFixedWord(w) {
-				option = long // --prefix="$DIR"
-			} else if isFixedWord(w) && len(w.text) > 1 && w.text[0] == '-' {
-				option = w.text
+		option := ""
+		if long := staticLongOptionName(w); long != "" && !isFixedWord(w) {
+			option = long // --prefix="$DIR"
+		} else if isFixedWord(w) && strings.HasPrefix(w.text, "-") && (dashes || len(w.text) > 1) {
+			option = w.text
+		}
+		if option != "" {
+			if dashes {
+				return say("%s has the option %s behind --, which can reach another command that %s starts", name, word(option), name)
 			}
-			if option != "" {
-				option, _, joined := strings.Cut(option, "=")
-				joined = joined || !isFixedWord(w)
-				switch {
-				case joined && hasField(t.values, option):
-					if !isFixedWord(w) && !isSafeSingleWordValue(w) {
-						return optionValueReason(prog, w)
-					}
-				case !joined && hasField(t.values, option):
-					if i++; i >= len(args) {
-						break
-					}
-					if v := args[i]; !isSafeSingleWordValue(v) {
-						return optionValueReason(prog, v)
-					} else if isFixedWord(v) && strings.HasPrefix(v.text, "-") || !isFixedWord(v) && !t.dashDash && !startsStaticNonDash(v) {
-						return say("%s option %s has a value that could be read as an option; join them as in %s", name, word(option), word(option+"=VALUE"))
-					}
-				case joined || !hasField(t.flags, option):
-					return say("%s is not on the gate's list for %s, and some of its options can run a command", word(option), name)
+			option, _, joined := strings.Cut(option, "=")
+			joined = joined || !isFixedWord(w)
+			switch {
+			case joined && hasField(t.values, option):
+				if !isFixedWord(w) && !isSafeSingleWordValue(w) {
+					return optionValueReason(prog, w)
 				}
-				behindOption = true
-				continue
+			case !joined && hasField(t.values, option):
+				if i++; i >= len(args) {
+					break
+				}
+				if v := args[i]; !isSafeSingleWordValue(v) {
+					return optionValueReason(prog, v)
+				} else if isFixedWord(v) && strings.HasPrefix(v.text, "-") || !isFixedWord(v) && !t.takesNext && !startsStaticNonDash(v) {
+					return say("%s option %s has a value that could be read as an option; join them as in %s", name, word(option), word(option+"=VALUE"))
+				}
+			case joined || !hasField(t.flags, option):
+				return say("%s is not on the gate's list for %s, and some of its options can run a command", word(option), name)
 			}
+			behindOption = true
+			continue
 		}
 		if behindOption && isFixedWord(w) && hasField("true false null", w.text) {
 			return say("%s could take %s for the value of the option in front of it, and then the next word counts; leave it out", name, word(w.text))
@@ -370,17 +375,10 @@ func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
 			case t.scripts != "" && !hasField(t.scripts, w.text):
 				return say("runs %s run %s, which can be a program in node_modules and not only a script of the project", name, word(w.text))
 			}
-		case isFixedWord(w), cannotBeOption(w), dashes && t.dashDash:
+		case isFixedWord(w), cannotBeOption(w):
 		default:
-			return say("%s has %s, which could be read as an option; start it with fixed text%s", name, word(w.text), t.afterDashes())
+			return say("%s has %s, which could be read as an option; start it with fixed text", name, word(w.text))
 		}
-	}
-	return none
-}
-
-func (t commandTable) afterDashes() cardtext.Text {
-	if t.dashDash {
-		return say(" or put it after --")
 	}
 	return none
 }

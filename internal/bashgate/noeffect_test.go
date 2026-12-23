@@ -115,7 +115,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 
 	// Everything on the list asks in every form, and its rules are marked.
 	var marked []string
-	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "apt install", "apt-get update", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
+	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
 		"/usr/bin/env", "./npx", "bash-5.3", "gtimeout", "uv --directory d run", "docker --context x run", "gh -R o/r alias", "cargo build --config", "fd . -x", "git reba", "FOO=1 npx", "'uv' \"run\"", "vim.basic") {
 		if cmd != "git reba" {
 			for _, end := range []string{"", " a", " --version x", " --help", " a.txt b"} {
@@ -128,7 +128,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 			marked = append(marked, cmd+"*")
 		}
 	}
-	marked = append(marked, "uv run*", "docker run*", "mise exec*", "npx", "bash", "npm exec")
+	marked = append(marked, "uv run*", "mise exec*", "npx", "bash", "npm exec")
 	for i, got := range webNotesOf(t, "noEffectRuleNote", marked) {
 		if !got {
 			t.Errorf("rule %q is not marked", marked[i])

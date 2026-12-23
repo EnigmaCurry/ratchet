@@ -60,6 +60,9 @@ var knownNames = func() map[string]bool {
 			m["git "+sub+" "+action] = true
 		}
 	}
+	for name := range aptTables {
+		m[name] = true
+	}
 	for name := range optionFormTables {
 		m[name] = true
 	}

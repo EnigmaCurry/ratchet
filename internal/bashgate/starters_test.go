@@ -36,7 +36,7 @@ func TestProgramsThatStartAnother(t *testing.T) {
 		"npm run build --script-shell=./x", "npm run build --scr=./x", "npm test -script-shell ./x", "npm install --git=./x git+file:///r", "npm run --json false env x", "npm run --if-present true env x", "npm -- run env x",
 		"npm install $PKG", "npm install \"$PKG\"", "npm test --node-options=--require=./x", "npm run build $X", "npm --prefix --script-shell=./x test", "npm --prefix=$X test",
 		// yarn X and yarn run X find the same programs.
-		"yarn x", "yarn run x", "yarn run rimraf src", "yarn storybook", "yarn run storybook", "yarn run -- env x", "yarn --cwd \"$D\" test", "yarn test -- --x", "pnpm x", "pnpm run x", "pnpm run env x", "pnpm run -- env x", "pnpm run \"$X\"",
+		"yarn x", "yarn run x", "yarn run rimraf src", "yarn storybook", "yarn run storybook", "yarn run -- env x", "yarn --cwd \"$D\" test", "yarn test -- --x", "pnpm test -- -x", "npm run build -- $ARGS", "npm run build -- \"$X\"", "npm install -- $PKG", "npm run build -- --watch", "npm test -- -", "npm restart -- -- --script-shell=x", "pnpm x", "pnpm run x", "pnpm run env x", "pnpm run -- env x", "pnpm run \"$X\"",
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk {
 			t.Errorf("runs: %q", cmd)
@@ -44,7 +44,7 @@ func TestProgramsThatStartAnother(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"uv sync", "uv --version", "uv pip install -r $F", "uv tool install ruff", "mise install", "mise run build", "poetry install", "pipx install ruff", "bundle install", "rustup update", "podman ps", "dpkg-architecture -qDEB_HOST_MULTIARCH",
-		"npm", "npm -v", "npm test", "npm t", "npm run build", "npm run", "npm run -s build", "npm run build -- env", "npm run build -- $ARGS", "npm run test:env", "npm ci && npm test", "npm install --save-dev x", "npm install -- $PKG", "npm install \"x@$V\"", "npm ci --omit=dev", "npm run lint src/*.js", "npm run build -- --watch", "npm run -- build", "npm --prefix=\"$D\" test", "npm -- test", "npm --prefix web run build", "npm --prefix=web run build", "npm --prefix \"$D\" test", "npm -C explore test", "npm ls --depth=0", "npm -s run build",
+		"npm", "npm -v", "npm test", "npm t", "npm run build", "npm run", "npm run -s build", "npm run build -- env", "npm run test:env", "npm ci && npm test", "npm install --save-dev x", "npm install \"x@$V\"", "npm ci --omit=dev", "npm run lint src/*.js", "npm run -- build", "npm --prefix=\"$D\" test", "npm -- test", "npm --prefix web run build", "npm --prefix=web run build", "npm --prefix \"$D\" test", "npm -C explore test", "npm ls --depth=0", "npm -s run build",
 		"pnpm install", "pnpm -r build", "pnpm --filter web build", "pnpm run build", "pnpm run -r test", "pnpm add -D x", "yarn", "yarn install --frozen-lockfile", "yarn build", "yarn --cwd web test", "yarn run lint", "yarn run",
 		"hub status", "slogin h ls", "grm a",
 	} {

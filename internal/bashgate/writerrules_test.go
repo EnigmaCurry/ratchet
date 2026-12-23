@@ -38,6 +38,9 @@ func writerCommandNames() []string {
 			add(prog)
 		}
 	}
+	for prog := range aptTables {
+		names = append(names, prog)
+	}
 	for prog, subs := range writingSubcommands {
 		for _, sub := range strings.Split(subs, ", ") {
 			names = append(names, prog+" "+sub)

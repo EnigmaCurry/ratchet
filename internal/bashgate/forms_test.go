@@ -18,21 +18,24 @@ var startingForms = []string{
 	"gh extension install o/r", "gh ext exec x", "gh alias set a '!x'", "gh -R o/r alias set a b", "mise edit", "mise -C d watch t", "mise tool-stub f",
 	"cargo --config build.rustc=x build", "cargo build --config=a.toml", "cargo +nightly --config a build", "cargo test --config a", "cargo test --config a -- b",
 	"ip netns exec n sh", "ip -b f", "ip -batch f", "ip link set lo down", "ip -all netns exec sh", "ip addr add 1.1.1.1 dev lo", "ip -force -4 r add x", "ip $X", "ip addr $X",
-	"apt install x", "apt-get update", "apt -o Dpkg::Pre-Invoke::=x list", "apt-get -c f check", "apt edit-sources",
+
 	"sqlite3 a.db '.shell x'", "sqlite3 a.db .system\\ x", "sqlite3 a.db '.output f'", "sqlite3 a.db '.once |x'", "sqlite3 a.db .excel", "sqlite3 a.db '.import |x t'", "sqlite3 a.db '.open b'", "sqlite3 a.db '.backup b'",
 	"sqlite3 a.db '.save b'", "sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db '.sh x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "sqlite3 -cmd '.shell x' a.db 'select 1'", "sqlite3 -init f a.db 'select 1'",
-	"sqlite3 a.db \"attach 'b' as b\"", "sqlite3 a.db \"vacuum into 'b'\"", "sqlite3 a.db \"select writefile('b',1)\"", "sqlite3 a.db \"select load_extension('b')\"", "echo .shell x | sqlite3 a.db", "sqlite3 a.db < f",
+	"sqlite3 a.db \"attach 'b' as b\"", "sqlite3 a.db \"vacuum into 'b'\"", "sqlite3 a.db \"select writefile('b',1)\"", "sqlite3 a.db \"select load_extension('b')\"", "echo .shell x | sqlite3 a.db",
+	"sqlite3 a.db .tables", "sqlite3 a.db ' .dump'", "sqlite3 .a.db 'select 1'", "sqlite3 a.db ./x", "sqlite3 a.db \"select 1\n  .shell x\"", "sqlite3 a.db 'select \"\\174\"'", "sqlite3 -cmd .tables a.db 'select 1'", "sqlite3 -separator '\\t' a.db 'select 1'",
+	"sqlite3 a.db \"create virtual table t using zipfile('m')\"", "sqlite3 a.db \"select readfile('m')\"", "sqlite3 a.db \"select fts3_tokenizer('x')\"",
+	"fd --e touch m", "rg --pr=./x a", "rg --h ./x a", "cargo --c a=b build", "docker save -o f a", "docker image save a", "docker bake", "docker plugin install a", "docker container runlabel install a", "podman container runlabel install a", "gh config set pager ./x", "sqlite3 a.db < f",
 }
 
 // readingForms run without a rule.
 var readingForms = []string{
 	"fd", "fd -e go x", "fd -tf -d 2 . src", "fd -e x", "fd --extension go", "fd --exclude x", "rg a", "rg -n --pretty a .", "rg -x a", "rg \"$P\" .",
 	"tree -L 2", "tree -a src", "less a", "less -R a", "file a", "file -b --mime-type a", "file --mime a", "ss -tlnp", "ss -H -t", "journalctl -u x -n 5", "eslint src", "eslint --fix-dry-run src",
-	"ffprobe -v error -show_format a.mp4", "openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a",
-	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c",
+	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a",
+	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls",
 	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
 	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
-	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 a.db .tables", "sqlite3 a.db '.schema t'", "sqlite3 a.db .dump", "sqlite3 -header -csv a.db 'select 1'", "sqlite3 a.db '.import f t'",
+	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 ./a.db 'select 1'", "sqlite3 ../b/a.db 'select a.b from a'", "sqlite3 -cmd 'select 1' a.db 'select 2'", "sqlite3 -header -csv a.db 'select 1'",
 	"kubectl kustomize .", "kubectl cluster-info", "kubectl cluster-info dump", "kubectl get po -o yaml", "kubectl get po --profile=none",
 }
 
@@ -55,6 +58,19 @@ func TestFormsThatStartOrWrite(t *testing.T) {
 		}
 		if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: cmd}); d.Action != ActionAllow {
 			t.Errorf("%q asks with its own rule: %s", cmd, d.Reason)
+		}
+	}
+}
+
+// TestVariablesThatChangePrograms: setting one asks, in front of a command and
+// with export.
+func TestVariablesThatChangePrograms(t *testing.T) {
+	for _, name := range strings.Fields("RIPGREP_CONFIG_PATH FD_OPTIONS LESS LESSOPEN LESSCLOSE LESSKEYIN SQLITE_HISTORY OPENSSL_CONF OPENSSL_ENGINES OPENSSL_MODULES CURL_HOME NPM_CONFIG_SCRIPT_SHELL npm_config_script_shell " +
+		"YARN_RC_FILENAME YARN_IGNORE_PATH PNPM_HOME PNPM_CONFIG_X CARGO_HOME CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER RUSTFLAGS GIT_DIR GIT_SSH_COMMAND FFREPORT ESLINT_USE_FLAT_CONFIG") {
+		for _, cmd := range []string{name + "=x rg a", "export " + name + "=x", name + "=x; rg a", "export " + name + "; rg a"} {
+			if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+				t.Errorf("%q runs", cmd)
+			}
 		}
 	}
 }

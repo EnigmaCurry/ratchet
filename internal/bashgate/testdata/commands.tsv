@@ -132,7 +132,7 @@ run	npm ci
 run	npm install
 run	npm install --save-dev eslint
 run	npm run build
-run	npm test -- --watch=false
+ask	npm test -- --watch=false
 ask	npx tsc --noEmit
 ask	NODE_ENV=test npm test
 run	node --version
@@ -369,7 +369,7 @@ run	terraform plan
 run	terraform apply -auto-approve
 run	psql -c "select 1"
 run	sqlite3 x.db "select 1"
-run	sqlite3 x.db .tables
+ask	sqlite3 x.db .tables
 ask	apt-get install -y jq
 ask	apt-get update && apt-get install -y jq
 ask	sudo apt-get update
@@ -559,7 +559,7 @@ run	rg -n --pretty foo src
 run	rg "$PATTERN" src
 ask	rg --pre ./x foo
 run	sqlite3 app.db "select * from t"
-run	sqlite3 app.db .tables
+ask	sqlite3 app.db .tables
 run	sqlite3 -header -csv app.db 'select 1'
 run	gh pr view 3
 run	gh release view v1

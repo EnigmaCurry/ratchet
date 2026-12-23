@@ -21,47 +21,54 @@ type optionForms struct {
 	kind   programClass // classStarter or classWriter
 	short  string       // letters, also in the middle of a bundle
 	valued string       // letters whose value can be glued to them, which ends the bundle
-	long   string       // names; the beginning of one counts too
-	words  bool         // -name and --name are the same, and there are no bundles
+	long   string       // names; every beginning of one counts too, down to one letter, whether the program takes it or not
+	single bool         // -name and --name are the same, and there are no bundles
+	starts bool         // single, and every option that begins like one counts, instead of every beginning of one
 }
 
 var optionFormTables = map[string]optionForms{
 	"fd":           {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"fdfind":       {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"rg":           {kind: classStarter, long: "--pre --pre-glob --hostname-bin"},
-	"tree":         {kind: classWriter, short: "oR"}, // -R writes 00Tree.html files
-	"less":         {kind: classWriter, short: "oO", valued: "bDhjkpPtTxyz#\"", long: "--log-file --LOG-FILE"},
+	"tree":         {kind: classWriter, short: "oR", long: "--output"}, // -R writes 00Tree.html files
+	"less":         {kind: classWriter, short: "oO", long: "--log-file --LOG-FILE"},
 	"file":         {kind: classWriter, short: "C", valued: "mFefP", long: "--compile"},
 	"inotifywait":  {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
 	"fsnotifywait": {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
 	"ab":           {kind: classWriter, short: "eg", valued: "nctsbTpuvxyzCHPAXBmZf"},
-	"ss":           {kind: classWriter, short: "D", valued: "fAFN", long: "--diag"},
+	"ss":           {kind: classWriter, short: "DK", valued: "fAFN", long: "--diag --kill"},
 	"gprof":        {kind: classWriter, short: "s", valued: "AbCdeEfFIJkmnNOpPqQ", long: "--sum"},
-	"journalctl":   {kind: classWriter, long: "--cursor-file"},
+	"journalctl":   {kind: classWriter, long: "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files"},
 	"eslint":       {kind: classWriter, short: "o", valued: "cf", long: "--fix --output-file"},
-	"setterm":      {kind: classWriter, long: "dump append", words: true},
-	"ffprobe":      {kind: classWriter, long: "o report", words: true},
-	"openssl": {kind: classWriter, words: true,
-		long: "out keyout sess_out keylogfile outdir writerand CAcreateserial CAserial certsout certout cacertsout extracertsout chainout srvcertout newkey new"},
+	"setterm":      {kind: classWriter, long: "dump append", single: true},
+	"openssl": {kind: classWriter, single: true, starts: true,
+		long: "out reqout respout keyout sess_out keylogfile writerand CAcreateserial CAserial certsout certout cacertsout extracertsout chainout srvcertout new secret config engine provider-path"},
+}
+
+func (f optionForms) has(name string) bool {
+	for _, long := range strings.Fields(f.long) {
+		if f.starts && strings.HasPrefix(name, long) || !f.starts && strings.HasPrefix(long, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // find returns the first of the options in words, or "".
 func (f optionForms) find(words []parsedWord) string {
 	for _, w := range words[1:] {
-		if len(w.text) < 2 || w.text[0] != '-' {
+		if len(w.text) < 2 || w.text[0] != '-' || w.text == "--" {
 			continue
 		}
 		name, _, _ := strings.Cut(w.text, "=")
 		switch {
-		case f.words:
-			if hasField(f.long, strings.TrimPrefix(name[1:], "-")) {
+		case f.single:
+			if f.has(strings.TrimPrefix(name[1:], "-")) {
 				return name
 			}
 		case strings.HasPrefix(name, "--"):
-			for _, long := range strings.Fields(f.long) {
-				if name == long || len(name) > 3 && strings.HasPrefix(long, name) {
-					return name
-				}
+			if len(name) > 2 && f.has(name) {
+				return name
 			}
 		default:
 			for _, c := range w.text[1:] {
@@ -79,7 +86,8 @@ func (f optionForms) find(words []parsedWord) string {
 
 // writingSubcommands of programs without another table.
 var writingSubcommands = map[string]string{
-	"gh": "repo clone, release download, run download, gist clone",
+	"gh":      "repo clone, release download, run download, gist clone",
+	"openssl": "rehash, ca",
 }
 
 // reachesSubcommand returns which of the subcommands, one or more words each, a
@@ -122,7 +130,7 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 			if w.text == "--" {
 				break // what follows is for the program that cargo runs
 			}
-			if name, _, _ := strings.Cut(w.text, "="); len(name) > 3 && strings.HasPrefix("--config", name) {
+			if name, _, _ := strings.Cut(w.text, "="); len(name) > 2 && strings.HasPrefix("--config", name) {
 				return say("uses cargo with %s, a setting that can name a program to run", word(name))
 			}
 		}
@@ -140,6 +148,9 @@ func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 		if option := f.find(words); option != "" {
 			return say("%s with %s, which writes files", progText(prog), word(option))
 		}
+	}
+	if table, ok := aptTables[prog]; ok && table.unlisted(prog, words[1:]) != none {
+		return say("%s in a form that is not on the gate's list of those that only read, so it can change the files of the system", progText(prog))
 	}
 	if subs, ok := writingSubcommands[prog]; ok {
 		if sub, hit := reachesSubcommand(words[1:], subs); sub != "" {
@@ -180,44 +191,42 @@ func checkIP(args []parsedWord) cardtext.Text {
 const (
 	sqliteFlags  = "ascii bail batch box column csv echo header noheader help html ifexists json line list markdown nofollow noinit quote readonly safe stats table tabs version"
 	sqliteValues = "cmd separator nullvalue newline screenwidth"
-	sqliteDots   = "bail changes databases dbinfo dump echo eqp explain exit fullschema headers help import indexes mode nullvalue print quit schema separator show stats tables timeout timer version width"
 )
 
+// A dot-command can start a program or write a file in too many ways to list
+// (.shell, .output, .import "\174x" t), so none is read, and neither is a
+// backslash.
 var (
-	sqliteDot     = regexp.MustCompile(`(?m)^\s*\.([A-Za-z0-9_-]*)`)
-	sqliteWriting = regexp.MustCompile(`(?i)\b(writefile|edit|load_extension|attach|vacuum)\b`)
+	sqliteDot     = regexp.MustCompile(`(?m)^\s*\.`)
+	sqliteWriting = regexp.MustCompile(`(?i)\b(readfile|writefile|zipfile|fts3_tokenizer|edit|load_extension|attach|vacuum)\b`)
 )
 
-// checkSqlite accepts fixed SQL and the dot-commands that print.
+// checkSqlite accepts fixed SQL.
 func checkSqlite(args []parsedWord) cardtext.Text {
 	operands, behind := 0, false
 	for i, w := range args {
 		if !isFixedWord(w) {
 			return say("sqlite3 has a variable or wildcard (%s), which could be a command that starts a program; write it out", word(w.text))
 		}
-		if len(w.text) > 1 && w.text[0] == '-' && !behind {
-			name := strings.TrimPrefix(w.text[1:], "-")
-			switch {
+		isValue := i > 0 && !behind && strings.HasPrefix(args[i-1].text, "-") && hasField(sqliteValues, strings.TrimLeft(args[i-1].text, "-"))
+		isOption := !behind && !isValue && len(w.text) > 1 && w.text[0] == '-'
+		if !isValue && !isOption {
+			operands++
+		}
+		isFile := operands == 1 && !isValue && !isOption
+		if strings.Contains(w.text, `\`) || sqliteDot.MatchString(w.text) && !(isFile && (strings.HasPrefix(w.text, "./") || strings.HasPrefix(w.text, "../"))) {
+			return say("gives sqlite3 a command that begins with a dot, or a backslash (%s); such a command can start a program, so use SQL, for example from the table sqlite_schema", word(w.text))
+		}
+		if m := sqliteWriting.FindString(w.text); m != "" && !isFile {
+			return say("has %s in the SQL for sqlite3, which can read or write another file or load code", word(m))
+		}
+		if isOption {
+			switch name := strings.TrimPrefix(w.text[1:], "-"); {
 			case name == "":
 				behind = true
 			case !hasField(sqliteFlags, name) && !hasField(sqliteValues, name):
 				return say("%s is not on the gate's list for sqlite3", word(w.text))
 			}
-			continue
-		}
-		isValue := i > 0 && !behind && hasField(sqliteValues, strings.TrimLeft(args[i-1].text, "-")) && strings.HasPrefix(args[i-1].text, "-")
-		if !isValue {
-			if operands++; operands == 1 {
-				continue // the file
-			}
-		}
-		for _, m := range sqliteDot.FindAllStringSubmatch(w.text, -1) {
-			if !hasField(sqliteDots, m[1]) || m[1] == "import" && strings.Contains(w.text, "|") {
-				return say("uses the sqlite3 command %s, which is not on the gate's list of those that only print", word("."+m[1]))
-			}
-		}
-		if m := sqliteWriting.FindString(w.text); m != "" {
-			return say("has %s in the SQL for sqlite3, which can write another file or load code", word(m))
 		}
 	}
 	return none

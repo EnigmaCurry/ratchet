@@ -58,11 +58,11 @@ addgroup	asks	adduser	image
 addr2line	plain	binutils	image
 adduser	asks	adduser	image
 agetty	asks	util-linux	image
-apt	tabled	apt	image	only what reads; -o can name commands
+apt	tabled	apt	image	reading forms run; any other counts as writing
 apt-cache	plain	apt	image
 apt-cdrom	asks	apt	image
 apt-config	plain	apt	image
-apt-get	tabled	apt	image	only what reads; -o can name commands
+apt-get	tabled	apt	image	reading forms run; any other counts as writing
 apt-mark	plain	apt	image
 ar	writer	binutils	image
 arborist	asks	npm	image
@@ -183,7 +183,7 @@ dirname	plain	coreutils	image
 dmesg	plain	util-linux	image
 dnsdomainname	plain	hostname	image
 dnstap-read	plain	bind9-dnsutils	image
-docker	tabled	docker-ce-cli	image	run, exec, cp, build, compose and buildx always ask
+docker	tabled	docker-ce-cli	image	run, create, exec, cp, build, compose, buildx, save and the like always ask
 doctl	tabled	-	image
 domainname	plain	hostname	image
 dpkg	writer	dpkg	image
@@ -252,7 +252,7 @@ fd	tabled	fd-find	image	-x and -X run a command
 fdfind	tabled	fd-find	image	-x and -X run a command
 ffmpeg	writer	ffmpeg	image	names an output file
 ffplay	plain	ffmpeg	image
-ffprobe	tabled	ffmpeg	image	-o names an output file, -report writes a log
+ffprobe	writer	ffmpeg	image	filters, -o and -report write files
 fgrep	plain	grep	image
 filan	plain	socat	image
 file	tabled	file	image	-C writes a compiled list
@@ -665,7 +665,7 @@ sort	tabled	coreutils	image	writes with an output option
 splain	plain	perl	image
 split	writer	coreutils	image
 split-logfile	writer	apache2-utils	image
-sqlite3	tabled	sqlite3	image	fixed SQL and dot-commands that print; .shell runs a command
+sqlite3	tabled	sqlite3	image	fixed SQL; a dot-command or a backslash asks
 sqv	plain	sqv	image
 ss	tabled	iproute2	image	-D writes a file
 ssh	tabled	openssh-client	image

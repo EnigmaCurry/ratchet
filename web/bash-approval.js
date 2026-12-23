@@ -157,21 +157,22 @@ export function retiredRuleInfo(rule) {
 // Beginnings of commands that can write files, as the gate knows them
 // (writerCommandNames in Go, compared by a test).
 export const WRITER_COMMANDS = Object.freeze([
-  "7z", "7za", "7zr", "7zz", "ab", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash",
-  "captoinfo", "cargo install", "cp", "cpio", "cpp", "csplit", "curl", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert",
-  "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs", "dpkg-name", "dpkg-shlibdeps", "dpkg-source",
-  "dpkg-split", "elfedit", "enc2xs", "eslint", "fallocate", "ffmpeg", "ffprobe", "file", "file-rename", "fonttosfnt", "fsnotifywait", "gcc-ranlib", "gcov",
-  "gcov-tool", "gcp", "gcsplit", "gdd", "gencat", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall", "gio", "git clone",
-  "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gprof", "gshuf", "gsort", "gsplit",
-  "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzexe", "gzip", "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd",
-  "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconv", "iconvconfig", "infotocap", "inotifywait", "install", "journalctl", "json5",
-  "kubectl cluster-info", "kubectl cp", "kubectl kustomize", "ldconfig", "less", "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat",
-  "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "openssl", "p7zip", "pacote", "patch", "pax", "pigz", "pl2pm", "pod2html", "pod2man", "pod2text",
-  "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib", "rclone", "rcp",
-  "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "setterm", "sftp", "shuf", "sort", "split", "split-logfile", "ss",
-  "ssh-keygen", "streamzip", "strip", "systemd-creds", "tar", "tee", "terser", "tic", "tree", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "uniq",
-  "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget", "wget2", "xkbcomp",
-  "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
+  "7z", "7za", "7zr", "7zz", "ab", "apt", "apt-get", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover",
+  "c_rehash", "captoinfo", "cargo install", "cp", "cpio", "cpp", "csplit", "curl", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile",
+  "dpkg-divert", "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs", "dpkg-name", "dpkg-shlibdeps",
+  "dpkg-source", "dpkg-split", "elfedit", "enc2xs", "eslint", "fallocate", "ffmpeg", "ffprobe", "file", "file-rename", "fonttosfnt", "fsnotifywait",
+  "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit", "gdd", "gencat", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall",
+  "gio", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gprof", "gshuf",
+  "gsort", "gsplit", "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzexe", "gzip", "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm",
+  "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconv", "iconvconfig", "infotocap", "inotifywait", "install",
+  "journalctl", "json5", "kubectl cluster-info", "kubectl cp", "kubectl kustomize", "ldconfig", "less", "lesskey", "libnetcfg", "link", "ln", "localedef",
+  "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "openssl", "openssl ca", "openssl rehash", "p7zip", "pacote", "patch", "pax",
+  "pigz", "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext",
+  "pzstd", "qt-faststart", "ranlib", "rclone", "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "setterm", "sftp",
+  "shuf", "sort", "split", "split-logfile", "ss", "ssh-keygen", "streamzip", "strip", "systemd-creds", "tar", "tee", "terser", "tic", "tree", "truncate", "ucf",
+  "ucfr", "ucs2any", "uncompress", "uniq", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database",
+  "wcurl", "wget", "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat",
+  "zstdmt",
 ]);
 
 // Commands that ask in every form, so that no rule can allow them: a program, one
@@ -184,29 +185,31 @@ export const ALWAYS_ASK_COMMANDS = Object.freeze([
   "chcon", "chcpu", "chfn", "chgpasswd", "chmem", "choom", "chpasswd", "chroot", "chrt", "chsh", "command", "compgen", "complete", "compopt", "continue",
   "corepack", "coresched", "coreutils", "cpan", "csh", "dash", "dbus-launch", "dbus-run-session", "dcb", "deb-systemd-helper", "deb-systemd-invoke", "debconf",
   "debconf-apt-progress", "debconf-communicate", "debconf-set-selections", "declare", "delgroup", "deluser", "deno", "devlink", "diff3", "direnv exec",
-  "dirmngr", "dirs", "disown", "doas", "docker build", "docker builder build", "docker buildx", "docker compose", "docker container cp",
-  "docker container create", "docker container exec", "docker container run", "docker cp", "docker create", "docker exec", "docker image build", "docker run",
+  "dirmngr", "dirs", "disown", "doas", "docker bake", "docker build", "docker builder build", "docker buildx", "docker compose", "docker container cp",
+  "docker container create", "docker container exec", "docker container export", "docker container run", "docker container runlabel", "docker cp",
+  "docker create", "docker exec", "docker export", "docker image build", "docker image save", "docker plugin install", "docker run", "docker save",
   "docker service create", "docker stack deploy", "dotnet exec", "dpkg-architecture --command", "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree",
   "dpkg-maintscript-helper", "dpkg-preconfigure", "dpkg-reconfigure", "dpkg-statoverride", "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval", "ex",
   "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc", "fcgistarter", "fd --exec", "fd --exec-batch", "fd -X", "fd -x", "fdfind --exec",
   "fdfind --exec-batch", "fdfind -X", "fdfind -x", "fg", "find -exec", "find -execdir", "find -ok", "find -okdir", "fish", "flock", "fsck", "fsfreeze",
   "fstab-decode", "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb", "genl", "genv", "getopts", "getty", "gfind -exec",
-  "gfind -execdir", "gfind -ok", "gfind -okdir", "gh alias", "gh ext", "gh extension", "gh extensions", "gnice", "gnohup", "gocryptfs", "gocryptfs-xray",
-  "gosu", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm",
-  "gprofng", "gprofng-archive", "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd", "groupdel",
-  "groupmod", "grpck", "grpconv", "grpunconv", "gstdbuf", "gtime", "gtimeout", "gxargs", "gyp", "hash", "help", "history", "hostnamectl", "htcacheclean",
-  "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d", "ionice", "istanbul", "jobs", "kernel-install", "kill", "killall5",
-  "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup", "lto-dump", "ltrace",
+  "gfind -execdir", "gfind -ok", "gfind -okdir", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gnice", "gnohup", "gocryptfs",
+  "gocryptfs-xray", "gosu", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent",
+  "gpgconf", "gpgsm", "gprofng", "gprofng-archive", "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd",
+  "groupdel", "groupmod", "grpck", "grpconv", "grpunconv", "gstdbuf", "gtime", "gtimeout", "gxargs", "gyp", "hash", "help", "history", "hostnamectl",
+  "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d", "ionice", "istanbul", "jobs", "kernel-install", "kill",
+  "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup", "lto-dump", "ltrace",
   "make-first-existing-target", "mapfile", "mawk", "mise edit", "mise en", "mise exec", "mise tool-stub", "mise w", "mise watch", "mise x", "mkfs",
   "mkhomedir_helper", "mksh", "mkswap", "mount", "mount.fuse", "mount.fuse3", "nano", "nawk", "networkctl", "newgrp", "newusers", "nft", "nice", "node-gyp",
   "nohup", "npm-arborist", "npx", "nsenter", "nsupdate", "numactl", "nvim", "nyc", "pam-auth-update", "pam_namespace_helper", "pam_timestamp_check", "parallel",
   "partx", "passwd", "pdb", "pdm run", "perf", "perlbug", "perldoc", "perlthanks", "pico", "pinentry", "pinentry-curses", "pipesz", "pipx run", "pivot_root",
-  "pkexec", "pnpx", "podman build", "podman builder build", "podman buildx", "podman compose", "podman container cp", "podman container create",
-  "podman container exec", "podman container run", "podman cp", "podman create", "podman exec", "podman image build", "podman kube play", "podman play kube",
-  "podman run", "podman service create", "podman stack deploy", "podman unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd",
-  "pwck", "pwconv", "pwhistory_helper", "pwunconv", "pydoc", "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile",
-  "remove-shell", "rg --hostname-bin", "rg --pre", "rg --pre-glob", "rmt", "rmt-tar", "rnano", "rotatelogs", "rrsync", "rtcwake", "run-parts", "run0", "runcon",
-  "runuser", "rustup run", "rview", "scalar", "script", "scriptlive", "sdiff", "select-editor", "sensible-browser", "sensible-editor", "sensible-pager",
+  "pkexec", "pnpx", "podman bake", "podman build", "podman builder build", "podman buildx", "podman compose", "podman container cp", "podman container create",
+  "podman container exec", "podman container export", "podman container run", "podman container runlabel", "podman cp", "podman create", "podman exec",
+  "podman export", "podman image build", "podman image save", "podman kube play", "podman play kube", "podman plugin install", "podman run", "podman save",
+  "podman service create", "podman stack deploy", "podman unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd", "pwck",
+  "pwconv", "pwhistory_helper", "pwunconv", "pydoc", "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile", "remove-shell",
+  "rg --hostname-bin", "rg --pre", "rg --pre-glob", "rmt", "rmt-tar", "rnano", "rotatelogs", "rrsync", "rtcwake", "run-parts", "run0", "runcon", "runuser",
+  "rustup run", "rview", "scalar", "script", "scriptlive", "sdiff", "select-editor", "sensible-browser", "sensible-editor", "sensible-pager",
   "sensible-terminal", "service", "set", "setarch", "setcap", "setpriv", "setsid", "sg", "sh", "shadowconfig", "shift", "shopt", "socat", "socat-broker.sh",
   "socat-chain.sh", "socat-mux.sh", "source", "ssh-add", "ssh-agent", "ssh-argv0", "ssh-copy-id", "sshd", "start-stop-daemon", "stdbuf", "strace", "su",
   "su-exec", "sudo", "sulogin", "suspend", "swaplabel", "swapoff", "swapon", "switch_root", "sysctl", "systemctl", "systemd-cat", "systemd-confext",
@@ -223,8 +226,6 @@ export const ALWAYS_ASK_COMMANDS = Object.freeze([
 // for interpreters options in the place of the script (readFirstWords in Go,
 // compared by a test).
 export const READ_FIRST_WORDS = Object.freeze({
-  "apt": "list search show policy depends rdepends madison help",
-  "apt-get": "indextargets help",
   "bun": "--version -V --help",
   "git": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
   "hub": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
@@ -1010,7 +1011,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options and ask for the rest. Forms that start another program or change the system always ask, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code>, <code>apt install</code> and <code>ip link set</code>. Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>tree -o</code>, <code>openssl … -out</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options and ask for the rest, and for any option behind <code>--</code>. Forms that start another program or change the system always ask, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>. Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

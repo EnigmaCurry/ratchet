@@ -127,8 +127,8 @@ func TestG16SB_Strict(t *testing.T) {
 // TestG16SB_FormRules: no wildcard rule covers a writing or starting form, on any
 // wake; the exact rule covers a writing form only.
 func TestG16SB_FormRules(t *testing.T) {
-	writers := []string{"tree -o b", "less -ob a", "file -C -m a", "inotifywait -o b .", "ab -e b u", "ss -D b", "gprof -s", "journalctl --cursor-file=b", "eslint --fix .", "setterm --dump --file b", "openssl rand -out b 4", "openssl req -newkey rsa -x509", "gh repo clone o/r", "gh release download v1", "ffmpeg -i a b", "kubectl get p --profile cpu", "cp.real a b", "tar-1.35 cf b a", "x86_64-linux-gnu-ar rcs b a", "llvm-ar-18 rcs b a"}
-	asks := []string{"fd -x cp a b", "fd -HX cp", "fdfind --exec cp a b", "rg --pre x y", "docker run i", "docker create i", "podman run i", "docker compose ps", "sqlite3 a '.shell x'", "ip netns exec x cp a b", "gh extension exec x", "mise watch x", "cargo --config a=b build", "npm run -- env cp a b", "apt install x", "yarn cp a b", "npm test --script-shell=x"}
+	writers := []string{"tree -o b", "less -ob a", "file -C -m a", "inotifywait -o b .", "ab -e b u", "ss -D b", "gprof -s", "journalctl --cursor-file=b", "eslint --fix .", "setterm --dump --file b", "openssl rand -out b 4", "openssl req -newkey rsa -x509", "gh repo clone o/r", "gh release download v1", "ffmpeg -i a b", "kubectl get p --profile cpu", "cp.real a b", "tar-1.35 cf b a", "x86_64-linux-gnu-ar rcs b a", "llvm-ar-18 rcs b a", "apt install x"}
+	asks := []string{"fd -x cp a b", "fd -HX cp", "fdfind --exec cp a b", "rg --pre x y", "docker run i", "docker create i", "podman run i", "docker compose ps", "sqlite3 a '.shell x'", "ip netns exec x cp a b", "gh extension exec x", "mise watch x", "cargo --config a=b build", "npm run -- env cp a b", "yarn cp a b", "npm test --script-shell=x"}
 	for i, cmd := range append(writers, asks...) {
 		writer := i < len(writers)
 		exact := ""
