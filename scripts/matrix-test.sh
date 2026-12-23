@@ -2,6 +2,7 @@
 # Test the Matrix bridge against a real homeserver: starts a disposable Synapse
 # container on localhost, runs TestRealHomeserver, and removes it again.
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 engine="${CONTAINER_ENGINE:-podman}"
