@@ -4358,6 +4358,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusConflict
 	case errors.Is(err, model.ErrPodLocked):
 		status, msg = http.StatusLocked, "The Pod was locked while the backup was being restored."+kept
+	case errors.Is(err, model.ErrUserQuotaExceeded):
+		status, msg = http.StatusTooManyRequests, "The quota of the Pod's owner does not let this Pod run now, so the backup was not restored: "+msg
 	case errors.As(err, &mbe):
 		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"
 	case !up.complete() && r.Context().Err() != nil:
@@ -4366,7 +4368,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadRequest
 	}
 	switch {
-	case status != http.StatusConflict && status != http.StatusLocked && archive.deadline.IsZero() && errors.Is(context.Cause(up.ctx), errImportStage):
+	case status != http.StatusConflict && status != http.StatusLocked && status != http.StatusTooManyRequests && archive.deadline.IsZero() && errors.Is(context.Cause(up.ctx), errImportStage):
 		status, msg = http.StatusInternalServerError, "The restore took too long and was stopped: "+errImportStage.Error()+"."+kept
 	case status != http.StatusInternalServerError && archive.invalid == nil, !up.complete():
 	case errors.Is(err, context.Canceled): // not the client

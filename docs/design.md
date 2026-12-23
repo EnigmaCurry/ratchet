@@ -1084,6 +1084,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   known. When another user signs in in the same tab, the page drops the ids of the
   first one's restores, and does not follow them when that user comes back. A failure is also in Logs.
 - **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
+- **Over the quota:** if the owner's quota does not let the Pod run, the import answers `429` and says so, and
+  `rollback_on_error` removes the Pod as after any other failure.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping
   `parent_bot_id` through it.

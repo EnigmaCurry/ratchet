@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -335,5 +336,29 @@ func TestImportReadsThePodAgain(t *testing.T) {
 	b.importTo("p1", archive(`{"pod":{"env":{"FROM":"archive"}}}`, map[string]string{"a.txt": "a"}), 200)
 	if got := b.sb.importedAs.Env["FROM"]; got != "owner" {
 		t.Errorf("imported with the settings of the %s", got)
+	}
+}
+
+// TestImportOverTheQuotaSaysSo: 429, as a start gets, before the archive was read or
+// after, with the reason; rollback_on_error removes the Pod as after other failures.
+func TestImportOverTheQuotaSaysSo(t *testing.T) {
+	over := fmt.Errorf("%w: max running pods (1/1) reached", model.ErrUserQuotaExceeded)
+	for _, late := range []bool{false, true} {
+		for _, query := range []string{"", "?rollback_on_error=1"} {
+			b := newBootAPI(t)
+			b.sb.gate = b.srv
+			if late {
+				b.sb.lateErr = over
+			} else {
+				b.sb.importErr = over
+			}
+			rec := b.importAs(context.Background(), query, archive(`{"pod":{"env":{"A":"b"}}}`, map[string]string{"a.txt": "a"}))
+			if body := rec.Body.String(); rec.Code != http.StatusTooManyRequests || !strings.Contains(body, "quota of the Pod's owner") || !strings.Contains(body, "max running pods (1/1)") {
+				t.Errorf("late %v, %q: %d %s", late, query, rec.Code, body)
+			}
+			if _, err := b.st.GetPod(context.Background(), "p1"); (err != nil) != (query != "") {
+				t.Errorf("late %v, %q: Pod: %v", late, query, err)
+			}
+		}
 	}
 }
