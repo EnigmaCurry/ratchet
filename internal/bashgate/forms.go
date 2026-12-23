@@ -110,9 +110,12 @@ func manyWords(prog string, words []parsedWord) cardtext.Text {
 			return say("%s with %s, which can become several words, also in double quotes, and one of them an option that starts a program or writes a file; %s. Write the words out", progText(prog), word(w.text), unchecked)
 		case w.hasUnquotedExp:
 			return say("%s with a variable or substitution (%s) that can become several words, also an option that starts a program or writes a file; %s. Write it in double quotes, then it stays one word", progText(prog), word(w.text), unchecked)
+		case w.fixedStart:
 		case w.hasBrace && (w.text == "" || strings.ContainsRune("-{$", rune(w.text[0]))):
 			return say("%s with braces (%s) that can become an option that starts a program or writes a file; %s. Write the words out, or put quotes around them if the braces are meant as they stand", progText(prog), word(w.text), unchecked)
-		case w.hasUnquotedGlob && w.text != "" && strings.ContainsRune("-[?", rune(w.text[0])):
+		case w.hasUnquotedGlob && strings.HasPrefix(w.text, "-"):
+			return say("%s with a wildcard (%s) that can find a file with the name of an option that starts a program or writes a file; %s. Put quotes around it if it is meant as it stands, or write ./ in front of it for file names", progText(prog), word(w.text), unchecked)
+		case w.hasUnquotedGlob && w.text != "" && strings.ContainsRune("[?", rune(w.text[0])):
 			return say("%s with a wildcard (%s) that can find a file with the name of an option that starts a program or writes a file; %s. Write ./ in front of it for file names, or put quotes around it if it is meant as it stands", progText(prog), word(w.text), unchecked)
 		}
 	}

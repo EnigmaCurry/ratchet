@@ -421,6 +421,7 @@ type parsedWord struct {
 	hasMultiWordParam bool       // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
 	hasUnquotedGlob   bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
 	tilde             bool       // true if the word starts with an unquoted ~ that bash replaces with HOME
+	fixedStart        bool       // true if it starts with \{, \[ or \?, so that whatever it becomes starts with that character
 	parts             []TmplAtom // exact literal+wildcard atom sequence for template matching
 }
 
@@ -1225,6 +1226,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 	hasMultiWordParam := false
 	hasUnquotedGlob := false
 	tilde := false
+	fixedStart := false
 	assignLike := false // the word starts like NAME=
 
 	appendLit := func(s string) {
@@ -1280,6 +1282,9 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 					return parsedWord{}
 				}
 				tilde = strings.HasPrefix(pt.Value, "~/") || len(w.Parts) == 1
+			}
+			if idx == 0 && len(pt.Value) > 1 && pt.Value[0] == '\\' {
+				fixedStart = strings.ContainsRune("{[?", rune(pt.Value[1]))
 			}
 			if pos == wordPosHdoc {
 				appendLit(pt.Value)
@@ -1435,6 +1440,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			hasBrace:          true,
 			hasMultiWordParam: hasMultiWordParam,
 			hasUnquotedGlob:   hasUnquotedGlob,
+			fixedStart:        fixedStart,
 			parts:             []TmplAtom{{Kind: TmplStar}},
 		}
 	}
@@ -1448,6 +1454,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		hasMultiWordParam: hasMultiWordParam,
 		hasUnquotedGlob:   hasUnquotedGlob,
 		tilde:             tilde && pos != wordPosHdoc,
+		fixedStart:        fixedStart,
 		parts:             coalesceTmplAtoms(atoms),
 	}
 }
