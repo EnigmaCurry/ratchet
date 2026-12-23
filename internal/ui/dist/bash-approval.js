@@ -405,6 +405,7 @@ function needsExactRule(prog, args) {
   const has = (list, word) => list.split(" ").includes(word);
   for (let i = 0; i < args.length; i++) {
     const option = args[i].split("=")[0];
+    if (args[i] === "--" && prog.startsWith("apt")) return false;
     if (!args[i].startsWith("-")) {
       if (!read.subs) continue;
       if (!has(read.subs, args[i])) return true;
@@ -430,8 +431,11 @@ export function writerRuleNote(rule) {
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
   start = start.replace(/^[^ ]*\//, "").replace(/^[^ ]+(?= )/, usualProgramName);
   const [prog, ...args] = start.split(" ").slice(0, -1); // without what stands directly in front of the wildcard
-  // Options and empty words in front of the subcommand.
-  start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
+  // Options and empty words in front of the subcommand. For go and cargo an empty
+  // word is a subcommand itself, unless an option is in front of it.
+  if (!/^(go|cargo)  /.test(start)) {
+    start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
+  }
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
   const strong = "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
   const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
