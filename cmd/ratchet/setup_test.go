@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -167,6 +168,45 @@ func TestExecuteInitTLSFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecuteInitRefusesControlCharacters: no option that goes into the env
+// file can add a line to it; init refuses before writing anything.
+func TestExecuteInitRefusesControlCharacters(t *testing.T) {
+	fields := map[string]func(*initOptions) *string{
+		"data-dir":        func(o *initOptions) *string { return &o.DataDir },
+		"auth-mode":       func(o *initOptions) *string { return &o.AuthMode },
+		"owner-user":      func(o *initOptions) *string { return &o.OwnerUser },
+		"tls-mode":        func(o *initOptions) *string { return &o.TLSMode },
+		"domain":          func(o *initOptions) *string { return &o.Domain },
+		"listen-addr":     func(o *initOptions) *string { return &o.ListenAddr },
+		"tls-cert-file":   func(o *initOptions) *string { return &o.TLSCertFile },
+		"tls-key-file":    func(o *initOptions) *string { return &o.TLSKeyFile },
+		"acme-dns-server": func(o *initOptions) *string { return &o.ACMEDNSServer },
+		"acme-email":      func(o *initOptions) *string { return &o.ACMEEmail },
+		"docker-host":     func(o *initOptions) *string { return &o.DockerHost },
+	}
+	for flagName, field := range fields {
+		for _, inject := range []string{"\nRATCHET_AUTH_MODE=dev", "\rx", "\x00x", "\x1b[0m"} {
+			t.Run(fmt.Sprintf("%s %q", flagName, inject), func(t *testing.T) {
+				dir := t.TempDir()
+				envPath := filepath.Join(dir, "conf", "ratchet.env")
+				opt := initOptions{
+					EnvFile: envPath, DataDir: dir, Domain: "ratchet.example.com", TLSMode: "files",
+					TLSCertFile: "/tls/c.pem", TLSKeyFile: "/tls/k.pem", ACMEDNSServer: "https://auth.example.com",
+					AuthMode: "fido", OwnerUser: "owner", NonInteract: true,
+				}
+				*field(&opt) += inject
+				err := executeInit(context.Background(), opt, strings.NewReader(""), &bytes.Buffer{})
+				if err == nil || !strings.Contains(err.Error(), "--"+flagName+" contains a newline or other control character") {
+					t.Fatalf("err = %v, want a refusal naming --%s", err, flagName)
+				}
+				if _, serr := os.Stat(filepath.Dir(envPath)); !os.IsNotExist(serr) {
+					t.Fatalf("refused init still wrote to disk: %v", serr)
+				}
+			})
+		}
 	}
 }
 

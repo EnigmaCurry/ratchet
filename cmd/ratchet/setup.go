@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
@@ -186,6 +187,10 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 		return fmt.Errorf("--tls-cert-file and --tls-key-file must be absolute paths (got %q and %q)", opt.TLSCertFile, opt.TLSKeyFile)
 	}
 
+	if err := checkEnvFileValues(opt); err != nil {
+		return err
+	}
+
 	if opt.EnvFile == "" {
 		opt.EnvFile = filepath.Join(opt.DataDir, "ratchet.env")
 	}
@@ -271,6 +276,29 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 	fmt.Fprintf(out, "  1. ratchet --env-file %s doctor\n", opt.EnvFile)
 	fmt.Fprintf(out, "  2. ratchet service systemd --env-file %s --data-dir %s\n", opt.EnvFile, opt.DataDir)
 	fmt.Fprintf(out, "  3. ratchet --env-file %s serve\n", opt.EnvFile)
+	return nil
+}
+
+// checkEnvFileValues refuses control characters in the options that go into the
+// env file: a newline would add a line of its own to it.
+func checkEnvFileValues(opt initOptions) error {
+	for _, f := range []struct{ flag, val string }{
+		{"data-dir", opt.DataDir},
+		{"auth-mode", opt.AuthMode},
+		{"owner-user", opt.OwnerUser},
+		{"tls-mode", opt.TLSMode},
+		{"domain", opt.Domain},
+		{"listen-addr", opt.ListenAddr},
+		{"tls-cert-file", opt.TLSCertFile},
+		{"tls-key-file", opt.TLSKeyFile},
+		{"acme-dns-server", opt.ACMEDNSServer},
+		{"acme-email", opt.ACMEEmail},
+		{"docker-host", opt.DockerHost},
+	} {
+		if strings.ContainsFunc(f.val, unicode.IsControl) {
+			return fmt.Errorf("--%s contains a newline or other control character: %q", f.flag, f.val)
+		}
+	}
 	return nil
 }
 
