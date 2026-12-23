@@ -508,6 +508,35 @@ func TestWipeIgnoresCDPATH(t *testing.T) {
 	}
 }
 
+// TestWipeRmdirFailure (#181): the data directory is emptied but cannot itself
+// be removed (its parent is read-only): that is reported, as a failure to
+// delete and not as a change.
+func TestWipeRmdirFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, script := range []string{"destroy", "clean"} {
+		t.Run(script, func(t *testing.T) {
+			parent := t.TempDir()
+			data := filepath.Join(parent, "data")
+			if err := os.Rename(instance(t, "inst-a", nil), data); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+			_, out, err := wipeRun(t, script, data, cleanRun{})
+			if err == nil || !strings.Contains(out, "could not delete all of "+data+"; see the error above") || strings.Contains(out, "changed while this ran") {
+				t.Errorf("%v\n%s", err, out)
+			}
+			if left, err := os.ReadDir(data); err != nil || len(left) != 0 {
+				t.Errorf("not emptied: %v %v", left, err)
+			}
+		})
+	}
+}
+
 // TestWipeSwapAndUndeletable (#181): when the swapped-out directory could not
 // all be deleted either, both are said, and not that the rest is at the path.
 func TestWipeSwapAndUndeletable(t *testing.T) {
