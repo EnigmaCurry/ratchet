@@ -1,8 +1,11 @@
 package bashgate
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -90,13 +93,12 @@ func starterRulesBelow(allow string) []model.BashApprovalRule {
 	return append([]model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: allow}}, StarterPresetRules()...)
 }
 
-// TestProgramInventoryIsComplete holds a listing of a real image, one name per
-// line, against the inventory. RATCHET_PROGRAM_LISTING names the file. In the
-// image: compgen -c with an empty bash, or for every folder on PATH: ls.
+// TestProgramInventoryIsComplete holds the names in testdata/image-programs.txt, or
+// in the file that RATCHET_PROGRAM_LISTING names, against the inventory.
 func TestProgramInventoryIsComplete(t *testing.T) {
 	file := os.Getenv("RATCHET_PROGRAM_LISTING")
 	if file == "" {
-		t.Skip("RATCHET_PROGRAM_LISTING names no listing")
+		file = imageListing
 	}
 	raw, err := os.ReadFile(file)
 	if err != nil {
@@ -107,7 +109,7 @@ func TestProgramInventoryIsComplete(t *testing.T) {
 	n := 0
 	for _, line := range strings.Split(string(raw), "\n") {
 		name := filepath.Base(strings.TrimSpace(line))
-		if name == "." {
+		if name == "." || strings.HasPrefix(line, "#") {
 			continue
 		}
 		n++
@@ -120,5 +122,84 @@ func TestProgramInventoryIsComplete(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Errorf("%d of %d programs are not in testdata/programs.tsv: %s", len(missing), n, strings.Join(missing, " "))
+	}
+}
+
+var imageListing = filepath.Join("testdata", "image-programs.txt")
+
+var (
+	installedPackages = regexp.MustCompile(`apt-get install((?: +[^ &;|]+)+)`)
+	installedPrograms = regexp.MustCompile(`/usr/local/s?bin/[A-Za-z0-9_.-]+|playwright@[0-9.]+`)
+	heredoc           = regexp.MustCompile(`<<-?['"]?([A-Za-z_]+)`)
+)
+
+// dockerfilePrograms is what the last stage of a Dockerfile installs: its base
+// image, the packages, and the programs it puts on PATH itself.
+func dockerfilePrograms(dockerfile string) []string {
+	var found []string
+	var instruction, end string
+	for _, line := range strings.Split(dockerfile, "\n") {
+		if end != "" {
+			if strings.TrimSpace(line) == end {
+				end = ""
+			}
+			continue
+		}
+		if line = strings.TrimSpace(line); line == "" || line[0] == '#' {
+			continue
+		}
+		text, more := strings.CutSuffix(line, "\\")
+		if instruction += " " + strings.TrimSpace(text); more {
+			continue
+		}
+		if m := heredoc.FindStringSubmatch(instruction); m != nil {
+			end = m[1]
+		}
+		instruction = strings.TrimSpace(instruction)
+		if strings.HasPrefix(instruction, "FROM ") {
+			found = []string{instruction}
+		}
+		for _, m := range installedPackages.FindAllStringSubmatch(instruction, -1) {
+			for _, name := range strings.Fields(m[1]) {
+				if name[0] != '-' {
+					found = append(found, name)
+				}
+			}
+		}
+		found = append(found, installedPrograms.FindAllString(instruction, -1)...)
+		instruction = ""
+	}
+	slices.Sort(found)
+	return slices.Compact(found)
+}
+
+// TestImageListingIsForThisDockerfile fails when the Dockerfile installs something
+// else than when the listing was made.
+func TestImageListingIsForThisDockerfile(t *testing.T) {
+	dockerfile, err := os.ReadFile(filepath.Join("..", "..", "deploy", "sandbox", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listing, err := os.ReadFile(imageListing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	programs := dockerfilePrograms(string(dockerfile))
+	for _, want := range []string{"FROM debian:trixie-slim", "gawk", "docker-compose-plugin", "gh", "/usr/local/bin/doctl", "/usr/local/bin/ratchet-mcp"} {
+		if !slices.Contains(programs, want) {
+			t.Errorf("%q is not found in the Dockerfile: %q", want, programs)
+		}
+	}
+	hash := func(programs []string) string {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(programs, "\n"))))
+	}
+	if want := hash(programs); !strings.Contains(string(listing), "\n# dockerfile-programs: "+want+"\n") {
+		t.Errorf("the Dockerfile installs other programs than when %s was made: review the new names, put them into the listing and into programs.tsv, and write down this hash: %s", imageListing, want)
+	}
+	for _, change := range [][2]string{{"        gawk \\\n", "        gawk \\\n        mc \\\n"}, {"        ripgrep \\\n", ""}, {"--no-install-recommends gh ", "--no-install-recommends gh hub "}} {
+		changed := strings.Replace(string(dockerfile), change[0], change[1], 1)
+		if changed == string(dockerfile) || hash(dockerfilePrograms(changed)) == hash(programs) {
+			t.Errorf("putting %q in the place of %q is not noticed", change[1], change[0])
+		}
 	}
 }
