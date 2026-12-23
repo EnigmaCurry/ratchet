@@ -20,6 +20,9 @@ const importedBoot, importedServices = "echo from the archive", "[[service]]\nna
 // ImportWorkspace7z ends as the real one does: the archive's start-up files are
 // in the workspace of the running container, and bootstrap.sh runs if it may.
 func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
+	if f.importErr != nil {
+		return f.importErr
+	}
 	if err := f.fakeSandbox.ImportWorkspace7z(ctx, pod, src, apply); err != nil {
 		return err
 	}
@@ -40,6 +43,9 @@ func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, 
 	}
 	b := model.BootFile{Kind: model.BootFileBootstrap, Content: boot, Runs: boot != nil}
 	f.set("c1", nil, b, model.BootFile{Kind: model.BootFileServices, Content: services, Runs: services != nil})
+	if f.lateErr != nil {
+		return f.lateErr
+	}
 	if f.cutOff {
 		return errors.New("the connection was lost")
 	}

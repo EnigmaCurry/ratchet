@@ -59,7 +59,7 @@ func (e *Engine) toolMonitor(tc *toolCtx, args map[string]any) (string, error) {
 		return promptJSON, nil
 	}
 
-	info, err := ms.StartMonitor(tc.ctx, model.MonitorRequest{
+	info, err := e.startMonitor(tc.ctx, ms, model.MonitorRequest{
 		Pod:            tc.pod,
 		BotID:          tc.bot.ID,
 		BotEnv:         tc.bot.Env,

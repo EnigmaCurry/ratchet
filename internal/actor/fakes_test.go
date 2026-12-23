@@ -32,9 +32,11 @@ type fakeStore struct {
 	speechEvents map[string][]model.SpeechEvent // botID -> speech events
 	speechID     int64
 
-	mailbox   map[string][]*model.MailboxEvent // botID -> events
-	mailboxID int64
-	byMBID    map[string]*model.MailboxEvent
+	mailbox      map[string][]*model.MailboxEvent // botID -> events
+	onClaim      func()                           // when set, runs after ClaimNextMailbox claimed an event
+	onCreateTask func()                           // when set, runs before CreateTask stores the task
+	mailboxID    int64
+	byMBID       map[string]*model.MailboxEvent
 
 	checkpoints map[string]model.Checkpoint
 	cpID        int64
@@ -515,6 +517,11 @@ func (s *fakeStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.
 		if ev.Status == model.MailboxPending {
 			ev.Status = model.MailboxProcessing
 			copy := *ev
+			if onClaim := s.onClaim; onClaim != nil {
+				s.mu.Unlock()
+				onClaim()
+				s.mu.Lock()
+			}
 			return &copy, nil
 		}
 	}
@@ -793,6 +800,11 @@ func (s *fakeStore) nextTaskSeq(parentBotID string) int {
 func (s *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if onCreate := s.onCreateTask; onCreate != nil {
+		s.mu.Unlock()
+		onCreate()
+		s.mu.Lock()
+	}
 	if parent, ok := s.bots[task.ParentBotID]; ok {
 		task.PodID = parent.PodID
 	}
@@ -1896,7 +1908,9 @@ type fakeSandbox struct {
 	monitorSeq   int
 	monitorCB    func(model.MonitorNotice)
 	abortedCalls []abortedMonitorsCall
+	onStart      func() // when set, runs at the start of StartMonitor
 	onAbort      func() // when set, runs at the end of AbortPodMonitors
+	onBeginTurn  func() // when set, runs at the end of BeginTurn
 }
 
 // abortedMonitorsCall records an AbortPodMonitors invocation.
@@ -2187,6 +2201,11 @@ func (f *fakeSandbox) BeginTurn(podID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.beginCalls[podID]++
+	if onBegin := f.onBeginTurn; onBegin != nil {
+		f.mu.Unlock()
+		onBegin()
+		f.mu.Lock()
+	}
 }
 func (f *fakeSandbox) EndTurn(podID string) {
 	f.mu.Lock()
@@ -2204,6 +2223,11 @@ func (f *fakeSandbox) StartReaper(ctx context.Context)                {}
 // monitor support (actorMonitorSandbox + podMonitorAborter).
 func (f *fakeSandbox) StartMonitor(_ context.Context, req model.MonitorRequest) (model.MonitorInfo, error) {
 	f.mu.Lock()
+	if onStart := f.onStart; onStart != nil {
+		f.mu.Unlock()
+		onStart()
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	if f.monitors == nil {
 		f.monitors = map[string]model.MonitorInfo{}
@@ -2517,6 +2541,7 @@ type fakeCompactor struct {
 	mu              sync.Mutex
 	shouldCompact   bool
 	compactCalls    int
+	onCompact       func(ctx context.Context) // when set, runs at the start of Compact
 	compactNowCalls int
 	compactNowNil   bool
 	compactNowErr   error
@@ -2583,7 +2608,11 @@ func (f *fakeCompactor) CompactionCheck(bot model.Bot, cp *model.Checkpoint, rec
 func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, overhead model.PromptOverhead) (*model.Checkpoint, error) {
 	f.mu.Lock()
 	f.compactCalls++
+	onCompact := f.onCompact
 	f.mu.Unlock()
+	if onCompact != nil {
+		onCompact(ctx)
+	}
 	return &model.Checkpoint{ID: "cp-1", BotID: bot.ID, CoveredThroughSeq: 0, SummaryMarkdown: "compact summary", TokenEstimate: 10, CreatedAt: time.Now()}, nil
 }
 func (f *fakeCompactor) CompactNow(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {

@@ -406,6 +406,9 @@ func (m *SandboxManager) RunApprovedBoot(ctx context.Context, pod model.Pod, cid
 	} else {
 		err = m.runApprovedBootstrap(ctx, pod, cid, f)
 	}
+	if err != nil && m.getPodState(podKey(pod)).checkNotDeleted() != nil {
+		return model.ErrPodDeleted // whatever went wrong, there is no next start
+	}
 	if errors.Is(err, errBootContainerGone) {
 		return err
 	}

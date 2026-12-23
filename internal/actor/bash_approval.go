@@ -683,7 +683,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			continue
 		}
 		freshBot, berr := e.deps.Store.GetBot(ctx, bot.ID)
-		if berr != nil || freshBot.Archived || (freshBot.IsTask() && freshBot.TaskStatus == model.TaskStatusClosed) {
+		if berr != nil || e.isHeld(bot.ID) || freshBot.Archived || (freshBot.IsTask() && freshBot.TaskStatus == model.TaskStatusClosed) {
 			continue
 		}
 
@@ -786,7 +786,7 @@ func (e *Engine) executeApprovedMonitor(turnCtx context.Context, pod model.Pod, 
 	if timeoutSecs <= 0 {
 		timeoutSecs = 600
 	}
-	info, err := ms.StartMonitor(turnCtx, model.MonitorRequest{
+	info, err := e.startMonitor(turnCtx, ms, model.MonitorRequest{
 		Pod:            pod,
 		BotID:          bot.ID,
 		BotEnv:         bot.Env,

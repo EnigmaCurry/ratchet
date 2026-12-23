@@ -44,6 +44,8 @@ type bootFakeSandbox struct {
 	cutOff     bool
 	noPackages error // the import could not install the packages
 	listed     bool  // ListWorkspaceDir was called
+	importErr  error // when set, the import fails with it at once
+	lateErr    error // when set, it does so after the extraction
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {
