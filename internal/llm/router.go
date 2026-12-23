@@ -523,23 +523,23 @@ func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc i
 // Resolution order (no env fallback):
 //  1. Shared task overlay (model.ResolveEffectiveBot):
 //     - If the task has a task-specific model (task.llm_model_id or
-//       parent.task_llm_model_id):
-//       * For "chat": resolves that model with SupportsTools required. If it
-//         is deleted/revoked, disabled, endpoint-disabled, or lacks tools,
-//         falls back directly to the parent bot's model (never a third model)
-//         with target.TaskFallback set. Budget exhaustion
-//         (model.ErrGrantBudgetExceeded) is NOT a fallback trigger and fails
-//         closed immediately.
-//       * For "vision": uses the task's model if it is available and supports
-//         vision; otherwise resolves the parent bot's vision model (never
-//         bypassing budget exhaustion).
+//     parent.task_llm_model_id):
+//     * For "chat": resolves that model with SupportsTools required. If it
+//     is deleted/revoked, disabled, endpoint-disabled, or lacks tools,
+//     falls back directly to the parent bot's model (never a third model)
+//     with target.TaskFallback set. Budget exhaustion
+//     (model.ErrGrantBudgetExceeded) is NOT a fallback trigger and fails
+//     closed immediately.
+//     * For "vision": uses the task's model if it is available and supports
+//     vision; otherwise resolves the parent bot's vision model (never
+//     bypassing budget exhaustion).
 //  2. Non-task bots (and tasks inheriting parent's model):
 //     - Explicit bot model selection (vision_llm_model_id for "vision", else
-//       llm_model_id). FAILS CLOSED with *model.BotModelUnavailableError.
+//     llm_model_id). FAILS CLOSED with *model.BotModelUnavailableError.
 //     - For "vision" with empty vision_llm_model_id: owning user's Account
-//       Default Vision Model, else bot's chat model.
+//     Default Vision Model, else bot's chat model.
 //     - Owning user's Account Default model (user_settings.default_llm_model_id),
-//       failing closed if missing/disabled/inaccessible.
+//     failing closed if missing/disabled/inaccessible.
 func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
 	if purpose != "vision" {
 		purpose = "chat"

@@ -159,12 +159,12 @@ type roomStateEvent struct {
 //
 // Return values:
 //   - (true, nil):  asUser created the room, is still joined, and all invariants
-//                   hold — safe to adopt.
+//     hold — safe to adopt.
 //   - (false, nil): asUser created the room (unfederated, matching type) and
-//                   has already left it — safe to clear the stale alias and
-//                   create a fresh room.
+//     has already left it — safe to clear the stale alias and
+//     create a fresh room.
 //   - (_, err):     refuse to adopt and refuse to delete the alias (e.g. room
-//                   not created by asUser, inaccessible/403, or unsafe state).
+//     not created by asUser, inaccessible/403, or unsafe state).
 func (c *Client) verifyAdoptedRoom(ctx context.Context, roomID, asUser string, o createRoomOptions) (bool, error) {
 	var state []roomStateEvent
 	err := c.do(ctx, http.MethodGet, roomPath(roomID, "/state"), asUser, nil, nil, &state)

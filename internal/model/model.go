@@ -124,19 +124,19 @@ func PodRoleAtLeast(have, need PodRole) bool {
 // key across pod_members, vault_config, webauthn_credentials, sessions, etc.)
 // so Username, DisplayName, and Email can be freely customized by the user.
 type User struct {
-	ID               string    `json:"id"`
-	Username         string    `json:"username"`
-	DisplayName      string    `json:"display_name"`
-	Email            string    `json:"email,omitempty"`
-	Role             string    `json:"role"` // "admin" | "user"
+	ID                       string    `json:"id"`
+	Username                 string    `json:"username"`
+	DisplayName              string    `json:"display_name"`
+	Email                    string    `json:"email,omitempty"`
+	Role                     string    `json:"role"` // "admin" | "user"
 	Disabled                 bool      `json:"disabled"`
 	AllowPrivateLLMEndpoints bool      `json:"allow_private_llm_endpoints"`
 	MaxPods                  int       `json:"max_pods"`            // 0 = unlimited / default
-	MaxRunningPods   int       `json:"max_running_pods"`    // 0 = unlimited / default
-	MaxTotalCPUs     float64   `json:"max_total_cpus"`      // 0 = unlimited / default
-	MaxTotalMemoryMB int64     `json:"max_total_memory_mb"` // 0 = unlimited / default
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	MaxRunningPods           int       `json:"max_running_pods"`    // 0 = unlimited / default
+	MaxTotalCPUs             float64   `json:"max_total_cpus"`      // 0 = unlimited / default
+	MaxTotalMemoryMB         int64     `json:"max_total_memory_mb"` // 0 = unlimited / default
+	CreatedAt                time.Time `json:"created_at"`
+	UpdatedAt                time.Time `json:"updated_at"`
 }
 
 // IsAdmin reports whether the user holds the admin role and is active.
@@ -290,26 +290,26 @@ func RandomRatchetTheme() string {
 
 // Event types for messages and mailbox_events.
 const (
-	EventUserMessage       = "user_message"
-	EventBotMessage        = "bot_message"
-	EventWebhook           = "webhook_event"
-	EventProcessExit       = "process_event"
-	EventTimer             = "timer_event"
-	EventMonitor           = "monitor_event"
-	EventAssistant         = "assistant_reply"
-	EventToolResult        = "tool_result"
-	EventInterviewPrompt   = "interview_prompt"
-	EventInterviewResponse = "interview_response"
+	EventUserMessage          = "user_message"
+	EventBotMessage           = "bot_message"
+	EventWebhook              = "webhook_event"
+	EventProcessExit          = "process_event"
+	EventTimer                = "timer_event"
+	EventMonitor              = "monitor_event"
+	EventAssistant            = "assistant_reply"
+	EventToolResult           = "tool_result"
+	EventInterviewPrompt      = "interview_prompt"
+	EventInterviewResponse    = "interview_response"
 	EventSecretPrompt         = "secret_prompt"
 	EventSecretResponse       = "secret_response"
 	EventBashApprovalPrompt   = "bash_approval_prompt"
 	EventBashApprovalDecision = "bash_approval_decision"
 	EventBashApprovalResponse = "bash_approval_response"
 	EventUserAlert            = "user_alert"
-	EventAlertDismissed    = "alert_dismissed"
-	EventSystemNotice      = "system_notice"
-	EventErrorNotice       = "error_notice"
-	EventTaskEvent         = "task_event"
+	EventAlertDismissed       = "alert_dismissed"
+	EventSystemNotice         = "system_notice"
+	EventErrorNotice          = "error_notice"
+	EventTaskEvent            = "task_event"
 )
 
 // Task event actions carried in a task_event payload.
@@ -375,39 +375,39 @@ const (
 
 // Pod represents an isolated workspace, container, network, and bot namespace.
 type Pod struct {
-	ID                      string            `json:"id"`
-	OwnerUserID             string            `json:"owner_user_id,omitempty"`
-	Slug                    string            `json:"slug"`
-	DisplayName             string            `json:"display_name"`
-	CreatedBy               string            `json:"created_by"`
-	SandboxImage            string            `json:"sandbox_image"`                  // "" = the server default (RATCHET_SANDBOX_IMAGE)
-	SandboxImageSetBy       string            `json:"-"`                              // admin user id that set or approved a custom SandboxImage; "" = not approved
-	SandboxImageStatus      string            `json:"sandbox_image_status,omitempty"` // runtime derived: SandboxImageStatus* for the API/UI
-	ExtraPackages           []string               `json:"extra_packages,omitempty"`
-	EgressPolicy            *PodEgressPolicy       `json:"egress_policy,omitempty"`
-	BashApprovalPolicy      *PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
+	ID                 string                 `json:"id"`
+	OwnerUserID        string                 `json:"owner_user_id,omitempty"`
+	Slug               string                 `json:"slug"`
+	DisplayName        string                 `json:"display_name"`
+	CreatedBy          string                 `json:"created_by"`
+	SandboxImage       string                 `json:"sandbox_image"`                  // "" = the server default (RATCHET_SANDBOX_IMAGE)
+	SandboxImageSetBy  string                 `json:"-"`                              // admin user id that set or approved a custom SandboxImage; "" = not approved
+	SandboxImageStatus string                 `json:"sandbox_image_status,omitempty"` // runtime derived: SandboxImageStatus* for the API/UI
+	ExtraPackages      []string               `json:"extra_packages,omitempty"`
+	EgressPolicy       *PodEgressPolicy       `json:"egress_policy,omitempty"`
+	BashApprovalPolicy *PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
 	// BashApprovalPolicyUnread means that BashApprovalPolicy says nothing about
 	// the stored policy: a locked encrypted Pod hides it. UpdatePod then leaves
 	// the stored policy as it is.
-	BashApprovalPolicyUnread bool `json:"-"`
-	Env                     map[string]string      `json:"env"`
-	DisabledSkills          []string          `json:"disabled_skills"`
-	Privileged              bool              `json:"privileged"`
-	PrivilegedActive        bool              `json:"privileged_active"`
-	PrivilegedRestartNeeded bool              `json:"privileged_restart_required"`
-	AllowPrivilegedMessages bool              `json:"allow_privileged_messages"`
-	AllowedPrivilegedPods   []string          `json:"allowed_privileged_pods"`
-	IdleReapSeconds         int               `json:"idle_reap_seconds"`
-	CPULimit                float64           `json:"cpu_limit"`         // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
-	MemoryLimitMB           int64             `json:"memory_limit_mb"`   // max RAM in MiB (e.g. 4096); 0 = unlimited
-	Encrypted               bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
-	EncryptedDEK            string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
-	SSHEnabled              bool              `json:"ssh_enabled"`       // opt-in native SSH access via OpenSSH ProxyCommand
-	SpeechEnabled           bool              `json:"speech_enabled"`    // opt-in: programs in the Pod may use the server's text-to-speech
-	AutoLockSeconds         int               `json:"auto_lock_seconds"` // FIDO auth auto-lockout duration in seconds (default 12 hours)
-	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
-	SortOrder               int               `json:"sort_order"`
-	CreatedAt               time.Time         `json:"created_at"`
+	BashApprovalPolicyUnread bool              `json:"-"`
+	Env                      map[string]string `json:"env"`
+	DisabledSkills           []string          `json:"disabled_skills"`
+	Privileged               bool              `json:"privileged"`
+	PrivilegedActive         bool              `json:"privileged_active"`
+	PrivilegedRestartNeeded  bool              `json:"privileged_restart_required"`
+	AllowPrivilegedMessages  bool              `json:"allow_privileged_messages"`
+	AllowedPrivilegedPods    []string          `json:"allowed_privileged_pods"`
+	IdleReapSeconds          int               `json:"idle_reap_seconds"`
+	CPULimit                 float64           `json:"cpu_limit"`         // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
+	MemoryLimitMB            int64             `json:"memory_limit_mb"`   // max RAM in MiB (e.g. 4096); 0 = unlimited
+	Encrypted                bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
+	EncryptedDEK             string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
+	SSHEnabled               bool              `json:"ssh_enabled"`       // opt-in native SSH access via OpenSSH ProxyCommand
+	SpeechEnabled            bool              `json:"speech_enabled"`    // opt-in: programs in the Pod may use the server's text-to-speech
+	AutoLockSeconds          int               `json:"auto_lock_seconds"` // FIDO auth auto-lockout duration in seconds (default 12 hours)
+	Locked                   bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
+	SortOrder                int               `json:"sort_order"`
+	CreatedAt                time.Time         `json:"created_at"`
 }
 
 // Sandbox image trust states reported as Pod.SandboxImageStatus.
@@ -451,40 +451,40 @@ func (p Pod) SandboxImageStatusFor(operatorImage string) string {
 
 // Bot represents an event-driven agent inside a Pod with one lifelong thread.
 type Bot struct {
-	ID                  string            `json:"id"`
-	PodID               string            `json:"pod_id"`
-	Name                string            `json:"name"`
-	DisplayName         string            `json:"display_name"`
-	Description         string            `json:"description"`
-	SystemPrompt        string            `json:"system_prompt"`
-	Model               string            `json:"model"`
-	VisionModel         string            `json:"vision_model,omitempty"`
+	ID                     string            `json:"id"`
+	PodID                  string            `json:"pod_id"`
+	Name                   string            `json:"name"`
+	DisplayName            string            `json:"display_name"`
+	Description            string            `json:"description"`
+	SystemPrompt           string            `json:"system_prompt"`
+	Model                  string            `json:"model"`
+	VisionModel            string            `json:"vision_model,omitempty"`
 	LLMModelID             string            `json:"llm_model_id"`
 	VisionLLMModelID       string            `json:"vision_llm_model_id"`
 	TaskLLMModelID         string            `json:"task_llm_model_id"`
 	TaskShareParentContext bool              `json:"task_share_parent_context"`
-	ReasoningEffort     string            `json:"reasoning_effort"`
-	Temperature         float64           `json:"temperature"`
-	TTSEnabled          bool              `json:"tts_enabled"`
-	TTSVoice            string            `json:"tts_voice"`
-	TTSStyle            string            `json:"tts_style"`        // voice style ID ("" = default); see internal/voicestyle
-	TTSStylePrompt      string            `json:"tts_style_prompt"` // custom spoken-style prompt (used when TTSStyle is "prompt")
-	AvatarHead          string            `json:"avatar_head"`
-	AvatarConfig        string            `json:"avatar_config,omitempty"`
-	LatestReplySeq      int64             `json:"latest_reply_seq,omitempty"`
-	ContextWindow       int               `json:"context_window"`
-	DefaultCwd          string            `json:"default_cwd"`
-	Env                 map[string]string `json:"env"`
-	DisabledSkills      []string          `json:"disabled_skills"`
-	ActiveCheckpointID  string            `json:"active_checkpoint_id,omitempty"`
-	State               string            `json:"state"`
-	CurrentActivity     string            `json:"current_activity,omitempty"`
-	StateSeq            uint64            `json:"state_seq,omitempty"`
-	SortOrder           int               `json:"sort_order"`
-	Archived            bool              `json:"archived"`
-	DisableAutoTasks    bool              `json:"disable_auto_tasks"`
-	ActiveScheduleCount int               `json:"active_schedule_count"`
-	CreatedAt           time.Time         `json:"created_at"`
+	ReasoningEffort        string            `json:"reasoning_effort"`
+	Temperature            float64           `json:"temperature"`
+	TTSEnabled             bool              `json:"tts_enabled"`
+	TTSVoice               string            `json:"tts_voice"`
+	TTSStyle               string            `json:"tts_style"`        // voice style ID ("" = default); see internal/voicestyle
+	TTSStylePrompt         string            `json:"tts_style_prompt"` // custom spoken-style prompt (used when TTSStyle is "prompt")
+	AvatarHead             string            `json:"avatar_head"`
+	AvatarConfig           string            `json:"avatar_config,omitempty"`
+	LatestReplySeq         int64             `json:"latest_reply_seq,omitempty"`
+	ContextWindow          int               `json:"context_window"`
+	DefaultCwd             string            `json:"default_cwd"`
+	Env                    map[string]string `json:"env"`
+	DisabledSkills         []string          `json:"disabled_skills"`
+	ActiveCheckpointID     string            `json:"active_checkpoint_id,omitempty"`
+	State                  string            `json:"state"`
+	CurrentActivity        string            `json:"current_activity,omitempty"`
+	StateSeq               uint64            `json:"state_seq,omitempty"`
+	SortOrder              int               `json:"sort_order"`
+	Archived               bool              `json:"archived"`
+	DisableAutoTasks       bool              `json:"disable_auto_tasks"`
+	ActiveScheduleCount    int               `json:"active_schedule_count"`
+	CreatedAt              time.Time         `json:"created_at"`
 
 	// Tasks is the nested child-task roster attached to a real Bot by the Pod
 	// and Bot listing endpoints (GET /api/pods, /api/pods/{id}, /api/pods/{id}/bots).
@@ -496,28 +496,28 @@ type Bot struct {
 	// "<parent>--t<N>" slug; the four textual fields are encrypted at rest for
 	// encrypted Pods. TaskContextSnapshot is frozen context and must never be
 	// exposed in API JSON, hence json:"-".
-	Kind                  string     `json:"kind"`
-	ParentBotID           string     `json:"parent_bot_id,omitempty"`
-	TaskTitle             string     `json:"task_title,omitempty"`
-	TaskTitleManual       bool       `json:"task_title_manual,omitempty"`
-	TaskDescription       string     `json:"task_description,omitempty"`
-	TaskDescriptionManual bool       `json:"task_description_manual,omitempty"` // pinned description: first-prompt inference never overwrites it
-	TaskStatus            string     `json:"task_status,omitempty"`
-	TaskSeq               int        `json:"task_seq,omitempty"`
-	TaskClosedAt          *time.Time `json:"task_closed_at,omitempty"`
-	TaskResult            string     `json:"task_result,omitempty"`
-	TaskContextSnapshot   string     `json:"-"`
-	TaskOrigin            string     `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
-	TaskMode              string     `json:"task_mode,omitempty"`               // "one_off" | "open_ended"
-	TaskReportedToParent  bool       `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
-	TaskRequesterBotID    string     `json:"task_requester_bot_id,omitempty"`   // peer bot that triggered this task (empty when user-requested)
-	TaskRequesterPodID    string     `json:"task_requester_pod_id,omitempty"`   // pod of the peer bot that triggered this task
-	TaskRequesterChainID  string     `json:"task_requester_chain_id,omitempty"` // original chain_id of the peer request (preserved for replyAllowed/task_chains)
-	TaskRequesterHop       int              `json:"task_requester_hop,omitempty"`     // hop count of the peer request that triggered this task
-	TaskRequesterTaskID    string           `json:"task_requester_task_id,omitempty"` // optional task id if the peer request originated from a task
-	TaskFallbackNoticedKey string           `json:"-"`                                // dedup key ("<model_id>:<cause>") for task model fallback notice
-	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`   // sticky: task has already received parent context (snapshot or history/sibling tools)
-	TaskOverlay            *TaskOverlayInfo `json:"-"`                                // in-memory provenance from OverlayTaskFromParent
+	Kind                   string           `json:"kind"`
+	ParentBotID            string           `json:"parent_bot_id,omitempty"`
+	TaskTitle              string           `json:"task_title,omitempty"`
+	TaskTitleManual        bool             `json:"task_title_manual,omitempty"`
+	TaskDescription        string           `json:"task_description,omitempty"`
+	TaskDescriptionManual  bool             `json:"task_description_manual,omitempty"` // pinned description: first-prompt inference never overwrites it
+	TaskStatus             string           `json:"task_status,omitempty"`
+	TaskSeq                int              `json:"task_seq,omitempty"`
+	TaskClosedAt           *time.Time       `json:"task_closed_at,omitempty"`
+	TaskResult             string           `json:"task_result,omitempty"`
+	TaskContextSnapshot    string           `json:"-"`
+	TaskOrigin             string           `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
+	TaskMode               string           `json:"task_mode,omitempty"`               // "one_off" | "open_ended"
+	TaskReportedToParent   bool             `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
+	TaskRequesterBotID     string           `json:"task_requester_bot_id,omitempty"`   // peer bot that triggered this task (empty when user-requested)
+	TaskRequesterPodID     string           `json:"task_requester_pod_id,omitempty"`   // pod of the peer bot that triggered this task
+	TaskRequesterChainID   string           `json:"task_requester_chain_id,omitempty"` // original chain_id of the peer request (preserved for replyAllowed/task_chains)
+	TaskRequesterHop       int              `json:"task_requester_hop,omitempty"`      // hop count of the peer request that triggered this task
+	TaskRequesterTaskID    string           `json:"task_requester_task_id,omitempty"`  // optional task id if the peer request originated from a task
+	TaskFallbackNoticedKey string           `json:"-"`                                 // dedup key ("<model_id>:<cause>") for task model fallback notice
+	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`    // sticky: task has already received parent context (snapshot or history/sibling tools)
+	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.
@@ -603,12 +603,12 @@ type TTSPronunciationRule struct {
 // image-generation configuration and Android push-notification preferences.
 // ImageAPIKey is never serialized to JSON.
 type UserSettings struct {
-	User                  string    `json:"user"`
-	ImageBaseURL          string    `json:"image_base_url"`
-	ImageAPIKey           string    `json:"-"` // never serialized to JSON directly
-	ImageModel            string    `json:"image_model"`
-	TTSPronunciationsJSON string    `json:"tts_pronunciations_json,omitempty"`
-	PushPrefsJSON         string    `json:"push_prefs_json,omitempty"`
+	User                    string    `json:"user"`
+	ImageBaseURL            string    `json:"image_base_url"`
+	ImageAPIKey             string    `json:"-"` // never serialized to JSON directly
+	ImageModel              string    `json:"image_model"`
+	TTSPronunciationsJSON   string    `json:"tts_pronunciations_json,omitempty"`
+	PushPrefsJSON           string    `json:"push_prefs_json,omitempty"`
 	DefaultLLMModelID       string    `json:"default_llm_model_id,omitempty"`
 	DefaultVisionLLMModelID string    `json:"default_vision_llm_model_id,omitempty"`
 	UpdatedAt               time.Time `json:"updated_at"`
@@ -838,19 +838,19 @@ type TaskChain struct {
 // clean top-level field so downstream consumers (pod archive remapping, task
 // cards in the UI) can find it without decoding nested structures.
 type TaskEventPayload struct {
-	TaskID          string   `json:"task_id"`
-	TaskTitle       string   `json:"task_title,omitempty"`
-	TaskMode        string   `json:"task_mode,omitempty"`
-	Action          string   `json:"action"` // started | completed | closed | reopened | titled
-	Summary         string   `json:"summary,omitempty"`
-	Output          string   `json:"output,omitempty"`
-	Facts           string   `json:"facts,omitempty"`
+	TaskID               string   `json:"task_id"`
+	TaskTitle            string   `json:"task_title,omitempty"`
+	TaskMode             string   `json:"task_mode,omitempty"`
+	Action               string   `json:"action"` // started | completed | closed | reopened | titled
+	Summary              string   `json:"summary,omitempty"`
+	Output               string   `json:"output,omitempty"`
+	Facts                string   `json:"facts,omitempty"`
 	RequesterBotID       string   `json:"requester_bot_id,omitempty"`
 	RequesterName        string   `json:"requester_name,omitempty"`
 	RequesterTaskID      string   `json:"requester_task_id,omitempty"`
 	RequesterUnreachable bool     `json:"requester_unreachable,omitempty"`
-	CancelledTimers []string `json:"cancelled_timers,omitempty"`
-	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
+	CancelledTimers      []string `json:"cancelled_timers,omitempty"`
+	HandedOverProcs      []string `json:"handed_over_procs,omitempty"`
 }
 
 // TaskCloseOptions configures an explicit user Close of a task. NotifyParent
@@ -1038,24 +1038,24 @@ type AuthSession struct {
 // recovery FIDO2 passkey for an existing user ("enroll"). TokenHash is the
 // SHA-256 hex of the raw token and is never serialized.
 type AuthBootstrapToken struct {
-	ID                      string     `json:"id"`
-	TokenHash               string     `json:"-"`
-	User                    string     `json:"user"`    // suggested username for bootstrap/invite, or target user ID for enroll
-	Purpose                 string     `json:"purpose"` // "bootstrap" | "invite" | "enroll"
-	Role                    string     `json:"role"`    // "admin" | "user" (for bootstrap/invite)
-	InvitedBy               string     `json:"invited_by,omitempty"`
-	GrantedLLMModelID       string     `json:"granted_llm_model_id,omitempty"`
-	GrantedVisionLLMModelID string     `json:"granted_vision_llm_model_id,omitempty"`
+	ID                      string `json:"id"`
+	TokenHash               string `json:"-"`
+	User                    string `json:"user"`    // suggested username for bootstrap/invite, or target user ID for enroll
+	Purpose                 string `json:"purpose"` // "bootstrap" | "invite" | "enroll"
+	Role                    string `json:"role"`    // "admin" | "user" (for bootstrap/invite)
+	InvitedBy               string `json:"invited_by,omitempty"`
+	GrantedLLMModelID       string `json:"granted_llm_model_id,omitempty"`
+	GrantedVisionLLMModelID string `json:"granted_vision_llm_model_id,omitempty"`
 	// Transient display names populated for GET /api/admin/invites (never stored).
 	GrantedLLMModelName       string     `json:"granted_llm_model_name,omitempty"`
 	GrantedVisionLLMModelName string     `json:"granted_vision_llm_model_name,omitempty"`
 	MaxPods                   int        `json:"max_pods,omitempty"`
-	MaxRunningPods   int        `json:"max_running_pods,omitempty"`
-	MaxTotalCPUs     float64    `json:"max_total_cpus,omitempty"`
-	MaxTotalMemoryMB int64      `json:"max_total_memory_mb,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	ExpiresAt        time.Time  `json:"expires_at"`
-	ConsumedAt       *time.Time `json:"consumed_at,omitempty"`
+	MaxRunningPods            int        `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs              float64    `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB          int64      `json:"max_total_memory_mb,omitempty"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	ExpiresAt                 time.Time  `json:"expires_at"`
+	ConsumedAt                *time.Time `json:"consumed_at,omitempty"`
 }
 
 // VaultConfig stores a user's zero-knowledge Vault P-256 ECDH public key (used

@@ -179,7 +179,10 @@ ls -l /workspace /workspace/bots/b`))
 	}
 
 	t.Run("huge", func(t *testing.T) {
-		err := bounded(t, "ReadFile", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadFile(opCtx, pod, "/workspace/big.txt", 0, 0); return err })
+		err := bounded(t, "ReadFile", singleOpLimit, func(opCtx context.Context) error {
+			_, err := m.ReadFile(opCtx, pod, "/workspace/big.txt", 0, 0)
+			return err
+		})
 		var tl *userFileTooLargeError
 		if !errors.As(err, &tl) || !strings.Contains(err.Error(), "too large") {
 			t.Errorf("ReadFile of 12 MiB: %v, want too large", err)
@@ -188,7 +191,10 @@ ls -l /workspace /workspace/bots/b`))
 		if !errors.As(err, &tl) {
 			t.Errorf("EditFile of 40 GiB: %v, want too large", err)
 		}
-		err = bounded(t, "ReadFileBytes", singleOpLimit, func(opCtx context.Context) error { _, err := m.ReadFileBytes(opCtx, pod, "/workspace/sparse", 1<<20); return err })
+		err = bounded(t, "ReadFileBytes", singleOpLimit, func(opCtx context.Context) error {
+			_, err := m.ReadFileBytes(opCtx, pod, "/workspace/sparse", 1<<20)
+			return err
+		})
 		if err == nil || !strings.Contains(err.Error(), "exceeds") {
 			t.Errorf("ReadFileBytes of 40 GiB: %v", err)
 		}

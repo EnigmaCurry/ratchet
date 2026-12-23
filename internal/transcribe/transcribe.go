@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
 
 // defaultModel is the Cohere Transcribe 2.0 checkpoint used when no model is
@@ -257,7 +258,7 @@ func sshSTTDialer(target, remotePort string) func(ctx context.Context, network, 
 			_ = stdin.Close()
 			return nil, err
 		}
-		var stderrBuf bytes.Buffer
+		var stderrBuf syncbuf.Buffer // read by sshConn.Read while the child may still write
 		cmd.Stderr = &stderrBuf
 		if err := cmd.Start(); err != nil {
 			_ = stdin.Close()
@@ -278,7 +279,7 @@ type sshConn struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
-	stderr    *bytes.Buffer
+	stderr    *syncbuf.Buffer
 	closeOnce sync.Once
 }
 
