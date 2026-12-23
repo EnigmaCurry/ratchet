@@ -471,7 +471,7 @@ func (im *podArchiveImport) afterExtract(ctx context.Context, pod model.Pod) (wa
 		if p != nil {
 			mode = p.EffectiveMode()
 		}
-		warnings = []string{fmt.Sprintf("This backup was made in approval mode %q, but the Pod had a mode of its own, which stays. %s", mode, all)}
+		warnings = []string{fmt.Sprintf("This backup was made in approval mode %q, but the Pod already had another one when this import began, and keeps it. %s", mode, all)}
 	}
 	sb, ok := im.s.deps.Sandbox.(bootSandbox)
 	if !ok {

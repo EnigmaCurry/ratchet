@@ -112,7 +112,7 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 	}{
 		{"all", "", policy("all"), files, "all", true, ""},
 		{"all, over a stored all", "all", policy("all"), files, "all", true, ""},
-		{"off, over a stored all", "all", policy("off"), files, "all", true, `made in approval mode "off", but the Pod had a mode of its own`},
+		{"off, over a stored all", "all", policy("off"), files, "all", true, `made in approval mode "off", but the Pod already had another one when this import began, and keeps it. The Pod is in approval mode "all"`},
 		{"never set, over a stored all", "all", `{"pod":{}}`, files, "all", true, `made in approval mode "off"`},
 		{"all, over a stored off", "off", policy("all"), files, "off", false, ""},
 		{"all, over stored rules", "rules", policy("all"), files, "rules", false, ""},
