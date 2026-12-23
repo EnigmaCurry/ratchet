@@ -146,7 +146,7 @@ const sb = {
   // restoreLiveStateAfterReconnect's other parts (an SSE reconnect).
   sseRestoring: false, pruneStaleTtsQueue() {}, isDisconnectModalVisible: () => false, renderDisconnectModal() {},
   hideDisconnectModal() {}, syncLatestPill() {}, scheduleWorkspaceAutoRefresh() {},
-  refreshMeSilent: async () => {},
+  refreshMeSilent: async () => {}, refreshAccountLLMCache: async () => {},
   // refreshPods's other parts; podList is what /api/pods answers.
   podList: null, forgetFilesOfGonePods() {}, forgetPreviewOfGonePods() {}, applyBotState() {},
   nestedTasks: () => [], fetchMissingPodServices() {}, syncOnResume: async () => {}, refreshLogs: async () => {},

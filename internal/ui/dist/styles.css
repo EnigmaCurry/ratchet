@@ -39,6 +39,10 @@
 
 * { box-sizing: border-box; }
 
+/* The hidden attribute always hides: without this, any rule below that sets
+   display on an element would show it although app.js has it hidden. */
+[hidden] { display: none !important; }
+
 html, body {
   margin: 0;
   padding: 0;
@@ -7909,7 +7913,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   background: rgba(230, 180, 80, 0.1);
   font-size: 12px;
 }
-.composer-llm-gate[hidden] { display: none; }
 .llm-onboard-intro {
   padding: 10px 12px;
   border: 1px solid var(--border);

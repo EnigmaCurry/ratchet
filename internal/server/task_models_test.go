@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -311,5 +312,68 @@ func TestServerTTSSummaryForTaskUsesTaskModelAndAttributesUsage(t *testing.T) {
 	}
 	if len(rep.ByBot) != 1 || rep.ByBot[0].BotID != parent.ID {
 		t.Fatalf("expected bot_id=parent.ID, got %+v", rep.ByBot)
+	}
+}
+
+// A task holding parent context stays on its own model when that is on the
+// account default's endpoint, even while the default is disabled. The UI
+// decides the same from default_endpoint_group (isBotChatBlocked).
+func TestServerDefaultEndpointGroupOfDisabledDefault(t *testing.T) {
+	ctx := context.Background()
+	_, st, router, _, admin, _, doReq := setupTaskModelsServerFixture(t)
+
+	epA, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "A", BaseURL: "http://127.0.0.1:19301/v1", Enabled: true})
+	epB, _ := st.CreateLLMEndpoint(ctx, model.LLMEndpoint{OwnerUserID: admin.ID, Name: "B", BaseURL: "http://127.0.0.1:19302/v1", Enabled: true})
+	def, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "def", SupportsTools: true, Enabled: true})
+	same, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epA.ID, OwnerUserID: admin.ID, ModelID: "same", SupportsTools: true, Enabled: true})
+	other, _ := st.CreateLLMModel(ctx, model.LLMModel{EndpointID: epB.ID, OwnerUserID: admin.ID, ModelID: "other", SupportsTools: true, Enabled: true})
+	account := func() (accountLLMResponse, map[string]string) {
+		t.Helper()
+		rr := doReq(admin.Username, http.MethodGet, "/api/account/llm", nil)
+		var resp accountLLMResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("GET /api/account/llm = %d: %v", rr.Code, err)
+		}
+		groups := map[string]string{}
+		for _, m := range resp.Models {
+			groups[m.ID] = m.EndpointGroup
+		}
+		return resp, groups
+	}
+	if resp, _ := account(); resp.DefaultEndpointGroup != "" {
+		t.Fatalf("no default: default_endpoint_group = %q, want empty", resp.DefaultEndpointGroup)
+	}
+	if err := st.SetUserDefaultLLMModel(ctx, admin.ID, def.ID); err != nil {
+		t.Fatal(err)
+	}
+	def.Enabled = false
+	if _, err := st.UpdateLLMModel(ctx, def); err != nil {
+		t.Fatal(err)
+	}
+	resp, groups := account()
+	if resp.LLMReady || resp.DefaultLLMModelID != "" {
+		t.Fatalf("disabled default reported usable: %+v", resp)
+	}
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "held", OwnerUserID: admin.ID, CreatedBy: admin.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		pinned  string
+		refused bool
+	}{{same.ID, false}, {other.ID, true}} {
+		task := model.Bot{ID: "held-task", PodID: pod.ID, Kind: model.BotKindTask, ParentBotID: parent.ID, LLMModelID: tc.pinned, HoldsParentContext: true}
+		_, err := router.ResolveBotModel(ctx, pod, task, "chat")
+		if refused := errors.Is(err, model.ErrNoLLMConfigured); refused != tc.refused || (err != nil && !refused) {
+			t.Fatalf("router refused=%v (%v), want %v", refused, err, tc.refused)
+		}
+		if crossUI := groups[tc.pinned] != resp.DefaultEndpointGroup; resp.DefaultEndpointGroup == "" || crossUI != tc.refused {
+			t.Fatalf("default_endpoint_group = %q, task model's = %q, router refused=%v", resp.DefaultEndpointGroup, groups[tc.pinned], tc.refused)
+		}
 	}
 }

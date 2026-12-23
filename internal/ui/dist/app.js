@@ -15389,6 +15389,7 @@ function renderComposerMoreMenu(bot) {
 }
 
 function composerPlaceholderText(bot) {
+  if (typeof isBotLLMBlocked === "function" && isBotLLMBlocked(bot)) return "Set up a default AI model to chat with this bot…";
   return "Message " + botLabel(bot) + "…";
 }
 
@@ -15407,9 +15408,7 @@ function renderComposer(bot) {
   const atts = getAttachments(bot.id);
   const bid = escAttr(bot.id);
   const llmBlocked = typeof isBotLLMBlocked === "function" && isBotLLMBlocked(bot);
-  const placeholder = llmBlocked
-    ? "Set up a default AI model to chat with this bot…"
-    : composerPlaceholderText(bot);
+  const placeholder = composerPlaceholderText(bot);
   const row = (side) =>
     COMPOSER_CONTROLS.filter((c) => c.side === side)
       .map((c) => c.row(bot))
@@ -25936,6 +25935,7 @@ async function refreshPods() {
   reconcileUnread();
   renderSidebar();
   renderMain();
+  syncComposerLLMGate(); // a bot may have gained or lost its own model unseen (e.g. while disconnected)
   syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
   await ensureVisibleTileThreadsLoaded();
   sendPresence();
@@ -27781,10 +27781,7 @@ function syncComposerLLMGate() {
     const sendBtn = comp.querySelector(".composer-send-btn");
     if (ta) {
       ta.disabled = blocked;
-      const ph = blocked
-        ? "Set up a default AI model to chat with this bot…"
-        : (bot ? composerPlaceholderText(bot) : "Message…");
-      setComposerPlaceholder(ta, ph);
+      setComposerPlaceholder(ta, bot || blocked ? composerPlaceholderText(bot) : "Message…");
     }
     if (sendBtn) sendBtn.disabled = blocked;
   });
@@ -40152,7 +40149,7 @@ async function restoreLiveStateAfterReconnect() {
     // Drop stale partial stream buffers; loadThread() re-hydrates any active
     // server-side live stream snapshot cleanly.
     state.streams.clear();
-    await Promise.allSettled([refreshMeSilent(), syncOnResume(), refreshLogs()]);
+    await Promise.allSettled([refreshMeSilent(), refreshAccountLLMCache(), syncOnResume(), refreshLogs()]);
     // Back online and signed in: every parked Files tile reopen retries (an
     // approval or an access change may have been missed while it was down).
     rearmParkedFilesTilePreviews("*");
