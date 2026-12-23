@@ -97,6 +97,10 @@ func main() {
 		log.Fatalf("ratchet: invalid configuration: %v", err)
 	}
 	tlsMgr := tlsutil.NewManager(cfg)
+	if cfg.EffectiveTLSMode() == "files" {
+		// Even when SIGHUP was ignored (nohup): here it reloads the certificate.
+		signal.Notify(hup, syscall.SIGHUP)
+	}
 	go tlsMgr.HandleSIGHUP(hup, terminalClosed)
 
 	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {

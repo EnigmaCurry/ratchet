@@ -6,10 +6,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
+
+	"github.com/EnigmaCurry/ratchet/internal/tlsutil"
 )
 
 // openPTY returns both ends of a new pseudo-terminal.
@@ -73,4 +78,81 @@ func TestServeStopsWhenItsTerminalCloses(t *testing.T) {
 	if !strings.Contains(p.logs.String(), "SIGHUP while running in a terminal: shutting down") {
 		t.Errorf("no log line for the closed terminal; log:\n%s", p.logs)
 	}
+}
+
+// ignoreSIGHUP makes cmd start with SIGHUP ignored, as nohup does, but with
+// stdin left alone.
+func ignoreSIGHUP(cmd *exec.Cmd) {
+	cmd.Args = append([]string{"sh", "-c", `trap '' HUP; exec "$@"`, "sh", cmd.Path}, cmd.Args[1:]...)
+	cmd.Path = "/bin/sh"
+}
+
+// Started with SIGHUP ignored, the server outlives its terminal, and the
+// children it starts ignore SIGHUP as well.
+func TestServeUnderNohupOutlivesItsTerminal(t *testing.T) {
+	bin := t.TempDir()
+	// The engine is reached through this stand-in ssh, which records the
+	// signals it ignores and answers one request with an error.
+	record := filepath.Join(bin, "sigign")
+	script := `#!/bin/sh
+grep SigIgn: /proc/self/status >>'` + record + `'
+while read -r line && [ -n "${line%?}" ]; do :; done
+printf 'HTTP/1.1 500 Error\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}'
+cat >/dev/null
+`
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	master, slave := openPTY(t)
+	p := startServe(t, false, func(cmd *exec.Cmd) {
+		cmd.Stdin = slave
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+		cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"), "RATCHET_DOCKER_HOST=ssh://engine.invalid")
+		ignoreSIGHUP(cmd)
+	})
+	_ = slave.Close()
+	p.waitFor("the server to answer", p.serves)
+
+	b, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("the stand-in ssh never ran: %v; log:\n%s", err, p.logs)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		_, mask, _ := strings.Cut(line, ":")
+		ignored, err := strconv.ParseUint(strings.TrimSpace(mask), 16, 64)
+		if err != nil {
+			t.Fatalf("bad line %q: %v", line, err)
+		}
+		if ignored&(1<<(uint(syscall.SIGHUP)-1)) == 0 {
+			t.Errorf("a child process does not ignore SIGHUP (%s)", line)
+		}
+	}
+
+	_ = master.Close() // the kernel sends SIGHUP to the session leader
+	select {
+	case <-p.exited:
+		t.Fatalf("server stopped with its terminal: %v; log:\n%s", p.waitErr, p.logs)
+	case <-time.After(500 * time.Millisecond): // nothing is logged to wait for
+	}
+	p.waitFor("the server to answer after its terminal closed", p.serves)
+	p.signal(syscall.SIGTERM)
+	p.wantCleanExit("SIGTERM")
+}
+
+// In files mode SIGHUP reloads the certificate even if it was ignored.
+func TestServeUnderNohupReloadsCertificateFiles(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if _, err := tlsutil.EnsureSelfSignedCert(cert, key, nil); err != nil {
+		t.Fatal(err)
+	}
+	p := startServe(t, false, func(cmd *exec.Cmd) {
+		cmd.Env = append(cmd.Env, "RATCHET_TLS_MODE=files", "RATCHET_TLS_CERT_FILE="+cert, "RATCHET_TLS_KEY_FILE="+key)
+		ignoreSIGHUP(cmd)
+	})
+	p.waitFor("the server to answer", p.serves)
+	p.signal(syscall.SIGHUP)
+	p.waitFor("the reload", func() bool {
+		return strings.Contains(p.logs.String(), "reloaded TLS certificate files on SIGHUP")
+	})
 }
