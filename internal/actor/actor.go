@@ -149,8 +149,13 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 	for {
 		if ctx.Err() != nil {
 			e.mu.Lock()
-			delete(e.running, botID)
+			e.clearRunningLocked(botID)
 			e.mu.Unlock()
+			return
+		}
+
+		// A bot being deleted, archived or closed takes no further event.
+		if e.endLoopIfEnded(ctx, botID) {
 			return
 		}
 
@@ -161,7 +166,7 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 				if p, perr := e.deps.Store.GetPod(ctx, b.PodID); perr == nil && p.Encrypted {
 					e.mu.Lock()
 					if e.isPodLocked(p) {
-						delete(e.running, botID)
+						e.clearRunningLocked(botID)
 						e.mu.Unlock()
 						nextState := model.BotStateSleeping
 						if b.State == model.BotStateWaitingInput {
@@ -194,7 +199,7 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		if e.hasPendingBashApproval(ctx, botID) {
 			e.mu.Lock()
 			if e.hasPendingBashApproval(ctx, botID) {
-				delete(e.running, botID)
+				e.clearRunningLocked(botID)
 				e.mu.Unlock()
 				podID := ""
 				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
@@ -213,7 +218,7 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.mu.Lock()
 			ev, _ = e.deps.Store.ClaimNextMailbox(ctx, botID)
 			if ev == nil {
-				delete(e.running, botID)
+				e.clearRunningLocked(botID)
 				e.mu.Unlock()
 				podID := ""
 				nextState := model.BotStateSleeping
@@ -254,14 +259,27 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	bot = e.effectiveBot(ctx, bot)
 
 	turnCtx, cancel := context.WithCancel(ctx)
+	compactCtx, cancelCompact := context.WithCancel(ctx)
 	e.mu.Lock()
+	// Checked under the mutex a hold is taken with: a hold either is seen here,
+	// or finds the cancel functions.
+	if e.isHeldLocked(botID) {
+		e.mu.Unlock()
+		cancel()
+		cancelCompact()
+		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxPending)
+		return
+	}
 	e.cancels[botID] = cancel
+	e.compactCancels[botID] = cancelCompact
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
 		delete(e.cancels, botID)
+		delete(e.compactCancels, botID)
 		e.mu.Unlock()
 		cancel()
+		cancelCompact()
 	}()
 
 	e.deps.Sandbox.BeginTurn(pod.ID)
@@ -672,6 +690,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 					pendingVoiceTone = cueTone
 				}
 			})
+		}
+		// The bot can have been ended while the request was being prepared.
+		if e.isHeld(bot.ID) {
+			finishTurnEvents(model.MailboxDone)
+			return
 		}
 		// Mark holds_parent_context when a prompt including the parent's frozen
 		// context snapshot is about to be sent to a model.
@@ -1143,8 +1166,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	finishTurnEvents(model.MailboxDone)
 
-	// Post-turn compaction watermark check.
-	e.maybeCompact(ctx, pod, bot, systemPrefix, checkpoint)
+	// Post-turn compaction watermark check. Stop leaves it running; only ending
+	// the bot cancels it.
+	if e.isHeld(bot.ID) {
+		return
+	}
+	e.maybeCompact(compactCtx, pod, bot, systemPrefix, checkpoint)
 }
 
 // relocateTurnEventsToTail handles inbound AlreadyAppended events (such as a

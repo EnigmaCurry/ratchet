@@ -109,9 +109,15 @@ type Engine struct {
 	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	baseCtx   context.Context
-	wg        engineGoroutineTracker
-	started   bool
+	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
+	holds map[string]int
+	// compactCancels: botID -> cancel func for the turn's post-turn compaction,
+	// which StopBot leaves alone.
+	compactCancels map[string]context.CancelFunc
+
+	baseCtx context.Context
+	wg      engineGoroutineTracker
+	started bool
 
 	// servicesEditMu holds a *sync.Mutex per Pod id: shader_view's lock
 	// around its edit of the Pod's services file (servicesEditLock).
@@ -181,6 +187,8 @@ func NewEngine(deps Deps) *Engine {
 		deps:                deps,
 		running:             make(map[string]bool),
 		cancels:             make(map[string]context.CancelFunc),
+		holds:               make(map[string]int),
+		compactCancels:      make(map[string]context.CancelFunc),
 		baseCtx:             context.Background(),
 		live:                make(map[string]*liveBotEntry),
 		liveSeq:             bootSeq,
@@ -1173,6 +1181,10 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	bot = e.effectiveBot(ctx, bot)
 
 	e.mu.Lock()
+	if e.isHeldLocked(botID) {
+		e.mu.Unlock()
+		return nil, errBotEnding
+	}
 	if e.running[botID] {
 		e.mu.Unlock()
 		return nil, fmt.Errorf("bot is currently busy; wait for it to finish or click Stop first")
@@ -1189,7 +1201,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		bg := context.Background()
 		e.mu.Lock()
 		delete(e.cancels, botID)
-		delete(e.running, botID)
+		e.clearRunningLocked(botID)
 		e.mu.Unlock()
 
 		// If mailbox work arrived while compacting, wake the actor loop;
@@ -1246,7 +1258,8 @@ func (e *Engine) wake(botID string) {
 		e.mu.Unlock()
 		return
 	}
-	if e.running[botID] {
+	// Events for a held bot stay queued; the end of the hold looks at them.
+	if e.running[botID] || e.isHeldLocked(botID) {
 		e.mu.Unlock()
 		return
 	}

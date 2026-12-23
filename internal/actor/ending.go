@@ -1,0 +1,143 @@
+package actor
+
+import (
+	"context"
+	"errors"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+var errBotEnding = errors.New("bot is being deleted, archived or closed")
+
+// EndBot stops all work of a bot that is about to be deleted or archived, and
+// of its child tasks: it cancels their turns and aborts their monitors, and from
+// then on no turn, compaction or monitor starts for them. The caller deletes or
+// archives the bot and then calls release, which ends the hold; if that failed,
+// events queued meanwhile wake the bot again.
+//
+// StopBot is not enough for this. It cancels only a turn that has registered its
+// cancel function, so a turn just claimed, or an event queued while the bot was
+// busy, would start one after it.
+func (e *Engine) EndBot(botID string) (release func()) {
+	releases := []func(){e.holdBot(botID)}
+	ids := []string{botID}
+	// Listed after the bot itself is held, so that it starts no further task.
+	if tasks, err := e.deps.Store.ListTasksByParent(context.Background(), botID); err == nil {
+		for _, t := range tasks {
+			releases = append(releases, e.holdBot(t.ID))
+			ids = append(ids, t.ID)
+		}
+	}
+	e.abortBotMonitors(ids)
+	return func() {
+		for _, r := range releases {
+			r()
+		}
+	}
+}
+
+// holdBot keeps botID from starting a turn until release is called, and cancels
+// the one it has. The hold outlasts release until the bot's running loop, if
+// any, has ended: that loop may have claimed an event before the hold.
+func (e *Engine) holdBot(botID string) (release func()) {
+	e.mu.Lock()
+	e.holds[botID]++
+	if cancel := e.compactCancels[botID]; cancel != nil {
+		cancel()
+	}
+	if cancel := e.cancels[botID]; cancel != nil {
+		cancel()
+	}
+	e.mu.Unlock()
+	e.StopBot(botID) // live state of the cancelled turn
+
+	return func() {
+		e.mu.Lock()
+		e.holds[botID]--
+		if e.holds[botID] > 0 || e.running[botID] {
+			e.mu.Unlock()
+			return
+		}
+		delete(e.holds, botID)
+		e.mu.Unlock()
+		e.wakeIfPending(botID)
+	}
+}
+
+// isHeldLocked reports whether a hold keeps botID from working. A released hold
+// (count 0) still counts until the loop that was running has ended. Call it with
+// e.mu held.
+func (e *Engine) isHeldLocked(botID string) bool {
+	_, held := e.holds[botID]
+	return held
+}
+
+func (e *Engine) isHeld(botID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.isHeldLocked(botID)
+}
+
+// clearRunningLocked marks botID's loop (or recovery or compaction) as ended,
+// and with it a hold already released. Call it with e.mu held.
+func (e *Engine) clearRunningLocked(botID string) {
+	delete(e.running, botID)
+	if n, held := e.holds[botID]; !held || n > 0 {
+		return
+	}
+	delete(e.holds, botID)
+	// The bot may be in use again (unarchived, reopened, or its delete failed).
+	if e.wg.TryAdd() {
+		go func() {
+			defer e.wg.Done()
+			e.wakeIfPending(botID)
+		}()
+	}
+}
+
+// wakeIfPending wakes botID if it has queued events and may still run turns.
+func (e *Engine) wakeIfPending(botID string) {
+	ctx := context.Background()
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil || bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
+		return
+	}
+	if pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil && containsString(pending, botID) {
+		e.wake(botID)
+	}
+}
+
+// endLoopIfEnded ends botID's loop, leaving its events queued, if the bot is
+// held.
+func (e *Engine) endLoopIfEnded(ctx context.Context, botID string) bool {
+	e.mu.Lock()
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if !e.isHeldLocked(botID) {
+		e.mu.Unlock()
+		return false
+	}
+	e.clearRunningLocked(botID)
+	e.mu.Unlock()
+	if err == nil {
+		next := model.BotStateSleeping
+		if bot.State == model.BotStateWaitingInput {
+			next = model.BotStateWaitingInput
+		}
+		e.setState(ctx, bot.PodID, botID, next, "")
+	}
+	return true
+}
+
+// startMonitor starts a monitor for a turn, unless the bot is being ended: its
+// monitors may have been aborted while this one was starting.
+func (e *Engine) startMonitor(ctx context.Context, ms actorMonitorSandbox, req model.MonitorRequest) (model.MonitorInfo, error) {
+	info, err := ms.StartMonitor(ctx, req)
+	if err != nil {
+		return info, err
+	}
+	if e.isHeld(req.BotID) {
+		_, _ = ms.StopMonitor(context.WithoutCancel(ctx), req.Pod, info.MonitorID)
+		return model.MonitorInfo{}, errBotEnding
+	}
+	return info, nil
+}

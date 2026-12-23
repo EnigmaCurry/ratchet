@@ -147,6 +147,16 @@ func (f *fakeActor) StopBot(botID string) bool {
 	return true
 }
 
+func (f *fakeActor) EndBot(botID string) func() {
+	f.StopBot(botID)
+	if tasks, err := f.st.ListTasksByParent(context.Background(), botID); err == nil {
+		for _, tk := range tasks {
+			f.StopBot(tk.ID)
+		}
+	}
+	return func() {}
+}
+
 func (f *fakeActor) ResetBotHistoryState(botIDs []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

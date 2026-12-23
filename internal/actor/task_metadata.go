@@ -98,7 +98,7 @@ func (e *Engine) spawnTaskMetadataInference(pod model.Pod, task model.Bot, first
 	if e.deps.LLM == nil || strings.TrimSpace(firstPrompt) == "" {
 		return
 	}
-	if !e.claimTaskMetadataInference(task.ID) {
+	if e.isHeld(task.ID) || !e.claimTaskMetadataInference(task.ID) {
 		return
 	}
 	e.mu.Lock()

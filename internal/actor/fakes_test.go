@@ -33,6 +33,7 @@ type fakeStore struct {
 	speechID     int64
 
 	mailbox   map[string][]*model.MailboxEvent // botID -> events
+	onClaim   func()                           // when set, runs after ClaimNextMailbox claimed an event
 	mailboxID int64
 	byMBID    map[string]*model.MailboxEvent
 
@@ -515,6 +516,11 @@ func (s *fakeStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.
 		if ev.Status == model.MailboxPending {
 			ev.Status = model.MailboxProcessing
 			copy := *ev
+			if onClaim := s.onClaim; onClaim != nil {
+				s.mu.Unlock()
+				onClaim()
+				s.mu.Lock()
+			}
 			return &copy, nil
 		}
 	}
@@ -1896,6 +1902,7 @@ type fakeSandbox struct {
 	monitorSeq   int
 	monitorCB    func(model.MonitorNotice)
 	abortedCalls []abortedMonitorsCall
+	onStart      func() // when set, runs at the start of StartMonitor
 	onAbort      func() // when set, runs at the end of AbortPodMonitors
 }
 
@@ -2204,6 +2211,11 @@ func (f *fakeSandbox) StartReaper(ctx context.Context)                {}
 // monitor support (actorMonitorSandbox + podMonitorAborter).
 func (f *fakeSandbox) StartMonitor(_ context.Context, req model.MonitorRequest) (model.MonitorInfo, error) {
 	f.mu.Lock()
+	if onStart := f.onStart; onStart != nil {
+		f.mu.Unlock()
+		onStart()
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	if f.monitors == nil {
 		f.monitors = map[string]model.MonitorInfo{}

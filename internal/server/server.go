@@ -47,6 +47,9 @@ type ActorService interface {
 	BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot model.Bot) (string, error)
 	DeliverWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody, requestID string) (model.MailboxEvent, error)
 	StopBot(botID string) bool
+	// EndBot stops all work of a bot (and its child tasks) that is about to be
+	// deleted or archived, and lets none start until release is called.
+	EndBot(botID string) (release func())
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
 	LiveState(botID string) (model.BotLiveState, bool)
@@ -1827,12 +1830,6 @@ type actorHistoryResetter interface {
 	ResetBotHistoryState(botIDs []string)
 }
 
-// podMonitorAborter is the slice of SandboxManager the bot delete path uses to
-// stop a deleted bot's active background monitors immediately.
-type podMonitorAborter interface {
-	AbortPodMonitors(pod model.Pod, botID string)
-}
-
 // handleResetPodWorkspace deletes a Pod's /workspace volume and recreates it
 // fresh and empty, and wipes the Pod's chat transcripts, child tasks,
 // checkpoints, mailbox/speech events, spilled blobs, and uploaded chat media —
@@ -3344,12 +3341,9 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Archived && s.deps.Actor != nil {
-		s.deps.Actor.StopBot(bot.ID)
-		if tasks, terr := s.deps.Store.ListTasksByParent(r.Context(), bot.ID); terr == nil {
-			for _, tk := range tasks {
-				s.deps.Actor.StopBot(tk.ID)
-			}
-		}
+		// Held until the bot is stored as archived, which keeps it from waking
+		// from then on. Its monitors end here; unarchiving does not restart them.
+		defer s.deps.Actor.EndBot(bot.ID)()
 		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
 		}
@@ -3428,23 +3422,12 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "bot must be archived before it can be permanently deleted")
 		return
 	}
-	abortMonitors := func() {
-		if aborter, ok := s.deps.Sandbox.(podMonitorAborter); ok && s.deps.Sandbox != nil {
-			if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
-				aborter.AbortPodMonitors(pod, bot.ID)
-			}
-		}
-	}
-	// Abort the monitors first, so none wakes the bot again after its stop, and
-	// once more after it, for one the stopped turn had just started.
-	abortMonitors()
 	if s.deps.Actor != nil {
-		s.deps.Actor.StopBot(botID)
+		defer s.deps.Actor.EndBot(botID)()
 		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
 		}
 	}
-	abortMonitors()
 	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
 		s.writeStoreError(w, err)
 		return

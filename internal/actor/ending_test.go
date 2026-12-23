@@ -1,0 +1,209 @@
+package actor
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func (e *testEnv) loopRunning(botID string) bool {
+	e.engine.mu.Lock()
+	defer e.engine.mu.Unlock()
+	return e.engine.running[botID]
+}
+
+func (e *testEnv) monitorNotice(botID string) {
+	e.sandbox.mu.Lock()
+	cb := e.sandbox.monitorCB
+	e.sandbox.mu.Unlock()
+	cb(model.MonitorNotice{MonitorID: "m1", BotID: botID, Output: "x\n"})
+}
+
+func (e *testEnv) addMonitor(t *testing.T, pod model.Pod, botID string) {
+	t.Helper()
+	if _, err := e.sandbox.StartMonitor(context.Background(), model.MonitorRequest{Pod: pod, BotID: botID, Command: "x", Description: "d", Persistent: true}); err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+}
+
+func (e *testEnv) monitorCount(pod model.Pod, botID string) int {
+	list, _ := e.sandbox.ListMonitors(context.Background(), pod, botID)
+	return len(list)
+}
+
+func (e *testEnv) pendingEvents(botID string) int {
+	e.store.mu.Lock()
+	defer e.store.mu.Unlock()
+	n := 0
+	for _, ev := range e.store.mailbox[botID] {
+		if ev.Status == model.MailboxPending {
+			n++
+		}
+	}
+	return n
+}
+
+// blockingTurn makes every LLM call block until its turn is cancelled, and
+// reports each call on the returned channel.
+func (e *testEnv) blockingTurn() chan struct{} {
+	e.llm.blocking = true
+	e.llm.started = make(chan struct{}, 8)
+	return e.llm.started
+}
+
+// A turn whose event is claimed but which has registered no cancel function yet
+// is invisible to StopBot. It must not start once the bot is being ended.
+func TestEndBotStopsTurnNotYetRegistered(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+
+	claimed := make(chan struct{})
+	proceed := make(chan struct{})
+	env.store.mu.Lock()
+	env.store.onClaim = func() {
+		close(claimed)
+		<-proceed
+	}
+	env.store.mu.Unlock()
+
+	env.monitorNotice(bot.ID)
+	<-claimed
+	release := env.engine.EndBot(bot.ID)
+	close(proceed)
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) }, "the loop to end")
+	if n := env.llm.requestCount(); n != 0 {
+		t.Fatalf("%d LLM calls for a bot being deleted, want 0", n)
+	}
+	if n := env.sandbox.beginTurnCount(pod.ID); n != 0 {
+		t.Fatalf("%d turns began, want 0", n)
+	}
+	if n := env.pendingEvents(bot.ID); n != 1 {
+		t.Fatalf("%d events queued, want the claimed one back", n)
+	}
+	_ = env.store.DeleteBot(ctx, bot.ID)
+	release()
+}
+
+// The same with the hold already released (the delete was quick) when the turn
+// comes to register: it is still held, because its loop was running.
+func TestReleasedHoldOutlastsRunningLoop(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+
+	claimed := make(chan struct{})
+	proceed := make(chan struct{})
+	env.store.mu.Lock()
+	env.store.onClaim = func() {
+		close(claimed)
+		<-proceed
+	}
+	env.store.mu.Unlock()
+
+	env.monitorNotice(bot.ID)
+	<-claimed
+	env.engine.EndBot(bot.ID)()
+	if !env.engine.isHeld(bot.ID) {
+		t.Fatal("the hold ended while the bot's loop was running")
+	}
+	bot.Archived = true
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatal(err)
+	}
+	close(proceed)
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) }, "the loop to end")
+	if n := env.llm.requestCount(); n != 0 {
+		t.Fatalf("%d LLM calls, want 0", n)
+	}
+	if env.engine.isHeld(bot.ID) {
+		t.Fatal("the hold outlived the loop")
+	}
+}
+
+// An event that arrives while the bot is busy must not start a turn after the
+// busy one is cancelled.
+func TestEndBotLeavesQueuedEvents(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	started := env.blockingTurn()
+
+	env.monitorNotice(bot.ID)
+	<-started
+	env.monitorNotice(bot.ID)
+	release := env.engine.EndBot(bot.ID)
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) }, "the loop to end")
+	env.monitorNotice(bot.ID) // between the end and the delete
+	if env.loopRunning(bot.ID) {
+		t.Fatal("a notice woke a held bot")
+	}
+	if n := env.llm.requestCount(); n != 1 {
+		t.Fatalf("%d LLM calls, want only the first turn's", n)
+	}
+	if _, err := env.engine.CompactBot(ctx, bot.ID); err == nil {
+		t.Fatal("a held bot was compacted")
+	}
+
+	// The delete failed: the bot goes on with what was queued.
+	release()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued events were stranded after the release")
+	}
+	env.engine.StopBot(bot.ID)
+}
+
+// Deleting a bot ends the turns and the monitors of its open tasks as well.
+func TestEndBotEndsChildTasks(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	other := env.addBot("bot-2", pod.ID, "two")
+	task := env.addTask("task-1", bot.ID, "x")
+	started := env.blockingTurn()
+	for _, id := range []string{bot.ID, task.ID, other.ID} {
+		env.addMonitor(t, pod, id)
+	}
+	env.monitorNotice(task.ID)
+	<-started
+	env.monitorNotice(task.ID)
+
+	release := env.engine.EndBot(bot.ID)
+	defer release()
+	waitFor(t, func() bool { return !env.loopRunning(task.ID) }, "the task's loop to end")
+	if n := env.llm.requestCount(); n != 1 {
+		t.Fatalf("%d LLM calls, want 1", n)
+	}
+	if a, b := env.monitorCount(pod, bot.ID), env.monitorCount(pod, task.ID); a != 0 || b != 0 {
+		t.Fatalf("monitors left: bot %d, task %d", a, b)
+	}
+	if env.monitorCount(pod, other.ID) != 1 {
+		t.Fatal("another bot's monitor was aborted")
+	}
+}
+
+// A monitor still starting while the bot's monitors are aborted ends too.
+func TestEndBotEndsMonitorBeingStarted(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("monitor", `{"command":"x","description":"d","persistent":true}`)}},
+	}
+	env.sandbox.mu.Lock()
+	env.sandbox.onStart = func() { env.engine.EndBot(bot.ID) } // never released
+	env.sandbox.mu.Unlock()
+
+	env.monitorNotice(bot.ID)
+	waitFor(t, func() bool { return env.sandbox.endTurnCount(pod.ID) == 1 }, "the turn to end")
+	if n := env.monitorCount(pod, bot.ID); n != 0 {
+		t.Fatalf("%d monitors left, want 0", n)
+	}
+	if n := env.llm.requestCount(); n != 1 {
+		t.Fatalf("%d LLM calls, want 1", n)
+	}
+}
