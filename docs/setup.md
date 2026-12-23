@@ -537,7 +537,8 @@ uninstalled one. If the data directory is a symlink, the directory it leads to
 is what gets checked and wiped, and the confirmation names it. That is settled
 once, at the start: if the link or the directory is changed while the command
 runs, or a link that led nowhere is made to lead somewhere, what is there then
-is left alone and named at the end.
+is left alone and named at the end, and the command exits with an error, even
+if it deleted all of the data it had shown.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor
@@ -552,12 +553,19 @@ that label by hand.
 With Compose, a stack is known only by its project name: give every instance on
 a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
 destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
-and `reset` refuse when that stack was deployed from another directory or serves
-another host than `.env` says; if it is this instance after all (say you moved
-the checkout or changed the host), pass `--force`. They refuse as
-well when the engine fails to list or inspect that stack's containers. If there
-is nothing to tell by, for example after `just uninstall`, they only warn, or
-name it among the reasons when they refuse for another one.
+and `reset` look at every container of that stack, and refuse when any of them
+was deployed from another directory or serves another host than `.env` says,
+naming each with its directory: a second checkout with the same project name
+may have replaced only some of them. If all of it is this instance's after all
+(after you moved the checkout, its containers still name the old directory; or
+you changed the host), pass `--force`. They refuse as well when the engine fails
+to list or inspect those containers, or when one carries no label to tell by
+(though if none names a directory, the right host is enough). If the stack has no containers, for
+example after `just uninstall`, they only warn, or name it among the reasons
+when they refuse for another one. The confirmation of `destroy` lists every
+volume with the project's Compose label, plus the data volume if it has none;
+that of `reset` names only the data volume, which it empties. Pod workspace
+volumes are listed before it, with the other Pod resources to delete.
 
 On Compose, `--force` waives these reasons to refuse: a stack that is or could
 be another instance's, an unreadable or ambiguous `ratchet-data` volume,

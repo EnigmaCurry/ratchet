@@ -358,24 +358,24 @@ func TestWipeResolvesOnce(t *testing.T) {
 					}
 				}
 				given, target, hook := link, data, "ln -sfn '"+precious+"' '"+link+"'"
-				wiped, reported := true, false
+				wiped, reported := true, true
 				switch change {
 				case "parent link repointed":
 					given, target = filepath.Join(link, "data"), dir
 				case "directory swapped for a link":
 					given, target = data, ""
 					hook = "mv '" + data + "' '" + data + ".old'; ln -s '" + precious + "' '" + data + "'"
-					wiped, reported = false, true
+					wiped = false
 				case "directory replaced":
 					given, target = data, ""
 					hook = "mv '" + data + "' '" + data + ".old'; cp -r '" + precious + "' '" + data + "'"
-					wiped, reported = false, true
+					wiped = false
 				case "dangling link made live":
-					target, wiped, reported = filepath.Join(dir, "nowhere"), false, true
+					target, wiped = filepath.Join(dir, "nowhere"), false
 				case "link made":
-					target, wiped, reported = "", false, true
+					target, wiped = "", false
 				case "directory made":
-					target, wiped, reported = "", false, true
+					target, wiped = "", false
 					hook = "cp -r '" + precious + "' '" + link + "'"
 				case "empty directory made":
 					target, wiped = "", false
@@ -417,7 +417,9 @@ func TestWipeResolvesOnce(t *testing.T) {
 				if exists(filepath.Join(old, "instance-id")) == wiped {
 					t.Errorf("the directory named in the prompt: wiped want %v\n%s", wiped, out)
 				}
-				if (err != nil) != reported || strings.Contains(out, "alone: it changed while this ran") != reported {
+				// Named at the end, after the instance id.
+				summary := out[max(0, strings.LastIndex(out, "Instance id:")):]
+				if (err != nil) != reported || strings.Contains(summary, "left "+given+" alone: it changed while this ran") != reported {
 					t.Errorf("reported want %v: %v\n%s", reported, err, out)
 				}
 				if (change == "link repointed" || change == "dangling link made live") && !exists(link) {
@@ -468,8 +470,15 @@ func TestWipeSwapDuringDeletion(t *testing.T) {
 						t.Errorf("%s was not deleted:\n%s", f, out)
 					}
 				}
-				if (err != nil) != (script != "reset") {
-					t.Errorf("the directory that stays: %v\n%s", err, out)
+				if err == nil {
+					t.Errorf("the change is no error:\n%s", out)
+				}
+				at := filepath.Join(mine, "data")
+				if !strings.Contains(out, "left "+at+" alone: it changed while this ran") {
+					t.Errorf("the change is not named:\n%s", out)
+				}
+				if strings.Contains(out, "delete it") || strings.Contains(out, "could not delete all of") {
+					t.Errorf("sent to look in the other directory:\n%s", out)
 				}
 			})
 		}
@@ -496,6 +505,67 @@ func TestWipeIgnoresCDPATH(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(decoy, filepath.Base(mine), "instance-id")); err != nil {
 		t.Errorf("the directory CDPATH leads to was wiped: %v\n%s", err, out)
+	}
+}
+
+// TestWipeRmdirFailure (#181): the data directory is emptied but cannot itself
+// be removed (its parent is read-only): that is reported, as a failure to
+// delete and not as a change.
+func TestWipeRmdirFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, script := range []string{"destroy", "clean"} {
+		t.Run(script, func(t *testing.T) {
+			parent := t.TempDir()
+			data := filepath.Join(parent, "data")
+			if err := os.Rename(instance(t, "inst-a", nil), data); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+			_, out, err := wipeRun(t, script, data, cleanRun{})
+			if err == nil || !strings.Contains(out, "could not delete all of "+data+"; see the error above") || strings.Contains(out, "changed while this ran") {
+				t.Errorf("%v\n%s", err, out)
+			}
+			if left, err := os.ReadDir(data); err != nil || len(left) != 0 {
+				t.Errorf("not emptied: %v %v", left, err)
+			}
+		})
+	}
+}
+
+// TestWipeSwapAndUndeletable (#181): when the swapped-out directory could not
+// all be deleted either, both are said, and not that the rest is at the path.
+func TestWipeSwapAndUndeletable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		t.Run(script, func(t *testing.T) {
+			data, theirs := instance(t, "inst-a", nil), instance(t, "inst-b", nil)
+			locked := filepath.Join(data, "locked")
+			if err := os.Mkdir(locked, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(locked, "f"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(locked, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(filepath.Join(data+".old", "locked"), 0o755) })
+			_, out, err := wipeRun(t, script, data, cleanRun{rmHook: "mv '" + data + "' '" + data + ".old'; ln -s '" + theirs + "' '" + data + "'"})
+			if err == nil || !strings.Contains(out, "could not delete all of the directory that was at "+data+";") ||
+				!strings.Contains(out, "left "+data+" alone: it changed while this ran") || strings.Contains(out, "could not delete all of "+data) {
+				t.Errorf("%v\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(theirs, "instance-id")); err != nil {
+				t.Errorf("the other instance was touched: %v", err)
+			}
+		})
 	}
 }
 
@@ -633,10 +703,11 @@ func TestDestroyKeepsCachesOfUninstalledStack(t *testing.T) {
 // name alone, so destroy and reset refuse, removing nothing, when the one they
 // found was deployed from another directory or serves another host than .env
 // says; --force goes ahead. Without the directory label the host decides, and
-// with neither known they warn and go on.
+// containers with neither are refused too; without any they warn and go on.
 func TestComposeRefusesOtherOrigin(t *testing.T) {
 	const here, ours = "HERE", "HostSNI(`trial.example.com`)"
-	const dirNote, hostNote = "it was deployed from /srv/real/deploy, not", "it serves HostSNI(`real.example.com`"
+	const dirNote, hostNote = "this checkout: ratchet-ratchet-1 (/srv/real/deploy)", "ratchet-ratchet-edge-1 serves HostSNI(`real.example.com`"
+	const noLabel = "this checkout: ratchet-ratchet-1 (origin unknown), ratchet-ratchet-edge-1 (origin unknown)"
 	for name, tc := range map[string]struct {
 		dir, rule string
 		notes     []string // of the mismatches; none: goes ahead
@@ -655,7 +726,8 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 		"no dir label, same":  {rule: ours},
 		"no dir label, other": {rule: "HostSNI(`real.example.com`)", notes: []string{hostNote}},
 		"no host, other dir":  {dir: "/srv/real/deploy", notes: []string{dirNote}},
-		"neither known":       {unknown: true},
+		"neither known":       {notes: []string{noLabel}},
+		"not installed":       {unknown: true},
 	} {
 		for _, args := range [][]string{{"destroy"}, {"reset"}, {"destroy", "--force"}, {"reset", "--force"}} {
 			t.Run(strings.Join(args, " ")+" "+name, func(t *testing.T) {
@@ -677,13 +749,16 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 				if tc.rule != "" {
 					o.labels["ratchet-ratchet-edge-1"] += "traefik.tcp.routers.ratchet.rule=" + tc.rule + "\n"
 				}
+				if tc.unknown {
+					o.resources = o.resources[2:]
+				}
 				removed, _, out, err := deployRun(t, o, envFile+"RATCHET_TRAEFIK_HOST=trial.example.com\n", args[0])
 				force := len(args) > 1
 				refused := len(tc.notes) > 0 && !force
 				if (err != nil) != refused || (len(removed) == 0) != refused || strings.Contains(out, "Refusing to "+args[0]) != refused {
 					t.Errorf("refused want %v: err %v, removed %v\n%s", refused, err, removed, out)
 				}
-				for _, n := range []string{dirNote, hostNote} {
+				for _, n := range []string{dirNote, hostNote, noLabel} {
 					want := false
 					for _, w := range tc.notes {
 						want = want || w == n
@@ -708,7 +783,7 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 // instance's first, whatever else cannot be read or listed; --force prints the
 // same above the prompt. It does not waive a malformed instance id.
 func TestComposeRefusalNamesEveryReason(t *testing.T) {
-	const origin = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: it was deployed from /srv/real/deploy, not"
+	const origin = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: containers not known to come from this checkout: ratchet-ratchet-1 (/srv/real/deploy); this checkout is "
 	for name, tc := range map[string]struct {
 		env    string
 		id     string
@@ -790,9 +865,11 @@ func TestComposeRefusalNamesEveryReason(t *testing.T) {
 func TestComposeUnknownOriginIsNamed(t *testing.T) {
 	const failed = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: "
 	const why = "the engine failed to list or inspect its containers"
+	const stray = "containers not known to come from this checkout: "
 	const absent = "cannot tell where the ratchet stack was deployed from"
 	const nets = "cannot list this instance's networks"
 	stack, edge := res{"container", "ratchet-ratchet-1", ""}, res{"container", "ratchet-ratchet-edge-1", ""}
+	bare, sidecar := res{"container", "ratchet-phonon-1", ""}, res{"container", "ratchet-transcribe-1", ""}
 	for name, tc := range map[string]struct {
 		env   []string
 		stack []res
@@ -804,7 +881,10 @@ func TestComposeUnknownOriginIsNamed(t *testing.T) {
 		"inspect down":                     {[]string{"STUB_INSPECT_DOWN=container ratchet-ratchet-1"}, []res{stack}, failed + why, ""},
 		"only the edge unreadable":         {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-edge-1"}, []res{stack, edge}, failed + why, ""},
 		"unreadable, networks unlisted":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "STUB_LS_FAIL=network"}, []res{stack}, failed + why, nets},
-		"unreadable, edge is another's":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "OTHER_HOST=1"}, []res{stack, edge}, failed + "it serves HostSNI(`real.example.com`)", why},
+		"unreadable, edge is another's":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "OTHER_HOST=1"}, []res{stack, edge}, failed + "ratchet-ratchet-edge-1 serves HostSNI(`real.example.com`)", why},
+		"no label at all":                  {nil, []res{bare}, failed + stray + "ratchet-phonon-1 (origin unknown)", ""},
+		"no label, networks unlisted":      {[]string{"STUB_LS_FAIL=network"}, []res{bare}, failed + stray + "ratchet-phonon-1 (origin unknown)", nets},
+		"a sidecar's label is another's":   {nil, []res{bare, sidecar}, failed + stray + "ratchet-transcribe-1 (/srv/real/deploy), ratchet-phonon-1 (origin unknown)", ""},
 		"not installed":                    {nil, nil, "", ""},
 		"not installed, networks unlisted": {[]string{"STUB_LS_FAIL=network"}, nil, absent, nets},
 	} {
@@ -820,6 +900,8 @@ func TestComposeUnknownOriginIsNamed(t *testing.T) {
 				svc := "com.docker.compose.project=ratchet\ncom.docker.compose.service="
 				o.labels["ratchet-ratchet-1"] = svc + "ratchet\ncom.docker.compose.project.working_dir=" + composeDirHere + "\n"
 				o.labels["ratchet-ratchet-edge-1"] = svc + "ratchet-edge\ntraefik.tcp.routers.ratchet.rule=HostSNI(`" + host + ".example.com`)\n"
+				o.labels["ratchet-phonon-1"] = svc + "phonon\n"
+				o.labels["ratchet-transcribe-1"] = svc + "transcribe\ncom.docker.compose.project.working_dir=/srv/real/deploy\n"
 				o.env, o.args, o.stdin = append(o.env, tc.env...), args[1:], "n\n"
 				_, _, out, err := deployRun(t, o, envFile+"RATCHET_TRAEFIK_HOST=trial.example.com\n", args[0])
 				refused := tc.first != "" && len(args) == 1
@@ -836,6 +918,111 @@ func TestComposeUnknownOriginIsNamed(t *testing.T) {
 				_, list, _ := strings.Cut(out, prefix)
 				if !strings.HasPrefix(list, want) || !strings.Contains(list, tc.also) {
 					t.Errorf("want %q first, then %q:\n%s", want, tc.also, out)
+				}
+			})
+		}
+	}
+}
+
+// TestComposeLooksAtEveryContainer (#181): instances that share a project name
+// can each have deployed part of a stack. Every container is looked at,
+// whatever the listing order, and each that is not known to come from this
+// checkout is named with its directory; --force prints the same.
+func TestComposeLooksAtEveryContainer(t *testing.T) {
+	const here, real, moved = composeDirHere, "/srv/real/deploy", "/old/place/deploy"
+	const own, theirs = "ratchet.d.rymcg.tech", "real.example.com"
+	type ctr struct{ name, dir, host string }
+	const prefix = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: "
+	const stray = prefix + "containers not known to come from this checkout: "
+	for name, tc := range map[string]struct {
+		ctrs []ctr
+		want string // how the first reason starts, "" to go ahead
+	}{
+		"own":                        {[]ctr{{"docker-socket-proxy", here, ""}, {"phonon", here, ""}, {"ratchet", here, ""}, {"ratchet-edge", here, own}}, ""},
+		"own, only the edge left":    {[]ctr{{"ratchet-edge", here, own}}, ""},
+		"own, only a bare edge left": {[]ctr{{"ratchet-edge", "", own}}, ""},
+		"own, only the proxy left":   {[]ctr{{"docker-socket-proxy", here, ""}}, ""},
+		"own, ratchet and edge gone": {[]ctr{{"docker-socket-proxy", here, ""}, {"phonon", here, ""}}, ""},
+		"own, no directories at all": {[]ctr{{"phonon", "", ""}, {"ratchet", "", ""}, {"ratchet-edge", "", own}}, ""},
+		"sidecars, own listed first": {[]ctr{{"a", here, ""}, {"b", real, ""}}, stray + "ratchet-b-1 (" + real + "); this checkout is "},
+		"sidecars, own listed last":  {[]ctr{{"a", real, ""}, {"b", here, ""}}, stray + "ratchet-a-1 (" + real + "); this checkout is "},
+		"another's between own":      {[]ctr{{"a", here, ""}, {"b", real, ""}, {"c", here, ""}}, stray + "ratchet-b-1 (" + real + "); this checkout is "},
+		"taken over, sidecar left":   {[]ctr{{"phonon", real, ""}, {"ratchet", here, ""}, {"ratchet-edge", here, own}}, stray + "ratchet-phonon-1 (" + real + "); this checkout is "},
+		"taken over, bare sidecar":   {[]ctr{{"phonon", "", ""}, {"ratchet", here, ""}, {"ratchet-edge", here, own}}, stray + "ratchet-phonon-1 (origin unknown); this checkout is "},
+		"another's and a bare one":   {[]ctr{{"phonon", "", ""}, {"ratchet", here, ""}, {"transcribe", real, ""}}, stray + "ratchet-transcribe-1 (" + real + "), ratchet-phonon-1 (origin unknown); this checkout is "},
+		"moved checkout": {[]ctr{{"phonon", moved, ""}, {"ratchet", moved, ""}, {"ratchet-edge", moved, own}},
+			stray + "ratchet-phonon-1 (" + moved + "), ratchet-ratchet-1 (" + moved + "), ratchet-ratchet-edge-1 (" + moved + "); this checkout is "},
+		"second edge is another's": {[]ctr{{"ratchet-edge", here, own}, {"ratchet-edge2", here, theirs}}, prefix + "ratchet-ratchet-edge2-1 serves HostSNI(`" + theirs + "`), but "},
+	} {
+		for _, args := range [][]string{{"destroy"}, {"reset"}, {"destroy", "--force"}, {"reset", "--force"}} {
+			t.Run(strings.Join(args, " ")+" "+name, func(t *testing.T) {
+				o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{args: args[1:], stdin: "n\n"})
+				for _, c := range tc.ctrs {
+					n := "ratchet-" + c.name + "-1"
+					o.resources = append(o.resources, res{"container", n, ""})
+					o.labels[n] = "com.docker.compose.project=ratchet\ncom.docker.compose.service=" + c.name + "\n"
+					if c.dir != "" {
+						o.labels[n] += "com.docker.compose.project.working_dir=" + c.dir + "\n"
+					}
+					if c.host != "" {
+						o.labels[n] += "traefik.tcp.routers.ratchet.rule=HostSNI(`" + c.host + "`)\n"
+					}
+				}
+				_, _, out, _ := deployRun(t, o, envFile, args[0])
+				refused := tc.want != "" && len(args) == 1
+				if strings.Contains(out, "[y/N]") == refused || strings.Contains(out, "Refusing to") != refused {
+					t.Errorf("refused want %v:\n%s", refused, out)
+				}
+				if tc.want == "" {
+					if strings.Contains(out, "warning") {
+						t.Errorf("warned about an own stack:\n%s", out)
+					}
+					return
+				}
+				mark := "  * "
+				if !refused {
+					mark = "  warning: "
+				}
+				_, list, _ := strings.Cut(out, mark)
+				list, _, _ = strings.Cut(list, "\n")
+				if !strings.HasPrefix(list, tc.want) || !strings.Contains(list, "you moved the checkout or changed the host), --force goes ahead") {
+					t.Errorf("want first %q:\n%s", tc.want, out)
+				}
+			})
+		}
+	}
+}
+
+// TestComposePromptNamesVolumes (#181): the confirmation names the project's
+// volumes by its label, also one with a name of its own or added by an
+// override, and no other project's; reset names the one it empties.
+func TestComposePromptNamesVolumes(t *testing.T) {
+	label := func(project, vol string) string {
+		return "com.docker.compose.project=" + project + "\ncom.docker.compose.volume=" + vol + "\n"
+	}
+	usual := map[string]string{"ratchet_ratchet-data": label("ratchet", "ratchet-data"), "ratchet_ratchet-hf-cache": label("ratchet", "ratchet-hf-cache")}
+	for name, tc := range map[string]struct {
+		vols           map[string]string // name -> labels
+		env            []string
+		destroy, reset string
+	}{
+		"usual":       {usual, nil, "ratchet_ratchet-data, ratchet_ratchet-hf-cache", "ratchet_ratchet-data"},
+		"own name":    {map[string]string{"mydata": label("ratchet", "ratchet-data"), "extra": label("ratchet", "extra"), "theirs": label("other", "ratchet-data")}, nil, "mydata, extra", "mydata"},
+		"unlabelled":  {map[string]string{"ratchet_ratchet-data": ""}, nil, "ratchet_ratchet-data", "ratchet_ratchet-data"},
+		"two of them": {map[string]string{"a": label("ratchet", "ratchet-data"), "b": label("ratchet", "ratchet-data")}, nil, "a, b", "a, b"},
+		"none":        {nil, nil, "none found", "none found"},
+		"unlisted":    {usual, []string{"STUB_VOLUME_LS_FAIL=1"}, "cannot be listed", "cannot be listed"},
+	} {
+		for action, want := range map[string]string{"destroy": "Volumes: " + tc.destroy, "reset": "Data volume: " + tc.reset} {
+			t.Run(action+" "+name, func(t *testing.T) {
+				o := cleanRun{stdin: "n\n", labels: map[string]string{}, env: tc.env, args: []string{"--force"}, stubData: instance(t, "inst-a", nil)}
+				for v, l := range tc.vols {
+					o.resources = append(o.resources, res{"volume", v, ""})
+					o.labels[v] = l
+				}
+				_, _, out, _ := deployRun(t, o, "RATCHET_PROJECT_NAME=ratchet\n", action)
+				if !strings.Contains(out, want+" [y/N]") {
+					t.Errorf("want %q:\n%s", want, out)
 				}
 			})
 		}

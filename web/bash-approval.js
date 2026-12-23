@@ -158,34 +158,25 @@ export function retiredRuleInfo(rule) {
 // so that only an exact rule covers them (writerCommandNames in Go, compared by a
 // test).
 export const WRITER_COMMANDS = Object.freeze([
-  "7z", "7za", "7zr", "7zz", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash",
-  "captoinfo", "cargo install", "cp", "cpio", "cpp", "csplit", "dd", "debconf-copydb", "docker bake", "docker build", "docker builder build", "docker buildx",
-  "docker compose", "docker container cp", "docker container create", "docker container exec", "docker container export", "docker container run",
-  "docker container runlabel", "docker cp", "docker create", "docker exec", "docker export", "docker image build", "docker image save",
-  "docker plugin install", "docker run", "docker save", "docker service create", "docker stack deploy", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert",
-  "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs", "dpkg-name", "dpkg-shlibdeps", "dpkg-source",
-  "dpkg-split", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit",
-  "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone",
-  "gh run download", "ginstall", "gio", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch",
-  "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip", "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm", "htdigest",
-  "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install", "json5", "kubectl cp", "ldconfig",
-  "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "openssl ca",
-  "openssl rehash", "p7zip", "pacote", "patch", "pax", "pigz", "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "podman bake",
-  "podman build", "podman builder build", "podman buildx", "podman compose", "podman container cp", "podman container create", "podman container exec",
-  "podman container export", "podman container run", "podman container runlabel", "podman cp", "podman create", "podman exec", "podman export",
-  "podman image build", "podman image save", "podman kube play", "podman play kube", "podman plugin install", "podman run", "podman save",
-  "podman service create", "podman stack deploy", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart",
-  "ranlib", "rclone", "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "split", "split-logfile", "ssh-keygen",
-  "streamzip", "strip", "systemd-creds", "tar", "tee", "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "unlz4", "unlzma", "unpigz",
-  "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget", "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz",
-  "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
+  "7z", "7za", "7zr", "7zz", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash", "captoinfo", "cargo install", "cp", "cpio", "cpp",
+  "csplit", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert", "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs",
+  "dpkg-name", "dpkg-shlibdeps", "dpkg-source", "dpkg-split", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit",
+  "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall", "gio", "git clone",
+  "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip", "h2ph", "h2xs",
+  "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install", "json5",
+  "kubectl cp", "ldconfig", "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "p7zip", "pacote", "patch", "pax", "pigz",
+  "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib", "rclone",
+  "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "split", "split-logfile", "ssh-keygen", "streamzip", "strip", "systemd-creds", "tar", "tee",
+  "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget",
+  "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
 ]);
 
 // Programs of which only some forms do that (formCommandNames in Go, compared by a
 // test).
 export const FORM_COMMANDS = Object.freeze([
-  "ab", "apt", "apt-get", "cargo", "curl", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip",
-  "journalctl", "kubectl", "less", "npm", "openssl", "pnpm", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "yarn",
+  "ab", "apt", "apt-get", "bzless", "cargo", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip", "journalctl",
+  "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless", "yarn", "zless",
+  "zstdless", "zstless",
 ]);
 
 // Options that make a form of these programs one of those (formOptions in Go,
@@ -201,8 +192,7 @@ export const FORM_OPTIONS = Object.freeze({
   "gprof": "-s --sum",
   "inotifywait": "-o --outfile",
   "journalctl": "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files",
-  "less": "-o -O --log-file --LOG-FILE",
-  "openssl": "-out --out -reqout --reqout -respout --respout -keyout --keyout -sess_out --sess_out -keylogfile --keylogfile -writerand --writerand -CAcreateserial --CAcreateserial -CAserial --CAserial -certsout --certsout -certout --certout -cacertsout --cacertsout -extracertsout --extracertsout -chainout --chainout -srvcertout --srvcertout -new --new -secret --secret -config --config -engine --engine -provider-path --provider-path",
+  "openssl": "-out --out -reqout --reqout -respout --respout -keyout --keyout -sess_out --sess_out -keylogfile --keylogfile -writerand --writerand -CAcreateserial --CAcreateserial -CAserial --CAserial -certsout --certsout -certout --certout -cacertsout --cacertsout -extracertsout --extracertsout -chainout --chainout -srvcertout --srvcertout -new --new -x509 --x509 -precert --precert -secret --secret -config --config -engine --engine -msgfile --msgfile -provider-path --provider-path -CA --CA -provider --provider",
   "rg": "--pre --pre-glob --hostname-bin",
   "setterm": "-dump --dump -append --append",
   "ss": "-D -K --diag --kill",
@@ -214,50 +204,63 @@ export const FORM_OPTIONS = Object.freeze({
 export const FORM_READS = Object.freeze({
   "apt": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "list search show policy depends rdepends madison help", "values": "-t --target-release"},
   "apt-get": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "indextargets help", "values": "-t --target-release"},
+  "bzless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "docker": {"flags": "-D --debug -v --version --help", "letters": "adfilnpqstv", "options": "--help --all --filter --format --last --latest --no-trunc --quiet --size --sort --noheading --pod --digests --history --type --follow --since --until --tail --timestamps --details --names --stream --no-stream --no-reset --interval --limit --human --time --timeout --signal --ignore --force --volumes --link --depend --no-prune --all-tags --platform --driver --subnet --gateway --ip-range --internal --attachable --ipv6 --label --alias --ip --verbose --no-resolve --raw", "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect", "values": "-c --context -l --log-level"},
   "ip": {"actions": "show list lst sh ls help get", "flags": "-4 -6 -s -stats -statistics -d -details -j -json -p -pretty -o -oneline -br -brief -c -color -h -human -r -resolve -t -timestamp -V -Version --version -help", "subs": "a ad addr address l link r ro rou route ru rule n neigh neighbor neighbour maddr mroute tunnel tunnels netns help", "values": ""},
+  "less": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "lz4less": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "lzless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "openssl": {"flags": "-help --help -version --version -v", "letters": "", "options": "", "paths": "help, version, list, info, errstr, ciphers, speed, prime, rand, passwd, asn1parse, x509, req, crl, crl2pkcs7, pkcs7, pkcs8, pkcs12, verify, ocsp, sess_id, s_client, s_time, storeutl, pkey, pkeyparam, pkeyutl, rsa, rsautl, dsa, dsaparam, dhparam, ec, ecparam, genpkey, genrsa, gendsa, dgst, mac, md5, sha1, sha224, sha256, sha384, sha512, sha3-256, sha3-512, enc, base64, aes-128-cbc, aes-256-cbc", "values": ""},
+  "pager": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "podman": {"flags": "-v --version --help", "letters": "adfilnpqstv", "options": "--help --all --filter --format --last --latest --no-trunc --quiet --size --sort --noheading --pod --digests --history --type --follow --since --until --tail --timestamps --details --names --stream --no-stream --no-reset --interval --limit --human --time --timeout --signal --ignore --force --volumes --link --depend --no-prune --all-tags --platform --driver --subnet --gateway --ip-range --internal --attachable --ipv6 --label --alias --ip --verbose --no-resolve --raw", "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, container exists, image exists, network exists, volume exists, pod ps, pod ls, pod list, pod inspect, pod exists, pod logs, pod top, pod stats, pod stop, pod kill, pod pause, pod unpause, pod rm, pod prune, machine ls, machine list, machine info, machine inspect", "values": "--log-level"},
+  "podman-remote": {"flags": "-v --version --help", "letters": "adfilnpqstv", "options": "--help --all --filter --format --last --latest --no-trunc --quiet --size --sort --noheading --pod --digests --history --type --follow --since --until --tail --timestamps --details --names --stream --no-stream --no-reset --interval --limit --human --time --timeout --signal --ignore --force --volumes --link --depend --no-prune --all-tags --platform --driver --subnet --gateway --ip-range --internal --attachable --ipv6 --label --alias --ip --verbose --no-resolve --raw", "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, container exists, image exists, network exists, volume exists, pod ps, pod ls, pod list, pod inspect, pod exists, pod logs, pod top, pod stats, pod stop, pod kill, pod pause, pod unpause, pod rm, pod prune, machine ls, machine list, machine info, machine inspect", "values": "--log-level"},
   "sqlite3": {"flags": "-ascii --ascii -bail --bail -batch --batch -box --box -column --column -csv --csv -echo --echo -header --header -noheader --noheader -help --help -html --html -ifexists --ifexists -json --json -line --line -list --list -markdown --markdown -nofollow --nofollow -noinit --noinit -quote --quote -readonly --readonly -safe --safe -stats --stats -table --table -tabs --tabs -version --version", "subs": "", "values": ""},
+  "xzless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "zless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "zstdless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
+  "zstless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
 });
 
 // Commands that ask in every form, so that no rule can allow them: a program, or one
 // with a subcommand (alwaysAskCommands in Go, compared by a test).
 export const ALWAYS_ASK_COMMANDS = Object.freeze([
-  ".", "Xvfb", "aarch64", "add-shell", "addgroup", "adduser", "agetty", "alias", "apt-cdrom", "arborist", "arch-chroot", "arm64", "armv7l", "armv8l", "arpd",
-  "ash", "awk", "babeljs-7-node", "babeljs-node", "bash", "bashbug", "bg", "bind", "blkdiscard", "blkzone", "blockdev", "break", "bridge", "builtin",
-  "bundle e", "bundle ex", "bundle exe", "bundle exec", "bunx", "busctl", "busybox", "bwrap", "caller", "capsh", "catatonit", "chage", "chcon", "chcpu",
-  "chfn", "chgpasswd", "chmem", "choom", "chpasswd", "chroot", "chrt", "chsh", "command", "compgen", "complete", "compopt", "continue", "corepack",
-  "coresched", "coreutils", "cpan", "csh", "dash", "dbus-launch", "dbus-run-session", "dcb", "deb-systemd-helper", "deb-systemd-invoke", "debconf",
-  "debconf-apt-progress", "debconf-communicate", "debconf-set-selections", "declare", "delgroup", "deluser", "deno", "devlink", "diff3", "direnv exec",
-  "dirmngr", "dirs", "disown", "doas", "dotnet exec", "dpkg-architecture --command", "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree",
-  "dpkg-maintscript-helper", "dpkg-preconfigure", "dpkg-reconfigure", "dpkg-statoverride", "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval",
-  "ex", "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc", "fcgistarter", "fg", "fish", "flock", "fsck", "fsfreeze", "fstab-decode",
-  "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb", "genl", "genv", "getopts", "getty", "gnice", "gnohup", "gocryptfs",
-  "gocryptfs-xray", "gosu", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent",
-  "gpgconf", "gpgsm", "gprofng", "gprofng-archive", "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd",
-  "groupdel", "groupmod", "grpck", "grpconv", "grpunconv", "gstdbuf", "gtime", "gtimeout", "gxargs", "gyp", "hash", "help", "history", "hostnamectl",
-  "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d", "ionice", "istanbul", "jobs", "kernel-install",
-  "kill", "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup", "lto-dump",
-  "ltrace", "make-first-existing-target", "mapfile", "mawk", "mise edit", "mise en", "mise exec", "mise tool-stub", "mise w", "mise watch", "mise x", "mkfs",
-  "mkhomedir_helper", "mksh", "mkswap", "mount", "mount.fuse", "mount.fuse3", "nano", "nawk", "networkctl", "newgrp", "newusers", "nft", "nice", "node-gyp",
-  "nohup", "npm-arborist", "npx", "nsenter", "nsupdate", "numactl", "nvim", "nyc", "pam-auth-update", "pam_namespace_helper", "pam_timestamp_check",
-  "parallel", "partx", "passwd", "pdb", "pdm run", "perf", "perlbug", "perldoc", "perlthanks", "pico", "pinentry", "pinentry-curses", "pipesz", "pipx run",
-  "pivot_root", "pkexec", "pnpx", "podman unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd", "pwck", "pwconv",
-  "pwhistory_helper", "pwunconv", "pydoc", "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile", "remove-shell", "rmt",
-  "rmt-tar", "rnano", "rotatelogs", "rrsync", "rtcwake", "run-parts", "run0", "runcon", "runuser", "rustup run", "rview", "scalar", "script", "scriptlive",
-  "sdiff", "select-editor", "sensible-browser", "sensible-editor", "sensible-pager", "sensible-terminal", "service", "set", "setarch", "setcap", "setpriv",
-  "setsid", "sg", "sh", "shadowconfig", "shift", "shopt", "socat", "socat-broker.sh", "socat-chain.sh", "socat-mux.sh", "source", "ssh-add", "ssh-agent",
-  "ssh-argv0", "ssh-copy-id", "sshd", "start-stop-daemon", "stdbuf", "strace", "su", "su-exec", "sudo", "sulogin", "suspend", "swaplabel", "swapoff",
-  "swapon", "switch_root", "sysctl", "systemctl", "systemd-cat", "systemd-confext", "systemd-firstboot", "systemd-inhibit", "systemd-machine-id-setup",
-  "systemd-mount", "systemd-notify", "systemd-run", "systemd-socket-activate", "systemd-stdio-bridge", "systemd-sysext", "systemd-sysusers",
-  "systemd-tmpfiles", "systemd-tty-ask-password-agent", "systemd-umount", "tape", "taskset", "tc", "tcsh", "time", "timedatectl", "timeout", "times", "tini",
-  "tini-static", "tipc", "tmux", "toybox", "trap", "type", "typeset", "uclampset", "ulimit", "umask", "umount", "unalias", "uname26", "unbuffer",
-  "unix_chkpwd", "unix_update", "unset", "unshare", "unzipsfx", "update-ca-certificates", "update-fonts-alias", "update-fonts-dir", "update-fonts-scale",
-  "update-passwd", "update-rc.d", "update-shells", "useradd", "userdel", "usermod", "uv run", "uv tool run", "uv tool uvx", "uv uvx", "uvx", "valgrind",
-  "varlinkctl", "vdpa", "vi", "view", "vigr", "vim", "vim.tiny", "vipw", "wait", "watch", "wipefs", "x86_64", "xargs", "xkbevd", "xvfb-run", "zramctl", "zsh",
+  ".", "Xvfb", "aarch64", "add-shell", "addgroup", "adduser", "agetty", "alias", "apt-cdrom", "arborist", "arch-chroot", "arm64", "armv7l", "armv8l", "arpd", "ash", "awk", "babeljs-7-node",
+  "babeljs-node", "bash", "bashbug", "bg", "bind", "blkdiscard", "blkzone", "blockdev", "break", "bridge", "builtin", "bundle e", "bundle ex", "bundle exe", "bundle exec", "bunx", "busctl",
+  "busybox", "bwrap", "caller", "capsh", "catatonit", "chage", "chcon", "chcpu", "chfn", "chgpasswd", "chmem", "choom", "chpasswd", "chroot", "chrt", "chsh", "command", "compgen", "complete",
+  "compopt", "continue", "corepack", "coresched", "coreutils", "cpan", "csh", "dash", "dbus-launch", "dbus-run-session", "dcb", "deb-systemd-helper", "deb-systemd-invoke", "debconf",
+  "debconf-apt-progress", "debconf-communicate", "debconf-set-selections", "declare", "delgroup", "deluser", "deno", "devlink", "diff3", "direnv exec", "dirmngr", "dirs", "disown", "doas",
+  "dotnet exec", "dpkg-architecture --command", "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree", "dpkg-maintscript-helper", "dpkg-preconfigure", "dpkg-reconfigure", "dpkg-statoverride",
+  "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval", "ex", "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc", "fcgistarter", "fg", "fish", "flock", "fsck",
+  "fsfreeze", "fstab-decode", "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb", "genl", "genv", "getopts", "getty", "gnice", "gnohup", "gocryptfs", "gocryptfs-xray", "gosu",
+  "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm", "gprofng", "gprofng-archive",
+  "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd", "groupdel", "groupmod", "grpck", "grpconv", "grpunconv", "gstdbuf", "gtime", "gtimeout",
+  "gxargs", "gyp", "hash", "help", "history", "hostnamectl", "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d", "ionice", "istanbul", "jobs",
+  "kernel-install", "kill", "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup", "lto-dump", "ltrace",
+  "make-first-existing-target", "mapfile", "mawk", "mise edit", "mise en", "mise exec", "mise tool-stub", "mise w", "mise watch", "mise x", "mkfs", "mkhomedir_helper", "mksh", "mkswap", "mount",
+  "mount.fuse", "mount.fuse3", "nano", "nawk", "networkctl", "newgrp", "newusers", "nft", "nice", "node-gyp", "nohup", "npm-arborist", "npx", "nsenter", "nsupdate", "numactl", "nvim", "nyc",
+  "pam-auth-update", "pam_namespace_helper", "pam_timestamp_check", "parallel", "partx", "passwd", "pdb", "pdm run", "perf", "perlbug", "perldoc", "perlthanks", "pico", "pinentry", "pinentry-curses",
+  "pipesz", "pipx run", "pivot_root", "pkexec", "pnpx", "podman unshare", "podman-remote unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd", "pwck", "pwconv",
+  "pwhistory_helper", "pwunconv", "pydoc", "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile", "remove-shell", "rmt", "rmt-tar", "rnano", "rotatelogs", "rrsync",
+  "rtcwake", "run-parts", "run0", "runcon", "runuser", "rustup run", "rview", "scalar", "script", "scriptlive", "sdiff", "select-editor", "sensible-browser", "sensible-editor", "sensible-pager",
+  "sensible-terminal", "service", "set", "setarch", "setcap", "setpriv", "setsid", "sg", "sh", "shadowconfig", "shift", "shopt", "socat", "socat-broker.sh", "socat-chain.sh", "socat-mux.sh",
+  "source", "ssh-add", "ssh-agent", "ssh-argv0", "ssh-copy-id", "sshd", "start-stop-daemon", "stdbuf", "strace", "su", "su-exec", "sudo", "sulogin", "suspend", "swaplabel", "swapoff", "swapon",
+  "switch_root", "sysctl", "systemctl", "systemd-cat", "systemd-confext", "systemd-firstboot", "systemd-inhibit", "systemd-machine-id-setup", "systemd-mount", "systemd-notify", "systemd-run",
+  "systemd-socket-activate", "systemd-stdio-bridge", "systemd-sysext", "systemd-sysusers", "systemd-tmpfiles", "systemd-tty-ask-password-agent", "systemd-umount", "tape", "taskset", "tc", "tcsh",
+  "time", "timedatectl", "timeout", "times", "tini", "tini-static", "tipc", "tmux", "toybox", "trap", "type", "typeset", "uclampset", "ulimit", "umask", "umount", "unalias", "uname26", "unbuffer",
+  "unix_chkpwd", "unix_update", "unset", "unshare", "unzipsfx", "update-ca-certificates", "update-fonts-alias", "update-fonts-dir", "update-fonts-scale", "update-passwd", "update-rc.d",
+  "update-shells", "useradd", "userdel", "usermod", "uv run", "uv tool run", "uv tool uvx", "uv uvx", "uvx", "valgrind", "varlinkctl", "vdpa", "vi", "view", "vigr", "vim", "vim.tiny", "vipw", "wait",
+  "watch", "wipefs", "x86_64", "xargs", "xkbevd", "xvfb-run", "zramctl", "zsh",
 ]);
 
 // The only words that do not always ask behind these programs: subcommands, and
 // for interpreters options in the place of the script (readFirstWords in Go,
-// compared by a test).
+// compared by a test). READ_GIT_ACTIONS has the second word of those subcommands of
+// git that need one; behind a "-" stand the options they take without one (readGitActions in Go).
+export const READ_GIT_ACTIONS = Object.freeze({
+  "remote": "- -v --verbose get-url show",
+  "stash": "- list pop push show",
+  "worktree": "list",
+});
 export const READ_FIRST_WORDS = Object.freeze({
   "bun": "--version -V --help",
   "git": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
@@ -376,6 +379,15 @@ function alwaysAsks(pattern) {
   }
   if (!Object.hasOwn(READ_FIRST_WORDS, prog) || !args[0]) return "";
   const read = READ_FIRST_WORDS[prog].split(" ");
+  if (["git", "hub"].includes(prog) && Object.hasOwn(READ_GIT_ACTIONS, args[0]) && args.length > 1) {
+    const actions = READ_GIT_ACTIONS[args[0]].split(" ");
+    const word = args[1];
+    let known = actions.includes(word);
+    if (word.startsWith("-") && actions.includes("-")) {
+      known = word === "-" || word === "--" || (word.startsWith("--") ? actions.some((a) => a.startsWith(word.split("=")[0])) : [...word.slice(1)].every((c) => actions.includes(`-${c}`)));
+    }
+    return known ? "" : `${prog} ${args[0]} ${word}`;
+  }
   if (args[0].startsWith("-") !== read[0].startsWith("-") || read.includes(args[0])) return "";
   return `${prog} ${args[0]}`;
 }
@@ -388,13 +400,42 @@ export function noEffectRuleNote(rule) {
   return what ? `Has no effect: ${visibleText(what)} always asks, and no rule can allow it.` : null;
 }
 
+// hasUnlistedOption is like subcommandForms.reads in Go.
+function hasUnlistedOption(read, args) {
+  if (!read.options) return false;
+  const options = read.options.split(" ");
+  const bundle = new RegExp(`^-[${read.letters}]+([0-9=]|$)`);
+  return args.some((a) => a.length > 1 && a.startsWith("-") && !(a.startsWith("--") ? options.includes(a.split("=")[0]) : bundle.test(a)));
+}
+
+// listedSubcommand says of the words behind docker, podman and openssl whether their
+// subcommand is on the list (true), is not (false), or is not complete (null). Like
+// subcommandForms.unlisted in Go.
+function listedSubcommand(read, args) {
+  const has = (list, word) => word !== "" && list.split(" ").includes(word);
+  let i = 0;
+  for (; i < args.length && args[i].startsWith("-"); i++) {
+    const option = args[i].split("=")[0];
+    if (has(read.values, option)) {
+      if (option === args[i]) i++;
+    } else if (!has(read.flags, args[i])) {
+      return false;
+    }
+  }
+  if (i >= args.length) return null;
+  const paths = read.paths.split(", ");
+  if (paths.includes(args[i])) return !hasUnlistedOption(read, args.slice(i + 1));
+  if (args[i] === "" || !paths.some((p) => p.startsWith(`${args[i]} `))) return false;
+  return i + 1 < args.length ? paths.includes(`${args[i]} ${args[i + 1]}`) && !hasUnlistedOption(read, args.slice(i + 2)) : null;
+}
+
 // needsExactRule reports whether every command that begins with these words is a form
 // that only an exact rule covers. When in doubt it returns false.
 function needsExactRule(prog, args) {
   if (Object.hasOwn(FORM_OPTIONS, prog)) {
     const options = FORM_OPTIONS[prog].split(" ");
     const end = prog === "cargo" ? args.indexOf("--") : -1;
-    return (end < 0 ? args : args.slice(0, end)).some((a) => options.includes(a.split("=")[0]));
+    if ((end < 0 ? args : args.slice(0, end)).some((a) => options.includes(a.split("=")[0]))) return true;
   }
   if (["npm", "pnpm", "yarn"].includes(prog)) {
     const end = args.indexOf("--");
@@ -402,6 +443,8 @@ function needsExactRule(prog, args) {
   }
   if (!Object.hasOwn(FORM_READS, prog)) return false;
   const read = FORM_READS[prog];
+  if (read.words) return args.some((a) => /^[-+]/.test(a) && !new RegExp(read.words).test(a));
+  if (read.paths) return listedSubcommand(read, args) === false;
   const has = (list, word) => list.split(" ").includes(word);
   for (let i = 0; i < args.length; i++) {
     const option = args[i].split("=")[0];
@@ -427,6 +470,7 @@ export function writerRuleNote(rule) {
   if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule) || noEffectRuleNote(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
+  if (ALWAYS_ASK_COMMANDS.includes(start)) return `Does not apply to ${start} itself: it always asks, and no rule can allow it.`;
   // The gate goes by the name of the program, without its folder.
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
   start = start.replace(/^[^ ]*\//, "").replace(/^[^ ]+(?= )/, usualProgramName);
@@ -438,13 +482,14 @@ export function writerRuleNote(rule) {
   }
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
   const strong = "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
+  const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards. No rule can allow a command that always asks (such as npx or git stash drop).";
   const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
   const begins = (name) => start.startsWith(`${name} `);
   if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args))) return strong;
   if (/^cargo (?:[^ -][^ ]* )*-- /.test(start)) return null; // the rest is for the program that cargo runs
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
-  if (WRITER_COMMANDS.some(reaches)) return strong;
+  if (WRITER_COMMANDS.some(reaches)) return broad;
   const part = FORM_COMMANDS.find(reaches);
   return part ? weak(part) : null;
 }
@@ -851,7 +896,7 @@ export function alwaysAllowUnavailableNote(prompt) {
   if (prompt.allow_pattern_exact_only && !prompt.matched_rule_pattern) {
     return "Always-allow is not offered: a command that can write files or start another program is covered by an Allow rule only when it is the whole command, and all of it is fixed text. Approve runs it once.";
   }
-  return "Always-allow is not offered: part of it is only known when it runs (a variable, wildcard, substitution or here-document), and Allow rules only cover fixed text. Approve runs it once.";
+  return "Always-allow is not offered: part of it is not fixed text (a variable, wildcard, substitution, braces or here-document), and Allow rules only cover fixed text. Approve runs it once.";
 }
 
 // commandBlockHTML shows a whole command. It is a finished .code-block, because

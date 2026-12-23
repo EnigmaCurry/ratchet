@@ -22,6 +22,8 @@ var controlPathSamples = []string{
 	"~/.gitconfig", "$HOME/.gitconfig", `"$HOME/.gitconfig"`, `"$HOME"/.gitconfig`, "${HOME}/.gitconfig", "/workspace/home/.gitconfig", "/workspace//home/./.gitconfig", "'/workspace/home/.gitconfig'", `~/.git"config"`,
 	"~/.config/git/config", "~/.config/git/attributes", "~/.ssh/config", "~/.ssh/authorized_keys", "~/.ssh/rc", "~/.curlrc", "~/.config/curlrc", "~/.sqliterc", "~/.config/sqlite3/sqliterc", "~/.wgetrc", "~/.config/wget/wgetrc", "~/.netrc",
 	"~/.kube/config", "~/.config/doctl/config.yaml", "~/.config/kube/x", "~/.config/rsync/x", "~/.terraformrc", "~/.popt", "~/.config/popt", "~/.config/gh/config.yml",
+	"~/.docker/config.json", "~/.docker/cli-plugins/docker-zz", ".docker/config.json", "~/.config/containers/containers.conf", "/etc/containers/containers.conf", "/etc/docker/daemon.json", "/usr/libexec/docker/cli-plugins/docker-zz",
+	"~/.npmrc", ".npmrc", ".yarnrc.yml", "~/.cargo/config.toml", ".cargo/config", "~/.config/pnpm/rc", "~/.local/share/gh/extensions/gh-zz/gh-zz",
 	"~/.local/bin/git", ".local/bin/git", "$PWD/.git/config", "/etc/gitconfig", "/etc/ssh/ssh_config", "/etc/wgetrc",
 }
 

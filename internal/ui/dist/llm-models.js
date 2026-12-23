@@ -172,6 +172,11 @@ export function resolveEffectiveModelId(modelId, llmData, me) {
  * when unknown/inaccessible.
  */
 export function resolveModelEndpointGroup(llmData, modelId, me) {
+  // The account default counts by its endpoint even while it is disabled, as
+  // in the server's model.AreConfiguredModelsCrossEndpoint.
+  if (!String(modelId || "").trim() && llmData && llmData.default_endpoint_group) {
+    return String(llmData.default_endpoint_group).trim();
+  }
   const effId = resolveEffectiveModelId(modelId, llmData, me);
   if (!effId) return "";
   const m = findAccessibleModel(llmData, effId);

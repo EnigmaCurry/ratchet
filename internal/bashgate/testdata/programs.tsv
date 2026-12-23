@@ -105,7 +105,7 @@ bzfgrep	plain	bzip2	image
 bzgrep	plain	bzip2	image
 bzip2	writer	bzip2	image
 bzip2recover	writer	bzip2	image
-bzless	plain	bzip2	image
+bzless	tabled	bzip2	image	like less
 bzmore	plain	bzip2	image
 c++	plain	g++-14-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
 c++filt	plain	binutils	image
@@ -184,7 +184,7 @@ dirname	plain	coreutils	image
 dmesg	plain	util-linux	image
 dnsdomainname	plain	hostname	image
 dnstap-read	plain	bind9-dnsutils	image
-docker	tabled	docker-ce-cli	image	run, create, exec, cp, build, compose, buildx, save and the like ask, unless an exact rule covers the whole call
+docker	tabled	docker-ce-cli	image	a subcommand that is not on the list (run, start, exec, cp, build, ...) asks, unless an exact rule covers the whole call
 doctl	tabled	-	image
 domainname	plain	hostname	image
 dpkg	writer	dpkg	image
@@ -399,7 +399,7 @@ ld.so	starter	libc-bin	image
 ldattach	asks	util-linux	image
 ldconfig	writer	libc-bin	image
 ldd	plain	libc-bin	image	starts the loader on the file
-less	tabled	less	image	-o writes a log
+less	tabled	less	image	-o writes a log, +CMD runs a command of less
 lessecho	plain	less	image
 lessfile	plain	less	image
 lesskey	writer	less	image
@@ -439,7 +439,7 @@ lzdiff	plain	xz-utils	image
 lzegrep	plain	xz-utils	image
 lzfgrep	plain	xz-utils	image
 lzgrep	plain	xz-utils	image
-lzless	plain	xz-utils	image
+lzless	tabled	xz-utils	image	like less
 lzma	writer	xz-utils	image
 lzmainfo	plain	xz-utils	image
 lzmore	plain	xz-utils	image
@@ -499,10 +499,10 @@ nyc	starter	node-istanbul	image
 objcopy	writer	binutils	image
 objdump	plain	binutils	image
 od	plain	coreutils	image
-openssl	tabled	openssl	image	-out and other options name an output file
+openssl	tabled	openssl	image	-out and other options name an output file; a subcommand that is not on the list asks
 p7zip	writer	7zip	image
 pacote	writer	npm	image
-pager	plain	less	image
+pager	tabled	less	image	like less
 pam-auth-update	asks	libpam-runtime	image
 pam_getenv	plain	libpam-runtime	image
 pam_namespace_helper	asks	libpam-modules-bin	image
@@ -877,7 +877,7 @@ xzdiff	plain	xz-utils	image
 xzegrep	plain	xz-utils	image
 xzfgrep	plain	xz-utils	image
 xzgrep	plain	xz-utils	image
-xzless	plain	xz-utils	image
+xzless	tabled	xz-utils	image	like less
 xzmore	plain	xz-utils	image
 yes	plain	coreutils	image
 ypdomainname	plain	hostname	image
@@ -897,12 +897,12 @@ zipgrep	plain	unzip	image
 zipinfo	plain	unzip	image
 zipnote	writer	zip	image
 zipsplit	writer	zip	image
-zless	plain	gzip	image
+zless	tabled	gzip	image	like less
 zmore	plain	gzip	image
 znew	writer	gzip	image
 zramctl	asks	util-linux	image
 zstd	writer	zstd	image
 zstdcat	writer	zstd	image
 zstdgrep	plain	zstd	image
-zstdless	plain	zstd	image
+zstdless	tabled	zstd	image	like less
 zstdmt	writer	zstd	image

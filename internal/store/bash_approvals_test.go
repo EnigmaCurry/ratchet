@@ -237,7 +237,7 @@ func TestBashApprovalsLifecycleRacesEncryptionAndCleanup(t *testing.T) {
 		t.Fatalf("CreateTask: %v", err)
 	}
 
-	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	exp := now.Add(24 * time.Hour)
 	payload := model.BashApprovalPayload{
 		Tool:             model.BashApprovalToolBash,

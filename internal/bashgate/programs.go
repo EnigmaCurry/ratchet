@@ -19,7 +19,7 @@ import (
 // programAliases are other names of programs that the gate treats specially.
 // Such a command is read as if it had the usual name.
 var programAliases = map[string]string{
-	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar",
+	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar", "podman-remote": "podman",
 	// GNU programs under the names they have next to others
 	"gcp": "cp", "gmv": "mv", "gln": "ln", "grm": "rm", "ginstall": "install", "gtee": "tee", "gdd": "dd", "gtruncate": "truncate", "gpatch": "patch", "gtar": "tar", "glink": "link",
 	"gsort": "sort", "gshuf": "shuf", "gsplit": "split", "gcsplit": "csplit", "guniq": "uniq", "gfind": "find", "gtouch": "touch", "gchmod": "chmod",
@@ -207,10 +207,6 @@ var startingSubcommands = map[string]string{
 	"dpkg-architecture": "-c, --command",
 }
 
-// What runs in a container is as hidden as behind any other starter, and it can
-// have the folders of the host.
-const containerCommands = "run, create, exec, cp, build, compose, buildx, container run, container create, container exec, container cp, image build, builder build, service create, stack deploy, save, image save, export, container export, bake, plugin install, container runlabel"
-
 // commandTable lists the subcommands of a program that start nothing but what the
 // project's own files name, and its harmless options. The program takes options
 // anywhere, so its command is read to the end, and any other option asks: some
@@ -278,13 +274,15 @@ func programClassOf(prog string) programClass {
 	_, output := outputOptionTables[prog]
 	_, forms := optionFormTables[prog]
 	_, hidden := hiddenSubcommands[prog]
+	_, subs := subcommandTables[prog]
+	less := hasField(lessPrograms, prog)
 	_, apt := aptTables[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, forms, hidden, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, hidden, subs, less, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
 	case fileWriters[prog]:
 		return classWriter

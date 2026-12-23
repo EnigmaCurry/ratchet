@@ -95,7 +95,10 @@ mark	npm test -- *	npm test -- --watch=false
 mark	ip *	ip link set lo down
 mark	sqlite3 *	sqlite3 a.db .tables
 mark	gh alias *	gh alias set a '!x'
--	docker ps *
--	docker --context x logs *
--	docker container ls *
--	podman images *
+mark	docker ps *	docker ps -H h
+mark	docker --context x logs *	docker --context x logs --frob c
+mark	docker container ls *	docker container ls --frob
+mark	docker start *	docker start -ai c
+mark	openssl cms *	openssl cms -sign -signer s
+mark	zless *	zless -o m a
+mark	podman images *	podman images --runtime ./x

@@ -34,16 +34,19 @@ const podHome = model.PodHome
 var controlNames = map[string]bool{
 	".git": true, ".gitmodules": true, ".gitattributes": true, ".gitconfig": true,
 	".ssh": true, ".curlrc": true, "_curlrc": true, ".wgetrc": true, ".netrc": true, "_netrc": true,
+	".docker": true, ".dockercfg": true, // plugins, contexts and credential helpers
+	".npmrc": true, ".yarnrc": true, ".yarnrc.yml": true, // script-shell, yarnPath
 	".kube": true, ".terraformrc": true, ".terraform.d": true,
 	".popt":    true, // rsync: option aliases, which can name programs
 	".lesskey": true, ".lessfilter": true, ".sqliterc": true,
 }
 
 // controlConfigPrefixes are names below a .config folder, by their start.
-var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt", "sqlite3"}
+var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt", "sqlite3", "containers", "pnpm"}
 
 // controlEtcPrefixes are system-wide settings of the same programs.
-var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/ssh", "/etc/wgetrc", "/etc/curlrc", "/etc/popt", "/etc/rsync", "/etc/kubernetes"}
+var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/ssh", "/etc/wgetrc", "/etc/curlrc", "/etc/popt", "/etc/rsync", "/etc/kubernetes",
+	"/etc/docker", "/usr/libexec/docker", "/usr/lib/docker", "/usr/local/libexec/docker", "/usr/local/lib/docker", "/etc/containers", "/etc/ssl/openssl", "/etc/apt"}
 
 var gitHookNames = map[string]bool{
 	"applypatch-msg": true, "pre-applypatch": true, "post-applypatch": true, "pre-commit": true, "pre-merge-commit": true,
@@ -212,6 +215,9 @@ func isToolControlPath(p string) bool {
 					return true
 				}
 			}
+		case c == ".cargo" && !last && strings.HasPrefix(comps[i+1], "config"),
+			c == "gh" && !last && comps[i+1] == "extensions":
+			return true
 		case c == "hooks" && !last && gitHookNames[comps[i+1]]:
 			return true
 		case strings.HasPrefix(c, ".") && strings.ContainsAny(c, "*?["):

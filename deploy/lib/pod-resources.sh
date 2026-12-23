@@ -478,6 +478,20 @@ pr_rm() {
     return 0
 }
 
+# pr_data_there — true when $DATA_REAL is still the directory pr_resolve_data
+# found, and not another one, a link or nothing.
+pr_data_there() { [[ "$(stat -c %d:%i -- "$DATA_REAL" 2>/dev/null)" == "$DATA_INODE" ]]; }
+
+# pr_left_data — report that the data directory could not all be deleted. When
+# something else is at its path by now, that is not where to look for the rest.
+pr_left_data() {
+    if pr_data_there; then
+        PR_LEFT+=("data $DATA_REAL")
+    else
+        PR_LEFT+=("data the directory that was at $DATA_REAL" "moved $DATA_REAL")
+    fi
+}
+
 # pr_empty_data [FIND_TEST...] — delete what is in the directory
 # pr_resolve_data found (what FIND_TEST picks of it). It enters the directory,
 # makes sure that it is the one that was checked, and deletes relative to it: a
@@ -493,9 +507,20 @@ pr_empty_data() {
     case "$rc" in
         0) return 0 ;;
         3) PR_LEFT+=("moved $DATA_REAL") ;;
-        *) PR_LEFT+=("data $DATA_REAL") ;;
+        *) pr_left_data ;;
     esac
     return 1
+}
+
+# pr_note_changed — after the wipe, report what is at the path by now, or where
+# the path as given leads, when that is not the directory pr_resolve_data found:
+# it was changed meanwhile and is left alone.
+pr_note_changed() {
+    if [[ -e "$DATA_REAL" || -L "$DATA_REAL" ]] && ! pr_data_there; then
+        pr_listed "moved $DATA_REAL" "${PR_LEFT[@]}" || PR_LEFT+=("moved $DATA_REAL")
+    fi
+    [[ "$DATA_GIVEN" != "$DATA_REAL" && ( -e "$DATA_GIVEN" || -L "$DATA_GIVEN" ) ]] || return 0
+    if [[ "$(pr_real "$DATA_GIVEN")" != "$DATA_REAL" ]]; then PR_LEFT+=("relinked $DATA_GIVEN"); fi
 }
 
 # pr_wipe_data — delete the data directory pr_resolve_data found and, when it
@@ -513,23 +538,18 @@ pr_wipe_data() {
         fi
         return 0
     fi
-    if [[ -L "$DATA_GIVEN" ]]; then
-        if [[ "$(pr_real "$DATA_GIVEN")" == "$DATA_REAL" ]]; then
-            link="true"
-        else
-            echo "  keeping the link $DATA_GIVEN: it no longer leads to $DATA_REAL"
+    if [[ -L "$DATA_GIVEN" && "$(pr_real "$DATA_GIVEN")" == "$DATA_REAL" ]]; then link="true"; fi
+    # rmdir: only ever an empty directory, whatever is at that path now.
+    if pr_empty_data; then
+        if ! rmdir -- "$DATA_REAL"; then
+            if pr_data_there; then PR_LEFT+=("data $DATA_REAL"); else PR_LEFT+=("moved $DATA_REAL"); fi
+        # With the data gone the link leads nowhere, unless it was changed.
+        elif [[ "$link" == "true" && -L "$DATA_GIVEN" && ! -e "$DATA_GIVEN" ]] && ! rm -f -- "$DATA_GIVEN"; then
+            PR_LEFT+=("data $DATA_GIVEN")
+            return 0
         fi
     fi
-    pr_empty_data || return 0
-    # Only ever an empty directory, whatever is at that path now.
-    if ! rmdir -- "$DATA_REAL"; then
-        PR_LEFT+=("data $DATA_REAL")
-        return 0
-    fi
-    # With the data gone the link leads nowhere, unless it was changed.
-    if [[ "$link" == "true" && -L "$DATA_GIVEN" && ! -e "$DATA_GIVEN" ]]; then
-        rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
-    fi
+    pr_note_changed
 }
 
 # pr_report_left — print the instance id and each thing in PR_LEFT, with the
@@ -544,13 +564,17 @@ pr_report_left() {
                 l="${l#* }"
                 echo "  left $l: could not tell whose it is; if it is this instance's: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
             "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
-            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it and delete it by hand" ;;
+            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it" ;;
+            "relinked "*) echo "  left ${l#* } alone: it changed while this ran and no longer leads to $DATA_REAL; look at where it leads" ;;
             "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
             *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
         esac
     done
     [[ ${#PR_LEFT[@]} -eq 0 ]]
 }
+
+# pr_join — the stdin lines as one, separated by ", ".
+pr_join() { awk 'NR > 1 { printf ", " } { printf "%s", $0 }'; }
 
 # pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.
 pr_dedup() { awk 'NF && !seen[$0]++'; }

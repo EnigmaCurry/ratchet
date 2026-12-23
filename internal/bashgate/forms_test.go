@@ -25,6 +25,8 @@ var startingForms = []string{
 	"sqlite3 a.db .tables", "sqlite3 a.db ' .dump'", "sqlite3 .s.db .tables", "sqlite3 a.db ./x", "sqlite3 a.db \"select 1\n  .shell x\"", "sqlite3 a.db 'select \"\\174\"'", "sqlite3 -cmd .tables a.db 'select 1'", "sqlite3 -separator '\\t' a.db 'select 1'",
 	"sqlite3 a.db \"create virtual table t using zipfile('m')\"", "sqlite3 a.db \"select readfile('m')\"", "sqlite3 a.db \"select fts3_tokenizer('x')\"",
 	"fd --e touch m", "rg --pr=./x a", "rg --h ./x a", "cargo --c a=b build", "docker save -o f a", "docker image save a", "docker bake", "docker plugin install a", "docker container runlabel install a", "podman container runlabel install a", "gh config set pager ./x",
+	"podman ps --runtime ./x", "podman info --conmon=./x", "podman ps --out f", "podman ps -aH", "docker ps -H h", "docker ps -aHx", "podman ps --url u", "docker inspect -- c", "podman images --root d", "podman container ls --config d", "podman-remote run a", "podman-remote ps --out f",
+	"docker start -ai c", "docker attach c", "docker plugin enable a", "docker context export x f", "docker load", "docker sbom a", "docker frob", "docker --frob ps", "docker --config d ps", "docker container start c", "docker '' ps", "docker context create x", "podman push a", "podman machine ssh ls", "podman generate systemd -f c", "podman --runtime ./x ps", "podman play kube f",
 	"sqlite3 s.sql", "sqlite3 s.TXT 'select 1'", "sqlite3 './a b.sql'", "sqlite3 a.db s.sql", "sqlite3 a.db ./s.txt", "sqlite3 a.db x.y", "sqlite3 a.db -", "sqlite3 - 'select 1'", "sqlite3 -- a.db 'select 1'", "sqlite3 a.db 'select 1' 'select 2'", "sqlite3 a.db 'select 1' -init f",
 	"sqlite3 -cmd 'select 1' a.db 'select 2'", "sqlite3 -separator , a.db 'select 1'", "sqlite3 -vfs unix a.db", "sqlite3 -nullvalue x a.db", "sqlite3 -newline x a.db", "sqlite3 --init f a.db", "sqlite3 -csv=1 a.db", "sqlite3 -interactive a.db", "sqlite3 -A a.db",
 	"npm test -- --watch=false", "npm run lint -- --fix", "pnpm test -- -x", "yarn build -- --out=x",
@@ -33,7 +35,7 @@ var startingForms = []string{
 // unreadForms ask in any case: they start what stands behind them, or part of them
 // is not in the command.
 var unreadForms = []string{
-	"mise edit", "mise -C d watch t", "mise tool-stub f", "podman unshare a", "ip $X", "ip addr $X", "docker $X a", "gh $X", "cargo --config=$X build",
+	"mise edit", "mise -C d watch t", "mise tool-stub f", "podman unshare a", "ip $X", "ip addr $X", "docker $X a", "docker logs $C", "podman ps {--runtime,./x}", "docker rm $(docker ps -aq)", "gh $X", "cargo --config=$X build",
 	"sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "echo .shell x | sqlite3 a.db", "sqlite3 a.db < f", "sqlite3 < f", "sqlite3 -json a.db < f", "sqlite3 {-init,f} a.db", "npm test -- $X", "npm frob", "npm --frob test", "npm run env -- --x",
 }
 
@@ -41,8 +43,8 @@ var unreadForms = []string{
 var readingForms = []string{
 	"fd", "fd -e go x", "fd -tf -d 2 . src", "fd -e x", "fd --extension go", "fd --exclude x", "rg a", "rg -n --pretty a .", "rg -x a", "rg \"$P\" .",
 	"tree -L 2", "tree -a src", "less a", "less -R a", "file a", "file -b --mime-type a", "file --mime a", "ss -tlnp", "ss -H -t", "journalctl -u x -n 5", "eslint src", "eslint --fix-dry-run src",
-	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a",
-	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls",
+	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a", "openssl sha256 a", "openssl enc -base64 -in a", "openssl list -providers", "openssl verify -CAfile a b", "openssl -version", "less +G a", "less +20 a", "less ++F a", "less -NRSXFi a", "less -j5 -x4 -z-4 a", "less --no-init --chop-long-lines -- a", "less -", "less -LV", "zless a", "pager -R a",
+	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls", "docker", "docker container", "docker --version", "docker --context=x ps", "docker --context x -D images", "docker pull a", "docker stop c", "docker restart c", "docker rmi a", "docker network create n", "docker volume ls", "docker logs \"$C\"", "docker ps -aq --no-trunc --filter name=x", "docker logs -fn50 c", "docker ps --format {{.Names}}", "docker inspect --format={{.Id}} c", "kubectl get po -o={.items}", "docker inspect -f {{.State.Status}} c", "docker logs -f --tail=5 c", "docker rm -fv c", "podman images -n --format json", "docker stats --no-stream", "podman pod ps", "podman image exists a",
 	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
 	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
 	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 ./a.db 'select 1'", "sqlite3 ../b/a.db 'select a.b from a'", "sqlite3 .a.db 'select 1'", "sqlite3 .data.db", "sqlite3 --readonly --safe -json a.db 'select 1'", "sqlite3 my.db 'select x from t where f = 1.5'", "sqlite3 a.sqlite 'select t.name from t'", "sqlite3 a.db 'pragma user_version;'", "sqlite3 -header -csv a.db 'select 1'",
@@ -91,11 +93,14 @@ func TestFormsThatStartOrWrite(t *testing.T) {
 func TestWordsThatBecomeMany(t *testing.T) {
 	var progs []string
 	for prog := range optionFormTables {
+		if prog == "openssl" {
+			prog = "openssl rand"
+		}
 		progs = append(progs, prog)
 	}
 	progs = append(progs, "cargo build", "cargo test", "kubectl get po", "kubectl logs", "kubectl kustomize", "kubectl cluster-info dump")
-	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "\\-o}", "\\{-o,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X", "[-]-exec", "[-]o", "?", "?-exec", "-*", "-?", "--*c", "[a-z].go", "-- [-]x", "{-,a}*"}
-	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "'$X'", "*", "*.go", "src/*.go", "./[-]x", "./?", "a?", "a[-]", "'[-]x'", "\\?a", "\"-*\""}
+	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "--{a..b}={.x}", "\\-*", "\\{$X,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X", "[-]-exec", "[-]o", "?", "?-exec", "-*", "-?", "--*c", "[a-z].go", "-- [-]x", "{-,a}*"}
+	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "'$X'", "*", "*.go", "src/*.go", "./[-]x", "./?", "a?", "a[-]", "'[-]x'", "\\?a", "\"-*\"", "\\{-o,f}", "\\{a,b}", "\\[a]*", "\\?*", "\\[a]{b,c}", "{{.Names}}", "{.items}", "{a}"}
 	for _, prog := range progs {
 		for _, w := range many {
 			cmd := prog + " a " + w
@@ -128,9 +133,9 @@ func TestManyWordsAdvice(t *testing.T) {
 		{`rg "$@"`, "also in double quotes, and one of them an option that starts a program or writes a file; the gate does not check what that does. Write the words out.", "rg a b"},
 		{`cargo test -- "$@"`, "does. Write the words out.", "cargo test -- a b"},
 		{"rg foo {src,web}", "does. Write the words out, or put quotes around them if the braces are meant as they stand.", "rg foo src web"},
-		{"kubectl get po -o={.items}", "or put quotes around them if the braces are meant as they stand.", "kubectl get po -o='{.items}'"},
+		{"kubectl get po -o={.items,.kind}", "or put quotes around them if the braces are meant as they stand.", "kubectl get po -o='{.items}'"},
 		{"rg foo ?.go", "does. Write ./ in front of it for file names, or put quotes around it if it is meant as it stands.", "rg foo ./?.go"},
-		{"rg -g*.go foo", "or put quotes around it if it is meant as it stands.", "rg -g'*.go' foo"},
+		{"rg -g*.go foo", "does. Put quotes around it if it is meant as it stands, or write ./ in front of it for file names.", "rg -g'*.go' foo"},
 	} {
 		if d := judgeIn(t, c.cmd, "", nil, nil); d.Action != ActionAsk || !strings.HasSuffix(d.Reason, c.advice) {
 			t.Errorf("%q: %s, %s", c.cmd, d.Action, d.Reason)
@@ -145,7 +150,7 @@ func TestManyWordsAdvice(t *testing.T) {
 // with export.
 func TestVariablesThatChangePrograms(t *testing.T) {
 	for _, name := range strings.Fields("RIPGREP_CONFIG_PATH FD_OPTIONS LESS LESSOPEN LESSCLOSE LESSKEYIN SQLITE_HISTORY OPENSSL_CONF OPENSSL_ENGINES OPENSSL_MODULES CURL_HOME NPM_CONFIG_SCRIPT_SHELL npm_config_script_shell " +
-		"YARN_RC_FILENAME YARN_IGNORE_PATH PNPM_HOME PNPM_CONFIG_X CARGO_HOME CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER RUSTFLAGS GIT_DIR GIT_SSH_COMMAND FFREPORT ESLINT_USE_FLAT_CONFIG") {
+		"YARN_RC_FILENAME YARN_IGNORE_PATH PNPM_HOME PNPM_CONFIG_X CARGO_HOME CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER RUSTFLAGS GIT_DIR GIT_SSH_COMMAND FFREPORT ESLINT_USE_FLAT_CONFIG REGISTRY_AUTH_FILE STORAGE_OPTS BUILDKIT_HOST BUILDX_CONFIG") {
 		for _, cmd := range []string{name + "=x rg a", "export " + name + "=x", name + "=x; rg a", "export " + name + "; rg a"} {
 			if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
 				t.Errorf("%q runs", cmd)
@@ -195,4 +200,105 @@ func TestFormsAgainstTheRealPrograms(t *testing.T) {
 		})
 	}
 	t.Logf("%d forms run", ran)
+}
+
+// TestLessOptions: less takes a long option in capitals, shortened and from the middle
+// of a word, so only whole words that are on the list run. Each of these started a
+// program or wrote a file with less 710, or takes a value that is not a number.
+func TestLessOptions(t *testing.T) {
+	asks := []string{"--LESSKEY-SRC=k", "--Lesskey-src=k", "--LESSKEY-CONTENT=x", "'--tilde --LESSKEY-SRC=k'", "--CMD='!./x'", "--Cmd=x", "'-N--cmd=!./x'", "'-N --cmd=!./x'", "'--use-color --cmd=!./x'", "'--header=1$--cmd=!./x'",
+		"--Log-file=m", "'--tilde --log-file=m'", "-N-", "-N- --LESSKEY-SRC=k", "-K-ok", "--no-ini", "--No-init", "--NO-INIT", "--no-init=1", "'--no-init '", "'-N '", "'-j5$-ok'", "-j5x", "-jx", "-x", "-j.5", "-f", "-pa", "-p a", "-Pa", "-t a", "-T a", "-Da", "-D a", "-b", "-\"$X\"", "'-\"a'", "-#5", "-~", "-?", "-5", "+", "+/a", "+20p", "+GG", "'+G!x'", "+-", "---", "---no-init", "--autosave=x", "--header=1", "--tilde"}
+	for _, prog := range strings.Fields(lessPrograms) {
+		for _, w := range asks {
+			for _, cmd := range []string{prog + " " + w + " a", prog + " -N " + w + " a", prog + " a " + w, prog + " -- " + w} {
+				if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+					t.Errorf("%q runs", cmd)
+				}
+				if own := (model.BashApprovalRule{Action: "allow", Pattern: cmd}); !strings.Contains(cmd, `"$`) && !strings.Contains(cmd, "-?") && engineAsks(t, NewRuleEngine(), cmd, true, own).Action != ActionAllow {
+					t.Errorf("%q asks with its own rule", cmd)
+				}
+			}
+		}
+	}
+	for _, name := range []string{"LESS", "LESSOPEN", "LESSCLOSE", "LESSKEYIN", "LESSKEY_CONTENT", "LESSEDIT", "LESSSECURE"} {
+		for _, cmd := range []string{name + "=-N less a", name + "=--cmd=x less a", name + "='-N--cmd=!x' zless a", "export " + name + "=-R; less a"} {
+			if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+				t.Errorf("%q runs", cmd)
+			}
+		}
+	}
+}
+
+// TestShortenedOptions: many programs take the beginning of a long option for all of
+// it, so in every table each beginning of a name asks, with one letter or more. A name
+// that only counts as a whole is for openssl, which takes nothing shorter.
+func TestShortenedOptions(t *testing.T) {
+	n := 0
+	for prog, f := range optionFormTables {
+		for _, long := range strings.Fields(f.long + " " + f.exact) {
+			name := strings.TrimPrefix(long, "--")
+			first := 1
+			if f.starts {
+				first = len(name)
+			}
+			dashes := []string{"--"}
+			if f.single {
+				dashes = append(dashes, "-")
+			}
+			for end := first; end <= len(name); end++ {
+				for _, d := range dashes {
+					for _, cmd := range []string{prog + " " + d + name[:end] + " x", prog + " " + d + name[:end] + "=x", prog + " a " + d + name[:end] + "=x b"} {
+						n++
+						if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAsk {
+							t.Errorf("%q runs", cmd)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, word := range []string{"--c", "--conf"} {
+		if d := engineAsks(t, NewRuleEngine(), "cargo "+word+" a=b build", true); d.Action != ActionAsk {
+			t.Errorf("cargo %s runs", word)
+		}
+	}
+	// The other tables list what runs, so a shortened name is not on them. (kubectl
+	// takes none.)
+	for _, cmd := range []string{"sqlite3 -read a.db 'select 1'", "ip -det a", "apt list --inst", "docker ps --al", "podman ps --form x", "curl --sil https://h/x", "sort --rev a", "uniq --cou a", "npm test --sil", "git log --onel"} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAsk {
+			t.Errorf("%q runs", cmd)
+		}
+	}
+	if n < 500 {
+		t.Errorf("only %d forms", n)
+	}
+}
+
+// TestTimerCardSaysToQuote: a rule can free the quoted form of what the card is about.
+func TestTimerCardSaysToQuote(t *testing.T) {
+	own := model.BashApprovalRule{Action: "allow", Pattern: "docker ps --format '{{.Names}}'"}
+	if d := engineAsks(t, NewRuleEngine(), "docker ps --format {{.Names}}", false, own); d.Action != ActionAsk || !strings.Contains(d.Reason, "Put single quotes around a word that is meant as it stands; then an allow rule can cover the command.") {
+		t.Errorf("%s: %s", d.Action, d.Reason)
+	}
+	if d := engineAsks(t, NewRuleEngine(), own.Pattern, false, own); d.Action != ActionAllow {
+		t.Errorf("%s: %s", d.Action, d.Reason)
+	}
+}
+
+// TestWildcardsWithABrace: a brace in a bracket class does not keep the word from
+// being a wildcard, which can find a file with the name of an option.
+func TestWildcardsWithABrace(t *testing.T) {
+	for _, cmd := range []string{
+		"fd a.txt [-{]-exec touch M5", "fd a.txt -[-}]exec touch M6", "openssl rand -[o{]ut O7 4", "rg [-{]-pre=p a", "less [-{]o a", "docker ps [-{]-runtime=x",
+		"kubectl get po [-{]-profile=cpu", "cargo build [-}]-config=a", "fd ?x{} touch", "fd ['-'{]-exec touch m", "fd ''[-{]x touch m", "fd -{}* touch m", "rg a [!{a]-pre", "fd ?{a,b}", "fd {-x,a}*", "fd {[-],a}x",
+	} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+			t.Errorf("%q runs", cmd)
+		}
+	}
+	for _, cmd := range []string{"docker inspect --format={{.Id}} c", "docker ps --format {{.Names}}", "kubectl get po -o={.items}", "rg a {a}*", "rg a src/[{a]b", "rg a './[-{]x'"} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAllow {
+			t.Errorf("%q asks: %s", cmd, d.Reason)
+		}
+	}
 }

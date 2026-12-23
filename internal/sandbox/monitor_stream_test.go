@@ -301,6 +301,164 @@ func TestMonitorStreamSuppressesOnStopAndAbort(t *testing.T) {
 	}
 }
 
+// TestMonitorBatcherSilentOnceStopped: a monitor stopped or aborted while its
+// batcher is about to emit sends nothing more, though its context may not have
+// been seen yet. A late notice would wake a bot that has just called
+// monitor_stop, is being deleted or had its history reset, or whose Pod is being
+// reset, recreated, removed or locked. (Stopping or archiving a bot leaves its
+// monitors running.)
+func TestMonitorBatcherSilentOnceStopped(t *testing.T) {
+	marks := map[string]func(*podMonitor){
+		"stop":  func(mon *podMonitor) { mon.stopped.Store(true) },
+		"abort": func(mon *podMonitor) { mon.aborted.Store(true) },
+	}
+	// run feeds the batcher one full batch and returns the notices it sent.
+	run := func(t *testing.T, mon *podMonitor, onFlood func()) []model.MonitorNotice {
+		t.Helper()
+		m := &SandboxManager{}
+		rec := &noticeRecorder{}
+		m.SetMonitorCallback(rec.add)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mon.cancel = cancel
+		mon.batchWindow = time.Hour
+		r, w := io.Pipe()
+		go func() {
+			_, _ = w.Write([]byte(strings.Repeat("x", maxMonitorBatchBytes-1) + "\n"))
+			_ = w.Close()
+		}()
+		m.runMonitorBatcher(ctx, mon, r, onFlood)
+		return rec.snapshot()
+	}
+
+	t.Run("running", func(t *testing.T) {
+		if got := run(t, &podMonitor{maxEventsPerMin: 1}, func() {}); len(got) != 1 || got[0].Exited {
+			t.Fatalf("got %d notices, want one batch: %+v", len(got), got)
+		}
+	})
+	for name, mark := range marks {
+		t.Run(name+" before a batch", func(t *testing.T) {
+			mon := &podMonitor{maxEventsPerMin: 1}
+			mark(mon)
+			if got := run(t, mon, func() {}); len(got) != 0 {
+				t.Fatalf("got %d notices after %s, want 0", len(got), name)
+			}
+		})
+		// Killing a noisy monitor's process group can take seconds, and the
+		// monitor can be stopped meanwhile.
+		t.Run(name+" during the flood kill", func(t *testing.T) {
+			mon := &podMonitor{maxEventsPerMin: 0}
+			killed := false
+			got := run(t, mon, func() { killed = true; mark(mon) })
+			if !killed {
+				t.Fatal("the flood guard did not trip")
+			}
+			if len(got) != 0 {
+				t.Fatalf("got %d notices after %s, want 0", len(got), name)
+			}
+		})
+	}
+}
+
+// TestMonitorKeepsItsSettings: a running monitor keeps the tuning knobs it
+// started with. Its goroutines may outlive the test that shortened them, so
+// reading the package variables there would be a data race.
+func TestMonitorKeepsItsSettings(t *testing.T) {
+	shortMonitorBatch(t, 10*time.Millisecond)
+	shortMonitorEventsPerMin(t, 2)
+	m, f, pod, rec := bootMonitorPod(t, "monknobs")
+
+	changed := make(chan struct{})
+	second := make(chan struct{})
+	finish := make(chan struct{})
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if !isMonitorExec(cfg) {
+			return false
+		}
+		<-changed
+		_, _ = stdout.Write([]byte("one\n"))
+		<-second
+		_, _ = stdout.Write([]byte("two\n"))
+		<-finish
+		return true
+	}
+	f.mu.Unlock()
+	defer close(finish)
+
+	if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+		Pod: pod, BotID: "b", Command: "echo line", Description: "knobs", Persistent: true,
+	}); err != nil {
+		t.Fatalf("StartMonitor: %v", err)
+	}
+	monitorBatchWindow = time.Hour
+	maxMonitorEventsPerMin = 0
+	close(changed)
+
+	// The first batch creates the timer, the second one reuses it.
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 1 }, "first batch notice")
+	close(second)
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 2 }, "second batch notice")
+	for i, want := range []string{"one\n", "two\n"} {
+		if got := rec.snapshot()[i]; got.RateStopped || got.Output != want {
+			t.Fatalf("notice %d = %+v, want the plain batch %q", i, got, want)
+		}
+	}
+}
+
+// TestAbortSilencesAllMonitorsBeforeKilling: killing a process group can take
+// seconds, so a bot's other monitors must be silent before the first kill.
+func TestAbortSilencesAllMonitorsBeforeKilling(t *testing.T) {
+	m, f, pod, _ := bootMonitorPod(t, "monabortall")
+	finish := make(chan struct{})
+	defer close(finish)
+
+	var mons []*podMonitor
+	var kills int
+	var loud []string
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+		if isMonitorExec(cfg) {
+			<-finish
+			return true
+		}
+		if !strings.Contains(strings.Join(cfg.Cmd, " "), "kill -TERM") {
+			return false
+		}
+		// AbortPodMonitors waits for each kill, so this runs in its place.
+		kills++
+		for _, mon := range mons {
+			if !mon.aborted.Load() {
+				loud = append(loud, mon.ID)
+			}
+		}
+		return true
+	}
+	f.mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+			Pod: pod, BotID: "b", Command: "sleep 5", Description: "several", Persistent: true,
+		}); err != nil {
+			t.Fatalf("StartMonitor: %v", err)
+		}
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.monMu.Lock()
+	for _, mon := range ps.monitors {
+		mons = append(mons, mon)
+	}
+	ps.monMu.Unlock()
+
+	m.AbortPodMonitors(pod, "b")
+	if kills != 3 {
+		t.Fatalf("%d kills, want 3", kills)
+	}
+	if len(loud) != 0 {
+		t.Fatalf("monitors still able to deliver during a kill: %v", loud)
+	}
+}
+
 // TestListMonitorsFiltersAndDoesNotBoot: ListMonitors filters by bot and never
 // boots a sleeping Pod.
 func TestListMonitorsFiltersAndDoesNotBoot(t *testing.T) {
