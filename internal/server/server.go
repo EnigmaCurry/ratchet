@@ -4303,7 +4303,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			_ = s.deletePodAndResources(context.Background(), pod)
 		}
 
-		if errors.Is(err, model.ErrPodLocked) {
+		if errors.Is(err, model.ErrPodLocked) || errors.Is(err, model.ErrPodDeleted) {
 			s.writeStoreError(w, err)
 			return
 		}

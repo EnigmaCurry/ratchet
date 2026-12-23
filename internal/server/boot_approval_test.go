@@ -42,6 +42,7 @@ type bootFakeSandbox struct {
 	gate       sandbox.BootGate
 	extracting func()
 	cutOff     bool
+	importErr  error // when set, the import fails with it at once
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {

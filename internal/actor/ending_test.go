@@ -432,6 +432,50 @@ func TestEndBotKeepsApprovedCommandFromRunning(t *testing.T) {
 	}
 }
 
+// Nor does an approved pod_services call, which acts on the Pod's services.
+func TestEndBotKeepsApprovedServicesCallFromRunning(t *testing.T) {
+	h := newSQLiteActorHarness(t, "")
+	sb := &approvalPodSvcSandbox{fakeSandbox: h.sandbox,
+		servicesTOML: "[[service]]\nname = \"demo\"\ncommand = \"sleep 30\"\nautostart = true\n"}
+	h.engine.deps.Sandbox = sb
+	ctx := context.Background()
+	pod, err := h.st.CreatePod(ctx, model.Pod{ID: "p", OwnerUserID: "u1", Slug: "p",
+		BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{ID: "b", PodID: pod.ID, Name: "ops", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.llm.byModel["m"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("c1", "pod_services", map[string]any{"action": "reload"})}},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "ryan", "go"); err != nil {
+		t.Fatal(err)
+	}
+	apr := h.waitPending(t, bot.ID)
+	loopEnded := func() bool {
+		h.engine.mu.Lock()
+		defer h.engine.mu.Unlock()
+		return !h.engine.running[bot.ID]
+	}
+	waitFor(t, loopEnded, "the call to wait for approval")
+	turns := h.sandbox.endTurnCount(pod.ID)
+	h.sandbox.mu.Lock()
+	h.sandbox.onBeginTurn = func() { h.engine.EndBot(bot.ID) } // never released
+	h.sandbox.mu.Unlock()
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, apr.ID, "ryan", model.BashApprovalActionRequest{Decision: "approve", CommandSHA256: apr.CommandSHA256}, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.sandbox.endTurnCount(pod.ID) > turns && loopEnded() }, "the turn to end")
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.reloads != 0 {
+		t.Fatalf("%d reloads for a bot being ended, want 0", sb.reloads)
+	}
+}
+
 // Neither recovery nor the inference of a task's title starts for a held bot.
 func TestHeldBotIsNotRecoveredOrTitled(t *testing.T) {
 	env, _ := newTestEnv(t)

@@ -461,7 +461,9 @@ func (s *Server) runApprovedBoot(ctx context.Context, sb bootSandbox, pod model.
 	ctx, cancel := context.WithTimeout(ctx, approvedBootRunTimeout)
 	defer cancel()
 	path := model.BootFilePath(ask.Kind)
-	if err := sb.RunApprovedBoot(ctx, pod, ask.ContainerID, model.BootFile{Kind: ask.Kind, Content: ask.Content, Runs: true}); err != nil {
+	if err := sb.RunApprovedBoot(ctx, pod, ask.ContainerID, model.BootFile{Kind: ask.Kind, Content: ask.Content, Runs: true}); errors.Is(err, model.ErrPodDeleted) {
+		return // nobody is left to tell
+	} else if err != nil {
 		s.logBoot("error", pod, path+" was approved, but running it failed", err.Error())
 	} else {
 		s.logBoot("info", pod, path+" ran after its approval", "sha256 "+ask.SHA256)

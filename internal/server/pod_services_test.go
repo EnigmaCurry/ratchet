@@ -410,6 +410,7 @@ func TestPodServicesAPI(t *testing.T) {
 		{sandbox.ErrStartupNotApproved, http.StatusConflict},
 		{&podsvc.ParseError{Problems: []string{"bad"}}, http.StatusUnprocessableEntity},
 		{model.ErrPodLocked, http.StatusLocked},
+		{model.ErrPodDeleted, http.StatusConflict},
 	} {
 		sb.smu.Lock()
 		sb.nextErr = c.err

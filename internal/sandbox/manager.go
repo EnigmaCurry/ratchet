@@ -2908,11 +2908,18 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 // After a successful extraction bootstrap is re-run so restored standard
 // directories, `chmod 700 .ssh`, `mise reshim`, and a restored
 // `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
-func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) error) error {
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) error) (err error) {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
 	ps := m.getPodState(podKey(pod))
+	defer func() {
+		// The upload or the extraction ended with the container of a Pod that
+		// was deleted meanwhile: say that, not what the engine said.
+		if err != nil && ps.checkNotDeleted() != nil {
+			err = model.ErrPodDeleted
+		}
+	}()
 	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
 	containerID, err := m.ensureLocked(lctx, ps, pod)

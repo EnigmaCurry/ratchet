@@ -19,6 +19,9 @@ const importedBoot, importedServices = "echo from the archive", "[[service]]\nna
 // ImportWorkspace7z ends as the real one does: the archive's start-up files are
 // in the workspace of the running container, and bootstrap.sh runs if it may.
 func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) error) error {
+	if f.importErr != nil {
+		return f.importErr
+	}
 	if err := f.fakeSandbox.ImportWorkspace7z(ctx, pod, src, apply); err != nil {
 		return err
 	}
