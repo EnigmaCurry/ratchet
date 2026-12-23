@@ -99,6 +99,10 @@ Flags (also settable via the matching environment variables):
   --no-build           skip rebuilding images that already exist
   --force-env          regenerate ratchet.env strictly from repo .env (drop any
                        legacy RATCHET_LLM_* preserved only in ratchet.env)
+
+--tls-mode files also needs RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE (in
+.env or the environment): PEM paths as seen inside the container, where the
+data directory is /data, e.g. /data/tls/fullchain.pem and /data/tls/privkey.pem.
 EOF
             exit 0 ;;
         *) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -329,6 +333,19 @@ reject_control_chars "RATCHET_TRANSCRIBE_IMAGE" "$TRANSCRIBE_IMAGE"
 reject_control_chars "RATCHET_PODMAN_PORT" "$PORT"
 reject_control_chars "RATCHET_PODMAN_DATA_DIR" "$DATA_DIR"
 
+# files mode cannot start without both paths, so refuse before building anything.
+if [[ "${TLS_MODE,,}" == "files" ]]; then
+    for tls_key in RATCHET_TLS_CERT_FILE RATCHET_TLS_KEY_FILE; do
+        if [[ "${!tls_key:-}" != *[![:space:]]* ]]; then
+            echo "error: --tls-mode files needs ${tls_key}, which is empty." >&2
+            echo "       Set RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE in .env (or run 'just config') to" >&2
+            echo "       PEM paths as seen inside the container, e.g. /data/tls/fullchain.pem and" >&2
+            echo "       /data/tls/privkey.pem for files in ${DATA_DIR}/tls." >&2
+            exit 1
+        fi
+    done
+fi
+
 build_image() {
     local img="$1" dockerfile="$2" context="$3"
     if [[ "$NO_BUILD" == "true" ]] && podman image exists "$img"; then
@@ -473,6 +490,8 @@ log "Writing $RUNTIME_ENV_FILE ..."
     [[ "$TLS_MODE" == "acme-dns" ]] && emit_kv RATCHET_ACME_DNS_SERVER "${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
     [[ -n "$ACME_EMAIL" ]] && emit_kv RATCHET_ACME_EMAIL "$ACME_EMAIL"
     emit_env RATCHET_ACME_STAGING
+    emit_env RATCHET_TLS_CERT_FILE
+    emit_env RATCHET_TLS_KEY_FILE
     # Ingress/auth hardening
     emit_env RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS
     emit_env RATCHET_MAX_BOT_HOPS
