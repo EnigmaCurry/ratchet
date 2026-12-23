@@ -1,0 +1,195 @@
+// Package sshconn makes a net.Conn of an ssh child process's stdin and stdout.
+package sshconn
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
+)
+
+const (
+	// stderrWait bounds, once per connection, how long a failed Read or Write
+	// waits for ssh to say why. An ssh that fails has written its reason and is
+	// exiting, so the wait normally ends within milliseconds; the bound is for
+	// one that lingers. mcpclient allows a stdio server's stderr the same time.
+	stderrWait = 500 * time.Millisecond
+	// drainWait is what is left of that wait once ssh itself has exited. Its
+	// text is in the pipe by then and only has to be copied; stderr stays open
+	// after that only if another process (a ControlPersist master) holds it.
+	drainWait = 100 * time.Millisecond
+
+	maxStderrKept = 4096 // bytes of stderr held in memory: the last ones
+	maxStderrText = 1024 // bytes of it quoted in an error: the last ones, where ssh gives its reason
+)
+
+type conn struct {
+	label  string // starts error texts: "docker" gives "docker ssh: ..."
+	remote addr
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+
+	stderr     syncbuf.Buffer
+	stderrDone chan struct{} // closed when stderr has been read to its end
+
+	received   atomic.Bool // stdout has delivered data
+	settleOnce sync.Once
+	reapOnce   sync.Once
+	exited     chan struct{} // see reap
+	closeOnce  sync.Once
+}
+
+// Dial starts ssh with args and returns a connection over its stdin and stdout.
+// The connection also has CloseWrite. When ssh fails, the error of Read or Write
+// quotes the end of its stderr.
+//
+// ctx only covers starting ssh: http.Transport pools connections beyond the
+// request that opened them, so it is Close that ends ssh.
+func Dial(ctx context.Context, label, remoteAddr string, args ...string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c := &conn{
+		label:      label,
+		remote:     addr(remoteAddr),
+		cmd:        exec.Command("ssh", args...),
+		stderr:     syncbuf.Buffer{Max: maxStderrKept},
+		stderrDone: make(chan struct{}),
+		exited:     make(chan struct{}),
+	}
+	var err error
+	if c.stdin, err = c.cmd.StdinPipe(); err != nil {
+		return nil, err
+	}
+	if c.stdout, err = c.cmd.StdoutPipe(); err != nil {
+		_ = c.stdin.Close()
+		return nil, err
+	}
+	// Read here rather than by os/exec, which tells only cmd.Wait when it is
+	// done, and that can wait without end.
+	stderr, err := c.cmd.StderrPipe()
+	if err != nil {
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		return nil, err
+	}
+	if err := c.cmd.Start(); err != nil { // closes the pipes when it fails
+		return nil, fmt.Errorf("%s: start ssh: %w", label, err)
+	}
+	go func() {
+		defer close(c.stderrDone)
+		_, _ = io.Copy(&c.stderr, stderr)
+		_ = stderr.Close()
+	}()
+	if err := ctx.Err(); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *conn) Read(p []byte) (int, error) {
+	n, err := c.stdout.Read(p)
+	if n > 0 {
+		c.received.Store(true)
+	}
+	if err == nil || n > 0 {
+		return n, err
+	}
+	// The end of a stream that has delivered data is how a connection normally
+	// ends: quote what stderr has, but do not wait for more.
+	return 0, c.explain(err, !(c.received.Load() && errors.Is(err, io.EOF)))
+}
+
+func (c *conn) Write(p []byte) (int, error) {
+	n, err := c.stdin.Write(p)
+	if err != nil {
+		err = c.explain(err, true)
+	}
+	return n, err
+}
+
+// explain adds ssh's stderr to err, first waiting for it to be complete if wait
+// is set and the error is not just that this side closed the connection.
+func (c *conn) explain(err error, wait bool) error {
+	if wait && !errors.Is(err, os.ErrClosed) {
+		c.settle()
+	}
+	text := strings.TrimSpace(c.stderr.String())
+	if text == "" {
+		return err
+	}
+	if len(text) > maxStderrText {
+		text = "..." + strings.ToValidUTF8(text[len(text)-maxStderrText:], "")
+	}
+	return fmt.Errorf("%s ssh: %s (%w)", c.label, text, err)
+}
+
+// settle waits until stderr has been read to its end, for a bounded time.
+// Concurrent callers share one wait, and later ones do not wait again.
+func (c *conn) settle() {
+	c.settleOnce.Do(func() {
+		limit := time.NewTimer(stderrWait)
+		defer limit.Stop()
+		select {
+		case <-c.stderrDone:
+			return
+		case <-limit.C:
+			return
+		case <-c.reap():
+		}
+		drain := time.NewTimer(drainWait)
+		defer drain.Stop()
+		select {
+		case <-c.stderrDone:
+		case <-drain.C:
+		case <-limit.C:
+		}
+	})
+}
+
+// reap collects ssh's exit status in the background and returns a channel that
+// is closed once ssh has exited. It does not wait for ssh's stderr, as cmd.Wait
+// would.
+func (c *conn) reap() <-chan struct{} {
+	c.reapOnce.Do(func() {
+		go func() {
+			_, _ = c.cmd.Process.Wait()
+			close(c.exited)
+		}()
+	})
+	return c.exited
+}
+
+func (c *conn) CloseWrite() error { return c.stdin.Close() }
+
+func (c *conn) Close() error {
+	c.closeOnce.Do(func() {
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		_ = c.cmd.Process.Kill()
+		<-c.reap()
+	})
+	return nil
+}
+
+func (c *conn) LocalAddr() net.Addr              { return addr("ssh") }
+func (c *conn) RemoteAddr() net.Addr             { return c.remote }
+func (c *conn) SetDeadline(time.Time) error      { return nil }
+func (c *conn) SetReadDeadline(time.Time) error  { return nil }
+func (c *conn) SetWriteDeadline(time.Time) error { return nil }
+
+type addr string
+
+func (a addr) Network() string { return string(a) }
+func (a addr) String() string  { return string(a) }

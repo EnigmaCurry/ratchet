@@ -13,13 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
 // Sentinel errors returned by the Docker client for common HTTP statuses.
@@ -314,91 +313,20 @@ func NewDockerClient(host string) (*DockerClient, error) {
 // sshDialer returns a DialContext that bridges the Docker Engine API over an
 // SSH remote docker host using `docker system dial-stdio`.
 //
-// Note: exec.Command (not CommandContext) is used intentionally because
+// Note: ctx only covers starting ssh, intentionally, because
 // http.Transport pools and reuses net.Conn across multiple HTTP requests after
-// the originating request's context finishes; sshConn.Close terminates ssh.
+// the originating request's context finishes; closing the connection ends ssh.
 func sshDialer(target, port string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15"}
 		if port != "" {
 			args = append(args, "-p", port)
 		}
 		args = append(args, "-T", "--", target, "docker", "system", "dial-stdio")
 
-		cmd := exec.Command("ssh", args...)
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
-		}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			stdin.Close()
-			return nil, err
-		}
-		var stderrBuf syncbuf.Buffer // read by sshConn.Read while the child may still write
-		cmd.Stderr = &stderrBuf
-		if err := cmd.Start(); err != nil {
-			stdin.Close()
-			stdout.Close()
-			return nil, fmt.Errorf("docker: start ssh: %w", err)
-		}
-		conn := &sshConn{cmd: cmd, stdin: stdin, stdout: stdout, stderr: &stderrBuf}
-		if err := ctx.Err(); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		return conn, nil
+		return sshconn.Dial(ctx, "docker", "docker", args...)
 	}
 }
-
-// sshConn adapts an `ssh ... docker system dial-stdio` child process's
-// stdin/stdout pipes into a net.Conn.
-type sshConn struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderr    *syncbuf.Buffer
-	closeOnce sync.Once
-}
-
-func (c *sshConn) Read(p []byte) (int, error) {
-	n, err := c.stdout.Read(p)
-	if err != nil && n == 0 && c.stderr != nil {
-		if se := strings.TrimSpace(c.stderr.String()); se != "" {
-			return 0, fmt.Errorf("docker ssh: %s (%w)", se, err)
-		}
-	}
-	return n, err
-}
-func (c *sshConn) Write(p []byte) (int, error) { return c.stdin.Write(p) }
-
-func (c *sshConn) CloseWrite() error { return c.stdin.Close() }
-
-func (c *sshConn) Close() error {
-	c.closeOnce.Do(func() {
-		_ = c.stdin.Close()
-		_ = c.stdout.Close()
-		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-			_, _ = c.cmd.Process.Wait()
-		}
-	})
-	return nil
-}
-
-func (c *sshConn) LocalAddr() net.Addr              { return addr("ssh") }
-func (c *sshConn) RemoteAddr() net.Addr             { return addr("docker") }
-func (c *sshConn) SetDeadline(time.Time) error      { return nil }
-func (c *sshConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *sshConn) SetWriteDeadline(time.Time) error { return nil }
-
-type addr string
-
-func (a addr) Network() string { return string(a) }
-func (a addr) String() string  { return string(a) }
 
 // dial opens a raw connection to the Docker host (with TLS when scheme=https).
 func (c *DockerClient) dial(ctx context.Context) (net.Conn, error) {
