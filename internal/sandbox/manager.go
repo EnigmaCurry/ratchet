@@ -656,12 +656,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				oldID = insp.ID
 			}
 			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
-				if insp, ierr := m.docker.InspectContainer(ctx, cname); ierr != nil || !insp.State.Running {
-					m.removePodContainersLocked(ctx, ps, pod)
-					ps.containerID = ""
-					m.clearRunningPod(pod)
-					m.removePodFirewallLocked(ctx, ps, pod)
-				}
+				m.settleAfterFailedBuildLocked(ctx, ps, pod)
 				return "", podImageBuildError(image, berr)
 			}
 			m.removePodContainersLocked(ctx, ps, pod)
@@ -4169,6 +4164,36 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	}
 	m.noteDerivedBuilt(ctx, customTag)
 	return customTag, nil
+}
+
+// failedBuildSettleTimeout bounds settleAfterFailedBuildLocked's engine calls.
+const failedBuildSettleTimeout = 15 * time.Second
+
+// settleAfterFailedBuildLocked makes ps match the engine after pod's derived
+// image could not be rebuilt. A Pod container still running is kept and
+// tracked (also one this process knew only by name, after a restart), so the
+// idle reaper and the quotas see it. One that is gone or stopped is cleared
+// away with its sidecar. After any other inspect error ps stays as it was.
+// ctx may be the reason the build failed, so its cancellation is ignored.
+// Caller must hold ps.mu.
+func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedBuildSettleTimeout)
+	defer cancel()
+	insp, err := m.inspectPodContainer(sctx, pod)
+	if err == nil && insp.State.Running {
+		ps.containerID = insp.ID
+		m.recordRunningPod(pod)
+		return
+	}
+	// Another instance's container is not tracked; the removals leave it.
+	if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrForeignInstance) {
+		log.Printf("ratchet [WARN] Pod %q: inspect container after a failed image build: %v", podKey(pod), err)
+		return
+	}
+	m.removePodContainersLocked(sctx, ps, pod)
+	ps.containerID = ""
+	m.clearRunningPod(pod)
+	m.removePodFirewallLocked(sctx, ps, pod)
 }
 
 // podImageBuildError is the error a boot returns when the derived image could

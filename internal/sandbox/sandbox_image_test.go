@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -706,5 +707,77 @@ func TestEnsureKeepsReplacedImageWithAnotherTag(t *testing.T) {
 	defer fd.mu.Unlock()
 	if !fd.images[other] || len(fd.removedImages) != 0 {
 		t.Fatalf("the shared image was removed: %v", fd.removedImages)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A container kept after a failed rebuild stays tracked, so the idle reaper
+// and the quotas see it: also when the caller gave up during the build, when
+// a restarted server knew it only by name, and when it cannot be inspected.
+// One that has stopped is cleared away even if the caller gave up.
+func TestFailedDerivedBuildKeepsTrackingContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		restart, cancel, inspectErr, stopped bool
+	}{
+		{name: "caller cancels during the build", cancel: true},
+		{name: "restarted server", restart: true},
+		{name: "restarted server, caller cancels", restart: true, cancel: true},
+		{name: "inspect fails", inspectErr: true},
+		{name: "container stopped, caller cancels", stopped: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+			pod := testPod("kept")
+			pod.ExtraPackages = []string{"jq"}
+			cname := PodContainerName(pod)
+			if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+			old := fd.getContainer(cname)
+			fd.mu.Lock()
+			delete(fd.imageLabels[PodCustomImageName(pod)], InstanceLabel)
+			fd.buildStreamErr = "mirrors unreachable"
+			old.running = !tc.stopped
+			fd.mu.Unlock()
+			if tc.restart {
+				m = restartedManager(t, m)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			base, building := m.docker.httpc.Transport, false
+			m.docker.httpc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/build") {
+					building = true
+					if tc.cancel {
+						cancel()
+					}
+				}
+				if tc.inspectErr && building && strings.HasPrefix(r.URL.Path, "/containers/") {
+					return nil, errors.New("engine hiccup")
+				}
+				return base.RoundTrip(r)
+			})
+			if err := m.EnsurePodResources(ctx, pod); err == nil {
+				t.Fatal("ensure succeeded with a failing build")
+			}
+
+			tracked := m.getPodState(podKey(pod)).containerID
+			m.runningMu.Lock()
+			_, recorded := m.runningPods[podKey(pod)]
+			m.runningMu.Unlock()
+			if tc.stopped {
+				if fd.getContainer(cname) != nil || tracked != "" || recorded {
+					t.Fatalf("stopped container left: present=%v tracked=%q recorded=%v", fd.getContainer(cname) != nil, tracked, recorded)
+				}
+				return
+			}
+			if fd.getContainer(cname) != old || tracked != old.id || !recorded {
+				t.Fatalf("kept=%v tracked=%q (want %q) recorded=%v", fd.getContainer(cname) == old, tracked, old.id, recorded)
+			}
+		})
 	}
 }
