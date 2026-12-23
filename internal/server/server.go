@@ -4263,7 +4263,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
 	archive := &podArchiveImport{s: s, podID: pod.ID}
 	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body, archive.beforeExtract)
-	if err != nil {
+	var noPackages *model.ImportPackagesError
+	if err != nil && !errors.As(err, &noPackages) {
 		if rollbackOnErr {
 			_ = s.deletePodAndResources(context.Background(), pod)
 		}
@@ -4291,6 +4292,9 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	importWarnings := archive.afterExtract(r.Context(), pod)
+	if noPackages != nil {
+		importWarnings = append(importWarnings, fmt.Sprintf("The Pod's extra packages (%s) could not be installed, so the restored startup files did not run. The files are restored; the next start of the Pod tries again, and the Pod cannot be used until that works. The error was: %v", strings.Join(pod.ExtraPackages, ", "), noPackages.Cause))
+	}
 
 	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
 	// history, blobs, media). beforeExtract refused a malformed one.
@@ -4321,8 +4325,13 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 
 	// Re-discover restored /workspace/bots/<name> directories as bot records
 	// using the already-running extraction container before resetting it below.
+	// Without the packages there is none, and listing them would start the Pod.
 	discoveredBots := []string{}
-	if entries, lerr := s.deps.Sandbox.ListWorkspaceDir(r.Context(), preRestorePod, "/workspace/bots"); lerr == nil {
+	var entries []model.WorkspaceEntry
+	if noPackages == nil {
+		entries, err = s.deps.Sandbox.ListWorkspaceDir(r.Context(), preRestorePod, "/workspace/bots")
+	}
+	if err == nil && len(entries) > 0 {
 		existingBots, berr := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
 		existingNames := map[string]bool{}
 		if berr == nil {

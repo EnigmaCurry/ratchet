@@ -53,6 +53,17 @@ type ArchiveManifest struct {
 	Problem string
 }
 
+// ImportPackagesError is what ImportWorkspace7z returns when the archive's files
+// are restored but the Pod's extra packages could not be installed: none of the
+// restored startup files has run, and the next start tries again.
+type ImportPackagesError struct{ Cause error }
+
+func (e *ImportPackagesError) Error() string {
+	return "the backup is restored without the Pod's extra packages: " + e.Cause.Error()
+}
+
+func (e *ImportPackagesError) Unwrap() error { return e.Cause }
+
 // ErrPathIsDirectory indicates a write was targeted at an existing directory.
 var ErrPathIsDirectory = errors.New("path is an existing directory")
 
@@ -1347,6 +1358,7 @@ type SandboxManager interface {
 	// ImportWorkspace7z extracts a .7z archive into /workspace. apply gets the
 	// archive's manifest before anything is extracted and returns the Pod with its
 	// settings applied, in which the rest happens; its error ends the import.
+	// An *ImportPackagesError means that the files are restored.
 	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) (Pod, error)) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
 	DeleteWorkspacePaths(ctx context.Context, pod Pod, paths []string) ([]string, error)

@@ -42,6 +42,8 @@ type bootFakeSandbox struct {
 	gate       sandbox.BootGate
 	extracting func()
 	cutOff     bool
+	noPackages error // the import could not install the packages
+	listed     bool  // ListWorkspaceDir was called
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {

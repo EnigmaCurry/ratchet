@@ -26,6 +26,10 @@ func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, 
 	pod = f.importedAs
 	boot, services := f.bytes["/workspace/etc/bootstrap.sh"], f.bytes["/workspace/etc/services.toml"]
 	f.mu.Unlock()
+	if f.noPackages != nil {
+		f.set("", nil) // no container is left
+		return &model.ImportPackagesError{Cause: f.noPackages}
+	}
 	if f.gate == nil {
 		return nil
 	}
@@ -220,6 +224,49 @@ func TestImportAppliesTheSettingsFirst(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestImportWithoutThePackagesSaysSo: the restore succeeds, also with
+// rollback_on_error, and the owner hears that no startup file ran and why. The
+// import does not start the Pod again.
+func TestImportWithoutThePackagesSaysSo(t *testing.T) {
+	for _, mode := range []string{"off", "all"} {
+		b := newBootAPI(t)
+		b.sb.noPackages = errors.New("no mirror")
+		b.sb.gate = b.srv
+		body := archive(`{"pod":{"extra_packages":["jq","ffmpeg"],"bash_approval_policy":{"mode":"`+mode+`"}},"bots":[{"bot":{"id":"b9","name":"restored"}}]}`, map[string]string{"etc/bootstrap.sh": importedBoot})
+		var out struct {
+			Warnings []string `json:"warnings"`
+			Bots     []string `json:"restored_bots"`
+		}
+		if err := json.Unmarshal(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", body, 200), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Warnings) != 1 || len(out.Bots) != 1 {
+			t.Fatalf("mode %s: answer %+v", mode, out)
+		}
+		for _, want := range []string{"(jq, ffmpeg) could not be installed", "startup files did not run", "next start of the Pod tries again", "no mirror"} {
+			if !strings.Contains(out.Warnings[0], want) {
+				t.Errorf("mode %s: warning %q does not say %q", mode, out.Warnings[0], want)
+			}
+		}
+		if ran := b.ranUnasked(); ran != "" || b.mode("p1") != mode {
+			t.Errorf("ran %q, mode %q", ran, b.mode("p1"))
+		}
+		if b.sb.listed {
+			t.Errorf("mode %s: the import started the Pod again", mode)
+		}
+	}
+	b := newBootAPI(t)
+	if w := b.importTo("p1", archive(`{"pod":{"extra_packages":["jq"]}}`, nil), 200); len(w) != 0 || !b.sb.listed {
+		t.Errorf("with the packages: warnings %q, folders listed %v", w, b.sb.listed)
+	}
+}
+
+// ListWorkspaceDir starts the Pod in the real one.
+func (f *bootFakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, path string) ([]model.WorkspaceEntry, error) {
+	f.listed = true
+	return f.fakeSandbox.ListWorkspaceDir(ctx, pod, path)
 }
 
 // TestImportOfDeniedStartupFiles is the behaviour checker's case: the owner

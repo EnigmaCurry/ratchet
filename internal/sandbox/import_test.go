@@ -153,7 +153,11 @@ func TestImportedScriptMeetsTheArchivesSettings(t *testing.T) {
 					}
 					return after, h.m.ResetPodVM(ctx, after) // as the server does
 				})
-				if err != nil || h.f.getFS("/workspace/restored.txt") != "archive" {
+				var noPackages *model.ImportPackagesError
+				if errors.As(err, &noPackages) != c.buildFail || (c.buildFail && !strings.Contains(noPackages.Cause.Error(), "no mirror")) {
+					t.Fatalf("err %v", err)
+				}
+				if (err != nil && !c.buildFail) || h.f.getFS("/workspace/restored.txt") != "archive" {
 					t.Fatalf("err %v, restored %q", err, h.f.getFS("/workspace/restored.txt"))
 				}
 				if !c.buildFail {

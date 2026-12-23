@@ -1026,8 +1026,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   restored `bootstrap.sh` first runs with the archive's firewall, env and
   packages, and an import that was cut off leaves them in place. When the
   packages cannot be installed, the files are restored but no restored script
-  runs: the next start builds the image again and runs it. The resource limits
-  come last: with them a Pod can be over its owner's quota, which must not keep
+  runs: the next start builds the image again and runs it. The answer says so in
+  `warnings`, with the build error. The resource limits (CPU, memory) are applied
+  last, after the restored `bootstrap.sh` ran: with them a Pod can be over its owner's quota, which must not keep
   a backup from being restored.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping
