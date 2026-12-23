@@ -445,6 +445,12 @@ func (p *astExtractor) canReachPrograms(w parsedWord) bool {
 	}
 	base, rest, relative, ok := p.pathStart(w)
 	if !ok {
+		// Any name at all. In a PATH folder that is a program.
+		for _, d := range p.dirs.known {
+			if p.isProgramPlace(path.Join(d, "x")) {
+				return true
+			}
+		}
 		return false
 	}
 	at := 0
@@ -463,7 +469,6 @@ func (p *astExtractor) canReachPrograms(w parsedWord) bool {
 		return w.hasUnquotedGlob && p.globReaches(base, rest)
 	}
 	for _, d := range p.dirs.known {
-		// In a PATH folder any name is a program.
 		if reaches(path.Join(d, dir), dir != "" && path.Clean(dir) != ".") || p.isProgramPlace(path.Join(d, dir, "x")) {
 			return true
 		}

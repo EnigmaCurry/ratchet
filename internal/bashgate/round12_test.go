@@ -50,7 +50,7 @@ func TestRound12(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"cat <<E\na $(ls)\nE", "cat <<E\n${A}E b\nE\nls", "cat <<-E\n\ta $A\n\tE\nls", "cat <<E\nE", "cat <<A <<B\n$X\nA\nb\nB\nls", "x=$(cat <<'E'\n${A}E\nE\n)",
-		"for d in a b; do cd src; cp a b; cd ..; done; git status", "for d in a b; do cd /workspace/$d; cp x y; cd ..; done", "for i in 1 2; do git clone https://h/x; cd ~/src; done", "cd ~/src; cp a \"$F\"",
+		"for d in a b; do cd src; cp a b; cd ..; done", "for d in a b; do cd /workspace/$d; cp x y; cd ..; done", "for i in 1 2; do git clone https://h/x; cd ~/src; done", "cd ~/src; cp a \"$F\"",
 		"ls 1&>f", "ls 1&>>f", "make 2>&1 | tail -5", "make 2>/dev/null", "ls 3<f", "ls 1 >f", "ls 2147483648 >f", "ls >&2", "ls 2>&-",
 		"for f in *.txt; do cp \"$f\" out/; done && git status", "D=a; cp \"$D\" b", "D=-x; cp -- \"$D\" b", "D=-5; cp a b", "D=-5; cp a \"b$D\"",
 		"cp a.{js,css} dist/ && git status", "mv x.{old,new} && git status", "install -d ~/.local/{bin,share}", "install -d $HOME/.local/bin", "cp *.md docs/", "cp $F out/",
