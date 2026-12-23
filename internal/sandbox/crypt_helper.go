@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -288,43 +289,79 @@ func PodCryptHelperName(pod model.Pod) string { return "ratchet-crypt-" + podRes
 // first: the helper serves the Pod's plaintext (once it is gone, /workspace
 // answers ENOTCONN), and Podman refuses to remove a container while another
 // one (the helper) has joined its PID namespace. The Pod container is then
-// removed by each id given, by ps.containerID and by name. It returns the
-// error of removing the Pod container by name. Every removal of a Pod
-// container goes through here. A helper or Pod container found by name that
-// is labelled for another instance is left alone, and its
-// foreignResourceError returned (backlog #135). Caller must hold ps.mu (ps
-// may be nil).
+// removed by each id known (podContainerIDs) and by name. It returns the
+// error of removing the Pod container. Every removal of a Pod container goes
+// through here, and under a removalContext: a client that leaves does not cut
+// it short. A helper or Pod container that is labelled for another instance
+// is left alone, and its foreignResourceError returned (backlog #135). Caller
+// must hold ps.mu.
 func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
-	var foreign error
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
+	var foreign, failed error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
 		if err := m.removeOwnedContainer(ctx, kindCryptHelper, PodCryptHelperName(pod)); errors.Is(err, ErrForeignInstance) {
 			foreign = err
 		}
 	}
 	seen := map[string]bool{}
-	if ps != nil {
-		ids = append(ids, ps.containerID)
-		if ps.bootPending != nil {
-			ids = append(ids, ps.bootPending.cid)
-		}
-	}
-	for _, id := range ids {
-		if id == "" || seen[id] {
-			continue
-		}
+	for _, id := range m.podContainerIDs(ps, pod, ids...) {
 		seen[id] = true
-		if err := m.removeOwnedContainer(ctx, kindPodContainer, id); errors.Is(err, ErrForeignInstance) && foreign == nil {
+		if err := m.removeOwnedContainer(ctx, kindPodContainer, id); errors.Is(err, ErrForeignInstance) {
 			foreign = err
+		} else if err != nil {
+			failed = err
 		}
 	}
 	m.forgetBootExecs(seen)
 	m.forgetBootFailed(seen)
 	m.forgetBootUnrun(seen)
 	// By name only if it is not another instance's (backlog #135).
-	if err := m.removeOwnedContainer(ctx, kindPodContainer, PodContainerName(pod)); err != nil || foreign == nil {
-		return err
+	if err := m.removeOwnedContainer(ctx, kindPodContainer, PodContainerName(pod)); errors.Is(err, ErrForeignInstance) {
+		foreign = err
+	} else if err != nil {
+		failed = err
 	}
-	return foreign
+	return errors.Join(failed, foreign)
+}
+
+// podContainerIDs returns every id by which this process knows a container of pod's:
+// those given, ps.containerID, the one whose boot is unfinished and the one that counts
+// against the quota. Usually they are all the same. Caller must hold ps.mu.
+func (m *SandboxManager) podContainerIDs(ps *podState, pod model.Pod, ids ...string) []string {
+	all := []string{ps.containerID}
+	if ps.bootPending != nil {
+		all = append(all, ps.bootPending.cid)
+	}
+	m.runningMu.Lock()
+	all = append(all, m.runningPods[podKey(pod)].containerID)
+	m.runningMu.Unlock()
+	var known []string
+	for _, id := range append(all, ids...) {
+		if id != "" && !slices.Contains(known, id) {
+			known = append(known, id)
+		}
+	}
+	return known
+}
+
+// removalContext is ctx for removing what a Pod runs. That must not stop half way because
+// the client left or another teardown wants the Pod: what is left runs on. The caller of
+// a ctx that is cancelled waits for createGrace more, and nobody longer than
+// reapRemoveTimeout.
+func removalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reapRemoveTimeout)
+	grace := createGrace
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-rctx.Done():
+		}
+	})
+	return rctx, func() { stop(); cancel() }
 }
 
 // cryptHelperRunning reports whether pod's crypt helper still runs joined to

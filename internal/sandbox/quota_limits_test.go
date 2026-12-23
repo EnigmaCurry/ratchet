@@ -221,6 +221,9 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 			t.Fatalf("%v, stored %v", err, stored)
 		}
 		b.counts("the engine failed", b.a, 2, 512) // it can have done either
+		if u, _ := b.counted(b.a); u.containerID != containerOf(b.m, b.a) {
+			t.Errorf("counted for container %q, want %q", u.containerID, containerOf(b.m, b.a))
+		}
 		b.f.requestHook = nil
 		b.start(b.a)
 		b.counts("used again", b.a, 1, 512)
@@ -354,8 +357,8 @@ func TestLimitsOutOfRangeAreRefused(t *testing.T) {
 	x, y := withLimits(testPod("x"), 0, 1), withLimits(testPod("y"), 0, 1)
 	x.OwnerUserID, y.OwnerUserID = "u", "u"
 	b.start(x, y)
-	b.m.recordRunningPod(withLimits(x, 0, math.MaxInt64))
-	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64))
+	b.m.recordRunningPod(withLimits(x, 0, math.MaxInt64), "")
+	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64), "")
 	if err := b.m.EnsurePodResources(ctx, b.a); !errors.Is(err, model.ErrUserQuotaExceeded) {
 		t.Errorf("beside them: %v, want ErrUserQuotaExceeded", err)
 	}

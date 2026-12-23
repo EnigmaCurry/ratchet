@@ -745,10 +745,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// and expected NetworkMode, and is FUSE-mounted when encrypted.
 	if isOffline {
 		m.removePodFirewallLocked(ctx, ps, pod)
-		for _, target := range []string{ps.containerID, cname} {
-			if target == "" {
-				continue
-			}
+		for _, target := range append(m.podContainerIDs(ps, pod), cname) {
 			insp, err := m.docker.InspectContainer(ctx, target)
 			if errors.Is(err, ErrNotFound) {
 				continue
@@ -771,7 +768,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				return "", err
 			}
 		}
-		// The engine knows neither the id nor the name.
+		// The engine knows neither an id nor the name.
 		ps.containerID = ""
 		m.clearRunningPod(pod)
 	} else {
@@ -952,14 +949,14 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
 			// It can run all the same, so it is tracked and counted.
 			ps.containerID = cid
-			m.recordRunningPod(pod)
+			m.recordRunningPod(pod, cid)
 			return "", fmt.Errorf("start container: %w", err)
 		}
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("start container: %w", err)
 	}
 	ps.containerID = cid
-	m.recordRunningPod(pod)
+	m.recordRunningPod(pod, cid)
 	m.warnHardeningMismatchLocked(ctx, ps, pod, cid, hardening)
 
 	// 5. If encrypted, start the crypt helper, which mounts and serves the
@@ -5043,7 +5040,7 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 	if wantMem > 0 {
 		memMB = m.effectiveMemoryLimitMB(pod)
 	}
-	m.recordRunningUsage(pod, cpus, memMB)
+	m.recordRunningUsage(pod, insp.ID, cpus, memMB)
 
 	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
 	m.fireVMStatus(st)
@@ -5068,6 +5065,9 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	doneAborting()
 	defer ps.mu.Unlock()
 	ps.pod = pod
+	// Begun, it is finished, also for a client that leaves meanwhile.
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
 
 	// Again under the lock, for a boot that mounted it meanwhile. A helper
 	// of another instance stops the reset before anything of this Pod's
@@ -5077,6 +5077,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 			return err
 		}
 	}
+	ids := m.podContainerIDs(ps, pod)
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		// A container removal racing an exec session can make Podman
 		// answer the removal with an error even though the container is
@@ -5084,7 +5085,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		// container (DockerError.Is only classifies the variants that
 		// do). If the Pod container is really gone the reset succeeded;
 		// carry on with the rest of the teardown.
-		if _, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod)); !errors.Is(ierr, ErrNotFound) {
+		if !m.containersGone(ctx, pod, ids) {
 			m.removePodFirewallLocked(ctx, ps, pod)
 			return err
 		}
@@ -5258,6 +5259,7 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 	} else if !errors.Is(verr, ErrNotFound) {
 		return fmt.Errorf("inspect volume: %w", verr)
 	}
+	ids := m.podContainerIDs(ps, pod)
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		if errors.Is(err, ErrForeignInstance) {
 			return err
@@ -5266,11 +5268,14 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 		// the removal with an error even though the container is gone (the
 		// same race ResetPodVM tolerates). If the Pod container is really
 		// gone the reset succeeded; carry on with the rest of the teardown.
-		if _, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod)); !errors.Is(ierr, ErrNotFound) {
+		if !m.containersGone(ctx, pod, ids) {
 			m.removePodFirewallLocked(ctx, ps, pod)
 			return err
 		}
 	}
+	// Whatever becomes of the volume: the container is gone.
+	ps.containerID = ""
+	m.clearRunningPod(pod)
 	_ = m.removePodFirewallLocked(ctx, ps, pod)
 	// Remove the network only if its Internal flag differs from the Pod's
 	// egress policy (as ResetPodVM does), never touching another instance's.
@@ -5296,9 +5301,7 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 	}
 	release()
 
-	ps.containerID = ""
 	ps.cdpPort = 0
-	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
 	ps.jobs = map[string]*bgJob{}

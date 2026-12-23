@@ -320,6 +320,10 @@ func TestRunningPodsCountAfterARestart(t *testing.T) {
 // forgotten if the engine says that it does not run, and only then.
 func TestDropContainerForgetsOnlyWhatIsGone(t *testing.T) {
 	ctx := context.Background()
+	vanish := func(f *fakeDocker, name string) {
+		delete(f.byID, f.containers[name].id)
+		delete(f.containers, name)
+	}
 	for _, tc := range []struct {
 		name   string
 		then   func(f *fakeDocker, name string) // what the engine did, although it answers 500
@@ -327,9 +331,9 @@ func TestDropContainerForgetsOnlyWhatIsGone(t *testing.T) {
 		kept   bool
 	}{
 		{"still runs", func(*fakeDocker, string) {}, false, true},
-		{"cannot be asked", func(f *fakeDocker, name string) { delete(f.containers, name) }, true, true},
+		{"cannot be asked", vanish, true, true},
 		{"stopped", func(f *fakeDocker, name string) { f.containers[name].running = false }, false, false},
-		{"gone", func(f *fakeDocker, name string) { delete(f.containers, name) }, false, false},
+		{"gone", vanish, false, false},
 	} {
 		m, f := newTestManager(t, "", nil)
 		pod := testPod("a")
