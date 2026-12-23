@@ -2,8 +2,10 @@ package server_test
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
 
 // meanwhileStore runs a hook, once, right after a task was stored or right before a
@@ -91,5 +94,38 @@ func TestWorkForWhatIsDeletedMeanwhile(t *testing.T) {
 				t.Errorf("answer %s", raw)
 			}
 		})
+	}
+}
+
+// secretActor stores the secret's message with the store, like the engine, but for a
+// bot that is gone by then.
+type secretActor struct {
+	*fakeActor
+	st *store.SQLiteStore
+}
+
+func (a secretActor) SubmitSecret(ctx context.Context, _, _ string, _ model.SecretSubmitRequest) (model.Message, error) {
+	return a.st.AppendMessage(ctx, model.Message{BotID: "gone", PodID: "p1", Role: "user"})
+}
+
+// TestSecretForABotDeletedMeanwhile is the same for a secret, whose handler answers
+// errors itself; the refusal is logged, too.
+func TestSecretForABotDeletedMeanwhile(t *testing.T) {
+	b := newBootAPI(t)
+	if _, err := b.st.CreateBot(context.Background(), model.Bot{ID: "b1", PodID: "p1", Name: "b", DisplayName: "B"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: t.TempDir(), SandboxImage: "ratchet-sandbox:latest"}
+	b.srv = server.New(server.Deps{Cfg: cfg, Store: b.st, Sandbox: b.sb, Vault: b.vt, Hub: b.hub, Actor: secretActor{&fakeActor{st: b.st}, b.st},
+		AuthMiddleware: auth.Middleware(cfg.AuthUserHeader, ""), UserFromContext: auth.UserFromContext})
+	var logged syncbuf.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	raw := string(b.do("owner", http.MethodPost, "/api/bots/b1/secret", `{"secret_id":"s","value":"v"}`, http.StatusConflict))
+	if strings.Contains(raw, "FOREIGN") || !strings.Contains(raw, "in the meantime") {
+		t.Errorf("answer %s", raw)
+	}
+	if !strings.Contains(logged.String(), "FOREIGN KEY") {
+		t.Errorf("log %q", logged.String())
 	}
 }

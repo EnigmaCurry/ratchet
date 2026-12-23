@@ -3720,7 +3720,7 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, model.ErrBotArchived):
 			writeError(w, http.StatusConflict, msgBotArchived)
 		case store.IsForeignKeyViolation(err):
-			writeError(w, http.StatusConflict, msgGoneMeanwhile)
+			writeGoneMeanwhile(w, err)
 		case isNotFoundError(err):
 			writeError(w, http.StatusNotFound, err.Error())
 		case strings.Contains(low, "already been completed"):
@@ -5405,9 +5405,12 @@ func conflictStatus(err error, def int) int {
 	return def
 }
 
-// msgGoneMeanwhile answers (409) a write that lost the race against a delete or a
-// Pod reset (store.IsForeignKeyViolation).
-const msgGoneMeanwhile = "what this belongs to was deleted, or its Pod was reset, in the meantime"
+// writeGoneMeanwhile answers a write that lost the race against a delete or a Pod
+// reset (store.IsForeignKeyViolation).
+func writeGoneMeanwhile(w http.ResponseWriter, err error) {
+	log.Printf("ratchet [WARN] store: a write refers to something that is gone: %v", err)
+	writeError(w, http.StatusConflict, "what this belongs to was deleted, or its Pod was reset, in the meantime")
+}
 
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, sandbox.ErrForeignInstance) {
@@ -5439,8 +5442,7 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	if store.IsForeignKeyViolation(err) {
-		log.Printf("ratchet [WARN] store: a write refers to something that is gone: %v", err)
-		writeError(w, http.StatusConflict, msgGoneMeanwhile)
+		writeGoneMeanwhile(w, err)
 		return
 	}
 	msg := err.Error()
