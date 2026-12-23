@@ -192,6 +192,18 @@ pr_label_of() {
     printf '%s' "$v"
 }
 
+# pr_unit_of NAME — the Quadlet unit managing a container, or "" when it has
+# none or there is no such container; fails when that cannot be told. Absent
+# means that the engine says so, or lists its containers without it.
+pr_unit_of() {
+    local err names
+    pr_label_of container "$1" PODMAN_SYSTEMD_UNIT && return 0
+    err="$("${ENGINE[@]}" container inspect "$1" 2>&1 >/dev/null)" && return 1
+    [[ "${err,,}" != *"no such container"* ]] || return 0
+    names="$("${ENGINE[@]}" ps -a --filter "name=^$1\$" --format '{{.Names}}' 2>/dev/null)" || return 1
+    [[ $'\n'"$names"$'\n' != *$'\n'"$1"$'\n'* ]]
+}
+
 # pr_unreadable KIND NAME — keep a resource whose labels cannot be read, and
 # report it as left: it must not pass for an unlabelled one, as it could be
 # another instance's, nor go unnamed, as it could be this one's.

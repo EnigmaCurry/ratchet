@@ -17,6 +17,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ENGINE=(podman)
+# shellcheck source=deploy/lib/pod-resources.sh
+source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 DATA_DIR="${RATCHET_DATA_DIR:-$REPO_ROOT/.ratchet-data-podman}"
 IMAGE="${RATCHET_IMAGE:-ratchet:latest}"
 SANDBOX_IMAGE="${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
@@ -55,8 +58,11 @@ done
 # Quadlet-managed one (PODMAN_SYSTEMD_UNIT label) exists: dev and prod cannot
 # run side by side on one rootless podman.
 for name in ratchet ratchet-phonon ratchet-socket-proxy; do
-  unit="$(podman container inspect --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' "$name" 2>/dev/null || true)"
-  if [[ -n "$unit" && "$unit" != "<no value>" ]]; then
+  if ! unit="$(pr_unit_of "$name")"; then
+    echo "dev.sh: cannot read the labels of container $name, so it could be the production Quadlet stack's; refusing to replace it." >&2
+    exit 1
+  fi
+  if [[ -n "$unit" ]]; then
     echo "dev.sh: container $name belongs to the production Quadlet stack ($unit); refusing to replace it." >&2
     echo "dev.sh: the dev and production stacks share container names; stop production first (systemctl --user stop ratchet.service ratchet-phonon.service ratchet-socket-proxy.service)." >&2
     exit 1

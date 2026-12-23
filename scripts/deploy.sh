@@ -123,7 +123,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
     # directory, or one that cannot be told: stopping and removing them would
     # take down that instance.
     podman_refuse_other_stack() {
-        local unit_dir want have n found="false" unit="$QUADLET_DIR/ratchet.container"
+        local unit_dir want have n by found="false" unit="$QUADLET_DIR/ratchet.container"
         want="$(pr_real "$DATA_DIR")"
         while IFS= read -r unit_dir; do
             found="true"
@@ -140,11 +140,16 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             exit 1
         fi
         for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
-            [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]] || continue
+            by="$(pr_unit_of "$n")" || podman_refuse_unreadable "$n"
+            [[ -n "$by" ]] || continue
             echo "Error: container ${n} is managed by Quadlet but ${unit} is missing, so its data directory cannot be told; refusing to ${ACTION}: it could be another instance's." >&2
             echo "       If it is this instance's, remove it first: podman rm -f ${n}" >&2
             exit 1
         done
+    }
+    podman_refuse_unreadable() {
+        echo "Error: cannot read the labels of container $1, so it could be another instance's; refusing to ${ACTION}. Nothing was removed." >&2
+        exit 1
     }
     podman_list_pods() {
         local n
@@ -279,10 +284,10 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # uses the same names and is not this stack's.
             other_stack="false"
             for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
-                pr_exists container "$n" || continue
-                if [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]]; then
+                by="$(pr_unit_of "$n")" || podman_refuse_unreadable "$n"
+                if [[ -n "$by" ]]; then
                     PR_CTRS+=("$n")
-                else
+                elif pr_exists container "$n"; then
                     echo "  keeping container $n: not managed by Quadlet (a dev.sh stack's?)"
                     other_stack="true"
                 fi

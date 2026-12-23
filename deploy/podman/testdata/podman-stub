@@ -33,6 +33,7 @@ matches() { # kind name filter
     local kind="$1" n="$2" f="$3"
     case "$f" in
         volume=*) [[ "$kind" == container && -e "$S/uses/$n" ]] && grep -qxF "${f#volume=}" "$S/uses/$n" ;;
+        name=^*\$) [[ "name=^$n\$" == "$f" ]] ;;
         label=ratchet.instance=*) [[ "$(cat "$S/$kind/$n")" == "${f#label=ratchet.instance=}" ]] ;;
         label=*=*) [[ -e "$S/labels/$n" ]] && grep -qxF "${f#label=}" "$S/labels/$n" ;;
         *) echo "podman-stub: unexpected filter: $f" >&2; exit 99 ;;
@@ -71,7 +72,7 @@ inspect() { # kind args...: exit 1 if absent; print the label the --format asks 
     local kind="$1"; shift
     local n fmt="" key a next=""
     n="$(last "$@")"
-    [[ -e "$S/$kind/$n" ]] || return 1
+    [[ -e "$S/$kind/$n" ]] || { echo "Error: no such $kind $n" >&2; return 1; }
     for a in "$@"; do
         if [[ "$next" == 1 ]]; then fmt="$a"; next=""; fi
         [[ "$a" == "--format" ]] && next=1
