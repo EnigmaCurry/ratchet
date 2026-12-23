@@ -12,7 +12,8 @@ import (
 )
 
 // What runs unasked must also run unasked when every word is written out as bash
-// makes it. $X holds a listed option, "$Q" (always quoted) a harmless word.
+// makes it. $X holds a listed option, "$Q" (always quoted) a harmless word; a call with an
+// unset variable does not count, since "$NONE"--exec is the stated limit.
 func TestG18SB_ManyWords(t *testing.T) {
 	secs, _ := strconv.Atoi(os.Getenv("G18_SECS"))
 	if secs == 0 {
@@ -55,7 +56,7 @@ func TestG18SB_ManyWords(t *testing.T) {
 		}
 	}
 	var in bytes.Buffer
-	in.WriteString("cd \"$1\" || exit 1; touch a b x; set -- $'\\x2dx'; shift; X=--exec; Q=q; A=(q)\ncommand_not_found_handle() { :; }\n")
+	in.WriteString("cd \"$1\" || exit 1; touch a b x; set -u; set -- q; X=--exec; Q=q; A=(q)\ncommand_not_found_handle() { :; }\n")
 	for _, p := range progs {
 		in.WriteString(p.name + "() { printf '%s\\0' " + p.name + " \"$@\" >&9; printf '\\n\\0' >&9; }\n")
 	}

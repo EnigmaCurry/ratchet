@@ -94,8 +94,8 @@ func TestWordsThatBecomeMany(t *testing.T) {
 		progs = append(progs, prog)
 	}
 	progs = append(progs, "cargo build", "cargo test", "kubectl get po", "kubectl logs", "kubectl kustomize", "kubectl cluster-info dump")
-	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "\\-o}", "\\{-o,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X"}
-	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "'$X'"}
+	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "\\-o}", "\\{-o,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X", "[-]-exec", "[-]o", "?", "?-exec", "-*", "-?", "--*c", "[a-z].go", "-- [-]x", "{-,a}*"}
+	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "'$X'", "*", "*.go", "src/*.go", "./[-]x", "./?", "a?", "a[-]", "'[-]x'", "\\?a", "\"-*\""}
 	for _, prog := range progs {
 		for _, w := range many {
 			cmd := prog + " a " + w
@@ -116,6 +116,27 @@ func TestWordsThatBecomeMany(t *testing.T) {
 			if d := engineAsks(t, NewRuleEngine(), prog+" "+w, true); d.Action != ActionAsk {
 				t.Errorf("%q runs", prog+" "+w)
 			}
+		}
+	}
+}
+
+// TestManyWordsAdvice: what the card proposes runs.
+func TestManyWordsAdvice(t *testing.T) {
+	for _, c := range []struct{ cmd, advice, then string }{
+		{"rg $P src", "does. Write it in double quotes, then it stays one word.", `rg "$P" src`},
+		{"rg x $(git ls-files)", "does. Write it in double quotes, then it stays one word.", `rg x "$(git ls-files)"`},
+		{`rg "$@"`, "also in double quotes, and one of them an option that starts a program or writes a file; the gate does not check what that does. Write the words out.", "rg a b"},
+		{`cargo test -- "$@"`, "does. Write the words out.", "cargo test -- a b"},
+		{"rg foo {src,web}", "does. Write the words out, or put quotes around them if the braces are meant as they stand.", "rg foo src web"},
+		{"kubectl get po -o={.items}", "or put quotes around them if the braces are meant as they stand.", "kubectl get po -o='{.items}'"},
+		{"rg foo ?.go", "does. Write ./ in front of it for file names, or put quotes around it if it is meant as it stands.", "rg foo ./?.go"},
+		{"rg -g*.go foo", "or put quotes around it if it is meant as it stands.", "rg -g'*.go' foo"},
+	} {
+		if d := judgeIn(t, c.cmd, "", nil, nil); d.Action != ActionAsk || !strings.HasSuffix(d.Reason, c.advice) {
+			t.Errorf("%q: %s, %s", c.cmd, d.Action, d.Reason)
+		}
+		if d := judgeIn(t, c.then, "", nil, nil); d.Action != ActionAllow {
+			t.Errorf("%q: %s", c.then, d.Reason)
 		}
 	}
 }

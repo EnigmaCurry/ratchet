@@ -85,26 +85,35 @@ func (f optionForms) find(words []parsedWord) string {
 }
 
 // readsForms says that only named forms of prog ask, in these tables or in
-// kubectlWrites. The other programs with a table ask for any word that is not fixed
-// text, or that could be an option, on their own.
+// kubectlWrites. The other programs with a table ask on their own for a word that could be
+// an option; docker, podman and gh, which have no options listed, only for one in the
+// place of the subcommand.
 func readsForms(prog string) bool {
 	_, ok := optionFormTables[prog]
 	return ok || prog == "cargo" || prog == "kubectl"
 }
 
-// manyWords says that braces, or a variable or substitution outside of double quotes,
-// can put an option that is on a table and its value in the place of one word:
-// {--exec,touch}, $X. Braces behind a fixed start other than - only make names.
+var unchecked = say("the gate does not check what that does")
+
+// manyWords says that braces, a wildcard, or a variable or substitution outside of
+// double quotes can put an option that is on a table in the place of a word:
+// {--exec,touch}, [-]-exec, $X. Braces and wildcards behind a fixed start other than
+// - only make names, and a leading * is everyday, so a file with the name of an
+// option is a stated limit there (docs/design.md).
 func manyWords(prog string, words []parsedWord) cardtext.Text {
 	if !readsForms(prog) {
 		return none
 	}
 	for _, w := range words[1:] {
 		switch {
-		case w.hasUnquotedExp || w.hasMultiWordParam:
-			return say("%s with a variable or substitution (%s) that can become several words, also an option that starts a program or writes a file; in double quotes it stays one", progText(prog), word(w.text))
+		case w.hasMultiWordParam:
+			return say("%s with %s, which can become several words, also in double quotes, and one of them an option that starts a program or writes a file; %s. Write the words out", progText(prog), word(w.text), unchecked)
+		case w.hasUnquotedExp:
+			return say("%s with a variable or substitution (%s) that can become several words, also an option that starts a program or writes a file; %s. Write it in double quotes, then it stays one word", progText(prog), word(w.text), unchecked)
 		case w.hasBrace && (w.text == "" || strings.ContainsRune("-{$", rune(w.text[0]))):
-			return say("%s with braces (%s) that can become an option that starts a program or writes a file", progText(prog), word(w.text))
+			return say("%s with braces (%s) that can become an option that starts a program or writes a file; %s. Write the words out, or put quotes around them if the braces are meant as they stand", progText(prog), word(w.text), unchecked)
+		case w.hasUnquotedGlob && w.text != "" && strings.ContainsRune("-[?", rune(w.text[0])):
+			return say("%s with a wildcard (%s) that can find a file with the name of an option that starts a program or writes a file; %s. Write ./ in front of it for file names, or put quotes around it if it is meant as it stands", progText(prog), word(w.text), unchecked)
 		}
 	}
 	return none
