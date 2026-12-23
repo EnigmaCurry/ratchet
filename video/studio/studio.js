@@ -328,7 +328,7 @@ function apply(next) {
   const focusDo = document.activeElement?.dataset?.do;
   const scroll = $("clips").scrollTop;
   state = next;
-  notice(state.error);
+  notice(state.error || (state.notes || []).join(" · "));
   if (!clip(selected)) selected = state.clips[0]?.key || "";
   draw();
   shownPlaying = null; // the buttons were rebuilt: label them again on the next frame

@@ -2,7 +2,9 @@
 
 Turns a script into a vertical (9:16) MP4 of Ratchet's avatars talking to each
 other: synthesised voices, mouths that follow the audio, captions that light up
-word by word, and cuts between the speakers.
+word by word, and cuts between the speakers. It also makes presentations: up to
+three avatars in cinema seats, talking over a video or pictures and over each
+other (see [Presentations](#presentations-the-peanut-gallery)).
 
 This is a side project that lives beside the Ratchet app. It uses the app's
 real avatar code (`web/avatar.js`) and the same speech servers, but it does not
@@ -68,7 +70,7 @@ CLAUDE: Now we are both on screen.
 | --- | --- |
 | `@title TEXT` | Shown small at the top of the picture |
 | `@cast NAME key=value ...` | Declares a character (see below) |
-| `@set key=value ...` | `fps`; `gap` (silence between lines, ms, default 300); `lead` and `tail` (silence at the start and end, ms); `seed` |
+| `@set key=value ...` | `fps`; `gap` (silence between lines, ms, default 300; negative makes every line start over the end of the one before); `lead` and `tail` (silence at the start and end, ms); `seed`; `duck` (see Presentations) |
 | `NAME:` | Starts a line for that character |
 | `NAME (tone):` | Sets the tone for the line; without it the tone is `normal` |
 | `[tone]` | Switches tone from that point to the end of the line |
@@ -76,6 +78,11 @@ CLAUDE: Now we are both on screen.
 | `[cut NAME]` | From the next word, show that character alone (a reaction shot) |
 | `@say WORD = how to say it` | A pronunciation for this script only (see Pronunciations) |
 | `[shot split]`, `[shot solo]` | Two characters on screen with the captions between them, or one at a time |
+| `[next]` or a lone `/` | The next line starts here, over the rest of this one (see Talking over each other) |
+| `[overlap N]` | At the start of a line: start N milliseconds before the line before it ends |
+| `[point]`, `[palm]`, `[fist]`, `[rest]` | In the gallery: from the next word, point a finger up at the screen, turn a hand up, clench it, or put the hand back on the armrest |
+| `@at T` | The next line starts at this time (seconds, or `m:ss`): of the film, or in the gallery of what is on the screen |
+| `@wait N` | N seconds in which nobody speaks |
 
 Cast options:
 
@@ -96,6 +103,111 @@ listener is dimmed.
 
 Scripts written for the two-voice player this grew out of work unchanged: `MAN`
 and `WOMAN` (or `MALE` and `FEMALE`) are a built-in cast.
+
+## Talking over each other
+
+Friends talking fast do not wait for each other to finish. Three things let a
+line start while another is still being spoken:
+
+```
+CYBER: I think the lobster is / deeply misunderstood here.
+GOLDENEYE: He ate a bus, Cyber.
+RATCHET: [overlap 250] We're gonna need more butter.
+```
+
+- **A mark in the line being interrupted.** `/` (or `[next]`) is where the
+  next speaker comes in: Goldeneye starts as Cyber says "deeply", and Cyber
+  carries on underneath. The mark is placed on the word as it was really
+  spoken, from the word timing (see How it works), so the overlap lands on the
+  syllable however fast the take was read. A line with two marks brings in the
+  next two lines.
+- **`[overlap N]`** at the start of a line starts it N milliseconds before the
+  line before it ends, for a reply that treads on the last word.
+- **`@set gap=-150`** does that to every line.
+
+`@at T` puts a line at an exact time instead, whatever else is being said.
+Nobody talks over themselves: a line that would start while its own speaker is
+still going waits for them. After an overlap, the next ordinary line starts
+when everything before it has finished.
+
+Each character's mouth follows its own voice. In the conversation scenes the
+captions go to whoever started speaking last; in the gallery every speaker has
+a row.
+
+## Presentations: the peanut gallery
+
+`@scene gallery` seats the cast in a row of cinema seats at the foot of the
+picture, seen from the waist up, with a screen above them. They watch what is
+on it and talk over it. What the hosts say is captioned in white at the foot
+of the screen; what the video itself says is captioned in yellow at the top.
+
+```
+@title Attack of the Lobster
+@scene gallery
+@cast CYBER head=cyber voice=caramel-2-female
+@cast GOLDENEYE head=goldeneye voice=caramel-2-male
+@cast RATCHET head=ratchet voice=caramel-2-male
+
+@play clips/lobster.mp4 from=12 to=1:40
+@at 3.5
+RATCHET: We're gonna need / more butter.
+CYBER: He IS the butter.
+@at 21
+GOLDENEYE: Somebody call the coast guard.
+@show slides/credits.png for=4
+@wait
+```
+
+`just avatar-video render video/examples/gallery.txt` is a complete one, made
+of pictures.
+
+| Syntax | Meaning |
+| --- | --- |
+| `@scene gallery` | The cinema. The default, `@scene talk`, is the conversation described above |
+| `@play FILE ...` | Start a video on the screen, at this point of the script |
+| `@show FILE ...` | Put a picture on the screen (PNG, JPEG, WebP, GIF, SVG) |
+| `@at T` | The next line starts T into what is on the screen (seconds, or `m:ss`). Later lines follow it as usual |
+| `@wait` | Nobody speaks until the video ends (or the picture's `for` runs out). `@wait N`: for N seconds |
+
+Paths are relative to the script. A file name with spaces goes in quotes.
+
+| `@play` option | Meaning |
+| --- | --- |
+| `from=T`, `to=T` | The part of the video to play (default: all of it) |
+| `volume=N` | Its loudness, in percent (default 100; 0 is silent) |
+| `captions=...` | `auto` (default), `off`, or a `.srt` or `.vtt` file |
+| `fit=cover\|contain` | `cover` (default) fills the screen and crops what does not fit; `contain` shows the whole picture over a blurred copy of itself |
+| `focus=N` | With `cover`, which part to keep: 0 is the left edge, 50 the middle (default), 100 the right |
+
+`@show` takes `fit`, `focus` and `for=T` (how long it stays; without it, until
+something replaces it).
+
+How it behaves:
+
+- A video or picture stays up until it ends, the next one starts, or the film
+  does. With nothing on it, the screen shows the title. A video that is cut
+  short by the end of the script simply stops there; end with `@wait` to see
+  it out.
+- The screen is nearly square (360 by 456 of the picture's 360 by 640), so a
+  widescreen video loses its sides with `cover`. Use `focus` to choose which,
+  or `fit=contain`.
+- **Sound.** The video's sound plays under the hosts and is turned down while
+  any of them speaks: to 35 percent, or `@set duck=N`.
+- **The video's dialogue** (`captions=auto`) comes from a `.srt` or `.vtt`
+  file with the video's name beside it, if there is one; otherwise the
+  transcription sidecar listens to the part that is played. With neither there
+  are no yellow captions, and the build says so.
+- **The cast.** One to three characters, with the heads `cyber`, `goldeneye`
+  and `ratchet`: those are the ones with bodies. They sit in cast order, left
+  to right. Each looks at whoever else is speaking, glances at the one they
+  are answering, and otherwise watches the screen.
+- `[cut]` and `[shot]` do nothing here: everybody is always in the picture.
+
+In the studio the preview plays the video itself, so the browser must be able
+to play that file (MP4 with H.264 is the safe choice). The final render does
+not depend on the browser's codecs: ffmpeg turns the video into one picture
+per frame. `film` fetches the videos and pictures from the studio along with
+the sound, and `--save` keeps them.
 
 ## Studio: auditioning the speech
 
@@ -312,10 +424,11 @@ asking anything.
    with times, and those are matched to the script's words. A word it misheard
    is placed between its correctly heard neighbours. If the sidecar is absent,
    or it recognised fewer than half of a clip's words, that clip's timing is
-   estimated from where the audio is loud.
+   estimated from where the audio is loud. The same timing places a line
+   that comes in at a `/` mark.
 3. **Mouth.** The avatars are driven the way the app drives them: by loudness
-   and by the balance of two frequency bands, computed here from the audio for
-   every video frame.
+   and by the balance of two frequency bands, computed here for every video
+   frame from each character's own speech, so two can talk at once.
 4. **Picture.** A headless Chromium loads `video/stage/`: one frame per
    character, each running the real `avatarTV`, plus the captions. The page's
    clock, `requestAnimationFrame`, `Math.random` and CSS animations are
@@ -323,6 +436,44 @@ asking anything.
    clock one frame at a time, takes a screenshot of each, and pipes them to
    ffmpeg with the audio. Rendering is slower than real time (roughly 7 frames
    a second with software rendering) and drops no frames.
+
+In the gallery the avatars are the same ones, drawing their usual picture out
+of sight. Each frame the head and neck are copied from it and the backdrop
+removed (`stage/actor.js`). The body under each head is drawn by
+`stage/bodies.js`, in that head's own manner:
+
+| Head | Body |
+| --- | --- |
+| `cyber` | a plum uniform with a crossing front, in pixels the size of the head's |
+| `goldeneye` | an olive flight jacket: a flat-shaded mesh of triangles |
+| `ratchet` | an armoured machine: dark facets with luminous edges |
+
+All three sit the same way, on one skeleton (`armPath`), seen from a little
+above: shoulders that slope and round over, and arms that either lie along an
+armrest, the forearm coming toward us with a hand flat on its end, or are
+drawn in across the lap, the hand lying on it (`arms` in `RIG`). Every arm
+ends in a whole hand. A hand on an armrest gestures: it
+lifts to point a finger up at the screen, turns palm up, or clenches, and
+goes back. Every hand is one jointed model (`handMesh`: a palm, a thumb and
+four fingers of three bones each), posed by the shapes in `HANDS` and drawn
+in each body's own style. A line says when with `[point]`, `[palm]`,
+`[fist]` and `[rest]`,
+each lasting until the next of them or the end of the line. A line of a second
+or more without any may get a gesture of its own; start it with `[rest]` to
+keep the hands still. A body is two
+pictures: one behind the head, and the lip of its collar over the neck. They
+are drawn once and kept, and drawn again only when the light from the screen
+changes: the screen's average colour is followed slowly and lights the row.
+`RIG` also says how big each head is and where its neck meets its body.
+Seated, cyber and ratchet draw only their heads
+(`avatarTV.setForm("seated")` in `web/avatar.js`); ratchet's neck is two pairs
+of rails from its jaw down to the body's mounting ring, so they follow the head.
+
+To adjust a rig by eye, add `?tune` to the studio's address: sliders appear
+over the screen, with the numbers to copy back into `RIG`. `?silhouette` fills
+the bodies with one flat colour, to judge how they sit. Seating another
+head means writing it a body there. The heads turn because the avatars follow
+a pointer over their set, and the stage moves one.
 
 The same script, seed and takes give the same video.
 
@@ -332,7 +483,9 @@ The same script, seed and takes give the same video.
   1080-pixel-wide picture.
 - The avatars have no expressions of their own: a tone changes the voice, not
   the face.
-- One character speaks at a time.
+- A gallery film is drawn by one browser, not in parallel: everybody is on
+  screen throughout, so there is nowhere to cut it into parts.
+- Only `cyber`, `goldeneye` and `ratchet` have bodies for the gallery.
 - Word alignment asks for English.
 
 ## Files
@@ -344,11 +497,12 @@ The same script, seed and takes give the same video.
 | `lib/converse.mjs` | Conversation writer and its brains |
 | `lib/tts.mjs` | Speech clients and clip cache |
 | `lib/align.mjs` | Word timing: alignment and the estimate |
-| `lib/timeline.mjs` | Audio track, captions, shots and mouth data |
+| `lib/timeline.mjs` | Audio tracks and their mix, captions, shots, the screen and mouth data |
+| `lib/media.mjs` | The gallery's videos and pictures: ffmpeg, subtitles |
 | `lib/render.mjs` | Chromium driver and ffmpeg |
 | `lib/takes.mjs` | Which reading of each clip is used |
 | `lib/pronounce.mjs` | Pronunciation rules |
 | `lib/studio.mjs`, `studio/` | The studio server and its page |
 | `lib/tunnel.mjs` | `ssh://` addresses |
-| `stage/` | The page that is filmed |
+| `stage/` | The page that is filmed (`gallery.js`: the cinema and the bodies) |
 | `examples/` | Sample scripts |

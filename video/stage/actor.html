@@ -19,10 +19,19 @@
     .avatar-tv { cursor: default; }
     /* The video has its own captions and no controls. */
     .avatar-tv-caption-shell, .avatar-tv-stop { display: none !important; }
+    /* In the gallery only the head is shown, cut out of the set's picture
+       (stage/actor.js). The set itself still draws, unseen. */
+    #cut { display: none; }
+    html.head #avatar-tv-dock { opacity: 0; }
+    html.head #cut {
+      display: block; position: absolute;
+    }
+    html.head #cut.pixels { image-rendering: pixelated; }
   </style>
 </head>
 <body>
   <div class="avatar-tv-dock" id="avatar-tv-dock"></div>
+  <canvas id="cut"></canvas>
   <script type="module" src="/stage/actor.js"></script>
 </body>
 </html>

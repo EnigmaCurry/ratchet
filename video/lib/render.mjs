@@ -5,12 +5,13 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MEDIA_TYPES, extractFrames } from "./media.mjs";
 import { SAMPLE_RATE, wavBytes } from "./tts.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -26,11 +27,53 @@ const childEnv = () => {
   return env;
 };
 
+// The screen of the gallery, in stage pixels (stage/index.html).
+export const SCREEN = { width: 360, height: 456 };
+
+// A file with byte ranges, so that a browser can seek in a video.
+async function sendFile(req, res, file, type) {
+  let info;
+  try {
+    info = await stat(file);
+  } catch {
+    return res.writeHead(404).end("not found");
+  }
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+  const head = { "Content-Type": type, "Accept-Ranges": "bytes", "Cache-Control": "no-store" };
+  if (m && (m[1] || m[2])) {
+    const start = m[1] ? Number(m[1]) : Math.max(0, info.size - Number(m[2]));
+    const end = m[1] && m[2] ? Math.min(Number(m[2]), info.size - 1) : info.size - 1;
+    if (start > end) return res.writeHead(416, { "Content-Range": `bytes */${info.size}` }).end();
+    res.writeHead(206, { ...head, "Content-Length": end - start + 1, "Content-Range": `bytes ${start}-${end}/${info.size}` });
+    return createReadStream(file, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...head, "Content-Length": info.size });
+  createReadStream(file).pipe(res);
+}
+
 // Serves what the stage page needs: /stage/* is video/stage, /timeline.json is
-// the timeline, and anything else is a file of web/ (avatar.js and what it
-// imports). Returns false for a path it does not have.
-export async function serveStage(req, res, getTimeline) {
+// the timeline, /media/ID/file is a video or picture the timeline names (and
+// /media/ID/N.jpg its Nth frame, when frames holds them), and anything else is
+// a file of web/ (avatar.js and what it imports). Returns false for a path it
+// does not have.
+// frames: Map of media id -> { dir, first, count }, numbered JPEGs of a video.
+export async function serveStage(req, res, getTimeline, frames) {
   const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  const m = /^\/media\/([^/]+)\/(file|(-?\d+)\.jpg)$/.exec(path);
+  if (m) {
+    const item = (getTimeline()?.media || []).find((x) => x.id === m[1]);
+    if (!item) return false;
+    if (m[2] === "file") {
+      await sendFile(req, res, item.file, MEDIA_TYPES[extname(item.file).toLowerCase()] || "application/octet-stream");
+      return true;
+    }
+    const got = frames?.get(item.id);
+    if (!got?.count) return false;
+    // Past either end, the nearest frame there is: a video that has run out holds its last picture.
+    const n = Math.max(0, Math.min(got.count - 1, Number(m[3]) - got.first));
+    await sendFile(req, res, join(got.dir, String(n).padStart(6, "0") + ".jpg"), "image/jpeg");
+    return true;
+  }
   if (path === "/timeline.json") {
     res.writeHead(200, { "Content-Type": TYPES[".json"], "Cache-Control": "no-store" }).end(JSON.stringify(getTimeline()));
     return true;
@@ -49,9 +92,14 @@ export async function serveStage(req, res, getTimeline) {
   }
 }
 
-async function serve(timeline) {
+async function serve(timeline, frames) {
   const server = createServer(async (req, res) => {
-    if (!(await serveStage(req, res, () => timeline))) res.writeHead(404).end("not found");
+    try {
+      if (!(await serveStage(req, res, () => timeline, frames))) res.writeHead(404).end("not found");
+    } catch (err) {
+      if (!res.headersSent) res.writeHead(500);
+      res.end(String(err.message));
+    }
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -246,8 +294,30 @@ export async function render(timeline, pcm, opts) {
   const fps = timeline.fps;
   const first = Math.max(0, Math.floor((opts.from ?? 0) * fps));
   const last = Math.min(timeline.frames, opts.to != null ? Math.ceil(opts.to * fps) : timeline.frames);
-  const server = await serve(timeline);
   const work = await mkdtemp(join(tmpdir(), "avatar-video-parts-"));
+  // Videos on the gallery's screen become one picture per frame of the film,
+  // so that each frame photographed shows exactly its own moment.
+  const frames = new Map();
+  const still = opts.still != null ? Math.min(timeline.frames - 1, Math.round(opts.still * fps)) : null;
+  const [need0, need1] = still != null ? [still, still + 1] : [first, last];
+  let server;
+  try {
+    for (const item of timeline.media || []) {
+      if (item.kind !== "video") continue;
+      const base = Math.round(item.start * fps); // the film frame its first picture belongs to
+      const from = Math.max(0, need0 - base);
+      const to = Math.min(Math.ceil(item.end * fps), need1) - base;
+      if (to <= from) continue;
+      const dir = join(work, "media-" + item.id);
+      await mkdir(dir);
+      await extractFrames(item.file, dir, { from: item.from + from / fps, seconds: (to - from) / fps, fps, width: SCREEN.width * opts.scale, height: SCREEN.height * opts.scale }, opts.ffmpeg);
+      frames.set(item.id, { dir, first: from, count: (await readdir(dir)).length });
+    }
+    server = await serve(timeline, frames);
+  } catch (err) {
+    await rm(work, { recursive: true, force: true });
+    throw err;
+  }
   const browsers = [];
   const encoders = new Set();
 
@@ -260,7 +330,7 @@ export async function render(timeline, pcm, opts) {
     await chrome.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: opts.scale, mobile: false });
     const load = async () => {
       await chrome.send("Page.navigate", { url: "about:blank" });
-      await chrome.send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/stage/?seed=${timeline.seed}` });
+      await chrome.send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/stage/?seed=${timeline.seed}&film=1` });
       for (let i = 0; ; i++) {
         if (await chrome.eval("!!window.stage").catch(() => false)) break;
         if (chrome.problems.length || i > 300) throw new Error("the stage did not load: " + (chrome.problems[0] || "timed out"));
@@ -301,9 +371,8 @@ export async function render(timeline, pcm, opts) {
     if (opts.still != null) {
       const b = await open();
       await b.load();
-      const target = Math.min(timeline.frames - 1, Math.round(opts.still * fps));
-      await b.warm(target);
-      await writeFile(opts.out, await b.shoot(target));
+      await b.warm(still);
+      await writeFile(opts.out, await b.shoot(still));
       return { frames: 1 };
     }
 

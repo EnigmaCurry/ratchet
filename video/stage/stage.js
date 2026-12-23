@@ -5,8 +5,12 @@
 const tl = await (await fetch("/timeline.json")).json();
 const $ = (id) => document.getElementById(id);
 const byId = new Map();
+const isGallery = tl.scene === "gallery";
+// ?film=1: the renderer is photographing this page frame by frame.
+const film = new URLSearchParams(location.search).has("film");
 
 $("title").textContent = tl.title || "";
+if (isGallery) document.body.className = "gallery";
 
 // Each actor's page is put in its frame as srcdoc, not loaded by address. A
 // page shown through a proxy such as Ratchet's Pod Preview may be framed only
@@ -17,7 +21,7 @@ for (const c of tl.cast) {
   const frame = document.createElement("iframe");
   frame.className = "actor";
   frame.name = c.id;
-  const actor = JSON.stringify({ id: c.id, name: c.name, head: c.head, config: c.config || "" }).replace(/</g, "\\u003c");
+  const actor = JSON.stringify({ id: c.id, name: c.name, head: c.head, config: c.config || "", mode: isGallery ? "head" : "tv" }).replace(/</g, "\\u003c");
   frame.srcdoc = actorPage.replace("<head>", `<head><script>window.__actor = ${actor};</script>`);
   document.body.appendChild(frame);
   byId.set(c.id, { ...c, frame });
@@ -37,11 +41,14 @@ await Promise.all(
   )
 );
 
+const gallery = isGallery ? await (await import("/stage/gallery.js")).build(tl, byId, { film }) : null;
+
 let shotKey = "";
 let pageKey = "";
 let wordEls = [];
 
 function applyShot(shot) {
+  if (gallery) return; // everybody is always in their seat
   const key = shot.mode + "|" + shot.focus + "|" + splitPair(shot).join(",");
   if (key === shotKey) return;
   shotKey = key;
@@ -68,9 +75,11 @@ function at(list, t, key = "start") {
   return found;
 }
 
-function drawCaption(t, speakerNow) {
-  // A page stays up until the next one starts, or a moment after the line ends.
-  const u = at(tl.utterances, t);
+function drawCaption(t, active) {
+  const speakerNow = active.length > 0;
+  // A page stays up until the next one starts, or a moment after the line
+  // ends. When two speak at once, the one who started last has the captions.
+  const u = active[active.length - 1] || at(tl.utterances, t);
   const page = u && t < u.end + 0.35 ? at(u.pages, t) || (t >= u.start - 0.1 ? u.pages[0] : null) : null;
   const key = page ? u.start + ":" + page.start : "";
   if (key !== pageKey) {
@@ -109,18 +118,22 @@ window.stage = {
     const t = i / tl.fps;
     const shot = at(tl.shots, t, "t") || tl.shots[0];
     applyShot(shot);
-    const u = tl.utterances.find((x) => t >= x.start && t < x.end);
+    // Everybody speaking now, in the order they started.
+    const active = tl.utterances.filter((x) => t >= x.start && t < x.end);
     for (const c of byId.values()) {
       let state = null;
-      if (u && u.speaker === c.id) {
+      const u = active.find((x) => x.speaker === c.id);
+      if (u) {
         let spoken = 0;
         for (const p of u.pages) for (const w of p.words) if (w.start <= t) spoken++;
-        state = { rms: tl.audio.rms[i] || 0, low: tl.audio.low[i] || 0, high: tl.audio.high[i] || 0, text: u.text, key: String(u.start), spoken };
+        // Each mouth follows its own voice (older timelines have one track for all).
+        const v = tl.voices?.[c.id] || tl.audio;
+        state = { rms: v.rms[i] || 0, low: v.low[i] || 0, high: v.high[i] || 0, text: u.text, key: String(u.start), spoken };
       }
       c.frame.contentWindow.actor.set(state);
-      c.frame.classList.toggle("dim", shot.mode === "split" && !!u && u.speaker !== c.id);
+      c.frame.classList.toggle("dim", shot.mode === "split" && active.length > 0 && !u);
     }
-    drawCaption(t, !!u);
+    const loading = gallery ? gallery.frame(i, t, active) : drawCaption(t, active);
     // Only the characters in the picture are drawn, and those about to enter
     // it, so that they are already moving when the shot changes. With a large
     // cast this is most of the work of a frame.
@@ -129,6 +142,6 @@ window.stage = {
     const resting = new Set();
     for (const c of byId.values()) if (!shown.has(c.id)) resting.add(c.frame.contentWindow);
     window.__vt.step(clock ?? t * 1000, resting);
-    return true;
+    return loading ? loading.then(() => true) : true;
   },
 };

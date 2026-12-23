@@ -9,7 +9,8 @@
 //   node video/cli.mjs studio SCRIPT [--port 3000]
 
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -17,7 +18,8 @@ import { Aligner } from "./lib/align.mjs";
 import { converse } from "./lib/converse.mjs";
 import { loadRules } from "./lib/pronounce.mjs";
 import { render } from "./lib/render.mjs";
-import { ScriptError, parseScript } from "./lib/script.mjs";
+import { findMedia } from "./lib/media.mjs";
+import { ScriptError, formatItems, parseScript } from "./lib/script.mjs";
 import { startStudio } from "./lib/studio.mjs";
 import { buildTimeline } from "./lib/timeline.mjs";
 import { Takes } from "./lib/takes.mjs";
@@ -25,6 +27,8 @@ import { Speech, listVoices } from "./lib/tts.mjs";
 import { closeTunnels, resolveBase } from "./lib/tunnel.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
+
+const formatCue = (cue) => `@${cue.type}${cue.src ? " " + cue.src : ""}${cue.t != null ? " " + cue.t : ""}`;
 
 const USAGE = `Usage:
   cli.mjs render SCRIPT [-o FILE.mp4] [options]   render the whole script
@@ -67,10 +71,14 @@ STT_API_KEY, CHROME, FFMPEG, LLM_URL, LLM_MODEL, LLM_API_KEY. Addresses may be h
 
 // What a studio has built: its timeline and its finished sound. source is a
 // studio's address or a folder holding timeline.json and audio.wav.
-async function fetchBuilt(source) {
+// keep: a folder to put the screen's videos and pictures in; else a temporary one (returned as temp).
+async function fetchBuilt(source, keep) {
   if (!/^(https?|ssh):\/\//.test(source)) {
     try {
-      return { timeline: JSON.parse(await readFile(join(source, "timeline.json"), "utf8")), wav: await readFile(join(source, "audio.wav")) };
+      const timeline = JSON.parse(await readFile(join(source, "timeline.json"), "utf8"));
+      // A saved folder holds its media beside the timeline, wherever the folder now is.
+      for (const item of timeline.media || []) item.file = join(source, item.id + extname(item.file));
+      return { timeline, wav: await readFile(join(source, "audio.wav")) };
     } catch (err) {
       throw new ScriptError(`${source} is not a studio address or a folder with timeline.json and audio.wav (${err.message})`);
     }
@@ -89,7 +97,17 @@ async function fetchBuilt(source) {
   const state = JSON.parse(await get("/api/state"));
   if (state.building || state.working) throw new ScriptError("the studio is still making speech; try again when it is idle");
   if (state.error) throw new ScriptError("the studio reports an error: " + state.error);
-  return { timeline: JSON.parse(await get("/timeline.json")), wav: await get("/api/audio.wav") };
+  const timeline = JSON.parse(await get("/timeline.json"));
+  // What plays on the gallery's screen is on the studio's machine: bring it here.
+  const dir = (timeline.media || []).length ? keep || (await mkdtemp(join(tmpdir(), "avatar-video-media-"))) : null;
+  if (dir) await mkdir(dir, { recursive: true });
+  const local = [];
+  for (const item of timeline.media || []) {
+    const path = join(dir, item.id + extname(item.file));
+    await writeFile(path, await get(`/media/${item.id}/file`));
+    local.push({ ...item, file: path });
+  }
+  return { timeline: { ...timeline, media: local }, wav: await get("/api/audio.wav"), temp: dir && !keep ? dir : null };
 }
 
 // video/.env holds addresses for this machine; real environment variables win.
@@ -162,11 +180,13 @@ async function main() {
 
   let script;
   let keepOpen = false; // the studio keeps its tunnels for as long as it runs
+  let filmTemp = null; // media fetched from a studio for this run only
   try {
     if (cmd === "film") {
       const scale = { 360: 1, 720: 2, 1080: 3 }[opt.width];
       if (!scale) throw new ScriptError("--width must be 360, 720 or 1080");
-      const { timeline, wav } = await fetchBuilt(file);
+      const { timeline, wav, temp } = await fetchBuilt(file, opt.save && resolve(opt.save));
+      filmTemp = temp;
       if (opt.save) {
         await mkdir(opt.save, { recursive: true });
         await writeFile(join(opt.save, "timeline.json"), JSON.stringify(timeline));
@@ -225,9 +245,12 @@ async function main() {
     if (cmd === "check") {
       for (const c of script.castOrder.map((id) => script.cast[id])) console.log(`${c.id}: ${c.name}, head ${c.head}, voice ${c.voice}`);
       for (const line of script.lines) {
-        const text = line.items.map((it) => (it.type === "word" ? it.text : it.type === "tone" ? `[${it.tone}]` : it.type === "pause" ? `[pause ${it.ms}]` : it.type === "cut" ? `[cut ${it.target}]` : `[shot ${it.mode}]`)).join(" ");
-        console.log(`${String(line.num).padStart(4)}  ${line.speaker}: ${text}`);
+        for (const cue of line.cues) console.log(`${String(cue.num).padStart(4)}  ${formatCue(cue)}`);
+        console.log(`${String(line.num).padStart(4)}  ${line.speaker}: ${formatItems(line.items)}`);
       }
+      for (const cue of script.tailCues) console.log(`${String(cue.num).padStart(4)}  ${formatCue(cue)}`);
+      // The files a script names must be there; how long they are is found when it is built.
+      for (const cue of [...script.lines.flatMap((l) => l.cues), ...script.tailCues]) if (cue.src) await findMedia(cue.src, dirname(resolve(file)), cue.num).catch((err) => { throw new ScriptError(err.message); });
       return;
     }
 
@@ -261,10 +284,13 @@ async function main() {
       aligner,
       fps,
       takes,
+      scriptDir: dirname(resolve(file)),
+      ffmpeg: env.FFMPEG,
       rules: (await loadRules(rulesPath)).rules,
       onProgress: (n, of) => process.stderr.write(`\rspeech: line ${n} of ${of}   `),
     });
     process.stderr.write("\n");
+    for (const note of timeline.notes) console.warn("note: " + note);
     console.log(
       `speech: ${timeline.duration.toFixed(1)} s, ${speech.made} clips made, ${speech.cached} from cache; ` +
         `word timing: ${aligner.aligned} clips aligned, ${aligner.estimated} estimated`
@@ -272,7 +298,7 @@ async function main() {
 
     const out = resolve(opt.output || join(here, "out", basename(file, extname(file)) + (cmd === "still" ? ".png" : ".mp4")));
     await mkdir(dirname(out), { recursive: true });
-    if (cmd === "render") await writeFile(out.replace(/\.[^.]+$/, "") + ".timeline.json", JSON.stringify({ ...timeline, audio: undefined }, null, 1));
+    if (cmd === "render") await writeFile(out.replace(/\.[^.]+$/, "") + ".timeline.json", JSON.stringify({ ...timeline, voices: undefined }, null, 1));
     const result = await render(timeline, pcm, {
       out,
       ...range,
@@ -292,6 +318,7 @@ async function main() {
     if (err instanceof ScriptError || !process.env.DEBUG) return fail(err.message);
     throw err;
   } finally {
+    if (filmTemp) await rm(filmTemp, { recursive: true, force: true });
     if (!keepOpen) closeTunnels();
   }
 }
