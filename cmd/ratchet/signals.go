@@ -9,7 +9,7 @@ import (
 	"github.com/mattn/go-isatty"
 )
 
-// catchServeSignals keeps SIGHUP from killing the server. It
+// catchServeSignals keeps SIGHUP and SIGPIPE from killing the server. It
 // returns the channel SIGHUP arrives on and what to do when the server's
 // terminal is closed, nil when it does not run in one.
 func catchServeSignals() (hup <-chan os.Signal, terminalClosed func()) {
@@ -20,6 +20,13 @@ func catchServeSignals() (hup <-chan os.Signal, terminalClosed func()) {
 	}
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
+
+	// Go kills a process that writes to a closed stdout or stderr pipe, so the
+	// next log line would end the server once its log reader is gone. With
+	// SIGPIPE caught the write just fails, and the log package drops the line.
+	// Nothing reads the channel. signal.Ignore would do the same here, but
+	// child processes (ssh, git) would inherit it.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	return hupCh, terminalClosed
 }
 

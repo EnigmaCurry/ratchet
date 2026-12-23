@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -199,6 +200,40 @@ func TestServeSurvivesSIGHUP(t *testing.T) {
 	p.waitFor("the server to answer", p.serves)
 	hangUp(2)
 	p.waitFor("the server to answer after SIGHUP", p.serves)
+	p.signal(syscall.SIGTERM)
+	p.wantCleanExit("SIGTERM")
+}
+
+// When the reader of the server's piped output is gone, log lines are lost but
+// the server keeps running, here on the line that SIGHUP logs.
+func TestServeSurvivesClosedLogPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	p := startServe(t, false, func(cmd *exec.Cmd) { cmd.Stdout, cmd.Stderr = w, w })
+	_ = w.Close()
+	drained := make(chan struct{})
+	go func() { // keep the pipe from filling up until it is closed
+		defer close(drained)
+		_, _ = io.Copy(io.Discard, r)
+	}()
+	p.waitFor("the server to answer", p.serves)
+	_ = r.Close()
+	<-drained
+
+	for range 3 {
+		p.signal(syscall.SIGHUP)
+		// The log line is lost, so there is nothing to wait for: give the
+		// write time to happen.
+		select {
+		case <-p.exited:
+			t.Fatalf("server exited after logging to a closed pipe: %v", p.waitErr)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	p.waitFor("the server to answer after losing its log pipe", p.serves)
 	p.signal(syscall.SIGTERM)
 	p.wantCleanExit("SIGTERM")
 }
