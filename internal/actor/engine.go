@@ -564,6 +564,9 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	if e.isPodLocked(pod) {
 		return model.Message{}, model.MailboxEvent{}, model.ErrPodLocked
 	}
+	if bot.Archived {
+		return model.Message{}, model.MailboxEvent{}, errBotArchived
+	}
 	reqID := strings.TrimSpace(spec.requestID)
 	if reqID != "" {
 		release, err := e.acquireRequestSlot(ctx, bot.ID, reqID)

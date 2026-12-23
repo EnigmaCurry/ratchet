@@ -7,7 +7,10 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-var errBotEnding = errors.New("bot is being deleted, archived or closed")
+var (
+	errBotEnding   = errors.New("bot is being deleted, archived or closed")
+	errBotArchived = errors.New("bot is archived")
+)
 
 // EndBot stops all work of a bot that is about to be deleted or archived, and
 // of its child tasks: it cancels their turns and aborts their monitors, and from
@@ -108,11 +111,11 @@ func (e *Engine) wakeIfPending(botID string) {
 }
 
 // endLoopIfEnded ends botID's loop, leaving its events queued, if the bot is
-// held.
+// held or archived.
 func (e *Engine) endLoopIfEnded(ctx context.Context, botID string) bool {
 	e.mu.Lock()
 	bot, err := e.deps.Store.GetBot(ctx, botID)
-	if !e.isHeldLocked(botID) {
+	if !e.isHeldLocked(botID) && (err != nil || !bot.Archived) {
 		e.mu.Unlock()
 		return false
 	}

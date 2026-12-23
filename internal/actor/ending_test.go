@@ -207,3 +207,51 @@ func TestEndBotEndsMonitorBeingStarted(t *testing.T) {
 		t.Fatalf("%d LLM calls, want 1", n)
 	}
 }
+
+// Nothing wakes an archived bot: no new event is taken, and one queued before
+// stays queued. Once unarchived it works again.
+func TestArchivedBotDoesNotWake(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	started := env.blockingTurn()
+
+	env.monitorNotice(bot.ID)
+	<-started
+	env.monitorNotice(bot.ID) // queued before the archive
+	release := env.engine.EndBot(bot.ID)
+	bot.Archived = true
+	if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) && !env.engine.isHeld(bot.ID) }, "the loop to end")
+
+	before, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	env.monitorNotice(bot.ID)
+	if after, _ := env.store.ListMessages(ctx, bot.ID, 0, 0); len(after) != len(before) {
+		t.Fatal("a notice was delivered to an archived bot")
+	}
+	env.engine.wake(bot.ID)
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) }, "the woken loop to end")
+	if n := env.llm.requestCount(); n != 1 {
+		t.Fatalf("%d LLM calls, want only the first turn's", n)
+	}
+	if n := env.pendingEvents(bot.ID); n != 1 {
+		t.Fatalf("%d events queued, want 1", n)
+	}
+
+	bot.Archived = false
+	if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unarchived bot did not wake")
+	}
+	env.engine.StopBot(bot.ID)
+}
