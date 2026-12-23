@@ -198,7 +198,7 @@ test("a services card is true while a service runs from the file, and says what 
     const html = renderBootApprovalCardHTML(card({ kind: "services", old }));
     assert.match(html, /starts no service from it\. A service that already runs keeps running, even if it was started from this file/);
     assert.match(html, /if they are new, changed or stopped \(also by hand\)\. One that has exited or failed is started only if it changed/);
-    assert.match(html, /A running service that changed is stopped first/);
+    assert.match(html, /A running service that changed is stopped, and starts again only if it starts with the Pod\. One that the file no longer has is stopped/);
   }
   assert.doesNotMatch(renderBootApprovalCardHTML(card({ kind: "services", runs: "next_start" })), /also by hand/);
   assert.doesNotMatch(renderBootApprovalCardHTML(card()), /also by hand|no service/);
