@@ -77,7 +77,7 @@ func (h *plantedHost) exec(ctx context.Context, _ string, c ExecConfig) (string,
 	if why := badServerExec(c.Cmd, c.Tty); why != "" {
 		h.t.Errorf("%s: %q", why, c.Cmd[:min(4, len(c.Cmd))])
 	}
-	host := func(s string) string { return strings.ReplaceAll(s, "/workspace", h.root) }
+	host := strings.NewReplacer("/workspace", h.root, svcRunDir, filepath.Join(h.root, "run")).Replace
 	env := map[string]string{"PATH": host(model.PodPath())}
 	for _, kv := range c.Env {
 		k, v, _ := strings.Cut(host(kv), "=")
