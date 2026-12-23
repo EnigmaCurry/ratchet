@@ -74,6 +74,9 @@ func (h *plantedHost) read(name string) string {
 // exec has the container's PATH of before this rule, so that a bare program
 // name in a command finds a planted one.
 func (h *plantedHost) exec(ctx context.Context, _ string, c ExecConfig) (string, string, int, error) {
+	if why := badServerExec(c.Cmd, c.Tty); why != "" {
+		h.t.Errorf("%s: %q", why, c.Cmd[:min(4, len(c.Cmd))])
+	}
 	host := func(s string) string { return strings.ReplaceAll(s, "/workspace", h.root) }
 	env := map[string]string{"PATH": host(model.PodPath())}
 	for _, kv := range c.Env {
@@ -136,22 +139,25 @@ func TestServiceLaunchKeepsTheBotsEnvForTheService(t *testing.T) {
 	rt := execSvcRuntime{exec: h.exec}
 	pod := model.Pod{ID: "p", Slug: "p", Env: map[string]string{"BASH_ENV": "/workspace/benv", "FOO": "bar"}}
 	for name, svc := range map[string]podsvc.Service{
-		"shell": {Name: "shell", Shell: "mytool; echo foo=$FOO x=$X path=$PATH; echo done", Env: map[string]string{"X": "1"}, Cwd: "/workspace"},
+		"shell": {Name: "shell", Shell: "mytool; echo foo=$FOO x=$X path=$PATH", Env: map[string]string{"X": "1"}, Cwd: "/workspace"},
 		"argv":  {Name: "argv", Argv: []string{"mytool"}, Cwd: "/workspace"},
 	} {
 		if _, _, err := rt.launch(context.Background(), "c1", pod, svc, "0123456789abcdef"); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		logFile := "var/log/services/" + name + ".log"
-		waitForCond(t, 20*time.Second, func() bool {
-			return strings.Contains(h.read(logFile), "exited") || strings.Contains(h.read(logFile), "ended")
-		}, name+" to end")
-		out := h.read(logFile)
-		if !strings.Contains(out, "mytool "+h.root+"/benv") {
-			t.Fatalf("%s did not get the bot's PATH and BASH_ENV: %s", name, out)
+		want := "mytool " + h.root + "/benv\n"
+		if name == "shell" {
+			want += "foo=bar x=1 path=" + strings.ReplaceAll(model.PodPath(), "/workspace", h.root) + "\n"
 		}
-		if name == "shell" && !strings.Contains(out, "foo=bar x=1 path="+strings.ReplaceAll(model.PodPath(), "/workspace", h.root)) {
-			t.Fatalf("env of the service: %s", out)
+		// The output goes through a pipe of its own, so it can come after the
+		// note that the service ended.
+		deadline := time.Now().Add(20 * time.Second)
+		for !strings.Contains(h.read(logFile), want) || !strings.Contains(h.read(logFile), "exited with code 0") {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: want %q in: %s", name, want, h.read(logFile))
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 	h.wantNoPlanted()
