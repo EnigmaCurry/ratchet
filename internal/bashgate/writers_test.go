@@ -315,7 +315,8 @@ func TestCurlFormsAgainstTheRealProgram(t *testing.T) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	dir := t.TempDir()
 	made, ran, dynamic, control, controlWrote := 0, 0, 0, 0, 0
-	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end); {
+	// On a busy machine a few seconds may not reach a control that writes.
+	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end) || controlWrote == 0 && time.Now().Before(end.Add(30*time.Second)); {
 		cmd := "curl"
 		for n := 1 + r.Intn(6); n > 0; n-- {
 			switch r.Intn(5) {
