@@ -509,7 +509,7 @@ test("allow rules with wildcards are marked when they match a command that can w
     }
     assert.equal(writerRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg --pre *", "every form of rg:"], ["docker run *", "commands that can"], ["docker *", "commands that can"], ["*", "commands that can"]]) {
+  for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg foo *", "every form of rg:"], ["/usr/bin/rg --pre *", "commands that can"], ["apt-get install *", "commands that can"], ["apt-get *", "every form of apt-get:"], ["docker run *", "commands that can"], ["docker *", "commands that can"], ["*", "commands that can"]]) {
     assert.ok(writerRuleNote({ action: "allow", pattern }).startsWith(`Does not apply to ${start}`), pattern);
   }
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(writerRuleNote(r), null, r.pattern);

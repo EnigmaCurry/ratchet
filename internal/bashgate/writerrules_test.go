@@ -3,10 +3,12 @@ package bashgate
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -43,6 +45,40 @@ func formCommandNames() []string {
 	names = slices.DeleteFunc(append(names, "curl"), func(prog string) bool { return prog != "curl" && fileWriters[prog] })
 	slices.Sort(names)
 	return slices.Compact(names)
+}
+
+// formOptions are the options that make such a form.
+func formOptions() map[string]string {
+	options := map[string]string{"cargo": "--config"}
+	for prog, f := range optionFormTables {
+		var names []string
+		for _, c := range f.short {
+			names = append(names, "-"+string(c))
+		}
+		for _, long := range strings.Fields(f.long) {
+			if f.single {
+				names = append(names, "-"+long, "--"+long)
+			} else {
+				names = append(names, long)
+			}
+		}
+		options[prog] = strings.Join(names, " ")
+	}
+	return options
+}
+
+// formReads are the forms that are none, for programs whose every other form is one.
+func formReads() map[string]map[string]string {
+	reads := map[string]map[string]string{"ip": {"flags": ipOptions, "values": "", "subs": ipObjects + " help", "actions": "show list lst sh ls help get"}}
+	var flags []string
+	for _, name := range strings.Fields(sqliteOptions) {
+		flags = append(flags, "-"+name, "--"+name)
+	}
+	reads["sqlite3"] = map[string]string{"flags": strings.Join(flags, " "), "values": "", "subs": ""}
+	for prog, table := range aptTables {
+		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "subs": table.subs}
+	}
+	return reads
 }
 
 // writerCommandNames are the beginnings of commands that need an exact rule in
@@ -97,6 +133,15 @@ func webNotes(t *testing.T, patterns []string) []bool {
 
 // webNotesOf says for which allow rules a function of the rules editor has a note.
 func webNotesOf(t *testing.T, function string, patterns []string) []bool {
+	marks := make([]bool, len(patterns))
+	for i, note := range webTexts(t, function, patterns) {
+		marks[i] = note != ""
+	}
+	return marks
+}
+
+// webTexts returns the notes themselves, "" for none.
+func webTexts(t *testing.T, function string, patterns []string) []string {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -114,18 +159,18 @@ func webNotesOf(t *testing.T, function string, patterns []string) []bool {
 import fs from "node:fs";
 const note = (await import(process.argv[1]))[process.argv[2]];
 const patterns = JSON.parse(fs.readFileSync(0, "utf8"));
-console.log(JSON.stringify(patterns.map((pattern) => note({ action: "allow", pattern }) !== null)));`, module, function)
+console.log(JSON.stringify(patterns.map((pattern) => note({ action: "allow", pattern }) || "")));`, module, function)
 	cmd.Stdin = bytes.NewReader(in)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var marks []bool
-	if err := json.Unmarshal(out, &marks); err != nil || len(marks) != len(patterns) {
+	var notes []string
+	if err := json.Unmarshal(out, &notes); err != nil || len(notes) != len(patterns) {
 		t.Fatalf("%v: %s", err, out)
 	}
-	return marks
+	return notes
 }
 
 // coversWriter reports whether an allow rule with a wildcard matches cmd, a
@@ -164,6 +209,18 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 			wantJS, _ := json.Marshal(want)
 			t.Errorf("%s must be\n%s", name, wantJS)
 		}
+	}
+
+	options, reads := map[string]string{}, map[string]map[string]string{}
+	jsConstant(t, "FORM_OPTIONS", &options)
+	jsConstant(t, "FORM_READS", &reads)
+	if want := formOptions(); !reflect.DeepEqual(options, want) {
+		out, _ := json.Marshal(want)
+		t.Errorf("FORM_OPTIONS must be\n%s", out)
+	}
+	if want := formReads(); !reflect.DeepEqual(reads, want) {
+		out, _ := json.Marshal(want)
+		t.Errorf("FORM_READS must be\n%s", out)
 	}
 
 	raw, err := os.ReadFile(filepath.Join("testdata", "writer-rules.tsv"))
@@ -246,4 +303,68 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 		}
 	}
 	t.Logf("%d made rules", len(patterns))
+}
+
+// TestStrongRuleNote: of a program of which only some forms need an exact rule, the
+// note that a wildcard rule does not apply at all stands only where that is so.
+func TestStrongRuleNote(t *testing.T) {
+	const strong, weak = "Does not apply to commands", "Does not apply to every form"
+	rows := map[string]string{
+		"apt-get install *": strong, "apt-get -y install *": strong, "apt install *": strong, "apt -t x install *": strong, "apt *": weak, "apt list *": weak, "apt -t *": weak, "apt inst*": weak,
+		"fd -x *": strong, "/usr/bin/fd . --exec *": strong, "fd . -x*": weak, "rg --pre=x *": strong, "rg foo *": weak, "openssl rand -out *": strong, "openssl x509 *": weak, "journalctl --rotate *": strong,
+		"cargo --config *": strong, "cargo +nightly build --config=a *": strong, "cargo build *": weak, "ip link set *": strong, "ip -4 frob *": strong, "ip link *": weak, "ip link show *": weak, "ip route get *": weak,
+		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong,
+	}
+	var patterns []string
+	for pattern := range rows {
+		patterns = append(patterns, pattern)
+	}
+	for i, note := range webTexts(t, "writerRuleNote", patterns) {
+		if !strings.HasPrefix(note, rows[patterns[i]]) {
+			t.Errorf("%q: %q, want %q", patterns[i], note, rows[patterns[i]])
+		}
+	}
+
+	// Commands that such a rule lets run on a timer.
+	forms := map[string]bool{}
+	vocab := []string{"a", "b.db", "x=1", "--", "-", "''", "-n", "-y", "-t", "--target-release=a", "help", "list", "install", "policy", "show", "get", "set", "link", "addr", "route", "netns", "exec", "test", "run", "build", "rand", "-hex", "'select 1'", ".tables", "-tlnp", "-csv", "--json", "-4", "-br", "-q", "'-x a'", "+x"}
+	for _, prog := range formCommandNames() {
+		if !strings.Contains(prog, " ") {
+			forms[prog] = true
+		}
+	}
+	for _, list := range formOptions() {
+		vocab = append(vocab, strings.Fields(list)...)
+	}
+	progs := slices.Sorted(maps.Keys(forms))
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	rounds := 200000
+	if testing.Short() {
+		rounds = 40000
+	}
+	var made, from []string
+	for range rounds {
+		cmd := progs[r.Intn(len(progs))]
+		for n := r.Intn(5); n >= 0; n-- {
+			cmd += " " + vocab[r.Intn(len(vocab))]
+		}
+		p := ParseCommand(cmd)
+		if p.Opaque || len(p.Commands) != 1 || p.Commands[0].writes != none {
+			continue
+		}
+		exact := ProposeAllowPattern(p.Commands[0])
+		at := r.Intn(len(exact) + 1)
+		if pattern := exact[:at] + "*"; strings.Contains(pattern, " ") && allowRuleMatches(p.Commands[0], pattern) {
+			made, from = append(made, pattern), append(from, cmd)
+		}
+	}
+	for i, note := range webTexts(t, "writerRuleNote", made) {
+		if strings.HasPrefix(note, strong) {
+			t.Errorf("rule %q has the note that it does not apply, but it covers %q", made[i], from[i])
+		}
+	}
+	if len(made) < 5000 {
+		t.Errorf("only %d rules", len(made))
+	}
+	t.Logf("%d rules", len(made))
 }

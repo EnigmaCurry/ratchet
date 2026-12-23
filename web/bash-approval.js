@@ -188,6 +188,36 @@ export const FORM_COMMANDS = Object.freeze([
   "journalctl", "kubectl", "less", "npm", "openssl", "pnpm", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "yarn",
 ]);
 
+// Options that make a form of these programs one of those (formOptions in Go,
+// compared by a test).
+export const FORM_OPTIONS = Object.freeze({
+  "ab": "-e -g",
+  "cargo": "--config",
+  "eslint": "-o --fix --output-file",
+  "fd": "-x -X --exec --exec-batch",
+  "fdfind": "-x -X --exec --exec-batch",
+  "file": "-C --compile",
+  "fsnotifywait": "-o --outfile",
+  "gprof": "-s --sum",
+  "inotifywait": "-o --outfile",
+  "journalctl": "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files",
+  "less": "-o -O --log-file --LOG-FILE",
+  "openssl": "-out --out -reqout --reqout -respout --respout -keyout --keyout -sess_out --sess_out -keylogfile --keylogfile -writerand --writerand -CAcreateserial --CAcreateserial -CAserial --CAserial -certsout --certsout -certout --certout -cacertsout --cacertsout -extracertsout --extracertsout -chainout --chainout -srvcertout --srvcertout -new --new -secret --secret -config --config -engine --engine -provider-path --provider-path",
+  "rg": "--pre --pre-glob --hostname-bin",
+  "setterm": "-dump --dump -append --append",
+  "ss": "-D -K --diag --kill",
+  "tree": "-o -R --output",
+});
+
+// The other way around: a form of these programs is one of those unless its options
+// and its first words are listed (formReads in Go, compared by a test).
+export const FORM_READS = Object.freeze({
+  "apt": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "list search show policy depends rdepends madison help", "values": "-t --target-release"},
+  "apt-get": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "indextargets help", "values": "-t --target-release"},
+  "ip": {"actions": "show list lst sh ls help get", "flags": "-4 -6 -s -stats -statistics -d -details -j -json -p -pretty -o -oneline -br -brief -c -color -h -human -r -resolve -t -timestamp -V -Version --version -help", "subs": "a ad addr address l link r ro rou route ru rule n neigh neighbor neighbour maddr mroute tunnel tunnels netns help", "values": ""},
+  "sqlite3": {"flags": "-ascii --ascii -bail --bail -batch --batch -box --box -column --column -csv --csv -echo --echo -header --header -noheader --noheader -help --help -html --html -ifexists --ifexists -json --json -line --line -list --list -markdown --markdown -nofollow --nofollow -noinit --noinit -quote --quote -readonly --readonly -safe --safe -stats --stats -table --table -tabs --tabs -version --version", "subs": "", "values": ""},
+});
+
 // Commands that ask in every form, so that no rule can allow them: a program, or one
 // with a subcommand (alwaysAskCommands in Go, compared by a test).
 export const ALWAYS_ASK_COMMANDS = Object.freeze([
@@ -358,6 +388,37 @@ export function noEffectRuleNote(rule) {
   return what ? `Has no effect: ${visibleText(what)} always asks, and no rule can allow it.` : null;
 }
 
+// needsExactRule reports whether every command that begins with these words is a form
+// that only an exact rule covers. When in doubt it returns false.
+function needsExactRule(prog, args) {
+  if (Object.hasOwn(FORM_OPTIONS, prog)) {
+    const options = FORM_OPTIONS[prog].split(" ");
+    const end = prog === "cargo" ? args.indexOf("--") : -1;
+    return (end < 0 ? args : args.slice(0, end)).some((a) => options.includes(a.split("=")[0]));
+  }
+  if (["npm", "pnpm", "yarn"].includes(prog)) {
+    const end = args.indexOf("--");
+    return end >= 0 && args.slice(end + 1).some((a) => a.startsWith("-"));
+  }
+  if (!Object.hasOwn(FORM_READS, prog)) return false;
+  const read = FORM_READS[prog];
+  const has = (list, word) => list.split(" ").includes(word);
+  for (let i = 0; i < args.length; i++) {
+    const option = args[i].split("=")[0];
+    if (!args[i].startsWith("-")) {
+      if (!read.subs) continue;
+      if (!has(read.subs, args[i])) return true;
+      return Boolean(read.actions && args[i] !== "help" && i + 1 < args.length && !has(read.actions, args[i + 1]));
+    }
+    if (has(read.values, option)) {
+      if (option === args[i]) i++;
+    } else if (!has(read.flags, args[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // writerRuleNote explains an allow rule with a wildcard that matches commands which
 // can write files or start a program: for those the gate wants a rule without
 // wildcards.
@@ -368,13 +429,20 @@ export function writerRuleNote(rule) {
   // The gate goes by the name of the program, without its folder.
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
   start = start.replace(/^[^ ]*\//, "").replace(/^[^ ]+(?= )/, usualProgramName);
+  const [prog, ...args] = start.split(" ").slice(0, -1); // without what stands directly in front of the wildcard
   // Options and empty words in front of the subcommand.
   start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
-  if (WRITER_COMMANDS.some(reaches)) return "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
+  const strong = "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
+  const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
+  const begins = (name) => start.startsWith(`${name} `);
+  if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args))) return strong;
   if (/^cargo (?:[^ -][^ ]* )*-- /.test(start)) return null; // the rest is for the program that cargo runs
-  const form = FORM_COMMANDS.find(reaches);
-  return form ? `Does not apply to every form of ${form}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.` : null;
+  const form = FORM_COMMANDS.find(begins);
+  if (form) return weak(form);
+  if (WRITER_COMMANDS.some(reaches)) return strong;
+  const part = FORM_COMMANDS.find(reaches);
+  return part ? weak(part) : null;
 }
 
 const ruleKey = (r) => `${String(r.action || "ask").toLowerCase()} ${String(r.pattern || "").trim()}`;
