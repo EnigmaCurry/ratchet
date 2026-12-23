@@ -1,11 +1,16 @@
 package podman_test
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // installTools are what install.sh needs beyond the stubbed commands.
@@ -66,6 +71,94 @@ func runInstall(t *testing.T, envFile string, args ...string) (ratchetEnv, stubL
 	env, _ := os.ReadFile(filepath.Join(home, ".config/ratchet/ratchet.env"))
 	logged, _ := os.ReadFile(log)
 	return string(env), string(logged), string(b), err
+}
+
+// serverTLSKeys are the RATCHET_TLS_* variables the server's Go code names.
+func serverTLSKeys(t *testing.T) []string {
+	t.Helper()
+	re := regexp.MustCompile(`"(RATCHET_TLS_[A-Z0-9_]+)"`)
+	found := map[string]bool{}
+	for _, root := range []string{"../../internal", "../../cmd"} {
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+				return err
+			}
+			src, err := os.ReadFile(p)
+			for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+				found[m[1]] = true
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range []string{"RATCHET_TLS_MODE", "RATCHET_TLS_DOMAIN", "RATCHET_TLS_CERT_FILE", "RATCHET_TLS_KEY_FILE"} {
+		if !found[k] {
+			t.Fatalf("%s not found in the server's source; is the scan still right?", k)
+		}
+	}
+	var keys []string
+	for k := range found {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// TestTLSEnvForwarded (#171): every RATCHET_TLS_* variable the server reads
+// reaches it from .env, through the Compose file and the Podman installer.
+func TestTLSEnvForwarded(t *testing.T) {
+	keys := serverTLSKeys(t)
+
+	t.Run("compose", func(t *testing.T) {
+		raw, err := os.ReadFile("../docker-compose.yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var file struct {
+			Services map[string]struct {
+				Environment map[string]string `yaml:"environment"`
+			} `yaml:"services"`
+		}
+		if err := yaml.Unmarshal(raw, &file); err != nil {
+			t.Fatal(err)
+		}
+		env := file.Services["ratchet"].Environment
+		for _, k := range keys {
+			if !strings.HasPrefix(env[k], "${"+k+":-") {
+				t.Errorf("docker-compose.yml: the ratchet service does not forward %s (got %q)", k, env[k])
+			}
+		}
+	})
+
+	t.Run("podman", func(t *testing.T) {
+		vals := map[string]string{"RATCHET_TLS_MODE": "files"}
+		envFile := "RATCHET_TLS_MODE=files\n"
+		for _, k := range keys {
+			if k == "RATCHET_TLS_MODE" {
+				continue
+			}
+			vals[k] = "/data/" + strings.ToLower(k)
+			if k == "RATCHET_TLS_DOMAIN" {
+				// The installer sets this one from the public hostname.
+				vals[k] = "ratchet.example.com"
+				envFile += "RATCHET_TRAEFIK_HOST=ratchet.example.com\n"
+				continue
+			}
+			envFile += k + "=" + vals[k] + "\n"
+		}
+		got, _, out, err := runInstall(t, envFile)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		lines := set(strings.Split(got, "\n"))
+		for _, k := range keys {
+			if !lines[k+"="+vals[k]] {
+				t.Errorf("install.sh does not write %s=%s to ratchet.env:\n%s", k, vals[k], got)
+			}
+		}
+	})
 }
 
 // TestInstallRefusesFilesModeWithoutPaths (#171): --tls-mode files with either
