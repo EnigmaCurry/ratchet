@@ -49,7 +49,7 @@ func (g g9gen) word(d int) string {
 		case n < 10 && d > 0:
 			b.WriteString(g.dq(d))
 		case n == 10 && d > 0:
-			b.WriteString("$(" + g.list(d-1) + g.pick(")", "\n)", " )", " # c)\n)", ";)"))
+			b.WriteString(g.pick("$(", "$(", "$(", "$(", "<(", ">(") + g.list(d-1) + g.pick(")", "\n)", " )", " # c)\n)", ";)"))
 		case n == 11:
 			b.WriteString(g.pick("$A", "${A}", "$1", "$@", "`evil x`", "`ok`"))
 		default:
@@ -61,8 +61,11 @@ func (g g9gen) word(d int) string {
 func (g g9gen) sp() string { return g.pick(" ", " ", " ", " ", "\t", "  ", " \\\n", " \\\n  ") }
 func (g g9gen) simple(d int) string {
 	s := ""
+	if g.r.Intn(10) == 0 { // bash prints these last when it reads $(...) again
+		s = g.pick("<f ", ">f ", "2>&1 ", "</dev/null ", "<<<x ") + g.pick("", "! ", "! ", "! ! ", "time ", "time -p ", "if ", "then ", "{ ", "do ", "esac ", "coproc ", "function ", "[[ ")
+	}
 	if g.r.Intn(6) == 0 {
-		s = g.pick("A", "B_1", "x") + "=" + g.word(d) + " "
+		s += g.pick("A", "B_1", "x") + "=" + g.word(d) + " "
 	}
 	s += g.pick("evil", "evil", "ok", "cmd", "cat", "'evil'", "e\"vi\"l", "\\evil", "git", "echo", "true", ":", "false", "printf x", "test a", "[ a ]", "export Q=1;evil", "cd .;evil")
 	for i := g.r.Intn(4); i > 0; i-- {

@@ -220,9 +220,11 @@ var differentialFillers = []string{
 // buildDifferentialScript turns random numbers into a script: either a bent
 // base script, a filled frame or a free run of pieces.
 func buildDifferentialScript(next func(n int) int) string {
-	switch next(6) {
+	switch next(7) {
 	case 5:
 		return buildRedirectionScript(next)
+	case 6:
+		return buildKeywordScript(next)
 	case 0:
 		f := differentialFrames[next(len(differentialFrames))]
 		s := f[0]
@@ -279,6 +281,29 @@ func buildRedirectionScript(next func(n int) int) string {
 		s += pick("; ", "\n", " && ", " | ", " & ")
 	}
 	return s + pick("evil z", "ok", "ok 5", "ok 2147483648")
+}
+
+// buildKeywordScript puts redirections in front of keywords, assignments and
+// commands, in the places whose text bash prints and reads a second time.
+func buildKeywordScript(next func(n int) int) string {
+	pick := func(s ...string) string { return s[next(len(s))] }
+	part := func() string {
+		s := ""
+		for i, k := 0, next(3); i < k; i++ {
+			s += pick("<f ", ">f ", "2>&1 ", "&>f ", "<<<x ", "</dev/null ", "2>/dev/null ", ">>f ", "<&- ")
+		}
+		for i, k := 0, next(3); i < k; i++ {
+			s += pick("! ", "! ", "A=1 ", "A= ", "time ", "time -p ", "{ ", "[[ ", "if ", "then ", "else ", "elif ", "fi ", "do ", "done ", "while ", "until ", "for i in a; do ", "case a in a) ", "esac ", "in ", "function ", "coproc ", "select i in a; do ", "f() { ", "'!' ", "\\! ", "\"time\" ", "} ", "-- ")
+		}
+		s += pick("evil x", "evil x", "evil", "ok", "echo $(evil y)")
+		return s + pick("", "", "", "; }", "; fi", "; done", ";; esac", " ]]", " <f", " 2>&1")
+	}
+	body := part()
+	for i, k := 0, next(3); i < k; i++ {
+		body += pick("; ", "\n", " && ", " || ", " | ", " & ") + part()
+	}
+	frame := pick("echo $(@)", "echo \"$(@)\"", "X=$(@)", "echo $(ok; ( @ ))", "echo $({ @; })", "echo $(echo $(@))", "cat <<E\n$(@)\nE", "cat <<<$(@)", "export X=$(@)", "ok <(@)", "ok >(@)", "echo `@`", "@", "echo \"$(if @; then ok; fi)\"")
+	return strings.Replace(frame, "@", body, 1)
 }
 
 func installedBash(t testing.TB) string {
@@ -357,6 +382,9 @@ func TestDifferentialSeesKnownDifferences(t *testing.T) {
 		"echo `echo 'a`; evil x #'`",
 		"echo \"`echo 'a\"{\\',b}' ; evil x #'`\"",
 		"echo \"$(cat <<-E\nb\n\tE evil x)\"\nE\n)\"",
+		"echo \"$(</dev/null ! evil x)\"",
+		"echo $(</dev/null ! ! evil x)",
+		"X=$(2>&1 time evil x)",
 	} {
 		if p := ParseCommand(s); !p.Opaque {
 			t.Errorf("%q is readable", s)

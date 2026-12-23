@@ -135,6 +135,15 @@ var alwaysOpaquePrograms = map[string]string{
 	"deno": "deno subcommands are not inspected",
 }
 
+// shellKeywords are never taken for a program, quoted or not. bash keeps the
+// body of $(...) as text that it prints from what it has parsed, with the
+// redirections last, and reads that text again when it runs. So in
+// `$(<f ! rm x)` the `!` is a program for the parser and the keyword in the end.
+var shellKeywords = map[string]bool{
+	"!": true, "time": true, "[[": true, "]]": true, "{": true, "}": true, "if": true, "then": true, "else": true, "elif": true, "fi": true,
+	"case": true, "esac": true, "for": true, "select": true, "while": true, "until": true, "do": true, "done": true, "in": true, "function": true, "coproc": true,
+}
+
 // whitelistedInterpreters accept ONLY `INTERP FILE [args...]` (static non-flag
 // FILE, no piped/redirected stdin) or 2-word pure-info flags (--version/-V/--help).
 var whitelistedInterpreters = map[string]bool{
@@ -217,6 +226,11 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 
 	prog := filepath.Base(w0.text)
 	hasSlash := strings.Contains(w0.text, "/")
+
+	if shellKeywords[prog] {
+		p.failOpaque(fmt.Sprintf("uses the shell keyword %q in the place of a program, which bash can read in two ways", prog))
+		return
+	}
 
 	// 1. Disallowed bash builtins (every builtin from compgen -b minus the 12 allowed).
 	if opaqueBashBuiltins[prog] {
