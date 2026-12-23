@@ -149,7 +149,7 @@ func TestManyWordsAdvice(t *testing.T) {
 // with export.
 func TestVariablesThatChangePrograms(t *testing.T) {
 	for _, name := range strings.Fields("RIPGREP_CONFIG_PATH FD_OPTIONS LESS LESSOPEN LESSCLOSE LESSKEYIN SQLITE_HISTORY OPENSSL_CONF OPENSSL_ENGINES OPENSSL_MODULES CURL_HOME NPM_CONFIG_SCRIPT_SHELL npm_config_script_shell " +
-		"YARN_RC_FILENAME YARN_IGNORE_PATH PNPM_HOME PNPM_CONFIG_X CARGO_HOME CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER RUSTFLAGS GIT_DIR GIT_SSH_COMMAND FFREPORT ESLINT_USE_FLAT_CONFIG") {
+		"YARN_RC_FILENAME YARN_IGNORE_PATH PNPM_HOME PNPM_CONFIG_X CARGO_HOME CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER RUSTFLAGS GIT_DIR GIT_SSH_COMMAND FFREPORT ESLINT_USE_FLAT_CONFIG REGISTRY_AUTH_FILE STORAGE_OPTS BUILDKIT_HOST BUILDX_CONFIG") {
 		for _, cmd := range []string{name + "=x rg a", "export " + name + "=x", name + "=x; rg a", "export " + name + "; rg a"} {
 			if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
 				t.Errorf("%q runs", cmd)
