@@ -540,16 +540,28 @@ func asksAlone(prog string, words []parsedWord) cardtext.Text {
 }
 
 // curlPrintsTo reports how many words from at on are a curl option that sends the
-// output to stdout or to nowhere. Only these spellings count: a bundle (`-so -`)
-// and any other name are read as writing.
+// output to stdout or to nowhere. Options without a value may stand in front in the
+// same word (`-so /dev/null`). Any other name is read as writing.
 func curlPrintsTo(words []parsedWord, at int) int {
-	switch words[at].text {
-	case "--output=/dev/null", "-o/dev/null", "-o-":
+	nowhere := func(file string) bool { return file == "-" || file == "/dev/null" }
+	option := words[at].text
+	if option == "--output=/dev/null" {
 		return 1
-	case "-o", "--output":
-		if at+1 < len(words) && isFixedWord(words[at+1]) && (words[at+1].text == "-" || words[at+1].text == "/dev/null") {
-			return 2
+	}
+	if option != "--output" {
+		letters, file, isOutput := strings.Cut(option, "o")
+		if !isOutput || !strings.HasPrefix(letters, "-") || strings.Trim(letters[1:], transportOptionAllowLists["curl"].shortNoArg) != "" {
+			return 0
 		}
+		if file != "" {
+			if nowhere(file) {
+				return 1
+			}
+			return 0
+		}
+	}
+	if at+1 < len(words) && isFixedWord(words[at+1]) && nowhere(words[at+1].text) {
+		return 2
 	}
 	return 0
 }
@@ -559,7 +571,7 @@ func curlPrintsTo(words []parsedWord, at int) int {
 var curlFileOptions = map[string]bool{
 	"-o": true, "--output": true, "-O": true, "--remote-name": true, "--remote-name-all": true, "--output-dir": true, "-J": true, "--remote-header-name": true,
 	"-D": true, "--dump-header": true, "-c": true, "--cookie-jar": true, "--trace": true, "--trace-ascii": true, "--stderr": true, "--libcurl": true,
-	"--etag-save": true, "--hsts": true, "--alt-svc": true, "--ssl-sessions": true, "-K": true, "--config": true, "-w": true, "--write-out": true,
+	"--etag-save": true, "--hsts": true, "--alt-svc": true, "--ssl-sessions": true, "-K": true, "--config": true,
 }
 
 // outputOptionTables has the options that write nothing, for programs that write
@@ -613,6 +625,9 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) cardte
 	maybeOption := false // the word that needs a value could itself be a value
 	for at := 1; at < len(words); at++ {
 		w := words[at]
+		if prog == "curl" && isFixedWord(w) && w.text == "--" {
+			break // everything behind it is an address; the option table has read what is in front
+		}
 		if prog == "curl" && !isFixedWord(w) && (cannotBeOption(w) || isValue && !maybeOption && isSafeSingleWordValue(w)) {
 			isValue = false
 			continue

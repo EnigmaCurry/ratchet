@@ -50,12 +50,13 @@ type optionAllowSpec struct {
 	stopAfterPos   int  // ssh: 2 = check up to the remote command, all words static
 	allowCountDash bool // git log: -<digits>
 
-	noOperands      bool     // operands are not part of any readable form
-	operandsNeedOpt []string // operands are readable only after one of these options
-	dashDashSafe    bool     // `-- WORD` means the same as `WORD`, so card reasons may suggest it
-	strictOperands  bool     // operands must not start with '-', also after `--`
-	repoOperand     bool     // git: the first operand names a repository, see repositoryReason
-	fixedStart      string   // example of a word with a fixed start, for card reasons
+	noOperands      bool                                      // operands are not part of any readable form
+	operandsNeedOpt []string                                  // operands are readable only after one of these options
+	dashDashSafe    bool                                      // `-- WORD` means the same as `WORD`, so card reasons may suggest it
+	strictOperands  bool                                      // operands must not start with '-', also after `--`
+	repoOperand     bool                                      // git: the first operand names a repository, see repositoryReason
+	checkValue      map[string]func(parsedWord) cardtext.Text // options whose value is read too
+	fixedStart      string                                    // example of a word with a fixed start, for card reasons
 }
 
 func newOptionSpec(rules ...optionRule) optionAllowSpec {
@@ -171,9 +172,12 @@ var transportOptionAllowLists = map[string]optionAllowSpec{
 		optionRule{"-X --request", argRequired, "everyday: HTTP method"},
 		optionRule{"-H --header", argRequired, "everyday: request header"},
 		optionRule{"-d --data", argRequired, "everyday: request body"},
+		optionRule{"-w --write-out", argRequired, "output-only: what to print at the end; see curlWriteOutReason"},
 		optionRule{"--version", argNone, "output-only: prints and exits"},
 		optionRule{"--help", argNone, "output-only: prints and exits"},
-	).with(urlOperands),
+	).with(urlOperands).with(func(s *optionAllowSpec) {
+		s.checkValue = map[string]func(parsedWord) cardtext.Text{"-w": curlWriteOutReason, "--write-out": curlWriteOutReason}
+	}),
 	"wget": newOptionSpec(
 		optionRule{"-q --quiet", argNone, "output-only: print less"},
 		optionRule{"-c --continue", argNone, "everyday: resume a download"},
@@ -728,6 +732,13 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 		}
 		return operand(w)
 	}
+	// checked reads the value itself, for the few options where it matters.
+	checked := func(opt string, v parsedWord) cardtext.Text {
+		if check := spec.checkValue[opt]; check != nil {
+			return check(v)
+		}
+		return none
+	}
 	// value checks the separate value of option opt at args[i].
 	value := func(opt string, i int) cardtext.Text {
 		if i >= len(args) {
@@ -747,7 +758,7 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 			}
 			return say("%s option %s is followed by a word that starts with '-'; if that word is its value, join them as in %s", progText(prog), word(opt), word(example))
 		}
-		return none
+		return checked(opt, v)
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -782,6 +793,9 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				if !isSafeSingleWordValue(w) {
 					return optionValueReason(prog, w), none
 				}
+				if r := checked(opt, w); r != none {
+					return r, none
+				}
 				seen[opt] = true
 				continue
 			}
@@ -791,6 +805,9 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				}
 				if !isSafeSingleWordValue(w) {
 					return optionValueReason(prog, w), none
+				}
+				if why := checked("-"+string(r), w); why != none {
+					return why, none
 				}
 				seen["-"+string(r)] = true
 				continue
@@ -840,6 +857,9 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 		if strings.HasPrefix(a, "--") {
 			if eq := strings.IndexByte(a, '='); eq >= 0 {
 				if opt := a[:eq]; spec.longReqArg[opt] || spec.longOptArg[opt] {
+					if r := checked(opt, staticWord(a[eq+1:])); r != none {
+						return r, none
+					}
 					seen[opt] = true
 					continue
 				}
@@ -877,6 +897,8 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 					if reason := value(opt, i); reason != none {
 						return reason, none
 					}
+				} else if reason := checked(opt, staticWord(string(letters[li+1:]))); reason != none {
+					return reason, none
 				}
 				break cluster
 			default:
@@ -891,6 +913,26 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 // Card reasons: say what was found and what to write instead
 // ---------------------------------------------------------------------------
 
+// curlWriteOutReason: %output{FILE} in the format of curl -w writes a file, and
+// @FILE reads the format from one.
+func curlWriteOutReason(v parsedWord) cardtext.Text {
+	switch {
+	case !isFixedWord(v):
+		return say("curl option \"-w\" has a variable or wildcard in its format, which could make it write a file; write the format out")
+	case strings.HasPrefix(v.text, "@"):
+		return say("curl option \"-w\" reads its format from a file (%s), which could make it write another one; write the format out", word(v.text))
+	case strings.Contains(strings.ToLower(v.text), "output{"):
+		return say("curl option \"-w\" has a format that writes a file (%s)", word(v.text))
+	}
+	return none
+}
+
+// afterDashesHelps: a word behind -- is no option for prog, and the command does
+// not ask in any case for being one that writes files.
+func afterDashesHelps(prog string, spec optionAllowSpec) bool {
+	return spec.dashDashSafe && (prog == "curl" || !fileWriters[prog])
+}
+
 func unlistedOptionReason(prog, opt string) cardtext.Text {
 	return say("%s is not on the gate's list for %s", word(opt), progText(prog))
 }
@@ -900,7 +942,7 @@ func leadingGlobReason(prog string, w parsedWord, spec optionAllowSpec) cardtext
 		return say("git checkout uses the wildcard %s, which could match a file named like an option, and it throws away changes in the files it matches", word(w.text))
 	}
 	fix := none
-	if spec.dashDashSafe {
+	if afterDashesHelps(prog, spec) {
 		fix = say(" or put it after --")
 	}
 	return say("%s uses the wildcard %s, which could match a file named like an option; write ./ in front of it%s", progText(prog), word(w.text), fix)
@@ -908,7 +950,7 @@ func leadingGlobReason(prog string, w parsedWord, spec optionAllowSpec) cardtext
 
 func dynamicOperandReason(prog string, w parsedWord, spec optionAllowSpec) cardtext.Text {
 	afterDashes := none
-	if spec.dashDashSafe {
+	if afterDashesHelps(prog, spec) {
 		afterDashes = say(" or put it after --")
 	}
 	switch {

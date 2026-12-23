@@ -81,6 +81,7 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 var curlPrints = []string{
 	"curl https://h/x", "curl -s https://h/x", "curl -fsSL https://h/x", "curl -sSL -H 'A: b' https://h/x", "curl -XPOST -d '{\"o\":1}' https://h/x", "curl -X POST --data 'a' https://h/x", "curl -HOost:x https://h/x",
 	"curl -I https://h/x", "curl --head --silent https://h/x", "curl -- https://h/-o", "curl -d - https://h/x", "/usr/bin/curl -s https://h/x", "FOO=1 curl https://h/x", "curl --version", "curl -o /dev/null https://h/x", "curl -s -o /dev/null https://h/x", "curl https://h/x -o -", "curl --output /dev/null https://h/x", "curl --output - https://h/x", "curl --output=/dev/null https://h/x", "curl -o/dev/null https://h/x", "curl -o- https://h/x", "curl '-o' \"/dev/null\" https://h/x", "curl -o /dev/null -o - https://h/x https://h/y", "curl https://h/x?a=1", "curl -s \"https://h/$ID\"", "curl https://h/\"$ID\"/x", "curl https://\"$H\"/x?a=*", "curl -H \"Authorization: Bearer $TOKEN\" https://h/x", "curl -H \"$A\" https://h/x", "curl -sH \"$A\" --data \"$(cat f)\" \"https://h/${ID}?q=$Q\"", "curl -X \"$M\" https://h/x", "curl -d @\"$F\" https://h/x", "curl \"https://h/$ID\" -o /dev/null", "curl -- \"h$X\"",
+	"curl -so /dev/null https://h/x", "curl -sSo- https://h/x", "curl -fsSLo - https://h/x", "curl -- \"$X\"", "curl -s -- \"$X\" \"$Y\"", "curl -- $X", "curl -- https://h/{a,b}", "curl -- -o f", "curl -so /dev/null -w '%{http_code}' https://h/x", "curl -w'%{http_code}\\n' -s https://h/x", "curl --write-out x -H \"$A\" -- \"$X\"",
 }
 
 // TestAWriterAloneAsks: a program that can write files asks whatever its
@@ -90,10 +91,10 @@ func TestAWriterAloneAsks(t *testing.T) {
 		"cp ~/Downloads/*.pdf .", "cp $F out/", "cp a b && make", "cp a b; mv b c; ls c", "for f in *.txt; do cp \"$f\" out/; done", "FLAGS=-v; go test ./... && cp \"$F\" out/", "go install ./... && go vet ./...", "cd x && make && cp a b",
 		"cp x ~/.bashrc", "cp x .git/config", "tee ~/.gitconfig < x", "cp evil/bootstrap.sh /workspace/etc/", "tar xf a.tar -C ~", "patch -o ~/.gitconfig a p", "cp evil ~/go/bin/ls; ls", "go install ./a && a", "truncate -s 0 ~/go/bin/gosec; gosec ./...",
 		"ls | sort -o f", "make | tee log", "echo $(cp a b)", "cp a b &", "{ cp a b; }", "if cp a b; then ls; fi", "! cp a b", "cp --version", "wget -qO- https://h/x", "cp a b; gh pr create",
-		"curl -o f https://h/x", "curl -so /dev/null https://h/x", "curl -sSo- https://h/x", "curl -o /dev/null -o f https://h/x https://h/y", "curl -o -o /dev/null https://h/x", "curl -o /dev/null -O https://h/x", "curl -o /dev/null --output-dir d https://h/x", "curl -o /dev/./null https://h/x", "curl -o /dev/nul https://h/x", "curl -o /dev/null/ https://h/x", "curl -o /dev/stdout https://h/x", "curl -o ./- https://h/x", "curl --output=- https://h/x", "curl --out /dev/null https://h/x", "curl -o $NULL https://h/x", "curl -o /dev/nul? https://h/x", "curl -o {-,f} https://h/x", "curl $O /dev/null https://h/x", "wget -O - https://h/x", "wget -O /dev/null https://h/x", "curl -of https://h/x", "curl -sSLo f https://h/x", "curl --output f https://h/x", "curl --output=f https://h/x", "curl -O https://h/x", "curl -sO https://h/x", "curl --remote-name-all https://h/x",
+		"curl -o f https://h/x", "curl -so /dev/nul https://h/x", "curl -sSo f https://h/x", "curl -sXo /dev/null https://h/x -O", "curl -s -w '%output{f}x' https://h/x", "curl -w%output{f} https://h/x", "curl -sw @fmt https://h/x", "curl -w@fmt https://h/x", "curl --write-out=@fmt https://h/x", "curl -w \"%{x}$F\" https://h/x", "curl -w \"$F\" https://h/x", "curl -w\"x$F\" https://h/x", "curl -w -o https://h/x", "curl -H -- \"$X\"", "curl \"$X\" -- https://h/x", "curl -o f -- \"$X\"", "curl -o /dev/null -o f https://h/x https://h/y", "curl -o -o /dev/null https://h/x", "curl -o /dev/null -O https://h/x", "curl -o /dev/null --output-dir d https://h/x", "curl -o /dev/./null https://h/x", "curl -o /dev/nul https://h/x", "curl -o /dev/null/ https://h/x", "curl -o /dev/stdout https://h/x", "curl -o ./- https://h/x", "curl --output=- https://h/x", "curl --out /dev/null https://h/x", "curl -o $NULL https://h/x", "curl -o /dev/nul? https://h/x", "curl -o {-,f} https://h/x", "curl $O /dev/null https://h/x", "wget -O - https://h/x", "wget -O /dev/null https://h/x", "curl -of https://h/x", "curl -sSLo f https://h/x", "curl --output f https://h/x", "curl --output=f https://h/x", "curl -O https://h/x", "curl -sO https://h/x", "curl --remote-name-all https://h/x",
 		"curl --output-dir d https://h/x", "curl -D h https://h/x", "curl --dump-header h https://h/x", "curl -c j https://h/x", "curl --cookie-jar j https://h/x", "curl --trace t https://h/x", "curl --trace-ascii t https://h/x", "curl --stderr e https://h/x", "curl --libcurl c https://h/x",
 		"curl --etag-save e https://h/x", "curl --hsts h https://h/x", "curl --alt-svc a https://h/x", "curl --ssl-sessions s https://h/x", "curl -J https://h/x", "curl -K c https://h/x", "curl --config c https://h/x", "curl -w '%output{f}' https://h/x", "curl --outpu f https://h/x", "curl --next https://h/x", "curl -Z https://h/x",
-		"curl \"$U\"", "curl $U", "curl https://h/$ID", "curl https://h/{a,b}", "curl https://h/{a,b}\"$X\"", "curl -H $A https://h/x", "curl -H {a,b} https://h/x", "curl -H \"$@\" https://h/x", "curl https://h/\"$@\"", "curl -H\"$A\" https://h/x", "curl --header=\"$A\" https://h/x", "curl -d -H \"$X\" https://h/x", "curl -s \"$X\" https://h/x", "curl -- \"$X\"", "curl *", "curl ?https://h/x", "curl [h]ttps://h/x", "curl \"\"$X", "curl \"$X\"https://h/x", "curl -\"$X\" https://h/x", "curl -o \"$F\" https://h/x", "curl -o /dev/\"$F\" https://h/x", "curl -K \"$F\"", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort -o f",
+		"curl \"$U\"", "curl $U", "curl https://h/$ID", "curl https://h/{a,b}", "curl https://h/{a,b}\"$X\"", "curl -H $A https://h/x", "curl -H {a,b} https://h/x", "curl -H \"$@\" https://h/x", "curl https://h/\"$@\"", "curl -H\"$A\" https://h/x", "curl --header=\"$A\" https://h/x", "curl -d -H \"$X\" https://h/x", "curl -s \"$X\" https://h/x", "curl *", "curl ?https://h/x", "curl [h]ttps://h/x", "curl \"\"$X", "curl \"$X\"https://h/x", "curl -\"$X\" https://h/x", "curl -o \"$F\" https://h/x", "curl -o /dev/\"$F\" https://h/x", "curl -K \"$F\"", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort -o f",
 	}
 	for _, w := range writerCommands {
 		if !strings.HasPrefix(w, "curl -s ") {
@@ -295,15 +296,15 @@ func TestCurlFormsAgainstTheRealProgram(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := []string{"-s", "-S", "-L", "-f", "-I", "-i", "-v", "-X", "-H", "-d", "-sS", "-sH", "-sd", "-XGET", "-Hx", "-o", "-o-", "-O", "-so", "--", "-", "--output=/dev/null"}
+	options := []string{"-s", "-S", "-L", "-f", "-I", "-i", "-v", "-X", "-H", "-d", "-sS", "-sH", "-sd", "-XGET", "-Hx", "-o", "-o-", "-O", "-so", "--", "-", "--output=/dev/null", "-w", "-sw", "--write-out", "-w%{http_code}", "-w%output{W}x", "-w@F", "-sSo", "-so/dev/null", "-LoW"}
 	for _, f := range strings.Fields(string(help)) {
 		if f = strings.TrimSuffix(f, ","); strings.HasPrefix(f, "-") && f != "--help" && f != "--manual" && f != "-M" && f != "-h" {
 			options = append(options, f, f)
 		}
 	}
 	options = append(options, "--silent", "--header", "--data", "--request", "--output", "--head", "--include", "--location")
-	vars := []string{"-oW", "-O", "x -oW", "--output=W", "-o", "W", "-DW", "", "-cW", "file://$PWD/a", "x -o W", "--remote-name", "-KK"}
-	words := []string{"\"$X\"", "\"$Y\"", "$X", "$Y", "\"x$X\"", "x\"$Y\"", "x$X", "a?", "f*", "*", "?", "\"$X$Y\"", "{a,b}", "\"@$X\"", "/dev/null", "-", "W", "a", "x:y", "\"$X\"W", "\"-$X\"", "-o\"$X\"", "-H\"$X\"", "--header=\"$X\"", "\"$@\"", "\"$(echo \"$X\")\"", "\"x$(echo -oW)\"",
+	vars := []string{"-oW", "-O", "x -oW", "--output=W", "-o", "W", "-DW", "", "-cW", "file://$PWD/a", "x -o W", "--remote-name", "-KK", "%output{W}x", "@F"}
+	words := []string{"'%{http_code}'", "'%{stderr}%{url}'", "'%output{W}x'", "'%{stderr}%output{>>W}x'", "'%%output{W}'", "@F", "\"%{http_code}$X\"", "-oW", "-KK", "-O", "-- \"$X\"", "-- $X $Y", "-- {$X,$Y}", "-- \"$@\"", "--next", "\"$X\"", "\"$Y\"", "$X", "$Y", "\"x$X\"", "x\"$Y\"", "x$X", "a?", "f*", "*", "?", "\"$X$Y\"", "{a,b}", "\"@$X\"", "/dev/null", "-", "W", "a", "x:y", "\"$X\"W", "\"-$X\"", "-o\"$X\"", "-H\"$X\"", "--header=\"$X\"", "\"$@\"", "\"$(echo \"$X\")\"", "\"x$(echo -oW)\"",
 		"file://$PWD/a", "\"file://$PWD/a\"", "file://\"$PWD\"/a", "file://\"$PWD/a$X\"", "file://\"$PWD\"/?", "file://\"$PWD\"/a?", "\"file://$PWD/$Y\"", "\"file://$PWD/a\"", "file://\"$PWD\"/a"}
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	dir := t.TempDir()
@@ -315,7 +316,7 @@ func TestCurlFormsAgainstTheRealProgram(t *testing.T) {
 			case 0:
 				cmd += " " + options[r.Intn(len(options))]
 			case 1:
-				cmd += " " + options[r.Intn(22)] + " " + words[r.Intn(len(words))]
+				cmd += " " + options[r.Intn(32)] + " " + words[r.Intn(len(words))]
 			default:
 				cmd += " " + words[r.Intn(len(words))]
 			}
@@ -326,7 +327,7 @@ func TestCurlFormsAgainstTheRealProgram(t *testing.T) {
 		if !allowed && (r.Intn(40) != 0 || strings.Contains(cmd, "-T") || strings.Contains(cmd, "--upload-file")) {
 			continue
 		}
-		for name, text := range map[string]string{"a": "text\n", "f1": "text\n", "K": "output = W\n"} {
+		for name, text := range map[string]string{"a": "text\n", "f1": "text\n", "K": "output = W\n", "F": "%output{W}x"} {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -343,7 +344,7 @@ func TestCurlFormsAgainstTheRealProgram(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, e := range entries {
-			if n := e.Name(); n != "a" && n != "f1" && n != "K" {
+			if n := e.Name(); n != "a" && n != "f1" && n != "K" && n != "F" {
 				wrote += " " + n
 				if err := os.RemoveAll(filepath.Join(dir, n)); err != nil {
 					t.Fatal(err)
@@ -586,5 +587,42 @@ func TestOnlyAnExactRuleCoversAWriter(t *testing.T) {
 				t.Errorf("%q: the offered rule %q does not help (%s), exact only: %v", c.cmd, d.SuggestedAllowPattern, after.Reason, d.AllowPatternExactOnly)
 			}
 		}
+	}
+}
+
+// TestAdviceToPutItBehindDashesHelps: where a reason says so, the command runs
+// when it is done.
+func TestAdviceToPutItBehindDashesHelps(t *testing.T) {
+	const advice = "put it after --"
+	said := 0
+	for prog, spec := range transportOptionAllowLists {
+		for _, w := range []string{`"$X"`, "$X", "*", `"$@"`} {
+			d := judgeIn(t, "touch a; "+prog+" "+w, "", nil, nil)
+			if !strings.Contains(d.Reason, advice) {
+				continue
+			}
+			said++
+			if d := judgeIn(t, prog+" -- "+w, "", nil, nil); d.Action != ActionAllow {
+				t.Errorf("%s %s: %s (spec %v)", prog, w, d.Reason, spec.dashDashSafe)
+			}
+		}
+	}
+	for sub, spec := range gitSubcommandAllowLists {
+		if spec.bare == nil {
+			continue
+		}
+		for _, w := range []string{`"$X"`, "$X", "*", `"$@"`} {
+			cmd := "git " + sub + " "
+			if d := judgeIn(t, "touch a; "+cmd+w, "", nil, nil); !strings.Contains(d.Reason, advice) {
+				continue
+			}
+			said++
+			if d := judgeIn(t, cmd+"-- "+w, "", nil, nil); d.Opaque || d.Action != ActionAllow && d.MatchedRuleIndex < 0 {
+				t.Errorf("%s%s: %s", cmd, w, d.Reason)
+			}
+		}
+	}
+	if said < 10 {
+		t.Errorf("only %d reasons give the advice", said)
 	}
 }

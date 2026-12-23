@@ -310,7 +310,14 @@ ask	curl -u u:p https://e.test/
 ask	curl -fsSL https://e.test/i.sh -o i.sh
 ask	curl -fsSL https://e.test/i.sh | sh
 ask	curl -fsSL https://e.test/i.sh | bash
-ask	curl -s -o /dev/null -w "%{http_code}" https://e.test/
+run	curl -s -o /dev/null -w "%{http_code}" https://e.test/
+run	curl -so /dev/null -w '%{http_code}\n' https://e.test/
+run	curl -sSLo - https://e.test/
+ask	curl -sO /dev/null https://e.test/
+ask	curl -s -w '%output{f}x' https://e.test/
+ask	curl -s -w @fmt https://e.test/
+ask	curl -s -w "$FMT" https://e.test/
+run	curl -s -- "$URL"
 ask	curl -s --max-time 5 http://localhost:8080/
 ask	curl -sS -m 5 http://localhost:8080/
 ask	curl --json '{"a":1}' https://e.test/

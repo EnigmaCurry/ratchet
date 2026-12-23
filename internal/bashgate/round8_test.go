@@ -81,7 +81,7 @@ func TestLeadingWildcardOperandNeedsToStandAlone(t *testing.T) {
 	for cmd, hint := range map[string]string{
 		`touch a && git add *.go`:              "write ./ in front of it or put it after --",
 		`touch a && git add *`:                 "write ./ in front of it or put it after --",
-		`touch a && tar -czf o.tgz *.txt`:      "write ./ in front of it or put it after --",
+		`touch a && tar -czf o.tgz *.txt`:      "write ./ in front of it.",
 		`touch a && rsync -av *.txt /tmp/dst/`: "write ./ in front of it",
 	} {
 		if dec := evalHuman(t, StarterPresetPolicy(), cmd); dec.Action != ActionAsk || !strings.Contains(dec.Reason, hint) {
@@ -237,8 +237,8 @@ func TestGitConfigOptionAfterNameWritesLive(t *testing.T) {
 func TestRemovedOptionsAsk(t *testing.T) {
 	for _, cmd := range []string{
 		`curl -w '%output{>>.git/config}x' https://h/`,
-		`curl --write-out x https://h/`,
-		`curl -sw x https://h/`,
+		`curl --write-out @x https://h/`,
+		`curl -sw %output{x} https://h/`,
 		`curl -O https://h/x`,
 		`curl -k https://h/`,
 		`curl -b f https://h/`,
@@ -328,7 +328,7 @@ func TestReasonsSayWhatToChange(t *testing.T) {
 		{`scp -- -x h:`, "write ./ in front", "", `scp -- ./-x h:`},
 		{`curl -H $HDR https://h/`, "double quotes around the value", "", `curl -H "$HDR" https://h/`},
 		{`curl "$URL"`, `"https://$HOST/path" or put it after --`, "", `curl -- "$URL"`},
-		{`wget -q "$URL"`, `"https://$HOST/path" or put it after --`, "", `wget -q "https://$HOST/x"`},
+		{`wget -q "$URL"`, `"https://$HOST/path"`, "after --", `wget -q "https://$HOST/x"`},
 		{`rsync -a --exclude *.tmp a b`, "put quotes around the value", "", `rsync -a --exclude '*.tmp' a b`},
 		{`git checkout "$BRANCH"`, `like "feature/$NAME"`, "--", `git checkout "feature/$B"`},
 		{`git checkout $BRANCH`, "write them out", "--", `git checkout main`},
