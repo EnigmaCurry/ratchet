@@ -14,6 +14,9 @@
 # $STUB_RUN_FAIL is set; volume ls fails when $STUB_VOLUME_LS_FAIL is), and
 # other compose commands are logged to
 # $STUB_STATE/compose.
+# $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
+# "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
+# `compose ... down -v` deletes it, and removing an image without it fails.
 set -euo pipefail
 S="$STUB_STATE"
 filters() { # args...: prints each --filter value, one a line
@@ -36,6 +39,7 @@ matches() { # kind name filter
 list() { # kind args...: names matching every --filter
     local kind="$1"; shift
     local fl f ok
+    [[ "${STUB_LS_FAIL:-}" != "$kind" ]] || { echo "podman-stub: $kind ls failed" >&2; exit 1; }
     [[ -z "${STUB_VOLUME_LS_FAIL:-}" || "$kind" != volume ]] || { echo "podman-stub: volume ls failed" >&2; exit 1; }
     mapfile -t fl < <(filters "$@")
     [[ ${#fl[@]} -gt 0 ]] || { echo "podman-stub: unfiltered ls" >&2; exit 99; }
@@ -89,7 +93,10 @@ compose() { # args after "compose"
             ratchet) [[ -n "$run_seen" ]] && svc_seen=1 ;;
         esac
     done
-    if [[ -z "$svc_seen" ]]; then echo "compose $*" >> "$S/compose"; return 0; fi
+    if [[ -z "$svc_seen" ]]; then echo "compose $*" >> "$S/compose"
+        if [[ " $* " == *" down -v "* && -n "${STUB_ID_FILE:-}" ]]; then rm -f "$STUB_ID_FILE"; fi
+        return 0
+    fi
     case "$ep" in
         cat) cat "$STUB_DATA${rest[0]#/data}" ;;
         sh) [[ "${rest[0]}" == -c ]]; (cd "$STUB_DATA" && sh -c "${rest[1]//\/data/$STUB_DATA}") ;;
@@ -97,38 +104,43 @@ compose() { # args after "compose"
     esac
 }
 image() { # ls|inspect|rm args...
-    local op="$1" f n prefix=""; shift
+    local op="$1" f n rc=0 prefix=""; shift
     [[ "$(basename "$0")" == podman ]] && prefix="docker.io/library/"
     prefix="${STUB_PREFIX-$prefix}"
     case "$op" in
         ls)
-            [[ -z "${STUB_IMAGE_LS_FAIL:-}" ]] || { echo "podman-stub: image ls failed" >&2; exit 1; }
+            [[ "${STUB_LS_FAIL:-}" != image ]] || { echo "podman-stub: image ls failed" >&2; exit 1; }
             for f in "$S/image"/*; do [[ ! -e "$f" ]] || echo "$prefix$(basename "$f")"; done ;;
         inspect) n="$(last "$@")"; set -- "${@:1:$#-1}" "${n##*/}"; inspect image "$@" ;;
         rm)
+            [[ -z "${STUB_ID_FILE:-}" || -e "$STUB_ID_FILE" ]] || { echo "podman-stub: image rm after the instance id was wiped" >&2; exit 98; }
             for n in "$@"; do
                 [[ "$n" != -* ]] || { echo "podman-stub: image rm flag $n" >&2; exit 99; }
                 n="${n##*/}"
                 for f in "$S/uses"/*; do
                     if [[ -e "$f" && -e "$S/container/$(basename "$f")" ]] && grep -qxF "$n" "$f"; then
-                        echo "podman-stub: image $n is in use by $(basename "$f")" >&2; exit 2
+                        echo "podman-stub: image $n is in use by $(basename "$f")" >&2; rc=2; continue 2
                     fi
                 done
-                rmres image "$n"
-            done ;;
+                rmres image "$n" || rc=1
+            done
+            return "$rc" ;;
         *) echo "podman-stub: unexpected: image $op $*" >&2; exit 99 ;;
     esac
 }
 rmres() { # kind names...
-    local kind="$1"; shift
+    local kind="$1" rc=0; shift
     for n in "$@"; do
         [[ "$n" == -* ]] && continue
+        if [[ "${STUB_RM_FAIL:-}" == "$kind $n" ]]; then echo "podman-stub: cannot remove $kind $n" >&2; rc=1; continue; fi
         if [[ -e "$S/$kind/$n" ]]; then rm "$S/$kind/$n"; echo "$kind $n" >> "$S/removed"; fi
     done
+    return "$rc"
 }
 if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
 if [[ "$1" == image ]]; then shift; image "$@"; exit; fi
 if [[ "$1" == run ]]; then shift; run "$@"; exit; fi
+if [[ "$1" == version ]]; then exit 0; fi
 case "$1 ${2:-}" in
     "ps -a") shift 2; list container "$@" ;;
     "network ls") shift 2; list network "$@" ;;

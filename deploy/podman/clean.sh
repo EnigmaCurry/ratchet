@@ -170,6 +170,12 @@ for prod_real in "${prod_reals[@]}"; do
     pr_protect_db "$prod_real/ratchet.db" "the production stack"
 done
 pr_select "$INSTANCE_ID" "$DB_PATH"
+# The full wipe takes the instance id, which is all that tells the images'
+# owner, so select them now and stop if anything could not be listed.
+if [[ "$KEEP_DATA" == "false" ]]; then
+    pr_select_images "$INSTANCE_ID"
+    if ! pr_lists_ok clean false; then exit 1; fi
+fi
 
 # The fixed-name stack pieces, which the prod Quadlet stack uses too: never a
 # container Quadlet manages, and not prod's network while prod is installed.
@@ -206,7 +212,7 @@ mapfile -t vols < <(printf '%s\n' "${PR_VOLS[@]}" | pr_dedup)
 # helpers, Pods and firewall sidecars in dependency order).
 if [[ ${#ctrs[@]} -gt 0 ]]; then
     pr_rm_containers "${ctrs[@]}"
-    echo "  removed containers: ${ctrs[*]}"
+    echo "  removing containers: ${ctrs[*]}"
 else
     echo "  no ratchet containers present"
 fi
@@ -214,8 +220,8 @@ fi
 # Networks: the shared one and this instance's per-Pod networks (containers
 # are gone, so these are free to remove).
 if [[ ${#nets[@]} -gt 0 ]]; then
-    podman network rm "${nets[@]}" >/dev/null 2>&1 || true
-    echo "  removed networks: ${nets[*]}"
+    pr_rm network "${nets[@]}"
+    echo "  removing networks: ${nets[*]}"
 else
     echo "  no ratchet networks present"
 fi
@@ -224,13 +230,11 @@ if [[ "$KEEP_DATA" == "true" ]]; then
     echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes and images"
 else
     if [[ ${#vols[@]} -gt 0 ]]; then
-        podman volume rm "${vols[@]}" >/dev/null
-        echo "  removed volumes: ${vols[*]}"
+        pr_rm volume "${vols[@]}"
+        echo "  removing volumes: ${vols[*]}"
     fi
-    # Before the wipe takes the instance id, which nothing could tell the
-    # images by afterwards.
-    pr_select_images "$INSTANCE_ID"
-    pr_rm_images "${PR_IMGS[@]}"
+    pr_rm image "${PR_IMGS[@]}"
+    if [[ ${#PR_IMGS[@]} -gt 0 ]]; then echo "  removing images: ${PR_IMGS[*]}"; fi
     if [[ "$PROD_INSTALLED" == "true" ]]; then
         echo "  keeping the $PHONON_VOLUME volume: the production Quadlet stack uses it"
         rm -rf "$DATA_DIR"
@@ -242,4 +246,8 @@ else
     fi
 fi
 
+if ! pr_report_left; then
+    echo "==> Done, except for the resources above." >&2
+    exit 1
+fi
 echo "==> Done. Run 'just podman-dev' to start fresh."

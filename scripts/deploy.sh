@@ -35,8 +35,9 @@ source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 # reset/destroy flags (taken out of the arguments passed on to compose):
 #   --legacy  also remove unlabelled workspace volumes of ownerless Pods, whose
 #             names are the slug alone and could be another stack's
-#   --force   (Compose) go ahead when the instance id and database cannot be
-#             read from the ratchet-data volume
+#   --force   go ahead when the engine cannot list this instance's resources,
+#             or (Compose) when the instance id and database cannot be read
+#             from the ratchet-data volume
 LEGACY="false"
 FORCE="false"
 if [[ "$ACTION" == "reset" || "$ACTION" == "destroy" ]]; then
@@ -152,6 +153,12 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
         for n in "${PR_IMGS[@]}"; do echo "  image     $n"; done
     }
+    podman_remove_selected() {
+        pr_rm_containers "${PR_CTRS[@]}"
+        pr_rm network "${PR_NETS[@]}"
+        pr_rm volume "${PR_VOLS[@]}"
+        pr_rm image "${PR_IMGS[@]}"
+    }
     podman_refuse_unsafe_wipe() {
         local why
         why="$(pr_unsafe_wipe "$DATA_DIR")"
@@ -238,7 +245,9 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # only; the images now, as the wipe below takes the instance id.
             podman_select_pods
             pr_select_images "$PR_ID"
+            pr_lists_ok "$ACTION" "$FORCE" || exit 1
             pr_settle_legacy_vols
+            pr_print_id
             if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Pod resources to delete:"
                 podman_list_pods
@@ -246,11 +255,12 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet}?"
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
-            [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
-            [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
-            [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null || true
-            pr_rm_images "${PR_IMGS[@]}"
+            podman_remove_selected
             find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + 2>/dev/null || true
+            if ! pr_report_left; then
+                echo "==> Reset done, except for the resources above." >&2
+                exit 1
+            fi
             echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
             exit 0 ;;
         destroy)
@@ -261,6 +271,8 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # the Quadlet stack's own fixed names (exact, never a prefix).
             podman_select_pods
             pr_select_images "$PR_ID"
+            pr_lists_ok "$ACTION" "$FORCE" || exit 1
+            pr_print_id
             # The fixed names only when Quadlet manages them: a dev.sh stack
             # uses the same names and is not this stack's.
             other_stack="false"
@@ -290,11 +302,12 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             fi
             confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_DIR} (including the TLS certificate)?"
             bash ./deploy/podman/install.sh uninstall
-            [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
-            [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
-            [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null 2>&1 || true
-            pr_rm_images "${PR_IMGS[@]}"
+            podman_remove_selected
             rm -rf "$DATA_DIR"
+            if ! pr_report_left; then
+                echo "==> Destroy done, except for the resources above." >&2
+                exit 1
+            fi
             echo "==> Destroy complete."
             exit 0 ;;
         *)
@@ -573,11 +586,10 @@ list_pod_resources() {
 }
 
 remove_pod_resources() {
-    [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
-    [[ ${#PR_VOLS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" volume rm "${PR_VOLS[@]}" >/dev/null
-    [[ ${#PR_NETS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" network rm "${PR_NETS[@]}" >/dev/null
-    pr_rm_images "${PR_IMGS[@]}"
-    return 0
+    pr_rm_containers "${PR_CTRS[@]}"
+    pr_rm volume "${PR_VOLS[@]}"
+    pr_rm network "${PR_NETS[@]}"
+    pr_rm image "${PR_IMGS[@]}"
 }
 
 active_target_label() {
@@ -681,15 +693,24 @@ case "$ACTION" in
         check_protection
         select_pod_resources
         pr_select_images "$PR_ID"
+        pr_lists_ok "$ACTION" "$FORCE" || exit 1
+        pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
             printf '%s\n' "$pods"
         fi
         confirm "Destroy ALL ${PROJECT} containers AND persistent volumes (including the TLS certificate) on $(active_target_label)?"
-        dc down -v "$@"
+        # Stop the stack, remove the Pod resources, and only then the volumes:
+        # the instance id is in one of them.
+        dc down
         remove_pod_resources
+        dc down -v "$@" || PR_LEFT+=("stack ${PROJECT}")
         rm -f "$OVERRIDE_FILE"
+        if ! pr_report_left; then
+            echo "==> Destroy done, except for the resources above." >&2
+            exit 1
+        fi
         ;;
     reset)
         # Start over with an empty instance but keep /data/tls (acme-dns
@@ -700,6 +721,8 @@ case "$ACTION" in
         echo "bots, pods, their workspaces and images. Keeps /data/tls (certificate + acme-dns registration)."
         select_pod_resources
         pr_select_images "$PR_ID"
+        pr_lists_ok "$ACTION" "$FORCE" || exit 1
+        pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
@@ -712,6 +735,10 @@ case "$ACTION" in
         dc run --rm --no-deps -T --entrypoint sh ratchet -c \
             'find /data -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + && ls -A /data'
         dc down --remove-orphans >/dev/null 2>&1 || true
+        if ! pr_report_left; then
+            echo "==> Reset done, except for the resources above." >&2
+            exit 1
+        fi
         echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
         ;;
     status|ps)

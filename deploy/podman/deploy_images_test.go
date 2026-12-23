@@ -49,18 +49,21 @@ var (
 )
 
 // destroyRun returns the run and env file that destroy the instance id on
-// runtime; id "" is an instance whose data (and so its id) is gone.
+// runtime; id "" is an instance whose data (and so its id) is gone. The stub
+// then refuses to remove an image once the instance id is wiped.
 func destroyRun(t *testing.T, runtime, id string, o cleanRun) (cleanRun, string) {
 	t.Helper()
 	if runtime == "podman" {
 		data := filepath.Join(t.TempDir(), "gone")
 		if id != "" {
 			data = instance(t, id, nil)
+			o.env = append(o.env, "STUB_ID_FILE="+filepath.Join(data, "instance-id"))
 		}
 		return o, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR=" + data + "\n"
 	}
 	if id != "" {
 		o.stubData = instance(t, id, nil)
+		o.env = append(o.env, "STUB_ID_FILE="+filepath.Join(o.stubData, "instance-id"))
 		o = withDataVolume(o, "ratchet")
 	}
 	return o, "RATCHET_PROJECT_NAME=ratchet\n"
@@ -163,7 +166,7 @@ func TestDeployResetRemovesImages(t *testing.T) {
 				uses:      map[string][]string{"ratchet-pod-b-1": {"ratchet-pod-img-a-1:latest"}},
 			})
 			removed, _, out, err = deployRun(t, o, envFile, "reset")
-			if err != nil || set(removed)["image ratchet-pod-img-a-1:latest"] || !set(removed)["image ratchet-pod-img-a-2:latest"] ||
+			if err == nil || !strings.Contains(out, "Instance id: inst-a\n") || set(removed)["image ratchet-pod-img-a-1:latest"] || !set(removed)["image ratchet-pod-img-a-2:latest"] ||
 				!strings.Contains(out, "could not remove image "+imageRef(runtime, "ratchet-pod-img-a-1:latest")) {
 				t.Errorf("image in use: %v, removed %v\n%s", err, removed, out)
 			}
@@ -186,12 +189,14 @@ func TestCleanRemovesImages(t *testing.T) {
 	run := func(id string, uses map[string][]string, arg string) ([]string, string) {
 		t.Helper()
 		data := t.TempDir()
+		var env []string
 		if id != "" {
 			data = instance(t, id, nil)
+			env = []string{"STUB_ID_FILE=" + filepath.Join(data, "instance-id")}
 		}
 		removed, _, out, err := runCleanWith(t, cleanRun{
-			resources: twoInstances("inst-a", "inst-ab"), uses: uses, tools: baseTools, dataDir: data, args: []string{arg}})
-		if err != nil {
+			resources: twoInstances("inst-a", "inst-ab"), uses: uses, tools: baseTools, dataDir: data, args: []string{arg}, env: env})
+		if (err != nil) != (uses != nil) {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		return removed, out
@@ -212,10 +217,43 @@ func TestCleanRemovesImages(t *testing.T) {
 	expectSet(t, "unknown id removed", removed)
 }
 
-// TestDeployDestroyImageFailures: an image another container still uses is
-// refused by the engine (removal is unforced) and named, and a failing image
-// listing removes none; the rest of the destroy goes on.
-func TestDeployDestroyImageFailures(t *testing.T) {
+// TestDeployLeftovers (#175): one resource that cannot be removed does not
+// keep the rest of a destroy or reset from going on; the script then fails,
+// naming the instance id and what is left.
+func TestDeployLeftovers(t *testing.T) {
+	for _, runtime := range []string{"compose", "podman"} {
+		for _, action := range []string{"destroy", "reset"} {
+			for _, left := range []string{
+				"container ratchet-pod-a-1", "network ratchet-net-a-1", "volume ratchet-ws-a-1", "image ratchet-pod-img-a-1:latest",
+			} {
+				t.Run(runtime+" "+action+" "+left, func(t *testing.T) {
+					o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
+						resources: twoInstances("inst-a", "inst-ab"), env: []string{"STUB_RM_FAIL=" + left}})
+					removed, _, out, err := deployRun(t, o, envFile, action)
+					var want []string
+					for _, m := range mineRemoved {
+						if m != left {
+							want = append(want, m)
+						}
+					}
+					expectSet(t, "removed", removed, want...)
+					kind, name, _ := strings.Cut(left, " ")
+					if kind == "image" {
+						name = imageRef(runtime, name)
+					}
+					if err == nil || !strings.Contains(out, "could not remove "+kind+" "+name+"; by hand: ") ||
+						!strings.Contains(out, "Instance id: inst-a\n") || strings.Contains(out, "complete.") {
+						t.Errorf("leftover not reported: %v\n%s", err, out)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestDeployDestroyImageInUse: an image another container still uses is
+// refused by the engine (removal is unforced) and named.
+func TestDeployDestroyImageInUse(t *testing.T) {
 	for _, runtime := range []string{"compose", "podman"} {
 		t.Run(runtime, func(t *testing.T) {
 			o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
@@ -223,23 +261,62 @@ func TestDeployDestroyImageFailures(t *testing.T) {
 				uses:      map[string][]string{"ratchet-pod-b-1": {"ratchet-pod-img-a-1:latest"}},
 			})
 			removed, _, out, err := deployRun(t, o, envFile, "destroy")
-			if err != nil {
-				t.Fatalf("%v\n%s", err, out)
-			}
 			if r := set(removed); r["image ratchet-pod-img-a-1:latest"] || !r["image ratchet-pod-img-a-2:latest"] {
 				t.Errorf("removed %v", removed)
 			}
-			if !strings.Contains(out, "could not remove image "+imageRef(runtime, "ratchet-pod-img-a-1:latest")) {
-				t.Errorf("in-use image not named:\n%s", out)
+			if err == nil || !strings.Contains(out, "could not remove image "+imageRef(runtime, "ratchet-pod-img-a-1:latest")) {
+				t.Errorf("in-use image not named: %v\n%s", err, out)
 			}
+		})
+	}
+}
 
-			o, envFile = destroyRun(t, runtime, "inst-a", cleanRun{
-				resources: twoInstances("inst-a", "inst-ab"), env: []string{"STUB_IMAGE_LS_FAIL=1"}})
-			removed, _, out, err = deployRun(t, o, envFile, "destroy")
-			if err != nil || !strings.Contains(out, "cannot list images") {
-				t.Fatalf("%v\n%s", err, out)
+// TestListingFailureKeepsID (#175): when the engine cannot list one kind of
+// the instance's resources, destroy, reset and the dev clean stop before
+// removing anything, the instance id above all, and print the id with the
+// commands to look by hand; destroy --force goes ahead, printing the same.
+func TestListingFailureKeepsID(t *testing.T) {
+	idFile := func(o cleanRun) string {
+		return strings.TrimPrefix(o.env[len(o.env)-1], "STUB_ID_FILE=")
+	}
+	const byHand = "image ls --filter label=ratchet.instance=inst-a\n"
+	for _, kind := range []string{"container", "network", "volume", "image"} {
+		fail := cleanRun{resources: twoInstances("inst-a", "inst-ab"), env: []string{"STUB_LS_FAIL=" + kind}}
+		for _, runtime := range []string{"compose", "podman"} {
+			if runtime == "compose" && kind == "volume" {
+				continue // refused earlier: TestDeployComposeRefusesUnreadableVolume
 			}
-			expectSet(t, "removed", removed, mineRemoved[:3]...)
+			for _, action := range []string{"destroy", "reset"} {
+				t.Run(kind+" "+runtime+" "+action, func(t *testing.T) {
+					o, envFile := destroyRun(t, runtime, "inst-a", fail)
+					removed, _, out, err := deployRun(t, o, envFile, action)
+					if err == nil || len(removed) != 0 || !strings.Contains(out, "cannot list this instance's "+kind+"s; refusing to "+action) || !strings.Contains(out, byHand) {
+						t.Errorf("not refused: %v, removed %v\n%s", err, removed, out)
+					}
+					if _, err := os.Stat(idFile(o)); err != nil {
+						t.Errorf("instance id wiped: %v", err)
+					}
+				})
+			}
+			t.Run(kind+" "+runtime+" --force", func(t *testing.T) {
+				o, envFile := destroyRun(t, runtime, "inst-a", fail)
+				o.args = []string{"--force"}
+				removed, _, out, err := deployRun(t, o, envFile, "destroy")
+				if err != nil || len(removed) == 0 || !strings.Contains(out, "--force: going ahead and leaving them") || !strings.Contains(out, byHand) {
+					t.Errorf("--force: %v, removed %v\n%s", err, removed, out)
+				}
+			})
+		}
+		t.Run(kind+" clean", func(t *testing.T) {
+			data := instance(t, "inst-a", nil)
+			removed, _, out, err := runCleanWith(t, cleanRun{
+				resources: fail.resources, env: fail.env, tools: baseTools, dataDir: data, args: []string{"--yes"}})
+			if err == nil || len(removed) != 0 || !strings.Contains(out, byHand) {
+				t.Errorf("not refused: %v, removed %v\n%s", err, removed, out)
+			}
+			if _, err := os.Stat(filepath.Join(data, "instance-id")); err != nil {
+				t.Errorf("instance id wiped: %v", err)
+			}
 		})
 	}
 }

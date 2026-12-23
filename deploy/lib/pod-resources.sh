@@ -26,6 +26,8 @@ PR_VOLS=()        # volumes to remove
 PR_LEGACY_VOLS=() # unlabelled volumes matched by name only (see pr_settle_legacy_vols)
 PR_IMGS=()        # extra-packages images to remove (see pr_select_images)
 PR_ID=""          # the instance id pr_select was given
+PR_UNLISTED=()    # kinds of resource the engine failed to list (see pr_lists_ok)
+PR_LEFT=()        # "KIND NAME" of what could not be removed (see pr_rm)
 # When true, an unlabelled workspace volume of an ownerless Pod (named after
 # the slug alone, which another stack can share) is not taken but listed in
 # PR_SKIPPED_OWNERLESS; owned Pods' names carry a hash of the Pod id and stay
@@ -177,7 +179,7 @@ pr_protect_db() {
     done <<< "$keys"
 }
 
-# pr_exists KIND NAME — KIND is container, network or volume.
+# pr_exists KIND NAME — KIND is container, network, volume or image.
 pr_exists() { "${ENGINE[@]}" "$1" inspect "$2" >/dev/null 2>&1; }
 
 # pr_label_of KIND NAME [KEY] — the value of label KEY (default the instance
@@ -202,13 +204,26 @@ pr_protected() {
 # and PR_LEGACY_VOLS: those labelled ratchet.instance=ID (skipped when ID is
 # empty), and unlabelled ones named after a Pod in DB.
 pr_select() {
-    local id="$1" db="$2" filter odd keys key owned name label
+    local id="$1" db="$2" filter out odd keys key owned name label
     PR_ID="$id"
     if [[ -n "$id" ]]; then
         filter="label=${POD_INSTANCE_LABEL}=${id}"
-        mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')
-        mapfile -t -O "${#PR_NETS[@]}" PR_NETS < <("${ENGINE[@]}" network ls --filter "$filter" --format '{{.Name}}')
-        mapfile -t -O "${#PR_VOLS[@]}" PR_VOLS < <("${ENGINE[@]}" volume ls --filter "$filter" --format '{{.Name}}')
+        # A failed listing must not pass for "none": see pr_lists_ok.
+        if out="$("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')"; then
+            mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <(printf '%s' "$out")
+        else
+            PR_UNLISTED+=(containers)
+        fi
+        if out="$("${ENGINE[@]}" network ls --filter "$filter" --format '{{.Name}}')"; then
+            mapfile -t -O "${#PR_NETS[@]}" PR_NETS < <(printf '%s' "$out")
+        else
+            PR_UNLISTED+=(networks)
+        fi
+        if out="$("${ENGINE[@]}" volume ls --filter "$filter" --format '{{.Name}}')"; then
+            mapfile -t -O "${#PR_VOLS[@]}" PR_VOLS < <(printf '%s' "$out")
+        else
+            PR_UNLISTED+=(volumes)
+        fi
     else
         echo "  no instance id: skipping labelled Pod resources"
         pr_by_hand_hint
@@ -268,15 +283,46 @@ pr_select() {
     fi
 }
 
+# pr_by_hand_cmds ID — print the commands that list the resources labelled
+# with ID, for removing them by hand.
+pr_by_hand_cmds() {
+    local e="${ENGINE[*]}" f="--filter label=${POD_INSTANCE_LABEL}=$1"
+    echo "    ${e} ps -a $f"
+    echo "    ${e} network ls $f"
+    echo "    ${e} volume ls $f"
+    echo "    ${e} image ls $f"
+    echo "    then remove with: ${e} rm -f, network rm, volume rm, image rm"
+}
+
 # pr_by_hand_hint — say how to remove an instance's labelled resources by hand
 # when a script could not learn its id. RATCHET_INSTANCE_ID is only mentioned,
 # never used: every stack started from one checkout reads the same .env.
 pr_by_hand_hint() {
-    local e="${ENGINE[*]}" id
+    local id
     id="$(pr_trim "${RATCHET_INSTANCE_ID:-}")"
     echo "  to remove them by hand, list them with the instance's id (the ${POD_INSTANCE_LABEL} label of one of its ratchet-pod-* containers${id:+, or RATCHET_INSTANCE_ID, $id, if only this instance uses it}):"
-    echo "    ${e} ps -a --filter label=${POD_INSTANCE_LABEL}=ID    (likewise: network ls, volume ls, image ls)"
+    pr_by_hand_cmds ID
 }
+
+# pr_lists_ok ACTION FORCE — fail, saying so, when the engine could not list
+# some of the instance's resources: ACTION would delete the instance id and
+# leave them with nothing to tell whose they are. FORCE "true" goes ahead,
+# printing the id and the commands to find them. Without an id there is none
+# to lose.
+pr_lists_ok() {
+    [[ ${#PR_UNLISTED[@]} -gt 0 && -n "$PR_ID" ]] || return 0
+    if [[ "$2" == "true" ]]; then
+        echo "  warning: cannot list this instance's ${PR_UNLISTED[*]}; --force: going ahead and leaving them. By hand:"
+        pr_by_hand_cmds "$PR_ID"
+        return 0
+    fi
+    echo "Error: cannot list this instance's ${PR_UNLISTED[*]}; refusing to $1, which would delete the instance id ($PR_ID) they are found by. Nothing was removed. By hand:" >&2
+    pr_by_hand_cmds "$PR_ID" >&2
+    return 1
+}
+
+# pr_print_id — the instance id, for the summaries.
+pr_print_id() { echo "Instance id: ${PR_ID:-unknown}"; }
 
 # pr_note_env_id — say so when RATCHET_INSTANCE_ID is set to another id than
 # the one selected by: resources labelled with it are left.
@@ -302,6 +348,7 @@ pr_select_images() {
     PR_IMGS=()
     if ! refs="$("${ENGINE[@]}" image ls --format '{{.Repository}}:{{.Tag}}')"; then
         echo "  cannot list images: leaving any ratchet-pod-img-* images"
+        PR_UNLISTED+=(images)
         return 0
     fi
     while IFS= read -r ref; do
@@ -320,14 +367,38 @@ pr_select_images() {
     fi
 }
 
-# pr_rm_images IMAGE... — remove images, unforced: the engine refuses one a
-# container still uses, which is then kept and named.
-pr_rm_images() {
-    local ref
-    for ref in "$@"; do
-        "${ENGINE[@]}" image rm "$ref" >/dev/null ||
-            echo "  could not remove image $ref; by hand: ${ENGINE[*]} image rm $ref"
+# pr_rm KIND NAME... — remove containers (forced), networks, volumes or images
+# (all unforced: the engine refuses one still in use). What cannot be removed
+# goes to PR_LEFT, and never ends the script: see pr_report_left.
+pr_rm() {
+    local kind="$1" n cmd
+    shift
+    [[ $# -gt 0 ]] || return 0
+    cmd=("$kind" rm)
+    [[ "$kind" == container ]] && cmd=(rm -f)
+    "${ENGINE[@]}" "${cmd[@]}" "$@" >/dev/null && return 0
+    # Gone already is fine, but only believe that of an engine that answers.
+    for n in "$@"; do
+        if pr_exists "$kind" "$n" || ! "${ENGINE[@]}" version >/dev/null 2>&1; then
+            PR_LEFT+=("$kind $n")
+        fi
     done
+    return 0
+}
+
+# pr_report_left — print the instance id and each resource pr_rm could not
+# remove, with the command to do it by hand; fails when there is one.
+pr_report_left() {
+    local l
+    pr_print_id
+    for l in "${PR_LEFT[@]}"; do
+        case "$l" in
+            "container "*) echo "  could not remove $l; by hand: ${ENGINE[*]} rm -f ${l#* }" ;;
+            "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
+            *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
+        esac
+    done
+    [[ ${#PR_LEFT[@]} -eq 0 ]]
 }
 
 # pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.
@@ -373,9 +444,9 @@ pr_rm_containers() {
             *) middle+=("$c") ;;
         esac
     done
-    if [[ ${#control[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${control[@]}" >/dev/null; fi
-    if [[ ${#first[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${first[@]}" >/dev/null; fi
-    if [[ ${#middle[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${middle[@]}" >/dev/null; fi
-    if [[ ${#last[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${last[@]}" >/dev/null; fi
+    pr_rm container "${control[@]}"
+    pr_rm container "${first[@]}"
+    pr_rm container "${middle[@]}"
+    pr_rm container "${last[@]}"
     return 0
 }
