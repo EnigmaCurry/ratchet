@@ -23,6 +23,7 @@ const FUNCTIONS = [
   "isTaskBot", "nestedTasks", "findBot", "findParentBot", "findPodForBot",
   "composerPlaceholderText", "setComposerPlaceholder", "renderComposer", "submitComposer",
   "isBotLLMBlocked", "syncComposerLLMGate", "refreshAccountLLMCache", "handleBotUpdated",
+  "refreshPods", "reconcileMountedTileEl", "restoreLiveStateAfterReconnect",
 ];
 
 const SETUP = "Set up a default AI model to chat with this bot…";
@@ -67,7 +68,7 @@ function load(over = {}) {
   const env = {
     isBotChatBlocked,
     accountLLMCache: MODELS,
-    state: { me: { user: "u1", llm_ready: false }, pods: roster(), userMenuOpen: false },
+    state: { me: { user: "u1", llm_ready: false }, pods: roster(), streams: new Map(), userMenuOpen: false },
     composers: [],
     COMPOSER_CONTROLS: [],
     composerSubmitInFlight: new Set(),
@@ -86,7 +87,7 @@ function load(over = {}) {
     has: (t, k) => typeof k === "string" && (k in t || !(k in globalThis)),
     get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : noop),
   });
-  const names = [...FUNCTIONS, ...(over.functions || [])];
+  const names = FUNCTIONS;
   const fns = new Function("scope", `with (scope) { ${names.map(fn).join("\n")}; return { ${names.join(", ")} }; }`)(scope);
   return { env, fns };
 }
@@ -164,4 +165,60 @@ test("sending is stopped only for a blocked bot", async () => {
     await fns.submitComposer();
     assert.deepEqual(seen, [refused ? "onboarding" : "passed"], id);
   }
+});
+
+// A page showing botId, already mounted, that reconnects to a server with pods.
+function mountedPage(botId, blocked, pods, over = {}) {
+  const { env, fns } = load({
+    api: async (path) => ({ "/api/pods": pods, "/api/account/llm": MODELS })[path],
+    isToolTileLeaf: () => false,
+    ...over,
+  });
+  const comp = fakeComposer(botId, blocked);
+  const slot = { hidden: false, querySelector: (s) => (s === ".composer" ? comp : comp.querySelector(s)) };
+  const tileEl = {
+    dataset: { mountedKey: `bot:${botId}` },
+    classList: { toggle() {} },
+    querySelector: (s) => (s === ".thread-composer-slot" ? slot : null),
+  };
+  env.composers = [comp];
+  env.resolveLeafBotAndPod = () => ({ bot: fns.findBot(botId), pod: fns.findPodForBot(botId) });
+  env.renderMain = () => fns.reconcileMountedTileEl(tileEl, { id: "L1" }, false);
+  return { env, fns, comp };
+}
+
+test("a pod refresh frees a bot given its own model while the page was disconnected", async () => {
+  const pods = roster();
+  pods[0].bots[0].llm_model_id = "m1";
+  for (const id of ["plain", "t-plain"]) {
+    const { fns, comp } = mountedPage(id, true, pods);
+    await fns.refreshPods();
+    assertGate(comp, false, id);
+    assert.equal(comp.ta.placeholder, `Message ${id}…`);
+    assert.equal(comp.wrap.dataset.placeholder, `Message ${id}…`);
+  }
+});
+
+test("a pod refresh blocks a bot that lost its own model, and says so in the input", async () => {
+  const pods = roster();
+  pods[0].bots[1].llm_model_id = "";
+  const { fns, comp } = mountedPage("pinned", false, pods);
+  await fns.refreshPods();
+  assertGate(comp, true, "pinned");
+  assert.equal(comp.ta.placeholder, SETUP);
+});
+
+test("a blocked composer keeps the setup placeholder through a pod refresh", async () => {
+  const { fns, comp } = mountedPage("plain", true, roster());
+  await fns.refreshPods();
+  assertGate(comp, true, "plain");
+  assert.equal(comp.ta.placeholder, SETUP);
+  assert.equal(comp.wrap.dataset.placeholder, SETUP);
+});
+
+test("a reconnect reads the model list again: a task's new model may be on it", async () => {
+  const { env, fns, comp } = mountedPage("t-own", true, roster(), { accountLLMCache: { ...MODELS, models: [] } });
+  env.syncOnResume = () => fns.refreshPods();
+  await fns.restoreLiveStateAfterReconnect();
+  assertGate(comp, false, "t-own");
 });
