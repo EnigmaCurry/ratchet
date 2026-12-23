@@ -41,7 +41,7 @@ import (
 
 func main() {
 	args, envFile := stripEnvFileFlag(os.Args[1:])
-	run := subcommand(args)
+	run := subcommand(args, &envFile)
 
 	// First of all when serving, before anything that touches a file: until
 	// then SIGHUP still kills the process. Subcommands keep the default action.
@@ -507,8 +507,9 @@ func main() {
 }
 
 // subcommand returns the function that runs the subcommand args name, or nil to
-// serve (`ratchet serve`, bare `ratchet`).
-func subcommand(args []string) func(args []string) int {
+// serve (`ratchet serve`, bare `ratchet`). envFile is read when that function
+// runs, as main settles it only after this lookup.
+func subcommand(args []string, envFile *string) func(args []string) int {
 	if len(args) == 0 {
 		return nil
 	}
@@ -535,7 +536,9 @@ func subcommand(args []string) func(args []string) int {
 	case "tls":
 		return runTLS
 	case "service":
-		return runService
+		return func(args []string) int {
+			return runService(args, *envFile, os.Stdout)
+		}
 	case "doctor":
 		return runDoctor
 	case "sandbox":

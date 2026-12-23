@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
@@ -30,7 +31,7 @@ Commands:
   sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or experimental Podman) without cloning
   mcp servers|tools|call        Query and call configured MCP servers (stdio or Streamable HTTP)
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
-  service systemd               Print a hardened systemd service unit (--user for rootless)
+  service systemd               Print a hardened systemd service unit, or write it with --output PATH (--user for rootless)
   auth bootstrap|invite|users|sessions|revoke-all
                                 Manage FIDO2 setup tokens, invites, users, and login sessions
   llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke
@@ -93,7 +94,7 @@ func runInit(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	var opt initOptions
 	fs.StringVar(&opt.EnvFile, "env-file", "", "Output env file path (default <data-dir>/ratchet.env)")
-	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory (default ~/.local/share/ratchet or /var/lib/ratchet)")
+	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory, absolute path (default ~/.local/share/ratchet or /var/lib/ratchet)")
 	fs.StringVar(&opt.Domain, "domain", "", "Public hostname (e.g. ratchet.example.com)")
 	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme-alpn, selfsigned, or files")
 	fs.StringVar(&opt.TLSCertFile, "tls-cert-file", "", "PEM certificate chain file, absolute path (required with --tls-mode files)")
@@ -180,10 +181,17 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 	if opt.TLSMode == "files" && (opt.TLSCertFile == "" || opt.TLSKeyFile == "") {
 		return errors.New("TLS mode files needs both a certificate and a key: set --tls-cert-file and --tls-key-file")
 	}
-	// The service does not start in this directory, so a relative path would
-	// not find the files.
+	// The service does not start in this directory, so relative paths would
+	// lead it elsewhere.
+	if !filepath.IsAbs(opt.DataDir) {
+		return fmt.Errorf("--data-dir must be an absolute path (got %q)", opt.DataDir)
+	}
 	if opt.TLSMode == "files" && (!filepath.IsAbs(opt.TLSCertFile) || !filepath.IsAbs(opt.TLSKeyFile)) {
 		return fmt.Errorf("--tls-cert-file and --tls-key-file must be absolute paths (got %q and %q)", opt.TLSCertFile, opt.TLSKeyFile)
+	}
+
+	if err := checkEnvFileValues(opt); err != nil {
+		return err
 	}
 
 	if opt.EnvFile == "" {
@@ -267,10 +275,86 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 		fmt.Fprintf(out, "  %s\n", cnameLine)
 		fmt.Fprintf(out, "\nVerify propagation with:\n  ratchet --env-file %s tls acme-dns check\n", opt.EnvFile)
 	}
-	fmt.Fprintln(out, "\nNext steps:")
-	fmt.Fprintf(out, "  1. ratchet --env-file %s doctor\n", opt.EnvFile)
-	fmt.Fprintf(out, "  2. ratchet service systemd --env-file %s --data-dir %s\n", opt.EnvFile, opt.DataDir)
-	fmt.Fprintf(out, "  3. ratchet --env-file %s serve\n", opt.EnvFile)
+	envFile := opt.EnvFile
+	if abs, err := filepath.Abs(envFile); err == nil {
+		envFile = abs
+	}
+	printNextSteps(out, os.Geteuid() == 0, envFile, opt.DataDir)
+	return nil
+}
+
+// printNextSteps prints how to go on after `ratchet init`, as in "Option A" of
+// docs/setup.md. Root is setting up the system service, which runs as another
+// user: a plain doctor would create the database as root, and the service could
+// not write to it.
+func printNextSteps(out io.Writer, root bool, envFile, dataDir string) {
+	env, data := shellQuote(envFile), shellQuote(dataDir)
+	if root {
+		fmt.Fprintf(out, `
+Next steps, for a system service (see "Option A" in docs/setup.md):
+  1. Create the service's user, if you have not yet, and give it the data directory:
+       useradd --system --user-group --home-dir %[2]s --shell /usr/sbin/nologin ratchet
+       usermod -aG docker ratchet
+       install -d -o ratchet -g ratchet -m 750 %[2]s
+       chown -R ratchet:ratchet %[2]s
+  2. Build the Pod sandbox image:
+       ratchet sandbox build
+  3. Check the setup as that user (not as root, which would own the new database):
+       systemd-run --collect --pipe --wait --uid=ratchet -p EnvironmentFile=%[1]s /usr/local/bin/ratchet doctor
+  4. Install and start the service:
+       ratchet service systemd --env-file %[1]s --output /etc/systemd/system/ratchet.service
+       systemctl daemon-reload
+       systemctl enable --now ratchet
+`, env, data)
+		return
+	}
+	fmt.Fprintf(out, `
+Next steps:
+  1. Build the Pod sandbox image:
+       ratchet sandbox build
+  2. Check the setup:
+       ratchet --env-file %[1]s doctor
+  3. Install and start a systemd --user service:
+       mkdir -p ~/.config/systemd/user
+       ratchet service systemd --user --env-file %[1]s --output ~/.config/systemd/user/ratchet.service
+       systemctl --user daemon-reload
+       systemctl --user enable --now ratchet
+     or run it in the foreground:
+       ratchet --env-file %[1]s serve
+`, env)
+}
+
+// shellQuote quotes s for a POSIX shell when it needs it.
+func shellQuote(s string) string {
+	plain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./:@%+=,-", r)
+	}
+	if s != "" && strings.TrimFunc(s, plain) == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// checkEnvFileValues refuses control characters in the options that go into the
+// env file: a newline would add a line of its own to it.
+func checkEnvFileValues(opt initOptions) error {
+	for _, f := range []struct{ flag, val string }{
+		{"data-dir", opt.DataDir},
+		{"auth-mode", opt.AuthMode},
+		{"owner-user", opt.OwnerUser},
+		{"tls-mode", opt.TLSMode},
+		{"domain", opt.Domain},
+		{"listen-addr", opt.ListenAddr},
+		{"tls-cert-file", opt.TLSCertFile},
+		{"tls-key-file", opt.TLSKeyFile},
+		{"acme-dns-server", opt.ACMEDNSServer},
+		{"acme-email", opt.ACMEEmail},
+		{"docker-host", opt.DockerHost},
+	} {
+		if strings.ContainsFunc(f.val, unicode.IsControl) {
+			return fmt.Errorf("--%s contains a newline or other control character: %q", f.flag, f.val)
+		}
+	}
 	return nil
 }
 
@@ -409,24 +493,74 @@ func runTLSAcmeDNSCheck(args []string) int {
 // ratchet service systemd
 // ---------------------------------------------------------------------------
 
-func runService(args []string) int {
+// runService prints a systemd unit. loadedEnvFile is the global --env-file (""
+// when not given), which main has already taken out of args.
+func runService(args []string, loadedEnvFile string, out io.Writer) int {
 	if len(args) == 0 || args[0] != "systemd" {
-		fmt.Fprintln(os.Stderr, "usage: ratchet service systemd [--user] [--bin PATH] [--env-file PATH] [--data-dir PATH]")
+		fmt.Fprintln(os.Stderr, "usage: ratchet service systemd [--user] [--bin PATH] [--env-file PATH] [--data-dir PATH] [--output PATH]")
 		return 2
 	}
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("service systemd", flag.ContinueOnError)
+	defaultEnvFile := loadedEnvFile
+	if defaultEnvFile == "" {
+		defaultEnvFile = filepath.Join(cfg.DataDir, "ratchet.env")
+	}
 	userUnit := fs.Bool("user", false, "Generate a rootless systemd --user unit (for experimental rootless Podman)")
 	binPath := fs.String("bin", "/usr/local/bin/ratchet", "Path to ratchet binary")
-	envFile := fs.String("env-file", filepath.Join(cfg.DataDir, "ratchet.env"), "Path to ratchet.env file")
+	envFile := fs.String("env-file", defaultEnvFile, "Path to ratchet.env file")
 	dataDir := fs.String("data-dir", cfg.DataDir, "Path to Ratchet data directory")
 	serviceUser := fs.String("service-user", "ratchet", "System user for system-wide systemd unit")
+	output := fs.String("output", "", "Write the unit to this file instead of standard output")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	fmt.Print(renderSystemdUnit(*userUnit, *binPath, *envFile, *dataDir, *serviceUser))
+	// systemd ignores an EnvironmentFile= that is not absolute.
+	absEnvFile, err := filepath.Abs(*envFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet service systemd: env file %q: %v\n", *envFile, err)
+		return 1
+	}
+	unit := renderSystemdUnit(*userUnit, *binPath, absEnvFile, *dataDir, *serviceUser)
+	if *output == "" {
+		fmt.Fprint(out, unit)
+		return 0
+	}
+	if err := writeUnitFile(*output, unit); err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet service systemd: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(out, "Wrote %s\n", *output)
 	return 0
+}
+
+// writeUnitFile writes a complete unit file or nothing: unlike a shell
+// redirection, a failure leaves neither an empty file nor a damaged old one. It
+// replaces regular files only, not a symlink, device or directory.
+func writeUnitFile(path, unit string) error {
+	path = filepath.Clean(path)
+	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
+		return fmt.Errorf("--output %s exists and is not a regular file; nothing was changed", path)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // fails harmlessly after the rename
+	_, err = tmp.WriteString(unit)
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func renderSystemdUnit(userUnit bool, binPath, envFile, dataDir, serviceUser string) string {

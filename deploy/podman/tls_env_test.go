@@ -53,7 +53,7 @@ func runInstallIn(t *testing.T, dir, envFile string, args ...string) (ratchetEnv
 		if err != nil {
 			t.Skipf("needs %s", tool)
 		}
-		if err := os.Symlink(p, filepath.Join(bin, tool)); err != nil {
+		if err := os.Symlink(p, filepath.Join(bin, tool)); err != nil && !os.IsExist(err) {
 			t.Fatal(err)
 		}
 	}
