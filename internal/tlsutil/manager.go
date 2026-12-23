@@ -9,11 +9,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -23,10 +22,13 @@ import (
 // Manager owns Ratchet's HTTPS listener and certificate lifecycle across
 // all TLS modes (selfsigned, files, acme-alpn, acme-dns).
 type Manager struct {
-	cfg      config.Config
-	reloader *FileCertReloader
-	issuer   *certmagic.ACMEIssuer
-	magic    *certmagic.Config
+	cfg    config.Config
+	issuer *certmagic.ACMEIssuer
+	magic  *certmagic.Config
+
+	// reloader is set in files mode once the certificate files are loaded;
+	// HandleSIGHUP reads it from another goroutine.
+	reloader atomic.Pointer[FileCertReloader]
 
 	// acmeDNSCreds is set in acme-dns mode; used to gate issuance on the
 	// _acme-challenge CNAME being published.
@@ -58,6 +60,31 @@ func obtainRetryBackoff(attempt int) time.Duration {
 // NewManager creates a TLS Manager from cfg.
 func NewManager(cfg config.Config) *Manager {
 	return &Manager{cfg: cfg}
+}
+
+// HandleSIGHUP acts on every signal received from hup until hup is closed: in
+// files mode it reloads the certificate files, in the other modes there is
+// nothing to reload and it only logs. The caller registers hup with
+// signal.Notify, which is what keeps SIGHUP from ending the process, and does
+// so before the slow parts of start-up, so this may run before Serve.
+func (m *Manager) HandleSIGHUP(hup <-chan os.Signal) {
+	mode := m.cfg.EffectiveTLSMode()
+	for range hup {
+		if mode != "files" {
+			log.Printf("ratchet: SIGHUP ignored: nothing to reload in TLS mode %s (restart to apply configuration changes)", mode)
+			continue
+		}
+		rel := m.reloader.Load()
+		if rel == nil {
+			log.Printf("ratchet: SIGHUP during start-up: TLS certificate files are not loaded yet and will be read when the listener starts")
+			continue
+		}
+		if err := rel.Reload(); err != nil {
+			log.Printf("ratchet: tls reload on SIGHUP failed (keeping previous cert): %v", err)
+		} else {
+			log.Printf("ratchet: reloaded TLS certificate files on SIGHUP")
+		}
+	}
 }
 
 // initTLSConfig initializes the active TLS strategy and returns the *tls.Config
@@ -96,7 +123,7 @@ func (m *Manager) initTLSConfig(listenAddr string) (*tls.Config, string, error) 
 		if err != nil {
 			return nil, "", err
 		}
-		m.reloader = rel
+		m.reloader.Store(rel)
 		if w := m.cfg.PreviewWildcard(); w != "" {
 			// Not fatal: the files can be replaced and reloaded with SIGHUP.
 			if cert, cerr := rel.GetCertificate(nil); cerr != nil || cert == nil || !certCoversHosts(cert.Leaf, []string{w}) {
@@ -263,27 +290,6 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 	}
 
 	mainSrv := newHardenedServer(mainLn.Addr().String(), handler, tlsCfg)
-
-	// Reload PEM files on SIGHUP when running in files mode.
-	if m.reloader != nil {
-		hupCh := make(chan os.Signal, 1)
-		signal.Notify(hupCh, syscall.SIGHUP)
-		defer signal.Stop(hupCh)
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-hupCh:
-					if err := m.reloader.Reload(); err != nil {
-						log.Printf("ratchet: tls reload on SIGHUP failed (keeping previous cert): %v", err)
-					} else {
-						log.Printf("ratchet: reloaded TLS certificate files on SIGHUP")
-					}
-				}
-			}
-		}()
-	}
 
 	errCh := make(chan error, 1)
 	go func() {

@@ -89,10 +89,17 @@ func main() {
 		}
 	}
 
+	// The server never dies of SIGHUP (systemctl reload, a closed terminal), in
+	// any TLS mode or during start-up. Subcommands keep the default action.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+
 	cfg := config.FromEnv()
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("ratchet: invalid configuration: %v", err)
 	}
+	tlsMgr := tlsutil.NewManager(cfg)
+	go tlsMgr.HandleSIGHUP(hup)
 
 	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -502,7 +509,6 @@ func main() {
 		}
 	}
 
-	tlsMgr := tlsutil.NewManager(cfg)
 	listenAddr := cfg.EffectiveListenAddr()
 	epCount, modelCount, _ := st.CountLLMEndpointsAndModels(context.Background())
 	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, docker=%s, llm_endpoints=%d, llm_models=%d, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
