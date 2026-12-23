@@ -5574,6 +5574,9 @@ func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (in
 	}, nil, "sh", "-c", stopTmuxScript), false)
 	if err != nil {
 		_, _ = m.PublishPodStatus(context.Background(), pod)
+		if errors.Is(err, ErrNotFound) {
+			return 0, nil // the container is gone, and its terminal with it
+		}
 		return 0, err
 	}
 	killed := 0

@@ -130,6 +130,25 @@ func TestDeadIDDoesNotCostTheContainer(t *testing.T) {
 	}
 }
 
+// TestStopTerminalOfAContainerThatGoes: it went after it was found running, and its
+// terminal with it.
+func TestStopTerminalOfAContainerThatGoes(t *testing.T) {
+	h := newBootHarness(t)
+	h.g.gated = false
+	h.start()
+	h.f.mu.Lock()
+	h.f.requestHook = func(method, path string) int {
+		if method == "POST" && strings.HasSuffix(path, "/exec") {
+			return 404
+		}
+		return 0
+	}
+	h.f.mu.Unlock()
+	if n, err := h.m.StopPodTerminal(context.Background(), h.pod); n != 0 || err != nil {
+		t.Errorf("%d, %v", n, err)
+	}
+}
+
 // TestImportBesideStatusReads: what the server does when an import stores mode "all"
 // and an env: a status read and the write that follows it run beside the replacement
 // of the container.
