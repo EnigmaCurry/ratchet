@@ -484,7 +484,7 @@ test("allow rules that can only match commands which always ask are marked", () 
     assert.doesNotMatch(html, /Does not apply to commands|pod-ba-rule-note small" hidden/, pattern);
     assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "docker b*", "docker build*", "mise en*", "make *", "cp *", "cargo test -- --config *"]) {
+  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash drop *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "cargo test -- --config *"]) {
     assert.equal(noEffectRuleNote({ action: "allow", pattern }), null, pattern);
   }
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(noEffectRuleNote(r), null, r.pattern);
