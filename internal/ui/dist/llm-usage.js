@@ -39,7 +39,11 @@ export function createUsageRequestGuard() {
       return activeTab;
     },
     setTab(tab) {
-      activeTab = tab === "usage" ? "usage" : "models";
+      if (tab === "usage" || tab === "shared_usage") {
+        activeTab = tab;
+      } else {
+        activeTab = "models";
+      }
       seq += 1;
       return seq;
     },
@@ -93,6 +97,94 @@ export function formatDurationMS(ms) {
   const mins = Math.floor(totalSec / 60);
   const secs = Math.round(totalSec % 60);
   return `${mins}m ${secs}s`;
+}
+
+export function formatBudgetPeriod(period) {
+  const p = String(period || "").trim().toLowerCase();
+  if (p === "day") return "day";
+  if (p === "month") return "month";
+  return "";
+}
+
+export function formatBudgetResetTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime()) || d.getUTCFullYear() <= 1970) return "";
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi} UTC`;
+}
+
+export function budgetUsageStatus(used, limit) {
+  const lim = Number(limit) || 0;
+  if (lim <= 0) return "none";
+  const u = Math.max(0, Number(used) || 0);
+  if (u >= lim) return "limit";
+  if (u * 100 >= lim * 80) return "warn";
+  return "ok";
+}
+
+export function formatBudgetProgressLabel(used, limit, period) {
+  const lim = Number(limit) || 0;
+  const per = formatBudgetPeriod(period);
+  if (lim <= 0 || !per) return "Unlimited";
+  const u = Math.max(0, Number(used) || 0);
+  const pct = Math.min(999, Math.round((u / lim) * 100));
+  return `${formatTokenCount(u, false)} / ${formatTokenCount(lim, false)} per ${per} (${pct}%)`;
+}
+
+export function renderBudgetQuotaBadgeHTML(used, limit, period, resetAt = "") {
+  const lim = Number(limit) || 0;
+  const per = formatBudgetPeriod(period);
+  if (lim <= 0 || !per) return "";
+  const status = budgetUsageStatus(used, lim);
+  const label = formatBudgetProgressLabel(used, lim, per);
+  const reset = formatBudgetResetTime(resetAt);
+  const title = reset ? `${label} · Resets ${reset}` : label;
+  return `<span class="badge llm-budget-badge llm-budget-${escHTML(status)}" title="${escHTML(title)}">${escHTML(label)}</span>`;
+}
+
+export function renderBudgetPauseCardHTML(pause) {
+  if (!pause || typeof pause !== "object") return "";
+  const modelLabel = String(pause.model_label || "").trim() || "shared model";
+  const period = formatBudgetPeriod(pause.budget_period);
+  const limit = Number(pause.token_limit) || 0;
+  const used = Math.max(0, Number(pause.tokens_used) || 0);
+  const resetStr = formatBudgetResetTime(pause.reset_at);
+  const quotaPart = limit > 0 && period
+    ? ` (${formatTokenCount(used, false)} / ${formatTokenCount(limit, false)} tokens this ${period})`
+    : "";
+  const resetPart = resetStr ? ` Resets ${resetStr}.` : "";
+  return `<div class="pause-banner budget-pause-banner" data-budget-pause="1">
+    <span class="budget-pause-icon" aria-hidden="true">⏸</span>
+    <span class="text">
+      <strong>Paused — model budget reached</strong> for <strong>${escHTML(modelLabel)}</strong>${escHTML(quotaPart)}.${escHTML(resetPart)}
+      Timers, webhooks, and monitors are held until the budget resets or is raised, or you switch this bot to another model.
+    </span>
+  </div>`;
+}
+
+export function formatBudgetNoticeToast(notice) {
+  const n = notice && typeof notice === "object" ? notice : {};
+  const who = n.grantee_username ? `@${n.grantee_username}` : (n.grantee_display_name || "A grantee");
+  const mdl = n.model_label || "a shared model";
+  const period = formatBudgetPeriod(n.budget_period) || "period";
+  const used = formatTokenCount(n.tokens_used || 0, false);
+  const lim = formatTokenCount(n.token_limit || 0, false);
+  if (n.threshold === "limit") {
+    const reset = formatBudgetResetTime(n.reset_at);
+    return {
+      level: "error",
+      message: `Shared model budget reached: ${who} hit ${lim}/${period} on ${mdl}${reset ? ` (resets ${reset})` : ""}.`,
+    };
+  }
+  return {
+    level: "info",
+    message: `Shared model budget at 80%: ${who} used ${used} / ${lim} this ${period} on ${mdl}.`,
+  };
 }
 
 export function formatAccountLLMUsageError(err) {
@@ -220,6 +312,8 @@ export function renderAccountLLMUsageContentHTML(data) {
     if (!r.unavailable) {
       if (r.shared && r.shared_by) badges.push(`<span class="badge">${escHTML(r.shared_by)}</span>`);
       else if (r.shared) badges.push(`<span class="badge">Shared</span>`);
+      const quotaBadge = renderBudgetQuotaBadgeHTML(r.period_used_tokens, r.token_limit, r.budget_period, r.period_reset_at);
+      if (quotaBadge) badges.push(quotaBadge);
     }
     if (r.deleted) badges.push(`<span class="badge role-disabled">Deleted</span>`);
     else if (r.unavailable) badges.push(`<span class="badge role-disabled">Unavailable</span>`);
@@ -264,4 +358,127 @@ export function renderAccountLLMUsageHTML(data, opts = {}) {
   const selectedRange = normalizeUsageRange(opts.range || (data && data.range));
   const toolbar = renderAccountLLMUsageToolbarHTML(selectedRange, formatUsageWindowLabel(data));
   return `${toolbar}${renderAccountLLMUsageContentHTML(data)}`;
+}
+
+/**
+ * Renders the owner's Shared Usage breakdown (per model -> per grantee ->
+ * total and split by purpose; never shows grantee bot or Pod names).
+ */
+export function renderAccountLLMSharedUsageContentHTML(data) {
+  const totals = (data && data.totals) || {};
+  const calls = Number(totals.calls) || 0;
+  const estCalls = Number(totals.estimated_calls) || 0;
+
+  if (calls === 0) {
+    return `<div class="llm-empty-box muted small">
+      No grantee usage recorded on your shared models in this range yet. Totals are split by grantee and purpose only; grantee bot and Pod names are never shown.
+    </div>`;
+  }
+
+  const summary = `<div class="llm-usage-summary">
+    <div class="llm-usage-stat"><span class="small muted">Grantee tokens</span><strong class="mono">${escHTML(formatTokenCount(totals.total_tokens, estCalls > 0))}</strong></div>
+    <div class="llm-usage-stat"><span class="small muted">Prompt</span><strong class="mono">${escHTML(formatTokenCount(totals.prompt_tokens, false))}</strong></div>
+    <div class="llm-usage-stat"><span class="small muted">Completion</span><strong class="mono">${escHTML(formatTokenCount(totals.completion_tokens, false))}</strong></div>
+    <div class="llm-usage-stat"><span class="small muted">Cached prompt</span><strong class="mono">${escHTML(formatCachedTokens(totals.cached_prompt_tokens))}</strong></div>
+    <div class="llm-usage-stat"><span class="small muted">Calls</span><strong class="mono">${escHTML(formatTokenCount(calls, false))}${estCalls > 0 ? ` (${escHTML(formatTokenCount(estCalls, false))} est.)` : ""}</strong></div>
+    <div class="llm-usage-stat"><span class="small muted">Duration</span><strong class="mono">${escHTML(formatDurationMS(totals.duration_ms))}</strong></div>
+  </div>`;
+
+  const note = `<div class="small muted llm-usage-note">Shows grantee usage on models you own, grouped by model, grantee, and purpose. Your own usage is excluded, and grantee bot or Pod names are never displayed.</div>`;
+
+  const models = Array.isArray(data && data.by_model) ? data.by_model : [];
+  const modelsHTML = models
+    .map((m) => {
+      const mTotals = m.totals || {};
+      const mEst = (Number(mTotals.estimated_calls) || 0) > 0;
+      const mLabel = m.model_label || "deleted model";
+      const mBadges = [
+        m.deleted ? `<span class="badge role-disabled">Deleted</span>` : "",
+        renderEstimatedBadge(mTotals.estimated_calls),
+      ].filter(Boolean).join("");
+      const grantees = Array.isArray(m.grantees) ? m.grantees : [];
+      const rows = grantees
+        .map((g) => {
+          const gTotals = g.totals || {};
+          const gEst = (Number(gTotals.estimated_calls) || 0) > 0;
+          const whoPlain = g.grantee_deleted
+            ? "deleted user"
+            : (g.grantee_display_name ? `${g.grantee_display_name} (@${g.grantee_username})` : `@${g.grantee_username}`);
+          const badges = [];
+          if (g.grantee_deleted) badges.push(`<span class="badge role-disabled">Deleted</span>`);
+          else if (!g.grant_active) badges.push(`<span class="badge role-disabled">Revoked</span>`);
+          const estBadge = renderEstimatedBadge(gTotals.estimated_calls);
+          if (estBadge) badges.push(estBadge);
+          const badgesHTML = badges.length ? `<span class="llm-usage-badges">${badges.join("")}</span>` : "";
+
+          const budgetHTML = g.grant_active && (Number(g.token_limit) || 0) > 0
+            ? renderBudgetQuotaBadgeHTML(g.period_used_tokens, g.token_limit, g.budget_period, g.period_reset_at)
+            : `<span class="small muted">${g.grant_active ? "Unlimited" : "—"}</span>`;
+
+          const purposes = Array.isArray(g.by_purpose) ? g.by_purpose : [];
+          const purposeHTML = purposes.length
+            ? `<div class="llm-purpose-chips">${purposes
+                .map((p) => `<span class="badge llm-purpose-chip">${escHTML(formatUsagePurpose(p.purpose))}: <span class="mono">${escHTML(formatTokenCount(p.total_tokens, (Number(p.estimated_calls) || 0) > 0))}</span></span>`)
+                .join("")}</div>`
+            : `<span class="small muted">—</span>`;
+
+          return `<tr>
+            <td class="llm-usage-label">
+              <div class="llm-usage-label-cell">
+                <span class="llm-usage-label-text" title="${escHTML(whoPlain)}">${escHTML(whoPlain)}</span>${badgesHTML}
+              </div>
+            </td>
+            <td>${budgetHTML}</td>
+            <td class="mono num">${escHTML(formatTokenCount(gTotals.calls, false))}</td>
+            <td class="mono num"><strong>${escHTML(formatTokenCount(gTotals.total_tokens, gEst))}</strong></td>
+            <td>${purposeHTML}</td>
+            <td class="mono num">${escHTML(formatDurationMS(gTotals.duration_ms))}</td>
+          </tr>`;
+        })
+        .join("");
+
+      return `<div class="llm-usage-section llm-shared-model-card">
+        <div class="llm-shared-model-head">
+          <div class="llm-usage-label-cell">
+            <strong class="llm-usage-label-text" title="${escHTML(mLabel)}">${escHTML(mLabel)}</strong>
+            ${mBadges ? `<span class="llm-usage-badges">${mBadges}</span>` : ""}
+          </div>
+          <span class="small muted mono">${escHTML(formatTokenCount(mTotals.total_tokens, mEst))} tokens · ${escHTML(formatTokenCount(mTotals.calls, false))} calls</span>
+        </div>
+        <div class="llm-usage-table-wrap">
+          <table class="llm-usage-table">
+            <thead>
+              <tr>
+                <th>Grantee</th>
+                <th>Current Budget</th>
+                <th class="num">Calls</th>
+                <th class="num">Total</th>
+                <th>By Purpose</th>
+                <th class="num">Duration</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const byPurposeHTML = renderUsageTable("All Grantees by Purpose", "Purpose", data.by_purpose, (r) => {
+    const plain = formatUsagePurpose(r.purpose);
+    return { html: escHTML(plain), title: plain, badges: [] };
+  });
+
+  const byDayHTML = renderUsageTable("All Grantees by Day (UTC)", "Day", data.by_day, (r) => {
+    const plain = String(r.day || "");
+    return { html: `<span class="mono">${escHTML(plain)}</span>`, title: plain, badges: [] };
+  });
+
+  return `${summary}${note}${modelsHTML}${byPurposeHTML}${byDayHTML}`;
+}
+
+export function renderAccountLLMSharedUsageHTML(data, opts = {}) {
+  const selectedRange = normalizeUsageRange(opts.range || (data && data.range));
+  const toolbar = renderAccountLLMUsageToolbarHTML(selectedRange, formatUsageWindowLabel(data));
+  return `${toolbar}${renderAccountLLMSharedUsageContentHTML(data)}`;
 }

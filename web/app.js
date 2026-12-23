@@ -53,11 +53,15 @@ import {
 } from "/llm-models.js";
 import {
   createUsageRequestGuard,
+  formatBudgetNoticeToast,
   formatUsageWindowLabel,
   normalizeUsageRange,
+  renderAccountLLMSharedUsageContentHTML,
   renderAccountLLMUsageContentHTML,
   renderAccountLLMUsageErrorHTML,
   renderAccountLLMUsageToolbarHTML,
+  renderBudgetPauseCardHTML,
+  renderBudgetQuotaBadgeHTML,
 } from "/llm-usage.js";
 import {
   clampTileRatio,
@@ -3600,7 +3604,7 @@ function renderHeader() {
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-account-llm">
           <span class="mi-icon" aria-hidden="true">🧠</span>
           <span class="mi-text">
-            <span class="mi-title">Models &amp; Endpoints</span>
+            <span class="mi-title">Models &amp; Endpoints${accountLLMBudgetAlertCount > 0 ? ` <span class="badge llm-budget-alert-pill">${accountLLMBudgetAlertCount}</span>` : ""}</span>
             <span class="mi-sub">${esc((me && me.default_llm_model_name) ? me.default_llm_model_name : (me && me.llm_ready === false ? "Setup required — configure a model" : "Manage LLM endpoints & models"))}</span>
           </span>
         </button>
@@ -4264,6 +4268,7 @@ function activityLabel(s) {
       thinking: "Thinking",
       running_tool: "Running tool",
       paused_hops: "Paused (hop limit)",
+      paused_budget: "Paused (budget)",
       compacting: "Compacting",
       waiting_input: "Awaiting answer",
     }[s] || ""
@@ -12423,6 +12428,7 @@ function botStateLabel(s, bot) {
   if (s === "waiting_input") return "Awaiting your answer";
   if (s === "compacting") return "Compacting…";
   if (s === "paused_hops") return "Paused";
+  if (s === "paused_budget") return "Paused (budget)";
   return s;
 }
 
@@ -12927,9 +12933,12 @@ function updateTileBanner(tileEl, bot, pod) {
   const s = botStateOf(bot).state;
   const thread = getThread(bot.id);
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
+  const budgetPauseHTML = (thread.budgetPause || s === "paused_budget")
+    ? renderBudgetPauseCardHTML(thread.budgetPause || { model_label: "shared model" })
+    : "";
   const { activeList } = computeActiveAlerts(thread);
   const alertHTML = activeList.map((item) => renderPinnedAlertBanner(bot, item)).join("");
-  slot.innerHTML = autoLockHTML + alertHTML + (paused ? pauseBanner(bot) : "");
+  slot.innerHTML = autoLockHTML + alertHTML + budgetPauseHTML + (paused ? pauseBanner(bot) : "");
 }
 
 function updateThreadBanner(bot, pod, tileElArg = null) {
@@ -26058,6 +26067,7 @@ async function loadThread(botId, opts = {}) {
     const cps = res.checkpoints || [];
     thread.pausedEvents = res.paused_events || [];
     if (!opts.older) {
+      thread.budgetPause = res.budget_pause || null;
       thread.pendingApprovals = Array.isArray(res.pending_approvals) ? res.pending_approvals : [];
       thread.sseApprovalIds = new Set();
     }
@@ -28255,6 +28265,11 @@ async function refreshAccountLLMCache() {
   try {
     const data = await api("/api/account/llm");
     accountLLMCache = data;
+    const nextAlerts = Number(data && data.budget_alert_count) || 0;
+    if (nextAlerts !== accountLLMBudgetAlertCount) {
+      accountLLMBudgetAlertCount = nextAlerts;
+      renderHeader();
+    }
     syncComposerLLMGate();
     return data;
   } catch {
@@ -28325,9 +28340,16 @@ function renderEndpointDiscoveredHTML(ep, existingModels) {
 
 const accountLLMUsageGuard = createUsageRequestGuard();
 let accountLLMUsageRange = "30d";
+let accountLLMBudgetAlertCount = 0;
+
+function canShowSharedUsageTab() {
+  if (accountLLMCache && accountLLMCache.can_share_models) return true;
+  if (state.me && String(state.me.role || "").toLowerCase() === "admin") return true;
+  return accountLLMBudgetAlertCount > 0;
+}
 
 async function openAccountLLMModal(initialTab = null) {
-  const startTab = initialTab === "usage" ? "usage" : "models";
+  const startTab = initialTab === "usage" ? "usage" : (initialTab === "shared_usage" ? "shared_usage" : "models");
   accountLLMUsageGuard.setTab(startTab);
   let mountedModal = null;
   openModal(
@@ -28343,13 +28365,22 @@ async function openAccountLLMModal(initialTab = null) {
     await reloadAccountLLMUsageTab(mountedModal);
     return;
   }
+  if (startTab === "shared_usage") {
+    await reloadAccountLLMSharedUsageTab(mountedModal);
+    return;
+  }
   await reloadAccountLLMModalBody(mountedModal);
 }
 
 function renderAccountLLMModalTabsHTML(activeTab) {
+  const showShared = canShowSharedUsageTab();
+  const alertPill = accountLLMBudgetAlertCount > 0
+    ? ` <span class="badge llm-budget-alert-pill">${accountLLMBudgetAlertCount}</span>`
+    : "";
   return `<div class="tabs" role="tablist">
     <button type="button" class="tab ${activeTab === "models" ? "active" : ""}" role="tab" aria-selected="${activeTab === "models" ? "true" : "false"}" data-llm-modal-tab="models">Models &amp; Endpoints</button>
-    <button type="button" class="tab ${activeTab === "usage" ? "active" : ""}" role="tab" aria-selected="${activeTab === "usage" ? "true" : "false"}" data-llm-modal-tab="usage">Usage</button>
+    <button type="button" class="tab ${activeTab === "usage" ? "active" : ""}" role="tab" aria-selected="${activeTab === "usage" ? "true" : "false"}" data-llm-modal-tab="usage">My Usage</button>
+    ${showShared ? `<button type="button" class="tab ${activeTab === "shared_usage" ? "active" : ""}" role="tab" aria-selected="${activeTab === "shared_usage" ? "true" : "false"}" data-llm-modal-tab="shared_usage">Shared Usage${alertPill}</button>` : ""}
   </div>`;
 }
 
@@ -28357,41 +28388,69 @@ function renderAccountLLMModalTabsHTML(activeTab) {
 // data reloads so keyboard focus on a tab button never drops to document.body.
 function ensureAccountLLMModalShell(mb, modal, activeTab) {
   let shell = mb.querySelector('[data-llm-modal-shell="1"]');
-  if (!shell) {
-    mb.innerHTML = `<div data-llm-modal-shell="1">${renderAccountLLMModalTabsHTML(activeTab)}<div data-llm-modal-panel="1"></div></div>`;
-    shell = mb.querySelector('[data-llm-modal-shell="1"]');
-    shell.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
+  const bindTabClicks = (root) => {
+    root.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const next = btn.dataset.llmModalTab === "usage" ? "usage" : "models";
+        const next = btn.dataset.llmModalTab === "usage"
+          ? "usage"
+          : (btn.dataset.llmModalTab === "shared_usage" ? "shared_usage" : "models");
         if (next === accountLLMUsageGuard.getTab()) return;
         accountLLMUsageGuard.setTab(next);
         if (next === "usage") {
           void reloadAccountLLMUsageTab(modal);
+        } else if (next === "shared_usage") {
+          void reloadAccountLLMSharedUsageTab(modal);
         } else {
           void reloadAccountLLMModalBody(modal);
         }
       });
     });
+  };
+  if (!shell) {
+    mb.innerHTML = `<div data-llm-modal-shell="1">${renderAccountLLMModalTabsHTML(activeTab)}<div data-llm-modal-panel="1"></div></div>`;
+    shell = mb.querySelector('[data-llm-modal-shell="1"]');
+    bindTabClicks(shell);
   } else {
-    shell.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
-      const isAct = btn.dataset.llmModalTab === activeTab;
-      btn.classList.toggle("active", isAct);
-      btn.setAttribute("aria-selected", isAct ? "true" : "false");
-    });
+    const wantShared = canShowSharedUsageTab();
+    const hasShared = Boolean(shell.querySelector('[data-llm-modal-tab="shared_usage"]'));
+    if (wantShared !== hasShared) {
+      const oldTabs = shell.querySelector(".tabs");
+      if (oldTabs) {
+        oldTabs.outerHTML = renderAccountLLMModalTabsHTML(activeTab);
+        bindTabClicks(shell);
+      }
+    } else {
+      shell.querySelectorAll("[data-llm-modal-tab]").forEach((btn) => {
+        const isAct = btn.dataset.llmModalTab === activeTab;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-selected", isAct ? "true" : "false");
+        if (btn.dataset.llmModalTab === "shared_usage") {
+          const alertPill = accountLLMBudgetAlertCount > 0
+            ? ` <span class="badge llm-budget-alert-pill">${accountLLMBudgetAlertCount}</span>`
+            : "";
+          btn.innerHTML = `Shared Usage${alertPill}`;
+        }
+      });
+    }
   }
   return shell.querySelector('[data-llm-modal-panel="1"]');
 }
 
-function ensureAccountLLMUsagePanel(panel, modal, range) {
+function ensureAccountLLMUsagePanel(panel, modal, range, tabKind = "usage") {
   let usageShell = panel.querySelector('[data-llm-usage-shell="1"]');
-  if (!usageShell) {
-    panel.innerHTML = `<div data-llm-usage-shell="1">${renderAccountLLMUsageToolbarHTML(range, "")}<div id="account-llm-usage-content"></div></div>`;
+  const kind = tabKind === "shared_usage" ? "shared_usage" : "usage";
+  if (!usageShell || usageShell.dataset.llmUsageKind !== kind) {
+    panel.innerHTML = `<div data-llm-usage-shell="1" data-llm-usage-kind="${escAttr(kind)}">${renderAccountLLMUsageToolbarHTML(range, "")}<div id="account-llm-usage-content"></div></div>`;
     usageShell = panel.querySelector('[data-llm-usage-shell="1"]');
     const rangeSel = usageShell.querySelector("#account-llm-usage-range");
     if (rangeSel) {
       rangeSel.addEventListener("change", () => {
         accountLLMUsageRange = normalizeUsageRange(rangeSel.value);
-        void reloadAccountLLMUsageTab(modal);
+        if (kind === "shared_usage") {
+          void reloadAccountLLMSharedUsageTab(modal);
+        } else {
+          void reloadAccountLLMUsageTab(modal);
+        }
       });
     }
   } else {
@@ -28404,6 +28463,46 @@ function ensureAccountLLMUsagePanel(panel, modal, range) {
     contentEl: usageShell.querySelector("#account-llm-usage-content"),
     windowEl: usageShell.querySelector("#account-llm-usage-window"),
   };
+}
+
+async function reloadAccountLLMSharedUsageTab(expectedModal = null) {
+  const modal = expectedModal || resolveModalElement($("#modal-root"));
+  if (!modal || !isActiveModalElement(modal)) return;
+  const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
+  if (accountLLMUsageGuard.getTab() !== "shared_usage") {
+    accountLLMUsageGuard.setTab("shared_usage");
+  }
+  const reqSeq = accountLLMUsageGuard.nextRequest();
+  const range = normalizeUsageRange(accountLLMUsageRange);
+  accountLLMUsageRange = range;
+  const panel = ensureAccountLLMModalShell(mb, modal, "shared_usage");
+  const { contentEl, windowEl } = ensureAccountLLMUsagePanel(panel, modal, range, "shared_usage");
+  if (windowEl) windowEl.textContent = "";
+  if (contentEl) {
+    contentEl.innerHTML = `<div class="muted small"><span class="spinner"></span> Loading shared model usage…</div>`;
+  }
+  setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
+  try {
+    const data = await api(`/api/account/llm/shared-usage?range=${encodeURIComponent(range)}`);
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "shared_usage")) return;
+    if (windowEl) windowEl.textContent = formatUsageWindowLabel(data);
+    if (contentEl) contentEl.innerHTML = renderAccountLLMSharedUsageContentHTML(data);
+    setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
+  } catch (e) {
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "shared_usage")) return;
+    if (windowEl) windowEl.textContent = "";
+    if (contentEl) {
+      contentEl.innerHTML = renderAccountLLMUsageErrorHTML(e);
+      const retryBtn = contentEl.querySelector("#account-llm-usage-retry");
+      if (retryBtn) {
+        retryBtn.addEventListener("click", () => {
+          void reloadAccountLLMSharedUsageTab(modal);
+        });
+      }
+    }
+    setModalFooter(mb, `<button type="button" class="btn ghost" data-action="close-modal">Close</button>`);
+  }
 }
 
 async function reloadAccountLLMUsageTab(expectedModal = null) {
@@ -28464,7 +28563,11 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
   try {
     const data = await api("/api/account/llm");
     accountLLMCache = data;
+    const prevAlertCount = accountLLMBudgetAlertCount;
+    accountLLMBudgetAlertCount = Number(data && data.budget_alert_count) || 0;
+    if (prevAlertCount !== accountLLMBudgetAlertCount) renderHeader();
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal || !accountLLMUsageGuard.isCurrent(reqSeq, "models")) return;
+    ensureAccountLLMModalShell(mb, modal, "models");
 
     const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
     const models = Array.isArray(data.models) ? data.models : [];
@@ -28613,10 +28716,11 @@ async function reloadAccountLLMModalBody(expectedModal = null) {
                 m.context_window > 0 ? `<span class="badge mono">${esc(formatContextWindow(m.context_window))}</span>` : "",
               ].filter(Boolean).join(" ");
               const sharedLabel = m.shared_by ? `Shared by ${m.shared_by}` : "Shared";
+              const quotaBadge = renderBudgetQuotaBadgeHTML(m.period_used_tokens, m.token_limit, m.budget_period, m.period_reset_at);
               return `<div class="llm-model-row" data-llm-granted-row="${escAttr(m.id)}">
                 <div class="llm-model-top">
                   <div class="grow">
-                    <div class="title">${esc(m.display_name || m.model_id)} ${isDef ? `<span class="badge cred-current">Default</span>` : ""} ${isVisDef ? `<span class="badge">Vision Default</span>` : ""} <span class="badge">${esc(sharedLabel)}</span></div>
+                    <div class="title">${esc(m.display_name || m.model_id)} ${isDef ? `<span class="badge cred-current">Default</span>` : ""} ${isVisDef ? `<span class="badge">Vision Default</span>` : ""} <span class="badge">${esc(sharedLabel)}</span> ${quotaBadge}</div>
                     <div class="sub mono">${esc(m.model_id)} ${caps}</div>
                   </div>
                   <div class="llm-row-actions">
@@ -29176,10 +29280,21 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
           .map((g) => {
             const botsLabel = `${g.bot_count || 0} bot${(g.bot_count || 0) === 1 ? "" : "s"}`;
             const disBadge = g.grantee_disabled ? ` <span class="badge role-disabled">Disabled</span>` : "";
+            const quotaBadge = renderBudgetQuotaBadgeHTML(g.period_used_tokens, g.token_limit, g.budget_period, g.period_reset_at);
+            const curLim = Number(g.token_limit) > 0 ? String(g.token_limit) : "";
+            const curPer = g.budget_period || "day";
             return `<div class="llm-share-grant-row" data-grant-user-id="${escAttr(g.grantee_user_id)}">
               <div class="grow">
-                <div class="title"><strong>${esc(g.grantee_display_name || g.grantee_username)}</strong> <span class="muted small">@${esc(g.grantee_username)}</span>${disBadge}</div>
+                <div class="title"><strong>${esc(g.grantee_display_name || g.grantee_username)}</strong> <span class="muted small">@${esc(g.grantee_username)}</span>${disBadge} ${quotaBadge}</div>
                 <div class="sub small muted">${esc(botsLabel)} · Shared ${esc(fmtDate(g.created_at))}</div>
+                <div class="llm-share-budget-row">
+                  <input type="number" min="0" step="1000" class="llm-budget-limit-input" data-budget-limit-for="${escAttr(g.grantee_user_id)}" value="${escAttr(curLim)}" placeholder="Unlimited tokens" aria-label="Token limit for ${escAttr(g.grantee_username)}">
+                  <select class="llm-budget-period-select" data-budget-period-for="${escAttr(g.grantee_user_id)}" aria-label="Budget period for ${escAttr(g.grantee_username)}">
+                    <option value="day" ${curPer === "day" ? "selected" : ""}>per day (UTC)</option>
+                    <option value="month" ${curPer === "month" ? "selected" : ""}>per month (UTC)</option>
+                  </select>
+                  <button type="button" class="btn small" data-llm-save-budget="${escAttr(g.grantee_user_id)}">Save Budget</button>
+                </div>
               </div>
               <button type="button" class="btn small danger" data-llm-revoke-user="${escAttr(g.grantee_user_id)}">Revoke</button>
             </div>`;
@@ -29190,13 +29305,22 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
     mb.innerHTML = `
       <div class="llm-share-modal-body" data-llm-share-model-id="${escAttr(modelRowId)}">
         <div class="small muted" style="margin-bottom:12px">
-          Shared users can run bots on this model without seeing your endpoint URL, custom headers, or API key. Revoking access takes effect immediately.
+          Shared users can run bots on this model without seeing your endpoint URL, custom headers, or API key. Optional UTC day/month token budgets pause a grantee's bots when exhausted and resume them automatically on reset or when raised. Leave blank or set 0 for unlimited.
         </div>
         <div class="llm-share-controls">
           <div class="llm-share-add-row">
             ${userSelectHtml}
             ${availableUsers.length ? `<button type="button" class="btn small" id="llm-share-all-btn">Share with All Current Users</button>` : ""}
           </div>
+          ${availableUsers.length ? `
+          <div class="llm-share-budget-row">
+            <label for="llm-share-new-budget-limit" class="small muted">Initial budget</label>
+            <input type="number" min="0" step="1000" id="llm-share-new-budget-limit" class="llm-budget-limit-input" placeholder="Unlimited">
+            <select id="llm-share-new-budget-period" class="llm-budget-period-select">
+              <option value="day">per day (UTC)</option>
+              <option value="month">per month (UTC)</option>
+            </select>
+          </div>` : ""}
           <label class="toggle">
             <input type="checkbox" id="llm-share-set-default" checked>
             <span class="track"></span>
@@ -29210,15 +29334,28 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
     const setDefCb = mb.querySelector("#llm-share-set-default");
     const addBtn = mb.querySelector("#llm-share-add-btn");
     const userSel = mb.querySelector("#llm-share-user-select");
+    const newBudgetLimEl = mb.querySelector("#llm-share-new-budget-limit");
+    const newBudgetPerEl = mb.querySelector("#llm-share-new-budget-period");
+    const readNewBudget = () => {
+      const raw = newBudgetLimEl ? String(newBudgetLimEl.value || "").trim() : "";
+      if (!raw) return {};
+      const lim = Number(raw);
+      if (!Number.isFinite(lim) || lim < 0 || !Number.isInteger(lim)) {
+        throw new Error("Token limit must be a non-negative whole number");
+      }
+      if (lim === 0) return { token_limit: 0, budget_period: "" };
+      return { token_limit: lim, budget_period: (newBudgetPerEl && newBudgetPerEl.value) || "day" };
+    };
     if (addBtn && userSel) {
       addBtn.addEventListener("click", async () => {
         const uid = userSel.value;
         if (!uid) return;
         addBtn.disabled = true;
         try {
+          const budgetFields = readNewBudget();
           await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`, {
             method: "POST",
-            body: { user_id: uid, set_default_if_unset: Boolean(setDefCb && setDefCb.checked) },
+            body: { user_id: uid, set_default_if_unset: Boolean(setDefCb && setDefCb.checked), ...budgetFields },
           });
           toast("Model shared", "ok");
           await refreshAccountLLMCache();
@@ -29234,9 +29371,10 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
       allBtn.addEventListener("click", async () => {
         allBtn.disabled = true;
         try {
+          const budgetFields = readNewBudget();
           const res = await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`, {
             method: "POST",
-            body: { all_current_users: true, set_default_if_unset: Boolean(setDefCb && setDefCb.checked) },
+            body: { all_current_users: true, set_default_if_unset: Boolean(setDefCb && setDefCb.checked), ...budgetFields },
           });
           toast(formatShareAllToast(res), "ok");
           await refreshAccountLLMCache();
@@ -29247,6 +29385,35 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
         }
       });
     }
+    mb.querySelectorAll("[data-llm-save-budget]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = btn.dataset.llmSaveBudget || "";
+        if (!uid) return;
+        const row = btn.closest(".llm-share-grant-row");
+        const limInput = row ? row.querySelector(`[data-budget-limit-for="${CSS.escape(uid)}"]`) : null;
+        const perSel = row ? row.querySelector(`[data-budget-period-for="${CSS.escape(uid)}"]`) : null;
+        const raw = limInput ? String(limInput.value || "").trim() : "";
+        const lim = raw === "" ? 0 : Number(raw);
+        if (!Number.isFinite(lim) || lim < 0 || !Number.isInteger(lim)) {
+          toast("Token limit must be a non-negative whole number (or blank for unlimited)", "error");
+          return;
+        }
+        const period = lim > 0 ? ((perSel && perSel.value) || "day") : "";
+        btn.disabled = true;
+        try {
+          await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants/${encodeURIComponent(uid)}`, {
+            method: "PUT",
+            body: { token_limit: lim, budget_period: period },
+          });
+          toast(lim > 0 ? "Grant budget updated" : "Grant budget removed (unlimited)", "ok");
+          await refreshAccountLLMCache();
+          await reloadLLMModelSharingModalBody(modelRowId, modal);
+        } catch (e) {
+          toast(e.message || String(e), "error");
+          btn.disabled = false;
+        }
+      });
+    });
     mb.querySelectorAll("[data-llm-revoke-user]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const uid = btn.dataset.llmRevokeUser || "";
@@ -40310,7 +40477,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset", "account_llm_updated"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_history_reset", "account_llm_updated", "llm_budget_notice"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -40337,6 +40504,9 @@ function handleSSEEvent(data) {
       break;
     case "bot_state":
       handleBotState(ev);
+      break;
+    case "bot_budget_pause":
+      handleBotBudgetPauseEvent(ev);
       break;
     case "bot_created":
       handleBotCreated(ev);
@@ -40389,7 +40559,56 @@ function handleSSEEvent(data) {
     case "account_llm_updated":
       void handleAccountLLMChangedRemote();
       break;
+    case "llm_budget_notice":
+      handleLLMBudgetNoticeEvent(ev);
+      break;
   }
+}
+
+function handleBotBudgetPauseEvent(ev) {
+  const botId = ev && ev.bot_id;
+  if (!botId) return;
+  const p = (ev && ev.payload) || {};
+  const thread = getThread(botId);
+  if (p.paused) {
+    let label = "shared model";
+    if (p.llm_model_id && accountLLMCache) {
+      const own = Array.isArray(accountLLMCache.models) ? accountLLMCache.models.find((m) => m.id === p.llm_model_id) : null;
+      const gr = Array.isArray(accountLLMCache.granted_models) ? accountLLMCache.granted_models.find((m) => m.id === p.llm_model_id) : null;
+      const hit = own || gr;
+      if (hit) label = hit.display_name || hit.model_id || label;
+    }
+    thread.budgetPause = {
+      bot_id: botId,
+      pod_id: p.pod_id || ev.pod_id || "",
+      llm_model_id: p.llm_model_id || "",
+      model_label: label,
+      budget_period: p.budget_period || "",
+      token_limit: p.token_limit || 0,
+      tokens_used: p.tokens_used || 0,
+      reset_at: p.reset_at || "",
+      paused_at: p.paused_at || "",
+    };
+  } else {
+    thread.budgetPause = null;
+  }
+  const bot = findBot(botId);
+  const pod = bot ? findPodForBot(botId) : null;
+  if (bot) updateThreadBanner(bot, pod);
+}
+
+function handleLLMBudgetNoticeEvent(ev) {
+  const payload = (ev && ev.payload) || {};
+  const { message, level } = formatBudgetNoticeToast(payload);
+  toast(message, level);
+  accountLLMBudgetAlertCount = Math.max(1, accountLLMBudgetAlertCount + 1);
+  renderHeader();
+  void refreshAccountLLMCache().then((data) => {
+    if (data && typeof data.budget_alert_count === "number") {
+      accountLLMBudgetAlertCount = data.budget_alert_count;
+      renderHeader();
+    }
+  });
 }
 
 function handleSSEConnected(ev) {

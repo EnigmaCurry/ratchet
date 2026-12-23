@@ -1,16 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  budgetUsageStatus,
   createUsageRequestGuard,
   formatAccountLLMUsageError,
+  formatBudgetNoticeToast,
+  formatBudgetProgressLabel,
+  formatBudgetResetTime,
   formatTokenCount,
   formatCachedTokens,
   formatDurationMS,
   formatUsagePurpose,
   formatUsageWindowLabel,
   normalizeUsageRange,
+  renderAccountLLMSharedUsageHTML,
   renderAccountLLMUsageErrorHTML,
   renderAccountLLMUsageHTML,
+  renderBudgetPauseCardHTML,
 } from "./llm-usage.js";
 
 test("formatters handle exact, estimated, unknown cached vs zero cached, and durations", () => {
@@ -218,4 +224,106 @@ test("formatAccountLLMUsageError and renderAccountLLMUsageErrorHTML handle 429, 
   const xssHtml = renderAccountLLMUsageErrorHTML(new Error("<img src=x onerror=1>"));
   assert.doesNotMatch(xssHtml, /<img/);
   assert.match(xssHtml, /&lt;img/);
+});
+
+test("budget status, pause card, notice toast, and owner shared-usage view render cleanly without leaks", () => {
+  assert.equal(budgetUsageStatus(500, 0), "none");
+  assert.equal(budgetUsageStatus(799, 1000), "ok");
+  assert.equal(budgetUsageStatus(800, 1000), "warn");
+  assert.equal(budgetUsageStatus(1000, 1000), "limit");
+  assert.equal(formatBudgetProgressLabel(500, 1000, "day"), "500 / 1,000 per day (50%)");
+  assert.equal(formatBudgetProgressLabel(0, 0, ""), "Unlimited");
+  assert.equal(formatBudgetResetTime("2026-06-11T00:00:00Z"), "2026-06-11 00:00 UTC");
+
+  const card = renderBudgetPauseCardHTML({
+    model_label: "Shared <Qwen>",
+    budget_period: "day",
+    token_limit: 1000,
+    tokens_used: 1050,
+    reset_at: "2026-06-11T00:00:00Z",
+  });
+  assert.match(card, /Paused — model budget reached/);
+  assert.match(card, /Shared &lt;Qwen&gt;/);
+  assert.doesNotMatch(card, /<Qwen>/);
+  assert.match(card, /1,050 \/ 1,000 tokens this day/);
+  assert.match(card, /2026-06-11 00:00 UTC/);
+
+  const warnToast = formatBudgetNoticeToast({
+    grantee_username: "alice",
+    model_label: "Qwen",
+    budget_period: "day",
+    threshold: "warn80",
+    tokens_used: 850,
+    token_limit: 1000,
+  });
+  assert.equal(warnToast.level, "info");
+  assert.match(warnToast.message, /80%/);
+  assert.match(warnToast.message, /@alice/);
+
+  const limToast = formatBudgetNoticeToast({
+    grantee_username: "alice",
+    model_label: "Qwen",
+    budget_period: "month",
+    threshold: "limit",
+    tokens_used: 2000,
+    token_limit: 2000,
+    reset_at: "2026-07-01T00:00:00Z",
+  });
+  assert.equal(limToast.level, "error");
+  assert.match(limToast.message, /budget reached/);
+  assert.match(limToast.message, /2026-07-01 00:00 UTC/);
+
+  const guard = createUsageRequestGuard();
+  guard.setTab("shared_usage");
+  const req = guard.nextRequest();
+  assert.equal(guard.isCurrent(req, "shared_usage"), true);
+  assert.equal(guard.isCurrent(req, "usage"), false);
+
+  const sharedHTML = renderAccountLLMSharedUsageHTML({
+    range: "30d",
+    from: "2026-05-12",
+    to: "2026-06-10",
+    totals: { calls: 3, estimated_calls: 1, prompt_tokens: 1200, completion_tokens: 300, total_tokens: 1500, duration_ms: 2100 },
+    by_model: [
+      {
+        llm_model_id: "m1",
+        model_label: "Shared <Qwen>",
+        totals: { calls: 3, estimated_calls: 1, prompt_tokens: 1200, completion_tokens: 300, total_tokens: 1500, duration_ms: 2100 },
+        grantees: [
+          {
+            grantee_user_id: "u1",
+            grantee_username: "alice",
+            grantee_display_name: "Alice",
+            grant_active: true,
+            token_limit: 2000,
+            budget_period: "day",
+            period_used_tokens: 1700,
+            period_reset_at: "2026-06-11T00:00:00Z",
+            totals: { calls: 2, estimated_calls: 0, prompt_tokens: 900, completion_tokens: 200, total_tokens: 1100, duration_ms: 1500 },
+            by_purpose: [
+              { purpose: "turn", calls: 1, total_tokens: 800 },
+              { purpose: "compaction", calls: 1, total_tokens: 300 },
+            ],
+          },
+          {
+            grantee_user_id: "u2",
+            grantee_username: "bob",
+            grant_active: false,
+            totals: { calls: 1, estimated_calls: 1, prompt_tokens: 300, completion_tokens: 100, total_tokens: 400, duration_ms: 600 },
+            by_purpose: [{ purpose: "vision", calls: 1, estimated_calls: 1, total_tokens: 400 }],
+          },
+        ],
+      },
+    ],
+    by_purpose: [{ purpose: "turn", calls: 1, prompt_tokens: 600, completion_tokens: 200, total_tokens: 800, duration_ms: 1000 }],
+    by_day: [{ day: "2026-06-10", calls: 3, prompt_tokens: 1200, completion_tokens: 300, total_tokens: 1500, duration_ms: 2100 }],
+  });
+  assert.match(sharedHTML, /Shared &lt;Qwen&gt;/);
+  assert.match(sharedHTML, /Alice \(@alice\)/);
+  assert.match(sharedHTML, /1,700 \/ 2,000 per day \(85%\)/);
+  assert.match(sharedHTML, /llm-budget-warn/);
+  assert.match(sharedHTML, /Bot turn:/);
+  assert.match(sharedHTML, /Compaction:/);
+  assert.match(sharedHTML, /Revoked/);
+  assert.match(sharedHTML, /~400/);
 });

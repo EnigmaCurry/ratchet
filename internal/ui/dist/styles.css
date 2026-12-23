@@ -8301,3 +8301,78 @@ button.pod-boot-approval-pill {
     grid-column: 1 / -1;
   }
 }
+
+/* Grant token budgets, durable pause card, and owner shared-usage view */
+.budget-pause-banner {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+}
+.budget-pause-icon {
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.status-dot.paused_budget,
+.task-status-dot.paused_budget {
+  background: var(--warn, #f59e0b);
+}
+.llm-budget-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.llm-budget-ok {
+  border-color: rgba(34, 197, 94, 0.4);
+  color: var(--ok, #4ade80);
+}
+.llm-budget-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--warn, #fbbf24);
+}
+.llm-budget-limit {
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--danger, #f87171);
+}
+.llm-budget-alert-pill {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.6);
+  color: var(--danger, #f87171);
+  font-size: 10.5px;
+  padding: 0 5px;
+}
+.llm-share-budget-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+.llm-budget-limit-input {
+  width: 140px;
+}
+.llm-budget-period-select {
+  width: auto;
+}
+.llm-shared-model-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 12px;
+  background: var(--bg-1, rgba(255, 255, 255, 0.02));
+}
+.llm-shared-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.llm-purpose-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.llm-purpose-chip {
+  font-size: 11px;
+}
