@@ -27,10 +27,19 @@ const (
 // strict Safe Subset AST allow-list, a complete bash builtin table, opaque
 // execution-wrapper tables, wildcard intersection for dynamic arguments, and
 // ordered glob rule matching.
-type RuleEngine struct{}
+type RuleEngine struct {
+	loneWritersAsk bool // see loneWritersAsk
+}
+
+// loneWritersAsk decides about a command that can write files (writesFiles)
+// when no program with an option table runs in the same call; next to one it
+// asks anyway. false: it is judged by the rules like any other command. true: it
+// asks, and only an allow rule for exactly that command, without a wildcard,
+// lets it run.
+const loneWritersAsk = false
 
 // NewRuleEngine returns the default control-plane bash approval Judge.
-func NewRuleEngine() *RuleEngine { return &RuleEngine{} }
+func NewRuleEngine() *RuleEngine { return &RuleEngine{loneWritersAsk: loneWritersAsk} }
 
 // Evaluate applies req.Policy to req.Command.
 func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, error) {
@@ -111,7 +120,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			if cmd.HasDynamicArgs {
 				anyDynamicCmd = true
 			}
-			ev := evaluateSimpleCommand(cmd, req.Policy.Rules, req.HumanStarted)
+			ev := evaluateSimpleCommand(cmd, req.Policy.Rules, req.HumanStarted, r.loneWritersAsk && cmd.writes)
 			evals = append(evals, ev)
 			if ev.Action == ActionAsk {
 				triggerCmds = append(triggerCmds, cmd)
@@ -202,7 +211,19 @@ func capitalizeSentence(s string) string {
 	return out
 }
 
-func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, humanStarted bool) CommandEvaluation {
+// evaluateSimpleCommand applies the rules to one command. With exactOnly it runs
+// only by an allow rule without wildcards.
+func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, humanStarted, exactOnly bool) CommandEvaluation {
+	writer := cmd.Program
+	if cmd.real != nil {
+		writer = cmd.real.Program
+	}
+	writerAsks := CommandEvaluation{
+		Command:          cmd,
+		Action:           ActionAsk,
+		MatchedRuleIndex: -1,
+		Reason:           writer + " can write files, so it runs unasked only by an allow rule for exactly this command, without a wildcard.",
+	}
 	// Dynamic-word wildcard semantics:
 	//  - An ALLOW rule NEVER matches a command containing a dynamic word.
 	//  - An ASK rule matches if ANY expansion of its wildcards could match the rule.
@@ -220,6 +241,9 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 					Reason:             dynamicMatchReason(cmd, rules, idx),
 				}
 			}
+		}
+		if exactOnly {
+			return writerAsks
 		}
 		if humanStarted {
 			return CommandEvaluation{
@@ -242,7 +266,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	// rules additionally match GNU long-option prefix abbreviations (Ruling C).
 	for idx, rule := range rules {
 		if rule.Action == model.BashApprovalActionAllow {
-			if !IsLegacyAlwaysAllowRule(rule) && allowRuleMatches(cmd, rule.Pattern) {
+			if !IsLegacyAlwaysAllowRule(rule) && allowRuleMatches(cmd, rule.Pattern) && !(exactOnly && hasRuleWildcard(rule.Pattern)) {
 				return CommandEvaluation{
 					Command:            cmd,
 					Action:             ActionAllow,
@@ -262,6 +286,9 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 				Reason:             fmt.Sprintf("Matched rule #%d (ask %q).", idx+1, rule.Pattern),
 			}
 		}
+	}
+	if exactOnly {
+		return writerAsks
 	}
 	if humanStarted {
 		return CommandEvaluation{

@@ -245,3 +245,53 @@ func engineAsks(t *testing.T, e *RuleEngine, cmd string, human bool, rules ...mo
 	}
 	return d
 }
+
+// TestLoneWriterSwitch has both settings of loneWritersAsk.
+func TestLoneWriterSwitch(t *testing.T) {
+	allow := func(p string) model.BashApprovalRule { return model.BashApprovalRule{Action: "allow", Pattern: p} }
+	ask := func(p string) model.BashApprovalRule { return model.BashApprovalRule{Action: "ask", Pattern: p} }
+	const human, timer = true, false
+	for _, c := range []struct {
+		cmd      string
+		human    bool
+		rules    []model.BashApprovalRule
+		off, on  Action
+		canAllow bool // with the switch on
+	}{
+		{"cp a b", human, nil, ActionAllow, ActionAsk, true},
+		{"cp a b", timer, nil, ActionAsk, ActionAsk, true},
+		{"cp a b", human, []model.BashApprovalRule{allow("cp *")}, ActionAllow, ActionAsk, true},
+		{"cp a b", timer, []model.BashApprovalRule{allow("cp *")}, ActionAllow, ActionAsk, true},
+		{"cp a b", timer, []model.BashApprovalRule{allow("cp a ?")}, ActionAllow, ActionAsk, true},
+		{"cp a b", timer, []model.BashApprovalRule{allow("cp a [b]")}, ActionAllow, ActionAsk, true},
+		{"cp a b", human, []model.BashApprovalRule{allow("cp a b")}, ActionAllow, ActionAllow, false},
+		{"cp a b", timer, []model.BashApprovalRule{allow("cp *"), allow("cp a b")}, ActionAllow, ActionAllow, false},
+		{"cp 'a*' b", timer, []model.BashApprovalRule{allow("cp 'a*' b")}, ActionAllow, ActionAllow, false},
+		{"cp a b", human, []model.BashApprovalRule{ask("cp *"), allow("cp a b")}, ActionAsk, ActionAsk, true},
+		{"cp \"$F\" b", human, []model.BashApprovalRule{allow("cp *")}, ActionAllow, ActionAsk, false},
+		{"uv run cp a b", human, []model.BashApprovalRule{allow("uv *")}, ActionAllow, ActionAsk, true},
+		{"uv run cp a b", human, []model.BashApprovalRule{allow("uv run cp a b")}, ActionAllow, ActionAllow, false},
+		{"kubectl cp p:/a b", human, nil, ActionAllow, ActionAsk, true},
+		{"make && cp a b", human, []model.BashApprovalRule{allow("cp a b")}, ActionAllow, ActionAllow, false},
+		{"make", human, nil, ActionAllow, ActionAllow, false},
+		{"git status", human, nil, ActionAllow, ActionAllow, false},
+		{"git status", timer, []model.BashApprovalRule{allow("git *")}, ActionAllow, ActionAllow, false},
+		{"echo x > b", human, nil, ActionAllow, ActionAllow, false},
+		{"cp a b; git status", human, []model.BashApprovalRule{allow("cp a b")}, ActionAsk, ActionAsk, false},
+	} {
+		if d := engineAsks(t, &RuleEngine{}, c.cmd, c.human, c.rules...); d.Action != c.off {
+			t.Errorf("off, human=%v %q: %s (%s)", c.human, c.cmd, d.Action, d.Reason)
+		}
+		if d := engineAsks(t, &RuleEngine{loneWritersAsk: true}, c.cmd, c.human, c.rules...); d.Action != c.on || d.CanAlwaysAllow != c.canAllow {
+			t.Errorf("on, human=%v %q: %s, can always allow: %v (%s)", c.human, c.cmd, d.Action, d.CanAlwaysAllow, d.Reason)
+		}
+	}
+	// What the card offers has to work.
+	d := engineAsks(t, &RuleEngine{loneWritersAsk: true}, "cp a b", human)
+	if d := engineAsks(t, &RuleEngine{loneWritersAsk: true}, "cp a b", human, allow(d.SuggestedAllowPattern)); d.Action != ActionAllow {
+		t.Errorf("the offered rule %q does not help", d.SuggestedAllowPattern)
+	}
+	if NewRuleEngine().loneWritersAsk != loneWritersAsk {
+		t.Error("the engine does not follow the constant")
+	}
+}

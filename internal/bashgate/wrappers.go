@@ -530,7 +530,7 @@ func (p *astExtractor) inspectAs(words, real []parsedWord, hasPipeOrStdin, hasDy
 	inner := p.commands[at]
 	p.commands = p.commands[:at]
 	p.emitCommand(words, hasDynamicHdoc)
-	p.commands[at].real = &inner
+	p.commands[at].real, p.commands[at].writes = &inner, inner.writes
 }
 
 func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInterpWithFile bool) {
@@ -551,6 +551,7 @@ func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInt
 func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
 	sc := buildSimpleCommand(words, hasDynamicHdoc, p.redirWords, p.paths().home)
 	sc.shape = p.shape
+	sc.writes = writesFiles(sc.Program, words)
 	p.commands = append(p.commands, sc)
 }
 

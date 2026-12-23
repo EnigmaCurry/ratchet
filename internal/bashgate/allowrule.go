@@ -357,6 +357,17 @@ func redirOpText(fd, op string) string {
 	return fd + op
 }
 
+// hasRuleWildcard reports whether an allow rule covers more than one command.
+func hasRuleWildcard(pattern string) bool {
+	rule, _ := parseAllowRule(pattern)
+	for _, a := range rule.atoms {
+		if a.kind != atomLiteral {
+			return true
+		}
+	}
+	return false
+}
+
 // allowRuleMatches reports whether the rule covers the whole command.
 func allowRuleMatches(cmd SimpleCommand, pattern string) bool {
 	if cmd.HasDynamicArgs || cmd.shape.open || len(cmd.Argv) == 0 {
