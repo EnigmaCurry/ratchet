@@ -2,7 +2,9 @@ package actor
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,6 +56,23 @@ func (e *testEnv) blockingTurn() chan struct{} {
 	return e.llm.started
 }
 
+// pauseFirstClaim stops the first loop that claims an event right after the
+// claim, before its turn registers: claimed is closed then, and the loop goes on
+// once the test closes proceed.
+func (e *testEnv) pauseFirstClaim() (claimed, proceed chan struct{}) {
+	claimed, proceed = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	e.store.mu.Lock()
+	defer e.store.mu.Unlock()
+	e.store.onClaim = func() {
+		once.Do(func() {
+			close(claimed)
+			<-proceed
+		})
+	}
+	return claimed, proceed
+}
+
 // A turn whose event is claimed but which has registered no cancel function yet
 // is invisible to StopBot. It must not start once the bot is being ended.
 func TestEndBotStopsTurnNotYetRegistered(t *testing.T) {
@@ -61,14 +80,7 @@ func TestEndBotStopsTurnNotYetRegistered(t *testing.T) {
 	pod := env.addPod("pod-1", "pod1")
 	bot := env.addBot("bot-1", pod.ID, "one")
 
-	claimed := make(chan struct{})
-	proceed := make(chan struct{})
-	env.store.mu.Lock()
-	env.store.onClaim = func() {
-		close(claimed)
-		<-proceed
-	}
-	env.store.mu.Unlock()
+	claimed, proceed := env.pauseFirstClaim()
 
 	env.monitorNotice(bot.ID)
 	<-claimed
@@ -95,14 +107,7 @@ func TestReleasedHoldOutlastsRunningLoop(t *testing.T) {
 	pod := env.addPod("pod-1", "pod1")
 	bot := env.addBot("bot-1", pod.ID, "one")
 
-	claimed := make(chan struct{})
-	proceed := make(chan struct{})
-	env.store.mu.Lock()
-	env.store.onClaim = func() {
-		close(claimed)
-		<-proceed
-	}
-	env.store.mu.Unlock()
+	claimed, proceed := env.pauseFirstClaim()
 
 	env.monitorNotice(bot.ID)
 	<-claimed
@@ -301,4 +306,153 @@ func TestCompleteTaskEndsMonitors(t *testing.T) {
 	if n := env.monitorCount(pod, task.ID); n != 0 {
 		t.Fatalf("%d monitors of the completed task left, want 0", n)
 	}
+}
+
+// The delete or archive failed and released the hold while the bot's loop was
+// still running: what was queued wakes the bot once that loop has ended.
+func TestReleaseBeforeLoopEndsStrandsNothing(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	started := env.blockingTurn()
+	claimed, proceed := env.pauseFirstClaim()
+
+	env.monitorNotice(bot.ID)
+	<-claimed
+	env.engine.EndBot(bot.ID)()
+	close(proceed)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the queued event was stranded after the loop ended")
+	}
+	env.engine.StopBot(bot.ID)
+}
+
+// resolveHookLLM runs onResolve when a request's model is looked up, right
+// before the request is sent.
+type resolveHookLLM struct {
+	*fakeLLM
+	onResolve func()
+}
+
+func (l *resolveHookLLM) ResolveBotModel(_ context.Context, _ model.Pod, bot model.Bot, _ string) (*model.LLMTarget, error) {
+	l.onResolve()
+	return &model.LLMTarget{ModelID: bot.Model, ContextWindow: 32768, SupportsTools: true}, nil
+}
+
+// A bot ended after its turn registered, while the request is being prepared:
+// nothing is sent to the model.
+func TestEndBotWhileRequestIsPrepared(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	resolving := &resolveHookLLM{fakeLLM: env.llm, onResolve: func() { env.engine.EndBot(bot.ID) }} // never released
+	env.engine.deps.LLM = resolving
+
+	env.monitorNotice(bot.ID)
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) }, "the loop to end")
+	if n := env.sandbox.endTurnCount(pod.ID); n != 1 {
+		t.Fatalf("%d turns ended, want 1", n)
+	}
+	if n := env.llm.requestCount(); n != 0 {
+		t.Fatalf("%d LLM calls, want 0", n)
+	}
+}
+
+// The compaction after a turn, which Stop leaves alone, ends with the bot.
+func TestEndBotCancelsCompaction(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	compacting := make(chan struct{}, 1)
+	env.compactor.onCompact = func(ctx context.Context) {
+		compacting <- struct{}{}
+		<-ctx.Done()
+	}
+	env.llm.onCall = func(int, model.ChatRequest) { // compact after the turn, not before it
+		env.compactor.mu.Lock()
+		env.compactor.shouldCompact = true
+		env.compactor.mu.Unlock()
+	}
+
+	env.monitorNotice(bot.ID)
+	select {
+	case <-compacting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no compaction")
+	}
+	defer env.engine.EndBot(bot.ID)()
+	waitFor(t, func() bool { return !env.loopRunning(bot.ID) }, "the compaction to end")
+}
+
+// A command the user approved does not run once the bot is being ended.
+func TestEndBotKeepsApprovedCommandFromRunning(t *testing.T) {
+	h := newSQLiteActorHarness(t, filepath.Join(t.TempDir(), "end.db"))
+	ctx := context.Background()
+	pod, err := h.st.CreatePod(ctx, model.Pod{ID: "p", OwnerUserID: "u1", Slug: "p",
+		BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{ID: "b", PodID: pod.ID, Name: "ops", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.llm.byModel["m"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCallJSON("c1", "bash", map[string]any{"command": "echo x"})}},
+	}
+	if _, err := h.engine.SendUserMessage(ctx, bot.ID, "ryan", "go"); err != nil {
+		t.Fatal(err)
+	}
+	loopEnded := func() bool {
+		h.engine.mu.Lock()
+		defer h.engine.mu.Unlock()
+		return !h.engine.running[bot.ID]
+	}
+	var pending []model.BashApproval
+	waitFor(t, func() bool {
+		pending, _ = h.st.ListPendingBashApprovalsByBot(ctx, bot.ID)
+		return len(pending) == 1 && loopEnded()
+	}, "the command to wait for approval")
+
+	turns := h.sandbox.endTurnCount(pod.ID)
+	h.sandbox.mu.Lock()
+	h.sandbox.onBeginTurn = func() { h.engine.EndBot(bot.ID) } // never released
+	h.sandbox.mu.Unlock()
+	if _, err := h.engine.ResolveBashApproval(ctx, bot.ID, pending[0].ID, "ryan", model.BashApprovalActionRequest{Decision: "approve"}, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.sandbox.endTurnCount(pod.ID) > turns && loopEnded() }, "the turn to end")
+	h.sandbox.mu.Lock()
+	defer h.sandbox.mu.Unlock()
+	if n := len(h.sandbox.bashCalls); n != 0 {
+		t.Fatalf("%d commands ran for a bot being ended, want 0", n)
+	}
+}
+
+// Neither recovery nor the inference of a task's title starts for a held bot.
+func TestHeldBotIsNotRecoveredOrTitled(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	bot := env.addBot("bot-1", pod.ID, "one")
+	task := env.addTask("task-1", bot.ID, "")
+	release := env.engine.EndBot(bot.ID)
+	for _, id := range []string{bot.ID, task.ID} {
+		if env.engine.tryClaimBot(id) {
+			t.Fatalf("recovery claimed %s, which is held", id)
+		}
+	}
+	env.engine.spawnTaskMetadataInference(pod, task, "do stuff")
+	// Claimed only for an inference that is started.
+	if !env.engine.claimTaskMetadataInference(task.ID) {
+		t.Fatal("an inference was started for a held task")
+	}
+	release()
+	if !env.engine.tryClaimBot(bot.ID) {
+		t.Fatal("a released bot cannot be claimed")
+	}
+	env.engine.mu.Lock()
+	env.engine.clearRunningLocked(bot.ID)
+	env.engine.mu.Unlock()
 }
