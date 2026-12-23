@@ -312,6 +312,71 @@ func TestWipeFailureStillReports(t *testing.T) {
 	}
 }
 
+// TestUnknownOwnerIsLeft (#175): when the engine cannot say whose a resource
+// is, it is kept and named as left, never taken for an unlabelled or unused
+// one: a labelled image, resources with a name this instance's database also
+// derives, and an unlabelled volume whose users cannot be listed.
+func TestUnknownOwnerIsLeft(t *testing.T) {
+	owned := key("owned", "p1")
+	for _, tc := range []struct{ env, left string }{
+		{"STUB_INSPECT_FAIL=image ratchet-pod-img-a-1:latest", "image ratchet-pod-img-a-1:latest"},
+		{"STUB_INSPECT_FAIL=container ratchet-pod-" + owned, "container ratchet-pod-" + owned},
+		{"STUB_INSPECT_FAIL=network ratchet-net-" + owned, "network ratchet-net-" + owned},
+		{"STUB_INSPECT_FAIL=volume ratchet-ws-" + owned, "volume ratchet-ws-" + owned},
+		{"STUB_USERS_FAIL=1", "volume ratchet-ws-" + owned},
+		{"STUB_LS_FAIL=container", "volume ratchet-ws-" + owned}, // with --force
+	} {
+		for _, script := range []string{"compose destroy", "compose reset", "podman destroy", "podman reset", "clean"} {
+			force := strings.HasPrefix(tc.env, "STUB_LS_FAIL")
+			if force && script == "clean" {
+				continue // refuses, and has no --force
+			}
+			t.Run(tc.env+" "+script, func(t *testing.T) {
+				data := instance(t, "inst-a", [][3]string{{"p1", "u", "owned"}})
+				other := ""
+				if strings.HasPrefix(tc.env, "STUB_INSPECT_FAIL") {
+					other = "inst-ab"
+				}
+				o := cleanRun{
+					resources: append(twoInstances("inst-a", "inst-ab"),
+						res{"container", "ratchet-pod-" + owned, other}, res{"network", "ratchet-net-" + owned, other}, res{"volume", "ratchet-ws-" + owned, other}),
+					env: []string{tc.env},
+				}
+				var removed []string
+				var out string
+				var err error
+				runtime, action, _ := strings.Cut(script, " ")
+				if force {
+					o.args = []string{"--force"}
+				}
+				switch runtime {
+				case "clean":
+					o.tools, o.dataDir, o.args = append(baseTools, "sqlite3"), data, []string{"--yes"}
+					removed, _, out, err = runCleanWith(t, o)
+				case "podman":
+					removed, _, out, err = deployRun(t, o, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+data+"\n", action)
+				default:
+					o.stubData = data
+					removed, _, out, err = deployRun(t, withDataVolume(o, "ratchet"), "RATCHET_PROJECT_NAME=ratchet\n", action)
+				}
+				kind, name, _ := strings.Cut(tc.left, " ")
+				if kind == "image" {
+					if runtime == "clean" {
+						runtime = "podman"
+					}
+					name = imageRef(runtime, name)
+				}
+				if err == nil || set(removed)[tc.left] || !strings.Contains(out, "  left "+kind+" "+name+": could not tell whose it is") {
+					t.Errorf("err %v, removed %v\n%s", err, removed, out)
+				}
+				if !set(removed)["volume ratchet-ws-a-1"] {
+					t.Errorf("the rest was not removed: %v\n%s", removed, out)
+				}
+			})
+		}
+	}
+}
+
 // TestDeployDestroyImageInUse: an image another container still uses is
 // refused by the engine (removal is unforced) and named.
 func TestDeployDestroyImageInUse(t *testing.T) {

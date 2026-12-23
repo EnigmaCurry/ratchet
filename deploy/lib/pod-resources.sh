@@ -183,13 +183,21 @@ pr_protect_db() {
 pr_exists() { "${ENGINE[@]}" "$1" inspect "$2" >/dev/null 2>&1; }
 
 # pr_label_of KIND NAME [KEY] — the value of label KEY (default the instance
-# label) on a resource, or "" if it has none.
+# label) on a resource, or "" if it has none; fails when it cannot be read.
 pr_label_of() {
     local key="${3:-$POD_INSTANCE_LABEL}" field=".Labels" v
     [[ "$1" == container ]] && field=".Config.Labels"
-    v="$("${ENGINE[@]}" "$1" inspect --format "{{index $field \"$key\"}}" "$2" 2>/dev/null || true)"
+    v="$("${ENGINE[@]}" "$1" inspect --format "{{index $field \"$key\"}}" "$2" 2>/dev/null)" || return 1
     [[ "$v" == "<no value>" ]] && v=""
     printf '%s' "$v"
+}
+
+# pr_unreadable KIND NAME — keep a resource whose labels cannot be read, and
+# report it as left: it must not pass for an unlabelled one, as it could be
+# another instance's, nor go unnamed, as it could be this one's.
+pr_unreadable() {
+    echo "  keeping $1 $2: cannot read its labels"
+    PR_LEFT+=("unsure $1 $2")
 }
 
 # pr_protected NAME LABEL — true, saying so, when NAME is unlabelled and a
@@ -252,22 +260,25 @@ pr_select() {
         [[ -n "$key" ]] || continue
         for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
             pr_exists container "$name" || continue
-            label="$(pr_label_of container "$name")"
-            if [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
+            if ! label="$(pr_label_of container "$name")"; then
+                pr_unreadable container "$name"
+            elif [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
                 PR_CTRS+=("$name")
             fi
         done
         name="ratchet-net-$key"
         if pr_exists network "$name"; then
-            label="$(pr_label_of network "$name")"
-            if [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
+            if ! label="$(pr_label_of network "$name")"; then
+                pr_unreadable network "$name"
+            elif [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
                 PR_NETS+=("$name")
             fi
         fi
         name="ratchet-ws-$key"
         if pr_exists volume "$name"; then
-            label="$(pr_label_of volume "$name")"
-            if [[ -n "$id" && "$label" == "$id" ]]; then
+            if ! label="$(pr_label_of volume "$name")"; then
+                pr_unreadable volume "$name"
+            elif [[ -n "$id" && "$label" == "$id" ]]; then
                 PR_VOLS+=("$name")
             elif [[ -z "$label" ]] && ! pr_protected "$name" "$label"; then
                 if [[ "$PR_SKIP_OWNERLESS_VOLS" == "true" && "$owned" != "O" ]]; then
@@ -355,7 +366,7 @@ pr_select_images() {
         repo="${ref%:*}"
         [[ "${repo##*/}" == ratchet-pod-img-?* && "$ref" != *"<none>" ]] || continue
         if ! label="$("${ENGINE[@]}" image inspect --format "{{index .Config.Labels \"${POD_INSTANCE_LABEL}\"}}" "$ref" 2>/dev/null)"; then
-            echo "  keeping image $ref: cannot read its labels"
+            pr_unreadable image "$ref"
         elif [[ -z "$label" || "$label" == "<no value>" ]]; then
             unlabelled+=("$ref")
         elif [[ -n "$id" && "$label" == "$id" ]]; then
@@ -398,6 +409,9 @@ pr_report_left() {
     for l in "${PR_LEFT[@]}"; do
         case "$l" in
             "container "*) echo "  could not remove $l; by hand: ${ENGINE[*]} rm -f ${l#* }" ;;
+            "unsure "*)
+                l="${l#* }"
+                echo "  left $l: could not tell whose it is; if it is this instance's: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
             "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
             "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
             *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
@@ -411,18 +425,24 @@ pr_dedup() { awk 'NF && !seen[$0]++'; }
 
 # pr_settle_legacy_vols — move each unlabelled volume matched by name only
 # into PR_VOLS unless a container outside PR_CTRS still uses it (it then
-# belongs to someone else). Call once PR_CTRS is complete.
+# belongs to someone else), or the engine cannot say. Call once PR_CTRS is
+# complete.
 pr_settle_legacy_vols() {
-    local v user foreign
+    local v user users foreign
     for v in "${PR_LEGACY_VOLS[@]}"; do
         foreign=""
+        if ! users="$("${ENGINE[@]}" ps -a --filter "volume=$v" --format '{{.Names}}')"; then
+            echo "  keeping unlabelled volume $v: cannot tell whether another instance's container uses it"
+            PR_LEFT+=("unsure volume $v")
+            continue
+        fi
         while IFS= read -r user; do
             [[ -n "$user" ]] || continue
             if ! printf '%s\n' "${PR_CTRS[@]}" | awk -v u="$user" '$0 == u { f = 1 } END { exit !f }'; then
                 foreign="$user"
                 break
             fi
-        done < <("${ENGINE[@]}" ps -a --filter "volume=$v" --format '{{.Names}}')
+        done <<< "$users"
         if [[ -n "$foreign" ]]; then
             echo "  keeping unlabelled volume $v: still used by container $foreign, which is not this instance's"
         else

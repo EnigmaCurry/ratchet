@@ -500,7 +500,7 @@ Both print the instance id. If the container engine cannot list some of the
 instance's resources, they stop before removing anything, since the id those
 are found by would be lost (`--force` goes ahead, printing the commands to find
 them). If a resource cannot be removed, say an image another container uses,
-they finish the rest, then name what is left, with the command to remove it, and
+or the engine cannot say whose it is, or the data cannot be deleted, they finish the rest, then name what is left, with the command to remove it, and
 exit with an error.
 
 `just uninstall` on Podman and `just podman-uninstall` remove the installed

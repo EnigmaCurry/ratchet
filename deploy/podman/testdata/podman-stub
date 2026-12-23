@@ -14,6 +14,8 @@
 # $STUB_RUN_FAIL is set; volume ls fails when $STUB_VOLUME_LS_FAIL is), and
 # other compose commands are logged to
 # $STUB_STATE/compose.
+# $STUB_INSPECT_FAIL is a "KIND NAME" whose labels cannot be read;
+# $STUB_USERS_FAIL fails ps --filter volume=.
 # $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
 # `compose ... down -v` deletes it, and removing an image without it fails.
@@ -42,6 +44,7 @@ list() { # kind args...: names matching every --filter
     [[ "${STUB_LS_FAIL:-}" != "$kind" ]] || { echo "podman-stub: $kind ls failed" >&2; exit 1; }
     [[ -z "${STUB_VOLUME_LS_FAIL:-}" || "$kind" != volume ]] || { echo "podman-stub: volume ls failed" >&2; exit 1; }
     mapfile -t fl < <(filters "$@")
+    [[ -z "${STUB_USERS_FAIL:-}" || "${fl[*]}" != volume=* ]] || { echo "podman-stub: ps --filter volume= failed" >&2; exit 1; }
     [[ ${#fl[@]} -gt 0 ]] || { echo "podman-stub: unfiltered ls" >&2; exit 99; }
     for f in "$S/$kind"/*; do
         [[ -e "$f" ]] || continue
@@ -74,6 +77,7 @@ inspect() { # kind args...: exit 1 if absent; print the label the --format asks 
         [[ "$a" == "--format" ]] && next=1
     done
     [[ -n "$fmt" ]] || return 0
+    [[ "${STUB_INSPECT_FAIL:-}" != "$kind $n" ]] || return 1
     key="$(sed -n 's/.*index [^"]*"\([^"]*\)".*/\1/p' <<<"$fmt")"
     if [[ "$key" == ratchet.instance ]]; then
         cat "$S/$kind/$n"

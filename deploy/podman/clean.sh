@@ -186,8 +186,9 @@ if [[ ${#prod_reals[@]} -gt 0 || -e "$QUADLET_UNIT" || -e "$QUADLET_DIR/ratchet-
 fi
 for name in ratchet ratchet-phonon; do
     pr_exists container "$name" || continue
-    unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)"
-    if [[ -n "$unit" ]]; then
+    if ! unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)"; then
+        pr_unreadable container "$name"
+    elif [[ -n "$unit" ]]; then
         echo "  keeping container $name: it is the production stack's (Quadlet unit $unit)"
     else
         PR_CTRS+=("$name")
