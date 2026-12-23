@@ -303,7 +303,10 @@ func TestMonitorStreamSuppressesOnStopAndAbort(t *testing.T) {
 
 // TestMonitorBatcherSilentOnceStopped: a monitor stopped or aborted while its
 // batcher is about to emit sends nothing more, though its context may not have
-// been seen yet. A late notice would wake a bot the user has just stopped.
+// been seen yet. A late notice would wake a bot that has just called
+// monitor_stop, is being deleted or had its history reset, or whose Pod is being
+// reset, recreated, removed or locked. (Stopping or archiving a bot leaves its
+// monitors running.)
 func TestMonitorBatcherSilentOnceStopped(t *testing.T) {
 	marks := map[string]func(*podMonitor){
 		"stop":  func(mon *podMonitor) { mon.stopped.Store(true) },
@@ -362,10 +365,11 @@ func TestMonitorBatcherSilentOnceStopped(t *testing.T) {
 // reading the package variables there would be a data race.
 func TestMonitorKeepsItsSettings(t *testing.T) {
 	shortMonitorBatch(t, 10*time.Millisecond)
-	shortMonitorEventsPerMin(t, 1)
+	shortMonitorEventsPerMin(t, 2)
 	m, f, pod, rec := bootMonitorPod(t, "monknobs")
 
 	changed := make(chan struct{})
+	second := make(chan struct{})
 	finish := make(chan struct{})
 	f.mu.Lock()
 	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
@@ -373,7 +377,9 @@ func TestMonitorKeepsItsSettings(t *testing.T) {
 			return false
 		}
 		<-changed
-		_, _ = stdout.Write([]byte("line\n"))
+		_, _ = stdout.Write([]byte("one\n"))
+		<-second
+		_, _ = stdout.Write([]byte("two\n"))
 		<-finish
 		return true
 	}
@@ -389,9 +395,14 @@ func TestMonitorKeepsItsSettings(t *testing.T) {
 	maxMonitorEventsPerMin = 0
 	close(changed)
 
-	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 1 }, "batch notice")
-	if got := rec.snapshot()[0]; got.RateStopped || got.Output != "line\n" {
-		t.Fatalf("notice = %+v, want a plain batch", got)
+	// The first batch creates the timer, the second one reuses it.
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 1 }, "first batch notice")
+	close(second)
+	waitForCond(t, 3*time.Second, func() bool { return len(rec.snapshot()) >= 2 }, "second batch notice")
+	for i, want := range []string{"one\n", "two\n"} {
+		if got := rec.snapshot()[i]; got.RateStopped || got.Output != want {
+			t.Fatalf("notice %d = %+v, want the plain batch %q", i, got, want)
+		}
 	}
 }
 
