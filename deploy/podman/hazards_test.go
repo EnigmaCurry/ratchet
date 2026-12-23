@@ -285,3 +285,34 @@ func TestDestroyKeepsCachesOfUninstalledStack(t *testing.T) {
 		})
 	}
 }
+
+// TestComposeNotesOtherOrigin (#178): Compose finds a stack by its project
+// name alone, so before confirming, destroy and reset say when the one they
+// found was deployed from another directory or serves another host than .env.
+func TestComposeNotesOtherOrigin(t *testing.T) {
+	const dirNote, hostNote = "was deployed from /srv/real/deploy, not", "serves real.example.com, but"
+	for _, action := range []string{"destroy", "reset"} {
+		for _, other := range []bool{true, false} {
+			dir, host := "/srv/real/deploy", "real.example.com"
+			if !other {
+				dir, host = "", "trial.example.com"
+			}
+			o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{
+				resources: []res{{"container", "ratchet-ratchet-1", ""}, {"container", "ratchet-ratchet-edge-1", ""}},
+				labels:    map[string]string{},
+			})
+			svc := "com.docker.compose.project=ratchet\ncom.docker.compose.service="
+			o.labels["ratchet-ratchet-1"] = svc + "ratchet\ncom.docker.compose.project.working_dir=" + dir + "\n"
+			o.labels["ratchet-ratchet-edge-1"] = svc + "ratchet-edge\ntraefik.tcp.routers.ratchet.rule=HostSNI(`" + host + "`)\n"
+			_, _, out, err := deployRun(t, o, envFile+"RATCHET_TRAEFIK_HOST=trial.example.com\n", action)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			before, _, _ := strings.Cut(out, "[y/N]")
+			if strings.Contains(before, dirNote) != other || strings.Contains(before, hostNote) != other ||
+				strings.Contains(before, "set RATCHET_PROJECT_NAME") != other {
+				t.Errorf("%s other=%v:\n%s", action, other, out)
+			}
+		}
+	}
+}

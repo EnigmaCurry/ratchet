@@ -504,6 +504,12 @@ find and remove the resources by hand. `RATCHET_INSTANCE_ID` is never used to
 select, since stacks can share one `.env`: if you set it, remove what carries
 that label by hand.
 
+With Compose, a stack is known only by its project name: give every instance on
+a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
+destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
+and `reset` warn before asking when that stack was deployed from another
+directory or serves another host than `.env` says.
+
 Both print the instance id. If the container engine cannot list some of the
 instance's resources, they stop before removing anything, since the id those
 are found by would be lost (`--force` goes ahead, printing the commands to find

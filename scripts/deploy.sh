@@ -600,6 +600,39 @@ select_pod_resources() {
     rm -rf "$tmp"
 }
 
+# compose_label SERVICE KEY — label KEY of the project's SERVICE container, or
+# "" when there is none or it cannot be read.
+compose_label() {
+    local c
+    c="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}' 2>/dev/null || true)"
+    c="${c%%$'\n'*}"
+    if [[ -n "$c" ]]; then pr_label_of container "$c" "$2" || true; fi
+}
+
+# note_other_origin — Compose knows a stack only by its project name, so an
+# .env that leaves RATCHET_PROJECT_NAME at another instance's name (or the
+# default) selects that instance. Say so, before the confirmation, when the
+# deployed stack came from another directory or serves another host. Only a
+# note: redeploying from a new checkout or renaming the host is legitimate.
+note_other_origin() {
+    local dir rule host note=""
+    dir="$(compose_label ratchet com.docker.compose.project.working_dir)"
+    if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
+        echo "  WARNING: the ${PROJECT} stack was deployed from ${dir}, not ${PWD}/deploy"
+        note="true"
+    fi
+    rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")"
+    host="${rule#"HostSNI(\`"}"
+    host="${host%"\`)"}"
+    if [[ -n "$host" && "$host" != "$TRAEFIK_HOST" ]]; then
+        echo "  WARNING: the ${PROJECT} stack serves ${host}, but ${ENV_FILE} says ${TRAEFIK_HOST}"
+        note="true"
+    fi
+    if [[ -n "$note" ]]; then
+        echo "  If it is another instance's, cancel and set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project."
+    fi
+}
+
 list_pod_resources() {
     local n
     for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
@@ -717,6 +750,7 @@ case "$ACTION" in
         select_pod_resources
         pr_select_images "$PR_ID"
         pr_lists_ok "$ACTION" "$FORCE" || exit 1
+        note_other_origin
         pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
@@ -745,6 +779,7 @@ case "$ACTION" in
         select_pod_resources
         pr_select_images "$PR_ID"
         pr_lists_ok "$ACTION" "$FORCE" || exit 1
+        note_other_origin
         pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
