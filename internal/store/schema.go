@@ -616,6 +616,7 @@ var schemaStatements = []string{
 		spender_id    TEXT NOT NULL DEFAULT '',
 		llm_model_id  TEXT NOT NULL,
 		purpose       TEXT NOT NULL DEFAULT '',
+		pause_reason  TEXT NOT NULL DEFAULT '',
 		budget_period TEXT NOT NULL DEFAULT '',
 		token_limit   INTEGER NOT NULL DEFAULT 0,
 		tokens_used   INTEGER NOT NULL DEFAULT 0,

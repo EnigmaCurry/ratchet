@@ -3648,13 +3648,24 @@ func (s *Server) writeGrantBudgetExceededError(w http.ResponseWriter, r *http.Re
 		resolved = s.resolveBudgetPauseForViewer(r.Context(), viewer, bp)
 	}
 	msg := "This bot is paused because its shared model token budget is exhausted."
-	if resolved != nil && !resolved.ResetAt.IsZero() {
+	if resolved != nil && resolved.PauseReason == model.BudgetPauseReasonInFlight {
+		if resolved.TokenLimit > 0 && resolved.BudgetPeriod != "" {
+			msg = fmt.Sprintf("This bot is paused because other running calls are holding the remaining %s token budget for %s (%d / %d tokens settled).",
+				resolved.BudgetPeriod, resolved.ModelLabel, resolved.TokensUsed, resolved.TokenLimit)
+		} else {
+			msg = fmt.Sprintf("This bot is paused because other running calls are holding the remaining token budget for %s.", resolved.ModelLabel)
+		}
+	} else if resolved != nil && !resolved.ResetAt.IsZero() {
 		msg = fmt.Sprintf("This bot is paused because %s reached its %s token budget (resets %s UTC).",
 			resolved.ModelLabel, resolved.BudgetPeriod, resolved.ResetAt.UTC().Format("2006-01-02 15:04"))
 	} else {
 		var gbe *model.GrantBudgetExceededError
 		if errors.As(err, &gbe) && !gbe.ResetAt.IsZero() {
-			msg = fmt.Sprintf("Shared model token budget exhausted (resets %s UTC).", gbe.ResetAt.UTC().Format("2006-01-02 15:04"))
+			if gbe.PauseReason == model.BudgetPauseReasonInFlight {
+				msg = "Other running calls are holding the remaining shared model token budget headroom."
+			} else {
+				msg = fmt.Sprintf("Shared model token budget exhausted (resets %s UTC).", gbe.ResetAt.UTC().Format("2006-01-02 15:04"))
+			}
 		}
 	}
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{

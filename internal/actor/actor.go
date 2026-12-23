@@ -1588,8 +1588,17 @@ func (e *Engine) ensureFitsContextWindow(
 
 func formatGrantBudgetExceededNotice(err error) string {
 	var gbe *model.GrantBudgetExceededError
-	if errors.As(err, &gbe) && strings.TrimSpace(gbe.Reason) != "" {
-		return fmt.Sprintf("**Model budget exhausted**\n\nThe selected LLM model's usage budget is exhausted (%s). Check model settings or contact the model owner.", strings.TrimSpace(gbe.Reason))
+	if errors.As(err, &gbe) {
+		reason := strings.TrimSpace(gbe.Reason)
+		if gbe.PauseReason == model.BudgetPauseReasonInFlight {
+			if reason != "" {
+				return fmt.Sprintf("**Model budget busy (in-flight calls)**\n\nPaused because other running calls are holding the remaining token budget headroom (%s). This bot will resume automatically once those calls finish, or when the budget is raised or resets.", reason)
+			}
+			return "**Model budget busy (in-flight calls)**\n\nPaused because other running calls are holding the remaining token budget headroom. This bot will resume automatically once those calls finish, or when the budget is raised or resets."
+		}
+		if reason != "" {
+			return fmt.Sprintf("**Model budget exhausted**\n\nThe selected LLM model's usage budget is exhausted (%s). Check model settings or contact the model owner.", reason)
+		}
 	}
 	return "**Model budget exhausted**\n\nThe selected LLM model's usage budget has been exhausted. Check model settings or contact the model owner."
 }
@@ -2279,6 +2288,34 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 		// EventTimer, EventWebhook, EventSystemNotice, EventToolResult, etc.)
 		// never count as human user input, never mark a turn userOwned, and
 		// never clear an active peer requester, chain, or hop count.
+		// Synthetic mid-turn budget-pause continuations copied from a
+		// coalesced [machineEvent, EventBotMessage] turn carry the peer
+		// requester on ApprovalRequester / OriginRequester so relay provenance
+		// survives pause/resume intact.
+		if !state.userOwned {
+			p := parseInboxPayload(ev.Payload)
+			if p.AlreadyAppended && p.MessageSeq == 0 {
+				ref := p.ApprovalRequester
+				if ref == nil {
+					ref = p.OriginRequester
+				}
+				if ref != nil && ref.BotID != "" {
+					state.requester = taskRequester{
+						botID:   ref.BotID,
+						podID:   ref.PodID,
+						chainID: ref.ChainID,
+						hop:     ref.Hop,
+						taskID:  ref.TaskID,
+					}
+					if ev.ChainID != "" {
+						state.chainID = ev.ChainID
+					}
+					if ev.HopCount > state.hop {
+						state.hop = ev.HopCount
+					}
+				}
+			}
+		}
 	}
 }
 

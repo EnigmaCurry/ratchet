@@ -22,11 +22,25 @@ type budgetPauseSSEPayload struct {
 	BotID        string    `json:"bot_id"`
 	PodID        string    `json:"pod_id"`
 	LLMModelID   string    `json:"llm_model_id,omitempty"`
+	PauseReason  string    `json:"pause_reason,omitempty"`
 	BudgetPeriod string    `json:"budget_period,omitempty"`
 	TokenLimit   int64     `json:"token_limit,omitempty"`
 	TokensUsed   int64     `json:"tokens_used,omitempty"`
 	ResetAt      time.Time `json:"reset_at,omitempty"`
 	PausedAt     time.Time `json:"paused_at,omitempty"`
+}
+
+// budgetHeadroomChecker is optionally implemented by *llm.Router so the
+// pause-resume sweeper counts in-flight reservations alongside settled spend.
+type budgetHeadroomChecker interface {
+	CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error
+}
+
+func normalizeBudgetPauseReason(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), model.BudgetPauseReasonInFlight) {
+		return model.BudgetPauseReasonInFlight
+	}
+	return model.BudgetPauseReasonExhausted
 }
 
 func (e *Engine) isBotBudgetPaused(ctx context.Context, botID string) (*model.BotBudgetPause, bool) {
@@ -42,10 +56,20 @@ func (e *Engine) isBotBudgetPaused(ctx context.Context, botID string) (*model.Bo
 
 func grantBudgetExceededErrorFromPause(pause *model.BotBudgetPause) *model.GrantBudgetExceededError {
 	if pause == nil {
-		return &model.GrantBudgetExceededError{Reason: "shared LLM model budget exhausted"}
+		return &model.GrantBudgetExceededError{
+			PauseReason: model.BudgetPauseReasonExhausted,
+			Reason:      "shared LLM model budget exhausted",
+		}
 	}
+	pauseReason := normalizeBudgetPauseReason(pause.PauseReason)
 	reason := "shared LLM model budget exhausted"
-	if pause.TokenLimit > 0 && pause.BudgetPeriod != "" && !pause.ResetAt.IsZero() {
+	if pauseReason == model.BudgetPauseReasonInFlight {
+		reason = "in-flight calls are holding remaining budget headroom"
+		if pause.TokenLimit > 0 && pause.BudgetPeriod != "" && !pause.ResetAt.IsZero() {
+			reason = fmt.Sprintf("in-flight calls are holding remaining budget headroom (%d / %d tokens settled this %s; resets %s UTC)",
+				pause.TokensUsed, pause.TokenLimit, pause.BudgetPeriod, pause.ResetAt.UTC().Format("2006-01-02 15:04"))
+		}
+	} else if pause.TokenLimit > 0 && pause.BudgetPeriod != "" && !pause.ResetAt.IsZero() {
 		reason = fmt.Sprintf("%d / %d tokens used this %s (resets %s UTC)",
 			pause.TokensUsed, pause.TokenLimit, pause.BudgetPeriod, pause.ResetAt.UTC().Format("2006-01-02 15:04"))
 	} else if !pause.ResetAt.IsZero() {
@@ -58,6 +82,7 @@ func grantBudgetExceededErrorFromPause(pause *model.BotBudgetPause) *model.Grant
 		TokenLimit:   pause.TokenLimit,
 		TokensUsed:   pause.TokensUsed,
 		ResetAt:      pause.ResetAt,
+		PauseReason:  pauseReason,
 		Reason:       reason,
 	}
 }
@@ -104,14 +129,16 @@ func (e *Engine) pauseBotForBudget(
 	}
 
 	pause := model.BotBudgetPause{
-		BotID:     bot.ID,
-		PodID:     pod.ID,
-		SpenderID: podOwnerID(pod),
-		Purpose:   normPurpose,
-		PausedAt:  now,
+		BotID:       bot.ID,
+		PodID:       pod.ID,
+		SpenderID:   podOwnerID(pod),
+		Purpose:     normPurpose,
+		PauseReason: model.BudgetPauseReasonExhausted,
+		PausedAt:    now,
 	}
 	if gbe != nil {
 		pause.LLMModelID = strings.TrimSpace(gbe.ModelRowID)
+		pause.PauseReason = normalizeBudgetPauseReason(gbe.PauseReason)
 		pause.BudgetPeriod = strings.TrimSpace(gbe.BudgetPeriod)
 		pause.TokenLimit = gbe.TokenLimit
 		pause.TokensUsed = gbe.TokensUsed
@@ -170,10 +197,21 @@ func (e *Engine) pauseBotForBudget(
 	// Ensure no pending bash approval card stays open forever while paused.
 	e.cancelPendingBashApprovalsForBudgetPause(ctx, pod, bot, now)
 
+	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
 	_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
-	e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", budgetErr.Error())
-	e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(budgetErr))
-	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, "Paused: model budget reached")
+	logMsg := "Model grant budget exhausted"
+	activityMsg := "Paused: model budget reached"
+	if pause.PauseReason == model.BudgetPauseReasonInFlight {
+		logMsg = "Model grant budget headroom held by in-flight calls"
+		activityMsg = "Paused: waiting for model budget headroom"
+	}
+	e.recordLog("warn", "llm", pod, bot, logMsg, budgetErr.Error())
+	// Post at most one notice per pause episode (avoiding duplicates if an
+	// already-paused bot is refreshed with the same model and pause reason).
+	if existingPause == nil || existingPause.LLMModelID != pause.LLMModelID || normalizeBudgetPauseReason(existingPause.PauseReason) != pause.PauseReason {
+		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(budgetErr))
+	}
+	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, activityMsg)
 	e.publish(model.SSEEvent{
 		Type:  "bot_budget_pause",
 		PodID: pod.ID,
@@ -183,6 +221,7 @@ func (e *Engine) pauseBotForBudget(
 			BotID:        pause.BotID,
 			PodID:        pause.PodID,
 			LLMModelID:   pause.LLMModelID,
+			PauseReason:  pause.PauseReason,
 			BudgetPeriod: pause.BudgetPeriod,
 			TokenLimit:   pause.TokenLimit,
 			TokensUsed:   pause.TokensUsed,
@@ -369,19 +408,63 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 		if checkPurpose != "vision" {
 			checkPurpose = "chat"
 		}
-		_, rerr := resolver.ResolveBotModel(ctx, pod, bot, checkPurpose)
+		target, rerr := resolver.ResolveBotModel(ctx, pod, bot, checkPurpose)
+		if rerr == nil {
+			// Also count in-flight reservations so a bot paused because other
+			// streaming calls held remaining headroom does not flap awake and
+			// re-pause on every 15 s sweep while those calls are still running.
+			if hc, ok := e.deps.LLM.(budgetHeadroomChecker); ok && hc != nil {
+				rerr = hc.CheckBudgetHeadroom(ctx, podOwnerID(pod), bot.ID, target)
+			}
+		}
 		if rerr != nil {
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
-				// Still over budget; refresh stored limit/used/reset if changed.
+				// Still over budget or held by in-flight calls; refresh stored
+				// metadata (including transitions from in_flight -> exhausted)
+				// without waking or posting duplicate notices.
 				var gbe *model.GrantBudgetExceededError
-				if errors.As(rerr, &gbe) &&
-					(gbe.TokenLimit != pause.TokenLimit || gbe.TokensUsed != pause.TokensUsed || !gbe.ResetAt.Equal(pause.ResetAt)) {
-					pause.TokenLimit = gbe.TokenLimit
-					pause.TokensUsed = gbe.TokensUsed
-					pause.BudgetPeriod = gbe.BudgetPeriod
-					pause.ResetAt = gbe.ResetAt.UTC()
-					_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
+				if errors.As(rerr, &gbe) {
+					nextReason := normalizeBudgetPauseReason(gbe.PauseReason)
+					curReason := normalizeBudgetPauseReason(pause.PauseReason)
+					if gbe.TokenLimit != pause.TokenLimit ||
+						gbe.TokensUsed != pause.TokensUsed ||
+						!gbe.ResetAt.Equal(pause.ResetAt) ||
+						nextReason != curReason {
+						pause.TokenLimit = gbe.TokenLimit
+						pause.TokensUsed = gbe.TokensUsed
+						pause.BudgetPeriod = gbe.BudgetPeriod
+						pause.ResetAt = gbe.ResetAt.UTC()
+						pause.PauseReason = nextReason
+						_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
+						if nextReason != curReason {
+							act := "Paused: model budget reached"
+							if nextReason == model.BudgetPauseReasonInFlight {
+								act = "Paused: waiting for model budget headroom"
+							}
+							e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, act)
+						}
+						e.publish(model.SSEEvent{
+							Type:  "bot_budget_pause",
+							PodID: pod.ID,
+							BotID: bot.ID,
+							Payload: budgetPauseSSEPayload{
+								Paused:       true,
+								BotID:        pause.BotID,
+								PodID:        pause.PodID,
+								LLMModelID:   pause.LLMModelID,
+								PauseReason:  pause.PauseReason,
+								BudgetPeriod: pause.BudgetPeriod,
+								TokenLimit:   pause.TokenLimit,
+								TokensUsed:   pause.TokensUsed,
+								ResetAt:      pause.ResetAt,
+								PausedAt:     pause.PausedAt,
+							},
+						})
+					}
 				}
+				return false
+			}
+			if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
 				return false
 			}
 			// Model was revoked/deleted/disabled: clear the misleading
