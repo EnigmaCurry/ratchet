@@ -14,13 +14,13 @@ import (
 )
 
 // TestSecRegression_UserLLMGrantsAndAtomicCaps verifies:
-// 1. Valid user_llm_grants (grantor == model owner) grants use access via
-//    ListAccessibleLLMModels and GetAccessibleLLMModel (Granted=true), while
-//    forged grants (grantor != owner) are ignored and owner-only CRUD remains
-//    strictly isolated (ErrNotFound).
-// 2. HasSealedLLMEndpoints reflects sealed rows accurately.
-// 3. CreateLLMEndpointWithLimit and CreateLLMModelWithLimit enforce caps
-//    atomically inside a transaction under concurrent callers.
+//  1. Valid user_llm_grants (grantor == model owner) grants use access via
+//     ListAccessibleLLMModels and GetAccessibleLLMModel (Granted=true), while
+//     forged grants (grantor != owner) are ignored and owner-only CRUD remains
+//     strictly isolated (ErrNotFound).
+//  2. HasSealedLLMEndpoints reflects sealed rows accurately.
+//  3. CreateLLMEndpointWithLimit and CreateLLMModelWithLimit enforce caps
+//     atomically inside a transaction under concurrent callers.
 func TestSecRegression_UserLLMGrantsAndAtomicCaps(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(filepath.Join(t.TempDir(), "grants.db"))

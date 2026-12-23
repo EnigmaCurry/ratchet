@@ -8,48 +8,48 @@ import (
 
 // MeResponse is returned by GET /api/me.
 type MeResponse struct {
-	User                   string  `json:"user"`
-	Username               string  `json:"username,omitempty"`
-	DisplayName            string  `json:"display_name,omitempty"`
-	Email                  string  `json:"email,omitempty"`
-	Role                   string  `json:"role,omitempty"`
-	MaxPods                int     `json:"max_pods,omitempty"`
-	MaxRunningPods         int     `json:"max_running_pods,omitempty"`
-	MaxTotalCPUs           float64 `json:"max_total_cpus,omitempty"`
-	MaxTotalMemoryMB       int64   `json:"max_total_memory_mb,omitempty"`
-	AuthMode               string  `json:"auth_mode"`
-	SearXNGEnabled         bool    `json:"searxng_enabled"`
-	STTEnabled             bool    `json:"stt_enabled"`
-	STTModel               string  `json:"stt_model,omitempty"`
-	TTSEnabled             bool    `json:"tts_enabled"`
-	TTSDefaultVoice        string  `json:"tts_default_voice,omitempty"`
-	DefaultModel             string  `json:"default_model"`
-	VisionModel              string  `json:"vision_model,omitempty"`
-	LLMBaseURL               string  `json:"llm_base_url"`
+	User                      string  `json:"user"`
+	Username                  string  `json:"username,omitempty"`
+	DisplayName               string  `json:"display_name,omitempty"`
+	Email                     string  `json:"email,omitempty"`
+	Role                      string  `json:"role,omitempty"`
+	MaxPods                   int     `json:"max_pods,omitempty"`
+	MaxRunningPods            int     `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs              float64 `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB          int64   `json:"max_total_memory_mb,omitempty"`
+	AuthMode                  string  `json:"auth_mode"`
+	SearXNGEnabled            bool    `json:"searxng_enabled"`
+	STTEnabled                bool    `json:"stt_enabled"`
+	STTModel                  string  `json:"stt_model,omitempty"`
+	TTSEnabled                bool    `json:"tts_enabled"`
+	TTSDefaultVoice           string  `json:"tts_default_voice,omitempty"`
+	DefaultModel              string  `json:"default_model"`
+	VisionModel               string  `json:"vision_model,omitempty"`
+	LLMBaseURL                string  `json:"llm_base_url"`
 	DefaultLLMModelID         string  `json:"default_llm_model_id"`
 	DefaultLLMModelName       string  `json:"default_llm_model_name"`
 	DefaultVisionLLMModelID   string  `json:"default_vision_llm_model_id"`
 	DefaultVisionLLMModelName string  `json:"default_vision_llm_model_name"`
 	LLMModelCount             int     `json:"llm_model_count"`
-	LLMReady                 bool    `json:"llm_ready"`
-	AllowPrivateLLMEndpoints bool    `json:"allow_private_llm_endpoints"`
-	MaxBotHops             int     `json:"max_bot_hops"`
-	DefaultPodCPUs         float64 `json:"default_pod_cpus,omitempty"`
-	DefaultPodMemoryMB     int64   `json:"default_pod_memory_mb,omitempty"`
-	MaxPodCPUs             float64 `json:"max_pod_cpus,omitempty"`
-	MaxPodMemoryMB         int64   `json:"max_pod_memory_mb,omitempty"`
-	DefaultAutoLockSeconds int     `json:"default_auto_lock_seconds"`
-	HasUnlockFactors       bool    `json:"has_unlock_factors"`
-	VaultInitialized       bool    `json:"vault_initialized"`
-	WebAuthnCount          int     `json:"webauthn_count"`
-	VaultKeyCount          int     `json:"vault_key_count"` // credentials with a Vault slot; the rest are login-only passkeys
-	ImageGenEnabled        bool    `json:"image_gen_enabled"`
-	ImageGenModel          string  `json:"image_gen_model,omitempty"`
-	AvatarShadersEnabled   bool    `json:"avatar_shaders_enabled"`
-	PreviewEnabled         bool    `json:"preview_enabled"`         // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
-	PodPreviewEnabled      bool    `json:"pod_preview_enabled"`     // Native <iframe> & standalone tab preview enabled (RATCHET_PREVIEW_DOMAIN)
-	PodPreviewCDPEnabled   bool    `json:"pod_preview_cdp_enabled"` // Live Headless Chrome CDP preview enabled
-	MatrixEnabled          bool    `json:"matrix_enabled"`          // Matrix bridge is on (RATCHET_MATRIX_ENABLED); when false the UI shows nothing about Matrix
+	LLMReady                  bool    `json:"llm_ready"`
+	AllowPrivateLLMEndpoints  bool    `json:"allow_private_llm_endpoints"`
+	MaxBotHops                int     `json:"max_bot_hops"`
+	DefaultPodCPUs            float64 `json:"default_pod_cpus,omitempty"`
+	DefaultPodMemoryMB        int64   `json:"default_pod_memory_mb,omitempty"`
+	MaxPodCPUs                float64 `json:"max_pod_cpus,omitempty"`
+	MaxPodMemoryMB            int64   `json:"max_pod_memory_mb,omitempty"`
+	DefaultAutoLockSeconds    int     `json:"default_auto_lock_seconds"`
+	HasUnlockFactors          bool    `json:"has_unlock_factors"`
+	VaultInitialized          bool    `json:"vault_initialized"`
+	WebAuthnCount             int     `json:"webauthn_count"`
+	VaultKeyCount             int     `json:"vault_key_count"` // credentials with a Vault slot; the rest are login-only passkeys
+	ImageGenEnabled           bool    `json:"image_gen_enabled"`
+	ImageGenModel             string  `json:"image_gen_model,omitempty"`
+	AvatarShadersEnabled      bool    `json:"avatar_shaders_enabled"`
+	PreviewEnabled            bool    `json:"preview_enabled"`         // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
+	PodPreviewEnabled         bool    `json:"pod_preview_enabled"`     // Native <iframe> & standalone tab preview enabled (RATCHET_PREVIEW_DOMAIN)
+	PodPreviewCDPEnabled      bool    `json:"pod_preview_cdp_enabled"` // Live Headless Chrome CDP preview enabled
+	MatrixEnabled             bool    `json:"matrix_enabled"`          // Matrix bridge is on (RATCHET_MATRIX_ENABLED); when false the UI shows nothing about Matrix
 	// EncryptedPodsUnavailable, when set, is why new encrypted Pods cannot be
 	// created on this container host (SELinux); empty when they can.
 	EncryptedPodsUnavailable string `json:"encrypted_pods_unavailable,omitempty"`
@@ -94,14 +94,14 @@ type AdminUserSummary struct {
 
 // AdminUpdateUserRequest is sent to PUT /api/admin/users/{id}.
 type AdminUpdateUserRequest struct {
-	Username         *string  `json:"username,omitempty"`
-	Role             *string  `json:"role,omitempty"`
+	Username                 *string  `json:"username,omitempty"`
+	Role                     *string  `json:"role,omitempty"`
 	Disabled                 *bool    `json:"disabled,omitempty"`
 	AllowPrivateLLMEndpoints *bool    `json:"allow_private_llm_endpoints,omitempty"`
 	MaxPods                  *int     `json:"max_pods,omitempty"`
-	MaxRunningPods   *int     `json:"max_running_pods,omitempty"`
-	MaxTotalCPUs     *float64 `json:"max_total_cpus,omitempty"`
-	MaxTotalMemoryMB *int64   `json:"max_total_memory_mb,omitempty"`
+	MaxRunningPods           *int     `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs             *float64 `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB         *int64   `json:"max_total_memory_mb,omitempty"`
 }
 
 // AdminCreateInviteRequest is sent to POST /api/admin/invites.
@@ -381,14 +381,14 @@ type InterviewReplyRequest struct {
 // SecretPrompt is stored as JSON in a role="tool", event_type="secret_prompt"
 // message when a bot calls request_secret_file or request_secret_env.
 type SecretPrompt struct {
-	ID              string `json:"id"`                 // "sec-" + 8 chars
-	Kind            string `json:"kind"`               // "file" | "env"
-	Name            string `json:"name"`               // human-readable secret name (or var_name)
-	Description     string `json:"description"`        // why the secret is needed
-	Path            string `json:"path"`               // cleaned /workspace/... path
-	VarName         string `json:"var_name,omitempty"` // for kind == "env"
-	Overwrite       bool   `json:"overwrite,omitempty"`
-	TrailingNewline bool   `json:"trailing_newline,omitempty"` // for kind == "file"
+	ID              string                 `json:"id"`                 // "sec-" + 8 chars
+	Kind            string                 `json:"kind"`               // "file" | "env"
+	Name            string                 `json:"name"`               // human-readable secret name (or var_name)
+	Description     string                 `json:"description"`        // why the secret is needed
+	Path            string                 `json:"path"`               // cleaned /workspace/... path
+	VarName         string                 `json:"var_name,omitempty"` // for kind == "env"
+	Overwrite       bool                   `json:"overwrite,omitempty"`
+	TrailingNewline bool                   `json:"trailing_newline,omitempty"` // for kind == "file"
 	FileExists      bool                   `json:"file_exists,omitempty"`
 	VarExists       bool                   `json:"var_exists,omitempty"`
 	OriginNonHuman  bool                   `json:"origin_non_human,omitempty"`

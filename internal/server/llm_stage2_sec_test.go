@@ -236,10 +236,11 @@ func TestStage2SecRegression_D2_DisabledGrantorRevokesGranteeAccess(t *testing.T
 }
 
 // TestStage2SecRegression_D3_GranteeAndCompactInfoLeaksBlocked verifies D3:
-//   (a) GET /api/account/llm returns minimal GrantedLLMModelView (no owner_user_id, endpoint_id, last_test_json, or BaseURL),
-//   (b) POST /api/bots/{id}/compact returns generic 500 when secrets.key is missing (never leaks keyPath),
-//   (c) POST /api/bots/{id}/compact sanitizes upstream errors (never leaks grantor's BaseURL),
-//   (d) POST /api/bots/{id}/compact for disabled shared endpoint never leaks grantor's Endpoint.Name.
+//
+//	(a) GET /api/account/llm returns minimal GrantedLLMModelView (no owner_user_id, endpoint_id, last_test_json, or BaseURL),
+//	(b) POST /api/bots/{id}/compact returns generic 500 when secrets.key is missing (never leaks keyPath),
+//	(c) POST /api/bots/{id}/compact sanitizes upstream errors (never leaks grantor's BaseURL),
+//	(d) POST /api/bots/{id}/compact for disabled shared endpoint never leaks grantor's Endpoint.Name.
 func TestStage2SecRegression_D3_GranteeAndCompactInfoLeaksBlocked(t *testing.T) {
 	ctx := context.Background()
 	srv, st, sealer, _, _, keyPath := newStage2SecServer(t, true)

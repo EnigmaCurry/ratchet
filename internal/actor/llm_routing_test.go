@@ -209,7 +209,7 @@ func TestActorAccountDefaultFailClosedAndSanitizedResolveError(t *testing.T) {
 	eng := NewEngine(Deps{
 		Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router,
 		Compactor: compaction.NewCompactor(st, router, 80, 50, 262144),
-		Hub: hub, Logs: NewLogBuffer(50, hub),
+		Hub:       hub, Logs: NewLogBuffer(50, hub),
 	})
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -266,7 +266,7 @@ func TestActorAccountDefaultFailClosedAndSanitizedResolveError(t *testing.T) {
 	eng2 := NewEngine(Deps{
 		Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router2,
 		Compactor: compaction.NewCompactor(st, router2, 80, 50, 262144),
-		Hub: hub2, Logs: NewLogBuffer(50, hub2),
+		Hub:       hub2, Logs: NewLogBuffer(50, hub2),
 	})
 	runCtx2, cancel2 := context.WithCancel(ctx)
 	defer cancel2()
@@ -445,7 +445,7 @@ func TestActorTruncationRetryRespectsModelMaxTokensAndCeiling(t *testing.T) {
 	eng := NewEngine(Deps{
 		Cfg: cfg, Store: st, Sandbox: newFakeSandbox(), LLM: router,
 		Compactor: compaction.NewCompactor(st, router, 80, 50, 262144),
-		Hub: hub, Logs: NewLogBuffer(50, hub),
+		Hub:       hub, Logs: NewLogBuffer(50, hub),
 	})
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

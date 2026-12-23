@@ -24,8 +24,8 @@ const (
 	// maxAdmitAttempts stops one event that can never be stored from holding
 	// up every later one.
 	maxAdmitAttempts = 5
-	typingTimeout = 30 * time.Second
-	typingRefresh = 20 * time.Second
+	typingTimeout    = 30 * time.Second
+	typingRefresh    = 20 * time.Second
 	// maxBackgroundConcurrency caps simultaneous homeserver calls from best-effort
 	// background tasks (notices, read receipts, typing clears).
 	maxBackgroundConcurrency = 16
@@ -113,8 +113,8 @@ type Bridge struct {
 	cancel      context.CancelFunc // cancels ctx on Wait
 	stopping    bool               // set before wg.Wait so wg.Add never races Wait
 	lastDropLog time.Time          // rate-limits background queue full log lines
-	registered map[string]bool    // localparts known to exist
-	reinvite   map[string]bool    // Pods whose owner asked for new invitations
+	registered  map[string]bool    // localparts known to exist
+	reinvite    map[string]bool    // Pods whose owner asked for new invitations
 	senders     map[string]*sender
 	typing      map[string]*typingSession
 	attempts    map[string]int // failed admissions by event ID
@@ -128,13 +128,13 @@ type Bridge struct {
 func New(cfg config.Config, store Store, engine Engine, hub model.EventBroadcaster) *Bridge {
 	return &Bridge{
 		cfg: cfg, store: store, engine: engine, hub: hub,
-		client:     NewClient(cfg, nil),
-		kick:       make(chan struct{}, 1),
-		bgSem:      make(chan struct{}, maxBackgroundConcurrency),
-		bgPending:  make(chan struct{}, maxBackgroundPending),
-		ctx:        context.Background(),
-		registered: map[string]bool{},
-		reinvite:   map[string]bool{},
+		client:      NewClient(cfg, nil),
+		kick:        make(chan struct{}, 1),
+		bgSem:       make(chan struct{}, maxBackgroundConcurrency),
+		bgPending:   make(chan struct{}, maxBackgroundPending),
+		ctx:         context.Background(),
+		registered:  map[string]bool{},
+		reinvite:    map[string]bool{},
 		senders:     map[string]*sender{},
 		typing:      map[string]*typingSession{},
 		attempts:    map[string]int{},

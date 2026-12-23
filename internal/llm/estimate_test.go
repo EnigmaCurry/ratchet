@@ -36,8 +36,8 @@ func TestEstimateResponseCompletionTokensIncludesReasoningAndTools(t *testing.T)
 				ID:   "call_1",
 				Type: "function",
 				Function: model.ToolCallFunction{
-					Name:      "read_file",       // 3
-					Arguments: `{"path":"/a"}`,   // 4 + overhead 20
+					Name:      "read_file",     // 3
+					Arguments: `{"path":"/a"}`, // 4 + overhead 20
 				},
 			},
 		},

@@ -26,12 +26,12 @@ import (
 )
 
 // TestSecRegression_NoSecretExfiltrationViaDraftProbeOrURLSwap verifies Defect #1:
-// 1. POST /api/account/llm/test-draft and POST /api/account/llm/discover with
-//    endpoint_id=<saved> + different-origin base_url MUST NOT send stored
-//    write-only API key or headers to the new origin.
-// 2. Same-origin path tweaks on test-draft / PUT STILL inherit stored secrets.
-// 3. PUT /api/account/llm/endpoints/{id} changing origin MUST be rejected (400)
-//    unless stored credentials are explicitly replaced or cleared in the same request.
+//  1. POST /api/account/llm/test-draft and POST /api/account/llm/discover with
+//     endpoint_id=<saved> + different-origin base_url MUST NOT send stored
+//     write-only API key or headers to the new origin.
+//  2. Same-origin path tweaks on test-draft / PUT STILL inherit stored secrets.
+//  3. PUT /api/account/llm/endpoints/{id} changing origin MUST be rejected (400)
+//     unless stored credentials are explicitly replaced or cleared in the same request.
 func TestSecRegression_NoSecretExfiltrationViaDraftProbeOrURLSwap(t *testing.T) {
 	ctx := context.Background()
 	const savedKey = "sk-writeonly-secret-key-99887766"
@@ -317,12 +317,12 @@ func TestSecRegression_PerUserEndpointAndModelCapsAndBadAPIType(t *testing.T) {
 }
 
 // TestSecRegression_TenantAuthzCSRFAndFlagRevocation verifies:
-// 1. Cross-tenant IDOR on draft probes (endpoint_id), bot create/update (chat+vision).
-// 2. Non-admin cannot set allow_private_llm_endpoints via admin route or profile route.
-// 3. CSRF guard rejects cross-origin writes on /api/account/llm/* routes.
-// 4. Flag off -> on -> off revokes access to previously saved private endpoints on
-//    both probe routes and Router.CompleteStream, and returns generic SSRF error without internal IP.
-// 5. Admin demoted to non-admin loses access to previously saved private endpoints.
+//  1. Cross-tenant IDOR on draft probes (endpoint_id), bot create/update (chat+vision).
+//  2. Non-admin cannot set allow_private_llm_endpoints via admin route or profile route.
+//  3. CSRF guard rejects cross-origin writes on /api/account/llm/* routes.
+//  4. Flag off -> on -> off revokes access to previously saved private endpoints on
+//     both probe routes and Router.CompleteStream, and returns generic SSRF error without internal IP.
+//  5. Admin demoted to non-admin loses access to previously saved private endpoints.
 func TestSecRegression_TenantAuthzCSRFAndFlagRevocation(t *testing.T) {
 	ctx := context.Background()
 	fakeProvider := newFakeOpenAIEndpointServer(t, "")
@@ -492,12 +492,12 @@ func TestSecRegression_TenantAuthzCSRFAndFlagRevocation(t *testing.T) {
 }
 
 // TestSecRegression_FailClosedKeyIsolationAndGenericKeyError verifies Defect #7:
-// 1. Server env key is NEVER sent to a user-supplied URL, and user key is NEVER
-//    sent to the env fallback URL across all resolution branches.
-// 2. Deleted, foreign, disabled, or unopenable-key models FAIL CLOSED without
-//    falling back to env or leaking foreign model names.
-// 3. Missing secrets.key returns a generic HTTP 500 error that NEVER leaks the
-//    internal secrets key file path.
+//  1. Server env key is NEVER sent to a user-supplied URL, and user key is NEVER
+//     sent to the env fallback URL across all resolution branches.
+//  2. Deleted, foreign, disabled, or unopenable-key models FAIL CLOSED without
+//     falling back to env or leaking foreign model names.
+//  3. Missing secrets.key returns a generic HTTP 500 error that NEVER leaks the
+//     internal secrets key file path.
 func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 	ctx := context.Background()
 	const userKey = "sk-user-owned-secret-key-111111"
