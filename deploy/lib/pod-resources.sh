@@ -478,6 +478,20 @@ pr_rm() {
     return 0
 }
 
+# pr_data_there — true when $DATA_REAL is still the directory pr_resolve_data
+# found, and not another one, a link or nothing.
+pr_data_there() { [[ "$(stat -c %d:%i -- "$DATA_REAL" 2>/dev/null)" == "$DATA_INODE" ]]; }
+
+# pr_left_data — report that the data directory could not all be deleted. When
+# something else is at its path by now, that is not where to look for the rest.
+pr_left_data() {
+    if pr_data_there; then
+        PR_LEFT+=("data $DATA_REAL")
+    else
+        PR_LEFT+=("data the directory that was at $DATA_REAL" "moved $DATA_REAL")
+    fi
+}
+
 # pr_empty_data [FIND_TEST...] — delete what is in the directory
 # pr_resolve_data found (what FIND_TEST picks of it). It enters the directory,
 # makes sure that it is the one that was checked, and deletes relative to it: a
@@ -493,7 +507,7 @@ pr_empty_data() {
     case "$rc" in
         0) return 0 ;;
         3) PR_LEFT+=("moved $DATA_REAL") ;;
-        *) PR_LEFT+=("data $DATA_REAL") ;;
+        *) pr_left_data ;;
     esac
     return 1
 }
@@ -523,7 +537,7 @@ pr_wipe_data() {
     pr_empty_data || return 0
     # Only ever an empty directory, whatever is at that path now.
     if ! rmdir -- "$DATA_REAL"; then
-        PR_LEFT+=("data $DATA_REAL")
+        if pr_data_there; then PR_LEFT+=("data $DATA_REAL"); else PR_LEFT+=("moved $DATA_REAL"); fi
         return 0
     fi
     # With the data gone the link leads nowhere, unless it was changed.

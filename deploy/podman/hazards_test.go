@@ -471,6 +471,13 @@ func TestWipeSwapDuringDeletion(t *testing.T) {
 				if (err != nil) != (script != "reset") {
 					t.Errorf("the directory that stays: %v\n%s", err, out)
 				}
+				at := filepath.Join(mine, "data")
+				if script != "reset" && !strings.Contains(out, "left "+at+" alone: it changed while this ran") {
+					t.Errorf("the change is not named:\n%s", out)
+				}
+				if strings.Contains(out, "could not delete all of") {
+					t.Errorf("sent to look in the other directory:\n%s", out)
+				}
 			})
 		}
 	}
@@ -496,6 +503,38 @@ func TestWipeIgnoresCDPATH(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(decoy, filepath.Base(mine), "instance-id")); err != nil {
 		t.Errorf("the directory CDPATH leads to was wiped: %v\n%s", err, out)
+	}
+}
+
+// TestWipeSwapAndUndeletable (#181): when the swapped-out directory could not
+// all be deleted either, both are said, and not that the rest is at the path.
+func TestWipeSwapAndUndeletable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		t.Run(script, func(t *testing.T) {
+			data, theirs := instance(t, "inst-a", nil), instance(t, "inst-b", nil)
+			locked := filepath.Join(data, "locked")
+			if err := os.Mkdir(locked, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(locked, "f"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(locked, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(filepath.Join(data+".old", "locked"), 0o755) })
+			_, out, err := wipeRun(t, script, data, cleanRun{rmHook: "mv '" + data + "' '" + data + ".old'; ln -s '" + theirs + "' '" + data + "'"})
+			if err == nil || !strings.Contains(out, "could not delete all of the directory that was at "+data+";") ||
+				!strings.Contains(out, "left "+data+" alone: it changed while this ran") || strings.Contains(out, "could not delete all of "+data) {
+				t.Errorf("%v\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(theirs, "instance-id")); err != nil {
+				t.Errorf("the other instance was touched: %v", err)
+			}
+		})
 	}
 }
 
