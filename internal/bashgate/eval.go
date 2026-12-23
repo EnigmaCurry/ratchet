@@ -1286,7 +1286,12 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 				continue
 			}
 			if hasBrace {
-				textB.WriteString(pt.Value)
+				// The text is only for looking at how the word begins. bash takes the
+				// backslashes away behind the braces: \-{x,y} becomes -x -y.
+				var unused []TmplAtom
+				if p.appendUnquotedLit(pt.Value, pos, &textB, &unused) {
+					hasUnquotedGlob = true
+				}
 				continue
 			}
 			raw := pt.Value

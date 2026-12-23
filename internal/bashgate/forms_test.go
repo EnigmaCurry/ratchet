@@ -94,8 +94,8 @@ func TestWordsThatBecomeMany(t *testing.T) {
 		progs = append(progs, prog)
 	}
 	progs = append(progs, "cargo build", "cargo test", "kubectl get po", "kubectl logs", "kubectl kustomize", "kubectl cluster-info dump")
-	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X"}
-	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "\\{-o,f}", "'$X'"}
+	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "\\-o}", "\\{-o,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X"}
+	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "'$X'"}
 	for _, prog := range progs {
 		for _, w := range many {
 			cmd := prog + " a " + w
