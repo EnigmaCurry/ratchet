@@ -1,0 +1,554 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// TestR2_LostWakeupDuringGrantRaiseBetweenReadAndLock verifies that a budget
+// raise + NotifyGrantChanged arriving between reserveGrantBudgetBeforeQueue's
+// initial GetAccessibleLLMModel read (or revalidate read) and gs.mu.Lock()
+// never causes a lost wake-up (monotonic generation counter triggers an
+// immediate revalidation instead of sleeping for waitTimeout).
+type delayGrantStore struct {
+	model.Store
+	hookActive   atomic.Bool
+	enteredGet   chan struct{}
+	releaseGet   chan struct{}
+	targetUserID string
+}
+
+func (d *delayGrantStore) GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*model.AccessibleLLMModel, error) {
+	acc, err := d.Store.GetAccessibleLLMModel(ctx, userID, modelRowID)
+	if d.hookActive.Load() && userID == d.targetUserID {
+		d.hookActive.Store(false)
+		close(d.enteredGet)
+		<-d.releaseGet
+	}
+	return acc, err
+}
+
+func TestR2_LostWakeupDuringGrantRaiseBetweenReadAndLock(t *testing.T) {
+	ctx := context.Background()
+	gate := make(chan struct{})
+	firstEntered := make(chan struct{})
+	var firstHit atomic.Bool
+
+	st, _, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if firstHit.CompareAndSwap(false, true) {
+			close(firstEntered)
+			<-gate
+		}
+		writeSSEUsageResponse(w, "ok", 100, 50, 0)
+	})
+
+	if _, err := st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 10000, model.BudgetPeriodDay); err != nil {
+		t.Fatalf("UpdateLLMGrantBudget: %v", err)
+	}
+
+	dst := &delayGrantStore{
+		Store:        st,
+		enteredGet:   make(chan struct{}),
+		releaseGet:   make(chan struct{}),
+		targetUserID: alice.ID,
+	}
+	router := NewRouter(dst, nil, config.Config{DefaultContextTokens: 32768})
+	defer router.Close()
+	router.SetBudgetWaitTimeout(300 * time.Millisecond)
+
+	target, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel: %v", err)
+	}
+
+	// Call 1 holds reservation of ~9005 on 10,000 budget.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = router.CompleteStream(ctx, model.ChatRequest{
+			UserID: alice.ID, BotID: "b1", Purpose: model.UsagePurposeTurn,
+			Target: target, MaxTokens: 9000,
+			Messages: []model.ChatMessage{{Role: "user", Content: "c1"}},
+		}, nil)
+	}()
+	<-firstEntered
+
+	// Arm delay hook so Call 2 pauses right AFTER reading stale TokenLimit=10000
+	// and right BEFORE Reserve acquires gs.mu.Lock().
+	dst.hookActive.Store(true)
+	call2Done := make(chan error, 1)
+	go func() {
+		_, cerr := router.CompleteStream(ctx, model.ChatRequest{
+			UserID: alice.ID, BotID: "b2", Purpose: model.UsagePurposeTurn,
+			Target: target, MaxTokens: 9000,
+			Messages: []model.ChatMessage{{Role: "user", Content: "c2"}},
+		}, nil)
+		call2Done <- cerr
+	}()
+	<-dst.enteredGet
+
+	// While Call 2 holds stale limit=10000 (not yet in Reserve), Owner raises budget to 500,000 and calls NotifyGrantChanged.
+	if _, err := st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 500000, model.BudgetPeriodDay); err != nil {
+		t.Fatalf("raise budget: %v", err)
+	}
+	router.NotifyGrantChanged(alice.ID, m.ID)
+
+	// Now let Call 2 enter Reserve with stale limit=10000.
+	close(dst.releaseGet)
+
+	start := time.Now()
+	cerr := <-call2Done
+	elapsed := time.Since(start)
+
+	close(gate)
+	wg.Wait()
+
+	if cerr != nil {
+		t.Errorf("lost wake-up: Call 2 failed after %v with err=%v despite budget raised to 500,000 and NotifyGrantChanged called", elapsed, cerr)
+	}
+}
+
+// TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness tests:
+// - 32 concurrent grantee waiters parked outside SFQ (at the per-grant cap)
+// - Repeated grant edits (wake storm) do NOT reset the waitTimeout deadline
+// - Context deadlines during revalidation return context.DeadlineExceeded, NOT BotModelUnavailableError
+// - Concurrent Owner + Grantee B calls succeed promptly without starvation
+func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
+	ctx := context.Background()
+	streamGate := make(chan struct{})
+	firstEntered := make(chan struct{}, 1)
+	var ownerHits atomic.Int32
+	var bobHits atomic.Int32
+
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msg := ""
+		if len(body.Messages) > 0 {
+			msg = body.Messages[0].Content
+		}
+		switch msg {
+		case "owner-call":
+			ownerHits.Add(1)
+			writeSSEUsageResponse(w, "owner-ok", 50, 20, 0)
+			return
+		case "bob-call":
+			bobHits.Add(1)
+			writeSSEUsageResponse(w, "bob-ok", 50, 20, 0)
+			return
+		case "alice-slow":
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+			<-streamGate
+			writeSSEUsageResponse(w, "alice-done", 100, 50, 0)
+			return
+		default:
+			writeSSEUsageResponse(w, "ok", 50, 20, 0)
+		}
+	})
+
+	bob, _ := st.CreateUser(ctx, model.User{Username: "bob-r2", Role: model.UserRoleUser})
+	_, _ = st.GrantLLMModel(ctx, bob.ID, owner.ID, m.ID)
+	_ = st.SetUserDefaultLLMModel(ctx, bob.ID, m.ID)
+	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 1000, model.BudgetPeriodDay)
+	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, bob.ID, 100000, model.BudgetPeriodDay)
+
+	router.SetBudgetWaitTimeout(250 * time.Millisecond)
+
+	aliceTarget, _ := router.ResolveBotModel(ctx, model.Pod{ID: "pa", OwnerUserID: alice.ID}, model.Bot{ID: "ba", PodID: "pa"}, "chat")
+	bobTarget, _ := router.ResolveBotModel(ctx, model.Pod{ID: "pb", OwnerUserID: bob.ID}, model.Bot{ID: "bb", PodID: "pb"}, "chat")
+	ownerTarget, _ := router.ResolveBotModel(ctx, model.Pod{ID: "po", OwnerUserID: owner.ID}, model.Bot{ID: "bo", PodID: "po"}, "chat")
+
+	var gateClosed atomic.Bool
+	closeGateOnce := func() {
+		if gateClosed.CompareAndSwap(false, true) {
+			close(streamGate)
+		}
+	}
+	defer closeGateOnce()
+
+	var wg sync.WaitGroup
+	// 1 slow Alice call holds reservation (~1005 on 1000 budget).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = router.CompleteStream(ctx, model.ChatRequest{
+			UserID: alice.ID, BotID: "ba-0", Target: aliceTarget, MaxTokens: 1000,
+			Messages: []model.ChatMessage{{Role: "user", Content: "alice-slow"}},
+		}, nil)
+	}()
+	<-firstEntered
+
+	// Park 32 concurrent Alice waiters (testing wake storm + context deadlines).
+	const numWaiters = 32
+	var timedOut atomic.Int32
+	var canceled atomic.Int32
+	waiterStart := time.Now()
+	var waiterWG sync.WaitGroup
+	for i := 0; i < numWaiters; i++ {
+		waiterWG.Add(1)
+		go func(idx int) {
+			defer waiterWG.Done()
+			wctx := ctx
+			var cancel context.CancelFunc
+			if idx%4 == 0 {
+				wctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+			}
+			_, cerr := router.CompleteStream(wctx, model.ChatRequest{
+				UserID: alice.ID, BotID: fmt.Sprintf("ba-%d", idx+1), Target: aliceTarget, MaxTokens: 1000,
+				Messages: []model.ChatMessage{{Role: "user", Content: "alice-wait"}},
+			}, nil)
+			if errors.Is(cerr, model.ErrGrantBudgetExceeded) {
+				var gbe *model.GrantBudgetExceededError
+				if !errors.As(cerr, &gbe) || gbe.PauseReason != model.BudgetPauseReasonInFlight {
+					t.Errorf("waiter %d expected PauseReason=in_flight, got %v", idx, cerr)
+				}
+				timedOut.Add(1)
+			} else if errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, context.Canceled) {
+				if errors.Is(cerr, model.ErrBotModelUnavailable) {
+					t.Errorf("waiter %d context error must never match ErrBotModelUnavailable: %v", idx, cerr)
+				}
+				canceled.Add(1)
+			} else {
+				t.Errorf("waiter %d unexpected err: %v", idx, cerr)
+			}
+		}(i)
+	}
+
+	// Launch wake storm: 20 rapid NotifyGrantChanged + NotifyModelGrantsChanged while waiters are parked.
+	stormDone := make(chan struct{})
+	go func() {
+		defer close(stormDone)
+		for i := 0; i < 20; i++ {
+			router.NotifyGrantChanged(alice.ID, m.ID)
+			if i%5 == 0 {
+				router.NotifyModelGrantsChanged(m.ID)
+			}
+			time.Sleep(8 * time.Millisecond)
+		}
+	}()
+
+	// Meanwhile, Owner and Bob MUST both complete quickly without starvation.
+	for i := 0; i < 5; i++ {
+		octx, ocancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		if _, err := router.CompleteStream(octx, model.ChatRequest{
+			UserID: owner.ID, BotID: "bo", Target: ownerTarget, MaxTokens: 128,
+			Messages: []model.ChatMessage{{Role: "user", Content: "owner-call"}},
+		}, nil); err != nil {
+			ocancel()
+			t.Fatalf("owner call %d starved during Alice wake storm: %v", i, err)
+		}
+		ocancel()
+
+		bctx, bcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		if _, err := router.CompleteStream(bctx, model.ChatRequest{
+			UserID: bob.ID, BotID: "bb", Target: bobTarget, MaxTokens: 128,
+			Messages: []model.ChatMessage{{Role: "user", Content: "bob-call"}},
+		}, nil); err != nil {
+			bcancel()
+			t.Fatalf("bob call %d starved during Alice wake storm: %v", i, err)
+		}
+		bcancel()
+	}
+
+	waiterWG.Wait()
+	waiterElapsed := time.Since(waiterStart)
+	<-stormDone
+	closeGateOnce()
+	wg.Wait()
+
+	// Verify wake storm did NOT reset the 250ms waitTimeout.
+	if waiterElapsed > 1500*time.Millisecond {
+		t.Errorf("wake storm extended waiter lifetime far beyond 250ms waitTimeout: %v", waiterElapsed)
+	}
+	if timedOut.Load()+canceled.Load() != numWaiters {
+		t.Errorf("expected all %d waiters refused/canceled, got timedOut=%d canceled=%d", numWaiters, timedOut.Load(), canceled.Load())
+	}
+	if ownerHits.Load() != 5 || bobHits.Load() != 5 {
+		t.Errorf("owner=%d bob=%d, want 5/5", ownerHits.Load(), bobHits.Load())
+	}
+}
+
+// TestR2_OvershootBound20ConcurrentCalls verifies maximum overshoot under
+// 20 concurrent calls across large/small max_tokens and over-estimate actuals.
+func TestR2_OvershootBound20ConcurrentCalls(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		limit     int64
+		maxTokens int
+		perCall   int
+	}{
+		{"large_max_tokens", 10000, 9000, 9000},
+		{"small_max_tokens", 10000, 2000, 2000},
+		{"over_estimate_actual", 10000, 2000, 3500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				writeSSEUsageResponse(w, "ok", tc.perCall/2, tc.perCall-(tc.perCall/2), 0)
+			})
+			_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, tc.limit, model.BudgetPeriodDay)
+			target, _ := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+
+			var wg sync.WaitGroup
+			for i := 0; i < 20; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					_, _ = router.CompleteStream(ctx, model.ChatRequest{
+						UserID: alice.ID, BotID: fmt.Sprintf("b-%d", idx), Target: target,
+						MaxTokens: tc.maxTokens,
+						Messages:  []model.ChatMessage{{Role: "user", Content: "go"}},
+					}, nil)
+				}(i)
+			}
+			wg.Wait()
+
+			used, _ := st.QueryGrantPeriodSpend(ctx, alice.ID, m.ID, "2000-01-01", "2099-12-31")
+			overshoot := used - tc.limit
+			t.Logf("%s: limit=%d maxTok=%d perCall=%d hits=%d total_spend=%d overshoot=%d",
+				tc.name, tc.limit, tc.maxTokens, tc.perCall, hits.Load(), used, overshoot)
+			if tc.perCall <= tc.maxTokens && overshoot > int64(tc.maxTokens)+20 {
+				t.Errorf("%s: overshoot %d exceeded single-call bound %d (hits=%d)", tc.name, overshoot, tc.maxTokens, hits.Load())
+			}
+		})
+	}
+}
+
+// TestR2_ContextCancelDuringRevalidateReturnsContextError verifies that
+// context cancellation/timeout during granted or owner access verification
+// returns context.Canceled / context.DeadlineExceeded verbatim instead of
+// wrapping it into *model.BotModelUnavailableError (which would trigger silent
+// task-model fallback or false "Model unavailable" notices).
+func TestR2_ContextCancelDuringRevalidateReturnsContextError(t *testing.T) {
+	ctx := context.Background()
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSSEUsageResponse(w, "ok", 50, 20, 0)
+	})
+	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 10000, model.BudgetPeriodDay)
+
+	aliceTarget, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel alice: %v", err)
+	}
+	ownerTarget, err := router.ResolveBotModel(ctx, model.Pod{ID: "po", OwnerUserID: owner.ID}, model.Bot{ID: "bo", PodID: "po"}, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel owner: %v", err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if _, _, err := router.verifyGrantedAccess(cctx, aliceTarget, alice.ID); !errors.Is(err, context.Canceled) || errors.Is(err, model.ErrBotModelUnavailable) {
+		t.Fatalf("verifyGrantedAccess on canceled ctx = %v, want context.Canceled (not BotModelUnavailableError)", err)
+	}
+	if err := router.verifyAccessBeforeDispatch(cctx, ownerTarget, owner.ID, true); !errors.Is(err, context.Canceled) || errors.Is(err, model.ErrBotModelUnavailable) {
+		t.Fatalf("verifyAccessBeforeDispatch(owner) on canceled ctx = %v, want context.Canceled", err)
+	}
+	if _, err := router.ResolveBotModel(cctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat"); !errors.Is(err, context.Canceled) || errors.Is(err, model.ErrBotModelUnavailable) {
+		t.Fatalf("ResolveBotModel on canceled ctx = %v, want context.Canceled", err)
+	}
+}
+
+// TestR2_WaiterCapRefusesExcessWaitersImmediately verifies that at most
+// maxBudgetReserveWaiters (32) waiters may park per (spender, model); callers
+// above the cap fail fast with GrantBudgetExceededError (PauseReason=in_flight)
+// instead of sleeping for waitTimeout or piling up unbounded goroutines.
+func TestR2_WaiterCapRefusesExcessWaitersImmediately(t *testing.T) {
+	ctx := context.Background()
+	streamGate := make(chan struct{})
+	firstEntered := make(chan struct{}, 1)
+
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case firstEntered <- struct{}{}:
+			<-streamGate
+		default:
+		}
+		writeSSEUsageResponse(w, "ok", 50, 20, 0)
+	})
+	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 1000, model.BudgetPeriodDay)
+	// Long waitTimeout so fast-refused excess waiters are unmistakably distinguished.
+	router.SetBudgetWaitTimeout(5 * time.Second)
+
+	target, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel: %v", err)
+	}
+
+	var firstWG sync.WaitGroup
+	firstWG.Add(1)
+	go func() {
+		defer firstWG.Done()
+		_, _ = router.CompleteStream(ctx, model.ChatRequest{
+			UserID: alice.ID, BotID: "b0", Target: target, MaxTokens: 1000,
+			Messages: []model.ChatMessage{{Role: "user", Content: "first"}},
+		}, nil)
+	}()
+	<-firstEntered
+
+	// Park exactly maxBudgetReserveWaiters (32) waiters.
+	parkCtx, parkCancel := context.WithCancel(ctx)
+	var parkedWG sync.WaitGroup
+	for i := 0; i < maxBudgetReserveWaiters; i++ {
+		parkedWG.Add(1)
+		go func(idx int) {
+			defer parkedWG.Done()
+			_, _ = router.CompleteStream(parkCtx, model.ChatRequest{
+				UserID: alice.ID, BotID: fmt.Sprintf("w-%d", idx), Target: target, MaxTokens: 1000,
+				Messages: []model.ChatMessage{{Role: "user", Content: "wait"}},
+			}, nil)
+		}(i)
+	}
+
+	// Wait until all 32 waiters have actually parked in gs.waiters.
+	gs := router.budget.stateFor(budgetGrantKey{spenderUserID: alice.ID, modelRowID: m.ID})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		gs.mu.Lock()
+		w := gs.waiters
+		gs.mu.Unlock()
+		if w == maxBudgetReserveWaiters {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	gs.mu.Lock()
+	gotWaiters := gs.waiters
+	gs.mu.Unlock()
+	if gotWaiters != maxBudgetReserveWaiters {
+		parkCancel()
+		close(streamGate)
+		parkedWG.Wait()
+		firstWG.Wait()
+		t.Fatalf("expected %d parked waiters, got %d", maxBudgetReserveWaiters, gotWaiters)
+	}
+
+	// The 33rd caller MUST be refused immediately (far under the 5s waitTimeout).
+	start := time.Now()
+	_, err = router.CompleteStream(ctx, model.ChatRequest{
+		UserID: alice.ID, BotID: "overflow", Target: target, MaxTokens: 1000,
+		Messages: []model.ChatMessage{{Role: "user", Content: "excess"}},
+	}, nil)
+	elapsed := time.Since(start)
+
+	parkCancel()
+	parkedWG.Wait()
+	close(streamGate)
+	firstWG.Wait()
+
+	if !errors.Is(err, model.ErrGrantBudgetExceeded) {
+		t.Fatalf("excess waiter err = %v, want ErrGrantBudgetExceeded", err)
+	}
+	var gbe *model.GrantBudgetExceededError
+	if !errors.As(err, &gbe) || gbe.PauseReason != model.BudgetPauseReasonInFlight {
+		t.Fatalf("excess waiter PauseReason = %+v, want %q", gbe, model.BudgetPauseReasonInFlight)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("excess waiter took %v (expected immediate refusal below 5s waitTimeout)", elapsed)
+	}
+	// Verify waiter counter drained cleanly to 0 after cancellation.
+	gs.mu.Lock()
+	remaining := gs.waiters
+	gs.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("gs.waiters leaked: got %d, want 0", remaining)
+	}
+}
+
+// TestR2_HungStreamMaxHoldReleasesReserveAndUnblocksWaiter verifies that a
+// permanently hung upstream stream cannot hold a grant budget reservation
+// forever: maxCallHold cancels the call, settles estimated spend, releases the
+// reserve, and lets CheckBudgetHeadroom + waiting calls proceed cleanly.
+func TestR2_HungStreamMaxHoldReleasesReserveAndUnblocksWaiter(t *testing.T) {
+	ctx := context.Background()
+	var hits atomic.Int32
+	firstEntered := make(chan struct{}, 1)
+
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+			// Hang until client disconnects (simulating a permanently wedged upstream).
+			<-r.Context().Done()
+			return
+		}
+		writeSSEUsageResponse(w, "recovered-ok", 40, 20, 0)
+	})
+
+	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 500, model.BudgetPeriodDay)
+	router.SetBudgetMaxCallDuration(180 * time.Millisecond)
+	router.SetBudgetWaitTimeout(2 * time.Second)
+
+	target, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel: %v", err)
+	}
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, cerr := router.CompleteStream(ctx, model.ChatRequest{
+			UserID: alice.ID, BotID: "b1", Target: target, MaxTokens: 400,
+			Messages: []model.ChatMessage{{Role: "user", Content: "hung call"}},
+		}, nil)
+		firstErrCh <- cerr
+	}()
+	<-firstEntered
+
+	// While call 1 is wedged, CheckBudgetHeadroom MUST report in_flight refusal.
+	herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target)
+	var hgbe *model.GrantBudgetExceededError
+	if !errors.As(herr, &hgbe) || hgbe.PauseReason != model.BudgetPauseReasonInFlight || !strings.Contains(hgbe.Reason, "in-flight") {
+		t.Fatalf("CheckBudgetHeadroom while hung = %v, want in-flight GrantBudgetExceededError", herr)
+	}
+
+	// Call 2 waits for Call 1's maxCallHold (180ms) to expire and settle, then succeeds!
+	resp2, err2 := router.CompleteStream(ctx, model.ChatRequest{
+		UserID: alice.ID, BotID: "b2", Target: target, MaxTokens: 400,
+		Messages: []model.ChatMessage{{Role: "user", Content: "call 2"}},
+	}, nil)
+	if err2 != nil {
+		t.Fatalf("Call 2 should succeed once hung Call 1 hits maxCallHold: %v", err2)
+	}
+	if resp2.Content != "recovered-ok" {
+		t.Fatalf("Call 2 content = %q, want recovered-ok", resp2.Content)
+	}
+
+	err1 := <-firstErrCh
+	if !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("hung Call 1 err = %v, want context.DeadlineExceeded", err1)
+	}
+	if herr2 := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target); herr2 != nil {
+		t.Fatalf("CheckBudgetHeadroom after both settled = %v, want nil", herr2)
+	}
+}

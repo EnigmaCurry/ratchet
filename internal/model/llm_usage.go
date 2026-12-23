@@ -333,6 +333,7 @@ type BotBudgetPause struct {
 	SpenderID    string    `json:"-"`
 	LLMModelID   string    `json:"llm_model_id"`
 	Purpose      string    `json:"purpose,omitempty"` // "chat" | "vision"
+	PauseReason  string    `json:"pause_reason,omitempty"` // "exhausted" | "in_flight"
 	ModelLabel   string    `json:"model_label,omitempty"`
 	BudgetPeriod string    `json:"budget_period"`
 	TokenLimit   int64     `json:"token_limit"`

@@ -90,6 +90,37 @@ func (r *Router) SetBudgetWaitTimeout(d time.Duration) {
 	r.budget.setWaitTimeout(d)
 }
 
+// SetBudgetMaxCallDuration overrides the upper bound on how long a single
+// budgeted upstream call may hold a reservation (intended for deterministic
+// tests; defaults to 30 m).
+func (r *Router) SetBudgetMaxCallDuration(d time.Duration) {
+	if r == nil || r.budget == nil {
+		return
+	}
+	r.budget.setMaxCallHold(d)
+}
+
+// CheckBudgetHeadroom checks BOTH settled spend and in-flight reservations
+// against target's grant budget (used by the actor pause-resume sweeper so
+// wait-timeout pauses do not flap while other calls still hold headroom).
+func (r *Router) CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error {
+	if r == nil || target == nil {
+		return nil
+	}
+	r.mu.Lock()
+	fn := r.budgetChecker
+	r.mu.Unlock()
+	if fn != nil {
+		if err := fn(ctx, spenderUserID, target); err != nil {
+			return err
+		}
+	}
+	if r.budget != nil {
+		return r.budget.CheckHeadroom(ctx, spenderUserID, botID, target)
+	}
+	return nil
+}
+
 // NotifyGrantChanged wakes any callers waiting on a budget reservation for
 // (spenderUserID, modelRowID) so raises, removals, or revocations take effect
 // immediately without waiting for in-flight calls to finish.
@@ -309,6 +340,13 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 		}
 	}
 
+	callCtx := ctx
+	if res != nil && r.budget != nil {
+		var callCancel context.CancelFunc
+		callCtx, callCancel = context.WithTimeout(ctx, r.budget.getMaxCallHold())
+		defer callCancel()
+	}
+
 	var preCheck func(context.Context) error
 	var afterDispatch func(model.ChatRequest, model.ChatResponse, time.Duration, error)
 	var onDrop func()
@@ -331,7 +369,7 @@ func (r *Router) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 			}
 		}
 	}
-	return pool.completeStreamWithLifecycle(ctx, req, preCheck, afterDispatch, onDrop, onDelta)
+	return pool.completeStreamWithLifecycle(callCtx, req, preCheck, afterDispatch, onDrop, onDelta)
 }
 
 func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.ChatRequest, resp model.ChatResponse, dur time.Duration, callErr error, res *budgetReservation) {
@@ -431,7 +469,20 @@ func (r *Router) recordCompletedCallUsage(target *model.LLMTarget, req model.Cha
 	}
 }
 
+func contextErr(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
 func (r *Router) verifyGrantedAccess(ctx context.Context, target *model.LLMTarget, reqUserID string) (string, *model.AccessibleLLMModel, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
 	modelID := strings.TrimSpace(target.ModelRowID)
 	callerID := strings.TrimSpace(target.CallerUserID)
 	if callerID == "" {
@@ -445,7 +496,17 @@ func (r *Router) verifyGrantedAccess(ctx context.Context, target *model.LLMTarge
 		}
 	}
 	caller, err := r.store.GetUser(ctx, callerID)
-	if err != nil || caller.Disabled {
+	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return "", nil, cerr
+		}
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the shared model is no longer available",
+		}
+	}
+	if caller.Disabled {
 		return "", nil, &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			Cause:      model.TaskFallbackCauseUnavailable,
@@ -453,7 +514,17 @@ func (r *Router) verifyGrantedAccess(ctx context.Context, target *model.LLMTarge
 		}
 	}
 	acc, err := r.store.GetAccessibleLLMModel(ctx, callerID, modelID)
-	if err != nil || acc == nil {
+	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return "", nil, cerr
+		}
+		return "", nil, &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the shared model is no longer available",
+		}
+	}
+	if acc == nil {
 		return "", nil, &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			Cause:      model.TaskFallbackCauseUnavailable,
@@ -490,6 +561,24 @@ func (r *Router) verifyGrantedAccess(ctx context.Context, target *model.LLMTarge
 // reserveGrantBudgetBeforeQueue validates live grant access and reserves any
 // active grant budget BEFORE acquiring an endpoint SFQ slot.
 func (r *Router) reserveGrantBudgetBeforeQueue(ctx context.Context, target *model.LLMTarget, req model.ChatRequest) (*budgetReservation, error) {
+	// Sample the grant state's monotonic generation BEFORE reading grant
+	// metadata from SQLite so any concurrent NotifyGrantChanged arriving
+	// between verifyGrantedAccess and Reserve's gs.mu.Lock() is detected and
+	// never becomes a lost wake-up.
+	var seenGen uint64
+	if r.budget != nil {
+		preCaller := strings.TrimSpace(target.CallerUserID)
+		if preCaller == "" {
+			preCaller = strings.TrimSpace(req.UserID)
+		}
+		preModel := strings.TrimSpace(target.ModelRowID)
+		if preCaller != "" && preModel != "" {
+			seenGen = r.budget.stateFor(budgetGrantKey{
+				spenderUserID: preCaller,
+				modelRowID:    preModel,
+			}).currentGen()
+		}
+	}
 	callerID, acc, err := r.verifyGrantedAccess(ctx, target, req.UserID)
 	if err != nil {
 		return nil, err
@@ -523,7 +612,7 @@ func (r *Router) reserveGrantBudgetBeforeQueue(ctx context.Context, target *mode
 		}
 		return freshAcc.TokenLimit, freshAcc.BudgetPeriod, true, nil
 	}
-	return r.budget.Reserve(ctx, callerID, target, acc.TokenLimit, acc.BudgetPeriod, req, revalidate)
+	return r.budget.Reserve(ctx, callerID, target, acc.TokenLimit, acc.BudgetPeriod, req, seenGen, revalidate)
 }
 
 // verifyTargetBeforeDispatch re-validates model/grant access (and budget check
@@ -566,8 +655,21 @@ func (r *Router) verifyAccessBeforeDispatch(ctx context.Context, target *model.L
 	if ownerID == "" {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	owner, err := r.store.GetUser(ctx, ownerID)
-	if err != nil || owner.Disabled {
+	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return cerr
+		}
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			Cause:      model.TaskFallbackCauseUnavailable,
+			Reason:     "the model is no longer available",
+		}
+	}
+	if owner.Disabled {
 		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			Cause:      model.TaskFallbackCauseUnavailable,
@@ -576,6 +678,9 @@ func (r *Router) verifyAccessBeforeDispatch(ctx context.Context, target *model.L
 	}
 	m, err := r.store.GetLLMModelForOwner(ctx, ownerID, modelID)
 	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return cerr
+		}
 		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			Cause:      model.TaskFallbackCauseUnavailable,
@@ -591,7 +696,18 @@ func (r *Router) verifyAccessBeforeDispatch(ctx context.Context, target *model.L
 		}
 	}
 	ep, err := r.store.GetLLMEndpointForOwner(ctx, ownerID, m.EndpointID)
-	if err != nil || !ep.Enabled || ep.BaseURL != target.BaseURL {
+	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return cerr
+		}
+		return &model.BotModelUnavailableError{
+			ModelRowID: modelID,
+			ModelLabel: modelDisplayLabel(m),
+			Cause:      model.TaskFallbackCauseEndpointDisabled,
+			Reason:     "its endpoint was deleted, disabled, or changed",
+		}
+	}
+	if !ep.Enabled || ep.BaseURL != target.BaseURL {
 		return &model.BotModelUnavailableError{
 			ModelRowID: modelID,
 			ModelLabel: modelDisplayLabel(m),
@@ -716,6 +832,9 @@ func targetPoolHash(baseURL, apiKey string, headers map[string]string, maxConc i
 //     - Owning user's Account Default model (user_settings.default_llm_model_id),
 //     failing closed if missing/disabled/inaccessible.
 func (r *Router) ResolveBotModel(ctx context.Context, pod model.Pod, bot model.Bot, purpose string) (*model.LLMTarget, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if purpose != "vision" {
 		purpose = "chat"
 	}
@@ -817,6 +936,9 @@ func (r *Router) resolveExplicitModel(ctx context.Context, ownerUserID, botID, c
 	}
 	acc, err := r.store.GetAccessibleLLMModel(ctx, ownerUserID, chosenID)
 	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return nil, cerr
+		}
 		return nil, &model.BotModelUnavailableError{
 			BotID:      botID,
 			ModelRowID: chosenID,
@@ -874,7 +996,13 @@ func (r *Router) resolveExplicitModel(ctx context.Context, ownerUserID, botID, c
 func (r *Router) resolveStandardBotModel(ctx context.Context, ownerUserID string, bot model.Bot, purpose string) (*model.LLMTarget, error) {
 	var us *model.UserSettings
 	if r.store != nil && ownerUserID != "" {
-		us, _ = r.store.GetUserSettings(ctx, ownerUserID)
+		var uerr error
+		us, uerr = r.store.GetUserSettings(ctx, ownerUserID)
+		if uerr != nil {
+			if cerr := contextErr(ctx, uerr); cerr != nil {
+				return nil, cerr
+			}
+		}
 	}
 
 	// 1. Explicit bot model selection (FAIL CLOSED if unavailable).
@@ -888,6 +1016,9 @@ func (r *Router) resolveStandardBotModel(ctx context.Context, ownerUserID string
 			visDefID := strings.TrimSpace(us.DefaultVisionLLMModelID)
 			acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, visDefID)
 			if aerr != nil {
+				if cerr := contextErr(ctx, aerr); cerr != nil {
+					return nil, cerr
+				}
 				return nil, &model.BotModelUnavailableError{
 					BotID:            bot.ID,
 					ModelRowID:       visDefID,
@@ -957,6 +1088,9 @@ func (r *Router) resolveStandardBotModel(ctx context.Context, ownerUserID string
 	defID := strings.TrimSpace(us.DefaultLLMModelID)
 	acc, aerr := r.store.GetAccessibleLLMModel(ctx, ownerUserID, defID)
 	if aerr != nil {
+		if cerr := contextErr(ctx, aerr); cerr != nil {
+			return nil, cerr
+		}
 		return nil, &model.BotModelUnavailableError{
 			BotID:            bot.ID,
 			ModelRowID:       defID,
@@ -1053,6 +1187,9 @@ func (r *Router) buildTarget(ctx context.Context, acc *model.AccessibleLLMModel,
 	if r.store != nil {
 		owner, err := r.store.GetUser(ctx, ep.OwnerUserID)
 		if err != nil {
+			if cerr := contextErr(ctx, err); cerr != nil {
+				return nil, cerr
+			}
 			if acc.Granted {
 				return nil, &model.BotModelUnavailableError{
 					ModelRowID: m.ID,

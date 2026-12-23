@@ -17,6 +17,17 @@ import (
 // reservation to settle before failing closed with GrantBudgetExceededError.
 const defaultBudgetReserveWaitTimeout = 30 * time.Second
 
+// defaultBudgetReserveMaxHold bounds how long a single budgeted upstream call
+// may hold a reservation (and SFQ slot) before its context is cancelled so a
+// hung or endlessly trickling upstream stream can never pin a grantee's budget
+// forever.
+const defaultBudgetReserveMaxHold = 30 * time.Minute
+
+// maxBudgetReserveWaiters caps concurrent parked waiters per (spender, model)
+// grant so one grantee cannot accumulate unbounded waiting goroutines or
+// thundering-herd SQLite queries on broadcast.
+const maxBudgetReserveWaiters = 32
+
 type budgetGrantKey struct {
 	spenderUserID string
 	modelRowID    string
@@ -24,6 +35,8 @@ type budgetGrantKey struct {
 
 type budgetGrantState struct {
 	mu          sync.Mutex
+	gen         uint64           // monotonic; bumped in broadcastLocked to eliminate lost wake-ups
+	waiters     int              // active waiting Reserve() calls for this grant
 	reserved    map[string]int64 // periodKey -> sum of in-flight reservations
 	unpersisted map[string]int64 // periodKey -> settled tokens whose DB insert failed
 	notifyCh    chan struct{}    // closed & replaced on every settle/cancel/grant change
@@ -38,8 +51,16 @@ func newBudgetGrantState() *budgetGrantState {
 }
 
 func (gs *budgetGrantState) broadcastLocked() {
+	gs.gen++
 	close(gs.notifyCh)
 	gs.notifyCh = make(chan struct{})
+}
+
+func (gs *budgetGrantState) currentGen() uint64 {
+	gs.mu.Lock()
+	g := gs.gen
+	gs.mu.Unlock()
+	return g
 }
 
 type budgetReservation struct {
@@ -86,6 +107,7 @@ type budgetTracker struct {
 	clock       func() time.Time
 	onNotice    func(model.LLMBudgetNotice)
 	waitTimeout time.Duration
+	maxCallHold time.Duration
 
 	mu       sync.Mutex
 	states   map[budgetGrantKey]*budgetGrantState
@@ -98,6 +120,7 @@ func newBudgetTracker(st model.Store) *budgetTracker {
 		store:       st,
 		clock:       func() time.Time { return time.Now().UTC() },
 		waitTimeout: defaultBudgetReserveWaitTimeout,
+		maxCallHold: defaultBudgetReserveMaxHold,
 		states:      map[budgetGrantKey]*budgetGrantState{},
 		closedCh:    make(chan struct{}),
 	}
@@ -138,6 +161,32 @@ func (b *budgetTracker) getWaitTimeout() time.Duration {
 	b.mu.Unlock()
 	if d <= 0 {
 		return defaultBudgetReserveWaitTimeout
+	}
+	return d
+}
+
+func (b *budgetTracker) setMaxCallHold(d time.Duration) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if d <= 0 {
+		b.maxCallHold = defaultBudgetReserveMaxHold
+	} else {
+		b.maxCallHold = d
+	}
+	b.mu.Unlock()
+}
+
+func (b *budgetTracker) getMaxCallHold() time.Duration {
+	if b == nil {
+		return defaultBudgetReserveMaxHold
+	}
+	b.mu.Lock()
+	d := b.maxCallHold
+	b.mu.Unlock()
+	if d <= 0 {
+		return defaultBudgetReserveMaxHold
 	}
 	return d
 }
@@ -248,9 +297,36 @@ func budgetExceededError(botID, modelRowID, modelLabel, period string, limit, us
 		TokenLimit:   limit,
 		TokensUsed:   used,
 		ResetAt:      resetAt.UTC(),
+		PauseReason:  model.BudgetPauseReasonExhausted,
 		Reason: fmt.Sprintf("%d / %d tokens used this %s (resets %s UTC)",
 			used, limit, period, resetAt.UTC().Format("2006-01-02 15:04")),
 	}
+}
+
+func budgetInFlightExceededError(botID, modelRowID, modelLabel, period string, limit, used int64, resetAt time.Time) *model.GrantBudgetExceededError {
+	return &model.GrantBudgetExceededError{
+		BotID:        strings.TrimSpace(botID),
+		ModelRowID:   strings.TrimSpace(modelRowID),
+		ModelLabel:   strings.TrimSpace(modelLabel),
+		BudgetPeriod: period,
+		TokenLimit:   limit,
+		TokensUsed:   used,
+		ResetAt:      resetAt.UTC(),
+		PauseReason:  model.BudgetPauseReasonInFlight,
+		Reason: fmt.Sprintf("in-flight calls are holding remaining budget headroom (%d / %d tokens settled this %s; resets %s UTC)",
+			used, limit, period, resetAt.UTC().Format("2006-01-02 15:04")),
+	}
+}
+
+func minCallReserveTokens(target *model.LLMTarget) int64 {
+	maxTok := 0
+	if target != nil && target.MaxTokens > 0 {
+		maxTok = target.MaxTokens
+	}
+	if maxTok <= 0 {
+		maxTok = config.DefaultLLMMaxTokens
+	}
+	return int64(maxTok)
 }
 
 func estimateCallReserveTokens(req model.ChatRequest, target *model.LLMTarget) int64 {
@@ -309,11 +385,62 @@ func (b *budgetTracker) Check(ctx context.Context, spenderUserID, botID string, 
 	return nil
 }
 
+// CheckHeadroom checks BOTH settled spend AND in-flight reservations against
+// the grant budget (used by the actor's pause-resume sweeper so a bot paused
+// because in-flight calls held remaining headroom does not flap awake and time
+// out repeatedly while those calls are still streaming).
+func (b *budgetTracker) CheckHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error {
+	if b == nil || b.store == nil || target == nil {
+		return nil
+	}
+	if !target.Granted || target.GrantTokenLimit <= 0 {
+		return nil
+	}
+	spender := strings.TrimSpace(spenderUserID)
+	modelID := strings.TrimSpace(target.ModelRowID)
+	if spender == "" || modelID == "" || spender == strings.TrimSpace(target.OwnerUserID) {
+		return nil
+	}
+	periodKey, fromDay, toDay, resetAt, ok := model.BudgetPeriodWindow(target.GrantBudgetPeriod, b.nowUTC())
+	if !ok {
+		return nil
+	}
+	dbUsed, err := b.store.QueryGrantPeriodSpend(ctx, spender, modelID, fromDay, toDay)
+	if err != nil {
+		if cerr := contextErr(ctx, err); cerr != nil {
+			return cerr
+		}
+		log.Printf("llm budget: headroom query failed for spender=%s model=%s: %v", spender, modelID, err)
+		return nil
+	}
+	gs := b.stateFor(budgetGrantKey{spenderUserID: spender, modelRowID: modelID})
+	gs.mu.Lock()
+	used := satAddInt64(dbUsed, gs.unpersisted[periodKey])
+	reserved := gs.reserved[periodKey]
+	gs.mu.Unlock()
+
+	if used >= target.GrantTokenLimit {
+		b.maybeEmitNotice(ctx, target.OwnerUserID, spender, modelID, target.EffectiveName(), target.GrantBudgetPeriod, periodKey, resetAt, used, target.GrantTokenLimit)
+		return budgetExceededError(botID, modelID, target.EffectiveName(), target.GrantBudgetPeriod, target.GrantTokenLimit, used, resetAt)
+	}
+	if reserved > 0 {
+		minNeed := minCallReserveTokens(target)
+		if satAddInt64(used, reserved) >= target.GrantTokenLimit ||
+			satAddInt64(satAddInt64(used, reserved), minNeed) > target.GrantTokenLimit {
+			return budgetInFlightExceededError(botID, modelID, target.EffectiveName(), target.GrantBudgetPeriod, target.GrantTokenLimit, used, resetAt)
+		}
+	}
+	return nil
+}
+
 // Reserve atomically checks and reserves estimated spend for a granted model
 // call BEFORE entering any endpoint SFQ queue. When another call is in flight
 // and admitting this call could cause multi-call overshoot (reserved > 0 and
 // used + reserved + estTokens > limit), Reserve waits outside the SFQ slot for
-// up to waitTimeout, re-verifying live access via revalidate on every wakeup.
+// up to waitTimeout (with at most maxBudgetReserveWaiters parked per grant),
+// re-verifying live access via revalidate on every wakeup and checking a
+// monotonic generation counter to prevent lost wake-ups. All SQLite queries
+// execute outside gs.mu.
 func (b *budgetTracker) Reserve(
 	ctx context.Context,
 	spenderUserID string,
@@ -321,6 +448,7 @@ func (b *budgetTracker) Reserve(
 	limit int64,
 	period string,
 	req model.ChatRequest,
+	initialGen uint64,
 	revalidate budgetRevalidateFunc,
 ) (*budgetReservation, error) {
 	if b == nil || b.store == nil || target == nil || !target.Granted || limit <= 0 {
@@ -336,18 +464,42 @@ func (b *budgetTracker) Reserve(
 	gs := b.stateFor(key)
 	estTokens := estimateCallReserveTokens(req, target)
 
+	seenGen := initialGen
+	waitDeadline := time.Now().Add(b.getWaitTimeout())
 	var waitTimer *time.Timer
+	countedAsWaiter := false
 	defer func() {
 		if waitTimer != nil {
 			waitTimer.Stop()
 		}
+		if countedAsWaiter {
+			gs.mu.Lock()
+			if gs.waiters > 0 {
+				gs.waiters--
+			}
+			gs.mu.Unlock()
+		}
 	}()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		now := b.nowUTC()
 		periodKey, fromDay, toDay, resetAt, ok := model.BudgetPeriodWindow(period, now)
 		if !ok {
 			return nil, nil
+		}
+
+		// Execute SQLite spend query outside gs.mu to avoid holding the grant
+		// mutex across SQLite I/O or contention.
+		dbUsed, err := b.store.QueryGrantPeriodSpend(ctx, spender, modelID, fromDay, toDay)
+		if err != nil {
+			if cerr := contextErr(ctx, err); cerr != nil {
+				return nil, cerr
+			}
+			log.Printf("llm budget: reserve spend query failed for spender=%s model=%s: %v", spender, modelID, err)
+			return nil, fmt.Errorf("llm budget: check grant spend: %w", err)
 		}
 
 		gs.mu.Lock()
@@ -362,14 +514,32 @@ func (b *budgetTracker) Reserve(
 			}
 		}
 
-		dbUsed, err := b.store.QueryGrantPeriodSpend(ctx, spender, modelID, fromDay, toDay)
-		if err != nil {
-			gs.mu.Unlock()
-			log.Printf("llm budget: reserve spend query failed for spender=%s model=%s: %v", spender, modelID, err)
-			return nil, fmt.Errorf("llm budget: check grant spend: %w", err)
-		}
 		used := satAddInt64(dbUsed, gs.unpersisted[periodKey])
 		reserved := gs.reserved[periodKey]
+
+		// If a broadcast (settle, cancel, or grant/budget mutation) happened
+		// since seenGen was sampled before our grant read / spend query, loop
+		// immediately to revalidate instead of acting on stale state or
+		// sleeping past a lost wake-up.
+		if gs.gen != seenGen {
+			gs.mu.Unlock()
+			if !time.Now().Before(waitDeadline) {
+				return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+			}
+			seenGen = gs.currentGen()
+			if revalidate != nil {
+				freshLimit, freshPeriod, stillBudgeted, verr := revalidate(ctx)
+				if verr != nil {
+					return nil, verr
+				}
+				if !stillBudgeted {
+					return nil, nil
+				}
+				limit = freshLimit
+				period = freshPeriod
+			}
+			continue
+		}
 
 		if used >= limit {
 			gs.mu.Unlock()
@@ -399,15 +569,32 @@ func (b *budgetTracker) Reserve(
 			}, nil
 		}
 
+		// Enforce per-(spender, model) waiter cap before parking.
+		if !countedAsWaiter {
+			if gs.waiters >= maxBudgetReserveWaiters {
+				gs.mu.Unlock()
+				return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+			}
+			gs.waiters++
+			countedAsWaiter = true
+		}
+
+		rem := time.Until(waitDeadline)
+		if rem <= 0 {
+			gs.mu.Unlock()
+			return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+		}
+
 		waitCh := gs.notifyCh
 		gs.mu.Unlock()
 
 		if waitTimer == nil {
-			waitTimer = time.NewTimer(b.getWaitTimeout())
+			waitTimer = time.NewTimer(rem)
 		}
 
 		select {
 		case <-waitCh:
+			seenGen = gs.currentGen()
 			if revalidate != nil {
 				freshLimit, freshPeriod, stillBudgeted, verr := revalidate(ctx)
 				if verr != nil {
@@ -420,7 +607,7 @@ func (b *budgetTracker) Reserve(
 				period = freshPeriod
 			}
 		case <-waitTimer.C:
-			return nil, budgetExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+			return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-b.closedCh:

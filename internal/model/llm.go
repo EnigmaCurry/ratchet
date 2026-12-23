@@ -43,6 +43,13 @@ var (
 	ErrGrantBudgetExceeded = errors.New("shared LLM model budget exhausted")
 )
 
+const (
+	// Budget pause reasons distinguish settled exhaustion from temporary
+	// reservation wait timeouts / waiter-cap refusals while other calls run.
+	BudgetPauseReasonExhausted = "exhausted"
+	BudgetPauseReasonInFlight  = "in_flight"
+)
+
 // GrantBudgetExceededError wraps ErrGrantBudgetExceeded with model context.
 // It intentionally does NOT match ErrBotModelUnavailable or ErrNoLLMConfigured
 // so task fallback never silently switches models on budget exhaustion.
@@ -54,6 +61,7 @@ type GrantBudgetExceededError struct {
 	TokenLimit   int64
 	TokensUsed   int64
 	ResetAt      time.Time
+	PauseReason  string // BudgetPauseReasonExhausted | BudgetPauseReasonInFlight
 	Reason       string
 }
 
@@ -65,10 +73,14 @@ func (e *GrantBudgetExceededError) Error() string {
 	if label == "" {
 		label = "shared model"
 	}
-	if e.Reason != "" {
-		return fmt.Sprintf("budget exhausted for %s: %s", label, e.Reason)
+	prefix := "budget exhausted for "
+	if e.PauseReason == BudgetPauseReasonInFlight {
+		prefix = "budget headroom held by in-flight calls for "
 	}
-	return fmt.Sprintf("budget exhausted for %s", label)
+	if e.Reason != "" {
+		return fmt.Sprintf("%s%s: %s", prefix, label, e.Reason)
+	}
+	return prefix + label
 }
 
 func (e *GrantBudgetExceededError) Is(target error) bool {
