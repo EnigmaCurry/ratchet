@@ -66,11 +66,15 @@ its own name and renews it by itself. `acme-dns` needs no inbound port. `files`
 is the fallback for a private CA, or for a host that cannot use ACME. Renewing
 the certificate is then up to you.
 
-**Do not copy a shared wildcard private key onto the Ratchet host.** Anyone who
-gets that key can impersonate every name the wildcard covers, not only Ratchet.
-Issue a certificate for Ratchet's hostname alone, with its own key. (Pod Preview
-does need a wildcard; issue one for the preview domain only, see
-[Pod Preview](#pod-preview).)
+Ratchet loads one certificate and key and uses them for every name it serves. So
+that one certificate must cover Ratchet's hostname and, if you use
+[Pod Preview](#pod-preview), the preview wildcard too: for example both
+`ratchet.example.com` and `*.ratchet-preview.example.com`.
+
+**Do not copy a private key that other services share, such as your site-wide
+wildcard key, onto the Ratchet host.** Anyone who gets that key can impersonate
+every name its certificate covers, not only Ratchet. Issue a certificate for this
+host, with exactly the names above and a key used nowhere else.
 
 `files` mode needs both paths, and Ratchet refuses to start if either is empty:
 
@@ -86,12 +90,14 @@ holds the server certificate followed by any intermediates.
 
 - **Where to put the files.** With Docker Compose and Podman the paths are the
   ones *inside the container*. Use `/data/tls`: it is in the persistent data
-  volume, and `just reset` keeps it. The standalone binary takes any path on the
-  host.
+  volume, and `just reset` keeps it. The standalone binary takes an
+  absolute path on the host, but not under `/tmp`: the generated system service
+  has a private one.
 - **They must exist before the first start in `files` mode.** Ratchet loads the
   pair at startup and exits if a file is missing or unreadable, or if the key
-  does not match. The container (or systemd unit) then restarts in a loop until
-  you fix it.
+  does not match. The container (or systemd unit) then restarts in a loop. With
+  Podman or the standalone binary, put the files in place and the next restart
+  picks them up; for Docker see below.
 - **The key must be readable by the user Ratchet runs as**, which is not root.
   In the Docker image that is `ratchet`; with Podman it is your own user on the
   host; for the standalone system service it is the unit's `User=`. Make the key
@@ -117,6 +123,11 @@ docker exec -i ratchet-ratchet-1 sh -c 'umask 077 && cat > /data/tls/privkey.pem
 Then set `RATCHET_TLS_MODE=files` and the two paths (`just config`), and run
 `just install` again.
 
+If the container is already restarting because the files are missing or wrong,
+`docker exec` cannot get in. Go back to `RATCHET_TLS_MODE=selfsigned` and run
+`just install`: the new container starts with a self-signed certificate, on the
+same data volume. Then copy the files in and switch to `files` as above.
+
 **Podman.** `/data` is a directory on the host, so put the files there before you
 install:
 
@@ -129,9 +140,21 @@ install -m 600 privkey.pem ~/.local/share/ratchet-podman/data/tls/
 Then set the mode and the two `/data/tls/...` paths with `just config` and run
 `just install`. The installer refuses `files` mode if either path is empty.
 
-**Standalone.** `ratchet --env-file ... doctor` checks that the pair loads and
-when it expires. Run it as the service's user, so that it also proves the key is
-readable.
+**Standalone.** `ratchet doctor` checks that the pair loads and when it expires.
+Only a run as the service's user also proves that this user can read the key. A
+`--user` service runs as you, so step 3 above already covers it. For the system
+service, plain `sudo -u ratchet` does not work, because `ratchet init` makes the
+env file readable only by the user who ran it. Let systemd read that file, as it
+does for the service itself, once the service's user and data directory exist:
+
+```bash
+sudo systemd-run --pipe --wait --uid=ratchet \
+  -p EnvironmentFile=/etc/ratchet/ratchet.env /usr/local/bin/ratchet doctor
+```
+
+Look for `[PASS] tls-files`. The files' directory must be open to that user too:
+do not put them under `/etc/ratchet` if `ratchet init` created it, because it
+makes that directory mode `0700`.
 
 ### First-boot passkey enrollment & inviting users
 
@@ -550,7 +573,7 @@ hostname. Each Pod port gets a hostname of its own,
    | `RATCHET_TLS_MODE` | What to do |
    | --- | --- |
    | `acme-dns` | Publish a second CNAME, `_acme-challenge.ratchet-preview.example.com`, pointing at the same acme-dns target as the first. `ratchet tls acme-dns register` (or `just acme-dns`) prints both records and `ratchet tls acme-dns check` (or `just acme-dns check`) verifies both. The main certificate does not wait for the preview one. |
-   | `files` | Supply a certificate that covers both names. Ratchet logs a warning at startup if it does not. |
+   | `files` | Supply one certificate that covers both names: Ratchet loads only one. Ratchet logs a warning at startup if it does not. |
    | `selfsigned` | Nothing: the wildcard is added to the generated certificate. Browsers ask you to accept it once per preview hostname; the Preview view links to the address when it cannot connect. |
    | `acme-alpn` | Not possible: TLS-ALPN-01 cannot issue wildcards, and Ratchet refuses to start. Switch to `acme-dns`. |
 
