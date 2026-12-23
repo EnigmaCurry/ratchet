@@ -42,7 +42,7 @@ func TestAccountLLMModalBudgetAndShareVM(t *testing.T) {
 		slice("function renderHeader()", "function headerNameBelowFloor(h)"),
 		`let llmRemoteSyncInFlight = false;`,
 		`let llmRemoteSyncPending = false;`,
-		`let accountLLMCache = null;`,
+		`var accountLLMCache = null;`,
 		`const accountLLMUsageGuard = createUsageRequestGuard();`,
 		slice("async function handleAccountLLMChangedRemote()", "if (llmSyncChannel)"),
 		slice("let accountLLMUsageRange =", "async function confirmAccountLLMDelete("),
@@ -80,6 +80,7 @@ class MiniEl {
     this.value = attrs.value !== undefined ? attrs.value : "";
     this.hidden = "hidden" in attrs;
     this.validity = { badInput: false };
+    this.focus = () => { focusedEl = this; };
     this.classList = {
       toggle: (cls, force) => {
         const set = new Set(String(this.attrs.class || "").split(/\s+/).filter(Boolean));
@@ -214,6 +215,9 @@ function parseMiniHTML(html, rootParent) {
 
 const headerEl = new MiniEl("header", { id: "header" });
 const modalRoot = new MiniEl("div", { id: "modal-root" });
+let focusedEl = null;
+let confirmAnswer = true;
+const confirmPrompts = [];
 let activeModal = null;
 let lastOpenModalOpts = null;
 const apiCalls = [];
@@ -234,6 +238,10 @@ const sb = {
   state,
   console,
   CSS: { escape: (s) => String(s) },
+  confirm: (msg) => {
+    confirmPrompts.push(String(msg));
+    return confirmAnswer;
+  },
   $: (sel) => (sel === "#header" ? headerEl : sel === "#modal-root" ? modalRoot : null),
   displayNameForMe: (m) => (m && (m.display_name || m.username)) || "User",
   isAdmin: () => Boolean(state.me && String(state.me.role || "").toLowerCase() === "admin"),
@@ -341,8 +349,13 @@ vm.runInContext(codeFromGo, sb);
   assert.equal(nonAdminMB.querySelector('[data-llm-modal-tab="shared_usage"]'), null, "non-admin must not see Shared Usage tab");
 
   // D2: Share modal rejects "500k", badInput, and blank-on-edit with inline error & 0 API writes;
-  // explicit Remove Budget sends token_limit: 0.
+  // Save Budget restores focus; Remove Budget requires confirm and restores focus.
   state.me = { id: "u-admin", username: "admin", display_name: "Admin", role: "admin", llm_ready: true };
+  mockAccountLLM = {
+    can_share_models: true,
+    models: [{ id: "m1", display_name: "Model Shared Primary", model_id: "qwen", enabled: true }],
+  };
+  sb.accountLLMCache = mockAccountLLM;
   mockGrantsResp = {
     grants: [{ grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 500, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" }],
     users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
@@ -358,6 +371,7 @@ vm.runInContext(codeFromGo, sb);
   const errEl = shareMB.querySelector('[data-budget-error-for="u-bob"]');
   assert.ok(limInput && saveBtn && removeBtn && errEl, "Share modal grant row controls missing");
   assert.equal(limInput.attrs.type, "text", "budget limit input should be type=text with inputmode=numeric");
+  assert.ok(removeBtn.classList.contains("llm-remove-budget-btn"), "Remove Budget must use distinct llm-remove-budget-btn styling");
 
   // Invalid "500k" -> 0 PUTs, inline error shown.
   limInput.value = "500k";
@@ -384,7 +398,8 @@ vm.runInContext(codeFromGo, sb);
   assert.equal(apiCalls.filter((c) => c.method === "POST").length, 0, "invalid initial budget must NOT send POST");
   assert.equal(newErrEl.hidden, false, "inline error must be shown for invalid initial budget");
 
-  // Valid digits "2500" -> sends PUT token_limit: 2500.
+  // Valid digits "2500" -> sends PUT token_limit: 2500 AND restores focus to Save Budget button on that row.
+  focusedEl = null;
   limInput.value = "2500";
   saveBtn.dispatch("click");
   await new Promise((r) => setImmediate(r));
@@ -392,15 +407,30 @@ vm.runInContext(codeFromGo, sb);
   const puts = apiCalls.filter((c) => c.method === "PUT");
   assert.equal(puts.length, 1);
   assert.deepEqual({ ...puts[0].body }, { token_limit: 2500, budget_period: "day" });
+  assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob", "focus must be restored to Save Budget on acted-on row after Save");
 
-  // Explicit Remove Budget button -> sends PUT token_limit: 0.
+  // Remove Budget canceled via confirm() -> 0 PUTs, prompt names user and model.
+  confirmPrompts.length = 0;
+  confirmAnswer = false;
   const removeBtn2 = activeModal.querySelector(".modal-body").querySelector('[data-llm-remove-budget="u-bob"]');
+  removeBtn2.dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(confirmPrompts.length, 1);
+  assert.equal(confirmPrompts[0], "Remove the budget for Bob (@bob) on Model Shared Primary? Their bots can then use it without limit.");
+  assert.equal(apiCalls.filter((c) => c.method === "PUT").length, 1, "declined confirm must NOT send PUT");
+
+  // Remove Budget confirmed -> sends PUT token_limit: 0 AND restores focus to row's budget limit input (since Remove Budget disappears).
+  confirmAnswer = true;
+  mockGrantsResp.grants[0].token_limit = 0;
+  mockGrantsResp.grants[0].budget_period = "";
+  focusedEl = null;
   removeBtn2.dispatch("click");
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   const puts2 = apiCalls.filter((c) => c.method === "PUT");
   assert.equal(puts2.length, 2);
   assert.deepEqual({ ...puts2[1].body }, { token_limit: 0, budget_period: "" });
+  assert.ok(focusedEl && focusedEl.dataset.budgetLimitFor === "u-bob", "focus must be restored to row's budget limit input after Remove Budget");
 })().catch((e) => {
   console.error(e);
   process.exit(1);

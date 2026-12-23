@@ -29330,11 +29330,31 @@ function openLLMModelSharingModal(modelRowId) {
   });
 }
 
-async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) {
+async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null, opts = {}) {
   const modal = expectedModal || resolveModalElement($("#modal-root"));
   if (!modal || !isActiveModalElement(modal)) return;
   const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
   if (!mb || !isActiveModalElement(mb)) return;
+  const modelsCache = (accountLLMCache && accountLLMCache.models) || [];
+  const cachedModel = modelsCache.find((x) => x.id === modelRowId) || null;
+  const modelLabel = cachedModel ? (cachedModel.display_name || cachedModel.model_id) : modelRowId;
+
+  // Remember which control inside the modal had keyboard focus before re-render
+  // so background refreshes or save/remove reloads never drop focus to <body>.
+  let restoreSelectors = Array.isArray(opts.focusSelectors)
+    ? opts.focusSelectors.filter(Boolean)
+    : (opts.focusSelector ? [opts.focusSelector] : []);
+  if (restoreSelectors.length === 0 && typeof document !== "undefined" && document.activeElement) {
+    const ae = document.activeElement;
+    if (typeof mb.contains === "function" && mb.contains(ae)) {
+      if (ae.id) restoreSelectors.push(`#${CSS.escape(ae.id)}`);
+      else if (ae.dataset && ae.dataset.llmSaveBudget) restoreSelectors.push(`[data-llm-save-budget="${CSS.escape(ae.dataset.llmSaveBudget)}"]`);
+      else if (ae.dataset && ae.dataset.llmRemoveBudget) restoreSelectors.push(`[data-llm-remove-budget="${CSS.escape(ae.dataset.llmRemoveBudget)}"]`, `[data-budget-limit-for="${CSS.escape(ae.dataset.llmRemoveBudget)}"]`);
+      else if (ae.dataset && ae.dataset.budgetLimitFor) restoreSelectors.push(`[data-budget-limit-for="${CSS.escape(ae.dataset.budgetLimitFor)}"]`);
+      else if (ae.dataset && ae.dataset.budgetPeriodFor) restoreSelectors.push(`[data-budget-period-for="${CSS.escape(ae.dataset.budgetPeriodFor)}"]`);
+      else if (ae.dataset && ae.dataset.llmRevokeUser) restoreSelectors.push(`[data-llm-revoke-user="${CSS.escape(ae.dataset.llmRevokeUser)}"]`);
+    }
+  }
   try {
     const data = await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`);
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
@@ -29370,7 +29390,7 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
                     <option value="month" ${curPer === "month" ? "selected" : ""}>per month (UTC)</option>
                   </select>
                   <button type="button" class="btn small" data-llm-save-budget="${escAttr(g.grantee_user_id)}">Save Budget</button>
-                  ${hasBudget ? `<button type="button" class="btn small ghost" data-llm-remove-budget="${escAttr(g.grantee_user_id)}">Remove Budget</button>` : ""}
+                  ${hasBudget ? `<button type="button" class="btn small llm-remove-budget-btn" data-llm-remove-budget="${escAttr(g.grantee_user_id)}">Remove Budget</button>` : ""}
                 </div>
                 <div class="llm-budget-field-error" data-budget-error-for="${escAttr(g.grantee_user_id)}" role="alert" hidden></div>
               </div>
@@ -29465,7 +29485,9 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
           });
           toast("Model shared", "ok");
           await refreshAccountLLMCache();
-          await reloadLLMModelSharingModalBody(modelRowId, modal);
+          await reloadLLMModelSharingModalBody(modelRowId, modal, {
+            focusSelectors: ["#llm-share-user-select", `[data-budget-limit-for="${CSS.escape(uid)}"]`],
+          });
         } catch (e) {
           toast(e.message || String(e), "error");
           addBtn.disabled = false;
@@ -29485,7 +29507,9 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
           });
           toast(formatShareAllToast(res), "ok");
           await refreshAccountLLMCache();
-          await reloadLLMModelSharingModalBody(modelRowId, modal);
+          await reloadLLMModelSharingModalBody(modelRowId, modal, {
+            focusSelectors: ["#llm-share-user-select", "[data-budget-limit-for]"],
+          });
         } catch (e) {
           toast(e.message || String(e), "error");
           allBtn.disabled = false;
@@ -29518,17 +29542,32 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
           });
           toast("Grant budget updated", "ok");
           await refreshAccountLLMCache();
-          await reloadLLMModelSharingModalBody(modelRowId, modal);
+          await reloadLLMModelSharingModalBody(modelRowId, modal, {
+            focusSelectors: [
+              `[data-llm-save-budget="${CSS.escape(uid)}"]`,
+              `[data-budget-limit-for="${CSS.escape(uid)}"]`,
+            ],
+          });
         } catch (e) {
           setFieldError(errEl, e.message || String(e));
           btn.disabled = false;
         }
       });
     });
+    const grantByUserID = new Map(grants.map((g) => [g.grantee_user_id, g]));
     mb.querySelectorAll("[data-llm-remove-budget]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const uid = btn.dataset.llmRemoveBudget || "";
         if (!uid) return;
+        const grant = grantByUserID.get(uid);
+        const who = grant
+          ? (grant.grantee_display_name && grant.grantee_display_name !== grant.grantee_username
+            ? `${grant.grantee_display_name} (@${grant.grantee_username})`
+            : `@${grant.grantee_username}`)
+          : uid;
+        if (!confirm(`Remove the budget for ${who} on ${modelLabel}? Their bots can then use it without limit.`)) {
+          return;
+        }
         const row = btn.closest(".llm-share-grant-row");
         const errEl = row ? row.querySelector(`[data-budget-error-for="${CSS.escape(uid)}"]`) : null;
         setFieldError(errEl, "");
@@ -29540,7 +29579,12 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
           });
           toast("Grant budget removed (unlimited)", "ok");
           await refreshAccountLLMCache();
-          await reloadLLMModelSharingModalBody(modelRowId, modal);
+          await reloadLLMModelSharingModalBody(modelRowId, modal, {
+            focusSelectors: [
+              `[data-budget-limit-for="${CSS.escape(uid)}"]`,
+              `[data-llm-save-budget="${CSS.escape(uid)}"]`,
+            ],
+          });
         } catch (e) {
           setFieldError(errEl, e.message || String(e));
           btn.disabled = false;
@@ -29558,13 +29602,31 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null) 
           });
           toast("Model access revoked", "ok");
           await refreshAccountLLMCache();
-          await reloadLLMModelSharingModalBody(modelRowId, modal);
+          await reloadLLMModelSharingModalBody(modelRowId, modal, {
+            focusSelectors: ["#llm-share-user-select", "[data-llm-save-budget]"],
+          });
         } catch (e) {
           toast(e.message || String(e), "error");
           btn.disabled = false;
         }
       });
     });
+
+    if (restoreSelectors.length > 0) {
+      let focusTarget = null;
+      for (const sel of restoreSelectors) {
+        const cand = mb.querySelector(sel);
+        if (cand && typeof cand.focus === "function") {
+          focusTarget = cand;
+          break;
+        }
+      }
+      if (!focusTarget && typeof modal.querySelector === "function") {
+        const backBtn = modal.querySelector('[data-action="open-account-llm"], [data-action="close-modal"]');
+        if (backBtn && typeof backBtn.focus === "function") focusTarget = backBtn;
+      }
+      if (focusTarget) focusTarget.focus({ preventScroll: true });
+    }
   } catch (e) {
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;

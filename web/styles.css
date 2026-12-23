@@ -7983,6 +7983,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   .llm-share-budget-row { align-items: stretch; }
   .modal .llm-budget-limit-input,
   .modal .llm-budget-period-select { width: 100%; flex: 1 1 100%; }
+  .llm-remove-budget-btn { margin-left: 0; }
   .llm-not-ready-banner { padding: 8px 10px; }
   .modal.llm-onboarding-modal .field-row,
   .llm-invite-model-row { grid-template-columns: 1fr; }
@@ -8370,6 +8371,16 @@ button.pod-boot-approval-pill {
   color: var(--danger, #f87171);
   font-size: 12px;
   margin-top: 4px;
+}
+.llm-remove-budget-btn {
+  margin-left: 14px;
+  background: transparent;
+  color: var(--danger, #f87171);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.llm-remove-budget-btn:hover {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.75);
 }
 .llm-shared-model-card {
   border: 1px solid var(--border);
