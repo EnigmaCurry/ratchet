@@ -108,7 +108,8 @@ func TestExecuteInitNonInteractiveACMEDNS(t *testing.T) {
 }
 
 // TestExecuteInitTLSFiles: files mode writes both certificate paths, from
-// flags or prompts, and refuses (writing nothing) when either is empty.
+// flags or prompts, and refuses (writing nothing) when either is empty
+// or relative.
 func TestExecuteInitTLSFiles(t *testing.T) {
 	const cert, key = "/etc/ratchet/tls/fullchain.pem", "/etc/ratchet/tls/privkey.pem"
 	// Data dir, auth mode, owner, TLS mode, domain; then the two paths.
@@ -127,6 +128,9 @@ func TestExecuteInitTLSFiles(t *testing.T) {
 		{name: "no paths", mode: "files", wantErr: true},
 		{name: "no key", mode: "files", cert: cert, wantErr: true},
 		{name: "blank cert", mode: "files", cert: "  ", key: key, wantErr: true},
+		{name: "relative cert", mode: "files", cert: "tls/fullchain.pem", key: key, wantErr: true},
+		{name: "relative key", mode: "files", cert: cert, key: "./privkey.pem", wantErr: true},
+		{name: "relative answer", mode: "acme-dns", stdin: answers + cert + "\nprivkey.pem\n", wantErr: true},
 		{name: "blank answers", mode: "acme-dns", stdin: answers + "\n\n", wantErr: true},
 	}
 	for _, tc := range cases {

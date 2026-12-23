@@ -96,8 +96,8 @@ func runInit(args []string) int {
 	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory (default ~/.local/share/ratchet or /var/lib/ratchet)")
 	fs.StringVar(&opt.Domain, "domain", "", "Public hostname (e.g. ratchet.example.com)")
 	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme-alpn, selfsigned, or files")
-	fs.StringVar(&opt.TLSCertFile, "tls-cert-file", "", "PEM certificate chain file (required with --tls-mode files)")
-	fs.StringVar(&opt.TLSKeyFile, "tls-key-file", "", "PEM private key file (required with --tls-mode files)")
+	fs.StringVar(&opt.TLSCertFile, "tls-cert-file", "", "PEM certificate chain file, absolute path (required with --tls-mode files)")
+	fs.StringVar(&opt.TLSKeyFile, "tls-key-file", "", "PEM private key file, absolute path (required with --tls-mode files)")
 	fs.StringVar(&opt.ACMEDNSServer, "acme-dns-server", "https://auth.acme-dns.io", "acme-dns API server URL")
 	fs.StringVar(&opt.ACMEEmail, "acme-email", "", "Contact email for Let's Encrypt notifications")
 	fs.BoolVar(&opt.ACMEStaging, "acme-staging", false, "Use Let's Encrypt staging CA")
@@ -166,8 +166,8 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 			opt.ACMEDNSServer = ask("acme-dns server URL", opt.ACMEDNSServer)
 		}
 		if opt.TLSMode == "files" {
-			opt.TLSCertFile = ask("PEM certificate chain file", opt.TLSCertFile)
-			opt.TLSKeyFile = ask("PEM private key file", opt.TLSKeyFile)
+			opt.TLSCertFile = ask("PEM certificate chain file (absolute path)", opt.TLSCertFile)
+			opt.TLSKeyFile = ask("PEM private key file (absolute path)", opt.TLSKeyFile)
 		}
 		if opt.TLSMode == "acme-alpn" || opt.TLSMode == "acme-dns" {
 			opt.ACMEEmail = ask("Let's Encrypt contact email (optional)", opt.ACMEEmail)
@@ -179,6 +179,11 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 	opt.TLSKeyFile = strings.TrimSpace(opt.TLSKeyFile)
 	if opt.TLSMode == "files" && (opt.TLSCertFile == "" || opt.TLSKeyFile == "") {
 		return errors.New("TLS mode files needs both a certificate and a key: set --tls-cert-file and --tls-key-file")
+	}
+	// The service does not start in this directory, so a relative path would
+	// not find the files.
+	if opt.TLSMode == "files" && (!filepath.IsAbs(opt.TLSCertFile) || !filepath.IsAbs(opt.TLSKeyFile)) {
+		return fmt.Errorf("--tls-cert-file and --tls-key-file must be absolute paths (got %q and %q)", opt.TLSCertFile, opt.TLSKeyFile)
 	}
 
 	if opt.EnvFile == "" {
