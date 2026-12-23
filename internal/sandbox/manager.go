@@ -762,7 +762,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			}
 			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 				ps.containerID = insp.ID
-				m.recordRunningPod(pod)
+				m.recordRunningContainer(pod, insp)
 				return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
 			if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
@@ -812,7 +812,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 					ps.fwPolicyJSON = policyKey
 				}
 				ps.containerID = insp.ID
-				m.recordRunningPod(pod)
+				m.recordRunningContainer(pod, insp)
 				return insp.ID, true, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
 			if ps.containerID != "" {
@@ -4546,7 +4546,7 @@ func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *p
 	insp, err := m.inspectPodContainer(sctx, pod)
 	if err == nil && insp.State.Running {
 		ps.containerID = insp.ID
-		m.recordRunningPod(pod)
+		m.recordRunningContainer(pod, insp)
 		return
 	}
 	// Another instance's container is not tracked; the removals leave it.
@@ -4894,11 +4894,56 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 
 // ApplyPodLimits updates the cached Pod definition and applies CPU/memory
 // cgroup limits live to an active container when possible (or reaps an idle
-// container when a previously set limit is cleared back to unlimited).
+// container when a previously set limit is cleared back to unlimited). Limits that
+// would take the owner over their quota are not applied (model.ErrUserQuotaExceeded).
 func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
+	return m.applyPodLimitsLocked(ctx, ps, pod)
+}
+
+// ChangePodLimits stores new limits with save, which returns the Pod as stored, and
+// applies them. pod is the Pod as it is, with the new limits. If it runs, and they
+// would take its owner over their quota, save is not called and the error is a
+// model.ErrUserQuotaExceeded; those of a stopped Pod are checked when it starts. No
+// start of the Pod comes between the check and the change. Once they are stored, a
+// failure to apply them is only logged: the container then goes on with, and counts
+// with, those it has.
+func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
+	ps := m.getPodState(podKey(pod))
+	lctx, unlock := ps.lock(ctx)
+	defer unlock()
+	undo := func() {}
+	insp, err := m.inspectPodContainer(lctx, pod)
+	switch {
+	case errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running):
+	case err != nil:
+		// It can run, with the limits it was last seen with.
+		m.runningMu.Lock()
+		u := m.runningPods[podKey(pod)]
+		m.runningMu.Unlock()
+		undo, err = m.reserveLimits(lctx, pod, u.cpus, u.memoryMB)
+	default:
+		cpus, memMB := m.containerLimits(pod, insp)
+		undo, err = m.reserveLimits(lctx, pod, cpus, memMB)
+	}
+	if undo == nil {
+		return model.Pod{}, err
+	}
+	updated, err := save(ctx)
+	if err != nil {
+		undo()
+		return updated, err
+	}
+	if err := m.applyPodLimitsLocked(lctx, ps, updated); err != nil {
+		log.Printf("ratchet [WARN] Pod %q: its new limits are stored but not applied: %v", podKey(pod), err)
+	}
+	return updated, nil
+}
+
+// applyPodLimitsLocked is ApplyPodLimits. Caller must hold ps.mu.
+func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState, pod model.Pod) error {
 	ps.pod = pod
 
 	insp, err := m.inspectPodContainer(ctx, pod)
@@ -4923,6 +4968,11 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	wantNano := podNanoCPUs(m.effectiveCPULimit(pod))
 	curMem := insp.HostConfig.Memory
 	curNano := insp.HostConfig.NanoCPUs
+
+	cpus, memMB := m.containerLimits(pod, insp)
+	if _, err := m.reserveLimits(ctx, pod, cpus, memMB); err != nil {
+		return err
+	}
 
 	if wantMem == curMem && wantNano == curNano {
 		st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false)
@@ -4984,6 +5034,14 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 			_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), cpuUpd)
 		}
 	}
+	// It has the new limits now, except that a cleared one stays until it stops.
+	if wantNano > 0 {
+		cpus = m.effectiveCPULimit(pod)
+	}
+	if wantMem > 0 {
+		memMB = m.effectiveMemoryLimitMB(pod)
+	}
+	m.recordRunningUsage(pod, cpus, memMB)
 
 	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
 	m.fireVMStatus(st)

@@ -1732,6 +1732,15 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 
 	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
+	newLimits := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB)
+	if newLimits {
+		// Those of a running Pod must fit into its owner's quota, or nothing is saved.
+		store, next := save, existing
+		next.CPULimit, next.MemoryLimitMB = req.CPULimit, req.MemoryLimitMB
+		save = func(ctx context.Context) (model.Pod, error) {
+			return s.deps.Sandbox.ChangePodLimits(ctx, next, store)
+		}
+	}
 	var updated model.Pod
 	if body.BashApprovalPolicy != nil {
 		updated, err = s.changePodPolicyLocked(r.Context(), req.ID, req.BashApprovalPolicy, save)
@@ -1762,7 +1771,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.ClosePodCDPSessions(updated.ID)
 	}
 	if s.deps.Sandbox != nil {
-		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
+		if !newLimits {
+			if aerr := s.deps.Sandbox.ApplyPodLimits(r.Context(), updated); aerr != nil {
+				log.Printf("ratchet [WARN] pod %s: apply its CPU and memory limits: %v", updated.Slug, aerr)
+			}
+		}
 		if updated.Locked {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
 		} else if egressPolicyProvided {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -215,9 +216,44 @@ func quotaOwner(pod model.Pod) string {
 }
 
 func (m *SandboxManager) recordRunningPod(pod model.Pod) {
+	m.recordRunningUsage(pod, m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod))
+}
+
+// recordRunningContainer is recordRunningPod for a container that was there already:
+// it counts with the limits it has, which need not be those now stored for the Pod.
+func (m *SandboxManager) recordRunningContainer(pod model.Pod, insp *ContainerInspect) {
+	cpus, memMB := m.containerLimits(pod, insp)
+	m.recordRunningUsage(pod, cpus, memMB)
+}
+
+func (m *SandboxManager) recordRunningUsage(pod model.Pod, cpus float64, memMB int64) {
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
 	m.setRunningPodLocked(pod, false)
+	m.setRunningUsageLocked(podKey(pod), cpus, memMB)
+}
+
+// setRunningUsageLocked changes the figures of an entry, if there is one. Caller must
+// hold m.runningMu.
+func (m *SandboxManager) setRunningUsageLocked(key string, cpus float64, memMB int64) {
+	if u, ok := m.runningPods[key]; ok {
+		u.cpus, u.memoryMB = cpus, memMB
+		m.runningPods[key] = u
+	}
+}
+
+// containerLimits returns the CPU and memory limits of pod's container. Of one that has
+// none it returns the Pod's, and also of CPUs that differ from them only by the engine's
+// rounding (see CPUUpdateFor).
+func (m *SandboxManager) containerLimits(pod model.Pod, insp *ContainerInspect) (cpus float64, memMB int64) {
+	cpus, memMB = m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod)
+	if has := float64(insp.HostConfig.NanoCPUs) / 1e9; has > 0 && math.Abs(has-cpus) > 1e-4 {
+		cpus = has
+	}
+	if insp.HostConfig.Memory > 0 {
+		memMB = insp.HostConfig.Memory / (1024 * 1024)
+	}
+	return cpus, memMB
 }
 
 // setRunningPodLocked replaces pod's entry and returns its seq. Caller must hold
@@ -289,43 +325,105 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (re
 		return func() {}, nil
 	}
 	selfKey := podKey(pod)
-	q := m.effectiveUserQuota(ctx, owner)
-	if q.MaxRunningPods > 0 || q.MaxTotalCPUs > 0 || q.MaxTotalMemoryMB > 0 {
-		if err := m.CountRunningPods(ctx); err != nil {
-			return nil, fmt.Errorf("count the running Pods for the quota: %w", err)
-		}
-		m.pruneStoppedPods(ctx, owner, selfKey)
+	q, err := m.quotaToCheck(ctx, owner, selfKey)
+	if err != nil {
+		return nil, err
 	}
 
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
-	runningCount := 0
-	var usedCPUs float64
-	var usedMemMB int64
-	for k, u := range m.runningPods {
-		if k == selfKey || u.ownerUserID != owner {
-			continue
-		}
-		runningCount++
-		usedCPUs += u.cpus
-		usedMemMB += u.memoryMB
-	}
+	runningCount, usedCPUs, usedMemMB := m.usedByOthersLocked(owner, selfKey)
 	if q.MaxRunningPods > 0 && runningCount >= q.MaxRunningPods {
 		return nil, fmt.Errorf("%w: max running pods (%d/%d) reached; wait for an idle Pod to stop or increase user quota",
 			model.ErrUserQuotaExceeded, runningCount, q.MaxRunningPods)
 	}
-	podCPUs := m.effectiveCPULimit(pod)
-	if q.MaxTotalCPUs > 0 && usedCPUs+podCPUs > q.MaxTotalCPUs {
-		return nil, fmt.Errorf("%w: aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
-			model.ErrUserQuotaExceeded, usedCPUs, podCPUs, q.MaxTotalCPUs)
+	if err := q.checkCPUs(usedCPUs, m.effectiveCPULimit(pod)); err != nil {
+		return nil, err
 	}
-	podMemMB := m.effectiveMemoryLimitMB(pod)
-	if q.MaxTotalMemoryMB > 0 && usedMemMB+podMemMB > q.MaxTotalMemoryMB {
-		return nil, fmt.Errorf("%w: aggregate memory quota exceeded (%d + %d > %d MiB)",
-			model.ErrUserQuotaExceeded, usedMemMB, podMemMB, q.MaxTotalMemoryMB)
+	if err := q.checkMemory(usedMemMB, m.effectiveMemoryLimitMB(pod)); err != nil {
+		return nil, err
 	}
 	seq := m.setRunningPodLocked(pod, true)
 	return func() { m.dropRunningPod(selfKey, seq) }, nil
+}
+
+// quotaToCheck returns owner's quota. If it limits anything, runningPods is made to
+// say what runs: all of it, and of owner's Pods other than selfKey no stopped one.
+func (m *SandboxManager) quotaToCheck(ctx context.Context, owner, selfKey string) (UserQuota, error) {
+	q := m.effectiveUserQuota(ctx, owner)
+	if q.MaxRunningPods > 0 || q.MaxTotalCPUs > 0 || q.MaxTotalMemoryMB > 0 {
+		if err := m.CountRunningPods(ctx); err != nil {
+			return q, fmt.Errorf("count the running Pods for the quota: %w", err)
+		}
+		m.pruneStoppedPods(ctx, owner, selfKey)
+	}
+	return q, nil
+}
+
+// usedByOthersLocked sums up owner's entries except selfKey. Caller must hold
+// m.runningMu.
+func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) (pods int, cpus float64, memMB int64) {
+	for k, u := range m.runningPods {
+		if k != selfKey && u.ownerUserID == owner {
+			pods++
+			cpus += u.cpus
+			memMB += u.memoryMB
+		}
+	}
+	return pods, cpus, memMB
+}
+
+func (q UserQuota) checkCPUs(used, pod float64) error {
+	if q.MaxTotalCPUs > 0 && used+pod > q.MaxTotalCPUs {
+		return fmt.Errorf("%w: aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
+			model.ErrUserQuotaExceeded, used, pod, q.MaxTotalCPUs)
+	}
+	return nil
+}
+
+func (q UserQuota) checkMemory(usedMB, podMB int64) error {
+	if q.MaxTotalMemoryMB > 0 && usedMB+podMB > q.MaxTotalMemoryMB {
+		return fmt.Errorf("%w: aggregate memory quota exceeded (%d + %d > %d MiB)",
+			model.ErrUserQuotaExceeded, usedMB, podMB, q.MaxTotalMemoryMB)
+	}
+	return nil
+}
+
+// reserveLimits is reservePodQuota for a Pod that runs with cpus and memMB and is to
+// get its own limits. Only what is raised is checked, so lowering one is never refused,
+// not even to a value that is still over a quota that became smaller. The place taken
+// is the larger of old and new until the caller records what the container then has;
+// undo is for a change that is not made. A limit that is cleared takes nothing more: a
+// running container keeps it (ApplyPodLimits). Caller must hold the Pod's ps.mu.
+func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cpus float64, memMB int64) (undo func(), err error) {
+	owner, selfKey := quotaOwner(pod), podKey(pod)
+	newCPUs, newMemMB := max(cpus, m.effectiveCPULimit(pod)), max(memMB, m.effectiveMemoryLimitMB(pod))
+	raiseCPUs, raiseMem := newCPUs > cpus, newMemMB > memMB
+	var q UserQuota
+	if owner != "" && (raiseCPUs || raiseMem) {
+		if q, err = m.quotaToCheck(ctx, owner, selfKey); err != nil {
+			return nil, err
+		}
+	}
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	_, usedCPUs, usedMemMB := m.usedByOthersLocked(owner, selfKey)
+	if raiseCPUs {
+		err = q.checkCPUs(usedCPUs, newCPUs)
+	}
+	if raiseMem && err == nil {
+		err = q.checkMemory(usedMemMB, newMemMB)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w; this Pod is running, so its limits were not raised: stop another Pod, or lower its limits, first", err)
+	}
+	m.setRunningPodLocked(pod, false)
+	m.setRunningUsageLocked(selfKey, newCPUs, newMemMB)
+	return func() {
+		m.runningMu.Lock()
+		defer m.runningMu.Unlock()
+		m.setRunningUsageLocked(selfKey, cpus, memMB)
+	}, nil
 }
 
 // pruneStoppedPods drops the entries of owner's Pods, except selfKey, whose

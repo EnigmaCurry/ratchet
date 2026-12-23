@@ -619,6 +619,7 @@ type fakeSandbox struct {
 	killed      []killReq
 	resetPods   []string
 	appliedPods []model.Pod
+	limitsErr   error // of ChangePodLimits, before it saves
 	renames     []renameReq
 
 	volumeUsage   model.PodVolumeUsage
@@ -1268,6 +1269,19 @@ func (f *fakeSandbox) ApplyPodLimits(_ context.Context, pod model.Pod) error {
 	defer f.mu.Unlock()
 	f.appliedPods = append(f.appliedPods, pod)
 	return nil
+}
+func (f *fakeSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
+	f.mu.Lock()
+	err := f.limitsErr
+	f.mu.Unlock()
+	if err != nil {
+		return model.Pod{}, err
+	}
+	updated, err := save(ctx)
+	if err == nil {
+		_ = f.ApplyPodLimits(ctx, updated)
+	}
+	return updated, err
 }
 func (f *fakeSandbox) ApplyPodFirewall(_ context.Context, pod model.Pod) (bool, bool, error) {
 	f.mu.Lock()
