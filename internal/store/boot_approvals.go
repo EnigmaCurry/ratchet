@@ -53,21 +53,22 @@ func openBootContent(encrypted bool, dek []byte, podID, scope, raw string) (*boo
 type bootRow struct {
 	kind, pinRaw, pinnedBy                 string
 	askID, askStatus, askRaw, askContainer string
+	askProblem                             string
 	decidedBy                              string
 	pinnedAt, askAt, decidedAt             int64
 }
 
-const bootColumns = `kind, pin_json, pinned_by, pinned_at, ask_id, ask_status, ask_json, ask_container, ask_at, decided_by, decided_at`
+const bootColumns = `kind, pin_json, pinned_by, pinned_at, ask_id, ask_status, ask_json, ask_problem, ask_container, ask_at, decided_by, decided_at`
 
 func scanBootRow(sc rowScanner) (bootRow, error) {
 	var r bootRow
-	err := sc.Scan(&r.kind, &r.pinRaw, &r.pinnedBy, &r.pinnedAt, &r.askID, &r.askStatus, &r.askRaw, &r.askContainer, &r.askAt, &r.decidedBy, &r.decidedAt)
+	err := sc.Scan(&r.kind, &r.pinRaw, &r.pinnedBy, &r.pinnedAt, &r.askID, &r.askStatus, &r.askRaw, &r.askProblem, &r.askContainer, &r.askAt, &r.decidedBy, &r.decidedAt)
 	return r, err
 }
 
 func (r bootRow) ask(podID string, c bootContent) model.PodBootAsk {
 	a := model.PodBootAsk{
-		ID: r.askID, PodID: podID, Kind: r.kind, Status: r.askStatus,
+		ID: r.askID, PodID: podID, Kind: r.kind, Status: r.askStatus, Problem: r.askProblem,
 		Content: c.Content, SHA256: c.SHA256, ContainerID: r.askContainer,
 		CreatedAt: fromNanos(r.askAt), DecidedBy: r.decidedBy,
 	}
@@ -79,7 +80,7 @@ func (r bootRow) ask(podID string, c bootContent) model.PodBootAsk {
 }
 
 // clearAsk is the SET list that drops a row's approval.
-const clearAsk = `ask_id = '', ask_status = '', ask_json = '', ask_container = '', ask_at = 0, decided_by = '', decided_at = 0`
+const clearAsk = `ask_id = '', ask_status = '', ask_json = '', ask_problem = '', ask_container = '', ask_at = 0, decided_by = '', decided_at = 0`
 
 // CheckPodBootFile implements model.PodBootStore. Reading and changing the row
 // is one transaction, so an approval given meanwhile is either seen or refused.
@@ -105,6 +106,8 @@ func (s *SQLiteStore) CheckPodBootFile(ctx context.Context, podID, containerID s
 	switch {
 	case f.Problem != "":
 		v.Held = model.BootHeldProblem
+		keep = row.askStatus == v.Held && row.askProblem == f.Problem
+		v.Changed = !keep
 	case !f.Runs:
 	default:
 		sha := f.SHA256()
@@ -135,7 +138,7 @@ func (s *SQLiteStore) CheckPodBootFile(ctx context.Context, podID, containerID s
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO pod_boot_files (pod_id, kind, ask_id, ask_status, ask_json, ask_container, ask_at) VALUES (?,?,?,?,?,?,?)
-			 ON CONFLICT(pod_id, kind) DO UPDATE SET ask_id = excluded.ask_id, ask_status = excluded.ask_status, ask_json = excluded.ask_json,
+			 ON CONFLICT(pod_id, kind) DO UPDATE SET ask_id = excluded.ask_id, ask_status = excluded.ask_status, ask_json = excluded.ask_json, ask_problem = '',
 			   ask_container = excluded.ask_container, ask_at = excluded.ask_at, decided_by = '', decided_at = 0`,
 			podID, f.Kind, "boot-"+newUUID(), model.BootHeldPending, sealed, containerID, toNanos(now)); err != nil {
 			return v, err
@@ -144,7 +147,15 @@ func (s *SQLiteStore) CheckPodBootFile(ctx context.Context, podID, containerID s
 		if _, err := tx.ExecContext(ctx, `UPDATE pod_boot_files SET ask_container = ? WHERE pod_id = ? AND kind = ?`, containerID, podID, f.Kind); err != nil {
 			return v, err
 		}
-	case row.askID != "":
+	case f.Problem != "":
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO pod_boot_files (pod_id, kind, ask_status, ask_problem, ask_container, ask_at) VALUES (?,?,?,?,?,?)
+			 ON CONFLICT(pod_id, kind) DO UPDATE SET ask_id = '', ask_status = excluded.ask_status, ask_json = '', ask_problem = excluded.ask_problem,
+			   ask_container = excluded.ask_container, ask_at = excluded.ask_at, decided_by = '', decided_at = 0`,
+			podID, f.Kind, model.BootHeldProblem, f.Problem, containerID, toNanos(now)); err != nil {
+			return v, err
+		}
+	case row.askStatus != "":
 		v.Changed = true
 		if _, err := tx.ExecContext(ctx, `UPDATE pod_boot_files SET `+clearAsk+` WHERE pod_id = ? AND kind = ?`, podID, f.Kind); err != nil {
 			return v, err
@@ -156,54 +167,32 @@ func (s *SQLiteStore) CheckPodBootFile(ctx context.Context, podID, containerID s
 	return v, nil
 }
 
-// PodBootFileApproved implements model.PodBootStore.
-func (s *SQLiteStore) PodBootFileApproved(ctx context.Context, podID string, f model.BootFile) (bool, error) {
+// ApprovedPodBootContent implements model.PodBootStore.
+func (s *SQLiteStore) ApprovedPodBootContent(ctx context.Context, podID, kind string) ([]byte, error) {
 	encrypted, dek, err := s.podReadDEK(ctx, podID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer vault.ZeroBytes(dek)
 	var raw string
-	err = s.db.QueryRowContext(ctx, `SELECT pin_json FROM pod_boot_files WHERE pod_id = ? AND kind = ?`, podID, f.Kind).Scan(&raw)
+	err = s.db.QueryRowContext(ctx, `SELECT pin_json FROM pod_boot_files WHERE pod_id = ? AND kind = ?`, podID, kind).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	pin, err := openBootContent(encrypted, dek, podID, podBootPinScope, raw)
-	return err == nil && pin != nil && f.Problem == "" && pin.SHA256 == f.SHA256(), err
+	if err != nil || pin == nil {
+		return nil, err
+	}
+	return pin.Content, nil
 }
 
-// SetPodBootPins implements model.PodBootStore.
-func (s *SQLiteStore) SetPodBootPins(ctx context.Context, podID string, files []model.BootFile, by string, now time.Time) error {
-	encrypted, dek, err := s.podWriteDEK(ctx, podID)
-	if err != nil {
-		return err
-	}
-	defer vault.ZeroBytes(dek)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM pod_boot_files WHERE pod_id = ?`, podID); err != nil {
-		return err
-	}
-	for _, f := range files {
-		if !f.Runs || f.Problem != "" {
-			continue
-		}
-		sealed, err := sealBootContent(encrypted, dek, podID, podBootPinScope, f)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pod_boot_files (pod_id, kind, pin_json, pinned_by, pinned_at) VALUES (?,?,?,?,?)`,
-			podID, f.Kind, sealed, by, toNanos(now)); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+// ClearPodBootFiles implements model.PodBootStore.
+func (s *SQLiteStore) ClearPodBootFiles(ctx context.Context, podID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pod_boot_files WHERE pod_id = ?`, podID)
+	return err
 }
 
 // ListPodBootFiles implements model.PodBootStore.
@@ -236,8 +225,11 @@ func (s *SQLiteStore) ListPodBootFiles(ctx context.Context, podID string) ([]mod
 		if err != nil {
 			return nil, nil, err
 		}
-		if ask != nil && r.askID != "" {
+		switch {
+		case ask != nil && r.askID != "":
 			asks = append(asks, r.ask(podID, *ask))
+		case r.askStatus == model.BootHeldProblem:
+			asks = append(asks, r.ask(podID, bootContent{}))
 		}
 	}
 	return asks, pins, rows.Err()
@@ -302,7 +294,7 @@ func (s *SQLiteStore) DecidePodBootAsk(ctx context.Context, podID, askID, sha256
 
 // CountPendingPodBootAsks implements model.PodBootStore. Lock-safe.
 func (s *SQLiteStore) CountPendingPodBootAsks(ctx context.Context) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT pod_id, COUNT(1) FROM pod_boot_files WHERE ask_status = ? GROUP BY pod_id`, model.BootHeldPending)
+	rows, err := s.db.QueryContext(ctx, `SELECT pod_id, COUNT(1) FROM pod_boot_files WHERE ask_status IN (?, ?) GROUP BY pod_id`, model.BootHeldPending, model.BootHeldProblem)
 	if err != nil {
 		return nil, err
 	}
@@ -315,6 +307,28 @@ func (s *SQLiteStore) CountPendingPodBootAsks(ctx context.Context) (map[string]i
 			return nil, err
 		}
 		out[id] = n
+	}
+	return out, rows.Err()
+}
+
+// HeldPodBootFiles implements model.PodBootStore. Lock-safe.
+func (s *SQLiteStore) HeldPodBootFiles(ctx context.Context, podID, containerID string) ([]model.BootHeld, error) {
+	if containerID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, ask_status, ask_problem FROM pod_boot_files WHERE pod_id = ? AND ask_container = ? AND ask_status != '' ORDER BY kind`, podID, containerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.BootHeld
+	for rows.Next() {
+		var h model.BootHeld
+		if err := rows.Scan(&h.Kind, &h.State, &h.Detail); err != nil {
+			return nil, err
+		}
+		h.Path = model.BootFilePath(h.Kind)
+		out = append(out, h)
 	}
 	return out, rows.Err()
 }

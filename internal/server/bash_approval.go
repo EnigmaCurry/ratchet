@@ -107,11 +107,6 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 		return
 	}
 
-	if err := s.pinBootFilesOnEnable(r.Context(), pod, &cleanPolicy); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-
 	var updated model.Pod
 	if aprStore := s.bashApprovalStore(); aprStore != nil {
 		updated, err = aprStore.UpdatePodBashApprovalPolicy(r.Context(), pod.ID, &cleanPolicy)
@@ -137,7 +132,7 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 		}
 	}
 
-	s.dropBootPinsOnDisable(r.Context(), pod, &cleanPolicy)
+	s.bootFilesOnPolicyChange(r.Context(), updated, pod.BashApprovalPolicy, &cleanPolicy)
 
 	if updated.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(updated.ID)

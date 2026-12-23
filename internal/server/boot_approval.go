@@ -19,19 +19,27 @@ import (
 // in bash approval mode "all": the server is the sandbox's BootGate, and the
 // Pod owner answers through the routes below. See docs/design.md section 4.3.
 
-var _ sandbox.BootGate = (*Server)(nil)
+var (
+	_ sandbox.BootGate = (*Server)(nil)
+	_ bootSandbox      = (*sandbox.SandboxManager)(nil)
+	_ bootGateSetter   = (*sandbox.SandboxManager)(nil)
+)
+
+// bootGateSetter is a sandbox that asks a gate before it runs start-up files.
+// New sets it, so that a server never has a sandbox without the gate.
+type bootGateSetter interface{ SetBootGate(sandbox.BootGate) }
 
 // bootSandbox is the slice of SandboxManager this file needs.
 type bootSandbox interface {
-	ReadBootFiles(ctx context.Context, pod model.Pod) (files []model.BootFile, running bool, err error)
+	ReadBootFiles(ctx context.Context, pod model.Pod) (files []model.BootFile, containerID string, err error)
 	BootContainerRunning(ctx context.Context, pod model.Pod, containerID string) bool
 	RunApprovedBoot(ctx context.Context, pod model.Pod, containerID string, f model.BootFile) error
-	NoteBootDenied(containerID, kind string)
+	NoteBootDecision(ctx context.Context, pod model.Pod, state string)
 }
 
-// bootPinReadTimeout bounds reading a running Pod's start-up files when mode
+// bootAskReadTimeout bounds reading a running Pod's start-up files when mode
 // "all" is turned on.
-const bootPinReadTimeout = 20 * time.Second
+const bootAskReadTimeout = 20 * time.Second
 
 // approvedBootRunTimeout bounds running an approved file: longer than
 // bootstrap.sh's own limit in the sandbox.
@@ -79,7 +87,8 @@ func (s *Server) CheckBoot(ctx context.Context, pod model.Pod, containerID strin
 		case model.BootHeldProblem:
 			why = f.Problem
 		}
-		s.logBoot("warn", pod, fmt.Sprintf("%s did not run at Pod start: %s (approval mode \"all\")", model.BootFilePath(f.Kind), why), "sha256 "+f.SHA256())
+		// "info": the count published below already tells the owner.
+		s.logBoot("info", pod, fmt.Sprintf("%s was not run: %s (approval mode \"all\")", model.BootFilePath(f.Kind), why), "sha256 "+f.SHA256())
 	}
 	if v.Changed {
 		s.publishBootApprovalCount(ctx, pod.ID)
@@ -87,13 +96,26 @@ func (s *Server) CheckBoot(ctx context.Context, pod model.Pod, containerID strin
 	return v, nil
 }
 
-// BootApproved implements sandbox.BootGate.
-func (s *Server) BootApproved(ctx context.Context, pod model.Pod, f model.BootFile) (bool, error) {
+// ApprovedBootContent implements sandbox.BootGate.
+func (s *Server) ApprovedBootContent(ctx context.Context, pod model.Pod, kind string) ([]byte, error) {
 	st := s.bootStore()
 	if st == nil {
-		return false, errNoBootStore
+		return nil, errNoBootStore
 	}
-	return st.PodBootFileApproved(ctx, pod.ID, f)
+	return st.ApprovedPodBootContent(ctx, pod.ID, kind)
+}
+
+// HeldBoot implements sandbox.BootGate.
+func (s *Server) HeldBoot(ctx context.Context, pod model.Pod, containerID string) []model.BootHeld {
+	st := s.bootStore()
+	if st == nil {
+		return nil
+	}
+	held, err := st.HeldPodBootFiles(ctx, pod.ID, containerID)
+	if err != nil {
+		log.Printf("ratchet [WARN] pod %s: list held startup files: %v", pod.Slug, err)
+	}
+	return held
 }
 
 func (s *Server) logBoot(level string, pod model.Pod, msg, details string) {
@@ -130,73 +152,84 @@ func (s *Server) publishBootApprovalCount(ctx context.Context, podID string) {
 		Payload: podBootApprovalCountPayload{ID: podID, PendingBootApprovalCount: s.pendingBootApprovalCounts(ctx)[podID]}})
 }
 
-// pinBootFilesOnEnable runs before a policy is saved. When the owner turns
-// mode "all" on, the start-up files as they are now in the running container
-// become the approved ones. A sleeping Pod is not started for this, so its
-// files are not read, nothing is pinned, and its next start asks.
-func (s *Server) pinBootFilesOnEnable(ctx context.Context, pod model.Pod, next *model.PodBashApprovalPolicy) error {
-	if !gatesBoot(next) || gatesBoot(pod.BashApprovalPolicy) {
-		return nil
-	}
-	st := s.bootStore()
-	if st == nil {
-		return nil // the gate then refuses to run anything
-	}
-	var files []model.BootFile
-	if sb, ok := s.deps.Sandbox.(bootSandbox); ok {
-		rctx, cancel := context.WithTimeout(ctx, bootPinReadTimeout)
+// publishBootStatus publishes the Pod's container status in the background: a
+// starting Pod can hold its lock for minutes.
+func (s *Server) publishBootStatus(ctx context.Context, pod model.Pod) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), approvedBootRunTimeout)
+	go func() {
 		defer cancel()
-		read, running, err := sb.ReadBootFiles(rctx, pod)
-		switch {
-		case err != nil:
-			s.logBoot("warn", pod, "Startup files could not be read when approval mode \"all\" was turned on: the next start asks about them", err.Error())
-		case !running:
-			s.logBoot("info", pod, "Approval mode \"all\" turned on while the Pod was asleep: the next start asks about its startup files", "nothing pinned")
-		default:
-			files = read
-		}
-	}
-	who := s.deps.UserFromContext(ctx)
-	if err := st.SetPodBootPins(ctx, pod.ID, files, who, time.Now().UTC()); err != nil {
-		return err
-	}
-	for _, f := range files {
-		if f.Runs && f.Problem == "" {
-			s.logBoot("info", pod, model.BootFilePath(f.Kind)+" pinned: approval mode \"all\" was turned on by "+who, "sha256 "+f.SHA256())
-		}
-	}
-	s.publishBootApprovalCount(ctx, pod.ID)
-	return nil
+		s.publishPodVMStatus(ctx, pod)
+	}()
 }
 
-// dropBootPinsOnDisable runs after a policy was saved: outside of mode "all"
-// nothing is pinned and no approval is open.
-func (s *Server) dropBootPinsOnDisable(ctx context.Context, pod model.Pod, next *model.PodBashApprovalPolicy) {
+// bootFilesOnPolicyChange runs after a Pod's policy went from prev to next.
+// Turning mode "all" on approves nothing: the owner is asked at once about each
+// start-up file of the running container, and what these have started keeps
+// running. A sleeping Pod is not started for this; its next start asks. Outside
+// of mode "all" nothing is approved and nothing waits.
+func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, prev, next *model.PodBashApprovalPolicy) {
 	st := s.bootStore()
-	if st == nil || gatesBoot(next) || !gatesBoot(pod.BashApprovalPolicy) {
+	if st == nil || gatesBoot(prev) == gatesBoot(next) {
 		return
 	}
-	if err := st.SetPodBootPins(ctx, pod.ID, nil, "", time.Now().UTC()); err != nil {
+	// The policy is saved: finish although the client may go away.
+	ctx = context.WithoutCancel(ctx)
+	defer s.publishBootApprovalCount(ctx, pod.ID)
+	if err := st.ClearPodBootFiles(ctx, pod.ID); err != nil {
 		log.Printf("ratchet [WARN] pod %s: drop approved startup files: %v", pod.Slug, err)
 		return
 	}
-	s.publishBootApprovalCount(ctx, pod.ID)
+	sb, ok := s.deps.Sandbox.(bootSandbox)
+	if !ok {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
+	defer cancel()
+	// What the Pod's status and services say of files held before is over.
+	defer s.publishBootStatus(ctx, pod)
+	if !gatesBoot(next) {
+		sb.NoteBootDecision(rctx, pod, "")
+		return
+	}
+	sb.NoteBootDecision(rctx, pod, model.BootHeldPending)
+	files, cid, err := sb.ReadBootFiles(rctx, pod)
+	if err != nil {
+		s.logBoot("warn", pod, "Startup files could not be read when approval mode \"all\" was turned on: the next start asks about them", err.Error())
+		return
+	}
+	if cid == "" {
+		return
+	}
+	for _, f := range files {
+		// No container: this one has run the file already, so approving it
+		// must not run it a second time.
+		v, err := st.CheckPodBootFile(ctx, pod.ID, "", f, time.Now().UTC())
+		switch {
+		case err != nil:
+			s.logBoot("warn", pod, model.BootFilePath(f.Kind)+" could not be put up for approval: the next start asks about it", err.Error())
+		case v.Held != "":
+			s.logBoot("info", pod, model.BootFilePath(f.Kind)+" needs approval before the next Pod start (approval mode \"all\" was turned on)", "sha256 "+f.SHA256())
+		}
+	}
 }
 
-// bootText is content for the card: exact for text, and with \xNN for every
-// byte that is not UTF-8 (JSON would silently replace it).
-func bootText(sha string, content []byte) model.PodBootText {
-	out := model.PodBootText{SHA256: sha, Text: string(content)}
-	if utf8.Valid(content) {
+// bootText is content for the card. With escape every byte that is not UTF-8 is
+// written as \xNN (JSON would silently replace it) and a backslash as \\, so the
+// byte 0xff and a typed \xff differ.
+func bootText(sha string, content []byte, escape bool) model.PodBootText {
+	out := model.PodBootText{SHA256: sha, Text: string(content), NotText: !utf8.Valid(content)}
+	if !escape {
 		return out
 	}
-	out.NotText = true
 	var b strings.Builder
 	for len(content) > 0 {
 		r, n := utf8.DecodeRune(content)
-		if r == utf8.RuneError && n == 1 {
+		switch {
+		case r == utf8.RuneError && n == 1:
 			fmt.Fprintf(&b, `\x%02x`, content[0])
-		} else {
+		case r == '\\':
+			b.WriteString(`\\`)
+		default:
 			b.Write(content[:n])
 		}
 		content = content[n:]
@@ -219,36 +252,52 @@ func (s *Server) handleListPodBootApprovals(w http.ResponseWriter, r *http.Reque
 		s.writeStoreError(w, err)
 		return
 	}
-	out := model.PodBootFilesResponse{Approvals: []model.PodBootApproval{}, Pinned: []model.PodBootPinned{}}
-	old := map[string]model.PodBootText{}
+	out := model.PodBootFilesResponse{Approvals: []model.PodBootApproval{}, Pinned: []model.PodBootPinned{}, Problems: []model.PodBootProblem{}}
+	old := map[string]model.PodBootPin{}
 	for _, p := range pins {
-		old[p.Kind] = bootText(p.SHA256, p.Content)
+		old[p.Kind] = p
 		out.Pinned = append(out.Pinned, model.PodBootPinned{Kind: p.Kind, Path: model.BootFilePath(p.Kind), SHA256: p.SHA256, PinnedBy: p.PinnedBy, PinnedAt: p.PinnedAt})
 	}
+	sb, _ := s.deps.Sandbox.(bootSandbox)
 	for _, a := range asks {
+		if a.Status == model.BootHeldProblem {
+			out.Problems = append(out.Problems, model.PodBootProblem{Kind: a.Kind, Path: model.BootFilePath(a.Kind), Detail: a.Problem})
+			continue
+		}
+		p, changed := old[a.Kind]
+		escape := !utf8.Valid(a.Content) || !utf8.Valid(p.Content)
 		card := model.PodBootApproval{ID: a.ID, Kind: a.Kind, Path: model.BootFilePath(a.Kind), Status: a.Status,
-			New: bootText(a.SHA256, a.Content), CreatedAt: a.CreatedAt, DecidedBy: a.DecidedBy, DecidedAt: a.DecidedAt}
-		if t, ok := old[a.Kind]; ok {
+			New: bootText(a.SHA256, a.Content, escape), Escaped: escape, InUse: a.ContainerID == "", Runs: bootRuns(r.Context(), sb, pod, a),
+			CreatedAt: a.CreatedAt, DecidedBy: a.DecidedBy, DecidedAt: a.DecidedAt}
+		if changed {
+			t := bootText(p.SHA256, p.Content, escape)
 			card.Old = &t
 		}
 		if a.Kind == model.BootFileServices {
-			card.Services = autostartServices(r.Context(), a.Content)
+			card.Services = bootServices(r.Context(), a.Content)
 		}
 		out.Approvals = append(out.Approvals, card)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-func autostartServices(ctx context.Context, data []byte) []model.PodBootService {
+// bootRuns says when a file runs that is approved now: in the container that
+// held it, if that still runs, else at the next start.
+func bootRuns(ctx context.Context, sb bootSandbox, pod model.Pod, a model.PodBootAsk) string {
+	if sb != nil && a.ContainerID != "" && sb.BootContainerRunning(ctx, pod, a.ContainerID) {
+		return "now"
+	}
+	return "next_start"
+}
+
+func bootServices(ctx context.Context, data []byte) []model.PodBootService {
 	cfg, err := podsvc.ParseContext(ctx, data)
 	if err != nil {
 		return nil // it was valid when it was stored; the file itself is shown
 	}
 	var out []model.PodBootService
 	for _, svc := range cfg.Services {
-		if svc.Autostart {
-			out = append(out, model.PodBootService{Name: svc.Name, Command: svc.CommandText(), Cwd: svc.Cwd, Env: svc.EnvText(), Restart: svc.Restart})
-		}
+		out = append(out, model.PodBootService{Name: svc.Name, Command: svc.CommandText(), Cwd: svc.Cwd, Env: svc.EnvText(), Restart: svc.Restart, Autostart: svc.Autostart})
 	}
 	return out
 }
@@ -321,19 +370,19 @@ func (s *Server) handleDecidePodBootApproval(w http.ResponseWriter, r *http.Requ
 	sb, _ := s.deps.Sandbox.(bootSandbox)
 	resp := model.PodBootDecisionResponse{ID: ask.ID, Status: "denied"}
 	if approve {
-		resp.Status, resp.Runs = "approved", "next_start"
+		resp.Status, resp.Runs = "approved", bootRuns(r.Context(), sb, pod, ask)
 		s.logBoot("info", pod, path+" approved by "+who, "sha256 "+ask.SHA256)
-		if sb != nil && sb.BootContainerRunning(r.Context(), pod, ask.ContainerID) {
-			resp.Runs = "now"
+		if resp.Runs == "now" {
 			go s.runApprovedBoot(context.WithoutCancel(r.Context()), sb, pod, ask)
 		}
 	} else {
 		s.logBoot("info", pod, path+" denied by "+who, "sha256 "+ask.SHA256)
-		if sb != nil {
-			sb.NoteBootDenied(ask.ContainerID, ask.Kind)
+		if sb != nil && ask.Kind == model.BootFileServices {
+			sb.NoteBootDecision(r.Context(), pod, model.BootHeldDenied)
 		}
 	}
 	s.publishBootApprovalCount(r.Context(), pod.ID)
+	s.publishBootStatus(r.Context(), pod)
 	writeJSON(w, http.StatusOK, resp)
 }
 

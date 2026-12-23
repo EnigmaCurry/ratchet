@@ -92,11 +92,6 @@ func (m *SandboxManager) cryptmountInHelper(ctx context.Context, helperID string
 	return checkRootExec(ec, stdout, what)
 }
 
-// encryptedPodTmpfs is the Pod container's tmpfs map for an encrypted Pod.
-func encryptedPodTmpfs() map[string]string {
-	return map[string]string{workspaceDir: encryptedWorkspacePlaceholderOpts}
-}
-
 // cryptHelperConfig returns the create request for pod's crypt helper,
 // joined to the Pod container podCID.
 func (m *SandboxManager) cryptHelperConfig(rt RuntimeInfo, pod model.Pod, podCID string) ContainerCreateConfig {
@@ -323,7 +318,7 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 		}
 	}
 	m.forgetBootExecs(seen)
-	m.forgetBootHeld(seen)
+	m.forgetBootFailed(seen)
 	// By name only if it is not another instance's (backlog #135).
 	if err := m.removeOwnedContainer(ctx, kindPodContainer, PodContainerName(pod)); err != nil || foreign == nil {
 		return err

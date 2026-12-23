@@ -624,6 +624,7 @@ var schemaStatements = []string{
 		ask_id        TEXT NOT NULL DEFAULT '',
 		ask_status    TEXT NOT NULL DEFAULT '',
 		ask_json      TEXT NOT NULL DEFAULT '',
+		ask_problem   TEXT NOT NULL DEFAULT '',
 		ask_container TEXT NOT NULL DEFAULT '',
 		ask_at        INTEGER NOT NULL DEFAULT 0,
 		decided_by    TEXT NOT NULL DEFAULT '',

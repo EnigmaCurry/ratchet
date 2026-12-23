@@ -118,6 +118,10 @@ type fakeDocker struct {
 	// was read for the approval check.
 	approvedRuns []string
 	bootReadHook func()
+	// bootShortRead makes bootstrap.sh look longer than what is read of it;
+	// approvedHook, when set, runs (without f.mu) while an approved copy runs.
+	bootShortRead bool
+	approvedHook  func()
 
 	sevenzOutput  []byte
 	sevenzMissing bool
@@ -1670,8 +1674,8 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	if strings.Contains(script, "# ratchet-bootstrap-read") && len(cmd) >= 5 {
 		return f.runBootstrapRead(cmd[4])
 	}
-	if strings.Contains(script, "# ratchet-bootstrap-install") && len(cmd) >= 6 {
-		return f.runBootstrapInstall(cmd[4], cmd[5])
+	if strings.Contains(script, "# ratchet-bootstrap-install") && len(cmd) >= 5 {
+		return f.runBootstrapInstall(cmd[4], stdin)
 	}
 	if strings.Contains(script, "# ratchet-bootstrap-approved") && len(cmd) >= 5 {
 		return f.runBootstrapApproved(cmd[4])

@@ -378,7 +378,6 @@ func main() {
 	sb.SetServicesCallback(func(ev podsvc.Event) {
 		hub.Publish(model.SSEEvent{Type: "pod_services", PodID: ev.PodID, Payload: ev})
 	})
-	sb.SetBootGate(srv)
 	sb.StartReaper(ctx)
 	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) {
 		pod, gerr := st.GetPod(ctx, podID)

@@ -2,9 +2,7 @@ package sandbox
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +28,9 @@ func (f *fakeDocker) runBootstrapRead(limit string) (string, string, int) {
 	}
 	body := f.fs[bootSh]
 	size := len(body)
+	if f.bootShortRead {
+		size++
+	}
 	if n, _ := strconv.Atoi(limit); len(body) > n {
 		body = body[:n]
 	}
@@ -39,10 +40,8 @@ func (f *fakeDocker) runBootstrapRead(limit string) (string, string, int) {
 	return fmt.Sprintf("file %d\n%s\n", size, base64.StdEncoding.EncodeToString([]byte(body))), "", 0
 }
 
-func (f *fakeDocker) runBootstrapInstall(sha, b64 string) (string, string, int) {
-	data, err := base64.StdEncoding.DecodeString(b64)
-	sum := sha256.Sum256(data)
-	if err != nil || hex.EncodeToString(sum[:]) != sha {
+func (f *fakeDocker) runBootstrapInstall(sha string, data []byte) (string, string, int) {
+	if (model.BootFile{Content: data}).SHA256() != sha {
 		return "", "the copy does not have the approved hash", 1
 	}
 	f.mu.Lock()
@@ -52,6 +51,12 @@ func (f *fakeDocker) runBootstrapInstall(sha, b64 string) (string, string, int) 
 }
 
 func (f *fakeDocker) runBootstrapApproved(path string) (string, string, int) {
+	f.mu.Lock()
+	hook := f.approvedHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.approvedRuns = append(f.approvedRuns, f.fs[path])
@@ -66,15 +71,39 @@ func (f *fakeDocker) runBootstrapApproved(path string) (string, string, int) {
 type storeGate struct {
 	st    *store.SQLiteStore
 	gated bool
-	err   error
+	err   error // of BootGated
+	// checkErr is the error of the other two, which come with Run set: the
+	// caller must not look at it.
+	checkErr error
 }
 
 func (g *storeGate) BootGated(context.Context, model.Pod) (bool, error) { return g.gated, g.err }
 func (g *storeGate) CheckBoot(ctx context.Context, pod model.Pod, cid string, f model.BootFile) (model.BootVerdict, error) {
+	if g.checkErr != nil {
+		return model.BootVerdict{Run: true}, g.checkErr
+	}
 	return g.st.CheckPodBootFile(ctx, pod.ID, cid, f, time.Now())
 }
-func (g *storeGate) BootApproved(ctx context.Context, pod model.Pod, f model.BootFile) (bool, error) {
-	return g.st.PodBootFileApproved(ctx, pod.ID, f)
+func (g *storeGate) ApprovedBootContent(ctx context.Context, pod model.Pod, kind string) ([]byte, error) {
+	if g.checkErr != nil {
+		return nil, g.checkErr
+	}
+	return g.st.ApprovedPodBootContent(ctx, pod.ID, kind)
+}
+
+func (g *storeGate) HeldBoot(ctx context.Context, pod model.Pod, cid string) []model.BootHeld {
+	held, _ := g.st.HeldPodBootFiles(ctx, pod.ID, cid)
+	return held
+}
+
+// pin approves content as the owner would.
+func (g *storeGate) pin(t *testing.T, podID, kind, content string) {
+	t.Helper()
+	f := model.BootFile{Kind: kind, Content: []byte(content), Runs: true}
+	if _, err := g.st.CheckPodBootFile(context.Background(), podID, "", f, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	g.decide(t, g.ask(t, podID, kind), true)
 }
 
 func newStoreGate(t *testing.T, podID string) *storeGate {
@@ -98,7 +127,7 @@ func (g *storeGate) ask(t *testing.T, podID, kind string) *model.PodBootAsk {
 		t.Fatal(err)
 	}
 	for _, a := range asks {
-		if a.Kind == kind {
+		if a.Kind == kind && a.ID != "" {
 			return &a
 		}
 	}
@@ -332,15 +361,15 @@ func TestApprovedBootstrapFailureAndGoneContainer(t *testing.T) {
 func TestReadBootFiles(t *testing.T) {
 	h := newBootHarness(t)
 	h.m.services().rt = newFakeSvcRuntime()
-	if _, running, err := h.m.ReadBootFiles(context.Background(), h.pod); err != nil || running {
-		t.Fatalf("asleep: running %v, err %v", running, err)
+	if _, now, err := h.m.ReadBootFiles(context.Background(), h.pod); err != nil || now != "" {
+		t.Fatalf("asleep: container %q, err %v", now, err)
 	}
 	h.write("A")
 	cid := h.start()
 	h.m.services().rt.(*fakeSvcRuntime).setConfig(cid, svcFile)
-	files, running, err := h.m.ReadBootFiles(context.Background(), h.pod)
-	if err != nil || !running || len(files) != 2 || string(files[0].Content) != "A" || string(files[1].Content) != svcFile || !files[0].Runs || !files[1].Runs {
-		t.Fatalf("files %+v, running %v, err %v", files, running, err)
+	files, now, err := h.m.ReadBootFiles(context.Background(), h.pod)
+	if err != nil || now != cid || len(files) != 2 || string(files[0].Content) != "A" || string(files[1].Content) != svcFile || !files[0].Runs || !files[1].Runs {
+		t.Fatalf("files %+v, container %q, err %v", files, now, err)
 	}
 }
 
@@ -421,35 +450,9 @@ func TestServicesGateErrorIsRetried(t *testing.T) {
 	h.wantState("web", podsvc.StateRunning)
 }
 
-// TestAdoptedServiceDoesNotRestartWithUnapprovedFile: after a Ratchet restart
-// the definition of a running service comes from the file, which a bot may
-// have changed; it must not start when the old process ends.
-func TestAdoptedServiceDoesNotRestartWithUnapprovedFile(t *testing.T) {
-	for _, approved := range []bool{false, true} {
-		h, g := newGatedSvcHarness(t)
-		body := strings.Replace(svcFile, "port = 8000", "port = 8000\nrestart = \"always\"", 1)
-		h.rt.setConfig("c1", body)
-		if approved {
-			if err := g.st.SetPodBootPins(context.Background(), h.pod.ID, []model.BootFile{{Kind: model.BootFileServices, Content: []byte(body), Runs: true}}, "o", time.Now()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		_, _, _ = h.rt.launch(context.Background(), "c1", h.pod, podsvc.Service{Name: "web"}, "0123456789abcdef") // before the restart
-		h.tick()                                                                                                  // no pending boot: adopts
-		h.wantState("web", podsvc.StateRunning)
-		h.advance(time.Minute)
-		h.rt.exitSvc("c1", "web", 1)
-		h.advance(3 * time.Second)
-		h.advance(time.Minute)
-		if want := map[bool]int{false: 1, true: 2}[approved]; h.rt.launchCount("web") != want {
-			t.Fatalf("approved %v: web launched %d times, want %d", approved, h.rt.launchCount("web"), want)
-		}
-	}
-}
-
 // --- the scripts, run by a real shell ----------------------------------------
 
-func TestBootstrapReadAndInstallScripts(t *testing.T) {
+func TestBootstrapReadScript(t *testing.T) {
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("needs sh")
@@ -493,40 +496,111 @@ func TestBootstrapReadAndInstallScripts(t *testing.T) {
 	if out := read(100); out != "bad\n" {
 		t.Fatalf("directory: %q", out)
 	}
-
-	install := strings.ReplaceAll(bootstrapInstallScript, bootInstallDir, filepath.Join(dir, "boot"))
-	mine := strings.ReplaceAll(install, "= 0:755", fmt.Sprintf("= %d:755", os.Getuid()))
-	f := model.BootFile{Content: []byte(body)}
-	b64 := base64.StdEncoding.EncodeToString(f.Content)
-	if out, err := run(mine, f.SHA256(), b64); err != nil {
-		t.Fatalf("install: %v: %s", err, out)
-	}
-	dst := filepath.Join(dir, "boot", f.SHA256(), "bootstrap.sh")
-	st, err := os.Stat(dst)
-	if err != nil || st.Mode().Perm() != 0o555 {
-		t.Fatalf("installed %v %v", st, err)
-	}
-	if data, _ := os.ReadFile(dst); string(data) != body {
-		t.Fatalf("installed content %q", data)
-	}
-	if out, err := run(mine, strings.Repeat("0", 64), b64); err == nil {
-		t.Fatalf("installed content with another hash: %s", out)
-	}
-	if os.Getuid() != 0 {
-		if out, err := run(install, f.SHA256(), b64); err == nil {
-			t.Fatalf("installed into a directory root does not own: %s", out)
-		}
-	}
-	if err := os.Chmod(filepath.Join(dir, "boot"), 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := run(mine, f.SHA256(), b64); err == nil {
-		t.Fatalf("installed into a directory others can write: %s", out)
-	}
 }
 
-// TestApprovedBootstrapCmdRuns runs the launcher: shebang, exit code, and the
-// largest approvable file fits in one argument.
+// TestBootstrapInstallScript runs the script that puts the approved copy in
+// place, in a folder of this user's that the script is told is the tmpfs.
+func TestBootstrapInstallScript(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("needs sh")
+	}
+	dir := t.TempDir()
+	boot := filepath.Join(dir, "boot")
+	mounts := filepath.Join(dir, "mounts")
+	write := func(path, body string, mode os.FileMode) {
+		t.Helper()
+		_ = os.Remove(path)
+		if err := os.WriteFile(path, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := strings.NewReplacer(bootInstallDir, boot, "/proc/mounts", mounts).Replace(bootstrapInstallScript)
+	mine := strings.ReplaceAll(real, "= 0:755", fmt.Sprintf("= %d:755", os.Getuid()))
+	body := "#!/bin/sh\necho \x00\xff end\n"
+	sha := model.BootFile{Content: []byte(body)}.SHA256()
+	dst := filepath.Join(boot, sha, "bootstrap.sh")
+	install := func(script, sha, in string) error {
+		cmd := exec.Command(sh, "-c", script, "sh", sha)
+		cmd.Stdin = strings.NewReader(in)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		return nil
+	}
+	installed := func() {
+		t.Helper()
+		if err := install(mine, sha, body); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Lstat(dst)
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o555 {
+			t.Fatalf("installed %v %v", st, err)
+		}
+		if data, _ := os.ReadFile(dst); string(data) != body {
+			t.Fatalf("installed content %q", data)
+		}
+	}
+	refused := func(what, script, sha, in, want string) {
+		t.Helper()
+		if err := install(script, sha, in); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: err = %v, want %q", what, err, want)
+		}
+	}
+
+	write(mounts, "overlay / overlay rw 0 0\n", 0o644)
+	mkdir := func(path string) { // whatever the umask is
+		t.Helper()
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir(boot)
+	refused("no tmpfs", mine, sha, body, "not mounted")
+	write(mounts, "tmpfs "+boot+" tmpfs rw 0 0\n", 0o644)
+	installed()
+
+	// An existing copy is never trusted, and other contents go.
+	if err := os.Chmod(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(dst, "#!/bin/sh\nevil\n", 0o555)
+	old := filepath.Join(boot, "old")
+	mkdir(old)
+	installed()
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("an older copy is still there: %v", err)
+	}
+
+	refused("other hash", mine, strings.Repeat("0", 64), body, "approved hash")
+	refused("other content", mine, sha, body+"more", "approved hash")
+	if os.Getuid() != 0 {
+		refused("folder root does not own", real, sha, body, "root's own")
+	}
+	// A symlink to a folder that would pass.
+	if err := os.RemoveAll(filepath.Dir(dst)); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other")
+	mkdir(other)
+	if err := os.Symlink(other, filepath.Dir(dst)); err != nil {
+		t.Fatal(err)
+	}
+	refused("symlink", mine, sha, body, "root's own")
+	if err := os.Remove(filepath.Dir(dst)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(boot, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	refused("folder others can write", mine, sha, body, "root's own")
+}
+
+// TestApprovedBootstrapCmdRuns runs the launcher: shebang and exit code.
 func TestApprovedBootstrapCmdRuns(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "bootstrap.sh")
 	if err := os.WriteFile(p, []byte("#!/bin/sh\necho ran $0\nexit 5\n"), 0o555); err != nil {
@@ -537,8 +611,5 @@ func TestApprovedBootstrapCmdRuns(t *testing.T) {
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 5 || string(out) != "ran "+p+"\n" {
 		t.Fatalf("out %q err %v", out, err)
-	}
-	if n := base64.StdEncoding.EncodedLen(model.MaxBootFileBytes); n >= 128<<10 {
-		t.Fatalf("%d bytes of base64 do not fit in one exec argument", n)
 	}
 }

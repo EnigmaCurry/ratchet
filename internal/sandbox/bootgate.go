@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -31,8 +32,11 @@ type BootGate interface {
 	// CheckBoot compares f, read in containerID, with what the owner
 	// approved, and asks the owner about new content.
 	CheckBoot(ctx context.Context, pod model.Pod, containerID string, f model.BootFile) (model.BootVerdict, error)
-	// BootApproved is the comparison alone.
-	BootApproved(ctx context.Context, pod model.Pod, f model.BootFile) (bool, error)
+	// ApprovedBootContent returns the content the owner last approved for a
+	// kind of file, nil for none.
+	ApprovedBootContent(ctx context.Context, pod model.Pod, kind string) ([]byte, error)
+	// HeldBoot lists the files containerID did not run (locked Pods too).
+	HeldBoot(ctx context.Context, pod model.Pod, containerID string) []model.BootHeld
 }
 
 // SetBootGate installs the gate. Set it before any Pod can start; without one
@@ -43,59 +47,91 @@ func (m *SandboxManager) SetBootGate(g BootGate) {
 	m.bootGateMu.Unlock()
 }
 
+// HasBootGate reports whether a gate is installed.
+func (m *SandboxManager) HasBootGate() bool { return m.getBootGate() != nil }
+
 func (m *SandboxManager) getBootGate() BootGate {
 	m.bootGateMu.RLock()
 	defer m.bootGateMu.RUnlock()
 	return m.bootGate
 }
 
-// setBootHeld records why container cid did not run a start-up file, or with
-// state "" that nothing is held back.
-func (m *SandboxManager) setBootHeld(cid, kind, state, detail string) {
-	m.bootHeldMu.Lock()
-	defer m.bootHeldMu.Unlock()
-	if state == "" {
-		delete(m.bootHeld[cid], kind)
-		return
+// bootGateFor returns the gate when the Pod is in mode "all", else nil. An
+// error means that nothing of the Pod's own may run by itself.
+func (m *SandboxManager) bootGateFor(ctx context.Context, pod model.Pod) (BootGate, error) {
+	gate := m.getBootGate()
+	if gate == nil {
+		return nil, nil
 	}
-	if m.bootHeld == nil {
-		m.bootHeld = map[string]map[string]model.BootHeld{}
+	gated, err := gate.BootGated(ctx, pod)
+	if err != nil {
+		return nil, fmt.Errorf("cannot tell whether startup files need approval: %w", err)
 	}
-	if m.bootHeld[cid] == nil {
-		m.bootHeld[cid] = map[string]model.BootHeld{}
+	if !gated {
+		return nil, nil
 	}
-	m.bootHeld[cid][kind] = model.BootHeld{Kind: kind, Path: model.BootFilePath(kind), State: state, Detail: detail}
+	return gate, nil
 }
 
-// bootHeldFor lists the start-up files container cid did not run.
-func (m *SandboxManager) bootHeldFor(cid string) []model.BootHeld {
-	m.bootHeldMu.Lock()
-	defer m.bootHeldMu.Unlock()
+// setBootFailed records whether an approved start-up file failed to run in
+// container cid.
+func (m *SandboxManager) setBootFailed(cid, kind string, failed bool) {
+	m.bootFailedMu.Lock()
+	defer m.bootFailedMu.Unlock()
+	if !failed {
+		delete(m.bootFailed[cid], kind)
+		return
+	}
+	if m.bootFailed == nil {
+		m.bootFailed = map[string]map[string]bool{}
+	}
+	if m.bootFailed[cid] == nil {
+		m.bootFailed[cid] = map[string]bool{}
+	}
+	m.bootFailed[cid][kind] = true
+}
+
+func (m *SandboxManager) forgetBootFailed(ids map[string]bool) {
+	m.bootFailedMu.Lock()
+	defer m.bootFailedMu.Unlock()
+	for id := range ids {
+		delete(m.bootFailed, id)
+	}
+}
+
+// bootHeldFor lists the start-up files container cid did not run: those the
+// gate holds, which it remembers across a Ratchet restart, and the approved
+// ones that failed.
+func (m *SandboxManager) bootHeldFor(ctx context.Context, pod model.Pod, cid string) []model.BootHeld {
 	var out []model.BootHeld
+	held := map[string]bool{}
+	if g := m.getBootGate(); g != nil && cid != "" {
+		out = g.HeldBoot(ctx, pod, cid)
+		for _, h := range out {
+			held[h.Kind] = true
+		}
+	}
+	m.bootFailedMu.Lock()
+	defer m.bootFailedMu.Unlock()
 	for _, kind := range []string{model.BootFileBootstrap, model.BootFileServices} {
-		if h, ok := m.bootHeld[cid][kind]; ok {
-			out = append(out, h)
+		if m.bootFailed[cid][kind] && !held[kind] {
+			out = append(out, model.BootHeld{Kind: kind, Path: model.BootFilePath(kind), State: model.BootHeldFailed})
 		}
 	}
 	return out
 }
 
-// NoteBootDenied updates the status of a held start-up file the owner denied.
-func (m *SandboxManager) NoteBootDenied(cid, kind string) {
-	m.bootHeldMu.Lock()
-	_, held := m.bootHeld[cid][kind]
-	m.bootHeldMu.Unlock()
-	if held {
-		m.setBootHeld(cid, kind, model.BootHeldDenied, "")
+// NoteBootDecision brings the messages of the services that a start held back
+// up to date: after the owner denied the file (model.BootHeldDenied), after
+// mode "all" was turned on (model.BootHeldPending) or off (""). The latter two
+// also end what is known of failed approved runs.
+func (m *SandboxManager) NoteBootDecision(ctx context.Context, pod model.Pod, state string) {
+	if state != model.BootHeldDenied {
+		if cid, err := m.runningContainer(ctx, pod); err == nil && cid != "" {
+			m.forgetBootFailed(map[string]bool{cid: true})
+		}
 	}
-}
-
-func (m *SandboxManager) forgetBootHeld(ids map[string]bool) {
-	m.bootHeldMu.Lock()
-	defer m.bootHeldMu.Unlock()
-	for id := range ids {
-		delete(m.bootHeld, id)
-	}
+	m.services().noteHeld(ctx, pod, state)
 }
 
 // bootstrapReadScript prints the state of /workspace/etc/bootstrap.sh and, for
@@ -183,43 +219,56 @@ func servicesBootFile(data []byte, found bool, cfg podsvc.Config, parsed bool) m
 	return f
 }
 
-// bootInstallDir holds the copies of approved bootstrap.sh contents that run.
-// Root owns it, on the container's own disk, so the bot cannot change a copy.
-const bootInstallDir = "/var/lib/ratchet-boot"
+// bootInstallDir holds the copy of the approved bootstrap.sh that runs: a tmpfs
+// of the container's own that root owns, so the bot cannot change the copy and
+// it is never written to the container's disk.
+const (
+	bootInstallDir       = "/run/ratchet-boot"
+	bootInstallTmpfsOpts = "rw,exec,nosuid,nodev,mode=0755,size=1m"
+)
 
-// bootstrapInstallScript writes the approved bootstrap.sh ($2, base64) to
-// bootInstallDir/<its SHA-256, $1>/bootstrap.sh, refusing any other content,
-// and a directory that root does not own alone.
+// bootstrapInstallScript writes the approved bootstrap.sh (stdin) to
+// bootInstallDir/<its SHA-256, $1>/bootstrap.sh, refusing any other content, a
+// bootInstallDir that is not the tmpfs, and a directory that root does not own
+// alone. Copies of earlier contents go; one that still runs keeps its file open.
 const bootstrapInstallScript = `# ratchet-bootstrap-install
 set -eu
 umask 022
 d=` + bootInstallDir + `
-mkdir -p "$d/$1"
+grep -qs " $d tmpfs " /proc/mounts || { echo "$d is not mounted in this container; restart the Pod" >&2; exit 1; }
+for o in "$d"/*; do [ "$o" = "$d/$1" ] || rm -rf "$o"; done
+[ -L "$d/$1" ] || mkdir -p "$d/$1"
 for x in "$d" "$d/$1"; do
   [ ! -L "$x" ] && [ "$(stat -c %u:%a "$x")" = 0:755 ] || { echo "$x is not a directory of root's own" >&2; exit 1; }
 done
 t=$(mktemp "$d/$1/.new.XXXXXX")
-printf %s "$2" | base64 -d > "$t"
+cat > "$t"
 h=$(sha256sum < "$t")
 [ "${h%% *}" = "$1" ] || { rm -f "$t"; echo "the copy does not have the approved hash" >&2; exit 1; }
 chmod 0555 "$t"
 mv -f "$t" "$d/$1/bootstrap.sh"`
 
-// installBootstrap puts the approved content in place and returns its path.
+// installBootstrap puts the approved content in place and returns its path. The
+// content goes over stdin, so that it is not in the exec's configuration, which
+// the engine keeps.
 func (m *SandboxManager) installBootstrap(ctx context.Context, cid string, f model.BootFile) (string, error) {
 	sha := f.SHA256()
-	ec := rootShellExec(bootstrapInstallScript, sha, base64.StdEncoding.EncodeToString(f.Content))
-	ec.AttachStdout, ec.AttachStderr = true, true
+	ec := rootShellExec(bootstrapInstallScript, sha)
+	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
 	ictx, cancel := context.WithTimeout(ctx, serverExecTimeout)
 	defer cancel()
-	stdout, stderr, code, err := m.execInContainer(ictx, cid, ec, false)
+	execID, err := m.docker.CreateExec(ictx, cid, ec)
+	if err != nil {
+		return "", fmt.Errorf("install the approved bootstrap.sh: %w", err)
+	}
+	stdout, stderr, code, err := m.docker.StartExecAttached(ictx, execID, bytes.NewReader(f.Content))
 	if err != nil {
 		return "", fmt.Errorf("install the approved bootstrap.sh: %w", err)
 	}
 	if code != 0 {
-		return "", fmt.Errorf("install the approved bootstrap.sh: exit %d: %s", code, cleanMsg(stderr))
+		return "", fmt.Errorf("install the approved bootstrap.sh: exit %d: %s", code, cleanMsg(string(stderr)))
 	}
-	if err := checkRootExec(ec, []byte(stdout), "bootstrap.sh install"); err != nil {
+	if err := checkRootExec(ec, stdout, "bootstrap.sh install"); err != nil {
 		return "", err
 	}
 	return bootInstallDir + "/" + sha + "/bootstrap.sh", nil
@@ -235,38 +284,30 @@ func approvedBootstrapCmd(limit time.Duration, path string) []string {
 	return []string{"/bin/sh", "-c", approvedBootstrapLauncher, strconv.Itoa(int(limit / time.Second)), path}
 }
 
-// bootstrapStageC picks the command of bootstrap's stage C: today's launcher,
-// or in mode "all" the approved copy, or nil when nothing may run (which is
+// bootstrapStageC picks the command of bootstrap's stage C: the plain launcher,
+// or in mode "all" (gate is not nil) the approved copy, or nil when nothing may run (which is
 // not a failure: the Pod starts without it). Caller holds ps.mu.
-func (m *SandboxManager) bootstrapStageC(ctx context.Context, pod model.Pod, cid string) ([]string, error) {
-	gate := m.getBootGate()
-	if gate != nil {
-		gated, err := gate.BootGated(ctx, pod)
-		if err != nil {
-			return nil, fmt.Errorf("bootstrap: cannot tell whether bootstrap.sh needs approval: %w", err)
-		}
-		if gated {
-			f, err := m.readBootstrapFile(ctx, cid)
-			if err != nil {
-				return nil, err
-			}
-			v, err := gate.CheckBoot(ctx, pod, cid, f)
-			if err != nil {
-				return nil, fmt.Errorf("bootstrap: check approval of bootstrap.sh: %w", err)
-			}
-			m.setBootHeld(cid, f.Kind, v.Held, f.Problem)
-			if !v.Run {
-				return nil, nil
-			}
-			path, err := m.installBootstrap(ctx, cid, f)
-			if err != nil {
-				return nil, err
-			}
-			return approvedBootstrapCmd(bootstrapScriptTimeout, path), nil
-		}
+func (m *SandboxManager) bootstrapStageC(ctx context.Context, gate BootGate, pod model.Pod, cid string) ([]string, error) {
+	if gate == nil {
+		return bootstrapScriptCmd(bootstrapScriptTimeout), nil
 	}
-	m.setBootHeld(cid, model.BootFileBootstrap, "", "")
-	return bootstrapScriptCmd(bootstrapScriptTimeout), nil
+	f, err := m.readBootstrapFile(ctx, cid)
+	if err != nil {
+		return nil, err
+	}
+	v, err := gate.CheckBoot(ctx, pod, cid, f)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap: check approval of bootstrap.sh: %w", err)
+	}
+	m.setBootFailed(cid, f.Kind, false)
+	if !v.Run {
+		return nil, nil
+	}
+	path, err := m.installBootstrap(ctx, cid, f)
+	if err != nil {
+		return nil, err
+	}
+	return approvedBootstrapCmd(bootstrapScriptTimeout, path), nil
 }
 
 // runningContainer is resolveRunningContainerID without ps.mu, which a running
@@ -283,22 +324,22 @@ func (m *SandboxManager) runningContainer(ctx context.Context, pod model.Pod) (s
 }
 
 // ReadBootFiles reads the start-up files of a running Pod as its next start
-// would. It never boots the Pod: running is false when it is asleep.
-func (m *SandboxManager) ReadBootFiles(ctx context.Context, pod model.Pod) (files []model.BootFile, running bool, err error) {
+// would. It never boots the Pod: containerID is "" when it is asleep.
+func (m *SandboxManager) ReadBootFiles(ctx context.Context, pod model.Pod) (files []model.BootFile, containerID string, err error) {
 	cid, err := m.runningContainer(ctx, pod)
 	if err != nil || cid == "" {
-		return nil, false, err
+		return nil, "", err
 	}
 	b, err := m.readBootstrapFile(ctx, cid)
 	if err != nil {
-		return nil, true, err
+		return nil, cid, err
 	}
 	data, found, err := m.services().rt.readConfig(ctx, cid)
 	if err != nil {
-		return nil, true, fmt.Errorf("read %s: %w", podsvc.ConfigPath, err)
+		return nil, cid, fmt.Errorf("read %s: %w", podsvc.ConfigPath, err)
 	}
 	cfg, perr := podsvc.ParseContext(ctx, data)
-	return []model.BootFile{b, servicesBootFile(data, found, cfg, perr == nil)}, true, nil
+	return []model.BootFile{b, servicesBootFile(data, found, cfg, perr == nil)}, cid, nil
 }
 
 // BootContainerRunning reports whether containerID is still the Pod's running
@@ -322,10 +363,10 @@ func (m *SandboxManager) RunApprovedBoot(ctx context.Context, pod model.Pod, cid
 		return err
 	}
 	if err != nil {
-		m.setBootHeld(cid, f.Kind, model.BootHeldFailed, "")
+		m.setBootFailed(cid, f.Kind, true)
 		return err
 	}
-	m.setBootHeld(cid, f.Kind, "", "")
+	m.setBootFailed(cid, f.Kind, false)
 	return nil
 }
 
@@ -395,31 +436,124 @@ func (sv *serviceSupervisor) mayAutostartLocked(ctx context.Context, p *podServi
 		return false, err
 	}
 	if g == nil {
-		sv.noteHeld(p.cid, "", "")
 		return true, nil
 	}
 	v, err := g.CheckBoot(ctx, p.pod, p.cid, f)
 	if err != nil {
 		return false, err
 	}
-	sv.noteHeld(p.cid, v.Held, f.Problem)
 	if v.Held != "" {
-		msg := "not started: " + podsvc.ConfigPath + " is not approved yet; the Pod owner has to approve it"
-		if v.Held == model.BootHeldDenied {
-			msg = "not started: the Pod owner denied this " + podsvc.ConfigPath
-		}
 		for _, s := range p.cfg.Services {
 			if st := p.svcs[s.Name]; s.Autostart && st != nil && !st.live() {
-				st.msg = msg
+				st.held, st.msg = true, svcHeldMsg(v.Held)
 			}
 		}
 	}
 	return v.Run, nil
 }
 
-func (sv *serviceSupervisor) noteHeld(cid, state, detail string) {
-	if sv.held != nil {
-		sv.held(cid, state, detail)
+func svcHeldMsg(state string) string {
+	switch state {
+	case "":
+		return "not started with the Pod, because " + podsvc.ConfigPath + " was not approved then; it starts at the next Pod start"
+	case model.BootHeldDenied:
+		return "not started: the Pod owner denied this " + podsvc.ConfigPath
+	}
+	return "not started: " + podsvc.ConfigPath + " is not approved yet; the Pod owner has to approve it"
+}
+
+// noteHeld is NoteBootDecision for the services.
+func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state string) {
+	p := sv.get(pod)
+	if err := p.mu.LockCtx(ctx); err != nil {
+		return
+	}
+	changed := false
+	for _, s := range p.svcs {
+		if s.held && !s.live() {
+			s.msg, changed = svcHeldMsg(state), true
+		}
+	}
+	ev := sv.eventLocked(p)
+	p.mu.Unlock()
+	if changed {
+		sv.send(ev)
+	}
+}
+
+// ErrStartupNotApproved: in mode "all", the services file is not the one the
+// owner approved, so a person cannot start or reload services from it either.
+var ErrStartupNotApproved = errors.New(podsvc.ConfigPath + " is not approved: the Pod owner has to approve it first (Startup files)")
+
+// checkManualLocked is the gate of a start, restart or reload that a person
+// asked for. In mode "all" it reads the file once, asks the owner about content
+// that is not approved, and returns ErrStartupNotApproved for it, else the
+// approved content. one is set for a single service, which the file need not
+// autostart.
+func (sv *serviceSupervisor) checkManualLocked(ctx context.Context, p *podServices, one bool) (gated bool, cfg podsvc.Config, found bool, err error) {
+	g, err := sv.gatedServices(ctx, p.pod)
+	if err != nil {
+		return true, cfg, false, err
+	}
+	if g == nil {
+		return false, cfg, false, nil
+	}
+	cfg, data, found, err := sv.readConfigLocked(ctx, p)
+	if err != nil {
+		return true, cfg, found, err
+	}
+	f := servicesBootFile(data, found, cfg, true)
+	if one {
+		f.Runs = len(cfg.Services) > 0
+	}
+	v, err := g.CheckBoot(ctx, p.pod, p.cid, f)
+	if err != nil {
+		return true, cfg, found, err
+	}
+	if v.Held != "" {
+		return true, cfg, found, ErrStartupNotApproved
+	}
+	return true, cfg, found, nil
+}
+
+// mayRestartLocked reports whether s, whose restart is due, may start again. In
+// mode "all" its definition has to be one the owner approved, checked now: it
+// may come from a file that was changed since, or from before the mode was
+// turned on. While that cannot be told, the restart waits.
+func (sv *serviceSupervisor) mayRestartLocked(ctx context.Context, p *podServices, s *svcState) bool {
+	g, err := sv.gatedServices(ctx, p.pod)
+	if err == nil && g == nil {
+		return true
+	}
+	if err == nil {
+		if s.approved != nil && s.approved.Equal(s.spec) {
+			return true
+		}
+		var data []byte
+		if data, err = g.ApprovedBootContent(ctx, p.pod, model.BootFileServices); err == nil {
+			var cfg podsvc.Config
+			if cfg, err = podsvc.ParseContext(ctx, data); err == nil || isParseError(err) {
+				if def, ok := cfg.Service(s.spec.Name); err == nil && ok && def.Equal(s.spec) {
+					return true
+				}
+				s.state = podsvc.StateExited
+				s.next = time.Time{}
+				s.msg = "not restarted: its definition is not in the approved " + podsvc.ConfigPath
+				return false
+			}
+		}
+	}
+	s.next = sv.now().Add(svcBackoffMax)
+	s.msg = "restart waits: cannot tell whether it is approved: " + cleanMsg(err.Error())
+	return false
+}
+
+// noteApprovedLocked records the definitions of a call the owner approved.
+func (sv *serviceSupervisor) noteApprovedLocked(p *podServices, defs ...podsvc.Service) {
+	for _, d := range defs {
+		if s := p.svcs[d.Name]; s != nil {
+			s.approved = &d
+		}
 	}
 }
 

@@ -82,6 +82,31 @@ func (b *bootStoreTest) count(want int) {
 	}
 }
 
+// approved checks the approved content of one kind of file, "" for none.
+func (b *bootStoreTest) approved(kind, want string) {
+	b.t.Helper()
+	got, err := b.st.ApprovedPodBootContent(context.Background(), b.pod, kind)
+	if err != nil || string(got) != want {
+		b.t.Fatalf("approved %s = %q (%v), want %q", kind, got, err, want)
+	}
+}
+
+// held checks what container cid did not run; state "" is nothing.
+func (b *bootStoreTest) held(cid, state, detail string) {
+	b.t.Helper()
+	got, err := b.st.HeldPodBootFiles(context.Background(), b.pod, cid)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	if state == "" && len(got) == 0 {
+		return
+	}
+	want := model.BootHeld{Kind: model.BootFileBootstrap, Path: "/workspace/etc/bootstrap.sh", State: state, Detail: detail}
+	if len(got) != 1 || got[0] != want {
+		b.t.Fatalf("held in %s: %+v, want %+v", cid, got, want)
+	}
+}
+
 var (
 	bootRun      = model.BootVerdict{Run: true}
 	bootAsked    = model.BootVerdict{Held: model.BootHeldPending, Asked: true, Changed: true}
@@ -115,6 +140,7 @@ func TestPodBootFileStates(t *testing.T) {
 	b.decide(a, a.SHA256, false, nil)
 	b.count(0)
 	b.check("c3", sh("B"), bootDenied)
+	b.held("c3", model.BootHeldDenied, "")
 	b.decide(a, a.SHA256, false, model.ErrBootAskNotOpen)
 	if d := b.ask(); d.DecidedBy != "owner" || d.DecidedAt == nil || d.ContainerID != "c3" {
 		t.Fatalf("denied approval %+v", d)
@@ -122,6 +148,7 @@ func TestPodBootFileStates(t *testing.T) {
 
 	// The owner may still approve what they denied.
 	b.decide(a, a.SHA256, true, nil)
+	b.held("c3", "", "")
 	b.check("c4", sh("B"), bootRun)
 	asks, pins := b.list()
 	if len(asks) != 0 || len(pins) != 1 || string(pins[0].Content) != "B" || pins[0].PinnedBy != "owner" {
@@ -141,10 +168,16 @@ func TestPodBootFileStates(t *testing.T) {
 	// What cannot be shown is held without an approval.
 	bad := sh("B")
 	bad.Problem = "too large"
-	b.check("c7", bad, model.BootVerdict{Held: model.BootHeldProblem})
-	if ok, err := b.st.PodBootFileApproved(context.Background(), b.pod, bad); ok || err != nil {
-		t.Fatalf("approved %v, err %v", ok, err)
+	b.check("c7", bad, model.BootVerdict{Held: model.BootHeldProblem, Changed: true})
+	b.approved(model.BootFileBootstrap, "B") // what was approved stays
+	b.count(1)
+	b.held("c7", model.BootHeldProblem, "too large")
+	b.check("c8", bad, model.BootVerdict{Held: model.BootHeldProblem})
+	b.held("c7", "", "")
+	if p := b.ask(); p.ID != "" || p.Status != model.BootHeldProblem || p.Problem != "too large" || len(p.Content) != 0 {
+		t.Fatalf("problem %+v", p)
 	}
+	b.check("c8", none, model.BootVerdict{Changed: true})
 	b.count(0)
 
 	// The two files are separate: same bytes, other kind.
@@ -152,30 +185,35 @@ func TestPodBootFileStates(t *testing.T) {
 	b.check("c8", sh("B"), bootRun)
 }
 
-func TestSetPodBootPinsAndReset(t *testing.T) {
+func TestPodBootFilesClearAndReset(t *testing.T) {
 	b, _ := newBootStoreTest(t, model.Pod{ID: "p1"})
 	ctx := context.Background()
 	sh, svc := bootFile(model.BootFileBootstrap, "A"), bootFile(model.BootFileServices, "S")
-	idle, bad := svc, sh
-	idle.Runs = false
-	bad.Problem = "too large"
+	approve := func(f model.BootFile) {
+		t.Helper()
+		b.check("c1", f, bootAsked)
+		asks, _ := b.list()
+		for _, a := range asks {
+			if a.Kind == f.Kind {
+				b.decide(a, a.SHA256, true, nil)
+			}
+		}
+	}
+	b.approved(model.BootFileBootstrap, "")
+	approve(sh)
+	b.check("c1", svc, bootAsked)
+	b.approved(model.BootFileBootstrap, "A")
+	b.approved(model.BootFileServices, "") // asked is not approved
 
-	b.check("c1", bootFile(model.BootFileBootstrap, "old"), bootAsked)
-	if err := b.st.SetPodBootPins(ctx, b.pod, []model.BootFile{sh, idle}, "o", time.Now()); err != nil {
+	if err := b.st.ClearPodBootFiles(ctx, b.pod); err != nil {
 		t.Fatal(err)
 	}
-	asks, pins := b.list()
-	if len(asks) != 0 || len(pins) != 1 {
-		t.Fatalf("approvals %+v, pins %+v", asks, pins)
+	if asks, pins := b.list(); len(asks)+len(pins) != 0 {
+		t.Fatalf("after clearing: %+v %+v", asks, pins)
 	}
-	b.check("c1", sh, bootRun)
-	b.check("c1", svc, bootAsked) // pinned as "none"
-
-	if err := b.st.SetPodBootPins(ctx, b.pod, []model.BootFile{bad, svc}, "o", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	b.check("c1", svc, bootRun)
 	b.check("c1", sh, bootAsked)
+	approve(svc)
+	b.check("c1", svc, bootRun)
 
 	if err := b.st.ResetPodHistory(ctx, b.pod); err != nil {
 		t.Fatal(err)
@@ -207,11 +245,10 @@ func TestPodBootFilesEncrypted(t *testing.T) {
 	locked := func() {
 		t.Helper()
 		_, e1 := b.st.CheckPodBootFile(ctx, b.pod, "c", f, time.Now())
-		_, e2 := b.st.PodBootFileApproved(ctx, b.pod, f)
+		_, e2 := b.st.ApprovedPodBootContent(ctx, b.pod, f.Kind)
 		_, _, e3 := b.st.ListPodBootFiles(ctx, b.pod)
 		_, e4 := b.st.DecidePodBootAsk(ctx, b.pod, "x", "", true, "o", time.Now())
-		e5 := b.st.SetPodBootPins(ctx, b.pod, nil, "o", time.Now())
-		for i, err := range []error{e1, e2, e3, e4, e5} {
+		for i, err := range []error{e1, e2, e3, e4} {
 			if !errors.Is(err, model.ErrPodLocked) {
 				t.Fatalf("locked call %d = %v, want ErrPodLocked", i, err)
 			}
@@ -231,12 +268,14 @@ func TestPodBootFilesEncrypted(t *testing.T) {
 	sealed()
 	kr.lock(b.pod)
 	locked()
-	b.count(1) // needs no key
+	b.count(1) // these need no key
+	b.held("c1", model.BootHeldPending, "")
 	kr.unlock(b.pod, dek)
 	a := b.ask()
 	b.decide(a, a.SHA256, true, nil)
 	sealed()
 	b.check("c2", f, bootRun)
+	b.approved(f.Kind, string(f.Content))
 
 	// Rows written before the Pod was encrypted are sealed on unlock.
 	for col, scope := range map[string]string{"pin_json": podBootPinScope, "ask_json": podBootAskScope} {

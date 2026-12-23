@@ -83,12 +83,12 @@ type SandboxManager struct {
 	// running a bootstrap.sh. Guarded by bootExecMu.
 	bootApproved map[string]bool
 
-	// Approval of start-up files (bootgate.go). bootHeld lists what each
-	// container did not run; its mutex is a leaf lock.
-	bootGateMu sync.RWMutex
-	bootGate   BootGate
-	bootHeldMu sync.Mutex
-	bootHeld   map[string]map[string]model.BootHeld
+	// Approval of start-up files (bootgate.go). bootFailed lists, by
+	// container, the approved ones that failed; its mutex is a leaf lock.
+	bootGateMu   sync.RWMutex
+	bootGate     BootGate
+	bootFailedMu sync.Mutex
+	bootFailed   map[string]map[string]bool
 
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
@@ -850,12 +850,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	var binds []string
-	var tmpfs map[string]string
+	tmpfs := map[string]string{bootInstallDir: bootInstallTmpfsOpts}
 	workDir := workspaceDir
 	if pod.Encrypted {
 		// No volume, no /dev/fuse and no capability of its own: the crypt
 		// helper mounts the workspace over this read-only placeholder.
-		tmpfs = encryptedPodTmpfs()
+		tmpfs[workspaceDir] = encryptedWorkspacePlaceholderOpts
 		workDir = "/"
 	} else {
 		binds = []string{vol + ":/workspace"}
@@ -1052,7 +1052,7 @@ func (m *SandboxManager) failBootLocked(ctx context.Context, ps *podState, cid s
 	}
 	ps.bootPending = pb
 	st.Error = pb.err
-	st.BootHeld = m.bootHeldFor(cid)
+	st.BootHeld = m.bootHeldFor(context.WithoutCancel(ctx), ps.pod, cid)
 	m.fireVMStatus(st)
 }
 
@@ -1070,7 +1070,7 @@ func (m *SandboxManager) finishBootLocked(ctx context.Context, ps *podState, pod
 		ps.pendingBotRenames = nil
 	}
 	st.ActiveTurns = ps.activeTurns
-	st.BootHeld = m.bootHeldFor(cid)
+	st.BootHeld = m.bootHeldFor(ctx, pod, cid)
 	m.fireVMStatus(st)
 }
 
@@ -1291,6 +1291,11 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	if err := m.checkPrevBootstrap(ctx, containerID); err != nil {
 		return err
 	}
+	// Before anything runs: in mode "all" the stages differ.
+	gate, err := m.bootGateFor(ctx, pod)
+	if err != nil {
+		return err
+	}
 	if !pod.Encrypted {
 		// Stage A — hardened root volume ownership fixup.
 		ec := rootShellExec(ownershipScript)
@@ -1312,7 +1317,7 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	// server-side script under ps.mu, so its sh, mkdir, chmod, ssh-agent,
 	// mise... resolve through the fixed PATH, never the bot's ~/.local/bin
 	// (backlog #121).
-	ec := userShellExec(bootstrapSetupScript)
+	ec := userShellExec(bootstrapSetup(gate != nil))
 	ec.AttachStdout, ec.AttachStderr = true, true
 	sctx, scancel := context.WithTimeout(ctx, bootstrapSetupTimeout)
 	stdout, stderr, code, err := m.execInContainer(sctx, containerID, ec, false)
@@ -1336,7 +1341,7 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	// the error), never the whole of it, and it never meets
 	// StartExecAttached's cap (backlog #112). In bash approval mode "all" it
 	// is the approved copy, or nothing (bootgate.go).
-	cmd, err := m.bootstrapStageC(ctx, pod, containerID)
+	cmd, err := m.bootstrapStageC(ctx, gate, pod, containerID)
 	if err != nil || cmd == nil {
 		return err
 	}
@@ -1472,26 +1477,36 @@ func (m *SandboxManager) checkPrevBootstrap(ctx context.Context, containerID str
 // reshim needs only what is installed in MISE_DATA_DIR, not the config.
 // Its working directory is /, so no project config is read either.
 //
-// Accepted residual (backlog #121, L3): reshim still runs the bot's own
-// asdf and vfox plugin scripts in MISE_DATA_DIR (an asdf plugin's
-// bin/list-bin-paths, per installed version) when their result is not in
-// ~/.cache/mise, which the bot can delete. That is at most 20 s of the
-// bot's own code, as the bot, under ps.mu, per boot, bounded by the
-// timeout -s KILL, small next to stage C's bootstrap.sh. Rejected:
-// MISE_DISABLE_BACKENDS=asdf,vfox, because reshim then deletes those
-// tools' shims on every boot.
-var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
+// Accepted residual in modes "off" and "rules" (backlog #121, L3): reshim
+// still runs the bot's own asdf and vfox plugin code in MISE_DATA_DIR. That
+// is at most 20 s of the bot's own code, as the bot, under ps.mu, per boot,
+// bounded by the timeout -s KILL, small next to stage C's bootstrap.sh.
+// Rejected: MISE_DISABLE_BACKENDS=asdf,vfox, because reshim then deletes
+// those tools' shims on every boot. In mode "all" it would run code nobody
+// approved, so there it is left out (bootstrapSetup).
+var bootstrapSetupScript = bootstrapSetup(false)
+
+// bootstrapSetup is stage B's script; gated leaves out mise reshim.
+func bootstrapSetup(gated bool) string {
+	if gated {
+		return bootstrapSkeletonScript + " ; true"
+	}
+	return bootstrapSkeletonScript + " ; " + bootstrapReshimScript + " ; true"
+}
+
+var bootstrapSkeletonScript = "# ratchet-bootstrap-setup\n" +
 	"mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 	"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
 	"/workspace/home/.local/share/d.rymcg.tech/env " +
 	"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
 	"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
 	loginProfileScript + " ; " +
-	sshAgentScript + " ; " +
-	"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml && c=$(mktemp -d); then " +
+	sshAgentScript
+
+const bootstrapReshimScript = "if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml && c=$(mktemp -d); then " +
 	"t=; command -v timeout >/dev/null && t=\"timeout -s KILL 20\"; " +
 	"MISE_CONFIG_DIR=\"$c\" MISE_GLOBAL_CONFIG_FILE=\"$c/config.toml\" MISE_YES=1 $t mise reshim >/dev/null 2>&1 || true; " +
-	"rm -rf \"$c\"; fi ; true"
+	"rm -rf \"$c\"; fi"
 
 // bootstrapScriptLauncher starts /workspace/etc/bootstrap.sh, if there is
 // one, under timeout -s KILL $0 seconds when /usr/bin/timeout exists.
@@ -2154,7 +2169,7 @@ for d in path.split(":"):
             binaries.append({"name": e.name, "dir": d, "path": full, "real_path": rp, "size": st.st_size, "mtime": int(st.st_mtime)})
 
 mise_tools = []
-if shutil.which("mise"):
+if shutil.which("mise") and not os.environ.get("RATCHET_SCAN_NO_MISE"):
     try:
         p = subprocess.run(["mise", "ls", "--json"], capture_output=True, text=True, timeout=10)
         if p.returncode == 0 and p.stdout.strip():
@@ -2376,12 +2391,18 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 
 	// The scan lists the Pod's own PATH, but runs with a clean env and the
 	// fixed PATH (cleanUserExec): the PATH and mise data dir to scan are
-	// handed over as RATCHET_SCAN_PATH and MISE_DATA_DIR.
+	// handed over as RATCHET_SCAN_PATH and MISE_DATA_DIR. In mode "all" (or
+	// when the mode cannot be read) mise itself, which runs code from its
+	// config and plugins in the bot's folders, is not asked for its tools.
+	scanEnv := podScanEnv(insp.Config.Env, commandEnv(pod, nil))
+	if gate, gerr := m.bootGateFor(ctx, pod); gate != nil || gerr != nil {
+		scanEnv = append(scanEnv, "RATCHET_SCAN_NO_MISE=1")
+	}
 	stdout, stderr, code, err := m.execInContainer(scanCtx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
-	}, podScanEnv(insp.Config.Env, commandEnv(pod, nil)), "sh", "-c", podBinariesCmd), false)
+	}, scanEnv, "sh", "-c", podBinariesCmd), false)
 	if err != nil {
 		return model.PodBinariesResponse{}, err
 	}
@@ -3577,7 +3598,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 	}
 	st.IdleSince = ps.idleSince
 	st.Error = ps.bootPendingError(st.ContainerID)
-	st.BootHeld = m.bootHeldFor(st.ContainerID)
+	st.BootHeld = m.bootHeldFor(ctx, pod, st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st
 }
@@ -4002,7 +4023,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	}
 	st.IdleSince = ps.idleSince
 	st.Error = ps.bootPendingError(st.ContainerID)
-	st.BootHeld = m.bootHeldFor(st.ContainerID)
+	st.BootHeld = m.bootHeldFor(ctx, pod, st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st, nil
 }

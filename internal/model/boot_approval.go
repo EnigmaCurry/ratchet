@@ -78,15 +78,17 @@ type BootHeld struct {
 	Detail string `json:"detail,omitempty"` // server text only, nothing from the Pod
 }
 
-// PodBootAsk is a start-up file waiting for the owner, or denied by them.
+// PodBootAsk is a start-up file waiting for the owner, or denied by them. One
+// that cannot be approved (BootHeldProblem) has a Problem and no ID or content.
 type PodBootAsk struct {
 	ID          string
 	PodID       string
 	Kind        string
-	Status      string // BootHeldPending | BootHeldDenied
+	Status      string // BootHeldPending | BootHeldDenied | BootHeldProblem
+	Problem     string
 	Content     []byte
 	SHA256      string
-	ContainerID string // the container that did not run it
+	ContainerID string // the container that did not run it, "" for none
 	CreatedAt   time.Time
 	DecidedBy   string
 	DecidedAt   *time.Time
@@ -107,26 +109,40 @@ type PodBootStore interface {
 	// CheckPodBootFile compares f, read in containerID, with the approved
 	// content, and opens an approval when it is new.
 	CheckPodBootFile(ctx context.Context, podID, containerID string, f BootFile, now time.Time) (BootVerdict, error)
-	// PodBootFileApproved is the same comparison without any change.
-	PodBootFileApproved(ctx context.Context, podID string, f BootFile) (bool, error)
-	// SetPodBootPins makes files the approved ones, drops every other pin
-	// and all open approvals.
-	SetPodBootPins(ctx context.Context, podID string, files []BootFile, by string, now time.Time) error
+	// ApprovedPodBootContent returns the approved content of one kind of
+	// file, nil for none.
+	ApprovedPodBootContent(ctx context.Context, podID, kind string) ([]byte, error)
+	// ClearPodBootFiles drops what is approved and all open approvals.
+	ClearPodBootFiles(ctx context.Context, podID string) error
 	ListPodBootFiles(ctx context.Context, podID string) ([]PodBootAsk, []PodBootPin, error)
 	// DecidePodBootAsk approves or denies one approval. sha256 must be the
 	// hash of the content that was shown.
 	DecidePodBootAsk(ctx context.Context, podID, askID, sha256 string, approve bool, by string, now time.Time) (PodBootAsk, error)
+	// CountPendingPodBootAsks counts, by Pod, the files that need the owner:
+	// those that wait for approval and those that cannot be approved.
 	CountPendingPodBootAsks(ctx context.Context) (map[string]int, error)
+	// HeldPodBootFiles lists the files that containerID did not run. It needs
+	// no key: it also answers for a locked Pod.
+	HeldPodBootFiles(ctx context.Context, podID, containerID string) ([]BootHeld, error)
 }
 
 // PodBootFilesResponse is returned by GET /api/pods/{podID}/boot-approvals.
 type PodBootFilesResponse struct {
 	Approvals []PodBootApproval `json:"approvals"`
 	Pinned    []PodBootPinned   `json:"pinned"`
+	// Problems are files that can never run in mode "all" as they are.
+	Problems []PodBootProblem `json:"problems"`
 }
 
-// PodBootText is a start-up file's content as text. A byte that is not valid
-// UTF-8 is written as \xNN, and NotText is set.
+// PodBootProblem is a start-up file that cannot be approved.
+type PodBootProblem struct {
+	Kind   string `json:"kind"`
+	Path   string `json:"path"`
+	Detail string `json:"detail"` // server text only, nothing from the Pod
+}
+
+// PodBootText is a start-up file's content as text. NotText is set when it is
+// not valid UTF-8 (see PodBootApproval.Escaped).
 type PodBootText struct {
 	SHA256  string `json:"sha256"`
 	Text    string `json:"text"`
@@ -145,17 +161,29 @@ type PodBootApproval struct {
 	CreatedAt time.Time    `json:"created_at"`
 	DecidedBy string       `json:"decided_by,omitempty"`
 	DecidedAt *time.Time   `json:"decided_at,omitempty"`
-	// Services are the autostart services as Ratchet reads the file.
+	// InUse is set when the file was there when mode "all" was turned on:
+	// what it had started keeps running until the next Pod start.
+	InUse bool `json:"in_use,omitempty"`
+	// Runs says when the file runs if it is approved now: "now", or
+	// "next_start" (see PodBootDecisionResponse).
+	Runs string `json:"runs"`
+	// Escaped is set when a content is not text: then in both contents a
+	// backslash is written as \\ and such a byte as \xNN, so no two different
+	// contents read the same.
+	Escaped bool `json:"escaped,omitempty"`
+	// Services are the services as Ratchet reads the file.
 	Services []PodBootService `json:"services,omitempty"`
 }
 
-// PodBootService is one autostart service of a services.toml to approve.
+// PodBootService is one service of a services.toml to approve.
 type PodBootService struct {
 	Name    string `json:"name"`
 	Command string `json:"command"`
 	Cwd     string `json:"cwd"`
 	Env     string `json:"env,omitempty"`
 	Restart string `json:"restart,omitempty"`
+	// Autostart is false for a service that only a person or a bot starts.
+	Autostart bool `json:"autostart"`
 }
 
 // PodBootPinned is one approved start-up file.

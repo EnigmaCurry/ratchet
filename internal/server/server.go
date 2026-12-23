@@ -164,6 +164,9 @@ func New(deps Deps) *Server {
 		llmProbeInFlightByUser: map[string]int{},
 		podSSH:                 newPodSSHManager(),
 	}
+	if sb, ok := deps.Sandbox.(bootGateSetter); ok {
+		sb.SetBootGate(s)
+	}
 	if deps.Cfg.PreviewEnabled() {
 		s.preview = newPreviewProxy(s)
 	}
@@ -1705,19 +1708,13 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
-	if body.BashApprovalPolicy != nil {
-		if err := s.pinBootFilesOnEnable(r.Context(), existing, req.BashApprovalPolicy); err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
-	}
 	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	if body.BashApprovalPolicy != nil {
-		s.dropBootPinsOnDisable(r.Context(), existing, req.BashApprovalPolicy)
+		s.bootFilesOnPolicyChange(r.Context(), updated, existing.BashApprovalPolicy, req.BashApprovalPolicy)
 	}
 	if updated.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
