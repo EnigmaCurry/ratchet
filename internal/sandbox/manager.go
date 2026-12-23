@@ -874,7 +874,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		Hostname:   podHostname,
 		Env:        containerEnv(pod),
 		WorkingDir: workDir,
-		Cmd:        []string{"sleep", "infinity"},
+		Cmd:        podIdleCmd(),
 		User:       sandboxUserSpec,
 		Labels:     map[string]string{podHardeningLabel: hardening.Label},
 		HostConfig: HostConfig{
@@ -969,6 +969,13 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 	m.finishBootLocked(ctx, ps, pod, cid, bootSt)
 	return cid, nil
+}
+
+// podIdleCmd is the container's main command. It names no program by a bare
+// name: the runtime (or the image's ENTRYPOINT) would look it up on the
+// container's PATH.
+func podIdleCmd() []string {
+	return []string{"/usr/bin/env", "-i", rootExecPath, "sleep", "infinity"}
 }
 
 // pendingBoot is a fresh boot whose bootstrap failed (podState.bootPending).
@@ -1202,6 +1209,8 @@ func globalSkillsBind(hostPath string, selinux bool) string {
 	return hostPath + ":/opt/ratchet/skills:ro"
 }
 
+// containerEnv is the environment of the Pod's container, which every exec
+// inherits. An exec of the bot's own commands adds commandEnv.
 func containerEnv(pod model.Pod) []string {
 	env := []string{
 		"HOME=" + model.PodPathVars["HOME"],
@@ -1217,9 +1226,10 @@ func containerEnv(pod model.Pod) []string {
 		"GOPATH=" + model.PodPathVars["GOPATH"],
 		"CARGO_HOME=" + model.PodPathVars["CARGO_HOME"],
 		"DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env",
-		"PATH=" + model.PodPath(),
+		// Not the bot's PATH: see shellEnvKeys.
+		rootExecPath,
 	}
-	return append(env, podEnv(pod)...)
+	return append(env, containerPodEnv(pod)...)
 }
 
 func sortedEnv(m map[string]string) []string {
@@ -1330,15 +1340,16 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	if err != nil || cmd == nil {
 		return err
 	}
-	return m.runBootstrapScript(ctx, containerID, cmd)
+	return m.runBootstrapScript(ctx, pod, containerID, cmd)
 }
 
 // runBootstrapScript runs stage C's command and waits for it.
-func (m *SandboxManager) runBootstrapScript(ctx context.Context, containerID string, cmd []string) error {
+func (m *SandboxManager) runBootstrapScript(ctx context.Context, pod model.Pod, containerID string, cmd []string) error {
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		User:         sandboxUserSpec,
 		AttachStdout: true,
 		AttachStderr: true,
+		Env:          commandEnv(pod, nil),
 		Cmd:          cmd,
 	})
 	if err != nil {
@@ -1581,12 +1592,14 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	// The Pod's ssh-agent is started first if it is not up (an agent that died,
 	// or a container created before it existed), so keys added with ssh-add in
 	// one call are there in the next.
-	wrapper := sshAgentScript + `; setsid bash -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' & echo $! > "$RATCHET_PID"`
+	// Its own programs (bash, setsid) are found on the fixed PATH, the
+	// command's on the bot's.
+	wrapper := sshAgentScript + `; setsid=$(` + serverPathSh + `; command -v setsid); $setsid "$BASH" -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' bash & echo $! > "$RATCHET_PID"`
 
 	if _, _, _, err := m.execInContainer(lctx, containerID, ExecConfig{
 		Env:        env,
 		WorkingDir: cwd,
-		Cmd:        []string{"bash", "-c", wrapper},
+		Cmd:        botShellCmd(wrapper),
 	}, true); err != nil {
 		unlock()
 		return model.BashResult{}, err
@@ -1679,12 +1692,10 @@ func (m *SandboxManager) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) 
 }
 
 func (m *SandboxManager) cleanupProcs(ctx context.Context, containerID string, paths ...string) {
-	args := append([]string{"rm", "-f"}, paths...)
-	_, _, _, _ = m.execInContainer(ctx, containerID, ExecConfig{
+	_, _, _, _ = m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          args,
-	}, false)
+	}, nil, append([]string{"rm", "-f"}, paths...)...), false)
 }
 
 // ManageProcess lists, tails, or kills tracked background processes.
@@ -2370,7 +2381,7 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
-	}, podScanEnv(insp.Config.Env, podEnv(pod)), "sh", "-c", podBinariesCmd), false)
+	}, podScanEnv(insp.Config.Env, commandEnv(pod, nil)), "sh", "-c", podBinariesCmd), false)
 	if err != nil {
 		return model.PodBinariesResponse{}, err
 	}
@@ -5146,7 +5157,7 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 	}
 
 	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet", sshAgentEnv}
-	env = append(env, podEnv(pod)...)
+	env = append(env, commandEnv(pod, nil)...)
 
 	script := sshAgentScript + "; " + podTerminalScript(start, view, rows, cols)
 	if view != "" {
@@ -5166,7 +5177,7 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		Env:          env,
 		WorkingDir:   "/workspace",
 		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", script},
+		Cmd:          []string{"/bin/sh", "-c", script},
 	})
 	if err != nil {
 		return false, 0, err

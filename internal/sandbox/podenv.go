@@ -3,6 +3,7 @@ package sandbox
 import (
 	"log"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,21 @@ func commandEnv(pod model.Pod, botEnv map[string]string) []string {
 	maps.Copy(env, clean)
 	maps.Copy(env, botEnv)
 	return sortedEnv(env)
+}
+
+// shellEnvKeys are the variables that pick the programs, or a script, that a
+// shell starts with. The container's own environment never has the Pod's values
+// of them (containerEnv): what runs in a Pod without being the bot's command,
+// such as the container's main process, must not find a program in a folder the
+// bot can write. Execs of the bot's own commands set them (commandEnv).
+var shellEnvKeys = []string{"PATH", "BASH_ENV", "ENV"}
+
+// containerPodEnv is podEnv without shellEnvKeys.
+func containerPodEnv(pod model.Pod) []string {
+	return slices.DeleteFunc(podEnv(pod), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(shellEnvKeys, k)
+	})
 }
 
 // logDroppedPodEnv logs the Pod Env variables podEnv drops, once per

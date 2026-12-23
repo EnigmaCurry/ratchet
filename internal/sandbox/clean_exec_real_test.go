@@ -120,8 +120,12 @@ tmux -S ` + webTermTmuxSocket + ` has-session -t main`})
 		plant.WriteString("/bin/chmod 0755 " + n + "\n")
 	}
 	podExec(plant.String())
-	// The Pod's own PATH now finds the planted interpreters first.
-	if got := podExec(`PATH=$(/usr/bin/env -i /bin/cat /proc/1/environ | /usr/bin/tr '\0' '\n' | /bin/sed -n 's/^PATH=//p'); command -v python3; command -v bash; command -v sh`); got != "/workspace/home/.local/bin/python3\n/workspace/home/.local/bin/bash\n/workspace/home/.local/bin/sh" {
+	// The container's own environment does not have the bot's folders.
+	if got := podExec(`/usr/bin/env -i /bin/cat /proc/1/environ | /usr/bin/tr '\0' '\n' | /bin/sed -n 's/^PATH=//p'`); "PATH="+got != rootExecPath {
+		t.Fatalf("PATH of the container's main process = %q", got)
+	}
+	// The PATH of the bot's commands finds the planted interpreters first.
+	if got := podExec(`PATH=` + model.PodPath() + `; command -v python3; command -v bash; command -v sh`); got != "/workspace/home/.local/bin/python3\n/workspace/home/.local/bin/bash\n/workspace/home/.local/bin/sh" {
 		t.Fatalf("the planted programs do not shadow the system ones on the Pod's PATH:\n%s", got)
 	}
 

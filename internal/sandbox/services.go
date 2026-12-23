@@ -1242,6 +1242,8 @@ func cleanMsg(s string) string {
 // ---------------------------------------------------------------------------
 // Exec-based runtime.
 //
+// Programs and environment: see run and runLaunch.
+//
 // Every exec runs as the sandbox user under `timeout -s KILL`, so a helper
 // that blocks (on a FIFO, a device, a slow FUSE read) is killed inside the
 // container instead of lingering and keeping the Pod awake, and the Go side
@@ -1268,18 +1270,34 @@ const (
 	svcExecSlack   = 5 * time.Second
 )
 
-// run executes script with bash under timeout -s KILL limit, and gives up on
-// the exec after limit plus some slack.
+// run executes one of the server's own scripts with bash under timeout -s KILL
+// limit, and gives up on the exec after limit plus some slack. env is all the
+// script gets besides the fixed PATH (cleanUserExec): the first of these runs
+// at every start of a Pod, before any approval.
 func (r execSvcRuntime) run(ctx context.Context, cid string, limit time.Duration, env []string, script string) (string, string, int, error) {
+	return r.exec1(ctx, cid, limit, cleanUserExec(ExecConfig{}, env,
+		"timeout", "-s", "KILL", strconv.Itoa(int(limit/time.Second)), "bash", "--noprofile", "--norc", "-c", script))
+}
+
+// runLaunch is run for the launch script, which hands the container's
+// environment on to the service. The variables go in the exec's Env, not on a
+// command line that the engine reports. PATH in it is the fixed one, and bash -p
+// takes neither BASH_ENV nor functions from it.
+func (r execSvcRuntime) runLaunch(ctx context.Context, cid string, env []string) (string, string, int, error) {
+	return r.exec1(ctx, cid, svcLaunchLimit, ExecConfig{
+		User:       sandboxUserSpec,
+		WorkingDir: "/",
+		Env:        append(env, rootExecPath),
+		Cmd: []string{"/usr/bin/env", "timeout", "-s", "KILL", strconv.Itoa(int(svcLaunchLimit / time.Second)),
+			"bash", "--noprofile", "--norc", "-p", "-c", svcLaunchScript},
+	})
+}
+
+func (r execSvcRuntime) exec1(ctx context.Context, cid string, limit time.Duration, ec ExecConfig) (string, string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit+svcExecSlack)
 	defer cancel()
-	return r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Env:          env,
-		WorkingDir:   "/",
-		Cmd:          []string{"timeout", "-s", "KILL", strconv.Itoa(int(limit / time.Second)), "bash", "-c", script},
-	})
+	ec.AttachStdout, ec.AttachStderr = true, true
+	return r.exec(ctx, cid, ec)
 }
 
 // svcWrapperEval is the wrapper's command string; with its arguments it is
@@ -1357,7 +1375,11 @@ i=0
 while [ "$i" -lt "$envc" ]; do
   v=RATCHET_SVC_ENV$i; envs+=("${!v}"); unset "$v"; i=$((i+1))
 done
-unset RATCHET_SVC_MODE RATCHET_SVC_CMD RATCHET_SVC_CWD RATCHET_SVC_ARGC RATCHET_SVC_ENVC RATCHET_SVC_NAME RATCHET_SVC_RUN RATCHET_SVC_WRAPPER RATCHET_SVC_EVAL RATCHET_SVC_LOGCAP
+# The service's own PATH and BASH_ENV: everything in this script runs with the
+# fixed PATH, only the service's command with these.
+[ -z "${RATCHET_SVC_BASH_ENV+x}" ] || envs=("BASH_ENV=$RATCHET_SVC_BASH_ENV" "${envs[@]}")
+envs=("PATH=${RATCHET_SVC_PATH-$PATH}" "${envs[@]}")
+unset RATCHET_SVC_PATH RATCHET_SVC_BASH_ENV RATCHET_SVC_MODE RATCHET_SVC_CMD RATCHET_SVC_CWD RATCHET_SVC_ARGC RATCHET_SVC_ENVC RATCHET_SVC_NAME RATCHET_SVC_RUN RATCHET_SVC_WRAPPER RATCHET_SVC_EVAL RATCHET_SVC_LOGCAP
 fixlog() {
   if [ -L "$log" ] || { [ -e "$log" ] && [ ! -f "$log" ]; }; then
     rm -f -- "$log" 2>/dev/null || mv -fT -- "$log" "$log.bad.$$" 2>/dev/null
@@ -1383,7 +1405,7 @@ note "=== ratchet: service $n starting (run $run) at $(date -u +%Y-%m-%dT%H:%M:%
     export "$kv"
   done
   cd -- "$cwd" || exit 200
-  if [ "$mode" = argv ]; then exec "${args[@]}"; else exec bash -c "$cmd"; fi
+  if [ "$mode" = argv ]; then exec "${args[@]}"; else exec -a bash "$BASH" -c "$cmd"; fi
 ) </dev/null > >(SHELL=/bin/sh SVC_LOG=$log SVC_CAP=$cap exec split -b "$cap" --filter="$sinkf" - "$d/.split.") 2>&1
 ec=$?
 sp=$!
@@ -1399,6 +1421,7 @@ t=$(mktemp "$d/.exit.XXXXXX" 2>/dev/null) && printf '%s %s\n' "$run" "$ec" > "$t
 // and start time. (In a non-interactive shell a background job is not a
 // process group leader, so setsid execs in place and $! is the wrapper.)
 const svcLaunchScript = svcProcFns + `set -u
+if [ -n "${BASH_ENV+x}" ]; then export RATCHET_SVC_BASH_ENV="$BASH_ENV"; unset BASH_ENV; fi
 n=$RATCHET_SVC_NAME
 run=$RATCHET_SVC_RUN
 case "$n" in ''|*[!a-z0-9_-]*) echo "invalid service name" >&2; exit 90;; esac
@@ -1523,9 +1546,15 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 	if !podsvc.ValidName(s.Name) {
 		return 0, 0, errors.New("invalid service name")
 	}
-	// The Pod's env applies to the launcher and wrapper; the service's own
-	// env only to the service (exported in its subshell).
-	env := podEnv(pod)
+	// The launcher and the wrapper run with the fixed PATH; the service gets
+	// the bot's, and its own env, in its subshell.
+	var env []string
+	for _, kv := range commandEnv(pod, nil) {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			kv = "RATCHET_SVC_PATH=" + v
+		}
+		env = append(env, kv)
+	}
 	env = append(env,
 		"RATCHET_SVC_NAME="+s.Name,
 		"RATCHET_SVC_RUN="+run,
@@ -1547,7 +1576,7 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 	for i, kv := range senv {
 		env = append(env, "RATCHET_SVC_ENV"+strconv.Itoa(i)+"="+kv)
 	}
-	out, errOut, code, err := r.run(ctx, cid, svcLaunchLimit, env, svcLaunchScript)
+	out, errOut, code, err := r.runLaunch(ctx, cid, env)
 	if err != nil {
 		return 0, 0, err
 	}

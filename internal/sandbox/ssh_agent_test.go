@@ -58,13 +58,13 @@ func TestPodSSHAgentWiring(t *testing.T) {
 			}
 		case ex.Cmd[0] == "bash" && strings.Contains(script, "RATCHET_CMD"):
 			bash = true
-			if !strings.HasPrefix(script, sshAgentScript+"; setsid ") {
+			if !strings.HasPrefix(script, sshAgentScript+"; setsid=") {
 				t.Errorf("RunBash wrapper does not start the ssh-agent first: %s", script)
 			}
 			if len(ex.Env) == 0 || ex.Env[0] != sshAgentEnv {
 				t.Errorf("RunBash env should start with %s (so pod/bot env can override): %v", sshAgentEnv, ex.Env)
 			}
-		case ex.Cmd[0] == "sh" && strings.Contains(script, "attach-session"):
+		case ex.Cmd[0] == "/bin/sh" && strings.Contains(script, "attach-session"):
 			term = true
 			if !strings.HasPrefix(script, sshAgentScript+"; ") {
 				t.Errorf("terminal script does not start the ssh-agent first: %s", script)

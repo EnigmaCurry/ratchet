@@ -368,7 +368,7 @@ func (m *SandboxManager) runApprovedBootstrap(ctx context.Context, pod model.Pod
 		delete(m.bootApproved, cid)
 		m.bootExecMu.Unlock()
 	}()
-	return m.runBootstrapScript(ctx, cid, approvedBootstrapCmd(bootstrapScriptTimeout, path))
+	return m.runBootstrapScript(ctx, pod, cid, approvedBootstrapCmd(bootstrapScriptTimeout, path))
 }
 
 // gatedServices reports whether the Pod's services.toml needs approval.

@@ -1168,42 +1168,24 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
 }
 
-// userEnvExec reports whether cmd is one of the execs that run with the
-// bot's own env and PATH by design, so a bare command name is expected:
-// RunBash's wrapper (bash -c), ServePodTerminal (a
-// tty sh -c starting the Pod's ssh-agent) and the ssh session (sh -c
-// sshdScript), cleanupProcs (rm -f of procs files), services (timeout ...
-// bash) and the volume-usage helper container's du.
+// userEnvExec reports whether cmd is one of the execs that end in a command of
+// the bot's and so get its env and PATH: RunBash and monitors (botShellCmd),
+// ServePodTerminal's tty shell, and the launch of a service. Each still names
+// its own first program by an absolute path.
 func userEnvExec(cmd []string, tty bool) bool {
-	if len(cmd) == 0 {
-		return false
-	}
-	switch cmd[0] {
-	case "bash":
-		return len(cmd) == 3 && cmd[1] == "-c" && strings.Contains(cmd[2], `eval "$RATCHET_CMD"`)
-	case "sh":
-		return len(cmd) == 3 && cmd[1] == "-c" && (cmd[2] == sshdScript || (tty && strings.HasPrefix(cmd[2], sshAgentScript)))
-	case "rm":
-		if len(cmd) < 3 || cmd[1] != "-f" {
-			return false
-		}
-		for _, p := range cmd[2:] {
-			if !strings.HasPrefix(p, procsDir+"/") {
-				return false
-			}
-		}
-		return true
-	case "timeout":
-		return slices.Contains(cmd, "bash")
-	case "du":
-		return true
+	switch {
+	case len(cmd) == 5 && slices.Equal(cmd[:4], []string{"/bin/sh", "-c", botShellLauncher, "sh"}):
+		return strings.Contains(cmd[4], `eval "$RATCHET_CMD"`)
+	case len(cmd) == 3 && cmd[0] == "/bin/sh" && cmd[1] == "-c":
+		return tty && strings.HasPrefix(cmd[2], sshAgentScript)
+	case len(cmd) > 2 && cmd[0] == "/usr/bin/env" && cmd[1] == "timeout":
+		return slices.Equal(cmd[5:], []string{"bash", "--noprofile", "--norc", "-p", "-c", svcLaunchScript})
 	}
 	return false
 }
 
 // badServerExec returns why the fake refuses an exec (backlog #118), or "".
-// An exec must be one of userEnvExec's (the bot's own commands, a bare name
-// expected), bootstrap's stage C (the absolute /bin/sh starting the user's
+// An exec must be one of userEnvExec's (the bot's own commands), bootstrap's stage C (the absolute /bin/sh starting the user's
 // bootstrap.sh), a test's own /fake/ command, or start with
 // /usr/bin/env -i and a fixed PATH (rootExecPath, or probePath for
 // probeShellExec): cleanUserExec, cleanShellExec and friends. Anything else
@@ -1245,7 +1227,12 @@ func badServerExec(cmd []string, tty bool) string {
 // unwrapCleanExec returns cfg with a cleanUserExec command unwrapped (see
 // fakeExec.cfg; a python3 call's -I is dropped too); other execs
 // (cleanShellExec's /bin/sh, rootShellExec) are returned as they are.
+// A botShellCmd is unwrapped to `bash -c script`.
 func unwrapCleanExec(cfg ExecConfig) ExecConfig {
+	if len(cfg.Cmd) == 5 && cfg.Cmd[2] == botShellLauncher {
+		cfg.Cmd = []string{"bash", "-c", cfg.Cmd[4]}
+		return cfg
+	}
 	if len(cfg.Cmd) < 3 || cfg.Cmd[0] != "/usr/bin/env" || cfg.Cmd[1] != "-i" {
 		return cfg
 	}
@@ -1337,7 +1324,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
 		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
 	}
-	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "")) && f.shHandler != nil {
+	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || ex.cfg.Tty || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "")) && f.shHandler != nil {
 		if so, se, c, ok := f.shHandler(ex.cfg); ok {
 			stdout, stderr, code = so, se, c
 		}
@@ -2227,8 +2214,8 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if !containsEnv(c.env, "DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env") {
 		t.Error("DRT_ENV_DIR env missing")
 	}
-	if !containsEnv(c.env, "PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
-		t.Error("PATH env missing")
+	if !containsEnv(c.env, rootExecPath) {
+		t.Error("the container's PATH is not the system's")
 	}
 	if len(c.env) >= 2 && (c.env[len(c.env)-2] != "A=a" || c.env[len(c.env)-1] != "Z=z") {
 		t.Errorf("pod env not sorted/appended: %v", c.env)

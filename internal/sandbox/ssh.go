@@ -94,19 +94,13 @@ func (m *SandboxManager) ServePodSSH(ctx context.Context, pod model.Pod, authori
 		return nil, err
 	}
 
-	env := []string{
-		"HOME=/workspace/home",
-		"RATCHET_SSH_AUTHORIZED_KEYS=" + strings.Join(authorizedKeys, "\n"),
-	}
-	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+	// sshd builds each session's environment afresh, so nothing of the Pod's
+	// Env is lost by starting it with a clean one.
+	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		Tty:          false,
-		User:         sandboxUserSpec,
-		Env:          env,
-		Cmd:          []string{"sh", "-c", sshdScript},
-	})
+	}, []string{"RATCHET_SSH_AUTHORIZED_KEYS=" + strings.Join(authorizedKeys, "\n")}, "sh", "-c", sshdScript))
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: create sshd exec: %w", err)
 	}

@@ -169,7 +169,7 @@ func (m *SandboxManager) StartMonitor(ctx context.Context, req model.MonitorRequ
 		User:         sandboxUserSpec,
 		WorkingDir:   cwd,
 		Env:          env,
-		Cmd:          []string{"bash", "-c", wrapper},
+		Cmd:          botShellCmd(wrapper),
 	})
 	if err != nil {
 		unlock()
@@ -216,18 +216,14 @@ func (m *SandboxManager) StartMonitor(ctx context.Context, req model.MonitorRequ
 // already redirected by sshAgentScript, and mkdir/chmod print nothing.
 func monitorWrapper(agentScript string) string {
 	return agentScript + ` >/dev/null 2>&1
-mkdir -p /tmp/ratchet-monitors
-chmod 700 /tmp/ratchet-monitors
-if command -v setsid >/dev/null 2>&1; then
-  setsid bash -c 'echo $$ > "$RATCHET_MON_PID"; eval "$RATCHET_CMD"' &
-else
-  bash -c 'echo $$ > "$RATCHET_MON_PID"; eval "$RATCHET_CMD"' &
-fi
+(` + serverPathSh + `; mkdir -p /tmp/ratchet-monitors; chmod 700 /tmp/ratchet-monitors)
+setsid=$(` + serverPathSh + `; command -v setsid)
+$setsid "$BASH" -c 'echo $$ > "$RATCHET_MON_PID"; eval "$RATCHET_CMD"' bash &
 mpid=$!
 trap 'kill -TERM -$mpid $mpid 2>/dev/null; kill -KILL -$mpid $mpid 2>/dev/null' TERM INT HUP
 wait "$mpid"
 ec=$?
-rm -f "$RATCHET_MON_PID"
+(` + serverPathSh + `; rm -f "$RATCHET_MON_PID")
 exit "$ec"`
 }
 
