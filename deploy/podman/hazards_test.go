@@ -103,3 +103,33 @@ func TestUnreadableButSettled(t *testing.T) {
 		t.Errorf("--keep-data, unreadable container: %v, removed %v\n%s", err, removed, out)
 	}
 }
+
+// TestInspectWithoutValueIsUnreadable (#178): an inspect that exits 0 with
+// empty or cut-off output does not make another instance's resource
+// unlabelled, nor a Quadlet container a dev one; "<no value>" does mean no
+// label.
+func TestInspectWithoutValueIsUnreadable(t *testing.T) {
+	k := key("owned", "p1")
+	for _, tc := range []struct {
+		raw   string
+		taken bool
+	}{{"", false}, {"value<", false}, {"value<inst", false}, {"value<<no value>>", true}, {"value<>", true}} {
+		for kind, name := range map[string]string{
+			"container": "ratchet-pod-" + k, "network": "ratchet-net-" + k, "volume": "ratchet-ws-" + k, "control plane": "ratchet",
+		} {
+			t.Run(kind+" "+tc.raw, func(t *testing.T) {
+				if kind == "control plane" {
+					kind = "container"
+				}
+				removed, _, out, err := runCleanWith(t, cleanRun{
+					resources: []res{{kind, name, "inst-b"}}, labels: quadletLabels,
+					env:   []string{"STUB_INSPECT_RAW=" + kind + " " + name + "=" + tc.raw},
+					tools: append([]string{"sqlite3"}, baseTools...), dataDir: instance(t, "inst-a", [][3]string{{"p1", "u", "owned"}}), args: []string{"--yes"},
+				})
+				if (len(removed) == 1) != tc.taken || (err == nil) != tc.taken || strings.Contains(out, "left "+kind+" "+name) == tc.taken {
+					t.Errorf("err %v, removed %v\n%s", err, removed, out)
+				}
+			})
+		}
+	}
+}

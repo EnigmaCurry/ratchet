@@ -182,12 +182,24 @@ pr_protect_db() {
 # pr_exists KIND NAME — KIND is container, network, volume or image.
 pr_exists() { "${ENGINE[@]}" "$1" inspect "$2" >/dev/null 2>&1; }
 
+# pr_inspect KIND NAME TEMPLATE — what TEMPLATE gives for a resource; fails
+# when the engine does not say. The value is asked for between markers, so an
+# empty or cut-off answer from an inspect that "succeeded" does not pass for
+# an empty value.
+pr_inspect() {
+    local v
+    v="$("${ENGINE[@]}" "$1" inspect --format "value<$3>" "$2" 2>/dev/null)" || return 1
+    [[ "$v" == "value<"*">" ]] || return 1
+    v="${v#"value<"}"
+    printf '%s' "${v%">"}"
+}
+
 # pr_label_of KIND NAME [KEY] — the value of label KEY (default the instance
 # label) on a resource, or "" if it has none; fails when it cannot be read.
 pr_label_of() {
     local key="${3:-$POD_INSTANCE_LABEL}" field=".Labels" v
-    [[ "$1" == container ]] && field=".Config.Labels"
-    v="$("${ENGINE[@]}" "$1" inspect --format "{{index $field \"$key\"}}" "$2" 2>/dev/null)" || return 1
+    [[ "$1" == container || "$1" == image ]] && field=".Config.Labels"
+    v="$(pr_inspect "$1" "$2" "{{index $field \"$key\"}}")" || return 1
     [[ "$v" == "<no value>" ]] && v=""
     printf '%s' "$v"
 }
@@ -386,9 +398,9 @@ pr_select_images() {
     while IFS= read -r ref; do
         repo="${ref%:*}"
         [[ "${repo##*/}" == ratchet-pod-img-?* && "$ref" != *"<none>" ]] || continue
-        if ! label="$("${ENGINE[@]}" image inspect --format "{{index .Config.Labels \"${POD_INSTANCE_LABEL}\"}}" "$ref" 2>/dev/null)"; then
+        if ! label="$(pr_label_of image "$ref")"; then
             pr_unreadable image "$ref"
-        elif [[ -z "$label" || "$label" == "<no value>" ]]; then
+        elif [[ -z "$label" ]]; then
             unlabelled+=("$ref")
         elif [[ -n "$id" && "$label" == "$id" ]]; then
             PR_IMGS+=("$ref")

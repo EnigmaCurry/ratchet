@@ -15,6 +15,7 @@
 # other compose commands are logged to
 # $STUB_STATE/compose.
 # $STUB_INSPECT_FAIL is a "KIND NAME" whose labels cannot be read;
+# $STUB_INSPECT_RAW is "KIND NAME=TEXT", TEXT being all its inspect prints.
 # $STUB_USERS_FAIL fails ps --filter volume=.
 # $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
@@ -70,7 +71,7 @@ run() { # docker run ... -v VOLUME:/data:ro --entrypoint sh IMAGE -c SCRIPT
 last() { local a; for a in "$@"; do :; done; printf '%s' "$a"; }
 inspect() { # kind args...: exit 1 if absent; print the label the --format asks for
     local kind="$1"; shift
-    local n fmt="" key a next=""
+    local n fmt="" key a v="" next=""
     n="$(last "$@")"
     [[ -e "$S/$kind/$n" ]] || { echo "Error: no such $kind $n" >&2; return 1; }
     for a in "$@"; do
@@ -79,12 +80,14 @@ inspect() { # kind args...: exit 1 if absent; print the label the --format asks 
     done
     [[ -n "$fmt" ]] || return 0
     [[ "${STUB_INSPECT_FAIL:-}" != "$kind $n" ]] || return 1
+    if [[ "${STUB_INSPECT_RAW:-}" == "$kind $n="* ]]; then printf '%s' "${STUB_INSPECT_RAW#*=}"; return 0; fi
     key="$(sed -n 's/.*index [^"]*"\([^"]*\)".*/\1/p' <<<"$fmt")"
     if [[ "$key" == ratchet.instance ]]; then
-        cat "$S/$kind/$n"
+        v="$(cat "$S/$kind/$n")"
     elif [[ -e "$S/labels/$n" ]]; then
-        sed -n "s/^${key}=//p" "$S/labels/$n"
+        v="$(sed -n "s/^${key}=//p" "$S/labels/$n")"
     fi
+    printf '%s%s%s\n' "${fmt%%"{{"*}" "$v" "${fmt##*"}}"}"
     return 0
 }
 compose() { # args after "compose"
