@@ -594,6 +594,22 @@ compose_label() {
     if [[ -n "$c" ]]; then pr_label_of container "$c" "$2" || true; fi
 }
 
+# rule_serves RULE HOST — true when a HostSNI(...) call in a Traefik rule names
+# HOST; there may be several calls, and several hosts in one.
+rule_serves() {
+    local rule="${1,,}" hosts h call='(!?)[[:space:]]*hostsni\(([^)]*)\)(.*)$'
+    while [[ "$rule" =~ $call ]]; do
+        rule="${BASH_REMATCH[3]}"
+        [[ -z "${BASH_REMATCH[1]}" ]] || continue # !HostSNI(...): not that host
+        IFS=, read -ra hosts <<< "${BASH_REMATCH[2]}"
+        for h in "${hosts[@]}"; do
+            h="$(pr_trim "$h")"
+            [[ "$h" != "\`${2,,}\`" && "$h" != "\"${2,,}\"" ]] || return 0
+        done
+    done
+    return 1
+}
+
 # check_origin — Compose knows a stack only by its project name, so an .env
 # that leaves RATCHET_PROJECT_NAME at another instance's name (or the default)
 # selects that instance. Add a reason to refuse when the deployed stack came
@@ -611,8 +627,7 @@ check_origin() {
     if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
         found+=("it was deployed from ${dir}, not ${PWD}/deploy")
     fi
-    # The rule may name several hosts (a compose override).
-    if [[ -n "$rule" && "${rule,,}" != *"hostsni(\`${TRAEFIK_HOST,,}\`)"* ]]; then
+    if [[ -n "$rule" ]] && ! rule_serves "$rule" "$TRAEFIK_HOST"; then
         found+=("it serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
     fi
     [[ ${#found[@]} -gt 0 ]] || return 0

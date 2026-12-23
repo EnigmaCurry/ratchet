@@ -437,7 +437,7 @@ func TestDestroyKeepsCachesOfUninstalledStack(t *testing.T) {
 // with neither known they warn and go on.
 func TestComposeRefusesOtherOrigin(t *testing.T) {
 	const here, ours = "HERE", "HostSNI(`trial.example.com`)"
-	const dirNote, hostNote = "it was deployed from /srv/real/deploy, not", "it serves HostSNI(`real.example.com`), but"
+	const dirNote, hostNote = "it was deployed from /srv/real/deploy, not", "it serves HostSNI(`real.example.com`"
 	for name, tc := range map[string]struct {
 		dir, rule string
 		notes     []string // of the mismatches; none: goes ahead
@@ -445,6 +445,11 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 	}{
 		"same":                {dir: here, rule: ours},
 		"same, several hosts": {dir: here, rule: "HostSNI(`x.example.com`) || HostSNI(`Trial.example.com`)"},
+		"same, one call":      {dir: here, rule: "HostSNI(`x.example.com`, `Trial.example.com`,`y.example.com`)"},
+		"same, second call":   {dir: here, rule: "(HostSNI(`x.example.com`,`y.example.com`) || HostSNI(\"trial.example.com\")) && ClientIP(`10.0.0.1`)"},
+		"others, one call":    {dir: here, rule: "HostSNI(`real.example.com`, `x.trial.example.com`, `trial.example.com.org`)", notes: []string{hostNote}},
+		"not a HostSNI":       {dir: here, rule: "HostSNI(`real.example.com`) && ALPN(`trial.example.com`)", notes: []string{hostNote}},
+		"negated":             {dir: here, rule: "HostSNI(`real.example.com`) && ! HostSNI(`trial.example.com`)", notes: []string{hostNote}},
 		"other dir":           {dir: "/srv/real/deploy", rule: ours, notes: []string{dirNote}},
 		"other host":          {dir: here, rule: "HostSNI(`real.example.com`)", notes: []string{hostNote}},
 		"both":                {dir: "/srv/real/deploy", rule: "HostSNI(`real.example.com`)", notes: []string{dirNote, hostNote}},
