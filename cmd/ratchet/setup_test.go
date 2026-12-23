@@ -210,6 +210,28 @@ func TestExecuteInitRefusesControlCharacters(t *testing.T) {
 	}
 }
 
+// TestExecuteInitRefusesRelativeDataDir: from the flag or the prompt, before
+// anything is written.
+func TestExecuteInitRefusesRelativeDataDir(t *testing.T) {
+	for name, opt := range map[string]initOptions{
+		"flag":   {DataDir: "data", NonInteract: true},
+		"dot":    {DataDir: "./data", NonInteract: true},
+		"prompt": {DataDir: "/unused"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			envPath := filepath.Join(t.TempDir(), "conf", "ratchet.env")
+			opt.EnvFile, opt.AuthMode, opt.TLSMode = envPath, "fido", "selfsigned"
+			err := executeInit(context.Background(), opt, strings.NewReader("~/ratchet\n"), &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), "--data-dir must be an absolute path") {
+				t.Fatalf("err = %v, want a refusal", err)
+			}
+			if _, serr := os.Stat(filepath.Dir(envPath)); !os.IsNotExist(serr) {
+				t.Fatalf("refused init still wrote to disk: %v", serr)
+			}
+		})
+	}
+}
+
 func TestRunDoctorChecks(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{

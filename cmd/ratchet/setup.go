@@ -94,7 +94,7 @@ func runInit(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	var opt initOptions
 	fs.StringVar(&opt.EnvFile, "env-file", "", "Output env file path (default <data-dir>/ratchet.env)")
-	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory (default ~/.local/share/ratchet or /var/lib/ratchet)")
+	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory, absolute path (default ~/.local/share/ratchet or /var/lib/ratchet)")
 	fs.StringVar(&opt.Domain, "domain", "", "Public hostname (e.g. ratchet.example.com)")
 	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme-alpn, selfsigned, or files")
 	fs.StringVar(&opt.TLSCertFile, "tls-cert-file", "", "PEM certificate chain file, absolute path (required with --tls-mode files)")
@@ -181,8 +181,11 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 	if opt.TLSMode == "files" && (opt.TLSCertFile == "" || opt.TLSKeyFile == "") {
 		return errors.New("TLS mode files needs both a certificate and a key: set --tls-cert-file and --tls-key-file")
 	}
-	// The service does not start in this directory, so a relative path would
-	// not find the files.
+	// The service does not start in this directory, so relative paths would
+	// lead it elsewhere.
+	if !filepath.IsAbs(opt.DataDir) {
+		return fmt.Errorf("--data-dir must be an absolute path (got %q)", opt.DataDir)
+	}
 	if opt.TLSMode == "files" && (!filepath.IsAbs(opt.TLSCertFile) || !filepath.IsAbs(opt.TLSKeyFile)) {
 		return fmt.Errorf("--tls-cert-file and --tls-key-file must be absolute paths (got %q and %q)", opt.TLSCertFile, opt.TLSKeyFile)
 	}
