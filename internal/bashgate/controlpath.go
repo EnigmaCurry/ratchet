@@ -454,8 +454,8 @@ func (p *astExtractor) waitFor(n neighbour, prog, reason string) {
 }
 
 // fileWriters can put files somewhere. Which options they have does not matter:
-// `tar -t`, `patch --dry-run`, `sort` without -o and `curl` without -o count too.
-// Other names of these programs are in programAliases.
+// `tar -t`, `patch --dry-run` and `curl` without -o count too. The programs of
+// outputOptionTables are not here. Other names are in programAliases.
 var fileWriters = func() map[string]bool {
 	m := map[string]bool{}
 	for _, names := range []string{
@@ -463,7 +463,7 @@ var fileWriters = func() map[string]bool {
 		"curl wget wcurl scp rcp rsync sftp",
 		"tar bsdtar cpio bsdcpio pax ar unzip bsdunzip zip 7z 7za 7zr 7zz unrar dpkg dpkg-deb",
 		"gzip gunzip pigz unpigz bzip2 bunzip2 xz unxz lzma unlzma zstd unzstd lz4 unlz4",
-		"sort uniq shuf split csplit iconv",
+		"split csplit",
 	} {
 		for _, name := range strings.Fields(names) {
 			m[name] = true
@@ -499,6 +499,8 @@ func writesFiles(prog string, words []parsedWord) bool {
 				options = true // the next word can be its value
 			}
 		}
+	case "sort", "uniq", "shuf", "iconv":
+		return hasOutputForm(prog, words, outputOptionTables[prog])
 	case "kubectl":
 		for _, w := range words[1:] {
 			if w.text == "cp" || !isFixedWord(w) {
@@ -513,7 +515,7 @@ func writesFiles(prog string, words []parsedWord) bool {
 // writer does, whatever its arguments are, except a curl that only prints.
 func asksAlone(prog string, words []parsedWord) bool {
 	if prog == "curl" {
-		return curlWritesFiles(words)
+		return hasOutputForm(prog, words, transportOptionAllowLists[prog])
 	}
 	return writesFiles(prog, words)
 }
@@ -526,37 +528,75 @@ var curlFileOptions = map[string]bool{
 	"--etag-save": true, "--hsts": true, "--alt-svc": true, "--ssl-sessions": true, "-K": true, "--config": true, "-w": true, "--write-out": true,
 }
 
-// curlWritesFiles also says yes to every word that is not fixed text and to
-// every option that is not in curl's table.
-func curlWritesFiles(words []parsedWord) bool {
-	spec := transportOptionAllowLists["curl"]
+// outputOptionTables has the options that write nothing, for programs that write
+// a file only when they are told its name. What is not here counts as writing,
+// so -o, and also `sort --compress-program`, which starts a program.
+var outputOptionTables = map[string]optionAllowSpec{
+	"sort": newOptionSpec(
+		optionRule{"-b -d -f -g -i -M -h -n -R -r -V -c -C -m -s -u -z", argNone, "everyday: how to compare, and what to print"},
+		optionRule{"--ignore-leading-blanks --dictionary-order --ignore-case --general-numeric-sort --ignore-nonprinting --month-sort --human-numeric-sort --numeric-sort --random-sort --reverse --version-sort --merge --stable --unique --zero-terminated --debug", argNone, "everyday: the long forms"},
+		optionRule{"-k --key -t --field-separator -S --buffer-size --parallel --sort", argRequired, "everyday: a value that names no file"},
+		optionRule{"--check", argOptional, "read-only: checks the order"},
+	),
+	"uniq": newOptionSpec(
+		optionRule{"-c -d -D -i -u -z --count --repeated --ignore-case --unique --zero-terminated", argNone, "everyday: what to print"},
+		optionRule{"-f -s -w --skip-fields --skip-chars --check-chars", argRequired, "everyday: a number"},
+		optionRule{"--all-repeated --group", argOptional, "everyday: how to separate groups"},
+	),
+	"shuf": newOptionSpec(
+		optionRule{"-e -r -z --echo --repeat --zero-terminated", argNone, "everyday: what to print"},
+		optionRule{"-i -n --input-range --head-count", argRequired, "everyday: numbers"},
+	),
+	"iconv": newOptionSpec(
+		optionRule{"-c -l -s --list --silent --verbose", argNone, "everyday: what to print"},
+		optionRule{"-f -t --from-code --to-code", argRequired, "everyday: names an encoding"},
+	),
+}
+
+// hasOutputForm reports whether a command can write a file, for a program that
+// does so only in some forms: with one of curlFileOptions, with an option that is
+// not in its table, or as `uniq IN OUT`. Any word that is not fixed text counts.
+func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
+	var writing map[string]bool
+	if prog == "curl" {
+		writing = curlFileOptions
+	}
+	operands, isValue, onlyOperands := 0, false, false
 	for _, w := range words[1:] {
 		if !isFixedWord(w) {
 			return true
 		}
-		if !strings.HasPrefix(w.text, "-") || w.text == "-" || w.text == "--" {
-			continue
+		wasValue := isValue
+		isValue = false
+		if !wasValue && (onlyOperands || !strings.HasPrefix(w.text, "-") || w.text == "-") {
+			operands++
 		}
-		if strings.HasPrefix(w.text, "--") {
-			name, _, _ := strings.Cut(w.text, "=")
-			if curlFileOptions[name] || !spec.longNoArg[name] && !spec.longReqArg[name] && !spec.longOptArg[name] {
+		// A word behind `--`, or one that is a value, is still read as an option too.
+		switch {
+		case !strings.HasPrefix(w.text, "-") || w.text == "-":
+		case w.text == "--":
+			onlyOperands = true
+		case strings.HasPrefix(w.text, "--"):
+			name, _, joined := strings.Cut(w.text, "=")
+			if writing[name] || !spec.longNoArg[name] && !spec.longReqArg[name] && !spec.longOptArg[name] {
 				return true
 			}
-			continue
-		}
-		for _, c := range w.text[1:] {
-			if curlFileOptions["-"+string(c)] {
-				return true
-			}
-			if strings.ContainsRune(spec.shortReqArg, c) {
-				break // the rest is its value
-			}
-			if !strings.ContainsRune(spec.shortNoArg, c) {
-				return true
+			isValue = spec.longReqArg[name] && !joined
+		default:
+			letters := w.text[1:]
+			for i, c := range letters {
+				needsValue := strings.ContainsRune(spec.shortReqArg, c)
+				if writing["-"+string(c)] || !needsValue && !strings.ContainsRune(spec.shortNoArg, c) {
+					return true
+				}
+				if needsValue {
+					isValue = i == len(letters)-1 // otherwise the rest is its value
+					break
+				}
 			}
 		}
 	}
-	return false
+	return prog == "uniq" && operands > 1
 }
 
 // noteProgram numbers a command and records what it is next to.

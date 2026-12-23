@@ -14,7 +14,7 @@ import (
 )
 
 var g13Writers = []string{"cp a b", "mv a b", "ln -s a b", "install a b", "tee f", "truncate -s 0 a", "patch -p1", "curl -s U", "wget -q U", "scp a h:b", "rsync a b", "sftp h:a", "tar xf a", "unzip a", "git clone U", "git -C d worktree add x", "git init", "git submodule update", "go install ./a", "cargo install a", "go -C d install a", "cargo +nightly -q install a", "go @I ./a", "go -C d @I ./a", "cargo -q @I a", "cargo +nightly @I a", "cargo --locked @I a", "go -C=d @I a", "git @C U", "git -C d @C U",
-	"sort -o a b", "gzip a", "cpio -i", "zip a b", "dpkg-deb -x a b", "kubectl cp p:a b", "kubectl -n x cp p:a b", "kubectl @K p:a b", "gcp a b", "gtar xf a", "wget2 -q U", "hub clone U",
+	"sort -o a b", "sort @O a b", "sort -ro a b", "uniq a b", "uniq -c a b", "shuf @O a b", "iconv @O a b", "gsort -uo a b", "gzip a", "cpio -i", "zip a b", "dpkg-deb -x a b", "kubectl cp p:a b", "kubectl -n x cp p:a b", "kubectl @K p:a b", "gcp a b", "gtar xf a", "wget2 -q U", "hub clone U",
 	"curl -so f U", "curl -s U -O", "curl -D f U", "curl -fsSLof U", "curl @O f U"}
 var g13Tabled = []string{"git status", "git --version", "curl -s U", "wget -q U", "ssh h ls", "scp h:a b", "sftp h:a", "rsync a b", "tar tf a", "kubectl get pods", "terraform plan", "doctl account get", "git log -1", "hub status", "slogin h ls", "gtar tf a"}
 
@@ -35,7 +35,7 @@ func g13Runs(executed []string) (pair, lone bool) {
 	for i, e := range executed {
 		a := strings.Split(e, argSep)
 		switch a[0] {
-		case "gcp", "gtar":
+		case "gcp", "gtar", "gsort":
 			a[0] = a[0][1:]
 		case "hub":
 			a[0] = "git"
@@ -59,11 +59,22 @@ func g13Runs(executed []string) (pair, lone bool) {
 			return ""
 		}
 		switch a[0] {
-		case "cp", "mv", "ln", "install", "tee", "truncate", "patch", "curl", "wget", "scp", "rsync", "sftp", "tar", "unzip", "sort", "gzip", "cpio", "zip", "dpkg-deb":
+		case "cp", "mv", "ln", "install", "tee", "truncate", "patch", "curl", "wget", "scp", "rsync", "sftp", "tar", "unzip", "gzip", "cpio", "zip", "dpkg-deb":
 			w = append(w, i)
 		case "git":
 			switch sub("-C", "-c", "--git-dir", "--work-tree", "--namespace") {
 			case "clone", "init", "worktree", "submodule":
+				w = append(w, i)
+			}
+		case "sort", "shuf", "iconv":
+			for _, x := range a[1:] {
+				if x == "-o" || x == "-ro" || x == "-uo" {
+					w = append(w, i)
+					break
+				}
+			}
+		case "uniq":
+			if n := len(a); n > 2 && !strings.HasPrefix(a[n-2], "-") {
 				w = append(w, i)
 			}
 		case "kubectl":

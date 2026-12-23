@@ -191,14 +191,14 @@ run	tail -f log.txt
 run	grep -rn "TODO" .
 run	grep -rn "func main" --include="*.go" .
 run	grep -rn --include=*.go main .
-ask	grep -E "a|b" file | sort | uniq -c | sort -rn | head
+run	grep -E "a|b" file | sort | uniq -c | sort -rn | head
 run	rg -n "foo" src
 run	find . -name "*.go"
 ask	find . -name '*.go' | xargs grep -l foo
 ask	find . -name "*.go" -exec grep -l foo {} \;
 run	find . -type f -newer x -not -path "./node_modules/*"
 ask	find . -name "*.pyc" -delete
-ask	find . -maxdepth 2 -type d | sort
+run	find . -maxdepth 2 -type d | sort
 ask	find . -name "*.go" -print0 | xargs -0 wc -l
 run	sed -n '10,20p' file.go
 ask	sed -i 's/a/b/g' file.go
@@ -267,7 +267,7 @@ ask	unzip x.zip
 ask	zip -r x.zip dir
 ask	set -e; make; make test
 ask	set -euo pipefail\nmake
-ask	sort -u f
+run	sort -u f
 run	tr 'a-z' 'A-Z' < f
 run	cut -d: -f1 /etc/passwd
 ask	xargs -n1 echo < f

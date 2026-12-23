@@ -3,6 +3,11 @@ package bashgate
 import (
 	"context"
 	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +33,7 @@ var writerCommands = []string{
 	"tar xf a.tar", "tar tf a.tar", "tar cf a.tar b", "unzip a.zip", "unzip -l a.zip", "unzip -p a.zip x",
 	"git clone https://h/x", "git -C d clone https://h/x", "git worktree list", "go install ./...", "go -C d install ./a", "go \"$X\" ./a", "cargo install a", "cargo +nightly install a",
 	"rename x y a", "link a b", "rcp h:a b", "cpio -i", "bsdtar xf a", "ar x a", "gzip a", "gunzip a.gz", "bzip2 a", "bunzip2 a.bz2", "xz a", "unxz a.xz", "zstd a", "unzstd a.zst",
-	"7z x a", "7za x a", "7zr x a", "zip a b", "dpkg -x a b", "dpkg-deb -x a b", "sort a", "shuf a", "split a", "csplit a 1", "uniq a b", "iconv a",
+	"7z x a", "7za x a", "7zr x a", "zip a b", "dpkg -x a b", "dpkg-deb -x a b", "sort -o b a", "shuf -ob a", "split a", "csplit a 1", "uniq a b", "iconv -o b a", "sort $X", "gsort --outp=b a",
 	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl get $X", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "cargo +nightly $X a", "cargo -q $X a",
 	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
 	"/bin/cp a b", "FOO=1 cp a b", "'cp' a b", "c\"p\" a b",
@@ -83,11 +88,11 @@ func TestAWriterAloneAsks(t *testing.T) {
 	cmds := []string{
 		"cp ~/Downloads/*.pdf .", "cp $F out/", "cp a b && make", "cp a b; mv b c; ls c", "for f in *.txt; do cp \"$f\" out/; done", "FLAGS=-v; go test ./... && cp \"$F\" out/", "go install ./... && go vet ./...", "cd x && make && cp a b",
 		"cp x ~/.bashrc", "cp x .git/config", "tee ~/.gitconfig < x", "cp evil/bootstrap.sh /workspace/etc/", "tar xf a.tar -C ~", "patch -o ~/.gitconfig a p", "cp evil ~/go/bin/ls; ls", "go install ./a && a", "truncate -s 0 ~/go/bin/gosec; gosec ./...",
-		"ls | sort", "make | tee log", "echo $(cp a b)", "cp a b &", "{ cp a b; }", "if cp a b; then ls; fi", "! cp a b", "cp --version", "wget -qO- https://h/x", "cp a b; gh pr create",
+		"ls | sort -o f", "make | tee log", "echo $(cp a b)", "cp a b &", "{ cp a b; }", "if cp a b; then ls; fi", "! cp a b", "cp --version", "wget -qO- https://h/x", "cp a b; gh pr create",
 		"curl -o f https://h/x", "curl -o - https://h/x", "curl -o /dev/null https://h/x", "curl -of https://h/x", "curl -sSLo f https://h/x", "curl --output f https://h/x", "curl --output=f https://h/x", "curl -O https://h/x", "curl -sO https://h/x", "curl --remote-name-all https://h/x",
 		"curl --output-dir d https://h/x", "curl -D h https://h/x", "curl --dump-header h https://h/x", "curl -c j https://h/x", "curl --cookie-jar j https://h/x", "curl --trace t https://h/x", "curl --trace-ascii t https://h/x", "curl --stderr e https://h/x", "curl --libcurl c https://h/x",
 		"curl --etag-save e https://h/x", "curl --hsts h https://h/x", "curl --alt-svc a https://h/x", "curl --ssl-sessions s https://h/x", "curl -J https://h/x", "curl -K c https://h/x", "curl --config c https://h/x", "curl -w '%output{f}' https://h/x", "curl --outpu f https://h/x", "curl --next https://h/x", "curl -Z https://h/x",
-		"curl \"https://$H/x\"", "curl -H \"$A\" https://h/x", "curl $U", "curl https://h/{a,b}", "curl https://h/x?a=1", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort",
+		"curl \"https://$H/x\"", "curl -H \"$A\" https://h/x", "curl $U", "curl https://h/{a,b}", "curl https://h/x?a=1", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort -o f",
 	}
 	for _, w := range writerCommands {
 		if !strings.HasPrefix(w, "curl -s ") {
@@ -106,7 +111,7 @@ func TestAWriterAloneAsks(t *testing.T) {
 	}
 	for _, cmd := range append([]string{
 		"curl -s https://h/x | jq .", "curl -s https://h/x > f", "git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./...", "go test -run \"$T\" ./... && git diff", "cargo test $T && git status", "cargo +nightly test $T",
-		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "kubectl get pods",
+		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "du -sh * | sort -h", "git log | sort", "curl -s https://h/x | sort -u", "kubectl get pods",
 	}, curlPrints...) {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
 			t.Errorf("asks %q: %s", cmd, d.Reason)
@@ -121,6 +126,102 @@ func TestAWriterAloneAsks(t *testing.T) {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque || !strings.HasPrefix(d.Reason, want) {
 			t.Errorf("%q: %s", cmd, d.Reason)
 		}
+	}
+}
+
+// TestOutputFormsAgainstTheRealPrograms runs sort, uniq, shuf and iconv with
+// random words: whenever a file appears or changes, the command must ask, alone
+// and next to git. Usual forms that only print must run.
+func TestOutputFormsAgainstTheRealPrograms(t *testing.T) {
+	for _, cmd := range []string{
+		"sort", "sort a", "sort -k2,2n -t , a b", "sort -t: -k3 a", "sort -rnu", "sort --reverse --key=2 a", "sort -c a", "sort --check=quiet a", "sort -S 1M --parallel=2 a", "gsort -h", "sort --sort version a",
+		"uniq", "uniq -c", "uniq a", "uniq -f 1 a", "uniq -cf1 a", "uniq --skip-fields 1 a", "uniq --group=both a", "uniq -", "uniq -w 3 -", "shuf a", "shuf -n 1 a", "shuf -i 1-9 -n1", "shuf -e a b c", "iconv -f latin1 -t utf-8 a", "iconv -l", "iconv -c -t ascii//TRANSLIT a b",
+	} {
+		for _, c := range []string{cmd, "git log | " + cmd, "for i in 1 2; do git status | " + cmd + "; done"} {
+			if d := judgeIn(t, c, "", nil, nil); d.Action != ActionAllow {
+				t.Errorf("asks %q: %s", c, d.Reason)
+			}
+		}
+	}
+	for _, cmd := range []string{
+		"sort -T d a", "sort --compress-program=x a", "sort --files0-from=a", "sort --random-source=a", "sort -no f a", "sort -t -o f", "sort a -- -o f", "sort --o=f a", "uniq -- a b", "uniq -- -c a", "uniq - f", "uniq +1 a", "uniq -1 a", "uniq --skip-f 1 a", "uniq a -c b", "uniq ''  f", "shuf --output f a", "iconv a -of", "iconv --out f a", "iconv -cof a",
+		"sort *", "uniq $X", "shuf {a,-of}", "iconv \"$X\" a", "sort $(ls)",
+	} {
+		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk {
+			t.Errorf("runs %q", cmd)
+		}
+	}
+
+	words := map[string]string{
+		"sort":  "-o -of -ro -nof -k -k1 -t -t, --output --output=f --out --outp=f --key --key=1 -- - a b f -u -c --check --check=quiet -S 1 1M --sort numeric --parallel 2 +1 -1 -rk -uk1o --rev --stable -m -s -T d --files0-from=a",
+		"uniq":  "-f -f1 -s 1 2 -w -c -d -cf --skip-fields --skip-fields=1 --skip-f --group --group=both --all-repeated -- - a b f -1 +1 -D -z -u -cw1 --count",
+		"shuf":  "-o -of -eo -zof -e -n -n1 1 --output --output=f --out=f -- - a b f -i 1-3 -i1-3 --echo --head-count --head-count=1 --input-range=1-3 -z -zn2",
+		"iconv": "-o -of -co -cof -f -t utf-8 -futf-8 -tlatin1 -c -s -l --output --output=f --out f --outp=f --from-code --from-code=utf-8 --to-code=utf-8 -- - a b --verbose --silent",
+	}
+	secs, _ := strconv.Atoi(os.Getenv("RATCHET_OUTPUT_SECONDS"))
+	if secs == 0 {
+		secs = 3
+	}
+	dir := t.TempDir()
+	content := map[string]string{"a": "b 1\na 2\na 2\n", "b": "c\n", "f": "old\n"}
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	ran, wrote, allowed := 0, 0, 0
+	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end); {
+		for prog, list := range words {
+			path, err := exec.LookPath(prog)
+			if err != nil {
+				continue
+			}
+			for name, text := range content {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pick, args := strings.Fields(list), []string{}
+			for n := r.Intn(6); n >= 0; n-- {
+				args = append(args, pick[r.Intn(len(pick))])
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmd := exec.CommandContext(ctx, path, args...)
+			cmd.Dir, cmd.Env = dir, []string{"LC_ALL=C"}
+			_ = cmd.Run()
+			cancel()
+			ran++
+			changed := false
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				got, err := os.ReadFile(filepath.Join(dir, e.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want, known := content[e.Name()]; !known || want != string(got) {
+					changed = true
+				}
+				if _, known := content[e.Name()]; !known {
+					if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			line := prog + " " + strings.Join(args, " ")
+			asks := judgeIn(t, line, "", nil, nil).Action == ActionAsk && judgeIn(t, "git log | "+line, "", nil, nil).Action == ActionAsk
+			if changed {
+				wrote++
+				if !asks {
+					t.Errorf("wrote a file unasked: %q", line)
+				}
+			}
+			if !asks {
+				allowed++
+			}
+		}
+	}
+	t.Logf("%d run, %d wrote a file, %d allowed", ran, wrote, allowed)
+	if ran > 0 && (wrote == 0 || allowed == 0) {
+		t.Error("the test does not reach both cases")
 	}
 }
 
