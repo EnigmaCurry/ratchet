@@ -203,10 +203,10 @@ func (m *memSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldNam
 	}
 	return nil
 }
-func (m *memSandbox) ExportWorkspace7z(_ context.Context, pod model.Pod, dst io.Writer) error {
+func (m *memSandbox) ExportWorkspace7z(_ context.Context, pod model.Pod, _ []byte, dst io.Writer) error {
 	return nil
 }
-func (m *memSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io.Reader) error {
+func (m *memSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io.Reader, _ func(context.Context, model.ArchiveManifest) error) error {
 	return nil
 }
 func (m *memSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {

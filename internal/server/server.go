@@ -99,6 +99,9 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 
+	podPolicies sync.Map // Pod ID -> *podPolicyState
+	podImports  sync.Map // Pod ID -> true while an archive is imported into it
+
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
 	podPronMu     sync.Mutex
@@ -166,6 +169,9 @@ func New(deps Deps) *Server {
 		llmUsageQueryTimeout:   defaultLLMUsageQueryTimeout,
 		llmProbeInFlightByUser: map[string]int{},
 		podSSH:                 newPodSSHManager(),
+	}
+	if sb, ok := deps.Sandbox.(bootGateSetter); ok {
+		sb.SetBootGate(s)
 	}
 	if deps.Cfg.PreviewEnabled() {
 		s.preview = newPreviewProxy(s)
@@ -314,6 +320,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/pods/{podID}/bash-approval-policy", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodBashApprovalPolicy))
 	authed.HandleFunc("POST /api/pods/{podID}/bash-approval-policy/test", s.withPodAccess(model.PodRoleViewer, s.handleTestPodBashApprovalPolicy))
 	authed.HandleFunc("GET /api/bash-approval/preset", s.handleGetBashApprovalPreset)
+	authed.HandleFunc("GET /api/pods/{podID}/boot-approvals", s.withPodAccess(model.PodRoleOwner, s.handleListPodBootApprovals))
+	authed.HandleFunc("POST /api/pods/{podID}/boot-approvals/{askID}", s.withPodAccess(model.PodRoleOwner, s.handleDecidePodBootApproval))
 	authed.HandleFunc("POST /api/pods/{podID}/sandbox-image/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodSandboxImage))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
@@ -1108,6 +1116,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approvalCounts := s.pendingApprovalCountMap(r.Context())
+	bootCounts := s.pendingBootApprovalCounts(r.Context())
 	out := make([]model.PodWithDetails, 0, len(pods))
 	for _, p := range pods {
 		vm := s.podVMStatus(r.Context(), p)
@@ -1139,6 +1148,8 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 			Bots:                 bots,
 			ServicesSummary:      s.podServicesSummary(p, vm, locked),
 			PendingApprovalCount: approvalCounts[p.ID],
+
+			PendingBootApprovalCount: bootCounts[p.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1557,6 +1568,8 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		VMStatus:             vm,
 		Bots:                 bots,
 		PendingApprovalCount: s.pendingApprovalCountForPod(r.Context(), pod.ID),
+
+		PendingBootApprovalCount: s.pendingBootApprovalCounts(r.Context())[pod.ID],
 	})
 }
 
@@ -1574,6 +1587,18 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	unlock := func() {}
+	if body.BashApprovalPolicy != nil {
+		unlock = s.lockPodPolicy(existing.ID)
+		defer unlock()
+		// The wait can have been long: the client may be gone, and other settings
+		// saved since.
+		r = r.WithContext(context.WithoutCancel(r.Context()))
+		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
 	}
 	req := body.Pod
 	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
@@ -1701,7 +1726,14 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
-	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
+	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
+	var updated model.Pod
+	if body.BashApprovalPolicy != nil {
+		updated, err = s.changePodPolicyLocked(r.Context(), req.ID, req.BashApprovalPolicy, save)
+	} else {
+		updated, err = save(r.Context())
+	}
+	unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -4178,24 +4210,19 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stage the versioned Pod metadata & chat-history manifest inside the archive
-	// so both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
+	// The versioned Pod metadata & chat-history manifest goes into the archive so
+	// both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
 	// manifest build failure still exports a workspace-only archive.
-	if manifestJSON, merr := s.buildPodArchiveManifest(r.Context(), pod); merr == nil && len(manifestJSON) > 0 {
-		if _, werr := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, podArchiveManifestPath, bytes.NewReader(manifestJSON)); werr != nil {
-			log.Printf("ratchet [WARN] export: stage manifest: %s", werr)
-		}
+	manifest, merr := s.buildPodArchiveManifest(r.Context(), pod)
+	if merr != nil {
+		log.Printf("ratchet [WARN] export: the archive has no Pod settings: %s", merr)
+		manifest = nil
 	}
 
 	filename := s.exportArchiveFilename(r, pod.Slug, time.Now())
 	lw := &lazyArchiveResponseWriter{ResponseWriter: w, filename: filename}
 
-	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, lw)
-	// Best-effort unlink so the manifest never lingers in live /workspace (the
-	// export script also unlinks it; this covers fake/test sandboxes too).
-	if s.deps.Sandbox != nil {
-		_, _ = s.deps.Sandbox.RunBash(r.Context(), model.BashRequest{Pod: pod, Command: "rm -f " + podArchiveManifestPath, Cwd: "/workspace"})
-	}
+	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, manifest, lw)
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
@@ -4260,8 +4287,17 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
 
+	// One at a time: two would extract over each other, and settle one approval
+	// mode for both. The Pod stays, also with rollback_on_error: it is the other's.
+	if _, busy := s.podImports.LoadOrStore(pod.ID, true); busy {
+		writeError(w, http.StatusConflict, "another backup is being restored into this Pod: try again when that has finished")
+		return
+	}
+	defer s.podImports.Delete(pod.ID)
+
 	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
-	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body)
+	archive := &podArchiveImport{s: s, podID: pod.ID}
+	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body, archive.beforeExtract)
 	if err != nil {
 		if rollbackOnErr {
 			_ = s.deletePodAndResources(context.Background(), pod)
@@ -4276,30 +4312,32 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit")
 			return
 		}
-		if errors.Is(err, model.ErrInvalidArchive) {
+		if errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	importWarnings := archive.afterExtract(r.Context(), pod)
 
-	// Restore any embedded Pod archive manifest (bots, config, chat history,
-	// blobs, media). A malformed manifest is a 400 (rolled back when requested).
+	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
+	// history, blobs, media). beforeExtract refused a malformed one.
 	preRestorePod := pod
 	manifestRestored := false
 	restoredBots := []string{}
-	var importWarnings []string
-	if restored, warns, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
-		if rollbackOnErr {
-			_ = s.deletePodAndResources(context.Background(), pod)
+	if archive.manifest != nil {
+		restored, warns, rerr := s.restorePodArchive(r.Context(), pod, *archive.manifest)
+		if rerr != nil {
+			if rollbackOnErr {
+				_ = s.deletePodAndResources(context.Background(), pod)
+			}
+			writeError(w, http.StatusBadRequest, rerr.Error())
+			return
 		}
-		writeError(w, http.StatusBadRequest, rerr.Error())
-		return
-	} else if present {
 		manifestRestored = true
 		restoredBots = restored
-		importWarnings = warns
+		importWarnings = append(importWarnings, warns...)
 		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
 			pod = refreshed
 		}

@@ -578,6 +578,7 @@ func (m *SandboxManager) measureVolumeUsage(ctx context.Context, pod model.Pod, 
 	cfg := ContainerCreateConfig{
 		Image:      m.volumeUsageImage(),
 		WorkingDir: "/",
+		Env:        append([]string(nil), rootExecEnv...),
 		Entrypoint: []string{"sleep"},
 		Cmd:        []string{strconv.Itoa(sleepSec)},
 		User:       sandboxUserSpec,
@@ -629,12 +630,10 @@ func (m *SandboxManager) measureVolumeUsage(ctx context.Context, pod model.Pod, 
 	if err := m.docker.StartContainer(sctx, cid); err != nil {
 		return res, fmt.Errorf("start helper: %w", err)
 	}
-	eid, err := m.docker.CreateExec(sctx, cid, ExecConfig{
+	eid, err := m.docker.CreateExec(sctx, cid, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		User:         sandboxUserSpec,
-		Cmd:          []string{"du", "-s", "-x", "-k", volumeUsageMount},
-	})
+	}, nil, "du", "-s", "-x", "-k", volumeUsageMount))
 	if err != nil {
 		return res, fmt.Errorf("create du exec: %w", err)
 	}

@@ -17,6 +17,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -818,4 +819,30 @@ func checkLines(data []byte) string {
 		}
 	}
 	return ""
+}
+
+// CommandText returns the service's command as one text for a person to read:
+// the shell command as written, or the argv with quotes where needed.
+func (s Service) CommandText() string {
+	if s.Shell != "" {
+		return s.Shell
+	}
+	parts := make([]string, len(s.Argv))
+	for i, a := range s.Argv {
+		if a == "" || strings.ContainsAny(a, " \t\n\"'\\") {
+			parts[i] = strconv.Quote(a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// EnvText returns the service's environment as NAME="value" pairs.
+func (s Service) EnvText() string {
+	parts := []string{}
+	for _, k := range s.EnvNames() {
+		parts = append(parts, k+"="+strconv.Quote(s.Env[k]))
+	}
+	return strings.Join(parts, ", ")
 }

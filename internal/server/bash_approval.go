@@ -107,29 +107,26 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 		return
 	}
 
-	var updated model.Pod
-	if aprStore := s.bashApprovalStore(); aprStore != nil {
-		updated, err = aprStore.UpdatePodBashApprovalPolicy(r.Context(), pod.ID, &cleanPolicy)
+	unlock := s.lockPodPolicy(pod.ID)
+	defer unlock()
+	updated, err := s.changePodPolicyLocked(r.Context(), pod.ID, &cleanPolicy, func(ctx context.Context) (model.Pod, error) {
+		if aprStore := s.bashApprovalStore(); aprStore != nil {
+			return aprStore.UpdatePodBashApprovalPolicy(ctx, pod.ID, &cleanPolicy)
+		}
+		fresh, err := s.deps.Store.GetPod(ctx, pod.ID)
 		if err != nil {
-			s.writeStoreError(w, err)
-			return
+			return fresh, err
 		}
-	} else {
-		freshPod, ferr := s.deps.Store.GetPod(r.Context(), pod.ID)
-		if ferr != nil {
-			s.writeStoreError(w, ferr)
-			return
+		if s.isPodLocked(fresh) {
+			return fresh, model.ErrPodLocked
 		}
-		if s.isPodLocked(freshPod) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
-		freshPod.BashApprovalPolicy = &cleanPolicy
-		updated, err = s.deps.Store.UpdatePod(r.Context(), freshPod)
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
+		fresh.BashApprovalPolicy = &cleanPolicy
+		return s.deps.Store.UpdatePod(ctx, fresh)
+	})
+	unlock()
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
 	}
 
 	if updated.Encrypted && s.deps.Vault != nil {

@@ -113,9 +113,26 @@ type fakeDocker struct {
 	// the exit code of the user's bootstrap.sh (stage C).
 	bootstrapRuns int
 	bootstrapExit int
+	// approvedRuns lists the contents of the approved bootstrap.sh copies that
+	// ran; bootReadHook, when set, runs (with f.mu) right after bootstrap.sh
+	// was read for the approval check.
+	approvedRuns []string
+	bootReadHook func()
+	// bootShortRead makes bootstrap.sh look longer than what is read of it;
+	// approvedHook, when set, runs (without f.mu) while an approved copy runs.
+	bootShortRead bool
+	approvedHook  func()
 
 	sevenzOutput  []byte
 	sevenzMissing bool
+	exportArgs    []string // of exportWorkspace7zScript
+	exportStdin   string
+	// staged is the archive of importStageScript, which prints importManifest
+	// ("": "none"). The extraction writes importBoot
+	// as bootstrap.sh.
+	staged         []byte
+	importManifest string
+	importBoot     string
 
 	podBinariesOutput string
 
@@ -966,6 +983,7 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 			"Hostname": c.hostname,
 			"User":     c.user,
 			"Labels":   c.labels,
+			"Env":      c.env,
 		},
 		"NetworkSettings": map[string]any{"Networks": networks},
 		"HostConfig": map[string]any{
@@ -1163,42 +1181,24 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
 }
 
-// userEnvExec reports whether cmd is one of the execs that run with the
-// bot's own env and PATH by design, so a bare command name is expected:
-// RunBash's wrapper (bash -c), ServePodTerminal (a
-// tty sh -c starting the Pod's ssh-agent) and the ssh session (sh -c
-// sshdScript), cleanupProcs (rm -f of procs files), services (timeout ...
-// bash) and the volume-usage helper container's du.
+// userEnvExec reports whether cmd is one of the execs that end in a command of
+// the bot's and so get its env and PATH: RunBash and monitors (botShellCmd),
+// ServePodTerminal's tty shell, and the launch of a service. Each still names
+// its own first program by an absolute path.
 func userEnvExec(cmd []string, tty bool) bool {
-	if len(cmd) == 0 {
-		return false
-	}
-	switch cmd[0] {
-	case "bash":
-		return len(cmd) == 3 && cmd[1] == "-c" && strings.Contains(cmd[2], `eval "$RATCHET_CMD"`)
-	case "sh":
-		return len(cmd) == 3 && cmd[1] == "-c" && (cmd[2] == sshdScript || (tty && strings.HasPrefix(cmd[2], sshAgentScript)))
-	case "rm":
-		if len(cmd) < 3 || cmd[1] != "-f" {
-			return false
-		}
-		for _, p := range cmd[2:] {
-			if !strings.HasPrefix(p, procsDir+"/") {
-				return false
-			}
-		}
-		return true
-	case "timeout":
-		return slices.Contains(cmd, "bash")
-	case "du":
-		return true
+	switch {
+	case len(cmd) == 5 && slices.Equal(cmd[:4], []string{"/bin/sh", "-c", botShellLauncher, "sh"}):
+		return strings.Contains(cmd[4], `eval "$RATCHET_CMD"`)
+	case len(cmd) == 3 && cmd[0] == "/bin/sh" && cmd[1] == "-c":
+		return tty && strings.HasPrefix(cmd[2], sshAgentScript)
+	case len(cmd) > 2 && cmd[0] == "/usr/bin/env" && cmd[1] == "timeout":
+		return slices.Equal(cmd[5:], []string{"bash", "--noprofile", "--norc", "-p", "-c", svcLaunchScript})
 	}
 	return false
 }
 
 // badServerExec returns why the fake refuses an exec (backlog #118), or "".
-// An exec must be one of userEnvExec's (the bot's own commands, a bare name
-// expected), bootstrap's stage C (the absolute /bin/sh starting the user's
+// An exec must be one of userEnvExec's (the bot's own commands), bootstrap's stage C (the absolute /bin/sh starting the user's
 // bootstrap.sh), a test's own /fake/ command, or start with
 // /usr/bin/env -i and a fixed PATH (rootExecPath, or probePath for
 // probeShellExec): cleanUserExec, cleanShellExec and friends. Anything else
@@ -1213,6 +1213,9 @@ func badServerExec(cmd []string, tty bool) string {
 		return ""
 	}
 	if len(cmd) == 4 && cmd[0] == "/bin/sh" && cmd[1] == "-c" && cmd[2] == bootstrapScriptLauncher {
+		return ""
+	}
+	if len(cmd) == 5 && cmd[0] == "/bin/sh" && cmd[1] == "-c" && cmd[2] == approvedBootstrapLauncher && strings.HasPrefix(cmd[4], bootInstallDir+"/") {
 		return ""
 	}
 	if strings.HasPrefix(cmd[0], "/fake/") {
@@ -1237,7 +1240,12 @@ func badServerExec(cmd []string, tty bool) string {
 // unwrapCleanExec returns cfg with a cleanUserExec command unwrapped (see
 // fakeExec.cfg; a python3 call's -I is dropped too); other execs
 // (cleanShellExec's /bin/sh, rootShellExec) are returned as they are.
+// A botShellCmd is unwrapped to `bash -c script`.
 func unwrapCleanExec(cfg ExecConfig) ExecConfig {
+	if len(cfg.Cmd) == 5 && cfg.Cmd[2] == botShellLauncher {
+		cfg.Cmd = []string{"bash", "-c", cfg.Cmd[4]}
+		return cfg
+	}
 	if len(cfg.Cmd) < 3 || cfg.Cmd[0] != "/usr/bin/env" || cfg.Cmd[1] != "-i" {
 		return cfg
 	}
@@ -1329,7 +1337,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
 		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
 	}
-	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "")) && f.shHandler != nil {
+	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || ex.cfg.Tty || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "")) && f.shHandler != nil {
 		if so, se, c, ok := f.shHandler(ex.cfg); ok {
 			stdout, stderr, code = so, se, c
 		}
@@ -1672,6 +1680,15 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	if strings.Contains(script, "# ratchet-bootstrap-fingerprint") {
 		return f.runBootstrapFingerprint()
 	}
+	if strings.Contains(script, "# ratchet-bootstrap-read") && len(cmd) >= 5 {
+		return f.runBootstrapRead(cmd[4])
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-install") && len(cmd) >= 5 {
+		return f.runBootstrapInstall(cmd[4], stdin)
+	}
+	if strings.Contains(script, "# ratchet-bootstrap-approved") && len(cmd) >= 5 {
+		return f.runBootstrapApproved(cmd[4])
+	}
 	if strings.Contains(script, "# ratchet-procfile") && len(cmd) >= 7 {
 		return f.runProcFile(cmd[4], cmd[5], cmd[6])
 	}
@@ -1766,22 +1783,34 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		f.mu.Unlock()
 		return strconv.Itoa(killed), "", 0
 	}
-	if strings.Contains(script, "import-$$.7z") {
+	if strings.Contains(script, "# ratchet-import-stage") {
 		f.mu.Lock()
-		missing := f.sevenzMissing
-		f.mu.Unlock()
+		defer f.mu.Unlock()
 		if len(stdin) == 0 {
 			return "", "uploaded archive is empty\n", 47
 		}
 		if bytes.Equal(stdin, []byte("CORRUPT")) {
 			return "", "7z archive extraction failed (exit 2)\n", 46
 		}
-		if missing {
+		if f.sevenzMissing {
 			return "", "7zip not installed\n", 45
 		}
+		f.staged = append([]byte(nil), stdin...)
+		if f.importManifest == "" {
+			return "none\n", "", 0
+		}
+		return f.importManifest, "", 0
+	}
+	if strings.Contains(script, "# ratchet-import-extract") {
 		f.mu.Lock()
-		f.fs["/workspace/restored.txt"] = string(stdin)
-		f.mu.Unlock()
+		defer f.mu.Unlock()
+		f.fs["/workspace/restored.txt"] = string(f.staged)
+		if f.importBoot != "" {
+			f.fs["/workspace/etc/bootstrap.sh"], f.executable["/workspace/etc/bootstrap.sh"] = f.importBoot, true
+		}
+		if bytes.Equal(f.staged, []byte("CUT OFF")) {
+			return "", "7z archive extraction failed (exit 2)\n", 46
+		}
 		return "", "", 0
 	}
 	if strings.Contains(script, ".ratchet-tmp-$$") {
@@ -1798,8 +1827,9 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		f.mu.Unlock()
 		return "", "", 0
 	}
-	if strings.Contains(script, "export-$$.7z") {
+	if strings.Contains(script, "# ratchet-export") {
 		f.mu.Lock()
+		f.exportArgs, f.exportStdin = append([]string(nil), cmd[4:]...), string(stdin)
 		missing := f.sevenzMissing
 		out := append([]byte(nil), f.sevenzOutput...)
 		f.mu.Unlock()
@@ -2210,8 +2240,8 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if !containsEnv(c.env, "DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env") {
 		t.Error("DRT_ENV_DIR env missing")
 	}
-	if !containsEnv(c.env, "PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
-		t.Error("PATH env missing")
+	if !containsEnv(c.env, rootExecPath) {
+		t.Error("the container's PATH is not the system's")
 	}
 	if len(c.env) >= 2 && (c.env[len(c.env)-2] != "A=a" || c.env[len(c.env)-1] != "Z=z") {
 		t.Errorf("pod env not sorted/appended: %v", c.env)
@@ -3694,7 +3724,7 @@ func TestExportWorkspace7z(t *testing.T) {
 	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
 	pod := testPod("secret")
 	pod.Encrypted = true
-	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != model.ErrPodLocked {
+	if err := m.ExportWorkspace7z(ctx, pod, nil, io.Discard); err != model.ErrPodLocked {
 		t.Fatalf("expected ErrPodLocked, got %v", err)
 	}
 	f.mu.Lock()
@@ -3716,7 +3746,7 @@ func TestExportWorkspace7z(t *testing.T) {
 	f.mu.Unlock()
 
 	var dst bytes.Buffer
-	if err := m.ExportWorkspace7z(ctx, pod, &dst); err != nil {
+	if err := m.ExportWorkspace7z(ctx, pod, nil, &dst); err != nil {
 		t.Fatalf("ExportWorkspace7z unlocked: %v", err)
 	}
 	if !bytes.Equal(dst.Bytes(), want) {
@@ -3728,7 +3758,7 @@ func TestExportWorkspace7z(t *testing.T) {
 	f.sevenzMissing = true
 	f.mu.Unlock()
 	dst.Reset()
-	err := m.ExportWorkspace7z(ctx, pod, &dst)
+	err := m.ExportWorkspace7z(ctx, pod, nil, &dst)
 	if err == nil || !strings.Contains(err.Error(), "exit 45") {
 		t.Fatalf("expected exit 45 error, got %v", err)
 	}
@@ -3746,7 +3776,7 @@ func TestImportWorkspace7z(t *testing.T) {
 	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
 	pod := testPod("secret")
 	pod.Encrypted = true
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("data")); !errors.Is(err, model.ErrPodLocked) {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("data"), nil); !errors.Is(err, model.ErrPodLocked) {
 		t.Fatalf("expected ErrPodLocked, got %v", err)
 	}
 	f.mu.Lock()
@@ -3762,12 +3792,12 @@ func TestImportWorkspace7z(t *testing.T) {
 	kr.mu.Unlock()
 
 	// 3. Empty stream -> ErrInvalidArchive (exit 47).
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("")); !errors.Is(err, model.ErrInvalidArchive) {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader(""), nil); !errors.Is(err, model.ErrInvalidArchive) {
 		t.Fatalf("expected ErrInvalidArchive for empty stream, got %v", err)
 	}
 
 	// 4. Corrupt archive -> ErrInvalidArchive (exit 46).
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("CORRUPT")); !errors.Is(err, model.ErrInvalidArchive) {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("CORRUPT"), nil); !errors.Is(err, model.ErrInvalidArchive) {
 		t.Fatalf("expected ErrInvalidArchive for corrupt archive, got %v", err)
 	}
 
@@ -3775,7 +3805,7 @@ func TestImportWorkspace7z(t *testing.T) {
 	f.mu.Lock()
 	f.sevenzMissing = true
 	f.mu.Unlock()
-	err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("valid"))
+	err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("valid"), nil)
 	if err == nil || !strings.Contains(err.Error(), "exit 45") {
 		t.Fatalf("expected exit 45 error, got %v", err)
 	}
@@ -3790,7 +3820,7 @@ func TestImportWorkspace7z(t *testing.T) {
 	f.sevenzMissing = false
 	f.executable["/workspace/etc/bootstrap.sh"] = true
 	f.mu.Unlock()
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive-bytes")); err != nil {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive-bytes"), nil); err != nil {
 		t.Fatalf("ImportWorkspace7z valid: %v", err)
 	}
 	if got := f.getFS("/workspace/restored.txt"); got != "archive-bytes" {
@@ -4347,10 +4377,10 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 	if _, err := m.ListWorkspaceDir(ctx, pod, "/workspace"); err != nil {
 		t.Fatalf("ListWorkspaceDir: %v", err)
 	}
-	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != nil {
+	if err := m.ExportWorkspace7z(ctx, pod, nil, io.Discard); err != nil {
 		t.Fatalf("ExportWorkspace7z: %v", err)
 	}
-	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive")); err != nil {
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive"), nil); err != nil {
 		t.Fatalf("ImportWorkspace7z: %v", err)
 	}
 	if _, _, err := m.ServePodTerminal(ctx, pod, true, "", 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {

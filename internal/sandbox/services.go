@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -110,10 +111,39 @@ type svcState struct {
 	next      time.Time
 	stopping  bool
 	msg       string
+	// approved is the definition the owner approved for this service on the
+	// card of a pod_services call, which pins no file. In mode "all" a restart
+	// needs spec to equal this, given in the same time of that mode, or the
+	// pinned file's (mayRestartLocked).
+	approved *approvedDef
+	// held: the last Pod start did not start it, because the file was not
+	// approved; msg says so.
+	held bool
 }
 
 func (s *svcState) live() bool {
 	return s.state == podsvc.StateRunning || s.state == podsvc.StateStarting || s.state == podsvc.StateBackoff
+}
+
+// hasProcess is live without the restart delay (backoff): no process of the old
+// definition is left there, and a start launches one at once.
+func (s *svcState) hasProcess() bool {
+	return s.state == podsvc.StateRunning || s.state == podsvc.StateStarting
+}
+
+// dropHeld ends held with the container whose start it was about. The message
+// goes too: noteHeld keeps only those of held services up to date.
+func (s *svcState) dropHeld() {
+	if s.held {
+		s.held, s.msg = false, "pod container stopped"
+	}
+}
+
+// approvedDef is a definition that a card approved, and the podServices.modeGen
+// of that time (approvalGen): it counts only until the mode changes.
+type approvedDef struct {
+	def podsvc.Service
+	gen int64
 }
 
 // podLock is a mutex a request can wait for under its context.
@@ -147,9 +177,15 @@ func (l podLock) TryLock() bool {
 func (l podLock) Unlock() { <-l }
 
 type podServices struct {
-	mu  podLock
-	pod model.Pod
-	cid string // container the run states belong to ("" = none)
+	mu podLock
+	// modeGen counts the changes from and to mode "all". Not under mu, which can
+	// be busy for long: an approval must end with the mode whatever happens.
+	modeGen atomic.Int64
+	// modeAt is when that was last, in Unix nanoseconds; 0 for not since Ratchet
+	// started.
+	modeAt atomic.Int64
+	pod    model.Pod
+	cid    string // container the run states belong to ("" = none)
 
 	reconciled bool
 
@@ -191,6 +227,8 @@ type serviceSupervisor struct {
 	ensure func(ctx context.Context, pod model.Pod) (string, error)
 	locked func(pod model.Pod) bool
 	notify func(ev podsvc.Event)
+	// gate returns the start-up approval gate (nil: none; bootgate.go).
+	gate func() BootGate
 
 	mu   sync.Mutex
 	pods map[string]*podServices
@@ -282,6 +320,7 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 			s.pid, s.start = 0, 0
 			s.run = ""
 			s.stopping = false
+			s.dropHeld()
 			s.restarts, s.quick = 0, 0
 			s.next = time.Time{}
 		}
@@ -314,18 +353,26 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 		}
 		sv.takeBoot(p.pod, cid)
 		p.reconciled = true
-		if err := sv.loadConfigLocked(ctx, p); err != nil && !isParseError(err) {
-			// The file could not be read (exec failed or timed out): try the
-			// boot again with backoff rather than never starting anything.
+		file, err := sv.loadBootFileLocked(ctx, p)
+		start := false
+		if err == nil || isParseError(err) {
+			start, err = sv.mayAutostartLocked(ctx, p, file)
+		}
+		if err != nil {
+			// The file could not be read (exec failed or timed out), or not
+			// checked for approval: try the boot again with backoff rather
+			// than never starting anything.
 			p.bootFails++
 			if p.bootFails < svcMaxQuickFails {
 				p.bootNext = sv.now().Add(backoffFor(p.bootFails))
 				sv.noteBoot(p.pod, cid)
+			} else {
+				log.Printf("ratchet [WARN] pod %s: autostart services not started, gave up after %d attempts: %v", p.pod.Slug, p.bootFails, err)
 			}
 			return
 		}
 		p.bootFails = 0
-		if p.cfgErr == "" {
+		if p.cfgErr == "" && start {
 			for _, s := range p.cfg.Services {
 				if s.Autostart {
 					_ = sv.startLocked(ctx, p, s.Name, false)
@@ -418,16 +465,25 @@ func (sv *serviceSupervisor) reconcileLocked(ctx context.Context, p *podServices
 			s.msg = "exited before Ratchet restarted"
 		}
 	}
+	sv.noteHeldAgainLocked(ctx, p)
 }
 
 // loadConfigLocked reads and parses the services file. On a parse error the
 // previous good definitions are kept for services that are running, but the
 // error is reported and nothing new is started from the file.
 func (sv *serviceSupervisor) loadConfigLocked(ctx context.Context, p *podServices) error {
+	_, err := sv.loadBootFileLocked(ctx, p)
+	return err
+}
+
+// loadBootFileLocked is loadConfigLocked that also returns the file, as read
+// and parsed, for the start-up approval gate.
+func (sv *serviceSupervisor) loadBootFileLocked(ctx context.Context, p *podServices) (model.BootFile, error) {
+	none := servicesBootFile(nil, false, podsvc.Config{}, false)
 	data, found, err := sv.rt.readConfig(ctx, p.cid)
 	if err != nil {
 		p.cfgErr = "could not read " + podsvc.ConfigPath + ": " + err.Error()
-		return errors.New(p.cfgErr)
+		return none, errors.New(p.cfgErr)
 	}
 	now := sv.now()
 	p.cfgLoadedAt = &now
@@ -437,21 +493,21 @@ func (sv *serviceSupervisor) loadConfigLocked(ctx context.Context, p *podService
 		p.cfgErr = ""
 		p.cfg = podsvc.Config{Services: []podsvc.Service{}, Views: []podsvc.View{}}
 		sv.applyDefsLocked(p)
-		return nil
+		return none, nil
 	}
 	cfg, perr := podsvc.ParseContext(ctx, data)
 	if perr != nil {
 		p.cfgErr = perr.Error()
-		return perr
+		return none, perr
 	}
 	p.cfgErr = ""
 	p.cfg = cfg
 	sv.applyDefsLocked(p)
-	return nil
+	return servicesBootFile(data, true, cfg, true), nil
 }
 
 // applyDefsLocked makes p.svcs hold an entry for every declared service and
-// refreshes the definition of services that are not running (a running one
+// refreshes the definition of services without a process (one that runs
 // keeps the definition it was started with until reload or restart).
 func (sv *serviceSupervisor) applyDefsLocked(p *podServices) {
 	for _, s := range p.cfg.Services {
@@ -463,12 +519,12 @@ func (sv *serviceSupervisor) applyDefsLocked(p *podServices) {
 		if st.orphan {
 			continue // reload decides
 		}
-		if !st.live() {
+		if !st.hasProcess() {
 			st.spec = s
 		}
 	}
 	for n, st := range p.svcs {
-		if _, ok := p.cfg.Service(n); !ok && !st.live() && !st.orphan {
+		if _, ok := p.cfg.Service(n); !ok && !st.hasProcess() && !st.orphan {
 			delete(p.svcs, n)
 		}
 	}
@@ -490,7 +546,7 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	if s == nil || s.orphan {
 		return fmt.Errorf("%w: %q is not declared in %s", ErrServiceNotFound, name, podsvc.ConfigPath)
 	}
-	if s.state == podsvc.StateRunning || s.state == podsvc.StateStarting {
+	if s.hasProcess() {
 		return nil
 	}
 	if p.cid == "" {
@@ -502,6 +558,7 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	run := newRunID()
 	s.state = podsvc.StateStarting
 	s.stopping = false
+	s.held = false
 	s.msg = ""
 	pid, start, err := sv.rt.launch(ctx, p.cid, p.pod, s.spec, run)
 	if err != nil {
@@ -527,6 +584,20 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	s.exitedAt = nil
 	s.next = time.Time{}
 	return nil
+}
+
+// startAsLocked is startLocked, by request, with a definition that was checked:
+// whatever state the service is in, only def can be launched.
+func (sv *serviceSupervisor) startAsLocked(ctx context.Context, p *podServices, def podsvc.Service) error {
+	s := p.svcs[def.Name]
+	if s == nil { // new, or an orphan that a stop has just removed
+		s = &svcState{state: podsvc.StateStopped}
+		p.svcs[def.Name] = s
+	}
+	if !s.hasProcess() {
+		s.spec, s.orphan = def, false
+	}
+	return sv.startLocked(ctx, p, def.Name, true)
 }
 
 // stopLocked ends a service (TERM to its session, KILL after a grace
@@ -681,6 +752,9 @@ func (sv *serviceSupervisor) tick(ctx context.Context, pod model.Pod, cid string
 		for _, n := range sortedSvcNames(p) {
 			s := p.svcs[n]
 			if s.state == podsvc.StateBackoff && !now.Before(s.next) {
+				if !sv.mayRestartLocked(ctx, p, s) {
+					continue
+				}
 				s.restarts++
 				_ = sv.startLocked(ctx, p, n, false)
 			}
@@ -821,7 +895,14 @@ func (sv *serviceSupervisor) Reload(ctx context.Context, pod model.Pod) (podsvc.
 	}
 	p.pod = pod
 	sv.syncLocked(ctx, p, cid, false)
-	rerr := sv.reloadLocked(ctx, p)
+	gated, cfg, found, rerr := sv.checkManualLocked(ctx, p, false)
+	switch {
+	case rerr != nil:
+	case gated:
+		rerr = sv.applyConfigLocked(ctx, p, cfg, found)
+	default:
+		rerr = sv.reloadLocked(ctx, p)
+	}
 	st := sv.statusLocked(p)
 	ev := sv.eventLocked(p)
 	p.mu.Unlock()
@@ -836,6 +917,7 @@ func (sv *serviceSupervisor) ReloadWithConfig(ctx context.Context, pod model.Pod
 	if sv.locked(pod) {
 		return podsvc.Status{}, model.ErrPodLocked
 	}
+	gen := sv.approvalGen(ctx, pod)
 	cid, err := sv.ensure(ctx, pod)
 	if err != nil {
 		return podsvc.Status{}, err
@@ -847,6 +929,7 @@ func (sv *serviceSupervisor) ReloadWithConfig(ctx context.Context, pod model.Pod
 	p.pod = pod
 	sv.syncWithVerifiedConfigLocked(ctx, p, cid, cfg)
 	rerr := sv.applyConfigLocked(ctx, p, cfg, true)
+	sv.noteApprovedLocked(p, gen, cfg.Services...)
 	st := sv.statusLocked(p)
 	ev := sv.eventLocked(p)
 	p.mu.Unlock()
@@ -866,6 +949,7 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 			s.pid, s.start = 0, 0
 			s.run = ""
 			s.stopping = false
+			s.dropHeld()
 			s.restarts, s.quick = 0, 0
 			s.next = time.Time{}
 		}
@@ -918,17 +1002,14 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 					continue
 				}
 				adopted[o.name] = true
-				s := p.svcs[o.name]
-				if s == nil {
-					spec := podsvc.Service{Name: o.name, Restart: podsvc.RestartNo}
-					orphan := true
-					if declared, ok := cfg.Service(o.name); ok {
-						spec = declared
-						orphan = false
-					}
-					s = &svcState{spec: spec, orphan: orphan, state: podsvc.StateStopped}
-					p.svcs[o.name] = s
+				// Never the definition an entry already has: it can come from
+				// a file read before this one.
+				spec, declared := cfg.Service(o.name)
+				if !declared {
+					spec = podsvc.Service{Name: o.name, Restart: podsvc.RestartNo}
 				}
+				s := &svcState{spec: spec, orphan: !declared, state: podsvc.StateStopped}
+				p.svcs[o.name] = s
 				s.state = podsvc.StateRunning
 				s.run, s.pid, s.start = o.run, o.pid, o.start
 				t := now
@@ -939,21 +1020,31 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 	}
 }
 
-func (sv *serviceSupervisor) reloadLocked(ctx context.Context, p *podServices) error {
-	data, found, err := sv.rt.readConfig(ctx, p.cid)
+// readConfigLocked reads and parses the file for a reload or action. It only
+// notes errors; the caller applies the config.
+func (sv *serviceSupervisor) readConfigLocked(ctx context.Context, p *podServices) (cfg podsvc.Config, data []byte, found bool, err error) {
+	cfg = podsvc.Config{Services: []podsvc.Service{}, Views: []podsvc.View{}}
+	data, found, err = sv.rt.readConfig(ctx, p.cid)
 	if err != nil {
 		p.cfgErr = "could not read " + podsvc.ConfigPath + ": " + err.Error()
-		return errors.New(p.cfgErr)
+		return cfg, nil, false, errors.New(p.cfgErr)
 	}
-	cfg := podsvc.Config{Services: []podsvc.Service{}, Views: []podsvc.View{}}
 	if found {
 		c, perr := podsvc.ParseContext(ctx, data)
 		if perr != nil {
 			now := sv.now()
 			p.cfgKnown, p.cfgFound, p.cfgErr, p.cfgLoadedAt = true, true, perr.Error(), &now
-			return perr
+			return cfg, nil, true, perr
 		}
 		cfg = c
+	}
+	return cfg, data, found, nil
+}
+
+func (sv *serviceSupervisor) reloadLocked(ctx context.Context, p *podServices) error {
+	cfg, _, found, err := sv.readConfigLocked(ctx, p)
+	if err != nil {
+		return err
 	}
 	return sv.applyConfigLocked(ctx, p, cfg, found)
 }
@@ -1052,11 +1143,29 @@ func (sv *serviceSupervisor) Action(ctx context.Context, pod model.Pod, name, ac
 	}
 	p.pod = pod
 	sv.syncLocked(ctx, p, cid, false)
-	if cid != "" && action != "stop" && (!p.cfgKnown || p.svcs[name] == nil) {
-		_ = sv.loadConfigLocked(ctx, p)
-	}
+	var def *podsvc.Service // the checked definition, in mode "all"
 	var aerr error
-	if p.svcs[name] == nil {
+	if cid != "" && action != "stop" {
+		var cfg podsvc.Config
+		var gated, found bool
+		gated, cfg, found, aerr = sv.checkManualLocked(ctx, p, true)
+		if aerr == nil && gated {
+			now := sv.now()
+			p.cfgKnown, p.cfgFound, p.cfgErr, p.cfgLoadedAt = true, found, "", &now
+			p.cfg = cfg
+			sv.applyDefsLocked(p)
+			if d, ok := cfg.Service(name); ok {
+				def = &d
+			} else {
+				aerr = fmt.Errorf("%w: %q is not declared in %s", ErrServiceNotFound, name, podsvc.ConfigPath)
+			}
+		}
+		if aerr == nil && !gated && (!p.cfgKnown || p.svcs[name] == nil) {
+			_ = sv.loadConfigLocked(ctx, p)
+		}
+	}
+	if aerr != nil {
+	} else if p.svcs[name] == nil {
 		aerr = fmt.Errorf("%w: %q is not declared in %s", ErrServiceNotFound, name, podsvc.ConfigPath)
 		if p.cfgErr != "" {
 			aerr = fmt.Errorf("%w (the file has errors: %s)", aerr, p.cfgErr)
@@ -1064,12 +1173,20 @@ func (sv *serviceSupervisor) Action(ctx context.Context, pod model.Pod, name, ac
 	} else {
 		switch action {
 		case "start":
-			aerr = sv.startLocked(ctx, p, name, true)
+			if def != nil {
+				aerr = sv.startAsLocked(ctx, p, *def)
+			} else {
+				aerr = sv.startLocked(ctx, p, name, true)
+			}
 		case "stop":
 			aerr = sv.stopLocked(ctx, p, name)
 		case "restart":
 			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
-				aerr = sv.startLocked(ctx, p, name, true)
+				if def != nil {
+					aerr = sv.startAsLocked(ctx, p, *def)
+				} else {
+					aerr = sv.startLocked(ctx, p, name, true)
+				}
 			}
 		}
 	}
@@ -1093,6 +1210,7 @@ func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod
 	if sv.locked(pod) {
 		return podsvc.Status{}, model.ErrPodLocked
 	}
+	gen := sv.approvalGen(ctx, pod)
 	cid, err := sv.ensure(ctx, pod)
 	if err != nil {
 		return podsvc.Status{}, err
@@ -1119,16 +1237,12 @@ func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod
 		}
 		switch action {
 		case "start":
-			if !s.live() {
-				s.spec = ns
-				s.orphan = false
-			}
-			aerr = sv.startLocked(ctx, p, name, true)
+			s.approved = &approvedDef{ns, gen}
+			aerr = sv.startAsLocked(ctx, p, ns)
 		case "restart":
 			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
-				s.spec = ns
-				s.orphan = false
-				aerr = sv.startLocked(ctx, p, name, true)
+				aerr = sv.startAsLocked(ctx, p, ns)
+				p.svcs[name].approved = &approvedDef{ns, gen}
 			}
 		}
 	}
@@ -1200,6 +1314,8 @@ func cleanMsg(s string) string {
 // ---------------------------------------------------------------------------
 // Exec-based runtime.
 //
+// Programs and environment: see run and runLaunch.
+//
 // Every exec runs as the sandbox user under `timeout -s KILL`, so a helper
 // that blocks (on a FIFO, a device, a slow FUSE read) is killed inside the
 // container instead of lingering and keeping the Pod awake, and the Go side
@@ -1226,18 +1342,34 @@ const (
 	svcExecSlack   = 5 * time.Second
 )
 
-// run executes script with bash under timeout -s KILL limit, and gives up on
-// the exec after limit plus some slack.
+// run executes one of the server's own scripts with bash under timeout -s KILL
+// limit, and gives up on the exec after limit plus some slack. env is all the
+// script gets besides the fixed PATH (cleanUserExec): the first of these runs
+// at every start of a Pod, before any approval.
 func (r execSvcRuntime) run(ctx context.Context, cid string, limit time.Duration, env []string, script string) (string, string, int, error) {
+	return r.exec1(ctx, cid, limit, cleanUserExec(ExecConfig{}, env,
+		"timeout", "-s", "KILL", strconv.Itoa(int(limit/time.Second)), "bash", "--noprofile", "--norc", "-c", script))
+}
+
+// runLaunch is run for the launch script, which hands the container's
+// environment on to the service. The variables go in the exec's Env, not on a
+// command line that the engine reports. PATH in it is the fixed one, and bash -p
+// takes neither BASH_ENV nor functions from it.
+func (r execSvcRuntime) runLaunch(ctx context.Context, cid string, env []string) (string, string, int, error) {
+	return r.exec1(ctx, cid, svcLaunchLimit, ExecConfig{
+		User:       sandboxUserSpec,
+		WorkingDir: "/",
+		Env:        append(env, rootExecPath),
+		Cmd: []string{"/usr/bin/env", "timeout", "-s", "KILL", strconv.Itoa(int(svcLaunchLimit / time.Second)),
+			"bash", "--noprofile", "--norc", "-p", "-c", svcLaunchScript},
+	})
+}
+
+func (r execSvcRuntime) exec1(ctx context.Context, cid string, limit time.Duration, ec ExecConfig) (string, string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit+svcExecSlack)
 	defer cancel()
-	return r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Env:          env,
-		WorkingDir:   "/",
-		Cmd:          []string{"timeout", "-s", "KILL", strconv.Itoa(int(limit / time.Second)), "bash", "-c", script},
-	})
+	ec.AttachStdout, ec.AttachStderr = true, true
+	return r.exec(ctx, cid, ec)
 }
 
 // svcWrapperEval is the wrapper's command string; with its arguments it is
@@ -1315,7 +1447,11 @@ i=0
 while [ "$i" -lt "$envc" ]; do
   v=RATCHET_SVC_ENV$i; envs+=("${!v}"); unset "$v"; i=$((i+1))
 done
-unset RATCHET_SVC_MODE RATCHET_SVC_CMD RATCHET_SVC_CWD RATCHET_SVC_ARGC RATCHET_SVC_ENVC RATCHET_SVC_NAME RATCHET_SVC_RUN RATCHET_SVC_WRAPPER RATCHET_SVC_EVAL RATCHET_SVC_LOGCAP
+# The service's own PATH and BASH_ENV: everything in this script runs with the
+# fixed PATH, only the service's command with these.
+[ -z "${RATCHET_SVC_BASH_ENV+x}" ] || envs=("BASH_ENV=$RATCHET_SVC_BASH_ENV" "${envs[@]}")
+envs=("PATH=${RATCHET_SVC_PATH-$PATH}" "${envs[@]}")
+unset RATCHET_SVC_PATH RATCHET_SVC_BASH_ENV RATCHET_SVC_MODE RATCHET_SVC_CMD RATCHET_SVC_CWD RATCHET_SVC_ARGC RATCHET_SVC_ENVC RATCHET_SVC_NAME RATCHET_SVC_RUN RATCHET_SVC_WRAPPER RATCHET_SVC_EVAL RATCHET_SVC_LOGCAP
 fixlog() {
   if [ -L "$log" ] || { [ -e "$log" ] && [ ! -f "$log" ]; }; then
     rm -f -- "$log" 2>/dev/null || mv -fT -- "$log" "$log.bad.$$" 2>/dev/null
@@ -1341,7 +1477,7 @@ note "=== ratchet: service $n starting (run $run) at $(date -u +%Y-%m-%dT%H:%M:%
     export "$kv"
   done
   cd -- "$cwd" || exit 200
-  if [ "$mode" = argv ]; then exec "${args[@]}"; else exec bash -c "$cmd"; fi
+  if [ "$mode" = argv ]; then exec "${args[@]}"; else exec -a bash "$BASH" -c "$cmd"; fi
 ) </dev/null > >(SHELL=/bin/sh SVC_LOG=$log SVC_CAP=$cap exec split -b "$cap" --filter="$sinkf" - "$d/.split.") 2>&1
 ec=$?
 sp=$!
@@ -1357,6 +1493,7 @@ t=$(mktemp "$d/.exit.XXXXXX" 2>/dev/null) && printf '%s %s\n' "$run" "$ec" > "$t
 // and start time. (In a non-interactive shell a background job is not a
 // process group leader, so setsid execs in place and $! is the wrapper.)
 const svcLaunchScript = svcProcFns + `set -u
+if [ -n "${BASH_ENV+x}" ]; then export RATCHET_SVC_BASH_ENV="$BASH_ENV"; unset BASH_ENV; fi
 n=$RATCHET_SVC_NAME
 run=$RATCHET_SVC_RUN
 case "$n" in ''|*[!a-z0-9_-]*) echo "invalid service name" >&2; exit 90;; esac
@@ -1481,9 +1618,15 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 	if !podsvc.ValidName(s.Name) {
 		return 0, 0, errors.New("invalid service name")
 	}
-	// The Pod's env applies to the launcher and wrapper; the service's own
-	// env only to the service (exported in its subshell).
-	env := podEnv(pod)
+	// The launcher and the wrapper run with the fixed PATH; the service gets
+	// the bot's, and its own env, in its subshell.
+	var env []string
+	for _, kv := range commandEnv(pod, nil) {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			kv = "RATCHET_SVC_PATH=" + v
+		}
+		env = append(env, kv)
+	}
 	env = append(env,
 		"RATCHET_SVC_NAME="+s.Name,
 		"RATCHET_SVC_RUN="+run,
@@ -1505,7 +1648,7 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 	for i, kv := range senv {
 		env = append(env, "RATCHET_SVC_ENV"+strconv.Itoa(i)+"="+kv)
 	}
-	out, errOut, code, err := r.run(ctx, cid, svcLaunchLimit, env, svcLaunchScript)
+	out, errOut, code, err := r.runLaunch(ctx, cid, env)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1657,6 +1800,7 @@ func (m *SandboxManager) services() *serviceSupervisor {
 			return m.execInContainer(ctx, cid, cfg, false)
 		}})
 		sv.running = m.resolveRunningContainerID
+		sv.gate = m.getBootGate
 		sv.ensure = func(ctx context.Context, pod model.Pod) (string, error) {
 			ps := m.getPodState(podKey(pod))
 			ctx, unlock := ps.lock(ctx)

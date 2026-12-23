@@ -30,6 +30,8 @@ import {
   hasHiddenChars,
   visibleText,
   MAX_BASH_APPROVAL_RULES,
+  bashApprovalPolicyToSave,
+  renderRestoreWarningsHTML,
 } from "./bash-approval.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -220,6 +222,25 @@ test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and e
   // tar and rsync options are checked by the server's option lists; rules here
   // would only make every quoted or wildcard tar/rsync command ask.
   assert.ok(!STARTER_BASH_APPROVAL_RULES.some((r) => /^(tar|rsync) /.test(r.pattern)));
+});
+
+test("the warnings of a restored backup are one box, in order, with hidden characters shown", () => {
+  const html = renderRestoreWarningsHTML(["mode first", "model \u202Egnp.exe", "<img src=x>"]);
+  assert.match(html, /with 3 warnings/);
+  assert.match(html, /<li dir="ltr">mode first<\/li><li[^>]*>model <span class="hidden-char">\\u202E<\/span>gnp\.exe<\/li>/);
+  assert.doesNotMatch(html, /\u202E|<img/);
+  assert.match(renderRestoreWarningsHTML(["x"]), /with a warning</);
+});
+
+test("a mode the owner chose is sent, also when the page knows it already", () => {
+  const all = { mode: "all", rules: [] };
+  assert.equal(bashApprovalPolicyToSave(all, { mode: "all" }, false), undefined);
+  assert.equal(bashApprovalPolicyToSave(all, { mode: "all" }, true), all);
+  assert.equal(bashApprovalPolicyToSave(all, null, false), all);
+  assert.equal(bashApprovalPolicyToSave({ mode: "off", rules: [] }, null, false), undefined);
+  // The dialog says when the owner chose one.
+  assert.match(appJS, /modeSel\.addEventListener\("change", \(\) => \{\s*modeSel\.dataset\.chosen = "1";/);
+  assert.match(appJS, /bashApprovalPolicyToSave\(baCheck\.policy, [^;]*, baModeSel\.dataset\.chosen === "1"\);/);
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {

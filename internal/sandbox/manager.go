@@ -25,6 +25,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+	"github.com/google/uuid"
 )
 
 const (
@@ -79,6 +80,19 @@ type SandboxManager struct {
 	// a later bootstrap of that container may start beside it.
 	bootExecMu sync.Mutex
 	bootExecs  map[string]string
+	// bootApproved marks the containers in which runApprovedBootstrap is
+	// running a bootstrap.sh. Guarded by bootExecMu.
+	bootApproved map[string]bool
+
+	// Approval of start-up files (bootgate.go). bootFailed lists, by
+	// container, the approved ones that failed; its mutex is a leaf lock.
+	bootGateMu   sync.RWMutex
+	bootGate     BootGate
+	bootFailedMu sync.Mutex
+	bootFailed   map[string]map[string]bool
+	// bootUnrun is, by Pod key, the container that held bootstrap.sh back when
+	// mode "all" was turned off (KeepBootUnrun). Guarded by bootFailedMu.
+	bootUnrun map[string]string
 
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
@@ -282,7 +296,10 @@ type podState struct {
 	// bootPending is set when bootstrap failed on a fresh boot of
 	// containerID (backlog #126), which is kept running so the bot can
 	// still fix /workspace/etc/bootstrap.sh; see resumePendingBootLocked.
-	bootPending   *pendingBoot
+	bootPending *pendingBoot
+	// staging counts the exports and imports whose archive can be in
+	// /workspace/.ratchet; without one, bootstrap removes what is there.
+	staging       atomic.Int32
 	fwContainerID string
 	fwPolicyJSON  string
 	activeTurns   int
@@ -858,12 +875,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	var binds []string
-	var tmpfs map[string]string
+	tmpfs := map[string]string{bootInstallDir: bootInstallTmpfsOpts}
 	workDir := workspaceDir
 	if pod.Encrypted {
 		// No volume, no /dev/fuse and no capability of its own: the crypt
 		// helper mounts the workspace over this read-only placeholder.
-		tmpfs = encryptedPodTmpfs()
+		tmpfs[workspaceDir] = encryptedWorkspacePlaceholderOpts
 		workDir = "/"
 	} else {
 		binds = []string{vol + ":/workspace"}
@@ -882,7 +899,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		Hostname:   podHostname,
 		Env:        containerEnv(pod),
 		WorkingDir: workDir,
-		Cmd:        []string{"sleep", "infinity"},
+		Cmd:        podIdleCmd(),
 		User:       sandboxUserSpec,
 		Labels:     map[string]string{podHardeningLabel: hardening.Label},
 		HostConfig: HostConfig{
@@ -971,12 +988,19 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		MemoryLimitBytes: uint64(memBytes),
 	}
 	m.applyLockMeta(pod, &bootSt)
-	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
+	if err := m.bootstrap(ctx, pod, cid); err != nil {
 		m.failBootLocked(ctx, ps, cid, bootSt, nil, err)
 		return cid, err
 	}
 	m.finishBootLocked(ctx, ps, pod, cid, bootSt)
 	return cid, nil
+}
+
+// podIdleCmd is the container's main command. It names no program by a bare
+// name: the runtime (or the image's ENTRYPOINT) would look it up on the
+// container's PATH.
+func podIdleCmd() []string {
+	return []string{"/usr/bin/env", "-i", rootExecPath, "sleep", "infinity"}
 }
 
 // pendingBoot is a fresh boot whose bootstrap failed (podState.bootPending).
@@ -1053,6 +1077,7 @@ func (m *SandboxManager) failBootLocked(ctx context.Context, ps *podState, cid s
 	}
 	ps.bootPending = pb
 	st.Error = pb.err
+	st.BootHeld = m.bootHeldFor(context.WithoutCancel(ctx), ps.pod, cid)
 	m.fireVMStatus(st)
 }
 
@@ -1070,6 +1095,7 @@ func (m *SandboxManager) finishBootLocked(ctx context.Context, ps *podState, pod
 		ps.pendingBotRenames = nil
 	}
 	st.ActiveTurns = ps.activeTurns
+	st.BootHeld = m.bootHeldFor(ctx, pod, cid)
 	m.fireVMStatus(st)
 }
 
@@ -1103,7 +1129,7 @@ func (m *SandboxManager) resumePendingBootLocked(ctx context.Context, ps *podSta
 		m.finishBootLocked(ctx, ps, pod, cid, pb.status)
 		return nil
 	}
-	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
+	if err := m.bootstrap(ctx, pod, cid); err != nil {
 		m.failBootLocked(ctx, ps, cid, pb.status, pb, err)
 		return err
 	}
@@ -1208,6 +1234,8 @@ func globalSkillsBind(hostPath string, selinux bool) string {
 	return hostPath + ":/opt/ratchet/skills:ro"
 }
 
+// containerEnv is the environment of the Pod's container, which every exec
+// inherits. An exec of the bot's own commands adds commandEnv.
 func containerEnv(pod model.Pod) []string {
 	env := []string{
 		"HOME=" + model.PodPathVars["HOME"],
@@ -1223,9 +1251,10 @@ func containerEnv(pod model.Pod) []string {
 		"GOPATH=" + model.PodPathVars["GOPATH"],
 		"CARGO_HOME=" + model.PodPathVars["CARGO_HOME"],
 		"DRT_ENV_DIR=/workspace/home/.local/share/d.rymcg.tech/env",
-		"PATH=" + model.PodPath(),
+		// Not the bot's PATH: see shellEnvKeys.
+		rootExecPath,
 	}
-	return append(env, podEnv(pod)...)
+	return append(env, containerPodEnv(pod)...)
 }
 
 func sortedEnv(m map[string]string) []string {
@@ -1283,11 +1312,16 @@ var loginProfileScript = `if ! { [ -e "$HOME/.bash_profile" ] || [ -L "$HOME/.ba
 	`( set -C; printf '%s\n' '` + strings.Join(loginProfileLines, `' '`) + `' > "$HOME/.profile" ) 2>/dev/null && ` +
 	`chmod 0644 "$HOME/.profile" 2>/dev/null ; true; fi`
 
-func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encrypted bool) error {
+func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, containerID string) error {
 	if err := m.checkPrevBootstrap(ctx, containerID); err != nil {
 		return err
 	}
-	if !encrypted {
+	// Before anything runs: in mode "all" the stages differ.
+	gate, err := m.bootGateFor(ctx, pod)
+	if err != nil {
+		return err
+	}
+	if !pod.Encrypted {
 		// Stage A — hardened root volume ownership fixup.
 		ec := rootShellExec(ownershipScript)
 		ec.AttachStdout, ec.AttachStderr = true, true
@@ -1308,7 +1342,11 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	// server-side script under ps.mu, so its sh, mkdir, chmod, ssh-agent,
 	// mise... resolve through the fixed PATH, never the bot's ~/.local/bin
 	// (backlog #121).
-	ec := userShellExec(bootstrapSetupScript)
+	setup := bootstrapSetup(gate != nil)
+	if m.getPodState(podKey(pod)).staging.Load() == 0 {
+		setup = removeStagedScript + setup
+	}
+	ec := userShellExec(setup)
 	ec.AttachStdout, ec.AttachStderr = true, true
 	sctx, scancel := context.WithTimeout(ctx, bootstrapSetupTimeout)
 	stdout, stderr, code, err := m.execInContainer(sctx, containerID, ec, false)
@@ -1330,12 +1368,23 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	// wait (and frees ps.mu), but bootstrap.sh keeps running in the Pod.
 	// It may print without limit: only the end of its output is kept (for
 	// the error), never the whole of it, and it never meets
-	// StartExecAttached's cap (backlog #112).
+	// StartExecAttached's cap (backlog #112). In bash approval mode "all" it
+	// is the approved copy, or nothing (bootgate.go).
+	cmd, err := m.bootstrapStageC(ctx, gate, pod, containerID)
+	if err != nil || cmd == nil {
+		return err
+	}
+	return m.runBootstrapScript(ctx, pod, containerID, cmd)
+}
+
+// runBootstrapScript runs stage C's command and waits for it.
+func (m *SandboxManager) runBootstrapScript(ctx context.Context, pod model.Pod, containerID string, cmd []string) error {
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		User:         sandboxUserSpec,
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          bootstrapScriptCmd(bootstrapScriptTimeout),
+		Env:          commandEnv(pod, nil),
+		Cmd:          cmd,
 	})
 	if err != nil {
 		return err
@@ -1343,7 +1392,7 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encr
 	bctx, bcancel := context.WithTimeout(ctx, bootstrapScriptTimeout+svcExecSlack)
 	defer bcancel()
 	so, se := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
-	code, err = m.docker.StartExecStream(bctx, execID, nil, so, se)
+	code, err := m.docker.StartExecStream(bctx, execID, nil, so, se)
 	if err != nil {
 		// bootstrap.sh may still be running: only timeout ends it.
 		m.bootExecMu.Lock()
@@ -1425,7 +1474,11 @@ var errBootstrapStillRunning = errors.New("a previous /workspace/etc/bootstrap.s
 func (m *SandboxManager) checkPrevBootstrap(ctx context.Context, containerID string) error {
 	m.bootExecMu.Lock()
 	execID := m.bootExecs[containerID]
+	approved := m.bootApproved[containerID]
 	m.bootExecMu.Unlock()
+	if approved {
+		return fmt.Errorf("bootstrap failed: %w", errBootstrapStillRunning)
+	}
 	if execID == "" {
 		return nil
 	}
@@ -1453,26 +1506,40 @@ func (m *SandboxManager) checkPrevBootstrap(ctx context.Context, containerID str
 // reshim needs only what is installed in MISE_DATA_DIR, not the config.
 // Its working directory is /, so no project config is read either.
 //
-// Accepted residual (backlog #121, L3): reshim still runs the bot's own
-// asdf and vfox plugin scripts in MISE_DATA_DIR (an asdf plugin's
-// bin/list-bin-paths, per installed version) when their result is not in
-// ~/.cache/mise, which the bot can delete. That is at most 20 s of the
-// bot's own code, as the bot, under ps.mu, per boot, bounded by the
-// timeout -s KILL, small next to stage C's bootstrap.sh. Rejected:
-// MISE_DISABLE_BACKENDS=asdf,vfox, because reshim then deletes those
-// tools' shims on every boot.
-var bootstrapSetupScript = "# ratchet-bootstrap-setup\n" +
+// Accepted residual in modes "off" and "rules" (backlog #121, L3): reshim
+// still runs the bot's own asdf and vfox plugin code in MISE_DATA_DIR. That
+// is at most 20 s of the bot's own code, as the bot, under ps.mu, per boot,
+// bounded by the timeout -s KILL, small next to stage C's bootstrap.sh.
+// Rejected: MISE_DISABLE_BACKENDS=asdf,vfox, because reshim then deletes
+// those tools' shims on every boot. In mode "all" it would run code nobody
+// approved, so there it is left out (bootstrapSetup).
+var bootstrapSetupScript = bootstrapSetup(false)
+
+// bootstrapSetup is stage B's script; gated leaves out mise reshim.
+func bootstrapSetup(gated bool) string {
+	if gated {
+		return bootstrapSkeletonScript + " ; true"
+	}
+	return bootstrapSkeletonScript + " ; " + bootstrapReshimScript + " ; true"
+}
+
+var bootstrapSkeletonScript = "# ratchet-bootstrap-setup\n" +
 	"mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 	"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
 	"/workspace/home/.local/share/d.rymcg.tech/env " +
 	"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
 	"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
 	loginProfileScript + " ; " +
-	sshAgentScript + " ; " +
-	"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml && c=$(mktemp -d); then " +
+	sshAgentScript
+
+// removeStagedScript removes the archives that an export or import left when
+// Ratchet or the container was killed: they hold the Pod's chats and settings.
+const removeStagedScript = "rm -rf /workspace/.ratchet/import-* /workspace/.ratchet/export-* 2>/dev/null ; "
+
+const bootstrapReshimScript = "if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml && c=$(mktemp -d); then " +
 	"t=; command -v timeout >/dev/null && t=\"timeout -s KILL 20\"; " +
 	"MISE_CONFIG_DIR=\"$c\" MISE_GLOBAL_CONFIG_FILE=\"$c/config.toml\" MISE_YES=1 $t mise reshim >/dev/null 2>&1 || true; " +
-	"rm -rf \"$c\"; fi ; true"
+	"rm -rf \"$c\"; fi"
 
 // bootstrapScriptLauncher starts /workspace/etc/bootstrap.sh, if there is
 // one, under timeout -s KILL $0 seconds when /usr/bin/timeout exists.
@@ -1573,12 +1640,14 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	// The Pod's ssh-agent is started first if it is not up (an agent that died,
 	// or a container created before it existed), so keys added with ssh-add in
 	// one call are there in the next.
-	wrapper := sshAgentScript + `; setsid bash -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' & echo $! > "$RATCHET_PID"`
+	// Its own programs (bash, setsid) are found on the fixed PATH, the
+	// command's on the bot's.
+	wrapper := sshAgentScript + `; setsid=$(` + serverPathSh + `; command -v setsid); $setsid "$BASH" -c '( eval "$RATCHET_CMD" ) > "$RATCHET_LOG" 2>&1; ec=$?; echo $ec > "$RATCHET_EXIT"' bash & echo $! > "$RATCHET_PID"`
 
 	if _, _, _, err := m.execInContainer(lctx, containerID, ExecConfig{
 		Env:        env,
 		WorkingDir: cwd,
-		Cmd:        []string{"bash", "-c", wrapper},
+		Cmd:        botShellCmd(wrapper),
 	}, true); err != nil {
 		unlock()
 		return model.BashResult{}, err
@@ -1671,12 +1740,10 @@ func (m *SandboxManager) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) 
 }
 
 func (m *SandboxManager) cleanupProcs(ctx context.Context, containerID string, paths ...string) {
-	args := append([]string{"rm", "-f"}, paths...)
-	_, _, _, _ = m.execInContainer(ctx, containerID, ExecConfig{
+	_, _, _, _ = m.execInContainer(ctx, containerID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-		Cmd:          args,
-	}, false)
+	}, nil, append([]string{"rm", "-f"}, paths...)...), false)
 }
 
 // ManageProcess lists, tails, or kills tracked background processes.
@@ -2135,7 +2202,7 @@ for d in path.split(":"):
             binaries.append({"name": e.name, "dir": d, "path": full, "real_path": rp, "size": st.st_size, "mtime": int(st.st_mtime)})
 
 mise_tools = []
-if shutil.which("mise"):
+if shutil.which("mise") and not os.environ.get("RATCHET_SCAN_NO_MISE"):
     try:
         p = subprocess.run(["mise", "ls", "--json"], capture_output=True, text=True, timeout=10)
         if p.returncode == 0 and p.stdout.strip():
@@ -2357,12 +2424,18 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 
 	// The scan lists the Pod's own PATH, but runs with a clean env and the
 	// fixed PATH (cleanUserExec): the PATH and mise data dir to scan are
-	// handed over as RATCHET_SCAN_PATH and MISE_DATA_DIR.
+	// handed over as RATCHET_SCAN_PATH and MISE_DATA_DIR. In mode "all" (or
+	// when the mode cannot be read) mise itself, which runs code from its
+	// config and plugins in the bot's folders, is not asked for its tools.
+	scanEnv := podScanEnv(insp.Config.Env, commandEnv(pod, nil))
+	if gate, gerr := m.bootGateFor(ctx, pod); gate != nil || gerr != nil {
+		scanEnv = append(scanEnv, "RATCHET_SCAN_NO_MISE=1")
+	}
 	stdout, stderr, code, err := m.execInContainer(scanCtx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/workspace",
-	}, podScanEnv(insp.Config.Env, podEnv(pod)), "sh", "-c", podBinariesCmd), false)
+	}, scanEnv, "sh", "-c", podBinariesCmd), false)
 	if err != nil {
 		return model.PodBinariesResponse{}, err
 	}
@@ -2618,13 +2691,11 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 	}, nil
 }
 
-// exportWorkspace7zScript archives the Pod's /workspace into a single .7z file.
-// 7z cannot stream to stdout with -so (the 7z format seeks back to offset 0 to
-// write its 32-byte Start Header), so the archive is written to a temp file
-// INSIDE /workspace/.ratchet (within the encrypted gocryptfs mount for encrypted
-// Pods) and then `cat` to stdout only after the archive is fully written. This
-// guarantees 0 bytes reach dst when 7zip is missing (exit 45) or fails (exit 46).
-const exportWorkspace7zScript = `set -eu
+// find7zSh starts the scripts of an export and an import: it finds 7-Zip and
+// takes the path of the staged archive, $1. That is inside /workspace/.ratchet, so
+// encrypted Pods keep every staged byte inside the encrypted gocryptfs mount
+// (never host /tmp).
+const find7zSh = `set -eu
 if command -v 7zz >/dev/null 2>&1; then
   SEVENZ=7zz
 elif command -v 7z >/dev/null 2>&1; then
@@ -2633,14 +2704,36 @@ else
   echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
   exit 45
 fi
-mkdir -p /workspace/.ratchet
-find /workspace/.ratchet -maxdepth 1 -name 'export-*.7z' -mmin +60 -delete 2>/dev/null || true
-tmp="/workspace/.ratchet/export-$$.7z"
-trap 'rm -f "$tmp" /workspace/.ratchet-pod-archive.json' EXIT INT TERM
+tmp="$1"
+`
+
+// exportWorkspace7zScript archives the Pod's /workspace into a single .7z file.
+// 7z cannot stream to stdout with -so (the 7z format seeks back to offset 0 to
+// write its 32-byte Start Header), so the archive is written to a temp file
+// first, and then `cat` to stdout only after the archive is fully written. This
+// guarantees 0 bytes reach dst when 7zip is missing (exit 45) or fails (exit 46).
+//
+// The Pod's manifest comes over stdin when $2 is "manifest", and goes into the
+// archive without being a file in the workspace. A file at its path there is
+// never packed: a bot could have written it, and choose what the backup says of
+// the approval mode.
+const exportWorkspace7zScript = `# ratchet-export
+` + find7zSh + `mkdir -p /workspace/.ratchet
+find /workspace/.ratchet -maxdepth 1 -name 'export-*' -mmin +60 -delete 2>/dev/null || true
+trap 'rm -f "$tmp" "$tmp.tmp"' EXIT INT TERM
+if [ -e "$tmp" ] || [ -L "$tmp" ]; then
+  echo "$tmp exists" >&2
+  exit 46
+fi
 cd /workspace
+if [ "$2" = manifest ]; then
+  "$SEVENZ" a -t7z -mx=5 -bd -bb0 -y "$tmp" -si` + model.PodArchiveManifestName + ` >/dev/null 2>&1 || {
+    echo "7z archive creation failed (Pod settings)" >&2
+    exit 46
+  }
+fi
 rc=0
-"$SEVENZ" a -t7z -mx=5 -snl -bd -bb0 -y "$tmp" . -x'!.ratchet' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
-rm -f /workspace/.ratchet-pod-archive.json 2>/dev/null || true
+"$SEVENZ" a -t7z -mx=5 -snl -bd -bb0 -y "$tmp" . -x'!.ratchet' -x'!` + model.PodArchiveManifestName + `' -xr'!*.ratchet-tmp-*' </dev/null >/dev/null 2>&1 || rc=$?
 if [ "$rc" -gt 1 ] || [ ! -s "$tmp" ]; then
   echo "7z archive creation failed (exit $rc)" >&2
   exit 46
@@ -2671,8 +2764,9 @@ func (c *cappedBuffer) String() string { return c.buf.String() }
 // ExportWorkspace7z streams a `.7z` archive of the Pod's /workspace into dst.
 // Locked encrypted Pods return ErrPodLocked without booting a container. The
 // container ID is resolved under the per-pod lock but the lock is released
-// before the long-running StartExecStream call.
-func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
+// before the long-running StartExecStream call. manifest is the Pod's manifest
+// (model.PodArchiveManifestName); without one the archive has none.
+func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, manifest []byte, dst io.Writer) error {
 	if dst == nil {
 		dst = io.Discard
 	}
@@ -2680,21 +2774,29 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
 	containerID, err := m.ensureLocked(lctx, ps, pod)
+	ps.staging.Add(1)
 	unlock()
+	defer ps.staging.Add(-1)
 	if err != nil {
 		return err
 	}
 
+	args := []string{"sh", "-c", exportWorkspace7zScript, "sh", "/workspace/.ratchet/export-" + uuid.NewString() + ".7z", ""}
+	var stdin io.Reader
+	if len(manifest) > 0 {
+		args[len(args)-1], stdin = "manifest", bytes.NewReader(manifest)
+	}
 	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
+		AttachStdin:  stdin != nil,
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "sh", "-c", exportWorkspace7zScript))
+	}, nil, args...))
 	if err != nil {
 		return err
 	}
 
 	stderr := &cappedBuffer{cap: 8 << 10}
-	code, err := m.docker.StartExecStream(ctx, execID, nil, dst, stderr)
+	code, err := m.docker.StartExecStream(ctx, execID, stdin, dst, stderr)
 	if err != nil {
 		return err
 	}
@@ -2705,50 +2807,108 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 	return nil
 }
 
-// importWorkspace7zScript restores a `.7z` archive streamed over exec stdin into
-// the Pod's /workspace. Symmetric to exportWorkspace7zScript: the incoming
-// stream is staged inside /workspace/.ratchet/import-$$.7z so encrypted Pods
-// keep every staged byte inside the encrypted gocryptfs mount (never host
-// /tmp). Nothing is written to stdout while `cat > "$tmp"` is reading stdin, so
-// full-duplex socket backpressure cannot deadlock the upload; errors go to
-// stderr only.
+// The import of a `.7z` archive takes two scripts, so that the server can apply
+// the approval mode the archive was made with before any of its files is in the
+// workspace (ImportWorkspace7z). Errors go to stderr only.
 //
 // Exit codes: 45 = no 7zz/7z binary, 47 = empty archive, 46 = extraction failed
 // (7-Zip exit 0 = OK, 1 = non-fatal warning, >1 = error).
-const importWorkspace7zScript = `set -eu
-if command -v 7zz >/dev/null 2>&1; then
-  SEVENZ=7zz
-elif command -v 7z >/dev/null 2>&1; then
-  SEVENZ=7z
-else
-  echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
-  exit 45
-fi
-mkdir -p /workspace/.ratchet
-find /workspace/.ratchet -maxdepth 1 \( -name 'import-*.7z' -o -name 'export-*.7z' \) -mmin +60 -delete 2>/dev/null || true
-tmp="/workspace/.ratchet/import-$$.7z"
-trap 'rm -f "$tmp"' EXIT INT TERM
+
+// importStageScript stages the archive from stdin and prints what it says of the
+// Pod's settings: "none" (no manifest), "bad" (it is not a regular file), "big"
+// (more than $2 bytes), or "file SIZE" and the manifest. What an import that was
+// killed left is removed first: the server runs one at a time per Pod. Nothing is
+// written to stdout while `cat > "$tmp"` is reading stdin, so full-duplex socket
+// backpressure cannot deadlock the upload. The staged archive stays only when
+// this succeeds.
+const importStageScript = `# ratchet-import-stage
+` + find7zSh + `mkdir -p /workspace/.ratchet
+rm -rf /workspace/.ratchet/import-* 2>/dev/null || true # a bot can plant what does not go
+find /workspace/.ratchet -maxdepth 1 -name 'export-*' -mmin +60 -delete 2>/dev/null || true
+trap 'rm -rf "$tmp" "$tmp.d"' EXIT INT TERM
 cat > "$tmp"
 if [ ! -s "$tmp" ]; then
   echo "uploaded archive is empty" >&2
   exit 47
 fi
+mkdir "$tmp.d"
 rc=0
-"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o/workspace -x'!.ratchet' -x'!.ratchet/*' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
+"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o"$tmp.d" ` + model.PodArchiveManifestName + ` </dev/null >/dev/null 2>&1 || rc=$?
+if [ "$rc" -gt 1 ]; then
+  echo "7z archive extraction failed (exit $rc)" >&2
+  exit 46
+fi
+f="$tmp.d/` + model.PodArchiveManifestName + `"
+if [ -L "$f" ]; then
+  echo bad
+elif [ ! -e "$f" ]; then
+  echo none
+elif [ ! -f "$f" ] || [ ! -r "$f" ]; then
+  echo bad
+else
+  size=$(stat -c %s "$f")
+  if [ "$size" -gt "$2" ]; then
+    echo big
+  else
+    echo "file $size"
+    cat "$f"
+  fi
+fi
+rm -rf "$tmp.d"
+trap - EXIT INT TERM
+`
+
+// importExtractScript extracts the staged archive into /workspace, without the
+// manifest, which the server already has.
+const importExtractScript = `# ratchet-import-extract
+` + find7zSh + `trap 'rm -f "$tmp"' EXIT INT TERM
+rc=0
+"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o/workspace -x'!.ratchet' -x'!.ratchet/*' -x'!` + model.PodArchiveManifestName + `' -xr'!*.ratchet-tmp-*' </dev/null >/dev/null 2>&1 || rc=$?
 rm -f "$tmp"
+rm -f "/workspace/` + model.PodArchiveManifestName + `" 2>/dev/null || true # can be a folder of the Pod's
 if [ "$rc" -gt 1 ]; then
   echo "7z archive extraction failed (exit $rc)" >&2
   exit 46
 fi
 `
 
+// maxArchiveManifestBytes bounds the manifest of an imported archive, which is
+// held in memory.
+const maxArchiveManifestBytes = 256 << 20
+
+// parseStagedManifest reads the output of importStageScript.
+func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
+	first, data, _ := bytes.Cut(out, []byte("\n"))
+	switch line := string(first); line {
+	case "none":
+		return model.ArchiveManifest{Problem: "it has no Pod settings"}, nil
+	case "bad":
+		return model.ArchiveManifest{Problem: "its Pod settings are not a readable file"}, nil
+	case "big":
+		return model.ArchiveManifest{Problem: fmt.Sprintf("its Pod settings are larger than %d MiB", maxArchiveManifestBytes>>20)}, nil
+	default:
+		size, ok := strings.CutPrefix(line, "file ")
+		if n, err := strconv.Atoi(size); !ok || err != nil || n != len(data) {
+			return model.ArchiveManifest{}, errors.New("sandbox: 7z import: the archive's Pod settings were cut off while they were read")
+		}
+		return model.ArchiveManifest{Data: data}, nil
+	}
+}
+
 // ImportWorkspace7z streams a `.7z` archive from src into the Pod's /workspace.
 // Locked encrypted Pods return ErrPodLocked without booting a container. The
 // container ID is resolved under the per-pod lock but the lock is released
-// before the long-running StartExecStream call. After a successful extraction
-// bootstrap is re-run so restored standard directories, `chmod 700 .ssh`,
-// `mise reshim`, and a restored `etc/bootstrap.sh` apply immediately.
-func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
+// before the long-running StartExecStream calls.
+//
+// apply gets the archive's Pod manifest while nothing of the archive is in the
+// workspace yet, and no lock is held. Its error ends the import there. So a Pod
+// is in the archive's approval mode before it has the archive's start-up files,
+// however the import ends and whatever starts the Pod meanwhile.
+//
+// After a successful extraction bootstrap is re-run so restored standard
+// directories, `chmod 700 .ssh`, `mise reshim`, and a restored
+// `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) error) error {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
@@ -2756,31 +2916,67 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
 	containerID, err := m.ensureLocked(lctx, ps, pod)
+	ps.staging.Add(1)
 	unlock()
+	defer ps.staging.Add(-1)
 	if err != nil {
 		return err
 	}
 
-	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
-		AttachStdin:  true,
-		AttachStdout: true,
-		AttachStderr: true,
-	}, nil, "sh", "-c", importWorkspace7zScript))
-	if err != nil {
-		return err
+	run := func(src io.Reader, dst io.Writer, args ...string) error {
+		execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
+			AttachStdin:  src != nil,
+			AttachStdout: true,
+			AttachStderr: true,
+		}, nil, append([]string{"sh", "-c"}, args...)...))
+		if err != nil {
+			return err
+		}
+		stderr := &cappedBuffer{cap: 8 << 10}
+		code, err := m.docker.StartExecStream(ctx, execID, src, dst, stderr)
+		if err != nil {
+			return err
+		}
+		if code == 46 || code == 47 {
+			return fmt.Errorf("%w: %s", model.ErrInvalidArchive, strings.TrimSpace(stderr.String()))
+		}
+		if code != 0 {
+			return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
+		}
+		return nil
 	}
 
-	stderr := &cappedBuffer{cap: 8 << 10}
-	code, err := m.docker.StartExecStream(ctx, execID, src, io.Discard, stderr)
+	staged := "/workspace/.ratchet/import-" + uuid.NewString() + ".7z"
+	extracted := false
+	defer func() {
+		if extracted {
+			return
+		}
+		// The scripts clean up after themselves, but not when the upload was cut
+		// off or apply failed.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverExecTimeout)
+		defer cancel()
+		ec := userShellExec(`rm -rf "$1" "$1.d"`, staged)
+		ec.AttachStdout, ec.AttachStderr = true, true
+		_, _, _, _ = m.execInContainer(cctx, containerID, ec, false)
+	}()
+	out := &limitedBuffer{max: maxArchiveManifestBytes + 64}
+	if err := run(src, out, importStageScript, "sh", staged, strconv.Itoa(maxArchiveManifestBytes)); err != nil {
+		return err
+	}
+	manifest, err := parseStagedManifest(out.buf)
 	if err != nil {
 		return err
 	}
-	if code == 46 || code == 47 {
-		return fmt.Errorf("%w: %s", model.ErrInvalidArchive, strings.TrimSpace(stderr.String()))
+	if apply != nil {
+		if err := apply(ctx, manifest); err != nil {
+			return err
+		}
 	}
-	if code != 0 {
-		return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
+	if err := run(nil, io.Discard, importExtractScript, "sh", staged); err != nil {
+		return err
 	}
+	extracted = true
 
 	// Re-bootstrap under ps.mu, so a boot still pending on this container
 	// (failBootLocked) is finished by a successful run, or keeps the new
@@ -2794,7 +2990,7 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if pb != nil && pb.cid != containerID {
 		pb = nil
 	}
-	if err := m.bootstrap(lctx, containerID, pod.Encrypted); err != nil {
+	if err := m.bootstrap(lctx, pod, containerID); err != nil {
 		if pb != nil {
 			m.failBootLocked(lctx, ps, containerID, pb.status, pb, err)
 		}
@@ -3558,6 +3754,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 	}
 	st.IdleSince = ps.idleSince
 	st.Error = ps.bootPendingError(st.ContainerID)
+	st.BootHeld = m.bootHeldFor(ctx, pod, st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st
 }
@@ -3982,6 +4179,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	}
 	st.IdleSince = ps.idleSince
 	st.Error = ps.bootPendingError(st.ContainerID)
+	st.BootHeld = m.bootHeldFor(ctx, pod, st.ContainerID)
 	m.applyLockMeta(pod, &st)
 	return st, nil
 }
@@ -5153,7 +5351,7 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 	}
 
 	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet", sshAgentEnv}
-	env = append(env, podEnv(pod)...)
+	env = append(env, commandEnv(pod, nil)...)
 
 	script := sshAgentScript + "; " + podTerminalScript(start, view, rows, cols)
 	if view != "" {
@@ -5173,7 +5371,7 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		Env:          env,
 		WorkingDir:   "/workspace",
 		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", script},
+		Cmd:          []string{"/bin/sh", "-c", script},
 	})
 	if err != nil {
 		return false, 0, err
