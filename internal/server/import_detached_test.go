@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -25,8 +26,9 @@ import (
 func (b *bootAPI) serveWith(st model.Store, sb model.SandboxManager) string {
 	b.t.Helper()
 	dir := b.t.TempDir()
+	b.logs = actor.NewLogBuffer(50, nil)
 	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: dir, BlobsDir: filepath.Join(dir, "blobs"), SandboxImage: "ratchet-sandbox:latest"}
-	b.srv = server.New(server.Deps{Cfg: cfg, Store: st, Sandbox: sb, Vault: b.vt, Hub: b.hub,
+	b.srv = server.New(server.Deps{Cfg: cfg, Store: st, Sandbox: sb, Vault: b.vt, Hub: b.hub, Logs: b.logs,
 		AuthMiddleware: auth.Middleware(cfg.AuthUserHeader, ""), UserFromContext: auth.UserFromContext, UIHandler: ui.Handler()})
 	b.sb.gate = b.srv
 	return dir
@@ -112,14 +114,27 @@ func TestOwnerHearsHowAnImportEnded(t *testing.T) {
 		}
 	}
 
-	// An upload that was cut off is told by the form.
+	// One that failed before the archive was read: the client may have left just then.
 	b := newBootAPI(t)
+	b.serveWith(b.fst, b.sb)
 	_, owner, stop := b.hub.SubscribeClient("u-owner")
 	defer stop()
-	b.sb.importErr = errors.New("cut off")
+	b.sb.importErr = errors.New("not an archive")
 	b.importAs(context.Background(), "", "x")
-	if ends := importEnds(owner); len(ends) != 0 {
+	if ends := importEnds(owner); len(ends) != 1 || ends[0].ClientLeft || ends[0].Restored || ends[0].Error != "not an archive" {
 		t.Errorf("events %+v", ends)
+	}
+	// Logs has it, without a toast: that would come beside the box.
+	n := 0
+	for _, l := range b.logs.List() {
+		if strings.Contains(l.Message, "a backup could not be restored") {
+			if n++; l.Level != "info" {
+				t.Errorf("log %+v", l)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d log entries", n)
 	}
 }
 
@@ -170,7 +185,10 @@ func TestImportIntoAPodDeletedAtAnyStep(t *testing.T) {
 					t.Error(err)
 				}
 			}
+			_, owner, stop := b.hub.SubscribeClient("u-owner")
 			rec := b.importAs(context.Background(), query, body)
+			ends := importEnds(owner)
+			stop()
 			if !hit {
 				if at < 10 || rec.Code != 200 {
 					t.Errorf("only %d steps: %d %s", at, rec.Code, rec.Body)
@@ -179,6 +197,9 @@ func TestImportIntoAPodDeletedAtAnyStep(t *testing.T) {
 			}
 			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "being deleted") || strings.Contains(rec.Body.String(), "stay") {
 				t.Errorf("%s, before call %d: %d %s", query, at, rec.Code, rec.Body)
+			}
+			if len(ends) != 1 || strings.Contains(ends[0].Error, "stay") || strings.Contains(ends[0].Error, "restored") {
+				t.Errorf("%s, before call %d: events %+v", query, at, ends)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "blobs", "p1")); err == nil {
 				t.Errorf("%s, before call %d: blobs left", query, at)

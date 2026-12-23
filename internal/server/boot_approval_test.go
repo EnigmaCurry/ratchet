@@ -118,6 +118,8 @@ type bootAPI struct {
 	vt  *vault.Vault
 	hub *actor.EventHub
 	pod model.Pod
+
+	logs *actor.LogBuffer // set by serveWith
 }
 
 func newBootAPI(t *testing.T) *bootAPI {

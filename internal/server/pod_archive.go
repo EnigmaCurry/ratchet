@@ -398,7 +398,8 @@ type podArchiveImport struct {
 	invalid  error               // the manifest was refused, or could not be restored
 	stored   []string            // the settings this import has stored
 	bots     []string            // when it failed: the bots it had restored
-	deadline time.Time           // of all that follows the upload; zero: that is not complete
+	deadline time.Time           // of all that follows the reading of the manifest
+	run      *userRun            // nil: the request has no import id
 }
 
 // beforeExtract gives the Pod the archive's approval mode, firewall, env and
@@ -422,25 +423,35 @@ func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.Archi
 	return func(ctx context.Context) (model.Pod, error) { return im.s.deps.Store.GetPod(ctx, im.podID) }, nil
 }
 
-func (im *podArchiveImport) uploaded() bool { return !im.deadline.IsZero() }
-
-// tellOwner tells the Pod's owner how an import ended that went on without its
-// client, or whose client may not get the answer: a proxy can have given up while
-// the connection from it is still open. rctx is the request's.
-func (im *podArchiveImport) tellOwner(rctx context.Context, pod model.Pod, end model.PodImportPayload) {
-	if !im.uploaded() {
-		return // the client sees its upload fail
-	}
-	end.PodID, end.Name, end.ClientLeft = pod.ID, pod.DisplayName, rctx.Err() != nil
+// ended remembers how the import went, for a request that is repeated or a page that
+// asks, and tells the Pod's owner, and who began it: it can have gone on without its
+// client, or the client may not get the answer, because a proxy has given up while the
+// connection from it is still open. rctx is the request's.
+func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status int, end model.PodImportPayload) {
+	end.State, end.PodID, end.Name, end.ClientLeft = "ended", pod.ID, pod.DisplayName, rctx.Err() != nil
 	if end.Name == "" {
 		end.Name = pod.Slug
 	}
-	if end.ClientLeft && !end.Restored {
-		im.s.logBoot("warn", pod, "a backup could not be restored, and its client had left: the reason was sent to the Pod owner's open pages", "")
+	to := []string{pod.OwnerUserID}
+	if im.run != nil {
+		end.ImportID = im.run.id
+		im.s.importRuns.finish(im.run.importRun, status, end)
+		if im.run.user != pod.OwnerUserID {
+			to = append(to, im.run.user)
+		}
 	}
-	// By user, not by Pod: that can be gone.
-	if im.s.deps.Hub != nil && pod.OwnerUserID != "" {
-		im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: pod.OwnerUserID, Payload: end})
+	if !end.Restored {
+		// Not a warning: the pages of admins would show that beside the event.
+		im.s.logBoot("info", pod, "a backup could not be restored", "")
+	}
+	if im.s.deps.Hub == nil {
+		return
+	}
+	for _, user := range to {
+		// By user, not by Pod: that can be gone.
+		if user != "" {
+			im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: user, Payload: end})
+		}
 	}
 }
 

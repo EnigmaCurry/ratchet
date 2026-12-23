@@ -1042,20 +1042,36 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   by hand or ended stays so. After an import that failed they start from the files
   that are there; after a `bootstrap.sh` that failed they wait for the next Pod
   start.
-- **The client may give up:** only the upload ends with the request. What follows
-  (settings, image build, extraction, `bootstrap.sh`, bots and chats) goes on
-  without it, so a proxy that times out during a long build costs neither the
-  backup nor, with `rollback_on_error`, the new Pod. All of it has one deadline,
-  an hour after the upload. A second import is refused with `409` until it has
-  ended, and at most 70 minutes after the client has left, should it hang.
-- **How it ended:** the SSE event `pod_import`, to the Pod's owner only (by user:
-  the Pod can be gone), says `{pod_id, name, client_left, restored, removed,
-  error, warnings}`. The web UI shows it, in a box that stays, when the client had
-  left, or in the page whose own request got no answer. The New Pod form does not
-  call a restore failed when the upload was complete but no answer of Ratchet
-  came (connection lost, or a gateway's `5xx`): it closes, and says that the
-  restore may still be running. An owner without an open page misses the event; a
-  failure is also in Logs.
+- **The client may give up:** the import ends with the request only while the
+  upload lasts. From the moment all of the backup is there, nothing more is needed
+  from the client, and the rest (manifest, settings, image build, extraction,
+  `bootstrap.sh`, bots and chats) goes on without it, so a proxy that times out
+  during a long build costs neither the backup nor, with `rollback_on_error`, the
+  new Pod. Reading the manifest may take ten minutes, and all that follows an hour.
+  A second import is refused with `409` until the first has ended, and at most 80
+  minutes after the client has left, should it hang.
+- **Import id:** a browser can send an upload again by itself when the connection
+  drops. So a page gives each attempt an id, `?import_id=` (16 to 64 letters, digits,
+  `-` or `_`), on `POST /api/pods` and on the upload. The creation of the Pod counts
+  once for an id: a repeated one is answered with the Pod that was made. So does
+  the upload: a repeated one starts nothing, and gets `202` with `{state:
+  "running"}`, or the result of the import that has ended (its error too, also when
+  the Pod is gone); while the first one is still uploading it waits up to ten seconds
+  for how that ends. An import that was refused before it began leaves its id free.
+  `GET /api/imports/{id}` tells how the import is or went. Ids are per user and in memory
+  only: 32 for each user, for 24 hours, and none after Ratchet was restarted. The
+  texts of an encrypted Pod's import are not told while it is locked.
+- **How it ended:** the SSE event `pod_import`, to the Pod's owner and to who began
+  the import (by user: the Pod can be gone), says `{import_id, state, pod_id, name,
+  client_left, restored, removed, error, warnings}`, for every import that began,
+  also when its upload was cut off. The web UI shows it, in a box that stays, when
+  the client had left, or in the page whose own request got no answer. The New Pod
+  form does not call a restore failed when the upload was complete but no answer of
+  Ratchet came (connection lost, or a gateway's `5xx`): it closes, and a box says that
+  the restore may still be running, until the end is known. The page keeps the ids of its
+  restores (`sessionStorage`), and asks for their state when its event stream
+  connects, after a reload, and when their Pod leaves the list; for an id
+  the server does not know it says that the end is not known. A failure is also in Logs.
 - **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping

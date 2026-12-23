@@ -1505,9 +1505,12 @@ type SSEEvent struct {
 // complete.
 const PodImportLimit = time.Hour
 
-// PodImportPayload is the "pod_import" event: how an import ended whose upload was
-// complete. It goes to the Pod's owner.
+// PodImportPayload is the "pod_import" event: how an import ended. It goes to the
+// Pod's owner and to who began it. Also the state of an import that can be asked for
+// by its id.
 type PodImportPayload struct {
+	ImportID   string   `json:"import_id,omitempty"`
+	State      string   `json:"state"` // running or ended
 	PodID      string   `json:"pod_id"`
 	Name       string   `json:"name"`
 	ClientLeft bool     `json:"client_left"` // nobody got the answer to the request

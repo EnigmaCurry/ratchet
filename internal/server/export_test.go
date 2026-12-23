@@ -71,3 +71,11 @@ func SetImportTurnLimit(d time.Duration) func() {
 	importTurnLimit = d
 	return func() { importTurnLimit = old }
 }
+
+// SetImportRepeatWait shortens how long a repeated upload waits for the first one, and
+// returns a function that restores it.
+func SetImportRepeatWait(d time.Duration) func() {
+	old := importRepeatWait
+	importRepeatWait = d
+	return func() { importRepeatWait = old }
+}
