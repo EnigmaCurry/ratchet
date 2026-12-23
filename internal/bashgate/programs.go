@@ -210,7 +210,7 @@ var startingSubcommands = map[string]string{
 
 // What runs in a container is as hidden as behind any other starter, and it can
 // have the folders of the host.
-const containerCommands = "run, exec, cp, build, compose, buildx, container run, container exec, container cp, image build, builder build"
+const containerCommands = "run, create, exec, cp, build, compose, buildx, container run, container create, container exec, container cp, image build, builder build, service create, stack deploy"
 
 // commandTable lists the subcommands of a program that start nothing but what the
 // project's own files name, and its harmless options. The program takes options

@@ -14,7 +14,7 @@ import (
 var startingForms = []string{
 	"fd -x touch m", "fd -Hx touch m", "fd . --exec touch m", "fd --exec-b touch m", "fd -X touch m", "fdfind --exec=touch m", "fd -e go -x gofmt",
 	"rg --pre ./x a", "rg --pre=./x a", "rg --pre-glob '*.pdf' a", "rg --hostname-bin ./x a", "rg a . --pre cat",
-	"docker run a", "docker container run a", "docker --context x run a", "docker exec c sh", "docker cp a c:/b", "docker build .", "docker buildx build .", "docker compose up", "podman run a", "podman --log-level x exec c sh",
+	"docker run a", "docker container run a", "docker --context x run a", "docker create -v /:/h a", "docker container create a", "docker service create a", "docker stack deploy -c f s", "docker exec c sh", "docker cp a c:/b", "docker build .", "docker buildx build .", "docker compose up", "podman run a", "podman --log-level x exec c sh",
 	"gh extension install o/r", "gh ext exec x", "gh alias set a '!x'", "gh -R o/r alias set a b", "mise edit", "mise -C d watch t", "mise tool-stub f",
 	"cargo --config build.rustc=x build", "cargo build --config=a.toml", "cargo +nightly --config a build", "cargo test --config a", "cargo test --config a -- b",
 	"ip netns exec n sh", "ip -b f", "ip -batch f", "ip link set lo down", "ip -all netns exec sh", "ip addr add 1.1.1.1 dev lo", "ip -force -4 r add x", "ip $X", "ip addr $X",
