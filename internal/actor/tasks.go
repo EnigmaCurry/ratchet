@@ -602,12 +602,11 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 		return model.Bot{}, err
 	}
 
-	// Cancel the task's in-flight LLM turn (only a user Close cancels it).
-	e.mu.Lock()
-	if cancel := e.cancels[taskID]; cancel != nil {
-		cancel()
-	}
-	e.mu.Unlock()
+	// Cancel the task's in-flight LLM turn (only a user Close cancels it), start
+	// no other until the task is closed, and end its monitors: they would keep
+	// their slots in the Pod.
+	defer e.holdBot(taskID)()
+	e.abortBotMonitors([]string{taskID})
 
 	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)
 	e.CancelTaskBashApprovals(ctx, taskID, "system:task_closed")
@@ -1077,6 +1076,8 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	if err != nil {
 		return "", err
 	}
+	// A closed task takes no notices; its monitors would only keep their slots.
+	e.abortBotMonitors([]string{tc.bot.ID})
 
 	payload := model.TaskEventPayload{
 		Action:          model.TaskActionCompleted,

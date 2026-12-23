@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,4 +255,50 @@ func TestArchivedBotDoesNotWake(t *testing.T) {
 		t.Fatal("the unarchived bot did not wake")
 	}
 	env.engine.StopBot(bot.ID)
+}
+
+// Closing a task ends its monitors, and an event queued while it was busy
+// starts no turn on the closed task.
+func TestCloseTaskEndsMonitors(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-1", pod.ID, "one")
+	task := env.addTask("task-1", parent.ID, "x")
+	started := env.blockingTurn()
+	env.addMonitor(t, pod, task.ID)
+	env.addMonitor(t, pod, parent.ID)
+
+	env.monitorNotice(task.ID)
+	<-started
+	env.monitorNotice(task.ID)
+	if _, err := env.engine.CloseTaskWithOptions(ctx, task.ID, model.TaskCloseOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !env.loopRunning(task.ID) && !env.engine.isHeld(task.ID) }, "the task's loop to end")
+	if n := env.llm.requestCount(); n != 1 {
+		t.Fatalf("%d LLM calls, want 1", n)
+	}
+	if n := env.monitorCount(pod, task.ID); n != 0 {
+		t.Fatalf("%d monitors of the closed task left, want 0", n)
+	}
+	if env.monitorCount(pod, parent.ID) != 1 {
+		t.Fatal("the parent's monitor was aborted")
+	}
+}
+
+// A task that completes itself ends its monitors as well.
+func TestCompleteTaskEndsMonitors(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-1", pod.ID, "one")
+	task := env.addBotTask("task-1", parent.ID, "x")
+	env.addMonitor(t, pod, task.ID)
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: task, chainID: "c"}
+	out, err := env.engine.dispatchTool(tc, "complete_task", map[string]any{"summary": "done"})
+	if err != nil || !strings.Contains(out, "Task completed") {
+		t.Fatalf("complete_task = %q, %v", out, err)
+	}
+	if n := env.monitorCount(pod, task.ID); n != 0 {
+		t.Fatalf("%d monitors of the completed task left, want 0", n)
+	}
 }
