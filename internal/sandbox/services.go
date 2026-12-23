@@ -316,7 +316,8 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 			}
 			s.pid, s.start = 0, 0
 			s.run = ""
-			s.stopping, s.held = false, false
+			s.stopping = false
+			s.dropHeld()
 			s.restarts, s.quick = 0, 0
 			s.next = time.Time{}
 		}
@@ -944,7 +945,8 @@ func (sv *serviceSupervisor) syncWithVerifiedConfigLocked(ctx context.Context, p
 			}
 			s.pid, s.start = 0, 0
 			s.run = ""
-			s.stopping, s.held = false, false
+			s.stopping = false
+			s.dropHeld()
 			s.restarts, s.quick = 0, 0
 			s.next = time.Time{}
 		}

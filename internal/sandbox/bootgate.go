@@ -519,20 +519,22 @@ func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state 
 	if err := p.mu.LockCtx(ctx); err != nil {
 		return
 	}
-	changed := false
-	for _, s := range p.svcs {
-		if state != model.BootHeldDenied {
-			s.approved = nil // approved in an earlier time of mode "all"
-		}
-		if s.held && !s.live() {
-			s.msg, changed = svcHeldMsg(state), true
-		}
-	}
+	changed := p.setHeldMsgLocked(state)
 	ev := sv.eventLocked(p)
 	p.mu.Unlock()
 	if changed {
 		sv.send(ev)
 	}
+}
+
+// setHeldMsgLocked gives the held services the message for state.
+func (p *podServices) setHeldMsgLocked(state string) (changed bool) {
+	for _, s := range p.svcs {
+		if s.held && !s.live() {
+			s.msg, changed = svcHeldMsg(state), true
+		}
+	}
+	return changed
 }
 
 // anyHeld reports whether a service still waits that a start of container cid
@@ -603,6 +605,7 @@ func (sv *serviceSupervisor) checkManualLocked(ctx context.Context, p *podServic
 		return true, cfg, found, err
 	}
 	if v.Held != "" {
+		p.setHeldMsgLocked(v.Held) // a denied file can have changed since
 		return true, cfg, found, ErrStartupNotApproved
 	}
 	return true, cfg, found, nil
