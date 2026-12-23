@@ -34,6 +34,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
@@ -3718,6 +3719,8 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		case errors.Is(err, model.ErrBotArchived):
 			writeError(w, http.StatusConflict, msgBotArchived)
+		case store.IsForeignKeyViolation(err):
+			writeError(w, http.StatusConflict, msgGoneMeanwhile)
 		case isNotFoundError(err):
 			writeError(w, http.StatusNotFound, err.Error())
 		case strings.Contains(low, "already been completed"):
@@ -5402,6 +5405,10 @@ func conflictStatus(err error, def int) int {
 	return def
 }
 
+// msgGoneMeanwhile answers (409) a write that lost the race against a delete or a
+// Pod reset (store.IsForeignKeyViolation).
+const msgGoneMeanwhile = "what this belongs to was deleted, or its Pod was reset, in the meantime"
+
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, sandbox.ErrForeignInstance) {
 		writeError(w, http.StatusConflict, err.Error())
@@ -5429,6 +5436,11 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, model.ErrPodImageNotApproved) {
 		writeError(w, http.StatusConflict, msgSandboxImageAwaiting)
+		return
+	}
+	if store.IsForeignKeyViolation(err) {
+		log.Printf("ratchet [WARN] store: a write refers to something that is gone: %v", err)
+		writeError(w, http.StatusConflict, msgGoneMeanwhile)
 		return
 	}
 	msg := err.Error()
