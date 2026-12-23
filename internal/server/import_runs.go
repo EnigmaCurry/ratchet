@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -24,10 +25,13 @@ const (
 	importRunTTL      = 24 * time.Hour
 	// maxImportRunText bounds what is kept of the texts of an import that ended.
 	maxImportRunText = 64 << 10
-	// importStageLimit bounds the reading of the manifest, between the end of the
-	// upload and the import's own deadline.
-	importStageLimit = 10 * time.Minute
 )
+
+// importStageLimit bounds the reading of the manifest, between the end of the upload
+// and the import's own deadline.
+var importStageLimit = 10 * time.Minute
+
+var errImportStage = errors.New("the settings in the backup could not be read in time")
 
 // importRepeatWait is how long a repeated upload waits for the first one to be
 // complete, or cut off, before it is told that that one runs.
@@ -45,13 +49,15 @@ const (
 
 // importRun is one attempt. Its fields are importRuns.mu's.
 type importRun struct {
-	id     string
-	podID  string
-	phase  importPhase
-	at     time.Time     // of phase
-	change chan struct{} // closed at the next change, or when the run is forgotten
-	status int           // of the answer, once it ended
-	end    model.PodImportPayload
+	id      string
+	podID   string
+	created bool // the Pod was made for this id
+	phase   importPhase
+	at      time.Time     // of phase
+	change  chan struct{} // closed at the next change, or when the run is forgotten
+	status  int           // of the answer, once it ended
+	end     model.PodImportPayload
+	gone    bool // the Pod was gone when it ended
 }
 
 // importRuns has the recent attempts of each user, in memory only.
@@ -142,14 +148,18 @@ func (q *importRuns) create(user, id string) (mine *importRun, seen *importRun) 
 	return q.addLocked(user, id), nil
 }
 
-// start is create for the upload into podID.
-func (q *importRuns) start(user, id, podID string) (mine *importRun, seen *importRun) {
+// start is create for the upload into podID. may: the user can import into that Pod;
+// else nothing is claimed.
+func (q *importRuns) start(user, id, podID string, may bool) (mine *importRun, seen *importRun) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	run := q.users[user][id]
-	if run != nil && (run.phase != importPodMade || run.podID != podID) {
+	if run != nil && (!may || run.phase != importPodMade || run.podID != podID) {
 		c := *run
 		return nil, &c
+	}
+	if !may {
+		return nil, nil
 	}
 	if run == nil {
 		if run = q.addLocked(user, id); run == nil {
@@ -161,7 +171,7 @@ func (q *importRuns) start(user, id, podID string) (mine *importRun, seen *impor
 	return run, nil
 }
 
-func (q *importRuns) finish(run *importRun, status int, end model.PodImportPayload) {
+func (q *importRuns) finish(run *importRun, status int, end model.PodImportPayload, gone bool) {
 	if len(end.Error) > maxImportRunText {
 		end.Error = end.Error[:maxImportRunText] + "…"
 	}
@@ -174,7 +184,7 @@ func (q *importRuns) finish(run *importRun, status int, end model.PodImportPaylo
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	run.status, run.end = status, end
+	run.status, run.end, run.gone = status, end, gone
 	q.setLocked(run, importEnded)
 }
 
@@ -215,7 +225,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.importRuns.mu.Lock()
-			run.podID = podID
+			run.podID, run.created = podID, true
 			s.importRuns.setLocked(run, importPodMade)
 			s.importRuns.mu.Unlock()
 			return
@@ -225,9 +235,13 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if seen.phase != importNew {
-			pod, err := s.deps.Store.GetPod(r.Context(), seen.podID)
-			if err != nil {
-				s.writeStoreError(w, err)
+			// As a fresh read of that Pod: the id is no right to it.
+			pod, _, ok := s.requirePodAccess(w, r, seen.podID, model.PodRoleViewer)
+			if !ok {
+				return
+			}
+			if !seen.created {
+				writeError(w, http.StatusConflict, "this import_id was used for a Pod that was there")
 				return
 			}
 			pod.Locked = s.isPodLocked(pod)
@@ -252,8 +266,9 @@ type userRun struct {
 }
 
 // importOnce is h for the first request with an import id; a later one gets the
-// state of that import, or its answer, and starts nothing. h checks the access to the
-// Pod, which can be gone when a request is repeated.
+// state of that import, or its answer, and starts nothing. An id is claimed only by a
+// user who may import into the Pod now. One whose Pod is gone, or who lost it, still
+// gets the state of an import they began (importState).
 func (s *Server) importOnce(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, ok := importID(w, r)
@@ -273,11 +288,19 @@ func (s *Server) importOnce(h http.HandlerFunc) http.HandlerFunc {
 		defer wait.Stop()
 		waited := false
 		for {
-			run, seen := s.importRuns.start(u.ID, id, podID)
+			may, err := s.mayImport(r.Context(), u, podID)
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+			run, seen := s.importRuns.start(u.ID, id, podID, may)
 			switch {
 			case run != nil:
-				defer s.importRuns.refused(run)
+				defer s.importRuns.refused(u.ID, run)
 				h(w, r.WithContext(context.WithValue(r.Context(), importRunKey{}, &userRun{run, u.ID})))
+				return
+			case !may && (seen == nil || seen.podID != podID || seen.phase < importUploading):
+				writeError(w, http.StatusNotFound, "not found")
 				return
 			case seen == nil:
 				writeError(w, http.StatusTooManyRequests, tooManyImports)
@@ -303,7 +326,7 @@ func (s *Server) importOnce(h http.HandlerFunc) http.HandlerFunc {
 			if !ok {
 				now = *seen
 			}
-			state := s.importState(r.Context(), now)
+			state := s.importState(r.Context(), u, now)
 			switch {
 			case now.phase != importEnded:
 				writeJSON(w, http.StatusAccepted, state)
@@ -317,24 +340,82 @@ func (s *Server) importOnce(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// refused lets the id be used again for run's Pod when the import was refused before
-// it began: the answer said why.
-func (q *importRuns) refused(run *importRun) {
+// refused puts the id back to what it was before an import that was refused before it
+// began: the answer said why. Only a creation binds an id to a Pod for longer.
+func (q *importRuns) refused(user string, run *importRun) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if run.phase == importUploading {
+	switch {
+	case run.phase != importUploading || q.users[user][run.id] != run:
+	case run.created:
 		q.setLocked(run, importPodMade)
+	default:
+		q.forgetLocked(user, run)
 	}
 }
 
-// importState is what is told of a run that had an upload.
-func (s *Server) importState(ctx context.Context, run importRun) model.PodImportPayload {
+// mayImport reports whether u can import into the Pod, and so read what is said of an
+// import into it, now. A Pod that is gone is no error.
+func (s *Server) mayImport(ctx context.Context, u model.User, podID string) (bool, error) {
+	pod, err := s.deps.Store.GetPod(ctx, podID)
+	if errors.Is(err, model.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return s.hasPodAccess(ctx, u, pod, model.PodRoleOwner)
+}
+
+// importReaders tells which of users may read the texts of an import that has just
+// ended: they are the Pod's. When that is gone, so is what could forbid it, and the
+// text says no more than that.
+func (s *Server) importReaders(podID string, users ...string) map[string]bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	may := map[string]bool{}
+	for _, id := range users {
+		if u, err := s.deps.Store.GetUser(ctx, id); err == nil && !u.Disabled {
+			may[id], _ = s.mayImport(ctx, u, podID)
+		}
+		may[id] = may[id] || s.podGone(podID)
+	}
+	return may
+}
+
+const importReasonHidden = "The reason is not shown: you no longer have access to the Pod."
+
+// withoutTexts is the bare state of an import that has ended.
+func withoutTexts(end model.PodImportPayload) model.PodImportPayload {
+	end.Warnings = nil
+	if end.Error != "" {
+		end.Error = importReasonHidden
+	}
+	return end
+}
+
+// importState is what u is told of a run of theirs that had an upload.
+func (s *Server) importState(ctx context.Context, u model.User, run importRun) model.PodImportPayload {
 	if run.phase != importEnded {
 		return model.PodImportPayload{ImportID: run.id, State: "running", PodID: run.podID}
 	}
 	end := run.end
+	if end.Error == "" && len(end.Warnings) == 0 {
+		return end
+	}
 	// The texts can have words from the workspace.
-	if pod, err := s.deps.Store.GetPod(ctx, run.podID); err == nil && s.isPodLocked(pod) && (end.Error != "" || len(end.Warnings) > 0) {
+	pod, err := s.deps.Store.GetPod(ctx, run.podID)
+	if errors.Is(err, model.ErrNotFound) && run.gone {
+		return end
+	}
+	may := false
+	if err == nil {
+		may, err = s.hasPodAccess(ctx, u, pod, model.PodRoleOwner)
+	}
+	if err != nil || !may {
+		return withoutTexts(end)
+	}
+	if s.isPodLocked(pod) {
 		if end.Error != "" {
 			end.Error = "The reason is not shown while the Pod is locked."
 		}
@@ -357,7 +438,7 @@ func (s *Server) handleGetImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	writeJSON(w, http.StatusOK, s.importState(r.Context(), run))
+	writeJSON(w, http.StatusOK, s.importState(r.Context(), u, run))
 }
 
 // importUpload is the body of an import. Its ctx ends with the request while the
@@ -373,9 +454,9 @@ type importUpload struct {
 }
 
 func newImportUpload(rctx context.Context, src io.Reader, onDone func()) (up *importUpload, stop func()) {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(rctx))
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(rctx))
 	up = &importUpload{src: src, ctx: ctx, reads: make(chan struct{}, 1), onDone: func() {
-		time.AfterFunc(importStageLimit, cancel)
+		time.AfterFunc(importStageLimit, func() { cancel(errImportStage) })
 		onDone()
 	}}
 	unlink := context.AfterFunc(rctx, func() {
@@ -388,9 +469,9 @@ func newImportUpload(rctx context.Context, src io.Reader, onDone func()) (up *im
 			}
 		case <-time.After(2 * time.Second):
 		}
-		cancel()
+		cancel(nil)
 	})
-	return up, func() { unlink(); cancel() }
+	return up, func() { unlink(); cancel(nil) }
 }
 
 func (up *importUpload) Read(p []byte) (int, error) {

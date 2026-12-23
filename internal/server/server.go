@@ -4313,6 +4313,9 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	})
 	defer stop()
 	resp, err := s.importPodArchive(up.ctx, pod, up, archive)
+	// Before the Pod can go: access can have been lost since the import began.
+	user := strings.TrimSpace(s.deps.UserFromContext(r.Context()))
+	readers := s.importReaders(pod.ID, pod.OwnerUserID, user)
 	if s.podGone(pod.ID) {
 		// Whatever the import ran into because of that. Files it wrote since outside
 		// the workspace go too.
@@ -4320,7 +4323,10 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.removePodDiskDirs(pod.ID)
 	}
 	if err == nil {
-		archive.ended(r.Context(), pod, http.StatusOK, model.PodImportPayload{Restored: true, Warnings: resp.Warnings})
+		archive.ended(r.Context(), pod, http.StatusOK, model.PodImportPayload{Restored: true, Warnings: resp.Warnings}, readers)
+		if !readers[user] {
+			resp = podImportResponse{PodID: pod.ID, Restored: true, RestoredBots: []string{}, DiscoveredBots: []string{}}
+		}
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -4352,13 +4358,18 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadRequest
 	}
 	switch {
+	case status != http.StatusConflict && status != http.StatusLocked && archive.deadline.IsZero() && errors.Is(context.Cause(up.ctx), errImportStage):
+		status, msg = http.StatusInternalServerError, "The restore took too long and was stopped: "+errImportStage.Error()+"."+kept
 	case status != http.StatusInternalServerError && archive.invalid == nil, !up.complete():
 	case errors.Is(err, context.Canceled): // not the client
 		msg = "The Pod was reset, or its settings were changed, while the backup was being restored." + kept
 	case errors.Is(err, context.DeadlineExceeded):
 		msg = "The restore took too long and was stopped: " + msg
 	}
-	archive.ended(r.Context(), pod, status, model.PodImportPayload{Removed: removed, Error: msg})
+	archive.ended(r.Context(), pod, status, model.PodImportPayload{Removed: removed, Error: msg}, readers)
+	if !readers[user] {
+		msg = importReasonHidden
+	}
 	writeError(w, status, msg)
 }
 

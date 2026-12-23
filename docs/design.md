@@ -1057,10 +1057,19 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   the upload: a repeated one starts nothing, and gets `202` with `{state:
   "running"}`, or the result of the import that has ended (its error too, also when
   the Pod is gone); while the first one is still uploading it waits up to ten seconds
-  for how that ends. An import that was refused before it began leaves its id free.
-  `GET /api/imports/{id}` tells how the import is or went. Ids are per user and in memory
-  only: 32 for each user, for 24 hours, and none after Ratchet was restarted. The
-  texts of an encrypted Pod's import are not told while it is locked.
+  for how that ends. An import that was refused, for want of access or because
+  another one runs, leaves its id as it was: only a creation binds an id to a Pod before
+  the import begins. `GET /api/imports/{id}` tells how the import is or went. Ids are
+  per user and in memory only: 32 for each user, for 24 hours, and none after Ratchet
+  was restarted.
+- **An import id is no right to a Pod:** access is checked at each use. A repeated
+  creation needs what reading the Pod needs (viewer), else `404`; an id is claimed
+  for an upload only by a user who may import into the Pod (owner). The texts of
+  an import that has ended (error, warnings, names of bots) go, in the answer, the event,
+  `GET /api/imports/{id}` and a repeated upload, only to a user who has the owner's
+  access at that moment. One who began it and lost that gets the bare state, also when
+  the Pod is deleted later. The texts of an encrypted Pod's import are not told by its
+  id while it is locked.
 - **How it ended:** the SSE event `pod_import`, to the Pod's owner and to who began
   the import (by user: the Pod can be gone), says `{import_id, state, pod_id, name,
   client_left, restored, removed, error, warnings}`, for every import that began,
@@ -1072,7 +1081,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   restores (`sessionStorage`), and asks for their state when its event stream
   connects, after a reload (once `/api/me` told who is signed in), and when their Pod
   leaves the list; for an id the server does not know it says that the end is not
-  known. A failure is also in Logs.
+  known. When another user signs in in the same tab, the page drops the ids of the
+  first one's restores, and does not follow them when that user comes back. A failure is also in Logs.
 - **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping

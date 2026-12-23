@@ -79,3 +79,11 @@ func SetImportRepeatWait(d time.Duration) func() {
 	importRepeatWait = d
 	return func() { importRepeatWait = old }
 }
+
+// SetImportStageLimit shortens how long the manifest of a backup may be read, and
+// returns a function that restores it.
+func SetImportStageLimit(d time.Duration) func() {
+	old := importStageLimit
+	importStageLimit = d
+	return func() { importStageLimit = old }
+}

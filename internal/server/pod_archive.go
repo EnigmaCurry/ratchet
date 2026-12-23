@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -426,16 +427,23 @@ func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.Archi
 // ended remembers how the import went, for a request that is repeated or a page that
 // asks, and tells the Pod's owner, and who began it: it can have gone on without its
 // client, or the client may not get the answer, because a proxy has given up while the
-// connection from it is still open. rctx is the request's.
-func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status int, end model.PodImportPayload) {
+// connection from it is still open. rctx is the request's. Who is not in readers gets no
+// texts.
+func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status int, end model.PodImportPayload, readers map[string]bool) {
 	end.State, end.PodID, end.Name, end.ClientLeft = "ended", pod.ID, pod.DisplayName, rctx.Err() != nil
 	if end.Name == "" {
 		end.Name = pod.Slug
 	}
+	endFor := func(user string) model.PodImportPayload {
+		if readers[user] {
+			return end
+		}
+		return withoutTexts(end)
+	}
 	to := []string{pod.OwnerUserID}
 	if im.run != nil {
 		end.ImportID = im.run.id
-		im.s.importRuns.finish(im.run.importRun, status, end)
+		im.s.importRuns.finish(im.run.importRun, status, endFor(im.run.user), end.Removed || status == http.StatusConflict)
 		if im.run.user != pod.OwnerUserID {
 			to = append(to, im.run.user)
 		}
@@ -450,7 +458,7 @@ func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status in
 	for _, user := range to {
 		// By user, not by Pod: that can be gone.
 		if user != "" {
-			im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: user, Payload: end})
+			im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: user, Payload: endFor(user)})
 		}
 	}
 }
