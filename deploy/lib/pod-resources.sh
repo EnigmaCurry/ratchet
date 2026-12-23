@@ -503,7 +503,7 @@ pr_empty_data() {
 pr_wipe_data() {
     local link=""
     if [[ -z "$DATA_REAL" ]]; then
-        if [[ -L "$DATA_GIVEN" ]]; then
+        if [[ -L "$DATA_GIVEN" && ! -d "$DATA_GIVEN" ]]; then
             rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
         elif [[ -e "$DATA_GIVEN" ]] && ! rmdir -- "$DATA_GIVEN"; then
             PR_LEFT+=("moved $DATA_GIVEN")

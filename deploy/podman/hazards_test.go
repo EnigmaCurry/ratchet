@@ -307,7 +307,7 @@ func wipeRun(t *testing.T, script, dataDir string, o cleanRun) (removed []string
 func TestWipeResolvesOnce(t *testing.T) {
 	exists := func(p string) bool { _, err := os.Lstat(p); return err == nil }
 	for _, script := range []string{"destroy", "reset", "clean"} {
-		for _, change := range []string{"link repointed", "parent link repointed", "directory swapped for a link", "directory replaced", "link made", "directory made", "empty directory made"} {
+		for _, change := range []string{"link repointed", "parent link repointed", "directory swapped for a link", "directory replaced", "dangling link made live", "link made", "directory made", "empty directory made"} {
 			t.Run(script+" "+change, func(t *testing.T) {
 				dir := t.TempDir()
 				data, link, precious := filepath.Join(dir, "data"), filepath.Join(dir, "link"), filepath.Join(dir, "precious")
@@ -337,9 +337,10 @@ func TestWipeResolvesOnce(t *testing.T) {
 					given, target = data, ""
 					hook = "mv '" + data + "' '" + data + ".old'; cp -r '" + precious + "' '" + data + "'"
 					wiped, reported = false, true
+				case "dangling link made live":
+					target, wiped, reported = filepath.Join(dir, "nowhere"), false, true
 				case "link made":
-					target, wiped = "", false
-					reported = script == "reset"
+					target, wiped, reported = "", false, true
 				case "directory made":
 					target, wiped, reported = "", false, true
 					hook = "cp -r '" + precious + "' '" + link + "'"
@@ -386,7 +387,7 @@ func TestWipeResolvesOnce(t *testing.T) {
 				if (err != nil) != reported || strings.Contains(out, "alone: it changed while this ran") != reported {
 					t.Errorf("reported want %v: %v\n%s", reported, err, out)
 				}
-				if change == "link repointed" && !exists(link) {
+				if (change == "link repointed" || change == "dangling link made live") && !exists(link) {
 					t.Errorf("the repointed link was removed:\n%s", out)
 				}
 			})

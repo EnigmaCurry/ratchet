@@ -536,7 +536,8 @@ fixed names, so `just destroy` keeps them while the default data directory
 uninstalled one. If the data directory is a symlink, the directory it leads to
 is what gets checked and wiped, and the confirmation names it. That is settled
 once, at the start: if the link or the directory is changed while the command
-runs, what is there then is left alone.
+runs, or a link that led nowhere is made to lead somewhere, what is there then
+is left alone and named at the end.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor
