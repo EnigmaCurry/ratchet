@@ -68,7 +68,9 @@ root and the service could not write to it. (If that happened, run the `chown`
 from step 2.) `systemd-run` reads the env file as root, which `sudo -u ratchet`
 could not: `ratchet init` makes it readable only by the user who ran it.
 
-For a rootless `systemd --user` service, run these as yourself instead:
+For a rootless `systemd --user` service, run these as yourself instead.
+The unit runs `/usr/local/bin/ratchet`, so install the binary there, or add
+`--bin PATH` with its absolute path to `ratchet service systemd`:
 
 ```bash
 # Without --env-file, init writes ~/.local/share/ratchet/ratchet.env

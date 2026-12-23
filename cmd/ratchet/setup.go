@@ -31,7 +31,7 @@ Commands:
   sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or experimental Podman) without cloning
   mcp servers|tools|call        Query and call configured MCP servers (stdio or Streamable HTTP)
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
-  service systemd               Print a hardened systemd service unit (--user for rootless)
+  service systemd               Print a hardened systemd service unit, or write it with --output PATH (--user for rootless)
   auth bootstrap|invite|users|sessions|revoke-all
                                 Manage FIDO2 setup tokens, invites, users, and login sessions
   llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke
