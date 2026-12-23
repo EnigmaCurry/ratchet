@@ -20,6 +20,7 @@ const card = (over = {}) => ({
   kind: "bootstrap",
   path: "/workspace/etc/bootstrap.sh",
   status: "pending",
+  runs: "now",
   new: { sha256: "b".repeat(64), text: "#!/bin/sh\necho new\n" },
   old: { sha256: "a".repeat(64), text: "#!/bin/sh\necho old\n" },
   ...over,
@@ -119,6 +120,59 @@ test("bytes that are not text are announced", () => {
   assert.match(renderBootApprovalCardHTML(card({ new: { sha256: "b", text: "\\xff", not_text: true } })), /bytes that are not text/);
 });
 
+test("bytes that are not text unfold the whole file, on either side", () => {
+  for (const over of [
+    { escaped: true },
+    { new: { sha256: "b", text: "\\xff", not_text: true } },
+    { old: { sha256: "a", text: "\\xff", not_text: true } },
+  ]) {
+    const html = renderBootApprovalCardHTML(card(over));
+    assert.match(html, /bytes that are not text/);
+    assert.match(html, /<details class="boot-whole-file" open>/);
+  }
+});
+
+test("a service shows its restart rule and whether it starts with the Pod", () => {
+  const html = renderBootApprovalCardHTML(
+    card({
+      kind: "services",
+      services: [
+        { name: "web", command: "x", restart: "always\u202E", autostart: true },
+        { name: "job", command: "y", restart: "never", autostart: false },
+      ],
+    })
+  );
+  assert.match(html, /web<\/strong>.*starts with the Pod; restart: <code[^>]*>always<span class="hidden-char">/);
+  assert.match(html, /job<\/strong>.*only when started by hand or by an approved call; restart: <code[^>]*>never</);
+  assert.match(html, /Contains hidden characters/);
+});
+
+test("a file that was in use when the mode was turned on is approved for the next start", () => {
+  const html = renderBootApprovalCardHTML(card({ in_use: true, runs: "next_start" }));
+  assert.match(html, /keeps running until the next Pod start/);
+  assert.match(html, /Approve \(runs at the next Pod start\)/);
+  assert.doesNotMatch(html, /Approve and run/);
+});
+
+test("the button says when the file runs, and the card what Deny does", () => {
+  const now = renderBootApprovalCardHTML(card());
+  assert.match(now, />Approve and run</);
+  assert.match(now, /Deny: the file is not run, and you are asked again only when it changes\. You can still approve it here later/);
+  assert.match(now, /is not the one you approved/);
+  assert.match(renderBootApprovalCardHTML(card({ runs: "next_start" })), />Approve \(runs at the next Pod start\)</);
+  assert.match(renderBootApprovalCardHTML(card({ status: "denied", runs: "next_start" })), />Approve after all \(runs at the next Pod start\)</);
+  const first = renderBootApprovalCardHTML(card({ old: undefined }));
+  assert.match(first, /You have not approved a startup script for this Pod yet/);
+  assert.doesNotMatch(first, /not the one you approved/);
+});
+
+test("a file that cannot be approved is in the dialog, without buttons", () => {
+  const html = renderBootApprovalsHTML({ approvals: [], problems: [{ kind: "bootstrap", path: "/workspace/etc/bootstrap.sh", detail: "it is <too> large" }] });
+  assert.match(html, /cannot be approved: it is &lt;too&gt; large\. As it is, it never runs/);
+  assert.match(html, /at most 64 KiB/);
+  assert.doesNotMatch(html, /No startup file is waiting|boot-approval-approve/);
+});
+
 test("dialog, notice and pill", () => {
   const html = renderBootApprovalsHTML({ approvals: [], pinned: [{ path: "/workspace/etc/services.toml", sha256: "c".repeat(64), pinned_by: "<b>me</b>" }] }, { podId: "p1" });
   assert.match(html, /No startup file is waiting/);
@@ -133,7 +187,7 @@ test("dialog, notice and pill", () => {
   assert.equal(bootApprovalPillHTML({ id: "p1" }, { isOwner: true }), "");
   assert.match(bootApprovalPillHTML(pod, { isOwner: true }), /^<button[^>]*open-boot-approvals/);
   assert.match(bootApprovalPillHTML(pod, { isOwner: false }), /^<span/);
-  assert.match(bootApprovalPillHTML(pod, { isOwner: true, locked: true }), /^<span[^>]*Unlock/);
+  assert.match(bootApprovalPillHTML(pod, { isOwner: true, locked: true }), /^<span[^>]*unlock/);
 });
 
 test("app.js handles every action of the dialog", () => {

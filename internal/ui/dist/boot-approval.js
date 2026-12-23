@@ -115,7 +115,8 @@ const shortHash = (h) => String(h || "").slice(0, 16);
 
 function serviceHTML(s, esc) {
   const box = (text) => `<code class="mono approval-text reason-word" dir="ltr">${visibleHTML(text, esc)}</code>`;
-  return `<li><strong class="mono">${visibleHTML(s.name, esc)}</strong> runs ${box(s.command)} in ${box(s.cwd || "/workspace")}${s.env ? ` with env ${box(s.env)}` : ""}</li>`;
+  const when = s.autostart === false ? "not with the Pod, only when started by hand or by an approved call" : "starts with the Pod";
+  return `<li><strong class="mono">${visibleHTML(s.name, esc)}</strong> runs ${box(s.command)} in ${box(s.cwd || "/workspace")}${s.env ? ` with env ${box(s.env)}` : ""}; ${when}; restart: ${box(s.restart || "default")}</li>`;
 }
 
 // renderBootApprovalCardHTML is one card: which file, what changed, the whole
@@ -131,12 +132,17 @@ export function renderBootApprovalCardHTML(card, opts = {}) {
   const old = card.old || null;
   const text = String(fresh.text || "");
   const services = Array.isArray(card.services) ? card.services : [];
-  const what =
-    card.kind === "services"
-      ? "The Pod's services file is not the one you approved, so no service was started when the Pod started."
-      : "The Pod's startup script is not the one you approved, so it was not run when the Pod started.";
+  const file = card.kind === "services" ? "services file" : "startup script";
+  const effect = card.kind === "services" ? "no service is started from it" : "it was not run when the Pod started";
+  const what = card.in_use
+    ? `The Pod already had this ${file} when approval mode "all" was turned on. Anything it has started keeps running until the next Pod start, but a service that exits is not restarted. The file does not run again before you approve it.`
+    : old
+      ? `The Pod's ${file} is not the one you approved, so ${effect}.`
+      : `You have not approved a ${file} for this Pod yet, so ${effect}.`;
+  const approveText = `${denied ? "Approve after all" : "Approve"}${card.runs === "now" ? " and run" : " (runs at the next Pod start)"}`;
   const diff = old ? diffHTML(old.text, text, esc) : null;
-  const hides = [text, old ? old.text : "", ...services.flatMap((s) => [s.name, s.command, s.cwd, s.env])].some(hasHiddenChars);
+  const hides = [text, old ? old.text : "", ...services.flatMap((s) => [s.name, s.command, s.cwd, s.env, s.restart])].some(hasHiddenChars);
+  const notText = Boolean(card.escaped || fresh.not_text || (old && old.not_text));
   const lines = text.split("\n").length;
   const attrs = `data-pod-id="${escAttr(podId)}" data-ask-id="${escAttr(card.id)}" data-sha256="${escAttr(fresh.sha256 || "")}" ${busy ? "disabled" : ""}`;
   return `<div class="bash-approval-card boot-approval-card active" data-boot-approval-card="${escAttr(card.id)}">
@@ -155,21 +161,39 @@ export function renderBootApprovalCardHTML(card, opts = {}) {
       <span>SHA-256</span>
     </div>
     ${hides ? `<div class="bash-approval-hidden-warn small" role="note">⚠ Contains hidden characters. They are shown as codes like \\u202E.</div>` : ""}
-    ${fresh.not_text || (old && old.not_text) ? `<div class="bash-approval-hidden-warn small" role="note">⚠ Contains bytes that are not text. They are shown as codes like \\xff.</div>` : ""}
-    ${services.length ? `<div class="small">When the Pod starts, this file starts:</div><ul class="boot-services small">${services.map((s) => serviceHTML(s, esc)).join("")}</ul>` : ""}
+    ${notText ? `<div class="bash-approval-hidden-warn small" role="note">⚠ Contains bytes that are not text. They are shown as codes like \\xff, and a backslash as \\\\.</div>` : ""}
+    ${services.length ? `<div class="small">Services in this file:</div><ul class="boot-services small">${services.map((s) => serviceHTML(s, esc)).join("")}</ul>` : ""}
     ${diff ? `<div class="small muted">Changes since the file you approved:</div>${diff.html}` : ""}
-    <details class="boot-whole-file" ${diff && !diff.capped ? "" : "open"}>
+    <details class="boot-whole-file" ${diff && !diff.capped && !notText ? "" : "open"}>
       <summary class="small">Whole file: ${lines === 1 ? "1 line" : `${lines} lines`}, ${text.length} characters</summary>
       ${fileBlockHTML(text, esc)}
     </details>
-    <div class="bash-approval-hint muted small">Approving covers this file only, not other files or programs it runs: a bot can still change those.</div>
+    <div class="bash-approval-hint muted small">Approving covers this file only, not other files or programs it runs. A program named without a folder is looked up in folders a bot can write to first.</div>
+    <div class="bash-approval-hint muted small">${denied ? "Denied: the file is not run, and you are asked again only when it changes." : "Deny: the file is not run, and you are asked again only when it changes. You can still approve it here later."}</div>
     <div class="bash-approval-actions">
       <div class="bash-approval-primary-row">
-        <button type="button" class="btn primary small" data-action="boot-approval-approve" ${attrs}>${busy ? "Working…" : denied ? "Approve after all" : "Approve and run"}</button>
+        <button type="button" class="btn primary small" data-action="boot-approval-approve" ${attrs}>${busy ? "Working…" : approveText}</button>
         ${denied ? "" : `<button type="button" class="btn danger small" data-action="boot-approval-deny" ${attrs}>Deny</button>`}
       </div>
       ${draft.error ? `<div class="bash-approval-error small" role="alert">${esc(draft.error)}</div>` : ""}
     </div>
+  </div>`;
+}
+
+// problemHTML is a file that cannot be approved: there is nothing to decide, so
+// it says what to do.
+function problemHTML(p, esc) {
+  return `<div class="bash-approval-card boot-approval-card active" data-boot-problem="${esc(p.kind)}">
+    <div class="bash-approval-head">
+      <div class="bash-approval-title">
+        <span class="bash-approval-icon" aria-hidden="true">🛡</span>
+        <strong>Startup File Cannot Be Approved</strong>
+        <code class="mono">${esc(p.path)}</code>
+      </div>
+      <div class="bash-approval-head-right"><span class="pill danger">Not run</span></div>
+    </div>
+    <div class="small">This file cannot be approved: ${esc(p.detail)}. As it is, it never runs in approval mode "all".</div>
+    <div class="bash-approval-hint muted small">Make it a regular file of at most 64 KiB (a short script can call a longer one) or delete it, then restart the Pod. Or choose another approval mode.</div>
   </div>`;
 }
 
@@ -180,7 +204,8 @@ export function renderBootApprovalsHTML(data, opts = {}) {
   const drafts = opts.drafts || new Map();
   const approvals = (data && data.approvals) || [];
   const pinned = (data && data.pinned) || [];
-  const cards = approvals.map((c) => renderBootApprovalCardHTML(c, { ...opts, draft: drafts.get(c.id) })).join("");
+  const problems = ((data && data.problems) || []).map((p) => problemHTML(p, esc)).join("");
+  const cards = problems + approvals.map((c) => renderBootApprovalCardHTML(c, { ...opts, draft: drafts.get(c.id) })).join("");
   const pins = pinned
     .map((p) => {
       const when = p.pinned_at ? new Date(p.pinned_at).toLocaleString() : "";
@@ -210,7 +235,7 @@ export function bootHeldNoticeHTML(vm, opts = {}) {
   return held
     .map((h) => {
       const text = HELD_TEXT[h.state] || "was not run";
-      const effect = h.state === "failed" ? "" : h.kind === "services" ? " No service was started with the Pod." : " It was not run.";
+      const effect = h.state === "failed" ? "" : h.kind === "services" ? " No service is started from it." : " It was not run.";
       return `<div class="vault-warn-inline" data-boot-held="${esc(h.kind)}" style="margin-bottom:8px"><span>⚠ <code>${esc(h.path)}</code> ${esc(text)}${h.detail ? `: ${esc(h.detail)}` : ""}.${effect}</span></div>`;
     })
     .join("");
@@ -222,10 +247,10 @@ export function bootApprovalPillHTML(pod, opts = {}) {
   const escAttr = opts.escAttr || defaultEscAttr;
   const n = Number(pod && pod.pending_boot_approval_count) || 0;
   if (n < 1) return "";
-  const files = n === 1 ? "1 startup file waits" : `${n} startup files wait`;
+  const files = n === 1 ? "1 startup file" : `${n} startup files`;
   if (opts.locked || !opts.isOwner) {
-    const title = `${files} for approval${opts.locked ? ". Unlock the Pod to review" : " by the Pod owner"}`;
+    const title = `${files} not run: ${opts.locked ? "unlock the Pod to review" : "needs the Pod owner"}`;
     return `<span class="pill warn pod-boot-approval-pill" title="${escAttr(title)}">🛡 startup</span>`;
   }
-  return `<button type="button" class="pill warn pod-boot-approval-pill" data-action="open-boot-approvals" data-pod-id="${escAttr(pod.id)}" title="${escAttr(`${files} for your approval`)}" aria-label="${escAttr(`${files} for your approval`)}">🛡 startup</button>`;
+  return `<button type="button" class="pill warn pod-boot-approval-pill" data-action="open-boot-approvals" data-pod-id="${escAttr(pod.id)}" title="${escAttr(`${files} not run before you review`)}" aria-label="${escAttr(`${files} not run before you review`)}">🛡 startup</button>`;
 }

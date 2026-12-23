@@ -20089,7 +20089,14 @@ async function runPodServicesAction(podId, name, op) {
     const res = await api(url, { method: "POST", body: {} });
     setPodServicesSnapshot(podId, res);
   } catch (err) {
-    toast(err && err.status === 423 ? "Unlock this Pod first" : `${name ? `${op} ${name}` : "Reload"} failed: ${(err && err.message) || err}`, "error");
+    if (err && err.code === "startup_not_approved" && isPodOwner(pod)) {
+      // Approval mode "all": the owner is shown the file, and what they approve
+      // there is what starts.
+      toast("The services file needs your approval first", "warn");
+      void openBootApprovals(podId);
+    } else {
+      toast(err && err.status === 423 ? "Unlock this Pod first" : `${name ? `${op} ${name}` : "Reload"} failed: ${(err && err.message) || err}`, "error");
+    }
     void fetchPodServices(podId);
   } finally {
     podServicesActionsBusy.delete(key);
@@ -21481,7 +21488,7 @@ function markBootApprovalsStale(podId, before, count) {
   if (!note || !view || !view.data || view.podId !== podId || view.deciding) return;
   // The same count again is a card that was replaced; a count that fits the cards
   // shown is the echo of this dialog's own decision.
-  const shown = (view.data.approvals || []).filter((a) => a.status === "pending").length;
+  const shown = (view.data.approvals || []).filter((a) => a.status === "pending").length + (view.data.problems || []).length;
   if (count !== before && count === shown) return;
   note.innerHTML = `<div class="vault-warn-inline"><span>The startup files changed. <button type="button" class="btn small" data-action="boot-approvals-reload">Show the current ones</button></span></div>`;
   note.hidden = false;
@@ -21529,7 +21536,7 @@ function handlePodUpdated(ev) {
       const before = Number(cur.pending_boot_approval_count) || 0;
       cur.pending_boot_approval_count = Math.max(0, Number(updated.pending_boot_approval_count) || 0);
       if (cur.pending_boot_approval_count > before && isPodOwner(cur)) {
-        toast(`${cur.display_name || cur.slug}: a changed startup file was not run and waits for your approval`, "warn");
+        toast(`${cur.display_name || cur.slug}: a startup file was held and needs you`, "warn");
       }
       markBootApprovalsStale(cur.id, before, cur.pending_boot_approval_count);
     }
@@ -21748,7 +21755,7 @@ function renderBinariesMiseStrip(res) {
   const tools = res.mise_tools || [];
   if (tools.length === 0) {
     if ((podBinariesUI.origin === "all" || podBinariesUI.origin === "mise") && !podBinariesUI.query) {
-      return `<div class="muted small" style="margin-bottom:10px">No mise tools installed yet — install persistent tools with "mise use -g &lt;tool&gt;@latest" (e.g. docker-cli).</div>`;
+      return `<div class="muted small" style="margin-bottom:10px">No mise tools installed yet — install persistent tools with "mise use -g &lt;tool&gt;@latest" (e.g. docker-cli). With approval mode "all" they are not listed here, because mise reads files a bot can change.</div>`;
     }
     return "";
   }
