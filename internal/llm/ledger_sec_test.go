@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -577,5 +581,119 @@ func TestLedgerSec_HTTP2CancelBeforeAndAfterBodyWritten(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for HTTP/2 afterDispatch")
+	}
+}
+
+// writeHoldConn delivers a request body to the peer but, once armed, does not
+// return from that Write until release is closed.
+type writeHoldConn struct {
+	net.Conn
+	armed   *atomic.Bool
+	release <-chan struct{}
+}
+
+func (c *writeHoldConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	// Control frames (SETTINGS ack, WINDOW_UPDATE) stay well under 100 bytes
+	// and must not be held, as they share the connection's write lock.
+	if c.armed.Load() && len(p) > 100 {
+		<-c.release
+	}
+	return n, err
+}
+
+// A cancel can make an HTTP/2 call return after the upstream has the complete
+// request but before the transport's write goroutine has reported it. That call
+// still counts as having reached the endpoint.
+func TestLedgerSec_HTTP2CancelBeforeWriteIsReported(t *testing.T) {
+	bodyRead := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2 request, got %s", r.Proto)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(bodyRead)
+		<-r.Context().Done()
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	var armed atomic.Bool
+	release := make(chan struct{})
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	tr.ForceAttemptHTTP2 = true
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &writeHoldConn{Conn: conn, armed: &armed, release: release}, nil
+	}
+	defer tr.CloseIdleConnections()
+	// The held write only finishes after the transport has given up the call.
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer close(release)
+		return tr.RoundTrip(r)
+	})
+	client := newClientWithOptions(srv.URL, "", nil, "m-h2", 1, 1024, &http.Client{Transport: rt})
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		WroteHeaders: func() { armed.Store(true) },
+	}))
+	defer cancel()
+	go func() {
+		select {
+		case <-bodyRead:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for the server to read the body")
+		}
+		cancel()
+	}()
+	resp, err := client.runStreamOnce(ctx, model.ChatRequest{
+		Messages: []model.ChatMessage{{Role: "user", Content: strings.Repeat("prompt ", 50)}},
+	}, func(model.StreamDelta) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !resp.ReachedEndpoint {
+		t.Fatal("upstream read the whole request, but ReachedEndpoint=false")
+	}
+}
+
+// A call cancelled while its body is still held back by flow control did not
+// deliver a request, and must not be recorded.
+func TestLedgerSec_HTTP2CancelDuringBodyWrite(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started) // never reads the body
+		<-r.Context().Done()
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	client := newClientWithOptions(srv.URL, "", nil, "m-h2", 1, 1024, srv.Client())
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for the request to start")
+		}
+		cancel()
+	}()
+	resp, err := client.runStreamOnce(ctx, model.ChatRequest{
+		Messages: []model.ChatMessage{{Role: "user", Content: strings.Repeat("x", 8<<20)}},
+	}, func(model.StreamDelta) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if resp.ReachedEndpoint {
+		t.Fatal("cancelled mid-body, but ReachedEndpoint=true")
 	}
 }
