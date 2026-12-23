@@ -284,3 +284,21 @@ func TestTimerCardSaysToQuote(t *testing.T) {
 		t.Errorf("%s: %s", d.Action, d.Reason)
 	}
 }
+
+// TestWildcardsWithABrace: a brace in a bracket class does not keep the word from
+// being a wildcard, which can find a file with the name of an option.
+func TestWildcardsWithABrace(t *testing.T) {
+	for _, cmd := range []string{
+		"fd a.txt [-{]-exec touch M5", "fd a.txt -[-}]exec touch M6", "openssl rand -[o{]ut O7 4", "rg [-{]-pre=p a", "less [-{]o a", "docker ps [-{]-runtime=x",
+		"kubectl get po [-{]-profile=cpu", "cargo build [-}]-config=a", "fd ?x{} touch", "fd ['-'{]-exec touch m", "fd ''[-{]x touch m", "fd -{}* touch m", "rg a [!{a]-pre", "fd ?{a,b}", "fd {-x,a}*", "fd {[-],a}x",
+	} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+			t.Errorf("%q runs", cmd)
+		}
+	}
+	for _, cmd := range []string{"docker inspect --format={{.Id}} c", "docker ps --format {{.Names}}", "kubectl get po -o={.items}", "rg a {a}*", "rg a src/[{a]b", "rg a './[-{]x'"} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAllow {
+			t.Errorf("%q asks: %s", cmd, d.Reason)
+		}
+	}
+}
