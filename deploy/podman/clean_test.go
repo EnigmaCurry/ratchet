@@ -33,8 +33,10 @@ type cleanRun struct {
 	dir       string            // working directory (default this dir)
 	stdin     string            // fed to the script
 	labels    map[string]string // container -> extra labels, KEY=VALUE lines
+	mounts    map[string]string // container -> host directory at its /data (default: ratchet -> dataDir)
 	stubData  string            // STUB_DATA: the compose stack's /data volume
 	noDataEnv bool              // do not set RATCHET_DATA_DIR
+	rmHook    string            // shell code run at the start of the first `rm -rf`, before it deletes
 }
 
 // runClean runs clean.sh against a stub podman (testdata/podman-stub) holding
@@ -69,6 +71,18 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 			t.Fatal(err)
 		}
 	}
+	if err := os.MkdirAll(filepath.Join(state, "mounts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mounts := map[string]string{"ratchet": dataDir}
+	for c, dir := range o.mounts {
+		mounts[c] = dir
+	}
+	for c, dir := range mounts {
+		if err := os.WriteFile(filepath.Join(state, "mounts", c), []byte(dir), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, r := range resources {
 		dir := filepath.Join(state, r.kind)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -80,7 +94,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	}
 	bin := t.TempDir()
 	stub, _ := filepath.Abs("testdata/podman-stub")
-	for _, name := range []string{"podman", "docker"} {
+	for _, name := range []string{"podman", "docker", "systemctl"} {
 		if err := os.Symlink(stub, filepath.Join(bin, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -89,6 +103,13 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 		p, err := exec.LookPath(tool)
 		if err != nil {
 			t.Skipf("needs %s", tool)
+		}
+		if tool == "rm" && o.rmHook != "" {
+			wrapper := "#!/bin/sh\nif [ \"$1\" = -rf ] && [ ! -e '" + state + "/rmhook' ]; then\n: > '" + state + "/rmhook'\n(PATH='" + os.Getenv("PATH") + "'; " + o.rmHook + ")\nfi\nPATH='" + os.Getenv("PATH") + "' exec '" + p + "' \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, tool), []byte(wrapper), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
 		}
 		if err := os.Symlink(p, filepath.Join(bin, tool)); err != nil {
 			t.Fatal(err)
@@ -128,7 +149,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	return removed, kept, string(b), runErr
 }
 
-var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "cat", "basename", "dirname", "grep", "sed"}
+var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "rmdir", "find", "stat", "cat", "basename", "dirname", "grep", "sed"}
 
 // instance sets up a data dir with an instance id and, when sqlite3 is
 // available, a database holding the given Pods (id, owner, slug).

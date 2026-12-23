@@ -10,7 +10,11 @@ import (
 
 // deployTools are what scripts/deploy.sh's reset and destroy need beyond the
 // stubbed podman/docker.
-var deployTools = append(append([]string{}, baseTools...), "sqlite3", "find", "mktemp", "tar", "sh", "ls")
+var deployTools = append(append([]string{}, baseTools...), "sqlite3", "mktemp", "tar", "sh", "ls")
+
+// composeDirHere, in a label, stands for the deploy/ directory of deployRun's
+// own scratch checkout.
+const composeDirHere = "@HERE@/deploy"
 
 // deployRun runs scripts/deploy.sh ACTION with an env file holding envFile,
 // answering "y" to its confirmation, from a scratch working directory that
@@ -28,9 +32,18 @@ func deployRun(t *testing.T, o cleanRun, envFile, action string) (removed, kept 
 	if err := os.WriteFile(env, []byte(envFile), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if o.labels != nil {
+		labels := map[string]string{}
+		for c, l := range o.labels {
+			labels[c] = strings.ReplaceAll(l, "@HERE@", cwd)
+		}
+		o.labels = labels
+	}
 	o.script = "../../scripts/deploy.sh"
 	o.dir = cwd
-	o.stdin = "y\n"
+	if o.stdin == "" {
+		o.stdin = "y\n"
+	}
 	o.noDataEnv = true
 	o.tools = deployTools
 	o.env = append(o.env, "ENV_FILE="+env)
@@ -361,7 +374,7 @@ func TestDeployComposeRefusesUnreadableVolume(t *testing.T) {
 	forced := base
 	forced.args = []string{"--force"}
 	removed, kept, out, err := deployRun(t, forced, "RATCHET_PROJECT_NAME=ratchet\n", "destroy")
-	if err != nil || !strings.Contains(out, "--force: going ahead without removing any Pod resources") {
+	if err != nil || !strings.Contains(out, "without it no Pod containers, networks, workspaces or images would be removed") || !strings.Contains(out, "--force: going ahead") {
 		t.Fatalf("--force: %v\n%s", err, out)
 	}
 	if len(removed) != 0 || !set(kept)["container ratchet-pod-a-1"] {
@@ -399,7 +412,7 @@ func TestDeployComposeDataVolumeLookup(t *testing.T) {
 	}
 	two.args = []string{"--force"}
 	removed, _, out, err = deployRun(t, two, "RATCHET_PROJECT_NAME=ratchet\n", "destroy")
-	if err != nil || !strings.Contains(out, "--force: going ahead without removing any Pod resources") || len(removed) != 0 {
+	if err != nil || !strings.Contains(out, "without it no Pod containers, networks, workspaces or images would be removed") || !strings.Contains(out, "--force: going ahead") || len(removed) != 0 {
 		t.Errorf("two labelled volumes with --force: %v, removed %v\n%s", err, removed, out)
 	}
 

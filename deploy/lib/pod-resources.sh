@@ -17,6 +17,9 @@
 # The caller sets ENGINE to the engine command (ENGINE=(podman), or
 # ENGINE=(docker --context NAME)); the templates used work on both.
 
+# An exported CDPATH could send a relative cd elsewhere, and makes it print.
+unset CDPATH
+
 POD_INSTANCE_LABEL="ratchet.instance"
 ENGINE=("${ENGINE[@]:-podman}")
 
@@ -85,27 +88,63 @@ pr_quadlet_data_dirs() {
 # the other (compared on a path-component boundary).
 pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
 
-# pr_real DIR — DIR's physical path, or "" when it is not a directory.
-pr_real() { if [[ -d "$1" ]]; then (cd "$1" && pwd -P); fi; }
+# pr_real DIR — DIR's physical path, or "" when it is not a directory. (pwd
+# keeps the second slash of a path that starts with exactly two.)
+pr_real() {
+    local p
+    [[ -d "$1" ]] || return 0
+    p="$1"
+    [[ "$p" == /* ]] || p="./$p"
+    p="$(cd -P -- "$p" && pwd -P)" || return 1
+    while [[ "$p" == //* ]]; do p="${p#/}"; done
+    printf '%s' "$p"
+}
 
-# pr_unsafe_wipe DIR — print why DIR must not be wiped (/, $HOME or one of its
-# parents, or a non-empty dir with neither an instance-id nor a ratchet.db),
-# or nothing when it looks like a Ratchet data dir (or does not exist).
+# pr_same_dir A B — true when A and B are one directory, however spelled; the
+# plain paths are compared when one does not exist.
+pr_same_dir() {
+    local a b
+    a="$(pr_real "$1")"
+    b="$(pr_real "$2")"
+    [[ "${a:-${1%/}}" == "${b:-${2%/}}" ]]
+}
+
+# pr_resolve_data — for a script that may wipe $DATA_DIR: settle once, before
+# any check, which directory that is, so that the one checked, shown and
+# deleted are the same even if a symlink on the way to it changes meanwhile.
+# DATA_DIR becomes the physical path. DATA_GIVEN keeps the path as spelled
+# (never a trailing slash), DATA_REAL is DATA_DIR or "" when there is no such
+# directory, DATA_INODE tells that directory from another put in its place, and
+# DATA_LABEL is both paths, for messages.
+pr_resolve_data() {
+    DATA_GIVEN="$DATA_DIR"
+    while [[ "$DATA_GIVEN" == ?*/ ]]; do DATA_GIVEN="${DATA_GIVEN%/}"; done
+    DATA_REAL="$(pr_real "$DATA_GIVEN")"
+    DATA_DIR="${DATA_REAL:-$DATA_GIVEN}"
+    DATA_INODE=""
+    if [[ -n "$DATA_REAL" ]]; then DATA_INODE="$(stat -c %d:%i -- "$DATA_REAL/.")"; fi
+    DATA_LABEL="$DATA_GIVEN"
+    if [[ "$DATA_DIR" != "$DATA_GIVEN" ]]; then DATA_LABEL+=" ($DATA_DIR)"; fi
+}
+
+# pr_unsafe_wipe REAL — print why REAL, a physical path, must not be wiped (/,
+# $HOME or one of its parents, or a non-empty dir with neither an instance-id
+# nor a ratchet.db), or nothing when it looks like a Ratchet data dir (or is
+# ""). It does not resolve REAL again: see pr_resolve_data.
 pr_unsafe_wipe() {
-    local real home_real entries
-    real="$(pr_real "$1")"
-    [[ -n "$real" ]] || return 0
+    local home_real entries
+    [[ -n "$1" ]] || return 0
     home_real="$(pr_real "$HOME")"
     home_real="${home_real:-$HOME}"
-    if [[ "$real" == "/" || "${home_real%/}/" == "${real%/}/"* ]]; then
-        printf '%s is / or your home directory or one of its parents' "$1"
+    if [[ "$1" == "/" || "${home_real%/}/" == "${1%/}/"* ]]; then
+        printf 'it is / or your home directory or one of its parents'
         return 0
     fi
     shopt -s nullglob dotglob
     entries=("$1"/*)
     shopt -u nullglob dotglob
     if [[ ! -e "$1/instance-id" && ! -e "$1/ratchet.db" && ${#entries[@]} -gt 0 ]]; then
-        printf '%s has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir' "$1"
+        printf 'it has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir'
     fi
 }
 
@@ -182,15 +221,48 @@ pr_protect_db() {
 # pr_exists KIND NAME — KIND is container, network, volume or image.
 pr_exists() { "${ENGINE[@]}" "$1" inspect "$2" >/dev/null 2>&1; }
 
+# pr_inspect KIND NAME TEMPLATE — what TEMPLATE gives for a resource; fails
+# when the engine does not say. The value is asked for between markers, so an
+# empty or cut-off answer from an inspect that "succeeded" does not pass for
+# an empty value.
+pr_inspect() {
+    local v
+    v="$("${ENGINE[@]}" "$1" inspect --format "value<$3>" "$2" 2>/dev/null)" || return 1
+    [[ "$v" == "value<"*">" ]] || return 1
+    v="${v#"value<"}"
+    printf '%s' "${v%">"}"
+}
+
 # pr_label_of KIND NAME [KEY] — the value of label KEY (default the instance
 # label) on a resource, or "" if it has none; fails when it cannot be read.
 pr_label_of() {
     local key="${3:-$POD_INSTANCE_LABEL}" field=".Labels" v
-    [[ "$1" == container ]] && field=".Config.Labels"
-    v="$("${ENGINE[@]}" "$1" inspect --format "{{index $field \"$key\"}}" "$2" 2>/dev/null)" || return 1
+    [[ "$1" == container || "$1" == image ]] && field=".Config.Labels"
+    v="$(pr_inspect "$1" "$2" "{{index $field \"$key\"}}")" || return 1
     [[ "$v" == "<no value>" ]] && v=""
     printf '%s' "$v"
 }
+
+# pr_data_mount NAME — the host directory a container has mounted at /data ("" if
+# none); fails when it cannot be read.
+pr_data_mount() {
+    pr_inspect container "$1" '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
+}
+
+# pr_absent NAME — true when there is certainly no container NAME: the engine
+# says so, or lists its containers without it. pr_exists fails for one that
+# cannot be inspected too.
+pr_absent() {
+    local err names
+    err="$("${ENGINE[@]}" container inspect "$1" 2>&1 >/dev/null)" && return 1
+    [[ "${err,,}" != *"no such container"* ]] || return 0
+    names="$("${ENGINE[@]}" ps -a --filter "name=^$1\$" --format '{{.Names}}' 2>/dev/null)" || return 1
+    [[ $'\n'"$names"$'\n' != *$'\n'"$1"$'\n'* ]]
+}
+
+# pr_unit_of NAME — the Quadlet unit managing a container, or "" when it has
+# none or there is no such container; fails when that cannot be told.
+pr_unit_of() { pr_label_of container "$1" PODMAN_SYSTEMD_UNIT || pr_absent "$1"; }
 
 # pr_unreadable KIND NAME — keep a resource whose labels cannot be read, and
 # report it as left: it must not pass for an unlabelled one, as it could be
@@ -206,6 +278,14 @@ pr_protected() {
     [[ -z "$2" ]] || return 1
     [[ -n "${PR_PROTECTED[$1]:-}" ]] || return 1
     echo "  keeping unlabelled $1: ${PR_PROTECTED[$1]}'s database derives the same name"
+}
+
+# pr_listed NAME LIST... — true when NAME is in LIST.
+pr_listed() {
+    local want="$1" n
+    shift
+    for n in "$@"; do [[ "$n" != "$want" ]] || return 0; done
+    return 1
 }
 
 # pr_select ID DB — add the instance's resources to PR_CTRS, PR_NETS, PR_VOLS
@@ -254,11 +334,12 @@ pr_select() {
     if [[ "$odd" != "0" ]]; then
         echo "  skipping $odd Pod(s) in $db whose id, owner or slug has characters outside A-Z a-z 0-9 . _ -"
     fi
-    # Take a resource labelled ours, or unlabelled and not a protected name;
+    # Take a resource not yet found by its label that is labelled ours, or unlabelled and not a protected name;
     # never one labelled for another instance.
     while read -r owned key; do
         [[ -n "$key" ]] || continue
         for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
+            pr_listed "$name" "${PR_CTRS[@]}" && continue
             pr_exists container "$name" || continue
             if ! label="$(pr_label_of container "$name")"; then
                 pr_unreadable container "$name"
@@ -267,7 +348,7 @@ pr_select() {
             fi
         done
         name="ratchet-net-$key"
-        if pr_exists network "$name"; then
+        if ! pr_listed "$name" "${PR_NETS[@]}" && pr_exists network "$name"; then
             if ! label="$(pr_label_of network "$name")"; then
                 pr_unreadable network "$name"
             elif [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
@@ -275,7 +356,7 @@ pr_select() {
             fi
         fi
         name="ratchet-ws-$key"
-        if pr_exists volume "$name"; then
+        if ! pr_listed "$name" "${PR_VOLS[@]}" && pr_exists volume "$name"; then
             if ! label="$(pr_label_of volume "$name")"; then
                 pr_unreadable volume "$name"
             elif [[ -n "$id" && "$label" == "$id" ]]; then
@@ -365,9 +446,9 @@ pr_select_images() {
     while IFS= read -r ref; do
         repo="${ref%:*}"
         [[ "${repo##*/}" == ratchet-pod-img-?* && "$ref" != *"<none>" ]] || continue
-        if ! label="$("${ENGINE[@]}" image inspect --format "{{index .Config.Labels \"${POD_INSTANCE_LABEL}\"}}" "$ref" 2>/dev/null)"; then
+        if ! label="$(pr_label_of image "$ref")"; then
             pr_unreadable image "$ref"
-        elif [[ -z "$label" || "$label" == "<no value>" ]]; then
+        elif [[ -z "$label" ]]; then
             unlabelled+=("$ref")
         elif [[ -n "$id" && "$label" == "$id" ]]; then
             PR_IMGS+=("$ref")
@@ -397,9 +478,59 @@ pr_rm() {
     return 0
 }
 
-# pr_wipe DIR — delete a data directory; what stays goes to PR_LEFT, so a
-# failure cannot end the script before the summary.
-pr_wipe() { rm -rf "$1" || PR_LEFT+=("data $1"); }
+# pr_empty_data [FIND_TEST...] — delete what is in the directory
+# pr_resolve_data found (what FIND_TEST picks of it). It enters the directory,
+# makes sure that it is the one that was checked, and deletes relative to it: a
+# path swapped for a link or another directory, before or during the deletion,
+# leads nowhere else. What stays goes to PR_LEFT, and it fails.
+pr_empty_data() {
+    local rc=0
+    (
+        cd -P -- "$DATA_REAL" || exit 3
+        [[ "$(pwd -P)" == "$DATA_REAL" && "$(stat -c %d:%i .)" == "$DATA_INODE" ]] || exit 3
+        find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf {} + || exit 1
+    ) || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) PR_LEFT+=("moved $DATA_REAL") ;;
+        *) PR_LEFT+=("data $DATA_REAL") ;;
+    esac
+    return 1
+}
+
+# pr_wipe_data — delete the data directory pr_resolve_data found and, when it
+# was given as a symlink, the link, unless that leads elsewhere by now. What
+# stays goes to PR_LEFT, so a failure cannot end the script before the
+# summary. A directory that was not there then has not been checked: only an
+# empty one goes (install.sh makes it).
+pr_wipe_data() {
+    local link=""
+    if [[ -z "$DATA_REAL" ]]; then
+        if [[ -L "$DATA_GIVEN" && ! -d "$DATA_GIVEN" ]]; then
+            rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+        elif [[ -e "$DATA_GIVEN" ]] && ! rmdir -- "$DATA_GIVEN"; then
+            PR_LEFT+=("moved $DATA_GIVEN")
+        fi
+        return 0
+    fi
+    if [[ -L "$DATA_GIVEN" ]]; then
+        if [[ "$(pr_real "$DATA_GIVEN")" == "$DATA_REAL" ]]; then
+            link="true"
+        else
+            echo "  keeping the link $DATA_GIVEN: it no longer leads to $DATA_REAL"
+        fi
+    fi
+    pr_empty_data || return 0
+    # Only ever an empty directory, whatever is at that path now.
+    if ! rmdir -- "$DATA_REAL"; then
+        PR_LEFT+=("data $DATA_REAL")
+        return 0
+    fi
+    # With the data gone the link leads nowhere, unless it was changed.
+    if [[ "$link" == "true" && -L "$DATA_GIVEN" && ! -e "$DATA_GIVEN" ]]; then
+        rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+    fi
+}
 
 # pr_report_left — print the instance id and each thing in PR_LEFT, with the
 # command to remove it by hand; fails when there is one.
@@ -413,6 +544,7 @@ pr_report_left() {
                 l="${l#* }"
                 echo "  left $l: could not tell whose it is; if it is this instance's: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
             "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
+            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it and delete it by hand" ;;
             "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
             *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
         esac

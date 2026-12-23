@@ -530,7 +530,14 @@ containers only when Quadlet manages them (else it also keeps the
 `ratchet-net` and `ratchet-control` networks and the Phonon model cache, which
 the other stack shares). Both also refuse when the installed Quadlet units use
 another data directory than the one being destroyed or reset, or when it
-cannot be told which one a Quadlet-managed stack uses.
+cannot be told which one a Quadlet-managed stack uses. The model caches have
+fixed names, so `just destroy` keeps them while the default data directory
+(`~/.local/share/ratchet-podman/data`) holds another instance, even an
+uninstalled one. If the data directory is a symlink, the directory it leads to
+is what gets checked and wiped, and the confirmation names it. That is settled
+once, at the start: if the link or the directory is changed while the command
+runs, or a link that led nowhere is made to lead somewhere, what is there then
+is left alone and named at the end.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor
@@ -541,6 +548,24 @@ instance id cannot be read (no data directory or `ratchet-data` volume, or no
 find and remove the resources by hand. `RATCHET_INSTANCE_ID` is never used to
 select, since stacks can share one `.env`: if you set it, remove what carries
 that label by hand.
+
+With Compose, a stack is known only by its project name: give every instance on
+a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
+destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
+and `reset` refuse when that stack was deployed from another directory or serves
+another host than `.env` says; if it is this instance after all (say you moved
+the checkout or changed the host), pass `--force`. They refuse as
+well when the engine fails to list or inspect that stack's containers. If there
+is nothing to tell by, for example after `just uninstall`, they only warn, or
+name it among the reasons when they refuse for another one.
+
+On Compose, `--force` waives these reasons to refuse: a stack that is or could
+be another instance's, an unreadable or ambiguous `ratchet-data` volume,
+resources that cannot be listed. A refusal names all of them that apply, whose
+stack it is at the top: read them all before passing `--force`, which goes on to
+the confirmation with the same list as warnings. It does not get past
+`RATCHET_INSTANCE_PROTECTION` or a malformed instance id. On Podman it waives
+only resources that cannot be listed.
 
 Both print the instance id. If the container engine cannot list some of the
 instance's resources, they stop before removing anything, since the id those

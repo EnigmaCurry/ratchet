@@ -416,7 +416,7 @@ func TestListingFailureKeepsID(t *testing.T) {
 				t.Run(kind+" "+runtime+" "+action, func(t *testing.T) {
 					o, envFile := destroyRun(t, runtime, "inst-a", fail)
 					removed, _, out, err := deployRun(t, o, envFile, action)
-					if err == nil || len(removed) != 0 || !strings.Contains(out, "cannot list this instance's "+kind+"s; refusing to "+action) || !strings.Contains(out, byHand) {
+					if err == nil || len(removed) != 0 || !strings.Contains(out, "cannot list this instance's "+kind+"s") || !strings.Contains(strings.ToLower(out), "refusing to "+action) || !strings.Contains(out, byHand) {
 						t.Errorf("not refused: %v, removed %v\n%s", err, removed, out)
 					}
 					if _, err := os.Stat(idFile(o)); err != nil {
@@ -428,7 +428,7 @@ func TestListingFailureKeepsID(t *testing.T) {
 				o, envFile := destroyRun(t, runtime, "inst-a", fail)
 				o.args = []string{"--force"}
 				removed, _, out, err := deployRun(t, o, envFile, "destroy")
-				if err != nil || len(removed) == 0 || !strings.Contains(out, "--force: going ahead and leaving them") || !strings.Contains(out, byHand) {
+				if err != nil || len(removed) == 0 || !strings.Contains(out, "cannot list this instance's "+kind+"s") || !strings.Contains(out, "--force: going ahead") || !strings.Contains(out, byHand) {
 					t.Errorf("--force: %v, removed %v\n%s", err, removed, out)
 				}
 			})

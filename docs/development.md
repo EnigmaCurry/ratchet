@@ -62,6 +62,15 @@ network and the `ratchet-phonon-cache` volume: `just podman-dev-clean` never
 removes a container Quadlet manages and keeps that network and volume while
 a production stack is installed, and `just podman-dev` refuses to start while
 the production containers run.
+The dev stacks of all checkouts share those names too. `just podman-dev-clean`
+keeps the containers, network and model cache of a dev stack whose control
+plane uses another data directory, and removes `ratchet-socket-proxy` and
+`ratchet-control` only along with this checkout's own `ratchet` container. If
+it cannot read whose the `ratchet` container is, it refuses the full wipe, as
+that container could be running on the data (`--keep-data` still works);
+`just podman-dev` replaces its containers
+with this checkout's, saying so (or that it could not tell whose they are), and
+leaves its data alone.
 
 For a **production** rootless-Podman deployment (control plane on `:443` with
 real TLS + FIDO2, managed by systemd Quadlet units), see

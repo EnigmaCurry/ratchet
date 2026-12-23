@@ -7,14 +7,21 @@
 # images are listed under docker.io/library/, where its Docker API puts the
 # short names Ratchet builds ($STUB_PREFIX overrides that); every
 # removal is appended to $STUB_STATE/removed as "<kind> <name>"; labels/<name>
-# holds a resource's other labels as KEY=VALUE lines. As docker (same stub),
+# holds a resource's other labels as KEY=VALUE lines, mounts/<name> the host
+# directory a container has at /data. As docker (same stub),
 # `compose ... run ... --entrypoint cat|sh ratchet ...` and
 # `run ... -v VOLUME:/data:ro --entrypoint sh IMAGE -c SCRIPT` read or run
 # against $STUB_DATA in place of the stack's /data volume (`run` fails when
 # $STUB_RUN_FAIL is set; volume ls fails when $STUB_VOLUME_LS_FAIL is), and
 # other compose commands are logged to
 # $STUB_STATE/compose.
+# $STUB_INSPECT_DOWN is a "KIND NAME" that exists but of which every inspect
+# fails with an engine error.
 # $STUB_INSPECT_FAIL is a "KIND NAME" whose labels cannot be read;
+# $STUB_INSPECT_RAW is "KIND NAME=TEXT", TEXT being all its label
+# inspect prints; $STUB_MOUNT_FAIL fails reading a container's mounts.
+# $STUB_RM_HOOK is shell code run at each `rm -f` of containers and, as
+# systemctl (same stub), at each call, to change something behind the script's back.
 # $STUB_USERS_FAIL fails ps --filter volume=.
 # $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
@@ -33,6 +40,7 @@ matches() { # kind name filter
     local kind="$1" n="$2" f="$3"
     case "$f" in
         volume=*) [[ "$kind" == container && -e "$S/uses/$n" ]] && grep -qxF "${f#volume=}" "$S/uses/$n" ;;
+        name=^*\$) [[ "name=^$n\$" == "$f" ]] ;;
         label=ratchet.instance=*) [[ "$(cat "$S/$kind/$n")" == "${f#label=ratchet.instance=}" ]] ;;
         label=*=*) [[ -e "$S/labels/$n" ]] && grep -qxF "${f#label=}" "$S/labels/$n" ;;
         *) echo "podman-stub: unexpected filter: $f" >&2; exit 99 ;;
@@ -69,21 +77,26 @@ run() { # docker run ... -v VOLUME:/data:ro --entrypoint sh IMAGE -c SCRIPT
 last() { local a; for a in "$@"; do :; done; printf '%s' "$a"; }
 inspect() { # kind args...: exit 1 if absent; print the label the --format asks for
     local kind="$1"; shift
-    local n fmt="" key a next=""
+    local n fmt="" key a v="" next=""
     n="$(last "$@")"
-    [[ -e "$S/$kind/$n" ]] || return 1
+    [[ -e "$S/$kind/$n" ]] || { echo "Error: no such $kind $n" >&2; return 1; }
+    [[ "${STUB_INSPECT_DOWN:-}" != "$kind $n" ]] || { echo "Error: database is locked" >&2; return 125; }
     for a in "$@"; do
         if [[ "$next" == 1 ]]; then fmt="$a"; next=""; fi
         [[ "$a" == "--format" ]] && next=1
     done
     [[ -n "$fmt" ]] || return 0
     [[ "${STUB_INSPECT_FAIL:-}" != "$kind $n" ]] || return 1
+    if [[ "${STUB_INSPECT_RAW:-}" == "$kind $n="* && "$fmt" != *.Mounts* ]]; then printf '%s' "${STUB_INSPECT_RAW#*=}"; return 0; fi
     key="$(sed -n 's/.*index [^"]*"\([^"]*\)".*/\1/p' <<<"$fmt")"
     if [[ "$key" == ratchet.instance ]]; then
-        cat "$S/$kind/$n"
+        v="$(cat "$S/$kind/$n")"
     elif [[ -e "$S/labels/$n" ]]; then
-        sed -n "s/^${key}=//p" "$S/labels/$n"
+        v="$(sed -n "s/^${key}=//p" "$S/labels/$n")"
     fi
+    if [[ "$fmt" == *.Mounts* && -n "${STUB_MOUNT_FAIL:-}" ]]; then return 1; fi
+    if [[ "$fmt" == *.Mounts* && -e "$S/mounts/$n" ]]; then v="$(cat "$S/mounts/$n")"; fi
+    printf '%s%s%s\n' "${fmt%%"{{"*}" "$v" "${fmt##*"}}"}"
     return 0
 }
 compose() { # args after "compose"
@@ -142,6 +155,8 @@ rmres() { # kind names...
     done
     return "$rc"
 }
+hook() { [[ -z "${STUB_RM_HOOK:-}" ]] || (eval "$STUB_RM_HOOK"); }
+if [[ "$(basename "$0")" == systemctl ]]; then hook; exit; fi
 if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
 if [[ "$1" == image ]]; then shift; image "$@"; exit; fi
 if [[ "$1" == run ]]; then shift; run "$@"; exit; fi
@@ -156,7 +171,7 @@ case "$1 ${2:-}" in
     "container inspect") shift 2; inspect container "$@" ;;
     "network inspect") shift 2; inspect network "$@" ;;
     "volume inspect") shift 2; inspect volume "$@" ;;
-    "rm -f") shift 2; rmres container "$@" ;;
+    "rm -f") shift 2; hook; rmres container "$@" ;;
     "network rm") shift 2; rmres network "$@" ;;
     "volume rm") shift 2; rmres volume "$@" ;;
     *) echo "podman-stub: unexpected: $*" >&2; exit 99 ;;
