@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -146,6 +147,7 @@ func TestPodArchiveKeepsWhatWasSetDuringTheUpload(t *testing.T) {
 type archiveSandbox struct {
 	model.SandboxManager
 	files []model.BootFile
+	err   error
 }
 
 func (f *archiveSandbox) KeepBootUnrun(context.Context, model.Pod)                      {}
@@ -155,7 +157,7 @@ func (f *archiveSandbox) RunApprovedBoot(context.Context, model.Pod, string, mod
 	panic("ran")
 }
 func (f *archiveSandbox) ReadBootFiles(context.Context, model.Pod) ([]model.BootFile, string, error) {
-	return f.files, "c1", nil
+	return f.files, "c1", f.err
 }
 func (f *archiveSandbox) NoteBootDecision(context.Context, model.Pod, string) {}
 
@@ -261,5 +263,83 @@ func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 func TestPodArchiveOfAnUnreadPolicy(t *testing.T) {
 	if raw, err := (&Server{}).buildPodArchiveManifest(context.Background(), model.Pod{ID: "p", BashApprovalPolicyUnread: true}); err == nil {
 		t.Fatalf("manifest %s", raw)
+	}
+}
+
+// TestUnknownModeGoesBackOnlyWhenNothingIsHeld: mode "all", set because the archive
+// does not say its own, stays when there is a file that cannot be approved, when
+// the files cannot be read, and when another import has relied on it.
+func TestUnknownModeGoesBackOnlyWhenNothingIsHeld(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for what, c := range map[string]struct {
+		sb     archiveSandbox
+		second *model.ArchiveManifest
+		stays  bool
+	}{
+		"nothing":        {},
+		"a problem":      {sb: archiveSandbox{files: []model.BootFile{{Kind: model.BootFileBootstrap, Problem: "it is too large"}}}, stays: true},
+		"not readable":   {sb: archiveSandbox{err: errors.New("no answer")}, stays: true},
+		"second unknown": {second: &model.ArchiveManifest{Problem: "it has no Pod settings"}, stays: true},
+		"second all":     {second: &model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)}, stays: true},
+	} {
+		s := &Server{deps: Deps{Store: st, Sandbox: &c.sb}}
+		pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: strings.ReplaceAll(what, " ", "-"), DisplayName: "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		im := &podArchiveImport{s: s, podID: pod.ID}
+		if err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); err != nil {
+			t.Fatal(err)
+		}
+		if c.second != nil {
+			if err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, *c.second); err != nil {
+				t.Fatal(err)
+			}
+		}
+		warnings := im.afterExtract(ctx, pod)
+		got, err := st.GetPod(ctx, pod.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gatesBoot(got.BashApprovalPolicy) != c.stays || (len(warnings) == 1) != c.stays {
+			t.Errorf("%s: policy %+v, warnings %q", what, got.BashApprovalPolicy, warnings)
+		}
+	}
+}
+
+// unreadStore is the store while the Pod's policy cannot be read.
+type unreadStore struct{ *store.SQLiteStore }
+
+func (s unreadStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	pod, err := s.SQLiteStore.GetPod(ctx, id)
+	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true
+	return pod, err
+}
+
+// TestImportOverAnUnreadPolicy: "no policy" is not known, so nothing is stored and
+// the import ends before it extracts.
+func TestImportOverAnUnreadPolicy(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: "s", DisplayName: "s", BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: "rules"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	im := &podArchiveImport{s: &Server{deps: Deps{Store: unreadStore{st}}}, podID: pod.ID}
+	if err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); !errors.Is(err, model.ErrPodLocked) {
+		t.Errorf("err = %v", err)
+	}
+	if got, _ := st.GetPod(ctx, pod.ID); got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
+		t.Errorf("policy %+v", got.BashApprovalPolicy)
 	}
 }

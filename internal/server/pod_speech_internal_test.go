@@ -241,13 +241,7 @@ func (s *speechHelperSandbox) ImportWorkspace7z(ctx context.Context, _ model.Pod
 	return apply(ctx, model.ArchiveManifest{Data: manifest})
 }
 
-func (s *speechHelperSandbox) ReadFileBytes(_ context.Context, _ model.Pod, path string, _ int) ([]byte, error) {
-	s.mu.Lock()
-	b := s.manifestBytes
-	s.mu.Unlock()
-	if path == podArchiveManifestPath && b != nil {
-		return b, nil
-	}
+func (s *speechHelperSandbox) ReadFileBytes(context.Context, model.Pod, string, int) ([]byte, error) {
 	return nil, os.ErrNotExist
 }
 

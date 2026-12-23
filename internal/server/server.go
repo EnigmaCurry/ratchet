@@ -97,6 +97,7 @@ type Server struct {
 	mux  *http.ServeMux
 
 	podPolicies sync.Map // Pod ID -> *podPolicyState
+	podImports  sync.Map // Pod ID -> true while an archive is imported into it
 
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
@@ -4244,6 +4245,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
+
+	// One at a time: two would extract over each other, and settle one approval
+	// mode for both. The Pod stays, also with rollback_on_error: it is the other's.
+	if _, busy := s.podImports.LoadOrStore(pod.ID, true); busy {
+		writeError(w, http.StatusConflict, "another backup is being restored into this Pod: try again when that has finished")
+		return
+	}
+	defer s.podImports.Delete(pod.ID)
 
 	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
 	archive := &podArchiveImport{s: s, podID: pod.ID}

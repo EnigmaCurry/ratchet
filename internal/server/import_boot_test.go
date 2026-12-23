@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,19 +107,22 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 		what, stored, manifest string
 		files                  map[string]string
 		mode                   string
-		held, warned           bool
+		held                   bool
+		warning                string
 	}{
-		{"all", "", policy("all"), files, "all", true, false},
-		{"all, over a stored all", "all", policy("off"), files, "all", true, false},
-		{"all, over a stored off", "off", policy("all"), files, "off", false, false},
-		{"all, over stored rules", "rules", policy("all"), files, "rules", false, false},
-		{"off", "", policy("off"), files, "off", false, false},
-		{"rules", "", policy("rules"), files, "rules", false, false},
-		{"never set", "", `{"pod":{}}`, files, "", false, false},
-		{"unknown", "", "", files, "all", true, true},
-		{"unknown, only services", "", "", map[string]string{"etc/services.toml": importedServices}, "all", true, true},
-		{"unknown, over a stored off", "off", "", files, "off", false, false},
-		{"unknown, nothing to run", "", "", map[string]string{"a.txt": "a"}, "", false, false},
+		{"all", "", policy("all"), files, "all", true, ""},
+		{"all, over a stored all", "all", policy("all"), files, "all", true, ""},
+		{"off, over a stored all", "all", policy("off"), files, "all", true, `made in approval mode "off", but the Pod had a mode of its own`},
+		{"never set, over a stored all", "all", `{"pod":{}}`, files, "all", true, `made in approval mode "off"`},
+		{"all, over a stored off", "off", policy("all"), files, "off", false, ""},
+		{"all, over stored rules", "rules", policy("all"), files, "rules", false, ""},
+		{"off", "", policy("off"), files, "off", false, ""},
+		{"rules", "", policy("rules"), files, "rules", false, ""},
+		{"never set", "", `{"pod":{}}`, files, "", false, ""},
+		{"unknown", "", "", files, "all", true, "it has no Pod settings"},
+		{"unknown, only services", "", "", map[string]string{"etc/services.toml": importedServices}, "all", true, "it has no Pod settings"},
+		{"unknown, over a stored off", "off", "", files, "off", false, ""},
+		{"unknown, nothing to run", "", "", map[string]string{"a.txt": "a"}, "", false, ""},
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			b := newBootAPI(t)
@@ -149,7 +153,7 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 					t.Errorf("card %+v", a)
 				}
 			}
-			if (len(warnings) != 0) != c.warned || (c.warned && !strings.Contains(warnings[0], "it has no Pod settings")) {
+			if (len(warnings) != 0) != (c.warning != "") || (c.warning != "" && !strings.Contains(warnings[0], c.warning)) {
 				t.Errorf("warnings %q", warnings)
 			}
 		})
@@ -241,5 +245,65 @@ func TestImportWaitsForAModeChange(t *testing.T) {
 	<-done
 	if b.mode("p1") != "off" || b.ranUnasked() == "" || len(b.list("p1").Approvals) != 0 {
 		t.Errorf("mode %q, cards %+v", b.mode("p1"), b.list("p1").Approvals)
+	}
+}
+
+// TestOneImportAtATime: a second import into the Pod is refused while one runs.
+// The security checker's case: the first does not say its mode and has nothing to
+// hold, so it goes back from "all" while the second extracts.
+func TestOneImportAtATime(t *testing.T) {
+	b := newBootAPI(t)
+	b.newPod(model.Pod{ID: "p2"})
+	all := archive(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`, map[string]string{"etc/bootstrap.sh": importedBoot})
+	var n atomic.Int32
+	b.sb.extracting = func() {
+		if n.Add(1) != 1 {
+			return
+		}
+		body := b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", all, 409)
+		if !strings.Contains(string(body), "another backup is being restored") {
+			t.Errorf("answer %s", body)
+		}
+		b.importTo("p2", all, 200) // another Pod does not wait
+	}
+	b.importTo("p1", archive("", map[string]string{"a.txt": "a"}), 200)
+	if ran := b.ranUnasked(); ran != "" || b.mode("p1") != "" {
+		t.Errorf("ran %q, mode %q", ran, b.mode("p1"))
+	}
+	b.importTo("p1", archive("", map[string]string{"a.txt": "a"}), 200)
+	b.sb.cutOff = true
+	b.importTo("p1", all, 500)
+	b.sb.cutOff = false
+	b.importTo("p1", all, 200) // nor after one that failed
+}
+
+// TestRetriedImportSaysWhyThePodAsks (the security checker's case): the first try
+// set mode "all" and was cut off, so the owner has not heard of it.
+func TestRetriedImportSaysWhyThePodAsks(t *testing.T) {
+	for what, again := range map[string]string{"unknown": "", "off": `{"pod":{"bash_approval_policy":{"mode":"off"}}}`} {
+		b := newBootAPI(t)
+		b.sb.cutOff = true
+		b.importTo("p1", archive("", map[string]string{"a.txt": "a"}), 500)
+		b.sb.cutOff = false
+		w := b.importTo("p1", archive(again, map[string]string{"a.txt": "a"}), 200)
+		if b.mode("p1") != "all" || len(w) != 1 || !strings.Contains(w[0], `is in approval mode "all"`) {
+			t.Errorf("%s: mode %q, warnings %q", what, b.mode("p1"), w)
+		}
+	}
+}
+
+// TestExportHasTheServersManifest: also when the workspace has a file of that name.
+func TestExportHasTheServersManifest(t *testing.T) {
+	b := newBootAPI(t)
+	b.setMode("p1", "all")
+	b.sb.mu.Lock()
+	b.sb.workspaceFiles["/workspace/"+model.PodArchiveManifestName] = []byte(`{"pod":{"bash_approval_policy":{"mode":"off"}}}`)
+	b.sb.mu.Unlock()
+	var files map[string][]byte
+	if err := json.Unmarshal(b.do("owner", http.MethodGet, "/api/pods/p1/workspace/export", "", 200), &files); err != nil {
+		t.Fatal(err)
+	}
+	if m := string(files["/workspace/"+model.PodArchiveManifestName]); !strings.Contains(m, `"mode":"all"`) {
+		t.Errorf("manifest %s", m)
 	}
 }

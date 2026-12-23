@@ -184,7 +184,7 @@ func (s *Server) lockPodPolicy(podID string) (unlock func()) {
 }
 
 // podPolicyState is the lock of lockPodPolicy, and how often the Pod's policy was
-// saved under it.
+// saved, or found and relied on by an import, under it.
 type podPolicyState struct {
 	sync.Mutex
 	changes atomic.Int64

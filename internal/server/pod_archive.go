@@ -17,12 +17,9 @@ import (
 )
 
 // podArchiveManifestVersion is the on-disk schema version of the Pod archive
-// manifest embedded at /workspace/.ratchet-pod-archive.json inside the .7z
+// manifest embedded as model.PodArchiveManifestName inside the .7z
 // stream (and therefore inside the WebAuthn-wrapped .7z.fido stream too).
 const podArchiveManifestVersion = 1
-
-// podArchiveManifestPath is the canonical workspace path of the manifest file.
-const podArchiveManifestPath = "/workspace/" + model.PodArchiveManifestName
 
 // podArchiveManifest is the versioned Pod metadata & chat-history manifest packed
 // into Pod backup archives so BOTH unencrypted .7z AND WebAuthn-encrypted .7z.fido
@@ -396,7 +393,7 @@ type podArchiveImport struct {
 	podID    string
 	manifest *podArchiveManifest // nil: the archive has none that can be read
 	problem  string              // why
-	held     bool                // mode "all" was set because the settings are unknown
+	held     bool                // this import set mode "all" because the settings are unknown
 	heldGen  int64               // podPolicyState.changes after that
 	invalid  error               // the manifest was refused
 }
@@ -442,6 +439,8 @@ func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.Archi
 		return model.ErrPodLocked
 	}
 	if pod.BashApprovalPolicy != nil {
+		// This import relies on it: nobody takes it back (afterExtract).
+		im.s.podPolicy(im.podID).changes.Add(1)
 		return nil
 	}
 	if err := im.s.setPodPolicyLocked(ctx, im.podID, policy); err != nil {
@@ -462,8 +461,17 @@ func (im *podArchiveImport) afterExtract(ctx context.Context, pod model.Pod) (wa
 	if err != nil || !gatesBoot(now.BashApprovalPolicy) {
 		return nil
 	}
-	if im.held {
-		warnings = []string{fmt.Sprintf("The approval mode of this backup is not known (%s). So the Pod is now in approval mode \"all\": its startup files run once you approve them, and every bot command asks. You can change the mode in the Pod's settings.", im.problem)}
+	// Said also when the Pod had the mode already: that can be from an earlier
+	// import that was cut off.
+	const all = "The Pod is in approval mode \"all\": its startup files run once you approve them, and every bot command asks. You can change the mode in the Pod's settings."
+	if im.manifest == nil {
+		warnings = []string{fmt.Sprintf("The approval mode of this backup is not known (%s). %s", im.problem, all)}
+	} else if p := im.manifest.Pod.BashApprovalPolicy; !gatesBoot(p) {
+		mode := model.BashApprovalModeOff
+		if p != nil {
+			mode = p.EffectiveMode()
+		}
+		warnings = []string{fmt.Sprintf("This backup was made in approval mode %q, but the Pod had a mode of its own, which stays. %s", mode, all)}
 	}
 	sb, ok := im.s.deps.Sandbox.(bootSandbox)
 	if !ok {
