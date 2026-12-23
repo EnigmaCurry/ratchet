@@ -111,6 +111,15 @@ export function visibleHTML(text, esc = defaultEsc) {
   return out + esc(s.slice(last));
 }
 
+// renderRestoreWarningsHTML is the box with the warnings of a restored backup, in
+// the server's order: the one about the approval mode comes first.
+export function renderRestoreWarningsHTML(warnings, { esc = defaultEsc } = {}) {
+  const n = warnings.length;
+  return `<div class="restore-warnings-head"><strong>Backup restored, with ${n === 1 ? "a warning" : `${n} warnings`}</strong>
+    <button type="button" class="btn small ghost">Close</button></div>
+    <ul tabindex="0" aria-label="Warnings of the restored backup">${warnings.map((w) => `<li dir="ltr">${visibleHTML(w, esc)}</li>`).join("")}</ul>`;
+}
+
 // reasonHTML shows why the gate asks. parts tell the gate's own words from those of
 // the command, which stand in boxes. Without parts (an approval stored by an older
 // version) nobody can tell, so all of it stands in a box.
@@ -553,6 +562,15 @@ export function canonicalizeBashApprovalPolicyForDiff(raw) {
   return normalizeBashApprovalPolicy(raw);
 }
 
+// bashApprovalPolicyToSave is the policy that saving a Pod's settings sends, or
+// undefined to leave it as it is: for a policy that was not touched. A mode the
+// owner chose is always sent, also when it is the one this page knows of: the
+// server can be changing it at that moment for another window.
+export function bashApprovalPolicyToSave(policy, known, chosen) {
+  const same = JSON.stringify(canonicalizeBashApprovalPolicyForDiff(policy)) === JSON.stringify(canonicalizeBashApprovalPolicyForDiff(known));
+  return chosen || !same ? policy : undefined;
+}
+
 export function validateBashApprovalPolicyDraft(draft) {
   const modeRaw = String((draft && draft.mode) || "off").trim().toLowerCase();
   if (modeRaw !== "off" && modeRaw !== "rules" && modeRaw !== "all") {
@@ -734,7 +752,7 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "All commands",
         pillClass: "pill danger",
-        note: "Strongest bot-tool boundary: every bash, monitor, pod_services (start/reload/restart), and shader_view service reload/start call suspends for Pod-owner approval, showing every target service's command, cwd, and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode.",
+        note: "Strongest bot-tool boundary: every bash, monitor, pod_services (start/reload/restart), and shader_view service reload/start call suspends for Pod-owner approval, showing every target service's command, cwd, and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode. A startup file (bootstrap.sh, services.toml) runs at Pod start only with content the owner approved: files that exist when you turn this mode on need your approval, asked at once for a running Pod and at its next start for a sleeping one. Your own edits of these files are held at the next start too. mise reshim does not run at Pod start in this mode, so new mise tools get their shims only when an approved command runs it.",
       };
     default:
       return {
@@ -1127,7 +1145,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options, ask for any option behind <code>--</code>, and always ask for the rest. Programs that run the command behind them (<code>npx</code>, <code>uv run</code>, <code>env</code>, <code>xargs</code>, <code>sh -c</code>) always ask, and no rule can allow them. Other forms that start a program or change the system ask too, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>; so does a variable outside of double quotes in such a program (<code>rg $PATTERN</code>; <code>rg -e "$PATTERN"</code> runs). Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below, and so are many, but not all, <code>allow</code> rules that have no effect because their commands always ask. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch; Pod container boot still runs existing <code>/workspace/etc/bootstrap.sh</code> and <code>services.toml</code> autostart entries. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options, ask for any option behind <code>--</code>, and always ask for the rest. Programs that run the command behind them (<code>npx</code>, <code>uv run</code>, <code>env</code>, <code>xargs</code>, <code>sh -c</code>) always ask, and no rule can allow them. Other forms that start a program or change the system ask too, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>; so does a variable outside of double quotes in such a program (<code>rg $PATTERN</code>; <code>rg -e "$PATTERN"</code> runs). Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below, and so are many, but not all, <code>allow</code> rules that have no effect because their commands always ask. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch. It also holds the Pod's startup files: <code>/workspace/etc/bootstrap.sh</code> and the autostart services of <code>/workspace/etc/services.toml</code> run at Pod start only with the content the owner approved. A changed file is not run and waits for approval (<b>Startup files</b> in the Container tab). What those files call or load is not checked. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

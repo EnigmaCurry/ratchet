@@ -154,7 +154,7 @@ func (e *Engine) recoverOneBotLocked(ctx context.Context, botID string, evs []mo
 			return
 		}
 		e.mu.Lock()
-		delete(e.running, botID)
+		e.clearRunningLocked(botID)
 		e.mu.Unlock()
 		if wakeIfPendingOnRelease {
 			bg := context.WithoutCancel(ctx)
@@ -409,7 +409,7 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 func (e *Engine) tryClaimBot(botID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.running[botID] {
+	if e.running[botID] || e.isHeldLocked(botID) {
 		return false
 	}
 	e.running[botID] = true

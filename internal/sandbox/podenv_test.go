@@ -22,6 +22,14 @@ func TestPodEnvDropsReservedKeys(t *testing.T) {
 		"GOOD_VAR":        "ok",
 		"SSH_AUTH_SOCK":   "/tmp/agent",
 	}
+	shell := testPod("envshell")
+	shell.Env = map[string]string{"PATH": "/workspace/bin", "BASH_ENV": "/workspace/b", "ENV": "/workspace/e"}
+	if got := containerEnv(shell); !slices.Equal(got, containerEnv(testPod("x"))) {
+		t.Errorf("container env has the Pod's PATH, BASH_ENV or ENV: %q", got)
+	}
+	if got := commandEnv(shell, nil); !containsEnv(got, "PATH=/workspace/bin") || !containsEnv(got, "BASH_ENV=/workspace/b") || !containsEnv(got, "ENV=/workspace/e") {
+		t.Errorf("a command lost the Pod's PATH, BASH_ENV or ENV: %q", got)
+	}
 	env := containerEnv(pod)
 	for _, e := range env {
 		k, _, _ := strings.Cut(e, "=")
@@ -33,8 +41,8 @@ func TestPodEnvDropsReservedKeys(t *testing.T) {
 	if !containsEnv(env, "GOOD_VAR=ok") || !containsEnv(env, "SSH_AUTH_SOCK=/tmp/agent") {
 		t.Errorf("container env lost a valid variable: %q", env)
 	}
-	// The owner's PATH and HOME still override Ratchet's defaults, as before
-	// env names were validated: they come after them (the last one wins).
+	// The owner's HOME still overrides Ratchet's default in the container (the
+	// last one wins), but its PATH, BASH_ENV and ENV are only for commands.
 	last := func(key string) string {
 		v := ""
 		for _, e := range env {
@@ -44,8 +52,8 @@ func TestPodEnvDropsReservedKeys(t *testing.T) {
 		}
 		return v
 	}
-	if last("PATH") != "/workspace/bin" || last("HOME") != "/tmp" {
-		t.Errorf("the Pod's PATH/HOME do not override the defaults: %q", env)
+	if "PATH="+last("PATH") != rootExecPath || last("HOME") != "/tmp" {
+		t.Errorf("container PATH/HOME: %q", env)
 	}
 	if got := podEnv(pod); !slices.Equal(got, []string{"GOOD_VAR=ok", "HOME=/tmp", "PATH=/workspace/bin", "SSH_AUTH_SOCK=/tmp/agent"}) {
 		t.Errorf("podEnv = %q", got)
@@ -101,6 +109,9 @@ func TestSandboxDefaultEnvAndDRTEnvDir(t *testing.T) {
 	for _, kv := range base {
 		if kv == sshAgentEnv {
 			continue // set dynamically at container creation, not in the image
+		}
+		if kv == rootExecPath {
+			kv = "PATH=" + model.PodPath() // the image has the bot's
 		}
 		if !strings.Contains(EmbeddedSandboxDockerfile, kv) {
 			t.Errorf("EmbeddedSandboxDockerfile missing containerEnv default %q", kv)

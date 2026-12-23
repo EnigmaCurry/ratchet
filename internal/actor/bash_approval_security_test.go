@@ -693,6 +693,7 @@ type approvalPodSvcSandbox struct {
 	servicesTOML string
 	reloads      int
 	actions      []string
+	approvedAt   time.Time // podsvc.ApprovalTime of the last verified reload
 }
 
 func (s *approvalPodSvcSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
@@ -713,8 +714,9 @@ func (s *approvalPodSvcSandbox) ReloadPodServices(_ context.Context, pod model.P
 	return podsvc.Status{PodID: pod.ID, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
 }
 
-func (s *approvalPodSvcSandbox) ReloadPodServicesWithConfig(_ context.Context, pod model.Pod, _ podsvc.Config) (podsvc.Status, error) {
+func (s *approvalPodSvcSandbox) ReloadPodServicesWithConfig(ctx context.Context, pod model.Pod, _ podsvc.Config) (podsvc.Status, error) {
 	s.mu.Lock()
+	s.approvedAt, _ = podsvc.ApprovalTime(ctx)
 	s.reloads++
 	s.mu.Unlock()
 	return podsvc.Status{PodID: pod.ID, ConfigKnown: true, ConfigFound: true, ContainerRunning: true}, nil
@@ -784,8 +786,11 @@ func TestSecurityPodServicesGatedInModeAll(t *testing.T) {
 	h.waitState(t, bot.ID, model.BotStateSleeping)
 
 	svcSB.mu.Lock()
-	reloadsAfter := svcSB.reloads
+	reloadsAfter, approvedAt := svcSB.reloads, svcSB.approvedAt
 	svcSB.mu.Unlock()
+	if decided, err := h.st.GetBashApproval(ctx, apr.ID); err != nil || decided.DecidedAt == nil || !approvedAt.Equal(*decided.DecidedAt) {
+		t.Fatalf("the call says it was approved at %v, want the time of the decision: %+v, %v", approvedAt, decided.DecidedAt, err)
+	}
 	if reloadsAfter != 1 {
 		t.Fatalf("expected pod_services reload to run once after approval, got %d", reloadsAfter)
 	}

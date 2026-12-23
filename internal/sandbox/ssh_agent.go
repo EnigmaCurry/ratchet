@@ -30,9 +30,10 @@ const (
 // hanging every shell call and terminal on it), refuses a symlinked
 // or foreign directory, serializes concurrent starters with flock, kills a
 // wedged agent of its own (same command line) and removes its stale socket
-// before starting, keeps the lock descriptor away from the agent,
+// before starting, finds every program on the fixed PATH (RunBash, monitors and
+// terminals run it with the bot's), keeps the lock descriptor away from the agent,
 // prints nothing, has no single quotes, sets no variables in the calling shell and always succeeds.
-var sshAgentScript = `( d=` + podSSHAgentDir + ` s=` + podSSHAgentSock + `; ` +
+var sshAgentScript = `( ` + serverPathSh + `; export PATH; unset BASH_ENV ENV; d=` + podSSHAgentDir + ` s=` + podSSHAgentSock + `; ` +
 	`[ -L "$d" ] || { mkdir -p -m 700 "$d" && [ -d "$d" ] && [ -O "$d" ] && chmod 700 "$d" && ` +
 	`( flock -w 5 9 || true; t=; command -v timeout >/dev/null && t="timeout 3"; ` +
 	`SSH_AUTH_SOCK="$s" $t ssh-add -l >/dev/null 2>&1; ` +

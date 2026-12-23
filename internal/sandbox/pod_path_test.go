@@ -10,15 +10,19 @@ import (
 )
 
 // The approval gate protects model.PodPathDirs, so the PATH of a Pod has to be
-// exactly that list, in the container's environment and in both image files.
+// exactly that list, for each command of the bot's and in both image files. The
+// container's own environment has the system's PATH (shellEnvKeys).
 func TestPodPathIsTheListTheGateProtects(t *testing.T) {
-	env := containerEnv(model.Pod{})
+	if env := containerEnv(model.Pod{}); !slices.Contains(env, rootExecPath) {
+		t.Errorf("the container's PATH is not the system's: %q", env)
+	}
+	env := commandEnv(model.Pod{}, nil)
 	if !slices.Contains(env, "PATH="+strings.Join(model.PodPathDirs, ":")) {
-		t.Errorf("PATH of the container differs from model.PodPathDirs: %q", env)
+		t.Errorf("PATH of a command differs from model.PodPathDirs: %q", env)
 	}
 	for name, value := range model.PodPathVars {
 		if !slices.Contains(env, name+"="+value) {
-			t.Errorf("%s=%s is not in the container's environment", name, value)
+			t.Errorf("%s=%s is not in a command's environment", name, value)
 		}
 	}
 	for _, file := range []string{"sandbox.Dockerfile", "../../deploy/sandbox/Dockerfile"} {

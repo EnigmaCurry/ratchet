@@ -70,7 +70,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bot.Archived {
-		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
+		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
 	var req model.TaskCreateRequest

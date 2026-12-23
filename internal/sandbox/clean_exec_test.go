@@ -115,8 +115,8 @@ func TestListWorkspaceDirShFallbackUsesCleanEnv(t *testing.T) {
 }
 
 // TestBootstrapStagesOnFake (backlog #121): bootstrap's stage B is a
-// userShellExec; only stage C, which starts the user's bootstrap.sh, keeps
-// the container's env, from the absolute /bin/sh, with its time limit.
+// userShellExec; only stage C, which starts the user's bootstrap.sh, gets
+// the bot's env, from the absolute /bin/sh, with its time limit.
 func TestBootstrapStagesOnFake(t *testing.T) {
 	m, f := newTestManager(t, "", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -131,7 +131,7 @@ func TestBootstrapStagesOnFake(t *testing.T) {
 		}
 		if len(ec.Cmd) == 4 && ec.Cmd[0] == "/bin/sh" && ec.Cmd[2] == bootstrapScriptLauncher {
 			script = true
-			if len(ec.Env) != 0 || ec.User != sandboxUserSpec || ec.Cmd[3] != strconv.Itoa(int(bootstrapScriptTimeout/time.Second)) {
+			if !slices.Equal(ec.Env, commandEnv(model.Pod{}, nil)) || ec.User != sandboxUserSpec || ec.Cmd[3] != strconv.Itoa(int(bootstrapScriptTimeout/time.Second)) {
 				t.Errorf("stage C exec = %+v", ec)
 			}
 		}

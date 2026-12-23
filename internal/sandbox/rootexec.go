@@ -122,6 +122,27 @@ func cleanUserExec(ec ExecConfig, env []string, argv ...string) ExecConfig {
 	return ec
 }
 
+// serverPathSh is a shell assignment of the fixed PATH, for the parts of a
+// script that run Ratchet's own commands next to the bot's.
+const serverPathSh = rootExecPath
+
+// botShellLauncher starts bash for a script ($1) that ends in a command of the
+// bot's: the environment stays as given (the bot's PATH), but bash itself is
+// found on the fixed PATH, not in a folder the bot can write. RunBash starts it
+// detached and waits for the exit file, so a missing bash is reported there too.
+const botShellLauncher = `b=$(` + serverPathSh + `; command -v bash) || {
+  m="bash not found in the image's system folders"
+  echo "$m" >&2
+  if [ -n "${RATCHET_EXIT-}" ]; then echo "$m" > "$RATCHET_LOG"; echo 127 > "$RATCHET_EXIT"; fi
+  exit 127
+}
+exec "$b" --noprofile --norc -c "$1" bash`
+
+// botShellCmd is the exec command of a bash script that keeps the bot's env.
+func botShellCmd(script string) []string {
+	return []string{"/bin/sh", "-c", botShellLauncher, "sh", script}
+}
+
 // cleanShellExec builds rootShellExec and userShellExec execs.
 func cleanShellExec(user, home string, execEnv []string, script string, args ...string) ExecConfig {
 	sentinel := newRootSentinel()

@@ -15,6 +15,10 @@ never touches the Control Plane disk.
   chunk size) followed by chunked AES-256-GCM ciphertext keyed by the hardware
   key's WebAuthn PRF (`hmac-secret`) output. Decryption happens entirely in the
   browser; the server never sees the archive plaintext.
+- **What a backup says of its Pod** (settings, approval mode, bots, chats) comes
+  from the server, never from a file in the workspace. The archive is staged in
+  the Pod, though: a process of a bot that runs during the export can change it,
+  so a backup is only as trustworthy as the Pod was while it was made.
 - **Offline disaster recovery**: when no Ratchet server or browser domain exists,
   decrypt a `.7z.fido` archive offline with **any enrolled FIDO2 security key** or
   your **256-bit Offline Recovery Key** (`RATCHET-RK-...`):
@@ -44,11 +48,13 @@ never touches the Control Plane disk.
 ## Restoring a Pod Archive with Nested Bot Tasks
 
 A Pod workspace archive embeds a versioned manifest
-(`/workspace/.ratchet-pod-archive.json`) that restore (`POST /api/pods/{podID}/workspace/import`)
+(`.ratchet-pod-archive.json`) that restore (`POST /api/pods/{podID}/workspace/import`)
 reads back to recreate the Pod's settings, bots, tasks, schedules, checkpoints,
 cached memory, Pod Preview bookmarks, and full chat history. The Pod's preview
 hostname key is not part of the archive: a restored Pod gets a new one. Restoring a Pod that contains nested bot
-tasks is order-sensitive:
+tasks is order-sensitive (the bash approval mode is restored first of all, before
+the workspace is extracted: design.md §4.3, *Start-Up Files in Mode `all`*). A
+second import into the same Pod is refused with `409` while one runs. The order:
 
 - **Task rows travel in their own roster.** The manifest carries `bots[]` (real
   bots) plus a separate `tasks[]` roster; each task bundle preserves its

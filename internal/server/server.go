@@ -47,6 +47,9 @@ type ActorService interface {
 	BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot model.Bot) (string, error)
 	DeliverWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody, requestID string) (model.MailboxEvent, error)
 	StopBot(botID string) bool
+	// EndBot stops all work of a bot (and its child tasks) that is about to be
+	// deleted or archived, and lets none start until release is called.
+	EndBot(botID string) (release func())
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
 	LiveState(botID string) (model.BotLiveState, bool)
@@ -95,6 +98,9 @@ type Deps struct {
 type Server struct {
 	deps Deps
 	mux  *http.ServeMux
+
+	podPolicies sync.Map // Pod ID -> *podPolicyState
+	podImports  sync.Map // Pod ID -> true while an archive is imported into it
 
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
@@ -163,6 +169,9 @@ func New(deps Deps) *Server {
 		llmUsageQueryTimeout:   defaultLLMUsageQueryTimeout,
 		llmProbeInFlightByUser: map[string]int{},
 		podSSH:                 newPodSSHManager(),
+	}
+	if sb, ok := deps.Sandbox.(bootGateSetter); ok {
+		sb.SetBootGate(s)
 	}
 	if deps.Cfg.PreviewEnabled() {
 		s.preview = newPreviewProxy(s)
@@ -311,6 +320,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/pods/{podID}/bash-approval-policy", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodBashApprovalPolicy))
 	authed.HandleFunc("POST /api/pods/{podID}/bash-approval-policy/test", s.withPodAccess(model.PodRoleViewer, s.handleTestPodBashApprovalPolicy))
 	authed.HandleFunc("GET /api/bash-approval/preset", s.handleGetBashApprovalPreset)
+	authed.HandleFunc("GET /api/pods/{podID}/boot-approvals", s.withPodAccess(model.PodRoleOwner, s.handleListPodBootApprovals))
+	authed.HandleFunc("POST /api/pods/{podID}/boot-approvals/{askID}", s.withPodAccess(model.PodRoleOwner, s.handleDecidePodBootApproval))
 	authed.HandleFunc("POST /api/pods/{podID}/sandbox-image/reset", s.withPodAccess(model.PodRoleOwner, s.handleResetPodSandboxImage))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
@@ -1105,6 +1116,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approvalCounts := s.pendingApprovalCountMap(r.Context())
+	bootCounts := s.pendingBootApprovalCounts(r.Context())
 	out := make([]model.PodWithDetails, 0, len(pods))
 	for _, p := range pods {
 		vm := s.podVMStatus(r.Context(), p)
@@ -1136,6 +1148,8 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 			Bots:                 bots,
 			ServicesSummary:      s.podServicesSummary(p, vm, locked),
 			PendingApprovalCount: approvalCounts[p.ID],
+
+			PendingBootApprovalCount: bootCounts[p.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1554,6 +1568,8 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		VMStatus:             vm,
 		Bots:                 bots,
 		PendingApprovalCount: s.pendingApprovalCountForPod(r.Context(), pod.ID),
+
+		PendingBootApprovalCount: s.pendingBootApprovalCounts(r.Context())[pod.ID],
 	})
 }
 
@@ -1571,6 +1587,18 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	unlock := func() {}
+	if body.BashApprovalPolicy != nil {
+		unlock = s.lockPodPolicy(existing.ID)
+		defer unlock()
+		// The wait can have been long: the client may be gone, and other settings
+		// saved since.
+		r = r.WithContext(context.WithoutCancel(r.Context()))
+		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
 	}
 	req := body.Pod
 	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
@@ -1698,7 +1726,14 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
-	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
+	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
+	var updated model.Pod
+	if body.BashApprovalPolicy != nil {
+		updated, err = s.changePodPolicyLocked(r.Context(), req.ID, req.BashApprovalPolicy, save)
+	} else {
+		updated, err = save(r.Context())
+	}
+	unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -1827,12 +1862,6 @@ type actorHistoryResetter interface {
 	ResetBotHistoryState(botIDs []string)
 }
 
-// podMonitorAborter is the slice of SandboxManager the bot delete path uses to
-// stop a deleted bot's active background monitors immediately.
-type podMonitorAborter interface {
-	AbortPodMonitors(pod model.Pod, botID string)
-}
-
 // handleResetPodWorkspace deletes a Pod's /workspace volume and recreates it
 // fresh and empty, and wipes the Pod's chat transcripts, child tasks,
 // checkpoints, mailbox/speech events, spilled blobs, and uploaded chat media —
@@ -1886,6 +1915,11 @@ func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	// Held until the reset is over: an event queued meanwhile wakes no bot into
+	// a transcript and a workspace that are about to be wiped.
+	held := map[string]func(){}
+	defer releaseBots(held)
+	s.endPodBots(r.Context(), pod.ID, held)
 	stopAllBots()
 
 	// Best-effort: read surviving parent bots' custom avatar texture files
@@ -2009,17 +2043,45 @@ func (s *Server) saveBotAvatarTextureFiles(ctx context.Context, pod model.Pod, b
 	return saved
 }
 
-// deletePodAndResources stops a Pod's bots, locks its Vault slot, closes active
+// endPodBots ends the work of every bot of a Pod, and of its tasks (see
+// Engine.EndBot), and records in held the function that releases each. Bots
+// already in held are left alone.
+func (s *Server) endPodBots(ctx context.Context, podID string, held map[string]func()) {
+	if s.deps.Actor == nil {
+		return
+	}
+	bots, err := s.deps.Store.ListBotsByPod(ctx, podID)
+	if err != nil {
+		return
+	}
+	for _, b := range bots {
+		if held[b.ID] == nil {
+			held[b.ID] = s.deps.Actor.EndBot(b.ID)
+		}
+	}
+}
+
+func releaseBots(held map[string]func()) {
+	for _, release := range held {
+		release()
+	}
+}
+
+// podRemovalUndoer is the slice of SandboxManager that lets a Pod run again
+// whose resources were removed but whose row could not be deleted.
+type podRemovalUndoer interface {
+	UndoPodRemoval(pod model.Pod)
+}
+
+// deletePodAndResources ends a Pod's bots, locks its Vault slot, closes active
 // tunnels and speech relays, removes sandbox resources, deletes the Pod row,
 // and clears cached per-Pod state and disk directories.
 func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error {
-	if s.deps.Actor != nil {
-		if bots, err := s.deps.Store.ListBotsByPod(ctx, pod.ID); err == nil {
-			for _, b := range bots {
-				s.deps.Actor.StopBot(b.ID)
-			}
-		}
-	}
+	// The bots and their tasks are held until the Pod is gone, so none works on
+	// in a Pod without resources; if the delete fails, their queue wakes them.
+	held := map[string]func(){}
+	defer releaseBots(held)
+	s.endPodBots(ctx, pod.ID, held)
 	if s.deps.Vault != nil {
 		s.deps.Vault.LockPod(pod.ID)
 	}
@@ -2033,12 +2095,18 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
 	}
 	s.purgePodTTSSummaries(ctx, pod.ID)
+	s.endPodBots(ctx, pod.ID, held) // one created meanwhile
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
 	s.closePodSpeech(pod.ID)
 	if err != nil {
+		if undoer, ok := s.deps.Sandbox.(podRemovalUndoer); ok {
+			if _, gerr := s.deps.Store.GetPod(context.WithoutCancel(ctx), pod.ID); gerr == nil {
+				undoer.UndoPodRemoval(pod)
+			}
+		}
 		return err
 	}
 	if s.deps.Matrix != nil {
@@ -3344,12 +3412,9 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Archived && s.deps.Actor != nil {
-		s.deps.Actor.StopBot(bot.ID)
-		if tasks, terr := s.deps.Store.ListTasksByParent(r.Context(), bot.ID); terr == nil {
-			for _, tk := range tasks {
-				s.deps.Actor.StopBot(tk.ID)
-			}
-		}
+		// Held until the bot is stored as archived, which keeps it from waking
+		// from then on. Its monitors end here; unarchiving does not restart them.
+		defer s.deps.Actor.EndBot(bot.ID)()
 		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
 		}
@@ -3428,23 +3493,12 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "bot must be archived before it can be permanently deleted")
 		return
 	}
-	abortMonitors := func() {
-		if aborter, ok := s.deps.Sandbox.(podMonitorAborter); ok && s.deps.Sandbox != nil {
-			if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
-				aborter.AbortPodMonitors(pod, bot.ID)
-			}
-		}
-	}
-	// Abort the monitors first, so none wakes the bot again after its stop, and
-	// once more after it, for one the stopped turn had just started.
-	abortMonitors()
 	if s.deps.Actor != nil {
-		s.deps.Actor.StopBot(botID)
+		defer s.deps.Actor.EndBot(botID)()
 		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
 			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
 		}
 	}
-	abortMonitors()
 	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -3548,6 +3602,9 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// msgBotArchived answers (409) a request that would give an archived bot work.
+const msgBotArchived = "bot is archived — restore it in Pod Settings -> Bots first"
+
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
 	bot, pod, ok := s.requireUnlockedBot(w, r)
@@ -3555,7 +3612,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bot.Archived {
-		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
+		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
 	var req model.SendMessageRequest
@@ -3594,6 +3651,10 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if bot.Archived {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
 	var req model.InterviewReplyRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -3621,6 +3682,10 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if bot.Archived {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
 	if !s.requireBotLLMReady(w, r, pod, bot, false) {
 		return
 	}
@@ -3642,6 +3707,8 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, model.ErrPodLocked):
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		case errors.Is(err, model.ErrBotArchived):
+			writeError(w, http.StatusConflict, msgBotArchived)
 		case isNotFoundError(err):
 			writeError(w, http.StatusNotFound, err.Error())
 		case strings.Contains(low, "already been completed"):
@@ -4143,24 +4210,19 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stage the versioned Pod metadata & chat-history manifest inside the archive
-	// so both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
+	// The versioned Pod metadata & chat-history manifest goes into the archive so
+	// both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
 	// manifest build failure still exports a workspace-only archive.
-	if manifestJSON, merr := s.buildPodArchiveManifest(r.Context(), pod); merr == nil && len(manifestJSON) > 0 {
-		if _, werr := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, podArchiveManifestPath, bytes.NewReader(manifestJSON)); werr != nil {
-			log.Printf("ratchet [WARN] export: stage manifest: %s", werr)
-		}
+	manifest, merr := s.buildPodArchiveManifest(r.Context(), pod)
+	if merr != nil {
+		log.Printf("ratchet [WARN] export: the archive has no Pod settings: %s", merr)
+		manifest = nil
 	}
 
 	filename := s.exportArchiveFilename(r, pod.Slug, time.Now())
 	lw := &lazyArchiveResponseWriter{ResponseWriter: w, filename: filename}
 
-	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, lw)
-	// Best-effort unlink so the manifest never lingers in live /workspace (the
-	// export script also unlinks it; this covers fake/test sandboxes too).
-	if s.deps.Sandbox != nil {
-		_, _ = s.deps.Sandbox.RunBash(r.Context(), model.BashRequest{Pod: pod, Command: "rm -f " + podArchiveManifestPath, Cwd: "/workspace"})
-	}
+	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, manifest, lw)
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
@@ -4225,14 +4287,23 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
 
+	// One at a time: two would extract over each other, and settle one approval
+	// mode for both. The Pod stays, also with rollback_on_error: it is the other's.
+	if _, busy := s.podImports.LoadOrStore(pod.ID, true); busy {
+		writeError(w, http.StatusConflict, "another backup is being restored into this Pod: try again when that has finished")
+		return
+	}
+	defer s.podImports.Delete(pod.ID)
+
 	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
-	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body)
+	archive := &podArchiveImport{s: s, podID: pod.ID}
+	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body, archive.beforeExtract)
 	if err != nil {
 		if rollbackOnErr {
 			_ = s.deletePodAndResources(context.Background(), pod)
 		}
 
-		if errors.Is(err, model.ErrPodLocked) {
+		if errors.Is(err, model.ErrPodLocked) || errors.Is(err, model.ErrPodDeleted) {
 			s.writeStoreError(w, err)
 			return
 		}
@@ -4241,30 +4312,32 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit")
 			return
 		}
-		if errors.Is(err, model.ErrInvalidArchive) {
+		if errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	importWarnings := archive.afterExtract(r.Context(), pod)
 
-	// Restore any embedded Pod archive manifest (bots, config, chat history,
-	// blobs, media). A malformed manifest is a 400 (rolled back when requested).
+	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
+	// history, blobs, media). beforeExtract refused a malformed one.
 	preRestorePod := pod
 	manifestRestored := false
 	restoredBots := []string{}
-	var importWarnings []string
-	if restored, warns, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
-		if rollbackOnErr {
-			_ = s.deletePodAndResources(context.Background(), pod)
+	if archive.manifest != nil {
+		restored, warns, rerr := s.restorePodArchive(r.Context(), pod, *archive.manifest)
+		if rerr != nil {
+			if rollbackOnErr {
+				_ = s.deletePodAndResources(context.Background(), pod)
+			}
+			writeError(w, http.StatusBadRequest, rerr.Error())
+			return
 		}
-		writeError(w, http.StatusBadRequest, rerr.Error())
-		return
-	} else if present {
 		manifestRestored = true
 		restoredBots = restored
-		importWarnings = warns
+		importWarnings = append(importWarnings, warns...)
 		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
 			pod = refreshed
 		}
@@ -4949,7 +5022,7 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target.Archived {
-		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
+		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -5246,6 +5319,14 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	if errors.Is(err, model.ErrBotArchived) {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
+	if errors.Is(err, model.ErrBotEnding) || errors.Is(err, model.ErrPodDeleted) {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	if errors.Is(err, model.ErrPodImageNotApproved) {

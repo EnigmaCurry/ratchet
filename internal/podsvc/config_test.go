@@ -305,3 +305,17 @@ func TestParseViewPathNearReserved(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandAndEnvText(t *testing.T) {
+	for want, s := range map[string]Service{
+		"a | b":                 {Shell: "a | b"},
+		`echo "a b" "" "q\"\n"`: {Argv: []string{"echo", "a b", "", "q\"\n"}},
+	} {
+		if got := s.CommandText(); got != want {
+			t.Errorf("CommandText = %s, want %s", got, want)
+		}
+	}
+	if got := (Service{Env: map[string]string{"B": "2\n", "A": "1"}}).EnvText(); got != `A="1", B="2\n"` {
+		t.Errorf("EnvText = %s", got)
+	}
+}

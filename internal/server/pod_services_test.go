@@ -65,6 +65,7 @@ func checkMemberBody(t *testing.T, label string, raw []byte) podsvc.Event {
 		t.Fatalf("%s: %s (%v)", label, raw, err)
 	}
 	if _, ok := m["error"]; ok {
+		delete(m, "code")
 		st, ok := m["status"]
 		if len(m) > 2 || (len(m) == 2 && !ok) {
 			t.Fatalf("%s: error body keys: %s", label, raw)
@@ -406,14 +407,18 @@ func TestPodServicesAPI(t *testing.T) {
 	}{
 		{sandbox.ErrServiceNotFound, http.StatusNotFound},
 		{sandbox.ErrPodNotRunning, http.StatusConflict},
+		{sandbox.ErrStartupNotApproved, http.StatusConflict},
 		{&podsvc.ParseError{Problems: []string{"bad"}}, http.StatusUnprocessableEntity},
 		{model.ErrPodLocked, http.StatusLocked},
+		{model.ErrPodDeleted, http.StatusConflict},
 	} {
 		sb.smu.Lock()
 		sb.nextErr = c.err
 		sb.smu.Unlock()
 		if rr := do("POST", owner.ID, base+"/reload", nil); rr.Code != c.code {
 			t.Fatalf("%v: %d, want %d", c.err, rr.Code, c.code)
+		} else if (c.err == sandbox.ErrStartupNotApproved) != strings.Contains(rr.Body.String(), `"code":"startup_not_approved"`) {
+			t.Fatalf("%v: %s", c.err, rr.Body.String())
 		}
 	}
 
@@ -428,6 +433,7 @@ func TestPodServicesAPI(t *testing.T) {
 		{nil, http.StatusOK},
 		{sandbox.ErrServiceNotFound, http.StatusNotFound},
 		{sandbox.ErrPodNotRunning, http.StatusConflict},
+		{sandbox.ErrStartupNotApproved, http.StatusConflict},
 		{&podsvc.ParseError{Problems: []string{"line 3: SECRET-PROBLEM"}}, http.StatusUnprocessableEntity},
 		{fmt.Errorf("docker exec: SECRET-INTERNAL"), http.StatusInternalServerError},
 		{context.DeadlineExceeded, http.StatusServiceUnavailable},
@@ -457,6 +463,7 @@ func TestPodServicesAPI(t *testing.T) {
 				if e.err != nil {
 					var wrap struct {
 						Error  string        `json:"error"`
+						Code   string        `json:"code"`
 						Status *podsvc.Event `json:"status"`
 					}
 					if err := json.Unmarshal(raw, &wrap); err != nil || wrap.Error == "" || wrap.Status == nil {

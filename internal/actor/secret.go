@@ -488,6 +488,9 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 	if e.isPodLocked(pod) {
 		return model.Message{}, model.ErrPodLocked
 	}
+	if bot.Archived { // the bot could not be told, so nothing is written
+		return model.Message{}, model.ErrBotArchived
+	}
 
 	msgs, err := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, 0)
 	if err != nil {

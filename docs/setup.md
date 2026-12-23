@@ -446,7 +446,37 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   no longer demands the API key `""` when you set none; and with
   `RATCHET_AUTH_MODE=dev`, a `RATCHET_DEV_USER` with such characters becomes a
   different user name (the old one included the quotes), so it no longer sees that
-  account's Pods.
+  account's Pods. Pods that were already in bash approval mode `all` hold back
+  `/workspace/etc/bootstrap.sh` and their autostart services after this upgrade,
+  until the Pod owner approves them (the shield on the Pod, or **Startup files**
+  in its Container tab). In mode `all` the Binaries tab lists no `mise` tools.
+  Restoring a backup of a Pod in mode `all` puts the new Pod in that mode before
+  anything is extracted, and its start-up files wait for approval there too, also
+  those you had approved in the old Pod. A backup that does not say its mode (a
+  `.7z` you packed yourself, or one with more than 256 MiB of chats and media) and has
+  such a file puts a Pod whose mode was never set in mode `all`, and says so.
+- **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
+  programs in a Pod no longer come from folders a bot can write.
+  - A Pod container's own environment has only the system folders in `PATH`, and
+    not the `PATH`, `BASH_ENV` or `ENV` of the Pod's environment settings. The
+    commands of bots, terminals, `bootstrap.sh` and services still get them. An
+    image's `ENTRYPOINT` and your own `podman exec` (or `docker exec`) do not:
+    name such a program by its full path, or pass a `PATH` with `--env`.
+  - The shell around a bot's command, a monitor and a service whose `command` is
+    a string is always the system's `bash`. `bash` typed inside a command still
+    finds the bot's own, if it has one.
+  - A custom image whose only `bash` is outside `/usr/local/sbin`,
+    `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin` no
+    longer works: a bot's commands and monitors fail with "bash not found in the
+    image's system folders", and services with "failed to run command 'bash'". Add a link in the image, for example
+    `RUN ln -s /opt/tools/bin/bash /usr/local/bin/bash`, rebuild it, and reset
+    the Pod's container.
+  - Every Pod container has a 1 MiB tmpfs at `/run/ratchet-boot`, which only root
+    can write. It holds the approved `bootstrap.sh` in mode `all` and is empty
+    otherwise.
+  - A container made before the upgrade keeps its old environment, and has no
+    such tmpfs, until it is replaced: at the next idle stop, or with **Reset
+    Container**. In mode `all`, `bootstrap.sh` cannot run in it before that.
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
   DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
   volume and STT weights in `ratchet-hf-cache`. `--data-dir` moves the state

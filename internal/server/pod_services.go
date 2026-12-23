@@ -21,6 +21,9 @@ import (
 // Preview; any member may read the live part (states, and views' names,
 // titles and modes, what pod_services events carry). start, stop, restart and
 // reload need the editor role, like starting and stopping the Pod terminal.
+// In approval mode "all" start, restart and reload need the services file to be
+// the one the owner approved, for every role: else they answer 409 and the
+// owner gets its approval card (boot_approval.go).
 // Every POST goes through the usual CSRF guard. GET and POST answer with the
 // full status only to the owner; anyone else gets the live part and generic
 // error text, since definitions, messages and file errors can quote the Pod.
@@ -198,11 +201,21 @@ func (s *Server) writePodServicesErrorAs(w http.ResponseWriter, err error, st *p
 	var pe *podsvc.ParseError
 	code := 0
 	switch {
-	case errors.Is(err, model.ErrPodLocked), errors.Is(err, model.ErrUserQuotaExceeded), errors.Is(err, sandbox.ErrForeignInstance):
+	case errors.Is(err, model.ErrPodLocked), errors.Is(err, model.ErrPodDeleted), errors.Is(err, model.ErrUserQuotaExceeded), errors.Is(err, sandbox.ErrForeignInstance):
 		s.writeStoreError(w, err)
 		return
 	case errors.Is(err, sandbox.ErrServiceNotFound):
 		code = http.StatusNotFound
+	case errors.Is(err, sandbox.ErrStartupNotApproved):
+		// Mode "all": the owner answers on the card this has opened.
+		body := map[string]any{"error": err.Error(), "code": "startup_not_approved"}
+		if st != nil && st.PodID != "" && owner {
+			body["status"] = st
+		} else if st != nil && st.PodID != "" {
+			body["status"] = st.Live()
+		}
+		writeJSON(w, http.StatusConflict, body)
+		return
 	case errors.Is(err, sandbox.ErrPodNotRunning):
 		code = http.StatusConflict
 	case errors.As(err, &pe):
