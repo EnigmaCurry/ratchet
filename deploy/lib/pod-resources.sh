@@ -564,7 +564,7 @@ pr_report_left() {
                 l="${l#* }"
                 echo "  left $l: could not tell whose it is; if it is this instance's: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
             "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
-            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it and delete it by hand" ;;
+            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it" ;;
             "relinked "*) echo "  left ${l#* } alone: it changed while this ran and no longer leads to $DATA_REAL; look at where it leads" ;;
             "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
             *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;

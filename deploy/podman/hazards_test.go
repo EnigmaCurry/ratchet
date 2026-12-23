@@ -477,7 +477,7 @@ func TestWipeSwapDuringDeletion(t *testing.T) {
 				if !strings.Contains(out, "left "+at+" alone: it changed while this ran") {
 					t.Errorf("the change is not named:\n%s", out)
 				}
-				if strings.Contains(out, "could not delete all of") {
+				if strings.Contains(out, "delete it") || strings.Contains(out, "could not delete all of") {
 					t.Errorf("sent to look in the other directory:\n%s", out)
 				}
 			})
