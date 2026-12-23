@@ -184,6 +184,29 @@ func (m *SandboxManager) dropRunningPod(key string, seq uint64) {
 	}
 }
 
+// dropContainerLocked removes the Pod's containers (removePodContainersLocked) and
+// then forgets the Pod container: its id, and the Pod's place in the quota. One that
+// can still run, because the engine failed or ctx was cancelled, is not forgotten;
+// the error says so. Another instance's container is not the Pod's. Caller must hold
+// ps.mu.
+func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
+	rerr := m.removePodContainersLocked(ctx, ps, pod, ids...)
+	if rerr != nil && !errors.Is(rerr, ErrForeignInstance) {
+		// Podman can answer the removal of a container that is gone with an error
+		// (see ResetPodVM).
+		insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
+		if !errors.Is(err, ErrNotFound) && (err != nil || insp.State.Running) {
+			return fmt.Errorf("remove container: %w", rerr)
+		}
+		rerr = nil
+	}
+	ps.containerID = ""
+	m.clearRunningPod(pod)
+	return rerr
+}
+
+// clearRunningPod gives back pod's place in its owner's quota. Call it only for a
+// container known not to run.
 func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 	m.runningMu.Lock()
 	delete(m.runningPods, podKey(pod))

@@ -516,10 +516,8 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 		if err == nil && insp != nil {
 			stale = insp.ID
 		}
-		m.removePodContainersLocked(ctx, ps, pod, stale)
-		ps.containerID = ""
+		_ = m.dropContainerLocked(ctx, ps, pod, stale)
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		// If a dormant bridge network exists with the opposite Internal mode,

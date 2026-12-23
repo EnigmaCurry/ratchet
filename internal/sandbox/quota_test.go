@@ -178,3 +178,68 @@ func TestRunningPodCountsWhileTheEngineIsSilent(t *testing.T) {
 		t.Fatalf("second Pod once the first crashed: %v", err)
 	}
 }
+
+// TestRunningPodKeepsItsPlace: a use of a running Pod goes wrong at each of its
+// engine calls in turn: it is cancelled, or the engine fails, once or from then on.
+// As long as its container runs, it counts, and is known to the
+// idle reaper.
+func TestRunningPodKeepsItsPlace(t *testing.T) {
+	bg := context.Background()
+	for _, mode := range []string{model.EgressModeOffline, model.EgressModeStandard} {
+		for _, how := range []string{"cancel", "engine error", "engine fails from here on"} {
+			t.Run(mode+", "+how, func(t *testing.T) {
+				for at := int32(1); ; at++ {
+					m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods = 1 })
+					a, b := testPod("a"), testPod("b")
+					a.OwnerUserID, b.OwnerUserID = "u", "u"
+					a.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
+					if err := m.EnsurePodResources(bg, a); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithCancel(bg)
+					var n atomic.Int32
+					hook := func(_, path string) int {
+						if i := n.Add(1); i == at || (i > at && how == "engine fails from here on") {
+							if how != "cancel" {
+								return http.StatusInternalServerError
+							}
+							cancel()
+						}
+						return 0
+					}
+					setHook := func(h func(method, path string) int) {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						f.requestHook = h
+					}
+					setHook(hook)
+					uerr := m.EnsurePodResources(ctx, a)
+					cancel()
+					setHook(nil)
+					if n.Load() < at {
+						if at < 4 {
+							t.Fatalf("only %d engine calls", at-1)
+						}
+						return
+					}
+					runs := func(p model.Pod) bool {
+						c := f.getContainer(PodContainerName(p))
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						return c != nil && c.running
+					}
+					tracked := m.getPodState(podKey(a)).containerID != ""
+					if runs(a) && !tracked {
+						t.Errorf("call %d (%v): the running container is not tracked", at, uerr)
+					}
+					berr := m.EnsurePodResources(bg, b)
+					if runs(a) && runs(b) {
+						t.Errorf("call %d (%v): 2 Pods run with a limit of 1", at, uerr)
+					} else if runs(a) && !errors.Is(berr, model.ErrUserQuotaExceeded) {
+						t.Errorf("call %d: second Pod: %v", at, berr)
+					}
+				}
+			})
+		}
+	}
+}
