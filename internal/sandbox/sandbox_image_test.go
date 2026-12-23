@@ -407,14 +407,15 @@ func TestDerivedLayersOnBase(t *testing.T) {
 
 func TestIsDerivedPodImageTag(t *testing.T) {
 	for tag, want := range map[string]bool{
-		"ratchet-pod-img-a-0123:latest":           true,
-		"localhost/ratchet-pod-img-a-0123:latest": true,
-		"ratchet-pod-img-a-0123":                  true,
-		"localhost:5000/ratchet-pod-img-a:1":      true,
-		"ratchet-sandbox:latest":                  false,
-		"ratchet-pod-img-evil/base:1":             false,
-		"evil/ratchet-pod-img:1":                  false,
-		"localhost:5000/other:ratchet-pod-img-":   false,
+		"ratchet-pod-img-a-0123:latest":              true,
+		"localhost/ratchet-pod-img-a-0123:latest":    true,
+		"docker.io/library/ratchet-pod-img-a:latest": true, // Podman's Docker API
+		"ratchet-pod-img-a-0123":                     true,
+		"localhost:5000/ratchet-pod-img-a:1":         true,
+		"ratchet-sandbox:latest":                     false,
+		"ratchet-pod-img-evil/base:1":                false,
+		"evil/ratchet-pod-img:1":                     false,
+		"localhost:5000/other:ratchet-pod-img-":      false,
 	} {
 		if got := isDerivedPodImageTag(tag); got != want {
 			t.Errorf("isDerivedPodImageTag(%q) = %v, want %v", tag, got, want)
@@ -437,7 +438,7 @@ func TestPurgeDerivedPodImages(t *testing.T) {
 	if err := mgr.EnsurePodResources(ctx, plain); err != nil {
 		t.Fatal(err)
 	}
-	orphan := "localhost/ratchet-pod-img-gone-0000:latest"
+	orphan := "docker.io/library/ratchet-pod-img-gone-0000:latest" // as Podman lists it
 	fd.mu.Lock()
 	fd.images[orphan] = true
 	fd.setFakeImageLocked(orphan, orphan, map[string]string{InstanceLabel: "inst-a"})

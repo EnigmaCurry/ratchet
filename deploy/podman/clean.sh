@@ -6,7 +6,8 @@
 # network, and this instance's Pod containers (ratchet-pod/-fw/-crypt/-du) and
 # per-Pod networks. By default it also wipes the instance data
 # (.ratchet-data-podman/), the Phonon model cache (ratchet-phonon-cache volume)
-# and this instance's Pod workspace volumes; pass --keep-data to keep those so
+# and this instance's Pod workspace volumes and extra-packages images
+# (ratchet-pod-img-*, by label only); pass --keep-data to keep those so
 # `just podman-dev` can resume the same instance.
 #
 # "This instance's" is decided by the label ratchet.instance=<id> that the
@@ -61,7 +62,7 @@ ratchet-phonon-cache volume are kept.
 
   --keep-data   keep the instance data (.ratchet-data-podman/), the Phonon
                 model cache (ratchet-phonon-cache) and this instance's Pod
-                workspace volumes, so `just podman-dev` resumes the same
+                workspace volumes and extra-packages images, so `just podman-dev` resumes the same
                 instance.
   --yes, -y     do not prompt before the destructive full wipe.
 
@@ -103,17 +104,7 @@ fi
 QUADLET_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd/ratchet.container"
 PROD_ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet/ratchet.env"
 prod_data_dirs() {
-    local line src
-    if [[ -r "$QUADLET_UNIT" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            case "$line" in
-                Volume=*:/data|Volume=*:/data:*)
-                    src="${line#Volume=}"
-                    src="${src%%:/data*}"
-                    printf '%s\n' "${src//%h/$HOME}" ;;
-            esac
-        done < "$QUADLET_UNIT"
-    fi
+    pr_quadlet_data_dirs "$QUADLET_UNIT"
     if [[ -n "${RATCHET_PODMAN_DATA_DIR:-}" ]]; then
         printf '%s\n' "$RATCHET_PODMAN_DATA_DIR"
     fi
@@ -148,7 +139,7 @@ if [[ -n "$INSTANCE_ID" && -r "$PROD_ENV_FILE" ]]; then
     done < "$PROD_ENV_FILE"
 fi
 
-# The full wipe ends in rm -rf "$DATA_DIR": refuse a target that is not
+# The full wipe ends in deleting $DATA_DIR: refuse a target that is not
 # plainly a Ratchet data dir (/, $HOME or one of its ancestors, or a non-empty
 # dir with neither an instance-id nor a ratchet.db), so a stray
 # RATCHET_DATA_DIR in the repo .env cannot delete something else.
@@ -163,7 +154,7 @@ fi
 # The full wipe deletes data + workspaces + the model cache; confirm first so a
 # cancelled run changes nothing. --keep-data is non-destructive, so it never asks.
 if [[ "$KEEP_DATA" == "false" && "$ASSUME_YES" == "false" ]]; then
-    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces.\n" "$DATA_DIR" "$PHONON_VOLUME"
+    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$DATA_DIR" "$PHONON_VOLUME"
     printf 'Proceed with the full wipe? [y/N]: '
     read -r ans || ans=""
     if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
@@ -179,6 +170,12 @@ for prod_real in "${prod_reals[@]}"; do
     pr_protect_db "$prod_real/ratchet.db" "the production stack"
 done
 pr_select "$INSTANCE_ID" "$DB_PATH"
+# The full wipe takes the instance id, which is all that tells the images'
+# owner, so select them now and stop if anything could not be listed.
+if [[ "$KEEP_DATA" == "false" ]]; then
+    pr_select_images "$INSTANCE_ID"
+    if ! pr_lists_ok clean false; then exit 1; fi
+fi
 
 # The fixed-name stack pieces, which the prod Quadlet stack uses too: never a
 # container Quadlet manages, and not prod's network while prod is installed.
@@ -189,8 +186,9 @@ if [[ ${#prod_reals[@]} -gt 0 || -e "$QUADLET_UNIT" || -e "$QUADLET_DIR/ratchet-
 fi
 for name in ratchet ratchet-phonon; do
     pr_exists container "$name" || continue
-    unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)"
-    if [[ -n "$unit" ]]; then
+    if ! unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)"; then
+        pr_unreadable container "$name"
+    elif [[ -n "$unit" ]]; then
         echo "  keeping container $name: it is the production stack's (Quadlet unit $unit)"
     else
         PR_CTRS+=("$name")
@@ -215,7 +213,7 @@ mapfile -t vols < <(printf '%s\n' "${PR_VOLS[@]}" | pr_dedup)
 # helpers, Pods and firewall sidecars in dependency order).
 if [[ ${#ctrs[@]} -gt 0 ]]; then
     pr_rm_containers "${ctrs[@]}"
-    echo "  removed containers: ${ctrs[*]}"
+    echo "  removing containers: ${ctrs[*]}"
 else
     echo "  no ratchet containers present"
 fi
@@ -223,28 +221,33 @@ fi
 # Networks: the shared one and this instance's per-Pod networks (containers
 # are gone, so these are free to remove).
 if [[ ${#nets[@]} -gt 0 ]]; then
-    podman network rm "${nets[@]}" >/dev/null 2>&1 || true
-    echo "  removed networks: ${nets[*]}"
+    pr_rm network "${nets[@]}"
+    echo "  removing networks: ${nets[*]}"
 else
     echo "  no ratchet networks present"
 fi
 
 if [[ "$KEEP_DATA" == "true" ]]; then
-    echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes"
+    echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes and images"
 else
     if [[ ${#vols[@]} -gt 0 ]]; then
-        podman volume rm "${vols[@]}" >/dev/null
-        echo "  removed volumes: ${vols[*]}"
+        pr_rm volume "${vols[@]}"
+        echo "  removing volumes: ${vols[*]}"
     fi
+    pr_rm image "${PR_IMGS[@]}"
+    if [[ ${#PR_IMGS[@]} -gt 0 ]]; then echo "  removing images: ${PR_IMGS[*]}"; fi
     if [[ "$PROD_INSTALLED" == "true" ]]; then
         echo "  keeping the $PHONON_VOLUME volume: the production Quadlet stack uses it"
-        rm -rf "$DATA_DIR"
-        echo "  removed: $DATA_DIR"
     else
         podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
-        rm -rf "$DATA_DIR"
-        echo "  removed: $PHONON_VOLUME volume, $DATA_DIR"
+        echo "  removing: $PHONON_VOLUME volume"
     fi
+    echo "  removing: $DATA_DIR"
+    pr_wipe "$DATA_DIR"
 fi
 
+if ! pr_report_left; then
+    echo "==> Done, except for the resources above." >&2
+    exit 1
+fi
 echo "==> Done. Run 'just podman-dev' to start fresh."

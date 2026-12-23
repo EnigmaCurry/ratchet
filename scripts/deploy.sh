@@ -35,8 +35,9 @@ source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 # reset/destroy flags (taken out of the arguments passed on to compose):
 #   --legacy  also remove unlabelled workspace volumes of ownerless Pods, whose
 #             names are the slug alone and could be another stack's
-#   --force   (Compose) go ahead when the instance id and database cannot be
-#             read from the ratchet-data volume
+#   --force   go ahead when the engine cannot list this instance's resources,
+#             or (Compose) when the instance id and database cannot be read
+#             from the ratchet-data volume
 LEGACY="false"
 FORCE="false"
 if [[ "$ACTION" == "reset" || "$ACTION" == "destroy" ]]; then
@@ -115,12 +116,48 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             pr_protect_db "$dev_real/ratchet.db" "the dev stack"
         done
         pr_select "$id" "$DATA_DIR/ratchet.db"
+        pr_note_env_id
+    }
+    # podman_refuse_other_stack — refuse when the installed Quadlet units (whose
+    # names are fixed, so there is one stack per user) run another data
+    # directory, or one that cannot be told: stopping and removing them would
+    # take down that instance.
+    podman_refuse_other_stack() {
+        local unit_dir want have n found="false" unit="$QUADLET_DIR/ratchet.container"
+        want="$(pr_real "$DATA_DIR")"
+        while IFS= read -r unit_dir; do
+            found="true"
+            have="$(pr_real "$unit_dir")"
+            if [[ "${have:-${unit_dir%/}}" != "${want:-${DATA_DIR%/}}" ]]; then
+                echo "Error: the installed Quadlet stack keeps its data in ${unit_dir}, not ${DATA_DIR}: it is another instance's; refusing to ${ACTION}." >&2
+                echo "       Set RATCHET_PODMAN_DATA_DIR=${unit_dir} to ${ACTION} that instance." >&2
+                exit 1
+            fi
+        done < <(pr_quadlet_data_dirs "$unit")
+        [[ "$found" == "false" ]] || return 0
+        if [[ -e "$unit" ]]; then
+            echo "Error: cannot tell which data directory the installed Quadlet stack uses (no Volume=DIR:/data in ${unit}); refusing to ${ACTION}: it could be another instance's." >&2
+            exit 1
+        fi
+        for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
+            [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]] || continue
+            echo "Error: container ${n} is managed by Quadlet but ${unit} is missing, so its data directory cannot be told; refusing to ${ACTION}: it could be another instance's." >&2
+            echo "       If it is this instance's, remove it first: podman rm -f ${n}" >&2
+            exit 1
+        done
     }
     podman_list_pods() {
         local n
         for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
         for n in "${PR_NETS[@]}"; do echo "  network   $n"; done
         for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
+        for n in "${PR_IMGS[@]}"; do echo "  image     $n"; done
+    }
+    podman_remove_selected() {
+        pr_rm_containers "${PR_CTRS[@]}"
+        pr_rm network "${PR_NETS[@]}"
+        pr_rm volume "${PR_VOLS[@]}"
+        pr_rm image "${PR_IMGS[@]}"
     }
     podman_refuse_unsafe_wipe() {
         local why
@@ -200,60 +237,79 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         reset)
             check_protection
             echo "Reset ${RATCHET_PROJECT_NAME:-ratchet} on rootless Podman: delete the database,"
-            echo "all users/passkeys, bots, pods and their workspaces. Keeps the data dir's tls/"
+            echo "all users/passkeys, bots, pods, their workspaces and images. Keeps the data dir's tls/"
             echo "(certificate + acme-dns registration)."
             podman_refuse_unsafe_wipe
-            # This stack's Pod containers, networks and workspace volumes only.
+            podman_refuse_other_stack
+            # This stack's Pod containers, networks, workspace volumes and images
+            # only; the images now, as the wipe below takes the instance id.
             podman_select_pods
+            pr_select_images "$PR_ID"
+            pr_lists_ok "$ACTION" "$FORCE" || exit 1
             pr_settle_legacy_vols
-            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} )) -gt 0 ]]; then
+            pr_print_id
+            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Pod resources to delete:"
                 podman_list_pods
             fi
             confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet}?"
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
-            [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
-            [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
-            [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null || true
-            find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + 2>/dev/null || true
+            podman_remove_selected
+            if [[ -d "$DATA_DIR" ]]; then
+                find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_DIR")
+            fi
+            if ! pr_report_left; then
+                echo "==> Reset done, except for the resources above." >&2
+                exit 1
+            fi
             echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
             exit 0 ;;
         destroy)
             check_protection
             podman_refuse_unsafe_wipe
+            podman_refuse_other_stack
             # This stack's Pod containers, networks and workspace volumes, plus
             # the Quadlet stack's own fixed names (exact, never a prefix).
             podman_select_pods
+            pr_select_images "$PR_ID"
+            pr_lists_ok "$ACTION" "$FORCE" || exit 1
+            pr_print_id
             # The fixed names only when Quadlet manages them: a dev.sh stack
             # uses the same names and is not this stack's.
+            other_stack="false"
             for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
                 pr_exists container "$n" || continue
                 if [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]]; then
                     PR_CTRS+=("$n")
                 else
                     echo "  keeping container $n: not managed by Quadlet (a dev.sh stack's?)"
+                    other_stack="true"
                 fi
             done
-            for n in ratchet-net ratchet-control; do
-                pr_exists network "$n" && PR_NETS+=("$n")
-            done
             pr_settle_legacy_vols
-            for n in ratchet-phonon-cache ratchet-hf-cache; do
-                pr_exists volume "$n" && PR_VOLS+=("$n")
-            done
-            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} )) -gt 0 ]]; then
+            # That stack shares these networks and the Phonon model cache too.
+            if [[ "$other_stack" == "true" ]]; then
+                echo "  keeping networks ratchet-net and ratchet-control and volume ratchet-phonon-cache: that stack uses them too"
+            else
+                for n in ratchet-net ratchet-control; do
+                    if pr_exists network "$n"; then PR_NETS+=("$n"); fi
+                done
+                if pr_exists volume ratchet-phonon-cache; then PR_VOLS+=(ratchet-phonon-cache); fi
+            fi
+            if pr_exists volume ratchet-hf-cache; then PR_VOLS+=(ratchet-hf-cache); fi
+            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Resources to delete:"
                 podman_list_pods
             fi
             confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_DIR} (including the TLS certificate)?"
             bash ./deploy/podman/install.sh uninstall
-            [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
-            [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
-            [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null 2>&1 || true
-            mapfile -t imgs < <(podman image ls --format '{{.Repository}}:{{.Tag}}' | grep -E '^(localhost/)?ratchet-pod-img-' || true)
-            [[ ${#imgs[@]} -gt 0 ]] && podman image rm "${imgs[@]}" >/dev/null 2>&1 || true
-            rm -rf "$DATA_DIR"
+            podman_remove_selected
+            pr_wipe "$DATA_DIR"
+            if ! pr_report_left; then
+                echo "==> Destroy done, except for the resources above." >&2
+                exit 1
+            fi
             echo "==> Destroy complete."
             exit 0 ;;
         *)
@@ -441,7 +497,8 @@ dc() {
 # Pod sandboxes are created by Ratchet through the Docker API (not Compose),
 # so `compose down` never removes them. select_pod_resources picks this
 # stack's own (pod-resources.sh) from its ratchet-data volume: the Pod
-# containers, networks and workspace volumes labelled with its instance id,
+# containers, networks and workspace volumes labelled with its instance id
+# (the callers add its images with pr_select_images),
 # and unlabelled ones named after a Pod in its database (read with the local
 # sqlite3), never by name prefix, so other instances and test runs on the same
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
@@ -458,6 +515,7 @@ select_pod_resources() {
             exit 1
         fi
         echo "  warning: cannot list volumes; --force: going ahead without removing any Pod resources"
+        pr_by_hand_hint
         return 0
     fi
     local vols=()
@@ -468,6 +526,7 @@ select_pod_resources() {
             exit 1
         fi
         echo "  warning: ${#vols[@]} ratchet-data volumes for project ${PROJECT} (${vols[*]}); --force: going ahead without removing any Pod resources"
+        pr_by_hand_hint
         return 0
     fi
     vol="${vols[0]:-}"
@@ -507,6 +566,7 @@ select_pod_resources() {
             exit 1
         fi
         echo "  warning: cannot read the ${vol} volume; --force: going ahead without removing any Pod resources"
+        pr_by_hand_hint
         rm -rf "$tmp"
         return 0
     fi
@@ -514,6 +574,7 @@ select_pod_resources() {
         tar xf "$tmp/data.tar" -C "$tmp" 2>/dev/null || true
     fi
     pr_select "$id" "$tmp/ratchet.db"
+    pr_note_env_id
     pr_settle_legacy_vols
     rm -rf "$tmp"
 }
@@ -523,13 +584,14 @@ list_pod_resources() {
     for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
     for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
     for n in "${PR_NETS[@]}"; do echo "  network   $n"; done
+    for n in "${PR_IMGS[@]}"; do echo "  image     $n"; done
 }
 
 remove_pod_resources() {
-    [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
-    [[ ${#PR_VOLS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" volume rm "${PR_VOLS[@]}" >/dev/null
-    [[ ${#PR_NETS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" network rm "${PR_NETS[@]}" >/dev/null
-    return 0
+    pr_rm_containers "${PR_CTRS[@]}"
+    pr_rm volume "${PR_VOLS[@]}"
+    pr_rm network "${PR_NETS[@]}"
+    pr_rm image "${PR_IMGS[@]}"
 }
 
 active_target_label() {
@@ -632,15 +694,25 @@ case "$ACTION" in
     destroy)
         check_protection
         select_pod_resources
+        pr_select_images "$PR_ID"
+        pr_lists_ok "$ACTION" "$FORCE" || exit 1
+        pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
             printf '%s\n' "$pods"
         fi
         confirm "Destroy ALL ${PROJECT} containers AND persistent volumes (including the TLS certificate) on $(active_target_label)?"
-        dc down -v "$@"
+        # Stop the stack, remove the Pod resources, and only then the volumes:
+        # the instance id is in one of them.
+        dc down
         remove_pod_resources
+        dc down -v "$@" || PR_LEFT+=("stack ${PROJECT}")
         rm -f "$OVERRIDE_FILE"
+        if ! pr_report_left; then
+            echo "==> Destroy done, except for the resources above." >&2
+            exit 1
+        fi
         ;;
     reset)
         # Start over with an empty instance but keep /data/tls (acme-dns
@@ -648,8 +720,11 @@ case "$ACTION" in
         # or certificate order is needed. Model caches are kept too.
         check_protection
         echo "Reset ${PROJECT} on $(active_target_label): delete the database, all users/passkeys,"
-        echo "bots, pods and their workspaces. Keeps /data/tls (certificate + acme-dns registration)."
+        echo "bots, pods, their workspaces and images. Keeps /data/tls (certificate + acme-dns registration)."
         select_pod_resources
+        pr_select_images "$PR_ID"
+        pr_lists_ok "$ACTION" "$FORCE" || exit 1
+        pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
@@ -660,8 +735,13 @@ case "$ACTION" in
         remove_pod_resources
         echo "==> Wiping ratchet-data volume (keeping /data/tls)..."
         dc run --rm --no-deps -T --entrypoint sh ratchet -c \
-            'find /data -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + && ls -A /data'
+            'find /data -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + && ls -A /data' ||
+            PR_LEFT+=("data the ratchet-data volume")
         dc down --remove-orphans >/dev/null 2>&1 || true
+        if ! pr_report_left; then
+            echo "==> Reset done, except for the resources above." >&2
+            exit 1
+        fi
         echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
         ;;
     status|ps)

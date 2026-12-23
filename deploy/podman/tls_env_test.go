@@ -68,7 +68,7 @@ func runInstallIn(t *testing.T, dir, envFile string, args ...string) (ratchetEnv
 	cmd := exec.Command(bash, append([]string{script, "install", "--port", "8443"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = []string{
-		"PATH=" + bin, "HOME=" + home, "USER=" + user, "STUB_LOG=" + log,
+		"PATH=" + bin, "HOME=" + home, "TMPDIR=" + dir, "USER=" + user, "STUB_LOG=" + log,
 		"ENV_FILE=" + write(".env", envFile, 0o600),
 		"RATCHET_SUBUID_FILE=" + subids, "RATCHET_SUBGID_FILE=" + subids,
 		"RATCHET_CGROUP_V2_FILE=" + filepath.Join(dir, "none"),

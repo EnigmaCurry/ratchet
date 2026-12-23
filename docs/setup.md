@@ -463,8 +463,8 @@ self-signed TLS on `:8443`) is described in
 | `just reinstall` | Build updated images and recreate containers in place (keeping live traffic up during build and keeping all volumes) |
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
-| `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
-| `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just reset` | Start over with an empty instance: delete the database, passkeys, pods, their `ratchet-ws-*` workspaces and extra-packages images, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
+| `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces, networks and extra-packages images (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
 | `just bootstrap` | Print a one-time passkey enrollment URL |
 | `just llm` | Run `ratchet llm` inside the control-plane container (stdin-safe for `--api-key-stdin`) |
 | `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
@@ -484,7 +484,31 @@ pods (`--force` goes ahead without removing any pod resources). On rootless
 Podman, the dev stack's resources are protected too: both commands refuse
 when the dev stack shares the instance id or data directory, and destroy
 removes the `ratchet`/`ratchet-phonon`/`ratchet-transcribe`/`ratchet-socket-proxy`
-containers only when Quadlet manages them.
+containers only when Quadlet manages them (else it also keeps the
+`ratchet-net` and `ratchet-control` networks and the Phonon model cache, which
+the other stack shares). Both also refuse when the installed Quadlet units use
+another data directory than the one being destroyed or reset, or when it
+cannot be told which one a Quadlet-managed stack uses.
+
+Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
+this instance's id. They never remove another instance's, nor
+unlabelled ones built before the label existed: they name those, with the
+command to remove them once no instance on the host needs them. If the
+instance id cannot be read (no data directory or `ratchet-data` volume, or no
+`instance-id` in it), nothing is removed by label, and the command says how to
+find and remove the resources by hand. `RATCHET_INSTANCE_ID` is never used to
+select, since stacks can share one `.env`: if you set it, remove what carries
+that label by hand.
+
+Both print the instance id. If the container engine cannot list some of the
+instance's resources, they stop before removing anything, since the id those
+are found by would be lost (`--force` goes ahead, printing the commands to find
+them). If a resource cannot be removed, say an image another container uses,
+or the engine cannot say whose it is, or the data cannot be deleted, they finish the rest, then name what is left, with the command to remove it, and
+exit with an error.
+
+`just uninstall` on Podman and `just podman-uninstall` remove the installed
+Quadlet units whatever data directory `.env` names; the data is kept.
 
 `just help` lists every recipe.
 
