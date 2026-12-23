@@ -216,26 +216,27 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	}
 
 	// 5. Whitelisted code interpreters (Safe Subset (g)): ONLY `INTERP FILE [args]`
-	// with no flags before FILE and no piped/redirected stdin.
-	if isWhitelistedInterpreter(prog) {
+	// with no flags before FILE and no piped/redirected stdin. The reasons use the
+	// plain name: whatever follows a version is the command's own text.
+	if name := interpreterName(prog); name != "" {
 		if hasPipeOrStdin {
-			p.failOpaque(fmt.Sprintf("pipes or redirects standard input into %s", prog))
+			p.failOpaque(fmt.Sprintf("pipes or redirects standard input into %s", name))
 			return
 		}
 		if len(words) < 2 {
-			p.failOpaque(fmt.Sprintf("interactive or standard-input %s invocation", prog))
+			p.failOpaque(fmt.Sprintf("interactive or standard-input %s invocation", name))
 			return
 		}
 		if words[1].dynamic {
-			p.failOpaque(fmt.Sprintf("%s uses a dynamic option or script path", prog))
+			p.failOpaque(fmt.Sprintf("%s uses a dynamic option or script path", name))
 			return
 		}
 		if words[1].text == "" || strings.HasPrefix(words[1].text, "-") {
-			p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", prog, words[1].text))
+			p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", name, words[1].text))
 			return
 		}
-		if subcommandInterpreters[interpreterName(prog)] && !strings.ContainsAny(words[1].text, "./") {
-			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./ in front", prog, words[1].text))
+		if subcommandInterpreters[name] && !strings.ContainsAny(words[1].text, "./") {
+			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./ in front", name, words[1].text))
 			return
 		}
 		p.recordExecutedCommand(words, hasSlash, true)

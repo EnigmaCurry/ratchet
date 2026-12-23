@@ -126,18 +126,21 @@ func TestAWriterAloneAsks(t *testing.T) {
 		"git clone https://h/x":  "Runs git clone, which writes files; the gate does not check where they go. Only an allow rule",
 		"git -C d worktree list": "Runs git worktree, which can write files; ",
 		"go -C d install ./a":    "Runs go install, which writes files; ",
-		"go -C d \"$X\"":         "Runs go with a variable or wildcard ($X) that could be install, which writes files; ",
+		"go -C d \"$X\"":         `Runs go with a variable or wildcard ("$X") that could be install, which writes files; `,
 		"kubectl -n x cp p:/a b": "Runs kubectl cp, which writes files; ",
 		"sort -o f a":            "Runs sort with -o, which writes files; ",
 		"sort --output=f a":      "Runs sort with --output, which writes files; ",
-		"sort -T d a":            "Runs sort with -T, which is not on the gate's list of options that write no files; ",
+		"sort -T d a":            `Runs sort with "-T", which is not on the gate's list of options that write no files; `,
 		"uniq a b":               "Runs uniq with two file names, which writes files; ",
-		"sort *.txt":             "Runs sort with a variable or wildcard (*.txt) that could make it write files; the gate does not check where they go.",
+		"sort *.txt":             `Runs sort with a variable or wildcard ("*.txt") that could make it write files; the gate does not check where they go.`,
 		"curl -so f https://h/x": "Runs curl with -o, which writes files; ",
-		"curl *":                 "Runs curl with a variable or wildcard (*) that could make it write files; the gate does not check where they go.",
-		"sort $X; git status":    "Runs sort with a variable or wildcard ($X) that could make it write files, in the same command as git; ",
+		"sort '--x (((' a":       `Runs sort with "--x (((", which is not on the gate's list`,
+		"python3.13":             "Interactive or standard-input python invocation. ",
+		"node0'((('":             "Interactive or standard-input node invocation. ",
+		"curl *":                 `Runs curl with a variable or wildcard ("*") that could make it write files; the gate does not check where they go.`,
+		"sort $X; git status":    `Runs sort with a variable or wildcard ("$X") that could make it write files, in the same command as git; `,
 	} {
-		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque != strings.Contains(cmd, "; git") || !strings.HasPrefix(d.Reason, want) {
+		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque != (strings.Contains(cmd, "; git") || strings.HasPrefix(want, "Interactive")) || !strings.HasPrefix(d.Reason, want) {
 			t.Errorf("%q: %s", cmd, d.Reason)
 		}
 	}

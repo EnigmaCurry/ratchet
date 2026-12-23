@@ -502,7 +502,7 @@ func writesFiles(prog string, words []parsedWord) string {
 			case w.text == "install":
 				return prog + " install, which writes files"
 			case !isFixedWord(w):
-				return prog + " with a variable or wildcard (" + w.text + ") that could be install, which writes files"
+				return fmt.Sprintf("%s with a variable or wildcard (%q) that could be install, which writes files", prog, w.text)
 			case !strings.HasPrefix(w.text, "-") && !strings.HasPrefix(w.text, "+"):
 				if !options {
 					return "" // another subcommand
@@ -603,7 +603,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) string
 		if curlFileOptions[name] && prog == "curl" || name == "-o" || name == "--output" {
 			return prog + " with " + name + ", which writes files"
 		}
-		return prog + " with " + name + ", which is not on the gate's list of options that write no files"
+		return fmt.Sprintf("%s with %q, which is not on the gate's list of options that write no files", prog, name)
 	}
 	var writing map[string]bool
 	if prog == "curl" {
@@ -618,7 +618,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) string
 			continue
 		}
 		if !isFixedWord(w) {
-			return prog + " with a variable or wildcard (" + w.text + ") that could make it write files"
+			return fmt.Sprintf("%s with a variable or wildcard (%q) that could make it write files", prog, w.text)
 		}
 		if prog == "curl" {
 			if n := curlPrintsTo(words, at); n > 0 {
