@@ -2889,21 +2889,23 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 // extraction. So a Pod has the archive's approval mode, firewall,
 // env and packages before it has the archive's start-up files, however the import
 // ends and whatever starts the Pod meanwhile. When the image with the packages
-// cannot be built the files are restored all the same, but no restored script
-// runs (the error is a *model.ImportPackagesError): the next start, which
-// builds the image again, runs it.
+// cannot be built the files are restored all the same, but no restored script or
+// service runs (the error is a *model.ImportPackagesError): the next start, which
+// builds the image again, runs them.
 //
 // The upload ends with ctx, and the import with it; what follows does not: with
 // the build and the bootstrap it can take longer than a client or proxy waits.
 //
 // After a successful extraction bootstrap is re-run so restored standard
 // directories, `chmod 700 .ssh`, `mise reshim`, and a restored
-// `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
+// `etc/bootstrap.sh` (in mode "all": once approved) apply immediately. The
+// autostart services wait for that: none starts during the import.
 func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) (model.PodReader, error)) error {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
 	ps := m.getPodState(podKey(pod))
+	defer m.services().holdBoot(pod)()
 	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
 	containerID, err := m.ensureLocked(lctx, ps, pod)
@@ -3030,10 +3032,13 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		if pb != nil {
 			m.failBootLocked(lctx, ps, containerID, pb.status, pb, err)
 		}
+		m.services().takeBoot(pod, containerID) // as after a start that failed
 		return err
 	}
 	if pb != nil {
 		m.finishBootLocked(lctx, ps, pod, containerID, pb.status)
+	} else {
+		m.services().noteImported(pod, containerID)
 	}
 	return nil
 }

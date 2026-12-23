@@ -235,6 +235,10 @@ type serviceSupervisor struct {
 
 	bootMu  sync.Mutex
 	pending map[string]string // pod key -> container id booted, not yet autostarted
+	// again is the pending container when its autostart ran once already
+	// (noteImported); holds counts the imports that keep a boot pending.
+	again map[string]string
+	holds map[string]int
 
 	flightMu sync.Mutex
 	inflight map[string]bool // pod key -> a tick is running
@@ -269,6 +273,7 @@ func (sv *serviceSupervisor) forget(pod model.Pod) {
 	sv.mu.Unlock()
 	sv.bootMu.Lock()
 	delete(sv.pending, k)
+	delete(sv.again, k)
 	sv.bootMu.Unlock()
 }
 
@@ -279,6 +284,55 @@ func (sv *serviceSupervisor) noteBoot(pod model.Pod, cid string) {
 	sv.bootMu.Lock()
 	sv.pending[podKey(pod)] = cid
 	sv.bootMu.Unlock()
+}
+
+// holdBoot keeps the Pod's autostart pending until release: during an import the
+// container can run while its services file is not there yet, or only in part.
+func (sv *serviceSupervisor) holdBoot(pod model.Pod) (release func()) {
+	k := podKey(pod)
+	sv.bootMu.Lock()
+	defer sv.bootMu.Unlock()
+	if sv.holds == nil {
+		sv.holds = map[string]int{}
+	}
+	sv.holds[k]++
+	return func() {
+		sv.bootMu.Lock()
+		defer sv.bootMu.Unlock()
+		if sv.holds[k]--; sv.holds[k] <= 0 {
+			delete(sv.holds, k)
+		}
+	}
+}
+
+func (sv *serviceSupervisor) bootHeld(pod model.Pod) bool {
+	sv.bootMu.Lock()
+	defer sv.bootMu.Unlock()
+	return sv.holds[podKey(pod)] > 0
+}
+
+// noteImported queues cid's autostart for the services file an import has just
+// restored, also when the container ran before and has autostarted already:
+// what runs then goes on, what does not is started.
+func (sv *serviceSupervisor) noteImported(pod model.Pod, cid string) {
+	k := podKey(pod)
+	sv.bootMu.Lock()
+	defer sv.bootMu.Unlock()
+	if sv.pending[k] == cid {
+		return
+	}
+	if sv.again == nil {
+		sv.again = map[string]string{}
+	}
+	sv.pending[k], sv.again[k] = cid, cid
+}
+
+// ranBefore reports whether the pending boot of cid is noteImported's.
+func (sv *serviceSupervisor) ranBefore(pod model.Pod, cid string) bool {
+	sv.bootMu.Lock()
+	defer sv.bootMu.Unlock()
+	k := podKey(pod)
+	return cid != "" && sv.again[k] == cid
 }
 
 // bootNow runs one supervision step that may consume a pending boot. Only
@@ -300,6 +354,7 @@ func (sv *serviceSupervisor) takeBoot(pod model.Pod, cid string) bool {
 	k := podKey(pod)
 	if sv.pending[k] == cid && cid != "" {
 		delete(sv.pending, k)
+		delete(sv.again, k)
 		return true
 	}
 	return false
@@ -348,8 +403,19 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 		return
 	}
 	if sv.pendingFor(p.pod, cid) {
-		if !allowBoot || sv.now().Before(p.bootNext) {
+		if !allowBoot || sv.bootHeld(p.pod) || sv.now().Before(p.bootNext) {
 			return // the supervision loop runs the boot
+		}
+		if sv.ranBefore(p.pod, cid) {
+			p.bootFails = 0
+			if !p.reconciled {
+				// Ratchet restarted just before the import: find what runs, so as
+				// not to start it twice.
+				if sv.reconcileLocked(ctx, p); !p.reconciled {
+					p.bootNext = sv.now().Add(svcBackoffBase)
+					return
+				}
+			}
 		}
 		sv.takeBoot(p.pod, cid)
 		p.reconciled = true

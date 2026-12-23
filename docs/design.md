@@ -1028,11 +1028,18 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   setting its owner saves meanwhile counts. An import that fails later leaves the
   settings in place, and its error names those it stored (not with
   `rollback_on_error`, which deletes the Pod). When the image with the packages
-  cannot be built, the files are restored but no restored script runs:
-  the next start builds the image again and runs it. The answer says so in
+  cannot be built, the files are restored but no restored script or service runs:
+  the next start builds the image again and runs them. The answer says so in
   `warnings`, with the build error. The resource limits (CPU, memory) are applied
   last, after the restored `bootstrap.sh` ran: with them a Pod can be over its owner's quota, which must not keep
   a backup from being restored.
+- **Services after files:** no autostart service starts while an import runs, not
+  even one of a container that has just booted. They start as at a Pod start when
+  the import's last bootstrap is done (in mode `all`: once `services.toml` is
+  approved), also in a Pod that ran before: a service that runs goes on, with the
+  definition it was started with, and one that does not, also one stopped by hand,
+  is started. After an import that failed they start from the files that are
+  there; after a `bootstrap.sh` that failed they wait for the next Pod start.
 - **The client may give up:** only the upload ends with the request. What follows
   (settings, image build, extraction, `bootstrap.sh`, bots and chats) goes on
   without it, for at most an hour until the bootstrap is done, so a proxy that
