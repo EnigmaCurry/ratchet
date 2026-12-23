@@ -102,33 +102,36 @@ func (m *SandboxManager) forgetBootFailed(ids map[string]bool) {
 func (m *SandboxManager) forgetBootUnrun(ids map[string]bool) {
 	m.bootFailedMu.Lock()
 	defer m.bootFailedMu.Unlock()
-	for id := range ids {
-		delete(m.bootUnrun, id)
+	for pod, cid := range m.bootUnrun {
+		if ids[cid] {
+			delete(m.bootUnrun, pod)
+		}
 	}
 }
 
 // KeepBootUnrun remembers whether the running container started without its
 // bootstrap.sh. Call it when mode "all" is turned off, before the approvals are
 // dropped: should the mode come back while that container runs, BootFileUnrun
-// answers from it. A Ratchet restart in between forgets it.
+// answers from it. Without an answer from the engine nothing is remembered, and a
+// Ratchet restart in between forgets it: the file then waits for the next start.
 func (m *SandboxManager) KeepBootUnrun(ctx context.Context, pod model.Pod) {
-	g := m.getBootGate()
-	cid, err := m.runningContainer(ctx, pod)
-	if g == nil || err != nil || cid == "" {
-		return
-	}
 	unrun := false
-	for _, h := range g.HeldBoot(ctx, pod, cid) {
-		unrun = unrun || h.Kind == model.BootFileBootstrap
+	cid, err := m.runningContainer(ctx, pod)
+	if g := m.getBootGate(); g != nil && err == nil && cid != "" {
+		for _, h := range g.HeldBoot(ctx, pod, cid) {
+			unrun = unrun || h.Kind == model.BootFileBootstrap
+		}
 	}
 	m.bootFailedMu.Lock()
 	defer m.bootFailedMu.Unlock()
+	if !unrun {
+		delete(m.bootUnrun, podKey(pod))
+		return
+	}
 	if m.bootUnrun == nil {
-		m.bootUnrun = map[string]bool{}
+		m.bootUnrun = map[string]string{}
 	}
-	if m.bootUnrun[cid] = unrun; !unrun {
-		delete(m.bootUnrun, cid)
-	}
+	m.bootUnrun[podKey(pod)] = cid
 }
 
 // BootFileUnrun reports whether container cid started without a start-up file
@@ -139,7 +142,7 @@ func (m *SandboxManager) BootFileUnrun(ctx context.Context, pod model.Pod, cid, 
 	}
 	m.bootFailedMu.Lock()
 	defer m.bootFailedMu.Unlock()
-	return m.bootUnrun[cid]
+	return cid != "" && m.bootUnrun[podKey(pod)] == cid
 }
 
 // bootHeldFor lists the start-up files container cid did not run: those the
@@ -453,6 +456,7 @@ func (m *SandboxManager) runApprovedBootstrap(ctx context.Context, pod model.Pod
 		delete(m.bootApproved, cid)
 		m.bootExecMu.Unlock()
 	}()
+	m.forgetBootUnrun(map[string]bool{cid: true}) // it runs now
 	return m.runBootstrapScript(ctx, pod, cid, approvedBootstrapCmd(bootstrapScriptTimeout, path))
 }
 
