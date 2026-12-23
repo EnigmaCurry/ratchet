@@ -299,6 +299,57 @@ func TestExportPacksOnlyTheServersManifest(t *testing.T) {
 	}
 }
 
+// TestExportHandsOverTheManifest: the script gets the manifest and the word for
+// it, and a Pod start during the export leaves the staged archive alone.
+func TestExportHandsOverTheManifest(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("manifest")
+	for _, c := range []struct{ manifest, flag string }{{`{"pod":{}}`, "manifest"}, {"", ""}} {
+		during := int32(-1)
+		dst := writerFunc(func(p []byte) (int, error) {
+			during = m.getPodState(podKey(pod)).staging.Load()
+			return len(p), nil
+		})
+		if err := m.ExportWorkspace7z(context.Background(), pod, []byte(c.manifest), dst); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		args, stdin := f.exportArgs, f.exportStdin
+		f.mu.Unlock()
+		if len(args) != 2 || !strings.HasPrefix(args[0], "/workspace/.ratchet/export-") || args[1] != c.flag || stdin != c.manifest {
+			t.Errorf("manifest %q: arguments %q, stdin %q", c.manifest, args, stdin)
+		}
+		if during != 1 {
+			t.Errorf("staging = %d during the export", during)
+		}
+	}
+}
+
+// TestImportOverAFolderThatStays (the security checker's case): a bot plants a
+// folder that cannot be removed where the cleanup of old imports looks.
+func TestImportOverAFolderThatStays(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can remove it")
+	}
+	run := scriptRunner(t)
+	src, dst := t.TempDir(), t.TempDir()
+	putFile(t, src, "a.txt", "a")
+	backup, _ := run(src, exportWorkspace7zScript, "{}", filepath.Join(src, ".ratchet", "export-1.7z"), "manifest")
+	putFile(t, dst, ".ratchet/import-x/file", "x")
+	planted := filepath.Join(dst, ".ratchet", "import-x")
+	if err := os.Chmod(planted, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(planted, 0o755) })
+	staged := filepath.Join(dst, ".ratchet", "import-1.7z")
+	if out, code := run(dst, importStageScript, backup, staged, "1000"); code != 0 || out != "file 2\n{}" {
+		t.Errorf("stage: exit %d, output %q", code, out)
+	}
+	if _, code := run(dst, importExtractScript, "", staged); code != 0 {
+		t.Errorf("extract: exit %d", code)
+	}
+}
+
 // TestImportWithAFolderAtTheManifestPath (the security checker's case): it is the
 // Pod's own, and stays.
 func TestImportWithAFolderAtTheManifestPath(t *testing.T) {

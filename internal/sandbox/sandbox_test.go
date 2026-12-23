@@ -125,6 +125,8 @@ type fakeDocker struct {
 
 	sevenzOutput  []byte
 	sevenzMissing bool
+	exportArgs    []string // of exportWorkspace7zScript
+	exportStdin   string
 	// staged is the archive of importStageScript, which prints importManifest
 	// ("": "none"). The extraction writes importBoot
 	// as bootstrap.sh.
@@ -1827,6 +1829,7 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	}
 	if strings.Contains(script, "# ratchet-export") {
 		f.mu.Lock()
+		f.exportArgs, f.exportStdin = append([]string(nil), cmd[4:]...), string(stdin)
 		missing := f.sevenzMissing
 		out := append([]byte(nil), f.sevenzOutput...)
 		f.mu.Unlock()

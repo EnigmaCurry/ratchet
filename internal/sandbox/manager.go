@@ -2805,7 +2805,7 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, m
 // this succeeds.
 const importStageScript = `# ratchet-import-stage
 ` + find7zSh + `mkdir -p /workspace/.ratchet
-rm -rf /workspace/.ratchet/import-*
+rm -rf /workspace/.ratchet/import-* 2>/dev/null || true # a bot can plant what does not go
 find /workspace/.ratchet -maxdepth 1 -name 'export-*' -mmin +60 -delete 2>/dev/null || true
 trap 'rm -rf "$tmp" "$tmp.d"' EXIT INT TERM
 cat > "$tmp"
