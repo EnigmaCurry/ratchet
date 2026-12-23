@@ -12,6 +12,11 @@ mark	'cp' "a" *	cp a b
 mark	/bin/cp *	/bin/cp a b
 mark	./*	./cp a b
 mark	gcp *	gcp a b
+mark	gcc-ar *	gcc-ar rcs b a
+mark	aarch64-linux-gnu-ar *	aarch64-linux-gnu-ar rcs b a
+mark	llvm-ar-19 *	llvm-ar-19 rcs b a
+mark	tar-1.35 *	tar-1.35 xf a
+mark	zstdcat *	zstdcat a.zst -o b
 mark	FOO=1 cp *	FOO=1 cp a b
 mark	FOO='a b' cp *	FOO='a b' cp a b
 mark	cp * > /tmp/log	cp a b > /tmp/log
@@ -41,6 +46,8 @@ mark	kubectl -n x *	kubectl -n x cp p:/a b
 -	make *
 -	make*
 -	cat *
+-	sha1sum *
+-	gcc-nm-14 *
 -	cpu*
 -	rm /tmp/?*
 -	ls * > /tmp/cp

@@ -386,7 +386,7 @@ ask	rm -vrf src
 ask	rm -rf -- src
 ask	rm -rf -- /tmp/a
 run	unlink f
-run	shred -u f
+ask	shred -u f
 ask	truncate -s 0 f
 run	> f
 run	: > f

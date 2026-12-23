@@ -36,6 +36,7 @@ var writerCommands = []string{
 	"7z x a", "7za x a", "7zr x a", "zip a b", "dpkg -x a b", "dpkg-deb -x a b", "sort -o b a", "shuf -ob a", "split a", "csplit a 1", "uniq a b", "iconv -o b a", "sort $X", "gsort --outp=b a",
 	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl \"\" cp p:/a b", "kubectl - cp p:/a b", "kubectl {cp,x} b", "kubectl --context $X cp p:/a b", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "cargo +nightly $X a", "cargo -q $X a",
 	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
+	"uncompress c.Z", "zstdmt -d a.zst -o b", "zstdcat a.zst -o b", "pzstd a", "lz4c -d a b", "lz4cat a.lz4 b", "p7zip a", "rename.ul a b c", "gcc-ar rcs b a", "llvm-ar-19 x a", "aarch64-linux-gnu-ar rcs b a", "x86_64-linux-gnu-gcc-ar-14 rcs b a", "ptar -cf b a", "gpgtar -x a", "gio copy a b", "rclone copy a b", "gzexe a", "bzexe a", "savelog a", "fallocate -l 9 a", "tar-1.35 xf a", "go1.22 install ./a",
 	"/bin/cp a b", "FOO=1 cp a b", "'cp' a b", "c\"p\" a b",
 }
 
@@ -125,6 +126,45 @@ func TestAWriterAloneAsks(t *testing.T) {
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque || !strings.HasPrefix(d.Reason, want) {
 			t.Errorf("%q: %s", cmd, d.Reason)
+		}
+	}
+}
+
+// TestDeletingProgramsAreReadAsRm: unlink like rm, shred and rimraf like rm -r.
+func TestDeletingProgramsAreReadAsRm(t *testing.T) {
+	for cmd, want := range map[string]Action{
+		"unlink a": ActionAllow, "unlink ../a": ActionAsk, "/usr/bin/unlink a/../b": ActionAsk, "shred a": ActionAsk, "shred -u a": ActionAsk, "gshred a": ActionAsk, "rimraf d": ActionAsk, "./node_modules/.bin/rimraf d": ActionAsk, "/bin/shred \"$X\"": ActionAsk, "shred /tmp/a": ActionAsk,
+	} {
+		d := judgeIn(t, cmd, "", nil, nil)
+		if d.Action != want || want == ActionAsk && !strings.Contains(d.Reason, "rule #") {
+			t.Errorf("%q: %s %q", cmd, d.Action, d.Reason)
+		}
+	}
+	if d := engineAsks(t, NewRuleEngine(), "shred a", false, model.BashApprovalRule{Action: "allow", Pattern: "shred a"}); d.Action != ActionAllow {
+		t.Error("a rule for shred itself must count")
+	}
+}
+
+// TestInterpretersWithAVersion: only as INTERPRETER FILE, like the plain names.
+func TestInterpretersWithAVersion(t *testing.T) {
+	for _, prog := range []string{"perl5.40.1", "perl5.40-x86_64-linux-gnu", "perl-5.40", "python3.13", "python3.14t", "pypy3.10", "node22", "nodejs20", "js", "js115", "ruby3.3", "php8.4", "lua5.4", "luajit-2.1.1795877850"} {
+		for _, args := range []string{"", " -e x", " -c x", " -", " \"$X\""} {
+			if d := judgeIn(t, prog+args, "", nil, nil); d.Action != ActionAsk {
+				t.Errorf("runs %q", prog+args)
+			}
+		}
+		if d := judgeIn(t, prog+" ./x", "", nil, nil); d.Action != ActionAllow {
+			t.Errorf("asks %q: %s", prog+" ./x", d.Reason)
+		}
+	}
+	for _, cmd := range []string{"node22 inspect x", "gawk-5.4.1 'BEGIN{}'", "mawk1.3 x", "gawk5 --version", "ld.so /bin/ls", "/lib64/ld-linux-x86-64.so.2 /bin/ls", "/lib/ld-linux-aarch64.so.1 ls", "/lib/ld-musl-x86_64.so.1 ls", "ld64.so.2 ls", "ld-2.31.so ls", "x86_64-linux-gnu-env ls"} {
+		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk {
+			t.Errorf("runs %q", cmd)
+		}
+	}
+	for _, cmd := range []string{"js-yaml a", "node-gyp x", "sha1sum a", "type2 a", "gcc-14 a.c", "gcc-nm a", "aarch64-linux-gnu-nm a", "ld.bfd a", "pyproject a", "md5sum a", "base64 a"} {
+		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
+			t.Errorf("asks %q: %s", cmd, d.Reason)
 		}
 	}
 }

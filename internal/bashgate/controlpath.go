@@ -459,10 +459,10 @@ func (p *astExtractor) waitFor(n neighbour, prog, reason string) {
 var fileWriters = func() map[string]bool {
 	m := map[string]bool{}
 	for _, names := range []string{
-		"cp mv ln link install tee dd truncate patch rename prename file-rename",
-		"curl wget wcurl scp rcp rsync sftp",
-		"tar bsdtar cpio bsdcpio pax ar unzip bsdunzip zip 7z 7za 7zr 7zz unrar dpkg dpkg-deb",
-		"gzip gunzip pigz unpigz bzip2 bunzip2 xz unxz lzma unlzma zstd unzstd lz4 unlz4",
+		"cp mv ln link install tee dd truncate fallocate patch rename rename.ul prename file-rename savelog gio",
+		"curl wget wcurl scp rcp rsync sftp rclone",
+		"tar bsdtar cpio bsdcpio pax ar unzip bsdunzip zip 7z 7za 7zr 7zz p7zip unrar dpkg dpkg-deb gpgtar",
+		"gzip gunzip uncompress gzexe pigz unpigz bzip2 bunzip2 bzexe xz unxz lzma unlzma zstd unzstd zstdmt zstdcat pzstd lz4 lz4c lz4cat unlz4",
 		"split csplit",
 	} {
 		for _, name := range strings.Fields(names) {

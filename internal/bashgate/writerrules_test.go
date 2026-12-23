@@ -92,6 +92,11 @@ func coversWriter(cmd, pattern string) bool {
 	return !p.Opaque && len(p.Commands) == 1 && p.Commands[0].writes && hasRuleWildcard(pattern) && allowRuleMatches(p.Commands[0], pattern)
 }
 
+func targetOrVersion(prog string) bool {
+	name, _ := usualName(prog)
+	return name != prog
+}
+
 // TestWriterRulesParityWithWeb: the rules editor marks the allow rules that do
 // not count for a command, and its lists are the gate's.
 func TestWriterRulesParityWithWeb(t *testing.T) {
@@ -154,7 +159,8 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	}
 
 	// Rules made from commands: a wildcard for the end or for a part. One inside a
-	// folder name of the program is left out: `/usr/b*` is not marked.
+	// folder name of the program is left out, and one in a name with a target or a
+	// version: `/usr/b*` and `gcc-a*` are not marked.
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	patterns = nil
 	var from []string
@@ -169,6 +175,9 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 			continue
 		}
 		start := strings.LastIndex(strings.SplitN(exact, " ", 2)[0], "/") + 1
+		if prog := p.Commands[0].Program; !fileWriters[prog] && programAliases[prog] == "" && targetOrVersion(prog) {
+			start = strings.Index(exact, " ") + 1
+		}
 		at := start + r.Intn(len(exact)-start+1)
 		end := at + r.Intn(len(exact)-at+1)
 		pattern := exact[:at] + "*"

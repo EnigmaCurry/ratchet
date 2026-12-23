@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -12,6 +13,92 @@ import (
 // and a test holds these lists against it. A program that is in neither (the
 // owner or a bot can install more) counts as an ordinary one.
 // ---------------------------------------------------------------------------
+
+// programAliases are other names of programs that the gate treats specially.
+// Such a command is read as if it had the usual name.
+var programAliases = map[string]string{
+	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar",
+	// GNU programs under the names they have next to others
+	"gcp": "cp", "gmv": "mv", "gln": "ln", "grm": "rm", "ginstall": "install", "gtee": "tee", "gdd": "dd", "gtruncate": "truncate", "gpatch": "patch", "gtar": "tar", "glink": "link",
+	"gsort": "sort", "gshuf": "shuf", "gsplit": "split", "gcsplit": "csplit", "guniq": "uniq", "gfind": "find", "gtouch": "touch", "gchmod": "chmod",
+	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf", "gchroot": "chroot", "gxargs": "xargs", "gtime": "time",
+}
+
+// likeRm are programs that delete, with the option of rm they come down to.
+var likeRm = map[string]string{"unlink": "", "gunlink": "", "shred": "-r", "gshred": "-r", "rimraf": "-r"}
+
+// whitelistedInterpreters accept ONLY `INTERP FILE [args...]` (static non-flag
+// FILE, no piped/redirected stdin) or 2-word pure-info flags (--version/-V/--help).
+const whitelistedInterpreters = "python python2 python3 pypy pypy3 node nodejs js bun perl ruby php lua luajit"
+
+// subcommandInterpreters have commands of their own in the place of the script
+// (`node inspect -e CODE`, `bun exec CODE`), so a script needs a path or extension.
+var subcommandInterpreters = map[string]bool{"node": true, "nodejs": true, "js": true, "bun": true}
+
+// versionedInterpreter is an interpreter's name with a version, and whatever
+// follows it: python3.13, node22, perl5.40-x86_64-linux-gnu, gawk-5.4.1.
+var versionedInterpreter = regexp.MustCompile(`^(` + strings.ReplaceAll(whitelistedInterpreters+" awk gawk mawk nawk deno", " ", "|") + `)[-.]?[0-9].*$`)
+
+// interpreterName returns the name without the version, or "" when prog is not
+// one of whitelistedInterpreters.
+func interpreterName(prog string) string {
+	if m := versionedInterpreter.FindStringSubmatch(prog); m != nil && !hasField(whitelistedInterpreters, prog) {
+		prog = m[1]
+	}
+	if hasField(whitelistedInterpreters, prog) {
+		return prog
+	}
+	return ""
+}
+
+func isWhitelistedInterpreter(prog string) bool { return interpreterName(prog) != "" }
+
+var (
+	dynamicLoader = regexp.MustCompile(`^(ld-linux|ld-musl-|ld64\.so|ld-[0-9.]+\.so|ld\.so\.)`)
+	targetPrefix  = regexp.MustCompile(`^[a-z0-9_]+(?:-[a-z0-9_]+)*-(?:gnu|musl|elf|eabi|android)[a-z0-9_]*-(.+)$`)
+	archiver      = regexp.MustCompile(`^(.+-)?ar(-[0-9][0-9.]*)?$`)
+	withVersion   = regexp.MustCompile(`^(.*[^-.0-9])[-.]?[0-9][0-9.]*$`)
+)
+
+// isListed reports whether the gate has something to say about a program.
+func isListed(prog string) bool {
+	_, alias := programAliases[prog]
+	_, rm := likeRm[prog]
+	return alias || rm || programClassOf(prog) != classPlain
+}
+
+// usualName returns the name a program is read as, for its other names in
+// programAliases and for those with a target or a version (x86_64-linux-gnu-ar,
+// tar-1.35). option goes in front of its arguments.
+func usualName(prog string) (name, option string) {
+	if dynamicLoader.MatchString(prog) {
+		return "ld.so", ""
+	}
+	if !isListed(prog) {
+		plain := prog
+		if m := targetPrefix.FindStringSubmatch(plain); m != nil {
+			plain = m[1]
+		}
+		if m := withVersion.FindStringSubmatch(plain); m != nil && !isListed(plain) {
+			plain = m[1]
+		} else if m := versionedInterpreter.FindStringSubmatch(plain); m != nil {
+			plain = m[1]
+		}
+		switch {
+		case isListed(plain) && !opaqueBashBuiltins[plain]:
+			prog = plain
+		case archiver.MatchString(prog):
+			prog = "ar"
+		}
+	}
+	if option, ok := likeRm[prog]; ok {
+		return "rm", option
+	}
+	if name, ok := programAliases[prog]; ok {
+		return name, ""
+	}
+	return prog, ""
+}
 
 type programClass string
 
@@ -102,6 +189,27 @@ var commandTables = map[string]commandTable{
 		values: "--cwd",
 		subs:   packageScripts + "build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help",
 	},
+}
+
+// programClassOf returns the class of a program that goes by its usual name.
+func programClassOf(prog string) programClass {
+	if class, ok := alwaysOpaqueClass[prog]; ok {
+		return class
+	}
+	_, starts := startingSubcommands[prog]
+	_, listed := commandTables[prog]
+	_, output := outputOptionTables[prog]
+	switch {
+	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
+		return classAsks
+	case isWhitelistedInterpreter(prog):
+		return classInterpreter
+	case hasOptionTable(prog), starts, listed, output, prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+		return classTabled
+	case fileWriters[prog]:
+		return classWriter
+	}
+	return classPlain
 }
 
 func hasField(list, word string) bool {

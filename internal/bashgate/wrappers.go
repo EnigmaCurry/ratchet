@@ -89,44 +89,7 @@ var shellKeywords = map[string]bool{
 	"case": true, "esac": true, "for": true, "select": true, "while": true, "until": true, "do": true, "done": true, "in": true, "function": true, "coproc": true,
 }
 
-// programAliases are other names of programs that the gate treats specially.
-// Such a command is read as if it had the usual name.
-var programAliases = map[string]string{
-	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync",
-	// GNU programs under the names they have next to others
-	"gcp": "cp", "gmv": "mv", "gln": "ln", "grm": "rm", "ginstall": "install", "gtee": "tee", "gdd": "dd", "gtruncate": "truncate", "gpatch": "patch", "gtar": "tar", "glink": "link",
-	"gsort": "sort", "gshuf": "shuf", "gsplit": "split", "gcsplit": "csplit", "guniq": "uniq", "gfind": "find", "gtouch": "touch", "gchmod": "chmod",
-	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf", "gchroot": "chroot", "gxargs": "xargs", "gtime": "time",
-}
-
 func isFixedWord(w parsedWord) bool { return !w.dynamic && !w.hasUnquotedGlob }
-
-// whitelistedInterpreters accept ONLY `INTERP FILE [args...]` (static non-flag
-// FILE, no piped/redirected stdin) or 2-word pure-info flags (--version/-V/--help).
-var whitelistedInterpreters = map[string]bool{
-	"python":  true,
-	"python2": true,
-	"python3": true,
-	"node":    true,
-	"nodejs":  true,
-	"bun":     true,
-	"perl":    true,
-	"ruby":    true,
-	"php":     true,
-	"lua":     true,
-	"luajit":  true,
-}
-
-// subcommandInterpreters have commands of their own in the place of the script
-// (`node inspect -e CODE`, `bun exec CODE`), so a script needs a path or extension.
-var subcommandInterpreters = map[string]bool{"node": true, "nodejs": true, "bun": true}
-
-func isWhitelistedInterpreter(prog string) bool {
-	if whitelistedInterpreters[prog] {
-		return true
-	}
-	return strings.HasPrefix(prog, "python3.") || strings.HasPrefix(prog, "python2.") || strings.HasPrefix(prog, "lua5")
-}
 
 // allSpecialCasedPrograms returns every program/builtin governed by the Safe
 // Subset tables, sorted and deduplicated, so tests can automatically assert
@@ -142,7 +105,7 @@ func allSpecialCasedPrograms() []string {
 	for k := range alwaysOpaquePrograms {
 		seen[k] = true
 	}
-	for k := range whitelistedInterpreters {
+	for _, k := range strings.Fields(whitelistedInterpreters) {
 		seen[k] = true
 	}
 	for k := range transportOptionAllowLists {
@@ -190,8 +153,12 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	}
 
 	// 0. A command under another name, or one that starts a program.
-	if name, ok := programAliases[prog]; ok {
-		usual := append([]parsedWord{staticWord(strings.TrimSuffix(w0.text, prog) + name)}, words[1:]...)
+	if name, option := usualName(prog); name != prog {
+		usual := []parsedWord{staticWord(strings.TrimSuffix(w0.text, prog) + name)}
+		if option != "" {
+			usual = append(usual, staticWord(option))
+		}
+		usual = append(usual, words[1:]...)
 		p.inspectAs(words, usual, hasPipeOrStdin, hasDynamicHdoc)
 		return
 	}
@@ -267,7 +234,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 			p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", prog, words[1].text))
 			return
 		}
-		if subcommandInterpreters[prog] && !strings.ContainsAny(words[1].text, "./") {
+		if subcommandInterpreters[interpreterName(prog)] && !strings.ContainsAny(words[1].text, "./") {
 			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./ in front", prog, words[1].text))
 			return
 		}

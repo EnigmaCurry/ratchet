@@ -80,7 +80,7 @@ func TestCheckoutOfAPathAsks(t *testing.T) {
 // content anywhere, so they never ask because of the path.
 func TestMakingNothingRuns(t *testing.T) {
 	n := 0
-	for _, w := range []string{"touch %s", "mkdir -p %s", "mkdir %s", "install -d %s", "truncate -s 0 %s", "chmod +x %s", "chmod 600 %s", "chown a %s", "rm %s", "rm -f %s", "rmdir %s", "unlink %s"} {
+	for _, w := range []string{"touch %s", "mkdir -p %s", "mkdir %s", "install -d %s", "truncate -s 0 %s", "chmod +x %s", "chmod 600 %s", "chown a %s", "rm %s", "rm -f %s", "rmdir %s"} {
 		for _, p := range append([]string{"~/go/bin", "/usr/local/bin/x", "x/HEAD", "x/hooks/pre-commit", ".git/index.lock"}, controlPathSamples...) {
 			if strings.HasPrefix(w, "rm ") && strings.ContainsAny(strings.ReplaceAll(p, "..", "$"), "$") {
 				continue // the starter rules for rm ask on .. and on variables

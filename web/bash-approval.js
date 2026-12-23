@@ -148,11 +148,12 @@ export function retiredRuleInfo(rule) {
 // Beginnings of commands that can write files, as the gate knows them
 // (writerCommandNames in Go, compared by a test).
 export const WRITER_COMMANDS = Object.freeze([
-  "7z", "7za", "7zr", "7zz", "ar", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzip2", "cargo install", "cp", "cpio", "csplit", "curl", "dd", "dpkg", "dpkg-deb",
-  "file-rename", "gcp", "gcsplit", "gdd", "ginstall", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gpatch", "gshuf",
-  "gsort", "gsplit", "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzip", "hub clone", "hub init", "hub submodule", "hub worktree", "iconv", "install", "kubectl cp",
-  "link", "ln", "lz4", "lzma", "mv", "patch", "pax", "pigz", "prename", "rcp", "rename", "rsync", "rsync-ssl", "scp", "sftp", "shuf", "sort", "split", "tar", "tee",
-  "truncate", "uniq", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "wcurl", "wget", "wget2", "xz", "zip", "zstd",
+  "7z", "7za", "7zr", "7zz", "ar", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "cargo install", "cp", "cpio", "csplit", "curl", "dd", "dpkg",
+  "dpkg-deb", "fallocate", "file-rename", "gcp", "gcsplit", "gdd", "ginstall", "gio", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv",
+  "go install", "gpatch", "gpgtar", "gshuf", "gsort", "gsplit", "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzexe", "gzip", "hub clone", "hub init", "hub submodule",
+  "hub worktree", "iconv", "install", "kubectl cp", "link", "ln", "lz4", "lz4c", "lz4cat", "lzma", "mv", "p7zip", "patch", "pax", "pigz", "prename", "ptar", "pzstd",
+  "rclone", "rcp", "rename", "rename.ul", "rsync", "rsync-ssl", "savelog", "scp", "sftp", "shuf", "sort", "split", "tar", "tee", "truncate", "uncompress", "uniq",
+  "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "wcurl", "wget", "wget2", "xz", "zip", "zstd", "zstdcat", "zstdmt",
 ]);
 
 // ruleStart returns the text of an allow rule in front of its first wildcard, or
@@ -201,6 +202,17 @@ function ruleStart(pattern) {
   return null;
 }
 
+// usualProgramName leaves out a target and a version, like usualName in Go.
+function usualProgramName(name) {
+  const known = (n) => WRITER_COMMANDS.some((c) => c.split(" ")[0] === n);
+  if (known(name)) return name;
+  const plain = name.replace(/^[a-z0-9_]+(?:-[a-z0-9_]+)*-(?:gnu|musl|elf|eabi|android)[a-z0-9_]*-(?=.)/, "");
+  if (known(plain)) return plain;
+  const short = plain.replace(/^(.*[^-.0-9])[-.]?[0-9][0-9.]*$/, "$1");
+  if (known(short)) return short;
+  return /^(.+-)?ar(-[0-9][0-9.]*)?$/.test(name) ? "ar" : name;
+}
+
 // writerRuleNote explains an allow rule with a wildcard that matches commands
 // which can write files: for those the gate wants a rule without wildcards.
 export function writerRuleNote(rule) {
@@ -209,7 +221,7 @@ export function writerRuleNote(rule) {
   if (start === null) return null;
   // The gate goes by the name of the program, without its folder.
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
-  start = start.replace(/^[^ ]*\//, "");
+  start = start.replace(/^[^ ]*\//, "").replace(/^[^ ]+(?= )/, usualProgramName);
   // Options and empty words in front of the subcommand.
   start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
   if (!WRITER_COMMANDS.some(reaches)) return null;
