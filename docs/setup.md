@@ -537,7 +537,8 @@ uninstalled one. If the data directory is a symlink, the directory it leads to
 is what gets checked and wiped, and the confirmation names it. That is settled
 once, at the start: if the link or the directory is changed while the command
 runs, or a link that led nowhere is made to lead somewhere, what is there then
-is left alone and named at the end.
+is left alone and named at the end, and the command exits with an error, even
+if it deleted all of the data it had shown.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor

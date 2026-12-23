@@ -264,6 +264,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             podman_remove_selected
             if [[ -n "$DATA_REAL" ]]; then
                 pr_empty_data ! -name tls || true
+                pr_note_changed
             elif [[ -d "$DATA_GIVEN" ]]; then
                 PR_LEFT+=("moved $DATA_GIVEN") # was not there to be checked
             fi

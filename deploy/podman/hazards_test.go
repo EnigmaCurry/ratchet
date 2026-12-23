@@ -358,24 +358,24 @@ func TestWipeResolvesOnce(t *testing.T) {
 					}
 				}
 				given, target, hook := link, data, "ln -sfn '"+precious+"' '"+link+"'"
-				wiped, reported := true, false
+				wiped, reported := true, true
 				switch change {
 				case "parent link repointed":
 					given, target = filepath.Join(link, "data"), dir
 				case "directory swapped for a link":
 					given, target = data, ""
 					hook = "mv '" + data + "' '" + data + ".old'; ln -s '" + precious + "' '" + data + "'"
-					wiped, reported = false, true
+					wiped = false
 				case "directory replaced":
 					given, target = data, ""
 					hook = "mv '" + data + "' '" + data + ".old'; cp -r '" + precious + "' '" + data + "'"
-					wiped, reported = false, true
+					wiped = false
 				case "dangling link made live":
-					target, wiped, reported = filepath.Join(dir, "nowhere"), false, true
+					target, wiped = filepath.Join(dir, "nowhere"), false
 				case "link made":
-					target, wiped, reported = "", false, true
+					target, wiped = "", false
 				case "directory made":
-					target, wiped, reported = "", false, true
+					target, wiped = "", false
 					hook = "cp -r '" + precious + "' '" + link + "'"
 				case "empty directory made":
 					target, wiped = "", false
@@ -417,7 +417,9 @@ func TestWipeResolvesOnce(t *testing.T) {
 				if exists(filepath.Join(old, "instance-id")) == wiped {
 					t.Errorf("the directory named in the prompt: wiped want %v\n%s", wiped, out)
 				}
-				if (err != nil) != reported || strings.Contains(out, "alone: it changed while this ran") != reported {
+				// Named at the end, after the instance id.
+				summary := out[max(0, strings.LastIndex(out, "Instance id:")):]
+				if (err != nil) != reported || strings.Contains(summary, "left "+given+" alone: it changed while this ran") != reported {
 					t.Errorf("reported want %v: %v\n%s", reported, err, out)
 				}
 				if (change == "link repointed" || change == "dangling link made live") && !exists(link) {
@@ -468,11 +470,11 @@ func TestWipeSwapDuringDeletion(t *testing.T) {
 						t.Errorf("%s was not deleted:\n%s", f, out)
 					}
 				}
-				if (err != nil) != (script != "reset") {
-					t.Errorf("the directory that stays: %v\n%s", err, out)
+				if err == nil {
+					t.Errorf("the change is no error:\n%s", out)
 				}
 				at := filepath.Join(mine, "data")
-				if script != "reset" && !strings.Contains(out, "left "+at+" alone: it changed while this ran") {
+				if !strings.Contains(out, "left "+at+" alone: it changed while this ran") {
 					t.Errorf("the change is not named:\n%s", out)
 				}
 				if strings.Contains(out, "could not delete all of") {
