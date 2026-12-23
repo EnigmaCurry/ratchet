@@ -80,7 +80,7 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 // they ask, alone they run.
 var curlPrints = []string{
 	"curl https://h/x", "curl -s https://h/x", "curl -fsSL https://h/x", "curl -sSL -H 'A: b' https://h/x", "curl -XPOST -d '{\"o\":1}' https://h/x", "curl -X POST --data 'a' https://h/x", "curl -HOost:x https://h/x",
-	"curl -I https://h/x", "curl --head --silent https://h/x", "curl -- https://h/-o", "curl -d - https://h/x", "/usr/bin/curl -s https://h/x", "FOO=1 curl https://h/x", "curl --version", "curl -o /dev/null https://h/x", "curl -s -o /dev/null https://h/x", "curl https://h/x -o -", "curl --output /dev/null https://h/x", "curl --output - https://h/x", "curl --output=/dev/null https://h/x", "curl -o/dev/null https://h/x", "curl -o- https://h/x", "curl '-o' \"/dev/null\" https://h/x", "curl -o /dev/null -o - https://h/x https://h/y",
+	"curl -I https://h/x", "curl --head --silent https://h/x", "curl -- https://h/-o", "curl -d - https://h/x", "/usr/bin/curl -s https://h/x", "FOO=1 curl https://h/x", "curl --version", "curl -o /dev/null https://h/x", "curl -s -o /dev/null https://h/x", "curl https://h/x -o -", "curl --output /dev/null https://h/x", "curl --output - https://h/x", "curl --output=/dev/null https://h/x", "curl -o/dev/null https://h/x", "curl -o- https://h/x", "curl '-o' \"/dev/null\" https://h/x", "curl -o /dev/null -o - https://h/x https://h/y", "curl https://h/x?a=1", "curl -s \"https://h/$ID\"", "curl https://h/\"$ID\"/x", "curl https://\"$H\"/x?a=*", "curl -H \"Authorization: Bearer $TOKEN\" https://h/x", "curl -H \"$A\" https://h/x", "curl -sH \"$A\" --data \"$(cat f)\" \"https://h/${ID}?q=$Q\"", "curl -X \"$M\" https://h/x", "curl -d @\"$F\" https://h/x", "curl \"https://h/$ID\" -o /dev/null", "curl -- \"h$X\"",
 }
 
 // TestAWriterAloneAsks: a program that can write files asks whatever its
@@ -93,7 +93,7 @@ func TestAWriterAloneAsks(t *testing.T) {
 		"curl -o f https://h/x", "curl -so /dev/null https://h/x", "curl -sSo- https://h/x", "curl -o /dev/null -o f https://h/x https://h/y", "curl -o -o /dev/null https://h/x", "curl -o /dev/null -O https://h/x", "curl -o /dev/null --output-dir d https://h/x", "curl -o /dev/./null https://h/x", "curl -o /dev/nul https://h/x", "curl -o /dev/null/ https://h/x", "curl -o /dev/stdout https://h/x", "curl -o ./- https://h/x", "curl --output=- https://h/x", "curl --out /dev/null https://h/x", "curl -o $NULL https://h/x", "curl -o /dev/nul? https://h/x", "curl -o {-,f} https://h/x", "curl $O /dev/null https://h/x", "wget -O - https://h/x", "wget -O /dev/null https://h/x", "curl -of https://h/x", "curl -sSLo f https://h/x", "curl --output f https://h/x", "curl --output=f https://h/x", "curl -O https://h/x", "curl -sO https://h/x", "curl --remote-name-all https://h/x",
 		"curl --output-dir d https://h/x", "curl -D h https://h/x", "curl --dump-header h https://h/x", "curl -c j https://h/x", "curl --cookie-jar j https://h/x", "curl --trace t https://h/x", "curl --trace-ascii t https://h/x", "curl --stderr e https://h/x", "curl --libcurl c https://h/x",
 		"curl --etag-save e https://h/x", "curl --hsts h https://h/x", "curl --alt-svc a https://h/x", "curl --ssl-sessions s https://h/x", "curl -J https://h/x", "curl -K c https://h/x", "curl --config c https://h/x", "curl -w '%output{f}' https://h/x", "curl --outpu f https://h/x", "curl --next https://h/x", "curl -Z https://h/x",
-		"curl \"https://$H/x\"", "curl -H \"$A\" https://h/x", "curl $U", "curl https://h/{a,b}", "curl https://h/x?a=1", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort -o f",
+		"curl \"$U\"", "curl $U", "curl https://h/$ID", "curl https://h/{a,b}", "curl https://h/{a,b}\"$X\"", "curl -H $A https://h/x", "curl -H {a,b} https://h/x", "curl -H \"$@\" https://h/x", "curl https://h/\"$@\"", "curl -H\"$A\" https://h/x", "curl --header=\"$A\" https://h/x", "curl -d -H \"$X\" https://h/x", "curl -s \"$X\" https://h/x", "curl -- \"$X\"", "curl *", "curl ?https://h/x", "curl [h]ttps://h/x", "curl \"\"$X", "curl \"$X\"https://h/x", "curl -\"$X\" https://h/x", "curl -o \"$F\" https://h/x", "curl -o /dev/\"$F\" https://h/x", "curl -K \"$F\"", "O=-of; curl $O https://h/x", "curl -s https://h/x -o f", "curl https://h/x | tee f", "curl -s https://h/x | sort -o f",
 	}
 	for _, w := range writerCommands {
 		if !strings.HasPrefix(w, "curl -s ") {
@@ -261,6 +261,101 @@ func TestOutputFormsAgainstTheRealPrograms(t *testing.T) {
 	}
 	t.Logf("%d run, %d wrote a file, %d allowed", ran, wrote, allowed)
 	if ran > 0 && (wrote == 0 || allowed == 0) {
+		t.Error("the test does not reach both cases")
+	}
+}
+
+// TestCurlFormsAgainstTheRealProgram runs what the gate allows, with variables
+// that hold options, on file:// addresses: none may write a file.
+func TestCurlFormsAgainstTheRealProgram(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("needs curl")
+	}
+	secs, _ := strconv.Atoi(os.Getenv("RATCHET_OUTPUT_SECONDS"))
+	if secs == 0 {
+		secs = 3
+	}
+	help, err := testCommand(t, "curl", "--help", "all").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := []string{"-s", "-S", "-L", "-f", "-I", "-i", "-v", "-X", "-H", "-d", "-sS", "-sH", "-sd", "-XGET", "-Hx", "-o", "-o-", "-O", "-so", "--", "-", "--output=/dev/null"}
+	for _, f := range strings.Fields(string(help)) {
+		if f = strings.TrimSuffix(f, ","); strings.HasPrefix(f, "-") && f != "--help" && f != "--manual" && f != "-M" && f != "-h" {
+			options = append(options, f, f)
+		}
+	}
+	options = append(options, "--silent", "--header", "--data", "--request", "--output", "--head", "--include", "--location")
+	vars := []string{"-oW", "-O", "x -oW", "--output=W", "-o", "W", "-DW", "", "-cW", "file://$PWD/a", "x -o W", "--remote-name", "-KK"}
+	words := []string{"\"$X\"", "\"$Y\"", "$X", "$Y", "\"x$X\"", "x\"$Y\"", "x$X", "a?", "f*", "*", "?", "\"$X$Y\"", "{a,b}", "\"@$X\"", "/dev/null", "-", "W", "a", "x:y", "\"$X\"W", "\"-$X\"", "-o\"$X\"", "-H\"$X\"", "--header=\"$X\"", "\"$@\"", "\"$(echo \"$X\")\"", "\"x$(echo -oW)\"",
+		"file://$PWD/a", "\"file://$PWD/a\"", "file://\"$PWD\"/a", "file://\"$PWD/a$X\"", "file://\"$PWD\"/?", "file://\"$PWD\"/a?", "\"file://$PWD/$Y\"", "\"file://$PWD/a\"", "file://\"$PWD\"/a"}
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	dir := t.TempDir()
+	made, ran, dynamic, control, controlWrote := 0, 0, 0, 0, 0
+	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end); {
+		cmd := "curl"
+		for n := 1 + r.Intn(6); n > 0; n-- {
+			switch r.Intn(5) {
+			case 0:
+				cmd += " " + options[r.Intn(len(options))]
+			case 1:
+				cmd += " " + options[r.Intn(22)] + " " + words[r.Intn(len(words))]
+			default:
+				cmd += " " + words[r.Intn(len(words))]
+			}
+		}
+		x, y := vars[r.Intn(len(vars))], vars[r.Intn(len(vars))]
+		made++
+		allowed := judgeIn(t, cmd, "", nil, nil).Action == ActionAllow
+		if !allowed && (r.Intn(40) != 0 || strings.Contains(cmd, "-T") || strings.Contains(cmd, "--upload-file")) {
+			continue
+		}
+		for name, text := range map[string]string{"a": "text\n", "f1": "text\n", "K": "output = W\n"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		c := exec.CommandContext(ctx, "bash", "-c", "set -- \"$X\" \"$Y\"; "+cmd)
+		c.Dir = dir
+		c.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "X=" + strings.ReplaceAll(x, "$PWD", dir), "Y=" + strings.ReplaceAll(y, "$PWD", dir), "http_proxy=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1"}
+		_ = c.Run()
+		cancel()
+		wrote := ""
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if n := e.Name(); n != "a" && n != "f1" && n != "K" {
+				wrote += " " + n
+				if err := os.RemoveAll(filepath.Join(dir, n)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, n := range []string{"a", "f1"} {
+			if got, _ := os.ReadFile(filepath.Join(dir, n)); string(got) != "text\n" {
+				wrote += " " + n
+			}
+		}
+		if !allowed {
+			control++
+			if wrote != "" {
+				controlWrote++
+			}
+			continue
+		}
+		ran++
+		if strings.Contains(cmd, "$") || strings.Contains(cmd, "?") {
+			dynamic++
+		}
+		if wrote != "" {
+			t.Errorf("X=%q Y=%q: %q wrote%s unasked", x, y, cmd, wrote)
+		}
+	}
+	t.Logf("%d made, %d allowed and run, %d of them with a variable or wildcard; of %d that ask %d wrote", made, ran, dynamic, control, controlWrote)
+	if dynamic == 0 || controlWrote == 0 {
 		t.Error("the test does not reach both cases")
 	}
 }

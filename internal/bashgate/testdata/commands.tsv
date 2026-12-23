@@ -318,9 +318,9 @@ ask	curl --data-binary @f https://e.test/
 ask	curl --compressed https://e.test/
 run	curl -X DELETE https://e.test/1
 ask	curl "$URL"
-ask	curl -s "http://localhost:$PORT/health"
+run	curl -s "http://localhost:$PORT/health"
 ask	curl -s http://localhost:$PORT/health
-ask	curl -H "Authorization: Bearer $TOKEN" https://e.test/
+run	curl -H "Authorization: Bearer $TOKEN" https://e.test/
 ask	curl -s -A Mozilla https://e.test/
 ask	curl -G -d q=1 https://e.test/
 ask	curl --retry 3 https://e.test/

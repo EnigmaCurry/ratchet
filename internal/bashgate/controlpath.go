@@ -573,17 +573,30 @@ var outputOptionTables = map[string]optionAllowSpec{
 	),
 }
 
+// cannotBeOption: every word that w can become starts with a fixed character that
+// is not a dash, as in "https://h/$ID" and https://h/x?a=1.
+func cannotBeOption(w parsedWord) bool {
+	return startsStaticNonDash(w) && !w.hasUnquotedExp && !w.hasMultiWordParam
+}
+
 // hasOutputForm reports whether a command can write a file, for a program that
 // does so only in some forms: with one of curlFileOptions, with an option that is
-// not in its table, or as `uniq IN OUT`. Any word that is not fixed text counts.
+// not in its table, or as `uniq IN OUT`. Any word that is not fixed text counts;
+// for curl only one that could be an option: not one behind a fixed start, nor the
+// double-quoted value of an option (-H "Authorization: $TOKEN").
 func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 	var writing map[string]bool
 	if prog == "curl" {
 		writing = curlFileOptions
 	}
 	operands, isValue, onlyOperands := 0, false, false
+	maybeOption := false // the word that needs a value could itself be a value
 	for at := 1; at < len(words); at++ {
 		w := words[at]
+		if prog == "curl" && !isFixedWord(w) && (cannotBeOption(w) || isValue && !maybeOption && isSafeSingleWordValue(w)) {
+			isValue = false
+			continue
+		}
 		if !isFixedWord(w) {
 			return true
 		}
@@ -594,7 +607,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 			}
 		}
 		wasValue := isValue
-		isValue = false
+		isValue, maybeOption = false, wasValue
 		if !wasValue && (onlyOperands || !strings.HasPrefix(w.text, "-") || w.text == "-") {
 			operands++
 		}
