@@ -507,8 +507,10 @@ that label by hand.
 With Compose, a stack is known only by its project name: give every instance on
 a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
 destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
-and `reset` warn before asking when that stack was deployed from another
-directory or serves another host than `.env` says.
+and `reset` refuse when that stack was deployed from another directory or serves
+another host than `.env` says; if it is this instance after all (say you moved
+the checkout or changed the host), pass `--force`. If neither can be told, for
+example after `just uninstall`, they only warn.
 
 Both print the instance id. If the container engine cannot list some of the
 instance's resources, they stop before removing anything, since the id those

@@ -12,6 +12,10 @@ import (
 // stubbed podman/docker.
 var deployTools = append(append([]string{}, baseTools...), "sqlite3", "find", "mktemp", "tar", "sh", "ls")
 
+// composeDirHere, in a label, stands for the deploy/ directory of deployRun's
+// own scratch checkout.
+const composeDirHere = "@HERE@/deploy"
+
 // deployRun runs scripts/deploy.sh ACTION with an env file holding envFile,
 // answering "y" to its confirmation, from a scratch working directory that
 // has a no-op deploy/podman/install.sh.
@@ -27,6 +31,13 @@ func deployRun(t *testing.T, o cleanRun, envFile, action string) (removed, kept 
 	env := filepath.Join(cwd, ".env")
 	if err := os.WriteFile(env, []byte(envFile), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if o.labels != nil {
+		labels := map[string]string{}
+		for c, l := range o.labels {
+			labels[c] = strings.ReplaceAll(l, "@HERE@", cwd)
+		}
+		o.labels = labels
 	}
 	o.script = "../../scripts/deploy.sh"
 	o.dir = cwd

@@ -37,7 +37,8 @@ source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 #             names are the slug alone and could be another stack's
 #   --force   go ahead when the engine cannot list this instance's resources,
 #             or (Compose) when the instance id and database cannot be read
-#             from the ratchet-data volume
+#             from the ratchet-data volume, or the deployed stack came from
+#             another directory or serves another host than .env says
 LEGACY="false"
 FORCE="false"
 if [[ "$ACTION" == "reset" || "$ACTION" == "destroy" ]]; then
@@ -602,28 +603,36 @@ compose_label() {
     if [[ -n "$c" ]]; then pr_label_of container "$c" "$2" || true; fi
 }
 
-# note_other_origin — Compose knows a stack only by its project name, so an
+# refuse_other_origin — Compose knows a stack only by its project name, so an
 # .env that leaves RATCHET_PROJECT_NAME at another instance's name (or the
-# default) selects that instance. Say so, before the confirmation, when the
-# deployed stack came from another directory or serves another host. Only a
-# note: redeploying from a new checkout or renaming the host is legitimate.
-note_other_origin() {
-    local dir rule host note=""
+# default) selects that instance. Refuse when the deployed stack came from
+# another directory or serves another host than this .env says; --force goes
+# ahead (after moving the checkout, or changing the host). Older engines may
+# lack the directory label: then the host alone decides, and with neither
+# known there is only a warning.
+refuse_other_origin() {
+    local dir rule found=()
     dir="$(compose_label ratchet com.docker.compose.project.working_dir)"
-    if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
-        echo "  WARNING: the ${PROJECT} stack was deployed from ${dir}, not ${PWD}/deploy"
-        note="true"
-    fi
     rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")"
-    host="${rule#"HostSNI(\`"}"
-    host="${host%"\`)"}"
-    if [[ -n "$host" && "$host" != "$TRAEFIK_HOST" ]]; then
-        echo "  WARNING: the ${PROJECT} stack serves ${host}, but ${ENV_FILE} says ${TRAEFIK_HOST}"
-        note="true"
+    if [[ -z "$dir" && -z "$rule" ]]; then
+        echo "  warning: cannot tell where the ${PROJECT} stack was deployed from or which host it serves (is it uninstalled?); make sure it is this instance's"
+        return 0
     fi
-    if [[ -n "$note" ]]; then
-        echo "  If it is another instance's, cancel and set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project."
+    if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
+        found+=("it was deployed from ${dir}, not ${PWD}/deploy")
     fi
+    # The rule may name several hosts (a compose override).
+    if [[ -n "$rule" && "${rule,,}" != *"hostsni(\`${TRAEFIK_HOST,,}\`)"* ]]; then
+        found+=("it serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
+    fi
+    [[ ${#found[@]} -gt 0 ]] || return 0
+    if [[ "$FORCE" == "true" ]]; then
+        printf "  warning: the ${PROJECT} stack could be another instance's: %s; --force: going ahead\n" "${found[@]}"
+        return 0
+    fi
+    printf "Error: the ${PROJECT} stack could be another instance's: %s\n" "${found[@]}" >&2
+    echo "Refusing to ${ACTION}; nothing was removed. If it is another instance's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project. If it is this one's, pass --force." >&2
+    exit 1
 }
 
 list_pod_resources() {
@@ -743,7 +752,7 @@ case "$ACTION" in
         select_pod_resources
         pr_select_images "$PR_ID"
         pr_lists_ok "$ACTION" "$FORCE" || exit 1
-        note_other_origin
+        refuse_other_origin
         pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
@@ -772,7 +781,7 @@ case "$ACTION" in
         select_pod_resources
         pr_select_images "$PR_ID"
         pr_lists_ok "$ACTION" "$FORCE" || exit 1
-        note_other_origin
+        refuse_other_origin
         pr_print_id
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then

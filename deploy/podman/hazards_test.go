@@ -286,33 +286,71 @@ func TestDestroyKeepsCachesOfUninstalledStack(t *testing.T) {
 	}
 }
 
-// TestComposeNotesOtherOrigin (#178): Compose finds a stack by its project
-// name alone, so before confirming, destroy and reset say when the one they
-// found was deployed from another directory or serves another host than .env.
-func TestComposeNotesOtherOrigin(t *testing.T) {
-	const dirNote, hostNote = "was deployed from /srv/real/deploy, not", "serves real.example.com, but"
-	for _, action := range []string{"destroy", "reset"} {
-		for _, other := range []bool{true, false} {
-			dir, host := "/srv/real/deploy", "real.example.com"
-			if !other {
-				dir, host = "", "trial.example.com"
-			}
-			o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{
-				resources: []res{{"container", "ratchet-ratchet-1", ""}, {"container", "ratchet-ratchet-edge-1", ""}},
-				labels:    map[string]string{},
+// TestComposeRefusesOtherOrigin (#178): Compose finds a stack by its project
+// name alone, so destroy and reset refuse, removing nothing, when the one they
+// found was deployed from another directory or serves another host than .env
+// says; --force goes ahead. Without the directory label the host decides, and
+// with neither known they warn and go on.
+func TestComposeRefusesOtherOrigin(t *testing.T) {
+	const here, ours = "HERE", "HostSNI(`trial.example.com`)"
+	const dirNote, hostNote = "it was deployed from /srv/real/deploy, not", "it serves HostSNI(`real.example.com`), but"
+	for name, tc := range map[string]struct {
+		dir, rule string
+		notes     []string // of the mismatches; none: goes ahead
+		unknown   bool
+	}{
+		"same":                {dir: here, rule: ours},
+		"same, several hosts": {dir: here, rule: "HostSNI(`x.example.com`) || HostSNI(`Trial.example.com`)"},
+		"other dir":           {dir: "/srv/real/deploy", rule: ours, notes: []string{dirNote}},
+		"other host":          {dir: here, rule: "HostSNI(`real.example.com`)", notes: []string{hostNote}},
+		"both":                {dir: "/srv/real/deploy", rule: "HostSNI(`real.example.com`)", notes: []string{dirNote, hostNote}},
+		"no dir label, same":  {rule: ours},
+		"no dir label, other": {rule: "HostSNI(`real.example.com`)", notes: []string{hostNote}},
+		"no host, other dir":  {dir: "/srv/real/deploy", notes: []string{dirNote}},
+		"neither known":       {unknown: true},
+	} {
+		for _, args := range [][]string{{"destroy"}, {"reset"}, {"destroy", "--force"}, {"reset", "--force"}} {
+			t.Run(strings.Join(args, " ")+" "+name, func(t *testing.T) {
+				o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{
+					resources: []res{{"container", "ratchet-ratchet-1", ""}, {"container", "ratchet-ratchet-edge-1", ""}, {"container", "ratchet-pod-a-1", "inst-a"}},
+					labels:    map[string]string{},
+				})
+				o.args = args[1:]
+				dir := tc.dir
+				if dir == here {
+					dir = composeDirHere
+				}
+				svc := "com.docker.compose.project=ratchet\ncom.docker.compose.service="
+				o.labels["ratchet-ratchet-1"] = svc + "ratchet\n"
+				if dir != "" {
+					o.labels["ratchet-ratchet-1"] += "com.docker.compose.project.working_dir=" + dir + "\n"
+				}
+				o.labels["ratchet-ratchet-edge-1"] = svc + "ratchet-edge\n"
+				if tc.rule != "" {
+					o.labels["ratchet-ratchet-edge-1"] += "traefik.tcp.routers.ratchet.rule=" + tc.rule + "\n"
+				}
+				removed, _, out, err := deployRun(t, o, envFile+"RATCHET_TRAEFIK_HOST=trial.example.com\n", args[0])
+				force := len(args) > 1
+				refused := len(tc.notes) > 0 && !force
+				if (err != nil) != refused || (len(removed) == 0) != refused || strings.Contains(out, "Refusing to "+args[0]) != refused {
+					t.Errorf("refused want %v: err %v, removed %v\n%s", refused, err, removed, out)
+				}
+				for _, n := range []string{dirNote, hostNote} {
+					want := false
+					for _, w := range tc.notes {
+						want = want || w == n
+					}
+					if strings.Contains(out, n) != want {
+						t.Errorf("note %q, want %v:\n%s", n, want, out)
+					}
+				}
+				if strings.Contains(out, "--force: going ahead") != (len(tc.notes) > 0 && force) {
+					t.Errorf("--force note:\n%s", out)
+				}
+				if strings.Contains(out, "warning: cannot tell where the ratchet stack") != tc.unknown {
+					t.Errorf("unknown origin warning, want %v:\n%s", tc.unknown, out)
+				}
 			})
-			svc := "com.docker.compose.project=ratchet\ncom.docker.compose.service="
-			o.labels["ratchet-ratchet-1"] = svc + "ratchet\ncom.docker.compose.project.working_dir=" + dir + "\n"
-			o.labels["ratchet-ratchet-edge-1"] = svc + "ratchet-edge\ntraefik.tcp.routers.ratchet.rule=HostSNI(`" + host + "`)\n"
-			_, _, out, err := deployRun(t, o, envFile+"RATCHET_TRAEFIK_HOST=trial.example.com\n", action)
-			if err != nil {
-				t.Fatalf("%v\n%s", err, out)
-			}
-			before, _, _ := strings.Cut(out, "[y/N]")
-			if strings.Contains(before, dirNote) != other || strings.Contains(before, hostNote) != other ||
-				strings.Contains(before, "set RATCHET_PROJECT_NAME") != other {
-				t.Errorf("%s other=%v:\n%s", action, other, out)
-			}
 		}
 	}
 }
