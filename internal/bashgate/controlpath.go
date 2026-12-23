@@ -453,14 +453,29 @@ func (p *astExtractor) waitFor(n neighbour, prog, reason string) {
 }
 
 // fileWriters can put files somewhere. Which options they have does not matter:
-// `tar -t`, `patch --dry-run` and `curl` without -o count too.
-var fileWriters = map[string]bool{
-	"cp": true, "mv": true, "ln": true, "install": true, "tee": true, "dd": true, "truncate": true, "patch": true,
-	"curl": true, "wget": true, "scp": true, "rsync": true, "sftp": true, "tar": true, "unzip": true,
-}
+// `tar -t`, `patch --dry-run`, `sort` without -o and `curl` without -o count too.
+// Other names of these programs are in programAliases.
+var fileWriters = func() map[string]bool {
+	m := map[string]bool{}
+	for _, names := range []string{
+		"cp mv ln link install tee dd truncate patch rename prename file-rename",
+		"curl wget wcurl scp rcp rsync sftp",
+		"tar bsdtar cpio bsdcpio pax ar unzip bsdunzip zip 7z 7za 7zr 7zz unrar dpkg dpkg-deb",
+		"gzip gunzip pigz unpigz bzip2 bunzip2 xz unxz lzma unlzma zstd unzstd lz4 unlz4",
+		"sort uniq shuf split csplit iconv",
+	} {
+		for _, name := range strings.Fields(names) {
+			m[name] = true
+		}
+	}
+	return m
+}()
 
-// writesFiles also knows the writing subcommands of git, go and cargo.
+// writesFiles also knows the writing subcommands of git, go, cargo and kubectl.
+// Nobody reads the options in front of a subcommand, so any word counts, and so
+// does any that is not fixed text. (git asks for those by itself.)
 func writesFiles(prog string, words []parsedWord) bool {
+	sub := ""
 	switch prog {
 	case "git":
 		if at := findCLISubcommandIndex(prog, words); at >= 0 && at < len(words) {
@@ -470,10 +485,13 @@ func writesFiles(prog string, words []parsedWord) bool {
 			}
 		}
 	case "go", "cargo":
-		// Nobody reads the options in front of the subcommand, so any word that is
-		// not fixed text counts as one.
+		sub = "install"
+	case "kubectl":
+		sub = "cp"
+	}
+	if sub != "" {
 		for _, w := range words[1:] {
-			if w.text == "install" || w.dynamic || w.hasUnquotedGlob {
+			if w.text == sub || !isFixedWord(w) {
 				return true
 			}
 		}

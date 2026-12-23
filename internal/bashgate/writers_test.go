@@ -27,6 +27,10 @@ var writerCommands = []string{
 	"curl -s https://h/x", "curl -so x https://h/x", "wget -q https://h/x", "wget -qO- https://h/x", "wget --spider https://h/x", "scp h:a b", "rsync -a a b", "rsync -n a b", "sftp h:a b",
 	"tar xf a.tar", "tar tf a.tar", "tar cf a.tar b", "unzip a.zip", "unzip -l a.zip", "unzip -p a.zip x",
 	"git clone https://h/x", "git -C d clone https://h/x", "git worktree list", "go install ./...", "go -C d install ./a", "go \"$X\" ./a", "cargo install a", "cargo +nightly install a",
+	"rename x y a", "link a b", "rcp h:a b", "cpio -i", "bsdtar xf a", "ar x a", "gzip a", "gunzip a.gz", "bzip2 a", "bunzip2 a.bz2", "xz a", "unxz a.xz", "zstd a", "unzstd a.zst",
+	"7z x a", "7za x a", "7zr x a", "zip a b", "dpkg -x a b", "dpkg-deb -x a b", "sort a", "shuf a", "split a", "csplit a 1", "uniq a b", "iconv a",
+	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl get $X", "go test $X", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "go vet ./*", "cargo +nightly $X a",
+	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
 	"/bin/cp a b", "FOO=1 cp a b", "'cp' a b", "c\"p\" a b",
 }
 
@@ -75,7 +79,9 @@ func TestAWriterAloneRuns(t *testing.T) {
 		"git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status",
 	}
 	for _, w := range writerCommands {
-		cmds = append(cmds, w)
+		if !strings.HasPrefix(w, "kubectl \"$X") { // a variable in the place of the subcommand always asks
+			cmds = append(cmds, w)
+		}
 	}
 	cmds = append(cmds,
 		"cp x ~/.bashrc", "cp x .git/config", "tee ~/.gitconfig < x", "cp evil/bootstrap.sh /workspace/etc/", "curl -o ~/.curlrc https://h/x", "tar xf a.tar -C ~", "patch -o ~/.gitconfig a p",
