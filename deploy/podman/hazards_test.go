@@ -231,7 +231,7 @@ func TestWipeFollowsSymlink(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%v\n%s", err, out)
 				}
-				if script != "clean" && !strings.Contains(out, data) {
+				if !strings.Contains(out, data) {
 					t.Errorf("the real directory is not named:\n%s", out)
 				}
 				exists := func(p string) bool { _, err := os.Lstat(p); return err == nil }

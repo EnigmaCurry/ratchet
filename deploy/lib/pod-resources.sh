@@ -97,6 +97,14 @@ pr_same_dir() {
     [[ "${a:-${1%/}}" == "${b:-${2%/}}" ]]
 }
 
+# pr_dir_label DIR — DIR, with the real directory when that is another path.
+pr_dir_label() {
+    local real
+    real="$(pr_real "$1")"
+    printf '%s' "$1"
+    if [[ -n "$real" && "$real" != "${1%/}" ]]; then printf ' (%s)' "$real"; fi
+}
+
 # pr_unsafe_wipe DIR — print why DIR must not be wiped (/, $HOME or one of its
 # parents, or a non-empty dir with neither an instance-id nor a ratchet.db),
 # or nothing when it looks like a Ratchet data dir (or does not exist).

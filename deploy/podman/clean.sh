@@ -158,7 +158,7 @@ fi
 # The full wipe deletes data + workspaces + the model cache; confirm first so a
 # cancelled run changes nothing. --keep-data is non-destructive, so it never asks.
 if [[ "$KEEP_DATA" == "false" && "$ASSUME_YES" == "false" ]]; then
-    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$DATA_DIR" "$PHONON_VOLUME"
+    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$(pr_dir_label "$DATA_DIR")" "$PHONON_VOLUME"
     printf 'Proceed with the full wipe? [y/N]: '
     read -r ans || ans=""
     if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
@@ -267,7 +267,7 @@ else
         podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
         echo "  removing: $PHONON_VOLUME volume"
     fi
-    echo "  removing: $DATA_DIR"
+    echo "  removing: $(pr_dir_label "$DATA_DIR")"
     pr_wipe "$DATA_DIR"
 fi
 
