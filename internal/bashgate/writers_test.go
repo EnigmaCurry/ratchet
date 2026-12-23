@@ -29,7 +29,7 @@ var writerCommands = []string{
 	"git clone https://h/x", "git -C d clone https://h/x", "git worktree list", "go install ./...", "go -C d install ./a", "go \"$X\" ./a", "cargo install a", "cargo +nightly install a",
 	"rename x y a", "link a b", "rcp h:a b", "cpio -i", "bsdtar xf a", "ar x a", "gzip a", "gunzip a.gz", "bzip2 a", "bunzip2 a.bz2", "xz a", "unxz a.xz", "zstd a", "unzstd a.zst",
 	"7z x a", "7za x a", "7zr x a", "zip a b", "dpkg -x a b", "dpkg-deb -x a b", "sort a", "shuf a", "split a", "csplit a 1", "uniq a b", "iconv a",
-	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl get $X", "go test $X", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "go vet ./*", "cargo +nightly $X a",
+	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl get $X", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "cargo +nightly $X a", "cargo -q $X a",
 	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
 	"/bin/cp a b", "FOO=1 cp a b", "'cp' a b", "c\"p\" a b",
 }
@@ -76,7 +76,7 @@ func TestAWriterAloneRuns(t *testing.T) {
 	cmds := []string{
 		"cp ~/Downloads/*.pdf .", "cp ~/proj/*.md /tmp/x", "cp $F out/", "cp a b && make", "cp a b; mv b c; ls c", "for f in *.txt; do cp \"$f\" out/; done",
 		"D=-tDIR; cp \"$D\" b", "FLAGS=-v; go test $FLAGS ./... && cp \"$F\" out/", "go install ./... && go vet ./...", "cd x && make && cp a b",
-		"git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status",
+		"git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./... && git status", "cargo +nightly test $T && git status", "go vet ./* && git status",
 	}
 	for _, w := range writerCommands {
 		if !strings.HasPrefix(w, "kubectl \"$X") { // a variable in the place of the subcommand always asks

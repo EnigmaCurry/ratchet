@@ -472,10 +472,10 @@ var fileWriters = func() map[string]bool {
 }()
 
 // writesFiles also knows the writing subcommands of git, go, cargo and kubectl.
-// Nobody reads the options in front of a subcommand, so any word counts, and so
-// does any that is not fixed text. (git asks for those by itself.)
+// Nobody reads the options in front of the subcommand of go and cargo, so behind
+// one any word counts, and so does any that is not fixed text. (git asks for those
+// by itself.)
 func writesFiles(prog string, words []parsedWord) bool {
-	sub := ""
 	switch prog {
 	case "git":
 		if at := findCLISubcommandIndex(prog, words); at >= 0 && at < len(words) {
@@ -485,13 +485,22 @@ func writesFiles(prog string, words []parsedWord) bool {
 			}
 		}
 	case "go", "cargo":
-		sub = "install"
-	case "kubectl":
-		sub = "cp"
-	}
-	if sub != "" {
+		options := false
 		for _, w := range words[1:] {
-			if w.text == sub || !isFixedWord(w) {
+			switch {
+			case w.text == "install" || !isFixedWord(w):
+				return true
+			case !strings.HasPrefix(w.text, "-") && !strings.HasPrefix(w.text, "+"):
+				if !options {
+					return false // another subcommand
+				}
+			case w.text[0] == '-':
+				options = true // the next word can be its value
+			}
+		}
+	case "kubectl":
+		for _, w := range words[1:] {
+			if w.text == "cp" || !isFixedWord(w) {
 				return true
 			}
 		}
