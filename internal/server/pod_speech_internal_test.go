@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
 
 type speechTestTTS struct{ fail bool }
@@ -87,7 +87,7 @@ func TestPodSpeechRelayEndToEnd(t *testing.T) {
 	cmd.Env = append(os.Environ(), "RATCHET_POD_HELPER="+PodSpeechRelay, "RATCHET_SPEECH_INFO="+info, "RATCHET_SPEECH_PORT=0")
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
-	var stderr bytes.Buffer
+	var stderr syncbuf.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start relay: %v", err)
