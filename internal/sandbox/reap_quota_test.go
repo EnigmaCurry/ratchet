@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,6 +117,40 @@ func TestReaperDoesNotWaitForTheCount(t *testing.T) {
 	waitFor(t, 10*time.Second, "the idle Pod to stop", func() bool { return !f.runs(pod) })
 	if n := lists.Load(); n != 1 {
 		t.Errorf("%d counts at once", n)
+	}
+}
+
+// TestReaperCountsOneAtATime: passes that come while a count is under way do not queue up
+// others, which would all run once that one failed.
+func TestReaperCountsOneAtATime(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newTestManager(t, "", nil)
+	var lists atomic.Int32
+	answer := make(chan struct{})
+	m.SetPodLister(func(context.Context) ([]model.Pod, error) {
+		if lists.Add(1); lists.Load() < 3 {
+			<-answer
+			return nil, errors.New("no list")
+		}
+		return nil, nil
+	})
+	var counts sync.WaitGroup
+	for range 5 {
+		m.adoptRunningPods(ctx, &counts)
+	}
+	close(answer)
+	counts.Wait()
+	if n := lists.Load(); n != 1 {
+		t.Errorf("%d counts for passes during one, want 1", n)
+	}
+	for want := int32(2); want <= 3; want++ {
+		m.reapPass(ctx)
+		if n := lists.Load(); n != want {
+			t.Errorf("%d counts after another pass, want %d", n, want)
+		}
+	}
+	if m.reapPass(ctx); lists.Load() != 3 {
+		t.Error("counted again after it succeeded")
 	}
 }
 
