@@ -472,6 +472,8 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
   const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   assert.match(app, /reasonHTML\(dec\.reason_parts, dec\.reason, esc\)/);
   assert.match(app, /reasonHTML\(ev\.reason_parts, ev\.reason, esc\)/);
+  // The command itself stands in the same box, so that it cannot pass for a verdict.
+  assert.match(app, /<li><code class="mono approval-text reason-word" dir="ltr">\$\{visibleHTML\(ev\.command/);
 });
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
