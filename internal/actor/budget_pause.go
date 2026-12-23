@@ -269,18 +269,9 @@ func (e *Engine) cancelPendingBashApprovalsForBudgetPause(ctx context.Context, p
 // budgetPauseSweepLoop periodically checks paused bots/tasks so UTC period
 // rollovers (day/month) and settling in-flight reservations resume them
 // automatically without a daemon restart.
-func (e *Engine) budgetPauseSweepLoop(ctx context.Context) {
+func (e *Engine) budgetPauseSweepLoop(ctx context.Context, hook budgetReleaseHook) {
 	defer e.wg.Done()
-	if hook, ok := e.deps.LLM.(budgetReleaseHook); ok && hook != nil {
-		hook.SetBudgetReleasedHandler(func(_, _ string) {
-			if e.budgetReleaseCh == nil {
-				return
-			}
-			select {
-			case e.budgetReleaseCh <- struct{}{}:
-			default:
-			}
-		})
+	if hook != nil {
 		defer hook.SetBudgetReleasedHandler(nil)
 	}
 	ticker := time.NewTicker(budgetPauseSweepInterval)

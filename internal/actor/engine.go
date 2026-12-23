@@ -371,7 +371,21 @@ func (e *Engine) Start(ctx context.Context) error {
 		go e.approvalExpiryLoop(ctx)
 	}
 	if ctx.Err() == nil && e.wg.TryAdd() {
-		go e.budgetPauseSweepLoop(ctx)
+		// Capture the optional release hook synchronously in Start before
+		// launching the goroutine (tests may swap deps.LLM right after Start).
+		hook, _ := e.deps.LLM.(budgetReleaseHook)
+		if hook != nil {
+			hook.SetBudgetReleasedHandler(func(_, _ string) {
+				if e.budgetReleaseCh == nil {
+					return
+				}
+				select {
+				case e.budgetReleaseCh <- struct{}{}:
+				default:
+				}
+			})
+		}
+		go e.budgetPauseSweepLoop(ctx, hook)
 	}
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
