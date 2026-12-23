@@ -39,6 +39,12 @@ func formCommandNames() []string {
 	for prog := range aptTables {
 		add(prog)
 	}
+	for _, prog := range strings.Fields(lessPrograms) {
+		add(prog)
+	}
+	for prog := range subcommandTables {
+		add(prog)
+	}
 	for prog := range commandTables {
 		add(prog)
 	}
@@ -62,6 +68,9 @@ func formOptions() map[string]string {
 				names = append(names, long)
 			}
 		}
+		for _, name := range strings.Fields(f.exact) {
+			names = append(names, "-"+name, "--"+name)
+		}
 		options[prog] = strings.Join(names, " ")
 	}
 	return options
@@ -77,6 +86,17 @@ func formReads() map[string]map[string]string {
 	reads["sqlite3"] = map[string]string{"flags": strings.Join(flags, " "), "values": "", "subs": ""}
 	for prog, table := range aptTables {
 		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "subs": table.subs}
+	}
+	for _, prog := range strings.Fields(lessPrograms) {
+		reads[prog] = map[string]string{"words": lessWords}
+	}
+	for prog, table := range subcommandTables {
+		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "paths": table.subs, "letters": table.letters, "options": table.long}
+		for alias, of := range programAliases {
+			if of == prog {
+				reads[alias] = reads[prog]
+			}
+		}
 	}
 	return reads
 }
@@ -308,12 +328,13 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 // TestStrongRuleNote: of a program of which only some forms need an exact rule, the
 // note that a wildcard rule does not apply at all stands only where that is so.
 func TestStrongRuleNote(t *testing.T) {
-	const strong, weak = "Does not apply to commands", "Does not apply to every form"
+	const strong, weak, broad = "Does not apply to commands", "Does not apply to every form", "Covers every command that begins like this"
 	rows := map[string]string{
 		"apt-get install *": strong, "apt-get -y install *": strong, "apt install *": strong, "apt -t x install *": strong, "apt *": weak, "apt list *": weak, "apt -t *": weak, "apt inst*": weak,
 		"fd -x *": strong, "/usr/bin/fd . --exec *": strong, "fd . -x*": weak, "rg --pre=x *": strong, "rg foo *": weak, "openssl rand -out *": strong, "openssl x509 *": weak, "journalctl --rotate *": strong,
 		"cargo --config *": strong, "cargo +nightly build --config=a *": strong, "cargo '' install *": weak, "cargo +nightly install *": strong, "cargo build *": weak, "ip link set *": strong, "ip -4 frob *": strong, "ip link *": weak, "ip link show *": weak, "ip route get *": weak,
-		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong,
+		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "docker ps *": weak, "podman ps --runtime *": strong, "docker logs -fn5 *": weak, "docker ps -aH *": strong, "podman-remote run *": strong, "less -N+x *": strong, "less *": weak, "less -N *": weak, "less -NRS -j5 -- +G *": weak, "less --Lesskey-src=f *": strong, "zless -N --cm x *": strong, "less '-N --cmd=x' *": strong, "less +x *": strong, "docker container ls --frob *": strong, "docker container ls -aH *": strong, "docker container ls -aq *": weak, "podman image ls --runtime ./x *": strong, "openssl cms *": strong, "openssl *": weak, "zless -o *": strong,
+		"git s*": broad, "gh *": broad, "p*": broad, "*": broad, "npx*": "Does not apply to npx itself", "bash*": "Does not apply to bash itself",
 	}
 	var patterns []string
 	for pattern := range rows {
@@ -327,7 +348,7 @@ func TestStrongRuleNote(t *testing.T) {
 
 	// Commands that such a rule lets run on a timer.
 	forms := map[string]bool{}
-	vocab := []string{"a", "b.db", "x=1", "--", "-", "''", "-n", "-y", "-t", "--target-release=a", "help", "list", "install", "policy", "show", "get", "set", "link", "addr", "route", "netns", "exec", "test", "run", "build", "rand", "-hex", "'select 1'", ".tables", "-tlnp", "-csv", "--json", "-4", "-br", "-q", "'-x a'", "+x"}
+	vocab := []string{"a", "b.db", "x=1", "--", "-", "''", "-n", "-y", "-t", "--target-release=a", "help", "list", "install", "policy", "show", "get", "set", "link", "addr", "route", "netns", "exec", "test", "run", "build", "rand", "-hex", "'select 1'", ".tables", "-tlnp", "-csv", "--json", "-4", "-br", "-q", "'-x a'", "+x", "ps", "container", "ls", "x509", "--context", "version", "-aq", "-n5", "--format=x", "--runtime"}
 	for _, prog := range formCommandNames() {
 		if !strings.Contains(prog, " ") {
 			forms[prog] = true
