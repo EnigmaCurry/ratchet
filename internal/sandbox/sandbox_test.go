@@ -182,6 +182,7 @@ type fakeDocker struct {
 	imageLayers    map[string][]string          // tag -> layer diff IDs (default: one derived from the image ID); see fakeImageLayersLocked
 	untagged       map[string]map[string]string // image ID -> labels of images a build took the last tag from
 	buildNoLabels  bool                         // a build records no labels (an engine that drops them)
+	buildNoLayer   bool                         // a build adds no layer (its RUN changed no file)
 	buildCount     int
 	lastBuildTag   string
 	lastDockerfile string
@@ -742,7 +743,8 @@ func (f *fakeDocker) handleBuild(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	if tag != "" {
 		// Like a real engine: labels are inherited from the FROM image and
-		// overridden by LABEL lines; the build adds one layer (the RUN).
+		// overridden by LABEL lines; the build adds one layer (the RUN),
+		// or none when that changed nothing.
 		labels := map[string]string{}
 		for k, v := range f.imageLabels[baseImage] {
 			labels[k] = v
@@ -770,7 +772,10 @@ func (f *fakeDocker) handleBuild(w http.ResponseWriter, r *http.Request) {
 		}
 		f.images[tag] = true
 		f.setFakeImageLocked(tag, fmt.Sprintf("%s#build%d", tag, f.buildCount), labels)
-		f.imageLayers[tag] = append(append([]string(nil), baseLayers...), "layer-"+f.fakeImageIDLocked(tag))
+		f.imageLayers[tag] = append([]string(nil), baseLayers...)
+		if !f.buildNoLayer {
+			f.imageLayers[tag] = append(f.imageLayers[tag], "layer-"+f.fakeImageIDLocked(tag))
+		}
 	}
 	f.mu.Unlock()
 

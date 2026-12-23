@@ -4528,8 +4528,8 @@ func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod,
 	}
 	// Labels are inherited from the FROM image, so a derived image built FROM
 	// another image that carries forged labels could pass the check above.
-	// Ratchet's build adds exactly one layer (the apt RUN) on the base: the
-	// derived image's layers must be the base's plus one.
+	// Ratchet's build adds at most one layer (the apt RUN) on the base: the
+	// derived image's layers must be the base's, or those plus one.
 	if !derivedLayersOnBase(bi.RootFS.Layers, di.RootFS.Layers) {
 		return "", false, nil
 	}
@@ -4572,14 +4572,16 @@ func (m *SandboxManager) noteDerivedBuilt(ctx context.Context, tag string) {
 	m.derivedMu.Unlock()
 }
 
-// derivedLayersOnBase reports whether derived is base's layers plus exactly
-// one. An engine that reports no layers for either image cannot be checked;
+// derivedLayersOnBase reports whether derived is base's layers, in order, plus
+// at most one: Docker adds none for a RUN that changes no file, as when the base
+// has the packages already. Without one the image has the base's files and no
+// others. An engine that reports no layers for either image cannot be checked;
 // that passes (the label and ID checks still apply).
 func derivedLayersOnBase(base, derived []string) bool {
 	if len(base) == 0 && len(derived) == 0 {
 		return true
 	}
-	if len(base) == 0 || len(derived) != len(base)+1 {
+	if added := len(derived) - len(base); len(base) == 0 || added < 0 || added > 1 {
 		return false
 	}
 	for i := range base {
