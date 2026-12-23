@@ -35,7 +35,9 @@
 # mounts another data directory than $DATA_DIR at /data, it, the Phonon
 # container, the network and the model cache are that stack's and are kept.
 # The ratchet-socket-proxy container and the ratchet-control network are removed
-# only together with a ratchet container that is this checkout's. This never
+# only together with a ratchet container that is this checkout's. While the
+# ratchet container's labels or mounts cannot be read, the full wipe refuses: it
+# could be running on the data to be deleted. This never
 # touches ~/.local/share/ratchet-podman.
 set -euo pipefail
 
@@ -68,7 +70,8 @@ a production stack is installed the ratchet-net network and the
 ratchet-phonon-cache volume are kept. So are all of these when the ratchet container is another checkout's dev
 stack (it mounts another data directory). The ratchet-socket-proxy container
 and the ratchet-control network go only with this checkout's own ratchet
-container; without one they are kept, and named.
+container; without one they are kept, and named. When the ratchet container
+cannot be read, the full wipe refuses: it could be running on that data.
 
   --keep-data   keep the instance data (.ratchet-data-podman/), the Phonon
                 model cache (ratchet-phonon-cache) and this instance's Pod
@@ -208,6 +211,10 @@ for name in ratchet ratchet-phonon; do
     dev_dir=""
     if ! unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)" ||
         { [[ -z "$unit" && "$name" == ratchet ]] && ! dev_dir="$(pr_data_mount ratchet)"; }; then
+        if [[ "$name" == ratchet && "$KEEP_DATA" == "false" ]]; then
+            echo "clean.sh: cannot read the labels or mounts of container ratchet, so it could be running on $DATA_LABEL; refusing the full wipe. Nothing was removed. Try again, remove that container first if it is this checkout's (podman rm -f ratchet), or keep the data with --keep-data." >&2
+            exit 1
+        fi
         pr_unreadable container "$name"
         OTHER_DEV="true"
     elif [[ -n "$unit" ]]; then

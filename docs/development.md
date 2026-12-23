@@ -65,7 +65,9 @@ the production containers run.
 The dev stacks of all checkouts share those names too. `just podman-dev-clean`
 keeps the containers, network and model cache of a dev stack whose control
 plane uses another data directory, and removes `ratchet-socket-proxy` and
-`ratchet-control` only along with this checkout's own `ratchet` container;
+`ratchet-control` only along with this checkout's own `ratchet` container. If
+it cannot read whose the `ratchet` container is, it refuses the full wipe, as
+that container could be running on the data (`--keep-data` still works);
 `just podman-dev` replaces its containers
 with this checkout's, saying so, and leaves its data alone.
 

@@ -14,19 +14,33 @@ var quadletLabels = map[string]string{
 	"ratchet-phonon": "PODMAN_SYSTEMD_UNIT=ratchet-phonon.service\n",
 }
 
+// wipeRefused is what clean.sh says when it cannot read the ratchet container.
+const wipeRefused = "cannot read the labels or mounts of container ratchet, so it could be running on "
+
 // TestCleanKeepsUnreadableFixedNames (#178): a production ratchet or
 // ratchet-phonon container whose labels cannot be read is never taken for a
 // dev one (which clean.sh removes by force): it is kept and named as left.
+// The full wipe refuses over ratchet, which could be running on the data.
 func TestCleanKeepsUnreadableFixedNames(t *testing.T) {
 	for _, name := range []string{"ratchet", "ratchet-phonon"} {
 		for _, arg := range []string{"--yes", "--keep-data"} {
 			t.Run(name+" "+arg, func(t *testing.T) {
+				data := instance(t, "inst-a", nil)
 				removed, _, out, err := runCleanWith(t, cleanRun{
 					resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-phonon", ""}, {"container", "ratchet-pod-a-1", "inst-a"}},
 					labels:    quadletLabels,
 					env:       []string{"STUB_INSPECT_FAIL=container " + name},
-					tools:     baseTools, dataDir: instance(t, "inst-a", nil), args: []string{arg},
+					tools:     baseTools, dataDir: data, args: []string{arg},
 				})
+				if name == "ratchet" && arg == "--yes" {
+					if _, statErr := os.Stat(filepath.Join(data, "instance-id")); statErr != nil {
+						t.Errorf("the data it could be running on was wiped: %v", statErr)
+					}
+					if err == nil || len(removed) != 0 || !strings.Contains(out, wipeRefused) {
+						t.Errorf("full wipe not refused: %v, removed %v\n%s", err, removed, out)
+					}
+					return
+				}
 				expectSet(t, "removed", removed, "container ratchet-pod-a-1")
 				if err == nil || !strings.Contains(out, "  left container "+name+": could not tell whose it is") {
 					t.Errorf("not reported: %v\n%s", err, out)
@@ -128,7 +142,7 @@ func TestInspectWithoutValueIsUnreadable(t *testing.T) {
 					env:   []string{"STUB_INSPECT_RAW=" + kind + " " + name + "=" + tc.raw},
 					tools: append([]string{"sqlite3"}, baseTools...), dataDir: instance(t, "inst-a", [][3]string{{"p1", "u", "owned"}}), args: []string{"--yes"},
 				})
-				if (len(removed) == 1) != tc.taken || (err == nil) != tc.taken || strings.Contains(out, "left "+kind+" "+name) == tc.taken {
+				if (len(removed) == 1) != tc.taken || (err == nil) != tc.taken || (strings.Contains(out, "left "+kind+" "+name) || strings.Contains(out, wipeRefused)) == tc.taken {
 					t.Errorf("err %v, removed %v\n%s", err, removed, out)
 				}
 			})
@@ -173,6 +187,15 @@ func TestCleanKeepsOtherDevStack(t *testing.T) {
 			}
 			removed, _, out, err := runCleanWith(t, o)
 			want := []string{"container ratchet-pod-a-1"}
+			if _, statErr := os.Stat(filepath.Join(data, "instance-id")); (statErr == nil) != tc.fails {
+				t.Errorf("data kept %v, want %v\n%s", statErr == nil, tc.fails, out)
+			}
+			if tc.fails {
+				want = nil
+				if !strings.Contains(out, wipeRefused) {
+					t.Errorf("no reason:\n%s", out)
+				}
+			}
 			if tc.mount == "" {
 				want = append(want, fixed...)
 			} else if !tc.fails && !strings.Contains(out, "keeping container ratchet: another dev stack's, with its data in "+mount) {
@@ -617,6 +640,12 @@ func TestCleanSocketProxyAndControlNetwork(t *testing.T) {
 				o.tools, o.dataDir, o.args = baseTools, instance(t, "inst-a", nil), []string{arg}
 				removed, _, out, err := runCleanWith(t, o)
 				expectSet(t, "removed", removed, tc.want...)
+				if name == "ratchet mount unreadable" && arg == "--yes" {
+					if err == nil || !strings.Contains(out, wipeRefused) {
+						t.Errorf("full wipe not refused: %v\n%s", err, out)
+					}
+					return
+				}
 				if !strings.Contains(out, tc.note) || (err != nil) != strings.HasPrefix(tc.note, "left ") {
 					t.Errorf("err %v, want note %q\n%s", err, tc.note, out)
 				}
