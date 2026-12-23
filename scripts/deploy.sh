@@ -530,6 +530,8 @@ no_pod_resources() {
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
 select_pod_resources() {
     local vol id tmp read_ok="true"
+    DATA_VOLS=() # the ratchet-data volume (or volumes, when that is ambiguous)
+    DATA_VOLS_LISTED="false"
     local runner
     # The stack's ratchet-data volume, by compose's own labels. It is read with
     # a plain `docker run` of the already-present control-plane image (never
@@ -538,8 +540,10 @@ select_pod_resources() {
         no_pod_resources "cannot list the ${PROJECT} project's volumes on $(active_target_label)"
         return 0
     fi
+    DATA_VOLS_LISTED="true"
     local vols=()
     mapfile -t vols < <(printf '%s\n' "$vol" | pr_dedup)
+    DATA_VOLS=("${vols[@]}")
     if [[ ${#vols[@]} -gt 1 ]]; then
         no_pod_resources "${#vols[@]} volumes carry the ${PROJECT} project's ratchet-data labels (${vols[*]}): cannot tell which holds this instance's id"
         return 0
@@ -549,6 +553,7 @@ select_pod_resources() {
     # hand or by an older compose).
     if [[ -z "$vol" ]] && docker "${DOCKER_ARGS[@]}" volume inspect "${PROJECT}_ratchet-data" >/dev/null 2>&1; then
         vol="${PROJECT}_ratchet-data"
+        DATA_VOLS=("$vol")
     fi
     if [[ -z "$vol" ]]; then
         echo "  no ratchet-data volume for project ${PROJECT}: no instance id or database to select by"
@@ -711,19 +716,17 @@ select_compose() {
     pr_print_id
 }
 
-# compose_volumes — the names of the volumes `down -v` will delete: those of
-# docker-compose.yml that exist (or cannot be inspected, which it says).
+# compose_volumes — the names of the project's volumes, for the prompt: those
+# with its label, whatever a compose override calls them, and the data volume
+# select_pod_resources found by name without one.
 compose_volumes() {
-    local v err out=""
-    for v in ratchet-data ratchet-hf-cache ratchet-phonon-cache; do
-        v="${PROJECT}_${v}"
-        if ! err="$("${ENGINE[@]}" volume inspect "$v" 2>&1 >/dev/null)"; then
-            [[ "${err,,}" != *"no such volume"* ]] || continue
-            v+=" (cannot be inspected)"
-        fi
-        out+="${out:+, }$v"
-    done
-    printf '%s' "${out:-none found}"
+    local vols
+    if ! vols="$("${ENGINE[@]}" volume ls -q --filter "label=com.docker.compose.project=${PROJECT}")"; then
+        printf 'cannot be listed'
+        return 0
+    fi
+    vols="$(printf '%s\n' "${DATA_VOLS[@]}" "$vols" | pr_dedup | pr_join)"
+    printf '%s' "${vols:-none found}"
 }
 
 list_pod_resources() {
@@ -871,7 +874,9 @@ case "$ACTION" in
             echo "Pod resources to delete:"
             printf '%s\n' "$pods"
         fi
-        confirm "Reset ${PROJECT} (data in volume ${PROJECT}_ratchet-data)?"
+        data_vols="$(printf '%s\n' "${DATA_VOLS[@]}" | pr_dedup | pr_join)"
+        if [[ "$DATA_VOLS_LISTED" == "false" ]]; then data_vols="cannot be listed"; fi
+        confirm "Reset ${PROJECT}? Data volume: ${data_vols:-none found}"
         dc down --remove-orphans
         remove_pod_resources
         echo "==> Wiping ratchet-data volume (keeping /data/tls)..."

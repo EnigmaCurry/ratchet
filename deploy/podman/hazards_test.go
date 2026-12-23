@@ -993,53 +993,39 @@ func TestComposeLooksAtEveryContainer(t *testing.T) {
 	}
 }
 
-// TestComposePromptNamesVolumes (#181): the confirmation of a stack without
-// containers names every volume of docker-compose.yml that is there, and one
-// that cannot be inspected; reset names the one it empties.
+// TestComposePromptNamesVolumes (#181): the confirmation names the project's
+// volumes by its label, also one with a name of its own or added by an
+// override, and no other project's; reset names the one it empties.
 func TestComposePromptNamesVolumes(t *testing.T) {
-	compose, err := os.ReadFile("../docker-compose.yml")
-	if err != nil {
-		t.Fatal(err)
+	label := func(project, vol string) string {
+		return "com.docker.compose.project=" + project + "\ncom.docker.compose.volume=" + vol + "\n"
 	}
-	_, section, _ := strings.Cut(string(compose), "\nvolumes:\n")
-	var names []string
-	for _, l := range strings.Split(section, "\n") {
-		if n, ok := strings.CutSuffix(strings.TrimSpace(l), ":"); ok && strings.HasPrefix(l, "  ") {
-			names = append(names, "ratchet_"+n)
-		} else if l != "" {
-			break
+	usual := map[string]string{"ratchet_ratchet-data": label("ratchet", "ratchet-data"), "ratchet_ratchet-hf-cache": label("ratchet", "ratchet-hf-cache")}
+	for name, tc := range map[string]struct {
+		vols           map[string]string // name -> labels
+		env            []string
+		destroy, reset string
+	}{
+		"usual":       {usual, nil, "ratchet_ratchet-data, ratchet_ratchet-hf-cache", "ratchet_ratchet-data"},
+		"own name":    {map[string]string{"mydata": label("ratchet", "ratchet-data"), "extra": label("ratchet", "extra"), "theirs": label("other", "ratchet-data")}, nil, "mydata, extra", "mydata"},
+		"unlabelled":  {map[string]string{"ratchet_ratchet-data": ""}, nil, "ratchet_ratchet-data", "ratchet_ratchet-data"},
+		"two of them": {map[string]string{"a": label("ratchet", "ratchet-data"), "b": label("ratchet", "ratchet-data")}, nil, "a, b", "a, b"},
+		"none":        {nil, nil, "none found", "none found"},
+		"unlisted":    {usual, []string{"STUB_VOLUME_LS_FAIL=1"}, "cannot be listed", "cannot be listed"},
+	} {
+		for action, want := range map[string]string{"destroy": "Volumes: " + tc.destroy, "reset": "Data volume: " + tc.reset} {
+			t.Run(action+" "+name, func(t *testing.T) {
+				o := cleanRun{stdin: "n\n", labels: map[string]string{}, env: tc.env, args: []string{"--force"}, stubData: instance(t, "inst-a", nil)}
+				for v, l := range tc.vols {
+					o.resources = append(o.resources, res{"volume", v, ""})
+					o.labels[v] = l
+				}
+				_, _, out, _ := deployRun(t, o, "RATCHET_PROJECT_NAME=ratchet\n", action)
+				if !strings.Contains(out, want+" [y/N]") {
+					t.Errorf("want %q:\n%s", want, out)
+				}
+			})
 		}
-	}
-	if len(names) < 3 {
-		t.Fatalf("volumes in docker-compose.yml: %v", names)
-	}
-	run := func(action string, vols []string, env ...string) string {
-		t.Helper()
-		o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{stdin: "n\n"})
-		o.env = append(o.env, env...)
-		for _, v := range vols {
-			o.resources = append(o.resources, res{"volume", v, ""})
-		}
-		_, _, out, _ := deployRun(t, o, envFile, action)
-		for _, l := range strings.Split(out, "\n") {
-			if strings.Contains(l, "[y/N]") {
-				return l
-			}
-		}
-		t.Fatalf("no prompt:\n%s", out)
-		return ""
-	}
-	if p := run("destroy", names); !strings.Contains(p, "Volumes: "+strings.Join(names, ", ")+" [y/N]") {
-		t.Errorf("want %v: %s", names, p)
-	}
-	if p := run("destroy", nil); !strings.Contains(p, "Volumes: ratchet_ratchet-data [y/N]") {
-		t.Errorf("absent volumes named: %s", p)
-	}
-	if p := run("destroy", names, "STUB_INSPECT_DOWN=volume ratchet_ratchet-hf-cache"); !strings.Contains(p, "ratchet_ratchet-hf-cache (cannot be inspected)") {
-		t.Errorf("unreadable volume not named: %s", p)
-	}
-	if p := run("reset", names); !strings.Contains(p, "(data in volume ratchet_ratchet-data)?") || strings.Contains(p, "cache") {
-		t.Errorf("reset: %s", p)
 	}
 }
 
