@@ -369,17 +369,20 @@ func (s *Server) requireBotLLMReady(w http.ResponseWriter, r *http.Request, pod 
 }
 
 type accountLLMResponse struct {
-	DefaultLLMModelID         string                      `json:"default_llm_model_id"`
-	DefaultLLMModelName       string                      `json:"default_llm_model_name"`
-	DefaultVisionLLMModelID   string                      `json:"default_vision_llm_model_id"`
-	DefaultVisionLLMModelName string                      `json:"default_vision_llm_model_name"`
-	LLMReady                  bool                        `json:"llm_ready"`
-	AllowPrivateEndpoints     bool                        `json:"allow_private_endpoints"`
-	CanShareModels            bool                        `json:"can_share_models"`
-	ModelGrantCounts          map[string]int              `json:"model_grant_counts,omitempty"`
-	Endpoints                 []model.LLMEndpoint         `json:"endpoints"`
-	Models                    []model.LLMModel            `json:"models"`
-	GrantedModels             []model.GrantedLLMModelView `json:"granted_models"`
+	DefaultLLMModelID         string `json:"default_llm_model_id"`
+	DefaultLLMModelName       string `json:"default_llm_model_name"`
+	DefaultVisionLLMModelID   string `json:"default_vision_llm_model_id"`
+	DefaultVisionLLMModelName string `json:"default_vision_llm_model_name"`
+	// DefaultEndpointGroup is the endpoint_group of the configured default model
+	// even while that model cannot be used (and DefaultLLMModelID is empty).
+	DefaultEndpointGroup  string                      `json:"default_endpoint_group,omitempty"`
+	LLMReady              bool                        `json:"llm_ready"`
+	AllowPrivateEndpoints bool                        `json:"allow_private_endpoints"`
+	CanShareModels        bool                        `json:"can_share_models"`
+	ModelGrantCounts      map[string]int              `json:"model_grant_counts,omitempty"`
+	Endpoints             []model.LLMEndpoint         `json:"endpoints"`
+	Models                []model.LLMModel            `json:"models"`
+	GrantedModels         []model.GrantedLLMModelView `json:"granted_models"`
 }
 
 func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
@@ -455,7 +458,10 @@ func (s *Server) handleGetAccountLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sum := s.accountLLMSummary(r.Context(), u.ID)
+	// The same stored-row lookup the router compares a task's model against.
+	defaultEndpointID, _ := model.ResolveConfiguredModelEndpoint(r.Context(), s.deps.Store, u.ID, "")
 	writeAccountLLMJSON(w, http.StatusOK, accountLLMResponse{
+		DefaultEndpointGroup:      epGroupFor(defaultEndpointID),
 		DefaultLLMModelID:         sum.DefaultID,
 		DefaultLLMModelName:       sum.DefaultName,
 		DefaultVisionLLMModelID:   sum.DefaultVisionID,

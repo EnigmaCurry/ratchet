@@ -448,5 +448,11 @@ test("isBotChatBlocked follows the server's rule for starting a turn", () => {
   assert.equal(blocked(task("off"), { parent: plain }), true, "unusable task model falls back to the parent's default");
   assert.equal(blocked(task("off"), { parent: pinned }), false, "unusable task model falls back to the parent's own model");
   assert.equal(blocked(task("m1", { holds_parent_context: true }), { parent: plain }), true, "task kept on the parent's model");
+  // The default is configured but disabled: the task stays on its own model
+  // when that is on the default's endpoint.
+  const held = task("m1", { holds_parent_context: true });
+  const grouped = (g) => ({ ...llmData, default_endpoint_group: g, models: llmData.models.map((m) => ({ ...m, endpoint_group: m.endpoint_id })) });
+  assert.equal(blocked(held, { parent: plain, llmData: grouped("e1") }), false, "disabled default on the task model's endpoint");
+  assert.equal(blocked(held, { parent: plain, llmData: grouped("e2") }), true, "disabled default on another endpoint");
   assert.equal(blocked(task("m1"), { parent: plain, llmData: null }), false, "models not loaded yet: the server decides");
 });

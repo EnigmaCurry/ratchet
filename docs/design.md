@@ -817,7 +817,8 @@ sequenceDiagram
   messages). `GET /api/account/llm` exposes response-scoped opaque
   `endpoint_group` tokens across own and granted models so the UI detects
   cross-endpoint combinations without exposing `endpoint_id` or `base_url` on
-  granted views. Accepted owner-only residuals: changing the account default
+  granted views, and `default_endpoint_group`, the configured account default's
+  token even while that model is disabled. Accepted owner-only residuals: changing the account default
   model (`PUT /api/account/llm/default`) can make a bot with no explicit
   `llm_model_id` cross-endpoint relative to an explicit task model (existing
   tasks holding parent context remain contained by `holds_parent_context` and
