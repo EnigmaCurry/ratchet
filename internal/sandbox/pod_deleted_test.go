@@ -50,6 +50,18 @@ func TestDeletedPodIsNotRebuilt(t *testing.T) {
 		}
 	}
 
+	// Removing the containers and not the volume is no delete.
+	kept := testPod("kept")
+	for _, call := range []func() error{
+		func() error { return m.EnsurePodResources(ctx, kept) },
+		func() error { return m.RemovePodResources(ctx, kept, false) },
+		func() error { return m.EnsurePodResources(ctx, kept) },
+	} {
+		if err := call(); err != nil {
+			t.Fatalf("a Pod that keeps its volume: %v", err)
+		}
+	}
+
 	// A new Pod that takes over the slug is another Pod.
 	again := pod
 	again.ID = "pod-again"
