@@ -264,6 +264,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             podman_remove_selected
             if [[ -n "$DATA_REAL" ]]; then
                 pr_empty_data ! -name tls || true
+                pr_note_changed
             elif [[ -d "$DATA_GIVEN" ]]; then
                 PR_LEFT+=("moved $DATA_GIVEN") # was not there to be checked
             fi
@@ -529,6 +530,8 @@ no_pod_resources() {
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
 select_pod_resources() {
     local vol id tmp read_ok="true"
+    DATA_VOLS=() # the ratchet-data volume (or volumes, when that is ambiguous)
+    DATA_VOLS_LISTED="false"
     local runner
     # The stack's ratchet-data volume, by compose's own labels. It is read with
     # a plain `docker run` of the already-present control-plane image (never
@@ -537,8 +540,10 @@ select_pod_resources() {
         no_pod_resources "cannot list the ${PROJECT} project's volumes on $(active_target_label)"
         return 0
     fi
+    DATA_VOLS_LISTED="true"
     local vols=()
     mapfile -t vols < <(printf '%s\n' "$vol" | pr_dedup)
+    DATA_VOLS=("${vols[@]}")
     if [[ ${#vols[@]} -gt 1 ]]; then
         no_pod_resources "${#vols[@]} volumes carry the ${PROJECT} project's ratchet-data labels (${vols[*]}): cannot tell which holds this instance's id"
         return 0
@@ -548,6 +553,7 @@ select_pod_resources() {
     # hand or by an older compose).
     if [[ -z "$vol" ]] && docker "${DOCKER_ARGS[@]}" volume inspect "${PROJECT}_ratchet-data" >/dev/null 2>&1; then
         vol="${PROJECT}_ratchet-data"
+        DATA_VOLS=("$vol")
     fi
     if [[ -z "$vol" ]]; then
         echo "  no ratchet-data volume for project ${PROJECT}: no instance id or database to select by"
@@ -587,16 +593,6 @@ select_pod_resources() {
     rm -rf "$tmp"
 }
 
-# compose_label SERVICE KEY — label KEY of the project's SERVICE container, or
-# "" when it has none or there is no such container; fails when the engine
-# cannot list or inspect it.
-compose_label() {
-    local c
-    c="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}')" || return 1
-    c="${c%%$'\n'*}"
-    [[ -z "$c" ]] || pr_label_of container "$c" "$2"
-}
-
 # rule_serves RULE HOST — true when a HostSNI(...) call in a Traefik rule names
 # HOST; there may be several calls, and several hosts in one.
 rule_serves() {
@@ -615,30 +611,53 @@ rule_serves() {
 
 # check_origin — Compose knows a stack only by its project name, so an .env
 # that leaves RATCHET_PROJECT_NAME at another instance's name (or the default)
-# selects that instance. Add a reason to refuse when the deployed stack came
-# from another directory or serves another host than this .env says, or when the
-# engine fails to say. Older engines may lack the directory label: then the host
-# alone decides, and with neither there (say, the stack is uninstalled) it only
-# sets ORIGIN_UNKNOWN, for select_compose to show.
+# selects that instance, or a mix of both when each deployed some of it. Look at
+# every container of the project, and add a reason to refuse when one came from
+# another directory or serves another host than this .env says, or when the
+# engine fails to say. Compose puts the directory on every container, so one
+# without it beside others that have it is named too, unless its host is known.
+# Older engines may lack that label altogether: then the host alone decides, and
+# containers with neither are a reason too. Without a container (the stack is
+# uninstalled) it only sets ORIGIN_UNKNOWN, for select_compose to show.
 check_origin() {
-    local dir="" rule="" found=() unread="false"
-    dir="$(compose_label ratchet com.docker.compose.project.working_dir)" || unread="true"
-    rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")" || unread="true"
-    if [[ "$unread" == "false" && -z "$dir" && -z "$rule" ]]; then
+    local all c dir rule dirs="false" rules="false" stray=() bare=() hosts=() unread=() found=()
+    if ! all="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}')"; then
+        all=""
+        unread+=("all of them")
+    fi
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        if ! dir="$(pr_label_of container "$c" com.docker.compose.project.working_dir)" ||
+            ! rule="$(pr_label_of container "$c" "traefik.tcp.routers.${PROJECT}.rule")"; then
+            unread+=("$c")
+            continue
+        fi
+        if [[ -n "$rule" ]]; then
+            rules="true"
+            rule_serves "$rule" "$TRAEFIK_HOST" || hosts+=("${c} serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
+        fi
+        if [[ -n "$dir" ]]; then
+            dirs="true"
+            pr_same_dir "$dir" "$PWD/deploy" || stray+=("${c} (${dir})")
+        elif [[ -z "$rule" ]]; then
+            bare+=("${c} (origin unknown)")
+        fi
+    done <<< "$all"
+    if [[ -z "$all" && ${#unread[@]} -eq 0 ]]; then
         ORIGIN_UNKNOWN="cannot tell where the ${PROJECT} stack was deployed from or which host it serves (is it uninstalled?); make sure it is this instance's"
         return 0
     fi
-    if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
-        found+=("it was deployed from ${dir}, not ${PWD}/deploy")
+    # With no directory anywhere, a known host speaks for the whole stack.
+    if [[ "$dirs" == "true" || "$rules" == "false" ]]; then stray+=("${bare[@]}"); fi
+    if [[ ${#stray[@]} -gt 0 ]]; then
+        found+=("containers not known to come from this checkout: $(printf '%s\n' "${stray[@]}" | pr_join); this checkout is ${PWD}/deploy")
     fi
-    if [[ -n "$rule" ]] && ! rule_serves "$rule" "$TRAEFIK_HOST"; then
-        found+=("it serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
-    fi
-    if [[ "$unread" == "true" ]]; then
-        found+=("the engine failed to list or inspect its containers, so where it came from cannot be told")
+    found+=("${hosts[@]}")
+    if [[ ${#unread[@]} -gt 0 ]]; then
+        found+=("the engine failed to list or inspect its containers ($(printf '%s\n' "${unread[@]}" | pr_join)), so where they came from cannot be told")
     fi
     [[ ${#found[@]} -gt 0 ]] || return 0
-    REASONS+=("THE ${PROJECT} STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: $(printf '%s; ' "${found[@]}")if it is another's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project")
+    REASONS+=("THE ${PROJECT} STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: $(printf '%s; ' "${found[@]}")if any of it is another's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project; if all of it is this one's (say, you moved the checkout or changed the host), --force goes ahead")
 }
 
 # by_hand — the commands to find what select_compose's reasons say would be left.
@@ -695,6 +714,19 @@ select_compose() {
         fi
     fi
     pr_print_id
+}
+
+# compose_volumes — the names of the project's volumes, for the prompt: those
+# with its label, whatever a compose override calls them, and the data volume
+# select_pod_resources found by name without one.
+compose_volumes() {
+    local vols
+    if ! vols="$("${ENGINE[@]}" volume ls -q --filter "label=com.docker.compose.project=${PROJECT}")"; then
+        printf 'cannot be listed'
+        return 0
+    fi
+    vols="$(printf '%s\n' "${DATA_VOLS[@]}" "$vols" | pr_dedup | pr_join)"
+    printf '%s' "${vols:-none found}"
 }
 
 list_pod_resources() {
@@ -817,7 +849,7 @@ case "$ACTION" in
             echo "Pod resources to delete:"
             printf '%s\n' "$pods"
         fi
-        confirm "Destroy ALL ${PROJECT} containers AND persistent volumes (including the TLS certificate) on $(active_target_label)?"
+        confirm "Destroy ALL ${PROJECT} containers AND persistent volumes (including the TLS certificate) on $(active_target_label)? Volumes: $(compose_volumes)"
         # Stop the stack, remove the Pod resources, and only then the volumes:
         # the instance id is in one of them.
         dc down
@@ -842,7 +874,9 @@ case "$ACTION" in
             echo "Pod resources to delete:"
             printf '%s\n' "$pods"
         fi
-        confirm "Reset ${PROJECT}?"
+        data_vols="$(printf '%s\n' "${DATA_VOLS[@]}" | pr_dedup | pr_join)"
+        if [[ "$DATA_VOLS_LISTED" == "false" ]]; then data_vols="cannot be listed"; fi
+        confirm "Reset ${PROJECT}? Data volume: ${data_vols:-none found}"
         dc down --remove-orphans
         remove_pod_resources
         echo "==> Wiping ratchet-data volume (keeping /data/tls)..."
