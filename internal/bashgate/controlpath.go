@@ -470,8 +470,10 @@ func writesFiles(prog string, words []parsedWord) bool {
 			}
 		}
 	case "go", "cargo":
-		for i, w := range words[1:] {
-			if w.text == "install" || i == 0 && w.dynamic {
+		// Nobody reads the options in front of the subcommand, so any word that is
+		// not fixed text counts as one.
+		for _, w := range words[1:] {
+			if w.text == "install" || w.dynamic || w.hasUnquotedGlob {
 				return true
 			}
 		}
