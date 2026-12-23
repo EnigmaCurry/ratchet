@@ -514,6 +514,7 @@ func svcHeldMsg(state string) string {
 func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state string) {
 	p := sv.get(pod)
 	if state != model.BootHeldDenied {
+		p.modeAt.Store(sv.now().UnixNano())
 		p.modeGen.Add(1) // ends the approvals of cards
 	}
 	if err := p.mu.LockCtx(ctx); err != nil {
@@ -641,6 +642,18 @@ func (sv *serviceSupervisor) mayRestartLocked(ctx context.Context, p *podService
 	s.next = sv.now().Add(svcBackoffMax)
 	s.msg = "restart waits: cannot tell whether it is approved: " + cleanMsg(err.Error())
 	return false
+}
+
+// approvalGen is the modeGen for which the approval of a verified call counts:
+// call it first, before anything that waits. An approval that was given before
+// the last change of the mode, and only now gets its turn, counts for none.
+func (sv *serviceSupervisor) approvalGen(ctx context.Context, pod model.Pod) int64 {
+	p := sv.get(pod)
+	gen := p.modeGen.Load()
+	if t, ok := podsvc.ApprovalTime(ctx); ok && t.UnixNano() <= p.modeAt.Load() {
+		return -1
+	}
+	return gen
 }
 
 // noteApprovedLocked records the definitions of a call the owner approved when

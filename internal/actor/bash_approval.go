@@ -706,7 +706,11 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		case model.BashApprovalToolMonitor:
 			output, runErr = e.executeApprovedMonitor(turnCtx, freshPod, bot, apr.Payload)
 		case model.BashApprovalToolPodServices:
-			output, runErr = e.executeApprovedPodServices(turnCtx, freshPod, apr.Payload)
+			svcCtx := turnCtx
+			if apr.DecidedAt != nil {
+				svcCtx = podsvc.WithApprovalTime(turnCtx, *apr.DecidedAt)
+			}
+			output, runErr = e.executeApprovedPodServices(svcCtx, freshPod, apr.Payload)
 		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}

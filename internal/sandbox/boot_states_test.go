@@ -355,6 +355,82 @@ func TestAModeChangeDuringAnApprovedCallEndsItsApproval(t *testing.T) {
 	}
 }
 
+// TestAnApprovalFromBeforeAModeChangeApprovesNoRestart: the owner clicked, the
+// mode went off and on, and only then did the bot's queued call run.
+func TestAnApprovalFromBeforeAModeChangeApprovesNoRestart(t *testing.T) {
+	file := webFile("good", "always")
+	cfg, err := podsvc.ParseContext(context.Background(), []byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reload := range []bool{true, false} {
+		for _, before := range []bool{true, false} {
+			c := newStateCase(t)
+			c.g.gated = true
+			c.h.rt.setConfig("c1", file)
+			c.modeOffAndOn()
+			at := c.h.now.Add(time.Second)
+			if before {
+				at = c.h.now.Add(-time.Second)
+			}
+			ctx := podsvc.WithApprovalTime(context.Background(), at)
+			if reload {
+				_, err = c.h.sv.ReloadWithConfig(ctx, c.h.pod, cfg)
+			} else {
+				_, err = c.h.sv.ActionWithConfig(ctx, c.h.pod, "web", "start", cfg)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.h.advance(time.Minute)
+			c.exit("c1")
+			c.waitLong()
+			if want := map[bool]int{true: 1, false: 2}[before]; len(c.log.cmds) != want {
+				t.Errorf("reload %v, approved before the change %v: launched %q, want %d", reload, before, c.log.cmds, want)
+			}
+		}
+	}
+}
+
+// TestApprovingStartsWhatTheCardSays: an ended service only if it changed, and a
+// changed one that does not start with the Pod is only stopped.
+func TestApprovingStartsWhatTheCardSays(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []string{podsvc.StateExited, podsvc.StateFailed} {
+		for _, changed := range []bool{false, true} {
+			c := newStateCase(t)
+			restart := map[string]string{podsvc.StateExited: "no", podsvc.StateFailed: "always"}[end]
+			c.h.rt.setConfig("c1", webFile("old", restart))
+			c.h.boot("c1")
+			for i := 0; i < 200 && c.web().state != end; i++ {
+				c.exit("c1")
+				c.h.advance(svcPollEvery)
+			}
+			c.h.wantState("web", end)
+			file := webFile(map[bool]string{false: "old", true: "good"}[changed], restart)
+			c.g.gated, c.g.pin, c.log.cmds = true, file, nil
+			if err := c.h.sv.startApproved(ctx, c.h.pod, "c1", []byte(file)); err != nil {
+				t.Fatal(err)
+			}
+			if (len(c.log.cmds) == 1) != changed {
+				t.Errorf("%s, changed %v: launched %q", end, changed, c.log.cmds)
+			}
+		}
+	}
+	c := newStateCase(t)
+	c.h.rt.setConfig("c1", webFile("old", "always"))
+	c.h.boot("c1")
+	file := webFile("good", "always") + "autostart = false\n"
+	c.g.gated, c.g.pin, c.log.cmds = true, file, nil
+	if err := c.h.sv.startApproved(ctx, c.h.pod, "c1", []byte(file)); err != nil {
+		t.Fatal(err)
+	}
+	c.h.wantState("web", podsvc.StateStopped)
+	if len(c.log.cmds) != 0 || c.exit("c1") {
+		t.Errorf("changed, does not start with the Pod: launched %q", c.log.cmds)
+	}
+}
+
 // TestUndeclaredRunningServiceCanBeStopped: restart refuses and leaves it alone.
 func TestUndeclaredRunningServiceCanBeStopped(t *testing.T) {
 	ctx := context.Background()

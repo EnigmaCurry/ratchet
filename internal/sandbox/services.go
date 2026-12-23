@@ -140,7 +140,7 @@ func (s *svcState) dropHeld() {
 }
 
 // approvedDef is a definition that a card approved, and the podServices.modeGen
-// at the call: it counts only until the mode changes.
+// of that time (approvalGen): it counts only until the mode changes.
 type approvedDef struct {
 	def podsvc.Service
 	gen int64
@@ -181,8 +181,11 @@ type podServices struct {
 	// modeGen counts the changes from and to mode "all". Not under mu, which can
 	// be busy for long: an approval must end with the mode whatever happens.
 	modeGen atomic.Int64
-	pod     model.Pod
-	cid     string // container the run states belong to ("" = none)
+	// modeAt is when that was last, in Unix nanoseconds; 0 for not since Ratchet
+	// started.
+	modeAt atomic.Int64
+	pod    model.Pod
+	cid    string // container the run states belong to ("" = none)
 
 	reconciled bool
 
@@ -914,7 +917,7 @@ func (sv *serviceSupervisor) ReloadWithConfig(ctx context.Context, pod model.Pod
 	if sv.locked(pod) {
 		return podsvc.Status{}, model.ErrPodLocked
 	}
-	gen := sv.get(pod).modeGen.Load() // when it was approved, not when it is done
+	gen := sv.approvalGen(ctx, pod)
 	cid, err := sv.ensure(ctx, pod)
 	if err != nil {
 		return podsvc.Status{}, err
@@ -1207,7 +1210,7 @@ func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod
 	if sv.locked(pod) {
 		return podsvc.Status{}, model.ErrPodLocked
 	}
-	gen := sv.get(pod).modeGen.Load()
+	gen := sv.approvalGen(ctx, pod)
 	cid, err := sv.ensure(ctx, pod)
 	if err != nil {
 		return podsvc.Status{}, err
