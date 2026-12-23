@@ -111,6 +111,15 @@ export function visibleHTML(text, esc = defaultEsc) {
   return out + esc(s.slice(last));
 }
 
+// renderRestoreWarningsHTML is the box with the warnings of a restored backup, in
+// the server's order: the one about the approval mode comes first.
+export function renderRestoreWarningsHTML(warnings, { esc = defaultEsc } = {}) {
+  const n = warnings.length;
+  return `<div class="restore-warnings-head"><strong>Backup restored, with ${n === 1 ? "a warning" : `${n} warnings`}</strong>
+    <button type="button" class="btn small ghost">Close</button></div>
+    <ul tabindex="0" aria-label="Warnings of the restored backup">${warnings.map((w) => `<li dir="ltr">${visibleHTML(w, esc)}</li>`).join("")}</ul>`;
+}
+
 // reasonHTML shows why the gate asks. parts tell the gate's own words from those of
 // the command, which stand in boxes. Without parts (an approval stored by an older
 // version) nobody can tell, so all of it stands in a box.

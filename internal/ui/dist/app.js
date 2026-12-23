@@ -24,6 +24,7 @@ import {
   visibleText,
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
+  renderRestoreWarningsHTML,
 } from "/bash-approval.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
@@ -1587,7 +1588,19 @@ function toast(msg, kind = "", opts = null) {
     el.textContent = msg;
   }
   root.appendChild(el);
-  timer = setTimeout(() => el.remove(), (opts && opts.ms) || (hasAction ? 7000 : 5000));
+  timer = setTimeout(() => el.remove(), hasAction ? 7000 : 5000);
+}
+
+// showRestoreWarnings lists what the server says of a restored backup, in one box
+// that stays until it is closed. Names in it come from the archive.
+function showRestoreWarnings(warnings) {
+  const root = $("#toast-root");
+  if (!root || !warnings.length) return;
+  const el = document.createElement("div");
+  el.className = "toast warn restore-warnings";
+  el.innerHTML = renderRestoreWarningsHTML(warnings, { esc });
+  el.querySelector("button").addEventListener("click", () => el.remove());
+  root.appendChild(el);
 }
 
 // ---------------------------------------------------------------------------
@@ -27457,7 +27470,7 @@ async function savePod(form) {
       if (restoredWorkspace) {
         syncWorkspacePane();
         toast("Pod created and workspace restored from backup", "ok");
-        for (const w of restoreWarnings) toast(w, "warn", { ms: 30000 });
+        showRestoreWarnings(restoreWarnings);
       }
     }
   } catch (e) {

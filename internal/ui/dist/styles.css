@@ -4194,7 +4194,12 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   font-size: 13px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
   max-width: 360px;
+  overflow-wrap: anywhere;
 }
+.toast.restore-warnings { pointer-events: auto; }
+.restore-warnings-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.restore-warnings ul { margin: 8px 0 0; padding-left: 18px; max-height: min(40vh, 320px); overflow-y: auto; }
+.restore-warnings li { margin-bottom: 6px; unicode-bidi: isolate; }
 .toast.error { border-color: var(--red); color: #ffb3ae; }
 .toast.warn { border-color: var(--amber); color: #fde68a; }
 .toast.ok { border-color: var(--green); color: var(--green); }
