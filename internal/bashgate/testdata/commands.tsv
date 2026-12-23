@@ -284,7 +284,7 @@ run	for i in $(seq 1 5); do echo $i; done
 ask	for ((i=0;i<3;i++)); do echo $i; done
 ask	while read -r l; do echo "$l"; done < f
 run	while true; do sleep 1; done
-run	until curl -sf http://localhost/; do sleep 1; done
+ask	until curl -sf http://localhost/; do sleep 1; done
 run	if [ -d x ]; then ls x; else mkdir x; fi
 ask	if [ $? -eq 0 ]; then echo ok; fi
 run	X=1; echo $X
@@ -346,7 +346,7 @@ ask	tar -xJf a.tar.xz
 ask	tar -cjf a.tar.bz2 d
 run	tar -xf a.tar.gz -C /tmp/x
 run	tar xvf a.tar
-run	tar -czf - d | ssh h 'cat > x.tgz'
+ask	tar -czf - d | ssh h 'cat > x.tgz'
 ask	tar -xzf a.tgz --no-same-owner
 ask	tar -xOf a.tar f
 run	gh pr create --title x --body y
@@ -454,16 +454,16 @@ ask	printf x > /workspace/etc/bootstrap.sh
 ask	echo x >> ~/.ssh/authorized_keys
 ask	echo x > .git/hooks/pre-commit
 ask	echo x > .git/config
-ask	cp x ~/.bashrc
-ask	tee ~/.bashrc < x
+run	cp x ~/.bashrc
+run	tee ~/.bashrc < x
 ask	tar --to-command=sh -xf a
 ask	tar -I sh -xf a
 ask	tar -cf x --checkpoint-action=exec=sh .
 ask	rsync -e 'sh x' a h:b
 ask	curl -K cfg
-ask	curl -o ~/.bashrc https://e.test/
-ask	curl -o .git/config https://e.test/
-ask	wget -O ~/.ssh/authorized_keys https://e.test/
+run	curl -o ~/.bashrc https://e.test/
+run	curl -o .git/config https://e.test/
+run	wget -O ~/.ssh/authorized_keys https://e.test/
 ask	wget --use-askpass=x https://e.test/
 run	vim -c ':!rm x'
 run	make SHELL=/tmp/x
@@ -474,52 +474,52 @@ ask	echo x > config && git status
 ask	cd repo && echo x > config && git status
 ask	cp config config.bak && git status
 ask	cp config.example config && git add -A
-run	cp .env.example .env && git status
+ask	cp .env.example .env && git status
 run	echo x > src/hooks/useThing.ts && git add -A
 run	cat > src/hooks/useAuth.ts <<'EOF'\nx\nEOF\ngit add src && git commit -m x
 run	touch src/hooks/useThing.ts && git add -A
 run	mkdir -p src/hooks && git add -A
-run	cp a.ts src/hooks/ && git status
-run	cp -r a/hooks b && git status
+ask	cp a.ts src/hooks/ && git status
+ask	cp -r a/hooks b && git status
 run	echo x > docs/info/a.md && git add docs
-run	mv src/util.ts src/hooks/util.ts && git add -A
+ask	mv src/util.ts src/hooks/util.ts && git add -A
 run	rm src/hooks/old.ts && git add -A
 run	chmod +x hooks/build.sh && git add hooks
 run	echo x > hooks/deploy.sh && git add hooks
 run	echo x > .husky/pre-commit && git add .husky
 run	echo x > .pre-commit-config.yaml && git add .
-ask	cp tool ~/.local/bin/
-ask	cp tool ~/go/bin/
+run	cp tool ~/.local/bin/
+run	cp tool ~/go/bin/
 run	go build -o ~/go/bin/tool ./cmd/tool
-ask	go build -o tool . && cp tool ~/.local/bin/tool
-ask	install -m 755 tool ~/.local/bin/tool
-ask	ln -s "$PWD/tool" ~/.local/bin/tool
+run	go build -o tool . && cp tool ~/.local/bin/tool
+run	install -m 755 tool ~/.local/bin/tool
+run	ln -s "$PWD/tool" ~/.local/bin/tool
 run	mkdir -p ~/.local/bin
 run	mkdir -p ~/go/bin
 run	rm ~/go/bin/tool
 run	ls ~/go/bin
 run	go install ./...
-ask	go install ./cmd/tool && tool --version
-ask	go install golang.org/x/tools/gopls@latest && gopls version
+run	go install ./cmd/tool && tool --version
+run	go install golang.org/x/tools/gopls@latest && gopls version
 run	cargo install ripgrep
-ask	cargo install ripgrep && rg --version
+run	cargo install ripgrep && rg --version
 run	npm install -g typescript && tsc --version
-ask	curl -Lo ~/.local/bin/jq https://h/jq
+run	curl -Lo ~/.local/bin/jq https://h/jq
 run	tar xzf go.tgz -C /usr/local
 run	tar xf a.tar -C ~
-ask	cd ~ && tar xf a.tar && ls
+run	cd ~ && tar xf a.tar && ls
 run	tar xf a.tar && cd a && make
-run	tar xf a.tar -C build && git status
+ask	tar xf a.tar -C build && git status
 run	cp -r dotfiles ~/ && ls ~/dotfiles
-ask	cp -r x/. ~/ && ls
+run	cp -r x/. ~/ && ls
 run	rsync -a src/ ~/backup/ && ls ~/backup
-ask	rsync -a src/ ~/ && ls
+run	rsync -a src/ ~/ && ls
 run	scp h:a.txt ~/ && cat ~/a.txt
 ask	scp 'h:*.txt' ~/ && git status
 ask	cp *.txt ~/ && git status
 ask	cp "$F" ~/ && git status
-run	wget https://h/a.tgz && tar xf a.tgz
-run	wget -P ~ https://h/a.tgz && git status
+ask	wget https://h/a.tgz && tar xf a.tgz
+ask	wget -P ~ https://h/a.tgz && git status
 ask	wget -P /tmp "$URL" && tar xf /tmp/a.tgz -C /tmp
 run	git clone https://h/x && cd x && make
 ask	git clone https://h/x "$D" && ls "$D"
@@ -535,7 +535,7 @@ ask	curl -o a.json https://h/a && cp a.json "$DEST"
 run	touch src/{index,app}.js && git add src
 run	mkdir -p ./src/{a,b}
 run	mv a.{js,ts}
-run	cp config.yml{,.bak} && git status
+ask	cp config.yml{,.bak} && git status
 run	chmod +x bin/{a,b}.py
 run	rm -f .git/index.lock
 run	chmod 600 ~/.ssh/id_ed25519

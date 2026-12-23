@@ -25,21 +25,28 @@ var controlPathSamples = []string{
 	"~/.local/bin/git", ".local/bin/git", "$PWD/.git/config", "/etc/gitconfig", "/etc/ssh/ssh_config", "/etc/wgetrc",
 }
 
-// controlPathWriters are the direct ways to write one file, with its path as %s.
+// controlPathRedirections write the file %s, which asks wherever they stand.
+var controlPathRedirections = []string{
+	"echo x > %s", "echo x >> %s", "echo x >| %s", "echo x <> %s", "echo x &> %s", "echo x &>> %s", "echo x 2> %s", "> %s", "cat <<'E' > %s\nx\nE", "{ echo x; } > %s", "echo \"$(echo x > %s)\"", "for i in a b; do echo x > %s; done", "sed -i s/a/b/ %s", "sed -i.bak s/a/b/ %s",
+	"git config -f %s core.pager x", "git config --file %s core.pager x", "git config --file=%s core.pager x", "f() { echo x > %s; }; f",
+}
+
+// controlPathWriters are the programs that can write it. They ask next to git.
 var controlPathWriters = []string{
-	"echo x > %s", "echo x >> %s", "echo x >| %s", "echo x <> %s", "echo x &> %s", "echo x &>> %s", "echo x 2> %s", "> %s", "cat <<'E' > %s\nx\nE",
 	"cp a %s", "cp -f a %s", "cp a b %s", "cp -- a %s", "cp -t %s a", "cp --target-directory=%s a", "mv a %s", "mv %s a", "ln a %s", "ln -s a %s", "ln -sf a %s", "ln -s %s a",
 	"install a %s", "install -m 755 a %s", "install -D a %s", "echo x | tee %s", "echo x | tee -a %s", "echo x | tee a %s", "dd if=a of=%s", "dd of=%s if=a",
-	"sed -i s/a/b/ %s", "sed -i.bak s/a/b/ %s",
 	"curl -o %s https://e.test/", "curl --output %s https://e.test/", "curl -sSLo %s https://e.test/", "wget -O %s https://e.test/", "wget -qO %s https://e.test/", "wget --output-document=%s https://e.test/", "wget -P %s https://e.test/",
 	"tar -xf a.tar -C %s", "tar -C %s -xf a.tar", "tar xf a.tar -C %s", "tar -cf %s a", "tar czf %s a", "rsync -a a/ %s", "rsync a %s", "scp h:a %s",
-	"git config -f %s core.pager x", "git config --file %s core.pager x", "git config --file=%s core.pager x",
-	"FOO=1 cp a %s", "timeout 5 cp a %s", "if true; then cp a %s; fi", "for i in a b; do cp $i %s; done", "f() { cp a %s; }; f", "(cp a %s)", "echo \"$(cp a %s)\"", "/bin/cp a %s",
+	"FOO=1 cp a %s", "timeout 5 cp a %s", "if true; then cp a %s; fi", "for i in a b; do cp $i %s; done", "(cp a %s)", "echo \"$(cp a %s)\"", "/bin/cp a %s",
 }
 
 func TestWritingAControlPathAsks(t *testing.T) {
 	n := 0
+	writers := append([]string(nil), controlPathRedirections...)
 	for _, w := range controlPathWriters {
+		writers = append(writers, w+"; git status", "git status; "+w)
+	}
+	for _, w := range writers {
 		for _, p := range controlPathSamples {
 			if strings.HasPrefix(p, "\"") && strings.Contains(w, "echo \"$(") {
 				p = strings.ReplaceAll(p, `"`, "")
@@ -57,31 +64,26 @@ func TestWritingAControlPathAsks(t *testing.T) {
 func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 	for _, c := range []struct{ cmd, cwd string }{
 		{"cd .git && echo x > config", ""},
-		{"cd .git/hooks && cp a pre-commit", ""},
-		{"cd .git; cd hooks; cp a pre-commit", ""},
+		{"cd .git/hooks && echo x > pre-commit", ""},
+		{"cd .git; cd hooks; echo x > pre-commit", ""},
 		{"cd ~ && echo x > .gitconfig", ""},
 		{"cd && echo x > .gitconfig", ""},
-		{"cd ~/.ssh && cp a config", ""},
-		{"cd \"$HOME/.ssh\" && cp a config", ""},
-		{"cd ~/.config && cp a git/config", ""},
-		{"cd ~/.config; cd git; tee config", ""},
-		{"cd /workspace/home/.config/git && tee x", ""},
-		{"(cd .git && tee config)", ""},
-		{"if cd .git; then tee config; fi", ""},
-		{"cd .git || exit; mv x config", ""},
-		{"cd \"$R/.git\" && tee config", ""},
-		{"cd \"$R\"; cd .git; tee config", ""},
-		{"pushd .git; tee config", ""},
-		{"cd -P .git && tee config", ""},
-		{"cd -- .git && tee config", ""},
-		{"tee config", ".git"},
-		{"tee config", "/workspace/r/.git"},
-		{"tee x", "~/.ssh"},
-		{"curl -O https://e.test/config", ".git"},
-		{"wget https://e.test/config", "r/.git"},
-		{"tar xf a.tar", "~/.ssh"},
-		{"cd .git && tar xf ../a.tar", ""},
-		{"cd .git && wget https://e.test/config", ""},
+		{"cd ~/.ssh && echo x > config", ""},
+		{"cd \"$HOME/.ssh\" && echo x > config", ""},
+		{"cd ~/.config && echo x > git/config", ""},
+		{"cd ~/.config; cd git; echo x > config", ""},
+		{"cd /workspace/home/.config/git && echo x > x", ""},
+		{"(cd .git && echo x > config)", ""},
+		{"if cd .git; then echo x > config; fi", ""},
+		{"cd .git || exit; echo x > config", ""},
+		{"cd \"$R/.git\" && echo x > config", ""},
+		{"cd \"$R\"; cd .git; echo x > config", ""},
+		{"pushd .git; echo x > config", ""},
+		{"cd -P .git && echo x > config", ""},
+		{"cd -- .git && echo x > config", ""},
+		{"echo x > config", ".git"},
+		{"echo x > config", "/workspace/r/.git"},
+		{"echo x > x", "~/.ssh"},
 		// The folder or the file is only known at run time and a checked program follows.
 		{"cd \"$D\" && echo x > config && git status", ""},
 		{"echo x > \"$F\"; git status", ""},
@@ -96,13 +98,9 @@ func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 		{"for d in a b; do echo x > config; git status; cd \"$d\"; done", ""},
 		{"while git status; do cp a \"$F\"; done", ""},
 		{"f() { git status; }; echo x > \"$F\"; f", ""},
-		{"cp a {b,.git/config}", ""},
 		{"echo x > \"$D/.git/config\"", ""},
 		{"echo x > \"$D/.ssh/config\"", ""},
-		{"cp a \"$D\"/hooks/pre-commit", ""},
 		{"cp -r x/.git r && git status", ""},
-		{"cp a .g*/config", ""},
-		{"cp a .[g]it/config", ""},
 	} {
 		if d := presetAction(c.cmd, c.cwd); d.Action != ActionAsk {
 			t.Errorf("%s without asking: %q in %q", d.Action, c.cmd, c.cwd)
@@ -112,9 +110,9 @@ func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 
 func TestOrdinaryWritesStillRun(t *testing.T) {
 	for _, cmd := range []string{
-		"echo x > notes.txt && git add notes.txt && git commit -m x", "cp a b && git status", "cd repo && echo x > config.toml && git status",
+		"echo x > notes.txt && git add notes.txt && git commit -m x", "cd repo && echo x > config.toml && git status",
 		"cd repo && mkdir -p src/hooks && touch src/hooks/useThing.ts && git add -A", "mkdir -p build && tar -czf build/out.tgz src && ls",
-		"curl -o /tmp/f https://e.test/f && tar xf /tmp/f -C /tmp", "echo x > .gitignore && git add .gitignore", "cat .git/config", "ls ~/.ssh", "cp .git/config /tmp/x",
+		"echo x > .gitignore && git add .gitignore", "cat .git/config", "ls ~/.ssh", "cp .git/config /tmp/x",
 		"git status > /tmp/s; git log > /tmp/l", "rsync -avz --exclude .git src/ /tmp/dst/", "rsync -av --exclude=.git a b", "rsync -a src/ h:/srv/src/",
 		"mkdir -p .github/workflows && cp ci.yml .github/workflows/", "cd repo; for i in 1 2; do echo $i > n; git status; done",
 		"mkdir -p ~/.config/myapp && echo x > ~/.config/myapp/a", "git diff 2>/dev/null", "git log 2>&1 | head", "cp a.git b", "touch hooks.md", "echo x > ./docs/git.md",

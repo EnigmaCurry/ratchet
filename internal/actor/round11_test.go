@@ -17,12 +17,12 @@ func TestGateUsesTheEnvAndFolderOfTheCall(t *testing.T) {
 		command, argCwd string
 		gated           bool
 	}{
-		{"e1", "", map[string]string{"PATH": "/workspace/bin"}, nil, "cp x /workspace/bin/git && git status", "", true},
-		{"e2", "", nil, map[string]string{"PATH": "/workspace/bin"}, "cp x /workspace/bin/git && git status", "", true},
-		{"e3", "", nil, nil, "cp x /workspace/bin/git && git status", "", false},
-		{"e4", "", map[string]string{"HOME": "/workspace/me"}, nil, "cp x ~/.config/mise/config.toml", "", true},
-		{"e5", "", nil, nil, "cp x workspace/home/go/bin/git", "/", true},
-		{"e6", "/workspace/home/go", nil, nil, "cp x bin/git", "", true},
+		{"e1", "", map[string]string{"PATH": "/workspace/bin"}, nil, "echo x > /workspace/bin/git && git status", "", true},
+		{"e2", "", nil, map[string]string{"PATH": "/workspace/bin"}, "echo x > /workspace/bin/git && git status", "", true},
+		{"e3", "", nil, nil, "echo x > /workspace/bin/git && git status", "", false},
+		{"e4", "", map[string]string{"HOME": "/workspace/me"}, nil, "echo x > ~/.config/mise/config.toml", "", true},
+		{"e5", "", nil, nil, "echo x > workspace/home/go/bin/git", "/", true},
+		{"e6", "/workspace/home/go", nil, nil, "echo x > bin/git", "", true},
 	} {
 		pod, err := h.st.CreatePod(ctx, model.Pod{ID: "p" + c.id, OwnerUserID: "u1", Slug: "p" + c.id, Env: c.podEnv})
 		if err != nil {

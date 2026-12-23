@@ -193,7 +193,7 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 	}
 	for id, want := range map[string]bashgate.Action{envPod.ID: bashgate.ActionAsk, pod.ID: bashgate.ActionAllow} {
 		rec := doReq(owner.ID, http.MethodPost, "/api/pods/"+id+"/bash-approval-policy/test",
-			`{"command":"cp x /workspace/bin/git && git status","human_started":true,"policy":{"mode":"rules","timeout_hours":12,"rules":[]}}`)
+			`{"command":"echo x > /workspace/bin/git && git status","human_started":true,"policy":{"mode":"rules","timeout_hours":12,"rules":[]}}`)
 		var d bashgate.Decision
 		_ = json.Unmarshal(rec.Body.Bytes(), &d)
 		if d.Action != want {

@@ -377,15 +377,14 @@ func parseCommandIn(raw, cwd string, env podEnvs) ParsedCommand {
 // parsedWord represents one shell word extracted from a *syntax.Word.
 type parsedWord struct {
 	text              string
-	dynamic           bool         // true if it contains $VAR, $(...), unquoted glob, or unquoted brace expansion
-	unquoted          bool         // true if the word has an unquoted dynamic part (can expand to 0 or multiple words)
-	hasUnquotedExp    bool         // true if an unquoted $VAR or $(...) appeared (word-splitting risk)
-	hasBrace          bool         // true if an unquoted brace expansion appeared anywhere in the word
-	hasMultiWordParam bool         // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
-	hasUnquotedGlob   bool         // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
-	tilde             bool         // true if the word starts with an unquoted ~ that bash replaces with HOME
-	braces            []parsedWord // the words a fixed brace expansion stands for, nil if it is not fixed
-	parts             []TmplAtom   // exact literal+wildcard atom sequence for template matching
+	dynamic           bool       // true if it contains $VAR, $(...), unquoted glob, or unquoted brace expansion
+	unquoted          bool       // true if the word has an unquoted dynamic part (can expand to 0 or multiple words)
+	hasUnquotedExp    bool       // true if an unquoted $VAR or $(...) appeared (word-splitting risk)
+	hasBrace          bool       // true if an unquoted brace expansion appeared anywhere in the word
+	hasMultiWordParam bool       // true if the word contains $@ or $* (can expand to 0 or multiple words even when quoted)
+	hasUnquotedGlob   bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
+	tilde             bool       // true if the word starts with an unquoted ~ that bash replaces with HOME
+	parts             []TmplAtom // exact literal+wildcard atom sequence for template matching
 }
 
 func staticWord(s string) parsedWord {
@@ -432,17 +431,12 @@ type astExtractor struct {
 	stdinFed bool
 
 	dirs          workDirs
-	dashValue     bool                       // a variable gets a value that begins with "-"
-	optionWord    *parsedWord                // a writer's word that begins with a variable
-	guesses       int                        // see guess
 	podPaths      *gatePaths                 // nil: the defaults
 	commandNumber int                        // commands seen so far
-	current       int                        // number of the command whose writes are recorded, 0 for a redirection
 	seen          [neighbours]seenPrograms   // see controlpath.go
 	pending       [neighbours][]pendingWrite // writes that matter next to another command
 	loopCds       [][]parsedWord             // every cd of the outermost loop
 	loopWrites    []func()                   // checks to repeat at the end of the outermost loop
-	replaying     bool
 
 	shape         commandShape // of the statement being read
 	openCtx       int          // > 0 inside a redirected compound command or a loop over unknown words
@@ -831,9 +825,6 @@ func (p *astExtractor) checkWordIter(loop *syntax.WordIter) {
 			return
 		}
 		open = open || w.dynamic
-		for _, b := range expandBraceWords([]parsedWord{w}) {
-			p.dashValue = p.dashValue || strings.HasPrefix(b.text, "-")
-		}
 	}
 	p.loopItemsOpen = open || len(loop.Items) == 0
 	// A lower-case loop variable is taken for the script's own: programs read
@@ -910,7 +901,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 			p.failOpaque(fmt.Sprintf("redirects output to sensitive control file %q", w.text))
 			return false, false
 		}
-		p.noteWrite(w, writesContent)
+		p.noteWrite(w)
 		if p.opaque {
 			return false, false
 		}
@@ -1069,7 +1060,6 @@ func (p *astExtractor) checkAssign(a *syntax.Assign, allowNaked bool) (parsedWor
 		if p.opaque {
 			return parsedWord{}, false
 		}
-		p.dashValue = p.dashValue || strings.HasPrefix(w.text, "-")
 		return concatAssignWord(varName, w), true
 	}
 	return staticWord(varName + "="), true
@@ -1403,7 +1393,6 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			hasBrace:          true,
 			hasMultiWordParam: hasMultiWordParam,
 			hasUnquotedGlob:   hasUnquotedGlob,
-			braces:            p.expandBraces(w),
 			parts:             []TmplAtom{{Kind: TmplStar}},
 		}
 	}
@@ -1731,7 +1720,6 @@ func (p *astExtractor) leaveLoop() {
 	if p.loopDepth > 0 {
 		return
 	}
-	p.replaying = true
 	// A pass starts where the last one ended: `cd bin; ...; cd ~/go`.
 	for range min(len(p.loopCds), 4) {
 		for _, words := range p.loopCds {
@@ -1744,7 +1732,7 @@ func (p *astExtractor) leaveLoop() {
 		}
 		check()
 	}
-	p.replaying, p.loopWrites, p.loopCds, p.current = false, nil, nil, 0
+	p.loopWrites, p.loopCds = nil, nil
 }
 
 func isStaticCdCommand(words []parsedWord) bool {

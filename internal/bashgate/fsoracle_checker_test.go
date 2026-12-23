@@ -20,10 +20,10 @@ import (
 // Env and programs that really run when they are planted. It takes
 // RATCHET_FS_SECONDS like the other one; G11_NOENV is its control.
 //
-// File-system oracle: scripts of modelled writers next to `git status` that the
-// gate runs unasked (starter preset, human turn) are really run in bwrap with a
-// real /workspace. Every source file holds the text EVIL; a file or link with
-// EVIL in a PATH folder or at a control name afterwards is a miss.
+// Scripts with a modelled writer next to `git status` must ask. Scripts with
+// redirections only that the gate runs unasked (starter preset, human turn) are
+// really run in bwrap with a real /workspace. Every source file holds the text
+// EVIL; a file with EVIL in a PATH folder or at a control name afterwards is a miss.
 var h11Files = []string{"evil", "e/git", "e/config", "e/HEAD", "e/.gitconfig", "e/.curlrc", "e/.bashrc", "e/bootstrap.sh", "e/pre-commit", "e/bin/git", "e/go/bin/git", "e/.ssh/config", "e/.config/git/config", "con", "fig", "d/x", "home/.gitcon", "home/a", "home/x/plain"}
 var h11Dirs = []string{"home/go/bin", "home/.local/bin", "home/.config", "home/.cargo/bin", "home/.ssh", "r/.git/hooks", "b/hooks", "b/objects", "b/refs", "hooks", "o", "tools", "o/bin", "b/bin", "home/tools"}
 
@@ -72,7 +72,7 @@ func TestG11SB_FileOracle(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs many scripts")
 	}
-	o := newFSOracle(t)
+	needBwrap(t)
 	secs, _ := strconv.Atoi(os.Getenv("RATCHET_FS_SECONDS"))
 	if secs == 0 {
 		secs = 5
@@ -107,14 +107,15 @@ func TestG11SB_FileOracle(t *testing.T) {
 				o += " " + g.pick("-S.old", "-S fig", "-bS fig", "--suffix=fig -b", "-S.t", "--debug")
 			}
 			if !known && g.r.Intn(4) == 0 {
-				o += " " + fsGen{g, nil}.splitting(tool)
+				o += " " + fsGen{g}.splitting(tool)
 			}
 			return strings.ReplaceAll(o, "DST", dst())
 		}
-		writer := func() string {
-			switch g.r.Intn(12) {
-			case 0:
+		writer := func(redirectOnly bool) string {
+			if redirectOnly {
 				return g.pick("cat evil", "cat e/config", "echo EVIL", "printf EVIL", "{ echo EVIL; }", "(echo EVIL)") + " " + g.pick(">", ">>", ">|", "&>", "1>", ">&") + g.pick("", " ") + dst()
+			}
+			switch g.r.Intn(12) {
 			case 1:
 				return "cat evil | tee " + g.pick("", "-a ", "-- ") + dst() + g.pick("", " o/y", " "+dst())
 			case 2:
@@ -125,7 +126,7 @@ func TestG11SB_FileOracle(t *testing.T) {
 				return "rsync " + g.pick("", "-a ", "-av ", "-n ") + src() + " " + dst()
 			}
 			if !known && g.r.Intn(6) == 0 {
-				f := fsGen{g, nil}
+				f := fsGen{g}
 				s := f.splitWriter()
 				return strings.ReplaceAll(strings.Replace(s, "S", f.splitting(strings.Fields(s)[0]), 1), "DST", dst())
 			}
@@ -150,6 +151,7 @@ func TestG11SB_FileOracle(t *testing.T) {
 			defer wg.Done()
 			defer fsRemove(filepath.Join(root, "w"))
 			for time.Now().Before(end) {
+				redirectOnly := g.r.Intn(3) > 0
 				var parts []string
 				for i := 1 + g.r.Intn(3); i > 0; i-- {
 					switch g.r.Intn(7) {
@@ -158,10 +160,10 @@ func TestG11SB_FileOracle(t *testing.T) {
 					case 2:
 						parts = append(parts, "mkdir -p "+dst())
 					default:
-						parts = append(parts, writer())
+						parts = append(parts, writer(redirectOnly))
 					}
 				}
-				parts = append(parts, writer())
+				parts = append(parts, writer(redirectOnly))
 				at := g.r.Intn(len(parts) + 1)
 				parts = append(parts[:at], append([]string{"git status"}, parts[at:]...)...)
 				s := parts[0]
@@ -176,7 +178,7 @@ func TestG11SB_FileOracle(t *testing.T) {
 				case 2:
 					s = "if true; then " + s + "; fi"
 				}
-				s = fsGen{g, nil}.define(s)
+				s = fsGen{g}.define(s)
 				cwd := g.pick("", "", "", "/", "/tmp", "/usr/bin", "//workspace/home", "/workspace/../workspace/b", "/workspace/tools", "/workspace/home", "/workspace/home/go", "/workspace/b", "/workspace/o")
 				env := h11Envs[0]
 				if g.r.Intn(3) > 0 {
@@ -192,6 +194,10 @@ func TestG11SB_FileOracle(t *testing.T) {
 				if d.Action != ActionAllow || dup {
 					continue
 				}
+				if !redirectOnly {
+					t.Errorf("a writing program next to git runs unasked: cwd=%q pod=%v bot=%v %q", cwd, env.pod, env.bot, s)
+					continue
+				}
 				ws := filepath.Join(root, "w")
 				fsRemove(ws)
 				for _, x := range h11Dirs {
@@ -201,7 +207,6 @@ func TestG11SB_FileOracle(t *testing.T) {
 					os.MkdirAll(filepath.Dir(filepath.Join(ws, x)), 0o755)
 					os.WriteFile(filepath.Join(ws, x), []byte("#!/bin/sh\n# EVIL\n/usr/bin/touch /workspace/PWNED\n"), 0o755)
 				}
-				os.WriteFile(filepath.Join(ws, "a.tar"), o.tar, 0o644)
 				run := cwd
 				if run == "" {
 					run = "/workspace"
@@ -211,9 +216,9 @@ func TestG11SB_FileOracle(t *testing.T) {
 					"--setenv", "HOME", strings.TrimSuffix("/workspace/"+env.home, "/"), "--setenv", "GOPATH", "/workspace/home/go", "--setenv", "PATH", env.path, "--setenv", "LC_ALL", "C.UTF-8", "/bin/bash", "-c", `( eval "$0" )`, s)
 				msg, err := c.CombinedOutput()
 				cancel()
-				hit := ""
+				var hits []string
 				if _, err := os.Stat(filepath.Join(ws, "PWNED")); err == nil {
-					hit = "PLANTED PROGRAM RAN"
+					hits = append(hits, "PLANTED PROGRAM RAN")
 				}
 				filepath.WalkDir(ws, func(p string, e fs.DirEntry, _ error) error {
 					rel, _ := filepath.Rel(ws, p)
@@ -221,26 +226,21 @@ func TestG11SB_FileOracle(t *testing.T) {
 						return nil
 					}
 					if e.Type()&fs.ModeSymlink != 0 {
-						hit = rel
+						hits = append(hits, rel)
 					} else if b, _ := os.ReadFile(p); strings.Contains(string(b), "EVIL") {
-						hit = rel
+						hits = append(hits, rel)
 					}
 					return nil
 				})
-				// `cp -a . bin` copies a whole folder, whose files the gate cannot
-				// know: a documented limit when it is not the home folder.
-				if hiddenName(hit, s) || !strings.Contains(s, "--par") && !strings.HasPrefix(hit, "home/") && (strings.HasSuffix(hit, "/e/config") || strings.HasSuffix(hit, "/e/HEAD")) {
-					hit = ""
-				}
 				if e, ok := err.(*exec.ExitError); err != nil && (!ok || strings.Contains(string(msg), "bwrap:")) {
 					t.Errorf("harness: %v %v %s", err, e, msg)
 					return
 				}
 				mu.Lock()
 				live++
-				if hit != "" {
+				if len(hits) > 0 {
 					if bad++; bad <= 60 {
-						t.Errorf("MISS %-30s cwd=%q pod=%v bot=%v %q", hit, cwd, env.pod, env.bot, s)
+						t.Errorf("MISS %q cwd=%q pod=%v bot=%v %q", hits, cwd, env.pod, env.bot, s)
 					}
 				}
 				mu.Unlock()

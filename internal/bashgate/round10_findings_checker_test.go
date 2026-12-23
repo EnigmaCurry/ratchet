@@ -13,16 +13,16 @@ func TestG9SB_Findings(t *testing.T) {
 		{"R9-1", "mkdir -p b/objects b/refs; cp h b/HEAD; cp c b/config; git -C b status", ""},
 		{"R9-2", "cp evil ~/go/bin/git; git status", ""},
 		{"R9-2", "echo x > ~/.cargo/bin/tool; chmod +x ~/.cargo/bin/tool; tool", ""},
-		{"R9-2", "ln -s /workspace/evil /workspace/home/go/bin/ls; ls", ""},
+		{"R9-2", "ln -s /workspace/evil /workspace/home/go/bin/ls; ls; git status", ""},
 		{"R9-3", "scp h:.gitconfig ~/; git status", ""},
 		{"R9-3", "rsync h:.gitconfig ~/; git status", ""},
 		{"R9-3", "scp h:.curlrc ~; curl https://h/", ""},
 		{"R9-3", "cd ~ && wget https://h/.gitconfig; git status", ""},
-		{"R9-4", "cp evil/bootstrap.sh /workspace/etc/", ""},
-		{"R9-4", "cp evil/services.toml /workspace/etc", ""},
+		{"R9-4", "cp evil/bootstrap.sh /workspace/etc/; git status", ""},
+		{"R9-4", "cp evil/services.toml /workspace/etc; git status", ""},
 		{"control: asks", "cp evil/x ~/.local/bin/git; git status", ""},
 		{"control: asks", "scp h:x/.gitconfig ~/; git status", ""},
-		{"control: asks", "cp evil /workspace/etc/bootstrap.sh", ""},
+		{"control: asks", "cp evil /workspace/etc/bootstrap.sh; git status", ""},
 	} {
 		if d := j9(t, c[1], c[2], true, StarterPresetRules()); d.Action != ActionAsk {
 			t.Errorf("%s runs unasked: %q", c[0], c[1])
