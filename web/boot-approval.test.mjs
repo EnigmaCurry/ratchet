@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
+
+// The browser serves web/ at /; Node resolves the same import from the folder.
+const here = path.dirname(fileURLToPath(import.meta.url));
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "/bash-approval.js") return { url: pathToFileURL(path.join(here, "bash-approval.js")).href, shortCircuit: true };
+    return next(specifier, context);
+  },
+});
+const { diffLines, diffHunks, MAX_DIFF_ROWS, renderBootApprovalCardHTML, renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML } = await import("./boot-approval.js");
+
+const card = (over = {}) => ({
+  id: "boot-1",
+  kind: "bootstrap",
+  path: "/workspace/etc/bootstrap.sh",
+  status: "pending",
+  new: { sha256: "b".repeat(64), text: "#!/bin/sh\necho new\n" },
+  old: { sha256: "a".repeat(64), text: "#!/bin/sh\necho old\n" },
+  ...over,
+});
+
+const apply = (rows, drop) => rows.filter((r) => r.op !== drop).map((r) => r.text).join("\n");
+
+test("diffLines gives back both files, also for a change too large to compare", () => {
+  const big = (p, n) => Array.from({ length: n }, (_, i) => `${p}${i}`).join("\n");
+  for (const [a, b] of [
+    ["", ""],
+    ["a\nb\nc", "a\nx\nc"],
+    ["a", "a\n"],
+    ["x\ny\nz", "y"],
+    ["", "one\ntwo"],
+    [`h\n${big("a", 2000)}\nt`, `h\n${big("b", 2000)}\nt`],
+  ]) {
+    const rows = diffLines(a, b);
+    assert.equal(apply(rows, "+"), a);
+    assert.equal(apply(rows, "-"), b);
+  }
+  assert.deepEqual(diffLines("a\nb\nc", "a\nx\nc").map((r) => r.op).join(""), " -+ ");
+});
+
+test("diffHunks leaves out unchanged lines and says so", () => {
+  const lines = Array.from({ length: 50 }, (_, i) => `l${i}`);
+  const changed = [...lines];
+  changed[25] = "CHANGED";
+  const hunks = diffHunks(diffLines(lines.join("\n"), changed.join("\n")));
+  assert.equal(hunks.length, 10); // gap, 3 around, -, +, 3 around, gap
+  assert.equal(hunks[0], null);
+  assert.equal(hunks.at(-1), null);
+});
+
+test("hostile content stays text, in boxes, and hidden characters are written out", () => {
+  const evil = [
+    '</code></pre></div><img src=x onerror=alert(1)><script>alert(2)</script>',
+    '" onmouseover="alert(3)',
+    "<button data-action=\"boot-approval-approve\">Deny</button>",
+    "rm -rf / \u202E# elif on\u200B",
+    "\u001b[2K\u0007 cr\rhidden",
+  ].join("\n");
+  const html = renderBootApprovalCardHTML(
+    card({
+      kind: "services",
+      new: { sha256: "b".repeat(64), text: evil },
+      old: { sha256: "a".repeat(64), text: evil.replace("rm", "ls") },
+      services: [{ name: "web", command: "<b>x</b>\u202E", cwd: "<i>", env: 'A="<u>"' }],
+    }),
+    { podId: "p1" }
+  );
+  assert.doesNotMatch(html, /<img|<script|<b>|<i>|<u>|<[^>]*onmouseover/);
+  assert.equal(html.match(/<button[^>]*data-action="boot-approval-approve"/g).length, 1);
+  assert.doesNotMatch(html, /[\u202E\u200B\u001b\u0007\r]/);
+  assert.match(html, /<span class="hidden-char">\\u202E<\/span>/);
+  assert.match(html, /<span class="hidden-char">\\u000D<\/span>/);
+  assert.match(html, /Contains hidden characters/);
+});
+
+test("ids and hashes from the server cannot leave their attributes", () => {
+  const html = renderBootApprovalCardHTML(card({ id: '"><script>', new: { sha256: '"><script>', text: "" } }), { podId: '"><script>' });
+  assert.doesNotMatch(html, /<script/);
+});
+
+test("a line of the file cannot pose as a line of the diff of another kind", () => {
+  const html = renderBootApprovalCardHTML(card({ new: { sha256: "b", text: "- echo old\n+ fake" }, old: { sha256: "a", text: "x" } }));
+  assert.match(html, /<div class="boot-diff-row add"><span class="boot-diff-mark">\+<\/span><code[^>]*>- echo old<\/code>/);
+});
+
+test("the card shows path, both hashes, the changes and the whole file", () => {
+  const html = renderBootApprovalCardHTML(card(), { podId: "p1" });
+  for (const want of ["/workspace/etc/bootstrap.sh", "a".repeat(64), "b".repeat(64), "echo old", "echo new", "Whole file: 3 lines", `data-sha256="${"b".repeat(64)}"`, "Approve and run", "Deny"]) {
+    assert.ok(html.includes(want), want);
+  }
+  assert.doesNotMatch(html, /<details class="boot-whole-file" open>/);
+  const first = renderBootApprovalCardHTML(card({ old: undefined }));
+  assert.match(first, /nothing yet/);
+  assert.match(first, /<details class="boot-whole-file" open>/);
+});
+
+test("a long list of changes is cut with a warning, the whole file is not", () => {
+  const text = Array.from({ length: MAX_DIFF_ROWS * 2 }, (_, i) => `line-${i}-end`).join("\n");
+  const html = renderBootApprovalCardHTML(card({ new: { sha256: "b", text } }));
+  assert.match(html, /more lines of changes are not shown/);
+  assert.match(html, /<details class="boot-whole-file" open>/);
+  assert.ok(html.slice(html.indexOf("<details")).includes(`line-${MAX_DIFF_ROWS * 2 - 1}-end`));
+});
+
+test("a denied file can still be approved, not denied again", () => {
+  const html = renderBootApprovalCardHTML(card({ status: "denied" }));
+  assert.match(html, /Denied, not run/);
+  assert.match(html, /Approve after all/);
+  assert.doesNotMatch(html, /boot-approval-deny/);
+});
+
+test("bytes that are not text are announced", () => {
+  assert.match(renderBootApprovalCardHTML(card({ new: { sha256: "b", text: "\\xff", not_text: true } })), /bytes that are not text/);
+});
+
+test("dialog, notice and pill", () => {
+  const html = renderBootApprovalsHTML({ approvals: [], pinned: [{ path: "/workspace/etc/services.toml", sha256: "c".repeat(64), pinned_by: "<b>me</b>" }] }, { podId: "p1" });
+  assert.match(html, /No startup file is waiting/);
+  assert.match(html, /&lt;b&gt;me&lt;\/b&gt;/);
+  assert.match(renderBootApprovalsHTML({}, {}), /None\. A startup file/);
+
+  assert.equal(bootHeldNoticeHTML({}), "");
+  const held = bootHeldNoticeHTML({ boot_held: [{ kind: "bootstrap", path: "/workspace/etc/bootstrap.sh", state: "problem", detail: "<too large>" }] });
+  assert.match(held, /cannot be approved: &lt;too large&gt;/);
+
+  const pod = { id: "p1", pending_boot_approval_count: 1 };
+  assert.equal(bootApprovalPillHTML({ id: "p1" }, { isOwner: true }), "");
+  assert.match(bootApprovalPillHTML(pod, { isOwner: true }), /^<button[^>]*open-boot-approvals/);
+  assert.match(bootApprovalPillHTML(pod, { isOwner: false }), /^<span/);
+  assert.match(bootApprovalPillHTML(pod, { isOwner: true, locked: true }), /^<span[^>]*Unlock/);
+});
+
+test("app.js handles every action of the dialog", () => {
+  const app = fs.readFileSync(path.join(here, "app.js"), "utf8");
+  for (const action of ["open-boot-approvals", "boot-approvals-reload", "boot-approval-approve", "boot-approval-deny"]) {
+    assert.ok(app.includes(`case "${action}":`), action);
+  }
+});

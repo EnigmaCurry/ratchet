@@ -25,6 +25,7 @@ import {
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
 } from "/bash-approval.js";
+import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML } from "/boot-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 import {
@@ -362,6 +363,7 @@ const state = {
   openThoughts: new Set(), // thinking drawer keys kept expanded
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
+  bootApprovals: null, // Startup Files dialog: { podId, data, drafts: Map(askId -> { submitting, error }) }
   bashApprovalDrafts: new Map(), // approvalId -> { denyReason, allowPattern, submitting, error }
   dismissingAlerts: new Set(), // alertId currently being dismissed
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
@@ -3900,6 +3902,11 @@ function purgeLockedPodClientState(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) pod.env = {};
   forgetPodServices(podId);
+  // The Startup Files dialog shows files of the Pod.
+  if (state.bootApprovals && state.bootApprovals.podId === podId) {
+    state.bootApprovals = null;
+    if (document.querySelector("[data-boot-approvals]")) closeModal();
+  }
   const bots = (pod && pod.bots) || [];
   const allPodEntries = [];
   for (const b of bots) {
@@ -4390,12 +4397,13 @@ function renderPodSection(pod) {
   const approvalBadge = pendingApprovalCount > 0
     ? `<span class="pill warn pod-approval-pill" title="${escAttr(locked ? `${pendingApprovalCount} command approval(s) pending — unlock Pod to review (details redacted)` : `${pendingApprovalCount} command approval(s) pending`)}">${locked ? `${POD_LOCKED_EMOJI} ` : "🛡 "}${pendingApprovalCount}</span>`
     : "";
+  const bootPill = typeof bootApprovalPillHTML === "function" ? bootApprovalPillHTML(pod, { locked, isOwner: isPodOwner(pod), escAttr }) : "";
   return `
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>${locked || typeof podViewsDotHTML !== "function" ? "" : podViewsDotHTML(pod)}
-        <span class="pod-status">${vmPill(vm, pod)}${approvalBadge}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}</span>
+        <span class="pod-status">${vmPill(vm, pod)}${approvalBadge}${bootPill}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}</span>
         <span class="pod-pills">${podTerminalButton(pod)}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn pod-settings-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings (right-click or long-press the row for its menu: tiles, new bot, settings)" aria-label="Pod settings">⚙</button>
@@ -19764,8 +19772,14 @@ async function loadPodVMPane(podId, root) {
         ? `<button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>`
         : `<button type="button" class="btn danger" data-action="lock-pod" data-pod-id="${escAttr(podId)}" title="Wipe volume key from RAM and tear down container immediately">${POD_LOCKED_EMOJI} Lock Pod</button>`
       : "";
+    const bootPod = state.pods.find((p) => p.id === podId);
+    const bootFilesBtn =
+      bootPod && !isLocked && isPodOwner(bootPod) && normalizeBashApprovalPolicy(bootPod.bash_approval_policy).mode === "all"
+        ? `<button type="button" class="btn" data-action="open-boot-approvals" data-pod-id="${escAttr(podId)}" title="What this Pod may run by itself when it starts">Startup files</button>`
+        : "";
     pane.innerHTML = `
       ${vm.error ? `<div class="vault-warn-inline" data-vm-error="1" style="margin-bottom:8px"><span>⚠ ${esc(vm.error)}</span></div>` : ""}
+      ${bootHeldNoticeHTML(vm, { esc })}
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}${renderPodVolumeUsageStat(podId)}</div>
       ${renderPodServicesPanel(podId)}
       ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
@@ -19774,6 +19788,7 @@ async function loadPodVMPane(podId, root) {
       </div>
       <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap">
         <button type="button" class="btn" data-action="open-pod-top" data-pod-id="${escAttr(podId)}">Open Live Top</button>
+        ${bootFilesBtn}
         ${lockActionBtn}
         ${
           vm.encrypted
@@ -21432,6 +21447,73 @@ function restoreBashApprovalFocus(botId, approvalId, selector) {
   if (target && !target.disabled && typeof target.focus === "function") target.focus({ preventScroll: true });
 }
 
+// The Startup Files dialog (/boot-approval.js): approval cards for bootstrap.sh
+// and services.toml, for the Pod owner.
+async function openBootApprovals(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod) return;
+  const view = { podId, data: null, drafts: new Map() };
+  state.bootApprovals = view;
+  openModal(`Startup Files: ${pod.display_name || pod.slug}`, `<div data-boot-approvals-root="${escAttr(podId)}"><div class="muted small">Loading…</div></div>`);
+  await loadBootApprovals(view);
+}
+
+async function loadBootApprovals(view) {
+  try {
+    view.data = await api(`/api/pods/${encodeURIComponent(view.podId)}/boot-approvals`);
+    paintBootApprovals(view);
+  } catch (err) {
+    const root = document.querySelector("[data-boot-approvals-root]");
+    if (state.bootApprovals === view && root) root.innerHTML = `<div class="bash-approval-error" role="alert">${esc(err.message || String(err))}</div>`;
+  }
+}
+
+function paintBootApprovals(view) {
+  const root = document.querySelector("[data-boot-approvals-root]");
+  if (state.bootApprovals !== view || !root || root.dataset.bootApprovalsRoot !== view.podId) return;
+  root.innerHTML = renderBootApprovalsHTML(view.data, { podId: view.podId, drafts: view.drafts, esc, escAttr });
+}
+
+// markBootApprovalsStale offers new cards instead of putting them in place at
+// once: a card must not change under the pointer of someone about to approve it.
+function markBootApprovalsStale(podId, before, count) {
+  const view = state.bootApprovals;
+  const note = document.querySelector("[data-boot-approvals-stale]");
+  if (!note || !view || !view.data || view.podId !== podId || view.deciding) return;
+  // The same count again is a card that was replaced; a count that fits the cards
+  // shown is the echo of this dialog's own decision.
+  const shown = (view.data.approvals || []).filter((a) => a.status === "pending").length;
+  if (count !== before && count === shown) return;
+  note.innerHTML = `<div class="vault-warn-inline"><span>The startup files changed. <button type="button" class="btn small" data-action="boot-approvals-reload">Show the current ones</button></span></div>`;
+  note.hidden = false;
+}
+
+async function submitBootApproval(podId, askId, sha256, decision) {
+  const view = state.bootApprovals;
+  if (!view || view.podId !== podId || !askId || view.deciding) return;
+  view.deciding = true;
+  view.drafts.set(askId, { submitting: true });
+  paintBootApprovals(view);
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/boot-approvals/${encodeURIComponent(askId)}`, { method: "POST", body: { decision, sha256 } });
+    view.drafts.delete(askId);
+    toast(decision === "deny" ? "Denied: the file is not run" : res && res.runs === "now" ? "Approved: running it now" : "Approved: it runs at the next Pod start", "ok");
+    await loadBootApprovals(view);
+  } catch (err) {
+    view.drafts.set(askId, { error: err.message || String(err) });
+    if (err && err.status === 409) {
+      // The file changed or was decided elsewhere: show what is open now.
+      view.drafts.delete(askId);
+      toast(err.message || "This approval is no longer open.", "error");
+      await loadBootApprovals(view);
+    } else {
+      paintBootApprovals(view);
+    }
+  } finally {
+    view.deciding = false;
+  }
+}
+
 function handlePodUpdated(ev) {
   const updated = ev && ev.payload;
   if (!updated || !updated.id) return;
@@ -21443,6 +21525,14 @@ function handlePodUpdated(ev) {
     if (updated.display_name !== undefined) cur.display_name = updated.display_name;
     if (updated.pending_approval_count !== undefined) {
       cur.pending_approval_count = Math.max(0, Number(updated.pending_approval_count) || 0);
+    }
+    if (updated.pending_boot_approval_count !== undefined) {
+      const before = Number(cur.pending_boot_approval_count) || 0;
+      cur.pending_boot_approval_count = Math.max(0, Number(updated.pending_boot_approval_count) || 0);
+      if (cur.pending_boot_approval_count > before && isPodOwner(cur)) {
+        toast(`${cur.display_name || cur.slug}: a changed startup file was not run and waits for your approval`, "warn");
+      }
+      markBootApprovalsStale(cur.id, before, cur.pending_boot_approval_count);
     }
     renderSidebar();
   }
@@ -42188,6 +42278,18 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-ba-test":
       void testPodBashApprovalCommand(el.dataset.podId, $("#modal-root"));
+      break;
+    case "open-boot-approvals":
+      void openBootApprovals(el.dataset.podId);
+      break;
+    case "boot-approvals-reload":
+      if (state.bootApprovals) void loadBootApprovals(state.bootApprovals);
+      break;
+    case "boot-approval-approve":
+      void submitBootApproval(el.dataset.podId, el.dataset.askId, el.dataset.sha256, "approve");
+      break;
+    case "boot-approval-deny":
+      void submitBootApproval(el.dataset.podId, el.dataset.askId, el.dataset.sha256, "deny");
       break;
     case "bash-approval-approve":
       void submitBashApprovalDecision(el.dataset.botId, el.dataset.approvalId, "approve", false, el.dataset.cmdHash || "");

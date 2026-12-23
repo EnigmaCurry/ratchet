@@ -8124,6 +8124,58 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .bash-approval-audit-cmd summary {
   cursor: pointer;
 }
+/* Startup file approvals */
+.boot-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.boot-diff {
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-0);
+  font-size: 12.5px;
+}
+.boot-diff-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+}
+.boot-diff-row code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.boot-diff-mark {
+  text-align: center;
+  font-family: monospace;
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+.boot-diff-row.add {
+  background: rgba(34, 197, 94, 0.14);
+}
+.boot-diff-row.del {
+  background: rgba(239, 68, 68, 0.14);
+}
+.boot-diff-gap {
+  padding: 2px 8px 2px 32px;
+  font-style: italic;
+}
+.boot-services {
+  margin: 0;
+  padding-left: 20px;
+}
+.boot-services li {
+  margin: 4px 0;
+}
+.boot-whole-file summary {
+  cursor: pointer;
+}
+button.pod-boot-approval-pill {
+  cursor: pointer;
+  font-family: inherit;
+}
 .pod-ba-rule-note {
   grid-column: 1 / -1;
 }
