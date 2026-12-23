@@ -210,18 +210,34 @@ func TestCleanKeepsOtherDevStack(t *testing.T) {
 }
 
 // TestDevNamesReplacedStack (#178): dev.sh replaces another checkout's dev
-// stack, as it always has, but says whose.
+// stack, as it always has, but says whose, or that it cannot tell; it says
+// nothing about this checkout's own, or when there is none.
 func TestDevNamesReplacedStack(t *testing.T) {
-	for _, other := range []bool{true, false} {
-		data := t.TempDir()
-		o := cleanRun{script: "dev.sh", resources: []res{{"container", "ratchet", ""}}, tools: append([]string{"id"}, baseTools...), dataDir: data}
-		if other {
-			o.mounts = map[string]string{"ratchet": "/elsewhere/data"}
-		}
-		_, _, out, _ := runCleanWith(t, o) // stops later, at the stub's missing image
-		if strings.Contains(out, "replacing another dev stack, with its data in /elsewhere/data") != other {
-			t.Errorf("other=%v:\n%s", other, out)
-		}
+	const other, unknown = "replacing another dev stack, with its data in /elsewhere/data", "could not tell which data directory it uses"
+	for name, tc := range map[string]struct {
+		mounts map[string]string
+		env    []string
+		gone   bool
+		note   string
+	}{
+		"other":      {mounts: map[string]string{"ratchet": "/elsewhere/data"}, note: other},
+		"own":        {},
+		"unreadable": {env: []string{"STUB_MOUNT_FAIL=1"}, note: unknown},
+		"no mount":   {mounts: map[string]string{"ratchet": ""}, note: unknown},
+		"none":       {gone: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := cleanRun{script: "dev.sh", mounts: tc.mounts, env: tc.env, tools: append([]string{"id"}, baseTools...), dataDir: t.TempDir()}
+			if !tc.gone {
+				o.resources = []res{{"container", "ratchet", ""}}
+			}
+			_, _, out, _ := runCleanWith(t, o) // stops later, at the stub's missing image
+			for _, n := range []string{other, unknown} {
+				if strings.Contains(out, n) != (n == tc.note) {
+					t.Errorf("note %q, want %v:\n%s", n, n == tc.note, out)
+				}
+			}
+		})
 	}
 }
 

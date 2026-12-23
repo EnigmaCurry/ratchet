@@ -69,7 +69,8 @@ plane uses another data directory, and removes `ratchet-socket-proxy` and
 it cannot read whose the `ratchet` container is, it refuses the full wipe, as
 that container could be running on the data (`--keep-data` still works);
 `just podman-dev` replaces its containers
-with this checkout's, saying so, and leaves its data alone.
+with this checkout's, saying so (or that it could not tell whose they are), and
+leaves its data alone.
 
 For a **production** rootless-Podman deployment (control plane on `:443` with
 real TLS + FIDO2, managed by systemd Quadlet units), see

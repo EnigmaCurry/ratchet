@@ -70,9 +70,14 @@ for name in ratchet ratchet-phonon ratchet-socket-proxy; do
 done
 
 # Every checkout's dev stack uses these names, so starting one replaces the one
-# running (its data stays in its own directory). Say so when it is another's.
-if replaced="$(pr_data_mount ratchet)" && [[ -n "$replaced" ]] && ! pr_same_dir "$replaced" "$DATA_DIR"; then
-  echo "dev.sh: replacing another dev stack, with its data in $replaced (that data is kept)" >&2
+# running (its data stays in its own directory). Say so when it is another's, or
+# could be.
+if pr_exists container ratchet; then
+  if ! replaced="$(pr_data_mount ratchet)" || [[ -z "$replaced" ]]; then
+    echo "dev.sh: replacing the existing ratchet container; could not tell which data directory it uses, so it may be another checkout's dev stack (its data is kept)" >&2
+  elif ! pr_same_dir "$replaced" "$DATA_DIR"; then
+    echo "dev.sh: replacing another dev stack, with its data in $replaced (that data is kept)" >&2
+  fi
 fi
 
 selinux_enabled() {
