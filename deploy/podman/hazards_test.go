@@ -348,6 +348,48 @@ func TestWipeResolvesOnce(t *testing.T) {
 	}
 }
 
+// TestUnsafeWipeFollowsSymlink (#178): the check against wiping /, $HOME, a
+// parent of it or a directory that is not Ratchet's is made on the directory a
+// link leads to. The runs decline the prompt, so that a broken check fails
+// this test and still deletes nothing.
+func TestUnsafeWipeFollowsSymlink(t *testing.T) {
+	const homeWhy, foreignWhy = "it is / or your home directory or one of its parents", "does not look like a Ratchet data dir"
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		for name, why := range map[string]string{"/": homeWhy, "home": homeWhy, "parent of home": homeWhy, "not Ratchet's": foreignWhy, "Ratchet's": ""} {
+			for _, slash := range []string{"", "/", "//"} {
+				t.Run(script+slash+" "+name, func(t *testing.T) {
+					top := t.TempDir()
+					home, other := filepath.Join(top, "home"), filepath.Join(t.TempDir(), "other")
+					for _, d := range []string{home, other} {
+						if err := os.Mkdir(d, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(d, "keep"), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					target := map[string]string{"/": "/", "home": home, "parent of home": top, "not Ratchet's": other, "Ratchet's": other}[name]
+					// With an instance id only the path itself gives it away.
+					if name != "/" && name != "not Ratchet's" {
+						if err := os.WriteFile(filepath.Join(target, "instance-id"), []byte("inst-a\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					link := filepath.Join(t.TempDir(), "link")
+					if err := os.Symlink(target, link); err != nil {
+						t.Fatal(err)
+					}
+					_, out, err := wipeRun(t, script, link+slash, cleanRun{home: home, stdin: "n\n"})
+					refused := strings.Contains(out, "refusing to wipe "+link+" ("+target+"): ") && strings.Contains(out, why)
+					if err == nil || refused != (why != "") || strings.Contains(out, "Canceled.") != (why == "") {
+						t.Errorf("want refusal %q: %v\n%s", why, err, out)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestDestroyKeepsCachesOfUninstalledStack (#178): the model caches have fixed
 // names. A destroy of a trial instance keeps them while the default data
 // directory holds another instance (uninstalled, data kept); destroying that
