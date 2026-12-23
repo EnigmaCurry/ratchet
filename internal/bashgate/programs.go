@@ -19,7 +19,7 @@ import (
 // programAliases are other names of programs that the gate treats specially.
 // Such a command is read as if it had the usual name.
 var programAliases = map[string]string{
-	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar",
+	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar", "podman-remote": "podman",
 	// GNU programs under the names they have next to others
 	"gcp": "cp", "gmv": "mv", "gln": "ln", "grm": "rm", "ginstall": "install", "gtee": "tee", "gdd": "dd", "gtruncate": "truncate", "gpatch": "patch", "gtar": "tar", "glink": "link",
 	"gsort": "sort", "gshuf": "shuf", "gsplit": "split", "gcsplit": "csplit", "guniq": "uniq", "gfind": "find", "gtouch": "touch", "gchmod": "chmod",

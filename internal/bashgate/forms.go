@@ -110,11 +110,11 @@ func (f optionForms) find(words []parsedWord) string {
 
 // readsForms says that only named forms of prog ask, in these tables or in
 // kubectlWrites. The other programs with a table ask on their own for a word that could be
-// an option; docker, podman and gh, which have no options listed, only for one in the
-// place of the subcommand.
+// an option; gh, which has no options listed, only for one in the place of the
+// subcommand.
 func readsForms(prog string) bool {
 	_, ok := optionFormTables[prog]
-	return ok || prog == "cargo" || prog == "kubectl"
+	return ok || prog == "cargo" || prog == "kubectl" || prog == "docker" || prog == "podman"
 }
 
 var unchecked = say("the gate does not check what that does")
@@ -135,6 +135,8 @@ func manyWords(prog string, words []parsedWord) cardtext.Text {
 		case w.hasUnquotedExp:
 			return say("%s with a variable or substitution (%s) that can become several words, also an option that starts a program or writes a file; %s. Write it in double quotes, then it stays one word", progText(prog), word(w.text), unchecked)
 		case w.fixedStart:
+		case w.hasBrace && strings.HasPrefix(w.text, "{") && !strings.Contains(w.text, ",") && !strings.Contains(w.text, ".."):
+			// {{.Names}}: without a comma or two dots bash leaves braces as they are.
 		case w.hasBrace && (w.text == "" || strings.ContainsRune("-{$", rune(w.text[0]))):
 			return say("%s with braces (%s) that can become an option that starts a program or writes a file; %s. Write the words out, or put quotes around them if the braces are meant as they stand", progText(prog), word(w.text), unchecked)
 		case w.hasUnquotedGlob && strings.HasPrefix(w.text, "-"):
@@ -157,7 +159,21 @@ var writingSubcommands = map[string]string{
 type subcommandForms struct {
 	flags, values string
 	subs          string
+	letters       string // options behind the subcommand: letters, also bundled,
+	long          string // and names. Without any the options are not looked at
 }
+
+// podman takes its global options behind the subcommand too, and some name a program
+// (--runtime, --conmon), a file to write (--out) or another host. So this is one list
+// for all subcommands of docker and podman, of options that only choose what is shown
+// or done, and every other one asks.
+const (
+	containerLetters = "adfilnpqstv"
+	containerOptions = "--help --all --filter --format --last --latest --no-trunc --quiet --size --sort --noheading --pod --digests --history --type " +
+		"--follow --since --until --tail --timestamps --details --names --stream --no-stream --no-reset --interval --limit --human " +
+		"--time --timeout --signal --ignore --force --volumes --link --depend --no-prune --all-tags --platform " +
+		"--driver --subnet --gateway --ip-range --internal --attachable --ipv6 --label --alias --ip --verbose --no-resolve --raw"
+)
 
 const containerReads = "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, " +
 	"container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, " +
@@ -170,9 +186,11 @@ const containerReads = "help, version, info, events, search, ps, images, logs, i
 // Nor is podman push, which has an option for an output file.
 var subcommandTables = map[string]subcommandForms{
 	"docker": {flags: "-D --debug -v --version --help", values: "-c --context -l --log-level",
+		letters: containerLetters, long: containerOptions,
 		subs: containerReads + ", push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, " +
 			"service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect"},
 	"podman": {flags: "-v --version --help", values: "--log-level",
+		letters: containerLetters, long: containerOptions,
 		subs: containerReads + ", container exists, image exists, network exists, volume exists, " +
 			"pod ps, pod ls, pod list, pod inspect, pod exists, pod logs, pod top, pod stats, pod stop, pod kill, pod pause, pod unpause, pod rm, pod prune, machine ls, machine list, machine info, machine inspect"},
 	// The options are in optionFormTables.
@@ -182,9 +200,27 @@ var subcommandTables = map[string]subcommandForms{
 			"dgst, mac, md5, sha1, sha224, sha256, sha384, sha512, sha3-256, sha3-512, enc, base64, aes-128-cbc, aes-256-cbc"},
 }
 
+// reads reports whether an option behind the subcommand is on the list. In a bundle
+// a value can follow a digit or a =: -n5, -f=x.
+func (t subcommandForms) reads(option string) bool {
+	name, _, joined := strings.Cut(option, "=")
+	if t.long == "" || strings.HasPrefix(option, "--") {
+		return t.long == "" || hasField(t.long, name)
+	}
+	for i, c := range name[1:] {
+		if i > 0 && c >= '0' && c <= '9' {
+			return true
+		}
+		if !strings.ContainsRune(t.letters, c) {
+			return false
+		}
+	}
+	return !joined || len(name) > 1
+}
+
 // unlisted returns the words in the place of the subcommand when they are not on the
-// list, or the option in front of it. Nothing behind a program is ok here.
-func (t subcommandForms) unlisted(args []parsedWord) (what string, ok bool) {
+// list, or the first option that is not. No words behind the program are ok here.
+func (t subcommandForms) unlisted(args []parsedWord) (what string, option, ok bool) {
 	for len(args) > 0 && isFixedWord(args[0]) && strings.HasPrefix(args[0].text, "-") {
 		name, _, joined := strings.Cut(args[0].text, "=")
 		switch {
@@ -195,31 +231,36 @@ func (t subcommandForms) unlisted(args []parsedWord) (what string, ok bool) {
 		case hasField(t.flags, args[0].text):
 			args = args[1:]
 		default:
-			return args[0].text, false
+			return args[0].text, true, false
 		}
 	}
 	if len(args) == 0 {
-		return "", true
+		return "", false, true
 	}
 	first := args[0].text
 	if !isFixedWord(args[0]) {
-		return first, false
+		return first, false, false
 	}
-	group := false
+	listed, group := false, false
 	for _, sub := range strings.Split(t.subs, ", ") {
-		if sub == first {
-			return "", true
-		}
+		listed = listed || sub == first
 		if second, ok := strings.CutPrefix(sub, first+" "); ok && first != "" {
-			if group = true; len(args) == 1 || isFixedWord(args[1]) && args[1].text == second {
-				return "", true // a group alone prints its help
-			}
+			group = true // alone it prints its help
+			listed = listed || len(args) == 1 || isFixedWord(args[1]) && args[1].text == second
 		}
 	}
-	if group {
-		return first + " " + args[1].text, false
+	switch {
+	case !listed && group:
+		return first + " " + args[1].text, false, false
+	case !listed:
+		return first, false, false
 	}
-	return first, false
+	for _, w := range args[1:] {
+		if len(w.text) > 1 && w.text[0] == '-' && !t.reads(w.text) {
+			return w.text, true, false
+		}
+	}
+	return "", false, true
 }
 
 // reachesSubcommand returns which of the subcommands, one or more words each, a
@@ -271,7 +312,9 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 		}
 	}
 	if t, ok := subcommandTables[prog]; ok && prog != "openssl" {
-		if sub, ok := t.unlisted(words[1:]); !ok {
+		if sub, option, ok := t.unlisted(words[1:]); option {
+			return say("%s with %s, which is not on the gate's list of options that start no program, write no files and choose no other host", progText(prog), word(sub))
+		} else if !ok {
 			return say("%s with %s, which is not on the gate's list of subcommands that start no program and write no files", progText(prog), word(sub))
 		}
 	}
@@ -317,7 +360,9 @@ func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 		if len(words) == 1 {
 			return say("openssl without a subcommand, which can take commands that write files from its input")
 		}
-		if sub, ok := subcommandTables[prog].unlisted(words[1:]); !ok {
+		if sub, option, ok := subcommandTables[prog].unlisted(words[1:]); option {
+			return say("openssl with %s in front of its subcommand, which is not an option on the gate's list, so it can write files", word(sub))
+		} else if !ok {
 			return say("openssl with %s, which is not on the gate's list of subcommands that only read, so it can write files", word(sub))
 		}
 	}

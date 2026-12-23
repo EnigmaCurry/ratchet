@@ -29,10 +29,10 @@ func TestG18SB_ManyWords(t *testing.T) {
 		{"openssl", strings.Fields("rand -out -config rehash ca b 4")}, {"less", strings.Fields("-o --log-file a")}, {"tree", strings.Fields("-o -R a")},
 		{"file", strings.Fields("-C --compile -m a")}, {"ss", strings.Fields("-D -K a")}, {"journalctl", strings.Fields("--rotate --cursor-file -n")}, {"eslint", strings.Fields("--fix -o .")},
 		{"cargo", strings.Fields("build --config install -- test a")}, {"kubectl", strings.Fields("get cp --profile --profile=cpu kustomize -o a")},
-		{"sqlite3", strings.Fields("a .shell -cmd select x.sql")}, {"ip", strings.Fields("link set netns exec a show")}, {"docker", strings.Fields("run ps exec a cp")},
+		{"sqlite3", strings.Fields("a .shell -cmd select x.sql")}, {"ip", strings.Fields("link set netns exec a show")}, {"docker", strings.Fields("run ps --runtime -H exec a cp")},
 		{"gh", strings.Fields("alias set repo clone pr list")}, {"npm", strings.Fields("test run exec -- -x a --script-shell")}, {"apt", strings.Fields("list install -o a")},
 	}
-	glue := []string{`\{`, `\[a]*`, `\?*`, "{", "{", ",", ",", "}", "}", "{,", ",}", `"`, `"`, "'", "'", `\`, "''", `""`, "$X", "${X}", `"$Q"`, `"${Q}"`, `"$@"`, `"$*"`, "$(echo $X)", "`echo $X`", "~", "~/", "-", "--", "=", "{a,b}", "{1..2}", "{w..y}", "${X:-a}", `"${X:-a}"`, "$'-x'", `$"-x"`, "<(true)", "$((1))", "<<<", " <<< ", "a", "x", "$", "#", "!", "\\\n", "*", "?", "[-]", "${X#-}", "$X$X", "}{", "{{", "}}", "\u00a0", "$-", "$!", "$#", "$1", `"${A[@]}"`, "${A[0]}", "{-,--}"}
+	glue := []string{`\{`, `\[a]*`, `\?*`, "{{.A}}", "{{", "}}", "..", "{", "{", ",", ",", "}", "}", "{,", ",}", `"`, `"`, "'", "'", `\`, "''", `""`, "$X", "${X}", `"$Q"`, `"${Q}"`, `"$@"`, `"$*"`, "$(echo $X)", "`echo $X`", "~", "~/", "-", "--", "=", "{a,b}", "{1..2}", "{w..y}", "${X:-a}", `"${X:-a}"`, "$'-x'", `$"-x"`, "<(true)", "$((1))", "<<<", " <<< ", "a", "x", "$", "#", "!", "\\\n", "*", "?", "[-]", "${X#-}", "$X$X", "}{", "{{", "}}", "\u00a0", "$-", "$!", "$#", "$1", `"${A[@]}"`, "${A[0]}", "{-,--}"}
 	var cmds []string
 	made := 0
 	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end) && len(cmds) < 40000; made++ {

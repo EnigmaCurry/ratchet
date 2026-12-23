@@ -21,7 +21,7 @@ import (
 // formCommandNames are the beginnings of commands that need an exact rule in some
 // of their forms only.
 func formCommandNames() []string {
-	names := []string{"cargo", "docker", "ip", "kubectl", "podman", "sqlite3"}
+	names := []string{"cargo", "ip", "kubectl", "sqlite3"}
 	add := func(prog string) {
 		names = append(names, prog)
 		for alias, of := range programAliases {
@@ -37,6 +37,9 @@ func formCommandNames() []string {
 		add(prog)
 	}
 	for prog := range aptTables {
+		add(prog)
+	}
+	for prog := range subcommandTables {
 		add(prog)
 	}
 	for prog := range commandTables {
@@ -82,7 +85,12 @@ func formReads() map[string]map[string]string {
 		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "subs": table.subs}
 	}
 	for prog, table := range subcommandTables {
-		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "paths": table.subs}
+		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "paths": table.subs, "letters": table.letters, "options": table.long}
+		for alias, of := range programAliases {
+			if of == prog {
+				reads[alias] = reads[prog]
+			}
+		}
 	}
 	return reads
 }
@@ -319,7 +327,7 @@ func TestStrongRuleNote(t *testing.T) {
 		"apt-get install *": strong, "apt-get -y install *": strong, "apt install *": strong, "apt -t x install *": strong, "apt *": weak, "apt list *": weak, "apt -t *": weak, "apt inst*": weak,
 		"fd -x *": strong, "/usr/bin/fd . --exec *": strong, "fd . -x*": weak, "rg --pre=x *": strong, "rg foo *": weak, "openssl rand -out *": strong, "openssl x509 *": weak, "journalctl --rotate *": strong,
 		"cargo --config *": strong, "cargo +nightly build --config=a *": strong, "cargo '' install *": weak, "cargo +nightly install *": strong, "cargo build *": weak, "ip link set *": strong, "ip -4 frob *": strong, "ip link *": weak, "ip link show *": weak, "ip route get *": weak,
-		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "less -N+x *": weak, "openssl cms *": strong, "openssl *": weak, "zless -o *": strong,
+		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "docker ps *": weak, "podman ps --runtime *": strong, "docker logs -fn5 *": weak, "docker ps -aH *": strong, "podman-remote run *": strong, "less -N+x *": weak, "openssl cms *": strong, "openssl *": weak, "zless -o *": strong,
 		"git s*": broad, "gh *": broad, "p*": broad, "*": broad, "npx*": "Does not apply to npx itself", "bash*": "Does not apply to bash itself",
 	}
 	var patterns []string
@@ -334,7 +342,7 @@ func TestStrongRuleNote(t *testing.T) {
 
 	// Commands that such a rule lets run on a timer.
 	forms := map[string]bool{}
-	vocab := []string{"a", "b.db", "x=1", "--", "-", "''", "-n", "-y", "-t", "--target-release=a", "help", "list", "install", "policy", "show", "get", "set", "link", "addr", "route", "netns", "exec", "test", "run", "build", "rand", "-hex", "'select 1'", ".tables", "-tlnp", "-csv", "--json", "-4", "-br", "-q", "'-x a'", "+x", "ps", "container", "ls", "x509", "--context", "version"}
+	vocab := []string{"a", "b.db", "x=1", "--", "-", "''", "-n", "-y", "-t", "--target-release=a", "help", "list", "install", "policy", "show", "get", "set", "link", "addr", "route", "netns", "exec", "test", "run", "build", "rand", "-hex", "'select 1'", ".tables", "-tlnp", "-csv", "--json", "-4", "-br", "-q", "'-x a'", "+x", "ps", "container", "ls", "x509", "--context", "version", "-aq", "-n5", "--format=x", "--runtime"}
 	for _, prog := range formCommandNames() {
 		if !strings.Contains(prog, " ") {
 			forms[prog] = true
