@@ -309,19 +309,22 @@ func (m *SandboxManager) AbortPodMonitors(pod model.Pod, botID string) {
 		if botID != "" && mon.BotID != botID {
 			continue
 		}
+		// Silence every match before the first kill below: each kill can take
+		// up to monitorKillTimeout, and the others would go on delivering.
+		mon.aborted.Store(true)
+		mon.cancel()
 		matches = append(matches, mon)
 		delete(ps.monitors, id)
 	}
 	ps.monMu.Unlock()
 
+	if botID == "" {
+		return
+	}
 	for _, mon := range matches {
-		mon.aborted.Store(true)
-		mon.cancel()
-		if botID != "" {
-			kctx, cancel := context.WithTimeout(context.Background(), monitorKillTimeout)
-			m.killMonitorProcessGroup(kctx, mon.containerID, mon.pidFile)
-			cancel()
-		}
+		kctx, cancel := context.WithTimeout(context.Background(), monitorKillTimeout)
+		m.killMonitorProcessGroup(kctx, mon.containerID, mon.pidFile)
+		cancel()
 	}
 }
 

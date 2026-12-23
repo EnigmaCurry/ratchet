@@ -406,6 +406,59 @@ func TestMonitorKeepsItsSettings(t *testing.T) {
 	}
 }
 
+// TestAbortSilencesAllMonitorsBeforeKilling: killing a process group can take
+// seconds, so a bot's other monitors must be silent before the first kill.
+func TestAbortSilencesAllMonitorsBeforeKilling(t *testing.T) {
+	m, f, pod, _ := bootMonitorPod(t, "monabortall")
+	finish := make(chan struct{})
+	defer close(finish)
+
+	var mons []*podMonitor
+	var kills int
+	var loud []string
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+		if isMonitorExec(cfg) {
+			<-finish
+			return true
+		}
+		if !strings.Contains(strings.Join(cfg.Cmd, " "), "kill -TERM") {
+			return false
+		}
+		// AbortPodMonitors waits for each kill, so this runs in its place.
+		kills++
+		for _, mon := range mons {
+			if !mon.aborted.Load() {
+				loud = append(loud, mon.ID)
+			}
+		}
+		return true
+	}
+	f.mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		if _, err := m.StartMonitor(context.Background(), model.MonitorRequest{
+			Pod: pod, BotID: "b", Command: "sleep 5", Description: "several", Persistent: true,
+		}); err != nil {
+			t.Fatalf("StartMonitor: %v", err)
+		}
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.monMu.Lock()
+	for _, mon := range ps.monitors {
+		mons = append(mons, mon)
+	}
+	ps.monMu.Unlock()
+
+	m.AbortPodMonitors(pod, "b")
+	if kills != 3 {
+		t.Fatalf("%d kills, want 3", kills)
+	}
+	if len(loud) != 0 {
+		t.Fatalf("monitors still able to deliver during a kill: %v", loud)
+	}
+}
+
 // TestListMonitorsFiltersAndDoesNotBoot: ListMonitors filters by bot and never
 // boots a sleeping Pod.
 func TestListMonitorsFiltersAndDoesNotBoot(t *testing.T) {
