@@ -54,15 +54,16 @@ const (
 // It intentionally does NOT match ErrBotModelUnavailable or ErrNoLLMConfigured
 // so task fallback never silently switches models on budget exhaustion.
 type GrantBudgetExceededError struct {
-	BotID        string
-	ModelRowID   string
-	ModelLabel   string
-	BudgetPeriod string // "day" | "month"
-	TokenLimit   int64
-	TokensUsed   int64
-	ResetAt      time.Time
-	PauseReason  string // BudgetPauseReasonExhausted | BudgetPauseReasonInFlight
-	Reason       string
+	BotID         string
+	ModelRowID    string
+	ModelLabel    string
+	BudgetPeriod  string // "day" | "month"
+	TokenLimit    int64
+	TokensUsed    int64
+	ResetAt       time.Time
+	PauseReason   string // BudgetPauseReasonExhausted | BudgetPauseReasonInFlight
+	ReserveNeeded int64  // estimated prompt + max_tokens required by the refused call (internal only)
+	Reason        string
 }
 
 func (e *GrantBudgetExceededError) Error() string {

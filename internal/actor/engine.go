@@ -164,6 +164,13 @@ type Engine struct {
 	clock  func() time.Time
 	gate   bashgate.Judge
 
+	// budgetPauseMu is a leaf mutex guarding per-bot in-flight reserve needs,
+	// pause-episode notice deduplication, and scoped release-sweep queues.
+	budgetPauseMu         sync.Mutex
+	inFlightReserveNeeded map[string]int64                // botID -> last refused ReserveNeeded
+	budgetPauseNoticed    map[string]budgetPauseNoticeKey // botID -> noticed pause episode key
+	budgetReleasePending  map[budgetReleaseKey]struct{}
+	budgetReleaseAll      bool
 	// budgetReleaseCh wakes budgetPauseSweepLoop immediately when an in-flight
 	// grant budget reservation settles or cancels (buffered 1, non-blocking).
 	budgetReleaseCh chan struct{}
@@ -187,21 +194,24 @@ type liveBotEntry struct {
 func NewEngine(deps Deps) *Engine {
 	bootSeq := initialLiveSeq(time.Now())
 	return &Engine{
-		deps:                deps,
-		running:             make(map[string]bool),
-		cancels:             make(map[string]context.CancelFunc),
-		holds:               make(map[string]int),
-		compactCancels:      make(map[string]context.CancelFunc),
-		baseCtx:             context.Background(),
-		live:                make(map[string]*liveBotEntry),
-		liveSeq:             bootSeq,
-		bootSeq:             bootSeq,
-		inFlightReqs:        make(map[string]chan struct{}),
-		promotableAdmitting: make(map[string]bool),
-		taskMetaStarted:     make(map[string]bool),
-		EnableStartTask:     true,
-		preview:             deps.Preview,
-		budgetReleaseCh:     make(chan struct{}, 1),
+		deps:                  deps,
+		running:               make(map[string]bool),
+		cancels:               make(map[string]context.CancelFunc),
+		holds:                 make(map[string]int),
+		compactCancels:        make(map[string]context.CancelFunc),
+		baseCtx:               context.Background(),
+		live:                  make(map[string]*liveBotEntry),
+		liveSeq:               bootSeq,
+		bootSeq:               bootSeq,
+		inFlightReqs:          make(map[string]chan struct{}),
+		promotableAdmitting:   make(map[string]bool),
+		taskMetaStarted:       make(map[string]bool),
+		EnableStartTask:       true,
+		preview:               deps.Preview,
+		inFlightReserveNeeded: make(map[string]int64),
+		budgetPauseNoticed:    make(map[string]budgetPauseNoticeKey),
+		budgetReleasePending:  make(map[budgetReleaseKey]struct{}),
+		budgetReleaseCh:       make(chan struct{}, 1),
 	}
 }
 
@@ -375,14 +385,8 @@ func (e *Engine) Start(ctx context.Context) error {
 		// launching the goroutine (tests may swap deps.LLM right after Start).
 		hook, _ := e.deps.LLM.(budgetReleaseHook)
 		if hook != nil {
-			hook.SetBudgetReleasedHandler(func(_, _ string) {
-				if e.budgetReleaseCh == nil {
-					return
-				}
-				select {
-				case e.budgetReleaseCh <- struct{}{}:
-				default:
-				}
+			hook.SetBudgetReleasedHandler(func(spenderUserID, modelRowID string) {
+				e.enqueueBudgetReleaseSweep(spenderUserID, modelRowID)
 			})
 		}
 		go e.budgetPauseSweepLoop(ctx, hook)

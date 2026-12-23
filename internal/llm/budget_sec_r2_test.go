@@ -526,7 +526,7 @@ func TestR2_HungStreamMaxHoldReleasesReserveAndUnblocksWaiter(t *testing.T) {
 	<-firstEntered
 
 	// While call 1 is wedged, CheckBudgetHeadroom MUST report in_flight refusal.
-	herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target)
+	herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target, 0, false)
 	var hgbe *model.GrantBudgetExceededError
 	if !errors.As(herr, &hgbe) || hgbe.PauseReason != model.BudgetPauseReasonInFlight || !strings.Contains(hgbe.Reason, "in-flight") {
 		t.Fatalf("CheckBudgetHeadroom while hung = %v, want in-flight GrantBudgetExceededError", herr)
@@ -548,7 +548,86 @@ func TestR2_HungStreamMaxHoldReleasesReserveAndUnblocksWaiter(t *testing.T) {
 	if !errors.Is(err1, context.DeadlineExceeded) {
 		t.Fatalf("hung Call 1 err = %v, want context.DeadlineExceeded", err1)
 	}
-	if herr2 := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target); herr2 != nil {
+	if herr2 := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target, 0, false); herr2 != nil {
 		t.Fatalf("CheckBudgetHeadroom after both settled = %v, want nil", herr2)
+	}
+}
+
+// TestR3_CheckBudgetHeadroomRespectsMinNeededAndRequireZeroReserved verifies
+// R3-F1 at the router layer: when Bot 1 holds a reserve that fits target.MaxTokens
+// alone (reserved + MaxTokens <= limit) yet cannot fit Bot 2's remembered
+// prompt+output estimate (minNeeded), CheckBudgetHeadroom stays refused; and
+// when minNeeded is unknown (restart path, requireZeroReserved=true), any
+// reserved > 0 stays refused until in-flight calls settle.
+func TestR3_CheckBudgetHeadroomRespectsMinNeededAndRequireZeroReserved(t *testing.T) {
+	ctx := context.Background()
+	streamGate := make(chan struct{})
+	firstEntered := make(chan struct{})
+	var firstHit atomic.Bool
+
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if firstHit.CompareAndSwap(false, true) {
+			close(firstEntered)
+			<-streamGate
+		}
+		writeSSEUsageResponse(w, "ok", 100, 50, 0)
+	})
+	var closeOnce sync.Once
+	closeGate := func() { closeOnce.Do(func() { close(streamGate) }) }
+	defer closeGate()
+
+	// Limit = 20,000; Bot 1 reserves ~13,000 (prompt ~12,750 + max_tokens 256).
+	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 20000, model.BudgetPeriodDay)
+	router.SetBudgetWaitTimeout(80 * time.Millisecond)
+
+	target, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatalf("ResolveBotModel: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = router.CompleteStream(ctx, model.ChatRequest{
+			UserID: alice.ID, BotID: "b1", Target: target, MaxTokens: 256,
+			Messages: []model.ChatMessage{{Role: "user", Content: strings.Repeat("a", 51000)}},
+		}, nil)
+	}()
+	<-firstEntered
+
+	// Bot 2 needs ~14,000 tokens -> times out with ReserveNeeded >= 13,500.
+	_, err2 := router.CompleteStream(ctx, model.ChatRequest{
+		UserID: alice.ID, BotID: "b2", Target: target, MaxTokens: 256,
+		Messages: []model.ChatMessage{{Role: "user", Content: strings.Repeat("b", 55000)}},
+	}, nil)
+	var gbe *model.GrantBudgetExceededError
+	if !errors.As(err2, &gbe) || gbe.PauseReason != model.BudgetPauseReasonInFlight {
+		t.Fatalf("Bot 2 err = %v, want in_flight GrantBudgetExceededError", err2)
+	}
+	if gbe.ReserveNeeded < 13500 {
+		t.Fatalf("ReserveNeeded = %d, want >= 13500", gbe.ReserveNeeded)
+	}
+
+	// With minNeeded=gbe.ReserveNeeded, CheckBudgetHeadroom MUST refuse (13k + 14k > 20k).
+	if herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target, gbe.ReserveNeeded, false); !errors.Is(herr, model.ErrGrantBudgetExceeded) {
+		t.Fatalf("CheckBudgetHeadroom(minNeeded=%d) = %v, want ErrGrantBudgetExceeded", gbe.ReserveNeeded, herr)
+	}
+	// Restart path (minNeeded=0, requireZeroReserved=true): MUST refuse while reserved > 0.
+	if herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target, 0, true); !errors.Is(herr, model.ErrGrantBudgetExceeded) {
+		t.Fatalf("CheckBudgetHeadroom(requireZeroReserved=true) = %v, want ErrGrantBudgetExceeded", herr)
+	}
+	// Raising limit above 13k + 14k (e.g. 40,000) MUST admit when minNeeded is known!
+	targetRaised := *target
+	targetRaised.GrantTokenLimit = 40000
+	if herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", &targetRaised, gbe.ReserveNeeded, false); herr != nil {
+		t.Fatalf("CheckBudgetHeadroom after budget raise to 40k = %v, want nil", herr)
+	}
+
+	closeGate()
+	wg.Wait()
+	// Once Bot 1 settles (reserved == 0), restart path also admits cleanly.
+	if herr := router.CheckBudgetHeadroom(ctx, alice.ID, "b2", target, 0, true); herr != nil {
+		t.Fatalf("CheckBudgetHeadroom after settle = %v, want nil", herr)
 	}
 }

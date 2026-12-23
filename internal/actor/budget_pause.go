@@ -33,7 +33,173 @@ type budgetPauseSSEPayload struct {
 // budgetHeadroomChecker is optionally implemented by *llm.Router so the
 // pause-resume sweeper counts in-flight reservations alongside settled spend.
 type budgetHeadroomChecker interface {
-	CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error
+	CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget, minNeeded int64, requireZeroReserved bool) error
+}
+
+type budgetPauseNoticeKey struct {
+	modelID     string
+	pauseReason string
+}
+
+type budgetReleaseKey struct {
+	spenderUserID string
+	modelRowID    string
+}
+
+const maxScopedBudgetReleaseKeys = 256
+
+func (e *Engine) setInFlightReserveNeeded(botID string, needed int64) {
+	e.budgetPauseMu.Lock()
+	if needed > 0 {
+		if e.inFlightReserveNeeded == nil {
+			e.inFlightReserveNeeded = map[string]int64{}
+		}
+		e.inFlightReserveNeeded[botID] = needed
+	} else {
+		delete(e.inFlightReserveNeeded, botID)
+	}
+	e.budgetPauseMu.Unlock()
+}
+
+func (e *Engine) getInFlightReserveNeeded(botID string) int64 {
+	e.budgetPauseMu.Lock()
+	n := e.inFlightReserveNeeded[botID]
+	e.budgetPauseMu.Unlock()
+	return n
+}
+
+func (e *Engine) clearBudgetPauseRuntimeState(botID string) {
+	e.budgetPauseMu.Lock()
+	delete(e.inFlightReserveNeeded, botID)
+	delete(e.budgetPauseNoticed, botID)
+	e.budgetPauseMu.Unlock()
+}
+
+func (e *Engine) clearBudgetPauseNoticeEpisode(botID string) {
+	e.budgetPauseMu.Lock()
+	delete(e.budgetPauseNoticed, botID)
+	e.budgetPauseMu.Unlock()
+}
+
+func budgetPauseNoticeHeading(content string) string {
+	trimmed := strings.TrimSpace(content)
+	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+		return strings.TrimSpace(trimmed[:idx])
+	}
+	return trimmed
+}
+
+// shouldAppendBudgetPauseNotice guarantees at most one timeline notice per
+// pause episode for the same (bot, model, pauseReason) across both in-memory
+// wake/re-pause paths and daemon restarts.
+func (e *Engine) shouldAppendBudgetPauseNotice(ctx context.Context, pod model.Pod, botID string, existingPause *model.BotBudgetPause, pause model.BotBudgetPause, noticeContent string) bool {
+	if existingPause != nil &&
+		existingPause.LLMModelID == pause.LLMModelID &&
+		normalizeBudgetPauseReason(existingPause.PauseReason) == pause.PauseReason {
+		return false
+	}
+	key := budgetPauseNoticeKey{
+		modelID:     pause.LLMModelID,
+		pauseReason: pause.PauseReason,
+	}
+	e.budgetPauseMu.Lock()
+	prev, seen := e.budgetPauseNoticed[botID]
+	if seen && prev == key {
+		e.budgetPauseMu.Unlock()
+		return false
+	}
+	e.budgetPauseMu.Unlock()
+
+	// Restart-safe fallback: if the bot's latest timeline message is already a
+	// budget pause notice with the same heading (e.g. daemon restarted mid-
+	// pause-episode before budgetPauseNoticed was populated), suppress a repeat.
+	if !e.isPodLocked(pod) && e.deps.Store != nil {
+		if msgs, err := e.deps.Store.ListMessages(ctx, botID, 0, 1); err == nil && len(msgs) == 1 {
+			if msgs[0].EventType == model.EventErrorNotice &&
+				budgetPauseNoticeHeading(msgs[0].Content) == budgetPauseNoticeHeading(noticeContent) {
+				e.budgetPauseMu.Lock()
+				if e.budgetPauseNoticed == nil {
+					e.budgetPauseNoticed = map[string]budgetPauseNoticeKey{}
+				}
+				e.budgetPauseNoticed[botID] = key
+				e.budgetPauseMu.Unlock()
+				return false
+			}
+		}
+	}
+
+	e.budgetPauseMu.Lock()
+	if e.budgetPauseNoticed == nil {
+		e.budgetPauseNoticed = map[string]budgetPauseNoticeKey{}
+	}
+	e.budgetPauseNoticed[botID] = key
+	e.budgetPauseMu.Unlock()
+	return true
+}
+
+func (e *Engine) enqueueBudgetReleaseSweep(spenderUserID, modelRowID string) {
+	if e.budgetReleaseCh == nil {
+		return
+	}
+	sp := strings.TrimSpace(spenderUserID)
+	mid := strings.TrimSpace(modelRowID)
+	e.budgetPauseMu.Lock()
+	if sp == "" || mid == "" {
+		e.budgetReleaseAll = true
+	} else if !e.budgetReleaseAll {
+		if e.budgetReleasePending == nil {
+			e.budgetReleasePending = map[budgetReleaseKey]struct{}{}
+		}
+		if len(e.budgetReleasePending) >= maxScopedBudgetReleaseKeys {
+			e.budgetReleaseAll = true
+			clear(e.budgetReleasePending)
+		} else {
+			e.budgetReleasePending[budgetReleaseKey{spenderUserID: sp, modelRowID: mid}] = struct{}{}
+		}
+	}
+	e.budgetPauseMu.Unlock()
+	select {
+	case e.budgetReleaseCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) sweepReleasedBudgetGrants(ctx context.Context) int {
+	e.budgetPauseMu.Lock()
+	all := e.budgetReleaseAll
+	e.budgetReleaseAll = false
+	var keys []budgetReleaseKey
+	if !all && len(e.budgetReleasePending) > 0 {
+		keys = make([]budgetReleaseKey, 0, len(e.budgetReleasePending))
+		for k := range e.budgetReleasePending {
+			keys = append(keys, k)
+		}
+	}
+	clear(e.budgetReleasePending)
+	e.budgetPauseMu.Unlock()
+
+	if all {
+		return e.SweepBudgetPauses(ctx)
+	}
+	resumed := 0
+	for _, k := range keys {
+		if ctx.Err() != nil {
+			break
+		}
+		pauses, err := e.deps.Store.ListBotBudgetPausesByGrant(ctx, k.spenderUserID, k.modelRowID)
+		if err != nil || len(pauses) == 0 {
+			continue
+		}
+		for _, p := range pauses {
+			if ctx.Err() != nil {
+				break
+			}
+			if e.tryResumeBudgetPausedBot(ctx, p, false) {
+				resumed++
+			}
+		}
+	}
+	return resumed
 }
 
 // budgetReleaseHook is optionally implemented by *llm.Router so settling or
@@ -204,6 +370,12 @@ func (e *Engine) pauseBotForBudget(
 	// Ensure no pending bash approval card stays open forever while paused.
 	e.cancelPendingBashApprovalsForBudgetPause(ctx, pod, bot, now)
 
+	if pause.PauseReason == model.BudgetPauseReasonInFlight && gbe != nil && gbe.ReserveNeeded > 0 {
+		e.setInFlightReserveNeeded(bot.ID, gbe.ReserveNeeded)
+	} else {
+		e.setInFlightReserveNeeded(bot.ID, 0)
+	}
+
 	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
 	_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
 	logMsg := "Model grant budget exhausted"
@@ -213,10 +385,9 @@ func (e *Engine) pauseBotForBudget(
 		activityMsg = "Paused: waiting for model budget headroom"
 	}
 	e.recordLog("warn", "llm", pod, bot, logMsg, budgetErr.Error())
-	// Post at most one notice per pause episode (avoiding duplicates if an
-	// already-paused bot is refreshed with the same model and pause reason).
-	if existingPause == nil || existingPause.LLMModelID != pause.LLMModelID || normalizeBudgetPauseReason(existingPause.PauseReason) != pause.PauseReason {
-		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(budgetErr))
+	noticeContent := formatGrantBudgetExceededNotice(budgetErr)
+	if e.shouldAppendBudgetPauseNotice(ctx, pod, bot.ID, existingPause, pause, noticeContent) {
+		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, noticeContent)
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, activityMsg)
 	e.publish(model.SSEEvent{
@@ -283,7 +454,7 @@ func (e *Engine) budgetPauseSweepLoop(ctx context.Context, hook budgetReleaseHoo
 		case <-ticker.C:
 			e.SweepBudgetPauses(ctx)
 		case <-e.budgetReleaseCh:
-			e.SweepBudgetPauses(ctx)
+			e.sweepReleasedBudgetGrants(ctx)
 		}
 	}
 }
@@ -426,8 +597,13 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 			// Also count in-flight reservations so a bot paused because other
 			// streaming calls held remaining headroom does not flap awake and
 			// re-pause on every 15 s sweep while those calls are still running.
+			// Use the bot's remembered ReserveNeeded when known; if unknown
+			// (e.g. after a daemon restart) and the pause reason is in_flight,
+			// stay paused while any in-flight reservation is held (reserved > 0).
 			if hc, ok := e.deps.LLM.(budgetHeadroomChecker); ok && hc != nil {
-				rerr = hc.CheckBudgetHeadroom(ctx, podOwnerID(pod), bot.ID, target)
+				minNeeded := e.getInFlightReserveNeeded(bot.ID)
+				requireZeroReserved := normalizeBudgetPauseReason(pause.PauseReason) == model.BudgetPauseReasonInFlight && minNeeded <= 0
+				rerr = hc.CheckBudgetHeadroom(ctx, podOwnerID(pod), bot.ID, target, minNeeded, requireZeroReserved)
 			}
 		}
 		if rerr != nil {
@@ -493,6 +669,7 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 	if err := e.deps.Store.DeleteBotBudgetPause(ctx, bot.ID); err != nil {
 		return false
 	}
+	e.setInFlightReserveNeeded(bot.ID, 0)
 	resumedEvents, _ := e.deps.Store.ResumeBudgetPausedMailbox(ctx, bot.ID)
 
 	e.publish(model.SSEEvent{

@@ -806,6 +806,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			measureOnEarlyExit()
 			return
 		}
+		// LLM step succeeded: clear any budget-pause episode notice dedup so a
+		// future budget pause on a later turn posts a fresh notice.
+		e.clearBudgetPauseNoticeEpisode(bot.ID)
 		if resp.VisionFallbackError != "" && !visionWarned {
 			visionWarned = true
 			if target != nil && target.Granted {

@@ -113,7 +113,7 @@ func (r *Router) SetBudgetMaxCallDuration(d time.Duration) {
 // CheckBudgetHeadroom checks BOTH settled spend and in-flight reservations
 // against target's grant budget (used by the actor pause-resume sweeper so
 // wait-timeout pauses do not flap while other calls still hold headroom).
-func (r *Router) CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error {
+func (r *Router) CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget, minNeeded int64, requireZeroReserved bool) error {
 	if r == nil || target == nil {
 		return nil
 	}
@@ -126,7 +126,7 @@ func (r *Router) CheckBudgetHeadroom(ctx context.Context, spenderUserID, botID s
 		}
 	}
 	if r.budget != nil {
-		return r.budget.CheckHeadroom(ctx, spenderUserID, botID, target)
+		return r.budget.CheckHeadroom(ctx, spenderUserID, botID, target, minNeeded, requireZeroReserved)
 	}
 	return nil
 }

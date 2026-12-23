@@ -320,16 +320,17 @@ func budgetExceededError(botID, modelRowID, modelLabel, period string, limit, us
 	}
 }
 
-func budgetInFlightExceededError(botID, modelRowID, modelLabel, period string, limit, used int64, resetAt time.Time) *model.GrantBudgetExceededError {
+func budgetInFlightExceededError(botID, modelRowID, modelLabel, period string, limit, used, reserveNeeded int64, resetAt time.Time) *model.GrantBudgetExceededError {
 	return &model.GrantBudgetExceededError{
-		BotID:        strings.TrimSpace(botID),
-		ModelRowID:   strings.TrimSpace(modelRowID),
-		ModelLabel:   strings.TrimSpace(modelLabel),
-		BudgetPeriod: period,
-		TokenLimit:   limit,
-		TokensUsed:   used,
-		ResetAt:      resetAt.UTC(),
-		PauseReason:  model.BudgetPauseReasonInFlight,
+		BotID:         strings.TrimSpace(botID),
+		ModelRowID:    strings.TrimSpace(modelRowID),
+		ModelLabel:    strings.TrimSpace(modelLabel),
+		BudgetPeriod:  period,
+		TokenLimit:    limit,
+		TokensUsed:    used,
+		ResetAt:       resetAt.UTC(),
+		PauseReason:   model.BudgetPauseReasonInFlight,
+		ReserveNeeded: reserveNeeded,
 		Reason: fmt.Sprintf("in-flight calls are holding remaining budget headroom (%d / %d tokens settled this %s; resets %s UTC)",
 			used, limit, period, resetAt.UTC().Format("2006-01-02 15:04")),
 	}
@@ -406,7 +407,13 @@ func (b *budgetTracker) Check(ctx context.Context, spenderUserID, botID string, 
 // the grant budget (used by the actor's pause-resume sweeper so a bot paused
 // because in-flight calls held remaining headroom does not flap awake and time
 // out repeatedly while those calls are still streaming).
-func (b *budgetTracker) CheckHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget) error {
+//
+// When minNeeded > 0 (remembered from the paused bot's last refused Reserve),
+// headroom must fit used + reserved + max(minCallReserveTokens(target), minNeeded).
+// When requireZeroReserved is true (e.g., an in_flight pause after a daemon
+// restart whose exact minNeeded is unknown), any non-zero in-flight reserve
+// keeps the bot paused until in-flight calls settle.
+func (b *budgetTracker) CheckHeadroom(ctx context.Context, spenderUserID, botID string, target *model.LLMTarget, minNeeded int64, requireZeroReserved bool) error {
 	if b == nil || b.store == nil || target == nil {
 		return nil
 	}
@@ -441,10 +448,14 @@ func (b *budgetTracker) CheckHeadroom(ctx context.Context, spenderUserID, botID 
 		return budgetExceededError(botID, modelID, target.EffectiveName(), target.GrantBudgetPeriod, target.GrantTokenLimit, used, resetAt)
 	}
 	if reserved > 0 {
-		minNeed := minCallReserveTokens(target)
-		if satAddInt64(used, reserved) >= target.GrantTokenLimit ||
-			satAddInt64(satAddInt64(used, reserved), minNeed) > target.GrantTokenLimit {
-			return budgetInFlightExceededError(botID, modelID, target.EffectiveName(), target.GrantBudgetPeriod, target.GrantTokenLimit, used, resetAt)
+		need := minCallReserveTokens(target)
+		if minNeeded > need {
+			need = minNeeded
+		}
+		if requireZeroReserved ||
+			satAddInt64(used, reserved) >= target.GrantTokenLimit ||
+			satAddInt64(satAddInt64(used, reserved), need) > target.GrantTokenLimit {
+			return budgetInFlightExceededError(botID, modelID, target.EffectiveName(), target.GrantBudgetPeriod, target.GrantTokenLimit, used, need, resetAt)
 		}
 	}
 	return nil
@@ -541,7 +552,7 @@ func (b *budgetTracker) Reserve(
 		if gs.gen != seenGen {
 			gs.mu.Unlock()
 			if !time.Now().Before(waitDeadline) {
-				return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+				return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, estTokens, resetAt)
 			}
 			seenGen = gs.currentGen()
 			if revalidate != nil {
@@ -590,7 +601,7 @@ func (b *budgetTracker) Reserve(
 		if !countedAsWaiter {
 			if gs.waiters >= maxBudgetReserveWaiters {
 				gs.mu.Unlock()
-				return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+				return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, estTokens, resetAt)
 			}
 			gs.waiters++
 			countedAsWaiter = true
@@ -599,7 +610,7 @@ func (b *budgetTracker) Reserve(
 		rem := time.Until(waitDeadline)
 		if rem <= 0 {
 			gs.mu.Unlock()
-			return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+			return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, estTokens, resetAt)
 		}
 
 		waitCh := gs.notifyCh
@@ -624,7 +635,7 @@ func (b *budgetTracker) Reserve(
 				period = freshPeriod
 			}
 		case <-waitTimer.C:
-			return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, resetAt)
+			return nil, budgetInFlightExceededError(req.BotID, modelID, target.EffectiveName(), period, limit, used, estTokens, resetAt)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-b.closedCh:

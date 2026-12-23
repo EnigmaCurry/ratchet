@@ -26,6 +26,9 @@ func (e *Engine) EndBot(botID string) (release func()) {
 		}
 	}
 	e.abortBotMonitors(ids)
+	for _, id := range ids {
+		e.clearBudgetPauseRuntimeState(id)
+	}
 	return func() {
 		for _, r := range releases {
 			r()
