@@ -261,3 +261,86 @@ func TestLateCreateOfADeletedPodIsSwept(t *testing.T) {
 		})
 	}
 }
+
+// TestStartGivenUpKeepsItsPlace: the engine takes longer over a container's start than
+// its caller waits. The container can run at any moment, so the Pod keeps its place in
+// the quota, also when the engine refuses to remove it, until the engine has answered.
+// Then the place depends on whether it runs.
+func TestStartGivenUpKeepsItsPlace(t *testing.T) {
+	defer func(d time.Duration) { createGrace = d }(createGrace)
+	createGrace = 20 * time.Millisecond
+	for _, runs := range []bool{true, false} {
+		m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods = 1 })
+		a, b := testPod("a"), testPod("b")
+		a.OwnerUserID, b.OwnerUserID = "u", "u"
+		a.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline} // no firewall container starts first
+		ctx, gone := context.WithCancel(context.Background())
+		answer := make(chan struct{})
+		finished := slowEngine(t, m, f, "/start", func(context.Context) { gone(); <-answer })
+		release := sync.OnceFunc(func() { close(answer) })
+		defer release()
+		if err := m.EnsurePodResources(ctx, a); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the start that was given up: %v", err)
+		}
+		ps := m.getPodState(podKey(a))
+		late := m.docker.lateCreates(ps.containerID)
+		if len(late) != 1 {
+			t.Fatalf("%d starts unanswered, want 1", len(late))
+		}
+		if err := m.EnsurePodResources(context.Background(), b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+			t.Errorf("another start while the engine is at the first: %v, want ErrUserQuotaExceeded", err)
+		}
+		refuse := func(method, path string) int {
+			if method == http.MethodDelete || (!runs && strings.HasSuffix(path, "/start")) {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		f.mu.Lock()
+		f.requestHook = refuse
+		f.mu.Unlock()
+		m.reapPod(context.Background(), ps)
+		if err := m.EnsurePodResources(context.Background(), b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+			t.Errorf("another start after the reaper could not remove the first: %v, want ErrUserQuotaExceeded", err)
+		}
+		release()
+		<-finished
+		<-late[0]
+		f.mu.Lock()
+		f.requestHook = nil
+		running := f.containers[PodContainerName(a)].running
+		f.mu.Unlock()
+		if running != runs {
+			t.Fatalf("the first container runs: %v, want %v", running, runs)
+		}
+		if err := m.EnsurePodResources(context.Background(), b); errors.Is(err, model.ErrUserQuotaExceeded) != runs {
+			t.Errorf("another start once the engine has answered, the first runs %v: %v", runs, err)
+		}
+	}
+}
+
+// TestStartAnsweredDuringTheCheckKeepsItsPlace: the engine finishes the start after it
+// said that the container does not run, and before that is looked at.
+func TestStartAnsweredDuringTheCheckKeepsItsPlace(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("a")
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	name, asked := PodContainerName(pod), 0
+	c := f.containers[name]
+	c.running = false
+	f.requestHook = func(_, path string) int {
+		if path == "/containers/"+name+"/json" {
+			if asked++; asked == 2 {
+				f.mu.Lock()
+				c.running = true
+				f.mu.Unlock()
+			}
+		}
+		return 0
+	}
+	if m.containerStopped(context.Background(), name) {
+		t.Error("taken for stopped")
+	}
+}

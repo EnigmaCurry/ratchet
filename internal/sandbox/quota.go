@@ -294,8 +294,7 @@ func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, 
 	if rerr != nil && !errors.Is(rerr, ErrForeignInstance) {
 		// Podman can answer the removal of a container that is gone with an error
 		// (see ResetPodVM).
-		insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
-		if !errors.Is(err, ErrNotFound) && (err != nil || insp.State.Running) {
+		if !m.containerStopped(ctx, PodContainerName(pod)) {
 			return fmt.Errorf("remove container: %w", rerr)
 		}
 		rerr = nil
@@ -427,7 +426,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cpus 
 }
 
 // pruneStoppedPods drops the entries of owner's Pods, except selfKey, whose
-// container is gone or stopped, so a crashed one never counts against the quota for
+// container is gone or stopped for good (containerStopped), so a crashed one never counts against the quota for
 // good. One the engine says nothing about counts as running.
 func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey string) {
 	m.runningMu.Lock()
@@ -439,9 +438,25 @@ func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey st
 	}
 	m.runningMu.Unlock()
 	for k, u := range others {
-		insp, err := m.docker.InspectContainer(ctx, u.containerName)
-		if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
+		if m.containerStopped(ctx, u.containerName) {
 			m.dropRunningPod(k, u.seq)
 		}
 	}
+}
+
+// containerStopped reports whether the container with this name is gone, or does not run
+// and will not by itself: not while the engine has yet to answer a start of it that was
+// given up. An engine that cannot be asked says neither.
+func (m *SandboxManager) containerStopped(ctx context.Context, name string) bool {
+	for range 2 {
+		insp, err := m.docker.InspectContainer(ctx, name)
+		if errors.Is(err, ErrNotFound) {
+			return true
+		}
+		if err != nil || insp.State.Running || len(m.docker.lateCreates(insp.ID)) > 0 {
+			return false
+		}
+		// Once more: a start answered since the inspection can have run it.
+	}
+	return true
 }
