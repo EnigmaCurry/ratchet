@@ -350,6 +350,9 @@ func fixedText(parts []TmplAtom) bool {
 
 // noteCd records a change of folder.
 func (p *astExtractor) noteCd(words []parsedWord) {
+	if p.loopDepth > 0 && !p.replaying {
+		p.loopCds = append(p.loopCds, words)
+	}
 	if len(words) == 1 {
 		p.dirs.add(p.paths().home)
 		return
@@ -418,11 +421,13 @@ func (p *astExtractor) noteWrite(w parsedWord, kind writeKind) {
 	if kind != writesContent {
 		return
 	}
-	if p.canReachPrograms(w) {
-		p.failOpaque(fmt.Sprintf("writes to %s, which could name a settings file or a program once it is expanded; write the path out", echoWord(w, "a place that is only known when it runs")))
-		return
-	}
-	p.noteUnknownWrite()
+	p.inLoop(true, func() {
+		if p.canReachPrograms(w) {
+			p.failOpaque(fmt.Sprintf("writes to %s, which could name a settings file or a program once it is expanded; write the path out", echoWord(w, "a place that is only known when it runs")))
+			return
+		}
+		p.noteUnknownWrite()
+	})
 }
 
 // canReachPrograms is for a word with a wildcard or variable: it reports whether
@@ -458,7 +463,8 @@ func (p *astExtractor) canReachPrograms(w parsedWord) bool {
 		return w.hasUnquotedGlob && p.globReaches(base, rest)
 	}
 	for _, d := range p.dirs.known {
-		if reaches(path.Join(d, dir), dir != "" && path.Clean(dir) != ".") {
+		// In a PATH folder any name is a program.
+		if reaches(path.Join(d, dir), dir != "" && path.Clean(dir) != ".") || p.isProgramPlace(path.Join(d, dir, "x")) {
 			return true
 		}
 		if w.hasUnquotedGlob && p.globReaches(path.Join(d, base)+"/", rest) {
@@ -821,7 +827,7 @@ func (p *astExtractor) severalWords(w parsedWord) bool {
 		if target, relative, ok := p.fixedPath(w); ok {
 			several = strings.ContainsAny(target, splittingChars)
 			if relative {
-				several = several || p.dirs.unknown || strings.ContainsAny(strings.Join(p.dirs.known, ""), splittingChars)
+				several = several || p.dirs.unknown || p.loopDepth > 0 || strings.ContainsAny(strings.Join(p.dirs.known, ""), splittingChars)
 			}
 		}
 	}
@@ -1401,10 +1407,10 @@ func (p *astExtractor) noteCloned(base parsedWord, baseOK bool, dest parsedWord)
 	}
 	target, relative, _ := p.fixedPath(dest)
 	p.notePath(target, relative, reaches, dest)
-	if relative && p.dirs.unknown {
-		p.noteUnknownWrite()
-	}
 	p.inLoop(relative, func() {
+		if relative && p.dirs.unknown {
+			p.noteUnknownWrite()
+		}
 		dirs := []string{""}
 		if relative {
 			dirs = p.dirs.known

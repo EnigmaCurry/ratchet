@@ -440,6 +440,7 @@ type astExtractor struct {
 	current       int                        // number of the command whose writes are recorded, 0 for a redirection
 	seen          [neighbours]seenPrograms   // see controlpath.go
 	pending       [neighbours][]pendingWrite // writes that matter next to another command
+	loopCds       [][]parsedWord             // every cd of the outermost loop
 	loopWrites    []func()                   // checks to repeat at the end of the outermost loop
 	replaying     bool
 
@@ -1731,13 +1732,19 @@ func (p *astExtractor) leaveLoop() {
 		return
 	}
 	p.replaying = true
+	// A pass starts where the last one ended: `cd bin; ...; cd ~/go`.
+	for range min(len(p.loopCds), 4) {
+		for _, words := range p.loopCds {
+			p.noteCd(words)
+		}
+	}
 	for _, check := range p.loopWrites {
 		if p.opaque {
 			break
 		}
 		check()
 	}
-	p.replaying, p.loopWrites, p.current = false, nil, 0
+	p.replaying, p.loopWrites, p.loopCds, p.current = false, nil, nil, 0
 }
 
 func isStaticCdCommand(words []parsedWord) bool {

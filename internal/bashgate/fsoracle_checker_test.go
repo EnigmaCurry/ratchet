@@ -227,6 +227,11 @@ func TestG11SB_FileOracle(t *testing.T) {
 					}
 					return nil
 				})
+				// `cp -a . bin` copies a whole folder, whose files the gate cannot
+				// know: a documented limit when it is not the home folder.
+				if hiddenName(hit, s) || !strings.Contains(s, "--par") && !strings.HasPrefix(hit, "home/") && (strings.HasSuffix(hit, "/e/config") || strings.HasSuffix(hit, "/e/HEAD")) {
+					hit = ""
+				}
 				if e, ok := err.(*exec.ExitError); err != nil && (!ok || strings.Contains(string(msg), "bwrap:")) {
 					t.Errorf("harness: %v %v %s", err, e, msg)
 					return

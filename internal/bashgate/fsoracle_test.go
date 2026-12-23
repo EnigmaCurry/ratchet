@@ -380,6 +380,8 @@ func (g fsGen) script() (s, cwd string, env map[string]string) {
 	switch g.r.Intn(10) {
 	case 0:
 		s = "for i in 1 2; do " + s + "; done"
+	case 3, 4: // the second pass starts where the first one ended
+		s = "for i in 1 2; do " + s + "; " + g.cd() + "; done"
 	case 1:
 		s = "(" + s + ")"
 	case 2:

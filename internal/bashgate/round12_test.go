@@ -14,6 +14,10 @@ func TestRound12(t *testing.T) {
 		// a here-document that the parser ends in the middle of a line
 		"cat <<E\na $(ls)E\necho '$(evil)'\nE", "cat <<E\n${A}E\necho '$(evil)'\nE", "cat <<-E\n\t$A\tE\necho '$(evil)'\nE", "cat <<E\n$((1))E\necho '$(evil)'",
 		"x=$(cat <<E\n${A}E\necho '$(evil)'\nE\n)", "cat <<A <<B\n${X}A\nB\necho '$(evil)'\nA\nB", "cat <<E\ntext",
+		// a loop whose next pass starts in the folder that the last one entered
+		"for i in 1 2; do git clone https://h/git; cd ~/g?; done; git status", "for i in 1 2; do cd bin; cp evil git; cd ~/go; done",
+		"for i in 1 2; do cp evil bin/\"$F\"; cd ~/go; done", "for i in 1 2; do cp a \"$F\"; cd ~/go/bin; done", "for i in 1 2; do cd bin; cd go; cp evil git; cd ~; done",
+		"for i in 1 2; do for j in 1 2; do cd bin; cp evil git; done; cd ~/go; done", "cd ~/go/bin; cp a \"$F\"",
 		// an option value that becomes several words, in tools with a writer table
 		"cp evil -S {x," + bin + "}", "mv evil -S {x," + bin + "}", "ln evil -S {x," + bin + "}", "install evil -m {755," + bin + "}",
 		"install -m {755,-t/workspace/home/go/bin} evil", "cp evil -S {x,~/.gitconfig}", "cp evil -t{x,~/go/bin}", "patch -p {1," + bin + "} b",
@@ -46,6 +50,7 @@ func TestRound12(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"cat <<E\na $(ls)\nE", "cat <<E\n${A}E b\nE\nls", "cat <<-E\n\ta $A\n\tE\nls", "cat <<E\nE", "cat <<A <<B\n$X\nA\nb\nB\nls", "x=$(cat <<'E'\n${A}E\nE\n)",
+		"for d in a b; do cd src; cp a b; cd ..; done; git status", "for d in a b; do cd /workspace/$d; cp x y; cd ..; done", "for i in 1 2; do git clone https://h/x; cd ~/src; done", "cd ~/src; cp a \"$F\"",
 		"ls 1&>f", "ls 1&>>f", "make 2>&1 | tail -5", "make 2>/dev/null", "ls 3<f", "ls 1 >f", "ls 2147483648 >f", "ls >&2", "ls 2>&-",
 		"for f in *.txt; do cp \"$f\" out/; done && git status", "D=a; cp \"$D\" b", "D=-x; cp -- \"$D\" b", "D=-5; cp a b", "D=-5; cp a \"b$D\"",
 		"cp a.{js,css} dist/ && git status", "mv x.{old,new} && git status", "install -d ~/.local/{bin,share}", "install -d $HOME/.local/bin", "cp *.md docs/", "cp $F out/",
