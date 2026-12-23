@@ -541,6 +541,54 @@ func TestUnsafeWipeFollowsSymlink(t *testing.T) {
 	}
 }
 
+// TestUnsafeWipeDoubleSlash (#178): pwd keeps the second slash of a path that
+// starts with two; /, $HOME and its parent are recognised all the same. The
+// runs decline the prompt, as above.
+func TestUnsafeWipeDoubleSlash(t *testing.T) {
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		for _, name := range []string{"root", "root, three", "home", "parent of home"} {
+			t.Run(script+" "+name, func(t *testing.T) {
+				top := t.TempDir()
+				home := filepath.Join(top, "home")
+				for _, d := range []string{top, home} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(d, "instance-id"), []byte("inst-a\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				given := map[string]string{"root": "//", "root, three": "///", "home": "/" + home, "parent of home": "/" + top}[name]
+				_, out, err := wipeRun(t, script, given, cleanRun{home: home, stdin: "n\n"})
+				if err == nil || !strings.Contains(out, "it is / or your home directory or one of its parents") || strings.Contains(out, "Canceled.") {
+					t.Errorf("not refused: %v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
+
+// TestProtectionStopsTeardown (#178): RATCHET_INSTANCE_PROTECTION stops
+// destroy and reset on both runtimes, whatever --force says, before anything
+// is removed or asked.
+func TestProtectionStopsTeardown(t *testing.T) {
+	for _, runtime := range []string{"compose", "podman"} {
+		for _, args := range [][]string{{"destroy"}, {"reset"}, {"destroy", "--force"}, {"reset", "--force"}} {
+			t.Run(runtime+" "+strings.Join(args, " "), func(t *testing.T) {
+				o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{args: args[1:], resources: []res{{"container", "ratchet-pod-a-1", "inst-a"}}})
+				idFile := strings.TrimPrefix(o.env[len(o.env)-1], "STUB_ID_FILE=")
+				removed, _, out, err := deployRun(t, o, envFile+"RATCHET_INSTANCE_PROTECTION=true\n", args[0])
+				if err == nil || len(removed) != 0 || !strings.Contains(out, "refusing to modify protected instance") || strings.Contains(out, "[y/N]") {
+					t.Errorf("not stopped: %v, removed %v\n%s", err, removed, out)
+				}
+				if _, err := os.Stat(idFile); err != nil {
+					t.Errorf("data touched: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // TestDestroyKeepsCachesOfUninstalledStack (#178): the model caches have fixed
 // names. A destroy of a trial instance keeps them while the default data
 // directory holds another instance (uninstalled, data kept); destroying that
