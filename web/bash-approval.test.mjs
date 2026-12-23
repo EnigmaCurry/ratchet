@@ -25,6 +25,7 @@ import {
   planStarterPreset,
   retiredRuleInfo,
   writerRuleNote,
+  noEffectRuleNote,
   hasHiddenChars,
   visibleText,
   MAX_BASH_APPROVAL_RULES,
@@ -457,6 +458,25 @@ test("rules of older presets and unused always-allow rules are marked", () => {
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(retiredRuleInfo(r), null, r.pattern);
 });
 
+// The gate's side is TestNoEffectRulesParityWithWeb.
+test("allow rules that can only match commands which always ask are marked", () => {
+  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git submodule *", "git submodule"], ["npm exec *", "npm exec"], ["fd . -x *", "fd -x"], ["docker --context a run *", "docker run"]]) {
+    const rule = { action: "allow", pattern };
+    assert.equal(noEffectRuleNote(rule), `Has no effect: ${what} always asks, and no rule can allow it.`, pattern);
+    const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
+    assert.match(html, /Has no effect: /, pattern);
+    assert.doesNotMatch(html, /Does not apply to commands|pod-ba-rule-note small" hidden/, pattern);
+    assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
+  }
+  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "docker b*", "docker build*", "mise en*", "make *", "cp *", "cargo test -- --config *"]) {
+    assert.equal(noEffectRuleNote({ action: "allow", pattern }), null, pattern);
+  }
+  for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(noEffectRuleNote(r), null, r.pattern);
+  assert.equal(noEffectRuleNote({ action: "allow", pattern: "npx *", comment: "Added via Approve and always allow" }), null);
+  assert.equal(noEffectRuleNote(null), null);
+  assert.match(renderBashApprovalRuleRowHTML({ action: "allow", pattern: "git a&b\u202e *" }, 0, 1), /Has no effect: git a&amp;b\\u202E always asks/);
+});
+
 // The gate's side of this file is TestWriterRulesParityWithWeb.
 test("allow rules with wildcards are marked when they match a command that can write files", () => {
   const rows = fs.readFileSync(path.join(__dirname, "../internal/bashgate/testdata/writer-rules.tsv"), "utf8").trim().split("\n").filter((l) => !l.startsWith("#")).map((l) => l.split("\t"));
@@ -469,7 +489,7 @@ test("allow rules with wildcards are marked when they match a command that can w
       assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small" hidden/, pattern);
     } else {
       assert.equal(writerRuleNote(rule), null, pattern);
-      assert.match(html, /pod-ba-rule-note small" hidden/, pattern);
+      if (!noEffectRuleNote(rule)) assert.match(html, /pod-ba-rule-note small" hidden/, pattern);
     }
     assert.equal(writerRuleNote({ action: "ask", pattern }), null, pattern);
   }

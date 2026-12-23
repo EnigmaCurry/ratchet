@@ -63,8 +63,15 @@ func writerCommandNames() []string {
 	return slices.Compact(names)
 }
 
-// webNotes asks the rules editor's code which allow rules it marks.
+// webNotes asks the rules editor's code which allow rules it marks as not covering
+// commands that write files.
 func webNotes(t *testing.T, patterns []string) []bool {
+	t.Helper()
+	return webNotesOf(t, "writerRuleNote", patterns)
+}
+
+// webNotesOf says for which allow rules a function of the rules editor has a note.
+func webNotesOf(t *testing.T, function string, patterns []string) []bool {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -80,9 +87,9 @@ func webNotes(t *testing.T, patterns []string) []bool {
 	}
 	cmd := exec.Command(node, "--input-type=module", "-e", `
 import fs from "node:fs";
-const { writerRuleNote } = await import(process.argv[1]);
+const note = (await import(process.argv[1]))[process.argv[2]];
 const patterns = JSON.parse(fs.readFileSync(0, "utf8"));
-console.log(JSON.stringify(patterns.map((pattern) => writerRuleNote({ action: "allow", pattern }) !== null)));`, module)
+console.log(JSON.stringify(patterns.map((pattern) => note({ action: "allow", pattern }) !== null)));`, module, function)
 	cmd.Stdin = bytes.NewReader(in)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()

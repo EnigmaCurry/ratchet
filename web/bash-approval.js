@@ -165,10 +165,80 @@ export const WRITER_COMMANDS = Object.freeze([
   "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
 ]);
 
+// Commands that ask in every form, so that no rule can allow them: a program, one
+// with a subcommand, or one with an option anywhere (alwaysAskCommands in Go,
+// compared by a test).
+export const ALWAYS_ASK_COMMANDS = Object.freeze([
+  ".", "Xvfb", "aarch64", "add-shell", "addgroup", "adduser", "agetty", "alias", "apt-cdrom", "arborist", "arch-chroot", "arm64", "armv7l", "armv8l", "arpd",
+  "ash", "awk", "babeljs-7-node", "babeljs-node", "bash", "bashbug", "bg", "bind", "blkdiscard", "blkzone", "blockdev", "break", "bridge", "builtin",
+  "bundle e", "bundle ex", "bundle exe", "bundle exec", "bunx", "busctl", "busybox", "bwrap", "caller", "capsh", "cargo --config", "catatonit", "chage",
+  "chcon", "chcpu", "chfn", "chgpasswd", "chmem", "choom", "chpasswd", "chroot", "chrt", "chsh", "command", "compgen", "complete", "compopt", "continue",
+  "corepack", "coresched", "coreutils", "cpan", "csh", "dash", "dbus-launch", "dbus-run-session", "dcb", "deb-systemd-helper", "deb-systemd-invoke", "debconf",
+  "debconf-apt-progress", "debconf-communicate", "debconf-set-selections", "declare", "delgroup", "deluser", "deno", "devlink", "diff3", "direnv exec",
+  "dirmngr", "dirs", "disown", "doas", "docker build", "docker builder build", "docker buildx", "docker compose", "docker container cp",
+  "docker container exec", "docker container run", "docker cp", "docker exec", "docker image build", "docker run", "dotnet exec", "dpkg-architecture --command",
+  "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree", "dpkg-maintscript-helper", "dpkg-preconfigure", "dpkg-reconfigure", "dpkg-statoverride",
+  "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval", "ex", "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc", "fcgistarter",
+  "fd --exec", "fd --exec-batch", "fd -X", "fd -x", "fdfind --exec", "fdfind --exec-batch", "fdfind -X", "fdfind -x", "fg", "find -exec", "find -execdir",
+  "find -ok", "find -okdir", "fish", "flock", "fsck", "fsfreeze", "fstab-decode", "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb",
+  "genl", "genv", "getopts", "getty", "gfind -exec", "gfind -execdir", "gfind -ok", "gfind -okdir", "gh alias", "gh ext", "gh extension", "gh extensions",
+  "gnice", "gnohup", "gocryptfs", "gocryptfs-xray", "gosu", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg",
+  "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm", "gprofng", "gprofng-archive", "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src",
+  "gprofng-display-text", "groupadd", "groupdel", "groupmod", "grpck", "grpconv", "grpunconv", "gstdbuf", "gtime", "gtimeout", "gxargs", "gyp", "hash", "help",
+  "history", "hostnamectl", "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d", "ionice", "istanbul", "jobs",
+  "kernel-install", "kill", "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup",
+  "lto-dump", "ltrace", "make-first-existing-target", "mapfile", "mawk", "mise edit", "mise en", "mise exec", "mise tool-stub", "mise w", "mise watch",
+  "mise x", "mkfs", "mkhomedir_helper", "mksh", "mkswap", "mount", "mount.fuse", "mount.fuse3", "nano", "nawk", "networkctl", "newgrp", "newusers", "nft",
+  "nice", "node-gyp", "nohup", "npm-arborist", "npx", "nsenter", "nsupdate", "numactl", "nvim", "nyc", "pam-auth-update", "pam_namespace_helper",
+  "pam_timestamp_check", "parallel", "partx", "passwd", "pdb", "pdm run", "perf", "perlbug", "perldoc", "perlthanks", "pico", "pinentry", "pinentry-curses",
+  "pipesz", "pipx run", "pivot_root", "pkexec", "pnpx", "podman build", "podman builder build", "podman buildx", "podman compose", "podman container cp",
+  "podman container exec", "podman container run", "podman cp", "podman exec", "podman image build", "podman kube play", "podman play kube", "podman run",
+  "podman unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd", "pwck", "pwconv", "pwhistory_helper", "pwunconv", "pydoc",
+  "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile", "remove-shell", "rg --hostname-bin", "rg --pre", "rg --pre-glob", "rmt",
+  "rmt-tar", "rnano", "rotatelogs", "rrsync", "rtcwake", "run-parts", "run0", "runcon", "runuser", "rustup run", "rview", "scalar", "script", "scriptlive",
+  "sdiff", "select-editor", "sensible-browser", "sensible-editor", "sensible-pager", "sensible-terminal", "service", "set", "setarch", "setcap", "setpriv",
+  "setsid", "sg", "sh", "shadowconfig", "shift", "shopt", "socat", "socat-broker.sh", "socat-chain.sh", "socat-mux.sh", "source", "ssh-add", "ssh-agent",
+  "ssh-argv0", "ssh-copy-id", "sshd", "start-stop-daemon", "stdbuf", "strace", "su", "su-exec", "sudo", "sulogin", "suspend", "swaplabel", "swapoff", "swapon",
+  "switch_root", "sysctl", "systemctl", "systemd-cat", "systemd-confext", "systemd-firstboot", "systemd-inhibit", "systemd-machine-id-setup", "systemd-mount",
+  "systemd-notify", "systemd-run", "systemd-socket-activate", "systemd-stdio-bridge", "systemd-sysext", "systemd-sysusers", "systemd-tmpfiles",
+  "systemd-tty-ask-password-agent", "systemd-umount", "tape", "taskset", "tc", "tcsh", "time", "timedatectl", "timeout", "times", "tini", "tini-static", "tipc",
+  "tmux", "toybox", "trap", "type", "typeset", "uclampset", "ulimit", "umask", "umount", "unalias", "uname26", "unbuffer", "unix_chkpwd", "unix_update",
+  "unset", "unshare", "unzipsfx", "update-ca-certificates", "update-fonts-alias", "update-fonts-dir", "update-fonts-scale", "update-passwd", "update-rc.d",
+  "update-shells", "useradd", "userdel", "usermod", "uv run", "uv tool run", "uv tool uvx", "uv uvx", "uvx", "valgrind", "varlinkctl", "vdpa", "vi", "view",
+  "vigr", "vim", "vim.tiny", "vipw", "wait", "watch", "wipefs", "x86_64", "xargs", "xkbevd", "xvfb-run", "zramctl", "zsh",
+]);
+
+// The only words that do not always ask behind these programs: subcommands, and
+// for interpreters options in the place of the script (readFirstWords in Go,
+// compared by a test).
+export const READ_FIRST_WORDS = Object.freeze({
+  "apt": "list search show policy depends rdepends madison help",
+  "apt-get": "indextargets help",
+  "bun": "--version -V --help",
+  "git": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
+  "hub": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
+  "js": "--version -V --help",
+  "lua": "--version -V --help",
+  "luajit": "--version -V --help",
+  "node": "--version -V --help",
+  "nodejs": "--version -V --help",
+  "npm": "test t tst run run-script start stop restart rum urn i in ins inst insta instal install isnt isnta isntal isntall add ci ic clean-install install-clean isntall-clean it install-test cit un unlink remove rm r uninstall up upgrade update udpate link ln ls list la ll explain why query outdated view info show v search s se find audit fund prune dedupe ddp rebuild rb pack publish version verison diff doctor ping root prefix whoami sbom help get",
+  "perl": "--version -V --help",
+  "php": "--version -V --help",
+  "pnpm": "test t tst run run-script start stop restart build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help",
+  "pypy": "--version -V --help",
+  "pypy3": "--version -V --help",
+  "python": "--version -V --help",
+  "python2": "--version -V --help",
+  "python3": "--version -V --help",
+  "ruby": "--version -V --help",
+  "yarn": "test t tst run run-script start stop restart build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help",
+});
+
 // ruleStart returns the text of an allow rule in front of its first wildcard, or
-// null when it has none. Variables and redirections in front are left out, quotes
+// null when it has none (all of its text with whole set). Variables and redirections in front are left out, quotes
 // are removed, and a space inside a word becomes "_".
-function ruleStart(pattern) {
+function ruleStart(pattern, whole = false) {
   let start = "";
   let word = "";
   let inWord = false;
@@ -208,7 +278,8 @@ function ruleStart(pattern) {
       }
     }
   }
-  return null;
+  finish();
+  return whole ? start : null;
 }
 
 // OTHER_SPELLINGS is otherSpellings in Go, compared by a test.
@@ -222,10 +293,11 @@ export const OTHER_SPELLINGS = Object.freeze([
 const otherSpellings = OTHER_SPELLINGS.map((s) => new RegExp(s));
 
 // usualProgramName leaves out a target, a variant and a version, like usualName in Go.
+const listedNames = new Set([...WRITER_COMMANDS, ...ALWAYS_ASK_COMMANDS, ...Object.keys(READ_FIRST_WORDS)].map((c) => c.split(" ")[0]));
 function usualProgramName(name) {
   const names = [name];
   for (let i = 0; i < names.length; i++) {
-    if (WRITER_COMMANDS.some((c) => c.split(" ")[0] === names[i])) return names[i];
+    if (listedNames.has(names[i])) return names[i];
     for (const spelling of otherSpellings) {
       const m = spelling.exec(names[i]);
       if (m && !names.includes(m[1])) names.push(m[1]);
@@ -234,10 +306,54 @@ function usualProgramName(name) {
   return /^(.+-)?ar(-[0-9][0-9.]*)?$/.test(name) ? "ar" : name;
 }
 
+// alwaysAsks returns the part of an allow rule that makes every command it matches
+// ask, or "".
+function alwaysAsks(pattern) {
+  const words = (ruleStart(pattern, true) ?? "").split(" ");
+  const partial = words.pop(); // what stands directly in front of the first wildcard
+  if (!words.length) return "";
+  const prog = usualProgramName(words[0].replace(/^.*\//, ""));
+  const args = words.slice(1);
+  const own = ALWAYS_ASK_COMMANDS.filter((c) => c.split(" ")[0] === prog).map((c) => c.split(" ").slice(1));
+  for (const path of own) {
+    if (!path.length) return prog;
+    const name = `${prog} ${path.join(" ")}`;
+    if (path[0].startsWith("-") && prog !== "dpkg-architecture") {
+      const end = args.indexOf("--");
+      if ((end < 0 ? args : args.slice(0, end)).some((a) => a.split("=")[0] === path[0])) return name;
+      continue;
+    }
+    // Like reachesSubcommand in Go.
+    let at = 0;
+    let options = false;
+    for (const a of args) {
+      if (a === path[at]) at++;
+      else if (a.startsWith("-") && a !== "-") options = true;
+      else if (!options && a !== "" && a !== "-") at = NaN;
+      if (at === path.length) return name;
+    }
+    // "uv run*", unless another subcommand begins with it.
+    if (at === path.length - 1 && partial.length > 2 && partial === path[at] && !own.some((o) => o.some((w) => w !== partial && w.startsWith(partial)))) return name;
+  }
+  if (!Object.hasOwn(READ_FIRST_WORDS, prog)) return "";
+  const read = READ_FIRST_WORDS[prog].split(" ");
+  const first = args.length ? args[0] : partial;
+  if (!first || first.startsWith("-") !== read[0].startsWith("-")) return "";
+  return (args.length ? read.includes(first) : read.some((w) => w.startsWith(first))) ? "" : `${prog} ${first}`;
+}
+
+// noEffectRuleNote explains an allow rule that can only match commands which ask
+// in any case.
+export function noEffectRuleNote(rule) {
+  if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule)) return null;
+  const what = alwaysAsks(String((rule && rule.pattern) || ""));
+  return what ? `Has no effect: ${visibleText(what)} always asks, and no rule can allow it.` : null;
+}
+
 // writerRuleNote explains an allow rule with a wildcard that matches commands
 // which can write files: for those the gate wants a rule without wildcards.
 export function writerRuleNote(rule) {
-  if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule)) return null;
+  if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule) || noEffectRuleNote(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
   // The gate goes by the name of the program, without its folder.
@@ -800,6 +916,8 @@ export function renderBashApprovalRuleNoteHTML(rule, opts = {}) {
     const label = old.replacement.length ? "Replace with the new rules" : "Remove this rule";
     parts.push(`<div class="pod-ba-retired"><span>${esc(old.note)}</span> <button type="button" class="btn small ghost" data-action="pod-ba-retire-rule">${label}</button></div>`);
   }
+  const noEffect = noEffectRuleNote(rule);
+  if (noEffect) parts.push(`<div class="pod-ba-writer-rule">${esc(noEffect)}</div>`);
   const writer = writerRuleNote(rule);
   if (writer) parts.push(`<div class="pod-ba-writer-rule">${esc(writer)}</div>`);
   return parts.join("");
