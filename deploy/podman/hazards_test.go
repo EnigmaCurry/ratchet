@@ -1,6 +1,8 @@
 package podman_test
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -130,6 +132,72 @@ func TestInspectWithoutValueIsUnreadable(t *testing.T) {
 					t.Errorf("err %v, removed %v\n%s", err, removed, out)
 				}
 			})
+		}
+	}
+}
+
+// TestCleanKeepsOtherDevStack (#178): the dev stacks of all checkouts share
+// their container names; one whose control plane mounts another data
+// directory is not this checkout's, so clean.sh keeps its containers, the
+// network and the model cache, and still removes this instance's own.
+func TestCleanKeepsOtherDevStack(t *testing.T) {
+	theirs := instance(t, "inst-b", nil)
+	fixed := []string{"container ratchet", "container ratchet-phonon", "network ratchet-net", "volume ratchet-phonon-cache"}
+	for name, tc := range map[string]struct {
+		mount string // "" for this checkout's own data dir, through a symlink
+		raw   string
+		fails bool
+	}{
+		"other":       {mount: theirs},
+		"other, gone": {mount: "/var/empty/gone-checkout/.ratchet-data-podman"},
+		"unreadable":  {mount: theirs, raw: "STUB_MOUNT_FAIL=1", fails: true},
+		"own":         {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := instance(t, "inst-a", nil)
+			link := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(data, link); err != nil {
+				t.Fatal(err)
+			}
+			mount := tc.mount
+			if mount == "" {
+				mount = link
+			}
+			o := cleanRun{
+				resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-phonon", ""}, {"network", "ratchet-net", ""}, {"volume", "ratchet-phonon-cache", ""}, {"container", "ratchet-pod-a-1", "inst-a"}},
+				mounts:    map[string]string{"ratchet": mount},
+				tools:     baseTools, dataDir: data, args: []string{"--yes"},
+			}
+			if tc.raw != "" {
+				o.env = []string{tc.raw}
+			}
+			removed, _, out, err := runCleanWith(t, o)
+			want := []string{"container ratchet-pod-a-1"}
+			if tc.mount == "" {
+				want = append(want, fixed...)
+			} else if !tc.fails && !strings.Contains(out, "keeping container ratchet: another dev stack's, with its data in "+mount) {
+				t.Errorf("no note:\n%s", out)
+			}
+			expectSet(t, "removed", removed, want...)
+			if (err != nil) != tc.fails {
+				t.Errorf("err %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// TestDevNamesReplacedStack (#178): dev.sh replaces another checkout's dev
+// stack, as it always has, but says whose.
+func TestDevNamesReplacedStack(t *testing.T) {
+	for _, other := range []bool{true, false} {
+		data := t.TempDir()
+		o := cleanRun{script: "dev.sh", resources: []res{{"container", "ratchet", ""}}, tools: append([]string{"id"}, baseTools...), dataDir: data}
+		if other {
+			o.mounts = map[string]string{"ratchet": "/elsewhere/data"}
+		}
+		_, _, out, _ := runCleanWith(t, o) // stops later, at the stub's missing image
+		if strings.Contains(out, "replacing another dev stack, with its data in /elsewhere/data") != other {
+			t.Errorf("other=%v:\n%s", other, out)
 		}
 	}
 }

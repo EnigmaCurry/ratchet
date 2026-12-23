@@ -69,6 +69,12 @@ for name in ratchet ratchet-phonon ratchet-socket-proxy; do
   fi
 done
 
+# Every checkout's dev stack uses these names, so starting one replaces the one
+# running (its data stays in its own directory). Say so when it is another's.
+if replaced="$(pr_data_mount ratchet)" && [[ -n "$replaced" ]] && ! pr_same_dir "$replaced" "$DATA_DIR"; then
+  echo "dev.sh: replacing another dev stack, with its data in $replaced (that data is kept)" >&2
+fi
+
 selinux_enabled() {
     if command -v getenforce >/dev/null 2>&1; then
         local mode

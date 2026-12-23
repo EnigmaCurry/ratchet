@@ -7,7 +7,8 @@
 # images are listed under docker.io/library/, where its Docker API puts the
 # short names Ratchet builds ($STUB_PREFIX overrides that); every
 # removal is appended to $STUB_STATE/removed as "<kind> <name>"; labels/<name>
-# holds a resource's other labels as KEY=VALUE lines. As docker (same stub),
+# holds a resource's other labels as KEY=VALUE lines, mounts/<name> the host
+# directory a container has at /data. As docker (same stub),
 # `compose ... run ... --entrypoint cat|sh ratchet ...` and
 # `run ... -v VOLUME:/data:ro --entrypoint sh IMAGE -c SCRIPT` read or run
 # against $STUB_DATA in place of the stack's /data volume (`run` fails when
@@ -15,7 +16,8 @@
 # other compose commands are logged to
 # $STUB_STATE/compose.
 # $STUB_INSPECT_FAIL is a "KIND NAME" whose labels cannot be read;
-# $STUB_INSPECT_RAW is "KIND NAME=TEXT", TEXT being all its inspect prints.
+# $STUB_INSPECT_RAW is "KIND NAME=TEXT", TEXT being all its label
+# inspect prints; $STUB_MOUNT_FAIL fails reading a container's mounts.
 # $STUB_USERS_FAIL fails ps --filter volume=.
 # $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
@@ -80,13 +82,15 @@ inspect() { # kind args...: exit 1 if absent; print the label the --format asks 
     done
     [[ -n "$fmt" ]] || return 0
     [[ "${STUB_INSPECT_FAIL:-}" != "$kind $n" ]] || return 1
-    if [[ "${STUB_INSPECT_RAW:-}" == "$kind $n="* ]]; then printf '%s' "${STUB_INSPECT_RAW#*=}"; return 0; fi
+    if [[ "${STUB_INSPECT_RAW:-}" == "$kind $n="* && "$fmt" != *.Mounts* ]]; then printf '%s' "${STUB_INSPECT_RAW#*=}"; return 0; fi
     key="$(sed -n 's/.*index [^"]*"\([^"]*\)".*/\1/p' <<<"$fmt")"
     if [[ "$key" == ratchet.instance ]]; then
         v="$(cat "$S/$kind/$n")"
     elif [[ -e "$S/labels/$n" ]]; then
         v="$(sed -n "s/^${key}=//p" "$S/labels/$n")"
     fi
+    if [[ "$fmt" == *.Mounts* && -n "${STUB_MOUNT_FAIL:-}" ]]; then return 1; fi
+    if [[ "$fmt" == *.Mounts* && -e "$S/mounts/$n" ]]; then v="$(cat "$S/mounts/$n")"; fi
     printf '%s%s%s\n' "${fmt%%"{{"*}" "$v" "${fmt##*"}}"}"
     return 0
 }

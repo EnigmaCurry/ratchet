@@ -123,12 +123,10 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
     # directory, or one that cannot be told: stopping and removing them would
     # take down that instance.
     podman_refuse_other_stack() {
-        local unit_dir want have n by found="false" unit="$QUADLET_DIR/ratchet.container"
-        want="$(pr_real "$DATA_DIR")"
+        local unit_dir n by found="false" unit="$QUADLET_DIR/ratchet.container"
         while IFS= read -r unit_dir; do
             found="true"
-            have="$(pr_real "$unit_dir")"
-            if [[ "${have:-${unit_dir%/}}" != "${want:-${DATA_DIR%/}}" ]]; then
+            if ! pr_same_dir "$unit_dir" "$DATA_DIR"; then
                 echo "Error: the installed Quadlet stack keeps its data in ${unit_dir}, not ${DATA_DIR}: it is another instance's; refusing to ${ACTION}." >&2
                 echo "       Set RATCHET_PODMAN_DATA_DIR=${unit_dir} to ${ACTION} that instance." >&2
                 exit 1

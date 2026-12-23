@@ -88,6 +88,15 @@ pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
 # pr_real DIR — DIR's physical path, or "" when it is not a directory.
 pr_real() { if [[ -d "$1" ]]; then (cd "$1" && pwd -P); fi; }
 
+# pr_same_dir A B — true when A and B are one directory, however spelled; the
+# plain paths are compared when one does not exist.
+pr_same_dir() {
+    local a b
+    a="$(pr_real "$1")"
+    b="$(pr_real "$2")"
+    [[ "${a:-${1%/}}" == "${b:-${2%/}}" ]]
+}
+
 # pr_unsafe_wipe DIR — print why DIR must not be wiped (/, $HOME or one of its
 # parents, or a non-empty dir with neither an instance-id nor a ratchet.db),
 # or nothing when it looks like a Ratchet data dir (or does not exist).
@@ -202,6 +211,12 @@ pr_label_of() {
     v="$(pr_inspect "$1" "$2" "{{index $field \"$key\"}}")" || return 1
     [[ "$v" == "<no value>" ]] && v=""
     printf '%s' "$v"
+}
+
+# pr_data_mount NAME — the host directory a container has mounted at /data ("" if
+# none); fails when it cannot be read.
+pr_data_mount() {
+    pr_inspect container "$1" '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
 }
 
 # pr_unit_of NAME — the Quadlet unit managing a container, or "" when it has

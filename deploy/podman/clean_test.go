@@ -33,6 +33,7 @@ type cleanRun struct {
 	dir       string            // working directory (default this dir)
 	stdin     string            // fed to the script
 	labels    map[string]string // container -> extra labels, KEY=VALUE lines
+	mounts    map[string]string // container -> host directory at its /data (default: ratchet -> dataDir)
 	stubData  string            // STUB_DATA: the compose stack's /data volume
 	noDataEnv bool              // do not set RATCHET_DATA_DIR
 }
@@ -66,6 +67,18 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	}
 	for c, l := range o.labels {
 		if err := os.WriteFile(filepath.Join(state, "labels", c), []byte(l), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(state, "mounts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mounts := map[string]string{"ratchet": dataDir}
+	for c, dir := range o.mounts {
+		mounts[c] = dir
+	}
+	for c, dir := range mounts {
+		if err := os.WriteFile(filepath.Join(state, "mounts", c), []byte(dir), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
