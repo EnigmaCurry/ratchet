@@ -175,6 +175,12 @@ pr_select "$INSTANCE_ID" "$DB_PATH"
 if [[ "$KEEP_DATA" == "false" ]]; then
     pr_select_images "$INSTANCE_ID"
     if ! pr_lists_ok clean false; then exit 1; fi
+else
+    # --keep-data keeps the volumes anyway: one whose labels cannot be read is
+    # not a leftover.
+    left=("${PR_LEFT[@]}")
+    PR_LEFT=()
+    for l in "${left[@]}"; do [[ "$l" == "unsure volume "* ]] || PR_LEFT+=("$l"); done
 fi
 
 # The fixed-name stack pieces, which the prod Quadlet stack uses too: never a

@@ -74,3 +74,32 @@ func TestUnreadableQuadletLabelRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestUnreadableButSettled (#178): a resource already found by this
+// instance's label is removed without also being reported as left when its
+// inspect fails, and --keep-data does not fail over an unreadable volume, which
+// it keeps anyway (it still does over a container).
+func TestUnreadableButSettled(t *testing.T) {
+	k := key("owned", "p1")
+	run := func(label, arg, kind, name string) ([]string, string, error) {
+		removed, _, out, err := runCleanWith(t, cleanRun{
+			resources: []res{{"container", "ratchet-pod-" + k, label}, {"network", "ratchet-net-" + k, label}, {"volume", "ratchet-ws-" + k, label}},
+			env:       []string{"STUB_INSPECT_FAIL=" + kind + " " + name + k},
+			tools:     append([]string{"sqlite3"}, baseTools...), dataDir: instance(t, "inst-a", [][3]string{{"p1", "u", "owned"}}), args: []string{arg},
+		})
+		return removed, out, err
+	}
+	for kind, name := range map[string]string{"container": "ratchet-pod-", "network": "ratchet-net-", "volume": "ratchet-ws-"} {
+		removed, out, err := run("inst-a", "--yes", kind, name)
+		if err != nil || strings.Contains(out, "could not tell whose") {
+			t.Errorf("%s: %v\n%s", kind, err, out)
+		}
+		expectSet(t, "removed", removed, "container ratchet-pod-"+k, "network ratchet-net-"+k, "volume ratchet-ws-"+k)
+	}
+	if _, out, err := run("", "--keep-data", "volume", "ratchet-ws-"); err != nil {
+		t.Errorf("--keep-data, unreadable volume: %v\n%s", err, out)
+	}
+	if removed, out, err := run("", "--keep-data", "container", "ratchet-pod-"); err == nil || !strings.Contains(out, "left container ratchet-pod-"+k) {
+		t.Errorf("--keep-data, unreadable container: %v, removed %v\n%s", err, removed, out)
+	}
+}

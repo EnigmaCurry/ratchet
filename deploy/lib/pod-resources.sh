@@ -220,6 +220,14 @@ pr_protected() {
     echo "  keeping unlabelled $1: ${PR_PROTECTED[$1]}'s database derives the same name"
 }
 
+# pr_listed NAME LIST... — true when NAME is in LIST.
+pr_listed() {
+    local want="$1" n
+    shift
+    for n in "$@"; do [[ "$n" != "$want" ]] || return 0; done
+    return 1
+}
+
 # pr_select ID DB — add the instance's resources to PR_CTRS, PR_NETS, PR_VOLS
 # and PR_LEGACY_VOLS: those labelled ratchet.instance=ID (skipped when ID is
 # empty), and unlabelled ones named after a Pod in DB.
@@ -266,11 +274,12 @@ pr_select() {
     if [[ "$odd" != "0" ]]; then
         echo "  skipping $odd Pod(s) in $db whose id, owner or slug has characters outside A-Z a-z 0-9 . _ -"
     fi
-    # Take a resource labelled ours, or unlabelled and not a protected name;
+    # Take a resource not yet found by its label that is labelled ours, or unlabelled and not a protected name;
     # never one labelled for another instance.
     while read -r owned key; do
         [[ -n "$key" ]] || continue
         for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
+            pr_listed "$name" "${PR_CTRS[@]}" && continue
             pr_exists container "$name" || continue
             if ! label="$(pr_label_of container "$name")"; then
                 pr_unreadable container "$name"
@@ -279,7 +288,7 @@ pr_select() {
             fi
         done
         name="ratchet-net-$key"
-        if pr_exists network "$name"; then
+        if ! pr_listed "$name" "${PR_NETS[@]}" && pr_exists network "$name"; then
             if ! label="$(pr_label_of network "$name")"; then
                 pr_unreadable network "$name"
             elif [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
@@ -287,7 +296,7 @@ pr_select() {
             fi
         fi
         name="ratchet-ws-$key"
-        if pr_exists volume "$name"; then
+        if ! pr_listed "$name" "${PR_VOLS[@]}" && pr_exists volume "$name"; then
             if ! label="$(pr_label_of volume "$name")"; then
                 pr_unreadable volume "$name"
             elif [[ -n "$id" && "$label" == "$id" ]]; then
