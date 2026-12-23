@@ -175,6 +175,8 @@ func TestLoopsCarryTheFolderOver(t *testing.T) {
 		{"for i in 1 2; do echo x > bin/git; cd ~/go; done", ""},
 		{"for i in 1 2; do cd bin; cd go; echo x > git; cd ~; done", ""},
 		{"for i in 1 2; do for j in 1 2; do cd bin; echo x > git; done; cd ~/go; done", ""},
+		{"for i in 1 2 3 4 5 6 7; do echo x > git; cd shims || cd mise || cd share || cd .local || cd home || cd workspace; done", "/"},
+		{"for d in a b; do cd src; echo x > b; cd ..; done", ""}, // not everyday enough for code that sees that this is harmless
 		{"for i in 1 2; do echo x > config; cd ~/.s?h; done; git status", ""},
 	} {
 		if d := judgeIn(t, c.cmd, c.cwd, nil, nil); d.Action != ActionAsk {

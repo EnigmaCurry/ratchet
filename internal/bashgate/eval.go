@@ -1720,8 +1720,10 @@ func (p *astExtractor) leaveLoop() {
 	if p.loopDepth > 0 {
 		return
 	}
-	// A pass starts where the last one ended: `cd bin; ...; cd ~/go`.
-	for range min(len(p.loopCds), 4) {
+	// A pass starts where the last one ended: `cd bin; ...; cd ~/go`. Every round
+	// but the last adds a folder, up to maxWorkDirs.
+	for before := 0; before != len(p.dirs.known); {
+		before = len(p.dirs.known)
 		for _, words := range p.loopCds {
 			p.noteCd(words)
 		}

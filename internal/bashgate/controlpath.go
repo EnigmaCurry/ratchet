@@ -240,6 +240,7 @@ func isToolControlPath(p string) bool {
 type workDirs struct {
 	known   []string // absolute
 	unknown bool     // may also be somewhere that cannot be told
+	tooMany bool     // more than maxWorkDirs, so any of them may be missing
 }
 
 const maxWorkDirs = 64
@@ -251,7 +252,7 @@ func (d *workDirs) add(p string) {
 		}
 	}
 	if len(d.known) >= maxWorkDirs {
-		d.unknown = true
+		d.unknown, d.tooMany = true, true
 		return
 	}
 	d.known = append(d.known, p)
@@ -394,6 +395,10 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 			if isGitRepoFile(full) {
 				wait(nextToGit, "writes to %s, which git can take for its settings, next to %%s")
 			}
+		}
+		if relative && p.dirs.tooMany {
+			p.failOpaque(fmt.Sprintf("writes to %s after changing the folder in too many ways to follow; write the whole path", word))
+			return
 		}
 		if relative && p.dirs.unknown {
 			if p.paths().namesHomePathDir(target) {
