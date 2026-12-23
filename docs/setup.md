@@ -57,7 +57,7 @@ systemd-run --collect --pipe --wait --uid=ratchet \
   -p EnvironmentFile=/etc/ratchet/ratchet.env /usr/local/bin/ratchet doctor
 
 # 5. Install and start the systemd unit
-ratchet service systemd --env-file /etc/ratchet/ratchet.env > /etc/systemd/system/ratchet.service
+ratchet service systemd --env-file /etc/ratchet/ratchet.env --output /etc/systemd/system/ratchet.service
 systemctl daemon-reload
 systemctl enable --now ratchet
 ```
@@ -68,12 +68,23 @@ root and the service could not write to it. (If that happened, run the `chown`
 from step 2.) `systemd-run` reads the env file as root, which `sudo -u ratchet`
 could not: `ratchet init` makes it readable only by the user who ran it.
 
-For a rootless `systemd --user` service, skip step 1 and run the rest as yourself:
-leave out `--env-file` in step 2 (the file then goes to
-`~/.local/share/ratchet/ratchet.env`), run `ratchet --env-file
-~/.local/share/ratchet/ratchet.env doctor` for step 4, and for step 5 add `--user`
-to `ratchet service systemd` and to `systemctl`, and write the unit to
-`~/.config/systemd/user/ratchet.service`.
+For a rootless `systemd --user` service, run these as yourself instead:
+
+```bash
+# Without --env-file, init writes ~/.local/share/ratchet/ratchet.env
+ratchet init --domain ratchet.example.com --tls-mode acme-alpn
+ratchet sandbox build
+ratchet --env-file ~/.local/share/ratchet/ratchet.env doctor
+
+mkdir -p ~/.config/systemd/user
+ratchet service systemd --user --env-file ~/.local/share/ratchet/ratchet.env \
+  --output ~/.config/systemd/user/ratchet.service
+systemctl --user daemon-reload
+systemctl --user enable --now ratchet
+```
+
+The comments at the top of that unit say how to keep it running after you log out
+and how to bind `:443` without root.
 
 Supported `RATCHET_TLS_MODE` values:
 
@@ -423,6 +434,15 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   image, listen port — is fixed in the units and overrides the env file. Podman
   takes values in this file literally, so do not quote them. Edit the env
   file, then `systemctl --user restart ratchet.service`.
+- **Upgrade notes**: older installers put quotes around values with commas,
+  spaces or other special characters in `ratchet.env`, and Podman passed the
+  quotes on to Ratchet. The next `just install` rewrites the file without them.
+  Three things can change: comma-separated lists, such as
+  `RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS`, start working; the transcription sidecar
+  no longer demands the API key `""` when you set none; and with
+  `RATCHET_AUTH_MODE=dev`, a `RATCHET_DEV_USER` with such characters becomes a
+  different user name (the old one included the quotes), so it no longer sees that
+  account's Pods.
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
   DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
   volume and STT weights in `ratchet-hf-cache`. `--data-dir` moves the state
