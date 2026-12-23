@@ -103,17 +103,7 @@ fi
 QUADLET_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd/ratchet.container"
 PROD_ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet/ratchet.env"
 prod_data_dirs() {
-    local line src
-    if [[ -r "$QUADLET_UNIT" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            case "$line" in
-                Volume=*:/data|Volume=*:/data:*)
-                    src="${line#Volume=}"
-                    src="${src%%:/data*}"
-                    printf '%s\n' "${src//%h/$HOME}" ;;
-            esac
-        done < "$QUADLET_UNIT"
-    fi
+    pr_quadlet_data_dirs "$QUADLET_UNIT"
     if [[ -n "${RATCHET_PODMAN_DATA_DIR:-}" ]]; then
         printf '%s\n' "$RATCHET_PODMAN_DATA_DIR"
     fi

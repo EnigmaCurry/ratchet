@@ -62,6 +62,21 @@ pr_read_id() {
     printf '%s' "$id"
 }
 
+# pr_quadlet_data_dirs UNIT — print the host directory a ratchet.container
+# Quadlet unit mounts at /data, %h expanded (nothing without such a line).
+pr_quadlet_data_dirs() {
+    local line src
+    [[ -r "$1" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            Volume=*:/data|Volume=*:/data:*)
+                src="${line#Volume=}"
+                src="${src%%:/data*}"
+                printf '%s\n' "${src//%h/$HOME}" ;;
+        esac
+    done < "$1"
+}
+
 # pr_nested A B — true when physical paths A and B are equal or one contains
 # the other (compared on a path-component boundary).
 pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }

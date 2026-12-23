@@ -480,7 +480,10 @@ pods (`--force` goes ahead without removing any pod resources). On rootless
 Podman, the dev stack's resources are protected too: both commands refuse
 when the dev stack shares the instance id or data directory, and destroy
 removes the `ratchet`/`ratchet-phonon`/`ratchet-transcribe`/`ratchet-socket-proxy`
-containers only when Quadlet manages them.
+containers only when Quadlet manages them (else it also keeps the
+`ratchet-net` and `ratchet-control` networks and the Phonon model cache, which
+the other stack shares). Both also refuse when the installed Quadlet units use
+another data directory than the one being destroyed or reset.
 
 `just destroy` also removes the extra-packages images (`ratchet-pod-img-*`)
 labelled with this instance's id. It never removes another instance's, nor

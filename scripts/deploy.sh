@@ -117,6 +117,21 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         pr_select "$id" "$DATA_DIR/ratchet.db"
         pr_note_env_id
     }
+    # podman_refuse_other_stack — refuse when the installed Quadlet units (whose
+    # names are fixed, so there is one stack per user) run another data
+    # directory: stopping and removing them would take down that instance.
+    podman_refuse_other_stack() {
+        local unit_dir want have
+        want="$(pr_real "$DATA_DIR")"
+        while IFS= read -r unit_dir; do
+            have="$(pr_real "$unit_dir")"
+            if [[ "${have:-${unit_dir%/}}" != "${want:-${DATA_DIR%/}}" ]]; then
+                echo "Error: the installed Quadlet stack keeps its data in ${unit_dir}, not ${DATA_DIR}: it is another instance's; refusing to ${ACTION}." >&2
+                echo "       Set RATCHET_PODMAN_DATA_DIR=${unit_dir} to ${ACTION} that instance." >&2
+                exit 1
+            fi
+        done < <(pr_quadlet_data_dirs "$QUADLET_DIR/ratchet.container")
+    }
     podman_list_pods() {
         local n
         for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
@@ -205,6 +220,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             echo "all users/passkeys, bots, pods and their workspaces. Keeps the data dir's tls/"
             echo "(certificate + acme-dns registration)."
             podman_refuse_unsafe_wipe
+            podman_refuse_other_stack
             # This stack's Pod containers, networks and workspace volumes only.
             podman_select_pods
             pr_settle_legacy_vols
@@ -224,27 +240,34 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         destroy)
             check_protection
             podman_refuse_unsafe_wipe
+            podman_refuse_other_stack
             # This stack's Pod containers, networks and workspace volumes, plus
             # the Quadlet stack's own fixed names (exact, never a prefix).
             podman_select_pods
             pr_select_images "$PR_ID"
             # The fixed names only when Quadlet manages them: a dev.sh stack
             # uses the same names and is not this stack's.
+            other_stack="false"
             for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
                 pr_exists container "$n" || continue
                 if [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]]; then
                     PR_CTRS+=("$n")
                 else
                     echo "  keeping container $n: not managed by Quadlet (a dev.sh stack's?)"
+                    other_stack="true"
                 fi
             done
-            for n in ratchet-net ratchet-control; do
-                pr_exists network "$n" && PR_NETS+=("$n")
-            done
             pr_settle_legacy_vols
-            for n in ratchet-phonon-cache ratchet-hf-cache; do
-                pr_exists volume "$n" && PR_VOLS+=("$n")
-            done
+            # That stack shares these networks and the Phonon model cache too.
+            if [[ "$other_stack" == "true" ]]; then
+                echo "  keeping networks ratchet-net and ratchet-control and volume ratchet-phonon-cache: that stack uses them too"
+            else
+                for n in ratchet-net ratchet-control; do
+                    if pr_exists network "$n"; then PR_NETS+=("$n"); fi
+                done
+                if pr_exists volume ratchet-phonon-cache; then PR_VOLS+=(ratchet-phonon-cache); fi
+            fi
+            if pr_exists volume ratchet-hf-cache; then PR_VOLS+=(ratchet-hf-cache); fi
             if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Resources to delete:"
                 podman_list_pods

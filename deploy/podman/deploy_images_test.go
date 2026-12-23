@@ -1,6 +1,7 @@
 package podman_test
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -151,4 +152,64 @@ func TestDeployDestroyImageFailures(t *testing.T) {
 			expectSet(t, "removed", removed, mineRemoved[:3]...)
 		})
 	}
+}
+
+// TestDeployPodmanRefusesOtherQuadletStack (#175): the Quadlet unit names are
+// fixed, so an env file for a trial instance must not stop and remove the
+// units of the stack that is really installed, with another data dir.
+func TestDeployPodmanRefusesOtherQuadletStack(t *testing.T) {
+	for _, action := range []string{"destroy", "reset"} {
+		for _, same := range []bool{false, true} {
+			name := action + " other"
+			if same {
+				name = action + " same"
+			}
+			t.Run(name, func(t *testing.T) {
+				home := t.TempDir()
+				trial := instance(t, "trial-id", nil)
+				unitDir := "%h/real"
+				if same {
+					unitDir = trial
+				}
+				units := filepath.Join(home, ".config/containers/systemd")
+				if err := os.MkdirAll(units, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(units, "ratchet.container"), []byte("[Container]\nVolume="+unitDir+":/data:Z\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				removed, _, out, err := deployRun(t, cleanRun{
+					home:      home,
+					resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-pod-t-1", "trial-id"}},
+					labels:    map[string]string{"ratchet": "PODMAN_SYSTEMD_UNIT=ratchet.service\n"},
+				}, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+trial+"\n", action)
+				if same {
+					if err != nil || !set(removed)["container ratchet-pod-t-1"] {
+						t.Errorf("own stack: %v, removed %v\n%s", err, removed, out)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(out, "it is another instance's; refusing to "+action) || len(removed) != 0 {
+					t.Errorf("not refused: %v, removed %v\n%s", err, removed, out)
+				}
+				if _, err := os.Stat(filepath.Join(trial, "instance-id")); err != nil {
+					t.Errorf("data dir touched: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestDeployPodmanDestroyKeepsSharedPieces (#175): the networks and model
+// cache a dev.sh stack shares with the Quadlet one stay while it exists.
+func TestDeployPodmanDestroyKeepsSharedPieces(t *testing.T) {
+	o, envFile := destroyRun(t, "podman", "inst-a", cleanRun{resources: []res{
+		{"container", "ratchet", ""}, {"network", "ratchet-net", ""}, {"network", "ratchet-control", ""},
+		{"volume", "ratchet-phonon-cache", ""}, {"volume", "ratchet-hf-cache", ""},
+	}})
+	removed, _, out, err := deployRun(t, o, envFile, "destroy")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	expectSet(t, "removed", removed, "volume ratchet-hf-cache")
 }
