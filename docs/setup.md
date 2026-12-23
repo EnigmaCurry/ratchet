@@ -461,8 +461,9 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
     a string is always the system's `bash`. `bash` typed inside a command still
     finds the bot's own, if it has one.
   - A custom image whose only `bash` is outside `/usr/local/sbin`,
-    `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin` fails with
-    "bash not found". Add a link in the image, for example
+    `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin` no
+    longer works: a bot's commands and monitors fail with "bash not found in the
+    image's system folders", and services with "failed to run command 'bash'". Add a link in the image, for example
     `RUN ln -s /opt/tools/bin/bash /usr/local/bin/bash`, rebuild it, and reset
     the Pod's container.
   - Every Pod container has a 1 MiB tmpfs at `/run/ratchet-boot`, which only root
