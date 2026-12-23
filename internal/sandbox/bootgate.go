@@ -513,6 +513,9 @@ func svcHeldMsg(state string) string {
 // noteHeld is NoteBootDecision for the services.
 func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state string) {
 	p := sv.get(pod)
+	if state != model.BootHeldDenied {
+		p.modeGen.Add(1) // ends the approvals of cards
+	}
 	if err := p.mu.LockCtx(ctx); err != nil {
 		return
 	}
@@ -615,7 +618,7 @@ func (sv *serviceSupervisor) mayRestartLocked(ctx context.Context, p *podService
 		return true
 	}
 	if err == nil {
-		if s.approved != nil && s.approved.Equal(s.spec) {
+		if a := s.approved; a != nil && a.gen == p.modeGen.Load() && a.def.Equal(s.spec) {
 			return true
 		}
 		var data []byte
@@ -637,11 +640,12 @@ func (sv *serviceSupervisor) mayRestartLocked(ctx context.Context, p *podService
 	return false
 }
 
-// noteApprovedLocked records the definitions of a call the owner approved.
-func (sv *serviceSupervisor) noteApprovedLocked(p *podServices, defs ...podsvc.Service) {
+// noteApprovedLocked records the definitions of a call the owner approved when
+// modeGen was gen.
+func (sv *serviceSupervisor) noteApprovedLocked(p *podServices, gen int64, defs ...podsvc.Service) {
 	for _, d := range defs {
 		if s := p.svcs[d.Name]; s != nil {
-			s.approved = &d
+			s.approved = &approvedDef{d, gen}
 		}
 	}
 }

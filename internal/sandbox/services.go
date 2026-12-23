@@ -113,8 +113,9 @@ type svcState struct {
 	msg       string
 	// approved is the definition the owner approved for this service on the
 	// card of a pod_services call, which pins no file. In mode "all" a restart
-	// needs spec to equal this or the pinned file's (mayRestartLocked).
-	approved *podsvc.Service
+	// needs spec to equal this, given in the same time of that mode, or the
+	// pinned file's (mayRestartLocked).
+	approved *approvedDef
 	// held: the last Pod start did not start it, because the file was not
 	// approved; msg says so.
 	held bool
@@ -128,6 +129,21 @@ func (s *svcState) live() bool {
 // definition is left there, and a start launches one at once.
 func (s *svcState) hasProcess() bool {
 	return s.state == podsvc.StateRunning || s.state == podsvc.StateStarting
+}
+
+// dropHeld ends held with the container whose start it was about. The message
+// goes too: noteHeld keeps only those of held services up to date.
+func (s *svcState) dropHeld() {
+	if s.held {
+		s.held, s.msg = false, "pod container stopped"
+	}
+}
+
+// approvedDef is a definition that a card approved, and the podServices.modeGen
+// at the call: it counts only until the mode changes.
+type approvedDef struct {
+	def podsvc.Service
+	gen int64
 }
 
 // podLock is a mutex a request can wait for under its context.
@@ -161,9 +177,12 @@ func (l podLock) TryLock() bool {
 func (l podLock) Unlock() { <-l }
 
 type podServices struct {
-	mu  podLock
-	pod model.Pod
-	cid string // container the run states belong to ("" = none)
+	mu podLock
+	// modeGen counts the changes from and to mode "all". Not under mu, which can
+	// be busy for long: an approval must end with the mode whatever happens.
+	modeGen atomic.Int64
+	pod     model.Pod
+	cid     string // container the run states belong to ("" = none)
 
 	reconciled bool
 
@@ -894,6 +913,7 @@ func (sv *serviceSupervisor) ReloadWithConfig(ctx context.Context, pod model.Pod
 	if sv.locked(pod) {
 		return podsvc.Status{}, model.ErrPodLocked
 	}
+	gen := sv.get(pod).modeGen.Load() // when it was approved, not when it is done
 	cid, err := sv.ensure(ctx, pod)
 	if err != nil {
 		return podsvc.Status{}, err
@@ -905,7 +925,7 @@ func (sv *serviceSupervisor) ReloadWithConfig(ctx context.Context, pod model.Pod
 	p.pod = pod
 	sv.syncWithVerifiedConfigLocked(ctx, p, cid, cfg)
 	rerr := sv.applyConfigLocked(ctx, p, cfg, true)
-	sv.noteApprovedLocked(p, cfg.Services...)
+	sv.noteApprovedLocked(p, gen, cfg.Services...)
 	st := sv.statusLocked(p)
 	ev := sv.eventLocked(p)
 	p.mu.Unlock()
@@ -1185,6 +1205,7 @@ func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod
 	if sv.locked(pod) {
 		return podsvc.Status{}, model.ErrPodLocked
 	}
+	gen := sv.get(pod).modeGen.Load()
 	cid, err := sv.ensure(ctx, pod)
 	if err != nil {
 		return podsvc.Status{}, err
@@ -1211,12 +1232,12 @@ func (sv *serviceSupervisor) ActionWithConfig(ctx context.Context, pod model.Pod
 		}
 		switch action {
 		case "start":
-			s.approved = &ns
+			s.approved = &approvedDef{ns, gen}
 			aerr = sv.startAsLocked(ctx, p, ns)
 		case "restart":
 			if aerr = sv.stopLocked(ctx, p, name); aerr == nil {
 				aerr = sv.startAsLocked(ctx, p, ns)
-				p.svcs[name].approved = &ns
+				p.svcs[name].approved = &approvedDef{ns, gen}
 			}
 		}
 	}
