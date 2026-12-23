@@ -122,6 +122,81 @@ func TestDeployDestroyUnknownID(t *testing.T) {
 	}
 }
 
+// TestDeployResetRemovesImages (#175): reset wipes the instance id, so it
+// removes this instance's labelled images first (a later destroy would take
+// them for another instance's), names one the engine refuses, and with no id
+// removes nothing.
+func TestDeployResetRemovesImages(t *testing.T) {
+	for _, runtime := range []string{"compose", "podman"} {
+		t.Run(runtime, func(t *testing.T) {
+			o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
+				resources: twoInstances("inst-a", "inst-b"),
+				uses:      map[string][]string{"ratchet-pod-a-1": {"ratchet-pod-img-a-1:latest"}},
+			})
+			removed, _, out, err := deployRun(t, o, envFile, "reset")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			expectSet(t, "removed", removed, mineRemoved...)
+			if !strings.Contains(out, "image rm "+imageRef(runtime, "ratchet-pod-img-old:latest")+"\n") ||
+				!strings.Contains(out, "  image     "+imageRef(runtime, "ratchet-pod-img-a-1:latest")+"\n") {
+				t.Errorf("unlabelled hint or listing missing:\n%s", out)
+			}
+
+			o, envFile = destroyRun(t, runtime, "inst-a", cleanRun{
+				resources: twoInstances("inst-a", "inst-b"),
+				uses:      map[string][]string{"ratchet-pod-b-1": {"ratchet-pod-img-a-1:latest"}},
+			})
+			removed, _, out, err = deployRun(t, o, envFile, "reset")
+			if err != nil || set(removed)["image ratchet-pod-img-a-1:latest"] || !set(removed)["image ratchet-pod-img-a-2:latest"] ||
+				!strings.Contains(out, "could not remove image "+imageRef(runtime, "ratchet-pod-img-a-1:latest")) {
+				t.Errorf("image in use: %v, removed %v\n%s", err, removed, out)
+			}
+
+			o, envFile = destroyRun(t, runtime, "", cleanRun{
+				resources: twoInstances("inst-a", "inst-b"), stubData: t.TempDir()})
+			removed, _, out, err = deployRun(t, o, envFile, "reset")
+			if err != nil || len(removed) != 0 || !strings.Contains(out, "--filter label=ratchet.instance=ID") {
+				t.Errorf("unknown id: %v, removed %v\n%s", err, removed, out)
+			}
+		})
+	}
+}
+
+// TestCleanRemovesImages (#175): the dev stack's full wipe removes its
+// labelled images before the instance id goes; --keep-data keeps both; with
+// no id nothing is removed.
+func TestCleanRemovesImages(t *testing.T) {
+	inUse := map[string][]string{"ratchet-pod-b-1": {"ratchet-pod-img-a-2:latest"}}
+	run := func(id string, uses map[string][]string, arg string) ([]string, string) {
+		t.Helper()
+		data := t.TempDir()
+		if id != "" {
+			data = instance(t, id, nil)
+		}
+		removed, _, out, err := runCleanWith(t, cleanRun{
+			resources: twoInstances("inst-a", "inst-b"), uses: uses, tools: baseTools, dataDir: data, args: []string{arg}})
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return removed, out
+	}
+	removed, out := run("inst-a", nil, "--yes")
+	expectSet(t, "full wipe removed", removed, mineRemoved...)
+	if !strings.Contains(out, "podman image rm localhost/ratchet-pod-img-old:latest\n") {
+		t.Errorf("no hint for the unlabelled image:\n%s", out)
+	}
+	removed, out = run("inst-a", inUse, "--yes")
+	expectSet(t, "image in use, removed", removed, mineRemoved[:4]...)
+	if !strings.Contains(out, "could not remove image localhost/ratchet-pod-img-a-2:latest") {
+		t.Errorf("in-use image not named:\n%s", out)
+	}
+	removed, _ = run("inst-a", nil, "--keep-data")
+	expectSet(t, "--keep-data removed", removed, mineRemoved[:2]...)
+	removed, _ = run("", nil, "--yes")
+	expectSet(t, "unknown id removed", removed)
+}
+
 // TestDeployDestroyImageFailures: an image another container still uses is
 // refused by the engine (removal is unforced) and named, and a failing image
 // listing removes none; the rest of the destroy goes on.

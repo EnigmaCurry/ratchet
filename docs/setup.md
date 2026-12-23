@@ -459,7 +459,7 @@ self-signed TLS on `:8443`) is described in
 | `just reinstall` | Build updated images and recreate containers in place (keeping live traffic up during build and keeping all volumes) |
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
-| `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
+| `just reset` | Start over with an empty instance: delete the database, passkeys, pods, their `ratchet-ws-*` workspaces and extra-packages images, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
 | `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces, networks and extra-packages images (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
 | `just bootstrap` | Print a one-time passkey enrollment URL |
 | `just llm` | Run `ratchet llm` inside the control-plane container (stdin-safe for `--api-key-stdin`) |
@@ -485,17 +485,18 @@ containers only when Quadlet manages them (else it also keeps the
 the other stack shares). Both also refuse when the installed Quadlet units use
 another data directory than the one being destroyed or reset.
 
-`just destroy` also removes the extra-packages images (`ratchet-pod-img-*`)
-labelled with this instance's id. It never removes another instance's, nor
-unlabelled ones built before the label existed: it names those, with the
+Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
+this instance's id. They never remove another instance's, nor
+unlabelled ones built before the label existed: they name those, with the
 command to remove them once no instance on the host needs them. If the
 instance id cannot be read (no data directory or `ratchet-data` volume, or no
 `instance-id` in it), nothing is removed by label, and the command says how to
 find and remove the resources by hand. `RATCHET_INSTANCE_ID` is never used to
 select, since stacks can share one `.env`: if you set it, remove what carries
-that label by hand. `just reset` leaves the images; list them beforehand with
-`podman image ls --filter label=ratchet.instance=<id>` (or `docker`), as the
-instance gets a new id afterwards.
+that label by hand.
+
+`just uninstall` on Podman and `just podman-uninstall` remove the installed
+Quadlet units whatever data directory `.env` names; the data is kept.
 
 `just help` lists every recipe.
 

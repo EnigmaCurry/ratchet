@@ -6,7 +6,8 @@
 # network, and this instance's Pod containers (ratchet-pod/-fw/-crypt/-du) and
 # per-Pod networks. By default it also wipes the instance data
 # (.ratchet-data-podman/), the Phonon model cache (ratchet-phonon-cache volume)
-# and this instance's Pod workspace volumes; pass --keep-data to keep those so
+# and this instance's Pod workspace volumes and extra-packages images
+# (ratchet-pod-img-*, by label only); pass --keep-data to keep those so
 # `just podman-dev` can resume the same instance.
 #
 # "This instance's" is decided by the label ratchet.instance=<id> that the
@@ -61,7 +62,7 @@ ratchet-phonon-cache volume are kept.
 
   --keep-data   keep the instance data (.ratchet-data-podman/), the Phonon
                 model cache (ratchet-phonon-cache) and this instance's Pod
-                workspace volumes, so `just podman-dev` resumes the same
+                workspace volumes and extra-packages images, so `just podman-dev` resumes the same
                 instance.
   --yes, -y     do not prompt before the destructive full wipe.
 
@@ -153,7 +154,7 @@ fi
 # The full wipe deletes data + workspaces + the model cache; confirm first so a
 # cancelled run changes nothing. --keep-data is non-destructive, so it never asks.
 if [[ "$KEEP_DATA" == "false" && "$ASSUME_YES" == "false" ]]; then
-    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces.\n" "$DATA_DIR" "$PHONON_VOLUME"
+    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$DATA_DIR" "$PHONON_VOLUME"
     printf 'Proceed with the full wipe? [y/N]: '
     read -r ans || ans=""
     if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
@@ -220,12 +221,16 @@ else
 fi
 
 if [[ "$KEEP_DATA" == "true" ]]; then
-    echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes"
+    echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes and images"
 else
     if [[ ${#vols[@]} -gt 0 ]]; then
         podman volume rm "${vols[@]}" >/dev/null
         echo "  removed volumes: ${vols[*]}"
     fi
+    # Before the wipe takes the instance id, which nothing could tell the
+    # images by afterwards.
+    pr_select_images "$INSTANCE_ID"
+    pr_rm_images "${PR_IMGS[@]}"
     if [[ "$PROD_INSTALLED" == "true" ]]; then
         echo "  keeping the $PHONON_VOLUME volume: the production Quadlet stack uses it"
         rm -rf "$DATA_DIR"

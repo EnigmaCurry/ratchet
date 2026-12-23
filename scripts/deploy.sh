@@ -217,14 +217,16 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         reset)
             check_protection
             echo "Reset ${RATCHET_PROJECT_NAME:-ratchet} on rootless Podman: delete the database,"
-            echo "all users/passkeys, bots, pods and their workspaces. Keeps the data dir's tls/"
+            echo "all users/passkeys, bots, pods, their workspaces and images. Keeps the data dir's tls/"
             echo "(certificate + acme-dns registration)."
             podman_refuse_unsafe_wipe
             podman_refuse_other_stack
-            # This stack's Pod containers, networks and workspace volumes only.
+            # This stack's Pod containers, networks, workspace volumes and images
+            # only; the images now, as the wipe below takes the instance id.
             podman_select_pods
+            pr_select_images "$PR_ID"
             pr_settle_legacy_vols
-            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} )) -gt 0 ]]; then
+            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Pod resources to delete:"
                 podman_list_pods
             fi
@@ -234,6 +236,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
             [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
             [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null || true
+            pr_rm_images "${PR_IMGS[@]}"
             find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + 2>/dev/null || true
             echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
             exit 0 ;;
@@ -467,7 +470,7 @@ dc() {
 # so `compose down` never removes them. select_pod_resources picks this
 # stack's own (pod-resources.sh) from its ratchet-data volume: the Pod
 # containers, networks and workspace volumes labelled with its instance id
-# (destroy adds its images, pr_select_images),
+# (the callers add its images with pr_select_images),
 # and unlabelled ones named after a Pod in its database (read with the local
 # sqlite3), never by name prefix, so other instances and test runs on the same
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
@@ -681,8 +684,9 @@ case "$ACTION" in
         # or certificate order is needed. Model caches are kept too.
         check_protection
         echo "Reset ${PROJECT} on $(active_target_label): delete the database, all users/passkeys,"
-        echo "bots, pods and their workspaces. Keeps /data/tls (certificate + acme-dns registration)."
+        echo "bots, pods, their workspaces and images. Keeps /data/tls (certificate + acme-dns registration)."
         select_pod_resources
+        pr_select_images "$PR_ID"
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"
