@@ -6,7 +6,8 @@
 # network, and this instance's Pod containers (ratchet-pod/-fw/-crypt/-du) and
 # per-Pod networks. By default it also wipes the instance data
 # (.ratchet-data-podman/), the Phonon model cache (ratchet-phonon-cache volume)
-# and this instance's Pod workspace volumes; pass --keep-data to keep those so
+# and this instance's Pod workspace volumes and extra-packages images
+# (ratchet-pod-img-*, by label only); pass --keep-data to keep those so
 # `just podman-dev` can resume the same instance.
 #
 # "This instance's" is decided by the label ratchet.instance=<id> that the
@@ -29,17 +30,27 @@
 # container that Quadlet manages (it carries the PODMAN_SYSTEMD_UNIT label) is
 # never removed, and when a prod stack is installed (its data dir or Quadlet
 # units exist) the ratchet-net network and the Phonon model cache are kept
-# too; use `just podman-uninstall` for the prod units themselves. This never
+# too; use `just podman-uninstall` for the prod units themselves. The dev
+# stacks of all checkouts share those names as well: when the ratchet container
+# mounts another data directory than $DATA_DIR at /data, it, the Phonon
+# container, the network and the model cache are that stack's and are kept.
+# The ratchet-socket-proxy container and the ratchet-control network are removed
+# only together with a ratchet container that is this checkout's. While the
+# ratchet container's labels or mounts cannot be read, the full wipe refuses: it
+# could be running on the data to be deleted. This never
 # touches ~/.local/share/ratchet-podman.
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENGINE=(podman)
 # shellcheck source=deploy/lib/pod-resources.sh
 source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 DATA_DIR="${RATCHET_DATA_DIR:-$REPO_ROOT/.ratchet-data-podman}"
+pr_resolve_data
 DB_PATH="$DATA_DIR/ratchet.db"
 NET="${RATCHET_NETWORK:-ratchet-net}"
+CONTROL_NET="${RATCHET_CONTROL_NETWORK:-ratchet-control}"
 PHONON_VOLUME="ratchet-phonon-cache"
 
 KEEP_DATA="false"
@@ -57,11 +68,15 @@ containers, the ratchet-net network, and this instance's Pod containers
 (ratchet-pod/-fw/-crypt/-du) and per-Pod networks. A ratchet / ratchet-phonon
 container managed by the production Quadlet stack is never removed, and while
 a production stack is installed the ratchet-net network and the
-ratchet-phonon-cache volume are kept.
+ratchet-phonon-cache volume are kept. So are all of these when the ratchet container is another checkout's dev
+stack (it mounts another data directory). The ratchet-socket-proxy container
+and the ratchet-control network go only with this checkout's own ratchet
+container; without one they are kept, and named. When the ratchet container
+cannot be read, the full wipe refuses: it could be running on that data.
 
   --keep-data   keep the instance data (.ratchet-data-podman/), the Phonon
                 model cache (ratchet-phonon-cache) and this instance's Pod
-                workspace volumes, so `just podman-dev` resumes the same
+                workspace volumes and extra-packages images, so `just podman-dev` resumes the same
                 instance.
   --yes, -y     do not prompt before the destructive full wipe.
 
@@ -103,17 +118,7 @@ fi
 QUADLET_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd/ratchet.container"
 PROD_ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/ratchet/ratchet.env"
 prod_data_dirs() {
-    local line src
-    if [[ -r "$QUADLET_UNIT" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            case "$line" in
-                Volume=*:/data|Volume=*:/data:*)
-                    src="${line#Volume=}"
-                    src="${src%%:/data*}"
-                    printf '%s\n' "${src//%h/$HOME}" ;;
-            esac
-        done < "$QUADLET_UNIT"
-    fi
+    pr_quadlet_data_dirs "$QUADLET_UNIT"
     if [[ -n "${RATCHET_PODMAN_DATA_DIR:-}" ]]; then
         printf '%s\n' "$RATCHET_PODMAN_DATA_DIR"
     fi
@@ -123,14 +128,13 @@ refuse_prod() {
     echo "clean.sh: $1; refusing to touch the production stack (use 'just podman-uninstall' for that)" >&2
     exit 1
 }
-data_real="$(pr_real "$DATA_DIR")"
 prod_reals=()
 while IFS= read -r pdir; do
     [[ -n "$pdir" && -d "$pdir" ]] || continue
     prod_real="$(pr_real "$pdir")"
     prod_reals+=("$prod_real")
-    if [[ -n "$data_real" ]] && pr_nested "$prod_real" "$data_real"; then
-        refuse_prod "$DATA_DIR and the production stack's data directory $pdir contain one another"
+    if [[ -n "$DATA_REAL" ]] && pr_nested "$prod_real" "$DATA_REAL"; then
+        refuse_prod "$DATA_LABEL and the production stack's data directory $pdir contain one another"
     fi
     if [[ -n "$INSTANCE_ID" && -r "$pdir/instance-id" && "$(pr_trim "$(<"$pdir/instance-id")")" == "$INSTANCE_ID" ]]; then
         refuse_prod "instance id $INSTANCE_ID is the production stack's ($pdir/instance-id)"
@@ -148,14 +152,14 @@ if [[ -n "$INSTANCE_ID" && -r "$PROD_ENV_FILE" ]]; then
     done < "$PROD_ENV_FILE"
 fi
 
-# The full wipe ends in rm -rf "$DATA_DIR": refuse a target that is not
+# The full wipe ends in deleting $DATA_DIR: refuse a target that is not
 # plainly a Ratchet data dir (/, $HOME or one of its ancestors, or a non-empty
 # dir with neither an instance-id nor a ratchet.db), so a stray
 # RATCHET_DATA_DIR in the repo .env cannot delete something else.
 if [[ "$KEEP_DATA" == "false" ]]; then
-    why="$(pr_unsafe_wipe "$DATA_DIR")"
+    why="$(pr_unsafe_wipe "$DATA_REAL")"
     if [[ -n "$why" ]]; then
-        echo "clean.sh: refusing to wipe $DATA_DIR: $why" >&2
+        echo "clean.sh: refusing to wipe $DATA_LABEL: $why" >&2
         exit 1
     fi
 fi
@@ -163,7 +167,7 @@ fi
 # The full wipe deletes data + workspaces + the model cache; confirm first so a
 # cancelled run changes nothing. --keep-data is non-destructive, so it never asks.
 if [[ "$KEEP_DATA" == "false" && "$ASSUME_YES" == "false" ]]; then
-    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces.\n" "$DATA_DIR" "$PHONON_VOLUME"
+    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$DATA_LABEL" "$PHONON_VOLUME"
     printf 'Proceed with the full wipe? [y/N]: '
     read -r ans || ans=""
     if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
@@ -179,6 +183,18 @@ for prod_real in "${prod_reals[@]}"; do
     pr_protect_db "$prod_real/ratchet.db" "the production stack"
 done
 pr_select "$INSTANCE_ID" "$DB_PATH"
+# The full wipe takes the instance id, which is all that tells the images'
+# owner, so select them now and stop if anything could not be listed.
+if [[ "$KEEP_DATA" == "false" ]]; then
+    pr_select_images "$INSTANCE_ID"
+    if ! pr_lists_ok clean false; then exit 1; fi
+else
+    # --keep-data keeps the volumes anyway: one whose labels cannot be read is
+    # not a leftover.
+    left=("${PR_LEFT[@]}")
+    PR_LEFT=()
+    for l in "${left[@]}"; do [[ "$l" == "unsure volume "* ]] || PR_LEFT+=("$l"); done
+fi
 
 # The fixed-name stack pieces, which the prod Quadlet stack uses too: never a
 # container Quadlet manages, and not prod's network while prod is installed.
@@ -187,18 +203,63 @@ PROD_INSTALLED="false"
 if [[ ${#prod_reals[@]} -gt 0 || -e "$QUADLET_UNIT" || -e "$QUADLET_DIR/ratchet-phonon.container" || -e "$QUADLET_DIR/ratchet.network" ]]; then
     PROD_INSTALLED="true"
 fi
+# The dev stacks of all checkouts share these names too: the control plane's
+# /data mount tells whose it is, and the rest go with it.
+OTHER_DEV="false"
+OWN_DEV="false" # the ratchet container is this checkout's
 for name in ratchet ratchet-phonon; do
-    pr_exists container "$name" || continue
-    unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)"
-    if [[ -n "$unit" ]]; then
+    if pr_absent "$name"; then continue; fi
+    dev_dir=""
+    if ! unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)" ||
+        { [[ -z "$unit" && "$name" == ratchet ]] && ! dev_dir="$(pr_data_mount ratchet)"; }; then
+        if [[ "$name" == ratchet && "$KEEP_DATA" == "false" ]]; then
+            echo "clean.sh: cannot read the labels or mounts of container ratchet, so it could be running on $DATA_LABEL; refusing the full wipe. Nothing was removed. Try again, remove that container first if it is this checkout's (podman rm -f ratchet), or keep the data with --keep-data." >&2
+            exit 1
+        fi
+        pr_unreadable container "$name"
+        OTHER_DEV="true"
+    elif [[ -n "$unit" ]]; then
         echo "  keeping container $name: it is the production stack's (Quadlet unit $unit)"
+    elif [[ "$name" == ratchet ]] && ! pr_same_dir "$dev_dir" "$DATA_DIR"; then
+        echo "  keeping container $name: another dev stack's, with its data in ${dev_dir:-an unknown place}, not $DATA_DIR (clean that one from its own checkout, or with RATCHET_DATA_DIR)"
+        OTHER_DEV="true"
+    elif [[ "$OTHER_DEV" == "true" ]]; then
+        echo "  keeping container $name: it goes with that ratchet container"
     else
         PR_CTRS+=("$name")
+        if [[ "$name" == ratchet ]]; then OWN_DEV="true"; fi
     fi
 done
+# The socket proxy and its network carry nothing that tells whose they are:
+# they go only with this checkout's own ratchet container, which dev.sh starts
+# together with them.
+if ! pr_absent ratchet-socket-proxy; then
+    if ! unit="$(pr_label_of container ratchet-socket-proxy PODMAN_SYSTEMD_UNIT)"; then
+        pr_unreadable container ratchet-socket-proxy
+        OWN_DEV="false"
+    elif [[ -n "$unit" ]]; then
+        echo "  keeping container ratchet-socket-proxy: it is the production stack's (Quadlet unit $unit)"
+        OWN_DEV="false"
+    elif [[ "$OWN_DEV" == "true" ]]; then
+        PR_CTRS+=(ratchet-socket-proxy)
+    else
+        echo "  keeping container ratchet-socket-proxy: without this checkout's ratchet container nothing tells whose it is; by hand: podman rm -f ratchet-socket-proxy"
+    fi
+fi
+if pr_exists network "$CONTROL_NET"; then
+    if [[ "$PROD_INSTALLED" == "true" && "$CONTROL_NET" == "ratchet-control" ]]; then
+        echo "  keeping network $CONTROL_NET: the production Quadlet stack uses it"
+    elif [[ "$OWN_DEV" == "true" ]]; then
+        PR_NETS+=("$CONTROL_NET")
+    else
+        echo "  keeping network $CONTROL_NET: it goes with the ratchet-socket-proxy and ratchet containers"
+    fi
+fi
 if pr_exists network "$NET"; then
     if [[ "$PROD_INSTALLED" == "true" && "$NET" == "ratchet-net" ]]; then
         echo "  keeping network $NET: the production Quadlet stack uses it"
+    elif [[ "$OTHER_DEV" == "true" ]]; then
+        echo "  keeping network $NET: the stack kept above uses it"
     else
         PR_NETS+=("$NET")
     fi
@@ -215,7 +276,7 @@ mapfile -t vols < <(printf '%s\n' "${PR_VOLS[@]}" | pr_dedup)
 # helpers, Pods and firewall sidecars in dependency order).
 if [[ ${#ctrs[@]} -gt 0 ]]; then
     pr_rm_containers "${ctrs[@]}"
-    echo "  removed containers: ${ctrs[*]}"
+    echo "  removing containers: ${ctrs[*]}"
 else
     echo "  no ratchet containers present"
 fi
@@ -223,28 +284,35 @@ fi
 # Networks: the shared one and this instance's per-Pod networks (containers
 # are gone, so these are free to remove).
 if [[ ${#nets[@]} -gt 0 ]]; then
-    podman network rm "${nets[@]}" >/dev/null 2>&1 || true
-    echo "  removed networks: ${nets[*]}"
+    pr_rm network "${nets[@]}"
+    echo "  removing networks: ${nets[*]}"
 else
     echo "  no ratchet networks present"
 fi
 
 if [[ "$KEEP_DATA" == "true" ]]; then
-    echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes"
+    echo "  kept: $DATA_DIR, $PHONON_VOLUME volume, this instance's Pod workspace volumes and images"
 else
     if [[ ${#vols[@]} -gt 0 ]]; then
-        podman volume rm "${vols[@]}" >/dev/null
-        echo "  removed volumes: ${vols[*]}"
+        pr_rm volume "${vols[@]}"
+        echo "  removing volumes: ${vols[*]}"
     fi
+    pr_rm image "${PR_IMGS[@]}"
+    if [[ ${#PR_IMGS[@]} -gt 0 ]]; then echo "  removing images: ${PR_IMGS[*]}"; fi
     if [[ "$PROD_INSTALLED" == "true" ]]; then
         echo "  keeping the $PHONON_VOLUME volume: the production Quadlet stack uses it"
-        rm -rf "$DATA_DIR"
-        echo "  removed: $DATA_DIR"
+    elif [[ "$OTHER_DEV" == "true" ]]; then
+        echo "  keeping the $PHONON_VOLUME volume: the stack kept above uses it"
     else
         podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
-        rm -rf "$DATA_DIR"
-        echo "  removed: $PHONON_VOLUME volume, $DATA_DIR"
+        echo "  removing: $PHONON_VOLUME volume"
     fi
+    echo "  removing: $DATA_LABEL"
+    pr_wipe_data
 fi
 
+if ! pr_report_left; then
+    echo "==> Done, except for the resources above." >&2
+    exit 1
+fi
 echo "==> Done. Run 'just podman-dev' to start fresh."

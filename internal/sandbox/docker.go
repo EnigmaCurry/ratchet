@@ -668,8 +668,9 @@ func (c *DockerClient) BuildImage(ctx context.Context, tag string, tarContext io
 
 // ImageInspect is the subset of `GET /images/<name>/json` Ratchet reads.
 type ImageInspect struct {
-	ID     string `json:"Id"`
-	Config struct {
+	ID       string   `json:"Id"`
+	RepoTags []string `json:"RepoTags"`
+	Config   struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
 	// RootFS.Layers are the image's layer diff IDs, base layers first.

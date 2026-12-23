@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # pod-resources.sh — select one Ratchet instance's Pod resources (containers,
-# per-Pod networks, workspace volumes) on a container engine, for the scripts
-# that tear an instance down: deploy/podman/clean.sh and scripts/deploy.sh.
+# per-Pod networks, workspace volumes, extra-packages images) on a container
+# engine, for the scripts that tear an instance down: deploy/podman/clean.sh
+# and scripts/deploy.sh.
 # Sourced, not run.
 #
 # A resource is the instance's when it carries the label
@@ -10,10 +11,14 @@
 # exact name is derived from a Pod in the instance's database (needs
 # sqlite3). Nothing is ever selected by a name prefix alone, nothing labelled
 # for another instance is ever taken, and an unlabelled name that a protected
-# stack's database also derives (pr_protect_db) is kept.
+# stack's database also derives (pr_protect_db) is kept. Images are taken by
+# the label only (pr_select_images).
 #
 # The caller sets ENGINE to the engine command (ENGINE=(podman), or
 # ENGINE=(docker --context NAME)); the templates used work on both.
+
+# An exported CDPATH could send a relative cd elsewhere, and makes it print.
+unset CDPATH
 
 POD_INSTANCE_LABEL="ratchet.instance"
 ENGINE=("${ENGINE[@]:-podman}")
@@ -22,6 +27,10 @@ PR_CTRS=()        # containers to remove
 PR_NETS=()        # networks to remove
 PR_VOLS=()        # volumes to remove
 PR_LEGACY_VOLS=() # unlabelled volumes matched by name only (see pr_settle_legacy_vols)
+PR_IMGS=()        # extra-packages images to remove (see pr_select_images)
+PR_ID=""          # the instance id pr_select was given
+PR_UNLISTED=()    # kinds of resource the engine failed to list (see pr_lists_ok)
+PR_LEFT=()        # "KIND NAME" of what could not be removed (see pr_report_left)
 # When true, an unlabelled workspace volume of an ownerless Pod (named after
 # the slug alone, which another stack can share) is not taken but listed in
 # PR_SKIPPED_OWNERLESS; owned Pods' names carry a hash of the Pod id and stay
@@ -58,31 +67,84 @@ pr_read_id() {
     printf '%s' "$id"
 }
 
+# pr_quadlet_data_dirs UNIT — print the host directory a ratchet.container
+# Quadlet unit mounts at /data, %h expanded (nothing without such a line).
+# systemd ignores spaces around the "=".
+pr_quadlet_data_dirs() {
+    local line src
+    [[ -r "$1" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*Volume[[:space:]]*=(.*)$ ]] || continue
+        src="$(pr_trim "${BASH_REMATCH[1]}")"
+        case "$src" in
+            *:/data|*:/data:*)
+                src="${src%%:/data*}"
+                printf '%s\n' "${src//%h/$HOME}" ;;
+        esac
+    done < "$1"
+}
+
 # pr_nested A B — true when physical paths A and B are equal or one contains
 # the other (compared on a path-component boundary).
 pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
 
-# pr_real DIR — DIR's physical path, or "" when it is not a directory.
-pr_real() { if [[ -d "$1" ]]; then (cd "$1" && pwd -P); fi; }
+# pr_real DIR — DIR's physical path, or "" when it is not a directory. (pwd
+# keeps the second slash of a path that starts with exactly two.)
+pr_real() {
+    local p
+    [[ -d "$1" ]] || return 0
+    p="$1"
+    [[ "$p" == /* ]] || p="./$p"
+    p="$(cd -P -- "$p" && pwd -P)" || return 1
+    while [[ "$p" == //* ]]; do p="${p#/}"; done
+    printf '%s' "$p"
+}
 
-# pr_unsafe_wipe DIR — print why DIR must not be wiped (/, $HOME or one of its
-# parents, or a non-empty dir with neither an instance-id nor a ratchet.db),
-# or nothing when it looks like a Ratchet data dir (or does not exist).
+# pr_same_dir A B — true when A and B are one directory, however spelled; the
+# plain paths are compared when one does not exist.
+pr_same_dir() {
+    local a b
+    a="$(pr_real "$1")"
+    b="$(pr_real "$2")"
+    [[ "${a:-${1%/}}" == "${b:-${2%/}}" ]]
+}
+
+# pr_resolve_data — for a script that may wipe $DATA_DIR: settle once, before
+# any check, which directory that is, so that the one checked, shown and
+# deleted are the same even if a symlink on the way to it changes meanwhile.
+# DATA_DIR becomes the physical path. DATA_GIVEN keeps the path as spelled
+# (never a trailing slash), DATA_REAL is DATA_DIR or "" when there is no such
+# directory, DATA_INODE tells that directory from another put in its place, and
+# DATA_LABEL is both paths, for messages.
+pr_resolve_data() {
+    DATA_GIVEN="$DATA_DIR"
+    while [[ "$DATA_GIVEN" == ?*/ ]]; do DATA_GIVEN="${DATA_GIVEN%/}"; done
+    DATA_REAL="$(pr_real "$DATA_GIVEN")"
+    DATA_DIR="${DATA_REAL:-$DATA_GIVEN}"
+    DATA_INODE=""
+    if [[ -n "$DATA_REAL" ]]; then DATA_INODE="$(stat -c %d:%i -- "$DATA_REAL/.")"; fi
+    DATA_LABEL="$DATA_GIVEN"
+    if [[ "$DATA_DIR" != "$DATA_GIVEN" ]]; then DATA_LABEL+=" ($DATA_DIR)"; fi
+}
+
+# pr_unsafe_wipe REAL — print why REAL, a physical path, must not be wiped (/,
+# $HOME or one of its parents, or a non-empty dir with neither an instance-id
+# nor a ratchet.db), or nothing when it looks like a Ratchet data dir (or is
+# ""). It does not resolve REAL again: see pr_resolve_data.
 pr_unsafe_wipe() {
-    local real home_real entries
-    real="$(pr_real "$1")"
-    [[ -n "$real" ]] || return 0
+    local home_real entries
+    [[ -n "$1" ]] || return 0
     home_real="$(pr_real "$HOME")"
     home_real="${home_real:-$HOME}"
-    if [[ "$real" == "/" || "${home_real%/}/" == "${real%/}/"* ]]; then
-        printf '%s is / or your home directory or one of its parents' "$1"
+    if [[ "$1" == "/" || "${home_real%/}/" == "${1%/}/"* ]]; then
+        printf 'it is / or your home directory or one of its parents'
         return 0
     fi
     shopt -s nullglob dotglob
     entries=("$1"/*)
     shopt -u nullglob dotglob
     if [[ ! -e "$1/instance-id" && ! -e "$1/ratchet.db" && ${#entries[@]} -gt 0 ]]; then
-        printf '%s has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir' "$1"
+        printf 'it has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir'
     fi
 }
 
@@ -156,17 +218,58 @@ pr_protect_db() {
     done <<< "$keys"
 }
 
-# pr_exists KIND NAME — KIND is container, network or volume.
+# pr_exists KIND NAME — KIND is container, network, volume or image.
 pr_exists() { "${ENGINE[@]}" "$1" inspect "$2" >/dev/null 2>&1; }
 
+# pr_inspect KIND NAME TEMPLATE — what TEMPLATE gives for a resource; fails
+# when the engine does not say. The value is asked for between markers, so an
+# empty or cut-off answer from an inspect that "succeeded" does not pass for
+# an empty value.
+pr_inspect() {
+    local v
+    v="$("${ENGINE[@]}" "$1" inspect --format "value<$3>" "$2" 2>/dev/null)" || return 1
+    [[ "$v" == "value<"*">" ]] || return 1
+    v="${v#"value<"}"
+    printf '%s' "${v%">"}"
+}
+
 # pr_label_of KIND NAME [KEY] — the value of label KEY (default the instance
-# label) on a resource, or "" if it has none.
+# label) on a resource, or "" if it has none; fails when it cannot be read.
 pr_label_of() {
     local key="${3:-$POD_INSTANCE_LABEL}" field=".Labels" v
-    [[ "$1" == container ]] && field=".Config.Labels"
-    v="$("${ENGINE[@]}" "$1" inspect --format "{{index $field \"$key\"}}" "$2" 2>/dev/null || true)"
+    [[ "$1" == container || "$1" == image ]] && field=".Config.Labels"
+    v="$(pr_inspect "$1" "$2" "{{index $field \"$key\"}}")" || return 1
     [[ "$v" == "<no value>" ]] && v=""
     printf '%s' "$v"
+}
+
+# pr_data_mount NAME — the host directory a container has mounted at /data ("" if
+# none); fails when it cannot be read.
+pr_data_mount() {
+    pr_inspect container "$1" '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
+}
+
+# pr_absent NAME — true when there is certainly no container NAME: the engine
+# says so, or lists its containers without it. pr_exists fails for one that
+# cannot be inspected too.
+pr_absent() {
+    local err names
+    err="$("${ENGINE[@]}" container inspect "$1" 2>&1 >/dev/null)" && return 1
+    [[ "${err,,}" != *"no such container"* ]] || return 0
+    names="$("${ENGINE[@]}" ps -a --filter "name=^$1\$" --format '{{.Names}}' 2>/dev/null)" || return 1
+    [[ $'\n'"$names"$'\n' != *$'\n'"$1"$'\n'* ]]
+}
+
+# pr_unit_of NAME — the Quadlet unit managing a container, or "" when it has
+# none or there is no such container; fails when that cannot be told.
+pr_unit_of() { pr_label_of container "$1" PODMAN_SYSTEMD_UNIT || pr_absent "$1"; }
+
+# pr_unreadable KIND NAME — keep a resource whose labels cannot be read, and
+# report it as left: it must not pass for an unlabelled one, as it could be
+# another instance's, nor go unnamed, as it could be this one's.
+pr_unreadable() {
+    echo "  keeping $1 $2: cannot read its labels"
+    PR_LEFT+=("unsure $1 $2")
 }
 
 # pr_protected NAME LABEL — true, saying so, when NAME is unlabelled and a
@@ -177,18 +280,41 @@ pr_protected() {
     echo "  keeping unlabelled $1: ${PR_PROTECTED[$1]}'s database derives the same name"
 }
 
+# pr_listed NAME LIST... — true when NAME is in LIST.
+pr_listed() {
+    local want="$1" n
+    shift
+    for n in "$@"; do [[ "$n" != "$want" ]] || return 0; done
+    return 1
+}
+
 # pr_select ID DB — add the instance's resources to PR_CTRS, PR_NETS, PR_VOLS
 # and PR_LEGACY_VOLS: those labelled ratchet.instance=ID (skipped when ID is
 # empty), and unlabelled ones named after a Pod in DB.
 pr_select() {
-    local id="$1" db="$2" filter odd keys key owned name label
+    local id="$1" db="$2" filter out odd keys key owned name label
+    PR_ID="$id"
     if [[ -n "$id" ]]; then
         filter="label=${POD_INSTANCE_LABEL}=${id}"
-        mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')
-        mapfile -t -O "${#PR_NETS[@]}" PR_NETS < <("${ENGINE[@]}" network ls --filter "$filter" --format '{{.Name}}')
-        mapfile -t -O "${#PR_VOLS[@]}" PR_VOLS < <("${ENGINE[@]}" volume ls --filter "$filter" --format '{{.Name}}')
+        # A failed listing must not pass for "none": see pr_lists_ok.
+        if out="$("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')"; then
+            mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <(printf '%s' "$out")
+        else
+            PR_UNLISTED+=(containers)
+        fi
+        if out="$("${ENGINE[@]}" network ls --filter "$filter" --format '{{.Name}}')"; then
+            mapfile -t -O "${#PR_NETS[@]}" PR_NETS < <(printf '%s' "$out")
+        else
+            PR_UNLISTED+=(networks)
+        fi
+        if out="$("${ENGINE[@]}" volume ls --filter "$filter" --format '{{.Name}}')"; then
+            mapfile -t -O "${#PR_VOLS[@]}" PR_VOLS < <(printf '%s' "$out")
+        else
+            PR_UNLISTED+=(volumes)
+        fi
     else
         echo "  no instance id: skipping labelled Pod resources"
+        pr_by_hand_hint
     fi
     if [[ -z "$db" || ! -f "$db" ]]; then
         echo "  no instance database${db:+ ($db)}: skipping unlabelled Pod resources"
@@ -208,28 +334,32 @@ pr_select() {
     if [[ "$odd" != "0" ]]; then
         echo "  skipping $odd Pod(s) in $db whose id, owner or slug has characters outside A-Z a-z 0-9 . _ -"
     fi
-    # Take a resource labelled ours, or unlabelled and not a protected name;
+    # Take a resource not yet found by its label that is labelled ours, or unlabelled and not a protected name;
     # never one labelled for another instance.
     while read -r owned key; do
         [[ -n "$key" ]] || continue
         for name in "ratchet-crypt-$key" "ratchet-du-$key" "ratchet-fw-$key" "ratchet-pod-$key"; do
+            pr_listed "$name" "${PR_CTRS[@]}" && continue
             pr_exists container "$name" || continue
-            label="$(pr_label_of container "$name")"
-            if [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
+            if ! label="$(pr_label_of container "$name")"; then
+                pr_unreadable container "$name"
+            elif [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
                 PR_CTRS+=("$name")
             fi
         done
         name="ratchet-net-$key"
-        if pr_exists network "$name"; then
-            label="$(pr_label_of network "$name")"
-            if [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
+        if ! pr_listed "$name" "${PR_NETS[@]}" && pr_exists network "$name"; then
+            if ! label="$(pr_label_of network "$name")"; then
+                pr_unreadable network "$name"
+            elif [[ -n "$id" && "$label" == "$id" ]] || { [[ -z "$label" ]] && ! pr_protected "$name" "$label"; }; then
                 PR_NETS+=("$name")
             fi
         fi
         name="ratchet-ws-$key"
-        if pr_exists volume "$name"; then
-            label="$(pr_label_of volume "$name")"
-            if [[ -n "$id" && "$label" == "$id" ]]; then
+        if ! pr_listed "$name" "${PR_VOLS[@]}" && pr_exists volume "$name"; then
+            if ! label="$(pr_label_of volume "$name")"; then
+                pr_unreadable volume "$name"
+            elif [[ -n "$id" && "$label" == "$id" ]]; then
                 PR_VOLS+=("$name")
             elif [[ -z "$label" ]] && ! pr_protected "$name" "$label"; then
                 if [[ "$PR_SKIP_OWNERLESS_VOLS" == "true" && "$owned" != "O" ]]; then
@@ -245,23 +375,206 @@ pr_select() {
     fi
 }
 
+# pr_by_hand_cmds ID — print the commands that list the resources labelled
+# with ID, for removing them by hand.
+pr_by_hand_cmds() {
+    local e="${ENGINE[*]}" f="--filter label=${POD_INSTANCE_LABEL}=$1"
+    echo "    ${e} ps -a $f"
+    echo "    ${e} network ls $f"
+    echo "    ${e} volume ls $f"
+    echo "    ${e} image ls $f"
+    echo "    then remove with: ${e} rm -f, network rm, volume rm, image rm"
+}
+
+# pr_by_hand_hint — say how to remove an instance's labelled resources by hand
+# when a script could not learn its id. RATCHET_INSTANCE_ID is only mentioned,
+# never used: every stack started from one checkout reads the same .env.
+pr_by_hand_hint() {
+    local id
+    id="$(pr_trim "${RATCHET_INSTANCE_ID:-}")"
+    echo "  to remove them by hand, list them with the instance's id (the ${POD_INSTANCE_LABEL} label of one of its ratchet-pod-* containers${id:+, or RATCHET_INSTANCE_ID, $id, if only this instance uses it}):"
+    pr_by_hand_cmds ID
+}
+
+# pr_lists_ok ACTION FORCE — fail, saying so, when the engine could not list
+# some of the instance's resources: ACTION would delete the instance id and
+# leave them with nothing to tell whose they are. FORCE "true" goes ahead,
+# printing the id and the commands to find them. Without an id there is none
+# to lose.
+pr_lists_ok() {
+    [[ ${#PR_UNLISTED[@]} -gt 0 && -n "$PR_ID" ]] || return 0
+    if [[ "$2" == "true" ]]; then
+        echo "  warning: cannot list this instance's ${PR_UNLISTED[*]}; --force: going ahead and leaving them. By hand:"
+        pr_by_hand_cmds "$PR_ID"
+        return 0
+    fi
+    echo "Error: cannot list this instance's ${PR_UNLISTED[*]}; refusing to $1, which would delete the instance id ($PR_ID) they are found by. Nothing was removed. By hand:" >&2
+    pr_by_hand_cmds "$PR_ID" >&2
+    return 1
+}
+
+# pr_print_id — the instance id, for the summaries.
+pr_print_id() { echo "Instance id: ${PR_ID:-unknown}"; }
+
+# pr_note_env_id — say so when RATCHET_INSTANCE_ID is set to another id than
+# the one selected by: resources labelled with it are left.
+pr_note_env_id() {
+    local id
+    id="$(pr_trim "${RATCHET_INSTANCE_ID:-}")"
+    if [[ -n "$PR_ID" && -n "$id" && "$id" != "$PR_ID" ]]; then
+        echo "  RATCHET_INSTANCE_ID ($id) is not the id in this instance's data ($PR_ID): leaving resources labelled ${POD_INSTANCE_LABEL}=$id"
+    fi
+}
+
+# pr_select_images ID — set PR_IMGS to the extra-packages images labelled
+# ratchet.instance=ID; none when ID is empty. They are named
+# ratchet-pod-img-* under whatever registry or path the engine lists (Docker
+# the bare name, Podman docker.io/library/ for a build through its Docker API
+# and localhost/ for one of its own), so only the last path component counts,
+# as in the control plane's isDerivedPodImageTag. Both the name and the label
+# must match: an image built FROM one of these inherits the label. Unlabelled
+# ones (built before the label, by any instance) are left, and named in a
+# one-line hint.
+pr_select_images() {
+    local id="$1" refs ref repo label unlabelled=()
+    PR_IMGS=()
+    if ! refs="$("${ENGINE[@]}" image ls --format '{{.Repository}}:{{.Tag}}')"; then
+        echo "  cannot list images: leaving any ratchet-pod-img-* images"
+        PR_UNLISTED+=(images)
+        return 0
+    fi
+    while IFS= read -r ref; do
+        repo="${ref%:*}"
+        [[ "${repo##*/}" == ratchet-pod-img-?* && "$ref" != *"<none>" ]] || continue
+        if ! label="$(pr_label_of image "$ref")"; then
+            pr_unreadable image "$ref"
+        elif [[ -z "$label" ]]; then
+            unlabelled+=("$ref")
+        elif [[ -n "$id" && "$label" == "$id" ]]; then
+            PR_IMGS+=("$ref")
+        fi
+    done < <(printf '%s\n' "$refs" | pr_dedup)
+    if [[ ${#unlabelled[@]} -gt 0 ]]; then
+        echo "  keeping unlabelled images (built before the ${POD_INSTANCE_LABEL} label, by any instance on this host); if no instance needs them: ${ENGINE[*]} image rm ${unlabelled[*]}"
+    fi
+}
+
+# pr_rm KIND NAME... — remove containers (forced), networks, volumes or images
+# (all unforced: the engine refuses one still in use). What cannot be removed
+# goes to PR_LEFT, and never ends the script: see pr_report_left.
+pr_rm() {
+    local kind="$1" n cmd
+    shift
+    [[ $# -gt 0 ]] || return 0
+    cmd=("$kind" rm)
+    [[ "$kind" == container ]] && cmd=(rm -f)
+    "${ENGINE[@]}" "${cmd[@]}" "$@" >/dev/null && return 0
+    # Gone already is fine, but only believe that of an engine that answers.
+    for n in "$@"; do
+        if pr_exists "$kind" "$n" || ! "${ENGINE[@]}" version >/dev/null 2>&1; then
+            PR_LEFT+=("$kind $n")
+        fi
+    done
+    return 0
+}
+
+# pr_empty_data [FIND_TEST...] — delete what is in the directory
+# pr_resolve_data found (what FIND_TEST picks of it). It enters the directory,
+# makes sure that it is the one that was checked, and deletes relative to it: a
+# path swapped for a link or another directory, before or during the deletion,
+# leads nowhere else. What stays goes to PR_LEFT, and it fails.
+pr_empty_data() {
+    local rc=0
+    (
+        cd -P -- "$DATA_REAL" || exit 3
+        [[ "$(pwd -P)" == "$DATA_REAL" && "$(stat -c %d:%i .)" == "$DATA_INODE" ]] || exit 3
+        find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf {} + || exit 1
+    ) || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) PR_LEFT+=("moved $DATA_REAL") ;;
+        *) PR_LEFT+=("data $DATA_REAL") ;;
+    esac
+    return 1
+}
+
+# pr_wipe_data — delete the data directory pr_resolve_data found and, when it
+# was given as a symlink, the link, unless that leads elsewhere by now. What
+# stays goes to PR_LEFT, so a failure cannot end the script before the
+# summary. A directory that was not there then has not been checked: only an
+# empty one goes (install.sh makes it).
+pr_wipe_data() {
+    local link=""
+    if [[ -z "$DATA_REAL" ]]; then
+        if [[ -L "$DATA_GIVEN" && ! -d "$DATA_GIVEN" ]]; then
+            rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+        elif [[ -e "$DATA_GIVEN" ]] && ! rmdir -- "$DATA_GIVEN"; then
+            PR_LEFT+=("moved $DATA_GIVEN")
+        fi
+        return 0
+    fi
+    if [[ -L "$DATA_GIVEN" ]]; then
+        if [[ "$(pr_real "$DATA_GIVEN")" == "$DATA_REAL" ]]; then
+            link="true"
+        else
+            echo "  keeping the link $DATA_GIVEN: it no longer leads to $DATA_REAL"
+        fi
+    fi
+    pr_empty_data || return 0
+    # Only ever an empty directory, whatever is at that path now.
+    if ! rmdir -- "$DATA_REAL"; then
+        PR_LEFT+=("data $DATA_REAL")
+        return 0
+    fi
+    # With the data gone the link leads nowhere, unless it was changed.
+    if [[ "$link" == "true" && -L "$DATA_GIVEN" && ! -e "$DATA_GIVEN" ]]; then
+        rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+    fi
+}
+
+# pr_report_left — print the instance id and each thing in PR_LEFT, with the
+# command to remove it by hand; fails when there is one.
+pr_report_left() {
+    local l
+    pr_print_id
+    for l in "${PR_LEFT[@]}"; do
+        case "$l" in
+            "container "*) echo "  could not remove $l; by hand: ${ENGINE[*]} rm -f ${l#* }" ;;
+            "unsure "*)
+                l="${l#* }"
+                echo "  left $l: could not tell whose it is; if it is this instance's: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
+            "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
+            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it and delete it by hand" ;;
+            "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
+            *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
+        esac
+    done
+    [[ ${#PR_LEFT[@]} -eq 0 ]]
+}
+
 # pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.
 pr_dedup() { awk 'NF && !seen[$0]++'; }
 
 # pr_settle_legacy_vols — move each unlabelled volume matched by name only
 # into PR_VOLS unless a container outside PR_CTRS still uses it (it then
-# belongs to someone else). Call once PR_CTRS is complete.
+# belongs to someone else), or the engine cannot say. Call once PR_CTRS is
+# complete.
 pr_settle_legacy_vols() {
-    local v user foreign
+    local v user users foreign
     for v in "${PR_LEGACY_VOLS[@]}"; do
         foreign=""
+        if ! users="$("${ENGINE[@]}" ps -a --filter "volume=$v" --format '{{.Names}}')"; then
+            echo "  keeping unlabelled volume $v: cannot tell whether another instance's container uses it"
+            PR_LEFT+=("unsure volume $v")
+            continue
+        fi
         while IFS= read -r user; do
             [[ -n "$user" ]] || continue
             if ! printf '%s\n' "${PR_CTRS[@]}" | awk -v u="$user" '$0 == u { f = 1 } END { exit !f }'; then
                 foreign="$user"
                 break
             fi
-        done < <("${ENGINE[@]}" ps -a --filter "volume=$v" --format '{{.Names}}')
+        done <<< "$users"
         if [[ -n "$foreign" ]]; then
             echo "  keeping unlabelled volume $v: still used by container $foreign, which is not this instance's"
         else
@@ -288,9 +601,9 @@ pr_rm_containers() {
             *) middle+=("$c") ;;
         esac
     done
-    if [[ ${#control[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${control[@]}" >/dev/null; fi
-    if [[ ${#first[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${first[@]}" >/dev/null; fi
-    if [[ ${#middle[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${middle[@]}" >/dev/null; fi
-    if [[ ${#last[@]} -gt 0 ]]; then "${ENGINE[@]}" rm -f "${last[@]}" >/dev/null; fi
+    pr_rm container "${control[@]}"
+    pr_rm container "${first[@]}"
+    pr_rm container "${middle[@]}"
+    pr_rm container "${last[@]}"
     return 0
 }

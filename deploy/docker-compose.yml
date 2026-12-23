@@ -165,6 +165,8 @@ services:
       # Auth & TLS: HTTPS-only with built-in FIDO2/WebAuthn auth and Traefik TCP TLS passthrough.
       RATCHET_AUTH_MODE: "${RATCHET_AUTH_MODE:-fido}"
       RATCHET_TLS_MODE: "${RATCHET_TLS_MODE:-acme-alpn}"
+      RATCHET_TLS_CERT_FILE: "${RATCHET_TLS_CERT_FILE:-}"
+      RATCHET_TLS_KEY_FILE: "${RATCHET_TLS_KEY_FILE:-}"
       RATCHET_TLS_DOMAIN: "${RATCHET_TLS_DOMAIN:-${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}}"
       RATCHET_PUBLIC_URL: "${RATCHET_PUBLIC_URL:-https://${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}}"
       RATCHET_ACME_EMAIL: "${RATCHET_ACME_EMAIL:-}"

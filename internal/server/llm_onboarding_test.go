@@ -126,6 +126,22 @@ func TestOnboardingGateFreshInstallAdminAndNormalUser(t *testing.T) {
 		t.Fatalf("admin should remain llm_ready=false until default model is set")
 	}
 
+	// A bot with its own model can chat without a default; one on the account
+	// default still cannot (web/llm-models.js isBotChatBlocked mirrors this).
+	pinnedBot, err := st.CreateBot(ctx, model.Bot{PodID: adminPod.ID, Name: "pinned", LLMModelID: m.ID})
+	if err != nil {
+		t.Fatalf("CreateBot pinned: %v", err)
+	}
+	for _, tc := range []struct {
+		botID   string
+		refused bool
+	}{{pinnedBot.ID, false}, {adminBot.ID, true}} {
+		rec = doAsUser(t, srv, admin.ID, http.MethodPost, "/api/bots/"+tc.botID+"/messages", map[string]any{"content": "hello"})
+		if refused := rec.Code == http.StatusConflict; refused != tc.refused {
+			t.Fatalf("bot %s without an account default: refused=%v, want %v (%d %s)", tc.botID, refused, tc.refused, rec.Code, rec.Body.String())
+		}
+	}
+
 	rec = doAsUser(t, srv, admin.ID, http.MethodPut, "/api/account/llm/default", map[string]any{"llm_model_id": m.ID})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin set default: %d %s", rec.Code, rec.Body.String())

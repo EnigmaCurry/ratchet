@@ -418,8 +418,8 @@ func NewManager(cfg config.Config) (*SandboxManager, error) {
 	return &SandboxManager{docker: dc, cfg: cfg, pods: map[string]*podState{}}, nil
 }
 
-// InstanceLabel is the label every container, volume and network the manager
-// creates carries, set to config.Config.InstanceID (when one is configured),
+// InstanceLabel is the label every container, volume, network and derived
+// per-Pod image the manager creates carries, set to config.Config.InstanceID (when one is configured),
 // so a host's resources can be told apart by instance.
 const InstanceLabel = "ratchet.instance"
 
@@ -639,8 +639,19 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// A derived extra-packages image is used only if it was built FROM the
 	// current base, by image ID. One built on another base (one the Pod no
 	// longer names, e.g. an unapproved custom image since reset, or an older
-	// image under the base's tag), or with no record of its base, is removed
-	// with any container from it and rebuilt, never reused.
+	// image under the base's tag), or with no record of its base, is never
+	// reused: it is rebuilt first, and only then are the old image and any
+	// container from it removed. The engine moves the tag to the new image
+	// when a build succeeds, so a failed one (say the apt mirrors are down)
+	// leaves the old image, from which nothing is booted, and a container
+	// still running. That container is refused for new bash commands, new
+	// terminals and new SSH sessions (they come through here), but paths that
+	// only look up the running container still reach it: attaching to a web
+	// terminal already running, Pod Preview and browser connections, service
+	// supervision, uploads, and memory and skill reads. SSH sessions, monitors
+	// and jobs already open go on. This is accepted: the container predates
+	// the failure and gains no rights by staying, and the next successful
+	// build or a reset replaces it.
 	derivedID := ""
 	if hasExtraPkgs {
 		id, current, derr := m.derivedImageCurrent(ctx, pod, baseImage)
@@ -648,14 +659,18 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			return "", derr
 		}
 		if !current {
+			oldID := ""
+			if insp, ierr := m.docker.InspectImage(ctx, image); ierr == nil {
+				oldID = insp.ID
+			}
+			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
+				m.settleAfterFailedBuildLocked(ctx, ps, pod)
+				return "", podImageBuildError(image, berr)
+			}
 			m.removePodContainersLocked(ctx, ps, pod)
 			ps.containerID = ""
 			m.clearRunningPod(pod)
-			_ = m.docker.RemoveImage(ctx, image, true)
-			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
-				m.removePodFirewallLocked(ctx, ps, pod)
-				return "", fmt.Errorf("build pod custom image %q: %w", image, berr)
-			}
+			m.removeReplacedImage(ctx, oldID)
 			id, current, derr = m.derivedImageCurrent(ctx, pod, baseImage)
 			if derr != nil {
 				return "", derr
@@ -872,7 +887,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		if hasExtraPkgs {
 			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
 				m.removePodFirewallLocked(ctx, ps, pod)
-				return "", fmt.Errorf("build pod custom image %q: %w", image, berr)
+				return "", podImageBuildError(image, berr)
 			}
 		} else {
 			if perr := m.docker.PullImage(ctx, image); perr != nil {
@@ -4029,14 +4044,24 @@ const (
 
 var imageIDRe = regexp.MustCompile(`^(sha256:)?[0-9a-f]{12,64}$`)
 
-func buildPodImageContextTar(baseImage, baseImageID string, pkgs []string) ([]byte, error) {
+// buildPodImageContextTar returns the build context of a derived image. With
+// an instanceID the image is labelled for that instance (InstanceLabel),
+// overriding any such label inherited from the base.
+func buildPodImageContextTar(baseImage, baseImageID, instanceID string, pkgs []string) ([]byte, error) {
 	if !imageIDRe.MatchString(baseImageID) {
 		return nil, fmt.Errorf("sandbox: invalid base image id %q", baseImageID)
 	}
+	instanceLabel := ""
+	if instanceID != "" {
+		if !config.ValidInstanceID(instanceID) {
+			return nil, fmt.Errorf("sandbox: invalid instance id %q", instanceID)
+		}
+		instanceLabel = fmt.Sprintf(" %s=%q", InstanceLabel, instanceID)
+	}
 	dockerfile := fmt.Sprintf(
-		"FROM %s\nLABEL %s=%q %s=%q\nUSER 0\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\nUSER 1000:1000\n",
+		"FROM %s\nLABEL %s=%q %s=%q%s\nUSER 0\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\nUSER 1000:1000\n",
 		baseImage,
-		labelDerivedBaseImage, baseImage, labelDerivedBaseImageID, baseImageID,
+		labelDerivedBaseImage, baseImage, labelDerivedBaseImageID, baseImageID, instanceLabel,
 		strings.Join(pkgs, " "),
 	)
 	var buf bytes.Buffer
@@ -4097,13 +4122,21 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 
 	if len(cleanPkgs) == 0 {
 		baseImg := m.podBaseSandboxImage(pod)
-		_ = m.docker.RemoveImage(ctx, customTag, true)
+		// Clearing needs no image, so another instance's under this tag is
+		// left there without failing.
+		if err := m.removeOwnedImage(ctx, customTag); errors.Is(err, ErrForeignInstance) {
+			log.Printf("ratchet [WARN] clearing extra packages of Pod %q: left in place: %v", podKey(pod), err)
+		}
 		if onLog != nil {
 			onLog(fmt.Sprintf("Cleared extra apt packages; reverted to base image %s", baseImg))
 		}
 		return "", nil
 	}
 
+	// Do not take over the tag of another instance's image.
+	if err := m.foreignImage(ctx, customTag); err != nil {
+		return "", err
+	}
 	if m.podImageQuarantined(pod) {
 		return "", model.ErrPodImageNotApproved
 	}
@@ -4115,7 +4148,7 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	if err != nil {
 		return "", err
 	}
-	tarBytes, err := buildPodImageContextTar(baseImage, baseID, cleanPkgs)
+	tarBytes, err := buildPodImageContextTar(baseImage, baseID, m.cfg.InstanceID, cleanPkgs)
 	if err != nil {
 		return "", err
 	}
@@ -4138,6 +4171,65 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	}
 	m.noteDerivedBuilt(ctx, customTag)
 	return customTag, nil
+}
+
+// failedBuildSettleTimeout bounds settleAfterFailedBuildLocked's engine calls.
+const failedBuildSettleTimeout = 15 * time.Second
+
+// settleAfterFailedBuildLocked makes ps match the engine after pod's derived
+// image could not be rebuilt. A Pod container still running is kept and
+// tracked (also one this process knew only by name, after a restart), so the
+// idle reaper and the quotas see it. One that is gone or stopped is cleared
+// away with its sidecar. After any other inspect error ps stays as it was.
+// ctx may be the reason the build failed, so its cancellation is ignored.
+// Caller must hold ps.mu.
+func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedBuildSettleTimeout)
+	defer cancel()
+	insp, err := m.inspectPodContainer(sctx, pod)
+	if err == nil && insp.State.Running {
+		ps.containerID = insp.ID
+		m.recordRunningPod(pod)
+		return
+	}
+	// Another instance's container is not tracked; the removals leave it.
+	if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrForeignInstance) {
+		log.Printf("ratchet [WARN] Pod %q: inspect container after a failed image build: %v", podKey(pod), err)
+		return
+	}
+	m.removePodContainersLocked(sctx, ps, pod)
+	ps.containerID = ""
+	m.clearRunningPod(pod)
+	m.removePodFirewallLocked(sctx, ps, pod)
+}
+
+// podImageBuildError is the error a boot returns when the derived image could
+// not be built.
+func podImageBuildError(image string, err error) error {
+	return fmt.Errorf("building the Pod's extra packages image %q failed, so the Pod cannot be used yet; the build is retried at its next use: %w", image, err)
+}
+
+// removeReplacedImage removes the image id after a rebuild took its tag. An
+// image that still has a tag (another Pod's or instance's, or the rebuild gave
+// the same image) stays, and the removal is not forced, so the engine refuses
+// it while any container uses the image.
+func (m *SandboxManager) removeReplacedImage(ctx context.Context, id string) {
+	if id = normImageID(id); id == "" {
+		return
+	}
+	ref := "sha256:" + id
+	insp, err := m.docker.InspectImage(ctx, ref)
+	if err != nil {
+		return
+	}
+	for _, tag := range insp.RepoTags {
+		if tag != "<none>:<none>" {
+			return
+		}
+	}
+	if err := m.docker.RemoveImage(ctx, ref, false); err != nil {
+		log.Printf("ratchet [WARN] replaced derived image %s left in place: %v", ref, err)
+	}
 }
 
 // resolveBaseImageID returns the image ID of baseImage, pulling it first when
@@ -4169,7 +4261,10 @@ func normImageID(id string) string {
 // derivedImageCurrent reports whether pod's derived extra-packages image
 // exists and was built FROM the current base image, by image ID (so neither a
 // base the Pod no longer names nor an older image under the base's tag
-// counts). It returns the derived image's ID when current.
+// counts). It returns the derived image's ID when current. An image labelled
+// for another instance is an error (ErrForeignInstance). One without the
+// instance label is not current: PurgeDerivedPodImages leaves such an image
+// alone, so nothing vouches for what it was built on.
 func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod, baseImage string) (string, bool, error) {
 	di, err := m.docker.InspectImage(ctx, PodCustomImageName(pod))
 	if errors.Is(err, ErrNotFound) {
@@ -4177,6 +4272,12 @@ func (m *SandboxManager) derivedImageCurrent(ctx context.Context, pod model.Pod,
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("inspect pod image: %w", err)
+	}
+	if ferr := m.foreignResource(kindPodImage, PodCustomImageName(pod), di.Config.Labels); ferr != nil {
+		return "", false, ferr
+	}
+	if m.cfg.InstanceID != "" && !m.ownsLabelled(di.Config.Labels) {
+		return "", false, nil
 	}
 	want := normImageID(di.Config.Labels[labelDerivedBaseImageID])
 	if want == "" || strings.TrimSpace(di.Config.Labels[labelDerivedBaseImage]) != baseImage {
@@ -4274,9 +4375,13 @@ func isDerivedPodImageTag(tag string) bool {
 	return strings.HasPrefix(repo, derivedPodImagePrefix)
 }
 
-// PurgeDerivedPodImages removes every derived per-Pod image on the engine
-// ("ratchet-pod-img-*"; all are rebuilt on demand) and first stops the
-// containers of pods that run one. It is run once, when custom images became
+// PurgeDerivedPodImages removes this instance's derived per-Pod images
+// ("ratchet-pod-img-*" labelled with its instance id; all are rebuilt on
+// demand) and first stops the containers of pods that run a derived image.
+// The engine may be shared: an image labelled for another instance, or
+// without the label (built before it existed, by any instance), is left
+// alone; derivedImageCurrent never reuses either. Without an instance id no
+// image is provably this instance's, and it fails. It is run once, when custom images became
 // admin-only: a derived image built before then may sit on a tenant base whose
 // inherited labels name the operator's base. It returns how many images it
 // removed; on error the caller retries at a later start.
@@ -4287,12 +4392,16 @@ func (m *SandboxManager) PurgeDerivedPodImages(ctx context.Context, pods []model
 // purgeDerivedPodImages is PurgeDerivedPodImages for the tags isDerived
 // accepts (tests narrow it to their own images on a shared engine).
 func (m *SandboxManager) purgeDerivedPodImages(ctx context.Context, pods []model.Pod, isDerived func(tag string) bool) (int, error) {
+	if m.cfg.InstanceID == "" {
+		return 0, errors.New("sandbox: no instance id: cannot tell which derived images are this instance's")
+	}
 	imgs, err := m.docker.ListImages(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("list images: %w", err)
 	}
 	purgeIDs := map[string]bool{}
 	var refs []string
+	var errs []error
 	for _, img := range imgs {
 		var derived []string
 		for _, tag := range img.RepoTags {
@@ -4302,6 +4411,19 @@ func (m *SandboxManager) purgeDerivedPodImages(ctx context.Context, pods []model
 		}
 		id := normImageID(img.ID)
 		if len(derived) == 0 {
+			continue
+		}
+		insp, ierr := m.docker.InspectImage(ctx, derived[0])
+		if errors.Is(ierr, ErrNotFound) {
+			continue
+		}
+		if ierr != nil {
+			errs = append(errs, fmt.Errorf("inspect image %s: %w", derived[0], ierr))
+			continue
+		}
+		// The tag must still name the listed image, and that image must be
+		// labelled for this instance.
+		if normImageID(insp.ID) != id || !m.ownsLabelled(insp.Config.Labels) {
 			continue
 		}
 		if id != "" {
@@ -4314,10 +4436,10 @@ func (m *SandboxManager) purgeDerivedPodImages(ctx context.Context, pods []model
 			refs = append(refs, derived...)
 		}
 	}
-	var errs []error
 	for _, pod := range pods {
 		insp, ierr := m.inspectPodContainer(ctx, pod)
-		if errors.Is(ierr, ErrNotFound) {
+		// Another instance's container of that name is not this one's to stop.
+		if errors.Is(ierr, ErrNotFound) || errors.Is(ierr, ErrForeignInstance) {
 			continue
 		}
 		if ierr != nil {
@@ -4605,7 +4727,7 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	// lock order) so a concurrent build cannot finish after RemoveImage and
 	// leave an orphaned derived image tag.
 	ps.buildMu.Lock()
-	_ = m.docker.RemoveImage(ctx, PodCustomImageName(pod), true)
+	skipped(m.removeOwnedImage(ctx, PodCustomImageName(pod)))
 	ps.buildMu.Unlock()
 	ps.containerID = ""
 	ps.cdpPort = 0

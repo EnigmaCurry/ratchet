@@ -33,31 +33,164 @@ The static Go binary embeds the entire Web UI and the `ratchet-sandbox`
 Dockerfile:
 
 ```bash
-# 1. Generate a standalone environment file (interactive or via flags)
+# Run these as root, with the binary installed as /usr/local/bin/ratchet.
+
+# 1. Create the service's user and its data directory. Membership of the docker
+#    group lets it manage Pods (and is equivalent to root on this host).
+useradd --system --user-group --home-dir /var/lib/ratchet --shell /usr/sbin/nologin ratchet
+usermod -aG docker ratchet
+install -d -o ratchet -g ratchet -m 750 /var/lib/ratchet
+
+# 2. Generate the environment file (interactive; add --non-interactive to use only flags)
 ratchet init --env-file /etc/ratchet/ratchet.env --domain ratchet.example.com --tls-mode acme-alpn
 
-# (If using --tls-mode acme-dns instead, register once and add the printed CNAME)
-ratchet --env-file /etc/ratchet/ratchet.env tls acme-dns register
+#    Only with --tls-mode acme-dns: init also registers with acme-dns and prints a
+#    CNAME record. Add it to your DNS, hand the credentials to the service, and check:
+chown -R ratchet:ratchet /var/lib/ratchet
+ratchet --env-file /etc/ratchet/ratchet.env tls acme-dns check
 
-# 2. Build the Pod sandbox image locally without cloning the repo
+# 3. Build the Pod sandbox image locally without cloning the repo
 ratchet sandbox build
 
-# 3. Verify configuration, TLS setup, and container runtime
-ratchet --env-file /etc/ratchet/ratchet.env doctor
+# 4. Verify configuration, TLS setup, and container runtime, as the service's user
+systemd-run --collect --pipe --wait --uid=ratchet \
+  -p EnvironmentFile=/etc/ratchet/ratchet.env /usr/local/bin/ratchet doctor
 
-# 4. Install a systemd unit (add --user for rootless systemd --user)
-ratchet service systemd --env-file /etc/ratchet/ratchet.env > /etc/systemd/system/ratchet.service
+# 5. Install and start the systemd unit
+ratchet service systemd --env-file /etc/ratchet/ratchet.env --output /etc/systemd/system/ratchet.service
+systemctl daemon-reload
 systemctl enable --now ratchet
 ```
+
+Do not run a plain `ratchet doctor` as root before the first start. In `fido` mode
+it opens the database, and creates it if there is none; the file would belong to
+root and the service could not write to it. (If that happened, run the `chown`
+from step 2.) `systemd-run` reads the env file as root, which `sudo -u ratchet`
+could not: `ratchet init` makes it readable only by the user who ran it.
+
+For a rootless `systemd --user` service, run these as yourself instead.
+The unit runs `/usr/local/bin/ratchet`, so install the binary there, or add
+`--bin PATH` with its absolute path to `ratchet service systemd`:
+
+```bash
+# Without --env-file, init writes ~/.local/share/ratchet/ratchet.env
+ratchet init --domain ratchet.example.com --tls-mode acme-alpn
+ratchet sandbox build
+ratchet --env-file ~/.local/share/ratchet/ratchet.env doctor
+
+mkdir -p ~/.config/systemd/user
+ratchet service systemd --user --env-file ~/.local/share/ratchet/ratchet.env \
+  --output ~/.config/systemd/user/ratchet.service
+systemctl --user daemon-reload
+systemctl --user enable --now ratchet
+```
+
+The comments at the top of that unit say how to keep it running after you log out
+and how to bind `:443` without root.
 
 Supported `RATCHET_TLS_MODE` values:
 
 | Mode | How it gets a certificate | Ports needed |
 | :--- | :--- | :--- |
 | `selfsigned` *(default)* | Auto-generated persistent self-signed ECDSA cert (local dev/LAN) | `127.0.0.1:8443` |
-| `acme-alpn` | Let's Encrypt TLS-ALPN-01 (works directly or through Traefik TCP TLS passthrough) | `:443` (or `:8443` behind passthrough) |
-| `acme-dns` | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 443 required) | `:443` (or any port) |
-| `files` | Existing PEM cert/key files (`RATCHET_TLS_CERT_FILE`, `RATCHET_TLS_KEY_FILE`, reloadable via `SIGHUP`) | `:443` (or any port) |
+| `acme-alpn` *(recommended)* | Let's Encrypt TLS-ALPN-01 (works directly or through Traefik TCP TLS passthrough) | `:443` (or `:8443` behind passthrough) |
+| `acme-dns` *(recommended)* | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 443 required) | `:443` (or any port) |
+| `files` | Your own PEM certificate and key files, when ACME is not possible (see [Using your own certificate](#using-your-own-certificate-tls-mode-files)) | `:443` (or any port) |
+
+### Using your own certificate (TLS mode `files`)
+
+Use `acme-alpn` or `acme-dns` if you can: Ratchet then gets a certificate for
+its own name and renews it by itself. `acme-dns` needs no inbound port. `files`
+is the fallback for a private CA, or for a host that cannot use ACME. Renewing
+the certificate is then up to you.
+
+Ratchet loads one certificate and key and uses them for every name it serves. So
+that one certificate must cover Ratchet's hostname and, if you use
+[Pod Preview](#pod-preview), the preview wildcard too: for example both
+`ratchet.example.com` and `*.ratchet-preview.example.com`.
+
+**Do not copy a private key that other services share, such as your site-wide
+wildcard key, onto the Ratchet host.** Anyone who gets that key can impersonate
+every name its certificate covers, not only Ratchet. Issue a certificate for this
+host, with exactly the names above and a key used nowhere else.
+
+`files` mode needs both paths, and Ratchet refuses to start if either is empty:
+
+```
+RATCHET_TLS_MODE=files
+RATCHET_TLS_CERT_FILE=/data/tls/fullchain.pem
+RATCHET_TLS_KEY_FILE=/data/tls/privkey.pem
+```
+
+`just config` asks for them. For the standalone binary, pass `--tls-cert-file`
+and `--tls-key-file` to `ratchet init --tls-mode files`. The certificate file
+holds the server certificate followed by any intermediates.
+
+- **Where to put the files.** With Docker Compose and Podman the paths are the
+  ones *inside the container*. Use `/data/tls`: it is in the persistent data
+  volume, and `just reset` keeps it. The standalone binary takes an
+  absolute path on the host, but not under `/tmp`: the generated system service
+  has a private one.
+- **They must exist before the first start in `files` mode.** Ratchet loads the
+  pair at startup and exits if a file is missing or unreadable, or if the key
+  does not match. The container (or systemd unit) then restarts in a loop. With
+  Podman or the standalone binary, put the files in place and the next restart
+  picks them up; for Docker see below.
+- **The key must be readable by the user Ratchet runs as**, which is not root.
+  In the Docker image that is `ratchet`; with Podman it is your own user on the
+  host; for the standalone system service it is the unit's `User=`. Make the key
+  mode `0600` and owned by that user. A key that `docker cp` left owned by root
+  with mode `0600` will not load.
+- **Renewal needs no restart.** Replace both files. Ratchet looks for changes
+  when a new TLS connection arrives, at most every 5 seconds, so the new
+  certificate is in use within about 5 seconds. `SIGHUP` reloads at once
+  (`systemctl reload ratchet` for the standalone unit, `systemctl --user reload
+  ratchet` with Podman). If the new pair does not load, Ratchet keeps serving
+  the old one until it restarts. In the other TLS modes a service only logs
+  `SIGHUP`, while a server started in a terminal shuts down when that terminal
+  is closed. A container with a TTY (`docker run -t`, or `tty: true` in Compose)
+  counts as a terminal, so there `docker kill -s HUP` stops Ratchet in those
+  modes. No mode re-reads the environment file on `SIGHUP`; restart Ratchet for
+  that.
+
+**Docker Compose.** The files live in the `ratchet-data` volume, which the first
+install creates. So install once with `RATCHET_TLS_MODE=selfsigned`, then copy the
+files in as the container's own user, which gives them the right owner:
+
+```bash
+# On the Docker host or context you deploy to; the container name is
+# <RATCHET_PROJECT_NAME>-ratchet-1.
+docker exec -i ratchet-ratchet-1 sh -c 'cat > /data/tls/fullchain.pem' < fullchain.pem
+docker exec -i ratchet-ratchet-1 sh -c 'umask 077 && cat > /data/tls/privkey.pem' < privkey.pem
+```
+
+Then set `RATCHET_TLS_MODE=files` and the two paths (`just config`), and run
+`just install` again.
+
+If the container is already restarting because the files are missing or wrong,
+`docker exec` cannot get in. Go back to `RATCHET_TLS_MODE=selfsigned` and run
+`just install`: the new container starts with a self-signed certificate, on the
+same data volume. Then copy the files in and switch to `files` as above.
+
+**Podman.** `/data` is a directory on the host, so put the files there before you
+install:
+
+```bash
+mkdir -p ~/.local/share/ratchet-podman/data/tls   # or your --data-dir
+install -m 644 fullchain.pem ~/.local/share/ratchet-podman/data/tls/
+install -m 600 privkey.pem ~/.local/share/ratchet-podman/data/tls/
+```
+
+Then set the mode and the two `/data/tls/...` paths with `just config` and run
+`just install`. The installer refuses `files` mode if either path is empty.
+
+**Standalone.** `ratchet doctor` checks that the pair loads and when it expires.
+Run it as the service's user, as in step 4 above, so that it also proves this user
+can read the key. The `tls-files` line shows `[PASS]`, or `[WARN]` when the pair
+loaded but the certificate has less than 14 days left. `[FAIL]` means it did not
+load or has expired. The files' directory must be open to that user too:
+do not put them under `/etc/ratchet` if `ratchet init` created it, because it
+makes that directory mode `0700`.
 
 ### First-boot passkey enrollment & inviting users
 
@@ -302,8 +435,18 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   exist *only* in `ratchet.env` are preserved across upgrades for one-time
   import until edited out or cleared with `deploy/podman/install.sh install --force-env`.
   Container wiring — data dir, socket proxy, sandbox
-  image, listen port — is fixed in the units and overrides the env file. Edit
-  the env file, then `systemctl --user restart ratchet.service`.
+  image, listen port — is fixed in the units and overrides the env file. Podman
+  takes values in this file literally, so do not quote them. Edit the env
+  file, then `systemctl --user restart ratchet.service`.
+- **Upgrade notes**: older installers put quotes around values with commas,
+  spaces or other special characters in `ratchet.env`, and Podman passed the
+  quotes on to Ratchet. The next `just install` rewrites the file without them.
+  Three things can change: comma-separated lists, such as
+  `RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS`, start working; the transcription sidecar
+  no longer demands the API key `""` when you set none; and with
+  `RATCHET_AUTH_MODE=dev`, a `RATCHET_DEV_USER` with such characters becomes a
+  different user name (the old one included the quotes), so it no longer sees that
+  account's Pods.
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
   DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
   volume and STT weights in `ratchet-hf-cache`. `--data-dir` moves the state
@@ -362,8 +505,8 @@ self-signed TLS on `:8443`) is described in
 | `just reinstall` | Build updated images and recreate containers in place (keeping live traffic up during build and keeping all volumes) |
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
-| `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
-| `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just reset` | Start over with an empty instance: delete the database, passkeys, pods, their `ratchet-ws-*` workspaces and extra-packages images, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
+| `just destroy` | Remove every volume including the TLS certificate, plus this instance's pod containers, workspaces, networks and extra-packages images (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
 | `just bootstrap` | Print a one-time passkey enrollment URL |
 | `just llm` | Run `ratchet llm` inside the control-plane container (stdin-safe for `--api-key-stdin`) |
 | `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
@@ -383,7 +526,56 @@ pods (`--force` goes ahead without removing any pod resources). On rootless
 Podman, the dev stack's resources are protected too: both commands refuse
 when the dev stack shares the instance id or data directory, and destroy
 removes the `ratchet`/`ratchet-phonon`/`ratchet-transcribe`/`ratchet-socket-proxy`
-containers only when Quadlet manages them.
+containers only when Quadlet manages them (else it also keeps the
+`ratchet-net` and `ratchet-control` networks and the Phonon model cache, which
+the other stack shares). Both also refuse when the installed Quadlet units use
+another data directory than the one being destroyed or reset, or when it
+cannot be told which one a Quadlet-managed stack uses. The model caches have
+fixed names, so `just destroy` keeps them while the default data directory
+(`~/.local/share/ratchet-podman/data`) holds another instance, even an
+uninstalled one. If the data directory is a symlink, the directory it leads to
+is what gets checked and wiped, and the confirmation names it. That is settled
+once, at the start: if the link or the directory is changed while the command
+runs, or a link that led nowhere is made to lead somewhere, what is there then
+is left alone and named at the end.
+
+Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
+this instance's id. They never remove another instance's, nor
+unlabelled ones built before the label existed: they name those, with the
+command to remove them once no instance on the host needs them. If the
+instance id cannot be read (no data directory or `ratchet-data` volume, or no
+`instance-id` in it), nothing is removed by label, and the command says how to
+find and remove the resources by hand. `RATCHET_INSTANCE_ID` is never used to
+select, since stacks can share one `.env`: if you set it, remove what carries
+that label by hand.
+
+With Compose, a stack is known only by its project name: give every instance on
+a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
+destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
+and `reset` refuse when that stack was deployed from another directory or serves
+another host than `.env` says; if it is this instance after all (say you moved
+the checkout or changed the host), pass `--force`. They refuse as
+well when the engine fails to list or inspect that stack's containers. If there
+is nothing to tell by, for example after `just uninstall`, they only warn, or
+name it among the reasons when they refuse for another one.
+
+On Compose, `--force` waives these reasons to refuse: a stack that is or could
+be another instance's, an unreadable or ambiguous `ratchet-data` volume,
+resources that cannot be listed. A refusal names all of them that apply, whose
+stack it is at the top: read them all before passing `--force`, which goes on to
+the confirmation with the same list as warnings. It does not get past
+`RATCHET_INSTANCE_PROTECTION` or a malformed instance id. On Podman it waives
+only resources that cannot be listed.
+
+Both print the instance id. If the container engine cannot list some of the
+instance's resources, they stop before removing anything, since the id those
+are found by would be lost (`--force` goes ahead, printing the commands to find
+them). If a resource cannot be removed, say an image another container uses,
+or the engine cannot say whose it is, or the data cannot be deleted, they finish the rest, then name what is left, with the command to remove it, and
+exit with an error.
+
+`just uninstall` on Podman and `just podman-uninstall` remove the installed
+Quadlet units whatever data directory `.env` names; the data is kept.
 
 `just help` lists every recipe.
 
@@ -427,26 +619,33 @@ containers only when Quadlet manages them.
 - **Matrix bridge:** set `RATCHET_MATRIX_ENABLED=true` to chat with bots from
   a Matrix client through your own homeserver; see
   [matrix-bridge.md](matrix-bridge.md).
-- **Instance id:** every Pod container, workspace volume and network Ratchet
-  creates carries the label `ratchet.instance=<id>`, so tools can tell one
-  instance's resources from another's on a shared container host
-  (`deploy/podman/clean.sh` removes only its own). Each stack generates its
-  own id once and keeps it in its data directory, `$RATCHET_DATA_DIR/instance-id`;
-  nothing needs configuring. Advanced, per-stack override only:
-  `RATCHET_INSTANCE_ID` (1-64 characters of `A-Z a-z 0-9 . _ -`, starting
-  with a letter or digit) chooses it instead. Never set it in the shared repo
-  `.env`: the dev stack, `just run` and the production install all read that
-  file, so they would share one label, and cleaning one would remove the
-  others' Pods and workspaces.
-  A Pod container, network or volume found under a Pod's name but labelled
-  for another instance is never reused, removed or exec'd into: the action
-  fails with an error naming it and both ids. Unlabelled ones are still
-  used. That includes every workspace volume made before the label existed:
-  volumes are never relabelled, so such a volume stays unlabelled and either
-  instance sharing the host can use or remove it. Containers are recreated,
-  and the first instance to boot a Pod labels its new containers with its
-  own id; another instance with the same Pod then gets that error until the
-  first one stops the Pod.
+- **Instance id:** every Pod container, workspace volume, network and
+  extra-packages image (`ratchet-pod-img-*`) Ratchet creates carries the label
+  `ratchet.instance=<id>`, so tools can tell one instance's resources from
+  another's on a shared container host (`deploy/podman/clean.sh` removes only
+  its own). Each stack generates its own id once and keeps it in its data
+  directory, `$RATCHET_DATA_DIR/instance-id`; nothing needs configuring.
+  Advanced, per-stack override only: `RATCHET_INSTANCE_ID` (1-64 characters of
+  `A-Z a-z 0-9 . _ -`, starting with a letter or digit) chooses it instead.
+  Never set it in the shared repo `.env`: the dev stack, `just run` and the
+  production install all read that file, so they would share one label, and
+  cleaning one would remove the others' Pods and workspaces.
+  A Pod container, network, volume or extra-packages image found under a Pod's
+  name but labelled for another instance is never reused, removed or exec'd
+  into: the action fails with an error naming it and both ids. Unlabelled
+  containers, networks and volumes are still used; an unlabelled
+  extra-packages image is not, and is rebuilt. Workspace volumes made before
+  the label existed are among those still used: volumes are never relabelled,
+  so such a volume stays unlabelled and either instance sharing the host can
+  use or remove it. Containers are recreated, and the first instance to boot a
+  Pod labels its new containers with its own id; another instance with the
+  same Pod then gets that error until the first one stops the Pod.
+  After an upgrade from a version that did not label images, each Pod with
+  extra packages rebuilds its image once, at its first use; this needs the
+  package mirrors, and if it fails it is retried at the next use. Upgrade
+  every other Ratchet instance on the same container engine (trial installs)
+  too: an older version that has not yet recorded its one-time image purge
+  still removes every instance's extra-packages images at its next start.
 
 ## Pod Preview
 
@@ -476,7 +675,7 @@ hostname. Each Pod port gets a hostname of its own,
    | `RATCHET_TLS_MODE` | What to do |
    | --- | --- |
    | `acme-dns` | Publish a second CNAME, `_acme-challenge.ratchet-preview.example.com`, pointing at the same acme-dns target as the first. `ratchet tls acme-dns register` (or `just acme-dns`) prints both records and `ratchet tls acme-dns check` (or `just acme-dns check`) verifies both. The main certificate does not wait for the preview one. |
-   | `files` | Supply a certificate that covers both names. Ratchet logs a warning at startup if it does not. |
+   | `files` | Supply one certificate that covers both names: Ratchet loads only one. Ratchet logs a warning at startup if it does not. |
    | `selfsigned` | Nothing: the wildcard is added to the generated certificate. Browsers ask you to accept it once per preview hostname; the Preview view links to the address when it cannot connect. |
    | `acme-alpn` | Not possible: TLS-ALPN-01 cannot issue wildcards, and Ratchet refuses to start. Switch to `acme-dns`. |
 

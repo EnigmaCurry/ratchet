@@ -8,7 +8,7 @@ import (
 	"fmt"
 )
 
-// ErrForeignInstance marks a Pod resource (container, network or volume)
+// ErrForeignInstance marks a Pod resource (container, network, volume or derived image)
 // found by name that is labelled for another Ratchet instance (backlog
 // #135): ensureLocked neither reuses nor removes it.
 var ErrForeignInstance = errors.New("sandbox: resource belongs to another Ratchet instance")
@@ -45,6 +45,14 @@ func (m *SandboxManager) foreignResource(kind, name string, labels map[string]st
 	return &foreignResourceError{kind: kind, name: name, theirs: theirs, ours: ours}
 }
 
+// ownsLabelled reports whether labels prove a resource is this instance's:
+// they carry its InstanceLabel. It is stricter than foreignResource, which
+// lets an unlabelled resource through; use it where a resource is found by
+// listing the engine rather than by the exact name of one of our Pods.
+func (m *SandboxManager) ownsLabelled(labels map[string]string) bool {
+	return m.cfg.InstanceID != "" && labels[InstanceLabel] == m.cfg.InstanceID
+}
+
 // foreignContainer inspects the container name and returns
 // foreignResource's verdict on it. A missing container, or one the engine
 // cannot inspect, is not foreign: the caller goes on as it did before
@@ -77,6 +85,7 @@ const (
 	kindCryptHelper  = "crypt helper container"
 	kindPodNetwork   = "pod network"
 	kindPodVolume    = "workspace volume"
+	kindPodImage     = "derived pod image"
 
 	kindVolumeUsageHelper = "volume usage helper container"
 )
@@ -113,6 +122,27 @@ func (m *SandboxManager) removeOwnedVolume(ctx context.Context, name string) err
 		}
 	}
 	return m.docker.RemoveVolume(ctx, name)
+}
+
+// foreignImage is foreignContainer for the image tag.
+func (m *SandboxManager) foreignImage(ctx context.Context, tag string) error {
+	if m.cfg.InstanceID == "" {
+		return nil
+	}
+	insp, err := m.docker.InspectImage(ctx, tag)
+	if err != nil {
+		return nil
+	}
+	return m.foreignResource(kindPodImage, tag, insp.Config.Labels)
+}
+
+// removeOwnedImage removes the image tag (forced) unless it is labelled for
+// another instance.
+func (m *SandboxManager) removeOwnedImage(ctx context.Context, tag string) error {
+	if err := m.foreignImage(ctx, tag); err != nil {
+		return err
+	}
+	return m.docker.RemoveImage(ctx, tag, true)
 }
 
 // inspectPodContainer inspects pod's container by name, as the paths

@@ -22,6 +22,7 @@
 # Usage:
 #   deploy/podman/install.sh [install|uninstall] [flags]
 set -euo pipefail
+unset CDPATH # it could send a relative cd elsewhere
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 QUADLET_SRC="$REPO_ROOT/deploy/podman/quadlet"
@@ -99,6 +100,10 @@ Flags (also settable via the matching environment variables):
   --no-build           skip rebuilding images that already exist
   --force-env          regenerate ratchet.env strictly from repo .env (drop any
                        legacy RATCHET_LLM_* preserved only in ratchet.env)
+
+--tls-mode files also needs RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE (in
+.env or the environment): PEM paths as seen inside the container, where the
+data directory is /data, e.g. /data/tls/fullchain.pem and /data/tls/privkey.pem.
 EOF
             exit 0 ;;
         *) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -111,28 +116,26 @@ DATA_DIR="$(cd "$DATA_DIR" && pwd)"
 
 log() { printf '==> %s\n' "$*"; }
 
-# quote_env_value — emit a systemd EnvironmentFile value. Plain KEY=val when the
-# value is "safe"; double-quoted (with \" and \\ escaped) otherwise, since
-# systemd supports double-quoted values for spaces/hash and plain values only
-# for simple tokens.
-quote_env_value() {
-    local val="$1"
-    val="${val//$'\r'/}"
-    if [[ "$val" == *$'\n'* ]]; then
-        printf 'WARNING: stripping literal newline from environment value\n' >&2
-        val="${val//$'\n'/}"
+# The containers get ratchet.env through podman, not systemd: Quadlet turns
+# EnvironmentFile= in ratchet.container and ratchet-transcribe.container into
+# `podman run --env-file`. Unlike systemd's own EnvironmentFile=, that takes everything
+# after the first "=" literally, up to the end of the line: quotes would become
+# part of the value. So values are written bare. ENV_LITERAL_MARK in the header
+# tells such a file from one an older install.sh wrote, with quoted values.
+ENV_LITERAL_MARK="# Values are literal, up to the end of the line: do not quote or escape them."
+
+# write_env KEY VALUE — print KEY=VALUE, refusing a value that cannot be
+# written on one line. Not for use in a nested $(): exit must end ENV_CONTENT.
+write_env() {
+    if [[ "$2" == *[$'\n\r']* ]]; then
+        echo "error: $1 contains a line break, which ratchet.env cannot hold; nothing was written." >&2
+        exit 1
     fi
-    if [[ "$val" =~ ^[A-Za-z0-9_./:@+=-]+$ ]]; then
-        printf '%s' "$val"
-    else
-        local esc="${val//\\/\\\\}"
-        esc="${esc//\"/\\\"}"
-        printf '"%s"' "$esc"
-    fi
+    printf '%s=%s\n' "$1" "$2"
 }
 
-# unquote_env_value — inverse of quote_env_value for reading existing lines
-# back from $RUNTIME_ENV_FILE without eval/source (handles double-quoted \" and \\
+# unquote_env_value — read a value from a $RUNTIME_ENV_FILE that an older
+# install.sh wrote, without eval/source (handles double-quoted \" and \\
 # escapes as well as single-quoted and plain values).
 unquote_env_value() {
     local raw="$1"
@@ -165,7 +168,7 @@ unquote_env_value() {
 emit_env() {
     local val="${!1:-}"
     if [[ -n "$val" ]]; then
-        printf '%s=%s\n' "$1" "$(quote_env_value "$val")"
+        write_env "$1" "$val"
     fi
 }
 
@@ -175,13 +178,12 @@ emit_env_default() {
     local key="$1" default="${2:-}"
     local val="${!key:-}"
     [[ -n "$val" ]] || val="$default"
-    printf '%s=%s\n' "$key" "$(quote_env_value "$val")"
+    write_env "$key" "$val"
 }
 
-# emit_kv KEY VALUE — append an explicit KEY=<value> line, quoting the value the
-# same way emit_env does (so keys/URLs/domains with spaces or '#' stay valid).
+# emit_kv KEY VALUE — append an explicit KEY=<value> line.
 emit_kv() {
-    printf '%s=%s\n' "$1" "$(quote_env_value "$2")"
+    write_env "$1" "$2"
 }
 
 # quadlet_image_ref — ensure unqualified local build tags carry a localhost/
@@ -329,6 +331,19 @@ reject_control_chars "RATCHET_TRANSCRIBE_IMAGE" "$TRANSCRIBE_IMAGE"
 reject_control_chars "RATCHET_PODMAN_PORT" "$PORT"
 reject_control_chars "RATCHET_PODMAN_DATA_DIR" "$DATA_DIR"
 
+# files mode cannot start without both paths, so refuse before building anything.
+if [[ "${TLS_MODE,,}" == "files" ]]; then
+    for tls_key in RATCHET_TLS_CERT_FILE RATCHET_TLS_KEY_FILE; do
+        if [[ "${!tls_key:-}" != *[![:space:]]* ]]; then
+            echo "error: --tls-mode files needs ${tls_key}, which is empty." >&2
+            echo "       Set RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE in .env (or run 'just config') to" >&2
+            echo "       PEM paths as seen inside the container, e.g. /data/tls/fullchain.pem and" >&2
+            echo "       /data/tls/privkey.pem for files in ${DATA_DIR}/tls." >&2
+            exit 1
+        fi
+    done
+fi
+
 build_image() {
     local img="$1" dockerfile="$2" context="$3"
     if [[ "$NO_BUILD" == "true" ]] && podman image exists "$img"; then
@@ -425,6 +440,10 @@ done
 PRESERVED_ONLY_IN_RUNTIME=()
 if [[ "$FORCE_ENV" != "true" && -f "$RUNTIME_ENV_FILE" ]]; then
     PREV_FROM_REPO=" "
+    old_env_literal=false
+    if grep -qxF -- "$ENV_LITERAL_MARK" "$RUNTIME_ENV_FILE"; then
+        old_env_literal=true
+    fi
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         if [[ "$line" =~ ^#[[:space:]]*legacy-llm-from-repo:(.*)$ ]]; then
@@ -438,7 +457,8 @@ if [[ "$FORCE_ENV" != "true" && -f "$RUNTIME_ENV_FILE" ]]; then
         line="${line%$'\r'}"
         [[ -n "$line" && "$line" != \#* && "$line" == *=* ]] || continue
         k="${line%%=*}"
-        v="$(unquote_env_value "${line#*=}")"
+        v="${line#*=}"
+        [[ "$old_env_literal" == "true" ]] || v="$(unquote_env_value "$v")"
         for lk in "${LEGACY_LLM_KEYS[@]}"; do
             if [[ "$k" == "$lk" && -z "${!lk:-}" && -n "$v" ]]; then
                 if [[ "$PREV_FROM_REPO" != *" ${lk} "* ]]; then
@@ -455,15 +475,17 @@ if [[ ${#PRESERVED_ONLY_IN_RUNTIME[@]} -gt 0 ]]; then
 fi
 
 log "Writing $RUNTIME_ENV_FILE ..."
-{
+# Collected first, so that a refused value leaves the existing file alone.
+ENV_CONTENT="$(
     echo "# Ratchet production configuration (rootless Podman Quadlet)."
     echo "# Generated from the repo .env by deploy/podman/install.sh. Container"
     echo "# wiring (data dir, socket proxy, sandbox image, listen port) is fixed"
     echo "# in ~/.config/containers/systemd/ratchet.container and wins over anything"
     echo "# set here. Edit this file, then: systemctl --user restart ratchet.service"
-    echo "RATCHET_AUTH_MODE=${AUTH_MODE}"
+    echo "$ENV_LITERAL_MARK"
+    emit_kv RATCHET_AUTH_MODE "$AUTH_MODE"
     [[ "$AUTH_MODE" == "dev" ]] && emit_kv RATCHET_DEV_USER "${RATCHET_DEV_USER:-dev@localhost}"
-    echo "RATCHET_TLS_MODE=${TLS_MODE}"
+    emit_kv RATCHET_TLS_MODE "$TLS_MODE"
     if [[ -n "$DOMAIN" ]]; then
         emit_kv RATCHET_TLS_DOMAIN "$DOMAIN"
         emit_kv RATCHET_PUBLIC_URL "${RATCHET_PUBLIC_URL:-https://${DOMAIN}}"
@@ -473,6 +495,8 @@ log "Writing $RUNTIME_ENV_FILE ..."
     [[ "$TLS_MODE" == "acme-dns" ]] && emit_kv RATCHET_ACME_DNS_SERVER "${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
     [[ -n "$ACME_EMAIL" ]] && emit_kv RATCHET_ACME_EMAIL "$ACME_EMAIL"
     emit_env RATCHET_ACME_STAGING
+    emit_env RATCHET_TLS_CERT_FILE
+    emit_env RATCHET_TLS_KEY_FILE
     # Ingress/auth hardening
     emit_env RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS
     emit_env RATCHET_MAX_BOT_HOPS
@@ -582,7 +606,8 @@ log "Writing $RUNTIME_ENV_FILE ..."
     emit_env RATCHET_MATRIX_APPSERVICE_URL
     # Hugging Face token (transcribe weight downloads)
     emit_env HF_TOKEN
-} > "$RUNTIME_ENV_FILE"
+)"
+printf '%s\n' "$ENV_CONTENT" > "$RUNTIME_ENV_FILE"
 chmod 600 "$RUNTIME_ENV_FILE"
 
 # 5. Install the Quadlet units, applying image, port, and data-dir overrides.

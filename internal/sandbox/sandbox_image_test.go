@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
@@ -405,14 +407,15 @@ func TestDerivedLayersOnBase(t *testing.T) {
 
 func TestIsDerivedPodImageTag(t *testing.T) {
 	for tag, want := range map[string]bool{
-		"ratchet-pod-img-a-0123:latest":           true,
-		"localhost/ratchet-pod-img-a-0123:latest": true,
-		"ratchet-pod-img-a-0123":                  true,
-		"localhost:5000/ratchet-pod-img-a:1":      true,
-		"ratchet-sandbox:latest":                  false,
-		"ratchet-pod-img-evil/base:1":             false,
-		"evil/ratchet-pod-img:1":                  false,
-		"localhost:5000/other:ratchet-pod-img-":   false,
+		"ratchet-pod-img-a-0123:latest":              true,
+		"localhost/ratchet-pod-img-a-0123:latest":    true,
+		"docker.io/library/ratchet-pod-img-a:latest": true, // Podman's Docker API
+		"ratchet-pod-img-a-0123":                     true,
+		"localhost:5000/ratchet-pod-img-a:1":         true,
+		"ratchet-sandbox:latest":                     false,
+		"ratchet-pod-img-evil/base:1":                false,
+		"evil/ratchet-pod-img:1":                     false,
+		"localhost:5000/other:ratchet-pod-img-":      false,
 	} {
 		if got := isDerivedPodImageTag(tag); got != want {
 			t.Errorf("isDerivedPodImageTag(%q) = %v, want %v", tag, got, want)
@@ -420,11 +423,11 @@ func TestIsDerivedPodImageTag(t *testing.T) {
 	}
 }
 
-// The one-shot purge removes every derived per-Pod image (also one no Pod in
-// the store names) and stops the containers running one; other images and
+// The one-shot purge removes this instance's derived per-Pod images (also one
+// no Pod in the store names) and stops the containers running one; other images and
 // containers are left alone, and the next boot rebuilds from the base.
 func TestPurgeDerivedPodImages(t *testing.T) {
-	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
 	ctx := context.Background()
 	withPkgs := testPod("purgea")
 	withPkgs.ExtraPackages = []string{"jq"}
@@ -435,9 +438,10 @@ func TestPurgeDerivedPodImages(t *testing.T) {
 	if err := mgr.EnsurePodResources(ctx, plain); err != nil {
 		t.Fatal(err)
 	}
-	orphan := "localhost/ratchet-pod-img-gone-0000:latest"
+	orphan := "docker.io/library/ratchet-pod-img-gone-0000:latest" // as Podman lists it
 	fd.mu.Lock()
 	fd.images[orphan] = true
+	fd.setFakeImageLocked(orphan, orphan, map[string]string{InstanceLabel: "inst-a"})
 	fd.images["tenant/keep:1"] = true
 	fd.mu.Unlock()
 	plainCID := fd.getContainer(PodContainerName(plain)).id
@@ -480,5 +484,301 @@ func TestPurgeDerivedPodImages(t *testing.T) {
 	// which is why cmd/ratchet runs it once, behind a store marker).
 	if n, err := mgr.PurgeDerivedPodImages(ctx, nil); err != nil || n != 1 {
 		t.Fatalf("second purge: n=%d err=%v (want the fresh rebuild only)", n, err)
+	}
+}
+
+// On an engine shared by two instances the purge removes only the images
+// labelled for its own: the other instance's, unlabelled ones (whether or not
+// a Pod here has that name) and their containers stay.
+func TestPurgeDerivedPodImagesOnlyOwnInstance(t *testing.T) {
+	a, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+	cfgB := a.cfg
+	cfgB.InstanceID = "inst-b"
+	b, err := NewManager(cfgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	podA, podB, legacy := testPod("owna"), testPod("ownb"), testPod("legacy")
+	for _, p := range []*model.Pod{&podA, &podB, &legacy} {
+		p.ExtraPackages = []string{"jq"}
+	}
+	if err := a.EnsurePodResources(ctx, podA); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.EnsurePodResources(ctx, podB); err != nil {
+		t.Fatal(err)
+	}
+	const unlabelled = "localhost/ratchet-pod-img-old-0000:latest"
+	fd.mu.Lock()
+	fd.images[unlabelled] = true
+	fd.images[PodCustomImageName(legacy)] = true
+	fd.removedImages = nil
+	fd.mu.Unlock()
+	idA, idB := fd.imageID(PodCustomImageName(podA)), fd.imageID(PodCustomImageName(podB))
+	ctrB := fd.getContainer(PodContainerName(podB)).id
+
+	// podB is in the list too, as with a copied database: its container is
+	// the other instance's and must not be stopped, nor fail the purge.
+	n, err := a.PurgeDerivedPodImages(ctx, []model.Pod{podA, podB, legacy})
+	if err != nil || n != 1 {
+		t.Fatalf("purge: n=%d err=%v, want 1 image", n, err)
+	}
+	fd.mu.Lock()
+	removed := append([]string(nil), fd.removedImages...)
+	keptB, keptOld, keptLegacy := fd.images[PodCustomImageName(podB)], fd.images[unlabelled], fd.images[PodCustomImageName(legacy)]
+	fd.mu.Unlock()
+	if len(removed) != 1 || removed[0] != idA {
+		t.Fatalf("image removals asked of the engine = %v, want only %s", removed, idA)
+	}
+	if !keptB || !keptOld || !keptLegacy || fd.imageID(PodCustomImageName(podB)) != idB {
+		t.Fatalf("kept: other instance's %v, unlabelled %v, unlabelled of a Pod here %v", keptB, keptOld, keptLegacy)
+	}
+	if c := fd.getContainer(PodContainerName(podA)); c != nil {
+		t.Fatal("own container on a purged image survived")
+	}
+	if c := fd.getContainer(PodContainerName(podB)); c == nil || c.id != ctrB {
+		t.Fatal("the other instance's container was touched")
+	}
+}
+
+// Without an instance id nothing is provably ours: the purge fails (so it is
+// not recorded as done) and removes nothing.
+func TestPurgeDerivedPodImagesNeedsInstanceID(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", nil)
+	tag := "ratchet-pod-img-x-0000:latest"
+	fd.mu.Lock()
+	fd.images[tag] = true
+	fd.mu.Unlock()
+	if n, err := mgr.PurgeDerivedPodImages(context.Background(), nil); err == nil || n != 0 {
+		t.Fatalf("purge without an instance id: n=%d err=%v", n, err)
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if !fd.images[tag] || len(fd.removedImages) != 0 {
+		t.Fatalf("removed %v", fd.removedImages)
+	}
+}
+
+// An unlabelled image the purge left is not trusted once the purge is
+// recorded, even one whose base labels and layers check out: the Pod's next
+// boot rebuilds it, labelled, and that build is reused after a restart.
+func TestEnsureRebuildsUnlabelledDerivedImageAfterPurge(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+	ctx := context.Background()
+	pod := testPod("adopt")
+	pod.ExtraPackages = []string{"jq"}
+	tag := PodCustomImageName(pod)
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	fd.mu.Lock()
+	delete(fd.imageLabels[tag], InstanceLabel)
+	fd.mu.Unlock()
+	builds := fd.builds()
+	for i := 0; i < 2; i++ {
+		m := restartedManager(t, mgr)
+		m.SetDerivedPodImagesPurged()
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		if fd.builds() != builds+1 {
+			t.Fatalf("restart %d: builds %d -> %d, want one rebuild", i, builds, fd.builds())
+		}
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if got := fd.imageLabels[tag][InstanceLabel]; got != "inst-a" {
+		t.Fatalf("rebuilt image instance label = %q", got)
+	}
+}
+
+// By name too, another instance's derived image is neither reused, replaced
+// nor removed.
+func TestForeignDerivedImageLeftAlone(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+	ctx := context.Background()
+	pod := testPod("foreign")
+	pod.ExtraPackages = []string{"jq"}
+	tag := PodCustomImageName(pod)
+	fd.mu.Lock()
+	fd.images[tag] = true
+	fd.setFakeImageLocked(tag, "theirs", map[string]string{InstanceLabel: "inst-b"})
+	fd.mu.Unlock()
+	if err := mgr.EnsurePodResources(ctx, pod); !errors.Is(err, ErrForeignInstance) {
+		t.Fatalf("ensure: %v, want ErrForeignInstance", err)
+	}
+	if _, err := mgr.BuildPodImage(ctx, pod, []string{"jq"}, nil); !errors.Is(err, ErrForeignInstance) {
+		t.Fatalf("BuildPodImage: %v, want ErrForeignInstance", err)
+	}
+	// Clearing the list needs no image: it succeeds.
+	if tag, err := mgr.BuildPodImage(ctx, pod, nil, nil); err != nil || tag != "" {
+		t.Fatalf("BuildPodImage(empty) = %q, %v, want success", tag, err)
+	}
+	if err := mgr.RemovePodResources(ctx, pod, true); err != nil {
+		t.Fatalf("RemovePodResources: %v", err)
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if !fd.images[tag] || fd.buildCount != 0 || len(fd.removedImages) != 0 {
+		t.Fatalf("touched: present=%v builds=%d removed=%v", fd.images[tag], fd.buildCount, fd.removedImages)
+	}
+}
+
+// An unlabelled image from before the upgrade is rebuilt first and removed
+// only after that: a failed build (the apt mirrors are down) keeps the old
+// image and the running container, boots nothing from it, and says the build
+// is retried; the next use that builds replaces both.
+func TestEnsureKeepsOldDerivedImageUntilRebuilt(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+		ctx := context.Background()
+		pod := testPod("upgrade")
+		pod.ExtraPackages = []string{"jq"}
+		tag, cname := PodCustomImageName(pod), PodContainerName(pod)
+		if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		if !running {
+			if err := mgr.ResetPodVM(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldID, oldCtr := fd.imageID(tag), fd.getContainer(cname)
+		fd.mu.Lock()
+		delete(fd.imageLabels[tag], InstanceLabel)
+		fd.removedImages = nil
+		fd.buildStreamErr = "apt-get update: mirrors unreachable"
+		fd.mu.Unlock()
+
+		m := restartedManager(t, mgr)
+		m.SetDerivedPodImagesPurged()
+		for i := 0; i < 2; i++ {
+			err := m.EnsurePodResources(ctx, pod)
+			if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(err.Error(), "retried at its next use") || !strings.Contains(err.Error(), "mirrors unreachable") {
+				t.Fatalf("running=%v: ensure with a failing build: %v", running, err)
+			}
+			fd.mu.Lock()
+			kept, removed := fd.images[tag], len(fd.removedImages)
+			fd.mu.Unlock()
+			if !kept || removed != 0 || fd.imageID(tag) != oldID {
+				t.Fatalf("running=%v: old image kept=%v, removals=%d", running, kept, removed)
+			}
+			if c := fd.getContainer(cname); c != oldCtr {
+				t.Fatalf("running=%v: container changed by a failed build: %+v", running, c)
+			}
+		}
+
+		fd.mu.Lock()
+		fd.buildStreamErr = ""
+		fd.mu.Unlock()
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		c := fd.getContainer(cname)
+		if c == nil || c == oldCtr || c.imageID == oldID || c.imageID != fd.imageID(tag) {
+			t.Fatalf("running=%v: container not replaced: %+v", running, c)
+		}
+		fd.mu.Lock()
+		removed, left := append([]string(nil), fd.removedImages...), len(fd.untagged)
+		fd.mu.Unlock()
+		if len(removed) != 1 || removed[0] != oldID || left != 0 {
+			t.Fatalf("running=%v: removed %v (left %d), want only the old image %s", running, removed, left, oldID)
+		}
+	}
+}
+
+// An old image that also has another tag (another instance built the same
+// one before images were labelled) stays when this Pod's is replaced.
+func TestEnsureKeepsReplacedImageWithAnotherTag(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+	pod := testPod("shared")
+	pod.ExtraPackages = []string{"jq"}
+	tag, other := PodCustomImageName(pod), "ratchet-pod-img-theirs-0000:latest"
+	fd.mu.Lock()
+	for _, n := range []string{tag, other} {
+		fd.images[n] = true
+		fd.setFakeImageLocked(n, "same-build", nil)
+	}
+	fd.mu.Unlock()
+	if err := mgr.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if !fd.images[other] || len(fd.removedImages) != 0 {
+		t.Fatalf("the shared image was removed: %v", fd.removedImages)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A container kept after a failed rebuild stays tracked, so the idle reaper
+// and the quotas see it: also when the caller gave up during the build, when
+// a restarted server knew it only by name, and when it cannot be inspected.
+// One that has stopped is cleared away even if the caller gave up.
+func TestFailedDerivedBuildKeepsTrackingContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		restart, cancel, inspectErr, stopped bool
+	}{
+		{name: "caller cancels during the build", cancel: true},
+		{name: "restarted server", restart: true},
+		{name: "restarted server, caller cancels", restart: true, cancel: true},
+		{name: "inspect fails", inspectErr: true},
+		{name: "container stopped, caller cancels", stopped: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+			pod := testPod("kept")
+			pod.ExtraPackages = []string{"jq"}
+			cname := PodContainerName(pod)
+			if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+			old := fd.getContainer(cname)
+			fd.mu.Lock()
+			delete(fd.imageLabels[PodCustomImageName(pod)], InstanceLabel)
+			fd.buildStreamErr = "mirrors unreachable"
+			old.running = !tc.stopped
+			fd.mu.Unlock()
+			if tc.restart {
+				m = restartedManager(t, m)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			base, building := m.docker.httpc.Transport, false
+			m.docker.httpc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/build") {
+					building = true
+					if tc.cancel {
+						cancel()
+					}
+				}
+				if tc.inspectErr && building && strings.HasPrefix(r.URL.Path, "/containers/") {
+					return nil, errors.New("engine hiccup")
+				}
+				return base.RoundTrip(r)
+			})
+			if err := m.EnsurePodResources(ctx, pod); err == nil {
+				t.Fatal("ensure succeeded with a failing build")
+			}
+
+			tracked := m.getPodState(podKey(pod)).containerID
+			m.runningMu.Lock()
+			_, recorded := m.runningPods[podKey(pod)]
+			m.runningMu.Unlock()
+			if tc.stopped {
+				if fd.getContainer(cname) != nil || tracked != "" || recorded {
+					t.Fatalf("stopped container left: present=%v tracked=%q recorded=%v", fd.getContainer(cname) != nil, tracked, recorded)
+				}
+				return
+			}
+			if fd.getContainer(cname) != old || tracked != old.id || !recorded {
+				t.Fatalf("kept=%v tracked=%q (want %q) recorded=%v", fd.getContainer(cname) == old, tracked, old.id, recorded)
+			}
+		})
 	}
 }

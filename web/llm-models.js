@@ -267,6 +267,36 @@ export function resolveTaskModelBadge(task, parent, llmData, me) {
 }
 
 /**
+ * Reports whether the server would refuse to start a chat turn with bot
+ * because the account has no usable default model. Mirrors
+ * llm.Router.ResolveBotModel: only a bot that ends up on the Account Default
+ * is refused. A bot with its own model is not, nor is a task whose own (or
+ * parent's task) model is usable; a task whose model is not falls back to the
+ * parent's. When the client cannot tell, it leaves the decision to the server.
+ *
+ * @param {object|null} bot - The bot or task being chatted with
+ * @param {{ parent?: object|null, pod?: object|null, llmData?: object|null, me?: object|null }} ctx
+ */
+export function isBotChatBlocked(bot, { parent = null, pod = null, llmData = null, me = null } = {}) {
+  if (!me || me.llm_ready !== false) return false;
+  // Turns run on the Pod owner's default, and me.llm_ready is the viewer's.
+  const owner = String((pod && (pod.owner_user_id || pod.created_by)) || "").trim();
+  if (owner && me.user && owner !== me.user) return false;
+  if (!bot) return true;
+  const isTask = bot.kind === "task";
+  if (isTask && parent) {
+    const overrideId = String(bot.llm_model_id || "").trim() || String(parent.task_llm_model_id || "").trim();
+    if (overrideId) {
+      if (!llmData) return false;
+      const badge = resolveTaskModelBadge(bot, parent, llmData, me);
+      if (badge && !badge.unavailable) return false;
+    }
+  }
+  const base = isTask && parent ? parent : bot;
+  return !String(base.llm_model_id || "").trim();
+}
+
+/**
  * Builds structured option groups for Bot Settings model, vision, and task
  * model dropdowns.
  *

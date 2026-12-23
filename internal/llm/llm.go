@@ -503,6 +503,76 @@ func stripImageURLsForFallback(msgs []model.ChatMessage, briefErr string) []mode
 	return out
 }
 
+// requestWriteSettle bounds how long a cancelled call waits for the transport to
+// say how its request write ended. The answer normally follows at once. It stays
+// out while the write is stuck in the kernel, or for good if the cancel coincides
+// with a failed HTTP/2 header write (see requestWrite.sent).
+const requestWriteSettle = time.Second
+
+// requestWrite follows one HTTP call through httptrace to tell whether the
+// whole request was written to the wire.
+type requestWrite struct {
+	mu   sync.Mutex
+	done chan struct{} // open while a write is in progress; nil before it starts
+	ok   bool          // headers and body were written without error
+}
+
+func (w *requestWrite) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) {
+			// Reset on each transport connection attempt so a transport-level
+			// retry (e.g. HTTP/2 REFUSED_STREAM) is judged afresh.
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.done, w.ok = nil, false
+		},
+		WroteHeaders: func() {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.done = make(chan struct{})
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.ok = info.Err == nil
+			if w.done != nil {
+				close(w.done)
+				w.done = nil
+			}
+		},
+	}
+}
+
+// sent reports whether the whole request was written. Call it once the HTTP
+// call has failed, with that call's context.
+//
+// Over HTTP/2 a cancelled call returns while another goroutine may still be
+// writing: the upstream can hold the complete request before WroteRequest has
+// run, so a write in progress is waited for. If the headers were not out yet,
+// the transport no longer completes the body.
+//
+// A call that failed without its context ending has nothing to wait for: the
+// transport returns only after its write goroutine is done. Waiting would be
+// wrong there, as a failed HTTP/2 header write fires WroteHeaders but never
+// WroteRequest. (An http.Client.Timeout would end the call without ending ctx;
+// the router's clients set none.)
+func (w *requestWrite) sent(ctx context.Context) bool {
+	w.mu.Lock()
+	done := w.done
+	w.mu.Unlock()
+	if done != nil && ctx.Err() != nil {
+		timer := time.NewTimer(requestWriteSettle)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ok
+}
+
 func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	modelName := req.Model
 	if modelName == "" {
@@ -531,19 +601,8 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		return model.ChatResponse{}, fmt.Errorf("llm: marshal request: %w", err)
 	}
 
-	var requestSent atomic.Bool
-	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn: func(string) {
-			// Reset on each transport connection attempt so a transport-level
-			// retry (e.g. HTTP/2 REFUSED_STREAM) is judged afresh.
-			requestSent.Store(false)
-		},
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				requestSent.Store(true)
-			}
-		},
-	})
+	var write requestWrite
+	traceCtx := httptrace.WithClientTrace(ctx, write.trace())
 	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		return model.ChatResponse{}, err
@@ -559,7 +618,7 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		// request records nothing; once the body has been sent, cancellation or
 		// drop before response headers conservatively records estimated prompt
 		// spend since the upstream model may already be evaluating it.
-		if requestSent.Load() {
+		if write.sent(ctx) {
 			return model.ChatResponse{ReachedEndpoint: true}, c.scrubErr(err)
 		}
 		return model.ChatResponse{}, c.scrubErr(err)

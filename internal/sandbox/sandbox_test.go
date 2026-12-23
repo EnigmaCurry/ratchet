@@ -161,6 +161,7 @@ type fakeDocker struct {
 	imageIDs       map[string]string            // tag -> image ID (default: derived from the tag); see fakeImageIDLocked
 	imageLabels    map[string]map[string]string // tag -> labels (inherited from FROM, then a build's LABEL lines)
 	imageLayers    map[string][]string          // tag -> layer diff IDs (default: one derived from the image ID); see fakeImageLayersLocked
+	untagged       map[string]map[string]string // image ID -> labels of images a build took the last tag from
 	buildNoLabels  bool                         // a build records no labels (an engine that drops them)
 	buildCount     int
 	lastBuildTag   string
@@ -567,11 +568,26 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 	if r.Method == http.MethodGet && len(segs) >= 3 && segs[len(segs)-1] == "json" {
 		img := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/images/"), "/json")
 		f.mu.Lock()
-		exists := f.images[img]
 		var id string
 		var labels map[string]string
 		var layers []string
-		if exists {
+		tags := []string{}
+		if f.images[img] {
+			tags = append(tags, img)
+		} else {
+			for tag, ok := range f.images {
+				if ok && f.fakeImageIDLocked(tag) == img {
+					tags = append(tags, tag)
+				}
+			}
+			if len(tags) > 0 {
+				img = tags[0]
+			}
+		}
+		exists := f.images[img]
+		if l, ok := f.untagged[img]; ok && !exists {
+			exists, id, labels = true, img, l
+		} else if exists {
 			id = f.fakeImageIDLocked(img)
 			labels = f.imageLabels[img]
 			layers = f.fakeImageLayersLocked(img)
@@ -583,7 +599,7 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": map[string]any{"Labels": labels}, "RootFS": map[string]any{"Layers": layers}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "RepoTags": tags, "Config": map[string]any{"Labels": labels}, "RootFS": map[string]any{"Layers": layers}})
 		return
 	}
 	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
@@ -609,6 +625,10 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 			}
 		}
 		existed := len(tags) > 0 && f.images[tags[0]]
+		if _, ok := f.untagged[img]; ok {
+			existed = true
+			delete(f.untagged, img)
+		}
 		for _, tag := range tags {
 			delete(f.images, tag)
 			delete(f.imageIDs, tag)
@@ -715,6 +735,20 @@ func (f *fakeDocker) handleBuild(w http.ResponseWriter, r *http.Request) {
 			labels = nil
 		}
 		baseLayers := f.fakeImageLayersLocked(baseImage)
+		// The tag moves; the image it named stays, untagged if that was
+		// its only tag.
+		if f.images[tag] {
+			if f.untagged == nil {
+				f.untagged = map[string]map[string]string{}
+			}
+			old := f.fakeImageIDLocked(tag)
+			f.untagged[old] = f.imageLabels[tag]
+			for other, ok := range f.images {
+				if ok && other != tag && f.fakeImageIDLocked(other) == old {
+					delete(f.untagged, old)
+				}
+			}
+		}
 		f.images[tag] = true
 		f.setFakeImageLocked(tag, fmt.Sprintf("%s#build%d", tag, f.buildCount), labels)
 		f.imageLayers[tag] = append(append([]string(nil), baseLayers...), "layer-"+f.fakeImageIDLocked(tag))

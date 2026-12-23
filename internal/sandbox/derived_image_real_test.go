@@ -39,7 +39,7 @@ func derivedPodmanWithBase(t *testing.T, baseImg string) (mgr *SandboxManager, p
 			m.docker.transport.CloseIdleConnections()
 		}
 	})
-	cfg := config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(baseImg, "localhost/")}
+	cfg := config.Config{DockerHost: "unix://" + sock, SandboxImage: strings.TrimPrefix(baseImg, "localhost/"), InstanceID: slug}
 	newMgr = func() *SandboxManager {
 		mm, err := NewManager(cfg)
 		if err != nil {

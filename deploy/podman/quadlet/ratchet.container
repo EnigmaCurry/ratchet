@@ -38,6 +38,11 @@ Environment=RATCHET_SANDBOX_IMAGE=ratchet-sandbox:latest
 Environment=RATCHET_LISTEN_ADDR=:8443
 
 [Service]
+# `systemctl --user reload ratchet` sends SIGHUP to Ratchet through the
+# container's init: TLS mode `files` reloads its certificate, the others only
+# log it. Quadlet's ReloadSignal= does the same, but older Podman releases
+# reject the whole unit over a key they do not know.
+ExecReload=/usr/bin/podman kill --signal HUP ratchet
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=300

@@ -1386,15 +1386,9 @@ func TestBatchedMultiChainSiblingReplyRouting(t *testing.T) {
 	envB := formatEnvelope(model.EventBotMessage, pod.Slug, "parent", pod.Slug, "delegated_user", false, 1, 12, "", "", task.ID, now, "task says hi")
 	msgB, _ := env.store.AppendMessage(ctx, model.Message{BotID: sibling.ID, PodID: pod.ID, Role: "user", EventType: model.EventBotMessage, Sender: "parent", SenderPodID: pod.ID, SenderPodSlug: pod.Slug, ChainID: "chain-B", HopCount: 1, Content: envB})
 
-	// Enqueue both mailbox events (already appended) and wake the sibling once.
-	for _, m := range []model.Message{msgA, msgB} {
-		payload, _ := json.Marshal(inboxPayload{Content: m.Content, Sender: m.Sender, SenderPodID: m.SenderPodID, SenderPodSlug: m.SenderPodSlug, AlreadyAppended: true})
-		env.store.EnqueueMailbox(ctx, model.MailboxEvent{BotID: sibling.ID, PodID: pod.ID, SenderPodID: pod.ID, EventType: model.EventBotMessage, Payload: payload, ChainID: m.ChainID, HopCount: m.HopCount, Status: model.MailboxPending, CreatedAt: now})
-	}
-	env.engine.wake(sibling.ID)
-
 	// Sibling echoes reply_to_task on the task-stamped reply; the chain-A reply
-	// omits it.
+	// omits it. Script the replies before the wake: the turn may consume them as
+	// soon as the actor runs.
 	env.llm.byModel["sibling-model"] = []model.ChatResponse{
 		{ToolCalls: []model.ToolCall{
 			toolCall("send_bot_message", `{"to_bot":"parent","message":"re: task","reply_to_task":"task-1"}`),
@@ -1402,6 +1396,13 @@ func TestBatchedMultiChainSiblingReplyRouting(t *testing.T) {
 		}},
 		{Content: "replied"},
 	}
+
+	// Enqueue both mailbox events (already appended) and wake the sibling once.
+	for _, m := range []model.Message{msgA, msgB} {
+		payload, _ := json.Marshal(inboxPayload{Content: m.Content, Sender: m.Sender, SenderPodID: m.SenderPodID, SenderPodSlug: m.SenderPodSlug, AlreadyAppended: true})
+		env.store.EnqueueMailbox(ctx, model.MailboxEvent{BotID: sibling.ID, PodID: pod.ID, SenderPodID: pod.ID, EventType: model.EventBotMessage, Payload: payload, ChainID: m.ChainID, HopCount: m.HopCount, Status: model.MailboxPending, CreatedAt: now})
+	}
+	env.engine.wake(sibling.ID)
 
 	waitFor(t, func() bool {
 		tmsgs, _ := env.store.ListMessages(ctx, task.ID, 0, 0)
