@@ -429,21 +429,20 @@ func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.Archi
 // client, or the client may not get the answer, because a proxy has given up while the
 // connection from it is still open. rctx is the request's. Who is not in readers gets no
 // texts.
-func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status int, end model.PodImportPayload, readers map[string]bool) {
+func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status int, end model.PodImportPayload, readers map[string]textAccess) {
 	end.State, end.PodID, end.Name, end.ClientLeft = "ended", pod.ID, pod.DisplayName, rctx.Err() != nil
 	if end.Name == "" {
 		end.Name = pod.Slug
 	}
-	endFor := func(user string) model.PodImportPayload {
-		if readers[user] {
-			return end
-		}
-		return withoutTexts(end)
-	}
 	to := []string{pod.OwnerUserID}
 	if im.run != nil {
 		end.ImportID = im.run.id
-		im.s.importRuns.finish(im.run.importRun, status, endFor(im.run.user), end.Removed || status == http.StatusConflict)
+		gone := end.Removed || status == http.StatusConflict
+		kept := readers[im.run.user]
+		if kept.unknown && !gone {
+			kept.may = true // the check is made again when it is asked for
+		}
+		im.s.importRuns.finish(im.run.importRun, status, kept.of(end), gone)
 		if im.run.user != pod.OwnerUserID {
 			to = append(to, im.run.user)
 		}
@@ -458,7 +457,7 @@ func (im *podArchiveImport) ended(rctx context.Context, pod model.Pod, status in
 	for _, user := range to {
 		// By user, not by Pod: that can be gone.
 		if user != "" {
-			im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: user, Payload: endFor(user)})
+			im.s.deps.Hub.Publish(model.SSEEvent{Type: "pod_import", UserID: user, Payload: readers[user].of(end)})
 		}
 	}
 }

@@ -367,31 +367,51 @@ func (s *Server) mayImport(ctx context.Context, u model.User, podID string) (boo
 	return s.hasPodAccess(ctx, u, pod, model.PodRoleOwner)
 }
 
+// textAccess is whether a user may read the texts of an import. The zero value: no.
+type textAccess struct {
+	may     bool
+	unknown bool // the check itself failed: not shown either, but not for want of access
+}
+
+func (a textAccess) hidden() string {
+	if a.unknown {
+		return "The reason is not shown: your access to the Pod could not be checked."
+	}
+	return "The reason is not shown: you no longer have access to the Pod."
+}
+
+// of returns end with its texts, or its bare state.
+func (a textAccess) of(end model.PodImportPayload) model.PodImportPayload {
+	if a.may {
+		return end
+	}
+	end.Warnings = nil
+	if end.Error != "" {
+		end.Error = a.hidden()
+	}
+	return end
+}
+
 // importReaders tells which of users may read the texts of an import that has just
 // ended: they are the Pod's. When that is gone, so is what could forbid it, and the
 // text says no more than that.
-func (s *Server) importReaders(podID string, users ...string) map[string]bool {
+func (s *Server) importReaders(podID string, users ...string) map[string]textAccess {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	may := map[string]bool{}
+	readers := map[string]textAccess{}
 	for _, id := range users {
-		if u, err := s.deps.Store.GetUser(ctx, id); err == nil && !u.Disabled {
-			may[id], _ = s.mayImport(ctx, u, podID)
+		var a textAccess
+		u, err := s.deps.Store.GetUser(ctx, id)
+		if err == nil && !u.Disabled {
+			a.may, err = s.mayImport(ctx, u, podID)
 		}
-		may[id] = may[id] || s.podGone(podID)
+		a.unknown = err != nil && !errors.Is(err, model.ErrNotFound)
+		if !a.may && s.podGone(podID) {
+			a.may = true
+		}
+		readers[id] = a
 	}
-	return may
-}
-
-const importReasonHidden = "The reason is not shown: you no longer have access to the Pod."
-
-// withoutTexts is the bare state of an import that has ended.
-func withoutTexts(end model.PodImportPayload) model.PodImportPayload {
-	end.Warnings = nil
-	if end.Error != "" {
-		end.Error = importReasonHidden
-	}
-	return end
+	return readers
 }
 
 // importState is what u is told of a run of theirs that had an upload.
@@ -408,12 +428,12 @@ func (s *Server) importState(ctx context.Context, u model.User, run importRun) m
 	if errors.Is(err, model.ErrNotFound) && run.gone {
 		return end
 	}
-	may := false
+	var a textAccess
 	if err == nil {
-		may, err = s.hasPodAccess(ctx, u, pod, model.PodRoleOwner)
+		a.may, err = s.hasPodAccess(ctx, u, pod, model.PodRoleOwner)
 	}
-	if err != nil || !may {
-		return withoutTexts(end)
+	if err != nil || !a.may {
+		return textAccess{unknown: err != nil && !errors.Is(err, model.ErrNotFound)}.of(end)
 	}
 	if s.isPodLocked(pod) {
 		if end.Error != "" {

@@ -2897,6 +2897,9 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 	}
 }
 
+// importLimit is model.PodImportLimit (a variable so tests can lower it).
+var importLimit = model.PodImportLimit
+
 // ImportWorkspace7z streams a `.7z` archive from src into the Pod's /workspace.
 // Locked encrypted Pods return ErrPodLocked without booting a container. The
 // container ID is resolved under the per-pod lock but the lock is released
@@ -3009,7 +3012,7 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.PodImportLimit)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importLimit)
 	defer cancel()
 	if apply != nil {
 		read, err := apply(ctx, manifest)

@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -322,6 +324,59 @@ func TestContainerUseAllAtOnce(t *testing.T) {
 				t.Errorf("tracked %q, there %v", cid, c)
 			}
 		}
+	}
+}
+
+// TestHungExtractionEndsWithTheLimit: the error is that of the limit, by which the
+// server tells that the restore took too long, not that of the closed connection.
+func TestHungExtractionEndsWithTheLimit(t *testing.T) {
+	defer func(d time.Duration) { importLimit = d }(importLimit)
+	importLimit = 300 * time.Millisecond
+	h := newBootHarness(t)
+	h.g.gated = false
+	h.start()
+	free := make(chan struct{})
+	h.f.mu.Lock()
+	h.f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+		if strings.Contains(strings.Join(cfg.Cmd, " "), "# ratchet-import-extract") {
+			<-free
+			return true
+		}
+		return false
+	}
+	h.f.mu.Unlock()
+	defer close(free)
+	err := h.m.ImportWorkspace7z(context.Background(), h.pod, strings.NewReader("archive"), func(context.Context, model.ArchiveManifest) (model.PodReader, error) {
+		return storedAs(h.pod), nil
+	})
+	if err != context.DeadlineExceeded {
+		t.Errorf("%v", err)
+	}
+}
+
+// TestExecStreamEndsWithItsCause: also after the headers came.
+func TestExecStreamEndsWithItsCause(t *testing.T) {
+	h := newBootHarness(t)
+	h.g.gated = false
+	cid := h.start()
+	free, started := make(chan struct{}), make(chan struct{})
+	h.f.mu.Lock()
+	h.f.streamHandler = func(ExecConfig, io.Reader, io.Writer) bool {
+		close(started)
+		<-free
+		return true
+	}
+	h.f.mu.Unlock()
+	defer close(free)
+	id, err := h.m.docker.CreateExec(context.Background(), cid, userShellExec("sleep 1000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("somebody stopped it")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	go func() { <-started; time.Sleep(50 * time.Millisecond); cancel(cause) }()
+	if _, err := h.m.docker.StartExecStream(ctx, id, nil, nil, nil); !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
+		t.Errorf("%v", err)
 	}
 }
 

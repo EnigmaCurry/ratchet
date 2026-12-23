@@ -4324,7 +4324,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		archive.ended(r.Context(), pod, http.StatusOK, model.PodImportPayload{Restored: true, Warnings: resp.Warnings}, readers)
-		if !readers[user] {
+		if !readers[user].may {
 			resp = podImportResponse{PodID: pod.ID, Restored: true, RestoredBots: []string{}, DiscoveredBots: []string{}}
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -4363,12 +4363,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	case status != http.StatusInternalServerError && archive.invalid == nil, !up.complete():
 	case errors.Is(err, context.Canceled): // not the client
 		msg = "The Pod was reset, or its settings were changed, while the backup was being restored." + kept
+	case err == context.DeadlineExceeded:
+		msg = "The restore took too long and was stopped." + kept
 	case errors.Is(err, context.DeadlineExceeded):
 		msg = "The restore took too long and was stopped: " + msg
 	}
 	archive.ended(r.Context(), pod, status, model.PodImportPayload{Removed: removed, Error: msg}, readers)
-	if !readers[user] {
-		msg = importReasonHidden
+	if a := readers[user]; !a.may {
+		msg = a.hidden()
 	}
 	writeError(w, status, msg)
 }

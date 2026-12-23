@@ -42,10 +42,18 @@ func TestImportIDIsNoWayIntoAPod(t *testing.T) {
 // lostStore has users without access to any Pod, as an owner whose Pod was handed over.
 type lostStore struct {
 	*failingClearStore
-	lost string
+	lost  string
+	err   error
+	check func(userID, podID string) // before each check
 }
 
 func (s *lostStore) CheckPodAccess(ctx context.Context, userID, podID string, role model.PodRole) (bool, error) {
+	if s.check != nil {
+		s.check(userID, podID)
+	}
+	if s.err != nil {
+		return false, s.err
+	}
 	if userID == s.lost {
 		return false, nil
 	}
@@ -141,6 +149,78 @@ func TestImportTextsNeedAccess(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestImportIsClaimedAfterTheCheck: while an upload without access is being refused, its
+// id is as free as before.
+func TestImportIsClaimedAfterTheCheck(t *testing.T) {
+	b := newBootAPI(t)
+	b.newPod(model.Pod{ID: "victim"})
+	checks := 0
+	st := &lostStore{failingClearStore: b.fst}
+	st.check = func(userID, podID string) {
+		if userID != "u-outsider" || podID != "victim" {
+			return
+		}
+		checks++
+		b.do("outsider", http.MethodGet, "/api/imports/"+importID1, "", 404)
+	}
+	b.serveWith(st, b.sb)
+	b.do("outsider", http.MethodPost, "/api/pods/victim/workspace/import?import_id="+importID1, "x", 404)
+	if checks == 0 {
+		t.Error("the access was not checked")
+	}
+}
+
+// TestRefusedImportLeavesTheIDFree: refused for a busy Pod, to one who may import.
+func TestRefusedImportLeavesTheIDFree(t *testing.T) {
+	b := newBootAPI(t)
+	body := archive(`{"pod":{}}`, map[string]string{"a": "a"})
+	b.sb.extracting = func() {
+		b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import?import_id="+importID2, body, 409)
+	}
+	b.importTo("p1", body, 200)
+	b.do("owner", http.MethodPost, "/api/pods?import_id="+importID2, `{"display_name":"Box"}`, 201)
+}
+
+// TestImportAccessThatCannotBeChecked: no texts, but nobody is told that they lost the
+// Pod; they get the reason when they ask later.
+func TestImportAccessThatCannotBeChecked(t *testing.T) {
+	b := newBootAPI(t)
+	st := &lostStore{failingClearStore: b.fst}
+	b.serveWith(st, b.sb)
+	b.sb.lateErr = errors.New("bad file private-name.txt")
+	b.sb.extracting = func() { st.err = errors.New("disk I/O error") }
+	_, owner, stop := b.hub.SubscribeClient("u-owner")
+	defer stop()
+	const path = "/api/pods/p1/workspace/import?import_id=" + importID1
+	neutral := func(what, s string) {
+		t.Helper()
+		if !strings.Contains(s, "could not be checked") || strings.Contains(s, "no longer") || strings.Contains(s, "private") {
+			t.Errorf("%s: %s", what, s)
+		}
+	}
+	neutral("answer", string(b.do("owner", http.MethodPost, path, archive(`{"pod":{}}`, map[string]string{"a": "a"}), 500)))
+	if ev := importEnds(owner); len(ev) != 1 {
+		t.Errorf("events %+v", ev)
+	} else {
+		neutral("event", ev[0].Error)
+	}
+	neutral("GET", string(b.do("owner", http.MethodGet, "/api/imports/"+importID1, "", 200)))
+	st.err = nil
+	if s := string(b.do("owner", http.MethodGet, "/api/imports/"+importID1, "", 200)); !strings.Contains(s, "private-name.txt") {
+		t.Errorf("later: %s", s)
+	}
+}
+
+// TestImportStoppedByItsLimit: said without the program's own words.
+func TestImportStoppedByItsLimit(t *testing.T) {
+	b := newBootAPI(t)
+	b.sb.gate, b.sb.lateErr = b.srv, context.DeadlineExceeded
+	s := string(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import", archive(`{"pod":{}}`, map[string]string{"a": "a"}), 500))
+	if !strings.Contains(s, "The restore took too long and was stopped.") || strings.Contains(s, "deadline") {
+		t.Errorf("%s", s)
 	}
 }
 
