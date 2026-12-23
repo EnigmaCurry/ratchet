@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -171,11 +172,30 @@ func (s *Server) publishBootStatus(ctx context.Context, pod model.Pod) {
 	}()
 }
 
+// changePodPolicy saves a Pod's new policy with save and then settles its
+// start-up files, one change per Pod at a time: a slow "off" must not drop the
+// approvals and cards of the "all" that follows it.
+func (s *Server) changePodPolicy(ctx context.Context, podID string, next *model.PodBashApprovalPolicy, save func() (model.Pod, error)) (model.Pod, error) {
+	mu, _ := s.podPolicyMu.LoadOrStore(podID, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	before, err := s.deps.Store.GetPod(ctx, podID)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	updated, err := save()
+	if err != nil {
+		return updated, err
+	}
+	s.bootFilesOnPolicyChange(ctx, updated, before.BashApprovalPolicy, next)
+	return updated, nil
+}
+
 // bootFilesOnPolicyChange runs after a Pod's policy went from prev to next.
 // Turning mode "all" on approves nothing: the owner is asked at once about each
 // start-up file of the running container, and what these have started keeps
 // running. A sleeping Pod is not started for this; its next start asks. Outside
-// of mode "all" nothing is approved and nothing waits.
+// of mode "all" nothing is approved and nothing waits. Called by changePodPolicy.
 func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, prev, next *model.PodBashApprovalPolicy) {
 	st := s.bootStore()
 	if st == nil || gatesBoot(prev) == gatesBoot(next) {
@@ -193,6 +213,9 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 	}
 	if err := st.ClearPodBootFiles(ctx, pod.ID); err != nil {
 		log.Printf("ratchet [WARN] pod %s: drop approved startup files: %v", pod.Slug, err)
+		if ok {
+			sb.NoteBootDecision(rctx, pod, heldState(next)) // cards' approvals end all the same
+		}
 		return
 	}
 	if !ok {
@@ -200,11 +223,10 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 	}
 	// What the Pod's status and services say of files held before is over.
 	defer s.publishBootStatus(ctx, pod)
+	sb.NoteBootDecision(rctx, pod, heldState(next))
 	if !gatesBoot(next) {
-		sb.NoteBootDecision(rctx, pod, "")
 		return
 	}
-	sb.NoteBootDecision(rctx, pod, model.BootHeldPending)
 	files, cid, err := sb.ReadBootFiles(rctx, pod)
 	if err != nil {
 		s.logBoot("warn", pod, "Startup files could not be read when approval mode \"all\" was turned on: the next start asks about them", err.Error())
@@ -230,6 +252,15 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 			s.logBoot("info", pod, model.BootFilePath(f.Kind)+" needs approval "+when+" (approval mode \"all\" was turned on)", "sha256 "+f.SHA256())
 		}
 	}
+}
+
+// heldState is what NoteBootDecision gets for a file held before the policy
+// became next.
+func heldState(next *model.PodBashApprovalPolicy) string {
+	if gatesBoot(next) {
+		return model.BootHeldPending
+	}
+	return ""
 }
 
 // bootText is content for the card. With escape every byte that is not UTF-8 is

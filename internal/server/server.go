@@ -96,6 +96,8 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 
+	podPolicyMu sync.Map // Pod ID -> *sync.Mutex (changePodPolicy)
+
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
 	podPronMu     sync.Mutex
@@ -1708,13 +1710,16 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
-	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
+	save := func() (model.Pod, error) { return s.deps.Store.UpdatePod(r.Context(), req) }
+	var updated model.Pod
+	if body.BashApprovalPolicy != nil {
+		updated, err = s.changePodPolicy(r.Context(), req.ID, req.BashApprovalPolicy, save)
+	} else {
+		updated, err = save()
+	}
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
-	}
-	if body.BashApprovalPolicy != nil {
-		s.bootFilesOnPolicyChange(r.Context(), updated, existing.BashApprovalPolicy, req.BashApprovalPolicy)
 	}
 	if updated.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)

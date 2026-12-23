@@ -476,6 +476,47 @@ func TestBootFileHeldBeforeTheModeWasOff(t *testing.T) {
 	}
 }
 
+// TestBootModeChangesOneAtATime (the security checker's case): off and on at
+// once, and the engine is slow for "off". Its clear must not come after the cards
+// of "all", whichever of the two routes sets the mode.
+func TestBootModeChangesOneAtATime(t *testing.T) {
+	for _, route := range []string{"/api/pods/p1/bash-approval-policy", "/api/pods/p1"} {
+		b := newBootAPI(t)
+		b.sb.set("c1", nil, shFile("A"))
+		b.setMode("p1", "all")
+		body := `{"mode":"all","rules":[]}`
+		if route == "/api/pods/p1" {
+			body = `{"display_name":"x","bash_approval_policy":` + body + `}`
+		}
+		code := make(chan int, 1)
+		b.sb.kept = func() {
+			b.sb.kept = nil
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				req := httptest.NewRequest(http.MethodPut, route, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Forwarded-User", "u-owner")
+				rec := httptest.NewRecorder()
+				b.srv.ServeHTTP(rec, req)
+				code <- rec.Code
+			}()
+			select {
+			case <-done:
+			case <-time.After(300 * time.Millisecond): // it waits for this change
+			}
+		}
+		b.setMode("p1", "off")
+		if c := <-code; c != 200 {
+			t.Fatalf("%s: %d", route, c)
+		}
+		gated, err := b.srv.BootGated(context.Background(), b.pod)
+		if l := b.list("p1"); err != nil || !gated || len(l.Approvals) != 1 {
+			t.Fatalf("%s: mode all %v (%v), cards %+v", route, gated, err, l.Approvals)
+		}
+	}
+}
+
 // TestBootFileThatCannotBeApproved: the owner sees it in the dialog and the
 // count, not only in the Pod's status.
 func TestBootFileThatCannotBeApproved(t *testing.T) {
