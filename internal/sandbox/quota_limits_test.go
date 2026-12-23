@@ -275,6 +275,12 @@ func TestEngineRoundingIsNoRaise(t *testing.T) {
 			f.mu.Unlock()
 		}
 	}
+	if err := m.ResetPodVM(context.Background(), pods[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnsurePodResources(context.Background(), pods[0]); err != nil {
+		t.Errorf("the sixth, started again: %v", err)
+	}
 	for _, pod := range pods {
 		if err := m.ApplyPodLimits(context.Background(), pod); err != nil {
 			t.Fatal(err)

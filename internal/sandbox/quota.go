@@ -470,8 +470,9 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cpus 
 }
 
 // pruneStoppedPods drops the entries of owner's Pods, except selfKey, whose
-// container is gone or stopped for good (containerStopped), so a crashed one never counts against the quota for
-// good. One the engine says nothing about counts as running.
+// container is gone or stopped for good (containerStopped), so a crashed one does not
+// count against the quota for ever. One the engine says nothing about counts as
+// running.
 func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey string) {
 	m.runningMu.Lock()
 	others := map[string]runningPodUsage{}
