@@ -275,11 +275,60 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 		fmt.Fprintf(out, "  %s\n", cnameLine)
 		fmt.Fprintf(out, "\nVerify propagation with:\n  ratchet --env-file %s tls acme-dns check\n", opt.EnvFile)
 	}
-	fmt.Fprintln(out, "\nNext steps:")
-	fmt.Fprintf(out, "  1. ratchet --env-file %s doctor\n", opt.EnvFile)
-	fmt.Fprintf(out, "  2. ratchet service systemd --env-file %s --data-dir %s\n", opt.EnvFile, opt.DataDir)
-	fmt.Fprintf(out, "  3. ratchet --env-file %s serve\n", opt.EnvFile)
+	envFile := opt.EnvFile
+	if abs, err := filepath.Abs(envFile); err == nil {
+		envFile = abs
+	}
+	printNextSteps(out, os.Geteuid() == 0, envFile, opt.DataDir)
 	return nil
+}
+
+// printNextSteps prints how to go on after `ratchet init`, as in "Option A" of
+// docs/setup.md. Root is setting up the system service, which runs as another
+// user: a plain doctor would create the database as root, and the service could
+// not write to it.
+func printNextSteps(out io.Writer, root bool, envFile, dataDir string) {
+	env, data := shellQuote(envFile), shellQuote(dataDir)
+	if root {
+		fmt.Fprintf(out, `
+Next steps, for a system service (see "Option A" in docs/setup.md):
+  1. Create the service's user, if you have not yet, and give it the data directory:
+       useradd --system --user-group --home-dir %[2]s --shell /usr/sbin/nologin ratchet
+       usermod -aG docker ratchet
+       install -d -o ratchet -g ratchet -m 750 %[2]s
+       chown -R ratchet:ratchet %[2]s
+  2. Check the setup as that user (not as root, which would own the new database):
+       systemd-run --collect --pipe --wait --uid=ratchet -p EnvironmentFile=%[1]s /usr/local/bin/ratchet doctor
+  3. Install and start the service:
+       ratchet service systemd --env-file %[1]s --output /etc/systemd/system/ratchet.service
+       systemctl daemon-reload
+       systemctl enable --now ratchet
+`, env, data)
+		return
+	}
+	fmt.Fprintf(out, `
+Next steps:
+  1. Check the setup:
+       ratchet --env-file %[1]s doctor
+  2. Install and start a systemd --user service:
+       mkdir -p ~/.config/systemd/user
+       ratchet service systemd --user --env-file %[1]s --output ~/.config/systemd/user/ratchet.service
+       systemctl --user daemon-reload
+       systemctl --user enable --now ratchet
+     or run it in the foreground:
+       ratchet --env-file %[1]s serve
+`, env)
+}
+
+// shellQuote quotes s for a POSIX shell when it needs it.
+func shellQuote(s string) string {
+	plain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./:@%+=,-", r)
+	}
+	if s != "" && strings.TrimFunc(s, plain) == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // checkEnvFileValues refuses control characters in the options that go into the

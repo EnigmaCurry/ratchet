@@ -311,6 +311,56 @@ func TestServiceSystemdOutput(t *testing.T) {
 	}
 }
 
+// TestInitNextSteps: root is told to run doctor as the service's user, never
+// plainly (that would create a root-owned database); anyone else gets the
+// --user service.
+func TestInitNextSteps(t *testing.T) {
+	var root, user bytes.Buffer
+	printNextSteps(&root, true, "/etc/ratchet/ratchet.env", "/var/lib/ratchet")
+	printNextSteps(&user, false, "/home/me/my conf/ratchet.env", "/home/me/data")
+	for _, tc := range []struct {
+		name, got  string
+		want, deny []string
+	}{
+		{"root", root.String(), []string{
+			"chown -R ratchet:ratchet /var/lib/ratchet\n",
+			"systemd-run --collect --pipe --wait --uid=ratchet -p EnvironmentFile=/etc/ratchet/ratchet.env /usr/local/bin/ratchet doctor\n",
+			"ratchet service systemd --env-file /etc/ratchet/ratchet.env --output /etc/systemd/system/ratchet.service\n",
+			"systemctl enable --now ratchet\n",
+		}, []string{"ratchet --env-file", "--user ", " serve"}},
+		{"user", user.String(), []string{
+			"ratchet --env-file '/home/me/my conf/ratchet.env' doctor\n",
+			"mkdir -p ~/.config/systemd/user\n",
+			"ratchet service systemd --user --env-file '/home/me/my conf/ratchet.env' --output ~/.config/systemd/user/ratchet.service\n",
+			"systemctl --user enable --now ratchet\n",
+			"ratchet --env-file '/home/me/my conf/ratchet.env' serve\n",
+		}, []string{"useradd", "systemd-run", "/etc/systemd"}},
+	} {
+		for _, w := range tc.want {
+			if !strings.Contains(tc.got, w) {
+				t.Errorf("%s: missing %q in:\n%s", tc.name, w, tc.got)
+			}
+		}
+		for _, d := range tc.deny {
+			if strings.Contains(tc.got, d) {
+				t.Errorf("%s: unexpected %q in:\n%s", tc.name, d, tc.got)
+			}
+		}
+	}
+
+	// init prints the form for whoever runs it.
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "ratchet.env")
+	var got, want bytes.Buffer
+	if err := executeInit(context.Background(), initOptions{EnvFile: envPath, DataDir: dir, TLSMode: "selfsigned", AuthMode: "fido", NonInteract: true}, strings.NewReader(""), &got); err != nil {
+		t.Fatal(err)
+	}
+	printNextSteps(&want, os.Geteuid() == 0, envPath, dir)
+	if !strings.HasSuffix(got.String(), want.String()) {
+		t.Errorf("init printed:\n%s\nwant it to end with:\n%s", got.String(), want.String())
+	}
+}
+
 func TestRunDoctorChecks(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{
