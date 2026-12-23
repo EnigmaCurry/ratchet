@@ -91,7 +91,11 @@ func (s *Server) CheckBoot(ctx context.Context, pod model.Pod, containerID strin
 		s.logBoot("info", pod, fmt.Sprintf("%s was not run: %s (approval mode \"all\")", model.BootFilePath(f.Kind), why), "sha256 "+f.SHA256())
 	}
 	if v.Changed {
-		s.publishBootApprovalCount(ctx, pod.ID)
+		var asked []string
+		if v.Held != "" {
+			asked = []string{model.BootFilePath(f.Kind)}
+		}
+		s.publishBootApprovalCount(ctx, pod.ID, asked...)
 	}
 	return v, nil
 }
@@ -140,16 +144,19 @@ func (s *Server) pendingBootApprovalCounts(ctx context.Context) map[string]int {
 type podBootApprovalCountPayload struct {
 	ID                       string `json:"id"`
 	PendingBootApprovalCount int    `json:"pending_boot_approval_count"`
+	// Asked are the paths of the files that are new to the owner.
+	Asked []string `json:"boot_files_asked,omitempty"`
 }
 
 // publishBootApprovalCount tells open tabs how many start-up files wait. It
-// carries no file content: every member of the Pod gets it.
-func (s *Server) publishBootApprovalCount(ctx context.Context, podID string) {
+// carries no file content: every member of the Pod gets it. asked are the paths
+// of the files that have just been put up.
+func (s *Server) publishBootApprovalCount(ctx context.Context, podID string, asked ...string) {
 	if s.deps.Hub == nil {
 		return
 	}
 	s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: podID,
-		Payload: podBootApprovalCountPayload{ID: podID, PendingBootApprovalCount: s.pendingBootApprovalCounts(ctx)[podID]}})
+		Payload: podBootApprovalCountPayload{ID: podID, PendingBootApprovalCount: s.pendingBootApprovalCounts(ctx)[podID], Asked: asked}})
 }
 
 // publishBootStatus publishes the Pod's container status in the background: a
@@ -174,17 +181,18 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 	}
 	// The policy is saved: finish although the client may go away.
 	ctx = context.WithoutCancel(ctx)
-	defer s.publishBootApprovalCount(ctx, pod.ID)
+	var asked []string
+	defer func() { s.publishBootApprovalCount(ctx, pod.ID, asked...) }()
+	sb, ok := s.deps.Sandbox.(bootSandbox)
+	rctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
+	defer cancel()
 	if err := st.ClearPodBootFiles(ctx, pod.ID); err != nil {
 		log.Printf("ratchet [WARN] pod %s: drop approved startup files: %v", pod.Slug, err)
 		return
 	}
-	sb, ok := s.deps.Sandbox.(bootSandbox)
 	if !ok {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
-	defer cancel()
 	// What the Pod's status and services say of files held before is over.
 	defer s.publishBootStatus(ctx, pod)
 	if !gatesBoot(next) {
@@ -208,6 +216,7 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 		case err != nil:
 			s.logBoot("warn", pod, model.BootFilePath(f.Kind)+" could not be put up for approval: the next start asks about it", err.Error())
 		case v.Held != "":
+			asked = append(asked, model.BootFilePath(f.Kind))
 			s.logBoot("info", pod, model.BootFilePath(f.Kind)+" needs approval before the next Pod start (approval mode \"all\" was turned on)", "sha256 "+f.SHA256())
 		}
 	}

@@ -216,7 +216,7 @@ func TestBootApprovalDecisions(t *testing.T) {
 	for ev.Type == "pod_vm_status" { // of setMode, in the background
 		ev = <-events
 	}
-	if raw, _ := json.Marshal(ev.Payload); ev.Type != "pod_updated" || ev.PodID != "p1" || string(raw) != `{"id":"p1","pending_boot_approval_count":1}` {
+	if raw, _ := json.Marshal(ev.Payload); ev.Type != "pod_updated" || ev.PodID != "p1" || string(raw) != `{"id":"p1","pending_boot_approval_count":1,"boot_files_asked":["/workspace/etc/bootstrap.sh"]}` {
 		t.Fatalf("event %s %s", ev.Type, raw)
 	}
 	ask := b.list("p1").Approvals[0]
