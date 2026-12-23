@@ -1767,7 +1767,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		} else if egressPolicyProvided {
 			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
 				s.restorePodEgressPolicy(r.Context(), existing.ID, existing.EgressPolicy)
-				writeError(w, foreignStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
+				writeError(w, conflictStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
 		}
@@ -1944,7 +1944,7 @@ func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request)
 	// Recreate the volume FIRST: if it fails (e.g. 409 ErrForeignInstance) the
 	// chat history and child tasks are left untouched.
 	if err := resetter.RecreatePodWorkspace(r.Context(), pod); err != nil {
-		writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
+		writeError(w, conflictStatus(err, http.StatusInternalServerError), err.Error())
 		return
 	}
 
@@ -2188,7 +2188,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
-			writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
+			writeError(w, conflictStatus(err, http.StatusInternalServerError), err.Error())
 			return
 		}
 	}
@@ -2335,12 +2335,12 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Sandbox.KillPodPID(r.Context(), pod, pid, req.Signal); err != nil {
-		writeError(w, foreignStatus(err, http.StatusBadRequest), err.Error())
+		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
 	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
 	if err != nil {
-		writeError(w, foreignStatus(err, http.StatusBadRequest), err.Error())
+		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
 	if s.deps.Hub != nil {
@@ -5391,12 +5391,12 @@ func isNotFoundError(err error) bool {
 	return errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrNotFound)
 }
 
-// foreignStatus is http.StatusConflict for an error that refuses a Pod
+// conflictStatus is http.StatusConflict for an error that refuses a Pod
 // resource labelled for another Ratchet instance (sandbox.ErrForeignInstance,
-// backlog #139), else def: the user is told what is in the way, and it is
-// not logged as a server fault.
-func foreignStatus(err error, def int) int {
-	if errors.Is(err, sandbox.ErrForeignInstance) {
+// backlog #139) or a Pod that is being deleted, else def: the user is told what
+// is in the way, and it is not logged as a server fault.
+func conflictStatus(err error, def int) int {
+	if errors.Is(err, sandbox.ErrForeignInstance) || errors.Is(err, model.ErrPodDeleted) {
 		return http.StatusConflict
 	}
 	return def

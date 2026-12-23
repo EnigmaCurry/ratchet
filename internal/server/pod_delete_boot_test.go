@@ -105,6 +105,18 @@ func TestImportIntoADeletedPodSaysSo(t *testing.T) {
 	}
 }
 
+// TestResetOfADeletedPodSaysSo: the sandbox's refusal is a conflict.
+func TestResetOfADeletedPodSaysSo(t *testing.T) {
+	b := newBootAPI(t)
+	b.sb.recreateErr, b.sb.resetErr = model.ErrPodDeleted, model.ErrPodDeleted
+	for _, path := range []string{"/workspace/reset", "/vm/reset"} {
+		raw := b.do("owner", http.MethodPost, "/api/pods/p1"+path, "", http.StatusConflict)
+		if !strings.Contains(string(raw), "being deleted") {
+			t.Errorf("%s: answer %s", path, raw)
+		}
+	}
+}
+
 // TestImportCutOffByADelete: the same once its settings are stored, and nothing
 // is said of settings that stay.
 func TestImportCutOffByADelete(t *testing.T) {
