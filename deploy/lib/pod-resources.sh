@@ -64,13 +64,15 @@ pr_read_id() {
 
 # pr_quadlet_data_dirs UNIT — print the host directory a ratchet.container
 # Quadlet unit mounts at /data, %h expanded (nothing without such a line).
+# systemd ignores spaces around the "=".
 pr_quadlet_data_dirs() {
     local line src
     [[ -r "$1" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
-        case "$line" in
-            Volume=*:/data|Volume=*:/data:*)
-                src="${line#Volume=}"
+        [[ "$line" =~ ^[[:space:]]*Volume[[:space:]]*=(.*)$ ]] || continue
+        src="$(pr_trim "${BASH_REMATCH[1]}")"
+        case "$src" in
+            *:/data|*:/data:*)
                 src="${src%%:/data*}"
                 printf '%s\n' "${src//%h/$HOME}" ;;
         esac

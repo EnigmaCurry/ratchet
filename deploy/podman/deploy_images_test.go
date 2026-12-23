@@ -7,6 +7,21 @@ import (
 	"testing"
 )
 
+// installUnit writes a ratchet.container Quadlet unit with the given Volume
+// line under a fresh home directory, which it returns.
+func installUnit(t *testing.T, volumeLine string) string {
+	t.Helper()
+	home := t.TempDir()
+	units := filepath.Join(home, ".config/containers/systemd")
+	if err := os.MkdirAll(units, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(units, "ratchet.container"), []byte("[Container]\n"+volumeLine+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
 // twoInstances is what an engine shared by instances mine and other holds:
 // Pod resources and extra-packages images of each, an unlabelled image from
 // before the label, and an image that only inherited mine's label.
@@ -249,40 +264,52 @@ func TestDeployImageRegistries(t *testing.T) {
 
 // TestDeployPodmanRefusesOtherQuadletStack (#175): the Quadlet unit names are
 // fixed, so an env file for a trial instance must not stop and remove the
-// units of the stack that is really installed, with another data dir.
+// units of the stack that is really installed, with another data dir or one
+// that cannot be told. Its own data dir is recognised however it is spelled.
 func TestDeployPodmanRefusesOtherQuadletStack(t *testing.T) {
-	for _, action := range []string{"destroy", "reset"} {
-		for _, same := range []bool{false, true} {
-			name := action + " other"
-			if same {
-				name = action + " same"
-			}
-			t.Run(name, func(t *testing.T) {
-				home := t.TempDir()
+	const other, unknown = "it is another instance's; refusing to ", "it could be another instance's"
+	for name, tc := range map[string]struct {
+		volume  string // the unit's Volume line, DATA being this instance's dir; "" for no unit
+		dataDir string // RATCHET_PODMAN_DATA_DIR, likewise (default DATA)
+		refused string
+	}{
+		"other":                {"Volume=%h/real:/data:Z", "", other},
+		"other, spaces":        {" Volume = /other:/data ", "", other},
+		"no data volume":       {"Volume=/other:/elsewhere", "", unknown},
+		"no unit":              {"", "", unknown},
+		"same":                 {"Volume=DATA:/data:Z", "", ""},
+		"same, spaces":         {"Volume = DATA:/data", "", ""},
+		"same, trailing slash": {"Volume=DATA:/data", "DATA/", ""},
+		"same, unit symlink":   {"Volume=LINK:/data", "", ""},
+	} {
+		for _, action := range []string{"destroy", "reset"} {
+			t.Run(action+" "+name, func(t *testing.T) {
 				trial := instance(t, "trial-id", nil)
-				unitDir := "%h/real"
-				if same {
-					unitDir = trial
-				}
-				units := filepath.Join(home, ".config/containers/systemd")
-				if err := os.MkdirAll(units, 0o755); err != nil {
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(trial, link); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(units, "ratchet.container"), []byte("[Container]\nVolume="+unitDir+":/data:Z\n"), 0o600); err != nil {
-					t.Fatal(err)
+				expand := strings.NewReplacer("DATA", trial, "LINK", link).Replace
+				home := t.TempDir()
+				if tc.volume != "" {
+					home = installUnit(t, expand(tc.volume))
+				}
+				dataDir := trial
+				if tc.dataDir != "" {
+					dataDir = expand(tc.dataDir)
 				}
 				removed, _, out, err := deployRun(t, cleanRun{
 					home:      home,
 					resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-pod-t-1", "trial-id"}},
 					labels:    map[string]string{"ratchet": "PODMAN_SYSTEMD_UNIT=ratchet.service\n"},
-				}, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+trial+"\n", action)
-				if same {
+				}, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+dataDir+"\n", action)
+				if tc.refused == "" {
 					if err != nil || !set(removed)["container ratchet-pod-t-1"] {
 						t.Errorf("own stack: %v, removed %v\n%s", err, removed, out)
 					}
 					return
 				}
-				if err == nil || !strings.Contains(out, "it is another instance's; refusing to "+action) || len(removed) != 0 {
+				if err == nil || !strings.Contains(out, tc.refused) || len(removed) != 0 {
 					t.Errorf("not refused: %v, removed %v\n%s", err, removed, out)
 				}
 				if _, err := os.Stat(filepath.Join(trial, "instance-id")); err != nil {

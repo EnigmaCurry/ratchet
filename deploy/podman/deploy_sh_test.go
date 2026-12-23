@@ -211,8 +211,9 @@ func TestDeployPodmanResetSelectsOnlyThisInstance(t *testing.T) {
 // stack's fixed names exactly, not every ratchet* container (the old
 // '^(ratchet|...' pattern matched any name starting with "ratchet").
 func TestDeployPodmanDestroyExactFixedNames(t *testing.T) {
-	_, _, envFile := podmanProd(t, nil, nil, "dev-id")
+	prod, _, envFile := podmanProd(t, nil, nil, "dev-id")
 	removed, kept, out, err := deployRun(t, cleanRun{
+		home: installUnit(t, "Volume="+prod+":/data"),
 		resources: []res{
 			{"container", "ratchet", ""}, {"container", "ratchet-phonon", ""}, {"container", "ratchet-socket-proxy", ""},
 			{"network", "ratchet-net", ""}, {"network", "ratchet-control", ""}, {"volume", "ratchet-phonon-cache", ""},

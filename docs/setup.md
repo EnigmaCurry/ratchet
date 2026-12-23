@@ -483,7 +483,8 @@ removes the `ratchet`/`ratchet-phonon`/`ratchet-transcribe`/`ratchet-socket-prox
 containers only when Quadlet manages them (else it also keeps the
 `ratchet-net` and `ratchet-control` networks and the Phonon model cache, which
 the other stack shares). Both also refuse when the installed Quadlet units use
-another data directory than the one being destroyed or reset.
+another data directory than the one being destroyed or reset, or when it
+cannot be told which one a Quadlet-managed stack uses.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor

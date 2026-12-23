@@ -119,18 +119,31 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
     }
     # podman_refuse_other_stack — refuse when the installed Quadlet units (whose
     # names are fixed, so there is one stack per user) run another data
-    # directory: stopping and removing them would take down that instance.
+    # directory, or one that cannot be told: stopping and removing them would
+    # take down that instance.
     podman_refuse_other_stack() {
-        local unit_dir want have
+        local unit_dir want have n found="false" unit="$QUADLET_DIR/ratchet.container"
         want="$(pr_real "$DATA_DIR")"
         while IFS= read -r unit_dir; do
+            found="true"
             have="$(pr_real "$unit_dir")"
             if [[ "${have:-${unit_dir%/}}" != "${want:-${DATA_DIR%/}}" ]]; then
                 echo "Error: the installed Quadlet stack keeps its data in ${unit_dir}, not ${DATA_DIR}: it is another instance's; refusing to ${ACTION}." >&2
                 echo "       Set RATCHET_PODMAN_DATA_DIR=${unit_dir} to ${ACTION} that instance." >&2
                 exit 1
             fi
-        done < <(pr_quadlet_data_dirs "$QUADLET_DIR/ratchet.container")
+        done < <(pr_quadlet_data_dirs "$unit")
+        [[ "$found" == "false" ]] || return 0
+        if [[ -e "$unit" ]]; then
+            echo "Error: cannot tell which data directory the installed Quadlet stack uses (no Volume=DIR:/data in ${unit}); refusing to ${ACTION}: it could be another instance's." >&2
+            exit 1
+        fi
+        for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
+            [[ -n "$(pr_label_of container "$n" PODMAN_SYSTEMD_UNIT)" ]] || continue
+            echo "Error: container ${n} is managed by Quadlet but ${unit} is missing, so its data directory cannot be told; refusing to ${ACTION}: it could be another instance's." >&2
+            echo "       If it is this instance's, remove it first: podman rm -f ${n}" >&2
+            exit 1
+        done
     }
     podman_list_pods() {
         local n
