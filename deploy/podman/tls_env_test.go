@@ -186,3 +186,43 @@ func TestInstallRefusesFilesModeWithoutPaths(t *testing.T) {
 		t.Errorf("acme-alpn install: %v\n%s", err, out)
 	}
 }
+
+// TestConfigAsksForTLSFiles (#171): `just config` writes both paths in files
+// mode, keeping earlier values, and leaves them out of the other modes.
+func TestConfigAsksForTLSFiles(t *testing.T) {
+	run := func(t *testing.T, env string) string {
+		t.Helper()
+		dir := t.TempDir()
+		envPath := filepath.Join(dir, ".env")
+		if err := os.WriteFile(envPath, []byte(env), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script, _ := filepath.Abs("../../scripts/config.sh")
+		cmd := exec.Command("bash", script, "--defaults")
+		cmd.Dir = dir
+		for _, name := range []string{"docker", "podman", "systemctl"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "ENV_FILE=" + envPath,
+			"DOCKER_CONTEXT=default", "RATCHET_SKIP_PROBE=1"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("config.sh: %v\n%s", err, out)
+		}
+		got, err := os.ReadFile(envPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(got)
+	}
+	got := run(t, "RATCHET_RUNTIME=podman\nRATCHET_TLS_MODE=files\nRATCHET_TLS_KEY_FILE=/data/tls/mine.key\n")
+	for _, want := range []string{"RATCHET_TLS_CERT_FILE=/data/tls/fullchain.pem\n", "RATCHET_TLS_KEY_FILE=/data/tls/mine.key\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf(".env missing %q:\n%s", want, got)
+		}
+	}
+	if got := run(t, "RATCHET_RUNTIME=podman\nRATCHET_TLS_MODE=acme-dns\n"); strings.Contains(got, "RATCHET_TLS_CERT_FILE") {
+		t.Errorf("acme-dns wrote a certificate path:\n%s", got)
+	}
+}

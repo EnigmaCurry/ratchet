@@ -140,6 +140,15 @@ ask_var() {
     dotenv_set "$ENV_FILE" "$key" "$answer"
 }
 
+# ask_required — ask_var, repeated until the answer is not blank.
+ask_required() {
+    while :; do
+        ask_var "$@"
+        [[ -z "$(dotenv_get "$ENV_FILE" "$1")" ]] || return 0
+        printf '  ! %s cannot be empty\n' "$1" >&2
+    done
+}
+
 ask_secret() {
     local key="$1" prompt="$2"
     local current answer hint
@@ -348,8 +357,18 @@ ask_var "RATCHET_TRAEFIK_HOST" \
     "$DEFAULT_TRAEFIK_HOST"
 
 ask_var "RATCHET_TLS_MODE" \
-    "In-app TLS mode (acme-alpn | acme-dns | files | selfsigned)" \
+    "In-app TLS mode (acme-alpn | acme-dns | files | selfsigned). ACME is recommended; files uses your own certificate, for a private CA or a host that cannot use ACME" \
     "acme-alpn"
+
+CHOSEN_TLS="$(dotenv_get "$ENV_FILE" "RATCHET_TLS_MODE")"
+if [[ "${CHOSEN_TLS,,}" == "files" ]]; then
+    ask_required "RATCHET_TLS_CERT_FILE" \
+        "PEM certificate chain, as a path inside the container (/data is the instance data volume)" \
+        "/data/tls/fullchain.pem"
+    ask_required "RATCHET_TLS_KEY_FILE" \
+        "PEM private key, as a path inside the container" \
+        "/data/tls/privkey.pem"
+fi
 
 ask_var "RATCHET_ACME_EMAIL" \
     "Email address for Let's Encrypt ACME account (recommended for acme-alpn/acme-dns)" \
@@ -512,6 +531,17 @@ if [[ "${FINAL_TLS:-}" == "acme-dns" ]]; then
     printf '   just acme-dns check\n'
     printf '   just restart\n\n'
     printf 'Run `just acme-dns` at any time to print the record again.\n\n'
+fi
+if [[ "${FINAL_TLS,,}" == "files" ]]; then
+    printf 'TLS mode is files: these must exist, readable by the user Ratchet runs as,\n'
+    printf 'before you install, or the container keeps restarting:\n\n'
+    printf '   %s\n' "$(dotenv_get "$ENV_FILE" "RATCHET_TLS_CERT_FILE")" "$(dotenv_get "$ENV_FILE" "RATCHET_TLS_KEY_FILE")"
+    if [[ "$RUNTIME" == "podman" ]]; then
+        printf '\nThese are paths inside the container; /data is %s on this host.\n' "$(dotenv_get "$ENV_FILE" "RATCHET_PODMAN_DATA_DIR")"
+    else
+        printf '\nThese are paths inside the container; /data is the ratchet-data volume.\n'
+    fi
+    printf 'See "Using your own certificate" in docs/setup.md.\n\n'
 fi
 FINAL_PREVIEW="$(dotenv_get "$ENV_FILE" "RATCHET_PREVIEW_DOMAIN")"
 if [[ -n "${FINAL_PREVIEW:-}" ]]; then
