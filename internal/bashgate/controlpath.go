@@ -472,10 +472,11 @@ var fileWriters = func() map[string]bool {
 	return m
 }()
 
-// writesFiles also knows the writing subcommands of git, go, cargo and kubectl.
+// writesFiles also knows the writing subcommands of git, go, cargo and kubectl,
+// and the forms in which sort, uniq, shuf and iconv write.
 // Nobody reads the options in front of the subcommand of go and cargo, so behind
-// one any word counts, and so does any that is not fixed text. (git asks for those
-// by itself.)
+// one any word counts, and so does any that is not fixed text. (git and
+// kubectl ask for those by themselves.)
 func writesFiles(prog string, words []parsedWord) bool {
 	switch prog {
 	case "git":
@@ -502,11 +503,9 @@ func writesFiles(prog string, words []parsedWord) bool {
 	case "sort", "uniq", "shuf", "iconv":
 		return hasOutputForm(prog, words, outputOptionTables[prog])
 	case "kubectl":
-		for _, w := range words[1:] {
-			if w.text == "cp" || !isFixedWord(w) {
-				return true
-			}
-		}
+		// kubectl goes past empty words and a lone - to its subcommand.
+		at := findCLISubcommandIndex(prog, words)
+		return at > 0 && at < len(words) && (words[at].text == "cp" || words[at].text == "" || words[at].text == "-")
 	}
 	return fileWriters[prog]
 }

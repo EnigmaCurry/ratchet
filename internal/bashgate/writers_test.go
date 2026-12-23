@@ -34,7 +34,7 @@ var writerCommands = []string{
 	"git clone https://h/x", "git -C d clone https://h/x", "git worktree list", "go install ./...", "go -C d install ./a", "go \"$X\" ./a", "cargo install a", "cargo +nightly install a",
 	"rename x y a", "link a b", "rcp h:a b", "cpio -i", "bsdtar xf a", "ar x a", "gzip a", "gunzip a.gz", "bzip2 a", "bunzip2 a.bz2", "xz a", "unxz a.xz", "zstd a", "unzstd a.zst",
 	"7z x a", "7za x a", "7zr x a", "zip a b", "dpkg -x a b", "dpkg-deb -x a b", "sort -o b a", "shuf -ob a", "split a", "csplit a 1", "uniq a b", "iconv -o b a", "sort $X", "gsort --outp=b a",
-	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl get $X", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "cargo +nightly $X a", "cargo -q $X a",
+	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl \"\" cp p:/a b", "kubectl - cp p:/a b", "kubectl {cp,x} b", "kubectl --context $X cp p:/a b", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "cargo +nightly $X a", "cargo -q $X a",
 	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
 	"/bin/cp a b", "FOO=1 cp a b", "'cp' a b", "c\"p\" a b",
 }
@@ -111,7 +111,7 @@ func TestAWriterAloneAsks(t *testing.T) {
 	}
 	for _, cmd := range append([]string{
 		"curl -s https://h/x | jq .", "curl -s https://h/x > f", "git status && git diff && git add ./x", "ssh h ls && kubectl get pods", "git pull && make", "go test ./... && git status", "go test $FLAGS ./...", "go test -run \"$T\" ./... && git diff", "cargo test $T && git status", "cargo +nightly test $T",
-		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "du -sh * | sort -h", "git log | sort", "curl -s https://h/x | sort -u", "kubectl get pods",
+		"go vet ./*", "echo x > f", "mkdir -p a/b", "rm a", "make", "cat a", "zcat a.gz", "kubectl logs $POD", "kubectl -n x logs -f \"$POD\"", "kubectl get cp", "for p in $L; do kubectl logs $p; done", "kubectl get pods; kubectl logs \"$POD\" | sort", "git status; kubectl describe pod/$P", "du -sh * | sort -h", "git log | sort", "curl -s https://h/x | sort -u", "kubectl get pods",
 	}, curlPrints...) {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
 			t.Errorf("asks %q: %s", cmd, d.Reason)
