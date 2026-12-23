@@ -84,3 +84,46 @@ func TestPodArchiveBashApprovalPolicyRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("restore with invalid policy: err = %v, want invalid pod archive bash_approval_policy", err)
 	}
 }
+
+// TestPodArchiveKeepsWhatWasSetDuringTheUpload: the Pod as it was before the
+// upload must not be written back.
+func TestPodArchiveKeepsWhatWasSetDuringTheUpload(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	s := &Server{deps: Deps{Store: st, Cfg: config.Config{DataDir: filepath.Join(tmp, "data"), BlobsDir: filepath.Join(tmp, "blobs")}}}
+	archive := podArchiveManifest{Pod: podArchivePodMeta{
+		Env: map[string]string{"FROM": "archive"}, CPULimit: 2,
+		BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeOff},
+	}}
+	for _, before := range []*model.PodBashApprovalPolicy{nil, {Mode: model.BashApprovalModeRules}} {
+		slug := "empty"
+		if before != nil {
+			slug = "rules"
+		}
+		stale, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: slug, DisplayName: "Old", BashApprovalPolicy: before})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := stale
+		now.DisplayName, now.Env = "New", map[string]string{"SET": "meanwhile"}
+		now.BashApprovalPolicy = &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+		if _, err := st.UpdatePod(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.restorePodArchive(ctx, stale, archive); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.GetPod(ctx, stale.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !gatesBoot(got.BashApprovalPolicy) || got.DisplayName != "New" || got.Env["SET"] != "meanwhile" || got.Env["FROM"] != "" || got.CPULimit != 2 {
+			t.Errorf("%s: policy %+v, name %q, env %v, cpu %v", slug, got.BashApprovalPolicy, got.DisplayName, got.Env, got.CPULimit)
+		}
+	}
+}

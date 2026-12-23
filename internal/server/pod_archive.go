@@ -410,6 +410,43 @@ func (s *Server) restorePodArchiveFromWorkspace(ctx context.Context, pod model.P
 	return restored, warns, true, nil
 }
 
+// mergePodArchiveSettings fills the empty settings of a Pod from an archive. It
+// reads the Pod afresh, since the upload can have taken long: what was set
+// meanwhile, the approval mode above all, stays.
+func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta, pkgs []string, egress *model.PodEgressPolicy, bashPolicy *model.PodBashApprovalPolicy) (model.Pod, error) {
+	unlock := s.lockPodPolicy(podID)
+	defer unlock()
+	pod, err := s.deps.Store.GetPod(ctx, podID)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	if len(pod.ExtraPackages) == 0 && len(pkgs) > 0 {
+		pod.ExtraPackages = pkgs
+	}
+	if pod.EgressPolicy == nil {
+		pod.EgressPolicy = egress
+	}
+	if len(pod.Env) == 0 && len(from.Env) > 0 {
+		pod.Env = from.Env
+	}
+	if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
+		pod.DisabledSkills = from.DisabledSkills
+	}
+	if pod.CPULimit == 0 && from.CPULimit > 0 {
+		pod.CPULimit = from.CPULimit
+	}
+	if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
+		pod.MemoryLimitMB = from.MemoryLimitMB
+	}
+	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, pod) }
+	if pod.BashApprovalPolicy == nil && !pod.BashApprovalPolicyUnread && bashPolicy != nil {
+		pod.BashApprovalPolicy = bashPolicy
+		return s.changePodPolicyLocked(ctx, podID, bashPolicy, save)
+	}
+	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
+	return save(ctx)
+}
+
 // restorePodArchive restores Pod settings, blobs, media, and the full bot roster.
 func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, []string, error) {
 	s.rewritePodArchiveSource(&m, pod)
@@ -420,43 +457,26 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid pod archive extra_packages: %w", err)
 	}
-	if len(pod.ExtraPackages) == 0 && len(archivedExtraPkgs) > 0 {
-		pod.ExtraPackages = archivedExtraPkgs
-	}
+	var egress *model.PodEgressPolicy
 	if m.Pod.EgressPolicy != nil {
 		cleanPol, perr := model.NormalizeAndValidateEgressPolicy(m.Pod.EgressPolicy)
 		if perr != nil {
 			return nil, nil, fmt.Errorf("invalid pod archive egress_policy: %w", perr)
 		}
-		if pod.EgressPolicy == nil {
-			pod.EgressPolicy = &cleanPol
-		}
+		egress = &cleanPol
 	}
+	var bashPolicy *model.PodBashApprovalPolicy
 	if m.Pod.BashApprovalPolicy != nil {
 		cleanPol, perr := model.NormalizeAndValidateBashApprovalPolicy(m.Pod.BashApprovalPolicy)
 		if perr != nil {
 			return nil, nil, fmt.Errorf("invalid pod archive bash_approval_policy: %w", perr)
 		}
-		if pod.BashApprovalPolicy == nil {
-			pod.BashApprovalPolicy = &cleanPol
-		}
+		bashPolicy = &cleanPol
 	}
 	if err := model.ValidatePodEnv(m.Pod.Env); err != nil {
 		return nil, nil, fmt.Errorf("invalid pod archive env: %w", err)
 	}
-	if len(pod.Env) == 0 && len(m.Pod.Env) > 0 {
-		pod.Env = m.Pod.Env
-	}
-	if len(pod.DisabledSkills) == 0 && len(m.Pod.DisabledSkills) > 0 {
-		pod.DisabledSkills = m.Pod.DisabledSkills
-	}
-	if pod.CPULimit == 0 && m.Pod.CPULimit > 0 {
-		pod.CPULimit = m.Pod.CPULimit
-	}
-	if pod.MemoryLimitMB == 0 && m.Pod.MemoryLimitMB > 0 {
-		pod.MemoryLimitMB = m.Pod.MemoryLimitMB
-	}
-	if _, err := s.deps.Store.UpdatePod(ctx, pod); err != nil {
+	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod, archivedExtraPkgs, egress, bashPolicy); err != nil {
 		return nil, nil, err
 	}
 
