@@ -556,9 +556,11 @@ destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy
 and `reset` refuse when that stack was deployed from another directory or serves
 another host than `.env` says; if it is this instance after all (say you moved
 the checkout or changed the host), pass `--force`. They refuse as
-well when the engine fails to list or inspect that stack's containers. If there
-is nothing to tell by, for example after `just uninstall`, they only warn, or
-name it among the reasons when they refuse for another one.
+well when the engine fails to list or inspect that stack's containers, or when
+none of them carries a label to tell by. If the stack has no containers, for
+example after `just uninstall`, they only warn, or name it among the reasons
+when they refuse for another one. The confirmation names the volumes that will
+be deleted (`destroy`) or emptied (`reset`).
 
 On Compose, `--force` waives these reasons to refuse: a stack that is or could
 be another instance's, an unreadable or ambiguous `ratchet-data` volume,
