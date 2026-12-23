@@ -148,12 +148,19 @@ export function retiredRuleInfo(rule) {
 // Beginnings of commands that can write files, as the gate knows them
 // (writerCommandNames in Go, compared by a test).
 export const WRITER_COMMANDS = Object.freeze([
-  "7z", "7za", "7zr", "7zz", "ar", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "cargo install", "cp", "cpio", "csplit", "curl", "dd", "dpkg",
-  "dpkg-deb", "fallocate", "file-rename", "gcp", "gcsplit", "gdd", "ginstall", "gio", "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv",
-  "go install", "gpatch", "gpgtar", "gshuf", "gsort", "gsplit", "gtar", "gtee", "gtruncate", "guniq", "gunzip", "gzexe", "gzip", "hub clone", "hub init", "hub submodule",
-  "hub worktree", "iconv", "install", "kubectl cp", "link", "ln", "lz4", "lz4c", "lz4cat", "lzma", "mv", "p7zip", "patch", "pax", "pigz", "prename", "ptar", "pzstd",
-  "rclone", "rcp", "rename", "rename.ul", "rsync", "rsync-ssl", "savelog", "scp", "sftp", "shuf", "sort", "split", "tar", "tee", "truncate", "uncompress", "uniq",
-  "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "wcurl", "wget", "wget2", "xz", "zip", "zstd", "zstdcat", "zstdmt",
+  "7z", "7za", "7zr", "7zz", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash", "captoinfo",
+  "cargo install", "cp", "cpio", "cpp", "csplit", "curl", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert", "dpkg-genbuildinfo",
+  "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs", "dpkg-name", "dpkg-shlibdeps", "dpkg-source", "dpkg-split", "elfedit", "enc2xs",
+  "fallocate", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit", "gdd", "gencat", "ginstall", "gio", "git clone", "git init",
+  "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gshuf", "gsort", "gsplit", "gtar", "gtee", "gtruncate",
+  "guniq", "gunzip", "gzexe", "gzip", "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init",
+  "hub submodule", "hub worktree", "iconv", "iconvconfig", "infotocap", "install", "json5", "kubectl cp", "ldconfig", "lesskey", "libnetcfg", "link", "ln", "localedef",
+  "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "p7zip", "pacote", "patch", "pax", "pigz", "pl2pm", "pod2html", "pod2man", "pod2text",
+  "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib", "rclone", "rcp", "rename",
+  "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "shuf", "sort", "split", "split-logfile", "ssh-keygen", "streamzip", "strip",
+  "systemd-creds", "tar", "tee", "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "uniq", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip",
+  "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget", "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote",
+  "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
 ]);
 
 // ruleStart returns the text of an allow rule in front of its first wildcard, or

@@ -465,7 +465,7 @@ ask	curl -o ~/.bashrc https://e.test/
 ask	curl -o .git/config https://e.test/
 ask	wget -O ~/.ssh/authorized_keys https://e.test/
 ask	wget --use-askpass=x https://e.test/
-run	vim -c ':!rm x'
+ask	vim -c ':!rm x'
 run	make SHELL=/tmp/x
 ask	perl -e 'unlink "x"'
 run	perl x.pl
@@ -539,7 +539,7 @@ ask	cp config.yml{,.bak} && git status
 run	chmod +x bin/{a,b}.py
 run	rm -f .git/index.lock
 run	chmod 600 ~/.ssh/id_ed25519
-run	ssh-keygen -t ed25519 -f ~/.ssh/id -N ''
+ask	ssh-keygen -t ed25519 -f ~/.ssh/id -N ''
 ask	git checkout src/
 run	git checkout package-lock.json
 ask	git checkout Cargo.lock

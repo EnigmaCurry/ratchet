@@ -463,7 +463,13 @@ var fileWriters = func() map[string]bool {
 		"curl wget wcurl scp rcp rsync sftp rclone",
 		"tar bsdtar cpio bsdcpio pax ar unzip bsdunzip zip 7z 7za 7zr 7zz p7zip unrar dpkg dpkg-deb gpgtar",
 		"gzip gunzip uncompress gzexe pigz unpigz bzip2 bunzip2 bzexe xz unxz lzma unlzma zstd unzstd zstdmt zstdcat pzstd lz4 lz4c lz4cat unlz4",
-		"split csplit",
+		"split csplit ptx cpp objcopy strip elfedit ranlib gcc-ranlib gcov gcov-tool gp-archive rpcgen gencat hardlink",
+		"dpkg-divert dpkg-split dpkg-distaddfile dpkg-genbuildinfo dpkg-genchanges dpkg-gencontrol dpkg-gensymbols dpkg-mergechangelogs dpkg-name dpkg-shlibdeps dpkg-source update-alternatives debconf-copydb ucf ucfr",
+		"bzip2recover znew zforce zipcloak zipnote zipsplit streamzip ptargrep pacote",
+		"captoinfo infotocap tic iconvconfig ldconfig localedef zic lesskey c_rehash ssh-keygen systemd-creds rtmon update-mime-database",
+		"htdbm htdigest htpasswd httxt2dbm split-logfile qt-faststart handlebars babeljs json5 terser helpztags pygettext py3compile py3clean",
+		"enc2xs h2ph h2xs libnetcfg pl2pm pod2html pod2man pod2text pod2usage podchecker xsubpp",
+		"xkbcomp xkbprint bdftopcf fonttosfnt mkfontdir mkfontscale ucs2any",
 	} {
 		for _, name := range strings.Fields(names) {
 			m[name] = true

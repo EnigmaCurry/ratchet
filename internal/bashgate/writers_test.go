@@ -162,7 +162,7 @@ func TestInterpretersWithAVersion(t *testing.T) {
 			t.Errorf("runs %q", cmd)
 		}
 	}
-	for _, cmd := range []string{"js-yaml a", "node-gyp x", "sha1sum a", "type2 a", "gcc-14 a.c", "gcc-nm a", "aarch64-linux-gnu-nm a", "ld.bfd a", "pyproject a", "md5sum a", "base64 a"} {
+	for _, cmd := range []string{"js-yaml a", "sha1sum a", "type2 a", "gcc-14 a.c", "gcc-nm a", "aarch64-linux-gnu-nm a", "ld.bfd a", "pyproject a", "md5sum a", "base64 a"} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAllow {
 			t.Errorf("asks %q: %s", cmd, d.Reason)
 		}

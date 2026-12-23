@@ -37,7 +37,7 @@ var subcommandInterpreters = map[string]bool{"node": true, "nodejs": true, "js":
 
 // versionedInterpreter is an interpreter's name with a version, and whatever
 // follows it: python3.13, node22, perl5.40-x86_64-linux-gnu, gawk-5.4.1.
-var versionedInterpreter = regexp.MustCompile(`^(` + strings.ReplaceAll(whitelistedInterpreters+" awk gawk mawk nawk deno", " ", "|") + `)[-.]?[0-9].*$`)
+var versionedInterpreter = regexp.MustCompile(`^(` + strings.ReplaceAll(whitelistedInterpreters+" awk gawk mawk nawk deno cpan", " ", "|") + `)[-.]?[0-9].*$`)
 
 // interpreterName returns the name without the version, or "" when prog is not
 // one of whitelistedInterpreters.
@@ -119,8 +119,25 @@ var alwaysOpaqueLists = []struct {
 	names  string
 }{
 	{classAsks, "runs commands through shell %s", "sh bash dash zsh ksh ash csh tcsh fish mksh rbash"},
-	{classAsks, "awk programs are not inspected", "awk gawk mawk nawk"},
+	{classAsks, "awk programs are not inspected", "awk gawk mawk nawk igawk gawkbug"},
 	{classAsks, "deno subcommands are not inspected", "deno"},
+	{classAsks, "opens an editor (%s), which can run commands", `
+		vi vim vim.tiny nvim ex view rview editor nano pico rnano select-editor sensible-editor sensible-browser sensible-pager sensible-terminal`},
+	{classAsks, "can run code that %s reads from its arguments or files", `
+		cpan perldoc perlbug perlthanks instmodsh pydoc pdb bashbug babeljs-node babeljs-7-node tape gyp node-gyp arborist npm-arborist lto-dump
+		ratchet-chromium Xvfb xkbevd ssh-add sshd unzipsfx`},
+	{classAsks, "handles keys or passwords (%s)", "gpg gpgsm gpgconf dirmngr gocryptfs-xray pinentry pinentry-curses"},
+	{classAsks, "administers the system (%s)", `
+		addgroup adduser delgroup deluser groupadd groupdel groupmod useradd userdel usermod newusers update-passwd
+		chage chfn chgpasswd chpasswd chsh expiry gpasswd grpck grpconv grpunconv passwd pwck pwconv pwunconv shadowconfig vigr vipw add-shell remove-shell update-shells
+		faillock mkhomedir_helper pam-auth-update pam_namespace_helper pam_timestamp_check pwhistory_helper unix_chkpwd unix_update
+		apt-cdrom debconf-communicate debconf-set-selections dpkg-buildtree dpkg-preconfigure dpkg-reconfigure dpkg-statoverride dpkg-trigger
+		installkernel kernel-install update-ca-certificates update-fonts-alias update-fonts-dir update-fonts-scale htcacheclean
+		deb-systemd-helper deb-systemd-invoke invoke-rc.d service update-rc.d busctl hostnamectl localectl loginctl networkctl systemctl timedatectl
+		systemd-confext systemd-firstboot systemd-machine-id-setup systemd-mount systemd-stdio-bridge systemd-sysext systemd-sysusers systemd-tmpfiles systemd-tty-ask-password-agent systemd-umount
+		arpd bridge dcb devlink genl nft nsupdate rdma sysctl tc tipc vdpa
+		agetty getty blkdiscard blkzone blockdev chcpu chmem fsck fsfreeze fstrim fusermount fusermount3 ldattach losetup mkfs mkswap mount partx pivot_root readprofile rtcwake swaplabel swapoff swapon switch_root umount wipefs zramctl
+		chcon killall5 rmt rmt-tar setcap`},
 	{classStarter, "runs an inner shell session through %s", "script"},
 	{classStarter, "runs a command repeatedly through %s", "watch"},
 	{classStarter, "runs another command in altered namespaces through %s", "unshare"},
@@ -135,7 +152,10 @@ var alwaysOpaqueLists = []struct {
 		tini tini-static dumb-init catatonit fakeroot fakechroot proot dbus-run-session dbus-launch bwrap
 		ld.so fstab-decode run-parts arch-chroot faketime unbuffer xvfb-run
 		systemd-cat systemd-inhibit systemd-socket-activate
-		npx uvx bunx pnpx corepack nyc gprofng valgrind gdb perf`},
+		npx uvx bunx pnpx corepack nyc istanbul prove valgrind gdb perf make-first-existing-target
+		gprofng gprofng-archive gprofng-collect-app gprofng-display-html gprofng-display-src gprofng-display-text gp-collect-app gp-display-html gp-display-src gp-display-text
+		login newgrp sulogin scriptlive tmux socat socat-broker.sh socat-chain.sh socat-mux.sh ssh-argv0 ssh-copy-id rrsync varlinkctl systemd-notify
+		debconf debconf-apt-progress dpkg-buildpackage dpkg-maintscript-helper diff3 sdiff fcgistarter rotatelogs gocryptfs gpg-agent gpg-connect-agent mount.fuse mount.fuse3`},
 }
 
 var alwaysOpaquePrograms, alwaysOpaqueClass = func() (map[string]string, map[string]programClass) {
