@@ -118,7 +118,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	if r, err := os.ReadFile(filepath.Join(state, "removed")); err == nil {
 		removed = strings.Split(strings.TrimSpace(string(r)), "\n")
 	}
-	for _, kind := range []string{"container", "network", "volume"} {
+	for _, kind := range []string{"container", "network", "volume", "image"} {
 		ents, _ := os.ReadDir(filepath.Join(state, kind))
 		for _, e := range ents {
 			kept = append(kept, kind+" "+e.Name())

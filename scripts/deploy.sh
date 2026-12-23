@@ -115,12 +115,14 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             pr_protect_db "$dev_real/ratchet.db" "the dev stack"
         done
         pr_select "$id" "$DATA_DIR/ratchet.db"
+        pr_note_env_id
     }
     podman_list_pods() {
         local n
         for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
         for n in "${PR_NETS[@]}"; do echo "  network   $n"; done
         for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
+        for n in "${PR_IMGS[@]}"; do echo "  image     $n"; done
     }
     podman_refuse_unsafe_wipe() {
         local why
@@ -225,6 +227,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # This stack's Pod containers, networks and workspace volumes, plus
             # the Quadlet stack's own fixed names (exact, never a prefix).
             podman_select_pods
+            pr_select_images "$PR_ID"
             # The fixed names only when Quadlet manages them: a dev.sh stack
             # uses the same names and is not this stack's.
             for n in ratchet ratchet-phonon ratchet-transcribe ratchet-socket-proxy; do
@@ -242,7 +245,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             for n in ratchet-phonon-cache ratchet-hf-cache; do
                 pr_exists volume "$n" && PR_VOLS+=("$n")
             done
-            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} )) -gt 0 ]]; then
+            if [[ $(( ${#PR_CTRS[@]} + ${#PR_NETS[@]} + ${#PR_VOLS[@]} + ${#PR_IMGS[@]} )) -gt 0 ]]; then
                 echo "Resources to delete:"
                 podman_list_pods
             fi
@@ -251,8 +254,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
             [[ ${#PR_NETS[@]} -gt 0 ]] && podman network rm "${PR_NETS[@]}" >/dev/null 2>&1 || true
             [[ ${#PR_VOLS[@]} -gt 0 ]] && podman volume rm "${PR_VOLS[@]}" >/dev/null 2>&1 || true
-            mapfile -t imgs < <(podman image ls --format '{{.Repository}}:{{.Tag}}' | grep -E '^(localhost/)?ratchet-pod-img-' || true)
-            [[ ${#imgs[@]} -gt 0 ]] && podman image rm "${imgs[@]}" >/dev/null 2>&1 || true
+            pr_rm_images "${PR_IMGS[@]}"
             rm -rf "$DATA_DIR"
             echo "==> Destroy complete."
             exit 0 ;;
@@ -441,7 +443,8 @@ dc() {
 # Pod sandboxes are created by Ratchet through the Docker API (not Compose),
 # so `compose down` never removes them. select_pod_resources picks this
 # stack's own (pod-resources.sh) from its ratchet-data volume: the Pod
-# containers, networks and workspace volumes labelled with its instance id,
+# containers, networks and workspace volumes labelled with its instance id
+# (destroy adds its images, pr_select_images),
 # and unlabelled ones named after a Pod in its database (read with the local
 # sqlite3), never by name prefix, so other instances and test runs on the same
 # Docker host keep theirs. Call it before `compose down -v` deletes the volume.
@@ -458,6 +461,7 @@ select_pod_resources() {
             exit 1
         fi
         echo "  warning: cannot list volumes; --force: going ahead without removing any Pod resources"
+        pr_by_hand_hint
         return 0
     fi
     local vols=()
@@ -468,6 +472,7 @@ select_pod_resources() {
             exit 1
         fi
         echo "  warning: ${#vols[@]} ratchet-data volumes for project ${PROJECT} (${vols[*]}); --force: going ahead without removing any Pod resources"
+        pr_by_hand_hint
         return 0
     fi
     vol="${vols[0]:-}"
@@ -507,6 +512,7 @@ select_pod_resources() {
             exit 1
         fi
         echo "  warning: cannot read the ${vol} volume; --force: going ahead without removing any Pod resources"
+        pr_by_hand_hint
         rm -rf "$tmp"
         return 0
     fi
@@ -514,6 +520,7 @@ select_pod_resources() {
         tar xf "$tmp/data.tar" -C "$tmp" 2>/dev/null || true
     fi
     pr_select "$id" "$tmp/ratchet.db"
+    pr_note_env_id
     pr_settle_legacy_vols
     rm -rf "$tmp"
 }
@@ -523,12 +530,14 @@ list_pod_resources() {
     for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
     for n in "${PR_VOLS[@]}"; do echo "  volume    $n"; done
     for n in "${PR_NETS[@]}"; do echo "  network   $n"; done
+    for n in "${PR_IMGS[@]}"; do echo "  image     $n"; done
 }
 
 remove_pod_resources() {
     [[ ${#PR_CTRS[@]} -gt 0 ]] && pr_rm_containers "${PR_CTRS[@]}"
     [[ ${#PR_VOLS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" volume rm "${PR_VOLS[@]}" >/dev/null
     [[ ${#PR_NETS[@]} -gt 0 ]] && docker "${DOCKER_ARGS[@]}" network rm "${PR_NETS[@]}" >/dev/null
+    pr_rm_images "${PR_IMGS[@]}"
     return 0
 }
 
@@ -632,6 +641,7 @@ case "$ACTION" in
     destroy)
         check_protection
         select_pod_resources
+        pr_select_images "$PR_ID"
         pods="$(list_pod_resources)"
         if [[ -n "$pods" ]]; then
             echo "Pod resources to delete:"

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # A stand-in for podman for clean_test.go. State lives in $STUB_STATE:
 # <kind>/<name> holds the resource's ratchet.instance label ("" if none),
-# kind being container, network or volume; uses/<container> lists the
-# volumes a container mounts, one a line (for ps --filter volume=); every
+# kind being container, network, volume or image; uses/<container> lists the
+# volumes a container mounts and the image it runs, one a line (for ps
+# --filter volume=, and image rm, which refuses an image in use); as podman,
+# images are listed under localhost/; every
 # removal is appended to $STUB_STATE/removed as "<kind> <name>"; labels/<name>
 # holds a resource's other labels as KEY=VALUE lines. As docker (same stub),
 # `compose ... run ... --entrypoint cat|sh ratchet ...` and
@@ -93,6 +95,28 @@ compose() { # args after "compose"
         *) echo "podman-stub: unexpected compose run: $*" >&2; exit 99 ;;
     esac
 }
+image() { # ls|inspect|rm args...
+    local op="$1" f n prefix=""; shift
+    [[ "$(basename "$0")" == podman ]] && prefix="localhost/"
+    case "$op" in
+        ls)
+            [[ -z "${STUB_IMAGE_LS_FAIL:-}" ]] || { echo "podman-stub: image ls failed" >&2; exit 1; }
+            for f in "$S/image"/*; do [[ ! -e "$f" ]] || echo "$prefix$(basename "$f")"; done ;;
+        inspect) n="$(last "$@")"; set -- "${@:1:$#-1}" "${n#localhost/}"; inspect image "$@" ;;
+        rm)
+            for n in "$@"; do
+                [[ "$n" != -* ]] || { echo "podman-stub: image rm flag $n" >&2; exit 99; }
+                n="${n#localhost/}"
+                for f in "$S/uses"/*; do
+                    if [[ -e "$f" && -e "$S/container/$(basename "$f")" ]] && grep -qxF "$n" "$f"; then
+                        echo "podman-stub: image $n is in use by $(basename "$f")" >&2; exit 2
+                    fi
+                done
+                rmres image "$n"
+            done ;;
+        *) echo "podman-stub: unexpected: image $op $*" >&2; exit 99 ;;
+    esac
+}
 rmres() { # kind names...
     local kind="$1"; shift
     for n in "$@"; do
@@ -101,6 +125,7 @@ rmres() { # kind names...
     done
 }
 if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
+if [[ "$1" == image ]]; then shift; image "$@"; exit; fi
 if [[ "$1" == run ]]; then shift; run "$@"; exit; fi
 case "$1 ${2:-}" in
     "ps -a") shift 2; list container "$@" ;;

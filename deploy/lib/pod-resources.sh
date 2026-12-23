@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # pod-resources.sh — select one Ratchet instance's Pod resources (containers,
-# per-Pod networks, workspace volumes) on a container engine, for the scripts
-# that tear an instance down: deploy/podman/clean.sh and scripts/deploy.sh.
+# per-Pod networks, workspace volumes, extra-packages images) on a container
+# engine, for the scripts that tear an instance down: deploy/podman/clean.sh
+# and scripts/deploy.sh.
 # Sourced, not run.
 #
 # A resource is the instance's when it carries the label
@@ -10,7 +11,8 @@
 # exact name is derived from a Pod in the instance's database (needs
 # sqlite3). Nothing is ever selected by a name prefix alone, nothing labelled
 # for another instance is ever taken, and an unlabelled name that a protected
-# stack's database also derives (pr_protect_db) is kept.
+# stack's database also derives (pr_protect_db) is kept. Images are taken by
+# the label only (pr_select_images).
 #
 # The caller sets ENGINE to the engine command (ENGINE=(podman), or
 # ENGINE=(docker --context NAME)); the templates used work on both.
@@ -22,6 +24,8 @@ PR_CTRS=()        # containers to remove
 PR_NETS=()        # networks to remove
 PR_VOLS=()        # volumes to remove
 PR_LEGACY_VOLS=() # unlabelled volumes matched by name only (see pr_settle_legacy_vols)
+PR_IMGS=()        # extra-packages images to remove (see pr_select_images)
+PR_ID=""          # the instance id pr_select was given
 # When true, an unlabelled workspace volume of an ownerless Pod (named after
 # the slug alone, which another stack can share) is not taken but listed in
 # PR_SKIPPED_OWNERLESS; owned Pods' names carry a hash of the Pod id and stay
@@ -182,6 +186,7 @@ pr_protected() {
 # empty), and unlabelled ones named after a Pod in DB.
 pr_select() {
     local id="$1" db="$2" filter odd keys key owned name label
+    PR_ID="$id"
     if [[ -n "$id" ]]; then
         filter="label=${POD_INSTANCE_LABEL}=${id}"
         mapfile -t -O "${#PR_CTRS[@]}" PR_CTRS < <("${ENGINE[@]}" ps -a --filter "$filter" --format '{{.Names}}')
@@ -189,6 +194,7 @@ pr_select() {
         mapfile -t -O "${#PR_VOLS[@]}" PR_VOLS < <("${ENGINE[@]}" volume ls --filter "$filter" --format '{{.Name}}')
     else
         echo "  no instance id: skipping labelled Pod resources"
+        pr_by_hand_hint
     fi
     if [[ -z "$db" || ! -f "$db" ]]; then
         echo "  no instance database${db:+ ($db)}: skipping unlabelled Pod resources"
@@ -243,6 +249,63 @@ pr_select() {
     if [[ ${#PR_SKIPPED_OWNERLESS[@]} -gt 0 ]]; then
         echo "  keeping unlabelled workspace volumes of ownerless Pods (named after the slug alone, which another stack on this host can share): ${PR_SKIPPED_OWNERLESS[*]}; pass --legacy to remove them too"
     fi
+}
+
+# pr_by_hand_hint — say how to remove an instance's labelled resources by hand
+# when a script could not learn its id. RATCHET_INSTANCE_ID is only mentioned,
+# never used: every stack started from one checkout reads the same .env.
+pr_by_hand_hint() {
+    local e="${ENGINE[*]}" id
+    id="$(pr_trim "${RATCHET_INSTANCE_ID:-}")"
+    echo "  to remove them by hand, list them with the instance's id (the ${POD_INSTANCE_LABEL} label of one of its ratchet-pod-* containers${id:+, or RATCHET_INSTANCE_ID, $id, if only this instance uses it}):"
+    echo "    ${e} ps -a --filter label=${POD_INSTANCE_LABEL}=ID    (likewise: network ls, volume ls, image ls)"
+}
+
+# pr_note_env_id — say so when RATCHET_INSTANCE_ID is set to another id than
+# the one selected by: resources labelled with it are left.
+pr_note_env_id() {
+    local id
+    id="$(pr_trim "${RATCHET_INSTANCE_ID:-}")"
+    if [[ -n "$PR_ID" && -n "$id" && "$id" != "$PR_ID" ]]; then
+        echo "  RATCHET_INSTANCE_ID ($id) is not the id in this instance's data ($PR_ID): leaving resources labelled ${POD_INSTANCE_LABEL}=$id"
+    fi
+}
+
+# pr_select_images ID — set PR_IMGS to the extra-packages images
+# (ratchet-pod-img-*) labelled ratchet.instance=ID; none when ID is empty.
+# Both the name and the label must match: an image built FROM one of these
+# inherits the label. Unlabelled ones (built before the label, by any
+# instance) are left, and named in a one-line hint.
+pr_select_images() {
+    local id="$1" refs ref label unlabelled=()
+    PR_IMGS=()
+    if ! refs="$("${ENGINE[@]}" image ls --format '{{.Repository}}:{{.Tag}}')"; then
+        echo "  cannot list images: leaving any ratchet-pod-img-* images"
+        return 0
+    fi
+    while IFS= read -r ref; do
+        [[ "$ref" =~ ^(localhost/)?ratchet-pod-img-[^/:]+:[^/:]+$ && "$ref" != *"<none>" ]] || continue
+        if ! label="$("${ENGINE[@]}" image inspect --format "{{index .Config.Labels \"${POD_INSTANCE_LABEL}\"}}" "$ref" 2>/dev/null)"; then
+            echo "  keeping image $ref: cannot read its labels"
+        elif [[ -z "$label" || "$label" == "<no value>" ]]; then
+            unlabelled+=("$ref")
+        elif [[ -n "$id" && "$label" == "$id" ]]; then
+            PR_IMGS+=("$ref")
+        fi
+    done < <(printf '%s\n' "$refs" | pr_dedup)
+    if [[ ${#unlabelled[@]} -gt 0 ]]; then
+        echo "  keeping unlabelled images (built before the ${POD_INSTANCE_LABEL} label, by any instance on this host); if no instance needs them: ${ENGINE[*]} image rm ${unlabelled[*]}"
+    fi
+}
+
+# pr_rm_images IMAGE... — remove images, unforced: the engine refuses one a
+# container still uses, which is then kept and named.
+pr_rm_images() {
+    local ref
+    for ref in "$@"; do
+        "${ENGINE[@]}" image rm "$ref" >/dev/null ||
+            echo "  could not remove image $ref; by hand: ${ENGINE[*]} image rm $ref"
+    done
 }
 
 # pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.
