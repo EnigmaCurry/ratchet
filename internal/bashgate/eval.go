@@ -301,7 +301,7 @@ func loneWriterReason(cmd SimpleCommand, single bool) cardtext.Text {
 	default:
 		rule = say(" An allow rule for exactly this command counts only when nothing else is in the call.")
 	}
-	return say("Runs %s; the gate does not check where they go.%s", cmd.writes, rule)
+	return say("Runs %s.%s", cmd.writes, rule)
 }
 
 // readAs says that an ask rule matched the program a command is read as.

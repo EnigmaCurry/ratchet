@@ -16,8 +16,39 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// writerCommandNames are the beginnings of commands that can write files.
+// formCommandNames are the beginnings of commands that need an exact rule in some
+// of their forms only.
+func formCommandNames() []string {
+	names := []string{"cargo", "ip", "kubectl", "sqlite3"}
+	add := func(prog string) {
+		names = append(names, prog)
+		for alias, of := range programAliases {
+			if of == prog {
+				names = append(names, alias)
+			}
+		}
+	}
+	for prog := range outputOptionTables {
+		add(prog)
+	}
+	for prog := range optionFormTables {
+		add(prog)
+	}
+	for prog := range aptTables {
+		add(prog)
+	}
+	for prog := range commandTables {
+		add(prog)
+	}
+	names = slices.DeleteFunc(append(names, "curl"), func(prog string) bool { return prog != "curl" && fileWriters[prog] })
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// writerCommandNames are the beginnings of commands that need an exact rule in
+// every form.
 func writerCommandNames() []string {
+	forms := formCommandNames()
 	var names []string
 	add := func(prog string) {
 		names = append(names, prog)
@@ -30,20 +61,11 @@ func writerCommandNames() []string {
 	for prog := range fileWriters {
 		add(prog)
 	}
-	for prog := range outputOptionTables {
-		add(prog)
-	}
-	for prog, f := range optionFormTables {
-		if f.kind == classWriter {
-			add(prog)
-		}
-	}
-	for prog := range aptTables {
-		names = append(names, prog)
-	}
-	for prog, subs := range writingSubcommands {
-		for _, sub := range strings.Split(subs, ", ") {
-			names = append(names, prog+" "+sub)
+	for _, table := range []map[string]string{writingSubcommands, hiddenSubcommands} {
+		for prog, subs := range table {
+			for _, sub := range strings.Split(subs, ", ") {
+				names = append(names, prog+" "+sub)
+			}
 		}
 	}
 	subs := []string{"clone", "init", "worktree", "submodule", "install", "cp", "get", "build", "test", "run", "logs", "apply", "x"}
@@ -61,7 +83,7 @@ func writerCommandNames() []string {
 			}
 		}
 	}
-	names = append(names, "kubectl kustomize", "kubectl cluster-info") // write with -o and --output-directory
+	names = slices.DeleteFunc(names, func(name string) bool { return slices.Contains(forms, name) })
 	slices.Sort(names)
 	return slices.Compact(names)
 }
@@ -129,7 +151,7 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	for _, spelling := range otherSpellings {
 		spellings = append(spellings, spelling.String())
 	}
-	for name, want := range map[string][]string{"WRITER_COMMANDS": writerCommandNames(), "OTHER_SPELLINGS": spellings} {
+	for name, want := range map[string][]string{"WRITER_COMMANDS": writerCommandNames(), "FORM_COMMANDS": formCommandNames(), "OTHER_SPELLINGS": spellings} {
 		m := regexp.MustCompile(`(?s)export const ` + name + ` = Object\.freeze\((\[.*?\])\);`).FindSubmatch(js)
 		if m == nil {
 			t.Fatalf("no %s", name)
@@ -148,7 +170,7 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	examples := slices.Clone(writerCommands)
+	examples := append(slices.Clone(writerCommands), startingForms...)
 	var patterns []string
 	var marked []bool
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {

@@ -1,5 +1,5 @@
 # Allow rules and whether the rules editor marks them (writerRuleNote in web/bash-approval.js).
-# mark: the rule covers a command that can write files, for example the third column.
+# mark: the rule covers a command that can write files or start a program, for example the third column.
 mark	*	cp a b
 mark	cp *	cp a b
 mark	cp*	cp a b
@@ -59,10 +59,11 @@ mark	kubectl -n x *	kubectl -n x cp p:/a b
 -	go test *
 -	go -C d test *
 -	go build ./*
--	cargo test *
--	kubectl get *
--	kubectl -n x logs *
--	npm run *
+mark	cargo test *	cargo test --config a
+-	cargo test -- *
+mark	kubectl get *	kubectl get po --profile=cpu
+mark	kubectl -n x logs *	kubectl -n x logs a --profile=cpu
+mark	npm run *	npm run lint -- --fix
 -	uv *
 -	uv run *
 -	npx *
@@ -81,3 +82,20 @@ mark	kubectl kustomize *	kubectl kustomize . -o f
 -	gh pr *
 -	gh issue list *
 -	gh -R o/r pr *
+mark	fd *	fd . -x touch a
+mark	fd*	fd . -x touch a
+mark	rg --pre *	rg --pre ./x a
+mark	rg foo *	rg foo --pre=./x
+mark	docker *	docker run a
+mark	docker run *	docker run a
+mark	docker --context x run *	docker --context x run a
+mark	podman --log-level x *	podman --log-level x exec c sh
+mark	docker container *	docker container run a
+mark	npm test -- *	npm test -- --watch=false
+mark	ip *	ip link set lo down
+mark	sqlite3 *	sqlite3 a.db .tables
+mark	gh alias *	gh alias set a '!x'
+-	docker ps *
+-	docker --context x logs *
+-	docker container ls *
+-	podman images *

@@ -10,21 +10,29 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// startingForms ask in any case: no rule lets them run.
+// startingForms ask unless a rule for exactly this command covers them.
 var startingForms = []string{
 	"fd -x touch m", "fd -Hx touch m", "fd . --exec touch m", "fd --exec-b touch m", "fd -X touch m", "fdfind --exec=touch m", "fd -e go -x gofmt",
 	"rg --pre ./x a", "rg --pre=./x a", "rg --pre-glob '*.pdf' a", "rg --hostname-bin ./x a", "rg a . --pre cat",
 	"docker run a", "docker container run a", "docker --context x run a", "docker create -v /:/h a", "docker container create a", "docker service create a", "docker stack deploy -c f s", "docker exec c sh", "docker cp a c:/b", "docker build .", "docker buildx build .", "docker compose up", "podman run a", "podman --log-level x exec c sh",
-	"gh extension install o/r", "gh ext exec x", "gh alias set a '!x'", "gh -R o/r alias set a b", "mise edit", "mise -C d watch t", "mise tool-stub f",
+	"gh extension install o/r", "gh ext exec x", "gh alias set a '!x'", "gh -R o/r alias set a b",
 	"cargo --config build.rustc=x build", "cargo build --config=a.toml", "cargo +nightly --config a build", "cargo test --config a", "cargo test --config a -- b",
-	"ip netns exec n sh", "ip -b f", "ip -batch f", "ip link set lo down", "ip -all netns exec sh", "ip addr add 1.1.1.1 dev lo", "ip -force -4 r add x", "ip $X", "ip addr $X",
+	"ip netns exec n sh", "ip -b f", "ip -batch f", "ip link set lo down", "ip -all netns exec sh", "ip addr add 1.1.1.1 dev lo", "ip -force -4 r add x",
 
 	"sqlite3 a.db '.shell x'", "sqlite3 a.db .system\\ x", "sqlite3 a.db '.output f'", "sqlite3 a.db '.once |x'", "sqlite3 a.db .excel", "sqlite3 a.db '.import |x t'", "sqlite3 a.db '.open b'", "sqlite3 a.db '.backup b'",
-	"sqlite3 a.db '.save b'", "sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db '.sh x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "sqlite3 -cmd '.shell x' a.db 'select 1'", "sqlite3 -init f a.db 'select 1'",
-	"sqlite3 a.db \"attach 'b' as b\"", "sqlite3 a.db \"vacuum into 'b'\"", "sqlite3 a.db \"select writefile('b',1)\"", "sqlite3 a.db \"select load_extension('b')\"", "echo .shell x | sqlite3 a.db",
+	"sqlite3 a.db '.save b'", "sqlite3 a.db '.sh x'", "sqlite3 -cmd '.shell x' a.db 'select 1'", "sqlite3 -init f a.db 'select 1'",
+	"sqlite3 a.db \"attach 'b' as b\"", "sqlite3 a.db \"vacuum into 'b'\"", "sqlite3 a.db \"select writefile('b',1)\"", "sqlite3 a.db \"select load_extension('b')\"",
 	"sqlite3 a.db .tables", "sqlite3 a.db ' .dump'", "sqlite3 .a.db 'select 1'", "sqlite3 a.db ./x", "sqlite3 a.db \"select 1\n  .shell x\"", "sqlite3 a.db 'select \"\\174\"'", "sqlite3 -cmd .tables a.db 'select 1'", "sqlite3 -separator '\\t' a.db 'select 1'",
 	"sqlite3 a.db \"create virtual table t using zipfile('m')\"", "sqlite3 a.db \"select readfile('m')\"", "sqlite3 a.db \"select fts3_tokenizer('x')\"",
-	"fd --e touch m", "rg --pr=./x a", "rg --h ./x a", "cargo --c a=b build", "docker save -o f a", "docker image save a", "docker bake", "docker plugin install a", "docker container runlabel install a", "podman container runlabel install a", "gh config set pager ./x", "sqlite3 a.db < f",
+	"fd --e touch m", "rg --pr=./x a", "rg --h ./x a", "cargo --c a=b build", "docker save -o f a", "docker image save a", "docker bake", "docker plugin install a", "docker container runlabel install a", "podman container runlabel install a", "gh config set pager ./x",
+	"npm test -- --watch=false", "npm run lint -- --fix", "pnpm test -- -x", "yarn build -- --out=x",
+}
+
+// unreadForms ask in any case: they start what stands behind them, or part of them
+// is not in the command.
+var unreadForms = []string{
+	"mise edit", "mise -C d watch t", "mise tool-stub f", "podman unshare a", "ip $X", "ip addr $X", "docker $X a", "gh $X", "cargo --config=$X build",
+	"sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "echo .shell x | sqlite3 a.db", "sqlite3 a.db < f", "npm test -- $X", "npm frob", "npm --frob test", "npm run env -- --x",
 }
 
 // readingForms run without a rule.
@@ -40,10 +48,24 @@ var readingForms = []string{
 }
 
 func TestFormsThatStartOrWrite(t *testing.T) {
-	for _, cmd := range startingForms {
-		for _, rules := range [][]model.BashApprovalRule{nil, {{Action: "allow", Pattern: "*"}}, {{Action: "allow", Pattern: cmd}}} {
-			if d := engineAsks(t, NewRuleEngine(), cmd, true, rules...); d.Action != ActionAsk {
-				t.Errorf("%q runs with %v", cmd, rules)
+	for i, cmd := range append(append([]string{}, startingForms...), unreadForms...) {
+		prog, _, _ := strings.Cut(cmd, " ")
+		for _, human := range []bool{true, false} {
+			for _, rules := range [][]model.BashApprovalRule{nil, {{Action: "allow", Pattern: "*"}}, {{Action: "allow", Pattern: prog + " *"}}, {{Action: "allow", Pattern: cmd + "*"}}} {
+				if d := engineAsks(t, NewRuleEngine(), cmd, human, rules...); d.Action != ActionAsk {
+					t.Errorf("%q runs with %v", cmd, rules)
+				}
+			}
+			exact := cmd
+			if p := ParseCommand(cmd); !p.Opaque && len(p.Commands) == 1 {
+				exact = ProposeAllowPattern(p.Commands[0])
+			}
+			own := model.BashApprovalRule{Action: "allow", Pattern: exact}
+			if d := engineAsks(t, NewRuleEngine(), cmd, human, own); (d.Action == ActionAllow) != (i < len(startingForms)) {
+				t.Errorf("%q with its own rule %q: %s, %s", cmd, exact, d.Action, d.Reason)
+			}
+			if d := engineAsks(t, NewRuleEngine(), "cd d; "+cmd, human, own, model.BashApprovalRule{Action: "allow", Pattern: "cd *"}); d.Action != ActionAsk {
+				t.Errorf("%q runs behind another command", cmd)
 			}
 		}
 	}

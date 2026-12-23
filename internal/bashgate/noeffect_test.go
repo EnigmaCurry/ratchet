@@ -13,7 +13,7 @@ import (
 )
 
 // alwaysAskCommands are the commands that ask in every form, for the rules editor:
-// PROGRAM, PROGRAM SUBCOMMAND or PROGRAM -OPTION.
+// PROGRAM, PROGRAM SUBCOMMAND or, for dpkg-architecture, PROGRAM -OPTION.
 func alwaysAskCommands() []string {
 	names := []string{"scalar"}
 	add := func(prog, rest string) {
@@ -35,17 +35,6 @@ func alwaysAskCommands() []string {
 			add(prog, sub)
 		}
 	}
-	for prog, f := range optionFormTables {
-		if f.kind == classStarter {
-			for _, c := range f.short {
-				add(prog, "-"+string(c))
-			}
-			for _, long := range strings.Fields(f.long) {
-				add(prog, long)
-			}
-		}
-	}
-	add("cargo", "--config")
 	slices.Sort(names)
 	return slices.Compact(names)
 }
@@ -113,7 +102,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 	// Everything on the list asks in every form, and its rules are marked.
 	var marked []string
 	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
-		"/usr/bin/env", "./npx", "bash-5.3", "gtimeout", "uv --directory d run", "docker --context x run", "gh -R o/r alias", "cargo build --config", "fd . -x", "FOO=1 npx", "'uv' \"run\"", "vim.basic") {
+		"/usr/bin/env", "./npx", "bash-5.3", "gtimeout", "uv --directory d run", "podman --log-level x unshare", "FOO=1 npx", "'uv' \"run\"", "vim.basic") {
 		for _, end := range []string{"", " a", " --version x", " --help", " a.txt b"} {
 			if p := ParseCommand(cmd + end); !p.Opaque {
 				t.Errorf("%q does not always ask", cmd+end)
@@ -133,7 +122,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	commands := append(append([]string{}, readingForms...), writerCommands...)
+	commands := append(append(append([]string{}, readingForms...), startingForms...), writerCommands...)
 	for _, line := range strings.Split(string(raw), "\n") {
 		if f := strings.Split(line, "\t"); len(f) > 1 && !strings.HasPrefix(line, "#") {
 			commands = append(commands, f[1])

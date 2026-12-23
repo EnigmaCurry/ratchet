@@ -190,8 +190,9 @@ var alwaysOpaquePrograms, alwaysOpaqueClass = func() (map[string]cardtext.Text, 
 	return reasons, classes
 }()
 
-// startingSubcommands are the subcommands that start a program or do as much
-// harm, for programs that also do something else.
+// startingSubcommands are the subcommands that start the program named behind them
+// or do as much harm, for programs that also do something else. No rule can allow
+// them. See hiddenSubcommands for those that an exact rule can.
 var startingSubcommands = map[string]string{
 	"uv":                "run, uvx, tool run, tool uvx",
 	"mise":              "exec, x, en, edit, watch, w, tool-stub",
@@ -202,9 +203,7 @@ var startingSubcommands = map[string]string{
 	"bundle":            "exec, exe, ex, e", // reads the beginning of a name
 	"rustup":            "run",
 	"dotnet":            "exec",
-	"docker":            containerCommands,
-	"podman":            containerCommands + ", unshare, kube play, play kube",
-	"gh":                "extension, extensions, ext, alias, config set",
+	"podman":            "unshare",
 	"dpkg-architecture": "-c, --command",
 }
 
@@ -278,13 +277,14 @@ func programClassOf(prog string) programClass {
 	_, listed := commandTables[prog]
 	_, output := outputOptionTables[prog]
 	_, forms := optionFormTables[prog]
+	_, hidden := hiddenSubcommands[prog]
 	_, apt := aptTables[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, forms, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, hidden, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
 	case fileWriters[prog]:
 		return classWriter
@@ -304,13 +304,20 @@ func startsProgram(prog string, words []parsedWord) cardtext.Text {
 		}
 	}
 	if t, ok := commandTables[prog]; ok {
-		return t.unlisted(prog, words[1:])
+		unlisted, _ := t.unlisted(prog, words[1:])
+		return unlisted
 	}
-	return startsInSomeForm(prog, words)
+	return none
 }
 
-// unlisted reads a command to its end and says what is not on the table.
-func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
+// unlisted reads a command to its end and says what is not on the table. option is
+// for a command that is on it but for an option behind --.
+func (t commandTable) unlisted(prog string, args []parsedWord) (reason, option cardtext.Text) {
+	reason = t.read(prog, args, &option)
+	return reason, option
+}
+
+func (t commandTable) read(prog string, args []parsedWord, behindDashes *cardtext.Text) cardtext.Text {
 	name := progText(prog)
 	sub, script := "", false
 	dashes, behindOption := false, false
@@ -328,7 +335,10 @@ func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
 		}
 		if option != "" {
 			if dashes {
-				return say("%s has the option %s behind --, which can reach another command that %s starts", name, word(option), name)
+				if *behindDashes == none {
+					*behindDashes = say("%s with the option %s behind --, which can reach another command that %s starts", name, word(option), name)
+				}
+				continue
 			}
 			option, _, joined := strings.Cut(option, "=")
 			joined = joined || !isFixedWord(w)

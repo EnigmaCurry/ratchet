@@ -4,7 +4,8 @@
 #        writer       can write files: asks, unless an exact rule covers the whole call
 #        starter      starts another program: always asks
 #        interpreter  runs only as INTERPRETER FILE
-#        tabled       is read word by word, and asks for some options or subcommands (see the note)
+#        tabled       is read word by word, and asks for some options or subcommands (see the note);
+#                     an exact rule can allow most of those too
 #        asks         always asks, for another reason (shells, editors, system administration)
 # from:  image        found in localhost/ratchet-sandbox (arm64, built 2026-12-21)
 #        Dockerfile   installed by deploy/sandbox/Dockerfile, which is newer than that image; names from memory
@@ -183,7 +184,7 @@ dirname	plain	coreutils	image
 dmesg	plain	util-linux	image
 dnsdomainname	plain	hostname	image
 dnstap-read	plain	bind9-dnsutils	image
-docker	tabled	docker-ce-cli	image	run, create, exec, cp, build, compose, buildx, save and the like always ask
+docker	tabled	docker-ce-cli	image	run, create, exec, cp, build, compose, buildx, save and the like ask, unless an exact rule covers the whole call
 doctl	tabled	-	image
 domainname	plain	hostname	image
 dpkg	writer	dpkg	image

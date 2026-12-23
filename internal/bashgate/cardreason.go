@@ -66,9 +66,14 @@ var knownNames = func() map[string]bool {
 	for name := range optionFormTables {
 		m[name] = true
 	}
-	for name, subs := range writingSubcommands {
-		for _, sub := range strings.Split(subs, ", ") {
-			m[name+" "+sub] = true
+	for name := range hiddenSubcommands {
+		m[name] = true
+	}
+	for _, table := range []map[string]string{writingSubcommands, hiddenSubcommands} {
+		for name, subs := range table {
+			for _, sub := range strings.Split(subs, ", ") {
+				m[name+" "+sub] = true
+			}
 		}
 	}
 	m["go"], m["cargo"] = true, true

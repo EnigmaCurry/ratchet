@@ -117,12 +117,32 @@ next:
 	return "", unsure
 }
 
-// startsInSomeForm says why a command of one of these programs asks in any case.
+// hiddenSubcommands are subcommands whose effect the gate cannot see. They ask
+// unless an exact rule covers the whole call, like a command that writes files.
+var hiddenSubcommands = map[string]string{
+	"docker": containerCommands,
+	"podman": containerCommands + ", kube play, play kube",
+	"gh":     "extension, extensions, ext, alias, config set",
+}
+
+// startsInSomeForm says which form of these programs asks unless an exact rule
+// covers the whole call, because it can start another program. For asksAlone.
 func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 	if f, ok := optionFormTables[prog]; ok && f.kind == classStarter {
 		if option := f.find(words); option != "" {
-			return say("starts another program through %s with %s", progText(prog), word(option))
+			return say("%s with %s, which starts another program", progText(prog), word(option))
 		}
+	}
+	if subs, ok := hiddenSubcommands[prog]; ok {
+		if sub, hit := reachesSubcommand(words[1:], subs); sub != "" {
+			return say("%s, which can start another program or change files", progText(prog+" "+sub))
+		} else if hit {
+			return say("%s with a variable or wildcard in the place of its subcommand, which could be one that starts another program", progText(prog))
+		}
+	}
+	if t, ok := commandTables[prog]; ok {
+		_, option := t.unlisted(prog, words[1:])
+		return option
 	}
 	switch prog {
 	case "cargo":
@@ -131,7 +151,7 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 				break // what follows is for the program that cargo runs
 			}
 			if name, _, _ := strings.Cut(w.text, "="); len(name) > 2 && strings.HasPrefix("--config", name) {
-				return say("uses cargo with %s, a setting that can name a program to run", word(name))
+				return say("cargo with %s, a setting that can name a program to run", word(name))
 			}
 		}
 	case "ip":
@@ -149,7 +169,10 @@ func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 			return say("%s with %s, which can write files or load settings or code", progText(prog), word(option))
 		}
 	}
-	if table, ok := aptTables[prog]; ok && table.unlisted(prog, words[1:]) != none {
+	if table, ok := aptTables[prog]; ok {
+		if unlisted, option := table.unlisted(prog, words[1:]); unlisted == none && option == none {
+			return none
+		}
 		return say("%s in a form that is not on the gate's list of those that only read, so it can change the files of the system", progText(prog))
 	}
 	if subs, ok := writingSubcommands[prog]; ok {
@@ -185,7 +208,7 @@ func checkIP(args []parsedWord) cardtext.Text {
 			return none
 		}
 	}
-	return say("uses ip in a form that is not a plain show or list, so it could change the network or start a program")
+	return say("ip in a form that is not a plain show or list, so it could change the network or start a program")
 }
 
 const (
@@ -206,7 +229,7 @@ func checkSqlite(args []parsedWord) cardtext.Text {
 	operands, behind := 0, false
 	for i, w := range args {
 		if !isFixedWord(w) {
-			return say("sqlite3 has a variable or wildcard (%s), which could be a command that starts a program; write it out", word(w.text))
+			return say("sqlite3 with a variable or wildcard (%s), which could be a command that starts a program", word(w.text))
 		}
 		isValue := i > 0 && !behind && strings.HasPrefix(args[i-1].text, "-") && hasField(sqliteValues, strings.TrimLeft(args[i-1].text, "-"))
 		isOption := !behind && !isValue && len(w.text) > 1 && w.text[0] == '-'
@@ -215,17 +238,17 @@ func checkSqlite(args []parsedWord) cardtext.Text {
 		}
 		isFile := operands == 1 && !isValue && !isOption
 		if strings.Contains(w.text, `\`) || sqliteDot.MatchString(w.text) && !(isFile && (strings.HasPrefix(w.text, "./") || strings.HasPrefix(w.text, "../"))) {
-			return say("gives sqlite3 a command that begins with a dot, or a backslash (%s); such a command can start a program, so use SQL, for example from the table sqlite_schema", word(w.text))
+			return say("sqlite3 with a command that begins with a dot, or a backslash (%s), which can start a program; the table sqlite_schema tells what .tables and .schema do", word(w.text))
 		}
 		if m := sqliteWriting.FindString(w.text); m != "" && !isFile {
-			return say("has %s in the SQL for sqlite3, which can read or write another file or load code", word(m))
+			return say("sqlite3 with %s in the SQL, which can read or write another file or load code", word(m))
 		}
 		if isOption {
 			switch name := strings.TrimPrefix(w.text[1:], "-"); {
 			case name == "":
 				behind = true
 			case !hasField(sqliteFlags, name) && !hasField(sqliteValues, name):
-				return say("%s is not on the gate's list for sqlite3", word(w.text))
+				return say("sqlite3 with %s, which is not on the gate's list of its options", word(w.text))
 			}
 		}
 	}

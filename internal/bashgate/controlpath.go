@@ -531,13 +531,23 @@ func writesFiles(prog string, words []parsedWord) cardtext.Text {
 	return writesInSomeForm(prog, words)
 }
 
-// asksAlone is writesFiles for a command without a neighbour: every writer asks
-// then too, whatever its arguments are, except a curl that only prints.
+// asksAlone says why a command asks without a neighbour too, unless an exact rule
+// covers the whole call: it is a writer, whatever its arguments are, except a curl
+// that only prints, or has a form that starts a program.
 func asksAlone(prog string, words []parsedWord) cardtext.Text {
+	how := none
 	if prog == "curl" {
-		return hasOutputForm(prog, words, transportOptionAllowLists[prog])
+		how = hasOutputForm(prog, words, transportOptionAllowLists[prog])
+	} else {
+		how = writesFiles(prog, words)
 	}
-	return writesFiles(prog, words)
+	if how != none {
+		return say("%s; the gate does not check where they go", how)
+	}
+	if how = startsInSomeForm(prog, words); how != none {
+		return say("%s; the gate does not check what that does", how)
+	}
+	return none
 }
 
 // curlPrintsTo reports how many words from at on are a curl option that sends the
