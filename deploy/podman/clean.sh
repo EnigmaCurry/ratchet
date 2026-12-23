@@ -33,7 +33,9 @@
 # too; use `just podman-uninstall` for the prod units themselves. The dev
 # stacks of all checkouts share those names as well: when the ratchet container
 # mounts another data directory than $DATA_DIR at /data, it, the Phonon
-# container, the network and the model cache are that stack's and are kept. This never
+# container, the network and the model cache are that stack's and are kept.
+# The ratchet-socket-proxy container and the ratchet-control network are removed
+# only together with a ratchet container that is this checkout's. This never
 # touches ~/.local/share/ratchet-podman.
 set -euo pipefail
 
@@ -44,6 +46,7 @@ source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 DATA_DIR="${RATCHET_DATA_DIR:-$REPO_ROOT/.ratchet-data-podman}"
 DB_PATH="$DATA_DIR/ratchet.db"
 NET="${RATCHET_NETWORK:-ratchet-net}"
+CONTROL_NET="${RATCHET_CONTROL_NETWORK:-ratchet-control}"
 PHONON_VOLUME="ratchet-phonon-cache"
 
 KEEP_DATA="false"
@@ -62,7 +65,9 @@ containers, the ratchet-net network, and this instance's Pod containers
 container managed by the production Quadlet stack is never removed, and while
 a production stack is installed the ratchet-net network and the
 ratchet-phonon-cache volume are kept. So are all of these when the ratchet container is another checkout's dev
-stack (it mounts another data directory).
+stack (it mounts another data directory). The ratchet-socket-proxy container
+and the ratchet-control network go only with this checkout's own ratchet
+container; without one they are kept, and named.
 
   --keep-data   keep the instance data (.ratchet-data-podman/), the Phonon
                 model cache (ratchet-phonon-cache) and this instance's Pod
@@ -197,6 +202,7 @@ fi
 # The dev stacks of all checkouts share these names too: the control plane's
 # /data mount tells whose it is, and the rest go with it.
 OTHER_DEV="false"
+OWN_DEV="false" # the ratchet container is this checkout's
 for name in ratchet ratchet-phonon; do
     pr_exists container "$name" || continue
     dev_dir=""
@@ -213,8 +219,34 @@ for name in ratchet ratchet-phonon; do
         echo "  keeping container $name: it goes with that ratchet container"
     else
         PR_CTRS+=("$name")
+        if [[ "$name" == ratchet ]]; then OWN_DEV="true"; fi
     fi
 done
+# The socket proxy and its network carry nothing that tells whose they are:
+# they go only with this checkout's own ratchet container, which dev.sh starts
+# together with them.
+if pr_exists container ratchet-socket-proxy; then
+    if ! unit="$(pr_label_of container ratchet-socket-proxy PODMAN_SYSTEMD_UNIT)"; then
+        pr_unreadable container ratchet-socket-proxy
+        OWN_DEV="false"
+    elif [[ -n "$unit" ]]; then
+        echo "  keeping container ratchet-socket-proxy: it is the production stack's (Quadlet unit $unit)"
+        OWN_DEV="false"
+    elif [[ "$OWN_DEV" == "true" ]]; then
+        PR_CTRS+=(ratchet-socket-proxy)
+    else
+        echo "  keeping container ratchet-socket-proxy: without this checkout's ratchet container nothing tells whose it is; by hand: podman rm -f ratchet-socket-proxy"
+    fi
+fi
+if pr_exists network "$CONTROL_NET"; then
+    if [[ "$PROD_INSTALLED" == "true" && "$CONTROL_NET" == "ratchet-control" ]]; then
+        echo "  keeping network $CONTROL_NET: the production Quadlet stack uses it"
+    elif [[ "$OWN_DEV" == "true" ]]; then
+        PR_NETS+=("$CONTROL_NET")
+    else
+        echo "  keeping network $CONTROL_NET: it goes with the ratchet-socket-proxy and ratchet containers"
+    fi
+fi
 if pr_exists network "$NET"; then
     if [[ "$PROD_INSTALLED" == "true" && "$NET" == "ratchet-net" ]]; then
         echo "  keeping network $NET: the production Quadlet stack uses it"

@@ -354,3 +354,44 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 		}
 	}
 }
+
+// TestCleanSocketProxyAndControlNetwork (#178): the dev stack's socket proxy
+// and its network go with this checkout's own ratchet container, and stay when
+// that is another's, missing or unreadable, or when they are production's.
+func TestCleanSocketProxyAndControlNetwork(t *testing.T) {
+	const proxy, control = "container ratchet-socket-proxy", "network ratchet-control"
+	for name, tc := range map[string]struct {
+		o    cleanRun
+		gone bool // no ratchet container
+		want []string
+		note string
+	}{
+		"own":                             {want: []string{"container ratchet", proxy, control}},
+		"own beside installed production": {o: cleanRun{home: "PROD"}, want: []string{"container ratchet", proxy}, note: "keeping network ratchet-control: the production"},
+		"other's":                         {o: cleanRun{mounts: map[string]string{"ratchet": "/elsewhere/data"}}, note: "keeping container ratchet-socket-proxy: without this checkout's"},
+		"no ratchet":                      {gone: true, note: "by hand: podman rm -f ratchet-socket-proxy"},
+		"ratchet mount unreadable":        {o: cleanRun{env: []string{"STUB_MOUNT_FAIL=1"}}, note: "left container ratchet:"},
+		"proxy unreadable":                {o: cleanRun{env: []string{"STUB_INSPECT_FAIL=" + proxy}}, want: []string{"container ratchet"}, note: "left " + proxy + ":"},
+		"proxy is production's": {o: cleanRun{labels: map[string]string{"ratchet-socket-proxy": "PODMAN_SYSTEMD_UNIT=ratchet-socket-proxy.service\n"}},
+			want: []string{"container ratchet"}, note: "keeping container ratchet-socket-proxy: it is the production"},
+	} {
+		for _, arg := range []string{"--yes", "--keep-data"} {
+			t.Run(name+" "+arg, func(t *testing.T) {
+				o := tc.o
+				if o.home == "PROD" {
+					o.home = installUnit(t, "Volume=/other:/data")
+				}
+				o.resources = []res{{"container", "ratchet-socket-proxy", ""}, {"network", "ratchet-control", ""}}
+				if !tc.gone {
+					o.resources = append(o.resources, res{"container", "ratchet", ""})
+				}
+				o.tools, o.dataDir, o.args = baseTools, instance(t, "inst-a", nil), []string{arg}
+				removed, _, out, err := runCleanWith(t, o)
+				expectSet(t, "removed", removed, tc.want...)
+				if !strings.Contains(out, tc.note) || (err != nil) != strings.HasPrefix(tc.note, "left ") {
+					t.Errorf("err %v, want note %q\n%s", err, tc.note, out)
+				}
+			})
+		}
+	}
+}
