@@ -522,6 +522,14 @@ func TestBootCardTellsBytesFromText(t *testing.T) {
 	if !a.Escaped || !a.New.NotText || a.Old == nil || a.Old.NotText || a.New.Text != "a \\xff" || a.Old.Text != "a \\\\xff" {
 		t.Fatalf("card %+v, old %+v", a, a.Old)
 	}
+	// Only the approved side is not text: both are escaped all the same.
+	b.do("owner", http.MethodPost, "/api/pods/p1/boot-approvals/"+a.ID, decision("approve", a.New.SHA256), 200)
+	b.wantRan("c1 bootstrap a \xff")
+	b.check("p1", "c1", shFile("a \\xff"))
+	a = b.list("p1").Approvals[0]
+	if !a.Escaped || a.New.NotText || a.Old == nil || !a.Old.NotText || a.New.Text != "a \\\\xff" || a.Old.Text != "a \\xff" {
+		t.Fatalf("card %+v, old %+v", a, a.Old)
+	}
 }
 
 // TestBootGatedFailsClosed: no Pod, no policy, no answer.

@@ -77,7 +77,7 @@ func (h *plantedHost) exec(ctx context.Context, _ string, c ExecConfig) (string,
 	if why := badServerExec(c.Cmd, c.Tty); why != "" {
 		h.t.Errorf("%s: %q", why, c.Cmd[:min(4, len(c.Cmd))])
 	}
-	host := strings.NewReplacer("/workspace", h.root, svcRunDir, filepath.Join(h.root, "run")).Replace
+	host := strings.NewReplacer("/workspace", h.root, svcRunDir, filepath.Join(h.root, "run"), bootInstallDir, filepath.Join(h.root, "etc")).Replace
 	env := map[string]string{"PATH": host(model.PodPath())}
 	for _, kv := range c.Env {
 		k, v, _ := strings.Cut(host(kv), "=")
@@ -641,6 +641,48 @@ func TestStartByHandAsksAboutAFileThatStartsNothingItself(t *testing.T) {
 	h.wantState("m", podsvc.StateRunning)
 }
 
+// TestStartInTheRestartDelayRunsTheCheckedDefinition is the security checker's
+// case: the Pod ran evil before the mode; the owner then approved the good
+// file. evil exits, and a start in its restart delay must not launch it again.
+func TestStartInTheRestartDelayRunsTheCheckedDefinition(t *testing.T) {
+	ctx := context.Background()
+	good := alwaysRestart(svcFile)
+	for _, how := range []string{"by hand", "approved pod_services start"} {
+		t.Run(how, func(t *testing.T) {
+			h, g := newGatedSvcHarness(t)
+			g.gated = false
+			h.rt.setConfig("c1", evilFile(good))
+			h.boot("c1")
+			h.wantState("web", podsvc.StateRunning)
+			g.gated = true
+			h.rt.setConfig("c1", good)
+			g.pin(t, h.pod.ID, model.BootFileServices, good)
+			h.advance(time.Minute)
+			h.rt.exitSvc("c1", "web", 1)
+			h.advance(svcPollEvery)
+			h.wantState("web", podsvc.StateBackoff)
+			n := h.rt.launchCount("web")
+			var err error
+			if how == "by hand" {
+				_, err = h.sv.Action(ctx, h.pod, "web", "start")
+			} else {
+				cfg, perr := podsvc.ParseContext(ctx, []byte(good))
+				if perr != nil {
+					t.Fatal(perr)
+				}
+				_, err = h.sv.ActionWithConfig(ctx, h.pod, "web", "start", cfg)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.rt.launchCount("web") != n+1 {
+				t.Fatalf("launches %d -> %d", n, h.rt.launchCount("web"))
+			}
+			wantNoEvil(t, h)
+		})
+	}
+}
+
 // TestHeldServicesSaySoAfterARatchetRestart: the gate remembers the file, the
 // new supervisor marks the services it did not start.
 func TestHeldServicesSaySoAfterARatchetRestart(t *testing.T) {
@@ -703,44 +745,54 @@ func TestHeldBootstrapIsKnownAfterTheModeWasOff(t *testing.T) {
 	}
 }
 
-// TestStartInTheRestartDelayRunsTheCheckedDefinition is the security checker's
-// case: the Pod ran evil before the mode; the owner then approved the good
-// file. evil exits, and a start in its restart delay must not launch it again.
-func TestStartInTheRestartDelayRunsTheCheckedDefinition(t *testing.T) {
-	ctx := context.Background()
-	good := alwaysRestart(svcFile)
-	for _, how := range []string{"by hand", "approved pod_services start"} {
-		t.Run(how, func(t *testing.T) {
-			h, g := newGatedSvcHarness(t)
-			g.gated = false
-			h.rt.setConfig("c1", evilFile(good))
-			h.boot("c1")
-			h.wantState("web", podsvc.StateRunning)
-			g.gated = true
-			h.rt.setConfig("c1", good)
-			g.pin(t, h.pod.ID, model.BootFileServices, good)
-			h.advance(time.Minute)
-			h.rt.exitSvc("c1", "web", 1)
-			h.advance(svcPollEvery)
-			h.wantState("web", podsvc.StateBackoff)
-			n := h.rt.launchCount("web")
-			var err error
-			if how == "by hand" {
-				_, err = h.sv.Action(ctx, h.pod, "web", "start")
-			} else {
-				cfg, perr := podsvc.ParseContext(ctx, []byte(good))
-				if perr != nil {
-					t.Fatal(perr)
-				}
-				_, err = h.sv.ActionWithConfig(ctx, h.pod, "web", "start", cfg)
+// TestApprovedBootstrapUsesTheSystemsTimeout: the script has the bot's PATH,
+// what limits its time does not come from there.
+func TestApprovedBootstrapUsesTheSystemsTimeout(t *testing.T) {
+	h := newPlantedHost(t)
+	h.write("etc/approved.sh", "#!/bin/sh\necho \"$PATH\"\n", 0o755)
+	out, se, code, err := h.exec(context.Background(), "", ExecConfig{Env: commandEnv(model.Pod{}, nil),
+		Cmd: approvedBootstrapCmd(time.Minute, bootInstallDir+"/approved.sh")})
+	if err != nil || code != 0 || !strings.HasPrefix(out, h.root+"/") {
+		t.Fatalf("out %q, %v, exit %d: %s", out, err, code, se)
+	}
+	h.wantNoPlanted()
+}
+
+func TestSSHSessionsKeepThePodsTZ(t *testing.T) {
+	for _, tz := range []string{"", "Asia/Tokyo"} {
+		m, f := newTestManager(t, "", nil)
+		pod := testPod("tz")
+		pod.Env = map[string]string{"FOO": "1"}
+		if tz != "" {
+			pod.Env["TZ"] = tz
+		}
+		s, err := m.ServePodSSH(context.Background(), pod, []string{"ssh-ed25519 A"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		found := false
+		for _, ec := range rawExecs(f) {
+			if !slices.Contains(ec.Cmd, sshdScript) {
+				continue
 			}
-			if err != nil {
-				t.Fatal(err)
+			found = true
+			i := slices.IndexFunc(ec.Cmd, func(a string) bool { return strings.HasPrefix(a, "TZ=") })
+			if (i >= 0) != (tz != "") || (i >= 0 && ec.Cmd[i] != "TZ="+tz) || slices.Contains(ec.Cmd, "FOO=1") {
+				t.Errorf("TZ %q: sshd exec %q", tz, ec.Cmd[:len(ec.Cmd)-1])
 			}
-			if h.rt.launchCount("web") != n+1 {
-				t.Fatalf("launches %d -> %d", n, h.rt.launchCount("web"))
-			}
-			wantNoEvil(t, h)
-		})
+		}
+		if !found {
+			t.Fatal("no sshd exec")
+		}
+	}
+}
+
+func TestBootInstallTmpfsIsRootsAlone(t *testing.T) {
+	opts := strings.Split(bootInstallTmpfsOpts, ",")
+	for _, o := range []string{"mode=0755", "nosuid", "nodev", "size=1m"} {
+		if !slices.Contains(opts, o) {
+			t.Errorf("tmpfs options %q lack %s", bootInstallTmpfsOpts, o)
+		}
 	}
 }
