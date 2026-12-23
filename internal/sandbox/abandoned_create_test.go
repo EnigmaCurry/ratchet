@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,6 +203,8 @@ func TestLateCreateOfADeletedPodIsSwept(t *testing.T) {
 			}
 			arrived, answer := make(chan struct{}), make(chan struct{})
 			finished := slowEngine(t, m, f, tc.what, func(context.Context) { close(arrived); <-answer })
+			release := sync.OnceFunc(func() { close(answer) })
+			defer release()
 			called := make(chan error, 1)
 			go func() { called <- m.EnsurePodResources(context.Background(), pod) }()
 			<-arrived
@@ -235,7 +238,7 @@ func TestLateCreateOfADeletedPodIsSwept(t *testing.T) {
 				return 0
 			}
 			f.mu.Unlock()
-			close(answer)
+			release()
 			<-finished
 			<-late[0]
 			if tc.left == 0 {

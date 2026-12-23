@@ -196,6 +196,7 @@ func TestRunningPodKeepsItsPlace(t *testing.T) {
 					if err := m.EnsurePodResources(bg, a); err != nil {
 						t.Fatal(err)
 					}
+					was := f.getContainer(PodContainerName(a))
 					ctx, cancel := context.WithCancel(bg)
 					var n atomic.Int32
 					hook := func(_, path string) int {
@@ -227,6 +228,9 @@ func TestRunningPodKeepsItsPlace(t *testing.T) {
 						f.mu.Lock()
 						defer f.mu.Unlock()
 						return c != nil && c.running
+					}
+					if f.getContainer(PodContainerName(a)) != was {
+						t.Errorf("call %d (%v): that cost the Pod its container", at, uerr)
 					}
 					tracked := m.getPodState(podKey(a)).containerID != ""
 					if runs(a) && !tracked {
@@ -309,5 +313,100 @@ func TestRunningPodsCountAfterARestart(t *testing.T) {
 	}
 	if err := m.EnsurePodResources(ctx, pods["running"]); err != nil {
 		t.Errorf("use of a Pod that ran all along: %v", err)
+	}
+}
+
+// TestDropContainerForgetsOnlyWhatIsGone: a container whose removal failed is
+// forgotten if the engine says that it does not run, and only then.
+func TestDropContainerForgetsOnlyWhatIsGone(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		then   func(f *fakeDocker, name string) // what the engine did, although it answers 500
+		silent bool
+		kept   bool
+	}{
+		{"still runs", func(*fakeDocker, string) {}, false, true},
+		{"cannot be asked", func(f *fakeDocker, name string) { delete(f.containers, name) }, true, true},
+		{"stopped", func(f *fakeDocker, name string) { f.containers[name].running = false }, false, false},
+		{"gone", func(f *fakeDocker, name string) { delete(f.containers, name) }, false, false},
+	} {
+		m, f := newTestManager(t, "", nil)
+		pod := testPod("a")
+		pod.OwnerUserID = "u"
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		tc.then(f, PodContainerName(pod))
+		f.requestHook = func(method, _ string) int {
+			if method == http.MethodDelete || tc.silent {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		f.mu.Unlock()
+		ps := m.getPodState(podKey(pod))
+		ps.mu.Lock()
+		err := m.dropContainerLocked(ctx, ps, pod)
+		_, counted := m.runningPods[podKey(pod)]
+		if (err != nil) != tc.kept || counted != tc.kept || (ps.containerID != "") != tc.kept {
+			t.Errorf("%s: %v, counted %v, tracked %q", tc.name, err, counted, ps.containerID)
+		}
+		ps.mu.Unlock()
+	}
+}
+
+// TestStartThatFailedButRunsIsCounted: the engine answers a start with an error, runs
+// the container all the same, and does not remove it.
+func TestStartThatFailedButRunsIsCounted(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods = 1 })
+	a, b := testPod("a"), testPod("b")
+	a.OwnerUserID, b.OwnerUserID = "u", "u"
+	f.requestHook = func(method, path string) int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		c := f.containers[PodContainerName(a)]
+		if c == nil || (method != http.MethodDelete && path != "/containers/"+c.id+"/start") {
+			return 0
+		}
+		c.running = true
+		return http.StatusInternalServerError
+	}
+	if err := m.EnsurePodResources(ctx, a); err == nil {
+		t.Fatal("the start did not fail")
+	}
+	if m.getPodState(podKey(a)).containerID == "" {
+		t.Error("not tracked")
+	}
+	if err := m.EnsurePodResources(ctx, b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+		t.Errorf("second Pod: %v, want ErrUserQuotaExceeded", err)
+	}
+}
+
+// TestStoppedIDDoesNotCostTheContainer: the tracked id is that of a stopped container,
+// and another one with the Pod's name runs. That one is used.
+func TestStoppedIDDoesNotCostTheContainer(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("a")
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	c := f.getContainer(PodContainerName(pod))
+	f.mu.Lock()
+	stopped := *c
+	stopped.id, stopped.name, stopped.running = "stopped", "renamed", false
+	f.containers[stopped.name], f.byID[stopped.id] = &stopped, &stopped
+	f.mu.Unlock()
+	ps := m.getPodState(podKey(pod))
+	ps.containerID = stopped.id
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if f.getContainer(PodContainerName(pod)) != c || ps.containerID != c.id {
+		t.Errorf("tracked %q, want %q", ps.containerID, c.id)
 	}
 }
