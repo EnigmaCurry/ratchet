@@ -41,7 +41,9 @@ func deployRun(t *testing.T, o cleanRun, envFile, action string) (removed, kept 
 	}
 	o.script = "../../scripts/deploy.sh"
 	o.dir = cwd
-	o.stdin = "y\n"
+	if o.stdin == "" {
+		o.stdin = "y\n"
+	}
 	o.noDataEnv = true
 	o.tools = deployTools
 	o.env = append(o.env, "ENV_FILE="+env)

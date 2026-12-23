@@ -85,8 +85,15 @@ pr_quadlet_data_dirs() {
 # the other (compared on a path-component boundary).
 pr_nested() { [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]; }
 
-# pr_real DIR — DIR's physical path, or "" when it is not a directory.
-pr_real() { if [[ -d "$1" ]]; then (cd "$1" && pwd -P); fi; }
+# pr_real DIR — DIR's physical path, or "" when it is not a directory. (pwd
+# keeps the second slash of a path that starts with exactly two.)
+pr_real() {
+    local p
+    [[ -d "$1" ]] || return 0
+    p="$(cd "$1" && pwd -P)" || return 1
+    while [[ "$p" == //* ]]; do p="${p#/}"; done
+    printf '%s' "$p"
+}
 
 # pr_same_dir A B — true when A and B are one directory, however spelled; the
 # plain paths are compared when one does not exist.
@@ -97,32 +104,39 @@ pr_same_dir() {
     [[ "${a:-${1%/}}" == "${b:-${2%/}}" ]]
 }
 
-# pr_dir_label DIR — DIR, with the real directory when that is another path.
-pr_dir_label() {
-    local real
-    real="$(pr_real "$1")"
-    printf '%s' "$1"
-    if [[ -n "$real" && "$real" != "${1%/}" ]]; then printf ' (%s)' "$real"; fi
+# pr_resolve_data — for a script that may wipe $DATA_DIR: settle once, before
+# any check, which directory that is, so that the one checked, shown and
+# deleted are the same even if a symlink on the way to it changes meanwhile.
+# DATA_DIR becomes the physical path. DATA_GIVEN keeps the path as spelled
+# (never a trailing slash), DATA_REAL is DATA_DIR or "" when there is no such
+# directory, and DATA_LABEL is both, for messages.
+pr_resolve_data() {
+    DATA_GIVEN="$DATA_DIR"
+    while [[ "$DATA_GIVEN" == ?*/ ]]; do DATA_GIVEN="${DATA_GIVEN%/}"; done
+    DATA_REAL="$(pr_real "$DATA_GIVEN")"
+    DATA_DIR="${DATA_REAL:-$DATA_GIVEN}"
+    DATA_LABEL="$DATA_GIVEN"
+    if [[ "$DATA_DIR" != "$DATA_GIVEN" ]]; then DATA_LABEL+=" ($DATA_DIR)"; fi
 }
 
-# pr_unsafe_wipe DIR — print why DIR must not be wiped (/, $HOME or one of its
-# parents, or a non-empty dir with neither an instance-id nor a ratchet.db),
-# or nothing when it looks like a Ratchet data dir (or does not exist).
+# pr_unsafe_wipe REAL — print why REAL, a physical path, must not be wiped (/,
+# $HOME or one of its parents, or a non-empty dir with neither an instance-id
+# nor a ratchet.db), or nothing when it looks like a Ratchet data dir (or is
+# ""). It does not resolve REAL again: see pr_resolve_data.
 pr_unsafe_wipe() {
-    local real home_real entries
-    real="$(pr_real "$1")"
-    [[ -n "$real" ]] || return 0
+    local home_real entries
+    [[ -n "$1" ]] || return 0
     home_real="$(pr_real "$HOME")"
     home_real="${home_real:-$HOME}"
-    if [[ "$real" == "/" || "${home_real%/}/" == "${real%/}/"* ]]; then
-        printf '%s is / or your home directory or one of its parents' "$1"
+    if [[ "$1" == "/" || "${home_real%/}/" == "${1%/}/"* ]]; then
+        printf 'it is / or your home directory or one of its parents'
         return 0
     fi
     shopt -s nullglob dotglob
     entries=("$1"/*)
     shopt -u nullglob dotglob
     if [[ ! -e "$1/instance-id" && ! -e "$1/ratchet.db" && ${#entries[@]} -gt 0 ]]; then
-        printf '%s has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir' "$1"
+        printf 'it has neither an instance-id nor a ratchet.db, so it does not look like a Ratchet data dir'
     fi
 }
 
@@ -453,16 +467,48 @@ pr_rm() {
     return 0
 }
 
-# pr_wipe DIR — delete a data directory, and when DIR is a symlink the
-# directory it leads to as well; what stays goes to PR_LEFT, so a failure
-# cannot end the script before the summary.
-pr_wipe() {
-    local dir="${1%/}" real=""
-    if [[ -L "$dir" ]]; then real="$(pr_real "$dir")"; fi
-    if [[ -n "$real" ]] && ! rm -rf "$real"; then
-        PR_LEFT+=("data $real")
-    elif ! rm -rf "$dir"; then
-        PR_LEFT+=("data $dir")
+# pr_data_unmoved — true when $DATA_REAL is still the directory
+# pr_resolve_data found: no part of its path was made a symlink since. If not,
+# report it as left.
+pr_data_unmoved() {
+    [[ "$(pr_real "$DATA_REAL")" != "$DATA_REAL" ]] || return 0
+    PR_LEFT+=("moved $DATA_REAL")
+    return 1
+}
+
+# pr_wipe_data — delete the data directory pr_resolve_data found and, when it
+# was given as a symlink, the link, unless that leads elsewhere by now. What
+# stays goes to PR_LEFT, so a failure cannot end the script before the
+# summary. A directory that was not there then has not been checked: only an
+# empty one goes (install.sh makes it).
+pr_wipe_data() {
+    local link=""
+    if [[ -z "$DATA_REAL" ]]; then
+        if [[ -L "$DATA_GIVEN" ]]; then
+            rm -f "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+        elif [[ -e "$DATA_GIVEN" ]] && ! rmdir "$DATA_GIVEN"; then
+            PR_LEFT+=("moved $DATA_GIVEN")
+        fi
+        return 0
+    fi
+    if [[ -L "$DATA_GIVEN" ]]; then
+        if [[ "$(pr_real "$DATA_GIVEN")" == "$DATA_REAL" ]]; then
+            link="true"
+        else
+            echo "  keeping the link $DATA_GIVEN: it no longer leads to $DATA_REAL"
+        fi
+    fi
+    # Already gone is fine.
+    if [[ -e "$DATA_REAL" || -L "$DATA_REAL" ]]; then
+        pr_data_unmoved || return 0
+        if ! rm -rf "$DATA_REAL"; then
+            PR_LEFT+=("data $DATA_REAL")
+            return 0
+        fi
+    fi
+    # With the data gone the link leads nowhere, unless it was changed.
+    if [[ "$link" == "true" && -L "$DATA_GIVEN" && ! -e "$DATA_GIVEN" ]]; then
+        rm -f "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
     fi
 }
 
@@ -478,6 +524,7 @@ pr_report_left() {
                 l="${l#* }"
                 echo "  left $l: could not tell whose it is; if it is this instance's: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
             "data "*) echo "  could not delete all of ${l#* }; see the error above" ;;
+            "moved "*) echo "  left ${l#* } alone: it changed while this ran, so it was not checked; look at it and delete it by hand" ;;
             "stack "*) echo "  could not remove all of the compose ${l}'s containers and volumes; see the error above and run destroy again" ;;
             *) echo "  could not remove $l; by hand: ${ENGINE[*]} ${l%% *} rm ${l#* }" ;;
         esac

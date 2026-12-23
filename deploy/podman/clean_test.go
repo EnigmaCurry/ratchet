@@ -93,7 +93,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	}
 	bin := t.TempDir()
 	stub, _ := filepath.Abs("testdata/podman-stub")
-	for _, name := range []string{"podman", "docker"} {
+	for _, name := range []string{"podman", "docker", "systemctl"} {
 		if err := os.Symlink(stub, filepath.Join(bin, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +141,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	return removed, kept, string(b), runErr
 }
 
-var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "cat", "basename", "dirname", "grep", "sed"}
+var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "rmdir", "cat", "basename", "dirname", "grep", "sed"}
 
 // instance sets up a data dir with an instance id and, when sqlite3 is
 // available, a database holding the given Pods (id, owner, slug).

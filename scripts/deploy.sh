@@ -96,18 +96,17 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
     # stack's id or nests with its data dir, and never take an unlabelled
     # name their databases derive.
     podman_select_pods() {
-        local id data_real dev dev_real
+        local id dev dev_real
         if ! id="$(pr_read_id "$DATA_DIR" 2>&1)"; then
             echo "Error: $id" >&2
             exit 1
         fi
-        data_real="$(pr_real "$DATA_DIR")"
         for dev in "$REPO_ROOT/.ratchet-data-podman" "${RATCHET_DATA_DIR:-}"; do
             [[ -n "$dev" ]] || continue
             dev_real="$(pr_real "$dev")"
             [[ -n "$dev_real" ]] || continue
-            if [[ -n "$data_real" ]] && pr_nested "$dev_real" "$data_real"; then
-                echo "Error: ${DATA_DIR} and the dev stack's data directory ${dev} contain one another; refusing." >&2
+            if [[ -n "$DATA_REAL" ]] && pr_nested "$dev_real" "$DATA_REAL"; then
+                echo "Error: ${DATA_LABEL} and the dev stack's data directory ${dev} contain one another; refusing." >&2
                 exit 1
             fi
             if [[ -n "$id" && "$(pr_read_id "$dev_real" 2>/dev/null || true)" == "$id" ]]; then
@@ -128,7 +127,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         while IFS= read -r unit_dir; do
             found="true"
             if ! pr_same_dir "$unit_dir" "$DATA_DIR"; then
-                echo "Error: the installed Quadlet stack keeps its data in ${unit_dir}, not ${DATA_DIR}: it is another instance's; refusing to ${ACTION}." >&2
+                echo "Error: the installed Quadlet stack keeps its data in ${unit_dir}, not ${DATA_LABEL}: it is another instance's; refusing to ${ACTION}." >&2
                 echo "       Set RATCHET_PODMAN_DATA_DIR=${unit_dir} to ${ACTION} that instance." >&2
                 exit 1
             fi
@@ -165,9 +164,9 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
     }
     podman_refuse_unsafe_wipe() {
         local why
-        why="$(pr_unsafe_wipe "$DATA_DIR")"
+        why="$(pr_unsafe_wipe "$DATA_REAL")"
         if [[ -n "$why" ]]; then
-            echo "Error: refusing to wipe ${DATA_DIR}: ${why}" >&2
+            echo "Error: refusing to wipe ${DATA_LABEL}: ${why}" >&2
             exit 1
         fi
     }
@@ -243,6 +242,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             echo "Reset ${RATCHET_PROJECT_NAME:-ratchet} on rootless Podman: delete the database,"
             echo "all users/passkeys, bots, pods, their workspaces and images. Keeps the data dir's tls/"
             echo "(certificate + acme-dns registration)."
+            pr_resolve_data
             podman_refuse_unsafe_wipe
             podman_refuse_other_stack
             # This stack's Pod containers, networks, workspace volumes and images
@@ -256,14 +256,14 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
                 echo "Pod resources to delete:"
                 podman_list_pods
             fi
-            confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet} (data in $(pr_dir_label "$DATA_DIR"))?"
+            confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet} (data in ${DATA_LABEL})?"
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
             podman_remove_selected
-            # find does not follow a symlink it is given: use the real path.
-            data_real="$(pr_real "$DATA_DIR")"
-            if [[ -n "$data_real" ]]; then
-                find "$data_real" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_DIR")
+            if [[ -n "$DATA_REAL" ]] && pr_data_unmoved; then
+                find "$DATA_REAL" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_REAL")
+            elif [[ -z "$DATA_REAL" && -d "$DATA_GIVEN" ]]; then
+                PR_LEFT+=("moved $DATA_GIVEN") # was not there to be checked
             fi
             if ! pr_report_left; then
                 echo "==> Reset done, except for the resources above." >&2
@@ -273,6 +273,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             exit 0 ;;
         destroy)
             check_protection
+            pr_resolve_data
             podman_refuse_unsafe_wipe
             podman_refuse_other_stack
             # This stack's Pod containers, networks and workspace volumes, plus
@@ -317,10 +318,10 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
                 echo "Resources to delete:"
                 podman_list_pods
             fi
-            confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and $(pr_dir_label "$DATA_DIR") (including the TLS certificate)?"
+            confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_LABEL} (including the TLS certificate)?"
             bash ./deploy/podman/install.sh uninstall
             podman_remove_selected
-            pr_wipe "$DATA_DIR"
+            pr_wipe_data
             if ! pr_report_left; then
                 echo "==> Destroy done, except for the resources above." >&2
                 exit 1

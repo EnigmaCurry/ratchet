@@ -44,6 +44,7 @@ ENGINE=(podman)
 # shellcheck source=deploy/lib/pod-resources.sh
 source "$REPO_ROOT/deploy/lib/pod-resources.sh"
 DATA_DIR="${RATCHET_DATA_DIR:-$REPO_ROOT/.ratchet-data-podman}"
+pr_resolve_data
 DB_PATH="$DATA_DIR/ratchet.db"
 NET="${RATCHET_NETWORK:-ratchet-net}"
 CONTROL_NET="${RATCHET_CONTROL_NETWORK:-ratchet-control}"
@@ -123,14 +124,13 @@ refuse_prod() {
     echo "clean.sh: $1; refusing to touch the production stack (use 'just podman-uninstall' for that)" >&2
     exit 1
 }
-data_real="$(pr_real "$DATA_DIR")"
 prod_reals=()
 while IFS= read -r pdir; do
     [[ -n "$pdir" && -d "$pdir" ]] || continue
     prod_real="$(pr_real "$pdir")"
     prod_reals+=("$prod_real")
-    if [[ -n "$data_real" ]] && pr_nested "$prod_real" "$data_real"; then
-        refuse_prod "$DATA_DIR and the production stack's data directory $pdir contain one another"
+    if [[ -n "$DATA_REAL" ]] && pr_nested "$prod_real" "$DATA_REAL"; then
+        refuse_prod "$DATA_LABEL and the production stack's data directory $pdir contain one another"
     fi
     if [[ -n "$INSTANCE_ID" && -r "$pdir/instance-id" && "$(pr_trim "$(<"$pdir/instance-id")")" == "$INSTANCE_ID" ]]; then
         refuse_prod "instance id $INSTANCE_ID is the production stack's ($pdir/instance-id)"
@@ -153,9 +153,9 @@ fi
 # dir with neither an instance-id nor a ratchet.db), so a stray
 # RATCHET_DATA_DIR in the repo .env cannot delete something else.
 if [[ "$KEEP_DATA" == "false" ]]; then
-    why="$(pr_unsafe_wipe "$DATA_DIR")"
+    why="$(pr_unsafe_wipe "$DATA_REAL")"
     if [[ -n "$why" ]]; then
-        echo "clean.sh: refusing to wipe $DATA_DIR: $why" >&2
+        echo "clean.sh: refusing to wipe $DATA_LABEL: $why" >&2
         exit 1
     fi
 fi
@@ -163,7 +163,7 @@ fi
 # The full wipe deletes data + workspaces + the model cache; confirm first so a
 # cancelled run changes nothing. --keep-data is non-destructive, so it never asks.
 if [[ "$KEEP_DATA" == "false" && "$ASSUME_YES" == "false" ]]; then
-    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$(pr_dir_label "$DATA_DIR")" "$PHONON_VOLUME"
+    printf "This deletes the dev instance data (%s), the %s model cache and this instance's Pod workspaces and images.\n" "$DATA_LABEL" "$PHONON_VOLUME"
     printf 'Proceed with the full wipe? [y/N]: '
     read -r ans || ans=""
     if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
@@ -299,8 +299,8 @@ else
         podman volume rm "$PHONON_VOLUME" >/dev/null 2>&1 || true
         echo "  removing: $PHONON_VOLUME volume"
     fi
-    echo "  removing: $(pr_dir_label "$DATA_DIR")"
-    pr_wipe "$DATA_DIR"
+    echo "  removing: $DATA_LABEL"
+    pr_wipe_data
 fi
 
 if ! pr_report_left; then

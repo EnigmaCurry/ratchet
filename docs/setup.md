@@ -494,7 +494,9 @@ cannot be told which one a Quadlet-managed stack uses. The model caches have
 fixed names, so `just destroy` keeps them while the default data directory
 (`~/.local/share/ratchet-podman/data`) holds another instance, even an
 uninstalled one. If the data directory is a symlink, the directory it leads to
-is what gets wiped, and the confirmation names it.
+is what gets checked and wiped, and the confirmation names it. That is settled
+once, at the start: if the link or the directory is changed while the command
+runs, what is there then is left alone.
 
 Both also remove the extra-packages images (`ratchet-pod-img-*`) labelled with
 this instance's id. They never remove another instance's, nor

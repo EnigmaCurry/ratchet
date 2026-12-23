@@ -18,6 +18,8 @@
 # $STUB_INSPECT_FAIL is a "KIND NAME" whose labels cannot be read;
 # $STUB_INSPECT_RAW is "KIND NAME=TEXT", TEXT being all its label
 # inspect prints; $STUB_MOUNT_FAIL fails reading a container's mounts.
+# $STUB_RM_HOOK is shell code run at each `rm -f` of containers and, as
+# systemctl (same stub), at each call, to change something behind the script's back.
 # $STUB_USERS_FAIL fails ps --filter volume=.
 # $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
@@ -150,6 +152,8 @@ rmres() { # kind names...
     done
     return "$rc"
 }
+hook() { [[ -z "${STUB_RM_HOOK:-}" ]] || (eval "$STUB_RM_HOOK"); }
+if [[ "$(basename "$0")" == systemctl ]]; then hook; exit; fi
 if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
 if [[ "$1" == image ]]; then shift; image "$@"; exit; fi
 if [[ "$1" == run ]]; then shift; run "$@"; exit; fi
@@ -164,7 +168,7 @@ case "$1 ${2:-}" in
     "container inspect") shift 2; inspect container "$@" ;;
     "network inspect") shift 2; inspect network "$@" ;;
     "volume inspect") shift 2; inspect volume "$@" ;;
-    "rm -f") shift 2; rmres container "$@" ;;
+    "rm -f") shift 2; hook; rmres container "$@" ;;
     "network rm") shift 2; rmres network "$@" ;;
     "volume rm") shift 2; rmres volume "$@" ;;
     *) echo "podman-stub: unexpected: $*" >&2; exit 99 ;;

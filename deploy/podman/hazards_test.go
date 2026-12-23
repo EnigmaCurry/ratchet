@@ -207,7 +207,7 @@ func TestDevNamesReplacedStack(t *testing.T) {
 // the data except tls/; neither leaves it behind while reporting completion.
 func TestWipeFollowsSymlink(t *testing.T) {
 	for _, script := range []string{"destroy", "reset", "clean"} {
-		for _, slash := range []string{"", "/"} {
+		for _, slash := range []string{"", "/", "//"} {
 			t.Run(script+slash, func(t *testing.T) {
 				data := instance(t, "inst-a", nil)
 				if err := os.MkdirAll(filepath.Join(data, "tls"), 0o755); err != nil {
@@ -240,6 +240,108 @@ func TestWipeFollowsSymlink(t *testing.T) {
 				}
 				if keep := script == "reset"; exists(key) != keep || exists(link) != keep || exists(data) != keep {
 					t.Errorf("key %v, link %v, data dir %v, want all %v\n%s", exists(key), exists(link), exists(data), keep, out)
+				}
+			})
+		}
+	}
+}
+
+// wipeRun runs "destroy" or "reset" on Podman, or "clean" (the dev full wipe),
+// with the data directory given as dataDir.
+func wipeRun(t *testing.T, script, dataDir string, o cleanRun) (removed []string, out string, err error) {
+	t.Helper()
+	if script == "clean" {
+		o.tools, o.dataDir = baseTools, dataDir
+		if o.stdin == "" {
+			o.args = []string{"--yes"}
+		}
+		removed, _, out, err = runCleanWith(t, o)
+	} else {
+		removed, _, out, err = deployRun(t, o, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+dataDir+"\n", script)
+	}
+	return removed, out, err
+}
+
+// TestWipeResolvesOnce (#178): the data directory is settled before the checks
+// and the prompt. A change behind the script's back, here while it stops
+// and removes the stack, never sends the wipe to a directory it did not check and show.
+func TestWipeResolvesOnce(t *testing.T) {
+	exists := func(p string) bool { _, err := os.Lstat(p); return err == nil }
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		for _, change := range []string{"link repointed", "parent link repointed", "directory swapped for a link", "link made", "directory made", "empty directory made"} {
+			t.Run(script+" "+change, func(t *testing.T) {
+				dir := t.TempDir()
+				data, link, precious := filepath.Join(dir, "data"), filepath.Join(dir, "link"), filepath.Join(dir, "precious")
+				photos := filepath.Join(precious, "photos")
+				if err := os.Rename(instance(t, "inst-a", nil), data); err != nil {
+					t.Fatal(err)
+				}
+				// In every later target, under both names it could be reached by.
+				for _, f := range []string{photos, filepath.Join(precious, "data", "photos")} {
+					if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(f, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				given, target, hook := link, data, "ln -sfn '"+precious+"' '"+link+"'"
+				wiped, reported := true, false
+				switch change {
+				case "parent link repointed":
+					given, target = filepath.Join(link, "data"), dir
+				case "directory swapped for a link":
+					given, target = data, ""
+					hook = "mv '" + data + "' '" + data + ".old'; ln -s '" + precious + "' '" + data + "'"
+					wiped, reported = false, true
+				case "link made":
+					target, wiped = "", false
+					reported = script == "reset"
+				case "directory made":
+					target, wiped, reported = "", false, true
+					hook = "cp -r '" + precious + "' '" + link + "'"
+				case "empty directory made":
+					target, wiped = "", false
+					reported = script == "reset"
+					hook = "mkdir '" + link + "'"
+				}
+				if target != "" {
+					if err := os.Symlink(target, link); err != nil {
+						t.Fatal(err)
+					}
+				}
+				o := cleanRun{
+					resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-pod-a-1", "inst-a"}},
+					env:       []string{"STUB_RM_HOOK=if [ ! -e '" + dir + "/done' ]; then export PATH='" + os.Getenv("PATH") + "'; : > '" + dir + "/done'; " + hook + "; fi"},
+				}
+				if script != "clean" {
+					o.home, o.labels = installUnit(t, "Volume="+given+":/data"), quadletLabels
+				}
+				removed, out, err := wipeRun(t, script, given, o)
+				if !exists(filepath.Join(dir, "done")) {
+					t.Fatalf("the hook did not run, removed %v\n%s", removed, out)
+				}
+				if !exists(photos) || !exists(filepath.Join(precious, "data", "photos")) {
+					t.Errorf("an unchecked directory was wiped:\n%s", out)
+				}
+				if change == "directory made" && !exists(filepath.Join(link, "photos")) {
+					t.Errorf("an unchecked directory was wiped:\n%s", out)
+				}
+				if change == "empty directory made" && exists(link) != reported {
+					t.Errorf("the empty directory, want kept %v:\n%s", reported, out)
+				}
+				old := data
+				if change == "directory swapped for a link" {
+					old += ".old"
+				}
+				if exists(filepath.Join(old, "instance-id")) == wiped {
+					t.Errorf("the directory named in the prompt: wiped want %v\n%s", wiped, out)
+				}
+				if (err != nil) != reported || strings.Contains(out, "alone: it changed while this ran") != reported {
+					t.Errorf("reported want %v: %v\n%s", reported, err, out)
+				}
+				if change == "link repointed" && !exists(link) {
+					t.Errorf("the repointed link was removed:\n%s", out)
 				}
 			})
 		}
