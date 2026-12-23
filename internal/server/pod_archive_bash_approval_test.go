@@ -255,3 +255,11 @@ func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 		}
 	}
 }
+
+// TestPodArchiveOfAnUnreadPolicy: without a policy the manifest would say that
+// the Pod is in mode off.
+func TestPodArchiveOfAnUnreadPolicy(t *testing.T) {
+	if raw, err := (&Server{}).buildPodArchiveManifest(context.Background(), model.Pod{ID: "p", BashApprovalPolicyUnread: true}); err == nil {
+		t.Fatalf("manifest %s", raw)
+	}
+}

@@ -66,6 +66,10 @@ func TestImportAppliesTheManifestFirst(t *testing.T) {
 		t.Fatalf("err %v, extracted %v", err, extracted(h))
 	}
 	h.f.mu.Lock()
+	last := h.f.rawExecs[len(h.f.rawExecs)-1].Cmd
+	if s := strings.Join(last, " "); !strings.Contains(s, `rm -rf "$1" "$1.d"`) || !strings.Contains(s, "/workspace/.ratchet/import-") {
+		t.Errorf("the staged archive was left: last exec %q", s)
+	}
 	h.f.importManifest = "file 99\nshort"
 	h.f.mu.Unlock()
 	if err := imp(func(context.Context, model.ArchiveManifest) error { t.Error("applied"); return nil }); err == nil || extracted(h) {
@@ -161,7 +165,7 @@ exec tar -xf "$in" -C "$out" $ex $names
 		{"no manifest", func(string) {}, "100", "", true},
 		{"manifest in a subfolder", func(d string) { put(d, "sub/"+name, "{}") }, "100", "", true},
 		{"manifest is a folder", func(d string) { put(d, name+"/x", "{}") }, "100", "", true},
-		{"manifest is a link", func(d string) { _ = os.Symlink("etc/bootstrap.sh", filepath.Join(d, name)) }, "100", "", true},
+		{"manifest is a link", func(d string) { _ = os.Symlink("/etc/passwd", filepath.Join(d, name)) }, "100", "", true},
 		{"manifest too large", func(d string) { put(d, name, "123456") }, "5", "", true},
 	} {
 		ws := t.TempDir()
