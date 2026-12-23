@@ -622,3 +622,89 @@ func TestForeignDerivedImageLeftAlone(t *testing.T) {
 		t.Fatalf("touched: present=%v builds=%d removed=%v", fd.images[tag], fd.buildCount, fd.removedImages)
 	}
 }
+
+// An unlabelled image from before the upgrade is rebuilt first and removed
+// only after that: a failed build (the apt mirrors are down) keeps the old
+// image and the running container, boots nothing from it, and says the build
+// is retried; the next use that builds replaces both.
+func TestEnsureKeepsOldDerivedImageUntilRebuilt(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+		ctx := context.Background()
+		pod := testPod("upgrade")
+		pod.ExtraPackages = []string{"jq"}
+		tag, cname := PodCustomImageName(pod), PodContainerName(pod)
+		if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		if !running {
+			if err := mgr.ResetPodVM(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldID, oldCtr := fd.imageID(tag), fd.getContainer(cname)
+		fd.mu.Lock()
+		delete(fd.imageLabels[tag], InstanceLabel)
+		fd.removedImages = nil
+		fd.buildStreamErr = "apt-get update: mirrors unreachable"
+		fd.mu.Unlock()
+
+		m := restartedManager(t, mgr)
+		m.SetDerivedPodImagesPurged()
+		for i := 0; i < 2; i++ {
+			err := m.EnsurePodResources(ctx, pod)
+			if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(err.Error(), "retried at its next use") || !strings.Contains(err.Error(), "mirrors unreachable") {
+				t.Fatalf("running=%v: ensure with a failing build: %v", running, err)
+			}
+			fd.mu.Lock()
+			kept, removed := fd.images[tag], len(fd.removedImages)
+			fd.mu.Unlock()
+			if !kept || removed != 0 || fd.imageID(tag) != oldID {
+				t.Fatalf("running=%v: old image kept=%v, removals=%d", running, kept, removed)
+			}
+			if c := fd.getContainer(cname); c != oldCtr {
+				t.Fatalf("running=%v: container changed by a failed build: %+v", running, c)
+			}
+		}
+
+		fd.mu.Lock()
+		fd.buildStreamErr = ""
+		fd.mu.Unlock()
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		c := fd.getContainer(cname)
+		if c == nil || c == oldCtr || c.imageID == oldID || c.imageID != fd.imageID(tag) {
+			t.Fatalf("running=%v: container not replaced: %+v", running, c)
+		}
+		fd.mu.Lock()
+		removed, left := append([]string(nil), fd.removedImages...), len(fd.untagged)
+		fd.mu.Unlock()
+		if len(removed) != 1 || removed[0] != oldID || left != 0 {
+			t.Fatalf("running=%v: removed %v (left %d), want only the old image %s", running, removed, left, oldID)
+		}
+	}
+}
+
+// An old image that also has another tag (another instance built the same
+// one before images were labelled) stays when this Pod's is replaced.
+func TestEnsureKeepsReplacedImageWithAnotherTag(t *testing.T) {
+	mgr, fd := newTestManager(t, "ratchet-sandbox:latest", func(c *config.Config) { c.InstanceID = "inst-a" })
+	pod := testPod("shared")
+	pod.ExtraPackages = []string{"jq"}
+	tag, other := PodCustomImageName(pod), "ratchet-pod-img-theirs-0000:latest"
+	fd.mu.Lock()
+	for _, n := range []string{tag, other} {
+		fd.images[n] = true
+		fd.setFakeImageLocked(n, "same-build", nil)
+	}
+	fd.mu.Unlock()
+	if err := mgr.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if !fd.images[other] || len(fd.removedImages) != 0 {
+		t.Fatalf("the shared image was removed: %v", fd.removedImages)
+	}
+}

@@ -639,8 +639,11 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// A derived extra-packages image is used only if it was built FROM the
 	// current base, by image ID. One built on another base (one the Pod no
 	// longer names, e.g. an unapproved custom image since reset, or an older
-	// image under the base's tag), or with no record of its base, is removed
-	// with any container from it and rebuilt, never reused.
+	// image under the base's tag), or with no record of its base, is never
+	// reused: it is rebuilt first, and only then are the old image and any
+	// container from it removed. The engine moves the tag to the new image
+	// when a build succeeds, so a failed one (say the apt mirrors are down)
+	// leaves the old image, and a running container, in place but unused.
 	derivedID := ""
 	if hasExtraPkgs {
 		id, current, derr := m.derivedImageCurrent(ctx, pod, baseImage)
@@ -648,14 +651,23 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			return "", derr
 		}
 		if !current {
+			oldID := ""
+			if insp, ierr := m.docker.InspectImage(ctx, image); ierr == nil {
+				oldID = insp.ID
+			}
+			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
+				if insp, ierr := m.docker.InspectContainer(ctx, cname); ierr != nil || !insp.State.Running {
+					m.removePodContainersLocked(ctx, ps, pod)
+					ps.containerID = ""
+					m.clearRunningPod(pod)
+					m.removePodFirewallLocked(ctx, ps, pod)
+				}
+				return "", podImageBuildError(image, berr)
+			}
 			m.removePodContainersLocked(ctx, ps, pod)
 			ps.containerID = ""
 			m.clearRunningPod(pod)
-			_ = m.removeOwnedImage(ctx, image)
-			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
-				m.removePodFirewallLocked(ctx, ps, pod)
-				return "", fmt.Errorf("build pod custom image %q: %w", image, berr)
-			}
+			m.removeReplacedImage(ctx, oldID)
 			id, current, derr = m.derivedImageCurrent(ctx, pod, baseImage)
 			if derr != nil {
 				return "", derr
@@ -872,7 +884,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		if hasExtraPkgs {
 			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
 				m.removePodFirewallLocked(ctx, ps, pod)
-				return "", fmt.Errorf("build pod custom image %q: %w", image, berr)
+				return "", podImageBuildError(image, berr)
 			}
 		} else {
 			if perr := m.docker.PullImage(ctx, image); perr != nil {
@@ -4157,6 +4169,35 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	}
 	m.noteDerivedBuilt(ctx, customTag)
 	return customTag, nil
+}
+
+// podImageBuildError is the error a boot returns when the derived image could
+// not be built.
+func podImageBuildError(image string, err error) error {
+	return fmt.Errorf("building the Pod's extra packages image %q failed, so the Pod cannot be used yet; the build is retried at its next use: %w", image, err)
+}
+
+// removeReplacedImage removes the image id after a rebuild took its tag. An
+// image that still has a tag (another Pod's or instance's, or the rebuild gave
+// the same image) stays, and the removal is not forced, so the engine refuses
+// it while any container uses the image.
+func (m *SandboxManager) removeReplacedImage(ctx context.Context, id string) {
+	if id = normImageID(id); id == "" {
+		return
+	}
+	ref := "sha256:" + id
+	insp, err := m.docker.InspectImage(ctx, ref)
+	if err != nil {
+		return
+	}
+	for _, tag := range insp.RepoTags {
+		if tag != "<none>:<none>" {
+			return
+		}
+	}
+	if err := m.docker.RemoveImage(ctx, ref, false); err != nil {
+		log.Printf("ratchet [WARN] replaced derived image %s left in place: %v", ref, err)
+	}
 }
 
 // resolveBaseImageID returns the image ID of baseImage, pulling it first when
