@@ -201,3 +201,47 @@ func TestDevNamesReplacedStack(t *testing.T) {
 		}
 	}
 }
+
+// TestWipeFollowsSymlink (#178): with a symlinked data directory, destroy and
+// clean.sh delete the data itself (the TLS key too) and the link, and reset
+// the data except tls/; neither leaves it behind while reporting completion.
+func TestWipeFollowsSymlink(t *testing.T) {
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		for _, slash := range []string{"", "/"} {
+			t.Run(script+slash, func(t *testing.T) {
+				data := instance(t, "inst-a", nil)
+				if err := os.MkdirAll(filepath.Join(data, "tls"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				key := filepath.Join(data, "tls", "privkey.pem")
+				if err := os.WriteFile(key, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(data, link); err != nil {
+					t.Fatal(err)
+				}
+				var out string
+				var err error
+				if script == "clean" {
+					_, _, out, err = runCleanWith(t, cleanRun{tools: baseTools, dataDir: link + slash, args: []string{"--yes"}})
+				} else {
+					_, _, out, err = deployRun(t, cleanRun{}, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+link+slash+"\n", script)
+				}
+				if err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				if script != "clean" && !strings.Contains(out, data) {
+					t.Errorf("the real directory is not named:\n%s", out)
+				}
+				exists := func(p string) bool { _, err := os.Lstat(p); return err == nil }
+				if exists(filepath.Join(data, "instance-id")) {
+					t.Errorf("data survived:\n%s", out)
+				}
+				if keep := script == "reset"; exists(key) != keep || exists(link) != keep || exists(data) != keep {
+					t.Errorf("key %v, link %v, data dir %v, want all %v\n%s", exists(key), exists(link), exists(data), keep, out)
+				}
+			})
+		}
+	}
+}

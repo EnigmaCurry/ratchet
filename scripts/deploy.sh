@@ -149,6 +149,13 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
         echo "Error: cannot read the labels of container $1, so it could be another instance's; refusing to ${ACTION}. Nothing was removed." >&2
         exit 1
     }
+    # podman_data_label — the data dir, with where it leads when a symlink.
+    podman_data_label() {
+        local real
+        real="$(pr_real "$DATA_DIR")"
+        printf '%s' "$DATA_DIR"
+        if [[ -n "$real" && "$real" != "${DATA_DIR%/}" ]]; then printf ' (%s)' "$real"; fi
+    }
     podman_list_pods() {
         local n
         for n in "${PR_CTRS[@]}"; do echo "  container $n"; done
@@ -255,12 +262,14 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
                 echo "Pod resources to delete:"
                 podman_list_pods
             fi
-            confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet}?"
+            confirm "Reset ${RATCHET_PROJECT_NAME:-ratchet} (data in $(podman_data_label))?"
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
             podman_remove_selected
-            if [[ -d "$DATA_DIR" ]]; then
-                find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_DIR")
+            # find does not follow a symlink it is given: use the real path.
+            data_real="$(pr_real "$DATA_DIR")"
+            if [[ -n "$data_real" ]]; then
+                find "$data_real" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_DIR")
             fi
             if ! pr_report_left; then
                 echo "==> Reset done, except for the resources above." >&2
@@ -305,7 +314,7 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
                 echo "Resources to delete:"
                 podman_list_pods
             fi
-            confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and ${DATA_DIR} (including the TLS certificate)?"
+            confirm "Destroy ALL ${RATCHET_PROJECT_NAME:-ratchet} containers, networks, volumes, custom images and $(podman_data_label) (including the TLS certificate)?"
             bash ./deploy/podman/install.sh uninstall
             podman_remove_selected
             pr_wipe "$DATA_DIR"

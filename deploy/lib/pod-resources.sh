@@ -445,9 +445,18 @@ pr_rm() {
     return 0
 }
 
-# pr_wipe DIR — delete a data directory; what stays goes to PR_LEFT, so a
-# failure cannot end the script before the summary.
-pr_wipe() { rm -rf "$1" || PR_LEFT+=("data $1"); }
+# pr_wipe DIR — delete a data directory, and when DIR is a symlink the
+# directory it leads to as well; what stays goes to PR_LEFT, so a failure
+# cannot end the script before the summary.
+pr_wipe() {
+    local dir="${1%/}" real=""
+    if [[ -L "$dir" ]]; then real="$(pr_real "$dir")"; fi
+    if [[ -n "$real" ]] && ! rm -rf "$real"; then
+        PR_LEFT+=("data $real")
+    elif ! rm -rf "$dir"; then
+        PR_LEFT+=("data $dir")
+    fi
+}
 
 # pr_report_left — print the instance id and each thing in PR_LEFT, with the
 # command to remove it by hand; fails when there is one.
