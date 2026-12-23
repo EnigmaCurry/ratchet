@@ -114,12 +114,15 @@ pr_same_dir() {
 # deleted are the same even if a symlink on the way to it changes meanwhile.
 # DATA_DIR becomes the physical path. DATA_GIVEN keeps the path as spelled
 # (never a trailing slash), DATA_REAL is DATA_DIR or "" when there is no such
-# directory, and DATA_LABEL is both paths, for messages.
+# directory, DATA_INODE tells that directory from another put in its place, and
+# DATA_LABEL is both paths, for messages.
 pr_resolve_data() {
     DATA_GIVEN="$DATA_DIR"
     while [[ "$DATA_GIVEN" == ?*/ ]]; do DATA_GIVEN="${DATA_GIVEN%/}"; done
     DATA_REAL="$(pr_real "$DATA_GIVEN")"
     DATA_DIR="${DATA_REAL:-$DATA_GIVEN}"
+    DATA_INODE=""
+    if [[ -n "$DATA_REAL" ]]; then DATA_INODE="$(stat -c %d:%i -- "$DATA_REAL/.")"; fi
     DATA_LABEL="$DATA_GIVEN"
     if [[ "$DATA_DIR" != "$DATA_GIVEN" ]]; then DATA_LABEL+=" ($DATA_DIR)"; fi
 }
@@ -481,7 +484,7 @@ pr_empty_data() {
     local rc=0
     (
         cd -P -- "$DATA_REAL" || exit 3
-        [[ "$(pwd -P)" == "$DATA_REAL" ]] || exit 3
+        [[ "$(pwd -P)" == "$DATA_REAL" && "$(stat -c %d:%i .)" == "$DATA_INODE" ]] || exit 3
         find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf {} + || exit 1
     ) || rc=$?
     case "$rc" in

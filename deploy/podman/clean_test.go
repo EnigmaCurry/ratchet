@@ -149,7 +149,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	return removed, kept, string(b), runErr
 }
 
-var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "rmdir", "find", "cat", "basename", "dirname", "grep", "sed"}
+var baseTools = []string{"bash", "env", "awk", "sha256sum", "cut", "rm", "rmdir", "find", "stat", "cat", "basename", "dirname", "grep", "sed"}
 
 // instance sets up a data dir with an instance id and, when sqlite3 is
 // available, a database holding the given Pods (id, owner, slug).

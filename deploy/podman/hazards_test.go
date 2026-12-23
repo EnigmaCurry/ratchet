@@ -307,7 +307,7 @@ func wipeRun(t *testing.T, script, dataDir string, o cleanRun) (removed []string
 func TestWipeResolvesOnce(t *testing.T) {
 	exists := func(p string) bool { _, err := os.Lstat(p); return err == nil }
 	for _, script := range []string{"destroy", "reset", "clean"} {
-		for _, change := range []string{"link repointed", "parent link repointed", "directory swapped for a link", "link made", "directory made", "empty directory made"} {
+		for _, change := range []string{"link repointed", "parent link repointed", "directory swapped for a link", "directory replaced", "link made", "directory made", "empty directory made"} {
 			t.Run(script+" "+change, func(t *testing.T) {
 				dir := t.TempDir()
 				data, link, precious := filepath.Join(dir, "data"), filepath.Join(dir, "link"), filepath.Join(dir, "precious")
@@ -332,6 +332,10 @@ func TestWipeResolvesOnce(t *testing.T) {
 				case "directory swapped for a link":
 					given, target = data, ""
 					hook = "mv '" + data + "' '" + data + ".old'; ln -s '" + precious + "' '" + data + "'"
+					wiped, reported = false, true
+				case "directory replaced":
+					given, target = data, ""
+					hook = "mv '" + data + "' '" + data + ".old'; cp -r '" + precious + "' '" + data + "'"
 					wiped, reported = false, true
 				case "link made":
 					target, wiped = "", false
@@ -366,11 +370,14 @@ func TestWipeResolvesOnce(t *testing.T) {
 				if change == "directory made" && !exists(filepath.Join(link, "photos")) {
 					t.Errorf("an unchecked directory was wiped:\n%s", out)
 				}
+				if change == "directory replaced" && !exists(filepath.Join(data, "photos")) {
+					t.Errorf("an unchecked directory was wiped:\n%s", out)
+				}
 				if change == "empty directory made" && exists(link) != reported {
 					t.Errorf("the empty directory, want kept %v:\n%s", reported, out)
 				}
 				old := data
-				if change == "directory swapped for a link" {
+				if change == "directory swapped for a link" || change == "directory replaced" {
 					old += ".old"
 				}
 				if exists(filepath.Join(old, "instance-id")) == wiped {
