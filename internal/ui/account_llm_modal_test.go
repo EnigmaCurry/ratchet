@@ -75,12 +75,12 @@ class MiniEl {
     this.listeners = {};
     this._text = "";
     this._rawHTML = "";
-    this.disabled = false;
+    this._disabled = false;
     this.checked = "checked" in attrs;
     this.value = attrs.value !== undefined ? attrs.value : "";
     this.hidden = "hidden" in attrs;
     this.validity = { badInput: false };
-    this.focus = () => { focusedEl = this; };
+    this.focus = () => { if (!this._disabled) focusedEl = this; };
     this.classList = {
       toggle: (cls, force) => {
         const set = new Set(String(this.attrs.class || "").split(/\s+/).filter(Boolean));
@@ -90,6 +90,19 @@ class MiniEl {
       },
       contains: (cls) => String(this.attrs.class || "").split(/\s+/).includes(cls),
     };
+  }
+  get disabled() { return this._disabled; }
+  set disabled(v) {
+    this._disabled = Boolean(v);
+    if (this._disabled && focusedEl === this) focusedEl = bodyEl;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parent;
+    }
+    return false;
   }
   get id() { return this.attrs.id || ""; }
   get dataset() {
@@ -117,6 +130,9 @@ class MiniEl {
   set textContent(v) { this._text = String(v ?? ""); this.children = []; this._rawHTML = this._text; }
   get innerHTML() { return this._rawHTML; }
   set innerHTML(html) {
+    if (focusedEl && this.contains(focusedEl) && focusedEl !== this) {
+      focusedEl = bodyEl;
+    }
     this._rawHTML = String(html ?? "");
     this.children = parseMiniHTML(this._rawHTML, this);
     // Pick first option's value for <select> elements.
@@ -213,9 +229,10 @@ function parseMiniHTML(html, rootParent) {
   return roots;
 }
 
+const bodyEl = new MiniEl("body", {});
 const headerEl = new MiniEl("header", { id: "header" });
 const modalRoot = new MiniEl("div", { id: "modal-root" });
-let focusedEl = null;
+let focusedEl = bodyEl;
 let confirmAnswer = true;
 const confirmPrompts = [];
 let activeModal = null;
@@ -226,6 +243,8 @@ let mockAccountLLM = {};
 let mockSharedUsage = {};
 let mockUsage = {};
 let mockGrantsResp = {};
+let grantsGetHook = null;
+let onGrantMutation = null;
 
 const state = {
   me: { id: "u-admin", username: "admin", display_name: "Admin", role: "admin", llm_ready: true },
@@ -237,6 +256,10 @@ const state = {
 const sb = {
   state,
   console,
+  document: {
+    body: bodyEl,
+    get activeElement() { return focusedEl || bodyEl; },
+  },
   CSS: { escape: (s) => String(s) },
   confirm: (msg) => {
     confirmPrompts.push(String(msg));
@@ -285,12 +308,19 @@ const sb = {
     return mockAccountLLM;
   },
   api: async (url, opts = {}) => {
-    apiCalls.push({ url, method: opts.method || "GET", body: opts.body || null });
+    const method = opts.method || "GET";
+    apiCalls.push({ url, method, body: opts.body || null });
     if (url === "/api/me") return state.me;
     if (url === "/api/account/llm") return mockAccountLLM;
     if (url.startsWith("/api/account/llm/shared-usage")) return mockSharedUsage;
     if (url.startsWith("/api/account/llm/usage")) return mockUsage;
-    if (url.endsWith("/grants") && (!opts.method || opts.method === "GET")) return mockGrantsResp;
+    if (url.endsWith("/grants") && method === "GET") {
+      if (grantsGetHook) return await grantsGetHook(url);
+      return mockGrantsResp;
+    }
+    if (onGrantMutation && url.includes("/grants") && method !== "GET") {
+      onGrantMutation({ url, method, body: opts.body || null });
+    }
     return { ok: true };
   },
 };
@@ -431,6 +461,198 @@ vm.runInContext(codeFromGo, sb);
   assert.equal(puts2.length, 2);
   assert.deepEqual({ ...puts2[1].body }, { token_limit: 0, budget_period: "" });
   assert.ok(focusedEl && focusedEl.dataset.budgetLimitFor === "u-bob", "focus must be restored to row's budget limit input after Remove Budget");
+
+  // Browser R3 regression: overlapping Share modal reloads (click-handler reload
+  // with focusSelectors + SSE account_llm_updated reload with empty opts) in
+  // EVERY start/resolution order must keep focus on the intended control AND
+  // render the newer grant data (never stale data, never drop focus to <body>).
+  const makeDeferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const grantSnapshot = (limit, period = "day", includeCharlie = false) => ({
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: limit, budget_period: period, period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+      ...(includeCharlie ? [{ grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 0, token_limit: 0, budget_period: "", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" }] : []),
+    ],
+    users: includeCharlie ? [] : [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+  });
+
+  // Case 1a: Click handler reload starts first (WITH focusSelectors), SSE reload
+  // starts second (NO focusSelectors). Click GET resolves FIRST, SSE GET resolves SECOND.
+  {
+    const dClick = makeDeferred();
+    const dSSE = makeDeferred();
+    let getIdx = 0;
+    grantsGetHook = () => (++getIdx === 1 ? dClick.promise : dSSE.promise);
+    focusedEl = bodyEl; // simulates btn.disabled = true dropping focus to <body>
+    const pClick = sb.reloadLLMModelSharingModalBody("m1", activeModal, {
+      focusSelectors: ['[data-llm-save-budget="u-bob"]', '[data-budget-limit-for="u-bob"]'],
+    });
+    const pSSE = sb.reloadLLMModelSharingModalBody("m1");
+    dClick.resolve(grantSnapshot(2500, "day"));
+    await pClick;
+    dSSE.resolve(grantSnapshot(3500, "day"));
+    await pSSE;
+    grantsGetHook = null;
+    const curLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    assert.equal(curLim && curLim.value, "3500", "Case 1a: newer SSE reload data must win");
+    assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
+      "Case 1a: focus must land on Save Budget (not BODY) when SSE reload resolves second");
+  }
+
+  // Case 1b: Click handler reload starts first (WITH focusSelectors), SSE reload
+  // starts second (NO focusSelectors). SSE GET resolves FIRST, stale Click GET resolves SECOND.
+  {
+    const dClick = makeDeferred();
+    const dSSE = makeDeferred();
+    let getIdx = 0;
+    grantsGetHook = () => (++getIdx === 1 ? dClick.promise : dSSE.promise);
+    focusedEl = bodyEl;
+    const pClick = sb.reloadLLMModelSharingModalBody("m1", activeModal, {
+      focusSelectors: ['[data-llm-save-budget="u-bob"]', '[data-budget-limit-for="u-bob"]'],
+    });
+    const pSSE = sb.reloadLLMModelSharingModalBody("m1");
+    dSSE.resolve(grantSnapshot(4500, "day"));
+    await pSSE;
+    dClick.resolve(grantSnapshot(2500, "day"));
+    await pClick;
+    grantsGetHook = null;
+    const curLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    assert.equal(curLim && curLim.value, "4500", "Case 1b: stale earlier GET must not overwrite newer SSE render");
+    assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
+      "Case 1b: focus must stay on Save Budget when earlier GET resolves late");
+  }
+
+  // Case 2a: Pre-mutation SSE reload starts FIRST (stale 500), post-mutation Click
+  // reload starts SECOND (fresh 6000, WITH focusSelectors). Click resolves FIRST, stale SSE resolves SECOND.
+  {
+    const dStaleSSE = makeDeferred();
+    const dFreshClick = makeDeferred();
+    let getIdx = 0;
+    grantsGetHook = () => (++getIdx === 1 ? dStaleSSE.promise : dFreshClick.promise);
+    focusedEl = bodyEl;
+    const pSSE = sb.reloadLLMModelSharingModalBody("m1");
+    const pClick = sb.reloadLLMModelSharingModalBody("m1", activeModal, {
+      focusSelectors: ['[data-llm-save-budget="u-bob"]', '[data-budget-limit-for="u-bob"]'],
+    });
+    dFreshClick.resolve(grantSnapshot(6000, "day"));
+    await pClick;
+    dStaleSSE.resolve(grantSnapshot(500, "day"));
+    await pSSE;
+    grantsGetHook = null;
+    const curLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    assert.equal(curLim && curLim.value, "6000", "Case 2a: stale pre-mutation SSE GET must be discarded");
+    assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
+      "Case 2a: stale pre-mutation SSE GET resolving late must not drop focus to BODY");
+  }
+
+  // Case 2b: Pre-mutation SSE reload starts FIRST (stale 500), post-mutation Click
+  // reload starts SECOND (fresh 6500, WITH focusSelectors). Stale SSE resolves FIRST, Click resolves SECOND.
+  {
+    const dStaleSSE = makeDeferred();
+    const dFreshClick = makeDeferred();
+    let getIdx = 0;
+    grantsGetHook = () => (++getIdx === 1 ? dStaleSSE.promise : dFreshClick.promise);
+    focusedEl = bodyEl;
+    const pSSE = sb.reloadLLMModelSharingModalBody("m1");
+    const pClick = sb.reloadLLMModelSharingModalBody("m1", activeModal, {
+      focusSelectors: ['[data-llm-save-budget="u-bob"]', '[data-budget-limit-for="u-bob"]'],
+    });
+    dStaleSSE.resolve(grantSnapshot(500, "day"));
+    await pSSE;
+    dFreshClick.resolve(grantSnapshot(6500, "day"));
+    await pClick;
+    grantsGetHook = null;
+    const curLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    assert.equal(curLim && curLim.value, "6500", "Case 2b: post-mutation Click GET must win");
+    assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
+      "Case 2b: focus must land on Save Budget");
+  }
+
+  // Case 3: Background SSE reload snapshots document.activeElement AFTER await
+  // (right before innerHTML replacement), so focus moved during the GET is preserved.
+  {
+    const dBg = makeDeferred();
+    grantsGetHook = () => dBg.promise;
+    // Focus starts on body before the GET starts, then user focuses Bob's limit input while GET is in flight.
+    focusedEl = bodyEl;
+    const pBg = sb.reloadLLMModelSharingModalBody("m1");
+    const bobInput = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    assert.ok(bobInput, "Bob limit input must exist before background SSE resolves");
+    bobInput.focus();
+    dBg.resolve(grantSnapshot(7000, "day"));
+    await pBg;
+    grantsGetHook = null;
+    assert.ok(focusedEl && focusedEl.dataset.budgetLimitFor === "u-bob",
+      "Case 3: focus moved into modal while GET was in flight must be preserved across innerHTML replacement");
+  }
+
+  // Case 4: Real click on Share with User (last unshared user) while server emits
+  // SSE account_llm_updated -> handleAccountLLMChangedRemote overlaps reload.
+  {
+    const d1 = makeDeferred();
+    const d2 = makeDeferred();
+    let getIdx = 0;
+    grantsGetHook = () => (++getIdx === 1 ? d1.promise : d2.promise);
+    let ssePromise = null;
+    onGrantMutation = () => {
+      // Server emits SSE account_llm_updated right as POST /grants commits.
+      ssePromise = sb.handleAccountLLMChangedRemote();
+    };
+    const addBtnLive = activeModal.querySelector("#llm-share-add-btn");
+    assert.ok(addBtnLive, "Share with User button must exist before sharing last user");
+    addBtnLive.focus();
+    addBtnLive.dispatch("click");
+    // Let both click handler and SSE handler reach GET /grants.
+    for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(getIdx, 2, "Case 4: both click handler and SSE reload should issue GET /grants");
+    // Resolve first GET, then second GET (simulating SSE resolving last).
+    d1.resolve(grantSnapshot(7000, "day", true));
+    await new Promise((r) => setImmediate(r));
+    d2.resolve(grantSnapshot(7000, "day", true));
+    if (ssePromise) await ssePromise;
+    for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    grantsGetHook = null;
+    onGrantMutation = null;
+    assert.equal(activeModal.querySelector("#llm-share-user-select"), null, "last user shared -> select removed");
+    assert.ok(focusedEl && focusedEl.dataset.budgetLimitFor === "u-charlie",
+      "Case 4: sharing last user under live SSE must focus newly shared user's budget input (not BODY)");
+  }
+
+  // Case 4b: Real click on Save Budget under live SSE with reverse resolution
+  // order (second GET resolves first with newer data, first GET resolves last).
+  {
+    const d1 = makeDeferred();
+    const d2 = makeDeferred();
+    let getIdx = 0;
+    grantsGetHook = () => (++getIdx === 1 ? d1.promise : d2.promise);
+    let ssePromise = null;
+    onGrantMutation = () => {
+      ssePromise = sb.handleAccountLLMChangedRemote();
+    };
+    const bobLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const bobSave = activeModal.querySelector('[data-llm-save-budget="u-bob"]');
+    assert.ok(bobLim && bobSave, "Bob Save Budget controls must exist");
+    bobLim.value = "9000";
+    bobSave.focus();
+    bobSave.dispatch("click");
+    for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(getIdx, 2, "Case 4b: both click handler and SSE reload should issue GET /grants");
+    // Resolve second (newest) GET first with 9000, then first (older) GET with stale 7000.
+    d2.resolve(grantSnapshot(9000, "day", true));
+    await new Promise((r) => setImmediate(r));
+    d1.resolve(grantSnapshot(7000, "day", true));
+    if (ssePromise) await ssePromise;
+    for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+    grantsGetHook = null;
+    onGrantMutation = null;
+    const curLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    assert.equal(curLim && curLim.value, "9000", "Case 4b: newer GET data must win over late-resolving older GET");
+    assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
+      "Case 4b: Save Budget under live SSE must focus Save Budget button (not BODY)");
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);

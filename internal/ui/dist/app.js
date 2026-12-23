@@ -29330,34 +29330,63 @@ function openLLMModelSharingModal(modelRowId) {
   });
 }
 
+function snapshotLLMShareModalFocusSelectors(mb) {
+  const out = [];
+  if (!mb || typeof document === "undefined" || !document.activeElement) return out;
+  const ae = document.activeElement;
+  if (typeof mb.contains !== "function" || !mb.contains(ae)) return out;
+  if (ae.id) out.push(`#${CSS.escape(ae.id)}`);
+  else if (ae.dataset && ae.dataset.llmSaveBudget) out.push(`[data-llm-save-budget="${CSS.escape(ae.dataset.llmSaveBudget)}"]`);
+  else if (ae.dataset && ae.dataset.llmRemoveBudget) out.push(`[data-llm-remove-budget="${CSS.escape(ae.dataset.llmRemoveBudget)}"]`, `[data-budget-limit-for="${CSS.escape(ae.dataset.llmRemoveBudget)}"]`);
+  else if (ae.dataset && ae.dataset.budgetLimitFor) out.push(`[data-budget-limit-for="${CSS.escape(ae.dataset.budgetLimitFor)}"]`);
+  else if (ae.dataset && ae.dataset.budgetPeriodFor) out.push(`[data-budget-period-for="${CSS.escape(ae.dataset.budgetPeriodFor)}"]`);
+  else if (ae.dataset && ae.dataset.llmRevokeUser) out.push(`[data-llm-revoke-user="${CSS.escape(ae.dataset.llmRevokeUser)}"]`, "#llm-share-user-select", "[data-llm-save-budget]");
+  return out;
+}
+
 async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null, opts = {}) {
   const modal = expectedModal || resolveModalElement($("#modal-root"));
   if (!modal || !isActiveModalElement(modal)) return;
   const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
   if (!mb || !isActiveModalElement(mb)) return;
+
+  // Monotonic per-modal reload sequence: only the most recently initiated
+  // GET /grants may commit to the DOM, so a stale or pre-mutation response can
+  // never overwrite a newer reload.
+  const seq = (Number(modal._llmShareReloadSeq) || 0) + 1;
+  modal._llmShareReloadSeq = seq;
+
+  // Persist explicit focusSelectors on the modal across overlapping reloads
+  // (e.g., an SSE account_llm_updated refresh starting with empty opts while a
+  // mutation click handler's reload is in flight) until a winning render
+  // applies them.
+  const explicitSelectors = Array.isArray(opts.focusSelectors)
+    ? opts.focusSelectors.filter(Boolean)
+    : (opts.focusSelector ? [opts.focusSelector] : []);
+  if (explicitSelectors.length > 0) {
+    modal._llmSharePendingFocusSelectors = explicitSelectors;
+  }
+
   const modelsCache = (accountLLMCache && accountLLMCache.models) || [];
   const cachedModel = modelsCache.find((x) => x.id === modelRowId) || null;
   const modelLabel = cachedModel ? (cachedModel.display_name || cachedModel.model_id) : modelRowId;
 
-  // Remember which control inside the modal had keyboard focus before re-render
-  // so background refreshes or save/remove reloads never drop focus to <body>.
-  let restoreSelectors = Array.isArray(opts.focusSelectors)
-    ? opts.focusSelectors.filter(Boolean)
-    : (opts.focusSelector ? [opts.focusSelector] : []);
-  if (restoreSelectors.length === 0 && typeof document !== "undefined" && document.activeElement) {
-    const ae = document.activeElement;
-    if (typeof mb.contains === "function" && mb.contains(ae)) {
-      if (ae.id) restoreSelectors.push(`#${CSS.escape(ae.id)}`);
-      else if (ae.dataset && ae.dataset.llmSaveBudget) restoreSelectors.push(`[data-llm-save-budget="${CSS.escape(ae.dataset.llmSaveBudget)}"]`);
-      else if (ae.dataset && ae.dataset.llmRemoveBudget) restoreSelectors.push(`[data-llm-remove-budget="${CSS.escape(ae.dataset.llmRemoveBudget)}"]`, `[data-budget-limit-for="${CSS.escape(ae.dataset.llmRemoveBudget)}"]`);
-      else if (ae.dataset && ae.dataset.budgetLimitFor) restoreSelectors.push(`[data-budget-limit-for="${CSS.escape(ae.dataset.budgetLimitFor)}"]`);
-      else if (ae.dataset && ae.dataset.budgetPeriodFor) restoreSelectors.push(`[data-budget-period-for="${CSS.escape(ae.dataset.budgetPeriodFor)}"]`);
-      else if (ae.dataset && ae.dataset.llmRevokeUser) restoreSelectors.push(`[data-llm-revoke-user="${CSS.escape(ae.dataset.llmRevokeUser)}"]`);
-    }
-  }
   try {
     const data = await api(`/api/account/llm/models/${encodeURIComponent(modelRowId)}/grants`);
+    if (seq !== modal._llmShareReloadSeq) return;
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+
+    // Apply pending mutation focus targets if any; otherwise snapshot
+    // document.activeElement right before replacing mb.innerHTML (after the
+    // await) so background SSE refreshes preserve live focus and never drop it
+    // to <body>.
+    let restoreSelectors = [];
+    if (Array.isArray(modal._llmSharePendingFocusSelectors) && modal._llmSharePendingFocusSelectors.length > 0) {
+      restoreSelectors = modal._llmSharePendingFocusSelectors;
+      modal._llmSharePendingFocusSelectors = null;
+    } else {
+      restoreSelectors = snapshotLLMShareModalFocusSelectors(mb);
+    }
     const grants = Array.isArray(data && data.grants) ? data.grants : [];
     const users = Array.isArray(data && data.users) ? data.users : [];
     const grantedIds = new Set(grants.map((g) => g.grantee_user_id));
@@ -29628,7 +29657,9 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null, 
       if (focusTarget) focusTarget.focus({ preventScroll: true });
     }
   } catch (e) {
+    if (seq !== modal._llmShareReloadSeq) return;
     if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+    modal._llmSharePendingFocusSelectors = null;
     mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
   }
 }
