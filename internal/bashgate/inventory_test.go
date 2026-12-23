@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -127,56 +126,23 @@ func TestProgramInventoryIsComplete(t *testing.T) {
 
 var imageListing = filepath.Join("testdata", "image-programs.txt")
 
-var (
-	installedPackages = regexp.MustCompile(`apt-get install((?: +[^ &;|]+)+)`)
-	installedPrograms = regexp.MustCompile(`/usr/local/s?bin/[A-Za-z0-9_.-]+|playwright@[0-9.]+`)
-	heredoc           = regexp.MustCompile(`<<-?['"]?([A-Za-z_]+)`)
-)
-
-// dockerfilePrograms is what the last stage of a Dockerfile installs: its base
-// image, the packages, and the programs it puts on PATH itself.
-func dockerfilePrograms(dockerfile string) []string {
-	var found []string
-	var instruction, end string
+// dockerfileHash is over every line of a Dockerfile but blank ones and comments: what
+// puts a program on PATH has too many forms to list them. Lines with # in a file
+// that the Dockerfile holds are left out too; a program's name is never there.
+func dockerfileHash(dockerfile string) string {
+	h := sha256.New()
 	for _, line := range strings.Split(dockerfile, "\n") {
-		if end != "" {
-			if strings.TrimSpace(line) == end {
-				end = ""
-			}
-			continue
+		if line = strings.TrimSpace(line); line != "" && line[0] != '#' {
+			fmt.Fprintln(h, line)
 		}
-		if line = strings.TrimSpace(line); line == "" || line[0] == '#' {
-			continue
-		}
-		text, more := strings.CutSuffix(line, "\\")
-		if instruction += " " + strings.TrimSpace(text); more {
-			continue
-		}
-		if m := heredoc.FindStringSubmatch(instruction); m != nil {
-			end = m[1]
-		}
-		instruction = strings.TrimSpace(instruction)
-		if strings.HasPrefix(instruction, "FROM ") {
-			found = []string{instruction}
-		}
-		for _, m := range installedPackages.FindAllStringSubmatch(instruction, -1) {
-			for _, name := range strings.Fields(m[1]) {
-				if name[0] != '-' {
-					found = append(found, name)
-				}
-			}
-		}
-		found = append(found, installedPrograms.FindAllString(instruction, -1)...)
-		instruction = ""
 	}
-	slices.Sort(found)
-	return slices.Compact(found)
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-// TestImageListingIsForThisDockerfile fails when the Dockerfile installs something
-// else than when the listing was made.
+// TestImageListingIsForThisDockerfile fails when the Dockerfile is another than
+// when the listing was made.
 func TestImageListingIsForThisDockerfile(t *testing.T) {
-	dockerfile, err := os.ReadFile(filepath.Join("..", "..", "deploy", "sandbox", "Dockerfile"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "sandbox", "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,22 +150,20 @@ func TestImageListingIsForThisDockerfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	programs := dockerfilePrograms(string(dockerfile))
-	for _, want := range []string{"FROM debian:trixie-slim", "gawk", "docker-compose-plugin", "gh", "/usr/local/bin/doctl", "/usr/local/bin/ratchet-mcp"} {
-		if !slices.Contains(programs, want) {
-			t.Errorf("%q is not found in the Dockerfile: %q", want, programs)
+	dockerfile := string(raw)
+	want := dockerfileHash(dockerfile)
+	if !strings.Contains(string(listing), "\n# dockerfile: "+want+"\n") {
+		t.Errorf("the Dockerfile has changed since %s was made. If it puts another program on PATH, put the name into the listing and, with its class, into programs.tsv. Then write down this hash: %s", imageListing, want)
+	}
+	for _, more := range []string{"RUN npm install -g x", "RUN pip install x", "RUN apt install x", "RUN apt-get -y install x", "COPY x /usr/bin/x", "ADD x /usr/local/bin/", "FROM debian:sid"} {
+		if dockerfileHash(dockerfile+"\n"+more) == want {
+			t.Errorf("%q is not noticed", more)
 		}
 	}
-	hash := func(programs []string) string {
-		return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(programs, "\n"))))
+	if changed := strings.Replace(dockerfile, "        ripgrep \\\n", "", 1); changed == dockerfile || dockerfileHash(changed) == want {
+		t.Error("a package less is not noticed")
 	}
-	if want := hash(programs); !strings.Contains(string(listing), "\n# dockerfile-programs: "+want+"\n") {
-		t.Errorf("the Dockerfile installs other programs than when %s was made: review the new names, put them into the listing and into programs.tsv, and write down this hash: %s", imageListing, want)
-	}
-	for _, change := range [][2]string{{"        gawk \\\n", "        gawk \\\n        mc \\\n"}, {"        ripgrep \\\n", ""}, {"--no-install-recommends gh ", "--no-install-recommends gh hub "}} {
-		changed := strings.Replace(string(dockerfile), change[0], change[1], 1)
-		if changed == string(dockerfile) || hash(dockerfilePrograms(changed)) == hash(programs) {
-			t.Errorf("putting %q in the place of %q is not noticed", change[1], change[0])
-		}
+	if dockerfileHash("# a comment\n\n"+dockerfile) != want {
+		t.Error("a comment changes the hash")
 	}
 }

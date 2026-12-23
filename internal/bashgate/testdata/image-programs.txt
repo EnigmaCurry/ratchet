@@ -7,7 +7,7 @@
 # These names were read from the layers of localhost/ratchet-sandbox:latest
 # (arm64, built 2026-12-21).
 #
-# dockerfile-programs: 7cfb197921e80a4a229bce360f239b4454f2c7ede213c4cab947c780f8338bb1
+# dockerfile: f7c822877ab943807e0ef70d100da22ad84d504bd9dcb5332e90007d50b5f2bb
 7z
 7za
 7zr
