@@ -519,6 +519,21 @@ func asksAlone(prog string, words []parsedWord) bool {
 	return writesFiles(prog, words)
 }
 
+// curlPrintsTo reports how many words from at on are a curl option that sends the
+// output to stdout or to nowhere. Only these spellings count: a bundle (`-so -`)
+// and any other name are read as writing.
+func curlPrintsTo(words []parsedWord, at int) int {
+	switch words[at].text {
+	case "--output=/dev/null", "-o/dev/null", "-o-":
+		return 1
+	case "-o", "--output":
+		if at+1 < len(words) && isFixedWord(words[at+1]) && (words[at+1].text == "-" || words[at+1].text == "/dev/null") {
+			return 2
+		}
+	}
+	return 0
+}
+
 // curlFileOptions write a file. All but -o are also missing in curl's option
 // table, so that they ask by themselves.
 var curlFileOptions = map[string]bool{
@@ -561,9 +576,16 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 		writing = curlFileOptions
 	}
 	operands, isValue, onlyOperands := 0, false, false
-	for _, w := range words[1:] {
+	for at := 1; at < len(words); at++ {
+		w := words[at]
 		if !isFixedWord(w) {
 			return true
+		}
+		if prog == "curl" {
+			if n := curlPrintsTo(words, at); n > 0 {
+				at += n - 1
+				continue
+			}
 		}
 		wasValue := isValue
 		isValue = false
