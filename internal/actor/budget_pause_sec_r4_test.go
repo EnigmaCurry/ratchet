@@ -558,3 +558,66 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 		}
 	})
 }
+
+// TestBudgetPauseLogsAtInfoOnceWithoutLeakingNamesAndFormatsNotice verifies D3
+// (info-level log once per pause episode, zero grantee Pod/Bot names leaked)
+// and the notice formatting nit (comma-formatted counts, no double "UTC)).").
+func TestBudgetPauseLogsAtInfoOnceWithoutLeakingNamesAndFormatsNotice(t *testing.T) {
+	ctx := context.Background()
+	f := setupBudgetActorFixture(t, nil)
+
+	now := time.Date(2026, 6, 10, 11, 0, 0, 0, time.UTC)
+	_ = f.st.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+		SpenderUserID: f.grantee.ID, EndpointOwnerUserID: f.owner.ID, LLMModelID: f.modelA.ID,
+		BotID: f.bot.ID, Purpose: model.UsagePurposeTurn, PromptTokens: 600, CompletionTokens: 500,
+		Day: "2026-06-10", CreatedAt: now,
+	}})
+
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "trigger pause"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "bot paused", func() bool {
+		p, _ := f.st.GetBotBudgetPause(ctx, f.bot.ID)
+		return p != nil
+	})
+
+	// Force a same-episode re-pause to prove no duplicate log or notice is emitted.
+	pod, _ := f.st.GetPod(ctx, f.pod.ID)
+	bot, _ := f.st.GetBot(ctx, f.bot.ID)
+	ev := &model.MailboxEvent{ID: "ev-dup", BotID: bot.ID, PodID: pod.ID, EventType: model.EventUserMessage}
+	f.eng.pauseBotForBudget(ctx, pod, bot, ev, nil, false, "chat", turnEventContext{}, &model.GrantBudgetExceededError{
+		BotID: bot.ID, ModelRowID: f.modelA.ID, BudgetPeriod: model.BudgetPeriodDay,
+		TokenLimit: 1000, TokensUsed: 1100, ResetAt: time.Date(2026, 6, 11, 0, 0, 0, 0, time.UTC),
+		PauseReason: model.BudgetPauseReasonExhausted,
+		Reason:      "1,100 / 1,000 tokens used this day; resets 2026-06-11 00:00 UTC",
+	})
+
+	// Verify D3: logged at info (never warn/error), once, with no PodSlug/BotName.
+	var budgetLogs []model.LogEntry
+	for _, entry := range f.eng.deps.Logs.List() {
+		if entry.Source == "llm" && strings.Contains(entry.Message, "budget") {
+			budgetLogs = append(budgetLogs, entry)
+		}
+	}
+	if len(budgetLogs) != 1 {
+		t.Fatalf("expected exactly 1 budget pause log entry, got %d: %+v", len(budgetLogs), budgetLogs)
+	}
+	if budgetLogs[0].Level != "info" {
+		t.Fatalf("budget pause log level = %q, want info (must not toast admins)", budgetLogs[0].Level)
+	}
+	if budgetLogs[0].PodSlug != "" || budgetLogs[0].BotName != "" || budgetLogs[0].Details != "" {
+		t.Fatalf("budget pause log leaked grantee details: %+v", budgetLogs[0])
+	}
+
+	// Verify notice formatting: comma-formatted counts and no double "UTC)).".
+	n, notices := countBotErrorNotices(t, f.st, f.bot.ID)
+	if n != 1 {
+		t.Fatalf("expected 1 notice, got %d", n)
+	}
+	if !strings.Contains(notices[0], "1,100 / 1,000") {
+		t.Fatalf("notice missing comma-formatted token counts: %q", notices[0])
+	}
+	if strings.Contains(notices[0], "UTC)).") {
+		t.Fatalf("notice contains ugly double closing paren UTC)).: %q", notices[0])
+	}
+}

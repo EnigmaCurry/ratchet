@@ -315,8 +315,8 @@ func budgetExceededError(botID, modelRowID, modelLabel, period string, limit, us
 		TokensUsed:   used,
 		ResetAt:      resetAt.UTC(),
 		PauseReason:  model.BudgetPauseReasonExhausted,
-		Reason: fmt.Sprintf("%d / %d tokens used this %s (resets %s UTC)",
-			used, limit, period, resetAt.UTC().Format("2006-01-02 15:04")),
+		Reason: fmt.Sprintf("%s / %s tokens used this %s; resets %s UTC",
+			model.FormatTokenInt(used), model.FormatTokenInt(limit), period, resetAt.UTC().Format("2006-01-02 15:04")),
 	}
 }
 
@@ -331,8 +331,8 @@ func budgetInFlightExceededError(botID, modelRowID, modelLabel, period string, l
 		ResetAt:       resetAt.UTC(),
 		PauseReason:   model.BudgetPauseReasonInFlight,
 		ReserveNeeded: reserveNeeded,
-		Reason: fmt.Sprintf("in-flight calls are holding remaining budget headroom (%d / %d tokens settled this %s; resets %s UTC)",
-			used, limit, period, resetAt.UTC().Format("2006-01-02 15:04")),
+		Reason: fmt.Sprintf("in-flight calls are holding remaining budget headroom — %s / %s tokens settled this %s; resets %s UTC",
+			model.FormatTokenInt(used), model.FormatTokenInt(limit), period, resetAt.UTC().Format("2006-01-02 15:04")),
 	}
 }
 

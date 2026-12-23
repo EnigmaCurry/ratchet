@@ -232,12 +232,12 @@ func grantBudgetExceededErrorFromPause(pause *model.BotBudgetPause) *model.Grant
 	if pauseReason == model.BudgetPauseReasonInFlight {
 		reason = "in-flight calls are holding remaining budget headroom"
 		if pause.TokenLimit > 0 && pause.BudgetPeriod != "" && !pause.ResetAt.IsZero() {
-			reason = fmt.Sprintf("in-flight calls are holding remaining budget headroom (%d / %d tokens settled this %s; resets %s UTC)",
-				pause.TokensUsed, pause.TokenLimit, pause.BudgetPeriod, pause.ResetAt.UTC().Format("2006-01-02 15:04"))
+			reason = fmt.Sprintf("in-flight calls are holding remaining budget headroom — %s / %s tokens settled this %s; resets %s UTC",
+				model.FormatTokenInt(pause.TokensUsed), model.FormatTokenInt(pause.TokenLimit), pause.BudgetPeriod, pause.ResetAt.UTC().Format("2006-01-02 15:04"))
 		}
 	} else if pause.TokenLimit > 0 && pause.BudgetPeriod != "" && !pause.ResetAt.IsZero() {
-		reason = fmt.Sprintf("%d / %d tokens used this %s (resets %s UTC)",
-			pause.TokensUsed, pause.TokenLimit, pause.BudgetPeriod, pause.ResetAt.UTC().Format("2006-01-02 15:04"))
+		reason = fmt.Sprintf("%s / %s tokens used this %s; resets %s UTC",
+			model.FormatTokenInt(pause.TokensUsed), model.FormatTokenInt(pause.TokenLimit), pause.BudgetPeriod, pause.ResetAt.UTC().Format("2006-01-02 15:04"))
 	} else if !pause.ResetAt.IsZero() {
 		reason = fmt.Sprintf("resets %s UTC", pause.ResetAt.UTC().Format("2006-01-02 15:04"))
 	}
@@ -376,12 +376,14 @@ func (e *Engine) pauseBotForBudget(
 		logMsg = "Model grant budget headroom held by in-flight calls"
 		activityMsg = "Paused: waiting for model budget headroom"
 	}
-	e.recordLog("warn", "llm", pod, bot, logMsg, budgetErr.Error())
 	// Append the pause notice and record budgetPauseNoticed BEFORE persisting
 	// bot_budget_pauses so any concurrent resume/revoke or reader observing the
 	// pause row sees both the timeline notice and notice-episode state already committed.
+	// Log at info (never warn/error, so admins do not get flooded with red toasts)
+	// once per pause episode, omitting private grantee Pod/Bot names.
 	noticeContent := formatGrantBudgetExceededNotice(budgetErr)
 	if e.shouldAppendBudgetPauseNotice(ctx, pod, bot.ID, existingPause, pause, noticeContent) {
+		e.recordLog("info", "llm", model.Pod{}, model.Bot{}, logMsg, "")
 		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, noticeContent)
 	}
 	_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)

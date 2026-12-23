@@ -39,6 +39,43 @@ const (
 	BudgetNoticeThresholdLimit  = "limit"
 )
 
+// FormatTokenInt formats a non-negative token count with ASCII thousands
+// separators (e.g. 1100 -> "1,100") for human-readable notices.
+func FormatTokenInt(n int64) string {
+	neg := n < 0
+	var s string
+	if neg {
+		// Handle math.MinInt64 safely via uint64.
+		s = strconv.FormatUint(uint64(-(n+1))+1, 10)
+	} else {
+		s = strconv.FormatInt(n, 10)
+	}
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if rem < len(s) {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
 // ValidateGrantBudget validates and normalizes a (tokenLimit, budgetPeriod)
 // pair. A limit of 0 removes the budget (unlimited) and normalizes period to "".
 func ValidateGrantBudget(tokenLimit int64, budgetPeriod string) (int64, string, error) {
