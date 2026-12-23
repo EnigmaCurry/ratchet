@@ -346,6 +346,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 	}
 	finishTurnEvents := func(status string) {
+		e.clearBudgetPauseNoticeEpisode(bot.ID)
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)

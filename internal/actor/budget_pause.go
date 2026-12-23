@@ -81,17 +81,10 @@ func (e *Engine) clearBudgetPauseNoticeEpisode(botID string) {
 	e.budgetPauseMu.Unlock()
 }
 
-func budgetPauseNoticeHeading(content string) string {
-	trimmed := strings.TrimSpace(content)
-	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
-		return strings.TrimSpace(trimmed[:idx])
-	}
-	return trimmed
-}
-
-// shouldAppendBudgetPauseNotice guarantees at most one timeline notice per
-// pause episode for the same (bot, model, pauseReason) across both in-memory
-// wake/re-pause paths and daemon restarts.
+// shouldAppendBudgetPauseNotice enforces one timeline pause notice per pause
+// episode ((model, pause_reason)): an episode ends when an LLM call succeeds,
+// the turn finishes via Stop or another error, the pause clears because the
+// model became unavailable, or the bot ends.
 func (e *Engine) shouldAppendBudgetPauseNotice(ctx context.Context, pod model.Pod, botID string, existingPause *model.BotBudgetPause, pause model.BotBudgetPause, noticeContent string) bool {
 	if existingPause != nil &&
 		existingPause.LLMModelID == pause.LLMModelID &&
@@ -110,13 +103,13 @@ func (e *Engine) shouldAppendBudgetPauseNotice(ctx context.Context, pod model.Po
 	}
 	e.budgetPauseMu.Unlock()
 
-	// Restart-safe fallback: if the bot's latest timeline message is already a
-	// budget pause notice with the same heading (e.g. daemon restarted mid-
-	// pause-episode before budgetPauseNoticed was populated), suppress a repeat.
-	if !e.isPodLocked(pod) && e.deps.Store != nil {
+	// Cold post-restart fallback (only when !seen): if the bot's latest
+	// timeline message is already the exact same pause notice body, suppress
+	// a repeat without hiding a different model's or different period's notice.
+	if !seen && !e.isPodLocked(pod) && e.deps.Store != nil {
 		if msgs, err := e.deps.Store.ListMessages(ctx, botID, 0, 1); err == nil && len(msgs) == 1 {
 			if msgs[0].EventType == model.EventErrorNotice &&
-				budgetPauseNoticeHeading(msgs[0].Content) == budgetPauseNoticeHeading(noticeContent) {
+				strings.TrimSpace(msgs[0].Content) == strings.TrimSpace(noticeContent) {
 				e.budgetPauseMu.Lock()
 				if e.budgetPauseNoticed == nil {
 					e.budgetPauseNoticed = map[string]budgetPauseNoticeKey{}
@@ -565,6 +558,7 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 	bot, err := e.deps.Store.GetBot(ctx, pause.BotID)
 	if err != nil {
 		_ = e.deps.Store.DeleteBotBudgetPause(ctx, pause.BotID)
+		e.clearBudgetPauseRuntimeState(pause.BotID)
 		return false
 	}
 	if bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
@@ -602,23 +596,41 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 			// stay paused while any in-flight reservation is held (reserved > 0).
 			if hc, ok := e.deps.LLM.(budgetHeadroomChecker); ok && hc != nil {
 				minNeeded := e.getInFlightReserveNeeded(bot.ID)
-				requireZeroReserved := normalizeBudgetPauseReason(pause.PauseReason) == model.BudgetPauseReasonInFlight && minNeeded <= 0
+				sameModel := target == nil || strings.TrimSpace(target.ModelRowID) == "" || strings.TrimSpace(target.ModelRowID) == pause.LLMModelID
+				if !sameModel {
+					minNeeded = 0
+				}
+				requireZeroReserved := sameModel && normalizeBudgetPauseReason(pause.PauseReason) == model.BudgetPauseReasonInFlight && minNeeded <= 0
 				rerr = hc.CheckBudgetHeadroom(ctx, podOwnerID(pod), bot.ID, target, minNeeded, requireZeroReserved)
 			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
 				// Still over budget or held by in-flight calls; refresh stored
-				// metadata (including transitions from in_flight -> exhausted)
-				// without waking or posting duplicate notices.
+				// metadata (including model/purpose switch and in_flight ->
+				// exhausted transitions) without waking or posting duplicate notices.
 				var gbe *model.GrantBudgetExceededError
 				if errors.As(rerr, &gbe) {
+					nextModelID := strings.TrimSpace(gbe.ModelRowID)
+					if nextModelID == "" {
+						nextModelID = pause.LLMModelID
+					}
 					nextReason := normalizeBudgetPauseReason(gbe.PauseReason)
 					curReason := normalizeBudgetPauseReason(pause.PauseReason)
-					if gbe.TokenLimit != pause.TokenLimit ||
+					modelChanged := nextModelID != pause.LLMModelID
+					purposeChanged := checkPurpose != strings.ToLower(strings.TrimSpace(pause.Purpose))
+					if modelChanged || nextReason != model.BudgetPauseReasonInFlight {
+						e.setInFlightReserveNeeded(bot.ID, 0)
+					}
+					if modelChanged ||
+						purposeChanged ||
+						gbe.TokenLimit != pause.TokenLimit ||
 						gbe.TokensUsed != pause.TokensUsed ||
+						gbe.BudgetPeriod != pause.BudgetPeriod ||
 						!gbe.ResetAt.Equal(pause.ResetAt) ||
 						nextReason != curReason {
+						pause.LLMModelID = nextModelID
+						pause.Purpose = checkPurpose
 						pause.TokenLimit = gbe.TokenLimit
 						pause.TokensUsed = gbe.TokensUsed
 						pause.BudgetPeriod = gbe.BudgetPeriod
@@ -684,6 +696,7 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 	})
 
 	if !shouldWake {
+		e.clearBudgetPauseNoticeEpisode(bot.ID)
 		nextState := model.BotStateSleeping
 		if pausedHops, perr := e.deps.Store.ListPausedMailbox(ctx, bot.ID); perr == nil && len(pausedHops) > 0 {
 			nextState = model.BotStatePausedHops
