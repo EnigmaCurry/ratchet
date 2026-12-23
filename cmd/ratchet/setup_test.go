@@ -107,6 +107,65 @@ func TestExecuteInitNonInteractiveACMEDNS(t *testing.T) {
 	}
 }
 
+// TestExecuteInitTLSFiles: files mode writes both certificate paths, from
+// flags or prompts, and refuses (writing nothing) when either is empty.
+func TestExecuteInitTLSFiles(t *testing.T) {
+	const cert, key = "/etc/ratchet/tls/fullchain.pem", "/etc/ratchet/tls/privkey.pem"
+	// Data dir, auth mode, owner, TLS mode, domain; then the two paths.
+	const answers = "\n\n\nfiles\nratchet.example.com\n"
+	cases := []struct {
+		name      string
+		mode      string
+		cert, key string
+		stdin     string // interactive when set
+		wantErr   bool
+	}{
+		{name: "flags", mode: "files", cert: cert, key: key},
+		{name: "mode case", mode: "Files", cert: cert, key: key},
+		{name: "prompts", mode: "acme-dns", stdin: answers + cert + "\n" + key + "\n"},
+		{name: "prompts keep flags", mode: "acme-dns", cert: cert, key: key, stdin: answers + "\n\n"},
+		{name: "no paths", mode: "files", wantErr: true},
+		{name: "no key", mode: "files", cert: cert, wantErr: true},
+		{name: "blank cert", mode: "files", cert: "  ", key: key, wantErr: true},
+		{name: "blank answers", mode: "acme-dns", stdin: answers + "\n\n", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			envPath := filepath.Join(dir, "conf", "ratchet.env")
+			var out bytes.Buffer
+			err := executeInit(context.Background(), initOptions{
+				EnvFile:     envPath,
+				DataDir:     dir,
+				Domain:      "ratchet.example.com",
+				TLSMode:     tc.mode,
+				TLSCertFile: tc.cert,
+				TLSKeyFile:  tc.key,
+				AuthMode:    "fido",
+				NonInteract: tc.stdin == "",
+			}, strings.NewReader(tc.stdin), &out)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "--tls-cert-file and --tls-key-file") {
+					t.Fatalf("err = %v, want a refusal naming the flags", err)
+				}
+				if _, serr := os.Stat(filepath.Dir(envPath)); !os.IsNotExist(serr) {
+					t.Fatalf("refused init still wrote to disk: %v", serr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("executeInit: %v\n%s", err, out.String())
+			}
+			raw, _ := os.ReadFile(envPath)
+			for _, want := range []string{"RATCHET_TLS_MODE=files\n", "RATCHET_TLS_CERT_FILE=" + cert + "\n", "RATCHET_TLS_KEY_FILE=" + key + "\n"} {
+				if !strings.Contains(string(raw), want) {
+					t.Errorf("ratchet.env missing %q:\n%s", want, raw)
+				}
+			}
+		})
+	}
+}
+
 func TestRunDoctorChecks(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{

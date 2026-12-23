@@ -75,6 +75,8 @@ type initOptions struct {
 	DataDir       string
 	Domain        string
 	TLSMode       string
+	TLSCertFile   string
+	TLSKeyFile    string
 	ACMEDNSServer string
 	ACMEEmail     string
 	ACMEStaging   bool
@@ -94,6 +96,8 @@ func runInit(args []string) int {
 	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory (default ~/.local/share/ratchet or /var/lib/ratchet)")
 	fs.StringVar(&opt.Domain, "domain", "", "Public hostname (e.g. ratchet.example.com)")
 	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme-alpn, selfsigned, or files")
+	fs.StringVar(&opt.TLSCertFile, "tls-cert-file", "", "PEM certificate chain file (required with --tls-mode files)")
+	fs.StringVar(&opt.TLSKeyFile, "tls-key-file", "", "PEM private key file (required with --tls-mode files)")
 	fs.StringVar(&opt.ACMEDNSServer, "acme-dns-server", "https://auth.acme-dns.io", "acme-dns API server URL")
 	fs.StringVar(&opt.ACMEEmail, "acme-email", "", "Contact email for Let's Encrypt notifications")
 	fs.BoolVar(&opt.ACMEStaging, "acme-staging", false, "Use Let's Encrypt staging CA")
@@ -161,9 +165,20 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 		if opt.TLSMode == "acme-dns" {
 			opt.ACMEDNSServer = ask("acme-dns server URL", opt.ACMEDNSServer)
 		}
+		if opt.TLSMode == "files" {
+			opt.TLSCertFile = ask("PEM certificate chain file", opt.TLSCertFile)
+			opt.TLSKeyFile = ask("PEM private key file", opt.TLSKeyFile)
+		}
 		if opt.TLSMode == "acme-alpn" || opt.TLSMode == "acme-dns" {
 			opt.ACMEEmail = ask("Let's Encrypt contact email (optional)", opt.ACMEEmail)
 		}
+	}
+
+	opt.TLSMode = strings.ToLower(strings.TrimSpace(opt.TLSMode))
+	opt.TLSCertFile = strings.TrimSpace(opt.TLSCertFile)
+	opt.TLSKeyFile = strings.TrimSpace(opt.TLSKeyFile)
+	if opt.TLSMode == "files" && (opt.TLSCertFile == "" || opt.TLSKeyFile == "") {
+		return errors.New("TLS mode files needs both a certificate and a key: set --tls-cert-file and --tls-key-file")
 	}
 
 	if opt.EnvFile == "" {
@@ -208,6 +223,10 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 	}
 	if opt.ListenAddr != "" {
 		fmt.Fprintf(&b, "RATCHET_LISTEN_ADDR=%s\n", envQuote(opt.ListenAddr))
+	}
+	if opt.TLSMode == "files" {
+		fmt.Fprintf(&b, "RATCHET_TLS_CERT_FILE=%s\n", envQuote(opt.TLSCertFile))
+		fmt.Fprintf(&b, "RATCHET_TLS_KEY_FILE=%s\n", envQuote(opt.TLSKeyFile))
 	}
 	if opt.TLSMode == "acme-dns" {
 		fmt.Fprintf(&b, "RATCHET_ACME_DNS_SERVER=%s\n", envQuote(opt.ACMEDNSServer))
