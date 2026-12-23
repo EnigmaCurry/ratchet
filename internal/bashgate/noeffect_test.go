@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"encoding/json"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -60,6 +61,23 @@ func readFirstWords() map[string]string {
 	return words
 }
 
+// readGitActions are the action words of the git subcommands that need one. Where an
+// option can stand in its place, the list begins with "-".
+func readGitActions() map[string]string {
+	actions := map[string]string{}
+	for sub, spec := range gitSubcommandAllowLists {
+		if len(spec.actions) == 0 {
+			continue
+		}
+		words := slices.Sorted(maps.Keys(spec.actions))
+		if spec.bare != nil {
+			words = append([]string{"-"}, words...)
+		}
+		actions[sub] = strings.Join(words, " ")
+	}
+	return actions
+}
+
 // jsConstant reads a constant of the rules editor.
 func jsConstant(t *testing.T, name string, value any) {
 	t.Helper()
@@ -99,9 +117,16 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 		t.Errorf("READ_FIRST_WORDS must be\n%s", out)
 	}
 
+	actions := map[string]string{}
+	jsConstant(t, "READ_GIT_ACTIONS", &actions)
+	if want := readGitActions(); !maps.Equal(actions, want) {
+		out, _ := json.Marshal(want)
+		t.Errorf("READ_GIT_ACTIONS must be\n%s", out)
+	}
+
 	// Everything on the list asks in every form, and its rules are marked.
 	var marked []string
-	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
+	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "git stash drop", "git stash clear", "git remote add", "git worktree add", "hub stash drop", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
 		"/usr/bin/env", "./npx", "bash-5.3", "gtimeout", "uv --directory d run", "podman --log-level x unshare", "FOO=1 npx", "'uv' \"run\"", "vim.basic") {
 		for _, end := range []string{"", " a", " --version x", " --help", " a.txt b"} {
 			if p := ParseCommand(cmd + end); !p.Opaque {
@@ -128,7 +153,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 			commands = append(commands, f[1])
 		}
 	}
-	commands = append(commands, "git status", "npm run x", "npm install", "python3 a.py", "python3 --version", "node a.js", "docker builder prune", "docker ps", "mise env", "mise which x", "uv pip list", "bundle env", "bundle install", "gh auth status", "envsubst a", "python3-config --includes", "watchman x", "yarn build", "test -f a")
+	commands = append(commands, "git status", "git stash", "git stash -u", "git stash list", "git stash push -m x", "git remote -v", "git remote", "git worktree list", "npm run x", "npm install", "python3 a.py", "python3 --version", "node a.js", "docker builder prune", "docker ps", "mise env", "mise which x", "uv pip list", "bundle env", "bundle install", "gh auth status", "envsubst a", "python3-config --includes", "watchman x", "yarn build", "test -f a")
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	var free, from []string
 	used := map[string]bool{}

@@ -256,7 +256,13 @@ export const ALWAYS_ASK_COMMANDS = Object.freeze([
 
 // The only words that do not always ask behind these programs: subcommands, and
 // for interpreters options in the place of the script (readFirstWords in Go,
-// compared by a test).
+// compared by a test). READ_GIT_ACTIONS has the second word of those subcommands of
+// git that need one; "-" stands for any option (readGitActions in Go).
+export const READ_GIT_ACTIONS = Object.freeze({
+  "remote": "- get-url show",
+  "stash": "- list pop push show",
+  "worktree": "list",
+});
 export const READ_FIRST_WORDS = Object.freeze({
   "bun": "--version -V --help",
   "git": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
@@ -375,6 +381,10 @@ function alwaysAsks(pattern) {
   }
   if (!Object.hasOwn(READ_FIRST_WORDS, prog) || !args[0]) return "";
   const read = READ_FIRST_WORDS[prog].split(" ");
+  if (["git", "hub"].includes(prog) && Object.hasOwn(READ_GIT_ACTIONS, args[0]) && args.length > 1) {
+    const actions = READ_GIT_ACTIONS[args[0]].split(" ");
+    return actions.includes(args[1].startsWith("-") ? "-" : args[1]) ? "" : `${prog} ${args[0]} ${args[1]}`;
+  }
   if (args[0].startsWith("-") !== read[0].startsWith("-") || read.includes(args[0])) return "";
   return `${prog} ${args[0]}`;
 }
@@ -448,6 +458,7 @@ export function writerRuleNote(rule) {
   if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule) || noEffectRuleNote(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
+  if (ALWAYS_ASK_COMMANDS.includes(start)) return `Does not apply to ${start} itself: it always asks, and no rule can allow it.`;
   // The gate goes by the name of the program, without its folder.
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
   start = start.replace(/^[^ ]*\//, "").replace(/^[^ ]+(?= )/, usualProgramName);
@@ -459,6 +470,7 @@ export function writerRuleNote(rule) {
   }
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
   const strong = "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
+  const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards.";
   const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
   const begins = (name) => start.startsWith(`${name} `);
   if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args))) return strong;
@@ -466,7 +478,7 @@ export function writerRuleNote(rule) {
   if (prog && FORM_READS[prog]?.paths && !Object.hasOwn(FORM_OPTIONS, prog) && listedSubcommand(FORM_READS[prog], args)) return null;
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
-  if (WRITER_COMMANDS.some(reaches)) return strong;
+  if (WRITER_COMMANDS.some(reaches)) return broad;
   const part = FORM_COMMANDS.find(reaches);
   return part ? weak(part) : null;
 }

@@ -476,7 +476,7 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
 test("allow rules that can only match commands which always ask are marked", () => {
-  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git submodule *", "git submodule"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"]]) {
+  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"]]) {
     const rule = { action: "allow", pattern };
     assert.equal(noEffectRuleNote(rule), `Has no effect: ${what} always asks, and no rule can allow it.`, pattern);
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
@@ -484,7 +484,7 @@ test("allow rules that can only match commands which always ask are marked", () 
     assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small" hidden/, pattern);
     assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash drop *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *"]) {
+  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash dr*", "git stash -u *", "git stash push *", "git -C d stash drop *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *"]) {
     assert.equal(noEffectRuleNote({ action: "allow", pattern }), null, pattern);
   }
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(noEffectRuleNote(r), null, r.pattern);
@@ -501,7 +501,7 @@ test("allow rules with wildcards are marked when they match a command that can w
     const rule = { action: "allow", pattern };
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
     if (mark === "mark") {
-      assert.match(html, /Does not apply to (commands that can write files or start another program \(such as cp or docker run\): only an exact rule for the whole command, without wildcards, does|every form of [a-z0-9-]+: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards)\./, pattern);
+      assert.match(html, /Covers every command that begins like this, not only the one you may have in mind\. It does not apply to those that can write files|Does not apply to (commands that can write files or start another program \(such as cp or docker run\): only an exact rule for the whole command, without wildcards, does|every form of [a-z0-9-]+: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards)\./, pattern);
       assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small" hidden/, pattern);
     } else {
       assert.equal(writerRuleNote(rule), null, pattern);
@@ -509,9 +509,10 @@ test("allow rules with wildcards are marked when they match a command that can w
     }
     assert.equal(writerRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg foo *", "every form of rg:"], ["/usr/bin/rg --pre *", "commands that can"], ["apt-get install *", "commands that can"], ["apt-get *", "every form of apt-get:"], ["docker run *", "commands that can"], ["docker *", "every form of docker:"], ["docker container *", "every form of docker:"], ["openssl cms *", "commands that can"], ["*", "commands that can"]]) {
+  for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg foo *", "every form of rg:"], ["/usr/bin/rg --pre *", "commands that can"], ["apt-get install *", "commands that can"], ["apt-get *", "every form of apt-get:"], ["docker run *", "commands that can"], ["docker *", "every form of docker:"], ["docker container *", "every form of docker:"], ["openssl cms *", "commands that can"], ["npx*", "npx itself: it always asks"]]) {
     assert.ok(writerRuleNote({ action: "allow", pattern }).startsWith(`Does not apply to ${start}`), pattern);
   }
+  for (const pattern of ["*", "p*", "git s*", "git *", "gh *"]) assert.match(writerRuleNote({ action: "allow", pattern }), /^Covers every command that begins like this/, pattern);
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(writerRuleNote(r), null, r.pattern);
   assert.equal(writerRuleNote({ action: "allow", pattern: "cp *", comment: "Added via Approve and always allow" }), null);
   assert.equal(writerRuleNote(null), null);

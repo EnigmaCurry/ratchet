@@ -314,12 +314,13 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 // TestStrongRuleNote: of a program of which only some forms need an exact rule, the
 // note that a wildcard rule does not apply at all stands only where that is so.
 func TestStrongRuleNote(t *testing.T) {
-	const strong, weak = "Does not apply to commands", "Does not apply to every form"
+	const strong, weak, broad = "Does not apply to commands", "Does not apply to every form", "Covers every command that begins like this"
 	rows := map[string]string{
 		"apt-get install *": strong, "apt-get -y install *": strong, "apt install *": strong, "apt -t x install *": strong, "apt *": weak, "apt list *": weak, "apt -t *": weak, "apt inst*": weak,
 		"fd -x *": strong, "/usr/bin/fd . --exec *": strong, "fd . -x*": weak, "rg --pre=x *": strong, "rg foo *": weak, "openssl rand -out *": strong, "openssl x509 *": weak, "journalctl --rotate *": strong,
 		"cargo --config *": strong, "cargo +nightly build --config=a *": strong, "cargo '' install *": weak, "cargo +nightly install *": strong, "cargo build *": weak, "ip link set *": strong, "ip -4 frob *": strong, "ip link *": weak, "ip link show *": weak, "ip route get *": weak,
 		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "openssl cms *": strong, "openssl *": weak, "zless -o *": strong,
+		"git s*": broad, "gh *": broad, "p*": broad, "*": broad, "npx*": "Does not apply to npx itself", "bash*": "Does not apply to bash itself",
 	}
 	var patterns []string
 	for pattern := range rows {
