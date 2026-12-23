@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -300,15 +301,53 @@ func TestServiceSystemdOutput(t *testing.T) {
 		t.Errorf("unit also printed:\n%s", out.String())
 	}
 
-	// The rename fails: the target is a directory.
-	if err := os.Mkdir(filepath.Join(dir, "d"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if rc := runService([]string{"systemd", "--output", filepath.Join(dir, "d")}, "/etc/r.env", io.Discard); rc != 1 {
-		t.Errorf("writing over a directory: rc %d, want 1", rc)
-	}
-	if n := entries(); n != 2 {
+	if n := entries(); n != 1 {
 		t.Errorf("a temporary file was left behind: %d entries", n)
+	}
+}
+
+// TestServiceSystemdOutputRefusesSpecialFiles: --output replaces regular files
+// only, and leaves anything else as it was.
+func TestServiceSystemdOutputRefusesSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	for _, err := range []error{
+		os.WriteFile(path("target"), []byte("keep"), 0o600),
+		os.Symlink("target", path("link")),
+		os.Symlink("missing", path("dangling")),
+		os.Mkdir(path("directory"), 0o755),
+		syscall.Mkfifo(path("fifo"), 0o600),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func() string {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for _, e := range ents {
+			fmt.Fprintln(&b, e.Type(), e.Name())
+		}
+		return b.String()
+	}
+	before := list()
+	for _, name := range []string{"link", "dangling", "directory", "directory/", "fifo"} {
+		err := writeUnitFile(dir+"/"+name, "unit")
+		if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+			t.Errorf("%s: err = %v, want a refusal", name, err)
+		}
+		if rc := runService([]string{"systemd", "--output", dir + "/" + name}, "/etc/r.env", io.Discard); rc != 1 {
+			t.Errorf("%s: rc %d, want 1", name, rc)
+		}
+	}
+	if after := list(); after != before {
+		t.Errorf("directory changed from\n%sto\n%s", before, after)
+	}
+	if raw, _ := os.ReadFile(path("target")); string(raw) != "keep" {
+		t.Errorf("symlink target changed: %q", raw)
 	}
 }
 

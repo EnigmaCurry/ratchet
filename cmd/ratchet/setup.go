@@ -536,8 +536,15 @@ func runService(args []string, loadedEnvFile string, out io.Writer) int {
 }
 
 // writeUnitFile writes a complete unit file or nothing: unlike a shell
-// redirection, a failure leaves neither an empty file nor a damaged old one.
+// redirection, a failure leaves neither an empty file nor a damaged old one. It
+// replaces regular files only, not a symlink, device or directory.
 func writeUnitFile(path, unit string) error {
+	path = filepath.Clean(path)
+	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
+		return fmt.Errorf("--output %s exists and is not a regular file; nothing was changed", path)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
