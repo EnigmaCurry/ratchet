@@ -402,6 +402,30 @@ func (c *DockerClient) doJSON(ctx context.Context, method, path string, query ur
 	return resp.StatusCode, nil
 }
 
+// createGrace is how long a create or start goes on once its caller gave it up. A
+// variable for tests.
+var createGrace = 30 * time.Second
+
+// finishRequest sends the request of a create, or of a container's start, with do. Cancelling ctx does not cut
+// it off (for createGrace): the engine would finish it unseen, after the removal
+// that the cancel made way for, and leave what it created behind. So the caller
+// goes on holding its lock until the engine has answered. A create that succeeds
+// after the cancel is a success; the caller's next request fails.
+func finishRequest(ctx context.Context, do func(ctx context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	grace := createGrace
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(grace, cancel) })()
+	err := do(cctx)
+	if err != nil && cctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 // CreateVolume ensures a named volume exists (idempotent on 409 Conflict),
 // creating it with labels plus the instance labels. An existing volume keeps
 // the labels it was created with (engines cannot relabel a volume).
@@ -410,15 +434,14 @@ func (c *DockerClient) CreateVolume(ctx context.Context, name string, labels map
 	if l := c.withInstanceLabels(labels); len(l) > 0 {
 		body["Labels"] = l
 	}
-	status, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, body, nil)
-	if err != nil {
-		if errors.Is(err, ErrConflict) {
-			return nil
-		}
+	err := finishRequest(ctx, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, body, nil)
 		return err
+	})
+	if errors.Is(err, ErrConflict) {
+		return nil
 	}
-	_ = status
-	return nil
+	return err
 }
 
 // VolumeInspect mirrors the subset of Docker's volume inspect payload we use.
@@ -487,8 +510,10 @@ func (c *DockerClient) CreateNetworkWithOptions(ctx context.Context, name, drive
 	if internal {
 		body["Internal"] = true
 	}
-	_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, body, nil)
-	return err
+	return finishRequest(ctx, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, body, nil)
+		return err
+	})
 }
 
 // PullImage pulls an image, discarding the JSON progress stream.
@@ -776,7 +801,10 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	}
 	q := url.Values{}
 	q.Set("name", name)
-	_, err := c.doJSON(ctx, http.MethodPost, "/containers/create", q, body, &out)
+	err := finishRequest(ctx, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/containers/create", q, body, &out)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", ErrNotFound
@@ -791,8 +819,10 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 
 // StartContainer starts a container by id or name.
 func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
-	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
-	return err
+	return finishRequest(ctx, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
+		return err
+	})
 }
 
 // UpdateContainerResources updates CPU/memory cgroup limits on an existing container.
