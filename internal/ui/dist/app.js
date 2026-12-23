@@ -3788,6 +3788,15 @@ function isMobileDrawerViewport() {
   return window.innerWidth <= 640;
 }
 
+// backRestoreHash is hash, or the open bot's when hash names one that went (its Pod was
+// removed) while the history unwound: restored, it would be opened as a link.
+function backRestoreHash(hash) {
+  const id = hash.startsWith("#/bot/") ? decodeURIComponent(hash.slice("#/bot/".length)) : "";
+  if (!id || !initialDeepLinkHandled || findPodForBot(id) || state.pods.some(isPodLocked)) return hash;
+  const open = state.selectedBotId;
+  return open && open !== id ? "#/bot/" + encodeURIComponent(open) : "";
+}
+
 function flushPendingUnwind() {
   pendingUnwindScheduled = false;
   const count = pendingUnwindSteps;
@@ -43409,7 +43418,7 @@ function setupMobileSidebarGestures() {
     if (ignoringBackPops > 0) {
       ignoringBackPops -= 1;
       if (ignoringBackPops === 0 && pendingBackRestoreHash !== null) {
-        const targetHash = pendingBackRestoreHash;
+        const targetHash = backRestoreHash(pendingBackRestoreHash);
         pendingBackRestoreHash = null;
         if (location.hash !== targetHash) {
           try {

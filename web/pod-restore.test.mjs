@@ -249,3 +249,20 @@ test("app.js closes the form of a restore that may still run, and keeps it open 
   assert.match(app, /function handleSSEConnected\(ev\) \{[^}]*restoreWatch\.connected\(\);/);
   assert.match(app, /case "pod_import":\s*restoreWatch\.event\(ev\.payload\);/);
 });
+
+test("closing the form does not open the bot of a Pod that was removed meanwhile", () => {
+  const at = app.indexOf("function backRestoreHash(");
+  const src = app.slice(at, app.indexOf("\n}\n", at) + 2);
+  const run = (hash, selectedBotId, { handled = true, locked = false } = {}) =>
+    new Function("initialDeepLinkHandled", "findPodForBot", "isPodLocked", "state", `${src}; return backRestoreHash;`)(
+      handled, (id) => (id === "here" ? {} : null), () => locked, { pods: [{}], selectedBotId },
+    )(hash);
+  assert.equal(run("#/bot/here", "other"), "#/bot/here");
+  assert.equal(run("#/bot/gone", "here"), "#/bot/here");
+  assert.equal(run("#/bot/gone", null), "");
+  assert.equal(run("#/bot/gone", "gone"), "");
+  assert.equal(run("#/bot/gone", null, { handled: false }), "#/bot/gone");
+  assert.equal(run("#/bot/gone", null, { locked: true }), "#/bot/gone");
+  assert.equal(run("", "here"), "");
+  assert.match(app, /const targetHash = backRestoreHash\(pendingBackRestoreHash\);/);
+});
