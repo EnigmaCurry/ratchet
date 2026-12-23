@@ -478,29 +478,34 @@ var fileWriters = func() map[string]bool {
 	return m
 }()
 
-// writesFiles also knows the writing subcommands of git, go, cargo and kubectl,
-// and the forms in which sort, uniq, shuf and iconv write.
+// writesFiles returns how a command can write files, for the text behind "Runs ",
+// or "". It also knows the writing subcommands of git, go, cargo and kubectl, and
+// the forms in which sort, uniq, shuf and iconv write.
 // Nobody reads the options in front of the subcommand of go and cargo, so behind
 // one any word counts, and so does any that is not fixed text. (git and
 // kubectl ask for those by themselves.)
-func writesFiles(prog string, words []parsedWord) bool {
+func writesFiles(prog string, words []parsedWord) string {
 	switch prog {
 	case "git":
 		if at := findCLISubcommandIndex(prog, words); at >= 0 && at < len(words) {
-			switch words[at].text {
-			case "clone", "init", "worktree", "submodule":
-				return true
+			switch sub := words[at].text; sub {
+			case "clone", "init":
+				return "git " + sub + ", which writes files"
+			case "worktree", "submodule":
+				return "git " + sub + ", which can write files"
 			}
 		}
 	case "go", "cargo":
 		options := false
 		for _, w := range words[1:] {
 			switch {
-			case w.text == "install" || !isFixedWord(w):
-				return true
+			case w.text == "install":
+				return prog + " install, which writes files"
+			case !isFixedWord(w):
+				return prog + " with a variable or wildcard (" + w.text + ") that could be install, which writes files"
 			case !strings.HasPrefix(w.text, "-") && !strings.HasPrefix(w.text, "+"):
 				if !options {
-					return false // another subcommand
+					return "" // another subcommand
 				}
 			case w.text[0] == '-':
 				options = true // the next word can be its value
@@ -510,15 +515,24 @@ func writesFiles(prog string, words []parsedWord) bool {
 		return hasOutputForm(prog, words, outputOptionTables[prog])
 	case "kubectl":
 		// kubectl goes past empty words and a lone - to its subcommand.
-		at := findCLISubcommandIndex(prog, words)
-		return at > 0 && at < len(words) && (words[at].text == "cp" || words[at].text == "" || words[at].text == "-")
+		if at := findCLISubcommandIndex(prog, words); at > 0 && at < len(words) {
+			switch words[at].text {
+			case "cp":
+				return "kubectl cp, which writes files"
+			case "", "-":
+				return "kubectl with an empty word or - in front of its subcommand, which could be cp and write files"
+			}
+		}
 	}
-	return fileWriters[prog]
+	if fileWriters[prog] {
+		return prog + ", which can write files"
+	}
+	return ""
 }
 
-// asksAlone reports whether a command asks also without a neighbour: every
-// writer does, whatever its arguments are, except a curl that only prints.
-func asksAlone(prog string, words []parsedWord) bool {
+// asksAlone is writesFiles for a command without a neighbour: every writer asks
+// then too, whatever its arguments are, except a curl that only prints.
+func asksAlone(prog string, words []parsedWord) string {
 	if prog == "curl" {
 		return hasOutputForm(prog, words, transportOptionAllowLists[prog])
 	}
@@ -579,12 +593,18 @@ func cannotBeOption(w parsedWord) bool {
 	return startsStaticNonDash(w) && !w.hasUnquotedExp && !w.hasMultiWordParam
 }
 
-// hasOutputForm reports whether a command can write a file, for a program that
+// hasOutputForm returns how a command can write a file, or "", for a program that
 // does so only in some forms: with one of curlFileOptions, with an option that is
 // not in its table, or as `uniq IN OUT`. Any word that is not fixed text counts;
 // for curl only one that could be an option: not one behind a fixed start, nor the
 // double-quoted value of an option (-H "Authorization: $TOKEN").
-func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
+func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) string {
+	option := func(name string) string {
+		if curlFileOptions[name] && prog == "curl" || name == "-o" || name == "--output" {
+			return prog + " with " + name + ", which writes files"
+		}
+		return prog + " with " + name + ", which is not on the gate's list of options that write no files"
+	}
 	var writing map[string]bool
 	if prog == "curl" {
 		writing = curlFileOptions
@@ -598,7 +618,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 			continue
 		}
 		if !isFixedWord(w) {
-			return true
+			return prog + " with a variable or wildcard (" + w.text + ") that could make it write files"
 		}
 		if prog == "curl" {
 			if n := curlPrintsTo(words, at); n > 0 {
@@ -619,7 +639,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 		case strings.HasPrefix(w.text, "--"):
 			name, _, joined := strings.Cut(w.text, "=")
 			if writing[name] || !spec.longNoArg[name] && !spec.longReqArg[name] && !spec.longOptArg[name] {
-				return true
+				return option(name)
 			}
 			isValue = spec.longReqArg[name] && !joined
 		default:
@@ -627,7 +647,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 			for i, c := range letters {
 				needsValue := strings.ContainsRune(spec.shortReqArg, c)
 				if writing["-"+string(c)] || !needsValue && !strings.ContainsRune(spec.shortNoArg, c) {
-					return true
+					return option("-" + string(c))
 				}
 				if needsValue {
 					isValue = i == len(letters)-1 // otherwise the rest is its value
@@ -636,7 +656,10 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) bool {
 			}
 		}
 	}
-	return prog == "uniq" && operands > 1
+	if prog == "uniq" && operands > 1 {
+		return "uniq with two file names, which writes files"
+	}
+	return ""
 }
 
 // noteProgram numbers a command and records what it is next to.
@@ -661,8 +684,8 @@ func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 	case "touch":
 		p.waitFor(nextToChmod, prog, "makes an empty file and runs %s; in a folder the shell looks for programs in, an empty program does nothing and reports success")
 	}
-	if writesFiles(prog, words) {
-		p.waitFor(nextToTabled, prog, "runs "+prog+", which can write files, in the same command as %s; a file written first could change what that program runs")
+	if how := writesFiles(prog, words); how != "" {
+		p.waitFor(nextToTabled, prog, "runs "+strings.ReplaceAll(how, "%", "%%")+", in the same command as %s; a file written first could change what that program runs")
 	}
 }
 

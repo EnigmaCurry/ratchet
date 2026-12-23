@@ -67,7 +67,7 @@ func TestAWriterNextToATabledProgramAsks(t *testing.T) {
 		"cp a b && git status":                      "Runs cp, which can write files, in the same command as git; a file written first could change what that program runs.",
 		"curl -s https://h/x; curl -s https://h/y":  "Runs curl, which can write files, in the same command as another curl; ",
 		"until curl -s https://h/x; do true; done":  "Runs curl, which can write files, in a loop; a file written by one pass could change what curl runs in the next. ",
-		"git clone https://h/x && git -C x status":  "Runs git, which can write files, in the same command as another git; ",
+		"git clone https://h/x && git -C x status":  "Runs git clone, which writes files, in the same command as another git; ",
 		"echo x > b/config && cp a b && git status": "Runs cp, ",
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk || !strings.Contains(d.Reason, want) {
@@ -119,12 +119,25 @@ func TestAWriterAloneAsks(t *testing.T) {
 		}
 	}
 	for cmd, want := range map[string]string{
-		"cp a b":       "Runs cp, which can write files; the gate does not check where they go. Only an allow rule for exactly this command, without wildcards, lets it run unasked.",
-		"cp $X b":      "Runs cp, which can write files; the gate does not check where they go.",
-		"cd x; cp a b": "Runs cp, which can write files; the gate does not check where they go. An allow rule for exactly this command counts only when nothing else is in the call.",
-		"gcp a":        "Runs cp, ",
+		"cp a b":                 "Runs cp, which can write files; the gate does not check where they go. Only an allow rule for exactly this command, without wildcards, lets it run unasked.",
+		"cp $X b":                "Runs cp, which can write files; the gate does not check where they go.",
+		"cd x; cp a b":           "Runs cp, which can write files; the gate does not check where they go. An allow rule for exactly this command counts only when nothing else is in the call.",
+		"gcp a":                  "Runs cp, ",
+		"git clone https://h/x":  "Runs git clone, which writes files; the gate does not check where they go. Only an allow rule",
+		"git -C d worktree list": "Runs git worktree, which can write files; ",
+		"go -C d install ./a":    "Runs go install, which writes files; ",
+		"go -C d \"$X\"":         "Runs go with a variable or wildcard ($X) that could be install, which writes files; ",
+		"kubectl -n x cp p:/a b": "Runs kubectl cp, which writes files; ",
+		"sort -o f a":            "Runs sort with -o, which writes files; ",
+		"sort --output=f a":      "Runs sort with --output, which writes files; ",
+		"sort -T d a":            "Runs sort with -T, which is not on the gate's list of options that write no files; ",
+		"uniq a b":               "Runs uniq with two file names, which writes files; ",
+		"sort *.txt":             "Runs sort with a variable or wildcard (*.txt) that could make it write files; the gate does not check where they go.",
+		"curl -so f https://h/x": "Runs curl with -o, which writes files; ",
+		"curl *":                 "Runs curl with a variable or wildcard (*) that could make it write files; the gate does not check where they go.",
+		"sort $X; git status":    "Runs sort with a variable or wildcard ($X) that could make it write files, in the same command as git; ",
 	} {
-		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque || !strings.HasPrefix(d.Reason, want) {
+		if d := judgeIn(t, cmd, "", nil, nil); d.Opaque != strings.Contains(cmd, "; git") || !strings.HasPrefix(d.Reason, want) {
 			t.Errorf("%q: %s", cmd, d.Reason)
 		}
 	}

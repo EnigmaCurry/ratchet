@@ -29,7 +29,7 @@ type SimpleCommand struct {
 	leadingGlob    string         // the first word that starts with a wildcard, when nothing else is dynamic
 	dotSlash       *SimpleCommand // the command with ./ before such words
 	real           *SimpleCommand // what this comes down to: `grm x` is `rm x`, for ask rules
-	writes         bool           // asks also alone, see asksAlone
+	writes         string         // how it can write files, so that it asks also alone; see asksAlone
 	Templates      [][]TmplAtom   `json:"-"` // wildcard templates used for conservative ask-rule intersection when HasDynamicArgs is true
 }
 

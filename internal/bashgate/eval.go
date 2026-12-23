@@ -120,7 +120,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 				if firstAskReason == "" {
 					firstAskReason = ev.Reason
 				}
-				if cmd.writes {
+				if cmd.writes != "" {
 					exactOnly = true
 					outOfReach = outOfReach || !parsed.single
 				}
@@ -231,7 +231,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 				}
 			}
 		}
-		if cmd.writes {
+		if cmd.writes != "" {
 			return writerAsks
 		}
 		if humanStarted {
@@ -255,7 +255,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	// rules additionally match GNU long-option prefix abbreviations (Ruling C).
 	for idx, rule := range rules {
 		if rule.Action == model.BashApprovalActionAllow {
-			if !IsLegacyAlwaysAllowRule(rule) && allowRuleMatches(cmd, rule.Pattern) && (!cmd.writes || single && !hasRuleWildcard(rule.Pattern)) {
+			if !IsLegacyAlwaysAllowRule(rule) && allowRuleMatches(cmd, rule.Pattern) && (cmd.writes == "" || single && !hasRuleWildcard(rule.Pattern)) {
 				return CommandEvaluation{
 					Command:            cmd,
 					Action:             ActionAllow,
@@ -276,7 +276,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 			}
 		}
 	}
-	if cmd.writes {
+	if cmd.writes != "" {
 		return writerAsks
 	}
 	if humanStarted {
@@ -299,7 +299,7 @@ func loneWriterReason(cmd SimpleCommand, single bool) string {
 	for cmd.real != nil {
 		cmd = *cmd.real
 	}
-	reason := "Runs " + cmd.Program + ", which can write files; the gate does not check where they go."
+	reason := "Runs " + cmd.writes + "; the gate does not check where they go."
 	switch {
 	case cmd.HasDynamicArgs:
 		return reason
