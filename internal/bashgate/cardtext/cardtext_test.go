@@ -35,12 +35,17 @@ func TestParts(t *testing.T) {
 	type part = model.BashApprovalReasonPart
 	inner := Say("%s with %s", Name("tar", map[string]bool{"tar": true}), Word("a\x01b\x02\""))
 	got := Say("runs %s%s; it asks", inner, Word("")).Sentence()
-	want := []part{{Text: "Runs tar with "}, {Text: `a\x01b\x02\"`, Command: true}, {Command: true}, {Text: "; it asks."}}
+	want := []part{{Text: "Runs tar with "}, {Text: `a\x01b\x02"`, Command: true}, {Command: true}, {Text: "; it asks."}}
 	if !reflect.DeepEqual(got.Parts(), want) {
 		t.Errorf("%+v", got.Parts())
 	}
 	if s := got.String(); s != `Runs tar with "a\x01b\x02\""""; it asks.` {
 		t.Error(s)
+	}
+	for in, want := range map[string]string{`a "b" 'c' ''d''`: `a "b" 'c' ''d''`, `\"`: `\\"`, `a\nb`: `a\\nb`, "a\nb": `a\nb`, "\u202e\"\u201d": `\u{202E}"\u{201D}`} {
+		if got := Word(in).Parts()[0].Text; got != want {
+			t.Errorf("%q: %s, not %s", in, got, want)
+		}
 	}
 	if (Text{}).Parts() != nil {
 		t.Error("the empty Text has parts")

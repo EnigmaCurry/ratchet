@@ -35,13 +35,17 @@ var asQuotes = strings.NewReplacer(open, `"`, shut, `"`)
 
 func (t Text) String() string { return asQuotes.Replace(t.s) }
 
+// unquoted takes back what only the quotes of String need. A backslash stays
+// doubled, so that a typed \n is not taken for a line break.
+var unquoted = strings.NewReplacer(`\\`, `\\`, `\"`, `"`, `\'`, `'`)
+
 // Parts returns the pieces of t in order, without the quotes.
 func (t Text) Parts() []model.BashApprovalReasonPart {
 	var parts []model.BashApprovalReasonPart
 	for i, piece := range strings.Split(t.s, open) {
 		if i > 0 {
 			foreign, rest, _ := strings.Cut(piece, shut)
-			parts = append(parts, model.BashApprovalReasonPart{Text: foreign, Command: true})
+			parts = append(parts, model.BashApprovalReasonPart{Text: unquoted.Replace(foreign), Command: true})
 			piece = rest
 		}
 		if piece != "" {
