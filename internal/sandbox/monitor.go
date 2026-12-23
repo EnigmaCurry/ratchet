@@ -91,7 +91,13 @@ func (m *SandboxManager) SetMonitorCallback(cb func(model.MonitorNotice)) {
 	m.monitorCbMu.Unlock()
 }
 
-func (m *SandboxManager) fireMonitorNotice(n model.MonitorNotice) {
+// fireMonitorNotice delivers n unless mon was stopped or aborted: the batcher
+// can be mid-batch, or killing a noisy monitor, when that happens. A delivery
+// already under way is not waited for.
+func (m *SandboxManager) fireMonitorNotice(mon *podMonitor, n model.MonitorNotice) {
+	if mon.stopped.Load() || mon.aborted.Load() {
+		return
+	}
 	m.monitorCbMu.RLock()
 	cb := m.monitorCb
 	m.monitorCbMu.RUnlock()
@@ -398,7 +404,7 @@ func (m *SandboxManager) runMonitorStream(monCtx context.Context, mon *podMonito
 	if code != 0 || err != nil {
 		n.StderrTail = stderrTail.String()
 	}
-	m.fireMonitorNotice(n)
+	m.fireMonitorNotice(mon, n)
 
 	if timedOut {
 		kill()
@@ -467,7 +473,7 @@ func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonit
 		}
 		emitTimes = append(emitTimes, now)
 		mon.eventsSent.Add(1)
-		m.fireMonitorNotice(model.MonitorNotice{
+		m.fireMonitorNotice(mon, model.MonitorNotice{
 			MonitorID:   mon.ID,
 			PodID:       mon.PodID,
 			PodSlug:     mon.PodSlug,
@@ -484,7 +490,7 @@ func (m *SandboxManager) runMonitorBatcher(monCtx context.Context, mon *podMonit
 		mon.rateStopped.Store(true)
 		mon.cancel()
 		onFlood()
-		m.fireMonitorNotice(model.MonitorNotice{
+		m.fireMonitorNotice(mon, model.MonitorNotice{
 			MonitorID:   mon.ID,
 			PodID:       mon.PodID,
 			PodSlug:     mon.PodSlug,

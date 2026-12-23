@@ -301,6 +301,62 @@ func TestMonitorStreamSuppressesOnStopAndAbort(t *testing.T) {
 	}
 }
 
+// TestMonitorBatcherSilentOnceStopped: a monitor stopped or aborted while its
+// batcher is about to emit sends nothing more, though its context may not have
+// been seen yet. A late notice would wake a bot the user has just stopped.
+func TestMonitorBatcherSilentOnceStopped(t *testing.T) {
+	marks := map[string]func(*podMonitor){
+		"stop":  func(mon *podMonitor) { mon.stopped.Store(true) },
+		"abort": func(mon *podMonitor) { mon.aborted.Store(true) },
+	}
+	// run feeds the batcher one full batch and returns the notices it sent.
+	run := func(t *testing.T, mon *podMonitor, onFlood func()) []model.MonitorNotice {
+		t.Helper()
+		m := &SandboxManager{}
+		rec := &noticeRecorder{}
+		m.SetMonitorCallback(rec.add)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mon.cancel = cancel
+		mon.batchWindow = time.Hour
+		r, w := io.Pipe()
+		go func() {
+			_, _ = w.Write([]byte(strings.Repeat("x", maxMonitorBatchBytes-1) + "\n"))
+			_ = w.Close()
+		}()
+		m.runMonitorBatcher(ctx, mon, r, onFlood)
+		return rec.snapshot()
+	}
+
+	t.Run("running", func(t *testing.T) {
+		if got := run(t, &podMonitor{maxEventsPerMin: 1}, func() {}); len(got) != 1 || got[0].Exited {
+			t.Fatalf("got %d notices, want one batch: %+v", len(got), got)
+		}
+	})
+	for name, mark := range marks {
+		t.Run(name+" before a batch", func(t *testing.T) {
+			mon := &podMonitor{maxEventsPerMin: 1}
+			mark(mon)
+			if got := run(t, mon, func() {}); len(got) != 0 {
+				t.Fatalf("got %d notices after %s, want 0", len(got), name)
+			}
+		})
+		// Killing a noisy monitor's process group can take seconds, and the
+		// monitor can be stopped meanwhile.
+		t.Run(name+" during the flood kill", func(t *testing.T) {
+			mon := &podMonitor{maxEventsPerMin: 0}
+			killed := false
+			got := run(t, mon, func() { killed = true; mark(mon) })
+			if !killed {
+				t.Fatal("the flood guard did not trip")
+			}
+			if len(got) != 0 {
+				t.Fatalf("got %d notices after %s, want 0", len(got), name)
+			}
+		})
+	}
+}
+
 // TestMonitorKeepsItsSettings: a running monitor keeps the tuning knobs it
 // started with. Its goroutines may outlive the test that shortened them, so
 // reading the package variables there would be a data race.
