@@ -46,7 +46,7 @@ func TestLimitsOverTheQuotaAreNotStored(t *testing.T) {
 }
 
 // TestSettingsReachTheSandbox: other settings go to it too, as what it knows of the Pod;
-// new limits, or a new slug, once only, together with what the container is called now.
+// new limits once only.
 func TestSettingsReachTheSandbox(t *testing.T) {
 	b := newBootAPI(t)
 	for _, tc := range []struct {
@@ -55,20 +55,15 @@ func TestSettingsReachTheSandbox(t *testing.T) {
 	}{
 		{`{"display_name":"Two","idle_reap_seconds":77}`, 0, 1},
 		{`{"display_name":"Two","cpu_limit":1}`, 1, 1},
-		{`{"display_name":"Two","slug":"other"}`, 1, 1},
 	} {
 		b.sb.changedPods, b.sb.appliedPods = nil, nil
-		before := b.pod.Slug
 		if err := json.Unmarshal(b.do("owner", http.MethodPut, "/api/pods/p1", tc.body, http.StatusOK), &b.pod); err != nil {
 			t.Fatal(err)
 		}
 		if len(b.sb.changedPods) != tc.changed || len(b.sb.appliedPods) != tc.applied {
 			t.Fatalf("%s: %d changes, applied %d times", tc.body, len(b.sb.changedPods), len(b.sb.appliedPods))
 		}
-		if tc.changed > 0 && b.sb.changedPods[0].Slug != before {
-			t.Errorf("%s: changed as %q, its container is still called %q", tc.body, b.sb.changedPods[0].Slug, before)
-		}
-		if got := b.sb.appliedPods[0]; got.IdleReapSeconds != 77 || got.Slug != b.pod.Slug || got.CPULimit != b.pod.CPULimit {
+		if got := b.sb.appliedPods[0]; got.IdleReapSeconds != 77 || got.CPULimit != b.pod.CPULimit {
 			t.Errorf("%s: applied %+v", tc.body, got)
 		}
 	}

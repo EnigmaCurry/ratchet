@@ -254,13 +254,11 @@ func (s *SQLiteStore) ListPods(ctx context.Context) ([]model.Pod, error) {
 // a fetched row never drops an admin's approval) and is replaced by
 // pod.SandboxImageSetBy when the image changes (so a changed image is
 // quarantined unless the caller records the admin who set it). Approving an
-// unchanged image goes through SetPodSandboxImage.
+// unchanged image goes through SetPodSandboxImage. The slug cannot be changed
+// (model.ErrPodSlugFixed).
 func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
 	if pod.ID == "" {
 		return model.Pod{}, fmt.Errorf("store: pod id must not be empty")
-	}
-	if err := validateSlugOrName(pod.Slug, "pod slug"); err != nil {
-		return model.Pod{}, err
 	}
 	cleanExtraPkgs, err := model.ValidateAptPackages(pod.ExtraPackages)
 	if err != nil {
@@ -273,29 +271,20 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 	pod.EgressPolicy = cleanEgressPol
 
-	var existingOwner string
+	var existingSlug string
 	var encInt int
 	var existingEnvRaw string
 	var existingBashPolRaw string
 	var existingSortOrder int
-	err = s.db.QueryRowContext(ctx, `SELECT owner_user_id, encrypted, env_json, bash_approval_policy, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingOwner, &encInt, &existingEnvRaw, &existingBashPolRaw, &existingSortOrder)
+	err = s.db.QueryRowContext(ctx, `SELECT slug, encrypted, env_json, bash_approval_policy, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingSlug, &encInt, &existingEnvRaw, &existingBashPolRaw, &existingSortOrder)
 	if err == sql.ErrNoRows {
 		return model.Pod{}, ErrNotFound
 	}
 	if err != nil {
 		return model.Pod{}, err
 	}
-	ownerForDup := existingOwner
-	if ownerForDup == "" {
-		ownerForDup = strings.TrimSpace(pod.OwnerUserID)
-	}
-	var dupID string
-	err = s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE owner_user_id = ? AND slug = ? AND id != ?`, ownerForDup, pod.Slug, pod.ID).Scan(&dupID)
-	if err == nil {
-		return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
-	}
-	if err != sql.ErrNoRows {
-		return model.Pod{}, err
+	if pod.Slug != existingSlug {
+		return model.Pod{}, model.ErrPodSlugFixed
 	}
 	if pod.SortOrder == 0 {
 		pod.SortOrder = existingSortOrder
@@ -313,8 +302,8 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
-		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
+		`UPDATE pods SET display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
+		pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, boolInt(pod.BashApprovalPolicyUnread), bashApprovalPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
@@ -323,9 +312,6 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		pod.SandboxImage, strings.TrimSpace(pod.SandboxImageSetBy), pod.ID,
 	)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
-		}
 		return model.Pod{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
