@@ -444,7 +444,7 @@ func runTLSAcmeDNSCheck(args []string) int {
 // when not given), which main has already taken out of args.
 func runService(args []string, loadedEnvFile string, out io.Writer) int {
 	if len(args) == 0 || args[0] != "systemd" {
-		fmt.Fprintln(os.Stderr, "usage: ratchet service systemd [--user] [--bin PATH] [--env-file PATH] [--data-dir PATH]")
+		fmt.Fprintln(os.Stderr, "usage: ratchet service systemd [--user] [--bin PATH] [--env-file PATH] [--data-dir PATH] [--output PATH]")
 		return 2
 	}
 	cfg := config.FromEnv()
@@ -458,6 +458,7 @@ func runService(args []string, loadedEnvFile string, out io.Writer) int {
 	envFile := fs.String("env-file", defaultEnvFile, "Path to ratchet.env file")
 	dataDir := fs.String("data-dir", cfg.DataDir, "Path to Ratchet data directory")
 	serviceUser := fs.String("service-user", "ratchet", "System user for system-wide systemd unit")
+	output := fs.String("output", "", "Write the unit to this file instead of standard output")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -468,8 +469,38 @@ func runService(args []string, loadedEnvFile string, out io.Writer) int {
 		fmt.Fprintf(os.Stderr, "ratchet service systemd: env file %q: %v\n", *envFile, err)
 		return 1
 	}
-	fmt.Fprint(out, renderSystemdUnit(*userUnit, *binPath, absEnvFile, *dataDir, *serviceUser))
+	unit := renderSystemdUnit(*userUnit, *binPath, absEnvFile, *dataDir, *serviceUser)
+	if *output == "" {
+		fmt.Fprint(out, unit)
+		return 0
+	}
+	if err := writeUnitFile(*output, unit); err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet service systemd: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(out, "Wrote %s\n", *output)
 	return 0
+}
+
+// writeUnitFile writes a complete unit file or nothing: unlike a shell
+// redirection, a failure leaves neither an empty file nor a damaged old one.
+func writeUnitFile(path, unit string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // fails harmlessly after the rename
+	_, err = tmp.WriteString(unit)
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func renderSystemdUnit(userUnit bool, binPath, envFile, dataDir, serviceUser string) string {

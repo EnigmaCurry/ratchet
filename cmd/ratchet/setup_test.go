@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -257,6 +258,56 @@ func TestServiceSystemdKeepsEnvFile(t *testing.T) {
 		if !strings.Contains(out.String(), "\nEnvironmentFile="+tc.want+"\n") {
 			t.Errorf("%v: want EnvironmentFile=%s in:\n%s", tc.args, tc.want, out.String())
 		}
+	}
+}
+
+// TestServiceSystemdOutput: --output writes the whole unit, replacing an older
+// one, and a failed run leaves no file behind and an existing one alone.
+func TestServiceSystemdOutput(t *testing.T) {
+	dir := t.TempDir()
+	unit := filepath.Join(dir, "ratchet.service")
+	entries := func() int {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ents)
+	}
+
+	if rc := runService([]string{"systemd", "--output", unit, "--no-such-flag"}, "/etc/r.env", io.Discard); rc == 0 {
+		t.Fatal("bad flag accepted")
+	}
+	if n := entries(); n != 0 {
+		t.Fatalf("failed run left %d file(s)", n)
+	}
+
+	if err := os.WriteFile(unit, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if rc := runService([]string{"systemd", "--user", "--output", unit}, "/etc/r.env", &out); rc != 0 {
+		t.Fatalf("rc %d", rc)
+	}
+	raw, _ := os.ReadFile(unit)
+	if !strings.Contains(string(raw), "\nEnvironmentFile=/etc/r.env\n") || !strings.HasSuffix(string(raw), "WantedBy=default.target\n") {
+		t.Errorf("unit:\n%s", raw)
+	}
+	if st, err := os.Stat(unit); err != nil || st.Mode().Perm() != 0o644 {
+		t.Errorf("unit mode: %v, %v", st, err)
+	}
+	if strings.Contains(out.String(), "[Unit]") {
+		t.Errorf("unit also printed:\n%s", out.String())
+	}
+
+	// The rename fails: the target is a directory.
+	if err := os.Mkdir(filepath.Join(dir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rc := runService([]string{"systemd", "--output", filepath.Join(dir, "d")}, "/etc/r.env", io.Discard); rc != 1 {
+		t.Errorf("writing over a directory: rc %d, want 1", rc)
+	}
+	if n := entries(); n != 2 {
+		t.Errorf("a temporary file was left behind: %d entries", n)
 	}
 }
 
