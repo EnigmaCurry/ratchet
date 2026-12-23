@@ -20,7 +20,8 @@ func TestGateUsesTheEnvAndFolderOfTheCall(t *testing.T) {
 		{"e1", "", map[string]string{"PATH": "/workspace/bin"}, nil, "echo x > /workspace/bin/git && git status", "", true},
 		{"e2", "", nil, map[string]string{"PATH": "/workspace/bin"}, "echo x > /workspace/bin/git && git status", "", true},
 		{"e3", "", nil, nil, "echo x > /workspace/bin/git && git status", "", false},
-		{"e4", "", map[string]string{"HOME": "/workspace/me"}, nil, "echo x > ~/.config/mise/config.toml", "", true},
+		{"e4", "", map[string]string{"HOME": "/workspace/me"}, nil, "echo x > /workspace/me/.config/mise/config.toml", "", true},
+		{"e7", "", nil, nil, "echo x > /workspace/me/.config/mise/config.toml", "", false},
 		{"e5", "", nil, nil, "echo x > workspace/home/go/bin/git", "/", true},
 		{"e6", "/workspace/home/go", nil, nil, "echo x > bin/git", "", true},
 	} {
