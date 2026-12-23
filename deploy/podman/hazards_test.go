@@ -387,6 +387,54 @@ func TestWipeResolvesOnce(t *testing.T) {
 	}
 }
 
+// TestWipeSwapDuringDeletion (#178): the deletion itself has begun when the
+// data directory, or its parent, is swapped for a link to where another
+// instance has the same names. The rest is still deleted from the right one.
+func TestWipeSwapDuringDeletion(t *testing.T) {
+	exists := func(p string) bool { _, err := os.Lstat(p); return err == nil }
+	for _, script := range []string{"destroy", "reset", "clean"} {
+		for _, swap := range []string{"directory", "parent"} {
+			t.Run(script+" "+swap, func(t *testing.T) {
+				dir := t.TempDir()
+				mine, theirs := filepath.Join(dir, "mine"), filepath.Join(dir, "theirs")
+				for d, id := range map[string]string{mine: "inst-a", theirs: "inst-b"} {
+					if err := os.Mkdir(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(instance(t, id, nil), filepath.Join(d, "data")); err != nil {
+						t.Fatal(err)
+					}
+					for _, f := range []string{"ratchet.db", "aa", "zz"} {
+						if err := os.WriteFile(filepath.Join(d, "data", f), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				from, to, old := mine, theirs, filepath.Join(mine+".old", "data")
+				if swap == "directory" {
+					from, to, old = filepath.Join(mine, "data"), filepath.Join(theirs, "data"), filepath.Join(mine, "data.old")
+				}
+				_, out, err := wipeRun(t, script, filepath.Join(mine, "data"), cleanRun{
+					rmHook: "mv '" + from + "' '" + from + ".old'; ln -s '" + to + "' '" + from + "'"})
+				if l, _ := os.Readlink(from); l != to {
+					t.Fatalf("not swapped: %v\n%s", err, out)
+				}
+				for _, f := range []string{"instance-id", "ratchet.db", "aa", "zz"} {
+					if !exists(filepath.Join(theirs, "data", f)) {
+						t.Errorf("the other instance lost %s:\n%s", f, out)
+					}
+					if exists(filepath.Join(old, f)) {
+						t.Errorf("%s was not deleted:\n%s", f, out)
+					}
+				}
+				if (err != nil) != (script != "reset") {
+					t.Errorf("the directory that stays: %v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
+
 // TestUnsafeWipeFollowsSymlink (#178): the check against wiping /, $HOME, a
 // parent of it or a directory that is not Ratchet's is made on the directory a
 // link leads to. The runs decline the prompt, so that a broken check fails

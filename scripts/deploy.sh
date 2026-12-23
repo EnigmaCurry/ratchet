@@ -260,9 +260,9 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             # Stop the installed units (the control-plane containers stay put, stopped).
             systemctl --user stop "${podman_units[@]}" 2>/dev/null || true
             podman_remove_selected
-            if [[ -n "$DATA_REAL" ]] && pr_data_unmoved; then
-                find "$DATA_REAL" -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + || PR_LEFT+=("data $DATA_REAL")
-            elif [[ -z "$DATA_REAL" && -d "$DATA_GIVEN" ]]; then
+            if [[ -n "$DATA_REAL" ]]; then
+                pr_empty_data ! -name tls || true
+            elif [[ -d "$DATA_GIVEN" ]]; then
                 PR_LEFT+=("moved $DATA_GIVEN") # was not there to be checked
             fi
             if ! pr_report_left; then

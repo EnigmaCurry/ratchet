@@ -109,7 +109,7 @@ pr_same_dir() {
 # deleted are the same even if a symlink on the way to it changes meanwhile.
 # DATA_DIR becomes the physical path. DATA_GIVEN keeps the path as spelled
 # (never a trailing slash), DATA_REAL is DATA_DIR or "" when there is no such
-# directory, and DATA_LABEL is both, for messages.
+# directory, and DATA_LABEL is both paths, for messages.
 pr_resolve_data() {
     DATA_GIVEN="$DATA_DIR"
     while [[ "$DATA_GIVEN" == ?*/ ]]; do DATA_GIVEN="${DATA_GIVEN%/}"; done
@@ -467,12 +467,23 @@ pr_rm() {
     return 0
 }
 
-# pr_data_unmoved — true when $DATA_REAL is still the directory
-# pr_resolve_data found: no part of its path was made a symlink since. If not,
-# report it as left.
-pr_data_unmoved() {
-    [[ "$(pr_real "$DATA_REAL")" != "$DATA_REAL" ]] || return 0
-    PR_LEFT+=("moved $DATA_REAL")
+# pr_empty_data [FIND_TEST...] — delete what is in the directory
+# pr_resolve_data found (what FIND_TEST picks of it). It enters the directory,
+# makes sure that it is the one that was checked, and deletes relative to it: a
+# path swapped for a link or another directory, before or during the deletion,
+# leads nowhere else. What stays goes to PR_LEFT, and it fails.
+pr_empty_data() {
+    local rc=0
+    (
+        cd -P -- "$DATA_REAL" || exit 3
+        [[ "$(pwd -P)" == "$DATA_REAL" ]] || exit 3
+        find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf {} + || exit 1
+    ) || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) PR_LEFT+=("moved $DATA_REAL") ;;
+        *) PR_LEFT+=("data $DATA_REAL") ;;
+    esac
     return 1
 }
 
@@ -485,8 +496,8 @@ pr_wipe_data() {
     local link=""
     if [[ -z "$DATA_REAL" ]]; then
         if [[ -L "$DATA_GIVEN" ]]; then
-            rm -f "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
-        elif [[ -e "$DATA_GIVEN" ]] && ! rmdir "$DATA_GIVEN"; then
+            rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+        elif [[ -e "$DATA_GIVEN" ]] && ! rmdir -- "$DATA_GIVEN"; then
             PR_LEFT+=("moved $DATA_GIVEN")
         fi
         return 0
@@ -498,17 +509,15 @@ pr_wipe_data() {
             echo "  keeping the link $DATA_GIVEN: it no longer leads to $DATA_REAL"
         fi
     fi
-    # Already gone is fine.
-    if [[ -e "$DATA_REAL" || -L "$DATA_REAL" ]]; then
-        pr_data_unmoved || return 0
-        if ! rm -rf "$DATA_REAL"; then
-            PR_LEFT+=("data $DATA_REAL")
-            return 0
-        fi
+    pr_empty_data || return 0
+    # Only ever an empty directory, whatever is at that path now.
+    if ! rmdir -- "$DATA_REAL"; then
+        PR_LEFT+=("data $DATA_REAL")
+        return 0
     fi
     # With the data gone the link leads nowhere, unless it was changed.
     if [[ "$link" == "true" && -L "$DATA_GIVEN" && ! -e "$DATA_GIVEN" ]]; then
-        rm -f "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
+        rm -f -- "$DATA_GIVEN" || PR_LEFT+=("data $DATA_GIVEN")
     fi
 }
 

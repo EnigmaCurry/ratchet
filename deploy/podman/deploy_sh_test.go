@@ -10,7 +10,7 @@ import (
 
 // deployTools are what scripts/deploy.sh's reset and destroy need beyond the
 // stubbed podman/docker.
-var deployTools = append(append([]string{}, baseTools...), "sqlite3", "find", "mktemp", "tar", "sh", "ls")
+var deployTools = append(append([]string{}, baseTools...), "sqlite3", "mktemp", "tar", "sh", "ls")
 
 // composeDirHere, in a label, stands for the deploy/ directory of deployRun's
 // own scratch checkout.
