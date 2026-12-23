@@ -3772,16 +3772,22 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false), nil
 }
 
+// trackTimeout bounds the inspections of a call that only looks the container up.
+var trackTimeout = 10 * time.Second
+
 // trackLocked records in ps the Pod's running container and returns it, or nil when
 // none runs. seen was inspected before the wait for ps.mu, whose holder can have
 // replaced it since: it is inspected again unless ps knows it, so that a dead id
-// never takes the place of the container's. Caller must hold ps.mu.
+// never takes the place of the container's. Caller must hold ps.mu, by ps.lock with
+// its ctx: a teardown ends the inspection, and the container goes.
 func (m *SandboxManager) trackLocked(ctx context.Context, ps *podState, pod model.Pod, seen *ContainerInspect) (*ContainerInspect, error) {
 	if ps.containerID == seen.ID {
 		return seen, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, trackTimeout)
+	defer cancel()
 	insp, err := m.inspectPodContainer(ctx, pod)
-	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
+	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) || (err != nil && ps.tearingDown()) {
 		return nil, nil
 	}
 	if err != nil {
@@ -5383,7 +5389,9 @@ echo "$count"
 // resolveRunningContainerID returns the running container ID for pod (or "" if
 // reaped/stopped), recording it on ps so the reaper knows about it.
 func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod model.Pod) (string, error) {
-	insp, err := m.inspectPodContainer(ctx, pod)
+	ictx, cancel := context.WithTimeout(ctx, trackTimeout)
+	defer cancel()
+	insp, err := m.inspectPodContainer(ictx, pod)
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -5394,8 +5402,8 @@ func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod mode
 		return "", nil
 	}
 	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
 	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil || insp == nil {
 		return "", err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,6 +128,101 @@ func TestDeadIDDoesNotCostTheContainer(t *testing.T) {
 		if c := h.f.getContainer(PodContainerName(h.pod)); c == nil || ps.containerID != cid {
 			t.Errorf("%s: tracked %q, want %q; container there: %v", what, ps.containerID, cid, c != nil)
 		}
+	}
+}
+
+// TestATeardownDoesNotWaitForARead: the engine hangs on the inspection under ps.mu. A
+// delete ends it, and so does its own limit.
+func TestATeardownDoesNotWaitForARead(t *testing.T) {
+	defer func(d time.Duration) { trackTimeout = d }(trackTimeout)
+	for what, read := range containerReads {
+		for _, deleted := range []bool{true, false} {
+			t.Run(what, func(t *testing.T) {
+				trackTimeout = 20 * time.Second
+				if !deleted {
+					trackTimeout = 300 * time.Millisecond
+				}
+				h := newBootHarness(t)
+				h.g.gated = false
+				h.start()
+				ps := h.m.getPodState(podKey(h.pod))
+				ps.mu.Lock()
+				ps.containerID = "other"
+				ps.mu.Unlock()
+				hung, free := make(chan struct{}), make(chan struct{})
+				var n atomic.Int32
+				h.f.mu.Lock()
+				h.f.requestHook = func(_, path string) int {
+					if strings.HasSuffix(path, "/containers/"+PodContainerName(h.pod)+"/json") && n.Add(1) == 2 {
+						close(hung)
+						<-free
+					}
+					return 0
+				}
+				h.f.mu.Unlock()
+				var once sync.Once
+				release := func() { once.Do(func() { close(free) }) }
+				defer release()
+				defer time.AfterFunc(5*time.Second, release).Stop() // else a failure hangs
+				done := make(chan error, 1)
+				go func() { _, err := read(h.m, h.pod); done <- err }()
+				<-hung
+				start := time.Now()
+				if deleted {
+					if err := h.m.RemovePodResources(context.Background(), h.pod, true); err != nil {
+						t.Error(err)
+					}
+				}
+				err := <-done
+				if d := time.Since(start); d > 4*time.Second {
+					t.Errorf("it took %v", d)
+				}
+				if (err == nil) != deleted {
+					t.Errorf("read: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestDeadIDAndAnotherInstancesContainer: the container that has the Pod's name is
+// neither taken nor removed when it is another Ratchet's.
+func TestDeadIDAndAnotherInstancesContainer(t *testing.T) {
+	h := newBootHarness(t)
+	h.g.gated = false
+	h.start()
+	h.m.cfg.InstanceID = "ours"
+	name := PodContainerName(h.pod)
+	h.f.mu.Lock()
+	c := h.f.containers[name]
+	if c.labels == nil {
+		c.labels = map[string]string{}
+	}
+	c.labels[InstanceLabel] = "theirs"
+	h.f.mu.Unlock()
+	ps := h.m.getPodState(podKey(h.pod))
+	ctx := context.Background()
+	calls := map[string]func(){
+		"write":  func() { _, _ = h.m.WriteFileBytesIfActive(ctx, h.pod, "/workspace/x", []byte("x")) },
+		"ensure": func() { _ = h.m.EnsurePodResources(ctx, h.pod) },
+		"reap":   func() { h.m.reapPod(ctx, ps) },
+	}
+	for what, read := range containerReads {
+		calls[what] = func() { _, _ = read(h.m, h.pod) }
+	}
+	for what, call := range calls {
+		ps.mu.Lock()
+		ps.containerID = "dead"
+		ps.mu.Unlock()
+		call()
+		if h.f.getContainer(name) == nil {
+			t.Fatalf("%s removed it", what)
+		}
+		ps.mu.Lock()
+		if ps.containerID == c.id {
+			t.Errorf("%s took it", what)
+		}
+		ps.mu.Unlock()
 	}
 }
 
