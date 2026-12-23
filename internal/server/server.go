@@ -4168,24 +4168,19 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stage the versioned Pod metadata & chat-history manifest inside the archive
-	// so both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
+	// The versioned Pod metadata & chat-history manifest goes into the archive so
+	// both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
 	// manifest build failure still exports a workspace-only archive.
-	if manifestJSON, merr := s.buildPodArchiveManifest(r.Context(), pod); merr == nil && len(manifestJSON) > 0 {
-		if _, werr := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, podArchiveManifestPath, bytes.NewReader(manifestJSON)); werr != nil {
-			log.Printf("ratchet [WARN] export: stage manifest: %s", werr)
-		}
+	manifest, merr := s.buildPodArchiveManifest(r.Context(), pod)
+	if merr != nil {
+		log.Printf("ratchet [WARN] export: the archive has no Pod settings: %s", merr)
+		manifest = nil
 	}
 
 	filename := s.exportArchiveFilename(r, pod.Slug, time.Now())
 	lw := &lazyArchiveResponseWriter{ResponseWriter: w, filename: filename}
 
-	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, lw)
-	// Best-effort unlink so the manifest never lingers in live /workspace (the
-	// export script also unlinks it; this covers fake/test sandboxes too).
-	if s.deps.Sandbox != nil {
-		_, _ = s.deps.Sandbox.RunBash(r.Context(), model.BashRequest{Pod: pod, Command: "rm -f " + podArchiveManifestPath, Cwd: "/workspace"})
-	}
+	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, manifest, lw)
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}

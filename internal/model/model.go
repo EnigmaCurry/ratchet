@@ -1342,7 +1342,8 @@ type SandboxManager interface {
 	// OpenWorkspaceFileRange streams bytes [offset, offset+length) of a regular
 	// /workspace file without buffering it; Close (or ctx cancel) aborts the stream.
 	OpenWorkspaceFileRange(ctx context.Context, pod Pod, path string, offset, length int64) (io.ReadCloser, error)
-	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
+	// ExportWorkspace7z packs /workspace; manifest is the Pod's own (nil: none).
+	ExportWorkspace7z(ctx context.Context, pod Pod, manifest []byte, dst io.Writer) error
 	// ImportWorkspace7z extracts a .7z archive into /workspace. apply gets the
 	// archive's manifest before anything is extracted; its error ends the import.
 	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) error) error

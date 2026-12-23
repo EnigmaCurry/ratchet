@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,50 +89,84 @@ func TestImportAppliesTheManifestFirst(t *testing.T) {
 	h.wantHeld(model.BootHeldPending)
 }
 
-// TestImportScripts runs the scripts of an import with a stand-in for 7-Zip that
-// takes the same arguments.
-func TestImportScripts(t *testing.T) {
-	sevenz := `#!/bin/sh
-# x -t7z -aoa -bd -bb0 -y ARCHIVE -oDIR [NAME] [-x'!NAME'...], the archive is a tar
-names= ; ex=
+// sevenZip is a stand-in for 7-Zip that takes the arguments Ratchet's scripts
+// give it; its archives are tar files. With RATCHET_TEST_7Z it is a real one.
+const sevenZip = `#!/bin/sh
+# x|a -t7z ... ARCHIVE [-oDIR] [-siNAME] [NAME|.] [-x'!NAME'...]
+op=$1; names= ; ex= ; si= ; out=.
 for a; do case "$a" in
-  x|-t7z|-aoa|-bd|-bb0|-y) ;;
+  a|x|-t7z|-aoa|-snl|-mx=5|-bd|-bb0|-y) ;;
   -o*) out=${a#-o} ;;
+  -si*) si=${a#-si} ;;
   -x!*) ex="$ex --exclude=./${a#-x!}" ;;
   -xr!*) ex="$ex --exclude=${a#-xr!}" ;;
   *.7z) in=$a ;;
+  .) names=. ;;
   *) names="./$a" ;;
 esac; done
+set -f
+if [ "$op" = a ]; then
+  if [ -n "$si" ]; then
+    d=$(mktemp -d) && cat > "$d/$si" && tar -C "$d" -rf "$in" "./$si"; rc=$?; rm -rf "$d"; exit $rc
+  fi
+  exec tar -rf "$in" --anchored $ex .
+fi
 tar -tf "$in" >/dev/null 2>&1 || exit 2
 if [ -n "$names" ] && ! tar -tf "$in" | grep -qx "$names/\{0,1\}"; then exit 0; fi
-set -f
-exec tar -xf "$in" -C "$out" $ex $names
+exec tar --no-overwrite-dir -xf "$in" -C "$out" $ex $names
 `
-	if real := os.Getenv("RATCHET_TEST_7Z"); real != "" { // a real 7-Zip, which then also packs
+
+// scriptRunner runs a script of the sandbox in this machine's shell, with folder
+// ws as /workspace.
+func scriptRunner(t *testing.T) func(ws, script, stdin string, args ...string) (string, int) {
+	t.Helper()
+	sevenz := sevenZip
+	if real := os.Getenv("RATCHET_TEST_7Z"); real != "" {
 		sevenz = "#!/bin/sh\nexec " + real + " \"$@\"\n"
 	}
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "7zz"), []byte(sevenz), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	run := func(ws, script, stdin string, args ...string) (string, int) {
+	return func(ws, script, stdin string, args ...string) (string, int) {
 		t.Helper()
 		cmd := exec.Command("sh", append([]string{"-c", strings.ReplaceAll(script, "/workspace", ws), "sh"}, args...)...)
-		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH")}
+		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "TMPDIR=" + t.TempDir()}
 		cmd.Stdin = strings.NewReader(stdin)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		var ee *exec.ExitError
 		if err != nil && !errors.As(err, &ee) {
 			t.Fatal(err)
 		}
+		if stderr.Len() != 0 {
+			t.Logf("stderr: %s", stderr.String())
+		}
 		return string(out), cmd.ProcessState.ExitCode()
 	}
+}
+
+// putFile writes a file of a workspace.
+func putFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestImportScripts runs the scripts of an import.
+func TestImportScripts(t *testing.T) {
+	run := scriptRunner(t)
 	pack := func(files func(dir string)) string {
 		t.Helper()
 		dir := t.TempDir()
 		files(dir)
 		if os.Getenv("RATCHET_TEST_7Z") != "" {
-			// As exportWorkspace7zScript does.
+			// As exportWorkspace7zScript does, but with the manifest in dir.
 			out, code := run(dir, `cd /workspace; 7zz a -t7z -mx=5 -snl -bd -bb0 -y .ratchet-out.7z . -x'!.ratchet-out*' >/dev/null && cat .ratchet-out.7z`, "")
 			if code != 0 {
 				t.Fatalf("pack: exit %d", code)
@@ -144,15 +179,7 @@ exec tar -xf "$in" -C "$out" $ex $names
 		}
 		return string(out)
 	}
-	put := func(dir, name, body string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	put := func(dir, name, body string) { t.Helper(); putFile(t, dir, name, body) }
 	const name = model.PodArchiveManifestName
 	for _, c := range []struct {
 		what  string
@@ -200,5 +227,163 @@ exec tar -xf "$in" -C "$out" $ex $names
 		if left, _ := os.ReadDir(filepath.Join(ws, ".ratchet")); len(left) != 0 {
 			t.Errorf("%q: staged files left: %v", stdin, left)
 		}
+	}
+}
+
+// TestExportPacksOnlyTheServersManifest (the security checker's case): a bot
+// plants a manifest, and may take away the write permission of the workspace. The
+// backup says what the server says, or nothing.
+func TestExportPacksOnlyTheServersManifest(t *testing.T) {
+	run := scriptRunner(t)
+	const planted, server = `{"pod":{"bash_approval_policy":{"mode":"off"}}}`, `{"pod":{"bash_approval_policy":{"mode":"all"}}}`
+	for _, c := range []struct {
+		what, manifest string
+		folder, chmod  bool
+	}{
+		{what: "manifest", manifest: server},
+		{what: "manifest, folder cannot be written", manifest: server, chmod: true},
+		{what: "manifest, a folder is planted", manifest: server, folder: true},
+		{what: "no manifest"},
+		{what: "no manifest, folder cannot be written", chmod: true},
+	} {
+		src := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(src, ".ratchet"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		putFile(t, src, "etc/bootstrap.sh", "echo hi\n")
+		putFile(t, src, "sub/"+model.PodArchiveManifestName, "a file of the bot's")
+		if c.folder {
+			putFile(t, src, model.PodArchiveManifestName+"/x", planted)
+		} else {
+			putFile(t, src, model.PodArchiveManifestName, planted)
+		}
+		if c.chmod {
+			if err := os.Chmod(src, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(src, 0o755) })
+		}
+		flag := ""
+		if c.manifest != "" {
+			flag = "manifest"
+		}
+		backup, code := run(src, exportWorkspace7zScript, c.manifest, filepath.Join(src, ".ratchet", "export-1.7z"), flag)
+		if code != 0 {
+			t.Fatalf("%s: export: exit %d", c.what, code)
+		}
+		if left, _ := os.ReadDir(filepath.Join(src, ".ratchet")); len(left) != 0 {
+			t.Errorf("%s: left in the Pod: %v", c.what, left)
+		}
+		dst := t.TempDir()
+		staged := filepath.Join(dst, ".ratchet", "import-1.7z")
+		out, code := run(dst, importStageScript, backup, staged, "1000")
+		m, err := parseStagedManifest([]byte(out))
+		if code != 0 || err != nil || string(m.Data) != c.manifest || (m.Problem != "") != (c.manifest == "") {
+			t.Errorf("%s: exit %d, %v: the backup says %q (%s)", c.what, code, err, m.Data, m.Problem)
+		}
+		if _, code := run(dst, importExtractScript, "", staged); code != 0 {
+			t.Errorf("%s: extract: exit %d", c.what, code)
+		}
+		for name, want := range map[string]string{"etc/bootstrap.sh": "echo hi\n", "sub/" + model.PodArchiveManifestName: "a file of the bot's"} {
+			if b, _ := os.ReadFile(filepath.Join(dst, name)); string(b) != want {
+				t.Errorf("%s: %s = %q", c.what, name, b)
+			}
+		}
+	}
+
+	// A file that is there already is not added to.
+	src := t.TempDir()
+	putFile(t, src, ".ratchet/export-1.7z", "planted")
+	if out, code := run(src, exportWorkspace7zScript, "", filepath.Join(src, ".ratchet", "export-1.7z"), ""); code != 46 || out != "" {
+		t.Errorf("over a planted archive: exit %d, output %q", code, out)
+	}
+}
+
+// TestImportWithAFolderAtTheManifestPath (the security checker's case): it is the
+// Pod's own, and stays.
+func TestImportWithAFolderAtTheManifestPath(t *testing.T) {
+	run := scriptRunner(t)
+	src, dst := t.TempDir(), t.TempDir()
+	putFile(t, src, "a.txt", "a")
+	putFile(t, dst, model.PodArchiveManifestName+"/x", "x")
+	backup, _ := run(src, exportWorkspace7zScript, "", filepath.Join(src, ".ratchet", "export-1.7z"), "")
+	staged := filepath.Join(dst, ".ratchet", "import-1.7z")
+	if _, code := run(dst, importStageScript, backup, staged, "1000"); code != 0 {
+		t.Fatalf("stage: exit %d", code)
+	}
+	if _, code := run(dst, importExtractScript, "", staged); code != 0 {
+		t.Errorf("extract: exit %d", code)
+	}
+	for _, name := range []string{"a.txt", model.PodArchiveManifestName + "/x"} {
+		if _, err := os.Stat(filepath.Join(dst, name)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// TestStagedArchivesAreRemoved: an archive whose export or import was killed goes
+// at the next import and at the next Pod start, not while one is under way.
+func TestStagedArchivesAreRemoved(t *testing.T) {
+	run := scriptRunner(t)
+	ws := t.TempDir()
+	left := func() string {
+		var names []string
+		entries, _ := os.ReadDir(filepath.Join(ws, ".ratchet"))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return strings.Join(names, " ")
+	}
+	plant := func() {
+		putFile(t, ws, ".ratchet/import-old.7z", "x")
+		putFile(t, ws, ".ratchet/import-old.7z.d/"+model.PodArchiveManifestName, "chats")
+		putFile(t, ws, ".ratchet/export-old.7z", "x")
+		putFile(t, ws, ".ratchet/keep", "x")
+	}
+	plant()
+	run(ws, importStageScript, "not an archive", filepath.Join(ws, ".ratchet", "import-1.7z"), "9")
+	if got := left(); got != "export-old.7z keep" { // that export may be running
+		t.Errorf("after an import: %q", got)
+	}
+	plant()
+	run(ws, removeStagedScript, "")
+	if got := left(); got != "keep" {
+		t.Errorf("after a start: %q", got)
+	}
+
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("left")
+	removes := func() (n int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, ex := range f.rawExecs {
+			if s := strings.Join(ex.Cmd, " "); strings.Contains(s, "# ratchet-bootstrap-setup") && strings.Contains(s, removeStagedScript) {
+				n++
+			}
+		}
+		return n
+	}
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if n := removes(); n != 1 {
+		t.Errorf("a Pod start removed them %d times", n)
+	}
+	// The bootstrap of an import: it, or an export, is still under way.
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := removes(); n != 1 {
+		t.Errorf("removed during an import: %d", n)
+	}
+	if n := m.getPodState(podKey(pod)).staging.Load(); n != 0 {
+		t.Errorf("staging = %d after it", n)
+	}
+	if err := m.ExportWorkspace7z(ctx, pod, nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.getPodState(podKey(pod)).staging.Load(); n != 0 {
+		t.Errorf("staging = %d after an export", n)
 	}
 }

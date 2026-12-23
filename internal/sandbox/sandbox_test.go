@@ -1825,7 +1825,7 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		f.mu.Unlock()
 		return "", "", 0
 	}
-	if strings.Contains(script, "export-$$.7z") {
+	if strings.Contains(script, "# ratchet-export") {
 		f.mu.Lock()
 		missing := f.sevenzMissing
 		out := append([]byte(nil), f.sevenzOutput...)
@@ -3721,7 +3721,7 @@ func TestExportWorkspace7z(t *testing.T) {
 	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
 	pod := testPod("secret")
 	pod.Encrypted = true
-	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != model.ErrPodLocked {
+	if err := m.ExportWorkspace7z(ctx, pod, nil, io.Discard); err != model.ErrPodLocked {
 		t.Fatalf("expected ErrPodLocked, got %v", err)
 	}
 	f.mu.Lock()
@@ -3743,7 +3743,7 @@ func TestExportWorkspace7z(t *testing.T) {
 	f.mu.Unlock()
 
 	var dst bytes.Buffer
-	if err := m.ExportWorkspace7z(ctx, pod, &dst); err != nil {
+	if err := m.ExportWorkspace7z(ctx, pod, nil, &dst); err != nil {
 		t.Fatalf("ExportWorkspace7z unlocked: %v", err)
 	}
 	if !bytes.Equal(dst.Bytes(), want) {
@@ -3755,7 +3755,7 @@ func TestExportWorkspace7z(t *testing.T) {
 	f.sevenzMissing = true
 	f.mu.Unlock()
 	dst.Reset()
-	err := m.ExportWorkspace7z(ctx, pod, &dst)
+	err := m.ExportWorkspace7z(ctx, pod, nil, &dst)
 	if err == nil || !strings.Contains(err.Error(), "exit 45") {
 		t.Fatalf("expected exit 45 error, got %v", err)
 	}
@@ -4374,7 +4374,7 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 	if _, err := m.ListWorkspaceDir(ctx, pod, "/workspace"); err != nil {
 		t.Fatalf("ListWorkspaceDir: %v", err)
 	}
-	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != nil {
+	if err := m.ExportWorkspace7z(ctx, pod, nil, io.Discard); err != nil {
 		t.Fatalf("ExportWorkspace7z: %v", err)
 	}
 	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive"), nil); err != nil {

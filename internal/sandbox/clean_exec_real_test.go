@@ -315,7 +315,7 @@ printf 'import sys; sys.path.insert(0, "/workspace")\n' > ` + site + `/aa-path.p
 	}
 	var archive bytes.Buffer
 	step("ExportWorkspace7z", func(ctx context.Context) error {
-		return m.ExportWorkspace7z(ctx, pod, &archive)
+		return m.ExportWorkspace7z(ctx, pod, nil, &archive)
 	})
 	if archive.Len() < 32 || !bytes.HasPrefix(archive.Bytes(), []byte("7z\xbc\xaf\x27\x1c")) {
 		t.Fatalf("export is not a 7z archive (%d bytes)", archive.Len())

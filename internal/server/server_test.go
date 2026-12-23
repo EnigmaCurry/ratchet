@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image/png"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -688,12 +689,6 @@ func (f *fakeSandbox) PodVolumeUsage(_ context.Context, pod model.Pod, user stri
 func (f *fakeSandbox) RunBash(_ context.Context, req model.BashRequest) (model.BashResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// Best-effort emulate the manifest unlink command used by import/export.
-	if strings.Contains(req.Command, ".ratchet-pod-archive.json") && strings.Contains(req.Command, "rm -f") {
-		delete(f.bytes, "/workspace/.ratchet-pod-archive.json")
-		delete(f.workspaceFiles, "/workspace/.ratchet-pod-archive.json")
-		delete(f.uploadedFiles, req.Pod.ID+":"+"/workspace/.ratchet-pod-archive.json")
-	}
 	return model.BashResult{}, nil
 }
 func (f *fakeSandbox) ManageProcess(context.Context, model.Pod, string, string, int) (string, error) {
@@ -903,15 +898,20 @@ func (f *fakeSandbox) ReadWorkspaceFile(_ context.Context, _ model.Pod, path str
 	}, nil
 }
 func (f *fakeSandbox) WriteFile(context.Context, model.Pod, string, string) error { return nil }
-func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, dst io.Writer) error {
+func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, manifest []byte, dst io.Writer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.exportErr != nil {
 		return f.exportErr
 	}
 	data := f.exportBytes
-	if data == nil && len(f.workspaceFiles) > 0 {
-		b, err := json.Marshal(f.workspaceFiles)
+	if data == nil && (len(f.workspaceFiles) > 0 || manifest != nil) {
+		files := maps.Clone(f.workspaceFiles)
+		delete(files, "/workspace/"+model.PodArchiveManifestName)
+		if manifest != nil {
+			files["/workspace/"+model.PodArchiveManifestName] = manifest
+		}
+		b, err := json.Marshal(files)
 		if err != nil {
 			return err
 		}

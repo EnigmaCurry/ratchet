@@ -934,7 +934,7 @@ func (s *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, rem
 func (s *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, oldName, newName string) error {
 	return nil
 }
-func (s *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
+func (s *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, _ []byte, dst io.Writer) error {
 	return nil
 }
 func (s *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, _ func(context.Context, model.ArchiveManifest) error) error {

@@ -296,7 +296,10 @@ type podState struct {
 	// bootPending is set when bootstrap failed on a fresh boot of
 	// containerID (backlog #126), which is kept running so the bot can
 	// still fix /workspace/etc/bootstrap.sh; see resumePendingBootLocked.
-	bootPending   *pendingBoot
+	bootPending *pendingBoot
+	// staging counts the exports and imports whose archive can be in
+	// /workspace/.ratchet; without one, bootstrap removes what is there.
+	staging       atomic.Int32
 	fwContainerID string
 	fwPolicyJSON  string
 	activeTurns   int
@@ -1321,7 +1324,11 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	// server-side script under ps.mu, so its sh, mkdir, chmod, ssh-agent,
 	// mise... resolve through the fixed PATH, never the bot's ~/.local/bin
 	// (backlog #121).
-	ec := userShellExec(bootstrapSetup(gate != nil))
+	setup := bootstrapSetup(gate != nil)
+	if m.getPodState(podKey(pod)).staging.Load() == 0 {
+		setup = removeStagedScript + setup
+	}
+	ec := userShellExec(setup)
 	ec.AttachStdout, ec.AttachStderr = true, true
 	sctx, scancel := context.WithTimeout(ctx, bootstrapSetupTimeout)
 	stdout, stderr, code, err := m.execInContainer(sctx, containerID, ec, false)
@@ -1506,6 +1513,10 @@ var bootstrapSkeletonScript = "# ratchet-bootstrap-setup\n" +
 	"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
 	loginProfileScript + " ; " +
 	sshAgentScript
+
+// removeStagedScript removes the archives that an export or import left when
+// Ratchet or the container was killed: they hold the Pod's chats and settings.
+const removeStagedScript = "rm -rf /workspace/.ratchet/import-* /workspace/.ratchet/export-* 2>/dev/null ; "
 
 const bootstrapReshimScript = "if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml && c=$(mktemp -d); then " +
 	"t=; command -v timeout >/dev/null && t=\"timeout -s KILL 20\"; " +
@@ -2662,13 +2673,11 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 	}, nil
 }
 
-// exportWorkspace7zScript archives the Pod's /workspace into a single .7z file.
-// 7z cannot stream to stdout with -so (the 7z format seeks back to offset 0 to
-// write its 32-byte Start Header), so the archive is written to a temp file
-// INSIDE /workspace/.ratchet (within the encrypted gocryptfs mount for encrypted
-// Pods) and then `cat` to stdout only after the archive is fully written. This
-// guarantees 0 bytes reach dst when 7zip is missing (exit 45) or fails (exit 46).
-const exportWorkspace7zScript = `set -eu
+// find7zSh starts the scripts of an export and an import: it finds 7-Zip and
+// takes the path of the staged archive, $1. That is inside /workspace/.ratchet, so
+// encrypted Pods keep every staged byte inside the encrypted gocryptfs mount
+// (never host /tmp).
+const find7zSh = `set -eu
 if command -v 7zz >/dev/null 2>&1; then
   SEVENZ=7zz
 elif command -v 7z >/dev/null 2>&1; then
@@ -2677,14 +2686,36 @@ else
   echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
   exit 45
 fi
-mkdir -p /workspace/.ratchet
-find /workspace/.ratchet -maxdepth 1 -name 'export-*.7z' -mmin +60 -delete 2>/dev/null || true
-tmp="/workspace/.ratchet/export-$$.7z"
-trap 'rm -f "$tmp" /workspace/.ratchet-pod-archive.json' EXIT INT TERM
+tmp="$1"
+`
+
+// exportWorkspace7zScript archives the Pod's /workspace into a single .7z file.
+// 7z cannot stream to stdout with -so (the 7z format seeks back to offset 0 to
+// write its 32-byte Start Header), so the archive is written to a temp file
+// first, and then `cat` to stdout only after the archive is fully written. This
+// guarantees 0 bytes reach dst when 7zip is missing (exit 45) or fails (exit 46).
+//
+// The Pod's manifest comes over stdin when $2 is "manifest", and goes into the
+// archive without being a file in the workspace. A file at its path there is
+// never packed: a bot could have written it, and choose what the backup says of
+// the approval mode.
+const exportWorkspace7zScript = `# ratchet-export
+` + find7zSh + `mkdir -p /workspace/.ratchet
+find /workspace/.ratchet -maxdepth 1 -name 'export-*' -mmin +60 -delete 2>/dev/null || true
+trap 'rm -f "$tmp" "$tmp.tmp"' EXIT INT TERM
+if [ -e "$tmp" ] || [ -L "$tmp" ]; then
+  echo "$tmp exists" >&2
+  exit 46
+fi
 cd /workspace
+if [ "$2" = manifest ]; then
+  "$SEVENZ" a -t7z -mx=5 -bd -bb0 -y "$tmp" -si` + model.PodArchiveManifestName + ` >/dev/null 2>&1 || {
+    echo "7z archive creation failed (Pod settings)" >&2
+    exit 46
+  }
+fi
 rc=0
-"$SEVENZ" a -t7z -mx=5 -snl -bd -bb0 -y "$tmp" . -x'!.ratchet' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
-rm -f /workspace/.ratchet-pod-archive.json 2>/dev/null || true
+"$SEVENZ" a -t7z -mx=5 -snl -bd -bb0 -y "$tmp" . -x'!.ratchet' -x'!` + model.PodArchiveManifestName + `' -xr'!*.ratchet-tmp-*' </dev/null >/dev/null 2>&1 || rc=$?
 if [ "$rc" -gt 1 ] || [ ! -s "$tmp" ]; then
   echo "7z archive creation failed (exit $rc)" >&2
   exit 46
@@ -2715,8 +2746,9 @@ func (c *cappedBuffer) String() string { return c.buf.String() }
 // ExportWorkspace7z streams a `.7z` archive of the Pod's /workspace into dst.
 // Locked encrypted Pods return ErrPodLocked without booting a container. The
 // container ID is resolved under the per-pod lock but the lock is released
-// before the long-running StartExecStream call.
-func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
+// before the long-running StartExecStream call. manifest is the Pod's manifest
+// (model.PodArchiveManifestName); without one the archive has none.
+func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, manifest []byte, dst io.Writer) error {
 	if dst == nil {
 		dst = io.Discard
 	}
@@ -2724,21 +2756,29 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
 	containerID, err := m.ensureLocked(lctx, ps, pod)
+	ps.staging.Add(1)
 	unlock()
+	defer ps.staging.Add(-1)
 	if err != nil {
 		return err
 	}
 
+	args := []string{"sh", "-c", exportWorkspace7zScript, "sh", "/workspace/.ratchet/export-" + uuid.NewString() + ".7z", ""}
+	var stdin io.Reader
+	if len(manifest) > 0 {
+		args[len(args)-1], stdin = "manifest", bytes.NewReader(manifest)
+	}
 	execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
+		AttachStdin:  stdin != nil,
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "sh", "-c", exportWorkspace7zScript))
+	}, nil, args...))
 	if err != nil {
 		return err
 	}
 
 	stderr := &cappedBuffer{cap: 8 << 10}
-	code, err := m.docker.StartExecStream(ctx, execID, nil, dst, stderr)
+	code, err := m.docker.StartExecStream(ctx, execID, stdin, dst, stderr)
 	if err != nil {
 		return err
 	}
@@ -2751,33 +2791,22 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 
 // The import of a `.7z` archive takes two scripts, so that the server can apply
 // the approval mode the archive was made with before any of its files is in the
-// workspace (ImportWorkspace7z). Both get the staged archive's path as $1. It is
-// inside /workspace/.ratchet, so encrypted Pods keep every staged byte inside
-// the encrypted gocryptfs mount (never host /tmp). Errors go to stderr only.
+// workspace (ImportWorkspace7z). Errors go to stderr only.
 //
 // Exit codes: 45 = no 7zz/7z binary, 47 = empty archive, 46 = extraction failed
 // (7-Zip exit 0 = OK, 1 = non-fatal warning, >1 = error).
-const find7zSh = `set -eu
-if command -v 7zz >/dev/null 2>&1; then
-  SEVENZ=7zz
-elif command -v 7z >/dev/null 2>&1; then
-  SEVENZ=7z
-else
-  echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
-  exit 45
-fi
-tmp="$1"
-`
 
 // importStageScript stages the archive from stdin and prints what it says of the
 // Pod's settings: "none" (no manifest), "bad" (it is not a regular file), "big"
-// (more than $2 bytes), or "file SIZE" and the manifest. Nothing is written to
-// stdout while `cat > "$tmp"` is reading stdin, so full-duplex socket
+// (more than $2 bytes), or "file SIZE" and the manifest. What an import that was
+// killed left is removed first: the server runs one at a time per Pod. Nothing is
+// written to stdout while `cat > "$tmp"` is reading stdin, so full-duplex socket
 // backpressure cannot deadlock the upload. The staged archive stays only when
 // this succeeds.
 const importStageScript = `# ratchet-import-stage
 ` + find7zSh + `mkdir -p /workspace/.ratchet
-find /workspace/.ratchet -maxdepth 1 \( -name 'import-*.7z' -o -name 'export-*.7z' \) -mmin +60 -delete 2>/dev/null || true
+rm -rf /workspace/.ratchet/import-*
+find /workspace/.ratchet -maxdepth 1 -name 'export-*' -mmin +60 -delete 2>/dev/null || true
 trap 'rm -rf "$tmp" "$tmp.d"' EXIT INT TERM
 cat > "$tmp"
 if [ ! -s "$tmp" ]; then
@@ -2817,7 +2846,8 @@ const importExtractScript = `# ratchet-import-extract
 ` + find7zSh + `trap 'rm -f "$tmp"' EXIT INT TERM
 rc=0
 "$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o/workspace -x'!.ratchet' -x'!.ratchet/*' -x'!` + model.PodArchiveManifestName + `' -xr'!*.ratchet-tmp-*' </dev/null >/dev/null 2>&1 || rc=$?
-rm -f "$tmp" "/workspace/` + model.PodArchiveManifestName + `"
+rm -f "$tmp"
+rm -f "/workspace/` + model.PodArchiveManifestName + `" 2>/dev/null || true # can be a folder of the Pod's
 if [ "$rc" -gt 1 ]; then
   echo "7z archive extraction failed (exit $rc)" >&2
   exit 46
@@ -2868,7 +2898,9 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	lctx, unlock := ps.lock(ctx)
 	ps.pod = pod
 	containerID, err := m.ensureLocked(lctx, ps, pod)
+	ps.staging.Add(1)
 	unlock()
+	defer ps.staging.Add(-1)
 	if err != nil {
 		return err
 	}
