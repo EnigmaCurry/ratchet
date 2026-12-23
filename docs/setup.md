@@ -146,8 +146,10 @@ holds the server certificate followed by any intermediates.
   ratchet` with Podman). If the new pair does not load, Ratchet keeps serving
   the old one until it restarts. In the other TLS modes a service only logs
   `SIGHUP`, while a server started in a terminal shuts down when that terminal
-  is closed. No mode re-reads the environment file on `SIGHUP`; restart Ratchet
-  for that.
+  is closed. A container with a TTY (`docker run -t`, or `tty: true` in Compose)
+  counts as a terminal, so there `docker kill -s HUP` stops Ratchet in those
+  modes. No mode re-reads the environment file on `SIGHUP`; restart Ratchet for
+  that.
 
 **Docker Compose.** The files live in the `ratchet-data` volume, which the first
 install creates. So install once with `RATCHET_TLS_MODE=selfsigned`, then copy the

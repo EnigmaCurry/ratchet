@@ -66,9 +66,9 @@ func NewManager(cfg config.Config) *Manager {
 // files mode it always reloads the certificate files. The other modes have
 // nothing to reload: there it calls terminalClosed, which is set when the
 // server runs in a terminal and should stop with it, or only logs when
-// terminalClosed is nil (a service, a container, nohup). The caller registers
-// hup with signal.Notify, which is what keeps SIGHUP from ending the process,
-// and does so before the slow parts of start-up, so this may run before Serve.
+// terminalClosed is nil (a service, a container). The caller registers hup with
+// signal.Notify, which is what keeps SIGHUP from ending the process, and does
+// so before the slow parts of start-up, so this may run before Serve.
 func (m *Manager) HandleSIGHUP(hup <-chan os.Signal, terminalClosed func()) {
 	mode := m.cfg.EffectiveTLSMode()
 	for range hup {

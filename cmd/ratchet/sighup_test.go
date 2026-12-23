@@ -16,13 +16,17 @@ import (
 	"time"
 )
 
-// TestServeProcess is not a test: startServe runs it in a child process to get
-// the real main().
+// TestServeProcess is not a test: startServe and others run it in a child
+// process to get the real main(), as `ratchet serve` or with the arguments in
+// RATCHET_TEST_ARGS.
 func TestServeProcess(t *testing.T) {
 	if os.Getenv("RATCHET_TEST_SERVE_PROCESS") != "1" {
 		t.Skip("helper process for startServe")
 	}
 	os.Args = []string{"ratchet", "serve"}
+	if args := os.Getenv("RATCHET_TEST_ARGS"); args != "" {
+		os.Args = append(os.Args[:1], strings.Fields(args)...)
+	}
 	main()
 	os.Exit(0)
 }

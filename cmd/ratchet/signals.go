@@ -11,23 +11,28 @@ import (
 
 // catchServeSignals keeps SIGHUP and SIGPIPE from killing the server. It
 // returns the channel SIGHUP arrives on and what to do when the server's
-// terminal is closed, nil when it does not run in one.
-func catchServeSignals() (hup <-chan os.Signal, terminalClosed func()) {
-	// Started with SIGHUP ignored (nohup) means it must outlive the terminal,
-	// even where nohup leaves stdin on it. Check before Notify changes it.
-	if !signal.Ignored(syscall.SIGHUP) && runsInTerminal(os.Stdin, os.Stderr) {
-		terminalClosed = stopLikeSIGTERM
-	}
-	hupCh := make(chan os.Signal, 1)
-	signal.Notify(hupCh, syscall.SIGHUP)
-
+// terminal is closed, nil when it does not run in one or must outlive it.
+func catchServeSignals() (hup chan os.Signal, terminalClosed func()) {
 	// Go kills a process that writes to a closed stdout or stderr pipe, so the
 	// next log line would end the server once its log reader is gone. With
 	// SIGPIPE caught the write just fails, and the log package drops the line.
 	// Nothing reads the channel. signal.Ignore would do the same here, but
 	// child processes (ssh, git) would inherit it.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
-	return hupCh, terminalClosed
+
+	hup = make(chan os.Signal, 1)
+	if signal.Ignored(syscall.SIGHUP) {
+		// Started with nohup or the like: SIGHUP cannot kill the server, which
+		// must outlive the terminal even where nohup leaves stdin on it. Leave
+		// the signal ignored, because children inherit that but not a handler:
+		// once caught, closing the terminal would kill running ssh and git.
+		return hup, nil
+	}
+	if runsInTerminal(os.Stdin, os.Stderr) {
+		terminalClosed = stopLikeSIGTERM
+	}
+	signal.Notify(hup, syscall.SIGHUP)
+	return hup, terminalClosed
 }
 
 // runsInTerminal reports whether stdin or stderr is a terminal.
