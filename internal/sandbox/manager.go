@@ -5077,28 +5077,15 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	// Resources labelled for another instance are left, with a warning
-	// (backlog #135); the rest is removed.
-	skipped := func(err error) {
-		if errors.Is(err, ErrForeignInstance) {
-			log.Printf("ratchet [WARN] removing Pod %q: left in place: %v", podKey(pod), err)
-		}
-	}
-	skipped(m.dropContainerLocked(ctx, ps, pod))
-	skipped(m.removePodFirewallLocked(ctx, ps, pod))
-	skipped(m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
+	m.removeResourcesLocked(ctx, ps, pod, removeVolume)
 	if removeVolume {
-		// Exclude volume-usage measurements (cancelling one in flight) so a
-		// helper's bind cannot re-create the volume after it is removed.
-		release := m.lockVolumeUsageForRemoval(ctx, pod)
-		skipped(m.removeOwnedVolume(ctx, PodVolumeName(pod)))
-		release()
+		m.sweepLateCreatesLocked(ps, pod)
 	}
 	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu
 	// lock order) so a concurrent build cannot finish after RemoveImage and
 	// leave an orphaned derived image tag.
 	ps.buildMu.Lock()
-	skipped(m.removeOwnedImage(ctx, PodCustomImageName(pod)))
+	warnForeignLeft(pod, m.removeOwnedImage(ctx, PodCustomImageName(pod)))
 	ps.buildMu.Unlock()
 	ps.cdpPort = 0
 	ps.idleSince = nil
@@ -5106,6 +5093,58 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	resetStatsLocked(ps)
 	m.services().forget(pod)
 	return nil
+}
+
+// warnForeignLeft logs an err that says that a resource is another instance's.
+func warnForeignLeft(pod model.Pod, err error) {
+	if errors.Is(err, ErrForeignInstance) {
+		log.Printf("ratchet [WARN] removing Pod %q: left in place: %v", podKey(pod), err)
+	}
+}
+
+// removeResourcesLocked removes pod's containers, network and, if asked, volume.
+// Resources labelled for another instance are left, with a warning (backlog #135);
+// the rest is removed. Caller must hold ps.mu.
+func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) {
+	warnForeignLeft(pod, m.dropContainerLocked(ctx, ps, pod))
+	warnForeignLeft(pod, m.removePodFirewallLocked(ctx, ps, pod))
+	warnForeignLeft(pod, m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
+	if removeVolume {
+		// Exclude volume-usage measurements (cancelling one in flight) so a
+		// helper's bind cannot re-create the volume after it is removed.
+		release := m.lockVolumeUsageForRemoval(ctx, pod)
+		warnForeignLeft(pod, m.removeOwnedVolume(ctx, PodVolumeName(pod)))
+		release()
+	}
+}
+
+// sweepLateCreatesLocked is for a Pod whose resources a delete just removed: if the
+// engine still has creates for it to answer (lateCreates), what they made is removed
+// once it has, unless the delete was undone. Caller must hold ps.mu.
+func (m *SandboxManager) sweepLateCreatesLocked(ps *podState, pod model.Pod) {
+	late := m.docker.lateCreates(PodContainerName(pod), PodFirewallContainerName(pod), PodCryptHelperName(pod),
+		PodVolumeUsageHelperName(pod), PodNetworkName(pod), PodVolumeName(pod))
+	if len(late) == 0 {
+		return
+	}
+	if podResourceKey(pod) == strings.TrimSpace(pod.Slug) {
+		// By then these can be the resources of a new Pod with the same slug.
+		log.Printf("ratchet [WARN] removing Pod %q: the engine has not answered a create for it; what it still makes is left", podKey(pod))
+		return
+	}
+	go func() {
+		for _, answered := range late {
+			<-answered
+		}
+		ps.mu.Lock()
+		defer ps.mu.Unlock()
+		if ps.checkNotDeleted() == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), reapRemoveTimeout)
+		defer cancel()
+		m.removeResourcesLocked(ctx, ps, pod, true)
+	}()
 }
 
 // UndoPodRemoval lets pod be booted again after RemovePodResources: the Pod

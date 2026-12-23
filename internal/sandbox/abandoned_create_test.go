@@ -175,3 +175,86 @@ func TestAbandonedCreateHasABound(t *testing.T) {
 		t.Errorf("volumes %v", f.volumes)
 	}
 }
+
+// TestLateCreateOfADeletedPodIsSwept: the engine takes longer than the delete waits.
+// What it makes after that goes once it has answered, but not if the Pod stays, nor
+// if its names can be those of another Pod by then.
+func TestLateCreateOfADeletedPodIsSwept(t *testing.T) {
+	defer func(d time.Duration) { createGrace = d }(createGrace)
+	createGrace = 20 * time.Millisecond
+	for _, tc := range []struct {
+		name, what string
+		undo, slug bool
+		left       int
+	}{
+		{"volume", "/volumes/create", false, false, 0},
+		{"network", "/networks/create", false, false, 0},
+		{"firewall", "/containers/create?name=ratchet-fw-", false, false, 0},
+		{"container", "/containers/create?name=ratchet-pod-", false, false, 0},
+		{"the Pod stays", "/volumes/create", true, false, 1},
+		{"named by its slug alone", "/volumes/create", false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := newTestManager(t, "", nil)
+			pod := testPod("late")
+			if !tc.slug {
+				pod.OwnerUserID = "u"
+			}
+			arrived, answer := make(chan struct{}), make(chan struct{})
+			finished := slowEngine(t, m, f, tc.what, func(context.Context) { close(arrived); <-answer })
+			called := make(chan error, 1)
+			go func() { called <- m.EnsurePodResources(context.Background(), pod) }()
+			<-arrived
+			if err := m.RemovePodResources(context.Background(), pod, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-called; !errors.Is(err, context.Canceled) {
+				t.Errorf("start: %v", err)
+			}
+			if tc.undo {
+				m.UndoPodRemoval(pod)
+			}
+			late := m.docker.lateCreates(PodContainerName(pod), PodFirewallContainerName(pod), PodNetworkName(pod), PodVolumeName(pod))
+			if len(late) != 1 {
+				t.Fatalf("%d creates unanswered, want 1", len(late))
+			}
+			left := func() int {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return len(f.containers) + len(f.volumes) + len(f.networks)
+			}
+			if n := left(); n != 0 {
+				t.Fatalf("%d resources before the engine answered", n)
+			}
+			swept := make(chan struct{})
+			f.mu.Lock()
+			f.requestHook = func(method, path string) int {
+				if method == http.MethodDelete && strings.HasPrefix(path, "/volumes/") {
+					close(swept) // the last step of a sweep
+				}
+				return 0
+			}
+			f.mu.Unlock()
+			close(answer)
+			<-finished
+			<-late[0]
+			if tc.left == 0 {
+				select {
+				case <-swept:
+				case <-time.After(10 * time.Second):
+					t.Fatal("no sweep")
+				}
+				waitFor(t, 5*time.Second, "the sweep to end", func() bool { return left() == 0 })
+				return
+			}
+			select {
+			case <-swept:
+				t.Error("swept")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if n := left(); n != tc.left {
+				t.Errorf("%d resources left, want %d", n, tc.left)
+			}
+		})
+	}
+}
