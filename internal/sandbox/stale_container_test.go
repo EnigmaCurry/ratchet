@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -223,6 +224,104 @@ func TestDeadIDAndAnotherInstancesContainer(t *testing.T) {
 			t.Errorf("%s took it", what)
 		}
 		ps.mu.Unlock()
+	}
+}
+
+// TestContainerUseAllAtOnce: reads, writes, reaps, resets and imports, and in every other
+// round a delete: no deadlock, nothing left behind, and the tracked id is the container's.
+func TestContainerUseAllAtOnce(t *testing.T) {
+	ctx := context.Background()
+	for round := range 2 {
+		h := newImportServices(t)
+		h.start()
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		loop := func(f func(i int)) {
+			wg.Go(func() {
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+						f(i)
+						time.Sleep(time.Millisecond)
+					}
+				}
+			})
+		}
+		for _, read := range containerReads {
+			loop(func(int) { _, _ = read(h.m, h.pod) })
+			loop(func(int) { _, _ = read(h.m, h.pod) })
+		}
+		loop(func(int) { _, _ = h.m.WriteFileBytesIfActive(ctx, h.pod, "/workspace/x", []byte("x")) })
+		loop(func(int) { h.m.reapPod(ctx, h.m.getPodState(podKey(h.pod))) })
+		loop(func(int) { _ = h.m.EnsurePodResources(ctx, h.pod) })
+		loop(func(i int) {
+			p := h.pod
+			p.Env = map[string]string{"N": fmt.Sprint(i)}
+			_ = h.m.ResetPodVM(ctx, p)
+			time.Sleep(7 * time.Millisecond)
+		})
+		var okN, badN int
+		var last error
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				err := h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(ctx context.Context, _ model.ArchiveManifest) (model.PodReader, error) {
+					return storedAs(h.pod), h.m.ResetPodVM(ctx, h.pod)
+				})
+				if err != nil {
+					badN, last = badN+1, err
+				} else {
+					okN++
+				}
+			}
+		})
+		time.Sleep(time.Second)
+		count := func() (names []string) {
+			h.f.mu.Lock()
+			defer h.f.mu.Unlock()
+			for _, c := range h.f.byID {
+				names = append(names, c.name)
+			}
+			return names
+		}
+		if round%2 == 0 { // delete while all of it goes on
+			if err := h.m.RemovePodResources(ctx, h.pod, true); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		close(stop)
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("deadlock")
+		}
+		left := count()
+		ps := h.m.getPodState(podKey(h.pod))
+		ps.mu.Lock()
+		cid := ps.containerID
+		ps.mu.Unlock()
+		t.Logf("round %d: imports ok %d, failed %d (%v); left %v; tracked %q", round, okN, badN, last, left, cid)
+		if round%2 == 0 {
+			if len(left) != 0 || cid != "" {
+				t.Errorf("after the delete: %v %q", left, cid)
+			}
+		} else {
+			if len(left) > 2 || (len(left) == 2 && left[0] == left[1]) { // the Pod and its firewall
+				t.Errorf("left behind: %v", left)
+			}
+			if c := h.f.getContainer(PodContainerName(h.pod)); (c == nil) != (cid == "") || (c != nil && c.id != cid) {
+				t.Errorf("tracked %q, there %v", cid, c)
+			}
+		}
 	}
 }
 
