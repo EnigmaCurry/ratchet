@@ -40582,6 +40582,7 @@ function handleBotBudgetPauseEvent(ev) {
       bot_id: botId,
       pod_id: p.pod_id || ev.pod_id || "",
       llm_model_id: p.llm_model_id || "",
+      pause_reason: p.pause_reason || "",
       model_label: label,
       budget_period: p.budget_period || "",
       token_limit: p.token_limit || 0,

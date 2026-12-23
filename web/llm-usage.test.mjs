@@ -248,6 +248,19 @@ test("budget status, pause card, notice toast, and owner shared-usage view rende
   assert.match(card, /1,050 \/ 1,000 tokens this day/);
   assert.match(card, /2026-06-11 00:00 UTC/);
 
+  const inFlightCard = renderBudgetPauseCardHTML({
+    model_label: "Shared Qwen",
+    pause_reason: "in_flight",
+    budget_period: "day",
+    token_limit: 300,
+    tokens_used: 0,
+    reset_at: "2026-06-11T00:00:00Z",
+  });
+  assert.match(inFlightCard, /Paused — model budget held by running calls/);
+  assert.doesNotMatch(inFlightCard, /model budget reached/);
+  assert.match(inFlightCard, /0 \/ 300 tokens settled this day/);
+  assert.match(inFlightCard, /data-budget-pause-reason="in_flight"/);
+
   const warnToast = formatBudgetNoticeToast({
     grantee_username: "alice",
     model_label: "Qwen",

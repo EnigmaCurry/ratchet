@@ -154,11 +154,25 @@ export function renderBudgetPauseCardHTML(pause) {
   const limit = Number(pause.token_limit) || 0;
   const used = Math.max(0, Number(pause.tokens_used) || 0);
   const resetStr = formatBudgetResetTime(pause.reset_at);
+  const inFlight = String(pause.pause_reason || "").trim().toLowerCase() === "in_flight";
+  if (inFlight) {
+    const quotaPart = limit > 0 && period
+      ? ` (${formatTokenCount(used, false)} / ${formatTokenCount(limit, false)} tokens settled this ${period})`
+      : "";
+    const resetPart = resetStr ? ` Resets ${resetStr}.` : "";
+    return `<div class="pause-banner budget-pause-banner" data-budget-pause="1" data-budget-pause-reason="in_flight">
+    <span class="budget-pause-icon" aria-hidden="true">⏸</span>
+    <span class="text">
+      <strong>Paused — model budget held by running calls</strong> for <strong>${escHTML(modelLabel)}</strong>${escHTML(quotaPart)}.${escHTML(resetPart)}
+      Other running calls are holding the remaining token budget headroom; this bot will resume automatically once they finish, or when the budget resets or is raised.
+    </span>
+  </div>`;
+  }
   const quotaPart = limit > 0 && period
     ? ` (${formatTokenCount(used, false)} / ${formatTokenCount(limit, false)} tokens this ${period})`
     : "";
   const resetPart = resetStr ? ` Resets ${resetStr}.` : "";
-  return `<div class="pause-banner budget-pause-banner" data-budget-pause="1">
+  return `<div class="pause-banner budget-pause-banner" data-budget-pause="1" data-budget-pause-reason="exhausted">
     <span class="budget-pause-icon" aria-hidden="true">⏸</span>
     <span class="text">
       <strong>Paused — model budget reached</strong> for <strong>${escHTML(modelLabel)}</strong>${escHTML(quotaPart)}.${escHTML(resetPart)}
