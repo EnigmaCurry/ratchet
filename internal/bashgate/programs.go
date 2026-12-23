@@ -184,30 +184,50 @@ var startingSubcommands = map[string]string{
 	"dpkg-architecture": "-c --command",
 }
 
-// commandTable lists the subcommands of a program that start nothing but what
-// the project's own files name, and the options that can stand in front of them.
-type commandTable struct{ flags, values, subs string }
+// commandTable lists the subcommands of a program that start nothing but what the
+// project's own files name, and its harmless options. The program takes options
+// anywhere, so its command is read to the end, and any other option asks: some
+// name a program to run (npm --script-shell, --git, --node-options).
+type commandTable struct {
+	flags, values, subs string
+	scripts             string // what `run` may be followed by; "" for any name but env
+	dashDash            bool   // behind -- there are no options, and an option takes the next word whatever it is
+	danger              cardtext.Text
+}
 
 const packageScripts = "test t tst run run-script start stop restart "
 
+// harmlessScripts are the usual names of a project's own scripts. pnpm and yarn
+// take any other name for a program in node_modules/.bin as well, with run in front
+// of it or not. (npm run finds only scripts, and env.)
+const harmlessScripts = "test start stop restart build dev lint"
+
+var startsOther = say("could start another program")
+
 // commandTables has programs that find a command by the beginning of its name,
-// or take an unknown one for a program to start.
+// or take an unknown one for a program to start, or do much more than read.
 var commandTables = map[string]commandTable{
 	"npm": {
-		flags:  "-s --silent -q --quiet -d --verbose -f --force -g --global --offline --prefer-offline --no-audit --no-fund --no-progress --no-color --legacy-peer-deps --if-present --json -ws --workspaces --include-workspace-root -v --version -h --help",
-		values: "-C --prefix -w --workspace --loglevel --registry",
+		flags: "-s --silent -q --quiet -d --verbose -f --force -g --global --offline --prefer-offline --no-audit --no-fund --no-progress --no-color --legacy-peer-deps --if-present --json -ws --workspaces --include-workspace-root -v --version -h --help " +
+			"-D --save-dev -P --save-prod -O --save-optional -E --save-exact -S --save --no-save --production --package-lock-only --no-package-lock --ignore-scripts --dry-run --strict-peer-deps --foreground-scripts --no-git-tag-version -a --all -l --long -p --parseable -y --yes",
+		values: "-C --prefix -w --workspace --loglevel --registry --omit --include --depth --tag --access --audit-level -m --message",
 		subs: packageScripts + "rum urn i in ins inst insta instal install isnt isnta isntal isntall add ci ic clean-install install-clean isntall-clean it install-test cit un unlink remove rm r uninstall up upgrade update udpate link ln " +
 			"ls list la ll explain why query outdated view info show v search s se find audit fund prune dedupe ddp rebuild rb pack publish version verison diff doctor ping root prefix whoami sbom help get",
+		dashDash: true, danger: startsOther,
 	},
 	"pnpm": {
-		flags:  "-r --recursive -s --silent -w --workspace-root --offline --frozen-lockfile -v --version -h --help",
-		values: "-C --dir -F --filter",
-		subs:   packageScripts + "build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help",
+		flags: "-r --recursive -s --silent -w --workspace-root --offline --prefer-offline --frozen-lockfile --no-frozen-lockfile -v --version -h --help " +
+			"-D --save-dev -P --save-prod -O --save-optional -E --save-exact --prod --dev --no-optional --ignore-scripts --if-present --parallel --stream --no-bail -L --latest -g --global --json --long --parseable --dry-run",
+		values:  "-C --dir -F --filter --depth --registry --tag --access",
+		subs:    packageScripts + "build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help",
+		scripts: harmlessScripts, danger: startsOther,
 	},
 	"yarn": {
-		flags:  "-s --silent --offline --frozen-lockfile --immutable -v --version -h --help",
-		values: "--cwd",
-		subs:   packageScripts + "build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help",
+		flags: "-s --silent --offline --prefer-offline --frozen-lockfile --immutable -v --version -h --help " +
+			"-D --dev -P --peer -O --optional -E --exact -T --tilde -C --caret --production --ignore-scripts --json --latest --check-files --non-interactive --no-progress --verbose -A --all",
+		values:  "--cwd --pattern --depth --registry --tag --access",
+		subs:    packageScripts + "build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help",
+		scripts: harmlessScripts, danger: startsOther,
 	},
 }
 
@@ -267,55 +287,82 @@ func startsBySubcommand(prog string, args []parsedWord, subs string) cardtext.Te
 	return none
 }
 
+// unlisted reads a command to its end and says what is not on the table.
 func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
-	sub := 0
-	for ; sub < len(args); sub++ {
-		w := args[sub]
-		if !isFixedWord(w) {
-			return say("%s has a variable or wildcard in front of its command, or as its command; write that part out", progText(prog))
+	name := progText(prog)
+	sub, script := "", false
+	dashes, behindOption := false, false
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if isFixedWord(w) && w.text == "--" && !dashes {
+			dashes, behindOption = true, false
+			continue
 		}
-		if !strings.HasPrefix(w.text, "-") {
-			break
-		}
-		name, _, joined := strings.Cut(w.text, "=")
-		switch {
-		case hasField(t.values, name):
-			if joined {
-				break
+		if noOptions := dashes && t.dashDash; !noOptions {
+			option := ""
+			if long := staticLongOptionName(w); long != "" && !isFixedWord(w) {
+				option = long // --prefix="$DIR"
+			} else if isFixedWord(w) && len(w.text) > 1 && w.text[0] == '-' {
+				option = w.text
 			}
-			if sub++; sub < len(args) && !isSafeSingleWordValue(args[sub]) {
-				return say("%s option %s has a value that can become several words; put it in double quotes", progText(prog), word(name))
+			if option != "" {
+				option, _, joined := strings.Cut(option, "=")
+				joined = joined || !isFixedWord(w)
+				switch {
+				case joined && hasField(t.values, option):
+					if !isFixedWord(w) && !isSafeSingleWordValue(w) {
+						return optionValueReason(prog, w)
+					}
+				case !joined && hasField(t.values, option):
+					if i++; i >= len(args) {
+						break
+					}
+					if v := args[i]; !isSafeSingleWordValue(v) {
+						return optionValueReason(prog, v)
+					} else if isFixedWord(v) && strings.HasPrefix(v.text, "-") || !isFixedWord(v) && !t.dashDash && !startsStaticNonDash(v) {
+						return say("%s option %s has a value that could be read as an option; join them as in %s", name, word(option), word(option+"=VALUE"))
+					}
+				case joined || !hasField(t.flags, option):
+					return say("%s is not on the gate's list for %s, and some of its options name a program to run", word(option), name)
+				}
+				behindOption = true
+				continue
 			}
-		case !hasField(t.flags, w.text):
-			return say("%s is not on the gate's list for %s before the command", word(name), progText(prog))
 		}
-	}
-	if sub >= len(args) {
-		return none
-	}
-	if !hasField(t.subs, args[sub].text) {
-		return say("runs %s %s, which is not on the gate's list of %s commands and could start another program", progText(prog), word(args[sub].text), progText(prog))
-	}
-	switch args[sub].text {
-	case "run", "run-script", "rum", "urn":
-	default:
-		return none
-	}
-	// `npm run env CMD` is the env program.
-	options := false
-	for _, w := range args[sub+1:] {
+		if behindOption && isFixedWord(w) && hasField("true false null", w.text) {
+			return say("%s could take %s for the value of the option in front of it, and then the next word counts; leave it out", name, word(w.text))
+		}
+		behindOption = false
+		runs := hasField("run run-script rum urn", sub)
 		switch {
-		case !isFixedWord(w):
-			return say("%s run has a variable or wildcard in the place of the script name; write it out", progText(prog))
-		case w.text == "env":
-			return say("can start another program through %s run env", progText(prog))
-		case w.text == "--":
-			return none
-		case strings.HasPrefix(w.text, "-"):
-			options = true // the next word can be its value
-		case !options:
-			return none
+		case sub == "" && !isFixedWord(w):
+			return say("%s has a variable or wildcard in front of its command, or as its command; write that part out", name)
+		case sub == "":
+			if !hasField(t.subs, w.text) {
+				return say("runs %s %s, which is not on the gate's list of %s commands and %s", name, word(w.text), name, t.danger)
+			}
+			sub = w.text
+		case runs && !script:
+			script = true
+			switch {
+			case !isFixedWord(w):
+				return say("%s run has a variable or wildcard in the place of the script name; write it out", name)
+			case w.text == "env":
+				return say("can start another program through %s run env", name)
+			case t.scripts != "" && !hasField(t.scripts, w.text):
+				return say("runs %s run %s, which can be a program in node_modules and not only a script of the project", name, word(w.text))
+			}
+		case isFixedWord(w), cannotBeOption(w), dashes && t.dashDash:
+		default:
+			return say("%s has %s, which could be read as an option; start it with fixed text%s", name, word(w.text), t.afterDashes())
 		}
+	}
+	return none
+}
+
+func (t commandTable) afterDashes() cardtext.Text {
+	if t.dashDash {
+		return say(" or put it after --")
 	}
 	return none
 }
