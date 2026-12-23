@@ -159,6 +159,9 @@ func TestServiceLaunchKeepsTheBotsEnvForTheService(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+		// The exit record is the last thing the launch writes; the folder can go
+		// after it.
+		waitForCond(t, 20*time.Second, func() bool { return strings.HasSuffix(h.read("run/"+name+".exit"), " 0\n") }, name+"'s exit record")
 	}
 	h.wantNoPlanted()
 	if got := h.read("benv-runs"); got != "sourced\n" {
