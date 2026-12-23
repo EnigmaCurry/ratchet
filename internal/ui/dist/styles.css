@@ -7978,7 +7978,11 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   .llm-onboard-model-row { flex-direction: column; align-items: stretch; }
   .llm-onboard-model-row .btn { width: 100%; }
   .llm-share-add-row { flex-direction: column; align-items: stretch; }
+  .llm-share-add-row select { flex: 0 0 auto; width: 100%; }
   .llm-share-add-row .btn { width: 100%; }
+  .llm-share-budget-row { align-items: stretch; }
+  .modal .llm-budget-limit-input,
+  .modal .llm-budget-period-select { width: 100%; flex: 1 1 100%; }
   .llm-not-ready-banner { padding: 8px 10px; }
   .modal.llm-onboarding-modal .field-row,
   .llm-invite-model-row { grid-template-columns: 1fr; }
@@ -7992,9 +7996,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .llm-usage-note { margin-bottom: 14px; line-height: 1.4; }
 .llm-usage-section { margin-top: 14px; }
 .llm-usage-section .admin-section-title { margin-bottom: 6px; }
-.llm-usage-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+.llm-usage-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; border: 1px solid var(--border); border-radius: 6px; }
 .llm-usage-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .llm-usage-table th, .llm-usage-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+.llm-usage-table td.llm-purpose-cell { white-space: normal; min-width: 130px; }
 .llm-usage-table tbody tr:last-child td { border-bottom: none; }
 .llm-usage-table th { color: var(--muted); font-weight: 600; background: var(--bg-0); }
 .llm-usage-table th.num, .llm-usage-table td.num { text-align: right; }
@@ -8340,6 +8345,10 @@ button.pod-boot-approval-pill {
   font-size: 10.5px;
   padding: 0 5px;
 }
+.header-budget-alert-pill {
+  flex: 0 0 auto;
+  line-height: 1.35;
+}
 .llm-share-budget-row {
   display: flex;
   align-items: center;
@@ -8347,17 +8356,28 @@ button.pod-boot-approval-pill {
   margin-top: 6px;
   flex-wrap: wrap;
 }
-.llm-budget-limit-input {
-  width: 140px;
+.modal .llm-budget-limit-input {
+  width: 150px;
+  max-width: 100%;
+  flex: 0 0 auto;
 }
-.llm-budget-period-select {
+.modal .llm-budget-period-select {
   width: auto;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+.llm-budget-field-error {
+  color: var(--danger, #f87171);
+  font-size: 12px;
+  margin-top: 4px;
 }
 .llm-shared-model-card {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
   margin-top: 12px;
+  min-width: 0;
+  max-width: 100%;
   background: var(--bg-1, rgba(255, 255, 255, 0.02));
 }
 .llm-shared-model-head {

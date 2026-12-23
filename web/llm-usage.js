@@ -127,13 +127,54 @@ export function budgetUsageStatus(used, limit) {
   return "ok";
 }
 
+export const MAX_GRANT_BUDGET_TOKENS = 1_000_000_000_000_000;
+
+/**
+ * Parses a Share-modal grant budget input (digits only, whole tokens).
+ * Never treats invalid text (or browser badInput) as "remove budget".
+ * When allowEmpty is true (initial budget on a new share), blank means
+ * unlimited ({ ok: true, empty: true, limit: 0 }); when allowEmpty is false
+ * (editing an existing grant), blank or "0" is refused so removing a budget
+ * requires the explicit Remove Budget button.
+ */
+export function parseGrantBudgetInput(raw, { allowEmpty = false, badInput = false } = {}) {
+  if (badInput) {
+    return { ok: false, error: "Enter whole tokens as digits only (e.g. 500000)." };
+  }
+  const trimmed = String(raw ?? "").trim();
+  if (trimmed === "") {
+    if (allowEmpty) return { ok: true, empty: true, limit: 0 };
+    return {
+      ok: false,
+      error: "Enter a positive whole number of tokens (digits only), or click Remove Budget for unlimited.",
+    };
+  }
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return { ok: false, error: "Enter whole tokens as digits only (e.g. 500000)." };
+  }
+  const lim = Number(trimmed);
+  if (!Number.isSafeInteger(lim) || lim > MAX_GRANT_BUDGET_TOKENS) {
+    return { ok: false, error: `Token limit exceeds maximum (${MAX_GRANT_BUDGET_TOKENS.toLocaleString("en-US")}).` };
+  }
+  if (lim === 0) {
+    return {
+      ok: false,
+      error: allowEmpty
+        ? "Leave blank for unlimited, or enter a positive whole number of tokens (digits only)."
+        : "Enter a positive whole number of tokens (digits only), or click Remove Budget for unlimited.",
+    };
+  }
+  return { ok: true, empty: false, limit: lim };
+}
+
 export function formatBudgetProgressLabel(used, limit, period) {
   const lim = Number(limit) || 0;
   const per = formatBudgetPeriod(period);
   if (lim <= 0 || !per) return "Unlimited";
   const u = Math.max(0, Number(used) || 0);
-  const pct = Math.min(999, Math.round((u / lim) * 100));
-  return `${formatTokenCount(u, false)} / ${formatTokenCount(lim, false)} per ${per} (${pct}%)`;
+  const rawPct = Math.round((u / lim) * 100);
+  const pctLabel = rawPct > 999 ? "999%+" : `${rawPct}%`;
+  return `${formatTokenCount(u, false)} / ${formatTokenCount(lim, false)} per ${per} (${pctLabel})`;
 }
 
 export function renderBudgetQuotaBadgeHTML(used, limit, period, resetAt = "") {
@@ -445,19 +486,20 @@ export function renderAccountLLMSharedUsageContentHTML(data) {
             <td>${budgetHTML}</td>
             <td class="mono num">${escHTML(formatTokenCount(gTotals.calls, false))}</td>
             <td class="mono num"><strong>${escHTML(formatTokenCount(gTotals.total_tokens, gEst))}</strong></td>
-            <td>${purposeHTML}</td>
+            <td class="llm-purpose-cell">${purposeHTML}</td>
             <td class="mono num">${escHTML(formatDurationMS(gTotals.duration_ms))}</td>
           </tr>`;
         })
         .join("");
 
+      const mCalls = Number(mTotals.calls) || 0;
       return `<div class="llm-usage-section llm-shared-model-card">
         <div class="llm-shared-model-head">
           <div class="llm-usage-label-cell">
             <strong class="llm-usage-label-text" title="${escHTML(mLabel)}">${escHTML(mLabel)}</strong>
             ${mBadges ? `<span class="llm-usage-badges">${mBadges}</span>` : ""}
           </div>
-          <span class="small muted mono">${escHTML(formatTokenCount(mTotals.total_tokens, mEst))} tokens · ${escHTML(formatTokenCount(mTotals.calls, false))} calls</span>
+          <span class="small muted mono">${escHTML(formatTokenCount(mTotals.total_tokens, mEst))} tokens · ${escHTML(formatTokenCount(mCalls, false))} ${mCalls === 1 ? "call" : "calls"}</span>
         </div>
         <div class="llm-usage-table-wrap">
           <table class="llm-usage-table">

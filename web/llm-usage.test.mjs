@@ -13,6 +13,7 @@ import {
   formatUsagePurpose,
   formatUsageWindowLabel,
   normalizeUsageRange,
+  parseGrantBudgetInput,
   renderAccountLLMSharedUsageHTML,
   renderAccountLLMUsageErrorHTML,
   renderAccountLLMUsageHTML,
@@ -232,8 +233,24 @@ test("budget status, pause card, notice toast, and owner shared-usage view rende
   assert.equal(budgetUsageStatus(800, 1000), "warn");
   assert.equal(budgetUsageStatus(1000, 1000), "limit");
   assert.equal(formatBudgetProgressLabel(500, 1000, "day"), "500 / 1,000 per day (50%)");
+  assert.equal(formatBudgetProgressLabel(12635, 200, "day"), "12,635 / 200 per day (999%+)");
   assert.equal(formatBudgetProgressLabel(0, 0, ""), "Unlimited");
   assert.equal(formatBudgetResetTime("2026-06-11T00:00:00Z"), "2026-06-11 00:00 UTC");
+
+  // D2: parseGrantBudgetInput refuses invalid/badInput/empty-on-edit and never silently clears to 0.
+  assert.deepEqual(parseGrantBudgetInput("500000"), { ok: true, empty: false, limit: 500000 });
+  assert.equal(parseGrantBudgetInput("500k").ok, false);
+  assert.equal(parseGrantBudgetInput("abc").ok, false);
+  assert.equal(parseGrantBudgetInput("-500").ok, false);
+  assert.equal(parseGrantBudgetInput("1.5").ok, false);
+  assert.equal(parseGrantBudgetInput("0").ok, false);
+  assert.equal(parseGrantBudgetInput("").ok, false);
+  assert.equal(parseGrantBudgetInput("", { badInput: true }).ok, false);
+  assert.equal(parseGrantBudgetInput("", { allowEmpty: true, badInput: true }).ok, false);
+  assert.deepEqual(parseGrantBudgetInput("", { allowEmpty: true }), { ok: true, empty: true, limit: 0 });
+  assert.equal(parseGrantBudgetInput("0", { allowEmpty: true }).ok, false);
+  assert.equal(parseGrantBudgetInput("1000000000000001").ok, false);
+  assert.deepEqual(parseGrantBudgetInput("1000000000000000"), { ok: true, empty: false, limit: 1000000000000000 });
 
   const card = renderBudgetPauseCardHTML({
     model_label: "Shared <Qwen>",
@@ -339,4 +356,18 @@ test("budget status, pause card, notice toast, and owner shared-usage view rende
   assert.match(sharedHTML, /Compaction:/);
   assert.match(sharedHTML, /Revoked/);
   assert.match(sharedHTML, /~400/);
+  assert.match(sharedHTML, /1,500 tokens · 3 calls/);
+
+  const singleCallHTML = renderAccountLLMSharedUsageHTML({
+    range: "30d",
+    totals: { calls: 1, estimated_calls: 0, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, duration_ms: 50 },
+    by_model: [{
+      llm_model_id: "m-one",
+      model_label: "Single Call Model",
+      totals: { calls: 1, estimated_calls: 0, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, duration_ms: 50 },
+      grantees: [],
+    }],
+  });
+  assert.match(singleCallHTML, /150 tokens · 1 call</);
+  assert.doesNotMatch(singleCallHTML, /1 calls/);
 });
