@@ -146,7 +146,7 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 	if f, ok := optionFormTables[prog]; ok && f.kind == classWriter {
 		if option := f.find(words); option != "" {
-			return say("%s with %s, which writes files", progText(prog), word(option))
+			return say("%s with %s, which can write files or load settings or code", progText(prog), word(option))
 		}
 	}
 	if table, ok := aptTables[prog]; ok && table.unlisted(prog, words[1:]) != none {
