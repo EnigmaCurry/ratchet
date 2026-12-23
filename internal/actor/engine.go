@@ -565,7 +565,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		return model.Message{}, model.MailboxEvent{}, model.ErrPodLocked
 	}
 	if bot.Archived {
-		return model.Message{}, model.MailboxEvent{}, errBotArchived
+		return model.Message{}, model.MailboxEvent{}, model.ErrBotArchived
 	}
 	reqID := strings.TrimSpace(spec.requestID)
 	if reqID != "" {
@@ -1186,7 +1186,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	e.mu.Lock()
 	if e.isHeldLocked(botID) {
 		e.mu.Unlock()
-		return nil, errBotEnding
+		return nil, model.ErrBotEnding
 	}
 	if e.running[botID] {
 		e.mu.Unlock()

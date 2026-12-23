@@ -3531,6 +3531,9 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// msgBotArchived answers (409) a request that would give an archived bot work.
+const msgBotArchived = "bot is archived — restore it in Pod Settings -> Bots first"
+
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
 	bot, pod, ok := s.requireUnlockedBot(w, r)
@@ -3538,7 +3541,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bot.Archived {
-		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
+		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
 	var req model.SendMessageRequest
@@ -4932,7 +4935,7 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target.Archived {
-		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
+		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -5229,6 +5232,14 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	if errors.Is(err, model.ErrBotArchived) {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
+	if errors.Is(err, model.ErrBotEnding) {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	if errors.Is(err, model.ErrPodImageNotApproved) {

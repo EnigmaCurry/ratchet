@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -455,4 +456,49 @@ func TestHeldBotIsNotRecoveredOrTitled(t *testing.T) {
 	env.engine.mu.Lock()
 	env.engine.clearRunningLocked(bot.ID)
 	env.engine.mu.Unlock()
+}
+
+// No task is left working under a parent that is being archived or deleted,
+// however the two interleave. The parent is ended after the first check of
+// CreateTask and before the task is stored, so EndBot does not list the task.
+func TestCreateTaskWhileParentEnds(t *testing.T) {
+	archive := func(env *testEnv, bot model.Bot) {
+		bot.Archived = true
+		_, _ = env.store.UpdateBot(context.Background(), bot)
+	}
+	for _, tc := range []struct {
+		name string
+		end  func(env *testEnv, bot model.Bot)
+		want error // nil: any error
+	}{
+		{"held", func(env *testEnv, bot model.Bot) { env.engine.EndBot(bot.ID) }, model.ErrBotEnding},
+		{"archived", func(env *testEnv, bot model.Bot) {
+			defer env.engine.EndBot(bot.ID)()
+			archive(env, bot)
+		}, model.ErrBotArchived},
+		{"deleted", func(env *testEnv, bot model.Bot) {
+			defer env.engine.EndBot(bot.ID)()
+			_ = env.store.DeleteBot(context.Background(), bot.ID)
+		}, nil},
+	} {
+		for _, when := range []string{"before", "during"} {
+			t.Run(tc.name+" "+when, func(t *testing.T) {
+				env, ctx := newTestEnv(t)
+				pod := env.addPod("pod-1", "pod1")
+				bot := env.addBot("bot-1", pod.ID, "one")
+				if when == "before" {
+					tc.end(env, bot)
+				} else {
+					env.store.onCreateTask = func() { tc.end(env, bot) }
+				}
+				task, err := env.engine.CreateTask(ctx, bot.ID, "t", "d", "do it", 0)
+				if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+					t.Fatalf("CreateTask = %+v, %v; want error %v", task, err, tc.want)
+				}
+				if tasks, _ := env.store.ListTasksByParent(ctx, bot.ID); len(tasks) != 0 {
+					t.Fatalf("task left behind: %+v", tasks)
+				}
+			})
+		}
+	}
 }

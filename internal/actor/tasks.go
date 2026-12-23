@@ -469,6 +469,23 @@ func (e *Engine) CreateTaskWithOptions(ctx context.Context, parentBotID string, 
 	return e.createTaskWithRequester(ctx, parentBotID, req.Title, req.Description, req.Prompt, mode, req.LLMModelID, hop, taskRequester{})
 }
 
+// checkTaskParent refuses a parent bot that is being ended (EndBot), archived or
+// gone: its new task would work on.
+func (e *Engine) checkTaskParent(ctx context.Context, parentBotID string) error {
+	// The hold first: one released before this read has stored its outcome.
+	if e.isHeld(parentBotID) {
+		return model.ErrBotEnding
+	}
+	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
+	if err != nil {
+		return err
+	}
+	if parent.Archived {
+		return model.ErrBotArchived
+	}
+	return nil
+}
+
 func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title, description, prompt, mode, llmModelID string, hop int, req taskRequester) (model.Bot, error) {
 	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
 	if err != nil {
@@ -483,6 +500,9 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 	}
 	if e.isPodLocked(pod) {
 		return model.Bot{}, model.ErrPodLocked
+	}
+	if err := e.checkTaskParent(ctx, parentBotID); err != nil {
+		return model.Bot{}, err
 	}
 	title = strings.TrimSpace(title)
 	description = strings.TrimSpace(description)
@@ -523,6 +543,12 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 		TaskRequesterTaskID:   req.taskID,
 	})
 	if err != nil {
+		return model.Bot{}, err
+	}
+	// Again, now that the task is stored: an EndBot from here on lists it, and
+	// one before that, which may have missed it, is seen here.
+	if err := e.checkTaskParent(ctx, parentBotID); err != nil {
+		_ = e.deps.Store.DeleteBot(context.WithoutCancel(ctx), task.ID)
 		return model.Bot{}, err
 	}
 	if !e.isTaskParentContextWithheld(ctx, pod, task) {

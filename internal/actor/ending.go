@@ -2,14 +2,8 @@ package actor
 
 import (
 	"context"
-	"errors"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
-)
-
-var (
-	errBotEnding   = errors.New("bot is being deleted, archived or closed")
-	errBotArchived = errors.New("bot is archived")
 )
 
 // EndBot stops all work of a bot that is about to be deleted or archived, and
@@ -140,7 +134,7 @@ func (e *Engine) startMonitor(ctx context.Context, ms actorMonitorSandbox, req m
 	}
 	if e.isHeld(req.BotID) {
 		_, _ = ms.StopMonitor(context.WithoutCancel(ctx), req.Pod, info.MonitorID)
-		return model.MonitorInfo{}, errBotEnding
+		return model.MonitorInfo{}, model.ErrBotEnding
 	}
 	return info, nil
 }

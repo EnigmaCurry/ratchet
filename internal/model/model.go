@@ -34,6 +34,13 @@ var ErrEncryptedPodsUnavailable = errors.New("encrypted pods are unavailable on 
 // approves the image or the owner resets it to the server default.
 var ErrPodImageNotApproved = errors.New("custom sandbox image awaiting admin approval")
 
+// ErrBotArchived is returned when an archived bot is given something to do.
+var ErrBotArchived = errors.New("bot is archived")
+
+// ErrBotEnding is returned when a bot is asked to start work while it is being
+// deleted, archived or closed, or its Pod is being deleted or reset.
+var ErrBotEnding = errors.New("bot is being deleted, archived, closed or reset")
+
 // ErrTerminalNotRunning is returned when attaching to a Pod's tmux terminal is
 // requested while no web terminal session is running (and never boots a
 // sleeping container or creates a new session).
