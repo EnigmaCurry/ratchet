@@ -332,6 +332,7 @@ type BotBudgetPause struct {
 	PodID        string    `json:"pod_id"`
 	SpenderID    string    `json:"-"`
 	LLMModelID   string    `json:"llm_model_id"`
+	Purpose      string    `json:"purpose,omitempty"` // "chat" | "vision"
 	ModelLabel   string    `json:"model_label,omitempty"`
 	BudgetPeriod string    `json:"budget_period"`
 	TokenLimit   int64     `json:"token_limit"`

@@ -98,7 +98,7 @@ func (e *Engine) updateWakeSource(state *turnEventContext, pod model.Pod, ev *mo
 	}
 	p := parseInboxPayload(ev.Payload)
 
-	if ev.EventType == model.EventBashApprovalResponse {
+	if ev.EventType == model.EventBashApprovalResponse || p.ApprovalWakeSource != nil {
 		if p.ApprovalWakeSource != nil {
 			saved := *p.ApprovalWakeSource
 			if !state.wakeInitialized {
@@ -649,11 +649,14 @@ func formatExpiryNotice(apr model.BashApproval) string {
 // events in ev / preDrained under the active turn's BeginTurn/EndTurn hold and
 // turnCtx before building the prompt for the next LLM step.
 // Returns (proceedWithLLM=false) only if the sole event in this turn was an
-// approved execution whose row was already consumed or cancelled.
-func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, preDrained []model.MailboxEvent) bool {
+// approved execution whose row was already consumed or cancelled. ranApproved
+// is true when at least one approved command was claimed and executed in this
+// call, so an iter==0 budget pause afterwards knows to park a continuation
+// event rather than re-parking the already-executed approval event.
+func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, preDrained []model.MailboxEvent) (proceedWithLLM bool, ranApproved bool) {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
-		return true
+		return true, false
 	}
 
 	all := make([]*model.MailboxEvent, 0, 1+len(preDrained))
@@ -694,6 +697,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		}
 
 		executedOrOther = true
+		ranApproved = true
 		toolLabel := apr.Payload.Tool
 		if toolLabel == "" {
 			toolLabel = model.BashApprovalToolBash
@@ -741,7 +745,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 		}
 	}
-	return executedOrOther
+	return executedOrOther, ranApproved
 }
 
 func (e *Engine) executeApprovedBash(turnCtx context.Context, pod model.Pod, bot model.Bot, p model.BashApprovalPayload) (string, error) {

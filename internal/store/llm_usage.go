@@ -866,21 +866,22 @@ func (s *SQLiteStore) UpsertBotBudgetPause(ctx context.Context, pause model.BotB
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO bot_budget_pauses (
-			bot_id, pod_id, spender_id, llm_model_id, budget_period,
+			bot_id, pod_id, spender_id, llm_model_id, purpose, budget_period,
 			token_limit, tokens_used, reset_at, paused_at
-		) VALUES (?,?,?,?,?,?,?,?,?)
+		) VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(bot_id) DO UPDATE SET
 			pod_id        = excluded.pod_id,
 			spender_id    = excluded.spender_id,
 			llm_model_id  = excluded.llm_model_id,
+			purpose       = excluded.purpose,
 			budget_period = excluded.budget_period,
 			token_limit   = excluded.token_limit,
 			tokens_used   = excluded.tokens_used,
 			reset_at      = excluded.reset_at,
 			paused_at     = excluded.paused_at`,
 		pause.BotID, pause.PodID, strings.TrimSpace(pause.SpenderID), pause.LLMModelID,
-		strings.TrimSpace(pause.BudgetPeriod), pause.TokenLimit, pause.TokensUsed,
-		resetNs, toNanos(pause.PausedAt),
+		strings.TrimSpace(pause.Purpose), strings.TrimSpace(pause.BudgetPeriod),
+		pause.TokenLimit, pause.TokensUsed, resetNs, toNanos(pause.PausedAt),
 	)
 	return err
 }
@@ -888,7 +889,7 @@ func (s *SQLiteStore) UpsertBotBudgetPause(ctx context.Context, pause model.BotB
 func scanBotBudgetPause(sc rowScanner, p *model.BotBudgetPause) error {
 	var resetNs, pausedNs int64
 	if err := sc.Scan(
-		&p.BotID, &p.PodID, &p.SpenderID, &p.LLMModelID, &p.BudgetPeriod,
+		&p.BotID, &p.PodID, &p.SpenderID, &p.LLMModelID, &p.Purpose, &p.BudgetPeriod,
 		&p.TokenLimit, &p.TokensUsed, &resetNs, &pausedNs,
 	); err != nil {
 		return err
@@ -902,7 +903,7 @@ func scanBotBudgetPause(sc rowScanner, p *model.BotBudgetPause) error {
 	return nil
 }
 
-const botBudgetPauseCols = `bot_id, pod_id, spender_id, llm_model_id, budget_period, token_limit, tokens_used, reset_at, paused_at`
+const botBudgetPauseCols = `bot_id, pod_id, spender_id, llm_model_id, purpose, budget_period, token_limit, tokens_used, reset_at, paused_at`
 
 // GetBotBudgetPause returns the durable budget pause row for botID, or (nil, nil) if none.
 func (s *SQLiteStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {

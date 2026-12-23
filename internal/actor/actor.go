@@ -354,7 +354,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	// Execute any approved bash/monitor command(s) claimed by this turn under
 	// BeginTurn/EndTurn and turnCtx BEFORE loading the transcript for the LLM.
-	if !e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained) {
+	proceedWithLLM, ranApproved := e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained)
+	if !proceedWithLLM {
 		finishTurnEvents(model.MailboxDone)
 		return
 	}
@@ -475,7 +476,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.clearLiveStream(pod.ID, bot.ID)
 			var unavail *model.BotModelUnavailableError
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
-				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter, turnEv, rerr)
+				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, rerr)
 				measureOnEarlyExit()
 				return
 			} else if errors.As(rerr, &unavail) {
@@ -519,7 +520,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if ok, overflowNotice, budgetErr := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
 					e.clearLiveStream(pod.ID, bot.ID)
 					if budgetErr != nil {
-						e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter, turnEv, budgetErr)
+						e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, "chat", turnEv, budgetErr)
 						return
 					}
 					e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
@@ -769,7 +770,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				continue
 			}
 			if errors.Is(lerr, model.ErrGrantBudgetExceeded) {
-				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter, turnEv, lerr)
+				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, lerr)
 				measureOnEarlyExit()
 				return
 			}
@@ -2181,6 +2182,25 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 		}
 		req := e.requesterFromEvent(ctx, pod, bot, ev)
 		if req.botID == "" {
+			// Mid-turn budget-pause continuation rows carry ApprovalRequester
+			// (and OriginRequester) with empty Sender so peer relay provenance
+			// survives pause/resume intact.
+			p := parseInboxPayload(ev.Payload)
+			ref := p.ApprovalRequester
+			if ref == nil {
+				ref = p.OriginRequester
+			}
+			if ref != nil && ref.BotID != "" {
+				req = taskRequester{
+					botID:   ref.BotID,
+					podID:   ref.PodID,
+					chainID: ref.ChainID,
+					hop:     ref.Hop,
+					taskID:  ref.TaskID,
+				}
+			}
+		}
+		if req.botID == "" {
 			return
 		}
 		nextHop := ev.HopCount
@@ -2192,6 +2212,22 @@ func (e *Engine) applyTurnEvent(ctx context.Context, pod model.Pod, bot model.Bo
 		state.hop = nextHop
 	case model.EventTaskEvent:
 		req := e.requesterFromEvent(ctx, pod, bot, ev)
+		if req.botID == "" {
+			p := parseInboxPayload(ev.Payload)
+			ref := p.ApprovalRequester
+			if ref == nil {
+				ref = p.OriginRequester
+			}
+			if ref != nil && ref.BotID != "" {
+				req = taskRequester{
+					botID:   ref.BotID,
+					podID:   ref.PodID,
+					chainID: ref.ChainID,
+					hop:     ref.Hop,
+					taskID:  ref.TaskID,
+				}
+			}
+		}
 		if req.botID == "" {
 			if state.requester.botID != "" && state.chainID != "" {
 				state.clearedPeerChain = state.chainID

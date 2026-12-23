@@ -309,6 +309,7 @@ func (s *SQLiteStore) migrate() error {
 		{"user_settings.default_vision_llm_model_id", `ALTER TABLE user_settings ADD COLUMN default_vision_llm_model_id TEXT NOT NULL DEFAULT ''`},
 		{"user_llm_grants.token_limit", `ALTER TABLE user_llm_grants ADD COLUMN token_limit INTEGER NOT NULL DEFAULT 0`},
 		{"user_llm_grants.budget_period", `ALTER TABLE user_llm_grants ADD COLUMN budget_period TEXT NOT NULL DEFAULT ''`},
+		{"bot_budget_pauses.purpose", `ALTER TABLE bot_budget_pauses ADD COLUMN purpose TEXT NOT NULL DEFAULT ''`},
 	} {
 		if _, err := s.db.Exec(alter.sql); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {

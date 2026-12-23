@@ -65,19 +65,23 @@ func grantBudgetExceededErrorFromPause(pause *model.BotBudgetPause) *model.Grant
 // pauseBotForBudget transitions a bot or task into a durable paused_budget
 // state when a shared-model grant budget is exhausted.
 //
-// At iter == 0 the claimed mailbox events are parked back as paused_budget so
-// they replay cleanly on resume. At iter > 0 (after tool calls/results were
-// already appended to the transcript), the original mailbox events are marked
-// done and one synthetic continuation paused_budget row is enqueued so resume
-// never relocates earlier user messages across tool-call framing or re-runs
-// already-executed approved bash commands.
+// When needsContinuation is false (iter == 0 and no approved bash command ran
+// yet), the claimed mailbox events are parked back as paused_budget so they
+// replay cleanly on resume. When needsContinuation is true (iter > 0 after
+// tool calls/results were appended, or after executePendingApprovedEvents
+// already executed an approved command), the original mailbox events are marked
+// done and one synthetic continuation paused_budget row is enqueued with
+// preserved wake-source and peer-requester metadata so resume never relocates
+// user messages across tool-call framing, never re-runs or drops an executed
+// approval, and never loses cross-bot relay provenance.
 func (e *Engine) pauseBotForBudget(
 	ctx context.Context,
 	pod model.Pod,
 	bot model.Bot,
 	ev *model.MailboxEvent,
 	preDrained []model.MailboxEvent,
-	iter int,
+	needsContinuation bool,
+	purpose string,
 	turnEv turnEventContext,
 	budgetErr error,
 ) {
@@ -94,10 +98,16 @@ func (e *Engine) pauseBotForBudget(
 	var gbe *model.GrantBudgetExceededError
 	_ = errors.As(budgetErr, &gbe)
 
+	normPurpose := "chat"
+	if strings.EqualFold(strings.TrimSpace(purpose), "vision") {
+		normPurpose = "vision"
+	}
+
 	pause := model.BotBudgetPause{
 		BotID:     bot.ID,
 		PodID:     pod.ID,
 		SpenderID: podOwnerID(pod),
+		Purpose:   normPurpose,
 		PausedAt:  now,
 	}
 	if gbe != nil {
@@ -108,7 +118,7 @@ func (e *Engine) pauseBotForBudget(
 		pause.ResetAt = gbe.ResetAt.UTC()
 	}
 
-	if iter == 0 {
+	if !needsContinuation {
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxPausedBudget)
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxPausedBudget)
@@ -128,11 +138,18 @@ func (e *Engine) pauseBotForBudget(
 				TaskID:  turnEv.requester.taskID,
 			}
 		}
+		var wsPtr *model.BashApprovalWakeSource
+		if turnEv.wakeInitialized {
+			wsCopy := turnEv.wakeSource
+			wsPtr = &wsCopy
+		}
 		contPayload, _ := json.Marshal(inboxPayload{
-			AlreadyAppended: true,
-			MessageSeq:      0,
-			OriginNonHuman:  turnEv.nonHumanTainted,
-			OriginRequester: originReq,
+			AlreadyAppended:    true,
+			MessageSeq:         0,
+			ApprovalWakeSource: wsPtr,
+			ApprovalRequester:  originReq,
+			OriginNonHuman:     turnEv.nonHumanTainted,
+			OriginRequester:    originReq,
 		})
 		chainID := turnEv.chainID
 		if chainID == "" {
@@ -340,7 +357,19 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 
 	shouldWake := true
 	if resolver, ok := e.deps.LLM.(model.LLMResolver); ok && resolver != nil {
-		_, rerr := resolver.ResolveBotModel(ctx, pod, bot, "chat")
+		// Resolve the exact purpose that caused this pause ("chat" or "vision")
+		// so a bot paused on an exhausted vision model is never falsely woken
+		// while its chat model is unlimited.
+		checkPurpose := strings.ToLower(strings.TrimSpace(pause.Purpose))
+		if checkPurpose == "" && pause.LLMModelID != "" &&
+			strings.TrimSpace(bot.VisionLLMModelID) == pause.LLMModelID &&
+			strings.TrimSpace(bot.LLMModelID) != pause.LLMModelID {
+			checkPurpose = "vision"
+		}
+		if checkPurpose != "vision" {
+			checkPurpose = "chat"
+		}
+		_, rerr := resolver.ResolveBotModel(ctx, pod, bot, checkPurpose)
 		if rerr != nil {
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
 				// Still over budget; refresh stored limit/used/reset if changed.

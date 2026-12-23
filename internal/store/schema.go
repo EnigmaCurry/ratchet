@@ -615,6 +615,7 @@ var schemaStatements = []string{
 		pod_id        TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
 		spender_id    TEXT NOT NULL DEFAULT '',
 		llm_model_id  TEXT NOT NULL,
+		purpose       TEXT NOT NULL DEFAULT '',
 		budget_period TEXT NOT NULL DEFAULT '',
 		token_limit   INTEGER NOT NULL DEFAULT 0,
 		tokens_used   INTEGER NOT NULL DEFAULT 0,
