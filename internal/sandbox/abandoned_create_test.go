@@ -344,3 +344,49 @@ func TestStartAnsweredDuringTheCheckKeepsItsPlace(t *testing.T) {
 		t.Error("taken for stopped")
 	}
 }
+
+// TestLateCreateEnds: a create that was given up is known until the engine has answered
+// it, and is cut off after lateCreateLimit if it does not.
+func TestLateCreateEnds(t *testing.T) {
+	defer func(grace, limit time.Duration) { createGrace, lateCreateLimit = grace, limit }(createGrace, lateCreateLimit)
+	createGrace = 20 * time.Millisecond
+	for _, answered := range []bool{true, false} {
+		lateCreateLimit = time.Hour
+		if !answered {
+			lateCreateLimit = 50 * time.Millisecond
+		}
+		m, f := newTestManager(t, "", nil)
+		ctx, gone := context.WithCancel(context.Background())
+		answer := make(chan struct{})
+		cut := make(chan bool, 1)
+		slowEngine(t, m, f, "/volumes/create", func(client context.Context) {
+			gone()
+			select {
+			case <-client.Done():
+				cut <- true
+			case <-answer:
+				cut <- false
+			}
+		})
+		release := sync.OnceFunc(func() { close(answer) })
+		defer release()
+		if err := m.docker.CreateVolume(ctx, "v", nil); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if answered {
+			if len(m.docker.lateCreates("v")) != 1 || len(m.docker.lateCreates("w")) != 0 {
+				t.Error("the create is not known as late")
+			}
+			release()
+		}
+		select {
+		case got := <-cut:
+			if got == answered {
+				t.Errorf("answered %v: cut off %v", answered, got)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("a create that is never answered goes on without a bound")
+		}
+		waitFor(t, 10*time.Second, "the create to be forgotten", func() bool { return len(m.docker.lateCreates("v")) == 0 })
+	}
+}

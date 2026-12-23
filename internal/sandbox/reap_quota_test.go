@@ -3,6 +3,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,5 +116,106 @@ func TestReaperDoesNotWaitForTheCount(t *testing.T) {
 	waitFor(t, 10*time.Second, "the idle Pod to stop", func() bool { return !f.runs(pod) })
 	if n := lists.Load(); n != 1 {
 		t.Errorf("%d counts at once", n)
+	}
+}
+
+// TestReaperTriesAgain: a container that the engine does not remove, idle or taken for
+// dead, stays known, counted, and with its firewall, until a later pass removes it.
+func TestReaperTriesAgain(t *testing.T) {
+	ctx := context.Background()
+	for _, dead := range []bool{true, false} {
+		m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods = 1 })
+		pod, other := testPod("a"), testPod("b")
+		pod.OwnerUserID, other.OwnerUserID = "u", "u"
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		statuses, ps := newStatusLog(m), m.getPodState(podKey(pod))
+		idleFor(ps, 24*time.Hour)
+		f.requestHook = func(method, path string) int {
+			switch {
+			case method == http.MethodDelete:
+				return http.StatusInternalServerError
+			case dead && strings.HasSuffix(path, "/top"):
+				return http.StatusConflict
+			}
+			return 0
+		}
+		for range 2 {
+			m.reapPass(ctx)
+			if containerOf(m, pod) == "" || ps.fwContainerID == "" || ps.idleSince == nil {
+				t.Fatalf("dead %v: tracked %q, firewall %q, idle since %v", dead, containerOf(m, pod), ps.fwContainerID, ps.idleSince)
+			}
+			if n := statuses.count(pod, "reaped"); n != 0 {
+				t.Errorf("dead %v: said to be stopped while it runs", dead)
+			}
+			if err := m.EnsurePodResources(ctx, other); !errors.Is(err, model.ErrUserQuotaExceeded) {
+				t.Errorf("dead %v: another start: %v, want ErrUserQuotaExceeded", dead, err)
+			}
+		}
+		f.requestHook = nil
+		m.reapPass(ctx)
+		if f.runs(pod) || containerOf(m, pod) != "" || statuses.count(pod, "reaped") != 1 {
+			t.Errorf("dead %v: the next pass did not remove it", dead)
+		}
+		if err := m.EnsurePodResources(ctx, other); err != nil {
+			t.Errorf("dead %v: another start after that: %v", dead, err)
+		}
+	}
+}
+
+// TestDropForgetsAnotherInstancesContainer: the container with the Pod's name now belongs
+// to another instance. It is left alone, and is neither tracked nor counted as the Pod's.
+func TestDropForgetsAnotherInstancesContainer(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "ours" })
+	pod := testPod("a")
+	pod.OwnerUserID = "u"
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.containers[PodContainerName(pod)].labels = map[string]string{InstanceLabel: "theirs"}
+	f.mu.Unlock()
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	err := m.dropContainerLocked(ctx, ps, pod)
+	_, counted := m.runningPods[podKey(pod)]
+	if !errors.Is(err, ErrForeignInstance) || counted || ps.containerID != "" || !f.runs(pod) {
+		t.Errorf("%v, counted %v, tracked %q, still runs %v", err, counted, ps.containerID, f.runs(pod))
+	}
+}
+
+// TestRunningPodsAreCountedOnce: and what this process knows of a Pod by then is newer
+// than the list.
+func TestRunningPodsAreCountedOnce(t *testing.T) {
+	ctx := context.Background()
+	m, f := newTestManager(t, "", nil)
+	lists, asked := 0, 0
+	a := withLimits(testPod("a"), 1, 512)
+	m.SetPodLister(func(context.Context) ([]model.Pod, error) {
+		lists++
+		return []model.Pod{withLimits(a, 4, 4096)}, nil
+	})
+	if err := m.EnsurePodResources(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	f.requestHook = func(_, path string) int {
+		if path == "/containers/json" {
+			asked++
+		}
+		return 0
+	}
+	for range 2 {
+		if err := m.CountRunningPods(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if u := m.runningPods[podKey(a)]; u.cpus != 1 || u.memoryMB != 512 {
+		t.Errorf("counted with %v CPUs, %d MiB, want 1, 512", u.cpus, u.memoryMB)
+	}
+	if lists != 1 || asked != 1 {
+		t.Errorf("%d lists, the engine was asked %d times; want 1, 1", lists, asked)
 	}
 }
