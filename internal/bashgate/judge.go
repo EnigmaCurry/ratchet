@@ -67,15 +67,22 @@ type CommandEvaluation struct {
 	MatchedRuleIndex   int           `json:"matched_rule_index"` // -1 when no rule matched
 	MatchedRulePattern string        `json:"matched_rule_pattern,omitempty"`
 	Reason             string        `json:"reason"`
+
+	ReasonParts []model.BashApprovalReasonPart `json:"reason_parts,omitempty"` // Reason, for clients that can show the command's words apart
+	why         cardtext.Text                  // both of them
 }
 
 // Decision is the aggregate verdict returned by a Judge.
 type Decision struct {
-	Action                Action              `json:"action"`
-	Mode                  string              `json:"mode"`
-	Opaque                bool                `json:"opaque,omitempty"`
-	OpaqueReason          string              `json:"opaque_reason,omitempty"`
-	Reason                string              `json:"reason"`
+	Action       Action `json:"action"`
+	Mode         string `json:"mode"`
+	Opaque       bool   `json:"opaque,omitempty"`
+	OpaqueReason string `json:"opaque_reason,omitempty"`
+	Reason       string `json:"reason"`
+
+	ReasonParts []model.BashApprovalReasonPart `json:"reason_parts,omitempty"` // as in CommandEvaluation
+	why         cardtext.Text
+
 	MatchedRuleIndex      int                 `json:"matched_rule_index"` // earliest matching ask-rule index, or -1
 	MatchedRulePattern    string              `json:"matched_rule_pattern,omitempty"`
 	TriggerCommands       []string            `json:"trigger_commands,omitempty"`

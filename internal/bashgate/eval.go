@@ -33,7 +33,17 @@ type RuleEngine struct{}
 func NewRuleEngine() *RuleEngine { return &RuleEngine{} }
 
 // Evaluate applies req.Policy to req.Command.
-func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, error) {
+func (r *RuleEngine) Evaluate(ctx context.Context, req EvalRequest) (Decision, error) {
+	d, err := r.evaluate(ctx, req)
+	d.Reason, d.ReasonParts = d.why.String(), d.why.Parts()
+	for i := range d.Evaluations {
+		e := &d.Evaluations[i]
+		e.Reason, e.ReasonParts = e.why.String(), e.why.Parts()
+	}
+	return d, err
+}
+
+func (r *RuleEngine) evaluate(_ context.Context, req EvalRequest) (Decision, error) {
 	mode := req.Policy.EffectiveMode()
 	switch mode {
 	case model.BashApprovalModeOff:
@@ -41,7 +51,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			Action:           ActionAllow,
 			Mode:             model.BashApprovalModeOff,
 			MatchedRuleIndex: -1,
-			Reason:           "Approval gate is off.",
+			why:              say("Approval gate is off."),
 		}, nil
 	case model.BashApprovalModeAll:
 		parsed := req.Parsed
@@ -58,7 +68,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			Mode:             model.BashApprovalModeAll,
 			Opaque:           parsed.Opaque,
 			OpaqueReason:     parsed.OpaqueReason,
-			Reason:           "Pod policy requires approval for all commands.",
+			why:              say("Pod policy requires approval for all commands."),
 			MatchedRuleIndex: -1,
 			TriggerCommands:  triggers,
 			CanAlwaysAllow:   false,
@@ -75,7 +85,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 				Mode:             model.BashApprovalModeRules,
 				Opaque:           true,
 				OpaqueReason:     parsed.OpaqueReason,
-				Reason:           say("%s "+OpaqueAdvice, parsed.why.Sentence()).String(),
+				why:              say("%s "+OpaqueAdvice, parsed.why.Sentence()),
 				MatchedRuleIndex: -1,
 				CanAlwaysAllow:   false,
 			}, nil
@@ -85,7 +95,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 				return Decision{
 					Action:           ActionAsk,
 					Mode:             model.BashApprovalModeRules,
-					Reason:           "Non-human wake requires approval for shell-only statements.",
+					why:              say("Non-human wake requires approval for shell-only statements."),
 					MatchedRuleIndex: -1,
 					CanAlwaysAllow:   false,
 				}, nil
@@ -93,7 +103,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			return Decision{
 				Action:           ActionAllow,
 				Mode:             model.BashApprovalModeRules,
-				Reason:           "No executable command to gate.",
+				why:              say("No executable command to gate."),
 				MatchedRuleIndex: -1,
 			}, nil
 		}
@@ -103,7 +113,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 		var triggerRaw []string
 		earliestAskIdx := -1
 		earliestAskPattern := ""
-		var firstAskReason string
+		firstAskReason := none
 		exactOnly := false
 		outOfReach := false // a rule would not help
 		anyDynamicCmd := false
@@ -117,8 +127,8 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			if ev.Action == ActionAsk {
 				triggerCmds = append(triggerCmds, cmd)
 				triggerRaw = append(triggerRaw, cmd.Raw)
-				if firstAskReason == "" {
-					firstAskReason = ev.Reason
+				if firstAskReason == none {
+					firstAskReason = ev.why
 				}
 				if cmd.writes != none {
 					exactOnly = true
@@ -151,7 +161,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			return Decision{
 				Action:                ActionAsk,
 				Mode:                  model.BashApprovalModeRules,
-				Reason:                firstAskReason,
+				why:                   firstAskReason,
 				MatchedRuleIndex:      earliestAskIdx,
 				MatchedRulePattern:    earliestAskPattern,
 				TriggerCommands:       triggerRaw,
@@ -162,16 +172,16 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			}, nil
 		}
 
-		reason := "Allowed (no ask rule matched on human-started turn)."
+		reason := say("Allowed (no ask rule matched on human-started turn).")
 		if !req.HumanStarted {
-			reason = "Allowed by explicit rule."
+			reason = say("Allowed by explicit rule.")
 		} else if len(evals) == 1 && evals[0].MatchedRuleIndex >= 0 {
-			reason = evals[0].Reason
+			reason = evals[0].why
 		}
 		return Decision{
 			Action:           ActionAllow,
 			Mode:             model.BashApprovalModeRules,
-			Reason:           reason,
+			why:              reason,
 			MatchedRuleIndex: -1,
 			Evaluations:      evals,
 		}, nil
@@ -181,7 +191,7 @@ func (r *RuleEngine) Evaluate(_ context.Context, req EvalRequest) (Decision, err
 			Mode:             mode,
 			Opaque:           true,
 			OpaqueReason:     say("unknown approval gate mode %s", word(mode)).String(),
-			Reason:           say("Unknown approval gate mode %s.", word(mode)).String(),
+			why:              say("Unknown approval gate mode %s.", word(mode)),
 			MatchedRuleIndex: -1,
 			CanAlwaysAllow:   false,
 		}, nil
@@ -196,7 +206,7 @@ const OpaqueAdvice = "No rule can allow this; approve it once or have it written
 // they go. Only an allow rule without wildcards can cover it, and only when it is
 // the whole call (single): a cd in front would change what it does.
 func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, humanStarted, single bool) CommandEvaluation {
-	writerAsks := CommandEvaluation{Command: cmd, Action: ActionAsk, MatchedRuleIndex: -1, Reason: loneWriterReason(cmd, single).String()}
+	writerAsks := CommandEvaluation{Command: cmd, Action: ActionAsk, MatchedRuleIndex: -1, why: loneWriterReason(cmd, single)}
 	// Dynamic-word wildcard semantics:
 	//  - An ALLOW rule NEVER matches a command containing a dynamic word.
 	//  - An ASK rule matches if ANY expansion of its wildcards could match the rule.
@@ -211,7 +221,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 					Action:             ActionAsk,
 					MatchedRuleIndex:   idx,
 					MatchedRulePattern: rule.Pattern,
-					Reason:             dynamicMatchReason(cmd, rules, idx).String(),
+					why:                dynamicMatchReason(cmd, rules, idx),
 				}
 			}
 		}
@@ -223,14 +233,14 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 				Command:          cmd,
 				Action:           ActionAllow,
 				MatchedRuleIndex: -1,
-				Reason:           "Allowed (no ask rule could match on human-started turn).",
+				why:              say("Allowed (no ask rule could match on human-started turn)."),
 			}
 		}
 		return CommandEvaluation{
 			Command:          cmd,
 			Action:           ActionAsk,
 			MatchedRuleIndex: -1,
-			Reason:           "Non-human wake requires approval for commands with shell variables or substitutions.",
+			why:              say("Non-human wake requires approval for commands with shell variables or substitutions."),
 		}
 	}
 
@@ -245,7 +255,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 					Action:             ActionAllow,
 					MatchedRuleIndex:   idx,
 					MatchedRulePattern: rule.Pattern,
-					Reason:             say("Matched rule #%s (allow %s).", number(idx+1), cardtext.Long(rule.Pattern)).String(),
+					why:                say("Matched rule #%s (allow %s).", number(idx+1), cardtext.Long(rule.Pattern)),
 				}
 			}
 			continue
@@ -256,7 +266,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 				Action:             ActionAsk,
 				MatchedRuleIndex:   idx,
 				MatchedRulePattern: rule.Pattern,
-				Reason:             say("Matched rule #%s (ask %s).%s", number(idx+1), cardtext.Long(rule.Pattern), readAs(cmd, rule.Pattern)).String(),
+				why:                say("Matched rule #%s (ask %s).%s", number(idx+1), cardtext.Long(rule.Pattern), readAs(cmd, rule.Pattern)),
 			}
 		}
 	}
@@ -268,14 +278,14 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 			Command:          cmd,
 			Action:           ActionAllow,
 			MatchedRuleIndex: -1,
-			Reason:           "No rule matched (allowed on human-started turn).",
+			why:              say("No rule matched (allowed on human-started turn)."),
 		}
 	}
 	return CommandEvaluation{
 		Command:          cmd,
 		Action:           ActionAsk,
 		MatchedRuleIndex: -1,
-		Reason:           "No allow rule matched on non-human wake.",
+		why:              say("No allow rule matched on non-human wake."),
 	}
 }
 

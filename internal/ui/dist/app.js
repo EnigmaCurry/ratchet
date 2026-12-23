@@ -20,6 +20,7 @@ import {
   planStarterPreset,
   renderPresetConfirmHTML,
   visibleHTML,
+  reasonHTML,
   visibleText,
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
@@ -21275,13 +21276,13 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
       ? `<ul class="pod-ba-test-evals">${dec.evaluations
           .map(
             (ev) =>
-              `<li><code class="mono approval-text" dir="ltr">${visibleHTML(ev.command && ev.command.raw ? ev.command.raw : "", esc)}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${visibleHTML(ev.reason || "", esc)})</span></li>`
+              `<li><code class="mono approval-text" dir="ltr">${visibleHTML(ev.command && ev.command.raw ? ev.command.raw : "", esc)}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${reasonHTML(ev.reason_parts, ev.reason, esc)})</span></li>`
           )
           .join("")}</ul>`
       : "";
     if (resEl) {
       resEl.hidden = false;
-      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${visibleHTML(dec.reason || "", esc)}</span></div>${evalRows}`;
+      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`;
     }
   } catch (err) {
     if (resEl) {

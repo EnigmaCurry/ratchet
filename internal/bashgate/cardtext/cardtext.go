@@ -5,6 +5,10 @@
 // from foreign text, which always ends up in quotes, on one line, with hidden
 // characters written out, and not longer than a limit.
 //
+// The foreign parts stay known as such: Parts gives the pieces, for the web to
+// show them in boxes. String is the same as one line, with the quotes, for logs
+// and for clients that show plain text.
+//
 // The compiler holds this: the sentence of New and Say has a type that is not
 // exported, so nothing but a constant can be passed for it.
 package cardtext
@@ -14,15 +18,38 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // sentence is a constant in the source code.
 type sentence string
 
 // Text is a part of what the card says, or all of it. The zero Text is empty.
-type Text struct{ s string }
+type Text struct{ s string } // foreign parts stand between open and shut
 
-func (t Text) String() string { return t.s }
+// No sentence has these characters, and quote writes control characters out.
+const open, shut = "\x01", "\x02"
+
+var asQuotes = strings.NewReplacer(open, `"`, shut, `"`)
+
+func (t Text) String() string { return asQuotes.Replace(t.s) }
+
+// Parts returns the pieces of t in order, without the quotes.
+func (t Text) Parts() []model.BashApprovalReasonPart {
+	var parts []model.BashApprovalReasonPart
+	for i, piece := range strings.Split(t.s, open) {
+		if i > 0 {
+			foreign, rest, _ := strings.Cut(piece, shut)
+			parts = append(parts, model.BashApprovalReasonPart{Text: foreign, Command: true})
+			piece = rest
+		}
+		if piece != "" {
+			parts = append(parts, model.BashApprovalReasonPart{Text: piece})
+		}
+	}
+	return parts
+}
 
 // Format is a sentence with %s for each Text that goes into it. No other verb,
 // and no other use of %, means anything.
@@ -90,27 +117,40 @@ func Invisible(r rune) bool {
 		unicode.Is(unicode.Variation_Selector, r) || r == 0x2800)
 }
 
+// lookalikes are characters that could be taken for a double quote, alone or two
+// of them together.
+const lookalikes = "\u02ba\u02dd\u02ee\u02f6\u05f4\u1cd3\u201c\u201d\u201e\u201f\u2033\u2034\u2036\u2037\u2057\u275d\u275e\u3003\u301d\u301e\u301f\uff02" +
+	"\u00b4\u02b9\u02bb\u02bc\u02bd\u02c8\u02ca\u02cb\u05f3\u2018\u2019\u201a\u201b\u2032\u2035\u275b\u275c\uff07\uff40"
+
 func quote(s string, limit int) string {
 	cut := false
 	if utf8.RuneCountInString(s) > limit {
 		s, cut = string([]rune(s)[:limit]), true
 	}
 	var b strings.Builder
-	b.WriteByte('"')
+	b.WriteString(open)
+	marks, last := 2, rune(0) // a mark at the start would be drawn on the quote
 	for len(s) > 0 {
 		r, n := utf8.DecodeRuneInString(s)
-		if Invisible(r) {
+		if unicode.In(r, unicode.M) {
+			marks++
+		} else {
+			marks = 0
+		}
+		if r == '\'' && last == '\'' {
+			b.WriteString(`\'`) // two of them look like a double quote
+		} else if Invisible(r) || marks > 2 || strings.ContainsRune(lookalikes, r) && n > 1 {
 			hex := strings.ToUpper(strconv.FormatInt(int64(r), 16))
 			b.WriteString(`\u{` + hex + `}`)
 		} else {
 			q := strconv.Quote(s[:n])
 			b.WriteString(q[1 : len(q)-1])
 		}
-		s = s[n:]
+		s, last = s[n:], r
 	}
 	if cut {
 		b.WriteString("…")
 	}
-	b.WriteByte('"')
+	b.WriteString(shut)
 	return b.String()
 }

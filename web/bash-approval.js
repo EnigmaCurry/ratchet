@@ -111,6 +111,15 @@ export function visibleHTML(text, esc = defaultEsc) {
   return out + esc(s.slice(last));
 }
 
+// reasonHTML shows why the gate asks. parts tell the gate's own words from those of
+// the command, which stand in boxes. Without parts (an approval stored by an older
+// version) nobody can tell, so all of it stands in a box.
+export function reasonHTML(parts, text, esc = defaultEsc) {
+  const box = (s) => `<code class="mono approval-text reason-word" dir="ltr">${visibleHTML(s, esc)}</code>`;
+  if (!Array.isArray(parts) || !parts.length) return text ? box(text) : "";
+  return parts.map((p) => (p && p.command ? box(p.text) : visibleHTML(p && p.text, esc))).join("");
+}
+
 const HIDDEN_CHARS_WARNING = "⚠ Contains hidden characters. They are shown as codes like \\u202E.";
 
 // Rules that earlier starter presets had. The tar, rsync and ssh ones only make
@@ -807,10 +816,11 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
   const wakeBadge = `<span class="pill ${wakeClass}" title="Turn wake source">${visibleHTML(wakeLabel, esc)}</span>`;
   const expBadge = active && expiryText ? `<span class="bash-approval-expiry muted small">${esc(expiryText)}</span>` : "";
 
-  const reasonText = prompt.reason
-    ? prompt.reason
+  const reasonText = prompt.reason || (prompt.opaque ? prompt.opaque_reason : "") || "";
+  const reason = prompt.reason
+    ? reasonHTML(prompt.reason_parts, prompt.reason, esc)
     : prompt.opaque
-      ? `Cannot be checked statically: ${prompt.opaque_reason || "unreadable shell construct"}.`
+      ? `Cannot be checked statically: ${reasonHTML(null, prompt.opaque_reason, esc) || "unreadable shell construct"}`
       : "";
 
   let actionsHTML = "";
@@ -874,7 +884,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
     ${cardHides ? `<div class="bash-approval-hidden-warn small" role="note">${esc(HIDDEN_CHARS_WARNING)}</div>` : ""}
     ${commandBlockHTML(command, esc)}
     ${lines > 10 || command.length > 700 ? `<div class="bash-approval-length small muted">The whole command is in the box: ${lines === 1 ? "1 line" : `${lines} lines`}, ${command.length} characters. Scroll to read all of it.</div>` : ""}
-    ${reasonText ? `<div class="bash-approval-reason small muted">${visibleHTML(reasonText, esc)}</div>` : ""}
+    ${reason ? `<div class="bash-approval-reason small muted">${reason}</div>` : ""}
     ${actionsHTML}
   </div>`;
 }

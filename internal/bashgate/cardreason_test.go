@@ -16,7 +16,7 @@ import (
 var reasonFields = map[string]bool{"Reason": true, "OpaqueReason": true}
 
 // TestReasonsAreMadeInOnePlace: a reason is a cardtext.Text until the last step.
-// Its String is the only thing that may be put into a reason field, besides fixed
+// Its String (and Parts, for the web) is the only thing that may be put into a reason field, besides fixed
 // text and another reason field. The compiler holds the rest: nothing but a
 // constant can be passed as the sentence of a Text.
 func TestReasonsAreMadeInOnePlace(t *testing.T) {
@@ -50,25 +50,16 @@ func TestReasonsAreMadeInOnePlace(t *testing.T) {
 			}
 			t.Errorf("%s: a reason that is not made with say(...)", fset.Position(value.Pos()))
 		}
-		// Variables that go into a reason field are checked by their name.
-		locals := map[string]bool{"reason": true, "firstAskReason": true}
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.KeyValueExpr:
 				if k, ok := n.Key.(*ast.Ident); ok && reasonFields[k.Name] {
-					if id, ok := n.Value.(*ast.Ident); ok && locals[id.Name] {
-						return true
-					}
 					check(n.Value)
 				}
 			case *ast.AssignStmt:
 				for i, l := range n.Lhs {
 					s, field := l.(*ast.SelectorExpr)
-					id, local := l.(*ast.Ident)
-					if len(n.Rhs) == len(n.Lhs) && (field && reasonFields[s.Sel.Name] || local && e.Name() == "eval.go" && locals[id.Name]) {
-						if c, ok := n.Rhs[i].(*ast.CallExpr); ok && local && !strings.HasSuffix(callName(c), ".String") {
-							continue // a Text, or it would not compile below
-						}
+					if len(n.Rhs) == len(n.Lhs) && field && reasonFields[s.Sel.Name] {
 						check(n.Rhs[i])
 					}
 				}
@@ -89,7 +80,7 @@ func TestReasonsAreMadeInOnePlace(t *testing.T) {
 			return true
 		})
 	}
-	if fields < 15 || says < 150 {
+	if fields < 6 || says < 150 {
 		t.Errorf("only %d fields and %d sentences seen", fields, says)
 	}
 }

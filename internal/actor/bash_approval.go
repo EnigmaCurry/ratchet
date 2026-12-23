@@ -363,6 +363,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 
 	payload.Mode = dec.Mode
 	payload.Reason = dec.Reason
+	payload.ReasonParts = dec.ReasonParts
 	payload.MatchedRuleIndex = dec.MatchedRuleIndex
 	payload.MatchedRulePattern = dec.MatchedRulePattern
 	payload.Opaque = dec.Opaque

@@ -185,6 +185,9 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 	if testDec.Action != bashgate.ActionAsk || testDec.MatchedRuleIndex != 0 {
 		t.Fatalf("unexpected test decision: %+v", testDec)
 	}
+	if n := len(testDec.ReasonParts); n < 2 || !testDec.ReasonParts[1].Command || len(testDec.Evaluations) != 2 || len(testDec.Evaluations[1].ReasonParts) != n {
+		t.Errorf("no pieces of the reason: %s", recTest.Body.String())
+	}
 
 	// The test uses the Pod's own PATH.
 	envPod, err := st.CreatePod(ctx, model.Pod{ID: "pod-env", OwnerUserID: owner.ID, Slug: "pod-env", Env: map[string]string{"PATH": "/workspace/bin"}})

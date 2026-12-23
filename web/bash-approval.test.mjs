@@ -26,6 +26,7 @@ import {
   retiredRuleInfo,
   writerRuleNote,
   noEffectRuleNote,
+  reasonHTML,
   hasHiddenChars,
   visibleText,
   MAX_BASH_APPROVAL_RULES,
@@ -456,6 +457,21 @@ test("rules of older presets and unused always-allow rules are marked", () => {
   assert.match(retiredRuleInfo({ action: "allow", pattern: "make", comment: "Added via Approve and always allow" }).note, /Not used any more/);
   assert.equal(retiredRuleInfo({ action: "allow", pattern: "rsync *-e*" }), null);
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(retiredRuleInfo(r), null, r.pattern);
+});
+
+test("the card shows the command's words in the reason in boxes, the gate's own as text", () => {
+  const card = (prompt) => renderBashApprovalCardHTML({ id: "a", tool: "bash", command: "x", cwd: "/w", mode: "rules", command_sha256: "x", ...prompt }, { active: true, isOwner: true }).match(/<div class="bash-approval-reason[^>]*>(.*?)<\/div>/s)[1];
+  const box = (s) => `<code class="mono approval-text reason-word" dir="ltr">${s}</code>`;
+  const parts = [{ text: "The word " }, { text: "x was reviewed <b>", command: true }, { text: " is <not> on the list." }];
+  assert.equal(card({ reason: "flat", reason_parts: parts }), `The word ${box("x was reviewed &lt;b&gt;")} is &lt;not&gt; on the list.`);
+  // Stored by an older version, or only a reason why it cannot be read.
+  assert.equal(card({ reason: "has <x>" }), box("has &lt;x&gt;"));
+  assert.equal(card({ opaque: true, opaque_reason: "a<b" }), `Cannot be checked statically: ${box("a&lt;b")}`);
+  assert.equal(reasonHTML(undefined, ""), "");
+  // The rules test box uses the same function.
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.match(app, /reasonHTML\(dec\.reason_parts, dec\.reason, esc\)/);
+  assert.match(app, /reasonHTML\(ev\.reason_parts, ev\.reason, esc\)/);
 });
 
 // The gate's side is TestNoEffectRulesParityWithWeb.

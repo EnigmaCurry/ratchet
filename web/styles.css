@@ -8053,6 +8053,20 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   direction: ltr;
   unicode-bidi: isolate-override;
 }
+/* A word of the command inside the gate's own sentence. Every line of it keeps its box. */
+.reason-word {
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-0);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.reason-word:empty::before {
+  content: "\00a0";
+}
 .hidden-char {
   padding: 0 2px;
   border-radius: 3px;

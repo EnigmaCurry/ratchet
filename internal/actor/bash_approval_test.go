@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -296,6 +297,9 @@ func TestBashApproval_RulesApproveDenyAndAlwaysAllow(t *testing.T) {
 		t.Fatalf("ListPending = (%+v, %v), want 1", pending, err)
 	}
 	apr := pending[0]
+	if parts := apr.ToPrompt().ReasonParts; len(parts) == 0 || !slices.ContainsFunc(parts, func(p model.BashApprovalReasonPart) bool { return p.Command }) {
+		t.Errorf("the prompt has no pieces of the reason: %+v", parts)
+	}
 	if apr.Payload.Cwd != "/workspace/svc" || !apr.Payload.Background || !apr.Payload.WakeSource.HumanStarted {
 		t.Fatalf("unexpected approval payload: %+v", apr.Payload)
 	}

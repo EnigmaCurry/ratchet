@@ -245,40 +245,47 @@ type BashApprovalRequester struct {
 	TaskID  string `json:"task_id,omitempty"`
 }
 
+// BashApprovalReasonPart is a piece of the sentence that says why the gate asks.
+type BashApprovalReasonPart struct {
+	Text    string `json:"text"`
+	Command bool   `json:"command,omitempty"` // comes from the command (or a rule), not from the gate
+}
+
 // BashApprovalPayload holds the sensitive execution and turn metadata for a
 // pending approval. On encrypted Pods this JSON blob is sealed under the Pod's
 // DEK (AAD scope "bash_approvals.payload").
 type BashApprovalPayload struct {
-	Tool                  string                 `json:"tool"` // "bash" | "monitor"
-	Command               string                 `json:"command"`
-	Cwd                   string                 `json:"cwd"`
-	WaitSeconds           int                    `json:"wait_seconds,omitempty"`
-	Background            bool                   `json:"background,omitempty"`
-	NotifyOnExit          bool                   `json:"notify_on_exit,omitempty"`
-	Description           string                 `json:"description,omitempty"`     // monitor tool
-	TimeoutSeconds        int                    `json:"timeout_seconds,omitempty"` // monitor tool
-	Persistent            bool                   `json:"persistent,omitempty"`      // monitor tool
-	ServiceAction         string                 `json:"service_action,omitempty"`          // pod_services tool ("reload" | "start" | "restart")
-	ServiceName           string                 `json:"service_name,omitempty"`            // pod_services tool
-	ServiceConfigSHA256   string                 `json:"service_config_sha256,omitempty"`   // canonical SHA-256 of resolved /workspace/etc/services.toml target(s)
-	ServiceConfigTOML     string                 `json:"service_config_toml,omitempty"`     // verified raw /workspace/etc/services.toml bytes (sealed under Pod DEK)
-	ServiceConfigReadable bool                   `json:"service_config_readable,omitempty"` // true iff services.toml was readable & valid at gate time
-	Mode                  string                 `json:"mode"`                              // "rules" | "all"
-	Reason                string                 `json:"reason,omitempty"`
-	MatchedRuleIndex      int                    `json:"matched_rule_index"` // -1 if none matched
-	MatchedRulePattern    string                 `json:"matched_rule_pattern,omitempty"`
-	Opaque                bool                   `json:"opaque,omitempty"`
-	OpaqueReason          string                 `json:"opaque_reason,omitempty"`
-	TriggerCommands       []string               `json:"trigger_commands,omitempty"`
-	SuggestedAllowPattern string                 `json:"suggested_allow_pattern,omitempty"`
-	AllowPatternExactOnly bool                   `json:"allow_pattern_exact_only,omitempty"`
-	CanAlwaysAllow        bool                   `json:"can_always_allow,omitempty"`
-	WakeSource            BashApprovalWakeSource `json:"wake_source"`
-	ChainID               string                 `json:"chain_id,omitempty"`
-	HopCount              int                    `json:"hop_count,omitempty"`
-	Requester             *BashApprovalRequester `json:"requester,omitempty"`
-	DecisionReason        string                 `json:"decision_reason,omitempty"`
-	AlwaysAllowPattern    string                 `json:"always_allow_pattern,omitempty"`
+	Tool                  string                   `json:"tool"` // "bash" | "monitor"
+	Command               string                   `json:"command"`
+	Cwd                   string                   `json:"cwd"`
+	WaitSeconds           int                      `json:"wait_seconds,omitempty"`
+	Background            bool                     `json:"background,omitempty"`
+	NotifyOnExit          bool                     `json:"notify_on_exit,omitempty"`
+	Description           string                   `json:"description,omitempty"`             // monitor tool
+	TimeoutSeconds        int                      `json:"timeout_seconds,omitempty"`         // monitor tool
+	Persistent            bool                     `json:"persistent,omitempty"`              // monitor tool
+	ServiceAction         string                   `json:"service_action,omitempty"`          // pod_services tool ("reload" | "start" | "restart")
+	ServiceName           string                   `json:"service_name,omitempty"`            // pod_services tool
+	ServiceConfigSHA256   string                   `json:"service_config_sha256,omitempty"`   // canonical SHA-256 of resolved /workspace/etc/services.toml target(s)
+	ServiceConfigTOML     string                   `json:"service_config_toml,omitempty"`     // verified raw /workspace/etc/services.toml bytes (sealed under Pod DEK)
+	ServiceConfigReadable bool                     `json:"service_config_readable,omitempty"` // true iff services.toml was readable & valid at gate time
+	Mode                  string                   `json:"mode"`                              // "rules" | "all"
+	Reason                string                   `json:"reason,omitempty"`
+	ReasonParts           []BashApprovalReasonPart `json:"reason_parts,omitempty"` // Reason, in pieces
+	MatchedRuleIndex      int                      `json:"matched_rule_index"`     // -1 if none matched
+	MatchedRulePattern    string                   `json:"matched_rule_pattern,omitempty"`
+	Opaque                bool                     `json:"opaque,omitempty"`
+	OpaqueReason          string                   `json:"opaque_reason,omitempty"`
+	TriggerCommands       []string                 `json:"trigger_commands,omitempty"`
+	SuggestedAllowPattern string                   `json:"suggested_allow_pattern,omitempty"`
+	AllowPatternExactOnly bool                     `json:"allow_pattern_exact_only,omitempty"`
+	CanAlwaysAllow        bool                     `json:"can_always_allow,omitempty"`
+	WakeSource            BashApprovalWakeSource   `json:"wake_source"`
+	ChainID               string                   `json:"chain_id,omitempty"`
+	HopCount              int                      `json:"hop_count,omitempty"`
+	Requester             *BashApprovalRequester   `json:"requester,omitempty"`
+	DecisionReason        string                   `json:"decision_reason,omitempty"`
+	AlwaysAllowPattern    string                   `json:"always_allow_pattern,omitempty"`
 }
 
 // BashApproval is the durable, single-use execution record in bash_approvals.
@@ -310,32 +317,33 @@ type BashApprovalRef struct {
 // BashApprovalPrompt is stored as JSON in a role="tool",
 // event_type="bash_approval_prompt" message and returned in pending_approvals.
 type BashApprovalPrompt struct {
-	ID                    string                 `json:"id"`
-	Tool                  string                 `json:"tool"`
-	Command               string                 `json:"command"`
-	Cwd                   string                 `json:"cwd"`
-	Background            bool                   `json:"background,omitempty"`
-	WaitSeconds           int                    `json:"wait_seconds,omitempty"`
-	NotifyOnExit          bool                   `json:"notify_on_exit,omitempty"`
-	Description           string                 `json:"description,omitempty"`
-	TimeoutSeconds        int                    `json:"timeout_seconds,omitempty"`
-	Persistent            bool                   `json:"persistent,omitempty"`
-	ServiceAction         string                 `json:"service_action,omitempty"`
-	ServiceName           string                 `json:"service_name,omitempty"`
-	CommandSHA256         string                 `json:"command_sha256"`
-	Mode                  string                 `json:"mode"`
-	Reason                string                 `json:"reason,omitempty"`
-	MatchedRuleIndex      int                    `json:"matched_rule_index"`
-	MatchedRulePattern    string                 `json:"matched_rule_pattern,omitempty"`
-	Opaque                bool                   `json:"opaque,omitempty"`
-	OpaqueReason          string                 `json:"opaque_reason,omitempty"`
-	TriggerCommands       []string               `json:"trigger_commands,omitempty"`
-	SuggestedAllowPattern string                 `json:"suggested_allow_pattern,omitempty"`
-	AllowPatternExactOnly bool                   `json:"allow_pattern_exact_only,omitempty"`
-	CanAlwaysAllow        bool                   `json:"can_always_allow,omitempty"`
-	WakeSource            BashApprovalWakeSource `json:"wake_source"`
-	ExpiresAt             *time.Time             `json:"expires_at,omitempty"`
-	CreatedAt             time.Time              `json:"created_at"`
+	ID                    string                   `json:"id"`
+	Tool                  string                   `json:"tool"`
+	Command               string                   `json:"command"`
+	Cwd                   string                   `json:"cwd"`
+	Background            bool                     `json:"background,omitempty"`
+	WaitSeconds           int                      `json:"wait_seconds,omitempty"`
+	NotifyOnExit          bool                     `json:"notify_on_exit,omitempty"`
+	Description           string                   `json:"description,omitempty"`
+	TimeoutSeconds        int                      `json:"timeout_seconds,omitempty"`
+	Persistent            bool                     `json:"persistent,omitempty"`
+	ServiceAction         string                   `json:"service_action,omitempty"`
+	ServiceName           string                   `json:"service_name,omitempty"`
+	CommandSHA256         string                   `json:"command_sha256"`
+	Mode                  string                   `json:"mode"`
+	Reason                string                   `json:"reason,omitempty"`
+	ReasonParts           []BashApprovalReasonPart `json:"reason_parts,omitempty"` // Reason, in pieces
+	MatchedRuleIndex      int                      `json:"matched_rule_index"`
+	MatchedRulePattern    string                   `json:"matched_rule_pattern,omitempty"`
+	Opaque                bool                     `json:"opaque,omitempty"`
+	OpaqueReason          string                   `json:"opaque_reason,omitempty"`
+	TriggerCommands       []string                 `json:"trigger_commands,omitempty"`
+	SuggestedAllowPattern string                   `json:"suggested_allow_pattern,omitempty"`
+	AllowPatternExactOnly bool                     `json:"allow_pattern_exact_only,omitempty"`
+	CanAlwaysAllow        bool                     `json:"can_always_allow,omitempty"`
+	WakeSource            BashApprovalWakeSource   `json:"wake_source"`
+	ExpiresAt             *time.Time               `json:"expires_at,omitempty"`
+	CreatedAt             time.Time                `json:"created_at"`
 }
 
 // ToPrompt projects a BashApproval row into the UI-facing BashApprovalPrompt.
@@ -356,6 +364,7 @@ func (a BashApproval) ToPrompt() BashApprovalPrompt {
 		CommandSHA256:         a.CommandSHA256,
 		Mode:                  a.Payload.Mode,
 		Reason:                a.Payload.Reason,
+		ReasonParts:           append([]BashApprovalReasonPart(nil), a.Payload.ReasonParts...),
 		MatchedRuleIndex:      a.Payload.MatchedRuleIndex,
 		MatchedRulePattern:    a.Payload.MatchedRulePattern,
 		Opaque:                a.Payload.Opaque,
@@ -424,17 +433,17 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 		tool = BashApprovalToolBash
 	}
 	canon := struct {
-		PodID          string `json:"pod_id"`
-		BotID          string `json:"bot_id"`
-		Tool           string `json:"tool"`
-		Command        string `json:"command"`
-		Cwd            string `json:"cwd"`
-		WaitSeconds    int    `json:"wait_seconds"`
-		Background     bool   `json:"background"`
-		NotifyOnExit   bool   `json:"notify_on_exit"`
-		Description    string `json:"description"`
-		TimeoutSeconds int    `json:"timeout_seconds"`
-		Persistent     bool   `json:"persistent"`
+		PodID                 string `json:"pod_id"`
+		BotID                 string `json:"bot_id"`
+		Tool                  string `json:"tool"`
+		Command               string `json:"command"`
+		Cwd                   string `json:"cwd"`
+		WaitSeconds           int    `json:"wait_seconds"`
+		Background            bool   `json:"background"`
+		NotifyOnExit          bool   `json:"notify_on_exit"`
+		Description           string `json:"description"`
+		TimeoutSeconds        int    `json:"timeout_seconds"`
+		Persistent            bool   `json:"persistent"`
 		ServiceAction         string `json:"service_action"`
 		ServiceName           string `json:"service_name"`
 		ServiceConfigSHA256   string `json:"service_config_sha256,omitempty"`
