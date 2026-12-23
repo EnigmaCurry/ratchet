@@ -159,7 +159,7 @@ func TestDockerClientBuildImageAndRemoveImage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewDockerClient: %v", err)
 		}
-		tarBytes, err := buildPodImageContextTar("ratchet-sandbox:latest", "sha256:0123456789abcdef", []string{"emacs-nox", "ffmpeg"})
+		tarBytes, err := buildPodImageContextTar("ratchet-sandbox:latest", "sha256:0123456789abcdef", "", []string{"emacs-nox", "ffmpeg"})
 		if err != nil {
 			t.Fatalf("buildPodImageContextTar: %v", err)
 		}

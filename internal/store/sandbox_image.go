@@ -131,8 +131,8 @@ func (s *SQLiteStore) MigrateSandboxImages(ctx context.Context, operatorImage st
 	return out, nil
 }
 
-// MigrationDerivedPodImagesPurged marks that every derived per-Pod image from
-// before custom images became admin-only has been removed from the engine
+// MigrationDerivedPodImagesPurged marks that this instance's derived per-Pod
+// images from before custom images became admin-only have been removed
 // (cmd/ratchet records it once SandboxManager.PurgeDerivedPodImages succeeds).
 const MigrationDerivedPodImagesPurged = "sandbox.derived_pod_images.purged"
 
