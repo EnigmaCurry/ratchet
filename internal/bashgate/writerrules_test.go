@@ -39,6 +39,9 @@ func formCommandNames() []string {
 	for prog := range aptTables {
 		add(prog)
 	}
+	for _, prog := range strings.Fields(lessPrograms) {
+		add(prog)
+	}
 	for prog := range subcommandTables {
 		add(prog)
 	}
@@ -83,6 +86,9 @@ func formReads() map[string]map[string]string {
 	reads["sqlite3"] = map[string]string{"flags": strings.Join(flags, " "), "values": "", "subs": ""}
 	for prog, table := range aptTables {
 		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "subs": table.subs}
+	}
+	for _, prog := range strings.Fields(lessPrograms) {
+		reads[prog] = map[string]string{"words": lessWords}
 	}
 	for prog, table := range subcommandTables {
 		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "paths": table.subs, "letters": table.letters, "options": table.long}
@@ -327,7 +333,7 @@ func TestStrongRuleNote(t *testing.T) {
 		"apt-get install *": strong, "apt-get -y install *": strong, "apt install *": strong, "apt -t x install *": strong, "apt *": weak, "apt list *": weak, "apt -t *": weak, "apt inst*": weak,
 		"fd -x *": strong, "/usr/bin/fd . --exec *": strong, "fd . -x*": weak, "rg --pre=x *": strong, "rg foo *": weak, "openssl rand -out *": strong, "openssl x509 *": weak, "journalctl --rotate *": strong,
 		"cargo --config *": strong, "cargo +nightly build --config=a *": strong, "cargo '' install *": weak, "cargo +nightly install *": strong, "cargo build *": weak, "ip link set *": strong, "ip -4 frob *": strong, "ip link *": weak, "ip link show *": weak, "ip route get *": weak,
-		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "docker ps *": weak, "podman ps --runtime *": strong, "docker logs -fn5 *": weak, "docker ps -aH *": strong, "podman-remote run *": strong, "less -N+x *": weak, "openssl cms *": strong, "openssl *": weak, "zless -o *": strong,
+		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "docker ps *": weak, "podman ps --runtime *": strong, "docker logs -fn5 *": weak, "docker ps -aH *": strong, "podman-remote run *": strong, "less -N+x *": strong, "less *": weak, "less -N *": weak, "less -NRS -j5 -- +G *": weak, "less --Lesskey-src=f *": strong, "zless -N --cm x *": strong, "less '-N --cmd=x' *": strong, "less +x *": strong,
 		"git s*": broad, "gh *": broad, "p*": broad, "*": broad, "npx*": "Does not apply to npx itself", "bash*": "Does not apply to bash itself",
 	}
 	var patterns []string

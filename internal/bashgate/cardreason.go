@@ -69,6 +69,9 @@ var knownNames = func() map[string]bool {
 	for name := range hiddenSubcommands {
 		m[name] = true
 	}
+	for _, name := range strings.Fields(lessPrograms) {
+		m[name] = true
+	}
 	for name := range subcommandTables {
 		m[name] = true
 	}

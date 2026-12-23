@@ -25,30 +25,39 @@ type optionForms struct {
 	single bool         // -name and --name are the same, and there are no bundles
 	starts bool         // single, and every option that begins like one counts, instead of every beginning of one
 	exact  string       // names of which only the whole one counts
-	plus   bool         // + begins a command, as if typed, also behind options in one word
 }
 
-// lessForms: less carries out what stands behind a +, and there ! starts a program
-// and s writes a file. Settings of lesskey (-k) can set LESSOPEN, which names a program.
-var lessForms = optionForms{kind: classWriter, short: "oOk", long: "--log-file --LOG-FILE --cmd --lesskey-file --lesskey-src --lesskey-content", plus: true}
+// lessPrograms are less, less under another name, and scripts that hand it their words.
+const lessPrograms = "less pager zless bzless xzless lzless lz4less zstless zstdless"
 
-// plusPlace only goes to a place in the file: +F, +G, +20, ++50%.
-var plusPlace = regexp.MustCompile(`^\+\+?([0-9]*[gG%]?|F)$`)
+// lessWords is what may begin with - or + for less, as a whole word. less takes the
+// name of an option in capitals and shortened, and several options from one word
+// ('-N --Lesskey-src=f'), so nothing else is read: options that take a file (-o, -k,
+// -T), a command (--cmd, +!x), a pattern or a text (-p, -P, -t, -D) or open devices
+// (-f) ask, and so does every one that is not here. The rules editor has a copy.
+const lessWords = `^(?:--?` + // the input, the end of the options
+	`|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+` + // how to search, show, number, ring, highlight, quit; -L turns LESSOPEN off
+	`|-[bhjxyz]-?[0-9]+` + // a number of buffers, lines or columns
+	`|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)` +
+	`|\+\+?(?:[0-9]+[gG%]?|[GF]))$` // a place in the file
+
+var lessWord = regexp.MustCompile(lessWords)
+
+// checkLess is for writesInSomeForm.
+func checkLess(prog string, args []parsedWord) cardtext.Text {
+	for _, w := range args {
+		if w.text != "" && strings.ContainsRune("+-", rune(w.text[0])) && !lessWord.MatchString(w.text) {
+			return say("%s with %s, which is not on the gate's list of its options that only choose what is shown, so it could start a program or write files", progText(prog), word(w.text))
+		}
+	}
+	return none
+}
 
 var optionFormTables = map[string]optionForms{
 	"fd":           {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"fdfind":       {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"rg":           {kind: classStarter, long: "--pre --pre-glob --hostname-bin"},
 	"tree":         {kind: classWriter, short: "oR", long: "--output"}, // -R writes 00Tree.html files
-	"less":         lessForms,
-	"pager":        lessForms, // less under another name, and scripts that hand it their words
-	"zless":        lessForms,
-	"bzless":       lessForms,
-	"xzless":       lessForms,
-	"lzless":       lessForms,
-	"lz4less":      lessForms,
-	"zstless":      lessForms,
-	"zstdless":     lessForms,
 	"file":         {kind: classWriter, short: "C", valued: "mFefP", long: "--compile"},
 	"inotifywait":  {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
 	"fsnotifywait": {kind: classWriter, short: "o", valued: "et", long: "--outfile"},
@@ -78,9 +87,6 @@ func (f optionForms) has(name string) bool {
 // find returns the first of the options in words, or "".
 func (f optionForms) find(words []parsedWord) string {
 	for _, w := range words[1:] {
-		if f.plus && w.text != "" && strings.ContainsRune("+-", rune(w.text[0])) && strings.Contains(w.text, "+") && !(isFixedWord(w) && plusPlace.MatchString(w.text)) {
-			return w.text
-		}
 		if len(w.text) < 2 || w.text[0] != '-' || w.text == "--" {
 			continue
 		}
@@ -114,7 +120,7 @@ func (f optionForms) find(words []parsedWord) string {
 // subcommand.
 func readsForms(prog string) bool {
 	_, ok := optionFormTables[prog]
-	return ok || prog == "cargo" || prog == "kubectl" || prog == "docker" || prog == "podman"
+	return ok || hasField(lessPrograms, prog) || prog == "cargo" || prog == "kubectl" || prog == "docker" || prog == "podman"
 }
 
 var unchecked = say("the gate does not check what that does")
@@ -342,11 +348,11 @@ func startsInSomeForm(prog string, words []parsedWord) cardtext.Text {
 
 // writesInSomeForm is for writesFiles.
 func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
+	if hasField(lessPrograms, prog) {
+		return checkLess(prog, words[1:])
+	}
 	if f, ok := optionFormTables[prog]; ok && f.kind == classWriter {
 		if option := f.find(words); option != "" {
-			if f.plus && !strings.HasPrefix("--log-file", strings.ToLower(option)) && !strings.EqualFold(option, "-o") {
-				return say("%s with %s, which gives it commands or settings that can start a program or write files", progText(prog), word(option))
-			}
 			return say("%s with %s, which can write files or load settings or code", progText(prog), word(option))
 		}
 	}

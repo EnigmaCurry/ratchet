@@ -275,13 +275,14 @@ func programClassOf(prog string) programClass {
 	_, forms := optionFormTables[prog]
 	_, hidden := hiddenSubcommands[prog]
 	_, subs := subcommandTables[prog]
+	less := hasField(lessPrograms, prog)
 	_, apt := aptTables[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, forms, hidden, subs, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, hidden, subs, less, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
 	case fileWriters[prog]:
 		return classWriter

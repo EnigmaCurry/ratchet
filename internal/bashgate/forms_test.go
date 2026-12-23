@@ -43,7 +43,7 @@ var unreadForms = []string{
 var readingForms = []string{
 	"fd", "fd -e go x", "fd -tf -d 2 . src", "fd -e x", "fd --extension go", "fd --exclude x", "rg a", "rg -n --pretty a .", "rg -x a", "rg \"$P\" .",
 	"tree -L 2", "tree -a src", "less a", "less -R a", "file a", "file -b --mime-type a", "file --mime a", "ss -tlnp", "ss -H -t", "journalctl -u x -n 5", "eslint src", "eslint --fix-dry-run src",
-	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a", "openssl sha256 a", "openssl enc -base64 -in a", "openssl list -providers", "openssl verify -CAfile a b", "openssl -version", "less +G a", "less +20 a", "less ++F a", "zless a", "pager -R a",
+	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a", "openssl sha256 a", "openssl enc -base64 -in a", "openssl list -providers", "openssl verify -CAfile a b", "openssl -version", "less +G a", "less +20 a", "less ++F a", "less -NRSXFi a", "less -j5 -x4 -z-4 a", "less --no-init --chop-long-lines -- a", "less -", "less -LV", "zless a", "pager -R a",
 	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls", "docker", "docker container", "docker --version", "docker --context=x ps", "docker --context x -D images", "docker pull a", "docker stop c", "docker restart c", "docker rmi a", "docker network create n", "docker volume ls", "docker logs \"$C\"", "docker ps -aq --no-trunc --filter name=x", "docker logs -fn50 c", "docker ps --format {{.Names}}", "docker inspect -f {{.State.Status}} c", "docker logs -f --tail=5 c", "docker rm -fv c", "podman images -n --format json", "docker stats --no-stream", "podman pod ps", "podman image exists a",
 	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
 	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
@@ -200,4 +200,76 @@ func TestFormsAgainstTheRealPrograms(t *testing.T) {
 		})
 	}
 	t.Logf("%d forms run", ran)
+}
+
+// TestLessOptions: less takes a long option in capitals, shortened and from the middle
+// of a word, so only whole words that are on the list run. Each of these started a
+// program or wrote a file with less 710, or takes a value that is not a number.
+func TestLessOptions(t *testing.T) {
+	asks := []string{"--LESSKEY-SRC=k", "--Lesskey-src=k", "--LESSKEY-CONTENT=x", "'--tilde --LESSKEY-SRC=k'", "--CMD='!./x'", "--Cmd=x", "'-N--cmd=!./x'", "'-N --cmd=!./x'", "'--use-color --cmd=!./x'", "'--header=1$--cmd=!./x'",
+		"--Log-file=m", "'--tilde --log-file=m'", "-N-", "-N- --LESSKEY-SRC=k", "-K-ok", "--no-ini", "--No-init", "--NO-INIT", "--no-init=1", "'--no-init '", "'-N '", "'-j5$-ok'", "-j5x", "-jx", "-x", "-j.5", "-f", "-pa", "-p a", "-Pa", "-t a", "-T a", "-Da", "-D a", "-b", "-\"$X\"", "'-\"a'", "-#5", "-~", "-?", "-5", "+", "+/a", "+20p", "+GG", "'+G!x'", "+-", "---", "---no-init", "--autosave=x", "--header=1", "--tilde"}
+	for _, prog := range strings.Fields(lessPrograms) {
+		for _, w := range asks {
+			for _, cmd := range []string{prog + " " + w + " a", prog + " -N " + w + " a", prog + " a " + w, prog + " -- " + w} {
+				if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+					t.Errorf("%q runs", cmd)
+				}
+				if own := (model.BashApprovalRule{Action: "allow", Pattern: cmd}); !strings.Contains(cmd, `"$`) && !strings.Contains(cmd, "-?") && engineAsks(t, NewRuleEngine(), cmd, true, own).Action != ActionAllow {
+					t.Errorf("%q asks with its own rule", cmd)
+				}
+			}
+		}
+	}
+	for _, name := range []string{"LESS", "LESSOPEN", "LESSCLOSE", "LESSKEYIN", "LESSKEY_CONTENT", "LESSEDIT", "LESSSECURE"} {
+		for _, cmd := range []string{name + "=-N less a", name + "=--cmd=x less a", name + "='-N--cmd=!x' zless a", "export " + name + "=-R; less a"} {
+			if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "*"}); d.Action != ActionAsk {
+				t.Errorf("%q runs", cmd)
+			}
+		}
+	}
+}
+
+// TestShortenedOptions: many programs take the beginning of a long option for all of
+// it, so in every table each beginning of a name asks, with one letter or more. A name
+// that only counts as a whole is for openssl, which takes nothing shorter.
+func TestShortenedOptions(t *testing.T) {
+	n := 0
+	for prog, f := range optionFormTables {
+		for _, long := range strings.Fields(f.long + " " + f.exact) {
+			name := strings.TrimPrefix(long, "--")
+			first := 1
+			if f.starts {
+				first = len(name)
+			}
+			dashes := []string{"--"}
+			if f.single {
+				dashes = append(dashes, "-")
+			}
+			for end := first; end <= len(name); end++ {
+				for _, d := range dashes {
+					for _, cmd := range []string{prog + " " + d + name[:end] + " x", prog + " " + d + name[:end] + "=x", prog + " a " + d + name[:end] + "=x b"} {
+						n++
+						if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAsk {
+							t.Errorf("%q runs", cmd)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, word := range []string{"--c", "--conf"} {
+		if d := engineAsks(t, NewRuleEngine(), "cargo "+word+" a=b build", true); d.Action != ActionAsk {
+			t.Errorf("cargo %s runs", word)
+		}
+	}
+	// The other tables list what runs, so a shortened name is not on them. (kubectl
+	// takes none.)
+	for _, cmd := range []string{"sqlite3 -read a.db 'select 1'", "ip -det a", "apt list --inst", "docker ps --al", "podman ps --form x", "curl --sil https://h/x", "sort --rev a", "uniq --cou a", "npm test --sil", "git log --onel"} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAsk {
+			t.Errorf("%q runs", cmd)
+		}
+	}
+	if n < 500 {
+		t.Errorf("only %d forms", n)
+	}
 }
