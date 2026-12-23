@@ -48,7 +48,7 @@ func TestProgramsThatStartAnother(t *testing.T) {
 		}
 	}
 	for cmd, want := range map[string]string{
-		"uv run rm -rf d": "Can start another program through uv. ", "npx x": "Runs another command through npx. ", "npm exec x": "Runs npm exec, which is not on the gate's list of npm commands and could start another program. ", "setpriv make": "Runs another command through setpriv. ",
+		"uv run rm -rf d": "Can start another program through uv. ", "npx x": "Runs another command through npx. ", "npm exec x": "Runs npm \"exec\", which is not on the gate's list of npm commands and could start another program. ", "setpriv make": "Runs another command through setpriv. ",
 		"npm $X": "Npm has a variable or wildcard in front of its command", "npm run env x": "Can start another program through npm run env. ",
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); !strings.Contains(d.Reason, want) {

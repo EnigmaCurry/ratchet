@@ -271,7 +271,7 @@ func FuzzBashGateCertaintyInvariant(f *testing.F) {
 		}
 
 		// Must have zero NUL or disallowed control bytes.
-		if reason := checkSourceBytes(cmd); reason != "" {
+		if reason := checkSourceBytes(cmd); reason != none {
 			t.Fatalf("ActionAllow on command with control bytes (%s): %q", reason, cmd)
 		}
 
@@ -519,7 +519,7 @@ func FuzzR6SecurityInvariants(f *testing.F) {
 		if dec.Action != ActionAllow {
 			return
 		}
-		if checkSourceBytes(cmd) != "" {
+		if checkSourceBytes(cmd) != none {
 			t.Fatalf("ActionAllow with control bytes: %q", cmd)
 		}
 		parser := syntax.NewParser(syntax.Variant(syntax.LangBash))

@@ -1,7 +1,7 @@
 package bashgate
 
 import (
-	"fmt"
+	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"regexp"
 	"strings"
 )
@@ -115,19 +115,19 @@ const (
 // stands behind them, not even --version.
 var alwaysOpaqueLists = []struct {
 	class  programClass
-	reason string // %s is the program
+	reason cardtext.Format // %s is the program
 	names  string
 }{
-	{classAsks, "runs commands through shell %s", "sh bash dash zsh ksh ash csh tcsh fish mksh rbash"},
-	{classAsks, "awk programs are not inspected", "awk gawk mawk nawk igawk gawkbug"},
-	{classAsks, "deno subcommands are not inspected", "deno"},
-	{classAsks, "opens an editor (%s), which can run commands", `
+	{classAsks, cardtext.New("runs commands through shell %s"), "sh bash dash zsh ksh ash csh tcsh fish mksh rbash"},
+	{classAsks, cardtext.New("awk programs are not inspected"), "awk gawk mawk nawk igawk gawkbug"},
+	{classAsks, cardtext.New("deno subcommands are not inspected"), "deno"},
+	{classAsks, cardtext.New("opens an editor (%s), which can run commands"), `
 		vi vim vim.tiny nvim ex view rview editor nano pico rnano select-editor sensible-editor sensible-browser sensible-pager sensible-terminal`},
-	{classAsks, "can run code that %s reads from its arguments or files", `
+	{classAsks, cardtext.New("can run code that %s reads from its arguments or files"), `
 		cpan perldoc perlbug perlthanks instmodsh pydoc pdb bashbug babeljs-node babeljs-7-node tape gyp node-gyp arborist npm-arborist lto-dump
 		ratchet-chromium Xvfb xkbevd ssh-add sshd unzipsfx`},
-	{classAsks, "handles keys or passwords (%s)", "gpg gpgsm gpgconf dirmngr gocryptfs-xray pinentry pinentry-curses"},
-	{classAsks, "administers the system (%s)", `
+	{classAsks, cardtext.New("handles keys or passwords (%s)"), "gpg gpgsm gpgconf dirmngr gocryptfs-xray pinentry pinentry-curses"},
+	{classAsks, cardtext.New("administers the system (%s)"), `
 		addgroup adduser delgroup deluser groupadd groupdel groupmod useradd userdel usermod newusers update-passwd
 		chage chfn chgpasswd chpasswd chsh expiry gpasswd grpck grpconv grpunconv passwd pwck pwconv pwunconv shadowconfig vigr vipw add-shell remove-shell update-shells
 		faillock mkhomedir_helper pam-auth-update pam_namespace_helper pam_timestamp_check pwhistory_helper unix_chkpwd unix_update
@@ -138,14 +138,14 @@ var alwaysOpaqueLists = []struct {
 		arpd bridge dcb devlink genl nft nsupdate rdma sysctl tc tipc vdpa
 		agetty getty blkdiscard blkzone blockdev chcpu chmem fsck fsfreeze fstrim fusermount fusermount3 ldattach losetup mkfs mkswap mount partx pivot_root readprofile rtcwake swaplabel swapoff swapon switch_root umount wipefs zramctl
 		chcon killall5 rmt rmt-tar setcap`},
-	{classStarter, "runs an inner shell session through %s", "script"},
-	{classStarter, "runs a command repeatedly through %s", "watch"},
-	{classStarter, "runs another command in altered namespaces through %s", "unshare"},
-	{classStarter, "runs another command in another namespace through %s", "nsenter"},
-	{classStarter, "runs another command under %s", "chroot"},
-	{classStarter, "runs multi-call applets through %s", "busybox toybox coreutils"},
-	{classStarter, "can run another command (%s COMMAND)", "ssh-agent"},
-	{classStarter, "runs another command through %s", `
+	{classStarter, cardtext.New("runs an inner shell session through %s"), "script"},
+	{classStarter, cardtext.New("runs a command repeatedly through %s"), "watch"},
+	{classStarter, cardtext.New("runs another command in altered namespaces through %s"), "unshare"},
+	{classStarter, cardtext.New("runs another command in another namespace through %s"), "nsenter"},
+	{classStarter, cardtext.New("runs another command under %s"), "chroot"},
+	{classStarter, cardtext.New("runs multi-call applets through %s"), "busybox toybox coreutils"},
+	{classStarter, cardtext.New("can run another command (%s COMMAND)"), "ssh-agent"},
+	{classStarter, cardtext.New("runs another command through %s"), `
 		env sudo doas su runuser xargs parallel nohup time nice ionice timeout stdbuf setsid strace ltrace flock taskset prlimit chrt
 		setarch linux32 linux64 uname26 i386 i486 i586 i686 x86_64 aarch64 arm64 armv7l armv8l
 		setpriv runcon capsh sg gosu su-exec pkexec run0 systemd-run start-stop-daemon choom uclampset coresched numactl pipesz
@@ -158,11 +158,11 @@ var alwaysOpaqueLists = []struct {
 		debconf debconf-apt-progress dpkg-buildpackage dpkg-maintscript-helper diff3 sdiff fcgistarter rotatelogs gocryptfs gpg-agent gpg-connect-agent mount.fuse mount.fuse3`},
 }
 
-var alwaysOpaquePrograms, alwaysOpaqueClass = func() (map[string]string, map[string]programClass) {
-	reasons, classes := map[string]string{}, map[string]programClass{}
+var alwaysOpaquePrograms, alwaysOpaqueClass = func() (map[string]cardtext.Text, map[string]programClass) {
+	reasons, classes := map[string]cardtext.Text{}, map[string]programClass{}
 	for _, l := range alwaysOpaqueLists {
 		for _, name := range strings.Fields(l.names) {
-			reasons[name], classes[name] = strings.ReplaceAll(l.reason, "%s", name), l.class
+			reasons[name], classes[name] = l.reason.With(cardtext.Name(name, map[string]bool{name: true})), l.class
 		}
 	}
 	return reasons, classes
@@ -237,42 +237,42 @@ func hasField(list, word string) bool {
 }
 
 // startsProgram says why a command can start another program, or returns "".
-func startsProgram(prog string, words []parsedWord) string {
+func startsProgram(prog string, words []parsedWord) cardtext.Text {
 	if subs, ok := startingSubcommands[prog]; ok {
 		return startsBySubcommand(prog, words[1:], subs)
 	}
 	if t, ok := commandTables[prog]; ok {
 		return t.unlisted(prog, words[1:])
 	}
-	return ""
+	return none
 }
 
 // startsBySubcommand: nobody reads the options in front of the subcommand, so
 // behind one any word can be it.
-func startsBySubcommand(prog string, args []parsedWord, subs string) string {
+func startsBySubcommand(prog string, args []parsedWord, subs string) cardtext.Text {
 	if prog == "uv" && len(args) > 0 && args[0].text == "tool" {
 		args = args[1:]
 	}
 	options := false
 	for _, w := range args {
 		if !isFixedWord(w) || hasField(subs, w.text) {
-			return "can start another program through " + prog
+			return say("can start another program through %s", progText(prog))
 		}
 		if strings.HasPrefix(w.text, "-") && w.text != "-" {
 			options = true
 		} else if !options && w.text != "" && w.text != "-" {
-			return "" // another subcommand
+			return none // another subcommand
 		}
 	}
-	return ""
+	return none
 }
 
-func (t commandTable) unlisted(prog string, args []parsedWord) string {
+func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
 	sub := 0
 	for ; sub < len(args); sub++ {
 		w := args[sub]
 		if !isFixedWord(w) {
-			return fmt.Sprintf("%s has a variable or wildcard in front of its command, or as its command; write that part out", prog)
+			return say("%s has a variable or wildcard in front of its command, or as its command; write that part out", progText(prog))
 		}
 		if !strings.HasPrefix(w.text, "-") {
 			break
@@ -284,38 +284,38 @@ func (t commandTable) unlisted(prog string, args []parsedWord) string {
 				break
 			}
 			if sub++; sub < len(args) && !isSafeSingleWordValue(args[sub]) {
-				return fmt.Sprintf("%s option %q has a value that can become several words; put it in double quotes", prog, name)
+				return say("%s option %s has a value that can become several words; put it in double quotes", progText(prog), word(name))
 			}
 		case !hasField(t.flags, w.text):
-			return fmt.Sprintf("%s is not on the gate's list for %s before the command", name, prog)
+			return say("%s is not on the gate's list for %s before the command", word(name), progText(prog))
 		}
 	}
 	if sub >= len(args) {
-		return ""
+		return none
 	}
 	if !hasField(t.subs, args[sub].text) {
-		return fmt.Sprintf("runs %s %s, which is not on the gate's list of %s commands and could start another program", prog, args[sub].text, prog)
+		return say("runs %s %s, which is not on the gate's list of %s commands and could start another program", progText(prog), word(args[sub].text), progText(prog))
 	}
 	switch args[sub].text {
 	case "run", "run-script", "rum", "urn":
 	default:
-		return ""
+		return none
 	}
 	// `npm run env CMD` is the env program.
 	options := false
 	for _, w := range args[sub+1:] {
 		switch {
 		case !isFixedWord(w):
-			return fmt.Sprintf("%s run has a variable or wildcard in the place of the script name; write it out", prog)
+			return say("%s run has a variable or wildcard in the place of the script name; write it out", progText(prog))
 		case w.text == "env":
-			return fmt.Sprintf("can start another program through %s run env", prog)
+			return say("can start another program through %s run env", progText(prog))
 		case w.text == "--":
-			return ""
+			return none
 		case strings.HasPrefix(w.text, "-"):
 			options = true // the next word can be its value
 		case !options:
-			return ""
+			return none
 		}
 	}
-	return ""
+	return none
 }

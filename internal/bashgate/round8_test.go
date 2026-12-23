@@ -79,10 +79,10 @@ func TestLeadingWildcardOperandNeedsToStandAlone(t *testing.T) {
 		{`for d in a b; do git add ./*.go; done`, ActionAllow},
 	})
 	for cmd, hint := range map[string]string{
-		`touch a && git add *.go`:              "write ./*.go or put it after --",
-		`touch a && git add *`:                 "write ./* or put it after --",
-		`touch a && tar -czf o.tgz *.txt`:      "write ./*.txt or put it after --",
-		`touch a && rsync -av *.txt /tmp/dst/`: "write ./*.txt",
+		`touch a && git add *.go`:              "write ./ in front of it or put it after --",
+		`touch a && git add *`:                 "write ./ in front of it or put it after --",
+		`touch a && tar -czf o.tgz *.txt`:      "write ./ in front of it or put it after --",
+		`touch a && rsync -av *.txt /tmp/dst/`: "write ./ in front of it",
 	} {
 		if dec := evalHuman(t, StarterPresetPolicy(), cmd); dec.Action != ActionAsk || !strings.Contains(dec.Reason, hint) {
 			t.Errorf("%q: reason %q does not say %q", cmd, dec.Reason, hint)
@@ -318,8 +318,8 @@ func TestReasonsSayWhatToChange(t *testing.T) {
 		{`git add "$@"`, "put it after --", "", `git add -- "$@"`},
 		{`git commit -m $MSG`, "double quotes around the value", "", `git commit -m "$MSG"`},
 		{`git commit --message=$MSG`, "double quotes around the value", "", `git commit --message="$MSG"`},
-		{`git commit -m$MSG`, `like -m "$VALUE"`, "", `git commit -m "$MSG"`},
-		{`git commit -am"$MSG"`, `like -m "$VALUE"`, "", `git commit -am "$MSG"`},
+		{`git commit -m$MSG`, `of its own behind "-m", like "$VALUE"`, "", `git commit -m "$MSG"`},
+		{`git commit -am"$MSG"`, `of its own behind "-m", like "$VALUE"`, "", `git commit -am "$MSG"`},
 		{`git diff -U"$N"`, "start the value with fixed text", "", `git diff -U1"$N"`},
 		{`git push origin "$B"`, `like "refs/heads/$NAME"`, "--", `git push origin refs/heads/main`},
 		{`git clone "$URL"`, `like "https://$HOST/path"`, "--", `git clone "https://$HOST/r"`},
@@ -333,7 +333,7 @@ func TestReasonsSayWhatToChange(t *testing.T) {
 		{`git checkout "$BRANCH"`, `like "feature/$NAME"`, "--", `git checkout "feature/$B"`},
 		{`git checkout $BRANCH`, "write them out", "--", `git checkout main`},
 		{`git switch "$BRANCH"`, `like "feature/$NAME"`, "--", `git switch "feature/$B"`},
-		{`touch a; git show *.go`, "write ./*.go", "after --", `touch a; git show ./*.go`},
+		{`touch a; git show *.go`, "write ./ in front of it", "after --", `touch a; git show ./*.go`},
 		{`git diff "$REV"`, `like "HEAD~$N"`, "after --", `git diff "HEAD~$N"`},
 		{`git show "$C"`, `like "HEAD~$N"`, "after --", `git show "HEAD~$N"`},
 		{`git log --grep -x`, "--grep=VALUE", "", `git log --grep=-x`},

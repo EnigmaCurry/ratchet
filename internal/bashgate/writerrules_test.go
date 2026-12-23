@@ -40,7 +40,7 @@ func writerCommandNames() []string {
 	slices.Sort(subs)
 	for _, sub := range slices.Compact(subs) {
 		for _, prog := range []string{"git", "go", "cargo", "kubectl"} {
-			if writesFiles(prog, []parsedWord{staticWord(prog), staticWord(sub)}) != "" {
+			if writesFiles(prog, []parsedWord{staticWord(prog), staticWord(sub)}) != none {
 				names = append(names, prog+" "+sub)
 				if prog == "git" {
 					names = append(names, "hub "+sub)
@@ -89,7 +89,7 @@ console.log(JSON.stringify(patterns.map((pattern) => writerRuleNote({ action: "a
 // command that can write files, for which the gate does not count it.
 func coversWriter(cmd, pattern string) bool {
 	p := ParseCommand(cmd)
-	return !p.Opaque && len(p.Commands) == 1 && p.Commands[0].writes != "" && hasRuleWildcard(pattern) && allowRuleMatches(p.Commands[0], pattern)
+	return !p.Opaque && len(p.Commands) == 1 && p.Commands[0].writes != none && hasRuleWildcard(pattern) && allowRuleMatches(p.Commands[0], pattern)
 }
 
 func targetOrVersion(prog string) bool {

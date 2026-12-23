@@ -1,7 +1,7 @@
 package bashgate
 
 import (
-	"fmt"
+	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"strings"
 )
 
@@ -624,7 +624,7 @@ var gitURLSchemes = map[string]bool{
 // repositoryReason checks the first operand of a git command that talks to a
 // repository. It asks for transport helpers, and for a word whose fixed start
 // is too short to rule one out (`"ext$X"`).
-func repositoryReason(prog string, w parsedWord) string {
+func repositoryReason(prog string, w parsedWord) cardtext.Text {
 	n := 0
 	for n < len(w.parts) && w.parts[n].Kind == TmplLit {
 		n++
@@ -641,24 +641,23 @@ func repositoryReason(prog string, w parsedWord) string {
 		i++
 	}
 	scheme, rest := string(lit[:i]), string(lit[i:])
-	unclear := fmt.Sprintf("%s uses %s, which could name a transport that runs a program; start it with a fixed address, like \"https://$HOST/path\"",
-		prog, echoWord(w, "a variable"))
+	unclear := say("%s uses %s, which could name a transport that runs a program; start it with a fixed address, like \"https://$HOST/path\"", progText(prog), word(w.text))
 	switch {
 	case i == 0 && n > 0:
-		return "" // `./repo`, `/srv/repo`: a path
+		return none // `./repo`, `/srv/repo`: a path
 	case rest == "":
 		if complete {
-			return "" // a remote name
+			return none // a remote name
 		}
 		return unclear
 	case rest[0] != ':':
-		return "" // `user@host:path`, `dir/repo`
+		return none // `user@host:path`, `dir/repo`
 	case strings.HasPrefix(rest, "::"), strings.HasPrefix(rest, "://") && !gitURLSchemes[scheme]:
-		return fmt.Sprintf("%s uses the transport %q, which runs a separate program", prog, scheme)
+		return say("%s uses the transport %s, which runs a separate program", progText(prog), word(scheme))
 	case !complete && (rest == ":" || rest == ":/"):
 		return unclear
 	}
-	return ""
+	return none
 }
 
 func isDashDigits(s string) bool {
@@ -682,26 +681,25 @@ func isDashDigits(s string) bool {
 //
 // After `--` words are plain operands, except for specs with strictOperands,
 // which check them like the operands before it.
-func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) (reason, leadingGlob string) {
+func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) (reason, leadingGlob cardtext.Text) {
 	seen := map[string]bool{}
-	operand := func(w parsedWord) string {
+	operand := func(w parsedWord) cardtext.Text {
 		if spec.noOperands {
-			return fmt.Sprintf("%s is only readable without further words", prog)
+			return say("%s is only readable without further words", progText(prog))
 		}
 		if len(spec.operandsNeedOpt) > 0 {
 			for _, o := range spec.operandsNeedOpt {
 				if seen[o] {
-					return ""
+					return none
 				}
 			}
-			return fmt.Sprintf("%s with a name can change the repository; only listing (%s) is readable",
-				prog, spec.operandsNeedOpt[len(spec.operandsNeedOpt)-1])
+			return say("%s with a name can change the repository; only listing (%s) is readable", progText(prog), word(spec.operandsNeedOpt[len(spec.operandsNeedOpt)-1]))
 		}
-		return ""
+		return none
 	}
 	positionals := 0
 	// operandWord checks that a word cannot be read as an option.
-	operandWord := func(w parsedWord, legacyWord bool) string {
+	operandWord := func(w parsedWord, legacyWord bool) cardtext.Text {
 		first := positionals == 0
 		positionals++
 		sp := spec
@@ -717,23 +715,23 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 			return remoteCommandReason(prog, w)
 		case !legacyWord && startsStaticNonDash(w) && (isSafeSingleWordValue(w) || isPureGlob(w)):
 		case !legacyWord && !spec.repoOperand && isLeadingWildcardGlob(w):
-			if leadingGlob == "" {
+			if leadingGlob == none {
 				leadingGlob = leadingGlobReason(prog, w, spec)
 			}
 		default:
 			return dynamicOperandReason(prog, w, sp)
 		}
 		if spec.repoOperand && first {
-			if r := repositoryReason(prog, w); r != "" {
+			if r := repositoryReason(prog, w); r != none {
 				return r
 			}
 		}
 		return operand(w)
 	}
 	// value checks the separate value of option opt at args[i].
-	value := func(opt string, i int) string {
+	value := func(opt string, i int) cardtext.Text {
 		if i >= len(args) {
-			return fmt.Sprintf("%s option %q is missing its argument", prog, opt)
+			return say("%s option %s is missing its argument", progText(prog), word(opt))
 		}
 		v := args[i]
 		if spec.stopAfterPos > 0 && (v.dynamic || v.hasUnquotedGlob) {
@@ -747,10 +745,9 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 			if strings.HasPrefix(opt, "--") {
 				example = opt + "=VALUE"
 			}
-			return fmt.Sprintf("%s option %q is followed by a word that starts with '-'; if that word is its value, join them as in %s",
-				prog, opt, example)
+			return say("%s option %s is followed by a word that starts with '-'; if that word is its value, join them as in %s", progText(prog), word(opt), word(example))
 		}
-		return ""
+		return none
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -765,10 +762,10 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				}
 				check := operand
 				if spec.strictOperands {
-					check = func(w parsedWord) string { return operandWord(w, false) }
+					check = func(w parsedWord) cardtext.Text { return operandWord(w, false) }
 				}
-				if r := check(rest); r != "" {
-					return r, ""
+				if r := check(rest); r != none {
+					return r, none
 				}
 			}
 			break
@@ -776,30 +773,30 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 
 		if w.dynamic || w.hasUnquotedGlob {
 			if spec.stopAfterPos > 0 {
-				return remoteCommandReason(prog, w), ""
+				return remoteCommandReason(prog, w), none
 			}
 			if opt := staticLongOptionName(w); opt != "" {
 				if !spec.longReqArg[opt] && !spec.longOptArg[opt] {
-					return unlistedOptionReason(prog, opt), ""
+					return unlistedOptionReason(prog, opt), none
 				}
 				if !isSafeSingleWordValue(w) {
-					return optionValueReason(prog, w), ""
+					return optionValueReason(prog, w), none
 				}
 				seen[opt] = true
 				continue
 			}
 			if r := shortOptionTakingValue(w, spec); r != 0 {
 				if attachedValueMayBeEmpty(w, r) {
-					return emptyValueReason(prog, "-"+string(r), strings.ContainsRune(spec.shortReqArg, r)), ""
+					return emptyValueReason(prog, "-"+string(r), strings.ContainsRune(spec.shortReqArg, r)), none
 				}
 				if !isSafeSingleWordValue(w) {
-					return optionValueReason(prog, w), ""
+					return optionValueReason(prog, w), none
 				}
 				seen["-"+string(r)] = true
 				continue
 			}
-			if r := operandWord(w, spec.legacyFirst && i == 0); r != "" {
-				return r, ""
+			if r := operandWord(w, spec.legacyFirst && i == 0); r != none {
+				return r, none
 			}
 			continue
 		}
@@ -814,21 +811,21 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				case strings.ContainsRune(spec.shortReqArg, r):
 					values++
 				default:
-					return unlistedOptionReason(prog, a), ""
+					return unlistedOptionReason(prog, a), none
 				}
 			}
 			for ; values > 0; values-- {
 				i++
-				if r := value(a, i); r != "" {
-					return r, ""
+				if r := value(a, i); r != none {
+					return r, none
 				}
 			}
 			continue
 		}
 
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			if r := operandWord(w, false); r != "" {
-				return r, ""
+			if r := operandWord(w, false); r != none {
+				return r, none
 			}
 			if spec.stopAfterPos > 0 && positionals >= spec.stopAfterPos {
 				break
@@ -846,17 +843,17 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 					seen[opt] = true
 					continue
 				}
-				return unlistedOptionReason(prog, a[:eq]), ""
+				return unlistedOptionReason(prog, a[:eq]), none
 			}
 			switch {
 			case spec.longNoArg[a] || spec.longOptArg[a]:
 			case spec.longReqArg[a]:
 				i++
-				if r := value(a, i); r != "" {
-					return r, ""
+				if r := value(a, i); r != none {
+					return r, none
 				}
 			default:
-				return unlistedOptionReason(prog, a), ""
+				return unlistedOptionReason(prog, a), none
 			}
 			seen[a] = true
 			continue
@@ -877,112 +874,94 @@ func checkOptionAllowList(prog string, args []parsedWord, spec optionAllowSpec) 
 				seen[opt] = true
 				if li+1 == len(letters) {
 					i++
-					if reason := value(opt, i); reason != "" {
-						return reason, ""
+					if reason := value(opt, i); reason != none {
+						return reason, none
 					}
 				}
 				break cluster
 			default:
-				return unlistedOptionReason(prog, opt), ""
+				return unlistedOptionReason(prog, opt), none
 			}
 		}
 	}
-	return "", leadingGlob
+	return none, leadingGlob
 }
 
 // ---------------------------------------------------------------------------
 // Card reasons: say what was found and what to write instead
 // ---------------------------------------------------------------------------
 
-func unlistedOptionReason(prog, opt string) string {
-	return fmt.Sprintf("%s is not on the gate's list for %s", opt, prog)
+func unlistedOptionReason(prog, opt string) cardtext.Text {
+	return say("%s is not on the gate's list for %s", word(opt), progText(prog))
 }
 
-// echoWord returns w's text for a card reason, or fallback when the text is
-// long or holds characters that would make the sentence hard to read.
-func echoWord(w parsedWord, fallback string) string {
-	if w.text == "" || len(w.text) > 40 {
-		return fallback
-	}
-	for i := 0; i < len(w.text); i++ {
-		if c := w.text[i]; c <= ' ' || c > '~' || c == '"' || c == '\'' || c == '\\' || c == '`' {
-			return fallback
-		}
-	}
-	return w.text
-}
-
-func leadingGlobReason(prog string, w parsedWord, spec optionAllowSpec) string {
-	text := echoWord(w, "*")
+func leadingGlobReason(prog string, w parsedWord, spec optionAllowSpec) cardtext.Text {
 	if prog == "git checkout" {
-		return fmt.Sprintf("git checkout uses the wildcard %s, which could match a file named like an option, and it throws away changes in the files it matches", text)
+		return say("git checkout uses the wildcard %s, which could match a file named like an option, and it throws away changes in the files it matches", word(w.text))
 	}
-	r := fmt.Sprintf("%s uses the wildcard %s, which could match a file named like an option; write ./%s", prog, text, text)
+	fix := none
 	if spec.dashDashSafe {
-		r += " or put it after --"
+		fix = say(" or put it after --")
 	}
-	return r
+	return say("%s uses the wildcard %s, which could match a file named like an option; write ./ in front of it%s", progText(prog), word(w.text), fix)
 }
 
-func dynamicOperandReason(prog string, w parsedWord, spec optionAllowSpec) string {
-	afterDashes := ""
+func dynamicOperandReason(prog string, w parsedWord, spec optionAllowSpec) cardtext.Text {
+	afterDashes := none
 	if spec.dashDashSafe {
-		afterDashes = " or put it after --"
+		afterDashes = say(" or put it after --")
 	}
 	switch {
 	case w.hasBrace:
-		return fmt.Sprintf("%s uses braces, which can turn into several words; write each word out or put quotes around it", prog)
+		return say("%s uses braces, which can turn into several words; write each word out or put quotes around it", progText(prog))
 	case w.hasMultiWordParam:
-		return fmt.Sprintf("%s uses $@ or $*, which can turn into several words; write them out%s", prog, afterDashes)
+		return say("%s uses $@ or $*, which can turn into several words; write them out%s", progText(prog), afterDashes)
 	case w.hasUnquotedExp:
-		what := echoWord(w, "a variable")
 		if startsStaticNonDash(w) {
-			return fmt.Sprintf("%s uses %s without double quotes, so it can turn into several words; put double quotes around it", prog, what)
+			return say("%s has a variable outside of double quotes in %s, so it can turn into several words; put double quotes around it", progText(prog), word(w.text))
 		}
-		return fmt.Sprintf("%s uses %s without double quotes, so it can turn into several words; write them out%s", prog, what, afterDashes)
+		return say("%s has a variable outside of double quotes in %s, so it can turn into several words; write them out%s", progText(prog), word(w.text), afterDashes)
 	case w.hasUnquotedGlob:
 		return leadingGlobReason(prog, w, spec)
 	default:
-		return fmt.Sprintf("%s uses %s, which could begin with '-' and be read as an option; start it with fixed text, like \"%s\"%s",
-			prog, echoWord(w, "a variable"), spec.fixedStart, afterDashes)
+		return say("%s uses %s, which could begin with '-' and be read as an option; start it with fixed text, like %s%s", progText(prog), word(w.text), word(spec.fixedStart), afterDashes)
 	}
 }
 
-func emptyValueReason(prog, opt string, separate bool) string {
-	fix := "start the value with fixed text"
+func emptyValueReason(prog, opt string, separate bool) cardtext.Text {
+	fix := say("start the value with fixed text")
 	if separate {
-		fix = fmt.Sprintf("write it as a separate quoted word, like %s \"$VALUE\"", opt)
+		fix = say("write it as a word of its own behind %s, like \"$VALUE\"", word(opt))
 	}
-	return fmt.Sprintf("%s has a value glued to %s that could be empty, and then the next word would be taken as the value; %s", prog, opt, fix)
+	return say("%s has a value glued to %s that could be empty, and then the next word would be taken as the value; %s", progText(prog), word(opt), fix)
 }
 
-func dashOperandReason(prog string, w parsedWord) string {
-	return fmt.Sprintf("%s has %s where a host, repository or path belongs; it starts with '-' and can be read as an option even after --; for a file write ./ in front",
-		prog, echoWord(w, "a word"))
+func dashOperandReason(prog string, w parsedWord) cardtext.Text {
+	return say("%s has %s where a host, repository or path belongs; it starts with '-' and can be read as an option even after --; for a file write ./ in front", progText(prog), word(w.text))
 }
 
-func optionValueReason(prog string, w parsedWord) string {
+func optionValueReason(prog string, w parsedWord) cardtext.Text {
 	switch {
 	case w.hasBrace:
-		return fmt.Sprintf("%s uses braces in an option value; put quotes around the value", prog)
+		return say("%s uses braces in an option value; put quotes around the value", progText(prog))
 	case w.hasMultiWordParam:
-		return fmt.Sprintf("%s uses $@ or $* in an option value, which can turn into several words; write the value out", prog)
+		return say("%s uses $@ or $* in an option value, which can turn into several words; write the value out", progText(prog))
 	case w.hasUnquotedExp:
-		return fmt.Sprintf("%s uses a variable without double quotes in an option value; put double quotes around the value", prog)
+		return say("%s uses a variable without double quotes in an option value; put double quotes around the value", progText(prog))
 	default:
-		return fmt.Sprintf("%s uses a wildcard in an option value; put quotes around the value", prog)
+		return say("%s uses a wildcard in an option value; put quotes around the value", progText(prog))
 	}
 }
 
-func remoteCommandReason(prog string, w parsedWord) string {
-	what := "a variable or substitution"
+func remoteCommandReason(prog string, w parsedWord) cardtext.Text {
+	what := say("a variable or substitution")
 	switch {
 	case w.hasBrace:
-		what = "braces"
+		what = say("braces")
 	case w.hasUnquotedGlob:
-		what = "a wildcard"
+		what = say("a wildcard")
 	}
-	return fmt.Sprintf("%s uses %s before the remote command; write the host and options out", prog, what)
+	return say("%s uses %s before the remote command; write the host and options out", progText(prog), what)
 }
 
 // ---------------------------------------------------------------------------
@@ -992,35 +971,35 @@ func remoteCommandReason(prog string, w parsedWord) string {
 // checkGitPostSubcommand checks everything after the git subcommand once
 // normalizeCLIGlobalFlags has accepted the words before it. Subcommands outside
 // gitSubcommandAllowLists (including user aliases) ask.
-func checkGitPostSubcommand(words []parsedWord) (reason, leadingGlob string) {
+func checkGitPostSubcommand(words []parsedWord) (reason, leadingGlob cardtext.Text) {
 	subIdx := findCLISubcommandIndex("git", words)
 	if subIdx < 0 || subIdx >= len(words) {
-		return "", ""
+		return none, none
 	}
 	name := "git " + words[subIdx].text
 	rest := words[subIdx+1:]
 	sub, ok := gitSubcommandAllowLists[words[subIdx].text]
 	if !ok {
-		return fmt.Sprintf("git %s is not on the gate's list of git commands", words[subIdx].text), ""
+		return say("git %s is not on the gate's list of git commands", word(words[subIdx].text)), none
 	}
 	if sub.actions != nil && len(rest) > 0 {
 		first := rest[0]
 		if first.dynamic || first.hasUnquotedGlob {
-			return fmt.Sprintf("%s uses a variable or wildcard where its action belongs; write the action out", name), ""
+			return say("%s uses a variable or wildcard where its action belongs; write the action out", progText(name)), none
 		}
 		if !strings.HasPrefix(first.text, "-") {
 			spec, known := sub.actions[first.text]
 			if !known {
-				return fmt.Sprintf("%s %s is not on the gate's list of git commands", name, first.text), ""
+				return say("%s %s is not on the gate's list of git commands", progText(name), word(first.text)), none
 			}
 			return checkOptionAllowList(name+" "+first.text, rest[1:], spec)
 		}
 	}
 	if sub.bare == nil {
-		return fmt.Sprintf("%s is only readable with one of its listed actions right after it", name), ""
+		return say("%s is only readable with one of its listed actions right after it", progText(name)), none
 	}
 	reason, leadingGlob = checkOptionAllowList(name, rest, *sub.bare)
-	if reason == "" && words[subIdx].text == "config" {
+	if reason == none && words[subIdx].text == "config" {
 		reason = checkGitConfigShape(rest)
 	}
 	return reason, leadingGlob
@@ -1030,7 +1009,7 @@ func checkGitPostSubcommand(words []parsedWord) (reason, leadingGlob string) {
 // --get NAME`, the same with --get-all, or with --list/-l and no name. Options
 // must come first: git config stops reading options at the first name, so
 // `git config NAME --get` WRITES the value "--get".
-func checkGitConfigShape(rest []parsedWord) string {
+func checkGitConfigShape(rest []parsedWord) cardtext.Text {
 	reads, lists, i := 0, 0, 0
 	for ; i < len(rest) && !rest[i].dynamic && strings.HasPrefix(rest[i].text, "-"); i++ {
 		switch rest[i].text {
@@ -1040,15 +1019,15 @@ func checkGitConfigShape(rest []parsedWord) string {
 			lists++
 		case "--global", "--local", "--system":
 		default:
-			return "git config is only readable as --get NAME, --get-all NAME, or --list"
+			return say("git config is only readable as --get NAME, --get-all NAME, or --list")
 		}
 	}
 	names := len(rest) - i
 	if names > 0 && rest[i].hasUnquotedGlob {
-		return "git config uses a wildcard in the setting name; write the name out"
+		return say("git config uses a wildcard in the setting name; write the name out")
 	}
 	if (reads == 1 && lists == 0 && names == 1) || (reads == 0 && lists == 1 && names == 0) {
-		return ""
+		return none
 	}
-	return "git config is only readable as --get NAME, --get-all NAME, or --list, with the options first"
+	return say("git config is only readable as --get NAME, --get-all NAME, or --list, with the options first")
 }

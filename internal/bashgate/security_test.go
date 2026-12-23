@@ -1406,10 +1406,10 @@ func TestEveryMvdanSyntaxNodeTypeExplicitlyHandled(t *testing.T) {
 		if !p.opaque {
 			t.Errorf("disallowed syntax.Node *syntax.%s did NOT fail opaque in walkNode!", name)
 		}
-		if p.opaqueReason == "" {
+		if p.opaqueReason == none {
 			t.Errorf("disallowed syntax.Node *syntax.%s failed opaque with empty reason", name)
 		}
-		if strings.Contains(p.opaqueReason, "*syntax.") {
+		if strings.Contains(p.opaqueReason.String(), "*syntax.") {
 			t.Errorf("disallowed syntax.Node *syntax.%s leaked raw Go AST type in reason=%q", name, p.opaqueReason)
 		}
 	}

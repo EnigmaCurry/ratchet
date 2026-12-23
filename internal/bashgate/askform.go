@@ -254,7 +254,7 @@ func withDotSlash(words []parsedWord) (fixed []parsedWord, glob string) {
 			return nil, ""
 		}
 		if fixed == nil {
-			fixed, glob = append([]parsedWord(nil), words...), echoWord(w, "*")
+			fixed, glob = append([]parsedWord(nil), words...), w.text
 		}
 		fixed[i].text = "./" + w.text
 		fixed[i].parts = append(append([]TmplAtom(nil), staticWord("./").parts...), w.parts...)

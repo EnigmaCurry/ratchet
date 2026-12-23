@@ -1,7 +1,7 @@
 package bashgate
 
 import (
-	"fmt"
+	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"path"
 	"path/filepath"
 	"strings"
@@ -375,12 +375,12 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 func (p *astExtractor) noteWrite(w parsedWord) {
 	target, relative, ok := p.fixedPath(w)
 	if !ok {
-		p.failOpaque("writes to a place that is only known when it runs")
+		p.failOpaque(say("writes to a place that is only known when it runs"))
 		return
 	}
-	word := echoWord(w, "a file")
-	wait := func(n neighbour, format string) {
-		p.waitFor(n, "", fmt.Sprintf(format, strings.ReplaceAll(word, "%", "%%")))
+	file := word(w.text)
+	wait := func(n neighbour, reason cardtext.Format) {
+		p.waitFor(n, "", func(other cardtext.Text) cardtext.Text { return reason.With(file, other) })
 	}
 	check := func() {
 		dirs := []string{""}
@@ -390,23 +390,23 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 		for _, d := range dirs {
 			full := path.Join(d, target)
 			if p.decidesPrograms(full) {
-				p.failOpaque(controlWriteReason(word))
+				p.failOpaque(controlWriteReason(file))
 				return
 			}
 			if isGitRepoFile(full) {
-				wait(nextToGit, "writes to %s, which git can take for its settings, next to %%s")
+				wait(nextToGit, cardtext.New("writes to %s, which git can take for its settings, next to %s"))
 			}
 		}
 		if relative && p.dirs.tooMany {
-			p.failOpaque(fmt.Sprintf("writes to %s after changing the folder in too many ways to follow; write the whole path", word))
+			p.failOpaque(say("writes to %s after changing the folder in too many ways to follow; write the whole path", file))
 			return
 		}
 		if relative && p.dirs.unknown {
 			if p.paths().namesHomePathDir(target) {
-				p.failOpaque(controlWriteReason(word))
+				p.failOpaque(controlWriteReason(file))
 				return
 			}
-			wait(nextToTabled, "writes to %s in a folder that is only known when it runs, next to %%s, which reads settings from files; write the path out")
+			wait(nextToTabled, cardtext.New("writes to %s in a folder that is only known when it runs, next to %s, which reads settings from files; write the path out"))
 		}
 	}
 	check()
@@ -415,8 +415,8 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 	}
 }
 
-func controlWriteReason(word string) string {
-	return fmt.Sprintf("writes to %s, which can decide what programs like git, ssh or the shell run", word)
+func controlWriteReason(file cardtext.Text) cardtext.Text {
+	return say("writes to %s, which can decide what programs like git, ssh or the shell run", file)
 }
 
 // neighbour is the other command that makes a write matter.
@@ -435,7 +435,7 @@ type pendingWrite struct {
 	by     int    // number of the command that writes, 0 for a redirection
 	prog   string // its name
 	inLoop bool
-	reason string // with a %s for the other command
+	reason func(other cardtext.Text) cardtext.Text
 }
 
 // seenPrograms remembers enough to answer "is there another one than mine?".
@@ -445,7 +445,7 @@ type seenPrograms struct {
 	otherName string
 }
 
-func (p *astExtractor) waitFor(n neighbour, prog, reason string) {
+func (p *astExtractor) waitFor(n neighbour, prog string, reason func(other cardtext.Text) cardtext.Text) {
 	w := pendingWrite{prog: prog, inLoop: p.loopDepth > 0, reason: reason}
 	if prog != "" {
 		w.by = p.commandNumber
@@ -484,15 +484,15 @@ var fileWriters = func() map[string]bool {
 // Nobody reads the options in front of the subcommand of go and cargo, so behind
 // one any word counts, and so does any that is not fixed text. (git and
 // kubectl ask for those by themselves.)
-func writesFiles(prog string, words []parsedWord) string {
+func writesFiles(prog string, words []parsedWord) cardtext.Text {
 	switch prog {
 	case "git":
 		if at := findCLISubcommandIndex(prog, words); at >= 0 && at < len(words) {
 			switch sub := words[at].text; sub {
 			case "clone", "init":
-				return "git " + sub + ", which writes files"
+				return say("%s, which writes files", progText("git "+sub))
 			case "worktree", "submodule":
-				return "git " + sub + ", which can write files"
+				return say("%s, which can write files", progText("git "+sub))
 			}
 		}
 	case "go", "cargo":
@@ -500,12 +500,12 @@ func writesFiles(prog string, words []parsedWord) string {
 		for _, w := range words[1:] {
 			switch {
 			case w.text == "install":
-				return prog + " install, which writes files"
+				return say("%s install, which writes files", progText(prog))
 			case !isFixedWord(w):
-				return fmt.Sprintf("%s with a variable or wildcard (%q) that could be install, which writes files", prog, w.text)
+				return say("%s with a variable or wildcard (%s) that could be install, which writes files", progText(prog), word(w.text))
 			case !strings.HasPrefix(w.text, "-") && !strings.HasPrefix(w.text, "+"):
 				if !options {
-					return "" // another subcommand
+					return none // another subcommand
 				}
 			case w.text[0] == '-':
 				options = true // the next word can be its value
@@ -518,21 +518,21 @@ func writesFiles(prog string, words []parsedWord) string {
 		if at := findCLISubcommandIndex(prog, words); at > 0 && at < len(words) {
 			switch words[at].text {
 			case "cp":
-				return "kubectl cp, which writes files"
+				return say("kubectl cp, which writes files")
 			case "", "-":
-				return "kubectl with an empty word or - in front of its subcommand, which could be cp and write files"
+				return say("kubectl with an empty word or - in front of its subcommand, which could be cp and write files")
 			}
 		}
 	}
 	if fileWriters[prog] {
-		return prog + ", which can write files"
+		return say("%s, which can write files", progText(prog))
 	}
-	return ""
+	return none
 }
 
 // asksAlone is writesFiles for a command without a neighbour: every writer asks
 // then too, whatever its arguments are, except a curl that only prints.
-func asksAlone(prog string, words []parsedWord) string {
+func asksAlone(prog string, words []parsedWord) cardtext.Text {
 	if prog == "curl" {
 		return hasOutputForm(prog, words, transportOptionAllowLists[prog])
 	}
@@ -598,12 +598,12 @@ func cannotBeOption(w parsedWord) bool {
 // not in its table, or as `uniq IN OUT`. Any word that is not fixed text counts;
 // for curl only one that could be an option: not one behind a fixed start, nor the
 // double-quoted value of an option (-H "Authorization: $TOKEN").
-func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) string {
-	option := func(name string) string {
+func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) cardtext.Text {
+	option := func(name string) cardtext.Text {
 		if curlFileOptions[name] && prog == "curl" || name == "-o" || name == "--output" {
-			return prog + " with " + name + ", which writes files"
+			return say("%s with %s, which writes files", progText(prog), cardtext.Name(name, curlFileOptions))
 		}
-		return fmt.Sprintf("%s with %q, which is not on the gate's list of options that write no files", prog, name)
+		return say("%s with %s, which is not on the gate's list of options that write no files", progText(prog), word(name))
 	}
 	var writing map[string]bool
 	if prog == "curl" {
@@ -618,7 +618,7 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) string
 			continue
 		}
 		if !isFixedWord(w) {
-			return fmt.Sprintf("%s with a variable or wildcard (%q) that could make it write files", prog, w.text)
+			return say("%s with a variable or wildcard (%s) that could make it write files", progText(prog), word(w.text))
 		}
 		if prog == "curl" {
 			if n := curlPrintsTo(words, at); n > 0 {
@@ -657,9 +657,9 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) string
 		}
 	}
 	if prog == "uniq" && operands > 1 {
-		return "uniq with two file names, which writes files"
+		return say("uniq with two file names, which writes files")
 	}
-	return ""
+	return none
 }
 
 // noteProgram numbers a command and records what it is next to.
@@ -682,10 +682,14 @@ func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 	case "chmod":
 		see(nextToChmod)
 	case "touch":
-		p.waitFor(nextToChmod, prog, "makes an empty file and runs %s; in a folder the shell looks for programs in, an empty program does nothing and reports success")
+		p.waitFor(nextToChmod, prog, func(other cardtext.Text) cardtext.Text {
+			return say("makes an empty file and runs %s; in a folder the shell looks for programs in, an empty program does nothing and reports success", other)
+		})
 	}
-	if how := writesFiles(prog, words); how != "" {
-		p.waitFor(nextToTabled, prog, "runs "+strings.ReplaceAll(how, "%", "%%")+", in the same command as %s; a file written first could change what that program runs")
+	if how := writesFiles(prog, words); how != none {
+		p.waitFor(nextToTabled, prog, func(other cardtext.Text) cardtext.Text {
+			return say("runs %s, in the same command as %s; a file written first could change what that program runs", how, other)
+		})
 	}
 }
 
@@ -702,15 +706,16 @@ func (p *astExtractor) settlePending() {
 			}
 			if other == "" {
 				if w.inLoop {
-					p.failOpaque("runs " + w.prog + ", which can write files, in a loop; a file written by one pass could change what " + w.prog + " runs in the next")
+					p.failOpaque(say("runs %s, which can write files, in a loop; a file written by one pass could change what %s runs in the next", progText(w.prog), progText(w.prog)))
 					return
 				}
 				continue
 			}
+			name := progText(other)
 			if other == w.prog {
-				other = "another " + other
+				name = say("another %s", name)
 			}
-			p.failOpaque(fmt.Sprintf(w.reason, other))
+			p.failOpaque(w.reason(name))
 			return
 		}
 	}

@@ -1,7 +1,7 @@
 package bashgate
 
 import (
-	"fmt"
+	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"regexp"
 	"strings"
 	"unicode"
@@ -19,33 +19,28 @@ import (
 // that a person cannot see: control characters (carriage return included) other
 // than tab and newline, and text that is not UTF-8. It also refuses a lone
 // backslash at the very end.
-func checkSourceBytes(s string) string {
+func checkSourceBytes(s string) cardtext.Text {
 	for i := 0; i < len(s); {
 		r, n := utf8.DecodeRuneInString(s[i:])
 		switch {
 		case r == utf8.RuneError && n <= 1:
-			return "contains bytes that are not valid UTF-8 text"
+			return say("contains bytes that are not valid UTF-8 text")
 		case r == 0:
-			return "contains a NUL byte"
+			return say("contains a NUL byte")
 		case r == '\r':
-			return "contains a carriage return, which bash does not treat as the end of a line; use plain line breaks"
+			return say("contains a carriage return, which bash does not treat as the end of a line; use plain line breaks")
 		case r != '\t' && r != '\n' && unicode.IsControl(r):
-			return fmt.Sprintf("contains a non-printable control character (0x%02x)", r)
+			return say("contains a non-printable control character (%s)", word(string(r)))
 		}
 		i += n
 	}
 	if (len(s)-len(strings.TrimRight(s, `\`)))%2 == 1 {
-		return "ends with a single backslash, which bash sometimes drops and sometimes keeps"
+		return say("ends with a single backslash, which bash sometimes drops and sometimes keeps")
 	}
-	return ""
+	return none
 }
 
-// isInvisibleRune reports non-ASCII spaces and characters without a shape of
-// their own (direction marks, zero-width characters, ...).
-func isInvisibleRune(r rune) bool {
-	return r > 0x7e && (unicode.IsSpace(r) || unicode.In(r, unicode.Z, unicode.Cf, unicode.Co, unicode.Cs) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
-		unicode.Is(unicode.Variation_Selector, r) || r == 0x2800)
-}
+func isInvisibleRune(r rune) bool { return cardtext.Invisible(r) }
 
 var (
 	plainHeredocWord   = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*|'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*")$`)
@@ -68,18 +63,18 @@ func inRanges(rs []byteRange, at int) bool {
 // backslash-newline only in the blank space between two words of a top-level
 // simple command, in the blank space around a top-level `&&`, `||` or `|` or after `;`, or as fixed text inside a here-document with a quoted
 // delimiter; and a here-document only with a plain delimiter.
-func checkSourceLayout(raw string, file *syntax.File) string {
+func checkSourceLayout(raw string, file *syntax.File) cardtext.Text {
 	var gaps, quoted, fixedBodies, heredocLines []byteRange
-	reason := ""
-	fail := func(s string) {
-		if reason == "" {
+	reason := none
+	fail := func(s cardtext.Text) {
+		if reason == none {
 			reason = s
 		}
 	}
 	span := func(n syntax.Node) byteRange {
 		from, to := int(n.Pos().Offset()), int(n.End().Offset())
 		if from < 0 || to > len(raw) || from > to {
-			fail("has a layout that cannot be read safely")
+			fail(say("has a layout that cannot be read safely"))
 			return byteRange{}
 		}
 		return byteRange{from, to}
@@ -110,7 +105,7 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 	var walk func(root syntax.Node, nested bool)
 	walk = func(root syntax.Node, nested bool) {
 		syntax.Walk(root, func(n syntax.Node) bool {
-			if reason != "" {
+			if reason != none {
 				return false
 			}
 			switch x := n.(type) {
@@ -119,7 +114,7 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 					fail(backquoteReason)
 					return false
 				}
-				if r := checkSubstWithHeredoc(raw, x); r != "" {
+				if r := checkSubstWithHeredoc(raw, x); r != none {
 					fail(r)
 					return false
 				}
@@ -157,12 +152,12 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 				at := int(x.OpPos.Offset())
 				if !plainHeredocWord.MatchString(word) || !strings.HasPrefix(raw[at:], op) ||
 					strings.Trim(raw[at+len(op):span(x.Word).from], " \t") != "" {
-					fail("uses a here-document whose end marker is not a plain word like EOF or 'EOF'")
+					fail(say("uses a here-document whose end marker is not a plain word like EOF or 'EOF'"))
 					return false
 				}
 				marker := strings.Trim(word, `'"`)
 				if !endsAlone(raw, x, marker) {
-					fail("uses a here-document whose end marker does not stand alone on a line")
+					fail(say("uses a here-document whose end marker does not stand alone on a line"))
 					return false
 				}
 				if x.Hdoc == nil {
@@ -174,7 +169,7 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 				quoted = append(quoted, body)
 				for _, part := range x.Hdoc.Parts {
 					if strings.Contains(text(span(part)), "\n") && !isLit(part) {
-						fail("uses a here-document with a substitution that runs over several lines")
+						fail(say("uses a here-document with a substitution that runs over several lines"))
 						return false
 					}
 				}
@@ -184,13 +179,13 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 						line = strings.TrimLeft(line, "\t")
 					}
 					if line == marker && i+1 < len(lines) {
-						fail("uses a here-document that can end at more than one line")
+						fail(say("uses a here-document that can end at more than one line"))
 						return false
 					}
 					// Inside `$(...)` bash ends the text at such a line and
 					// runs the rest of it.
 					if rest, ok := strings.CutPrefix(line, marker); ok && strings.Contains(rest, ")") {
-						fail("uses a here-document with a line that starts like its end marker and has a closing parenthesis; bash can end the text there and run the rest, so choose another end marker")
+						fail(say("uses a here-document with a line that starts like its end marker and has a closing parenthesis; bash can end the text there and run the rest, so choose another end marker"))
 						return false
 					}
 				}
@@ -210,12 +205,12 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 		})
 	}
 	walk(file, false)
-	if reason != "" {
+	if reason != none {
 		return reason
 	}
 	for at := strings.Index(raw, "\\\n"); at >= 0; {
 		if !inRanges(fixedBodies, at) && (inRanges(heredocLines, at) || !inRanges(gaps, at)) {
-			return "uses a backslash at the end of a line inside a word, a quote, a here-document or next to a redirection; bash joins such lines before reading them, so write it on one line"
+			return say("uses a backslash at the end of a line inside a word, a quote, a here-document or next to a redirection; bash joins such lines before reading them, so write it on one line")
 		}
 		next := strings.Index(raw[at+2:], "\\\n")
 		if next < 0 {
@@ -225,10 +220,10 @@ func checkSourceLayout(raw string, file *syntax.File) string {
 	}
 	for at, r := range raw {
 		if isInvisibleRune(r) && !inRanges(quoted, at) {
-			return fmt.Sprintf("contains an invisible or non-standard space character (U+%04X) outside quotes", r)
+			return say("contains an invisible or non-standard space character (%s) outside quotes", word(string(r)))
 		}
 	}
-	return ""
+	return none
 }
 
 // endsAlone reports whether the here-document rd ends at a line that has only the
@@ -253,7 +248,7 @@ func endsAlone(raw string, rd *syntax.Redirect, marker string) bool {
 // bash ends a backquote substitution at the first backquote without a
 // backslash, whatever quotes stand around it, and reads the text inside a second
 // time. The parser does not, so commands can hide behind the difference.
-const backquoteReason = "uses backquotes to run a command, which bash and this reader can read differently; write $(...) instead of backquotes"
+var backquoteReason = say("uses backquotes to run a command, which bash and this reader can read differently; write $(...) instead of backquotes")
 
 func isLit(n syntax.Node) bool {
 	_, ok := n.(*syntax.Lit)
@@ -269,7 +264,7 @@ func isLit(n syntax.Node) bool {
 //
 // that is one simple command, with the end marker as the last thing before `)`.
 // bash 5.3 reads `$(cat <<E ... E NEWLINE a ; b)` as `a b`, dropping the `;`.
-func checkSubstWithHeredoc(raw string, cs *syntax.CmdSubst) string {
+func checkSubstWithHeredoc(raw string, cs *syntax.CmdSubst) cardtext.Text {
 	docs := 0
 	var last *syntax.Redirect
 	nestedDocs := false
@@ -291,9 +286,9 @@ func checkSubstWithHeredoc(raw string, cs *syntax.CmdSubst) string {
 		})
 	}
 	if docs == 0 {
-		return ""
+		return none
 	}
-	const reason = "uses a here-document inside $(...) in a form that bash can read in more than one way; the readable form is one command with the end marker on the last line before the closing parenthesis"
+	reason := say("uses a here-document inside $(...) in a form that bash can read in more than one way; the readable form is one command with the end marker on the last line before the closing parenthesis")
 	from, to := int(cs.Pos().Offset()), int(cs.End().Offset())
 	if len(cs.Stmts) != 1 || from < 0 || to > len(raw) || from+2 > to || raw[from:from+2] != "$(" || cs.Stmts[0].Background || cs.Stmts[0].Negated {
 		return reason
@@ -302,7 +297,7 @@ func checkSubstWithHeredoc(raw string, cs *syntax.CmdSubst) string {
 		return reason
 	}
 	if nestedDocs {
-		return "" // the inner substitution is checked by itself
+		return none // the inner substitution is checked by itself
 	}
 	if docs != 1 || last.Hdoc == nil || last.Word == nil || strings.ContainsRune(raw[from:last.OpPos.Offset()], ';') {
 		return reason
@@ -315,5 +310,5 @@ func checkSubstWithHeredoc(raw string, cs *syntax.CmdSubst) string {
 	if strings.Trim(raw[bodyEnd:to-1], " \t\n") != "" {
 		return reason
 	}
-	return ""
+	return none
 }

@@ -1,7 +1,7 @@
 package bashgate
 
 import (
-	"fmt"
+	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -132,15 +132,15 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	}
 	w0 := words[0]
 	if w0.dynamic {
-		p.failOpaque("uses a variable or substitution in the command name")
+		p.failOpaque(say("uses a variable or substitution in the command name"))
 		return
 	}
 	if strings.TrimSpace(w0.text) == "" {
-		p.failOpaque("has an empty command name")
+		p.failOpaque(say("has an empty command name"))
 		return
 	}
 	if w0.hasUnquotedGlob || (w0.text != "[" && strings.ContainsAny(w0.text, "*?[]")) {
-		p.failOpaque("uses a wildcard pattern in the command name")
+		p.failOpaque(say("uses a wildcard pattern in the command name"))
 		return
 	}
 
@@ -148,7 +148,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	hasSlash := strings.Contains(w0.text, "/")
 
 	if shellKeywords[prog] {
-		p.failOpaque(fmt.Sprintf("uses the shell keyword %q in the place of a program, which bash can read in two ways", prog))
+		p.failOpaque(say("uses the shell keyword %s in the place of a program, which bash can read in two ways", progText(prog)))
 		return
 	}
 
@@ -162,14 +162,14 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 		p.inspectAs(words, usual, hasPipeOrStdin, hasDynamicHdoc)
 		return
 	}
-	if reason := startsProgram(prog, words); reason != "" {
+	if reason := startsProgram(prog, words); reason != none {
 		p.failOpaque(reason)
 		return
 	}
 
 	// 1. Disallowed bash builtins (every builtin from compgen -b minus the 12 allowed).
 	if opaqueBashBuiltins[prog] {
-		p.failOpaque(fmt.Sprintf("uses the shell builtin %q, which this mode does not read", prog))
+		p.failOpaque(say("uses the shell builtin %s, which this mode does not read", progText(prog)))
 		return
 	}
 
@@ -184,17 +184,17 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	case "cd":
 		p.noteCd(words)
 	case "exit", "return":
-		if reason := checkExitReturnBuiltin(prog, words); reason != "" {
+		if reason := checkExitReturnBuiltin(prog, words); reason != none {
 			p.failOpaque(reason)
 			return
 		}
 	case "test", "[":
-		if reason := checkTestBuiltin(prog, words); reason != "" {
+		if reason := checkTestBuiltin(prog, words); reason != none {
 			p.failOpaque(reason)
 			return
 		}
 	case "printf":
-		if reason := checkPrintfBuiltin(words); reason != "" {
+		if reason := checkPrintfBuiltin(words); reason != none {
 			p.failOpaque(reason)
 			return
 		}
@@ -203,7 +203,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 		// CallExpr means `export` was quoted/escaped/path-prefixed (e.g.
 		// `"export" FOO=$X`), which disables bash's declaration-builtin rules
 		// and enables word-splitting into arbitrary variable assignments.
-		p.failOpaque("quoted or escaped export is not allowed without approval")
+		p.failOpaque(say("quoted or escaped export is not allowed without approval"))
 		return
 	}
 
@@ -220,23 +220,23 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	// plain name: whatever follows a version is the command's own text.
 	if name := interpreterName(prog); name != "" {
 		if hasPipeOrStdin {
-			p.failOpaque(fmt.Sprintf("pipes or redirects standard input into %s", name))
+			p.failOpaque(say("pipes or redirects standard input into %s", progText(name)))
 			return
 		}
 		if len(words) < 2 {
-			p.failOpaque(fmt.Sprintf("interactive or standard-input %s invocation", name))
+			p.failOpaque(say("interactive or standard-input %s invocation", progText(name)))
 			return
 		}
 		if words[1].dynamic {
-			p.failOpaque(fmt.Sprintf("%s uses a dynamic option or script path", name))
+			p.failOpaque(say("%s uses a dynamic option or script path", progText(name)))
 			return
 		}
 		if words[1].text == "" || strings.HasPrefix(words[1].text, "-") {
-			p.failOpaque(fmt.Sprintf("%s option %q is not allowed without approval", name, words[1].text))
+			p.failOpaque(say("%s option %s is not allowed without approval", progText(name), word(words[1].text)))
 			return
 		}
 		if subcommandInterpreters[name] && !strings.ContainsAny(words[1].text, "./") {
-			p.failOpaque(fmt.Sprintf("%s could read %q as one of its own commands, some of which run code from the command line; for a script write ./ in front", name, words[1].text))
+			p.failOpaque(say("%s could read %s as one of its own commands, some of which run code from the command line; for a script write ./ in front", progText(name), word(words[1].text)))
 			return
 		}
 		p.recordExecutedCommand(words, hasSlash, true)
@@ -246,7 +246,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 
 	// 6. `sed` / `gsed` static-only positive whitelist (Safe Subset (h)).
 	if prog == "sed" || prog == "gsed" {
-		if reason := checkSedWhitelist(prog, words); reason != "" {
+		if reason := checkSedWhitelist(prog, words); reason != none {
 			p.failOpaque(reason)
 			return
 		}
@@ -257,7 +257,7 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 
 	// 7. `find` static-only read-only predicate whitelist (Safe Subset (g), (h)).
 	if prog == "find" {
-		if reason := checkFindWhitelist(words); reason != "" {
+		if reason := checkFindWhitelist(words); reason != none {
 			p.failOpaque(reason)
 			return
 		}
@@ -270,11 +270,11 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	// tar, rsync, ssh, scp, sftp, curl, wget. Any unlisted or abbreviated option asks.
 	if spec, isTransport := transportOptionAllowLists[prog]; isTransport {
 		if prog == "sftp" && hasPipeOrStdin {
-			p.failOpaque("feeds commands to sftp on standard input, where a line that starts with '!' runs a local command")
+			p.failOpaque(say("feeds commands to sftp on standard input, where a line that starts with '!' runs a local command"))
 			return
 		}
 		reason, globReason := checkOptionAllowList(prog, words[1:], spec)
-		if reason != "" {
+		if reason != none {
 			p.failOpaque(reason)
 			return
 		}
@@ -282,24 +282,24 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	}
 
 	if strings.HasPrefix(prog, "git-") || prog == "scalar" {
-		advice := ""
+		advice := none
 		if sub := strings.TrimPrefix(prog, "git-"); gitSubcommandAllowLists[sub].bare != nil {
-			advice = "; write it as `git " + sub + "`"
+			advice = say("; write it as `%s`", progText("git "+sub))
 		}
-		p.failOpaque(prog + " is a git program that has no list of known options" + advice)
+		p.failOpaque(say("%s is a git program that has no list of known options%s", progText(prog), advice))
 		return
 	}
 
 	// 9. Static-only pre-subcommand global-flag table for git/kubectl/terraform/doctl (Safe Subset (i)),
 	// plus per-subcommand positive option allow-lists for git (Ruling B).
 	if _, hasGlobalTable := cliGlobalFlagTables[prog]; hasGlobalTable {
-		if _, reason := normalizeCLIGlobalFlags(prog, words); reason != "" {
+		if _, reason := normalizeCLIGlobalFlags(prog, words); reason != none {
 			p.failOpaque(reason)
 			return
 		}
 		if prog == "git" {
 			reason, globReason := checkGitPostSubcommand(words)
-			if reason != "" {
+			if reason != none {
 				p.failOpaque(reason)
 				return
 			}
@@ -398,29 +398,29 @@ func isPlainUnsignedDecimal(s string) bool {
 	return true
 }
 
-func checkExitReturnBuiltin(prog string, words []parsedWord) string {
+func checkExitReturnBuiltin(prog string, words []parsedWord) cardtext.Text {
 	if len(words) == 1 {
-		return ""
+		return none
 	}
 	if len(words) != 2 || words[1].dynamic || !isPlainUnsignedDecimal(words[1].text) {
-		return fmt.Sprintf("%s requires no operand or a single static exit code", prog)
+		return say("%s requires no operand or a single static exit code", progText(prog))
 	}
-	return ""
+	return none
 }
 
 // checkPrintfBuiltin enforces Safe Subset (f): printf's FIRST argument MUST be
 // a static literal not starting with '-' (closing -v and dynamic option bypasses).
-func checkPrintfBuiltin(words []parsedWord) string {
+func checkPrintfBuiltin(words []parsedWord) cardtext.Text {
 	if len(words) < 2 {
-		return "printf is missing a format string"
+		return say("printf is missing a format string")
 	}
 	if words[1].dynamic {
-		return "printf uses a dynamic format or option argument"
+		return say("printf uses a dynamic format or option argument")
 	}
 	if strings.HasPrefix(words[1].text, "-") {
-		return fmt.Sprintf("printf option %q is not allowed without approval", words[1].text)
+		return say("printf option %s is not allowed without approval", word(words[1].text))
 	}
-	return ""
+	return none
 }
 
 // Allowed string and file test operators for `test` and `[` (Safe Subset (f)).
@@ -437,41 +437,41 @@ var allowedTestBinaryOps = map[string]bool{
 	"-nt": true, "-ot": true, "-ef": true,
 }
 
-func checkTestBuiltin(prog string, words []parsedWord) string {
+func checkTestBuiltin(prog string, words []parsedWord) cardtext.Text {
 	args := words[1:]
 	if prog == "[" {
 		if len(args) == 0 || args[len(args)-1].dynamic || args[len(args)-1].text != "]" {
-			return "[ is missing a static closing ']'"
+			return say("[ is missing a static closing ']'")
 		}
 		args = args[:len(args)-1]
 	}
 	if len(args) == 0 {
-		return ""
+		return none
 	}
 	// Reject unquoted dynamic expansions, $@, and unquoted globs in test/[
 	// because word splitting or globbing can inject operators (e.g. -v) at runtime.
 	for _, w := range args {
 		if w.unquoted || w.hasMultiWordParam {
-			return fmt.Sprintf("%s uses an unquoted expansion or $@ that may split into operators", prog)
+			return say("%s uses an unquoted expansion or $@ that may split into operators", progText(prog))
 		}
 		if w.hasUnquotedGlob {
-			return fmt.Sprintf("%s uses an unquoted wildcard that may expand into operators", prog)
+			return say("%s uses an unquoted wildcard that may expand into operators", progText(prog))
 		}
 	}
 	tp := &testParser{args: args}
 	if !tp.parseOr() || tp.pos != len(tp.args) {
-		if tp.reason != "" {
+		if tp.reason != none {
 			return tp.reason
 		}
-		return fmt.Sprintf("%s uses an unsupported or dynamic test operator", prog)
+		return say("%s uses an unsupported or dynamic test operator", progText(prog))
 	}
-	return ""
+	return none
 }
 
 type testParser struct {
 	args   []parsedWord
 	pos    int
-	reason string
+	reason cardtext.Text
 }
 
 func (tp *testParser) isStatic(i int, val string) bool {
@@ -542,12 +542,12 @@ func (tp *testParser) parsePrimary() bool {
 			return true
 		}
 		if !op.dynamic && (op.text == "-eq" || op.text == "-ne" || op.text == "-lt" || op.text == "-le" || op.text == "-gt" || op.text == "-ge") {
-			tp.reason = fmt.Sprintf("test numeric operator %q is not allowed without approval", op.text)
+			tp.reason = say("test numeric operator %s is not allowed without approval", word(op.text))
 			return false
 		}
 		// Reject a dynamic token in binary-operator position (when not followed by -a/-o/`)`).
 		if op.dynamic {
-			tp.reason = "test uses a dynamic operator"
+			tp.reason = say("test uses a dynamic operator")
 			return false
 		}
 	}
@@ -560,7 +560,7 @@ func (tp *testParser) parsePrimary() bool {
 				tp.pos++
 				return true
 			}
-			tp.reason = "test uses a dynamic operator"
+			tp.reason = say("test uses a dynamic operator")
 			return false
 		}
 		if allowedTestUnaryOps[op.text] {
@@ -568,11 +568,11 @@ func (tp *testParser) parsePrimary() bool {
 			return true
 		}
 		if op.text == "-v" || op.text == "-R" {
-			tp.reason = fmt.Sprintf("test %s evaluates variable subscripts as shell arithmetic", op.text)
+			tp.reason = say("test %s evaluates variable subscripts as shell arithmetic", word(op.text))
 			return false
 		}
 		if strings.HasPrefix(op.text, "-") && !tp.isStatic(tp.pos+1, "-a") && !tp.isStatic(tp.pos+1, "-o") && !tp.isStatic(tp.pos+1, ")") {
-			tp.reason = fmt.Sprintf("test operator %q is not allowed without approval", op.text)
+			tp.reason = say("test operator %s is not allowed without approval", word(op.text))
 			return false
 		}
 	}
@@ -585,11 +585,11 @@ func (tp *testParser) parsePrimary() bool {
 // Static-only positive whitelist for `sed` / `gsed` (Safe Subset (h))
 // ---------------------------------------------------------------------------
 
-func checkSedWhitelist(prog string, words []parsedWord) string {
+func checkSedWhitelist(prog string, words []parsedWord) cardtext.Text {
 	// Safe Subset (h): EVERY argument of sed must be a static literal (no dynamic words or unquoted globs).
 	for _, w := range words[1:] {
 		if w.dynamic || w.hasUnquotedGlob {
-			return fmt.Sprintf("%s with a variable or an unquoted wildcard is not inspected; write the file names out", prog)
+			return say("%s with a variable or an unquoted wildcard is not inspected; write the file names out", progText(prog))
 		}
 	}
 	var scripts []string
@@ -600,11 +600,11 @@ func checkSedWhitelist(prog string, words []parsedWord) string {
 			break
 		}
 		if _, ok := sedSafeOptions[a]; !ok {
-			return fmt.Sprintf("%s option %q is not allowed without approval", prog, a)
+			return say("%s option %s is not allowed without approval", progText(prog), word(a))
 		}
 		if a == "-e" {
 			if i+1 >= len(words) {
-				return fmt.Sprintf("%s -e requires a static script expression", prog)
+				return say("%s -e requires a static script expression", progText(prog))
 			}
 			scripts = append(scripts, words[i+1].text)
 			i += 2
@@ -614,22 +614,22 @@ func checkSedWhitelist(prog string, words []parsedWord) string {
 	}
 	if len(scripts) == 0 {
 		if i >= len(words) {
-			return fmt.Sprintf("%s is missing a script expression", prog)
+			return say("%s is missing a script expression", progText(prog))
 		}
 		scripts = append(scripts, words[i].text)
 		i++
 	}
 	for k := i; k < len(words); k++ {
 		if strings.HasPrefix(words[k].text, "-") && words[k].text != "-" {
-			return fmt.Sprintf("unexpected option %q after %s script", words[k].text, prog)
+			return say("unexpected option %s after %s script", word(words[k].text), progText(prog))
 		}
 	}
 	for _, sc := range scripts {
 		if !isSafeWhitelistedSedScript(sc) {
-			return fmt.Sprintf("%s script is outside the safe whitelist", prog)
+			return say("%s script is outside the safe whitelist", progText(prog))
 		}
 	}
-	return ""
+	return none
 }
 
 // isSafeWhitelistedSedScript accepts ONLY anchored:
@@ -715,11 +715,11 @@ func isSafeSedSubstBody(s string, delim byte) bool {
 // Static-only whitelist for `find` (Safe Subset (g), (h); zero -exec unwrap)
 // ---------------------------------------------------------------------------
 
-func checkFindWhitelist(words []parsedWord) string {
+func checkFindWhitelist(words []parsedWord) cardtext.Text {
 	// Safe Subset (h): EVERY argument of find must be a static literal (no dynamic words or unquoted globs).
 	for _, w := range words[1:] {
 		if w.dynamic || w.hasUnquotedGlob {
-			return "find with a variable or an unquoted wildcard is not inspected; write the values out and put quotes around wildcards"
+			return say("find with a variable or an unquoted wildcard is not inspected; write the values out and put quotes around wildcards")
 		}
 	}
 	expectVal := false
@@ -731,9 +731,9 @@ func checkFindWhitelist(words []parsedWord) string {
 		a := words[i].text
 		switch a {
 		case "-exec", "-execdir", "-ok", "-okdir":
-			return fmt.Sprintf("find %s executes another command and is not inspected", a)
+			return say("find %s executes another command and is not inspected", word(a))
 		case "-fprint", "-fprint0", "-fprintf", "-fls":
-			return fmt.Sprintf("find %s writes directly to files", a)
+			return say("find %s writes directly to files", word(a))
 		case "-delete":
 			// Passes through so StarterPreset (`find * -delete*`) asks.
 			continue
@@ -749,10 +749,10 @@ func checkFindWhitelist(words []parsedWord) string {
 			continue
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
-			return fmt.Sprintf("%s is not on the gate's list for find", a)
+			return say("%s is not on the gate's list for find", word(a))
 		}
 	}
-	return ""
+	return none
 }
 
 // findCLISubcommandIndex returns the index of the subcommand token after
@@ -784,16 +784,16 @@ func findCLISubcommandIndex(prog string, words []parsedWord) int {
 // normalizeCLIGlobalFlags enforces Safe Subset (i): EVERY token before the
 // subcommand MUST be static and in the program's explicit table; any dynamic
 // or unlisted pre-subcommand token makes the command opaque.
-func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, string) {
+func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, cardtext.Text) {
 	spec, ok := cliGlobalFlagTables[prog]
 	if !ok || len(words) < 2 {
-		return nil, ""
+		return nil, none
 	}
 	i := 1
 	for i < len(words) {
 		w := words[i]
 		if w.dynamic || w.hasUnquotedGlob {
-			return nil, fmt.Sprintf("%s uses a variable or wildcard before the subcommand; write that part out", prog)
+			return nil, say("%s uses a variable or wildcard before the subcommand; write that part out", progText(prog))
 		}
 		a := w.text
 		if !strings.HasPrefix(a, "-") || a == "-" {
@@ -808,29 +808,29 @@ func normalizeCLIGlobalFlags(prog string, words []parsedWord) ([][]parsedWord, s
 				i++
 				continue
 			}
-			return nil, fmt.Sprintf("%s is not on the gate's list for %s before the command", a[:eq], prog)
+			return nil, say("%s is not on the gate's list for %s before the command", word(a[:eq]), progText(prog))
 		}
 		if spec.longReqArg[a] {
 			if i+1 >= len(words) {
-				return nil, fmt.Sprintf("%s global option %q is missing its argument", prog, a)
+				return nil, say("%s global option %s is missing its argument", progText(prog), word(a))
 			}
 			val := words[i+1]
 			if val.dynamic || val.hasUnquotedGlob {
-				return nil, fmt.Sprintf("%s global option %q uses a variable or wildcard; write its value out", prog, a)
+				return nil, say("%s global option %s uses a variable or wildcard; write its value out", progText(prog), word(a))
 			}
 			if strings.HasPrefix(val.text, "-") {
-				return nil, fmt.Sprintf("%s global option %q is followed by another option", prog, a)
+				return nil, say("%s global option %s is followed by another option", progText(prog), word(a))
 			}
 			i += 2
 			continue
 		}
-		return nil, fmt.Sprintf("%s is not on the gate's list for %s before the command", a, prog)
+		return nil, say("%s is not on the gate's list for %s before the command", word(a), progText(prog))
 	}
 	if i > 1 && i < len(words) {
 		stripped := make([]parsedWord, 0, 1+len(words)-i)
 		stripped = append(stripped, staticWord(prog))
 		stripped = append(stripped, words[i:]...)
-		return [][]parsedWord{stripped}, ""
+		return [][]parsedWord{stripped}, none
 	}
-	return nil, ""
+	return nil, none
 }

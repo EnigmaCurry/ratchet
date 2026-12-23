@@ -107,7 +107,7 @@ func TestWildcardWithAFixedStartIsNoOption(t *testing.T) {
 			t.Errorf("%q: %s: %s", c, d.Action, d.Reason)
 		}
 	}
-	if d := presetAction("rm *.log", ""); !strings.Contains(d.Reason, "write ./*.log instead") {
+	if d := presetAction("rm *.log", ""); !strings.Contains(d.Reason, "write ./ in front of it instead") {
 		t.Errorf("no advice in %q", d.Reason)
 	}
 	if d := presetAction("rm -r *.log", ""); strings.Contains(d.Reason, "instead") {
@@ -199,8 +199,8 @@ func TestSubcommandTemplateCoversEveryReading(t *testing.T) {
 
 func TestUnreadableReasonsSayWhatHelps(t *testing.T) {
 	for cmd, says := range map[string]string{
-		"git add -u":           "-u is not on the gate's list for git add. No rule can allow this; approve it once",
-		"git merge x":          "Git merge is not on the gate's list of git commands. No rule can allow this; approve it once",
+		"git add -u":           "\"-u\" is not on the gate's list for git add. No rule can allow this; approve it once",
+		"git merge x":          "Git \"merge\" is not on the gate's list of git commands. No rule can allow this; approve it once",
 		"python3 -c 'print()'": "No rule can allow this; approve it once",
 		"echo ${X:-1}":         "No rule can allow this; approve it once",
 	} {
