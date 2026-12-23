@@ -294,6 +294,14 @@ func TestCPULimitsAreWholeSteps(t *testing.T) {
 			t.Errorf("%v CPUs become %v, want %v", cpus, got, want)
 		}
 	}
+	// As numbers, three tenths add up to a little more than 0.3.
+	tenth, q := 0.1, UserQuota{MaxTotalCPUs: 0.3}
+	if err := q.checkCPUs(tenth+tenth, tenth); err != nil {
+		t.Error(err)
+	}
+	if q.checkCPUs(tenth+tenth, tenth+0.00001) == nil {
+		t.Error("a step too much is let in")
+	}
 }
 
 // TestSmallRaisesDoNotAddUp: no row of changes, each of a few steps or less than one, gets
@@ -396,6 +404,9 @@ func TestRenamedPodLeavesNoContainer(t *testing.T) {
 				t.Errorf("tracked %v, removal fails %v: another start: %v", tracked, fails, err)
 			}
 			if fails {
+				if containerOf(b.m, b.a) == "" {
+					t.Errorf("tracked %v: the old container is forgotten", tracked)
+				}
 				b.f.requestHook = nil
 				idleFor(b.m.getPodState(podKey(b.a)), 24*time.Hour)
 				b.m.reapPass(ctx)
