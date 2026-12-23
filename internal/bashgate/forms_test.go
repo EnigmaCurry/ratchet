@@ -22,9 +22,11 @@ var startingForms = []string{
 	"sqlite3 a.db '.shell x'", "sqlite3 a.db .system\\ x", "sqlite3 a.db '.output f'", "sqlite3 a.db '.once |x'", "sqlite3 a.db .excel", "sqlite3 a.db '.import |x t'", "sqlite3 a.db '.open b'", "sqlite3 a.db '.backup b'",
 	"sqlite3 a.db '.save b'", "sqlite3 a.db '.sh x'", "sqlite3 -cmd '.shell x' a.db 'select 1'", "sqlite3 -init f a.db 'select 1'",
 	"sqlite3 a.db \"attach 'b' as b\"", "sqlite3 a.db \"vacuum into 'b'\"", "sqlite3 a.db \"select writefile('b',1)\"", "sqlite3 a.db \"select load_extension('b')\"",
-	"sqlite3 a.db .tables", "sqlite3 a.db ' .dump'", "sqlite3 .a.db 'select 1'", "sqlite3 a.db ./x", "sqlite3 a.db \"select 1\n  .shell x\"", "sqlite3 a.db 'select \"\\174\"'", "sqlite3 -cmd .tables a.db 'select 1'", "sqlite3 -separator '\\t' a.db 'select 1'",
+	"sqlite3 a.db .tables", "sqlite3 a.db ' .dump'", "sqlite3 .s.db .tables", "sqlite3 a.db ./x", "sqlite3 a.db \"select 1\n  .shell x\"", "sqlite3 a.db 'select \"\\174\"'", "sqlite3 -cmd .tables a.db 'select 1'", "sqlite3 -separator '\\t' a.db 'select 1'",
 	"sqlite3 a.db \"create virtual table t using zipfile('m')\"", "sqlite3 a.db \"select readfile('m')\"", "sqlite3 a.db \"select fts3_tokenizer('x')\"",
 	"fd --e touch m", "rg --pr=./x a", "rg --h ./x a", "cargo --c a=b build", "docker save -o f a", "docker image save a", "docker bake", "docker plugin install a", "docker container runlabel install a", "podman container runlabel install a", "gh config set pager ./x",
+	"sqlite3 s.sql", "sqlite3 s.TXT 'select 1'", "sqlite3 './a b.sql'", "sqlite3 a.db s.sql", "sqlite3 a.db ./s.txt", "sqlite3 a.db x.y", "sqlite3 a.db -", "sqlite3 - 'select 1'", "sqlite3 -- a.db 'select 1'", "sqlite3 a.db 'select 1' 'select 2'", "sqlite3 a.db 'select 1' -init f",
+	"sqlite3 -cmd 'select 1' a.db 'select 2'", "sqlite3 -separator , a.db 'select 1'", "sqlite3 -vfs unix a.db", "sqlite3 -nullvalue x a.db", "sqlite3 -newline x a.db", "sqlite3 --init f a.db", "sqlite3 -csv=1 a.db", "sqlite3 -interactive a.db", "sqlite3 -A a.db",
 	"npm test -- --watch=false", "npm run lint -- --fix", "pnpm test -- -x", "yarn build -- --out=x",
 }
 
@@ -32,7 +34,7 @@ var startingForms = []string{
 // is not in the command.
 var unreadForms = []string{
 	"mise edit", "mise -C d watch t", "mise tool-stub f", "podman unshare a", "ip $X", "ip addr $X", "docker $X a", "gh $X", "cargo --config=$X build",
-	"sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "echo .shell x | sqlite3 a.db", "sqlite3 a.db < f", "npm test -- $X", "npm frob", "npm --frob test", "npm run env -- --x",
+	"sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "echo .shell x | sqlite3 a.db", "sqlite3 a.db < f", "sqlite3 < f", "sqlite3 -json a.db < f", "sqlite3 {-init,f} a.db", "npm test -- $X", "npm frob", "npm --frob test", "npm run env -- --x",
 }
 
 // readingForms run without a rule.
@@ -43,7 +45,7 @@ var readingForms = []string{
 	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls",
 	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
 	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
-	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 ./a.db 'select 1'", "sqlite3 ../b/a.db 'select a.b from a'", "sqlite3 -cmd 'select 1' a.db 'select 2'", "sqlite3 -header -csv a.db 'select 1'",
+	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 ./a.db 'select 1'", "sqlite3 ../b/a.db 'select a.b from a'", "sqlite3 .a.db 'select 1'", "sqlite3 .data.db", "sqlite3 --readonly --safe -json a.db 'select 1'", "sqlite3 my.db 'select x from t where f = 1.5'", "sqlite3 a.sqlite 'select t.name from t'", "sqlite3 a.db 'pragma user_version;'", "sqlite3 -header -csv a.db 'select 1'",
 	"kubectl kustomize .", "kubectl cluster-info", "kubectl cluster-info dump", "kubectl get po -o yaml", "kubectl get po --profile=none",
 }
 
@@ -131,7 +133,7 @@ func TestFormsAgainstTheRealPrograms(t *testing.T) {
 		ran++
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
 			rel, _ := filepath.Rel(dir, p)
-			if d != nil && !d.IsDir() && !hasField("a.txt magic evil src/b.go a.db", rel) {
+			if d != nil && !d.IsDir() && !hasField("a.txt magic evil src/b.go", rel) && !(prog == "sqlite3" && hasField(".db .sqlite", filepath.Ext(rel))) {
 				t.Errorf("%q runs and writes %s", cmd, rel)
 			}
 			return nil

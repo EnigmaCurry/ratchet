@@ -211,44 +211,49 @@ func checkIP(args []parsedWord) cardtext.Text {
 	return say("ip in a form that is not a plain show or list, so it could change the network or start a program")
 }
 
-const (
-	sqliteFlags  = "ascii bail batch box column csv echo header noheader help html ifexists json line list markdown nofollow noinit quote readonly safe stats table tabs version"
-	sqliteValues = "cmd separator nullvalue newline screenwidth"
-)
+// sqliteOptions take no value and change only what is printed or how strict
+// sqlite3 is. Every one was tried, with one dash and with two.
+const sqliteOptions = "ascii bail batch box column csv echo header noheader help html ifexists json line list markdown nofollow noinit quote readonly safe stats table tabs version"
 
 // A dot-command can start a program or write a file in too many ways to list
 // (.shell, .output, .import "\174x" t), so none is read, and neither is a
-// backslash.
+// backslash. sqlite3 3.54 runs a file whose name ends in .sql or .txt, given as
+// the database or as the SQL; the other endings are for other versions.
 var (
 	sqliteDot     = regexp.MustCompile(`(?m)^\s*\.`)
 	sqliteWriting = regexp.MustCompile(`(?i)\b(readfile|writefile|zipfile|fts3_tokenizer|edit|load_extension|attach|vacuum)\b`)
+	sqliteScript  = regexp.MustCompile(`(?i)\.(sql|txt|psql|ddl|dump|sh)$`)
+	sqliteFile    = regexp.MustCompile(`^\S*\.\w+$`) // in the place of the SQL
 )
 
-// checkSqlite accepts fixed SQL.
+// checkSqlite lets only sqlite3 [OPTIONS] DBFILE [SQL] pass, with options from the
+// list and all of it fixed text.
 func checkSqlite(args []parsedWord) cardtext.Text {
-	operands, behind := 0, false
-	for i, w := range args {
-		if !isFixedWord(w) {
+	operands := 0
+	for _, w := range args {
+		switch {
+		case !isFixedWord(w):
 			return say("sqlite3 with a variable or wildcard (%s), which could be a command that starts a program", word(w.text))
-		}
-		isValue := i > 0 && !behind && strings.HasPrefix(args[i-1].text, "-") && hasField(sqliteValues, strings.TrimLeft(args[i-1].text, "-"))
-		isOption := !behind && !isValue && len(w.text) > 1 && w.text[0] == '-'
-		if !isValue && !isOption {
-			operands++
-		}
-		isFile := operands == 1 && !isValue && !isOption
-		if strings.Contains(w.text, `\`) || sqliteDot.MatchString(w.text) && !(isFile && (strings.HasPrefix(w.text, "./") || strings.HasPrefix(w.text, "../"))) {
-			return say("sqlite3 with a command that begins with a dot, or a backslash (%s), which can start a program; the table sqlite_schema tells what .tables and .schema do", word(w.text))
-		}
-		if m := sqliteWriting.FindString(w.text); m != "" && !isFile {
-			return say("sqlite3 with %s in the SQL, which can read or write another file or load code", word(m))
-		}
-		if isOption {
-			switch name := strings.TrimPrefix(w.text[1:], "-"); {
-			case name == "":
-				behind = true
-			case !hasField(sqliteFlags, name) && !hasField(sqliteValues, name):
+		case strings.HasPrefix(w.text, "-"):
+			if name := strings.TrimPrefix(w.text[1:], "-"); !hasField(sqliteOptions, name) {
 				return say("sqlite3 with %s, which is not on the gate's list of its options", word(w.text))
+			}
+			continue
+		}
+		switch operands++; {
+		case operands == 1:
+			if sqliteScript.MatchString(w.text) {
+				return say("sqlite3 with %s as its database; it can run a file with such a name as a script", word(w.text))
+			}
+		case operands > 2:
+			return say("sqlite3 with more than one word of SQL")
+		case strings.Contains(w.text, `\`), sqliteDot.MatchString(w.text):
+			return say("sqlite3 with a backslash or with a command that begins with a dot (%s), which can start a program; the table sqlite_schema tells what .tables and .schema do", word(w.text))
+		case sqliteScript.MatchString(w.text), sqliteFile.MatchString(w.text):
+			return say("sqlite3 with %s in the place of the SQL; it can run a file with such a name as a script", word(w.text))
+		default:
+			if m := sqliteWriting.FindString(w.text); m != "" {
+				return say("sqlite3 with %s in the SQL, which can read or write another file or load code", word(m))
 			}
 		}
 	}
@@ -258,8 +263,8 @@ func checkSqlite(args []parsedWord) cardtext.Text {
 // sqliteReadsStdin: without SQL among its words sqlite3 takes commands from there.
 func sqliteReadsStdin(words []parsedWord) bool {
 	n := 0
-	for i, w := range words[1:] {
-		if !strings.HasPrefix(w.text, "-") && !(i > 0 && hasField(sqliteValues, strings.TrimLeft(words[i].text, "-"))) {
+	for _, w := range words[1:] {
+		if !strings.HasPrefix(w.text, "-") {
 			n++
 		}
 	}

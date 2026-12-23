@@ -36,11 +36,11 @@ var controlNames = map[string]bool{
 	".ssh": true, ".curlrc": true, "_curlrc": true, ".wgetrc": true, ".netrc": true, "_netrc": true,
 	".kube": true, ".terraformrc": true, ".terraform.d": true,
 	".popt":    true, // rsync: option aliases, which can name programs
-	".lesskey": true, ".lessfilter": true,
+	".lesskey": true, ".lessfilter": true, ".sqliterc": true,
 }
 
 // controlConfigPrefixes are names below a .config folder, by their start.
-var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt"}
+var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt", "sqlite3"}
 
 // controlEtcPrefixes are system-wide settings of the same programs.
 var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/ssh", "/etc/wgetrc", "/etc/curlrc", "/etc/popt", "/etc/rsync", "/etc/kubernetes"}

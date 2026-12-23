@@ -666,7 +666,7 @@ sort	tabled	coreutils	image	writes with an output option
 splain	plain	perl	image
 split	writer	coreutils	image
 split-logfile	writer	apache2-utils	image
-sqlite3	tabled	sqlite3	image	fixed SQL; a dot-command or a backslash asks
+sqlite3	tabled	sqlite3	image	only OPTIONS DBFILE SQL, all fixed text; a dot-command, a backslash or an option with a value asks
 sqv	plain	sqv	image
 ss	tabled	iproute2	image	-D writes a file
 ssh	tabled	openssh-client	image

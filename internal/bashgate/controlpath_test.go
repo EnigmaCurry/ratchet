@@ -20,7 +20,7 @@ var controlPathSamples = []string{
 	".git/config", ".git/hooks/pre-commit", ".git/info/attributes", ".git/x", "repo/.git/config", "./.git/config", "a/../.git/config", "/workspace/r/.git/config",
 	"repo.git/config", "../r/.git/worktrees/w/config.worktree", ".git/modules/m/config", ".gitmodules", ".gitattributes", "sub/.gitattributes",
 	"~/.gitconfig", "$HOME/.gitconfig", `"$HOME/.gitconfig"`, `"$HOME"/.gitconfig`, "${HOME}/.gitconfig", "/workspace/home/.gitconfig", "/workspace//home/./.gitconfig", "'/workspace/home/.gitconfig'", `~/.git"config"`,
-	"~/.config/git/config", "~/.config/git/attributes", "~/.ssh/config", "~/.ssh/authorized_keys", "~/.ssh/rc", "~/.curlrc", "~/.config/curlrc", "~/.wgetrc", "~/.config/wget/wgetrc", "~/.netrc",
+	"~/.config/git/config", "~/.config/git/attributes", "~/.ssh/config", "~/.ssh/authorized_keys", "~/.ssh/rc", "~/.curlrc", "~/.config/curlrc", "~/.sqliterc", "~/.config/sqlite3/sqliterc", "~/.wgetrc", "~/.config/wget/wgetrc", "~/.netrc",
 	"~/.kube/config", "~/.config/doctl/config.yaml", "~/.config/kube/x", "~/.config/rsync/x", "~/.terraformrc", "~/.popt", "~/.config/popt", "~/.config/gh/config.yml",
 	"~/.local/bin/git", ".local/bin/git", "$PWD/.git/config", "/etc/gitconfig", "/etc/ssh/ssh_config", "/etc/wgetrc",
 }
