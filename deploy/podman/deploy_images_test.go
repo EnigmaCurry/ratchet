@@ -344,20 +344,22 @@ func TestDeployImageRegistries(t *testing.T) {
 // units of the stack that is really installed, with another data dir or one
 // that cannot be told. Its own data dir is recognised however it is spelled.
 func TestDeployPodmanRefusesOtherQuadletStack(t *testing.T) {
-	const other, unknown = "it is another instance's; refusing to ", "it could be another instance's"
+	const other = "it is another instance's; refusing to "
 	for name, tc := range map[string]struct {
 		volume  string // the unit's Volume line, DATA being this instance's dir; "" for no unit
 		dataDir string // RATCHET_PODMAN_DATA_DIR, likewise (default DATA)
 		refused string
+		stopped bool // no Quadlet-managed container exists
 	}{
-		"other":                {"Volume=%h/real:/data:Z", "", other},
-		"other, spaces":        {" Volume = /other:/data ", "", other},
-		"no data volume":       {"Volume=/other:/elsewhere", "", unknown},
-		"no unit":              {"", "", unknown},
-		"same":                 {"Volume=DATA:/data:Z", "", ""},
-		"same, spaces":         {"Volume = DATA:/data", "", ""},
-		"same, trailing slash": {"Volume=DATA:/data", "DATA/", ""},
-		"same, unit symlink":   {"Volume=LINK:/data", "", ""},
+		"other":                {volume: "Volume=%h/real:/data:Z", refused: other},
+		"other, spaces":        {volume: " Volume = /other:/data ", refused: other},
+		"no data volume":       {volume: "Volume=/other:/elsewhere", refused: "cannot tell which data directory the installed Quadlet stack uses"},
+		"no data vol, stopped": {volume: "Volume=/other:/elsewhere", refused: "cannot tell which data directory the installed Quadlet stack uses", stopped: true},
+		"no unit":              {refused: "is missing, so its data directory cannot be told"},
+		"same":                 {volume: "Volume=DATA:/data:Z"},
+		"same, spaces":         {volume: "Volume = DATA:/data"},
+		"same, trailing slash": {volume: "Volume=DATA:/data", dataDir: "DATA/"},
+		"same, unit symlink":   {volume: "Volume=LINK:/data"},
 	} {
 		for _, action := range []string{"destroy", "reset"} {
 			t.Run(action+" "+name, func(t *testing.T) {
@@ -375,9 +377,13 @@ func TestDeployPodmanRefusesOtherQuadletStack(t *testing.T) {
 				if tc.dataDir != "" {
 					dataDir = expand(tc.dataDir)
 				}
+				resources := []res{{"container", "ratchet-pod-t-1", "trial-id"}}
+				if !tc.stopped {
+					resources = append(resources, res{"container", "ratchet", ""})
+				}
 				removed, _, out, err := deployRun(t, cleanRun{
 					home:      home,
-					resources: []res{{"container", "ratchet", ""}, {"container", "ratchet-pod-t-1", "trial-id"}},
+					resources: resources,
 					labels:    map[string]string{"ratchet": "PODMAN_SYSTEMD_UNIT=ratchet.service\n"},
 				}, "RATCHET_RUNTIME=podman\nRATCHET_PODMAN_DATA_DIR="+dataDir+"\n", action)
 				if tc.refused == "" {
