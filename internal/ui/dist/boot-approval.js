@@ -133,12 +133,17 @@ export function renderBootApprovalCardHTML(card, opts = {}) {
   const text = String(fresh.text || "");
   const services = Array.isArray(card.services) ? card.services : [];
   const file = card.kind === "services" ? "services file" : "startup script";
-  const effect = card.kind === "services" ? "no service is started from it" : "it was not run when the Pod started";
+  const effect = card.kind === "services" ? "Ratchet starts no service from it. A service that already runs keeps running, even if it was started from this file" : "it was not run when the Pod started";
   const what = card.in_use
-    ? `The Pod already had this ${file} when approval mode "all" was turned on. Anything it has started keeps running until the next Pod start, but a service that exits is not restarted. The file does not run again before you approve it.`
+    ? `The Pod already had this ${file} when approval mode "all" was turned on. If it has started anything, that keeps running until the next Pod start, but a service that exits is not restarted. Once you approve it, ${card.kind === "services" ? "its services start" : "it runs"} at the next Pod start.`
     : old
       ? `The Pod's ${file} is not the one you approved, so ${effect}.`
       : `You have not approved a ${file} for this Pod yet, so ${effect}.`;
+  // What startApproved in the sandbox does.
+  const runsNow =
+    card.kind === "services" && card.runs === "now"
+      ? "Approving starts the services that start with the Pod and are stopped or changed by this file, also one that someone stopped by hand. A running service that the file changes is stopped first, and one that the file no longer has is stopped for good."
+      : "";
   const approveText = `${denied ? "Approve after all" : "Approve"}${card.runs === "now" ? " and run" : " (runs at the next Pod start)"}`;
   const diff = old ? diffHTML(old.text, text, esc) : null;
   const hides = [text, old ? old.text : "", ...services.flatMap((s) => [s.name, s.command, s.cwd, s.env, s.restart])].some(hasHiddenChars);
@@ -168,6 +173,7 @@ export function renderBootApprovalCardHTML(card, opts = {}) {
       <summary class="small">Whole file: ${lines === 1 ? "1 line" : `${lines} lines`}, ${text.length} characters</summary>
       ${fileBlockHTML(text, esc)}
     </details>
+    ${runsNow ? `<div class="small">${esc(runsNow)}</div>` : ""}
     <div class="bash-approval-hint muted small">Approving covers this file only, not other files or programs it runs. A program named without a folder is looked up in folders a bot can write to first.</div>
     <div class="bash-approval-hint muted small">${denied ? "Denied: the file is not run, and you are asked again only when it changes." : "Deny: the file is not run, and you are asked again only when it changes. You can still approve it here later."}</div>
     <div class="bash-approval-actions">
@@ -235,7 +241,7 @@ export function bootHeldNoticeHTML(vm, opts = {}) {
   return held
     .map((h) => {
       const text = HELD_TEXT[h.state] || "was not run";
-      const effect = h.state === "failed" ? "" : h.kind === "services" ? " No service is started from it." : " It was not run.";
+      const effect = h.state === "failed" ? "" : h.kind === "services" ? " No service is started from it; one that already runs keeps running." : " It was not run.";
       return `<div class="vault-warn-inline" data-boot-held="${esc(h.kind)}" style="margin-bottom:8px"><span>⚠ <code>${esc(h.path)}</code> ${esc(text)}${h.detail ? `: ${esc(h.detail)}` : ""}.${effect}</span></div>`;
     })
     .join("");

@@ -149,7 +149,10 @@ test("a service shows its restart rule and whether it starts with the Pod", () =
 
 test("a file that was in use when the mode was turned on is approved for the next start", () => {
   const html = renderBootApprovalCardHTML(card({ in_use: true, runs: "next_start" }));
-  assert.match(html, /keeps running until the next Pod start/);
+  assert.match(html, /If it has started anything, that keeps running until the next Pod start/);
+  assert.match(html, /Once you approve it, it runs at the next Pod start/);
+  assert.doesNotMatch(html, /not run again|runs again/); // it may never have run
+  assert.match(renderBootApprovalCardHTML(card({ kind: "services", in_use: true, runs: "next_start" })), /Once you approve it, its services start at the next Pod start/);
   assert.match(html, /Approve \(runs at the next Pod start\)/);
   assert.doesNotMatch(html, /Approve and run/);
 });
@@ -188,6 +191,18 @@ test("dialog, notice and pill", () => {
   assert.match(bootApprovalPillHTML(pod, { isOwner: true }), /^<button[^>]*open-boot-approvals/);
   assert.match(bootApprovalPillHTML(pod, { isOwner: false }), /^<span/);
   assert.match(bootApprovalPillHTML(pod, { isOwner: true, locked: true }), /^<span[^>]*unlock/);
+});
+
+test("a services card is true while a service runs from the file, and says what approving does", () => {
+  for (const old of [undefined, card().old]) {
+    const html = renderBootApprovalCardHTML(card({ kind: "services", old }));
+    assert.match(html, /starts no service from it\. A service that already runs keeps running, even if it was started from this file/);
+    assert.match(html, /also one that someone stopped by hand/);
+    assert.match(html, /A running service that the file changes is stopped first/);
+  }
+  assert.doesNotMatch(renderBootApprovalCardHTML(card({ kind: "services", runs: "next_start" })), /stopped by hand/);
+  assert.doesNotMatch(renderBootApprovalCardHTML(card()), /stopped by hand|no service/);
+  assert.match(bootHeldNoticeHTML({ boot_held: [{ kind: "services", path: "x", state: "pending" }] }), /one that already runs keeps running/);
 });
 
 test("the toast names the files", () => {
