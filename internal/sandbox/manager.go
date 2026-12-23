@@ -4106,20 +4106,23 @@ func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs 
 	ps.buildMu.Lock()
 	defer ps.buildMu.Unlock()
 
-	// Neither remove nor take over the tag of another instance's image.
-	if err := m.foreignImage(ctx, customTag); err != nil {
-		return "", err
-	}
-
 	if len(cleanPkgs) == 0 {
 		baseImg := m.podBaseSandboxImage(pod)
-		_ = m.docker.RemoveImage(ctx, customTag, true)
+		// Clearing needs no image, so another instance's under this tag is
+		// left there without failing.
+		if err := m.removeOwnedImage(ctx, customTag); errors.Is(err, ErrForeignInstance) {
+			log.Printf("ratchet [WARN] clearing extra packages of Pod %q: left in place: %v", podKey(pod), err)
+		}
 		if onLog != nil {
 			onLog(fmt.Sprintf("Cleared extra apt packages; reverted to base image %s", baseImg))
 		}
 		return "", nil
 	}
 
+	// Do not take over the tag of another instance's image.
+	if err := m.foreignImage(ctx, customTag); err != nil {
+		return "", err
+	}
 	if m.podImageQuarantined(pod) {
 		return "", model.ErrPodImageNotApproved
 	}

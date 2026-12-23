@@ -606,10 +606,12 @@ func TestForeignDerivedImageLeftAlone(t *testing.T) {
 	if err := mgr.EnsurePodResources(ctx, pod); !errors.Is(err, ErrForeignInstance) {
 		t.Fatalf("ensure: %v, want ErrForeignInstance", err)
 	}
-	for _, pkgs := range [][]string{nil, {"jq"}} {
-		if _, err := mgr.BuildPodImage(ctx, pod, pkgs, nil); !errors.Is(err, ErrForeignInstance) {
-			t.Fatalf("BuildPodImage(%v): %v, want ErrForeignInstance", pkgs, err)
-		}
+	if _, err := mgr.BuildPodImage(ctx, pod, []string{"jq"}, nil); !errors.Is(err, ErrForeignInstance) {
+		t.Fatalf("BuildPodImage: %v, want ErrForeignInstance", err)
+	}
+	// Clearing the list needs no image: it succeeds.
+	if tag, err := mgr.BuildPodImage(ctx, pod, nil, nil); err != nil || tag != "" {
+		t.Fatalf("BuildPodImage(empty) = %q, %v, want success", tag, err)
 	}
 	if err := mgr.RemovePodResources(ctx, pod, true); err != nil {
 		t.Fatalf("RemovePodResources: %v", err)
