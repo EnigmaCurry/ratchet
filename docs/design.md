@@ -1024,12 +1024,21 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   `extra_packages` are stored, where the target Pod has none of its own, before
   anything is extracted, and a container made without them is replaced. So a
   restored `bootstrap.sh` first runs with the archive's firewall, env and
-  packages, and an import that was cut off leaves them in place. When the
-  packages cannot be installed, the files are restored but no restored script
-  runs: the next start builds the image again and runs it. The answer says so in
+  packages. The Pod is read again just before that container is made, so a
+  setting its owner saves meanwhile counts. An import that fails later leaves the
+  settings in place, and its error names those it stored (not with
+  `rollback_on_error`, which deletes the Pod). When the image with the packages
+  cannot be built, the files are restored but no restored script runs:
+  the next start builds the image again and runs it. The answer says so in
   `warnings`, with the build error. The resource limits (CPU, memory) are applied
   last, after the restored `bootstrap.sh` ran: with them a Pod can be over its owner's quota, which must not keep
   a backup from being restored.
+- **The client may give up:** only the upload ends with the request. What follows
+  (settings, image build, extraction, `bootstrap.sh`, bots and chats) goes on
+  without it, for at most an hour until the bootstrap is done, so a proxy that
+  times out during a long build costs neither the backup nor, with
+  `rollback_on_error`, the new Pod. A second import is refused with `409` until
+  then.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping
   `parent_bot_id` through it.

@@ -53,8 +53,11 @@ type ArchiveManifest struct {
 	Problem string
 }
 
+// PodReader reads a Pod from the store.
+type PodReader func(ctx context.Context) (Pod, error)
+
 // ImportPackagesError is what ImportWorkspace7z returns when the archive's files
-// are restored but the Pod's extra packages could not be installed: none of the
+// are restored but the image with the Pod's extra packages could not be built: none of the
 // restored startup files has run, and the next start tries again.
 type ImportPackagesError struct{ Cause error }
 
@@ -1356,10 +1359,11 @@ type SandboxManager interface {
 	// ExportWorkspace7z packs /workspace; manifest is the Pod's own (nil: none).
 	ExportWorkspace7z(ctx context.Context, pod Pod, manifest []byte, dst io.Writer) error
 	// ImportWorkspace7z extracts a .7z archive into /workspace. apply gets the
-	// archive's manifest before anything is extracted and returns the Pod with its
-	// settings applied, in which the rest happens; its error ends the import.
-	// An *ImportPackagesError means that the files are restored.
-	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) (Pod, error)) error
+	// archive's manifest once the upload is complete and before anything is
+	// extracted, stores its settings and returns a function that reads the Pod as
+	// it is stored now; its error ends the import. From there on the import does
+	// not end with ctx. An *ImportPackagesError means that the files are restored.
+	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) (PodReader, error)) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
 	DeleteWorkspacePaths(ctx context.Context, pod Pod, paths []string) ([]string, error)
 	RenameWorkspacePath(ctx context.Context, pod Pod, srcPath, newName string) (string, error)

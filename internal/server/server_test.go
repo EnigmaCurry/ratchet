@@ -923,7 +923,7 @@ func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, manifest
 	}
 	return nil
 }
-func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.Pod, error)) error {
+func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.importErr != nil {
@@ -939,7 +939,10 @@ func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src 
 		found = model.ArchiveManifest{Data: archived["/workspace/"+model.PodArchiveManifestName]}
 	}
 	f.mu.Unlock()
-	pod, err = apply(ctx, found)
+	read, err := apply(ctx, found)
+	if err == nil {
+		pod, err = read(ctx)
+	}
 	f.mu.Lock()
 	if err != nil {
 		return err

@@ -2883,19 +2883,23 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 // before the long-running StartExecStream calls.
 //
 // apply gets the archive's Pod manifest while nothing of the archive is in the
-// workspace yet, and no lock is held. Its error ends the import there. The Pod it
-// returns has the archive's settings, and its container is brought in line with
-// them before the extraction. So a Pod has the archive's approval mode, firewall,
+// workspace yet, and no lock is held. Its error ends the import there. The Pod is
+// then read again under the per-pod lock, so that a setting its owner saved
+// meanwhile counts, and its container is brought in line with it before the
+// extraction. So a Pod has the archive's approval mode, firewall,
 // env and packages before it has the archive's start-up files, however the import
-// ends and whatever starts the Pod meanwhile. When the packages cannot be
-// installed the files are restored all the same, but no restored script runs (the
-// error is a *model.ImportPackagesError): the next start, which builds the image
-// again, runs it.
+// ends and whatever starts the Pod meanwhile. When the image with the packages
+// cannot be built the files are restored all the same, but no restored script
+// runs (the error is a *model.ImportPackagesError): the next start, which
+// builds the image again, runs it.
+//
+// The upload ends with ctx, and the import with it; what follows does not: with
+// the build and the bootstrap it can take longer than a client or proxy waits.
 //
 // After a successful extraction bootstrap is re-run so restored standard
 // directories, `chmod 700 .ssh`, `mise reshim`, and a restored
 // `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
-func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) (model.Pod, error)) error {
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) (model.PodReader, error)) error {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
@@ -2909,6 +2913,23 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
+	var noPackages *model.ImportPackagesError
+	defer func() {
+		if noPackages == nil {
+			return
+		}
+		// However it ended: this container is not one of the Pod's.
+		cctx, unlock := ps.lock(context.WithoutCancel(ctx))
+		defer unlock()
+		if ps.containerID != containerID {
+			return
+		}
+		m.removePodContainersLocked(cctx, ps, pod, containerID)
+		ps.containerID = ""
+		m.removePodFirewallLocked(cctx, ps, pod)
+		m.clearRunningPod(pod)
+		m.fireVMStatus(m.reapedStatus(pod))
+	}()
 
 	run := func(src io.Reader, dst io.Writer, args ...string) error {
 		execID, err := m.docker.CreateExec(ctx, containerID, cleanUserExec(ExecConfig{
@@ -2955,17 +2976,23 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
-	var noPackages *model.ImportPackagesError
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importSettleTimeout)
+	defer cancel()
 	if apply != nil {
-		if pod, err = apply(ctx, manifest); err != nil {
+		read, err := apply(ctx, manifest)
+		if err != nil {
 			return err
 		}
 		lctx, unlock := ps.lock(ctx)
+		if pod, err = read(lctx); err != nil {
+			unlock()
+			return err
+		}
 		ps.pod = pod
 		cid, err := m.ensureLocked(lctx, ps, pod)
 		var berr *podImageBuildErr
 		if errors.As(err, &berr) {
-			log.Printf("ratchet [WARN] import into Pod %q: its bootstrap.sh waits for the next start: %v", podKey(pod), err)
+			log.Printf("ratchet [WARN] import into Pod %q: its startup files wait for the next start: %v", podKey(pod), err)
 			noPackages = &model.ImportPackagesError{Cause: berr.cause}
 			base := pod
 			base.ExtraPackages = nil
@@ -2983,6 +3010,9 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return err
 	}
 	extracted = true
+	if noPackages != nil {
+		return noPackages
+	}
 
 	// Re-bootstrap under ps.mu, so a boot still pending on this container
 	// (failBootLocked) is finished by a successful run, or keeps the new
@@ -2991,14 +3021,6 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	defer unlock()
 	if err := lctx.Err(); err != nil {
 		return err
-	}
-	if noPackages != nil {
-		m.removePodContainersLocked(lctx, ps, pod, containerID)
-		ps.containerID = ""
-		m.removePodFirewallLocked(lctx, ps, pod)
-		m.clearRunningPod(pod)
-		m.fireVMStatus(m.reapedStatus(pod))
-		return noPackages
 	}
 	pb := ps.bootPending
 	if pb != nil && pb.cid != containerID {
@@ -3015,6 +3037,9 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	}
 	return nil
 }
+
+// importSettleTimeout bounds what an import does once the upload is complete.
+const importSettleTimeout = time.Hour
 
 // writeWorkspaceFileScript streams one file over exec stdin into /workspace.
 // The destination is written to a sibling temp file first (so a partial stream

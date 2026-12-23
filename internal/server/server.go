@@ -4267,9 +4267,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if err != nil && !errors.As(err, &noPackages) {
 		if rollbackOnErr {
 			_ = s.deletePodAndResources(context.Background(), pod)
+			archive.stored = nil
 		}
 
 		if errors.Is(err, model.ErrPodLocked) {
+			if kept := archive.keptSettings(); kept != "" {
+				writeError(w, http.StatusLocked, "The Pod was locked while the backup was being restored."+kept)
+				return
+			}
 			s.writeStoreError(w, err)
 			return
 		}
@@ -4279,21 +4284,23 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeError(w, http.StatusBadRequest, err.Error()+archive.keptSettings())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error()+archive.keptSettings())
 		return
 	}
+	// The files are there: a client that gave up waiting must not cost the rest.
+	ctx := context.WithoutCancel(r.Context())
 	// From here on with the archive's firewall, env and packages: an older copy of
 	// the Pod would bring the container back to what it was.
-	if pod, err = s.deps.Store.GetPod(r.Context(), pod.ID); err != nil {
+	if pod, err = s.deps.Store.GetPod(ctx, pod.ID); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	importWarnings := archive.afterExtract(r.Context(), pod)
+	importWarnings := archive.afterExtract(ctx, pod)
 	if noPackages != nil {
-		importWarnings = append(importWarnings, fmt.Sprintf("The Pod's extra packages (%s) could not be installed, so the restored startup files did not run. The files are restored; the next start of the Pod tries again, and the Pod cannot be used until that works. The error was: %v", strings.Join(pod.ExtraPackages, ", "), noPackages.Cause))
+		importWarnings = append(importWarnings, fmt.Sprintf("The image with the Pod's extra packages (%s) could not be built, so the restored startup files did not run. The files are restored; the next start of the Pod tries again, and the Pod cannot be used until that works. The error was: %v", strings.Join(pod.ExtraPackages, ", "), noPackages.Cause))
 	}
 
 	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
@@ -4302,18 +4309,19 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	manifestRestored := false
 	restoredBots := []string{}
 	if archive.manifest != nil {
-		restored, warns, rerr := s.restorePodArchive(r.Context(), pod, *archive.manifest)
+		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest)
 		if rerr != nil {
 			if rollbackOnErr {
 				_ = s.deletePodAndResources(context.Background(), pod)
+				archive.stored = nil
 			}
-			writeError(w, http.StatusBadRequest, rerr.Error())
+			writeError(w, http.StatusBadRequest, rerr.Error()+archive.keptSettings())
 			return
 		}
 		manifestRestored = true
 		restoredBots = restored
 		importWarnings = append(importWarnings, warns...)
-		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
+		if refreshed, gerr := s.deps.Store.GetPod(ctx, pod.ID); gerr == nil {
 			pod = refreshed
 		}
 	}
@@ -4329,10 +4337,10 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	discoveredBots := []string{}
 	var entries []model.WorkspaceEntry
 	if noPackages == nil {
-		entries, err = s.deps.Sandbox.ListWorkspaceDir(r.Context(), preRestorePod, "/workspace/bots")
+		entries, err = s.deps.Sandbox.ListWorkspaceDir(ctx, preRestorePod, "/workspace/bots")
 	}
 	if err == nil && len(entries) > 0 {
-		existingBots, berr := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
+		existingBots, berr := s.deps.Store.ListBotsByPod(ctx, pod.ID)
 		existingNames := map[string]bool{}
 		if berr == nil {
 			for _, b := range existingBots {
@@ -4343,7 +4351,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			if !ent.IsDir || !isValidRestoredBotSlug(ent.Name) || existingNames[ent.Name] || restoredSet[ent.Name] {
 				continue
 			}
-			if _, cerr := s.deps.Store.CreateBot(r.Context(), model.Bot{
+			if _, cerr := s.deps.Store.CreateBot(ctx, model.Bot{
 				ID:            uuid.NewString(),
 				PodID:         pod.ID,
 				Name:          ent.Name,
@@ -4362,13 +4370,13 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	// The container has the archive's firewall, env and packages (beforeExtract).
 	// If the manifest set resource limits, the next boot makes one that has them.
 	if manifestRestored && podContainerRuntimeChanged(preRestorePod, pod) {
-		_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
+		_ = s.deps.Sandbox.ResetPodVM(ctx, pod)
 	}
 
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
-	s.publishPodVMStatus(r.Context(), pod)
+	s.publishPodVMStatus(ctx, pod)
 	s.publishWorkspaceChanged(pod, nil, "import")
 
 	resp := map[string]any{

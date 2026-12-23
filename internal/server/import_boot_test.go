@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,10 +19,11 @@ const importedBoot, importedServices = "echo from the archive", "[[service]]\nna
 
 // ImportWorkspace7z ends as the real one does: the archive's start-up files are
 // in the workspace of the running container, and bootstrap.sh runs if it may.
-func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.Pod, error)) error {
+func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.PodReader, error)) error {
 	if err := f.fakeSandbox.ImportWorkspace7z(ctx, pod, src, apply); err != nil {
 		return err
 	}
+	ctx = context.WithoutCancel(ctx) // the upload is complete
 	f.mu.Lock()
 	pod = f.importedAs
 	boot, services := f.bytes["/workspace/etc/bootstrap.sh"], f.bytes["/workspace/etc/services.toml"]
@@ -245,7 +247,7 @@ func TestImportWithoutThePackagesSaysSo(t *testing.T) {
 		if len(out.Warnings) != 1 || len(out.Bots) != 1 {
 			t.Fatalf("mode %s: answer %+v", mode, out)
 		}
-		for _, want := range []string{"(jq, ffmpeg) could not be installed", "startup files did not run", "next start of the Pod tries again", "no mirror"} {
+		for _, want := range []string{"(jq, ffmpeg) could not be built", "startup files did not run", "next start of the Pod tries again", "no mirror"} {
 			if !strings.Contains(out.Warnings[0], want) {
 				t.Errorf("mode %s: warning %q does not say %q", mode, out.Warnings[0], want)
 			}
@@ -260,6 +262,57 @@ func TestImportWithoutThePackagesSaysSo(t *testing.T) {
 	b := newBootAPI(t)
 	if w := b.importTo("p1", archive(`{"pod":{"extra_packages":["jq"]}}`, nil), 200); len(w) != 0 || !b.sb.listed {
 		t.Errorf("with the packages: warnings %q, folders listed %v", w, b.sb.listed)
+	}
+}
+
+// TestFailedImportSaysWhichSettingsStay: those it stored, not those the Pod had,
+// and nothing when the Pod is deleted.
+func TestFailedImportSaysWhichSettingsStay(t *testing.T) {
+	const all = `{"pod":{"extra_packages":["jq"],"env":{"FROM":"archive"},"egress_policy":{"mode":"offline"},"bash_approval_policy":{"mode":"rules"}}}`
+	for _, c := range []struct{ what, manifest, stored, query, want string }{
+		{"all", all, "", "", `stay: approval mode "rules", extra packages, firewall, environment variables.`},
+		{"a stored mode", all, "off", "", `stay: extra packages, firewall, environment variables.`},
+		{"no settings", `{"pod":{}}`, "", "", ""},
+		{"unknown", "", "", "", `stay: approval mode "all".`},
+		{"rollback", all, "", "?rollback_on_error=1", ""},
+	} {
+		b := newBootAPI(t)
+		if c.stored != "" {
+			b.setMode("p1", c.stored)
+		}
+		b.sb.gate, b.sb.cutOff = b.srv, true
+		body := archive(c.manifest, map[string]string{"a.txt": "a"})
+		var out struct{ Error string }
+		if err := json.Unmarshal(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import"+c.query, body, 500), &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(out.Error, "the connection was lost") || strings.Contains(out.Error, "stay") != (c.want != "") || !strings.Contains(out.Error, c.want) {
+			t.Errorf("%s: error %q", c.what, out.Error)
+		}
+		if c.stored == "" && c.query == "" { // a second try finds them stored
+			if err := json.Unmarshal(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import", body, 500), &out); err != nil || strings.Contains(out.Error, "stay") {
+				t.Errorf("%s, again: error %q (%v)", c.what, out.Error, err)
+			}
+		}
+	}
+}
+
+// TestImportGoesOnWithoutTheClient: one that gives up once the backup is uploaded
+// costs neither the Pod nor its bots.
+func TestImportGoesOnWithoutTheClient(t *testing.T) {
+	b := newBootAPI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.sb.gate, b.sb.extracting = b.srv, cancel
+	req := httptest.NewRequest(http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", strings.NewReader(archive(`{"pod":{},"bots":[{"bot":{"id":"b9","name":"restored"}}]}`, map[string]string{"a.txt": "a"}))).WithContext(ctx)
+	req.Header.Set("X-Forwarded-User", "u-owner")
+	rec := httptest.NewRecorder()
+	b.srv.ServeHTTP(rec, req)
+	if ctx.Err() == nil || rec.Code != 200 {
+		t.Fatalf("answer %d: %s", rec.Code, rec.Body)
+	}
+	if _, err := b.st.GetBotByPodAndName(context.Background(), "p1", "restored"); err != nil {
+		t.Error(err)
 	}
 }
 

@@ -396,28 +396,33 @@ type podArchiveImport struct {
 	held     bool                // this import set mode "all" because the settings are unknown
 	heldGen  int64               // podPolicyState.changes after that
 	invalid  error               // the manifest was refused
+	stored   []string            // the settings this import has stored
 }
 
 // beforeExtract gives the Pod the archive's approval mode, firewall, env and
 // packages while nothing of the archive is in its workspace: no start-up file may
 // run in a mode the archive did not have, or without its firewall, however the
 // import ends. A container made without them goes. What the Pod has stays.
-// It returns the Pod as it is now.
-func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) (model.Pod, error) {
+func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) (model.PodReader, error) {
 	before, after, err := im.applySettings(ctx, found)
 	if err != nil {
-		return model.Pod{}, err
+		return nil, err
 	}
 	if podContainerRuntimeChanged(before, after) && im.s.deps.Sandbox != nil {
-		// Also when the request ends: a second try would find the settings stored
-		// and take the container for one that has them.
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		if err := im.s.deps.Sandbox.ResetPodVM(rctx, after); err != nil {
-			return model.Pod{}, fmt.Errorf("apply the settings of the backup: %w", err)
+		if err := im.s.deps.Sandbox.ResetPodVM(ctx, after); err != nil {
+			return nil, fmt.Errorf("apply the settings of the backup: %w", err)
 		}
 	}
-	return after, nil
+	return func(ctx context.Context) (model.Pod, error) { return im.s.deps.Store.GetPod(ctx, im.podID) }, nil
+}
+
+// keptSettings is what the error of an import that failed says of the settings
+// it has stored: they stay.
+func (im *podArchiveImport) keptSettings() string {
+	if len(im.stored) == 0 {
+		return ""
+	}
+	return " (These settings of the Pod were set by the import before that, and stay: " + strings.Join(im.stored, ", ") + ".)"
 }
 
 // applySettings stores what beforeExtract applies and returns the Pod before and
@@ -463,21 +468,27 @@ func (im *podArchiveImport) applySettings(ctx context.Context, found model.Archi
 			return before, after, err
 		}
 		im.held, im.heldGen = im.manifest == nil, im.s.podPolicy(im.podID).changes.Load()
+		im.stored = append(im.stored, fmt.Sprintf("approval mode %q", policy.EffectiveMode()))
 	}
 	if im.manifest != nil {
+		var filled []string
 		if err := im.s.fillPodLocked(ctx, im.podID, func(pod *model.Pod) {
 			if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
 				pod.ExtraPackages = clean.extraPackages
+				filled = append(filled, "extra packages")
 			}
-			if pod.EgressPolicy == nil {
+			if pod.EgressPolicy == nil && clean.egress != nil {
 				pod.EgressPolicy = clean.egress
+				filled = append(filled, "firewall")
 			}
 			if len(pod.Env) == 0 && len(im.manifest.Pod.Env) > 0 {
 				pod.Env = im.manifest.Pod.Env
+				filled = append(filled, "environment variables")
 			}
 		}); err != nil {
 			return before, after, err
 		}
+		im.stored = append(im.stored, filled...)
 	}
 	after, err = im.s.deps.Store.GetPod(ctx, im.podID)
 	return before, after, err
