@@ -110,7 +110,7 @@ func runCleanWith(t *testing.T, o cleanRun) (removed, kept []string, out string,
 	if home == "" {
 		home = t.TempDir()
 	}
-	cmd.Env = append([]string{"PATH=" + bin, "STUB_STATE=" + state, "STUB_DATA=" + o.stubData, "HOME=" + home}, o.env...)
+	cmd.Env = append([]string{"PATH=" + bin, "STUB_STATE=" + state, "STUB_DATA=" + o.stubData, "HOME=" + home, "TMPDIR=" + t.TempDir()}, o.env...)
 	if !o.noDataEnv {
 		cmd.Env = append(cmd.Env, "RATCHET_DATA_DIR="+dataDir)
 	}
@@ -324,7 +324,7 @@ func refusesMalformed(t *testing.T, content string) {
 		}
 	}
 	cmd := exec.Command("bash", "clean.sh", "--yes")
-	cmd.Env = []string{"PATH=" + bin, "STUB_STATE=" + t.TempDir(), "RATCHET_DATA_DIR=" + data, "HOME=" + t.TempDir()}
+	cmd.Env = []string{"PATH=" + bin, "STUB_STATE=" + t.TempDir(), "RATCHET_DATA_DIR=" + data, "HOME=" + t.TempDir(), "TMPDIR=" + t.TempDir()}
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "malformed instance id") {
 		t.Fatalf("err %v, out %s", err, out)
