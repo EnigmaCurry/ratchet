@@ -23771,7 +23771,9 @@ function applyPodPreviewCapabilities(src, opts = {}) {
 }
 
 function updateMe(me) {
+  const first = !state.me;
   state.me = me;
+  if (first && me) void restoreWatch.connected();
   // Bots' own avatar shaders run only where the server allows them.
   avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
@@ -25891,8 +25893,11 @@ function clearBotHash() {
 }
 
 async function refreshPods() {
+  const nth = (state.podListsAsked = (state.podListsAsked || 0) + 1);
   try {
     const data = await api("/api/pods");
+    if (nth < state.podListShown) return; // an older list, with Pods that are gone
+    state.podListShown = nth;
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
@@ -40412,6 +40417,7 @@ function handleSSEEvent(data) {
       break;
     case "pod_import":
       restoreWatch.event(ev.payload);
+      if (ev.payload && ev.payload.removed) void refreshPods();
       break;
     case "pods_reordered":
       handlePodsReordered(ev);

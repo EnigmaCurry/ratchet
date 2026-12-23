@@ -132,6 +132,50 @@ test("a restore is followed over a reload of the page, by the same user", async 
   assert.deepEqual(w.saved, []);
 });
 
+test("a restore is not forgotten while the page does not know its user yet", async () => {
+  const w = watched();
+  w.make().begin("a", "p1", "A");
+  w.server.a = { state: "running" };
+  // The event stream can connect, and the Pods be listed, before /api/me answers.
+  w.user = "";
+  let r = w.make();
+  await r.connected();
+  await r.podsListed([]);
+  assert.deepEqual(w.told(), []);
+  assert.equal(w.saved.length, 1);
+  w.user = "u1";
+  await r.connected();
+  assert.deepEqual(w.told(), ["running A"]);
+  // The end can come first too.
+  w.user = "";
+  r = w.make();
+  await r.connected();
+  r.event({ import_id: "a", name: "A", client_left: true });
+  assert.deepEqual(w.told(), ["hide a", "end A"]);
+  // One that this page began needs no user: it is the page's own.
+  w.server.b = { state: "ended", name: "B" };
+  r.begin("b", "p2", "B");
+  r.unanswered("b");
+  await settle();
+  assert.deepEqual(w.told(), ["running B", "hide b", "end B"]);
+});
+
+test("a restore dropped with its user is not one whose end was told", async () => {
+  const w = watched();
+  w.make().begin("a", "p1", "A");
+  w.user = "u2";
+  const r = w.make();
+  await r.connected();
+  assert.deepEqual(w.saved, []);
+  r.event({ import_id: "a", name: "A", client_left: true });
+  assert.deepEqual(w.told(), ["end A"]);
+});
+
+test("app.js looks for restores once the user is known, and lists the Pods when one was removed", () => {
+  assert.match(app, /function updateMe\(me\) \{\n  const first = !state\.me;\n  state\.me = me;\n  if \(first && me\) void restoreWatch\.connected\(\);/);
+  assert.match(app, /case "pod_import":\n      restoreWatch\.event\(ev\.payload\);\n      if \(ev\.payload && ev\.payload\.removed\) void refreshPods\(\);/);
+});
+
 test("an import id is what the server takes, and new each time", () => {
   assert.match(newImportId(), /^[0-9a-f]{32}$/);
   assert.notEqual(newImportId(), newImportId());
@@ -146,6 +190,7 @@ test("the texts name the Pod, the reason and the removal", () => {
     lines: ["no space", "The Pod was removed again."],
   });
   assert.match(restoreEndText({ name: "box", unknown: true }).title, /not known .* Pod box ended/);
+  assert.match(restoreEndText({ name: "box", unknown: true }).lines.join(" "), /may not have reached Ratchet, or Ratchet was restarted.*is empty.*delete it and restore the backup again/);
   assert.deepEqual(restoreEndText({ name: "box", error: "no space" }).lines, ["no space"]);
 });
 

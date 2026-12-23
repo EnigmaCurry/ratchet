@@ -1070,8 +1070,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   Ratchet came (connection lost, or a gateway's `5xx`): it closes, and a box says that
   the restore may still be running, until the end is known. The page keeps the ids of its
   restores (`sessionStorage`), and asks for their state when its event stream
-  connects, after a reload, and when their Pod leaves the list; for an id
-  the server does not know it says that the end is not known. A failure is also in Logs.
+  connects, after a reload (once `/api/me` told who is signed in), and when their Pod
+  leaves the list; for an id the server does not know it says that the end is not
+  known. A failure is also in Logs.
 - **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping

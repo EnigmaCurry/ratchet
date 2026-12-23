@@ -34,19 +34,23 @@ export function readImportAnswer({ sent, status, statusText = "", text = "" }) {
 //   ask(id)      the server's {state, …}, null when it knows no such import; throws
 //                when it cannot be reached
 //   load(), save(runs)                 the tab's storage
-//   user()       who is signed in: a run of another user is dropped
+//   user()       who is signed in, "" while that is not known: a run that another
+//                user began before the reload is dropped
 // A run is {id, podId, name, user, lost}; lost: no answer will come.
 export function createRestoreWatch({ showRunning, hideRunning, showEnd, ask, load, save, user }) {
   const runs = new Map();
   const told = new Set(); // ids of ended imports
   const asking = new Set();
   // What was under way when the page was reloaded has no request any more.
-  for (const r of load() || []) if (r && r.id) runs.set(r.id, { ...r, lost: true });
+  for (const r of load() || []) if (r && r.id) runs.set(r.id, { ...r, lost: true, saved: true });
   const store = () => save([...runs.values()].map(({ id, podId, name, user }) => ({ id, podId, name, user })));
-  const forget = (id) => {
+  const drop = (id) => {
     runs.delete(id);
-    told.add(id);
     store();
+  };
+  const forget = (id) => {
+    told.add(id);
+    drop(id);
   };
   const finish = (run, end) => {
     if (runs.get(run.id) !== run) return;
@@ -56,8 +60,8 @@ export function createRestoreWatch({ showRunning, hideRunning, showEnd, ask, loa
   };
   const check = async (run) => {
     if (asking.has(run.id)) return;
-    if (run.user !== user()) {
-      forget(run.id);
+    if (run.saved && run.user !== user()) {
+      if (user()) drop(run.id); // else asked again when the user is known
       return;
     }
     asking.add(run.id);
@@ -106,7 +110,7 @@ export function createRestoreWatch({ showRunning, hideRunning, showEnd, ask, loa
         showEnd(end, null);
       }
     },
-    // connected: events can have been missed.
+    // connected: events can have been missed. Also for when the user is known.
     connected: () => Promise.all(lost().map(check)),
     // podsListed: a Pod that is gone means that its restore has ended.
     podsListed: (ids) => Promise.all(lost().filter((r) => !ids.includes(r.podId)).map(check)),
@@ -128,7 +132,10 @@ export function restoreEndText({ name, restored, removed, error, warnings, unkno
   if (unknown) {
     return {
       title: `It is not known how the restore into Pod ${name} ended`,
-      lines: ["Ratchet does not remember it: it was probably restarted meanwhile. If the Pod is still there, check that its files and bots are complete."],
+      lines: [
+        "Ratchet does not know of it: the backup may not have reached Ratchet, or Ratchet was restarted meanwhile.",
+        "If the Pod is still there, check its files and bots. If it is empty or something is missing, delete it and restore the backup again into a new Pod.",
+      ],
     };
   }
   if (restored) {
