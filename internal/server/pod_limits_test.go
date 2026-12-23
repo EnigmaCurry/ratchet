@@ -87,11 +87,13 @@ func TestLimitsOutOfRangeAreNotStored(t *testing.T) {
 	// A backup with such limits is restored without them, and says so.
 	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":0,"memory_limit_mb":0}`, http.StatusOK)
 	b.sb.gate = b.srv
-	rec := b.importAs(context.Background(), "", archive(`{"pod":{"cpu_percent":2,"memory_mb":9223372036854775807}}`, map[string]string{"a.txt": "a"}))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "limits of the backup are not valid") {
-		t.Errorf("%d %s", rec.Code, rec.Body)
-	}
-	if pod, err := b.st.GetPod(context.Background(), "p1"); err != nil || pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
-		t.Errorf("stored %v CPUs, %d MiB (%v)", pod.CPULimit, pod.MemoryLimitMB, err)
+	for _, limits := range []string{`"cpu_percent":2,"memory_mb":9223372036854775807`, `"cpu_percent":1e300,"memory_mb":512`, `"cpu_percent":-1,"memory_mb":512`} {
+		rec := b.importAs(context.Background(), "", archive(`{"pod":{`+limits+`}}`, map[string]string{"a.txt": "a"}))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "limits of the backup are not valid") {
+			t.Errorf("%s: %d %s", limits, rec.Code, rec.Body)
+		}
+		if pod, err := b.st.GetPod(context.Background(), "p1"); err != nil || pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
+			t.Errorf("%s: stored %v CPUs, %d MiB (%v)", limits, pod.CPULimit, pod.MemoryLimitMB, err)
+		}
 	}
 }
