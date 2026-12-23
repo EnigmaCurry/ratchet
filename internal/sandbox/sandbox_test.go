@@ -791,6 +791,19 @@ func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, se
 		f.handleContainerCreate(w, r)
 		return
 	}
+	if len(segs) == 2 && segs[1] == "json" && r.Method == http.MethodGet {
+		all := r.URL.Query().Get("filters") != `{"status":["running"]}`
+		list := []map[string]any{}
+		f.mu.Lock()
+		for _, c := range f.containers {
+			if all || c.running {
+				list = append(list, map[string]any{"Id": c.id, "Names": []string{"/" + c.name}, "Labels": c.labels})
+			}
+		}
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(list)
+		return
+	}
 	if len(segs) == 2 && r.Method == http.MethodDelete {
 		name := segs[1]
 		f.runNameHook(name, func() func(string) { return f.removeHook })

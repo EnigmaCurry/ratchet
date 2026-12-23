@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -223,6 +224,9 @@ type DockerClient struct {
 	// this client creates (ratchet.instance=<id>), so each create path
 	// carries the instance label without having to remember it.
 	instanceLabels map[string]string
+
+	lateMu sync.Mutex
+	late   map[chan struct{}]string // creates given up and not answered yet: resource name
 }
 
 // withInstanceLabels returns labels plus the client's instance labels (which
@@ -402,6 +406,74 @@ func (c *DockerClient) doJSON(ctx context.Context, method, path string, query ur
 	return resp.StatusCode, nil
 }
 
+// createGrace is how long the caller of a create or start is made to wait for it once
+// it gave it up; lateCreateLimit is how long the request then goes on without it.
+// Variables for tests.
+var (
+	createGrace     = 30 * time.Second
+	lateCreateLimit = time.Hour
+)
+
+// finishRequest sends the request of a create, or of a container's start, with do.
+// Cancelling ctx does not cut it off: the engine would finish it unseen, after the
+// removal that the cancel made way for, and leave what it created behind. So the
+// caller goes on holding its lock until the engine has answered. A create that succeeds
+// after the cancel is a success; the caller's next request fails.
+//
+// An engine that hangs keeps the caller only for createGrace. The request then goes on
+// alone, and lateCreates tells who removes the resource name that it is still to come.
+// do must not touch what its caller reads after an error.
+func (c *DockerClient) finishRequest(ctx context.Context, name string, do func(ctx context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer cancel()
+		err = do(cctx)
+		c.lateMu.Lock()
+		defer c.lateMu.Unlock()
+		close(done)
+		delete(c.late, done)
+	}()
+	grace, gaveUp := createGrace, make(chan struct{})
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(grace, func() { close(gaveUp) }) })()
+	select {
+	case <-done:
+		return err
+	case <-gaveUp:
+	}
+	c.lateMu.Lock()
+	defer c.lateMu.Unlock()
+	select {
+	case <-done: // just now
+		return err
+	default:
+	}
+	if c.late == nil {
+		c.late = map[chan struct{}]string{}
+	}
+	c.late[done] = name
+	time.AfterFunc(lateCreateLimit, cancel)
+	return ctx.Err()
+}
+
+// lateCreates returns, for the resources with these names, the creates that their
+// callers gave up and the engine has not answered yet: each channel is closed when it
+// has.
+func (c *DockerClient) lateCreates(names ...string) (late []<-chan struct{}) {
+	c.lateMu.Lock()
+	defer c.lateMu.Unlock()
+	for done, name := range c.late {
+		if slices.Contains(names, name) {
+			late = append(late, done)
+		}
+	}
+	return late
+}
+
 // CreateVolume ensures a named volume exists (idempotent on 409 Conflict),
 // creating it with labels plus the instance labels. An existing volume keeps
 // the labels it was created with (engines cannot relabel a volume).
@@ -410,15 +482,14 @@ func (c *DockerClient) CreateVolume(ctx context.Context, name string, labels map
 	if l := c.withInstanceLabels(labels); len(l) > 0 {
 		body["Labels"] = l
 	}
-	status, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, body, nil)
-	if err != nil {
-		if errors.Is(err, ErrConflict) {
-			return nil
-		}
+	err := c.finishRequest(ctx, name, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, body, nil)
 		return err
+	})
+	if errors.Is(err, ErrConflict) {
+		return nil
 	}
-	_ = status
-	return nil
+	return err
 }
 
 // VolumeInspect mirrors the subset of Docker's volume inspect payload we use.
@@ -487,8 +558,10 @@ func (c *DockerClient) CreateNetworkWithOptions(ctx context.Context, name, drive
 	if internal {
 		body["Internal"] = true
 	}
-	_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, body, nil)
-	return err
+	return c.finishRequest(ctx, name, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, body, nil)
+		return err
+	})
 }
 
 // PullImage pulls an image, discarding the JSON progress stream.
@@ -613,6 +686,23 @@ type ImageInspect struct {
 type ImageSummary struct {
 	ID       string   `json:"Id"`
 	RepoTags []string `json:"RepoTags"`
+}
+
+// ContainerSummary is the subset of a container list entry we use.
+type ContainerSummary struct {
+	Names  []string          `json:"Names"` // each with a leading slash
+	Labels map[string]string `json:"Labels"`
+}
+
+// ListRunningContainers lists the engine's running containers, whoever made them.
+func (c *DockerClient) ListRunningContainers(ctx context.Context) ([]ContainerSummary, error) {
+	q := url.Values{}
+	q.Set("filters", `{"status":["running"]}`)
+	var out []ContainerSummary
+	if _, err := c.doJSON(ctx, http.MethodGet, "/containers/json", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListImages lists the engine's images (`GET /images/json`).
@@ -776,7 +866,10 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	}
 	q := url.Values{}
 	q.Set("name", name)
-	_, err := c.doJSON(ctx, http.MethodPost, "/containers/create", q, body, &out)
+	err := c.finishRequest(ctx, name, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/containers/create", q, body, &out)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", ErrNotFound
@@ -791,8 +884,10 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 
 // StartContainer starts a container by id or name.
 func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
-	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
-	return err
+	return c.finishRequest(ctx, id, func(ctx context.Context) error {
+		_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
+		return err
+	})
 }
 
 // UpdateContainerResources updates CPU/memory cgroup limits on an existing container.

@@ -103,7 +103,7 @@ func (s *Server) handleStopPodTerminal(w http.ResponseWriter, r *http.Request) {
 	killed, err := tm.StopPodTerminal(ctx, pod)
 	cancel()
 	if err != nil {
-		writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
+		writeError(w, conflictStatus(err, http.StatusInternalServerError), err.Error())
 		return
 	}
 	s.publishPodVMStatus(r.Context(), pod)

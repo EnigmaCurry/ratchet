@@ -1,0 +1,263 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// slowEngine is f behind an engine that takes its time over the first create
+// whose URL contains what, and finishes it even if the client is gone by then.
+func slowEngine(t *testing.T, m *SandboxManager, f *fakeDocker, what string, slow func(ctx context.Context)) (finished <-chan struct{}) {
+	t.Helper()
+	done := make(chan struct{})
+	var first atomic.Bool
+	first.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.String(), what) && first.CompareAndSwap(true, false) {
+			defer close(done)
+			body, _ := io.ReadAll(r.Body) // to its end, or a lost client goes unnoticed
+			slow(r.Context())
+			r = r.WithContext(context.WithoutCancel(r.Context()))
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	dc, err := NewDockerClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.docker = dc
+	return done
+}
+
+// TestPodDeleteLeavesNoAbandonedCreate deletes a Pod while the engine is at a
+// create for it. An engine finishes a create that its client gave up, so the
+// delete has to come after it.
+func TestPodDeleteLeavesNoAbandonedCreate(t *testing.T) {
+	boot := func(ctx context.Context, m *SandboxManager, pod model.Pod) error {
+		return m.EnsurePodResources(ctx, pod)
+	}
+	reset := func(ctx context.Context, m *SandboxManager, pod model.Pod) error {
+		return m.RecreatePodWorkspace(ctx, pod)
+	}
+	for _, tc := range []struct {
+		name, what string
+		call       func(context.Context, *SandboxManager, model.Pod) error
+	}{
+		{"volume", "/volumes/create", boot},
+		{"network", "/networks/create", boot},
+		{"firewall", "/containers/create?name=ratchet-fw-", boot},
+		{"container", "/containers/create?name=ratchet-pod-", boot},
+		{"volume of a reset whose client is gone", "/volumes/create", reset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := newTestManager(t, "", nil)
+			pod := testPod("late")
+			ps := m.getPodState(podKey(pod))
+			arrived, deleted := make(chan struct{}), make(chan struct{})
+			finished := slowEngine(t, m, f, tc.what, func(client context.Context) {
+				close(arrived)
+				select {
+				case <-client.Done(): // given up: the engine is done after the delete
+					<-deleted
+				case <-time.After(300 * time.Millisecond):
+				}
+			})
+			ctx, gone := context.WithCancel(context.Background())
+			defer gone()
+			called := make(chan error, 1)
+			go func() { called <- tc.call(ctx, m, pod) }()
+			<-arrived
+			gone()
+			err := m.RemovePodResources(context.Background(), pod, true)
+			close(deleted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-called
+			<-finished
+			if ps.checkNotDeleted() == nil {
+				t.Error("the Pod is not marked as deleted")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.containers)+len(f.volumes)+len(f.networks) != 0 {
+				t.Errorf("left: containers %v, volumes %v, networks %v", f.containers, f.volumes, f.networks)
+			}
+		})
+	}
+}
+
+// TestAbandonedStartIsCounted: the client of a first command goes away while the
+// engine starts the container. It runs, so it counts against the owner's quota.
+func TestAbandonedStartIsCounted(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods = 1 })
+	a, b := testPod("a"), testPod("b")
+	a.OwnerUserID, b.OwnerUserID = "u", "u"
+	a.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline} // no firewall container starts first
+	ctx, gone := context.WithCancel(context.Background())
+	finished := slowEngine(t, m, f, "/start", func(client context.Context) {
+		gone()
+		select {
+		case <-client.Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+	})
+	if err := m.EnsurePodResources(ctx, a); err == nil {
+		t.Fatal("the start of a client that is gone went on to its end")
+	}
+	<-finished
+	running := func() (n int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, p := range []model.Pod{a, b} {
+			if c := f.containers[PodContainerName(p)]; c != nil && c.running {
+				n++
+			}
+		}
+		return n
+	}
+	err := m.EnsurePodResources(context.Background(), b)
+	if n := running(); n != 1 {
+		t.Fatalf("%d Pods run with a limit of 1 (second start: %v)", n, err)
+	}
+	if err := m.EnsurePodResources(context.Background(), a); err != nil {
+		t.Fatalf("the first Pod's next use: %v", err)
+	}
+}
+
+// TestAbandonedCreateHasABound: a create that the engine never finishes does not
+// hold its Pod for ever once it is given up, and one that is given up before it
+// began is not sent.
+func TestAbandonedCreateHasABound(t *testing.T) {
+	defer func(d time.Duration) { createGrace = d }(createGrace)
+	createGrace = 50 * time.Millisecond
+	m, f := newTestManager(t, "", nil)
+	arrived, end := make(chan struct{}), make(chan struct{})
+	slowEngine(t, m, f, "/volumes/create", func(context.Context) { close(arrived); <-end })
+	defer close(end)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- m.docker.CreateVolume(ctx, "v", nil) }()
+	<-arrived
+	select {
+	case err := <-done:
+		t.Fatalf("ended before it was given up: %v", err)
+	case <-time.After(4 * createGrace):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("error %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a create that hangs is waited for without a bound")
+	}
+	if err := m.docker.CreateVolume(ctx, "w", nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("a create after the cancel: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.volumes) != 0 {
+		t.Errorf("volumes %v", f.volumes)
+	}
+}
+
+// TestLateCreateOfADeletedPodIsSwept: the engine takes longer than the delete waits.
+// What it makes after that goes once it has answered, but not if the Pod stays, nor
+// if its names can be those of another Pod by then.
+func TestLateCreateOfADeletedPodIsSwept(t *testing.T) {
+	defer func(d time.Duration) { createGrace = d }(createGrace)
+	createGrace = 20 * time.Millisecond
+	for _, tc := range []struct {
+		name, what string
+		undo, slug bool
+		left       int
+	}{
+		{"volume", "/volumes/create", false, false, 0},
+		{"network", "/networks/create", false, false, 0},
+		{"firewall", "/containers/create?name=ratchet-fw-", false, false, 0},
+		{"container", "/containers/create?name=ratchet-pod-", false, false, 0},
+		{"the Pod stays", "/volumes/create", true, false, 1},
+		{"named by its slug alone", "/volumes/create", false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := newTestManager(t, "", nil)
+			pod := testPod("late")
+			if !tc.slug {
+				pod.OwnerUserID = "u"
+			}
+			arrived, answer := make(chan struct{}), make(chan struct{})
+			finished := slowEngine(t, m, f, tc.what, func(context.Context) { close(arrived); <-answer })
+			release := sync.OnceFunc(func() { close(answer) })
+			defer release()
+			called := make(chan error, 1)
+			go func() { called <- m.EnsurePodResources(context.Background(), pod) }()
+			<-arrived
+			if err := m.RemovePodResources(context.Background(), pod, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-called; !errors.Is(err, context.Canceled) {
+				t.Errorf("start: %v", err)
+			}
+			if tc.undo {
+				m.UndoPodRemoval(pod)
+			}
+			late := m.docker.lateCreates(PodContainerName(pod), PodFirewallContainerName(pod), PodNetworkName(pod), PodVolumeName(pod))
+			if len(late) != 1 {
+				t.Fatalf("%d creates unanswered, want 1", len(late))
+			}
+			left := func() int {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return len(f.containers) + len(f.volumes) + len(f.networks)
+			}
+			if n := left(); n != 0 {
+				t.Fatalf("%d resources before the engine answered", n)
+			}
+			swept := make(chan struct{})
+			f.mu.Lock()
+			f.requestHook = func(method, path string) int {
+				if method == http.MethodDelete && strings.HasPrefix(path, "/volumes/") {
+					close(swept) // the last step of a sweep
+				}
+				return 0
+			}
+			f.mu.Unlock()
+			release()
+			<-finished
+			<-late[0]
+			if tc.left == 0 {
+				select {
+				case <-swept:
+				case <-time.After(10 * time.Second):
+					t.Fatal("no sweep")
+				}
+				waitFor(t, 5*time.Second, "the sweep to end", func() bool { return left() == 0 })
+				return
+			}
+			select {
+			case <-swept:
+				t.Error("swept")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if n := left(); n != tc.left {
+				t.Errorf("%d resources left, want %d", n, tc.left)
+			}
+		})
+	}
+}

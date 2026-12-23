@@ -34,6 +34,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
@@ -1767,7 +1768,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		} else if egressPolicyProvided {
 			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
 				s.restorePodEgressPolicy(r.Context(), existing.ID, existing.EgressPolicy)
-				writeError(w, foreignStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
+				writeError(w, conflictStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
 		}
@@ -1944,7 +1945,7 @@ func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request)
 	// Recreate the volume FIRST: if it fails (e.g. 409 ErrForeignInstance) the
 	// chat history and child tasks are left untouched.
 	if err := resetter.RecreatePodWorkspace(r.Context(), pod); err != nil {
-		writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
+		writeError(w, conflictStatus(err, http.StatusInternalServerError), err.Error())
 		return
 	}
 
@@ -2095,22 +2096,27 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	s.ClosePodPreviewTunnels(pod.ID)
 	s.ClosePodCDPSessions(pod.ID)
 	s.closePodSpeech(pod.ID)
+	gone := false
 	if s.deps.Sandbox != nil {
+		// This makes the sandbox refuse the Pod. Unless the Pod is known to be
+		// gone in the end (also after a panic), that is undone: one still there
+		// would be refused until the next restart.
+		defer func() {
+			if undoer, ok := s.deps.Sandbox.(podRemovalUndoer); ok && !gone {
+				undoer.UndoPodRemoval(pod)
+			}
+		}()
 		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
 	}
 	s.purgePodTTSSummaries(ctx, pod.ID)
 	s.endPodBots(ctx, pod.ID, held) // one created meanwhile
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
+	gone = err == nil || s.podGone(pod.ID)
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
 	s.closePodSpeech(pod.ID)
 	if err != nil {
-		if undoer, ok := s.deps.Sandbox.(podRemovalUndoer); ok {
-			if _, gerr := s.deps.Store.GetPod(context.WithoutCancel(ctx), pod.ID); gerr == nil {
-				undoer.UndoPodRemoval(pod)
-			}
-		}
 		return err
 	}
 	if s.deps.Matrix != nil {
@@ -2183,7 +2189,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
-			writeError(w, foreignStatus(err, http.StatusInternalServerError), err.Error())
+			writeError(w, conflictStatus(err, http.StatusInternalServerError), err.Error())
 			return
 		}
 	}
@@ -2330,12 +2336,12 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Sandbox.KillPodPID(r.Context(), pod, pid, req.Signal); err != nil {
-		writeError(w, foreignStatus(err, http.StatusBadRequest), err.Error())
+		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
 	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
 	if err != nil {
-		writeError(w, foreignStatus(err, http.StatusBadRequest), err.Error())
+		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
 	if s.deps.Hub != nil {
@@ -3792,6 +3798,8 @@ func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		case errors.Is(err, model.ErrBotArchived):
 			writeError(w, http.StatusConflict, msgBotArchived)
+		case store.IsForeignKeyViolation(err):
+			writeGoneMeanwhile(w, err)
 		case isNotFoundError(err):
 			writeError(w, http.StatusNotFound, err.Error())
 		case strings.Contains(low, "already been completed"):
@@ -4429,6 +4437,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusConflict
 	case errors.Is(err, model.ErrPodLocked):
 		status, msg = http.StatusLocked, "The Pod was locked while the backup was being restored."+kept
+	case errors.Is(err, model.ErrUserQuotaExceeded):
+		status, msg = http.StatusTooManyRequests, "The quota of the Pod's owner does not let this Pod run now, so the backup was not restored: "+msg
 	case errors.As(err, &mbe):
 		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"
 	case !up.complete() && r.Context().Err() != nil:
@@ -4437,7 +4447,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadRequest
 	}
 	switch {
-	case status != http.StatusConflict && status != http.StatusLocked && archive.deadline.IsZero() && errors.Is(context.Cause(up.ctx), errImportStage):
+	case status != http.StatusConflict && status != http.StatusLocked && status != http.StatusTooManyRequests && archive.deadline.IsZero() && errors.Is(context.Cause(up.ctx), errImportStage):
 		status, msg = http.StatusInternalServerError, "The restore took too long and was stopped: "+errImportStage.Error()+"."+kept
 	case status != http.StatusInternalServerError && archive.invalid == nil, !up.complete():
 	case errors.Is(err, context.Canceled): // not the client
@@ -5467,15 +5477,22 @@ func isNotFoundError(err error) bool {
 	return errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrNotFound)
 }
 
-// foreignStatus is http.StatusConflict for an error that refuses a Pod
+// conflictStatus is http.StatusConflict for an error that refuses a Pod
 // resource labelled for another Ratchet instance (sandbox.ErrForeignInstance,
-// backlog #139), else def: the user is told what is in the way, and it is
-// not logged as a server fault.
-func foreignStatus(err error, def int) int {
-	if errors.Is(err, sandbox.ErrForeignInstance) {
+// backlog #139) or a Pod that is being deleted, else def: the user is told what
+// is in the way, and it is not logged as a server fault.
+func conflictStatus(err error, def int) int {
+	if errors.Is(err, sandbox.ErrForeignInstance) || errors.Is(err, model.ErrPodDeleted) {
 		return http.StatusConflict
 	}
 	return def
+}
+
+// writeGoneMeanwhile answers a write that lost the race against a delete or a Pod
+// reset (store.IsForeignKeyViolation).
+func writeGoneMeanwhile(w http.ResponseWriter, err error) {
+	log.Printf("ratchet [WARN] store: a write refers to something that is gone: %v", err)
+	writeError(w, http.StatusConflict, "what this belongs to was deleted, or its Pod was reset, in the meantime")
 }
 
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
@@ -5505,6 +5522,10 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, model.ErrPodImageNotApproved) {
 		writeError(w, http.StatusConflict, msgSandboxImageAwaiting)
+		return
+	}
+	if store.IsForeignKeyViolation(err) {
+		writeGoneMeanwhile(w, err)
 		return
 	}
 	msg := err.Error()

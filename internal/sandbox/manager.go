@@ -148,6 +148,10 @@ type SandboxManager struct {
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
 	runningMu       sync.Mutex
 	runningPods     map[string]runningPodUsage
+	runningSeq      uint64
+	podLister       func(ctx context.Context) ([]model.Pod, error)
+	counting        chan struct{} // held by the one call that counts (countRunningPods)
+	counted         atomic.Bool
 
 	// Volume usage measurement state (volume_usage.go), guarded by volUsageMu.
 	volUsageMu       sync.Mutex
@@ -262,10 +266,8 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 // refusal in its VM status. Caller must hold ps.mu.
 func (m *SandboxManager) refuseEncryptedBootLocked(ctx context.Context, ps *podState, pod model.Pod, uerr error) {
 	m.stopCryptHelperLocked(ctx, pod)
-	m.removePodContainersLocked(ctx, ps, pod)
-	ps.containerID = ""
+	_ = m.dropContainerLocked(ctx, ps, pod)
 	m.removePodFirewallLocked(ctx, ps, pod)
-	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
 	m.fireBootErrorLocked(pod, uerr)
@@ -585,10 +587,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// or run, whatever the API allowed or the database says. A container
 	// already running from it (started before the rule) is torn down.
 	if m.podImageQuarantined(pod) {
-		m.removePodContainersLocked(ctx, ps, pod)
-		ps.containerID = ""
+		_ = m.dropContainerLocked(ctx, ps, pod)
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		m.fireVMStatus(m.reapedStatus(pod))
@@ -612,10 +612,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		dek, err = m.getPodDEK(pod)
 		if err != nil {
 			m.stopCryptHelperLocked(ctx, pod)
-			m.removePodContainersLocked(ctx, ps, pod)
-			ps.containerID = ""
+			_ = m.dropContainerLocked(ctx, ps, pod)
 			m.removePodFirewallLocked(ctx, ps, pod)
-			m.clearRunningPod(pod)
 			ps.idleSince = nil
 			resetStatsLocked(ps)
 			m.fireVMStatus(m.reapedStatus(pod))
@@ -649,10 +647,10 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	} else if err := m.foreignResource(kindPodNetwork, netName, netInsp.Labels); err != nil {
 		return "", err
 	} else if netInsp.Internal != wantInternal {
-		m.removePodContainersLocked(ctx, ps, pod)
-		ps.containerID = ""
+		if err := m.dropContainerLocked(ctx, ps, pod); err != nil {
+			return "", err
+		}
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		if err := m.docker.RemoveNetwork(ctx, netName); err != nil && !errors.Is(err, ErrNotFound) {
 			return "", fmt.Errorf("remove network for firewall mode switch: %w", err)
 		}
@@ -702,9 +700,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				m.settleAfterFailedBuildLocked(ctx, ps, pod)
 				return "", podImageBuildError(image, berr)
 			}
-			m.removePodContainersLocked(ctx, ps, pod)
-			ps.containerID = ""
-			m.clearRunningPod(pod)
+			if err := m.dropContainerLocked(ctx, ps, pod); err != nil {
+				return "", err
+			}
 			m.removeReplacedImage(ctx, oldID)
 			id, current, derr = m.derivedImageCurrent(ctx, pod, baseImage)
 			if derr != nil {
@@ -745,33 +743,40 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// and expected NetworkMode, and is FUSE-mounted when encrypted.
 	if isOffline {
 		m.removePodFirewallLocked(ctx, ps, pod)
-		if ps.containerID != "" {
-			if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-				if ferr := m.foreignResource(kindPodContainer, cname, insp.Config.Labels); ferr != nil {
-					return "", ferr
-				}
-				if insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
-					m.recordRunningPod(pod)
-					return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
-				}
-				m.removePodContainersLocked(ctx, ps, pod, insp.ID)
+		for _, target := range []string{ps.containerID, cname} {
+			if target == "" {
+				continue
 			}
-			ps.containerID = ""
-			m.clearRunningPod(pod)
-		}
-		if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
+			insp, err := m.docker.InspectContainer(ctx, target)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return "", fmt.Errorf("inspect container: %w", err)
+			}
 			if ferr := m.foreignResource(kindPodContainer, cname, insp.Config.Labels); ferr != nil {
 				return "", ferr
+			}
+			if !insp.State.Running && target != cname {
+				continue // a stopped id says nothing of the container of the Pod's name
 			}
 			if insp.State.Running && insp.Config.User == sandboxUserSpec && imageMatches(insp) && hasPodHardening(insp, hardening) && onNetwork(insp, netName) && (!pod.Encrypted || m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 				ps.containerID = insp.ID
 				m.recordRunningPod(pod)
 				return insp.ID, m.resumePendingBootLocked(ctx, ps, pod, insp.ID)
 			}
-			m.removePodContainersLocked(ctx, ps, pod, insp.ID)
+			if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
+				return "", err
+			}
 		}
+		// The engine knows neither the id nor the name.
+		ps.containerID = ""
+		m.clearRunningPod(pod)
 	} else {
 		fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
+		if fwErr != nil && !errors.Is(fwErr, ErrNotFound) {
+			return "", fmt.Errorf("inspect firewall container: %w", fwErr)
+		}
 		if fwErr == nil {
 			if ferr := m.foreignResource(kindFirewall, fwName, fwInsp.Config.Labels); ferr != nil {
 				return "", ferr
@@ -782,8 +787,11 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			wantNetMode := "container:" + fwInsp.ID
 			tryReuse := func(target string) (string, bool, error) {
 				insp, ierr := m.docker.InspectContainer(ctx, target)
-				if ierr != nil {
+				if errors.Is(ierr, ErrNotFound) {
 					return "", false, nil
+				}
+				if ierr != nil {
+					return "", false, fmt.Errorf("inspect container: %w", ierr)
 				}
 				if ferr := m.foreignResource(kindPodContainer, cname, insp.Config.Labels); ferr != nil {
 					return "", false, ferr
@@ -796,10 +804,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
 					if lerr := m.loadPodFirewallRules(ctx, fwInsp.ID, policy); lerr != nil {
-						m.removePodContainersLocked(ctx, ps, pod, insp.ID)
-						ps.containerID = ""
+						_ = m.dropContainerLocked(ctx, ps, pod, insp.ID)
 						m.removePodFirewallLocked(ctx, ps, pod)
-						m.clearRunningPod(pod)
 						return "", false, lerr
 					}
 					ps.fwContainerID = fwInsp.ID
@@ -817,9 +823,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if ok {
 					return cid, nil
 				}
-				m.removePodContainersLocked(ctx, ps, pod)
-				ps.containerID = ""
-				m.clearRunningPod(pod)
+				if err := m.dropContainerLocked(ctx, ps, pod); err != nil {
+					return "", err
+				}
 			}
 			cid, ok, rerr := tryReuse(cname)
 			if rerr != nil {
@@ -829,10 +835,10 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				return cid, nil
 			}
 		}
-		m.removePodContainersLocked(ctx, ps, pod)
-		ps.containerID = ""
+		if err := m.dropContainerLocked(ctx, ps, pod); err != nil {
+			return "", err
+		}
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 	}
 
 	// No new encrypted Pod container on an SELinux host, or on one that
@@ -847,10 +853,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas
-	// before creating any new containers.
-	if err := m.checkUserQuotaForBoot(ctx, pod); err != nil {
+	// before creating any new containers. From here on this start holds its place.
+	releaseQuota, err := m.reservePodQuota(ctx, pod)
+	if err != nil {
 		return "", err
 	}
+	defer releaseQuota()
 
 	// 4. Create (building custom Pod image or pulling base image on 404) and
 	// start a fresh container (plus ratchet-fw sidecar in standard/strict).
@@ -939,7 +947,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		return "", fmt.Errorf("create container: %w", err)
 	}
 	if err := m.docker.StartContainer(ctx, cid); err != nil {
-		m.removePodContainersLocked(ctx, ps, pod, cid)
+		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
+			// It can run all the same, so it is tracked and counted.
+			ps.containerID = cid
+			m.recordRunningPod(pod)
+			return "", fmt.Errorf("start container: %w", err)
+		}
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("start container: %w", err)
 	}
@@ -951,10 +964,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// workspace (the 256-bit DEK goes over its exec's stdin).
 	if pod.Encrypted {
 		if err := m.startCryptHelperLocked(ctx, rt, pod, cid, dek); err != nil {
-			m.removePodContainersLocked(ctx, ps, pod, cid)
-			ps.containerID = ""
+			_ = m.dropContainerLocked(ctx, ps, pod, cid)
 			m.removePodFirewallLocked(ctx, ps, pod)
-			m.clearRunningPod(pod)
 			m.fireBootErrorLocked(pod, err)
 			return "", err
 		}
@@ -962,10 +973,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		// it: its unmount may have come before the mount, so undo it here.
 		if ps.detachGen.Load() != detachGen {
 			m.stopCryptHelperLocked(ctx, pod)
-			m.removePodContainersLocked(ctx, ps, pod, cid)
-			ps.containerID = ""
+			_ = m.dropContainerLocked(ctx, ps, pod, cid)
 			m.removePodFirewallLocked(ctx, ps, pod)
-			m.clearRunningPod(pod)
 			ps.idleSince = nil
 			resetStatsLocked(ps)
 			m.fireVMStatus(m.reapedStatus(pod))
@@ -2960,10 +2969,8 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		if ps.containerID != containerID {
 			return
 		}
-		m.removePodContainersLocked(cctx, ps, pod, containerID)
-		ps.containerID = ""
+		_ = m.dropContainerLocked(cctx, ps, pod, containerID)
 		m.removePodFirewallLocked(cctx, ps, pod)
-		m.clearRunningPod(pod)
 		m.fireVMStatus(m.reapedStatus(pod))
 	}()
 
@@ -3508,10 +3515,8 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 		if err == nil && insp != nil {
 			stale = insp.ID
 		}
-		m.removePodContainersLocked(ctx, ps, pod, stale)
-		ps.containerID = ""
+		_ = m.dropContainerLocked(ctx, ps, pod, stale)
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		m.fireVMStatus(m.reapedStatus(pod))
@@ -4549,9 +4554,7 @@ func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *p
 		log.Printf("ratchet [WARN] Pod %q: inspect container after a failed image build: %v", podKey(pod), err)
 		return
 	}
-	m.removePodContainersLocked(sctx, ps, pod)
-	ps.containerID = ""
-	m.clearRunningPod(pod)
+	_ = m.dropContainerLocked(sctx, ps, pod)
 	m.removePodFirewallLocked(sctx, ps, pod)
 }
 
@@ -4904,10 +4907,8 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 		if err == nil && insp != nil {
 			stale = insp.ID
 		}
-		m.removePodContainersLocked(ctx, ps, pod, stale)
-		ps.containerID = ""
+		_ = m.dropContainerLocked(ctx, ps, pod, stale)
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		m.fireVMStatus(m.reapedStatus(pod))
@@ -4940,10 +4941,10 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	// the container is idle, reap it now so the next boot starts uncapped.
 	clearedCap := (wantMem == 0 && curMem > 0) || (wantNano == 0 && curNano > 0)
 	if clearedCap && idle {
-		m.removePodContainersLocked(ctx, ps, pod, insp.ID)
-		ps.containerID = ""
+		if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
+			return err
+		}
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		m.fireVMStatus(m.reapedStatus(pod))
@@ -4966,10 +4967,10 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	if upd.Memory > 0 || upd.NanoCPUs > 0 || upd.CPUPeriod > 0 || upd.CPUQuota > 0 {
 		if uerr := m.docker.UpdateContainerResources(ctx, insp.ID, upd); uerr != nil {
 			if idle {
-				m.removePodContainersLocked(ctx, ps, pod, insp.ID)
-				ps.containerID = ""
+				if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
+					return err
+				}
 				m.removePodFirewallLocked(ctx, ps, pod)
-				m.clearRunningPod(pod)
 				ps.idleSince = nil
 				resetStatsLocked(ps)
 				m.fireVMStatus(m.reapedStatus(pod))
@@ -5076,37 +5077,74 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	// Resources labelled for another instance are left, with a warning
-	// (backlog #135); the rest is removed.
-	skipped := func(err error) {
-		if errors.Is(err, ErrForeignInstance) {
-			log.Printf("ratchet [WARN] removing Pod %q: left in place: %v", podKey(pod), err)
-		}
-	}
-	skipped(m.removePodContainersLocked(ctx, ps, pod))
-	skipped(m.removePodFirewallLocked(ctx, ps, pod))
-	skipped(m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
+	m.removeResourcesLocked(ctx, ps, pod, removeVolume)
 	if removeVolume {
-		// Exclude volume-usage measurements (cancelling one in flight) so a
-		// helper's bind cannot re-create the volume after it is removed.
-		release := m.lockVolumeUsageForRemoval(ctx, pod)
-		skipped(m.removeOwnedVolume(ctx, PodVolumeName(pod)))
-		release()
+		m.sweepLateCreatesLocked(ps, pod)
 	}
 	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu
 	// lock order) so a concurrent build cannot finish after RemoveImage and
 	// leave an orphaned derived image tag.
 	ps.buildMu.Lock()
-	skipped(m.removeOwnedImage(ctx, PodCustomImageName(pod)))
+	warnForeignLeft(pod, m.removeOwnedImage(ctx, PodCustomImageName(pod)))
 	ps.buildMu.Unlock()
-	ps.containerID = ""
 	ps.cdpPort = 0
-	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}
 	resetStatsLocked(ps)
 	m.services().forget(pod)
 	return nil
+}
+
+// warnForeignLeft logs an err that says that a resource is another instance's.
+func warnForeignLeft(pod model.Pod, err error) {
+	if errors.Is(err, ErrForeignInstance) {
+		log.Printf("ratchet [WARN] removing Pod %q: left in place: %v", podKey(pod), err)
+	}
+}
+
+// removeResourcesLocked removes pod's containers, network and, if asked, volume.
+// Resources labelled for another instance are left, with a warning (backlog #135);
+// the rest is removed. Caller must hold ps.mu.
+func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) {
+	warnForeignLeft(pod, m.dropContainerLocked(ctx, ps, pod))
+	warnForeignLeft(pod, m.removePodFirewallLocked(ctx, ps, pod))
+	warnForeignLeft(pod, m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
+	if removeVolume {
+		// Exclude volume-usage measurements (cancelling one in flight) so a
+		// helper's bind cannot re-create the volume after it is removed.
+		release := m.lockVolumeUsageForRemoval(ctx, pod)
+		warnForeignLeft(pod, m.removeOwnedVolume(ctx, PodVolumeName(pod)))
+		release()
+	}
+}
+
+// sweepLateCreatesLocked is for a Pod whose resources a delete just removed: if the
+// engine still has creates for it to answer (lateCreates), what they made is removed
+// once it has, unless the delete was undone. Caller must hold ps.mu.
+func (m *SandboxManager) sweepLateCreatesLocked(ps *podState, pod model.Pod) {
+	late := m.docker.lateCreates(PodContainerName(pod), PodFirewallContainerName(pod), PodCryptHelperName(pod),
+		PodVolumeUsageHelperName(pod), PodNetworkName(pod), PodVolumeName(pod))
+	if len(late) == 0 {
+		return
+	}
+	if podResourceKey(pod) == strings.TrimSpace(pod.Slug) {
+		// By then these can be the resources of a new Pod with the same slug.
+		log.Printf("ratchet [WARN] removing Pod %q: the engine has not answered a create for it; what it still makes is left", podKey(pod))
+		return
+	}
+	go func() {
+		for _, answered := range late {
+			<-answered
+		}
+		ps.mu.Lock()
+		defer ps.mu.Unlock()
+		if ps.checkNotDeleted() == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), reapRemoveTimeout)
+		defer cancel()
+		m.removeResourcesLocked(ctx, ps, pod, true)
+	}()
 }
 
 // UndoPodRemoval lets pod be booted again after RemovePodResources: the Pod
@@ -5888,10 +5926,11 @@ func (m *SandboxManager) monitorPod(ctx context.Context, ps *podState) {
 	hcancel()
 	if helperDead {
 		log.Printf("ratchet [WARN] Pod %q: its encrypted workspace's helper stopped; removing the Pod container (it restarts on next use)", pod.Slug)
-		m.removePodContainersLocked(ctx, ps, pod, cid)
-		ps.containerID = ""
+		if err := m.dropContainerLocked(ctx, ps, pod, cid); err != nil {
+			unlock()
+			return // the next pass tries again
+		}
 		m.removePodFirewallLocked(ctx, ps, pod)
-		m.clearRunningPod(pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		markJobsKilledLocked(ps)
@@ -6009,10 +6048,10 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 			}
 		}
 		if dead {
-			m.removePodContainersLocked(rctx, ps, ps.pod, cid)
-			ps.containerID = ""
+			if m.dropContainerLocked(rctx, ps, ps.pod, cid) != nil {
+				return // the next pass tries again
+			}
 			m.removePodFirewallLocked(rctx, ps, ps.pod)
-			m.clearRunningPod(ps.pod)
 			ps.idleSince = nil
 			resetStatsLocked(ps)
 			m.fireVMStatus(m.reapedStatus(ps.pod))
@@ -6034,10 +6073,10 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 		dur = time.Duration(m.cfg.DefaultIdleReapS) * time.Second
 	}
 	if time.Since(*ps.idleSince) >= dur {
-		m.removePodContainersLocked(rctx, ps, ps.pod, cid)
-		ps.containerID = ""
+		if m.dropContainerLocked(rctx, ps, ps.pod, cid) != nil {
+			return // the next pass tries again
+		}
 		m.removePodFirewallLocked(rctx, ps, ps.pod)
-		m.clearRunningPod(ps.pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		m.fireVMStatus(m.reapedStatus(ps.pod))

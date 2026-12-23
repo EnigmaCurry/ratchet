@@ -422,6 +422,13 @@ func validateSlugOrName(v, what string) error {
 	return nil
 }
 
+// IsForeignKeyViolation reports whether err is a write refused because a row it
+// refers to is not there: mostly a Pod, bot or task that was deleted after the
+// caller had read it.
+func IsForeignKeyViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
+}
+
 func isUniqueViolation(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }

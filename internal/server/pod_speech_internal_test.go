@@ -160,16 +160,15 @@ func TestPodSpeechRelayEndToEnd(t *testing.T) {
 
 	// Letting go of the relay ends it, and it takes its announcement with it.
 	stdin.Close()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
+	kill := time.AfterFunc(10*time.Second, func() { _ = cmd.Process.Kill() })
+	// Read to its end first: Wait closes the relay's output.
+	serr := <-served
+	_ = cmd.Wait()
+	if !kill.Stop() {
 		t.Fatalf("the relay did not exit when its input closed")
 	}
-	if err := <-served; err != nil {
-		t.Fatalf("servePodSpeech: %v", err)
+	if serr != nil {
+		t.Fatalf("servePodSpeech: %v", serr)
 	}
 	if _, err := os.Stat(info); !os.IsNotExist(err) {
 		t.Fatalf("the relay left %s behind", info)
