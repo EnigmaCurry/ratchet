@@ -249,17 +249,20 @@ pr_data_mount() {
     pr_inspect container "$1" '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
 }
 
-# pr_unit_of NAME — the Quadlet unit managing a container, or "" when it has
-# none or there is no such container; fails when that cannot be told. Absent
-# means that the engine says so, or lists its containers without it.
-pr_unit_of() {
+# pr_absent NAME — true when there is certainly no container NAME: the engine
+# says so, or lists its containers without it. pr_exists fails for one that
+# cannot be inspected too.
+pr_absent() {
     local err names
-    pr_label_of container "$1" PODMAN_SYSTEMD_UNIT && return 0
     err="$("${ENGINE[@]}" container inspect "$1" 2>&1 >/dev/null)" && return 1
     [[ "${err,,}" != *"no such container"* ]] || return 0
     names="$("${ENGINE[@]}" ps -a --filter "name=^$1\$" --format '{{.Names}}' 2>/dev/null)" || return 1
     [[ $'\n'"$names"$'\n' != *$'\n'"$1"$'\n'* ]]
 }
+
+# pr_unit_of NAME — the Quadlet unit managing a container, or "" when it has
+# none or there is no such container; fails when that cannot be told.
+pr_unit_of() { pr_label_of container "$1" PODMAN_SYSTEMD_UNIT || pr_absent "$1"; }
 
 # pr_unreadable KIND NAME — keep a resource whose labels cannot be read, and
 # report it as left: it must not pass for an unlabelled one, as it could be

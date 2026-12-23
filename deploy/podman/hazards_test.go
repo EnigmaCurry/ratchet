@@ -1,6 +1,7 @@
 package podman_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +47,38 @@ func TestCleanKeepsUnreadableFixedNames(t *testing.T) {
 					t.Errorf("not reported: %v\n%s", err, out)
 				}
 			})
+		}
+	}
+}
+
+// TestCleanInspectErrorIsNotAbsence (#178): an engine error on a fixed-name
+// container that exists does not pass for "no such container": the full wipe
+// refuses over ratchet, and the others are kept and named as left.
+func TestCleanInspectErrorIsNotAbsence(t *testing.T) {
+	for _, name := range []string{"ratchet", "ratchet-phonon", "ratchet-socket-proxy"} {
+		for _, arg := range []string{"--yes", "--keep-data"} {
+			for _, unlisted := range []bool{false, true} { // without a data dir id nothing else needs the listing
+				t.Run(fmt.Sprint(name, " ", arg, " unlisted=", unlisted), func(t *testing.T) {
+					data, env := instance(t, "inst-a", nil), []string{"STUB_INSPECT_DOWN=container " + name}
+					if unlisted {
+						data = instance(t, "", nil)
+						env = append(env, "STUB_LS_FAIL=container")
+					}
+					removed, _, out, err := runCleanWith(t, cleanRun{
+						resources: []res{{"container", name, ""}}, env: env, tools: baseTools, dataDir: data, args: []string{arg}})
+					want := "  left container " + name + ": could not tell whose it is"
+					refused := name == "ratchet" && arg == "--yes"
+					if refused {
+						want = wipeRefused
+					}
+					if err == nil || len(removed) != 0 || !strings.Contains(out, want) {
+						t.Errorf("err %v, removed %v\n%s", err, removed, out)
+					}
+					if _, statErr := os.Stat(filepath.Join(data, "instance-id")); (statErr == nil) != (refused || arg == "--keep-data") {
+						t.Errorf("data kept %v:\n%s", statErr == nil, out)
+					}
+				})
+			}
 		}
 	}
 }

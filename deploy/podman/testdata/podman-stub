@@ -15,6 +15,8 @@
 # $STUB_RUN_FAIL is set; volume ls fails when $STUB_VOLUME_LS_FAIL is), and
 # other compose commands are logged to
 # $STUB_STATE/compose.
+# $STUB_INSPECT_DOWN is a "KIND NAME" that exists but of which every inspect
+# fails with an engine error.
 # $STUB_INSPECT_FAIL is a "KIND NAME" whose labels cannot be read;
 # $STUB_INSPECT_RAW is "KIND NAME=TEXT", TEXT being all its label
 # inspect prints; $STUB_MOUNT_FAIL fails reading a container's mounts.
@@ -78,6 +80,7 @@ inspect() { # kind args...: exit 1 if absent; print the label the --format asks 
     local n fmt="" key a v="" next=""
     n="$(last "$@")"
     [[ -e "$S/$kind/$n" ]] || { echo "Error: no such $kind $n" >&2; return 1; }
+    [[ "${STUB_INSPECT_DOWN:-}" != "$kind $n" ]] || { echo "Error: database is locked" >&2; return 125; }
     for a in "$@"; do
         if [[ "$next" == 1 ]]; then fmt="$a"; next=""; fi
         [[ "$a" == "--format" ]] && next=1

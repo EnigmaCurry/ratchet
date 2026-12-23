@@ -208,7 +208,7 @@ fi
 OTHER_DEV="false"
 OWN_DEV="false" # the ratchet container is this checkout's
 for name in ratchet ratchet-phonon; do
-    pr_exists container "$name" || continue
+    if pr_absent "$name"; then continue; fi
     dev_dir=""
     if ! unit="$(pr_label_of container "$name" PODMAN_SYSTEMD_UNIT)" ||
         { [[ -z "$unit" && "$name" == ratchet ]] && ! dev_dir="$(pr_data_mount ratchet)"; }; then
@@ -233,7 +233,7 @@ done
 # The socket proxy and its network carry nothing that tells whose they are:
 # they go only with this checkout's own ratchet container, which dev.sh starts
 # together with them.
-if pr_exists container ratchet-socket-proxy; then
+if ! pr_absent ratchet-socket-proxy; then
     if ! unit="$(pr_label_of container ratchet-socket-proxy PODMAN_SYSTEMD_UNIT)"; then
         pr_unreadable container ratchet-socket-proxy
         OWN_DEV="false"
