@@ -1896,6 +1896,7 @@ type fakeSandbox struct {
 	monitorSeq   int
 	monitorCB    func(model.MonitorNotice)
 	abortedCalls []abortedMonitorsCall
+	onAbort      func() // when set, runs at the end of AbortPodMonitors
 }
 
 // abortedMonitorsCall records an AbortPodMonitors invocation.
@@ -2252,7 +2253,13 @@ func (f *fakeSandbox) SetMonitorCallback(cb func(model.MonitorNotice)) {
 }
 func (f *fakeSandbox) AbortPodMonitors(pod model.Pod, botID string) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	onAbort := f.onAbort
+	defer func() {
+		f.mu.Unlock()
+		if onAbort != nil {
+			onAbort()
+		}
+	}()
 	for id, m := range f.monitors {
 		if botID == "" || m.BotID == botID {
 			delete(f.monitors, id)
