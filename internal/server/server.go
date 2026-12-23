@@ -4284,6 +4284,12 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// From here on with the archive's firewall, env and packages: an older copy of
+	// the Pod would bring the container back to what it was.
+	if pod, err = s.deps.Store.GetPod(r.Context(), pod.ID); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
 	importWarnings := archive.afterExtract(r.Context(), pod)
 
 	// Restore the rest of the embedded Pod archive manifest (bots, config, chat
@@ -4344,10 +4350,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// If the restored archive manifest populated extra_packages, altered the
-	// sandbox image, or updated container env/resource limits, reset the
-	// temporary base-image extraction container so the next boot uses/builds
-	// the Pod's configured image and runtime environment.
+	// The container has the archive's firewall, env and packages (beforeExtract).
+	// If the manifest set resource limits, the next boot makes one that has them.
 	if manifestRestored && podContainerRuntimeChanged(preRestorePod, pod) {
 		_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
 	}

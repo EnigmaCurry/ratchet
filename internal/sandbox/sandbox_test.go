@@ -113,6 +113,8 @@ type fakeDocker struct {
 	// the exit code of the user's bootstrap.sh (stage C).
 	bootstrapRuns int
 	bootstrapExit int
+	// bootstrapHook, when set, runs (with f.mu) as bootstrap.sh starts unasked.
+	bootstrapHook func()
 	// approvedRuns lists the contents of the approved bootstrap.sh copies that
 	// ran; bootReadHook, when set, runs (with f.mu) right after bootstrap.sh
 	// was read for the approval check.
@@ -1642,6 +1644,9 @@ func (f *fakeDocker) runBootstrapScript() (string, string, int) {
 			}
 		}
 		f.bootstrapRuns++
+		if f.bootstrapHook != nil {
+			f.bootstrapHook()
+		}
 		if f.bootstrapExit != 0 {
 			return "", "bootstrap.sh: failing on purpose", f.bootstrapExit
 		}

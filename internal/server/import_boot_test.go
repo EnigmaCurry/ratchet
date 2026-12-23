@@ -18,11 +18,12 @@ const importedBoot, importedServices = "echo from the archive", "[[service]]\nna
 
 // ImportWorkspace7z ends as the real one does: the archive's start-up files are
 // in the workspace of the running container, and bootstrap.sh runs if it may.
-func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) error) error {
+func (f *bootFakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.Pod, error)) error {
 	if err := f.fakeSandbox.ImportWorkspace7z(ctx, pod, src, apply); err != nil {
 		return err
 	}
 	f.mu.Lock()
+	pod = f.importedAs
 	boot, services := f.bytes["/workspace/etc/bootstrap.sh"], f.bytes["/workspace/etc/services.toml"]
 	f.mu.Unlock()
 	if f.gate == nil {
@@ -157,6 +158,67 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 				t.Errorf("warnings %q", warnings)
 			}
 		})
+	}
+}
+
+// TestImportAppliesTheSettingsFirst: before anything is extracted the Pod has the
+// archive's firewall, env and packages, and a container made without them is gone.
+// So also after an import that was cut off. What the Pod has stays.
+func TestImportAppliesTheSettingsFirst(t *testing.T) {
+	const settings = `"extra_packages":["jq"],"env":{"FROM":"archive"},"cpu_percent":2,"egress_policy":{"mode":"offline"}`
+	files := map[string]string{"etc/bootstrap.sh": importedBoot}
+	for _, mode := range []string{"", "off", "rules", "all"} {
+		for _, own := range []bool{false, true} {
+			for _, cutOff := range []bool{false, true} {
+				manifest := `{"pod":{` + settings + `}}`
+				if mode != "" {
+					manifest = `{"pod":{` + settings + `,"bash_approval_policy":{"mode":"` + mode + `"}}}`
+				}
+				b := newBootAPI(t)
+				b.sb.cutOff = cutOff
+				egress, env, resets := model.EgressModeOffline, "archive", 1
+				if own {
+					egress, env, resets = model.EgressModeStrict, "pod", 0
+					pod := b.pod
+					pod.ExtraPackages, pod.Env, pod.EgressPolicy = []string{"jq"}, map[string]string{"FROM": env}, &model.PodEgressPolicy{Mode: egress}
+					if _, err := b.st.UpdatePod(context.Background(), pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+				extracted := false
+				b.sb.extracting = func() {
+					extracted = true
+					stored, err := b.st.GetPod(context.Background(), "p1")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for what, pod := range map[string]model.Pod{"stored": stored, "the sandbox's": b.sb.importedAs} {
+						if pod.EgressPolicy == nil || pod.EgressPolicy.Mode != egress || pod.Env["FROM"] != env || len(pod.ExtraPackages) != 1 {
+							t.Errorf("mode %q, own %v: %s Pod has firewall %+v, env %v, packages %v", mode, own, what, pod.EgressPolicy, pod.Env, pod.ExtraPackages)
+						}
+					}
+					b.sb.mu.Lock()
+					defer b.sb.mu.Unlock()
+					if len(b.sb.resetPods) != resets {
+						t.Errorf("mode %q, own %v: %d resets before the extraction, want %d", mode, own, len(b.sb.resetPods), resets)
+					}
+				}
+				want := 200
+				if cutOff {
+					want = 500
+				}
+				b.importTo("p1", archive(manifest, files), want)
+				if !extracted {
+					t.Error("nothing extracted")
+				}
+				if got := b.mode("p1"); got != mode {
+					t.Errorf("mode %q, want %q", got, mode)
+				}
+				if ran := b.ranUnasked(); (ran != "") != (mode != "all" && !cutOff) {
+					t.Errorf("mode %q: ran %q", mode, ran)
+				}
+			}
+		}
 	}
 }
 

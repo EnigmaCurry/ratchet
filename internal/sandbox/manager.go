@@ -2883,14 +2883,18 @@ func parseStagedManifest(out []byte) (model.ArchiveManifest, error) {
 // before the long-running StartExecStream calls.
 //
 // apply gets the archive's Pod manifest while nothing of the archive is in the
-// workspace yet, and no lock is held. Its error ends the import there. So a Pod
-// is in the archive's approval mode before it has the archive's start-up files,
-// however the import ends and whatever starts the Pod meanwhile.
+// workspace yet, and no lock is held. Its error ends the import there. The Pod it
+// returns has the archive's settings, and its container is brought in line with
+// them before the extraction. So a Pod has the archive's approval mode, firewall,
+// env and packages before it has the archive's start-up files, however the import
+// ends and whatever starts the Pod meanwhile. When the packages cannot be
+// installed the files are restored all the same, but no restored script runs: the
+// next start, which builds the image again, runs it.
 //
 // After a successful extraction bootstrap is re-run so restored standard
 // directories, `chmod 700 .ssh`, `mise reshim`, and a restored
 // `etc/bootstrap.sh` (in mode "all": once approved) apply immediately.
-func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) error) error {
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(ctx context.Context, manifest model.ArchiveManifest) (model.Pod, error)) error {
 	if src == nil {
 		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
 	}
@@ -2950,8 +2954,27 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	if err != nil {
 		return err
 	}
+	noPackages := false
 	if apply != nil {
-		if err := apply(ctx, manifest); err != nil {
+		if pod, err = apply(ctx, manifest); err != nil {
+			return err
+		}
+		lctx, unlock := ps.lock(ctx)
+		ps.pod = pod
+		cid, err := m.ensureLocked(lctx, ps, pod)
+		var berr *podImageBuildErr
+		if errors.As(err, &berr) {
+			log.Printf("ratchet [WARN] import into Pod %q: its bootstrap.sh waits for the next start: %v", podKey(pod), err)
+			noPackages = true
+			base := pod
+			base.ExtraPackages = nil
+			cid, err = m.ensureLocked(lctx, ps, base)
+		}
+		unlock()
+		if cid != "" {
+			containerID = cid
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -2967,6 +2990,14 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	defer unlock()
 	if err := lctx.Err(); err != nil {
 		return err
+	}
+	if noPackages {
+		m.removePodContainersLocked(lctx, ps, pod, containerID)
+		ps.containerID = ""
+		m.removePodFirewallLocked(lctx, ps, pod)
+		m.clearRunningPod(pod)
+		m.fireVMStatus(m.reapedStatus(pod))
+		return nil
 	}
 	pb := ps.bootPending
 	if pb != nil && pb.cid != containerID {
@@ -4404,8 +4435,12 @@ func (m *SandboxManager) settleAfterFailedBuildLocked(ctx context.Context, ps *p
 // podImageBuildError is the error a boot returns when the derived image could
 // not be built.
 func podImageBuildError(image string, err error) error {
-	return fmt.Errorf("building the Pod's extra packages image %q failed, so the Pod cannot be used yet; the build is retried at its next use: %w", image, err)
+	return &podImageBuildErr{fmt.Errorf("building the Pod's extra packages image %q failed, so the Pod cannot be used yet; the build is retried at its next use: %w", image, err)}
 }
+
+type podImageBuildErr struct{ error }
+
+func (e *podImageBuildErr) Unwrap() error { return e.error }
 
 // removeReplacedImage removes the image id after a rebuild took its tag. An
 // image that still has a tag (another Pod's or instance's, or the rebuild gave

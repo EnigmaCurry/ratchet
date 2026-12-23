@@ -230,7 +230,7 @@ func (s *speechHelperSandbox) RemovePodResources(context.Context, model.Pod, boo
 	return nil
 }
 
-func (s *speechHelperSandbox) ImportWorkspace7z(ctx context.Context, _ model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) error) error {
+func (s *speechHelperSandbox) ImportWorkspace7z(ctx context.Context, _ model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.Pod, error)) error {
 	_, _ = io.Copy(io.Discard, src)
 	s.mu.Lock()
 	err, manifest := s.importErr, s.manifestBytes
@@ -238,7 +238,8 @@ func (s *speechHelperSandbox) ImportWorkspace7z(ctx context.Context, _ model.Pod
 	if err != nil {
 		return err
 	}
-	return apply(ctx, model.ArchiveManifest{Data: manifest})
+	_, err = apply(ctx, model.ArchiveManifest{Data: manifest})
+	return err
 }
 
 func (s *speechHelperSandbox) ReadFileBytes(context.Context, model.Pod, string, int) ([]byte, error) {

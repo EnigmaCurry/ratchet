@@ -457,7 +457,7 @@ func TestPodArchiveEgressPolicyRoundTripAndValidation(t *testing.T) {
 	gotResets := append([]string(nil), sb.resetPods...)
 	sb.mu.Unlock()
 	if len(gotResets) != 1 || gotResets[0] != dstPod.ID {
-		t.Fatalf("expected handleImportWorkspace to ResetPodVM(%q) after restoring EgressPolicy, got %v", dstPod.ID, gotResets)
+		t.Fatalf("expected handleImportWorkspace to ResetPodVM(%q) once for the restored EgressPolicy, got %v", dstPod.ID, gotResets)
 	}
 
 	// Tampered archive manifest with injected/invalid egress_policy is rejected with 400 and rolled back.

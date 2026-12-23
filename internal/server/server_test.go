@@ -593,6 +593,7 @@ type fakeSandbox struct {
 	exportErr   error
 
 	importedBytes map[string][]byte // keyed by pod ID, captured by ImportWorkspace7z
+	importedAs    model.Pod         // the Pod the last import extracted into
 	importErr     error
 
 	uploadedFiles map[string][]byte // keyed by pod.ID + ":" + path, captured by WriteWorkspaceFile
@@ -922,7 +923,7 @@ func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, manifest
 	}
 	return nil
 }
-func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) error) error {
+func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader, apply func(context.Context, model.ArchiveManifest) (model.Pod, error)) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.importErr != nil {
@@ -938,7 +939,7 @@ func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src 
 		found = model.ArchiveManifest{Data: archived["/workspace/"+model.PodArchiveManifestName]}
 	}
 	f.mu.Unlock()
-	err = apply(ctx, found)
+	pod, err = apply(ctx, found)
 	f.mu.Lock()
 	if err != nil {
 		return err
@@ -946,7 +947,7 @@ func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src 
 	if f.importedBytes == nil {
 		f.importedBytes = map[string][]byte{}
 	}
-	f.importedBytes[pod.ID] = data
+	f.importedBytes[pod.ID], f.importedAs = data, pod
 	// Round-trip: decode a serialized workspace-files map back into the fake's
 	// in-memory filesystem; like the real one, without the manifest.
 	var m map[string][]byte

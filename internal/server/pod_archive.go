@@ -398,56 +398,89 @@ type podArchiveImport struct {
 	invalid  error               // the manifest was refused
 }
 
-// beforeExtract puts the Pod in the archive's approval mode while nothing of the
-// archive is in its workspace: a start-up file of a Pod in mode "all" must not
-// run in a mode the archive did not have, however the import ends. A policy the
-// Pod has stays. When the archive does not say its mode, that is "all".
-func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) error {
+// beforeExtract gives the Pod the archive's approval mode, firewall, env and
+// packages while nothing of the archive is in its workspace: no start-up file may
+// run in a mode the archive did not have, or without its firewall, however the
+// import ends. A container made without them goes. What the Pod has stays.
+// It returns the Pod as it is now.
+func (im *podArchiveImport) beforeExtract(ctx context.Context, found model.ArchiveManifest) (model.Pod, error) {
+	before, after, err := im.applySettings(ctx, found)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	if podContainerRuntimeChanged(before, after) && im.s.deps.Sandbox != nil {
+		// Also when the request ends: a second try would find the settings stored
+		// and take the container for one that has them.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if err := im.s.deps.Sandbox.ResetPodVM(rctx, after); err != nil {
+			return model.Pod{}, fmt.Errorf("apply the settings of the backup: %w", err)
+		}
+	}
+	return after, nil
+}
+
+// applySettings stores what beforeExtract applies and returns the Pod before and
+// after. When the archive does not say its approval mode, that is "all".
+func (im *podArchiveImport) applySettings(ctx context.Context, found model.ArchiveManifest) (before, after model.Pod, err error) {
 	policy := &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}
+	var clean podArchiveSettings
 	if found.Data == nil {
 		im.problem = found.Problem
 	} else {
 		var m podArchiveManifest
 		if err := json.Unmarshal(found.Data, &m); err != nil {
 			im.invalid = fmt.Errorf("invalid pod archive manifest: %w", err)
-			return im.invalid
+			return before, after, im.invalid
 		}
-		clean, err := checkPodArchive(m)
-		if err != nil {
+		if clean, err = checkPodArchive(m); err != nil {
 			im.invalid = err
-			return err
+			return before, after, err
 		}
 		im.manifest, policy = &m, clean.bashPolicy
 	}
-	if policy == nil {
-		return nil // mode off
-	}
 	if im.manifest == nil {
-		clean, err := model.NormalizeAndValidateBashApprovalPolicy(policy)
+		p, err := model.NormalizeAndValidateBashApprovalPolicy(policy)
 		if err != nil {
-			return err
+			return before, after, err
 		}
-		policy = &clean
+		policy = &p
 	}
 	unlock := im.s.lockPodPolicy(im.podID)
 	defer unlock()
-	pod, err := im.s.deps.Store.GetPod(ctx, im.podID)
-	if err != nil {
-		return err
+	if before, err = im.s.deps.Store.GetPod(ctx, im.podID); err != nil {
+		return before, after, err
 	}
-	if pod.BashApprovalPolicyUnread {
-		return model.ErrPodLocked
-	}
-	if pod.BashApprovalPolicy != nil {
+	switch {
+	case policy == nil: // mode off
+	case before.BashApprovalPolicyUnread:
+		return before, after, model.ErrPodLocked
+	case before.BashApprovalPolicy != nil:
 		// This import relies on it: nobody takes it back (afterExtract).
 		im.s.podPolicy(im.podID).changes.Add(1)
-		return nil
+	default:
+		if err := im.s.setPodPolicyLocked(ctx, im.podID, policy); err != nil {
+			return before, after, err
+		}
+		im.held, im.heldGen = im.manifest == nil, im.s.podPolicy(im.podID).changes.Load()
 	}
-	if err := im.s.setPodPolicyLocked(ctx, im.podID, policy); err != nil {
-		return err
+	if im.manifest != nil {
+		if err := im.s.fillPodLocked(ctx, im.podID, func(pod *model.Pod) {
+			if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
+				pod.ExtraPackages = clean.extraPackages
+			}
+			if pod.EgressPolicy == nil {
+				pod.EgressPolicy = clean.egress
+			}
+			if len(pod.Env) == 0 && len(im.manifest.Pod.Env) > 0 {
+				pod.Env = im.manifest.Pod.Env
+			}
+		}); err != nil {
+			return before, after, err
+		}
 	}
-	im.held, im.heldGen = im.manifest == nil, im.s.podPolicy(im.podID).changes.Load()
-	return nil
+	after, err = im.s.deps.Store.GetPod(ctx, im.podID)
+	return before, after, err
 }
 
 // afterExtract asks the owner about the archive's services.toml in mode "all",
@@ -538,36 +571,40 @@ func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *m
 	return err
 }
 
-// mergePodArchiveSettings fills the empty settings of a Pod from an archive. It
-// reads the Pod afresh, since the upload can have taken long: what was set
-// meanwhile stays. The approval mode is podArchiveImport.beforeExtract's.
-func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta, clean podArchiveSettings) (model.Pod, error) {
-	unlock := s.lockPodPolicy(podID)
-	defer unlock()
+// fillPodLocked lets fill change the Pod as it is stored now: the upload can have
+// taken long, and what was set meanwhile stays. The approval mode is not changed.
+// The caller holds lockPodPolicy.
+func (s *Server) fillPodLocked(ctx context.Context, podID string, fill func(*model.Pod)) error {
 	pod, err := s.deps.Store.GetPod(ctx, podID)
 	if err != nil {
+		return err
+	}
+	fill(&pod)
+	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
+	_, err = s.deps.Store.UpdatePod(ctx, pod)
+	return err
+}
+
+// mergePodArchiveSettings fills the empty settings that beforeExtract does not.
+// The limits wait until the files are there: with them the Pod can be over its
+// owner's quota, and that must not keep a backup from being restored.
+func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta) (model.Pod, error) {
+	unlock := s.lockPodPolicy(podID)
+	defer unlock()
+	if err := s.fillPodLocked(ctx, podID, func(pod *model.Pod) {
+		if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
+			pod.DisabledSkills = from.DisabledSkills
+		}
+		if pod.CPULimit == 0 && from.CPULimit > 0 {
+			pod.CPULimit = from.CPULimit
+		}
+		if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
+			pod.MemoryLimitMB = from.MemoryLimitMB
+		}
+	}); err != nil {
 		return model.Pod{}, err
 	}
-	if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
-		pod.ExtraPackages = clean.extraPackages
-	}
-	if pod.EgressPolicy == nil {
-		pod.EgressPolicy = clean.egress
-	}
-	if len(pod.Env) == 0 && len(from.Env) > 0 {
-		pod.Env = from.Env
-	}
-	if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
-		pod.DisabledSkills = from.DisabledSkills
-	}
-	if pod.CPULimit == 0 && from.CPULimit > 0 {
-		pod.CPULimit = from.CPULimit
-	}
-	if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
-		pod.MemoryLimitMB = from.MemoryLimitMB
-	}
-	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
-	return s.deps.Store.UpdatePod(ctx, pod)
+	return s.deps.Store.GetPod(ctx, podID)
 }
 
 // podArchiveSettings are the archive's settings that need a check, checked.
@@ -607,12 +644,13 @@ func checkPodArchive(m podArchiveManifest) (out podArchiveSettings, err error) {
 func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, []string, error) {
 	s.rewritePodArchiveSource(&m, pod)
 
-	// 1. Validate the settings and restore them (merge only into empty fields).
-	clean, err := checkPodArchive(m)
+	// 1. Validate the settings and restore those that beforeExtract did not
+	// (merge only into empty fields).
+	_, err := checkPodArchive(m)
 	if err != nil {
 		return nil, nil, err
 	}
-	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod, clean); err != nil {
+	if pod, err = s.mergePodArchiveSettings(ctx, pod.ID, m.Pod); err != nil {
 		return nil, nil, err
 	}
 

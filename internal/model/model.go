@@ -1345,8 +1345,9 @@ type SandboxManager interface {
 	// ExportWorkspace7z packs /workspace; manifest is the Pod's own (nil: none).
 	ExportWorkspace7z(ctx context.Context, pod Pod, manifest []byte, dst io.Writer) error
 	// ImportWorkspace7z extracts a .7z archive into /workspace. apply gets the
-	// archive's manifest before anything is extracted; its error ends the import.
-	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) error) error
+	// archive's manifest before anything is extracted and returns the Pod with its
+	// settings applied, in which the rest happens; its error ends the import.
+	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader, apply func(ctx context.Context, manifest ArchiveManifest) (Pod, error)) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
 	DeleteWorkspacePaths(ctx context.Context, pod Pod, paths []string) ([]string, error)
 	RenameWorkspacePath(ctx context.Context, pod Pod, srcPath, newName string) (string, error)

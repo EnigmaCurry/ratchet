@@ -22,7 +22,7 @@ func (s *Server) importManifest(ctx context.Context, pod model.Pod, m podArchive
 		return nil, nil, err
 	}
 	im := &podArchiveImport{s: s, podID: pod.ID}
-	if err := im.beforeExtract(ctx, model.ArchiveManifest{Data: raw}); err != nil {
+	if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Data: raw}); err != nil {
 		return nil, nil, err
 	}
 	return s.restorePodArchive(ctx, pod, *im.manifest)
@@ -234,7 +234,8 @@ func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 	}
 	for name, write := range map[string]func() error{
 		"mode": func() error {
-			return (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)})
+			_, err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)})
+			return err
 		},
 		"other settings": func() error {
 			_, _, err := s.restorePodArchive(ctx, pod, podArchiveManifest{Pod: podArchivePodMeta{CPULimit: 2}})
@@ -294,11 +295,11 @@ func TestUnknownModeGoesBackOnlyWhenNothingIsHeld(t *testing.T) {
 			t.Fatal(err)
 		}
 		im := &podArchiveImport{s: s, podID: pod.ID}
-		if err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); err != nil {
+		if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); err != nil {
 			t.Fatal(err)
 		}
 		if c.second != nil {
-			if err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, *c.second); err != nil {
+			if _, err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, *c.second); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -336,7 +337,7 @@ func TestImportOverAnUnreadPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	im := &podArchiveImport{s: &Server{deps: Deps{Store: unreadStore{st}}}, podID: pod.ID}
-	if err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); !errors.Is(err, model.ErrPodLocked) {
+	if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); !errors.Is(err, model.ErrPodLocked) {
 		t.Errorf("err = %v", err)
 	}
 	if got, _ := st.GetPod(ctx, pod.ID); got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
