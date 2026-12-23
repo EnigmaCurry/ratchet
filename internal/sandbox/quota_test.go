@@ -243,3 +243,71 @@ func TestRunningPodKeepsItsPlace(t *testing.T) {
 		}
 	}
 }
+
+// TestRunningPodsCountAfterARestart: a new manager, as after a restart of Ratchet,
+// counts the Pods that the old one left running before it admits the first start:
+// not a stopped one, nor another instance's. Until it can ask the engine, a start
+// with a quota to check fails.
+func TestRunningPodsCountAfterARestart(t *testing.T) {
+	ctx := context.Background()
+	old, f := newTestManager(t, "", func(c *config.Config) { c.DefaultUserMaxRunningPods, c.InstanceID = 3, "ours" })
+	pods := map[string]model.Pod{}
+	var all []model.Pod
+	for _, s := range []string{"running", "unlabelled", "stopped", "foreign", "new", "newer"} {
+		p := testPod(s)
+		p.OwnerUserID = "u"
+		pods[s], all = p, append(all, p)
+	}
+	for _, s := range []string{"running", "unlabelled", "stopped"} {
+		if err := old.EnsurePodResources(ctx, pods[s]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	f.containers[PodContainerName(pods["unlabelled"])].labels = nil
+	f.containers[PodContainerName(pods["stopped"])].running = false
+	theirs := *f.containers[PodContainerName(pods["running"])]
+	theirs.id, theirs.name, theirs.labels = "theirs", PodContainerName(pods["foreign"]), map[string]string{InstanceLabel: "theirs"}
+	f.containers[theirs.name], f.byID[theirs.id] = &theirs, &theirs
+	f.mu.Unlock()
+
+	m, err := NewManager(old.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetPodLister(func(context.Context) ([]model.Pod, error) { return all, nil })
+	down := true
+	f.mu.Lock()
+	f.requestHook = func(_, path string) int {
+		if down && path == "/containers/json" {
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	f.mu.Unlock()
+	if err := m.EnsurePodResources(ctx, pods["new"]); err == nil || errors.Is(err, model.ErrUserQuotaExceeded) {
+		t.Fatalf("a start before the running Pods are known: %v, want the engine's error", err)
+	}
+	f.mu.Lock()
+	down = false
+	f.mu.Unlock()
+	// 2 of 3 run, and of two started at once one fits.
+	errs := make(chan error, 2)
+	for _, s := range []string{"new", "newer"} {
+		go func() { errs <- m.EnsurePodResources(ctx, pods[s]) }()
+	}
+	refused := 0
+	for range 2 {
+		if err := <-errs; errors.Is(err, model.ErrUserQuotaExceeded) {
+			refused++
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refused != 1 {
+		t.Errorf("%d of 2 starts refused, want 1", refused)
+	}
+	if err := m.EnsurePodResources(ctx, pods["running"]); err != nil {
+		t.Errorf("use of a Pod that ran all along: %v", err)
+	}
+}

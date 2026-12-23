@@ -146,7 +146,14 @@ func main() {
 		}
 		return q, nil
 	})
+	sb.SetPodLister(st.ListPods)
 	st.SetKeyring(vt)
+	go func() {
+		// The first start of a Pod waits for this; if it fails, that tries again.
+		if cerr := sb.CountRunningPods(context.Background()); cerr != nil {
+			log.Printf("ratchet [WARN] count the running Pods for the user quotas: %v", cerr)
+		}
+	}()
 	go func() {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

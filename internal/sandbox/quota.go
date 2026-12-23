@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -115,6 +116,69 @@ func (m *SandboxManager) SetUserQuotaLookup(fn func(ctx context.Context, userID 
 	m.quotaMu.Lock()
 	m.userQuotaLookup = fn
 	m.quotaMu.Unlock()
+}
+
+// SetPodLister registers a callback that lists all Pods. With it, Pods that a
+// previous Ratchet process left running count against the quotas from the start.
+func (m *SandboxManager) SetPodLister(fn func(ctx context.Context) ([]model.Pod, error)) {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	m.podLister = fn
+	m.counting = make(chan struct{}, 1)
+}
+
+// countTimeout bounds one attempt of CountRunningPods.
+const countTimeout = 30 * time.Second
+
+// CountRunningPods enters the Pods whose containers already run in runningPods,
+// once in the life of the manager. The first start with a quota to check waits for
+// it, and fails if it does; the next one tries again. Containers are matched by the
+// exact names of our Pods, less those labelled for another instance, so one from
+// before the instance label counts too.
+func (m *SandboxManager) CountRunningPods(ctx context.Context) error {
+	m.runningMu.Lock()
+	list, counting := m.podLister, m.counting
+	m.runningMu.Unlock()
+	if list == nil || m.counted.Load() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, countTimeout)
+	defer cancel()
+	select {
+	case counting <- struct{}{}:
+		defer func() { <-counting }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if m.counted.Load() {
+		return nil
+	}
+	pods, err := list(ctx)
+	if err != nil {
+		return err
+	}
+	containers, err := m.docker.ListRunningContainers(ctx)
+	if err != nil {
+		return err
+	}
+	running := map[string]bool{}
+	for _, c := range containers {
+		for _, name := range c.Names {
+			name = strings.TrimPrefix(name, "/")
+			running[name] = m.foreignResource(kindPodContainer, name, c.Labels) == nil
+		}
+	}
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	for _, pod := range pods {
+		// An entry already there is newer than the lists. One made from them for a
+		// Pod that stopped since is pruned like any other (pruneStoppedPods).
+		if _, known := m.runningPods[podKey(pod)]; !known && running[PodContainerName(pod)] {
+			m.setRunningPodLocked(pod, false)
+		}
+	}
+	m.counted.Store(true)
+	return nil
 }
 
 func (m *SandboxManager) effectiveUserQuota(ctx context.Context, userID string) UserQuota {
@@ -227,6 +291,9 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (re
 	selfKey := podKey(pod)
 	q := m.effectiveUserQuota(ctx, owner)
 	if q.MaxRunningPods > 0 || q.MaxTotalCPUs > 0 || q.MaxTotalMemoryMB > 0 {
+		if err := m.CountRunningPods(ctx); err != nil {
+			return nil, fmt.Errorf("count the running Pods for the quota: %w", err)
+		}
 		m.pruneStoppedPods(ctx, owner, selfKey)
 	}
 

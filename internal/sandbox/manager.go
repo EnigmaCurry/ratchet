@@ -149,6 +149,9 @@ type SandboxManager struct {
 	runningMu       sync.Mutex
 	runningPods     map[string]runningPodUsage
 	runningSeq      uint64
+	podLister       func(ctx context.Context) ([]model.Pod, error)
+	counting        chan struct{} // held by the one call that counts (countRunningPods)
+	counted         atomic.Bool
 
 	// Volume usage measurement state (volume_usage.go), guarded by volUsageMu.
 	volUsageMu       sync.Mutex

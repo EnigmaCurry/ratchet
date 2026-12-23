@@ -640,6 +640,23 @@ type ImageSummary struct {
 	RepoTags []string `json:"RepoTags"`
 }
 
+// ContainerSummary is the subset of a container list entry we use.
+type ContainerSummary struct {
+	Names  []string          `json:"Names"` // each with a leading slash
+	Labels map[string]string `json:"Labels"`
+}
+
+// ListRunningContainers lists the engine's running containers, whoever made them.
+func (c *DockerClient) ListRunningContainers(ctx context.Context) ([]ContainerSummary, error) {
+	q := url.Values{}
+	q.Set("filters", `{"status":["running"]}`)
+	var out []ContainerSummary
+	if _, err := c.doJSON(ctx, http.MethodGet, "/containers/json", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ListImages lists the engine's images (`GET /images/json`).
 func (c *DockerClient) ListImages(ctx context.Context) ([]ImageSummary, error) {
 	var out []ImageSummary
