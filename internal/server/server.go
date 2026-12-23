@@ -1883,6 +1883,11 @@ func (s *Server) handleResetPodWorkspace(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	// Held until the reset is over: an event queued meanwhile wakes no bot into
+	// a transcript and a workspace that are about to be wiped.
+	held := map[string]func(){}
+	defer releaseBots(held)
+	s.endPodBots(r.Context(), pod.ID, held)
 	stopAllBots()
 
 	// Best-effort: read surviving parent bots' custom avatar texture files

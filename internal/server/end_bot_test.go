@@ -192,6 +192,7 @@ func TestPodDeleteAndResetHoldBots(t *testing.T) {
 		}
 	}
 	path := "/api/pods/" + pod.ID
+	do(http.MethodPost, path+"/workspace/reset", http.StatusOK, "end b1", "end b2", "wipe workspace", "wipe history", "release b1", "release b2")
 	do(http.MethodDelete, path, http.StatusInternalServerError, "end b1", "end b2", "remove resources", "delete pod", "undo removal", "release b1", "release b2")
 	failDelete = false
 	onRemove = func() { // a bot created during the delete
