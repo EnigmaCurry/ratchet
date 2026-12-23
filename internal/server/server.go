@@ -96,7 +96,7 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 
-	podPolicyMu sync.Map // Pod ID -> *sync.Mutex (changePodPolicy)
+	podPolicyMu sync.Map // Pod ID -> *sync.Mutex (lockPodPolicy)
 
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
@@ -1584,6 +1584,18 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	unlock := func() {}
+	if body.BashApprovalPolicy != nil {
+		unlock = s.lockPodPolicy(existing.ID)
+		defer unlock()
+		// The wait can have been long: the client may be gone, and other settings
+		// saved since.
+		r = r.WithContext(context.WithoutCancel(r.Context()))
+		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
 	req := body.Pod
 	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
 		writeError(w, http.StatusForbidden, "only admins may enable privileged Pods")
@@ -1710,13 +1722,14 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
-	save := func() (model.Pod, error) { return s.deps.Store.UpdatePod(r.Context(), req) }
+	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
 	var updated model.Pod
 	if body.BashApprovalPolicy != nil {
-		updated, err = s.changePodPolicy(r.Context(), req.ID, req.BashApprovalPolicy, save)
+		updated, err = s.changePodPolicyLocked(r.Context(), req.ID, req.BashApprovalPolicy, save)
 	} else {
-		updated, err = save()
+		updated, err = save(r.Context())
 	}
+	unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

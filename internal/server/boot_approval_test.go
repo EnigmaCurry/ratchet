@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,8 +87,22 @@ func (f *bootFakeSandbox) takeNotes() string {
 	return out
 }
 
+// failingClearStore is the real store, whose ClearPodBootFiles can fail.
+type failingClearStore struct {
+	*store.SQLiteStore
+	fail atomic.Bool
+}
+
+func (s *failingClearStore) ClearPodBootFiles(ctx context.Context, podID string) error {
+	if s.fail.Load() {
+		return errors.New("disk is full")
+	}
+	return s.SQLiteStore.ClearPodBootFiles(ctx, podID)
+}
+
 type bootAPI struct {
 	t   *testing.T
+	fst *failingClearStore
 	st  *store.SQLiteStore
 	sb  *bootFakeSandbox
 	srv *server.Server
@@ -107,8 +122,9 @@ func newBootAPI(t *testing.T) *bootAPI {
 	b := &bootAPI{t: t, st: st, vt: vault.New(), hub: actor.NewEventHub(),
 		sb: &bootFakeSandbox{fakeSandbox: newFakeSandbox(), cid: "c1", ran: make(chan string, 4)}}
 	st.SetKeyring(b.vt)
+	b.fst = &failingClearStore{SQLiteStore: st}
 	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: filepath.Join(tmp, "data"), BlobsDir: filepath.Join(tmp, "blobs"), SandboxImage: "ratchet-sandbox:latest"}
-	b.srv = server.New(server.Deps{Cfg: cfg, Store: st, Sandbox: b.sb, Vault: b.vt, Hub: b.hub,
+	b.srv = server.New(server.Deps{Cfg: cfg, Store: b.fst, Sandbox: b.sb, Vault: b.vt, Hub: b.hub,
 		AuthMiddleware: auth.Middleware(cfg.AuthUserHeader, ""), UserFromContext: auth.UserFromContext, UIHandler: ui.Handler()})
 	ctx := context.Background()
 	for _, u := range []string{"owner", "editor", "viewer", "outsider"} {
@@ -146,6 +162,17 @@ func (b *bootAPI) do(user, method, path, body string, want int) []byte {
 		b.t.Fatalf("%s %s as %q = %d (%s), want %d", method, path, user, rec.Code, rec.Body.String(), want)
 	}
 	return rec.Body.Bytes()
+}
+
+// put changes the Pod as the owner, from any goroutine, and returns the answer's
+// code.
+func (b *bootAPI) put(ctx context.Context, path, body string) int {
+	req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-User", "u-owner")
+	rec := httptest.NewRecorder()
+	b.srv.ServeHTTP(rec, req)
+	return rec.Code
 }
 
 func (b *bootAPI) setMode(podID, mode string) {
@@ -494,12 +521,7 @@ func TestBootModeChangesOneAtATime(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				req := httptest.NewRequest(http.MethodPut, route, strings.NewReader(body))
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("X-Forwarded-User", "u-owner")
-				rec := httptest.NewRecorder()
-				b.srv.ServeHTTP(rec, req)
-				code <- rec.Code
+				code <- b.put(context.Background(), route, body)
 			}()
 			select {
 			case <-done:
@@ -514,6 +536,119 @@ func TestBootModeChangesOneAtATime(t *testing.T) {
 		if l := b.list("p1"); err != nil || !gated || len(l.Approvals) != 1 {
 			t.Fatalf("%s: mode all %v (%v), cards %+v", route, gated, err, l.Approvals)
 		}
+	}
+}
+
+// policyRoutes are the two routes that set a Pod's mode, with a body for "all".
+var policyRoutes = map[string]string{
+	"/api/pods/p1/bash-approval-policy": `{"mode":"all","rules":[]}`,
+	"/api/pods/p1":                      `{"display_name":"x","bash_approval_policy":{"mode":"all","rules":[]}}`,
+}
+
+// TestModeChangeIsMadeAlthoughTheClientLeft (the security checker's case): "all"
+// waits behind a slow "off", and the client goes away.
+func TestModeChangeIsMadeAlthoughTheClientLeft(t *testing.T) {
+	for route, body := range policyRoutes {
+		b := newBootAPI(t)
+		b.sb.set("c1", nil, shFile("A"))
+		b.setMode("p1", "all")
+		done := make(chan int, 1)
+		b.sb.kept = func() {
+			b.sb.kept = nil
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() { done <- b.put(ctx, route, body) }()
+			time.Sleep(200 * time.Millisecond)
+			cancel()
+		}
+		b.setMode("p1", "off")
+		code := <-done
+		if gated, err := b.srv.BootGated(context.Background(), b.pod); !gated {
+			t.Errorf("%s: the owner turned mode all on (answer %d to nobody), but it is off (%v)", route, code, err)
+		}
+		if l := b.list("p1"); len(l.Approvals) != 1 {
+			t.Errorf("%s: cards %+v", route, l.Approvals)
+		}
+	}
+}
+
+// TestWaitingSaveKeepsWhatWasSavedMeanwhile (the security checker's case).
+func TestWaitingSaveKeepsWhatWasSavedMeanwhile(t *testing.T) {
+	for route, body := range policyRoutes {
+		b := newBootAPI(t)
+		b.sb.set("c1", nil, shFile("A"))
+		b.setMode("p1", "all")
+		done := make(chan int, 1)
+		b.sb.kept = func() {
+			b.sb.kept = nil
+			go func() { done <- b.put(context.Background(), route, body) }()
+			time.Sleep(200 * time.Millisecond)
+			b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"x","env":{"NEW":"1"}}`, 200)
+		}
+		b.setMode("p1", "off")
+		if code := <-done; code != 200 {
+			t.Errorf("%s: %d", route, code)
+		}
+		p, err := b.st.GetPod(context.Background(), "p1")
+		if err != nil || p.Env["NEW"] != "1" {
+			t.Errorf("%s: env saved meanwhile is gone: %v %v", route, p.Env, err)
+		}
+	}
+}
+
+// TestSlowModeChangeHoldsUpOnlyItsPod.
+func TestSlowModeChangeHoldsUpOnlyItsPod(t *testing.T) {
+	b := newBootAPI(t)
+	b.newPod(model.Pod{ID: "p2"})
+	b.setMode("p1", "all")
+	b.sb.kept = func() {
+		b.sb.kept = nil
+		done := make(chan int, 1)
+		go func() {
+			done <- b.put(context.Background(), "/api/pods/p2/bash-approval-policy", `{"mode":"all","rules":[]}`)
+		}()
+		select {
+		case code := <-done:
+			if code != 200 {
+				t.Errorf("the other Pod: %d", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("a change of another Pod waits too")
+		}
+	}
+	b.setMode("p1", "off")
+}
+
+// TestInvalidSaveReleasesThePolicyLock: a refused change must not block the next.
+func TestInvalidSaveReleasesThePolicyLock(t *testing.T) {
+	b := newBootAPI(t)
+	if code := b.put(context.Background(), "/api/pods/p1", `{"display_name":"x","cpu_limit":-1,"bash_approval_policy":{"mode":"bogus"}}`); code != 400 {
+		t.Fatalf("code %d", code)
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- b.put(context.Background(), "/api/pods/p1/bash-approval-policy", `{"mode":"all","rules":[]}`)
+	}()
+	select {
+	case code := <-done:
+		if code != 200 {
+			t.Fatalf("code %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lock is still held")
+	}
+}
+
+// TestCardApprovalsEndAlthoughTheClearFails: the sandbox is told of each change of
+// the mode, which ends them there.
+func TestCardApprovalsEndAlthoughTheClearFails(t *testing.T) {
+	b := newBootAPI(t)
+	b.setMode("p1", "all")
+	b.sb.takeNotes()
+	b.fst.fail.Store(true)
+	b.setMode("p1", "off")
+	b.setMode("p1", "all")
+	if notes := b.sb.takeNotes(); notes != ",pending" {
+		t.Fatalf("notes %q, want one for each change", notes)
 	}
 }
 

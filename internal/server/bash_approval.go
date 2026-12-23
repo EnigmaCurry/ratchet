@@ -107,11 +107,13 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 		return
 	}
 
-	updated, err := s.changePodPolicy(r.Context(), pod.ID, &cleanPolicy, func() (model.Pod, error) {
+	unlock := s.lockPodPolicy(pod.ID)
+	defer unlock()
+	updated, err := s.changePodPolicyLocked(r.Context(), pod.ID, &cleanPolicy, func(ctx context.Context) (model.Pod, error) {
 		if aprStore := s.bashApprovalStore(); aprStore != nil {
-			return aprStore.UpdatePodBashApprovalPolicy(r.Context(), pod.ID, &cleanPolicy)
+			return aprStore.UpdatePodBashApprovalPolicy(ctx, pod.ID, &cleanPolicy)
 		}
-		fresh, err := s.deps.Store.GetPod(r.Context(), pod.ID)
+		fresh, err := s.deps.Store.GetPod(ctx, pod.ID)
 		if err != nil {
 			return fresh, err
 		}
@@ -119,8 +121,9 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 			return fresh, model.ErrPodLocked
 		}
 		fresh.BashApprovalPolicy = &cleanPolicy
-		return s.deps.Store.UpdatePod(r.Context(), fresh)
+		return s.deps.Store.UpdatePod(ctx, fresh)
 	})
+	unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

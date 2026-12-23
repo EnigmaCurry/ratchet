@@ -172,18 +172,26 @@ func (s *Server) publishBootStatus(ctx context.Context, pod model.Pod) {
 	}()
 }
 
-// changePodPolicy saves a Pod's new policy with save and then settles its
-// start-up files, one change per Pod at a time: a slow "off" must not drop the
-// approvals and cards of the "all" that follows it.
-func (s *Server) changePodPolicy(ctx context.Context, podID string, next *model.PodBashApprovalPolicy, save func() (model.Pod, error)) (model.Pod, error) {
+// lockPodPolicy makes changes of a Pod's policy one at a time: a slow "off" must
+// not drop the approvals and cards of the "all" that follows it. The wait can be
+// long, so read what is written back only after it, and go on when the client
+// has gone away meanwhile. unlock may be called more than once.
+func (s *Server) lockPodPolicy(podID string) (unlock func()) {
 	mu, _ := s.podPolicyMu.LoadOrStore(podID, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
-	defer mu.(*sync.Mutex).Unlock()
+	return sync.OnceFunc(mu.(*sync.Mutex).Unlock)
+}
+
+// changePodPolicyLocked saves a Pod's new policy with save and then settles its
+// start-up files. The caller holds lockPodPolicy. save gets the context to use:
+// a change that was asked for is made although the client went away.
+func (s *Server) changePodPolicyLocked(ctx context.Context, podID string, next *model.PodBashApprovalPolicy, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
+	ctx = context.WithoutCancel(ctx)
 	before, err := s.deps.Store.GetPod(ctx, podID)
 	if err != nil {
 		return model.Pod{}, err
 	}
-	updated, err := save()
+	updated, err := save(ctx)
 	if err != nil {
 		return updated, err
 	}
@@ -195,14 +203,13 @@ func (s *Server) changePodPolicy(ctx context.Context, podID string, next *model.
 // Turning mode "all" on approves nothing: the owner is asked at once about each
 // start-up file of the running container, and what these have started keeps
 // running. A sleeping Pod is not started for this; its next start asks. Outside
-// of mode "all" nothing is approved and nothing waits. Called by changePodPolicy.
+// of mode "all" nothing is approved and nothing waits. Called by changePodPolicyLocked,
+// with a context that does not end with the request.
 func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, prev, next *model.PodBashApprovalPolicy) {
 	st := s.bootStore()
 	if st == nil || gatesBoot(prev) == gatesBoot(next) {
 		return
 	}
-	// The policy is saved: finish although the client may go away.
-	ctx = context.WithoutCancel(ctx)
 	var asked []string
 	defer func() { s.publishBootApprovalCount(ctx, pod.ID, asked...) }()
 	sb, ok := s.deps.Sandbox.(bootSandbox)
