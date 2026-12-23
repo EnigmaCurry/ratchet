@@ -553,11 +553,14 @@ that label by hand.
 With Compose, a stack is known only by its project name: give every instance on
 a Docker host its own `RATCHET_PROJECT_NAME` (default `ratchet`), or `just
 destroy`, `reset` and `uninstall` act on whichever stack has that name. `destroy`
-and `reset` refuse when that stack was deployed from another directory or serves
-another host than `.env` says; if it is this instance after all (say you moved
-the checkout or changed the host), pass `--force`. They refuse as
-well when the engine fails to list or inspect that stack's containers, or when
-none of them carries a label to tell by. If the stack has no containers, for
+and `reset` look at every container of that stack, and refuse when any of them
+was deployed from another directory or serves another host than `.env` says,
+naming each with its directory: a second checkout with the same project name
+may have replaced only some of them. If all of it is this instance's after all
+(after you moved the checkout, its containers still name the old directory; or
+you changed the host), pass `--force`. They refuse as well when the engine fails
+to list or inspect those containers, or when one carries no label to tell by
+(though if none names a directory, the right host is enough). If the stack has no containers, for
 example after `just uninstall`, they only warn, or name it among the reasons
 when they refuse for another one. The confirmation names the volumes that will
 be deleted (`destroy`) or emptied (`reset`).

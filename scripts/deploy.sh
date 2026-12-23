@@ -588,16 +588,6 @@ select_pod_resources() {
     rm -rf "$tmp"
 }
 
-# compose_label SERVICE KEY — label KEY of the project's SERVICE container, or
-# "" when it has none or there is no such container; fails when the engine
-# cannot list or inspect it.
-compose_label() {
-    local c
-    c="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}')" || return 1
-    c="${c%%$'\n'*}"
-    [[ -z "$c" ]] || pr_label_of container "$c" "$2"
-}
-
 # rule_serves RULE HOST — true when a HostSNI(...) call in a Traefik rule names
 # HOST; there may be several calls, and several hosts in one.
 rule_serves() {
@@ -616,41 +606,53 @@ rule_serves() {
 
 # check_origin — Compose knows a stack only by its project name, so an .env
 # that leaves RATCHET_PROJECT_NAME at another instance's name (or the default)
-# selects that instance. Add a reason to refuse when the deployed stack came
-# from another directory or serves another host than this .env says, or when the
-# engine fails to say. Older engines may lack the directory label: then the host
-# alone decides, and containers with neither are a reason too. Compose puts the
-# directory on every container, so any of them will do when the ratchet one is
-# missing. Without a container (the stack is uninstalled) it only sets
-# ORIGIN_UNKNOWN, for select_compose to show.
+# selects that instance, or a mix of both when each deployed some of it. Look at
+# every container of the project, and add a reason to refuse when one came from
+# another directory or serves another host than this .env says, or when the
+# engine fails to say. Compose puts the directory on every container, so one
+# without it beside others that have it is named too, unless its host is known.
+# Older engines may lack that label altogether: then the host alone decides, and
+# containers with neither are a reason too. Without a container (the stack is
+# uninstalled) it only sets ORIGIN_UNKNOWN, for select_compose to show.
 check_origin() {
-    local dir="" rule="" found=() unread="false" all="" c
-    dir="$(compose_label ratchet com.docker.compose.project.working_dir)" || unread="true"
-    rule="$(compose_label ratchet-edge "traefik.tcp.routers.${PROJECT}.rule")" || unread="true"
-    if [[ -z "$dir" ]]; then
-        all="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}')" || unread="true"
-        while IFS= read -r c; do
-            [[ -n "$c" && -z "$dir" ]] || continue
-            dir="$(pr_label_of container "$c" com.docker.compose.project.working_dir)" || unread="true"
-        done <<< "$all"
+    local all c dir rule dirs="false" rules="false" stray=() bare=() hosts=() unread=() found=()
+    if ! all="$("${ENGINE[@]}" ps -a --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}')"; then
+        all=""
+        unread+=("all of them")
     fi
-    if [[ "$unread" == "false" && -z "$all" && -z "$dir" && -z "$rule" ]]; then
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        if ! dir="$(pr_label_of container "$c" com.docker.compose.project.working_dir)" ||
+            ! rule="$(pr_label_of container "$c" "traefik.tcp.routers.${PROJECT}.rule")"; then
+            unread+=("$c")
+            continue
+        fi
+        if [[ -n "$rule" ]]; then
+            rules="true"
+            rule_serves "$rule" "$TRAEFIK_HOST" || hosts+=("${c} serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
+        fi
+        if [[ -n "$dir" ]]; then
+            dirs="true"
+            pr_same_dir "$dir" "$PWD/deploy" || stray+=("${c} (${dir})")
+        elif [[ -z "$rule" ]]; then
+            bare+=("${c} (origin unknown)")
+        fi
+    done <<< "$all"
+    if [[ -z "$all" && ${#unread[@]} -eq 0 ]]; then
         ORIGIN_UNKNOWN="cannot tell where the ${PROJECT} stack was deployed from or which host it serves (is it uninstalled?); make sure it is this instance's"
         return 0
     fi
-    if [[ -n "$dir" ]] && ! pr_same_dir "$dir" "$PWD/deploy"; then
-        found+=("it was deployed from ${dir}, not ${PWD}/deploy")
+    # With no directory anywhere, a known host speaks for the whole stack.
+    if [[ "$dirs" == "true" || "$rules" == "false" ]]; then stray+=("${bare[@]}"); fi
+    if [[ ${#stray[@]} -gt 0 ]]; then
+        found+=("containers not known to come from this checkout: $(printf '%s\n' "${stray[@]}" | pr_join); this checkout is ${PWD}/deploy")
     fi
-    if [[ -n "$rule" ]] && ! rule_serves "$rule" "$TRAEFIK_HOST"; then
-        found+=("it serves ${rule}, but ${ENV_FILE} says ${TRAEFIK_HOST}")
-    fi
-    if [[ "$unread" == "true" ]]; then
-        found+=("the engine failed to list or inspect its containers, so where it came from cannot be told")
-    elif [[ -z "$dir" && -z "$rule" ]]; then
-        found+=("no label on its containers (${all//$'\n'/, }) tells where it was deployed from or which host it serves")
+    found+=("${hosts[@]}")
+    if [[ ${#unread[@]} -gt 0 ]]; then
+        found+=("the engine failed to list or inspect its containers ($(printf '%s\n' "${unread[@]}" | pr_join)), so where they came from cannot be told")
     fi
     [[ ${#found[@]} -gt 0 ]] || return 0
-    REASONS+=("THE ${PROJECT} STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: $(printf '%s; ' "${found[@]}")if it is another's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project")
+    REASONS+=("THE ${PROJECT} STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: $(printf '%s; ' "${found[@]}")if any of it is another's, set RATCHET_PROJECT_NAME in ${ENV_FILE} to this one's project; if all of it is this one's (say, you moved the checkout or changed the host), --force goes ahead")
 }
 
 # by_hand — the commands to find what select_compose's reasons say would be left.

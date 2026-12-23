@@ -573,6 +573,9 @@ pr_report_left() {
     [[ ${#PR_LEFT[@]} -eq 0 ]]
 }
 
+# pr_join — the stdin lines as one, separated by ", ".
+pr_join() { awk 'NR > 1 { printf ", " } { printf "%s", $0 }'; }
+
 # pr_dedup — de-duplicate stdin lines, keeping order and dropping blanks.
 pr_dedup() { awk 'NF && !seen[$0]++'; }
 

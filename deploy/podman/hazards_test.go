@@ -706,8 +706,8 @@ func TestDestroyKeepsCachesOfUninstalledStack(t *testing.T) {
 // containers with neither are refused too; without any they warn and go on.
 func TestComposeRefusesOtherOrigin(t *testing.T) {
 	const here, ours = "HERE", "HostSNI(`trial.example.com`)"
-	const dirNote, hostNote = "it was deployed from /srv/real/deploy, not", "it serves HostSNI(`real.example.com`"
-	const noLabel = "no label on its containers (ratchet-ratchet-1, ratchet-ratchet-edge-1) tells where it was deployed from"
+	const dirNote, hostNote = "this checkout: ratchet-ratchet-1 (/srv/real/deploy)", "ratchet-ratchet-edge-1 serves HostSNI(`real.example.com`"
+	const noLabel = "this checkout: ratchet-ratchet-1 (origin unknown), ratchet-ratchet-edge-1 (origin unknown)"
 	for name, tc := range map[string]struct {
 		dir, rule string
 		notes     []string // of the mismatches; none: goes ahead
@@ -783,7 +783,7 @@ func TestComposeRefusesOtherOrigin(t *testing.T) {
 // instance's first, whatever else cannot be read or listed; --force prints the
 // same above the prompt. It does not waive a malformed instance id.
 func TestComposeRefusalNamesEveryReason(t *testing.T) {
-	const origin = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: it was deployed from /srv/real/deploy, not"
+	const origin = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: containers not known to come from this checkout: ratchet-ratchet-1 (/srv/real/deploy); this checkout is "
 	for name, tc := range map[string]struct {
 		env    string
 		id     string
@@ -865,6 +865,7 @@ func TestComposeRefusalNamesEveryReason(t *testing.T) {
 func TestComposeUnknownOriginIsNamed(t *testing.T) {
 	const failed = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: "
 	const why = "the engine failed to list or inspect its containers"
+	const stray = "containers not known to come from this checkout: "
 	const absent = "cannot tell where the ratchet stack was deployed from"
 	const nets = "cannot list this instance's networks"
 	stack, edge := res{"container", "ratchet-ratchet-1", ""}, res{"container", "ratchet-ratchet-edge-1", ""}
@@ -880,10 +881,10 @@ func TestComposeUnknownOriginIsNamed(t *testing.T) {
 		"inspect down":                     {[]string{"STUB_INSPECT_DOWN=container ratchet-ratchet-1"}, []res{stack}, failed + why, ""},
 		"only the edge unreadable":         {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-edge-1"}, []res{stack, edge}, failed + why, ""},
 		"unreadable, networks unlisted":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "STUB_LS_FAIL=network"}, []res{stack}, failed + why, nets},
-		"unreadable, edge is another's":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "OTHER_HOST=1"}, []res{stack, edge}, failed + "it serves HostSNI(`real.example.com`)", why},
-		"no label at all":                  {nil, []res{bare}, failed + "no label on its containers (ratchet-phonon-1)", ""},
-		"no label, networks unlisted":      {[]string{"STUB_LS_FAIL=network"}, []res{bare}, failed + "no label on its containers (ratchet-phonon-1)", nets},
-		"a sidecar's label is another's":   {nil, []res{bare, sidecar}, failed + "it was deployed from /srv/real/deploy", ""},
+		"unreadable, edge is another's":    {[]string{"STUB_INSPECT_FAIL=container ratchet-ratchet-1", "OTHER_HOST=1"}, []res{stack, edge}, failed + "ratchet-ratchet-edge-1 serves HostSNI(`real.example.com`)", why},
+		"no label at all":                  {nil, []res{bare}, failed + stray + "ratchet-phonon-1 (origin unknown)", ""},
+		"no label, networks unlisted":      {[]string{"STUB_LS_FAIL=network"}, []res{bare}, failed + stray + "ratchet-phonon-1 (origin unknown)", nets},
+		"a sidecar's label is another's":   {nil, []res{bare, sidecar}, failed + stray + "ratchet-transcribe-1 (/srv/real/deploy), ratchet-phonon-1 (origin unknown)", ""},
 		"not installed":                    {nil, nil, "", ""},
 		"not installed, networks unlisted": {[]string{"STUB_LS_FAIL=network"}, nil, absent, nets},
 	} {
@@ -923,13 +924,72 @@ func TestComposeUnknownOriginIsNamed(t *testing.T) {
 	}
 }
 
-// TestComposeOwnSidecarTellsOrigin (#181): with only a sidecar of this
-// checkout's own stack left, its directory label is enough: no refusal.
-func TestComposeOwnSidecarTellsOrigin(t *testing.T) {
-	o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{resources: []res{{"container", "ratchet-phonon-1", ""}}})
-	o.labels["ratchet-phonon-1"] = "com.docker.compose.project=ratchet\ncom.docker.compose.service=phonon\ncom.docker.compose.project.working_dir=" + composeDirHere + "\n"
-	if _, _, out, err := deployRun(t, o, envFile, "destroy"); err != nil || strings.Contains(out, "warning: cannot tell") {
-		t.Errorf("%v\n%s", err, out)
+// TestComposeLooksAtEveryContainer (#181): instances that share a project name
+// can each have deployed part of a stack. Every container is looked at,
+// whatever the listing order, and each that is not known to come from this
+// checkout is named with its directory; --force prints the same.
+func TestComposeLooksAtEveryContainer(t *testing.T) {
+	const here, real, moved = composeDirHere, "/srv/real/deploy", "/old/place/deploy"
+	const own, theirs = "ratchet.d.rymcg.tech", "real.example.com"
+	type ctr struct{ name, dir, host string }
+	const prefix = "THE ratchet STACK COULD BE ANOTHER INSTANCE'S, and all its data would be deleted: "
+	const stray = prefix + "containers not known to come from this checkout: "
+	for name, tc := range map[string]struct {
+		ctrs []ctr
+		want string // how the first reason starts, "" to go ahead
+	}{
+		"own":                        {[]ctr{{"docker-socket-proxy", here, ""}, {"phonon", here, ""}, {"ratchet", here, ""}, {"ratchet-edge", here, own}}, ""},
+		"own, only the edge left":    {[]ctr{{"ratchet-edge", here, own}}, ""},
+		"own, only a bare edge left": {[]ctr{{"ratchet-edge", "", own}}, ""},
+		"own, only the proxy left":   {[]ctr{{"docker-socket-proxy", here, ""}}, ""},
+		"own, ratchet and edge gone": {[]ctr{{"docker-socket-proxy", here, ""}, {"phonon", here, ""}}, ""},
+		"own, no directories at all": {[]ctr{{"phonon", "", ""}, {"ratchet", "", ""}, {"ratchet-edge", "", own}}, ""},
+		"sidecars, own listed first": {[]ctr{{"a", here, ""}, {"b", real, ""}}, stray + "ratchet-b-1 (" + real + "); this checkout is "},
+		"sidecars, own listed last":  {[]ctr{{"a", real, ""}, {"b", here, ""}}, stray + "ratchet-a-1 (" + real + "); this checkout is "},
+		"another's between own":      {[]ctr{{"a", here, ""}, {"b", real, ""}, {"c", here, ""}}, stray + "ratchet-b-1 (" + real + "); this checkout is "},
+		"taken over, sidecar left":   {[]ctr{{"phonon", real, ""}, {"ratchet", here, ""}, {"ratchet-edge", here, own}}, stray + "ratchet-phonon-1 (" + real + "); this checkout is "},
+		"taken over, bare sidecar":   {[]ctr{{"phonon", "", ""}, {"ratchet", here, ""}, {"ratchet-edge", here, own}}, stray + "ratchet-phonon-1 (origin unknown); this checkout is "},
+		"another's and a bare one":   {[]ctr{{"phonon", "", ""}, {"ratchet", here, ""}, {"transcribe", real, ""}}, stray + "ratchet-transcribe-1 (" + real + "), ratchet-phonon-1 (origin unknown); this checkout is "},
+		"moved checkout": {[]ctr{{"phonon", moved, ""}, {"ratchet", moved, ""}, {"ratchet-edge", moved, own}},
+			stray + "ratchet-phonon-1 (" + moved + "), ratchet-ratchet-1 (" + moved + "), ratchet-ratchet-edge-1 (" + moved + "); this checkout is "},
+		"second edge is another's": {[]ctr{{"ratchet-edge", here, own}, {"ratchet-edge2", here, theirs}}, prefix + "ratchet-ratchet-edge2-1 serves HostSNI(`" + theirs + "`), but "},
+	} {
+		for _, args := range [][]string{{"destroy"}, {"reset"}, {"destroy", "--force"}, {"reset", "--force"}} {
+			t.Run(strings.Join(args, " ")+" "+name, func(t *testing.T) {
+				o, envFile := destroyRun(t, "compose", "inst-a", cleanRun{args: args[1:], stdin: "n\n"})
+				for _, c := range tc.ctrs {
+					n := "ratchet-" + c.name + "-1"
+					o.resources = append(o.resources, res{"container", n, ""})
+					o.labels[n] = "com.docker.compose.project=ratchet\ncom.docker.compose.service=" + c.name + "\n"
+					if c.dir != "" {
+						o.labels[n] += "com.docker.compose.project.working_dir=" + c.dir + "\n"
+					}
+					if c.host != "" {
+						o.labels[n] += "traefik.tcp.routers.ratchet.rule=HostSNI(`" + c.host + "`)\n"
+					}
+				}
+				_, _, out, _ := deployRun(t, o, envFile, args[0])
+				refused := tc.want != "" && len(args) == 1
+				if strings.Contains(out, "[y/N]") == refused || strings.Contains(out, "Refusing to") != refused {
+					t.Errorf("refused want %v:\n%s", refused, out)
+				}
+				if tc.want == "" {
+					if strings.Contains(out, "warning") {
+						t.Errorf("warned about an own stack:\n%s", out)
+					}
+					return
+				}
+				mark := "  * "
+				if !refused {
+					mark = "  warning: "
+				}
+				_, list, _ := strings.Cut(out, mark)
+				list, _, _ = strings.Cut(list, "\n")
+				if !strings.HasPrefix(list, tc.want) || !strings.Contains(list, "you moved the checkout or changed the host), --force goes ahead") {
+					t.Errorf("want first %q:\n%s", tc.want, out)
+				}
+			})
+		}
 	}
 }
 
