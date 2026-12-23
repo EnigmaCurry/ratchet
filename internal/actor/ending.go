@@ -119,6 +119,8 @@ func (e *Engine) endLoopIfEnded(ctx context.Context, botID string) bool {
 		next := model.BotStateSleeping
 		if bot.State == model.BotStateWaitingInput {
 			next = model.BotStateWaitingInput
+		} else if bot.State == model.BotStatePausedBudget {
+			next = model.BotStatePausedBudget
 		}
 		e.setState(ctx, bot.PodID, botID, next, "")
 	}

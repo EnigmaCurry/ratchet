@@ -211,6 +211,22 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.mu.Unlock()
 		}
 
+		// Hold mailbox processing while a durable budget pause is active so
+		// no wake path can retry in a loop until the budget is raised or the
+		// period rolls over.
+		if bp, paused := e.isBotBudgetPaused(ctx, botID); paused {
+			if !bp.ResetAt.IsZero() && !e.now().Before(bp.ResetAt) {
+				_ = e.tryResumeBudgetPausedBot(ctx, *bp, false)
+			}
+			if bp2, stillPaused := e.isBotBudgetPaused(ctx, botID); stillPaused {
+				e.mu.Lock()
+				e.clearRunningLocked(botID)
+				e.mu.Unlock()
+				e.setState(ctx, bp2.PodID, botID, model.BotStatePausedBudget, "Paused: model budget reached")
+				return
+			}
+		}
+
 		ev, err := e.deps.Store.ClaimNextMailbox(ctx, botID)
 		if err != nil || ev == nil {
 			// Re-check under the engine mutex so an event enqueued just before
@@ -231,6 +247,9 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 				}
 				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
 					nextState = model.BotStatePausedHops
+				}
+				if _, bpaused := e.isBotBudgetPaused(ctx, botID); bpaused {
+					nextState = model.BotStatePausedBudget
 				}
 				e.setState(ctx, podID, botID, nextState, "")
 				return
@@ -456,8 +475,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.clearLiveStream(pod.ID, bot.ID)
 			var unavail *model.BotModelUnavailableError
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
-				e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", rerr.Error())
-				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(rerr))
+				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter, turnEv, rerr)
+				measureOnEarlyExit()
+				return
 			} else if errors.As(rerr, &unavail) {
 				targetBotID := bot.ID
 				if bot.IsTask() && bot.ParentBotID != "" {
@@ -499,12 +519,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if ok, overflowNotice, budgetErr := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
 					e.clearLiveStream(pod.ID, bot.ID)
 					if budgetErr != nil {
-						e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", budgetErr.Error())
-						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(budgetErr))
-					} else {
-						e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
-						e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, overflowNotice)
+						e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter, turnEv, budgetErr)
+						return
 					}
+					e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
+					e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, overflowNotice)
 					finishTurnEvents(model.MailboxFailed)
 					return
 				}
@@ -750,9 +769,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				continue
 			}
 			if errors.Is(lerr, model.ErrGrantBudgetExceeded) {
-				e.recordLog("warn", "llm", pod, bot, "Model grant budget exhausted", lerr.Error())
-				e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, formatGrantBudgetExceededNotice(lerr))
-				finishTurnEvents(model.MailboxFailed)
+				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter, turnEv, lerr)
 				measureOnEarlyExit()
 				return
 			}
@@ -1353,6 +1370,12 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 	}
 	cp, err := e.deps.Compactor.Compact(ctx, pod, ctxBot, systemPrefix, overhead)
 	if err != nil {
+		if errors.Is(err, model.ErrGrantBudgetExceeded) {
+			// Post-turn background compaction degrades quietly on budget
+			// exhaustion without pausing the bot (the turn already finished).
+			e.recordLog("warn", "compaction", pod, bot, "Background compaction skipped: shared model budget exhausted", err.Error())
+			return
+		}
 		e.recordLog("error", "compaction", pod, bot, "Context compaction failed", err.Error())
 		return
 	}

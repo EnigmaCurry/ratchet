@@ -357,6 +357,8 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.RecoverInterruptedTurns(ctx)
 	// Expire any overdue pending bash approvals on unlocked Pods immediately at startup.
 	e.SweepExpiredApprovals(ctx)
+	// Resume any budget-paused bots whose period rolled over while offline.
+	e.SweepBudgetPauses(ctx)
 
 	if ctx.Err() == nil && e.wg.TryAdd() {
 		go e.scheduleLoop(ctx)
@@ -364,10 +366,16 @@ func (e *Engine) Start(ctx context.Context) error {
 	if ctx.Err() == nil && e.wg.TryAdd() {
 		go e.approvalExpiryLoop(ctx)
 	}
+	if ctx.Err() == nil && e.wg.TryAdd() {
+		go e.budgetPauseSweepLoop(ctx)
+	}
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
 		for _, id := range ids {
 			if b, berr := e.deps.Store.GetBot(ctx, id); berr == nil && (b.Archived || (b.IsTask() && b.TaskStatus == model.TaskStatusClosed)) {
+				continue
+			}
+			if _, paused := e.isBotBudgetPaused(ctx, id); paused {
 				continue
 			}
 			e.wake(id)
@@ -397,7 +405,9 @@ func (e *Engine) healBotTransientState(ctx context.Context, b model.Bot) {
 	switch b.State {
 	case model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting:
 		next := model.BotStateSleeping
-		if paused, perr := e.deps.Store.ListPausedMailbox(ctx, b.ID); perr == nil && len(paused) > 0 {
+		if _, bpaused := e.isBotBudgetPaused(ctx, b.ID); bpaused {
+			next = model.BotStatePausedBudget
+		} else if paused, perr := e.deps.Store.ListPausedMailbox(ctx, b.ID); perr == nil && len(paused) > 0 {
 			next = model.BotStatePausedHops
 		}
 		_ = e.deps.Store.UpdateBotState(ctx, b.ID, next)
@@ -437,6 +447,21 @@ func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
 			}
 		default: // "once": fire exactly once, then disable.
 			enabled = false
+		}
+		// Never retry schedules in a tight loop while a bot is paused on a
+		// grant budget: skip cron ticks (advancing next_run_at) and defer
+		// one-shot timers until the budget resets.
+		if pause, bpaused := e.isBotBudgetPaused(ctx, sc.BotID); bpaused {
+			if sc.Kind == "cron" {
+				_ = e.deps.Store.UpdateScheduleAfterRun(ctx, sc.ID, nextRun, enabled)
+			} else {
+				deferTo := pause.ResetAt
+				if deferTo.IsZero() || !deferTo.After(now) {
+					deferTo = now.Add(time.Minute)
+				}
+				_ = e.deps.Store.UpdateScheduleAfterRun(ctx, sc.ID, deferTo, true)
+			}
+			continue
 		}
 		if err := e.enqueueTimerEvent(ctx, sc); err == nil {
 			_ = e.deps.Store.UpdateScheduleAfterRun(ctx, sc.ID, nextRun, enabled)
@@ -517,6 +542,18 @@ func (e *Engine) handleMonitorNotice(n model.MonitorNotice) {
 	}
 	if e.isPodLocked(pod) {
 		return
+	}
+	// While a bot is budget-paused, coalesce noisy non-terminal monitor stdout
+	// batches so they never flood mailbox_events or retry in a loop.
+	if _, bpaused := e.isBotBudgetPaused(ctx, bot.ID); bpaused && !n.Exited && !n.TimedOut && !n.RateStopped {
+		if parked, perr := e.deps.Store.ListBudgetPausedMailbox(ctx, bot.ID); perr == nil {
+			sender := "monitor:" + n.MonitorID
+			for _, pev := range parked {
+				if pev.EventType == model.EventMonitor && parseInboxPayload(pev.Payload).Sender == sender {
+					return
+				}
+			}
+		}
 	}
 	content := formatMonitorNotice(n)
 	_, _, _ = e.deliver(ctx, pod, bot, deliverSpec{
@@ -615,6 +652,12 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		CreatedAt:     now,
 	}
 
+	_, budgetPaused := e.isBotBudgetPaused(ctx, bot.ID)
+	targetStatus := model.MailboxPending
+	if budgetPaused && spec.eventType != model.EventUserMessage {
+		targetStatus = model.MailboxPausedBudget
+	}
+
 	if reqID != "" {
 		// Reserve (bot_id, request_id) in mailbox_events BEFORE AppendMessage so
 		// duplicate deliveries never append a second message, publish SSE, or wake
@@ -660,6 +703,15 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 			// either (a) succeeded AppendMessage and failed promotion to 'pending',
 			// or (b) failed both AppendMessage and DeleteAdmittingMailboxEvent.
 			if e.isAdmittingPromotable(enqueued.ID) {
+				if targetStatus == model.MailboxPausedBudget {
+					if err := e.deps.Store.UpdateMailboxStatus(ctx, enqueued.ID, model.MailboxPausedBudget); err != nil {
+						return model.Message{}, model.MailboxEvent{}, err
+					}
+					e.clearAdmittingPromotable(enqueued.ID)
+					enqueued.Status = model.MailboxPausedBudget
+					enqueued.Deduplicated = false
+					return model.Message{}, enqueued, nil
+				}
 				if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
 					return model.Message{}, model.MailboxEvent{}, err
 				}
@@ -696,6 +748,14 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		}
 		e.markAdmittingPromotable(enqueued.ID)
 		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+		if targetStatus == model.MailboxPausedBudget {
+			if err := e.deps.Store.UpdateMailboxStatus(ctx, enqueued.ID, model.MailboxPausedBudget); err != nil {
+				return saved, model.MailboxEvent{}, err
+			}
+			e.clearAdmittingPromotable(enqueued.ID)
+			enqueued.Status = model.MailboxPausedBudget
+			return saved, enqueued, nil
+		}
 		if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
 			return saved, model.MailboxEvent{}, err
 		}
@@ -734,14 +794,16 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		Payload:     payload,
 		ChainID:     spec.chainID,
 		HopCount:    spec.hopCount,
-		Status:      model.MailboxPending,
+		Status:      targetStatus,
 		CreatedAt:   now,
 	}
 	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
 	if err != nil {
 		return saved, model.MailboxEvent{}, err
 	}
-	e.wake(bot.ID)
+	if targetStatus != model.MailboxPausedBudget {
+		e.wake(bot.ID)
+	}
 	return saved, enqueued, nil
 }
 
@@ -812,6 +874,9 @@ func (e *Engine) WakePendingForPod(ctx context.Context, podID string) {
 			if b.Archived {
 				continue
 			}
+			if _, bpaused := e.isBotBudgetPaused(ctx, b.ID); bpaused {
+				continue
+			}
 			if containsString(pending, b.ID) {
 				e.wake(b.ID)
 			}
@@ -820,6 +885,9 @@ func (e *Engine) WakePendingForPod(ctx context.Context, podID string) {
 	if tasks, terr := e.deps.Store.ListTasksByPod(ctx, podID); terr == nil {
 		for _, t := range tasks {
 			if t.Archived || t.TaskStatus == model.TaskStatusClosed {
+				continue
+			}
+			if _, bpaused := e.isBotBudgetPaused(ctx, t.ID); bpaused {
 				continue
 			}
 			if containsString(pending, t.ID) {
@@ -876,6 +944,14 @@ func (e *Engine) SendUserMessageFrom(ctx context.Context, botID, sender, content
 	}
 	if e.isPodLocked(pod) {
 		return model.Message{}, model.ErrPodLocked
+	}
+	if pause, bpaused := e.isBotBudgetPaused(ctx, bot.ID); bpaused {
+		// Opportunistically check if the period just rolled over or the budget
+		// was raised before failing fast.
+		_ = e.tryResumeBudgetPausedBot(ctx, *pause, false)
+		if stillPause, still := e.isBotBudgetPaused(ctx, bot.ID); still {
+			return model.Message{}, grantBudgetExceededErrorFromPause(stillPause)
+		}
 	}
 	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
 		eventType: model.EventUserMessage,
@@ -1175,6 +1251,9 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	if e.isPodLocked(pod) {
 		return nil, model.ErrPodLocked
 	}
+	if pause, bpaused := e.isBotBudgetPaused(ctx, bot.ID); bpaused {
+		return nil, grantBudgetExceededErrorFromPause(pause)
+	}
 	if e.deps.Compactor == nil {
 		return nil, fmt.Errorf("compactor unavailable")
 	}
@@ -1215,7 +1294,10 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		}
 		nextState := model.BotStateSleeping
 		activity := ""
-		if paused, perr := e.deps.Store.ListPausedMailbox(bg, botID); perr == nil && len(paused) > 0 {
+		if _, bpaused := e.isBotBudgetPaused(bg, botID); bpaused {
+			nextState = model.BotStatePausedBudget
+			activity = "Paused: model budget reached"
+		} else if paused, perr := e.deps.Store.ListPausedMailbox(bg, botID); perr == nil && len(paused) > 0 {
 			nextState = model.BotStatePausedHops
 		} else if prevWaiting {
 			nextState = model.BotStateWaitingInput
