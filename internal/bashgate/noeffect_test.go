@@ -61,8 +61,8 @@ func readFirstWords() map[string]string {
 	return words
 }
 
-// readGitActions are the action words of the git subcommands that need one. Where an
-// option can stand in its place, the list begins with "-".
+// readGitActions are the action words of the git subcommands that need one. Where it
+// can be missing, the list begins with "-" and the options that can stand there.
 func readGitActions() map[string]string {
 	actions := map[string]string{}
 	for sub, spec := range gitSubcommandAllowLists {
@@ -71,7 +71,17 @@ func readGitActions() map[string]string {
 		}
 		words := slices.Sorted(maps.Keys(spec.actions))
 		if spec.bare != nil {
-			words = append([]string{"-"}, words...)
+			options := []string{"-"}
+			for _, c := range spec.bare.shortNoArg {
+				options = append(options, "-"+string(c))
+			}
+			for _, long := range slices.Sorted(maps.Keys(spec.bare.longNoArg)) {
+				options = append(options, "--"+strings.TrimPrefix(long, "--"))
+			}
+			if s := spec.bare; s.shortReqArg+s.shortOptArg != "" || len(s.longReqArg)+len(s.longOptArg) > 0 {
+				panic("git " + sub + ": the rules editor knows no options with a value here")
+			}
+			words = append(options, words...)
 		}
 		actions[sub] = strings.Join(words, " ")
 	}
@@ -126,7 +136,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 
 	// Everything on the list asks in every form, and its rules are marked.
 	var marked []string
-	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "git stash drop", "git stash clear", "git remote add", "git worktree add", "hub stash drop", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
+	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "git stash drop", "git stash clear", "git stash -u", "git stash -v", "git stash --porcelain", "git remote -u", "git remote -vu", "git remote --porcelain", "git worktree -v", "git remote add", "git worktree add", "hub stash drop", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",
 		"/usr/bin/env", "./npx", "bash-5.3", "gtimeout", "uv --directory d run", "podman --log-level x unshare", "FOO=1 npx", "'uv' \"run\"", "vim.basic") {
 		for _, end := range []string{"", " a", " --version x", " --help", " a.txt b"} {
 			if p := ParseCommand(cmd + end); !p.Opaque {
@@ -153,7 +163,7 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 			commands = append(commands, f[1])
 		}
 	}
-	commands = append(commands, "git status", "git stash", "git stash -u", "git stash list", "git stash push -m x", "git remote -v", "git remote", "git worktree list", "npm run x", "npm install", "python3 a.py", "python3 --version", "node a.js", "docker builder prune", "docker ps", "mise env", "mise which x", "uv pip list", "bundle env", "bundle install", "gh auth status", "envsubst a", "python3-config --includes", "watchman x", "yarn build", "test -f a")
+	commands = append(commands, "git status", "git stash", "git stash -u", "git stash --", "git remote -vv", "git remote --verbose", "git remote --verb", "git stash list", "git stash push -m x", "git remote -v", "git remote", "git worktree list", "npm run x", "npm install", "python3 a.py", "python3 --version", "node a.js", "docker builder prune", "docker ps", "mise env", "mise which x", "uv pip list", "bundle env", "bundle install", "gh auth status", "envsubst a", "python3-config --includes", "watchman x", "yarn build", "test -f a")
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	var free, from []string
 	used := map[string]bool{}

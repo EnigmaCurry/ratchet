@@ -255,9 +255,9 @@ export const ALWAYS_ASK_COMMANDS = Object.freeze([
 // The only words that do not always ask behind these programs: subcommands, and
 // for interpreters options in the place of the script (readFirstWords in Go,
 // compared by a test). READ_GIT_ACTIONS has the second word of those subcommands of
-// git that need one; "-" stands for any option (readGitActions in Go).
+// git that need one; behind a "-" stand the options they take without one (readGitActions in Go).
 export const READ_GIT_ACTIONS = Object.freeze({
-  "remote": "- get-url show",
+  "remote": "- -v --verbose get-url show",
   "stash": "- list pop push show",
   "worktree": "list",
 });
@@ -381,7 +381,12 @@ function alwaysAsks(pattern) {
   const read = READ_FIRST_WORDS[prog].split(" ");
   if (["git", "hub"].includes(prog) && Object.hasOwn(READ_GIT_ACTIONS, args[0]) && args.length > 1) {
     const actions = READ_GIT_ACTIONS[args[0]].split(" ");
-    return actions.includes(args[1].startsWith("-") ? "-" : args[1]) ? "" : `${prog} ${args[0]} ${args[1]}`;
+    const word = args[1];
+    let known = actions.includes(word);
+    if (word.startsWith("-") && actions.includes("-")) {
+      known = word === "-" || word === "--" || (word.startsWith("--") ? actions.some((a) => a.startsWith(word.split("=")[0])) : [...word.slice(1)].every((c) => actions.includes(`-${c}`)));
+    }
+    return known ? "" : `${prog} ${args[0]} ${word}`;
   }
   if (args[0].startsWith("-") !== read[0].startsWith("-") || read.includes(args[0])) return "";
   return `${prog} ${args[0]}`;

@@ -480,7 +480,7 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
 test("allow rules that can only match commands which always ask are marked", () => {
-  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"]]) {
+  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git stash -u *", "git stash -u"], ["git stash --porcelain *", "git stash --porcelain"], ["git remote -u *", "git remote -u"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"]]) {
     const rule = { action: "allow", pattern };
     assert.equal(noEffectRuleNote(rule), `Has no effect: ${what} always asks, and no rule can allow it.`, pattern);
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
@@ -488,7 +488,7 @@ test("allow rules that can only match commands which always ask are marked", () 
     assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small" hidden/, pattern);
     assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash dr*", "git stash -u *", "git stash push *", "git -C d stash drop *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *"]) {
+  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash dr*", "git stash -u*", "git stash -- *", "git remote -v *", "git stash push *", "git -C d stash drop *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *"]) {
     assert.equal(noEffectRuleNote({ action: "allow", pattern }), null, pattern);
   }
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(noEffectRuleNote(r), null, r.pattern);
