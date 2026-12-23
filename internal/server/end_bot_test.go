@@ -203,6 +203,86 @@ func TestPodDeleteAndResetHoldBots(t *testing.T) {
 	do(http.MethodDelete, path, http.StatusNoContent, "end b1", "end b2", "remove resources", "end b3", "delete pod", "release b1", "release b2", "release b3")
 }
 
+// undoStore's DeletePod does what a case of TestPodRemovalIsUndoneUnlessGone wants.
+type undoStore struct {
+	*store.SQLiteStore
+	deletePod func(podID string) error
+	getErr    error
+}
+
+func (s *undoStore) DeletePod(_ context.Context, podID string) error { return s.deletePod(podID) }
+
+func (s *undoStore) GetPod(ctx context.Context, podID string) (model.Pod, error) {
+	if s.getErr != nil {
+		return model.Pod{}, s.getErr
+	}
+	return s.SQLiteStore.GetPod(ctx, podID)
+}
+
+// TestPodRemovalIsUndoneUnlessGone: whatever goes wrong in a delete, the sandbox
+// takes the Pod again, once; only a Pod known to be gone stays refused.
+func TestPodRemovalIsUndoneUnlessGone(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		undos int
+		del   func(st *undoStore, podID string) error
+	}{
+		{"deleted", 0, func(st *undoStore, id string) error { return st.SQLiteStore.DeletePod(ctx, id) }},
+		{"deleted, with an error", 0, func(st *undoStore, id string) error {
+			return errors.Join(st.SQLiteStore.DeletePod(ctx, id), errors.New("connection lost"))
+		}},
+		{"deleted by another request", 0, func(st *undoStore, id string) error {
+			_ = st.SQLiteStore.DeletePod(ctx, id)
+			return st.SQLiteStore.DeletePod(ctx, id)
+		}},
+		{"not deleted", 1, func(*undoStore, string) error { return errors.New("disk full") }},
+		{"not deleted, nor can it be read", 1, func(st *undoStore, _ string) error {
+			st.getErr = errors.New("disk I/O error")
+			return errors.New("disk full")
+		}},
+		{"panic", 1, func(*undoStore, string) error { panic("in the store") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sq, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sq.Close()
+			pod, err := sq.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := &undoStore{SQLiteStore: sq}
+			st.deletePod = func(id string) error { return tc.del(st, id) }
+			var steps []string
+			step := func(s string) { steps = append(steps, s) }
+			cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+			srv := server.New(server.Deps{
+				Cfg:             cfg,
+				Store:           st,
+				Sandbox:         stepSandbox{newFakeSandbox(), step, func() {}},
+				AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+				UserFromContext: auth.UserFromContext,
+				UIHandler:       ui.Handler(),
+			})
+			func() {
+				defer func() { _ = recover() }() // as net/http does
+				req := httptest.NewRequest(http.MethodDelete, "/api/pods/"+pod.ID, nil)
+				req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+				srv.ServeHTTP(httptest.NewRecorder(), req)
+			}()
+			want := []string{"remove resources"}
+			for range tc.undos {
+				want = append(want, "undo removal")
+			}
+			if !slices.Equal(steps, want) {
+				t.Errorf("steps %q, want %q", steps, want)
+			}
+		})
+	}
+}
+
 // TestArchivedBotRefusesSecretAndAnswer: 409 with a message that says what to
 // do, without reaching the engine; also when the bot is archived only after the
 // handler looked.

@@ -2095,22 +2095,27 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	s.ClosePodPreviewTunnels(pod.ID)
 	s.ClosePodCDPSessions(pod.ID)
 	s.closePodSpeech(pod.ID)
+	gone := false
 	if s.deps.Sandbox != nil {
+		// This makes the sandbox refuse the Pod. Unless the Pod is known to be
+		// gone in the end (also after a panic), that is undone: one still there
+		// would be refused until the next restart.
+		defer func() {
+			if undoer, ok := s.deps.Sandbox.(podRemovalUndoer); ok && !gone {
+				undoer.UndoPodRemoval(pod)
+			}
+		}()
 		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
 	}
 	s.purgePodTTSSummaries(ctx, pod.ID)
 	s.endPodBots(ctx, pod.ID, held) // one created meanwhile
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
+	gone = err == nil || s.podGone(pod.ID)
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
 	s.closePodSpeech(pod.ID)
 	if err != nil {
-		if undoer, ok := s.deps.Sandbox.(podRemovalUndoer); ok {
-			if _, gerr := s.deps.Store.GetPod(context.WithoutCancel(ctx), pod.ID); gerr == nil {
-				undoer.UndoPodRemoval(pod)
-			}
-		}
 		return err
 	}
 	if s.deps.Matrix != nil {
