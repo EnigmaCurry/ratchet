@@ -240,7 +240,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 			Command:          cmd,
 			Action:           ActionAsk,
 			MatchedRuleIndex: -1,
-			why:              say("Non-human wake requires approval for commands with shell variables or substitutions."),
+			why:              say("Non-human wake requires approval for commands with a variable, substitution, wildcard or braces outside of quotes, or a variable in double quotes. Put single quotes around a word that is meant as it stands; then an allow rule can cover the command."),
 		}
 	}
 

@@ -273,3 +273,14 @@ func TestShortenedOptions(t *testing.T) {
 		t.Errorf("only %d forms", n)
 	}
 }
+
+// TestTimerCardSaysToQuote: a rule can free the quoted form of what the card is about.
+func TestTimerCardSaysToQuote(t *testing.T) {
+	own := model.BashApprovalRule{Action: "allow", Pattern: "docker ps --format '{{.Names}}'"}
+	if d := engineAsks(t, NewRuleEngine(), "docker ps --format {{.Names}}", false, own); d.Action != ActionAsk || !strings.Contains(d.Reason, "Put single quotes around a word that is meant as it stands; then an allow rule can cover the command.") {
+		t.Errorf("%s: %s", d.Action, d.Reason)
+	}
+	if d := engineAsks(t, NewRuleEngine(), own.Pattern, false, own); d.Action != ActionAllow {
+		t.Errorf("%s: %s", d.Action, d.Reason)
+	}
+}
