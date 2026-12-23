@@ -44,7 +44,7 @@ var readingForms = []string{
 	"fd", "fd -e go x", "fd -tf -d 2 . src", "fd -e x", "fd --extension go", "fd --exclude x", "rg a", "rg -n --pretty a .", "rg -x a", "rg \"$P\" .",
 	"tree -L 2", "tree -a src", "less a", "less -R a", "file a", "file -b --mime-type a", "file --mime a", "ss -tlnp", "ss -H -t", "journalctl -u x -n 5", "eslint src", "eslint --fix-dry-run src",
 	"openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a", "openssl sha256 a", "openssl enc -base64 -in a", "openssl list -providers", "openssl verify -CAfile a b", "openssl -version", "less +G a", "less +20 a", "less ++F a", "less -NRSXFi a", "less -j5 -x4 -z-4 a", "less --no-init --chop-long-lines -- a", "less -", "less -LV", "zless a", "pager -R a",
-	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls", "docker", "docker container", "docker --version", "docker --context=x ps", "docker --context x -D images", "docker pull a", "docker stop c", "docker restart c", "docker rmi a", "docker network create n", "docker volume ls", "docker logs \"$C\"", "docker ps -aq --no-trunc --filter name=x", "docker logs -fn50 c", "docker ps --format {{.Names}}", "docker inspect -f {{.State.Status}} c", "docker logs -f --tail=5 c", "docker rm -fv c", "podman images -n --format json", "docker stats --no-stream", "podman pod ps", "podman image exists a",
+	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c", "docker container ls", "docker", "docker container", "docker --version", "docker --context=x ps", "docker --context x -D images", "docker pull a", "docker stop c", "docker restart c", "docker rmi a", "docker network create n", "docker volume ls", "docker logs \"$C\"", "docker ps -aq --no-trunc --filter name=x", "docker logs -fn50 c", "docker ps --format {{.Names}}", "docker inspect --format={{.Id}} c", "kubectl get po -o={.items}", "docker inspect -f {{.State.Status}} c", "docker logs -f --tail=5 c", "docker rm -fv c", "podman images -n --format json", "docker stats --no-stream", "podman pod ps", "podman image exists a",
 	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
 	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
 	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 ./a.db 'select 1'", "sqlite3 ../b/a.db 'select a.b from a'", "sqlite3 .a.db 'select 1'", "sqlite3 .data.db", "sqlite3 --readonly --safe -json a.db 'select 1'", "sqlite3 my.db 'select x from t where f = 1.5'", "sqlite3 a.sqlite 'select t.name from t'", "sqlite3 a.db 'pragma user_version;'", "sqlite3 -header -csv a.db 'select 1'",
@@ -99,7 +99,7 @@ func TestWordsThatBecomeMany(t *testing.T) {
 		progs = append(progs, prog)
 	}
 	progs = append(progs, "cargo build", "cargo test", "kubectl get po", "kubectl logs", "kubectl kustomize", "kubectl cluster-info dump")
-	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "\\-o}", "\\-*", "\\{$X,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X", "[-]-exec", "[-]o", "?", "?-exec", "-*", "-?", "--*c", "[a-z].go", "-- [-]x", "{-,a}*"}
+	many := []string{"{--exec,touch}", "{-o,f}", "-{x,o}", "--{pre,out}=f", "\"\"{-o,f}", "\"$X\"{,f}", "{a,b}", "\\-{o,f}", "--{a..b}={.x}", "\\-*", "\\{$X,f}", "-\\\n{o,f}", "$X", "${X}", "${X:-a}", "$(ls)", "`ls`", "a$X", "--color=$X", "\"$@\"", "\"${X[@]}\"", "$*", "-- $X", "-e $X", "[-]-exec", "[-]o", "?", "?-exec", "-*", "-?", "--*c", "[a-z].go", "-- [-]x", "{-,a}*"}
 	one := []string{"\"$X\"", "\"${X}\"", "\"$(ls)\"", "a\"$X\"", "src/\"$X\"/a", "src/{a,b}", "src/{a,b}/*.go", "-- \"$X\"", "'{-o,f}'", "'$X'", "*", "*.go", "src/*.go", "./[-]x", "./?", "a?", "a[-]", "'[-]x'", "\\?a", "\"-*\"", "\\{-o,f}", "\\{a,b}", "\\[a]*", "\\?*", "\\[a]{b,c}", "{{.Names}}", "{.items}", "{a}"}
 	for _, prog := range progs {
 		for _, w := range many {
@@ -133,7 +133,7 @@ func TestManyWordsAdvice(t *testing.T) {
 		{`rg "$@"`, "also in double quotes, and one of them an option that starts a program or writes a file; the gate does not check what that does. Write the words out.", "rg a b"},
 		{`cargo test -- "$@"`, "does. Write the words out.", "cargo test -- a b"},
 		{"rg foo {src,web}", "does. Write the words out, or put quotes around them if the braces are meant as they stand.", "rg foo src web"},
-		{"kubectl get po -o={.items}", "or put quotes around them if the braces are meant as they stand.", "kubectl get po -o='{.items}'"},
+		{"kubectl get po -o={.items,.kind}", "or put quotes around them if the braces are meant as they stand.", "kubectl get po -o='{.items}'"},
 		{"rg foo ?.go", "does. Write ./ in front of it for file names, or put quotes around it if it is meant as it stands.", "rg foo ./?.go"},
 		{"rg -g*.go foo", "does. Put quotes around it if it is meant as it stands, or write ./ in front of it for file names.", "rg -g'*.go' foo"},
 	} {

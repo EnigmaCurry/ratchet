@@ -141,8 +141,8 @@ func manyWords(prog string, words []parsedWord) cardtext.Text {
 		case w.hasUnquotedExp:
 			return say("%s with a variable or substitution (%s) that can become several words, also an option that starts a program or writes a file; %s. Write it in double quotes, then it stays one word", progText(prog), word(w.text), unchecked)
 		case w.fixedStart:
-		case w.hasBrace && strings.HasPrefix(w.text, "{") && !strings.Contains(w.text, ",") && !strings.Contains(w.text, ".."):
-			// {{.Names}}: without a comma or two dots bash leaves braces as they are.
+		case w.hasBrace && !strings.Contains(w.text, ",") && !strings.Contains(w.text, ".."):
+			// {{.Names}}, --format={{.ID}}: without a comma or two dots bash leaves braces as they are.
 		case w.hasBrace && (w.text == "" || strings.ContainsRune("-{$", rune(w.text[0]))):
 			return say("%s with braces (%s) that can become an option that starts a program or writes a file; %s. Write the words out, or put quotes around them if the braces are meant as they stand", progText(prog), word(w.text), unchecked)
 		case w.hasUnquotedGlob && strings.HasPrefix(w.text, "-"):

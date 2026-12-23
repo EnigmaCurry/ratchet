@@ -1,0 +1,127 @@
+package bashgate
+
+import (
+	"bytes"
+	"math/rand"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// One word made mostly of braces. When it runs unasked, bash may not make a word of
+// it that begins with -, nor several words unless all begin with the same character.
+func TestBracesStayOneWord(t *testing.T) {
+	secs, _ := strconv.Atoi(os.Getenv("BRACES_SECS"))
+	if secs == 0 {
+		secs = 3
+	}
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	glue := []string{"{", "{", "{", "}", "}", "}", ",", ",", "..", "..", ".", `\{`, `\}`, `\,`, `","`, "','", `"{"`, `'}'`, `".."`, `.\.`, `'.'.`, ".\\\n.", ".''.", ",\\\n", "''", `""`, `\`, "-", "-", "--", `\-`, "'-'", "x", "a", "1", "3", "z", "0", "-1",
+		"{{.Names}}", "{.items[0]}", "{{json}}", "{a}", "{b,c}", "{1..3}", "{a..c..2}", "{-,x}", "{,}", "{-1..-3}", "{+1..2}", "{01..3}", "{a..-}", "{}", "{@}", "{*}", "{?}", "{[a,b]}", "[,]", "[a,-]", "*", "?", "[!a]", "~", "~/", "~+", "@", "!", "#", "=", ":", "+", "$", `"$C"`, `{"$C"}`, `{"$(echo a,-b)"}`, "{\"`echo a,-b`\"}", `"${C}"`, `{"$S"}`, `"$(echo ,)"`, `"$(echo ..)"`,
+		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "@(a,-b)", "+(-)", "!(a)"}
+	names := strings.Fields("fd rg less tree file cargo kubectl docker podman journalctl eslint openssl")
+	pre := map[string]string{"docker": " ps ", "podman": " ps ", "openssl": " x509 ", "cargo": " test ", "kubectl": " get "}
+	var cmds []string
+	made, multi := 0, 0
+	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end) && len(cmds) < 25000; made++ {
+		n := names[r.Intn(len(names))]
+		var b strings.Builder
+		for k := 1 + r.Intn(9); k > 0; k-- {
+			b.WriteString(glue[r.Intn(len(glue))])
+		}
+		w := b.String()
+		if !strings.ContainsAny(w, "{}") {
+			continue
+		}
+		sp := pre[n]
+		if sp == "" {
+			sp = " "
+		}
+		if c := n + sp + w; g15decide(c, true, nil).Action == ActionAllow || os.Getenv("BRACES_CONTROL") != "" && !ParseCommand(c).Opaque {
+			cmds = append(cmds, c)
+		}
+	}
+	for _, env := range [][]string{{"LC_ALL=C.UTF-8"}, {"LC_ALL=C"}} {
+		var in bytes.Buffer
+		in.WriteString("cd \"$1\" || exit 1; touch -- a b x -x --pre -- , .. '{a}' '{-x}' '{a,-b}' ',-x' '{x' '}' '{.Names}'; C='a,-b'; S='1..3'; set -- 'q,-r' s\ncommand_not_found_handle() { :; }\n")
+		for _, n := range names {
+			in.WriteString(n + "() { printf '%s\\0' " + n + " \"$@\" >&9; printf '\\n\\0' >&9; }\n")
+		}
+		for i, c := range cmds {
+			in.WriteString("printf '\\1%d\\1' " + strconv.Itoa(i) + " >&9; ( eval '" + strings.ReplaceAll(c, "'", `'\''`) + "'; wait ) </dev/null >/dev/null 2>&1\n")
+		}
+		dir := t.TempDir()
+		out, _ := os.Create(dir + "/out")
+		cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", t.TempDir())
+		cmd.Stdin, cmd.Env = &in, append([]string{"HOME=/h", "PATH=/nonexistent"}, env...)
+		cmd.ExtraFiles = []*os.File{out}
+		if err := cmd.Run(); err != nil {
+			t.Log(err)
+		}
+		raw, _ := os.ReadFile(dir + "/out")
+		res, seen := make([]string, len(cmds)), 0
+		for f := strings.Split(string(raw), "\x01"); len(f) > 2; f = f[2:] {
+			i, err := strconv.Atoi(f[1])
+			if err != nil || i >= len(cmds) {
+				t.Fatalf("odd output %q", f[1])
+			}
+			res[i], seen = f[2], seen+1
+		}
+		if seen != len(cmds) {
+			t.Fatalf("%d results for %d commands", seen, len(cmds))
+		}
+		bad, live, begin, star, quoted := 0, 0, 0, 0, 0
+		for i, c := range cmds {
+			for _, call := range strings.Split(res[i], "\x00\n\x00") {
+				ws := strings.Split(call, "\x00")
+				if call == "" {
+					continue
+				}
+				live++
+				from := 1
+				if pre[ws[0]] != "" {
+					from = 2
+				}
+				if len(ws) <= from {
+					continue
+				}
+				ws = ws[from:]
+				wrong := false
+				word := strings.TrimLeft(strings.TrimSpace(strings.SplitN(c, " ", 2)[1]), " ")
+				if p := strings.TrimSpace(pre[strings.Fields(c)[0]]); p != "" {
+					word = strings.TrimSpace(strings.TrimPrefix(word, p))
+				}
+				typed := strings.TrimLeft(strings.ReplaceAll(word, "\\\n", ""), `'"\`) // an option that stands there as such is not hidden
+				for _, w := range ws {
+					wrong = wrong || strings.HasPrefix(w, "-") && (len(ws) > 1 || !strings.HasPrefix(typed, "-")) || len(ws) > 1 && (w == "" || ws[0] == "" || w[0] != ws[0][0])
+				}
+				if strings.HasPrefix(ws[0], "{") {
+					begin++
+				}
+				if len(ws) > 1 {
+					multi++
+				}
+				if !wrong {
+					continue
+				}
+				if s := strings.NewReplacer("''", "", `""`, "", "\\\n", "").Replace(word); strings.HasPrefix(s, "*") {
+					star++ // stated limit
+					continue
+				} else if strings.HasPrefix(s, `"$`) || strings.HasPrefix(s, "\"`") {
+					quoted++ // stated limit: a word that begins with a quoted variable
+					if quoted <= 3 {
+						t.Logf("quoted start: %q is %q", c, ws)
+					}
+					continue
+				}
+				if bad++; bad <= 20 {
+					t.Errorf("%v %q is %q", env, c, ws)
+				}
+			}
+		}
+		t.Logf("%v: %d made, %d allowed, %d calls run in bash, %d begin with a brace, %d became several, limits: %d leading *, %d quoted start; %d wrong", env, made, len(cmds), live, begin, multi, star, quoted, bad)
+	}
+}
