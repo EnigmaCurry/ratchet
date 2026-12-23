@@ -54,7 +54,7 @@ func destroyRun(t *testing.T, runtime, id string, o cleanRun) (cleanRun, string)
 // imageRef is how runtime's engine lists the image name.
 func imageRef(runtime, name string) string {
 	if runtime == "podman" {
-		return "localhost/" + name
+		return "docker.io/library/" + name
 	}
 	return name
 }
@@ -66,7 +66,7 @@ func TestDeployDestroySharedEngine(t *testing.T) {
 	for _, runtime := range []string{"compose", "podman"} {
 		t.Run(runtime, func(t *testing.T) {
 			o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
-				resources: twoInstances("inst-a", "inst-b"),
+				resources: twoInstances("inst-a", "inst-ab"),
 				uses:      map[string][]string{"ratchet-pod-a-1": {"ratchet-pod-img-a-1:latest"}},
 			})
 			removed, kept, out, err := deployRun(t, o, envFile, "destroy")
@@ -99,7 +99,7 @@ func TestDeployDestroyUnknownID(t *testing.T) {
 	for _, runtime := range []string{"compose", "podman"} {
 		for _, envID := range []string{"", "inst-a"} {
 			t.Run(runtime+" env="+envID, func(t *testing.T) {
-				res := twoInstances("inst-a", "inst-b")
+				res := twoInstances("inst-a", "inst-ab")
 				o, envFile := destroyRun(t, runtime, "", cleanRun{resources: res})
 				if envID != "" {
 					envFile += "RATCHET_INSTANCE_ID=" + envID + "\n"
@@ -130,7 +130,7 @@ func TestDeployResetRemovesImages(t *testing.T) {
 	for _, runtime := range []string{"compose", "podman"} {
 		t.Run(runtime, func(t *testing.T) {
 			o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
-				resources: twoInstances("inst-a", "inst-b"),
+				resources: twoInstances("inst-a", "inst-ab"),
 				uses:      map[string][]string{"ratchet-pod-a-1": {"ratchet-pod-img-a-1:latest"}},
 			})
 			removed, _, out, err := deployRun(t, o, envFile, "reset")
@@ -144,7 +144,7 @@ func TestDeployResetRemovesImages(t *testing.T) {
 			}
 
 			o, envFile = destroyRun(t, runtime, "inst-a", cleanRun{
-				resources: twoInstances("inst-a", "inst-b"),
+				resources: twoInstances("inst-a", "inst-ab"),
 				uses:      map[string][]string{"ratchet-pod-b-1": {"ratchet-pod-img-a-1:latest"}},
 			})
 			removed, _, out, err = deployRun(t, o, envFile, "reset")
@@ -154,7 +154,7 @@ func TestDeployResetRemovesImages(t *testing.T) {
 			}
 
 			o, envFile = destroyRun(t, runtime, "", cleanRun{
-				resources: twoInstances("inst-a", "inst-b"), stubData: t.TempDir()})
+				resources: twoInstances("inst-a", "inst-ab"), stubData: t.TempDir()})
 			removed, _, out, err = deployRun(t, o, envFile, "reset")
 			if err != nil || len(removed) != 0 || !strings.Contains(out, "--filter label=ratchet.instance=ID") {
 				t.Errorf("unknown id: %v, removed %v\n%s", err, removed, out)
@@ -175,7 +175,7 @@ func TestCleanRemovesImages(t *testing.T) {
 			data = instance(t, id, nil)
 		}
 		removed, _, out, err := runCleanWith(t, cleanRun{
-			resources: twoInstances("inst-a", "inst-b"), uses: uses, tools: baseTools, dataDir: data, args: []string{arg}})
+			resources: twoInstances("inst-a", "inst-ab"), uses: uses, tools: baseTools, dataDir: data, args: []string{arg}})
 		if err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
@@ -183,12 +183,12 @@ func TestCleanRemovesImages(t *testing.T) {
 	}
 	removed, out := run("inst-a", nil, "--yes")
 	expectSet(t, "full wipe removed", removed, mineRemoved...)
-	if !strings.Contains(out, "podman image rm localhost/ratchet-pod-img-old:latest\n") {
+	if !strings.Contains(out, "podman image rm docker.io/library/ratchet-pod-img-old:latest\n") {
 		t.Errorf("no hint for the unlabelled image:\n%s", out)
 	}
 	removed, out = run("inst-a", inUse, "--yes")
 	expectSet(t, "image in use, removed", removed, mineRemoved[:4]...)
-	if !strings.Contains(out, "could not remove image localhost/ratchet-pod-img-a-2:latest") {
+	if !strings.Contains(out, "could not remove image docker.io/library/ratchet-pod-img-a-2:latest") {
 		t.Errorf("in-use image not named:\n%s", out)
 	}
 	removed, _ = run("inst-a", nil, "--keep-data")
@@ -204,7 +204,7 @@ func TestDeployDestroyImageFailures(t *testing.T) {
 	for _, runtime := range []string{"compose", "podman"} {
 		t.Run(runtime, func(t *testing.T) {
 			o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
-				resources: twoInstances("inst-a", "inst-b"),
+				resources: twoInstances("inst-a", "inst-ab"),
 				uses:      map[string][]string{"ratchet-pod-b-1": {"ratchet-pod-img-a-1:latest"}},
 			})
 			removed, _, out, err := deployRun(t, o, envFile, "destroy")
@@ -219,13 +219,31 @@ func TestDeployDestroyImageFailures(t *testing.T) {
 			}
 
 			o, envFile = destroyRun(t, runtime, "inst-a", cleanRun{
-				resources: twoInstances("inst-a", "inst-b"), env: []string{"STUB_IMAGE_LS_FAIL=1"}})
+				resources: twoInstances("inst-a", "inst-ab"), env: []string{"STUB_IMAGE_LS_FAIL=1"}})
 			removed, _, out, err = deployRun(t, o, envFile, "destroy")
 			if err != nil || !strings.Contains(out, "cannot list images") {
 				t.Fatalf("%v\n%s", err, out)
 			}
 			expectSet(t, "removed", removed, mineRemoved[:3]...)
 		})
+	}
+}
+
+// TestDeployImageRegistries: the images are recognised under any registry or
+// path the engine lists them under.
+func TestDeployImageRegistries(t *testing.T) {
+	for _, prefix := range []string{"", "localhost/", "docker.io/library/", "localhost:5000/team/"} {
+		for _, runtime := range []string{"compose", "podman"} {
+			t.Run(runtime+" "+prefix, func(t *testing.T) {
+				o, envFile := destroyRun(t, runtime, "inst-a", cleanRun{
+					resources: twoInstances("inst-a", "inst-ab"), env: []string{"STUB_PREFIX=" + prefix}})
+				removed, _, out, err := deployRun(t, o, envFile, "destroy")
+				if err != nil || !strings.Contains(out, "image rm "+prefix+"ratchet-pod-img-old:latest\n") {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				expectSet(t, "removed", removed, mineRemoved...)
+			})
+		}
 	}
 }
 

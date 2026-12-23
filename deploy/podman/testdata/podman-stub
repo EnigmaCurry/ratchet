@@ -4,7 +4,8 @@
 # kind being container, network, volume or image; uses/<container> lists the
 # volumes a container mounts and the image it runs, one a line (for ps
 # --filter volume=, and image rm, which refuses an image in use); as podman,
-# images are listed under localhost/; every
+# images are listed under docker.io/library/, where its Docker API puts the
+# short names Ratchet builds ($STUB_PREFIX overrides that); every
 # removal is appended to $STUB_STATE/removed as "<kind> <name>"; labels/<name>
 # holds a resource's other labels as KEY=VALUE lines. As docker (same stub),
 # `compose ... run ... --entrypoint cat|sh ratchet ...` and
@@ -97,16 +98,17 @@ compose() { # args after "compose"
 }
 image() { # ls|inspect|rm args...
     local op="$1" f n prefix=""; shift
-    [[ "$(basename "$0")" == podman ]] && prefix="localhost/"
+    [[ "$(basename "$0")" == podman ]] && prefix="docker.io/library/"
+    prefix="${STUB_PREFIX-$prefix}"
     case "$op" in
         ls)
             [[ -z "${STUB_IMAGE_LS_FAIL:-}" ]] || { echo "podman-stub: image ls failed" >&2; exit 1; }
             for f in "$S/image"/*; do [[ ! -e "$f" ]] || echo "$prefix$(basename "$f")"; done ;;
-        inspect) n="$(last "$@")"; set -- "${@:1:$#-1}" "${n#localhost/}"; inspect image "$@" ;;
+        inspect) n="$(last "$@")"; set -- "${@:1:$#-1}" "${n##*/}"; inspect image "$@" ;;
         rm)
             for n in "$@"; do
                 [[ "$n" != -* ]] || { echo "podman-stub: image rm flag $n" >&2; exit 99; }
-                n="${n#localhost/}"
+                n="${n##*/}"
                 for f in "$S/uses"/*; do
                     if [[ -e "$f" && -e "$S/container/$(basename "$f")" ]] && grep -qxF "$n" "$f"; then
                         echo "podman-stub: image $n is in use by $(basename "$f")" >&2; exit 2

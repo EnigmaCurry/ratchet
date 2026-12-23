@@ -286,20 +286,25 @@ pr_note_env_id() {
     fi
 }
 
-# pr_select_images ID — set PR_IMGS to the extra-packages images
-# (ratchet-pod-img-*) labelled ratchet.instance=ID; none when ID is empty.
-# Both the name and the label must match: an image built FROM one of these
-# inherits the label. Unlabelled ones (built before the label, by any
-# instance) are left, and named in a one-line hint.
+# pr_select_images ID — set PR_IMGS to the extra-packages images labelled
+# ratchet.instance=ID; none when ID is empty. They are named
+# ratchet-pod-img-* under whatever registry or path the engine lists (Docker
+# the bare name, Podman docker.io/library/ for a build through its Docker API
+# and localhost/ for one of its own), so only the last path component counts,
+# as in the control plane's isDerivedPodImageTag. Both the name and the label
+# must match: an image built FROM one of these inherits the label. Unlabelled
+# ones (built before the label, by any instance) are left, and named in a
+# one-line hint.
 pr_select_images() {
-    local id="$1" refs ref label unlabelled=()
+    local id="$1" refs ref repo label unlabelled=()
     PR_IMGS=()
     if ! refs="$("${ENGINE[@]}" image ls --format '{{.Repository}}:{{.Tag}}')"; then
         echo "  cannot list images: leaving any ratchet-pod-img-* images"
         return 0
     fi
     while IFS= read -r ref; do
-        [[ "$ref" =~ ^(localhost/)?ratchet-pod-img-[^/:]+:[^/:]+$ && "$ref" != *"<none>" ]] || continue
+        repo="${ref%:*}"
+        [[ "${repo##*/}" == ratchet-pod-img-?* && "$ref" != *"<none>" ]] || continue
         if ! label="$("${ENGINE[@]}" image inspect --format "{{index .Config.Labels \"${POD_INSTANCE_LABEL}\"}}" "$ref" 2>/dev/null)"; then
             echo "  keeping image $ref: cannot read its labels"
         elif [[ -z "$label" || "$label" == "<no value>" ]]; then
