@@ -297,9 +297,11 @@ Next steps, for a system service (see "Option A" in docs/setup.md):
        usermod -aG docker ratchet
        install -d -o ratchet -g ratchet -m 750 %[2]s
        chown -R ratchet:ratchet %[2]s
-  2. Check the setup as that user (not as root, which would own the new database):
+  2. Build the Pod sandbox image:
+       ratchet sandbox build
+  3. Check the setup as that user (not as root, which would own the new database):
        systemd-run --collect --pipe --wait --uid=ratchet -p EnvironmentFile=%[1]s /usr/local/bin/ratchet doctor
-  3. Install and start the service:
+  4. Install and start the service:
        ratchet service systemd --env-file %[1]s --output /etc/systemd/system/ratchet.service
        systemctl daemon-reload
        systemctl enable --now ratchet
@@ -308,9 +310,11 @@ Next steps, for a system service (see "Option A" in docs/setup.md):
 	}
 	fmt.Fprintf(out, `
 Next steps:
-  1. Check the setup:
+  1. Build the Pod sandbox image:
+       ratchet sandbox build
+  2. Check the setup:
        ratchet --env-file %[1]s doctor
-  2. Install and start a systemd --user service:
+  3. Install and start a systemd --user service:
        mkdir -p ~/.config/systemd/user
        ratchet service systemd --user --env-file %[1]s --output ~/.config/systemd/user/ratchet.service
        systemctl --user daemon-reload

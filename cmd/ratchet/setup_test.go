@@ -388,6 +388,54 @@ func TestMainPassesEnvFileToService(t *testing.T) {
 	}
 }
 
+// TestInitNextStepsMatchGuide: the printed commands are those of "Option A" in
+// docs/setup.md, in its order. Left out are the steps up to init itself and the
+// acme-dns check on the guide's side, and the foreground alternative on init's.
+func TestInitNextStepsMatchGuide(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/setup.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, optionA, ok := strings.Cut(string(raw), "\n## Option A")
+	if !ok {
+		t.Fatal("no Option A in docs/setup.md")
+	}
+	blocks := strings.Split(optionA, "```")
+	if len(blocks) < 4 {
+		t.Fatal("Option A has fewer than two code blocks")
+	}
+	guide := func(block string) (cmds []string) {
+		block = strings.ReplaceAll(strings.TrimPrefix(block, "bash\n"), "\\\n", "")
+		for _, line := range strings.Split(block, "\n") {
+			line = strings.Join(strings.Fields(line), " ")
+			if line == "" || line[0] == '#' || strings.HasPrefix(line, "ratchet init ") || strings.HasSuffix(line, " acme-dns check") {
+				continue
+			}
+			cmds = append(cmds, line)
+		}
+		return cmds
+	}
+	printed := func(root bool, envFile string) (cmds []string) {
+		var out bytes.Buffer
+		printNextSteps(&out, root, envFile, "/var/lib/ratchet")
+		for _, line := range strings.Split(out.String(), "\n") {
+			cmd, ok := strings.CutPrefix(line, "       ")
+			if ok && !strings.HasSuffix(cmd, " serve") {
+				cmds = append(cmds, strings.ReplaceAll(cmd, "/HOME/", "~/"))
+			}
+		}
+		return cmds
+	}
+	for name, tc := range map[string]struct{ guide, printed []string }{
+		"root": {guide(blocks[1]), printed(true, "/etc/ratchet/ratchet.env")},
+		"user": {guide(blocks[3]), printed(false, "/HOME/.local/share/ratchet/ratchet.env")},
+	} {
+		if g, p := strings.Join(tc.guide, "\n"), strings.Join(tc.printed, "\n"); g != p || g == "" {
+			t.Errorf("%s: the guide has\n%s\n\ninit prints\n%s", name, g, p)
+		}
+	}
+}
+
 func TestRunDoctorChecks(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{
