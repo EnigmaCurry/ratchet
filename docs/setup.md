@@ -446,7 +446,10 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   no longer demands the API key `""` when you set none; and with
   `RATCHET_AUTH_MODE=dev`, a `RATCHET_DEV_USER` with such characters becomes a
   different user name (the old one included the quotes), so it no longer sees that
-  account's Pods.
+  account's Pods. Pods that were already in bash approval mode `all` hold back
+  `/workspace/etc/bootstrap.sh` and their autostart services after this upgrade,
+  until the Pod owner approves them (the shield on the Pod, or **Startup files**
+  in its Container tab).
 - **Instance state** persists in `~/.local/share/ratchet-podman/data` (SQLite
   DB, TLS cert, blobs); the Phonon model caches in the `ratchet-phonon-cache`
   volume and STT weights in `ratchet-hf-cache`. `--data-dir` moves the state
