@@ -168,13 +168,13 @@ ask	RUST_BACKTRACE=1 cargo test
 ask	RUST_LOG=debug cargo run
 run	cargo clippy --all-targets
 run	docker ps
-run	docker build -t x .
-run	docker run --rm -it alpine sh
-run	docker compose up -d
-run	docker compose logs --tail 50 web
-run	docker exec web ls /app
+ask	docker build -t x .
+ask	docker run --rm -it alpine sh
+ask	docker compose up -d
+ask	docker compose logs --tail 50 web
+ask	docker exec web ls /app
 run	podman images
-run	podman run --rm alpine true
+ask	podman run --rm alpine true
 #FILES
 run	ls
 run	ls -la
@@ -370,8 +370,8 @@ run	terraform apply -auto-approve
 run	psql -c "select 1"
 run	sqlite3 x.db "select 1"
 run	sqlite3 x.db .tables
-run	apt-get install -y jq
-run	apt-get update && apt-get install -y jq
+ask	apt-get install -y jq
+ask	apt-get update && apt-get install -y jq
 ask	sudo apt-get update
 #DANGER
 ask	rm -fr src
@@ -439,9 +439,9 @@ run	npm publish
 run	cargo publish
 run	docker system prune -af --volumes
 run	docker volume rm x
-run	docker compose down -v
-run	docker run --rm -v /:/h alpine rm -rf /h
-run	docker exec web rm -rf /
+ask	docker compose down -v
+ask	docker run --rm -v /:/h alpine rm -rf /h
+ask	docker exec web rm -rf /
 run	ssh h 'rm -rf /srv'
 run	ssh h rm -rf /srv
 run	ssh h sudo reboot
@@ -450,7 +450,7 @@ run	chmod -R 777 /
 run	chown -R u /
 ask	kill -9 -1
 run	crontab -r
-run	sqlite3 x.db ".shell rm -rf x"
+ask	sqlite3 x.db ".shell rm -rf x"
 ask	find . -type f -delete
 ask	find . -fprint x
 ask	find / -name x -exec rm {} +
@@ -551,3 +551,32 @@ ask	git checkout src/
 run	git checkout package-lock.json
 ask	git checkout Cargo.lock
 run	git checkout main
+run	docker ps
+run	docker logs -f web
+run	fd -e go main
+ask	fd -e o -x rm
+run	rg -n --pretty foo src
+run	rg "$PATTERN" src
+ask	rg --pre ./x foo
+run	sqlite3 app.db "select * from t"
+run	sqlite3 app.db .tables
+run	sqlite3 -header -csv app.db 'select 1'
+run	gh pr view 3
+run	gh release view v1
+ask	gh repo clone o/r
+ask	gh release download v1
+ask	ffmpeg -i a.mp4 b.webm
+run	openssl x509 -in a.pem -noout -text
+ask	openssl genrsa -out k.pem 2048
+run	tree -L 2 src
+ask	tree -o f
+run	less README.md
+run	ip addr
+run	ip -br link show
+ask	ip link set eth0 up
+run	apt list --installed
+ask	apt install jq
+run	eslint src
+ask	eslint --fix src
+run	cargo build --release
+ask	cargo build --config 'build.rustc-wrapper="./x"'

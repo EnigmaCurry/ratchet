@@ -4,7 +4,7 @@
 #        writer       can write files: asks, unless an exact rule covers the whole call
 #        starter      starts another program: always asks
 #        interpreter  runs only as INTERPRETER FILE
-#        tabled       is read word by word, and asks for what is not on its list
+#        tabled       is read word by word, and asks for some options or subcommands (see the note)
 #        asks         always asks, for another reason (shells, editors, system administration)
 # from:  image        found in localhost/ratchet-sandbox (arm64, built 2026-12-21)
 #        Dockerfile   installed by deploy/sandbox/Dockerfile, which is newer than that image; names from memory
@@ -22,10 +22,10 @@ aarch64-linux-gnu-c++filt	plain	binutils-aarch64-linux-gnu	image
 aarch64-linux-gnu-cpp	writer	cpp-aarch64-linux-gnu	image
 aarch64-linux-gnu-cpp-14	writer	cpp-14-aarch64-linux-gnu	image
 aarch64-linux-gnu-elfedit	writer	binutils-aarch64-linux-gnu	image
-aarch64-linux-gnu-g++	plain	g++-aarch64-linux-gnu	image	builds: -o
-aarch64-linux-gnu-g++-14	plain	g++-14-aarch64-linux-gnu	image	builds: -o
-aarch64-linux-gnu-gcc	plain	gcc-aarch64-linux-gnu	image	builds: -o
-aarch64-linux-gnu-gcc-14	plain	gcc-14-aarch64-linux-gnu	image	builds: -o
+aarch64-linux-gnu-g++	plain	g++-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
+aarch64-linux-gnu-g++-14	plain	g++-14-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
+aarch64-linux-gnu-gcc	plain	gcc-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
+aarch64-linux-gnu-gcc-14	plain	gcc-14-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
 aarch64-linux-gnu-gcc-ar	writer	gcc-aarch64-linux-gnu	image
 aarch64-linux-gnu-gcc-ar-14	writer	gcc-14-aarch64-linux-gnu	image
 aarch64-linux-gnu-gcc-nm	plain	gcc-aarch64-linux-gnu	image
@@ -38,7 +38,7 @@ aarch64-linux-gnu-gcov-dump	plain	gcc-aarch64-linux-gnu	image
 aarch64-linux-gnu-gcov-dump-14	plain	gcc-14-aarch64-linux-gnu	image
 aarch64-linux-gnu-gcov-tool	writer	gcc-aarch64-linux-gnu	image
 aarch64-linux-gnu-gcov-tool-14	writer	gcc-14-aarch64-linux-gnu	image
-aarch64-linux-gnu-gprof	plain	binutils-aarch64-linux-gnu	image
+aarch64-linux-gnu-gprof	tabled	binutils-aarch64-linux-gnu	image	-s writes gmon.sum
 aarch64-linux-gnu-ld	plain	binutils-aarch64-linux-gnu	image	builds: -o
 aarch64-linux-gnu-ld.bfd	plain	binutils-aarch64-linux-gnu	image	builds: -o
 aarch64-linux-gnu-lto-dump	asks	gcc-aarch64-linux-gnu	image
@@ -51,18 +51,18 @@ aarch64-linux-gnu-readelf	plain	binutils-aarch64-linux-gnu	image
 aarch64-linux-gnu-size	plain	binutils-aarch64-linux-gnu	image
 aarch64-linux-gnu-strings	plain	binutils-aarch64-linux-gnu	image
 aarch64-linux-gnu-strip	writer	binutils-aarch64-linux-gnu	image
-ab	plain	apache2-utils	image	-e and -g name an output file
+ab	tabled	apache2-utils	image	-e and -g name an output file
 acorn	plain	node-acorn	image
 add-shell	asks	debianutils	image
 addgroup	asks	adduser	image
 addr2line	plain	binutils	image
 adduser	asks	adduser	image
 agetty	asks	util-linux	image
-apt	plain	apt	image	package manager
+apt	tabled	apt	image	only what reads; -o can name commands
 apt-cache	plain	apt	image
 apt-cdrom	asks	apt	image
 apt-config	plain	apt	image
-apt-get	plain	apt	image	package manager
+apt-get	tabled	apt	image	only what reads; -o can name commands
 apt-mark	plain	apt	image
 ar	writer	binutils	image
 arborist	asks	npm	image
@@ -106,17 +106,17 @@ bzip2	writer	bzip2	image
 bzip2recover	writer	bzip2	image
 bzless	plain	bzip2	image
 bzmore	plain	bzip2	image
-c++	plain	g++-14-aarch64-linux-gnu	image	builds: -o
+c++	plain	g++-14-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
 c++filt	plain	binutils	image
-c89	plain	gcc	image	builds: -o
-c89-gcc	plain	gcc	image	builds: -o
-c99	plain	gcc	image	builds: -o
-c99-gcc	plain	gcc	image	builds: -o
+c89	plain	gcc	image	builds: -o; -wrapper names a program to run
+c89-gcc	plain	gcc	image	builds: -o; -wrapper names a program to run
+c99	plain	gcc	image	builds: -o; -wrapper names a program to run
+c99-gcc	plain	gcc	image	builds: -o; -wrapper names a program to run
 c_rehash	writer	openssl	image
 capsh	starter	libcap2-bin	image
 captoinfo	writer	ncurses-bin	image
 cat	plain	coreutils	image
-cc	plain	gcc-14-aarch64-linux-gnu	image	builds: -o
+cc	plain	gcc-14-aarch64-linux-gnu	image	builds: -o; -wrapper names a program to run
 chage	asks	passwd	image
 chcon	asks	coreutils	image
 chcpu	asks	util-linux	image
@@ -183,7 +183,7 @@ dirname	plain	coreutils	image
 dmesg	plain	util-linux	image
 dnsdomainname	plain	hostname	image
 dnstap-read	plain	bind9-dnsutils	image
-docker	plain	docker-ce-cli	image	run, exec, cp
+docker	tabled	docker-ce-cli	image	run, exec, cp, build, compose and buildx always ask
 doctl	tabled	-	image
 domainname	plain	hostname	image
 dpkg	writer	dpkg	image
@@ -227,7 +227,7 @@ env	starter	coreutils	image
 envsubst	plain	gettext-base	image
 escodegen	plain	node-escodegen	image
 esgenerate	plain	node-escodegen	image
-eslint	plain	eslint	image	builds: runs the project's settings
+eslint	tabled	eslint	image	--fix and -o write; it runs the settings of the project
 esparse	plain	node-esprima	image
 esvalidate	plain	node-esprima	image
 ex	asks	vim-tiny	image
@@ -248,14 +248,14 @@ fc-query	plain	fontconfig	image
 fc-scan	plain	fontconfig	image
 fc-validate	plain	fontconfig	image
 fcgistarter	starter	apache2-utils	image
-fd	plain	fd-find	image	-x runs a command
-fdfind	plain	fd-find	image	-x runs a command
-ffmpeg	plain	ffmpeg	image	names an output file
+fd	tabled	fd-find	image	-x and -X run a command
+fdfind	tabled	fd-find	image	-x and -X run a command
+ffmpeg	writer	ffmpeg	image	names an output file
 ffplay	plain	ffmpeg	image
-ffprobe	plain	ffmpeg	image
+ffprobe	tabled	ffmpeg	image	-o names an output file, -report writes a log
 fgrep	plain	grep	image
 filan	plain	socat	image
-file	plain	file	image	-C writes a compiled list
+file	tabled	file	image	-C writes a compiled list
 find	tabled	findutils	image	list of tests and actions
 findfs	plain	util-linux	image
 findmnt	plain	util-linux	image
@@ -266,7 +266,7 @@ fonttosfnt	writer	xfonts-utils	image
 free	plain	procps	image
 fsck	asks	util-linux	image
 fsfreeze	asks	util-linux	image
-fsnotifywait	plain	inotify-tools	image	-o names an output file
+fsnotifywait	tabled	inotify-tools	image	-o names an output file
 fsnotifywatch	plain	inotify-tools	image
 fstab-decode	starter	sysvinit-utils	image
 fstrim	asks	util-linux	image
@@ -274,12 +274,12 @@ funzip	plain	unzip	image
 fuser	plain	psmisc	image
 fusermount	asks	fuse3	image
 fusermount3	asks	fuse3	image
-g++	plain	g++	image	builds: -o
-g++-14	plain	g++-14	image	builds: -o
+g++	plain	g++	image	builds: -o; -wrapper names a program to run
+g++-14	plain	g++-14	image	builds: -o; -wrapper names a program to run
 gawk	asks	gawk	Dockerfile
 gawkbug	asks	gawk	Dockerfile
-gcc	plain	gcc	image	builds: -o
-gcc-14	plain	gcc-14	image	builds: -o
+gcc	plain	gcc	image	builds: -o; -wrapper names a program to run
+gcc-14	plain	gcc-14	image	builds: -o; -wrapper names a program to run
 gcc-ar	writer	gcc	image
 gcc-ar-14	writer	gcc-14	image
 gcc-nm	plain	gcc	image
@@ -302,13 +302,13 @@ getpcaps	plain	libcap2-bin	image
 gettext	plain	gettext-base	image
 gettext.sh	plain	gettext-base	image
 getty	asks	util-linux	image
-gh	plain	gh	image	writes with clone and download, extensions run programs
+gh	tabled	gh	image	clone and download write; extensions and aliases run programs
 git	tabled	git	image	clone, init, worktree, submodule write
 git-receive-pack	asks	git	image
 git-shell	asks	git	image
 git-upload-archive	asks	git	image
 git-upload-pack	asks	git	image
-gmake	plain	make	image	builds: runs what the project says
+gmake	plain	make	image	builds: runs what the project says; --eval takes commands from the command line
 gocryptfs	starter	gocryptfs	image
 gocryptfs-xray	asks	gocryptfs	image
 gp-archive	writer	binutils	image
@@ -322,7 +322,7 @@ gpg-agent	starter	gpg-agent	image
 gpg-connect-agent	starter	gpgconf	image
 gpgconf	asks	gpgconf	image
 gpgsm	asks	gpgsm	image
-gprof	plain	binutils	image
+gprof	tabled	binutils	image	-s writes gmon.sum
 gprofng	starter	binutils	image
 gprofng-archive	starter	binutils	image
 gprofng-collect-app	starter	binutils	image
@@ -365,14 +365,14 @@ id	plain	coreutils	image
 igawk	asks	gawk	Dockerfile
 infocmp	plain	ncurses-bin	image
 infotocap	writer	ncurses-bin	image
-inotifywait	plain	inotify-tools	image	-o names an output file
+inotifywait	tabled	inotify-tools	image	-o names an output file
 inotifywatch	plain	inotify-tools	image
 install	writer	coreutils	image
 installkernel	asks	debianutils	image
 instmodsh	asks	perl	image
 invoke-rc.d	asks	init-system-helpers	image
 ionice	starter	util-linux	image
-ip	plain	iproute2	image	netns exec runs a command
+ip	tabled	iproute2	image	show and list only; netns exec runs a command
 ipcalc	plain	ipcalc	image
 ipcmk	plain	util-linux	image
 ipcrm	plain	util-linux	image
@@ -381,7 +381,7 @@ ischroot	plain	debianutils	image
 isosize	plain	util-linux	image
 istanbul	starter	node-istanbul	image
 join	plain	coreutils	image
-journalctl	plain	systemd	image
+journalctl	tabled	systemd	image	--cursor-file writes
 jq	plain	jq	image
 js	interpreter	nodejs	image
 js-yaml	plain	node-js-yaml	image
@@ -398,7 +398,7 @@ ld.so	starter	libc-bin	image
 ldattach	asks	util-linux	image
 ldconfig	writer	libc-bin	image
 ldd	plain	libc-bin	image	starts the loader on the file
-less	plain	less	image	-o writes a log
+less	tabled	less	image	-o writes a log
 lessecho	plain	less	image
 lessfile	plain	less	image
 lesskey	writer	less	image
@@ -442,7 +442,7 @@ lzless	plain	xz-utils	image
 lzma	writer	xz-utils	image
 lzmainfo	plain	xz-utils	image
 lzmore	plain	xz-utils	image
-make	plain	make	image	builds: runs what the project says
+make	plain	make	image	builds: runs what the project says; --eval takes commands from the command line
 make-first-existing-target	starter	make	image
 mawk	asks	mawk	image
 mcookie	plain	util-linux	image
@@ -498,7 +498,7 @@ nyc	starter	node-istanbul	image
 objcopy	writer	binutils	image
 objdump	plain	binutils	image
 od	plain	coreutils	image
-openssl	plain	openssl	image	-out names an output file
+openssl	tabled	openssl	image	-out and other options name an output file
 p7zip	writer	7zip	image
 pacote	writer	npm	image
 pager	plain	less	image
@@ -594,7 +594,7 @@ rename.ul	writer	util-linux	image
 renice	plain	bsdutils	image
 reset	plain	ncurses-bin	image
 rev	plain	util-linux	image
-rg	plain	ripgrep	image	--pre runs a command
+rg	tabled	ripgrep	image	--pre and --hostname-bin run a command
 rgrep	plain	grep	image
 rimraf	plain	node-rimraf	image	read as rm -r
 rm	plain	coreutils	image	starter rules
@@ -637,7 +637,7 @@ setarch	starter	util-linux	image
 setcap	asks	libcap2-bin	image
 setpriv	starter	util-linux	image
 setsid	starter	util-linux	image
-setterm	plain	util-linux	image
+setterm	tabled	util-linux	image	--dump and --append write a file
 setxkbmap	plain	x11-xkb-utils	image
 sftp	tabled	openssh-client	image	also a writer
 sg	starter	login	image
@@ -665,9 +665,9 @@ sort	tabled	coreutils	image	writes with an output option
 splain	plain	perl	image
 split	writer	coreutils	image
 split-logfile	writer	apache2-utils	image
-sqlite3	plain	sqlite3	image	.shell runs a command
+sqlite3	tabled	sqlite3	image	fixed SQL and dot-commands that print; .shell runs a command
 sqv	plain	sqv	image
-ss	plain	iproute2	image
+ss	tabled	iproute2	image	-D writes a file
 ssh	tabled	openssh-client	image
 ssh-add	asks	openssh-client	image
 ssh-agent	starter	openssh-client	image
@@ -755,7 +755,7 @@ traceroute-nanog	plain	traceroute	image
 traceroute.db	plain	traceroute	image
 traceroute6	plain	traceroute	image
 traceroute6.db	plain	traceroute	image
-tree	plain	tree	image	-o names an output file
+tree	tabled	tree	image	-o and -R write files
 true	plain	coreutils	image
 truncate	writer	coreutils	image
 tset	plain	ncurses-bin	image
@@ -831,10 +831,10 @@ x86_64-linux-gnu-c++filt	plain	binutils-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-cpp	writer	cpp-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-cpp-14	writer	cpp-14-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-elfedit	writer	binutils-x86-64-linux-gnu	amd64
-x86_64-linux-gnu-g++	plain	g++-x86-64-linux-gnu	amd64	builds: -o
-x86_64-linux-gnu-g++-14	plain	g++-14-x86-64-linux-gnu	amd64	builds: -o
-x86_64-linux-gnu-gcc	plain	gcc-x86-64-linux-gnu	amd64	builds: -o
-x86_64-linux-gnu-gcc-14	plain	gcc-14-x86-64-linux-gnu	amd64	builds: -o
+x86_64-linux-gnu-g++	plain	g++-x86-64-linux-gnu	amd64	builds: -o; -wrapper names a program to run
+x86_64-linux-gnu-g++-14	plain	g++-14-x86-64-linux-gnu	amd64	builds: -o; -wrapper names a program to run
+x86_64-linux-gnu-gcc	plain	gcc-x86-64-linux-gnu	amd64	builds: -o; -wrapper names a program to run
+x86_64-linux-gnu-gcc-14	plain	gcc-14-x86-64-linux-gnu	amd64	builds: -o; -wrapper names a program to run
 x86_64-linux-gnu-gcc-ar	writer	gcc-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-gcc-ar-14	writer	gcc-14-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-gcc-nm	plain	gcc-x86-64-linux-gnu	amd64
@@ -847,7 +847,7 @@ x86_64-linux-gnu-gcov-dump	plain	gcc-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-gcov-dump-14	plain	gcc-14-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-gcov-tool	writer	gcc-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-gcov-tool-14	writer	gcc-14-x86-64-linux-gnu	amd64
-x86_64-linux-gnu-gprof	plain	binutils-x86-64-linux-gnu	amd64
+x86_64-linux-gnu-gprof	tabled	binutils-x86-64-linux-gnu	amd64	-s writes gmon.sum
 x86_64-linux-gnu-ld	plain	binutils-x86-64-linux-gnu	amd64	builds: -o
 x86_64-linux-gnu-ld.bfd	plain	binutils-x86-64-linux-gnu	amd64	builds: -o
 x86_64-linux-gnu-lto-dump	asks	gcc-x86-64-linux-gnu	amd64

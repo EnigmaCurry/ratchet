@@ -168,21 +168,27 @@ var alwaysOpaquePrograms, alwaysOpaqueClass = func() (map[string]cardtext.Text, 
 	return reasons, classes
 }()
 
-// startingSubcommands are the subcommands that start a program, for programs
-// that also do something else.
+// startingSubcommands are the subcommands that start a program or do as much
+// harm, for programs that also do something else.
 var startingSubcommands = map[string]string{
-	"uv":                "run uvx",
-	"mise":              "exec x en",
+	"uv":                "run, uvx, tool run, tool uvx",
+	"mise":              "exec, x, en, edit, watch, w, tool-stub",
 	"direnv":            "exec",
 	"pipx":              "run",
-	"poetry":            "run shell",
+	"poetry":            "run, shell",
 	"pdm":               "run",
-	"bundle":            "exec exe ex e", // reads the beginning of a name
+	"bundle":            "exec, exe, ex, e", // reads the beginning of a name
 	"rustup":            "run",
 	"dotnet":            "exec",
-	"podman":            "unshare",
-	"dpkg-architecture": "-c --command",
+	"docker":            containerCommands,
+	"podman":            containerCommands + ", unshare, kube play, play kube",
+	"gh":                "extension, extensions, ext, alias",
+	"dpkg-architecture": "-c, --command",
 }
+
+// What runs in a container is as hidden as behind any other starter, and it can
+// have the folders of the host.
+const containerCommands = "run, exec, cp, build, compose, buildx, container run, container exec, container cp, image build, builder build"
 
 // commandTable lists the subcommands of a program that start nothing but what the
 // project's own files name, and its harmless options. The program takes options
@@ -204,6 +210,11 @@ const harmlessScripts = "test start stop restart build dev lint"
 
 var startsOther = say("could start another program")
 
+const (
+	aptFlags  = "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help"
+	aptDanger = "could change the system or run a command from its options"
+)
+
 // commandTables has programs that find a command by the beginning of its name,
 // or take an unknown one for a program to start, or do much more than read.
 var commandTables = map[string]commandTable{
@@ -222,6 +233,8 @@ var commandTables = map[string]commandTable{
 		subs:    packageScripts + "build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help",
 		scripts: harmlessScripts, danger: startsOther,
 	},
+	"apt":     {flags: aptFlags, values: "-t --target-release", subs: "list search show policy depends rdepends madison help", dashDash: true, danger: say(aptDanger)},
+	"apt-get": {flags: aptFlags, values: "-t --target-release", subs: "indextargets help", dashDash: true, danger: say(aptDanger)},
 	"yarn": {
 		flags: "-s --silent --offline --prefer-offline --frozen-lockfile --immutable -v --version -h --help " +
 			"-D --dev -P --peer -O --optional -E --exact -T --tilde -C --caret --production --ignore-scripts --json --latest --check-files --non-interactive --no-progress --verbose -A --all",
@@ -239,12 +252,13 @@ func programClassOf(prog string) programClass {
 	_, starts := startingSubcommands[prog]
 	_, listed := commandTables[prog]
 	_, output := outputOptionTables[prog]
+	_, forms := optionFormTables[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
 	case fileWriters[prog]:
 		return classWriter
@@ -259,32 +273,14 @@ func hasField(list, word string) bool {
 // startsProgram says why a command can start another program, or returns "".
 func startsProgram(prog string, words []parsedWord) cardtext.Text {
 	if subs, ok := startingSubcommands[prog]; ok {
-		return startsBySubcommand(prog, words[1:], subs)
+		if _, reaches := reachesSubcommand(words[1:], subs); reaches {
+			return say("can start another program through %s", progText(prog))
+		}
 	}
 	if t, ok := commandTables[prog]; ok {
 		return t.unlisted(prog, words[1:])
 	}
-	return none
-}
-
-// startsBySubcommand: nobody reads the options in front of the subcommand, so
-// behind one any word can be it.
-func startsBySubcommand(prog string, args []parsedWord, subs string) cardtext.Text {
-	if prog == "uv" && len(args) > 0 && args[0].text == "tool" {
-		args = args[1:]
-	}
-	options := false
-	for _, w := range args {
-		if !isFixedWord(w) || hasField(subs, w.text) {
-			return say("can start another program through %s", progText(prog))
-		}
-		if strings.HasPrefix(w.text, "-") && w.text != "-" {
-			options = true
-		} else if !options && w.text != "" && w.text != "-" {
-			return none // another subcommand
-		}
-	}
-	return none
+	return startsInSomeForm(prog, words)
 }
 
 // unlisted reads a command to its end and says what is not on the table.
@@ -323,7 +319,7 @@ func (t commandTable) unlisted(prog string, args []parsedWord) cardtext.Text {
 						return say("%s option %s has a value that could be read as an option; join them as in %s", name, word(option), word(option+"=VALUE"))
 					}
 				case joined || !hasField(t.flags, option):
-					return say("%s is not on the gate's list for %s, and some of its options name a program to run", word(option), name)
+					return say("%s is not on the gate's list for %s, and some of its options can run a command", word(option), name)
 				}
 				behindOption = true
 				continue

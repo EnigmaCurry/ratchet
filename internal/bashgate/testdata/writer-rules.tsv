@@ -71,3 +71,13 @@ mark	kubectl -n x *	kubectl -n x cp p:/a b
 -	/usr/bin/make *
 -	FOO=1 make *
 -	X=cp make *
+mark	tree *	tree -o f
+mark	openssl *	openssl rand -out f 8
+mark	ffmpeg *	ffmpeg -i a b
+mark	gh *	gh repo clone o/r
+mark	gh release *	gh release download v1
+mark	gh -R o/r release *	gh -R o/r release download v1
+mark	kubectl kustomize *	kubectl kustomize . -o f
+-	gh pr *
+-	gh issue list *
+-	gh -R o/r pr *

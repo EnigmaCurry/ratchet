@@ -60,6 +60,14 @@ var knownNames = func() map[string]bool {
 			m["git "+sub+" "+action] = true
 		}
 	}
+	for name := range optionFormTables {
+		m[name] = true
+	}
+	for name, subs := range writingSubcommands {
+		for _, sub := range strings.Split(subs, ", ") {
+			m[name+" "+sub] = true
+		}
+	}
 	m["go"], m["cargo"] = true, true
 	return m
 }()

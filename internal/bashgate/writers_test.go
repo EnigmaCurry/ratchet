@@ -37,6 +37,10 @@ var writerCommands = []string{
 	"kubectl cp p:/a b", "kubectl -n x cp p:/a b", "kubectl \"$X\" p:/a b", "kubectl \"\" cp p:/a b", "kubectl - cp p:/a b", "kubectl {cp,x} b", "kubectl --context $X cp p:/a b", "go -C d \"$X\" ./a", "go -C d {install,-v} ./a", "go -C d in\"$X\"stall ./a", "cargo +nightly $X a", "cargo -q $X a",
 	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
 	"uncompress c.Z", "zstdmt -d a.zst -o b", "zstdcat a.zst -o b", "pzstd a", "lz4c -d a b", "lz4cat a.lz4 b", "p7zip a", "rename.ul a b c", "gcc-ar rcs b a", "llvm-ar-19 x a", "aarch64-linux-gnu-ar rcs b a", "x86_64-linux-gnu-gcc-ar-14 rcs b a", "ptar -cf b a", "gpgtar -x a", "gio copy a b", "rclone copy a b", "gzexe a", "bzexe a", "savelog a", "fallocate -l 9 a", "tar-1.35 xf a", "go1.22 install ./a",
+	"tree -o f", "tree -aLo 2 f", "tree -R -H . -L 1", "less -o f a", "less --log f a", "file -C -m a", "file --comp -m a", "inotifywait -mo f a", "fsnotifywait --outfile=f a", "ab -n 1 -e f https://h/", "ss -D f", "ss --diag=f", "gprof -s a", "journalctl --cursor-file=f",
+	"eslint --fix a", "eslint -o f a", "setterm --dump 1", "setterm -append 1", "ffprobe -o f a", "ffprobe -report a", "openssl genrsa -out f 2048", "openssl req -x509 -newkey rsa:2048 -keyout f", "openssl rand --out=f 8", "ffmpeg -i a b", "ffmpeg -version",
+	"gh repo clone o/r", "gh -R o/r release download v1", "gh release download", "gh run download 1", "gh gist clone 1", "gh repo --help clone o/r",
+	"kubectl kustomize . -o f", "kubectl kustomize -of .", "kubectl kustomize --output=f .", "kubectl cluster-info dump --output-directory=d", "kubectl cluster-info dump --output-directory d",
 	"/bin/cp a b", "FOO=1 cp a b", "'cp' a b", "c\"p\" a b",
 }
 

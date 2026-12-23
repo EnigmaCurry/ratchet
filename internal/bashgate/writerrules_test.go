@@ -33,6 +33,16 @@ func writerCommandNames() []string {
 	for prog := range outputOptionTables {
 		add(prog)
 	}
+	for prog, f := range optionFormTables {
+		if f.kind == classWriter {
+			add(prog)
+		}
+	}
+	for prog, subs := range writingSubcommands {
+		for _, sub := range strings.Split(subs, ", ") {
+			names = append(names, prog+" "+sub)
+		}
+	}
 	subs := []string{"clone", "init", "worktree", "submodule", "install", "cp", "get", "build", "test", "run", "logs", "apply", "x"}
 	for sub := range gitSubcommandAllowLists {
 		subs = append(subs, sub)
@@ -48,6 +58,7 @@ func writerCommandNames() []string {
 			}
 		}
 	}
+	names = append(names, "kubectl kustomize", "kubectl cluster-info") // write with -o and --output-directory
 	slices.Sort(names)
 	return slices.Compact(names)
 }

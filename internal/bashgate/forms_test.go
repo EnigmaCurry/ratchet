@@ -1,0 +1,103 @@
+package bashgate
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// startingForms ask in any case: no rule lets them run.
+var startingForms = []string{
+	"fd -x touch m", "fd -Hx touch m", "fd . --exec touch m", "fd --exec-b touch m", "fd -X touch m", "fdfind --exec=touch m", "fd -e go -x gofmt",
+	"rg --pre ./x a", "rg --pre=./x a", "rg --pre-glob '*.pdf' a", "rg --hostname-bin ./x a", "rg a . --pre cat",
+	"docker run a", "docker container run a", "docker --context x run a", "docker exec c sh", "docker cp a c:/b", "docker build .", "docker buildx build .", "docker compose up", "podman run a", "podman --log-level x exec c sh",
+	"gh extension install o/r", "gh ext exec x", "gh alias set a '!x'", "gh -R o/r alias set a b", "mise edit", "mise -C d watch t", "mise tool-stub f",
+	"cargo --config build.rustc=x build", "cargo build --config=a.toml", "cargo +nightly --config a build", "cargo test --config a", "cargo test --config a -- b",
+	"ip netns exec n sh", "ip -b f", "ip -batch f", "ip link set lo down", "ip -all netns exec sh", "ip addr add 1.1.1.1 dev lo", "ip -force -4 r add x", "ip $X", "ip addr $X",
+	"apt install x", "apt-get update", "apt -o Dpkg::Pre-Invoke::=x list", "apt-get -c f check", "apt edit-sources",
+	"sqlite3 a.db '.shell x'", "sqlite3 a.db .system\\ x", "sqlite3 a.db '.output f'", "sqlite3 a.db '.once |x'", "sqlite3 a.db .excel", "sqlite3 a.db '.import |x t'", "sqlite3 a.db '.open b'", "sqlite3 a.db '.backup b'",
+	"sqlite3 a.db '.save b'", "sqlite3 a.db $'select 1;\\n.shell x'", "sqlite3 a.db '.sh x'", "sqlite3 a.db \"$SQL\"", "sqlite3 \"$DB\" 'select 1'", "sqlite3 a.db *", "sqlite3 -cmd '.shell x' a.db 'select 1'", "sqlite3 -init f a.db 'select 1'",
+	"sqlite3 a.db \"attach 'b' as b\"", "sqlite3 a.db \"vacuum into 'b'\"", "sqlite3 a.db \"select writefile('b',1)\"", "sqlite3 a.db \"select load_extension('b')\"", "echo .shell x | sqlite3 a.db", "sqlite3 a.db < f",
+}
+
+// readingForms run without a rule.
+var readingForms = []string{
+	"fd", "fd -e go x", "fd -tf -d 2 . src", "fd -e x", "fd --extension go", "fd --exclude x", "rg a", "rg -n --pretty a .", "rg -x a", "rg \"$P\" .",
+	"tree -L 2", "tree -a src", "less a", "less -R a", "file a", "file -b --mime-type a", "file --mime a", "ss -tlnp", "ss -H -t", "journalctl -u x -n 5", "eslint src", "eslint --fix-dry-run src",
+	"ffprobe -v error -show_format a.mp4", "openssl version", "openssl x509 -in a -noout -text", "openssl s_client -connect h:1", "openssl dgst -sha256 a",
+	"docker ps -a", "docker logs c", "docker images", "docker inspect a", "podman ps", "podman logs --tail 5 c",
+	"gh pr list", "gh repo view o/r", "gh release list", "gh run view 1 --log", "gh pr view 1 --repo o/r", "mise ls", "mise current",
+	"cargo build", "cargo test -- --config", "ip a", "ip addr", "ip addr show", "ip -br a", "ip -4 route", "ip route get 1.1.1.1", "ip link show lo", "ip -j addr show",
+	"apt list --installed", "apt-cache policy x", "apt show x", "sqlite3 a.db 'select * from t'", "sqlite3 a.db .tables", "sqlite3 a.db '.schema t'", "sqlite3 a.db .dump", "sqlite3 -header -csv a.db 'select 1'", "sqlite3 a.db '.import f t'",
+	"kubectl kustomize .", "kubectl cluster-info", "kubectl cluster-info dump", "kubectl get po -o yaml", "kubectl get po --profile=none",
+}
+
+func TestFormsThatStartOrWrite(t *testing.T) {
+	for _, cmd := range startingForms {
+		for _, rules := range [][]model.BashApprovalRule{nil, {{Action: "allow", Pattern: "*"}}, {{Action: "allow", Pattern: cmd}}} {
+			if d := engineAsks(t, NewRuleEngine(), cmd, true, rules...); d.Action != ActionAsk {
+				t.Errorf("%q runs with %v", cmd, rules)
+			}
+		}
+	}
+	for _, cmd := range readingForms {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true); d.Action != ActionAllow {
+			t.Errorf("%q asks: %s", cmd, d.Reason)
+		}
+	}
+	for _, cmd := range []string{"kubectl get po --profile=cpu", "kubectl get po --profile cpu --profile-output=f", "kubectl -n x get po --profile-output f"} {
+		if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: "kubectl get *"}); d.Action != ActionAsk {
+			t.Errorf("%q runs with a wildcard rule", cmd)
+		}
+		if d := engineAsks(t, NewRuleEngine(), cmd, true, model.BashApprovalRule{Action: "allow", Pattern: cmd}); d.Action != ActionAllow {
+			t.Errorf("%q asks with its own rule: %s", cmd, d.Reason)
+		}
+	}
+}
+
+// TestFormsAgainstTheRealPrograms runs the allowed forms of the programs that are
+// installed, each in a new folder, and looks for a new or changed file.
+func TestFormsAgainstTheRealPrograms(t *testing.T) {
+	variants := []string{ // spellings a table could miss, asked about or harmless
+		"fd . --exe touch m", "fd -0x touch m", "fd -Exx . -x touch m", "fd . -cnever -xtouch m", "fd -j1x touch m", "rg --pr ./evil a .", "rg -zn a . --pre ./evil", "rg --pre=./evil a",
+		"file -bC -m magic", "file -C -mmagic", "file --compil -m magic", "file -m magic -C", "openssl rand -out m 8", "openssl rand --out m 8", "openssl rand -writerand m 8", "openssl genrsa -out=m 512",
+		"openssl req -new -newkey rsa:2048 -nodes -subj /CN=a", "openssl dgst -out m a.txt", "openssl enc -base64 -in a.txt -out m",
+		"sqlite3 a.db '.once m' 'select 1'", "sqlite3 a.db '.outp m' 'select 1'", "sqlite3 a.db '.sy touch m'", "sqlite3 a.db ' .shell touch m'", "sqlite3 a.db '.dump' '.log m'", "sqlite3 a.db '.sha touch m'",
+		"sqlite3 a.db '.import a.txt t'", "sqlite3 a.db '.mode csv' 'select 1'", "sqlite3 -cmd '.once m' a.db 'select 1'", "sqlite3 a.db '.stats on' 'select 1'", "sqlite3 -batch -A a.db -c a.txt", "sqlite3 a.db '.print a' '.trace m' 'select 1'",
+		"less -om a.txt", "less -Rom a.txt", "less -Om a.txt", "less --log-file=m a.txt", "less --log-fi=m a.txt", "less -R a.txt", "ss -Dm", "ss -tDm", "ss --di=m", "gprof -s a.txt",
+	}
+	ran := 0
+	for _, cmd := range append(append([]string{}, readingForms...), variants...) {
+		prog := strings.Fields(cmd)[0]
+		if !hasField("fd rg file openssl sqlite3 less ss gprof tree", prog) || strings.Contains(cmd, "s_client") {
+			continue
+		}
+		if _, err := exec.LookPath(prog); err != nil || engineAsks(t, NewRuleEngine(), cmd, true).Action != ActionAllow {
+			continue
+		}
+		dir := t.TempDir()
+		for name, body := range map[string]string{"a.txt": "a\n", "magic": "0 string a a\n", "evil": "#!/bin/sh\ntouch m\n", "src/b.go": "a\n"} {
+			_ = os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, done := isolatedCommand(t, dir, "", "bash", "-c", cmd+" </dev/null")
+		c.Dir = dir
+		_ = c.Run()
+		done()
+		ran++
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
+			rel, _ := filepath.Rel(dir, p)
+			if d != nil && !d.IsDir() && !hasField("a.txt magic evil src/b.go a.db", rel) {
+				t.Errorf("%q runs and writes %s", cmd, rel)
+			}
+			return nil
+		})
+	}
+	t.Logf("%d forms run", ran)
+}

@@ -167,6 +167,11 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 		return
 	}
 
+	if prog == "sqlite3" && hasPipeOrStdin && sqliteReadsStdin(words) {
+		p.failOpaque(say("feeds commands to sqlite3 on standard input, where a line that starts with a dot can run a shell command; write the SQL as an argument"))
+		return
+	}
+
 	// 1. Disallowed bash builtins (every builtin from compgen -b minus the 12 allowed).
 	if opaqueBashBuiltins[prog] {
 		p.failOpaque(say("uses the shell builtin %s, which this mode does not read", progText(prog)))

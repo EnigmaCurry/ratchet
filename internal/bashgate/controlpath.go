@@ -461,7 +461,7 @@ var fileWriters = func() map[string]bool {
 	for _, names := range []string{
 		"cp mv ln link install tee dd truncate fallocate patch rename rename.ul prename file-rename savelog gio",
 		"curl wget wcurl scp rcp rsync sftp rclone",
-		"tar bsdtar cpio bsdcpio pax ar unzip bsdunzip zip 7z 7za 7zr 7zz p7zip unrar dpkg dpkg-deb gpgtar",
+		"tar bsdtar cpio bsdcpio pax ar ffmpeg unzip bsdunzip zip 7z 7za 7zr 7zz p7zip unrar dpkg dpkg-deb gpgtar",
 		"gzip gunzip uncompress gzexe pigz unpigz bzip2 bunzip2 bzexe xz unxz lzma unlzma zstd unzstd zstdmt zstdcat pzstd lz4 lz4c lz4cat unlz4",
 		"split csplit ptx cpp objcopy strip elfedit ranlib gcc-ranlib gcov gcov-tool gp-archive rpcgen gencat hardlink",
 		"dpkg-divert dpkg-split dpkg-distaddfile dpkg-genbuildinfo dpkg-genchanges dpkg-gencontrol dpkg-gensymbols dpkg-mergechangelogs dpkg-name dpkg-shlibdeps dpkg-source update-alternatives debconf-copydb ucf ucfr",
@@ -522,12 +522,13 @@ func writesFiles(prog string, words []parsedWord) cardtext.Text {
 			case "", "-":
 				return say("kubectl with an empty word or - in front of its subcommand, which could be cp and write files")
 			}
+			return kubectlWrites(words[at].text, words[at+1:])
 		}
 	}
 	if fileWriters[prog] {
 		return say("%s, which can write files", progText(prog))
 	}
-	return none
+	return writesInSomeForm(prog, words)
 }
 
 // asksAlone is writesFiles for a command without a neighbour: every writer asks
