@@ -239,3 +239,28 @@ func TestUpdateForNobodyIsNotSent(t *testing.T) {
 	}
 	b.has("as before", b.a, 1, 512)
 }
+
+// TestSettledAsAnotherEntry: what an inspection of the container says is not entered in an
+// entry that was made during it, such as that of a Pod which was dropped and counted again.
+func TestSettledAsAnotherEntry(t *testing.T) {
+	b := newLimitsBench(t)
+	b.start(b.a)
+	cid := containerOf(b.m, b.a)
+	b.m.runningMu.Lock()
+	u := b.m.runningPods[podKey(b.a)]
+	u.unsettled = true
+	b.m.runningPods[podKey(b.a)] = u
+	b.m.runningMu.Unlock()
+	b.f.requestHook = func(_, path string) int {
+		if strings.HasSuffix(path, "/json") {
+			b.m.clearRunningPod(b.a)
+			b.m.recordRunningPod(b.a, cid, podCaps{1.5, 700})
+		}
+		return 0
+	}
+	ps := b.m.getPodState(podKey(b.a))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	b.m.settleCapsLocked(context.Background(), ps, b.a)
+	b.counts("the new entry", b.a, 1.5, 700)
+}

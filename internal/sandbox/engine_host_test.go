@@ -162,10 +162,15 @@ func TestOwnLimitTheEngineTakes(t *testing.T) {
 			defer f.mu.Unlock()
 			f.cpus = 32
 		},
+		"a host that is now as large": func(f *fakeDocker) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.cpus = 16
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := hostBench(t, nil)
-			if name != "a larger host" {
+			if !strings.HasPrefix(name, "a ") {
 				engine(b.f)
 			}
 			b.start(b.a)
