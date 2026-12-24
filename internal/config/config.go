@@ -429,18 +429,6 @@ func envInt(key string, def int) int {
 	return n
 }
 
-func envInt64(key string, def int64) int64 {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return def
-	}
-	n, err := strconv.ParseInt(v, 10, 64) // if out of range, n is the largest there is
-	if (err != nil && !errors.Is(err, strconv.ErrRange)) || n < 0 {
-		return def
-	}
-	return n
-}
-
 func envFloat(key string, def float64) float64 {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
@@ -468,9 +456,12 @@ func (e *limitEnv) cpus(key string) float64 {
 }
 
 func (e *limitEnv) memoryMB(key string) int64 {
-	n := envInt64(key, 0)
-	if n <= model.MaxMemoryLimitMB {
-		return n
+	f := envFloat(key, 0) // so that both kinds of limits are written alike
+	if f != math.Trunc(f) {
+		return 0
+	}
+	if f <= model.MaxMemoryLimitMB {
+		return int64(f)
 	}
 	e.warn(key, fmt.Sprintf("the most there can be, %d MiB", model.MaxMemoryLimitMB))
 	return model.MaxMemoryLimitMB

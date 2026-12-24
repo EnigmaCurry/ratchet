@@ -323,7 +323,8 @@ user's other running Pods leave, but at most what the container host has, so giv
 run several at once.
 A CPU or memory value above 8192 cores or 67108864 MiB (64 TiB) is lowered to
 that, and Ratchet starts with a warning that names the variable; write `0` for
-no quota. A negative value, or one that is not a plain number (`abc`, `4GB`),
+no quota. Both kinds take `1000`, `1_000` and `1e3`. A negative value, one that
+is not a number (`abc`, `4GB`, `1,000`, `0x10`), or a part of a MiB (`0.5`)
 counts as not set, without a warning.
 
 ## Option B: Docker Compose (`d.rymcg.tech` Traefik TCP TLS passthrough)
@@ -662,7 +663,7 @@ Quadlet units whatever data directory `.env` names; the data is kept.
   `RATCHET_POD_MAX_MEMORY_MB`. `0` is none. Like the default user quotas, a
   value above 8192 cores or 67108864 MiB is lowered to that with a warning at
   the start, and so is a default above the maximum to the maximum; a value that
-  is negative or not a plain number counts as not set. Docker refuses to start
+  is negative or not a number counts as not set. Docker refuses to start
   a Pod with more CPUs than its host has, so to set no limit write `0`, not a
   large number.
 - **Pod Preview:** set `RATCHET_PREVIEW_DOMAIN` to view HTTP servers running
