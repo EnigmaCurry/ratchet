@@ -757,3 +757,49 @@ test("Share dialog keeps unsaved row text with notice and refuses save when gran
   assert.equal(bobInput.value, "9999", "draft text still kept after re-share");
   assert.ok(bobRow.querySelector('[data-llm-revoke-user="u-bob"]'), "Revoke button restored");
 });
+
+test("Share dialog shows Retry on GET /grants failure after mutation and reloads without losing the dialog", async () => {
+  const h = createShareModalHarness(
+    [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 5000, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    [],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const modalBefore = h.modal;
+  const bobInput = h.modal.querySelector('[data-budget-limit-for="u-bob"]');
+  const saveBtn = h.modal.querySelector('[data-llm-save-budget="u-bob"]');
+  bobInput.value = "7500";
+  bobInput.dispatch("input");
+
+  // PUT succeeds, then post-mutation GET /grants fails with 500.
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 7500, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  h.state.nextGetError = new Error("simulated GET /grants 500");
+  saveBtn.dispatch("click");
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+
+  assert.strictEqual(h.modal, modalBefore, "dialog must stay open on GET /grants failure");
+  const errWrap = h.modal.querySelector('[data-llm-share-model-id="m1"]');
+  assert.ok(errWrap, "error state must keep data-llm-share-model-id");
+  assert.match(h.modal.querySelector(".ws-error").textContent, /simulated GET \/grants 500/);
+  const retryBtn = h.modal.querySelector("#llm-share-retry-btn");
+  assert.ok(retryBtn && !retryBtn.disabled, "Retry button must be shown and enabled");
+  assert.strictEqual(h.activeElement, retryBtn, "Retry button must receive focus");
+
+  // Click Retry -> GET /grants now succeeds and restores the full Share dialog with persisted 7500.
+  retryBtn.dispatch("click");
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+
+  assert.strictEqual(h.modal, modalBefore, "Retry reloads in the same dialog");
+  assert.equal(h.modal.querySelector(".ws-error"), null, "error cleared after Retry succeeds");
+  const reloadedBob = h.modal.querySelector('[data-budget-limit-for="u-bob"]');
+  assert.ok(reloadedBob && reloadedBob.value === "7500", "reloaded dialog shows persisted 7500");
+  assert.strictEqual(h.activeElement, reloadedBob, "focus restored inside reloaded dialog");
+});

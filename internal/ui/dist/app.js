@@ -30128,7 +30128,26 @@ async function reloadLLMModelSharingModalBody(modelRowId, expectedModal = null, 
     modal._llmSharePendingClearDirty = null;
     modal._llmSharePendingRemovedUsers = null;
     modal._llmSharePendingClearNewDraft = false;
-    mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    const msg = (e && e.message) ? String(e.message) : String(e || "Failed to load sharing settings");
+    mb.innerHTML = `
+      <div class="llm-share-error-state" data-llm-share-model-id="${escAttr(modelRowId)}">
+        <div class="ws-error" role="alert">${esc(msg)}</div>
+        <div class="llm-share-error-actions">
+          <button type="button" class="btn small" id="llm-share-retry-btn">Retry</button>
+        </div>
+      </div>`;
+    const retryBtn = mb.querySelector("#llm-share-retry-btn");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", () => {
+        retryBtn.disabled = true;
+        void reloadLLMModelSharingModalBody(modelRowId, modal, {
+          focusSelectors: ["#llm-share-user-select", "[data-budget-limit-for]"],
+        });
+      });
+      if (typeof retryBtn.focus === "function") {
+        retryBtn.focus({ preventScroll: true });
+      }
+    }
   }
 }
 

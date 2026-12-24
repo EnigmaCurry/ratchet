@@ -780,6 +780,46 @@ vm.runInContext(codeFromGo, sb);
     assert.equal(activeModal.querySelector('[data-grant-user-id="u-bob"]'), null, "Dismiss must remove stale row");
     assert.ok(focusedEl && focusedEl !== bodyEl, "Dismiss must keep focus inside modal");
   }
+
+  // #205 Item 2: GET /grants failure after mutation keeps data-llm-share-model-id,
+  // renders a focused Retry button, and Retry reloads the dialog cleanly in place.
+  {
+    const modalBefore = activeModal;
+    const charlieLim = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const charlieSave = activeModal.querySelector('[data-llm-save-budget="u-charlie"]');
+    charlieLim.value = "7500";
+    charlieLim.dispatch("input");
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 7500, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-bob", username: "bob", display_name: "Bob" }],
+    };
+    let failOnce = true;
+    grantsGetHook = async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("simulated GET /grants 500");
+      }
+      return mockGrantsResp;
+    };
+    charlieSave.dispatch("click");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.strictEqual(activeModal, modalBefore, "dialog must remain open");
+    assert.ok(activeModal.querySelector('[data-llm-share-model-id="m1"]'), "error view must preserve data-llm-share-model-id");
+    assert.match(activeModal.querySelector(".ws-error").textContent, /simulated GET \/grants 500/);
+    const retryBtn = activeModal.querySelector("#llm-share-retry-btn");
+    assert.ok(retryBtn && !retryBtn.disabled, "Retry button must be present and enabled");
+    assert.strictEqual(focusedEl, retryBtn, "Retry button must be focused");
+
+    retryBtn.dispatch("click");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    grantsGetHook = null;
+    assert.strictEqual(activeModal, modalBefore, "Retry must keep the same dialog");
+    assert.equal(activeModal.querySelector(".ws-error"), null, "error must clear after Retry succeeds");
+    assert.equal(activeModal.querySelector('[data-budget-limit-for="u-charlie"]').value, "7500", "Retry must show persisted 7500");
+    assert.ok(focusedEl && focusedEl !== bodyEl, "Retry must focus a control inside the reloaded dialog");
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);
