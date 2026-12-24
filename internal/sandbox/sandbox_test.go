@@ -1645,6 +1645,7 @@ func (f *fakeDocker) runBootstrapSetup() {
 		"/workspace/skills",
 		"/workspace/bots",
 		"/workspace/etc",
+		"/workspace/.ratchet",
 		"/workspace/.ratchet/procs",
 	} {
 		f.dirs[d] = true
@@ -1695,6 +1696,11 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	script := cmd[2]
 	if strings.Contains(script, "# ratchet-bootstrap-setup") {
 		f.runBootstrapSetup()
+		if strings.Contains(script, ownershipMarkerScript) {
+			f.mu.Lock()
+			f.fs[ownershipMarker] = "1000:1000\n"
+			f.mu.Unlock()
+		}
 		return "", "", 0
 	}
 	if strings.Contains(script, "# ratchet-bootstrap-script") {
@@ -1763,12 +1769,10 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	if strings.Contains(script, "# ratchet-cdp-stop") {
 		return "", "", 0
 	}
-	if strings.Contains(script, "/workspace/.ratchet/uid") && strings.Contains(script, "chown -hR --from=0:0") {
+	if strings.Contains(script, "chown -hR --from=0:0") {
 		// Stage A hardened root ownership fixup (unencrypted Pods).
 		f.mu.Lock()
 		f.dirs["/workspace"] = true
-		f.dirs["/workspace/.ratchet"] = true
-		f.fs["/workspace/.ratchet/uid"] = "1000:1000\n"
 		f.mu.Unlock()
 		return "", "", 0
 	}
@@ -4349,7 +4353,7 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 	if c.user != sandboxUserSpec {
 		t.Errorf("container user = %q, want %q", c.user, sandboxUserSpec)
 	}
-	sentinel := f.fs["/workspace/.ratchet/uid"]
+	sentinel := f.fs[ownershipMarker]
 	f.mu.Unlock()
 	if sentinel != "1000:1000\n" {
 		t.Errorf("ownership sentinel = %q, want %q", sentinel, "1000:1000\n")
@@ -4440,10 +4444,10 @@ func TestEncryptedPodNoRootExecInPod(t *testing.T) {
 	if c.user != sandboxUserSpec {
 		t.Errorf("container user = %q, want %q", c.user, sandboxUserSpec)
 	}
-	_, stageA := f.fs["/workspace/.ratchet/uid"]
+	_, marker := f.fs[ownershipMarker]
 	f.mu.Unlock()
-	if stageA {
-		t.Fatal("encrypted Pod must not run the unencrypted ownership chown")
+	if marker {
+		t.Fatal("encrypted Pod must not get the ownership fixup's marker")
 	}
 
 	// Backlog #103: no root exec runs in the Pod container. The only root
