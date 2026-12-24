@@ -132,13 +132,17 @@ func TestDollarInBraces(t *testing.T) {
 		"podman ps a{$,b}*", "rg a{$,b}@", "echo a{$,b}HOME", "echo {b,$}HOME", "echo {$,b}{HOME}", "echo {x,y$}1", "echo {1..2}$,HOME",
 		"X='$(id)'; echo {$,b}{X@P}", "echo {$,b}{X:=a}", "echo {b,$}{X[1]}", "echo {$,b}'a\x41'", `echo {$,b}"a"`, `echo {\\$,b}HOME`, "echo {a..$}HOME", "echo a{'$',$}HOME",
 		`echo $"{a,b}"`, "ls {$,b}HOME", "git add a{$,b}HOME", "echo $(echo {$,b}HOME)", "for f in {$,b}HOME; do echo a; done", "echo a{{$,b},c}*",
+		// What stands between Z and a: bash runs m in the first two, and reads SEC.
+		`echo b{a..Z..5}'$(m)'\'`, `X='$(m)'; echo b{Z..a}\${X@P}`, `echo b{a..Z..5}\$SEC`, `echo b{a..Z..-5}'$(m)'\'`, `echo b{a..Z..+5}'$(m)'\'`, `echo b{a..Z..05}'$(m)'\'`,
+		`echo b{{a..Z..5},x}'$(m)'\'`, `echo b{x,{a..Z..5}}'$(m)'\'`, `echo {a..Z..5}'$(m)'\'`, `podman ps b{a..Z..5}'$(m)'\'`, `less b{a..Z..5}'$(m)'\'`, `rg b{a..Z..5}'$(m)'\'`,
+		`make b{a..Z..5}'$(m)'\'`, `echo "$(echo b{a..Z..5}'$(m)'\')"`, `for f in b{a..Z..5}'$(m)'\'; do echo x; done`, `export A=b{a..Z..5}'$(m)'\'`, "echo b{a..Z}m", "echo {A..z}", "echo $C{Z..a}", `echo \\{a..Z}`,
 	} {
 		if d := g15decide(cmd, true, []model.BashApprovalRule{{Action: "allow", Pattern: "*"}}); d.Action != ActionAsk {
 			t.Errorf("%q runs without asking", cmd)
 		}
 	}
 	for _, cmd := range []string{
-		"rg a{2}$", "rg x{a,b}$", "rg x{1..3}$", "echo {a,b}$", `echo a{\$,b}HOME`, "echo a{'$',b}HOME", `echo a{"$",b}HOME`, "podman ps --format={{.ID}}$x{{.Names}}", "echo $x{a}", "echo {a,b} $,HOME", "echo a{2}$.b",
+		"rg a{2}$", "rg x{a,b}$", "rg x{1..3}$", "echo {a,b}$", `echo a{\$,b}HOME`, "echo a{'$',b}HOME", `echo a{"$",b}HOME`, "podman ps --format={{.ID}}$x{{.Names}}", "echo $x{a}", "echo {a,b} $,HOME", "echo a{2}$.b", "echo {a..c}{A..C}{1..9}{01..10}{z..a}{Z..A..5}", `echo {"a"..Z}`, "echo {a..'Z'..5}", `echo {a..\Z}`, `echo \{a..Z}`, "echo {aa..Z}", "echo a..Z{b}",
 	} {
 		if d := g15decide(cmd, true, nil); ParseCommand(cmd).Opaque || d.Action == ActionAsk && !strings.HasPrefix(cmd, "podman") {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
@@ -146,11 +150,53 @@ func TestDollarInBraces(t *testing.T) {
 	}
 }
 
+// TestLetterRanges tries every range between two letters in bash: one whose words have
+// anything but letters asks, and one between two small or two capital letters runs.
+func TestLetterRanges(t *testing.T) {
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	var words []string
+	for _, a := range letters {
+		for _, b := range letters {
+			for _, step := range []string{"", "..5", "..-7", "..58"} {
+				words = append(words, "{"+string(a)+".."+string(b)+step+"}")
+			}
+		}
+	}
+	var in strings.Builder
+	for _, w := range words {
+		in.WriteString("printf '\\1'; ( eval 'printf %s " + w + "' ) 2>&1\n")
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer stop()
+	cmd := exec.CommandContext(ctx, "bash", "-c", limitBash+". /dev/stdin")
+	cmd.Stdin, cmd.Env = strings.NewReader(in.String()), []string{"PATH=/nonexistent", "LC_ALL=C.UTF-8"}
+	raw, _ := cmd.Output()
+	out := strings.Split(string(raw), "\x01")[1:]
+	if len(out) != len(words) {
+		t.Fatalf("%d results for %d words", len(out), len(words))
+	}
+	clean, mixed := 0, 0
+	for i, w := range words {
+		other := strings.Trim(out[i], letters) != "" || out[i] == ""
+		small := func(at int) bool { return w[at] >= 'a' }
+		asks := ParseCommand("echo " + w).Opaque
+		if asks != (small(1) != small(4)) || other && !asks {
+			t.Errorf("%s asks: %v, in bash %q", w, asks, out[i])
+		}
+		if other {
+			mixed++
+		} else if asks {
+			clean++
+		}
+	}
+	t.Logf("%d ranges, %d with other characters, %d ask without one", len(words), mixed, clean)
+}
+
 // TestBracesMakeNoVariable: a word with braces that runs, and has no variable as the gate
 // reads it, is the same in two shells in which every variable differs.
 func TestBracesMakeNoVariable(t *testing.T) {
 	r, more := bracesRandom(t)
-	glue := []string{"$", "$", "$", "{", "{", "{", "}", "}", "}", ",", ",", ",", "..", "{$,a}", "{a,$}", "{a$,b}", "{{json}}$,", "{a..c..2}", "{{a,b},c}", "{a,{b,c}}", "{1..2}", "{a..$}",
+	glue := []string{"$", "$", "$", "{", "{", "{", "}", "}", "}", ",", ",", ",", "..", "{$,a}", "{a,$}", "{a$,b}", "{{json}}$,", "{a..c..2}", "{{a,b},c}", "{a,{b,c}}", "{1..2}", "{a..$}", "{a..Z..5}", "{a..Z}", "{Z..a}", "{A..z..29}", "{z..A..-1}", "{a..Z", "{Z..a..", "{a..c..2}", "{C..A}", "..5}", "'$(m)'", "'$(m)'\\'", "'`m`'", `\$C`, `\${C}`, "'$C'", `"\$C"`, `"\$(m)"`, "\\`m\\`",
 		"C", "HOME", "{C}", "{C@P}", "{C:-a}", "{C[0]}", "{#C}", "{!C}", "*", "@", "#", "?", "-", "!", "0", "1", "_", "[", "]", "a", "/", "=", ":", "'$'", `"$"`, `\$`, `\\`, `\{`, `\,`, "'{'", "'}'", `"}"`, "'a'", `"C"`, "''", `""`, "'a\x41'"}
 	const batch = 4000
 	made, ran, several, bad, begun := 0, 0, 0, 0, time.Now()
@@ -172,7 +218,7 @@ func TestBracesMakeNoVariable(t *testing.T) {
 			words = append(words, w)
 		}
 		var in strings.Builder
-		in.WriteString("p() { printf '%s\\0' \"$@\"; }\n")
+		in.WriteString("p() { printf '%s\\0' \"$@\"; }; m() { echo \"$C\"; }\n")
 		for i, w := range words {
 			in.WriteString("printf '\\1%d\\1' " + strconv.Itoa(i) + "; ( eval '" + strings.ReplaceAll("p "+w, "'", `'\''`) + "' ) </dev/null 2>&1\n")
 		}
@@ -231,7 +277,7 @@ func TestBracesStayOneWord(t *testing.T) {
 	ends := []string{"-x", "-f", "--format=", "--pre=", "--exec=", "-o=", "-o", "a", "a=", "=", "$C", `"$C"`, `"$S"`, "${C}", "[{-]", "[-{]", "[-}]", "[!{a]", "?", "?{}", "*", "-*", "-?", "-[{x]", "~/", "~", "a:", "/", "./", `\\-`, `'-'`, "", "@", "+", "..", ",", `\\{`, `\\?`, `\\[`, "}", "]"}
 	glue := []string{"[{-]", "[-}]", "-x", "--pre=", "=", "{", "{", "{", "}", "}", "}", ",", ",", "..", "..", ".", `\{`, `\}`, `\,`, `","`, "','", `"{"`, `'}'`, `".."`, `.\.`, `'.'.`, ".\\\n.", ".''.", ",\\\n", "''", `""`, `\`, "-", "-", "--", `\-`, "'-'", "x", "a", "1", "3", "z", "0", "-1",
 		"{{.Names}}", "{.items[0]}", "{{json}}", "{a}", "{b,c}", "{1..3}", "{a..c..2}", "{-,x}", "{,}", "{-1..-3}", "{+1..2}", "{01..3}", "{a..-}", "{}", "{@}", "{*}", "{?}", "{[a,b]}", "[,]", "[a,-]", "*", "?", "[!a]", "~", "~/", "~+", "@", "!", "#", "=", ":", "+", "$", `"$C"`, `{"$C"}`, `{"$(echo a,-b)"}`, "{\"`echo a,-b`\"}", `"${C}"`, `{"$S"}`, `"$(echo ,)"`, `"$(echo ..)"`,
-		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "$", "$", "$,", "{$,x}", "{x,$}", "{{json}}$,", "{{a,b},c}", "{a,{b,-c}}", "{a..c..2}", "*", "?", "@", "C", "HOME", "'{'", "'}'", "'$'", `\$`, "@(a,-b)", "+(-)", "!(a)"}
+		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "$", "$", "$,", "{$,x}", "{x,$}", "{{json}}$,", "{{a,b},c}", "{a,{b,-c}}", "{a..c..2}", "{a..Z..5}", "{Z..a..7}", "{A..z..29}", "{a..Z", "..5}", "'$(echo a,-b)'", "'$(echo a,-b)'\\'", `\$C`, "*", "?", "@", "C", "HOME", "'{'", "'}'", "'$'", `\$`, "@(a,-b)", "+(-)", "!(a)"}
 	names := strings.Fields("fd rg less tree file cargo kubectl docker podman journalctl eslint openssl")
 	pre := map[string]string{"docker": " ps ", "podman": " ps ", "openssl": " x509 ", "cargo": " test ", "kubectl": " get "}
 	cmds := []string{`less ~:z-{+1..2}{"$C"},%,}`} // words with ~ and with /h
