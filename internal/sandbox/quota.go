@@ -40,6 +40,65 @@ type runningPodUsage struct {
 	containerName string
 	containerID   string
 	podCaps
+	// unsettled is set while podCaps are only those reserved for a change that failed.
+	unsettled bool
+	// late are the changes of the container's caps that were given up.
+	late []lateUpdate
+}
+
+// lateUpdate is a change of a container's caps that was given up although the engine can
+// still carry it out: an inspection that shows the old ones proves nothing until the engine
+// is done with it. A cap of 0 is not changed.
+type lateUpdate struct {
+	*engineAnswer
+	caps podCaps
+}
+
+// countedCaps are the caps with which u counts against the quota: the largest that its
+// container has or can get by itself.
+func (u runningPodUsage) countedCaps() podCaps {
+	c := u.podCaps
+	for _, l := range u.late {
+		if l.caps.cpus > 0 {
+			c.cpus = largerCap(c.cpus, l.caps.cpus)
+		}
+		if l.caps.memoryMB > 0 {
+			c.memoryMB = largerCap(c.memoryMB, l.caps.memoryMB)
+		}
+	}
+	return c
+}
+
+func (m *SandboxManager) addLateUpdate(pod model.Pod, l lateUpdate) {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	if u, ok := m.runningPods[podKey(pod)]; ok {
+		u.late = append(slices.Clip(u.late), l)
+		m.runningPods[podKey(pod)] = u
+	}
+}
+
+// settleCapsLocked enters the Pod with the caps that its container has, if a change of them
+// failed and the engine is now done with it. Caller must hold the Pod's ps.mu.
+func (m *SandboxManager) settleCapsLocked(ctx context.Context, key string) {
+	m.runningMu.Lock()
+	u := m.runningPods[key]
+	m.runningMu.Unlock()
+	// First which are over, then the inspection: it shows what those did.
+	pending := slices.DeleteFunc(slices.Clone(u.late), func(l lateUpdate) bool { return l.over() })
+	if u.containerID == "" || (!u.unsettled && len(pending) == len(u.late)) {
+		return
+	}
+	insp, err := m.docker.InspectContainer(ctx, u.containerID)
+	if err != nil || !insp.State.Running {
+		return // the start, the reaper or the quota check sees to one that is gone
+	}
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	if now, ok := m.runningPods[key]; ok && now.seq == u.seq {
+		now.podCaps, now.unsettled, now.late = containerCaps(insp), false, pending
+		m.runningPods[key] = now
+	}
 }
 
 // podCaps is the CPUs, in whole steps (cpuSteps), and the memory that a container may
@@ -359,13 +418,17 @@ func (m *SandboxManager) adoptRunningPods(ctx context.Context, wg *sync.WaitGrou
 }
 
 // adoptLocked makes ps know the container of a Pod that counts against the
-// quota but was not used, or looked at, since this process started. Caller must hold
-// ps.mu.
+// quota but was not used, or looked at, since this process started, and settles the caps
+// of one that is known. Caller must hold ps.mu.
 func (m *SandboxManager) adoptLocked(ctx context.Context, ps *podState) {
 	m.runningMu.Lock()
 	u, ok := m.runningPods[ps.key]
 	m.runningMu.Unlock()
-	if !ok || ps.containerID != "" {
+	if !ok {
+		return
+	}
+	if ps.containerID != "" {
+		m.settleCapsLocked(ctx, ps.key)
 		return
 	}
 	insp, err := m.inspectPodContainer(ctx, u.pod)
@@ -450,8 +513,8 @@ func containerCaps(insp *ContainerInspect) podCaps {
 	return c
 }
 
-// setRunningPodLocked replaces pod's entry, except the container's id, and returns its
-// seq. Caller must hold m.runningMu.
+// setRunningPodLocked replaces pod's entry, except what is known of its container (the id
+// and the late updates), and returns its seq. Caller must hold m.runningMu.
 func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool, caps podCaps) uint64 {
 	if m.runningPods == nil {
 		m.runningPods = map[string]runningPodUsage{}
@@ -465,6 +528,7 @@ func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool, caps p
 		containerName: PodContainerName(pod),
 		containerID:   m.runningPods[podKey(pod)].containerID,
 		podCaps:       caps,
+		late:          m.runningPods[podKey(pod)].late,
 	}
 	return m.runningSeq
 }
@@ -637,6 +701,7 @@ func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) quotaUse {
 		if k == selfKey || u.ownerUserID != owner {
 			continue
 		}
+		u.podCaps = u.countedCaps()
 		sum.pods++
 		sum.cpus += u.cpus
 		sum.memoryMB += min(u.memoryMB, math.MaxInt64-sum.memoryMB)

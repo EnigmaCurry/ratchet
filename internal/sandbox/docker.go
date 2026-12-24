@@ -904,8 +904,33 @@ func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
 	})
 }
 
-// UpdateContainerResources updates CPU/memory cgroup limits on an existing container.
-func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, res ContainerResourcesUpdate) error {
+// engineAnswer is what became of a request that goes on without its caller.
+type engineAnswer struct {
+	done  chan struct{} // closed when the request has ended, so the rest may be read
+	err   error
+	ended time.Time
+}
+
+// brokenSettle is for how long an engine is taken to be still at work on a request after
+// the connection broke, which leaves its answer unknown. A variable for tests.
+var brokenSettle = 30 * time.Second
+
+// over reports whether the engine does nothing more for the request.
+func (a *engineAnswer) over() bool {
+	select {
+	case <-a.done:
+	default:
+		return false
+	}
+	var answered *DockerError
+	return a.err == nil || errors.As(a.err, &answered) || time.Since(a.ended) >= brokenSettle
+}
+
+// UpdateContainerResources updates CPU/memory cgroup limits on an existing container. When
+// ctx ends it returns at once, but the request goes on (for lateCreateLimit at most): the
+// engine can still carry it out, and late tells when it no longer will. late is nil if the
+// engine answered, or was not asked.
+func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, res ContainerResourcesUpdate) (late *engineAnswer, err error) {
 	body := map[string]any{}
 	if res.Memory > 0 {
 		body["Memory"] = res.Memory
@@ -923,10 +948,28 @@ func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, 
 		body["CpuQuota"] = res.CPUQuota
 	}
 	if len(body) == 0 {
-		return nil
+		return nil, nil
 	}
-	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", nil, body, nil)
-	return err
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a := &engineAnswer{done: make(chan struct{})}
+	go func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lateCreateLimit)
+		defer cancel()
+		_, a.err = c.doJSON(rctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", nil, body, nil)
+		a.ended = time.Now()
+		close(a.done)
+	}()
+	select {
+	case <-a.done:
+		if a.over() {
+			return nil, a.err
+		}
+		return a, a.err
+	case <-ctx.Done():
+		return a, ctx.Err()
+	}
 }
 
 // RemoveContainer removes a container, optionally forcing it.

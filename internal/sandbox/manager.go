@@ -742,6 +742,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	m.dropStaleIDLocked(ctx, ps, pod)
+	m.settleCapsLocked(ctx, podKey(pod))
 
 	// 3. Reuse the running container (and sidecar firewall in standard/strict)
 	// if it is alive, runs as the unprivileged user, matches the target image
@@ -5035,7 +5036,7 @@ func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, po
 	now, err := m.docker.InspectContainer(ctx, insp.ID)
 	if err == nil {
 		if upd, any := m.capsUpdate(ctx, now, containerCaps(insp)); any {
-			err = m.sendCapsUpdate(ctx, pod, insp.ID, upd)
+			err = m.sendCapsUpdate(ctx, pod, insp.ID, upd, containerCaps(insp))
 		}
 	}
 	if err != nil {
@@ -5047,7 +5048,7 @@ func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, po
 
 // recountLocked enters pod with the caps its container has after a change of them, which
 // ended with err. While that leaves open what the engine did, or will do, its place in the
-// quota stays as reserved. Caller must hold ps.mu.
+// quota stays as reserved, until settleCapsLocked. Caller must hold ps.mu.
 func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, cid string, err error) {
 	var answered *DockerError
 	if err == nil || errors.As(err, &answered) {
@@ -5058,8 +5059,9 @@ func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, cid s
 	}
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
+	m.setRunningIDLocked(podKey(pod), cid)
 	if u, ok := m.runningPods[podKey(pod)]; ok {
-		u.pod = pod
+		u.pod, u.unsettled = pod, true
 		m.runningPods[podKey(pod)] = u
 	}
 }
@@ -5134,7 +5136,7 @@ func (m *SandboxManager) updateCapsLocked(ctx context.Context, ps *podState, pod
 		return podCaps{}, false, remove()
 	}
 	if upd, any := m.capsUpdate(ctx, insp, caps); any {
-		if err := m.sendCapsUpdate(ctx, pod, insp.ID, upd); err != nil {
+		if err := m.sendCapsUpdate(ctx, pod, insp.ID, upd, caps); err != nil {
 			if idle {
 				return podCaps{}, false, remove()
 			}
@@ -5166,14 +5168,27 @@ func (m *SandboxManager) capsUpdate(ctx context.Context, insp *ContainerInspect,
 	return upd, upd != ContainerResourcesUpdate{}
 }
 
-func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid string, upd ContainerResourcesUpdate) error {
-	if err := m.docker.UpdateContainerResources(ctx, cid, upd); err != nil {
+// sendCapsUpdate sends upd, which gives the container the caps. If it is given up, the Pod
+// counts with them until it is known what the engine did (lateUpdate). Caller must hold the
+// Pod's ps.mu.
+func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid string, upd ContainerResourcesUpdate, caps podCaps) error {
+	late, err := m.docker.UpdateContainerResources(ctx, cid, upd)
+	if late != nil {
+		if upd.Memory <= 0 {
+			caps.memoryMB = 0
+		}
+		if upd.NanoCPUs <= 0 && upd.CPUQuota <= 0 {
+			caps.cpus = 0
+		}
+		m.addLateUpdate(pod, lateUpdate{engineAnswer: late, caps: caps})
+	}
+	if err != nil {
 		return err
 	}
 	// An encrypted Pod's crypt helper (gocryptfs) has the Pod's CPU limit
 	// too, so a bot cannot use the FUSE server to get around its own.
 	if pod.Encrypted && (upd.NanoCPUs > 0 || upd.CPUQuota > 0) {
-		_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs, CPUPeriod: upd.CPUPeriod, CPUQuota: upd.CPUQuota})
+		_, _ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs, CPUPeriod: upd.CPUPeriod, CPUQuota: upd.CPUQuota})
 	}
 	return nil
 }
