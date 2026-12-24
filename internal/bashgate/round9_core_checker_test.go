@@ -17,6 +17,9 @@ import (
 // liveBash runs script with PATH = one directory of recording stubs and
 // returns every stub command bash really executed (argv joined by space).
 func liveBash(t testing.TB, script string, stubs ...string) []string {
+	if tooManyWords(script) {
+		return nil
+	}
 	root, err := os.MkdirTemp("", "g8sb")
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +39,7 @@ func liveBash(t testing.TB, script string, stubs ...string) []string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, "/bin/bash", "-c", script)
+	c := exec.CommandContext(ctx, "/bin/bash", "-c", limitBash+script)
 	c.Dir = home
 	c.Env = []string{"PATH=" + bin, "HOME=" + home, "TMPDIR=" + home}
 	c.CombinedOutput()

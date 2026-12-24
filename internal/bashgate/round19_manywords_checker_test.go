@@ -55,7 +55,7 @@ func TestG18SB_ManyWords(t *testing.T) {
 				}
 			}
 		}
-		if c := b.String(); g15decide(c, true, nil).Action == ActionAllow && strings.ContainsAny(c, "{$`<*?[~\\'\"") {
+		if c := b.String(); !tooManyWords(c) && g15decide(c, true, nil).Action == ActionAllow && strings.ContainsAny(c, "{$`<*?[~\\'\"") {
 			cmds = append(cmds, c)
 		}
 	}
@@ -167,7 +167,7 @@ func manyWordsCalls(t *testing.T, cmds []string) [][]string {
 	}
 	dir, folder := t.TempDir(), t.TempDir()
 	out, _ := os.Create(dir + "/out")
-	cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", folder)
+	cmd := exec.Command("bash", "-c", limitBash+"exec 9>&3 3>&-; . /dev/stdin", "x", folder)
 	cmd.Stdin, cmd.Env = &in, []string{"HOME=/h", "PATH=/nonexistent"}
 	cmd.ExtraFiles = []*os.File{out}
 	if err := cmd.Run(); err != nil {

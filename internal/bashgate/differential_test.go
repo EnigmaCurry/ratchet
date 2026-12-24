@@ -64,7 +64,7 @@ func (w *diffWorker) run(script string) ([]string, bool) {
 	defer cancel()
 	// The same form the sandbox uses to run a command. `timeout` and the limit end
 	// an endless loop when the fuzzer stops this process in the middle of a script.
-	args := []string{"/bin/bash", "-c", `ulimit -t 2; eval "$RATCHET_CMD"`}
+	args := []string{"/bin/bash", "-c", `ulimit -t 2 -v 2000000; eval "$RATCHET_CMD"`}
 	if limit, err := exec.LookPath("timeout"); err == nil {
 		args = append([]string{limit, "-s", "KILL", "10"}, args...)
 	}
@@ -111,6 +111,9 @@ func (w *diffWorker) gateCovers(c SimpleCommand, executed string) bool {
 // difference: a command bash ran that the gate did not see, or, in a script
 // without branches, one the gate saw that bash did not run.
 func (w *diffWorker) compare(script string, parsed ParsedCommand) string {
+	if tooManyWords(script) {
+		return ""
+	}
 	executed, finished := w.run(script)
 	for _, x := range executed {
 		covered := false

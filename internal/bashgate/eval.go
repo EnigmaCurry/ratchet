@@ -1465,6 +1465,14 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 	}
 
 	if hasBrace {
+		if at := rangeAcrossCases(w.Parts); at != "" {
+			p.failOpaque(say("uses a range between a small and a capital letter (%s), which has a backslash and a backquote in it that can make bash run what is quoted behind it; write the words out", word(at)))
+			return parsedWord{}
+		}
+		if text := textB.String(); expandsBraces(text) && dollarBeforeText(w.Parts) {
+			p.failOpaque(say("uses braces and a $ in one word (%s), of which bash can make a variable or a command; put single quotes around the $, or write the words out", word(text)))
+			return parsedWord{}
+		}
 		return parsedWord{
 			text:              textB.String(),
 			dynamic:           true,
@@ -1604,6 +1612,54 @@ func isUserTargetedTilde(s string) bool {
 	}
 	next := s[1]
 	return next != '/' && next != ':'
+}
+
+// expandsBraces reports whether bash can make several words of one with braces and this
+// text: without a comma or two dots it leaves the braces as they are.
+func expandsBraces(text string) bool {
+	return strings.Contains(text, ",") || strings.Contains(text, "..")
+}
+
+var (
+	escapedChar     = regexp.MustCompile(`(?s)\\.`)
+	acrossCaseRange = regexp.MustCompile(`\{([a-z]\.\.[A-Z]|[A-Z]\.\.[a-z])(\.\.[^}]*)?\}`)
+)
+
+// rangeAcrossCases returns a range like {a..Z} or {Z..a..5} in a word, or "". What stands
+// between the capitals and the small letters is in it, [ \ ] ^ _ and a backquote, without
+// quotes: b{a..Z..5}'$(m)'\' ends in b\'$(m)'\', which runs m. No other range has such
+// characters: the ends are two letters or two numbers, and any other one stays as it is.
+// A step can leave them out, but that is not worth a second rule.
+func rangeAcrossCases(parts []syntax.WordPart) string {
+	for _, part := range parts {
+		if lit, ok := part.(*syntax.Lit); ok {
+			if at := acrossCaseRange.FindString(escapedChar.ReplaceAllString(lit.Value, "\x00")); at != "" {
+				return at
+			}
+		}
+	}
+	return ""
+}
+
+// dollarBeforeText reports whether a $ that is no variable where it stands has something
+// behind it. bash expands braces first, as text, and then reads the variables: {$,x}HOME
+// is $HOME and xHOME, a{$,.}* has all arguments, and {$,x}{V@P} runs what is in V.
+func dollarBeforeText(parts []syntax.WordPart) bool {
+	for i, part := range parts {
+		lit, ok := part.(*syntax.Lit)
+		if !ok {
+			continue
+		}
+		for at := 0; at < len(lit.Value); at++ {
+			switch {
+			case lit.Value[at] == '\\':
+				at++
+			case lit.Value[at] == '$' && (at+1 < len(lit.Value) || i+1 < len(parts)):
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasUnquotedBrace(s string) bool {
