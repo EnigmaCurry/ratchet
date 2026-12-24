@@ -492,7 +492,9 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 			}
 			reason := cardtext.New("writes to %s in a folder that is only known when it runs, next to %s, which reads settings from files; write the path out")
 			wait(nextToTabled, reason)
-			wait(nextToReader, reason)
+			if !p.isInertName(target) {
+				wait(nextToReader, reason)
+			}
 		}
 	}
 	check()
@@ -848,6 +850,32 @@ func (p *astExtractor) settlePending() {
 // settingsReaders have no option table, but load files of controlNames and
 // controlConfigNames as a side effect.
 const settingsReaders = "mise npm pnpm yarn composer eslint webpack webpack-cli pip uv poetry pdm bundle go cargo rustc rustup direnv gh docker podman sqlite3"
+
+// inertEndings are of files that these programs do not load by themselves: source files
+// that are the work itself, output and texts.
+const inertEndings = ".go .py .log .txt .csv .md .out .err .json"
+
+// loadedNames have such an ending but are loaded: from a settings folder (~/.docker,
+// ~/.config/composer, ~/.config/containers), or by npm install. What counts in every
+// folder, such as package.json, has been asked about before.
+const loadedNames = "config.json auth.json daemon.json policy.json meta.json package-lock.json npm-shrinkwrap.json"
+
+// isInertName: in whatever folder it is, no program of settingsReaders loads the file.
+func (p *astExtractor) isInertName(target string) bool {
+	name := path.Base(target)
+	if !hasField(inertEndings, path.Ext(name)) || strings.HasPrefix(name, ".") || hasField(loadedNames, name) {
+		return false
+	}
+	stem := strings.TrimSuffix(name, path.Ext(name))
+	_, module := pythonModuleFolder(target)
+	for _, place := range p.paths().owner { // what the owner named could be in this folder
+		switch base := path.Base(place.path); {
+		case name == base, place.kind == envCommand && (stem == base || stem == "index"), place.kind == envModules && module:
+			return false
+		}
+	}
+	return true
+}
 
 func isSettingsReader(prog string) bool {
 	return hasField(settingsReaders, prog) || hasField(lessPrograms, prog)

@@ -143,16 +143,7 @@ func (g *gatePaths) isOwnerSetting(full string) bool {
 			if sameFile(full, p.path) {
 				return true // an archive
 			}
-			dir, module := path.Split(full)
-			dot := strings.IndexByte(module, '.')
-			if dot < 0 || !strings.HasSuffix(module, ".py") && !strings.HasSuffix(module, ".pyc") && !strings.HasSuffix(module, ".so") {
-				continue
-			}
-			module = module[:dot]
-			if module == "__init__" {
-				dir, module = path.Split(path.Clean(dir))
-			}
-			if (pythonModules[module] || strings.HasPrefix(module, "_sysconfigdata_")) && (p.path == "." || sameFile(path.Clean(dir), p.path)) {
+			if dir, ok := pythonModuleFolder(full); ok && (p.path == "." || sameFile(dir, p.path)) {
 				return true
 			}
 		case envCommand:
@@ -171,6 +162,21 @@ func (g *gatePaths) isOwnerSetting(full string) bool {
 		}
 	}
 	return false
+}
+
+// pythonModuleFolder returns the folder of a file that is a module of Python's own, by
+// its name: json.py, json.pyc, json/__init__.py.
+func pythonModuleFolder(file string) (folder string, ok bool) {
+	dir, module := path.Split(file)
+	dot := strings.IndexByte(module, '.')
+	if dot < 0 || !strings.HasSuffix(module, ".py") && !strings.HasSuffix(module, ".pyc") && !strings.HasSuffix(module, ".so") {
+		return "", false
+	}
+	module = module[:dot]
+	if module == "__init__" {
+		dir, module = path.Split(path.Clean(dir))
+	}
+	return path.Clean(dir), pythonModules[module] || strings.HasPrefix(module, "_sysconfigdata_")
 }
 
 // sameFile compares a clean path with one that can be relative to any folder.

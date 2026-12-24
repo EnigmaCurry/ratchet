@@ -161,6 +161,34 @@ func TestWritingNextToWhatReadsAFolder(t *testing.T) {
 			}
 		}
 	}
+	// A name that none of them loads runs in any folder; one that some load does not.
+	for name, want := range map[string]Action{
+		"main.go": ActionAllow, "a.py": ActionAllow, "out.log": ActionAllow, "pr.txt": ActionAllow, "a.csv": ActionAllow, "README.md": ActionAllow, "a.out": ActionAllow, "b.err": ActionAllow, "sub/data.json": ActionAllow, "./out.log": ActionAllow, "json.py": ActionAllow,
+		"config.json": ActionAsk, "a/auth.json": ActionAsk, "daemon.json": ActionAsk, "policy.json": ActionAsk, "meta.json": ActionAsk, "package-lock.json": ActionAsk, "npm-shrinkwrap.json": ActionAsk, "package.json": ActionAsk, "setup.py": ActionAsk, "usercustomize.py": ActionAsk, ".eslintrc.json": ActionAsk, "eslint.config.py": ActionAsk, ".mise/tasks/a.py": ActionAsk,
+		"config.toml": ActionAsk, "env": ActionAsk, "rc": ActionAsk, "a.sh": ActionAsk, "build.rs": ActionAsk, "a.js": ActionAsk, "a.mjs": ActionAsk, "a.yaml": ActionAsk, "a.yml": ActionAsk, "a.toml": ActionAsk, "a.ini": ActionAsk, "Makefile": ActionAsk, ".log": ActionAsk, ".a.log": ActionAsk, "a.LOG": ActionAsk, "a.log.toml": ActionAsk, "log": ActionAsk, "a.sql": ActionAsk,
+	} {
+		for _, form := range []string{`cd "$X" && echo x > % && go run .`, `cd "$X"; npm test 2> %`, `mise ls; cd "$(mktemp -d)"; echo x >> %`} {
+			cmd := strings.Replace(form, "%", name, 1)
+			if d := presetAction(cmd, ""); d.Action != want {
+				t.Errorf("%s, want %s: %s: %s", d.Action, want, cmd, d.Reason)
+			}
+		}
+		// git, curl and the others with an option table ask next to every name, as before.
+		if cmd := `cd "$X"; echo x > ` + name + "; git status"; presetAction(cmd, "").Action != ActionAsk {
+			t.Errorf("runs: %s", cmd)
+		}
+	}
+	for _, c := range []struct {
+		name, value, file string
+		want              Action
+	}{
+		{"BASH_ENV", "/workspace/a/e.txt", "e.txt", ActionAsk}, {"BASH_ENV", "/workspace/a/e.txt", "f.txt", ActionAllow}, {"BASH_ENV", "/workspace/a/e.txt", "json.py", ActionAllow}, {"NODE_OPTIONS", "-r /workspace/a/e", "e.json", ActionAsk}, {"NODE_OPTIONS", "-r /workspace/a/e", "index.json", ActionAsk}, {"NODE_OPTIONS", "-r /workspace/a/e", "f.json", ActionAllow},
+		{"PYTHONPATH", "/workspace/a", "json.py", ActionAsk}, {"PYTHONPATH", "/workspace/a", "json/__init__.py", ActionAsk}, {"PYTHONPATH", "/workspace/a", "app.py", ActionAllow}, {"KUBECONFIG", "/workspace/a/index.json", "b.json", ActionAllow}, {"PIP_CONFIG_FILE", "/workspace/e", "e.txt", ActionAllow},
+	} {
+		if d := judgeIn(t, `cd "$X"; echo x > `+c.file+"; go run .", "", map[string]string{c.name: c.value}, nil); d.Action != c.want {
+			t.Errorf("%s=%s: %s for %s", c.name, c.value, d.Action, c.file)
+		}
+	}
 	if n := len(strings.Fields(settingsReaders)); n > len(readers) {
 		t.Errorf("%d readers, only %d tried", n, len(readers))
 	}
@@ -176,6 +204,7 @@ func TestWritingNextToWhatReadsAFolder(t *testing.T) {
 		`cd ~/.config && cd /"$X"; echo x > config.toml`: ActionAllow, "cd /usr/lib/python3/dist*; echo x > a.pth": ActionAsk, `cd src && cd "$X"; echo x > config.toml`: ActionAllow, `cd ~/.config; ls; cd ~/src; cd "$X"; echo x > /tmp/a`: ActionAllow,
 		// Stated limits: nothing in the script says what the folder is.
 		`cd "$X"; echo x > config.toml`: ActionAllow, `cd "$(echo ~/.config/mise)"; echo x > config.toml`: ActionAllow, `cd "$X"; echo x > a; make`: ActionAllow,
+		`cd "$(mktemp -d)" && echo "package main" > main.go && go run .`: ActionAllow, `cd "$REPO" && cargo build > out.log`: ActionAllow, `cd "$REPO" && gh pr view > pr.txt`: ActionAllow, "for d in a b; do cd $d; npm test > out.log; done": ActionAllow, `cd "$X"; echo x > out.log; echo x > config.toml; mise ls`: ActionAsk,
 		"cd ~/.config/myapp; echo x > a": ActionAllow, "cd src/*; echo x > a": ActionAllow, "cd $REPO; echo x > a; ls": ActionAllow, "cd ./$D/web; echo x > a": ActionAllow, "cd web*; echo x > a": ActionAllow, "for d in a b; do cd $d; npm test; done": ActionAllow,
 	} {
 		if d := presetAction(cmd, ""); d.Action != want {
