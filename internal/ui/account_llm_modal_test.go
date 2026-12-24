@@ -847,6 +847,27 @@ vm.runInContext(codeFromGo, sb);
     assert.equal(chLim.value, "6666", "reverted limit must take remote update");
     assert.equal(chPer.value, "day", "reverted period must take remote update");
   }
+
+  // #205 R2 Item 2: Inserting a newly shared user while a kept removed row sits at index 0
+  // must preserve API order for active rows rather than prepending above everyone.
+  {
+    const chLim = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    chLim.value = "1234";
+    chLim.dispatch("input");
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    const ids = activeModal.querySelectorAll(".llm-share-grant-row").map((r) => r.dataset.grantUserId);
+    assert.deepEqual(ids, ["u-charlie", "u-bob", "u-dave"], "active rows [bob, dave] must stay in API order after kept removed row");
+    activeModal.querySelector('[data-llm-dismiss-removed="u-charlie"]').dispatch("click");
+    const idsAfterDismiss = activeModal.querySelectorAll(".llm-share-grant-row").map((r) => r.dataset.grantUserId);
+    assert.deepEqual(idsAfterDismiss, ["u-bob", "u-dave"], "after dismiss, DOM order matches API order");
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);

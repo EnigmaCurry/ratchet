@@ -855,3 +855,72 @@ test("Share dialog clears dirty flag when field reverts to server value so live 
   await h.sb.reloadLLMModelSharingModalBody("m1");
   assert.equal(h.modal.querySelector('[data-grant-user-id="u-charlie"]'), null, "revoked row with reverted field must be removed, not kept as ghost");
 });
+
+test("Share dialog preserves API order for active rows when a kept removed row sits at the top", async () => {
+  const mkGrant = (id, name, lim = 1000) => ({
+    grantee_user_id: id,
+    grantee_username: name,
+    grantee_display_name: name,
+    bot_count: 0,
+    token_limit: lim,
+    budget_period: "day",
+    period_used_tokens: 0,
+    created_at: "2026-06-10T00:00:00Z",
+  });
+  const h = createShareModalHarness(
+    [mkGrant("u-alice", "alice"), mkGrant("u-bob", "bob"), mkGrant("u-charlie", "charlie")],
+    [{ id: "u-dave", username: "dave", display_name: "dave" }],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const domOrder = () => h.modal.querySelectorAll(".llm-share-grant-row").map((r) => r.dataset.grantUserId);
+  const aliceInput = h.modal.querySelector('[data-budget-limit-for="u-alice"]');
+  aliceInput.focus();
+  aliceInput.value = "1234";
+  aliceInput.dispatch("input");
+  aliceInput.setSelectionRange(2, 2);
+
+  // Revoke alice elsewhere (stays at index 0 as removed row).
+  h.state.grantsResp = {
+    grants: [mkGrant("u-bob", "bob"), mkGrant("u-charlie", "charlie")],
+    users: [
+      { id: "u-alice", username: "alice", display_name: "alice" },
+      { id: "u-dave", username: "dave", display_name: "dave" },
+    ],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.deepEqual(domOrder(), ["u-alice", "u-bob", "u-charlie"]);
+
+  // Share with dave elsewhere -> API returns [bob, charlie, dave].
+  h.state.grantsResp = {
+    grants: [mkGrant("u-bob", "bob"), mkGrant("u-charlie", "charlie"), mkGrant("u-dave", "dave")],
+    users: [{ id: "u-alice", username: "alice", display_name: "alice" }],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.deepEqual(domOrder(), ["u-alice", "u-bob", "u-charlie", "u-dave"], "dave must be placed after charlie, not above alice");
+  assert.strictEqual(h.activeElement, aliceInput, "alice removed-draft input stays focused");
+  assert.equal(aliceInput.selectionStart, 2, "alice caret stays intact");
+
+  // Re-share with alice -> API order [alice, bob, charlie, dave] matches DOM order.
+  h.state.grantsResp = {
+    grants: [mkGrant("u-alice", "alice"), mkGrant("u-bob", "bob"), mkGrant("u-charlie", "charlie"), mkGrant("u-dave", "dave")],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.deepEqual(domOrder(), ["u-alice", "u-bob", "u-charlie", "u-dave"]);
+
+  // Also test inserting at the front while a removed row sits at index 0.
+  aliceInput.value = "5678";
+  aliceInput.dispatch("input");
+  h.state.grantsResp = {
+    grants: [mkGrant("u-aaron", "aaron"), mkGrant("u-bob", "bob"), mkGrant("u-charlie", "charlie"), mkGrant("u-dave", "dave")],
+    users: [{ id: "u-alice", username: "alice", display_name: "alice" }],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.deepEqual(domOrder(), ["u-alice", "u-aaron", "u-bob", "u-charlie", "u-dave"], "aaron inserted before bob while alice(removed) keeps its spot");
+
+  // Dismiss alice -> active DOM order equals exact API order.
+  h.modal.querySelector('[data-llm-dismiss-removed="u-alice"]').dispatch("click");
+  assert.deepEqual(domOrder(), ["u-aaron", "u-bob", "u-charlie", "u-dave"]);
+});

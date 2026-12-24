@@ -29996,9 +29996,13 @@ function reconcileLLMShareModalInPlace(bodyEl, modelRowId, modal, modelLabel, gr
     }
   }
 
-  // Reconcile active grants in server order without moving focused existing rows.
-  let cursor = (listEl.children && listEl.children[0]) || null;
-  for (const g of grants) {
+  // Reconcile active grants in server order without moving existing focused or
+  // kept removed rows: place each newly inserted row right after the preceding
+  // active row (or before the next existing active row when inserting first),
+  // skipping any removed rows so active DOM order always matches API order.
+  let lastActiveRow = null;
+  for (let i = 0; i < grants.length; i++) {
+    const g = grants[i];
     const uid = g.grantee_user_id;
     let row = existingByUID.get(uid);
     if (row) {
@@ -30007,16 +30011,26 @@ function reconcileLLMShareModalInPlace(bodyEl, modelRowId, modal, modelLabel, gr
       row = parseHTMLFragmentElement(renderShareGrantRowHTML(g));
       if (!row) continue;
       wireShareGrantRowEvents(bodyEl, row, modelRowId, modal);
-      if (cursor && typeof listEl.insertBefore === "function") {
-        listEl.insertBefore(row, cursor);
-      } else if (typeof listEl.appendChild === "function") {
-        listEl.appendChild(row);
+      if (lastActiveRow && typeof listEl.insertBefore === "function") {
+        listEl.insertBefore(row, lastActiveRow.nextElementSibling || null);
+      } else {
+        let nextActive = null;
+        for (let j = i + 1; j < grants.length; j++) {
+          const cand = existingByUID.get(grants[j].grantee_user_id);
+          if (cand && (!cand.dataset || cand.dataset.grantRemoved !== "1")) {
+            nextActive = cand;
+            break;
+          }
+        }
+        if (nextActive && typeof listEl.insertBefore === "function") {
+          listEl.insertBefore(row, nextActive);
+        } else if (typeof listEl.appendChild === "function") {
+          listEl.appendChild(row);
+        }
       }
       existingByUID.set(uid, row);
     }
-    if (cursor === row) {
-      cursor = row.nextElementSibling || null;
-    }
+    lastActiveRow = row;
   }
 
   const emptyEl = bodyEl.querySelector("#llm-share-empty-state");
