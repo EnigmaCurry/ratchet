@@ -130,6 +130,9 @@ func TestRemovalOutlivesTheClient(t *testing.T) {
 				}
 				b.f.mu.Lock()
 				defer b.f.mu.Unlock()
+				if _, ok := b.f.volumes[PodVolumeName(b.a)]; !ok {
+					t.Error("the workspace is gone")
+				}
 				if len(b.f.containers) != 0 {
 					t.Errorf("left: %v", b.f.containers)
 				}

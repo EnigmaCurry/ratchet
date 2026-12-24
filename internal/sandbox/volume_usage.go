@@ -239,7 +239,7 @@ func acquireSlot(ctx context.Context, sem chan struct{}) bool {
 
 // lockVolumeUsageForRemoval marks pod as being removed, cancels its
 // measurement whether queued or running, waits (bounded) for it to end, and
-// removes its helper. A queued measurement ends at once; a running one stops
+// removes its helper. ctx is a removalContext, and ends the waits. A queued measurement ends at once; a running one stops
 // before creating its helper or, if the create request is already sent,
 // after the engine answers it or the client gives up on it (30 s, which ends
 // before this wait does). Only an engine still processing a create the
@@ -256,12 +256,13 @@ func (m *SandboxManager) lockVolumeUsageForRemoval(ctx context.Context, pod mode
 		t := time.NewTimer(volumeUsageRemovalWait)
 		select {
 		case <-fl.done:
+		case <-ctx.Done():
 		case <-t.C:
 			log.Printf("ratchet [WARN] pod %s: volume usage measurement did not stop in time; removing its volume anyway", podKey(pod))
 		}
 		t.Stop()
 	}
-	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
 	_ = m.removeOwnedContainer(rctx, kindVolumeUsageHelper, PodVolumeUsageHelperName(pod))
 	rcancel()
 	return func() {

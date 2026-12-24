@@ -350,19 +350,19 @@ func (m *SandboxManager) dropRunningPod(key string, seq uint64) {
 // engine failed, nothing is forgotten; the error says so. Another instance's container is
 // not the Pod's. Caller must hold ps.mu.
 func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
 	rerr := m.removePodContainersLocked(ctx, ps, pod, ids...)
 	if rerr != nil {
 		// Podman can answer the removal of a container that is gone with an error
-		// (see ResetPodVM).
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trackTimeout)
-		defer cancel()
+		// (see ResetPodVM). An engine that cannot say so in time has it still.
 		for _, id := range m.podContainerIDs(ps, pod, ids...) {
-			if !m.containerStopped(sctx, id) {
+			if !m.containerStopped(ctx, id) {
 				ps.containerID = id
 				return fmt.Errorf("remove container: %w", rerr)
 			}
 		}
-		if !m.containerStopped(sctx, PodContainerName(pod)) {
+		if !m.containerStopped(ctx, PodContainerName(pod)) {
 			return fmt.Errorf("remove container: %w", rerr)
 		}
 		if !errors.Is(rerr, ErrForeignInstance) {
@@ -377,8 +377,6 @@ func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, 
 // containersGone reports whether the engine knows no container any more that has pod's
 // name or one of these ids.
 func (m *SandboxManager) containersGone(ctx context.Context, pod model.Pod, ids []string) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trackTimeout)
-	defer cancel()
 	for _, target := range append(ids, PodContainerName(pod)) {
 		if _, err := m.docker.InspectContainer(ctx, target); !errors.Is(err, ErrNotFound) {
 			return false
@@ -541,6 +539,8 @@ func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey st
 		}
 	}
 	m.runningMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
 	for k, u := range others {
 		if m.containerStopped(ctx, u.containerName) && (u.containerID == "" || m.containerStopped(ctx, u.containerID)) {
 			m.dropRunningPod(k, u.seq)

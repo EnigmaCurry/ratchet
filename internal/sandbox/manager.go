@@ -366,7 +366,8 @@ type podState struct {
 // RemovePodResources) starts waiting for ps.mu, so a holder stuck in the
 // engine (a ReadFile of a FIFO the bot planted) gives up at once instead of
 // when its own ctx expires. unlock cancels that context and releases ps.mu.
-// Use the returned context only while holding ps.mu.
+// Use the returned context only while holding ps.mu. What is removed with it has the
+// time of one operation (removalContext).
 func (ps *podState) lock(ctx context.Context) (context.Context, func()) {
 	ps.mu.Lock()
 	ps.abortMu.Lock()
@@ -377,7 +378,9 @@ func (ps *podState) lock(ctx context.Context) (context.Context, func()) {
 	ps.abortMu.Unlock()
 	hctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(abort, cancel)
+	hctx, done := withRemovalTime(hctx)
 	return hctx, func() {
+		done()
 		stop()
 		cancel()
 		ps.mu.Unlock()
@@ -4916,6 +4919,8 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 // container when a previously set limit is cleared back to unlimited). Limits that
 // would take the owner over their quota are not applied (model.ErrUserQuotaExceeded).
 func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) error {
+	ctx, cancel := context.WithTimeout(ctx, reapRemoveTimeout)
+	defer cancel()
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
@@ -4931,7 +4936,9 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 // with, those it has.
 func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
 	ps := m.getPodState(podKey(pod))
-	lctx, unlock := ps.lock(ctx)
+	lctx, cancel := context.WithTimeout(ctx, reapRemoveTimeout)
+	defer cancel()
+	lctx, unlock := ps.lock(lctx)
 	defer unlock()
 	undo := func() {}
 	insp, err := m.inspectPodContainer(lctx, pod)
@@ -5068,8 +5075,12 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 }
 
 // ResetPodVM removes the stateless container (and its ratchet-fw sidecar),
-// preserving the workspace volume.
+// preserving the workspace volume. It goes on without its client, but the wait
+// for the Pod counts as part of it (removalContext): requests that their clients
+// gave up do not hold the Pod one after the other.
 func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
 	// A lock (or reset) of an encrypted Pod stops its gocryptfs and
 	// detaches the workspace first, before waiting for ps.mu (whose holder
 	// may be stuck on the mount), so the plaintext is gone at once.
@@ -5085,9 +5096,6 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	doneAborting()
 	defer ps.mu.Unlock()
 	ps.pod = pod
-	// Begun, it is finished, also for a client that leaves meanwhile.
-	ctx, cancel := removalContext(ctx)
-	defer cancel()
 
 	// Again under the lock, for a boot that mounted it meanwhile. A helper
 	// of another instance stops the reset before anything of this Pod's
@@ -5143,8 +5151,11 @@ func markJobsKilledLocked(ps *podState) {
 
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
 // With removeVolume the Pod is being deleted: from the call on, nothing is
-// created for it again (ErrPodDeleted), unless UndoPodRemoval is called.
+// created for it again (ErrPodDeleted), unless UndoPodRemoval is called. Its time is
+// bounded like ResetPodVM's.
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
 	ps := m.getPodState(podKey(pod))
 	if removeVolume {
 		ps.removals.Add(1) // before waiting for ps.mu, so no waiter boots the Pod again
@@ -5164,10 +5175,25 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	}
 	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu
 	// lock order) so a concurrent build cannot finish after RemoveImage and
-	// leave an orphaned derived image tag.
-	ps.buildMu.Lock()
-	warnForeignLeft(pod, m.removeOwnedImage(ctx, PodCustomImageName(pod)))
-	ps.buildMu.Unlock()
+	// leave an orphaned derived image tag. A build that takes longer than this
+	// removal may is not waited for: the image goes when it ends.
+	imageGone, limit := make(chan struct{}), reapRemoveTimeout
+	go func() {
+		defer close(imageGone)
+		ps.buildMu.Lock()
+		defer ps.buildMu.Unlock()
+		ictx := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			ictx, cancel = context.WithTimeout(context.WithoutCancel(ctx), limit)
+			defer cancel()
+		}
+		warnForeignLeft(pod, m.removeOwnedImage(ictx, PodCustomImageName(pod)))
+	}()
+	select {
+	case <-imageGone:
+	case <-ctx.Done():
+	}
 	ps.cdpPort = 0
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}
@@ -5185,7 +5211,7 @@ func warnForeignLeft(pod model.Pod, err error) {
 
 // removeResourcesLocked removes pod's containers, network and, if asked, volume.
 // Resources labelled for another instance are left, with a warning (backlog #135);
-// the rest is removed. Caller must hold ps.mu.
+// the rest is removed. ctx is a removalContext. Caller must hold ps.mu.
 func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) {
 	warnForeignLeft(pod, m.dropContainerLocked(ctx, ps, pod))
 	warnForeignLeft(pod, m.removePodFirewallLocked(ctx, ps, pod))
@@ -5222,7 +5248,7 @@ func (m *SandboxManager) sweepLateCreatesLocked(ps *podState, pod model.Pod) {
 		if ps.checkNotDeleted() == nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), reapRemoveTimeout)
+		ctx, cancel := removalContext(context.Background())
 		defer cancel()
 		m.removeResourcesLocked(ctx, ps, pod, true)
 	}()
@@ -5242,8 +5268,16 @@ func (m *SandboxManager) UndoPodRemoval(pod model.Pod) {
 // workspace data. An unlocked encrypted Pod keeps its DEK in memory so the
 // next EnsurePodResources / cryptmount runs gocryptfs -init on the fresh
 // volume seamlessly; a locked one stays locked until unlocked, when the
-// cryptmount will initialize the fresh volume the same way.
-func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod) error {
+// cryptmount will initialize the fresh volume the same way. Its time is
+// bounded like ResetPodVM's, but it replaces no volume for a client that left.
+func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.Pod) error {
+	ctx, cancel := removalContext(client)
+	defer cancel()
+	if end, ok := ctx.Deadline(); ok {
+		var stop context.CancelFunc
+		client, stop = context.WithDeadline(client, end)
+		defer stop()
+	}
 	// A reset of an encrypted Pod stops its gocryptfs and detaches the
 	// workspace first, before waiting for ps.mu (whose holder may be stuck
 	// on the mount), so the plaintext is gone at once.
@@ -5272,7 +5306,7 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 		}
 	}
 	vol := PodVolumeName(pod)
-	if vinsp, verr := m.docker.InspectVolume(ctx, vol); verr == nil {
+	if vinsp, verr := m.docker.InspectVolume(client, vol); verr == nil {
 		if err := m.foreignResource(kindPodVolume, vol, vinsp.Labels); err != nil {
 			return err
 		}
@@ -5311,11 +5345,11 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 	// helper's bind cannot re-create the volume after it is removed; the
 	// returned release also clears cached volume usage.
 	release := m.lockVolumeUsageForRemoval(ctx, pod)
-	if err := m.removeOwnedVolume(ctx, vol); err != nil {
+	if err := m.removeOwnedVolume(client, vol); err != nil {
 		release()
 		return err
 	}
-	if err := m.docker.CreateVolume(ctx, vol, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
+	if err := m.docker.CreateVolume(client, vol, map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
 		release()
 		return err
 	}
@@ -5854,7 +5888,8 @@ func (m *SandboxManager) StartReaper(ctx context.Context) {
 var (
 	// reapProbeTimeout bounds one reapPod pass's probes (top, inspect).
 	reapProbeTimeout = 10 * time.Second
-	// reapRemoveTimeout bounds one reapPod pass's removals.
+	// reapRemoveTimeout bounds what one operation on a Pod, such as a reset, a
+	// delete, new limits or a reapPod pass, waits for removals (removalContext).
 	reapRemoveTimeout = 2 * time.Minute
 	// statsPodTimeout bounds one statsPod pass's engine calls.
 	statsPodTimeout = 10 * time.Second
@@ -6112,12 +6147,12 @@ func (m *SandboxManager) startReapPasses(ctx context.Context, wg *sync.WaitGroup
 // a reset. Its probes (top, inspect) share a reapProbeTimeout deadline and
 // end when a reset aborts the holder: a probe that fails that way reaps
 // nothing (only a container the engine reports gone, stopped or idle is
-// reaped). The removals, once decided, run on the caller's ctx bounded by
-// reapRemoveTimeout, so a reset waiting for ps.mu does not cut them short.
+// reaped). The removals, once decided, run on one removalContext of the
+// caller's ctx, so a reset waiting for ps.mu does not cut them short.
 func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	pctx, unlock := ps.lock(ctx)
 	defer unlock()
-	rctx, rcancel := context.WithTimeout(ctx, reapRemoveTimeout)
+	rctx, rcancel := removalContext(ctx)
 	defer rcancel()
 	probe, pcancel := context.WithTimeout(pctx, reapProbeTimeout)
 	defer pcancel()
