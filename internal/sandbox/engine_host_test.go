@@ -24,7 +24,7 @@ func hostBench(t *testing.T, mod func(*config.Config)) *limitsBench {
 
 // TestOperatorLimitsAboveTheHost: the operator's maximum and default for a Pod count as at
 // most what the engine's host has. A larger number would keep Docker from making the
-// container. A limit of the Pod's own is not changed.
+// container. A limit of the Pod's own is lowered to the operator's maximum only.
 func TestOperatorLimitsAboveTheHost(t *testing.T) {
 	const max, def = "RATCHET_POD_MAX_CPUS=64 is above the 8 CPUs", "RATCHET_POD_DEFAULT_CPUS=32 is above the 8 CPUs"
 	const maxMem, defMem = "RATCHET_POD_MAX_MEMORY_MB=65536 is above the 16384 MiB", "RATCHET_POD_DEFAULT_MEMORY_MB=32768 is above the 16384 MiB"
@@ -42,7 +42,7 @@ func TestOperatorLimitsAboveTheHost(t *testing.T) {
 		"below":                       {max: podCaps{4, 8192}, def: podCaps{2, 1024}, want: podCaps{2, 1024}},
 		"none":                        {want: podCaps{0, 0}},
 		"own limits":                  {max: podCaps{64, 65536}, own: podCaps{4, 20000}, want: podCaps{4, 20000}, warns: []string{max, maxMem}},
-		"own limits over the maximum": {max: podCaps{64, 65536}, own: podCaps{100, 70000}, want: podCaps{8, 16384}, warns: []string{max, maxMem}},
+		"own limits over the maximum": {max: podCaps{64, 65536}, own: podCaps{4, 70000}, want: podCaps{4, 65536}, warns: []string{max, maxMem}},
 		"the engine does not say":     {max: podCaps{100, 0}, silent: true, want: podCaps{64, 0}, warns: []string{"RATCHET_POD_MAX_CPUS=100 is above the 64 CPUs"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -115,6 +115,38 @@ func TestOwnLimitAboveTheHost(t *testing.T) {
 	other := &DockerError{Status: 400, Message: "invalid CPU set"}
 	if err := asHostCPUsError(other, 16); err != error(other) {
 		t.Errorf("another refusal became %v", err)
+	}
+}
+
+// TestOwnLimitAboveTheHostAndTheMaximum: whether it is also above the operator's maximum
+// makes no difference to a limit that the host cannot give.
+func TestOwnLimitAboveTheHostAndTheMaximum(t *testing.T) {
+	for _, kind := range []string{"docker", "podman"} {
+		for _, own := range []float64{8, 9, 64, 65, 100} {
+			t.Run(fmt.Sprint(kind, own), func(t *testing.T) {
+				b := hostBench(t, func(cfg *config.Config) { cfg.MaxPodCPUs = 64 })
+				b.f.infoKind, b.f.versionKind = kind, kind
+				pod, has := withLimits(b.a, own, 512), min(own, 64)
+				err := b.m.EnsurePodResources(context.Background(), pod)
+				if kind == "podman" || own <= 8 {
+					if err != nil {
+						t.Fatal(err)
+					}
+					b.has("started", pod, has, 512)
+					return
+				}
+				says := fmt.Sprintf("limit of %v CPUs is more than the 8 of the container host", has)
+				if err == nil || !strings.Contains(err.Error(), says) {
+					t.Errorf("start: %v, want %q", err, says)
+				}
+				b.start(b.a)
+				b.m.BeginTurn(b.a.ID)
+				if err := b.m.ApplyPodLimits(context.Background(), pod); err == nil || !strings.Contains(err.Error(), says) {
+					t.Errorf("stored while it runs: %v, want %q", err, says)
+				}
+				b.has("as before", b.a, 1, 512)
+			})
+		}
 	}
 }
 

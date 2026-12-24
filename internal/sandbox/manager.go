@@ -1209,7 +1209,8 @@ func (m *SandboxManager) isEncryptedMounted(ctx context.Context, containerID str
 // effectiveCPULimit is the most CPUs a Pod may have by its settings and the operator's,
 // 0 if they set no bound. For a Pod without a limit (limits) that is the operator's maximum,
 // which its container gets only if no quota leaves less. The operator's numbers count as at
-// most what the engine's host has (knownHost); a limit of the Pod's own stays as it is.
+// most what the engine's host has (knownHost). A limit of the Pod's own is lowered to the
+// operator's maximum, but not to that: checkHostCPUs refuses it, whatever the maximum is.
 func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
 	cpu := pod.CPULimit
 	if cpu <= 0 && m.cfg.DefaultPodCPUs > 0 {
@@ -1221,7 +1222,7 @@ func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
 	if cpu <= 0 {
 		return 0
 	}
-	if cpu != pod.CPULimit {
+	if pod.CPULimit <= 0 {
 		cpu = min(cpu, m.knownHost().cpus)
 	}
 	return wholeCPUSteps(cpu)
@@ -1238,7 +1239,7 @@ func (m *SandboxManager) effectiveMemoryLimitMB(pod model.Pod) int64 {
 	if mem <= 0 {
 		return 0
 	}
-	if mem != pod.MemoryLimitMB {
+	if pod.MemoryLimitMB <= 0 {
 		mem = min(mem, m.knownHost().memoryMB)
 	}
 	return mem
