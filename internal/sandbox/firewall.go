@@ -429,15 +429,21 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 	if err != nil {
 		return "", fmt.Errorf("create firewall container: %w", err)
 	}
+	// Like other removals, one after a failure has its own time and goes on without the
+	// client (removalContext).
+	discard := func() {
+		rctx, cancel := removalContext(ctx)
+		defer cancel()
+		_ = m.docker.RemoveContainer(rctx, fwID, true)
+		_ = m.docker.RemoveContainer(rctx, fwName, true)
+	}
 	if err := m.docker.StartContainer(ctx, fwID); err != nil {
-		_ = m.docker.RemoveContainer(ctx, fwID, true)
-		_ = m.docker.RemoveContainer(ctx, fwName, true)
+		discard()
 		return "", fmt.Errorf("start firewall container: %w", err)
 	}
 	// Fail closed: load nftables rules BEFORE starting the unprivileged Pod container.
 	if err := m.loadPodFirewallRules(ctx, fwID, policy); err != nil {
-		_ = m.docker.RemoveContainer(ctx, fwID, true)
-		_ = m.docker.RemoveContainer(ctx, fwName, true)
+		discard()
 		return "", err
 	}
 	ps.fwContainerID = fwID

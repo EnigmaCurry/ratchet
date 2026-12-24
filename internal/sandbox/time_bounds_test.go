@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // endsIn fails unless f, which waits for an engine that does not answer, ends in time. ctx
@@ -95,5 +98,67 @@ func TestRemovalWaitsForAMeasurementOnlyInItsTime(t *testing.T) {
 	endsIn(t, volumeUsageRemovalWait/2, func(context.Context) { m.lockVolumeUsageForRemoval(over, pod)() })
 	if !cancelled {
 		t.Error("the measurement was not cancelled")
+	}
+}
+
+// TestRemovalOfAFailedSidecarIsBounded: a firewall sidecar that did not start, or did not
+// get its rules, goes in the time that removals have, although the engine does not answer,
+// and also if the client left.
+func TestRemovalOfAFailedSidecarIsBounded(t *testing.T) {
+	shortWaits(t)
+	for name, fails := range map[string]string{"start": "/start", "rules": "/exec"} {
+		t.Run(name, func(t *testing.T) {
+			m, f := newTestManager(t, "", nil)
+			f.requestHook = func(_, path string) int {
+				if strings.HasSuffix(path, fails) {
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+			var asked atomic.Int32
+			hang := hangingEngine(t, m, f, func(r *http.Request) bool {
+				if removesContainer(r) {
+					asked.Add(1)
+					return true
+				}
+				return false
+			})
+			boot := func(ctx context.Context, pod model.Pod) error {
+				ps := m.getPodState(podKey(pod))
+				ps.mu.Lock()
+				defer ps.mu.Unlock()
+				_, err := m.bootFirewallSidecarLocked(ctx, ps, pod, PodNetworkName(pod), DefaultDockerRuntimeInfo(), model.PodEgressPolicy{Mode: model.EgressModeStandard}, "")
+				return err
+			}
+			hang.Store(true)
+			endsIn(t, reapRemoveTimeout+5*time.Second, func(ctx context.Context) {
+				if err := boot(ctx, testPod("a")); err == nil {
+					t.Error("no error")
+				}
+			})
+			if asked.Load() == 0 {
+				t.Error("its removal was not asked for")
+			}
+			hang.Store(false)
+			pod := testPod("b")
+			client, leave := context.WithCancel(context.Background())
+			defer leave()
+			fail := f.requestHook
+			f.requestHook = func(method, path string) int {
+				if status := fail(method, path); status != 0 {
+					leave()
+					return status
+				}
+				return 0
+			}
+			if err := boot(client, pod); err == nil {
+				t.Error("no error")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.containers[PodFirewallContainerName(pod)] != nil {
+				t.Error("the client left, and so the sidecar stays")
+			}
+		})
 	}
 }
