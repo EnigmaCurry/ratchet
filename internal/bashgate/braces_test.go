@@ -22,14 +22,41 @@ func plantedFiles(t *testing.T, folder string, names ...string) {
 	}
 }
 
+// bracesRandom gives random numbers and says when to stop making words. A failure logs
+// what repeats it: BRACES_SEED, and BRACES_MADE for the number of words. BRACES_SECS is
+// the time to make them in.
+func bracesRandom(t *testing.T) (r *rand.Rand, more func(made int) bool) {
+	number := func(name string, otherwise int64) int64 {
+		s := os.Getenv(name)
+		if s == "" {
+			return otherwise
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return n
+	}
+	seed, count, last := number("BRACES_SEED", time.Now().UnixNano()), number("BRACES_MADE", 0), 0
+	end := time.Now().Add(time.Duration(number("BRACES_SECS", 3)) * time.Second)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("to repeat: BRACES_SEED=%d BRACES_MADE=%d go test ./internal/bashgate -run '^%s$'", seed, last, t.Name())
+		}
+	})
+	return rand.New(rand.NewSource(seed)), func(made int) bool {
+		last = made + 1
+		if count > 0 {
+			return int64(made) < count
+		}
+		return time.Now().Before(end)
+	}
+}
+
 // One word made mostly of braces. When it runs unasked, bash may not make a word of
 // it that begins with -, nor several words unless all begin with the same character.
 func TestBracesStayOneWord(t *testing.T) {
-	secs, _ := strconv.Atoi(os.Getenv("BRACES_SECS"))
-	if secs == 0 {
-		secs = 3
-	}
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	r, more := bracesRandom(t)
 	ends := []string{"-x", "-f", "--format=", "--pre=", "--exec=", "-o=", "-o", "a", "a=", "=", "$C", `"$C"`, `"$S"`, "${C}", "[{-]", "[-{]", "[-}]", "[!{a]", "?", "?{}", "*", "-*", "-?", "-[{x]", "~/", "~", "a:", "/", "./", `\\-`, `'-'`, "", "@", "+", "..", ",", `\\{`, `\\?`, `\\[`, "}", "]"}
 	glue := []string{"[{-]", "[-}]", "-x", "--pre=", "=", "{", "{", "{", "}", "}", "}", ",", ",", "..", "..", ".", `\{`, `\}`, `\,`, `","`, "','", `"{"`, `'}'`, `".."`, `.\.`, `'.'.`, ".\\\n.", ".''.", ",\\\n", "''", `""`, `\`, "-", "-", "--", `\-`, "'-'", "x", "a", "1", "3", "z", "0", "-1",
 		"{{.Names}}", "{.items[0]}", "{{json}}", "{a}", "{b,c}", "{1..3}", "{a..c..2}", "{-,x}", "{,}", "{-1..-3}", "{+1..2}", "{01..3}", "{a..-}", "{}", "{@}", "{*}", "{?}", "{[a,b]}", "[,]", "[a,-]", "*", "?", "[!a]", "~", "~/", "~+", "@", "!", "#", "=", ":", "+", "$", `"$C"`, `{"$C"}`, `{"$(echo a,-b)"}`, "{\"`echo a,-b`\"}", `"${C}"`, `{"$S"}`, `"$(echo ,)"`, `"$(echo ..)"`,
@@ -38,7 +65,7 @@ func TestBracesStayOneWord(t *testing.T) {
 	pre := map[string]string{"docker": " ps ", "podman": " ps ", "openssl": " x509 ", "cargo": " test ", "kubectl": " get "}
 	cmds := []string{`less ~:z-{+1..2}{"$C"},%,}`} // words with ~ and with /h
 	made, multi := 0, 0
-	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end) && len(cmds) < 25000; made++ {
+	for ; more(made) && len(cmds) < 25000; made++ {
 		n := names[r.Intn(len(names))]
 		var b strings.Builder
 		for k := 1 + r.Intn(9); k > 0; k-- {
