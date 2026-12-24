@@ -752,7 +752,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	m.dropStaleIDLocked(ctx, ps, pod)
-	m.settleCapsLocked(ctx, podKey(pod))
+	m.settleCapsLocked(ctx, ps, pod)
 
 	// 3. Reuse the running container (and sidecar firewall in standard/strict)
 	// if it is alive, runs as the unprivileged user, matches the target image
@@ -5022,7 +5022,7 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 	ps.containerID = insp.ID
 	has, runs, err := m.updateCapsLocked(lctx, ps, pod, insp, caps)
 	if err != nil {
-		m.recountLocked(lctx, before, insp.ID, err)
+		m.recountLocked(lctx, before, insp, err)
 		return model.Pod{}, limitsNotChanged(err)
 	}
 	// Its place in the quota is still the larger of old and new, so it can go back.
@@ -5038,7 +5038,7 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 		return updated, m.applyPodLimitsLocked(lctx, ps, updated)
 	}
 	if runs {
-		m.recordRunningPod(updated, insp.ID, has)
+		m.recordChangedPod(updated, insp.ID, has)
 		m.fireVMStatus(m.buildRunningStatusLocked(lctx, ps, updated, insp.ID, insp.Config.Image, true))
 	}
 	return updated, nil
@@ -5081,24 +5081,29 @@ func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, po
 	if err != nil {
 		log.Printf("ratchet [WARN] Pod %q: put its old limits back: %v", podKey(pod), err)
 	}
-	m.recountLocked(ctx, pod, insp.ID, err)
+	m.recountLocked(ctx, pod, insp, err)
 	m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true))
 }
 
 // recountLocked enters pod with the caps its container has after a change of them, which
-// ended with err. While that leaves open what the engine did, or will do, its place in the
+// ended with err; before is the container as it was then. While that leaves open what the engine did, or will do, its place in the
 // quota stays as reserved, until settleCapsLocked. Caller must hold ps.mu.
-func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, cid string, err error) {
+func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, before *ContainerInspect, err error) {
+	defer func() {
+		m.runningMu.Lock()
+		defer m.runningMu.Unlock()
+		m.setBackLocked(pod, containerCaps(before))
+	}()
 	var answered *DockerError
 	if err == nil || errors.As(err, &answered) || errors.Is(err, errUpdateOpen) {
-		if insp, ierr := m.docker.InspectContainer(ctx, cid); ierr == nil && insp.State.Running {
+		if insp, ierr := m.docker.InspectContainer(ctx, before.ID); ierr == nil && insp.State.Running {
 			m.recordRunningContainer(pod, insp)
 			return
 		}
 	}
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
-	m.setRunningIDLocked(podKey(pod), cid)
+	m.setRunningIDLocked(podKey(pod), before.ID)
 	if u, ok := m.runningPods[podKey(pod)]; ok {
 		u.pod, u.unsettled = pod, true
 		m.runningPods[podKey(pod)] = u
@@ -5133,11 +5138,11 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 	}
 	has, runs, err := m.updateCapsLocked(ctx, ps, pod, insp, caps)
 	if err != nil {
-		m.recountLocked(ctx, pod, insp.ID, err)
+		m.recountLocked(ctx, pod, insp, err)
 		return err
 	}
 	if runs {
-		m.recordRunningPod(pod, insp.ID, has)
+		m.recordChangedPod(pod, insp.ID, has)
 		m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, has != containerCaps(insp)))
 	}
 	return nil
@@ -5151,11 +5156,9 @@ func (m *SandboxManager) updateCapsLocked(ctx context.Context, ps *podState, pod
 	if caps == has {
 		return has, true, nil
 	}
-	userProcs := 0
-	if top, terr := m.docker.ContainerTop(ctx, insp.ID); terr == nil {
-		userProcs = countUserProcs(top)
-	}
-	idle := ps.activeTurns == 0 && userProcs == 0
+	// One of which the engine cannot say what runs in it is not taken for idle.
+	top, terr := m.docker.ContainerTop(ctx, insp.ID)
+	idle := terr == nil && ps.activeTurns == 0 && countUserProcs(top) == 0
 	remove := func() error {
 		if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
 			return err

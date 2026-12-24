@@ -72,7 +72,8 @@ func (b *limitsBench) answered(pod model.Pod) {
 
 // TestLateUpdateIsCounted: an update that was given up can be carried out later, also
 // after the Pod was used again and its container still had the old limits. Until it is
-// known what became of it, the Pod counts with the larger ones.
+// known what became of it, the Pod counts with the larger ones. The container then gets
+// those back that are stored.
 func TestLateUpdateIsCounted(t *testing.T) {
 	ctx := context.Background()
 	limit, settle := reapRemoveTimeout, brokenSettle
@@ -139,9 +140,9 @@ func TestLateUpdateIsCounted(t *testing.T) {
 					brokenSettle = 0
 				}
 				look()
-				b.has("settled", b.a, c.to.cpus, c.to.memoryMB)
+				b.has("settled", b.a, c.from.cpus, c.from.memoryMB)
 				b.start(b.b)
-				b.has("beside what it has", b.b, 4-c.to.cpus, 4096-c.to.memoryMB)
+				b.has("beside what it has", b.b, 4-c.from.cpus, 4096-c.from.memoryMB)
 				// Nor does it count for longer.
 				b.reset(b.b)
 				if _, err := b.change(b.a, 0.25, 256); err != nil {

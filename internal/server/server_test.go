@@ -2155,6 +2155,18 @@ func TestPodResourceLimitsAndContainerResetRoutes(t *testing.T) {
 		t.Fatalf("expected ApplyPodLimits called with (4.0, 8192), got %+v", applied)
 	}
 
+	// The same limits again: the container can have others.
+	req = httptest.NewRequest(http.MethodPut, "/api/pods/"+pod.ID, strings.NewReader(`{"display_name":"Res","cpu_limit":4,"memory_limit_mb":8192}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	sb.mu.Lock()
+	applied = append([]model.Pod(nil), sb.appliedPods...)
+	sb.mu.Unlock()
+	if rec.Code != http.StatusOK || len(applied) != 2 || applied[1].CPULimit != 4.0 || applied[1].MemoryLimitMB != 8192 {
+		t.Fatalf("saved again: %d, applied %+v; want (4.0, 8192) once more", rec.Code, applied)
+	}
+
 	// 3. PUT /api/pods/{id} with explicit 0 clears limits back to unlimited.
 	req = httptest.NewRequest(http.MethodPut, "/api/pods/"+pod.ID, strings.NewReader(`{"display_name":"Res","cpu_limit":0,"memory_limit_mb":0}`))
 	authHdr(req)
