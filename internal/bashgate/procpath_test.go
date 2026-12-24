@@ -79,7 +79,7 @@ func TestWritesThroughProc(t *testing.T) {
 				t.Errorf("%q runs", cmd)
 			}
 		}
-		for _, cmd := range []string{"cd %s /proc/self/cwd/a && make", "cd %s /workspace/a && echo x > b", "cd %s a; echo x > /dev/null", "cd %s /proc && cat cpuinfo > /workspace/a"} {
+		for _, cmd := range []string{"cd %s /proc/self/cwd/a && make", "cd %s /workspace/a && echo x > b", "cd %s a; echo x > /dev/null", "cd %s /usr/local/bin; echo x > ../a", "cd %s /proc && cat cpuinfo > /workspace/a"} {
 			cmd = strings.Replace(cmd, "%s", option, 1)
 			if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAllow {
 				t.Errorf("%q asks: %s", cmd, d.Reason)

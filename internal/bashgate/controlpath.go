@@ -489,15 +489,6 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 		target, relative, ok = p.fixedPath(words[1])
 	}
 	if !ok || strings.HasPrefix(target, "-") {
-		for _, w := range targets { // cd -P /proc
-			if to, relative, ok := p.fixedPath(w); ok && !relative {
-				p.dirs.add(path.Clean(to))
-			} else if ok {
-				for _, d := range slices.Clone(p.dirs.known) {
-					p.dirs.add(path.Join(d, to))
-				}
-			}
-		}
 		for _, w := range words[1:] {
 			stars := withStars(w)
 			for _, text := range []string{w.text, stars} {
@@ -519,6 +510,15 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 					if full := path.Join(d, place); p.decidesProgramsText(full) || p.paths().isOwnerSetting(full) {
 						p.dirs.add(full)
 					}
+				}
+			}
+		}
+		for _, w := range targets { // cd -P /proc
+			if to, relative, ok := p.fixedPath(w); ok && !relative {
+				p.dirs.add(path.Clean(to))
+			} else if ok {
+				for _, d := range slices.Clone(p.dirs.known) {
+					p.dirs.add(path.Join(d, to))
 				}
 			}
 		}
