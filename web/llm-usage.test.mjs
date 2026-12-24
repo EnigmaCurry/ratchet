@@ -1196,3 +1196,63 @@ test("Share dialog reconciliation property test: 300 seeded random sequences pre
     }
   }
 });
+
+test("Share dialog preserves and clamps selection when a focused clean field takes a new server value", async () => {
+  const h = createShareModalHarness(
+    [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 6666, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    [],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const bobInput = h.modal.querySelector('[data-budget-limit-for="u-bob"]');
+  const charlieInput = h.modal.querySelector('[data-budget-limit-for="u-charlie"]');
+  bobInput.focus();
+  bobInput.setSelectionRange(2, 2);
+
+  // 1. Same-length remote update (6666 -> 7777): caret stays at [2, 2].
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 7777, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(bobInput.value, "7777");
+  assert.equal(bobInput.selectionStart, 2, "caret start kept at 2 on same-length update");
+  assert.equal(bobInput.selectionEnd, 2, "caret end kept at 2 on same-length update");
+  assert.strictEqual(h.activeElement, bobInput, "focus must remain on bob (charlie update must not steal focus)");
+  assert.equal(charlieInput.value, "2000");
+
+  // 2. Range selection [1, 4] with shorter remote update (7777 -> 99): clamps to [1, 2].
+  bobInput.setSelectionRange(1, 4);
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 99, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(bobInput.value, "99");
+  assert.equal(bobInput.selectionStart, 1, "selectionStart kept within bounds");
+  assert.equal(bobInput.selectionEnd, 2, "selectionEnd clamped to new length");
+
+  // 3. Caret [2, 2] with budget removed (99 -> ""): clamps to [0, 0].
+  bobInput.setSelectionRange(2, 2);
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 0, budget_period: "", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(bobInput.value, "");
+  assert.equal(bobInput.selectionStart, 0, "caret clamped to 0 on unlimited");
+  assert.equal(bobInput.selectionEnd, 0, "caret clamped to 0 on unlimited");
+});

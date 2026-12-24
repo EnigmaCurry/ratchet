@@ -29861,8 +29861,23 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
     const dirty = !clearDirty && isShareFieldDirty(limInput);
     limInput.setAttribute("data-server-value", curLim);
     if (!dirty && String(limInput.value ?? "") !== curLim) {
+      const isFocused = typeof document !== "undefined" && document.activeElement === limInput;
+      const prevStart = isFocused && typeof limInput.selectionStart === "number" ? limInput.selectionStart : null;
+      const prevEnd = isFocused && typeof limInput.selectionEnd === "number" ? limInput.selectionEnd : null;
+      const prevDir = isFocused && typeof limInput.selectionDirection === "string" ? limInput.selectionDirection : undefined;
       limInput.value = curLim;
       if (typeof limInput.setAttribute === "function") limInput.setAttribute("value", curLim);
+      if (isFocused && prevStart !== null && prevEnd !== null && typeof limInput.setSelectionRange === "function") {
+        const len = curLim.length;
+        const nextStart = Math.max(0, Math.min(prevStart, len));
+        const nextEnd = Math.max(0, Math.min(prevEnd, len));
+        try {
+          if (prevDir) limInput.setSelectionRange(nextStart, nextEnd, prevDir);
+          else limInput.setSelectionRange(nextStart, nextEnd);
+        } catch {
+          /* ignore if input does not support selection */
+        }
+      }
     }
     syncShareFieldDirty(limInput);
     limHidden = dirty && String(limInput.value ?? "") !== curLim;

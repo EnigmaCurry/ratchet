@@ -927,6 +927,32 @@ vm.runInContext(codeFromGo, sb);
     assert.strictEqual(focusedEl, bobLim, "focused bob input must stay focused");
     assert.strictEqual(activeModal.querySelector('[data-grant-user-id="u-bob"]'), bobRow, "bob row identity unchanged");
   }
+
+  // #205 R3 Item 2: Focused clean field taking a new server value keeps selection clamped to new length.
+  {
+    const erinLim = activeModal.querySelector('[data-budget-limit-for="u-erin"]');
+    erinLim.focus();
+    erinLim.setSelectionRange(2, 2);
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-erin", grantee_username: "erin", grantee_display_name: "Erin", bot_count: 0, token_limit: 7777, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(erinLim.value, "7777");
+    assert.equal(erinLim.selectionStart, 2);
+    assert.equal(erinLim.selectionEnd, 2);
+
+    erinLim.setSelectionRange(4, 4);
+    mockGrantsResp.grants[2].token_limit = 55;
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(erinLim.value, "55");
+    assert.equal(erinLim.selectionStart, 2);
+    assert.equal(erinLim.selectionEnd, 2);
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);
