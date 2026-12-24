@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -130,11 +131,41 @@ func localMemoryMB(path string) int64 {
 	return model.MaxMemoryLimitMB
 }
 
-// engineHost is what the engine's host has: the most that a Pod without a limit is given
-// of a quota. Docker refuses more CPUs. More memory would be of no use to the Pod, and
-// would count as taken: a large quota would be used up by one Pod.
+// engineHost is what the engine's host has: the most that a Pod gets of a quota, or of the
+// operator's numbers, without a limit of its own. Docker refuses more CPUs. More memory
+// would be of no use to the Pod, and would count as taken: a large quota would be used up
+// by one Pod.
 func (m *SandboxManager) engineHost(ctx context.Context) podCaps {
-	host, info := localHost, m.RuntimeInfo(ctx)
+	m.RuntimeInfo(ctx)
+	host := m.knownHost()
+	m.warnAboveHost("CPUS", "CPUs", m.cfg.MaxPodCPUs, m.cfg.DefaultPodCPUs, host.cpus)
+	m.warnAboveHost("MEMORY_MB", "MiB of memory", float64(m.cfg.MaxPodMemoryMB), float64(m.cfg.DefaultPodMemoryMB), float64(host.memoryMB))
+	return host
+}
+
+// warnAboveHost logs once that the operator's maximum or default for a Pod is above what
+// the engine's host has.
+func (m *SandboxManager) warnAboveHost(suffix, unit string, maximum, def, host float64) {
+	for _, v := range []struct {
+		name  string
+		value float64
+	}{{"RATCHET_POD_MAX_", maximum}, {"RATCHET_POD_DEFAULT_", def}} {
+		if v.value <= host {
+			continue
+		}
+		if _, warned := m.hostWarned.LoadOrStore(v.name+suffix, true); !warned {
+			log.Printf("ratchet [WARN] %s%s=%s is above the %s %s of the container host and counts as that; write 0 to set none",
+				v.name, suffix, strconv.FormatFloat(v.value, 'f', -1, 64), strconv.FormatFloat(host, 'f', -1, 64), unit)
+		}
+	}
+}
+
+// knownHost is engineHost without asking the engine: what it said last.
+func (m *SandboxManager) knownHost() podCaps {
+	m.rtMu.Lock()
+	info := m.rtInfo
+	m.rtMu.Unlock()
+	host := localHost
 	if info.CPUs > 0 {
 		host.cpus = float64(info.CPUs)
 	}
@@ -601,6 +632,7 @@ func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 // that did not happen. runningMu is held only to look at the entries, never while waiting
 // for the engine or another lock.
 func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (caps podCaps, release func(), err error) {
+	host := m.engineHost(ctx)
 	if err := m.checkLimits(pod); err != nil {
 		return podCaps{}, nil, err
 	}
@@ -615,7 +647,6 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 	if err != nil {
 		return podCaps{}, nil, err
 	}
-	host := m.engineHost(ctx)
 
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
@@ -832,6 +863,7 @@ func capChangeOf[T int64 | float64](cur, want T, wasOpen bool) capChange {
 // container then has. before is the Pod as it was counted, for a change that is not made.
 // Caller must hold the Pod's ps.mu.
 func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur podCaps) (caps podCaps, before model.Pod, err error) {
+	host := m.engineHost(ctx)
 	if err := m.checkLimits(pod); err != nil {
 		return podCaps{}, pod, err
 	}
@@ -849,7 +881,6 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	}
 	cpus, mem, known := changes()
 	var q UserQuota
-	var host podCaps
 	takesMore := func(c capChange) bool { return c == capRaise || c == capRemain }
 	if owner != "" {
 		if takesMore(cpus) || takesMore(mem) || (!known && (want.cpus <= 0 || want.memoryMB <= 0)) {
@@ -857,7 +888,6 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 				return podCaps{}, pod, err
 			}
 			cpus, mem, _ = changes() // the count can have found the Pod
-			host = m.engineHost(ctx)
 		} else if cpus != capSet || mem != capSet {
 			if q, err = m.effectiveUserQuota(ctx, owner); err != nil {
 				return podCaps{}, pod, err

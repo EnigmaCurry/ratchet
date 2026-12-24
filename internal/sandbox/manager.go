@@ -127,6 +127,7 @@ type SandboxManager struct {
 	// rtLastKind is the engine kind last identified by a probe (not by the
 	// RATCHET_CONTAINER_RUNTIME override), kept when a later probe fails.
 	rtLastKind     string
+	hostWarned     sync.Map // of warnAboveHost
 	podmanWarnOnce sync.Once
 	// overrideWarnOnce logs once that RATCHET_CONTAINER_RUNTIME=docker
 	// disagrees with a probe that identified Podman.
@@ -947,7 +948,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 	if err != nil {
 		m.removePodFirewallLocked(ctx, ps, pod)
-		return "", fmt.Errorf("create container: %w", err)
+		return "", fmt.Errorf("create container: %w", asHostCPUsError(err, caps.cpus))
 	}
 	if err := m.docker.StartContainer(ctx, cid); err != nil {
 		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
@@ -1199,7 +1200,8 @@ func (m *SandboxManager) isEncryptedMounted(ctx context.Context, containerID str
 
 // effectiveCPULimit is the most CPUs a Pod may have by its settings and the operator's,
 // 0 if they set no bound. For a Pod without a limit (limits) that is the operator's maximum,
-// which its container gets only if no quota leaves less.
+// which its container gets only if no quota leaves less. The operator's numbers count as at
+// most what the engine's host has (knownHost); a limit of the Pod's own stays as it is.
 func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
 	cpu := pod.CPULimit
 	if cpu <= 0 && m.cfg.DefaultPodCPUs > 0 {
@@ -1210,6 +1212,9 @@ func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
 	}
 	if cpu <= 0 {
 		return 0
+	}
+	if cpu != pod.CPULimit {
+		cpu = min(cpu, m.knownHost().cpus)
 	}
 	return wholeCPUSteps(cpu)
 }
@@ -1222,8 +1227,11 @@ func (m *SandboxManager) effectiveMemoryLimitMB(pod model.Pod) int64 {
 	if m.cfg.MaxPodMemoryMB > 0 && (mem <= 0 || mem > m.cfg.MaxPodMemoryMB) {
 		mem = m.cfg.MaxPodMemoryMB
 	}
-	if mem < 0 {
+	if mem <= 0 {
 		return 0
+	}
+	if mem != pod.MemoryLimitMB {
+		mem = min(mem, m.knownHost().memoryMB)
 	}
 	return mem
 }
@@ -5025,8 +5033,21 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 // limitsNotChanged is the answer to a change of limits that the engine did not apply. The
 // engine's error is not wrapped: that it does not know a container says nothing of the Pod.
 func limitsNotChanged(err error) error {
+	var tooMany *hostCPUsError
+	if errors.As(err, &tooMany) { // to try again, or to stop the Pod, does not help
+		return &limitsRefusedError{tooMany}
+	}
 	return fmt.Errorf("%w (%v)", model.ErrLimitsNotApplied, err)
 }
+
+// limitsRefusedError is an ErrLimitsNotApplied that only other limits can avoid.
+type limitsRefusedError struct{ reason *hostCPUsError }
+
+func (e *limitsRefusedError) Error() string {
+	return "the new limits were not saved: " + e.reason.Error()
+}
+
+func (e *limitsRefusedError) Unwrap() error { return model.ErrLimitsNotApplied }
 
 // restoreCapsLocked gives the container of insp the caps back that it had then, after pod's
 // new limits were not stored. Caller must hold ps.mu.
@@ -5137,7 +5158,9 @@ func (m *SandboxManager) updateCapsLocked(ctx context.Context, ps *podState, pod
 	}
 	if upd, any := m.capsUpdate(ctx, insp, caps); any {
 		if err := m.sendCapsUpdate(ctx, pod, insp.ID, upd, caps); err != nil {
-			if idle {
+			err = asHostCPUsError(err, caps.cpus)
+			var tooMany *hostCPUsError
+			if idle && !errors.As(err, &tooMany) { // a new container could not have them either
 				return podCaps{}, false, remove()
 			}
 			return has, true, err

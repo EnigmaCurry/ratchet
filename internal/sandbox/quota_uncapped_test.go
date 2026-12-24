@@ -622,7 +622,7 @@ func TestOperatorLimitsOutOfRange(t *testing.T) {
 				t.Errorf("%s_*=%s: %v", key, value, err)
 				continue
 			}
-			b.has(key+"_*="+value, pod, model.MaxCPULimit, model.MaxMemoryLimitMB)
+			b.has(key+"_*="+value, pod, localHost.cpus, localHost.memoryMB)
 		}
 	}
 }
@@ -669,8 +669,12 @@ func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
 				b.start(two)
 				b.has("the second", two, 1, tc.wantTwo)
 			}
-			if st, err := b.m.PodStatus(ctx, one); err != nil || (tc.max != tc.wantOne && st.QuotaMemoryCapMB != tc.wantOne) || st.MemoryLimitMB != tc.wantOne {
-				t.Errorf("status %+v, %v; want a cap of %d MiB", st, err, tc.wantOne)
+			byQuota := tc.wantOne
+			if tc.max > 0 {
+				byQuota = 0 // here it is the maximum, at most the host's
+			}
+			if st, err := b.m.PodStatus(ctx, one); err != nil || st.QuotaMemoryCapMB != byQuota || st.MemoryLimitMB != tc.wantOne {
+				t.Errorf("status %+v, %v; want a cap of %d MiB, %d for the quota", st, err, tc.wantOne, byQuota)
 			}
 			// A restart counts what the container has.
 			b.m = b.restartedManager()

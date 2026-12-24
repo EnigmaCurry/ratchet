@@ -863,6 +863,18 @@ func (f *fakeDocker) lookup(name string) *fakeContainer {
 	return f.containers[name]
 }
 
+// refusesCPUs answers a container with more CPUs than the host has, as Docker does.
+func (f *fakeDocker) refusesCPUs(w http.ResponseWriter, nano int64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.infoKind != "docker" || f.cpus == 0 || nano <= int64(f.cpus)*1e9 {
+		return false
+	}
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = fmt.Fprintf(w, `{"message":"range of CPUs is from 0.01 to %[1]d.00, as there are only %[1]d CPUs available"}`, f.cpus)
+	return true
+}
+
 func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Image      string            `json:"Image"`
@@ -895,6 +907,9 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	name := r.URL.Query().Get("name")
 
+	if f.refusesCPUs(w, body.HostConfig.NanoCPUs) {
+		return
+	}
 	f.mu.Lock()
 	hook := f.createHook
 	f.mu.Unlock()
@@ -1040,6 +1055,9 @@ func (f *fakeDocker) handleContainerUpdate(w http.ResponseWriter, r *http.Reques
 		CpuQuota   int64 `json:"CpuQuota"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	if f.refusesCPUs(w, body.NanoCPUs) {
+		return
+	}
 	f.mu.Lock()
 	c := f.lookup(name)
 	if c == nil {

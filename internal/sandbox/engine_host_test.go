@@ -1,0 +1,108 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// hostBench is a bench without a quota whose engine has a host with 8 CPUs and 16 GiB.
+func hostBench(t *testing.T, mod func(*config.Config)) *limitsBench {
+	b := newLimitsBench(t)
+	b.quota = UserQuota{}
+	b.m, b.f = newTestManager(t, "", mod)
+	b.m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+	b.f.infoKind, b.f.cpus, b.f.memTotal = "docker", 8, 16<<30
+	return b
+}
+
+// TestOperatorLimitsAboveTheHost: the operator's maximum and default for a Pod count as at
+// most what the engine's host has. A larger number would keep Docker from making the
+// container. A limit of the Pod's own is not changed.
+func TestOperatorLimitsAboveTheHost(t *testing.T) {
+	const max, def = "RATCHET_POD_MAX_CPUS=64 is above the 8 CPUs", "RATCHET_POD_DEFAULT_CPUS=32 is above the 8 CPUs"
+	const maxMem, defMem = "RATCHET_POD_MAX_MEMORY_MB=65536 is above the 16384 MiB", "RATCHET_POD_DEFAULT_MEMORY_MB=32768 is above the 16384 MiB"
+	for name, tc := range map[string]struct {
+		max, def, quota, own, want podCaps
+		silent                     bool // the engine does not say what its host has
+		warns                      []string
+	}{
+		"maximum":                     {max: podCaps{64, 65536}, want: podCaps{8, 16384}, warns: []string{max, maxMem}},
+		"maximum and default":         {max: podCaps{64, 65536}, def: podCaps{32, 32768}, want: podCaps{8, 16384}, warns: []string{max, maxMem, def, defMem}},
+		"default":                     {def: podCaps{32, 32768}, want: podCaps{8, 16384}, warns: []string{def, defMem}},
+		"with a quota":                {max: podCaps{64, 65536}, quota: podCaps{100, 100000}, want: podCaps{8, 16384}, warns: []string{max, maxMem}},
+		"default and a quota":         {def: podCaps{32, 32768}, quota: podCaps{8, 16384}, want: podCaps{8, 16384}, warns: []string{def, defMem}},
+		"what the host has":           {max: podCaps{8, 16384}, def: podCaps{8, 16384}, want: podCaps{8, 16384}},
+		"below":                       {max: podCaps{4, 8192}, def: podCaps{2, 1024}, want: podCaps{2, 1024}},
+		"none":                        {want: podCaps{0, 0}},
+		"own limits":                  {max: podCaps{64, 65536}, own: podCaps{4, 20000}, want: podCaps{4, 20000}, warns: []string{max, maxMem}},
+		"own limits over the maximum": {max: podCaps{64, 65536}, own: podCaps{100, 70000}, want: podCaps{8, 16384}, warns: []string{max, maxMem}},
+		"the engine does not say":     {max: podCaps{100, 0}, silent: true, want: podCaps{64, 0}, warns: []string{"RATCHET_POD_MAX_CPUS=100 is above the 64 CPUs"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged := captureLog(t)
+			b := hostBench(t, func(cfg *config.Config) {
+				cfg.MaxPodCPUs, cfg.MaxPodMemoryMB, cfg.DefaultPodCPUs, cfg.DefaultPodMemoryMB = tc.max.cpus, tc.max.memoryMB, tc.def.cpus, tc.def.memoryMB
+			})
+			b.quota = UserQuota{MaxTotalCPUs: tc.quota.cpus, MaxTotalMemoryMB: tc.quota.memoryMB}
+			if tc.silent {
+				b.f.infoKind = ""
+			}
+			pod := withLimits(b.a, tc.own.cpus, tc.own.memoryMB)
+			b.start(pod)
+			b.has("started", pod, tc.want.cpus, tc.want.memoryMB)
+			nobodys := withLimits(testPod("nobodys"), tc.own.cpus, tc.own.memoryMB)
+			b.start(nobodys)
+			b.has("without an owner", nobodys, tc.want.cpus, tc.want.memoryMB)
+			if err := b.m.ApplyPodLimits(context.Background(), pod); err != nil {
+				t.Error(err)
+			}
+			b.has("applied", pod, tc.want.cpus, tc.want.memoryMB)
+			if n := strings.Count(logged(), "of the container host and counts as that"); n != len(tc.warns) {
+				t.Errorf("%d warnings, want %d:\n%s", n, len(tc.warns), logged())
+			}
+			for _, want := range tc.warns {
+				if !strings.Contains(logged(), want) {
+					t.Errorf("no warning %q:\n%s", want, logged())
+				}
+			}
+		})
+	}
+}
+
+// TestOwnLimitAboveTheHost: the refusal says how many CPUs there are, not what Docker
+// calls it, and new limits that no container can have do not cost the running one.
+func TestOwnLimitAboveTheHost(t *testing.T) {
+	const says = "limit of 16 CPUs is more than the 8 of the container host; set a lower one"
+	check := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), says) || strings.Contains(err.Error(), "docker:") || strings.Contains(err.Error(), "try again") {
+			t.Errorf("%s: %v, want %q", what, err, says)
+		}
+	}
+	for _, busy := range []bool{false, true} {
+		b := hostBench(t, nil)
+		check("start", b.m.EnsurePodResources(context.Background(), withLimits(b.a, 16, 512)))
+		b.start(b.a)
+		if busy {
+			b.m.BeginTurn(b.a.ID)
+		}
+		stored, err := b.change(b.a, 16, 512)
+		check("change", err)
+		if !errors.Is(err, model.ErrLimitsNotApplied) || stored {
+			t.Errorf("busy %v: %v, stored %v; want ErrLimitsNotApplied", busy, err, stored)
+		}
+		b.has("as before", b.a, 1, 512)
+		if stored, err := b.change(b.a, 8, 512); err != nil || !stored {
+			t.Errorf("busy %v: as many as there are: %v, stored %v", busy, err, stored)
+		}
+	}
+	other := &DockerError{Status: 400, Message: "invalid CPU set"}
+	if err := asHostCPUsError(other, 16); err != error(other) {
+		t.Errorf("another refusal became %v", err)
+	}
+}

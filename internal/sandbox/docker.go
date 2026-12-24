@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,6 +62,36 @@ func (e *DockerError) Is(target error) bool {
 		return e.Status == http.StatusConflict
 	}
 	return false
+}
+
+// hostCPUsError is the engine's refusal of more CPUs than its host has, in words for the
+// Pod's user.
+type hostCPUsError struct {
+	*DockerError
+	cpus float64
+	host string
+}
+
+func (e *hostCPUsError) Error() string {
+	return fmt.Sprintf("the Pod's limit of %v CPUs is more than the %s of the container host; set a lower one in the Pod's settings", e.cpus, e.host)
+}
+
+func (e *hostCPUsError) Unwrap() error { return e.DockerError }
+
+// hostCPUs is in Docker's answer to a container with more CPUs than there are. Podman
+// takes any number.
+var hostCPUs = regexp.MustCompile(`(?i)range of cpus is from .* only (\d+) cpus? available`)
+
+// asHostCPUsError returns err, the engine's answer to a container with these CPUs, as a
+// *hostCPUsError if it is one.
+func asHostCPUsError(err error, cpus float64) error {
+	var refused *DockerError
+	if errors.As(err, &refused) {
+		if host := hostCPUs.FindStringSubmatch(refused.Message); host != nil {
+			return &hostCPUsError{DockerError: refused, cpus: cpus, host: host[1]}
+		}
+	}
+	return err
 }
 
 // ExecConfig configures an exec instance created against a container.

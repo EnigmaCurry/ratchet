@@ -663,9 +663,11 @@ Quadlet units whatever data directory `.env` names; the data is kept.
   `RATCHET_POD_MAX_MEMORY_MB`. `0` is none. Like the default user quotas, a
   value above 8192 cores or 67108864 MiB is lowered to that with a warning at
   the start, and so is a default above the maximum to the maximum; a value that
-  is negative or not a number counts as not set. Docker refuses to start
-  a Pod with more CPUs than its host has, so to set no limit write `0`, not a
-  large number.
+  is negative or not a number counts as not set. A maximum or default above
+  the CPUs or the memory of the container host counts as what the host has,
+  also with a warning; write `0` for none. A Pod whose own CPU limit is above
+  the host's CPUs does not start on Docker, and the error says how many there
+  are.
 - **Pod Preview:** set `RATCHET_PREVIEW_DOMAIN` to view HTTP servers running
   inside your Pods; see [Pod Preview](#pod-preview) below.
 - **Matrix bridge:** set `RATCHET_MATRIX_ENABLED=true` to chat with bots from
