@@ -1465,12 +1465,12 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
       <option value="ask" ${action === "ask" ? "selected" : ""}>Ask</option>
       <option value="allow" ${action === "allow" ? "selected" : ""}>Allow</option>
     </select>
-    <input type="text" class="pod-ba-pattern mono" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
+    <input type="text" class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${idx}" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
     <input type="text" class="pod-ba-comment" value="${escAttr(r.comment || "")}" placeholder="Optional note" maxlength="160" aria-label="Rule note">
     <button type="button" class="icon-btn pod-ba-move-up" data-action="pod-ba-move-up" title="Move rule up" aria-label="Move rule up" ${idx === 0 ? "disabled" : ""}>↑</button>
     <button type="button" class="icon-btn pod-ba-move-down" data-action="pod-ba-move-down" title="Move rule down" aria-label="Move rule down" ${idx >= total - 1 ? "disabled" : ""}>↓</button>
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
-    <div class="pod-ba-rule-note small" ${note ? "" : "hidden"}>${note}</div>
+    <div class="pod-ba-rule-note small" id="pod-ba-rule-note-${idx}" role="status">${note}</div>
   </div>`;
 }
 

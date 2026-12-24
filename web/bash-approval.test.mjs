@@ -20,6 +20,7 @@ import {
   renderBashApprovalCardHTML,
   renderPodBashApprovalSectionHTML,
   renderBashApprovalDecisionRowHTML,
+  renderBashApprovalRuleNoteHTML,
   renderBashApprovalRuleRowHTML,
   renderPresetConfirmHTML,
   planStarterPreset,
@@ -275,6 +276,52 @@ function fakeEl(props = {}, found = {}) {
   return Object.defineProperties(el, Object.getOwnPropertyDescriptors({ get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); } }));
 }
 
+test("the note of a rule describes its pattern field and is announced", () => {
+  const rows = [{ action: "allow", pattern: "npx *" }, { action: "ask", pattern: "ls" }].map((r, i) => renderBashApprovalRuleRowHTML(r, i, 2));
+  rows.forEach((html, i) => {
+    assert.match(html, new RegExp(`class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${i}"`));
+    assert.match(html, new RegExp(`id="pod-ba-rule-note-${i}" role="status">`));
+    assert.doesNotMatch(html, /pod-ba-rule-note[^>]*hidden/, "a hidden element is no live region");
+  });
+  assert.match(rows[1], /role="status"><\/div>/);
+});
+
+test("a note is announced after a pause in the typing, and only when it changed", () => {
+  const timers = new Map();
+  let id = 0;
+  const context = {
+    renderBashApprovalRuleNoteHTML, esc: (s) => s,
+    document: { createElement: () => fakeEl() },
+    setTimeout: (fn, ms) => (timers.set(++id, { fn, ms }), id),
+    clearTimeout: (t) => timers.delete(t),
+  };
+  vm.runInNewContext(`${extractAppFunction(appJS, "syncPodBashApprovalRuleNote")}\nglobalThis.sync = syncPodBashApprovalRuleNote;`, context);
+  let writes = 0;
+  const note = fakeEl();
+  let html = "";
+  Object.defineProperty(note, "innerHTML", { get: () => html, set: (v) => { html = v; writes++; } });
+  const pattern = fakeEl({ value: "" });
+  const row = fakeEl({}, { ".pod-ba-rule-note": note, ".pod-ba-action": fakeEl({ value: "allow" }), ".pod-ba-pattern": pattern });
+  for (const text of ["n", "np", "npx", "npx *"]) {
+    pattern.value = text;
+    context.sync(row, 400);
+  }
+  assert.equal(writes, 0);
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].fn();
+  assert.equal(writes, 1);
+  assert.match(html, /npx always asks/);
+  pattern.value = "npx  *"; // the same note
+  context.sync(row);
+  assert.equal(writes, 1);
+  pattern.value = "ls *";
+  context.sync(row);
+  assert.equal(html, "");
+  const wire = appJS;
+  assert.match(wire, /"input", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\), 400\)/);
+  assert.match(wire, /"change", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\)\)/);
+});
+
 test("the focus stays on a button of the sidebar when the list is drawn anew", () => {
   const draw = (active) => {
     const fresh = fakeEl();
@@ -493,8 +540,8 @@ test("the decision row shows line breaks and never cuts a command silently", () 
 
 test("a rule or pattern with hidden characters is spelled out below its field", () => {
   const row = renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm\u200b *", comment: "" }, 0, 1);
-  assert.match(row, /pod-ba-rule-note small" >.*rm<span class="hidden-char">\\u200B<\/span> \*/s);
-  assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm *" }, 0, 1), /pod-ba-rule-note small" hidden><\/div>/);
+  assert.match(row, /pod-ba-rule-note small"[^>]*>.+rm<span class="hidden-char">\\u200B<\/span> \*/s);
+  assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm *" }, 0, 1), /pod-ba-rule-note small"[^>]*><\/div>/);
 });
 
 test("the card says why always-allow is not offered", () => {
@@ -560,7 +607,7 @@ test("allow rules that can only match commands which always ask are marked", () 
     assert.equal(noEffectRuleNote(rule), `Has no effect: ${what} always asks, and no rule can allow it.`, pattern);
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
     assert.match(html, /Has no effect: /, pattern);
-    assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small" hidden/, pattern);
+    assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
   }
   for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash dr*", "git stash -u*", "git remote -v *", "git stash push *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *",
@@ -582,10 +629,10 @@ test("allow rules with wildcards are marked when they match a command that can w
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
     if (mark === "mark") {
       assert.match(html, /Covers every command that begins like this, not only the one you may have in mind\. It does not apply to those that can write files, change settings or start another program|Does not apply to (commands that can write files, change settings or start another program \(such as cp or docker run\): only an exact rule for the whole command, without wildcards, does|every form of [a-z0-9 -]+: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards)\./, pattern);
-      assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small" hidden/, pattern);
+      assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     } else {
       assert.equal(writerRuleNote(rule), null, pattern);
-      if (!noEffectRuleNote(rule)) assert.match(html, /pod-ba-rule-note small" hidden/, pattern);
+      if (!noEffectRuleNote(rule)) assert.match(html, /pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     }
     assert.equal(writerRuleNote({ action: "ask", pattern }), null, pattern);
   }

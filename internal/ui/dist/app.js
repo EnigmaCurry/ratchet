@@ -21177,14 +21177,22 @@ function syncPodBashApprovalRuleButtons(root) {
   });
 }
 
-// syncPodBashApprovalRuleNote updates the note below a rule while it is edited.
-function syncPodBashApprovalRuleNote(row) {
+// syncPodBashApprovalRuleNote updates the note below a rule while it is edited. A
+// screen reader announces it, so it waits for a pause in the typing, and a note that
+// says the same is left alone.
+function syncPodBashApprovalRuleNote(row, waitMs = 0) {
   const noteEl = row ? row.querySelector(".pod-ba-rule-note") : null;
   if (!noteEl) return;
+  clearTimeout(noteEl._timer);
+  if (waitMs) {
+    noteEl._timer = setTimeout(() => syncPodBashApprovalRuleNote(row), waitMs);
+    return;
+  }
   const val = (sel) => (row.querySelector(sel) || {}).value || "";
   const html = renderBashApprovalRuleNoteHTML({ action: val(".pod-ba-action"), pattern: val(".pod-ba-pattern"), comment: val(".pod-ba-comment") }, { esc });
-  noteEl.innerHTML = html;
-  noteEl.hidden = !html;
+  const next = document.createElement("div");
+  next.innerHTML = html;
+  if (next.textContent !== noteEl.textContent) noteEl.innerHTML = html;
 }
 
 function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
@@ -21197,7 +21205,8 @@ function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
   });
   const listEl = root.querySelector("#pod-ba-rules-list");
   if (listEl && listEl.addEventListener) {
-    listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
+    listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row"), 400));
+    listEl.addEventListener("change", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
   }
   syncPodBashApprovalModeUI(root);
   syncPodBashApprovalRuleButtons(root);

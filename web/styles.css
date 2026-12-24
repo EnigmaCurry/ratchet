@@ -8190,8 +8190,19 @@ button.pod-boot-approval-pill {
   cursor: pointer;
   font-family: inherit;
 }
+/* The note belongs to the rule above it: closer to it than to the next one. */
 .pod-ba-rule-note {
   grid-column: 1 / -1;
+  margin: -2px 0 8px 10px;
+  padding: 2px 0 2px 8px;
+  border-left: 2px solid var(--warn, #fbbf24);
+}
+/* Without text it takes no room, but stays there for screen readers to watch. */
+.pod-ba-rule-note:empty {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .pod-ba-preset-confirm {
   margin: 8px 0;
