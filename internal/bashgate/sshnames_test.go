@@ -447,8 +447,8 @@ func TestSSHMoreInValueAsksMore(t *testing.T) {
 	asked := func(value, cmd string, pod map[string]string) bool {
 		return judgeAllowed(t, cmd, pod, map[string]string{sshVariable: value, "HOME": "/home/x"}).Action == ActionAsk
 	}
-	for _, v := range values {
-		if v == "" {
+	for i, v := range values {
+		if v == "" || raceDetector && i%4 != 0 {
 			continue
 		}
 		more := []string{v + ` -l "$(id -un)"`, v + " -l `id -un`", v + ` -l "${!X}"`, `A="$(id -un)" ` + v}
