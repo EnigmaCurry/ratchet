@@ -644,6 +644,10 @@ inspects, and never fails for it. With Compose:
 docker compose -f deploy/docker-compose.yml exec -T ratchet /usr/local/bin/ratchet doctor
 ```
 
+Run it while the bots are idle, or with the server stopped: for now, messages
+written while other checks of `doctor` open the database can stay out of the
+message search for good.
+
 It reports:
 
 - What has the old name of a Pod in the database and looks as Ratchet made it
@@ -651,7 +655,8 @@ It reports:
   `ratchet.pod=<slug>`, a container in the network `ratchet-net-<slug>`.
   **This does not prove that it is yours:** another Ratchet on the same engine
   can have a Pod of that slug, and be using it now.
-- What has a Pod's hash in its name, but an earlier slug.
+- What has a Pod's hash in its name, but another slug: the Pod may have had that
+  earlier.
 - What is labelled with this instance's id, but has no Pod in the database.
 
 A running container is a `WARN`, everything else `INFO`. So is a running
@@ -680,9 +685,11 @@ docker inspect ratchet-pod-infra                 # labels, creation date, mounts
 
 A resource with a `ratchet.instance` label other than your `<data dir>/instance-id`,
 made after your upgrade, or used by a container that you do not know is not yours:
-leave it alone. If `volume inspect` finds the volume, list its files, in a container
-that is removed again and can only read it (without that check, `-v` would create an
-empty volume):
+leave it alone. That no container has a volume does not prove that it is unused: an
+idle Pod has no container, and its files are only in its volume.
+
+If `volume inspect` finds the volume, list its files, in a container that is removed
+again and can only read it (without that check, `-v` would create an empty volume):
 
 ```bash
 docker run --rm --pull=never --network none --user 0:0 --entrypoint ls \
@@ -705,18 +712,20 @@ tar -tvf infra-old.tar | less
 
 # With the Pod running, unpack beside its present files, in a new directory:
 docker exec -i -u 1000:1000 ratchet-pod-infra-f64551fc \
-  sh -c 'mkdir /workspace/old-files && tar -C /workspace/old-files -xf -' < infra-old.tar
-rm infra-old.tar
+  sh -c 'mkdir /workspace/old-files && tar -C /workspace/old-files -xf -' < infra-old.tar \
+  && rm infra-old.tar
 ```
 
-Then move what you need inside the Pod. The old volume of an encrypted Pod holds
-only ciphertext, which this copies but does not decrypt.
+If unpacking fails, the copy stays: delete it yourself when you are done. Then move
+what you need inside the Pod. The old volume of an encrypted Pod holds only
+ciphertext, which this copies but does not decrypt.
 
 **Optional: remove the old ones.** Nothing needs this, except to free the disk
 space. It cannot be undone, and if you were wrong about whose they are, it deletes
 someone's workspace. Only once you have checked the files you copied, remove them
 one at a time by their exact names, with `docker rm`, `docker network rm` and
-`docker volume rm`, without `-f`: the engine then refuses what is in use.
+`docker volume rm`, without `-f`: the engine then refuses what a container has. That
+does not protect the volume of an idle Pod, which has no container.
 
 `just destroy` and `just reset` do not remove them: they
 (`deploy/lib/pod-resources.sh`) find unlabelled resources by the present names of
