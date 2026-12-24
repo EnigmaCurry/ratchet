@@ -726,8 +726,16 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
-		_ = aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
-		e.setExecuting(p.ApprovalID, false)
+		// Forgotten only once it is marked: a recovery takes a "running" approval that is
+		// not remembered for one that a restart cut short, and tells the bot so. If it
+		// cannot be marked it stays remembered, and only after a restart is the bot told.
+		if merr := retryStore(ctx, func(ctx context.Context) error {
+			return aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
+		}); merr != nil {
+			e.recordLog("error", "actor", pod, bot, "Failed to mark an approved command as executed", merr.Error())
+		} else {
+			e.setExecuting(p.ApprovalID, false)
+		}
 
 		var body strings.Builder
 		fmt.Fprintf(&body, "Approved command (%s, tool=%s, cwd=%s) approved by %s:\n", apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)

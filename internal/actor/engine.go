@@ -109,7 +109,7 @@ type Engine struct {
 	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	executing map[string]bool               // approval ID -> this process runs its command now
+	executing map[string]bool               // approval ID -> this process runs its command, or ran it and has not marked it
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
 	holds map[string]int
 	// ending has the bots among them that EndBot holds.
@@ -274,6 +274,20 @@ func (e *Engine) isAdmittingPromotable(mbID string) bool {
 	ok := e.promotableAdmitting[mbID]
 	e.reqMu.Unlock()
 	return ok
+}
+
+// retryStore calls fn, a store access, up to three times while it fails, each with its own
+// time limit. It does not repeat it for something that is gone or once ctx has ended.
+func retryStore(ctx context.Context, fn func(context.Context) error) error {
+	for attempt := 1; ; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, model.StoreWriteTimeout)
+		err := fn(callCtx)
+		cancel()
+		if err == nil || attempt == 3 || ctx.Err() != nil || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrBotArchived) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+	}
 }
 
 // promoteAdmittingToPending transitions an already-materialized MailboxAdmitting
