@@ -180,10 +180,26 @@ func TestFailedClaimIsForgotten(t *testing.T) {
 	}
 }
 
-// stateStore calls onState before a state of a bot is written.
+// stateStore calls onState before a state of a bot is written, and onRead before a bot or
+// a budget pause is read.
 type stateStore struct {
 	*store.SQLiteStore
 	onState func(state string)
+	onRead  func(what string)
+}
+
+func (s *stateStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	if s.onRead != nil {
+		s.onRead("bot")
+	}
+	return s.SQLiteStore.GetBot(ctx, id)
+}
+
+func (s *stateStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	if s.onRead != nil {
+		s.onRead("pause")
+	}
+	return s.SQLiteStore.GetBotBudgetPause(ctx, botID)
 }
 
 func (s *stateStore) UpdateBotState(ctx context.Context, botID, state string) error {
@@ -191,21 +207,27 @@ func (s *stateStore) UpdateBotState(ctx context.Context, botID, state string) er
 	return s.SQLiteStore.UpdateBotState(ctx, botID, state)
 }
 
-// While a bot's loop (or compaction) writes the state it ends with, something wakes the
-// bot. The state it then has is that of the next turn.
+// While a bot's loop (or compaction) writes the state it ends with, or just before that,
+// something wakes the bot. The state it then has is that of the next turn. Nobody waits
+// for the engine mutex meanwhile.
 func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		state string // the state that is written at the end
 		nth   int32  // which write of it that is
+		read  string // or: the next turn begins before this read that comes before the write
 	}{
-		{"no more events", model.BotStateSleeping, 1},
-		{"approval card open", model.BotStateWaitingInput, 2}, // the first is by the turn
-		{"Pod locked", model.BotStateWaitingInput, 1},
-		{"bot held", model.BotStateSleeping, 1},
-		{"compaction", model.BotStateSleeping, 1},
+		{"no more events", model.BotStateSleeping, 1, ""},
+		{"approval card open", model.BotStateWaitingInput, 2, ""}, // the first is by the turn
+		{"Pod locked", model.BotStateWaitingInput, 1, ""},
+		{"bot held", model.BotStateSleeping, 1, ""},
+		{"compaction", model.BotStateSleeping, 1, ""},
+		{"no more events", "", 0, "bot"},
+		{"approval card open", "", 0, "bot"},
+		{"Pod locked", "", 0, "bot"},
+		{"compaction", "", 0, "pause"},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		t.Run(strings.TrimSpace(c.name+" "+c.read), func(t *testing.T) {
 			ctx := context.Background()
 			h := newRealRecoveryHarness(t)
 			spec := model.Pod{ID: "p", Slug: "p", OwnerUserID: "u1", Encrypted: c.name == "Pod locked"}
@@ -251,8 +273,12 @@ func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
 			}
 
 			inTurn, finish := make(chan struct{}, 9), make(chan struct{})
+			var armed atomic.Bool // the loop runs whose end this is about
 			h.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
 				last := req.Messages[len(req.Messages)-1].Content
+				if strings.Contains(last, "FIRST") {
+					armed.Store(true)
+				}
 				switch {
 				case strings.Contains(last, "FIRST") && c.name == "approval card open":
 					return model.ChatResponse{ToolCalls: []model.ToolCall{toolCallJSON("c1", "bash", map[string]any{"command": "make deploy"})}}, true
@@ -266,18 +292,46 @@ func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
 			written := make(chan struct{})
 			began := false
 			st := &stateStore{SQLiteStore: h.st, onState: func(state string) {
+				if state == model.BotStateCompacting {
+					armed.Store(true)
+				}
 				if state != c.state || writes.Add(1) != c.nth {
+					return
+				}
+				defer close(written)
+				free := make(chan struct{})
+				go func() { eng.isHeld("other"); close(free); meanwhile() }()
+				select {
+				case <-free:
+				case <-time.After(5 * time.Second):
+					t.Error("the engine mutex is held while a state is written")
+				}
+				select {
+				case <-inTurn:
+					t.Error("the next turn did not wait to write its state")
+					began = true
+				case <-time.After(50 * time.Millisecond):
+				}
+			}}
+			st.onRead = func(what string) {
+				// Under the engine mutex the loop has not ended yet.
+				if what != c.read || !armed.Load() || !eng.mu.TryLock() {
+					return
+				}
+				running := eng.running[bot.ID]
+				eng.mu.Unlock()
+				if running || !armed.CompareAndSwap(true, false) {
 					return
 				}
 				defer close(written)
 				go meanwhile()
 				select {
 				case <-inTurn:
-					t.Error("the next turn began before this state was written")
 					began = true
-				case <-time.After(50 * time.Millisecond):
+				case <-time.After(10 * time.Second):
+					t.Error("no next turn")
 				}
-			}}
+			}
 			eng.deps.Store = st
 			startEngine(t, eng)
 			enqueue := func() {
@@ -293,7 +347,12 @@ func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
 				}
 				enqueue()
 				locked.Store(true)
-				eng.wake(bot.ID)
+				eng.mu.Lock()
+				eng.running[bot.ID] = true
+				eng.mu.Unlock()
+				armed.Store(true)
+				eng.wg.TryAdd()
+				go eng.runActorLoop(bot.ID)
 			case "bot held":
 				enqueue()
 				eng.mu.Lock()
@@ -303,8 +362,8 @@ func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
 				eng.wg.TryAdd()
 				go eng.runActorLoop(bot.ID)
 			case "compaction":
-				if _, err := eng.CompactBot(ctx, bot.ID); err != nil {
-					t.Log(err)
+				if _, err := eng.CompactBot(ctx, bot.ID); err != nil && strings.Contains(err.Error(), "busy") {
+					t.Fatal(err)
 				}
 			default:
 				if _, err := eng.SendUserMessage(ctx, bot.ID, "u1", "FIRST"); err != nil {
@@ -321,19 +380,22 @@ func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
 					t.Fatal("no state written, or no next turn")
 				}
 			}
-			// The write that was held up has returned from the hook; give it time to land.
+			// What was held up has returned from the hook; give the write time to land.
 			for range 20 {
-				if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateThinking {
-					t.Errorf("state %q during the next turn, %v; want thinking", b.State, err)
+				b, err := h.st.GetBot(ctx, bot.ID)
+				live, _ := eng.LiveState(bot.ID)
+				if err != nil || b.State != model.BotStateThinking || live.State != model.BotStateThinking {
+					t.Errorf("state %q, live %q during the next turn, %v; want thinking", b.State, live.State, err)
 					break
 				}
 				time.Sleep(time.Millisecond)
 			}
 			close(finish)
 			waitIdle(t, h, eng, bot.ID)
-			if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateSleeping {
-				t.Errorf("state %q at the end, %v; want sleeping", b.State, err)
-			}
+			waitFor(t, func() bool {
+				b, err := h.st.GetBot(ctx, bot.ID)
+				return err == nil && b.State == model.BotStateSleeping
+			}, "the bot to be shown sleeping")
 		})
 	}
 }
@@ -368,9 +430,28 @@ func TestLockedPodBotNotLeftWaiting(t *testing.T) {
 	}
 	lock.Store(true)
 	eng.wake(bot.ID)
-	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the loop to end")
+	waitFor(t, func() bool {
+		eng.liveMu.RLock()
+		defer eng.liveMu.RUnlock()
+		return eng.live[bot.ID] != nil && !h.isRunning(eng, bot.ID)
+	}, "the loop to end and write its state")
 	if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateSleeping {
 		t.Errorf("state %q, %v; want sleeping", b.State, err)
+	}
+}
+
+// Of two states the one of the later place stays, in whatever order they are written.
+func TestLaterStateStays(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	older, newer := eng.nextStateSeq(), eng.nextStateSeq()
+	eng.setStateAt(ctx, newer, bot.PodID, bot.ID, model.BotStateThinking, "")
+	eng.setStateAt(ctx, older, bot.PodID, bot.ID, model.BotStateSleeping, "")
+	b, err := h.st.GetBot(ctx, bot.ID)
+	live, _ := eng.LiveState(bot.ID)
+	if err != nil || b.State != model.BotStateThinking || live.State != model.BotStateThinking {
+		t.Errorf("state %q, live %q, %v; want thinking", b.State, live.State, err)
 	}
 }
 
@@ -452,9 +533,10 @@ func TestEventStaysQueuedIfBotOrPodNotRead(t *testing.T) {
 			if evs, err := h.st.ListProcessingMailboxEvents(ctx); err != nil || len(evs) != 0 {
 				t.Errorf("%d events left in progress, %v", len(evs), err)
 			}
-			if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateSleeping {
-				t.Errorf("state %q, %v; want sleeping", b.State, err)
-			}
+			waitFor(t, func() bool {
+				b, err := h.st.GetBot(ctx, bot.ID)
+				return err == nil && b.State == model.BotStateSleeping
+			}, "the bot to be shown sleeping")
 			if logged := hasErrorLog(h, errBrokenStore); logged != c.kept {
 				t.Errorf("logged = %v, want %v", logged, c.kept)
 			}
@@ -718,9 +800,10 @@ func TestBudgetRaisedWhilePauseIsStored(t *testing.T) {
 	if n := f.hits.Load(); n != 1 {
 		t.Errorf("%d model calls, want 1", n)
 	}
-	if b, err := f.st.GetBot(ctx, f.bot.ID); err != nil || b.State != model.BotStateSleeping {
-		t.Errorf("state %q, %v; want sleeping", b.State, err)
-	}
+	waitFor(t, func() bool {
+		b, err := f.st.GetBot(ctx, f.bot.ID)
+		return err == nil && b.State == model.BotStateSleeping
+	}, "the bot to be shown sleeping")
 }
 
 // A pause that cannot be stored parks nothing: the event stays queued, the loop ends, and

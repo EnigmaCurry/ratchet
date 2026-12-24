@@ -94,12 +94,14 @@ func (e *Engine) isHeld(botID string) bool {
 }
 
 // clearRunningLocked marks botID's loop (or recovery or compaction) as ended,
-// and with it a hold already released. Call it with e.mu held, and write the bot's state
-// before it, under the same lock: later it could replace the state of the next loop.
-func (e *Engine) clearRunningLocked(botID string) {
+// and with it a hold already released. Call it with e.mu held. The state that the loop
+// leaves is written after that, without e.mu and with setStateAt and the place returned
+// here: so it does not replace one of the next loop.
+func (e *Engine) clearRunningLocked(botID string) stateSeq {
+	seq := e.nextStateSeq()
 	delete(e.running, botID)
 	if n, held := e.holds[botID]; !held || n > 0 {
-		return
+		return seq
 	}
 	delete(e.holds, botID)
 	delete(e.ending, botID)
@@ -110,6 +112,7 @@ func (e *Engine) clearRunningLocked(botID string) {
 			e.wakeIfPending(botID)
 		}()
 	}
+	return seq
 }
 
 // wakeIfPending wakes botID if it has queued events and may still run turns.
@@ -128,11 +131,13 @@ func (e *Engine) wakeIfPending(botID string) {
 // held or archived.
 func (e *Engine) endLoopIfEnded(ctx context.Context, botID string) bool {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	bot, err := e.deps.Store.GetBot(ctx, botID)
 	if !e.isHeldLocked(botID) && (err != nil || !bot.Archived) {
+		e.mu.Unlock()
 		return false
 	}
+	seq := e.clearRunningLocked(botID)
+	e.mu.Unlock()
 	if err == nil {
 		next := model.BotStateSleeping
 		if bot.State == model.BotStateWaitingInput {
@@ -140,9 +145,8 @@ func (e *Engine) endLoopIfEnded(ctx context.Context, botID string) bool {
 		} else if bot.State == model.BotStatePausedBudget {
 			next = model.BotStatePausedBudget
 		}
-		e.setState(ctx, bot.PodID, botID, next, "")
+		e.setStateAt(ctx, seq, bot.PodID, botID, next, "")
 	}
-	e.clearRunningLocked(botID)
 	return true
 }
 
