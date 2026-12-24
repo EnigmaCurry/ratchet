@@ -29459,6 +29459,24 @@ function setShareFieldError(el, msg) {
   }
 }
 
+function setShareFieldHint(el, msg) {
+  if (!el) return;
+  if (msg) {
+    if (el.textContent !== msg) el.textContent = msg;
+    el.hidden = false;
+  } else {
+    if (el.textContent !== "") el.textContent = "";
+    el.hidden = true;
+  }
+}
+
+function formatShareServerBudgetText(limit, period) {
+  const n = Number(limit);
+  if (!Number.isFinite(n) || n <= 0) return "unlimited";
+  const p = String(period || "").trim().toLowerCase() === "month" ? "month" : "day";
+  return `${Math.round(n).toLocaleString("en-US")} per ${p}`;
+}
+
 function parseHTMLFragmentElement(html) {
   if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
   const tmp = document.createElement("div");
@@ -29495,6 +29513,7 @@ function renderShareGrantRowHTML(g) {
         ${hasBudget ? `<button type="button" class="btn small llm-remove-budget-btn" data-llm-remove-budget="${escAttr(g.grantee_user_id)}">Remove Budget</button>` : ""}
       </div>
       <div class="llm-budget-field-error" data-budget-error-for="${escAttr(g.grantee_user_id)}" role="alert" hidden></div>
+      <div class="llm-budget-field-hint" data-budget-hint-for="${escAttr(g.grantee_user_id)}" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     </div>
     <button type="button" class="btn small danger" data-llm-revoke-user="${escAttr(g.grantee_user_id)}">Revoke</button>
   </div>`;
@@ -29724,9 +29743,18 @@ function wireShareGrantRowEvents(bodyEl, row, modelRowId, modal) {
   const saveBtn = row.querySelector("[data-llm-save-budget]");
   const removeBtn = row.querySelector("[data-llm-remove-budget]");
   const revokeBtn = row.querySelector("[data-llm-revoke-user]");
+  const clearHintIfClean = () => {
+    if (!isShareRowDirty(row)) {
+      row.setAttribute("data-remote-changed", "");
+      const uid = (limInput && limInput.dataset.budgetLimitFor) || (perSel && perSel.dataset.budgetPeriodFor) || "";
+      const hintEl = uid ? row.querySelector(`[data-budget-hint-for="${CSS.escape(uid)}"]`) : null;
+      setShareFieldHint(hintEl, "");
+    }
+  };
   if (limInput) {
     limInput.addEventListener("input", () => {
       syncShareFieldDirty(limInput);
+      clearHintIfClean();
       if (row.dataset && row.dataset.grantRemoved === "1") return;
       const uid = limInput.dataset.budgetLimitFor || "";
       const errEl = uid ? row.querySelector(`[data-budget-error-for="${CSS.escape(uid)}"]`) : null;
@@ -29736,6 +29764,7 @@ function wireShareGrantRowEvents(bodyEl, row, modelRowId, modal) {
   if (perSel) {
     perSel.addEventListener("change", () => {
       syncShareFieldDirty(perSel);
+      clearHintIfClean();
     });
   }
   if (saveBtn) {
@@ -29825,6 +29854,8 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
   }
 
   const limInput = row.querySelector(`[data-budget-limit-for="${CSS.escape(uid)}"]`);
+  const prevServerLim = limInput && limInput.dataset && limInput.dataset.serverValue !== undefined ? limInput.dataset.serverValue : curLim;
+  let limHidden = false;
   if (limInput) {
     if (clearDirty) limInput.setAttribute("data-dirty", "");
     const dirty = !clearDirty && isShareFieldDirty(limInput);
@@ -29834,9 +29865,12 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
       if (typeof limInput.setAttribute === "function") limInput.setAttribute("value", curLim);
     }
     syncShareFieldDirty(limInput);
+    limHidden = dirty && String(limInput.value ?? "") !== curLim;
   }
 
   const perSel = row.querySelector(`[data-budget-period-for="${CSS.escape(uid)}"]`);
+  const prevServerPer = perSel && perSel.dataset && perSel.dataset.serverValue !== undefined ? perSel.dataset.serverValue : curPer;
+  let perHidden = false;
   if (perSel) {
     if (clearDirty) perSel.setAttribute("data-dirty", "");
     const dirty = !clearDirty && isShareFieldDirty(perSel);
@@ -29845,6 +29879,20 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
       setSelectValueAndOptions(perSel, curPer);
     }
     syncShareFieldDirty(perSel);
+    perHidden = dirty && String(perSel.value ?? "") !== curPer;
+  }
+
+  const hintEl = row.querySelector(`[data-budget-hint-for="${CSS.escape(uid)}"]`);
+  if (clearDirty || (!limHidden && !perHidden)) {
+    row.setAttribute("data-remote-changed", "");
+    setShareFieldHint(hintEl, "");
+  } else {
+    if ((prevServerLim !== curLim && limHidden) || (prevServerPer !== curPer && perHidden)) {
+      row.setAttribute("data-remote-changed", "1");
+    }
+    if (row.dataset && row.dataset.remoteChanged === "1") {
+      setShareFieldHint(hintEl, `Changed elsewhere to ${formatShareServerBudgetText(g.token_limit, g.budget_period)}`);
+    }
   }
 
   const budgetRow = row.querySelector(".llm-share-budget-row");
@@ -29864,7 +29912,10 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
 
 function markShareGrantRowRemovedInPlace(bodyEl, row, uid, modal) {
   row.setAttribute("data-grant-removed", "1");
+  row.setAttribute("data-remote-changed", "");
   if (row.classList) row.classList.toggle("llm-share-grant-row-removed", true);
+  const hintEl = row.querySelector(`[data-budget-hint-for="${CSS.escape(uid)}"]`);
+  setShareFieldHint(hintEl, "");
   const errEl = row.querySelector(`[data-budget-error-for="${CSS.escape(uid)}"]`);
   if (errEl && errEl.textContent !== LLM_SHARE_REMOVED_SAVE_REFUSAL) {
     setShareFieldError(errEl, LLM_SHARE_REMOVED_NOTICE);

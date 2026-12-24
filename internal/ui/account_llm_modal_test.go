@@ -868,6 +868,27 @@ vm.runInContext(codeFromGo, sb);
     const idsAfterDismiss = activeModal.querySelectorAll(".llm-share-grant-row").map((r) => r.dataset.grantUserId);
     assert.deepEqual(idsAfterDismiss, ["u-bob", "u-dave"], "after dismiss, DOM order matches API order");
   }
+
+  // #205 R2 Item 3: Dirty field hiding a newer server value shows a polite plain-text hint.
+  {
+    const bobLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const bobHint = activeModal.querySelector('[data-budget-hint-for="u-bob"]');
+    assert.ok(bobHint && bobHint.getAttribute("aria-live") === "polite", "polite hint element must exist");
+    bobLim.value = "7777";
+    bobLim.dispatch("input");
+    assert.equal(bobHint.hidden, true, "no hint before remote change");
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(bobLim.value, "7777");
+    assert.equal(bobHint.hidden, false);
+    assert.equal(bobHint.textContent, "Changed elsewhere to 8,888 per day");
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);

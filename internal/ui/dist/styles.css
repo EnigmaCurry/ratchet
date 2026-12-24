@@ -8394,6 +8394,11 @@ button.pod-boot-approval-pill {
   font-size: 12px;
   margin-top: 4px;
 }
+.llm-budget-field-hint {
+  color: var(--warn, #f59e0b);
+  font-size: 12px;
+  margin-top: 4px;
+}
 .llm-remove-budget-btn {
   margin-left: 14px;
   background: transparent;

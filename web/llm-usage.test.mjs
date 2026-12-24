@@ -924,3 +924,54 @@ test("Share dialog preserves API order for active rows when a kept removed row s
   h.modal.querySelector('[data-llm-dismiss-removed="u-alice"]').dispatch("click");
   assert.deepEqual(domOrder(), ["u-aaron", "u-bob", "u-charlie", "u-dave"]);
 });
+
+test("Share dialog announces polite plain-text hint when a dirty field hides a newer server value", async () => {
+  const h = createShareModalHarness(
+    [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "<img src=x>", bot_count: 1, token_limit: 5555, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    [],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const bobInput = h.modal.querySelector('[data-budget-limit-for="u-bob"]');
+  const hintEl = h.modal.querySelector('[data-budget-hint-for="u-bob"]');
+  assert.ok(hintEl && hintEl.getAttribute("role") === "status" && hintEl.getAttribute("aria-live") === "polite",
+    "hint element must have role=status and aria-live=polite");
+  assert.equal(hintEl.hidden, true, "hint starts hidden");
+
+  // User types a local draft (no remote change yet) -> hint stays hidden.
+  bobInput.value = "7777";
+  bobInput.dispatch("input");
+  assert.equal(hintEl.hidden, true, "hint stays hidden before any remote change");
+
+  // Another tab updates Bob to 8888 / day -> hint appears with plain text.
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "<img src=x>", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(bobInput.value, "7777", "dirty value kept");
+  assert.equal(hintEl.hidden, false, "hint shown when dirty field hides remote update");
+  assert.equal(hintEl.textContent, "Changed elsewhere to 8,888 per day");
+  assert.equal(hintEl.children.length, 0, "hint must be pure text with no child markup");
+
+  // Another tab removes Bob's budget (unlimited) -> hint updates to unlimited.
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "<img src=x>", bot_count: 1, token_limit: 0, budget_period: "", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(hintEl.hidden, false);
+  assert.equal(hintEl.textContent, "Changed elsewhere to unlimited");
+
+  // User clears input to match unlimited -> hint hides automatically.
+  bobInput.value = "";
+  bobInput.dispatch("input");
+  assert.equal(hintEl.hidden, true, "hint clears once user matches server value");
+});
