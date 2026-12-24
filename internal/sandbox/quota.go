@@ -51,6 +51,9 @@ type runningPodUsage struct {
 	// waits is set while the container is still to get caps back, at a later occasion, and
 	// warned once the log says so.
 	waits, warned bool
+	// copied are the limits that the container was started with if those stored could not be
+	// read then: the caller's, which can be older (readLimitsAgainLocked).
+	copied *podCaps
 }
 
 // lateUpdate is a change of a container's caps that was given up although the engine can
@@ -135,10 +138,63 @@ func openUpdates(late []lateUpdate) []lateUpdate {
 	return slices.DeleteFunc(slices.Clone(late), func(l lateUpdate) bool { return l.over() })
 }
 
-// settleCapsLocked enters the Pod with the caps that its container has, if a change of them
+// settleCapsLocked settles what is open about the caps of the Pod's container: a change of
+// them that failed (settleChangeLocked), and a start without the stored limits
+// (readLimitsAgainLocked). Caller must hold the Pod's ps.mu.
+func (m *SandboxManager) settleCapsLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	m.settleChangeLocked(ctx, ps, pod)
+	m.readLimitsAgainLocked(ctx, ps, pod)
+}
+
+// readLimitsAgainLocked is for a container that was started with the limits of its caller's
+// copy of the Pod. Once the stored ones can be read it gets those, if they are others, as by
+// a change of the Pod's limits. If they are over the quota or the engine refuses them, it
+// goes on with what it has. Caller must hold ps.mu.
+func (m *SandboxManager) readLimitsAgainLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	key := podKey(pod)
+	m.runningMu.Lock()
+	u := m.runningPods[key]
+	m.runningMu.Unlock()
+	if u.copied == nil || len(openUpdates(u.late)) > 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, noSlotWaitKey{}, true), reapProbeTimeout)
+	defer cancel()
+	stored, known, err := m.storedLimits(ctx, pod)
+	if err != nil || !known {
+		return // the start logged it
+	}
+	started := *u.copied
+	if (podCaps{stored.CPULimit, stored.MemoryLimitMB}) != started {
+		// Whether the Pod had a limit before is whether the container was started with one.
+		m.changeEntry(key, func(u *runningPodUsage) { u.pod.CPULimit, u.pod.MemoryLimitMB = started.cpus, started.memoryMB })
+		err = m.applyPodLimitsLocked(ctx, ps, stored)
+	}
+	if err != nil {
+		var refused *DockerError
+		var tooMany *hostCPUsError
+		if !errors.Is(err, model.ErrUserQuotaExceeded) && !errors.As(err, &refused) && !errors.As(err, &tooMany) {
+			return // the next occasion
+		}
+		log.Printf("ratchet [WARN] Pod %q: give it its stored limits, which could not be read when it started: %v", key, err)
+	}
+	m.changeEntry(key, func(u *runningPodUsage) { u.copied = nil })
+}
+
+// changeEntry changes the entry of the Pod with this key, if there is one.
+func (m *SandboxManager) changeEntry(key string, change func(u *runningPodUsage)) {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	if u, ok := m.runningPods[key]; ok {
+		change(&u)
+		m.runningPods[key] = u
+	}
+}
+
+// settleChangeLocked enters the Pod with the caps that its container has, if a change of them
 // failed and the engine is now done with it. If the container has got the new ones, it gets
 // those back that it should have (putBackLocked). Caller must hold the Pod's ps.mu.
-func (m *SandboxManager) settleCapsLocked(ctx context.Context, ps *podState, pod model.Pod) {
+func (m *SandboxManager) settleChangeLocked(ctx context.Context, ps *podState, pod model.Pod) {
 	key := podKey(pod)
 	m.runningMu.Lock()
 	u := m.runningPods[key]
@@ -181,14 +237,7 @@ func (m *SandboxManager) putBackLocked(ctx context.Context, ps *podState, pod mo
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, noSlotWaitKey{}, true), reapProbeTimeout)
 	defer cancel()
-	entry := func(change func(u *runningPodUsage)) {
-		m.runningMu.Lock()
-		defer m.runningMu.Unlock()
-		if u, ok := m.runningPods[podKey(pod)]; ok {
-			change(&u)
-			m.runningPods[podKey(pod)] = u
-		}
-	}
+	entry := func(change func(u *runningPodUsage)) { m.changeEntry(podKey(pod), change) }
 	warn := func(err error) {
 		log.Printf("ratchet [WARN] Pod %q: put its limits back after a change that the engine carried out too late: %v", podKey(pod), err)
 	}
@@ -779,8 +828,12 @@ func (m *SandboxManager) recordChangedPod(pod model.Pod, cid string, caps podCap
 	m.recordRunningPod(pod, cid, caps)
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
-	u := m.runningPods[podKey(pod)]
-	if u.had == nil {
+	u, ok := m.runningPods[podKey(pod)]
+	if !ok {
+		return
+	}
+	if u.copied = nil; u.had == nil {
+		m.runningPods[podKey(pod)] = u
 		return
 	}
 	had, limits := caps, m.limits(pod)
@@ -838,6 +891,7 @@ func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool, caps p
 		had:           old.had,
 		waits:         old.waits,
 		warned:        old.warned,
+		copied:        old.copied,
 	}
 	return m.runningSeq
 }

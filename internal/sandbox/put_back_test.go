@@ -552,3 +552,117 @@ func TestPutBackDoesNotWait(t *testing.T) {
 	b.start(b.a)
 	b.has("room", b.a, 1, 512)
 }
+
+// TestStartWithStoredLimits: a turn starts the container again with its copy of the Pod,
+// which has the limits from before they were changed.
+func TestStartWithStoredLimits(t *testing.T) {
+	begin := func(t *testing.T) (b *limitsBench, old, now model.Pod) {
+		b = newLimitsBench(t)
+		old, now = withLimits(b.a, 1, 512), withLimits(b.a, 0.5, 256)
+		b.start(old)
+		b.m.BeginTurn(b.a.ID)
+		if _, err := b.change(old, 0.5, 256); err != nil {
+			t.Fatal(err)
+		}
+		b.reset(now)
+		return b, old, now
+	}
+	broken := func(context.Context, string) (model.Pod, error) {
+		return model.Pod{}, errors.New("the disk is full")
+	}
+	t.Run("known", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.stored(now)
+		b.start(old)
+		b.has("started", now, 0.5, 256)
+		if ps := b.m.getPodState(podKey(now)); ps.pod.CPULimit != 0.5 || ps.pod.MemoryLimitMB != 256 {
+			t.Errorf("known with %v, %d", ps.pod.CPULimit, ps.pod.MemoryLimitMB)
+		}
+		b.start(withLimits(b.b, 1.5, 768))
+	})
+	t.Run("known later", func(t *testing.T) {
+		for _, by := range []string{"use", "reaper"} {
+			logged := captureLog(t)
+			b, old, now := begin(t)
+			b.m.SetPodLookup(broken)
+			b.start(old)
+			b.start(old)
+			b.reap(old)
+			b.has("not known", now, 1, 512)
+			b.refused("beside it", withLimits(b.b, 1.5, 512), "CPU quota exceeded")
+			if n := strings.Count(logged(), "out of date"); n != 1+1 { // that of b.b, which was refused
+				t.Errorf("logged %d times:\n%s", n, logged())
+			}
+			b.stored(now)
+			if by == "use" {
+				b.start(old)
+			} else {
+				b.reap(old)
+			}
+			b.has("known", now, 0.5, 256)
+			// That was all: what happens to the container now is not undone.
+			b.stored(withLimits(b.a, 1, 512))
+			b.reap(old)
+			b.has("looked at again", now, 0.5, 256)
+		}
+	})
+	t.Run("the copy was right", func(t *testing.T) {
+		b, _, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(now)
+		b.stored(now)
+		b.reap(now)
+		b.stored(withLimits(b.a, 1, 512))
+		b.reap(now)
+		b.has("looked at again", now, 0.5, 256)
+	})
+	t.Run("changed before it is known", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		if _, err := b.change(now, 0.75, 300); err != nil {
+			t.Fatal(err)
+		}
+		b.stored(now) // so this would show
+		b.reap(old)
+		b.has("as changed", now, 0.75, 300)
+	})
+	t.Run("the limit is gone", func(t *testing.T) {
+		b, old, _ := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		b.start(withLimits(b.a, 0, 0)) // by a turn that knows that
+		b.stored(withLimits(b.a, 0, 0))
+		b.reap(old)
+		b.has("what the quota leaves", b.a, 2, 1024)
+	})
+	t.Run("over the quota", func(t *testing.T) {
+		logged := captureLog(t)
+		b, old, _ := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		b.stored(withLimits(b.a, 3, 512))
+		b.reap(old)
+		b.reap(old)
+		b.has("as started", b.a, 1, 512)
+		if n := strings.Count(logged(), "give it its stored limits"); n != 1 {
+			t.Errorf("logged %d times, want once:\n%s", n, logged())
+		}
+	})
+	t.Run("no room at the engine", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		b.stored(now)
+		for range maxOpenUpdates {
+			b.m.docker.updates <- struct{}{}
+		}
+		endsIn(t, updateSlotWait/2, func(context.Context) { b.reap(old) })
+		b.has("no room", now, 1, 512)
+		for range maxOpenUpdates {
+			<-b.m.docker.updates
+		}
+		b.reap(old)
+		b.has("room", now, 0.5, 256)
+	})
+}

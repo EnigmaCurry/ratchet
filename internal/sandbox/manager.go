@@ -866,6 +866,18 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
+	// The caller's copy of the Pod can have limits from before they were changed: a turn has
+	// it from its start. If those stored cannot be read, the Pod starts with the copy's all
+	// the same, within the quota as any, and gets the others later (readLimitsAgainLocked).
+	pod, limitsKnown, err := m.storedLimits(ctx, pod)
+	var copied *podCaps
+	if err != nil {
+		log.Printf("ratchet [WARN] Pod %q: started with limits that can be out of date: %v", podKey(pod), err)
+		copied = &podCaps{pod.CPULimit, pod.MemoryLimitMB}
+	} else if limitsKnown {
+		ps.pod.CPULimit, ps.pod.MemoryLimitMB = pod.CPULimit, pod.MemoryLimitMB
+	}
+
 	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas
 	// before creating any new containers. From here on this start holds its place.
 	caps, releaseQuota, err := m.reservePodQuota(ctx, pod)
@@ -960,18 +972,22 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("create container: %w", asHostCPUsError(err, max(caps.cpus, pod.CPULimit)))
 	}
+	record := func() {
+		m.recordRunningPod(pod, cid, caps)
+		m.changeEntry(podKey(pod), func(u *runningPodUsage) { u.copied = copied })
+	}
 	if err := m.docker.StartContainer(ctx, cid); err != nil {
 		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
 			// It can run all the same, so it is tracked and counted.
 			ps.containerID = cid
-			m.recordRunningPod(pod, cid, caps)
+			record()
 			return "", fmt.Errorf("start container: %w", err)
 		}
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("start container: %w", err)
 	}
 	ps.containerID = cid
-	m.recordRunningPod(pod, cid, caps)
+	record()
 	m.warnHardeningMismatchLocked(ctx, ps, pod, cid, hardening)
 
 	// 5. If encrypted, start the crypt helper, which mounts and serves the
