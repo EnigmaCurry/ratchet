@@ -1595,6 +1595,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	firewallFailures := s.firewallWrites.failuresOf(r.PathValue("podID"))
 	existing, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -1620,7 +1621,43 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	// A policy that is stored already can be one that was never applied: the user sends it
 	// again after a failure, or a request that stored it still waits and can fail.
-	resent, sent := body.EgressPolicy != nil && change.EgressPolicy == nil, existing.EgressPolicy
+	// So it counts from now on, and that one does not take it back.
+	arrived := existing
+	var firewall *firewallWrite
+	saved := false
+	// notSaved ends a resent policy whose request is refused with err.
+	notSaved := func(err error) error {
+		if firewall == nil {
+			return err
+		}
+		if back := s.takeBackFirewall(r.Context(), arrived, firewall, false); back.err != nil {
+			err = fmt.Errorf("%w; a firewall policy that was not applied could not be taken back either", err)
+		}
+		firewall = nil
+		return err
+	}
+	defer func() {
+		if saved && firewall != nil { // what is stored and not taken back below stays
+			s.firewallWrites.applied(arrived.ID, firewall)
+		} else {
+			_ = notSaved(nil)
+		}
+	}()
+	if body.EgressPolicy != nil && change.EgressPolicy == nil {
+		known := false
+		_, _, err := s.deps.Store.EditPod(r.Context(), arrived.ID, func(cur model.Pod) (model.PodChange, error) {
+			firewall, known = s.firewallWrites.resend(arrived.ID, arrived.EgressPolicy, cur.EgressPolicy, firewallFailures)
+			return model.PodChange{}, nil
+		})
+		if err != nil {
+			s.writeStoreError(w, notSaved(err))
+			return
+		}
+		if !known {
+			writeError(w, http.StatusConflict, "nothing was saved: the firewall policy that was sent was the stored one, but may have been taken back since, because it could not be applied; try again")
+			return
+		}
+	}
 	setsLimits := change.CPULimit != nil || change.MemoryLimitMB != nil
 	unlockLimits, unlockPolicy := func() {}, func() {}
 	if setsLimits {
@@ -1635,7 +1672,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	if setsLimits || body.BashApprovalPolicy != nil { // other settings can be saved since
 		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
-			s.writeStoreError(w, err)
+			s.writeStoreError(w, notSaved(err))
 			return
 		}
 	}
@@ -1643,19 +1680,22 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	setIfGiven(&policy, change.BashApprovalPolicy)
 
 	var before model.Pod // as it was when this was saved
-	var firewall *firewallWrite
+	applies := false     // its firewall policy
 	save := func(ctx context.Context) (updated model.Pod, err error) {
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
 			}
-			if change.EgressPolicy != nil || resent && sameJSON(sent, cur.EgressPolicy) {
-				firewall = s.firewallWrites.add(cur.ID, cur.EgressPolicy, resent)
+			if change.EgressPolicy != nil {
+				firewall = s.firewallWrites.add(cur.ID, cur.EgressPolicy)
 			}
+			// A resent one that was changed since is the newer request's to apply.
+			applies = firewall != nil && (change.EgressPolicy != nil || sameJSON(arrived.EgressPolicy, cur.EgressPolicy))
 			return change, nil
 		})
-		if err != nil && firewall != nil {
+		if saved = err == nil; !saved && change.EgressPolicy != nil && firewall != nil {
 			s.firewallWrites.failed(existing.ID, firewall)
+			firewall = nil
 		}
 		return updated, err
 	}
@@ -1678,11 +1718,6 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			return pod, err
 		}
 	}
-	defer func() { // what is stored and not taken back below stays
-		if firewall != nil {
-			s.firewallWrites.applied(existing.ID, firewall)
-		}
-	}()
 	var updated model.Pod
 	if body.BashApprovalPolicy != nil {
 		updated, err = s.changePodPolicyLocked(r.Context(), existing.ID, policy, save)
@@ -1691,6 +1726,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	unlockPolicy()
 	unlockLimits()
+	if err != nil && !saved {
+		err = notSaved(err)
+	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
 		return
@@ -1743,7 +1781,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		if updated.Locked {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
-		} else if firewall != nil {
+		} else if applies {
 			if _, ferr := s.applyFirewallWrite(r.Context(), updated, firewall); ferr != nil {
 				failure := "failed to apply pod firewall"
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
