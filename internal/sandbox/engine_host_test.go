@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -169,4 +170,14 @@ func TestHostWithTooLittleMemory(t *testing.T) {
 		b.start(withLimits(b.a, 1, 0))
 		b.has("just enough", b.a, 1, minQuotaMemoryMB)
 	}
+}
+
+// TestHostAboveTheHighestLimit: no cap is above what a limit may be, whatever the host has.
+func TestHostAboveTheHighestLimit(t *testing.T) {
+	b := hostBench(t, nil)
+	b.quota = UserQuota{MaxTotalCPUs: 1e9, MaxTotalMemoryMB: math.MaxInt64}
+	b.f.cpus, b.f.memTotal = 10000, 4*model.MaxMemoryLimitMB<<20
+	pod := withLimits(b.a, 0, 0)
+	b.start(pod)
+	b.has("alone", pod, model.MaxCPULimit, model.MaxMemoryLimitMB)
 }

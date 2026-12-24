@@ -128,6 +128,57 @@ func TestLimitsAreStoredOnlyIfApplied(t *testing.T) {
 		b.start(b.a)
 		b.counts("used again", b.a, 1, 512)
 	})
+	t.Run("the engine refuses", func(t *testing.T) {
+		for _, status := range []int{http.StatusInternalServerError, http.StatusNotFound} {
+			b := newLimitsBench(t)
+			b.start(b.a)
+			b.m.BeginTurn(b.a.ID)
+			b.f.requestHook = func(_, path string) int {
+				if strings.HasSuffix(path, "/update") {
+					return status
+				}
+				return 0
+			}
+			_, err := b.change(b.a, 2, 1024)
+			if !errors.Is(err, model.ErrLimitsNotApplied) || errors.Is(err, ErrNotFound) { // which would be about the Pod
+				t.Errorf("%d: %v", status, err)
+			}
+			b.has("refused", b.a, 1, 512)
+			if u, _ := b.counted(b.a); u.pod.CPULimit != 1 || u.pod.MemoryLimitMB != 512 {
+				t.Errorf("%d: counted as a Pod with limits that it did not get: %v, %d", status, u.pod.CPULimit, u.pod.MemoryLimitMB)
+			}
+		}
+	})
+	t.Run("not stored, the status", func(t *testing.T) {
+		for name, want := range map[string]podCaps{"put back": {1, 512}, "not put back": {2, 1024}} {
+			b := newLimitsBench(t)
+			b.start(b.a)
+			b.m.BeginTurn(b.a.ID)
+			var shown []podCaps
+			b.m.SetVMStatusCallback(func(st model.PodVMStatus) {
+				shown = append(shown, podCaps{st.CPULimit, st.MemoryLimitMB})
+			})
+			if _, err := b.m.ChangePodLimits(ctx, withLimits(b.a, 2, 1024), func(context.Context) (model.Pod, error) {
+				if name == "not put back" {
+					b.f.mu.Lock()
+					defer b.f.mu.Unlock()
+					b.f.requestHook = func(_, path string) int {
+						if strings.HasSuffix(path, "/update") {
+							return http.StatusInternalServerError
+						}
+						return 0
+					}
+				}
+				return model.Pod{}, broken
+			}); !errors.Is(err, broken) {
+				t.Error(err)
+			}
+			b.has(name, b.a, want.cpus, want.memoryMB)
+			if len(shown) == 0 || shown[len(shown)-1] != want {
+				t.Errorf("%s: shown %v, want %v at last", name, shown, want)
+			}
+		}
+	})
 	t.Run("others than asked for", func(t *testing.T) {
 		b := newLimitsBench(t)
 		b.start(b.a)
