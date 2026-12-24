@@ -14,7 +14,7 @@ import (
 func TestPodLimitsModuleNodeTests(t *testing.T) {
 	for path, wants := range map[string][]string{
 		"/podlimits.js": {"quota_cpu_cap", "quota_memory_cap_mb"},
-		"/app.js":       {`from "/podlimits.js";`, `esc(limitHint(cpuHint, p, "cpu"))`, `esc(limitHint(memHint, p, "memory"))`},
+		"/app.js":       {`from "/podlimits.js";`, `esc(limitHint(p, me, "cpu"))`, `esc(limitHint(p, me, "memory"))`},
 	} {
 		rec := httptest.NewRecorder()
 		Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
