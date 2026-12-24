@@ -354,6 +354,52 @@ func TestHungExtractionEndsWithTheLimit(t *testing.T) {
 	}
 }
 
+// TestImportNamesTheStepThatTookTooLong: a step with a limit of its own, unlike one
+// that the limit of the import ends (TestHungExtractionEndsWithTheLimit).
+func TestImportNamesTheStepThatTookTooLong(t *testing.T) {
+	defer func(a, b, c time.Duration) { bootstrapSetupTimeout, bootstrapScriptTimeout, importLimit = a, b, c }(bootstrapSetupTimeout, bootstrapScriptTimeout, importLimit)
+	for _, c := range []struct {
+		hangs string // the step's mark
+		own   bool   // the step's limit is the shorter one
+		want  string
+	}{
+		{"# ratchet-bootstrap-setup", true, "the setup of the workspace did not finish within 300ms"},
+		{"bootstrap.sh", true, "/workspace/etc/bootstrap.sh did not finish within 300ms"},
+		{"# ratchet-bootstrap-setup", false, context.DeadlineExceeded.Error()},
+		{"bootstrap.sh", false, context.DeadlineExceeded.Error()},
+	} {
+		bootstrapSetupTimeout, bootstrapScriptTimeout, importLimit = time.Minute, time.Minute, time.Hour
+		h := newBootHarness(t)
+		h.g.gated = false
+		h.start()
+		if c.own {
+			bootstrapSetupTimeout, bootstrapScriptTimeout = 300*time.Millisecond, 300*time.Millisecond-svcExecSlack
+			if c.hangs == "bootstrap.sh" {
+				bootstrapSetupTimeout = time.Minute
+			}
+		} else {
+			importLimit = 300 * time.Millisecond
+		}
+		free := make(chan struct{})
+		h.f.mu.Lock()
+		h.f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+			if s := strings.Join(cfg.Cmd, " "); strings.Contains(s, c.hangs) {
+				<-free
+				return true
+			}
+			return false
+		}
+		h.f.mu.Unlock()
+		err := h.m.ImportWorkspace7z(context.Background(), h.pod, strings.NewReader("archive"), func(context.Context, model.ArchiveManifest) (model.PodReader, error) {
+			return storedAs(h.pod), nil
+		})
+		close(free)
+		if err == nil || err.Error() != c.want || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s, own limit %v: %v", c.hangs, c.own, err)
+		}
+	}
+}
+
 // TestExecStreamEndsWithItsCause: also after the headers came.
 func TestExecStreamEndsWithItsCause(t *testing.T) {
 	h := newBootHarness(t)

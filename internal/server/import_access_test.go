@@ -214,6 +214,22 @@ func TestImportAccessThatCannotBeChecked(t *testing.T) {
 	}
 }
 
+// stepLimit is the error of a step that its own limit ended (internal/sandbox).
+type stepLimit struct{}
+
+func (stepLimit) Error() string { return "bootstrap.sh did not finish within 15m5s" }
+func (stepLimit) Unwrap() error { return context.DeadlineExceeded }
+
+// TestImportSaysWhichStepTookTooLong: when a step's own limit ended it.
+func TestImportSaysWhichStepTookTooLong(t *testing.T) {
+	b := newBootAPI(t)
+	b.sb.gate, b.sb.lateErr = b.srv, stepLimit{}
+	s := string(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import", archive(`{"pod":{}}`, map[string]string{"a": "a"}), 500))
+	if !strings.Contains(s, "The restore took too long and was stopped: bootstrap.sh did not finish within 15m5s") || strings.Contains(s, "deadline") {
+		t.Errorf("%s", s)
+	}
+}
+
 // TestImportStoppedByItsLimit: said without the program's own words.
 func TestImportStoppedByItsLimit(t *testing.T) {
 	b := newBootAPI(t)

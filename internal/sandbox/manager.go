@@ -1385,7 +1385,7 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	stdout, stderr, code, err := m.execInContainer(sctx, containerID, ec, false)
 	scancel()
 	if err != nil {
-		return err
+		return ownLimit(ctx, err, "the setup of the workspace", bootstrapSetupTimeout)
 	}
 	if code != 0 {
 		return &bootstrapExitError{fmt.Errorf("bootstrap failed (exit %d): %s%s", code, stdout, stderr)}
@@ -1422,7 +1422,8 @@ func (m *SandboxManager) runBootstrapScript(ctx context.Context, pod model.Pod, 
 	if err != nil {
 		return err
 	}
-	bctx, bcancel := context.WithTimeout(ctx, bootstrapScriptTimeout+svcExecSlack)
+	limit := bootstrapScriptTimeout + svcExecSlack
+	bctx, bcancel := context.WithTimeout(ctx, limit)
 	defer bcancel()
 	so, se := &tailBuffer{max: bootstrapOutputTail}, &tailBuffer{max: bootstrapOutputTail}
 	code, err := m.docker.StartExecStream(bctx, execID, nil, so, se)
@@ -1434,12 +1435,32 @@ func (m *SandboxManager) runBootstrapScript(ctx context.Context, pod model.Pod, 
 		}
 		m.bootExecs[containerID] = execID
 		m.bootExecMu.Unlock()
-		return err
+		return ownLimit(ctx, err, "/workspace/etc/bootstrap.sh", limit)
 	}
 	if code != 0 {
 		return &bootstrapExitError{fmt.Errorf("bootstrap failed (exit %d): %s%s", code, so.buf, se.buf)}
 	}
 	return nil
+}
+
+// stepLimitError is the context.DeadlineExceeded of a step's own limit.
+type stepLimitError struct {
+	step  string
+	limit time.Duration
+}
+
+func (e *stepLimitError) Error() string {
+	return fmt.Sprintf("%s did not finish within %s", e.step, e.limit)
+}
+func (e *stepLimitError) Unwrap() error { return context.DeadlineExceeded }
+
+// ownLimit names the step in err when its own limit ended it, and not ctx, the
+// context it was given.
+func ownLimit(ctx context.Context, err error, step string, limit time.Duration) error {
+	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return &stepLimitError{step, limit}
+	}
+	return err
 }
 
 // bootstrapExitError is a definite bootstrap failure: a stage that ran to an
