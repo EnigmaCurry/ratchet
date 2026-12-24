@@ -817,11 +817,19 @@ function settingsConfigured(c, sub, rest) {
 const TARGET_START = /^(?:aarch64|arm|x86_64|i[3-6]86|riscv|powerpc|ppc|mips|s390|sparc|loongarch)[a-z0-9_]*(?:-[a-z0-9_-]*)?$/;
 const NAME_ENDINGS = [".distrib", ".real", ".orig", ".basic", ".nox", ".tiny", ".gtk", ".athena", ".dpkg-old", "-dbg", "-debug"];
 
+// beginsSeveralGitSubcommands reports whether the wildcard stands in the subcommand and
+// more than one can follow: "git st" is for status and stash.
+const gitSubcommands = [...new Set(Object.keys(OPTION_TABLES).filter((k) => k.startsWith("git ")).map((k) => k.split(" ")[1]))];
+function beginsSeveralGitSubcommands(start) {
+  const m = /^git ([^ ]+)$/.exec(start);
+  return Boolean(m) && gitSubcommands.filter((name) => name.startsWith(m[1])).length > 1;
+}
+
 // startsListedName reports whether a name that begins with start can be one of names, in
 // the gate's reading: llvm-a* is about ar, cp.r* and cp-1.2* are about cp.
 function startsListedName(names, start) {
   if (otherSpellings[0].test(start) || /^llvm-./.test(start)) start = otherSpellings.slice(0, 2).reduce((s, target) => target.exec(s)?.[1] ?? s, start);
-  else if (TARGET_START.test(start) || /^llvm-?$/.test(start)) return true;
+  else if (TARGET_START.test(start) || /^llvm-?$/.test(start) || ["aarch64", "x86_64"].some((name) => name.startsWith(start))) return true;
   const whole = [usualProgramName(start.replace(/[-.]?[0-9.]*$/, ""))];
   for (const ending of NAME_ENDINGS) {
     for (let n = 1; n <= ending.length; n++) {
@@ -841,7 +849,7 @@ export function writerRuleNote(rule) {
   if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule) || noEffectRuleNote(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
-  const itself = ALWAYS_ASK_COMMANDS.includes(start) ? `Does not apply to ${start} itself: it always asks, and no rule can allow it.` : "";
+  const itself = ALWAYS_ASK_COMMANDS.includes(start) ? `Does not apply to ${start}, whatever stands behind it: that always asks, and no rule can allow it.` : "";
   if (itself && start.includes(" ")) return itself;
   const inFolder = PROGRAM_FOLDERS.some((folder) => folder.startsWith(start)); // /usr/b*
   // The gate goes by the name of the program, without its folder.
@@ -874,7 +882,7 @@ export function writerRuleNote(rule) {
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
   if (settings && settings.name !== prog) return weak(settings.name);
-  if (WRITER_COMMANDS.some(reaches)) return broad;
+  if (WRITER_COMMANDS.some(reaches) || beginsSeveralGitSubcommands(start)) return broad;
   const part = settings?.name || FORM_COMMANDS.find(reaches);
   return part ? weak(part) : null;
 }
