@@ -149,7 +149,7 @@ func TestPodEgressPolicyMigrationAndPersistence(t *testing.T) {
 		t.Fatal("expected CreatePod to reject invalid EgressPolicy")
 	}
 
-	// 4. UpdatePodEgressPolicy updates ONLY egress_policy without touching encrypted env_json.
+	// 4. EditPod updates ONLY egress_policy without touching encrypted env_json.
 	const fakeSealedEnv = "enc:v1:preserved-ciphertext-payload"
 	if _, err := st.db.ExecContext(ctx,
 		`INSERT INTO pods (id, owner_user_id, slug, display_name, created_by, encrypted, env_json, extra_packages, egress_policy, created_at)
@@ -158,11 +158,12 @@ func TestPodEgressPolicyMigrationAndPersistence(t *testing.T) {
 	); err != nil {
 		t.Fatalf("seed encrypted pod: %v", err)
 	}
-	updEnc, err := st.UpdatePodEgressPolicy(ctx, "enc-fw-pod", &model.PodEgressPolicy{
-		Mode: model.EgressModeOffline,
+	offline := &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	_, updEnc, err := st.EditPod(ctx, "enc-fw-pod", func(model.Pod) (model.PodChange, error) {
+		return model.PodChange{EgressPolicy: &offline}, nil
 	})
 	if err != nil {
-		t.Fatalf("UpdatePodEgressPolicy on encrypted pod: %v", err)
+		t.Fatalf("EditPod on encrypted pod: %v", err)
 	}
 	if updEnc.EgressPolicy == nil || updEnc.EgressPolicy.Mode != model.EgressModeOffline {
 		t.Fatalf("updEnc.EgressPolicy = %#v, want offline", updEnc.EgressPolicy)
@@ -175,7 +176,7 @@ func TestPodEgressPolicyMigrationAndPersistence(t *testing.T) {
 		t.Fatalf("query encrypted env_json: %v", err)
 	}
 	if preservedEnv != fakeSealedEnv {
-		t.Fatalf("UpdatePodEgressPolicy modified pods.env_json: got %q, want %q", preservedEnv, fakeSealedEnv)
+		t.Fatalf("EditPod modified pods.env_json: got %q, want %q", preservedEnv, fakeSealedEnv)
 	}
 
 	// 5. Corrupted non-empty egress_policy JSON in SQLite fails closed rather than silently downgrading to standard.

@@ -407,6 +407,9 @@ func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, er
 	f.pods[pod.ID] = pod
 	return pod, nil
 }
+func (f *fakeStore) EditPod(context.Context, string, func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	return before, after, model.ErrNotFound
+}
 func (f *fakeStore) SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (model.Pod, error) {
 	p := f.pods[podID]
 	p.SandboxImage, p.SandboxImageSetBy = image, setBy

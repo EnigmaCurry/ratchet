@@ -1,0 +1,346 @@
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// request asks as the user, from any goroutine.
+func (b *bootAPI) request(user, method, path string, body io.Reader) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, body)
+	req.Header.Set("X-Forwarded-User", "u-"+user)
+	rec := httptest.NewRecorder()
+	b.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func (b *bootAPI) addAdmin() {
+	b.t.Helper()
+	if _, err := b.st.EnsureUser(context.Background(), "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+func (b *bootAPI) stored(podID string) model.Pod {
+	b.t.Helper()
+	pod, err := b.st.GetPod(context.Background(), podID)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	return pod
+}
+
+// beforeWrites is a store that calls hook before each write of a Pod's settings.
+type beforeWrites struct {
+	*failingClearStore
+	hook func()
+}
+
+func (s *beforeWrites) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	s.hook()
+	return s.failingClearStore.EditPod(ctx, id, edit)
+}
+
+func (s *beforeWrites) SetPodSandboxImage(ctx context.Context, id, image, by string) (model.Pod, error) {
+	s.hook()
+	return s.failingClearStore.SetPodSandboxImage(ctx, id, image, by)
+}
+
+func (s *beforeWrites) ReorderPodsForUser(ctx context.Context, userID string, ids []string) error {
+	s.hook()
+	return s.failingClearStore.ReorderPodsForUser(ctx, userID, ids)
+}
+
+// podWriter is a request that changes settings of a Pod.
+type podWriter struct {
+	name, user, method, path, body string // %s: the Pod's id
+	lock                           string // what it holds while it writes: who needs it too waits
+}
+
+// podWriters has every request that changes settings of a Pod, PUT /api/pods/{id} once for
+// each. No two write the same value.
+var podWriters = []podWriter{
+	{"name", "owner", "PUT", "/api/pods/%s", `{"display_name":"Two"}`, ""},
+	{"cpus", "owner", "PUT", "/api/pods/%s", `{"cpu_limit":2}`, "limits"},
+	{"memory", "owner", "PUT", "/api/pods/%s", `{"memory_limit_mb":2048}`, "limits"},
+	{"env", "owner", "PUT", "/api/pods/%s", `{"env":{"A":"put"}}`, ""},
+	{"no env", "owner", "PUT", "/api/pods/%s", `{"env":{}}`, ""},
+	{"packages", "owner", "PUT", "/api/pods/%s", `{"extra_packages":["put"]}`, ""},
+	{"no packages", "owner", "PUT", "/api/pods/%s", `{"extra_packages":[]}`, ""},
+	{"egress", "owner", "PUT", "/api/pods/%s", `{"egress_policy":{"mode":"standard","allow_hosts":[]}}`, ""},
+	{"policy", "owner", "PUT", "/api/pods/%s", `{"bash_approval_policy":{"mode":"all"}}`, "policy"},
+	{"skills", "owner", "PUT", "/api/pods/%s", `{"disabled_skills":["put"]}`, ""},
+	{"ssh", "owner", "PUT", "/api/pods/%s", `{"ssh_enabled":false}`, ""},
+	{"speech", "owner", "PUT", "/api/pods/%s", `{"speech_enabled":false}`, ""},
+	{"idle", "owner", "PUT", "/api/pods/%s", `{"idle_reap_seconds":77}`, ""},
+	{"position", "owner", "PUT", "/api/pods/%s", `{"sort_order":77}`, ""},
+	{"image", "admin", "PUT", "/api/pods/%s", `{"sandbox_image":"example.org/put:1"}`, ""},
+	{"privileged", "admin", "PUT", "/api/pods/%s", `{"privileged":false}`, ""},
+	{"messages", "admin", "PUT", "/api/pods/%s", `{"allow_privileged_messages":false}`, ""},
+	{"messengers", "admin", "PUT", "/api/pods/%s", `{"allowed_privileged_pods":["put"]}`, ""},
+	{"firewall", "owner", "PUT", "/api/pods/%s/firewall", `{"mode":"offline"}`, ""},
+	{"approval policy", "owner", "PUT", "/api/pods/%s/bash-approval-policy", `{"mode":"rules","rules":[{"pattern":"put *","action":"ask"}]}`, "policy"},
+	{"build", "owner", "POST", "/api/pods/%s/packages/build", `{"packages":["built"]}`, ""},
+	{"rebuild", "owner", "POST", "/api/pods/%s/packages/build", `{}`, ""},
+	{"image reset", "owner", "POST", "/api/pods/%s/sandbox-image/reset", `{}`, ""},
+	{"image set", "admin", "PUT", "/api/admin/pods/%s/sandbox-image", `{"sandbox_image":"example.org/admin:1"}`, ""},
+	{"image approve", "admin", "POST", "/api/admin/pods/%s/sandbox-image/approve", `{"sandbox_image":"example.org/first:1"}`, ""},
+	{"order", "owner", "PUT", "/api/pods/order", `{"pod_ids":["%s"]}`, ""},
+	{"import", "owner", "POST", "/api/pods/%s/workspace/import", archive(`{"pod":{"env":{"A":"archive"},"extra_packages":["archive"],`+
+		`"egress_policy":{"mode":"strict"},"disabled_skills":["archive"],"cpu_limit":1.5,"memory_limit_mb":1500}}`, map[string]string{"a.txt": "a"}), "all"},
+}
+
+// TestNoSettingIsLost: of two requests that change settings of a Pod at the same time each
+// keeps what the other stored. The first waits before it reads its body, which is after it
+// read the Pod, or before one of its writes, and the second is done meanwhile. The Pod is
+// then as if one had come after the other: mostly the second first, but the first if what it
+// asks for was there already when it came, or was written before the second.
+func TestNoSettingIsLost(t *testing.T) {
+	const parts = 6 // at the same time: it is slow with the race detector
+	for part := range parts {
+		t.Run(fmt.Sprint(part), func(t *testing.T) {
+			t.Parallel()
+			noSettingIsLost(t, func(i int) bool { return i%parts == part })
+		})
+	}
+}
+
+// noSettingIsLost tries the writers whose index is mine as the first.
+func noSettingIsLost(t *testing.T, mine func(i int) bool) {
+	b := newBootAPI(t)
+	b.addAdmin()
+	st := &beforeWrites{b.fst, func() {}}
+	b.serveWith(st, b.sb)
+	ctx := context.Background()
+	full := model.Pod{DisplayName: "One", ExtraPackages: []string{"first"}, EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeStrict},
+		BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: "rules"}, Env: map[string]string{"A": "first"}, DisabledSkills: []string{"first"},
+		Privileged: true, AllowPrivilegedMessages: true, AllowedPrivilegedPods: []string{"first"}, IdleReapSeconds: 60, CPULimit: 1, MemoryLimitMB: 1024,
+		SSHEnabled: true, SpeechEnabled: true, SortOrder: 50}
+	empty := model.Pod{DisplayName: "One", IdleReapSeconds: 60, SortOrder: 50}
+
+	pods := 0
+	// run returns the Pod after do, which gets its id, and the answers of the requests.
+	run := func(start model.Pod, do func(id string)) (after model.Pod) {
+		t.Helper()
+		pods++
+		start.ID = fmt.Sprintf("m%d", pods)
+		pod := b.newPod(start)
+		if err := b.st.SetPodMember(ctx, pod.ID, "u-admin", model.PodRoleOwner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.st.SetPodSandboxImage(ctx, pod.ID, "example.org/first:1", ""); err != nil {
+			t.Fatal(err)
+		}
+		do(pod.ID)
+		after = b.stored(pod.ID)
+		if err := b.st.DeletePod(ctx, pod.ID); err != nil {
+			t.Fatal(err)
+		}
+		after.ID, after.Slug, after.CreatedAt = "", "", time.Time{}
+		return after
+	}
+	send := func(w podWriter, id string, meanwhile func()) int {
+		body := &bodyAfter{strings.NewReader(strings.ReplaceAll(w.body, "%s", id)), meanwhile}
+		return b.request(w.user, w.method, strings.ReplaceAll(w.path, "%s", id), body).Code
+	}
+
+	cases, pairs := 0, 0
+	for name, start := range map[string]model.Pod{"full": full, "empty": empty} {
+		untouched := run(start, func(string) {})
+		for i, w := range podWriters {
+			if !mine(i) {
+				continue
+			}
+			var code int
+			alone := run(start, func(id string) { code = send(w, id, nil) })
+			fills := strings.HasPrefix(w.name, "no ") || w.name == "import" || slices.Contains([]string{"ssh", "speech", "privileged", "messages"}, w.name)
+			if want := w.name != "rebuild" && !(fills && (name == "full") == (w.name == "import")); code != 200 || reflect.DeepEqual(alone, untouched) == want {
+				t.Errorf("%s: %s: %d, changed the Pod: %v, want %v", name, w.name, code, !want, want)
+			}
+		}
+		for i, first := range podWriters {
+			if !mine(i) {
+				continue
+			}
+			for _, second := range podWriters {
+				if first.name == second.name || name == "empty" && first.name != "import" && second.name != "import" {
+					continue
+				}
+				pairs++
+				var wantCodes, codes [2]int
+				want := run(start, func(id string) {
+					wantCodes[1] = send(second, id, nil)
+					wantCodes[0] = send(first, id, nil)
+				})
+				inOrder := func(got model.Pod) bool {
+					var c [2]int
+					return reflect.DeepEqual(got, run(start, func(id string) {
+						c[0] = send(first, id, nil)
+						c[1] = send(second, id, nil)
+					})) && c == codes
+				}
+				check := func(when string, got model.Pod) {
+					t.Helper()
+					cases++
+					if (!reflect.DeepEqual(got, want) || codes != wantCodes) && !inOrder(got) {
+						g, _ := json.Marshal(got)
+						w, _ := json.Marshal(want)
+						t.Errorf("%s: %s, and %s %s: answers %v, want %v\n got %s (image by %q)\nwant %s (image by %q)",
+							name, first.name, second.name, when, codes, wantCodes, g, got.SandboxImageSetBy, w, want.SandboxImageSetBy)
+					}
+				}
+				// The reset reads none. The import writes long after it, and the fake lets nobody
+				// else in while it reads.
+				if first.name != "image reset" && first.name != "import" {
+					check("before it reads its body", run(start, func(id string) {
+						codes[0] = send(first, id, func() { codes[1] = send(second, id, nil) })
+					}))
+				}
+				if first.lock != "" && (first.lock == second.lock || second.lock == "all") || first.lock == "all" && second.lock != "" {
+					continue // the second would wait for the first
+				}
+				for nth, more := 1, true; more; nth++ {
+					more = false
+					got := run(start, func(id string) {
+						writes := 0
+						st.hook = func() {
+							if writes++; writes == nth {
+								more = true
+								codes[1] = send(second, id, nil)
+							}
+						}
+						codes[0] = send(first, id, nil)
+						st.hook = func() {}
+					})
+					if more {
+						check(fmt.Sprintf("before its write %d", nth), got)
+					}
+				}
+			}
+		}
+	}
+	if cases < pairs {
+		t.Errorf("only %d cases of %d pairs", cases, pairs)
+	}
+	t.Logf("%d cases of %d pairs", cases, pairs)
+}
+
+// TestHungSaveOverwritesNothing: new limits wait for the engine, and what is saved in the
+// meantime stays, also what the waiting request's page sent along as it knew it.
+func TestHungSaveOverwritesNothing(t *testing.T) {
+	const page = `{"display_name":"p1","env":{"A":"old"},"extra_packages":["old"],"egress_policy":{"mode":"standard"},` +
+		`"privileged":false,"allow_privileged_messages":false,"allowed_privileged_pods":[],"disabled_skills":[]`
+	for _, body := range []string{`{"cpu_limit":2}`, page + `,"cpu_limit":2}`} {
+		b := newBootAPI(t)
+		b.addAdmin()
+		b.do("owner", "PUT", "/api/pods/p1", page+"}", 200)
+		asked, free, answer := make(chan struct{}), make(chan struct{}), make(chan int)
+		b.sb.onLimits = func(model.Pod) {
+			close(asked)
+			<-free
+		}
+		go func() { answer <- b.request("owner", "PUT", "/api/pods/p1", strings.NewReader(body)).Code }()
+		<-asked
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 200)
+		b.do("owner", "PUT", "/api/pods/p1", `{"env":{"A":"new"},"display_name":"New","disabled_skills":["x"]}`, 200)
+		b.do("owner", "POST", "/api/pods/p1/packages/build", `{"packages":["new"]}`, 200)
+		if err := b.st.SetPodMember(context.Background(), "p1", "u-admin", model.PodRoleOwner); err != nil {
+			t.Fatal(err)
+		}
+		b.do("admin", "PUT", "/api/pods/p1", `{"privileged":true,"allow_privileged_messages":true,"allowed_privileged_pods":["y"]}`, 200)
+		want := b.stored("p1")
+		want.CPULimit = 2
+		close(free)
+		if code := <-answer; code != 200 {
+			t.Fatal(code)
+		}
+		if got := b.stored("p1"); !reflect.DeepEqual(got, want) || got.EgressPolicy.Mode != "offline" || got.Env["A"] != "new" || !got.Privileged {
+			t.Errorf("%s\n got %+v\nwant %+v", body, got, want)
+		}
+	}
+}
+
+// TestAbsentSettingsAreUnchanged: a request changes only what it names, and an empty value is
+// a value.
+func TestAbsentSettingsAreUnchanged(t *testing.T) {
+	b := newBootAPI(t)
+	b.addAdmin()
+	if err := b.st.SetPodMember(context.Background(), "p1", "u-admin", model.PodRoleOwner); err != nil {
+		t.Fatal(err)
+	}
+	b.do("admin", "PUT", "/api/pods/p1", `{"display_name":"One","env":{"A":"1"},"extra_packages":["jq"],"egress_policy":{"mode":"strict"},`+
+		`"bash_approval_policy":{"mode":"all"},"disabled_skills":["x"],"privileged":true,"allow_privileged_messages":true,"allowed_privileged_pods":["y"],`+
+		`"idle_reap_seconds":90,"cpu_limit":1,"memory_limit_mb":512,"ssh_enabled":true,"speech_enabled":true,"sort_order":7,"sandbox_image":"example.org/a:1"}`, 200)
+	want := b.stored("p1")
+	if want.SandboxImageSetBy != "u-admin" || !want.Privileged || want.SortOrder != 7 || !want.SpeechEnabled {
+		t.Fatalf("%+v", want)
+	}
+	is := func(what string) {
+		t.Helper()
+		if got := b.stored("p1"); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got %+v\nwant %+v", what, got, want)
+		}
+	}
+	for _, body := range []string{`{}`, `{"display_name":null,"env":null,"extra_packages":null,"egress_policy":null,"bash_approval_policy":null,"disabled_skills":null,` +
+		`"privileged":null,"allow_privileged_messages":null,"allowed_privileged_pods":null,"cpu_limit":null,"memory_limit_mb":null,"ssh_enabled":null,"speech_enabled":null}`,
+		`{"idle_reap_seconds":0,"sort_order":0,"sandbox_image":""}`} {
+		for _, user := range []string{"admin", "owner"} {
+			b.do(user, "PUT", "/api/pods/p1", body, 200)
+			is(user + " " + body)
+		}
+	}
+	b.do("owner", "PUT", "/api/pods/p1", `{"display_name":" ","env":{},"extra_packages":[],"disabled_skills":[],"cpu_limit":0,"memory_limit_mb":0,"ssh_enabled":false}`, 200)
+	want.DisplayName, want.Env, want.ExtraPackages, want.DisabledSkills, want.CPULimit, want.MemoryLimitMB, want.SSHEnabled = "p1", b.stored("p1").Env, nil, b.stored("p1").DisabledSkills, 0, 0, false
+	is("emptied")
+	if len(want.Env)+len(want.DisabledSkills) != 0 {
+		t.Errorf("kept %v, %v", want.Env, want.DisabledSkills)
+	}
+	b.do("admin", "PUT", "/api/pods/p1", `{"privileged":false,"allow_privileged_messages":false,"allowed_privileged_pods":[]}`, 200)
+	if got := b.stored("p1"); got.Privileged || got.AllowPrivilegedMessages || len(got.AllowedPrivilegedPods) != 0 {
+		t.Errorf("not emptied: %+v", got)
+	}
+}
+
+// TestFailedFirewallKeepsANewerOne: a policy that cannot be applied goes back to the one
+// before, unless another was stored since.
+func TestFailedFirewallKeepsANewerOne(t *testing.T) {
+	for _, path := range []string{"/api/pods/p1/firewall", "/api/pods/p1"} {
+		for _, newer := range []bool{false, true} {
+			b := newBootAPI(t)
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+			st := &beforeWrites{b.fst, func() {}}
+			b.serveWith(st, b.sb)
+			b.sb.firewallErr = fmt.Errorf("no engine")
+			writes := 0
+			st.hook = func() {
+				if writes++; writes == 2 && newer { // it goes back
+					offline := &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+					if _, _, err := b.st.EditPod(context.Background(), "p1", func(model.Pod) (model.PodChange, error) {
+						return model.PodChange{EgressPolicy: &offline}, nil
+					}); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			body := `{"mode":"standard"}`
+			if path == "/api/pods/p1" {
+				body = `{"egress_policy":` + body + `}`
+			}
+			b.do("owner", "PUT", path, body, 500)
+			want := map[bool]string{false: "strict", true: "offline"}[newer]
+			if got := b.stored("p1").EgressPolicy; got == nil || got.Mode != want {
+				t.Errorf("%s, newer %v: %+v, want %s", path, newer, got, want)
+			}
+		}
+	}
+}

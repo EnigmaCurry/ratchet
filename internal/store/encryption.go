@@ -137,7 +137,7 @@ func (s *SQLiteStore) migrateEnvConfigs(ctx context.Context, podID string, dek [
 		if err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE pods SET env_json = ? WHERE id = ?`, sealed, podID); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE pods SET env_json = ? WHERE id = ? AND env_json = ?`, sealed, podID, raw); err != nil {
 			return err
 		}
 	}

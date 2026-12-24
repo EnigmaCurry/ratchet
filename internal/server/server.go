@@ -1258,6 +1258,12 @@ type podMutationRequest struct {
 	SSHEnabledPtr    *bool              `json:"ssh_enabled,omitempty"`
 	SpeechEnabledPtr *bool              `json:"speech_enabled,omitempty"`
 	ExtraPackagesPtr *[]string          `json:"extra_packages,omitempty"`
+
+	DisplayNamePtr             *string   `json:"display_name"`
+	DisabledSkillsPtr          *[]string `json:"disabled_skills"`
+	PrivilegedPtr              *bool     `json:"privileged"`
+	AllowPrivilegedMessagesPtr *bool     `json:"allow_privileged_messages"`
+	AllowedPrivilegedPodsPtr   *[]string `json:"allowed_privileged_pods"`
 }
 
 func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
@@ -1363,6 +1369,11 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		return
 	}
 	req := body.Pod
+	setIfGiven(&req.DisplayName, body.DisplayNamePtr)
+	setIfGiven(&req.DisabledSkills, body.DisabledSkillsPtr)
+	setIfGiven(&req.Privileged, body.PrivilegedPtr)
+	setIfGiven(&req.AllowPrivilegedMessages, body.AllowPrivilegedMessagesPtr)
+	setIfGiven(&req.AllowedPrivilegedPods, body.AllowedPrivilegedPodsPtr)
 	req.QuotaCPUCap, req.QuotaMemoryCapMB = 0, 0 // the server's to say
 	if req.Privileged && !u.IsAdmin() {
 		writeError(w, http.StatusForbidden, "only admins may create privileged Pods")
@@ -1596,16 +1607,17 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, model.ErrPodSlugFixed)
 		return
 	}
-	// The web's dialog sends both limits with every save. One that is as stored is no change:
-	// it waits for no other request, and if that stores a new one meanwhile, the new one stays.
-	if p := body.CPULimitPtr; p != nil && *p == existing.CPULimit {
-		body.CPULimitPtr = nil
+	change, status, err := s.podChange(u, existing, body)
+	if err != nil {
+		if status == 0 {
+			s.writeStoreError(w, err)
+		} else {
+			writeError(w, status, err.Error())
+		}
+		return
 	}
-	if p := body.MemoryLimitMBPtr; p != nil && *p == existing.MemoryLimitMB {
-		body.MemoryLimitMBPtr = nil
-	}
+	setsLimits := change.CPULimit != nil || change.MemoryLimitMB != nil
 	unlockLimits, unlockPolicy := func() {}, func() {}
-	setsLimits := body.CPULimitPtr != nil || body.MemoryLimitMBPtr != nil
 	if setsLimits {
 		unlockLimits = s.lockPodLimits(existing.ID)
 		defer unlockLimits()
@@ -1622,130 +1634,27 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req := body.Pod
-	req.KeepLimits = !setsLimits // others can be stored since this request read them
-	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
-		writeError(w, http.StatusForbidden, "only admins may enable privileged Pods")
-		return
-	}
-	if body.CPULimitPtr != nil {
-		req.CPULimit = *body.CPULimitPtr
-	} else {
-		req.CPULimit = existing.CPULimit
-	}
-	if body.MemoryLimitMBPtr != nil {
-		req.MemoryLimitMB = *body.MemoryLimitMBPtr
-	} else {
-		req.MemoryLimitMB = existing.MemoryLimitMB
-	}
-	if body.SSHEnabledPtr != nil {
-		req.SSHEnabled = *body.SSHEnabledPtr
-	} else {
-		req.SSHEnabled = existing.SSHEnabled
-	}
-	if body.SpeechEnabledPtr != nil {
-		req.SpeechEnabled = *body.SpeechEnabledPtr
-	} else {
-		req.SpeechEnabled = existing.SpeechEnabled
-	}
-	if body.ExtraPackagesPtr != nil {
-		if s.isPodLocked(existing) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
-		cleanPkgs, err := model.ValidateAptPackages(*body.ExtraPackagesPtr)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		req.ExtraPackages = cleanPkgs
-	} else {
-		req.ExtraPackages = existing.ExtraPackages
-	}
-	egressPolicyProvided := body.EgressPolicy != nil
-	if egressPolicyProvided {
-		if s.isPodLocked(existing) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
-		cleanPol, err := model.NormalizeAndValidateEgressPolicy(body.EgressPolicy)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		req.EgressPolicy = &cleanPol
-	} else {
-		req.EgressPolicy = existing.EgressPolicy
-	}
-	if body.BashApprovalPolicy != nil {
-		if s.isPodLocked(existing) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
-		cleanPol, err := model.NormalizeAndValidateBashApprovalPolicy(body.BashApprovalPolicy)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		req.BashApprovalPolicy = &cleanPol
-	} else {
-		req.BashApprovalPolicy, req.BashApprovalPolicyUnread = nil, true // keep what is stored
-	}
-	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	req.ID, req.Slug = existing.ID, existing.Slug
-	if strings.TrimSpace(req.DisplayName) == "" {
-		req.DisplayName = req.Slug
-	}
-	img, setBy, status, msg := s.resolveSandboxImageRequest(u, body.Pod.SandboxImage, existing.SandboxImage, existing.SandboxImageSetBy)
-	if status != 0 {
-		writeError(w, status, msg)
-		return
-	}
-	req.SandboxImage, req.SandboxImageSetBy = img, setBy
-	if req.IdleReapSeconds <= 0 {
-		req.IdleReapSeconds = existing.IdleReapSeconds
-	}
-	req.Encrypted = existing.Encrypted
-	req.EncryptedDEK = existing.EncryptedDEK
-	if existing.Encrypted {
-		if req.AutoLockSeconds <= 0 {
-			req.AutoLockSeconds = existing.AutoLockSeconds
-			if req.AutoLockSeconds <= 0 {
-				req.AutoLockSeconds = model.DefaultAutoLockSeconds
+	policy := existing.BashApprovalPolicy
+	setIfGiven(&policy, change.BashApprovalPolicy)
+
+	var before model.Pod // as it was when this was saved
+	save := func(ctx context.Context) (updated model.Pod, err error) {
+		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
+			if body.namesSealed() && s.isPodLocked(cur) {
+				return model.PodChange{}, model.ErrPodLocked
 			}
-		} else if req.AutoLockSeconds < 60 {
-			req.AutoLockSeconds = 60
-		}
-	} else {
-		req.AutoLockSeconds = 0
+			return change, nil
+		})
+		return updated, err
 	}
-	req.CreatedBy = existing.CreatedBy
-	req.CreatedAt = existing.CreatedAt
-
-	if body.EnvPtr != nil {
-		if s.isPodLocked(existing) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
-		if err := model.ValidatePodEnv(*body.EnvPtr); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		req.Env = *body.EnvPtr
-	} else {
-		req.Env = existing.Env
-	}
-
-	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
 	limitsFailed := false // at the engine, not in the store
-	newLimits := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB)
+	next := existing
+	setIfGiven(&next.CPULimit, change.CPULimit)
+	setIfGiven(&next.MemoryLimitMB, change.MemoryLimitMB)
+	newLimits := s.deps.Sandbox != nil && (next.CPULimit != existing.CPULimit || next.MemoryLimitMB != existing.MemoryLimitMB)
 	if newLimits {
 		// Those of a running Pod must fit into its owner's quota, or nothing is saved.
-		store, next := save, existing
-		next.CPULimit, next.MemoryLimitMB = req.CPULimit, req.MemoryLimitMB
+		store := save
 		save = func(ctx context.Context) (model.Pod, error) {
 			var notStored error
 			pod, err := s.deps.Sandbox.ChangePodLimits(ctx, next, func(ctx context.Context) (pod model.Pod, err error) {
@@ -1759,7 +1668,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	var updated model.Pod
 	if body.BashApprovalPolicy != nil {
-		updated, err = s.changePodPolicyLocked(r.Context(), req.ID, req.BashApprovalPolicy, save)
+		updated, err = s.changePodPolicyLocked(r.Context(), existing.ID, policy, save)
 	} else {
 		updated, err = save(r.Context())
 	}
@@ -1792,8 +1701,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.Locked = s.isPodLocked(updated)
 	s.decoratePodSandboxImage(&updated)
-	s.applyPodSandboxImageChange(r.Context(), existing, updated)
-	if updated.SpeechEnabled != existing.SpeechEnabled {
+	s.applyPodSandboxImageChange(r.Context(), before, updated)
+	if updated.SpeechEnabled != before.SpeechEnabled {
 		pod := updated // which is completed for the answer below
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1814,15 +1723,17 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		if updated.Locked {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
-		} else if egressPolicyProvided {
+		} else if body.EgressPolicy != nil {
 			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
-				s.restorePodEgressPolicy(r.Context(), existing.ID, existing.EgressPolicy)
+				if change.EgressPolicy != nil {
+					s.restorePodEgressPolicy(r.Context(), existing.ID, *change.EgressPolicy, before.EgressPolicy)
+				}
 				writeError(w, conflictStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
 		}
 	}
-	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Encrypted != existing.Encrypted) {
+	if s.deps.Matrix != nil && updated.DisplayName != before.DisplayName {
 		s.deps.Matrix.Kick()
 	}
 	vm := s.podVMStatus(r.Context(), updated)

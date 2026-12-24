@@ -145,7 +145,7 @@ func TestPodExtraPackagesMigrationAndPersistence(t *testing.T) {
 		t.Fatal("expected CreatePod to reject invalid ExtraPackages")
 	}
 
-	// 4. UpdatePodExtraPackages updates ONLY extra_packages without touching env_json
+	// 4. EditPod updates ONLY extra_packages without touching env_json
 	//    (even on an encrypted Pod whose DEK is currently locked/absent!).
 	const fakeSealedEnv = "enc:v1:preserved-ciphertext-payload"
 	if _, err := st.db.ExecContext(ctx,
@@ -155,9 +155,11 @@ func TestPodExtraPackagesMigrationAndPersistence(t *testing.T) {
 	); err != nil {
 		t.Fatalf("seed encrypted pod: %v", err)
 	}
-	updEnc, err := st.UpdatePodExtraPackages(ctx, "enc-pod-1", []string{"ripgrep", "jq"})
+	_, updEnc, err := st.EditPod(ctx, "enc-pod-1", func(model.Pod) (model.PodChange, error) {
+		return model.PodChange{ExtraPackages: &[]string{"ripgrep", "jq"}}, nil
+	})
 	if err != nil {
-		t.Fatalf("UpdatePodExtraPackages on locked encrypted pod: %v", err)
+		t.Fatalf("EditPod on locked encrypted pod: %v", err)
 	}
 	if !reflect.DeepEqual(updEnc.ExtraPackages, []string{"ripgrep", "jq"}) {
 		t.Fatalf("updEnc.ExtraPackages = %#v", updEnc.ExtraPackages)
@@ -167,7 +169,7 @@ func TestPodExtraPackagesMigrationAndPersistence(t *testing.T) {
 		t.Fatalf("query encrypted env_json: %v", err)
 	}
 	if preservedEnv != fakeSealedEnv {
-		t.Fatalf("UpdatePodExtraPackages modified pods.env_json: got %q, want %q", preservedEnv, fakeSealedEnv)
+		t.Fatalf("EditPod modified pods.env_json: got %q, want %q", preservedEnv, fakeSealedEnv)
 	}
 }
 

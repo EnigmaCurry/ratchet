@@ -248,8 +248,9 @@ func (s *SQLiteStore) ListPods(ctx context.Context) ([]model.Pod, error) {
 	return pods, rows.Err()
 }
 
-// UpdatePod persists every mutable pod field (identified by ID), less those that
-// pod.BashApprovalPolicyUnread and pod.KeepLimits name.
+// UpdatePod persists every mutable pod field (identified by ID), less the policy if
+// pod.BashApprovalPolicyUnread is set. It is not in model.Store, and for tests only: with a
+// Pod that was read before it undoes what was stored since. Use EditPod.
 //
 // sandbox_image_set_by is kept while sandbox_image is unchanged (so re-saving
 // a fetched row never drops an admin's approval) and is replaced by
@@ -303,13 +304,13 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=CASE WHEN ? THEN cpu_limit ELSE ? END, memory_limit_mb=CASE WHEN ? THEN memory_limit_mb ELSE ? END, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
+		`UPDATE pods SET display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
 		pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, boolInt(pod.BashApprovalPolicyUnread), bashApprovalPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
-		boolInt(pod.KeepLimits), pod.CPULimit, boolInt(pod.KeepLimits), pod.MemoryLimitMB,
+		pod.CPULimit, pod.MemoryLimitMB,
 		boolInt(pod.SSHEnabled), boolInt(pod.SpeechEnabled), pod.AutoLockSeconds, pod.SortOrder,
 		pod.SandboxImage, strings.TrimSpace(pod.SandboxImageSetBy), pod.ID,
 	)
@@ -324,53 +325,146 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	return s.GetPod(ctx, pod.ID)
 }
 
-// UpdatePodExtraPackages updates ONLY the extra_packages column on an existing
-// Pod (validating pkgs via model.ValidateAptPackages) without touching env_json
-// or any other Pod column, avoiding any encrypted-Pod env_json TOCTOU race.
-func (s *SQLiteStore) UpdatePodExtraPackages(ctx context.Context, podID string, pkgs []string) (model.Pod, error) {
+// EditPod implements model.Store.
+func (s *SQLiteStore) EditPod(ctx context.Context, podID string, edit func(current model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
 	if strings.TrimSpace(podID) == "" {
-		return model.Pod{}, fmt.Errorf("store: pod id must not be empty")
+		return before, after, fmt.Errorf("store: pod id must not be empty")
 	}
-	cleanPkgs, err := model.ValidateAptPackages(pkgs)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return model.Pod{}, fmt.Errorf("store: %w", err)
+		return before, after, err
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET extra_packages = ? WHERE id = ?`,
-		marshalStringSlice(cleanPkgs), podID,
-	)
+	defer tx.Rollback()
+	// A write first: it locks out other processes, so that the row stays as it is read.
+	res, err := tx.ExecContext(ctx, `UPDATE pods SET id = id WHERE id = ?`, podID)
 	if err != nil {
-		return model.Pod{}, err
+		return before, after, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return model.Pod{}, ErrNotFound
+		return before, after, ErrNotFound
 	}
-	return s.GetPod(ctx, podID)
+	read := func(pod *model.Pod) error {
+		if err := s.scanPod(tx.QueryRowContext(ctx, `SELECT `+podColumns+` FROM pods WHERE id = ?`, podID), pod); err != nil {
+			return err
+		}
+		s.applyPrivileged(pod)
+		return nil
+	}
+	var current model.Pod
+	if err := read(&current); err != nil {
+		return before, after, err
+	}
+	change, err := edit(current)
+	if err != nil {
+		return before, after, err
+	}
+	columns, args, err := s.podChangeColumns(ctx, tx, current, change)
+	if err != nil {
+		return before, after, err
+	}
+	changed := current
+	if len(columns) > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE pods SET `+strings.Join(columns, " = ?, ")+` = ? WHERE id = ?`, append(args, podID)...); err != nil {
+			return before, after, err
+		}
+		changed = model.Pod{}
+		if err := read(&changed); err != nil {
+			return before, after, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return before, after, err
+	}
+	return current, changed, nil
 }
 
-// UpdatePodEgressPolicy updates ONLY the egress_policy column on an existing
-// Pod (validating and canonicalizing policy via
-// model.NormalizeAndValidateEgressPolicy) without touching env_json or any
-// other Pod column, avoiding any encrypted-Pod env_json TOCTOU race.
-func (s *SQLiteStore) UpdatePodEgressPolicy(ctx context.Context, podID string, policy *model.PodEgressPolicy) (model.Pod, error) {
-	if strings.TrimSpace(podID) == "" {
-		return model.Pod{}, fmt.Errorf("store: pod id must not be empty")
+// podChangeColumns returns the columns that c changes of the Pod current, and their values.
+func (s *SQLiteStore) podChangeColumns(ctx context.Context, tx *sql.Tx, current model.Pod, c model.PodChange) (columns []string, args []any, err error) {
+	set := func(column string, value any) {
+		columns, args = append(columns, column), append(args, value)
 	}
-	egressPolicyJSON, _, err := marshalEgressPolicy(policy)
-	if err != nil {
-		return model.Pod{}, fmt.Errorf("store: %w", err)
+	if c.DisplayName != nil {
+		set("display_name", *c.DisplayName)
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET egress_policy = ? WHERE id = ?`,
-		egressPolicyJSON, podID,
-	)
-	if err != nil {
-		return model.Pod{}, err
+	if c.SandboxImage != nil && *c.SandboxImage != current.SandboxImage {
+		set("sandbox_image", *c.SandboxImage)
+		by := ""
+		if c.SandboxImageSetBy != nil {
+			by = strings.TrimSpace(*c.SandboxImageSetBy)
+		}
+		set("sandbox_image_set_by", by)
+	} else if c.SandboxImage == nil && c.SandboxImageSetBy != nil {
+		set("sandbox_image_set_by", strings.TrimSpace(*c.SandboxImageSetBy))
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.Pod{}, ErrNotFound
+	if c.ExtraPackages != nil {
+		clean, err := model.ValidateAptPackages(*c.ExtraPackages)
+		if err != nil {
+			return nil, nil, fmt.Errorf("store: %w", err)
+		}
+		set("extra_packages", marshalStringSlice(clean))
 	}
-	return s.GetPod(ctx, podID)
+	if c.EgressPolicy != nil {
+		raw, _, err := marshalEgressPolicy(*c.EgressPolicy)
+		if err != nil {
+			return nil, nil, fmt.Errorf("store: %w", err)
+		}
+		set("egress_policy", raw)
+	}
+	if c.Env != nil || c.BashApprovalPolicy != nil {
+		// Sealed, they stay as they are when a locked Pod's are to be emptied.
+		var envRaw, policyRaw string
+		if err := tx.QueryRowContext(ctx, `SELECT env_json, COALESCE(bash_approval_policy, '') FROM pods WHERE id = ?`, current.ID).Scan(&envRaw, &policyRaw); err != nil {
+			return nil, nil, err
+		}
+		if c.Env != nil {
+			raw, err := s.encodeEnvForUpdate(current.ID, current.Encrypted, "pods.env", *c.Env, envRaw)
+			if err != nil {
+				return nil, nil, err
+			}
+			set("env_json", raw)
+		}
+		if c.BashApprovalPolicy != nil {
+			raw, _, err := s.encodeBashApprovalPolicyForUpdate(current.ID, current.Encrypted, *c.BashApprovalPolicy, policyRaw)
+			if err != nil {
+				return nil, nil, err
+			}
+			set("bash_approval_policy", raw)
+		}
+	}
+	if c.DisabledSkills != nil {
+		set("disabled_skills_json", marshalStringSlice(*c.DisabledSkills))
+	}
+	if c.Privileged != nil {
+		set("privileged", boolInt(*c.Privileged))
+	}
+	if c.AllowPrivilegedMessages != nil {
+		set("allow_privileged_messages", boolInt(*c.AllowPrivilegedMessages))
+	}
+	if c.AllowedPrivilegedPods != nil {
+		set("allowed_privileged_pods_json", marshalStringSlice(*c.AllowedPrivilegedPods))
+	}
+	if c.IdleReapSeconds != nil {
+		set("idle_reap_seconds", *c.IdleReapSeconds)
+	}
+	if c.CPULimit != nil {
+		set("cpu_limit", *c.CPULimit)
+	}
+	if c.MemoryLimitMB != nil {
+		set("memory_limit_mb", *c.MemoryLimitMB)
+	}
+	if c.SSHEnabled != nil {
+		set("ssh_enabled", boolInt(*c.SSHEnabled))
+	}
+	if c.SpeechEnabled != nil {
+		set("speech_enabled", boolInt(*c.SpeechEnabled))
+	}
+	if c.AutoLockSeconds != nil {
+		set("auto_lock_seconds", *c.AutoLockSeconds)
+	}
+	if c.SortOrder != nil {
+		set("sort_order", *c.SortOrder)
+	}
+	return columns, args, nil
 }
 
 // DeletePod removes a pod (bots, messages, mailbox, checkpoints cascade).

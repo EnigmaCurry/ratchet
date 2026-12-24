@@ -420,9 +420,6 @@ type Pod struct {
 	ExtraPackages      []string               `json:"extra_packages,omitempty"`
 	EgressPolicy       *PodEgressPolicy       `json:"egress_policy,omitempty"`
 	BashApprovalPolicy *PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
-	// KeepLimits means that UpdatePod leaves the stored CPULimit and MemoryLimitMB as they
-	// are: these here were only read, and can be older.
-	KeepLimits bool `json:"-"`
 	// BashApprovalPolicyUnread means that BashApprovalPolicy says nothing about
 	// the stored policy: a locked encrypted Pod hides it. UpdatePod then leaves
 	// the stored policy as it is.
@@ -1600,7 +1597,11 @@ type Store interface {
 	ListPods(ctx context.Context) ([]Pod, error)
 	ListPodsForUser(ctx context.Context, userID string) ([]Pod, error)
 	CountPodsByOwner(ctx context.Context, ownerUserID string) (int, error)
-	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
+	// EditPod writes the settings that edit names, and no others. edit gets the Pod as it
+	// is stored at that moment, and nothing changes it before the write; edit must not call
+	// the store. An error of edit is returned, and nothing is written. before is the Pod
+	// that edit got, after what is stored then.
+	EditPod(ctx context.Context, podID string, edit func(current Pod) (PodChange, error)) (before, after Pod, err error)
 	SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (Pod, error)
 	DeletePod(ctx context.Context, id string) error
 	IsPodPrivilegedActive(podID string) bool

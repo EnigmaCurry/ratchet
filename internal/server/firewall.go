@@ -7,16 +7,7 @@ import (
 	"net/http"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
-	"github.com/EnigmaCurry/ratchet/internal/store"
 )
-
-// podEgressPolicyStore is the narrow store capability that updates ONLY
-// pods.egress_policy in place without re-encoding pods.env_json.
-type podEgressPolicyStore interface {
-	UpdatePodEgressPolicy(ctx context.Context, podID string, policy *model.PodEgressPolicy) (model.Pod, error)
-}
-
-var _ podEgressPolicyStore = (*store.SQLiteStore)(nil)
 
 // applyPodFirewallAfterPersist applies a newly persisted Pod egress policy to
 // the sandbox runtime: live-reloading nftables rules in place when possible,
@@ -50,29 +41,18 @@ func (s *Server) applyPodFirewallAfterPersist(ctx context.Context, pod model.Pod
 	return "on_next_boot", nil
 }
 
-// restorePodEgressPolicy rolls back pods.egress_policy in SQLite to prev when
-// live runtime enforcement (applyPodFirewallAfterPersist) fails, keeping stored
-// policy aligned with active container enforcement without touching env_json.
-func (s *Server) restorePodEgressPolicy(ctx context.Context, podID string, prev *model.PodEgressPolicy) {
-	rbCtx := context.WithoutCancel(ctx)
-	if fwStore, ok := s.deps.Store.(podEgressPolicyStore); ok {
-		if _, err := fwStore.UpdatePodEgressPolicy(rbCtx, podID, prev); err != nil {
-			log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", podID, err)
+// restorePodEgressPolicy puts back the policy prev, which the Pod had before set was stored,
+// after set could not be applied to its running container. If another one was stored since,
+// that stays.
+func (s *Server) restorePodEgressPolicy(ctx context.Context, podID string, set, prev *model.PodEgressPolicy) {
+	_, _, err := s.deps.Store.EditPod(context.WithoutCancel(ctx), podID, func(pod model.Pod) (c model.PodChange, _ error) {
+		if sameJSON(pod.EgressPolicy, set) {
+			c.EgressPolicy = &prev
 		}
-		return
-	}
-	fresh, err := s.deps.Store.GetPod(rbCtx, podID)
+		return c, nil
+	})
 	if err != nil {
-		log.Printf("ratchet [ERROR] firewall rollback get pod %s: %v", podID, err)
-		return
-	}
-	if s.isPodLocked(fresh) {
-		log.Printf("ratchet [WARN] firewall rollback skipped for locked pod %s", podID)
-		return
-	}
-	fresh.EgressPolicy = prev
-	if _, err := s.deps.Store.UpdatePod(rbCtx, fresh); err != nil {
-		log.Printf("ratchet [ERROR] firewall rollback update pod %s: %v", podID, err)
+		log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", podID, err)
 	}
 }
 
@@ -102,31 +82,16 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	prevPolicy := pod.EgressPolicy
-	var updated model.Pod
-	if fwStore, ok := s.deps.Store.(podEgressPolicyStore); ok {
-		updated, err = fwStore.UpdatePodEgressPolicy(r.Context(), pod.ID, &cleanPolicy)
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
+	set := &cleanPolicy
+	before, updated, err := s.deps.Store.EditPod(r.Context(), pod.ID, func(cur model.Pod) (model.PodChange, error) {
+		if s.isPodLocked(cur) {
+			return model.PodChange{}, model.ErrPodLocked
 		}
-	} else {
-		freshPod, ferr := s.deps.Store.GetPod(r.Context(), pod.ID)
-		if ferr != nil {
-			s.writeStoreError(w, ferr)
-			return
-		}
-		if s.isPodLocked(freshPod) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
-		prevPolicy = freshPod.EgressPolicy
-		freshPod.EgressPolicy = &cleanPolicy
-		updated, err = s.deps.Store.UpdatePod(r.Context(), freshPod)
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
+		return model.PodChange{EgressPolicy: &set}, nil
+	})
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
 	}
 
 	if updated.Encrypted && s.deps.Vault != nil {
@@ -135,7 +100,7 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 
 	applied, err := s.applyPodFirewallAfterPersist(r.Context(), updated)
 	if err != nil {
-		s.restorePodEgressPolicy(r.Context(), pod.ID, prevPolicy)
+		s.restorePodEgressPolicy(r.Context(), pod.ID, set, before.EgressPolicy)
 		writeError(w, conflictStatus(err, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", err))
 		return
 	}
