@@ -152,6 +152,41 @@ func variablesInWord(w string) (names []string) {
 	}
 }
 
+// commitMessage is an option of git commit whose value is the next word, also behind -a
+// and -q in one word.
+var commitMessage = regexp.MustCompile(`^(?:-[aq]*m|--message)$`)
+
+// onlyMentions finds the words of a git command that are searched for or are a message, so
+// that a NAME= in them sets nothing: git grep, the value of -S and -G of git log, and the
+// one of -m of git commit. Every other word on the line counts.
+func onlyMentions(prog string, words []parsedWord) map[int]bool {
+	only := map[int]bool{}
+	at := findCLISubcommandIndex(prog, words)
+	if prog != "git" || at < 0 || at >= len(words) || !isFixedWord(words[at]) {
+		return only
+	}
+	for i := at + 1; i < len(words); i++ {
+		w := words[i].text
+		value := false // the next word is one
+		switch words[at].text {
+		case "grep":
+			only[i] = true
+		case "log":
+			only[i] = strings.HasPrefix(w, "-S") || strings.HasPrefix(w, "-G")
+			value = w == "-S" || w == "-G"
+		case "commit":
+			flags, _, message := strings.Cut(w, "m")
+			only[i] = strings.HasPrefix(w, "--message=") || message && strings.HasPrefix(flags, "-") && strings.Trim(flags[1:], "aq") == ""
+			value = commitMessage.MatchString(w)
+		}
+		if value && i+1 < len(words) {
+			i++
+			only[i] = true
+		}
+	}
+	return only
+}
+
 // checkVariablesInWords: make, just, systemd-run -E and others hand NAME=VALUE among their
 // words on to what they run. What only prints or finds its words does not. A name that the
 // value has counts for every program. While any variable counts, the others do only for
@@ -159,11 +194,15 @@ func variablesInWord(w string) (names []string) {
 func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 	prog := programName(words)
 	g := p.paths()
-	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) {
+	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep rg", prog) {
 		return
 	}
+	mentions := onlyMentions(prog, words)
 	makes := hasField("make gmake just", prog)
 	for i, w := range words[1:] {
+		if mentions[i+1] {
+			continue
+		}
 		for _, name := range variablesInWord(w.text) {
 			if makes || slices.Contains(g.sshReads, name) {
 				p.checkSteersSSH(name)

@@ -296,6 +296,19 @@ func TestSSHVariables(t *testing.T) {
 	}
 	// Others are not touched.
 	env := map[string]string{sshVariable: `ssh -p "$PORT" -i ~/k`}
+	// What only mentions a name, and nothing else on the same line.
+	for _, cmd := range []string{"rg PORT=", "rg -n 'PORT=[0-9]' src", "git grep PORT=", "git grep -n -e PORT= -- a", "git log -S PORT=", "git log -SPORT=", "git log --oneline -S 'PORT=1' -- a", "git log -G PORT=", "git commit -m 'PORT=8080 by default'", "git commit -m 'fix: a,PORT=1'",
+		"git commit -am PORT=1", "git commit -mPORT=1", "git commit --message PORT=1", "git commit --message=PORT=1", "git commit -q -m a -m PORT=1", "git add a && git commit -m PORT=1", "git --no-pager log -S PORT="} {
+		if with, without := judge(cmd, env, nil), judge(cmd, nil, nil); with.Action != without.Action || with.Reason != without.Reason {
+			t.Errorf("%q asks: %s", cmd, with.Reason)
+		}
+	}
+	for _, cmd := range []string{"git commit -m a PORT=1", "git commit -m PORT=1 PORT=1", "git commit PORT=1 -m a", "git commit -F PORT=1", "git commit -am a -- PORT=1", "git log PORT=1", "git log -S a PORT=1", "git log --grep=PORT=1", "git status PORT=1", "gcc -DPORT=8080 a.c", "curl 'https://h/?a=1,PORT=2'", `go build -ldflags "-X main.PORT=1" .`, "go build -ldflags=-X=PORT=1 .",
+		"PORT=1 git commit -m PORT=1", "PORT=1 rg a", "git commit -m \"$(PORT=1 git fetch)\"", "rg PORT= && make PORT=1", "xgit commit -m PORT=1", "git -c a.b=PORT=1 grep a"} {
+		if d := judge(cmd, env, nil); d.Action != ActionAsk {
+			t.Errorf("%q runs", cmd)
+		}
+	}
 	for _, cmd := range []string{"PORTS=1 git fetch", "echo $PORT", "echo PORT=1", "grep PORT= a", "make PORTS=1", "make A=\"$X\"", "for x in 1 2; do git fetch; done", "A=1 make B=2", "make a", "cd sub && git fetch", "git config --get PORT"} {
 		if d := judge(cmd, env, nil); d.Action != judge(cmd, nil, nil).Action {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
