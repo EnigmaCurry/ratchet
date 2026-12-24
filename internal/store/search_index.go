@@ -38,34 +38,20 @@ func (s *SQLiteStore) syncSearchTriggers(ctx context.Context) error {
 	if ok, err := searchTriggersInSync(ctx, s.db); ok || err != nil {
 		return err
 	}
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	// IMMEDIATE: a transaction that begins by reading is refused at its first write
-	// if someone else has written meanwhile.
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return err
-	}
-	err = func() error {
-		if ok, err := searchTriggersInSync(ctx, conn); ok || err != nil {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if ok, err := searchTriggersInSync(ctx, tx); ok || err != nil {
 			return err // another process was faster
 		}
 		for _, t := range searchTriggers {
-			if _, err := conn.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+t.name); err != nil {
+			if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+t.name); err != nil {
 				return err
 			}
-			if _, err := conn.ExecContext(ctx, t.sql); err != nil {
+			if _, err := tx.ExecContext(ctx, t.sql); err != nil {
 				return err
 			}
 		}
-		_, err := conn.ExecContext(ctx, `COMMIT`)
-		return err
-	}()
-	// After a COMMIT there is nothing to roll back, and this only says so.
-	_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
-	return err
+		return nil
+	})
 }
 
 func searchTriggersInSync(ctx context.Context, db interface {

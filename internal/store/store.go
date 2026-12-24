@@ -54,7 +54,16 @@ func Open(dbPath string) (*SQLiteStore, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	// Every transaction takes the write lock when it begins, and so waits for its turn.
+	// By default SQLite takes it at the first write, and if the transaction has read
+	// before and another process has written since, that write fails at once
+	// (SQLITE_BUSY_SNAPSHOT), whatever the busy_timeout. Those begun with
+	// sql.TxOptions.ReadOnly take no lock.
+	params := "?_txlock=immediate"
+	if strings.Contains(dbPath, "?") {
+		params = "&_txlock=immediate"
+	}
+	db, err := sql.Open("sqlite", dbPath+params)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
