@@ -121,31 +121,7 @@ func main() {
 		log.Fatalf("ratchet: init sandbox manager (%s): %v", cfg.DockerHost, err)
 	}
 	sb.SetKeyring(vt)
-	sb.SetUserQuotaLookup(func(ctx context.Context, userID string) (sandbox.UserQuota, error) {
-		u, uerr := st.GetUser(ctx, userID)
-		if uerr != nil {
-			return sandbox.UserQuota{
-				MaxRunningPods:   cfg.DefaultUserMaxRunningPods,
-				MaxTotalCPUs:     cfg.DefaultUserMaxCPUs,
-				MaxTotalMemoryMB: cfg.DefaultUserMaxMemoryMB,
-			}, nil
-		}
-		q := sandbox.UserQuota{
-			MaxRunningPods:   u.MaxRunningPods,
-			MaxTotalCPUs:     u.MaxTotalCPUs,
-			MaxTotalMemoryMB: u.MaxTotalMemoryMB,
-		}
-		if q.MaxRunningPods <= 0 {
-			q.MaxRunningPods = cfg.DefaultUserMaxRunningPods
-		}
-		if q.MaxTotalCPUs <= 0 {
-			q.MaxTotalCPUs = cfg.DefaultUserMaxCPUs
-		}
-		if q.MaxTotalMemoryMB <= 0 {
-			q.MaxTotalMemoryMB = cfg.DefaultUserMaxMemoryMB
-		}
-		return q, nil
-	})
+	sb.SetUserQuotaLookup(userQuotaLookup(st.GetUser))
 	sb.SetPodLister(st.ListPods)
 	st.SetKeyring(vt)
 	go func() {
@@ -730,4 +706,21 @@ func formatAuthTokenURL(cfg config.Config, fragmentKey, rawToken string) string 
 		return "https://" + host + suffix
 	}
 	return "https://" + net.JoinHostPort(host, port) + suffix
+}
+
+// userQuotaLookup reads a user's quota, for sandbox.SetUserQuotaLookup, which fills in the
+// operator's defaults. Only a user that does not exist has none of their own: one that
+// cannot be read can have less than the defaults.
+func userQuotaLookup(getUser func(ctx context.Context, id string) (model.User, error)) func(context.Context, string) (sandbox.UserQuota, error) {
+	return func(ctx context.Context, userID string) (sandbox.UserQuota, error) {
+		u, err := getUser(ctx, userID)
+		if errors.Is(err, model.ErrNotFound) {
+			return sandbox.UserQuota{}, nil
+		}
+		return sandbox.UserQuota{
+			MaxRunningPods:   u.MaxRunningPods,
+			MaxTotalCPUs:     u.MaxTotalCPUs,
+			MaxTotalMemoryMB: u.MaxTotalMemoryMB,
+		}, err
+	}
 }

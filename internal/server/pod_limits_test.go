@@ -97,3 +97,31 @@ func TestLimitsOutOfRangeAreNotStored(t *testing.T) {
 		}
 	}
 }
+
+// TestPodCarriesTheCapsOfItsQuota: next to its limits, which stay 0.
+func TestPodCarriesTheCapsOfItsQuota(t *testing.T) {
+	b := newBootAPI(t)
+	caps := func(what string, raw []byte, cpus, memMB any) {
+		t.Helper()
+		var pod map[string]any
+		if err := json.Unmarshal(raw, &pod); err != nil {
+			t.Fatal(err)
+		}
+		if pod["cpu_limit"] != 0.0 || pod["memory_limit_mb"] != 0.0 || pod["quota_cpu_cap"] != cpus || pod["quota_memory_cap_mb"] != memMB {
+			t.Errorf("%s: limits %v, %v; caps %v, %v; want caps %v, %v", what, pod["cpu_limit"], pod["memory_limit_mb"], pod["quota_cpu_cap"], pod["quota_memory_cap_mb"], cpus, memMB)
+		}
+	}
+	all := func(cpus, memMB any) {
+		t.Helper()
+		var list []json.RawMessage
+		if err := json.Unmarshal(b.do("owner", http.MethodGet, "/api/pods", "", http.StatusOK), &list); err != nil || len(list) == 0 {
+			t.Fatalf("%v, %d Pods", err, len(list))
+		}
+		caps("list", list[0], cpus, memMB)
+		caps("get", b.do("owner", http.MethodGet, "/api/pods/p1", "", http.StatusOK), cpus, memMB)
+		caps("put", b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":0,"memory_limit_mb":0}`, http.StatusOK), cpus, memMB)
+	}
+	all(nil, nil)
+	b.sb.quotaCPUs, b.sb.quotaMemMB = 1.5, 768
+	all(1.5, 768.0)
+}

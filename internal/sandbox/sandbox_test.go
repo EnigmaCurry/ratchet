@@ -261,6 +261,8 @@ type fakeDocker struct {
 	// "podman-stripped" as Podman's real body (no marker of its own) with
 	// its headers stripped by a proxy.
 	infoKind string
+	// cpus is the NCPU that GET /info answers, if not 0.
+	cpus int
 	// selinux makes GET /info list "name=selinux" and GET /libpod/info
 	// say selinuxEnabled. libpodInfo: "always" (the default) answers it
 	// whatever infoKind says, "" only when infoKind or versionKind is a
@@ -367,7 +369,7 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeDocker) handleInfo(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	kind, selinux := f.infoKind, f.selinux
+	kind, selinux, cpus := f.infoKind, f.selinux, f.cpus
 	f.selinuxProbes++
 	f.mu.Unlock()
 	sel := ""
@@ -377,7 +379,7 @@ func (f *fakeDocker) handleInfo(w http.ResponseWriter, r *http.Request) {
 	switch kind {
 	case "docker":
 		w.Header().Set("Server", "Docker/28.1.1 (linux)")
-		_, _ = io.WriteString(w, `{"ServerVersion":"28.1.1","CgroupVersion":"2","SwapLimit":true,"SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"`+sel+`]}`)
+		_, _ = io.WriteString(w, `{"ServerVersion":"28.1.1","CgroupVersion":"2","SwapLimit":true,"NCPU":`+strconv.Itoa(cpus)+`,"SecurityOptions":["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"`+sel+`]}`)
 	case "podman", "podman-stripped":
 		if kind == "podman" {
 			w.Header().Set("Libpod-API-Version", "6.2.1")

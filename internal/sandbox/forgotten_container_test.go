@@ -89,6 +89,7 @@ func TestRemovalOutlivesTheClient(t *testing.T) {
 	for name, call := range map[string]func(context.Context, *limitsBench) error{
 		"reset": func(ctx context.Context, b *limitsBench) error { return b.m.ResetPodVM(ctx, b.a) },
 		"cap cleared": func(ctx context.Context, b *limitsBench) error {
+			b.quota.MaxTotalCPUs = 0 // else the container goes on, with another cap
 			return b.m.ApplyPodLimits(ctx, withLimits(b.a, 0, 512))
 		},
 		"new workspace": func(ctx context.Context, b *limitsBench) error {
@@ -147,6 +148,7 @@ func TestHungRemovalLetsTheClientGo(t *testing.T) {
 	defer func(d time.Duration) { createGrace = d }(createGrace)
 	createGrace = 20 * time.Millisecond
 	b := newLimitsBench(t)
+	b.quota.MaxTotalCPUs = 0 // or a cleared cap is no reason to remove the container
 	b.start(b.a)
 	cid := containerOf(b.m, b.a)
 	ctx, gone := context.WithCancel(context.Background())

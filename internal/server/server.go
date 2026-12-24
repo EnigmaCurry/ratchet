@@ -1124,6 +1124,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		vm := s.podVMStatus(r.Context(), p)
 		locked := s.isPodLocked(p)
 		p.Locked = vm.Locked
+		p.QuotaCPUCap, p.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 		s.decoratePodSandboxImage(&p)
 		bots := []model.Bot{}
 		if !locked {
@@ -1562,6 +1563,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
+	pod.QuotaCPUCap, pod.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	s.decoratePodSandboxImage(&pod)
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
 		Pod:                  pod,
@@ -1779,13 +1781,15 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Encrypted != existing.Encrypted) {
 		s.deps.Matrix.Kick()
 	}
+	vm := s.podVMStatus(r.Context(), updated)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{
 			Type:    "pod_vm_status",
 			PodID:   updated.ID,
-			Payload: s.podVMStatus(r.Context(), updated),
+			Payload: vm,
 		})
 	}
+	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	writeJSON(w, http.StatusOK, updated)
 }
 
