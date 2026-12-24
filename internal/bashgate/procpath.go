@@ -89,7 +89,7 @@ func nameLeavesLink(word string) bool {
 
 var knownStart = regexp.MustCompile(`^(?:~|\$(?:HOME|PWD|\{HOME\}|\{PWD\}))/`)
 
-var descriptorFolder = regexp.MustCompile(`^/(?:proc/[^/]+(?:/task/[^/]+)?/fd/[^/]+|dev/(?:fd/[^/]+|stdin|stdout|stderr))/.`)
+var descriptorFolder = regexp.MustCompile(`^/(?:proc/[^/]+(?:/task/[^/]+)?/fd/[0-9]+|dev/(?:fd/[0-9]+|stdin|stdout|stderr))/.`)
 
 // belowDescriptor reports whether a clean path goes on behind an open file, /dev/fd/3/a,
 // which is a folder then: exec 3< /usr/local/bin.

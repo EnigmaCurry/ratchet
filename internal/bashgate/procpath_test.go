@@ -54,7 +54,7 @@ func TestUnknownKernelPaths(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"make > /dev/null 2>&1", "make 2> /dev/null", "make &> /dev/null", "echo x > /dev/stderr", "echo x > /dev/stdout", "echo x > /dev/tty", "echo x > /dev/fd/2", "echo x > /proc/self/fd/2", "echo x > /proc/1/fd/1", "echo x > /dev/shm/a", "echo x > /dev/shm/a/b", "cat /proc/cpuinfo > a", "cat < /proc/self/status", "cat /proc/self/../version", "cat < /dev/fd/../version",
-		"cd /dev/shm && echo x > a", "cd /proc/self/cwd && make > log", "cd a && cd .. && echo x > b", "echo x > ../a", "echo x > a/../b", "echo x > dev/../a", "cd dev && echo x > ../proc/a", "cd web && echo x > ../dev/a.txt", "echo x > ../dev/null", "cd /dev/fd/..; echo x > /workspace/a", "cd /dev/fd/..; make > /dev/null",
+		"cd /dev/shm && echo x > a", "cd /dev/fd && make > log/a.txt", "cd /proc/self/cwd && make > log", "cd a && cd .. && echo x > b", "echo x > ../a", "echo x > a/../b", "echo x > dev/../a", "cd dev && echo x > ../proc/a", "cd web && echo x > ../dev/a.txt", "echo x > ../dev/null", "cd /dev/fd/..; echo x > /workspace/a", "cd /dev/fd/..; make > /dev/null",
 	} {
 		if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAllow {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
