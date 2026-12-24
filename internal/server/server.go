@@ -2140,6 +2140,7 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	if err != nil {
 		return err
 	}
+	s.firewallWrites.forget(pod.ID)
 	if s.deps.Matrix != nil {
 		s.deps.Matrix.OnPodDeleted(pod.ID)
 	}

@@ -108,3 +108,10 @@ func (s *Server) OpenFirewallWrites() (n int) {
 	}
 	return n
 }
+
+// FirewallWritePods is how many Pods something is kept for about their firewall policies.
+func (s *Server) FirewallWritePods() int {
+	s.firewallWrites.mu.Lock()
+	defer s.firewallWrites.mu.Unlock()
+	return len(s.firewallWrites.pods)
+}

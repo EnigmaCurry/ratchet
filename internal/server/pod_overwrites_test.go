@@ -949,6 +949,36 @@ func TestResentFirewallIsOlderThanLaterOnes(t *testing.T) {
 	}
 }
 
+// TestDeletedPodLeavesNoFirewallWrites: nothing is kept about the policies of a deleted Pod,
+// also if one of its requests ends after that.
+func TestDeletedPodLeavesNoFirewallWrites(t *testing.T) {
+	for _, engine := range []error{nil, errors.New("no engine")} {
+		b := newBootAPI(t)
+		sb := &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(b.fst, sb)
+		for _, err := range []error{nil, errors.New("no engine")} {
+			sb.hook = func(context.Context, model.Pod) error { return err }
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, map[bool]int{true: 200, false: 500}[err == nil])
+		}
+		began, answer, done := make(chan bool), make(chan error), make(chan bool)
+		sb.hook = func(context.Context, model.Pod) error { began <- true; return <-answer }
+		go func() {
+			b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"offline"}`))
+			close(done)
+		}()
+		<-began
+		if n := b.srv.FirewallWritePods(); n != 1 {
+			t.Errorf("%d Pods before", n)
+		}
+		b.do("owner", "DELETE", "/api/pods/p1", "", 204)
+		answer <- engine
+		<-done
+		if n := b.srv.FirewallWritePods(); n != 0 {
+			t.Errorf("engine %v: %d Pods after", engine, n)
+		}
+	}
+}
+
 // TestAbortedSaveHoldsNoFirewall: a request that ends in a panic is not waited for.
 func TestAbortedSaveHoldsNoFirewall(t *testing.T) {
 	b := newBootAPI(t)

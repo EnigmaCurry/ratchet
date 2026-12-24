@@ -95,6 +95,13 @@ func (f *firewallWrites) storedFor(podID string) int {
 	return 0
 }
 
+// forget drops what is known of a Pod that is deleted. Requests for it can go on.
+func (f *firewallWrites) forget(podID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.pods, podID)
+}
+
 // resend adds the policy sent, which was the stored one when its request came, with number
 // policies stored by then. It goes before the newer ones, the first of which so goes back to
 // it. If a newer one is applied, w is nil: the policy sent changes nothing then. known is
