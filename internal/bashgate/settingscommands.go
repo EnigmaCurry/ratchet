@@ -227,12 +227,17 @@ func onlyNamesTools(args []parsedWord) bool {
 			}
 			tool = value
 		}
-		if strings.Contains(tool, "[") || strings.Contains(tool, "@path:") {
+		if !startsAsName(tool) || strings.Contains(tool, "[") || strings.Contains(tool, "@path:") {
 			return false
 		}
 		tools++
 	}
 	return tools > 0 && !slices.ContainsFunc(args, func(w parsedWord) bool { return !isFixedWord(w) })
+}
+
+// startsAsName is false for what could be a path, such as ./x.
+func startsAsName(tool string) bool {
+	return tool != "" && (tool[0] >= 'a' && tool[0] <= 'z' || tool[0] >= '0' && tool[0] <= '9')
 }
 
 // setsNoCrontab is for -l and -r, with -u USER or without.
@@ -266,7 +271,9 @@ func (c settingsCommand) onlyReads(args []parsedWord) bool {
 		option, _, joined := strings.Cut(w.text, "=")
 		switch {
 		case value:
-			value = false
+			if value = false; strings.HasPrefix(w.text, "-") {
+				return false // composer config -f --editor: some read it as an option
+			}
 		case names == 0 && hasField(c.reads, w.text):
 			return true
 		case strings.HasPrefix(w.text, "-"):
