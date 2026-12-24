@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1188,16 +1190,21 @@ func TestRecoveryConcurrentUnlockAndSendUserMessageRace(t *testing.T) {
 }
 
 // processingListStore calls onList between the reading and the return of each list of
-// the events being processed.
+// the events being processed. The call fail returns an error.
 type processingListStore struct {
 	*store.SQLiteStore
 	onList func(call int)
+	fail   int
 	calls  atomic.Int32
 }
 
 func (s *processingListStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
 	evs, err := s.SQLiteStore.ListProcessingMailboxEventsByPod(ctx, podID)
-	s.onList(int(s.calls.Add(1)))
+	n := int(s.calls.Add(1))
+	s.onList(n)
+	if n == s.fail {
+		return nil, errors.New("disk I/O error")
+	}
 	return evs, err
 }
 
@@ -1269,6 +1276,130 @@ func TestRecoveryLeavesTurnThatEndedMeanwhile(t *testing.T) {
 	want := []string{"user user_message", "assistant assistant_reply", "user user_message", "assistant assistant_reply"}
 	if !slices.Equal(got, want) {
 		t.Errorf("messages %q, want %q", got, want)
+	}
+}
+
+// As above, with a second message queued, and the bot ends together with its turn: that
+// message starts no turn in a closed task or an archived bot.
+func TestRecoveryWakesNoEndedBot(t *testing.T) {
+	for _, archive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("archive=%v", archive), func(t *testing.T) {
+			h := newRealRecoveryHarness(t)
+			ctx := context.Background()
+			pod, err := h.st.CreatePod(ctx, model.Pod{ID: "pod-end", Slug: "end"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bot, err := h.st.CreateBot(ctx, model.Bot{ID: "bot-end", PodID: pod.ID, Name: "b", Model: "end-model"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !archive {
+				bot, err = h.st.CreateTask(ctx, model.Bot{ID: "task-end", PodID: pod.ID, ParentBotID: bot.ID, Kind: model.BotKindTask, TaskTitle: "t", TaskStatus: model.TaskStatusOpen})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			inTurn, finish := make(chan struct{}), make(chan struct{})
+			h.llm.onCall = func(call int, _ model.ChatRequest) {
+				if call == 1 {
+					close(inTurn)
+					<-finish
+				}
+			}
+			eng := h.newEngine()
+			st := &processingListStore{SQLiteStore: h.st, onList: func(int) {}}
+			eng.deps.Store = st
+			startEngine(t, eng)
+			idle := func() bool { return !h.isRunning(eng, bot.ID) }
+			if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "first message"); err != nil {
+				t.Fatal(err)
+			}
+			<-inTurn
+			st.calls.Store(0)
+			st.onList = func(call int) {
+				if call != 1 {
+					return
+				}
+				if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "second message"); err != nil {
+					t.Error(err)
+				}
+				if archive {
+					release := eng.EndBot(bot.ID)
+					archiveBot(t, h.st, bot.ID, true)
+					release()
+				} else if _, err := eng.CloseTask(ctx, bot.ID); err != nil {
+					t.Error(err)
+				}
+				close(finish)
+				waitFor(t, idle, "the turn to end")
+			}
+			eng.RecoverPodInterruptedTurns(ctx, pod.ID)
+			if n := st.calls.Load(); n != 2 {
+				t.Errorf("recovery read the events %d times, want 2: it did not claim the bot", n)
+			}
+			waitFor(t, idle, "the bot to be idle")
+			if n := h.llm.requestCount(); n != 1 {
+				t.Errorf("%d model calls, want only that of the first message", n)
+			}
+			pending, err := h.st.ListBotsWithPendingMailbox(ctx)
+			if err != nil || containsString(pending, bot.ID) == archive {
+				t.Errorf("bots with queued events: %q, %v; a closed task keeps its own, an archived bot does not", pending, err)
+			}
+		})
+	}
+}
+
+// If the events cannot be read again, an interrupted turn is recovered all the same.
+func TestRecoveryIfSecondReadFails(t *testing.T) {
+	for _, by := range []string{"unlock", "message"} {
+		t.Run(by, func(t *testing.T) {
+			h := newRealRecoveryHarness(t)
+			ctx := context.Background()
+			pod, err := h.st.CreatePod(ctx, model.Pod{ID: "pod-fail", Slug: "fail"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bot, err := h.st.CreateBot(ctx, model.Bot{ID: "bot-fail", PodID: pod.ID, Name: "b", Model: "fail-model"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := h.newEngine()
+			st := &processingListStore{SQLiteStore: h.st, onList: func(int) {}, fail: 2}
+			eng.deps.Store = st
+			startEngine(t, eng)
+			if _, err := h.st.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage, Content: "work"}); err != nil {
+				t.Fatal(err)
+			}
+			payload, _ := json.Marshal(inboxPayload{Content: "work", AlreadyAppended: true})
+			if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: pod.ID, EventType: model.EventUserMessage, Payload: payload, Status: model.MailboxProcessing}); err != nil {
+				t.Fatal(err)
+			}
+			if by == "unlock" {
+				eng.RecoverPodInterruptedTurns(ctx, pod.ID)
+			} else if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "are you there?"); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the bot to be idle")
+			if n := st.calls.Load(); n < 2 {
+				t.Fatalf("the events were read %d times, so no read failed", n)
+			}
+			if evs, err := h.st.ListProcessingMailboxEvents(ctx); err != nil || len(evs) != 0 {
+				t.Errorf("still in progress: %+v, %v", evs, err)
+			}
+			notices := 0
+			for _, m := range h.log(t, bot.ID) {
+				if m.EventType == model.EventSystemNotice {
+					notices++
+				}
+			}
+			if notices != 1 || h.llm.requestCount() != 1 {
+				t.Errorf("%d notices and %d model calls, want one of each", notices, h.llm.requestCount())
+			}
+			if !slices.ContainsFunc(h.logs.List(), func(l model.LogEntry) bool { return l.Level == "error" && l.Details == "disk I/O error" }) {
+				t.Error("the failed read is not in the log")
+			}
+		})
 	}
 }
 

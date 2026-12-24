@@ -89,18 +89,19 @@ func (e *Engine) recoverStrandedForClaimedBot(ctx context.Context, botID string)
 	e.recoverMu.Lock()
 	defer e.recoverMu.Unlock()
 
-	if botEvs := e.processingEventsOf(ctx, botID, bot.PodID); len(botEvs) > 0 {
+	if botEvs := e.processingEventsOf(ctx, botID, bot.PodID, probe); len(botEvs) > 0 {
 		_, _ = e.recoverClaimedBotLocked(ctx, botID, botEvs)
 	}
 }
 
 // processingEventsOf returns botID's events in status "processing". Only while
 // e.running[botID] is held do they belong to an interrupted turn: otherwise a live one
-// may be working on them.
-func (e *Engine) processingEventsOf(ctx context.Context, botID, podID string) []model.MailboxEvent {
+// may be working on them. If they cannot be read it goes by first, an earlier list.
+func (e *Engine) processingEventsOf(ctx context.Context, botID, podID string, first []model.MailboxEvent) []model.MailboxEvent {
 	events, err := e.deps.Store.ListProcessingMailboxEventsByPod(ctx, podID)
 	if err != nil {
-		return nil
+		e.recordLog("error", "actor", model.Pod{ID: podID}, model.Bot{ID: botID}, "Failed to read the interrupted events again during recovery", err.Error())
+		events = first
 	}
 	var out []model.MailboxEvent
 	for _, ev := range events {
@@ -163,16 +164,13 @@ func (e *Engine) recoverOneBotLocked(ctx context.Context, botID string, evs []mo
 		e.clearRunningLocked(botID)
 		e.mu.Unlock()
 		if wakeIfPendingOnRelease {
-			bg := context.WithoutCancel(ctx)
-			if pending, perr := e.deps.Store.ListBotsWithPendingMailbox(bg); perr == nil && containsString(pending, botID) {
-				e.wake(botID)
-			}
+			e.wakeIfPending(botID)
 		}
 	}()
 
 	// evs was read before the claim: a live turn that was working on them may have ended
 	// in between, and is not to be recovered. What came in since the claim was not woken for.
-	if evs = e.processingEventsOf(ctx, botID, evs[0].PodID); len(evs) == 0 {
+	if evs = e.processingEventsOf(ctx, botID, evs[0].PodID, evs); len(evs) == 0 {
 		wakeIfPendingOnRelease = true
 		return
 	}
