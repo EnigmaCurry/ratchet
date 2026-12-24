@@ -97,6 +97,11 @@ func main() {
 		log.Fatalf("ratchet: open store %q: %v", cfg.DBPath, err)
 	}
 	defer st.Close()
+	if n, err := st.DeleteAbandonedAdmissions(context.Background()); err != nil {
+		log.Fatalf("ratchet: remove messages that were not taken in completely: %v", err)
+	} else if n > 0 {
+		log.Printf("ratchet: removed %d mailbox event(s) that the last run had not taken in completely", n)
+	}
 	// Bots created under the old 32768 default move to the current default once.
 	if n, err := st.MigrateLegacyContextWindow(context.Background(), cfg.DefaultContextTokens); err != nil {
 		log.Fatalf("ratchet: migrate bot context windows: %v", err)

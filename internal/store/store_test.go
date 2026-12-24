@@ -4107,7 +4107,7 @@ func TestMailboxIdempotentRequestIDAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestOpenCleansAdmittingMailboxRowsAndDeleteAdmittingHelper(t *testing.T) {
+func TestDeleteAdmittingMailboxRows(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "admitting-cleanup.db")
 	ctx := context.Background()
@@ -4153,7 +4153,8 @@ func TestOpenCleansAdmittingMailboxRowsAndDeleteAdmittingHelper(t *testing.T) {
 	}
 
 	// 2. Seed 'admitting' alongside 'pending' (readmit1), 'processing', and 'done',
-	// reopen the store, and verify ONLY 'admitting' is removed while the others remain.
+	// reopen the store, and verify that this keeps all, and DeleteAbandonedAdmissions
+	// removes ONLY 'admitting' while the others remain.
 	procEv, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
 		BotID:     bot.ID,
 		PodID:     pod.ID,
@@ -4193,6 +4194,12 @@ func TestOpenCleansAdmittingMailboxRowsAndDeleteAdmittingHelper(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
+	if n := countRows(t, reopened, `SELECT count(*) FROM mailbox_events WHERE id = ? AND status = ?`, crashedAdmit.ID, model.MailboxAdmitting); n != 1 {
+		t.Fatal("Open removed an 'admitting' row: a running server may be admitting it")
+	}
+	if n, err := reopened.DeleteAbandonedAdmissions(ctx); n != 1 || err != nil {
+		t.Fatalf("DeleteAbandonedAdmissions: %d, %v", n, err)
+	}
 
 	rows, err := reopened.db.Query(`SELECT id, request_id, status FROM mailbox_events WHERE bot_id = ? ORDER BY created_at ASC`, bot.ID)
 	if err != nil {
@@ -4210,12 +4217,12 @@ func TestOpenCleansAdmittingMailboxRowsAndDeleteAdmittingHelper(t *testing.T) {
 	rows.Close()
 
 	if _, exists := gotByID[crashedAdmit.ID]; exists {
-		t.Fatalf("expected crashed admitting row %q to be deleted on Open, got %v", crashedAdmit.ID, gotByID)
+		t.Fatalf("expected crashed admitting row %q to be deleted, got %v", crashedAdmit.ID, gotByID)
 	}
 	if gotByID[readmit1.ID] != "req-rollback-1:"+model.MailboxPending ||
 		gotByID[procEv.ID] != "req-processing:"+model.MailboxProcessing ||
 		gotByID[doneEv.ID] != "req-done:"+model.MailboxDone {
-		t.Fatalf("unexpected preserved rows after Open: %v", gotByID)
+		t.Fatalf("unexpected preserved rows: %v", gotByID)
 	}
 
 	// 'req-done' remains deduplicated, while 'req-crashed-admit' can be freshly admitted.

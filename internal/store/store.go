@@ -338,9 +338,6 @@ func (s *SQLiteStore) migrate() error {
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_bot_request_id ON mailbox_events(bot_id, request_id) WHERE request_id != ''`); err != nil {
 		return fmt.Errorf("store: migrate idx_mailbox_bot_request_id: %w", err)
 	}
-	if _, err := s.db.Exec(`DELETE FROM mailbox_events WHERE status = ?`, model.MailboxAdmitting); err != nil {
-		return fmt.Errorf("store: migrate clean admitting mailbox_events: %w", err)
-	}
 	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
 	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
 

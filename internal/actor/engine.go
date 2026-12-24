@@ -762,7 +762,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		if err != nil {
 			// Delete the uncommitted 'admitting' reservation so retries can
 			// re-admit cleanly; if delete itself fails, leave status='admitting'
-			// so startup migration rolls it back.
+			// so the next server start removes it.
 			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = e.deps.Store.DeleteAdmittingMailboxEvent(cleanupCtx, enqueued.ID)
 			cancelCleanup()
