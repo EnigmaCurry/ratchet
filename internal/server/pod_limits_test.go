@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -301,5 +302,29 @@ func TestStoredUserQuotaOutOfRange(t *testing.T) {
 		if u, err := b.st.GetUser(ctx, "u-owner"); err != nil || u.MaxTotalCPUs != tc.cpus || u.MaxTotalMemoryMB != tc.memMB {
 			t.Errorf("after %s: %v CPUs, %d MiB, %v", tc.body, u.MaxTotalCPUs, u.MaxTotalMemoryMB, err)
 		}
+	}
+}
+
+// TestLimitsNotAppliedIsNotADatabaseError: the user reads that the engine failed, and an
+// admin's log says the same.
+func TestLimitsNotAppliedIsNotADatabaseError(t *testing.T) {
+	b := newBootAPI(t)
+	b.serveWith(b.st, b.sb)
+	b.sb.limitsErr = fmt.Errorf("%w (docker: HTTP 500)", model.ErrLimitsNotApplied)
+	answer := string(b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1}`, http.StatusInternalServerError))
+	if !strings.Contains(answer, b.sb.limitsErr.Error()) {
+		t.Errorf("answer %s", answer)
+	}
+	entries := b.logs.List()
+	if len(entries) != 1 {
+		t.Fatalf("log: %+v", entries)
+	}
+	if e := entries[0]; e.Source != "sandbox" || e.Level != "warn" || e.PodID != "p1" || e.Details != b.sb.limitsErr.Error() || strings.Contains(e.Message, "atabase") {
+		t.Errorf("log: %+v", e)
+	}
+	b.sb.limitsErr = errors.New("disk I/O error") // of the store
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1}`, http.StatusInternalServerError)
+	if entries := b.logs.List(); len(entries) != 2 || entries[0].Source != "store" || entries[0].Level != "error" {
+		t.Errorf("log: %+v", entries)
 	}
 }

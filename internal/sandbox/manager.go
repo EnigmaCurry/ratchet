@@ -5024,7 +5024,7 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 // limitsNotChanged is the answer to a change of limits that the engine did not apply. The
 // engine's error is not wrapped: that it does not know a container says nothing of the Pod.
 func limitsNotChanged(err error) error {
-	return fmt.Errorf("the container engine did not apply the new limits, so they were not saved: try again, or stop the Pod first (%v)", err)
+	return fmt.Errorf("%w (%v)", model.ErrLimitsNotApplied, err)
 }
 
 // restoreCapsLocked gives the container of insp the caps back that it had then, after pod's

@@ -101,7 +101,7 @@ func TestLimitsAreStoredOnlyIfApplied(t *testing.T) {
 		b.start(b.a)
 		b.m.BeginTurn(b.a.ID)
 		hangingEngine(t, b.m, b.f, func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/update") }).Store(true)
-		if stored, err := b.change(b.a, 2, 512); err == nil || stored {
+		if stored, err := b.change(b.a, 2, 512); !errors.Is(err, model.ErrLimitsNotApplied) || stored {
 			t.Errorf("%v, stored %v", err, stored)
 		}
 		b.counts("it can still do it", b.a, 2, 512)

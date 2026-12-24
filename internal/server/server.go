@@ -1745,6 +1745,16 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
 		return
 	}
+	if errors.Is(err, model.ErrLimitsNotApplied) { // the store is fine
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{Level: "warn", Source: "sandbox", PodID: existing.ID, PodSlug: existing.Slug,
+				Message: "New limits of a Pod were not applied", Details: err.Error()})
+		} else {
+			log.Printf("ratchet [WARN] sandbox: pod %s: %v", existing.Slug, err)
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

@@ -111,6 +111,9 @@ const MaxWorkspaceBatchPaths = 500
 // running-container, CPU, or memory quota.
 var ErrUserQuotaExceeded = errors.New("user resource quota exceeded")
 
+// ErrLimitsNotApplied is that the container engine did not apply a running Pod's new limits.
+var ErrLimitsNotApplied = errors.New("the container engine did not apply the new limits, so they were not saved: try again, or stop the Pod first")
+
 // ErrUserDisabled indicates the authenticated user account has been disabled by an admin.
 var ErrUserDisabled = errors.New("user account is disabled")
 
