@@ -3,8 +3,11 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -169,5 +172,85 @@ func TestRestartRecoversRunningCommand(t *testing.T) {
 		if told != 1 || len(h.sandbox.bashCalls) != 0 {
 			t.Errorf("message first %v: told %d times, ran %d times; want 1 and 0", messageFirst, told, len(h.sandbox.bashCalls))
 		}
+	}
+}
+
+// pauseReadStore calls onRead between the reading and the return of a budget pause that
+// is there, with the number of such reads.
+type pauseReadStore struct {
+	*store.SQLiteStore
+	onRead func(call int)
+	calls  atomic.Int32
+}
+
+func (s *pauseReadStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	p, err := s.SQLiteStore.GetBotBudgetPause(ctx, botID)
+	if p != nil {
+		s.onRead(int(s.calls.Add(1)))
+	}
+	return p, err
+}
+
+// The budget is raised while the bot's loop ends because of the pause. The loop reads the
+// pause up to three times; after the last it can no longer refuse the wake.
+func TestBudgetRaisedWhileLoopEnds(t *testing.T) {
+	for _, at := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("read %d", at), func(t *testing.T) {
+			ctx := context.Background()
+			f := setupBudgetActorFixture(t, nil)
+			if err := f.st.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+				SpenderUserID: f.grantee.ID, EndpointOwnerUserID: f.owner.ID, LLMModelID: f.modelA.ID, BotID: f.bot.ID,
+				Purpose: model.UsagePurposeTurn, PromptTokens: 600, CompletionTokens: 500, Day: "2026-06-10", CreatedAt: f.eng.now(),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			resumed := make(chan int, 1)
+			st := &pauseReadStore{SQLiteStore: f.st}
+			st.onRead = func(call int) {
+				if call != at {
+					return
+				}
+				resume := func() {
+					if _, err := f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 50000, model.BudgetPeriodDay); err != nil {
+						t.Error(err)
+					}
+					resumed <- f.eng.ResumeBudgetPausedForGrant(ctx, f.grantee.ID, f.modelA.ID)
+				}
+				if at < 3 {
+					resume()
+				} else {
+					go resume() // this read is under the mutex that a resume takes
+				}
+			}
+			eng := NewEngine(f.eng.deps)
+			eng.deps.Store = st
+			eng.SetClock(f.eng.now)
+			f.eng = eng
+			startEngine(t, eng)
+			if _, err := eng.SendUserMessage(ctx, f.bot.ID, "alice", "work"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case n := <-resumed:
+				if n != 1 {
+					t.Fatalf("%d bots resumed", n)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the loop read the pause only %d times", st.calls.Load())
+			}
+			waitFor(t, func() bool {
+				pending, err := f.st.ListBotsWithPendingMailbox(ctx)
+				eng.mu.Lock()
+				defer eng.mu.Unlock()
+				return err == nil && len(pending) == 0 && !eng.running[f.bot.ID]
+			}, "the message to be taken up")
+			waitFor(t, func() bool {
+				bot, err := f.st.GetBot(ctx, f.bot.ID)
+				return err == nil && bot.State == model.BotStateSleeping
+			}, "the bot to sleep")
+			if n := f.hits.Load(); n != 1 {
+				t.Errorf("%d model calls, want the one that answers", n)
+			}
+		})
 	}
 }
