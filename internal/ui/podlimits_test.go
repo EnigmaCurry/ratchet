@@ -48,3 +48,39 @@ func TestPodLimitsModuleNodeTests(t *testing.T) {
 		t.Fatalf("node --test web/podlimits.test.mjs failed: %v\n%s", err, string(out))
 	}
 }
+
+// TestAdminUserFormSendsChangedQuotasOnly: a stored quota can be a number that JavaScript
+// does not keep, and that the server would refuse as a new one.
+func TestAdminUserFormSendsChangedQuotasOnly(t *testing.T) {
+	_, slice := appJSForVM(t)
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for the admin user form test")
+	}
+	script := slice("async function saveAdminEditUser(form) {", "async function reloadAccountImageSettingsModalBody(") + `
+const assert = require("node:assert/strict");
+let sent;
+const api = async (path, opts) => { sent = opts.body; };
+const toast = (text, kind) => assert.equal(kind, "ok", text);
+const state = {}, findFormSubmitButton = () => null, openAdminUsersModal = async () => {};
+const FormData = class { constructor(form) { this.get = (name) => form.inputs[name]?.value ?? null; } };
+const save = async (cpus, memory) => {
+  const input = (value, defaultValue) => ({ value, defaultValue });
+  const inputs = { username: input("ann", "ann"), role: input("admin", "user"), max_pods: input("3", "3"),
+    max_total_cpus: input(cpus, "9999"), max_total_memory_mb: input(memory, "9223372036854776000") };
+  await saveAdminEditUser({ dataset: { userId: "u" }, inputs, querySelector: (sel) => inputs[sel.slice(7, -2)] || null });
+  assert.equal(sent.role, "admin");
+  assert.equal(sent.max_pods, 3);
+  return [sent.max_total_cpus, sent.max_total_memory_mb];
+};
+(async () => {
+  assert.deepEqual(await save("9999", "9223372036854776000"), [undefined, undefined]);
+  assert.deepEqual(await save("2", "9223372036854776000"), [2, undefined]);
+  assert.deepEqual(await save("9999", "1024"), [undefined, 1024]);
+  assert.deepEqual(await save("", "0"), [0, 0]);
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });`
+	if out, err := exec.Command(nodeBin, "-e", script).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}

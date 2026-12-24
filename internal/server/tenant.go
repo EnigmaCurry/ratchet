@@ -363,11 +363,17 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		target.MaxTotalMemoryMB = *req.MaxTotalMemoryMB
 	}
-	if req.MaxTotalCPUs != nil || req.MaxTotalMemoryMB != nil {
-		if err := model.CheckUserQuota(target.MaxTotalCPUs, target.MaxTotalMemoryMB); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	// A quota from before there were bounds goes on, also when the form sends it back.
+	newCPUs, newMemoryMB := target.MaxTotalCPUs, target.MaxTotalMemoryMB
+	if newCPUs == oldCPUs {
+		newCPUs = 0
+	}
+	if newMemoryMB == oldMemoryMB {
+		newMemoryMB = 0
+	}
+	if err := model.CheckUserQuota(newCPUs, newMemoryMB); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	// Guard: never demote or disable the last active admin.

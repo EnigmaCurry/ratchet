@@ -266,3 +266,40 @@ func TestQuotaChangeReachesOpenPages(t *testing.T) {
 		}
 	}
 }
+
+// TestStoredUserQuotaOutOfRange: one from before there were bounds does not keep an admin
+// from changing something else of the user, for the form sends the quotas with everything.
+func TestStoredUserQuotaOutOfRange(t *testing.T) {
+	b := newBootAPI(t)
+	ctx := context.Background()
+	if _, err := b.st.EnsureUser(ctx, "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	user, err := b.st.GetUser(ctx, "u-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.MaxTotalCPUs, user.MaxTotalMemoryMB = 9999, 100000000
+	if _, err := b.st.UpdateUserAdmin(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		body   string
+		status int
+		cpus   float64
+		memMB  int64
+	}{
+		{`{"role":"admin","max_total_cpus":9999,"max_total_memory_mb":100000000}`, http.StatusOK, 9999, 100000000},
+		{`{"disabled":true}`, http.StatusOK, 9999, 100000000},
+		{`{"max_total_cpus":9998,"max_total_memory_mb":100000000}`, http.StatusBadRequest, 9999, 100000000},
+		{`{"max_total_cpus":9999,"max_total_memory_mb":100000001}`, http.StatusBadRequest, 9999, 100000000},
+		{`{"max_total_cpus":2,"max_total_memory_mb":100000000}`, http.StatusOK, 2, 100000000},
+		{`{"max_total_cpus":9999}`, http.StatusBadRequest, 2, 100000000},
+		{`{"max_total_memory_mb":0}`, http.StatusOK, 2, 0},
+	} {
+		b.do("admin", http.MethodPut, "/api/admin/users/u-owner", tc.body, tc.status)
+		if u, err := b.st.GetUser(ctx, "u-owner"); err != nil || u.MaxTotalCPUs != tc.cpus || u.MaxTotalMemoryMB != tc.memMB {
+			t.Errorf("after %s: %v CPUs, %d MiB, %v", tc.body, u.MaxTotalCPUs, u.MaxTotalMemoryMB, err)
+		}
+	}
+}
