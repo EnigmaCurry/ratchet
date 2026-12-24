@@ -1073,7 +1073,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   an import that has ended (error, warnings, names of bots) go, in the answer, the event,
   `GET /api/imports/{id}` and a repeated upload, only to a user who has the owner's
   access at that moment. One who began it and lost that gets the bare state, also when
-  the Pod is deleted later. The texts of an encrypted Pod's import are not told by its
+  the Pod is deleted later. When the check itself fails, no text is shown until it
+  can be made; if the failed import removed the Pod by then, only the Pod's owner is
+  told why. The texts of an encrypted Pod's import are not told by its
   id while it is locked.
 - **How it ended:** the SSE event `pod_import`, to the Pod's owner and to who began
   the import (by user: the Pod can be gone), says `{import_id, state, pod_id, name,

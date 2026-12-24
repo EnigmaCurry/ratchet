@@ -214,6 +214,61 @@ func TestImportAccessThatCannotBeChecked(t *testing.T) {
 	}
 }
 
+// TestImportAccessUncheckedAndPodRemoved: the access cannot be checked any more when
+// the failed import has removed the Pod. Its owner gets the reason; one who began the
+// import as a co-owner, and may have lost that, never does.
+func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
+	const path = "/api/pods/p1/workspace/import?rollback_on_error=1&import_id=" + importID1
+	body := archive(`{"pod":{}}`, map[string]string{"a": "a"})
+	for _, who := range []string{"owner", "editor"} {
+		for _, lost := range []bool{false, true} { // known to have lost it
+			if lost && who == "owner" {
+				continue
+			}
+			b := newBootAPI(t)
+			_ = b.st.SetPodMember(context.Background(), "p1", "u-editor", model.PodRoleOwner)
+			st := &lostStore{failingClearStore: b.fst}
+			b.serveWith(st, b.sb)
+			b.sb.lateErr = errors.New("bad file private-name.txt")
+			b.sb.extracting = func() {
+				if lost {
+					st.lost = "u-editor"
+				} else {
+					st.err = errors.New("disk I/O error")
+				}
+			}
+			_, owner, stop := b.hub.SubscribeClient("u-owner")
+			defer stop()
+			_, editor, stop2 := b.hub.SubscribeClient("u-editor")
+			defer stop2()
+			told := map[string]string{"answer": string(b.do(who, http.MethodPost, path, body, 500))}
+			if _, err := b.st.GetPod(context.Background(), "p1"); err == nil {
+				t.Fatal("the Pod is there")
+			}
+			told["GET"] = string(b.do(who, http.MethodGet, "/api/imports/"+importID1, "", 200))
+			st.err = nil
+			told["GET later"] = string(b.do(who, http.MethodGet, "/api/imports/"+importID1, "", 200))
+			told["repeated"] = string(b.do(who, http.MethodPost, path, "x", 500))
+			ev := importEnds(owner)
+			if len(ev) != 1 || !strings.Contains(ev[0].Error, "private-name.txt") {
+				t.Errorf("%s: the owner's events %+v", who, ev)
+			}
+			if who == "editor" {
+				ev := importEnds(editor)
+				if len(ev) != 1 {
+					t.Fatalf("events %+v", ev)
+				}
+				told["event"] = ev[0].Error
+			}
+			for what, s := range told {
+				if strings.Contains(s, "private-name.txt") != (who == "owner") || strings.Contains(s, "no longer have access") != lost {
+					t.Errorf("%s, lost %v: %s: %s", who, lost, what, s)
+				}
+			}
+		}
+	}
+}
+
 // stepLimit is the error of a step that its own limit ended (internal/sandbox).
 type stepLimit struct{}
 

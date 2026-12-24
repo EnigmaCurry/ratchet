@@ -4434,6 +4434,11 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		if removed {
 			archive.stored, archive.bots = nil, nil
+			// Who else may read the texts cannot be told any more, but whose Pod it
+			// was never changes.
+			if a := readers[pod.OwnerUserID]; a.unknown {
+				readers[pod.OwnerUserID] = textAccess{may: true}
+			}
 		}
 	}
 	kept := archive.kept()
