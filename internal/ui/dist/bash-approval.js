@@ -557,15 +557,21 @@ function gitAsks(args, ends) {
   return n === null ? null : n + 1;
 }
 
-// gitCutWordAsks reports whether no subcommand of git that can run begins with cut, the
-// word a wildcard stands in: git reb*, git stash dr*.
+// gitCutWordAsks reports whether git asks for every word that begins with cut, the word a
+// wildcard stands in: git reb*, git stash dr*, git branch -d*, git tag v*.
 function gitCutWordAsks(args, cut) {
-  if (cut === "" || cut.startsWith("-")) return false;
   const { at } = globalOptionsAsk(GLOBAL_OPTIONS.git, args, false);
+  if (cut === "" || cut === "-" || at > args.length) return false; // "-" can become --
   const path = args.slice(at);
-  if (at > args.length || path.length > 1 || (path.length && path[0].startsWith("-"))) return false;
+  const isOption = cut.startsWith("-");
   const known = Object.keys(OPTION_TABLES).filter((k) => k.startsWith(["git", ...path, ""].join(" ")));
-  return (path.length === 0 || known.length > 0) && !known.some((k) => k.startsWith(["git", ...path, cut].join(" ")));
+  if (!isOption && path.length < 2 && known.length) return !known.some((k) => k.startsWith(["git", ...path, cut].join(" ")));
+  if (!path.length) return false;
+  // What the readers say of an operand or of unknown letters stays true of a longer word.
+  // Only an option can become another one that they know.
+  const table = OPTION_TABLES[`git ${path.slice(0, 2).join(" ")}`] || OPTION_TABLES[`git ${path[0]}`] || {};
+  const words = [table.none, table.value, table.optional].flatMap((list) => (list || "").split(" ")).filter((o) => isOption && o.startsWith(cut));
+  return [cut, ...words].every((word) => [true, false].every((ends) => gitAsks([...path, word], ends) !== null));
 }
 
 // gitConfigAsks is checkGitConfigShape in Go: it runs with one --get NAME or --list, and
