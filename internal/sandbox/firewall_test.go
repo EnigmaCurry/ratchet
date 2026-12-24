@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/netip"
 	"reflect"
@@ -1500,5 +1501,182 @@ func TestOtherSidecarHasNoRules(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// abandonedLoad applies the stored policy with a client that is gone when the engine has the
+// rules. late carries them out.
+func (c *firewallCase) abandonedLoad() (late func()) {
+	c.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	held := make(chan func(), 1)
+	c.hold(func(load func()) { held <- load; cancel() })
+	defer c.hold(nil)
+	if _, _, err := c.m.ApplyPodFirewall(ctx, c.stored); !errors.Is(err, context.Canceled) {
+		c.t.Fatal(err)
+	}
+	return <-held
+}
+
+func (c *firewallCase) hold(hold func(load func())) {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	c.f.nftHold = hold
+}
+
+// TestLateFirewallLoadChangesNothing: the engine carries out abandoned loads only after the
+// policy was taken back, or after the next use. The container keeps the stored policy.
+func TestLateFirewallLoadChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	for _, used := range []bool{false, true} {
+		for _, restarted := range []bool{false, true} {
+			c := newFirewallCase(t, strict)
+			var late []func()
+			for range 2 {
+				c.stored.EgressPolicy = standard
+				late = append(late, c.abandonedLoad())
+			}
+			c.stored.EgressPolicy = strict
+			restore := func() {
+				t.Helper()
+				if used {
+					c.use()
+				} else if reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, standard); reset || err != nil {
+					t.Error(reset, err)
+				}
+			}
+			// One more that fails says nothing about those before it.
+			c.f.mu.Lock()
+			c.f.nftFailErr = "no memory"
+			c.f.mu.Unlock()
+			if _, _, err := c.m.ApplyPodFirewall(ctx, c.stored); err == nil {
+				t.Error("no error")
+			}
+			c.f.mu.Lock()
+			c.f.nftFailErr = ""
+			c.f.mu.Unlock()
+			restore()
+			if restarted { // which forgets what the kernel had
+				if err := c.m.docker.StartContainer(ctx, PodFirewallContainerName(c.stored)); err != nil {
+					t.Fatal(err)
+				}
+				restore()
+			}
+			for i, load := range late {
+				load()
+				if id, has, _ := c.has(strict); id == "" || !has {
+					t.Errorf("used %v, restarted %v, load %d: container %q has the policy: %v", used, restarted, i, id, has)
+				}
+			}
+			c.stored.EgressPolicy = standard // and others load as before
+			if live, _, err := c.m.ApplyPodFirewall(ctx, c.stored); err != nil || !live {
+				t.Error(live, err)
+			}
+			if _, has, _ := c.has(standard); !has {
+				t.Error("a new policy is not loaded")
+			}
+		}
+	}
+}
+
+// TestFirewallHoldsAtRandom: changes of the policy that work, fail, are answered wrongly or
+// abandoned and carried out later, or are taken back, between uses, restarts of the sidecar
+// and looks that fail. Whenever a use, a change or a restored policy ends well, the container
+// has the stored policy, also when what was abandoned is carried out then.
+func TestFirewallHoldsAtRandom(t *testing.T) {
+	ctx := context.Background()
+	policies := []*model.PodEgressPolicy{
+		{Mode: model.EgressModeStandard},
+		{Mode: model.EgressModeStrict},
+		{Mode: model.EgressModeStrict, AllowRules: []model.EgressRule{{CIDR: "192.0.2.1/32"}}},
+		{Mode: model.EgressModeOffline},
+	}
+	checked, lates := 0, 0
+	for seed := range int64(60) {
+		rnd := rand.New(rand.NewSource(seed))
+		c := newFirewallCase(t, policies[0])
+		var late []func()
+		var trace []string
+		step := func(format string, args ...any) { trace = append(trace, fmt.Sprintf(format, args...)) }
+		holds := func() {
+			t.Helper()
+			for range rnd.Intn(2) * len(late) {
+				late[0]()
+				late = late[1:]
+				lates++
+				step("a late load")
+			}
+			checked++
+			if id, has, _ := c.has(c.stored.EgressPolicy); id != "" && !has {
+				t.Fatalf("seed %d %q: the container has not %s", seed, trace, c.stored.EgressPolicy.Mode)
+			}
+		}
+		for range 25 {
+			switch rnd.Intn(5) {
+			case 0:
+				c.use()
+				step("used")
+				holds()
+			case 1:
+				name := PodFirewallContainerName(c.stored)
+				if err := c.m.docker.StartContainer(ctx, name); err == nil {
+					step("restarted")
+				}
+			default:
+				before := c.stored.EgressPolicy
+				next := policies[rnd.Intn(len(policies))]
+				c.stored.EgressPolicy = next
+				how := rnd.Intn(4)
+				actx, cancel := context.WithCancel(ctx)
+				switch how {
+				case 1:
+					c.loadsButFails(true)
+				case 2:
+					c.hold(func(load func()) { late = append(late, load); cancel() })
+				case 3:
+					n := int32(rnd.Intn(5) + 1)
+					var asked atomic.Int32
+					c.f.mu.Lock()
+					c.f.requestHook = func(string, string) int {
+						if asked.Add(1) == n {
+							return 500
+						}
+						return 0
+					}
+					c.f.mu.Unlock()
+				}
+				_, reset, err := c.m.ApplyPodFirewall(actx, c.stored)
+				cancel()
+				c.loadsButFails(false)
+				c.hold(nil)
+				c.f.mu.Lock()
+				c.f.requestHook = nil
+				c.f.mu.Unlock()
+				step("%s to %s, how %d: reset %v, %v", before.Mode, next.Mode, how, reset, err)
+				if err != nil {
+					c.stored.EgressPolicy = before
+					if rnd.Intn(3) == 0 {
+						step("not applied again")
+						continue // that failed too
+					}
+					if reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, next); err != nil {
+						t.Fatalf("seed %d %q: %v", seed, trace, err)
+					}
+					step("taken back, reset %v", reset)
+				}
+				if reset {
+					if err := c.m.ResetPodVM(ctx, c.stored); err != nil {
+						t.Fatal(err)
+					}
+				}
+				holds()
+			}
+		}
+	}
+	if checked < 500 || lates < 50 {
+		t.Errorf("%d checked, %d late loads", checked, lates)
 	}
 }

@@ -320,6 +320,10 @@ type podState struct {
 	fwContainerID string
 	fwStartedAt   string
 	fwPolicyJSON  string
+	// fwFailed are the loads into the sidecar fwFailedIn that failed: it can still carry out
+	// one that was given up.
+	fwFailed   []string
+	fwFailedIn string
 	// firewall is the Pod's firewall policy as it was read from the store last, nil before
 	// that (withStoredFirewallLocked).
 	firewall    **model.PodEgressPolicy

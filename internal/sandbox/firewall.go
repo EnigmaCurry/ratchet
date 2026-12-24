@@ -281,7 +281,22 @@ func egressPolicyCacheKey(norm model.PodEgressPolicy) string {
 	return string(b)
 }
 
-func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID string, policy model.PodEgressPolicy) error {
+// firewallLoadHeader begins the script of the load with the given ID. The kernel carries out a
+// script as a whole or not at all, and not at all if the chain that it creates first is there.
+// So this one leaves the chains of the failed loads: if the engine carries one of those out
+// only later, because it was given up, that changes nothing.
+func firewallLoadHeader(id string, failed []string) string {
+	var b strings.Builder
+	b.WriteString("add table inet ratchet_loads\n")
+	for _, f := range failed {
+		b.WriteString("add chain inet ratchet_loads load_" + f + "\n")
+	}
+	b.WriteString("create chain inet ratchet_loads load_" + id + "\n")
+	b.WriteString("delete chain inet ratchet_loads load_" + id + "\n\n")
+	return b.String()
+}
+
+func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID string, policy model.PodEgressPolicy, header string) error {
 	var resolvers []netip.Addr
 	if m.RuntimeInfo(ctx).IsPodman() {
 		resolvers = m.discoverPodmanResolvers(ctx, fwContainerID)
@@ -296,7 +311,7 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 	if err != nil {
 		return fmt.Errorf("sandbox: create firewall nft exec: %w", err)
 	}
-	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, strings.NewReader(script))
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, strings.NewReader(header+script))
 	if err != nil {
 		return fmt.Errorf("sandbox: apply firewall nft rules: %w", err)
 	}
@@ -320,10 +335,16 @@ func (ps *podState) hasFirewall(fw *ContainerInspect, policy model.PodEgressPoli
 
 // loadFirewallLocked loads the rules of policy into the Pod's sidecar and remembers them as
 // those in force. If that fails, it is not known which are: the engine can have loaded them
-// although its answer did not come. Caller must hold ps.mu.
+// although its answer did not come, or do so later, but not after the next load that succeeds.
+// Caller must hold ps.mu.
 func (m *SandboxManager) loadFirewallLocked(ctx context.Context, ps *podState, fw *ContainerInspect, policy model.PodEgressPolicy) error {
 	ps.fwContainerID, ps.fwStartedAt, ps.fwPolicyJSON = fw.ID, fw.State.StartedAt, ""
-	if err := m.loadPodFirewallRules(ctx, fw.ID, policy); err != nil {
+	if ps.fwFailedIn != fw.ID {
+		ps.fwFailedIn, ps.fwFailed = fw.ID, nil
+	}
+	id := randomHex(8)
+	if err := m.loadPodFirewallRules(ctx, fw.ID, policy, firewallLoadHeader(id, ps.fwFailed)); err != nil {
+		ps.fwFailed = append(ps.fwFailed, id)
 		return err
 	}
 	ps.fwPolicyJSON = egressPolicyCacheKey(policy)
