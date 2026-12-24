@@ -126,7 +126,9 @@ type SandboxManager struct {
 	rtRetryAt time.Time
 	// rtLastKind is the engine kind last identified by a probe (not by the
 	// RATCHET_CONTAINER_RUNTIME override), kept when a later probe fails.
-	rtLastKind     string
+	rtLastKind string
+	// rtHost is what the engine last said that its host has, 0 for what it never said.
+	rtHost         podCaps
 	hostWarned     sync.Map // of warnAboveHost
 	podmanWarnOnce sync.Once
 	// overrideWarnOnce logs once that RATCHET_CONTAINER_RUNTIME=docker
@@ -250,6 +252,12 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	}
 
 	m.rtMu.Lock()
+	if info.CPUs > 0 {
+		m.rtHost.cpus = float64(info.CPUs)
+	}
+	if mb := info.MemoryBytes >> 20; mb > 0 {
+		m.rtHost.memoryMB = mb
+	}
 	m.rtInfo = info
 	m.rtCached = true
 	m.rtRetryAt = retryAt

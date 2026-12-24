@@ -144,7 +144,7 @@ func (m *SandboxManager) engineHost(ctx context.Context) podCaps {
 }
 
 // warnAboveHost logs once that the operator's maximum or default for a Pod is above what
-// the engine's host has.
+// the engine's host has, and again only if that turns out to be another number.
 func (m *SandboxManager) warnAboveHost(suffix, unit string, maximum, def, host float64) {
 	for _, v := range []struct {
 		name  string
@@ -153,24 +153,24 @@ func (m *SandboxManager) warnAboveHost(suffix, unit string, maximum, def, host f
 		if v.value <= host {
 			continue
 		}
-		if _, warned := m.hostWarned.LoadOrStore(v.name+suffix, true); !warned {
+		if _, warned := m.hostWarned.LoadOrStore(fmt.Sprint(v.name, suffix, host), true); !warned {
 			log.Printf("ratchet [WARN] %s%s=%s is above the %s %s of the container host and counts as that; write 0 to set none",
 				v.name, suffix, strconv.FormatFloat(v.value, 'f', -1, 64), strconv.FormatFloat(host, 'f', -1, 64), unit)
 		}
 	}
 }
 
-// knownHost is engineHost without asking the engine: what it said last.
+// knownHost is engineHost without asking the engine: what it said last, and what Ratchet's
+// own host has only for what it never said. So a probe that fails lowers no cap.
 func (m *SandboxManager) knownHost() podCaps {
 	m.rtMu.Lock()
-	info := m.rtInfo
-	m.rtMu.Unlock()
-	host := localHost
-	if info.CPUs > 0 {
-		host.cpus = float64(info.CPUs)
+	defer m.rtMu.Unlock()
+	host := m.rtHost
+	if host.cpus <= 0 {
+		host.cpus = localHost.cpus
 	}
-	if mb := info.MemoryBytes >> 20; mb > 0 {
-		host.memoryMB = mb
+	if host.memoryMB <= 0 {
+		host.memoryMB = localHost.memoryMB
 	}
 	return host
 }

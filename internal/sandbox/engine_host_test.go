@@ -106,3 +106,48 @@ func TestOwnLimitAboveTheHost(t *testing.T) {
 		t.Errorf("another refusal became %v", err)
 	}
 }
+
+// TestAFailedProbeLowersNoCap: what the engine once said of its host counts until it says
+// something else. Ratchet's own host stands for it only until then.
+func TestAFailedProbeLowersNoCap(t *testing.T) {
+	local := localHost
+	t.Cleanup(func() { localHost = local })
+	localHost = podCaps{2, 1024}
+	b := hostBench(t, nil)
+	b.quota = UserQuota{MaxTotalCPUs: 100, MaxTotalMemoryMB: 100000}
+	pod := withLimits(b.a, 0, 0)
+	engine := func(kind string, cpus int, memory int64) {
+		b.f.mu.Lock()
+		b.f.infoKind, b.f.cpus, b.f.memTotal = kind, cpus, memory
+		b.f.mu.Unlock()
+		b.m.rtMu.Lock()
+		b.m.rtCached = false
+		b.m.rtMu.Unlock()
+	}
+	startsWith := func(what string, cpus float64, memMB int64) {
+		t.Helper()
+		b.reset(pod)
+		b.start(pod)
+		b.has(what, pod, cpus, memMB)
+	}
+	engine("", 8, 16<<30)
+	startsWith("it never said", 2, 1024)
+	engine("docker", 8, 16<<30)
+	startsWith("it says", 8, 16*1024)
+	engine("", 8, 16<<30)
+	startsWith("it fails", 8, 16*1024)
+	// A limit that is set and cleared again makes the cap anew.
+	if _, err := b.change(pod, 1, 512); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.change(withLimits(pod, 1, 512), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	b.has("cleared while it fails", pod, 8, 16*1024)
+	engine("docker", 4, 0)
+	startsWith("it leaves out the memory", 4, 16*1024)
+	engine("docker", 0, 8<<30)
+	startsWith("it leaves out the CPUs", 4, 8*1024)
+	engine("docker", 0, -5)
+	startsWith("a negative memory", 4, 8*1024)
+}
