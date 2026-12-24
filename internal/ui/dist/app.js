@@ -4623,7 +4623,8 @@ function contextMenuTriggerKey(el) {
 
 function closeContextMenu() {
   if (!contextMenu) return;
-  const { el, trigger, returnFocus } = contextMenu;
+  const { el, trigger, returnFocusSelector } = contextMenu;
+  let { returnFocus } = contextMenu;
   contextMenu = null;
   el.remove();
   document.removeEventListener("keydown", contextMenuKeydown);
@@ -4631,6 +4632,11 @@ function closeContextMenu() {
   window.removeEventListener("resize", contextMenuScroll);
   if (trigger && trigger.classList) trigger.classList.remove("is-open");
   if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "false");
+  // The sidebar was drawn anew under the menu: go to the button that took the place of
+  // the old one, unless something else has the focus by now.
+  if (returnFocus && returnFocus.isConnected === false && returnFocusSelector && document.activeElement === document.body) {
+    returnFocus = $("#sidebar-pods-slot").querySelector(returnFocusSelector);
+  }
   if (
     returnFocus &&
     !(typeof isModalOpen === "function" && isModalOpen()) &&
@@ -4686,6 +4692,7 @@ function openContextMenu(trigger, itemsHTML, point = null) {
     triggerKey: nextTriggerKey,
     anchorChain: buildContextMenuAnchorChain(trigger),
     returnFocus: document.activeElement,
+    returnFocusSelector: typeof sidebarFocusSelector === "function" ? sidebarFocusSelector($("#sidebar-pods-slot")) : "",
   };
   // Position via getBoundingClientRect with viewport edge clamping. `visibility`
   // is briefly hidden so offsetWidth/Height are measured before paint.

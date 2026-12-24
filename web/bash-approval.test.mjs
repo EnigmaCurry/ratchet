@@ -368,6 +368,22 @@ test("the focus stays on a button of the sidebar when the list is drawn anew", (
   assert.match(appJS, /await refreshPods\(\);\s*(?:\/\/.*\s*)?if \(podId && typeof document !== "undefined" && \(!document\.activeElement \|\| document\.activeElement === document\.body\)\) \{\s*const gear = .*\s*if \(gear\) gear\.focus\(/);
 });
 
+test("closing a menu puts the focus on the button that took the place of its own", () => {
+  const close = (active) => {
+    const fresh = fakeEl();
+    const body = {};
+    const context = {
+      contextMenu: { el: { remove() {} }, trigger: null, returnFocus: fakeEl({ isConnected: false }), returnFocusSelector: "[data-bot-id]" },
+      $: () => fakeEl({}, { "[data-bot-id]": fresh }), window: { removeEventListener() {} },
+      document: { body, activeElement: active || body, removeEventListener() {} }, contextMenuKeydown: 0, contextMenuScroll: 0,
+    };
+    vm.runInNewContext(`${extractAppFunction(appJS, "closeContextMenu")}\ncloseContextMenu();`, context);
+    return fresh.focused;
+  };
+  assert.equal(close(), 1);
+  assert.equal(close({}), 0, "something else has the focus by now");
+});
+
 test("the test box shows several commands with their quotes", () => {
   const ev = (raw, quoted, action = "allow") => ({ command: { raw, quoted }, action, reason: "", reason_parts: [{ text: "Why " }, { text: "x", command: true }] });
   const several = renderTestedCommandsHTML([ev("rm a b", "rm 'a b'", "ask"), ev("echo <i>", "echo '<i>'"), ev("echo \u202e", "echo \u202e")], "rm 'a b'; echo '<i>'");
