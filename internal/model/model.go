@@ -421,14 +421,43 @@ func ArchiveDropNote(botID, podID, podSlug string, n int, at time.Time) Message 
 	if n != 1 {
 		events = fmt.Sprintf("%d waiting events were", n)
 	}
+	return archiveNote(botID, podID, podSlug, "Archived: "+events+" dropped and will not be answered.", at)
+}
+
+// MissedSchedulesNote is the note in a bot's log that schedules came due while the
+// bot was archived and do not run: timers one-shot ones, which are over, and
+// repeating ones, which go on with their next time.
+func MissedSchedulesNote(botID, podID, podSlug string, timers, repeating int, at time.Time) Message {
+	count := func(n int, what string) string {
+		if n != 1 {
+			what += "s"
+		}
+		return fmt.Sprintf("%d %s", n, what)
+	}
+	var missed []string
+	if timers > 0 {
+		missed = append(missed, count(timers, "timer"))
+	}
+	if repeating > 0 {
+		missed = append(missed, count(repeating, "repeating schedule"))
+	}
+	verb := "were"
+	if timers+repeating == 1 {
+		verb = "was"
+	}
+	return archiveNote(botID, podID, podSlug,
+		"Unarchived: "+strings.Join(missed, " and ")+" that came due while archived "+verb+" skipped.", at)
+}
+
+func archiveNote(botID, podID, podSlug, text string, at time.Time) Message {
 	return Message{
 		BotID:     botID,
 		PodID:     podID,
 		Role:      "user",
 		EventType: EventSystemNotice,
 		Sender:    "ratchet",
-		Content: fmt.Sprintf(`<event type="system_notice" pod=%q from="ratchet" time=%q>Archived: %s dropped and will not be answered.</event>`,
-			podSlug, at.UTC().Format(time.RFC3339), events),
+		Content: fmt.Sprintf(`<event type="system_notice" pod=%q from="ratchet" time=%q>%s</event>`,
+			podSlug, at.UTC().Format(time.RFC3339), text),
 		CreatedAt: at,
 	}
 }
@@ -582,7 +611,8 @@ type Bot struct {
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
 
 	// ArchiveNotes is set only on what UpdateBot returns: the notes it put in the
-	// logs of the bot and its tasks about events dropped at archive.
+	// logs of the bot and its tasks about events dropped at archive and schedules
+	// missed until unarchive.
 	ArchiveNotes []Message `json:"-"`
 }
 

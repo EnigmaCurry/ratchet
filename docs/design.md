@@ -708,6 +708,8 @@ stateDiagram-v2
   - *Unarchiving* drops likewise what an older version left queued.
   - *Schedules* do not fire while a bot is archived. Unarchiving skips what came due
     meanwhile: a cron schedule goes on with its next time, a one-shot timer is over.
+    A note like the one above says how many ("Unarchived: 1 timer that came due while
+    archived was skipped."), so that the user can set a timer again.
   - Deleting a bot or a Pod deletes its events with it.
 - **Permanent delete is closed-only:** `DELETE /api/bots/{taskID}` on an open
   task returns `409` ("task must be closed before it can be permanently

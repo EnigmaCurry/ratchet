@@ -285,6 +285,20 @@ func TestArchiveNoteIsSealed(t *testing.T) {
 	if log := logOf(t, s, bot.ID); len(log) != 1 || !strings.Contains(log[0].Content, "1 waiting event was") {
 		t.Errorf("log = %+v, want the note", log)
 	}
+
+	if _, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", NextRunAt: time.Now().Add(-time.Hour), Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	note := setArchived(t, s, bot.ID, false).ArchiveNotes
+	if len(note) != 1 || !strings.Contains(note[0].Content, "Unarchived: 1 timer ") {
+		t.Fatalf("notes at unarchive = %+v, want the missed timer", note)
+	}
+	if err := s.db.QueryRow(`SELECT content FROM messages WHERE seq = ?`, note[0].Seq).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if !vault.IsEncryptedPodText(raw) {
+		t.Errorf("note at unarchive stored as plain text: %q", raw)
+	}
 }
 
 func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
@@ -307,8 +321,22 @@ func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
 		ids[name] = got.ID
 	}
 	setArchived(t, s, bot.ID, true)
-	setArchived(t, s, bot.ID, false)
+	notes := setArchived(t, s, bot.ID, false).ArchiveNotes
 
+	if len(notes) != 2 {
+		t.Fatalf("notes = %+v, want one for the bot and one for its task", notes)
+	}
+	for i, c := range []struct{ botID, text string }{
+		{bot.ID, "Unarchived: 1 repeating schedule that came due while archived was skipped."},
+		{task.ID, "Unarchived: 1 timer that came due while archived was skipped."},
+	} {
+		log := logOf(t, s, c.botID)
+		if len(log) != 1 || log[0].Role != "user" || log[0].EventType != model.EventSystemNotice || !strings.Contains(log[0].Content, ">"+c.text+"<") {
+			t.Errorf("log of %s = %+v, want the note %q", c.botID, log, c.text)
+		} else if notes[i].Seq != log[0].Seq || notes[i].BotID != c.botID {
+			t.Errorf("note %d = %+v, stored %+v", i, notes[i], log[0])
+		}
+	}
 	if due, err := s.ListDueSchedules(ctx, time.Now()); err != nil || len(due) != 0 {
 		t.Errorf("due right after unarchive: %+v, %v; want none", due, err)
 	}
@@ -319,5 +347,11 @@ func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
 	}
 	if due, _ := s.ListDueSchedules(ctx, time.Now().Add(2*time.Minute)); len(due) != 1 || due[0].ID != ids["missed cron"] {
 		t.Errorf("due two minutes later: %+v, want the cron schedule", due)
+	}
+
+	// Nothing came due this time: no note.
+	setArchived(t, s, bot.ID, true)
+	if notes := setArchived(t, s, bot.ID, false).ArchiveNotes; len(notes) != 0 || len(logOf(t, s, bot.ID)) != 1 {
+		t.Errorf("notes = %+v though nothing was missed", notes)
 	}
 }

@@ -300,7 +300,8 @@ func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
 // UpdateBot persists every mutable bot field (identified by ID). Archiving drops the
 // queued events of the bot and its tasks in the same transaction, and notes that in
 // their logs (Bot.ArchiveNotes). So does unarchiving, for events that an older
-// version left queued; it also skips the schedules that came due meanwhile.
+// version left queued; it also skips the schedules that came due meanwhile, and notes
+// that too.
 func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
 	if bot.ID == "" {
 		return model.Bot{}, fmt.Errorf("store: bot id must not be empty")
@@ -396,10 +397,12 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		}
 	}
 	if wasArchived && !bot.Archived {
-		if err := skipMissedSchedules(ctx, tx, bot.ID, time.Now()); err != nil {
+		missed, err := s.skipMissedSchedules(ctx, tx, bot, podSlug, encInt != 0, time.Now())
+		if err != nil {
 			tx.Rollback()
 			return model.Bot{}, err
 		}
+		notes = append(notes, missed...)
 	}
 	if err := tx.Commit(); err != nil {
 		return model.Bot{}, err

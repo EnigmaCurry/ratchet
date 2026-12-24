@@ -3,8 +3,10 @@ package server_test
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -81,8 +83,17 @@ func TestArchiveNotesDroppedEvents(t *testing.T) {
 			if len(shown) != 2 || !strings.Contains(shown[bot.ID], "2 waiting events") || !strings.Contains(shown[task.ID], "1 waiting event was") {
 				t.Errorf("notes shown = %q", shown)
 			}
-			if rec := env.do(t, http.MethodPost, path+"/archive", `{"archived":false}`); rec.Code != http.StatusOK {
+			if _, err := env.st.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", NextRunAt: time.Now().Add(-time.Hour), Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+			if rec := env.do(t, c.method, path+c.path, `{"archived":false}`); rec.Code != http.StatusOK {
 				t.Fatalf("unarchive = %d: %s", rec.Code, rec.Body)
+			}
+			if !slices.ContainsFunc(env.hub.events(), func(ev model.SSEEvent) bool {
+				m, ok := ev.Payload.(model.Message)
+				return ok && ev.Type == "message_created" && strings.Contains(m.Content, "Unarchived: 1 timer ")
+			}) {
+				t.Error("the note about the missed timer was not shown")
 			}
 			if ids, _ := env.st.ListBotsWithPendingMailbox(ctx); len(ids) != 0 {
 				t.Errorf("pending after unarchive: %v", ids)
