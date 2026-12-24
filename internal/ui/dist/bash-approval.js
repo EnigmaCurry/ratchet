@@ -198,9 +198,9 @@ export const WRITER_COMMANDS = Object.freeze([
 // Programs of which only some forms do that (formCommandNames in Go, compared by a
 // test).
 export const FORM_COMMANDS = Object.freeze([
-  "ab", "apt", "apt-get", "bzless", "cargo", "crontab", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip",
-  "journalctl", "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless",
-  "yarn", "zless", "zstdless", "zstless",
+  "ab", "apt", "apt-get", "bzless", "cargo", "crontab", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv",
+  "inotifywait", "ip", "journalctl", "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss",
+  "tree", "uniq", "xxd", "xzless", "yarn", "yq", "zless", "zstdless", "zstless",
 ]);
 
 // Options that make a form of these programs one of those (formOptions in Go,
@@ -221,6 +221,7 @@ export const FORM_OPTIONS = Object.freeze({
   "setterm": "-dump --dump -append --append",
   "ss": "-D -K --diag --kill",
   "tree": "-o -R --output",
+  "yq": "-i -s --inplace --in-place --split-exp",
 });
 
 // The other way around: a form of these programs is one of those unless its options

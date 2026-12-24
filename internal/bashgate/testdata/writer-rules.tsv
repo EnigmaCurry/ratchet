@@ -73,6 +73,8 @@ mark	npm run *	npm run lint -- --fix
 -	FOO=1 make *
 -	X=cp make *
 mark	tree *	tree -o f
+mark	yq *	yq -i .a=1 f
+mark	xxd *	xxd a b
 mark	openssl *	openssl rand -out f 8
 mark	ffmpeg *	ffmpeg -i a b
 mark	gh *	gh repo clone o/r

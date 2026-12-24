@@ -38,7 +38,7 @@ var writerCommands = []string{
 	"gcp a b", "gmv a b", "gtar xf a", "wget2 https://h/x", "hub clone https://h/x", "./gcp a b", "uv run cp a b", "uv tool run cp a b", "uvx cp a b", "npx cp a b", "mise exec -- cp a b", "mise x -- gcp a b",
 	"uncompress c.Z", "zstdmt -d a.zst -o b", "zstdcat a.zst -o b", "pzstd a", "lz4c -d a b", "lz4cat a.lz4 b", "p7zip a", "rename.ul a b c", "gcc-ar rcs b a", "llvm-ar-19 x a", "aarch64-linux-gnu-ar rcs b a", "x86_64-linux-gnu-gcc-ar-14 rcs b a", "ptar -cf b a", "gpgtar -x a", "gio copy a b", "rclone copy a b", "gzexe a", "bzexe a", "savelog a", "fallocate -l 9 a", "tar-1.35 xf a", "go1.22 install ./a",
 	"tree -o f", "tree -aLo 2 f", "tree -R -H . -L 1", "less -o f a", "less --log f a", "file -C -m a", "file --comp -m a", "inotifywait -mo f a", "fsnotifywait --outfile=f a", "ab -n 1 -e f https://h/", "ss -D f", "ss --diag=f", "gprof -s a", "journalctl --cursor-file=f",
-	"eslint --fix a", "eslint -o f a", "setterm --dump 1", "setterm -append 1", "apt install x", "apt-get update", "apt-get -y upgrade", "apt remove x", "apt -o Dpkg::Pre-Invoke::=x list", "apt-get -c f check", "apt edit-sources", "inotifywait --o f a", "fsnotifywait --out f a", "file --c -m a", "gprof --s a", "journalctl --cu f", "journalctl --rotate", "journalctl --vacuum-size=1M", "journalctl --vac 1",
+	"eslint --fix a", "eslint -o f a", "yq -i .a=1 cfg", "yq eval --inplace .a=1 cfg", "yq -yi .a=1 cfg", "yq --in-p .a=1 cfg", "yq -s .a cfg", "xxd a cfg", "xxd -r -p a cfg", "xxd -ps a cfg", "xxd -- a cfg", "setterm --dump 1", "setterm -append 1", "apt install x", "apt-get update", "apt-get -y upgrade", "apt remove x", "apt -o Dpkg::Pre-Invoke::=x list", "apt-get -c f check", "apt edit-sources", "inotifywait --o f a", "fsnotifywait --out f a", "file --c -m a", "gprof --s a", "journalctl --cu f", "journalctl --rotate", "journalctl --vacuum-size=1M", "journalctl --vac 1",
 	"ss -K dst 1", "ss --ki dst 1", "ss --d f", "eslint --f a", "setterm --dum 1", "setterm -d 1", "tree --output=f", "tree --o f", "less -h5of a", "less -Pxo a", "less --log f a", "openssl rehash d", "openssl ca -in a", "openssl x509 -in a -outform DER", "openssl ec -in a -outpubkey f",
 	"openssl ocsp -reqout f", "openssl", "openssl srp -add u", "openssl cms -verify -signer s", "openssl frob", "openssl req -x509", "openssl x509 -req -CA b", "openssl s_client -msgfile f", "openssl dgst -provider ./x a", "less '+!touch m' a", "less -- '+s m' a", "less ++o a", "less '-N+!./x' a", "less -N+G a", "less --cmd='!./x' a", "less --cm x a", "less -kf a", "less --lesskey-src=f a", "less --lesskey-c x a", "zless '-X+!./x' a", "lz4less +x a", "zstless +x a", "less \"+$X\" a", "zless -om a", "xzless -om a", "pager -o m a", "openssl req -config f", "openssl dgst -engine ./x a", "openssl list -provider-path=d", "openssl kdf -secret f", "ffprobe -v error a.mp4", "ffprobe -o f a", "ffprobe -report a", "openssl genrsa -out f 2048", "openssl req -x509 -newkey rsa:2048 -keyout f", "openssl rand --out=f 8", "ffmpeg -i a b", "ffmpeg -version",
 	"gh repo clone o/r", "gh -R o/r release download v1", "gh release download", "gh run download 1", "gh gist clone 1", "gh repo --help clone o/r",
@@ -192,13 +192,13 @@ func TestInterpretersWithAVersion(t *testing.T) {
 	}
 }
 
-// TestOutputFormsAgainstTheRealPrograms runs sort, uniq, shuf and iconv with
+// TestOutputFormsAgainstTheRealPrograms runs sort, uniq, shuf, iconv and xxd with
 // random words: whenever a file appears or changes, the command must ask, alone
 // and next to git. Usual forms that only print must run.
 func TestOutputFormsAgainstTheRealPrograms(t *testing.T) {
 	for _, cmd := range []string{
 		"sort", "sort a", "sort -k2,2n -t , a b", "sort -t: -k3 a", "sort -rnu", "sort --reverse --key=2 a", "sort -c a", "sort --check=quiet a", "sort -S 1M --parallel=2 a", "gsort -h", "sort --sort version a",
-		"uniq", "uniq -c", "uniq a", "uniq -f 1 a", "uniq -cf1 a", "uniq --skip-fields 1 a", "uniq --group=both a", "uniq -", "uniq -w 3 -", "shuf a", "shuf -n 1 a", "shuf -i 1-9 -n1", "shuf -e a b c", "iconv -f latin1 -t utf-8 a", "iconv -l", "iconv -c -t ascii//TRANSLIT a b",
+		"uniq", "uniq -c", "uniq a", "uniq -f 1 a", "uniq -cf1 a", "uniq --skip-fields 1 a", "uniq --group=both a", "uniq -", "uniq -w 3 -", "shuf a", "shuf -n 1 a", "shuf -i 1-9 -n1", "shuf -e a b c", "iconv -f latin1 -t utf-8 a", "iconv -l", "iconv -c -t ascii//TRANSLIT a b", "xxd a", "xxd -c 8 a", "xxd -r -p a", "xxd -n x -g1 a", "xxd -ps a", "xxd -",
 	} {
 		for _, c := range []string{cmd, "git log | " + cmd, "for i in 1 2; do git status | " + cmd + "; done"} {
 			if d := judgeIn(t, c, "", nil, nil); d.Action != ActionAllow {
@@ -207,7 +207,7 @@ func TestOutputFormsAgainstTheRealPrograms(t *testing.T) {
 		}
 	}
 	for _, cmd := range []string{
-		"sort -T d a", "sort --compress-program=x a", "sort --files0-from=a", "sort --random-source=a", "sort -no f a", "sort -t -o f", "sort a -- -o f", "sort --o=f a", "uniq -- a b", "uniq -- -c a", "uniq - f", "uniq +1 a", "uniq -1 a", "uniq --skip-f 1 a", "uniq a -c b", "uniq ''  f", "shuf --output f a", "iconv a -of", "iconv --out f a", "iconv -cof a",
+		"sort -T d a", "sort --compress-program=x a", "sort --files0-from=a", "sort --random-source=a", "sort -no f a", "sort -t -o f", "sort a -- -o f", "sort --o=f a", "uniq -- a b", "uniq -- -c a", "uniq - f", "uniq +1 a", "uniq -1 a", "uniq --skip-f 1 a", "uniq a -c b", "uniq ''  f", "shuf --output f a", "iconv a -of", "iconv --out f a", "iconv -cof a", "xxd a b", "xxd -ps a f", "xxd -cols 8 a", "xxd -c8 -- a f", "xxd - f", "xxd $X", "xxd -frob a",
 		"sort *", "uniq $X", "shuf {a,-of}", "iconv \"$X\" a", "sort $(ls)",
 	} {
 		if d := judgeIn(t, cmd, "", nil, nil); d.Action != ActionAsk {
@@ -220,6 +220,7 @@ func TestOutputFormsAgainstTheRealPrograms(t *testing.T) {
 		"uniq":  "-f -f1 -s 1 2 -w -c -d -cf --skip-fields --skip-fields=1 --skip-f --group --group=both --all-repeated -- - a b f -1 +1 -D -z -u -cw1 --count",
 		"shuf":  "-o -of -eo -zof -e -n -n1 1 --output --output=f --out=f -- - a b f -i 1-3 -i1-3 --echo --head-count --head-count=1 --input-range=1-3 -z -zn2",
 		"iconv": "-o -of -co -cof -f -t utf-8 -futf-8 -tlatin1 -c -s -l --output --output=f --out f --outp=f --from-code --from-code=utf-8 --to-code=utf-8 -- - a b --verbose --silent",
+		"xxd":   "-a -b -C -c -c8 -cols -d -e -E -g -g1 -h -i -l -l2 -len -n -name -o -off -p -ps -plain -postscript -r -s -s1 -seek -t -u -v -R -Rnever -rp -autoskip -bits -include -revert 1 2 never -- - a b f +1 -1",
 	}
 	secs, _ := strconv.Atoi(os.Getenv("RATCHET_OUTPUT_SECONDS"))
 	if secs == 0 {

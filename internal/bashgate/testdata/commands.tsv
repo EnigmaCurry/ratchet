@@ -125,6 +125,10 @@ run	go vet ./... && go test ./...
 run	go mod tidy
 run	gofmt -l .
 run	gofmt -w internal/x.go
+run	yq .a cfg
+ask	yq -i .a=1 cfg
+run	xxd a.bin
+ask	xxd a.bin cfg
 run	CGO_ENABLED=0 go build -o bin/x ./cmd/x
 ask	GOOS=linux GOARCH=arm64 go build ./...
 ask	GOFLAGS=-mod=mod go test ./...

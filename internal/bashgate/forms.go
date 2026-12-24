@@ -53,6 +53,33 @@ func checkLess(prog string, args []parsedWord) cardtext.Text {
 	return none
 }
 
+var (
+	xxdOption      = regexp.MustCompile(`^-(?:[abCdeEhiprtuv]|ps|plain|[cglos][0-9]+)$`)
+	xxdValueOption = regexp.MustCompile(`^-[cglnosR]$`)
+)
+
+// checkXXD is for writesInSomeForm: xxd IN OUT writes OUT, and behind IN it reads no
+// options (xxd a -p writes -p).
+func checkXXD(args []parsedWord) cardtext.Text {
+	isValue := false
+	for i, w := range args {
+		switch {
+		case !isFixedWord(w):
+			return say("xxd with a variable or wildcard (%s) that could make it write files", word(w.text))
+		case isValue:
+			isValue = false
+		case xxdValueOption.MatchString(w.text):
+			isValue = true
+		case xxdOption.MatchString(w.text):
+		case strings.HasPrefix(w.text, "-") && w.text != "-":
+			return say("xxd with %s, which is not on the gate's list of options that write no files", word(w.text))
+		case i+1 < len(args):
+			return say("xxd with two file names, which writes files")
+		}
+	}
+	return none
+}
+
 var optionFormTables = map[string]optionForms{
 	"fd":           {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
 	"fdfind":       {kind: classStarter, short: "xX", valued: "dEteSocjC", long: "--exec --exec-batch"},
@@ -66,6 +93,7 @@ var optionFormTables = map[string]optionForms{
 	"gprof":        {kind: classWriter, short: "s", valued: "AbCdeEfFIJkmnNOpPqQ", long: "--sum"},
 	"journalctl":   {kind: classWriter, long: "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files"},
 	"eslint":       {kind: classWriter, short: "o", valued: "cf", long: "--fix --output-file"},
+	"yq":           {kind: classWriter, short: "is", valued: "opI", long: "--inplace --in-place --split-exp"}, // both programs of that name
 	"setterm":      {kind: classWriter, long: "dump append", single: true},
 	"openssl": {kind: classWriter, single: true, starts: true,
 		long:  "out reqout respout keyout sess_out keylogfile writerand CAcreateserial CAserial certsout certout cacertsout extracertsout chainout srvcertout new x509 precert secret config engine msgfile provider-path",
@@ -378,6 +406,9 @@ func writesInSomeForm(prog string, words []parsedWord) cardtext.Text {
 			return none
 		}
 		return say("%s in a form that is not on the gate's list of those that only read, so it can change the files of the system", progText(prog))
+	}
+	if prog == "xxd" {
+		return checkXXD(words[1:])
 	}
 	if prog == "openssl" {
 		if len(words) == 1 {

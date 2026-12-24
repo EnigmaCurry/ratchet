@@ -21,7 +21,7 @@ import (
 // formCommandNames are the beginnings of commands that need an exact rule in some
 // of their forms only.
 func formCommandNames() []string {
-	names := []string{"cargo", "crontab", "ip", "kubectl", "sqlite3"}
+	names := []string{"cargo", "crontab", "ip", "kubectl", "sqlite3", "xxd"}
 	add := func(prog string) {
 		names = append(names, prog)
 		for alias, of := range programAliases {
