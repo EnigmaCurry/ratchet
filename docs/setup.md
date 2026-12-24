@@ -738,6 +738,47 @@ does not protect the volume of an idle Pod, which has no container.
 the Pods only, so those with an old name stay on the host. Run `ratchet doctor`
 before them, as they delete the database it compares with.
 
+## Left-over database rows
+
+Until 2026-12-24 (commit `56eb5cf`), one request that was cancelled at the wrong moment could switch
+off the database's foreign keys until Ratchet was restarted. A Pod or bot deleted
+in that time left its rows behind: bots, messages, schedules and others. Newer
+versions no longer do this, but do not remove what is there already.
+
+`ratchet doctor` counts such rows, per table, in a `db-orphans` line:
+
+```text
+[WARN] db-orphans             bots: 1 row of 1 deleted Pod; messages: 12 rows of 1 deleted Pod. ...
+```
+
+It prints numbers and table names only, reads the database without changing it,
+also beside a running server, and gives up after 10 seconds. It never fails for
+what it finds. Ratchet has no command that removes these rows. An `INFO` line
+counts messages that a deleted Pod sent to one that exists: those are in use.
+Another one names tables that a newer schema links in a way the check does not
+know, so that it could not check them in full.
+
+No left-over row makes a bot run: a left-over webhook answers 404, a schedule does
+not run, and a bot's message search does not return left-over messages. If the Pod
+of a deleted bot still exists, the bot's webhooks stay in the Pod's webhook list and
+keep their names, so that a new webhook cannot have one of them, and its open command
+approvals are still counted there. Deleting such a webhook from the Pod's webhook
+list removes it.
+
+The text of left-over rows is still in the database file and its backups, that of
+messages also in its search index, and some of it can be read by whoever has the
+file:
+
+- **of a plain Pod:** everything, such as messages, system prompts, webhook secrets
+  and the environment values of its bots;
+- **of an encrypted Pod:** what Ratchet does not encrypt there either, such as
+  webhook secrets, webhook prompt templates and the system prompts of its bots.
+  Messages and environment values stay encrypted.
+
+If doctor reports left-over rows, replace the webhook secrets that deleted Pods and
+bots shared with other services, and the keys and passwords that were in the
+environment of the bots of deleted plain Pods.
+
 ## Optional services
 
 - **Speech-to-text:** set `RATCHET_ENABLE_TRANSCRIBE=true` to deploy the GPU

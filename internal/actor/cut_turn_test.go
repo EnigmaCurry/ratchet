@@ -257,14 +257,15 @@ func TestArchiveRightAfterCompletion(t *testing.T) {
 	waitFor(t, func() bool { return !h.isRunning(eng, task.ID) }, "the turn to end")
 	h.noQueued(t, task.ID)
 	h.noQueued(t, bot.ID)
+	log := h.log(t, task.ID)
 	answers := 0
-	for _, m := range h.log(t, task.ID) {
+	for _, m := range log {
 		if m.Role == "tool" {
 			answers++
 		}
 	}
-	if answers != 1 {
-		t.Errorf("%d answers to the one tool call", answers)
+	if calls, _, _ := model.UnansweredToolCalls(log); answers != 1 || len(calls) != 0 {
+		t.Errorf("%d answers to the one tool call, open: %+v", answers, calls)
 	}
 }
 

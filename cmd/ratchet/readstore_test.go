@@ -124,7 +124,7 @@ func TestReadCommandsBesideAServer(t *testing.T) {
 				t.Errorf("%s: exit status %d", name, rc)
 			}
 		}
-		for _, check := range []string{"fido-auth", "llm"} {
+		for _, check := range []string{"fido-auth", "llm", orphanRowsCheck} {
 			if status, detail := doctorStatus(t, cfg, check); status == "FAIL" || strings.Contains(detail, "not") {
 				t.Errorf("doctor: %s %s %s", check, status, detail)
 			}

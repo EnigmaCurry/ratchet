@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 // TestCompleteTask: the task is closed, its schedules and its turn's event are over and
@@ -64,4 +65,44 @@ func TestCompleteTask(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestCompleteTaskStoresSealed: of an encrypted Pod, the result, the messages and the
+// parent's event are sealed in the database and read back as they were. The event is
+// one that waits for "resume hops": its message is not stored yet, so nothing has
+// rewritten its payload. The tool's answer keeps the ID of its call.
+func TestCompleteTaskStoresSealed(t *testing.T) {
+	bothPods(t, func(t *testing.T, s *SQLiteStore, pod model.Pod) {
+		ctx := context.Background()
+		bot := mustCreateBot(t, s, pod.ID, "b")
+		task := mustCreateTask(t, s, bot, "one")
+		if _, err := s.CompleteTask(ctx, model.TaskCompletion{TaskID: task.ID, Result: "RESULT",
+			Event:    model.MailboxEvent{ID: "wake", BotID: bot.ID, PodID: pod.ID, EventType: model.EventTaskEvent, Status: model.MailboxPausedHopLimit, Payload: []byte(testPayload), CreatedAt: time.Now()},
+			Messages: []model.Message{{BotID: task.ID, PodID: pod.ID, Role: "tool", Content: "answer", ToolCallID: "call-1"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for what, query := range map[string]string{
+			"result": `SELECT task_result FROM bots WHERE kind = 'task'`,
+			"event":  `SELECT payload_json FROM mailbox_events`,
+			"answer": `SELECT content FROM messages`,
+		} {
+			var raw string
+			if err := s.db.QueryRow(query).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			if vault.IsEncryptedPodText(raw) != pod.Encrypted {
+				t.Errorf("the %s is stored as %q, encrypted Pod: %v", what, raw, pod.Encrypted)
+			}
+		}
+		if got, err := s.GetBot(ctx, task.ID); err != nil || got.TaskResult != "RESULT" {
+			t.Errorf("result read back: %q, %v", got.TaskResult, err)
+		}
+		if evs, err := s.ListPausedMailbox(ctx, bot.ID); err != nil || len(evs) != 1 || string(evs[0].Payload) != testPayload {
+			t.Errorf("event read back: %+v, %v", evs, err)
+		}
+		if log := logOf(t, s, task.ID); len(log) != 1 || log[0].Content != "answer" || log[0].ToolCallID != "call-1" {
+			t.Errorf("answer read back: %+v", log)
+		}
+	})
 }
