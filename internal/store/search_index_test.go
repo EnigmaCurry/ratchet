@@ -193,6 +193,8 @@ func TestOpenRepairsSearchIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	insert(secretBot.ID, secret.ID, "plain text of an encrypted Pod")
+	insert(secretBot.ID, pod.ID, "plain text of a bot in an encrypted Pod")
+	insert(bot.ID, secret.ID, "plain text in an encrypted Pod of a bot elsewhere")
 	insert(secretBot.ID, secret.ID, "enc:v1:abc")
 	insert(bot.ID, pod.ID, "enc:v1:abc")
 	s.Close()
@@ -202,6 +204,9 @@ func TestOpenRepairsSearchIndex(t *testing.T) {
 	defer s.Close()
 	if n := countRows(t, s, `SELECT count(*) FROM messages_fts`); n != lost+2 {
 		t.Errorf("%d in the search index, want %d", n, lost+2)
+	}
+	if added, removed, err := s.repairSearchIndex(ctx); added != 0 || removed != 0 || err != nil {
+		t.Errorf("a repair with nothing to index: %d, %d, %v", added, removed, err)
 	}
 }
 
