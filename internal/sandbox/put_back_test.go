@@ -351,6 +351,27 @@ func TestPutBackKnowsWhatIsStored(t *testing.T) {
 	})
 }
 
+// TestStoredLimitsAreApplied: a save that changes no limits applies them after it, when
+// another one can have stored others.
+func TestStoredLimitsAreApplied(t *testing.T) {
+	b := newLimitsBench(t)
+	b.start(b.a)
+	if _, err := b.change(b.a, 2, 1024); err != nil {
+		t.Fatal(err)
+	}
+	b.stored(withLimits(b.a, 2, 1024))
+	if err := b.m.ApplyPodLimits(context.Background(), b.a); err != nil {
+		t.Fatal(err)
+	}
+	b.has("applied", b.a, 2, 1024)
+	broken := errors.New("the disk is full")
+	b.m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return b.a, broken })
+	if err := b.m.ApplyPodLimits(context.Background(), b.a); !errors.Is(err, broken) {
+		t.Error(err)
+	}
+	b.has("not known", b.a, 2, 1024)
+}
+
 // TestLateCapOfAnUncappedContainer: the engine cannot take one away. The container is
 // replaced as soon as it is idle, and the log says once that it waits for that.
 func TestLateCapOfAnUncappedContainer(t *testing.T) {

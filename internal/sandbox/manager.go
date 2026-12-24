@@ -4973,6 +4973,11 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	defer unlock()
 	ctx, cancel := limitsTime(ctx)
 	defer cancel()
+	// Others can have been stored since the caller did.
+	pod, _, err := m.storedLimits(ctx, pod)
+	if err != nil {
+		return err
+	}
 	m.settleFirstLocked(ctx, ps, pod)
 	return m.applyPodLimitsLocked(ctx, ps, pod)
 }
