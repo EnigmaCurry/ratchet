@@ -222,3 +222,21 @@ func (b *limitsBench) failedChangeIsSettled() {
 	b.m.reapPod(context.Background(), b.m.getPodState(podKey(b.a)))
 	b.counts("known again", b.a, 1, 512)
 }
+
+// TestUpdateForNobodyIsNotSent: one whose time is over before it is sent leaves nothing
+// open, so the Pod need not count with it.
+func TestUpdateForNobodyIsNotSent(t *testing.T) {
+	b := newLimitsBench(t)
+	b.start(b.a)
+	b.f.requestHook = func(_, path string) int {
+		t.Errorf("the engine is asked: %s", path)
+		return 0
+	}
+	over, end := context.WithCancel(context.Background())
+	end()
+	late, err := b.m.docker.UpdateContainerResources(over, containerOf(b.m, b.a), ContainerResourcesUpdate{NanoCPUs: 2e9})
+	if late != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("late %v, %v", late, err)
+	}
+	b.has("as before", b.a, 1, 512)
+}
