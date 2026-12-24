@@ -153,7 +153,7 @@ import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 import { podSlugProblem, POD_SLUG_INPUT_PATTERN, POD_SLUG_MAX_LEN, POD_SLUG_RULE } from "/podslug.js";
-import { limitHint, syncLimitHints } from "/podlimits.js";
+import { limitHint, stepFor, syncLimitHints } from "/podlimits.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -30294,8 +30294,8 @@ function openAdminEditUserModal(userId) {
         ${field("Max Running Pods", `<input type="number" name="max_running_pods" min="0" value="${Number(u.max_running_pods) || 0}">`)}
       </div>
       <div class="field-row">
-        ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="${Number(u.max_total_cpus) % 0.5 ? "any" : 0.5}" value="${Number(u.max_total_cpus) || 0}">`)}
-        ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="${Number(u.max_total_memory_mb) % 256 ? "any" : 256}" value="${Number(u.max_total_memory_mb) || 0}">`)}
+        ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="${stepFor(u.max_total_cpus, 0.5)}" value="${Number(u.max_total_cpus) || 0}">`)}
+        ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="${stepFor(u.max_total_memory_mb, 256)}" value="${Number(u.max_total_memory_mb) || 0}">`)}
       </div>
     </form>
     <div id="admin-edit-user-grants" class="admin-section" style="display:none; margin-top:14px"></div>`;
@@ -30426,7 +30426,7 @@ async function saveAdminEditUser(form) {
     max_total_memory_mb: Math.max(0, parseInt(String(fd.get("max_total_memory_mb") || "0"), 10) || 0),
   };
   // A quota that is as it was is not sent: a number can be too large for JavaScript to keep.
-  for (const name of ["max_total_cpus", "max_total_memory_mb"]) {
+  for (const name of ["max_pods", "max_running_pods", "max_total_cpus", "max_total_memory_mb"]) {
     const input = form.querySelector(`[name="${name}"]`);
     if (input && input.value === input.defaultValue) delete body[name];
   }

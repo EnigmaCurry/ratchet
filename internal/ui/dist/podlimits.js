@@ -49,3 +49,12 @@ export function syncLimitHints(root, pods, me) {
     if (el.textContent !== text) el.textContent = text;
   }
 }
+
+// stepFor is the step attribute of a number field that shows value. One that is not a
+// multiple of step would keep the browser from sending the form, so it gets "any", as does
+// one too large for JavaScript to keep: the browser goes by the text in the field, and
+// String(2 ** 63) is "9223372036854776000", which is another number.
+export function stepFor(value, step) {
+  const v = Number(value) || 0;
+  return Math.abs(v) <= Number.MAX_SAFE_INTEGER && v % step === 0 ? String(step) : "any";
+}
