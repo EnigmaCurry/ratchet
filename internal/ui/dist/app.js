@@ -30047,11 +30047,10 @@ function reconcileLLMShareModalInPlace(bodyEl, modelRowId, modal, modelLabel, gr
     }
   }
 
-  // Reconcile active grants in server order without moving existing focused or
-  // kept removed rows: place each newly inserted row right after the preceding
-  // active row (or before the next existing active row when inserting first),
-  // skipping any removed rows so active DOM order always matches API order.
-  let lastActiveRow = null;
+  // Reconcile active grants so that after every pass, active DOM rows are
+  // strictly in API order while NEVER moving a row containing
+  // document.activeElement (or any kept removed row).
+  const orderedActive = [];
   for (let i = 0; i < grants.length; i++) {
     const g = grants[i];
     const uid = g.grantee_user_id;
@@ -30062,26 +30061,66 @@ function reconcileLLMShareModalInPlace(bodyEl, modelRowId, modal, modelLabel, gr
       row = parseHTMLFragmentElement(renderShareGrantRowHTML(g));
       if (!row) continue;
       wireShareGrantRowEvents(bodyEl, row, modelRowId, modal);
-      if (lastActiveRow && typeof listEl.insertBefore === "function") {
-        listEl.insertBefore(row, lastActiveRow.nextElementSibling || null);
-      } else {
-        let nextActive = null;
-        for (let j = i + 1; j < grants.length; j++) {
-          const cand = existingByUID.get(grants[j].grantee_user_id);
-          if (cand && (!cand.dataset || cand.dataset.grantRemoved !== "1")) {
-            nextActive = cand;
-            break;
-          }
-        }
-        if (nextActive && typeof listEl.insertBefore === "function") {
-          listEl.insertBefore(row, nextActive);
-        } else if (typeof listEl.appendChild === "function") {
-          listEl.appendChild(row);
-        }
-      }
       existingByUID.set(uid, row);
     }
-    lastActiveRow = row;
+    orderedActive.push(row);
+  }
+
+  const listIndexOf = (node) => {
+    const kids = listEl.children;
+    if (!kids) return -1;
+    for (let k = 0; k < kids.length; k++) {
+      if (kids[k] === node) return k;
+    }
+    return -1;
+  };
+
+  if (orderedActive.length > 0) {
+    const ae = typeof document !== "undefined" ? document.activeElement : null;
+    let anchorIdx = -1;
+    if (ae) {
+      for (let i = 0; i < orderedActive.length; i++) {
+        const r = orderedActive[i];
+        if (listIndexOf(r) >= 0 && typeof r.contains === "function" && r.contains(ae)) {
+          anchorIdx = i;
+          break;
+        }
+      }
+    }
+    if (anchorIdx < 0) {
+      for (let i = 0; i < orderedActive.length; i++) {
+        if (listIndexOf(orderedActive[i]) >= 0) {
+          anchorIdx = i;
+          break;
+        }
+      }
+    }
+    if (anchorIdx < 0) {
+      for (const row of orderedActive) {
+        if (typeof listEl.appendChild === "function") listEl.appendChild(row);
+      }
+    } else {
+      for (let i = anchorIdx - 1; i >= 0; i--) {
+        const row = orderedActive[i];
+        const next = orderedActive[i + 1];
+        const rowPos = listIndexOf(row);
+        const nextPos = listIndexOf(next);
+        if (rowPos < 0 || rowPos > nextPos) {
+          if (typeof listEl.insertBefore === "function") listEl.insertBefore(row, next);
+        }
+      }
+      for (let i = anchorIdx + 1; i < orderedActive.length; i++) {
+        const row = orderedActive[i];
+        const prev = orderedActive[i - 1];
+        const rowPos = listIndexOf(row);
+        const prevPos = listIndexOf(prev);
+        if (rowPos < 0 || rowPos < prevPos) {
+          if (typeof listEl.insertBefore === "function") {
+            listEl.insertBefore(row, prev.nextElementSibling || null);
+          }
+        }
+      }
+    }
   }
 
   const emptyEl = bodyEl.querySelector("#llm-share-empty-state");

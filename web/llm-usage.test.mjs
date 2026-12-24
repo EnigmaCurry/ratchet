@@ -975,3 +975,224 @@ test("Share dialog announces polite plain-text hint when a dirty field hides a n
   bobInput.dispatch("input");
   assert.equal(hintEl.hidden, true, "hint clears once user matches server value");
 });
+
+test("Share dialog counterexample 2: revoke dirty charlie -> share dave -> re-share charlie restores API order without moving focused row", async () => {
+  const mkGrant = (id, name, lim = 1000) => ({
+    grantee_user_id: id,
+    grantee_username: name,
+    grantee_display_name: name,
+    bot_count: 0,
+    token_limit: lim,
+    budget_period: "day",
+    period_used_tokens: 0,
+    created_at: "2026-06-10T00:00:00Z",
+  });
+  const h = createShareModalHarness(
+    [mkGrant("u-alice", "alice"), mkGrant("u-charlie", "charlie")],
+    [{ id: "u-dave", username: "dave", display_name: "dave" }],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const aliceRow = h.modal.querySelector('[data-grant-user-id="u-alice"]');
+  const aliceInput = aliceRow.querySelector('[data-budget-limit-for="u-alice"]');
+  const charlieInput = h.modal.querySelector('[data-budget-limit-for="u-charlie"]');
+
+  // Dirty charlie, focus alice.
+  charlieInput.value = "7777";
+  charlieInput.dispatch("input");
+  aliceInput.focus();
+
+  // Spy on insertBefore to prove focused aliceRow is never moved.
+  const listEl = h.modal.querySelector(".llm-share-grant-list");
+  const movedNodes = [];
+  const origInsertBefore = listEl.insertBefore.bind(listEl);
+  listEl.insertBefore = (child, ref) => {
+    movedNodes.push(child);
+    return origInsertBefore(child, ref);
+  };
+
+  // 1. Revoke charlie elsewhere -> charlie kept as removed.
+  h.state.grantsResp = {
+    grants: [mkGrant("u-alice", "alice")],
+    users: [
+      { id: "u-charlie", username: "charlie", display_name: "charlie" },
+      { id: "u-dave", username: "dave", display_name: "dave" },
+    ],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+
+  // 2. Share dave elsewhere -> [alice, dave, charlie(removed)].
+  h.state.grantsResp = {
+    grants: [mkGrant("u-alice", "alice"), mkGrant("u-dave", "dave")],
+    users: [{ id: "u-charlie", username: "charlie", display_name: "charlie" }],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+
+  // 3. Re-share charlie elsewhere -> API order [alice, charlie, dave].
+  h.state.grantsResp = {
+    grants: [mkGrant("u-alice", "alice"), mkGrant("u-charlie", "charlie"), mkGrant("u-dave", "dave")],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+
+  const activeOrder = listEl
+    .querySelectorAll(".llm-share-grant-row")
+    .filter((r) => r.dataset.grantRemoved !== "1")
+    .map((r) => r.dataset.grantUserId);
+  assert.deepEqual(activeOrder, ["u-alice", "u-charlie", "u-dave"], "active DOM order must equal API order after re-share");
+  assert.ok(!movedNodes.includes(aliceRow), "focused alice row must never be moved");
+  assert.strictEqual(h.activeElement, aliceInput, "focus must remain on alice input");
+  assert.equal(charlieInput.value, "7777", "re-shared charlie draft preserved");
+});
+
+test("Share dialog reconciliation property test: 300 seeded random sequences preserve API order, row integrity, and focused node identity", async () => {
+  const allUsers = [
+    { id: "u-alice", username: "alice", display_name: "Alice" },
+    { id: "u-bob", username: "bob", display_name: "Bob" },
+    { id: "u-charlie", username: "charlie", display_name: "Charlie" },
+    { id: "u-dave", username: "dave", display_name: "Dave" },
+    { id: "u-erin", username: "erin", display_name: "Erin" },
+    { id: "u-frank", username: "frank", display_name: "Frank" },
+  ];
+  const mkGrant = (u, lim, per) => ({
+    grantee_user_id: u.id,
+    grantee_username: u.username,
+    grantee_display_name: u.display_name,
+    bot_count: 0,
+    token_limit: lim,
+    budget_period: lim > 0 ? per : "",
+    period_used_tokens: 0,
+    created_at: "2026-06-10T00:00:00Z",
+  });
+
+  // Deterministic Mulberry32 PRNG.
+  let seed = 0x2052026;
+  const rand = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+
+  const SEQUENCES = 300;
+  const STEPS_PER_SEQ = 20;
+
+  for (let seq = 0; seq < SEQUENCES; seq++) {
+    const serverGrants = new Map();
+    for (const u of allUsers) {
+      if (rand() < 0.5) serverGrants.set(u.id, { lim: 1000, per: "day" });
+    }
+    const buildResp = () => {
+      const grants = [];
+      const users = [];
+      for (const u of allUsers) {
+        const g = serverGrants.get(u.id);
+        if (g) grants.push(mkGrant(u, g.lim, g.per));
+        else users.push(u);
+      }
+      return { grants, users };
+    };
+
+    const init = buildResp();
+    const h = createShareModalHarness(init.grants, init.users);
+    h.sb.openLLMModelSharingModal("m1");
+    await new Promise((r) => setImmediate(r));
+
+    const listEl = h.modal.querySelector(".llm-share-grant-list");
+    let movedThisStep = [];
+    const origInsert = listEl.insertBefore.bind(listEl);
+    listEl.insertBefore = (child, ref) => {
+      movedThisStep.push(child);
+      return origInsert(child, ref);
+    };
+    const origAppend = listEl.appendChild.bind(listEl);
+    listEl.appendChild = (child) => {
+      movedThisStep.push(child);
+      return origAppend(child);
+    };
+
+    for (let step = 0; step < STEPS_PER_SEQ; step++) {
+      const op = Math.floor(rand() * 7);
+      const u = pick(allUsers);
+      const existingRow = listEl.querySelector(`[data-grant-user-id="${u.id}"]`);
+
+      if (op === 0) {
+        // Share or re-share on server
+        serverGrants.set(u.id, { lim: Math.floor(rand() * 5) * 1000, per: rand() < 0.5 ? "day" : "month" });
+      } else if (op === 1) {
+        // Revoke on server
+        serverGrants.delete(u.id);
+      } else if (op === 2 && serverGrants.has(u.id)) {
+        // Update budget on server
+        serverGrants.set(u.id, { lim: (1 + Math.floor(rand() * 9)) * 1111, per: rand() < 0.5 ? "day" : "month" });
+      } else if (op === 3 && existingRow) {
+        // Dirty or revert an input in the DOM
+        const inp = existingRow.querySelector(`[data-budget-limit-for="${u.id}"]`);
+        if (inp) {
+          inp.value = rand() < 0.7 ? String(100 + Math.floor(rand() * 9000)) : (inp.dataset.serverValue || "");
+          inp.dispatch("input");
+        }
+      } else if (op === 4 && existingRow && existingRow.dataset.grantRemoved === "1") {
+        // Dismiss a kept removed row
+        const dis = existingRow.querySelector(`[data-llm-dismiss-removed="${u.id}"]`);
+        if (dis) dis.dispatch("click");
+      } else if (op === 5 && existingRow) {
+        // Move focus onto this row's input
+        const inp = existingRow.querySelector(`[data-budget-limit-for="${u.id}"]`);
+        if (inp) inp.focus();
+      } else if (op === 6) {
+        // Multi-mutation burst before reconcile (e.g. revoke one + share another)
+        const u2 = pick(allUsers);
+        if (rand() < 0.5) serverGrants.delete(u.id);
+        else serverGrants.set(u.id, { lim: 2500, per: "day" });
+        if (rand() < 0.5) serverGrants.set(u2.id, { lim: 3500, per: "month" });
+        else serverGrants.delete(u2.id);
+      }
+
+      // Snapshot focused node & whether its row must stay in the DOM after reconcile.
+      const focusedBefore = h.activeElement;
+      const focusedRowBefore =
+        focusedBefore && typeof focusedBefore.closest === "function"
+          ? focusedBefore.closest(".llm-share-grant-row")
+          : null;
+      const focusedUID = focusedRowBefore ? focusedRowBefore.dataset.grantUserId : "";
+      const focusedRowWillStay = Boolean(
+        focusedRowBefore &&
+        listEl.contains(focusedRowBefore) &&
+        (serverGrants.has(focusedUID) ||
+          (() => {
+            const l = focusedRowBefore.querySelector("[data-budget-limit-for]");
+            const p = focusedRowBefore.querySelector("[data-budget-period-for]");
+            const dirtyL = l && String(l.value ?? "") !== (l.dataset.serverValue ?? "");
+            const dirtyP = p && String(p.value ?? "") !== (p.dataset.serverValue ?? "");
+            return dirtyL || dirtyP;
+          })()),
+      );
+
+      movedThisStep = [];
+      const resp = buildResp();
+      h.state.grantsResp = resp;
+      await h.sb.reloadLLMModelSharingModalBody("m1");
+
+      const allRows = listEl.querySelectorAll(".llm-share-grant-row");
+      const allUIDs = allRows.map((r) => r.dataset.grantUserId);
+      // 1. No duplicate rows.
+      assert.equal(new Set(allUIDs).size, allUIDs.length, `seq=${seq} step=${step}: duplicate rows ${allUIDs}`);
+
+      // 2. Active DOM rows match exact API order (no lost or out-of-order active rows).
+      const activeUIDs = allRows
+        .filter((r) => r.dataset.grantRemoved !== "1")
+        .map((r) => r.dataset.grantUserId);
+      const apiUIDs = resp.grants.map((g) => g.grantee_user_id);
+      assert.deepEqual(activeUIDs, apiUIDs, `seq=${seq} step=${step}: active DOM order != API order`);
+
+      // 3. Focused row (when still present) was NEVER moved and kept exact DOM node identity.
+      if (focusedRowWillStay) {
+        assert.ok(!movedThisStep.includes(focusedRowBefore), `seq=${seq} step=${step}: focused row ${focusedUID} was moved`);
+        assert.strictEqual(h.activeElement, focusedBefore, `seq=${seq} step=${step}: focused node identity changed for ${focusedUID}`);
+      }
+    }
+  }
+});

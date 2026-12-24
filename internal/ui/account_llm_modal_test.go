@@ -889,6 +889,44 @@ vm.runInContext(codeFromGo, sb);
     assert.equal(bobHint.hidden, false);
     assert.equal(bobHint.textContent, "Changed elsewhere to 8,888 per day");
   }
+
+  // #205 R3 Item 1: Counterexample 2 — revoke dirty row, share later user, re-share dirty row ->
+  // active DOM order MUST equal API order without moving the focused row.
+  {
+    const daveLim = activeModal.querySelector('[data-budget-limit-for="u-dave"]');
+    const bobLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const bobRow = activeModal.querySelector('[data-grant-user-id="u-bob"]');
+    daveLim.value = "9123";
+    daveLim.dispatch("input");
+    bobLim.focus();
+
+    // Revoke dave elsewhere (kept removed), share erin (after bob), then re-share dave (between bob and erin).
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-erin", grantee_username: "erin", grantee_display_name: "Erin", bot_count: 0, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-dave", username: "dave", display_name: "Dave" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-erin", grantee_username: "erin", grantee_display_name: "Erin", bot_count: 0, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    const activeIDs = activeModal.querySelectorAll(".llm-share-grant-row")
+      .filter((r) => r.dataset.grantRemoved !== "1")
+      .map((r) => r.dataset.grantUserId);
+    assert.deepEqual(activeIDs, ["u-bob", "u-dave", "u-erin"], "active DOM order must match API order after re-share");
+    assert.strictEqual(focusedEl, bobLim, "focused bob input must stay focused");
+    assert.strictEqual(activeModal.querySelector('[data-grant-user-id="u-bob"]'), bobRow, "bob row identity unchanged");
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);
