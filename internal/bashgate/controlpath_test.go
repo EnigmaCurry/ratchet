@@ -169,6 +169,11 @@ func TestWritingNextToWhatReadsAFolder(t *testing.T) {
 		"cd ~/.config/m[i]se; echo x > config.toml": ActionAsk, "cd ~/.config/?ise; echo x > config.toml": ActionAsk, "cd ~/.config/*; echo x > a": ActionAsk, "cd ~/.config/pnp[m]; echo x > rc": ActionAsk, "cd ~/.config/g[h]; echo x > config.yml": ActionAsk,
 		"cd {a,b}/.git; echo x > config": ActionAsk, `cd ~/.config/"m${U}ise"; echo x > config.toml`: ActionAsk, "cd ~/.config/${U}git; echo x > ignore": ActionAsk, "cd ~/.config/$(echo mise); echo x > a": ActionAsk, "cd ~/.config && cd \"$X\" && echo x > a; mise ls": ActionAsk,
 		"cd .mi${U}se/tasks; echo x > x": ActionAsk, "cd ${U}.mise; echo x > config.toml": ActionAsk, "cd $D/.conf${U}ig/go; echo x > env": ActionAsk, "cd ~/.co${U}nfig/yarn; echo x > x": ActionAsk, "cd $PWD/${U}.webpack; echo x > a": ActionAsk,
+		// Two steps are as one.
+		`cd ~/.config && cd "$X"; echo x > config.toml`: ActionAsk, "cd ~/.config && cd m*; echo x > config.toml": ActionAsk, "cd ~; cd .config; cd ${U}ise; echo x > a": ActionAsk, `cd ~/.config && cd -P "$X" && echo x > a`: ActionAsk, `cd ~/.config; cd "$X"; cd sub; echo x > a`: ActionAsk,
+		"cd ~/.config && cd -P mise && echo x > config.toml": ActionAsk, `cd .git && cd "$X" && echo x > a`: ActionAsk, `cd "$D"; cd .config; cd "$X"; echo x > config.toml`: ActionAsk,
+		"cd .venv/lib/*/site*; echo x > a.pth": ActionAsk, "cd .venv/lib/python3.12; cd *-packages; echo x > a.pth": ActionAsk, "cd .venv/lib/*/*; echo x > a.pth": ActionAllow, `cd "$X"; echo x > model.pth`: ActionAllow, "cd .venv/lib/*/site*; echo x > a.txt": ActionAllow,
+		`cd ~/.config && cd /"$X"; echo x > config.toml`: ActionAllow, "cd /usr/lib/python3/dist*; echo x > a.pth": ActionAsk, `cd src && cd "$X"; echo x > config.toml`: ActionAllow, `cd ~/.config; ls; cd ~/src; cd "$X"; echo x > /tmp/a`: ActionAllow,
 		// Stated limits: nothing in the script says what the folder is.
 		`cd "$X"; echo x > config.toml`: ActionAllow, `cd "$(echo ~/.config/mise)"; echo x > config.toml`: ActionAllow, `cd "$X"; echo x > a; make`: ActionAllow,
 		"cd ~/.config/myapp; echo x > a": ActionAllow, "cd src/*; echo x > a": ActionAllow, "cd $REPO; echo x > a; ls": ActionAllow, "cd ./$D/web; echo x > a": ActionAllow, "cd web*; echo x > a": ActionAllow, "for d in a b; do cd $d; npm test; done": ActionAllow,

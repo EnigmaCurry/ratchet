@@ -4,6 +4,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -58,6 +59,12 @@ var controlNames = map[string]bool{
 
 // pythonFolders are where every python3 start reads the *.pth files, which can hold code.
 var pythonFolders = map[string]bool{"site-packages": true, "dist-packages": true}
+
+// isPythonFolder is for one part of a path, which can hold wildcards. A * alone
+// could be any folder, so it is none.
+func isPythonFolder(c string) bool {
+	return pythonFolders[c] || strings.Trim(c, "*") != "" && (MatchGlob(c, "site-packages") || MatchGlob(c, "dist-packages"))
+}
 
 // controlNamePrefixes are the starts of names that have several endings, such as
 // eslint.config.js, .mjs and .ts.
@@ -224,7 +231,7 @@ func (p *astExtractor) decidesPrograms(full string) bool {
 
 // decidesProgramsText is the same for a folder that is not fixed text.
 func (p *astExtractor) decidesProgramsText(s string) bool {
-	return isToolControlPath(s) || pythonFolders[path.Base(s)] || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
+	return isToolControlPath(s) || isPythonFolder(path.Base(s)) || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
 }
 
 // isGitRepoFile matches the files that make any folder a git repository: git
@@ -264,7 +271,7 @@ func isToolControlPath(p string) bool {
 			c == ".cargo" && !last && strings.HasPrefix(comps[i+1], "config"),
 			c == "gh" && !last && comps[i+1] == "extensions":
 			return true
-		case pythonFolders[c] && !last && strings.HasSuffix(p, ".pth"):
+		case isPythonFolder(c) && !last && strings.HasSuffix(p, ".pth"):
 			return true
 		case c == "hooks" && !last && gitHookNames[comps[i+1]]:
 			return true
@@ -414,9 +421,17 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	}
 	if !ok || strings.HasPrefix(target, "-") {
 		for _, w := range words[1:] {
-			for _, text := range []string{w.text, withStars(w)} {
+			stars := withStars(w)
+			for _, text := range []string{w.text, stars} {
 				if p.decidesProgramsText(text) {
 					p.dirs.add(path.Clean(unknownStart + text))
+				}
+			}
+			if !strings.HasPrefix(stars, "/") { // cd ~/.config && cd "$X"
+				for _, d := range slices.Clone(p.dirs.known) {
+					if full := path.Join(d, stars); p.decidesProgramsText(full) {
+						p.dirs.add(full)
+					}
 				}
 			}
 		}
