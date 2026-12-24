@@ -106,11 +106,18 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 				if p == "~" || strings.HasPrefix(p, "~/") {
 					p = g.home + p[1:]
 				}
-				p = path.Clean(p)
-				for strings.HasPrefix(p, "../") {
-					p = p[len("../"):]
+				spellings := []string{belowAny(p)}
+				from := p
+				if strings.HasPrefix(path.Clean(p), "../") { // ../../proc/self/cwd/a
+					from = "/" + spellings[0]
 				}
-				for _, p := range []string{p, strings.ReplaceAll(p, "%%", "%")} { // ssh writes a % so
+				if to, _, ok := throughProc(from); ok {
+					spellings = append(spellings, belowAny(to))
+				}
+				for _, p := range spellings {
+					spellings = append(spellings, strings.ReplaceAll(p, "%%", "%")) // ssh writes a % so
+				}
+				for _, p := range spellings {
 					if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
 						g.owner = append(g.owner, place)
 					}
@@ -118,6 +125,16 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			}
 		}
 	}
+}
+
+// belowAny cleans a path and leaves out every .. at its start: the program can start in
+// any folder.
+func belowAny(p string) string {
+	p = path.Clean(p)
+	for strings.HasPrefix(p, "../") {
+		p = p[len("../"):]
+	}
+	return p
 }
 
 var quotedPart = regexp.MustCompile(`"[^"]*"|'[^']*'`)

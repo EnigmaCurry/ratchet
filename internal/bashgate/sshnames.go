@@ -2,10 +2,13 @@ package bashgate
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // ---------------------------------------------------------------------------
@@ -27,7 +30,7 @@ const sshDepth = 8
 
 const setsReadVariable = "sets %s, which " + sshVariable + " in the Env of the Pod or the bot reads, so ssh could be given other options or another file"
 
-var anyFileReason = say(sshVariable + " in the Env of the Pod or the bot names a file through a wildcard, a variable or a token, can be given more options by a variable without quotes, or runs a command in $(...), so any file could be the one that ssh reads; its owner can change that there")
+var anyFileReason = say(sshVariable + " in the Env of the Pod or the bot names a file through a wildcard, a variable, a token or a .. below /proc or /dev, can be given more options by a variable without quotes, or runs a command in $(...), so any file could be the one that ssh reads; its owner can change that there")
 
 // sshCommand is what the gate knows of an owner's GIT_SSH_COMMAND.
 type sshCommand struct {
@@ -125,10 +128,11 @@ var (
 
 // variablesInWord finds every NAME of NAME=VALUE at the start of a word, behind a = or a
 // comma (--env=A=1,NAME=1) and behind an option's letters (-DNAME=1, -xeNAME=1, where the
-// letters could be part of the name). cmake writes NAME:TYPE=VALUE.
+// letters could be part of the name). cmake writes NAME:TYPE=VALUE. A program can also take
+// spaces or a + in front, or the dash itself.
 func variablesInWord(w string) (names []string) {
 	add := func(s string) {
-		if m := variableName.FindStringSubmatch(s); m != nil {
+		if m := variableName.FindStringSubmatch(strings.TrimLeft(s, " \t\n+")); m != nil {
 			names = append(names, m[1])
 		}
 	}
@@ -142,7 +146,7 @@ func variablesInWord(w string) (names []string) {
 		case first && strings.HasPrefix(piece, "--"):
 			add(piece[2:])
 		case first && optionStart.MatchString(piece):
-			for i := 2; i < len(piece); i++ {
+			for i := 1; i < len(piece); i++ {
 				add(piece[i:])
 			}
 		default:
@@ -152,6 +156,50 @@ func variablesInWord(w string) (names []string) {
 	}
 }
 
+// commitMessage is an option of git commit whose value is the next word, also behind -a
+// and -q in one word.
+var commitMessage = regexp.MustCompile(`^(?:-[aq]*m|--message)$`)
+
+// onlyMentions finds the words of a git command that are searched for or are a message, so
+// that a NAME= in them sets nothing: git grep, the value of -S and -G of git log, and the
+// one of -m of git commit. Every other word on the line counts.
+func onlyMentions(prog string, words []parsedWord) map[int]bool {
+	only := map[int]bool{}
+	at := findCLISubcommandIndex(prog, words)
+	if prog != "git" || !isImageProgram(words[0].text) || at < 0 || at >= len(words) || !isFixedWord(words[at]) {
+		return only
+	}
+	for i := at + 1; i < len(words); i++ {
+		w := words[i].text
+		value := false                             // the next word is one
+		if w == "--" && words[at].text != "grep" { // only paths come after it
+			break
+		}
+		switch words[at].text {
+		case "grep":
+			only[i] = true
+		case "log":
+			only[i] = strings.HasPrefix(w, "-S") || strings.HasPrefix(w, "-G")
+			value = w == "-S" || w == "-G"
+		case "commit":
+			flags, _, message := strings.Cut(w, "m")
+			only[i] = strings.HasPrefix(w, "--message=") || message && strings.HasPrefix(flags, "-") && strings.Trim(flags[1:], "aq") == ""
+			value = commitMessage.MatchString(w)
+		}
+		if value && i+1 < len(words) {
+			i++
+			only[i] = true
+		}
+	}
+	return only
+}
+
+// isImageProgram: a name alone, or a path in a folder where the image has its programs.
+// ./rg can be a script of the workspace that does something else.
+func isImageProgram(name string) bool {
+	return !strings.Contains(name, "/") || slices.Contains(model.PodPathDirs, path.Dir(name))
+}
+
 // checkVariablesInWords: make, just, systemd-run -E and others hand NAME=VALUE among their
 // words on to what they run. What only prints or finds its words does not. A name that the
 // value has counts for every program. While any variable counts, the others do only for
@@ -159,11 +207,15 @@ func variablesInWord(w string) (names []string) {
 func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 	prog := programName(words)
 	g := p.paths()
-	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) {
+	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep rg", prog) && isImageProgram(words[0].text) {
 		return
 	}
+	mentions := onlyMentions(prog, words)
 	makes := hasField("make gmake just", prog)
 	for i, w := range words[1:] {
+		if mentions[i+1] {
+			continue
+		}
 		for _, name := range variablesInWord(w.text) {
 			if makes || slices.Contains(g.sshReads, name) {
 				p.checkSteersSSH(name)
@@ -171,8 +223,10 @@ func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 		}
 		if makes && !isFixedWord(w) && !cannotBeOption(w) {
 			p.failOpaque(say("runs %s with a word that is not fixed (%s) and could set a variable that "+sshVariable+" in the Env of the Pod or the bot reads", progText(prog), word(w.text)))
-		} else if prog == "just" && words[i].text == "--set" { // just --set PORT 1
+		} else if set, _, _ := strings.Cut(words[i].text, "="); prog == "just" && len(set) > 2 && strings.HasPrefix("--set", set) { // just --set PORT 1, --s PORT 1
 			p.checkSteersSSH(w.text)
+		} else if set, name, _ := strings.Cut(w.text, "="); prog == "just" && len(set) > 2 && strings.HasPrefix("--set", set) { // --set=PORT 1
+			p.checkSteersSSH(name)
 		}
 	}
 }
@@ -187,28 +241,37 @@ func SSHWriteNote(env map[string]string) string {
 	}
 	c := readSSHCommand(value)
 	var note []string
+	add := func(format string, a ...any) { note = append(note, fmt.Sprintf(format, a...)) }
 	if c.untold != "" {
 		why := fmt.Sprintf("names a file through a wildcard, a variable or a %% token, or can be given more options by a variable without quotes (%s)", shorten(c.untold, 60))
 		advice := "write the path out and put double quotes around other variables; $HOME, $PWD and ~ can stay"
 		switch {
+		case nameLeavesLink(c.untold):
+			why, advice = fmt.Sprintf("names a file with a .. below /proc or /dev, which can lead anywhere (%s)", shorten(c.untold, 60)), "write out the path that it leads to"
 		case c.runs:
 			why, advice = "runs a command in $(…) or backquotes, and the gate cannot tell what that gives to ssh", "write what it gives into the value"
 		case c.inText:
 			advice = "write the name or number itself: double quotes do not help inside of a command that is in quotes already"
 		}
-		note = append(note, fmt.Sprintf("In Rules mode, every command that the gate sees writing a file asks, because %s %s.", sshVariable, why),
-			"What the file tools (write_file, edit_file), git checkout, make and scripts write is not checked.",
-			"To change that, "+advice+".")
+		add("In Rules mode, every command that the gate sees writing a file asks, whatever the allow rules are, because %s %s. To stop the asking, %s.", sshVariable, why, advice)
 	}
-	cd := ""
-	if c.readsOld {
-		cd = ", as every cd does,"
+	sets := ""
+	if c.readsAny {
+		sets = "any variable"
+	} else if len(c.reads) > 0 {
+		sets = shorten(strings.Join(c.reads, " or "), 100)
 	}
-	switch {
-	case c.readsAny:
-		note = append(note, fmt.Sprintf("In Rules mode, a command that sets any variable%s asks, because %s can read it.", cd, sshVariable))
-	case len(c.reads) > 0:
-		note = append(note, fmt.Sprintf("In Rules mode, a command that sets %s%s asks, because %s reads it.", shorten(strings.Join(c.reads, " or "), 100), cd, sshVariable))
+	if sets != "" {
+		if c.readsOld {
+			sets += ", as every cd does,"
+		}
+		add("In Rules mode, a command that sets %s asks, whatever the allow rules are, because %s can read it.", sets, sshVariable)
+		if !c.runs { // the advice is there already
+			add("To stop that, write the number or name itself in the place of the variable.")
+		}
+	}
+	if c.untold != "" {
+		add("What the file tools (write_file, edit_file), git checkout, make and scripts write is not checked.")
 	}
 	return strings.Join(note, " ")
 }
@@ -231,8 +294,12 @@ var (
 	sshHostWord = regexp.MustCompile(`^(?:[][:@,]*%[hnpr])+[][:@,]*$`)
 )
 
-// untoldName reports whether name is a path of which a part is only known when ssh runs.
+// untoldName reports whether name is a path of which a part is only known when ssh runs,
+// or that leaves a link of the kernel with a .. (leavesLink).
 func (c *sshCommand) untoldName(name string) bool {
+	if nameLeavesLink(name) {
+		return true
+	}
 	if !(c.setsHome && strings.HasPrefix(name, "~") || c.setsPWD && strings.HasPrefix(name, "$")) {
 		name = sshKnownStart.ReplaceAllString(name, "$1")
 	}

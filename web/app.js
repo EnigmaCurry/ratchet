@@ -24,7 +24,7 @@ import {
   visibleText,
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
-  bashWritesNoteHTML,
+  envTextareaHTML,
   renderRestoreWarningsHTML,
 } from "/bash-approval.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
@@ -19059,7 +19059,9 @@ function openSVGLightbox(svg) {
 }
 
 function field(label, inputHTML, hint) {
-  return `<div class="field"><label>${esc(label)}</label>${inputHTML}${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+  // The label belongs to the control if the HTML begins with one that has an id.
+  const id = /^\s*<(?:input|select|textarea)\b[^<>]*? id="([\w-]+)"/.exec(inputHTML)?.[1];
+  return `<div class="field"><label${id ? ` for="${id}"` : ""}>${esc(label)}</label>${inputHTML}${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
 }
 
 function tabBar(name, tabs, active) {
@@ -19341,7 +19343,7 @@ function openPodModal(existing, opts = {}) {
               )
             : field(
                 "Environment variables",
-                `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>${bashWritesNoteHTML(p, esc)}`,
+                envTextareaHTML(p, { id: "pod-env", rows: 4, text: objToKV(p.env || {}) }, esc),
                 p.encrypted
                   ? "One KEY=VALUE per line · Encrypted at rest with this Pod's zero-knowledge key"
                   : "One KEY=VALUE per line"
@@ -23132,7 +23134,7 @@ function openBotModal(existing, podId, opts = {}) {
               )
             : field(
                 "Environment variables",
-                `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>${bashWritesNoteHTML(b, esc)}`,
+                envTextareaHTML(b, { id: "bot-env", rows: 3, text: objToKV(b.env || {}) }, esc),
                 pod && pod.encrypted
                   ? "One KEY=VALUE per line · Encrypted at rest with this Pod's zero-knowledge key"
                   : "One KEY=VALUE per line"
