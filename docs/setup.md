@@ -64,7 +64,10 @@ systemctl enable --now ratchet
 
 Run `ratchet doctor` as the service's user: root can also read and write what the
 service cannot. `systemd-run` reads the env file as root, which `sudo -u ratchet`
-could not: `ratchet init` makes it readable only by the user who ran it.
+could not: `ratchet init` makes it readable only by the user who ran it. A
+command that writes, such as `ratchet auth bootstrap`, run as root while there is no
+database yet, creates one that belongs to root and that the service cannot write:
+repeat the `chown` of step 2 then.
 
 For a rootless `systemd --user` service, run these as yourself instead.
 The unit runs `/usr/local/bin/ratchet`, so install the binary there, or add
