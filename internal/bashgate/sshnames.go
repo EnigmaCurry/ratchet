@@ -118,8 +118,25 @@ func (p *astExtractor) checkSteersSSH(name string) {
 	}
 }
 
-// variableInWord finds the NAME of NAME=VALUE at the start of a word or of an option's value.
-var variableInWord = regexp.MustCompile(`^(?:-[A-Za-z]|--?[A-Za-z][A-Za-z0-9-]*=)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*[:?+!]*=`)
+var (
+	variableStart = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)[ \t]*[:?+!]*=`)
+	optionStart   = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9-]*=`)
+)
+
+// variablesInWord finds the NAME of NAME=VALUE at the start of a word, behind an option's
+// letter (-DNAME=1) and behind the = of an option (--setenv=NAME=1, also with one dash).
+func variablesInWord(w string) (names []string) {
+	readings := []string{w}
+	if strings.HasPrefix(w, "-") {
+		readings = []string{w[min(2, len(w)):], w[len(optionStart.FindString(w)):]}
+	}
+	for _, r := range readings {
+		if m := variableStart.FindStringSubmatch(r); m != nil {
+			names = append(names, m[1])
+		}
+	}
+	return names
+}
 
 // checkVariablesInWords: make, just, systemd-run -E and others hand NAME=VALUE among their
 // words on to what they run. What only prints or finds its words does not. While any
@@ -127,13 +144,14 @@ var variableInWord = regexp.MustCompile(`^(?:-[A-Za-z]|--?[A-Za-z][A-Za-z0-9-]*=
 func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 	prog := programName(words)
 	g := p.paths()
-	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) || g.sshReadsAny && !hasField("make gmake just systemd-run", prog) {
+	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) || g.sshReadsAny && !hasField("make gmake just", prog) {
 		return
 	}
 	for i, w := range words[1:] {
-		if m := variableInWord.FindStringSubmatch(w.text); m != nil {
-			p.checkSteersSSH(m[1])
-		} else if hasField("make gmake just", prog) && !isFixedWord(w) && !cannotBeOption(w) {
+		for _, name := range variablesInWord(w.text) {
+			p.checkSteersSSH(name)
+		}
+		if hasField("make gmake just", prog) && !isFixedWord(w) && !cannotBeOption(w) {
 			p.failOpaque(say("runs %s with a word that is not fixed (%s) and could set a variable that "+sshVariable+" in the Env of the Pod or the bot reads", progText(prog), word(w.text)))
 		} else if prog == "just" && words[i].text == "--set" { // just --set PORT 1
 			p.checkSteersSSH(w.text)

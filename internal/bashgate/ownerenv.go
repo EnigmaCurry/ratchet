@@ -84,12 +84,13 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 				if name == "GIT_SSH_COMMAND" {
 					// A \$HOME is only one for the command in quotes, so not before they are read.
 					for _, p := range append(namesInSSH(written), namesInSSH(value)...) {
-						places = append(places, home.Replace(p))
+						q := home.Replace(p)
+						places = append(places, q)
+						if !strings.HasPrefix(q, "/") {
+							places = append(places, "./"+q) // -F "~/$HOME/a" and "$PWD/~/a" name a folder ~
+						}
 						if strings.HasPrefix(p, "~/") || strings.Contains(p, "$") {
 							places = append(places, "./"+p) // ssh takes -F '~/a' and '$HOME/a' as they stand
-						}
-						if rest, ok := strings.CutPrefix(p, "~/"); ok {
-							places = append(places, "./~/"+home.Replace(rest)) // -F "~/$HOME/a"
 						}
 					}
 				}
