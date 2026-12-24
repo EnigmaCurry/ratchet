@@ -1104,6 +1104,80 @@ func TestFirewallAppliesOnlyIfStored(t *testing.T) {
 	}
 }
 
+// firewallCase is a Pod whose stored policy the test sets.
+type firewallCase struct {
+	t      *testing.T
+	m      *SandboxManager
+	f      *fakeDocker
+	stored model.Pod
+}
+
+func newFirewallCase(t *testing.T, policy *model.PodEgressPolicy) *firewallCase {
+	c := &firewallCase{t: t, stored: testPod("a")}
+	c.m, c.f = newTestManager(t, "", nil)
+	c.stored.EgressPolicy = policy
+	c.m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return c.stored, nil })
+	c.use()
+	return c
+}
+
+func (c *firewallCase) use() {
+	c.t.Helper()
+	if err := c.m.EnsurePodResources(context.Background(), c.stored); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// loadsButFails makes the engine load rules and say that it did not.
+func (c *firewallCase) loadsButFails(on bool) {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	c.f.nftLost = on
+}
+
+// has reports whether the Pod's container has policy; id is "" if none runs.
+func (c *firewallCase) has(policy *model.PodEgressPolicy) (id string, has bool, loads int) {
+	c.t.Helper()
+	script, err := BuildNftablesScript(*policy)
+	if err != nil && policy.Mode != model.EgressModeOffline {
+		c.t.Fatal(err)
+	}
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	pod, fw := c.f.containers[PodContainerName(c.stored)], c.f.containers[PodFirewallContainerName(c.stored)]
+	if pod == nil || !pod.running {
+		return "", false, 0
+	}
+	if fw != nil {
+		loads = len(fw.nftScripts)
+	}
+	if internal := c.f.networkInternal[PodNetworkName(c.stored)]; internal || policy.Mode == model.EgressModeOffline {
+		return pod.id, internal && policy.Mode == model.EgressModeOffline, loads
+	}
+	return pod.id, loads > 0 && fw.nftScripts[loads-1] == script, loads
+}
+
+// TestLostFirewallAnswerIsNotTrusted: rules that the engine loaded without saying so are
+// replaced by those of the stored policy at the next use, if it is another one again.
+func TestLostFirewallAnswerIsNotTrusted(t *testing.T) {
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	c := newFirewallCase(t, strict)
+	c.stored.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	c.loadsButFails(true)
+	if _, _, err := c.m.ApplyPodFirewall(context.Background(), c.stored); err == nil {
+		t.Fatal("no error")
+	}
+	c.loadsButFails(false)
+	if _, open, _ := c.has(c.stored.EgressPolicy); !open {
+		t.Fatal("the rules were not loaded")
+	}
+	c.stored.EgressPolicy = strict
+	c.use()
+	if _, has, _ := c.has(strict); !has {
+		t.Error("the container keeps the rules that were taken back")
+	}
+}
+
 // TestTakenBackFirewallIsNotTheOneReadLast: a policy that was stored and read, but could not be
 // applied, is not used while the store cannot be read. A newer one is.
 func TestTakenBackFirewallIsNotTheOneReadLast(t *testing.T) {

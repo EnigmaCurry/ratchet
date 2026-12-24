@@ -127,7 +127,7 @@ func TestRemovalOfAFailedSidecarIsBounded(t *testing.T) {
 				ps := m.getPodState(podKey(pod))
 				ps.mu.Lock()
 				defer ps.mu.Unlock()
-				_, err := m.bootFirewallSidecarLocked(ctx, ps, pod, PodNetworkName(pod), DefaultDockerRuntimeInfo(), model.PodEgressPolicy{Mode: model.EgressModeStandard}, "")
+				_, err := m.bootFirewallSidecarLocked(ctx, ps, pod, PodNetworkName(pod), DefaultDockerRuntimeInfo(), model.PodEgressPolicy{Mode: model.EgressModeStandard})
 				return err
 			}
 			hang.Store(true)

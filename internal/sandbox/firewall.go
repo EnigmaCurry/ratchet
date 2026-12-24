@@ -312,6 +312,18 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 	return checkRootExec(ec, stdout, "nftables load")
 }
 
+// loadFirewallLocked loads the rules of policy into the Pod's sidecar and remembers them as
+// those in force. If that fails, it is not known which are: the engine can have loaded them
+// although its answer did not come. Caller must hold ps.mu.
+func (m *SandboxManager) loadFirewallLocked(ctx context.Context, ps *podState, fwContainerID string, policy model.PodEgressPolicy) error {
+	ps.fwContainerID, ps.fwPolicyJSON = fwContainerID, ""
+	if err := m.loadPodFirewallRules(ctx, fwContainerID, policy); err != nil {
+		return err
+	}
+	ps.fwPolicyJSON = egressPolicyCacheKey(policy)
+	return nil
+}
+
 // podmanResolverDiscoveryScript reads the network resolver configuration from
 // inside the firewall sidecar: only a non-symlink regular file owned by 0:0,
 // capped at 4096 bytes. Podman's aardvark-dns (or a pasta/slirp4netns
@@ -394,7 +406,6 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 	netName string,
 	rt RuntimeInfo,
 	policy model.PodEgressPolicy,
-	policyKey string,
 ) (string, error) {
 	fwName := PodFirewallContainerName(pod)
 	// The sidecar runs as root with NET_ADMIN, so it always runs the
@@ -443,12 +454,10 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 		return "", fmt.Errorf("start firewall container: %w", err)
 	}
 	// Fail closed: load nftables rules BEFORE starting the unprivileged Pod container.
-	if err := m.loadPodFirewallRules(ctx, fwID, policy); err != nil {
+	if err := m.loadFirewallLocked(ctx, ps, fwID, policy); err != nil {
 		discard()
 		return "", err
 	}
-	ps.fwContainerID = fwID
-	ps.fwPolicyJSON = policyKey
 	return fwID, nil
 }
 
@@ -643,10 +652,8 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 		return false, true, nil
 	}
 
-	if err := m.loadPodFirewallRules(ctx, fwInsp.ID, policy); err != nil {
+	if err := m.loadFirewallLocked(ctx, ps, fwInsp.ID, policy); err != nil {
 		return false, false, err
 	}
-	ps.fwContainerID = fwInsp.ID
-	ps.fwPolicyJSON = egressPolicyCacheKey(policy)
 	return true, false, nil
 }
