@@ -31,7 +31,10 @@ func (b *limitsBench) stuckUpdates(stuck func(path string) bool) *stuckUpdates {
 		s.open += n
 		s.sent += max(n, 0)
 		s.mu.Unlock()
-		s.moved <- struct{}{}
+		select {
+		case s.moved <- struct{}{}:
+		default: // it has enough to be looked at
+		}
 	}
 	over := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,6 +116,9 @@ func TestOneOpenUpdateForAPod(t *testing.T) {
 	b.m.BeginTurn(b.a.ID)
 	s := b.stuckUpdates(anyUpdate)
 	b.giveUp(s, b.a, 1.25, 512)
+	limit := reapRemoveTimeout
+	t.Cleanup(func() { reapRemoveTimeout = limit })
+	reapRemoveTimeout = 2 * time.Second // for one that is sent all the same
 	for i := range 200 {
 		stored, err := b.change(b.a, 1.5, 600+int64(i))
 		if !errors.Is(err, model.ErrLimitsNotApplied) || !errors.Is(limitsReason(err), errUpdateOpen) || stored {
@@ -207,10 +213,10 @@ func TestOpenUpdateOfACryptHelper(t *testing.T) {
 	if stored, err := b.change(b.a, 1.25, 512); err != nil || !stored { // the container has them
 		t.Fatalf("%v, stored %v", err, stored)
 	}
-	reapRemoveTimeout = limit
+	reapRemoveTimeout = 2 * time.Second // for one that is sent all the same
 	s.becomes("the helper's", 1)
 	if _, err := b.change(b.a, 1.5, 512); !errors.Is(limitsReason(err), errUpdateOpen) {
-		t.Errorf("the next one: %v", err)
+		t.Fatalf("the next one: %v", err)
 	}
 	b.has("as before", b.a, 1.25, 512)
 	b.start(withLimits(b.b, 0.75, 512))
@@ -219,42 +225,43 @@ func TestOpenUpdateOfACryptHelper(t *testing.T) {
 // TestOpenUpdatesHaveABound: for all Pods together. An update that finds no room is
 // refused after a moment, and sent once there is some.
 func TestOpenUpdatesHaveABound(t *testing.T) {
-	wait := updateSlotWait
-	t.Cleanup(func() { updateSlotWait = wait })
+	wait, limit := updateSlotWait, reapRemoveTimeout
+	t.Cleanup(func() { updateSlotWait, reapRemoveTimeout = wait, limit })
+	const most = 16 // as in design.md
 	b := newLimitsBench(t)
 	b.quota = UserQuota{}
-	pods := make([]model.Pod, maxOpenUpdates+1)
+	pods := make([]model.Pod, most+1)
 	for i := range pods {
 		pods[i] = withLimits(testPod(fmt.Sprint("p", i)), 1, 512)
 		b.start(pods[i])
 		b.m.BeginTurn(pods[i].ID)
 	}
 	s := b.stuckUpdates(anyUpdate)
-	for _, pod := range pods[:maxOpenUpdates] {
+	for _, pod := range pods[:most] {
 		b.giveUp(s, pod, 2, 1024)
 	}
-	last := pods[maxOpenUpdates]
-	updateSlotWait = 20 * time.Millisecond
+	last := pods[most]
+	updateSlotWait, reapRemoveTimeout = 20*time.Millisecond, 2*time.Second
 	if _, err := b.change(last, 2, 1024); !errors.Is(limitsReason(err), errUpdateOpen) {
-		t.Errorf("one too many: %v", err)
+		t.Fatalf("one too many: %v", err)
 	}
 	b.has("refused", last, 1, 512)
-	if sent, _ := s.count(); sent != maxOpenUpdates {
-		t.Errorf("%d updates were sent, want %d", sent, maxOpenUpdates)
+	if sent, _ := s.count(); sent != most {
+		t.Errorf("%d updates were sent, want %d", sent, most)
 	}
-	updateSlotWait = time.Hour
+	updateSlotWait, reapRemoveTimeout = time.Hour, limit
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		client, leave := context.WithTimeout(context.Background(), time.Minute)
 		defer leave()
-		go func() { s.sentMore(maxOpenUpdates); leave() }()
+		go func() { s.sentMore(most); leave() }()
 		_, _ = b.m.ChangePodLimits(client, withLimits(last, 2, 1024), func(context.Context) (model.Pod, error) { return last, nil })
 	}()
 	b.reset(pods[0])
 	<-done
-	if sent, _ := s.count(); sent != maxOpenUpdates+1 {
-		t.Errorf("%d updates were sent, want one more than %d", sent, maxOpenUpdates)
+	if sent, _ := s.count(); sent != most+1 {
+		t.Errorf("%d updates were sent, want one more than %d", sent, most)
 	}
 }
 

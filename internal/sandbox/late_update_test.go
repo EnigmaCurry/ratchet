@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 func (b *limitsBench) lateEngine(breaks bool) (asked chan struct{}, land func()) {
 	b.t.Helper()
 	next, goOn, landed := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(goOn) })
 	next <- struct{}{}
 	asked = make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,13 +48,13 @@ func (b *limitsBench) lateEngine(breaks bool) (asked chan struct{}, land func())
 		}
 		b.f.ServeHTTP(w, r)
 	}))
-	b.t.Cleanup(srv.Close)
+	b.t.Cleanup(func() { release(); srv.Close() }) // which waits for the update
 	dc, err := NewDockerClient(srv.URL)
 	if err != nil {
 		b.t.Fatal(err)
 	}
 	b.m.docker = dc
-	return asked, func() { close(goOn); <-landed }
+	return asked, func() { release(); <-landed }
 }
 
 // answered waits until the engine's answers to the given-up updates of pod are in.
@@ -220,6 +222,9 @@ func (b *limitsBench) failedChangeIsSettled() {
 	b.f.mu.Unlock()
 	b.m.reapPod(context.Background(), b.m.getPodState(podKey(b.a)))
 	b.counts("known again", b.a, 1, 512)
+	if u, _ := b.counted(b.a); u.pod.CPULimit != 1 || u.pod.MemoryLimitMB != 512 {
+		t.Errorf("counted as a Pod with limits that it did not get: %v, %d", u.pod.CPULimit, u.pod.MemoryLimitMB)
+	}
 }
 
 // TestUpdateForNobodyIsNotSent: one whose time is over before it is sent leaves nothing

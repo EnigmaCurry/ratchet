@@ -121,11 +121,14 @@ func TestOwnLimitAboveTheHost(t *testing.T) {
 // TestOwnLimitAboveTheHostAndTheMaximum: whether it is also above the operator's maximum
 // makes no difference to a limit that the host cannot give.
 func TestOwnLimitAboveTheHostAndTheMaximum(t *testing.T) {
-	for _, kind := range []string{"docker", "podman"} {
+	for _, kind := range []string{"docker", "docker, known by its refusal", "podman"} {
 		for _, own := range []float64{8, 9, 64, 65, 100} {
 			t.Run(fmt.Sprint(kind, own), func(t *testing.T) {
 				b := hostBench(t, func(cfg *config.Config) { cfg.MaxPodCPUs = 64 })
 				b.f.infoKind, b.f.versionKind = kind, kind
+				if strings.Contains(kind, "refusal") {
+					b.f.infoKind, b.f.versionKind = "docker", "none"
+				}
 				pod, has := withLimits(b.a, own, 512), min(own, 64)
 				err := b.m.EnsurePodResources(context.Background(), pod)
 				if kind == "podman" || own <= 8 {

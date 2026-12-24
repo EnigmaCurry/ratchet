@@ -329,8 +329,60 @@ func TestPutBackKnowsWhatIsStored(t *testing.T) {
 		u.unsettled, u.had = true, &podCaps{1, 512}
 		b.m.runningPods[podKey(b.a)] = u
 		b.m.runningMu.Unlock()
+		broken := func(context.Context, string) (model.Pod, error) { return b.a, errors.New("the disk is full") }
+		lookup := b.m.podLookup
+		b.m.SetPodLookup(broken) // which does not matter then
+		logged := captureLog(t)
 		b.reap(b.a)
 		b.has("settled", b.a, 1, 512)
+		if strings.Contains(logged(), "put its limits back") {
+			t.Errorf("logged:\n%s", logged())
+		}
+		b.m.SetPodLookup(lookup)
+		b.reap(b.a)
+		b.has("looked at again", b.a, 1, 512)
+
+		// Only the memory got another value.
+		b.m.runningMu.Lock()
+		u = b.m.runningPods[podKey(b.a)]
+		u.unsettled, u.had = true, &podCaps{1, 256}
+		b.m.runningPods[podKey(b.a)] = u
+		b.m.runningMu.Unlock()
+		b.reap(b.a)
+		b.has("the memory", b.a, 1, 1024)
+	})
+	t.Run("landed, but not known to be over", func(t *testing.T) {
+		brokenSettle = time.Hour
+		b := newLimitsBench(t)
+		b.a = withLimits(b.a, 0, 0) // so what it had is all there is
+		b.start(b.a)
+		b.m.BeginTurn(b.a.ID)
+		_, land := b.lateEngine(true)
+		if _, err := b.change(b.a, 0.5, 256); err == nil {
+			t.Fatal("not lost")
+		}
+		land()
+		if _, err := b.change(b.a, 1, 512); !errors.Is(limitsReason(err), errUpdateOpen) {
+			t.Fatal(err)
+		}
+		brokenSettle = 0
+		b.reap(b.a)
+		b.has("settled", b.a, 2, 1024)
+	})
+	t.Run("changed by someone else since the last time", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.landsLate(b.a, 2, 1024)
+		b.reap(b.a)
+		b.has("put back", b.a, 1, 512)
+		b.f.mu.Lock()
+		c := b.f.containers[PodContainerName(b.a)]
+		c.nanoCPUs, c.memory = podNanoCPUs(1.5), podMemoryBytes(700)
+		b.f.mu.Unlock()
+		b.start(b.a)
+		b.landsLate(b.a, 2, 1024)
+		b.reap(b.a)
+		b.has("as before the change", b.a, 1.5, 700)
 	})
 	t.Run("the store cannot be read", func(t *testing.T) {
 		logged := captureLog(t)
@@ -410,6 +462,15 @@ func TestLateCapOfAnUncappedContainer(t *testing.T) {
 		b.start(b.a)
 		b.has("replaced", b.a, 1, 0)
 	})
+	t.Run("the other one changed meanwhile", func(t *testing.T) {
+		b := begin(t, podCaps{1, 0})
+		b.reap(b.a)
+		if _, err := b.change(b.a, 1.5, 0); err != nil {
+			t.Fatal(err)
+		}
+		b.reap(b.a)
+		b.has("still busy", b.a, 1.5, 128)
+	})
 	t.Run("changed meanwhile", func(t *testing.T) {
 		b := begin(t, podCaps{})
 		b.reap(b.a)
@@ -449,11 +510,16 @@ func TestOpenUpdateOfAPutBack(t *testing.T) {
 	s := b.stuckUpdates(func(path string) bool { return strings.Contains(path, "/ratchet-crypt-") })
 	b.a.Encrypted = true
 	reapProbeTimeout = 100 * time.Millisecond
+	client, leave := context.WithTimeout(context.Background(), 5*time.Second)
+	defer leave()
 	ps := b.m.getPodState(podKey(b.a))
 	ps.mu.Lock()
-	b.m.settleCapsLocked(context.Background(), ps, b.a)
+	b.m.settleCapsLocked(client, ps, b.a)
 	ps.mu.Unlock()
 	reapProbeTimeout = probe
+	if client.Err() != nil {
+		t.Fatal("it has no time limit of its own")
+	}
 	b.has("put back", b.a, 1, 512)
 	s.becomes("the helper's", 1)
 	b.a.Encrypted = false
