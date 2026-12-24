@@ -15,7 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/server"
 )
 
 // request asks as the user, from any goroutine.
@@ -909,6 +913,42 @@ func TestRestoredFirewallIsApplied(t *testing.T) {
 				t.Errorf("%s, %v: reset %v", path, again, b.sb.resetPods)
 			}
 		}
+	}
+}
+
+// TestSameFirewallOvertaken: a request for the firewall alone is no success if its policy is
+// replaced before it is applied, also if it was the stored one.
+func TestSameFirewallOvertaken(t *testing.T) {
+	b := newBootAPI(t)
+	b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 200)
+	sb := &firewallHook{bootFakeSandbox: b.sb}
+	b.serveWith(b.fst, sb)
+	sb.managed(b, func(mode string) error {
+		if mode == "offline" {
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+		}
+		return nil
+	})
+	b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 409)
+	b.firewallIs("at the end", "strict")
+}
+
+// TestNewNameGoesToMatrix, also if the firewall policy that came with it fails.
+func TestNewNameGoesToMatrix(t *testing.T) {
+	b := newBootAPI(t)
+	b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+	bridge := matrix.New(config.Config{}, b.st, nil, nil)
+	sb := &firewallHook{bootFakeSandbox: b.sb, hook: func(context.Context, model.Pod) error { return errors.New("no engine") }}
+	b.srv = server.New(server.Deps{Cfg: config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: t.TempDir(), SandboxImage: "ratchet-sandbox:latest"},
+		Store: b.fst, Sandbox: sb, Vault: b.vt, Hub: b.hub, Matrix: bridge, AuthMiddleware: auth.Middleware("X-Forwarded-User", ""), UserFromContext: auth.UserFromContext})
+	kicks := func() int { return reflect.ValueOf(bridge).Elem().FieldByName("kick").Len() }
+	b.do("owner", "PUT", "/api/pods/p1", `{"idle_reap_seconds":77}`, 200)
+	if kicks() != 0 {
+		t.Error("kicked for another setting")
+	}
+	b.do("owner", "PUT", "/api/pods/p1", `{"display_name":"Two","egress_policy":{"mode":"offline"}}`, 500)
+	if kicks() != 1 {
+		t.Error("not kicked for the name")
 	}
 }
 
