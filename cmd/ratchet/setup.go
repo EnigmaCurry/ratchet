@@ -784,7 +784,11 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			tip = " (enable with `systemctl --user enable --now podman.socket`)"
 		}
 		add("container-runtime", "WARN", fmt.Sprintf("%s unreachable: %v%s", cfg.DockerHost, err, tip))
-		add(orphanCheck, "INFO", "check for left-over Pod resources skipped: the container engine is unreachable")
+		why := "the container engine is unreachable"
+		if strings.HasPrefix(strings.TrimSpace(cfg.DockerHost), "ssh://") {
+			why = "this check does not support ssh:// engines"
+		}
+		add(orphanCheck, "INFO", "check for left-over Pod resources skipped: "+why)
 	} else {
 		detail := fmt.Sprintf("%s reachable", cfg.DockerHost)
 		status := "PASS"

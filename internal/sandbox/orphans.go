@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -30,6 +31,7 @@ type OrphanReason string
 
 const (
 	// OrphanOldName: it has the slug-only name of a Pod that has a hashed one now.
+	// Nothing in it proves whose it is: another Ratchet may have a Pod of that slug.
 	OrphanOldName OrphanReason = "old-name"
 	// OrphanOldSlug: its name has the hash of a Pod's id, but not the Pod's slug,
 	// which could be changed once.
@@ -44,10 +46,10 @@ type Orphan struct {
 	Name    string
 	Reason  OrphanReason
 	PodSlug string // of the Pod it matches; "" for OrphanNoPod
-	// Unsure: the slug ends like a hashed name, so this can also be the resource
-	// of a Pod of another Ratchet, or of one that was deleted.
-	Unsure  bool
-	Running bool // a container that is
+	// HashLike: an OrphanOldName whose slug itself ends like a hashed name, so this
+	// can also be the present name of some other Pod, of the slug before that.
+	HashLike bool
+	Running  bool // a container that is
 	// Siblings are the names that the matching Pods use now, and whether there is
 	// such a resource. More than one: Pods of several owners have the slug.
 	Siblings []OrphanSibling
@@ -61,7 +63,7 @@ type OrphanSibling struct {
 
 // podResourceNameRe takes a resource name of Ratchet's apart: the kind and the key
 // (podResourceKey). It is only the first of the tests in FindOrphans.
-var podResourceNameRe = regexp.MustCompile(`^ratchet-(pod|ws|net|fw|crypt|du)-(.+)$`)
+var podResourceNameRe = regexp.MustCompile(`(?s)^ratchet-(pod|ws|net|fw|crypt|du)-(.+)$`)
 
 // hashedKeyRe matches a key that ends like a hashed one.
 var hashedKeyRe = regexp.MustCompile(`-([0-9a-f]{8})$`)
@@ -81,10 +83,15 @@ type engineResource struct {
 // A name that merely begins with "ratchet-" is never enough. A resource is left alone
 // when it is labelled for another instance, or when a Pod has its name now. Else it
 // is an orphan when
+//   - it is labelled for this very instance (OrphanNoPod, or one of the others when a
+//     Pod matches as below), or
 //   - its name ends in the hash of the id of one of the Pods (OrphanOldSlug), or
 //   - its name is exactly the slug-only one of one of the Pods, which has a hashed one
-//     now, and it looks as it was made then (madeWithOldName) (OrphanOldName), or
-//   - it is labelled for this very instance (OrphanNoPod).
+//     now, and it looks as it was made then (madeWithOldName) (OrphanOldName).
+//
+// The last two are not for one without a label that others prove to be someone else's:
+// when anything with the same key is labelled for another instance, or when a container
+// that is neither labelled for this instance nor itself such an orphan has the volume.
 func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods func(context.Context) ([]model.Pod, error)) ([]Orphan, error) {
 	all, listErr := dc.listEngineResources(ctx)
 	list, err := pods(ctx)
@@ -108,40 +115,70 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 		}
 	}
 
-	var out []Orphan
+	foreignKeys := map[string]bool{} // used by another instance
 	for _, r := range all {
+		if owner := r.labels[InstanceLabel]; owner != "" && owner != instanceID {
+			foreignKeys[r.labels[podContainerLabel]] = true
+			if m := podResourceNameRe.FindStringSubmatch(r.name); m != nil {
+				foreignKeys[m[2]] = true
+			}
+		}
+	}
+
+	var out []Orphan
+	ours := map[string]bool{} // containers, by id
+	// Containers come first in all, so ours is complete when a volume needs it.
+	for _, r := range all {
+		owner := r.labels[InstanceLabel]
+		if r.kind == "container" && owner != "" && owner == instanceID {
+			ours[r.id] = true
+		}
 		m := podResourceNameRe.FindStringSubmatch(r.name)
 		if m == nil {
 			continue
 		}
-		part, key, owner := m[1], m[2], r.labels[InstanceLabel]
+		part, key := m[1], m[2]
 		if (owner != "" && owner != instanceID) || current[key] || current[r.labels[podContainerLabel]] ||
 			!slices.Contains(kindParts[r.kind], part) {
 			continue
 		}
 		o := Orphan{Kind: r.kind, Name: r.name, Running: r.running}
 		var matches []model.Pod
-		if h := hashedKeyRe.FindStringSubmatch(key); h != nil {
+		h := hashedKeyRe.FindStringSubmatch(key)
+		if h != nil {
 			matches = byHash[h[1]]
-			o.Unsure = true
 		}
 		if len(matches) > 0 {
-			o.Reason, o.Unsure = OrphanOldSlug, false
+			o.Reason = OrphanOldSlug
 		} else if len(bySlug[key]) > 0 {
 			old, err := dc.madeWithOldName(ctx, r, part, key)
 			if err != nil {
-				listErr = errors.Join(listErr, fmt.Errorf("inspect %s %s: %w", r.kind, r.name, err))
+				listErr = errors.Join(listErr, fmt.Errorf("inspect %s %q: %w", r.kind, r.name, err))
 				continue
 			}
 			if old {
-				matches, o.Reason = bySlug[key], OrphanOldName
+				matches, o.Reason, o.HashLike = bySlug[key], OrphanOldName, h != nil
 			}
 		}
-		if o.Reason == "" {
-			if owner == "" {
+		if owner == "" {
+			if o.Reason == "" || foreignKeys[key] {
 				continue
 			}
-			o.Reason, o.Unsure = OrphanNoPod, false
+			if r.kind == "volume" {
+				users, err := dc.containersWithVolume(ctx, r.name)
+				if err != nil {
+					listErr = errors.Join(listErr, fmt.Errorf("list the containers with volume %q: %w", r.name, err))
+					continue
+				}
+				if slices.ContainsFunc(users, func(c ContainerSummary) bool { return !ours[c.ID] }) {
+					continue
+				}
+			}
+		} else if o.Reason == "" {
+			o.Reason = OrphanNoPod
+		}
+		if r.kind == "container" {
+			ours[r.id] = true
 		}
 		for i, p := range matches {
 			if i == 0 {
@@ -156,6 +193,16 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.Name, b.Name))
 	})
 	return out, listErr
+}
+
+// containersWithVolume lists the containers, stopped ones too, that have the volume.
+func (c *DockerClient) containersWithVolume(ctx context.Context, volume string) (out []ContainerSummary, err error) {
+	filters, err := json.Marshal(map[string][]string{"volume": {volume}})
+	if err != nil {
+		return nil, err
+	}
+	_, err = c.doJSON(ctx, http.MethodGet, "/containers/json", url.Values{"all": {"1"}, "filters": {string(filters)}}, nil, &out)
+	return out, err
 }
 
 // kindParts has the words in the names of each kind.
@@ -198,7 +245,7 @@ func (c *DockerClient) madeWithOldName(ctx context.Context, r engineResource, pa
 }
 
 // listEngineResources lists the engine's containers (stopped ones too), networks and
-// volumes, whoever made them. What it could not list is in the error.
+// volumes, in that order, whoever made them. What it could not list is in the error.
 func (c *DockerClient) listEngineResources(ctx context.Context) (all []engineResource, err error) {
 	var containers []struct {
 		ContainerSummary

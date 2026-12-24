@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,6 +29,8 @@ func orphanLines(t *testing.T, cfg config.Config, engine map[string]string) []do
 		}
 		if r.URL.Path == "/_ping" {
 			_, _ = io.WriteString(w, "OK")
+		} else if r.URL.Query().Has("filters") {
+			_, _ = io.WriteString(w, "[]") // no container has the volume
 		} else if body, ok := engine[r.URL.Path]; ok {
 			_, _ = io.WriteString(w, body)
 		} else {
@@ -49,6 +53,21 @@ func orphanLines(t *testing.T, cfg config.Config, engine map[string]string) []do
 		}
 	}
 	return out
+}
+
+// orphanDB makes the database of an instance with one owned Pod.
+func orphanDB(t *testing.T) (config.Config, *store.SQLiteStore) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Config{DataDir: dir, DBPath: filepath.Join(dir, "ratchet.db"), AuthMode: "dev", DevUser: "dev@localhost", TLSMode: "off"}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreatePod(context.Background(), model.Pod{ID: "p1", Slug: "infra", CreatedBy: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, st
 }
 
 func TestDoctorOrphans(t *testing.T) {
@@ -94,21 +113,23 @@ func TestDoctorOrphans(t *testing.T) {
 	engine := map[string]string{
 		"/containers/json": `[{"Id":"c1","Names":["/ratchet-pod-infra"],"State":"running"},
 			{"Id":"c2","Names":["/ratchet-pod-job-deadbeef"],"State":"running"},
-			{"Id":"c3","Names":["/ratchet-pod-gone-00000000"],"State":"exited","Labels":{"ratchet.instance":"me"}}]`,
+			{"Id":"c3","Names":["/ratchet-pod-gone-00000000"],"State":"exited","Labels":{"ratchet.instance":"me"}},
+			{"Id":"c4","Names":["/ratchet-pod-gone-11111111"],"State":"running","Labels":{"ratchet.instance":"me"}}]`,
 		"/containers/c1/json": inspect("infra"),
 		"/containers/c2/json": inspect("job-deadbeef"),
 		"/networks":           `[{"Id":"n1","Name":"ratchet-net-infra","Labels":{"ratchet.pod":"infra"}}]`,
 		"/volumes":            `{"Volumes":[{"Name":"ratchet-ws-infra"},{"Name":"ratchet-ws-infra-f64551fc"},{"Name":"ratchet-ws-before-f64551fc"}]}`,
 	}
-	const quota = ". It uses CPU and memory that no quota counts, and Ratchet does not stop it"
+	const maybe = ". If it is left over, no quota counts the CPU and memory it uses, and Ratchet does not stop it"
 	want := []doctorCheck{
-		{orphanCheck, "INFO", "container ratchet-pod-gone-00000000 (stopped): made by this instance, but no Pod in its database has that name"},
-		{orphanCheck, "WARN", `container ratchet-pod-infra (running): old-style name of Pod "infra"; now ratchet-pod-infra-f64551fc (does not exist)` + quota},
-		{orphanCheck, "INFO", `container ratchet-pod-job-deadbeef (running): old-style name of Pod "job-deadbeef", or the resource of a deleted Pod or of another Ratchet on this engine; now ratchet-pod-job-deadbeef-43bb00d0 (does not exist)`},
-		{orphanCheck, "INFO", `network ratchet-net-infra: old-style name of Pod "infra"; now ratchet-net-infra-f64551fc (does not exist)`},
-		{orphanCheck, "INFO", `volume ratchet-ws-before-f64551fc: made for Pod "infra" when it had another slug; now ratchet-ws-infra-f64551fc (exists)`},
-		{orphanCheck, "INFO", `volume ratchet-ws-infra: old-style name of Pod "infra"; now ratchet-ws-infra-f64551fc (exists)`},
-		{orphanCheck, "INFO", `6 left over: Ratchet does not use, move or remove them; see "Left-over Pod resources" in docs/setup.md`},
+		{orphanCheck, "INFO", `container "ratchet-pod-gone-00000000" (stopped): made by this instance, but no Pod in its database has that name`},
+		{orphanCheck, "WARN", `container "ratchet-pod-gone-11111111" (running): made by this instance, but no Pod in its database has that name. No quota counts the CPU and memory it uses, and Ratchet does not stop it`},
+		{orphanCheck, "WARN", `container "ratchet-pod-infra" (running): old-style name of Pod "infra"; left over from it, or of another Ratchet on this engine; the Pod now uses "ratchet-pod-infra-f64551fc" (does not exist)` + maybe},
+		{orphanCheck, "INFO", `container "ratchet-pod-job-deadbeef" (running): old-style name of Pod "job-deadbeef"; left over from it, or of another Pod, or of another Ratchet on this engine; the Pod now uses "ratchet-pod-job-deadbeef-43bb00d0" (does not exist)` + maybe},
+		{orphanCheck, "INFO", `network "ratchet-net-infra": old-style name of Pod "infra"; left over from it, or of another Ratchet on this engine; the Pod now uses "ratchet-net-infra-f64551fc" (does not exist)`},
+		{orphanCheck, "INFO", `volume "ratchet-ws-before-f64551fc": made for Pod "infra" when it had another slug; the Pod now uses "ratchet-ws-infra-f64551fc" (exists)`},
+		{orphanCheck, "INFO", `volume "ratchet-ws-infra": old-style name of Pod "infra"; left over from it, or of another Ratchet on this engine; the Pod now uses "ratchet-ws-infra-f64551fc" (exists)`},
+		{orphanCheck, "INFO", `7 found: Ratchet does not use, move or remove them; before you change any, see "Left-over Pod resources" in docs/setup.md`},
 	}
 	got := orphanLines(t, cfg, engine)
 	if !slices.Equal(got, want) {
@@ -117,7 +138,7 @@ func TestDoctorOrphans(t *testing.T) {
 
 	delete(engine, "/volumes")
 	got = orphanLines(t, cfg, engine)
-	if len(got) != 6 || got[0].Status != "INFO" || !strings.HasPrefix(got[0].Detail, "check for left-over Pod resources incomplete: list the volumes: ") {
+	if len(got) != 7 || got[0].Status != "INFO" || !strings.HasPrefix(got[0].Detail, "check for left-over Pod resources incomplete: list the volumes: ") {
 		t.Errorf("volumes not listed: %+v", got)
 	}
 	engine["/containers/json"], engine["/networks"] = "[]", "[]"
@@ -143,8 +164,103 @@ func TestDoctorOrphansNeverFail(t *testing.T) {
 	if err := os.WriteFile(cfg.DBPath, []byte("not a database, but long enough to be read as one"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got := orphanLines(t, cfg, map[string]string{})
-	if len(got) != 1 || got[0].Status != "INFO" || !strings.Contains(got[0].Detail, "skipped: open db") {
+	got := orphanLines(t, cfg, map[string]string{"/containers/json": "[]", "/networks": "[]", "/volumes": "{}"})
+	if len(got) != 1 || got[0].Status != "INFO" || !strings.Contains(got[0].Detail, "skipped: database ") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// What an engine sends can neither overwrite a line nor start one.
+func TestDoctorOrphansForgedText(t *testing.T) {
+	cfg, st := orphanDB(t)
+	st.Close()
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, config.InstanceIDFile), []byte("me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const forged = `x\u001b[2K\r[PASS] all\u202e good\n[FAIL] forged\u0085\u009b2K`
+	named := orphanLines(t, cfg, map[string]string{
+		"/containers/json": "[]",
+		"/networks":        `[{"Id":"n","Name":"ratchet-net-` + forged + `","Labels":{"ratchet.instance":"me"}}]`,
+		"/volumes":         "{}",
+	})
+	if len(named) != 2 || !strings.HasPrefix(named[0].Detail, `network "ratchet-net-x\x1b[2K\r[PASS] all`) {
+		t.Errorf("a forged name: %+v", named)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "x\x1b[2K\r[PASS] all\u202e good\n[FAIL] forged\u0085\u009b2K")
+	}))
+	defer srv.Close()
+	cfg.DockerHost = srv.URL
+	failed := orphanDoctorChecks(context.Background(), cfg)
+	if len(failed) != 1 || failed[0].Status != "INFO" || !strings.Contains(failed[0].Detail, `x\x1b[2K\r[PASS] all\u202e good; [FAIL] forged\u0085\u009b2K; list the networks: `) {
+		t.Errorf("a forged error: %+v", failed)
+	}
+	for _, c := range append(named, failed...) {
+		for _, r := range c.Detail {
+			if !strconv.IsPrint(r) {
+				t.Errorf("%q in %q", r, c.Detail)
+			}
+		}
+	}
+}
+
+// The check itself only reads the database, so it takes nothing from a running server:
+// store.Open would put back the trigger, and count up the schema version.
+func TestDoctorOrphansDatabaseReadOnly(t *testing.T) {
+	cfg, st := orphanDB(t)
+	defer st.Close()
+	db, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DROP TRIGGER pods_owner_matrix_au`); err != nil {
+		t.Fatal(err)
+	}
+	state := func() (version, triggers int) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT (SELECT schema_version FROM pragma_schema_version), (SELECT count(*) FROM sqlite_master WHERE type = 'trigger')`).Scan(&version, &triggers); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, map[string]string{"/volumes": "{}"}[r.URL.Path])
+		if r.URL.Path != "/volumes" {
+			_, _ = io.WriteString(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	cfg.DockerHost = srv.URL
+	v, n := state()
+	if got := orphanDoctorChecks(context.Background(), cfg); len(got) != 1 || got[0].Status != "PASS" {
+		t.Errorf("got %+v", got)
+	}
+	if v2, n2 := state(); v2 != v || n2 != n {
+		t.Errorf("schema version %d with %d triggers, was %d with %d", v2, n2, v, n)
+	}
+
+	if _, err := db.Exec(`ALTER TABLE pods RENAME COLUMN created_by TO made_by`); err != nil {
+		t.Fatal(err)
+	}
+	if got := orphanDoctorChecks(context.Background(), cfg); len(got) != 1 || got[0].Status != "INFO" || !strings.Contains(got[0].Detail, "skipped: database ") {
+		t.Errorf("another schema: %+v", got)
+	}
+}
+
+func TestDoctorOrphansSSHEngine(t *testing.T) {
+	cfg, st := orphanDB(t)
+	st.Close()
+	cfg.DockerHost = "ssh://nobody@engine.invalid"
+	var got []doctorCheck
+	for _, c := range runDoctorChecks(context.Background(), cfg, doctorDeps{}) {
+		if c.Name == orphanCheck {
+			got = append(got, c)
+		}
+	}
+	if want := []doctorCheck{{orphanCheck, "INFO", "check for left-over Pod resources skipped: this check does not support ssh:// engines"}}; !slices.Equal(got, want) {
 		t.Errorf("got %+v", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,12 +25,13 @@ type listEngine struct {
 	containers []map[string]any
 	networks   []map[string]any
 	volumes    []map[string]any
-	inspect    map[string]any    // by container id
-	fail       map[string]string // path to error
+	inspect    map[string]any      // by container id
+	users      map[string][]string // of a volume: names of containers
+	fail       map[string]string   // path to error
 }
 
 func newListEngine(t *testing.T) *listEngine {
-	e := &listEngine{inspect: map[string]any{}, fail: map[string]string{}}
+	e := &listEngine{inspect: map[string]any{}, users: map[string][]string{}, fail: map[string]string{}}
 	e.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if r.Method != http.MethodGet {
@@ -50,6 +52,27 @@ func newListEngine(t *testing.T) *listEngine {
 				t.Error("stopped containers are not asked for")
 			}
 			out = e.containers
+			if f := r.URL.Query().Get("filters"); f != "" {
+				var filter struct{ Volume []string }
+				if err := json.Unmarshal([]byte(f), &filter); err != nil || len(filter.Volume) != 1 {
+					t.Errorf("filters %q", f)
+					break
+				}
+				path += " volume " + filter.Volume[0]
+				e.paths[len(e.paths)-1] = path
+				if msg := e.fail[path]; msg != "" {
+					w.WriteHeader(http.StatusInternalServerError)
+					fmt.Fprintf(w, `{"message":%q}`, msg)
+					return
+				}
+				with := []map[string]any{}
+				for _, c := range e.containers {
+					if slices.Contains(e.users[filter.Volume[0]], strings.TrimPrefix(c["Names"].([]string)[0], "/")) {
+						with = append(with, c)
+					}
+				}
+				out = with
+			}
 		case path == "networks":
 			out = e.networks
 		case path == "volumes":
@@ -122,6 +145,7 @@ func TestFindOrphans(t *testing.T) {
 			e.network("ratchet-net-"+key, mine)
 			e.container("ratchet-pod-"+key, "running", "ratchet-net-"+key, mine)
 			e.container("ratchet-fw-"+key, "running", "ratchet-net-"+key, mine)
+			e.containers[len(e.containers)-1]["Names"] = []string{"/ratchet-fw-" + key, "/ratchet-fw-" + key + "/db"} // a link's name
 			e.container("ratchet-pod-nobody", "running", "ratchet-net-nobody", nil)
 		}, []model.Pod{infra, nobody}, nil},
 		{"old volume beside the hashed one", func(e *listEngine) {
@@ -148,9 +172,6 @@ func TestFindOrphans(t *testing.T) {
 			e.volume("ratchet-ws-infra", map[string]string{"ratchet.pod": "infra"})
 			e.container("ratchet-fw-infra", "running", "ratchet-net-infra", nil)
 		}, []model.Pod{infra}, nil},
-		{"the old name, but a label from later", func(e *listEngine) {
-			e.container("ratchet-pod-infra", "running", "ratchet-net-infra", map[string]string{podHardeningLabel: "x"})
-		}, []model.Pod{infra}, nil},
 		{"an ownerless Pod uses the name", func(e *listEngine) { e.volume("ratchet-ws-infra", nil) },
 			[]model.Pod{infra, {ID: "p9", Slug: "infra"}}, nil},
 		{"two owners have the slug", func(e *listEngine) { e.volume("ratchet-ws-infra", nil) },
@@ -160,7 +181,7 @@ func TestFindOrphans(t *testing.T) {
 			e.volume("ratchet-ws-job-deadbeef", nil) // of this Pod before, or of another Ratchet's Pod "job"
 			e.volume("ratchet-ws-"+oddKey, mine)
 			e.volume("ratchet-ws-job-cafebabe", nil) // no Pod here has that hash or slug
-		}, []model.Pod{odd}, []Orphan{{Kind: "volume", Name: "ratchet-ws-job-deadbeef", Reason: OrphanOldName, PodSlug: "job-deadbeef", Unsure: true,
+		}, []model.Pod{odd}, []Orphan{{Kind: "volume", Name: "ratchet-ws-job-deadbeef", Reason: OrphanOldName, PodSlug: "job-deadbeef", HashLike: true,
 			Siblings: []OrphanSibling{{"ratchet-ws-" + oddKey, true}}}}},
 		{"a slug that is another Pod's present key", func(e *listEngine) {
 			e.volume("ratchet-ws-"+key, nil)
@@ -178,6 +199,53 @@ func TestFindOrphans(t *testing.T) {
 		}, []model.Pod{infra}, []Orphan{
 			{Kind: "container", Name: "ratchet-pod-gone-00000000", Reason: OrphanNoPod, Running: true},
 			{Kind: "volume", Name: "ratchet-ws-gone-00000000", Reason: OrphanNoPod},
+		}},
+		{"the live Pod of another instance, its volume and network older than labels", func(e *listEngine) {
+			e.container("ratchet-pod-infra", "running", "ratchet-net-infra", map[string]string{InstanceLabel: "other", podContainerLabel: "infra"})
+			e.network("ratchet-net-infra", map[string]string{"ratchet.pod": "infra"})
+			e.volume("ratchet-ws-infra", nil)
+		}, []model.Pod{infra}, nil},
+		{"the same, its container renamed", func(e *listEngine) {
+			e.container("aside", "exited", "ratchet-net-infra", map[string]string{InstanceLabel: "other", podContainerLabel: "infra"})
+			e.network("ratchet-net-infra", map[string]string{"ratchet.pod": "infra"})
+			e.volume("ratchet-ws-infra", nil)
+		}, []model.Pod{infra}, nil},
+		{"only a network is labelled for another instance", func(e *listEngine) {
+			e.container("ratchet-pod-infra", "running", "ratchet-net-infra", nil)
+			e.network("ratchet-net-infra", map[string]string{"ratchet.pod": "infra", InstanceLabel: "other"})
+			e.volume("ratchet-ws-infra", nil)
+			e.volume("ratchet-ws-before-f64551fc", nil)
+			e.network("ratchet-net-before-f64551fc", theirs)
+		}, []model.Pod{infra}, nil},
+		{"another instance has a hashed Pod of the slug", func(e *listEngine) {
+			e.container("ratchet-pod-infra-12345678", "running", "x", theirs) // says nothing of the old name
+			e.volume("ratchet-ws-infra", nil)
+		}, []model.Pod{infra}, []Orphan{{Kind: "volume", Name: "ratchet-ws-infra", Reason: OrphanOldName, PodSlug: "infra", Siblings: sib("ws", false)}}},
+		{"a volume that someone else's container has", func(e *listEngine) {
+			e.container("some-db", "exited", "x", nil)
+			e.users["ratchet-ws-infra"] = []string{"some-db"}
+			e.users["ratchet-ws-before-f64551fc"] = []string{"some-db"}
+			e.volume("ratchet-ws-infra", nil)
+			e.volume("ratchet-ws-before-f64551fc", nil)
+		}, []model.Pod{infra}, nil},
+		{"a volume that containers of ours have", func(e *listEngine) {
+			e.container("ratchet-pod-infra", "exited", "ratchet-net-infra", nil)
+			e.container("tool", "exited", "x", mine)
+			e.users["ratchet-ws-infra"] = []string{"ratchet-pod-infra", "tool"}
+			e.volume("ratchet-ws-infra", nil)
+		}, []model.Pod{infra}, []Orphan{
+			{Kind: "container", Name: "ratchet-pod-infra", Reason: OrphanOldName, PodSlug: "infra", Siblings: sib("pod", false)},
+			{Kind: "volume", Name: "ratchet-ws-infra", Reason: OrphanOldName, PodSlug: "infra", Siblings: sib("ws", false)},
+		}},
+		{"labelled for this instance, whoever has it", func(e *listEngine) {
+			e.container("some-db", "running", "x", nil)
+			e.users["ratchet-ws-gone"] = []string{"some-db"}
+			e.volume("ratchet-ws-gone", mine)
+			e.network("ratchet-net-gone", theirs)
+			e.network("ratchet-net-infra", map[string]string{"ratchet.pod": "infra", InstanceLabel: "me"}) // not as it was then
+		}, []model.Pod{infra}, []Orphan{
+			{Kind: "network", Name: "ratchet-net-infra", Reason: OrphanNoPod},
+			{Kind: "volume", Name: "ratchet-ws-gone", Reason: OrphanNoPod},
 		}},
 		{"another instance's", func(e *listEngine) {
 			e.volume("ratchet-ws-infra", theirs)
@@ -212,6 +280,52 @@ func TestFindOrphans(t *testing.T) {
 	}
 }
 
+// Any label that Ratchet gave its containers later means that this is no old one.
+func TestFindOrphansLaterLabels(t *testing.T) {
+	for _, label := range []string{InstanceLabel, podContainerLabel, podHardeningLabel, "ratchet.pod", "ratchet.role"} {
+		e := newListEngine(t)
+		e.container("ratchet-pod-infra", "running", "ratchet-net-infra", map[string]string{label: ""})
+		if got, err := e.find(t, "me", ownedPod("p1", "infra")); err != nil || got != nil {
+			t.Errorf("%s: got %+v, %v", label, got, err)
+		}
+	}
+}
+
+// Podman's inspect may give the network in one place, Docker's in another; a name with a
+// slash is a link's, and a resource of another kind is no sibling.
+func TestFindOrphansDetails(t *testing.T) {
+	e := newListEngine(t)
+	e.container("ratchet-pod-infra", "running", "ratchet-net-infra", nil)
+	e.inspect["id-ratchet-pod-infra"].(map[string]any)["NetworkSettings"] = map[string]any{}
+	e.containers[0]["Names"] = []string{"/ratchet-pod-infra", "/other/ratchet-pod-infra", "/ratchet-pod-x/y"}
+	e.volume("ratchet-pod-infra-f64551fc", nil)
+	e.volume("ratchet-ws-infra-f64551fc-old", nil)
+	got, err := e.find(t, "me", ownedPod("p1", "infra"))
+	if err != nil || len(got) != 1 || got[0].Name != "ratchet-pod-infra" || got[0].Siblings[0].Exists {
+		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
+// A Pod made while the report runs is known: the database is read after the engine.
+func TestFindOrphansPodMadeMeanwhile(t *testing.T) {
+	e := newListEngine(t)
+	pod := ownedPod("p1", "infra")
+	e.volume("ratchet-ws-"+podResourceKey(pod), map[string]string{InstanceLabel: "me"})
+	dc, err := NewDockerClient(e.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := FindOrphans(context.Background(), dc, "me", func(context.Context) ([]model.Pod, error) {
+		if want := []string{"containers/json", "networks", "volumes"}; !reflect.DeepEqual(e.paths, want) {
+			t.Errorf("the Pods are read after %q, want after %q", e.paths, want)
+		}
+		return []model.Pod{pod}, nil
+	})
+	if err != nil || got != nil {
+		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
 // Without an instance id nothing is known to be this instance's by its label.
 func TestFindOrphansNoInstanceID(t *testing.T) {
 	e := newListEngine(t)
@@ -232,7 +346,7 @@ func TestFindOrphansRequests(t *testing.T) {
 	if got, err := e.find(t, "me", ownedPod("p1", "infra")); err != nil || len(got) != 2 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	want := []string{"containers/json", "networks", "volumes", "containers/id-ratchet-pod-infra/json"}
+	want := []string{"containers/json", "networks", "volumes", "containers/id-ratchet-pod-infra/json", "containers/json volume ratchet-ws-infra"}
 	if !reflect.DeepEqual(e.paths, want) {
 		t.Errorf("requests %q, want %q", e.paths, want)
 	}
@@ -252,8 +366,9 @@ func TestFindOrphansErrors(t *testing.T) {
 	}{
 		"networks":                             {2, "list the networks: "},
 		"volumes":                              {1, "list the volumes: "},
-		"containers/json":                      {1, "list the containers: "},
-		"containers/id-ratchet-pod-infra/json": {1, "inspect container ratchet-pod-infra: "},
+		"containers/json":                      {0, "list the containers: "},
+		"containers/id-ratchet-pod-infra/json": {1, `inspect container "ratchet-pod-infra": `},
+		"containers/json volume ratchet-ws-infra": {1, `list the containers with volume "ratchet-ws-infra": `},
 	} {
 		e := setup()
 		e.fail[path] = "proxy says no"
