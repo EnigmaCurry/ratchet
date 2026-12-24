@@ -1794,10 +1794,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	s.decoratePodSandboxImage(&updated)
 	s.applyPodSandboxImageChange(r.Context(), existing, updated)
 	if updated.SpeechEnabled != existing.SpeechEnabled {
+		pod := updated // which is completed for the answer below
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			s.syncPodSpeech(ctx, updated, "")
+			s.syncPodSpeech(ctx, pod, "")
 		}()
 	}
 	if updated.Locked {
