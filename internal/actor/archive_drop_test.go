@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -128,33 +129,44 @@ func TestArchivedBacklogNeverRuns(t *testing.T) {
 	}
 }
 
-// TestArchiveDuringTurnDropsItsEvent: the event of a running turn is dropped with
-// it, and does not come back.
-func TestArchiveDuringTurnDropsItsEvent(t *testing.T) {
+// TestArchiveDuringTurnDropsItsEvents: the events of a running turn, also one it took
+// in after a tool call, are dropped with it, counted, and do not come back.
+func TestArchiveDuringTurnDropsItsEvents(t *testing.T) {
 	ctx := context.Background()
 	h, bot := newArchiveHarness(t)
-	h.llm.blocking, h.llm.started = true, make(chan struct{}, 1)
 	eng := h.newEngine()
 	stop := startEngine(t, eng)
+	inTurn, goOn := make(chan int, 2), make(chan struct{})
+	h.llm.byModel["m"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{toolCall("list_schedules", "{}")}}}
+	h.llm.onCall = func(call int, _ model.ChatRequest) { inTurn <- call; <-goOn }
 	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "work"); err != nil {
 		t.Fatal(err)
 	}
-	<-h.llm.started
+	<-inTurn
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "and this"); err != nil {
+		t.Fatal(err)
+	}
+	goOn <- struct{}{}
+	<-inTurn // the turn has both messages now
 
 	release := eng.EndBot(bot.ID)
 	notes := archiveBot(t, h.st, bot.ID, true).ArchiveNotes
 	archiveBot(t, h.st, bot.ID, false)
 	release()
-	// The turn may have ended before the archive: then its event is done, not dropped.
-	if len(notes) > 1 || len(notes) == 1 && !isArchiveNote(notes[0], "1") {
-		t.Errorf("notes = %+v", notes)
+	if len(notes) != 1 || !isArchiveNote(notes[0], "2") {
+		t.Errorf("notes = %+v, want one that counts 2", notes)
+	}
+	goOn <- struct{}{}
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the turn to end")
+	if log := h.log(t, bot.ID); !isArchiveNote(log[len(log)-1], "2") {
+		t.Errorf("the log ends with %+v, want the note", log[len(log)-1])
 	}
 	stop()
 	startEngine(t, h.newEngine())
 	time.Sleep(100 * time.Millisecond)
 	h.noQueued(t, bot.ID)
-	if n := h.llm.requestCount(); n != 1 {
-		t.Errorf("the model was called %d times, want only for the turn that was cancelled", n)
+	if n := h.llm.requestCount(); n != 2 {
+		t.Errorf("the model was called %d times, want only for the turn that was cut", n)
 	}
 }
 
@@ -271,4 +283,109 @@ func (h *realRecoveryHarness) isRunning(e *Engine, botID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.running[botID]
+}
+
+// TestExecutedApprovalStillGetsItsTurn: the turn that ran an approved command was cut
+// and the archive failed. The command does not run again, but the bot goes on.
+func TestExecutedApprovalStillGetsItsTurn(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	pod, _ := h.st.GetPod(ctx, bot.PodID)
+	for status, want := range map[string]bool{model.BashApprovalStatusExecuted: true, model.BashApprovalStatusCancelled: false} {
+		apr, err := h.st.CreateBashApproval(ctx, model.BashApproval{PodID: pod.ID, BotID: bot.ID, Status: status,
+			Payload: model.BashApprovalPayload{Tool: model.BashApprovalToolBash, Command: "true", Cwd: "/workspace", Mode: model.BashApprovalModeAll}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := json.Marshal(inboxPayload{AlreadyAppended: true, ApprovalID: apr.ID, ApprovalDecision: model.BashApprovalStatusApproved})
+		proceed, ran := eng.executePendingApprovedEvents(ctx, ctx, pod, bot, &model.MailboxEvent{EventType: model.EventBashApprovalResponse, Payload: payload}, nil)
+		if proceed != want || ran {
+			t.Errorf("%s: proceed = %v, ran = %v; want %v, false", status, proceed, ran, want)
+		}
+	}
+}
+
+// answerStore archives the bot as soon as its final answer is stored.
+type answerStore struct {
+	*store.SQLiteStore
+	t     *testing.T
+	notes chan []model.Message
+}
+
+func (s *answerStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	saved, err := s.SQLiteStore.AppendMessage(ctx, m)
+	if m.Role == "assistant" && len(m.ToolCalls) == 0 {
+		s.notes <- archiveBot(s.t, s.SQLiteStore, m.BotID, true).ArchiveNotes
+	}
+	return saved, err
+}
+
+// TestArchiveRightAfterAnswer: a turn that has answered is over, together with every
+// message it took in, so an archive in the next moment drops nothing.
+func TestArchiveRightAfterAnswer(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	st := &answerStore{SQLiteStore: h.st, t: t, notes: make(chan []model.Message, 1)}
+	eng.deps.Store = st
+	startEngine(t, eng)
+	h.llm.byModel["m"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{toolCall("list_schedules", "{}")}}}
+	h.llm.onCall = func(call int, _ model.ChatRequest) {
+		if call == 1 {
+			if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "and this"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "work"); err != nil {
+		t.Fatal(err)
+	}
+	if notes := <-st.notes; len(notes) != 0 {
+		t.Errorf("notes = %+v, want none", notes)
+	}
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the turn to end")
+	h.noQueued(t, bot.ID)
+	if n := h.llm.requestCount(); n != 2 {
+		t.Errorf("%d calls of the model, want 2: both messages in one turn", n)
+	}
+}
+
+// TestCutTurnQueuesOnlyForEndBot: closing a task ends the event of its turn; a budget
+// pause that meets EndBot puts the event back.
+func TestCutTurnQueuesOnlyForEndBot(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	h.llm.blocking, h.llm.started = true, make(chan struct{}, 1)
+	eng := h.newEngine()
+	startEngine(t, eng)
+	task, err := eng.CreateTask(ctx, bot.ID, "t", "d", "do it", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-h.llm.started
+	if _, err := eng.CloseTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !h.isRunning(eng, task.ID) }, "the task's turn to end")
+	h.noQueued(t, task.ID)
+
+	pod, _ := h.st.GetPod(ctx, bot.PodID)
+	release := eng.EndBot(bot.ID)
+	defer release()
+	var evs []model.MailboxEvent
+	for range 2 {
+		ev, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, Status: model.MailboxProcessing})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs = append(evs, ev)
+	}
+	eng.pauseBotForBudget(ctx, pod, bot, &evs[0], evs[1:], false, "chat", turnEventContext{}, model.ErrGrantBudgetExceeded)
+	if notes := archiveBot(t, h.st, bot.ID, true).ArchiveNotes; len(notes) != 1 || !isArchiveNote(notes[0], "2") {
+		t.Errorf("notes = %+v, want one that counts 2", notes)
+	}
+	if left, _ := h.st.ListBudgetPausedMailbox(ctx, bot.ID); len(left) != 0 {
+		t.Errorf("paused events left: %+v", left)
+	}
 }

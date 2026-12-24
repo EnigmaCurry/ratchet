@@ -705,6 +705,16 @@ stateDiagram-v2
     webhook (`409`), another bot, timer, monitor, process exit, approval, restart
     notice. If the message was stored just before the archive, the refused delivery
     writes the note for it.
+  - *A turn under way:* `EndBot` cancels it and does not wait. A turn cut short puts
+    its events (also those it took in later) back to `pending`, so the archive drops
+    and counts them whether the turn has ended or not, and if the archive fails they
+    wake the bot again. Its context carries its event's ID (`model.WithTurnEvent`), and
+    the store refuses each message or event from such a context, in the `INSERT`
+    itself, once that event is `dropped`: nothing of the turn comes after the note,
+    however long it takes to stop and also after unarchiving. Tool calls it left open
+    are answered with an error before the note. What it spent stays in the usage
+    records. A final answer and the `done` of its events are stored in one transaction
+    (`Message.EndsEvents`), so a turn that finished first gets no note.
   - *The same request again:* a dropped event gives up its `request_id`, so a webhook
     sent again after unarchiving runs as new, once.
   - *Unarchiving* drops likewise what an older version left queued.

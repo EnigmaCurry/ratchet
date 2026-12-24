@@ -215,8 +215,9 @@ func TestEndBotEndsMonitorBeingStarted(t *testing.T) {
 	}
 }
 
-// Nothing wakes an archived bot: no new event is taken, and one queued before
-// stays queued. Once unarchived it works again.
+// Nothing wakes an archived bot: no new event is taken, and the engine leaves the
+// ones queued before, also that of the cut turn, to the store, which drops them when
+// it archives the bot (this fake one does not). Once unarchived the bot works again.
 func TestArchivedBotDoesNotWake(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-1", "pod1")
@@ -244,8 +245,8 @@ func TestArchivedBotDoesNotWake(t *testing.T) {
 	if n := env.llm.requestCount(); n != 1 {
 		t.Fatalf("%d LLM calls, want only the first turn's", n)
 	}
-	if n := env.pendingEvents(bot.ID); n != 1 {
-		t.Fatalf("%d events queued, want 1", n)
+	if n := env.pendingEvents(bot.ID); n != 2 {
+		t.Fatalf("%d events queued, want 2", n)
 	}
 
 	bot.Archived = false

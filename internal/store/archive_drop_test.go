@@ -361,3 +361,78 @@ func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
 		t.Errorf("notes = %+v though nothing was missed", notes)
 	}
 }
+
+// TestCutTurnWritesNothingAfterArchive: once its event is dropped, a turn puts nothing
+// more in a log or a queue, its own or another bot's. The tool calls it left open are
+// answered before the note.
+func TestCutTurnWritesNothingAfterArchive(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted %v", encrypted), func(t *testing.T) {
+			s := newTestStore(t)
+			kr := vault.New()
+			s.SetKeyring(kr)
+			pod, err := s.CreatePod(context.Background(), model.Pod{Slug: "p", DisplayName: "P", Encrypted: encrypted, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if encrypted {
+				kr.UnlockPodWithDEK(pod, []byte(strings.Repeat("k", 32)))
+			}
+			bot, other := mustCreateBot(t, s, pod.ID, "b"), mustCreateBot(t, s, pod.ID, "other")
+			mustEnqueue(t, s, bot.ID, "ev", model.MailboxProcessing)
+			ctx := model.WithTurnEvent(context.Background(), "ev")
+			say := func(botID, role string, calls ...model.ToolCall) error {
+				_, err := s.AppendMessage(ctx, model.Message{BotID: botID, Role: role, Content: "x", ToolCalls: calls, EndsEvents: []string{"none"}})
+				return err
+			}
+			if err := say(bot.ID, "assistant", model.ToolCall{ID: "c1"}, model.ToolCall{ID: "c2"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, Role: "tool", ToolCallID: "c1", Content: "ok"}); err != nil {
+				t.Fatal(err)
+			}
+
+			if n := len(setArchived(t, s, bot.ID, true).ArchiveNotes); n != 2 {
+				t.Errorf("%d messages to show, want the answer for c2 and the note", n)
+			}
+			for _, archived := range []bool{true, false} {
+				for _, id := range []string{bot.ID, other.ID} {
+					if err := say(id, "assistant"); !errors.Is(err, model.ErrBotArchived) {
+						t.Errorf("archived %v: the cut turn wrote to a log: %v", archived, err)
+					}
+					for _, req := range []string{"", "r"} {
+						if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: id, RequestID: req}); !errors.Is(err, model.ErrBotArchived) {
+							t.Errorf("archived %v: the cut turn queued an event (request %q): %v", archived, req, err)
+						}
+					}
+				}
+				setArchived(t, s, bot.ID, false)
+			}
+			log := logOf(t, s, bot.ID)
+			if len(log) != 4 || log[2].ToolCallID != "c2" || log[2].Content != model.ArchivedToolResultContent || !strings.Contains(log[3].Content, "1 waiting event was") {
+				t.Errorf("log = %+v, want the reply, two answers and the note", log)
+			}
+			if len(logOf(t, s, other.ID)) != 0 {
+				t.Error("the other bot's log has something")
+			}
+		})
+	}
+}
+
+// TestFinalAnswerEndsItsEvents: the answer and the end of its events are one step.
+func TestFinalAnswerEndsItsEvents(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	bot := mustCreateBot(t, s, mustCreatePod(t, s, "p").ID, "b")
+	mustEnqueue(t, s, bot.ID, "e1", model.MailboxProcessing)
+	mustEnqueue(t, s, bot.ID, "e2", model.MailboxProcessing)
+	mustEnqueue(t, s, bot.ID, "e3", model.MailboxPending)
+	if _, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, Role: "assistant", Content: "done", EndsEvents: []string{"e1", "e2", "e3"}}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"e1": model.MailboxDone, "e2": model.MailboxDone, "e3": model.MailboxPending} {
+		if got := mailboxStatus(t, s, id); got != want {
+			t.Errorf("%s is %q, want %q", id, got, want)
+		}
+	}
+}

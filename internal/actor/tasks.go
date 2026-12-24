@@ -631,7 +631,7 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 	// Cancel the task's in-flight LLM turn (only a user Close cancels it), start
 	// no other until the task is closed, and end its monitors: they would keep
 	// their slots in the Pod.
-	defer e.holdBot(taskID)()
+	defer e.holdBot(taskID, false)()
 	e.abortBotMonitors([]string{taskID})
 
 	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)

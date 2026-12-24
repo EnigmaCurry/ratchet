@@ -277,6 +277,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// identity (model, context window, system prompt, TTS, avatar, env, ...).
 	bot = e.effectiveBot(ctx, bot)
 
+	ctx = model.WithTurnEvent(ctx, ev.ID)
 	turnCtx, cancel := context.WithCancel(ctx)
 	compactCtx, cancelCompact := context.WithCancel(ctx)
 	e.mu.Lock()
@@ -345,12 +346,20 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			priority = p
 		}
 	}
-	finishTurnEvents := func(status string) {
+	// endTurn is for a turn that came to its own end, finishTurnEvents for one that
+	// did not: if EndBot cut it short, its events go back to the queue.
+	endTurn := func(status string) {
 		e.clearBudgetPauseNoticeEpisode(bot.ID)
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
 		}
+	}
+	finishTurnEvents := func(status string) {
+		if e.isEnding(bot.ID) {
+			status = model.MailboxPending
+		}
+		endTurn(status)
 	}
 
 	// Execute any approved bash/monitor command(s) claimed by this turn under
@@ -475,6 +484,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		target, rerr := e.resolveBotModel(turnCtx, pod, iterBot, purpose)
 		if rerr != nil {
 			e.clearLiveStream(pod.ID, bot.ID)
+			if e.isEnding(bot.ID) {
+				finishTurnEvents(model.MailboxDone)
+				return
+			}
 			var unavail *model.BotModelUnavailableError
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
 				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, rerr)
@@ -753,10 +766,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.spawnTaskMetadataInference(pod, bot, metaPrompt)
 			metaPrompt = ""
 		}
-		if lerr != nil {
+		if lerr != nil || e.isEnding(bot.ID) {
 			e.clearLiveStream(pod.ID, bot.ID)
 			if turnCtx.Err() != nil {
 				// User clicked Stop (or daemon shutting down): mark event done cleanly.
+				// If the bot is being ended, an answer that came all the same is
+				// thrown away: the message it answers counts as not answered.
 				finishTurnEvents(model.MailboxDone)
 				measureOnEarlyExit()
 				return
@@ -916,7 +931,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		saved := false
 		if resp.Content != "" || len(resp.ToolCalls) > 0 || resp.ReasoningContent != "" {
 			var err error
+			var ends []string
+			if len(resp.ToolCalls) == 0 {
+				// The final answer and the end of its events are stored in one: an
+				// archive comes before both or after both.
+				ends = append(ends, ev.ID)
+				for i := range preDrained {
+					ends = append(ends, preDrained[i].ID)
+				}
+			}
 			savedAsst, err = e.deps.Store.AppendMessage(ctx, model.Message{
+				EndsEvents:       ends,
 				BotID:            bot.ID,
 				PodID:            pod.ID,
 				Role:             "assistant",
@@ -1020,10 +1045,31 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			pendingMedia:     turnMedia,
 			mediaSynced:      &mediaSynced,
 		}
+		answerUnrun := func(callID, content string) {
+			savedSkip, err := e.deps.Store.AppendMessage(ctx, model.Message{
+				BotID:      bot.ID,
+				PodID:      pod.ID,
+				Role:       "tool",
+				EventType:  model.EventToolResult,
+				ChainID:    turnEv.chainID,
+				HopCount:   turnEv.hop,
+				Content:    content,
+				ToolCallID: callID,
+				CreatedAt:  time.Now().UTC(),
+			})
+			if err == nil {
+				e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedSkip})
+			}
+		}
 		for idx, call := range resp.ToolCalls {
 			// Check immediately before publishing running_tool so a cancelled turn
 			// never writes a stale running_tool state after StopBot restored sleeping.
 			if turnCtx.Err() != nil {
+				if e.isEnding(bot.ID) {
+					for _, cut := range resp.ToolCalls[idx:] {
+						answerUnrun(cut.ID, model.ArchivedToolResultContent)
+					}
+				}
 				finishTurnEvents(model.MailboxDone)
 				measureOnEarlyExit()
 				return
@@ -1048,7 +1094,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			} else if tc.alertOut != nil {
 				eventType = model.EventUserAlert
 			}
-			savedTool, _ := e.deps.Store.AppendMessage(ctx, model.Message{
+			savedTool, terr := e.deps.Store.AppendMessage(ctx, model.Message{
 				BotID:      bot.ID,
 				PodID:      pod.ID,
 				Role:       "tool",
@@ -1059,8 +1105,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				ToolCallID: call.ID,
 				CreatedAt:  time.Now().UTC(),
 			})
-			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
-			e.notifyToolPush(ctx, pod, bot, savedTool, eventType, tc)
+			if !errors.Is(terr, model.ErrBotArchived) {
+				e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
+				e.notifyToolPush(ctx, pod, bot, savedTool, eventType, tc)
+			}
 			chatMsgs = append(chatMsgs, model.ChatMessage{
 				Role:       "tool",
 				Content:    result,
@@ -1072,18 +1120,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				// result for each trailing call so tool-call framing stays valid.
 				skipMsg := fmt.Sprintf("skipped: awaiting approval of an earlier command (approval_id=%s); re-issue after approval if still needed.", tc.approvalOut.ID)
 				for _, trailing := range resp.ToolCalls[idx+1:] {
-					savedSkip, _ := e.deps.Store.AppendMessage(ctx, model.Message{
-						BotID:      bot.ID,
-						PodID:      pod.ID,
-						Role:       "tool",
-						EventType:  model.EventToolResult,
-						ChainID:    turnEv.chainID,
-						HopCount:   turnEv.hop,
-						Content:    skipMsg,
-						ToolCallID: trailing.ID,
-						CreatedAt:  time.Now().UTC(),
-					})
-					e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedSkip})
+					answerUnrun(trailing.ID, skipMsg)
 					chatMsgs = append(chatMsgs, model.ChatMessage{
 						Role:       "tool",
 						Content:    skipMsg,
@@ -1101,6 +1138,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// tool iteration. The turn context stays live (only user Close
 			// cancels it); the defer below cleans it up normally.
 			break
+		}
+
+		if e.isEnding(bot.ID) && !suspendedForApproval && !suspendedForInterview {
+			finishTurnEvents(model.MailboxDone)
+			measureOnEarlyExit()
+			return
 		}
 
 		// Inject any workspace images loaded via view_image this turn as
@@ -1129,7 +1172,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// release the Pod container hold immediately. Any concurrently arriving
 		// wakes remain safely queued in mailbox_events until decided or expired.
 		if suspendedForApproval {
-			finishTurnEvents(model.MailboxDone)
+			endTurn(model.MailboxDone)
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting bash approval")
 			measureOnEarlyExit()
 			return
@@ -1144,7 +1187,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				// A new event is already queued (e.g. a fast interview reply):
 				// fall through and let the normal mid-turn injection process it.
 			} else {
-				finishTurnEvents(model.MailboxDone)
+				endTurn(model.MailboxDone)
 				e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting user answer")
 				// The turn stops here, before maybeCompact: still report
 				// how full the context is (no compaction while waiting).
@@ -1154,7 +1197,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 
 		// Mid-turn tool-boundary injection.
+		// These end with the turn, like the event that started it.
 		drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
+		preDrained = append(preDrained, drained...)
 		for _, mev := range drained {
 			p := parseInboxPayload(mev.Payload)
 			if !p.AlreadyAppended {
@@ -1182,11 +1227,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if !bot.IsTask() {
 				e.applyTurnEvent(ctx, pod, bot, &mev, &turnEv)
 			}
-			_ = e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxDone)
 		}
 	}
 
-	finishTurnEvents(model.MailboxDone)
+	endTurn(model.MailboxDone)
 
 	// Post-turn compaction watermark check. Stop leaves it running; only ending
 	// the bot cancels it.

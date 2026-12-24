@@ -16,10 +16,17 @@ import (
 const botIsArchivedSQL = `EXISTS (SELECT 1 FROM bots b LEFT JOIN bots p ON p.id = b.parent_bot_id
 	WHERE b.id = ? AND (b.archived = 1 OR p.archived = 1))`
 
+// turnIsDroppedSQL is true if the event of a turn (model.TurnEvent) was dropped.
+const turnIsDroppedSQL = `EXISTS (SELECT 1 FROM mailbox_events t WHERE t.id = ? AND t.status = '` + model.MailboxDropped + `')`
+
 // dropQueuedEvents marks every unfinished mailbox event of a bot and of its tasks
 // as dropped, and puts a note with the count in the log of each that had any. It
 // returns the notes. The request IDs of the events count as unseen again, so that
 // what is sent once more after unarchiving runs.
+//
+// The event of a turn that was cut short is among them (processing, or queued again),
+// and from here on the store refuses what that turn still writes. A tool call it left
+// without an answer gets one, before the note.
 //
 // An event still being taken in (admitting) is dropped too but not counted: its
 // message is not in the log yet. The one who takes it in finds it dropped, and
@@ -55,6 +62,11 @@ func (s *SQLiteStore) dropQueuedEvents(ctx context.Context, tx *sql.Tx, bot mode
 			model.BotStateSleeping, id, model.BotStatePausedHops); err != nil {
 			return nil, err
 		}
+		answers, err := s.answerCutToolCalls(ctx, tx, id, bot.PodID, encrypted)
+		if err != nil {
+			return nil, err
+		}
+		notes = append(notes, answers...)
 		note, err := s.insertNote(ctx, tx, model.ArchiveDropNote(id, bot.PodID, podSlug, int(n), nowUTC()), encrypted)
 		if err != nil {
 			return nil, err
@@ -62,6 +74,35 @@ func (s *SQLiteStore) dropQueuedEvents(ctx context.Context, tx *sql.Tx, bot mode
 		notes = append(notes, note)
 	}
 	return notes, nil
+}
+
+// answerCutToolCalls stores an answer for each tool call of the last reply in a log
+// that has none, and returns them.
+func (s *SQLiteStore) answerCutToolCalls(ctx context.Context, tx *sql.Tx, botID, podID string, encrypted bool) ([]model.Message, error) {
+	_, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	last, err := queryMessagesFrom(ctx, tx, dek, podID, messageSelect+`WHERE m.bot_id = ?
+		AND m.seq >= (SELECT MAX(seq) FROM messages WHERE bot_id = ? AND role = 'assistant') ORDER BY m.seq`, botID, botID)
+	if err != nil {
+		return nil, err
+	}
+	calls, asst, _ := model.UnansweredToolCalls(last)
+	var answers []model.Message
+	for _, call := range calls {
+		m, err := insertMessage(ctx, tx, model.Message{
+			BotID: botID, PodID: podID, Role: "tool", EventType: model.EventToolResult,
+			ChainID: asst.ChainID, HopCount: asst.HopCount,
+			Content: model.ArchivedToolResultContent, ToolCallID: call.ID, CreatedAt: nowUTC(),
+		}, encrypted, dek)
+		if err != nil {
+			return nil, err
+		}
+		answers = append(answers, m)
+	}
+	return answers, nil
 }
 
 // skipMissedSchedules moves the schedules of a bot and of its tasks that came due

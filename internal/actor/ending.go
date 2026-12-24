@@ -16,12 +16,12 @@ import (
 // cancel function, so a turn just claimed, or an event queued while the bot was
 // busy, would start one after it.
 func (e *Engine) EndBot(botID string) (release func()) {
-	releases := []func(){e.holdBot(botID)}
+	releases := []func(){e.holdBot(botID, true)}
 	ids := []string{botID}
 	// Listed after the bot itself is held, so that it starts no further task.
 	if tasks, err := e.deps.Store.ListTasksByParent(context.Background(), botID); err == nil {
 		for _, t := range tasks {
-			releases = append(releases, e.holdBot(t.ID))
+			releases = append(releases, e.holdBot(t.ID, true))
 			ids = append(ids, t.ID)
 		}
 	}
@@ -36,12 +36,26 @@ func (e *Engine) EndBot(botID string) (release func()) {
 	}
 }
 
+// isEnding reports whether EndBot holds botID.
+func (e *Engine) isEnding(botID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ending[botID]
+}
+
 // holdBot keeps botID from starting a turn until release is called, and cancels
 // the one it has. The hold outlasts release until the bot's running loop, if
 // any, has ended: that loop may have claimed an event before the hold.
-func (e *Engine) holdBot(botID string) (release func()) {
+//
+// With ending set (EndBot, not a closing task), a turn that this cuts short puts its
+// events back in the queue: an archive drops and counts them, and if the archive or
+// delete fails they wake the bot again.
+func (e *Engine) holdBot(botID string, ending bool) (release func()) {
 	e.mu.Lock()
 	e.holds[botID]++
+	if ending {
+		e.ending[botID] = true
+	}
 	if cancel := e.compactCancels[botID]; cancel != nil {
 		cancel()
 	}
@@ -59,6 +73,7 @@ func (e *Engine) holdBot(botID string) (release func()) {
 			return
 		}
 		delete(e.holds, botID)
+		delete(e.ending, botID)
 		e.mu.Unlock()
 		e.wakeIfPending(botID)
 	}
@@ -86,6 +101,7 @@ func (e *Engine) clearRunningLocked(botID string) {
 		return
 	}
 	delete(e.holds, botID)
+	delete(e.ending, botID)
 	// The bot may be in use again (unarchived, reopened, or its delete failed).
 	if e.wg.TryAdd() {
 		go func() {

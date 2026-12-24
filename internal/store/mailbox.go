@@ -56,7 +56,8 @@ func decryptMailboxPayload(ev *model.MailboxEvent, dek []byte, podID string) err
 //
 // An archived bot takes no event: model.ErrBotArchived. The INSERT itself checks
 // that, so an event is either stored before the bot is archived, and dropped then,
-// or refused.
+// or refused. So is what a turn sends whose own event was dropped
+// (model.WithTurnEvent).
 func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
 	if ev.ID == "" {
 		ev.ID = newUUID()
@@ -106,9 +107,9 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 
 	if ev.RequestID == "" {
 		res, err := s.db.ExecContext(ctx,
-			`INSERT INTO mailbox_events (`+mailboxColumns+`) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT `+botIsArchivedSQL,
+			`INSERT INTO mailbox_events (`+mailboxColumns+`) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT `+botIsArchivedSQL+` AND NOT `+turnIsDroppedSQL,
 			ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
-			payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt), ev.BotID,
+			payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt), ev.BotID, model.TurnEvent(ctx),
 		)
 		if err != nil {
 			return model.MailboxEvent{}, err
@@ -149,7 +150,7 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	}
 
 	var archived bool
-	if err := tx.QueryRowContext(ctx, `SELECT `+botIsArchivedSQL, ev.BotID).Scan(&archived); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT `+botIsArchivedSQL+` OR `+turnIsDroppedSQL, ev.BotID, model.TurnEvent(ctx)).Scan(&archived); err != nil {
 		return model.MailboxEvent{}, err
 	}
 	if archived {

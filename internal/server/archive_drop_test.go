@@ -8,9 +8,81 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 )
+
+// archiveSteps notes the approvals that are cancelled and the Matrix rooms looked up.
+type archiveSteps struct{ cancelled, rooms []string }
+
+type approvalActor struct {
+	*fakeActor
+	steps *archiveSteps
+}
+
+func (a approvalActor) ResolveBashApproval(context.Context, string, string, string, model.BashApprovalActionRequest, bool) (model.BashApprovalActionResponse, error) {
+	return model.BashApprovalActionResponse{}, nil
+}
+func (a approvalActor) SweepPodExpiredApprovals(context.Context, string) int { return 0 }
+func (a approvalActor) CancelApprovedBashApprovalsForPod(context.Context, string, string) int {
+	return 0
+}
+func (a approvalActor) CancelBotBashApprovals(_ context.Context, botID, _ string) int {
+	a.steps.cancelled = append(a.steps.cancelled, botID)
+	return 0
+}
+
+type roomStore struct {
+	*store.SQLiteStore
+	steps *archiveSteps
+}
+
+func (s roomStore) GetMatrixRoom(ctx context.Context, botID string) (model.MatrixRoom, error) {
+	s.steps.rooms = append(s.steps.rooms, botID)
+	return s.SQLiteStore.GetMatrixRoom(ctx, botID)
+}
+
+// TestArchiveEndsBotBothWays: the archive button and the settings do the same: they
+// cancel the bot's approvals, tell Matrix, and leave the bot sleeping.
+func TestArchiveEndsBotBothWays(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct{ name, method, path string }{
+		{"archive", http.MethodPost, "/archive"},
+		{"settings", http.MethodPut, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := newTaskTestEnv(t)
+			steps := &archiveSteps{}
+			env.srv = server.New(server.Deps{
+				Cfg: env.cfg, Store: env.st, Sandbox: env.sb, Hub: env.hub,
+				Actor:          approvalActor{env.fa, steps},
+				Matrix:         matrix.New(config.Config{}, roomStore{env.st, steps}, nil, nil),
+				AuthMiddleware: auth.Middleware(env.cfg.AuthUserHeader, ""), UserFromContext: auth.UserFromContext,
+			})
+			pod, err := env.st.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bot, err := env.st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "b", DisplayName: "B", State: model.BotStateWaitingInput})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec := env.do(t, c.method, "/api/bots/"+bot.ID+c.path, `{"archived":true}`); rec.Code != http.StatusOK {
+				t.Fatalf("archive = %d: %s", rec.Code, rec.Body)
+			}
+			if want := []string{bot.ID}; !slices.Equal(steps.cancelled, want) || !slices.Equal(steps.rooms, want) {
+				t.Errorf("approvals cancelled for %v, Matrix told about %v; want the bot once each", steps.cancelled, steps.rooms)
+			}
+			if got, _ := env.st.GetBot(ctx, bot.ID); got.State != model.BotStateSleeping {
+				t.Errorf("state = %q, want sleeping", got.State)
+			}
+		})
+	}
+}
 
 // staleStore still shows an archived bot as it was before.
 type staleStore struct{ *store.SQLiteStore }

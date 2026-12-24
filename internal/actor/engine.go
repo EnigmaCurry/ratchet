@@ -111,6 +111,8 @@ type Engine struct {
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
 	holds map[string]int
+	// ending has the bots among them that EndBot holds.
+	ending map[string]bool
 	// compactCancels: botID -> cancel func for the turn's post-turn compaction,
 	// which StopBot leaves alone.
 	compactCancels map[string]context.CancelFunc
@@ -198,6 +200,7 @@ func NewEngine(deps Deps) *Engine {
 		running:               make(map[string]bool),
 		cancels:               make(map[string]context.CancelFunc),
 		holds:                 make(map[string]int),
+		ending:                make(map[string]bool),
 		compactCancels:        make(map[string]context.CancelFunc),
 		baseCtx:               context.Background(),
 		live:                  make(map[string]*liveBotEntry),

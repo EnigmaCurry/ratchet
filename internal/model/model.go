@@ -413,6 +413,26 @@ const (
 	MailboxDropped = "dropped"
 )
 
+// ArchivedToolResultContent answers a tool call that was cut off because its bot was
+// being archived: a call without an answer would make the next prompt invalid.
+const ArchivedToolResultContent = "error: tool call interrupted because the bot was being archived; it may not have completed, and it was NOT run again."
+
+type turnEventKey struct{}
+
+// WithTurnEvent marks ctx as belonging to the turn that eventID started. Once that
+// event is dropped, because the bot was archived, the store refuses with
+// ErrBotArchived what the turn still wants to put in a log or a queue: checked in the
+// write itself, so nothing of the turn comes after the note about the drop.
+func WithTurnEvent(ctx context.Context, eventID string) context.Context {
+	return context.WithValue(ctx, turnEventKey{}, eventID)
+}
+
+// TurnEvent returns the event ID of WithTurnEvent, or "".
+func TurnEvent(ctx context.Context) string {
+	id, _ := ctx.Value(turnEventKey{}).(string)
+	return id
+}
+
 // ArchiveDropNote is the note in a bot's log that n events were dropped because
 // the bot was archived. It has the role "user", like the notice after a restart, so
 // that the bot too knows not to answer the messages above it after unarchiving.
@@ -610,9 +630,9 @@ type Bot struct {
 	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`    // sticky: task has already received parent context (snapshot or history/sibling tools)
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
 
-	// ArchiveNotes is set only on what UpdateBot returns: the notes it put in the
-	// logs of the bot and its tasks about events dropped at archive and schedules
-	// missed until unarchive.
+	// ArchiveNotes is set only on what UpdateBot returns: what it put in the logs of
+	// the bot and its tasks. These are the notes about events dropped at archive and
+	// schedules missed until unarchive, and the answers to tool calls it cut off.
 	ArchiveNotes []Message `json:"-"`
 }
 
@@ -744,6 +764,10 @@ type Message struct {
 	Origin              string     `json:"origin,omitempty"` // where a user message was typed: "" (Ratchet) or MessageOriginMatrix
 	TokenEstimate       int        `json:"token_estimate"`
 	CreatedAt           time.Time  `json:"created_at"`
+
+	// EndsEvents are IDs of mailbox events that AppendMessage marks as done together
+	// with storing the message, if they are still being processed.
+	EndsEvents []string `json:"-"`
 }
 
 // MessageOriginMatrix marks a user message that arrived through the Matrix
