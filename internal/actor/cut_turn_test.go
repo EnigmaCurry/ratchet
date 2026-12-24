@@ -285,6 +285,139 @@ func TestCompletionWaitsForBudget(t *testing.T) {
 	waitFor(t, func() bool { evs, _ := h.st.ListBudgetPausedMailbox(ctx, bot.ID); return len(evs) == 1 }, "the result to wait")
 }
 
+// lateListStore runs hook when a turn or a recovery reads the log.
+type lateListStore struct {
+	*store.SQLiteStore
+	hook func()
+}
+
+func (s *lateListStore) ListMessagesAfterSeq(ctx context.Context, botID string, seq int64) ([]model.Message, error) {
+	msgs, err := s.SQLiteStore.ListMessagesAfterSeq(ctx, botID, seq)
+	if hook := s.hook; hook != nil {
+		s.hook = nil
+		hook()
+	}
+	return msgs, err
+}
+
+// TestRecoveryWritesNothingAfterArchive: a bot archived, and unarchived, while the turn
+// that a restart cut is being recovered. The note stays the last word.
+func TestRecoveryWritesNothingAfterArchive(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	ev, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, EventType: model.EventUserMessage, Status: model.MailboxProcessing, Payload: []byte(`{"content":"old","already_appended":true}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := h.newEngine()
+	eng.deps.Store = &lateListStore{SQLiteStore: h.st, hook: func() {
+		archiveBot(t, h.st, bot.ID, true)
+		archiveBot(t, h.st, bot.ID, false)
+	}}
+	eng.recoverClaimedBotLocked(ctx, bot.ID, []model.MailboxEvent{ev})
+	if log := h.log(t, bot.ID); len(log) != 1 || !isArchiveNote(log[0], "1") {
+		t.Errorf("log = %+v, want the note only", log)
+	}
+	h.noQueued(t, bot.ID)
+}
+
+// TestEndBotCutsTasks: the message a task was working on is dropped and noted when its
+// parent is archived, also if the task's turn has ended before the archive is stored.
+func TestEndBotCutsTasks(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	h.llm.blocking, h.llm.started = true, make(chan struct{}, 1)
+	eng := h.newEngine()
+	startEngine(t, eng)
+	task, err := eng.CreateTask(ctx, bot.ID, "t", "d", "do it", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-h.llm.started
+	release := eng.EndBot(bot.ID)
+	defer release()
+	waitFor(t, func() bool { return !h.isRunning(eng, task.ID) }, "the task's turn to end")
+	archiveBot(t, h.st, bot.ID, true)
+	if log := h.log(t, task.ID); !isArchiveNote(log[len(log)-1], "1") {
+		t.Errorf("the task's log ends with %+v, want the note", log[len(log)-1])
+	}
+}
+
+// TestCutTurnTakesInNothingMore: a turn cut during its last tool call takes no further
+// message out of the queue.
+func TestCutTurnTakesInNothingMore(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	pod, _ := h.st.GetPod(ctx, bot.PodID)
+	eng := h.newEngine()
+	started, goOn := make(chan struct{}), make(chan struct{})
+	h.sandbox.onBash = func(model.BashRequest) (model.BashResult, error) {
+		close(started)
+		<-goOn
+		return model.BashResult{}, nil
+	}
+	h.llm.byModel["m"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"sleep 9"}`)}}}
+	startEngine(t, eng)
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "work"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := eng.pauseHop(ctx, pod, bot, deliverSpec{eventType: model.EventBotMessage, content: "NEXT", sender: "peer", chainID: newChainID()}, 13); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ResumeBotHops(ctx, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	release := eng.EndBot(bot.ID)
+	close(goOn)
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the turn to end")
+	if n := countMessages(h.log(t, bot.ID), "NEXT"); n != 0 {
+		t.Error("the cut turn took in one more message")
+	}
+	release()
+	waitFor(t, func() bool { l := h.log(t, bot.ID); return l[len(l)-1].Content == "done" }, "the answer")
+	if n := countMessages(h.log(t, bot.ID), "NEXT"); n != 1 {
+		t.Errorf("the next message is %d times in the log", n)
+	}
+}
+
+// resolvingLLM lets a test step in while the model is resolved.
+type resolvingLLM struct {
+	*fakeLLM
+	resolve func(ctx context.Context) error
+}
+
+func (l resolvingLLM) ResolveBotModel(ctx context.Context, _ model.Pod, bot model.Bot, _ string) (*model.LLMTarget, error) {
+	return &model.LLMTarget{ModelID: bot.Model, ContextWindow: 32768, MaxTokens: 1000, SupportsTools: true}, l.resolve(ctx)
+}
+
+// TestCutWhileModelIsResolved: a turn cut there leaves no error in the log, and its
+// message waits.
+func TestCutWhileModelIsResolved(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	started := make(chan struct{})
+	eng.deps.LLM = resolvingLLM{h.llm, func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	startEngine(t, eng)
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "work"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	defer eng.EndBot(bot.ID)()
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the turn to end")
+	if log := h.log(t, bot.ID); len(log) != 1 {
+		t.Errorf("log = %+v, want the message only", log)
+	}
+	if ids, _ := h.st.ListBotsWithPendingMailbox(ctx); !containsString(ids, bot.ID) {
+		t.Error("the message of the cut turn does not wait")
+	}
+}
+
 // TestAnswerWhileBotEnds: the model answers without an error, the bot is ending, and
 // the turn is not cancelled yet. The answer is thrown away and the message waits.
 func TestAnswerWhileBotEnds(t *testing.T) {
@@ -307,5 +440,40 @@ func TestAnswerWhileBotEnds(t *testing.T) {
 	}
 	if ids, _ := h.st.ListBotsWithPendingMailbox(ctx); !containsString(ids, bot.ID) {
 		t.Error("the message does not wait")
+	}
+}
+
+// toolArchiveStore archives the bot just before the result of a tool call is stored.
+type toolArchiveStore struct {
+	*store.SQLiteStore
+	t *testing.T
+}
+
+func (s *toolArchiveStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	if m.Role == "tool" {
+		archiveBot(s.t, s.SQLiteStore, m.BotID, true)
+	}
+	return s.SQLiteStore.AppendMessage(ctx, m)
+}
+
+// TestRefusedResultIsNotShown: a tool result that the store refused is not sent to the
+// browser either.
+func TestRefusedResultIsNotShown(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	events, unsubscribe := h.hub.Subscribe()
+	defer unsubscribe()
+	eng := h.newEngine()
+	eng.deps.Store = &toolArchiveStore{SQLiteStore: h.st, t: t}
+	h.llm.byModel["m"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{toolCall("list_schedules", "{}")}}}
+	startEngine(t, eng)
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "work"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the turn to end")
+	for len(events) > 0 {
+		if m, ok := (<-events).Payload.(model.Message); ok && (m.Role == "tool" || m.Seq == 0) {
+			t.Errorf("sent to the browser: %+v", m)
+		}
 	}
 }

@@ -83,6 +83,9 @@ func TestArchiveDropsQueuedEvents(t *testing.T) {
 			t.Errorf("event %s is %q after archive, want %q", id, got, want)
 		}
 	}
+	if n := countRows(t, s, `SELECT COUNT(*) FROM mailbox_events WHERE status = 'dropped' AND request_id <> ''`); n != 0 {
+		t.Errorf("%d dropped events still hold their request ID", n)
+	}
 	if len(archived.ArchiveNotes) != 2 {
 		t.Fatalf("ArchiveNotes = %+v, want one for the bot and one for its task", archived.ArchiveNotes)
 	}
