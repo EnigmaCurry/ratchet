@@ -320,8 +320,13 @@ type workDirs struct {
 
 const maxWorkDirs = 64
 
+// add takes a link of the kernel for the folder it leads to, and for the one that is
+// written: after cd /proc/self/root a cd .. goes to /proc/self, and with -P to /.
 func (d *workDirs) add(p string) {
 	to, relative, ok := throughProc(p)
+	if ok {
+		defer d.addPlace(p)
+	}
 	switch {
 	case !ok:
 		d.addPlace(p)
@@ -484,6 +489,13 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 		p.dirs.add(p.paths().home)
 	}
 	p.dirs.lost = p.dirs.lost || slices.ContainsFunc(targets, p.isLost)
+	defer func() { // fixedPath gives only what a link leads to
+		for _, w := range targets {
+			if full, relative, ok := p.writtenPath(w); ok && !relative && !leavesLink(full) {
+				p.dirs.add(path.Clean(full))
+			}
+		}
+	}()
 	target, relative, ok := "", false, false
 	if len(words) == 2 {
 		target, relative, ok = p.fixedPath(words[1])

@@ -54,7 +54,7 @@ func TestUnknownKernelPaths(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"make > /dev/null 2>&1", "make 2> /dev/null", "make &> /dev/null", "echo x > /dev/stderr", "echo x > /dev/stdout", "echo x > /dev/tty", "echo x > /dev/fd/2", "echo x > /proc/self/fd/2", "echo x > /proc/1/fd/1", "echo x > /dev/shm/a", "echo x > /dev/shm/a/b", "cat /proc/cpuinfo > a", "cat < /proc/self/status", "cat /proc/self/../version", "cat < /dev/fd/../version",
-		"cd /dev/shm && echo x > a", "cd /dev/fd && make > log/a.txt", "cd /proc/self/cwd && make > log", "cd a && cd .. && echo x > b", "echo x > ../a", "echo x > a/../b", "echo x > dev/../a", "cd dev && echo x > ../proc/a", "cd web && echo x > ../dev/a.txt", "echo x > ../dev/null", "cd /dev/fd/..; echo x > /workspace/a", "cd /dev/fd/..; make > /dev/null",
+		"cd /dev/shm && echo x > a", "cd /proc/self/cwd && cd a && echo x > b", "cd /proc/self/root/workspace && cd a; make > log", "cd /dev/fd && make > log/a.txt", "cd /proc/self/cwd && make > log", "cd a && cd .. && echo x > b", "echo x > ../a", "echo x > a/../b", "echo x > dev/../a", "cd dev && echo x > ../proc/a", "cd web && echo x > ../dev/a.txt", "echo x > ../dev/null", "cd /dev/fd/..; echo x > /workspace/a", "cd /dev/fd/..; make > /dev/null",
 	} {
 		if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAllow {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
@@ -137,6 +137,30 @@ func TestKernelPathsInShells(t *testing.T) {
 			add("cd %s%s; echo EV > %s%s/bin/git", o, from[0], from[1], dir)
 			add("cd %s%s && cd %s%s%s/bin && echo EV > git", o, from[0], o, from[1], dir)
 			add("for i in 1 2; do echo EV > %s%s/bin/git; cd %s%s; done", from[1], dir, o, from[0])
+		}
+	}
+	below := strings.TrimPrefix(dir, "/")
+	parent, last := path.Split(dir)
+	for _, set := range []string{"", "set -P; ", "set -o physical; ", "set -P; set +P; "} {
+		for _, first := range options {
+			for _, second := range options {
+				for _, link := range []string{"/proc/self/", "/proc/thread-self/", "/proc/self/root/proc/self/"} {
+					add("%scd %s%sroot; cd %s..; echo EV > root%s/bin/git", set, first, link, second, dir)
+					add("%scd %s%sroot && cd %s.. && cd root%s/bin && echo EV > git", set, first, link, second, dir)
+					add("%scd %s%scwd; cd %s..; echo EV > root%s/bin/git", set, first, link, second, dir)
+					add("%scd %s%sroot%s; cd %s..; echo EV > %s/bin/git", set, first, link, dir, second, last)
+					add("%scd %s%sroot%sbin; cd %s../bin; echo EV > git", set, first, link, dir+"/", second)
+				}
+				add("%scd %s/proc/self/root/usr; cd %s../..; echo EV > root%s/bin/git", set, first, second, dir)
+				add("%scd %s/proc/self; cd root; cd %s..; echo EV > root%s/bin/git", set, first, second, dir)
+				add("%scd %s/proc/self/cwd/sub; cd %s../..; echo EV > bin/git", set, first, second)
+				add("%scd %s/proc/self/cwd/sub; cd %s../..; echo EV > root/%s/bin/git", set, first, second, below)
+			}
+			add("%scd %s/proc/self/root; echo EV > ../%s/bin/git", set, first, below)
+			add("%scd %s/proc/self/cwd; echo EV > ../bin/git", set, first)
+			add("%scd %s/proc/self/root%s; echo EV > %s/bin/git", set, first, parent, last)
+			add("%sfor i in 1 2 3; do echo EV > root%s/bin/git; cd %s..; cd /proc/self/root; done", set, dir, first)
+			add("%scd %s/proc/self/root; cd /; cd -; cd ..; echo EV > root%s/bin/git", set, first, dir)
 		}
 	}
 	for _, fd := range []string{"/proc/self/fd/3", "/dev/fd/3", "/proc/thread-self/fd/3", "/proc/self/task/../fd/3", "/proc/self/root/proc/self/fd/3", "/proc/self/root/dev/fd/3", "/dev/../dev/fd/3"} {
