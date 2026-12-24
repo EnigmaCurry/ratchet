@@ -21202,6 +21202,15 @@ function syncPodBashApprovalRuleNote(row, waitMs = 0) {
   if (next.textContent !== noteEl.textContent) noteEl.innerHTML = html;
 }
 
+// clearPodBashApprovalTest removes the answer of the test box, and drops one that is
+// still on its way, once the command or the rules are no longer those it is about.
+function clearPodBashApprovalTest(root) {
+  const resEl = root ? root.querySelector("#pod-ba-test-result") : null;
+  if (!resEl) return;
+  resEl._run = null;
+  resEl.innerHTML = "";
+}
+
 function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
   if (!root || !pod || isNew) return;
   const modeSel = root.querySelector("#pod-ba-mode-select");
@@ -21215,6 +21224,8 @@ function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
     listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row"), 400));
     listEl.addEventListener("change", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
   }
+  const rulesWrap = root.querySelector("#pod-ba-rules-wrap"); // the rules and the test box
+  if (rulesWrap && rulesWrap.addEventListener) rulesWrap.addEventListener("input", () => clearPodBashApprovalTest(root));
   syncPodBashApprovalModeUI(root);
   syncPodBashApprovalRuleButtons(root);
 }
@@ -21241,6 +21252,7 @@ function renderPodBashApprovalRulesIntoDOM(root, rules) {
   listEl.innerHTML = rules
     .map((r, i) => renderBashApprovalRuleRowHTML(r, i, rules.length, { esc, escAttr }))
     .join("");
+  clearPodBashApprovalTest(root);
   syncPodBashApprovalRuleButtons(root);
 }
 
@@ -21265,6 +21277,7 @@ function removePodBashApprovalRuleRow(btnEl, root = $("#modal-root")) {
   // Keep keyboard users in place: the removed button had the focus.
   const neighbor = row.nextElementSibling || row.previousElementSibling;
   row.remove();
+  clearPodBashApprovalTest(root);
   syncPodBashApprovalRuleButtons(root);
   const target =
     (neighbor && neighbor.querySelector(".pod-ba-remove")) || (root && root.querySelector('[data-action="pod-ba-add-rule"]'));
@@ -21365,8 +21378,10 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   const wakeEl = root.querySelector("#pod-ba-test-wake");
   const resEl = root.querySelector("#pod-ba-test-result");
   // The box is a live region, so it stays in the page; what is in it can be scrolled.
+  const run = {};
+  if (resEl) resEl._run = run;
   const show = (html) => {
-    if (resEl) resEl.innerHTML = `<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">${html}</div>`;
+    if (resEl && resEl._run === run) resEl.innerHTML = `<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">${html}</div>`;
   };
   const cmd = cmdEl ? cmdEl.value : ""; // as written, with every line and space
   if (!cmd.trim()) {

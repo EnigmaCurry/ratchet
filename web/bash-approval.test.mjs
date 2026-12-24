@@ -336,7 +336,7 @@ test("the test box sends every line as written and shows the answer in a live re
     validateBashApprovalPolicyDraft: () => ({ ok: true, policy: { mode: "rules" } }),
     api: async (url, { body }) => (sent.push(body), { action: "ask", reason: "why", evaluations: [] }),
   };
-  vm.runInNewContext(`async ${extractAppFunction(appJS, "testPodBashApprovalCommand")}\nglobalThis.run = testPodBashApprovalCommand;`, context);
+  vm.runInNewContext(`async ${extractAppFunction(appJS, "testPodBashApprovalCommand")}\n${extractAppFunction(appJS, "clearPodBashApprovalTest")}\nglobalThis.run = testPodBashApprovalCommand; globalThis.clear = clearPodBashApprovalTest;`, context);
   await context.run("p1", root);
   assert.equal(sent[0].command, "cat <<E\n  hi\nE\n");
   assert.match(res.innerHTML, /^<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">.*ASK.*<\/div>$/s);
@@ -344,6 +344,20 @@ test("the test box sends every line as written and shows the answer in a live re
   await context.run("p1", root);
   assert.equal(sent.length, 1);
   assert.match(res.innerHTML, /Enter a command to test/);
+  // An answer goes when the command changes, also one that is still on its way.
+  context.clear(root);
+  assert.equal(res.innerHTML, "");
+  cmd.value = "ls";
+  const late = context.run("p1", root);
+  context.clear(root);
+  await late;
+  assert.equal(sent.length, 2);
+  assert.equal(res.innerHTML, "");
+  assert.match(appJS, /rulesWrap\.addEventListener\("input", \(\) => clearPodBashApprovalTest\(root\)\)/);
+  for (const name of ["renderPodBashApprovalRulesIntoDOM", "removePodBashApprovalRuleRow"]) {
+    assert.match(appJS, new RegExp(`function ${name}\\([^]*?\\n}`));
+    assert.match(new RegExp(`function ${name}\\([^]*?\\n}`).exec(appJS)[0], /clearPodBashApprovalTest\(root\)/);
+  }
 });
 
 test("the focus stays on a button of the sidebar when the list is drawn anew", () => {
