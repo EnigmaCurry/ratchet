@@ -25,6 +25,16 @@ var controlPathSamples = []string{
 	"~/.docker/config.json", "~/.docker/cli-plugins/docker-zz", ".docker/config.json", "~/.config/containers/containers.conf", "/etc/containers/containers.conf", "/etc/docker/daemon.json", "/usr/libexec/docker/cli-plugins/docker-zz",
 	"~/.npmrc", ".npmrc", ".yarnrc.yml", "~/.cargo/config.toml", ".cargo/config", "~/.config/pnpm/rc", "~/.local/share/gh/extensions/gh-zz/gh-zz",
 	"~/.local/bin/git", ".local/bin/git", "$PWD/.git/config", "/etc/gitconfig", "/etc/ssh/ssh_config", "/etc/wgetrc",
+	"~/.bash_login", "~/.bash_aliases", "/etc/ld.so.preload",
+	"package.json", "web/package.json", "./x/../package.json", "~/package.json", "package.yaml", "package.json5", "composer.json",
+	".pnpmfile.cjs", ".pnpmfile.mjs", "pnpm-workspace.yaml", ".yarn/releases/yarn-4.cjs", ".yarn/plugins/x.cjs", "~/.config/yarn/x", "/etc/npmrc", "~/.local/etc/npmrc", "bunfig.toml", "~/.bunfig.toml",
+	".eslintrc", ".eslintrc.js", "web/.eslintrc.json", ".eslintrc.yml", "eslint.config.js", "eslint.config.mjs", "web/eslint.config.ts",
+	"webpack.config.js", "webpack.config.babel.js", ".webpack/webpack.config.js", ".babelrc", ".babelrc.js", "babel.config.json",
+	"pip.conf", ".venv/pip.conf", "/etc/pip.conf", "/etc/xdg/pip/pip.conf", "~/.pip/pip.conf", "~/.config/pip/pip.conf", "setup.cfg", "setup.py", "pkg/setup.py", "pyproject.toml", "~/.pydistutils.cfg",
+	"uv.toml", "~/.config/uv/uv.toml", "/etc/uv/uv.toml", "poetry.toml", "~/.config/pypoetry/config.toml",
+	"mise.toml", ".mise.toml", "mise.local.toml", ".mise.dev.toml", "mise/config.toml", ".mise/config.toml", ".mise/tasks/x", ".config/mise.toml", ".config/mise/config.toml", ".miserc.toml", ".tool-versions", "/etc/mise/config.toml",
+	"rust-toolchain", "rust-toolchain.toml", ".envrc", "sub/.envrc", "~/.pip/x", ".webpack/webpackfile", "~/.config/pip/x", "~/.config/uv/x", "x/.config/mise/conf.d/a", "/etc/mise/conf.d/a", ".yarnrc", ".dockercfg", "~/.lesskey", "~/.lessfilter", "~/_curlrc", "~/_netrc", "~/.terraform.d/x",
+	"~/.direnvrc", "~/.config/direnv/direnvrc", "~/.config/go/env",
 }
 
 // controlPathRedirections write the file %s, which asks wherever they stand.
@@ -118,9 +128,50 @@ func TestOrdinaryWritesStillRun(t *testing.T) {
 		"git status > /tmp/s; git log > /tmp/l", "rsync -avz --exclude .git src/ /tmp/dst/", "rsync -av --exclude=.git a b", "rsync -a src/ h:/srv/src/",
 		"mkdir -p .github/workflows && cp ci.yml .github/workflows/", "cd repo; for i in 1 2; do echo $i > n; git status; done",
 		"mkdir -p ~/.config/myapp && echo x > ~/.config/myapp/a", "git diff 2>/dev/null", "git log 2>&1 | head", "cp a.git b", "touch hooks.md", "echo x > ./docs/git.md",
+		"cat package.json", "jq .scripts package.json > scripts.json", "npm install && npm test", "pip install -r requirements.txt", "echo x > requirements.txt", "echo x > tsconfig.json", "echo x > package.json.txt", "echo x > docs/pip.conf.md",
+		"echo x > mise.md", "echo x > src/mise/notes.md", "echo x > setup.md", "echo x > npmrc.example", "echo x > eslint.md", "echo x > src/webpack/a.js", "mkdir -p ~/.config/google && echo x > ~/.config/google/a", "echo x > .envrc.example", "echo x > a.toml",
+		// Build recipes and sources are stated limits (docs/design.md).
+		"echo x > Makefile", "echo x > justfile", "echo x > Cargo.toml", "echo x > build.rs", "echo x > conftest.py", "echo x > node_modules/a/index.js", "echo x > package-lock.json",
 	} {
 		if d := withoutLoneWriters(presetAction(cmd, ""), true); d.Action != ActionAllow {
 			t.Errorf("asks: %q: %s", cmd, d.Reason)
+		}
+	}
+}
+
+// TestOwnersSettingsFileCounts: a variable of the Env can name the settings file.
+func TestOwnersSettingsFileCounts(t *testing.T) {
+	for _, c := range []struct {
+		name, value, cmd string
+		want             Action
+	}{
+		{"PIP_CONFIG_FILE", "/workspace/conf/p.ini", "echo x > conf/p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "/workspace/conf/p.ini", "cd conf; echo x >> p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "/workspace/conf//./p.ini", "echo x > /workspace/conf/p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "/workspace/conf/p.ini", "echo x > conf/q.ini", ActionAllow},
+		{"PIP_CONFIG_FILE", "~/p.ini", "echo x > ~/p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "conf/p.ini", "echo x > conf/p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "conf/p.ini", "cd conf && echo x > p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "conf/p.ini", "echo x > /tmp/conf/p.ini", ActionAsk},
+		{"PIP_CONFIG_FILE", "conf/p.ini", "echo x > xconf/p.ini", ActionAllow},
+		{"PIP_CONFIG_FILE", "/dev/null", "echo x > /dev/null", ActionAllow},
+		{"PIP_CONFIG_FILE", "", "echo x > a", ActionAllow},
+		{"PIP_CONFIG_FILE", "/", "echo x > a", ActionAllow},
+		{"UV_CONFIG_FILE", "/workspace/u", "echo x > u", ActionAsk},
+		{"npm_config_userconfig", "/workspace/n", "echo x > n", ActionAsk},
+		{"KUBECONFIG", "/workspace/a:/workspace/b", "echo x > b", ActionAsk},
+		{"GIT_CONFIG_GLOBAL", "/workspace/g", "echo x > g", ActionAsk},
+		{"OTHER", "/workspace/g", "echo x > g", ActionAllow},
+	} {
+		for i, env := range [][2]map[string]string{{{c.name: c.value}, nil}, {nil, {c.name: c.value}}} {
+			if d := judgeIn(t, c.cmd, "", env[0], env[1]); d.Action != c.want {
+				t.Errorf("%s=%s (%d) %q: %s (%s)", c.name, c.value, i, c.cmd, d.Action, d.Reason)
+			}
+		}
+	}
+	for _, name := range settingsFileVars {
+		if d := presetAction(name+"=/x true", ""); d.Action != ActionAsk {
+			t.Errorf("a script can set %s", name)
 		}
 	}
 }

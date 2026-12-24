@@ -39,14 +39,50 @@ var controlNames = map[string]bool{
 	".kube": true, ".terraformrc": true, ".terraform.d": true,
 	".popt":    true, // rsync: option aliases, which can name programs
 	".lesskey": true, ".lessfilter": true, ".sqliterc": true,
+	".bash_login": true, ".bash_aliases": true, // the shell; the other start-up files are in isSensitiveControlPath
+	// npm, pnpm, yarn, bun and composer: scripts, hooks, script-shell, preload, yarnPath and plugins
+	"package.json": true, "package.json5": true, "package.yaml": true, "pnpm-workspace.yaml": true, "npmrc": true, ".yarn": true,
+	"bunfig.toml": true, ".bunfig.toml": true, "composer.json": true,
+	// pip, uv and poetry: the index packages come from, and the code that builds one
+	"pip.conf": true, ".pip": true, "uv.toml": true, "poetry.toml": true,
+	"pyproject.toml": true, "setup.cfg": true, "setup.py": true, ".pydistutils.cfg": true,
+	// mise and rustup choose the program behind a name, direnv runs the file
+	".mise": true, ".miserc.toml": true, ".tool-versions": true, "rust-toolchain": true, "rust-toolchain.toml": true, ".envrc": true, ".direnvrc": true,
+	".webpack": true,
+}
+
+// controlNamePrefixes are the starts of names that have several endings, such as
+// eslint.config.js, .mjs and .ts.
+var controlNamePrefixes = []string{".pnpmfile.", ".eslintrc", "eslint.config.", ".babelrc", "babel.config.", "webpack.config."}
+
+// isControlName is for one part of a path.
+func isControlName(c string) bool {
+	if controlNames[c] || strings.HasSuffix(c, ".toml") && (strings.HasPrefix(c, "mise.") || strings.HasPrefix(c, ".mise.")) {
+		return true
+	}
+	for _, pre := range controlNamePrefixes {
+		if strings.HasPrefix(c, pre) {
+			return true
+		}
+	}
+	return false
 }
 
 // controlConfigPrefixes are names below a .config folder, by their start.
 var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt", "sqlite3", "containers", "pnpm"}
 
+// controlConfigNames are whole names there: go would also be the start of others.
+var controlConfigNames = map[string]bool{"go": true, "pip": true, "uv": true, "yarn": true, "mise": true, "direnv": true, "pypoetry": true}
+
 // controlEtcPrefixes are system-wide settings of the same programs.
 var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/ssh", "/etc/wgetrc", "/etc/curlrc", "/etc/popt", "/etc/rsync", "/etc/kubernetes",
-	"/etc/docker", "/usr/libexec/docker", "/usr/lib/docker", "/usr/local/libexec/docker", "/usr/local/lib/docker", "/etc/containers", "/etc/ssl/openssl", "/etc/apt"}
+	"/etc/docker", "/usr/libexec/docker", "/usr/lib/docker", "/usr/local/libexec/docker", "/usr/local/lib/docker", "/etc/containers", "/etc/ssl/openssl", "/etc/apt",
+	"/etc/mise", "/etc/ld.so"}
+
+// settingsFileVars name a settings file. A script that sets one asks (isExecEnvVar);
+// where the owner set it in the Env of the Pod or the bot, that file counts.
+var settingsFileVars = strings.Fields("PIP_CONFIG_FILE UV_CONFIG_FILE NPM_CONFIG_USERCONFIG NPM_CONFIG_GLOBALCONFIG npm_config_userconfig npm_config_globalconfig " +
+	"MISE_GLOBAL_CONFIG_FILE GOENV KUBECONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM WGETRC SYSTEM_WGETRC RIPGREP_CONFIG_PATH")
 
 var gitHookNames = map[string]bool{
 	"applypatch-msg": true, "pre-applypatch": true, "post-applypatch": true, "pre-commit": true, "pre-merge-commit": true,
@@ -63,7 +99,7 @@ type gatePaths struct {
 	dirs     []string // on PATH, absolute and clean
 	relative []string // PATH entries that count from the current folder, "." included
 	below    []string // PATH folders below a home folder, without it
-	settings []string // folders whose files decide what programs run
+	settings []string // files, and folders whose files, decide what programs run; one that is not absolute counts in any folder
 	vars     map[string]string
 }
 
@@ -76,7 +112,20 @@ func gatePathsFor(env podEnvs) *gatePaths {
 	if len(env.pod) == 0 && len(env.bot) == 0 {
 		return defaultPaths
 	}
-	return newGatePaths(model.PodPathsFor(env.pod, env.bot))
+	g := newGatePaths(model.PodPathsFor(env.pod, env.bot))
+	for _, vars := range []map[string]string{env.pod, env.bot} {
+		for _, name := range settingsFileVars {
+			for _, file := range strings.Split(vars[name], ":") { // KUBECONFIG is a list
+				if rest, ok := strings.CutPrefix(file, "~/"); ok {
+					file = g.home + "/" + rest // pip and git read it so
+				}
+				if file = path.Clean(file); file != "/" && !within(file, "/dev") {
+					g.settings = append(g.settings, file)
+				}
+			}
+		}
+	}
+	return g
 }
 
 func newGatePaths(m model.PodPaths) *gatePaths {
@@ -168,7 +217,7 @@ func (p *astExtractor) isSettingsPath(full string) bool {
 		return true
 	}
 	for _, d := range g.settings {
-		if within(full, d) {
+		if within(full, d) || !strings.HasPrefix(d, "/") && strings.HasSuffix("/"+full, "/"+d) {
 			return true
 		}
 	}
@@ -204,10 +253,13 @@ func isToolControlPath(p string) bool {
 	for i, c := range comps {
 		last := i == len(comps)-1
 		switch {
-		case controlNames[c], strings.HasSuffix(c, ".git") && !last:
+		case isControlName(c), strings.HasSuffix(c, ".git") && !last:
 			return true
 		case c == ".config":
 			if last {
+				return true
+			}
+			if controlConfigNames[comps[i+1]] {
 				return true
 			}
 			for _, pre := range controlConfigPrefixes {
@@ -215,7 +267,8 @@ func isToolControlPath(p string) bool {
 					return true
 				}
 			}
-		case c == ".cargo" && !last && strings.HasPrefix(comps[i+1], "config"),
+		case c == "mise" && !last && strings.HasPrefix(comps[i+1], "config"),
+			c == ".cargo" && !last && strings.HasPrefix(comps[i+1], "config"),
 			c == "gh" && !last && comps[i+1] == "extensions":
 			return true
 		case c == "hooks" && !last && gitHookNames[comps[i+1]]:
@@ -422,7 +475,7 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 }
 
 func controlWriteReason(file cardtext.Text) cardtext.Text {
-	return say("writes to %s, which can decide what programs like git, ssh or the shell run", file)
+	return say("writes to %s, which can decide what programs like git, npm or the shell run", file)
 }
 
 // neighbour is the other command that makes a write matter.
