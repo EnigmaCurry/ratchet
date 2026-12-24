@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"errors"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -115,14 +116,23 @@ func (e *Engine) clearRunningLocked(botID string) stateSeq {
 	return seq
 }
 
-// wakeIfPending wakes botID if it has queued events and may still run turns.
+// wakeIfPending wakes botID if it has queued events and may still run turns. If that
+// cannot be read, the next sweep tries again.
 func (e *Engine) wakeIfPending(botID string) {
 	ctx := context.Background()
 	bot, err := e.deps.Store.GetBot(ctx, botID)
-	if err != nil || bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
+	if err != nil {
+		if !errors.Is(err, model.ErrNotFound) {
+			e.retryLater(botID)
+		}
 		return
 	}
-	if pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil && containsString(pending, botID) {
+	if bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
+		return
+	}
+	if pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err != nil {
+		e.retryLater(botID)
+	} else if containsString(pending, botID) {
 		e.wake(botID)
 	}
 }

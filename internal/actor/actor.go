@@ -253,6 +253,7 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			seq := e.clearRunningLocked(botID)
 			e.mu.Unlock()
 			e.setIdleState(ctx, seq, botID)
+			e.retryLater(botID)
 			return
 		}
 	}
@@ -282,7 +283,7 @@ func (e *Engine) setIdleState(ctx context.Context, seq stateSeq, botID string) {
 // runTurn executes a single mailbox event as one LLM/tool turn while holding
 // the Pod VM via BeginTurn/EndTurn. It returns stop if the store failed and the event is
 // queued again: the bot's loop then ends, not to repeat that without pause, and the next
-// wake takes the event up.
+// wake or sweep (see retryLater) takes the event up.
 func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEvent) (stop bool) {
 	var bot model.Bot
 	var pod model.Pod
@@ -298,7 +299,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		if gone {
 			status = model.MailboxDone
 		} else {
-			e.recordLog("error", "actor", model.Pod{ID: ev.PodID}, model.Bot{ID: botID}, "Failed to read the bot or its Pod; its events stay queued until it is woken again", err.Error())
+			e.recordLog("error", "actor", model.Pod{ID: ev.PodID}, model.Bot{ID: botID}, "Failed to read the bot or its Pod; its events stay queued and are tried again", err.Error())
 		}
 		// If this fails too, the next loop recovers the event.
 		_ = retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status) })

@@ -492,7 +492,7 @@ func (s *brokenReadStore) GetPod(ctx context.Context, id string) (model.Pod, err
 }
 
 // The bot or its Pod cannot be read for a turn: after three attempts the event is queued
-// again and the loop ends; the next wake runs it. If one is gone the event is done.
+// again and the loop ends; the next sweep wakes the bot. If one is gone the event is done.
 func TestEventStaysQueuedIfBotOrPodNotRead(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -551,10 +551,10 @@ func TestEventStaysQueuedIfBotOrPodNotRead(t *testing.T) {
 				return
 			}
 			st.fails.Store(0)
-			eng.wake(bot.ID)
+			waitFor(t, func() bool { eng.SweepBudgetPauses(ctx); return h.llm.requestCount() > 0 }, "a sweep to wake the bot")
 			waitIdle(t, h, eng, bot.ID)
 			if n := h.llm.requestCount(); n != 1 {
-				t.Errorf("%d turns after the next wake, want one for both events", n)
+				t.Errorf("%d turns after the sweep, want one for both events", n)
 			}
 			for _, m := range h.log(t, bot.ID) {
 				if strings.Contains(m.Content, "interrupted by a Ratchet daemon restart") {
@@ -608,6 +608,7 @@ type pauseStore struct {
 	afterRead   func()       // a pause that is there was read
 	onUpsert    func() error // before a pause is stored
 	afterUpsert func()
+	afterDelete func()
 	failResume  atomic.Int32 // the first calls that fail
 	failGetBot  atomic.Int32
 }
@@ -629,6 +630,14 @@ func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudget
 	err := s.SQLiteStore.UpsertBotBudgetPause(ctx, p)
 	if s.afterUpsert != nil {
 		s.afterUpsert()
+	}
+	return err
+}
+
+func (s *pauseStore) DeleteBotBudgetPause(ctx context.Context, botID string) error {
+	err := s.SQLiteStore.DeleteBotBudgetPause(ctx, botID)
+	if s.afterDelete != nil {
+		s.afterDelete()
 	}
 	return err
 }
@@ -807,7 +816,7 @@ func TestBudgetRaisedWhilePauseIsStored(t *testing.T) {
 }
 
 // A pause that cannot be stored parks nothing: the event stays queued, the loop ends, and
-// the next wake pauses the bot.
+// the next sweep wakes the bot, which is then paused.
 func TestPauseNotStored(t *testing.T) {
 	ctx := context.Background()
 	f, st, raise := newSpentBudget(t)
@@ -827,7 +836,7 @@ func TestPauseNotStored(t *testing.T) {
 	if n := tries.Load(); n != 3 {
 		t.Errorf("%d attempts to store the pause, want 3", n)
 	}
-	f.eng.wake(f.bot.ID)
+	waitFor(t, func() bool { f.eng.SweepBudgetPauses(ctx); return tries.Load() > 3 }, "a sweep to wake the bot")
 	f.waitLoopEnd(t)
 	f.queued(t, 0, 1, true)
 	raise()
@@ -835,30 +844,85 @@ func TestPauseNotStored(t *testing.T) {
 	f.queued(t, 0, 0, false)
 }
 
-// A bot whose budget was raised cannot be read, or its parked events not be resumed: the
-// pause stays, and the next sweep resumes it.
-func TestFailedResumeKeepsPause(t *testing.T) {
-	for _, what := range []string{"bot not read", "events not resumed"} {
-		t.Run(what, func(t *testing.T) {
+// A budget is raised, and a store access of the resume fails or the request that raised it
+// is cut off. No event stays parked without something that resumes it: that is the same
+// resume, or the next sweep.
+func TestFailedResumeIsRepeated(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		resumed int // at once
+		row     bool
+		prepare func(st *pauseStore, cancel func())
+	}{
+		{"bot not read", 0, true, func(st *pauseStore, _ func()) { st.failGetBot.Store(1) }},
+		{"request cut off", 1, false, func(st *pauseStore, cancel func()) { st.afterDelete = cancel }},
+		{"events not resumed twice", 1, false, func(st *pauseStore, _ func()) { st.failResume.Store(2) }},
+		{"events not resumed", 0, true, func(st *pauseStore, _ func()) { st.failResume.Store(3) }},
+		{"pause not put back", 0, false, func(st *pauseStore, _ func()) {
+			st.failResume.Store(3)
+			st.onUpsert = func() error { return errBrokenStore }
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
-			f, st, raise := newSpentBudget(t)
+			f, st, _ := newSpentBudget(t)
 			startEngine(t, f.eng)
 			if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
 				t.Fatal(err)
 			}
 			f.waitLoopEnd(t)
+			f.queued(t, 0, 1, true)
+			if _, err := f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 50000, model.BudgetPeriodDay); err != nil {
+				t.Fatal(err)
+			}
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			c.prepare(st, cancel)
+			if n := f.eng.ResumeBudgetPausedForGrant(request, f.grantee.ID, f.modelA.ID); n != c.resumed {
+				t.Errorf("%d bots resumed, want %d", n, c.resumed)
+			}
+			if c.resumed == 0 {
+				f.queued(t, 0, 1, c.row)
+				f.eng.SweepBudgetPauses(ctx)
+			}
+			waitFor(t, func() bool { return f.hits.Load() > 0 }, "a model call")
+			f.waitLoopEnd(t)
+			f.queued(t, 0, 0, false)
+		})
+	}
+}
+
+// The pause of a bot has ended while an event was parked, and the event cannot be resumed,
+// or the bot then not be read to wake it: the next sweep does it.
+func TestParkedEventResumedBySweep(t *testing.T) {
+	for _, what := range []string{"event not resumed", "bot not read"} {
+		t.Run(what, func(t *testing.T) {
+			ctx := context.Background()
+			f, st, _ := newSpentBudget(t)
+			startEngine(t, f.eng)
+			if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+				t.Fatal(err)
+			}
+			f.waitLoopEnd(t)
+			if _, err := f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 50000, model.BudgetPeriodDay); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.st.DeleteBotBudgetPause(ctx, f.bot.ID); err != nil {
+				t.Fatal(err)
+			}
+			pending, parked := 0, 1
 			if what == "bot not read" {
 				st.failGetBot.Store(1)
+				pending, parked = 1, 0
 			} else {
-				st.failResume.Store(1)
+				st.failResume.Store(3)
 			}
-			if n := raise(); n != 0 {
-				t.Errorf("%d bots resumed, want 0", n)
+			if ok := f.eng.resumeIfNotPaused(ctx, f.bot.ID); ok != (pending == 1) {
+				t.Errorf("resumed = %v", ok)
 			}
-			f.queued(t, 0, 1, true)
-			if n := f.eng.SweepBudgetPauses(ctx); n != 1 {
-				t.Errorf("%d bots resumed by the sweep, want 1", n)
-			}
+			f.queued(t, pending, parked, false)
+			f.eng.SweepBudgetPauses(ctx)
+			waitFor(t, func() bool { return f.hits.Load() > 0 }, "a model call")
 			f.waitLoopEnd(t)
 			f.queued(t, 0, 0, false)
 		})

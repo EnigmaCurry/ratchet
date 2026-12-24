@@ -178,6 +178,7 @@ type Engine struct {
 	budgetPauseNoticed    map[string]budgetPauseNoticeKey // botID -> noticed pause episode key
 	budgetReleasePending  map[budgetReleaseKey]struct{}
 	budgetReleaseAll      bool
+	retryBots             map[string]bool // see retryLater
 	// budgetReleaseCh wakes budgetPauseSweepLoop immediately when an in-flight
 	// grant budget reservation settles or cancels (buffered 1, non-blocking).
 	budgetReleaseCh chan struct{}

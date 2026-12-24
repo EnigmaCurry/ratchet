@@ -347,7 +347,7 @@ func (e *Engine) pauseBotForBudget(
 	// The events are parked only after this: without the row nothing would resume them.
 	parked := model.MailboxPausedBudget
 	if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpsertBotBudgetPause(ctx, pause) }); err != nil {
-		e.recordLog("error", "actor", pod, bot, "Failed to store a budget pause; the bot's events stay queued until it is woken again", err.Error())
+		e.recordLog("error", "actor", pod, bot, "Failed to store a budget pause; the bot's events stay queued and are tried again", err.Error())
 		parked, stop = model.MailboxPending, true
 	}
 	if !needsContinuation {
@@ -426,7 +426,8 @@ func (e *Engine) pauseBotForBudget(
 
 // resumeIfNotPaused is for whoever has just parked an event of botID as paused_budget. If
 // the pause ended after they had looked, nothing else would resume the event: it is queued
-// and the bot woken. Queued events of a bot that is paused after all wait as well.
+// and the bot woken. Queued events of a bot that is paused after all wait as well. If the
+// event cannot be queued, the next sweep tries again.
 func (e *Engine) resumeIfNotPaused(ctx context.Context, botID string) bool {
 	ctx = context.WithoutCancel(ctx) // the event is stored, whatever becomes of the request
 	if _, paused := e.isBotBudgetPaused(ctx, botID); paused {
@@ -436,7 +437,8 @@ func (e *Engine) resumeIfNotPaused(ctx context.Context, botID string) bool {
 		_, err := e.deps.Store.ResumeBudgetPausedMailbox(ctx, botID)
 		return err
 	}); err != nil {
-		e.recordLog("error", "actor", model.Pod{}, model.Bot{ID: botID}, "Failed to resume events after a budget pause", err.Error())
+		e.recordLog("error", "actor", model.Pod{}, model.Bot{ID: botID}, "Failed to resume events after a budget pause; it is tried again", err.Error())
+		e.retryLater(botID)
 		return false
 	}
 	e.wakeIfPending(botID)
@@ -493,16 +495,34 @@ func (e *Engine) budgetPauseSweepLoop(ctx context.Context, hook budgetReleaseHoo
 	}
 }
 
+// retryLater has the next sweep wake botID, and resume its parked events if it is not
+// paused: for when the store failed. It is forgotten if the process ends.
+func (e *Engine) retryLater(botID string) {
+	e.budgetPauseMu.Lock()
+	defer e.budgetPauseMu.Unlock()
+	if e.retryBots == nil {
+		e.retryBots = make(map[string]bool)
+	}
+	e.retryBots[botID] = true
+}
+
 // SweepBudgetPauses inspects every persisted bot_budget_pauses row and resumes
 // any bot/task whose budget period has rolled over, whose budget was raised or
 // cleared, or whose model changed. Locked encrypted Pods, archived bots, closed
-// tasks, and held bots are never woken.
+// tasks, and held bots are never woken. It also takes up what retryLater left.
 func (e *Engine) SweepBudgetPauses(ctx context.Context) int {
 	if e.deps.Store == nil {
 		return 0
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	e.budgetPauseMu.Lock()
+	again := e.retryBots
+	e.retryBots = nil
+	e.budgetPauseMu.Unlock()
+	for id := range again {
+		e.resumeIfNotPaused(ctx, id)
 	}
 	pauses, err := e.deps.Store.ListBotBudgetPauses(ctx)
 	if err != nil || len(pauses) == 0 {
@@ -722,15 +742,22 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 		}
 	}
 
-	if err := e.deps.Store.DeleteBotBudgetPause(ctx, bot.ID); err != nil {
+	// From here on it is completed also if ctx ends (a request whose browser went away):
+	// without the row, only this resumes the events. retryStore sets the time limits.
+	ctx = context.WithoutCancel(ctx)
+	if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.DeleteBotBudgetPause(ctx, bot.ID) }); err != nil {
 		return false
 	}
 	e.setInFlightReserveNeeded(bot.ID, 0)
-	resumedEvents, err := e.deps.Store.ResumeBudgetPausedMailbox(ctx, bot.ID)
-	if err != nil {
+	resumedEvents := 0
+	if err := retryStore(ctx, func(ctx context.Context) (err error) {
+		resumedEvents, err = e.deps.Store.ResumeBudgetPausedMailbox(ctx, bot.ID)
+		return err
+	}); err != nil {
 		// Its events are still parked: keep the row, so that the next sweep tries again.
 		if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpsertBotBudgetPause(ctx, pause) }); err != nil {
-			e.recordLog("error", "actor", pod, bot, "Failed to resume events after a budget pause", err.Error())
+			e.recordLog("error", "actor", pod, bot, "Failed to resume events after a budget pause; it is tried again", err.Error())
+			e.retryLater(bot.ID)
 		}
 		return false
 	}
