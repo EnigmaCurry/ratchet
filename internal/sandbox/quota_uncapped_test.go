@@ -598,3 +598,29 @@ func TestNoCapIsLostOnTheWayToTheEngine(t *testing.T) {
 		}
 	}
 }
+
+// TestOperatorLimitsOutOfRange: whatever the operator writes, a Pod without limits starts,
+// and the engine is sent what is counted.
+func TestOperatorLimitsOutOfRange(t *testing.T) {
+	for _, key := range []string{"RATCHET_POD_MAX", "RATCHET_POD_DEFAULT"} {
+		for _, value := range []string{"9999999999", "9223372036854775807", "99999999999999999999"} {
+			for _, k := range []string{"RATCHET_POD_MAX", "RATCHET_POD_DEFAULT"} {
+				t.Setenv(k+"_CPUS", "")
+				t.Setenv(k+"_MEMORY_MB", "")
+			}
+			t.Setenv(key+"_CPUS", value)
+			t.Setenv(key+"_MEMORY_MB", value)
+			env := config.FromEnv()
+			b := newLimitsBench(t)
+			b.m, b.f = newTestManager(t, "", func(cfg *config.Config) {
+				cfg.MaxPodCPUs, cfg.MaxPodMemoryMB, cfg.DefaultPodCPUs, cfg.DefaultPodMemoryMB = env.MaxPodCPUs, env.MaxPodMemoryMB, env.DefaultPodCPUs, env.DefaultPodMemoryMB
+			})
+			pod := withLimits(b.a, 0, 0)
+			if err := b.m.EnsurePodResources(context.Background(), pod); err != nil {
+				t.Errorf("%s_*=%s: %v", key, value, err)
+				continue
+			}
+			b.has(key+"_*="+value, pod, model.MaxCPULimit, model.MaxMemoryLimitMB)
+		}
+	}
+}

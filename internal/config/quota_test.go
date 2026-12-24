@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +41,10 @@ func TestLimitsOutOfRange(t *testing.T) {
 	}{
 		"RATCHET_DEFAULT_USER_MAX_CPUS":      {cpus, model.MaxCPULimit, "8192 cores", func(c config.Config) float64 { return c.DefaultUserMaxCPUs }},
 		"RATCHET_DEFAULT_USER_MAX_MEMORY_MB": {memory, model.MaxMemoryLimitMB, "67108864 MiB", func(c config.Config) float64 { return float64(c.DefaultUserMaxMemoryMB) }},
+		"RATCHET_POD_MAX_CPUS":               {cpus, model.MaxCPULimit, "8192 cores", func(c config.Config) float64 { return c.MaxPodCPUs }},
+		"RATCHET_POD_MAX_MEMORY_MB":          {memory, model.MaxMemoryLimitMB, "67108864 MiB", func(c config.Config) float64 { return float64(c.MaxPodMemoryMB) }},
+		"RATCHET_POD_DEFAULT_CPUS":           {cpus, model.MaxCPULimit, "8192 cores", func(c config.Config) float64 { return c.DefaultPodCPUs }},
+		"RATCHET_POD_DEFAULT_MEMORY_MB":      {memory, model.MaxMemoryLimitMB, "67108864 MiB", func(c config.Config) float64 { return float64(c.DefaultPodMemoryMB) }},
 	} {
 		for value, want := range tc.values {
 			t.Run(key+"="+value, func(t *testing.T) {
@@ -61,6 +66,34 @@ func TestLimitsOutOfRange(t *testing.T) {
 					t.Errorf("uses %v, want %v", got, want)
 				}
 			})
+		}
+	}
+}
+
+// TestPodDefaultAboveTheMaximum: the settings of a new Pod start with the default, and are
+// refused above the maximum.
+func TestPodDefaultAboveTheMaximum(t *testing.T) {
+	for _, tc := range []struct {
+		maxCPUs, cpus, maxMemory, memory string
+		wantCPUs                         float64
+		wantMemory                       int64
+		warnings                         []string
+	}{
+		{"2", "2", "1024", "1024", 2, 1024, nil},
+		{"0", "4", "0", "2048", 4, 2048, nil},
+		{"2", "0", "1024", "0", 0, 0, nil},
+		{"2", "4", "1024", "2048", 2, 1024, []string{
+			"RATCHET_POD_DEFAULT_CPUS=4 is out of range: using RATCHET_POD_MAX_CPUS, 2 cores (0 is no limit)",
+			"RATCHET_POD_DEFAULT_MEMORY_MB=2048 is out of range: using RATCHET_POD_MAX_MEMORY_MB, 1024 MiB (0 is no limit)"}},
+		{"2", "9999", "1024", "99999999999999999999", 2, 1024, []string{
+			"RATCHET_POD_DEFAULT_CPUS=9999 is out of range: using RATCHET_POD_MAX_CPUS, 2 cores (0 is no limit)",
+			"RATCHET_POD_DEFAULT_MEMORY_MB=99999999999999999999 is out of range: using RATCHET_POD_MAX_MEMORY_MB, 1024 MiB (0 is no limit)"}},
+	} {
+		setLimitEnv(t, map[string]string{"RATCHET_POD_MAX_CPUS": tc.maxCPUs, "RATCHET_POD_DEFAULT_CPUS": tc.cpus,
+			"RATCHET_POD_MAX_MEMORY_MB": tc.maxMemory, "RATCHET_POD_DEFAULT_MEMORY_MB": tc.memory})
+		c := config.FromEnv()
+		if c.DefaultPodCPUs != tc.wantCPUs || c.DefaultPodMemoryMB != tc.wantMemory || !slices.Equal(c.LimitWarnings, tc.warnings) {
+			t.Errorf("%+v: %v CPUs, %d MiB, warnings %q", tc, c.DefaultPodCPUs, c.DefaultPodMemoryMB, c.LimitWarnings)
 		}
 	}
 }

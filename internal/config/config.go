@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -208,6 +209,16 @@ func FromEnv() Config {
 
 	var limits limitEnv
 	userMaxCPUs, userMaxMemoryMB := limits.cpus("RATCHET_DEFAULT_USER_MAX_CPUS"), limits.memoryMB("RATCHET_DEFAULT_USER_MAX_MEMORY_MB")
+	podMaxCPUs, podMaxMemoryMB := limits.cpus("RATCHET_POD_MAX_CPUS"), limits.memoryMB("RATCHET_POD_MAX_MEMORY_MB")
+	podCPUs, podMemoryMB := limits.cpus("RATCHET_POD_DEFAULT_CPUS"), limits.memoryMB("RATCHET_POD_DEFAULT_MEMORY_MB")
+	if podMaxCPUs > 0 && podCPUs > podMaxCPUs {
+		podCPUs = podMaxCPUs
+		limits.warn("RATCHET_POD_DEFAULT_CPUS", fmt.Sprintf("RATCHET_POD_MAX_CPUS, %g cores", podCPUs))
+	}
+	if podMaxMemoryMB > 0 && podMemoryMB > podMaxMemoryMB {
+		podMemoryMB = podMaxMemoryMB
+		limits.warn("RATCHET_POD_DEFAULT_MEMORY_MB", fmt.Sprintf("RATCHET_POD_MAX_MEMORY_MB, %d MiB", podMemoryMB))
+	}
 
 	return Config{
 		ListenAddr:           listenAddr,
@@ -247,10 +258,10 @@ func FromEnv() Config {
 		InstanceID:                strings.TrimSpace(os.Getenv("RATCHET_INSTANCE_ID")),
 		DefaultIdleReapS:          envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
 		ReaperIntervalS:           envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
-		DefaultPodCPUs:            envFloat("RATCHET_POD_DEFAULT_CPUS", 0),
-		DefaultPodMemoryMB:        envInt64("RATCHET_POD_DEFAULT_MEMORY_MB", 0),
-		MaxPodCPUs:                envFloat("RATCHET_POD_MAX_CPUS", 0),
-		MaxPodMemoryMB:            envInt64("RATCHET_POD_MAX_MEMORY_MB", 0),
+		DefaultPodCPUs:            podCPUs,
+		DefaultPodMemoryMB:        podMemoryMB,
+		MaxPodCPUs:                podMaxCPUs,
+		MaxPodMemoryMB:            podMaxMemoryMB,
 		DefaultUserMaxPods:        envInt("RATCHET_DEFAULT_USER_MAX_PODS", 0),
 		DefaultUserMaxRunningPods: envInt("RATCHET_DEFAULT_USER_MAX_RUNNING_PODS", 0),
 		DefaultUserMaxCPUs:        userMaxCPUs,
@@ -465,7 +476,9 @@ func (e *limitEnv) memoryMB(key string) int64 {
 	return model.MaxMemoryLimitMB
 }
 
+// warn warns of a key once, of what is used in the end.
 func (e *limitEnv) warn(key, used string) {
+	e.warnings = slices.DeleteFunc(e.warnings, func(w string) bool { return strings.HasPrefix(w, key+"=") })
 	e.warnings = append(e.warnings, fmt.Sprintf("%s=%s is out of range: using %s (0 is no limit)", key, strings.TrimSpace(os.Getenv(key)), used))
 }
 
