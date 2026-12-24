@@ -225,6 +225,23 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"GIT_SSH_COMMAND", `ssh -o "ControlPath=a;b"`, `echo x > 'a;b'`, ActionAsk},
 		{"GIT_SSH_COMMAND", `ssh -F"a\b"`, `echo x > 'a\b'`, ActionAsk},
 		{"GIT_SSH_COMMAND", `ssh -F'a\b'`, `echo x > 'a\b'`, ActionAsk},
+		// Quotes that do not match or stand in others: each is read by one way of reading only.
+		{"GIT_SSH_COMMAND", `ssh -oIdentityFile=my cfg`, `echo x > 'my cfg'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh "cfg `, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh \'cfg'`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh \'-vF c\fg\'`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh -oControlPath=c\fg'"`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh -oControlPath=c\fg'"`, `echo x > c\\fg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh "c\fg"`, `echo x > cfg`, ActionAllow},
+		{"GIT_SSH_COMMAND", `ssh 'c\fg'`, `echo x > cfg`, ActionAllow},
+		// Quotes with a backslash, inside others.
+		{"GIT_SSH_COMMAND", `sh -c "ssh -F \"cfg\""`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "ssh -F \"my cfg\""`, `echo x > 'my cfg'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "ssh -F \"/workspace/cfg\""`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "ssh -vF\"my cfg\" -i \"key\""`, `echo x > key`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "ssh -o \"IdentityFile =key\""`, `echo x > key`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "sh -c \"ssh -F \\\"cfg\\\"\""`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "ssh -p \"22\" -o \"User=bob\""`, `echo x > bob`, ActionAllow},
 		{"RUSTC_WRAPPER", "wrap.sh", "echo x > wrap.sh", ActionAllow}, // on PATH
 		{"NODE_OPTIONS", "-r hook", "echo x > hook.js", ActionAllow},  // a package
 		// cd with a wildcard below the folder.

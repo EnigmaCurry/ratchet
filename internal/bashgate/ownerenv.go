@@ -142,11 +142,24 @@ var sshSetting = regexp.MustCompile(`(?s)^[\s"']*([A-Za-z0-9]+)["']?\s*=?\s*(.*)
 func namesInSSH(value string) []string {
 	flat := strings.Fields(strings.NewReplacer(`"`, "", `'`, "").Replace(value))
 	names := namesInSSHWords(flat, true)
-	names = append(names, namesInSSHWords(shellWords(value), false)...)
+	names = append(names, namesInSSHCommand(value, 4)...)
 	for _, q := range quotedPart.FindAllString(value, -1) {
 		q = q[1 : len(q)-1]
 		names = append(names, namesInSSHWords([]string{"", q}, false)...)
 		names = append(names, namesInSSHWords(shellWords(q), false)...) // sh -c 'ssh -F "my cfg"'
+	}
+	return names
+}
+
+// namesInSSHCommand reads s as a shell does, and what is one word there as a command again:
+// sh -c "ssh -F \"cfg\"".
+func namesInSSHCommand(s string, depth int) []string {
+	words := shellWords(s)
+	names := namesInSSHWords(words, false)
+	for _, w := range words {
+		if depth > 1 && strings.ContainsFunc(w, unicode.IsSpace) {
+			names = append(names, namesInSSHCommand(w, depth-1)...)
+		}
 	}
 	return names
 }
