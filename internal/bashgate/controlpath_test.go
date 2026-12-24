@@ -184,6 +184,7 @@ func TestWritingNextToWhatReadsAFolder(t *testing.T) {
 	}{
 		{"BASH_ENV", "/workspace/a/e.txt", "e.txt", ActionAsk}, {"BASH_ENV", "/workspace/a/e.txt", "f.txt", ActionAllow}, {"BASH_ENV", "/workspace/a/e.txt", "json.py", ActionAllow}, {"NODE_OPTIONS", "-r /workspace/a/e", "e.json", ActionAsk}, {"NODE_OPTIONS", "-r /workspace/a/e", "index.json", ActionAsk}, {"NODE_OPTIONS", "-r /workspace/a/e", "f.json", ActionAllow},
 		{"PYTHONPATH", "/workspace/a", "json.py", ActionAsk}, {"PYTHONPATH", "/workspace/a", "json/__init__.py", ActionAsk}, {"PYTHONPATH", "/workspace/a", "app.py", ActionAllow}, {"KUBECONFIG", "/workspace/a/index.json", "b.json", ActionAllow}, {"PIP_CONFIG_FILE", "/workspace/e", "e.txt", ActionAllow},
+		{"PIP_CONFIG_FILE", "/workspace/a/go.mod", "go.mod", ActionAsk}, {"PIP_CONFIG_FILE", "/workspace/a/go.mod", "go.sum", ActionAllow},
 	} {
 		if d := judgeIn(t, `cd "$X"; echo x > `+c.file+"; go run .", "", map[string]string{c.name: c.value}, nil); d.Action != c.want {
 			t.Errorf("%s=%s: %s for %s", c.name, c.value, d.Action, c.file)
@@ -198,13 +199,17 @@ func TestWritingNextToWhatReadsAFolder(t *testing.T) {
 		"cd {a,b}/.git; echo x > config": ActionAsk, `cd ~/.config/"m${U}ise"; echo x > config.toml`: ActionAsk, "cd ~/.config/${U}git; echo x > ignore": ActionAsk, "cd ~/.config/$(echo mise); echo x > a": ActionAsk, "cd ~/.config && cd \"$X\" && echo x > a; mise ls": ActionAsk,
 		"cd .mi${U}se/tasks; echo x > x": ActionAsk, "cd ${U}.mise; echo x > config.toml": ActionAsk, "cd $D/.conf${U}ig/go; echo x > env": ActionAsk, "cd ~/.co${U}nfig/yarn; echo x > x": ActionAsk, "cd $PWD/${U}.webpack; echo x > a": ActionAsk,
 		// Two steps are as one.
-		`cd ~/.config && cd "$X"; echo x > config.toml`: ActionAsk, "cd ~/.config && cd m*; echo x > config.toml": ActionAsk, "cd ~; cd .config; cd ${U}ise; echo x > a": ActionAsk, `cd ~/.config && cd -P "$X" && echo x > a`: ActionAsk, `cd ~/.config; cd "$X"; cd sub; echo x > a`: ActionAsk,
+		`cd ~/.config && cd "$X"; echo x > config.toml`: ActionAsk, "cd ~/.config && cd m*; echo x > config.toml": ActionAsk, "cd ~/.config && cd m*; echo x > ../workspace/a.txt": ActionAllow, "cd ~; cd .config; cd ${U}ise; echo x > a": ActionAsk, `cd ~/.config && cd -P "$X" && echo x > a`: ActionAsk, `cd ~/.config; cd "$X"; cd sub; echo x > a`: ActionAsk,
 		"cd ~/.config && cd -P mise && echo x > config.toml": ActionAsk, `cd .git && cd "$X" && echo x > a`: ActionAsk, `cd "$D"; cd .config; cd "$X"; echo x > config.toml`: ActionAsk,
 		"cd .venv/lib/*/site*; echo x > a.pth": ActionAsk, "cd .venv/lib/python3.12; cd *-packages; echo x > a.pth": ActionAsk, "cd .venv/lib/*/*; echo x > a.pth": ActionAllow, `cd "$X"; echo x > model.pth`: ActionAllow, "cd .venv/lib/*/site*; echo x > a.txt": ActionAllow,
 		`cd ~/.config && cd /"$X"; echo x > config.toml`: ActionAllow, "cd /usr/lib/python3/dist*; echo x > a.pth": ActionAsk, `cd src && cd "$X"; echo x > config.toml`: ActionAllow, `cd ~/.config; ls; cd ~/src; cd "$X"; echo x > /tmp/a`: ActionAllow,
 		// Stated limits: nothing in the script says what the folder is.
 		`cd "$X"; echo x > config.toml`: ActionAllow, `cd "$(echo ~/.config/mise)"; echo x > config.toml`: ActionAllow, `cd "$X"; echo x > a; make`: ActionAllow,
 		`cd "$(mktemp -d)" && echo "package main" > main.go && go run .`: ActionAllow, `cd "$REPO" && cargo build > out.log`: ActionAllow, `cd "$REPO" && gh pr view > pr.txt`: ActionAllow, "for d in a b; do cd $d; npm test > out.log; done": ActionAllow, `cd "$X"; echo x > out.log; echo x > config.toml; mise ls`: ActionAsk,
+		// go.mod, go.sum and Cargo.toml are the work itself for their own tool, and only for it.
+		"cd \"$(mktemp -d)\" && cat > go.mod <<E && go build\nmodule x\nE": ActionAllow, `go version; cd "$X"; echo x > sub/go.sum; go run .`: ActionAllow, `cd "$X" && echo x > Cargo.toml && cargo build`: ActionAllow, "for d in a b; do cd $d; echo x > go.mod; go build; done": ActionAllow,
+		`cd "$X"; echo x > go.mod; go build; git status`: ActionAsk, `cd "$X"; echo x > go.mod; go build; mise ls`: ActionAsk, `mise ls; cd "$X"; echo x > go.mod; go build`: ActionAsk, `cd "$X"; echo x > go.mod; cargo build`: ActionAsk, `cd "$X"; echo x > Cargo.toml; go build`: ActionAsk, `cd "$X"; echo x > Cargo.toml; cargo build; go build`: ActionAsk,
+		`cd "$X"; echo x > go.work; go build`: ActionAsk, `cd "$X"; echo x > Cargo.lock; cargo build`: ActionAsk, `cd "$X"; echo x > .cargo/config.toml; cargo build`: ActionAsk, `cd "$X"; echo x > go.mod; echo x > env; go build`: ActionAsk, `cd "$X"; echo x > rust-toolchain.toml; cargo build`: ActionAsk,
 		"cd ~/.config/myapp; echo x > a": ActionAllow, "cd src/*; echo x > a": ActionAllow, "cd $REPO; echo x > a; ls": ActionAllow, "cd ./$D/web; echo x > a": ActionAllow, "cd web*; echo x > a": ActionAllow, "for d in a b; do cd $d; npm test; done": ActionAllow,
 	} {
 		if d := presetAction(cmd, ""); d.Action != want {

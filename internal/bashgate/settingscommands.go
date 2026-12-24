@@ -201,26 +201,61 @@ const (
 	miseUseValues = "-j --jobs --minimum-release-age --remove -C --cd"
 )
 
+// splitMiseUse takes a word such as -gy or -j4 apart: -g -y, -j 4. A letter that is in
+// neither list, such as p of --path, leaves the word as it is, so that it asks.
+func splitMiseUse(word string) []string {
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' {
+		return []string{word}
+	}
+	var options []string
+	for i, letter := range word[1:] {
+		option := "-" + string(letter)
+		switch {
+		case hasField(miseUseFlags+" -h", option):
+			options = append(options, option)
+		case hasField(miseUseValues, option):
+			options = append(options, option)
+			if value := word[i+2:]; value != "" {
+				options = append(options, strings.TrimPrefix(value, "="))
+			}
+			return options
+		default:
+			return []string{word}
+		}
+	}
+	return options
+}
+
 // onlyNamesTools is for `mise use` and `mise unuse`, which every bot is told to install
 // tools with. `mise install` runs too, so naming a tool is no more than that. The rest
 // asks: --path, --env and --override choose another file, --postinstall, --tool-option
 // and [options] can hold a command, and TOOL@path:DIR runs what is in a folder.
-func onlyNamesTools(args []parsedWord) bool {
+// Behind options that are known, -h prints the help and nothing else happens.
+func onlyNamesTools(words []parsedWord) bool {
+	var args []string
+	for _, w := range words {
+		if !isFixedWord(w) {
+			return false
+		}
+		args = append(args, splitMiseUse(w.text)...)
+	}
 	tools := 0
 	for i := 0; i < len(args); i++ {
-		tool := args[i].text
+		tool := args[i]
 		if strings.HasPrefix(tool, "-") {
 			option, value, joined := strings.Cut(tool, "=")
 			switch {
+			case hasField(helpOptions, tool):
+				return true
 			case hasField(miseUseFlags, tool):
 				continue
 			case !hasField(miseUseValues, option):
 				return false
 			case !joined:
-				if i++; i == len(args) || strings.HasPrefix(args[i].text, "-") {
+				if i++; i == len(args) || strings.HasPrefix(args[i], "-") {
 					return false
 				}
-				value = args[i].text
+				value = args[i]
 			}
 			if option != "--remove" {
 				continue
@@ -232,7 +267,7 @@ func onlyNamesTools(args []parsedWord) bool {
 		}
 		tools++
 	}
-	return tools > 0 && !slices.ContainsFunc(args, func(w parsedWord) bool { return !isFixedWord(w) })
+	return tools > 0
 }
 
 // startsAsName is false for what could be a path, such as ./x.

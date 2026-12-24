@@ -134,6 +134,32 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"BASH_ENV", "$PWD/e.sh", "echo x > sub/e.sh", ActionAsk},
 		{"GIT_SSH", "/workspace/my ssh", "echo x > 'my ssh'", ActionAsk},
 		{"GIT_SSH", "ssh", "echo x > ssh", ActionAllow}, // on PATH
+		{"GIT_SSH", "wrap.sh", "echo x > wrap.sh", ActionAllow},
+		// A file of ssh's is one in the folder git runs in.
+		{"GIT_SSH_COMMAND", "ssh -F cfg", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F cfg", "cd sub && echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F cfg", "echo x > sub/cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F cfg", "echo x > cfg2", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -Fcfg", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F 'cfg'", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -i key -o IdentityFile=key2 -oUserKnownHostsFile=h", "echo x > key", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -i key -o IdentityFile=key2 -oUserKnownHostsFile=h", "echo x > key2", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -i key -o IdentityFile=key2 -oUserKnownHostsFile=h", "echo x > h", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -p 22 -o BatchMode=yes", "echo x > 22", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -p 22 -o BatchMode=yes", "echo x > yes", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -p 22 -o BatchMode=yes", "echo x > ssh", ActionAllow},
+		{"RUSTC_WRAPPER", "wrap.sh", "echo x > wrap.sh", ActionAllow}, // on PATH
+		{"NODE_OPTIONS", "-r hook", "echo x > hook.js", ActionAllow},  // a package
+		// cd with a wildcard below the folder.
+		{"XDG_CONFIG_HOME", "/workspace/c", "cd c/m*; echo x > config.toml", ActionAsk},
+		{"XDG_CONFIG_HOME", "/workspace/c", "cd /workspace/c/m*; echo x > config.toml", ActionAsk},
+		{"XDG_CONFIG_HOME", "/workspace/c", `cd c && cd "$X"; echo x > config.toml`, ActionAsk},
+		{"XDG_CONFIG_HOME", "/workspace/c", "cd c/myapp; echo x > config.toml", ActionAllow},
+		{"XDG_CONFIG_HOME", "/workspace/c", "cd d/m*; echo x > config.toml", ActionAllow},
+		{"XDG_CONFIG_HOME", "~/c", "cd ~/c/m*; echo x > config.toml", ActionAsk},
+		{"XDG_CONFIG_HOME", "~/c", `cd "$HOME/c/$X"; echo x > config.toml`, ActionAsk},
+		{"XDG_CONFIG_HOME", "/workspace/c", "cd $PWD/c/m*; echo x > config.toml", ActionAsk},
+		{"XDG_CONFIG_HOME", "~/c", "cd ~/d/m*; echo x > config.toml", ActionAllow},
 		{"GIT_SSH_COMMAND", "/workspace/s -v", "echo x > s", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -F ~/c -i /workspace/k -oUserKnownHostsFile=/workspace/h", "echo x > ~/c", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -F ~/c -i /workspace/k -oUserKnownHostsFile=/workspace/h", "echo x > h", ActionAsk},

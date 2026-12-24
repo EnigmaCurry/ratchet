@@ -427,9 +427,18 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 					p.dirs.add(path.Clean(unknownStart + text))
 				}
 			}
-			if !strings.HasPrefix(stars, "/") { // cd ~/.config && cd "$X"
-				for _, d := range slices.Clone(p.dirs.known) {
-					if full := path.Join(d, stars); p.decidesProgramsText(full) {
+			places := []string{stars}
+			if base, rest, _, ok := p.pathStart(w); ok {
+				places = append(places, base+withStars(parsedWord{parts: rest})) // ~/c/m*
+			}
+			known := slices.Clone(p.dirs.known)
+			for _, place := range places {
+				starts := []string{""}
+				if !strings.HasPrefix(place, "/") {
+					starts = known // cd ~/.config && cd "$X"
+				}
+				for _, d := range starts {
+					if full := path.Join(d, place); p.decidesProgramsText(full) || p.paths().isOwnerSetting(full) {
 						p.dirs.add(full)
 					}
 				}
@@ -494,6 +503,7 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 			wait(nextToTabled, reason)
 			if !p.isInertName(target) {
 				wait(nextToReader, reason)
+				p.pending[nextToReader][len(p.pending[nextToReader])-1].own = p.ownTool(target)
 			}
 		}
 	}
@@ -524,6 +534,7 @@ type pendingWrite struct {
 	by     int    // number of the command that writes, 0 for a redirection
 	prog   string // its name
 	inLoop bool
+	own    string // next to this program it does not matter
 	reason func(other cardtext.Text) cardtext.Text
 }
 
@@ -532,6 +543,7 @@ type seenPrograms struct {
 	first     int
 	firstName string
 	otherName string
+	names     []string // all of them
 }
 
 func (p *astExtractor) waitFor(n neighbour, prog string, reason func(other cardtext.Text) cardtext.Text) {
@@ -790,7 +802,9 @@ func hasOutputForm(prog string, words []parsedWord, spec optionAllowSpec) cardte
 func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 	p.commandNumber++
 	see := func(n neighbour) {
-		switch s := &p.seen[n]; {
+		s := &p.seen[n]
+		s.names = append(s.names, prog)
+		switch {
 		case s.first == 0:
 			s.first, s.firstName = p.commandNumber, prog
 		case s.otherName == "":
@@ -829,6 +843,13 @@ func (p *astExtractor) settlePending() {
 			other := seen.firstName
 			if seen.first == w.by {
 				other = seen.otherName
+			}
+			if w.own != "" {
+				at := slices.IndexFunc(seen.names, func(name string) bool { return name != w.own })
+				if at < 0 {
+					continue
+				}
+				other = seen.names[at]
 			}
 			if other == "" {
 				if w.inLoop {
@@ -875,6 +896,24 @@ func (p *astExtractor) isInertName(target string) bool {
 		}
 	}
 	return true
+}
+
+// ownTool names the program that a file is the work itself for: go.mod and go.sum say
+// what a Go module is made of, Cargo.toml the same of a crate, so go and cargo are
+// started because of them. No other program of settingsReaders loads them, but next to
+// one it still asks. go.work and .cargo/config.toml reach other modules: not here.
+func (p *astExtractor) ownTool(target string) string {
+	name := path.Base(target)
+	if slices.ContainsFunc(p.paths().owner, func(place ownerPlace) bool { return path.Base(place.path) == name }) {
+		return ""
+	}
+	switch name {
+	case "go.mod", "go.sum":
+		return "go"
+	case "Cargo.toml":
+		return "cargo"
+	}
+	return ""
 }
 
 func isSettingsReader(prog string) bool {

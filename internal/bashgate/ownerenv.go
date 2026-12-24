@@ -78,6 +78,9 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 				places = strings.Split(value, ":")
 			case envCommand:
 				places = pathsInCommand(value)
+				if name == "GIT_SSH_COMMAND" {
+					places = append(places, namesInSSH(value)...)
+				}
 			}
 			for _, p := range places {
 				if p == "" && kind != envModules {
@@ -117,6 +120,27 @@ func pathsInCommand(value string) []string {
 		}
 	}
 	return paths
+}
+
+// namesInSSH returns what can be a file in the folder git runs in: `ssh -F cfg`, -Fcfg.
+// The first word is a program, looked up on PATH, as a GIT_SSH=wrap.sh is. (A name in
+// RUSTC_WRAPPER too; one in NODE_OPTIONS is a package, one in LD_PRELOAD a library.)
+func namesInSSH(value string) []string {
+	var names []string
+	for i, w := range strings.Fields(value) {
+		w = strings.Trim(w, `"'`)
+		if len(w) > 2 && w[0] == '-' && strings.IndexByte("FiSE", w[1]) >= 0 {
+			w = w[2:]
+		} else if _, file, ok := strings.Cut(w, "File="); ok { // -o IdentityFile=key
+			w = file
+		} else if i == 0 {
+			continue
+		}
+		if w != "" && w[0] != '-' && !strings.ContainsAny(w, "/=") && strings.Trim(w, "0123456789") != "" {
+			names = append(names, w)
+		}
+	}
+	return names
 }
 
 // countsAsPlace leaves out what names no file of its own, such as /dev/null. In
