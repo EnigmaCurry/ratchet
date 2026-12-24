@@ -83,6 +83,23 @@ mark	kubectl kustomize *	kubectl kustomize . -o f
 -	gh issue list *
 -	gh -R o/r pr *
 mark	fd *	fd . -x touch a
+mark	aarch64-*	aarch64-linux-gnu-ar rcs b a
+mark	x86_64-*	x86_64-linux-gnu-objcopy a b
+mark	x86_64-linux-gnu-*	x86_64-linux-gnu-ar rcs b a
+mark	gcc-a*	gcc-ar rcs b a
+mark	llvm-*	llvm-ar rcs b a
+mark	cp.r*	cp.real a b
+mark	cp-d*	cp-dbg a b
+mark	tar.d*	tar.distrib xf a
+mark	.*	./cp a b
+mark	..*	../cp a b
+mark	mise-*	mise-1.2.3 trust
+-	gcc-n*
+-	cp.zz*
+-	c.r*
+-	cat.r*
+-	docker-c*
+-	x86_64-linux-gnu-zz*
 mark	/usr/bin*	/usr/bin/cp a b
 mark	mise-1.2*	mise-1.2.3 trust
 mark	ru*	rustup default x

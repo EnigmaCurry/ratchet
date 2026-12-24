@@ -812,6 +812,25 @@ function settingsConfigured(c, sub, rest) {
   return false;
 }
 
+// A program's name can have a target in front and an ending behind (OTHER_SPELLINGS):
+// x86_64-linux-gnu-ar, cp.real. These find a wildcard inside such a part.
+const TARGET_START = /^(?:aarch64|arm|x86_64|i[3-6]86|riscv|powerpc|ppc|mips|s390|sparc|loongarch)[a-z0-9_]*(?:-[a-z0-9_-]*)?$/;
+const NAME_ENDINGS = [".distrib", ".real", ".orig", ".basic", ".nox", ".tiny", ".gtk", ".athena", ".dpkg-old", "-dbg", "-debug"];
+
+// startsListedName reports whether a name that begins with start can be one of names, in
+// the gate's reading: llvm-a* is about ar, cp.r* and cp-1.2* are about cp.
+function startsListedName(names, start) {
+  if (otherSpellings[0].test(start) || /^llvm-./.test(start)) start = otherSpellings.slice(0, 2).reduce((s, target) => target.exec(s)?.[1] ?? s, start);
+  else if (TARGET_START.test(start) || /^llvm-?$/.test(start)) return true;
+  const whole = [usualProgramName(start.replace(/[-.]?[0-9.]*$/, ""))];
+  for (const ending of NAME_ENDINGS) {
+    for (let n = 1; n <= ending.length; n++) {
+      if (start.endsWith(ending.slice(0, n))) whole.push(usualProgramName(start.slice(0, -n)));
+    }
+  }
+  return names.some((name) => name.startsWith(start) || whole.includes(name));
+}
+
 // The folders of a Pod's PATH outside its home (PodPathDirs in Go, compared by a test).
 export const PROGRAM_FOLDERS = Object.freeze(["/usr/local/sbin/", "/usr/local/bin/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"]);
 
@@ -845,9 +864,8 @@ export function writerRuleNote(rule) {
   const begins = (name) => start.startsWith(`${name} `);
   if (!prog) {
     // The wildcard stands in the name of the program, so the rule is about no single one.
-    const listed = [...WRITER_COMMANDS, ...FORM_COMMANDS, ...settingsPrograms];
-    const name = usualProgramName(start.replace(/[-.]?[0-9.]*$/, "")); // mise-1.2*
-    return inFolder || listed.some((n) => reaches(n) || (name !== "" && n.split(" ")[0] === name))
+    const listed = [...WRITER_COMMANDS, ...FORM_COMMANDS, ...settingsPrograms, "gcc-ar"].map((name) => name.split(" ")[0]);
+    return inFolder || /^[.]{1,2}$/.test(start) || startsListedName(listed, start) // ./cp
       ? `${itself} ${broad}`.trim()
       : itself || null;
   }

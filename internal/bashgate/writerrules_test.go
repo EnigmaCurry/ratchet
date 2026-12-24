@@ -284,8 +284,8 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	}
 
 	// Rules made from commands: a wildcard for the end or for a part. One inside a
-	// folder name of the program is left out, and one in a name with a target or a
-	// version: `/usr/b*` and `gcc-a*` are not marked.
+	// folder name of the program is left out, and in a name with a target or a version
+	// one in front of the first dash or dot: `sub/b*` and `ll*` are not marked.
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	patterns = nil
 	var from []string
@@ -301,7 +301,7 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 		}
 		start := strings.LastIndex(strings.SplitN(exact, " ", 2)[0], "/") + 1
 		if prog := p.Commands[0].Program; !fileWriters[prog] && programAliases[prog] == "" && targetOrVersion(prog) {
-			start = strings.Index(exact, " ") + 1
+			start += strings.IndexAny(prog, "-.") + 1
 		}
 		at := start + r.Intn(len(exact)-start+1)
 		end := at + r.Intn(len(exact)-at+1)
@@ -335,7 +335,7 @@ func TestStrongRuleNote(t *testing.T) {
 		"fd -x *": strong, "/usr/bin/fd . --exec *": strong, "fd . -x*": weak, "rg --pre=x *": strong, "rg foo *": weak, "openssl rand -out *": strong, "openssl x509 *": weak, "journalctl --rotate *": strong,
 		"cargo --config *": strong, "cargo +nightly build --config=a *": strong, "cargo '' install *": weak, "cargo +nightly install *": strong, "cargo build *": weak, "ip link set *": strong, "ip -4 frob *": strong, "ip link *": weak, "ip link show *": weak, "ip route get *": weak,
 		"sqlite3 -cmd *": strong, "sqlite3 -init *": strong, "sqlite3 a.db *": weak, "sqlite3 -csv *": weak, "npm test -- --watch *": strong, "npm test -- *": weak, "npm install *": weak, "cp *": strong, "docker run *": strong, "docker *": weak, "docker container *": weak, "docker container run *": strong, "docker --frob ps *": strong, "podman push *": strong, "docker ru*": weak, "docker ps *": weak, "podman ps --runtime *": strong, "docker logs -fn5 *": weak, "docker ps -aH *": strong, "podman-remote run *": strong, "less -N+x *": strong, "less *": weak, "less -N *": weak, "less -NRS -j5 -- +G *": weak, "less --Lesskey-src=f *": strong, "zless -N --cm x *": strong, "less '-N --cmd=x' *": strong, "less +x *": strong, "docker container ls --frob *": strong, "docker container ls -aH *": strong, "docker container ls -aq *": weak, "podman image ls --runtime ./x *": strong, "openssl cms *": strong, "openssl *": weak, "zless -o *": strong,
-		"git s*": broad, "gh *": broad, "p*": broad, "ru*": broad, "com*": broad, "dir*": broad, "as*": broad, "do*": broad, "mise-1.2*": broad, "/usr/bin*": broad, "kubectl +x cp *": weak, "set*": "Does not apply to set itself", "*": broad, "npx*": "Does not apply to npx itself", "bash*": "Does not apply to bash itself",
+		"git s*": broad, "gh *": broad, "p*": broad, "ru*": broad, "com*": broad, "dir*": broad, "as*": broad, "do*": broad, "mise-1.2*": broad, "mise-*": broad, "gcc-a*": broad, "cp.r*": broad, "llvm-*": broad, "x86_64-linux-gnu-a*": broad, "/usr/bin*": broad, "kubectl +x cp *": weak, "set*": "Does not apply to set itself", "*": broad, "npx*": "Does not apply to npx itself", "bash*": "Does not apply to bash itself",
 	}
 	var patterns []string
 	for pattern := range rows {
