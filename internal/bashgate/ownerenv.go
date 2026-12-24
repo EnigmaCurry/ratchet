@@ -144,7 +144,9 @@ func namesInSSH(value string) []string {
 	names := namesInSSHWords(flat, true)
 	names = append(names, namesInSSHWords(shellWords(value), false)...)
 	for _, q := range quotedPart.FindAllString(value, -1) {
-		names = append(names, namesInSSHWords([]string{"", q[1 : len(q)-1]}, false)...) // -F "my cfg"
+		q = q[1 : len(q)-1]
+		names = append(names, namesInSSHWords([]string{"", q}, false)...)
+		names = append(names, namesInSSHWords(shellWords(q), false)...) // sh -c 'ssh -F "my cfg"'
 	}
 	return names
 }

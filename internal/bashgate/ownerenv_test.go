@@ -214,6 +214,17 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"GIT_SSH_COMMAND", `ssh -vF22 -p 23`, `echo x > 23`, ActionAllow},
 		{"GIT_SSH_COMMAND", `ssh -F cfg;true`, `echo x > cfg`, ActionAsk},
 		{"GIT_SSH_COMMAND", `ssh -F "my cfg`, `echo x > 'my cfg'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c 'ssh -F "my cfg"'`, `echo x > 'my cfg'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `it\'s -F "my cfg"`, `echo x > 'my cfg'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `wrap IdentityFile=key`, `echo x > key`, ActionAsk},
+		{"GIT_SSH_COMMAND", `wrap identityfile=key`, `echo x > key`, ActionAsk},
+		{"GIT_SSH_COMMAND", `A=1 B=2 ssh`, `echo x > B=2`, ActionAllow},
+		{"GIT_SSH_COMMAND", `ssh -o ControlPath=s -p 23`, `echo x > 23`, ActionAllow},
+		{"GIT_SSH_COMMAND", `ssh -bikey`, `echo x > key`, ActionAllow},
+		{"GIT_SSH_COMMAND", `ssh -cikey`, `echo x > key`, ActionAllow},
+		{"GIT_SSH_COMMAND", `ssh -o "ControlPath=a;b"`, `echo x > 'a;b'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh -F"a\b"`, `echo x > 'a\b'`, ActionAsk},
+		{"GIT_SSH_COMMAND", `ssh -F'a\b'`, `echo x > 'a\b'`, ActionAsk},
 		{"RUSTC_WRAPPER", "wrap.sh", "echo x > wrap.sh", ActionAllow}, // on PATH
 		{"NODE_OPTIONS", "-r hook", "echo x > hook.js", ActionAllow},  // a package
 		// cd with a wildcard below the folder.
