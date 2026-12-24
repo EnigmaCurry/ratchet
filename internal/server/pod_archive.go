@@ -551,8 +551,18 @@ func (im *podArchiveImport) afterExtract(ctx context.Context, pod model.Pod) (wa
 	unlock := im.s.lockPodPolicy(im.podID)
 	defer unlock()
 	now, err := im.s.deps.Store.GetPod(ctx, im.podID)
-	if err != nil || !gatesBoot(now.BashApprovalPolicy) {
+	if err != nil {
 		return nil
+	}
+	if !gatesBoot(now.BashApprovalPolicy) {
+		if im.manifest == nil || !gatesBoot(im.manifest.Pod.BashApprovalPolicy) || now.BashApprovalPolicyUnread {
+			return nil
+		}
+		mode := model.BashApprovalModeOff
+		if p := now.BashApprovalPolicy; p != nil {
+			mode = p.EffectiveMode()
+		}
+		return []string{fmt.Sprintf("This backup was made in approval mode \"all\", but the Pod is in mode %q and keeps it: the startup files of the backup (etc/bootstrap.sh, and the services in etc/services.toml) run without your approval. You can change the mode in the Pod's settings.", mode)}
 	}
 	// Said also when the Pod had the mode already: that can be from an earlier
 	// import that was cut off.
