@@ -181,12 +181,7 @@ func TestContainerIsKnownByItsID(t *testing.T) {
 	outside := func(b *limitsBench) model.Pod { renameOutside(b.f, b.a, "mine"); return b.a }
 	otherSlug := func(b *limitsBench) model.Pod { next := b.a; next.Slug = "renamed"; return next }
 	restarted := func(b *limitsBench) model.Pod {
-		m, err := NewManager(b.m.cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
-		m.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{b.a, b.b}, nil })
+		m := b.restartedManager()
 		if err := m.CountRunningPods(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -290,6 +285,48 @@ func TestDropLeavesNoneOfOursBehindAForeignOne(t *testing.T) {
 		_, counted := m.runningPods[podKey(pod)]
 		if !errors.Is(err, ErrForeignInstance) || counted != refused || (ps.containerID == c.id) != refused || f.has("mine") != refused || !f.has(theirs.name) {
 			t.Errorf("refused %v: %v, counted %v, tracked %q, ours is there %v, theirs %v", refused, err, counted, ps.containerID, f.has("mine"), f.has(theirs.name))
+		}
+	}
+}
+
+// restartedManager is a manager of a new process, with the same engine and quota.
+func (b *limitsBench) restartedManager() *SandboxManager {
+	b.t.Helper()
+	m, err := NewManager(b.m.cfg)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+	m.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{b.a, b.b}, nil })
+	return m
+}
+
+// TestFailedDropOfAnUntrackedContainer: a process that has not used the Pod since its start
+// knows its container by the name only. If that is not removed it is not forgotten.
+func TestFailedDropOfAnUntrackedContainer(t *testing.T) {
+	ctx := context.Background()
+	for _, counted := range []bool{true, false} {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		cid := containerOf(b.m, b.a)
+		b.m = b.restartedManager()
+		if counted {
+			if err := b.m.CountRunningPods(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		refuseDeletes(b.f, true)
+		ps := b.m.getPodState(podKey(b.a))
+		ps.mu.Lock()
+		err := b.m.dropContainerLocked(ctx, ps, b.a)
+		tracked := ps.containerID
+		ps.mu.Unlock()
+		if err == nil || (counted && tracked != cid) {
+			t.Errorf("counted %v: %v, tracked %q, want %q", counted, err, tracked, cid)
+		}
+		b.quota = UserQuota{MaxRunningPods: 1}
+		if err := b.m.EnsurePodResources(ctx, b.b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+			t.Errorf("counted %v: another start: %v, want ErrUserQuotaExceeded", counted, err)
 		}
 	}
 }
