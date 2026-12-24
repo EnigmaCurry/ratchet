@@ -158,6 +158,28 @@ func TestArchiveDuringTurnDropsItsEvent(t *testing.T) {
 	}
 }
 
+// TestCronThatNeverComes: a cron spec without any date is refused, and one stored by
+// an older version runs no more.
+func TestCronThatNeverComes(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	startEngine(t, eng)
+	pod, _ := h.st.GetPod(ctx, bot.PodID)
+	tc := &toolCtx{engine: eng, ctx: ctx, pod: pod, bot: bot}
+	if out := eng.executeTool(tc, toolCall("schedule_wake", `{"action":"create","cron_expr":"0 0 30 2 *","prompt":"x"}`)); !strings.Contains(out, "no date ever matches") {
+		t.Errorf("schedule_wake = %q, want a refusal", out)
+	}
+	sc, err := h.st.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "cron", Spec: "0 0 30 2 *", NextRunAt: time.Now().Add(-time.Hour), Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.tickSchedules(ctx, time.Now())
+	if got, _ := h.st.GetSchedule(ctx, sc.ID); got.Enabled {
+		t.Error("a cron schedule without a next time stays on")
+	}
+}
+
 // archivingStore archives the bot right after a message for it is stored.
 type archivingStore struct {
 	*store.SQLiteStore

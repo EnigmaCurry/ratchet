@@ -85,11 +85,13 @@ func (s *SQLiteStore) skipMissedSchedules(ctx context.Context, tx *sql.Tx, bot m
 		for _, sc := range missed {
 			if sc.Kind == "cron" {
 				if sched, perr := cron.ParseStandard(sc.Spec); perr == nil {
-					if _, err := tx.ExecContext(ctx, `UPDATE schedules SET next_run_at = ? WHERE id = ?`, toNanos(sched.Next(now)), sc.ID); err != nil {
-						return nil, err
+					if next := sched.Next(now); !next.IsZero() { // zero: it never comes, like February 30th
+						if _, err := tx.ExecContext(ctx, `UPDATE schedules SET next_run_at = ? WHERE id = ?`, toNanos(next), sc.ID); err != nil {
+							return nil, err
+						}
+						repeating++
+						continue
 					}
-					repeating++
-					continue
 				}
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE schedules SET enabled = 0 WHERE id = ?`, sc.ID); err != nil {

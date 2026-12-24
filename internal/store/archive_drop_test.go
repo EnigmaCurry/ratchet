@@ -306,12 +306,15 @@ func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
 	s := newTestStore(t)
 	bot := mustCreateBot(t, s, mustCreatePod(t, s, "p").ID, "b")
 	task := mustCreateTask(t, s, bot, "one")
+	quiet := mustCreateTask(t, s, bot, "two")
 	past, future := time.Now().Add(-time.Hour), time.Now().Add(100*time.Hour)
 	ids := map[string]string{}
 	for name, sc := range map[string]model.Schedule{
 		"missed cron": {BotID: bot.ID, Kind: "cron", Spec: "* * * * *", NextRunAt: past},
 		"missed once": {BotID: task.ID, Kind: "once", NextRunAt: past},
 		"later once":  {BotID: bot.ID, Kind: "once", NextRunAt: future},
+		"bad cron":    {BotID: quiet.ID, Kind: "cron", Spec: "nonsense", NextRunAt: past},
+		"never cron":  {BotID: quiet.ID, Kind: "cron", Spec: "0 0 30 2 *", NextRunAt: past},
 	} {
 		sc.Enabled = true
 		got, err := s.CreateSchedule(ctx, sc)
@@ -323,12 +326,13 @@ func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
 	setArchived(t, s, bot.ID, true)
 	notes := setArchived(t, s, bot.ID, false).ArchiveNotes
 
-	if len(notes) != 2 {
-		t.Fatalf("notes = %+v, want one for the bot and one for its task", notes)
+	if len(notes) != 3 {
+		t.Fatalf("notes = %+v, want one for the bot and one for each task", notes)
 	}
 	for i, c := range []struct{ botID, text string }{
 		{bot.ID, "Unarchived: 1 repeating schedule that came due while archived was skipped."},
 		{task.ID, "Unarchived: 1 timer that came due while archived was skipped."},
+		{quiet.ID, "Unarchived: 2 timers that came due while archived were skipped."},
 	} {
 		log := logOf(t, s, c.botID)
 		if len(log) != 1 || log[0].Role != "user" || log[0].EventType != model.EventSystemNotice || !strings.Contains(log[0].Content, ">"+c.text+"<") {
@@ -340,7 +344,7 @@ func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
 	if due, err := s.ListDueSchedules(ctx, time.Now()); err != nil || len(due) != 0 {
 		t.Errorf("due right after unarchive: %+v, %v; want none", due, err)
 	}
-	for name, enabled := range map[string]int{"missed cron": 1, "missed once": 0, "later once": 1} {
+	for name, enabled := range map[string]int{"missed cron": 1, "missed once": 0, "later once": 1, "bad cron": 0, "never cron": 0} {
 		if n := countRows(t, s, `SELECT enabled FROM schedules WHERE id = ?`, ids[name]); n != enabled {
 			t.Errorf("%s: enabled = %d, want %d", name, n, enabled)
 		}

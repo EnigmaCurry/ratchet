@@ -470,6 +470,9 @@ func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
 				enabled = false
 			} else {
 				nextRun = sched.Next(now)
+				if nextRun.IsZero() { // it never comes, like February 30th
+					enabled = false
+				}
 			}
 		default: // "once": fire exactly once, then disable.
 			enabled = false
