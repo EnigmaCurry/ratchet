@@ -241,6 +241,7 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"GIT_SSH_COMMAND", `sh -c "ssh -vF\"my cfg\" -i \"key\""`, `echo x > key`, ActionAsk},
 		{"GIT_SSH_COMMAND", `sh -c "ssh -o \"IdentityFile =key\""`, `echo x > key`, ActionAsk},
 		{"GIT_SSH_COMMAND", `sh -c "sh -c \"ssh -F \\\"cfg\\\"\""`, `echo x > cfg`, ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "sh -c \"sh -c \\\"ssh -F \\\\\\\"cfg\\\\\\\"\\\"\""`, `echo x > cfg`, ActionAsk}, // the deepest that is read
 		{"GIT_SSH_COMMAND", `sh -c "ssh -p \"22\" -o \"User=bob\""`, `echo x > bob`, ActionAllow},
 		{"RUSTC_WRAPPER", "wrap.sh", "echo x > wrap.sh", ActionAllow}, // on PATH
 		{"NODE_OPTIONS", "-r hook", "echo x > hook.js", ActionAllow},  // a package
