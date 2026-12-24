@@ -1465,6 +1465,10 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 	}
 
 	if hasBrace {
+		if text := textB.String(); expandsBraces(text) && dollarBeforeText(w.Parts) {
+			p.failOpaque(say("uses braces and a $ in one word (%s), of which bash can make a variable or a command; put single quotes around the $, or write the words out", word(text)))
+			return parsedWord{}
+		}
 		return parsedWord{
 			text:              textB.String(),
 			dynamic:           true,
@@ -1604,6 +1608,33 @@ func isUserTargetedTilde(s string) bool {
 	}
 	next := s[1]
 	return next != '/' && next != ':'
+}
+
+// expandsBraces reports whether bash can make several words of one with braces and this
+// text: without a comma or two dots it leaves the braces as they are.
+func expandsBraces(text string) bool {
+	return strings.Contains(text, ",") || strings.Contains(text, "..")
+}
+
+// dollarBeforeText reports whether a $ that is no variable where it stands has something
+// behind it. bash expands braces first, as text, and then reads the variables: {$,x}HOME
+// is $HOME and xHOME, a{$,.}* has all arguments, and {$,x}{V@P} runs what is in V.
+func dollarBeforeText(parts []syntax.WordPart) bool {
+	for i, part := range parts {
+		lit, ok := part.(*syntax.Lit)
+		if !ok {
+			continue
+		}
+		for at := 0; at < len(lit.Value); at++ {
+			switch {
+			case lit.Value[at] == '\\':
+				at++
+			case lit.Value[at] == '$' && (at+1 < len(lit.Value) || i+1 < len(parts)):
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasUnquotedBrace(s string) bool {

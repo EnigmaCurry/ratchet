@@ -9,6 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // plantedFiles checks that the names a wildcard could find are there: a test of what
@@ -53,6 +57,104 @@ func bracesRandom(t *testing.T) (r *rand.Rand, more func(made int) bool) {
 	}
 }
 
+// TestDollarInBraces: bash expands braces before variables, so a $ in or next to them can
+// come to stand in front of a name, a * or a brace.
+func TestDollarInBraces(t *testing.T) {
+	for _, cmd := range []string{
+		"podman ps '}'{a..c..2}{{json}}$,.-1}*", // found by TestBracesStayOneWord
+		"podman ps a{$,b}*", "rg a{$,b}@", "echo a{$,b}HOME", "echo {b,$}HOME", "echo {$,b}{HOME}", "echo {x,y$}1", "echo {1..2}$,HOME",
+		"X='$(id)'; echo {$,b}{X@P}", "echo {$,b}{X:=a}", "echo {b,$}{X[1]}", "echo {$,b}'a\x41'", `echo {$,b}"a"`, `echo {\\$,b}HOME`, "echo {a..$}HOME", "echo a{'$',$}HOME",
+		`echo $"{a,b}"`, "ls {$,b}HOME", "git add a{$,b}HOME", "echo $(echo {$,b}HOME)", "for f in {$,b}HOME; do echo a; done", "echo a{{$,b},c}*",
+	} {
+		if d := g15decide(cmd, true, []model.BashApprovalRule{{Action: "allow", Pattern: "*"}}); d.Action != ActionAsk {
+			t.Errorf("%q runs without asking", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"rg a{2}$", "rg x{a,b}$", "rg x{1..3}$", "echo {a,b}$", `echo a{\$,b}HOME`, "echo a{'$',b}HOME", `echo a{"$",b}HOME`, "podman ps --format={{.ID}}$x{{.Names}}", "echo $x{a}", "echo {a,b} $,HOME", "echo a{2}$.b",
+	} {
+		if d := g15decide(cmd, true, nil); ParseCommand(cmd).Opaque || d.Action == ActionAsk && !strings.HasPrefix(cmd, "podman") {
+			t.Errorf("%q asks: %s", cmd, d.Reason)
+		}
+	}
+}
+
+// TestBracesMakeNoVariable: a word with braces that runs, and has no variable as the gate
+// reads it, is the same in two shells in which every variable differs.
+func TestBracesMakeNoVariable(t *testing.T) {
+	r, more := bracesRandom(t)
+	glue := []string{"$", "$", "$", "{", "{", "{", "}", "}", "}", ",", ",", ",", "..", "{$,a}", "{a,$}", "{a$,b}", "{{json}}$,", "{a..c..2}", "{{a,b},c}", "{a,{b,c}}", "{1..2}", "{a..$}",
+		"C", "HOME", "{C}", "{C@P}", "{C:-a}", "{C[0]}", "{#C}", "{!C}", "*", "@", "#", "?", "-", "!", "0", "1", "_", "[", "]", "a", "/", "=", ":", "'$'", `"$"`, `\$`, `\\`, `\{`, `\,`, "'{'", "'}'", `"}"`, "'a'", `"C"`, "''", `""`, "'a\x41'"}
+	const batch = 4000
+	made, ran, several, bad, begun := 0, 0, 0, 0, time.Now()
+	for more(made) {
+		var words []string
+		for ; len(words) < batch && more(made); made++ {
+			var b strings.Builder
+			for k := 2 + r.Intn(8); k > 0; k-- {
+				b.WriteString(glue[r.Intn(len(glue))])
+			}
+			w := b.String()
+			if !strings.Contains(w, "$") || !strings.ContainsAny(w, "{}") {
+				continue
+			}
+			p := ParseCommand("echo " + w)
+			if p.Opaque || hasVariable("echo "+w) {
+				continue
+			}
+			words = append(words, w)
+		}
+		var in strings.Builder
+		in.WriteString("p() { printf '%s\\0' \"$@\"; }\n")
+		for i, w := range words {
+			in.WriteString("printf '\\1%d\\1' " + strconv.Itoa(i) + "; ( eval '" + strings.ReplaceAll("p "+w, "'", `'\''`) + "' ) </dev/null 2>&1\n")
+		}
+		folder := t.TempDir()
+		var out [2][]string
+		for i, value := range []string{"one", "two"} {
+			script := "set -- " + value + strings.Repeat(" b", i) + "\n" + in.String()
+			cmd := exec.Command("bash", "-c", "cd \"$1\" || exit 1; . /dev/stdin", value, folder)
+			cmd.Stdin, cmd.Env = strings.NewReader(script), []string{"HOME=/" + value, "PATH=/nonexistent", "C=" + value, "a=" + value, "b=" + value, "x=" + value, "LC_ALL=C.UTF-8"}
+			raw, _ := cmd.Output()
+			out[i] = strings.Split(string(raw), "\x01")
+			if len(out[i]) != 2*len(words)+1 {
+				t.Fatalf("%d parts for %d words", len(out[i]), len(words))
+			}
+		}
+		for i, w := range words {
+			ran++
+			a, b := out[0][2*i+2], out[1][2*i+2]
+			if strings.Count(a, "\x00") > 1 {
+				several++
+			}
+			if a != b {
+				if bad++; bad <= 20 {
+					t.Errorf("%q is %q and %q", w, a, b)
+				}
+			}
+		}
+		if t.Failed() {
+			break
+		}
+	}
+	t.Logf("%d made, %d run in bash, %d became several, %d wrong, %v", made, ran, several, bad, time.Since(begun).Round(time.Second))
+}
+
+// hasVariable reports whether the parser sees a variable in the command.
+func hasVariable(cmd string) bool {
+	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(cmd), "")
+	found := err != nil
+	if err == nil {
+		syntax.Walk(f, func(n syntax.Node) bool {
+			if _, ok := n.(*syntax.ParamExp); ok {
+				found = true
+			}
+			return true
+		})
+	}
+	return found
+}
+
 // One word made mostly of braces. When it runs unasked, bash may not make a word of
 // it that begins with -, nor several words unless all begin with the same character.
 func TestBracesStayOneWord(t *testing.T) {
@@ -60,7 +162,7 @@ func TestBracesStayOneWord(t *testing.T) {
 	ends := []string{"-x", "-f", "--format=", "--pre=", "--exec=", "-o=", "-o", "a", "a=", "=", "$C", `"$C"`, `"$S"`, "${C}", "[{-]", "[-{]", "[-}]", "[!{a]", "?", "?{}", "*", "-*", "-?", "-[{x]", "~/", "~", "a:", "/", "./", `\\-`, `'-'`, "", "@", "+", "..", ",", `\\{`, `\\?`, `\\[`, "}", "]"}
 	glue := []string{"[{-]", "[-}]", "-x", "--pre=", "=", "{", "{", "{", "}", "}", "}", ",", ",", "..", "..", ".", `\{`, `\}`, `\,`, `","`, "','", `"{"`, `'}'`, `".."`, `.\.`, `'.'.`, ".\\\n.", ".''.", ",\\\n", "''", `""`, `\`, "-", "-", "--", `\-`, "'-'", "x", "a", "1", "3", "z", "0", "-1",
 		"{{.Names}}", "{.items[0]}", "{{json}}", "{a}", "{b,c}", "{1..3}", "{a..c..2}", "{-,x}", "{,}", "{-1..-3}", "{+1..2}", "{01..3}", "{a..-}", "{}", "{@}", "{*}", "{?}", "{[a,b]}", "[,]", "[a,-]", "*", "?", "[!a]", "~", "~/", "~+", "@", "!", "#", "=", ":", "+", "$", `"$C"`, `{"$C"}`, `{"$(echo a,-b)"}`, "{\"`echo a,-b`\"}", `"${C}"`, `{"$S"}`, `"$(echo ,)"`, `"$(echo ..)"`,
-		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "@(a,-b)", "+(-)", "!(a)"}
+		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "$", "$", "$,", "{$,x}", "{x,$}", "{{json}}$,", "{{a,b},c}", "{a,{b,-c}}", "{a..c..2}", "*", "?", "@", "C", "HOME", "'{'", "'}'", "'$'", `\$`, "@(a,-b)", "+(-)", "!(a)"}
 	names := strings.Fields("fd rg less tree file cargo kubectl docker podman journalctl eslint openssl")
 	pre := map[string]string{"docker": " ps ", "podman": " ps ", "openssl": " x509 ", "cargo": " test ", "kubectl": " get "}
 	cmds := []string{`less ~:z-{+1..2}{"$C"},%,}`} // words with ~ and with /h
