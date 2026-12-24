@@ -254,6 +254,28 @@ func TestPutBackWaitsForRoom(t *testing.T) {
 	b.has("room", b.a, 1, 512)
 }
 
+// TestPutBackKeepsThePodsLimits: while a Pod without limits waits for the caps that the
+// quota gave it, those do not count as limits of its own.
+func TestPutBackKeepsThePodsLimits(t *testing.T) {
+	b := newLimitsBench(t)
+	b.a = withLimits(b.a, 0, 0)
+	b.start(b.a)
+	b.landsLate(b.a, 0.5, 256)
+	for range maxOpenUpdates {
+		b.m.docker.updates <- struct{}{}
+	}
+	b.reap(b.a)
+	b.counts("no room", b.a, 2, 1024) // the larger of what it has and is to get
+	if u, _ := b.counted(b.a); u.pod.CPULimit != 0 || u.pod.MemoryLimitMB != 0 {
+		t.Errorf("entered with limits of %v CPUs, %d MiB", u.pod.CPULimit, u.pod.MemoryLimitMB)
+	}
+	for range maxOpenUpdates {
+		<-b.m.docker.updates
+	}
+	b.reap(b.a)
+	b.has("room", b.a, 2, 1024)
+}
+
 // TestBusyUnlessKnown: a container of which the engine does not say what runs in it is not
 // removed because its limits cannot be changed.
 func TestBusyUnlessKnown(t *testing.T) {
@@ -383,6 +405,38 @@ func TestPutBackKnowsWhatIsStored(t *testing.T) {
 		b.landsLate(b.a, 2, 1024)
 		b.reap(b.a)
 		b.has("as before the change", b.a, 1.5, 700)
+	})
+	t.Run("the store cannot be read, and it is settled without that", func(t *testing.T) {
+		logged := captureLog(t)
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return b.a, errors.New("the disk is full") })
+		set := func(cpus float64, memMB int64) {
+			b.f.mu.Lock()
+			defer b.f.mu.Unlock()
+			c := b.f.containers[PodContainerName(b.a)]
+			c.nanoCPUs, c.memory = podNanoCPUs(cpus), podMemoryBytes(memMB)
+		}
+		for n := 1; n <= 2; n++ { // the second time is as new as the first
+			b.landsLate(b.a, 0.5, 256)
+			b.reap(b.a)
+			b.reap(b.a)
+			if got := strings.Count(logged(), "put its limits back"); got != n {
+				t.Errorf("logged %d times, want %d:\n%s", got, n, logged())
+			}
+			set(1, 512)
+			b.reap(b.a)
+			b.has("as it was", b.a, 1, 512)
+		}
+		// So nothing waits any more, and this is not looked at.
+		b.m.SetPodLookup(nil)
+		set(0.75, 300)
+		b.reap(b.a)
+		b.f.mu.Lock()
+		defer b.f.mu.Unlock()
+		if c := b.f.containers[PodContainerName(b.a)]; c.nanoCPUs != podNanoCPUs(0.75) {
+			t.Errorf("put back once more, to %d nano CPUs", c.nanoCPUs)
+		}
 	})
 	t.Run("the store cannot be read", func(t *testing.T) {
 		logged := captureLog(t)
@@ -551,4 +605,296 @@ func TestPutBackDoesNotWait(t *testing.T) {
 	}
 	b.start(b.a)
 	b.has("room", b.a, 1, 512)
+}
+
+// TestStartWithStoredLimits: a turn starts the container again with its copy of the Pod,
+// which has the limits from before they were changed.
+func TestStartWithStoredLimits(t *testing.T) {
+	begin := func(t *testing.T) (b *limitsBench, old, now model.Pod) {
+		b = newLimitsBench(t)
+		old, now = withLimits(b.a, 1, 512), withLimits(b.a, 0.5, 256)
+		b.start(old)
+		b.m.BeginTurn(b.a.ID)
+		if _, err := b.change(old, 0.5, 256); err != nil {
+			t.Fatal(err)
+		}
+		b.reset(now)
+		return b, old, now
+	}
+	broken := func(context.Context, string) (model.Pod, error) {
+		return model.Pod{}, errors.New("the disk is full")
+	}
+	t.Run("known", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.stored(now)
+		b.start(old)
+		b.has("started", now, 0.5, 256)
+		if ps := b.m.getPodState(podKey(now)); ps.pod.CPULimit != 0.5 || ps.pod.MemoryLimitMB != 256 {
+			t.Errorf("known with %v, %d", ps.pod.CPULimit, ps.pod.MemoryLimitMB)
+		}
+		b.start(withLimits(b.b, 1.5, 768))
+	})
+	t.Run("known later", func(t *testing.T) {
+		for _, by := range []string{"use", "reaper"} {
+			logged := captureLog(t)
+			b, old, now := begin(t)
+			b.m.SetPodLookup(broken)
+			b.start(old)
+			b.start(old)
+			b.reap(old)
+			b.has("not known", now, 1, 512)
+			b.refused("beside it", withLimits(b.b, 1.5, 512), "CPU quota exceeded")
+			if n := strings.Count(logged(), "out of date"); n != 1+1 { // that of b.b, which was refused
+				t.Errorf("logged %d times:\n%s", n, logged())
+			}
+			b.stored(now)
+			if by == "use" {
+				b.start(old)
+			} else {
+				b.reap(old)
+			}
+			b.has("known", now, 0.5, 256)
+			// That was all: what happens to the container now is not undone.
+			b.stored(withLimits(b.a, 1, 512))
+			b.reap(old)
+			b.has("looked at again", now, 0.5, 256)
+		}
+	})
+	t.Run("the copy was right", func(t *testing.T) {
+		b, _, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(now)
+		b.stored(now)
+		b.reap(now)
+		b.stored(withLimits(b.a, 1, 512))
+		b.reap(now)
+		b.has("looked at again", now, 0.5, 256)
+	})
+	t.Run("changed before it is known", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		if _, err := b.change(now, 0.75, 300); err != nil {
+			t.Fatal(err)
+		}
+		b.stored(now) // so this would show
+		b.reap(old)
+		b.has("as changed", now, 0.75, 300)
+	})
+	t.Run("a late change is open", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		limit := reapRemoveTimeout
+		t.Cleanup(func() { reapRemoveTimeout = limit })
+		reapRemoveTimeout = 100 * time.Millisecond
+		_, land := b.lateEngine(false)
+		if _, err := b.change(old, 0.75, 300); err == nil {
+			t.Fatal("the change was not given up")
+		}
+		reapRemoveTimeout = limit
+		b.stored(now)
+		cid := containerOf(b.m, b.a)
+		b.m.EndTurn(b.a.ID)
+		b.reap(old)
+		if got := containerOf(b.m, b.a); got == "" || got != cid {
+			t.Errorf("container %q was replaced by %q while the engine works on it", cid, got)
+		}
+		land()
+		b.answered(b.a)
+		b.reap(old)
+		b.has("answered", now, 0.5, 256)
+	})
+	t.Run("the start fails and leaves the container", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.f.mu.Lock()
+		b.f.requestHook = func(method, path string) int {
+			b.f.mu.Lock()
+			defer b.f.mu.Unlock()
+			c := b.f.containers[PodContainerName(b.a)]
+			if c == nil || (method != http.MethodDelete && path != "/containers/"+c.id+"/start") {
+				return 0
+			}
+			c.running = true
+			return http.StatusInternalServerError
+		}
+		b.f.mu.Unlock()
+		if err := b.m.EnsurePodResources(context.Background(), old); err == nil {
+			t.Fatal("the start did not fail")
+		}
+		b.f.mu.Lock()
+		b.f.requestHook = nil
+		b.f.mu.Unlock()
+		b.has("left", now, 1, 512)
+		b.stored(now)
+		b.reap(old)
+		b.has("known", now, 0.5, 256)
+	})
+	t.Run("the limit is gone", func(t *testing.T) {
+		b, old, _ := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		b.start(withLimits(b.a, 0, 0)) // by a turn that knows that
+		b.stored(withLimits(b.a, 0, 0))
+		b.reap(old)
+		b.has("what the quota leaves", b.a, 2, 1024)
+	})
+	t.Run("over the quota", func(t *testing.T) {
+		logged := captureLog(t)
+		b, old, _ := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		b.stored(withLimits(b.a, 3, 512))
+		b.reap(old)
+		b.reap(old)
+		b.has("as started", b.a, 1, 512)
+		if n := strings.Count(logged(), "give it its stored limits"); n != 1 {
+			t.Errorf("logged %d times, want once:\n%s", n, logged())
+		}
+	})
+	t.Run("no room at the engine", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		b.stored(now)
+		for range maxOpenUpdates {
+			b.m.docker.updates <- struct{}{}
+		}
+		endsIn(t, updateSlotWait/2, func(context.Context) { b.reap(old) })
+		b.has("no room", now, 1, 512)
+		for range maxOpenUpdates {
+			<-b.m.docker.updates
+		}
+		b.reap(old)
+		b.has("room", now, 0.5, 256)
+	})
+}
+
+// TestOldLimitsArePutBackLater: new limits are applied and then cannot be stored, and the
+// container cannot get its old ones back at that moment.
+func TestOldLimitsArePutBackLater(t *testing.T) {
+	broken := errors.New("the disk is full")
+	// notStored changes the limits of b.a, which is busy, to 1.5 CPUs and 700 MiB. meanwhile
+	// runs when the container has them.
+	notStored := func(t *testing.T, b *limitsBench, meanwhile func()) {
+		t.Helper()
+		b.m.BeginTurn(b.a.ID)
+		if _, err := b.m.ChangePodLimits(context.Background(), withLimits(b.a, 1.5, 700), func(context.Context) (model.Pod, error) {
+			meanwhile()
+			return model.Pod{}, broken
+		}); !errors.Is(err, broken) {
+			t.Fatal(err)
+		}
+	}
+	t.Run("no room at the engine", func(t *testing.T) {
+		wait := updateSlotWait
+		t.Cleanup(func() { updateSlotWait = wait })
+		updateSlotWait = time.Millisecond
+		for _, lookup := range []bool{true, false} {
+			logged := captureLog(t)
+			b := newLimitsBench(t)
+			if lookup {
+				b.stored(b.a)
+			}
+			b.start(b.a)
+			notStored(t, b, func() {
+				for range maxOpenUpdates {
+					b.m.docker.updates <- struct{}{}
+				}
+			})
+			b.reap(b.a)
+			b.has("no room", b.a, 1.5, 700)
+			b.refused("beside it", b.b, "CPU quota exceeded")
+			for range maxOpenUpdates {
+				<-b.m.docker.updates
+			}
+			b.start(b.a)
+			b.has("room", b.a, 1, 512)
+			b.start(b.b)
+			if n := strings.Count(logged(), "limits back"); n != 1 {
+				t.Errorf("logged %d times, want once:\n%s", n, logged())
+			}
+		}
+	})
+	t.Run("the engine does not show the container", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		fails := 0
+		notStored(t, b, func() {
+			fails = 1 // once, so it is seen again after that
+			b.f.requestHook = func(method, path string) int {
+				if method == http.MethodGet && strings.HasSuffix(path, "/json") && fails > 0 {
+					fails--
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+		})
+		if fails != 0 {
+			t.Fatal("not asked")
+		}
+		b.reap(b.a)
+		b.has("shown", b.a, 1, 512)
+	})
+	t.Run("refused", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		updates := 0
+		notStored(t, b, func() {
+			b.f.requestHook = func(_, path string) int {
+				if strings.HasSuffix(path, "/update") {
+					updates++
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+		})
+		b.reap(b.a)
+		b.has("settled", b.a, 1.5, 700)
+		if updates != 1 {
+			t.Errorf("asked %d times, want once", updates)
+		}
+	})
+	t.Run("others were to be put back before", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.quota = UserQuota{}
+		b.a = withLimits(b.a, 0, 0)
+		b.start(b.a)
+		b.landsLate(b.a, 0.25, 128)
+		b.reap(b.a)
+		wait := updateSlotWait
+		t.Cleanup(func() { updateSlotWait = wait })
+		updateSlotWait = time.Millisecond
+		notStored(t, b, func() {
+			for range maxOpenUpdates {
+				b.m.docker.updates <- struct{}{}
+			}
+		})
+		for range maxOpenUpdates {
+			<-b.m.docker.updates
+		}
+		b.has("not put back yet", b.a, 1.5, 700)
+		b.m.EndTurn(b.a.ID)
+		b.m.EndTurn(b.a.ID)
+		b.start(b.a)
+		b.has("what it had at first", b.a, 0, 0)
+	})
+	t.Run("it had none", func(t *testing.T) {
+		logged := captureLog(t)
+		b := newLimitsBench(t)
+		b.quota = UserQuota{}
+		b.a = withLimits(b.a, 0, 0)
+		b.start(b.a)
+		notStored(t, b, func() {})
+		b.reap(b.a)
+		b.reap(b.a)
+		b.has("busy", b.a, 1.5, 700)
+		if n := strings.Count(logged(), "until it is idle"); n != 1 {
+			t.Errorf("logged %d times, want once:\n%s", n, logged())
+		}
+		b.m.EndTurn(b.a.ID)
+		b.start(b.a)
+		b.has("replaced", b.a, 0, 0)
+	})
 }

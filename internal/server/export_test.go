@@ -1,6 +1,9 @@
 package server
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // SetPreviewClock replaces the clock preview tickets and sessions use.
 func (s *Server) SetPreviewClock(now func() time.Time) {
@@ -86,4 +89,10 @@ func SetImportStageLimit(d time.Duration) func() {
 	old := importStageLimit
 	importStageLimit = d
 	return func() { importStageLimit = old }
+}
+
+// MergePodArchiveSettings is the part of an import that fills the Pod's limits.
+func (s *Server) MergePodArchiveSettings(ctx context.Context, podID string, cpus float64, memMB int64, disabledSkills ...string) error {
+	_, err := s.mergePodArchiveSettings(ctx, podID, podArchivePodMeta{CPULimit: cpus, MemoryLimitMB: memMB, DisabledSkills: disabledSkills})
+	return err
 }

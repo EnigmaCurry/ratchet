@@ -640,7 +640,7 @@ func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *m
 		if err != nil {
 			return model.Pod{}, err
 		}
-		pod.BashApprovalPolicy = policy
+		pod.BashApprovalPolicy, pod.KeepLimits = policy, true
 		return s.deps.Store.UpdatePod(ctx, pod)
 	})
 	return err
@@ -648,12 +648,14 @@ func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *m
 
 // fillPodLocked lets fill change the Pod as it is stored now: the upload can have
 // taken long, and what was set meanwhile stays. The approval mode is not changed.
-// The caller holds lockPodPolicy.
+// Nor are the limits, unless fill unsets KeepLimits, for which the caller holds
+// lockPodLimits. It holds lockPodPolicy in any case.
 func (s *Server) fillPodLocked(ctx context.Context, podID string, fill func(*model.Pod)) error {
 	pod, err := s.deps.Store.GetPod(ctx, podID)
 	if err != nil {
 		return err
 	}
+	pod.KeepLimits = true
 	fill(&pod)
 	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
 	_, err = s.deps.Store.UpdatePod(ctx, pod)
@@ -664,15 +666,21 @@ func (s *Server) fillPodLocked(ctx context.Context, podID string, fill func(*mod
 // The limits wait until the files are there: with them the Pod can be over its
 // owner's quota, and that must not keep a backup from being restored.
 func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from podArchivePodMeta) (model.Pod, error) {
+	// restorePodArchive says so if they are not valid.
+	limits := (from.CPULimit > 0 || from.MemoryLimitMB > 0) && model.CheckPodLimits(from.CPULimit, from.MemoryLimitMB) == nil
+	if limits {
+		defer s.lockPodLimits(podID)()
+	}
 	unlock := s.lockPodPolicy(podID)
 	defer unlock()
 	if err := s.fillPodLocked(ctx, podID, func(pod *model.Pod) {
 		if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
 			pod.DisabledSkills = from.DisabledSkills
 		}
-		if model.CheckPodLimits(from.CPULimit, from.MemoryLimitMB) != nil {
-			return // restorePodArchive says so
+		if !limits {
+			return
 		}
+		pod.KeepLimits = false
 		if pod.CPULimit == 0 && from.CPULimit > 0 {
 			pod.CPULimit = from.CPULimit
 		}

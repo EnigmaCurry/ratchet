@@ -248,7 +248,8 @@ func (s *SQLiteStore) ListPods(ctx context.Context) ([]model.Pod, error) {
 	return pods, rows.Err()
 }
 
-// UpdatePod persists every mutable pod field (identified by ID).
+// UpdatePod persists every mutable pod field (identified by ID), less those that
+// pod.BashApprovalPolicyUnread and pod.KeepLimits name.
 //
 // sandbox_image_set_by is kept while sandbox_image is unchanged (so re-saving
 // a fetched row never drops an admin's approval) and is replaced by
@@ -302,13 +303,14 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
+		`UPDATE pods SET display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, bash_approval_policy=CASE WHEN ? THEN bash_approval_policy ELSE ? END, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=CASE WHEN ? THEN cpu_limit ELSE ? END, memory_limit_mb=CASE WHEN ? THEN memory_limit_mb ELSE ? END, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=?, sandbox_image_set_by=CASE WHEN sandbox_image = ? THEN sandbox_image_set_by ELSE ? END WHERE id=?`,
 		pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON, boolInt(pod.BashApprovalPolicyUnread), bashApprovalPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
-		pod.CPULimit, pod.MemoryLimitMB, boolInt(pod.SSHEnabled), boolInt(pod.SpeechEnabled), pod.AutoLockSeconds, pod.SortOrder,
+		boolInt(pod.KeepLimits), pod.CPULimit, boolInt(pod.KeepLimits), pod.MemoryLimitMB,
+		boolInt(pod.SSHEnabled), boolInt(pod.SpeechEnabled), pod.AutoLockSeconds, pod.SortOrder,
 		pod.SandboxImage, strings.TrimSpace(pod.SandboxImageSetBy), pod.ID,
 	)
 	if err != nil {

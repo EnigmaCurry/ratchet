@@ -866,6 +866,18 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
+	// The caller's copy of the Pod can have limits from before they were changed: a turn has
+	// it from its start. If those stored cannot be read, the Pod starts with the copy's all
+	// the same, within the quota as any, and gets the others later (readLimitsAgainLocked).
+	pod, limitsKnown, err := m.storedLimits(ctx, pod)
+	var copied *podCaps
+	if err != nil {
+		log.Printf("ratchet [WARN] Pod %q: started with limits that can be out of date: %v", podKey(pod), err)
+		copied = &podCaps{pod.CPULimit, pod.MemoryLimitMB}
+	} else if limitsKnown {
+		ps.pod.CPULimit, ps.pod.MemoryLimitMB = pod.CPULimit, pod.MemoryLimitMB
+	}
+
 	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas
 	// before creating any new containers. From here on this start holds its place.
 	caps, releaseQuota, err := m.reservePodQuota(ctx, pod)
@@ -960,18 +972,22 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("create container: %w", asHostCPUsError(err, max(caps.cpus, pod.CPULimit)))
 	}
+	record := func() {
+		m.recordRunningPod(pod, cid, caps)
+		m.changeEntry(podKey(pod), func(u *runningPodUsage) { u.copied = copied })
+	}
 	if err := m.docker.StartContainer(ctx, cid); err != nil {
 		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
 			// It can run all the same, so it is tracked and counted.
 			ps.containerID = cid
-			m.recordRunningPod(pod, cid, caps)
+			record()
 			return "", fmt.Errorf("start container: %w", err)
 		}
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("start container: %w", err)
 	}
 	ps.containerID = cid
-	m.recordRunningPod(pod, cid, caps)
+	record()
 	m.warnHardeningMismatchLocked(ctx, ps, pod, cid, hardening)
 
 	// 5. If encrypted, start the crypt helper, which mounts and serves the
@@ -5087,26 +5103,40 @@ func (e *limitsRefusedError) Error() string {
 func (e *limitsRefusedError) Unwrap() error { return model.ErrLimitsNotApplied }
 
 // restoreCapsLocked gives the container of insp the caps back that it had then, after pod's
-// new limits were not stored. Caller must hold ps.mu.
+// new limits were not stored. What it does not get back now is put back later
+// (putBackLocked), unless the engine refused it. Caller must hold ps.mu.
 func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, pod model.Pod, insp *ContainerInspect) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
 	defer cancel()
+	had, refused := containerCaps(insp), false
 	now, err := m.docker.InspectContainer(ctx, insp.ID)
 	if err == nil {
-		if upd, any := m.capsUpdate(ctx, now, containerCaps(insp)); any {
-			err = m.sendCapsUpdate(ctx, pod, insp.ID, upd, containerCaps(insp))
+		if upd, any := m.capsUpdate(ctx, now, had); any {
+			err = m.sendCapsUpdate(ctx, pod, insp.ID, upd, had)
+			var answered *DockerError
+			refused = errors.As(err, &answered)
 		}
 	}
 	if err != nil {
 		log.Printf("ratchet [WARN] Pod %q: put its old limits back: %v", podKey(pod), err)
 	}
 	m.recountLocked(ctx, pod, insp, err)
+	m.changeEntry(podKey(pod), func(u *runningPodUsage) {
+		// Without an error it can still have a cap where it had none: that takes a new container.
+		if refused || (err == nil && u.podCaps == had) {
+			return
+		}
+		if u.waits, u.warned = true, err != nil; u.had == nil {
+			u.had = &had
+		}
+	})
 	m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true))
 }
 
 // recountLocked enters pod with the caps its container has after a change of them, which
 // ended with err; before is the container as it was then. While that leaves open what the
-// engine did, or will do, its place in the quota stays as reserved, until settleCapsLocked. Caller must hold ps.mu.
+// engine did, or will do, its place in the quota stays as reserved, until settleCapsLocked.
+// Caller must hold ps.mu.
 func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, before *ContainerInspect, err error) {
 	defer func() {
 		m.runningMu.Lock()

@@ -352,3 +352,80 @@ func TestImportOverAnUnreadPolicy(t *testing.T) {
 		t.Errorf("policy %+v", got.BashApprovalPolicy)
 	}
 }
+
+// limitsLockStore calls read and write when a Pod is read and saved.
+type limitsLockStore struct {
+	*store.SQLiteStore
+	read, write func()
+}
+
+func (s *limitsLockStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	pod, err := s.SQLiteStore.GetPod(ctx, id)
+	s.read()
+	return pod, err
+}
+
+func (s *limitsLockStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
+	s.write()
+	return s.SQLiteStore.UpdatePod(ctx, pod)
+}
+
+// TestPodArchiveKeepsLimitsSavedMeanwhile: an archive's limits are filled in under the lock
+// for them, and its other settings and its policy are stored without the Pod's limits.
+func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: "s", CPULimit: 1, MemoryLimitMB: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := &limitsLockStore{SQLiteStore: st, read: func() {}, write: func() {}}
+	s := &Server{deps: Deps{Store: ls}}
+	calls, free := 0, 0
+	look := func() {
+		if calls++; s.podPolicy(pod.ID).limits.TryLock() {
+			free++
+			s.podPolicy(pod.ID).limits.Unlock()
+		}
+	}
+	ls.read, ls.write = look, look
+	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{CPULimit: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 || free != 0 {
+		t.Errorf("filled in without the lock %d of %d times", free, calls)
+	}
+	look()
+	if free != 1 {
+		t.Error("the lock is still held")
+	}
+
+	ls.read = func() {}
+	ls.write = func() { // when the policy's writer has read the Pod
+		now, err := st.GetPod(ctx, pod.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now.CPULimit, now.MemoryLimitMB = now.CPULimit+1, now.MemoryLimitMB+512
+		if _, err := st.UpdatePod(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.setPodPolicyLocked(ctx, pod.ID, &model.PodBashApprovalPolicy{Mode: "rules"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{DisabledSkills: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetPod(ctx, pod.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CPULimit != 3 || got.MemoryLimitMB != 1536 || len(got.DisabledSkills) != 1 || got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
+		t.Errorf("stored %v CPUs, %d MiB, policy %+v", got.CPULimit, got.MemoryLimitMB, got.BashApprovalPolicy)
+	}
+}

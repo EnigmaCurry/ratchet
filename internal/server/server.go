@@ -1596,19 +1596,34 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, model.ErrPodSlugFixed)
 		return
 	}
-	unlock := func() {}
+	// The web's dialog sends both limits with every save. One that is as stored is no change:
+	// it waits for no other request, and if that stores a new one meanwhile, the new one stays.
+	if p := body.CPULimitPtr; p != nil && *p == existing.CPULimit {
+		body.CPULimitPtr = nil
+	}
+	if p := body.MemoryLimitMBPtr; p != nil && *p == existing.MemoryLimitMB {
+		body.MemoryLimitMBPtr = nil
+	}
+	unlockLimits, unlockPolicy := func() {}, func() {}
+	setsLimits := body.CPULimitPtr != nil || body.MemoryLimitMBPtr != nil
+	if setsLimits {
+		unlockLimits = s.lockPodLimits(existing.ID)
+		defer unlockLimits()
+	}
 	if body.BashApprovalPolicy != nil {
-		unlock = s.lockPodPolicy(existing.ID)
-		defer unlock()
-		// The wait can have been long: the client may be gone, and other settings
-		// saved since.
+		unlockPolicy = s.lockPodPolicy(existing.ID)
+		defer unlockPolicy()
+		// The wait can have been long, and the client may be gone.
 		r = r.WithContext(context.WithoutCancel(r.Context()))
+	}
+	if setsLimits || body.BashApprovalPolicy != nil { // other settings can be saved since
 		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
 	}
 	req := body.Pod
+	req.KeepLimits = !setsLimits // others can be stored since this request read them
 	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
 		writeError(w, http.StatusForbidden, "only admins may enable privileged Pods")
 		return
@@ -1748,7 +1763,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	} else {
 		updated, err = save(r.Context())
 	}
-	unlock()
+	unlockPolicy()
+	unlockLimits()
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
 		return

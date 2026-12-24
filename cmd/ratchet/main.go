@@ -119,14 +119,10 @@ func main() {
 	}
 
 	vt := vault.New()
-	sb, err := sandbox.NewManager(cfg)
+	sb, err := newSandbox(cfg, st, vt)
 	if err != nil {
 		log.Fatalf("ratchet: init sandbox manager (%s): %v", cfg.DockerHost, err)
 	}
-	sb.SetKeyring(vt)
-	sb.SetUserQuotaLookup(userQuotaLookup(st.GetUser))
-	sb.SetPodLister(st.ListPods)
-	sb.SetPodLookup(st.GetPod)
 	st.SetKeyring(vt)
 	go func() {
 		// The first start of a Pod waits for this; if it fails, that and the reaper

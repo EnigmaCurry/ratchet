@@ -619,9 +619,10 @@ type fakeSandbox struct {
 	killed      []killReq
 	resetPods   []string
 	appliedPods []model.Pod
-	changedPods []model.Pod // given to ChangePodLimits: as it is, with the new limits
-	limitsErr   error       // of ChangePodLimits, before it saves
-	quotaCPUs   float64     // the QuotaCPUCap and QuotaMemoryCapMB of PodStatus
+	changedPods []model.Pod     // given to ChangePodLimits: as it is, with the new limits
+	limitsErr   error           // of ChangePodLimits, before it saves
+	onLimits    func(model.Pod) // called by ChangePodLimits before it saves
+	quotaCPUs   float64         // the QuotaCPUCap and QuotaMemoryCapMB of PodStatus
 	quotaMemMB  int64
 	renames     []renameReq
 
@@ -1279,9 +1280,12 @@ func (f *fakeSandbox) ApplyPodLimits(_ context.Context, pod model.Pod) error {
 }
 func (f *fakeSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
 	f.mu.Lock()
-	err := f.limitsErr
+	err, on := f.limitsErr, f.onLimits
 	f.changedPods = append(f.changedPods, pod)
 	f.mu.Unlock()
+	if on != nil {
+		on(pod)
+	}
 	if err != nil {
 		return model.Pod{}, err
 	}

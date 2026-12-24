@@ -10,7 +10,23 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
+
+// newSandbox returns the server's sandbox manager, which knows the keys of the encrypted
+// Pods from vt, and the Pods, their limits and the users' quotas from st.
+func newSandbox(cfg config.Config, st *store.SQLiteStore, vt *vault.Vault) (*sandbox.SandboxManager, error) {
+	sb, err := sandbox.NewManager(cfg)
+	if err != nil {
+		return nil, err
+	}
+	sb.SetKeyring(vt)
+	sb.SetUserQuotaLookup(userQuotaLookup(st.GetUser))
+	sb.SetPodLister(st.ListPods)
+	sb.SetPodLookup(st.GetPod)
+	return sb, nil
+}
 
 // runSandbox implements `ratchet sandbox <build|dockerfile>`.
 func runSandbox(args []string) int {

@@ -16,7 +16,7 @@ func TestSandboxIsGivenToTheServer(t *testing.T) {
 	}
 	last := -1
 	for _, step := range []string{
-		`\bsb, err := sandbox\.NewManager\(cfg\)`,
+		`\bsb, err := newSandbox\(cfg, st, vt\)`,
 		`\bsrv := server\.New\(server\.Deps\{\n(\t\t\w+:.*\n)*\t\tSandbox:\s+sb,\n`,
 		`\bsb\.StartReaper\(`,
 		`\bengine\.Start\(`,
