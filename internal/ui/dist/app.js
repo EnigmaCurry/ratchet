@@ -21357,21 +21357,19 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   const cmdEl = root.querySelector("#pod-ba-test-cmd");
   const wakeEl = root.querySelector("#pod-ba-test-wake");
   const resEl = root.querySelector("#pod-ba-test-result");
-  const cmd = cmdEl ? cmdEl.value.trim() : "";
-  if (!cmd) {
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<span class="muted">Enter a command to test.</span>`;
-    }
+  // The box is a live region, so it stays in the page; what is in it can be scrolled.
+  const show = (html) => {
+    if (resEl) resEl.innerHTML = `<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">${html}</div>`;
+  };
+  const cmd = cmdEl ? cmdEl.value : ""; // as written, with every line and space
+  if (!cmd.trim()) {
+    show(`<span class="muted">Enter a command to test.</span>`);
     return;
   }
   const draft = collectPodBashApprovalDraftFromDOM(root);
   const check = validateBashApprovalPolicyDraft(draft);
   if (!check.ok) {
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<span class="bash-approval-error">${esc(check.error)}</span>`;
-    }
+    show(`<span class="bash-approval-error">${esc(check.error)}</span>`);
     return;
   }
   const humanStarted = !wakeEl || wakeEl.value !== "nonhuman";
@@ -21382,15 +21380,9 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
     });
     const pillCls = dec.action === "allow" ? "ok" : "warn";
     const evalRows = renderTestedCommandsHTML(dec.evaluations, cmd, esc);
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`;
-    }
+    show(`<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`);
   } catch (err) {
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<span class="bash-approval-error">${esc(err.message || String(err))}</span>`;
-    }
+    show(`<span class="bash-approval-error">${esc(err.message || String(err))}</span>`);
   }
 }
 

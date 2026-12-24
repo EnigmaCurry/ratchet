@@ -1546,7 +1546,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         <div class="pod-ba-tester" id="pod-ba-tester">
           <div class="pod-firewall-group-title">Test a Command</div>
           <div class="pod-ba-test-row">
-            <input type="text" id="pod-ba-test-cmd" class="mono" placeholder="e.g. echo ok && rm -rf /workspace/build" aria-label="Command to test against rules">
+            <textarea id="pod-ba-test-cmd" class="mono" rows="2" dir="ltr" spellcheck="false" autocapitalize="off" placeholder="e.g. echo ok && rm -rf /workspace/build" aria-label="Command to test against rules"></textarea>
             <select id="pod-ba-test-wake" aria-label="Simulated wake source">
               <option value="human">Human turn</option>
               <option value="nonhuman">Non-human wake (timer/webhook/bot)</option>
@@ -1554,7 +1554,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
             <button type="button" class="btn small ghost" data-action="pod-ba-test" data-pod-id="${escAttr(pod.id)}">Test</button>
           </div>
           <div class="small muted">Uses this Pod's own PATH and HOME. A bot that sets its own is judged with those, so it can be asked where this test says a command runs.</div>
-          <div class="pod-ba-test-result small" id="pod-ba-test-result" hidden></div>
+          <div class="small" id="pod-ba-test-result" role="status"></div>
         </div>
       </div>
 

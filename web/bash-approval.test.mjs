@@ -322,6 +322,30 @@ test("a note is announced after a pause in the typing, and only when it changed"
   assert.match(wire, /"change", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\)\)/);
 });
 
+test("the test box sends every line as written and shows the answer in a live region", async () => {
+  const section = renderPodBashApprovalSectionHTML({ id: "p1", bash_approval_policy: { mode: "rules", rules: [] } }, { isOwner: true });
+  assert.match(section, /<textarea id="pod-ba-test-cmd"[^>]*rows="2"[^>]*><\/textarea>/);
+  assert.match(section, /id="pod-ba-test-result" role="status"><\/div>/);
+  const sent = [];
+  const cmd = fakeEl({ value: "cat <<E\n  hi\nE\n" });
+  const res = fakeEl();
+  const root = fakeEl({}, { "#pod-ba-test-cmd": cmd, "#pod-ba-test-result": res });
+  const context = {
+    esc: (s) => s, reasonHTML, renderTestedCommandsHTML, $: () => root,
+    collectPodBashApprovalDraftFromDOM: () => ({}),
+    validateBashApprovalPolicyDraft: () => ({ ok: true, policy: { mode: "rules" } }),
+    api: async (url, { body }) => (sent.push(body), { action: "ask", reason: "why", evaluations: [] }),
+  };
+  vm.runInNewContext(`async ${extractAppFunction(appJS, "testPodBashApprovalCommand")}\nglobalThis.run = testPodBashApprovalCommand;`, context);
+  await context.run("p1", root);
+  assert.equal(sent[0].command, "cat <<E\n  hi\nE\n");
+  assert.match(res.innerHTML, /^<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">.*ASK.*<\/div>$/s);
+  cmd.value = " \n";
+  await context.run("p1", root);
+  assert.equal(sent.length, 1);
+  assert.match(res.innerHTML, /Enter a command to test/);
+});
+
 test("the focus stays on a button of the sidebar when the list is drawn anew", () => {
   const draw = (active) => {
     const fresh = fakeEl();
@@ -341,7 +365,7 @@ test("the focus stays on a button of the sidebar when the list is drawn anew", (
   assert.deepEqual(kept.asked, ['[data-action="pod-settings"][data-pod-id="p1"]']);
   assert.equal(kept.fresh.focused, 1);
   assert.equal(draw({ dataset: {}, getAttribute: () => null }).fresh.focused, 0);
-  assert.match(appJS, /await refreshPods\(\);\s*(?:\/\/.*\s*)?if \(podId && typeof document !== "undefined" && \(!document\.activeElement \|\| document\.activeElement === document\.body\)\) \{\s*const gear = /);
+  assert.match(appJS, /await refreshPods\(\);\s*(?:\/\/.*\s*)?if \(podId && typeof document !== "undefined" && \(!document\.activeElement \|\| document\.activeElement === document\.body\)\) \{\s*const gear = .*\s*if \(gear\) gear\.focus\(/);
 });
 
 test("the test box shows several commands with their quotes", () => {

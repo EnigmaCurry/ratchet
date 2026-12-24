@@ -8263,11 +8263,15 @@ button.pod-boot-approval-pill {
   flex-wrap: wrap;
   align-items: center;
 }
-.pod-ba-test-row input {
+.pod-ba-test-row textarea {
   flex: 1 1 220px;
   min-width: 160px;
+  min-height: 0;
+  resize: vertical;
 }
 .pod-ba-test-result {
+  max-height: 240px;
+  overflow: auto;
   padding: 8px 10px;
   border-radius: 6px;
   border: 1px solid var(--border);
