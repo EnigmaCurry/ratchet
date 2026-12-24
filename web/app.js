@@ -4463,8 +4463,21 @@ function renderPodSection(pod) {
     </div>`;
 }
 
+// sidebarFocusSelector finds the focused button of the list again after it was drawn
+// anew, or returns "".
+function sidebarFocusSelector(slot) {
+  const el = document.activeElement;
+  if (!el || !slot || !slot.contains(el) || !el.dataset || !el.dataset.action) return "";
+  return ["action", "pod-id", "bot-id", "task-id"]
+    .map((name) => [name, el.getAttribute(`data-${name}`)])
+    .filter(([, value]) => value !== null)
+    .map(([name, value]) => `[data-${name}="${CSS.escape(value)}"]`)
+    .join("");
+}
+
 function renderSidebar() {
   const pods = state.pods;
+  const focused = sidebarFocusSelector($("#sidebar-pods-slot"));
   $("#sidebar-pods-slot").innerHTML = `
     <div class="sidebar-head">
       <span class="title">Pods</span>
@@ -4472,6 +4485,8 @@ function renderSidebar() {
     </div>
     ${pods.map(renderPodSection).join("") || `<div class="muted small" style="padding:10px 14px">No Pods yet — create one to begin.</div>`}
   `;
+  const again = focused ? $("#sidebar-pods-slot").querySelector(focused) : null;
+  if (again) again.focus({ preventScroll: true });
   syncAvatarTVMeta();
   if (window.avatarTV && window.avatarTV.paintThumbnails) window.avatarTV.paintThumbnails();
   // The unread counts and dots it shows show on the workspace tabs too.
@@ -27518,6 +27533,11 @@ async function savePod(form) {
     }
     closeModal();
     await refreshPods();
+    // Settings opened from a menu leave no button to go back to.
+    if (podId && typeof document !== "undefined" && (!document.activeElement || document.activeElement === document.body)) {
+      const gear = $(`.pod-settings-btn[data-pod-id="${CSS.escape(podId)}"]`);
+      if (gear) gear.focus({ preventScroll: true });
+    }
     if (created && created.id) {
       state.closedPods.delete(created.id);
       persistClosedPods();

@@ -262,6 +262,41 @@ test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter pr
   assert.equal(formatWakeSourceBadge({ human_started: true, sender: "alice", origin: "matrix" }), "user (alice via Matrix)");
 });
 
+// A part of the page for the functions of app.js: elements that find others by selector.
+function fakeEl(props = {}, found = {}) {
+  const el = {
+    value: "", innerHTML: "", dataset: {}, focused: 0, on: {},
+    focus() { this.focused++; },
+    querySelector: (sel) => found[sel] || null,
+    addEventListener(name, fn) { this.on[name] = fn; },
+    get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); },
+    ...props,
+  };
+  return Object.defineProperties(el, Object.getOwnPropertyDescriptors({ get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); } }));
+}
+
+test("the focus stays on a button of the sidebar when the list is drawn anew", () => {
+  const draw = (active) => {
+    const fresh = fakeEl();
+    const asked = [];
+    const slot = fakeEl({ contains: (el) => el === active });
+    slot.querySelector = (sel) => (asked.push(sel), fresh);
+    const context = {
+      state: { pods: [] }, window: {}, $: () => slot, document: { activeElement: active }, CSS: { escape: (s) => s },
+      renderPodSection: () => "", syncAvatarTVMeta() {}, syncTileWorkspaceMarks() {},
+    };
+    vm.runInNewContext(`${extractAppFunction(appJS, "sidebarFocusSelector")}\n${extractAppFunction(appJS, "renderSidebar")}\nrenderSidebar();`, context);
+    return { fresh, asked };
+  };
+  const attrs = { "data-action": "pod-settings", "data-pod-id": "p1" };
+  const gear = { dataset: { action: "pod-settings", podId: "p1" }, getAttribute: (n) => attrs[n] ?? null };
+  const kept = draw(gear);
+  assert.deepEqual(kept.asked, ['[data-action="pod-settings"][data-pod-id="p1"]']);
+  assert.equal(kept.fresh.focused, 1);
+  assert.equal(draw({ dataset: {}, getAttribute: () => null }).fresh.focused, 0);
+  assert.match(appJS, /await refreshPods\(\);\s*(?:\/\/.*\s*)?if \(podId && typeof document !== "undefined" && \(!document\.activeElement \|\| document\.activeElement === document\.body\)\) \{\s*const gear = /);
+});
+
 test("the test box shows several commands with their quotes", () => {
   const ev = (raw, quoted, action = "allow") => ({ command: { raw, quoted }, action, reason: "", reason_parts: [{ text: "Why " }, { text: "x", command: true }] });
   const several = renderTestedCommandsHTML([ev("rm a b", "rm 'a b'", "ask"), ev("echo <i>", "echo '<i>'"), ev("echo \u202e", "echo \u202e")], "rm 'a b'; echo '<i>'");
