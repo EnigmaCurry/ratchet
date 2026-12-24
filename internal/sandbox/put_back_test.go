@@ -666,3 +666,107 @@ func TestStartWithStoredLimits(t *testing.T) {
 		b.has("room", now, 0.5, 256)
 	})
 }
+
+// TestOldLimitsArePutBackLater: new limits are applied and then cannot be stored, and the
+// container cannot get its old ones back at that moment.
+func TestOldLimitsArePutBackLater(t *testing.T) {
+	broken := errors.New("the disk is full")
+	// notStored changes the limits of b.a, which is busy, to 1.5 CPUs and 700 MiB. meanwhile
+	// runs when the container has them.
+	notStored := func(t *testing.T, b *limitsBench, meanwhile func()) {
+		t.Helper()
+		b.m.BeginTurn(b.a.ID)
+		if _, err := b.m.ChangePodLimits(context.Background(), withLimits(b.a, 1.5, 700), func(context.Context) (model.Pod, error) {
+			meanwhile()
+			return model.Pod{}, broken
+		}); !errors.Is(err, broken) {
+			t.Fatal(err)
+		}
+	}
+	t.Run("no room at the engine", func(t *testing.T) {
+		wait := updateSlotWait
+		t.Cleanup(func() { updateSlotWait = wait })
+		updateSlotWait = time.Millisecond
+		for _, lookup := range []bool{true, false} {
+			logged := captureLog(t)
+			b := newLimitsBench(t)
+			if lookup {
+				b.stored(b.a)
+			}
+			b.start(b.a)
+			notStored(t, b, func() {
+				for range maxOpenUpdates {
+					b.m.docker.updates <- struct{}{}
+				}
+			})
+			b.reap(b.a)
+			b.has("no room", b.a, 1.5, 700)
+			b.refused("beside it", b.b, "CPU quota exceeded")
+			for range maxOpenUpdates {
+				<-b.m.docker.updates
+			}
+			b.start(b.a)
+			b.has("room", b.a, 1, 512)
+			b.start(b.b)
+			if n := strings.Count(logged(), "limits back"); n != 1 {
+				t.Errorf("logged %d times, want once:\n%s", n, logged())
+			}
+		}
+	})
+	t.Run("the engine does not show the container", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		fails := 0
+		notStored(t, b, func() {
+			fails = 1 // once, so it is seen again after that
+			b.f.requestHook = func(method, path string) int {
+				if method == http.MethodGet && strings.HasSuffix(path, "/json") && fails > 0 {
+					fails--
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+		})
+		if fails != 0 {
+			t.Fatal("not asked")
+		}
+		b.reap(b.a)
+		b.has("shown", b.a, 1, 512)
+	})
+	t.Run("refused", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		updates := 0
+		notStored(t, b, func() {
+			b.f.requestHook = func(_, path string) int {
+				if strings.HasSuffix(path, "/update") {
+					updates++
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+		})
+		b.reap(b.a)
+		b.has("settled", b.a, 1.5, 700)
+		if updates != 1 {
+			t.Errorf("asked %d times, want once", updates)
+		}
+	})
+	t.Run("it had none", func(t *testing.T) {
+		logged := captureLog(t)
+		b := newLimitsBench(t)
+		b.quota = UserQuota{}
+		b.a = withLimits(b.a, 0, 0)
+		b.start(b.a)
+		notStored(t, b, func() {})
+		b.reap(b.a)
+		b.reap(b.a)
+		b.has("busy", b.a, 1.5, 700)
+		if n := strings.Count(logged(), "until it is idle"); n != 1 {
+			t.Errorf("logged %d times, want once:\n%s", n, logged())
+		}
+		b.m.EndTurn(b.a.ID)
+		b.start(b.a)
+		b.has("replaced", b.a, 0, 0)
+	})
+}
