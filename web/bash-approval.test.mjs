@@ -19,6 +19,7 @@ import {
   renderBashApprovalCardHTML,
   renderPodBashApprovalSectionHTML,
   bashWritesNoteHTML,
+  envTextareaHTML,
   renderBashApprovalDecisionRowHTML,
   renderBashApprovalRuleNoteHTML,
   renderBashApprovalRuleRowHTML,
@@ -244,9 +245,23 @@ test("the note that every write asks is the server's text, below the Env of a Po
   const html = bashWritesNoteHTML({ bash_writes_note: "asks because of <b>%h" });
   assert.match(html, /data-bash-writes-note/);
   assert.match(html, /asks because of &lt;b&gt;%h/);
-  assert.match(html, /<span style="[^"]*overflow-wrap:anywhere">/);
   const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
-  for (const record of ["p", "b"]) assert.ok(app.includes(`objToKV(${record}.env || {}))}</textarea>\${bashWritesNoteHTML(${record}, esc)}`));
+  for (const [record, id] of [["p", "pod-env"], ["b", "bot-env"]]) {
+    assert.ok(app.includes(`envTextareaHTML(${record}, { id: "${id}", rows: `));
+    assert.equal(app.split(`"${id}"`).length, 2, "the id is there once");
+  }
+});
+
+test("the note describes the Env textarea, breaks a long name, and the label belongs to the field", () => {
+  const field = new Function("esc", `${/^function field\([\s\S]*?^}/m.exec(appJS)[0]}; return field;`)((s) => s);
+  const html = field("Environment variables", envTextareaHTML({ bash_writes_note: "asks" }, { id: "pod-env", rows: 4, text: "A=<b>" }));
+  assert.match(html, /<label for="pod-env">Environment variables<\/label><textarea name="env" id="pod-env" aria-describedby="pod-env-note" rows="4" placeholder="KEY=VALUE">A=&lt;b&gt;<\/textarea><div [^>]* id="pod-env-note" /);
+  assert.match(html, /<span style="[^"]*overflow-wrap:anywhere">/);
+  const none = envTextareaHTML({}, { id: "bot-env", rows: 3, text: "" });
+  assert.equal(none, '<textarea name="env" id="bot-env" rows="3" placeholder="KEY=VALUE"></textarea>');
+  // Other fields: only a control at the start, with an id of its own.
+  for (const inner of ['<input name="a">', '<div><input id="a"></div>', '<button id="a">x</button>', '<div id="a">x</div>', '<input name="a"><input id="b">']) assert.match(field("L", inner), /<label>L<\/label>/);
+  assert.match(field("L", '<select name="a" id="a-b">'), /<label for="a-b">/);
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {
