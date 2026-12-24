@@ -367,7 +367,7 @@ func (p *astExtractor) fixedPath(w parsedWord) (full string, relative, ok bool) 
 		return "", false, false
 	}
 	full = base + atomText(rest)
-	if to, inFolder, ok := throughProc(full); ok && !relative { // > /proc/self/cwd/a
+	if to, inFolder, ok := throughProc(full); ok && !relative && (inFolder || countsAsPlace(ownerPlace{path: to})) { // > /proc/self/cwd/a
 		return to, inFolder, true
 	}
 	return full, relative, true

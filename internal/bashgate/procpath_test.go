@@ -26,6 +26,9 @@ func TestWritesThroughProc(t *testing.T) {
 			t.Errorf("%q runs", cmd)
 		}
 	}
+	if d := judgeAllowed(t, "echo x > /proc/self/root/dev/null", map[string]string{sshVariable: "ssh -F $X"}, nil); d.Action != ActionAsk {
+		t.Error("/dev/null under another name is no longer asked for")
+	}
 	for _, cmd := range []string{"echo x > /proc/self/cwd/a", "echo x > /proc/self/root/workspace/a", "echo x > /proc/self/fd/2", "cd /proc/self/cwd && echo x > a", "cat /proc/self/status > a", "echo x > /proc/self/root/dev/null"} {
 		if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAllow {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
