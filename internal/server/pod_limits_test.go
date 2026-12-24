@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -411,5 +412,97 @@ func TestLimitsChangedAtTheSameTime(t *testing.T) {
 	}
 	if pod.CPULimit != 3 || pod.MemoryLimitMB != 1024 {
 		t.Errorf("stored %v CPUs, %d MiB; want 3, 1024", pod.CPULimit, pod.MemoryLimitMB)
+	}
+}
+
+// TestApprovalModeDoesNotWaitForTheEngine: while the engine hangs on new limits, whoever
+// waits for those does not keep the Pod's approval mode from being changed.
+func TestApprovalModeDoesNotWaitForTheEngine(t *testing.T) {
+	type waiter struct {
+		name  string
+		waits bool // until the engine answers
+		cpus  float64
+		memMB int64
+		run   func(b *bootAPI) error
+	}
+	put := func(b *bootAPI, path, body string) error {
+		req := httptest.NewRequest(http.MethodPut, "/api/pods/p1"+path, strings.NewReader(body))
+		req.Header.Set("X-Forwarded-User", "u-owner")
+		rec := httptest.NewRecorder()
+		if b.srv.ServeHTTP(rec, req); rec.Code != http.StatusOK {
+			return fmt.Errorf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+		return nil
+	}
+	merge := func(cpus float64, memMB int64) func(b *bootAPI) error {
+		return func(b *bootAPI) error {
+			return b.srv.MergePodArchiveSettings(context.Background(), "p1", cpus, memMB, "x")
+		}
+	}
+	for _, w := range []waiter{
+		{"an import with limits", true, 2, 900, merge(9, 900)},
+		{"an import without limits", false, 2, 0, merge(0, 0)},
+		{"an import with limits that are not valid", false, 2, 0, merge(-1, 900)},
+		{"a memory limit", true, 2, 300, func(b *bootAPI) error { return put(b, "", `{"display_name":"Two","memory_limit_mb":300}`) }},
+		{"a memory limit and a mode", true, 2, 300, func(b *bootAPI) error {
+			return put(b, "", `{"display_name":"Two","memory_limit_mb":300,"bash_approval_policy":{"mode":"all"}}`)
+		}},
+		{"a name", false, 2, 0, func(b *bootAPI) error { return put(b, "", `{"display_name":"Two"}`) }},
+	} {
+		t.Run(w.name, func(t *testing.T) {
+			b := newBootAPI(t)
+			asked, answer := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			b.sb.onLimits = func(model.Pod) { once.Do(func() { close(asked); <-answer }) }
+			release := sync.OnceFunc(func() { close(answer) })
+			defer release()
+			start := func(f func() error) chan error {
+				done := make(chan error, 1)
+				go func() { done <- f() }()
+				return done
+			}
+			ends := func(what string, done chan error) {
+				t.Helper()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("%s: %v", what, err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s waits", what)
+				}
+			}
+			first := start(func() error { return put(b, "", `{"display_name":"One","cpu_limit":2}`) })
+			<-asked
+			second := start(func() error { return w.run(b) })
+			if w.waits {
+				select {
+				case err := <-second:
+					t.Fatalf("did not wait: %v", err)
+				case <-time.After(150 * time.Millisecond):
+				}
+			} else {
+				ends(w.name, second)
+			}
+			ends("the mode", start(func() error { return put(b, "/bash-approval-policy", `{"mode":"all"}`) }))
+			pod, err := b.st.GetPod(context.Background(), "p1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.Mode != "all" {
+				t.Errorf("mode %+v", pod.BashApprovalPolicy)
+			}
+			release()
+			ends("the first", first)
+			if w.waits {
+				ends(w.name, second)
+			}
+			if pod, err = b.st.GetPod(context.Background(), "p1"); err != nil {
+				t.Fatal(err)
+			}
+			if pod.CPULimit != w.cpus || pod.MemoryLimitMB != w.memMB || pod.BashApprovalPolicy == nil {
+				t.Errorf("stored %v CPUs, %d MiB, mode %+v; want %v, %d", pod.CPULimit, pod.MemoryLimitMB, pod.BashApprovalPolicy, w.cpus, w.memMB)
+			}
+		})
 	}
 }

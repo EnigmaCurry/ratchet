@@ -370,8 +370,8 @@ func (s *limitsLockStore) UpdatePod(ctx context.Context, pod model.Pod) (model.P
 	return s.SQLiteStore.UpdatePod(ctx, pod)
 }
 
-// TestPodArchiveKeepsLimitsSavedMeanwhile: the settings of an archive are filled in under the
-// lock for the Pod's limits, and its policy is stored without them.
+// TestPodArchiveKeepsLimitsSavedMeanwhile: an archive's limits are filled in under the lock
+// for them, and its other settings and its policy are stored without the Pod's limits.
 func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "r.db"))
@@ -393,10 +393,10 @@ func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 		}
 	}
 	ls.read, ls.write = look, look
-	if err := s.fillPodLocked(ctx, pod.ID, func(p *model.Pod) { p.DisplayName = "New" }); err != nil {
+	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{CPULimit: 4}); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || free != 0 {
+	if calls != 3 || free != 0 {
 		t.Errorf("filled in without the lock %d of %d times", free, calls)
 	}
 	look()
@@ -410,7 +410,7 @@ func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		now.CPULimit, now.MemoryLimitMB = 2, 1024
+		now.CPULimit, now.MemoryLimitMB = now.CPULimit+1, now.MemoryLimitMB+512
 		if _, err := st.UpdatePod(ctx, now); err != nil {
 			t.Fatal(err)
 		}
@@ -418,11 +418,14 @@ func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 	if err := s.setPodPolicyLocked(ctx, pod.ID, &model.PodBashApprovalPolicy{Mode: "rules"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{DisabledSkills: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
 	got, err := st.GetPod(ctx, pod.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.CPULimit != 2 || got.MemoryLimitMB != 1024 || got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
+	if got.CPULimit != 3 || got.MemoryLimitMB != 1536 || len(got.DisabledSkills) != 1 || got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
 		t.Errorf("stored %v CPUs, %d MiB, policy %+v", got.CPULimit, got.MemoryLimitMB, got.BashApprovalPolicy)
 	}
 }

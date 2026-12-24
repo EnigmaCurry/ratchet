@@ -1596,23 +1596,19 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, model.ErrPodSlugFixed)
 		return
 	}
-	unlock := func() {}
-	if body.BashApprovalPolicy != nil {
-		unlock = s.lockPodPolicy(existing.ID)
-		defer unlock()
-		// The wait can have been long: the client may be gone, and other settings
-		// saved since.
-		r = r.WithContext(context.WithoutCancel(r.Context()))
-		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
-	}
+	unlockLimits, unlockPolicy := func() {}, func() {}
 	setsLimits := body.CPULimitPtr != nil || body.MemoryLimitMBPtr != nil
 	if setsLimits {
-		unlockLimits, unlockPolicy := s.lockPodLimits(existing.ID), unlock
-		unlock = func() { unlockLimits(); unlockPolicy() }
+		unlockLimits = s.lockPodLimits(existing.ID)
 		defer unlockLimits()
+	}
+	if body.BashApprovalPolicy != nil {
+		unlockPolicy = s.lockPodPolicy(existing.ID)
+		defer unlockPolicy()
+		// The wait can have been long, and the client may be gone.
+		r = r.WithContext(context.WithoutCancel(r.Context()))
+	}
+	if setsLimits || body.BashApprovalPolicy != nil { // other settings can be saved since
 		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
 			s.writeStoreError(w, err)
 			return
@@ -1759,7 +1755,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	} else {
 		updated, err = save(r.Context())
 	}
-	unlock()
+	unlockPolicy()
+	unlockLimits()
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
 		return
