@@ -59,17 +59,12 @@ func TestOpenBesideWriterLosesNoSearchEntries(t *testing.T) {
 		}
 	}()
 	version := schemaVersion(t, server)
-	opened := 0
 	for i := range 40 {
 		st, err := Open(path)
 		if err != nil {
-			// migrateMatrixMXIDs can find the database locked; that loses nothing.
-			if !strings.Contains(err.Error(), "SQLITE_BUSY") {
-				t.Errorf("open %d: %v", i, err)
-			}
+			t.Errorf("open %d: %v", i, err)
 			continue
 		}
-		opened++
 		// The trigger of another version, replaced beside the writer by the next Open.
 		if i%4 == 0 {
 			if _, err := st.db.Exec(`BEGIN IMMEDIATE; DROP TRIGGER messages_ai; ` + strings.Replace(searchTriggers[0].sql, "\tVALUES", "\t/* old */ VALUES", 1) + `; COMMIT`); err != nil {
@@ -81,8 +76,8 @@ func TestOpenBesideWriterLosesNoSearchEntries(t *testing.T) {
 	}
 	close(stop)
 	n := <-done
-	if n < 40 || opened < 20 {
-		t.Fatalf("%d messages beside %d opens: that tests nothing", n, opened)
+	if n < 40 {
+		t.Fatalf("%d messages beside 40 opens: that tests nothing", n)
 	}
 	if schemaVersion(t, server) == version {
 		t.Error("no trigger was replaced")
