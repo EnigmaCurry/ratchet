@@ -755,6 +755,23 @@ It prints numbers and table names only, reads the database without changing it,
 also beside a running server, and gives up after 10 seconds. It never fails for
 what it finds. Ratchet has no command that removes these rows. An `INFO` line
 counts messages that a deleted Pod sent to one that exists: those are in use.
+Another one names tables that a newer schema links in a way the check does not
+know, so that it could not check them in full.
+
+Nothing uses the left-over rows: a left-over webhook answers 404, a schedule does
+not run, and a bot's message search does not return left-over messages. Their text
+is still in the database file and its backups, though, and that of messages also in
+its search index, and some of it can be read by whoever has the file:
+
+- **of a plain Pod:** everything, such as messages, system prompts, webhook secrets
+  and the environment values of its bots;
+- **of an encrypted Pod:** what Ratchet does not encrypt there either, such as
+  webhook secrets, webhook prompt templates and the system prompts of its bots.
+  Messages and environment values stay encrypted.
+
+If doctor reports left-over rows, replace the webhook secrets that deleted Pods and
+bots shared with other services, and the keys and passwords that were in the
+environment of the bots of deleted plain Pods.
 
 ## Optional services
 
