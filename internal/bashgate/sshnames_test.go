@@ -300,13 +300,13 @@ func TestSSHVariables(t *testing.T) {
 	env := map[string]string{sshVariable: `ssh -p "$PORT" -i ~/k`}
 	// What only mentions a name, and nothing else on the same line.
 	for _, cmd := range []string{"rg PORT=", "rg -n 'PORT=[0-9]' src", "git grep PORT=", "git grep -n -e PORT= -- a", "git log -S PORT=", "git log -SPORT=", "git log --oneline -S 'PORT=1' -- a", "git log -G PORT=", "git commit -m 'PORT=8080 by default'", "git commit -m 'fix: a,PORT=1'",
-		"git commit -am PORT=1", "git commit -mPORT=1", "git commit --message PORT=1", "git commit --message=PORT=1", "git commit -q -m a -m PORT=1", "git add a && git commit -m PORT=1", "git --no-pager log -S PORT="} {
+		"git commit -am PORT=1", "git commit -mPORT=1", "git commit --message PORT=1", "git commit --message=PORT=1", "git commit -q -m a -m PORT=1", "git add a && git commit -m PORT=1", "git --no-pager log -S PORT=", "/usr/bin/rg PORT=1", "/usr/bin/git commit -m PORT=1", "/bin/echo PORT=1", "/bin/grep PORT=1 a", "/usr/bin/printf PORT=1", "./rg PORT", "./git status", "./echo a"} {
 		if with, without := judge(cmd, env, nil), judge(cmd, nil, nil); with.Action != without.Action || with.Reason != without.Reason {
 			t.Errorf("%q asks: %s", cmd, with.Reason)
 		}
 	}
 	for _, cmd := range []string{"git commit -m a PORT=1", "git commit -m PORT=1 PORT=1", "git commit PORT=1 -m a", "git commit -F PORT=1", "git commit -am a -- PORT=1", "git commit -- --message=PORT=1", "git commit -- -m PORT=1", "git log -- -SPORT=", "git log PORT=1", "git log -S a PORT=1", "git log --grep=PORT=1", "git status PORT=1", "gcc -DPORT=8080 a.c", "curl 'https://h/?a=1,PORT=2'", `go build -ldflags "-X main.PORT=1" .`, "go build -ldflags=-X=PORT=1 .",
-		"PORT=1 git commit -m PORT=1", "PORT=1 rg a", "git commit -m \"$(PORT=1 git fetch)\"", "rg PORT= && make PORT=1", "xgit commit -m PORT=1", "git -c a.b=PORT=1 grep a"} {
+		"PORT=1 git commit -m PORT=1", "PORT=1 rg a", "git commit -m \"$(PORT=1 git fetch)\"", "rg PORT= && make PORT=1", "xgit commit -m PORT=1", "./rg PORT=1", "./git commit -m PORT=1", "./git grep PORT=1", "bin/git log -S PORT=1", "./echo PORT=1", "./grep PORT=1 a", "./printf PORT=1", "/workspace/bin/rg PORT=1", "/usr/bin/a/rg PORT=1", "/usr/bin/../../workspace/a/rg PORT=1", "~/x/rg PORT=1", "git -c a.b=PORT=1 grep a"} {
 		if d := judge(cmd, env, nil); d.Action != ActionAsk {
 			t.Errorf("%q runs", cmd)
 		}

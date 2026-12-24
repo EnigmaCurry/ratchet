@@ -2,10 +2,13 @@ package bashgate
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // ---------------------------------------------------------------------------
@@ -163,7 +166,7 @@ var commitMessage = regexp.MustCompile(`^(?:-[aq]*m|--message)$`)
 func onlyMentions(prog string, words []parsedWord) map[int]bool {
 	only := map[int]bool{}
 	at := findCLISubcommandIndex(prog, words)
-	if prog != "git" || at < 0 || at >= len(words) || !isFixedWord(words[at]) {
+	if prog != "git" || !isImageProgram(words[0].text) || at < 0 || at >= len(words) || !isFixedWord(words[at]) {
 		return only
 	}
 	for i := at + 1; i < len(words); i++ {
@@ -191,6 +194,12 @@ func onlyMentions(prog string, words []parsedWord) map[int]bool {
 	return only
 }
 
+// isImageProgram: a name alone, or a path in a folder where the image has its programs.
+// ./rg can be a script of the workspace that does something else.
+func isImageProgram(name string) bool {
+	return !strings.Contains(name, "/") || slices.Contains(model.PodPathDirs, path.Dir(name))
+}
+
 // checkVariablesInWords: make, just, systemd-run -E and others hand NAME=VALUE among their
 // words on to what they run. What only prints or finds its words does not. A name that the
 // value has counts for every program. While any variable counts, the others do only for
@@ -198,7 +207,7 @@ func onlyMentions(prog string, words []parsedWord) map[int]bool {
 func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 	prog := programName(words)
 	g := p.paths()
-	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep rg", prog) {
+	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep rg", prog) && isImageProgram(words[0].text) {
 		return
 	}
 	mentions := onlyMentions(prog, words)
