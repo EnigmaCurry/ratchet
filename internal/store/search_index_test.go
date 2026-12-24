@@ -163,16 +163,10 @@ func TestOpenRepairsSearchIndex(t *testing.T) {
 		DELETE FROM messages WHERE content = 'indexed deleted'`); err != nil {
 		t.Fatal(err)
 	}
-	insert := func(botID, podID, content string) {
-		t.Helper()
-		if _, err := s.db.Exec(`INSERT INTO messages (bot_id, pod_id, role, content) VALUES (?, ?, 'user', ?)`, botID, podID, content); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for i := range lost {
-		insert(bot.ID, pod.ID, fmt.Sprintf("lost number%d", i))
+		insertMsg(t, s, bot.ID, pod.ID, fmt.Sprintf("lost number%d", i))
 	}
-	insert(bot.ID, pod.ID, "") // an empty message has a row too
+	insertMsg(t, s, bot.ID, pod.ID, "") // an empty message has a row too
 	s.Close()
 
 	if s, err = Open(path); err != nil {
@@ -192,11 +186,11 @@ func TestOpenRepairsSearchIndex(t *testing.T) {
 	if _, err := s.db.Exec(`DROP TRIGGER messages_ai`); err != nil {
 		t.Fatal(err)
 	}
-	insert(secretBot.ID, secret.ID, "plain text of an encrypted Pod")
-	insert(secretBot.ID, pod.ID, "plain text of a bot in an encrypted Pod")
-	insert(bot.ID, secret.ID, "plain text in an encrypted Pod of a bot elsewhere")
-	insert(secretBot.ID, secret.ID, "enc:v1:abc")
-	insert(bot.ID, pod.ID, "enc:v1:abc")
+	insertMsg(t, s, secretBot.ID, secret.ID, "plain text of an encrypted Pod")
+	insertMsg(t, s, secretBot.ID, pod.ID, "plain text of a bot in an encrypted Pod")
+	insertMsg(t, s, bot.ID, secret.ID, "plain text in an encrypted Pod of a bot elsewhere")
+	insertMsg(t, s, secretBot.ID, secret.ID, "enc:v1:abc")
+	insertMsg(t, s, bot.ID, pod.ID, "enc:v1:abc")
 	s.Close()
 	if s, err = Open(path); err != nil {
 		t.Fatal(err)
@@ -256,4 +250,90 @@ func TestRepairBatchesAreBoundedByBytes(t *testing.T) {
 		t.Fatalf("%d removed, %v", removed, err)
 	}
 	noIndexGaps(t, s, 0)
+}
+
+// insertMsg stores a message as it is, also one that AppendMessage refuses because the
+// Pod is locked.
+func insertMsg(t *testing.T, s *SQLiteStore, botID, podID, content string) {
+	t.Helper()
+	if _, err := s.db.Exec(`INSERT INTO messages (bot_id, pod_id, role, content) VALUES (?, ?, 'user', ?)`, botID, podID, content); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Neither the text of an encrypted Pod nor ciphertext gets into the search index, by an
+// insert or by an update.
+func TestSearchTriggersKeepEncryptedPodsOut(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	pod := mustCreatePod(t, s, "p")
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	secret, err := s.CreatePod(ctx, model.Pod{Slug: "secret", Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretBot := mustCreateBot(t, s, secret.ID, "sb")
+	for _, c := range []struct {
+		name, bot, pod, content string
+		want                    int
+	}{
+		{"plain text", bot.ID, pod.ID, "zebra", 1},
+		{"ciphertext", bot.ID, pod.ID, "enc:v1:zebra", 0},
+		{"plain text of an encrypted Pod", secretBot.ID, secret.ID, "zebra", 0},
+		{"ciphertext of an encrypted Pod", secretBot.ID, secret.ID, "enc:v1:zebra", 0},
+	} {
+		check := func(how string) {
+			t.Helper()
+			if n := countRows(t, s, `SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra'`); n != c.want {
+				t.Errorf("%s, %s: %d in the search index, want %d", c.name, how, n, c.want)
+			}
+			if _, err := s.db.Exec(`DELETE FROM messages; DELETE FROM messages_fts`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		insertMsg(t, s, c.bot, c.pod, c.content)
+		check("inserted")
+		insertMsg(t, s, c.bot, c.pod, "before")
+		if _, err := s.db.Exec(`UPDATE messages SET content = ?`, c.content); err != nil {
+			t.Fatal(err)
+		}
+		check("updated")
+	}
+}
+
+// Versions before the triggers of today put the text of encrypted Pods into the index.
+func TestOpenScrubsEncryptedPodsFromSearchIndex(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "r.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := mustCreatePod(t, s, "p")
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	secret, err := s.CreatePod(ctx, model.Pod{Slug: "secret", Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretBot := mustCreateBot(t, s, secret.ID, "sb")
+	appendMsg(t, s, bot.ID, pod.ID, "zebra")
+	insertMsg(t, s, secretBot.ID, secret.ID, "zebra")
+	if _, err := s.db.Exec(`INSERT INTO messages_fts(rowid, content, bot_id, seq)
+		SELECT seq, content, bot_id, seq FROM messages WHERE bot_id = ?`, secretBot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, `SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra'`); n != 2 {
+		t.Fatalf("%d in the search index before Open, want 2", n)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n := countRows(t, s, `SELECT count(*) FROM messages_fts WHERE bot_id = ?`, bot.ID); n != 1 {
+		t.Errorf("%d of the plain Pod in the search index, want 1", n)
+	}
+	if n := countRows(t, s, `SELECT count(*) FROM messages_fts`); n != 1 {
+		t.Errorf("%d in the search index, want 1: the text of an encrypted Pod is still there", n)
+	}
 }
