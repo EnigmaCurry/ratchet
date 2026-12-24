@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -202,4 +203,52 @@ func TestOpenRepairsSearchIndex(t *testing.T) {
 	if n := countRows(t, s, `SELECT count(*) FROM messages_fts`); n != lost+2 {
 		t.Errorf("%d in the search index, want %d", n, lost+2)
 	}
+}
+
+// A batch of the repair ends at a number of bytes too, so that large messages do not
+// keep a running server from writing for long.
+func TestRepairBatchesAreBoundedByBytes(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	pod := mustCreatePod(t, s, "p")
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	if _, err := s.db.Exec(`DROP TRIGGER messages_ai; DROP TRIGGER messages_ad`); err != nil {
+		t.Fatal(err)
+	}
+	// Four of a third of the bound, one above it, and a small one: seq 1 to 6.
+	const third = repairBatchBytes / 3
+	for _, size := range []int{third, third, third, third, 2 * repairBatchBytes, 1} {
+		appendMsg(t, s, bot.ID, pod.ID, strings.Repeat("a ", size)[:size])
+	}
+	ends := func(find string) (ends []int64) {
+		t.Helper()
+		for after := int64(0); ; {
+			last, err := s.repairBatchEnd(ctx, find, after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if last == after {
+				return ends
+			}
+			ends, after = append(ends, last), last
+		}
+	}
+	want := []int64{3, 4, 5, 6}
+	if got := ends(findUnindexed); !slices.Equal(got, want) {
+		t.Errorf("batches to add end at %v, want %v", got, want)
+	}
+	if added, _, err := s.repairSearchIndex(ctx); added != 6 || err != nil {
+		t.Fatalf("%d added, %v", added, err)
+	}
+	noIndexGaps(t, s, 6)
+	if _, err := s.db.Exec(`DELETE FROM messages`); err != nil {
+		t.Fatal(err)
+	}
+	if got := ends(findIndexedWithoutMessage); !slices.Equal(got, want) {
+		t.Errorf("batches to remove end at %v, want %v", got, want)
+	}
+	if _, removed, err := s.repairSearchIndex(ctx); removed != 6 || err != nil {
+		t.Fatalf("%d removed, %v", removed, err)
+	}
+	noIndexGaps(t, s, 0)
 }
