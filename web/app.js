@@ -21185,21 +21185,21 @@ function syncPodBashApprovalRuleButtons(root) {
 }
 
 // syncPodBashApprovalRuleNote updates the note below a rule while it is edited. A
-// screen reader announces it, so it waits for a pause in the typing, and a note that
-// says the same is left alone.
+// screen reader announces it, so a new one waits for a pause in the typing; the old one
+// is out of sight until then. A note that says the same is left alone.
 function syncPodBashApprovalRuleNote(row, waitMs = 0) {
   const noteEl = row ? row.querySelector(".pod-ba-rule-note") : null;
   if (!noteEl) return;
   clearTimeout(noteEl._timer);
-  if (waitMs) {
-    noteEl._timer = setTimeout(() => syncPodBashApprovalRuleNote(row), waitMs);
-    return;
-  }
   const val = (sel) => (row.querySelector(sel) || {}).value || "";
   const html = renderBashApprovalRuleNoteHTML({ action: val(".pod-ba-action"), pattern: val(".pod-ba-pattern"), comment: val(".pod-ba-comment") }, { esc });
   const next = document.createElement("div");
   next.innerHTML = html;
-  if (next.textContent !== noteEl.textContent) noteEl.innerHTML = html;
+  const changed = next.textContent !== noteEl.textContent;
+  noteEl.classList.toggle("is-outdated", changed && waitMs > 0);
+  if (!changed) return;
+  if (waitMs) noteEl._timer = setTimeout(() => syncPodBashApprovalRuleNote(row), waitMs);
+  else noteEl.innerHTML = html;
 }
 
 // clearPodBashApprovalTest removes the answer of the test box, and drops one that is

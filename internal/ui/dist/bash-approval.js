@@ -1465,6 +1465,7 @@ export function renderBashApprovalRuleNoteHTML(rule, opts = {}) {
   return parts.join("");
 }
 
+// The note has no role="status": with it, Firefox gives the pattern field no description.
 export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
   const esc = opts.esc || defaultEsc;
   const escAttr = opts.escAttr || defaultEscAttr;
@@ -1481,7 +1482,7 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
     <button type="button" class="icon-btn pod-ba-move-up" data-action="pod-ba-move-up" title="Move rule up" aria-label="Move rule up" ${idx === 0 ? "disabled" : ""}>↑</button>
     <button type="button" class="icon-btn pod-ba-move-down" data-action="pod-ba-move-down" title="Move rule down" aria-label="Move rule down" ${idx >= total - 1 ? "disabled" : ""}>↓</button>
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
-    <div class="pod-ba-rule-note small" id="pod-ba-rule-note-${idx}" role="status">${note}</div>
+    <div class="pod-ba-rule-note small" id="pod-ba-rule-note-${idx}" aria-live="polite" aria-atomic="true">${note}</div>
   </div>`;
 }
 

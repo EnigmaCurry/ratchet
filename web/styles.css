@@ -8197,6 +8197,11 @@ button.pod-boot-approval-pill {
   padding: 2px 0 2px 8px;
   border-left: 2px solid var(--warn, #fbbf24);
 }
+/* What it says is not true of the text in the fields now; the new one comes in a moment. */
+.pod-ba-rule-note.is-outdated {
+  opacity: 0;
+  pointer-events: none;
+}
 /* Without text it takes no room, but stays there for screen readers to watch. */
 .pod-ba-rule-note:empty {
   position: absolute;

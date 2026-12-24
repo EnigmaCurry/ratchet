@@ -270,6 +270,8 @@ function fakeEl(props = {}, found = {}) {
     focus() { this.focused++; },
     querySelector: (sel) => found[sel] || null,
     addEventListener(name, fn) { this.on[name] = fn; },
+    classes: new Set(),
+    classList: { toggle(name, on) { on ? el.classes.add(name) : el.classes.delete(name); } },
     get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); },
     ...props,
   };
@@ -280,10 +282,12 @@ test("the note of a rule describes its pattern field and is announced", () => {
   const rows = [{ action: "allow", pattern: "npx *" }, { action: "ask", pattern: "ls" }].map((r, i) => renderBashApprovalRuleRowHTML(r, i, 2));
   rows.forEach((html, i) => {
     assert.match(html, new RegExp(`class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${i}"`));
-    assert.match(html, new RegExp(`id="pod-ba-rule-note-${i}" role="status">`));
+    assert.match(html, new RegExp(`id="pod-ba-rule-note-${i}" aria-live="polite" aria-atomic="true">`));
     assert.doesNotMatch(html, /pod-ba-rule-note[^>]*hidden/, "a hidden element is no live region");
+    // Firefox computes no description from an element with role="status".
+    assert.doesNotMatch(html, /<div class="pod-ba-rule-note[^>]*role=/);
   });
-  assert.match(rows[1], /role="status"><\/div>/);
+  assert.match(rows[1], /aria-atomic="true"><\/div>/);
 });
 
 test("a note is announced after a pause in the typing, and only when it changed", () => {
@@ -308,9 +312,24 @@ test("a note is announced after a pause in the typing, and only when it changed"
   }
   assert.equal(writes, 0);
   assert.equal(timers.size, 1);
+  assert.ok(note.classes.has("is-outdated"));
   [...timers.values()][0].fn();
   assert.equal(writes, 1);
   assert.match(html, /npx always asks/);
+  assert.ok(!note.classes.has("is-outdated"));
+  // A note that is not true of the new text is out of sight at once, one that is stays.
+  pattern.value = "npx a *";
+  context.sync(row, 400);
+  assert.ok(!note.classes.has("is-outdated"));
+  pattern.value = "Xnpx *";
+  context.sync(row, 400);
+  assert.ok(note.classes.has("is-outdated"));
+  assert.equal(writes, 1);
+  pattern.value = "npx *";
+  context.sync(row, 400);
+  assert.ok(!note.classes.has("is-outdated"));
+  assert.equal(timers.size, 0);
+  assert.match(fs.readFileSync(path.join(__dirname, "styles.css"), "utf8"), /\.pod-ba-rule-note\.is-outdated \{\s*opacity: 0;/);
   pattern.value = "npx  *"; // the same note
   context.sync(row);
   assert.equal(writes, 1);
