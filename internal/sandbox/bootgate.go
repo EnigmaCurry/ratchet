@@ -651,11 +651,12 @@ func (sv *serviceSupervisor) mayRestartLocked(ctx context.Context, p *podService
 // call it first, before anything that waits. An approval that was given before
 // the last change of the mode, and only now gets its turn, counts for none. When
 // that change was is not kept: an approval from before Ratchet started, or before
-// the workspace was made anew, is taken for one from before it.
+// the workspace was made anew, is taken for one from before it. So is one from the
+// future: the clock was set back since.
 func (sv *serviceSupervisor) approvalGen(ctx context.Context, pod model.Pod) int64 {
 	p := sv.get(pod)
 	gen := p.modeGen.Load()
-	if t, ok := podsvc.ApprovalTime(ctx); ok && t.UnixNano() <= p.modeAt.Load() {
+	if t, ok := podsvc.ApprovalTime(ctx); ok && (t.UnixNano() <= p.modeAt.Load() || t.After(sv.now())) {
 		return -1
 	}
 	return gen

@@ -364,16 +364,13 @@ func TestAnApprovalFromBeforeAModeChangeApprovesNoRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, reload := range []bool{true, false} {
-		for _, before := range []bool{true, false} {
+		for _, after := range []time.Duration{-time.Second, 0, time.Second} {
 			c := newStateCase(t)
 			c.g.gated = true
 			c.h.rt.setConfig("c1", file)
 			c.modeOffAndOn()
-			at := c.h.now.Add(time.Second)
-			if before {
-				at = c.h.now.Add(-time.Second)
-			}
-			ctx := podsvc.WithApprovalTime(context.Background(), at)
+			ctx := podsvc.WithApprovalTime(context.Background(), c.h.now.Add(after))
+			c.h.now = c.h.now.Add(2 * time.Second)
 			if reload {
 				_, err = c.h.sv.ReloadWithConfig(ctx, c.h.pod, cfg)
 			} else {
@@ -385,8 +382,8 @@ func TestAnApprovalFromBeforeAModeChangeApprovesNoRestart(t *testing.T) {
 			c.h.advance(time.Minute)
 			c.exit("c1")
 			c.waitLong()
-			if want := map[bool]int{true: 1, false: 2}[before]; len(c.log.cmds) != want {
-				t.Errorf("reload %v, approved before the change %v: launched %q, want %d", reload, before, c.log.cmds, want)
+			if want := map[bool]int{true: 2, false: 1}[after > 0]; len(c.log.cmds) != want {
+				t.Errorf("reload %v, approved %v after the change: launched %q, want %d", reload, after, c.log.cmds, want)
 			}
 		}
 	}
@@ -423,6 +420,7 @@ func TestAnApprovalFromBeforeARestartApprovesNoRestart(t *testing.T) {
 				at = time.Now().Add(map[bool]time.Duration{true: -time.Minute, false: time.Minute}[before])
 			}
 			forget(c)
+			c.h.now = c.h.now.Add(2 * time.Minute)
 			if _, err := c.h.sv.ActionWithConfig(podsvc.WithApprovalTime(context.Background(), at), c.h.pod, "web", "start", cfg); err != nil {
 				t.Fatal(err)
 			}
@@ -433,6 +431,29 @@ func TestAnApprovalFromBeforeARestartApprovesNoRestart(t *testing.T) {
 				t.Errorf("%s, approved before it %v: launched %q, want %d", what, before, c.log.cmds, want)
 			}
 		}
+	}
+}
+
+// TestAnApprovalWithTheClockSetBackApprovesNoRestart: across a restart, or while a
+// workspace is made anew.
+func TestAnApprovalWithTheClockSetBackApprovesNoRestart(t *testing.T) {
+	c := newStateCase(t)
+	start := time.Now() // of the supervisor, about
+	counts := func(at time.Time) bool {
+		return c.h.sv.approvalGen(podsvc.WithApprovalTime(context.Background(), at), c.h.pod) != -1
+	}
+	c.h.now = start.Add(time.Minute)
+	if counts(start.Add(time.Hour)) {
+		t.Error("an approval from before the clock was set back counts")
+	}
+	if !counts(c.h.now) {
+		t.Error("one given just now does not")
+	}
+	c.h.now = start.Add(-24 * time.Hour)
+	c.h.sv.forget(c.h.pod)
+	c.h.now = start.Add(time.Minute)
+	if counts(start.Add(-time.Hour)) {
+		t.Error("an approval from before the start counts, once a Pod was forgotten while the clock was behind")
 	}
 }
 
