@@ -301,7 +301,7 @@ func TestSSHVariables(t *testing.T) {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
 		}
 	}
-	if note, want := SSHWriteNote(env), "In Rules mode, a command that sets PORT asks, because GIT_SSH_COMMAND reads it."; note != want {
+	if note, want := SSHWriteNote(env), "In Rules mode, a command that sets PORT asks, whatever the allow rules are, because GIT_SSH_COMMAND can read it. To stop that, write the number or name itself in the place of the variable."; note != want {
 		t.Errorf("the note is %q", note)
 	}
 	// A name in two parts, deeper than the gate reads.
@@ -320,17 +320,17 @@ func TestSSHVariables(t *testing.T) {
 		}
 	}
 	for v, want := range map[string]string{
-		`ssh -p "$(./port)"`:                       "To change that, write what it gives into the value.",
+		`ssh -p "$(./port)"`:                       "To stop the asking, write what it gives into the value. In Rules mode, a command that sets any variable asks",
 		"ssh -p `./port`":                          "runs a command in $(…) or backquotes",
 		`ssh -o ProxyCommand="ssh -l $USER j"`:     "double quotes do not help",
 		`sh -c "ssh -p \"$PORT\""`:                 "double quotes do not help",
 		`ssh -p $PORT`:                             "put double quotes around other variables",
 		`ssh -p "$OLDPWD"`:                         "a command that sets OLDPWD, as every cd does, asks",
 		`ssh -p "$(env | tail -1)"`:                "a command that sets any variable, as every cd does, asks",
-		`ssh -F "$HOME/cfg" -l "$USER" -p "$PORT"`: "In Rules mode, a command that sets PORT or USER asks, because",
+		`ssh -F "$HOME/cfg" -l "$USER" -p "$PORT"`: "In Rules mode, a command that sets PORT or USER asks, whatever",
 		`ssh -o "SetEnv=A=$PATH"`:                  "a command that sets PATH asks",
 	} {
-		if note := SSHWriteNote(map[string]string{sshVariable: v}); !strings.Contains(note, want) || strings.Contains(note, "HOME asks") || strings.Contains(note, "make and scripts are not") {
+		if note := SSHWriteNote(map[string]string{sshVariable: v}); !strings.Contains(note, want) || strings.Contains(note, "HOME asks") || !strings.Contains(note, "whatever the allow rules are") || strings.Contains(note, "file tools") && !strings.HasSuffix(note, "scripts write is not checked.") {
 			t.Errorf("%q: %s", v, note)
 		}
 	}

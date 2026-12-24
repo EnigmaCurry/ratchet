@@ -187,6 +187,7 @@ func SSHWriteNote(env map[string]string) string {
 	}
 	c := readSSHCommand(value)
 	var note []string
+	add := func(format string, a ...any) { note = append(note, fmt.Sprintf(format, a...)) }
 	if c.untold != "" {
 		why := fmt.Sprintf("names a file through a wildcard, a variable or a %% token, or can be given more options by a variable without quotes (%s)", shorten(c.untold, 60))
 		advice := "write the path out and put double quotes around other variables; $HOME, $PWD and ~ can stay"
@@ -196,19 +197,25 @@ func SSHWriteNote(env map[string]string) string {
 		case c.inText:
 			advice = "write the name or number itself: double quotes do not help inside of a command that is in quotes already"
 		}
-		note = append(note, fmt.Sprintf("In Rules mode, every command that the gate sees writing a file asks, because %s %s.", sshVariable, why),
-			"What the file tools (write_file, edit_file), git checkout, make and scripts write is not checked.",
-			"To change that, "+advice+".")
+		add("In Rules mode, every command that the gate sees writing a file asks, whatever the allow rules are, because %s %s. To stop the asking, %s.", sshVariable, why, advice)
 	}
-	cd := ""
-	if c.readsOld {
-		cd = ", as every cd does,"
+	sets := ""
+	if c.readsAny {
+		sets = "any variable"
+	} else if len(c.reads) > 0 {
+		sets = shorten(strings.Join(c.reads, " or "), 100)
 	}
-	switch {
-	case c.readsAny:
-		note = append(note, fmt.Sprintf("In Rules mode, a command that sets any variable%s asks, because %s can read it.", cd, sshVariable))
-	case len(c.reads) > 0:
-		note = append(note, fmt.Sprintf("In Rules mode, a command that sets %s%s asks, because %s reads it.", shorten(strings.Join(c.reads, " or "), 100), cd, sshVariable))
+	if sets != "" {
+		if c.readsOld {
+			sets += ", as every cd does,"
+		}
+		add("In Rules mode, a command that sets %s asks, whatever the allow rules are, because %s can read it.", sets, sshVariable)
+		if !c.runs { // the advice is there already
+			add("To stop that, write the number or name itself in the place of the variable.")
+		}
+	}
+	if c.untold != "" {
+		add("What the file tools (write_file, edit_file), git checkout, make and scripts write is not checked.")
 	}
 	return strings.Join(note, " ")
 }
