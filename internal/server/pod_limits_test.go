@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -320,5 +321,95 @@ func TestLimitsNotAppliedIsNotADatabaseError(t *testing.T) {
 	}
 	if e := entries[0]; e.Source != "sandbox" || e.Level != "warn" || e.PodID != "p1" || e.Details != b.sb.limitsErr.Error() || strings.Contains(e.Message, "atabase") {
 		t.Errorf("log: %+v", e)
+	}
+}
+
+// bodyAfter is a request body that is there once before has run. A handler reads it after the
+// Pod.
+type bodyAfter struct {
+	io.Reader
+	before func()
+}
+
+func (b *bodyAfter) Read(p []byte) (int, error) {
+	if run := b.before; run != nil {
+		b.before = nil
+		run()
+	}
+	return b.Reader.Read(p)
+}
+
+// TestLimitsSavedMeanwhileStay: a settings request leaves a limit that it does not name as
+// it is, also one that another request stores after this one has read the Pod.
+func TestLimitsSavedMeanwhileStay(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		cpus  float64
+		memMB int64
+	}{
+		{`{"display_name":"Two"}`, 2, 1024},
+		{`{"display_name":"Two","cpu_limit":3}`, 3, 1024},
+		{`{"display_name":"Two","memory_limit_mb":300}`, 2, 300},
+		{`{"display_name":"Two","cpu_limit":3,"memory_limit_mb":300}`, 3, 300},
+		{`{"display_name":"Two","bash_approval_policy":{"mode":"rules"}}`, 2, 1024},
+		{`{"display_name":"Two","cpu_limit":3,"bash_approval_policy":{"mode":"rules"}}`, 3, 1024},
+	} {
+		b := newBootAPI(t)
+		put := func(body io.Reader) {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPut, "/api/pods/p1", body)
+			req.Header.Set("X-Forwarded-User", "u-owner")
+			rec := httptest.NewRecorder()
+			if b.srv.ServeHTTP(rec, req); rec.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", tc.body, rec.Code, rec.Body)
+			}
+		}
+		put(strings.NewReader(`{"display_name":"One","cpu_limit":1,"memory_limit_mb":512}`))
+		put(&bodyAfter{strings.NewReader(tc.body), func() {
+			put(strings.NewReader(`{"display_name":"One","cpu_limit":2,"memory_limit_mb":1024}`))
+		}})
+		pod, err := b.st.GetPod(context.Background(), "p1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.CPULimit != tc.cpus || pod.MemoryLimitMB != tc.memMB || pod.DisplayName != "Two" {
+			t.Errorf("%s: stored %v CPUs, %d MiB, %q; want %v, %d", tc.body, pod.CPULimit, pod.MemoryLimitMB, pod.DisplayName, tc.cpus, tc.memMB)
+		}
+	}
+}
+
+// TestLimitsChangedAtTheSameTime: of two requests that each change one limit both count.
+func TestLimitsChangedAtTheSameTime(t *testing.T) {
+	b := newBootAPI(t)
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1,"memory_limit_mb":512}`, http.StatusOK)
+	arrived, answered := make(chan struct{}), make(chan int, 1)
+	b.sb.onLimits = func(pod model.Pod) {
+		if pod.CPULimit != 3 || pod.MemoryLimitMB != 512 {
+			close(arrived)
+			return
+		}
+		go func() {
+			req := httptest.NewRequest(http.MethodPut, "/api/pods/p1", strings.NewReader(`{"display_name":"One","memory_limit_mb":1024}`))
+			req.Header.Set("X-Forwarded-User", "u-owner")
+			rec := httptest.NewRecorder()
+			b.srv.ServeHTTP(rec, req)
+			answered <- rec.Code
+		}()
+		select {
+		case <-arrived: // it did not wait, and knows the old CPUs
+			answered <- <-answered // it is stored
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":3}`, http.StatusOK)
+	if code := <-answered; code != http.StatusOK {
+		t.Fatal(code)
+	}
+	pod, err := b.st.GetPod(context.Background(), "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.CPULimit != 3 || pod.MemoryLimitMB != 1024 {
+		t.Errorf("stored %v CPUs, %d MiB; want 3, 1024", pod.CPULimit, pod.MemoryLimitMB)
 	}
 }

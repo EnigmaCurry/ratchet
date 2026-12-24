@@ -183,10 +183,21 @@ func (s *Server) lockPodPolicy(podID string) (unlock func()) {
 	return sync.OnceFunc(p.Unlock)
 }
 
-// podPolicyState is the lock of lockPodPolicy, and how often the Pod's policy was
-// saved, or found and relied on by an import, under it.
+// lockPodLimits makes changes of a Pod's CPU and memory limits one at a time. They are
+// stored together, so one that sets only the CPUs has to know the memory as it is: read the
+// Pod after this. It comes after lockPodPolicy, if both are taken. unlock may be called more
+// than once.
+func (s *Server) lockPodLimits(podID string) (unlock func()) {
+	p := s.podPolicy(podID)
+	p.limits.Lock()
+	return sync.OnceFunc(p.limits.Unlock)
+}
+
+// podPolicyState has the lock of lockPodPolicy, that of lockPodLimits, and how often the
+// Pod's policy was saved, or found and relied on by an import, under the first.
 type podPolicyState struct {
 	sync.Mutex
+	limits  sync.Mutex
 	changes atomic.Int64
 }
 

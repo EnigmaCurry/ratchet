@@ -640,7 +640,7 @@ func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *m
 		if err != nil {
 			return model.Pod{}, err
 		}
-		pod.BashApprovalPolicy = policy
+		pod.BashApprovalPolicy, pod.KeepLimits = policy, true
 		return s.deps.Store.UpdatePod(ctx, pod)
 	})
 	return err
@@ -650,6 +650,7 @@ func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *m
 // taken long, and what was set meanwhile stays. The approval mode is not changed.
 // The caller holds lockPodPolicy.
 func (s *Server) fillPodLocked(ctx context.Context, podID string, fill func(*model.Pod)) error {
+	defer s.lockPodLimits(podID)()
 	pod, err := s.deps.Store.GetPod(ctx, podID)
 	if err != nil {
 		return err

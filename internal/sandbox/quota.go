@@ -613,8 +613,8 @@ func (m *SandboxManager) SetPodLookup(fn func(ctx context.Context, podID string)
 }
 
 // storedLimits returns pod with the limits that are stored for it. ok is false if there is
-// no SetPodLookup. New limits are stored under ps.mu (ChangePodLimits), so for its holder
-// they stay the same.
+// no SetPodLookup. The settings store new limits under ps.mu (ChangePodLimits), so for its
+// holder they stay the same; an import stores the archive's without it and applies them then.
 func (m *SandboxManager) storedLimits(ctx context.Context, pod model.Pod) (_ model.Pod, ok bool, err error) {
 	m.quotaMu.RLock()
 	fn := m.podLookup

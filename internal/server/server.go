@@ -1608,7 +1608,18 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	setsLimits := body.CPULimitPtr != nil || body.MemoryLimitMBPtr != nil
+	if setsLimits {
+		unlockLimits, unlockPolicy := s.lockPodLimits(existing.ID), unlock
+		unlock = func() { unlockLimits(); unlockPolicy() }
+		defer unlockLimits()
+		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
 	req := body.Pod
+	req.KeepLimits = !setsLimits // others can be stored since this request read them
 	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
 		writeError(w, http.StatusForbidden, "only admins may enable privileged Pods")
 		return
