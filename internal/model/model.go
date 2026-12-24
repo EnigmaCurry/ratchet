@@ -1508,7 +1508,7 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import
+	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import, account_quota_updated
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`

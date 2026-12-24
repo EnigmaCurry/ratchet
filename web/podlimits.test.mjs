@@ -1,7 +1,7 @@
 // node --test web/podlimits.test.mjs — hints of the Pod limit fields (web/podlimits.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { limitHint, limitRule, quotaCapText } from "./podlimits.js";
+import { limitHint, limitRule, quotaCapText, syncLimitHints } from "./podlimits.js";
 
 test("a cap by the quota is shown beside the field of that limit", () => {
   const me = { max_total_cpus: 2, max_total_memory_mb: 1024 };
@@ -47,4 +47,56 @@ test("no cap, a new Pod", () => {
   for (const pod of [undefined, null, {}, { vm_status: null }, { vm_status: { quota_cpu_cap: 0 } }]) {
     assert.equal(limitHint(pod, null, "cpu"), limitRule(pod, null, "cpu"));
   }
+});
+
+// An open dialog: only the text of the hints may be written.
+function dialog(podId) {
+  const writes = [];
+  const hint = (kind) => {
+    let text = "";
+    return Object.freeze({
+      dataset: Object.freeze({ limitHint: kind }),
+      get textContent() { return text; },
+      set textContent(v) { writes.push(kind); text = v; },
+    });
+  };
+  const hints = [hint("cpu"), hint("memory")];
+  const form = Object.freeze({
+    dataset: Object.freeze({ podId }),
+    querySelectorAll: (sel) => (assert.equal(sel, "[data-limit-hint]"), hints),
+  });
+  const root = Object.freeze({ querySelector: (sel) => (assert.equal(sel, 'form[data-form="pod"]'), form) });
+  return { root, writes, cpu: () => hints[0].textContent, memory: () => hints[1].textContent };
+}
+
+test("an open dialog follows its Pod and the user's quota", () => {
+  const d = dialog("p1");
+  const pod = { id: "p1", vm_status: { state: "reaped" } };
+  const pods = [{ id: "p0", vm_status: { quota_cpu_cap: 9 } }, pod];
+  const me = { max_total_cpus: 2 };
+  syncLimitHints(d.root, pods, me);
+  assert.doesNotMatch(d.cpu(), /capped/);
+  pod.vm_status = { state: "active", quota_cpu_cap: 2, quota_memory_cap_mb: 512 };
+  syncLimitHints(d.root, pods, me);
+  assert.match(d.cpu(), /what your quota leaves.*capped at 2 CPUs/);
+  assert.match(d.memory(), /unlimited.*capped at 512 MB/);
+  d.writes.length = 0;
+  syncLimitHints(d.root, pods, me);
+  assert.deepEqual(d.writes, [], "nothing changed, nothing is written");
+  pod.vm_status = { state: "active", quota_memory_cap_mb: 512 }; // a CPU limit was saved
+  syncLimitHints(d.root, pods, me);
+  assert.deepEqual(d.writes, ["cpu"]);
+  syncLimitHints(d.root, pods, {}); // the quota is gone
+  assert.match(d.cpu(), /unlimited/);
+  const last = d.cpu();
+  syncLimitHints(d.root, [], me); // the Pod is gone
+  assert.equal(d.cpu(), last);
+  syncLimitHints({ querySelector: () => null }, pods, me); // no dialog, or another one
+  syncLimitHints(null, pods, me);
+});
+
+test("the dialog of a new Pod follows the quota", () => {
+  const d = dialog("");
+  syncLimitHints(d.root, [], { max_total_cpus: 2 });
+  assert.match(d.cpu(), /what your quota leaves/);
 });

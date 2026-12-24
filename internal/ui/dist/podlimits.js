@@ -35,3 +35,17 @@ export function limitHint(pod, me, resource) {
   const cap = quotaCapText(pod, resource);
   return cap ? `${limitRule(pod, me, resource)}. ${cap}.` : limitRule(pod, me, resource);
 }
+
+// syncLimitHints brings the hints of an open settings dialog up to date. It changes their
+// text and nothing else, so what the user types, and the focus, stay as they are.
+export function syncLimitHints(root, pods, me) {
+  const form = root && root.querySelector('form[data-form="pod"]');
+  if (!form) return;
+  const id = form.dataset.podId || "";
+  const pod = id ? (pods || []).find((p) => p.id === id) : {};
+  if (!pod) return;
+  for (const el of form.querySelectorAll("[data-limit-hint]")) {
+    const text = limitHint(pod, me, el.dataset.limitHint);
+    if (el.textContent !== text) el.textContent = text;
+  }
+}

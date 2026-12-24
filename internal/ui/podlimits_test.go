@@ -10,11 +10,17 @@ import (
 )
 
 // TestPodLimitsModuleNodeTests runs web/podlimits.test.mjs (node --test), and checks that
-// the embedded app.js shows its hints at the limit fields of the Pod settings.
+// the embedded app.js shows its hints at the limit fields of the Pod settings, and keeps
+// them up to date.
 func TestPodLimitsModuleNodeTests(t *testing.T) {
 	for path, wants := range map[string][]string{
 		"/podlimits.js": {"quota_cpu_cap", "quota_memory_cap_mb"},
-		"/app.js":       {`from "/podlimits.js";`, `esc(limitHint(p, me, "cpu"))`, `esc(limitHint(p, me, "memory"))`},
+		"/app.js": {`from "/podlimits.js";`,
+			`<span data-limit-hint="cpu">${esc(limitHint(p, me, "cpu"))}</span>`,
+			`<span data-limit-hint="memory">${esc(limitHint(p, me, "memory"))}</span>`,
+			"    pod.vm_status = p;\n    syncPodSettingsHints();", // an event
+			`"account_quota_updated":
+      void refreshMeSilent();`},
 	} {
 		rec := httptest.NewRecorder()
 		Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))

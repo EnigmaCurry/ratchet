@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -190,5 +192,68 @@ func TestQuotaRefusalNamesPodsToTheirOwnerOnly(t *testing.T) {
 			t.Errorf("terminal, owner %s: %+v", owner, m)
 		}
 		wsReadClose(t, br)
+	}
+}
+
+// TestQuotaChangeReachesOpenPages: the user's pages hear of a new quota, nobody else's, and
+// the members of the user's own Pods what it is to those.
+func TestQuotaChangeReachesOpenPages(t *testing.T) {
+	b := newBootAPI(t)
+	ctx := context.Background()
+	if _, err := b.st.EnsureUser(ctx, "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	// A Pod of someone else that the owner is a member of has another quota.
+	if _, err := b.st.CreatePod(ctx, model.Pod{ID: "p2", Slug: "p2", OwnerUserID: "u-outsider", CreatedBy: "u-outsider", SandboxImage: "ratchet-sandbox:latest"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.SetPodMember(ctx, "p2", "u-owner", model.PodRoleEditor); err != nil {
+		t.Fatal(err)
+	}
+	b.sb.quotaCPUs = 1.5
+	_, owners, stop := b.hub.SubscribeClient("u-owner")
+	defer stop()
+	_, others, stop2 := b.hub.SubscribeClient("u-outsider")
+	defer stop2()
+	put := func(body string) {
+		b.do("admin", http.MethodPut, "/api/admin/users/u-owner", body, http.StatusOK)
+	}
+	// until reads the events up to the one that says the last change is through.
+	until := func(events <-chan model.SSEEvent, last func(model.SSEEvent) bool) (seen []string) {
+		deadline := time.After(10 * time.Second)
+		for {
+			select {
+			case ev := <-events:
+				if last(ev) {
+					return seen
+				}
+				if ev.Type == "account_quota_updated" || ev.Type == "pod_vm_status" {
+					seen = append(seen, ev.Type+" "+ev.PodID)
+				}
+			case <-deadline:
+				t.Fatalf("only %v", seen)
+			}
+		}
+	}
+	status := func(ev model.SSEEvent) bool {
+		st, ok := ev.Payload.(model.PodVMStatus)
+		return ok && ev.PodID == "p1" && st.QuotaCPUCap == 1.5
+	}
+	for _, body := range []string{`{"max_total_cpus":2}`, `{"max_total_memory_mb":1024}`, `{"max_total_cpus":0,"max_total_memory_mb":0}`} {
+		put(body)
+		if seen := until(owners, status); !slices.Equal(seen, []string{"account_quota_updated "}) {
+			t.Errorf("%s: the owner saw %v before the status of p1", body, seen)
+		}
+	}
+	put(`{"max_total_cpus":0,"display_name":"Same quota"}`)
+	b.hub.Publish(model.SSEEvent{Type: "test_end"})
+	end := func(ev model.SSEEvent) bool { return ev.Type == "test_end" }
+	if seen := until(owners, end); len(seen) != 0 {
+		t.Errorf("the quota is the same, but the owner saw %v", seen)
+	}
+	for _, ev := range until(others, end) {
+		if ev != "pod_vm_status p1" { // the bare hub does not know the members
+			t.Errorf("someone else saw %q", ev)
+		}
 	}
 }
