@@ -1842,3 +1842,6 @@ Ratchet also ships a rootless-Podman deployment (`RATCHET_RUNTIME=podman` in
   API using `NanoCpus` (mapped to `CpuPeriod`/`CpuQuota`) and
   `Memory`/`MemorySwap`, the same as the Docker backend; on Podman the crypt
   helper is capped to the Pod's CPU limit too.
+  The Pod settings dialog sends only the limits and other settings that were changed in it, so
+  that it does not undo what another window saved since it was opened
+  (`leaveOutUnchangedPodFields`).

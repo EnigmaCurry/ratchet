@@ -19466,6 +19466,7 @@ function openPodModal(existing, opts = {}) {
       void refreshPodMatrixBlock(p.id);
       const form = root.querySelector("form");
       if (form) {
+        form._podOpened = { egress_policy: p.egress_policy, bash_approval_policy: p.bash_approval_policy };
         form.addEventListener(
           "invalid",
           (ev) => {
@@ -27217,6 +27218,35 @@ function collectPod(form) {
   return out;
 }
 
+// The settings of a Pod that the server keeps when they are not named, and those it
+// must be told, each with its field in the settings dialog.
+const POD_FIELDS_KEPT = {
+  cpu_limit: "cpu_limit", memory_limit_mb: "memory_limit_mb", idle_reap_seconds: "idle_reap_seconds", sandbox_image: "sandbox_image",
+  auto_lock_seconds: "auto_lock_hours", ssh_enabled: "ssh_enabled", speech_enabled: "speech_enabled", env: "env",
+};
+const POD_FIELDS_NEEDED = {
+  display_name: "display_name", privileged: "privileged", allow_privileged_messages: "allow_privileged", allowed_privileged_pods: "allowed_privileged_pods",
+};
+
+// leaveOutUnchangedPodFields takes from body what the user did not change in this dialog:
+// another window can have saved newer values since it was opened. Of what the server must
+// be told, latest (the Pod as this page knows it now) has the value. A field that was sent
+// once is sent again, since a save that failed can have been stored.
+function leaveOutUnchangedPodFields(body, form, latest) {
+  const sent = (form._podSent = form._podSent || new Set());
+  const unchanged = (name) => {
+    const el = form.querySelector(`[name="${name}"]`);
+    if (!el || sent.has(name)) return false;
+    if (el.type === "checkbox" ? el.checked === el.defaultChecked : el.value === el.defaultValue) return true;
+    sent.add(name);
+    return false;
+  };
+  for (const [key, name] of Object.entries(POD_FIELDS_KEPT)) if (unchanged(name)) delete body[key];
+  for (const [key, name] of Object.entries(POD_FIELDS_NEEDED)) {
+    if (unchanged(name) && latest && latest[key] !== undefined) body[key] = latest[key];
+  }
+}
+
 function collectBot(form) {
   const fd = new FormData(form);
   const get = (k) => String(fd.get(k) || "").trim();
@@ -27329,6 +27359,8 @@ async function savePod(form) {
     return;
   }
   const existing = podId && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podId) : null;
+  if (podId) leaveOutUnchangedPodFields(body, form, existing);
+  const opened = (form && form._podOpened) || existing || {}; // the policies that the dialog showed at first
   const fwModeSel = form && typeof form.querySelector === "function" ? form.querySelector("#pod-firewall-mode-select") : null;
   const modalEl = (form && typeof form.closest === "function" && form.closest(".modal")) || $("#modal-root");
   const fwErrEl =
@@ -27378,7 +27410,7 @@ async function savePod(form) {
       return;
     }
     setFwError("");
-    const prevCanon = canonicalizePodEgressPolicyForDiff(existing ? existing.egress_policy : null);
+    const prevCanon = canonicalizePodEgressPolicyForDiff(opened.egress_policy);
     const nextCanon = canonicalizePodEgressPolicyForDiff(check.policy);
     if (fwApplyPending || JSON.stringify(nextCanon) !== JSON.stringify(prevCanon)) {
       body.egress_policy = check.policy;
@@ -27404,8 +27436,9 @@ async function savePod(form) {
       baErrEl.textContent = "";
       baErrEl.hidden = true;
     }
-    const policy = bashApprovalPolicyToSave(baCheck.policy, existing ? existing.bash_approval_policy : null, baModeSel.dataset.chosen === "1");
+    const policy = bashApprovalPolicyToSave(baCheck.policy, opened.bash_approval_policy, baModeSel.dataset.chosen === "1" || Boolean(form._podBashSent));
     if (policy) {
+      form._podBashSent = true; // like _podSent
       body.bash_approval_policy = policy;
       bashApprovalChanged = true;
     }

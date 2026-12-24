@@ -234,7 +234,7 @@ test("a mode the owner chose is sent, also when the page knows it already", () =
   assert.equal(bashApprovalPolicyToSave({ mode: "off", rules: [] }, null, false), undefined);
   // The dialog says when the owner chose one.
   assert.match(appJS, /modeSel\.addEventListener\("change", \(\) => \{\s*modeSel\.dataset\.chosen = "1";/);
-  assert.match(appJS, /bashApprovalPolicyToSave\(baCheck\.policy, [^;]*, baModeSel\.dataset\.chosen === "1"\);/);
+  assert.match(appJS, /bashApprovalPolicyToSave\(baCheck\.policy, [^;]*, baModeSel\.dataset\.chosen === "1" /);
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {
