@@ -1680,3 +1680,69 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 		t.Errorf("%d checked, %d late loads", checked, lates)
 	}
 }
+
+// TestFailedFirewallLoadIsTriedAgain: after a load that failed, the next use loads the same
+// policy, which stays stored when it cannot be taken back.
+func TestFailedFirewallLoadIsTriedAgain(t *testing.T) {
+	c := newFirewallCase(t, &model.PodEgressPolicy{Mode: model.EgressModeStandard})
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	c.stored.EgressPolicy = strict
+	c.f.mu.Lock()
+	c.f.nftFailErr = "no memory"
+	c.f.mu.Unlock()
+	if _, _, err := c.m.ApplyPodFirewall(context.Background(), c.stored); err == nil {
+		t.Fatal("no error")
+	}
+	c.f.mu.Lock()
+	c.f.nftFailErr = ""
+	c.f.mu.Unlock()
+	if _, has, _ := c.has(strict); has {
+		t.Fatal("loaded")
+	}
+	c.use()
+	if _, has, _ := c.has(strict); !has {
+		t.Error("the container has not the stored policy after a use")
+	}
+}
+
+// TestTakenBackFirewallHasALimit: applying a restored policy has 30 seconds, from when it has
+// the Pod.
+func TestTakenBackFirewallHasALimit(t *testing.T) {
+	c := newFirewallCase(t, &model.PodEgressPolicy{Mode: model.EgressModeStrict})
+	asked := 0
+	c.m.SetPodLookup(func(ctx context.Context, _ string) (model.Pod, error) {
+		asked++
+		if end, ok := ctx.Deadline(); !ok || time.Until(end) > 30*time.Second {
+			t.Errorf("ends at %v (%v)", end, ok)
+		}
+		return c.stored, nil
+	})
+	if _, err := c.m.PodFirewallTakenBack(context.Background(), c.stored, nil); err != nil || asked != 1 {
+		t.Error(asked, err)
+	}
+}
+
+// TestTakenBackFirewallLeavesALockedPod: the container of a Pod that is locked meanwhile goes,
+// so nothing is asked of the engine for it.
+func TestTakenBackFirewallLeavesALockedPod(t *testing.T) {
+	c := newFirewallCase(t, &model.PodEgressPolicy{Mode: model.EgressModeStrict})
+	keys := &fakeKeyring{deks: map[string][]byte{}}
+	c.m.SetKeyring(keys)
+	c.stored.Encrypted = true
+	var asked atomic.Int32
+	c.f.mu.Lock()
+	c.f.requestHook = func(string, string) int { asked.Add(1); return 0 }
+	c.f.mu.Unlock()
+	for _, locked := range []bool{true, false} {
+		if !locked {
+			keys.deks[c.stored.ID] = make([]byte, 32)
+		}
+		asked.Store(0)
+		if reset, err := c.m.PodFirewallTakenBack(context.Background(), c.stored, nil); reset || err != nil {
+			t.Error(reset, err)
+		}
+		if n := asked.Load(); (n == 0) != locked {
+			t.Errorf("locked %v: %d requests", locked, n)
+		}
+	}
+}
