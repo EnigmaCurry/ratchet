@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // The rules editor (web/bash-approval.js) reads the words of an allow rule with the
@@ -101,10 +103,16 @@ func webSettingsCommands() map[string]webSettings {
 
 func TestTablesParityWithWeb(t *testing.T) {
 	interpreters := map[string]string{"all": whitelistedInterpreters, "withCommands": strings.Join(slices.Sorted(maps.Keys(subcommandInterpreters)), " ")}
+	var folders []string
+	for _, dir := range model.PodPathDirs {
+		if !strings.HasPrefix(dir, model.PodHome+"/") {
+			folders = append(folders, dir+"/")
+		}
+	}
 	schemes := slices.Sorted(maps.Keys(gitURLSchemes))
 	for name, want := range map[string]any{
 		"OPTION_TABLES": webOptionTables(), "GLOBAL_OPTIONS": webGlobalOptions(), "COMMAND_TABLES": webCommandTables(), "SETTINGS_COMMANDS": webSettingsCommands(),
-		"PROGRAM_ALIASES": programAliases, "INTERPRETERS": interpreters, "GIT_URL_SCHEMES": schemes,
+		"PROGRAM_ALIASES": programAliases, "INTERPRETERS": interpreters, "GIT_URL_SCHEMES": schemes, "PROGRAM_FOLDERS": folders, "VERSIONED_INTERPRETER": versionedInterpreter.String(),
 	} {
 		got := reflect.New(reflect.TypeOf(want))
 		jsConstant(t, name, got.Interface())
@@ -172,7 +180,7 @@ func TestEveryAskingRuleIsMarked(t *testing.T) {
 	for prog, subs := range startingSubcommands {
 		add(prog, subs)
 	}
-	for _, prog := range strings.Fields(whitelistedInterpreters + " exit return printf echo cd true ls make git-lfs scalar npx env docker podman gh go cargo rg fd cp ed crontab apt curl") {
+	for _, prog := range strings.Fields(whitelistedInterpreters + " exit return printf echo cd true ls make git-lfs scalar npx env docker podman gh go cargo rg fd cp ed crontab apt curl perl5.40-x86_64-linux-gnu cpan5.40-x86_64-linux-gnu cpan python3.13") {
 		add(prog, "")
 	}
 	for alias, prog := range programAliases {

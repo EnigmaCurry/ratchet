@@ -430,6 +430,9 @@ export const OTHER_SPELLINGS = Object.freeze([
   "^(.+)-[0-9][0-9.]*$",
   "^(.*[^-.0-9])[-.]?[0-9][0-9.]*$",
 ]);
+// VERSIONED_INTERPRETER is versionedInterpreter in Go, compared by a test.
+export const VERSIONED_INTERPRETER = Object.freeze("^(python|python2|python3|pypy|pypy3|node|nodejs|js|bun|perl|ruby|php|lua|luajit|awk|gawk|mawk|nawk|deno|cpan)[-.]?[0-9].*$");
+const versionedInterpreter = new RegExp(VERSIONED_INTERPRETER);
 const otherSpellings = OTHER_SPELLINGS.map((s) => new RegExp(s));
 
 // usualProgramName leaves out a target, a variant and a version, like usualName in Go.
@@ -442,6 +445,8 @@ function usualProgramName(name) {
       const m = spelling.exec(names[i]);
       if (m && !names.includes(m[1])) names.push(m[1]);
     }
+    const m = name.endsWith("-config") ? null : versionedInterpreter.exec(names[i]);
+    if (m && !names.includes(m[1])) names.push(m[1]);
   }
   return /^(.+-)?ar(-[0-9][0-9.]*)?$/.test(name) ? "ar" : name;
 }
@@ -628,7 +633,8 @@ function wordsAsk(prog, args, ends) {
 }
 
 // alwaysAsks returns the part of an allow rule that makes every command it matches
-// ask, or "". Only whole words count: "pipx run*" also matches "pipx runpip". When
+// ask, or "": "X alone" when more words behind X could make it run. Only whole
+// words count: "pipx run*" also matches "pipx runpip". When
 // in doubt it returns "", because a missing mark does less harm than a wrong one.
 // Nobody reads the words of sed and find here, nor the tests of test and [.
 function alwaysAsks(pattern) {
@@ -647,7 +653,8 @@ function alwaysAsks(pattern) {
   const n = wordsAsk(usual, args, ruleStart(pattern) === null);
   if (n === null) return "";
   const what = [prog, ...args.slice(0, n)].map((w) => w || "''").join(" ");
-  return wordsAsk(usual, args.slice(0, n), true) === null ? `${what} with more words behind it` : what; // git stash -- runs alone
+  if (wordsAsk(usual, args.slice(0, n), true) === null) return `${what} with more words behind it`; // git stash -- runs alone
+  return wordsAsk(usual, args, false) === null ? `${what} alone` : what; // python3 a.py runs
 }
 
 // reachesSubcommand is like the function of that name in Go: true when the words have
@@ -805,6 +812,9 @@ function settingsConfigured(c, sub, rest) {
   return false;
 }
 
+// The folders of a Pod's PATH outside its home (PodPathDirs in Go, compared by a test).
+export const PROGRAM_FOLDERS = Object.freeze(["/usr/local/sbin/", "/usr/local/bin/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"]);
+
 // writerRuleNote explains an allow rule with a wildcard that matches commands which
 // can write files or start a program: for those the gate wants a rule without
 // wildcards.
@@ -812,7 +822,9 @@ export function writerRuleNote(rule) {
   if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule) || noEffectRuleNote(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
-  if (ALWAYS_ASK_COMMANDS.includes(start)) return `Does not apply to ${start} itself: it always asks, and no rule can allow it.`;
+  const itself = ALWAYS_ASK_COMMANDS.includes(start) ? `Does not apply to ${start} itself: it always asks, and no rule can allow it.` : "";
+  if (itself && start.includes(" ")) return itself;
+  const inFolder = PROGRAM_FOLDERS.some((folder) => folder.startsWith(start)); // /usr/b*
   // The gate goes by the name of the program, without its folder.
   const reaches = (name) => `${name} `.startsWith(start) || start.startsWith(`${name} `);
   start = start.replace(/^[^ ]*\//, "").replace(/^[^ ]+(?= )/, usualProgramName);
@@ -820,22 +832,32 @@ export function writerRuleNote(rule) {
   // Options and empty words in front of the subcommand. For go and cargo an empty
   // word is a subcommand itself, unless an option is in front of it.
   if (!/^(go|cargo)  /.test(start)) {
-    start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
+    start = start
+      .replace(/^(go|cargo) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ") // cargo +nightly
+      .replace(/^(git|hub|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|-[^ ]*(?: |$)| )+/, "$1 ");
   }
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
   const [, ...behind] = start.split(" ");
-  const settings = prog ? settingsNoteName(prog, behind.slice(0, -1), behind.at(-1) ?? "") : null;
+  const settings = settingsNoteName(prog, behind.slice(0, -1), behind.at(-1) ?? "");
   const strong = "Does not apply to commands that can write files, change settings or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
-  const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards. No rule can allow a command that always asks (such as npx or git stash drop).";
+  const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files, change settings or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards. No rule can allow a command that always asks (such as npx or git stash drop).";
   const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
   const begins = (name) => start.startsWith(`${name} `);
-  if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args)) || settings?.all) return strong;
+  if (!prog) {
+    // The wildcard stands in the name of the program, so the rule is about no single one.
+    const listed = [...WRITER_COMMANDS, ...FORM_COMMANDS, ...settingsPrograms];
+    const name = usualProgramName(start.replace(/[-.]?[0-9.]*$/, "")); // mise-1.2*
+    return inFolder || listed.some((n) => reaches(n) || (name !== "" && n.split(" ")[0] === name))
+      ? `${itself} ${broad}`.trim()
+      : itself || null;
+  }
+  if (WRITER_COMMANDS.some(begins) || needsExactRule(prog, args) || settings?.all) return strong;
   if (/^cargo (?:[^ -][^ ]* )*-- /.test(start)) return null; // the rest is for the program that cargo runs
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
   if (settings && settings.name !== prog) return weak(settings.name);
   if (WRITER_COMMANDS.some(reaches)) return broad;
-  const part = settings?.name || FORM_COMMANDS.find(reaches) || (prog ? "" : settingsPrograms.find(reaches));
+  const part = settings?.name || FORM_COMMANDS.find(reaches);
   return part ? weak(part) : null;
 }
 

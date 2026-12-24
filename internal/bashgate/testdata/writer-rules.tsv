@@ -83,6 +83,10 @@ mark	kubectl kustomize *	kubectl kustomize . -o f
 -	gh issue list *
 -	gh -R o/r pr *
 mark	fd *	fd . -x touch a
+mark	/usr/bin*	/usr/bin/cp a b
+mark	mise-1.2*	mise-1.2.3 trust
+mark	ru*	rustup default x
+mark	kubectl +x *	kubectl +x get po --profile=cpu
 mark	fd*	fd . -x touch a
 mark	rg --pre *	rg --pre ./x a
 mark	rg foo *	rg foo --pre=./x
