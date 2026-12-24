@@ -36,6 +36,8 @@ var untoldSSHValues = []string{
 	// a variable that can become more options
 	"ssh -p $PORT", "ssh -l $USER", "ssh -p${PORT}", `ssh -l $USER -p "$PORT"`, "ssh -o User=$USER", `ssh -o "User=bob" -o Port=$P`, `ssh -p "22"$X`, "ssh -v bob@$H", "ssh -p $(cat f)", "ssh -p ${P:-22}", `ssh -p "$P" $@ $X`, "ssh $@", "ssh -p $1",
 	`ssh -o ProxyCommand="ssh -F ~/c -W %h:%p -l $USER jump"`, "sh -c 'ssh -F cfg $*'", `sh -c "ssh -p \"$PORT\""`, `sh -c "ssh -p \$PORT"`, `ssh -o ProxyCommand="nc $X %h %p"`, "ssh $HOME$X", "ssh -p `echo 1`",
+	// a command, also in double quotes and with a value that names no file
+	`ssh -p "$(perl -e 'print 22')"`, "ssh -l \"`id -un`\"", `sh -c 'ssh -p "$(cat port)" "$@"'`,
 	// a variable, a wildcard or a token in an assignment
 	"LD_PRELOAD=$LIB ssh", "LD_LIBRARY_PATH=$D ssh", "PATH=$P ssh", "SSH_ASKPASS=$S ssh", `SSH_AUTH_SOCK="$S" ssh`, "LC_ALL=$LANG ssh -F cfg", "env LD_PRELOAD=$LIB ssh", "A=%h ssh", "A=a* ssh", "exec env A=1 B=\"$X\" ssh",
 	// its own $HOME and $PWD
