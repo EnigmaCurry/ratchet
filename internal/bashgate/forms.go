@@ -93,7 +93,7 @@ var optionFormTables = map[string]optionForms{
 	"gprof":        {kind: classWriter, short: "s", valued: "AbCdeEfFIJkmnNOpPqQ", long: "--sum"},
 	"journalctl":   {kind: classWriter, long: "--cursor-file --rotate --vacuum-size --vacuum-time --vacuum-files"},
 	"eslint":       {kind: classWriter, short: "o", valued: "cf", long: "--fix --output-file"},
-	"yq":           {kind: classWriter, short: "is", valued: "opI", long: "--inplace --in-place --split-exp"}, // both programs of that name
+	"yq":           {kind: classWriter, short: "is", valued: "opI", long: "--inplace --in-place --split-exp --split-exp-file"}, // both programs of that name
 	"setterm":      {kind: classWriter, long: "dump append", single: true},
 	"openssl": {kind: classWriter, single: true, starts: true,
 		long:  "out reqout respout keyout sess_out keylogfile writerand CAcreateserial CAserial certsout certout cacertsout extracertsout chainout srvcertout new x509 precert secret config engine msgfile provider-path",

@@ -221,7 +221,7 @@ export const FORM_OPTIONS = Object.freeze({
   "setterm": "-dump --dump -append --append",
   "ss": "-D -K --diag --kill",
   "tree": "-o -R --output",
-  "yq": "-i -s --inplace --in-place --split-exp",
+  "yq": "-i -s --inplace --in-place --split-exp --split-exp-file",
 });
 
 // The other way around: a form of these programs is one of those unless its options
