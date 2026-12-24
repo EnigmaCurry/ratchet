@@ -557,6 +557,9 @@ var fileWriters = func() map[string]bool {
 // one any word counts, and so does any that is not fixed text. (git and
 // kubectl ask for those by themselves.)
 func writesFiles(prog string, words []parsedWord) cardtext.Text {
+	if how := changesSettings(prog, words); how != none {
+		return how
+	}
 	switch prog {
 	case "git":
 		if at := findCLISubcommandIndex(prog, words); at >= 0 && at < len(words) {
@@ -607,7 +610,10 @@ func writesFiles(prog string, words []parsedWord) cardtext.Text {
 // covers the whole call: it is a writer, whatever its arguments are, except a curl
 // that only prints, or has a form that starts a program.
 func asksAlone(prog string, words []parsedWord) cardtext.Text {
-	how := none
+	how := changesSettings(prog, words)
+	if how != none {
+		return how
+	}
 	if prog == "curl" {
 		how = hasOutputForm(prog, words, transportOptionAllowLists[prog])
 	} else {

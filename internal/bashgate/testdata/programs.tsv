@@ -534,8 +534,8 @@ ping	plain	iputils-ping	image
 ping4	plain	iputils-ping	image
 ping6	plain	iputils-ping	image
 pinky	plain	coreutils	image
-pip	plain	python3-pip	image	package manager
-pip3	plain	python3-pip	image	package manager
+pip	tabled	python3-pip	image	package manager; config writes its settings
+pip3	tabled	python3-pip	image	package manager; config writes its settings
 pivot_root	asks	util-linux	image
 pkill	plain	procps	image
 pl2pm	writer	perl	image

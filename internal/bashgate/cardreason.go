@@ -82,6 +82,16 @@ var knownNames = func() map[string]bool {
 			}
 		}
 	}
-	m["go"], m["cargo"] = true, true
+	for name, c := range settingsCommands {
+		m[name] = true
+		for _, subs := range []string{c.writes, c.config} {
+			for _, sub := range strings.Split(subs, ", ") {
+				m[name+" "+sub] = true
+			}
+		}
+	}
+	for _, name := range []string{"go", "go env -w", "go env -u", "cargo", "ed", "sponge"} {
+		m[name] = true
+	}
 	return m
 }()
