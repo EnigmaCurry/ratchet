@@ -601,6 +601,9 @@ func (f *fakeStore) ListPods(ctx context.Context) ([]model.Pod, error) { return 
 func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
 	return pod, nil
 }
+func (f *fakeStore) EditPod(context.Context, string, func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	return before, after, model.ErrNotFound
+}
 func (f *fakeStore) SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (model.Pod, error) {
 	return model.Pod{ID: podID, SandboxImage: image, SandboxImageSetBy: setBy}, nil
 }

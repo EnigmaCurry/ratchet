@@ -936,3 +936,275 @@ func TestFirewallSidecarPullsOperatorImageWhenAbsent(t *testing.T) {
 		t.Errorf("sidecar = %+v, want one from ratchet-sandbox:admin", fw)
 	}
 }
+
+// TestStoredFirewallHolds: who has an older copy of the Pod does not undo a change of its
+// firewall policy, neither a turn that uses the container nor an earlier change that is
+// applied late, which is an error.
+func TestStoredFirewallHolds(t *testing.T) {
+	ctx := context.Background()
+	with := func(pod model.Pod, mode string) model.Pod {
+		pod.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
+		return pod
+	}
+	for _, unreadable := range []bool{false, true} {
+		m, _ := newTestManager(t, "", nil)
+		old := with(testPod("a"), model.EgressModeStandard)
+		stored, broken := old, error(nil)
+		m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+		offline := func(what string, want bool) {
+			t.Helper()
+			if n, err := m.docker.InspectNetwork(ctx, PodNetworkName(old)); err != nil || n.Internal != want {
+				t.Errorf("unreadable %v, %s: network %+v, %v; want internal %v", unreadable, what, n, err, want)
+			}
+			if got := m.getPodState(podKey(old)).pod.EgressPolicy; (got.Mode == model.EgressModeOffline) != want {
+				t.Errorf("unreadable %v, %s: known with %q", unreadable, what, got.Mode)
+			}
+		}
+		use := func(pod model.Pod) {
+			t.Helper()
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		use(old)
+		offline("at first", false)
+
+		stored = with(old, model.EgressModeOffline)
+		if _, reset, err := m.ApplyPodFirewall(ctx, stored); err != nil || !reset {
+			t.Fatal(reset, err)
+		}
+		if err := m.ResetPodVM(ctx, stored); err != nil {
+			t.Fatal(err)
+		}
+		if unreadable {
+			broken = errors.New("the disk is full")
+		}
+		use(old)
+		offline("the turn's next call", true)
+		want := model.ErrFirewallChanged
+		if unreadable {
+			want = broken
+		}
+		if live, reset, err := m.ApplyPodFirewall(ctx, old); !errors.Is(err, want) || live || reset {
+			t.Errorf("unreadable %v: an earlier change, applied late: live %v, reset %v, %v", unreadable, live, reset, err)
+		}
+		use(old)
+		offline("after that", true)
+	}
+}
+
+// TestUnreadFirewallIsWarnedAbout: while the stored policy was never read, each use of the
+// Pod goes by the caller's and says so in the log, with the Pod's name, also if the request
+// was given up. Once it was read, that one holds.
+func TestUnreadFirewallIsWarnedAbout(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("a")
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	stored, broken := pod, errors.New("the disk is full")
+	stored.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+	logged := captureLog(t)
+	warned := func(what string, want int) {
+		t.Helper()
+		n := 0
+		for line := range strings.Lines(logged()) {
+			if strings.Contains(line, "[WARN]") && strings.Contains(line, `"`+podKey(pod)+`"`) && strings.Contains(line, "can be older than it") && strings.Contains(line, broken.Error()) {
+				n++
+			}
+		}
+		if n != want {
+			t.Errorf("%s: %d warnings, want %d:\n%s", what, n, want, logged())
+		}
+	}
+	mode := func(what string, internal bool) {
+		t.Helper()
+		if n, err := m.docker.InspectNetwork(ctx, PodNetworkName(pod)); err != nil || n.Internal != internal {
+			t.Errorf("%s: network %+v, %v; want internal %v", what, n, err, internal)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		warned("a use", i)
+		mode("a use", false)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = m.EnsurePodResources(gone, pod)
+	warned("a use that was given up", 3)
+
+	failure := broken
+	broken = nil
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	mode("read at last", true)
+	broken = failure
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	mode("unreadable again", true)
+	warned("unreadable again", 3)
+	if !strings.Contains(logged(), "the one read last is used") {
+		t.Errorf("not said:\n%s", logged())
+	}
+}
+
+// TestFirewallNotAppliedWithoutTheStore: a change whose policy cannot be compared with what is
+// stored is an error and changes nothing, never a success for the policy read last.
+func TestFirewallNotAppliedWithoutTheStore(t *testing.T) {
+	ctx := context.Background()
+	for _, running := range []bool{true, false} {
+		m, _ := newTestManager(t, "", nil)
+		pod := testPod("a")
+		pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+		stored, broken := pod, error(nil)
+		m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+		if running {
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stored.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+		broken = errors.New("the disk is full")
+		if live, reset, err := m.ApplyPodFirewall(ctx, stored); !errors.Is(err, broken) || live || reset {
+			t.Errorf("running %v: live %v, reset %v, %v", running, live, reset, err)
+		}
+		broken = nil
+		if live, reset, err := m.ApplyPodFirewall(ctx, stored); err != nil || live || reset != running {
+			t.Errorf("running %v, readable again: live %v, reset %v, %v", running, live, reset, err)
+		}
+	}
+}
+
+// TestFirewallAppliesOnlyIfStored: a policy that differs from the stored one in no more than its
+// rules is not applied either.
+func TestFirewallAppliesOnlyIfStored(t *testing.T) {
+	ctx := context.Background()
+	strict := func(cidr string) *model.PodEgressPolicy {
+		return &model.PodEgressPolicy{Mode: model.EgressModeStrict, AllowRules: []model.EgressRule{{CIDR: cidr}}}
+	}
+	m, _ := newTestManager(t, "", nil)
+	stored := testPod("a")
+	stored.EgressPolicy = strict("192.0.2.1/32")
+	m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, nil })
+	if err := m.EnsurePodResources(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	ps := m.getPodState(podKey(stored))
+	before, other := ps.fwPolicyJSON, stored
+	other.EgressPolicy = strict("192.0.2.2/32")
+	if live, reset, err := m.ApplyPodFirewall(ctx, other); !errors.Is(err, model.ErrFirewallChanged) || live || reset || ps.fwPolicyJSON != before {
+		t.Errorf("other rules: live %v, reset %v, %v; applied %s", live, reset, err, ps.fwPolicyJSON)
+	}
+	if live, reset, err := m.ApplyPodFirewall(ctx, stored); err != nil || !live || reset {
+		t.Errorf("the stored one: live %v, reset %v, %v", live, reset, err)
+	}
+}
+
+// TestTakenBackFirewallIsNotTheOneReadLast: a policy that was stored and read, but could not be
+// applied, is not used while the store cannot be read. A newer one is.
+func TestTakenBackFirewallIsNotTheOneReadLast(t *testing.T) {
+	ctx := context.Background()
+	strict := func(cidrs ...string) *model.PodEgressPolicy {
+		p := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+		for _, cidr := range cidrs {
+			p.AllowRules = append(p.AllowRules, model.EgressRule{CIDR: cidr})
+		}
+		return p
+	}
+	before, failed, newer := strict("192.0.2.1/32"), strict("192.0.2.1/32", "192.0.2.2/32"), strict("192.0.2.3/32")
+	for _, tc := range []struct {
+		what           string
+		read           *model.PodEgressPolicy // last, before it is taken back
+		unread         bool                   // the store, when it is
+		stored, wanted *model.PodEgressPolicy
+	}{
+		{"readable", failed, false, before, before},
+		{"unreadable", failed, true, before, before},
+		{"readable, changed since", failed, false, newer, newer},
+		{"unreadable, changed since", newer, true, newer, newer},
+	} {
+		m, _ := newTestManager(t, "", nil)
+		pod := testPod("a")
+		stored, broken := pod, error(nil)
+		m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+		stored.EgressPolicy = tc.read
+		ps := m.getPodState(podKey(pod))
+		m.withStoredFirewallLocked(ctx, ps, pod)
+		stored.EgressPolicy = tc.stored
+		if tc.unread {
+			broken = errors.New("the disk is full")
+		}
+		pod.EgressPolicy = before
+		m.PodFirewallTakenBack(ctx, pod, failed)
+		broken = errors.New("the disk is full")
+		if got := m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy; !model.EqualEgressPolicy(got, tc.wanted) {
+			t.Errorf("%s: %+v is used, want %+v", tc.what, got, tc.wanted)
+		}
+	}
+}
+
+// TestUnreadFirewallIsTheStricter: of the policy read last and the caller's, a use takes the
+// one with the stricter mode, and with the same mode the one read last. One that is invalid,
+// with which nothing starts, is the strictest.
+func TestUnreadFirewallIsTheStricter(t *testing.T) {
+	ctx := context.Background()
+	policy := func(mode string) *model.PodEgressPolicy {
+		if mode == "" {
+			return nil
+		}
+		return &model.PodEgressPolicy{Mode: mode}
+	}
+	order := []string{"", model.EgressModeStandard, model.EgressModeStrict, model.EgressModeOffline}
+	for i, last := range order {
+		for j, caller := range order {
+			m, _ := newTestManager(t, "", nil)
+			pod := testPod("a")
+			broken := error(nil)
+			m.SetPodLookup(func(context.Context, string) (model.Pod, error) {
+				stored := pod
+				stored.EgressPolicy = policy(last)
+				return stored, broken
+			})
+			ps := m.getPodState(podKey(pod))
+			m.withStoredFirewallLocked(ctx, ps, pod)
+			broken = errors.New("the disk is full")
+			pod.EgressPolicy = policy(caller)
+			got, _ := model.NormalizeAndValidateEgressPolicy(m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy)
+			if want := order[max(i, j, 1)]; got.Mode != want {
+				t.Errorf("read last %q, caller's %q: %q, want %q", last, caller, got.Mode, want)
+			}
+		}
+	}
+	for _, modes := range [][2]string{{"unknown", model.EgressModeOffline}, {model.EgressModeOffline, "unknown"}} {
+		m, _ := newTestManager(t, "", nil)
+		pod := testPod("a")
+		broken := error(nil)
+		pod.EgressPolicy = policy(modes[0])
+		last := pod
+		m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return last, broken })
+		ps := m.getPodState(podKey(pod))
+		m.withStoredFirewallLocked(ctx, ps, pod)
+		broken = errors.New("the disk is full")
+		pod.EgressPolicy = policy(modes[1])
+		if got := m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy; got.Mode != "unknown" {
+			t.Errorf("read last %q, caller's %q: %q", modes[0], modes[1], got.Mode)
+		}
+	}
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("a")
+	broken := error(nil)
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStrict, AllowRules: []model.EgressRule{{CIDR: "192.0.2.1/32"}}}
+	last := pod
+	m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return last, broken })
+	ps := m.getPodState(podKey(pod))
+	m.withStoredFirewallLocked(ctx, ps, pod)
+	broken = errors.New("the disk is full")
+	pod.EgressPolicy = policy(model.EgressModeStrict)
+	if got := m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy; len(got.AllowRules) != 1 {
+		t.Errorf("the same mode: %+v, want the one read last", got)
+	}
+}

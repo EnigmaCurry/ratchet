@@ -155,9 +155,9 @@ func (s *countStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
 	s.step()
 	return s.failingClearStore.GetPod(ctx, id)
 }
-func (s *countStore) UpdatePod(ctx context.Context, p model.Pod) (model.Pod, error) {
+func (s *countStore) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
 	s.step()
-	return s.failingClearStore.UpdatePod(ctx, p)
+	return s.failingClearStore.EditPod(ctx, id, edit)
 }
 func (s *countStore) CreateBot(ctx context.Context, p model.Bot) (model.Bot, error) {
 	s.step()

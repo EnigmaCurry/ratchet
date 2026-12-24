@@ -187,9 +187,10 @@ func (m *memSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save fu
 func (m *memSandbox) ApplyPodFirewall(context.Context, model.Pod) (bool, bool, error) {
 	return false, false, nil
 }
-func (m *memSandbox) KillPodPID(context.Context, model.Pod, int, string) error  { return nil }
-func (m *memSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }
-func (m *memSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
+func (m *memSandbox) PodFirewallTakenBack(context.Context, model.Pod, *model.PodEgressPolicy) {}
+func (m *memSandbox) KillPodPID(context.Context, model.Pod, int, string) error                { return nil }
+func (m *memSandbox) ResetPodVM(context.Context, model.Pod) error                             { return nil }
+func (m *memSandbox) RemovePodResources(context.Context, model.Pod, bool) error               { return nil }
 func (m *memSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldName, newName string) error {
 	if oldName == "" || newName == "" || oldName == newName {
 		return nil

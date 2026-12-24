@@ -65,8 +65,8 @@ func (s errStore) GetMatrixLink(context.Context, string) (model.MatrixLink, erro
 	return model.MatrixLink{}, s.b.err()
 }
 
-func (s errStore) UpdatePod(context.Context, model.Pod) (model.Pod, error) {
-	return model.Pod{}, s.b.err()
+func (s errStore) EditPod(context.Context, string, func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	return before, after, s.b.err()
 }
 
 func newErrorBench(t *testing.T) (b *errorBench, bot model.Bot) {

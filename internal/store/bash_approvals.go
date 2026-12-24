@@ -224,8 +224,7 @@ func (s *SQLiteStore) migrateBashApprovalPolicy(ctx context.Context, podID strin
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE pods SET bash_approval_policy = ? WHERE id = ?`, sealed, podID)
-	return err
+	return s.replacePodColumn(ctx, podID, "bash_approval_policy", raw, sealed)
 }
 
 func (s *SQLiteStore) migrateBashApprovals(ctx context.Context, podID string, dek []byte) error {

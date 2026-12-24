@@ -22,6 +22,10 @@ const DefaultAutoLockSeconds = 12 * 3600
 // workspace volume while its key is not unlocked in the Control Plane keyring.
 var ErrPodLocked = errors.New("pod workspace is locked")
 
+// ErrFirewallChanged is returned when a firewall policy is not applied because another one was
+// stored for the Pod since.
+var ErrFirewallChanged = errors.New("the firewall policy was changed by another request")
+
 // ErrEncryptedPodsUnavailable is returned (wrapped, with the reason) when an
 // encrypted Pod cannot be created, unlocked or booted on this container
 // host: SELinux is enabled there (the crypt helper's FUSE mount is untested
@@ -420,9 +424,6 @@ type Pod struct {
 	ExtraPackages      []string               `json:"extra_packages,omitempty"`
 	EgressPolicy       *PodEgressPolicy       `json:"egress_policy,omitempty"`
 	BashApprovalPolicy *PodBashApprovalPolicy `json:"bash_approval_policy,omitempty"`
-	// KeepLimits means that UpdatePod leaves the stored CPULimit and MemoryLimitMB as they
-	// are: these here were only read, and can be older.
-	KeepLimits bool `json:"-"`
 	// BashApprovalPolicyUnread means that BashApprovalPolicy says nothing about
 	// the stored policy: a locked encrypted Pod hides it. UpdatePod then leaves
 	// the stored policy as it is.
@@ -1406,6 +1407,9 @@ type SandboxManager interface {
 	// take the owner of a running Pod over their quota, or that the engine failed.
 	ChangePodLimits(ctx context.Context, pod Pod, save func(ctx context.Context) (Pod, error)) (Pod, error)
 	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)
+	// PodFirewallTakenBack says that the policy failed could not be applied, and that the one
+	// of pod is stored again.
+	PodFirewallTakenBack(ctx context.Context, pod Pod, failed *PodEgressPolicy)
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
 	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error
@@ -1609,7 +1613,11 @@ type Store interface {
 	ListPods(ctx context.Context) ([]Pod, error)
 	ListPodsForUser(ctx context.Context, userID string) ([]Pod, error)
 	CountPodsByOwner(ctx context.Context, ownerUserID string) (int, error)
-	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
+	// EditPod writes the settings that edit names, and no others. edit gets the Pod as it
+	// is stored at that moment, and nothing changes it before the write; edit must not call
+	// the store. An error of edit is returned, and nothing is written. before is the Pod
+	// that edit got, after what is stored then.
+	EditPod(ctx context.Context, podID string, edit func(current Pod) (PodChange, error)) (before, after Pod, err error)
 	SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (Pod, error)
 	DeletePod(ctx context.Context, id string) error
 	IsPodPrivilegedActive(podID string) bool

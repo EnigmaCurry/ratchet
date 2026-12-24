@@ -521,19 +521,20 @@ func (im *podArchiveImport) applySettings(ctx context.Context, found model.Archi
 	}
 	if im.manifest != nil {
 		var filled []string
-		if err := im.s.fillPodLocked(ctx, im.podID, func(pod *model.Pod) {
+		if _, _, err := im.s.deps.Store.EditPod(ctx, im.podID, func(pod model.Pod) (c model.PodChange, _ error) {
 			if len(pod.ExtraPackages) == 0 && len(clean.extraPackages) > 0 {
-				pod.ExtraPackages = clean.extraPackages
+				c.ExtraPackages = &clean.extraPackages
 				filled = append(filled, "extra packages")
 			}
 			if pod.EgressPolicy == nil && clean.egress != nil {
-				pod.EgressPolicy = clean.egress
+				c.EgressPolicy = &clean.egress
 				filled = append(filled, "firewall")
 			}
 			if len(pod.Env) == 0 && len(im.manifest.Pod.Env) > 0 {
-				pod.Env = im.manifest.Pod.Env
+				c.Env = &im.manifest.Pod.Env
 				filled = append(filled, "environment variables")
 			}
+			return c, nil
 		}); err != nil {
 			return before, after, err
 		}
@@ -636,29 +637,8 @@ func (s *Server) bootFileAsked(ctx context.Context, podID string, f model.BootFi
 // lockPodPolicy.
 func (s *Server) setPodPolicyLocked(ctx context.Context, podID string, policy *model.PodBashApprovalPolicy) error {
 	_, err := s.changePodPolicyLocked(ctx, podID, policy, func(ctx context.Context) (model.Pod, error) {
-		pod, err := s.deps.Store.GetPod(ctx, podID)
-		if err != nil {
-			return model.Pod{}, err
-		}
-		pod.BashApprovalPolicy, pod.KeepLimits = policy, true
-		return s.deps.Store.UpdatePod(ctx, pod)
+		return s.changePod(ctx, podID, model.PodChange{BashApprovalPolicy: &policy})
 	})
-	return err
-}
-
-// fillPodLocked lets fill change the Pod as it is stored now: the upload can have
-// taken long, and what was set meanwhile stays. The approval mode is not changed.
-// Nor are the limits, unless fill unsets KeepLimits, for which the caller holds
-// lockPodLimits. It holds lockPodPolicy in any case.
-func (s *Server) fillPodLocked(ctx context.Context, podID string, fill func(*model.Pod)) error {
-	pod, err := s.deps.Store.GetPod(ctx, podID)
-	if err != nil {
-		return err
-	}
-	pod.KeepLimits = true
-	fill(&pod)
-	pod.BashApprovalPolicy, pod.BashApprovalPolicyUnread = nil, true // keep what is stored
-	_, err = s.deps.Store.UpdatePod(ctx, pod)
 	return err
 }
 
@@ -673,24 +653,19 @@ func (s *Server) mergePodArchiveSettings(ctx context.Context, podID string, from
 	}
 	unlock := s.lockPodPolicy(podID)
 	defer unlock()
-	if err := s.fillPodLocked(ctx, podID, func(pod *model.Pod) {
+	_, after, err := s.deps.Store.EditPod(ctx, podID, func(pod model.Pod) (c model.PodChange, _ error) {
 		if len(pod.DisabledSkills) == 0 && len(from.DisabledSkills) > 0 {
-			pod.DisabledSkills = from.DisabledSkills
+			c.DisabledSkills = &from.DisabledSkills
 		}
-		if !limits {
-			return
+		if limits && pod.CPULimit == 0 && from.CPULimit > 0 {
+			c.CPULimit = &from.CPULimit
 		}
-		pod.KeepLimits = false
-		if pod.CPULimit == 0 && from.CPULimit > 0 {
-			pod.CPULimit = from.CPULimit
+		if limits && pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
+			c.MemoryLimitMB = &from.MemoryLimitMB
 		}
-		if pod.MemoryLimitMB == 0 && from.MemoryLimitMB > 0 {
-			pod.MemoryLimitMB = from.MemoryLimitMB
-		}
-	}); err != nil {
-		return model.Pod{}, err
-	}
-	return s.deps.Store.GetPod(ctx, podID)
+		return c, nil
+	})
+	return after, err
 }
 
 // podArchiveSettings are the archive's settings that need a check, checked.

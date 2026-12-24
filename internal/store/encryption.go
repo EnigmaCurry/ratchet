@@ -120,6 +120,13 @@ func (s *SQLiteStore) encodeEnvForUpdate(podID string, encrypted bool, scope str
 	return existingRaw, nil
 }
 
+// replacePodColumn stores value in the column of the Pod if it still has the value was: one
+// that someone else has stored since stays.
+func (s *SQLiteStore) replacePodColumn(ctx context.Context, podID, column, was, value string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE pods SET `+column+` = ? WHERE id = ? AND `+column+` = ?`, value, podID, was)
+	return err
+}
+
 // migrateEnvConfigs seals legacy plaintext pods.env_json and bots.env_json for
 // an unlocked encrypted Pod. It drains and closes every cursor before opening a
 // transaction on the single shared connection.
@@ -137,7 +144,7 @@ func (s *SQLiteStore) migrateEnvConfigs(ctx context.Context, podID string, dek [
 		if err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE pods SET env_json = ? WHERE id = ?`, sealed, podID); err != nil {
+		if err := s.replacePodColumn(ctx, podID, "env_json", raw, sealed); err != nil {
 			return err
 		}
 	}
@@ -182,7 +189,7 @@ func (s *SQLiteStore) migrateEnvConfigs(ctx context.Context, podID string, dek [
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE bots SET env_json = ? WHERE id = ?`, sealed, r.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE bots SET env_json = ? WHERE id = ? AND env_json = ?`, sealed, r.id, r.raw); err != nil {
 			return err
 		}
 	}
@@ -248,9 +255,13 @@ func (s *SQLiteStore) migrateTaskFields(ctx context.Context, podID string, dek [
 				return err
 			}
 		}
+		// Each only if it is still as it was read: what was stored since stays.
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE bots SET task_title = ?, task_description = ?, task_result = ?, task_context_snapshot = ? WHERE id = ?`,
-			title, desc, result, snapshot, r.id); err != nil {
+			`UPDATE bots SET task_title = CASE WHEN task_title = ? THEN ? ELSE task_title END,
+			   task_description = CASE WHEN task_description = ? THEN ? ELSE task_description END,
+			   task_result = CASE WHEN task_result = ? THEN ? ELSE task_result END,
+			   task_context_snapshot = CASE WHEN task_context_snapshot = ? THEN ? ELSE task_context_snapshot END WHERE id = ?`,
+			r.title, title, r.desc, desc, r.result, result, r.snapshot, snapshot, r.id); err != nil {
 			return err
 		}
 	}

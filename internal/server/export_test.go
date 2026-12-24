@@ -96,3 +96,13 @@ func (s *Server) MergePodArchiveSettings(ctx context.Context, podID string, cpus
 	_, err := s.mergePodArchiveSettings(ctx, podID, podArchivePodMeta{CPULimit: cpus, MemoryLimitMB: memMB, DisabledSkills: disabledSkills})
 	return err
 }
+
+// OpenFirewallWrites is how many firewall policies wait to be applied, over all Pods.
+func (s *Server) OpenFirewallWrites() (n int) {
+	s.firewallWrites.mu.Lock()
+	defer s.firewallWrites.mu.Unlock()
+	for _, open := range s.firewallWrites.open {
+		n += len(open)
+	}
+	return n
+}

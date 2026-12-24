@@ -11,7 +11,6 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
-	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 // podImageBuilder is the narrow slice of SandboxManager used to build and
@@ -21,15 +20,8 @@ type podImageBuilder interface {
 	BuildPodImage(ctx context.Context, pod model.Pod, pkgs []string, onLog func(line string)) (string, error)
 }
 
-// podExtraPackagesStore is the narrow store capability that updates ONLY
-// pods.extra_packages in place without re-encoding pods.env_json.
-type podExtraPackagesStore interface {
-	UpdatePodExtraPackages(ctx context.Context, podID string, pkgs []string) (model.Pod, error)
-}
-
 var (
-	_ podImageBuilder       = (*sandbox.SandboxManager)(nil)
-	_ podExtraPackagesStore = (*store.SQLiteStore)(nil)
+	_ podImageBuilder = (*sandbox.SandboxManager)(nil)
 )
 
 type podBuildLogEvent struct {
@@ -177,29 +169,18 @@ func (s *Server) handleBuildPodPackages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var updated model.Pod
-	if pkgStore, ok := s.deps.Store.(podExtraPackagesStore); ok {
-		updated, err = pkgStore.UpdatePodExtraPackages(r.Context(), pod.ID, pkgs)
-		if err != nil {
-			writeEvent(podBuildErrorEvent{Type: "error", Error: err.Error()})
-			return
+	_, updated, err := s.deps.Store.EditPod(r.Context(), pod.ID, func(cur model.Pod) (c model.PodChange, _ error) {
+		if s.isPodLocked(cur) {
+			return c, model.ErrPodLocked
 		}
-	} else {
-		freshPod, ferr := s.deps.Store.GetPod(r.Context(), pod.ID)
-		if ferr != nil {
-			writeEvent(podBuildErrorEvent{Type: "error", Error: ferr.Error()})
-			return
+		if req.Packages != nil { // else it was a build of those that are stored
+			c.ExtraPackages = &pkgs
 		}
-		if s.isPodLocked(freshPod) {
-			writeEvent(podBuildErrorEvent{Type: "error", Error: model.ErrPodLocked.Error()})
-			return
-		}
-		freshPod.ExtraPackages = pkgs
-		updated, err = s.deps.Store.UpdatePod(r.Context(), freshPod)
-		if err != nil {
-			writeEvent(podBuildErrorEvent{Type: "error", Error: err.Error()})
-			return
-		}
+		return c, nil
+	})
+	if err != nil {
+		writeEvent(podBuildErrorEvent{Type: "error", Error: err.Error()})
+		return
 	}
 
 	restarted := false

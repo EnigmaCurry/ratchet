@@ -118,6 +118,21 @@ test("a setting whose save failed is sent again, also when it is as it was", asy
   assert.deepEqual(await d.saved(), { cpu_limit: 2, bash_approval_policy: POD.bash_approval_policy });
 });
 
+test("a firewall policy that was not applied is sent again, and the Pods are read again", async () => {
+  const d = dialog();
+  let read = 0;
+  d.refreshPods = async () => { read++; };
+  d.closeModal = () => assert.fail("the dialog closed");
+  d.fail = new Error("the other settings were saved, but the firewall policy was not applied: no engine");
+  d.policies["#pod-firewall-mode-select"].value = "offline";
+  await d.save();
+  assert.equal(read, 1);
+  d.fail = null;
+  d.closeModal = () => {};
+  d.policies["#pod-firewall-mode-select"].value = POD.egress_policy.mode;
+  assert.deepEqual(await d.saved(), { egress_policy: POD.egress_policy });
+});
+
 test("a new Pod gets every setting of the form", async () => {
   const d = dialog();
   d.form.dataset.podId = "";

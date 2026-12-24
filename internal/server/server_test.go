@@ -1304,6 +1304,7 @@ func (f *fakeSandbox) ApplyPodFirewall(_ context.Context, pod model.Pod) (bool, 
 	}
 	return f.firewallLive, f.firewallNeedsReset, nil
 }
+func (f *fakeSandbox) PodFirewallTakenBack(context.Context, model.Pod, *model.PodEgressPolicy) {}
 func (f *fakeSandbox) KillPodPID(_ context.Context, pod model.Pod, pid int, signal string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

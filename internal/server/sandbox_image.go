@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -268,6 +269,8 @@ func (s *Server) handleAdminSetPodSandboxImage(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, s.adminSandboxImageSummary(r.Context(), updated, map[string]model.User{}))
 }
 
+var errSandboxImageChanged = errors.New("the Pod's sandbox image changed; reload and review it before approving")
+
 // handleAdminApprovePodSandboxImage approves a quarantined Pod's custom image
 // as it stands. The request names the image being approved; if the Pod's
 // image changed meanwhile the approval is refused (409).
@@ -292,14 +295,23 @@ func (s *Server) handleAdminApprovePodSandboxImage(w http.ResponseWriter, r *htt
 		return
 	}
 	if strings.TrimSpace(req.SandboxImage) != current {
-		writeError(w, http.StatusConflict, "the Pod's sandbox image changed; reload and review it before approving")
+		writeError(w, http.StatusConflict, errSandboxImageChanged.Error())
 		return
 	}
 	if _, verr := sandbox.ValidateBaseSandboxImage(current); verr != nil {
 		writeError(w, http.StatusBadRequest, verr.Error())
 		return
 	}
-	updated, err := s.deps.Store.SetPodSandboxImage(r.Context(), pod.ID, current, admin.ID)
+	_, updated, err := s.deps.Store.EditPod(r.Context(), pod.ID, func(cur model.Pod) (model.PodChange, error) {
+		if strings.TrimSpace(cur.SandboxImage) != current {
+			return model.PodChange{}, errSandboxImageChanged
+		}
+		return model.PodChange{SandboxImageSetBy: &admin.ID}, nil
+	})
+	if errors.Is(err, errSandboxImageChanged) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

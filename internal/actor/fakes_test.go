@@ -180,6 +180,9 @@ func (s *fakeStore) UpdatePod(ctx context.Context, p model.Pod) (model.Pod, erro
 	s.pods[p.ID] = p
 	return p, nil
 }
+func (s *fakeStore) EditPod(context.Context, string, func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	return before, after, model.ErrNotFound
+}
 func (s *fakeStore) SetPodSandboxImage(ctx context.Context, podID, image, setBy string) (model.Pod, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2260,6 +2263,7 @@ func (f *fakeSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save f
 func (f *fakeSandbox) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
 	return false, false, nil
 }
+func (f *fakeSandbox) PodFirewallTakenBack(context.Context, model.Pod, *model.PodEgressPolicy) {}
 func (f *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
 	return nil
 }

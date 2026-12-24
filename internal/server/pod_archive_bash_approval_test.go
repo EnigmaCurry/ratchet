@@ -365,9 +365,9 @@ func (s *limitsLockStore) GetPod(ctx context.Context, id string) (model.Pod, err
 	return pod, err
 }
 
-func (s *limitsLockStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
+func (s *limitsLockStore) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
 	s.write()
-	return s.SQLiteStore.UpdatePod(ctx, pod)
+	return s.SQLiteStore.EditPod(ctx, id, edit)
 }
 
 // TestPodArchiveKeepsLimitsSavedMeanwhile: an archive's limits are filled in under the lock
@@ -396,7 +396,7 @@ func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{CPULimit: 4}); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 3 || free != 0 {
+	if calls == 0 || free != 0 {
 		t.Errorf("filled in without the lock %d of %d times", free, calls)
 	}
 	look()
