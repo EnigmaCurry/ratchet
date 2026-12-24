@@ -820,6 +820,33 @@ vm.runInContext(codeFromGo, sb);
     assert.equal(activeModal.querySelector('[data-budget-limit-for="u-charlie"]').value, "7500", "Retry must show persisted 7500");
     assert.ok(focusedEl && focusedEl !== bodyEl, "Retry must focus a control inside the reloaded dialog");
   }
+
+  // #205 R2 Item 1: Reverting an edited field back to its server value clears data-dirty
+  // so subsequent remote updates apply and a remote revoke removes the row cleanly.
+  {
+    const chLim = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const chPer = activeModal.querySelector('[data-budget-period-for="u-charlie"]');
+    chLim.value = "75000";
+    chLim.dispatch("input");
+    chLim.value = "7500";
+    chLim.dispatch("input");
+    chPer.value = "day";
+    chPer.dispatch("change");
+    chPer.value = "month";
+    chPer.dispatch("change");
+    assert.equal(chLim.dataset.dirty, "", "reverted limit must clear data-dirty");
+    assert.equal(chPer.dataset.dirty, "", "reverted period must clear data-dirty");
+
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 6666, budget_period: "day", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-bob", username: "bob", display_name: "Bob" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(chLim.value, "6666", "reverted limit must take remote update");
+    assert.equal(chPer.value, "day", "reverted period must take remote update");
+  }
 })().catch((e) => {
   console.error(e);
   process.exit(1);

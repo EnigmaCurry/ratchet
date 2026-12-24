@@ -29428,12 +29428,17 @@ function snapshotLLMShareModalFocusSelectors(mb) {
 const LLM_SHARE_REMOVED_NOTICE = "This grant no longer exists (revoked elsewhere). Share this model with the user again before saving a budget.";
 const LLM_SHARE_REMOVED_SAVE_REFUSAL = "Cannot save: this grant no longer exists (revoked elsewhere). Share this model with the user again first.";
 
+function syncShareFieldDirty(el) {
+  if (!el || typeof el.setAttribute !== "function") return;
+  const srv = el.dataset && el.dataset.serverValue !== undefined ? el.dataset.serverValue : "";
+  el.setAttribute("data-dirty", String(el.value ?? "") !== srv ? "1" : "");
+}
+
 function isShareFieldDirty(el) {
   if (!el) return false;
-  if (el.dataset && el.dataset.dirty === "1") return true;
   const srv = el.dataset && el.dataset.serverValue !== undefined ? el.dataset.serverValue : null;
-  if (srv !== null && String(el.value ?? "") !== srv) return true;
-  return false;
+  if (srv !== null) return String(el.value ?? "") !== srv;
+  return Boolean(el.dataset && el.dataset.dirty === "1");
 }
 
 function isShareRowDirty(row) {
@@ -29549,13 +29554,13 @@ function wireShareAddAreaEvents(bodyEl, modelRowId, modal) {
   };
   if (newBudgetLimEl) {
     newBudgetLimEl.addEventListener("input", () => {
-      newBudgetLimEl.setAttribute("data-dirty", "1");
+      syncShareFieldDirty(newBudgetLimEl);
       setShareFieldError(newBudgetErrEl, "");
     });
   }
   if (newBudgetPerEl) {
     newBudgetPerEl.addEventListener("change", () => {
-      newBudgetPerEl.setAttribute("data-dirty", "1");
+      syncShareFieldDirty(newBudgetPerEl);
     });
   }
   const readNewBudget = () => {
@@ -29721,7 +29726,7 @@ function wireShareGrantRowEvents(bodyEl, row, modelRowId, modal) {
   const revokeBtn = row.querySelector("[data-llm-revoke-user]");
   if (limInput) {
     limInput.addEventListener("input", () => {
-      limInput.setAttribute("data-dirty", "1");
+      syncShareFieldDirty(limInput);
       if (row.dataset && row.dataset.grantRemoved === "1") return;
       const uid = limInput.dataset.budgetLimitFor || "";
       const errEl = uid ? row.querySelector(`[data-budget-error-for="${CSS.escape(uid)}"]`) : null;
@@ -29730,7 +29735,7 @@ function wireShareGrantRowEvents(bodyEl, row, modelRowId, modal) {
   }
   if (perSel) {
     perSel.addEventListener("change", () => {
-      perSel.setAttribute("data-dirty", "1");
+      syncShareFieldDirty(perSel);
     });
   }
   if (saveBtn) {
@@ -29828,6 +29833,7 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
       limInput.value = curLim;
       if (typeof limInput.setAttribute === "function") limInput.setAttribute("value", curLim);
     }
+    syncShareFieldDirty(limInput);
   }
 
   const perSel = row.querySelector(`[data-budget-period-for="${CSS.escape(uid)}"]`);
@@ -29838,6 +29844,7 @@ function patchShareGrantRowInPlace(bodyEl, row, g, clearDirty, modelRowId, modal
     if (!dirty && String(perSel.value ?? "") !== curPer) {
       setSelectValueAndOptions(perSel, curPer);
     }
+    syncShareFieldDirty(perSel);
   }
 
   const budgetRow = row.querySelector(".llm-share-budget-row");

@@ -803,3 +803,55 @@ test("Share dialog shows Retry on GET /grants failure after mutation and reloads
   assert.ok(reloadedBob && reloadedBob.value === "7500", "reloaded dialog shows persisted 7500");
   assert.strictEqual(h.activeElement, reloadedBob, "focus restored inside reloaded dialog");
 });
+
+test("Share dialog clears dirty flag when field reverts to server value so live updates and revokes apply", async () => {
+  const h = createShareModalHarness(
+    [
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 3333, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    [],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const lim = h.modal.querySelector('[data-budget-limit-for="u-charlie"]');
+  const per = h.modal.querySelector('[data-budget-period-for="u-charlie"]');
+
+  // Edit 3333 -> 33330 -> 3333 and day -> month -> day.
+  lim.value = "33330";
+  lim.dispatch("input");
+  assert.equal(lim.dataset.dirty, "1");
+  lim.value = "3333";
+  lim.dispatch("input");
+  assert.equal(lim.dataset.dirty, "", "reverted limit input must clear data-dirty");
+
+  per.value = "month";
+  per.dispatch("change");
+  assert.equal(per.dataset.dirty, "1");
+  per.value = "day";
+  per.dispatch("change");
+  assert.equal(per.dataset.dirty, "", "reverted period select must clear data-dirty");
+
+  // Remote update to 6666/month must now apply to both reverted fields.
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 6666, budget_period: "month", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(lim.value, "6666", "reverted limit must accept remote update");
+  assert.equal(per.value, "month", "reverted period must accept remote update");
+
+  // Edit 6666 -> 9999 -> 6666, then revoke elsewhere: row must be removed (not kept as ghost).
+  lim.value = "9999";
+  lim.dispatch("input");
+  lim.value = "6666";
+  lim.dispatch("input");
+  h.state.grantsResp = {
+    grants: [],
+    users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.equal(h.modal.querySelector('[data-grant-user-id="u-charlie"]'), null, "revoked row with reverted field must be removed, not kept as ghost");
+});
