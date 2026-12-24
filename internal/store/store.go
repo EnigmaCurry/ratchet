@@ -59,9 +59,13 @@ func Open(dbPath string) (*SQLiteStore, error) {
 	// before and another process has written since, that write fails at once
 	// (SQLITE_BUSY_SNAPSHOT), whatever the busy_timeout. Those begun with
 	// sql.TxOptions.ReadOnly take no lock.
-	params := "?_txlock=immediate"
+	//
+	// The pragmas are here because each connection needs them, and there can be more than
+	// one after the other: when the context of a call ends while it runs, the driver
+	// gives up its connection and database/sql opens another.
+	params := "?_txlock=immediate&" + busyPragma + "&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
 	if strings.Contains(dbPath, "?") {
-		params = "&_txlock=immediate"
+		params = "&" + params[1:]
 	}
 	db, err := openLogged(dbPath + params)
 	if err != nil {
@@ -75,27 +79,13 @@ func Open(dbPath string) (*SQLiteStore, error) {
 
 	s := &SQLiteStore{db: db, activePrivileged: map[string]bool{}}
 
-	// Configure busy_timeout BEFORE journal_mode=WAL so a transient lock held
-	// by an overlapping process (e.g. a restarting daemon checkpointing WAL on
-	// close, or a concurrent CLI command) waits (model.StoreBusyTimeout)
-	// instead of failing immediately with SQLITE_BUSY.
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d;", model.StoreBusyTimeout.Milliseconds())); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("store: pragma busy_timeout: %w", err)
-	}
+	// The database keeps this one. The busy_timeout is set already, so it waits for a
+	// lock held by an overlapping process (e.g. a restarting daemon checkpointing WAL on
+	// close, or a concurrent CLI command).
 	var jm string
 	if err := db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&jm); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: pragma journal_mode: %w", err)
-	}
-	for _, stmt := range []string{
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("store: %q: %w", stmt, err)
-		}
 	}
 
 	if err := s.migrate(); err != nil {

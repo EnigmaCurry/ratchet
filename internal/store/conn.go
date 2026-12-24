@@ -13,6 +13,10 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// busyPragma is the parameter for the busy_timeout in the data source name of every
+// connection.
+var busyPragma = fmt.Sprintf("_pragma=busy_timeout(%d)", model.StoreBusyTimeout.Milliseconds())
+
 // slowWrite is after how long a write that has not finished is logged. A variable so
 // that tests need not wait.
 var slowWrite = 5 * time.Second

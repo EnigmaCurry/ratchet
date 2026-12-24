@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -144,7 +145,9 @@ func TestOpenTakesNoWriteLock(t *testing.T) {
 	o.Close()
 }
 
-func TestBusyTimeoutOfEveryConnection(t *testing.T) {
+// When the context of a call ends, its connection is replaced by a new one, which has to
+// be like the first.
+func TestPragmasOfEveryConnection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "r.db")
 	s, err := Open(path)
 	if err != nil {
@@ -156,9 +159,86 @@ func TestBusyTimeoutOfEveryConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ro.Close()
-	for name, s := range map[string]*SQLiteStore{"Open": s, "OpenReadOnly": ro} {
-		if ms := countRows(t, s, `PRAGMA busy_timeout`); int64(ms) != model.StoreBusyTimeout.Milliseconds() {
-			t.Errorf("%s: busy_timeout %d ms, want %v", name, ms, model.StoreBusyTimeout)
+	names, err := openReadOnly(path) // as ReadPodNames has it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer names.Close()
+	names.SetMaxOpenConns(1) // so that the test sees the connection that was replaced
+	timeout := int(model.StoreBusyTimeout.Milliseconds())
+	writing := map[string]int{"busy_timeout": timeout, "foreign_keys": 1, "synchronous": 1, "query_only": 0}
+	reading := map[string]int{"busy_timeout": timeout, "query_only": 1}
+	for _, c := range []struct {
+		name string
+		db   *sql.DB
+		want map[string]int
+	}{{"Open", s.db, writing}, {"OpenReadOnly", ro.db, reading}, {"openReadOnly", names, reading}} {
+		check := func(when string) {
+			t.Helper()
+			for pragma, want := range c.want {
+				var got int
+				if err := c.db.QueryRow(`PRAGMA ` + pragma).Scan(&got); err != nil || got != want {
+					t.Errorf("%s, %s: %s is %d, want %d (%v)", c.name, when, pragma, got, want, err)
+				}
+			}
+			var mode string
+			if err := c.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+				t.Errorf("%s, %s: journal_mode is %s (%v)", c.name, when, mode, err)
+			}
+		}
+		replaced := func() bool { // a temporary table goes with its connection
+			var n int
+			if err := c.db.QueryRow(`SELECT count(*) FROM sqlite_temp_master`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n == 0
+		}
+		mark := func() {
+			t.Helper()
+			if _, err := c.db.Exec(`PRAGMA query_only = 0; CREATE TEMP TABLE mark (x); PRAGMA query_only = ` + strconv.Itoa(c.want["query_only"])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check("at first")
+		mark()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		var n int
+		if err := c.db.QueryRowContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT count(*) FROM n`).Scan(&n); err == nil {
+			t.Fatal("an endless query ended")
+		}
+		cancel()
+		if !replaced() {
+			t.Errorf("%s: a cancelled query kept its connection: that tests nothing", c.name)
+		}
+		check("after a cancelled query")
+	}
+
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx, err := other.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for name, write := range map[string]func(context.Context) error{
+		"a statement": func(ctx context.Context) error {
+			_, err := s.db.ExecContext(ctx, `UPDATE pods SET slug = slug`)
+			return err
+		},
+		"a transaction": func(ctx context.Context) error { _, err := s.db.BeginTx(ctx, nil); return err },
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		if err := write(ctx); err == nil {
+			t.Fatalf("%s did not wait for the lock", name)
+		}
+		cancel()
+		for pragma, want := range writing {
+			if got := countRows(t, s, `PRAGMA `+pragma); got != want {
+				t.Errorf("after %s cancelled while it waited: %s is %d, want %d", name, pragma, got, want)
+			}
 		}
 	}
 }

@@ -22,10 +22,7 @@ func openReadOnly(dbPath string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: url.Values{
-		"mode":    {"ro"},
-		"_pragma": {fmt.Sprintf("busy_timeout(%d)", model.StoreBusyTimeout.Milliseconds()), "query_only(1)"},
-	}.Encode()}
+	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&" + busyPragma + "&_pragma=query_only(1)"}
 	return sql.Open("sqlite", dsn.String())
 }
 
