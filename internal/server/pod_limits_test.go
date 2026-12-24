@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -146,5 +147,45 @@ func TestUserQuotaOutOfRange(t *testing.T) {
 			status = http.StatusCreated
 		}
 		b.do("admin", http.MethodPost, "/api/admin/invites", "{"+quota+"}", status)
+	}
+}
+
+// TestQuotaRefusalNamesPodsToTheirOwnerOnly: in the answer to a settings request and in
+// the terminal. An editor of the Pod need not know the owner's others.
+func TestQuotaRefusalNamesPodsToTheirOwnerOnly(t *testing.T) {
+	b := newBootAPI(t)
+	full := &model.UserQuotaError{OwnerUserID: "u-owner", OtherPod: "secret", Reason: "nothing is left", Advice: "stop {pod}"}
+	b.sb.limitsErr = fmt.Errorf("limits: %w", full)
+	put := func() string {
+		return string(b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":8}`, http.StatusTooManyRequests))
+	}
+	if answer := put(); !strings.Contains(answer, `limits: nothing is left: stop Pod \"secret\"`) {
+		t.Errorf("owner: %s", answer)
+	}
+	full.OwnerUserID = "u-other" // a quota that is not theirs
+	if answer := put(); !strings.Contains(answer, "limits: nothing is left: stop another Pod of its owner") {
+		t.Errorf("not the quota's owner: %s", answer)
+	}
+
+	ts := httptest.NewServer(b.srv)
+	defer ts.Close()
+	const dialer = "ryan@rymcg.tech" // the user of wsTestDial
+	ctx := context.Background()
+	if _, err := b.st.EnsureUser(ctx, dialer, "ryan", model.UserRoleUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.SetPodMember(ctx, "p1", dialer, model.PodRoleEditor); err != nil {
+		t.Fatal(err)
+	}
+	for owner, want := range map[string]string{"u-owner": "stop another Pod of its owner", dialer: `stop Pod "secret"`} {
+		full.OwnerUserID = owner
+		b.sb.mu.Lock()
+		b.sb.serveErr = fmt.Errorf("start: %w", full)
+		b.sb.mu.Unlock()
+		_, br := wsTestDial(t, ts.URL, "/api/pods/p1/terminal/ws?mode=start")
+		if m := wsReadText(t, br); m["type"] != "error" || m["message"] != "start: nothing is left: "+want {
+			t.Errorf("terminal, owner %s: %+v", owner, m)
+		}
+		wsReadClose(t, br)
 	}
 }

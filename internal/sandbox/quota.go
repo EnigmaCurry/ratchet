@@ -591,17 +591,27 @@ func (m *SandboxManager) quotaToCheck(ctx context.Context, owner, selfKey string
 	return q, nil
 }
 
-// quotaUse is what Pods take of a quota. One that runs without a cap takes all of it, for
-// it can use as much; noCPUCap and noMemoryCap name such a Pod.
+// quotaUse is what an owner's Pods take of a quota.
 type quotaUse struct {
-	pods int
+	owner       string
+	pods        int
+	cpu, memory resourceUse
 	podCaps
-	noCPUCap, noMemoryCap string
+}
+
+// resourceUse says who uses a resource. One that runs without a cap takes all of a quota,
+// for it can use as much; noCap names such a Pod, and most the one that has the most of it.
+// mostOpen is whether that one has no limit of its own.
+type resourceUse struct {
+	noCap, most string
+	mostOpen    bool
 }
 
 // usedByOthersLocked sums up owner's entries except selfKey. Caller must hold
 // m.runningMu.
-func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) (sum quotaUse) {
+func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) quotaUse {
+	sum := quotaUse{owner: owner}
+	var most podCaps
 	for k, u := range m.runningPods {
 		if k == selfKey || u.ownerUserID != owner {
 			continue
@@ -609,30 +619,50 @@ func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) (sum quotaUse
 		sum.pods++
 		sum.cpus += u.cpus
 		sum.memoryMB += min(u.memoryMB, math.MaxInt64-sum.memoryMB)
+		limits := m.limits(u.pod)
 		if u.cpus <= 0 {
-			sum.noCPUCap = u.pod.Slug
+			sum.cpu.noCap = u.pod.Slug
+		} else if u.cpus > most.cpus {
+			most.cpus, sum.cpu.most, sum.cpu.mostOpen = u.cpus, u.pod.Slug, limits.cpus <= 0
 		}
 		if u.memoryMB <= 0 {
-			sum.noMemoryCap = u.pod.Slug
+			sum.memory.noCap = u.pod.Slug
+		} else if u.memoryMB > most.memoryMB {
+			most.memoryMB, sum.memory.most, sum.memory.mostOpen = u.memoryMB, u.pod.Slug, limits.memoryMB <= 0
 		}
 	}
 	return sum
 }
 
-func uncappedPodError(what, slug string) error {
-	return fmt.Errorf("%w: Pod %q runs without a %s limit, so it counts as all of the aggregate %s quota: restart it, or set a limit for it, first",
-		model.ErrUserQuotaExceeded, slug, what, what)
+func (r resourceUse) uncappedError(owner, what string) error {
+	return &model.UserQuotaError{OwnerUserID: owner, OtherPod: r.noCap,
+		Reason: fmt.Sprintf("%s runs without a %s limit, so it counts as all of the aggregate %s quota", model.OtherPodMark, what, what),
+		Advice: "restart it, or set a limit for it, first",
+	}
+}
+
+// fullError is for a Pod for which the others leave too little. alone is the advice if
+// there are no others.
+func (r resourceUse) fullError(owner, reason, alone string) error {
+	advice := alone
+	if r.most != "" {
+		advice = "stop " + model.OtherPodMark + " or give it a lower limit"
+		if r.mostOpen {
+			advice = "stop " + model.OtherPodMark + " or give it a limit"
+		}
+	}
+	return &model.UserQuotaError{OwnerUserID: owner, OtherPod: r.most, Reason: reason, Advice: advice}
 }
 
 func (q UserQuota) checkCPUs(used quotaUse, pod float64) error {
 	switch {
 	case q.MaxTotalCPUs <= 0:
 		return nil
-	case used.noCPUCap != "":
-		return uncappedPodError("CPU", used.noCPUCap)
+	case used.cpu.noCap != "":
+		return used.cpu.uncappedError(used.owner, "CPU")
 	case cpuSteps(used.cpus+pod) > cpuSteps(q.MaxTotalCPUs):
-		return fmt.Errorf("%w: aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
-			model.ErrUserQuotaExceeded, used.cpus, pod, q.MaxTotalCPUs)
+		return used.cpu.fullError(used.owner, fmt.Sprintf("aggregate CPU quota exceeded (%.2f + %.2f > %.2f cores)",
+			used.cpus, pod, q.MaxTotalCPUs), "set a lower limit")
 	}
 	return nil
 }
@@ -641,11 +671,11 @@ func (q UserQuota) checkMemory(used quotaUse, podMB int64) error {
 	switch {
 	case q.MaxTotalMemoryMB <= 0:
 		return nil
-	case used.noMemoryCap != "":
-		return uncappedPodError("memory", used.noMemoryCap)
+	case used.memory.noCap != "":
+		return used.memory.uncappedError(used.owner, "memory")
 	case podMB > q.MaxTotalMemoryMB-used.memoryMB:
-		return fmt.Errorf("%w: aggregate memory quota exceeded (%d + %d > %d MiB)",
-			model.ErrUserQuotaExceeded, used.memoryMB, podMB, q.MaxTotalMemoryMB)
+		return used.memory.fullError(used.owner, fmt.Sprintf("aggregate memory quota exceeded (%d + %d > %d MiB)",
+			used.memoryMB, podMB, q.MaxTotalMemoryMB), "set a lower limit")
 	}
 	return nil
 }
@@ -654,26 +684,26 @@ func (q UserQuota) checkMemory(used quotaUse, podMB int64) error {
 // which must be one, but not more than most. It fails if that is less than an engine
 // accepts.
 func (q UserQuota) remainingCPUs(used quotaUse, most float64) (float64, error) {
-	if used.noCPUCap != "" {
-		return 0, uncappedPodError("CPU", used.noCPUCap)
+	if used.cpu.noCap != "" {
+		return 0, used.cpu.uncappedError(used.owner, "CPU")
 	}
 	left := cpuSteps(min(q.MaxTotalCPUs-used.cpus, most, model.MaxCPULimit))
 	if left < leastCPUSteps {
-		return 0, fmt.Errorf("%w: nothing is left of the aggregate CPU quota for a Pod without a CPU limit (%.2f of %.2f cores in use)",
-			model.ErrUserQuotaExceeded, used.cpus, q.MaxTotalCPUs)
+		return 0, used.cpu.fullError(used.owner, fmt.Sprintf("nothing is left of the aggregate CPU quota for a Pod without a CPU limit (%.2f of %.2f cores in use)",
+			used.cpus, q.MaxTotalCPUs), "an admin must raise the quota")
 	}
 	return left / 1e5, nil
 }
 
 // remainingMemoryMB is remainingCPUs for the memory.
 func (q UserQuota) remainingMemoryMB(used quotaUse) (int64, error) {
-	if used.noMemoryCap != "" {
-		return 0, uncappedPodError("memory", used.noMemoryCap)
+	if used.memory.noCap != "" {
+		return 0, used.memory.uncappedError(used.owner, "memory")
 	}
 	left := q.MaxTotalMemoryMB - used.memoryMB
 	if left < minQuotaMemoryMB {
-		return 0, fmt.Errorf("%w: too little is left of the aggregate memory quota for a Pod without a memory limit (%d of %d MiB in use, it needs %d)",
-			model.ErrUserQuotaExceeded, used.memoryMB, q.MaxTotalMemoryMB, minQuotaMemoryMB)
+		return 0, used.memory.fullError(used.owner, fmt.Sprintf("too little is left of the aggregate memory quota for a Pod without a memory limit (%d of %d MiB in use, it needs %d)",
+			used.memoryMB, q.MaxTotalMemoryMB, minQuotaMemoryMB), "set a memory limit, or have an admin raise the quota")
 	}
 	return min(left, model.MaxMemoryLimitMB), nil // more can overflow as a number of bytes
 }
@@ -770,7 +800,11 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	most := m.effectiveCaps(pod)
 	caps = podCaps{cpus: capAt(caps.cpus, most.cpus), memoryMB: capAt(caps.memoryMB, most.memoryMB)}
 	if err != nil {
-		return podCaps{}, pod, fmt.Errorf("%w; this Pod is running, so its limits were not raised: stop another Pod, or lower its limits, first", err)
+		var full *model.UserQuotaError
+		if errors.As(err, &full) {
+			full.Reason += "; this Pod is running, so its limits were not raised"
+		}
+		return podCaps{}, pod, err
 	}
 	before = pod
 	if u, ok := m.runningPods[selfKey]; ok {

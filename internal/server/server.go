@@ -1740,6 +1740,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		updated, err = save(r.Context())
 	}
 	unlock()
+	if errors.Is(err, model.ErrUserQuotaExceeded) {
+		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
+		return
+	}
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

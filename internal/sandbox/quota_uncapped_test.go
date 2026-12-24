@@ -221,7 +221,7 @@ func TestCapsAfterARestart(t *testing.T) {
 		b.quota = quota
 		restart(b)
 		b.has("counted", pod, 0, 0)
-		b.refused("another Pod", small, `Pod "a" runs without a CPU limit`)
+		b.refused("another Pod", small, `another Pod of its owner runs without a CPU limit`)
 		b.start(pod)
 		b.has("used", pod, 0, 0)
 		if err := b.m.ApplyPodLimits(ctx, pod); err != nil {
@@ -233,7 +233,7 @@ func TestCapsAfterARestart(t *testing.T) {
 			t.Errorf("a first limit: %v, stored %v", err, stored)
 		}
 		b.has("a CPU limit", pod, 1.5, 0)
-		b.refused("another Pod", small, `Pod "a" runs without a memory limit`)
+		b.refused("another Pod", small, `another Pod of its owner runs without a memory limit`)
 		b.reset(pod)
 		b.start(small, pod)
 		b.has("started again", pod, 1.5, 768)
