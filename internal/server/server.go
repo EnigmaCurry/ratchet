@@ -1596,6 +1596,14 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, model.ErrPodSlugFixed)
 		return
 	}
+	// The web's dialog sends both limits with every save. One that is as stored is no change:
+	// it waits for no other request, and if that stores a new one meanwhile, the new one stays.
+	if p := body.CPULimitPtr; p != nil && *p == existing.CPULimit {
+		body.CPULimitPtr = nil
+	}
+	if p := body.MemoryLimitMBPtr; p != nil && *p == existing.MemoryLimitMB {
+		body.MemoryLimitMBPtr = nil
+	}
 	unlockLimits, unlockPolicy := func() {}, func() {}
 	setsLimits := body.CPULimitPtr != nil || body.MemoryLimitMBPtr != nil
 	if setsLimits {

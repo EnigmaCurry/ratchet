@@ -352,6 +352,10 @@ func TestLimitsSavedMeanwhileStay(t *testing.T) {
 		{`{"display_name":"Two","cpu_limit":3}`, 3, 1024},
 		{`{"display_name":"Two","memory_limit_mb":300}`, 2, 300},
 		{`{"display_name":"Two","cpu_limit":3,"memory_limit_mb":300}`, 3, 300},
+		{`{"display_name":"Two","cpu_limit":1,"memory_limit_mb":512}`, 2, 1024}, // as it was
+		{`{"display_name":"Two","cpu_limit":1,"memory_limit_mb":300}`, 2, 300},
+		{`{"display_name":"Two","cpu_limit":3,"memory_limit_mb":512}`, 3, 1024},
+		{`{"display_name":"Two","cpu_limit":1,"memory_limit_mb":512,"bash_approval_policy":{"mode":"rules"}}`, 2, 1024},
 		{`{"display_name":"Two","bash_approval_policy":{"mode":"rules"}}`, 2, 1024},
 		{`{"display_name":"Two","cpu_limit":3,"bash_approval_policy":{"mode":"rules"}}`, 3, 1024},
 	} {
@@ -448,6 +452,19 @@ func TestApprovalModeDoesNotWaitForTheEngine(t *testing.T) {
 			return put(b, "", `{"display_name":"Two","memory_limit_mb":300,"bash_approval_policy":{"mode":"all"}}`)
 		}},
 		{"a name", false, 2, 0, func(b *bootAPI) error { return put(b, "", `{"display_name":"Two"}`) }},
+		{"the web's dialog", false, 2, 0, func(b *bootAPI) error {
+			return put(b, "", `{"display_name":"Two","cpu_limit":0,"memory_limit_mb":0}`)
+		}},
+		{"a mode in the web's dialog", false, 2, 0, func(b *bootAPI) error {
+			if err := put(b, "", `{"display_name":"Two","cpu_limit":0,"memory_limit_mb":0,"bash_approval_policy":{"mode":"all"}}`); err != nil {
+				return err
+			}
+			pod, err := b.st.GetPod(context.Background(), "p1")
+			if err == nil && (pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.Mode != "all") {
+				err = fmt.Errorf("answered, but the mode is %+v", pod.BashApprovalPolicy)
+			}
+			return err
+		}},
 	} {
 		t.Run(w.name, func(t *testing.T) {
 			b := newBootAPI(t)
@@ -504,5 +521,34 @@ func TestApprovalModeDoesNotWaitForTheEngine(t *testing.T) {
 				t.Errorf("stored %v CPUs, %d MiB, mode %+v; want %v, %d", pod.CPULimit, pod.MemoryLimitMB, pod.BashApprovalPolicy, w.cpus, w.memMB)
 			}
 		})
+	}
+}
+
+// TestDialogLeavesTheLimitsAlone: a save in the web's dialog that changes no limit asks the
+// engine for none. One that does stores all or nothing.
+func TestDialogLeavesTheLimitsAlone(t *testing.T) {
+	b := newBootAPI(t)
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1,"memory_limit_mb":512}`, http.StatusOK)
+	b.sb.changedPods, b.sb.limitsErr = nil, fmt.Errorf("%w: hung", model.ErrLimitsNotApplied)
+	mode := func() string {
+		pod, err := b.st.GetPod(context.Background(), "p1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.CPULimit != 1 || pod.MemoryLimitMB != 512 {
+			t.Errorf("stored %v CPUs, %d MiB", pod.CPULimit, pod.MemoryLimitMB)
+		}
+		if pod.BashApprovalPolicy == nil {
+			return ""
+		}
+		return pod.BashApprovalPolicy.Mode
+	}
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":2,"memory_limit_mb":512,"bash_approval_policy":{"mode":"all"}}`, http.StatusInternalServerError)
+	if got := mode(); got != "" || len(b.sb.changedPods) != 1 {
+		t.Errorf("with a new limit: mode %q, %d changes", got, len(b.sb.changedPods))
+	}
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1,"memory_limit_mb":512,"bash_approval_policy":{"mode":"all"}}`, http.StatusOK)
+	if got := mode(); got != "all" || len(b.sb.changedPods) != 1 {
+		t.Errorf("with the limits as stored: mode %q, %d changes", got, len(b.sb.changedPods))
 	}
 }
