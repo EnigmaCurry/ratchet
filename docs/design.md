@@ -715,6 +715,10 @@ stateDiagram-v2
     are answered with an error before the note. What it spent stays in the usage
     records. A final answer and the `done` of its events are stored in one transaction
     (`Message.EndsEvents`), so a turn that finished first gets no note.
+  - *Taken again:* a message that waited for "resume hops" is put in the log by the
+    turn that takes it in. The same transaction marks its event `already_appended`
+    (`Message.OfEvent`), so if that turn is cut, by a failed archive or by a restart,
+    the message is not put there a second time.
   - *The same request again:* a dropped event gives up its `request_id`, so a webhook
     sent again after unarchiving runs as new, once.
   - *Unarchiving* drops likewise what an older version left queued.

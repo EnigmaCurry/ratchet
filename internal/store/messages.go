@@ -134,7 +134,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		return model.Message{}, err
 	}
 	defer vault.ZeroBytes(dek)
-	if len(msg.EndsEvents) == 0 {
+	if len(msg.EndsEvents) == 0 && msg.OfEvent == "" {
 		return insertMessage(ctx, s.db, msg, encFlag, dek)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -142,6 +142,15 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		return model.Message{}, err
 	}
 	defer tx.Rollback()
+	saved, err := storeWithEvents(ctx, tx, msg, encFlag, dek)
+	if err != nil {
+		return model.Message{}, err
+	}
+	return saved, tx.Commit()
+}
+
+// storeWithEvents stores msg in tx and does what its EndsEvents and OfEvent say.
+func storeWithEvents(ctx context.Context, tx *sql.Tx, msg model.Message, encFlag bool, dek []byte) (model.Message, error) {
 	saved, err := insertMessage(ctx, tx, msg, encFlag, dek)
 	if err != nil {
 		return model.Message{}, err
@@ -152,7 +161,12 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 			return model.Message{}, err
 		}
 	}
-	return saved, tx.Commit()
+	if msg.OfEvent != "" {
+		if err := markEventAppended(ctx, tx, msg.OfEvent, saved.Seq, encFlag, dek); err != nil {
+			return model.Message{}, err
+		}
+	}
+	return saved, nil
 }
 
 // insertMessage stores msg, sealed with dek if encFlag is set, and returns it with
@@ -207,7 +221,7 @@ func insertMessage(ctx context.Context, exe dbExecer, msg model.Message, encFlag
 		return model.Message{}, err
 	}
 	msg.Seq = seq
-	msg.EndsEvents = nil
+	msg.EndsEvents, msg.OfEvent = nil, ""
 	return msg, nil
 }
 

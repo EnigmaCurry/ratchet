@@ -1692,12 +1692,24 @@ func formatModelUnavailableNotice(targetBotID string, err *model.BotModelUnavail
 }
 
 // materializeEvent appends a user-role Message for a not-yet-appended mailbox
-// event (the paused/resumed path) and broadcasts message_created.
+// event (the paused/resumed path) and broadcasts message_created. The event counts as
+// appended from then on, also if its turn is cut short and it is taken again.
 func (e *Engine) materializeEvent(ctx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent) error {
+	saved, err := e.deps.Store.AppendMessage(ctx, eventMessage(ev))
+	if err != nil {
+		return err
+	}
+	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	return nil
+}
+
+// eventMessage returns the message of a mailbox event that is not in the log yet.
+func eventMessage(ev *model.MailboxEvent) model.Message {
 	p := parseInboxPayload(ev.Payload)
-	msg := model.Message{
-		BotID:         bot.ID,
-		PodID:         pod.ID,
+	return model.Message{
+		OfEvent:       ev.ID,
+		BotID:         ev.BotID,
+		PodID:         ev.PodID,
 		Role:          "user",
 		EventType:     ev.EventType,
 		Sender:        p.Sender,
@@ -1708,12 +1720,6 @@ func (e *Engine) materializeEvent(ctx context.Context, pod model.Pod, bot model.
 		Content:       p.Content,
 		CreatedAt:     ev.CreatedAt,
 	}
-	saved, err := e.deps.Store.AppendMessage(ctx, msg)
-	if err != nil {
-		return err
-	}
-	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
-	return nil
 }
 
 func (e *Engine) loadCheckpoint(ctx context.Context, bot model.Bot) *model.Checkpoint {

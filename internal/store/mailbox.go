@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -193,6 +194,39 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 		return model.MailboxEvent{}, err
 	}
 	return ev, nil
+}
+
+// markEventAppended notes in an event's payload that its message is in the log, under
+// seq, so that whoever takes the event again does not store the message again.
+func markEventAppended(ctx context.Context, tx *sql.Tx, id string, seq int64, encFlag bool, dek []byte) error {
+	var ev model.MailboxEvent
+	if err := scanMailbox(tx.QueryRowContext(ctx, `SELECT `+mailboxColumns+` FROM mailbox_events WHERE id = ?`, id), &ev); err != nil {
+		return err
+	}
+	if encFlag {
+		if err := decryptMailboxPayload(&ev, dek, ev.PodID); err != nil {
+			return err
+		}
+	}
+	fields := map[string]any{}
+	dec := json.NewDecoder(bytes.NewReader(ev.Payload))
+	dec.UseNumber()
+	if err := dec.Decode(&fields); err != nil {
+		return err
+	}
+	fields["already_appended"], fields["message_seq"] = true, seq
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	payload := string(raw)
+	if encFlag {
+		if payload, err = vault.SealPodText(dek, ev.PodID, "mailbox.payload", payload); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE mailbox_events SET payload_json = ? WHERE id = ?`, payload, id)
+	return err
 }
 
 // ClaimNextMailbox atomically claims the oldest pending event for botID,

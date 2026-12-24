@@ -768,6 +768,9 @@ type Message struct {
 	// EndsEvents are IDs of mailbox events that AppendMessage marks as done together
 	// with storing the message, if they are still being processed.
 	EndsEvents []string `json:"-"`
+	// OfEvent is the ID of a mailbox event whose payload AppendMessage marks as
+	// already_appended, with the seq, together with storing the message.
+	OfEvent string `json:"-"`
 }
 
 // MessageOriginMatrix marks a user message that arrived through the Matrix
