@@ -169,6 +169,9 @@ func onlyMentions(prog string, words []parsedWord) map[int]bool {
 	for i := at + 1; i < len(words); i++ {
 		w := words[i].text
 		value := false // the next word is one
+		if w == "--" && words[at].text != "grep" { // only paths come after it
+			break
+		}
 		switch words[at].text {
 		case "grep":
 			only[i] = true

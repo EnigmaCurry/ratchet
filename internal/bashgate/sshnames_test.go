@@ -303,7 +303,7 @@ func TestSSHVariables(t *testing.T) {
 			t.Errorf("%q asks: %s", cmd, with.Reason)
 		}
 	}
-	for _, cmd := range []string{"git commit -m a PORT=1", "git commit -m PORT=1 PORT=1", "git commit PORT=1 -m a", "git commit -F PORT=1", "git commit -am a -- PORT=1", "git log PORT=1", "git log -S a PORT=1", "git log --grep=PORT=1", "git status PORT=1", "gcc -DPORT=8080 a.c", "curl 'https://h/?a=1,PORT=2'", `go build -ldflags "-X main.PORT=1" .`, "go build -ldflags=-X=PORT=1 .",
+	for _, cmd := range []string{"git commit -m a PORT=1", "git commit -m PORT=1 PORT=1", "git commit PORT=1 -m a", "git commit -F PORT=1", "git commit -am a -- PORT=1", "git commit -- --message=PORT=1", "git commit -- -m PORT=1", "git log -- -SPORT=", "git log PORT=1", "git log -S a PORT=1", "git log --grep=PORT=1", "git status PORT=1", "gcc -DPORT=8080 a.c", "curl 'https://h/?a=1,PORT=2'", `go build -ldflags "-X main.PORT=1" .`, "go build -ldflags=-X=PORT=1 .",
 		"PORT=1 git commit -m PORT=1", "PORT=1 rg a", "git commit -m \"$(PORT=1 git fetch)\"", "rg PORT= && make PORT=1", "xgit commit -m PORT=1", "git -c a.b=PORT=1 grep a"} {
 		if d := judge(cmd, env, nil); d.Action != ActionAsk {
 			t.Errorf("%q runs", cmd)
