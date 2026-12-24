@@ -76,7 +76,7 @@ const (
 // The rows that repairSearchIndex adds and removes. messages_fts_docsize is FTS5's own
 // table with one small row for each in the index; to look there is much faster than in
 // messages_fts, which reads the text as well. A message is encrypted by its own Pod or by
-// its bot's: the first is what the triggers go by, the second what migrate scrubs.
+// its bot's: the triggers go by the first, and migrate scrubs by both.
 const (
 	unindexedMessages = `m.pod_id IN (SELECT id FROM pods WHERE encrypted = 0)
 		AND m.bot_id NOT IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1)

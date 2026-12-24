@@ -398,6 +398,11 @@ func (s *SQLiteStore) migrate() error {
 	if err := s.execIfAny(`SELECT 1 `+ofEncryptedPods, `DELETE `+ofEncryptedPods); err != nil {
 		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
 	}
+	// Also those of a bot elsewhere, by the Pod of the message itself.
+	const inEncryptedPods = `SELECT d.id FROM messages_fts_docsize d JOIN messages m ON m.seq = d.id WHERE m.pod_id IN (SELECT id FROM pods WHERE encrypted = 1)`
+	if err := s.execIfAny(inEncryptedPods, `DELETE FROM messages_fts WHERE rowid IN (`+inEncryptedPods+`)`); err != nil {
+		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
+	}
 	if _, _, err := s.repairSearchIndex(context.Background()); err != nil {
 		return fmt.Errorf("store: repair message search index: %w", err)
 	}

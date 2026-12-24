@@ -345,12 +345,13 @@ func TestOpenScrubsEncryptedPodsFromSearchIndex(t *testing.T) {
 	secretBot := mustCreateBot(t, s, secret.ID, "sb")
 	appendMsg(t, s, bot.ID, pod.ID, "zebra")
 	insertMsg(t, s, secretBot.ID, secret.ID, "zebra")
+	insertMsg(t, s, bot.ID, secret.ID, "zebra") // of a bot elsewhere
 	if _, err := s.db.Exec(`INSERT INTO messages_fts(rowid, content, bot_id, seq)
-		SELECT seq, content, bot_id, seq FROM messages WHERE bot_id = ?`, secretBot.ID); err != nil {
+		SELECT seq, content, bot_id, seq FROM messages WHERE pod_id = ?`, secret.ID); err != nil {
 		t.Fatal(err)
 	}
-	if n := countRows(t, s, `SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra'`); n != 2 {
-		t.Fatalf("%d in the search index before Open, want 2", n)
+	if n := countRows(t, s, `SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra'`); n != 3 {
+		t.Fatalf("%d in the search index before Open, want 3", n)
 	}
 	s.Close()
 	if s, err = Open(path); err != nil {
